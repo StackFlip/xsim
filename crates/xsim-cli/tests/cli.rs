@@ -29,6 +29,23 @@ fn version_and_doctor_and_simctl_list_emit_clean_json() {
     assert_eq!(doc_json["real_boot_budget_ms"], 20_000);
     assert_eq!(doc_json["standby_resume_budget_ms"], 5_000);
     assert_eq!(doc_json["pinned_forks"], 8);
+    assert_eq!(doc_json["container_engine"], "podman");
+
+    for args in [
+        ["--engine", "docker", "doctor", "--json"],
+        ["doctor", "--json", "--engine", "docker"],
+    ] {
+        let doc_docker = Command::new(bin)
+            .args(args)
+            .env("XSIM_APPLE_STORE", "/tmp/xsim-test-store")
+            .env("XSIM_RUNTIMES_DIR", "/tmp/xsim-test-runtimes")
+            .env("XSIM_STATE_DIR", "/tmp/xsim-test-state")
+            .output()
+            .unwrap();
+        assert_eq!(doc_docker.status.code(), Some(0));
+        let docker_json: serde_json::Value = serde_json::from_slice(&doc_docker.stdout).unwrap();
+        assert_eq!(docker_json["container_engine"], "docker");
+    }
 
     let list = Command::new(bin)
         .args(["simctl", "list", "devices", "--json"])
@@ -40,7 +57,7 @@ fn version_and_doctor_and_simctl_list_emit_clean_json() {
 }
 
 #[test]
-fn unimplemented_runtime_and_invalid_simctl_return_non_zero_without_faking() {
+fn unimplemented_runtime_and_invalid_flags_return_non_zero_without_faking() {
     let bin = env!("CARGO_BIN_EXE_xsim");
 
     let boot = Command::new(bin)
@@ -53,6 +70,14 @@ fn unimplemented_runtime_and_invalid_simctl_return_non_zero_without_faking() {
 
     let gpud = Command::new(bin).args(["gpud"]).output().unwrap();
     assert_eq!(gpud.status.code(), Some(2));
+
+    let bad_engine = Command::new(bin)
+        .args(["--engine", "bwrap", "doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_engine.status.code(), Some(64));
+    assert_eq!(bad_engine.stdout, [] as [u8; 0]);
+    assert_ne!(bad_engine.stderr, [] as [u8; 0]);
 
     let bad = Command::new(bin)
         .args(["simctl", "boguscmd"])

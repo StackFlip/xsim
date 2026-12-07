@@ -2,7 +2,8 @@
 
 `xsim` (`stackflip.dev`) is StackFlip's clean-product Linux iOS Simulator runtime
 and `simctl` / `serve-sim` host system. Apple's unmodified simulator runtime runs
-inside a rootless Podman OCI container powered by StackFlip's patched Darling
+inside an upstream OCI container (`Podman` default or `Docker` option; no custom
+`userns`/`bwrap` sandbox) powered by StackFlip's patched Darling
 forks, while Metal-on-Vulkan rendering, IOSurface ownership, headless video
 streaming, and the desktop viewport run natively on the Linux host.
 

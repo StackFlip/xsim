@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Two-tier boot budget contracts and rootless Podman OCI container specification (ADR-0002, ADR-0004).
+//! Two-tier boot budget contracts and upstream OCI container engine specification (ADR-0002, ADR-0004).
 
 use std::fmt;
 use std::path::PathBuf;
@@ -14,6 +14,95 @@ pub const DEFAULT_STANDBY_RESUME_MAX_MS: u64 = 5_000;
 pub const CONTAINER_SOCKET_MOUNT: &str = "/run/xsim";
 /// In-container read-only APFS mount point for Apple's simulator runtime image.
 pub const CONTAINER_RUNTIME_MOUNT: &str = "/ios-mount";
+/// In-container mount point for the writable simulator runtime prefix overlay.
+pub const CONTAINER_PREFIX_MOUNT: &str = "/var/lib/xsim/prefix";
+
+/// Upstream OCI container engine supported by `xsim` (no custom `userns`/`bwrap` sandbox runtime).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContainerEngine {
+    /// Rootless `podman` (default engine).
+    #[default]
+    Podman,
+    /// `docker` daemon (first-class supported option running the same signed OCI image).
+    Docker,
+}
+
+impl ContainerEngine {
+    /// Return canonical lowercase identifier used in config files and `--engine`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Podman => "podman",
+            Self::Docker => "docker",
+        }
+    }
+
+    /// Return the upstream CLI binary name for invoking this engine.
+    #[must_use]
+    pub const fn binary_name(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// Parse `--engine` / persisted config value, rejecting custom or unsupported runtimes.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeSpecError::UnsupportedEngine`] if `raw` is not `"podman"` or `"docker"`.
+    pub fn parse_name(raw: &str) -> Result<Self, RuntimeSpecError> {
+        match raw.trim() {
+            "podman" => Ok(Self::Podman),
+            "docker" => Ok(Self::Docker),
+            other => Err(RuntimeSpecError::UnsupportedEngine(other.to_owned())),
+        }
+    }
+}
+
+impl fmt::Display for ContainerEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Host probe snapshot describing locally installed upstream OCI engines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineProbe {
+    pub podman_available: bool,
+    pub docker_daemon_reachable: bool,
+}
+
+/// Onboarding or runtime selection result for choosing `Podman` vs `Docker`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineSelection {
+    /// Run cleanly with the resolved upstream engine.
+    UseEngine(ContainerEngine),
+    /// `podman` is absent while `docker` daemon (`docker info`) is reachable; ask the user to use `docker` or install `podman`.
+    PromptUseDockerOrInstallPodman,
+    /// Neither engine is available; prompt to install `podman` (`sudo` in CLI setup, 1-click `pkexec` in GPUI `xtoolbox`).
+    PromptInstallPodman,
+}
+
+/// Resolve container engine following ADR-0002 onboarding precedence:
+/// `--engine` override → persisted config → `podman` default → `docker` prompt → install `podman`.
+#[must_use]
+pub const fn resolve_engine(
+    cli_override: Option<ContainerEngine>,
+    configured: Option<ContainerEngine>,
+    probe: EngineProbe,
+) -> EngineSelection {
+    if let Some(engine) = cli_override {
+        return EngineSelection::UseEngine(engine);
+    }
+    if let Some(engine) = configured {
+        return EngineSelection::UseEngine(engine);
+    }
+    if probe.podman_available {
+        return EngineSelection::UseEngine(ContainerEngine::Podman);
+    }
+    if probe.docker_daemon_reachable {
+        return EngineSelection::PromptUseDockerOrInstallPodman;
+    }
+    EngineSelection::PromptInstallPodman
+}
 
 /// Supported simulator boot modes under the two-tier boot contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,23 +142,27 @@ impl BootBudget {
     }
 }
 
-/// Rootless Podman OCI specification strictly scoped to Darling/iOS execution.
+/// Upstream OCI container specification strictly scoped to Darling/iOS execution.
 /// GPU devices and Xvfb remain on the host; communication occurs via sockets + FDs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PodmanContainerSpec {
+pub struct OciContainerSpec {
+    pub engine: ContainerEngine,
     pub image: String,
     pub session_id: String,
+    pub host_uid: u32,
+    pub host_gid: u32,
     pub runtime_mount: PathBuf,
     pub prefix_dir: PathBuf,
     pub host_socket_dir: PathBuf,
 }
 
-/// Errors validating a rootless Podman runtime specification.
+/// Errors validating an upstream OCI runtime specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeSpecError {
     EmptyField { field: &'static str },
     RelativePath { field: &'static str, path: PathBuf },
     InvalidSessionId(String),
+    UnsupportedEngine(String),
 }
 
 impl fmt::Display for RuntimeSpecError {
@@ -89,35 +182,55 @@ impl fmt::Display for RuntimeSpecError {
                     "invalid session id {id:?}: must be ASCII alphanumeric or '-'/'_'"
                 )
             }
+            Self::UnsupportedEngine(raw) => {
+                write!(
+                    f,
+                    "unsupported container engine {raw:?}: expected \"podman\" or \"docker\""
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for RuntimeSpecError {}
 
-impl PodmanContainerSpec {
-    /// Validate invariants and build rootless `podman run` arguments (no GPU device passthrough).
+impl OciContainerSpec {
+    /// Validate invariants and build `(program, argv)` for `Podman` or `Docker` without GPU passthrough.
     ///
     /// # Errors
     /// Returns [`RuntimeSpecError`] if identifiers are malformed or paths are relative.
-    pub fn to_podman_argv(&self) -> Result<Vec<String>, RuntimeSpecError> {
+    pub fn to_engine_command(&self) -> Result<(&'static str, Vec<String>), RuntimeSpecError> {
         self.validate()?;
         let name = format!("xsim-{}", self.session_id);
-        let sock_bind = format!(
-            "{}:{CONTAINER_SOCKET_MOUNT}:rw,Z",
-            self.host_socket_dir.display()
-        );
+        let sock_bind = match self.engine {
+            ContainerEngine::Podman => format!(
+                "{}:{CONTAINER_SOCKET_MOUNT}:rw,Z",
+                self.host_socket_dir.display()
+            ),
+            ContainerEngine::Docker => format!(
+                "{}:{CONTAINER_SOCKET_MOUNT}:rw",
+                self.host_socket_dir.display()
+            ),
+        };
         let runtime_bind = format!(
             "{}:{CONTAINER_RUNTIME_MOUNT}:ro",
             self.runtime_mount.display()
         );
-        let prefix_bind = format!("{}:/var/lib/xsim/prefix:rw", self.prefix_dir.display());
-        Ok(vec![
+        let prefix_bind = format!("{}:{CONTAINER_PREFIX_MOUNT}:rw", self.prefix_dir.display());
+        let mut argv = vec![
             "run".to_owned(),
             "--rm".to_owned(),
             "--name".to_owned(),
             name,
-            "--userns=keep-id".to_owned(),
+        ];
+        match self.engine {
+            ContainerEngine::Podman => argv.push("--userns=keep-id".to_owned()),
+            ContainerEngine::Docker => {
+                argv.push("--user".to_owned());
+                argv.push(format!("{}:{}", self.host_uid, self.host_gid));
+            }
+        }
+        argv.extend([
             "-v".to_owned(),
             sock_bind,
             "-v".to_owned(),
@@ -125,7 +238,8 @@ impl PodmanContainerSpec {
             "-v".to_owned(),
             prefix_bind,
             self.image.clone(),
-        ])
+        ]);
+        Ok((self.engine.binary_name(), argv))
     }
 
     fn validate(&self) -> Result<(), RuntimeSpecError> {
@@ -160,6 +274,19 @@ impl PodmanContainerSpec {
 mod tests {
     use super::*;
 
+    fn sample_spec(engine: ContainerEngine) -> OciContainerSpec {
+        OciContainerSpec {
+            engine,
+            image: "ghcr.io/stackflip/xsim-runtime:wave6.27e".to_owned(),
+            session_id: "ios26-01".to_owned(),
+            host_uid: 1000,
+            host_gid: 1000,
+            runtime_mount: PathBuf::from("/tmp/ios-mount"),
+            prefix_dir: PathBuf::from("/tmp/prefix"),
+            host_socket_dir: PathBuf::from("/tmp/sockets"),
+        }
+    }
+
     #[test]
     fn enforces_two_tier_boot_budgets() {
         let budget = BootBudget::default();
@@ -170,44 +297,108 @@ mod tests {
     }
 
     #[test]
-    fn builds_rootless_podman_argv_without_gpu_devices() {
-        let spec = PodmanContainerSpec {
-            image: "ghcr.io/stackflip/xsim-runtime:wave6.27e".to_owned(),
-            session_id: "ios26-01".to_owned(),
-            runtime_mount: PathBuf::from("/tmp/ios-mount"),
-            prefix_dir: PathBuf::from("/tmp/prefix"),
-            host_socket_dir: PathBuf::from("/tmp/sockets"),
-        };
-        let argv = spec.to_podman_argv().unwrap();
-        assert!(argv.iter().any(|arg| arg == "--userns=keep-id"));
+    fn builds_podman_and_docker_argv_over_same_oci_image_without_gpu() {
+        let (pod_bin, pod_argv) = sample_spec(ContainerEngine::Podman)
+            .to_engine_command()
+            .unwrap();
+        assert_eq!(pod_bin, "podman");
+        assert!(pod_argv.iter().any(|arg| arg == "--userns=keep-id"));
         assert!(
-            !argv
+            pod_argv
+                .iter()
+                .any(|arg| arg == "/tmp/sockets:/run/xsim:rw,Z")
+        );
+        assert!(
+            !pod_argv
+                .iter()
+                .any(|arg| arg.contains("/dev/dri") || arg.contains("nvidia"))
+        );
+
+        let (doc_bin, doc_argv) = sample_spec(ContainerEngine::Docker)
+            .to_engine_command()
+            .unwrap();
+        assert_eq!(doc_bin, "docker");
+        assert!(doc_argv.windows(2).any(|w| w == ["--user", "1000:1000"]));
+        assert!(
+            doc_argv
+                .iter()
+                .any(|arg| arg == "/tmp/sockets:/run/xsim:rw")
+        );
+        assert!(!doc_argv.iter().any(|arg| arg == "--userns=keep-id"));
+        assert!(
+            !doc_argv
                 .iter()
                 .any(|arg| arg.contains("/dev/dri") || arg.contains("nvidia"))
         );
     }
 
     #[test]
-    fn rejects_invalid_session_ids_and_relative_paths() {
-        let spec = PodmanContainerSpec {
-            image: "ghcr.io/stackflip/xsim-runtime:wave6.27e".to_owned(),
+    fn resolves_engine_precedence_and_onboarding_prompts() {
+        let both = EngineProbe {
+            podman_available: true,
+            docker_daemon_reachable: true,
+        };
+        let docker_only = EngineProbe {
+            podman_available: false,
+            docker_daemon_reachable: true,
+        };
+        let neither = EngineProbe {
+            podman_available: false,
+            docker_daemon_reachable: false,
+        };
+
+        assert_eq!(
+            resolve_engine(
+                Some(ContainerEngine::Docker),
+                Some(ContainerEngine::Podman),
+                neither
+            ),
+            EngineSelection::UseEngine(ContainerEngine::Docker)
+        );
+        assert_eq!(
+            resolve_engine(None, Some(ContainerEngine::Docker), neither),
+            EngineSelection::UseEngine(ContainerEngine::Docker)
+        );
+        assert_eq!(
+            resolve_engine(None, None, both),
+            EngineSelection::UseEngine(ContainerEngine::Podman)
+        );
+        assert_eq!(
+            resolve_engine(None, None, docker_only),
+            EngineSelection::PromptUseDockerOrInstallPodman
+        );
+        assert_eq!(
+            resolve_engine(None, None, neither),
+            EngineSelection::PromptInstallPodman
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_engines_invalid_ids_and_relative_paths() {
+        assert_eq!(
+            ContainerEngine::parse_name("bwrap"),
+            Err(RuntimeSpecError::UnsupportedEngine("bwrap".to_owned()))
+        );
+        assert_eq!(
+            ContainerEngine::parse_name("docker"),
+            Ok(ContainerEngine::Docker)
+        );
+
+        let bad_id = OciContainerSpec {
             session_id: "../bad".to_owned(),
-            runtime_mount: PathBuf::from("/tmp/ios-mount"),
-            prefix_dir: PathBuf::from("/tmp/prefix"),
-            host_socket_dir: PathBuf::from("/tmp/sockets"),
+            ..sample_spec(ContainerEngine::Podman)
         };
         assert!(matches!(
-            spec.to_podman_argv(),
+            bad_id.to_engine_command(),
             Err(RuntimeSpecError::InvalidSessionId(_))
         ));
 
-        let rel = PodmanContainerSpec {
-            session_id: "good".to_owned(),
+        let rel = OciContainerSpec {
             runtime_mount: PathBuf::from("relative/mount"),
-            ..spec
+            ..sample_spec(ContainerEngine::Docker)
         };
         assert!(matches!(
-            rel.to_podman_argv(),
+            rel.to_engine_command(),
             Err(RuntimeSpecError::RelativePath {
                 field: "runtime_mount",
                 ..

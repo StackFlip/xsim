@@ -7,13 +7,15 @@ use serde::Serialize;
 use xsim_core::env::XsimPaths;
 use xsim_core::pins::ForkManifest;
 use xsim_gpud::{GpudConfig, VulkanBackend};
-use xsim_runtime::{BootBudget, PodmanContainerSpec};
+use xsim_runtime::{BootBudget, ContainerEngine, OciContainerSpec};
 use xsim_serve::{FRAME_MAGIC, VideoCodec};
 use xsim_simctl::{DeviceListJson, SimctlCommand, parse_simctl_args};
 use xsim_viewer::{PresentMode, TargetFpsTier, ViewerConfig};
 
 /// Exit code returned when a valid Stage 4.2+ command is not yet wired to a live runtime.
 pub const EXIT_UNIMPLEMENTED: i32 = 2;
+/// Standard BSD `EX_USAGE` exit code for malformed CLI arguments or flags.
+pub const EXIT_USAGE: i32 = 64;
 
 const PINNED_FORKS_TOML: &str = include_str!("../../../pins/forks.toml");
 
@@ -45,23 +47,36 @@ struct DoctorReport {
     pinned_forks: usize,
     viewer_default_fps: u16,
     gpud_async_queue_depth: u8,
-    podman_preview_image: String,
+    container_engine: &'static str,
+    oci_preview_image: String,
     codecs: [String; 2],
 }
 
 /// Dispatch CLI arguments (excluding `argv[0]`) against an explicit environment map.
 #[must_use]
 pub fn run_cli(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutcome {
-    let Some((cmd, rest)) = args.split_first() else {
+    let (engine_override, cleaned_args) = match extract_engine_flag(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            return CliOutcome {
+                exit_code: EXIT_USAGE,
+                stdout: String::new(),
+                stderr: format!("{msg}\n"),
+            };
+        }
+    };
+    let engine = engine_override.unwrap_or_default();
+    let Some((cmd, rest)) = cleaned_args.split_first() else {
         return CliOutcome {
             exit_code: 1,
             stdout: String::new(),
-            stderr: "usage: xsim <version|doctor|simctl|gpud|serve|viewer> [args]\n".to_owned(),
+            stderr: "usage: xsim [--engine podman|docker] <version|doctor|simctl|gpud|serve|viewer> [args]\n"
+                .to_owned(),
         };
     };
     match cmd.as_str() {
         "version" => handle_version(rest),
-        "doctor" => handle_doctor(rest, env_vars),
+        "doctor" => handle_doctor(rest, env_vars, engine),
         "simctl" => handle_simctl(rest),
         "gpud" | "serve" | "viewer" => CliOutcome {
             exit_code: EXIT_UNIMPLEMENTED,
@@ -76,6 +91,29 @@ pub fn run_cli(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutco
             stderr: format!("unknown xsim subcommand: {cmd}\n"),
         },
     }
+}
+
+fn extract_engine_flag(args: &[String]) -> Result<(Option<ContainerEngine>, Vec<String>), String> {
+    let mut engine = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut idx = 0_usize;
+    while let Some(arg) = args.get(idx) {
+        if let Some(raw) = arg.strip_prefix("--engine=") {
+            engine = Some(ContainerEngine::parse_name(raw).map_err(|err| err.to_string())?);
+            idx = idx.saturating_add(1);
+        } else if arg == "--engine" {
+            let next_idx = idx.saturating_add(1);
+            let Some(val) = args.get(next_idx) else {
+                return Err("missing value after --engine (expected podman or docker)".to_owned());
+            };
+            engine = Some(ContainerEngine::parse_name(val).map_err(|err| err.to_string())?);
+            idx = next_idx.saturating_add(1);
+        } else {
+            rest.push(arg.clone());
+            idx = idx.saturating_add(1);
+        }
+    }
+    Ok((engine, rest))
 }
 
 fn handle_version(args: &[String]) -> CliOutcome {
@@ -114,12 +152,16 @@ fn handle_version(args: &[String]) -> CliOutcome {
     }
 }
 
-fn handle_doctor(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutcome {
+fn handle_doctor(
+    args: &[String],
+    env_vars: &BTreeMap<String, String>,
+    engine: ContainerEngine,
+) -> CliOutcome {
     if args != ["--json"] {
         return CliOutcome {
             exit_code: 1,
             stdout: String::new(),
-            stderr: "usage: xsim doctor --json\n".to_owned(),
+            stderr: "usage: xsim doctor --json [--engine podman|docker]\n".to_owned(),
         };
     }
     let paths = match XsimPaths::from_env_map(env_vars) {
@@ -139,6 +181,21 @@ fn handle_doctor(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOut
             stderr: "invalid embedded pins/forks.toml\n".to_owned(),
         };
     };
+    match build_doctor_report(&paths, &manifest, engine) {
+        Ok(report) => json_ok(&report),
+        Err(msg) => CliOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("{msg}\n"),
+        },
+    }
+}
+
+fn build_doctor_report(
+    paths: &XsimPaths,
+    manifest: &ForkManifest,
+    engine: ContainerEngine,
+) -> Result<DoctorReport, &'static str> {
     let budget = BootBudget::default();
     let viewer = ViewerConfig {
         serve_socket: paths.state_dir.join("serve.sock"),
@@ -148,22 +205,23 @@ fn handle_doctor(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOut
         window_title: "xsim".to_owned(),
     };
     let gpud = GpudConfig::product_defaults(paths.state_dir.clone(), VulkanBackend::HardwareDmaBuf);
-    let container = PodmanContainerSpec {
+    let container = OciContainerSpec {
+        engine,
         image: format!("ghcr.io/stackflip/xsim-runtime:{}", manifest.milestone),
         session_id: "doctor-check".to_owned(),
+        host_uid: 1000,
+        host_gid: 1000,
         runtime_mount: paths.runtimes_dir.join("ios26.5"),
         prefix_dir: paths.state_dir.join("prefixes/default"),
         host_socket_dir: paths.state_dir.join("sock"),
     };
-    if viewer.validate().is_err() || gpud.validate().is_err() || container.to_podman_argv().is_err()
+    if viewer.validate().is_err()
+        || gpud.validate().is_err()
+        || container.to_engine_command().is_err()
     {
-        return CliOutcome {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "xsim doctor configuration check failed\n".to_owned(),
-        };
+        return Err("xsim doctor configuration check failed");
     }
-    let report = DoctorReport {
+    Ok(DoctorReport {
         ok: true,
         apple_store: paths.apple_store.display().to_string(),
         runtimes_dir: paths.runtimes_dir.display().to_string(),
@@ -173,13 +231,13 @@ fn handle_doctor(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOut
         pinned_forks: manifest.forks.len(),
         viewer_default_fps: viewer.fps_tier.as_hz(),
         gpud_async_queue_depth: gpud.max_in_flight_submits,
-        podman_preview_image: container.image,
+        container_engine: engine.as_str(),
+        oci_preview_image: container.image,
         codecs: [
             format!("{:?}", VideoCodec::AvccH264),
             format!("{:?}", VideoCodec::Mjpeg),
         ],
-    };
-    json_ok(&report)
+    })
 }
 
 fn handle_simctl(args: &[String]) -> CliOutcome {
@@ -187,7 +245,7 @@ fn handle_simctl(args: &[String]) -> CliOutcome {
         Ok(cmd) => cmd,
         Err(err) => {
             return CliOutcome {
-                exit_code: 64,
+                exit_code: EXIT_USAGE,
                 stdout: String::new(),
                 stderr: format!("simctl error: {err}\n"),
             };
