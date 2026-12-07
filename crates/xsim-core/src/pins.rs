@@ -159,8 +159,8 @@ mod tests {
 
     #[test]
     fn rejects_invalid_sha_wrong_schema_and_missing_fork() {
-        let bad_sha =
-            CHECKED_IN_FORKS.replace("4d3c65e393341cfe82cd3c304df7d1ae1eeebc8c", "not-a-sha");
+        let manifest = ForkManifest::parse_toml(CHECKED_IN_FORKS).unwrap();
+        let bad_sha = CHECKED_IN_FORKS.replace(&manifest.forks[0].commit, "not-a-sha");
         assert!(matches!(
             ForkManifest::parse_toml(&bad_sha),
             Err(PinError::InvalidCommitSha { .. })
