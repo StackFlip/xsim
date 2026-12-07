@@ -8,9 +8,10 @@ Keep the transitive tree minimal and respect crate-level license boundaries
 
 | Crate | Pulled in by | Why |
 | --- | --- | --- |
-| `serde` `=1.0.229` (`derive`) | `xsim-core`, `xsim-simctl`, `xsim-runtime`, `xsim-serve`, `xsim-viewer`, `xsim-gpud`, `xsim-cli` | Structured serialization for `pins/forks.toml`, `simctl --json`, refusal ledger, and config structs. |
-| `serde_json` `=1.0.154` | `xsim-core`, `xsim-simctl`, `xsim-cli` | Deterministic JSON parsing and output matching macOS `xcrun simctl` schemas and CLI diagnostics. |
-| `toml` `=1.1.2` | `xsim-core` | Reading and validating [pins/forks.toml](../pins/forks.toml) and runtime manifests. |
+| `serde` `=1.0.229` (`derive`) | `xsim-core`, `xsim-simctl`, `xsim-runtime`, `xsim-serve`, `xsim-viewer`, `xsim-gpud`, `xsim-cli` | Structured serialization for `pins/forks.toml`, `adapters/MANIFEST.toml`, `simctl --json`, refusal ledger, and config structs. |
+| `serde_json` `=1.0.154` | `xsim-simctl`, `xsim-cli` | Deterministic JSON parsing and output matching macOS `xcrun simctl` schemas and CLI diagnostics. |
+| `sha2` `=0.10.9` | `xsim-core` | Pure-Rust streaming SHA-256 verification for `adapters/MANIFEST.toml` and staged container artifacts. |
+| `toml` `=1.1.2` | `xsim-core` | Reading and validating [pins/forks.toml](../pins/forks.toml), [adapters/MANIFEST.toml](../adapters/MANIFEST.toml), and runtime manifests. |
 
 ## Planned Dependencies (Future Stage 4.1c–4.4 Milestones)
 

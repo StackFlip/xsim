@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
-//! Core path contracts, upstream fork pin validation, and 3-Tier compatibility ledger.
+//! Core path contracts, upstream fork pin validation, adapter inventory, and 3-Tier compatibility ledger.
 
+pub mod adapters;
 pub mod compat;
 pub mod env;
 pub mod pins;

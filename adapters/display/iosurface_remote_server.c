@@ -1,0 +1,652 @@
+/* Host CPU implementation of the decoded iOS Simulator IOSurface.Remote
+ * requests. XPC and Mach transport are real; MemoryObject uses the explicitly
+ * tagged POSIX compatibility contract, rather than Apple's shmem wire type. */
+#include "iosurface_cpu.h"
+#include "protocol.h"
+#include "xpc_abi.h"
+#include "bootstrap_legacy.h"
+
+extern const void *IOSurfaceCreate(const void *);
+extern const void *IOSurfaceLookupFromMachPort(uint32_t);
+extern uint32_t IOSurfaceCreateMachPort(const void *);
+extern uint32_t IOSurfaceGetID(const void *), IOSurfaceGetSeed(const void *);
+extern uint32_t IOSurfaceGetPixelFormat(const void *);
+extern unsigned long IOSurfaceGetWidth(const void *), IOSurfaceGetHeight(const void *);
+extern unsigned long IOSurfaceGetBytesPerRow(const void *), IOSurfaceGetBytesPerElement(const void *), IOSurfaceGetAllocSize(const void *);
+extern int IOSurfaceLock(const void *, uint32_t, uint32_t *);
+extern int IOSurfaceUnlock(const void *, uint32_t, uint32_t *);
+extern const void *IOCFUnserializeBinary(const char *, unsigned long, const void *, unsigned long, const void **);
+extern unsigned long CFGetTypeID(const void *), CFDictionaryGetTypeID(void), CFStringGetTypeID(void);
+extern void CFRelease(const void *);
+extern const void *IOCFSerialize(const void *, unsigned long);
+extern const unsigned char *CFDataGetBytePtr(const void *);
+extern long CFDataGetLength(const void *);
+extern void *CFDictionaryCreateMutable(const void *, long, const void *, const void *);
+extern const void *CFDictionaryGetValue(const void *, const void *);
+extern void CFDictionarySetValue(void *, const void *, const void *);
+extern void CFDictionaryRemoveValue(void *, const void *);
+extern void CFDictionaryRemoveAllValues(void *);
+extern void CFDictionaryApplyFunction(const void *, void (*)(const void *, const void *, void *), void *);
+extern const void *CFStringCreateWithCString(const void *, const char *, uint32_t);
+extern unsigned char CFStringGetCString(const void *, char *, long, uint32_t);
+extern unsigned char CFEqual(const void *, const void *);
+extern const void *kCFBooleanTrue;
+extern const unsigned char kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks;
+extern const unsigned char _xpc_type_data, _xpc_type_uint64;
+extern const char *xpc_dictionary_get_string(xpc_object_t, const char *);
+#ifdef XSIM_REMOTE_PROPERTIES_DIAGNOSTIC
+extern void CFShow(const void *);
+#endif
+extern void *calloc(size_t, size_t);
+extern void free(void *);
+extern char *getenv(const char *);
+extern int printf(const char *, ...), fflush(void *), strcmp(const char *, const char *);
+extern uint32_t bootstrap_port, mach_task_self_;
+extern int bootstrap_register(uint32_t, const char *, uint32_t);
+extern int mach_port_deallocate(uint32_t, uint32_t);
+extern void exit(int) __attribute__((noreturn));
+#ifdef XSIM_REMOTE_NAMESPACE_DIAGNOSTIC
+extern int bootstrap_look_up(uint32_t, const char *, uint32_t *);
+extern int task_get_special_port(uint32_t, int, uint32_t *), getpid(void);
+extern int task_set_special_port(uint32_t, int, uint32_t);
+extern int mach_port_type(uint32_t, uint32_t, uint32_t *);
+extern int pause(void);
+extern unsigned getuid(void), geteuid(void);
+
+static void namespace_lookup(const char *stage, uint32_t context,
+                             const char *name, uint32_t listener_port)
+{
+    uint32_t public_port = 0, raw_port = 0, listener_type = 0;
+    int public_result = bootstrap_look_up(context, name, &public_port);
+    int raw_result = xsim_bootstrap_legacy_lookup(context, name, &raw_port);
+    int type_result = mach_port_type(mach_task_self_, listener_port, &listener_type);
+    printf("IOSurface.Remote namespace stage=%s pid=%d uid=%u euid=%u context=%u listener=%u type=%d/0x%x public=%d/%u raw=%d/%u same_listener=%d/%d\n",
+           stage, getpid(), getuid(), geteuid(), context, listener_port,
+           type_result, listener_type, public_result, public_port, raw_result, raw_port,
+           !public_result && public_port == listener_port,
+           !raw_result && raw_port == listener_port); fflush(0);
+    if (public_port) mach_port_deallocate(mach_task_self_, public_port);
+    if (raw_port) mach_port_deallocate(mach_task_self_, raw_port);
+}
+#endif
+
+#define BAD_ARGUMENT 0xe00002c2u
+#define UNSUPPORTED 0xe00002c7u
+#define NO_MEMORY 0xe00002bdu
+#define NOT_FOUND 0xe00002c0u
+#define BUSY 0xe00002d5u
+#ifndef XSIM_IOSURFACE_POOL_MAX_BYTES
+#define XSIM_IOSURFACE_POOL_MAX_BYTES (1024ULL * 1024ULL * 1024ULL)
+#endif
+
+struct Peer;
+struct Allocation {
+    const void *surface;
+    struct Allocation *next;
+    struct Peer *lock_owner;
+    uint32_t id, references, lock_options;
+    uint64_t bytes;
+    uint64_t use_count;
+    uint32_t purgeable_state;  /* IOSurfacePurgeableState set via method 13 */
+    void *values;              /* CF dictionary set through methods 9, 11 and 12 */
+    xpc_object_t attachments;  /* validated bulk attachment fields from method 20 */
+};
+struct Reference { struct Reference *next; struct Allocation *allocation; unsigned count; uint64_t use_count[2]; };
+struct Peer { xpc_connection_t connection; struct Reference *references; };
+static struct Allocation *allocations;
+static uint64_t allocated_bytes;
+static int diagnostic;
+static int quiet_logging;
+
+static struct Allocation *find(uint32_t id)
+{
+    for (struct Allocation *a = allocations; a; a = a->next) if (a->id == id) return a;
+    return 0;
+}
+
+static struct Reference *reference(struct Peer *peer, struct Allocation *allocation)
+{
+    for (struct Reference *r = peer->references; r; r = r->next)
+        if (r->allocation == allocation) return r;
+    return 0;
+}
+
+static int add_reference(struct Peer *peer, struct Allocation *allocation)
+{
+    struct Reference *r = reference(peer, allocation);
+    if (!r) {
+        r = calloc(1, sizeof(*r));
+        if (!r) return -1;
+        r->allocation = allocation; r->next = peer->references; peer->references = r;
+    }
+    ++r->count; ++allocation->references;
+    return 0;
+}
+
+static void release_reference(struct Peer *peer, struct Reference *r)
+{
+    struct Allocation *a = r->allocation;
+    if (--r->count == 0) {
+        uint64_t held = r->use_count[0] + r->use_count[1];
+        a->use_count = a->use_count > held ? a->use_count - held : 0;
+        struct Reference **link = &peer->references;
+        while (*link != r) link = &(*link)->next;
+        *link = r->next; free(r);
+    }
+    if (--a->references == 0) {
+        struct Allocation **link = &allocations;
+        while (*link != a) link = &(*link)->next;
+        *link = a->next; allocated_bytes -= a->bytes;
+        if (a->values) CFRelease(a->values);
+        if (a->attachments) xpc_release(a->attachments);
+        CFRelease(a->surface); free(a);
+    }
+}
+
+/* Values and bulk attachments are surface metadata kept by this host. The
+ * request and reply keys follow the original simulator IOSurface client:
+ * _IOSurfaceClientSetValue (method 9) serializes {key, value} or
+ * {isSetValues: true, value: dictionary}; _IOSurfaceClientCopyAllValues (10)
+ * deserializes the reply's PropertiesDictionary; _IOSurfaceClientRemoveValue
+ * sends PropertyKey (11) or nothing for all values (12). */
+static const void *key_string, *value_string, *set_values_string;
+
+static void *values(struct Allocation *a)
+{
+    if (!a->values) a->values = CFDictionaryCreateMutable(0, 0, &kCFTypeDictionaryKeyCallBacks,
+                                                          &kCFTypeDictionaryValueCallBacks);
+    return a->values;
+}
+
+static void merge_value(const void *key, const void *value, void *target)
+{
+    CFDictionarySetValue(target, key, value);
+}
+
+static uint32_t set_value(struct Allocation *a, xpc_object_t request)
+{
+    size_t length = 0;
+    const char *data = xpc_dictionary_get_data(request, "PropertiesDictionary", &length);
+    if (!data || !length || length > 65536) return BAD_ARGUMENT;
+    const void *error = 0;
+    const void *update = IOCFUnserializeBinary(data, length, 0, 0, &error);
+    if (error) CFRelease(error);
+    if (!update) return BAD_ARGUMENT;
+    uint32_t result = BAD_ARGUMENT;
+    if (CFGetTypeID(update) == CFDictionaryGetTypeID()) {
+        const void *key = CFDictionaryGetValue(update, key_string);
+        const void *value = CFDictionaryGetValue(update, value_string);
+        const void *set_all = CFDictionaryGetValue(update, set_values_string);
+        if (key && value && CFGetTypeID(key) == CFStringGetTypeID()) {
+            if (!values(a)) result = NO_MEMORY;
+            else { CFDictionarySetValue(a->values, key, value); result = 0; }
+        } else if (!key && set_all && CFEqual(set_all, kCFBooleanTrue) && value &&
+                   CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+            if (!values(a)) result = NO_MEMORY;
+            else { CFDictionaryApplyFunction(value, merge_value, a->values); result = 0; }
+        }
+    }
+    CFRelease(update);
+    return result;
+}
+
+static uint32_t copy_values(struct Allocation *a, xpc_object_t reply)
+{
+    if (!a->values) return 0;
+    const void *data = IOCFSerialize(a->values, 1);
+    if (!data) return NO_MEMORY;
+    xpc_dictionary_set_data(reply, "PropertiesDictionary", CFDataGetBytePtr(data),
+                            (size_t)CFDataGetLength(data));
+    CFRelease(data);
+    return 0;
+}
+
+static uint32_t remove_value(struct Allocation *a, xpc_object_t request, int all)
+{
+    if (all) { if (a->values) CFDictionaryRemoveAllValues(a->values); return 0; }
+    const char *name = xpc_dictionary_get_string(request, "PropertyKey");
+    if (!name) return BAD_ARGUMENT;
+    const void *key = CFStringCreateWithCString(0, name, 0x08000100u);
+    if (!key) return NO_MEMORY;
+    if (a->values) CFDictionaryRemoveValue(a->values, key);
+    CFRelease(key);
+    return 0;
+}
+
+/* Field names, XPC types and exact data lengths from the original client's
+ * _ioSurfaceSerializeBulkAttachmentsToXPCDictionary. Method 20 stores the
+ * fields present in the request; method 21 returns every stored field. */
+static const char *const bulk_data[] = {"CleanAperture", "PixelAspectRatio", "MasteringDisplayColorVolume",
+                                        "GammaLevel", "EDRFactor", "ContentLightLevelInfo"};
+static const size_t bulk_data_length[] = {0x28, 0x18, 0x20, 8, 8, 8};
+static const char *const bulk_number[] = {"FieldCount", "FieldDetail", "YCbCrMatrixIndex", "ColorPrimariesIndex",
+                                          "TransferFunctionIndex", "ChromaLocationTopField",
+                                          "ChromaLocationBottomField", "ChromaSubsampling", "PremultipliedAlpha"};
+#define BULK_DATA_COUNT (sizeof(bulk_data) / sizeof(*bulk_data))
+#define BULK_NUMBER_COUNT (sizeof(bulk_number) / sizeof(*bulk_number))
+
+static uint32_t set_attachments(struct Allocation *a, xpc_object_t request)
+{
+    for (unsigned i = 0; i < BULK_DATA_COUNT; ++i) {
+        xpc_object_t field = xpc_dictionary_get_value(request, bulk_data[i]);
+        size_t length = 0;
+        if (field && (xpc_get_type(field) != &_xpc_type_data ||
+                      !xpc_dictionary_get_data(request, bulk_data[i], &length) ||
+                      length != bulk_data_length[i])) return BAD_ARGUMENT;
+    }
+    for (unsigned i = 0; i < BULK_NUMBER_COUNT; ++i) {
+        xpc_object_t field = xpc_dictionary_get_value(request, bulk_number[i]);
+        if (field && xpc_get_type(field) != &_xpc_type_uint64) return BAD_ARGUMENT;
+    }
+    if (!a->attachments && !(a->attachments = xpc_dictionary_create(0, 0, 0))) return NO_MEMORY;
+    for (unsigned i = 0; i < BULK_DATA_COUNT + BULK_NUMBER_COUNT; ++i) {
+        const char *name = i < BULK_DATA_COUNT ? bulk_data[i] : bulk_number[i - BULK_DATA_COUNT];
+        xpc_object_t field = xpc_dictionary_get_value(request, name);
+        if (field) xpc_dictionary_set_value(a->attachments, name, field);
+    }
+    return 0;
+}
+
+static uint32_t copy_attachments(struct Allocation *a, xpc_object_t reply)
+{
+    if (!a->attachments) return 0;
+    for (unsigned i = 0; i < BULK_DATA_COUNT + BULK_NUMBER_COUNT; ++i) {
+        const char *name = i < BULK_DATA_COUNT ? bulk_data[i] : bulk_number[i - BULK_DATA_COUNT];
+        xpc_object_t field = xpc_dictionary_get_value(a->attachments, name);
+        if (field) xpc_dictionary_set_value(reply, name, field);
+    }
+    return 0;
+}
+
+static void state(xpc_object_t reply, struct Allocation *a)
+{
+    struct xsim_surface_memory memory;
+    if (xsim_iosurface_copy_memory(a->surface, &memory)) return;
+    /* Exact decoded state offsets. Unknown fields remain zero and planar/GPU
+     * controls return unsupported. This is a packed, CPU-backed allocation. */
+    uint32_t value[18] = {0};
+    value[1] = a->id;
+    value[2] = (uint32_t)IOSurfaceGetAllocSize(a->surface);
+    value[3] = (uint32_t)IOSurfaceGetWidth(a->surface);
+    value[4] = (uint32_t)IOSurfaceGetHeight(a->surface);
+    value[5] = (uint32_t)IOSurfaceGetBytesPerRow(a->surface);
+    value[6] = memory.pixel_offset;
+    value[7] = IOSurfaceGetPixelFormat(a->surface);
+    value[10] = (uint32_t)IOSurfaceGetBytesPerElement(a->surface); value[11] = 1; value[12] = 1;
+    value[13] = IOSurfaceGetSeed(a->surface);
+    xpc_dictionary_set_data(reply, "SurfaceState", value, sizeof(value));
+}
+
+static uint32_t memory_reply(xpc_object_t reply, struct Allocation *a)
+{
+    struct xsim_surface_memory memory;
+    if (xsim_iosurface_copy_memory(a->surface, &memory)) return BAD_ARGUMENT;
+    xpc_object_t descriptor = xpc_dictionary_create(0, 0, 0);
+    if (!descriptor) return NO_MEMORY;
+    xpc_dictionary_set_uint64(descriptor, "XsimPOSIXSharedMemory", 1);
+    xpc_dictionary_set_string(descriptor, "Name", memory.name);
+    xpc_dictionary_set_uint64(descriptor, "Length", memory.mapping_bytes);
+    xpc_dictionary_set_value(reply, "MemoryObject", descriptor);
+    xpc_release(descriptor);
+    state(reply, a);
+    return 0;
+}
+
+static void copy_creation_property(const void *key, const void *value, void *target)
+{
+    if (!key || !value || CFGetTypeID(key) != CFStringGetTypeID()) return;
+    char name[256];
+    if (CFStringGetCString(key, name, (long)sizeof(name), 0x08000100u)) {
+        static const char *const geometry_keys[] = {
+            "IOSurfaceWidth",
+            "IOSurfaceHeight",
+            "IOSurfaceBytesPerElement",
+            "IOSurfaceBytesPerRow",
+            "IOSurfaceAllocSize",
+            "IOSurfacePixelFormat",
+            "IOSurfaceElementWidth",
+            "IOSurfaceElementHeight",
+            "IOSurfacePlaneInfo",
+            "IOSurfaceMemoryRegion",
+            "IOSurfaceIsGlobal",
+            "IOSurfaceCacheMode",
+            "IOSurfacePixelSizeCastingAllowed",
+            "IOSurfaceSubsampling",
+            "IOSurfaceAddress",
+            "IOSurfaceName",
+            "IOSurfacePoolName",
+            "IOSurfaceOffset",
+        };
+        for (unsigned i = 0; i < sizeof(geometry_keys) / sizeof(*geometry_keys); ++i) {
+            if (!strcmp(name, geometry_keys[i])) return;
+        }
+    }
+    CFDictionarySetValue(target, key, value);
+}
+
+static uint32_t create_or_lookup(struct Peer *peer, xpc_object_t request, xpc_object_t reply)
+{
+    const void *surface = 0;
+    const void *creation_properties = 0;
+    struct Allocation *a = 0;
+    xpc_object_t property = xpc_dictionary_get_value(request, "PropertiesDictionary");
+    if (xpc_dictionary_get_value(request, "ClientProvidedShmem")) return UNSUPPORTED;
+    if (property) {
+        size_t length = 0;
+        const char *data = xpc_dictionary_get_data(request, "PropertiesDictionary", &length);
+#ifdef XSIM_REMOTE_PROPERTIES_DIAGNOSTIC
+        printf("IOSurface.Remote allocation request properties_length=%llu serialized_hex=",
+               (unsigned long long)length);
+        if (data && length <= 65536)
+            for (size_t i = 0; i < length; ++i) printf("%02x", (unsigned char)data[i]);
+        printf("\n"); fflush(0);
+#endif
+        if (!data || !length || length > 65536) return BAD_ARGUMENT;
+        const void *error = 0;
+        const void *properties = IOCFUnserializeBinary(data, length, 0, 0, &error);
+#ifdef XSIM_REMOTE_PROPERTIES_DIAGNOSTIC
+        printf("IOSurface.Remote allocation decode properties=%p error=%p\n", properties, error); fflush(0);
+        if (properties) CFShow(properties);
+        if (error) CFShow(error);
+#endif
+        if (error) CFRelease(error);
+        if (!properties) return BAD_ARGUMENT;
+        if (CFGetTypeID(properties) == CFDictionaryGetTypeID()) {
+            surface = IOSurfaceCreate(properties);
+            creation_properties = properties;
+        } else {
+            CFRelease(properties);
+        }
+#ifdef XSIM_REMOTE_PROPERTIES_DIAGNOSTIC
+        printf("IOSurface.Remote allocation original_host_IOSurfaceCreate_return=%p dictionary=%d\n",
+               surface, creation_properties != 0); fflush(0);
+#endif
+        if (!surface) {
+            if (creation_properties) CFRelease(creation_properties);
+            return BAD_ARGUMENT;
+        }
+    } else if (xpc_dictionary_get_value(request, "LookupID")) {
+        uint64_t id = xpc_dictionary_get_uint64(request, "LookupID");
+        if (id > UINT32_MAX || !(a = find((uint32_t)id))) return NOT_FOUND;
+    } else {
+        uint32_t port = xpc_dictionary_copy_mach_send(request, "MachPort");
+        if (!port) return BAD_ARGUMENT;
+        surface = IOSurfaceLookupFromMachPort(port);
+        mach_port_deallocate(mach_task_self_, port);
+        if (!surface) return NOT_FOUND;
+        a = find(IOSurfaceGetID(surface));
+        if (a) { CFRelease(surface); surface = 0; }
+    }
+    if (!a) {
+        struct xsim_surface_memory memory;
+        if (xsim_iosurface_copy_memory(surface, &memory) ||
+            memory.mapping_bytes > XSIM_IOSURFACE_POOL_MAX_BYTES ||
+            allocated_bytes > XSIM_IOSURFACE_POOL_MAX_BYTES - memory.mapping_bytes) {
+            if (creation_properties) CFRelease(creation_properties);
+            CFRelease(surface); return NO_MEMORY;
+        }
+        a = calloc(1, sizeof(*a));
+        if (!a) {
+            if (creation_properties) CFRelease(creation_properties);
+            CFRelease(surface); return NO_MEMORY;
+        }
+        a->surface = surface; a->id = IOSurfaceGetID(surface); a->bytes = memory.mapping_bytes;
+        if (creation_properties) {
+            if (!values(a)) {
+                CFRelease(creation_properties);
+                CFRelease(a->surface);
+                free(a);
+                return NO_MEMORY;
+            }
+            CFDictionaryApplyFunction(creation_properties, copy_creation_property, a->values);
+            CFRelease(creation_properties);
+            creation_properties = 0;
+        }
+        a->next = allocations; allocations = a; allocated_bytes += a->bytes;
+    }
+    if (creation_properties) CFRelease(creation_properties);
+    if (add_reference(peer, a)) {
+        if (!a->references) {
+            allocations = a->next; allocated_bytes -= a->bytes;
+            if (a->values) CFRelease(a->values);
+            CFRelease(a->surface); free(a);
+        }
+        return NO_MEMORY;
+    }
+    uint32_t result = memory_reply(reply, a);
+    if (result) release_reference(peer, reference(peer, a));
+    return result;
+}
+
+static uint32_t handle_set_purgeable(struct Allocation *a, xpc_object_t request, xpc_object_t reply)
+{
+    xpc_object_t state_obj = xpc_dictionary_get_value(request, "NewState");
+    if (!state_obj || xpc_get_type(state_obj) != &_xpc_type_uint64) return BAD_ARGUMENT;
+    uint64_t new_state = xpc_dictionary_get_uint64(request, "NewState");
+    if (new_state > 3) return BAD_ARGUMENT;
+    uint32_t old_state = a->purgeable_state;
+    if (new_state != 3) a->purgeable_state = (uint32_t)new_state;
+    xpc_dictionary_set_uint64(reply, "OldState", old_state);
+    return 0;
+}
+
+static uint32_t handle_use_count(struct Allocation *a, struct Reference *r, uint64_t method,
+                                 xpc_object_t request, xpc_object_t reply)
+{
+    if (method == 17) {
+        xpc_dictionary_set_bool(reply, "IsInUse", a->use_count > 0);
+        return 0;
+    }
+    uint64_t cat = 0;
+    if (method == 22 || method == 23) {
+        xpc_object_t cat_obj = xpc_dictionary_get_value(request, "Category");
+        if (!cat_obj || xpc_get_type(cat_obj) != &_xpc_type_uint64) return BAD_ARGUMENT;
+        cat = xpc_dictionary_get_uint64(request, "Category");
+        if (cat >= 2) return BAD_ARGUMENT;
+    }
+    if (method == 15 || method == 22) {
+        ++r->use_count[cat];
+        ++a->use_count;
+        return 0;
+    }
+    if (r->use_count[cat] > 0) {
+        --r->use_count[cat];
+        if (a->use_count > 0) --a->use_count;
+    }
+    return 0;
+}
+
+static uint32_t handle(struct Peer *peer, xpc_object_t request, xpc_object_t reply)
+{
+    uint64_t method = xpc_dictionary_get_uint64(request, "Method");
+    if (!xpc_dictionary_get_value(request, "Method")) return BAD_ARGUMENT;
+    if (method == 0) {
+        if (xpc_dictionary_get_value(request, "XsimFinish") && (!diagnostic || allocated_bytes))
+            return BAD_ARGUMENT;
+        /* Masks and bounds decoded from the client's property accessors.
+         * No client-memory, planar, Metal or event capabilities are advertised. */
+        uint32_t limits[10] = {1, 4095, 63, XSIM_FRAME_MAX_BYTES,
+                              XSIM_FRAME_MAX_DIMENSION, XSIM_FRAME_MAX_DIMENSION, 0, 0, 0, 0};
+        xpc_dictionary_set_data(reply, "Limits", limits, sizeof(limits));
+        return 0;
+    }
+    if (method == 2) return create_or_lookup(peer, request, reply);
+    if (method != 3 && method != 4 && method != 5 &&
+        (method < 9 || method > 17) && (method < 20 || method > 23)) return UNSUPPORTED;
+    uint64_t id = xpc_dictionary_get_uint64(request, "SurfaceID");
+    struct Allocation *a = id <= UINT32_MAX ? find((uint32_t)id) : 0;
+    struct Reference *r = a ? reference(peer, a) : 0;
+    if (!a || !r) return NOT_FOUND;
+    if (method == 3) {
+        if (a->lock_owner == peer) return BUSY;
+        release_reference(peer, r); return 0;
+    }
+    if (method == 9) return set_value(a, request);
+    if (method == 10) return copy_values(a, reply);
+    if (method == 11 || method == 12) return remove_value(a, request, method == 12);
+    if ((method >= 15 && method <= 17) || method == 22 || method == 23)
+        return handle_use_count(a, r, method, request, reply);
+    if (method == 20) return set_attachments(a, request);
+    if (method == 21) return copy_attachments(a, reply);
+    if (method == 13) return handle_set_purgeable(a, request, reply);
+    if (method == 14) {
+        uint32_t port = IOSurfaceCreateMachPort(a->surface);
+        if (!port) return NO_MEMORY;
+        xpc_dictionary_set_mach_send(reply, "MachPort", port);
+        mach_port_deallocate(mach_task_self_, port);
+        return 0;
+    }
+    uint64_t options = xpc_dictionary_get_uint64(request, "Options");
+    if (options > 3) return BAD_ARGUMENT;
+    uint32_t seed = 0, result;
+    if (method == 4) {
+        if (a->lock_owner) return BUSY;
+        result = (uint32_t)IOSurfaceLock(a->surface, (uint32_t)options, &seed);
+        if (!result) { a->lock_owner = peer; a->lock_options = (uint32_t)options; }
+    } else {
+        if (a->lock_owner != peer) return BAD_ARGUMENT;
+        result = (uint32_t)IOSurfaceUnlock(a->surface, (uint32_t)options, &seed);
+        if (!result) a->lock_owner = 0;
+    }
+    if (!result) state(reply, a);
+    return result;
+}
+
+static void event(struct Peer *peer, xpc_object_t request)
+{
+#ifdef XSIM_REMOTE_NAMESPACE_DIAGNOSTIC
+    printf("IOSurface.Remote peer callback dictionary=%d connection=%d\n",
+           xpc_get_type(request) == &_xpc_type_dictionary,
+           xpc_get_type(request) == &_xpc_type_connection); fflush(0);
+#endif
+    if (xpc_get_type(request) != &_xpc_type_dictionary) {
+        while (peer->references) {
+            struct Allocation *a = peer->references->allocation;
+            if (a->lock_owner == peer) {
+                IOSurfaceUnlock(a->surface, a->lock_options, 0); a->lock_owner = 0;
+            }
+            release_reference(peer, peer->references);
+        }
+        /* XPC may deliver both interruption and invalidation. Its finalizer
+         * frees the peer only after the retained event block is disposed. */
+        return;
+    }
+    xpc_object_t reply = xpc_dictionary_create_reply(request);
+    int has_reply_port = reply != 0;
+    if (!reply) reply = xpc_dictionary_create(0, 0, 0);
+    uint32_t result = handle(peer, request, reply);
+    xpc_dictionary_set_uint64(reply, "ErrorCode", result);
+    if (!quiet_logging || result != 0 || diagnostic) {
+        printf("IOSurface.Remote method=%llu result=0x%x allocations=%llu\n",
+               (unsigned long long)xpc_dictionary_get_uint64(request, "Method"), result,
+               (unsigned long long)allocated_bytes); fflush(0);
+    }
+    /* Asynchronous releases carry no send-once reply port. Sending only when
+     * create_reply succeeds avoids manufacturing an unsolicited event. */
+    if (has_reply_port) xpc_connection_send_message(peer->connection, reply);
+    xpc_release(reply);
+    if (!result && diagnostic && xpc_dictionary_get_uint64(request, "XsimFinish") == 1) {
+        printf("IOSurface.Remote diagnostic cleanup complete\n"); fflush(0);
+        xpc_connection_send_barrier(peer->connection, ^{ exit(0); });
+    }
+}
+
+int main(int argc, char **argv)
+{
+    const char *name = "com.apple.IOSurface.Remote";
+    const char *quiet_env = getenv("XSIM_IOSURFACE_QUIET");
+    if (quiet_env && quiet_env[0] && strcmp(quiet_env, "0") != 0) quiet_logging = 1;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--service") && i + 1 < argc) {
+            name = argv[++i];
+        } else if (!strcmp(argv[i], "--diagnostic")) {
+            diagnostic = 1;
+        } else if (!strcmp(argv[i], "--quiet")) {
+            quiet_logging = 1;
+        } else {
+            printf("Usage: iosurface-remote-server [--service name] [--diagnostic] [--quiet]\n");
+            return 2;
+        }
+    }
+    key_string = CFStringCreateWithCString(0, "key", 0x08000100u);
+    value_string = CFStringCreateWithCString(0, "value", 0x08000100u);
+    set_values_string = CFStringCreateWithCString(0, "isSetValues", 0x08000100u);
+    if (!key_string || !value_string || !set_values_string) return 3;
+    dispatch_queue_t queue = dispatch_queue_create("org.xsim.IOSurface.Remote", 0);
+    xpc_connection_t listener = xpc_connection_create(0, queue);
+    if (!listener) return 3;
+    xpc_object_t endpoint = xpc_endpoint_create(listener);
+    uint32_t port = xpc_endpoint_copy_listener_port_4sim(endpoint);
+    uint32_t registration_context = 0;
+    int context_result;
+#ifdef XSIM_REMOTE_NAMESPACE_DIAGNOSTIC
+    if (getenv("XSIM_REMOTE_REGISTER_INHERITED_CONTEXT"))
+        context_result = task_get_special_port(mach_task_self_, 4, &registration_context);
+    else
+#endif
+        context_result = xsim_bootstrap_host_context(bootstrap_port, &registration_context);
+    int registration_result = context_result ? context_result :
+        port ? bootstrap_register(registration_context, name, port) : 4;
+#ifdef XSIM_REMOTE_NAMESPACE_DIAGNOSTIC
+    uint32_t repeated_context = 0;
+    int repeated_result = xsim_bootstrap_legacy_user_context(bootstrap_port, &repeated_context);
+    printf("IOSurface.Remote registration context=%u acquired=%d register=%d repeated=%d/%u same_context=%d\n",
+           registration_context, context_result, registration_result,
+           repeated_result, repeated_context,
+           !repeated_result && repeated_context == registration_context); fflush(0);
+    if (!registration_result) namespace_lookup("registered", registration_context, name, port);
+    if (!repeated_result) namespace_lookup("reacquired", repeated_context, name, port);
+    if (!registration_result && getenv("XSIM_REMOTE_EXPORT_BOOTSTRAP_CONTEXT")) {
+        int selected_result = task_set_special_port(mach_task_self_, 4, registration_context);
+        printf("IOSurface.Remote exported own task context=%u result=%d\n",
+               registration_context, selected_result); fflush(0);
+        if (selected_result) return 5;
+    }
+    if (repeated_context) mach_port_deallocate(mach_task_self_, repeated_context);
+#endif
+    if (registration_context) mach_port_deallocate(mach_task_self_, registration_context);
+    if (registration_result) return 4;
+    mach_port_deallocate(mach_task_self_, port); xpc_release(endpoint);
+    xpc_connection_set_event_handler(listener, ^(xpc_object_t connection) {
+#ifdef XSIM_REMOTE_NAMESPACE_DIAGNOSTIC
+        printf("IOSurface.Remote listener callback connection=%d dictionary=%d\n",
+               xpc_get_type(connection) == &_xpc_type_connection,
+               xpc_get_type(connection) == &_xpc_type_dictionary); fflush(0);
+#endif
+        if (xpc_get_type(connection) != &_xpc_type_connection) return;
+        struct Peer *peer = calloc(1, sizeof(*peer));
+        if (!peer) { xpc_connection_cancel(connection); return; }
+        peer->connection = connection;
+        xpc_connection_set_context(connection, peer);
+        xpc_connection_set_finalizer_f(connection, free);
+        xpc_connection_set_target_queue(connection, queue);
+        xpc_connection_set_event_handler(connection, ^(xpc_object_t request) { event(peer, request); });
+        xpc_connection_activate(connection);
+    });
+    xpc_connection_activate(listener);
+#ifdef XSIM_REMOTE_NAMESPACE_DIAGNOSTIC
+    uint32_t dedicated = 0, global_service = 0, owned_service = 0, active_context = 0;
+    int task_result = task_get_special_port(mach_task_self_, 4, &dedicated);
+    int global_result = bootstrap_look_up(bootstrap_port, name, &global_service);
+    int owned_result = task_result ? task_result : bootstrap_look_up(dedicated, name, &owned_service);
+    printf("IOSurface.Remote actual namespace pid=%d uid=%u euid=%u task=%u global=%u dedicated=%u task_result=%d global_lookup=%d/%u owned_lookup=%d/%u\n",
+           getpid(), getuid(), geteuid(), mach_task_self_, bootstrap_port, dedicated, task_result,
+           global_result, global_service, owned_result, owned_service); fflush(0);
+    if (global_service) mach_port_deallocate(mach_task_self_, global_service);
+    if (owned_service) mach_port_deallocate(mach_task_self_, owned_service);
+    int active_result = task_result ? task_result :
+        xsim_bootstrap_legacy_user_context(dedicated, &active_context);
+    printf("IOSurface.Remote activated context=%d/%u\n", active_result, active_context); fflush(0);
+    if (!active_result) namespace_lookup("activated", active_context, name, port);
+    if (active_context) mach_port_deallocate(mach_task_self_, active_context);
+    if (dedicated) mach_port_deallocate(mach_task_self_, dedicated);
+#endif
+    printf("IOSurface.Remote ready as %s with POSIX compatibility storage\n", name); fflush(0);
+#ifdef XSIM_REMOTE_NAMESPACE_DIAGNOSTIC
+    if (getenv("XSIM_REMOTE_MAIN_WAIT")) {
+        printf("IOSurface.Remote diagnostic main waiting through public pause\n"); fflush(0);
+        for (;;) pause();
+    }
+#endif
+    dispatch_main();
+}
