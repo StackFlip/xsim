@@ -1,0 +1,48 @@
+# xsim Cargo workspace.
+# Lints follow docs/STYLE.md; every member opts in with `[lints] workspace = true`.
+# Non-GPU crates declare `#![forbid(unsafe_code)]`; LGPL/GPL metal2vulkan code is
+# isolated strictly inside `crates/xsim-gpud`.
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+# The 70-line limit is set in clippy.toml.
+too_many_lines = "deny"
+
+[workspace.dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+toml = "=1.1.2"
+xsim-core = { path = "crates/xsim-core" }
+xsim-gpud = { path = "crates/xsim-gpud" }
+xsim-runtime = { path = "crates/xsim-runtime" }
+xsim-serve = { path = "crates/xsim-serve" }
+xsim-simctl = { path = "crates/xsim-simctl" }
+xsim-viewer = { path = "crates/xsim-viewer" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+strip = true
