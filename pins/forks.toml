@@ -1,0 +1,84 @@
+# Exact pinned StackFlip upstream forks synced through Wave 6.27e.
+# Never reference private lab clones or local cache paths from xsim code.
+schema_version = 1
+milestone = "xsim-wave6.27e"
+
+[[forks]]
+name = "darling"
+repo = "https://github.com/StackFlip/darling.git"
+upstream = "https://github.com/darlinghq/darling.git"
+branch = "xsim"
+tag = "xsim-wave6.27e"
+commit = "4d3c65e393341cfe82cd3c304df7d1ae1eeebc8c"
+license = "GPL-3.0"
+role = "Top-level Darling superproject, mldr bounds/stack patches & submodule pins"
+
+[[forks]]
+name = "darlingserver"
+repo = "https://github.com/StackFlip/darlingserver.git"
+upstream = "https://github.com/darlinghq/darlingserver.git"
+branch = "xsim"
+tag = "xsim-wave6.27e"
+commit = "603c10577c573fbf78b046dcd9797447339cbb94"
+license = "GPL-3.0"
+role = "Userspace Mach/BSD server, sandbox tokens, workloop & Wave 6.27e fixes"
+
+[[forks]]
+name = "darling-xnu"
+repo = "https://github.com/StackFlip/darling-xnu.git"
+upstream = "https://github.com/darlinghq/darling-xnu.git"
+branch = "xsim"
+tag = "xsim-wave6.27e"
+commit = "7422177a9c44ade5663dc403466baf2d34b4a1f6"
+license = "GPL-3.0"
+role = "libsystem_kernel emulation, guarded FDs, work_interval_ctl & PF_ROUTE/NECP networking"
+
+[[forks]]
+name = "darling-dyld"
+repo = "https://github.com/StackFlip/darling-dyld.git"
+upstream = "https://github.com/darlinghq/darling-dyld.git"
+branch = "xsim"
+tag = "xsim-wave6.27e"
+commit = "813f8e1c297a5beb5e2f02807b952cb30df1a678"
+license = "GPL-3.0"
+role = "Dynamic linker with simulator library interposition policy preserved"
+
+[[forks]]
+name = "darling-libkqueue"
+repo = "https://github.com/StackFlip/darling-libkqueue.git"
+upstream = "https://github.com/darlinghq/darling-libkqueue.git"
+branch = "xsim"
+tag = "xsim-wave6.27e"
+commit = "a9a1dd0f458bc15695549c72e1fb66889be83d37"
+license = "BSD-2-Clause"
+role = "Wait-free bitset fd map, direct-syscall vnode/fs & EVFILT_SOCK/READ/WRITE fixes"
+
+[[forks]]
+name = "darling-libplatform"
+repo = "https://github.com/StackFlip/darling-libplatform.git"
+upstream = "https://github.com/darlinghq/darling-libplatform.git"
+branch = "xsim"
+tag = "xsim-wave6.27e"
+commit = "31486f569fefd6d504f573b5babfccb474c0fb45"
+license = "APSL-2.0"
+role = "PFZ adapter bindings & x86-64 rep stosq/SSE2/tzcntq fast string ops"
+
+[[forks]]
+name = "darling-libpthread"
+repo = "https://github.com/StackFlip/darling-libpthread.git"
+upstream = "https://github.com/darlinghq/darling-libpthread.git"
+branch = "xsim"
+tag = "xsim-wave6.27e"
+commit = "32aa3b1eb7c10411c36f75ed484d3aafd737336e"
+license = "APSL-2.0"
+role = "Workqueue adapter hooks and platform link ordering"
+
+[[forks]]
+name = "apfs-fuse"
+repo = "https://github.com/StackFlip/apfs-fuse.git"
+upstream = "https://github.com/sgan81/apfs-fuse.git"
+branch = "xsim"
+tag = "xsim-wave6.27e"
+commit = "a8952655089d5dca84f871fc2cb147457e7fa60f"
+license = "GPL-3.0"
+role = "Read-only APFS FUSE driver with multi-threaded LRU cache & F_GETPATH lookup"
