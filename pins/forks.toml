@@ -9,7 +9,7 @@ repo = "https://github.com/StackFlip/darling.git"
 upstream = "https://github.com/darlinghq/darling.git"
 branch = "xsim"
 tag = "xsim-wave6.27e"
-commit = "88d7abc5bfbf747e9561e592ed8b15d4e24f3b45"
+commit = "7b02530efbe192957890b31362252b5622085e22"
 license = "GPL-3.0"
 role = "Top-level Darling superproject, mldr bounds/stack patches & submodule pins"
 

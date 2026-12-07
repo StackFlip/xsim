@@ -32,7 +32,9 @@ DEFAULT_INSTALL_COMPONENTS = (
 OCI_DIR = Path(__file__).resolve().parent
 REPO_ROOT = OCI_DIR.parent
 DEFAULT_PINS_PATH = REPO_ROOT / "pins" / "forks.toml"
-CONFIGD_SOURCE = REPO_ROOT / "adapters" / "networking" / "xsim_configd_host.c"
+ADAPTERS_DIR = REPO_ROOT / "adapters"
+BUILD_ADAPTERS_SCRIPT = OCI_DIR / "build_adapters.py"
+CONFIGD_SOURCE = ADAPTERS_DIR / "networking" / "xsim_configd_host.c"
 
 
 @dataclass(frozen=True)
@@ -198,60 +200,15 @@ rm -rf /out/apfs-fuse /out/xsim_configd_host /out/darling-rootfs
 mkdir -p /out/darling-rootfs /work/build-apfs /work/build-darling /work/net
 
 echo "[1/3] Building apfs-fuse..."
+mkdir -p /work/build-darling /work/build-adapters
+rm -rf /out/apfs-fuse /out/xsim_configd_host /out/xsim-adapters /out/darling-rootfs
 cmake -G Ninja -S /src/apfs-fuse -B /work/build-apfs \
     -DCMAKE_BUILD_TYPE=Release \
     -DUSE_FUSE3=ON
 cmake --build /work/build-apfs --target apfs-fuse -j "${{JOBS}}"
 install -m 0755 /work/build-apfs/apfs-fuse /out/apfs-fuse
 
-echo "[2/3] Building Mach-O xsim_configd_host..."
-clang-19 \
-    --target=x86_64-apple-ios26.5-simulator \
-    -ffreestanding \
-    -std=c11 \
-    -O2 \
-    -Wall \
-    -Wextra \
-    -Werror \
-    -fno-stack-protector \
-    -c /src/adapters-net/xsim_configd_host.c \
-    -o /work/net/xsim_configd_host.o
-
-python3 - <<'PY'
-import subprocess
-
-nm_out = subprocess.check_output(
-    ["llvm-nm-19", "--undefined-only", "--just-symbol-name", "/work/net/xsim_configd_host.o"],
-    text=True,
-)
-syms = sorted(set(line.strip() for line in nm_out.splitlines() if line.strip()))
-sym_block = ", ".join(syms)
-tbd = (
-    "--- !tapi-tbd\\n"
-    "tbd-version:     4\\n"
-    "targets:         [ x86_64-ios-simulator ]\\n"
-    "install-name:    '/usr/lib/libSystem.B.dylib'\\n"
-    "current-version: 1.0.0\\n"
-    "compatibility-version: 1.0.0\\n"
-    "exports:\\n"
-    "  - targets:         [ x86_64-ios-simulator ]\\n"
-    f"    symbols:         [ {{sym_block}} ]\\n"
-    "...\\n"
-)
-with open("/work/net/libSystem.B.tbd", "w", encoding="utf-8") as fh:
-    fh.write(tbd)
-PY
-
-/usr/lib/llvm-19/bin/ld64.lld \
-    -arch x86_64 \
-    -platform_version ios-simulator 26.5 26.5 \
-    -e _main \
-    -o /out/xsim_configd_host \
-    /work/net/xsim_configd_host.o \
-    /work/net/libSystem.B.tbd
-chmod 0755 /out/xsim_configd_host
-
-echo "[3/3] Building Darling core + cli;gui + darlingserver + mldr..."
+echo "[2/3] Building Darling core + cli;gui + darlingserver + mldr..."
 env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
     cmake -G "Unix Makefiles" -S /src/darling -B /work/build-darling \
     -DCMAKE_INSTALL_PREFIX=/usr \
@@ -264,13 +221,23 @@ env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
 
 cmake --build /work/build-darling -j "${{JOBS}}"
 
+mkdir -p /out/darling-rootfs
 for comp in {comp_list}; do
     echo "Installing Darling component: ${{comp}}"
     DESTDIR=/out/darling-rootfs cmake --install /work/build-darling --component "${{comp}}"
 done
 
+echo "[3/3] Building StackFlip kernel, display, helper, and networking adapters..."
+python3 /work/build_adapters.py \
+    --darling-src /src/darling \
+    --darling-build /work/build-darling \
+    --darling-rootfs /out/darling-rootfs \
+    --adapters-dir /src/adapters \
+    --out-dir /out/xsim-adapters \
+    --work-dir /work/build-adapters
+
 if [ "$(id -u)" = "0" ] && [ -n "${{OUT_UID:-}}" ] && [ -n "${{OUT_GID:-}}" ]; then
-    chown -R "${{OUT_UID}}:${{OUT_GID}}" /out
+    chown -R "${{OUT_UID}}:${{OUT_GID}}" /out /work/build-darling
 fi
 """
 
@@ -315,6 +282,8 @@ def build_staged_artifacts(
     ]
     if engine == "podman":
         cmd.append("--userns=keep-id")
+    build_darling_dir = work_dir / "build-darling"
+    build_darling_dir.mkdir(parents=True, exist_ok=True)
     cmd.extend(
         [
             "-e",
@@ -326,7 +295,11 @@ def build_staged_artifacts(
             "-v",
             f"{forks_dir / 'apfs-fuse'}:/src/apfs-fuse:ro",
             "-v",
-            f"{adapters_net_dir}:/src/adapters-net:ro",
+            f"{ADAPTERS_DIR}:/src/adapters:ro",
+            "-v",
+            f"{BUILD_ADAPTERS_SCRIPT}:/work/build_adapters.py:ro",
+            "-v",
+            f"{build_darling_dir}:/work/build-darling:rw",
             "-v",
             f"{build_script}:/work/build_inside_container.sh:ro",
             "-v",
@@ -498,6 +471,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.export_oci_archive,
         )
 
+    adapters_manifest_path = context_dir / "xsim-adapters" / "adapters-manifest.json"
+    adapters_manifest = json.loads(adapters_manifest_path.read_text(encoding="utf-8"))
     receipt = {
         "schema_version": 1,
         "milestone": milestone,
@@ -511,7 +486,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "forks": resolved_forks,
         "artifacts": {
             "apfs_fuse_sha256": sha256_file(context_dir / "apfs-fuse"),
-            "xsim_configd_host_sha256": sha256_file(context_dir / "xsim_configd_host"),
+            "xsim_configd_host_sha256": sha256_file(
+                context_dir / "xsim-adapters/networking/xsim_configd_host"
+            ),
+            "adapters_manifest_sha256": sha256_file(adapters_manifest_path),
+            "adapter_artifact_count": adapters_manifest["artifact_count"],
         },
     }
     receipt_path = args.build_dir / "oci-build-receipt.json"

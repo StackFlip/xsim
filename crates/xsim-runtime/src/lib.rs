@@ -14,8 +14,20 @@ pub const DEFAULT_STANDBY_RESUME_MAX_MS: u64 = 5_000;
 pub const CONTAINER_SOCKET_MOUNT: &str = "/run/xsim";
 /// In-container read-only APFS mount point for Apple's simulator runtime image.
 pub const CONTAINER_RUNTIME_MOUNT: &str = "/ios-mount";
-/// In-container mount point for the writable simulator runtime prefix overlay.
-pub const CONTAINER_PREFIX_MOUNT: &str = "/var/lib/xsim/prefix";
+/// In-container mount point for the writable simulator session directory (holds `prefix` and `prefix.workdir`).
+pub const CONTAINER_SESSION_MOUNT: &str = "/var/lib/xsim/session";
+/// In-container read-only mount point for user-supplied `CoreSimulator` frameworks/profiles.
+pub const CONTAINER_CORESIM_MOUNT: &str = "/var/lib/xsim/coresim";
+/// In-container read-only mount point for per-runtime prepared bridges, catalog, and overlay.
+pub const CONTAINER_PREPARED_MOUNT: &str = "/var/lib/xsim/prepared";
+/// In-container read-only mount point for the assembled simulator root overlay.
+pub const CONTAINER_OVERLAY_MOUNT: &str = "/var/lib/xsim/overlay";
+/// Maximum byte length allowed for `DPREFIX` due to Darling launchd `AF_UNIX` socket path limits.
+pub const MAX_DARLING_PREFIX_BYTES: usize = 65;
+/// In-container Darling prefix path on the session mount so `prefix.workdir` shares the same filesystem.
+pub const CONTAINER_PREFIX_MOUNT: &str = "/var/lib/xsim/session/prefix";
+
+const _: () = assert!(CONTAINER_PREFIX_MOUNT.len() <= MAX_DARLING_PREFIX_BYTES);
 
 /// Upstream OCI container engine supported by `xsim` (no custom `userns`/`bwrap` sandbox runtime).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +209,10 @@ impl std::error::Error for RuntimeSpecError {}
 impl OciContainerSpec {
     /// Validate invariants and build `(program, argv)` for `Podman` or `Docker` without GPU passthrough.
     ///
+    /// Both engines run container UID/GID `0:0` with minimal non-privileged Linux capabilities so
+    /// FUSE (`apfs-fuse`) and Darling (`darlingserver` overlayfs + ptrace) work identically while
+    /// rootless Podman maps container UID `0` to the unprivileged host user.
+    ///
     /// # Errors
     /// Returns [`RuntimeSpecError`] if identifiers are malformed or paths are relative.
     pub fn to_engine_command(&self) -> Result<(&'static str, Vec<String>), RuntimeSpecError> {
@@ -216,30 +232,59 @@ impl OciContainerSpec {
             "{}:{CONTAINER_RUNTIME_MOUNT}:ro",
             self.runtime_mount.display()
         );
-        let prefix_bind = format!("{}:{CONTAINER_PREFIX_MOUNT}:rw", self.prefix_dir.display());
-        let mut argv = vec![
+        let session_bind = format!("{}:{CONTAINER_SESSION_MOUNT}:rw", self.prefix_dir.display());
+        let argv = vec![
             "run".to_owned(),
             "--rm".to_owned(),
             "--name".to_owned(),
             name,
-        ];
-        match self.engine {
-            ContainerEngine::Podman => argv.push("--userns=keep-id".to_owned()),
-            ContainerEngine::Docker => {
-                argv.push("--user".to_owned());
-                argv.push(format!("{}:{}", self.host_uid, self.host_gid));
-            }
-        }
-        argv.extend([
+            "--user".to_owned(),
+            "0:0".to_owned(),
+            "--device".to_owned(),
+            "/dev/fuse".to_owned(),
+            "--cap-add".to_owned(),
+            "SYS_ADMIN".to_owned(),
+            "--cap-add".to_owned(),
+            "SYS_PTRACE".to_owned(),
+            "--cap-add".to_owned(),
+            "SYS_NICE".to_owned(),
+            "--security-opt".to_owned(),
+            "apparmor=unconfined".to_owned(),
+            "--security-opt".to_owned(),
+            "seccomp=unconfined".to_owned(),
             "-v".to_owned(),
             sock_bind,
             "-v".to_owned(),
             runtime_bind,
             "-v".to_owned(),
-            prefix_bind,
+            session_bind,
             self.image.clone(),
-        ]);
+        ];
         Ok((self.engine.binary_name(), argv))
+    }
+
+    /// Build the `(program, argv)` command to freeze a booted session container for Tier-2 standby.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeSpecError`] if `session_id` or other fields fail validation.
+    pub fn standby_pause_command(&self) -> Result<(&'static str, Vec<String>), RuntimeSpecError> {
+        self.validate()?;
+        Ok((
+            self.engine.binary_name(),
+            vec!["pause".to_owned(), format!("xsim-{}", self.session_id)],
+        ))
+    }
+
+    /// Build the `(program, argv)` command to unfreeze a paused session container on Tier-2 resume.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeSpecError`] if `session_id` or other fields fail validation.
+    pub fn standby_unpause_command(&self) -> Result<(&'static str, Vec<String>), RuntimeSpecError> {
+        self.validate()?;
+        Ok((
+            self.engine.binary_name(),
+            vec!["unpause".to_owned(), format!("xsim-{}", self.session_id)],
+        ))
     }
 
     fn validate(&self) -> Result<(), RuntimeSpecError> {
@@ -298,38 +343,60 @@ mod tests {
 
     #[test]
     fn builds_podman_and_docker_argv_over_same_oci_image_without_gpu() {
-        let (pod_bin, pod_argv) = sample_spec(ContainerEngine::Podman)
-            .to_engine_command()
-            .unwrap();
-        assert_eq!(pod_bin, "podman");
-        assert!(pod_argv.iter().any(|arg| arg == "--userns=keep-id"));
-        assert!(
-            pod_argv
-                .iter()
-                .any(|arg| arg == "/tmp/sockets:/run/xsim:rw,Z")
-        );
-        assert!(
-            !pod_argv
-                .iter()
-                .any(|arg| arg.contains("/dev/dri") || arg.contains("nvidia"))
-        );
+        assert!(CONTAINER_PREFIX_MOUNT.len() <= MAX_DARLING_PREFIX_BYTES);
 
-        let (doc_bin, doc_argv) = sample_spec(ContainerEngine::Docker)
-            .to_engine_command()
-            .unwrap();
-        assert_eq!(doc_bin, "docker");
-        assert!(doc_argv.windows(2).any(|w| w == ["--user", "1000:1000"]));
-        assert!(
-            doc_argv
-                .iter()
-                .any(|arg| arg == "/tmp/sockets:/run/xsim:rw")
-        );
-        assert!(!doc_argv.iter().any(|arg| arg == "--userns=keep-id"));
-        assert!(
-            !doc_argv
-                .iter()
-                .any(|arg| arg.contains("/dev/dri") || arg.contains("nvidia"))
-        );
+        for (engine, expected_bin, expected_sock_bind) in [
+            (
+                ContainerEngine::Podman,
+                "podman",
+                "/tmp/sockets:/run/xsim:rw,Z",
+            ),
+            (
+                ContainerEngine::Docker,
+                "docker",
+                "/tmp/sockets:/run/xsim:rw",
+            ),
+        ] {
+            let (bin, argv) = sample_spec(engine).to_engine_command().unwrap();
+            assert_eq!(bin, expected_bin);
+            assert!(argv.windows(2).any(|w| w == ["--user", "0:0"]));
+            assert!(argv.windows(2).any(|w| w == ["--device", "/dev/fuse"]));
+            assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_ADMIN"]));
+            assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_PTRACE"]));
+            assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_NICE"]));
+            assert!(
+                argv.windows(2)
+                    .any(|w| w == ["--security-opt", "apparmor=unconfined"])
+            );
+            assert!(
+                argv.windows(2)
+                    .any(|w| w == ["--security-opt", "seccomp=unconfined"])
+            );
+            assert!(argv.iter().any(|arg| arg == expected_sock_bind));
+            assert!(
+                argv.iter()
+                    .any(|arg| arg == "/tmp/prefix:/var/lib/xsim/session:rw")
+            );
+            assert!(!argv.iter().any(|arg| arg == "--privileged"
+                || arg == "--userns=keep-id"
+                || arg.contains("/dev/dri")
+                || arg.contains("nvidia")));
+
+            assert_eq!(
+                sample_spec(engine).standby_pause_command().unwrap(),
+                (
+                    expected_bin,
+                    vec!["pause".to_owned(), "xsim-ios26-01".to_owned()]
+                )
+            );
+            assert_eq!(
+                sample_spec(engine).standby_unpause_command().unwrap(),
+                (
+                    expected_bin,
+                    vec!["unpause".to_owned(), "xsim-ios26-01".to_owned()]
+                )
+            );
+        }
     }
 
     #[test]

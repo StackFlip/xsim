@@ -46,9 +46,24 @@ RUN if getent passwd 1000 >/dev/null 2>&1; then \
 
 COPY darling-rootfs/ /
 COPY apfs-fuse /usr/local/bin/apfs-fuse
-COPY xsim_configd_host /usr/local/libexec/xsim/xsim_configd_host
+COPY xsim-adapters/ /usr/local/libexec/xsim/
 
-RUN chmod 0755 /usr/local/bin/apfs-fuse /usr/local/libexec/xsim/xsim_configd_host \
+RUN chmod 0755 \
+        /usr/local/bin/apfs-fuse \
+        /usr/local/libexec/xsim/networking/xsim_configd_host \
+        /usr/local/libexec/xsim/networking/xsim_mdns_bridge \
+        /usr/local/libexec/xsim/helpers/* \
+        /usr/local/libexec/xsim/display/iosurface-remote-server \
+        /usr/local/libexec/xsim/display/sfb-listener \
+        /usr/local/libexec/xsim/display/indigo-input-bridge \
+        /usr/local/libexec/xsim/display/launchctl-context \
+        /usr/local/libexec/xsim/display/metal-sim-server \
+    && chmod 0555 \
+        /usr/local/libexec/xsim/display/*.dylib \
+        /usr/local/libexec/xsim/sim-bridge/*.dylib \
+        /usr/local/libexec/xsim/sim-system/*.dylib \
+    && chown 0:0 /usr/bin/darling \
+    && chmod 4755 /usr/bin/darling \
     && mkdir -p /usr/libexec/darling/private/var/tmp \
     && chmod 1777 /usr/libexec/darling/private/var/tmp \
     && ldconfig

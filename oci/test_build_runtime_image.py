@@ -12,6 +12,7 @@ OCI_DIR = Path(__file__).resolve().parent
 if str(OCI_DIR) not in sys.path:
     sys.path.insert(0, str(OCI_DIR))
 
+import build_adapters  # noqa: E402
 import build_runtime_image as oci_build  # noqa: E402
 
 BANNED_HOST_TOKENS = (
@@ -90,10 +91,39 @@ class BuildRuntimeImageTests(unittest.TestCase):
     def test_render_build_script_uses_expected_toolchain(self) -> None:
         script = oci_build.render_in_container_build_script(jobs=8)
         self.assertIn("JOBS=8", script)
-        self.assertIn("clang-19", script)
-        self.assertIn("/usr/lib/llvm-19/bin/ld64.lld", script)
+        self.assertIn("/work/build_adapters.py", script)
         self.assertIn("-DCOMPONENTS=cli;gui", script)
         self.assertIn("apfs-fuse", script)
+
+    def test_rewrite_kernel_source_bindings(self) -> None:
+        self.assertEqual(
+            build_adapters.rewrite_kernel_source_bindings("anonymous_vm_forward.S", "addq $X"),
+            ".text\n",
+        )
+        raw_init = (
+            "void f() { spawn_function o = (spawn_function)"
+            "((intptr_t)__linux_syscall+XSIM_SYS_POSIX_SPAWN_POINTER_DELTA); }\n"
+            "__attribute__((naked)) static void original_init(void) {}\n"
+            "\nvoid xsim_libkernel_init(void) {}\n"
+        )
+        rewritten = build_adapters.rewrite_kernel_source_bindings("kernel_init.c", raw_init)
+        self.assertIn("xsim_raw_sys_posix_spawn", rewritten)
+        self.assertIn("xsim_original___libkernel_init", rewritten)
+        self.assertNotIn("XSIM_SYS_POSIX_SPAWN_POINTER_DELTA", rewritten)
+        self.assertNotIn("__attribute__((naked))", rewritten)
+
+    def test_set_macho_platform_updates_build_version(self) -> None:
+        import struct
+
+        with tempfile.TemporaryDirectory() as tmp:
+            macho = Path(tmp) / "test.dylib"
+            lc = struct.pack("<6I", 0x32, 24, 1, 0x0B0000, 0x0B0000, 0)
+            hdr = struct.pack("<8I", 0xFEEDFACF, 0x01000007, 3, 6, 1, len(lc), 0, 0)
+            macho.write_bytes(hdr + lc + b"\x00" * 64)
+            build_adapters.set_macho_platform(macho, 7, minos=0x1A0500, sdk=0x1A0500)
+            raw = macho.read_bytes()
+            cmd, sz, plat, minos, sdk, ntools = struct.unpack_from("<6I", raw, 32)
+            self.assertEqual((cmd, sz, plat, minos, sdk, ntools), (0x32, 24, 7, 0x1A0500, 0x1A0500, 0))
 
     def test_no_lab_paths_hardcoded_in_oci_files(self) -> None:
         for path in OCI_DIR.iterdir():
