@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
-//! `xsim` CLI dispatcher (`simctl`, `version --json`, `doctor --json`, `serve`, `viewer`, and `gpud`).
+//! `xsim` CLI dispatcher (`simctl`, `version --json`, `doctor --json`, `compat`, `serve`, `viewer`, and `gpud`).
+
+mod compat;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -74,13 +76,14 @@ pub fn run_cli(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutco
         return CliOutcome {
             exit_code: 1,
             stdout: String::new(),
-            stderr: "usage: xsim [--engine podman|docker] <version|doctor|simctl|gpud|serve|viewer> [args]\n"
+            stderr: "usage: xsim [--engine podman|docker] <version|doctor|compat|simctl|gpud|serve|viewer> [args]\n"
                 .to_owned(),
         };
     };
     match cmd.as_str() {
         "version" => handle_version(rest),
         "doctor" => handle_doctor(rest, env_vars, engine),
+        "compat" => compat::handle_compat(rest),
         "simctl" => handle_simctl(rest, env_vars, engine),
         "serve" => handle_serve(rest),
         "viewer" => handle_viewer(rest),

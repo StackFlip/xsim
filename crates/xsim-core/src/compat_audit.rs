@@ -1,0 +1,409 @@
+//! Runtime log auditor feeding the ADR-0004 unified refusal ledger.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::compat::{
+    CompatTier, DARWIN_ENOTSUP, RefusalKind, RefusalLedger, RefusalRecord, classify_bsd_syscall,
+    classify_iosurface_method, classify_mach_trap, classify_metal_op,
+};
+
+const MAX_FATAL_FAULTS: usize = 64;
+const UNSUPPORTED_METAL_MARKERS: &[&str] = &[
+    "unsupported blit command",
+    "unsupported compute command",
+    "unsupported compute state command",
+    "unsupported compute sync command",
+    "unsupported render command",
+    "unsupported render state command",
+    "unsupported encoder_type",
+    "unsupported op",
+    "unsupported pixelformat",
+    "unsupported storagemode",
+    "unsupported_error_set=1",
+];
+
+/// Aggregated count for one `(process_name, kind, symbol, errno, tier)` refusal bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditBucket {
+    pub process_name: String,
+    pub kind: RefusalKind,
+    pub symbol: String,
+    pub errno_or_kern_ret: i32,
+    pub tier: CompatTier,
+    pub count: u64,
+}
+
+/// Complete refusal ledger audit report over a simulator session log directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditReport {
+    pub logs_scanned: usize,
+    pub total_refusals: u64,
+    pub fatal_fault_count: u64,
+    pub tier1_blocking_count: u64,
+    pub tier2_blocking_count: u64,
+    pub tier3_expected_count: u64,
+    pub ledger_truncated: bool,
+    pub passed: bool,
+    pub buckets: Vec<AuditBucket>,
+    pub fatal_faults: Vec<String>,
+}
+
+/// Mutable accumulator collecting parsed refusal records across log streams.
+#[derive(Debug, Default)]
+pub struct AuditAccumulator {
+    ledger: RefusalLedger,
+    ledger_truncated: bool,
+    logs_scanned: usize,
+    total_refusals: u64,
+    fatal_fault_count: u64,
+    tier1_blocking_count: u64,
+    tier2_blocking_count: u64,
+    tier3_expected_count: u64,
+    buckets: BTreeMap<(String, RefusalKind, String, i32, CompatTier), u64>,
+    fatal_faults: Vec<String>,
+}
+
+impl AuditAccumulator {
+    /// Create an empty accumulator.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one classified refusal event into both the bounded ledger and aggregated counts.
+    pub fn push_refusal(
+        &mut self,
+        process_name: &str,
+        kind: RefusalKind,
+        symbol: String,
+        errno_or_kern_ret: i32,
+        tier: CompatTier,
+    ) {
+        self.total_refusals = self.total_refusals.saturating_add(1);
+        match tier {
+            CompatTier::Tier1ReleaseBlocking => {
+                self.tier1_blocking_count = self.tier1_blocking_count.saturating_add(1);
+            }
+            CompatTier::Tier2V1x => {
+                self.tier2_blocking_count = self.tier2_blocking_count.saturating_add(1);
+            }
+            CompatTier::Tier3IntentionalUnsupported => {
+                self.tier3_expected_count = self.tier3_expected_count.saturating_add(1);
+            }
+        }
+        let key = (
+            process_name.to_owned(),
+            kind,
+            symbol.clone(),
+            errno_or_kern_ret,
+            tier,
+        );
+        let entry = self.buckets.entry(key).or_insert(0);
+        *entry = entry.saturating_add(1);
+
+        let rec = RefusalRecord {
+            process_name: process_name.to_owned(),
+            kind,
+            symbol,
+            errno_or_kern_ret,
+            tier,
+        };
+        if self.ledger.record(rec).is_err() {
+            self.ledger_truncated = true;
+        }
+    }
+
+    /// Record one fatal signal or region-backing fault detected in logs.
+    pub fn push_fatal_fault(&mut self, process_name: &str, line: &str) {
+        self.fatal_fault_count = self.fatal_fault_count.saturating_add(1);
+        if self.fatal_faults.len() < MAX_FATAL_FAULTS {
+            self.fatal_faults
+                .push(format!("{process_name}: {}", line.trim()));
+        }
+    }
+
+    /// Finalize accumulated events into a deterministic [`AuditReport`].
+    #[must_use]
+    pub fn finish(self) -> AuditReport {
+        let mut buckets = Vec::with_capacity(self.buckets.len());
+        for ((process_name, kind, symbol, errno_or_kern_ret, tier), count) in self.buckets {
+            buckets.push(AuditBucket {
+                process_name,
+                kind,
+                symbol,
+                errno_or_kern_ret,
+                tier,
+                count,
+            });
+        }
+        let passed = self.tier1_blocking_count == 0
+            && self.tier2_blocking_count == 0
+            && self.fatal_fault_count == 0;
+        AuditReport {
+            logs_scanned: self.logs_scanned,
+            total_refusals: self.total_refusals,
+            fatal_fault_count: self.fatal_fault_count,
+            tier1_blocking_count: self.tier1_blocking_count,
+            tier2_blocking_count: self.tier2_blocking_count,
+            tier3_expected_count: self.tier3_expected_count,
+            ledger_truncated: self.ledger_truncated,
+            passed,
+            buckets,
+            fatal_faults: self.fatal_faults,
+        }
+    }
+}
+
+/// Parse one log stream line by line into `acc` under `process_name`.
+pub fn ingest_log_text(process_name: &str, text: &str, acc: &mut AuditAccumulator) {
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        ingest_log_line(process_name, line, acc);
+    }
+}
+
+/// Audit all `*.log` files under `dir` (and `dir/logs` if present) in deterministic filename order.
+///
+/// # Errors
+/// Returns an error string when `dir` is not an existing directory or reading directory entries fails.
+pub fn audit_log_dir(dir: &Path) -> Result<AuditReport, String> {
+    if !dir.is_dir() {
+        return Err(format!(
+            "audit directory does not exist: `{}`",
+            dir.display()
+        ));
+    }
+    let mut files = collect_log_files(dir)?;
+    let nested_logs = dir.join("logs");
+    if nested_logs.is_dir() {
+        files.extend(collect_log_files(&nested_logs)?);
+    }
+    files.sort();
+    files.dedup();
+
+    let mut acc = AuditAccumulator::new();
+    for path in files {
+        acc.logs_scanned = acc.logs_scanned.saturating_add(1);
+        let bytes =
+            fs::read(&path).map_err(|err| format!("read `{}` failed: {err}", path.display()))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let proc_name = infer_process_name(&path);
+        ingest_log_text(&proc_name, &text, &mut acc);
+    }
+    Ok(acc.finish())
+}
+
+fn collect_log_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries =
+        fs::read_dir(dir).map_err(|err| format!("read_dir `{}` failed: {err}", dir.display()))?;
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("log") {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+fn infer_process_name(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown");
+    let no_warm = stem.strip_prefix("warm-").unwrap_or(stem);
+    let cleaned = no_warm
+        .strip_suffix(".stdout")
+        .or_else(|| no_warm.strip_suffix(".stderr"))
+        .unwrap_or(no_warm);
+    if cleaned.is_empty() {
+        "unknown".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+fn ingest_log_line(process_name: &str, line: &str, acc: &mut AuditAccumulator) {
+    if line.contains("XSIM_FATAL_SIGNAL") || line.contains("XSIM_REGION_BACKING_FAIL") {
+        acc.push_fatal_fault(process_name, line);
+        acc.push_refusal(
+            process_name,
+            RefusalKind::Syscall,
+            "fatal_runtime_fault".to_owned(),
+            1,
+            CompatTier::Tier1ReleaseBlocking,
+        );
+        return;
+    }
+    if let Some(nr) = extract_paren_u32(line, "Unimplemented syscall (") {
+        let (sym, tier, errno) = classify_bsd_syscall(nr);
+        acc.push_refusal(process_name, RefusalKind::Syscall, sym, errno, tier);
+        return;
+    }
+    if let Some(nr) = extract_paren_u32(line, "Unimplemented mach trap (") {
+        let (sym, tier, kern_ret) = classify_mach_trap(nr);
+        acc.push_refusal(process_name, RefusalKind::MachTrap, sym, kern_ret, tier);
+        return;
+    }
+    if let Some(method) = parse_iosurface_unsupported(line) {
+        let (sym, tier, ret) = classify_iosurface_method(method);
+        acc.push_refusal(process_name, RefusalKind::XpcSelector, sym, ret, tier);
+        return;
+    }
+    if let Some((sym, rc, tier)) = parse_metal_line(line) {
+        acc.push_refusal(process_name, RefusalKind::MetalOp, sym, rc, tier);
+        return;
+    }
+    if line.to_ascii_lowercase().contains("unsupported ioctl") {
+        acc.push_refusal(
+            process_name,
+            RefusalKind::Ioctl,
+            truncate_detail(line, 96),
+            DARWIN_ENOTSUP,
+            CompatTier::Tier1ReleaseBlocking,
+        );
+    }
+}
+
+fn extract_paren_u32(line: &str, prefix: &str) -> Option<u32> {
+    let idx = line.find(prefix)?;
+    let after = line.get(idx + prefix.len()..)?;
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn parse_iosurface_unsupported(line: &str) -> Option<u32> {
+    if !line.contains("IOSurface.Remote") {
+        return None;
+    }
+    let lower = line.to_ascii_lowercase();
+    if !lower.contains("result=0xe00002c7") {
+        return None;
+    }
+    let marker = "method=";
+    let pos = line.find(marker)?;
+    let after = line.get(pos + marker.len()..)?;
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u32>().ok()
+}
+
+fn parse_metal_line(line: &str) -> Option<(String, i32, CompatTier)> {
+    if line.contains("metal-sim-server submit")
+        && let Some(rc) = parse_signed_kv(line, "vulkan_rc=")
+        && rc != 0
+    {
+        return Some((
+            format!("vulkan_submit(vulkan_rc={rc})"),
+            rc,
+            CompatTier::Tier1ReleaseBlocking,
+        ));
+    }
+    let lower = line.to_ascii_lowercase();
+    for marker in UNSUPPORTED_METAL_MARKERS {
+        if lower.contains(marker) {
+            return Some((
+                truncate_detail(line, 96),
+                DARWIN_ENOTSUP,
+                classify_metal_op(line),
+            ));
+        }
+    }
+    None
+}
+
+fn parse_signed_kv(line: &str, key: &str) -> Option<i32> {
+    let pos = line.find(key)?;
+    let after = line.get(pos + key.len()..)?;
+    let token: String = after
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit() || *ch == '-')
+        .collect();
+    token.parse::<i32>().ok()
+}
+
+fn truncate_detail(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ingests_known_tier3_syscalls_without_failing_gate() {
+        let mut acc = AuditAccumulator::new();
+        ingest_log_text(
+            "com.apple.SpringBoard",
+            "Unimplemented syscall (440)\nUnimplemented syscall (433)\nUnimplemented syscall (242)\n",
+            &mut acc,
+        );
+        let report = acc.finish();
+        assert!(report.passed);
+        assert_eq!(report.tier1_blocking_count, 0);
+        assert_eq!(report.tier2_blocking_count, 0);
+        assert_eq!(report.tier3_expected_count, 3);
+        assert_eq!(report.buckets.len(), 3);
+    }
+
+    #[test]
+    fn flags_blocking_metal_fatal_and_unknown_syscall_refusals() {
+        let mut acc = AuditAccumulator::new();
+        ingest_log_text(
+            "metal-sim-server",
+            "metal-sim-server submit seq=1 vulkan_rc=1\nmetal-sim-server reply op=99 unsupported_error_set=1\n",
+            &mut acc,
+        );
+        ingest_log_text(
+            "com.apple.Maps",
+            "Unimplemented syscall (999)\nXSIM_FATAL_SIGNAL signo=11\nIOSurface.Remote method=9 result=0xe00002c7\n",
+            &mut acc,
+        );
+        let report = acc.finish();
+        assert!(!report.passed);
+        assert_eq!(report.fatal_fault_count, 1);
+        assert_eq!(report.tier1_blocking_count, 5);
+        assert_eq!(report.tier3_expected_count, 0);
+        assert_eq!(report.fatal_faults.len(), 1);
+    }
+
+    #[test]
+    fn audit_log_dir_scans_nested_and_flat_logs_deterministically() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = PathBuf::from(format!("/tmp/xsim-compat-audit-{stamp}"));
+        let logs = root.join("logs");
+        assert!(fs::create_dir_all(&logs).is_ok());
+        assert!(
+            fs::write(
+                logs.join("warm-com.apple.backboardd.stdout.log"),
+                "Unimplemented syscall (446)\n",
+            )
+            .is_ok()
+        );
+        assert!(
+            fs::write(
+                root.join("metal-sim-server.log"),
+                "metal-sim-server submit seq=4 commandBufferRef=1 vulkan_rc=0\n",
+            )
+            .is_ok()
+        );
+
+        let report = audit_log_dir(&root).unwrap();
+        assert!(report.passed);
+        assert_eq!(report.logs_scanned, 2);
+        assert_eq!(report.tier3_expected_count, 1);
+        assert_eq!(report.buckets[0].process_name, "com.apple.backboardd");
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
+}

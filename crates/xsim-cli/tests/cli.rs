@@ -215,3 +215,157 @@ fn simctl_end_to_end_cli_lifecycle_matches_apple_state_transitions() {
     assert_eq!(run(&["simctl", "delete", &udid]).status.code(), Some(0));
     assert!(std::fs::remove_dir_all(root).is_ok());
 }
+
+#[test]
+fn compat_catalog_emits_tier3_rules() {
+    let bin = env!("CARGO_BIN_EXE_xsim");
+    let catalog = Command::new(bin)
+        .args(["compat", "catalog", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(catalog.status.code(), Some(0));
+    let entries: serde_json::Value = serde_json::from_slice(&catalog.stdout).unwrap();
+    let arr = entries.as_array().unwrap();
+    assert!(arr.iter().any(|e| {
+        e["code"] == 440
+            && e["symbol"] == "memorystatus_control"
+            && e["tier"] == "Tier3IntentionalUnsupported"
+    }));
+}
+
+#[test]
+fn compat_audit_strict_enforces_tier1_and_fatal_faults() {
+    let bin = env!("CARGO_BIN_EXE_xsim");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let root = std::path::PathBuf::from(format!("/tmp/xsim-cli-audit-{nanos}"));
+    let clean_logs = root.join("clean");
+    let bad_logs = root.join("bad");
+    assert!(std::fs::create_dir_all(&clean_logs).is_ok());
+    assert!(std::fs::create_dir_all(&bad_logs).is_ok());
+    assert!(
+        std::fs::write(
+            clean_logs.join("com.apple.SpringBoard.stdout.log"),
+            "Unimplemented syscall (440)\nUnimplemented syscall (242)\n",
+        )
+        .is_ok()
+    );
+    assert!(
+        std::fs::write(
+            bad_logs.join("com.apple.Maps.stdout.log"),
+            "Unimplemented syscall (999)\nXSIM_FATAL_SIGNAL signo=11\n",
+        )
+        .is_ok()
+    );
+    assert!(
+        std::fs::write(
+            bad_logs.join("metal-sim-server.log"),
+            "metal-sim-server submit seq=7 commandBufferRef=1 vulkan_rc=1 status=4\n",
+        )
+        .is_ok()
+    );
+
+    let clean_out = Command::new(bin)
+        .args([
+            "compat",
+            "audit",
+            &clean_logs.display().to_string(),
+            "--strict",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(clean_out.status.code(), Some(0));
+    let clean_json: serde_json::Value = serde_json::from_slice(&clean_out.stdout).unwrap();
+    assert_eq!(clean_json["passed"], true);
+    assert_eq!(clean_json["tier3_expected_count"], 2);
+
+    let bad_out = Command::new(bin)
+        .args([
+            "compat",
+            "audit",
+            &bad_logs.display().to_string(),
+            "--strict",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_out.status.code(), Some(1));
+    let bad_json: serde_json::Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    assert_eq!(bad_json["passed"], false);
+    assert!(bad_json["tier1_blocking_count"].as_u64().unwrap() >= 2);
+    assert_eq!(bad_json["fatal_fault_count"], 1);
+    assert!(std::fs::remove_dir_all(root).is_ok());
+}
+
+#[test]
+fn compat_matrix_renders_markdown_and_json() {
+    let bin = env!("CARGO_BIN_EXE_xsim");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let root = std::path::PathBuf::from(format!("/tmp/xsim-cli-matrix-{nanos}"));
+    assert!(std::fs::create_dir_all(&root).is_ok());
+
+    let scan_path = root.join("scan.json");
+    let scan = serde_json::json!({
+        "runtime_version": "26.5",
+        "binaries_scanned": 12,
+        "bsd_syscalls_xnu_total": 468,
+        "bsd_syscalls_implemented": 287,
+        "bsd_syscalls_xsim_adapters": 24,
+        "bsd_syscalls_referenced_in_runtime": 90,
+        "bsd_syscalls_uncovered_tier1": [],
+        "mach_traps_implemented": 50,
+        "mach_traps_referenced": 20,
+        "iosurface_methods_implemented": 18,
+        "metal_rpc_ops_implemented": 21,
+        "metal_cmdbuf_opcodes_implemented": 42,
+        "iokit_symbols_referenced": 6,
+        "categories": []
+    });
+    assert!(std::fs::write(&scan_path, scan.to_string()).is_ok());
+    let audit_path = root.join("audit.json");
+    let audit = serde_json::json!({
+        "logs_scanned": 4,
+        "total_refusals": 1,
+        "fatal_fault_count": 0,
+        "tier1_blocking_count": 0,
+        "tier2_blocking_count": 0,
+        "tier3_expected_count": 1,
+        "ledger_truncated": false,
+        "passed": true,
+        "buckets": [],
+        "fatal_faults": []
+    });
+    assert!(std::fs::write(&audit_path, audit.to_string()).is_ok());
+
+    let out_md = root.join("matrix.md");
+    let out_json = root.join("matrix.json");
+    let matrix = Command::new(bin)
+        .args([
+            "compat",
+            "matrix",
+            "--scan",
+            &scan_path.display().to_string(),
+            "--audit",
+            &format!("clean={}", audit_path.display()),
+            "--generated-at",
+            "2026-12-08T19:00:00Z",
+            "--out-md",
+            &out_md.display().to_string(),
+            "--out-json",
+            &out_json.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(matrix.status.code(), Some(0));
+    let md = std::fs::read_to_string(&out_md).unwrap();
+    assert!(md.contains("## 5-Part Guarantee Status"));
+    assert!(md.contains("## Static iOS Binary Coverage"));
+    assert!(md.contains("## Unified Refusal Ledger Audits"));
+    assert!(md.contains("## Intentional Tier 3 Unsupported Surface (Rule 2)"));
+    assert!(out_json.is_file());
+    assert!(std::fs::remove_dir_all(root).is_ok());
+}
