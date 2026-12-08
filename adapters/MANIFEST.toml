@@ -153,6 +153,11 @@ group = "display"
 sha256 = "6548b8664ba4add36238c98e55f6c339cc8886d6cad2b7d3e07c8d81c5dc937d"
 
 [[files]]
+path = "display/spawn_stdio_sim.c"
+group = "display"
+sha256 = "fc2d7bdebe2d4a796286d73fb1d60ca35c118efb5c1f8670bcc59a1e3947e7fc"
+
+[[files]]
 path = "display/ulock_compat.c"
 group = "display"
 sha256 = "27ad779fcfa6866e836fa32c81c293823022a7866ae920a7acd62c8583b7e1b2"

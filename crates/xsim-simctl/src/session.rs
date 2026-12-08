@@ -1,0 +1,1171 @@
+//! Live container/daemon session lifecycle (`boot`, `shutdown`, `bootstatus`, `screenshot`, `spawn`, `launch`, `install`).
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{self, Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use xsim_core::env::XsimPaths;
+use xsim_runtime::{
+    CONTAINER_SESSION_MOUNT, ContainerEngine, DiscoveredRuntime, EMBEDDED_IN_CONTAINER_BOOT_PY,
+    PreparedSessionLaunch, SpawnEnv, build_exec_spawn_argv,
+};
+
+use crate::store::{
+    AppBundleInfo, DeviceLayout, SessionRecord, StoredDevice, device_layout,
+    generate_uuid_v4_upper, read_bundle_plist, save_session_record,
+};
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_BOOT_TIMEOUT_SECS: u64 = 180;
+const PNG_MAGIC: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const SOCK_FILES: [&str; 6] = [
+    "display.sock",
+    "input.sock",
+    "frames.shm",
+    "gpud.sock",
+    "power.sock",
+    "serve.sock",
+];
+
+/// Health JSON subset returned by `GET /health` on `serve.sock`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServeHealth {
+    pub ok: bool,
+    pub frames_received: u64,
+    pub input_connected: bool,
+}
+
+/// Send HTTP `GET` over an `AF_UNIX` socket and return `(status_code, body)`.
+///
+/// # Errors
+/// Returns an error string on socket I/O errors or malformed HTTP responses.
+pub fn unix_http_get(sock_path: &Path, path: &str) -> Result<(u16, Vec<u8>), String> {
+    unix_http_request(sock_path, "GET", path, &[])
+}
+
+/// Send HTTP `POST` over an `AF_UNIX` socket and return `(status_code, body)`.
+///
+/// # Errors
+/// Returns an error string on socket I/O errors or malformed HTTP responses.
+pub fn unix_http_post(sock_path: &Path, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    unix_http_request(sock_path, "POST", path, body)
+}
+
+fn unix_http_request(
+    sock_path: &Path,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), String> {
+    let mut stream = UnixStream::connect(sock_path)
+        .map_err(|e| format!("connect `{}` failed: {e}", sock_path.display()))?;
+    stream
+        .set_read_timeout(Some(HTTP_TIMEOUT))
+        .map_err(|e| format!("set_read_timeout failed: {e}"))?;
+    stream
+        .set_write_timeout(Some(HTTP_TIMEOUT))
+        .map_err(|e| format!("set_write_timeout failed: {e}"))?;
+    let hdr = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(hdr.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .map_err(|e| format!("write HTTP request failed: {e}"))?;
+
+    let mut raw = Vec::new();
+    let mut limited = stream.take(u64::try_from(MAX_HTTP_RESPONSE_BYTES).unwrap_or(u64::MAX));
+    limited
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read HTTP response failed: {e}"))?;
+    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("malformed HTTP response: missing header terminator".to_owned());
+    };
+    let head_bytes = raw.get(..split_pos).unwrap_or_default();
+    let resp_body = raw.get(split_pos + 4..).unwrap_or_default().to_vec();
+    let status_line = std::str::from_utf8(head_bytes)
+        .map_err(|_| "non-UTF8 HTTP header".to_owned())?
+        .lines()
+        .next()
+        .ok_or_else(|| "empty HTTP response".to_owned())?;
+    let code_tok = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| format!("malformed HTTP status line: `{status_line}`"))?;
+    let code: u16 = code_tok
+        .parse()
+        .map_err(|_| format!("invalid HTTP status code `{code_tok}`"))?;
+    Ok((code, resp_body))
+}
+
+/// Probe `serve.sock` `GET /health`.
+#[must_use]
+pub fn probe_serve_health(sock_path: &Path) -> Option<ServeHealth> {
+    let (code, body) = unix_http_get(sock_path, "/health").ok()?;
+    if code != 200 {
+        return None;
+    }
+    serde_json::from_slice::<ServeHealth>(&body).ok()
+}
+
+/// Check whether the persisted session container + `xsim-serve` daemon are both live.
+#[must_use]
+pub fn is_session_live(record: &SessionRecord) -> bool {
+    probe_serve_health(&record.socket_dir.join("serve.sock")).is_some_and(|h| h.ok)
+        && container_is_running(&record.engine, &record.container_name)
+}
+
+/// Query OCI engine whether `container_name` is currently running.
+#[must_use]
+pub fn container_is_running(engine: &str, container_name: &str) -> bool {
+    Command::new(engine)
+        .args(["inspect", "-f", "{{.State.Running}}", container_name])
+        .output()
+        .is_ok_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .eq_ignore_ascii_case("true")
+        })
+}
+
+fn short_udid_slug(udid: &str) -> String {
+    let hex: String = udid
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(12)
+        .collect();
+    format!("sim-{}", hex.to_ascii_lowercase())
+}
+
+fn resolve_socket_dir(
+    paths: &XsimPaths,
+    env_vars: &BTreeMap<String, String>,
+    udid: &str,
+) -> PathBuf {
+    let slug = short_udid_slug(udid);
+    if let Some(xdg) = env_vars.get("XDG_RUNTIME_DIR")
+        && !xdg.trim().is_empty()
+    {
+        let cand = PathBuf::from(xdg.trim()).join("xs").join(&slug);
+        if cand.join("display.sock").as_os_str().len() <= 100 {
+            return cand;
+        }
+    }
+    let state_cand = paths.state_dir.join("s").join(&slug);
+    if state_cand.join("display.sock").as_os_str().len() <= 100 {
+        return state_cand;
+    }
+    PathBuf::from("/tmp").join("xsim-s").join(slug)
+}
+
+fn resolve_host_bin(
+    env_vars: &BTreeMap<String, String>,
+    env_key: &str,
+    default_name: &str,
+) -> PathBuf {
+    if let Some(val) = env_vars.get(env_key) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let sibling = parent.join(default_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from(default_name)
+}
+
+fn resolve_power_bridge_bin(
+    env_vars: &BTreeMap<String, String>,
+    runtime: &DiscoveredRuntime,
+) -> Result<PathBuf, String> {
+    if let Some(val) = env_vars.get("XSIM_POWER_BRIDGE_BIN")
+        && !val.trim().is_empty()
+    {
+        return Ok(PathBuf::from(val.trim()));
+    }
+    if let Some(bridges) = &runtime.manifest.bridges
+        && let Some(pb) = &bridges.iokit_power_bridge
+        && pb.path.is_file()
+    {
+        return Ok(pb.path.clone());
+    }
+    let fallback = runtime.prepared_dir.join("bridges/iokit-power-bridge");
+    if fallback.is_file() {
+        return Ok(fallback);
+    }
+    Err(format!(
+        "missing host `iokit-power-bridge` under `{}`",
+        runtime.prepared_dir.display()
+    ))
+}
+
+struct SpawnedDaemons {
+    container_name: String,
+    power_pid: u32,
+    gpud_pid: u32,
+    serve_pid: u32,
+    socket_dir: PathBuf,
+    engine: String,
+}
+
+impl SpawnedDaemons {
+    fn teardown_all(&self) {
+        shutdown_http_best_effort(&self.socket_dir.join("serve.sock"));
+        run_status_best_effort(Command::new(&self.engine).args(["rm", "-f", &self.container_name]));
+        terminate_pid_if_owned(self.serve_pid);
+        terminate_pid_if_owned(self.gpud_pid);
+        terminate_pid_if_owned(self.power_pid);
+        for sock_name in SOCK_FILES {
+            drop(fs::remove_file(self.socket_dir.join(sock_name)));
+        }
+    }
+}
+
+/// Boot a simulator device via detached OCI container and host `iokit-power-bridge`/`xsim-gpud`/`xsim-serve`.
+///
+/// # Errors
+/// Returns an error string on binary resolution failure, container startup error, or timeout.
+pub fn boot_device(
+    paths: &XsimPaths,
+    runtime: &DiscoveredRuntime,
+    device: &StoredDevice,
+    engine: ContainerEngine,
+    fresh: bool,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<SessionRecord, String> {
+    let layout = device_layout(paths, &device.udid);
+    prepare_boot_dirs(&layout, fresh, engine)?;
+    drop(fs::remove_file(layout.session_dir.join("home-ready")));
+    let boot_script = layout.session_dir.join("in_container_boot.py");
+    fs::write(&boot_script, EMBEDDED_IN_CONTAINER_BOOT_PY)
+        .map_err(|e| format!("write `{}` failed: {e}", boot_script.display()))?;
+    fs::set_permissions(&boot_script, fs::Permissions::from_mode(0o644))
+        .map_err(|e| format!("chmod `{}` failed: {e}", boot_script.display()))?;
+
+    let socket_dir = resolve_socket_dir(paths, env_vars, &device.udid);
+    prepare_socket_dir(&socket_dir)?;
+
+    let session_id = format!("simctl-{}", short_udid_slug(&device.udid));
+    let container_name = format!("xsim-{session_id}");
+    run_status_best_effort(Command::new(engine.binary_name()).args(["rm", "-f", &container_name]));
+
+    let daemons = start_host_daemons(
+        &layout,
+        runtime,
+        &socket_dir,
+        &container_name,
+        engine,
+        env_vars,
+    )?;
+    if let Err(err) = launch_container_and_wait(
+        paths,
+        &layout,
+        runtime,
+        device,
+        &session_id,
+        &boot_script,
+        &daemons,
+        engine,
+        env_vars,
+    ) {
+        daemons.teardown_all();
+        drop(fs::remove_file(&layout.session_json));
+        return Err(err);
+    }
+
+    let record = SessionRecord {
+        udid: device.udid.clone(),
+        engine: engine.as_str().to_owned(),
+        container_name: daemons.container_name,
+        gpud_pid: Some(daemons.gpud_pid),
+        serve_pid: Some(daemons.serve_pid),
+        power_pid: Some(daemons.power_pid),
+        socket_dir,
+        session_dir: layout.session_dir,
+    };
+    save_session_record(paths, &record)?;
+    Ok(record)
+}
+
+/// Remove a directory tree, retrying inside Podman's subuid namespace when needed.
+///
+/// # Errors
+/// Returns an error string if the directory still exists after host and Podman removal attempts.
+pub fn remove_dir_tree(path: &Path, engine: ContainerEngine) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if engine == ContainerEngine::Podman {
+                run_status_best_effort(
+                    Command::new("podman")
+                        .args(["unshare", "rm", "-rf"])
+                        .arg(path),
+                );
+                if !path.exists() {
+                    return Ok(());
+                }
+            }
+            Err(format!("remove `{}` failed: {err}", path.display()))
+        }
+    }
+}
+
+fn debug_logs_enabled(env_vars: &BTreeMap<String, String>) -> bool {
+    env_vars.get("XSIM_DEBUG_LOGS").is_some_and(|v| v == "1")
+}
+
+fn prepare_boot_dirs(
+    layout: &DeviceLayout,
+    fresh: bool,
+    engine: ContainerEngine,
+) -> Result<(), String> {
+    if fresh && layout.session_dir.exists() {
+        for sub in [
+            "prefix",
+            "config",
+            "ui-config",
+            "deferred-config",
+            "logs",
+            "spawn-env.json",
+            "boot-phases.json",
+        ] {
+            let p = layout.session_dir.join(sub);
+            if p.is_dir() {
+                remove_dir_tree(&p, engine)?;
+            } else {
+                drop(fs::remove_file(&p));
+            }
+        }
+    }
+    for dir in [
+        &layout.data_dir,
+        &layout.logs_dir,
+        &layout.host_logs_dir,
+        &layout.gpud_cache_dir,
+    ] {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("create_dir_all `{}` failed: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn prepare_socket_dir(socket_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(socket_dir)
+        .map_err(|e| format!("create_dir_all `{}` failed: {e}", socket_dir.display()))?;
+    fs::set_permissions(socket_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod `{}` failed: {e}", socket_dir.display()))?;
+    for sock_name in SOCK_FILES {
+        drop(fs::remove_file(socket_dir.join(sock_name)));
+    }
+    Ok(())
+}
+
+fn start_host_daemons(
+    layout: &DeviceLayout,
+    runtime: &DiscoveredRuntime,
+    socket_dir: &Path,
+    container_name: &str,
+    engine: ContainerEngine,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<SpawnedDaemons, String> {
+    let power_pid = start_power_daemon(layout, runtime, socket_dir, container_name, env_vars)?;
+    let gpud_pid = match start_gpud_daemon(layout, socket_dir, env_vars) {
+        Ok(pid) => pid,
+        Err(err) => {
+            terminate_pid_if_owned(power_pid);
+            return Err(err);
+        }
+    };
+    let serve_pid = match start_serve_daemon(layout, socket_dir, env_vars) {
+        Ok(pid) => pid,
+        Err(err) => {
+            terminate_pid_if_owned(gpud_pid);
+            terminate_pid_if_owned(power_pid);
+            return Err(err);
+        }
+    };
+    Ok(SpawnedDaemons {
+        container_name: container_name.to_owned(),
+        power_pid,
+        gpud_pid,
+        serve_pid,
+        socket_dir: socket_dir.to_path_buf(),
+        engine: engine.as_str().to_owned(),
+    })
+}
+
+fn start_power_daemon(
+    layout: &DeviceLayout,
+    runtime: &DiscoveredRuntime,
+    socket_dir: &Path,
+    container_name: &str,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<u32, String> {
+    let power_bin = resolve_power_bridge_bin(env_vars, runtime)?;
+    let power_log = layout.host_logs_dir.join("power-bridge.log");
+    drop(fs::remove_file(&power_log));
+    let owner = short_udid_slug(&container_name.replace("xsim-", ""));
+    let power_sock = socket_dir.join("power.sock");
+    let mut child = Command::new(&power_bin)
+        .args([
+            "--socket",
+            &power_sock.display().to_string(),
+            "--log",
+            &power_log.display().to_string(),
+            "--owner",
+            &owner,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn `{}` failed: {e}", power_bin.display()))?;
+    let pid = child.id();
+    if let Err(err) = wait_for_daemon_file(
+        &mut child,
+        &power_sock,
+        Duration::from_secs(5),
+        "power.sock",
+    ) {
+        terminate_pid_if_owned(pid);
+        drop(child.wait());
+        return Err(err);
+    }
+    Ok(pid)
+}
+
+fn start_gpud_daemon(
+    layout: &DeviceLayout,
+    socket_dir: &Path,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<u32, String> {
+    fs::create_dir_all(&layout.gpud_cache_dir).map_err(|e| {
+        format!(
+            "create_dir_all `{}` failed: {e}",
+            layout.gpud_cache_dir.display()
+        )
+    })?;
+    let gpud_bin = resolve_host_bin(env_vars, "XSIM_GPUD_BIN", "xsim-gpud");
+    let gpud_log_path = layout.host_logs_dir.join("gpud.log");
+    drop(fs::remove_file(&gpud_log_path));
+    let gpud_log =
+        File::create(&gpud_log_path).map_err(|e| format!("create gpud.log failed: {e}"))?;
+    let gpud_err = gpud_log
+        .try_clone()
+        .map_err(|e| format!("clone gpud.log fd failed: {e}"))?;
+    let gpud_sock = socket_dir.join("gpud.sock");
+    let backend = env_vars
+        .get("XSIM_GPU_BACKEND")
+        .map_or("auto", |v| v.trim());
+    let mut args = vec![
+        "--socket".to_owned(),
+        gpud_sock.display().to_string(),
+        "--cache-dir".to_owned(),
+        layout.gpud_cache_dir.display().to_string(),
+        "--backend".to_owned(),
+        backend.to_owned(),
+    ];
+    if !debug_logs_enabled(env_vars) {
+        args.push("--quiet".to_owned());
+    }
+    let mut child = Command::new(&gpud_bin)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(gpud_log)
+        .stderr(gpud_err)
+        .spawn()
+        .map_err(|e| format!("spawn `{}` failed: {e}", gpud_bin.display()))?;
+    let pid = child.id();
+    if let Err(err) = wait_for_gpud_ready(
+        &mut child,
+        &gpud_sock,
+        &gpud_log_path,
+        Duration::from_secs(15),
+    ) {
+        terminate_pid_if_owned(pid);
+        drop(child.wait());
+        return Err(err);
+    }
+    Ok(pid)
+}
+
+fn start_serve_daemon(
+    layout: &DeviceLayout,
+    socket_dir: &Path,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<u32, String> {
+    let serve_bin = resolve_host_bin(env_vars, "XSIM_SERVE_BIN", "xsim-serve");
+    let serve_log_path = layout.host_logs_dir.join("serve.log");
+    drop(fs::remove_file(&serve_log_path));
+    let serve_log =
+        File::create(&serve_log_path).map_err(|e| format!("create serve.log failed: {e}"))?;
+    let serve_err = serve_log
+        .try_clone()
+        .map_err(|e| format!("clone serve.log fd failed: {e}"))?;
+    let serve_sock = socket_dir.join("serve.sock");
+    let mut args = vec![
+        "--display-socket".to_owned(),
+        socket_dir.join("display.sock").display().to_string(),
+        "--input-socket".to_owned(),
+        socket_dir.join("input.sock").display().to_string(),
+        "--shm-path".to_owned(),
+        socket_dir.join("frames.shm").display().to_string(),
+        "--serve-socket".to_owned(),
+        serve_sock.display().to_string(),
+    ];
+    if !debug_logs_enabled(env_vars) {
+        args.push("--quiet".to_owned());
+    }
+    let mut child = Command::new(&serve_bin)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(serve_log)
+        .stderr(serve_err)
+        .spawn()
+        .map_err(|e| format!("spawn `{}` failed: {e}", serve_bin.display()))?;
+    let pid = child.id();
+    if let Err(err) = wait_for_serve_ready(
+        &mut child,
+        &serve_sock,
+        &serve_log_path,
+        Duration::from_secs(10),
+    ) {
+        terminate_pid_if_owned(pid);
+        drop(child.wait());
+        return Err(err);
+    }
+    Ok(pid)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "detached OCI boot orchestration state"
+)]
+fn launch_container_and_wait(
+    paths: &XsimPaths,
+    layout: &DeviceLayout,
+    runtime: &DiscoveredRuntime,
+    device: &StoredDevice,
+    session_id: &str,
+    boot_script: &Path,
+    daemons: &SpawnedDaemons,
+    engine: ContainerEngine,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let boot_profile = if env_vars
+        .get("XSIM_BOOT_PROFILE")
+        .is_some_and(|v| v.trim() == "full")
+    {
+        "full".to_owned()
+    } else {
+        "fast".to_owned()
+    };
+    let launch = PreparedSessionLaunch {
+        engine,
+        session_id: session_id.to_owned(),
+        udid: device.udid.clone(),
+        prepared_dir: runtime.prepared_dir.clone(),
+        manifest: runtime.manifest.clone(),
+        session_dir: layout.session_dir.clone(),
+        socket_dir: daemons.socket_dir.clone(),
+        boot_script_host_path: boot_script.to_path_buf(),
+        metal_enabled: true,
+        debug_logs: debug_logs_enabled(env_vars),
+        refresh_centihz: 6000,
+        boot_profile,
+    };
+    let (prog, argv) = launch
+        .to_detached_run_argv()
+        .map_err(|e| format!("container spec error: {e}"))?;
+    let out = Command::new(prog)
+        .args(&argv)
+        .output()
+        .map_err(|e| format!("spawn `{prog}` failed: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("`{prog} run` failed: {stderr}"));
+    }
+
+    let timeout_secs = env_vars
+        .get("XSIM_BOOT_TIMEOUT_SECS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_BOOT_TIMEOUT_SECS);
+    let temp_rec = SessionRecord {
+        udid: device.udid.clone(),
+        engine: engine.as_str().to_owned(),
+        container_name: daemons.container_name.clone(),
+        gpud_pid: Some(daemons.gpud_pid),
+        serve_pid: Some(daemons.serve_pid),
+        power_pid: Some(daemons.power_pid),
+        socket_dir: daemons.socket_dir.clone(),
+        session_dir: layout.session_dir.clone(),
+    };
+    save_session_record(paths, &temp_rec)?;
+    wait_for_boot_ready(&temp_rec, Duration::from_secs(timeout_secs))
+}
+
+/// Poll `serve.sock` `/health` until the simulator emits at least one frame and connects Indigo input.
+///
+/// # Errors
+/// Returns an error string if the container exits before ready or timeout expires.
+pub fn wait_for_boot_ready(record: &SessionRecord, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let serve_sock = record.socket_dir.join("serve.sock");
+    while Instant::now() < deadline {
+        if let Some(health) = probe_serve_health(&serve_sock)
+            && health.ok
+            && health.frames_received >= 1
+            && health.input_connected
+        {
+            return Ok(());
+        }
+        if !container_is_running(&record.engine, &record.container_name) {
+            let tail = read_container_logs_tail(&record.engine, &record.container_name);
+            return Err(format!(
+                "container `{}` stopped before simulator readiness: {tail}",
+                record.container_name
+            ));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!(
+        "timed out after {}s waiting for simulator readiness",
+        timeout.as_secs()
+    ))
+}
+
+fn read_container_logs_tail(engine: &str, container_name: &str) -> String {
+    let Ok(out) = Command::new(engine)
+        .args(["logs", "--tail", "30", container_name])
+        .output()
+    else {
+        return "<unavailable>".to_owned();
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text.trim().to_owned()
+}
+
+/// Shut down an active simulator session container and host daemons cleanly.
+///
+/// # Errors
+/// Returns an error string when state file cleanup fails.
+pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), String> {
+    let serve_sock = record.socket_dir.join("serve.sock");
+    shutdown_http_best_effort(&serve_sock);
+    thread::sleep(Duration::from_millis(150));
+
+    run_status_best_effort(Command::new(&record.engine).args([
+        "stop",
+        "-t",
+        "3",
+        &record.container_name,
+    ]));
+    run_status_best_effort(Command::new(&record.engine).args(["rm", "-f", &record.container_name]));
+
+    for pid in [record.serve_pid, record.gpud_pid, record.power_pid]
+        .into_iter()
+        .flatten()
+    {
+        terminate_pid_if_owned(pid);
+    }
+    for sock_name in SOCK_FILES {
+        drop(fs::remove_file(record.socket_dir.join(sock_name)));
+    }
+    drop(fs::remove_dir(&record.socket_dir));
+    drop(fs::remove_file(record.session_dir.join("spawn-env.json")));
+    let session_json = device_layout(paths, &record.udid).session_json;
+    if session_json.is_file() {
+        fs::remove_file(&session_json)
+            .map_err(|e| format!("remove `{}` failed: {e}", session_json.display()))?;
+    }
+    Ok(())
+}
+
+/// Capture live PNG framebuffer from `serve.sock` (`"-"` returns raw PNG bytes for stdout).
+///
+/// # Errors
+/// Returns an error string when `GET /screenshot.png` fails, returns non-PNG bytes, or write fails.
+pub fn screenshot_device(sock_path: &Path, output_path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let (code, body) = unix_http_get(sock_path, "/screenshot.png")?;
+    if code != 200 {
+        let msg = String::from_utf8_lossy(&body);
+        return Err(format!("screenshot HTTP {code}: {msg}"));
+    }
+    if body.get(..PNG_MAGIC.len()) != Some(&PNG_MAGIC) {
+        return Err("invalid PNG header returned from /screenshot.png".to_owned());
+    }
+    if output_path == Path::new("-") {
+        return Ok(Some(body));
+    }
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all `{}` failed: {e}", parent.display()))?;
+    }
+    let tmp = output_path.with_extension(format!("png.tmp.{}", process::id()));
+    fs::write(&tmp, &body).map_err(|e| format!("write `{}` failed: {e}", tmp.display()))?;
+    fs::rename(&tmp, output_path)
+        .map_err(|e| format!("rename `{}` failed: {e}", output_path.display()))?;
+    Ok(None)
+}
+
+/// Spawn `binary [args...]` inside the booted `launchd_sim` domain via `exec` + `bootstrap-runtime-launch`.
+///
+/// # Errors
+/// Returns an error string when `spawn-env.json` is missing or OCI `exec` cannot run.
+pub fn spawn_in_device(
+    record: &SessionRecord,
+    binary: &str,
+    args: &[String],
+) -> Result<(i32, String, String), String> {
+    let spawn_env_path = record.session_dir.join("spawn-env.json");
+    let spawn_text = fs::read_to_string(&spawn_env_path)
+        .map_err(|e| format!("read `{}` failed: {e}", spawn_env_path.display()))?;
+    let spawn_env: SpawnEnv = serde_json::from_str(&spawn_text)
+        .map_err(|e| format!("parse `{}` failed: {e}", spawn_env_path.display()))?;
+    let engine = ContainerEngine::parse_name(&record.engine)
+        .map_err(|e| format!("invalid engine in session.json: {e}"))?;
+
+    let nonce = format!("{}-{}", process::id(), now_nanos());
+    let logs_host = record.session_dir.join("logs");
+    let out_name = format!("spawn-{nonce}.stdout.log");
+    let err_name = format!("spawn-{nonce}.stderr.log");
+    let out_host = logs_host.join(&out_name);
+    let err_host = logs_host.join(&err_name);
+    let out_darwin = format!("{}/{out_name}", spawn_env.logs_darwin);
+    let err_darwin = format!("{}/{err_name}", spawn_env.logs_darwin);
+
+    let (prog, cmd_tokens) = build_exec_spawn_argv(
+        engine,
+        &record.container_name,
+        &spawn_env,
+        &out_darwin,
+        &err_darwin,
+        binary,
+        args,
+    );
+    let res = Command::new(prog)
+        .args(&cmd_tokens)
+        .output()
+        .map_err(|e| format!("`{prog} exec` failed: {e}"));
+    let child_stdout = fs::read_to_string(&out_host).unwrap_or_default();
+    let child_stderr = fs::read_to_string(&err_host).unwrap_or_default();
+    drop(fs::remove_file(&out_host));
+    drop(fs::remove_file(&err_host));
+
+    let output = res?;
+    let exit_code = output.status.code().unwrap_or(1);
+    if exit_code == 78 && child_stderr.is_empty() {
+        let diag = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        return Ok((exit_code, child_stdout, format!("{diag}\n")));
+    }
+    Ok((exit_code, child_stdout, child_stderr))
+}
+
+/// Launch an installed/system iOS app bundle inside the running simulator and return its guest PID.
+///
+/// # Errors
+/// Returns an error string if the app executable cannot be resolved, container launch fails, or PID times out.
+pub fn launch_app_in_device(
+    record: &SessionRecord,
+    bundle: &AppBundleInfo,
+    runtime_root: &Path,
+    args: &[String],
+) -> Result<u32, String> {
+    let spawn_env_path = record.session_dir.join("spawn-env.json");
+    let spawn_text = fs::read_to_string(&spawn_env_path)
+        .map_err(|e| format!("read `{}` failed: {e}", spawn_env_path.display()))?;
+    let spawn_env: SpawnEnv = serde_json::from_str(&spawn_text)
+        .map_err(|e| format!("parse `{}` failed: {e}", spawn_env_path.display()))?;
+    let engine = ContainerEngine::parse_name(&record.engine)
+        .map_err(|e| format!("invalid engine in session.json: {e}"))?;
+
+    let guest_exec = map_app_exec_to_darwin(record, bundle, runtime_root, &spawn_env)?;
+    let nonce = format!("{}-{}", process::id(), now_nanos());
+    let out_darwin = format!("{}/launch-{nonce}.stdout.log", spawn_env.logs_darwin);
+    let err_darwin = format!("{}/launch-{nonce}.stderr.log", spawn_env.logs_darwin);
+    let meta_host = record.session_dir.join(format!("launch-{nonce}.meta.log"));
+    let meta_container = format!("{CONTAINER_SESSION_MOUNT}/launch-{nonce}.meta.log");
+
+    let (prog, base_exec) = build_exec_spawn_argv(
+        engine,
+        &record.container_name,
+        &spawn_env,
+        &out_darwin,
+        &err_darwin,
+        &guest_exec,
+        args,
+    );
+    let Some(after_exec) = base_exec.get(2..) else {
+        return Err("internal exec argv build error".to_owned());
+    };
+    let mut detached_argv = vec![
+        "exec".to_owned(),
+        "-d".to_owned(),
+        record.container_name.clone(),
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "meta=\"$1\"; shift; exec \"$@\" >\"$meta\" 2>&1".to_owned(),
+        "_".to_owned(),
+        meta_container,
+    ];
+    detached_argv.extend_from_slice(after_exec);
+
+    let out = Command::new(prog)
+        .args(&detached_argv)
+        .output()
+        .map_err(|e| format!("`{prog} exec -d` failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`{prog} exec -d` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+
+    let res = poll_launch_pid(&meta_host, &bundle.bundle_id);
+    drop(fs::remove_file(&meta_host));
+    res
+}
+
+fn poll_launch_pid(meta_path: &Path, bundle_id: &str) -> Result<u32, String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if meta_path.is_file() {
+            let content = fs::read_to_string(meta_path).unwrap_or_default();
+            if let Some(pid) = extract_actual_child_pid(&content) {
+                return Ok(pid);
+            }
+            if content.contains("result=") && content.contains("actual_child_pid=-1") {
+                return Err(format!(
+                    "failed to launch `{bundle_id}`: {}",
+                    content.trim()
+                ));
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!("timed out waiting for `{bundle_id}` launch PID"))
+}
+
+fn extract_actual_child_pid(text: &str) -> Option<u32> {
+    let marker = "actual_child_pid=";
+    let pos = text.find(marker)?;
+    let after = text.get(pos + marker.len()..)?;
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn map_app_exec_to_darwin(
+    record: &SessionRecord,
+    bundle: &AppBundleInfo,
+    runtime_root: &Path,
+    spawn_env: &SpawnEnv,
+) -> Result<String, String> {
+    if bundle.is_system {
+        let rel = bundle
+            .executable_path
+            .strip_prefix(runtime_root)
+            .map_err(|_| "system bundle path is outside runtime_root".to_owned())?;
+        return Ok(format!("{}/{}", spawn_env.overlay_darwin, rel.display()));
+    }
+    let data_dir = record.session_dir.join("device").join("data");
+    let rel = bundle
+        .executable_path
+        .strip_prefix(&data_dir)
+        .map_err(|_| "installed bundle path is outside device data dir".to_owned())?;
+    Ok(format!("{}/{}", spawn_env.data_darwin, rel.display()))
+}
+
+/// Install a `.app` bundle directory into `<device_data>/Containers/Bundle/Application/<UUID>/`.
+///
+/// # Errors
+/// Returns an error string when `app_path` is not a valid `.app` bundle or file copy fails.
+pub fn install_app(device_data_dir: &Path, app_path: &Path) -> Result<String, String> {
+    if app_path.extension().and_then(|s| s.to_str()) != Some("app") || !app_path.is_dir() {
+        return Err(format!(
+            "invalid .app bundle path: `{}`",
+            app_path.display()
+        ));
+    }
+    let (bundle_id, _exec) = read_bundle_plist(app_path)?;
+    let bundle_root = device_data_dir
+        .join("Containers")
+        .join("Bundle")
+        .join("Application");
+    fs::create_dir_all(&bundle_root)
+        .map_err(|e| format!("create_dir_all `{}` failed: {e}", bundle_root.display()))?;
+    remove_user_bundle(&bundle_root, &bundle_id)?;
+
+    let app_name = app_path
+        .file_name()
+        .ok_or_else(|| "app_path missing directory name".to_owned())?;
+    let container_uuid = generate_uuid_v4_upper()?;
+    let dest = bundle_root.join(container_uuid).join(app_name);
+    copy_dir_recursive(app_path, &dest)?;
+    Ok(bundle_id)
+}
+
+/// Remove a user-installed application bundle by `CFBundleIdentifier`.
+///
+/// # Errors
+/// Returns an error string when the app is a system app, absent, or removal fails.
+pub fn uninstall_app(
+    runtime: Option<&DiscoveredRuntime>,
+    device_data_dir: &Path,
+    bundle_id: &str,
+) -> Result<(), String> {
+    let bundle_root = device_data_dir
+        .join("Containers")
+        .join("Bundle")
+        .join("Application");
+    if remove_user_bundle(&bundle_root, bundle_id)? {
+        let app_data = device_data_dir
+            .join("Containers")
+            .join("Data")
+            .join("Application")
+            .join(bundle_id);
+        if app_data.exists() {
+            drop(fs::remove_dir_all(app_data));
+        }
+        return Ok(());
+    }
+    if let Some(rt) = runtime {
+        let sys_apps = rt.manifest.runtime_root.join("Applications");
+        if crate::store::find_app_bundle(Some(rt), device_data_dir, bundle_id).is_ok()
+            && sys_apps.is_dir()
+        {
+            return Err(format!("cannot uninstall system application `{bundle_id}`"));
+        }
+    }
+    Err(format!(
+        "application `{bundle_id}` is not installed on simulator"
+    ))
+}
+
+fn remove_user_bundle(bundle_root: &Path, target_bundle_id: &str) -> Result<bool, String> {
+    if !bundle_root.is_dir() {
+        return Ok(false);
+    }
+    let mut removed = false;
+    let entries = fs::read_dir(bundle_root)
+        .map_err(|e| format!("read_dir `{}` failed: {e}", bundle_root.display()))?;
+    for entry in entries.flatten() {
+        let uuid_dir = entry.path();
+        if !uuid_dir.is_dir() {
+            continue;
+        }
+        if dir_contains_bundle(&uuid_dir, target_bundle_id) {
+            fs::remove_dir_all(&uuid_dir)
+                .map_err(|e| format!("remove `{}` failed: {e}", uuid_dir.display()))?;
+            removed = true;
+        }
+    }
+    Ok(removed)
+}
+
+fn dir_contains_bundle(uuid_dir: &Path, target_bundle_id: &str) -> bool {
+    let Ok(items) = fs::read_dir(uuid_dir) else {
+        return false;
+    };
+    for item in items.flatten() {
+        let path = item.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("app")
+            && path.is_dir()
+            && let Ok((bid, _)) = read_bundle_plist(&path)
+            && bid == target_bundle_id
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("create_dir_all `{}` failed: {e}", dst.display()))?;
+    let entries =
+        fs::read_dir(src).map_err(|e| format!("read_dir `{}` failed: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            fs::copy(&from, &to).map_err(|e| {
+                format!(
+                    "copy `{}` -> `{}` failed: {e}",
+                    from.display(),
+                    to.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn wait_for_daemon_file(
+    child: &mut Child,
+    path: &Path,
+    timeout: Duration,
+    label: &str,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("`{label}` daemon exited early ({status})"));
+        }
+        if path.exists() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(format!(
+        "timed out waiting for `{label}` at `{}`",
+        path.display()
+    ))
+}
+
+fn wait_for_gpud_ready(
+    child: &mut Child,
+    sock_path: &Path,
+    log_path: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            let tail = read_log_tail(log_path, 1000);
+            return Err(format!("`xsim-gpud` exited early ({status}): {tail}"));
+        }
+        if sock_path.exists()
+            && fs::read_to_string(log_path).is_ok_and(|text| text.contains("xsim-gpud ready "))
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let tail = read_log_tail(log_path, 1000);
+    Err(format!(
+        "timed out waiting for `xsim-gpud` ready on `{}`: {tail}",
+        sock_path.display()
+    ))
+}
+
+fn wait_for_serve_ready(
+    child: &mut Child,
+    sock_path: &Path,
+    log_path: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            let tail = read_log_tail(log_path, 1000);
+            return Err(format!("`xsim-serve` exited early ({status}): {tail}"));
+        }
+        if sock_path.exists() && probe_serve_health(sock_path).is_some_and(|h| h.ok) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let tail = read_log_tail(log_path, 1000);
+    Err(format!(
+        "timed out waiting for `xsim-serve` /health on `{}`: {tail}",
+        sock_path.display()
+    ))
+}
+
+fn read_log_tail(path: &Path, max_bytes: usize) -> String {
+    let Ok(text) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let start = text.len().saturating_sub(max_bytes);
+    let safe_start = (start..=text.len())
+        .find(|&idx| text.is_char_boundary(idx))
+        .unwrap_or(text.len());
+    text.get(safe_start..).unwrap_or("").trim().to_owned()
+}
+
+fn terminate_pid_if_owned(pid: u32) {
+    let proc_cmd = PathBuf::from(format!("/proc/{pid}/cmdline"));
+    let Ok(raw) = fs::read(&proc_cmd) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&raw);
+    if !(text.contains("xsim-") || text.contains("iokit-power-bridge")) {
+        return;
+    }
+    run_status_best_effort(Command::new("kill").args(["-TERM", &pid.to_string()]));
+    thread::sleep(Duration::from_millis(100));
+    if proc_cmd.exists() {
+        run_status_best_effort(Command::new("kill").args(["-KILL", &pid.to_string()]));
+    }
+}
+
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "best-effort HTTP /shutdown notification during teardown"
+)]
+fn shutdown_http_best_effort(serve_sock: &Path) {
+    let _ = unix_http_post(serve_sock, "/shutdown", &[]);
+}
+
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "best-effort teardown command during rollback or shutdown"
+)]
+fn run_status_best_effort(cmd: &mut Command) {
+    let _ = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_dir_tree_removes_nested_dirs_and_allows_missing_paths() {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-rmtree-{}", now_nanos()));
+        let nested = root.join("a/b/c");
+        assert!(fs::create_dir_all(&nested).is_ok());
+        assert!(fs::write(nested.join("log.txt"), b"hello world").is_ok());
+
+        assert_eq!(remove_dir_tree(&root, ContainerEngine::Podman), Ok(()));
+        assert!(!root.exists());
+        assert_eq!(remove_dir_tree(&root, ContainerEngine::Podman), Ok(()));
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "devices": {
+    "com.apple.CoreSimulator.SimRuntime.iOS-26-5": [
+      {
+        "dataPath": "/var/lib/xsim/state/devices/AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE/session/device/data",
+        "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
+        "isAvailable": true,
+        "logPath": "/var/lib/xsim/state/devices/AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE/session/logs",
+        "name": "iPhone 17e",
+        "state": "Shutdown",
+        "udid": "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
+      }
+    ]
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "devices": {
+    "com.apple.CoreSimulator.SimRuntime.iOS-26-5": [
+      {
+        "dataPath": "/var/lib/xsim/state/devices/AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE/session/device/data",
+        "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
+        "isAvailable": true,
+        "logPath": "/var/lib/xsim/state/devices/AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE/session/logs",
+        "name": "iPhone 17e",
+        "state": "Shutdown",
+        "udid": "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
+      }
+    ]
+  },
+  "devicetypes": [
+    {
+      "bundlePath": "/var/lib/xsim/coresim",
+      "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
+      "name": "iPhone 17e",
+      "productFamily": "iPhone"
+    }
+  ],
+  "pairs": {},
+  "runtimes": [
+    {
+      "bundlePath": "/var/lib/xsim/runtimes/ios-26.5",
+      "buildversion": "23F77",
+      "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+      "isAvailable": true,
+      "name": "iOS 26.5",
+      "platform": "iOS",
+      "supportedDeviceTypes": [
+        {
+          "bundlePath": "/var/lib/xsim/coresim",
+          "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
+          "name": "iPhone 17e",
+          "productFamily": "iPhone"
+        }
+      ],
+      "version": "26.5"
+    }
+  ]
+}

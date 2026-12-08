@@ -1,0 +1,21 @@
+{
+  "runtimes": [
+    {
+      "buildversion": "23F77",
+      "bundlePath": "/var/lib/xsim/runtimes/ios-26.5",
+      "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+      "isAvailable": true,
+      "name": "iOS 26.5",
+      "platform": "iOS",
+      "supportedDeviceTypes": [
+        {
+          "bundlePath": "/var/lib/xsim/coresim",
+          "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
+          "name": "iPhone 17e",
+          "productFamily": "iPhone"
+        }
+      ],
+      "version": "26.5"
+    }
+  ]
+}

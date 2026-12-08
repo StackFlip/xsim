@@ -2,6 +2,7 @@
 //! `xsim` CLI dispatcher (`simctl`, `version --json`, `doctor --json`, `serve`, `viewer`, and `gpud`).
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -10,7 +11,8 @@ use xsim_core::env::XsimPaths;
 use xsim_core::pins::ForkManifest;
 use xsim_runtime::{BootBudget, ContainerEngine, OciContainerSpec};
 use xsim_serve::{FRAME_MAGIC, VideoCodec};
-use xsim_simctl::{DeviceListJson, SimctlCommand, parse_simctl_args};
+use xsim_simctl::execute::{SimctlContext, execute_simctl};
+use xsim_simctl::parse_simctl_args;
 use xsim_viewer::{PresentMode, TargetFpsTier, VIEWER_USAGE, ViewerConfig};
 
 /// Exit code returned when a valid Stage 4.2+ command is not yet wired to a live runtime.
@@ -79,7 +81,7 @@ pub fn run_cli(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutco
     match cmd.as_str() {
         "version" => handle_version(rest),
         "doctor" => handle_doctor(rest, env_vars, engine),
-        "simctl" => handle_simctl(rest),
+        "simctl" => handle_simctl(rest, env_vars, engine),
         "serve" => handle_serve(rest),
         "viewer" => handle_viewer(rest),
         "gpud" => handle_gpud(rest, env_vars),
@@ -237,7 +239,11 @@ fn build_doctor_report(
     })
 }
 
-fn handle_simctl(args: &[String]) -> CliOutcome {
+fn handle_simctl(
+    args: &[String],
+    env_vars: &BTreeMap<String, String>,
+    engine: ContainerEngine,
+) -> CliOutcome {
     let parsed = match parse_simctl_args(args) {
         Ok(cmd) => cmd,
         Err(err) => {
@@ -248,20 +254,35 @@ fn handle_simctl(args: &[String]) -> CliOutcome {
             };
         }
     };
-    match parsed {
-        SimctlCommand::List { json: true, .. } => json_ok(&DeviceListJson::default()),
-        SimctlCommand::List { json: false, .. } => CliOutcome {
-            exit_code: 0,
-            stdout: "== Devices ==\n".to_owned(),
-            stderr: String::new(),
-        },
-        other => CliOutcome {
-            exit_code: EXIT_UNIMPLEMENTED,
+    let paths = match XsimPaths::from_env_map(env_vars) {
+        Ok(p) => p,
+        Err(err) => {
+            return CliOutcome {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("simctl path error: {err}\n"),
+            };
+        }
+    };
+    let ctx = SimctlContext {
+        paths,
+        engine,
+        env_vars: env_vars.clone(),
+    };
+    let res = execute_simctl(&parsed, &ctx);
+    if let Some(raw_bytes) = res.raw_stdout
+        && let Err(err) = std::io::stdout().lock().write_all(&raw_bytes)
+    {
+        return CliOutcome {
+            exit_code: 1,
             stdout: String::new(),
-            stderr: format!(
-                "simctl {other:?}: runtime container backend awaits Stage 4.1c/4.2 (exit {EXIT_UNIMPLEMENTED})\n"
-            ),
-        },
+            stderr: format!("simctl stdout write error: {err}\n"),
+        };
+    }
+    CliOutcome {
+        exit_code: res.exit_code,
+        stdout: res.stdout,
+        stderr: res.stderr,
     }
 }
 

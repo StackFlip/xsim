@@ -49,6 +49,9 @@ fn version_and_doctor_and_simctl_list_emit_clean_json() {
 
     let list = Command::new(bin)
         .args(["simctl", "list", "devices", "--json"])
+        .env("XSIM_APPLE_STORE", "/tmp/xsim-test-store")
+        .env("XSIM_RUNTIMES_DIR", "/tmp/xsim-test-runtimes-empty")
+        .env("XSIM_STATE_DIR", "/tmp/xsim-test-state-empty")
         .output()
         .unwrap();
     assert_eq!(list.status.code(), Some(0));
@@ -62,11 +65,13 @@ fn unimplemented_runtime_and_invalid_flags_return_non_zero_without_faking() {
 
     let boot = Command::new(bin)
         .args(["simctl", "boot", "booted"])
+        .env("XSIM_STATE_DIR", "/tmp/xsim-test-state-empty")
+        .env("XSIM_RUNTIMES_DIR", "/tmp/xsim-test-runtimes-empty")
         .output()
         .unwrap();
-    assert_eq!(boot.status.code(), Some(2));
+    assert_eq!(boot.status.code(), Some(164));
     assert_eq!(boot.stdout, [] as [u8; 0]);
-    assert_ne!(boot.stderr, [] as [u8; 0]);
+    assert!(String::from_utf8_lossy(&boot.stderr).contains("No devices are booted"));
 
     let bad_engine = Command::new(bin)
         .args(["--engine", "bwrap", "doctor", "--json"])
@@ -151,4 +156,62 @@ fn viewer_and_gpud_subcommands_dispatch_cleanly() {
         .unwrap();
     assert_eq!(gpud_missing.status.code(), Some(1));
     assert_ne!(gpud_missing.stderr, [] as [u8; 0]);
+}
+
+#[test]
+fn simctl_end_to_end_cli_lifecycle_matches_apple_state_transitions() {
+    let bin = env!("CARGO_BIN_EXE_xsim");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let root = std::path::PathBuf::from(format!("/tmp/xsim-cli-simctl-{nanos}"));
+    let rt_dir = root.join("runtimes/ios-26.5");
+    let state_dir = root.join("state");
+    assert!(std::fs::create_dir_all(&rt_dir).is_ok());
+    assert!(std::fs::create_dir_all(&state_dir).is_ok());
+    let manifest = serde_json::json!({
+        "schema": "xsim-prepared-runtime-v1",
+        "engine": "podman",
+        "image": "localhost/xsim-runtime:wave6.27e",
+        "runtime_root": root.join("rt"),
+        "runtime_version": "26.5",
+        "runtime_build": "23F77",
+        "coresim": { "coresim_root": root.join("cs"), "device_type_name": "iPhone 17e" },
+        "catalog": { "catalog_sha256": "c", "entitlements_sha256": "e" },
+        "overlay": { "overlay_dir": root.join("ovl") }
+    });
+    assert!(std::fs::write(rt_dir.join("prepared-manifest.json"), manifest.to_string()).is_ok());
+
+    let run = |args: &[&str]| {
+        Command::new(bin)
+            .args(args)
+            .env("XSIM_APPLE_STORE", root.join("apple"))
+            .env("XSIM_RUNTIMES_DIR", root.join("runtimes"))
+            .env("XSIM_STATE_DIR", &state_dir)
+            .output()
+            .unwrap()
+    };
+
+    let rt_out = run(&["simctl", "list", "runtimes", "--json"]);
+    assert_eq!(rt_out.status.code(), Some(0));
+    let rt_json: serde_json::Value = serde_json::from_slice(&rt_out.stdout).unwrap();
+    assert_eq!(rt_json["runtimes"][0]["version"], "26.5");
+
+    let created = run(&["simctl", "create", "MyPhone", "iPhone 17e"]);
+    assert_eq!(created.status.code(), Some(0));
+    let udid = String::from_utf8_lossy(&created.stdout).trim().to_owned();
+    assert_eq!(udid.len(), 36);
+
+    let devs = run(&["simctl", "list", "devices", "--json"]);
+    assert_eq!(devs.status.code(), Some(0));
+    let devs_json: serde_json::Value = serde_json::from_slice(&devs.stdout).unwrap();
+    assert_eq!(
+        devs_json["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-5"][0]["state"],
+        "Shutdown"
+    );
+
+    assert_eq!(run(&["simctl", "shutdown", &udid]).status.code(), Some(149));
+    assert_eq!(run(&["simctl", "erase", &udid]).status.code(), Some(0));
+    assert_eq!(run(&["simctl", "delete", &udid]).status.code(), Some(0));
+    assert!(std::fs::remove_dir_all(root).is_ok());
 }

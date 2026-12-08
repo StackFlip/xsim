@@ -1,0 +1,8 @@
+== Device Types ==
+iPhone 17e (com.apple.CoreSimulator.SimDeviceType.iPhone-17e)
+== Runtimes ==
+iOS 26.5 (26.5 - 23F77) - com.apple.CoreSimulator.SimRuntime.iOS-26-5
+== Devices ==
+-- iOS 26.5 --
+    iPhone 17e (AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE) (Shutdown)
+== Device Pairs ==

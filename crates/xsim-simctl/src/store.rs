@@ -1,0 +1,466 @@
+//! Persistent `simctl` device registry (`device_set.json`), runtime resolution, and app bundle lookup.
+
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use xsim_core::env::XsimPaths;
+use xsim_runtime::DiscoveredRuntime;
+
+const DEVICE_SET_SCHEMA: &str = "xsim-device-set-v1";
+
+/// Persistent record for one created simulator device under `<state_dir>/devices/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredDevice {
+    pub udid: String,
+    pub name: String,
+    pub device_type_identifier: String,
+    pub runtime_identifier: String,
+    pub created_at_epoch_s: u64,
+    #[serde(default)]
+    pub last_booted_at: Option<String>,
+}
+
+/// On-disk registry stored atomically at `<state_dir>/devices/device_set.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSet {
+    pub schema: String,
+    pub devices: Vec<StoredDevice>,
+}
+
+impl Default for DeviceSet {
+    fn default() -> Self {
+        Self {
+            schema: DEVICE_SET_SCHEMA.to_owned(),
+            devices: Vec::new(),
+        }
+    }
+}
+
+/// Active container/daemon session metadata persisted at `<device_dir>/session.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub udid: String,
+    pub engine: String,
+    pub container_name: String,
+    #[serde(default)]
+    pub gpud_pid: Option<u32>,
+    #[serde(default)]
+    pub serve_pid: Option<u32>,
+    #[serde(default)]
+    pub power_pid: Option<u32>,
+    pub socket_dir: PathBuf,
+    pub session_dir: PathBuf,
+}
+
+/// Resolved installed or system `.app` bundle metadata parsed from `Info.plist`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppBundleInfo {
+    pub bundle_id: String,
+    pub executable_name: String,
+    pub app_dir: PathBuf,
+    pub executable_path: PathBuf,
+    pub data_dir: PathBuf,
+    pub is_system: bool,
+}
+
+/// Canonical host directories for one simulator UDID (`devices/<udid>/...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceLayout {
+    pub device_dir: PathBuf,
+    pub session_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub host_logs_dir: PathBuf,
+    pub gpud_cache_dir: PathBuf,
+    pub session_json: PathBuf,
+}
+
+/// Build standard per-device host layout inside `XSIM_STATE_DIR`.
+#[must_use]
+pub fn device_layout(paths: &XsimPaths, udid: &str) -> DeviceLayout {
+    let device_dir = paths.state_dir.join("devices").join(udid);
+    let session_dir = device_dir.join("session");
+    let data_dir = session_dir.join("device").join("data");
+    let logs_dir = session_dir.join("logs");
+    let host_logs_dir = device_dir.join("host-logs");
+    let gpud_cache_dir = device_dir.join("gpud-cache");
+    let session_json = device_dir.join("session.json");
+    DeviceLayout {
+        device_dir,
+        session_dir,
+        data_dir,
+        logs_dir,
+        host_logs_dir,
+        gpud_cache_dir,
+        session_json,
+    }
+}
+
+/// Path to `device_set.json` inside `XSIM_STATE_DIR`.
+#[must_use]
+pub fn device_set_path(paths: &XsimPaths) -> PathBuf {
+    paths.state_dir.join("devices").join("device_set.json")
+}
+
+/// Load `device_set.json`, returning an empty registry if none has been created yet.
+///
+/// # Errors
+/// Returns an error string when an existing `device_set.json` is unreadable or corrupt.
+pub fn load_device_set(paths: &XsimPaths) -> Result<DeviceSet, String> {
+    let path = device_set_path(paths);
+    if !path.is_file() {
+        return Ok(DeviceSet::default());
+    }
+    let text =
+        fs::read_to_string(&path).map_err(|e| format!("read `{}` failed: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("parse `{}` failed: {e}", path.display()))
+}
+
+/// Persist `device_set.json` atomically via temp file + rename.
+///
+/// # Errors
+/// Returns an error string when directory creation, temp write, or rename fails.
+pub fn save_device_set(paths: &XsimPaths, set: &DeviceSet) -> Result<(), String> {
+    let path = device_set_path(paths);
+    let Some(parent) = path.parent() else {
+        return Err("device_set_path missing parent".to_owned());
+    };
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("create_dir_all `{}` failed: {e}", parent.display()))?;
+    let json = serde_json::to_string_pretty(set)
+        .map_err(|e| format!("serialize device set failed: {e}"))?;
+    let tmp = parent.join(format!(".device_set.json.tmp.{}", process::id()));
+    fs::write(&tmp, format!("{json}\n"))
+        .map_err(|e| format!("write `{}` failed: {e}", tmp.display()))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("rename `{}` failed: {e}", path.display()))
+}
+
+/// Read persisted `session.json` for `udid`, if present.
+///
+/// # Errors
+/// Returns an error string when an existing `session.json` is invalid.
+pub fn load_session_record(paths: &XsimPaths, udid: &str) -> Result<Option<SessionRecord>, String> {
+    let path = device_layout(paths, udid).session_json;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text =
+        fs::read_to_string(&path).map_err(|e| format!("read `{}` failed: {e}", path.display()))?;
+    let parsed: SessionRecord = serde_json::from_str(&text)
+        .map_err(|e| format!("parse `{}` failed: {e}", path.display()))?;
+    Ok(Some(parsed))
+}
+
+/// Persist `session.json` atomically via temp file + rename.
+///
+/// # Errors
+/// Returns an error string when writing or renaming fails.
+pub fn save_session_record(paths: &XsimPaths, record: &SessionRecord) -> Result<(), String> {
+    let layout = device_layout(paths, &record.udid);
+    fs::create_dir_all(&layout.device_dir).map_err(|e| {
+        format!(
+            "create_dir_all `{}` failed: {e}",
+            layout.device_dir.display()
+        )
+    })?;
+    let json = serde_json::to_string_pretty(record)
+        .map_err(|e| format!("serialize session record failed: {e}"))?;
+    let tmp = layout
+        .device_dir
+        .join(format!(".session.json.tmp.{}", process::id()));
+    fs::write(&tmp, format!("{json}\n"))
+        .map_err(|e| format!("write `{}` failed: {e}", tmp.display()))?;
+    fs::rename(&tmp, &layout.session_json)
+        .map_err(|e| format!("rename `{}` failed: {e}", layout.session_json.display()))
+}
+
+/// Generate an uppercase RFC 4122 `UUIDv4` from `/dev/urandom`.
+///
+/// # Errors
+/// Returns an error string when `/dev/urandom` cannot supply 16 bytes.
+pub fn generate_uuid_v4_upper() -> Result<String, String> {
+    let mut bytes = [0_u8; 16];
+    let mut f = File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom failed: {e}"))?;
+    f.read_exact(&mut bytes)
+        .map_err(|e| format!("read /dev/urandom failed: {e}"))?;
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = bytes;
+    let ver_octet = (b6 & 0x0F) | 0x40;
+    let clock_seq_hi = (b8 & 0x3F) | 0x80;
+    Ok(format!(
+        "{b0:02X}{b1:02X}{b2:02X}{b3:02X}-{b4:02X}{b5:02X}-{ver_octet:02X}{b7:02X}-{clock_seq_hi:02X}{b9:02X}-{b10:02X}{b11:02X}{b12:02X}{b13:02X}{b14:02X}{b15:02X}",
+    ))
+}
+
+/// Current UNIX epoch timestamp in seconds.
+#[must_use]
+pub fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Find the runtime backing a selector (`None` picks newest available, else matches identifier, name, or version).
+///
+/// # Errors
+/// Returns an error string when no compatible prepared runtime is found.
+pub fn resolve_runtime<'a>(
+    runtimes: &'a [DiscoveredRuntime],
+    selector: Option<&str>,
+) -> Result<&'a DiscoveredRuntime, String> {
+    let Some(raw) = selector else {
+        return runtimes
+            .last()
+            .ok_or_else(|| "no prepared iOS runtimes found under XSIM_RUNTIMES_DIR".to_owned());
+    };
+    let needle = raw.trim();
+    runtimes
+        .iter()
+        .find(|rt| {
+            rt.runtime_identifier.eq_ignore_ascii_case(needle)
+                || rt.runtime_name.eq_ignore_ascii_case(needle)
+                || rt.version.eq_ignore_ascii_case(needle)
+                || format!("iOS{}", rt.version).eq_ignore_ascii_case(needle)
+        })
+        .ok_or_else(|| format!("invalid runtime `{needle}`: not found under XSIM_RUNTIMES_DIR"))
+}
+
+/// Resolve a device selector (`"booted"`, case-insensitive UDID, or unique device name).
+///
+/// # Errors
+/// Returns `(exit_code, diagnostic)` matching Apple `simctl` (`164` for missing/non-booted device).
+pub fn resolve_device<'a>(
+    devices: &'a [StoredDevice],
+    booted_flags: &[bool],
+    selector: &str,
+) -> Result<&'a StoredDevice, (i32, String)> {
+    if selector == "booted" {
+        return devices
+            .iter()
+            .zip(booted_flags.iter().copied())
+            .find_map(|(dev, is_booted)| is_booted.then_some(dev))
+            .ok_or_else(|| {
+                (
+                    crate::EXIT_INVALID_DEVICE,
+                    "No devices are booted.".to_owned(),
+                )
+            });
+    }
+    if let Some(dev) = devices
+        .iter()
+        .find(|d| d.udid.eq_ignore_ascii_case(selector))
+    {
+        return Ok(dev);
+    }
+    let matches: Vec<&StoredDevice> = devices.iter().filter(|d| d.name == selector).collect();
+    match matches.as_slice() {
+        [only] => Ok(only),
+        [] => Err((
+            crate::EXIT_INVALID_DEVICE,
+            format!("Invalid device: {selector}"),
+        )),
+        _ => Err((
+            crate::EXIT_INVALID_DEVICE,
+            format!("Multiple devices matched `{selector}`; specify UDID instead."),
+        )),
+    }
+}
+
+/// Inspect `<runtime_root>/Applications` and user bundle containers for `<bundle_id>`.
+///
+/// # Errors
+/// Returns an error string when the bundle cannot be found or its `Info.plist` is invalid.
+pub fn find_app_bundle(
+    runtime: Option<&DiscoveredRuntime>,
+    device_data_dir: &Path,
+    bundle_id: &str,
+) -> Result<AppBundleInfo, String> {
+    let bundle_root = device_data_dir
+        .join("Containers")
+        .join("Bundle")
+        .join("Application");
+    if bundle_root.is_dir()
+        && let Ok(containers) = fs::read_dir(&bundle_root)
+    {
+        for entry in containers.flatten() {
+            let container_dir = entry.path();
+            if let Some(found) = scan_app_dir(&container_dir, bundle_id, device_data_dir, false)? {
+                return Ok(found);
+            }
+        }
+    }
+    if let Some(rt) = runtime {
+        let sys_apps = rt.manifest.runtime_root.join("Applications");
+        if let Some(found) = scan_app_dir(&sys_apps, bundle_id, device_data_dir, true)? {
+            return Ok(found);
+        }
+    }
+    Err(format!(
+        "application `{bundle_id}` is not installed on simulator"
+    ))
+}
+
+fn scan_app_dir(
+    dir: &Path,
+    target_bundle_id: &str,
+    device_data_dir: &Path,
+    is_system: bool,
+) -> Result<Option<AppBundleInfo>, String> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("read_dir `{}` failed: {e}", dir.display()))?;
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("app") && p.is_dir())
+        .collect();
+    dirs.sort();
+    for app_dir in dirs {
+        if let Ok((bid, exec_name)) = read_bundle_plist(&app_dir)
+            && bid == target_bundle_id
+        {
+            let executable_path = app_dir.join(&exec_name);
+            let data_dir = device_data_dir
+                .join("Containers")
+                .join("Data")
+                .join("Application")
+                .join(&bid);
+            return Ok(Some(AppBundleInfo {
+                bundle_id: bid,
+                executable_name: exec_name,
+                app_dir,
+                executable_path,
+                data_dir,
+                is_system,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Read `CFBundleIdentifier` and `CFBundleExecutable` from `<app_dir>/Info.plist` (binary or XML).
+///
+/// # Errors
+/// Returns an error string when `Info.plist` is missing or lacks required bundle keys.
+pub fn read_bundle_plist(app_dir: &Path) -> Result<(String, String), String> {
+    let info_path = app_dir.join("Info.plist");
+    let val = plist::Value::from_file(&info_path)
+        .map_err(|e| format!("read plist `{}` failed: {e}", info_path.display()))?;
+    let dict = val
+        .as_dictionary()
+        .ok_or_else(|| format!("`{}` top-level is not a dictionary", info_path.display()))?;
+    let bid = dict
+        .get("CFBundleIdentifier")
+        .and_then(plist::Value::as_string)
+        .ok_or_else(|| format!("`{}` missing CFBundleIdentifier", info_path.display()))?
+        .to_owned();
+    let exec_name = dict
+        .get("CFBundleExecutable")
+        .and_then(plist::Value::as_string)
+        .map(str::to_owned)
+        .or_else(|| {
+            app_dir
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| format!("`{}` missing CFBundleExecutable", info_path.display()))?;
+    Ok((bid, exec_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_valid_uppercase_rfc4122_uuid_and_recursively_resolves_devices() {
+        let Ok(u1) = generate_uuid_v4_upper() else {
+            panic!("uuid generation failed");
+        };
+        assert_eq!(u1.len(), 36);
+        assert_eq!(u1.as_bytes().get(14), Some(&b'4'));
+        let devices = vec![StoredDevice {
+            udid: u1.clone(),
+            name: "Test Phone".to_owned(),
+            device_type_identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17e".to_owned(),
+            runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned(),
+            created_at_epoch_s: 1,
+            last_booted_at: None,
+        }];
+        assert!(resolve_device(&devices, &[false], "booted").is_err());
+        assert_eq!(
+            resolve_device(&devices, &[true], "booted").map(|d| d.udid.as_str()),
+            Ok(u1.as_str())
+        );
+        assert_eq!(
+            resolve_device(&devices, &[false], "Test Phone").map(|d| d.udid.as_str()),
+            Ok(u1.as_str())
+        );
+    }
+
+    #[test]
+    fn parses_xml_and_binary_app_info_plist() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let app_dir = PathBuf::from(format!("/tmp/xsim-simctl-plist-{nanos}.app"));
+        assert!(fs::create_dir_all(&app_dir).is_ok());
+
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "CFBundleIdentifier".to_owned(),
+            plist::Value::String("com.apple.Preferences".to_owned()),
+        );
+        dict.insert(
+            "CFBundleExecutable".to_owned(),
+            plist::Value::String("Preferences".to_owned()),
+        );
+        assert!(
+            plist::Value::Dictionary(dict)
+                .to_file_binary(app_dir.join("Info.plist"))
+                .is_ok()
+        );
+        let parsed = read_bundle_plist(&app_dir);
+        assert_eq!(
+            parsed,
+            Ok(("com.apple.Preferences".to_owned(), "Preferences".to_owned()))
+        );
+        assert!(fs::remove_dir_all(&app_dir).is_ok());
+    }
+
+    #[test]
+    fn keeps_host_logs_and_gpud_cache_outside_container_session_dir() {
+        let paths = XsimPaths {
+            apple_store: PathBuf::from("/tmp/apple"),
+            runtimes_dir: PathBuf::from("/tmp/runtimes"),
+            state_dir: PathBuf::from("/tmp/state"),
+        };
+        let layout = device_layout(&paths, "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE");
+        assert!(layout.host_logs_dir.starts_with(&layout.device_dir));
+        assert!(layout.gpud_cache_dir.starts_with(&layout.device_dir));
+        assert!(!layout.host_logs_dir.starts_with(&layout.session_dir));
+        assert!(!layout.gpud_cache_dir.starts_with(&layout.session_dir));
+    }
+}

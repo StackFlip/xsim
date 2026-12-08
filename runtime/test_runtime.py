@@ -258,6 +258,32 @@ class RuntimeUnitTests(unittest.TestCase):
         metrics = frame_receiver.analyze_frame_pixels(home, w, h, bpr, frame_receiver.XSIM_FRAME_BGRA, sample_step=2)
         self.assertEqual(metrics.classification, "home_or_ui")
 
+        # Verify pure-stdlib XSFR frames.shm Home-UI self-detection in in_container_boot.
+        with tempfile.TemporaryDirectory() as tmp_shm:
+            shm_file = Path(tmp_shm) / "frames.shm"
+            self.assertFalse(in_container_boot._shm_has_home_ui(shm_file))
+            cap = len(home)
+            xsfr_hdr = struct.pack(
+                frame_receiver.XSIM_FRAME_SHM_HEADER_FMT,
+                frame_receiver.XSIM_FRAME_SHM_MAGIC,
+                frame_receiver.XSIM_FRAME_SHM_VERSION,
+                frame_receiver.XSIM_FRAME_SHM_HEADER_SIZE,
+                3,
+                cap,
+                1,
+                0,
+                w,
+                h,
+                bpr,
+                frame_receiver.XSIM_FRAME_BGRA,
+                len(logo),
+                0,
+            )
+            shm_file.write_bytes(xsfr_hdr + bytes(logo) + b"\x00" * (2 * cap))
+            self.assertFalse(in_container_boot._shm_has_home_ui(shm_file))
+            shm_file.write_bytes(xsfr_hdr + bytes(home) + b"\x00" * (2 * cap))
+            self.assertTrue(in_container_boot._shm_has_home_ui(shm_file))
+
         png = frame_receiver.encode_png(bytes(home), w, h, bpr, frame_receiver.XSIM_FRAME_BGRA)
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
         # Verify IHDR width/height and un-swizzled first pixel RGB = (220, 0, 0)
@@ -484,6 +510,12 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertEqual(bp["Bootstrap"]["Child"]["OS_ACTIVITY_MODE"], "off")
             self.assertTrue((sess_fast / "deferred-config/jobs/com.apple.chronod.plist").is_symlink())
             self.assertFalse((sess_fast / "config/jobs/com.apple.chronod.plist").exists())
+            spawn_env = json.loads((sess_fast / "spawn-env.json").read_text())
+            self.assertEqual(spawn_env["sim_label"], staged["sim_label"])
+            self.assertEqual(spawn_env["overlay_darwin"], staged["overlay_darwin"])
+            self.assertEqual(spawn_env["helpers_darwin"], "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers")
+            self.assertTrue(str(spawn_env["liblaunch_sim"]).endswith("/usr/lib/system/host/liblaunch_sim.dylib"))
+            self.assertEqual(spawn_env["env"]["XSIM_RUNTIME_HOST_INIT"], "0")
 
             sess_full = root / "sess-full"
             sess_full.mkdir()
@@ -567,6 +599,29 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertIn(
                 in_container_boot.METAL_SIM_BRIDGE_DYLIB,
                 bp_metal["Bootstrap"]["Child"]["DYLD_INSERT_LIBRARIES"],
+            )
+            manifest_stdio = {
+                **manifest,
+                "bridges": {"spawn_stdio_sim": {"path": str(root / "prepared/bridges/XsimSpawnStdioSim.dylib")}},
+            }
+            sess_stdio = root / "sess-stdio"
+            sess_stdio.mkdir()
+            in_container_boot.stage_boot_configurations(
+                session_dir=sess_stdio,
+                runtime_root=rr,
+                coresim_root=cs,
+                manifest=manifest_stdio,
+                udid="43b7326b-fa62-45de-8bdf-7836e1d245ca",
+                boot_profile="full",
+                dyld_cache_darwin=None,
+                debug_logs=False,
+                metal_enabled=True,
+            )
+            bp_stdio = plistlib.loads((sess_stdio / "config/launchd_bootstrap.plist").read_bytes())
+            self.assertTrue(
+                bp_stdio["Bootstrap"]["Child"]["DYLD_INSERT_LIBRARIES"].endswith(
+                    "/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/XsimSpawnStdioSim.dylib"
+                )
             )
             self.assertNotIn("XSIM_CA_SOFTWARE_RENDERER", bp_metal["Bootstrap"]["Child"])
             self.assertNotIn("XSIM_CA_SOFTWARE_RENDERER", bp_metal["Bootstrap"]["Self"])

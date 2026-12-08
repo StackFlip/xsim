@@ -11,6 +11,7 @@ import json
 import os
 import plistlib
 import signal
+import struct
 import subprocess
 import time
 import uuid
@@ -392,9 +393,17 @@ def stage_boot_configurations(
     )
 
     dylibs = (*SIM_BRIDGE_DYLIBS, METAL_SIM_BRIDGE_DYLIB) if metal_enabled else SIM_BRIDGE_DYLIBS
-    sim_inject = ":".join(
+    sim_inject_paths = [
         f"/Volumes/SystemRoot/usr/local/libexec/xsim/sim-bridge/{name}" for name in dylibs
+    ]
+    bridges_meta = manifest.get("bridges")
+    has_stdio_bridge = (
+        (Path(CONTAINER_PREPARED_MOUNT) / "bridges/XsimSpawnStdioSim.dylib").is_file()
+        or (isinstance(bridges_meta, dict) and bool(bridges_meta.get("spawn_stdio_sim")))
     )
+    if has_stdio_bridge:
+        sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimSpawnStdioSim.dylib")
+    sim_inject = ":".join(sim_inject_paths)
     child_env: dict[str, str] = {
         **base_env,
         "DYLD_INSERT_LIBRARIES": sim_inject,
@@ -530,6 +539,19 @@ def stage_boot_configurations(
     }
     (config_dir / "parent-job.plist").write_bytes(plistlib.dumps(parent_job, sort_keys=False))
     os.chmod(config_dir / "parent-job.plist", 0o644)
+
+    spawn_env = {
+        "sim_label": sim_label,
+        "overlay_darwin": overlay_darwin,
+        "helpers_darwin": "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers",
+        "liblaunch_sim": f"{overlay_darwin}/usr/lib/system/host/liblaunch_sim.dylib",
+        "data_darwin": data_darwin,
+        "logs_darwin": logs_darwin,
+        "env": self_env,
+    }
+    spawn_env_path = session_dir / "spawn-env.json"
+    spawn_env_path.write_text(json.dumps(spawn_env, indent=2) + "\n")
+    os.chmod(spawn_env_path, 0o644)
 
     return {
         "udid": udid,
@@ -735,6 +757,72 @@ def start_host_services(
         for fut in futs:
             timings[futs[fut]] = fut.result()
     return timings
+
+
+def _shm_has_home_ui(shm_path: Path) -> bool:
+    """Inspect latest `frames.shm` (`XSFR` v1) ring slot without external dependencies."""
+    if not shm_path.is_file():
+        return False
+    with contextlib.suppress(OSError, ValueError, struct.error):
+        file_size = shm_path.stat().st_size
+        if file_size < 64:
+            return False
+        with shm_path.open("rb") as fh:
+            hdr = fh.read(64)
+            if len(hdr) != 64:
+                return False
+            magic, ver, hdr_sz, slot_cnt, slot_cap, seq, slot, w, h, bpr, pix_fmt, payload_len, _ = (
+                struct.unpack("<IIIIQQIIIIIQI", hdr)
+            )
+            if (
+                magic != 0x52465358
+                or ver != 1
+                or hdr_sz != 64
+                or seq < 1
+                or slot >= slot_cnt
+                or w == 0
+                or h == 0
+                or bpr < w * 4
+                or payload_len != bpr * h
+                or payload_len > slot_cap
+                or pix_fmt not in (0x42475241, 0x52474241)
+            ):
+                return False
+            slot_off = 64 + slot * slot_cap
+            if slot_off + payload_len > file_size:
+                return False
+            fh.seek(slot_off)
+            payload = fh.read(payload_len)
+            if len(payload) != payload_len:
+                return False
+        step_y = max(1, min(32, h))
+        step_x = max(1, min(32, w))
+        mv = memoryview(payload)
+        bgra = pix_fmt == 0x42475241
+        total = 0
+        non_black = 0
+        colorful = 0
+        buckets: set[int] = set()
+        for y in range(0, h, step_y):
+            row_base = y * bpr
+            for x in range(0, w, step_x):
+                off = row_base + x * 4
+                if bgra:
+                    b, g, r = mv[off], mv[off + 1], mv[off + 2]
+                else:
+                    r, g, b = mv[off], mv[off + 1], mv[off + 2]
+                total += 1
+                hi = max(r, g, b)
+                lo = min(r, g, b)
+                if hi > 12:
+                    non_black += 1
+                if hi - lo > 18:
+                    colorful += 1
+                buckets.add(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4))
+        return total > 0 and (non_black / total) >= 0.002 and (
+            (colorful / total) >= 0.005 or len(buckets) >= 16
+        )
+    return False
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -944,14 +1032,23 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     home_ready_marker = session_dir / "home-ready"
     deferred_loaded = False
+    poll_tick = 0
+    shm_path = socket_dir / "frames.shm"
     while not stopping:
+        poll_tick += 1
         if (
             args.boot_profile == "fast"
             and not deferred_loaded
             and staged["deferred_jobs"]
-            and home_ready_marker.is_file()
+            and (
+                home_ready_marker.is_file()
+                or (poll_tick % 5 == 0 and _shm_has_home_ui(shm_path))
+            )
         ):
             deferred_loaded = True
+            if not home_ready_marker.is_file():
+                with contextlib.suppress(OSError):
+                    home_ready_marker.write_text("1\n")
             t_def = time.monotonic()
             res_def = run_darling(
                 prefix,

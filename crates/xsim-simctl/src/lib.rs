@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
-//! Apple `xcrun simctl` CLI parser and JSON schema contract (ADR-0001).
+//! Apple `xcrun simctl` CLI parser, device/runtime store, and session orchestration (ADR-0001).
+
+pub mod execute;
+pub mod session;
+pub mod store;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -7,20 +11,102 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Success exit code matching `xcrun simctl`.
+pub const EXIT_OK: i32 = 0;
+/// Truthful unsupported feature exit code when an in-guest bridge is not yet wired.
+pub const EXIT_UNSUPPORTED: i32 = 2;
+/// BSD `EX_USAGE` exit code for CLI syntax/flag errors.
+pub const EXIT_USAGE: i32 = 64;
+/// Apple `CoreSimulator` invalid device state exit code (`Unable to boot/shutdown device in current state`).
+pub const EXIT_INVALID_STATE: i32 = 149;
+/// Apple `CoreSimulator` missing/invalid device exit code (`No devices are booted.` / `Invalid device`).
+pub const EXIT_INVALID_DEVICE: i32 = 164;
+
+/// Section scope filter accepted by `simctl list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListFilter {
+    #[default]
+    All,
+    Devices,
+    DeviceTypes,
+    Runtimes,
+    Pairs,
+}
+
+/// Delete selector accepted by `simctl delete`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteTarget {
+    Unavailable,
+    All,
+    Device(String),
+}
+
+/// Erase selector accepted by `simctl erase`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EraseTarget {
+    All,
+    Device(String),
+}
+
+/// Container query kind accepted by `simctl get_app_container`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppContainerKind {
+    #[default]
+    App,
+    Data,
+}
+
 /// Parsed Apple `simctl` subcommand and validated arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimctlCommand {
-    /// `simctl list [devices] [--json]`
-    List { devices_only: bool, json: bool },
+    /// `simctl list [devicetypes|runtimes|devices|pairs] [available] [--json|-j]`
+    List {
+        filter: ListFilter,
+        available_only: bool,
+        json: bool,
+    },
+    /// `simctl create <name> <device-type> [<runtime>]`
+    Create {
+        name: String,
+        device_type: String,
+        runtime: Option<String>,
+    },
+    /// `simctl delete <device|unavailable|all>`
+    Delete { target: DeleteTarget },
+    /// `simctl erase <device|all>`
+    Erase { target: EraseTarget },
     /// `simctl boot <device> [--fresh]`
     Boot { device: String, fresh: bool },
     /// `simctl shutdown <device>`
     Shutdown { device: String },
+    /// `simctl bootstatus <device> [-b]`
+    BootStatus {
+        device: String,
+        boot_if_needed: bool,
+    },
     /// `simctl spawn <device> <binary> [args...]`
     Spawn {
         device: String,
         binary: String,
         args: Vec<String>,
+    },
+    /// `simctl launch <device> <bundle-id> [args...]`
+    Launch {
+        device: String,
+        bundle_id: String,
+        args: Vec<String>,
+    },
+    /// `simctl terminate <device> <bundle-id>`
+    Terminate { device: String, bundle_id: String },
+    /// `simctl install <device> <path>`
+    Install { device: String, app_path: PathBuf },
+    /// `simctl uninstall <device> <bundle-id>`
+    Uninstall { device: String, bundle_id: String },
+    /// `simctl get_app_container <device> <bundle-id> [app|data]`
+    GetAppContainer {
+        device: String,
+        bundle_id: String,
+        kind: AppContainerKind,
     },
     /// `simctl io <device> screenshot|recordVideo <path>`
     Io { device: String, action: IoAction },
@@ -45,12 +131,76 @@ pub struct DeviceEntry {
     pub is_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub availability_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_type_identifier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_booted_at: Option<String>,
 }
 
 /// Top-level JSON output of `xcrun simctl list devices --json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceListJson {
     pub devices: BTreeMap<String, Vec<DeviceEntry>>,
+}
+
+/// Device type summary nested under `RuntimeEntry.supportedDeviceTypes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupportedDeviceTypeEntry {
+    pub bundle_path: String,
+    pub identifier: String,
+    pub name: String,
+    pub product_family: String,
+}
+
+/// One runtime record matching Apple `xcrun simctl list runtimes --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeEntry {
+    pub bundle_path: String,
+    pub buildversion: String,
+    pub identifier: String,
+    pub is_available: bool,
+    pub name: String,
+    pub platform: String,
+    pub supported_device_types: Vec<SupportedDeviceTypeEntry>,
+    pub version: String,
+}
+
+/// Top-level JSON output of `xcrun simctl list runtimes --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeListJson {
+    pub runtimes: Vec<RuntimeEntry>,
+}
+
+/// One device type record matching Apple `xcrun simctl list devicetypes --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceTypeEntry {
+    pub bundle_path: String,
+    pub identifier: String,
+    pub name: String,
+    pub product_family: String,
+}
+
+/// Top-level JSON output of `xcrun simctl list devicetypes --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceTypeListJson {
+    pub devicetypes: Vec<DeviceTypeEntry>,
+}
+
+/// Top-level JSON output of unfiltered `xcrun simctl list --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FullListJson {
+    pub devicetypes: Vec<DeviceTypeEntry>,
+    pub runtimes: Vec<RuntimeEntry>,
+    pub devices: BTreeMap<String, Vec<DeviceEntry>>,
+    pub pairs: BTreeMap<String, serde_json::Value>,
 }
 
 /// Errors produced when parsing `simctl` arguments.
@@ -98,11 +248,25 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
     };
     match sub.as_str() {
         "list" => parse_list(rest),
+        "create" => parse_create(rest),
+        "delete" => parse_delete(rest),
+        "erase" => parse_erase(rest),
         "boot" => parse_boot(rest),
         "shutdown" => {
             parse_single_device("shutdown", rest).map(|device| SimctlCommand::Shutdown { device })
         }
+        "bootstatus" => parse_bootstatus(rest),
         "spawn" => parse_spawn(rest),
+        "launch" => parse_launch(rest),
+        "terminate" => parse_pair_args("terminate", rest)
+            .map(|(device, bundle_id)| SimctlCommand::Terminate { device, bundle_id }),
+        "install" => parse_pair_args("install", rest).map(|(device, raw)| SimctlCommand::Install {
+            device,
+            app_path: PathBuf::from(raw),
+        }),
+        "uninstall" => parse_pair_args("uninstall", rest)
+            .map(|(device, bundle_id)| SimctlCommand::Uninstall { device, bundle_id }),
+        "get_app_container" => parse_get_app_container(rest),
         "io" => parse_io(rest),
         "openurl" => parse_openurl(rest),
         _ => Err(SimctlParseError::UnknownSubcommand(sub.clone())),
@@ -110,11 +274,16 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
 }
 
 fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
-    let mut devices_only = false;
+    let mut filter = ListFilter::All;
+    let mut available_only = false;
     let mut json = false;
     for tok in args {
         match tok.as_str() {
-            "devices" => devices_only = true,
+            "devices" => filter = ListFilter::Devices,
+            "devicetypes" => filter = ListFilter::DeviceTypes,
+            "runtimes" => filter = ListFilter::Runtimes,
+            "pairs" => filter = ListFilter::Pairs,
+            "available" => available_only = true,
             "--json" | "-j" => json = true,
             _ => {
                 return Err(SimctlParseError::UnknownFlag {
@@ -124,7 +293,62 @@ fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
             }
         }
     }
-    Ok(SimctlCommand::List { devices_only, json })
+    Ok(SimctlCommand::List {
+        filter,
+        available_only,
+        json,
+    })
+}
+
+fn parse_create(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let Some((name, rest1)) = args.split_first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "create",
+            arg: "name",
+        });
+    };
+    let Some((device_type, rest2)) = rest1.split_first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "create",
+            arg: "device-type",
+        });
+    };
+    let runtime = if let Some((rt, tail)) = rest2.split_first() {
+        if let Some(extra) = tail.first() {
+            return Err(SimctlParseError::UnknownFlag {
+                subcommand: "create",
+                flag: extra.clone(),
+            });
+        }
+        Some(rt.clone())
+    } else {
+        None
+    };
+    Ok(SimctlCommand::Create {
+        name: name.clone(),
+        device_type: device_type.clone(),
+        runtime,
+    })
+}
+
+fn parse_delete(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let raw = parse_single_device("delete", args)?;
+    let target = match raw.as_str() {
+        "unavailable" => DeleteTarget::Unavailable,
+        "all" => DeleteTarget::All,
+        _ => DeleteTarget::Device(raw),
+    };
+    Ok(SimctlCommand::Delete { target })
+}
+
+fn parse_erase(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let raw = parse_single_device("erase", args)?;
+    let target = if raw == "all" {
+        EraseTarget::All
+    } else {
+        EraseTarget::Device(raw)
+    };
+    Ok(SimctlCommand::Erase { target })
 }
 
 fn parse_boot(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
@@ -133,18 +357,13 @@ fn parse_boot(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     for tok in args {
         if tok == "--fresh" {
             fresh = true;
-        } else if tok.starts_with('-') {
+        } else if tok.starts_with('-') || device.is_some() {
             return Err(SimctlParseError::UnknownFlag {
                 subcommand: "boot",
                 flag: tok.clone(),
             });
-        } else if device.is_none() {
-            device = Some(tok.clone());
         } else {
-            return Err(SimctlParseError::UnknownFlag {
-                subcommand: "boot",
-                flag: tok.clone(),
-            });
+            device = Some(tok.clone());
         }
     }
     let Some(device) = device else {
@@ -154,6 +373,33 @@ fn parse_boot(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         });
     };
     Ok(SimctlCommand::Boot { device, fresh })
+}
+
+fn parse_bootstatus(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let mut device: Option<String> = None;
+    let mut boot_if_needed = false;
+    for tok in args {
+        if tok == "-b" || tok == "--boot" {
+            boot_if_needed = true;
+        } else if tok.starts_with('-') || device.is_some() {
+            return Err(SimctlParseError::UnknownFlag {
+                subcommand: "bootstatus",
+                flag: tok.clone(),
+            });
+        } else {
+            device = Some(tok.clone());
+        }
+    }
+    let Some(device) = device else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "bootstatus",
+            arg: "device",
+        });
+    };
+    Ok(SimctlCommand::BootStatus {
+        device,
+        boot_if_needed,
+    })
 }
 
 fn parse_single_device(sub: &'static str, args: &[String]) -> Result<String, SimctlParseError> {
@@ -170,6 +416,31 @@ fn parse_single_device(sub: &'static str, args: &[String]) -> Result<String, Sim
         });
     }
     Ok(dev.clone())
+}
+
+fn parse_pair_args(
+    sub: &'static str,
+    args: &[String],
+) -> Result<(String, String), SimctlParseError> {
+    let Some((first, rest)) = args.split_first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: sub,
+            arg: "device",
+        });
+    };
+    let Some((second, tail)) = rest.split_first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: sub,
+            arg: "target",
+        });
+    };
+    if let Some(extra) = tail.first() {
+        return Err(SimctlParseError::UnknownFlag {
+            subcommand: sub,
+            flag: extra.clone(),
+        });
+    }
+    Ok((first.clone(), second.clone()))
 }
 
 fn parse_spawn(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
@@ -189,6 +460,66 @@ fn parse_spawn(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         device: device.clone(),
         binary: binary.clone(),
         args: tail.to_vec(),
+    })
+}
+
+fn parse_launch(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let Some((device, after_dev)) = args.split_first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "launch",
+            arg: "device",
+        });
+    };
+    let Some((bundle_id, tail)) = after_dev.split_first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "launch",
+            arg: "bundle-id",
+        });
+    };
+    Ok(SimctlCommand::Launch {
+        device: device.clone(),
+        bundle_id: bundle_id.clone(),
+        args: tail.to_vec(),
+    })
+}
+
+fn parse_get_app_container(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let Some((device, rest1)) = args.split_first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "get_app_container",
+            arg: "device",
+        });
+    };
+    let Some((bundle_id, rest2)) = rest1.split_first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "get_app_container",
+            arg: "bundle-id",
+        });
+    };
+    let kind = if let Some((tok, tail)) = rest2.split_first() {
+        if let Some(extra) = tail.first() {
+            return Err(SimctlParseError::UnknownFlag {
+                subcommand: "get_app_container",
+                flag: extra.clone(),
+            });
+        }
+        match tok.as_str() {
+            "app" => AppContainerKind::App,
+            "data" => AppContainerKind::Data,
+            _ => {
+                return Err(SimctlParseError::UnknownFlag {
+                    subcommand: "get_app_container",
+                    flag: tok.clone(),
+                });
+            }
+        }
+    } else {
+        AppContainerKind::App
+    };
+    Ok(SimctlCommand::GetAppContainer {
+        device: device.clone(),
+        bundle_id: bundle_id.clone(),
+        kind,
     })
 }
 
@@ -270,17 +601,26 @@ mod tests {
     #[test]
     fn parses_valid_simctl_commands_and_json_schema() {
         assert_eq!(
-            parse_simctl_args(&vecs(&["list", "devices", "--json"])).unwrap(),
+            parse_simctl_args(&vecs(&["list", "devices", "available", "--json"])).unwrap(),
             SimctlCommand::List {
-                devices_only: true,
-                json: true
+                filter: ListFilter::Devices,
+                available_only: true,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&["create", "Phone", "iPhone 17e"])).unwrap(),
+            SimctlCommand::Create {
+                name: "Phone".to_owned(),
+                device_type: "iPhone 17e".to_owned(),
+                runtime: None,
             }
         );
         assert_eq!(
             parse_simctl_args(&vecs(&["boot", "booted", "--fresh"])).unwrap(),
             SimctlCommand::Boot {
                 device: "booted".to_owned(),
-                fresh: true
+                fresh: true,
             }
         );
         assert_eq!(
@@ -288,8 +628,8 @@ mod tests {
             SimctlCommand::Io {
                 device: "booted".to_owned(),
                 action: IoAction::Screenshot {
-                    output_path: PathBuf::from("/tmp/out.png")
-                }
+                    output_path: PathBuf::from("/tmp/out.png"),
+                },
             }
         );
         let serialized = serde_json::to_string(&DeviceListJson::default()).unwrap();

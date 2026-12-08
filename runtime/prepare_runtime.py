@@ -952,6 +952,87 @@ def compile_iokit_power_bridge(output_path: Path) -> dict[str, object]:
     }
 
 
+def compile_spawn_stdio_bridge(
+    output_path: Path,
+    runtime_version: str = "26.5",
+) -> dict[str, object]:
+    """Compile opt-in iOS-simulator stdio capture dylib from `adapters/display/spawn_stdio_sim.c`."""
+    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
+    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    src = REPO_ROOT / "adapters" / "display" / "spawn_stdio_sim.c"
+    if not src.is_file():
+        raise FileNotFoundError(f"Missing spawn_stdio_sim source: {src}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.exists():
+        os.chmod(output_path, 0o755)
+        output_path.unlink()
+    work = output_path.parent / f".work-{output_path.stem}"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        obj = work / "spawn_stdio_sim.o"
+        tbd = work / "libSystem.tbd"
+        subprocess.run(
+            [
+                clang,
+                f"--target=x86_64-apple-ios{runtime_version}-simulator",
+                "-std=c11",
+                "-O2",
+                "-ffreestanding",
+                "-fPIC",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fno-stack-protector",
+                "-c",
+                str(src),
+                "-o",
+                str(obj),
+            ],
+            check=True,
+        )
+        tbd.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            "targets:         [ x86_64-ios-simulator ]\n"
+            "install-name:    '/usr/lib/libSystem.B.dylib'\n"
+            "current-version: 1.0.0\n"
+            "compatibility-version: 1.0.0\n"
+            "exports:\n"
+            "  - targets:         [ x86_64-ios-simulator ]\n"
+            "    symbols:         [ _close, _dup2, _getenv, _open, _unsetenv ]\n"
+            "...\n"
+        )
+        install_name = darwin_path(f"{CONTAINER_PREPARED_MOUNT}/bridges/XsimSpawnStdioSim.dylib")
+        subprocess.run(
+            [
+                lld,
+                "-arch",
+                "x86_64",
+                "-platform_version",
+                "ios-simulator",
+                runtime_version,
+                runtime_version,
+                "-dylib",
+                "-install_name",
+                install_name,
+                "-o",
+                str(output_path),
+                str(obj),
+                str(tbd),
+            ],
+            check=True,
+        )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    os.chmod(output_path, 0o555)
+    return {
+        "path": str(output_path),
+        "sha256": sha256_file(output_path),
+    }
+
+
 def build_overlay(
     *,
     runtime_root: Path,
@@ -1119,6 +1200,10 @@ def prepare_runtime(
     )
     bridges["iokit_power_bridge"] = compile_iokit_power_bridge(
         out_dir / "bridges" / "iokit-power-bridge"
+    )
+    bridges["spawn_stdio_sim"] = compile_spawn_stdio_bridge(
+        out_dir / "bridges" / "XsimSpawnStdioSim.dylib",
+        runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
     )
     catalog_info = verify_and_install_catalog_v2(catalog_dir, out_dir / "catalog")
     overlay_info = build_overlay(

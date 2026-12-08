@@ -1,0 +1,10 @@
+{
+  "devicetypes": [
+    {
+      "bundlePath": "/var/lib/xsim/coresim",
+      "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
+      "name": "iPhone 17e",
+      "productFamily": "iPhone"
+    }
+  ]
+}

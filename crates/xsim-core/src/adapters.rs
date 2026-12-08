@@ -273,7 +273,7 @@ mod tests {
         let manifest = AdapterManifest::parse_toml(CHECKED_IN_MANIFEST).unwrap();
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(manifest.milestone, "xsim-wave6.27e");
-        assert_eq!(manifest.files.len(), 117);
+        assert_eq!(manifest.files.len(), 118);
 
         let adapters_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters");
         assert_eq!(manifest.verify_directory(&adapters_root), Ok(()));

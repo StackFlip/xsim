@@ -132,6 +132,7 @@ redundant_feature_names = "warn"
 [workspace.dependencies]
 ash = { version = "=0.38.0", default-features = false, features = ["std", "loaded"] }
 ash-window = "=0.13.0"
+plist = "=1.10.5"
 png = "=0.18.1"
 raw-window-handle = "=0.6.2"
 serde = { version = "=1.0.229", features = ["derive"] }
