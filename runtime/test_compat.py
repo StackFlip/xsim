@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import plistlib
 import re
 import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 RUNTIME_DIR = Path(__file__).resolve().parent
@@ -15,7 +17,7 @@ REPO_ROOT = RUNTIME_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from runtime import scan_ios_symbols  # noqa: E402
+from runtime import in_container_boot, run_compat_suite, scan_ios_symbols  # noqa: E402
 
 BANNED_HOST_TOKENS = (
     "/home/" + "sal",
@@ -188,10 +190,164 @@ void* __bsd_syscall_table[600] = {
             self.assertEqual(report["bsd_syscalls_uncovered_tier1"], [])
 
     def test_no_lab_tokens_in_compat_python_files(self) -> None:
-        for rel in ("runtime/scan_ios_symbols.py", "runtime/test_compat.py"):
+        for rel in (
+            "runtime/scan_ios_symbols.py",
+            "runtime/test_compat.py",
+            "runtime/run_compat_suite.py",
+            "runtime/xnu_contract_probe.m",
+        ):
             content = (REPO_ROOT / rel).read_text(encoding="utf-8")
             for token in BANNED_HOST_TOKENS:
                 self.assertNotIn(token, content)
+
+    def test_parses_contract_probe_output_with_mixed_syscall_logs(self) -> None:
+        sample = (
+            "Unimplemented syscall (440)\n"
+            f"{run_compat_suite.CONTRACT_BEGIN}\n"
+            '{"runtime_version":"26.5","backend":"nvidia","total_tests":1,"passed_tests":1,'
+            '"failed_tests":0,"tier1_passed":1,"tier1_total":1,"tier3_truthful_passed":0,'
+            '"tier3_truthful_total":0,"cases":[{"name":"bsd.getpid_ppid",'
+            '"tier":"Tier1ReleaseBlocking","passed":true,"expected":"ok","actual":"pid=1"}]}\n'
+            f"{run_compat_suite.CONTRACT_END}\n"
+            "Unimplemented syscall (242)\n"
+        )
+        parsed = run_compat_suite.parse_contract_probe_output(sample)
+        self.assertEqual(parsed["backend"], "nvidia")
+        self.assertEqual(parsed["passed_tests"], 1)
+        with self.assertRaises(ValueError):
+            run_compat_suite.parse_contract_probe_output("no markers")
+
+    def test_stdlib_png_metrics_and_grid_mad(self) -> None:
+        def make_png(path: Path, rgb: tuple[int, int, int]) -> None:
+            w, h = 24, 24
+            r, g, b = rgb
+            row = bytes([0]) + bytes([r, g, b]) * w
+            raw = row * h
+
+            def chunk(ctype: bytes, payload: bytes) -> bytes:
+                return (
+                    struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", zlib.crc32(ctype + payload))
+                )
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            idat = zlib.compress(raw)
+            path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "dark.png"
+            p2 = Path(tmp) / "bright.png"
+            make_png(p1, (0, 0, 0))
+            make_png(p2, (200, 100, 50))
+            m1, g1 = run_compat_suite.analyze_png_metrics(p1, sample_step=4)
+            m2, g2 = run_compat_suite.analyze_png_metrics(p2, sample_step=4)
+            self.assertEqual(m1["nonblack_frac"], 0.0)
+            self.assertEqual(m2["nonblack_frac"], 1.0)
+            self.assertGreater(run_compat_suite.compute_grid_mad(g1, g2), 100.0)
+
+    def test_read_shm_frame_metrics_distinguishes_grey_and_colorful_icon_band(self) -> None:
+        from runtime import frame_receiver
+
+        w, h = 64, 100
+        stride = w * 4
+        size = stride * h
+        slot_cap = (size + 4095) & ~4095
+
+        def write_shm(path: Path, seq: int, color_band: bool) -> None:
+            buf = bytearray(frame_receiver.XSIM_FRAME_SHM_HEADER_SIZE + slot_cap)
+            struct.pack_into(
+                frame_receiver.XSIM_FRAME_SHM_HEADER_FMT,
+                buf,
+                0,
+                frame_receiver.XSIM_FRAME_SHM_MAGIC,
+                frame_receiver.XSIM_FRAME_SHM_VERSION,
+                frame_receiver.XSIM_FRAME_SHM_HEADER_SIZE,
+                1,
+                slot_cap,
+                seq,
+                0,
+                w,
+                h,
+                stride,
+                frame_receiver.XSIM_FRAME_BGRA,
+                size,
+                0,
+            )
+            base = frame_receiver.XSIM_FRAME_SHM_HEADER_SIZE
+            for y in range(h):
+                row = base + y * stride
+                in_band = int(h * 0.30) <= y <= int(h * 0.52)
+                for x in range(w):
+                    off = row + x * 4
+                    if color_band and in_band:
+                        buf[off : off + 4] = bytes((20, 40, 220, 255))
+                    else:
+                        buf[off : off + 4] = bytes((90, 90, 90, 255))
+            path.write_bytes(bytes(buf))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shm_path = Path(tmp) / "frames.shm"
+            write_shm(shm_path, seq=1, color_band=False)
+            grey = run_compat_suite.read_shm_frame_metrics(shm_path, sample_step=4)
+            assert grey is not None
+            self.assertEqual(grey[0]["icon_band_color_frac"], 0.0)
+            self.assertEqual(grey[0]["seq"], 1)
+
+            write_shm(shm_path, seq=2, color_band=True)
+            colorful = run_compat_suite.read_shm_frame_metrics(shm_path, sample_step=4)
+            assert colorful is not None
+            self.assertGreater(float(colorful[0]["icon_band_color_frac"]), 0.5)
+            self.assertGreater(run_compat_suite.compute_grid_mad(grey[1], colorful[1]), 5.0)
+
+    def test_ensure_device_data_and_deferred_daemon_set(self) -> None:
+        expected_deferred = {
+            "com.apple.FileCoordination",
+            "com.apple.PosterBoard",
+            "com.apple.pluginkit.pkd",
+            "com.apple.geod",
+            "com.apple.assetsd",
+            "com.apple.nanoregistryd",
+            "com.apple.tccd",
+            "com.apple.pasteboard.pasted",
+            "com.apple.contactsd",
+            "com.apple.ABDatabaseDoctor",
+            "com.apple.accountsd",
+            "com.apple.searchd",
+        }
+        self.assertEqual(len(in_container_boot.DEFERRED_SYMLINK_JOBS), 12)
+        self.assertEqual(set(in_container_boot.DEFERRED_SYMLINK_JOBS), expected_deferred)
+        self.assertEqual(in_container_boot.FULL_ONLY_SYMLINK_JOBS, ("com.apple.chronod",))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            in_container_boot.ensure_device_data(data_dir)
+            in_container_boot.ensure_device_data(data_dir)
+
+            prefs = data_dir / "Library/Preferences"
+            migration = plistlib.loads((prefs / "com.apple.migration.plist").read_bytes())
+            support = plistlib.loads((prefs / "com.apple.assistant.support.plist").read_bytes())
+            backedup = plistlib.loads((prefs / "com.apple.assistant.backedup.plist").read_bytes())
+            self.assertEqual(migration, {"LastSystemVersion": "20A1"})
+            self.assertFalse(support["Assistant Enabled"])
+            self.assertEqual(support["Offline Dictation Status"], {})
+            self.assertEqual(backedup, {"Session Language": "en-US"})
+
+    def test_compute_grid_lower_mad_ignores_top_widget_redraw(self) -> None:
+        home_grid = [(255, 255, 255)] * 30 + [(40, 120, 200)] * 70
+        home_metrics: dict[str, float | int] = {"icon_band_color_frac": 0.12, "mean_luma": 55.0, "nonblack_frac": 0.50}
+        widget_drop_grid = [(0, 0, 0)] * 30 + [(40, 120, 200)] * 70
+        app_grid = [(250, 250, 250)] * 100
+        app_metrics: dict[str, float | int] = {"icon_band_color_frac": 0.0, "mean_luma": 250.0, "nonblack_frac": 1.0}
+
+        self.assertGreater(run_compat_suite.compute_grid_mad(home_grid, widget_drop_grid), 20.0)
+        self.assertLess(run_compat_suite.compute_grid_lower_mad(home_grid, widget_drop_grid), 5.0)
+        self.assertTrue(run_compat_suite._is_home_frame(home_grid, home_metrics, widget_drop_grid))
+        self.assertFalse(run_compat_suite._is_app_open_frame(home_grid, home_metrics, home_grid)[0])
+        self.assertFalse(run_compat_suite._is_app_open_frame(home_grid, home_metrics, widget_drop_grid)[0])
+
+        self.assertGreater(run_compat_suite.compute_grid_mad(home_grid, app_grid), 20.0)
+        self.assertGreater(run_compat_suite.compute_grid_lower_mad(home_grid, app_grid), 20.0)
+        self.assertFalse(run_compat_suite._is_home_frame(home_grid, app_metrics, app_grid))
+        self.assertTrue(run_compat_suite._is_app_open_frame(home_grid, app_metrics, app_grid)[0])
 
 
 if __name__ == "__main__":

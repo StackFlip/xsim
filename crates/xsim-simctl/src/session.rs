@@ -226,8 +226,10 @@ struct SpawnedDaemons {
 
 impl SpawnedDaemons {
     fn teardown_all(&self) {
-        shutdown_http_best_effort(&self.socket_dir.join("serve.sock"));
+        // Stop/remove the container before tearing down xsim-serve so backboardd
+        // never sees frame.sock close while still alive ("Framebuffer Server Died").
         run_status_best_effort(Command::new(&self.engine).args(["rm", "-f", &self.container_name]));
+        shutdown_http_best_effort(&self.socket_dir.join("serve.sock"));
         terminate_pid_if_owned(self.serve_pid);
         terminate_pid_if_owned(self.gpud_pid);
         terminate_pid_if_owned(self.power_pid);
@@ -674,10 +676,8 @@ fn read_container_logs_tail(engine: &str, container_name: &str) -> String {
 /// # Errors
 /// Returns an error string when state file cleanup fails.
 pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), String> {
-    let serve_sock = record.socket_dir.join("serve.sock");
-    shutdown_http_best_effort(&serve_sock);
-    thread::sleep(Duration::from_millis(150));
-
+    // Stop and remove the container before closing xsim-serve / frame.sock so
+    // backboardd does not observe an abrupt SimFramebuffer server disconnect.
     run_status_best_effort(Command::new(&record.engine).args([
         "stop",
         "-t",
@@ -685,6 +685,10 @@ pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), 
         &record.container_name,
     ]));
     run_status_best_effort(Command::new(&record.engine).args(["rm", "-f", &record.container_name]));
+
+    let serve_sock = record.socket_dir.join("serve.sock");
+    shutdown_http_best_effort(&serve_sock);
+    thread::sleep(Duration::from_millis(150));
 
     for pid in [record.serve_pid, record.gpud_pid, record.power_pid]
         .into_iter()
@@ -905,7 +909,11 @@ fn map_app_exec_to_darwin(
 ///
 /// # Errors
 /// Returns an error string when `app_path` is not a valid `.app` bundle or file copy fails.
-pub fn install_app(device_data_dir: &Path, app_path: &Path) -> Result<String, String> {
+pub fn install_app(
+    device_data_dir: &Path,
+    app_path: &Path,
+    engine: ContainerEngine,
+) -> Result<String, String> {
     if app_path.extension().and_then(|s| s.to_str()) != Some("app") || !app_path.is_dir() {
         return Err(format!(
             "invalid .app bundle path: `{}`",
@@ -917,17 +925,93 @@ pub fn install_app(device_data_dir: &Path, app_path: &Path) -> Result<String, St
         .join("Containers")
         .join("Bundle")
         .join("Application");
-    fs::create_dir_all(&bundle_root)
-        .map_err(|e| format!("create_dir_all `{}` failed: {e}", bundle_root.display()))?;
-    remove_user_bundle(&bundle_root, &bundle_id)?;
+    remove_user_bundle(&bundle_root, &bundle_id, engine)?;
 
     let app_name = app_path
         .file_name()
         .ok_or_else(|| "app_path missing directory name".to_owned())?;
     let container_uuid = generate_uuid_v4_upper()?;
-    let dest = bundle_root.join(container_uuid).join(app_name);
-    copy_dir_recursive(app_path, &dest)?;
+    let uuid_dir = bundle_root.join(container_uuid);
+    let dest = uuid_dir.join(app_name);
+    if let Err(err) = install_bundle_on_host(&bundle_root, app_path, &dest) {
+        if engine == ContainerEngine::Podman {
+            podman_install_bundle(device_data_dir, app_path, &uuid_dir)?;
+        } else {
+            return Err(err);
+        }
+    }
     Ok(bundle_id)
+}
+
+fn install_bundle_on_host(bundle_root: &Path, app_path: &Path, dest: &Path) -> Result<(), String> {
+    fs::create_dir_all(bundle_root)
+        .map_err(|e| format!("create_dir_all `{}` failed: {e}", bundle_root.display()))?;
+    copy_dir_recursive(app_path, dest)
+}
+
+fn podman_install_bundle(
+    device_data_dir: &Path,
+    app_path: &Path,
+    uuid_dir: &Path,
+) -> Result<(), String> {
+    let containers_dir = device_data_dir.join("Containers");
+    let out = Command::new("podman")
+        .args([
+            "unshare",
+            "sh",
+            "-c",
+            "mkdir -p \"$2\" && cp -a \"$1\" \"$2/\" && chown -R 1000:1000 \"$3\"",
+            "_",
+        ])
+        .arg(app_path)
+        .arg(uuid_dir)
+        .arg(&containers_dir)
+        .output()
+        .map_err(|e| format!("podman unshare install failed: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "podman unshare install into `{}` failed: {stderr}",
+            uuid_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Ensure a directory exists inside device data, falling back to `podman unshare` for subuid parents.
+///
+/// # Errors
+/// Returns an error string when directory creation fails on both host and `podman unshare`.
+pub fn ensure_device_dir(dir: &Path, engine: ContainerEngine) -> Result<(), String> {
+    match fs::create_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if engine == ContainerEngine::Podman => {
+            let out = Command::new("podman")
+                .args([
+                    "unshare",
+                    "sh",
+                    "-c",
+                    "mkdir -p \"$1\" && chown 1000:1000 \"$1\"",
+                    "_",
+                ])
+                .arg(dir)
+                .output()
+                .map_err(|e| format!("podman unshare mkdir `{}` failed: {e}", dir.display()))?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "create app data dir `{}` failed: {err} ({})",
+                    dir.display(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
+        }
+        Err(err) => Err(format!(
+            "create app data dir `{}` failed: {err}",
+            dir.display()
+        )),
+    }
 }
 
 /// Remove a user-installed application bundle by `CFBundleIdentifier`.
@@ -938,19 +1022,20 @@ pub fn uninstall_app(
     runtime: Option<&DiscoveredRuntime>,
     device_data_dir: &Path,
     bundle_id: &str,
+    engine: ContainerEngine,
 ) -> Result<(), String> {
     let bundle_root = device_data_dir
         .join("Containers")
         .join("Bundle")
         .join("Application");
-    if remove_user_bundle(&bundle_root, bundle_id)? {
+    if remove_user_bundle(&bundle_root, bundle_id, engine)? {
         let app_data = device_data_dir
             .join("Containers")
             .join("Data")
             .join("Application")
             .join(bundle_id);
         if app_data.exists() {
-            drop(fs::remove_dir_all(app_data));
+            drop(remove_dir_tree(&app_data, engine));
         }
         return Ok(());
     }
@@ -967,7 +1052,11 @@ pub fn uninstall_app(
     ))
 }
 
-fn remove_user_bundle(bundle_root: &Path, target_bundle_id: &str) -> Result<bool, String> {
+fn remove_user_bundle(
+    bundle_root: &Path,
+    target_bundle_id: &str,
+    engine: ContainerEngine,
+) -> Result<bool, String> {
     if !bundle_root.is_dir() {
         return Ok(false);
     }
@@ -980,8 +1069,7 @@ fn remove_user_bundle(bundle_root: &Path, target_bundle_id: &str) -> Result<bool
             continue;
         }
         if dir_contains_bundle(&uuid_dir, target_bundle_id) {
-            fs::remove_dir_all(&uuid_dir)
-                .map_err(|e| format!("remove `{}` failed: {e}", uuid_dir.display()))?;
+            remove_dir_tree(&uuid_dir, engine)?;
             removed = true;
         }
     }

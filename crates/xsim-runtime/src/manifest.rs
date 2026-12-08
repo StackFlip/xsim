@@ -248,6 +248,10 @@ impl PreparedSessionLaunch {
             "apparmor=unconfined".to_owned(),
             "--security-opt".to_owned(),
             "seccomp=unconfined".to_owned(),
+            "--shm-size".to_owned(),
+            "2g".to_owned(),
+            "--pids-limit".to_owned(),
+            "8192".to_owned(),
         ];
         self.push_bind_mounts(&mut argv);
         self.push_env_vars(&mut argv);
@@ -529,10 +533,9 @@ mod tests {
         assert!(fs::remove_dir_all(&root).is_ok());
     }
 
-    #[test]
-    fn builds_podman_docker_detached_launch_and_exec_spawn_argv() {
-        let launch = PreparedSessionLaunch {
-            engine: ContainerEngine::Podman,
+    fn sample_launch(engine: ContainerEngine) -> PreparedSessionLaunch {
+        PreparedSessionLaunch {
+            engine,
             session_id: "simctl-123".to_owned(),
             udid: "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE".to_owned(),
             prepared_dir: PathBuf::from("/tmp/prep"),
@@ -544,8 +547,13 @@ mod tests {
             debug_logs: false,
             refresh_centihz: 6000,
             boot_profile: "fast".to_owned(),
-        };
-        let Ok((prog, podman_argv)) = launch.to_detached_run_argv() else {
+        }
+    }
+
+    #[test]
+    fn builds_podman_docker_detached_launch_and_exec_spawn_argv() {
+        let Ok((prog, podman_argv)) = sample_launch(ContainerEngine::Podman).to_detached_run_argv()
+        else {
             panic!("detached argv failed");
         };
         assert_eq!(prog, "podman");
@@ -554,13 +562,17 @@ mod tests {
         assert!(podman_argv.contains(&"--metal-socket".to_owned()));
         assert!(podman_argv.contains(&"fast".to_owned()));
 
-        let mut docker_launch = launch;
-        docker_launch.engine = ContainerEngine::Docker;
-        let Ok((dprog, docker_argv)) = docker_launch.to_detached_run_argv() else {
+        let Ok((dprog, docker_argv)) =
+            sample_launch(ContainerEngine::Docker).to_detached_run_argv()
+        else {
             panic!("docker argv failed");
         };
         assert_eq!(dprog, "docker");
         assert!(docker_argv.contains(&"/tmp/sock:/run/xsim:rw".to_owned()));
+        for pair in [["--shm-size", "2g"], ["--pids-limit", "8192"]] {
+            assert!(podman_argv.windows(2).any(|w| w == pair));
+            assert!(docker_argv.windows(2).any(|w| w == pair));
+        }
 
         let spawn_env = SpawnEnv {
             sim_label: "org.xsim.device.U.launchd_sim".to_owned(),

@@ -418,6 +418,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 *in_container_boot.REWRITTEN_BASE_JOBS,
                 *in_container_boot.CORE_SYMLINK_JOBS,
                 *in_container_boot.DEFERRED_SYMLINK_JOBS,
+                *in_container_boot.FULL_ONLY_SYMLINK_JOBS,
             )
             for label in base_symlinks:
                 (daemons / f"{label}.plist").write_bytes(
@@ -482,7 +483,7 @@ class RuntimeUnitTests(unittest.TestCase):
             )
             deferred = staged["deferred_jobs"]
             assert isinstance(deferred, list)
-            self.assertEqual(len(deferred), 4)
+            self.assertEqual(len(deferred), 12)
             bp = plistlib.loads((sess_fast / "config/launchd_bootstrap.plist").read_bytes())
             self.assertEqual(bp["Bootstrap"]["Self"]["XSIM_RUNTIME_HOST_INIT"], "0")
             self.assertNotIn("XSIM_RUNTIME_HOST_INIT", bp["Bootstrap"]["Child"])
@@ -508,7 +509,9 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertEqual(sb["EnvironmentVariables"]["XSIM_RUNTIME_HOST_INIT"], "1")
             self.assertEqual(sb["EnvironmentVariables"]["OS_ACTIVITY_MODE"], "off")
             self.assertEqual(bp["Bootstrap"]["Child"]["OS_ACTIVITY_MODE"], "off")
-            self.assertTrue((sess_fast / "deferred-config/jobs/com.apple.chronod.plist").is_symlink())
+            self.assertTrue((sess_fast / "deferred-config/jobs/com.apple.PosterBoard.plist").is_symlink())
+            self.assertFalse((sess_fast / "config/jobs/com.apple.PosterBoard.plist").exists())
+            self.assertFalse((sess_fast / "deferred-config/jobs/com.apple.chronod.plist").exists())
             self.assertFalse((sess_fast / "config/jobs/com.apple.chronod.plist").exists())
             spawn_env = json.loads((sess_fast / "spawn-env.json").read_text())
             self.assertEqual(spawn_env["sim_label"], staged["sim_label"])

@@ -34,6 +34,7 @@ def darwin_path(container_path: str) -> str:
         raise ValueError(f"Expected absolute container path, got {container_path!r}")
     return f"/Volumes/SystemRoot{container_path}"
 
+
 SYSTEM_ACCOUNTS: tuple[tuple[str, str, dict[str, str]], ...] = (
     (
         "xsim",
@@ -110,9 +111,19 @@ CORE_SYMLINK_JOBS = (
 DEFERRED_SYMLINK_JOBS = (
     "com.apple.FileCoordination",
     "com.apple.PosterBoard",
-    "com.apple.chronod",
     "com.apple.pluginkit.pkd",
+    "com.apple.geod",
+    "com.apple.assetsd",
+    "com.apple.nanoregistryd",
+    "com.apple.tccd",
+    "com.apple.pasteboard.pasted",
+    "com.apple.contactsd",
+    "com.apple.ABDatabaseDoctor",
+    "com.apple.accountsd",
+    "com.apple.searchd",
 )
+
+FULL_ONLY_SYMLINK_JOBS = ("com.apple.chronod",)
 
 UI_JOBS = (
     "com.apple.runningboardd",
@@ -222,9 +233,36 @@ def ensure_prefix_accounts(prefix: Path) -> list[str]:
 
 
 def ensure_device_data(data_dir: Path) -> None:
-    """Create Simulator device data hierarchy idempotently."""
+    """Create Simulator device data hierarchy and default preferences idempotently."""
     for rel in DEVICE_DATA_DIRS:
         (data_dir / rel).mkdir(parents=True, exist_ok=True)
+    prefs_dir = data_dir / "Library/Preferences"
+    prefs_dir.mkdir(parents=True, exist_ok=True)
+    assistant_plists: tuple[tuple[str, dict[str, object]], ...] = (
+        (
+            "com.apple.assistant.support.plist",
+            {
+                "Assistant Enabled": False,
+                "Dictation Enabled": False,
+                "Dictation SLS Enabled": False,
+                "Offline Dictation Status": {},
+                "Session Language": "en-US",
+            },
+        ),
+        (
+            "com.apple.assistant.backedup.plist",
+            {"Session Language": "en-US"},
+        ),
+        (
+            "com.apple.migration.plist",
+            {"LastSystemVersion": "20A1"},
+        ),
+    )
+    for filename, payload in assistant_plists:
+        plist_path = prefs_dir / filename
+        if not plist_path.exists():
+            plist_path.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_BINARY))
+            os.chmod(plist_path, 0o644)
     warning = data_dir / "var/run/memory_warning_simulation"
     if not warning.exists():
         warning.touch(mode=0o644)
@@ -291,8 +329,7 @@ def build_base_environment(
         "DYLD_FALLBACK_FRAMEWORK_PATH": f"{overlay_darwin}/System/Library/Frameworks",
         "DYLD_FALLBACK_LIBRARY_PATH": f"{overlay_darwin}/usr/lib",
         "PATH": ":".join(
-            f"{overlay_darwin}{suffix}"
-            for suffix in ("/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin")
+            f"{overlay_darwin}{suffix}" for suffix in ("/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin")
         ),
         "HOME": data_darwin,
         "CFFIXED_USER_HOME": data_darwin,
@@ -393,13 +430,10 @@ def stage_boot_configurations(
     )
 
     dylibs = (*SIM_BRIDGE_DYLIBS, METAL_SIM_BRIDGE_DYLIB) if metal_enabled else SIM_BRIDGE_DYLIBS
-    sim_inject_paths = [
-        f"/Volumes/SystemRoot/usr/local/libexec/xsim/sim-bridge/{name}" for name in dylibs
-    ]
+    sim_inject_paths = [f"/Volumes/SystemRoot/usr/local/libexec/xsim/sim-bridge/{name}" for name in dylibs]
     bridges_meta = manifest.get("bridges")
-    has_stdio_bridge = (
-        (Path(CONTAINER_PREPARED_MOUNT) / "bridges/XsimSpawnStdioSim.dylib").is_file()
-        or (isinstance(bridges_meta, dict) and bool(bridges_meta.get("spawn_stdio_sim")))
+    has_stdio_bridge = (Path(CONTAINER_PREPARED_MOUNT) / "bridges/XsimSpawnStdioSim.dylib").is_file() or (
+        isinstance(bridges_meta, dict) and bool(bridges_meta.get("spawn_stdio_sim"))
     )
     if has_stdio_bridge:
         sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimSpawnStdioSim.dylib")
@@ -490,6 +524,7 @@ def stage_boot_configurations(
     base_symlinks = list(CORE_SYMLINK_JOBS)
     if boot_profile == "full":
         base_symlinks.extend(DEFERRED_SYMLINK_JOBS)
+        base_symlinks.extend(FULL_ONLY_SYMLINK_JOBS)
     else:
         for label in DEFERRED_SYMLINK_JOBS:
             write_symlink_job(deferred_jobs, label)
@@ -625,7 +660,8 @@ def start_host_services(
                 f"DYLD_LIBRARY_PATH={display_bin}",
                 "XSIM_HOST_XPC_STRING_WIRE=1",
                 "XSIM_IOSURFACE_QUIET=1",
-                "DYLD_INSERT_LIBRARIES=" + ":".join(
+                "DYLD_INSERT_LIBRARIES="
+                + ":".join(
                     f"{display_bin}/{lib}"
                     for lib in ("XsimUlock.dylib", "XsimXPCShmem.dylib", "XsimXPCStringWire.dylib")
                 ),
@@ -647,7 +683,8 @@ def start_host_services(
                     if os.environ.get("XSIM_DISABLE_SHM_RING") == "1"
                     else (f"XSIM_FRAME_SHM_PATH={socket_darwin}/frames.shm",)
                 ),
-                "DYLD_INSERT_LIBRARIES=" + ":".join(
+                "DYLD_INSERT_LIBRARIES="
+                + ":".join(
                     f"{display_bin}/{lib}"
                     for lib in ("XsimLog.dylib", "XsimWeakMap.dylib", "XsimFence.dylib", "XsimUlock.dylib")
                 ),
@@ -694,7 +731,8 @@ def start_host_services(
             f"DYLD_LIBRARY_PATH={display_bin}",
             "XSIM_HOST_XPC_STRING_WIRE=1",
             "XSIM_HOST_XPC_SHMEM_WIRE=1",
-            "DYLD_INSERT_LIBRARIES=" + ":".join(
+            "DYLD_INSERT_LIBRARIES="
+            + ":".join(
                 f"{display_bin}/{lib}"
                 for lib in ("XsimUlock.dylib", "XsimXPCStringWire.dylib", "XsimXPCShmemWire.dylib")
             ),
@@ -771,8 +809,8 @@ def _shm_has_home_ui(shm_path: Path) -> bool:
             hdr = fh.read(64)
             if len(hdr) != 64:
                 return False
-            magic, ver, hdr_sz, slot_cnt, slot_cap, seq, slot, w, h, bpr, pix_fmt, payload_len, _ = (
-                struct.unpack("<IIIIQQIIIIIQI", hdr)
+            magic, ver, hdr_sz, slot_cnt, slot_cap, seq, slot, w, h, bpr, pix_fmt, payload_len, _ = struct.unpack(
+                "<IIIIQQIIIIIQI", hdr
             )
             if (
                 magic != 0x52465358
@@ -819,9 +857,7 @@ def _shm_has_home_ui(shm_path: Path) -> bool:
                 if hi - lo > 18:
                     colorful += 1
                 buckets.add(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4))
-        return total > 0 and (non_black / total) >= 0.002 and (
-            (colorful / total) >= 0.005 or len(buckets) >= 16
-        )
+        return total > 0 and (non_black / total) >= 0.002 and ((colorful / total) >= 0.005 or len(buckets) >= 16)
     return False
 
 
@@ -854,9 +890,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     manifest = json.loads((prepared_dir / "prepared-manifest.json").read_text())
     dyld_cache_darwin = (
-        darwin_path(CONTAINER_DYLD_CACHE_MOUNT)
-        if (dyld_cache_dir / "dyld_sim_shared_cache_x86_64").is_file()
-        else None
+        darwin_path(CONTAINER_DYLD_CACHE_MOUNT) if (dyld_cache_dir / "dyld_sim_shared_cache_x86_64").is_file() else None
     )
 
     device_dir = session_dir / "device"
@@ -915,9 +949,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     os.chmod(prefix_tmp, 0o1777)
     res_srv = run_darling(prefix, "shell", "/usr/bin/true", check=False)
     if res_srv.returncode != 0:
-        raise RuntimeError(
-            f"darlingserver readiness check failed: rc={res_srv.returncode} err={res_srv.stderr!r}"
-        )
+        raise RuntimeError(f"darlingserver readiness check failed: rc={res_srv.returncode} err={res_srv.stderr!r}")
     phases["darlingserver_ready_ms"] = round((time.monotonic() - t_srv) * 1000.0, 2)
 
     # 3. Start host Mach receivers and load parent launchd_sim job in parallel
@@ -1019,6 +1051,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         + "\n"
     )
+    os.chmod(phases_file, 0o644)
     print("XSIM_BOOT_DISPATCHED", json.dumps(phases), flush=True)
 
     stopping = False
@@ -1040,10 +1073,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.boot_profile == "fast"
             and not deferred_loaded
             and staged["deferred_jobs"]
-            and (
-                home_ready_marker.is_file()
-                or (poll_tick % 5 == 0 and _shm_has_home_ui(shm_path))
-            )
+            and (home_ready_marker.is_file() or (poll_tick % 5 == 0 and _shm_has_home_ui(shm_path)))
         ):
             deferred_loaded = True
             if not home_ready_marker.is_file():
@@ -1088,6 +1118,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 + "\n"
             )
+            os.chmod(phases_file, 0o644)
         time.sleep(0.1)
 
     run_darling(prefix, "shutdown", env_extra={"XSIM_FAST_SHUTDOWN": "1"}, check=False)

@@ -37,6 +37,10 @@ CONTAINER_SECURITY_FLAGS: tuple[str, ...] = (
     "apparmor=unconfined",
     "--security-opt",
     "seccomp=unconfined",
+    "--shm-size",
+    "2g",
+    "--pids-limit",
+    "8192",
 )
 
 
@@ -58,9 +62,7 @@ def check_disk_floor(target_dir: Path, min_free_gib: int = DEFAULT_MIN_FREE_GIB)
     min_bytes = min_free_gib * (1024**3)
     if usage.free < min_bytes:
         free_gib = usage.free / (1024**3)
-        raise RuntimeError(
-            f"Insufficient free space at {probe}: {free_gib:.2f} GiB free, {min_free_gib} GiB required"
-        )
+        raise RuntimeError(f"Insufficient free space at {probe}: {free_gib:.2f} GiB free, {min_free_gib} GiB required")
     return usage.free
 
 

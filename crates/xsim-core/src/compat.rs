@@ -253,9 +253,19 @@ const TIER3_BSD_RULES: &[CatalogRule] = &[
         "XNU kernel microstackshot",
     ),
     rule_bsd(494, "persona", "Darwin multi-persona credential container"),
+    rule_bsd(
+        520,
+        "terminate_with_payload",
+        "XNU os_reason_t payload termination; runningboardd falls back to POSIX SIGKILL",
+    ),
     rule_bsd(526, "fmount", "Privileged fd mount"),
     rule_bsd(527, "ntp_adjtime", "Privileged kernel NTP PLL adjustment"),
     rule_bsd(528, "ntp_gettime", "Privileged kernel NTP status"),
+    rule_bsd(
+        529,
+        "os_fault_with_payload",
+        "XNU os_reason_t kernel fault payload reporter",
+    ),
     rule_bsd(
         531,
         "__mach_bridge_remote_time",
@@ -315,11 +325,6 @@ const TIER2_BSD_RULES: &[CatalogRule] = &[
         "Targeted v1.x eventlink signal+wait",
     ),
     rule_bsd_tier2(
-        520,
-        "terminate_with_payload",
-        "Targeted v1.x reason-coded process termination",
-    ),
-    rule_bsd_tier2(
         522,
         "necp_session_open",
         "Targeted v1.x NetworkExtension NECP session open",
@@ -333,11 +338,6 @@ const TIER2_BSD_RULES: &[CatalogRule] = &[
         525,
         "net_qos_guideline",
         "Targeted v1.x network QoS guideline",
-    ),
-    rule_bsd_tier2(
-        529,
-        "os_fault_with_payload",
-        "Targeted v1.x OS fault payload reporter",
     ),
     rule_bsd_tier2(
         553,
@@ -642,13 +642,13 @@ mod tests {
 
     #[test]
     fn classifies_observed_syscalls_and_fails_closed_on_unknowns() {
-        for nr in [242, 433, 434, 440, 446, 494] {
+        for nr in [242, 433, 434, 440, 446, 494, 520, 529] {
             let (_sym, tier, errno) = classify_bsd_syscall(nr);
             assert_eq!(tier, CompatTier::Tier3IntentionalUnsupported);
             assert_eq!(errno, DARWIN_ENOSYS);
         }
-        let (_sym520, tier520, _) = classify_bsd_syscall(520);
-        assert_eq!(tier520, CompatTier::Tier2V1x);
+        let (_sym480, tier480, _) = classify_bsd_syscall(480);
+        assert_eq!(tier480, CompatTier::Tier2V1x);
 
         let (_sym_unk, tier_unk, _) = classify_bsd_syscall(999);
         assert_eq!(tier_unk, CompatTier::Tier1ReleaseBlocking);

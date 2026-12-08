@@ -262,6 +262,10 @@ impl OciContainerSpec {
             "apparmor=unconfined".to_owned(),
             "--security-opt".to_owned(),
             "seccomp=unconfined".to_owned(),
+            "--shm-size".to_owned(),
+            "2g".to_owned(),
+            "--pids-limit".to_owned(),
+            "8192".to_owned(),
             "-v".to_owned(),
             sock_bind,
             "-v".to_owned(),
@@ -382,6 +386,8 @@ mod tests {
                 argv.windows(2)
                     .any(|w| w == ["--security-opt", "seccomp=unconfined"])
             );
+            assert!(argv.windows(2).any(|w| w == ["--shm-size", "2g"]));
+            assert!(argv.windows(2).any(|w| w == ["--pids-limit", "8192"]));
             assert!(argv.iter().any(|arg| arg == expected_sock_bind));
             assert!(
                 argv.iter()

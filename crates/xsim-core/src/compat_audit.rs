@@ -231,7 +231,11 @@ fn infer_process_name(path: &Path) -> String {
 }
 
 fn ingest_log_line(process_name: &str, line: &str, acc: &mut AuditAccumulator) {
-    if line.contains("XSIM_FATAL_SIGNAL") || line.contains("XSIM_REGION_BACKING_FAIL") {
+    if line.contains("XSIM_FATAL_SIGNAL")
+        || line.contains("XSIM_REGION_BACKING_FAIL")
+        || line.contains("XSIM_DSERVER_FATAL")
+        || line.contains("XSIM_DSERVER_TERMINATE")
+    {
         acc.push_fatal_fault(process_name, line);
         acc.push_refusal(
             process_name,
@@ -368,12 +372,13 @@ mod tests {
             "Unimplemented syscall (999)\nXSIM_FATAL_SIGNAL signo=11\nIOSurface.Remote method=9 result=0xe00002c7\n",
             &mut acc,
         );
+        ingest_log_text("dserver", "XSIM_DSERVER_FATAL sig=11 rip=0x0\n", &mut acc);
         let report = acc.finish();
         assert!(!report.passed);
-        assert_eq!(report.fatal_fault_count, 1);
-        assert_eq!(report.tier1_blocking_count, 5);
+        assert_eq!(report.fatal_fault_count, 2);
+        assert_eq!(report.tier1_blocking_count, 6);
         assert_eq!(report.tier3_expected_count, 0);
-        assert_eq!(report.fatal_faults.len(), 1);
+        assert_eq!(report.fatal_faults.len(), 2);
     }
 
     #[test]

@@ -634,7 +634,7 @@ fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlO
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
-    if let Err(err) = crate::session::install_app(&data_dir, app_path) {
+    if let Err(err) = crate::session::install_app(&data_dir, app_path, ctx.engine) {
         return SimctlOutcome::err(1, err);
     }
     SimctlOutcome::ok_text(String::new())
@@ -654,7 +654,7 @@ fn exec_uninstall(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> Simct
         .iter()
         .find(|r| r.runtime_identifier == dev.runtime_identifier);
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
-    if let Err(err) = crate::session::uninstall_app(rt, &data_dir, bundle_id) {
+    if let Err(err) = crate::session::uninstall_app(rt, &data_dir, bundle_id, ctx.engine) {
         return SimctlOutcome::err(1, err);
     }
     SimctlOutcome::ok_text(String::new())
@@ -686,8 +686,8 @@ fn exec_get_app_container(
     let target_path = match kind {
         AppContainerKind::App => bundle.app_dir,
         AppContainerKind::Data => {
-            if let Err(err) = fs::create_dir_all(&bundle.data_dir) {
-                return SimctlOutcome::err(1, format!("create app data dir failed: {err}"));
+            if let Err(err) = crate::session::ensure_device_dir(&bundle.data_dir, ctx.engine) {
+                return SimctlOutcome::err(1, err);
             }
             bundle.data_dir
         }
