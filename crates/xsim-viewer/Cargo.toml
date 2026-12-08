@@ -6,8 +6,18 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "xsim-viewer"
+path = "src/bin/xsim-viewer.rs"
+
 [dependencies]
+ash.workspace = true
+ash-window.workspace = true
+raw-window-handle.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+winit.workspace = true
+xsim-serve.workspace = true
 
 [lints]
 workspace = true

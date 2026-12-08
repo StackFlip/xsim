@@ -1,6 +1,24 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Zero-copy `winit + ash` Vulkan desktop viewport contract (ADR-0003).
 //! Rich management UI belongs to the separate `xtoolbox` GPUI application.
+
+#[forbid(unsafe_code)]
+pub mod app;
+#[forbid(unsafe_code)]
+pub mod config;
+#[forbid(unsafe_code)]
+pub mod input_client;
+#[forbid(unsafe_code)]
+pub mod shm;
+#[expect(unsafe_code, reason = "Vulkan swapchain and staging upload via ash")]
+pub mod vulkan;
+
+pub use app::{ViewerRunReport, run_viewer};
+pub use config::{
+    SwapchainPresentMode, VIEWER_USAGE, ViewerBackend, ViewerCliConfig, ViewportRect,
+    parse_viewer_args,
+};
+pub use shm::{PixelFormat, ShmFrameMeta, ShmRingReader};
 
 use std::fmt;
 use std::path::PathBuf;

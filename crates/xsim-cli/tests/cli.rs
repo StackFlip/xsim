@@ -68,9 +68,6 @@ fn unimplemented_runtime_and_invalid_flags_return_non_zero_without_faking() {
     assert_eq!(boot.stdout, [] as [u8; 0]);
     assert_ne!(boot.stderr, [] as [u8; 0]);
 
-    let gpud = Command::new(bin).args(["gpud"]).output().unwrap();
-    assert_eq!(gpud.status.code(), Some(2));
-
     let bad_engine = Command::new(bin)
         .args(["--engine", "bwrap", "doctor", "--json"])
         .output()
@@ -105,4 +102,53 @@ fn unimplemented_runtime_and_invalid_flags_return_non_zero_without_faking() {
         .output()
         .unwrap();
     assert_eq!(serve_bad.status.code(), Some(64));
+}
+
+#[test]
+fn viewer_and_gpud_subcommands_dispatch_cleanly() {
+    let bin = env!("CARGO_BIN_EXE_xsim");
+
+    let viewer_help = Command::new(bin)
+        .args(["viewer", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(viewer_help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&viewer_help.stdout).contains("usage: xsim viewer"));
+
+    let viewer_bad = Command::new(bin)
+        .args(["viewer", "--shm-path", "relative.shm"])
+        .output()
+        .unwrap();
+    assert_eq!(viewer_bad.status.code(), Some(64));
+
+    let viewer_bench = Command::new(bin)
+        .args(["viewer", "--headless-bench", "2", "--quiet"])
+        .output()
+        .unwrap();
+    assert_eq!(viewer_bench.status.code(), Some(0));
+
+    let gpud_ok = Command::new(bin)
+        .args(["gpud"])
+        .env("XSIM_GPUD_BIN", "/bin/true")
+        .output()
+        .unwrap();
+    assert_eq!(gpud_ok.status.code(), Some(0));
+
+    if let Some(sibling) = std::path::Path::new(bin)
+        .parent()
+        .map(|d| d.join("xsim-gpud"))
+        && sibling.is_file()
+    {
+        let gpud_help = Command::new(bin).args(["gpud", "--help"]).output().unwrap();
+        assert_eq!(gpud_help.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&gpud_help.stdout).contains("Usage: xsim-gpud"));
+    }
+
+    let gpud_missing = Command::new(bin)
+        .args(["gpud", "--help"])
+        .env("XSIM_GPUD_BIN", "/nonexistent/xsim-gpud")
+        .output()
+        .unwrap();
+    assert_eq!(gpud_missing.status.code(), Some(1));
+    assert_ne!(gpud_missing.stderr, [] as [u8; 0]);
 }

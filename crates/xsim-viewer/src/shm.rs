@@ -1,0 +1,317 @@
+//! Lock-free `XSFR` `frames.shm` triple-buffered shared-memory reader for `xsim-viewer`.
+
+use std::fs::File;
+use std::io::ErrorKind;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use xsim_serve::ingest::{
+    XSIM_FRAME_BGRA, XSIM_FRAME_MAX_BYTES, XSIM_FRAME_MAX_DIMENSION, XSIM_FRAME_RGBA,
+    XSIM_FRAME_SHM_HEADER_SIZE, XSIM_FRAME_SHM_MAGIC, XSIM_FRAME_SHM_VERSION,
+};
+
+/// Pixel format tags exposed in `frames.shm` (`XSFR` headers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    Bgra8888,
+    Rgba8888,
+}
+
+impl PixelFormat {
+    fn decode(fourcc: u32) -> Result<Self, String> {
+        match fourcc {
+            XSIM_FRAME_BGRA => Ok(Self::Bgra8888),
+            XSIM_FRAME_RGBA => Ok(Self::Rgba8888),
+            other => Err(format!("unsupported XSFR pixel_format=0x{other:08x}")),
+        }
+    }
+}
+
+/// Validated metadata for the latest frame present in `frames.shm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShmFrameMeta {
+    pub sequence: u64,
+    pub slot: u32,
+    pub slot_count: u32,
+    pub slot_capacity: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bytes_per_row: u32,
+    pub pixel_format: PixelFormat,
+    pub payload_bytes: usize,
+}
+
+impl ShmFrameMeta {
+    /// Decode and validate a 64-byte little-endian `XSFR` header.
+    ///
+    /// # Errors
+    /// Returns a diagnostic message when magic, version, slot bounds, dimensions, or stride fail.
+    pub fn decode_header(buf: &[u8; XSIM_FRAME_SHM_HEADER_SIZE]) -> Result<Option<Self>, String> {
+        let magic = le_u32(buf, 0)?;
+        let version = le_u32(buf, 4)?;
+        let hdr_size = le_u32(buf, 8)?;
+        if magic != XSIM_FRAME_SHM_MAGIC || version != XSIM_FRAME_SHM_VERSION || hdr_size != 64 {
+            return Err(format!(
+                "invalid XSFR header magic=0x{magic:08x} v={version} hdr={hdr_size}"
+            ));
+        }
+        let slot_count = le_u32(buf, 12)?;
+        let slot_capacity = le_u64(buf, 16)?;
+        let sequence = le_u64(buf, 24)?;
+        let slot = le_u32(buf, 32)?;
+        if sequence == 0 {
+            return Ok(None);
+        }
+        if slot_count == 0 || slot >= slot_count {
+            return Err(format!(
+                "XSFR slot out of range: slot={slot} count={slot_count}"
+            ));
+        }
+        let width = le_u32(buf, 36)?;
+        let height = le_u32(buf, 40)?;
+        let bytes_per_row = le_u32(buf, 44)?;
+        let pixel_format = PixelFormat::decode(le_u32(buf, 48)?)?;
+        let payload_u64 = le_u64(buf, 52)?;
+        validate_geometry(width, height, bytes_per_row, payload_u64, slot_capacity)?;
+        let payload_bytes =
+            usize::try_from(payload_u64).map_err(|_| "XSFR payload length overflow".to_owned())?;
+        Ok(Some(Self {
+            sequence,
+            slot,
+            slot_count,
+            slot_capacity,
+            width,
+            height,
+            bytes_per_row,
+            pixel_format,
+            payload_bytes,
+        }))
+    }
+}
+
+fn validate_geometry(
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+    payload_u64: u64,
+    slot_capacity: u64,
+) -> Result<(), String> {
+    if width == 0
+        || height == 0
+        || width > XSIM_FRAME_MAX_DIMENSION
+        || height > XSIM_FRAME_MAX_DIMENSION
+    {
+        return Err(format!("invalid XSFR dimensions {width}x{height}"));
+    }
+    let min_bpr = u64::from(width).saturating_mul(4);
+    if !bytes_per_row.is_multiple_of(4) || u64::from(bytes_per_row) < min_bpr {
+        return Err(format!(
+            "invalid XSFR stride {bytes_per_row} for width {width}"
+        ));
+    }
+    let min_payload = u64::from(bytes_per_row).saturating_mul(u64::from(height));
+    if payload_u64 < min_payload
+        || payload_u64 > slot_capacity
+        || payload_u64 > XSIM_FRAME_MAX_BYTES
+    {
+        return Err(format!(
+            "invalid XSFR payload={payload_u64} min={min_payload} cap={slot_capacity}"
+        ));
+    }
+    Ok(())
+}
+
+/// Reusable reader that polls `frames.shm` without busy-allocating per frame.
+#[derive(Debug)]
+pub struct ShmRingReader {
+    path: PathBuf,
+    file: Option<File>,
+    last_sequence: u64,
+}
+
+impl ShmRingReader {
+    /// Create a lazy reader targeting `path`.
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            file: None,
+            last_sequence: 0,
+        }
+    }
+
+    /// Return the configured `frames.shm` path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Poll `frames.shm` and copy the newest unseen slot into `scratch` without tearing.
+    ///
+    /// Returns `Ok(Some(meta))` when a newer sequence was read into `scratch`.
+    /// Returns `Ok(None)` when the file does not exist yet or no newer frame arrived.
+    ///
+    /// # Errors
+    /// Returns an error string when an existing `frames.shm` has a corrupt header or unreadable slot.
+    pub fn poll_latest(&mut self, scratch: &mut Vec<u8>) -> Result<Option<ShmFrameMeta>, String> {
+        if self.file.is_none() {
+            match File::open(&self.path) {
+                Ok(opened) => self.file = Some(opened),
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(err) => {
+                    return Err(format!("open `{}` failed: {err}", self.path.display()));
+                }
+            }
+        }
+        for _attempt in 0..2 {
+            let Some(file) = self.file.as_ref() else {
+                return Ok(None);
+            };
+            let Some(meta1) = read_meta(file, &self.path)? else {
+                return Ok(None);
+            };
+            if meta1.sequence <= self.last_sequence {
+                return Ok(None);
+            }
+            if !read_slot_into(file, meta1, scratch)? {
+                continue;
+            }
+            let Some(meta2) = read_meta(file, &self.path)? else {
+                return Ok(None);
+            };
+            let advanced = meta2.sequence.saturating_sub(meta1.sequence);
+            let slot_safe = advanced < u64::from(meta1.slot_count) && meta2.slot != meta1.slot;
+            if meta2.sequence == meta1.sequence || slot_safe {
+                self.last_sequence = meta1.sequence;
+                return Ok(Some(meta1));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn read_meta(file: &File, path: &Path) -> Result<Option<ShmFrameMeta>, String> {
+    let mut buf = [0_u8; XSIM_FRAME_SHM_HEADER_SIZE];
+    match file.read_exact_at(&mut buf, 0) {
+        Ok(()) => ShmFrameMeta::decode_header(&buf),
+        Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(None),
+        Err(err) => Err(format!(
+            "read XSFR header `{}` failed: {err}",
+            path.display()
+        )),
+    }
+}
+
+fn read_slot_into(file: &File, meta: ShmFrameMeta, scratch: &mut Vec<u8>) -> Result<bool, String> {
+    let offset = u64::try_from(XSIM_FRAME_SHM_HEADER_SIZE)
+        .unwrap_or(64)
+        .saturating_add(u64::from(meta.slot).saturating_mul(meta.slot_capacity));
+    scratch.resize(meta.payload_bytes, 0);
+    match file.read_exact_at(scratch, offset) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(false),
+        Err(err) => Err(format!("read XSFR slot {} failed: {err}", meta.slot)),
+    }
+}
+
+fn le_u32(buf: &[u8], start: usize) -> Result<u32, String> {
+    let slice = buf
+        .get(start..start + 4)
+        .ok_or_else(|| "XSFR u32 out of bounds".to_owned())?;
+    let bytes: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| "XSFR u32 conversion failed".to_owned())?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn le_u64(buf: &[u8], start: usize) -> Result<u64, String> {
+    let slice = buf
+        .get(start..start + 8)
+        .ok_or_else(|| "XSFR u64 out of bounds".to_owned())?;
+    let bytes: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| "XSFR u64 conversion failed".to_owned())?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn temp_shm_path(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        PathBuf::from(format!("/tmp/xsim-viewer-{tag}-{nanos}.shm"))
+    }
+
+    fn write_test_ring(path: &Path, seq: u64, slot: u32, w: u32, h: u32, bpr: u32, pixel: [u8; 4]) {
+        let payload = usize::try_from(u64::from(bpr) * u64::from(h)).unwrap_or(0);
+        let cap = u64::try_from(payload.max(4096)).unwrap_or(4096);
+        let total = 64 + usize::try_from(cap * 3).unwrap_or(0);
+        let mut buf = vec![0_u8; total];
+        buf[0..4].copy_from_slice(&XSIM_FRAME_SHM_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&XSIM_FRAME_SHM_VERSION.to_le_bytes());
+        buf[8..12].copy_from_slice(&64_u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&3_u32.to_le_bytes());
+        buf[16..24].copy_from_slice(&cap.to_le_bytes());
+        buf[24..32].copy_from_slice(&seq.to_le_bytes());
+        buf[32..36].copy_from_slice(&slot.to_le_bytes());
+        buf[36..40].copy_from_slice(&w.to_le_bytes());
+        buf[40..44].copy_from_slice(&h.to_le_bytes());
+        buf[44..48].copy_from_slice(&bpr.to_le_bytes());
+        buf[48..52].copy_from_slice(&XSIM_FRAME_BGRA.to_le_bytes());
+        let payload_u64 = u64::try_from(payload).unwrap_or(0);
+        buf[52..60].copy_from_slice(&payload_u64.to_le_bytes());
+
+        let base = 64 + usize::try_from(u64::from(slot) * cap).unwrap_or(0);
+        for row in 0..usize::try_from(h).unwrap_or(0) {
+            for col in 0..usize::try_from(w).unwrap_or(0) {
+                let off = base + row * usize::try_from(bpr).unwrap_or(0) + col * 4;
+                buf[off..off + 4].copy_from_slice(&pixel);
+            }
+        }
+        assert!(std::fs::write(path, &buf).is_ok());
+    }
+
+    #[test]
+    fn reads_padded_bgra_ring_and_skips_duplicate_sequence() {
+        let path = temp_shm_path("ok");
+        let mut reader = ShmRingReader::new(path.clone());
+        let mut scratch = Vec::new();
+        assert_eq!(reader.poll_latest(&mut scratch), Ok(None));
+
+        write_test_ring(&path, 5, 1, 4, 3, 32, [0x11, 0x22, 0x33, 0xff]);
+        let res = reader.poll_latest(&mut scratch);
+        let Ok(Some(meta)) = res else {
+            panic!("expected decoded frame metadata: {res:?}");
+        };
+        assert_eq!(meta.sequence, 5);
+        assert_eq!(meta.bytes_per_row, 32);
+        assert_eq!(meta.payload_bytes, 96);
+        assert_eq!(
+            scratch.get(32..36),
+            Some([0x11, 0x22, 0x33, 0xff].as_slice())
+        );
+        assert_eq!(reader.poll_latest(&mut scratch), Ok(None));
+        assert!(std::fs::remove_file(path).is_ok());
+    }
+
+    #[test]
+    fn rejects_corrupt_header_and_out_of_bounds_slot() {
+        let mut hdr = [0_u8; XSIM_FRAME_SHM_HEADER_SIZE];
+        hdr[0..4].copy_from_slice(b"BAD!");
+        assert!(ShmFrameMeta::decode_header(&hdr).is_err());
+
+        hdr[0..4].copy_from_slice(&XSIM_FRAME_SHM_MAGIC.to_le_bytes());
+        hdr[4..8].copy_from_slice(&XSIM_FRAME_SHM_VERSION.to_le_bytes());
+        hdr[8..12].copy_from_slice(&64_u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&3_u32.to_le_bytes());
+        hdr[16..24].copy_from_slice(&4096_u64.to_le_bytes());
+        hdr[24..32].copy_from_slice(&1_u64.to_le_bytes());
+        hdr[32..36].copy_from_slice(&3_u32.to_le_bytes());
+        assert!(ShmFrameMeta::decode_header(&hdr).is_err());
+    }
+}

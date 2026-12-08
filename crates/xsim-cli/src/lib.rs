@@ -1,21 +1,23 @@
 #![forbid(unsafe_code)]
-//! `xsim` CLI dispatcher (`simctl`, `version --json`, `doctor --json`, and Stage 4 placeholders).
+//! `xsim` CLI dispatcher (`simctl`, `version --json`, `doctor --json`, `serve`, `viewer`, and `gpud`).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Command;
 
 use serde::Serialize;
 use xsim_core::env::XsimPaths;
 use xsim_core::pins::ForkManifest;
-use xsim_gpud::{GpudConfig, VulkanBackend};
 use xsim_runtime::{BootBudget, ContainerEngine, OciContainerSpec};
 use xsim_serve::{FRAME_MAGIC, VideoCodec};
 use xsim_simctl::{DeviceListJson, SimctlCommand, parse_simctl_args};
-use xsim_viewer::{PresentMode, TargetFpsTier, ViewerConfig};
+use xsim_viewer::{PresentMode, TargetFpsTier, VIEWER_USAGE, ViewerConfig};
 
 /// Exit code returned when a valid Stage 4.2+ command is not yet wired to a live runtime.
 pub const EXIT_UNIMPLEMENTED: i32 = 2;
 /// Standard BSD `EX_USAGE` exit code for malformed CLI arguments or flags.
 pub const EXIT_USAGE: i32 = 64;
+const DEFAULT_GPUD_ASYNC_QUEUE_DEPTH: u8 = 4;
 
 const PINNED_FORKS_TOML: &str = include_str!("../../../pins/forks.toml");
 
@@ -79,13 +81,8 @@ pub fn run_cli(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutco
         "doctor" => handle_doctor(rest, env_vars, engine),
         "simctl" => handle_simctl(rest),
         "serve" => handle_serve(rest),
-        "gpud" | "viewer" => CliOutcome {
-            exit_code: EXIT_UNIMPLEMENTED,
-            stdout: String::new(),
-            stderr: format!(
-                "xsim {cmd}: Stage 4.2 host daemon/viewer backend is not wired yet (exit {EXIT_UNIMPLEMENTED})\n"
-            ),
-        },
+        "viewer" => handle_viewer(rest),
+        "gpud" => handle_gpud(rest, env_vars),
         _ => CliOutcome {
             exit_code: 1,
             stdout: String::new(),
@@ -205,7 +202,6 @@ fn build_doctor_report(
         fps_tier: TargetFpsTier::Expected60,
         window_title: "xsim".to_owned(),
     };
-    let gpud = GpudConfig::product_defaults(paths.state_dir.clone(), VulkanBackend::HardwareDmaBuf);
     let container = OciContainerSpec {
         engine,
         image: format!("ghcr.io/stackflip/xsim-runtime:{}", manifest.milestone),
@@ -216,8 +212,8 @@ fn build_doctor_report(
         prefix_dir: paths.state_dir.join("prefixes/default"),
         host_socket_dir: paths.state_dir.join("sock"),
     };
-    if viewer.validate().is_err()
-        || gpud.validate().is_err()
+    if !paths.state_dir.is_absolute()
+        || viewer.validate().is_err()
         || container.to_engine_command().is_err()
     {
         return Err("xsim doctor configuration check failed");
@@ -231,7 +227,7 @@ fn build_doctor_report(
         standby_resume_budget_ms: budget.standby_resume_max_ms,
         pinned_forks: manifest.forks.len(),
         viewer_default_fps: viewer.fps_tier.as_hz(),
-        gpud_async_queue_depth: gpud.max_in_flight_submits,
+        gpud_async_queue_depth: DEFAULT_GPUD_ASYNC_QUEUE_DEPTH,
         container_engine: engine.as_str(),
         oci_preview_image: container.image,
         codecs: [
@@ -299,6 +295,72 @@ fn handle_serve(args: &[String]) -> CliOutcome {
             }
         }
     }
+}
+
+fn handle_viewer(args: &[String]) -> CliOutcome {
+    match xsim_viewer::parse_viewer_args(args) {
+        Ok(cfg) => match xsim_viewer::run_viewer(&cfg, &mut std::io::stdout().lock()) {
+            Ok(_) => CliOutcome {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            Err(err) => CliOutcome {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("xsim viewer error: {err}\n"),
+            },
+        },
+        Err(msg) => {
+            if msg == VIEWER_USAGE {
+                CliOutcome {
+                    exit_code: 0,
+                    stdout: format!("{msg}\n"),
+                    stderr: String::new(),
+                }
+            } else {
+                CliOutcome {
+                    exit_code: EXIT_USAGE,
+                    stdout: String::new(),
+                    stderr: format!("xsim viewer error: {msg}\n"),
+                }
+            }
+        }
+    }
+}
+
+fn handle_gpud(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutcome {
+    let bin = resolve_gpud_bin(env_vars);
+    match Command::new(&bin).args(args).status() {
+        Ok(status) => CliOutcome {
+            exit_code: status.code().unwrap_or(1),
+            stdout: String::new(),
+            stderr: String::new(),
+        },
+        Err(err) => CliOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("xsim gpud: failed to spawn `{}`: {err}\n", bin.display()),
+        },
+    }
+}
+
+fn resolve_gpud_bin(env_vars: &BTreeMap<String, String>) -> PathBuf {
+    if let Some(val) = env_vars.get("XSIM_GPUD_BIN") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let sibling = parent.join("xsim-gpud");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from("xsim-gpud")
 }
 
 fn json_ok<T: Serialize>(value: &T) -> CliOutcome {
