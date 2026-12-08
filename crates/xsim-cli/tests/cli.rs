@@ -84,4 +84,25 @@ fn unimplemented_runtime_and_invalid_flags_return_non_zero_without_faking() {
         .output()
         .unwrap();
     assert_eq!(bad.status.code(), Some(64));
+
+    let serve_help = Command::new(bin)
+        .args(["serve", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(serve_help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&serve_help.stdout).contains("xsim serve"));
+
+    let serve_bad = Command::new(bin)
+        .args([
+            "serve",
+            "--display-socket",
+            "rel/display.sock",
+            "--input-socket",
+            "/tmp/in.sock",
+            "--http-listen",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(serve_bad.status.code(), Some(64));
 }

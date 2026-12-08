@@ -78,7 +78,8 @@ pub fn run_cli(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutco
         "version" => handle_version(rest),
         "doctor" => handle_doctor(rest, env_vars, engine),
         "simctl" => handle_simctl(rest),
-        "gpud" | "serve" | "viewer" => CliOutcome {
+        "serve" => handle_serve(rest),
+        "gpud" | "viewer" => CliOutcome {
             exit_code: EXIT_UNIMPLEMENTED,
             stdout: String::new(),
             stderr: format!(
@@ -265,6 +266,38 @@ fn handle_simctl(args: &[String]) -> CliOutcome {
                 "simctl {other:?}: runtime container backend awaits Stage 4.1c/4.2 (exit {EXIT_UNIMPLEMENTED})\n"
             ),
         },
+    }
+}
+
+fn handle_serve(args: &[String]) -> CliOutcome {
+    match xsim_serve::config::parse_serve_args(args) {
+        Ok(cfg) => match xsim_serve::server::run_foreground(&cfg, &mut std::io::stdout().lock()) {
+            Ok(()) => CliOutcome {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            Err(err) => CliOutcome {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("xsim serve error: {err}\n"),
+            },
+        },
+        Err(msg) => {
+            if msg == xsim_serve::config::SERVE_USAGE {
+                CliOutcome {
+                    exit_code: 0,
+                    stdout: format!("{msg}\n"),
+                    stderr: String::new(),
+                }
+            } else {
+                CliOutcome {
+                    exit_code: EXIT_USAGE,
+                    stdout: String::new(),
+                    stderr: format!("xsim serve error: {msg}\n"),
+                }
+            }
+        }
     }
 }
 

@@ -29,6 +29,10 @@ typedef void (*xsim_frame_observer)(const struct xsim_frame_trace *, void *);
  * /Volumes/SystemRoot/workspace/.cache/display.sock. */
 int xsim_display_connect(const char *path);
 
+/* Configure a shared-memory ring file (`frames.shm`) for zero-copy XSSF v2
+ * frame export. Pass NULL or "" to disable and keep inline v1 socket copies. */
+int xsim_display_configure_shm_ring(const char *path);
+
 /* Sends completed packed pixels from a renderer-owned allocation. The caller
  * must keep those bytes stable until this synchronous transfer completes. */
 int xsim_display_send_pixels(int socket_fd, const void *pixels,

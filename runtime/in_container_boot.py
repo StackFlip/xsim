@@ -620,6 +620,11 @@ def start_host_services(
                 f"DYLD_FRAMEWORK_PATH={display_bin}",
                 f"DYLD_LIBRARY_PATH={display_bin}",
                 "SIMULATOR_FRAMEBUFFER_FRAMEWORK=1",
+                *(
+                    ()
+                    if os.environ.get("XSIM_DISABLE_SHM_RING") == "1"
+                    else (f"XSIM_FRAME_SHM_PATH={socket_darwin}/frames.shm",)
+                ),
                 "DYLD_INSERT_LIBRARIES=" + ":".join(
                     f"{display_bin}/{lib}"
                     for lib in ("XsimLog.dylib", "XsimWeakMap.dylib", "XsimFence.dylib", "XsimUlock.dylib")

@@ -1,0 +1,575 @@
+//! `HTTP/1.1` + `RFC 6455` WebSocket control, screenshot, `MJPEG`, and `AVCC H.264` handlers for `xsim-serve`.
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use serde::Serialize;
+
+use crate::encode::{H264StreamEncoder, encode_bgra_to_jpeg, encode_bgra_to_png};
+use crate::frame_store::FrameStore;
+use crate::input::InputForwarder;
+use crate::websocket::{WsOpcode, compute_ws_accept, read_ws_frame, write_ws_frame};
+use crate::{FrameHeader, InputEvent, VideoCodec};
+
+const MAX_HEADER_LINES: usize = 64;
+const MAX_LINE_BYTES: usize = 8192;
+const MAX_BODY_BYTES: usize = 64 * 1024;
+const WAIT_TICK: Duration = Duration::from_millis(250);
+
+/// Bidirectional byte stream abstraction unifying `TCP` and `AF_UNIX` listeners.
+pub trait BidirStream: Read + Write + Send + 'static {
+    /// Clone the underlying OS stream handle for split reader/writer WebSocket threads.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if duplicating the descriptor fails.
+    fn try_clone_box(&self) -> io::Result<Box<dyn BidirStream>>;
+
+    /// Configure the stream's read timeout.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if configuring the socket timeout fails.
+    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()>;
+
+    /// Configure the stream's write timeout.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if configuring the socket timeout fails.
+    fn set_write_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()>;
+}
+
+impl BidirStream for TcpStream {
+    fn try_clone_box(&self) -> io::Result<Box<dyn BidirStream>> {
+        Ok(Box::new(self.try_clone()?))
+    }
+
+    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(dur)
+    }
+
+    fn set_write_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.set_write_timeout(dur)
+    }
+}
+
+impl BidirStream for UnixStream {
+    fn try_clone_box(&self) -> io::Result<Box<dyn BidirStream>> {
+        Ok(Box::new(self.try_clone()?))
+    }
+
+    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(dur)
+    }
+
+    fn set_write_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.set_write_timeout(dur)
+    }
+}
+
+/// Shared service state passed to each accepted HTTP/WebSocket connection worker.
+#[derive(Debug, Clone)]
+pub struct ServeCtx {
+    pub store: Arc<FrameStore>,
+    pub input: Arc<InputForwarder>,
+    pub shutdown: Arc<AtomicBool>,
+    pub ffmpeg_bin: Arc<Path>,
+}
+
+/// Accept `TCP` HTTP/WebSocket clients until `shutdown`.
+pub fn run_tcp_accept_loop(listener: &TcpListener, ctx: &ServeCtx) {
+    while !ctx.shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stream.set_nonblocking(false).is_ok() {
+                    let ctx_c = ctx.clone();
+                    thread::spawn(move || serve_stream(Box::new(stream), &ctx_c));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// Accept `AF_UNIX` HTTP/WebSocket clients on `serve.sock` until `shutdown`.
+pub fn run_unix_accept_loop(listener: &UnixListener, ctx: &ServeCtx) {
+    while !ctx.shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stream.set_nonblocking(false).is_ok() {
+                    let ctx_c = ctx.clone();
+                    thread::spawn(move || serve_stream(Box::new(stream), &ctx_c));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    query: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+#[derive(Debug, Serialize)]
+struct ForwardedResp {
+    forwarded: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct ShutdownResp {
+    shutting_down: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorResp<'a> {
+    error: &'a str,
+}
+
+fn serve_stream(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
+    if stream
+        .set_read_timeout_opt(Some(Duration::from_secs(5)))
+        .is_err()
+        || stream
+            .set_write_timeout_opt(Some(Duration::from_secs(5)))
+            .is_err()
+    {
+        return;
+    }
+    let Ok(writer_clone) = stream.try_clone_box() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    let Ok(Some(req)) = parse_http_request(&mut reader) else {
+        return;
+    };
+    dispatch_request(reader, writer_clone, &req, ctx);
+}
+
+fn dispatch_request(
+    reader: BufReader<Box<dyn BidirStream>>,
+    mut writer: Box<dyn BidirStream>,
+    req: &HttpRequest,
+    ctx: &ServeCtx,
+) {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/health") => {
+            write_json_ok(&mut writer, &ctx.store.health(ctx.input.is_connected()));
+        }
+        ("GET", "/screenshot.png") => handle_screenshot(&mut writer, ctx),
+        ("GET", "/stream.mjpeg") => handle_mjpeg_stream(&mut writer, ctx),
+        ("GET", "/stream.xsf0") => handle_xsf0_stream(&mut writer, req, ctx),
+        ("POST", "/input") => handle_post_input(&mut writer, &req.body, ctx),
+        ("POST", "/shutdown") => handle_shutdown(&mut writer, ctx),
+        ("GET", "/ws") => handle_websocket(reader, writer, req, ctx),
+        _ => write_json_status(
+            &mut writer,
+            "404 Not Found",
+            &ErrorResp { error: "not_found" },
+        ),
+    }
+}
+
+fn handle_screenshot(writer: &mut dyn Write, ctx: &ServeCtx) {
+    let Some(frame) = ctx.store.latest() else {
+        write_json_status(
+            writer,
+            "503 Service Unavailable",
+            &ErrorResp {
+                error: "no_frame_yet",
+            },
+        );
+        return;
+    };
+    let Ok(png_bytes) = encode_bgra_to_png(&frame) else {
+        write_json_status(
+            writer,
+            "500 Internal Server Error",
+            &ErrorResp {
+                error: "png_encode_failed",
+            },
+        );
+        return;
+    };
+    write_http_bytes(writer, "200 OK", "image/png", &png_bytes);
+}
+
+fn handle_post_input(writer: &mut dyn Write, body: &[u8], ctx: &ServeCtx) {
+    let Ok(ev) = InputEvent::decode(body) else {
+        write_json_status(
+            writer,
+            "400 Bad Request",
+            &ErrorResp {
+                error: "invalid_input_event",
+            },
+        );
+        return;
+    };
+    match ctx.input.forward_event(ev) {
+        Ok(forwarded) => write_json_ok(writer, &ForwardedResp { forwarded }),
+        Err(_) => write_json_status(
+            writer,
+            "503 Service Unavailable",
+            &ErrorResp {
+                error: "input_unavailable",
+            },
+        ),
+    }
+}
+
+fn handle_shutdown(writer: &mut dyn Write, ctx: &ServeCtx) {
+    ctx.shutdown.store(true, Ordering::SeqCst);
+    ctx.store.mark_shutdown();
+    write_json_ok(
+        writer,
+        &ShutdownResp {
+            shutting_down: true,
+        },
+    );
+}
+
+fn handle_mjpeg_stream(writer: &mut dyn Write, ctx: &ServeCtx) {
+    let hdr = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: multipart/x-mixed-replace; boundary=xsimframe\r\n",
+        "Cache-Control: no-cache\r\n",
+        "Connection: close\r\n\r\n"
+    );
+    if writer.write_all(hdr.as_bytes()).is_err() || writer.flush().is_err() {
+        return;
+    }
+    let mut last_seq = 0_u64;
+    while !ctx.shutdown.load(Ordering::Relaxed) {
+        let Some(frame) = ctx.store.wait_next(last_seq, WAIT_TICK) else {
+            continue;
+        };
+        last_seq = frame.seq;
+        let Ok(jpeg) = encode_bgra_to_jpeg(&frame, &ctx.ffmpeg_bin) else {
+            continue;
+        };
+        let part_hdr = format!(
+            "--xsimframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+            jpeg.len()
+        );
+        if writer.write_all(part_hdr.as_bytes()).is_err()
+            || writer.write_all(&jpeg).is_err()
+            || writer.write_all(b"\r\n").is_err()
+            || writer.flush().is_err()
+        {
+            break;
+        }
+    }
+}
+
+fn handle_xsf0_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx) {
+    let Some(codec) = parse_video_codec(&req.query, "codec", VideoCodec::Mjpeg) else {
+        write_json_status(
+            writer,
+            "400 Bad Request",
+            &ErrorResp {
+                error: "unsupported_codec",
+            },
+        );
+        return;
+    };
+    let hdr = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: application/octet-stream\r\n",
+        "Cache-Control: no-cache\r\n",
+        "Connection: close\r\n\r\n"
+    );
+    if writer.write_all(hdr.as_bytes()).is_err() || writer.flush().is_err() {
+        return;
+    }
+    let mut h264 = (codec == VideoCodec::AvccH264)
+        .then(|| H264StreamEncoder::new(ctx.ffmpeg_bin.to_path_buf()));
+    let mut last_seq = 0_u64;
+    while !ctx.shutdown.load(Ordering::Relaxed) {
+        let Some(frame) = ctx.store.wait_next(last_seq, WAIT_TICK) else {
+            continue;
+        };
+        last_seq = frame.seq;
+        let Ok(pkt) = encode_xsf0_packet(&frame, codec, h264.as_mut(), &ctx.ffmpeg_bin) else {
+            continue;
+        };
+        if writer.write_all(&pkt).is_err() || writer.flush().is_err() {
+            break;
+        }
+    }
+}
+
+fn handle_websocket(
+    mut reader: BufReader<Box<dyn BidirStream>>,
+    mut writer: Box<dyn BidirStream>,
+    req: &HttpRequest,
+    ctx: &ServeCtx,
+) {
+    let Some(sec_key) = req.headers.get("sec-websocket-key") else {
+        write_json_status(
+            &mut writer,
+            "400 Bad Request",
+            &ErrorResp {
+                error: "missing_ws_key",
+            },
+        );
+        return;
+    };
+    let video_codec = match query_param(&req.query, "video") {
+        None => None,
+        Some("mjpeg") => Some(VideoCodec::Mjpeg),
+        Some("h264") => Some(VideoCodec::AvccH264),
+        Some(_) => {
+            write_json_status(
+                &mut writer,
+                "400 Bad Request",
+                &ErrorResp {
+                    error: "unsupported_codec",
+                },
+            );
+            return;
+        }
+    };
+    let accept = compute_ws_accept(sec_key);
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if writer.write_all(resp.as_bytes()).is_err() || writer.flush().is_err() {
+        return;
+    }
+    if reader
+        .get_ref()
+        .set_read_timeout_opt(Some(WAIT_TICK))
+        .is_err()
+    {
+        return;
+    }
+
+    let writer_shared = Arc::new(Mutex::new(writer));
+    let ws_stop = Arc::new(AtomicBool::new(false));
+    let video_thread = video_codec.map(|codec| {
+        let ctx_c = ctx.clone();
+        let w_c = Arc::clone(&writer_shared);
+        let stop_c = Arc::clone(&ws_stop);
+        thread::spawn(move || ws_video_loop(&w_c, codec, &ctx_c, &stop_c))
+    });
+
+    ws_input_loop(&mut reader, &writer_shared, ctx, &ws_stop);
+    ws_stop.store(true, Ordering::SeqCst);
+    if let Some(handle) = video_thread {
+        handle.join().ok();
+    }
+}
+
+fn ws_video_loop(
+    writer: &Mutex<Box<dyn BidirStream>>,
+    codec: VideoCodec,
+    ctx: &ServeCtx,
+    ws_stop: &AtomicBool,
+) {
+    let mut h264 = (codec == VideoCodec::AvccH264)
+        .then(|| H264StreamEncoder::new(ctx.ffmpeg_bin.to_path_buf()));
+    let mut last_seq = 0_u64;
+    while !ws_stop.load(Ordering::Relaxed) && !ctx.shutdown.load(Ordering::Relaxed) {
+        let Some(frame) = ctx.store.wait_next(last_seq, WAIT_TICK) else {
+            continue;
+        };
+        last_seq = frame.seq;
+        let Ok(pkt) = encode_xsf0_packet(&frame, codec, h264.as_mut(), &ctx.ffmpeg_bin) else {
+            continue;
+        };
+        let mut guard = writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if write_ws_frame(&mut **guard, WsOpcode::Binary, &pkt).is_err() {
+            ws_stop.store(true, Ordering::SeqCst);
+            break;
+        }
+    }
+}
+
+fn ws_input_loop(
+    reader: &mut BufReader<Box<dyn BidirStream>>,
+    writer: &Mutex<Box<dyn BidirStream>>,
+    ctx: &ServeCtx,
+    ws_stop: &AtomicBool,
+) {
+    while !ws_stop.load(Ordering::Relaxed) && !ctx.shutdown.load(Ordering::Relaxed) {
+        match read_ws_frame(reader, MAX_BODY_BYTES) {
+            Ok(frame) => match frame.opcode {
+                WsOpcode::Binary => {
+                    if let Ok(ev) = InputEvent::decode(&frame.payload) {
+                        ctx.input.forward_event(ev).ok();
+                    }
+                }
+                WsOpcode::Ping => {
+                    let mut guard = writer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if write_ws_frame(&mut **guard, WsOpcode::Pong, &frame.payload).is_err() {
+                        break;
+                    }
+                }
+                WsOpcode::Close => {
+                    let mut guard = writer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    write_ws_frame(&mut **guard, WsOpcode::Close, &[]).ok();
+                    break;
+                }
+                WsOpcode::Continuation | WsOpcode::Text | WsOpcode::Pong => {}
+            },
+            Err(err)
+                if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn encode_xsf0_packet(
+    frame: &crate::frame_store::RawFrame,
+    codec: VideoCodec,
+    h264: Option<&mut H264StreamEncoder>,
+    ffmpeg_bin: &Path,
+) -> Result<Vec<u8>, String> {
+    let payload = match codec {
+        VideoCodec::Mjpeg => encode_bgra_to_jpeg(frame, ffmpeg_bin)?,
+        VideoCodec::AvccH264 => {
+            let encoder = h264.ok_or_else(|| "missing h264 encoder".to_owned())?;
+            encoder.encode_frame(frame)?
+        }
+    };
+    let payload_len = u32::try_from(payload.len()).map_err(|_| "payload exceeds u32".to_owned())?;
+    let hdr = FrameHeader {
+        codec,
+        width: frame.width,
+        height: frame.height,
+        seq: frame.seq,
+        payload_len,
+    }
+    .encode()
+    .map_err(|e| e.to_string())?;
+    let mut pkt = Vec::with_capacity(hdr.len().saturating_add(payload.len()));
+    pkt.extend_from_slice(&hdr);
+    pkt.extend_from_slice(&payload);
+    Ok(pkt)
+}
+
+fn parse_video_codec(query: &str, key: &str, default_codec: VideoCodec) -> Option<VideoCodec> {
+    match query_param(query, key) {
+        None => Some(default_codec),
+        Some("mjpeg") => Some(VideoCodec::Mjpeg),
+        Some("h264") => Some(VideoCodec::AvccH264),
+        Some(_) => None,
+    }
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn parse_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<HttpRequest>> {
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line)? == 0 {
+        return Ok(None);
+    }
+    if req_line.len() > MAX_LINE_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "request line too long",
+        ));
+    }
+    let mut parts = req_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let (Some(method), Some(target), Some(_ver)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "malformed HTTP request line",
+        ));
+    };
+    let (path, query) = target.split_once('?').map_or((target, ""), |(p, q)| (p, q));
+
+    let headers = parse_headers(reader)?;
+    let content_len = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_len > MAX_BODY_BYTES {
+        return Err(io::Error::new(ErrorKind::InvalidData, "body too large"));
+    }
+    let mut body = vec![0_u8; content_len];
+    reader.read_exact(&mut body)?;
+
+    Ok(Some(HttpRequest {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        query: query.to_owned(),
+        headers,
+        body,
+    }))
+}
+
+fn parse_headers<R: Read>(reader: &mut BufReader<R>) -> io::Result<BTreeMap<String, String>> {
+    let mut headers = BTreeMap::new();
+    let mut count = 0_usize;
+    while count < MAX_HEADER_LINES {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
+            return Ok(headers);
+        }
+        if line.len() > MAX_LINE_BYTES {
+            return Err(io::Error::new(ErrorKind::InvalidData, "header too long"));
+        }
+        if let Some((name, val)) = line.trim_end_matches(['\r', '\n']).split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_owned());
+        }
+        count = count.saturating_add(1);
+    }
+    Err(io::Error::new(
+        ErrorKind::InvalidData,
+        "too many HTTP headers",
+    ))
+}
+
+fn write_json_ok<T: Serialize>(writer: &mut dyn Write, body: &T) {
+    write_json_status(writer, "200 OK", body);
+}
+
+fn write_json_status<T: Serialize>(writer: &mut dyn Write, status: &str, body: &T) {
+    let json = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    write_http_bytes(writer, status, "application/json", &json);
+}
+
+fn write_http_bytes(writer: &mut dyn Write, status: &str, content_type: &str, body: &[u8]) {
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    if writer.write_all(hdr.as_bytes()).is_err()
+        || writer.write_all(body).is_err()
+        || writer.flush().is_err()
+    {}
+}

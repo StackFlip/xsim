@@ -20,13 +20,22 @@ from pathlib import Path
 
 XSIM_FRAME_MAGIC = 0x46535358  # 'XSSF'
 XSIM_FRAME_VERSION = 1
+XSIM_FRAME_VERSION_SHM = 2
 XSIM_FRAME_HEADER_SIZE = 48
 XSIM_FRAME_HEADER_FMT = "<IIIIQIIIIQ"
 XSIM_FRAME_BGRA = 0x42475241
 XSIM_FRAME_RGBA = 0x52474241
 XSIM_FRAME_DIAGNOSTIC = 1
+XSIM_FRAME_FLAG_SHM_RING = 2
+XSIM_FRAME_SHM_SLOT_SHIFT = 8
+XSIM_FRAME_SHM_SLOT_MASK = 0xFF
 XSIM_FRAME_MAX_DIMENSION = 16384
 XSIM_FRAME_MAX_BYTES = 128 * 1024 * 1024
+
+XSIM_FRAME_SHM_MAGIC = 0x52465358  # 'XSFR'
+XSIM_FRAME_SHM_VERSION = 1
+XSIM_FRAME_SHM_HEADER_SIZE = 64
+XSIM_FRAME_SHM_HEADER_FMT = "<IIIIQQIIIIIQI"
 
 XSIM_INPUT_MAGIC = 0x494D5358  # 'IMX'
 XSIM_INPUT_VERSION = 1
@@ -41,6 +50,7 @@ XSIM_INPUT_UP = 2
 XSIM_INPUT_MOVE = 3
 
 assert struct.calcsize(XSIM_FRAME_HEADER_FMT) == XSIM_FRAME_HEADER_SIZE
+assert struct.calcsize(XSIM_FRAME_SHM_HEADER_FMT) == XSIM_FRAME_SHM_HEADER_SIZE
 assert struct.calcsize(XSIM_INPUT_FMT) == XSIM_INPUT_SIZE
 
 
@@ -70,10 +80,21 @@ class FrameHeader:
     def validate(self) -> None:
         if self.magic != XSIM_FRAME_MAGIC:
             raise ValueError(f"Invalid XSSF magic: {self.magic:#x}")
-        if self.version != XSIM_FRAME_VERSION or self.header_size != XSIM_FRAME_HEADER_SIZE:
-            raise ValueError(f"Unsupported XSSF version/size: v={self.version} size={self.header_size}")
-        if self.flags & ~XSIM_FRAME_DIAGNOSTIC:
-            raise ValueError(f"Invalid XSSF flags: {self.flags:#x}")
+        if self.header_size != XSIM_FRAME_HEADER_SIZE:
+            raise ValueError(f"Unsupported XSSF header size: size={self.header_size}")
+        if self.version == XSIM_FRAME_VERSION:
+            if self.flags & ~XSIM_FRAME_DIAGNOSTIC:
+                raise ValueError(f"Invalid XSSF v1 flags: {self.flags:#x}")
+        elif self.version == XSIM_FRAME_VERSION_SHM:
+            allowed_v2 = (
+                XSIM_FRAME_DIAGNOSTIC
+                | XSIM_FRAME_FLAG_SHM_RING
+                | (XSIM_FRAME_SHM_SLOT_MASK << XSIM_FRAME_SHM_SLOT_SHIFT)
+            )
+            if (self.flags & XSIM_FRAME_FLAG_SHM_RING) == 0 or (self.flags & ~allowed_v2) != 0:
+                raise ValueError(f"Invalid XSSF v2 SHM flags: {self.flags:#x}")
+        else:
+            raise ValueError(f"Unsupported XSSF version: v={self.version}")
         if not (1 <= self.width <= XSIM_FRAME_MAX_DIMENSION and 1 <= self.height <= XSIM_FRAME_MAX_DIMENSION):
             raise ValueError(f"Invalid XSSF dimensions: {self.width}x{self.height}")
         if self.pixel_format not in (XSIM_FRAME_BGRA, XSIM_FRAME_RGBA):
@@ -87,6 +108,11 @@ class FrameHeader:
             )
         if self.payload_bytes > XSIM_FRAME_MAX_BYTES:
             raise ValueError(f"XSSF payload exceeds max limit: {self.payload_bytes}")
+
+    def shm_slot(self) -> int | None:
+        if self.version != XSIM_FRAME_VERSION_SHM:
+            return None
+        return (self.flags >> XSIM_FRAME_SHM_SLOT_SHIFT) & XSIM_FRAME_SHM_SLOT_MASK
 
 
 @dataclass(frozen=True)
@@ -277,11 +303,13 @@ class FrameReceiverServer:
         display_socket: Path,
         input_socket: Path,
         output_dir: Path,
+        shm_path: Path | None = None,
         on_home_ready: Callable[[RecordedFrame], None] | None = None,
     ) -> None:
         self.display_socket = Path(display_socket)
         self.input_socket = Path(input_socket)
         self.output_dir = Path(output_dir)
+        self.shm_path = Path(shm_path) if shm_path is not None else self.display_socket.parent / "frames.shm"
         self.frames_dir = self.output_dir / "frames"
         self.on_home_ready = on_home_ready
 
@@ -295,6 +323,8 @@ class FrameReceiverServer:
         self._start_mono = 0.0
 
         self.frames: list[RecordedFrame] = []
+        self.inline_frames = 0
+        self.shm_frames = 0
         self.first_boot_logo_frame: RecordedFrame | None = None
         self.first_home_frame: RecordedFrame | None = None
 
@@ -304,7 +334,7 @@ class FrameReceiverServer:
     def start(self) -> None:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.frames_dir.mkdir(parents=True, exist_ok=True)
-        for sock_path in (self.display_socket, self.input_socket):
+        for sock_path in (self.display_socket, self.input_socket, self.shm_path):
             sock_path.unlink(missing_ok=True)
 
         self._display_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -351,7 +381,7 @@ class FrameReceiverServer:
             t.join(timeout=2.0)
         self._png_queue.join()
         self.save_timeline()
-        for sock_path in (self.display_socket, self.input_socket):
+        for sock_path in (self.display_socket, self.input_socket, self.shm_path):
             sock_path.unlink(missing_ok=True)
 
     def save_timeline(self) -> Path:
@@ -359,6 +389,8 @@ class FrameReceiverServer:
         with self._lock:
             payload = {
                 "frame_count": len(self.frames),
+                "inline_frames": self.inline_frames,
+                "shm_frames": self.shm_frames,
                 "first_boot_logo": asdict(self.first_boot_logo_frame) if self.first_boot_logo_frame else None,
                 "first_home_frame": asdict(self.first_home_frame) if self.first_home_frame else None,
                 "frames": [asdict(f) for f in self.frames],
@@ -492,6 +524,33 @@ class FrameReceiverServer:
             )
             t.start()
 
+    def _read_shm_slot(self, hdr: FrameHeader) -> bytes | None:
+        slot = hdr.shm_slot()
+        if slot is None:
+            return None
+        with self.shm_path.open("rb") as fh:
+            ring_hdr = fh.read(XSIM_FRAME_SHM_HEADER_SIZE)
+            if len(ring_hdr) != XSIM_FRAME_SHM_HEADER_SIZE:
+                raise ValueError(f"Short XSFR header in {self.shm_path}: {len(ring_hdr)}")
+            magic, ver, hdr_sz, slot_count, slot_cap, *_rest = struct.unpack(
+                XSIM_FRAME_SHM_HEADER_FMT, ring_hdr
+            )
+            if (
+                magic != XSIM_FRAME_SHM_MAGIC
+                or ver != XSIM_FRAME_SHM_VERSION
+                or hdr_sz != XSIM_FRAME_SHM_HEADER_SIZE
+            ):
+                raise ValueError(f"Invalid XSFR header in {self.shm_path}: magic={magic:#x} v={ver}")
+            if slot >= slot_count or hdr.payload_bytes > slot_cap:
+                raise ValueError(
+                    f"XSFR slot bounds failed: slot={slot}/{slot_count} bytes={hdr.payload_bytes}/{slot_cap}"
+                )
+            fh.seek(XSIM_FRAME_SHM_HEADER_SIZE + slot * slot_cap)
+            data = fh.read(hdr.payload_bytes)
+            if len(data) != hdr.payload_bytes:
+                raise ValueError(f"Short XSFR slot {slot} read: {len(data)} != {hdr.payload_bytes}")
+            return data
+
     def _handle_display_client(self, conn: socket.socket) -> None:
         conn.settimeout(1.0)
         try:
@@ -500,7 +559,8 @@ class FrameReceiverServer:
                 if hdr_bytes is None:
                     break
                 hdr = FrameHeader.unpack(hdr_bytes)
-                payload = _recv_exact(conn, hdr.payload_bytes)
+                is_shm = hdr.version == XSIM_FRAME_VERSION_SHM
+                payload = self._read_shm_slot(hdr) if is_shm else _recv_exact(conn, hdr.payload_bytes)
                 if payload is None:
                     break
                 t_ms = (time.monotonic() - self._start_mono) * 1000.0
@@ -518,6 +578,10 @@ class FrameReceiverServer:
                 notify_home_frame: RecordedFrame | None = None
 
                 with self._cond:
+                    if is_shm:
+                        self.shm_frames += 1
+                    else:
+                        self.inline_frames += 1
                     index = len(self.frames) + 1
                     rec = RecordedFrame(
                         index=index,

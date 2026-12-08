@@ -5,6 +5,14 @@
 
 extern void *malloc(unsigned long);
 extern void free(void *);
+#ifndef XSIM_DYNAMIC_ONLY
+extern int open(const char *, int, ...);
+extern int ftruncate(int, long long);
+extern int fchmod(int, unsigned short);
+extern void *mmap(void *, unsigned long, int, int, int, long long);
+extern int munmap(void *, unsigned long);
+extern void *memcpy(void *, const void *, unsigned long);
+#endif
 
 /* Public Darwin ABI declarations keep this adapter independent of Foundation
  * and C++ headers. IOSurface functions are provided by the active runtime. */
@@ -92,6 +100,130 @@ static int write_all(int fd, const unsigned char *bytes, unsigned long size)
     return 0;
 }
 
+#ifndef XSIM_DYNAMIC_ONLY
+enum {
+    XSIM_O_RDWR_CREAT = 0x0202, /* XNU O_RDWR (0x0002) | O_CREAT (0x0200) */
+    XSIM_PROT_RW = 0x03,        /* XNU PROT_READ (0x01) | PROT_WRITE (0x02) */
+    XSIM_MAP_SHARED = 0x0001    /* XNU MAP_SHARED (0x0001) */
+};
+
+static char g_shm_path[1024];
+static int g_shm_enabled;
+static int g_shm_fd = -1;
+static unsigned char *g_shm_map;
+static unsigned long g_shm_map_len;
+static uint64_t g_shm_slot_capacity;
+
+static void close_shm_ring(void)
+{
+    if (g_shm_map && g_shm_map != (unsigned char *)-1 && g_shm_map_len) {
+        munmap(g_shm_map, g_shm_map_len);
+    }
+    g_shm_map = 0;
+    g_shm_map_len = 0;
+    g_shm_slot_capacity = 0;
+    if (g_shm_fd >= 0) {
+        close(g_shm_fd);
+        g_shm_fd = -1;
+    }
+}
+
+int xsim_display_configure_shm_ring(const char *path)
+{
+    close_shm_ring();
+    g_shm_enabled = 0;
+    g_shm_path[0] = 0;
+    if (!path || !path[0]) return 0;
+    unsigned i = 0;
+    while (path[i]) {
+        if (i + 1 >= sizeof(g_shm_path)) return -1;
+        g_shm_path[i] = path[i];
+        ++i;
+    }
+    g_shm_path[i] = 0;
+    g_shm_enabled = 1;
+    return 0;
+}
+
+static int ensure_shm_ring(uint64_t payload_bytes)
+{
+    if (!g_shm_enabled || !g_shm_path[0]) return -1;
+    uint64_t align = (uint64_t)XSIM_FRAME_SHM_SLOT_ALIGN;
+    uint64_t needed_cap = (payload_bytes + align - 1u) & ~(align - 1u);
+    if (needed_cap == 0) needed_cap = align;
+    if (g_shm_map && g_shm_slot_capacity >= needed_cap) return 0;
+
+    close_shm_ring();
+    uint64_t total64 = (uint64_t)XSIM_FRAME_SHM_HEADER_SIZE +
+                       (uint64_t)XSIM_FRAME_SHM_SLOTS * needed_cap;
+    if (total64 > (uint64_t)XSIM_FRAME_MAX_BYTES * 4u) return -1;
+
+    int fd = open(g_shm_path, XSIM_O_RDWR_CREAT, 0644);
+    if (fd < 0) return -1;
+    (void)fchmod(fd, 0644);
+    if (ftruncate(fd, (long long)total64) != 0) {
+        close(fd);
+        return -1;
+    }
+    void *mapped = mmap(0, (unsigned long)total64, XSIM_PROT_RW, XSIM_MAP_SHARED, fd, 0);
+    if (mapped == (void *)-1 || !mapped) {
+        close(fd);
+        return -1;
+    }
+    unsigned char *hdr = (unsigned char *)mapped;
+    for (unsigned i = 0; i < XSIM_FRAME_SHM_HEADER_SIZE; ++i) hdr[i] = 0;
+    xsim_write_u32(hdr + 0, XSIM_FRAME_SHM_MAGIC);
+    xsim_write_u32(hdr + 4, XSIM_FRAME_SHM_VERSION);
+    xsim_write_u32(hdr + 8, XSIM_FRAME_SHM_HEADER_SIZE);
+    xsim_write_u32(hdr + 12, XSIM_FRAME_SHM_SLOTS);
+    xsim_write_u64(hdr + 16, needed_cap);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+
+    g_shm_fd = fd;
+    g_shm_map = hdr;
+    g_shm_map_len = (unsigned long)total64;
+    g_shm_slot_capacity = needed_cap;
+    return 0;
+}
+
+static int send_shm_ring_frame(int fd, const void *pixels,
+                               unsigned long width, unsigned long height,
+                               unsigned long stride, uint32_t format,
+                               uint64_t sequence, uint32_t flags, uint64_t size)
+{
+    if (ensure_shm_ring(size) != 0) return -1;
+    uint32_t slot = (uint32_t)(sequence % XSIM_FRAME_SHM_SLOTS);
+    unsigned char *dst = g_shm_map + XSIM_FRAME_SHM_HEADER_SIZE +
+                         (unsigned long)slot * (unsigned long)g_shm_slot_capacity;
+    memcpy(dst, pixels, (unsigned long)size);
+
+    unsigned char *hdr = g_shm_map;
+    xsim_write_u32(hdr + 32, slot);
+    xsim_write_u32(hdr + 36, (uint32_t)width);
+    xsim_write_u32(hdr + 40, (uint32_t)height);
+    xsim_write_u32(hdr + 44, (uint32_t)stride);
+    xsim_write_u32(hdr + 48, format);
+    xsim_write_u64(hdr + 52, size);
+    xsim_write_u32(hdr + 60, 0u);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t *)(void *)(hdr + 24), sequence, __ATOMIC_RELEASE);
+
+    unsigned char doorbell[XSIM_FRAME_HEADER_SIZE] = {0};
+    uint32_t v2_flags = (flags & XSIM_FRAME_DIAGNOSTIC) | XSIM_FRAME_FLAG_SHM_RING | ((slot & 0xffu) << 8);
+    xsim_write_u32(doorbell, XSIM_FRAME_MAGIC);
+    xsim_write_u32(doorbell + 4, XSIM_FRAME_VERSION_SHM);
+    xsim_write_u32(doorbell + 8, XSIM_FRAME_HEADER_SIZE);
+    xsim_write_u32(doorbell + 12, v2_flags);
+    xsim_write_u64(doorbell + 16, sequence);
+    xsim_write_u32(doorbell + 24, (uint32_t)width);
+    xsim_write_u32(doorbell + 28, (uint32_t)height);
+    xsim_write_u32(doorbell + 32, (uint32_t)stride);
+    xsim_write_u32(doorbell + 36, format);
+    xsim_write_u64(doorbell + 40, size);
+    return write_all(fd, doorbell, sizeof(doorbell)) == 0 ? 0 : -2;
+}
+#endif
+
 static int valid_pixels(const void *pixels, unsigned long width, unsigned long height,
                         unsigned long stride, uint32_t format, uint32_t flags)
 {
@@ -112,6 +244,11 @@ int xsim_display_send_pixels(int fd, const void *pixels,
     uint64_t size = (uint64_t)stride * height;
     int status = -1;
     if (valid_pixels(pixels, width, height, stride, format, flags)) {
+#ifndef XSIM_DYNAMIC_ONLY
+        int shm_rc = send_shm_ring_frame(fd, pixels, width, height, stride, format, sequence, flags, size);
+        if (shm_rc == 0) return 0;
+        if (shm_rc == -2) return -1;
+#endif
         unsigned char header[XSIM_FRAME_HEADER_SIZE] = {0};
         xsim_write_u32(header, XSIM_FRAME_MAGIC);
         xsim_write_u32(header + 4, XSIM_FRAME_VERSION);

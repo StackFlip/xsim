@@ -1,0 +1,230 @@
+//! Top-level lifecycle manager for headless `xsim-serve`.
+
+use std::fs;
+use std::io::Write;
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::config::{LogVerbosity, ServeConfig};
+use crate::frame_store::FrameStore;
+use crate::http::{ServeCtx, run_tcp_accept_loop, run_unix_accept_loop};
+use crate::ingest::{bind_unix_listener, run_ingest_loop};
+use crate::input::InputForwarder;
+
+/// Running `xsim-serve` daemon handle owning socket listeners and background worker threads.
+#[derive(Debug)]
+pub struct ServeHandle {
+    config: ServeConfig,
+    shm_path: PathBuf,
+    store: Arc<FrameStore>,
+    input: Arc<InputForwarder>,
+    shutdown: Arc<AtomicBool>,
+    http_addr: Option<SocketAddr>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl ServeHandle {
+    /// Start `xsim-serve` display ingest, Indigo input forwarder, and HTTP/WebSocket endpoints.
+    ///
+    /// # Errors
+    /// Returns an error string if configuration is invalid or any socket listener fails to bind.
+    pub fn start(config: &ServeConfig) -> Result<Self, String> {
+        config.validate()?;
+        let shm_path = config.effective_shm_path();
+        fs::remove_file(&shm_path).ok();
+
+        let (display_listener, input_listener, tcp_listener, unix_http_listener) =
+            bind_endpoints(config)?;
+        let http_addr = tcp_listener
+            .as_ref()
+            .and_then(|listener| listener.local_addr().ok());
+
+        let store = Arc::new(FrameStore::new());
+        let input = Arc::new(InputForwarder::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let trace = config.verbosity == LogVerbosity::FrameTrace;
+
+        let mut threads = Vec::with_capacity(4);
+        {
+            let store_c = Arc::clone(&store);
+            let shm_c = shm_path.clone();
+            let shut_c = Arc::clone(&shutdown);
+            threads.push(thread::spawn(move || {
+                run_ingest_loop(&display_listener, &shm_c, &store_c, &shut_c, trace);
+            }));
+        }
+        {
+            let input_c = Arc::clone(&input);
+            let shut_c = Arc::clone(&shutdown);
+            threads.push(thread::spawn(move || {
+                input_c.run_accept_loop(&input_listener, &shut_c);
+            }));
+        }
+
+        let ctx = ServeCtx {
+            store: Arc::clone(&store),
+            input: Arc::clone(&input),
+            shutdown: Arc::clone(&shutdown),
+            ffmpeg_bin: Arc::from(config.ffmpeg_bin.as_path()),
+        };
+        if let Some(listener) = tcp_listener {
+            let ctx_c = ctx.clone();
+            threads.push(thread::spawn(move || {
+                run_tcp_accept_loop(&listener, &ctx_c);
+            }));
+        }
+        if let Some(listener) = unix_http_listener {
+            threads.push(thread::spawn(move || {
+                run_unix_accept_loop(&listener, &ctx);
+            }));
+        }
+
+        Ok(Self {
+            config: config.clone(),
+            shm_path,
+            store,
+            input,
+            shutdown,
+            http_addr,
+            threads,
+        })
+    }
+
+    /// Return the actual bound TCP address (resolving port `:0`).
+    #[must_use]
+    pub const fn bound_http_addr(&self) -> Option<SocketAddr> {
+        self.http_addr
+    }
+
+    /// Return the shared [`FrameStore`].
+    #[must_use]
+    pub fn store(&self) -> Arc<FrameStore> {
+        Arc::clone(&self.store)
+    }
+
+    /// Return the shared [`InputForwarder`].
+    #[must_use]
+    pub fn input(&self) -> Arc<InputForwarder> {
+        Arc::clone(&self.input)
+    }
+
+    /// Return `true` after `POST /shutdown` or [`Self::shutdown`] triggers termination.
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::Relaxed)
+    }
+
+    /// Format the canonical structured ready line emitted at daemon startup.
+    #[must_use]
+    pub fn ready_line(&self) -> String {
+        let http_text = self
+            .http_addr
+            .map_or_else(|| "none".to_owned(), |addr| addr.to_string());
+        let unix_text = self
+            .config
+            .serve_socket
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), |p| p.display().to_string());
+        format!(
+            "xsim-serve ready display={} input={} shm={} http={http_text} unix={unix_text}",
+            self.config.display_socket.display(),
+            self.config.input_socket.display(),
+            self.shm_path.display()
+        )
+    }
+
+    /// Gracefully stop all listener threads and remove owned Unix socket and `frames.shm` files.
+    pub fn shutdown(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.store.mark_shutdown();
+        while let Some(handle) = self.threads.pop() {
+            handle.join().ok();
+        }
+        fs::remove_file(&self.config.display_socket).ok();
+        fs::remove_file(&self.config.input_socket).ok();
+        fs::remove_file(&self.shm_path).ok();
+        if let Some(serve_sock) = &self.config.serve_socket {
+            fs::remove_file(serve_sock).ok();
+        }
+    }
+}
+
+fn bind_endpoints(
+    config: &ServeConfig,
+) -> Result<
+    (
+        std::os::unix::net::UnixListener,
+        std::os::unix::net::UnixListener,
+        Option<TcpListener>,
+        Option<std::os::unix::net::UnixListener>,
+    ),
+    String,
+> {
+    let display_listener = bind_unix_listener(&config.display_socket).map_err(|e| {
+        format!(
+            "bind display_socket {} failed: {e}",
+            config.display_socket.display()
+        )
+    })?;
+    let input_listener = bind_unix_listener(&config.input_socket).map_err(|e| {
+        format!(
+            "bind input_socket {} failed: {e}",
+            config.input_socket.display()
+        )
+    })?;
+    let tcp_listener = match config.http_listen {
+        Some(addr) => {
+            let listener = TcpListener::bind(addr)
+                .map_err(|e| format!("bind http_listen {addr} failed: {e}"))?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|e| format!("set_nonblocking on http_listen failed: {e}"))?;
+            Some(listener)
+        }
+        None => None,
+    };
+    let unix_http_listener = match &config.serve_socket {
+        Some(sock) => Some(
+            bind_unix_listener(sock)
+                .map_err(|e| format!("bind serve_socket {} failed: {e}", sock.display()))?,
+        ),
+        None => None,
+    };
+    Ok((
+        display_listener,
+        input_listener,
+        tcp_listener,
+        unix_http_listener,
+    ))
+}
+
+impl Drop for ServeHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+/// Start `xsim-serve`, write the ready line to `ready_out`, and block until `POST /shutdown`.
+///
+/// # Errors
+/// Returns an error string if binding sockets fails.
+pub fn run_foreground(config: &ServeConfig, ready_out: &mut dyn Write) -> Result<(), String> {
+    let handle = ServeHandle::start(config)?;
+    if config.verbosity != LogVerbosity::Quiet {
+        let line = handle.ready_line();
+        if writeln!(ready_out, "{line}").is_err() || ready_out.flush().is_err() {}
+    }
+    while !handle.is_shutting_down() {
+        thread::sleep(Duration::from_millis(25));
+    }
+    handle.shutdown();
+    Ok(())
+}

@@ -278,6 +278,107 @@ class RuntimeUnitTests(unittest.TestCase):
         magic, ver, sz, etype, seq, _, _, code, st = struct.unpack(frame_receiver.XSIM_INPUT_FMT, pkt)
         self.assertEqual((magic, ver, sz, etype, seq, code, st), (0x494D5358, 1, 48, 3, 1, 0, 1))
 
+    def test_frame_receiver_shm_v2_ring_and_v1_inline(self) -> None:
+        import socket as std_socket
+
+        w, h, bpr = 16, 16, 16 * 4
+        pixels = bytearray(bpr * h)
+        for y in range(h):
+            for x in range(w):
+                off = y * bpr + x * 4
+                pixels[off : off + 4] = bytes([(x * 16) & 0xFF, 40, 210, 255])
+        raw_pixels = bytes(pixels)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sock_dir = root / "sock"
+            sock_dir.mkdir()
+            disp_sock = sock_dir / "display.sock"
+            in_sock = sock_dir / "input.sock"
+            shm_path = sock_dir / "frames.shm"
+            out_dir = root / "out"
+
+            srv = frame_receiver.FrameReceiverServer(
+                display_socket=disp_sock,
+                input_socket=in_sock,
+                output_dir=out_dir,
+            )
+            srv.start()
+            try:
+                slot_cap = 4096
+                slot = 1
+                ring = bytearray(frame_receiver.XSIM_FRAME_SHM_HEADER_SIZE + 3 * slot_cap)
+                struct.pack_into(
+                    frame_receiver.XSIM_FRAME_SHM_HEADER_FMT,
+                    ring,
+                    0,
+                    frame_receiver.XSIM_FRAME_SHM_MAGIC,
+                    frame_receiver.XSIM_FRAME_SHM_VERSION,
+                    frame_receiver.XSIM_FRAME_SHM_HEADER_SIZE,
+                    3,
+                    slot_cap,
+                    1,
+                    slot,
+                    w,
+                    h,
+                    bpr,
+                    frame_receiver.XSIM_FRAME_BGRA,
+                    len(raw_pixels),
+                    0,
+                )
+                slot_off = frame_receiver.XSIM_FRAME_SHM_HEADER_SIZE + slot * slot_cap
+                ring[slot_off : slot_off + len(raw_pixels)] = raw_pixels
+                shm_path.write_bytes(bytes(ring))
+
+                cli = std_socket.socket(std_socket.AF_UNIX, std_socket.SOCK_STREAM)
+                cli.connect(str(disp_sock))
+                try:
+                    v2_flags = frame_receiver.XSIM_FRAME_FLAG_SHM_RING | (slot << 8)
+                    hdr_v2 = struct.pack(
+                        frame_receiver.XSIM_FRAME_HEADER_FMT,
+                        frame_receiver.XSIM_FRAME_MAGIC,
+                        frame_receiver.XSIM_FRAME_VERSION_SHM,
+                        frame_receiver.XSIM_FRAME_HEADER_SIZE,
+                        v2_flags,
+                        1,
+                        w,
+                        h,
+                        bpr,
+                        frame_receiver.XSIM_FRAME_BGRA,
+                        len(raw_pixels),
+                    )
+                    cli.sendall(hdr_v2)
+
+                    hdr_v1 = struct.pack(
+                        frame_receiver.XSIM_FRAME_HEADER_FMT,
+                        frame_receiver.XSIM_FRAME_MAGIC,
+                        frame_receiver.XSIM_FRAME_VERSION,
+                        frame_receiver.XSIM_FRAME_HEADER_SIZE,
+                        0,
+                        2,
+                        w,
+                        h,
+                        bpr,
+                        frame_receiver.XSIM_FRAME_BGRA,
+                        len(raw_pixels),
+                    )
+                    cli.sendall(hdr_v1 + raw_pixels)
+                    second = srv.wait_for_new_frame(1, timeout=5.0)
+                    self.assertIsNotNone(second)
+                finally:
+                    cli.close()
+            finally:
+                srv.stop()
+
+            timeline = json.loads((out_dir / "frames-timeline.json").read_text())
+            self.assertEqual(timeline["frame_count"], 2)
+            self.assertEqual(timeline["shm_frames"], 1)
+            self.assertEqual(timeline["inline_frames"], 1)
+            self.assertEqual(
+                timeline["frames"][0]["payload_sha256"],
+                timeline["frames"][1]["payload_sha256"],
+            )
+
     def test_stage_boot_configurations_and_oci_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

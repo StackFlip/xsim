@@ -85,12 +85,12 @@ sha256 = "f4348b52b8bd35f47fda6e0ae4c1bd5b7e9daf307cb177454346d72478c365b0"
 [[files]]
 path = "display/iosurface_export.c"
 group = "display"
-sha256 = "e2c3575f677ade19b7c962bcc9b4b957a11ec0071785f27cc0c8c271f8ec740b"
+sha256 = "3a5f59511f2c29d244c07d733230d97f20c8b27cc5dde8c759512e7dc4982153"
 
 [[files]]
 path = "display/iosurface_export.h"
 group = "display"
-sha256 = "a6f17606411c9076d972e827b70a3674f938a7bea37a2132648c4f7766fd72ed"
+sha256 = "7fc3b702a4e187d742d1aee42fae1ae75bbe170473b0b866a1932df51b1af800"
 
 [[files]]
 path = "display/iosurface_host_compat.c"
@@ -135,7 +135,7 @@ sha256 = "378f92ddc467a2cf4f5060f2b472d7c492239cc8770c3d60afd9f286a249ed71"
 [[files]]
 path = "display/protocol.h"
 group = "display"
-sha256 = "b041e19362abe7e8d1dd74d4f8574345000816ed0550beb59509ab6e75876ace"
+sha256 = "99e0f07d672b2cf7ff27067eaf3c709ed5843598babdc1b10290ee857660f5ed"
 
 [[files]]
 path = "display/runtime_host_init.c"
@@ -150,7 +150,7 @@ sha256 = "f282f3728189a2a5d5bab9c0d44ba1df50c49aad07f0343a7865d888ec1a0185"
 [[files]]
 path = "display/sfb_listener.c"
 group = "display"
-sha256 = "7f1a7311994a665af0d365a5ddfb58b305150ddb7dc5dd10e7305e65f3ff4556"
+sha256 = "6548b8664ba4add36238c98e55f6c339cc8886d6cad2b7d3e07c8d81c5dc937d"
 
 [[files]]
 path = "display/ulock_compat.c"

@@ -367,6 +367,8 @@ int main(int argc, char **argv)
     if (!flags && !api.create) return 2;
     int fd = xsim_display_connect(argv[2]);
     if (fd < 0) return 3;
+    const char *shmPath = getenv("XSIM_FRAME_SHM_PATH");
+    if (shmPath && shmPath[0] && xsim_display_configure_shm_ring(shmPath) != 0) return 3;
     uint32_t port;
     if (mach_port_allocate(mach_task_self_, 1, &port) ||
         mach_port_insert_right(mach_task_self_, port, port, 20)) return 4;

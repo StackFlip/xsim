@@ -1,5 +1,14 @@
 #![forbid(unsafe_code)]
-//! Headless `serve-sim` AVCC H.264 / MJPEG video and binary WebSocket HID wire contract (ADR-0003).
+//! Headless `serve-sim` AVCC `H.264` / `MJPEG` video, `PNG` capture, and binary `WebSocket` HID contract (ADR-0003).
+
+pub mod config;
+pub mod encode;
+pub mod frame_store;
+pub mod http;
+pub mod ingest;
+pub mod input;
+pub mod server;
+pub mod websocket;
 
 use std::fmt;
 
@@ -292,7 +301,41 @@ fn read_array8(bytes: &[u8], offset: usize) -> Result<[u8; 8], WireError> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::config::{LogVerbosity, ServeConfig};
+    use super::frame_store::HealthReport;
+    use super::ingest::{
+        XSIM_FRAME_BGRA, XSIM_FRAME_FLAG_SHM_RING, XSIM_FRAME_HEADER_SIZE, XSIM_FRAME_MAGIC,
+        XSIM_FRAME_SHM_HEADER_SIZE, XSIM_FRAME_SHM_MAGIC, XSIM_FRAME_SHM_VERSION,
+        XSIM_FRAME_VERSION_SHM,
+    };
+    use super::input::{XSIM_INPUT_MAGIC, XSIM_INPUT_SIZE};
+    use super::server::ServeHandle;
+    use super::websocket::{WsOpcode, read_ws_frame};
     use super::*;
+
+    fn http_get(addr: std::net::SocketAddr, path: &str) -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        s.flush().unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8(raw[..split].to_vec()).unwrap();
+        (head, raw[split + 4..].to_vec())
+    }
 
     #[test]
     fn roundtrips_frame_header_and_input_events() {
@@ -351,5 +394,198 @@ mod tests {
             bad_ev.encode(),
             Err(WireError::CoordOutOfRange { .. })
         ));
+    }
+
+    fn write_test_shm_frame(
+        shm_path: &std::path::Path,
+        disp_sock: &std::path::Path,
+    ) -> (UnixStream, Vec<u8>) {
+        let mut mock_sfb = UnixStream::connect(disp_sock).unwrap();
+        let (w, h) = (64_u32, 64_u32);
+        let bpr = w * 4;
+        let payload_len = usize::try_from(bpr * h).unwrap();
+        let mut pixels = vec![0_u8; payload_len];
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[240, 120, 20, 255]);
+        }
+        let mut ring = vec![0_u8; XSIM_FRAME_SHM_HEADER_SIZE + 3 * 16_384];
+        ring[0..4].copy_from_slice(&XSIM_FRAME_SHM_MAGIC.to_le_bytes());
+        ring[4..8].copy_from_slice(&XSIM_FRAME_SHM_VERSION.to_le_bytes());
+        ring[8..12].copy_from_slice(&64_u32.to_le_bytes());
+        ring[12..16].copy_from_slice(&3_u32.to_le_bytes());
+        ring[16..24].copy_from_slice(&16_384_u64.to_le_bytes());
+        ring[64 + 16_384..64 + 16_384 + payload_len].copy_from_slice(&pixels);
+        fs::write(shm_path, &ring).unwrap();
+
+        let mut db = [0_u8; XSIM_FRAME_HEADER_SIZE];
+        db[0..4].copy_from_slice(&XSIM_FRAME_MAGIC.to_le_bytes());
+        db[4..8].copy_from_slice(&XSIM_FRAME_VERSION_SHM.to_le_bytes());
+        db[8..12].copy_from_slice(&48_u32.to_le_bytes());
+        db[12..16].copy_from_slice(&(XSIM_FRAME_FLAG_SHM_RING | (1 << 8)).to_le_bytes());
+        db[16..24].copy_from_slice(&1_u64.to_le_bytes());
+        db[24..28].copy_from_slice(&w.to_le_bytes());
+        db[28..32].copy_from_slice(&h.to_le_bytes());
+        db[32..36].copy_from_slice(&bpr.to_le_bytes());
+        db[36..40].copy_from_slice(&XSIM_FRAME_BGRA.to_le_bytes());
+        db[40..48].copy_from_slice(&u64::try_from(payload_len).unwrap().to_le_bytes());
+        mock_sfb.write_all(&db).unwrap();
+        mock_sfb.flush().unwrap();
+        (mock_sfb, pixels)
+    }
+
+    fn verify_stream_endpoints(addr: std::net::SocketAddr) {
+        let (h_head, h_body) = http_get(addr, "/health");
+        assert!(h_head.starts_with("HTTP/1.1 200 OK"));
+        let report: HealthReport = serde_json::from_slice(&h_body).unwrap();
+        assert_eq!(report.transport.as_deref(), Some("shm_ring"));
+        assert_eq!(report.shm_frames, 1);
+        assert!(report.input_connected);
+
+        let (p_head, p_body) = http_get(addr, "/screenshot.png");
+        assert!(p_head.starts_with("HTTP/1.1 200 OK"));
+        assert!(p_body.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        for (path, expected_codec) in [
+            ("/stream.xsf0?codec=mjpeg", VideoCodec::Mjpeg),
+            ("/stream.xsf0?codec=h264", VideoCodec::AvccH264),
+        ] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            s.flush().unwrap();
+            let mut br = BufReader::new(s);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                br.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut fhdr = [0_u8; FRAME_HEADER_LEN];
+            br.read_exact(&mut fhdr).unwrap();
+            let decoded = FrameHeader::decode(&fhdr).unwrap();
+            assert_eq!(decoded.codec, expected_codec);
+            let mut pay = vec![0_u8; usize::try_from(decoded.payload_len).unwrap()];
+            br.read_exact(&mut pay).unwrap();
+            assert_ne!(pay, [] as [u8; 0]);
+        }
+    }
+
+    fn verify_ws_and_indigo(addr: std::net::SocketAddr, mock_indigo: &mut UnixStream) {
+        let mut ws_sock = TcpStream::connect(addr).unwrap();
+        ws_sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            ws_sock,
+            "GET /ws?video=mjpeg HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        .unwrap();
+        ws_sock.flush().unwrap();
+        let mut ws_br = BufReader::new(ws_sock.try_clone().unwrap());
+        let mut ws_headers = String::new();
+        loop {
+            let mut line = String::new();
+            ws_br.read_line(&mut line).unwrap();
+            ws_headers.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        assert!(ws_headers.contains("101 Switching Protocols"));
+        assert!(ws_headers.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+        let vid_ws = read_ws_frame(&mut ws_br, 1024 * 1024).unwrap();
+        assert_eq!(vid_ws.opcode, WsOpcode::Binary);
+        let xsf = FrameHeader::decode(&vid_ws.payload[..FRAME_HEADER_LEN]).unwrap();
+        assert_eq!(xsf.codec, VideoCodec::Mjpeg);
+
+        for raw_ev in [
+            InputEvent::TouchDown {
+                x_norm_bp: 5000,
+                y_norm_bp: 4000,
+            }
+            .encode()
+            .unwrap(),
+            InputEvent::TouchUp {
+                x_norm_bp: 5000,
+                y_norm_bp: 4000,
+            }
+            .encode()
+            .unwrap(),
+        ] {
+            let mask = [0xaa_u8, 0xbb, 0xcc, 0xdd];
+            let mut frame = vec![0x82, 0x80 | 6];
+            frame.extend_from_slice(&mask);
+            for (i, b) in raw_ev.iter().enumerate() {
+                frame.push(b ^ mask[i % 4]);
+            }
+            ws_sock.write_all(&frame).unwrap();
+        }
+        ws_sock.flush().unwrap();
+
+        let mut indigo_buf = [0_u8; 2 * XSIM_INPUT_SIZE];
+        mock_indigo.read_exact(&mut indigo_buf).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(indigo_buf[0..4].try_into().unwrap()),
+            XSIM_INPUT_MAGIC
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                indigo_buf[XSIM_INPUT_SIZE..XSIM_INPUT_SIZE + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            XSIM_INPUT_MAGIC
+        );
+    }
+
+    #[test]
+    fn end_to_end_serve_shm_png_streams_and_ws_indigo() {
+        let root = PathBuf::from(format!("/tmp/xsim-serve-e2e-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+
+        let disp_sock = root.join("display.sock");
+        let in_sock = root.join("input.sock");
+        let shm_path = root.join("frames.shm");
+        let cfg = ServeConfig {
+            display_socket: disp_sock.clone(),
+            input_socket: in_sock.clone(),
+            shm_path: Some(shm_path.clone()),
+            serve_socket: Some(root.join("serve.sock")),
+            http_listen: Some("127.0.0.1:0".parse().unwrap()),
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            verbosity: LogVerbosity::Quiet,
+        };
+        let handle = ServeHandle::start(&cfg).unwrap();
+        let addr = handle.bound_http_addr().unwrap();
+
+        let mut mock_indigo = UnixStream::connect(&in_sock).unwrap();
+        mock_indigo
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (_mock_sfb, _pixels) = write_test_shm_frame(&shm_path, &disp_sock);
+
+        for _ in 0..40 {
+            if handle.store().latest().is_some() && handle.input().is_connected() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        verify_stream_endpoints(addr);
+        verify_ws_and_indigo(addr, &mut mock_indigo);
+
+        let mut s_shut = TcpStream::connect(addr).unwrap();
+        write!(
+            s_shut,
+            "POST /shutdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+        s_shut.flush().unwrap();
+        handle.shutdown();
+        fs::remove_dir_all(&root).ok();
     }
 }
