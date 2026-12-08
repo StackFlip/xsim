@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import copy
 import json
 import os
@@ -150,6 +151,12 @@ SIM_BRIDGE_DYLIBS = (
     "XsimCASoftwareSim.dylib",
 )
 
+METAL_SIM_BRIDGE_DYLIB = "XsimMetalHostSim.dylib"
+METAL_SERVICE_NAME = "com.apple.metal.simulator"
+ICONS_CACHE_REL = Path(
+    "Containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache"
+)
+
 RUNTIME_JOB_DIRS = ("System/Library/LaunchDaemons", "System/Library/LaunchAngels")
 
 
@@ -222,6 +229,35 @@ def ensure_device_data(data_dir: Path) -> None:
         warning.touch(mode=0o644)
 
 
+def _strip_acl_xattrs(target: Path) -> None:
+    for attr in ("system.posix_acl_access", "system.posix_acl_default"):
+        with contextlib.suppress(OSError):
+            os.removexattr(target, attr, follow_symlinks=False)
+
+
+def ensure_icons_cache_ownership(data_dir: Path) -> bool:
+    """Ensure `com.apple.IconsCache` is `240:1000`, `0o775`/`0o664`, with no ACL xattrs."""
+    cache_dir = data_dir / ICONS_CACHE_REL
+    if not cache_dir.is_dir() or cache_dir.is_symlink():
+        return False
+    subprocess.run(["chown", "-Rh", "240:1000", str(cache_dir)], check=True)
+    _strip_acl_xattrs(cache_dir)
+    os.chmod(cache_dir, 0o775)
+    for root, dirnames, filenames in os.walk(cache_dir, followlinks=False):
+        root_path = Path(root)
+        for name in dirnames:
+            dpath = root_path / name
+            _strip_acl_xattrs(dpath)
+            if not dpath.is_symlink() and dpath.is_dir():
+                os.chmod(dpath, 0o775)
+        for name in filenames:
+            fpath = root_path / name
+            _strip_acl_xattrs(fpath)
+            if not fpath.is_symlink() and fpath.is_file():
+                os.chmod(fpath, 0o664)
+    return True
+
+
 def resolve_job_plist(runtime_root: Path, label: str) -> Path:
     """Locate original Apple LaunchDaemon/LaunchAngel plist under `runtime_root`."""
     filename = f"{label}.plist"
@@ -284,6 +320,11 @@ def build_base_environment(
     if dyld_cache_darwin:
         env["DYLD_SHARED_CACHE_DIR"] = dyld_cache_darwin
         env["DYLD_SHARED_REGION"] = "use"
+    env["XSIM_PATH_FROM_ID_WALK_ROOTS"] = (
+        f"{CONTAINER_SESSION_MOUNT}:{CONTAINER_OVERLAY_MOUNT}:{CONTAINER_CORESIM_MOUNT}"
+    )
+    if (Path(CONTAINER_PREPARED_MOUNT) / "ino-index.bin").is_file() or manifest.get("ino_index"):
+        env["XSIM_RUNTIME_INO_INDEX"] = f"{CONTAINER_PREPARED_MOUNT}/ino-index.bin"
 
     coresim_meta = manifest["coresim"]
     profile_path = coresim_root / coresim_meta["device_profile_rel"]
@@ -329,6 +370,8 @@ def stage_boot_configurations(
     boot_profile: str,
     dyld_cache_darwin: str | None,
     debug_logs: bool,
+    metal_enabled: bool = False,
+    metal_target_prog: str = "",
 ) -> dict[str, object]:
     """Generate `config/`, `ui-config/`, and optional `deferred-config/` job plists."""
     session_darwin = darwin_path(CONTAINER_SESSION_MOUNT)
@@ -348,19 +391,35 @@ def stage_boot_configurations(
         dyld_cache_darwin=dyld_cache_darwin,
     )
 
+    dylibs = (*SIM_BRIDGE_DYLIBS, METAL_SIM_BRIDGE_DYLIB) if metal_enabled else SIM_BRIDGE_DYLIBS
     sim_inject = ":".join(
-        f"/Volumes/SystemRoot/usr/local/libexec/xsim/sim-bridge/{name}" for name in SIM_BRIDGE_DYLIBS
+        f"/Volumes/SystemRoot/usr/local/libexec/xsim/sim-bridge/{name}" for name in dylibs
     )
-    child_env = {
+    child_env: dict[str, str] = {
         **base_env,
         "DYLD_INSERT_LIBRARIES": sim_inject,
         "XSIM_IOSURFACE_HOST_BRIDGE": "1",
-        "XSIM_CA_SOFTWARE_RENDERER": "1",
     }
-    self_env = {
-        **child_env,
-        "XSIM_RUNTIME_HOST_INIT": "0",
-    }
+    if metal_enabled:
+        child_env["XSIM_METAL_HOST_BRIDGE"] = "1"
+        cleaned_target = metal_target_prog.strip()
+        if cleaned_target:
+            child_env["XSIM_METAL_HOST_TARGET_PROG"] = cleaned_target
+        # Omit XSIM_CA_SOFTWARE_RENDERER here: launchd_sim locks Bootstrap.Child keys against per-job overrides.
+    else:
+        child_env["XSIM_CA_SOFTWARE_RENDERER"] = "1"
+    # Without dyld_sim_shared_cache, every launchd_sim spawn needs SIM_BRIDGE_DYLIBS;
+    # with an active shared cache, keep Bootstrap.Self minimal so launchd_sim skips eager inserts.
+    if dyld_cache_darwin:
+        self_env = {
+            **base_env,
+            "XSIM_RUNTIME_HOST_INIT": "0",
+        }
+    else:
+        self_env = {
+            **child_env,
+            "XSIM_RUNTIME_HOST_INIT": "0",
+        }
     if debug_logs:
         self_env["ACTIVITY_LOG_STDERR"] = "1"
         child_env["ACTIVITY_LOG_STDERR"] = "1"
@@ -413,8 +472,11 @@ def stage_boot_configurations(
         for old in d.iterdir():
             old.unlink(missing_ok=True)
 
+    base_extra = {"XSIM_RUNTIME_HOST_INIT": "0"}
+    if metal_enabled:
+        base_extra["XSIM_CA_SOFTWARE_RENDERER"] = "1"
     for label in REWRITTEN_BASE_JOBS:
-        write_rewritten_job(config_jobs, label, {"XSIM_RUNTIME_HOST_INIT": "0"})
+        write_rewritten_job(config_jobs, label, base_extra)
 
     base_symlinks = list(CORE_SYMLINK_JOBS)
     if boot_profile == "full":
@@ -426,7 +488,10 @@ def stage_boot_configurations(
         write_symlink_job(config_jobs, label)
 
     for label in UI_JOBS:
-        write_rewritten_job(ui_jobs, label, {"XSIM_RUNTIME_HOST_INIT": "1"})
+        ui_extra = {"XSIM_RUNTIME_HOST_INIT": "1"}
+        if metal_enabled:
+            ui_extra["XSIM_CA_SOFTWARE_RENDERER"] = "0" if label == "com.apple.backboardd" else "1"
+        write_rewritten_job(ui_jobs, label, ui_extra)
 
     sim_label = f"org.xsim.device.{udid}.launchd_sim"
     bootstrap_plist = {
@@ -513,8 +578,10 @@ def start_host_services(
     height: int,
     scale: int,
     refresh_centihz: int,
+    metal_socket_container: str | None = None,
+    debug_logs: bool = False,
 ) -> dict[str, float]:
-    """Start `iosurface-remote-server`, `sfb-listener`, and `indigo-input-bridge` in parallel."""
+    """Start `iosurface-remote-server`, `sfb-listener`, `indigo-input-bridge`, and optional `metal-sim-server`."""
     display_bin = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
     socket_darwin = darwin_path(CONTAINER_SOCKET_MOUNT)
     coresim_darwin = darwin_path(CONTAINER_CORESIM_MOUNT)
@@ -592,6 +659,40 @@ def start_host_services(
             [f"{display_bin}/indigo-input-bridge", f"{socket_darwin}/input.sock"],
         ),
     ]
+    if metal_socket_container:
+        metal_env = [
+            "XSIM_HOST_BOOTSTRAP_CONTEXT=inherited",
+            "DYLD_FORCE_FLAT_NAMESPACE=1",
+            f"DYLD_FRAMEWORK_PATH={display_bin}",
+            f"DYLD_LIBRARY_PATH={display_bin}",
+            "XSIM_HOST_XPC_STRING_WIRE=1",
+            "XSIM_HOST_XPC_SHMEM_WIRE=1",
+            "DYLD_INSERT_LIBRARIES=" + ":".join(
+                f"{display_bin}/{lib}"
+                for lib in ("XsimUlock.dylib", "XsimXPCStringWire.dylib", "XsimXPCShmemWire.dylib")
+            ),
+        ]
+        metal_args = [
+            f"{display_bin}/metal-sim-server",
+            "--service",
+            METAL_SERVICE_NAME,
+            "--vulkan-socket",
+            darwin_path(metal_socket_container),
+            "--version",
+            "3",
+        ]
+        if not debug_logs:
+            metal_env.append("XSIM_METAL_SERVER_FAST=1")
+            metal_args.append("--fast")
+        services.append(
+            (
+                "metal-sim-server",
+                "org.xsim.display.metal-sim-server",
+                f"metal-sim-server ready service={METAL_SERVICE_NAME}",
+                metal_env,
+                metal_args,
+            )
+        )
 
     timings: dict[str, float] = {}
 
@@ -633,11 +734,14 @@ def start_host_services(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--boot-profile", choices=("fast", "full"), default="fast")
+    parser.add_argument("--boot-profile", choices=("fast", "full"), default="full")
     parser.add_argument("--udid", default=None)
     parser.add_argument("--debug-logs", action="store_true")
     parser.add_argument("--refresh-centihz", type=int, default=6000)
+    parser.add_argument("--metal-socket", default=None)
+    parser.add_argument("--metal-target-prog", default="")
     args = parser.parse_args(argv)
+    metal_enabled = bool(args.metal_socket)
 
     t_start = time.monotonic()
     phases: dict[str, float] = {}
@@ -692,12 +796,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         boot_profile=args.boot_profile,
         dyld_cache_darwin=dyld_cache_darwin,
         debug_logs=args.debug_logs,
+        metal_enabled=metal_enabled,
+        metal_target_prog=args.metal_target_prog,
     )
     device_owned_stamp = data_dir / ".xsim-owned"
     if not device_owned_stamp.exists():
         subprocess.run(["chown", "-R", "1000:1000", str(device_dir)], check=True)
         device_owned_stamp.write_text("1\n")
         subprocess.run(["chown", "1000:1000", str(device_owned_stamp)], check=True)
+    icons_cache_owned = ensure_icons_cache_ownership(data_dir)
     for owned_root in (
         session_dir / "config",
         session_dir / "ui-config",
@@ -749,6 +856,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             height=int(self_env["SIMULATOR_MAINSCREEN_HEIGHT"]),
             scale=int(float(self_env["SIMULATOR_MAINSCREEN_SCALE"])),
             refresh_centihz=args.refresh_centihz,
+            metal_socket_container=args.metal_socket,
+            debug_logs=args.debug_logs,
         )
         fut_parent = pool.submit(_load_parent)
         host_svc_timings = fut_host.result()
@@ -806,6 +915,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         json.dumps(
             {
                 "boot_profile": args.boot_profile,
+                "metal_enabled": metal_enabled,
+                "icons_cache_owned": icons_cache_owned,
                 "accounts_updated": accounts_updated,
                 "phases_ms": phases,
                 "host_services_ms": host_svc_timings,
@@ -864,6 +975,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 json.dumps(
                     {
                         "boot_profile": args.boot_profile,
+                        "metal_enabled": metal_enabled,
+                        "icons_cache_owned": icons_cache_owned,
                         "accounts_updated": accounts_updated,
                         "phases_ms": phases,
                         "host_services_ms": host_svc_timings,

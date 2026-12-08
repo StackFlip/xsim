@@ -125,6 +125,53 @@ class BuildRuntimeImageTests(unittest.TestCase):
             cmd, sz, plat, minos, sdk, ntools = struct.unpack_from("<6I", raw, 32)
             self.assertEqual((cmd, sz, plat, minos, sdk, ntools), (0x32, 24, 7, 0x1A0500, 0x1A0500, 0))
 
+    def test_append_empty_segment_split_info(self) -> None:
+        import struct
+
+        with tempfile.TemporaryDirectory() as tmp:
+            macho = Path(tmp) / "stub.dylib"
+            segname = b"__LINKEDIT".ljust(16, b"\x00")
+            le_cmd = struct.pack("<2I16s4Q4I", 0x19, 72, segname, 0x4000, 4096, 4096, 16, 1, 1, 0, 0)
+            hdr = struct.pack("<8I", 0xFEEDFACF, 0x01000007, 3, 6, 1, len(le_cmd), 0, 0)
+            blob = hdr + le_cmd + b"\x00" * (4096 - 32 - len(le_cmd)) + b"\x11" * 16 + b"\x22" * 5
+            macho.write_bytes(blob)
+
+            build_adapters.append_empty_segment_split_info(macho)
+            updated = macho.read_bytes()
+            _, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", updated, 0)
+            self.assertEqual(ncmds, 2)
+            self.assertEqual(sizeofcmds, 72 + 16)
+            split_cmd, split_sz, dataoff, datasize = struct.unpack_from("<4I", updated, 32 + 72)
+            self.assertEqual((split_cmd, split_sz, datasize), (0x1E, 16, 8))
+            self.assertEqual(dataoff % 8, 0)
+            self.assertEqual(len(updated), dataoff + 8)
+            self.assertEqual(updated[dataoff:], b"\x00" * 8)
+            _, _, new_vmsize, new_fileoff, new_filesize = struct.unpack_from(
+                "<16s4Q", updated, 32 + 8
+            )
+            self.assertEqual(new_filesize, (dataoff + 8) - new_fileoff)
+            self.assertEqual(new_vmsize % 4096, 0)
+            self.assertGreaterEqual(new_vmsize, new_filesize)
+
+            with self.assertRaises(ValueError):
+                build_adapters.append_empty_segment_split_info(macho)
+
+    def test_reexported_dylib_paths(self) -> None:
+        import struct
+
+        with tempfile.TemporaryDirectory() as tmp:
+            macho = Path(tmp) / "reexp.dylib"
+            target_bytes = b"/usr/lib/system/libxsim_kernel.dylib\x00"
+            cmdsize = ((24 + len(target_bytes) + 7) // 8) * 8
+            lc = struct.pack("<6I", 0x8000001F, cmdsize, 24, 2, 0x10000, 0x10000) + target_bytes
+            lc = lc.ljust(cmdsize, b"\x00")
+            hdr = struct.pack("<8I", 0xFEEDFACF, 0x01000007, 3, 6, 1, len(lc), 0, 0)
+            macho.write_bytes(hdr + lc)
+            self.assertEqual(
+                build_adapters.reexported_dylib_paths(macho),
+                ["/usr/lib/system/libxsim_kernel.dylib"],
+            )
+
     def test_no_lab_paths_hardcoded_in_oci_files(self) -> None:
         for path in OCI_DIR.iterdir():
             if path.is_file() and path.suffix in {".py", ".Containerfile", ""}:

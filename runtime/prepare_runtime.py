@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from runtime.common import (  # noqa: E402
+    CONTAINER_DYLD_CACHE_MOUNT,
     CONTAINER_PREPARED_MOUNT,
     CONTAINER_RUNTIME_MOUNT,
     DEFAULT_IMAGE,
@@ -72,6 +73,9 @@ EXPECTED_DYLD_CACHE_FILES = (
 ENTITLEMENTS_MAGIC = b"XSIM_ENTITLEMENTS_V1\n"
 SLOT5_MAGIC = 0xFADE7171
 SLOT7_MAGIC = 0xFADE7172
+INO_INDEX_MAGIC = b"XSIMINO1"
+INO_INDEX_HEADER_FMT = "<8sIIQQQ"
+INO_INDEX_RECORD_FMT = "<QII"
 
 
 def find_llvm_tool(preferred_names: Sequence[str], fallback_paths: Sequence[str] = ()) -> str:
@@ -247,6 +251,87 @@ def verify_and_install_catalog_v2(catalog_dir: Path, out_catalog_dir: Path) -> d
     }
 
 
+def build_runtime_ino_index(
+    runtime_root: Path,
+    out_path: Path,
+    *,
+    force: bool = False,
+) -> dict[str, object]:
+    """Build or reuse sorted binary inode->relative-path index (`XSIMINO1`) for `RuntimeRoot`."""
+    runtime_root = Path(runtime_root).resolve()
+    out_path = Path(out_path)
+    root_ino = runtime_root.stat().st_ino
+    header_struct = struct.Struct(INO_INDEX_HEADER_FMT)
+    rec_struct = struct.Struct(INO_INDEX_RECORD_FMT)
+
+    if not force and out_path.is_file():
+        try:
+            with out_path.open("rb") as fh:
+                hdr_bytes = fh.read(header_struct.size)
+            if len(hdr_bytes) == header_struct.size:
+                magic, version, reserved, cached_root_ino, count, strings_bytes = header_struct.unpack(
+                    hdr_bytes
+                )
+                expected_bytes = header_struct.size + count * rec_struct.size + strings_bytes
+                if (
+                    magic == INO_INDEX_MAGIC
+                    and version == 1
+                    and reserved == 0
+                    and cached_root_ino == root_ino
+                    and out_path.stat().st_size == expected_bytes
+                ):
+                    return {
+                        "path": str(out_path),
+                        "root_ino": root_ino,
+                        "entry_count": count,
+                        "size_bytes": expected_bytes,
+                    }
+        except OSError:
+            pass
+
+    entries: list[tuple[int, bytes]] = [(root_ino, b"")]
+    stack: list[tuple[bytes, bytes]] = [(os.fsencode(runtime_root), b"")]
+    while stack:
+        dir_path, rel_prefix = stack.pop()
+        with os.scandir(dir_path) as it:
+            for item in it:
+                rel = item.name if not rel_prefix else rel_prefix + b"/" + item.name
+                entries.append((item.inode(), rel))
+                if item.is_dir(follow_symlinks=False):
+                    stack.append((item.path, rel))
+
+    entries.sort(key=lambda pair: (pair[0], pair[1]))
+    count = len(entries)
+    rec_buf = bytearray(count * rec_struct.size)
+    str_parts: list[bytes] = []
+    offset = 0
+    for idx, (ino, rel) in enumerate(entries):
+        rec_struct.pack_into(rec_buf, idx * rec_struct.size, ino, offset, len(rel))
+        str_parts.append(rel)
+        offset += len(rel) + 1
+    str_blob = b"\x00".join(str_parts) + b"\x00"
+    strings_bytes = len(str_blob)
+    header_bytes = header_struct.pack(INO_INDEX_MAGIC, 1, 0, root_ino, count, strings_bytes)
+    total_bytes = len(header_bytes) + len(rec_buf) + strings_bytes
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(".bin.tmp")
+    if tmp_path.exists():
+        os.chmod(tmp_path, 0o600)
+    with tmp_path.open("wb") as fh:
+        fh.write(header_bytes)
+        fh.write(rec_buf)
+        fh.write(str_blob)
+    os.chmod(tmp_path, 0o444)
+    os.replace(tmp_path, out_path)
+    return {
+        "path": str(out_path),
+        "root_ino": root_ino,
+        "entry_count": count,
+        "size_bytes": total_bytes,
+    }
+
+
 def verify_coresim_root(coresim_root: Path, device_profile: Path | None) -> dict[str, object]:
     """Verify user-supplied CoreSimulator frameworks and device type profile exist readably."""
     coresim_root = Path(coresim_root).resolve()
@@ -318,6 +403,213 @@ def verify_dyld_cache_dir(dyld_cache_dir: Path | None) -> dict[str, object] | No
             raise FileNotFoundError(f"Missing or empty dyld shared cache file: {p}")
         files[rel] = p.stat().st_size
     return {"path": str(cache_dir), "files": files}
+
+
+DYLD_CACHE_HEADER_MAGIC = b"dyld_v1  x86_64"
+DYLD_CACHE_VERIFY_PATHS = (
+    "/usr/lib/libobjc.A.dylib",
+    "/usr/lib/system/libdyld.dylib",
+)
+DYLD_SIM_RESOURCES_FILES = (
+    "update_dyld_sim_shared_cache",
+    "dylib-order.txt",
+    "dirty-data-segments-order.txt",
+)
+
+
+def verify_dyld_cache_matches_runtime(cache_dir: Path, runtime_root: Path) -> dict[str, object]:
+    """Verify `dyld_sim_shared_cache_x86_64` image `(inode, mtime)` entries match `runtime_root`."""
+    header_path = Path(cache_dir).resolve() / "dyld_sim_shared_cache_x86_64"
+    rr = Path(runtime_root).resolve()
+    if not header_path.is_file():
+        raise FileNotFoundError(f"Missing dyld shared cache header: {header_path}")
+
+    with header_path.open("rb") as fh:
+        hdr = fh.read(512)
+        if len(hdr) < 512 or not hdr.startswith(DYLD_CACHE_HEADER_MAGIC):
+            raise ValueError(f"Unexpected dyld cache header magic in {header_path}: {hdr[:16]!r}")
+        images_off, images_cnt = struct.unpack_from("<2I", hdr, 0x1C0)
+        if images_off == 0 or images_cnt == 0:
+            images_off, images_cnt = struct.unpack_from("<2I", hdr, 0x18)
+        if images_off == 0 or images_cnt == 0:
+            raise ValueError(f"Missing image table offsets in {header_path}")
+
+        fh.seek(images_off)
+        table = fh.read(images_cnt * 32)
+        if len(table) != images_cnt * 32:
+            raise ValueError(f"Truncated image table in {header_path}")
+
+        records: list[tuple[int, int, int]] = []
+        min_path_off: int | None = None
+        max_path_off = 0
+        for idx in range(images_cnt):
+            _, mtime, inode, path_off, _ = struct.unpack_from("<QQQII", table, idx * 32)
+            records.append((mtime, inode, path_off))
+            if min_path_off is None or path_off < min_path_off:
+                min_path_off = path_off
+            if path_off > max_path_off:
+                max_path_off = path_off
+
+        entries: dict[str, tuple[int, int]] = {}
+        if min_path_off is not None and (max_path_off - min_path_off) < 16 * 1024 * 1024:
+            fh.seek(min_path_off)
+            str_blob = fh.read((max_path_off - min_path_off) + 512)
+            for mtime, inode, path_off in records:
+                rel = path_off - min_path_off
+                end = str_blob.find(b"\x00", rel)
+                raw_path = str_blob[rel:] if end == -1 else str_blob[rel:end]
+                entries[raw_path.decode("utf-8", errors="replace")] = (mtime, inode)
+        else:
+            for mtime, inode, path_off in records:
+                fh.seek(path_off)
+                chunk = fh.read(1024)
+                raw_path = chunk.split(b"\x00", 1)[0]
+                entries[raw_path.decode("utf-8", errors="replace")] = (mtime, inode)
+
+    checked: dict[str, dict[str, int]] = {}
+    for rel_path in DYLD_CACHE_VERIFY_PATHS:
+        if rel_path not in entries:
+            raise ValueError(f"dyld shared cache {header_path} missing required image entry {rel_path}")
+        cached_mtime, cached_ino = entries[rel_path]
+        host_target = rr / rel_path.lstrip("/")
+        if not host_target.exists():
+            raise FileNotFoundError(f"RuntimeRoot missing verified cache image {rel_path}: {host_target}")
+        st = host_target.stat()
+        expected_mtime = int(st.st_mtime)
+        expected_ino = st.st_ino
+        if cached_ino != expected_ino or cached_mtime != expected_mtime:
+            raise ValueError(
+                f"dyld shared cache {header_path} stale for {rel_path}: "
+                f"cache=(ino={cached_ino}, mtime={cached_mtime}) != "
+                f"runtime=(ino={expected_ino}, mtime={expected_mtime})"
+            )
+        checked[rel_path] = {"inode": cached_ino, "mtime": cached_mtime}
+    return {"images_count": images_cnt, "checked": checked}
+
+
+def _ensure_uncompressed_dir_if_btrfs(target_dir: Path) -> None:
+    """Require `compression=none` on an empty staging dir when backed by Btrfs."""
+    stat_fs = subprocess.run(
+        ["stat", "-f", "-c", "%T", str(target_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if stat_fs.returncode != 0 or stat_fs.stdout.strip() != "btrfs":
+        return
+    btrfs_bin = shutil.which("btrfs")
+    if not btrfs_bin:
+        raise RuntimeError(f"{target_dir} is on btrfs but 'btrfs' CLI was not found")
+    subprocess.run([btrfs_bin, "property", "set", str(target_dir), "compression", "none"], check=True)
+    prop = subprocess.check_output([btrfs_bin, "property", "get", str(target_dir), "compression"], text=True).strip()
+    if "compression=none" not in prop:
+        raise RuntimeError(f"Expected compression=none on {target_dir}, got {prop!r}")
+
+
+def build_dyld_sim_shared_cache(
+    *,
+    runtime_root: Path,
+    sim_resources_dir: Path,
+    out_cache_dir: Path,
+    image: str,
+    engine: str,
+    force: bool = False,
+    min_free_gib: int = DEFAULT_MIN_FREE_GIB,
+) -> dict[str, object]:
+    """Build an uncompressed `dyld_sim_shared_cache_x86_64*` directory matching `runtime_root`."""
+    rr = Path(runtime_root).resolve()
+    res_dir = Path(sim_resources_dir).resolve()
+    cache_dir = Path(out_cache_dir).resolve()
+
+    for req in DYLD_SIM_RESOURCES_FILES:
+        req_path = res_dir / req
+        if not req_path.is_file():
+            raise FileNotFoundError(f"Missing simulator cache builder asset: {req_path}")
+
+    if not force and cache_dir.is_dir():
+        try:
+            existing = verify_dyld_cache_dir(cache_dir)
+            matched = verify_dyld_cache_matches_runtime(cache_dir, rr)
+        except (FileNotFoundError, ValueError):
+            pass
+        else:
+            assert existing is not None
+            existing["verified_against_runtime"] = matched
+            existing["reused"] = True
+            return existing
+
+    cache_dir.parent.mkdir(parents=True, exist_ok=True)
+    check_disk_floor(cache_dir.parent, min_free_gib)
+
+    staged = cache_dir.with_name(cache_dir.name + ".staging")
+    if staged.exists():
+        make_tree_writable_for_replace(staged)
+        shutil.rmtree(staged)
+    staged.mkdir(parents=True, exist_ok=True)
+    _ensure_uncompressed_dir_if_btrfs(staged)
+
+    res_mount = "/var/lib/xsim/sim-resources"
+    tools_darwin = "/Volumes/SystemRoot/usr/local/libexec/xsim/dyld-cache-tools"
+    res_darwin = darwin_path(res_mount)
+    rr_darwin = darwin_path(CONTAINER_RUNTIME_MOUNT)
+    cache_darwin = darwin_path(CONTAINER_DYLD_CACHE_MOUNT)
+    force_flag = " -force" if force else ""
+    container_script = (
+        "set -eu\n"
+        "trap 'darling shutdown >/dev/null 2>&1 || true' EXIT\n"
+        "darling shell /usr/bin/env "
+        f"DYLD_LIBRARY_PATH={shlex.quote(tools_darwin)} "
+        f"DYLD_FALLBACK_LIBRARY_PATH={shlex.quote(tools_darwin)} "
+        f"DYLD_INSERT_LIBRARIES={shlex.quote(tools_darwin + '/redirect_host_libs.dylib')} "
+        f"XSIM_DYLD_STUB_LIBS_DIR={shlex.quote(tools_darwin + '/stub-host-libs')} "
+        f"{shlex.quote(res_darwin + '/update_dyld_sim_shared_cache')} "
+        f"-root {shlex.quote(rr_darwin)} "
+        f"-cache_dir {shlex.quote(cache_darwin)} "
+        "-arch x86_64 "
+        f"-dylib_order_file {shlex.quote(res_darwin + '/dylib-order.txt')} "
+        f"-dirty_data_order_file {shlex.quote(res_darwin + '/dirty-data-segments-order.txt')} "
+        f"-verbose -stats{force_flag}\n"
+        f"chmod 0755 {shlex.quote(CONTAINER_DYLD_CACHE_MOUNT)}\n"
+        f"chmod 0644 {shlex.quote(CONTAINER_DYLD_CACHE_MOUNT)}/*\n"
+    )
+    argv = build_oci_run_argv(
+        engine=engine,
+        image=image,
+        session_id=f"dyldcache-{os.getpid()}",
+        mounts=(
+            (rr, CONTAINER_RUNTIME_MOUNT, "ro"),
+            (res_dir, res_mount, "ro"),
+            (staged, CONTAINER_DYLD_CACHE_MOUNT, "rw"),
+        ),
+        env_vars=(
+            ("DPREFIX", "/tmp/xsim-dyld/pfx"),
+            ("DSERVER_LOG_LEVEL", "warning"),
+        ),
+        command=("bash", "-c", container_script),
+    )
+    img_idx = argv.index(image)
+    argv[img_idx:img_idx] = ["--tmpfs", "/tmp/xsim-dyld:rw,size=256m"]
+    subprocess.run(argv, check=True)
+
+    verify_dyld_cache_dir(staged)
+    matched = verify_dyld_cache_matches_runtime(staged, rr)
+
+    old_dir = cache_dir.with_name(cache_dir.name + ".old")
+    if old_dir.exists():
+        make_tree_writable_for_replace(old_dir)
+        shutil.rmtree(old_dir)
+    if cache_dir.exists():
+        make_tree_writable_for_replace(cache_dir)
+        cache_dir.rename(old_dir)
+    staged.rename(cache_dir)
+    if old_dir.exists():
+        shutil.rmtree(old_dir)
+
+    verified = verify_dyld_cache_dir(cache_dir)
+    assert verified is not None
+    verified["verified_against_runtime"] = matched
+    verified["reused"] = False
+    return verified
 
 
 def extract_toolchain_from_image(image: str, engine: str, toolchain_dir: Path) -> dict[str, object]:
@@ -738,6 +1030,9 @@ def prepare_runtime(
     device_profile: Path | None = None,
     catalog_dir: Path | None = None,
     dyld_cache_dir: Path | None = None,
+    build_dyld_cache: bool = False,
+    rebuild_dyld_cache: bool = False,
+    sim_resources_dir: Path | None = None,
     image: str = DEFAULT_IMAGE,
     engine: str = "podman",
     min_free_gib: int = DEFAULT_MIN_FREE_GIB,
@@ -747,6 +1042,26 @@ def prepare_runtime(
         raise ValueError("Specify exactly one of --dmg or --runtime-root")
     if catalog_dir is None:
         raise ValueError("--catalog-dir is required (XSIM_CATALOG_V2 server.v2.tsv + entitlements.bin)")
+
+    want_build_cache = build_dyld_cache or rebuild_dyld_cache
+    if dyld_cache_dir is not None and want_build_cache:
+        raise ValueError("Cannot combine --dyld-cache-dir with --build-dyld-cache or --rebuild-dyld-cache")
+
+    resolved_sim_res: Path | None = None
+    if sim_resources_dir is not None:
+        resolved_sim_res = Path(sim_resources_dir).resolve()
+    elif want_build_cache and runtime_root is not None:
+        cand = Path(runtime_root).resolve().parent
+        if (cand / "update_dyld_sim_shared_cache").is_file():
+            resolved_sim_res = cand
+    if want_build_cache:
+        if resolved_sim_res is None:
+            raise ValueError(
+                "--build-dyld-cache requires --sim-resources-dir (directory containing update_dyld_sim_shared_cache)"
+            )
+        for req in DYLD_SIM_RESOURCES_FILES:
+            if not (resolved_sim_res / req).is_file():
+                raise FileNotFoundError(f"Missing simulator cache builder asset: {resolved_sim_res / req}")
 
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -812,6 +1127,24 @@ def prepare_runtime(
         bridges_dir=out_dir / "bridges",
         overlay_dir=out_dir / "overlay",
     )
+    ino_index_info = build_runtime_ino_index(resolved_rr, out_dir / "ino-index.bin", force=reunpack)
+
+    if dyld_cache_info is not None and dyld_cache_dir is not None:
+        dyld_cache_info["verified_against_runtime"] = verify_dyld_cache_matches_runtime(
+            Path(dyld_cache_dir).resolve(),
+            resolved_rr,
+        )
+    elif want_build_cache:
+        assert resolved_sim_res is not None
+        dyld_cache_info = build_dyld_sim_shared_cache(
+            runtime_root=resolved_rr,
+            sim_resources_dir=resolved_sim_res,
+            out_cache_dir=out_dir / "dyld-cache",
+            image=image,
+            engine=engine,
+            force=rebuild_dyld_cache,
+            min_free_gib=min_free_gib,
+        )
 
     manifest = {
         "schema": "xsim-prepared-runtime-v1",
@@ -828,6 +1161,7 @@ def prepare_runtime(
         "catalog": catalog_info,
         "bridges": bridges,
         "overlay": overlay_info,
+        "ino_index": ino_index_info,
     }
     manifest_path = out_dir / "prepared-manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
@@ -849,6 +1183,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--device-profile", type=Path, help="Explicit device profile.plist under --coresim-root")
     parser.add_argument("--catalog-dir", type=Path, required=True, help="Verified XSIM_CATALOG_V2 directory")
     parser.add_argument("--dyld-cache-dir", type=Path, help="Optional uncompressed dyld_sim_shared_cache_x86_64 dir")
+    parser.add_argument(
+        "--build-dyld-cache",
+        action="store_true",
+        help="Build matching uncompressed dyld_sim_shared_cache_x86_64 in <out-dir>/dyld-cache",
+    )
+    parser.add_argument(
+        "--rebuild-dyld-cache",
+        action="store_true",
+        help="Force rebuild of <out-dir>/dyld-cache even if already matching RuntimeRoot",
+    )
+    parser.add_argument(
+        "--sim-resources-dir",
+        type=Path,
+        help="Simulator runtime Contents/Resources dir containing update_dyld_sim_shared_cache",
+    )
     parser.add_argument("--out-dir", type=Path, required=True, help="Destination prepared-runtime directory")
     parser.add_argument("--image", default=DEFAULT_IMAGE, help=f"OCI runtime image (default: {DEFAULT_IMAGE})")
     parser.add_argument("--engine", choices=("podman", "docker"), default="podman")
@@ -868,6 +1217,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         device_profile=args.device_profile,
         catalog_dir=args.catalog_dir,
         dyld_cache_dir=args.dyld_cache_dir,
+        build_dyld_cache=args.build_dyld_cache,
+        rebuild_dyld_cache=args.rebuild_dyld_cache,
+        sim_resources_dir=args.sim_resources_dir,
         image=args.image,
         engine=args.engine,
         min_free_gib=args.min_free_gib,

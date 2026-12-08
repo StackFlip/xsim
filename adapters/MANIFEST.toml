@@ -190,7 +190,7 @@ sha256 = "fed6cc7648be10fbc96216b17b6d952f08ae70c3feec3134242318aca8ae5b71"
 [[files]]
 path = "kernel/anonymous_vm.c"
 group = "kernel"
-sha256 = "646433aeda2b2e1bda3210ddccc15b7c5421a8cd0368e9a18f5526f606f09df9"
+sha256 = "c7c9e89de4008cbe09c11496b99ad11ddf3036e24c5633908e8bde24b06ef121"
 
 [[files]]
 path = "kernel/anonymous_vm_forward.S"
@@ -288,6 +288,11 @@ group = "kernel"
 sha256 = "a4f0bd02f252266a49fb3476ee83136ea3e92cdd3b4c85c07e04aca129e33113"
 
 [[files]]
+path = "kernel/dyld_cache_redirect.c"
+group = "kernel"
+sha256 = "78764d148509b99867ef8b14486b7f3a0f1db77fda32fa7b46c0a28d0f889b27"
+
+[[files]]
 path = "kernel/fileport.c"
 group = "kernel"
 sha256 = "0c370d27002580bbfacca4b3d5f456a59143b6b82263818a0757c557e68203ff"
@@ -295,7 +300,7 @@ sha256 = "0c370d27002580bbfacca4b3d5f456a59143b6b82263818a0757c557e68203ff"
 [[files]]
 path = "kernel/filesystem.c"
 group = "kernel"
-sha256 = "94093f3775820ad72fcf226339fd4283efe3536f31a7d01e4876b4d607e3c7e9"
+sha256 = "2b8ceec9499f6307c544107a3fe65c6d792e286e0bbcbd2713a3fe65866d077c"
 
 [[files]]
 path = "kernel/filesystem_api_interpose.c"
@@ -320,7 +325,7 @@ sha256 = "a9a149bed17ff81b0673292183a8f6e2b829dcc9d1b3c0220eae974dcdf1508a"
 [[files]]
 path = "kernel/filesystem_private_dispatch.c"
 group = "kernel"
-sha256 = "a57b479eb9e6157999ee38dbf81b5cfecae661172ec2503b210470980deb9e6f"
+sha256 = "a69a0f38d7f992effbbc109658e9b186960ce59a98b7d5ba36e4019b01f65d77"
 
 [[files]]
 path = "kernel/filesystem_private_dispatch.h"

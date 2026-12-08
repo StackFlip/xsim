@@ -6,12 +6,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
+from typing import IO
 
 RUNTIME_DIR = Path(__file__).resolve().parent
 REPO_ROOT = RUNTIME_DIR.parent
@@ -60,6 +62,32 @@ def ensure_iokit_power_bridge_binary(manifest: dict, out_dir: Path) -> Path:
     return target
 
 
+def resolve_gpud_binary(gpud_bin: Path | None = None) -> Path:
+    """Locate host `xsim-gpud` executable from explicit path, env var, target build, or PATH."""
+    if gpud_bin is not None:
+        candidate = Path(gpud_bin).expanduser().resolve()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+        raise FileNotFoundError(f"xsim-gpud binary not executable: {candidate}")
+
+    candidates: list[Path] = []
+    env_bin = os.environ.get("XSIM_GPUD_BIN")
+    if env_bin:
+        candidates.append(Path(env_bin).expanduser())
+    candidates.append(REPO_ROOT / "target/release/xsim-gpud")
+    candidates.append(REPO_ROOT / "target/debug/xsim-gpud")
+    which_bin = shutil.which("xsim-gpud")
+    if which_bin:
+        candidates.append(Path(which_bin))
+
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved.is_file() and os.access(resolved, os.X_OK):
+            return resolved
+    checked = ", ".join(str(c) for c in candidates) or "<none>"
+    raise FileNotFoundError(f"Could not find executable xsim-gpud binary (checked: {checked})")
+
+
 def build_session_container_argv(
     *,
     engine: str,
@@ -68,10 +96,12 @@ def build_session_container_argv(
     prepared_dir: Path,
     session_dir: Path,
     socket_dir: Path,
-    boot_profile: str = "fast",
+    boot_profile: str = "full",
     debug_logs: bool = False,
     refresh_centihz: int = 6000,
     udid: str | None = None,
+    metal_enabled: bool = False,
+    metal_target_prog: str = "",
 ) -> list[str]:
     """Build exact Podman/Docker detached container command from `prepared-manifest.json`."""
     prepared_dir = Path(prepared_dir).resolve()
@@ -102,7 +132,7 @@ def build_session_container_argv(
         ("XSIM_ENTITLEMENTS_PATH", f"{CONTAINER_PREPARED_MOUNT}/catalog/entitlements.bin"),
         ("XSIM_ENTITLEMENTS_SHA", str(catalog["entitlements_sha256"])),
         ("XSIM_IOKIT_POWER_BRIDGE", f"{CONTAINER_SOCKET_MOUNT}/power.sock"),
-        ("DSERVER_LOG_LEVEL", "info" if debug_logs else "error"),
+        ("DSERVER_LOG_LEVEL", "info" if debug_logs else "warning"),
     ]
 
     cmd: list[str] = [
@@ -117,6 +147,11 @@ def build_session_container_argv(
         cmd.append("--debug-logs")
     if udid:
         cmd.extend(["--udid", udid])
+    if metal_enabled:
+        cmd.extend(["--metal-socket", f"{CONTAINER_SOCKET_MOUNT}/gpud.sock"])
+        cleaned_target = metal_target_prog.strip()
+        if cleaned_target:
+            cmd.extend(["--metal-target-prog", cleaned_target])
 
     return build_oci_run_argv(
         engine=engine,
@@ -139,6 +174,74 @@ def remove_container_force(engine: str, container_name: str) -> None:
     )
 
 
+def _start_gpud_daemon(
+    *,
+    gpud_bin_path: Path,
+    gpud_sock: Path,
+    gpud_log: Path,
+    gpud_cache_dir: Path,
+    gpu_backend: str,
+    vk_icd: str | None,
+    debug_logs: bool,
+) -> tuple[subprocess.Popen[str], IO[str], str]:
+    gpud_cache_dir.mkdir(parents=True, exist_ok=True)
+    gpud_sock.unlink(missing_ok=True)
+    gpud_log.unlink(missing_ok=True)
+
+    gpud_env = dict(os.environ)
+    if vk_icd:
+        gpud_env["VK_ICD_FILENAMES"] = vk_icd
+        gpud_env["VK_DRIVER_FILES"] = vk_icd
+
+    gpud_cmd = [
+        str(gpud_bin_path),
+        "--socket",
+        str(gpud_sock),
+        "--backend",
+        gpu_backend,
+        "--cache-dir",
+        str(gpud_cache_dir),
+    ]
+    if not debug_logs:
+        gpud_cmd.append("--quiet")
+
+    gpud_log_fh = gpud_log.open("w", encoding="utf-8")
+    gpud_proc = subprocess.Popen(
+        gpud_cmd,
+        env=gpud_env,
+        stdout=gpud_log_fh,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    deadline = time.monotonic() + 15.0
+    ready_line: str | None = None
+    while time.monotonic() < deadline:
+        rc = gpud_proc.poll()
+        if gpud_log.is_file():
+            for line in gpud_log.read_text(errors="replace").splitlines():
+                if "xsim-gpud ready " in line:
+                    ready_line = line
+                    break
+        if ready_line is not None and gpud_sock.exists():
+            return gpud_proc, gpud_log_fh, ready_line
+        if rc is not None:
+            gpud_log_fh.flush()
+            tail = gpud_log.read_text(errors="replace")[-2000:] if gpud_log.is_file() else ""
+            raise RuntimeError(f"xsim-gpud exited early ({rc}): {tail}")
+        time.sleep(0.02)
+
+    gpud_proc.terminate()
+    try:
+        gpud_proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        gpud_proc.kill()
+        gpud_proc.wait(timeout=2)
+    gpud_log_fh.flush()
+    tail = gpud_log.read_text(errors="replace")[-2000:] if gpud_log.is_file() else ""
+    raise RuntimeError(f"Timed out waiting for xsim-gpud ready on {gpud_sock}: {tail}")
+
+
 def run_boot_session(
     *,
     prepared_dir: Path,
@@ -147,15 +250,21 @@ def run_boot_session(
     engine: str = "podman",
     image: str = DEFAULT_IMAGE,
     session_id: str = "boot01",
-    boot_profile: str = "fast",
+    boot_profile: str = "full",
     boot_timeout: float = 90.0,
     test_standby: bool = False,
     standby_timeout_ms: float = 5000.0,
     debug_logs: bool = False,
     udid: str | None = None,
     min_free_gib: int = DEFAULT_MIN_FREE_GIB,
+    metal_enabled: bool = True,
+    gpud_bin: Path | None = None,
+    gpu_backend: str = "auto",
+    vk_icd: str | None = None,
+    metal_target_prog: str = "",
+    settle_seconds: float = 0.0,
 ) -> dict[str, object]:
-    """Start frame receiver, boot unmodified iOS runtime inside container, and optionally test standby resume."""
+    """Start frame receiver, optional Metal daemon, and boot unmodified iOS runtime inside container."""
     prepared_dir = Path(prepared_dir).resolve()
     session_dir = Path(session_dir).resolve()
     out_dir = Path(out_dir).resolve()
@@ -221,9 +330,39 @@ def run_boot_session(
     container_logs = ""
     standby_result: dict[str, object] | None = None
     home_frame = None
+    settled_frame = None
+    settled_png: Path | None = None
     boot_elapsed_ms: float | None = None
+    gpud_sock = socket_dir / "gpud.sock"
+    gpud_proc: subprocess.Popen[str] | None = None
+    gpud_log_fh: IO[str] | None = None
+    gpu_info: dict[str, object] = {"mode": "software_ca"}
 
     try:
+        if metal_enabled:
+            gpud_bin_path = resolve_gpud_binary(gpud_bin)
+            gpud_log = out_dir / "xsim-gpud.log"
+            gpud_cache_dir = session_dir / "m2v-cache"
+            gpud_proc, gpud_log_fh, ready_line = _start_gpud_daemon(
+                gpud_bin_path=gpud_bin_path,
+                gpud_sock=gpud_sock,
+                gpud_log=gpud_log,
+                gpud_cache_dir=gpud_cache_dir,
+                gpu_backend=gpu_backend,
+                vk_icd=vk_icd,
+                debug_logs=debug_logs,
+            )
+            gpu_info = {
+                "mode": "vulkan",
+                "backend": gpu_backend,
+                "vk_icd": vk_icd,
+                "binary": str(gpud_bin_path),
+                "socket": str(gpud_sock),
+                "log": str(gpud_log),
+                "cache_dir": str(gpud_cache_dir),
+                "ready_line": ready_line,
+            }
+
         run_argv = build_session_container_argv(
             engine=engine,
             image=image,
@@ -234,6 +373,8 @@ def run_boot_session(
             boot_profile=boot_profile,
             debug_logs=debug_logs,
             udid=udid,
+            metal_enabled=metal_enabled,
+            metal_target_prog=metal_target_prog,
         )
         t_boot0 = time.monotonic()
         receiver.reset_boot_clock()
@@ -270,6 +411,28 @@ def run_boot_session(
                 f"frames={receiver.current_frame_count()} logs={container_logs[-2000:]}"
             )
 
+        if settle_seconds > 0:
+            settle_deadline = time.monotonic() + settle_seconds
+            while time.monotonic() < settle_deadline:
+                rem = settle_deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                time.sleep(min(rem, 0.5))
+                insp = subprocess.run(
+                    [engine, "inspect", container_name, "--format", "{{.State.Running}}"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if insp.returncode != 0 or insp.stdout.strip() != "true":
+                    break
+            receiver.flush_pngs()
+            latest_png = out_dir / "frames/latest.png"
+            settled_png = out_dir / "frames/settled.png"
+            if latest_png.is_file():
+                settled_png.write_bytes(latest_png.read_bytes())
+            settled_frame = receiver.latest_frame()
+
         if test_standby:
             receiver.wait_for_input_client(timeout=15.0)
             time.sleep(0.5)
@@ -290,6 +453,7 @@ def run_boot_session(
                     receiver.send_touch_tap(0.845, 0.465, hold_seconds=0.05)
                     resumed_frame = receiver.wait_for_new_frame(before_count, timeout=remaining_s)
                     resume_ms = round((time.monotonic() - t_res0) * 1000.0, 2)
+            receiver.flush_pngs()
             latest_png = out_dir / "frames/latest.png"
             post_resume_png = out_dir / "frames/post-standby-resume.png"
             if latest_png.is_file():
@@ -321,6 +485,16 @@ def run_boot_session(
         time.sleep(1.0)
         remove_container_force(engine, container_name)
         receiver.stop()
+        if gpud_proc is not None and gpud_proc.poll() is None:
+            gpud_proc.terminate()
+            try:
+                gpud_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                gpud_proc.kill()
+                gpud_proc.wait(timeout=2)
+        if gpud_log_fh is not None:
+            gpud_log_fh.close()
+        gpud_sock.unlink(missing_ok=True)
         if power_proc.poll() is None:
             power_proc.terminate()
             try:
@@ -340,8 +514,11 @@ def run_boot_session(
         "image": image,
         "session_id": session_id,
         "boot_profile": boot_profile,
+        "gpu": gpu_info,
         "boot_to_home_ms": boot_elapsed_ms,
         "home_frame": asdict(home_frame) if home_frame else None,
+        "settled_frame": asdict(settled_frame) if settled_frame else None,
+        "settled_png": str(settled_png) if settled_png and settled_png.is_file() else None,
         "boot_phases": boot_phases,
         "standby_resume": standby_result,
         "frames_timeline": str(out_dir / "frames-timeline.json"),
@@ -359,13 +536,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--engine", choices=("podman", "docker"), default="podman")
     parser.add_argument("--image", default=DEFAULT_IMAGE)
     parser.add_argument("--session-id", default="boot01")
-    parser.add_argument("--boot-profile", choices=("fast", "full"), default="fast")
+    parser.add_argument("--boot-profile", choices=("fast", "full"), default="full")
     parser.add_argument("--boot-timeout", type=float, default=90.0)
     parser.add_argument("--test-standby", action="store_true")
     parser.add_argument("--standby-timeout-ms", type=float, default=5000.0)
     parser.add_argument("--debug-logs", action="store_true")
     parser.add_argument("--udid", default=None)
     parser.add_argument("--min-free-gib", type=int, default=DEFAULT_MIN_FREE_GIB)
+    parser.add_argument("--software-ca", action="store_true")
+    parser.add_argument("--gpud-bin", type=Path, default=None)
+    parser.add_argument("--gpu-backend", choices=("auto", "hardware", "lavapipe"), default="auto")
+    parser.add_argument("--vk-icd", default=None)
+    parser.add_argument("--metal-target-prog", default="")
+    parser.add_argument("--settle-seconds", type=float, default=0.0)
     return parser.parse_args(argv)
 
 
@@ -385,6 +568,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         debug_logs=args.debug_logs,
         udid=args.udid,
         min_free_gib=args.min_free_gib,
+        metal_enabled=not args.software_ca,
+        gpud_bin=args.gpud_bin,
+        gpu_backend=args.gpu_backend,
+        vk_icd=args.vk_icd,
+        metal_target_prog=args.metal_target_prog,
+        settle_seconds=args.settle_seconds,
     )
     print(json.dumps(report, indent=2))
     return 0

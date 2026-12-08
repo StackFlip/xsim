@@ -1,0 +1,828 @@
+//! Unix-domain socket daemon loop and `XMV1` RPC dispatcher for `xsim-gpud`.
+
+use std::ffi::CString;
+use std::fs;
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::backend::{VulkanHost, decode_texture_view_ex_req};
+use crate::config::DaemonArgs;
+use crate::protocol::{
+    FLAG_HAS_SHMEM_FD, FLAG_INLINE_BYTES, MAX_RESP_PAYLOAD, MvhReq, MvhResp, OP_COMPUTE_INFO,
+    OP_DELETE_OBJECT, OP_GET_BYTES, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE, OP_NEW_COMPUTE_PIPELINE,
+    OP_NEW_DEPTH_STENCIL, OP_NEW_FENCE, OP_NEW_FUNCTION, OP_NEW_PROCESS, OP_NEW_RENDER_PIPELINE,
+    OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW, OP_NEW_TEXTURE_VIEW_EX, OP_PING,
+    OP_RELEASE_PROCESS, OP_REPLACE_REGION, OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER,
+    OP_TEXTURE_ALIGNMENT, recv_req, send_resp,
+};
+use crate::wire::{u16_le, u32_le, u64_le, u64_to_u32, usize_to_u32};
+
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static QUIET_MODE: AtomicBool = AtomicBool::new(false);
+static FRAME_TRACE: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() -> Result<(), String> {
+    // SAFETY: `libc::sigaction` is a C POD struct; zero-initialization sets all fields validly.
+    let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+    sa.sa_sigaction = (handle_signal as *const ()).addr();
+    // SAFETY: `&raw mut sa.sa_mask` points to initialized `sigset_t` storage.
+    unsafe { libc::sigemptyset(&raw mut sa.sa_mask) };
+    sa.sa_flags = 0;
+    // SAFETY: `handle_signal` is async-signal-safe (single atomic store) and `sa` is initialized.
+    if unsafe { libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut()) } != 0 {
+        return Err(format!(
+            "sigaction(SIGINT) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: Same async-signal-safe handler and initialized `sigaction` struct.
+    if unsafe { libc::sigaction(libc::SIGTERM, &raw const sa, std::ptr::null_mut()) } != 0 {
+        return Err(format!(
+            "sigaction(SIGTERM) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: Setting `SIGPIPE` disposition to `SIG_IGN` is valid process-wide configuration.
+    if unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) } == libc::SIG_ERR {
+        return Err(format!(
+            "signal(SIGPIPE) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+fn log_line(msg: &str) {
+    let mut out = io::stdout().lock();
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort daemon log output to stdout"
+    )]
+    {
+        let _ = writeln!(out, "{msg}");
+        let _ = out.flush();
+    }
+}
+
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "best-effort socket cleanup on setup failure or shutdown"
+)]
+fn cleanup_socket(socket_path: &Path) {
+    let _ = fs::remove_file(socket_path);
+}
+
+fn join_worker(handle: JoinHandle<()>) {
+    if handle.join().is_err() {
+        log_line("xsim-gpud client worker thread panicked");
+    }
+}
+
+fn log_op(msg: &str) {
+    if !QUIET_MODE.load(Ordering::Relaxed) {
+        log_line(msg);
+    }
+}
+
+fn now_wall_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+}
+
+fn elapsed_us(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+fn bind_socket(socket_path: &Path) -> Result<UnixListener, String> {
+    if CString::new(socket_path.as_os_str().as_bytes()).is_err() {
+        return Err("socket path contains interior NUL byte".to_owned());
+    }
+    match fs::symlink_metadata(socket_path) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            fs::remove_file(socket_path).map_err(|e| {
+                format!(
+                    "failed to remove stale socket {}: {e}",
+                    socket_path.display()
+                )
+            })?;
+        }
+        Ok(_) => {
+            return Err(format!(
+                "refusing to remove non-socket path at {}",
+                socket_path.display()
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to stat socket path {}: {e}",
+                socket_path.display()
+            ));
+        }
+    }
+
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create socket parent {}: {e}", parent.display()))?;
+    }
+    let listener = UnixListener::bind(socket_path)
+        .map_err(|e| format!("failed to bind Unix socket {}: {e}", socket_path.display()))?;
+    // Allow both rootless Podman UID-mapped and Docker clients to connect cleanly.
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o777)).map_err(|e| {
+        cleanup_socket(socket_path);
+        format!("chmod({}, 0777) failed: {e}", socket_path.display())
+    })?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking failed: {e}"))?;
+    Ok(listener)
+}
+
+fn err_resp(req: &MvhReq, msg: &str) -> (MvhResp, Vec<u8>) {
+    log_line(&format!(
+        "xsim-gpud err op={} process_ref={} msg=\"{msg}\"",
+        req.op, req.process_ref
+    ));
+    MvhResp::err(1, msg)
+}
+
+fn ok_or_err(req: &MvhReq, res: Result<(MvhResp, Vec<u8>), String>) -> (MvhResp, Vec<u8>) {
+    res.unwrap_or_else(|msg| err_resp(req, &msg))
+}
+
+fn dispatch_request(
+    host: &Arc<Mutex<VulkanHost>>,
+    req: &MvhReq,
+    fd: Option<std::os::fd::OwnedFd>,
+    payload: &[u8],
+) -> (MvhResp, Vec<u8>) {
+    let t_req = FRAME_TRACE.load(Ordering::Relaxed).then(Instant::now);
+    let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+    let lock_wait_us = t_req.map_or(0, elapsed_us);
+    match req.op {
+        OP_PING => {
+            log_op(&format!("xsim-gpud ping arg0={}", req.arg0));
+            (MvhResp::ok(req.arg0, 0), Vec::new())
+        }
+        OP_NEW_PROCESS => {
+            let pref = guard.new_process();
+            let reg_id = guard.registry_id();
+            log_op(&format!(
+                "xsim-gpud new_process process_ref={pref} registry_id=0x{reg_id:x}"
+            ));
+            (MvhResp::ok(pref, reg_id), Vec::new())
+        }
+        OP_RELEASE_PROCESS => {
+            let ok = guard.release_process(req.process_ref);
+            log_op(&format!(
+                "xsim-gpud release_process process_ref={} ok={ok}",
+                req.process_ref
+            ));
+            if ok {
+                (MvhResp::ok(1, 0), Vec::new())
+            } else {
+                MvhResp::err(1, &format!("unknown process_ref {}", req.process_ref))
+            }
+        }
+        OP_COMPUTE_INFO => {
+            let info = guard.compute_info();
+            ok_or_err(
+                req,
+                usize_to_u32(info.len(), "compute_info")
+                    .map(|len| (MvhResp::ok_payload(0, 0, len), info.to_vec())),
+            )
+        }
+        OP_NEW_BUFFER | OP_NEW_COMMAND_QUEUE | OP_DELETE_OBJECT | OP_NEW_TEXTURE
+        | OP_NEW_SAMPLER | OP_NEW_DEPTH_STENCIL | OP_NEW_FENCE => {
+            ok_or_err(req, dispatch_resource_op(&mut guard, req, fd, payload))
+        }
+        OP_NEW_FUNCTION
+        | OP_NEW_RENDER_PIPELINE
+        | OP_NEW_COMPUTE_PIPELINE
+        | OP_NEW_TEXTURE_VIEW
+        | OP_NEW_TEXTURE_VIEW_EX
+        | OP_TEXTURE_ALIGNMENT => {
+            ok_or_err(req, dispatch_pipeline_or_view_op(&mut guard, req, payload))
+        }
+        OP_REPLACE_REGION | OP_GET_BYTES | OP_SYNC_BUFFER | OP_SUBMIT_COMMAND_BUFFER => ok_or_err(
+            req,
+            dispatch_transfer_or_submit_op(&mut guard, req, payload, t_req, lock_wait_us),
+        ),
+        other => err_resp(req, &format!("unsupported op {other}")),
+    }
+}
+
+fn dispatch_resource_op(
+    guard: &mut VulkanHost,
+    req: &MvhReq,
+    fd: Option<std::os::fd::OwnedFd>,
+    payload: &[u8],
+) -> Result<(MvhResp, Vec<u8>), String> {
+    match req.op {
+        OP_NEW_BUFFER => {
+            if (req.flags & FLAG_HAS_SHMEM_FD) != 0 && (req.flags & FLAG_INLINE_BYTES) != 0 {
+                return Err(
+                    "cannot specify both FLAG_HAS_SHMEM_FD and FLAG_INLINE_BYTES".to_owned(),
+                );
+            }
+            if (req.flags & FLAG_INLINE_BYTES) == 0 && !payload.is_empty() {
+                return Err("inline payload sent without FLAG_INLINE_BYTES".to_owned());
+            }
+            if (req.flags & FLAG_INLINE_BYTES) != 0 && payload.is_empty() {
+                return Err("FLAG_INLINE_BYTES set with empty payload".to_owned());
+            }
+            let (ref_id, mode) =
+                guard.new_buffer(req.process_ref, req.arg0, req.arg1, req.arg2, fd, payload)?;
+            log_op(&format!(
+                "xsim-gpud new_buffer process_ref={} ref={ref_id} len={} mode={mode}",
+                req.process_ref, req.arg0
+            ));
+            Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()))
+        }
+        OP_NEW_COMMAND_QUEUE => {
+            let ref_id = guard.new_command_queue(req.process_ref, req.arg0)?;
+            Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()))
+        }
+        OP_DELETE_OBJECT => {
+            let removed = guard.delete_object(req.process_ref, req.arg0, req.arg1)?;
+            Ok((MvhResp::ok(u64::from(removed), 0), Vec::new()))
+        }
+        OP_NEW_TEXTURE => {
+            let (ref_id, desc, assigned_idx) =
+                guard.new_texture(req.process_ref, payload, req.arg1 != 0)?;
+            log_op(&format!(
+                "xsim-gpud new_texture process_ref={} ref={ref_id} idx={assigned_idx:?} pf={:?} {}x{}",
+                req.process_ref, desc.pixel_format, desc.width, desc.height
+            ));
+            Ok((
+                MvhResp::ok(u64::from(ref_id), u64::from(assigned_idx.unwrap_or(0))),
+                Vec::new(),
+            ))
+        }
+        OP_NEW_SAMPLER => {
+            let (ref_id, idx) = guard.new_sampler(req.process_ref, payload)?;
+            Ok((MvhResp::ok(u64::from(ref_id), u64::from(idx)), Vec::new()))
+        }
+        OP_NEW_DEPTH_STENCIL => {
+            let ref_id = guard.new_depth_stencil(req.process_ref, payload)?;
+            Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()))
+        }
+        OP_NEW_FENCE => {
+            let ref_id = guard.new_fence(req.process_ref)?;
+            Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()))
+        }
+        other => Err(format!("unexpected resource op {other}")),
+    }
+}
+
+fn dispatch_pipeline_or_view_op(
+    guard: &mut VulkanHost,
+    req: &MvhReq,
+    payload: &[u8],
+) -> Result<(MvhResp, Vec<u8>), String> {
+    match req.op {
+        OP_NEW_FUNCTION => {
+            let (ref_id, name, stage) = guard.new_function(req.process_ref, payload)?;
+            log_op(&format!(
+                "xsim-gpud new_function process_ref={} ref={ref_id} name=\"{name}\" stage={stage:?}",
+                req.process_ref
+            ));
+            Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()))
+        }
+        OP_NEW_RENDER_PIPELINE => {
+            let (ref_id, label) = guard.new_render_pipeline(req.process_ref, payload)?;
+            log_op(&format!(
+                "xsim-gpud new_render_pipeline process_ref={} ref={ref_id} label=\"{label}\"",
+                req.process_ref
+            ));
+            Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()))
+        }
+        OP_NEW_COMPUTE_PIPELINE => {
+            let (ref_id, label, reply24) = guard.new_compute_pipeline(req.process_ref, payload)?;
+            let max_threads = u16_le(&reply24, 8)?;
+            let exec_width = u32_le(&reply24, 10)?;
+            let static_tg_mem = u64_le(&reply24, 14)?;
+            log_op(&format!(
+                "xsim-gpud new_compute_pipeline process_ref={} ref={ref_id} label=\"{label}\" max_threads={max_threads} exec_width={exec_width} static_tg_mem={static_tg_mem}",
+                req.process_ref
+            ));
+            let rlen = usize_to_u32(reply24.len(), "reply24")?;
+            Ok((
+                MvhResp::ok_payload(u64::from(ref_id), 0, rlen),
+                reply24.to_vec(),
+            ))
+        }
+        OP_NEW_TEXTURE_VIEW => {
+            let base_ref = u64_to_u32(req.arg0, "base_tex_ref")?;
+            let raw_pf = u64_to_u32(req.arg1, "pixel_format")?;
+            let (new_ref, idx, _) = guard.new_texture_view(req.process_ref, base_ref, raw_pf)?;
+            Ok((
+                MvhResp::ok(u64::from(new_ref), idx.map_or(u64::MAX, u64::from)),
+                Vec::new(),
+            ))
+        }
+        OP_NEW_TEXTURE_VIEW_EX => {
+            let view_req = decode_texture_view_ex_req(payload)?;
+            let (new_ref, _, _) = guard.new_texture_view_ex(req.process_ref, &view_req)?;
+            Ok((MvhResp::ok(u64::from(new_ref), 0), Vec::new()))
+        }
+        OP_TEXTURE_ALIGNMENT => {
+            let align = guard.texture_alignment(
+                req.process_ref,
+                u64_to_u32(req.arg0, "alignment kind")?,
+                u64_to_u32(req.arg1, "pixel_format")?,
+            )?;
+            Ok((MvhResp::ok(align, 0), Vec::new()))
+        }
+        other => Err(format!("unexpected pipeline/view op {other}")),
+    }
+}
+
+fn dispatch_transfer_or_submit_op(
+    guard: &mut VulkanHost,
+    req: &MvhReq,
+    payload: &[u8],
+    t_req: Option<Instant>,
+    lock_wait_us: u64,
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let t_op = t_req.map(|_| Instant::now());
+    match req.op {
+        OP_REPLACE_REGION => {
+            let (tex_ref, written) = guard.replace_region(req.process_ref, payload)?;
+            if let (Some(t0), Some(t1)) = (t_req, t_op) {
+                log_line(&format!(
+                    "FRAME_TRACE vulkan_replace_region ts_wall_us={} process_ref={} tex_ref={tex_ref} lock_wait_us={lock_wait_us} replace_us={} total_us={} bytes={written}",
+                    now_wall_us(),
+                    req.process_ref,
+                    elapsed_us(t1),
+                    elapsed_us(t0),
+                ));
+            }
+            Ok((MvhResp::ok(u64::from(tex_ref), written as u64), Vec::new()))
+        }
+        OP_GET_BYTES => {
+            let (tex_ref, buf) = guard.get_bytes(req.process_ref, payload, req.arg0)?;
+            let buf_len = usize_to_u32(buf.len(), "get_bytes")?;
+            if let (Some(t0), Some(t1)) = (t_req, t_op) {
+                log_line(&format!(
+                    "FRAME_TRACE vulkan_get_bytes ts_wall_us={} process_ref={} tex_ref={tex_ref} lock_wait_us={lock_wait_us} get_bytes_us={} total_us={} bytes={buf_len}",
+                    now_wall_us(),
+                    req.process_ref,
+                    elapsed_us(t1),
+                    elapsed_us(t0),
+                ));
+            }
+            Ok((MvhResp::ok_payload(u64::from(tex_ref), 0, buf_len), buf))
+        }
+        OP_SYNC_BUFFER => dispatch_sync_buffer(guard, req, payload, t_req, t_op, lock_wait_us),
+        OP_SUBMIT_COMMAND_BUFFER => {
+            dispatch_submit_command_buffer(guard, req, payload, t_req, lock_wait_us)
+        }
+        other => Err(format!("unexpected transfer/submit op {other}")),
+    }
+}
+
+fn dispatch_sync_buffer(
+    guard: &mut VulkanHost,
+    req: &MvhReq,
+    payload: &[u8],
+    t_req: Option<Instant>,
+    t_op: Option<Instant>,
+    lock_wait_us: u64,
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let buf_ref = u64_to_u32(req.arg0, "buffer_ref")?;
+    match req.arg1 {
+        0 => {
+            let written = guard.sync_buffer_in(req.process_ref, buf_ref, req.arg2, payload)?;
+            if let (Some(t0), Some(t1)) = (t_req, t_op) {
+                log_line(&format!(
+                    "FRAME_TRACE vulkan_sync_buffer ts_wall_us={} process_ref={} buf_ref={buf_ref} dir=in lock_wait_us={lock_wait_us} sync_us={} total_us={} bytes={written}",
+                    now_wall_us(),
+                    req.process_ref,
+                    elapsed_us(t1),
+                    elapsed_us(t0),
+                ));
+            }
+            Ok((MvhResp::ok(written as u64, 0), Vec::new()))
+        }
+        1 => {
+            if !payload.is_empty() {
+                return Err("sync_buffer dir=out does not accept request payload".to_owned());
+            }
+            let bytes = guard.sync_buffer_out(req.process_ref, buf_ref, req.arg2)?;
+            let bytes_len = usize_to_u32(bytes.len(), "sync_buffer_out")?;
+            if let (Some(t0), Some(t1)) = (t_req, t_op) {
+                log_line(&format!(
+                    "FRAME_TRACE vulkan_sync_buffer ts_wall_us={} process_ref={} buf_ref={buf_ref} dir=out lock_wait_us={lock_wait_us} sync_us={} total_us={} bytes={bytes_len}",
+                    now_wall_us(),
+                    req.process_ref,
+                    elapsed_us(t1),
+                    elapsed_us(t0),
+                ));
+            }
+            Ok((
+                MvhResp::ok_payload(u64::from(bytes_len), 0, bytes_len),
+                bytes,
+            ))
+        }
+        other => Err(format!("invalid sync_buffer direction {other}")),
+    }
+}
+
+fn dispatch_submit_command_buffer(
+    guard: &mut VulkanHost,
+    req: &MvhReq,
+    payload: &[u8],
+    t_req: Option<Instant>,
+    lock_wait_us: u64,
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let queue_ref = u64_to_u32(req.arg0, "queue_ref")?;
+    let cb_ref = u64_to_u32(req.arg1, "cmd_buf_ref")?;
+    let seg_count = usize::try_from(req.arg2)
+        .map_err(|_| format!("segment_count {} exceeds usize", req.arg2))?;
+    let res =
+        guard.submit_command_buffer(req.process_ref, queue_ref, cb_ref, seg_count, payload)?;
+    let written_buf = res.gpu_written_buffers.len();
+    let written_tex = res.gpu_written_textures.len();
+    let mut out = Vec::with_capacity((written_buf + written_tex) * 4);
+    for buf_ref in &res.gpu_written_buffers {
+        out.extend_from_slice(&buf_ref.to_le_bytes());
+    }
+    for tex_ref in &res.gpu_written_textures {
+        out.extend_from_slice(&tex_ref.to_le_bytes());
+    }
+    if out.len() > MAX_RESP_PAYLOAD {
+        return Err(format!(
+            "submit_command_buffer written resource list ({} bytes) exceeds MAX_RESP_PAYLOAD",
+            out.len()
+        ));
+    }
+    let out_len = usize_to_u32(out.len(), "written_resources")?;
+    if let Some(t0) = t_req {
+        log_line(&format!(
+            "FRAME_TRACE vulkan_host ts_wall_us={} process_ref={} queue={queue_ref} cb_ref={cb_ref} segs={seg_count} passes={} draws={} blits={} dispatches={} written_tex={written_tex} written_buf={written_buf} lock_wait_us={lock_wait_us} sync_in_us={} encode_us={} wait_us={} sync_out_us={} total_us={} status={}",
+            now_wall_us(),
+            req.process_ref,
+            res.passes,
+            res.draws,
+            res.blits,
+            res.dispatches,
+            res.sync_in_us,
+            res.encode_us,
+            res.wait_us,
+            res.sync_out_us,
+            elapsed_us(t0),
+            res.status,
+        ));
+    }
+    Ok((
+        MvhResp::ok_payload(u64::from(res.status), u64::from(res.error), out_len),
+        out,
+    ))
+}
+
+fn handle_client(mut stream: UnixStream, host: &Arc<Mutex<VulkanHost>>, shutdown: &AtomicBool) {
+    if let Err(e) = stream.set_read_timeout(Some(Duration::from_millis(200))) {
+        log_line(&format!("xsim-gpud client set_read_timeout failed: {e}"));
+        return;
+    }
+    while !shutdown.load(Ordering::Acquire) {
+        match recv_req(&mut stream) {
+            Ok(Some((req, fd, payload))) => {
+                let (resp, resp_payload) = dispatch_request(host, &req, fd, &payload);
+                if let Err(e) = send_resp(&mut stream, &resp, &resp_payload) {
+                    log_line(&format!("xsim-gpud client send_resp failed: {e}"));
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) => {
+                if e.kind() == ErrorKind::InvalidData {
+                    let (resp, resp_payload) = MvhResp::err(1, &e.to_string());
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort error reply on malformed client frame"
+                    )]
+                    {
+                        let _ = send_resp(&mut stream, &resp, &resp_payload);
+                    }
+                }
+                log_line(&format!("xsim-gpud client recv_req failed: {e}"));
+                break;
+            }
+        }
+    }
+}
+
+fn reap_finished(workers: &mut Vec<JoinHandle<()>>) {
+    let mut active = Vec::with_capacity(workers.len());
+    for handle in workers.drain(..) {
+        if handle.is_finished() {
+            join_worker(handle);
+        } else {
+            active.push(handle);
+        }
+    }
+    *workers = active;
+}
+
+/// Run the host `xsim-gpud` Unix-domain daemon until `SIGINT` or `SIGTERM`.
+///
+/// # Errors
+/// Returns an error if Vulkan setup, socket binding, signal handler registration, or worker join fails.
+pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
+    QUIET_MODE.store(args.quiet, Ordering::Relaxed);
+    FRAME_TRACE.store(args.frame_trace, Ordering::Relaxed);
+    install_signal_handlers()?;
+
+    let host = VulkanHost::open(args.cache_dir.clone(), args.backend, args.max_in_flight)?;
+    let summary = host.device_summary().clone();
+    let max_tg_mem = host.max_threadgroup_memory_length();
+    let wg = host.max_compute_workgroup_size();
+    let listener = bind_socket(&args.socket_path)?;
+    let host = Arc::new(Mutex::new(host));
+
+    log_line(&format!(
+        "xsim-gpud ready socket={} device=\"{}\" type={} backend={} registry_id=0x{:x} max_in_flight={} max_tg_mem={max_tg_mem} workgroup=[{},{},{}]",
+        args.socket_path.display(),
+        summary.name,
+        summary.device_type,
+        summary.backend.as_str(),
+        summary.registry_id,
+        args.max_in_flight,
+        wg[0],
+        wg[1],
+        wg[2],
+    ));
+
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    while !SHUTDOWN.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                reap_finished(&mut workers);
+                let host_clone = Arc::clone(&host);
+                let handle = thread::Builder::new()
+                    .name("xsim-gpud-client".to_owned())
+                    .spawn(move || handle_client(stream, &host_clone, &SHUTDOWN))
+                    .map_err(|e| format!("failed to spawn client thread: {e}"))?;
+                workers.push(handle);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                reap_finished(&mut workers);
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => {
+                log_line(&format!("xsim-gpud accept error: {e}"));
+                break;
+            }
+        }
+    }
+
+    drop(listener);
+    for handle in workers {
+        join_worker(handle);
+    }
+    let host_mutex = Arc::try_unwrap(host)
+        .map_err(|_| "internal error: client threads still hold VulkanHost".to_owned())?;
+    let idle = host_mutex
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .shutdown();
+    cleanup_socket(&args.socket_path);
+    log_line(&format!("xsim-gpud shutdown idle={idle}"));
+
+    if !idle {
+        // SAFETY: `Device::quiesce` returned false; `_exit` avoids dropping an unquiesced Vulkan device.
+        unsafe { libc::_exit(0) }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::LIVE_VULKAN_LOCK;
+    use crate::backend::tests::{
+        build_test_blit_copy_tex_to_buf_cmd, build_test_render_pass_clear_cmd,
+        build_test_segment_block, pack_test_segments,
+    };
+    use crate::config::BackendPreference;
+    use crate::protocol::{MVH_MAGIC, RESP_SIZE, create_memfd_with_bytes, send_req_with_fds};
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    fn read_resp(stream: &mut UnixStream) -> (MvhResp, Vec<u8>) {
+        let mut hdr = [0u8; RESP_SIZE];
+        stream.read_exact(&mut hdr).expect("read resp header");
+        let resp = MvhResp::decode(&hdr);
+        assert_eq!(resp.magic, MVH_MAGIC);
+        let len = usize::try_from(resp.payload_len).expect("payload_len fits usize");
+        let mut payload = vec![0u8; len];
+        if !payload.is_empty() {
+            stream.read_exact(&mut payload).expect("read resp payload");
+        }
+        (resp, payload)
+    }
+
+    fn spawn_test_server() -> (Arc<Mutex<VulkanHost>>, UnixStream, JoinHandle<()>) {
+        let host = Arc::new(Mutex::new(
+            VulkanHost::open(None, BackendPreference::Lavapipe, 4).expect("VulkanHost::open"),
+        ));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (server_stream, client_stream) = UnixStream::pair().expect("pair");
+        let host_srv = Arc::clone(&host);
+        let worker = thread::spawn(move || handle_client(server_stream, &host_srv, &shutdown));
+        (host, client_stream, worker)
+    }
+
+    fn rpc_call(
+        stream: &mut UnixStream,
+        op: u32,
+        pref: u64,
+        args: [u64; 3],
+        flags: u32,
+        pay: &[u8],
+    ) -> (MvhResp, Vec<u8>) {
+        let r = MvhReq {
+            magic: MVH_MAGIC,
+            op,
+            process_ref: pref,
+            arg0: args[0],
+            arg1: args[1],
+            arg2: args[2],
+            flags,
+            payload_len: u32::try_from(pay.len()).expect("pay len fits u32"),
+        };
+        send_req_with_fds(stream, &r, &[], pay).expect("send");
+        read_resp(stream)
+    }
+
+    #[test]
+    fn ipc_client_dispatch_roundtrip_on_lavapipe() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (host, mut client_stream, worker) = spawn_test_server();
+
+        let (resp, pay) = rpc_call(&mut client_stream, OP_PING, 0, [123, 0, 0], 0, &[]);
+        assert_eq!((resp.status, resp.value0, pay.len()), (0, 123, 0));
+
+        let (resp, _) = rpc_call(&mut client_stream, OP_NEW_PROCESS, 0, [0; 3], 0, &[]);
+        assert_eq!(resp.status, 0);
+        let pref = resp.value0;
+
+        let memfd = create_memfd_with_bytes("ipc-buf", &[0x5au8; 512], 4096);
+        let fd_req = MvhReq {
+            magic: MVH_MAGIC,
+            op: OP_NEW_BUFFER,
+            process_ref: pref,
+            arg0: 512,
+            arg1: 0,
+            arg2: 4096,
+            flags: FLAG_HAS_SHMEM_FD,
+            payload_len: 0,
+        };
+        send_req_with_fds(&client_stream, &fd_req, &[memfd.as_raw_fd()], &[]).expect("buf");
+        drop(memfd);
+        assert_eq!(read_resp(&mut client_stream).0.status, 0);
+
+        let (resp, err_pay) = rpc_call(&mut client_stream, 999, pref, [0; 3], 0, &[]);
+        assert_ne!(resp.status, 0);
+        assert!(
+            std::str::from_utf8(&err_pay)
+                .unwrap()
+                .contains("unsupported op 999")
+        );
+
+        let (rel, _) = rpc_call(&mut client_stream, OP_RELEASE_PROCESS, pref, [0; 3], 0, &[]);
+        assert_eq!(rel.status, 0);
+        drop(client_stream);
+        worker.join().expect("join");
+        let Ok(host_mutex) = Arc::try_unwrap(host) else {
+            panic!("arc still referenced");
+        };
+        assert!(host_mutex.into_inner().unwrap().shutdown());
+    }
+
+    fn make_bgra_tex_desc() -> [u8; 32] {
+        let mut bgra = [0u8; 32];
+        bgra[0..4].copy_from_slice(&((80u32 << 16) | (0x7u32 << 8) | 2u32).to_le_bytes());
+        bgra[4..8].copy_from_slice(&4u32.to_le_bytes());
+        bgra[8..12].copy_from_slice(&4u32.to_le_bytes());
+        bgra[12..16].copy_from_slice(&1u32.to_le_bytes());
+        bgra[16..18].copy_from_slice(&1u16.to_le_bytes());
+        bgra[18..20].copy_from_slice(&1u16.to_le_bytes());
+        bgra[20..22].copy_from_slice(&1u16.to_le_bytes());
+        bgra
+    }
+
+    fn build_clear_and_blit_payload(tex_ref: u32, buf_ref: u32) -> Vec<u8> {
+        let seg0 = build_test_segment_block(
+            0,
+            0,
+            0,
+            &build_test_render_pass_clear_cmd(
+                tex_ref,
+                4,
+                4,
+                [
+                    f64::from(0x11) / 255.0,
+                    f64::from(0x22) / 255.0,
+                    f64::from(0x33) / 255.0,
+                    1.0,
+                ],
+            ),
+        );
+        let seg1 = build_test_segment_block(
+            2,
+            0,
+            0,
+            &build_test_blit_copy_tex_to_buf_cmd(tex_ref, buf_ref, [4, 4, 1], 0, 16, 64),
+        );
+        pack_test_segments(&[seg0, seg1])
+    }
+
+    #[test]
+    fn ipc_client_render_clear_blit_and_sync_roundtrip() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (host, mut client_stream, worker) = spawn_test_server();
+
+        let pref = rpc_call(&mut client_stream, OP_NEW_PROCESS, 0, [0; 3], 0, &[])
+            .0
+            .value0;
+        let q_ref = rpc_call(
+            &mut client_stream,
+            OP_NEW_COMMAND_QUEUE,
+            pref,
+            [64, 0, 0],
+            0,
+            &[],
+        )
+        .0
+        .value0;
+
+        let bgra = make_bgra_tex_desc();
+        let tex_resp = rpc_call(
+            &mut client_stream,
+            OP_NEW_TEXTURE,
+            pref,
+            [0; 3],
+            FLAG_INLINE_BYTES,
+            &bgra,
+        )
+        .0;
+        let tex_ref = u32::try_from(tex_resp.value0).expect("tex_ref fits u32");
+        let buf_resp = rpc_call(&mut client_stream, OP_NEW_BUFFER, pref, [64, 0, 0], 0, &[]).0;
+        let buf_ref = u32::try_from(buf_resp.value0).expect("buf_ref fits u32");
+
+        let submit_payload = build_clear_and_blit_payload(tex_ref, buf_ref);
+        let (sresp, _) = rpc_call(
+            &mut client_stream,
+            OP_SUBMIT_COMMAND_BUFFER,
+            pref,
+            [q_ref, 1, 2],
+            FLAG_INLINE_BYTES,
+            &submit_payload,
+        );
+        assert_eq!((sresp.status, sresp.value0, sresp.value1), (0, 4, 0));
+
+        let (bresp, cleared) = rpc_call(
+            &mut client_stream,
+            OP_SYNC_BUFFER,
+            pref,
+            [u64::from(buf_ref), 1, 64],
+            0,
+            &[],
+        );
+        assert_eq!(bresp.status, 0);
+        assert_eq!(&cleared[0..4], &[0x33, 0x22, 0x11, 0xff]);
+
+        let (rel, _) = rpc_call(&mut client_stream, OP_RELEASE_PROCESS, pref, [0; 3], 0, &[]);
+        assert_eq!(rel.status, 0);
+        drop(client_stream);
+        worker.join().expect("join");
+        let Ok(host_mutex) = Arc::try_unwrap(host) else {
+            panic!("arc still referenced");
+        };
+        assert!(host_mutex.into_inner().unwrap().shutdown());
+    }
+}

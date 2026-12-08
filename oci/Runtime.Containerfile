@@ -62,6 +62,8 @@ RUN chmod 0755 \
         /usr/local/libexec/xsim/display/*.dylib \
         /usr/local/libexec/xsim/sim-bridge/*.dylib \
         /usr/local/libexec/xsim/sim-system/*.dylib \
+        /usr/local/libexec/xsim/dyld-cache-tools/*.dylib \
+        /usr/local/libexec/xsim/dyld-cache-tools/stub-host-libs/*.dylib \
     && chown 0:0 /usr/bin/darling \
     && chmod 4755 /usr/bin/darling \
     && mkdir -p /usr/libexec/darling/private/var/tmp \

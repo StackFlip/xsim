@@ -60,6 +60,10 @@ impl XsimPaths {
     ///
     /// # Errors
     /// Returns [`PathError`] if an override is empty/relative or no XDG/HOME base exists.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "explicit process-env boundary seam for XsimPaths"
+    )]
     pub fn from_process_env() -> Result<Self, PathError> {
         let mut map = BTreeMap::new();
         for key in [

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import plistlib
+import stat
 import struct
 import sys
 import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 RUNTIME_DIR = Path(__file__).resolve().parent
 REPO_ROOT = RUNTIME_DIR.parent
@@ -334,6 +337,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 "dyld_cache": {"path": str(root / "dyld-cache")},
                 "catalog": {"catalog_sha256": "a" * 64, "entitlements_sha256": "b" * 64},
                 "overlay": {"overlay_dir": str(overlay)},
+                "ino_index": {"path": str(root / "prepared/ino-index.bin"), "entry_count": 1},
             }
             (root / "prepared/prepared-manifest.json").write_text(json.dumps(manifest))
 
@@ -355,11 +359,24 @@ class RuntimeUnitTests(unittest.TestCase):
             bp = plistlib.loads((sess_fast / "config/launchd_bootstrap.plist").read_bytes())
             self.assertEqual(bp["Bootstrap"]["Self"]["XSIM_RUNTIME_HOST_INIT"], "0")
             self.assertNotIn("XSIM_RUNTIME_HOST_INIT", bp["Bootstrap"]["Child"])
+            self.assertNotIn("DYLD_INSERT_LIBRARIES", bp["Bootstrap"]["Self"])
+            self.assertNotIn("XSIM_METAL_HOST_BRIDGE", bp["Bootstrap"]["Self"])
+            self.assertIn("DYLD_INSERT_LIBRARIES", bp["Bootstrap"]["Child"])
             self.assertEqual(
                 bp["Bootstrap"]["Child"]["DYLD_SHARED_CACHE_DIR"],
                 "/Volumes/SystemRoot/var/lib/xsim/dyld-cache",
             )
             self.assertEqual(bp["Bootstrap"]["Child"]["DYLD_SHARED_REGION"], "use")
+            expected_walk_roots = (
+                f"{in_container_boot.CONTAINER_SESSION_MOUNT}:"
+                f"{in_container_boot.CONTAINER_OVERLAY_MOUNT}:"
+                f"{in_container_boot.CONTAINER_CORESIM_MOUNT}"
+            )
+            expected_ino_index = f"{in_container_boot.CONTAINER_PREPARED_MOUNT}/ino-index.bin"
+            self.assertEqual(bp["Bootstrap"]["Self"]["XSIM_PATH_FROM_ID_WALK_ROOTS"], expected_walk_roots)
+            self.assertEqual(bp["Bootstrap"]["Child"]["XSIM_PATH_FROM_ID_WALK_ROOTS"], expected_walk_roots)
+            self.assertEqual(bp["Bootstrap"]["Self"]["XSIM_RUNTIME_INO_INDEX"], expected_ino_index)
+            self.assertEqual(bp["Bootstrap"]["Child"]["XSIM_RUNTIME_INO_INDEX"], expected_ino_index)
             sb = plistlib.loads((sess_fast / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
             self.assertEqual(sb["EnvironmentVariables"]["XSIM_RUNTIME_HOST_INIT"], "1")
             self.assertEqual(sb["EnvironmentVariables"]["OS_ACTIVITY_MODE"], "off")
@@ -381,6 +398,7 @@ class RuntimeUnitTests(unittest.TestCase):
             )
             bp_full = plistlib.loads((sess_full / "config/launchd_bootstrap.plist").read_bytes())
             self.assertNotIn("DYLD_SHARED_REGION", bp_full["Bootstrap"]["Child"])
+            self.assertIn("DYLD_INSERT_LIBRARIES", bp_full["Bootstrap"]["Self"])
             self.assertNotIn("OS_ACTIVITY_MODE", bp_full["Bootstrap"]["Child"])
             self.assertTrue((sess_full / "config/jobs/com.apple.chronod.plist").is_symlink())
 
@@ -400,6 +418,100 @@ class RuntimeUnitTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(parsed.standby_timeout_ms, 2500.0)
+            self.assertFalse(parsed.software_ca)
+            self.assertEqual(parsed.gpu_backend, "auto")
+            self.assertEqual(parsed.settle_seconds, 0.0)
+            self.assertEqual(parsed.boot_profile, "full")
+
+            parsed_sw = boot_session.parse_args(
+                [
+                    "--prepared-dir",
+                    str(root / "prepared"),
+                    "--session-dir",
+                    str(sess_fast),
+                    "--out-dir",
+                    str(root / "out"),
+                    "--software-ca",
+                    "--gpu-backend",
+                    "lavapipe",
+                    "--settle-seconds",
+                    "12",
+                ]
+            )
+            self.assertTrue(parsed_sw.software_ca)
+            self.assertEqual(parsed_sw.gpu_backend, "lavapipe")
+            self.assertEqual(parsed_sw.settle_seconds, 12.0)
+
+            # Stage Metal-enabled boot configuration and check per-job CA overrides
+            sess_metal = root / "sess-metal"
+            sess_metal.mkdir()
+            in_container_boot.stage_boot_configurations(
+                session_dir=sess_metal,
+                runtime_root=rr,
+                coresim_root=cs,
+                manifest=manifest,
+                udid="43b7326b-fa62-45de-8bdf-7836e1d245ca",
+                boot_profile="full",
+                dyld_cache_darwin=None,
+                debug_logs=False,
+                metal_enabled=True,
+                metal_target_prog="backboardd,SpringBoard",
+            )
+            bp_metal = plistlib.loads((sess_metal / "config/launchd_bootstrap.plist").read_bytes())
+            self.assertEqual(bp_metal["Bootstrap"]["Child"]["XSIM_METAL_HOST_BRIDGE"], "1")
+            self.assertEqual(
+                bp_metal["Bootstrap"]["Child"]["XSIM_METAL_HOST_TARGET_PROG"],
+                "backboardd,SpringBoard",
+            )
+            self.assertIn(
+                in_container_boot.METAL_SIM_BRIDGE_DYLIB,
+                bp_metal["Bootstrap"]["Child"]["DYLD_INSERT_LIBRARIES"],
+            )
+            self.assertNotIn("XSIM_CA_SOFTWARE_RENDERER", bp_metal["Bootstrap"]["Child"])
+            self.assertNotIn("XSIM_CA_SOFTWARE_RENDERER", bp_metal["Bootstrap"]["Self"])
+            bb_metal = plistlib.loads((sess_metal / "ui-config/jobs/com.apple.backboardd.plist").read_bytes())
+            self.assertEqual(bb_metal["EnvironmentVariables"]["XSIM_CA_SOFTWARE_RENDERER"], "0")
+            for sw_job in (
+                sess_metal / "ui-config/jobs/com.apple.SpringBoard.plist",
+                sess_metal / "ui-config/jobs/com.apple.runningboardd.plist",
+                sess_metal / "config/jobs/com.apple.notifyd.plist",
+            ):
+                job_plist = plistlib.loads(sw_job.read_bytes())
+                self.assertEqual(job_plist["EnvironmentVariables"]["XSIM_CA_SOFTWARE_RENDERER"], "1")
+
+            # Verify IconsCache ownership logic and gpud binary resolution
+            data_dir = root / "device-data"
+            data_dir.mkdir()
+            self.assertFalse(in_container_boot.ensure_icons_cache_ownership(data_dir))
+            cache_dir = data_dir / in_container_boot.ICONS_CACHE_REL
+            cache_dir.mkdir(parents=True)
+            nested_dir = cache_dir / "v1"
+            nested_dir.mkdir()
+            top_icon = cache_dir / "entry.isdata"
+            nested_icon = nested_dir / "entry.isdata"
+            top_icon.write_bytes(b"icon")
+            nested_icon.write_bytes(b"icon")
+            os.chmod(cache_dir, 0o700)
+            os.chmod(nested_dir, 0o700)
+            os.chmod(top_icon, 0o600)
+            os.chmod(nested_icon, 0o600)
+            with mock.patch("subprocess.run") as run_mock:
+                self.assertTrue(in_container_boot.ensure_icons_cache_ownership(data_dir))
+                run_mock.assert_called_once_with(["chown", "-Rh", "240:1000", str(cache_dir)], check=True)
+            self.assertEqual(stat.S_IMODE(cache_dir.stat().st_mode), 0o775)
+            self.assertEqual(stat.S_IMODE(nested_dir.stat().st_mode), 0o775)
+            self.assertEqual(stat.S_IMODE(top_icon.stat().st_mode), 0o664)
+            self.assertEqual(stat.S_IMODE(nested_icon.stat().st_mode), 0o664)
+
+            fake_gpud = root / "fake-gpud"
+            fake_gpud.write_text("#!/bin/sh\n")
+            os.chmod(fake_gpud, 0o755)
+            self.assertEqual(boot_session.resolve_gpud_binary(fake_gpud), fake_gpud.resolve())
+            env_gpud = root / "env-gpud"
+            env_gpud.write_text("#!/bin/sh\n")
+            os.chmod(env_gpud, 0o755)
+            with mock.patch.dict(os.environ, {"XSIM_GPUD_BIN": str(env_gpud)}):
+                self.assertEqual(boot_session.resolve_gpud_binary(None), env_gpud.resolve())
 
             # Test OCI command generation on both engines
             for engine in ("podman", "docker"):
@@ -416,8 +528,160 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertFalse(any("/dev/dri" in tok or "nvidia" in tok for tok in argv))
                 self.assertTrue(any("XSIM_CATALOG_PATH=" in tok for tok in argv))
                 self.assertIn(f"XSIM_IOKIT_POWER_BRIDGE={common.CONTAINER_SOCKET_MOUNT}/power.sock", argv)
+                self.assertIn("DSERVER_LOG_LEVEL=warning", argv)
+                self.assertIn("full", argv)
                 sock_suffix = ":rw,Z" if engine == "podman" else ":rw"
                 self.assertTrue(any(tok.endswith(f":{common.CONTAINER_SOCKET_MOUNT}{sock_suffix}") for tok in argv))
+
+                argv_metal = boot_session.build_session_container_argv(
+                    engine=engine,
+                    image=common.DEFAULT_IMAGE,
+                    session_id="test-metal",
+                    prepared_dir=root / "prepared",
+                    session_dir=sess_metal,
+                    socket_dir=root / "sock",
+                    metal_enabled=True,
+                    metal_target_prog="backboardd",
+                )
+                self.assertNotIn("--privileged", argv_metal)
+                self.assertFalse(any("/dev/dri" in tok or "nvidia" in tok for tok in argv_metal))
+                self.assertIn("--metal-socket", argv_metal)
+                self.assertIn(f"{common.CONTAINER_SOCKET_MOUNT}/gpud.sock", argv_metal)
+                self.assertIn("--metal-target-prog", argv_metal)
+                self.assertIn("backboardd", argv_metal)
+
+    def test_runtime_ino_index_build_and_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rr = root / "RuntimeRoot"
+            ext_dir = rr / "System/Library/ExtensionKit/Extensions"
+            ext_dir.mkdir(parents=True)
+            app_dir = rr / "Applications/MobileCal.app/PlugIns"
+            app_dir.mkdir(parents=True)
+            target_bin = ext_dir / "MercuryPosterExtension.appex"
+            target_bin.write_bytes(b"appex")
+            cal_widget = app_dir / "CalendarWidgetExtension.appex"
+            cal_widget.write_bytes(b"widget")
+            symlink_entry = rr / "LatestCal"
+            symlink_entry.symlink_to("Applications/MobileCal.app")
+
+            idx_path = root / "ino-index.bin"
+            info = prepare_runtime.build_runtime_ino_index(rr, idx_path)
+            self.assertEqual(info["root_ino"], rr.stat().st_ino)
+            raw = idx_path.read_bytes()
+            self.assertEqual(info["size_bytes"], len(raw))
+
+            magic, version, reserved, root_ino, count, strings_bytes = struct.unpack_from(
+                prepare_runtime.INO_INDEX_HEADER_FMT,
+                raw,
+                0,
+            )
+            self.assertEqual(magic, b"XSIMINO1")
+            self.assertEqual(version, 1)
+            self.assertEqual(reserved, 0)
+            self.assertEqual(root_ino, rr.stat().st_ino)
+            self.assertEqual(count, info["entry_count"])
+            self.assertEqual(40 + count * 16 + strings_bytes, len(raw))
+
+            recs_offset = 40
+            str_base = recs_offset + count * 16
+            parsed: list[tuple[int, str]] = []
+            for i in range(count):
+                ino, path_off, path_len = struct.unpack_from("<QII", raw, recs_offset + i * 16)
+                rel_bytes = raw[str_base + path_off : str_base + path_off + path_len]
+                self.assertEqual(raw[str_base + path_off + path_len], 0)
+                parsed.append((ino, rel_bytes.decode("utf-8")))
+
+            self.assertEqual(parsed, sorted(parsed, key=lambda item: (item[0], item[1].encode("utf-8"))))
+            rel_map = {rel: ino for ino, rel in parsed}
+            self.assertEqual(rel_map[""], rr.stat().st_ino)
+            self.assertEqual(
+                rel_map["System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex"],
+                target_bin.lstat().st_ino,
+            )
+            self.assertEqual(
+                rel_map["Applications/MobileCal.app/PlugIns/CalendarWidgetExtension.appex"],
+                cal_widget.lstat().st_ino,
+            )
+            self.assertEqual(rel_map["LatestCal"], symlink_entry.lstat().st_ino)
+
+            # Reuse skips rewrite when root_ino and file size match
+            os.chmod(idx_path, 0o600)
+            stale_marker = 1234567890
+            os.utime(idx_path, ns=(stale_marker, stale_marker))
+            info_reuse = prepare_runtime.build_runtime_ino_index(rr, idx_path)
+            self.assertEqual(info_reuse["entry_count"], count)
+            self.assertEqual(idx_path.stat().st_mtime_ns, stale_marker)
+
+            # Adding an entry with force=True rebuilds the index
+            extra = rr / "ExtraFile"
+            extra.write_bytes(b"extra")
+            info_rebuilt = prepare_runtime.build_runtime_ino_index(rr, idx_path, force=True)
+            self.assertEqual(info_rebuilt["entry_count"], count + 1)
+
+    def test_verify_dyld_cache_matches_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rr = root / "RuntimeRoot"
+            objc = rr / "usr/lib/libobjc.A.dylib"
+            dyld = rr / "usr/lib/system/libdyld.dylib"
+            objc.parent.mkdir(parents=True)
+            dyld.parent.mkdir(parents=True)
+            objc.write_bytes(b"objc")
+            dyld.write_bytes(b"dyld")
+            st_objc = objc.stat()
+            st_dyld = dyld.stat()
+
+            cache_dir = root / "dyld-cache"
+            cache_dir.mkdir()
+            str_base = 512 + 64
+            p1 = b"/usr/lib/libobjc.A.dylib\x00"
+            p2 = b"/usr/lib/system/libdyld.dylib\x00"
+            hdr = bytearray(512)
+            hdr[:15] = b"dyld_v1  x86_64"
+            struct.pack_into("<2I", hdr, 0x1C0, 512, 2)
+            rec1 = struct.pack("<QQQII", 0, int(st_objc.st_mtime), st_objc.st_ino, str_base, 0)
+            rec2 = struct.pack("<QQQII", 0, int(st_dyld.st_mtime), st_dyld.st_ino, str_base + len(p1), 0)
+            (cache_dir / "dyld_sim_shared_cache_x86_64").write_bytes(bytes(hdr) + rec1 + rec2 + p1 + p2)
+
+            verified = prepare_runtime.verify_dyld_cache_matches_runtime(cache_dir, rr)
+            self.assertEqual(verified["images_count"], 2)
+
+            # Replacing libobjc.A.dylib changes its inode, so verification must reject the stale cache.
+            objc2 = rr / "usr/lib/libobjc.A.dylib.new"
+            objc2.write_bytes(b"objc2")
+            objc2.replace(objc)
+            with self.assertRaises(ValueError):
+                prepare_runtime.verify_dyld_cache_matches_runtime(cache_dir, rr)
+
+    def test_prepare_runtime_cli_dyld_cache_flags(self) -> None:
+        args = prepare_runtime.parse_args(
+            [
+                "--runtime-root",
+                "/tmp/rr",
+                "--coresim-root",
+                "/tmp/cs",
+                "--catalog-dir",
+                "/tmp/cat",
+                "--out-dir",
+                "/tmp/out",
+                "--build-dyld-cache",
+                "--sim-resources-dir",
+                "/tmp/res",
+            ]
+        )
+        self.assertTrue(args.build_dyld_cache)
+        self.assertFalse(args.rebuild_dyld_cache)
+        self.assertEqual(args.sim_resources_dir, Path("/tmp/res"))
+        with self.assertRaises(ValueError):
+            prepare_runtime.prepare_runtime(
+                out_dir=Path("/tmp/out"),
+                coresim_root=Path("/tmp/cs"),
+                runtime_root=Path("/tmp/rr"),
+                catalog_dir=Path("/tmp/cat"),
+                dyld_cache_dir=Path("/tmp/dc"),
+                build_dyld_cache=True,
+            )
 
     def test_zero_lab_paths_across_repo_code(self) -> None:
         for rel_dir in ("oci", "runtime", "crates"):

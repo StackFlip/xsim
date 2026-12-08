@@ -390,6 +390,13 @@ class FrameReceiverServer:
         with self._lock:
             return len(self.frames)
 
+    def latest_frame(self) -> RecordedFrame | None:
+        with self._lock:
+            return self.frames[-1] if self.frames else None
+
+    def flush_pngs(self) -> None:
+        self._png_queue.join()
+
     def wait_for_new_frame(self, after_count: int, timeout: float = 10.0) -> RecordedFrame | None:
         deadline = time.monotonic() + timeout
         with self._cond:

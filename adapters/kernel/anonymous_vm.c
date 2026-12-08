@@ -122,13 +122,16 @@ static void xsim_maybe_register_shared_backing(uint32_t task,uint64_t allocated,
             atomic_store_explicit(&map_files_state,1,memory_order_release);
             return;
         }
-        if(probe!=-1&&probe!=-13)return;
-        atomic_store_explicit(&map_files_state,-1,memory_order_release);
+        if(probe==-1||probe==-13)atomic_store_explicit(&map_files_state,-1,memory_order_release);
     }
     if(!(current&1))__linux_syscall(SYS_MPROTECT,(long)allocated,PAGE,(long)(current|1),0,0,0);
+    uint32_t perm=(current&2)?0x400003U:0x400001U;
     uint64_t sz=PAGE;uint32_t tmp_port=0;
-    if(!xsim_original_mach_make_memory_entry_64(task,&sz,allocated,0x400001,&tmp_port,0)&&tmp_port)
-        mach_port_deallocate(task,tmp_port);
+    if(xsim_original_mach_make_memory_entry_64(task,&sz,allocated,(int)perm,&tmp_port,0)!=0&&perm==0x400003U){
+        sz=PAGE;tmp_port=0;
+        xsim_original_mach_make_memory_entry_64(task,&sz,allocated,0x400001,&tmp_port,0);
+    }
+    if(tmp_port)mach_port_deallocate(task,tmp_port);
     if(!(current&1))__linux_syscall(SYS_MPROTECT,(long)allocated,PAGE,(long)current,0,0,0);
 }
 int xsim_mach_vm_map(uint32_t task,uint64_t *address,uint64_t size,uint64_t mask,
@@ -504,11 +507,40 @@ long xsim_sys_mmap(void *address,size_t size,int protection,int flags,int fd,int
 {
     struct lock_token token=lock();
     if(flags&0x10)for(int i=0;i<COUNT;i++)if((objects[i].named||objects[i].converted)&&overlaps((uintptr_t)address,size,&objects[i])){unlock(token);return -45;}
+    /* XNU bsd/kern/kern_mman.c:485-531 & vm_statistics.h:278-295: MAP_ANON
+     * accepts VM_FLAGS_{ALIAS_MASK,SUPERPAGE_MASK,PURGABLE,4GB_CHUNK}
+     * (0xFF070006) in fd and ignores offset. Back every MAP_SHARED|MAP_ANON
+     * mapping with a memfd instead of Linux's fd-less /dev/zero (deleted). */
+    if((flags&0x1003)==0x1001&&(fd==-1||((uint32_t)fd&~0xFF070006U)==0)&&
+       size&&size<=(size_t)(INT64_MAX-PAGE)&&
+       (protection&~7)==0&&mach_task_self_&&(!(flags&0x10)||!((uintptr_t)address&(PAGE-1)))){
+        uint64_t rounded=((uint64_t)size+PAGE-1)&~(uint64_t)(PAGE-1);
+        long mfd=__linux_syscall(SYS_MEMFD_CREATE,(long)"xsim-anon-shared",MFD_CLOEXEC,0,0,0,0);
+        if(mfd>=0){
+            if(!__linux_syscall(SYS_FTRUNCATE,mfd,(long)rounded,0,0,0,0)){
+                int lflags=MAP_SHARED|((flags&0x10)?MAP_FIXED:0);
+                long mapped=__linux_syscall(SYS_MMAP,(long)(uintptr_t)address,(long)rounded,protection&7,lflags,mfd,0);
+                if(!(mapped<0&&mapped>=-4095)){
+                    xsim_maybe_register_shared_backing(mach_task_self_,(uint64_t)mapped,rounded,protection&7);
+                    __linux_syscall(SYS_CLOSE,mfd,0,0,0,0,0);
+                    forget((uintptr_t)mapped,rounded);
+                    unlock(token);return mapped;
+                }
+            }
+            __linux_syscall(SYS_CLOSE,mfd,0,0,0,0,0);
+        }
+    }
     long result=xsim_original_sys_mmap(address,size,protection,flags,fd,offset);
     /* In particular, a successful MAP_FIXED replacement is a new object.
      * Failed replacements retain the existing mapping and its state record.
      */
     if(result>=0&&size)forget((uintptr_t)result,size);
+    if(result>0&&!(result<0&&result>=-4095)&&
+       (flags&0x1003)==0x0001&&fd>=0&&size&&
+       size<=(size_t)(INT64_MAX-PAGE)&&(protection&1)&&mach_task_self_){
+        uint64_t rounded=((uint64_t)size+PAGE-1)&~(uint64_t)(PAGE-1);
+        xsim_maybe_register_shared_backing(mach_task_self_,(uint64_t)result,rounded,protection&7);
+    }
     unlock(token);return result;
 }
 long xsim_sys_fork(void)

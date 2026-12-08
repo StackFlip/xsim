@@ -29,6 +29,7 @@ rust-check:
     cargo fmt --check
     cargo check --workspace --all-targets --offline
     cargo clippy --workspace --all-targets --offline -- -D warnings
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --offline
     cargo test --workspace --offline
 
 # Run full offline verification suite

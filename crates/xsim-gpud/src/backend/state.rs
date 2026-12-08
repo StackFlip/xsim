@@ -1,0 +1,284 @@
+//! Per-process Vulkan/Metal resource ownership and async in-flight queue tracking.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use metal2vulkan::library::{Function, FunctionStage};
+use metal2vulkan_runtime::{
+    Block, Buffer, CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineState,
+    DepthStencilState, Fence, IndexGrant, NumberedSampler, RenderPipelineState, SamplerState,
+    Texture, TextureDescriptor,
+};
+
+use crate::protocol::MmapShared;
+
+#[cfg(test)]
+pub(crate) static LIVE_VULKAN_LOCK_IMPL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) struct IndexPool {
+    first: u32,
+    next: u32,
+    end: u32,
+    pub(crate) free: VecDeque<u32>,
+}
+
+impl IndexPool {
+    pub(crate) fn new(grant: IndexGrant) -> Self {
+        let end = grant.first.saturating_add(grant.count);
+        Self {
+            first: grant.first,
+            next: grant.first,
+            end,
+            free: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn alloc(&mut self) -> Result<u32, String> {
+        if let Some(idx) = self.free.pop_front() {
+            return Ok(idx);
+        }
+        if self.next < self.end {
+            let idx = self.next;
+            self.next += 1;
+            return Ok(idx);
+        }
+        Err(format!(
+            "exhausted granted indices in range {}..{}",
+            self.first, self.end
+        ))
+    }
+
+    pub(crate) fn release(&mut self, idx: u32) {
+        if (self.first..self.end).contains(&idx) {
+            self.free.push_back(idx);
+        }
+    }
+}
+
+/// Drop order is load-bearing: `buffer` drops before `_block` before `guest_shmem`.
+pub(crate) struct HostedBuffer {
+    pub(crate) buffer: Buffer,
+    pub(crate) _block: Block,
+    pub(crate) guest_shmem: Option<MmapShared>,
+    pub(crate) _options: u64,
+}
+
+impl HostedBuffer {
+    pub(crate) const fn has_guest_shmem(&self) -> bool {
+        self.guest_shmem.is_some()
+    }
+
+    fn shmem_copy_params(
+        &self,
+        shmem: &MmapShared,
+    ) -> Result<(usize, std::ptr::NonNull<u8>), String> {
+        let len = usize::try_from(self.buffer.length())
+            .map_err(|_| format!("buffer length {} overflows usize", self.buffer.length()))?;
+        if shmem.len() < len {
+            return Err(format!(
+                "shmem len {} is smaller than buffer length {len}",
+                shmem.len()
+            ));
+        }
+        let contents = self
+            .buffer
+            .contents()
+            .ok_or_else(|| "Shared buffer unexpectedly has no host mapping".to_owned())?;
+        Ok((len, contents))
+    }
+
+    pub(crate) fn sync_from_guest_shmem(&self) -> Result<usize, String> {
+        let Some(shmem) = &self.guest_shmem else {
+            return Ok(0);
+        };
+        let (len, contents) = self.shmem_copy_params(shmem)?;
+        // SAFETY: `contents` points to `len` bytes of the Shared Vulkan buffer,
+        // disjoint from `shmem`'s guest mmap range.
+        unsafe {
+            std::ptr::copy_nonoverlapping(shmem.as_slice().as_ptr(), contents.as_ptr(), len);
+        }
+        Ok(len)
+    }
+
+    pub(crate) fn sync_to_guest_shmem(&mut self) -> Result<usize, String> {
+        let len = usize::try_from(self.buffer.length())
+            .map_err(|_| format!("buffer length {} overflows usize", self.buffer.length()))?;
+        let Some(shmem) = self.guest_shmem.as_mut() else {
+            return Ok(0);
+        };
+        if shmem.len() < len {
+            return Err(format!(
+                "shmem len {} is smaller than buffer length {len}",
+                shmem.len()
+            ));
+        }
+        let contents = self
+            .buffer
+            .contents()
+            .ok_or_else(|| "Shared buffer unexpectedly has no host mapping".to_owned())?;
+        // SAFETY: `contents` points to `len` bytes of the Shared Vulkan buffer,
+        // disjoint from `shmem`'s guest mmap range.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                contents.as_ptr(),
+                shmem.as_mut_slice().as_mut_ptr(),
+                len,
+            );
+        }
+        Ok(len)
+    }
+}
+
+pub(crate) struct HostedTexture {
+    pub(crate) texture: Texture,
+    pub(crate) index: Option<u32>,
+    pub(crate) descriptor: TextureDescriptor,
+    pub(crate) parent_ref: Option<u32>,
+}
+
+pub(crate) struct HostedSampler {
+    pub(crate) sampler: SamplerState,
+    pub(crate) index: u32,
+}
+
+pub(crate) struct HostedFunction {
+    pub(crate) function: Function,
+    pub(crate) name: String,
+    pub(crate) stage: FunctionStage,
+}
+
+pub(crate) struct HostedRenderPipeline {
+    pub(crate) state: RenderPipelineState,
+    pub(crate) constexpr_sampler_indices: Vec<u32>,
+    pub(crate) _label: String,
+}
+
+pub(crate) struct HostedComputePipeline {
+    pub(crate) state: ComputePipelineState,
+    pub(crate) constexpr_sampler_indices: Vec<u32>,
+    pub(crate) _label: String,
+}
+
+pub(crate) struct ProcessState {
+    next_ref: u32,
+    pub(crate) buffers: BTreeMap<u32, HostedBuffer>,
+    pub(crate) textures: BTreeMap<u32, HostedTexture>,
+    pub(crate) samplers: BTreeMap<u32, HostedSampler>,
+    pub(crate) depth_stencils: BTreeMap<u32, DepthStencilState>,
+    pub(crate) fences: BTreeMap<u32, Fence>,
+    pub(crate) functions: BTreeMap<u32, HostedFunction>,
+    pub(crate) render_pipelines: BTreeMap<u32, HostedRenderPipeline>,
+    pub(crate) compute_pipelines: BTreeMap<u32, HostedComputePipeline>,
+    pub(crate) queues: BTreeMap<u32, CommandQueue>,
+    pub(crate) in_flight: VecDeque<CommandBuffer>,
+}
+
+impl ProcessState {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_ref: 1,
+            buffers: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            depth_stencils: BTreeMap::new(),
+            fences: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            render_pipelines: BTreeMap::new(),
+            compute_pipelines: BTreeMap::new(),
+            queues: BTreeMap::new(),
+            in_flight: VecDeque::new(),
+        }
+    }
+
+    fn contains_ref(&self, id: u32) -> bool {
+        self.buffers.contains_key(&id)
+            || self.textures.contains_key(&id)
+            || self.samplers.contains_key(&id)
+            || self.depth_stencils.contains_key(&id)
+            || self.fences.contains_key(&id)
+            || self.functions.contains_key(&id)
+            || self.render_pipelines.contains_key(&id)
+            || self.compute_pipelines.contains_key(&id)
+            || self.queues.contains_key(&id)
+    }
+
+    pub(crate) fn alloc_ref(&mut self) -> Result<u32, String> {
+        for _ in 0..u32::MAX {
+            let candidate = self.next_ref;
+            self.next_ref = self.next_ref.wrapping_add(1);
+            if self.next_ref == 0 {
+                self.next_ref = 1;
+            }
+            if candidate != 0 && !self.contains_ref(candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err("exhausted per-process object references".to_owned())
+    }
+
+    /// Reap already-finished front command buffers without blocking.
+    pub(crate) fn reap_completed(&mut self) -> Result<(), String> {
+        while let Some(front) = self.in_flight.front() {
+            match front.status() {
+                CommandBufferStatus::Completed => {
+                    let _ = self.in_flight.pop_front();
+                }
+                CommandBufferStatus::Error => {
+                    let err = front.error();
+                    let _ = self.in_flight.pop_front();
+                    return Err(format!("async command buffer failed: {err:?}"));
+                }
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for every pending in-flight command buffer on this process before CPU read/mutation.
+    pub(crate) fn drain_in_flight(&mut self) -> Result<(), String> {
+        while let Some(cb) = self.in_flight.pop_front() {
+            wait_verify_cb(&cb)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn wait_verify_cb(cb: &CommandBuffer) -> Result<(), String> {
+    cb.wait_until_completed()
+        .map_err(|e| format!("wait_until_completed failed: {e}"))?;
+    match cb.status() {
+        CommandBufferStatus::Completed => Ok(()),
+        other => Err(format!(
+            "command buffer finished with status {other:?}: {:?}",
+            cb.error()
+        )),
+    }
+}
+
+pub(crate) fn alloc_constexpr_samplers(
+    sampler_pool: &mut IndexPool,
+    allocated: &mut Vec<u32>,
+    samplers: &[NumberedSampler],
+) -> Result<Vec<u32>, metal2vulkan_runtime::Error> {
+    let max_samplers = sampler_pool.end.saturating_sub(sampler_pool.first);
+    let mut ids = Vec::with_capacity(samplers.len());
+    for _ in samplers {
+        if let Ok(id) = sampler_pool.alloc() {
+            allocated.push(id);
+            ids.push(id);
+        } else {
+            for id in allocated.drain(..) {
+                sampler_pool.release(id);
+            }
+            return Err(metal2vulkan_runtime::Error::Limit(
+                metal2vulkan_runtime::Limit::DeviceSamplers { max: max_samplers },
+            ));
+        }
+    }
+    Ok(ids)
+}
+
+pub(crate) fn release_sampler_indices(pool: &mut IndexPool, indices: Vec<u32>) {
+    for idx in indices {
+        pool.release(idx);
+    }
+}

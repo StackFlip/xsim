@@ -236,6 +236,58 @@ def defined_globals(dylib: Path) -> set[str]:
     return {line.strip() for line in out.splitlines() if line.strip()}
 
 
+def reexported_dylib_paths(dylib: Path) -> list[str]:
+    """Return all `LC_REEXPORT_DYLIB` install paths referenced by an x86_64 Mach-O."""
+    data = dylib.read_bytes()
+    if len(data) < 32:
+        raise ValueError(f"{dylib} truncated before Mach-O header")
+    magic, cpu, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", data, 0)
+    if magic != 0xFEEDFACF or cpu != 0x01000007:
+        raise ValueError(f"{dylib} is not an x86_64 Mach-O (magic={magic:#x}, cpu={cpu:#x})")
+    end = 32 + sizeofcmds
+    if end > len(data):
+        raise ValueError(f"{dylib} load commands extend past EOF")
+
+    paths: list[str] = []
+    cursor = 32
+    for _ in range(ncmds):
+        if cursor + 8 > end:
+            raise ValueError(f"{dylib} truncated load command at {cursor}")
+        cmd, cmdsize = struct.unpack_from("<2I", data, cursor)
+        if cmdsize < 8 or cursor + cmdsize > end:
+            raise ValueError(f"{dylib} invalid load command at {cursor}")
+        if cmd == 0x8000001F and cmdsize >= 24:
+            name_off = struct.unpack_from("<I", data, cursor + 8)[0]
+            if name_off < 24 or name_off >= cmdsize:
+                raise ValueError(f"{dylib} invalid LC_REEXPORT_DYLIB name offset {name_off}")
+            raw_path = data[cursor + name_off : cursor + cmdsize].split(b"\x00", 1)[0]
+            paths.append(raw_path.decode("utf-8"))
+        cursor += cmdsize
+    return paths
+
+
+def collect_reexported_globals(dylib: Path, sysroot: Path) -> set[str]:
+    """Collect global symbols defined by `dylib` and any transitive `LC_REEXPORT_DYLIB` under `sysroot`."""
+    resolved_root = sysroot.resolve()
+    symbols: set[str] = set()
+    visited: set[Path] = set()
+    stack: list[Path] = [dylib.resolve()]
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        if not cur.is_file():
+            continue
+        symbols.update(defined_globals(cur))
+        for raw_path in reexported_dylib_paths(cur):
+            if raw_path.startswith("/"):
+                target = (resolved_root / raw_path.lstrip("/")).resolve()
+                if target not in visited and target.is_file():
+                    stack.append(target)
+    return symbols
+
+
 def write_tapi_v4_tbd(
     path: Path,
     install_name: str,
@@ -1568,6 +1620,278 @@ def build_section_c_display_and_metal(
     return built
 
 
+def append_empty_segment_split_info(path: Path) -> None:
+    """Append an empty 8-byte `LC_SEGMENT_SPLIT_INFO` load command to an x86_64 thin Mach-O."""
+    data = bytearray(path.read_bytes())
+    magic, cpu, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", data, 0)
+    if magic != 0xFEEDFACF or cpu != 0x01000007:
+        raise ValueError(f"{path} is not x86_64 thin Mach-O (magic={magic:#x}, cpu={cpu:#x})")
+
+    cursor = 32
+    end = 32 + sizeofcmds
+    if end > len(data):
+        raise ValueError(f"{path} load commands extend past EOF")
+
+    linkedit_off: int | None = None
+    linkedit_vmsize = 0
+    linkedit_fileoff = 0
+    for _ in range(ncmds):
+        if cursor + 8 > end:
+            raise ValueError(f"{path} truncated load command at {cursor}")
+        cmd, cmdsize = struct.unpack_from("<2I", data, cursor)
+        if cmdsize < 8 or cursor + cmdsize > end:
+            raise ValueError(f"{path} invalid load command at {cursor}")
+        if cmd == 0x1E:
+            raise ValueError(f"{path} already contains LC_SEGMENT_SPLIT_INFO")
+        if cmd == 0x19 and cmdsize >= 72:
+            segname = data[cursor + 8 : cursor + 24].split(b"\x00", 1)[0]
+            if segname == b"__LINKEDIT":
+                linkedit_off = cursor
+                _, linkedit_vmsize, linkedit_fileoff, _ = struct.unpack_from("<4Q", data, cursor + 24)
+        cursor += cmdsize
+
+    if linkedit_off is None:
+        raise ValueError(f"{path} lacks __LINKEDIT LC_SEGMENT_64")
+
+    new_cmds_end = 32 + sizeofcmds + 16
+    if new_cmds_end > len(data) or any(data[32 + sizeofcmds : new_cmds_end]):
+        raise ValueError(f"{path} lacks 16 bytes of zero header padding for LC_SEGMENT_SPLIT_INFO")
+
+    split_off = (len(data) + 7) & ~7
+    data.extend(b"\x00" * (split_off - len(data) + 8))
+
+    new_filesize = (split_off + 8) - linkedit_fileoff
+    aligned_vmsize = ((new_filesize + 4095) // 4096) * 4096
+    new_vmsize = max(linkedit_vmsize, aligned_vmsize)
+    struct.pack_into("<Q", data, linkedit_off + 32, new_vmsize)
+    struct.pack_into("<Q", data, linkedit_off + 48, new_filesize)
+    struct.pack_into("<4I", data, 32 + sizeofcmds, 0x1E, 16, split_off, 8)
+    struct.pack_into("<2I", data, 16, ncmds + 1, sizeofcmds + 16)
+    path.write_bytes(data)
+
+
+def build_section_d_dyld_cache_tools(
+    *,
+    darling_src: Path,
+    darling_rootfs: Path,
+    adapters_kernel: Path,
+    out_dir: Path,
+    work_dir: Path,
+    clang_res_inc: str,
+) -> dict[str, Path]:
+    """Build self-contained `dyld-cache-tools` (redirector, sqlite3 with serialize, stub libs)."""
+    sysroot = darling_rootfs / "usr/libexec/darling"
+    sdk_inc = darling_src / "Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include"
+    sys_lib_dir = sysroot / "usr/lib/system"
+
+    tools_out = out_dir / "dyld-cache-tools"
+    stubs_out = tools_out / "stub-host-libs"
+    sec_work = work_dir / "section-d"
+    tools_out.mkdir(parents=True, exist_ok=True)
+    stubs_out.mkdir(parents=True, exist_ok=True)
+    sec_work.mkdir(parents=True, exist_ok=True)
+
+    built: dict[str, Path] = {}
+
+    # 1. redirect_host_libs.dylib
+    redir_obj = sec_work / "redirect_host_libs.o"
+    run_checked(
+        [
+            "clang-19",
+            "--target=x86_64-apple-macos11.0",
+            "-std=c11",
+            "-O2",
+            "-fPIC",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fno-stack-protector",
+            "-nostdinc",
+            "-isystem",
+            str(sdk_inc),
+            "-isystem",
+            f"{clang_res_inc}/include",
+            "-c",
+            str(adapters_kernel / "dyld_cache_redirect.c"),
+            "-o",
+            str(redir_obj),
+        ]
+    )
+    redir_dylib = tools_out / "redirect_host_libs.dylib"
+    run_checked(
+        [
+            LD64_LLD,
+            "-arch",
+            "x86_64",
+            "-platform_version",
+            "macos",
+            "11.0",
+            "11.0",
+            "-dylib",
+            "-install_name",
+            "@rpath/redirect_host_libs.dylib",
+            "-syslibroot",
+            str(sysroot),
+            f"-L{sysroot / 'usr/lib'}",
+            "-lSystem",
+            str(redir_obj),
+            "-o",
+            str(redir_dylib),
+        ]
+    )
+    redir_dylib.chmod(0o555)
+    built["dyld-cache-tools/redirect_host_libs.dylib"] = redir_dylib
+
+    # 2. libsqlite3.0.dylib with SQLITE_ENABLE_DESERIALIZE (needed for sqlite3_serialize)
+    sqlite_src_dir = darling_src / "src/external/sqlite"
+    sqlite_obj = sec_work / "sqlite3.o"
+    run_checked(
+        [
+            "clang-19",
+            "--target=x86_64-apple-macos11.0",
+            "-O2",
+            "-fPIC",
+            "-w",
+            "-nostdinc",
+            "-DDARLING",
+            "-DDARWIN",
+            "-DHAVE_CONFIG_H",
+            "-DPLATFORM_MacOSX",
+            "-DTARGET_OS_MAC=1",
+            "-D_DARWIN_C_SOURCE",
+            "-D_LIBC_NO_FEATURE_VERIFICATION",
+            "-D_POSIX_C_SOURCE",
+            "-D__APPLE__",
+            "-D__DYNAMIC__",
+            "-D__MACH__",
+            "-D__DARWIN_UNIX03",
+            "-DSQLITE_ENABLE_FTS5",
+            "-DSQLITE_ENABLE_DESERIALIZE",
+            "-Dsqlite3_EXPORTS",
+            "-I",
+            str(sqlite_src_dir),
+            "-I",
+            str(sdk_inc),
+            "-isystem",
+            f"{clang_res_inc}/include",
+            "-c",
+            str(sqlite_src_dir / "sqlite3.c"),
+            "-o",
+            str(sqlite_obj),
+        ]
+    )
+    sqlite_dylib = tools_out / "libsqlite3.0.dylib"
+    run_checked(
+        [
+            LD64_LLD,
+            "-arch",
+            "x86_64",
+            "-platform_version",
+            "macos",
+            "11.0",
+            "11.0",
+            "-dylib",
+            "-compatibility_version",
+            "9.0.0",
+            "-current_version",
+            "252.0.0",
+            "-install_name",
+            "/usr/lib/libsqlite3.0.dylib",
+            "-syslibroot",
+            str(sysroot),
+            f"-L{sysroot / 'usr/lib'}",
+            "-lSystem",
+            str(sqlite_obj),
+            "-o",
+            str(sqlite_dylib),
+        ]
+    )
+    if "_sqlite3_serialize" not in defined_globals(sqlite_dylib):
+        raise RuntimeError(f"{sqlite_dylib} missing required _sqlite3_serialize export")
+    sqlite_dylib.chmod(0o555)
+    sqlite_link = tools_out / "libsqlite3.dylib"
+    sqlite_link.unlink(missing_ok=True)
+    sqlite_link.symlink_to("libsqlite3.0.dylib")
+    built["dyld-cache-tools/libsqlite3.0.dylib"] = sqlite_dylib
+
+    # 3. Split-segment stub host libsystem_{kernel,platform,pthread}.dylib
+    required_stub_exports: dict[str, tuple[str, ...]] = {
+        "libsystem_kernel.dylib": (
+            "_mach_msg2_internal",
+            "_openat_authenticated_np",
+            "_voucher_mach_msg_clear",
+            "_os_channel_create_extended",
+            "_mkfifoat",
+            "_mknodat",
+        ),
+        "libsystem_platform.dylib": ("__platform_memcmp_zero_aligned8",),
+        "libsystem_pthread.dylib": (
+            "__pthread_workqueue_add_cooperativethreads",
+            "_pthread_install_workgroup_functions_np",
+        ),
+    }
+    for lib_name, cur_ver in (
+        ("libsystem_kernel.dylib", "10002.1.13"),
+        ("libsystem_platform.dylib", "306.0.1"),
+        ("libsystem_pthread.dylib", "519.0.0"),
+    ):
+        export_set = collect_reexported_globals(sys_lib_dir / lib_name, sysroot)
+        missing_req = [sym for sym in required_stub_exports[lib_name] if sym not in export_set]
+        if missing_req:
+            raise RuntimeError(f"Stub exports for {lib_name} missing required symbols: {missing_req}")
+        exports = sorted(export_set)
+        if not exports:
+            raise RuntimeError(f"No global exports found in {sys_lib_dir / lib_name}")
+        asm_lines = [".text", ".p2align 12"]
+        for sym in exports:
+            escaped = sym.replace("\\", "\\\\").replace('"', '\\"')
+            asm_lines.append(f'.globl "{escaped}"')
+            asm_lines.append(f'"{escaped}":')
+            asm_lines.append("    ret")
+        asm_path = sec_work / f"{lib_name}.S"
+        asm_path.write_text("\n".join(asm_lines) + "\n", encoding="utf-8")
+        obj_path = sec_work / f"{lib_name}.o"
+        run_checked(
+            [
+                "clang-19",
+                "--target=x86_64-apple-macos11.0",
+                "-c",
+                str(asm_path),
+                "-o",
+                str(obj_path),
+            ]
+        )
+        stub_dylib = stubs_out / lib_name
+        run_checked(
+            [
+                LD64_LLD,
+                "-arch",
+                "x86_64",
+                "-platform_version",
+                "macos",
+                "11.0",
+                "11.0",
+                "-dylib",
+                "-no_fixup_chains",
+                "-compatibility_version",
+                "1.0.0",
+                "-current_version",
+                cur_ver,
+                "-install_name",
+                f"/usr/lib/system/{lib_name}",
+                "-headerpad_max_install_names",
+                str(obj_path),
+                "-o",
+                str(stub_dylib),
+            ]
+        )
+        append_empty_segment_split_info(stub_dylib)
+        stub_dylib.chmod(0o555)
+        built[f"dyld-cache-tools/stub-host-libs/{lib_name}"] = stub_dylib
+
+    return built
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for build_adapters.py."""
     parser = argparse.ArgumentParser(
@@ -1627,6 +1951,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             adapters_dir=adapters_dir,
             out_dir=out_dir,
             work_dir=work_dir,
+        )
+    )
+    built.update(
+        build_section_d_dyld_cache_tools(
+            darling_src=darling_src,
+            darling_rootfs=darling_rootfs,
+            adapters_kernel=adapters_dir / "kernel",
+            out_dir=out_dir,
+            work_dir=work_dir,
+            clang_res_inc=clang_res_inc,
         )
     )
 

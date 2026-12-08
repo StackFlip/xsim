@@ -164,6 +164,9 @@ static void attr_fdpath(int fd,char path[48])
     while(count)path[n++]=digits[--count];
     path[n]=0;
 }
+#ifdef XSIM_FILESYSTEM_IDENTITY
+extern int xsim_path_from_id_fd_supported(int held_fd);
+#endif
 static void attr_volume_capabilities(int fd,uint32_t out[8])
 {
     for(size_t i=0;i<8;i++)out[i]=0;
@@ -196,6 +199,13 @@ static void attr_volume_capabilities(int fd,uint32_t out[8])
             out[0]=fmt;out[4]=fmt;
         }
     }
+#ifdef XSIM_FILESYSTEM_IDENTITY
+    if(out[0]==0 && xsim_path_from_id_fd_supported(held)) {
+        uint32_t fmt=0x00000001U|0x00000002U|0x00000004U|0x00000100U|
+                     0x00000200U|0x00004000U|0x00020000U;
+        out[0]=fmt;out[4]=fmt;
+    }
+#endif
     __linux_syscall(3,held,0,0,0,0,0);
 }
 /* Volume records follow XNU bsd/vfs/vfs_attrlist.c:370-432,1157-1178,

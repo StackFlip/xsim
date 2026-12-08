@@ -224,7 +224,7 @@ fn sha256_streaming(path: &Path) -> Result<String, AdapterManifestError> {
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for byte in digest {
-        let _ = write!(hex, "{byte:02x}");
+        write!(hex, "{byte:02x}").map_err(|err| AdapterManifestError::Io(err.to_string()))?;
     }
     Ok(hex)
 }
@@ -273,7 +273,7 @@ mod tests {
         let manifest = AdapterManifest::parse_toml(CHECKED_IN_MANIFEST).unwrap();
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(manifest.milestone, "xsim-wave6.27e");
-        assert_eq!(manifest.files.len(), 116);
+        assert_eq!(manifest.files.len(), 117);
 
         let adapters_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters");
         assert_eq!(manifest.verify_directory(&adapters_root), Ok(()));
@@ -296,18 +296,11 @@ mod tests {
             Err(AdapterManifestError::UnsafeRelativePath { .. })
         ));
 
-        let bad_sha = CHECKED_IN_MANIFEST
-            .lines()
-            .next_back()
-            .map(|last| CHECKED_IN_MANIFEST.replace(last, "sha256 = \"deadbeef\""))
-            .unwrap();
-        // Replace first sha256 line reliably instead of blank last line.
         let line = CHECKED_IN_MANIFEST
             .lines()
             .find(|l| l.starts_with("sha256 = "))
             .unwrap();
         let mutated = CHECKED_IN_MANIFEST.replacen(line, "sha256 = \"bad\"", 1);
-        let _ = bad_sha;
         assert!(matches!(
             AdapterManifest::parse_toml(&mutated),
             Err(AdapterManifestError::InvalidSha256 { .. })

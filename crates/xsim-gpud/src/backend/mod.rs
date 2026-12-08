@@ -1,0 +1,1534 @@
+//! Host Vulkan device ownership, physical device scoring, and async queue execution.
+
+mod decode;
+mod state;
+#[cfg(test)]
+pub(crate) mod tests;
+
+use std::collections::BTreeMap;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use ash::vk;
+use metal2vulkan::library::{FunctionStage, Library};
+use metal2vulkan_runtime::{
+    CommandBuffer, CommandBufferStatus, Device, DeviceOptions, HostBytes, IndexClass, Instance,
+    MAX_BUFFER_LENGTH, MemoryClass, PhysicalDevice, PixelFormat, StorageMode, TextureDescriptor,
+    TextureLevelQuery, TextureType, TextureUsage,
+};
+
+pub(crate) use state::ProcessState;
+use state::{
+    HostedBuffer, HostedComputePipeline, HostedFunction, HostedRenderPipeline, HostedSampler,
+    HostedTexture, IndexPool, alloc_constexpr_samplers, release_sampler_indices, wait_verify_cb,
+};
+
+pub use decode::{
+    TextureViewExReq, decode_depth_stencil_descriptor, decode_sampler_descriptor,
+    decode_texture_descriptor, decode_texture_view_ex_req,
+};
+
+use crate::config::{BackendPreference, DeviceSummary, MAX_IN_FLIGHT_SUBMITS, VulkanBackend};
+use crate::protocol::{MAX_RESP_PAYLOAD, MmapShared};
+use crate::wire::slice_checked;
+
+#[cfg(test)]
+pub(crate) use state::LIVE_VULKAN_LOCK_IMPL as LIVE_VULKAN_LOCK;
+
+/// Result summary for one submitted command buffer (`OP_SUBMIT_COMMAND_BUFFER`).
+#[derive(Debug)]
+pub struct SubmitResult {
+    pub status: u32,
+    pub error: u32,
+    pub passes: usize,
+    pub draws: usize,
+    pub blits: usize,
+    pub dispatches: usize,
+    pub gpu_written_buffers: Vec<u32>,
+    pub gpu_written_textures: Vec<u32>,
+    pub sync_in_us: u64,
+    pub encode_us: u64,
+    pub wait_us: u64,
+    pub sync_out_us: u64,
+}
+
+/// Score candidate Vulkan physical device against caller's `BackendPreference`.
+#[must_use]
+pub(crate) const fn score_physical_device(
+    pref: BackendPreference,
+    device_type: vk::PhysicalDeviceType,
+) -> Option<u8> {
+    let hw_rank = match device_type {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 4,
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
+        vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+        vk::PhysicalDeviceType::CPU => 1,
+        _ => 0,
+    };
+    match pref {
+        BackendPreference::Auto => Some(hw_rank),
+        BackendPreference::Hardware => {
+            if hw_rank >= 2 {
+                Some(hw_rank)
+            } else {
+                None
+            }
+        }
+        BackendPreference::Lavapipe => {
+            if matches!(device_type, vk::PhysicalDeviceType::CPU) {
+                Some(1)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+const fn device_type_label(device_type: vk::PhysicalDeviceType) -> &'static str {
+    match device_type {
+        vk::PhysicalDeviceType::DISCRETE_GPU => "discrete_gpu",
+        vk::PhysicalDeviceType::INTEGRATED_GPU => "integrated_gpu",
+        vk::PhysicalDeviceType::VIRTUAL_GPU => "virtual_gpu",
+        vk::PhysicalDeviceType::CPU => "cpu",
+        _ => "other",
+    }
+}
+
+/// Host `metal2vulkan-runtime` state backed by Vulkan (`NVIDIA` hardware or Mesa `lavapipe`).
+pub struct VulkanHost {
+    processes: BTreeMap<u64, ProcessState>,
+    device: Device,
+    instance: Instance,
+    _texture_grant: metal2vulkan_runtime::IndexGrant,
+    _sampler_grant: metal2vulkan_runtime::IndexGrant,
+    texture_indices: IndexPool,
+    sampler_indices: IndexPool,
+    max_compute_workgroup_size: [u32; 3],
+    summary: DeviceSummary,
+    max_in_flight: usize,
+    next_process_ref: u64,
+}
+
+impl std::fmt::Debug for VulkanHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VulkanHost")
+            .field("summary", &self.summary)
+            .field("max_in_flight", &self.max_in_flight)
+            .field("process_count", &self.processes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn select_physical_device(
+    instance: &Instance,
+    physicals: Vec<PhysicalDevice>,
+    pref: BackendPreference,
+) -> Result<(PhysicalDevice, vk::PhysicalDeviceProperties), String> {
+    let (_, vk_instance) = instance.raw();
+    let mut best: Option<(u8, PhysicalDevice, vk::PhysicalDeviceProperties)> = None;
+    let mut rejects = Vec::new();
+    for physical in physicals {
+        // SAFETY: `physical` was enumerated from `vk_instance`.
+        let props = unsafe { vk_instance.get_physical_device_properties(physical.raw()) };
+        let name = props.device_name_as_c_str().map_or_else(
+            |_| "unknown".to_owned(),
+            |s| s.to_string_lossy().into_owned(),
+        );
+        if let Err(below) = physical.check() {
+            rejects.push(format!("{name}: below floor ({below})"));
+            continue;
+        }
+        let Some(score) = score_physical_device(pref, props.device_type) else {
+            rejects.push(format!(
+                "{name} ({}) excluded by --backend {}",
+                device_type_label(props.device_type),
+                pref.as_str()
+            ));
+            continue;
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _, _)| score > *best_score)
+        {
+            best = Some((score, physical, props));
+        }
+    }
+    best.map(|(_, phys, props)| (phys, props)).ok_or_else(|| {
+        format!(
+            "no Vulkan physical device matched --backend {}: {}",
+            pref.as_str(),
+            rejects.join("; ")
+        )
+    })
+}
+
+impl VulkanHost {
+    /// Open a Vulkan device matching `backend_pref` with pipelined queue depth `max_in_flight`.
+    ///
+    /// # Errors
+    /// Returns an error if `max_in_flight` is invalid, no compatible Vulkan device exists, or device initialization fails.
+    pub fn open(
+        cache_dir: Option<PathBuf>,
+        backend_pref: BackendPreference,
+        max_in_flight: u8,
+    ) -> Result<Self, String> {
+        if max_in_flight == 0 || max_in_flight > MAX_IN_FLIGHT_SUBMITS {
+            return Err(format!(
+                "max_in_flight {max_in_flight} must be between 1 and {MAX_IN_FLIGHT_SUBMITS}"
+            ));
+        }
+        let instance = Instance::new(&[]).map_err(|e| format!("Instance::new failed: {e}"))?;
+        let physicals = instance
+            .physical_devices()
+            .map_err(|e| format!("physical_devices failed: {e}"))?;
+        if physicals.is_empty() {
+            return Err("no Vulkan physical devices available".to_owned());
+        }
+        let (physical, props) = select_physical_device(&instance, physicals, backend_pref)?;
+        let raw_reg = (u64::from(props.vendor_id) << 32) | u64::from(props.device_id);
+        let registry_id = if raw_reg != 0 { raw_reg } else { 0x1_0000_0001 };
+        let backend = if props.device_type == vk::PhysicalDeviceType::CPU {
+            VulkanBackend::LavapipeMemfd
+        } else {
+            VulkanBackend::HardwareDmaBuf
+        };
+        let summary = DeviceSummary {
+            name: props.device_name_as_c_str().map_or_else(
+                |_| "unknown".to_owned(),
+                |s| s.to_string_lossy().into_owned(),
+            ),
+            device_type: device_type_label(props.device_type).to_owned(),
+            vendor_id: props.vendor_id,
+            device_id: props.device_id,
+            registry_id,
+            backend,
+        };
+        let mut options = DeviceOptions::default();
+        options.pipeline_cache_dir = cache_dir;
+        let device =
+            Device::new(&physical, options).map_err(|e| format!("Device::new failed: {e}"))?;
+        let texture_grant = device
+            .grant_indices(IndexClass::Texture, 1, 65535)
+            .map_err(|e| format!("grant_indices(Texture) failed: {e}"))?;
+        let sampler_grant = device
+            .grant_indices(IndexClass::Sampler, 1, 3999)
+            .map_err(|e| format!("grant_indices(Sampler) failed: {e}"))?;
+        let texture_indices = IndexPool::new(texture_grant);
+        let sampler_indices = IndexPool::new(sampler_grant);
+
+        Ok(Self {
+            processes: BTreeMap::new(),
+            device,
+            instance,
+            _texture_grant: texture_grant,
+            _sampler_grant: sampler_grant,
+            texture_indices,
+            sampler_indices,
+            max_compute_workgroup_size: props.limits.max_compute_work_group_size,
+            summary,
+            max_in_flight: usize::from(max_in_flight),
+            next_process_ref: 1,
+        })
+    }
+
+    #[must_use]
+    pub const fn device_summary(&self) -> &DeviceSummary {
+        &self.summary
+    }
+
+    #[must_use]
+    pub const fn registry_id(&self) -> u64 {
+        self.summary.registry_id
+    }
+
+    #[must_use]
+    pub fn max_threadgroup_memory_length(&self) -> u32 {
+        self.device.max_threadgroup_memory_length()
+    }
+
+    #[must_use]
+    pub const fn max_compute_workgroup_size(&self) -> [u32; 3] {
+        self.max_compute_workgroup_size
+    }
+
+    pub fn new_process(&mut self) -> u64 {
+        loop {
+            let pref = self.next_process_ref;
+            self.next_process_ref = self.next_process_ref.wrapping_add(1);
+            if self.next_process_ref == 0 {
+                self.next_process_ref = 1;
+            }
+            if pref != 0 && !self.processes.contains_key(&pref) {
+                self.processes.insert(pref, ProcessState::new());
+                return pref;
+            }
+        }
+    }
+
+    pub fn release_process(&mut self, pref: u64) -> bool {
+        let Some(mut proc) = self.processes.remove(&pref) else {
+            return false;
+        };
+        drain_best_effort(&mut proc);
+        let tex_indices: Vec<u32> = proc.textures.values().filter_map(|t| t.index).collect();
+        let sampler_indices: Vec<u32> = proc
+            .samplers
+            .values()
+            .map(|s| s.index)
+            .chain(
+                proc.render_pipelines
+                    .values()
+                    .flat_map(|p| p.constexpr_sampler_indices.iter().copied()),
+            )
+            .chain(
+                proc.compute_pipelines
+                    .values()
+                    .flat_map(|p| p.constexpr_sampler_indices.iter().copied()),
+            )
+            .collect();
+        drop(proc);
+        for idx in tex_indices {
+            self.texture_indices.release(idx);
+        }
+        for idx in sampler_indices {
+            self.sampler_indices.release(idx);
+        }
+        true
+    }
+
+    /// Create a Metal buffer backed by Vulkan memory and optional guest `MmapShared` FD or inline bytes.
+    ///
+    /// # Errors
+    /// Returns an error for zero/oversized length, invalid storage mode, or allocation failure.
+    pub fn new_buffer(
+        &mut self,
+        process_ref: u64,
+        length: u64,
+        options: u64,
+        mapped_len: u64,
+        shmem_fd: Option<OwnedFd>,
+        inline_bytes: &[u8],
+    ) -> Result<(u32, &'static str), String> {
+        if length == 0 || length > MAX_BUFFER_LENGTH {
+            return Err(format!(
+                "new_buffer: length {length} outside 1..={MAX_BUFFER_LENGTH}"
+            ));
+        }
+        if !self.processes.contains_key(&process_ref) {
+            return Err(format!("unknown process_ref {process_ref}"));
+        }
+        let storage_mode = (options >> 4) & 0xf;
+        let hosted = match storage_mode {
+            0 => self.alloc_shared_buffer(length, options, mapped_len, shmem_fd, inline_bytes)?,
+            2 | 3 => {
+                if shmem_fd.is_some() || !inline_bytes.is_empty() {
+                    return Err(format!(
+                        "storageMode {storage_mode} does not accept shmem_fd or inline_bytes"
+                    ));
+                }
+                let block = self
+                    .device
+                    .take_block(MemoryClass::Private, length.max(4096))
+                    .map_err(|e| format!("take_block(Private) failed: {e}"))?;
+                let buffer = self
+                    .device
+                    .new_buffer(block.id, 0, length, None)
+                    .map_err(|e| format!("new_buffer(Private, {length}) failed: {e}"))?;
+                (
+                    HostedBuffer {
+                        buffer,
+                        _block: block,
+                        guest_shmem: None,
+                        _options: options,
+                    },
+                    "private",
+                )
+            }
+            _ => return Err(format!("Unsupported storageMode {storage_mode}")),
+        };
+        let proc = self
+            .processes
+            .get_mut(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        let ref_id = proc.alloc_ref()?;
+        proc.buffers.insert(ref_id, hosted.0);
+        Ok((ref_id, hosted.1))
+    }
+
+    fn alloc_shared_buffer(
+        &self,
+        length: u64,
+        options: u64,
+        mapped_len: u64,
+        shmem_fd: Option<OwnedFd>,
+        inline_bytes: &[u8],
+    ) -> Result<(HostedBuffer, &'static str), String> {
+        if shmem_fd.is_some() && !inline_bytes.is_empty() {
+            return Err("new_buffer: cannot specify both shmem_fd and inline_bytes".to_owned());
+        }
+        let len_usize = usize::try_from(length)
+            .map_err(|_| format!("new_buffer: length {length} overflows usize"))?;
+        let block = self
+            .device
+            .take_block(MemoryClass::Shared, length.max(4096))
+            .map_err(|e| format!("take_block(Shared) failed: {e}"))?;
+        let buffer = self
+            .device
+            .new_buffer(block.id, 0, length, Some(0))
+            .map_err(|e| format!("new_buffer(Shared, {length}) failed: {e}"))?;
+        if let Some(fd) = shmem_fd {
+            let mmap = MmapShared::open(&fd, mapped_len, length)?;
+            let contents = buffer
+                .contents()
+                .ok_or_else(|| "Shared buffer unexpectedly has no host mapping".to_owned())?;
+            // SAFETY: `contents` points to `length` bytes of the Shared Vulkan buffer, disjoint from `mmap`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    mmap.as_slice().as_ptr(),
+                    contents.as_ptr(),
+                    len_usize,
+                );
+            }
+            return Ok((
+                HostedBuffer {
+                    buffer,
+                    _block: block,
+                    guest_shmem: Some(mmap),
+                    _options: options,
+                },
+                "fd",
+            ));
+        }
+        if !inline_bytes.is_empty() {
+            let copy_len = inline_bytes.len().min(len_usize);
+            let contents = buffer
+                .contents()
+                .ok_or_else(|| "Shared buffer unexpectedly has no host mapping".to_owned())?;
+            // SAFETY: `contents` points to `length` bytes and `copy_len <= len_usize`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(inline_bytes.as_ptr(), contents.as_ptr(), copy_len);
+            }
+            return Ok((
+                HostedBuffer {
+                    buffer,
+                    _block: block,
+                    guest_shmem: None,
+                    _options: options,
+                },
+                "inline",
+            ));
+        }
+        Ok((
+            HostedBuffer {
+                buffer,
+                _block: block,
+                guest_shmem: None,
+                _options: options,
+            },
+            "zero",
+        ))
+    }
+
+    /// Create a Metal command queue on the host device.
+    ///
+    /// # Errors
+    /// Returns an error if `process_ref` is unknown or queue creation fails.
+    pub fn new_command_queue(
+        &mut self,
+        process_ref: u64,
+        max_command_buffer_count: u64,
+    ) -> Result<u32, String> {
+        if !self.processes.contains_key(&process_ref) {
+            return Err(format!("unknown process_ref {process_ref}"));
+        }
+        let count = if max_command_buffer_count == 0 {
+            64
+        } else {
+            u32::try_from(max_command_buffer_count.min(1024)).unwrap_or(1024)
+        };
+        let queue = self
+            .device
+            .new_command_queue(count)
+            .map_err(|e| format!("new_command_queue({count}) failed: {e}"))?;
+        let proc = self
+            .processes
+            .get_mut(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        let ref_id = proc.alloc_ref()?;
+        proc.queues.insert(ref_id, queue);
+        Ok(ref_id)
+    }
+
+    /// Create a Metal texture (forcing `Shared` storage mode for IOSurface-backed textures).
+    ///
+    /// # Errors
+    /// Returns an error for invalid descriptors or device allocation failures.
+    pub fn new_texture(
+        &mut self,
+        process_ref: u64,
+        raw_desc: &[u8],
+        is_iosurface: bool,
+    ) -> Result<(u32, TextureDescriptor, Option<u32>), String> {
+        if !self.processes.contains_key(&process_ref) {
+            return Err(format!("unknown process_ref {process_ref}"));
+        }
+        let mut desc = decode_texture_descriptor(raw_desc)?;
+        if is_iosurface && desc.storage_mode != StorageMode::Shared {
+            desc.storage_mode = StorageMode::Shared;
+        }
+        let idx = self.texture_indices.alloc()?;
+        let (texture, assigned_idx) = match self.device.new_texture(&desc, Some(idx)) {
+            Ok(texture) => (texture, Some(idx)),
+            Err(metal2vulkan_runtime::Error::Refused(
+                metal2vulkan_runtime::Refusal::TextureIndex { .. },
+            )) => {
+                self.texture_indices.release(idx);
+                let texture = self
+                    .device
+                    .new_texture(&desc, None)
+                    .map_err(|e| format!("new_texture(no index) failed: {e}"))?;
+                (texture, None)
+            }
+            Err(e) => {
+                self.texture_indices.release(idx);
+                return Err(format!("new_texture failed: {e}"));
+            }
+        };
+        let Some(proc) = self.processes.get_mut(&process_ref) else {
+            drop(texture);
+            if let Some(i) = assigned_idx {
+                self.texture_indices.release(i);
+            }
+            return Err(format!("unknown process_ref {process_ref}"));
+        };
+        let ref_id = match proc.alloc_ref() {
+            Ok(id) => id,
+            Err(e) => {
+                drop(texture);
+                if let Some(i) = assigned_idx {
+                    self.texture_indices.release(i);
+                }
+                return Err(e);
+            }
+        };
+        proc.textures.insert(
+            ref_id,
+            HostedTexture {
+                texture,
+                index: assigned_idx,
+                descriptor: desc,
+                parent_ref: None,
+            },
+        );
+        Ok((ref_id, desc, assigned_idx))
+    }
+
+    fn create_texture_view_inner(
+        &mut self,
+        process_ref: u64,
+        base_tex_ref: u32,
+        raw_pixel_format: u32,
+        explicit: Option<(u32, u32, u32, u32, u32)>,
+    ) -> Result<(u32, Option<u32>, TextureDescriptor), String> {
+        let ctx = if explicit.is_some() {
+            "new_texture_view_ex"
+        } else {
+            "new_texture_view"
+        };
+        let pixel_format = PixelFormat::try_from(raw_pixel_format)
+            .map_err(|e| format!("{ctx}: invalid pixelFormat {raw_pixel_format}: {e}"))?;
+        let (base_texture, base_desc) = {
+            let proc = self
+                .processes
+                .get(&process_ref)
+                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            let base = proc
+                .textures
+                .get(&base_tex_ref)
+                .ok_or_else(|| format!("unknown base texture ref {base_tex_ref}"))?;
+            (base.texture.clone(), base.descriptor)
+        };
+        let (tt, lvl_s, lvl_n, sl_s, sl_n) = resolve_view_subrange(ctx, base_desc, explicit)?;
+        let need_idx = texture_needs_index(pixel_format, base_desc.usage);
+        let idx = if need_idx {
+            Some(self.texture_indices.alloc()?)
+        } else {
+            None
+        };
+        let view = match base_texture.new_texture_view(
+            pixel_format,
+            tt,
+            lvl_s..(lvl_s + lvl_n),
+            sl_s..(sl_s + sl_n),
+            idx,
+        ) {
+            Ok(view) => view,
+            Err(e) => {
+                if let Some(i) = idx {
+                    self.texture_indices.release(i);
+                }
+                return Err(format!("{ctx} failed: {e}"));
+            }
+        };
+        let desc = derived_view_descriptor(base_desc, pixel_format, tt, lvl_s, lvl_n, sl_n);
+        let Some(proc) = self.processes.get_mut(&process_ref) else {
+            drop(view);
+            if let Some(i) = idx {
+                self.texture_indices.release(i);
+            }
+            return Err(format!("unknown process_ref {process_ref}"));
+        };
+        let ref_id = match proc.alloc_ref() {
+            Ok(id) => id,
+            Err(e) => {
+                drop(view);
+                if let Some(i) = idx {
+                    self.texture_indices.release(i);
+                }
+                return Err(e);
+            }
+        };
+        proc.textures.insert(
+            ref_id,
+            HostedTexture {
+                texture: view,
+                index: idx,
+                descriptor: desc,
+                parent_ref: Some(base_tex_ref),
+            },
+        );
+        Ok((ref_id, idx, desc))
+    }
+
+    /// Create a texture view inheriting base dimensions and slices.
+    ///
+    /// # Errors
+    /// Returns an error if base texture or pixel format is invalid.
+    pub fn new_texture_view(
+        &mut self,
+        process_ref: u64,
+        base_tex_ref: u32,
+        raw_pixel_format: u32,
+    ) -> Result<(u32, Option<u32>, PixelFormat), String> {
+        let (ref_id, idx, desc) =
+            self.create_texture_view_inner(process_ref, base_tex_ref, raw_pixel_format, None)?;
+        Ok((ref_id, idx, desc.pixel_format))
+    }
+
+    /// Create a texture view with explicit mip level and slice subranges.
+    ///
+    /// # Errors
+    /// Returns an error if ranges exceed base texture bounds or enums are invalid.
+    pub fn new_texture_view_ex(
+        &mut self,
+        process_ref: u64,
+        req: &TextureViewExReq,
+    ) -> Result<(u32, Option<u32>, TextureDescriptor), String> {
+        self.create_texture_view_inner(
+            process_ref,
+            req.base_ref,
+            req.pixel_format,
+            Some((
+                req.texture_type,
+                req.level_start,
+                req.level_len,
+                req.slice_start,
+                req.slice_len,
+            )),
+        )
+    }
+
+    /// Copy guest buffer bytes into a Shared Vulkan buffer (drains in-flight GPU work first).
+    ///
+    /// # Errors
+    /// Returns an error on out-of-bounds write or non-host-visible buffer.
+    pub fn sync_buffer_in(
+        &mut self,
+        process_ref: u64,
+        buffer_ref: u32,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<usize, String> {
+        let proc = self
+            .processes
+            .get_mut(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        proc.drain_in_flight()?;
+        let hosted = proc
+            .buffers
+            .get(&buffer_ref)
+            .ok_or_else(|| format!("unknown buffer ref {buffer_ref}"))?;
+        let contents = hosted.buffer.contents().ok_or_else(|| {
+            format!("sync_buffer_in: buffer ref {buffer_ref} is not host-visible")
+        })?;
+        let buf_len = hosted.buffer.length();
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| "sync_buffer_in: offset + len overflows u64".to_owned())?;
+        if end > buf_len {
+            return Err(format!(
+                "sync_buffer_in: range {offset}..{end} exceeds buffer length {buf_len}"
+            ));
+        }
+        if !bytes.is_empty() {
+            let off_usize = usize::try_from(offset)
+                .map_err(|_| format!("sync_buffer_in: offset {offset} exceeds usize"))?;
+            // SAFETY: `off_usize <= buf_len` and `contents` covers `buf_len` bytes.
+            let dst_ptr = unsafe { contents.as_ptr().add(off_usize) };
+            // SAFETY: `dst_ptr` has `bytes.len()` writable bytes disjoint from `bytes`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, bytes.len());
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    /// Read Shared Vulkan buffer bytes back to host (drains in-flight GPU work first).
+    ///
+    /// # Errors
+    /// Returns an error if buffer is private or `buf_len` exceeds `max_bytes` / `MAX_RESP_PAYLOAD`.
+    pub fn sync_buffer_out(
+        &mut self,
+        process_ref: u64,
+        buffer_ref: u32,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, String> {
+        let proc = self
+            .processes
+            .get_mut(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        proc.drain_in_flight()?;
+        let hosted = proc
+            .buffers
+            .get(&buffer_ref)
+            .ok_or_else(|| format!("unknown buffer ref {buffer_ref}"))?;
+        let contents = hosted.buffer.contents().ok_or_else(|| {
+            format!("sync_buffer_out: buffer ref {buffer_ref} is not host-visible")
+        })?;
+        let buf_len = hosted.buffer.length();
+        if buf_len > max_bytes || buf_len > MAX_RESP_PAYLOAD as u64 {
+            return Err(format!(
+                "sync_buffer_out: buffer length {buf_len} exceeds limit (max_bytes={max_bytes})"
+            ));
+        }
+        let len = usize::try_from(buf_len)
+            .map_err(|_| format!("sync_buffer_out: buffer length {buf_len} exceeds usize"))?;
+        // SAFETY: `contents` points to `len` host-mapped bytes of the Shared Vulkan buffer.
+        let slice = unsafe { std::slice::from_raw_parts(contents.as_ptr(), len) };
+        Ok(slice.to_vec())
+    }
+
+    /// Submit `segment_count` encoded segments to `queue_ref`.
+    /// Pipelined non-blocking by default (`in_flight` queue depth `<= max_in_flight`);
+    /// synchronously completes only when guest-mapped shmem buffers were written on GPU.
+    ///
+    /// # Errors
+    /// Returns an error on malformed segments, unknown refs, or queue/device failure.
+    pub fn submit_command_buffer(
+        &mut self,
+        process_ref: u64,
+        queue_ref: u32,
+        _cmd_buf_ref: u32,
+        segment_count: usize,
+        payload: &[u8],
+    ) -> Result<SubmitResult, String> {
+        let proc = self
+            .processes
+            .get_mut(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        proc.reap_completed()?;
+
+        let sync_in_us = sync_shmem_in_if_needed(proc)?;
+
+        let t_encode = Instant::now();
+        let queue = proc
+            .queues
+            .get(&queue_ref)
+            .ok_or_else(|| format!("unknown commandQueue ref {queue_ref}"))?;
+        let cb = queue
+            .command_buffer()
+            .map_err(|e| format!("CommandQueue::command_buffer failed: {e}"))?;
+        let report = crate::command_buffer::execute_segments(&cb, proc, segment_count, payload)?;
+        cb.commit()
+            .map_err(|e| format!("CommandBuffer::commit failed: {e}"))?;
+        let encode_us = u64::try_from(t_encode.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+        let dedup_bufs = dedup_refs(report.gpu_written_buffers);
+        let dedup_tex = dedup_textures_with_parents(proc, &report.gpu_written_textures);
+        let counts = [report.passes, report.draws, report.blits, report.dispatches];
+        let needs_immediate_writeback = dedup_bufs.iter().any(|r| {
+            proc.buffers
+                .get(r)
+                .is_some_and(HostedBuffer::has_guest_shmem)
+        });
+
+        if !needs_immediate_writeback {
+            return submit_pipelined(
+                proc,
+                self.max_in_flight,
+                cb,
+                counts,
+                dedup_bufs,
+                dedup_tex,
+                (sync_in_us, encode_us),
+            );
+        }
+
+        complete_sync_submit(
+            proc,
+            &cb,
+            counts,
+            dedup_bufs,
+            dedup_tex,
+            (sync_in_us, encode_us),
+        )
+    }
+
+    /// Create a Metal sampler state.
+    ///
+    /// # Errors
+    /// Returns an error for invalid descriptor or sampler heap exhaustion.
+    pub fn new_sampler(&mut self, process_ref: u64, raw_desc: &[u8]) -> Result<(u32, u32), String> {
+        if !self.processes.contains_key(&process_ref) {
+            return Err(format!("unknown process_ref {process_ref}"));
+        }
+        let desc = decode_sampler_descriptor(raw_desc)?;
+        let idx = self.sampler_indices.alloc()?;
+        let sampler = match self.device.new_sampler_state(&desc, idx) {
+            Ok(sampler) => sampler,
+            Err(e) => {
+                self.sampler_indices.release(idx);
+                return Err(format!("new_sampler_state failed: {e}"));
+            }
+        };
+        let Some(proc) = self.processes.get_mut(&process_ref) else {
+            drop(sampler);
+            self.sampler_indices.release(idx);
+            return Err(format!("unknown process_ref {process_ref}"));
+        };
+        let ref_id = match proc.alloc_ref() {
+            Ok(id) => id,
+            Err(e) => {
+                drop(sampler);
+                self.sampler_indices.release(idx);
+                return Err(e);
+            }
+        };
+        proc.samplers.insert(
+            ref_id,
+            HostedSampler {
+                sampler,
+                index: idx,
+            },
+        );
+        Ok((ref_id, idx))
+    }
+
+    /// Create a Metal depth/stencil state.
+    ///
+    /// # Errors
+    /// Returns an error for unknown process or malformed descriptor.
+    pub fn new_depth_stencil(&mut self, process_ref: u64, raw_desc: &[u8]) -> Result<u32, String> {
+        if !self.processes.contains_key(&process_ref) {
+            return Err(format!("unknown process_ref {process_ref}"));
+        }
+        let desc = decode_depth_stencil_descriptor(raw_desc)?;
+        let ds = self.device.new_depth_stencil_state(&desc);
+        let proc = self
+            .processes
+            .get_mut(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        let ref_id = proc.alloc_ref()?;
+        proc.depth_stencils.insert(ref_id, ds);
+        Ok(ref_id)
+    }
+
+    /// Create a Metal fence.
+    ///
+    /// # Errors
+    /// Returns an error if `process_ref` is unknown.
+    pub fn new_fence(&mut self, process_ref: u64) -> Result<u32, String> {
+        let fence = self.device.new_fence();
+        let proc = self
+            .processes
+            .get_mut(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        let ref_id = proc.alloc_ref()?;
+        proc.fences.insert(ref_id, fence);
+        Ok(ref_id)
+    }
+
+    /// Parse a single-function AIR metallib blob and retain its compiled `Function`.
+    ///
+    /// # Errors
+    /// Returns an error if metallib parsing fails or does not hold exactly one function.
+    pub fn new_function(
+        &mut self,
+        process_ref: u64,
+        ir_bytes: &[u8],
+    ) -> Result<(u32, String, FunctionStage), String> {
+        if !self.processes.contains_key(&process_ref) {
+            return Err(format!("unknown process_ref {process_ref}"));
+        }
+        let lib = Library::parse(ir_bytes).map_err(|e| format!("Library::parse failed: {e}"))?;
+        let infos: Vec<_> = lib.functions().collect();
+        let [info] = infos.as_slice() else {
+            return Err(format!(
+                "new_function: expected single-function metallib, found {} functions",
+                infos.len()
+            ));
+        };
+        let name = info.name.to_owned();
+        let stage = info.stage;
+        let function = lib
+            .function(&name)
+            .map_err(|e| format!("Library::function({name:?}) failed: {e}"))?;
+        let proc = self
+            .processes
+            .get_mut(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        let ref_id = proc.alloc_ref()?;
+        proc.functions.insert(
+            ref_id,
+            HostedFunction {
+                function,
+                name: name.clone(),
+                stage,
+            },
+        );
+        Ok((ref_id, name, stage))
+    }
+
+    /// Compile and register a render pipeline state from a serialized `CompactPropertyList`.
+    ///
+    /// # Errors
+    /// Returns an error if decoding or shader/pipeline compilation fails.
+    pub fn new_render_pipeline(
+        &mut self,
+        process_ref: u64,
+        raw_cpl: &[u8],
+    ) -> Result<(u32, String), String> {
+        let (desc, label) = {
+            let proc = self
+                .processes
+                .get(&process_ref)
+                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            decode::decode_render_pipeline_descriptor(raw_cpl, &proc.functions)?
+        };
+        let mut allocated = Vec::new();
+        let sampler_pool = &mut self.sampler_indices;
+        let state = match self.device.new_render_pipeline_state(&desc, |samplers| {
+            alloc_constexpr_samplers(sampler_pool, &mut allocated, samplers)
+        }) {
+            Ok(state) => state,
+            Err(e) => {
+                release_sampler_indices(&mut self.sampler_indices, allocated);
+                return Err(format!("new_render_pipeline_state failed: {e}"));
+            }
+        };
+        if let Err(e) = state.finish_pipeline() {
+            drop(state);
+            release_sampler_indices(&mut self.sampler_indices, allocated);
+            return Err(format!("render pipeline compilation failed: {e}"));
+        }
+        let Some(proc) = self.processes.get_mut(&process_ref) else {
+            drop(state);
+            release_sampler_indices(&mut self.sampler_indices, allocated);
+            return Err(format!("unknown process_ref {process_ref}"));
+        };
+        let ref_id = match proc.alloc_ref() {
+            Ok(id) => id,
+            Err(e) => {
+                drop(state);
+                release_sampler_indices(&mut self.sampler_indices, allocated);
+                return Err(e);
+            }
+        };
+        proc.render_pipelines.insert(
+            ref_id,
+            HostedRenderPipeline {
+                state,
+                constexpr_sampler_indices: allocated,
+                _label: label.clone(),
+            },
+        );
+        Ok((ref_id, label))
+    }
+
+    /// Compile and register a compute pipeline state, returning a 24-byte metrics header.
+    ///
+    /// # Errors
+    /// Returns an error if decoding or shader/pipeline compilation fails.
+    pub fn new_compute_pipeline(
+        &mut self,
+        process_ref: u64,
+        raw_cpl: &[u8],
+    ) -> Result<(u32, String, [u8; 24]), String> {
+        let (desc, label) = {
+            let proc = self
+                .processes
+                .get(&process_ref)
+                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            decode::decode_compute_pipeline_descriptor(raw_cpl, &proc.functions)?
+        };
+        let mut allocated = Vec::new();
+        let sampler_pool = &mut self.sampler_indices;
+        let state = match self.device.new_compute_pipeline_state(&desc, |samplers| {
+            alloc_constexpr_samplers(sampler_pool, &mut allocated, samplers)
+        }) {
+            Ok(state) => state,
+            Err(e) => {
+                release_sampler_indices(&mut self.sampler_indices, allocated);
+                return Err(format!("new_compute_pipeline_state failed: {e}"));
+            }
+        };
+        if let Err(e) = state.finish_pipeline() {
+            drop(state);
+            release_sampler_indices(&mut self.sampler_indices, allocated);
+            return Err(format!("compute pipeline compilation failed: {e}"));
+        }
+        let Some(proc) = self.processes.get_mut(&process_ref) else {
+            drop(state);
+            release_sampler_indices(&mut self.sampler_indices, allocated);
+            return Err(format!("unknown process_ref {process_ref}"));
+        };
+        let ref_id = match proc.alloc_ref() {
+            Ok(id) => id,
+            Err(e) => {
+                drop(state);
+                release_sampler_indices(&mut self.sampler_indices, allocated);
+                return Err(e);
+            }
+        };
+        let max_threads = u16::try_from(
+            state
+                .max_total_threads_per_threadgroup()
+                .min(u32::from(u16::MAX)),
+        )
+        .unwrap_or(u16::MAX);
+        let reply24 = pack_compute_reply24(
+            ref_id,
+            max_threads,
+            state.thread_execution_width(),
+            u64::from(state.static_threadgroup_memory_length()),
+        );
+        proc.compute_pipelines.insert(
+            ref_id,
+            HostedComputePipeline {
+                state,
+                constexpr_sampler_indices: allocated,
+                _label: label.clone(),
+            },
+        );
+        Ok((ref_id, label, reply24))
+    }
+
+    /// Upload CPU pixel bytes into a Shared texture region (drains in-flight GPU work first).
+    ///
+    /// # Errors
+    /// Returns an error if texture is unknown or `replace_region` fails.
+    pub fn replace_region(
+        &mut self,
+        process_ref: u64,
+        cmd_bytes: &[u8],
+    ) -> Result<(u32, usize), String> {
+        let cmd = decode::decode_texture_region_cmd(cmd_bytes, 2)?;
+        let pixels = slice_checked(cmd_bytes, 92, cmd_bytes.len(), "replace_region pixels")?;
+        let proc = self
+            .processes
+            .get_mut(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        proc.drain_in_flight()?;
+        let hosted = proc
+            .textures
+            .get(&cmd.tex_ref)
+            .ok_or_else(|| format!("unknown texture ref {}", cmd.tex_ref))?;
+        hosted
+            .texture
+            .replace_region(
+                cmd.region,
+                cmd.level,
+                cmd.slice,
+                HostBytes::from(pixels),
+                cmd.bytes_per_row,
+                cmd.bytes_per_image,
+            )
+            .map_err(|e| format!("Texture::replace_region failed: {e}"))?;
+        Ok((cmd.tex_ref, pixels.len()))
+    }
+
+    /// Read back CPU pixel bytes from a Shared texture region (drains in-flight GPU work first).
+    ///
+    /// # Errors
+    /// Returns an error if texture is non-shared, read span exceeds limits, or `get_bytes` fails.
+    pub fn get_bytes(
+        &mut self,
+        process_ref: u64,
+        cmd_bytes: &[u8],
+        max_bytes: u64,
+    ) -> Result<(u32, Vec<u8>), String> {
+        let cmd = decode::decode_texture_region_cmd(cmd_bytes, 5)?;
+        let proc = self
+            .processes
+            .get_mut(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        proc.drain_in_flight()?;
+        let hosted = proc
+            .textures
+            .get(&cmd.tex_ref)
+            .ok_or_else(|| format!("unknown texture ref {}", cmd.tex_ref))?;
+        let read_len = compute_get_bytes_len(&self.device, hosted, &cmd, max_bytes)?;
+        let mut buf = vec![0u8; read_len];
+        hosted
+            .texture
+            .get_bytes(
+                &mut buf,
+                cmd.bytes_per_row,
+                cmd.bytes_per_image,
+                cmd.region,
+                cmd.level,
+                cmd.slice,
+            )
+            .map_err(|e| format!("Texture::get_bytes failed: {e}"))?;
+        Ok((cmd.tex_ref, buf))
+    }
+
+    /// Destroy one Metal resource object (drains in-flight GPU work first).
+    ///
+    /// # Errors
+    /// Returns an error if `process_ref` is unknown or `delete_op` is invalid.
+    pub fn delete_object(
+        &mut self,
+        process_ref: u64,
+        delete_op: u64,
+        object_ref: u64,
+    ) -> Result<bool, String> {
+        let proc = self
+            .processes
+            .get_mut(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        proc.drain_in_flight()?;
+        let obj_id = u32::try_from(object_ref).ok();
+        match delete_op {
+            1000 => Ok(obj_id.is_some_and(|id| proc.buffers.remove(&id).is_some())),
+            1001 => {
+                if let Some(hosted) = obj_id.and_then(|id| proc.textures.remove(&id)) {
+                    let idx = hosted.index;
+                    drop(hosted);
+                    if let Some(i) = idx {
+                        self.texture_indices.release(i);
+                    }
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            1002 => Ok(obj_id.is_some_and(|id| proc.depth_stencils.remove(&id).is_some())),
+            1003 => {
+                if let Some(hosted) = obj_id.and_then(|id| proc.samplers.remove(&id)) {
+                    let idx = hosted.index;
+                    drop(hosted);
+                    self.sampler_indices.release(idx);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            1005 => Ok(obj_id.is_some_and(|id| proc.functions.remove(&id).is_some())),
+            1006 => {
+                if let Some(mut hosted) = obj_id.and_then(|id| proc.compute_pipelines.remove(&id)) {
+                    let indices = std::mem::take(&mut hosted.constexpr_sampler_indices);
+                    drop(hosted);
+                    release_sampler_indices(&mut self.sampler_indices, indices);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            1007 => {
+                if let Some(mut hosted) = obj_id.and_then(|id| proc.render_pipelines.remove(&id)) {
+                    let indices = std::mem::take(&mut hosted.constexpr_sampler_indices);
+                    drop(hosted);
+                    release_sampler_indices(&mut self.sampler_indices, indices);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            1008 => Ok(obj_id.is_some_and(|id| proc.queues.remove(&id).is_some())),
+            1009 => Ok(obj_id.is_some_and(|id| proc.fences.remove(&id).is_some())),
+            1010..=1013 => Ok(false),
+            _ => Err(format!("invalid delete_op {delete_op}")),
+        }
+    }
+
+    #[must_use]
+    pub fn compute_info(&self) -> [u8; 32] {
+        let [w, h, d] = self.max_compute_workgroup_size;
+        let max_tg_mem = u64::from(self.device.max_threadgroup_memory_length());
+        let [w0, w1, w2, w3, w4, w5, w6, w7] = u64::from(w).to_le_bytes();
+        let [h0, h1, h2, h3, h4, h5, h6, h7] = u64::from(h).to_le_bytes();
+        let [d0, d1, d2, d3, d4, d5, d6, d7] = u64::from(d).to_le_bytes();
+        let [m0, m1, m2, m3, m4, m5, m6, m7] = max_tg_mem.to_le_bytes();
+        [
+            w0, w1, w2, w3, w4, w5, w6, w7, h0, h1, h2, h3, h4, h5, h6, h7, d0, d1, d2, d3, d4, d5,
+            d6, d7, m0, m1, m2, m3, m4, m5, m6, m7,
+        ]
+    }
+
+    /// Return linear texture or texture-buffer byte alignment for `raw_pixel_format`.
+    ///
+    /// # Errors
+    /// Returns an error if process, alignment kind, or pixel format is invalid.
+    pub fn texture_alignment(
+        &self,
+        process_ref: u64,
+        kind: u32,
+        raw_pixel_format: u32,
+    ) -> Result<u64, String> {
+        if !self.processes.contains_key(&process_ref) {
+            return Err(format!("unknown process_ref {process_ref}"));
+        }
+        let pf = PixelFormat::try_from(raw_pixel_format).map_err(|_| {
+            format!("texture_alignment: unsupported pixelFormat {raw_pixel_format}")
+        })?;
+        match kind {
+            0 => self
+                .device
+                .minimum_linear_texture_alignment(pf)
+                .map_err(|e| format!("minimum_linear_texture_alignment({pf:?}) failed: {e}")),
+            1 => self
+                .device
+                .minimum_texture_buffer_alignment(pf)
+                .map_err(|e| format!("minimum_texture_buffer_alignment({pf:?}) failed: {e}")),
+            _ => Err(format!("invalid texture_alignment kind {kind}")),
+        }
+    }
+
+    /// Drain pending GPU work, quiesce the Vulkan device, and tear down cleanly.
+    pub fn shutdown(mut self) -> bool {
+        for proc in self.processes.values_mut() {
+            drain_best_effort(proc);
+        }
+        self.processes.clear();
+        let idle = self.device.quiesce(Duration::from_secs(5));
+        if !idle {
+            #[expect(
+                clippy::mem_forget,
+                reason = "intentionally leak unquiesced VulkanHost before libc::_exit so Drop cannot race in-flight GPU work"
+            )]
+            std::mem::forget(self);
+            return false;
+        }
+        let Self {
+            processes,
+            device,
+            instance,
+            ..
+        } = self;
+        drop(processes);
+        drop(device);
+        let _ = instance.wait_until_devices_torn_down(Duration::from_secs(5));
+        drop(instance);
+        true
+    }
+}
+
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "best-effort command buffer drain during process or host teardown"
+)]
+fn drain_best_effort(proc: &mut ProcessState) {
+    let _ = proc.drain_in_flight();
+}
+
+fn pack_compute_reply24(
+    ref_id: u32,
+    max_threads: u16,
+    exec_width: u32,
+    static_tg_mem: u64,
+) -> [u8; 24] {
+    let [r0, r1, r2, r3] = ref_id.to_le_bytes();
+    let [m0, m1] = max_threads.to_le_bytes();
+    let [e0, e1, e2, e3] = exec_width.to_le_bytes();
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = static_tg_mem.to_le_bytes();
+    [
+        r0, r1, r2, r3, 0, 0, 0, 0, m0, m1, e0, e1, e2, e3, s0, s1, s2, s3, s4, s5, s6, s7, 0, 0,
+    ]
+}
+
+fn texture_needs_index(pixel_format: PixelFormat, usage: TextureUsage) -> bool {
+    let effective = if usage.is_empty() {
+        TextureUsage::SHADER_READ
+            | TextureUsage::SHADER_WRITE
+            | TextureUsage::RENDER_TARGET
+            | TextureUsage::PIXEL_FORMAT_VIEW
+    } else {
+        usage
+    };
+    effective.intersects(TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE)
+        || (effective.contains(TextureUsage::RENDER_TARGET)
+            && !metal2vulkan::metal::format::is_depth_stencil(pixel_format))
+}
+
+fn resolve_view_subrange(
+    ctx: &str,
+    base_desc: TextureDescriptor,
+    explicit: Option<(u32, u32, u32, u32, u32)>,
+) -> Result<(TextureType, u32, u32, u32, u32), String> {
+    let base_slice_count = match base_desc.texture_type {
+        TextureType::Cube | TextureType::CubeArray => base_desc
+            .array_length
+            .checked_mul(6)
+            .ok_or_else(|| format!("{ctx}: base texture slice count overflows u32"))?,
+        TextureType::Type3D => 1,
+        _ => base_desc.array_length,
+    };
+    let Some((raw_tt, lvl_s, lvl_n, sl_s, sl_n)) = explicit else {
+        return Ok((
+            base_desc.texture_type,
+            0,
+            base_desc.mipmap_level_count.max(1),
+            0,
+            base_slice_count.max(1),
+        ));
+    };
+    let tt = TextureType::try_from(raw_tt)
+        .map_err(|e| format!("{ctx}: invalid textureType {raw_tt}: {e}"))?;
+    if lvl_n == 0 || sl_n == 0 {
+        return Err(format!("{ctx}: level_len and slice_len must be > 0"));
+    }
+    let lvl_end = lvl_s
+        .checked_add(lvl_n)
+        .ok_or_else(|| format!("{ctx}: level overflow"))?;
+    if lvl_end > base_desc.mipmap_level_count {
+        return Err(format!(
+            "{ctx}: level range {lvl_s}..{lvl_end} exceeds {}",
+            base_desc.mipmap_level_count
+        ));
+    }
+    let sl_end = sl_s
+        .checked_add(sl_n)
+        .ok_or_else(|| format!("{ctx}: slice overflow"))?;
+    if sl_end > base_slice_count {
+        return Err(format!(
+            "{ctx}: slice range {sl_s}..{sl_end} exceeds {base_slice_count}"
+        ));
+    }
+    Ok((tt, lvl_s, lvl_n, sl_s, sl_n))
+}
+
+fn derived_view_descriptor(
+    base_desc: TextureDescriptor,
+    pixel_format: PixelFormat,
+    texture_type: TextureType,
+    level_start: u32,
+    level_len: u32,
+    slice_len: u32,
+) -> TextureDescriptor {
+    let mut desc = base_desc;
+    desc.pixel_format = pixel_format;
+    desc.texture_type = texture_type;
+    desc.width = base_desc.width.checked_shr(level_start).unwrap_or(0).max(1);
+    desc.height = match texture_type {
+        TextureType::Type1D | TextureType::Type1DArray => 1,
+        _ => base_desc
+            .height
+            .checked_shr(level_start)
+            .unwrap_or(0)
+            .max(1),
+    };
+    desc.depth = match texture_type {
+        TextureType::Type3D => base_desc.depth.checked_shr(level_start).unwrap_or(0).max(1),
+        _ => 1,
+    };
+    desc.mipmap_level_count = level_len;
+    desc.array_length = match texture_type {
+        TextureType::Cube | TextureType::CubeArray => slice_len / 6,
+        TextureType::Type3D => 1,
+        _ => slice_len,
+    };
+    desc
+}
+
+fn sync_shmem_in_if_needed(proc: &mut ProcessState) -> Result<u64, String> {
+    let t_sync_in = Instant::now();
+    if proc.buffers.values().any(HostedBuffer::has_guest_shmem) {
+        proc.drain_in_flight()?;
+        for (&buf_ref, hosted) in &proc.buffers {
+            hosted
+                .sync_from_guest_shmem()
+                .map_err(|e| format!("sync_from_guest_shmem(buf_ref={buf_ref}) failed: {e}"))?;
+        }
+    }
+    Ok(u64::try_from(t_sync_in.elapsed().as_micros()).unwrap_or(u64::MAX))
+}
+
+fn submit_pipelined(
+    proc: &mut ProcessState,
+    max_in_flight: usize,
+    cb: CommandBuffer,
+    counts: [usize; 4],
+    gpu_written_buffers: Vec<u32>,
+    gpu_written_textures: Vec<u32>,
+    timings_us: (u64, u64),
+) -> Result<SubmitResult, String> {
+    let (sync_in_us, encode_us) = timings_us;
+    proc.in_flight.push_back(cb);
+    let mut wait_us = 0u64;
+    if proc.in_flight.len() > max_in_flight {
+        let t_wait = Instant::now();
+        while proc.in_flight.len() > max_in_flight {
+            if let Some(front) = proc.in_flight.pop_front() {
+                wait_verify_cb(&front)?;
+            }
+        }
+        wait_us = u64::try_from(t_wait.elapsed().as_micros()).unwrap_or(u64::MAX);
+    }
+    Ok(SubmitResult {
+        status: 4,
+        error: 0,
+        passes: counts[0],
+        draws: counts[1],
+        blits: counts[2],
+        dispatches: counts[3],
+        gpu_written_buffers,
+        gpu_written_textures,
+        sync_in_us,
+        encode_us,
+        wait_us,
+        sync_out_us: 0,
+    })
+}
+
+fn complete_sync_submit(
+    proc: &mut ProcessState,
+    cb: &CommandBuffer,
+    counts: [usize; 4],
+    gpu_written_buffers: Vec<u32>,
+    gpu_written_textures: Vec<u32>,
+    timings_us: (u64, u64),
+) -> Result<SubmitResult, String> {
+    let (sync_in_us, encode_us) = timings_us;
+    let t_wait = Instant::now();
+    proc.drain_in_flight()?;
+    let wait_res = cb.wait_until_completed();
+    let wait_us = u64::try_from(t_wait.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let (status, error) = match (wait_res, cb.status(), cb.error()) {
+        (Ok(()), CommandBufferStatus::Completed, _) => (4u32, 0u32),
+        _ => (5u32, 1u32),
+    };
+    if status != 4 {
+        return Ok(SubmitResult {
+            status,
+            error,
+            passes: counts[0],
+            draws: counts[1],
+            blits: counts[2],
+            dispatches: counts[3],
+            gpu_written_buffers: Vec::new(),
+            gpu_written_textures: Vec::new(),
+            sync_in_us,
+            encode_us,
+            wait_us,
+            sync_out_us: 0,
+        });
+    }
+    let t_sync_out = Instant::now();
+    for &buf_ref in &gpu_written_buffers {
+        if let Some(hosted) = proc.buffers.get_mut(&buf_ref) {
+            hosted
+                .sync_to_guest_shmem()
+                .map_err(|e| format!("sync_to_guest_shmem(buf_ref={buf_ref}) failed: {e}"))?;
+        }
+    }
+    let sync_out_us = u64::try_from(t_sync_out.elapsed().as_micros()).unwrap_or(u64::MAX);
+    Ok(SubmitResult {
+        status,
+        error,
+        passes: counts[0],
+        draws: counts[1],
+        blits: counts[2],
+        dispatches: counts[3],
+        gpu_written_buffers,
+        gpu_written_textures,
+        sync_in_us,
+        encode_us,
+        wait_us,
+        sync_out_us,
+    })
+}
+
+fn dedup_refs(refs: Vec<u32>) -> Vec<u32> {
+    let mut out = Vec::with_capacity(refs.len());
+    for r in refs {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn dedup_textures_with_parents(proc: &ProcessState, tex_refs: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(tex_refs.len());
+    for &tex_ref in tex_refs {
+        if !out.contains(&tex_ref) {
+            out.push(tex_ref);
+        }
+        let mut cur = tex_ref;
+        for _ in 0..8 {
+            let Some(parent) = proc.textures.get(&cur).and_then(|t| t.parent_ref) else {
+                break;
+            };
+            if !out.contains(&parent) {
+                out.push(parent);
+            }
+            cur = parent;
+        }
+    }
+    out
+}
+
+fn compute_get_bytes_len(
+    device: &Device,
+    hosted: &HostedTexture,
+    cmd: &decode::TextureRegionCmd,
+    max_bytes: u64,
+) -> Result<usize, String> {
+    if cmd.region.size.contains(&0) {
+        return Ok(0);
+    }
+    let info = device.texture_level_info(&TextureLevelQuery {
+        pixel_format: u64::from(hosted.descriptor.pixel_format.as_raw()),
+        width: u64::from(cmd.region.size[0]),
+        height: u64::from(cmd.region.size[1]),
+        depth: u64::from(cmd.region.size[2]),
+        array_length: 1,
+        level: 0,
+        planes: 0,
+    });
+    let image_span = info
+        .blocks_down
+        .saturating_sub(1)
+        .checked_mul(cmd.bytes_per_row)
+        .and_then(|s| s.checked_add(info.bytes_per_row))
+        .ok_or_else(|| "get_bytes: image byte span overflows u64".to_owned())?;
+    let span = info
+        .blocks_deep
+        .saturating_sub(1)
+        .checked_mul(cmd.bytes_per_image)
+        .and_then(|s| s.checked_add(image_span))
+        .ok_or_else(|| "get_bytes: total byte span overflows u64".to_owned())?;
+    if span > max_bytes {
+        return Err(format!(
+            "get_bytes: required {span} bytes exceeds max_bytes ({max_bytes})"
+        ));
+    }
+    if span > MAX_RESP_PAYLOAD as u64 {
+        return Err(format!(
+            "get_bytes: required {span} bytes exceeds MAX_RESP_PAYLOAD ({MAX_RESP_PAYLOAD})"
+        ));
+    }
+    usize::try_from(span).map_err(|_| format!("get_bytes: required {span} bytes exceeds usize"))
+}
