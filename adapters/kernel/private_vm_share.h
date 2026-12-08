@@ -76,9 +76,10 @@ static int share_region_at(uint64_t address,struct share_region *region)
 }
 static long share_uffd(void)
 {
-    /* No USER_MODE_ONLY: a process_vm_writev or kernel copy must also wait.
-     * This host requires CAP_SYS_PTRACE while unprivileged_userfaultfd=0. */
+    /* No USER_MODE_ONLY first; fall back to UFFD_USER_MODE_ONLY (bit 0) in
+     * rootless containers where vm.unprivileged_userfaultfd=0 denies -EPERM. */
     long fd=__linux_syscall(323,0x80000,0,0,0,0,0);
+    if(fd==-1)fd=__linux_syscall(323,0x80000|1,0,0,0,0,0);
     if(fd<0)return fd;
     struct share_api api={0xaa,SHARE_FEATURES,0};
     if(__linux_syscall(16,fd,0xc018aa3f,(long)&api,0,0,0)||
@@ -93,8 +94,9 @@ static int share_protect(long fd,uint64_t address,uint64_t size)
         !(reg.ioctls&(1ULL<<6))||
         __linux_syscall(16,fd,0xc018aa06,(long)&wp,0,0,0);
 }
-static int share_convert(uint64_t address,uint64_t size)
+static int share_convert(uint64_t address,uint64_t size,long *keep_fd_out)
 {
+    if(keep_fd_out)*keep_fd_out=-1;
     struct share_region region;
     if(!share_region_at(address,&region)||region.shared||
        (region.anonymous?(region.protection!=3&&region.protection!=1):region.protection!=1)||
@@ -125,6 +127,7 @@ static int share_convert(uint64_t address,uint64_t size)
     objects[slot]=(struct object){address,size,(int)__linux_syscall(SYS_GETPID,0,0,0,0,0,0),0,
         (region.protection==3)?7:region.protection,0,1,region.protection,0};
     result=0;
+    if(keep_fd_out){*keep_fd_out=fd;fd=-1;}
 done:
     /* Closing UFFD removes WP and wakes blocked writers on the new pages.
      * Before successful mremap every failure leaves the original mapping. */

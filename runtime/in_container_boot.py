@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+"""In-container boot supervisor executed inside `localhost/xsim-runtime` OCI containers."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import copy
+import json
+import os
+import plistlib
+import signal
+import subprocess
+import time
+import uuid
+from collections.abc import Sequence
+from pathlib import Path
+
+CONTAINER_SOCKET_MOUNT = "/run/xsim"
+CONTAINER_RUNTIME_MOUNT = "/ios-mount"
+CONTAINER_SESSION_MOUNT = "/var/lib/xsim/session"
+CONTAINER_PREFIX_MOUNT = "/var/lib/xsim/session/prefix"
+CONTAINER_CORESIM_MOUNT = "/var/lib/xsim/coresim"
+CONTAINER_PREPARED_MOUNT = "/var/lib/xsim/prepared"
+CONTAINER_OVERLAY_MOUNT = "/var/lib/xsim/overlay"
+CONTAINER_DYLD_CACHE_MOUNT = "/var/lib/xsim/dyld-cache"
+
+
+def darwin_path(container_path: str) -> str:
+    """Translate an absolute container path to its Darwin `/Volumes/SystemRoot` path."""
+    if not container_path.startswith("/"):
+        raise ValueError(f"Expected absolute container path, got {container_path!r}")
+    return f"/Volumes/SystemRoot{container_path}"
+
+SYSTEM_ACCOUNTS: tuple[tuple[str, str, dict[str, str]], ...] = (
+    (
+        "xsim",
+        "1000",
+        {
+            "passwd": "xsim:*:1000:1000:Host service account:/home/xsim:/bin/bash",
+            "master.passwd": "xsim:*:1000:1000::0:0:Host service account:/home/xsim:/bin/bash",
+            "group": "xsim:*:1000:",
+        },
+    ),
+    (
+        "_iconservices",
+        "240",
+        {
+            "passwd": "_iconservices:*:240:240:IconServices:/var/empty:/usr/bin/false",
+            "master.passwd": "_iconservices:*:240:240::0:0:IconServices:/var/empty:/usr/bin/false",
+            "group": "_iconservices:*:240:",
+        },
+    ),
+    (
+        "_trustd",
+        "282",
+        {
+            "passwd": "_trustd:*:282:282:Trust Evaluation Agent:/var/empty:/usr/bin/false",
+            "master.passwd": "_trustd:*:282:282::0:0:Trust Evaluation Agent:/var/empty:/usr/bin/false",
+            "group": "_trustd:*:282:",
+        },
+    ),
+    (
+        "_securityd",
+        "64",
+        {
+            "passwd": "_securityd:*:64:64:securityd:/var/empty:/usr/bin/false",
+            "master.passwd": "_securityd:*:64:64::0:0:securityd:/var/empty:/usr/bin/false",
+            "group": "_securityd:*:64:",
+        },
+    ),
+    (
+        "_distnote",
+        "241",
+        {
+            "passwd": "_distnote:*:241:241:DistNote:/var/empty:/usr/bin/false",
+            "master.passwd": "_distnote:*:241:241::0:0:DistNote:/var/empty:/usr/bin/false",
+            "group": "_distnote:*:241:",
+        },
+    ),
+    (
+        "_locationd",
+        "205",
+        {
+            "passwd": "_locationd:*:205:205:Location Services:/var/db/locationd:/usr/bin/false",
+            "master.passwd": "_locationd:*:205:205::0:0:Location Services:/var/db/locationd:/usr/bin/false",
+            "group": "_locationd:*:205:",
+        },
+    ),
+)
+
+REWRITTEN_BASE_JOBS = (
+    "com.apple.notifyd",
+    "com.apple.cfprefsd.xpc.daemon",
+    "com.apple.cfprefsd.xpc.daemon.system",
+    "com.apple.containermanagerd",
+    "com.apple.containermanagerd.system",
+    "com.apple.lsd",
+    "com.apple.diagnosticd",
+    "com.apple.mobile.installd",
+)
+
+CORE_SYMLINK_JOBS = (
+    "com.apple.systemstatusd",
+    "com.apple.iconservices.iconservicesagent",
+)
+
+DEFERRED_SYMLINK_JOBS = (
+    "com.apple.FileCoordination",
+    "com.apple.PosterBoard",
+    "com.apple.chronod",
+    "com.apple.pluginkit.pkd",
+)
+
+UI_JOBS = (
+    "com.apple.runningboardd",
+    "com.apple.backboardd",
+    "com.apple.SpringBoard",
+)
+
+DEVICE_DATA_DIRS = (
+    "tmp",
+    "var/run",
+    "Library/Logs",
+    "Library/Logs/DiagnosticReports",
+    "Library/Preferences/Logging",
+    "Library/Preferences/Logging/Subsystems",
+    "Library/MobileInstallation",
+    "Library/MobileInstallation/BackedUpState",
+    "Library/MobileInstallation/Journal",
+    "Library/MobileInstallation/LaunchServicesOperations",
+    "Library/Caches",
+    "Library/Logs/MobileInstallation",
+    "Library/Application Support/Simulator",
+    "var/db/com.apple.dt.automationmode",
+    "Containers",
+    "private/var/protected/trustd/private",
+    "Library/Keychains/Analytics",
+    "Library/Caches/locationd",
+    "private/var/root/Library/Caches/locationd",
+    "private/var/db/locationd",
+    "Library/Caches/GeoServices/Navd",
+)
+
+SIM_BRIDGE_DYLIBS = (
+    "XsimXPCShmemSim.dylib",
+    "XsimIOSurfaceHostSim.dylib",
+    "XsimHIDHostSim.dylib",
+    "XsimRuntimeHostInitSim.dylib",
+    "XsimCASoftwareSim.dylib",
+)
+
+RUNTIME_JOB_DIRS = ("System/Library/LaunchDaemons", "System/Library/LaunchAngels")
+
+
+def ensure_prefix_accounts(prefix: Path) -> list[str]:
+    """Idempotently populate UID 1000, Apple system accounts, resolv.conf, and iokitd override."""
+    etc_dir = prefix / "private/etc"
+    if not (etc_dir / "passwd").is_file():
+        subprocess.run(
+            ["darling", "--help"],
+            env={**os.environ, "DPREFIX": str(prefix)},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+
+    updated: list[str] = []
+    for account_name, account_id, entries in SYSTEM_ACCOUNTS:
+        for fname, entry in entries.items():
+            path = etc_dir / fname
+            if not path.is_file():
+                continue
+            text = path.read_text()
+            lines = text.splitlines()
+            exists = any(
+                len(parts := line.split(":")) > 2 and (parts[0] == account_name or parts[2] == account_id)
+                for line in lines
+            )
+            if not exists:
+                nl = "\n" if text and not text.endswith("\n") else ""
+                with path.open("a") as fh:
+                    fh.write(nl + entry + "\n")
+                updated.append(f"{fname}:{account_name}")
+
+    resolv_src = Path("/etc/resolv.conf")
+    resolv_dst = etc_dir / "resolv.conf"
+    if resolv_src.is_file():
+        src_bytes = resolv_src.read_bytes()
+        if resolv_dst.is_symlink():
+            resolv_dst.unlink()
+        if not resolv_dst.is_file() or resolv_dst.read_bytes() != src_bytes:
+            resolv_dst.write_bytes(src_bytes)
+            os.chmod(resolv_dst, 0o644)
+
+    for rel_run in ("var/run", "private/var/run"):
+        run_dir = prefix / rel_run
+        run_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(run_dir, 0o777)
+
+    overrides_path = prefix / "private/var/db/launchd.db/com.apple.launchd/overrides.plist"
+    overrides_path.parent.mkdir(parents=True, exist_ok=True)
+    existing: dict = {}
+    if overrides_path.is_file():
+        loaded = plistlib.loads(overrides_path.read_bytes())
+        if isinstance(loaded, dict):
+            existing = dict(loaded)
+    if existing.get("org.darlinghq.iokitd") != {"Disabled": True}:
+        existing["org.darlinghq.iokitd"] = {"Disabled": True}
+        overrides_path.write_bytes(plistlib.dumps(existing, sort_keys=False))
+        os.chmod(overrides_path, 0o644)
+
+    return updated
+
+
+def ensure_device_data(data_dir: Path) -> None:
+    """Create Simulator device data hierarchy idempotently."""
+    for rel in DEVICE_DATA_DIRS:
+        (data_dir / rel).mkdir(parents=True, exist_ok=True)
+    warning = data_dir / "var/run/memory_warning_simulation"
+    if not warning.exists():
+        warning.touch(mode=0o644)
+
+
+def resolve_job_plist(runtime_root: Path, label: str) -> Path:
+    """Locate original Apple LaunchDaemon/LaunchAngel plist under `runtime_root`."""
+    filename = f"{label}.plist"
+    for rel in RUNTIME_JOB_DIRS:
+        candidate = runtime_root / rel / filename
+        if candidate.is_file() or candidate.is_symlink():
+            return candidate
+    raise FileNotFoundError(f"Original job plist {filename} not found under {runtime_root}")
+
+
+def build_base_environment(
+    *,
+    runtime_root: Path,
+    coresim_root: Path,
+    manifest: dict,
+    data_darwin: str,
+    host_home_darwin: str,
+    udid: str,
+    dyld_cache_darwin: str | None,
+) -> dict[str, str]:
+    """Construct CoreSimulator-parity base simulator environment dictionary."""
+    overlay_darwin = darwin_path(CONTAINER_OVERLAY_MOUNT)
+    coresim_darwin = darwin_path(CONTAINER_CORESIM_MOUNT)
+    label = f"org.xsim.device.{udid}.launchd_sim"
+
+    env: dict[str, str] = {
+        "DYLD_ROOT_PATH": overlay_darwin,
+        "IPHONE_SIMULATOR_ROOT": overlay_darwin,
+        "SIMULATOR_ROOT": overlay_darwin,
+        "DYLD_FALLBACK_FRAMEWORK_PATH": f"{overlay_darwin}/System/Library/Frameworks",
+        "DYLD_FALLBACK_LIBRARY_PATH": f"{overlay_darwin}/usr/lib",
+        "PATH": ":".join(
+            f"{overlay_darwin}{suffix}"
+            for suffix in ("/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin")
+        ),
+        "HOME": data_darwin,
+        "CFFIXED_USER_HOME": data_darwin,
+        "SIMULATOR_SHARED_RESOURCES_DIRECTORY": data_darwin,
+        "IPHONE_SHARED_RESOURCES_DIRECTORY": data_darwin,
+        "TMPDIR": f"{data_darwin}/tmp/",
+        "SIMULATOR_UDID": udid,
+        "SIMULATOR_ARCHS": "x86_64",
+        "SIMULATOR_LOG_ROOT": f"{data_darwin}/Library/Logs",
+        "SIMULATOR_HOST_HOME": host_home_darwin,
+        "SIMULATOR_MEMORY_WARNINGS": f"{data_darwin}/var/run/memory_warning_simulation",
+        "XPC_SIMULATOR_LAUNCHD_NAME": label,
+        "LS_ENABLE_BUNDLE_LOCALIZATION_CACHING": "1",
+        "SIMULATOR_FRAMEBUFFER_FRAMEWORK": (
+            f"{coresim_darwin}/Library/Developer/PrivateFrameworks/CoreSimulator.framework"
+            "/Versions/A/Resources/Platforms/iphoneos/Library/PrivateFrameworks"
+            "/SimFramebuffer.framework/SimFramebuffer"
+        ),
+        "SIMULATOR_HID_SYSTEM_MANAGER": (
+            f"{coresim_darwin}/Library/Developer/PrivateFrameworks/CoreSimulator.framework"
+            "/Versions/A/Resources/Platforms/iphoneos/Library/Frameworks/SimulatorHID.framework"
+        ),
+        "SIMULATOR_RUNTIME_VERSION": str(manifest.get("runtime_version", "")),
+        "SIMULATOR_RUNTIME_BUILD_VERSION": str(manifest.get("runtime_build", "")),
+    }
+    if dyld_cache_darwin:
+        env["DYLD_SHARED_CACHE_DIR"] = dyld_cache_darwin
+        env["DYLD_SHARED_REGION"] = "use"
+
+    coresim_meta = manifest["coresim"]
+    profile_path = coresim_root / coresim_meta["device_profile_rel"]
+    profile = plistlib.loads(profile_path.read_bytes())
+    env["SIMULATOR_MAINSCREEN_WIDTH"] = str(profile["mainScreenWidth"])
+    env["SIMULATOR_MAINSCREEN_HEIGHT"] = str(profile["mainScreenHeight"])
+    env["SIMULATOR_MAINSCREEN_SCALE"] = str(profile["mainScreenScale"])
+    env["SIMULATOR_MODEL_IDENTIFIER"] = str(profile["modelIdentifier"])
+    if "productClass" in profile:
+        env["SIMULATOR_PRODUCT_CLASS"] = str(profile["productClass"])
+    if "mainScreenHeightDPI" in profile:
+        env["SIMULATOR_MAINSCREEN_PITCH"] = f"{float(profile['mainScreenHeightDPI']):f}"
+    caps_path = profile_path.with_name("capabilities.plist")
+    if caps_path.is_file():
+        env["SIMULATOR_CAPABILITIES"] = f"{coresim_darwin}/{caps_path.relative_to(coresim_root)}"
+    if profile.get("supportedFeaturesConditionalOnRuntime", {}).get("com.apple.carplay"):
+        ext = f"{data_darwin}/Library/Application Support/Simulator/extended_display.plist"
+        env["IPHONE_TVOUT_EXTENDED_PROPERTIES"] = ext
+        env["SIMULATOR_EXTENDED_DISPLAY_PROPERTIES"] = ext
+    for k, v in profile.get("environment", {}).items():
+        env[str(k)] = str(v)
+
+    device_name = str(profile.get("name", coresim_meta.get("device_type_name", "iPhone")))
+    env["SIMULATOR_DEVICE_NAME"] = device_name
+    cs_ver = str(coresim_meta.get("coresimulator_version", ""))
+    if cs_ver:
+        dt_name = str(coresim_meta.get("device_type_name", device_name))
+        env["SIMULATOR_VERSION_INFO"] = (
+            f"CoreSimulator {cs_ver} - Device: {device_name} ({udid.upper()}) - "
+            f"Runtime: iOS {env['SIMULATOR_RUNTIME_VERSION']} ({env['SIMULATOR_RUNTIME_BUILD_VERSION']}) - "
+            f"DeviceType: {dt_name}"
+        )
+    return env
+
+
+def stage_boot_configurations(
+    *,
+    session_dir: Path,
+    runtime_root: Path,
+    coresim_root: Path,
+    manifest: dict,
+    udid: str,
+    boot_profile: str,
+    dyld_cache_darwin: str | None,
+    debug_logs: bool,
+) -> dict[str, object]:
+    """Generate `config/`, `ui-config/`, and optional `deferred-config/` job plists."""
+    session_darwin = darwin_path(CONTAINER_SESSION_MOUNT)
+    overlay_darwin = darwin_path(CONTAINER_OVERLAY_MOUNT)
+    prepared_darwin = darwin_path(CONTAINER_PREPARED_MOUNT)
+    data_darwin = f"{session_darwin}/device/data"
+    logs_darwin = f"{session_darwin}/logs"
+    host_home_darwin = f"{session_darwin}/host-home"
+
+    base_env = build_base_environment(
+        runtime_root=runtime_root,
+        coresim_root=coresim_root,
+        manifest=manifest,
+        data_darwin=data_darwin,
+        host_home_darwin=host_home_darwin,
+        udid=udid,
+        dyld_cache_darwin=dyld_cache_darwin,
+    )
+
+    sim_inject = ":".join(
+        f"/Volumes/SystemRoot/usr/local/libexec/xsim/sim-bridge/{name}" for name in SIM_BRIDGE_DYLIBS
+    )
+    child_env = {
+        **base_env,
+        "DYLD_INSERT_LIBRARIES": sim_inject,
+        "XSIM_IOSURFACE_HOST_BRIDGE": "1",
+        "XSIM_CA_SOFTWARE_RENDERER": "1",
+    }
+    self_env = {
+        **child_env,
+        "XSIM_RUNTIME_HOST_INIT": "0",
+    }
+    if debug_logs:
+        self_env["ACTIVITY_LOG_STDERR"] = "1"
+        child_env["ACTIVITY_LOG_STDERR"] = "1"
+    else:
+        self_env["OS_ACTIVITY_MODE"] = "off"
+        child_env["OS_ACTIVITY_MODE"] = "off"
+
+    def write_rewritten_job(jobs_dir: Path, label: str, extra_env: dict[str, str]) -> None:
+        src = resolve_job_plist(runtime_root, label)
+        job = copy.deepcopy(plistlib.loads(src.read_bytes()))
+        if job.get("Label") != label:
+            raise ValueError(f"Unexpected Label in {src}: {job.get('Label')!r}")
+        job["RootedSimulatorPath"] = True
+        if "Program" in job:
+            job["Program"] = overlay_darwin + "/" + str(job["Program"]).lstrip("/")
+        if "ProgramArguments" in job and job["ProgramArguments"]:
+            job["ProgramArguments"][0] = overlay_darwin + "/" + str(job["ProgramArguments"][0]).lstrip("/")
+        merged = {**job.get("EnvironmentVariables", {}), **child_env, **extra_env}
+        merged.pop("OS_ACTIVITY_DT_MODE", None)
+        if debug_logs:
+            merged.pop("OS_ACTIVITY_MODE", None)
+            merged["ACTIVITY_LOG_STDERR"] = "1"
+            merged["OBJC_PRINT_EXCEPTIONS"] = "YES"
+            merged["OBJC_PRINT_EXCEPTION_THROW"] = "YES"
+        else:
+            merged["OS_ACTIVITY_MODE"] = "off"
+        job["EnvironmentVariables"] = merged
+        job["StandardOutPath"] = f"{logs_darwin}/{label}.stdout.log"
+        job["StandardErrorPath"] = f"{logs_darwin}/{label}.stderr.log"
+        dst = jobs_dir / f"{label}.plist"
+        dst.write_bytes(plistlib.dumps(job, sort_keys=False))
+        os.chmod(dst, 0o644)
+
+    def write_symlink_job(jobs_dir: Path, label: str) -> None:
+        src = resolve_job_plist(runtime_root, label)
+        dst = jobs_dir / f"{label}.plist"
+        dst.unlink(missing_ok=True)
+        # Relative target preserves Darling's `/Volumes/SystemRoot` root translation.
+        dst.symlink_to(os.path.relpath(src.resolve(), jobs_dir.resolve()))
+
+    config_dir = session_dir / "config"
+    config_jobs = config_dir / "jobs"
+    ui_config_dir = session_dir / "ui-config"
+    ui_jobs = ui_config_dir / "jobs"
+    deferred_dir = session_dir / "deferred-config"
+    deferred_jobs = deferred_dir / "jobs"
+
+    for d in (config_jobs, ui_jobs, deferred_jobs):
+        d.mkdir(parents=True, exist_ok=True)
+        for old in d.iterdir():
+            old.unlink(missing_ok=True)
+
+    for label in REWRITTEN_BASE_JOBS:
+        write_rewritten_job(config_jobs, label, {"XSIM_RUNTIME_HOST_INIT": "0"})
+
+    base_symlinks = list(CORE_SYMLINK_JOBS)
+    if boot_profile == "full":
+        base_symlinks.extend(DEFERRED_SYMLINK_JOBS)
+    else:
+        for label in DEFERRED_SYMLINK_JOBS:
+            write_symlink_job(deferred_jobs, label)
+    for label in base_symlinks:
+        write_symlink_job(config_jobs, label)
+
+    for label in UI_JOBS:
+        write_rewritten_job(ui_jobs, label, {"XSIM_RUNTIME_HOST_INIT": "1"})
+
+    sim_label = f"org.xsim.device.{udid}.launchd_sim"
+    bootstrap_plist = {
+        "Bootstrap": {
+            "Self": self_env,
+            "Child": child_env,
+            "Paths": [f"{session_darwin}/config/jobs"],
+            "SimulatorRuntimeRoot": overlay_darwin,
+        },
+        "LogAllBootstrapErrors": bool(debug_logs),
+        "LogToFlatFile": bool(debug_logs),
+    }
+    (config_dir / "launchd_bootstrap.plist").write_bytes(plistlib.dumps(bootstrap_plist, sort_keys=False))
+    os.chmod(config_dir / "launchd_bootstrap.plist", 0o644)
+
+    parent_job = {
+        "Label": sim_label,
+        "MachServices": {sim_label: True},
+        "LaunchOnlyOnce": True,
+        "RunAtLoad": True,
+        "ProgramArguments": [
+            "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers/bootstrap-numeric-exec",
+            f"{overlay_darwin}/sbin/launchd_sim_trampoline",
+            f"{overlay_darwin}/sbin/launchd_sim",
+            f"{session_darwin}/config/launchd_bootstrap.plist",
+        ],
+        "EnvironmentVariables": {
+            "HOME": data_darwin,
+            "TMPDIR": f"{data_darwin}/tmp/",
+            "XPC_SIMULATOR_LAUNCHD_NAME": sim_label,
+            "DYLD_INSERT_LIBRARIES": f"{prepared_darwin}/bridges/XsimBootstrapSpawn.dylib",
+        },
+        "WorkingDirectory": data_darwin,
+        "StandardOutPath": f"{data_darwin}/Library/Logs/launchd_sim.stdout.log",
+        "StandardErrorPath": f"{data_darwin}/Library/Logs/launchd_sim.stderr.log",
+    }
+    (config_dir / "parent-job.plist").write_bytes(plistlib.dumps(parent_job, sort_keys=False))
+    os.chmod(config_dir / "parent-job.plist", 0o644)
+
+    return {
+        "udid": udid,
+        "sim_label": sim_label,
+        "overlay_darwin": overlay_darwin,
+        "session_darwin": session_darwin,
+        "data_darwin": data_darwin,
+        "boot_profile": boot_profile,
+        "self_env": self_env,
+        "child_env": child_env,
+        "deferred_jobs": list(DEFERRED_SYMLINK_JOBS) if boot_profile == "fast" else [],
+    }
+
+
+def run_darling(
+    prefix: Path,
+    *args: str,
+    env_extra: dict[str, str] | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["DPREFIX"] = str(prefix)
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(["darling", *args], env=env, check=check, capture_output=True, text=True)
+
+
+def wait_for_log_marker(log_path: Path, marker: str, timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if log_path.is_file():
+            content = log_path.read_text(errors="replace")
+            if marker in content:
+                return
+        time.sleep(0.01)
+    tail = log_path.read_text(errors="replace")[-1000:] if log_path.is_file() else "<missing>"
+    raise TimeoutError(f"Timed out waiting for {marker!r} in {log_path}; tail={tail!r}")
+
+
+def start_host_services(
+    *,
+    prefix: Path,
+    logs_dir: Path,
+    logs_darwin: str,
+    width: int,
+    height: int,
+    scale: int,
+    refresh_centihz: int,
+) -> dict[str, float]:
+    """Start `iosurface-remote-server`, `sfb-listener`, and `indigo-input-bridge` in parallel."""
+    display_bin = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
+    socket_darwin = darwin_path(CONTAINER_SOCKET_MOUNT)
+    coresim_darwin = darwin_path(CONTAINER_CORESIM_MOUNT)
+    host_sfb = (
+        f"{coresim_darwin}/Library/Developer/PrivateFrameworks/CoreSimulator.framework"
+        "/Versions/A/Frameworks/SimFramebuffer.framework/Versions/A/SimFramebuffer"
+    )
+    launchctl_ctx = f"{display_bin}/launchctl-context"
+
+    services = [
+        (
+            "iosurface-remote-server",
+            "org.xsim.display.iosurface-remote-server",
+            "IOSurface.Remote ready",
+            [
+                "XSIM_HOST_BOOTSTRAP_CONTEXT=inherited",
+                "DYLD_FORCE_FLAT_NAMESPACE=1",
+                f"DYLD_FRAMEWORK_PATH={display_bin}",
+                f"DYLD_LIBRARY_PATH={display_bin}",
+                "XSIM_HOST_XPC_STRING_WIRE=1",
+                "XSIM_IOSURFACE_QUIET=1",
+                "DYLD_INSERT_LIBRARIES=" + ":".join(
+                    f"{display_bin}/{lib}"
+                    for lib in ("XsimUlock.dylib", "XsimXPCShmem.dylib", "XsimXPCStringWire.dylib")
+                ),
+            ],
+            [f"{display_bin}/iosurface-remote-server", "--service", "com.apple.IOSurface.Remote"],
+        ),
+        (
+            "sfb-listener",
+            "org.xsim.display.sfb-listener",
+            "presentation listener ready",
+            [
+                "XSIM_HOST_BOOTSTRAP_CONTEXT=inherited",
+                "DYLD_FORCE_FLAT_NAMESPACE=1",
+                f"DYLD_FRAMEWORK_PATH={display_bin}",
+                f"DYLD_LIBRARY_PATH={display_bin}",
+                "SIMULATOR_FRAMEBUFFER_FRAMEWORK=1",
+                "DYLD_INSERT_LIBRARIES=" + ":".join(
+                    f"{display_bin}/{lib}"
+                    for lib in ("XsimLog.dylib", "XsimWeakMap.dylib", "XsimFence.dylib", "XsimUlock.dylib")
+                ),
+            ],
+            [
+                f"{display_bin}/sfb-listener",
+                "com.apple.CoreSimulator.SimFramebufferServer",
+                f"{socket_darwin}/display.sock",
+                "--runtime",
+                "--width",
+                str(width),
+                "--height",
+                str(height),
+                "--scale",
+                str(scale),
+                "--refresh-centihz",
+                str(refresh_centihz),
+                "--display-name",
+                "LCD",
+                "--trace-origin",
+                "0",
+                "--apple-library",
+                host_sfb,
+            ],
+        ),
+        (
+            "indigo-input-bridge",
+            "org.xsim.display.indigo-input-bridge",
+            "registration listener ready",
+            [
+                "XSIM_HOST_BOOTSTRAP_CONTEXT=inherited",
+                "DYLD_FORCE_FLAT_NAMESPACE=1",
+                f"DYLD_FRAMEWORK_PATH={display_bin}",
+                f"DYLD_LIBRARY_PATH={display_bin}",
+            ],
+            [f"{display_bin}/indigo-input-bridge", f"{socket_darwin}/input.sock"],
+        ),
+    ]
+
+    timings: dict[str, float] = {}
+
+    def _submit_and_wait(name: str, label: str, marker: str, env_list: list[str], cmd_args: list[str]) -> float:
+        t0 = time.monotonic()
+        log_path = logs_dir / f"{name}.log"
+        log_path.unlink(missing_ok=True)
+        darwin_log = f"{logs_darwin}/{name}.log"
+        res = run_darling(
+            prefix,
+            "shell",
+            launchctl_ctx,
+            "submit",
+            "-l",
+            label,
+            "-o",
+            darwin_log,
+            "-e",
+            darwin_log,
+            "--",
+            "/usr/bin/env",
+            *env_list,
+            *cmd_args,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Failed to submit {name} (rc={res.returncode}): stdout={res.stdout!r} stderr={res.stderr!r}"
+            )
+        wait_for_log_marker(log_path, marker, timeout=20.0)
+        return round((time.monotonic() - t0) * 1000.0, 2)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(services)) as pool:
+        futs = {pool.submit(_submit_and_wait, *svc): svc[0] for svc in services}
+        for fut in futs:
+            timings[futs[fut]] = fut.result()
+    return timings
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--boot-profile", choices=("fast", "full"), default="fast")
+    parser.add_argument("--udid", default=None)
+    parser.add_argument("--debug-logs", action="store_true")
+    parser.add_argument("--refresh-centihz", type=int, default=6000)
+    args = parser.parse_args(argv)
+
+    t_start = time.monotonic()
+    phases: dict[str, float] = {}
+
+    session_dir = Path(CONTAINER_SESSION_MOUNT)
+    prefix = Path(CONTAINER_PREFIX_MOUNT)
+    runtime_root = Path(CONTAINER_RUNTIME_MOUNT)
+    prepared_dir = Path(CONTAINER_PREPARED_MOUNT)
+    overlay_dir = Path(CONTAINER_OVERLAY_MOUNT)
+    coresim_root = Path(CONTAINER_CORESIM_MOUNT)
+    dyld_cache_dir = Path(CONTAINER_DYLD_CACHE_MOUNT)
+    socket_dir = Path(CONTAINER_SOCKET_MOUNT)
+
+    for req in (runtime_root, prepared_dir, overlay_dir, coresim_root, socket_dir):
+        if not req.is_dir():
+            raise FileNotFoundError(f"Required container mount absent: {req}")
+
+    manifest = json.loads((prepared_dir / "prepared-manifest.json").read_text())
+    dyld_cache_darwin = (
+        darwin_path(CONTAINER_DYLD_CACHE_MOUNT)
+        if (dyld_cache_dir / "dyld_sim_shared_cache_x86_64").is_file()
+        else None
+    )
+
+    device_dir = session_dir / "device"
+    data_dir = device_dir / "data"
+    logs_dir = session_dir / "logs"
+    host_home_dir = session_dir / "host-home"
+    device_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    host_home_dir.mkdir(parents=True, exist_ok=True)
+
+    id_path = device_dir / "device.json"
+    if args.udid:
+        udid = str(uuid.UUID(args.udid))
+    elif id_path.is_file():
+        udid = str(uuid.UUID(json.loads(id_path.read_text())["device_udid"]))
+    else:
+        udid = str(uuid.uuid4())
+    id_path.write_text(json.dumps({"device_udid": udid}, indent=2) + "\n")
+
+    # 1. Pre-darlingserver prefix setup + device directories + job plists
+    accounts_updated = ensure_prefix_accounts(prefix)
+    ensure_device_data(data_dir)
+    staged = stage_boot_configurations(
+        session_dir=session_dir,
+        runtime_root=runtime_root,
+        coresim_root=coresim_root,
+        manifest=manifest,
+        udid=udid,
+        boot_profile=args.boot_profile,
+        dyld_cache_darwin=dyld_cache_darwin,
+        debug_logs=args.debug_logs,
+    )
+    device_owned_stamp = data_dir / ".xsim-owned"
+    if not device_owned_stamp.exists():
+        subprocess.run(["chown", "-R", "1000:1000", str(device_dir)], check=True)
+        device_owned_stamp.write_text("1\n")
+        subprocess.run(["chown", "1000:1000", str(device_owned_stamp)], check=True)
+    for owned_root in (
+        session_dir / "config",
+        session_dir / "ui-config",
+        session_dir / "deferred-config",
+        logs_dir,
+        host_home_dir,
+    ):
+        subprocess.run(["chown", "-R", "1000:1000", str(owned_root)], check=True)
+    phases["prepare_stage_ms"] = round((time.monotonic() - t_start) * 1000.0, 2)
+
+    # 2. Prepare /private/var/tmp on host FS and start darlingserver
+    t_srv = time.monotonic()
+    prefix_tmp = prefix / "private/var/tmp"
+    prefix_tmp.mkdir(parents=True, exist_ok=True)
+    os.chmod(prefix_tmp, 0o1777)
+    res_srv = run_darling(prefix, "shell", "/usr/bin/true", check=False)
+    if res_srv.returncode != 0:
+        raise RuntimeError(
+            f"darlingserver readiness check failed: rc={res_srv.returncode} err={res_srv.stderr!r}"
+        )
+    phases["darlingserver_ready_ms"] = round((time.monotonic() - t_srv) * 1000.0, 2)
+
+    # 3. Start host Mach receivers and load parent launchd_sim job in parallel
+    t_host = time.monotonic()
+    self_env = staged["self_env"]
+    assert isinstance(self_env, dict)
+
+    def _load_parent() -> float:
+        t_lp = time.monotonic()
+        res_load = run_darling(
+            prefix,
+            "shell",
+            "/bin/launchctl",
+            "load",
+            f"{staged['session_darwin']}/config/parent-job.plist",
+            check=False,
+        )
+        if res_load.returncode != 0:
+            raise RuntimeError(f"launchctl load parent-job failed: {res_load.stderr!r}")
+        return round((time.monotonic() - t_lp) * 1000.0, 2)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fut_host = pool.submit(
+            start_host_services,
+            prefix=prefix,
+            logs_dir=logs_dir,
+            logs_darwin=f"{staged['session_darwin']}/logs",
+            width=int(self_env["SIMULATOR_MAINSCREEN_WIDTH"]),
+            height=int(self_env["SIMULATOR_MAINSCREEN_HEIGHT"]),
+            scale=int(float(self_env["SIMULATOR_MAINSCREEN_SCALE"])),
+            refresh_centihz=args.refresh_centihz,
+        )
+        fut_parent = pool.submit(_load_parent)
+        host_svc_timings = fut_host.result()
+        phases["load_parent_ms"] = fut_parent.result()
+    phases["host_services_ms"] = round((time.monotonic() - t_host) * 1000.0, 2)
+
+    t_reg = time.monotonic()
+    liblaunch_sim = f"{staged['overlay_darwin']}/usr/lib/system/host/liblaunch_sim.dylib"
+    helpers_darwin = "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers"
+    res_reg = run_darling(
+        prefix,
+        "shell",
+        "/usr/bin/env",
+        "XSIM_BOOTSTRAP_REGISTRAR_EUID=1000",
+        f"{helpers_darwin}/bootstrap-host-rendezvous",
+        "register-parent",
+        liblaunch_sim,
+        str(staged["sim_label"]),
+        check=False,
+    )
+    if res_reg.returncode != 0:
+        raise RuntimeError(f"register-parent failed: {res_reg.stdout!r} {res_reg.stderr!r}")
+    phases["register_host_ms"] = round((time.monotonic() - t_reg) * 1000.0, 2)
+
+    t_imp = time.monotonic()
+    sorted_env = [f"{k}={v}" for k, v in sorted(self_env.items())]
+    res_imp = run_darling(
+        prefix,
+        "shell",
+        "/usr/bin/env",
+        "-i",
+        "XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1",
+        f"{helpers_darwin}/bootstrap-numeric-exec",
+        f"{helpers_darwin}/bootstrap-runtime-launch",
+        liblaunch_sim,
+        str(staged["sim_label"]),
+        str(staged["data_darwin"]),
+        f"{staged['session_darwin']}/logs/import.stdout.log",
+        f"{staged['session_darwin']}/logs/import.stderr.log",
+        f"{staged['overlay_darwin']}/bin/launchctl",
+        "bootstrap",
+        "system",
+        f"{staged['session_darwin']}/ui-config/jobs",
+        "--",
+        *sorted_env,
+        check=False,
+    )
+    if res_imp.returncode != 0:
+        raise RuntimeError(f"import-ui failed: {res_imp.stdout!r} {res_imp.stderr!r}")
+    phases["import_ui_ms"] = round((time.monotonic() - t_imp) * 1000.0, 2)
+    phases["total_in_container_launch_ms"] = round((time.monotonic() - t_start) * 1000.0, 2)
+
+    phases_file = session_dir / "boot-phases.json"
+    phases_file.write_text(
+        json.dumps(
+            {
+                "boot_profile": args.boot_profile,
+                "accounts_updated": accounts_updated,
+                "phases_ms": phases,
+                "host_services_ms": host_svc_timings,
+                "deferred_jobs": staged["deferred_jobs"],
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    print("XSIM_BOOT_DISPATCHED", json.dumps(phases), flush=True)
+
+    stopping = False
+
+    def _on_signal(_signum: int, _frame: object) -> None:
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    home_ready_marker = session_dir / "home-ready"
+    deferred_loaded = False
+    while not stopping:
+        if (
+            args.boot_profile == "fast"
+            and not deferred_loaded
+            and staged["deferred_jobs"]
+            and home_ready_marker.is_file()
+        ):
+            deferred_loaded = True
+            t_def = time.monotonic()
+            res_def = run_darling(
+                prefix,
+                "shell",
+                "/usr/bin/env",
+                "-i",
+                "XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1",
+                f"{helpers_darwin}/bootstrap-numeric-exec",
+                f"{helpers_darwin}/bootstrap-runtime-launch",
+                liblaunch_sim,
+                str(staged["sim_label"]),
+                str(staged["data_darwin"]),
+                f"{staged['session_darwin']}/logs/deferred.stdout.log",
+                f"{staged['session_darwin']}/logs/deferred.stderr.log",
+                f"{staged['overlay_darwin']}/bin/launchctl",
+                "bootstrap",
+                "system",
+                f"{staged['session_darwin']}/deferred-config/jobs",
+                "--",
+                *sorted_env,
+                check=False,
+            )
+            phases["deferred_jobs_ms"] = round((time.monotonic() - t_def) * 1000.0, 2)
+            phases["deferred_rc"] = res_def.returncode
+            phases_file.write_text(
+                json.dumps(
+                    {
+                        "boot_profile": args.boot_profile,
+                        "accounts_updated": accounts_updated,
+                        "phases_ms": phases,
+                        "host_services_ms": host_svc_timings,
+                        "deferred_jobs": staged["deferred_jobs"],
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        time.sleep(0.1)
+
+    run_darling(prefix, "shutdown", env_extra={"XSIM_FAST_SHUTDOWN": "1"}, check=False)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -190,7 +190,7 @@ sha256 = "fed6cc7648be10fbc96216b17b6d952f08ae70c3feec3134242318aca8ae5b71"
 [[files]]
 path = "kernel/anonymous_vm.c"
 group = "kernel"
-sha256 = "179242ce9afe5686747fabe29f70e311879c378559180a01c6fe2cea71353240"
+sha256 = "646433aeda2b2e1bda3210ddccc15b7c5421a8cd0368e9a18f5526f606f09df9"
 
 [[files]]
 path = "kernel/anonymous_vm_forward.S"
@@ -400,7 +400,7 @@ sha256 = "cf8314d5a74e5607a23d5e0b03798d5378c43eff4e533f29b89476b10f53dd0a"
 [[files]]
 path = "kernel/private_vm_share.h"
 group = "kernel"
-sha256 = "f9fb38f6a7711994645874412a82b9c3e9f76d23a7d124ea8fa8b2e2865face4"
+sha256 = "2d8e292726bff159e398d2ce4c84bc7207ba03d48ad54bfc745a2de38abde29c"
 
 [[files]]
 path = "kernel/proc_info.c"

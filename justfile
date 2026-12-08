@@ -1,0 +1,35 @@
+# Print the list of available tasks
+default:
+    just --list
+
+# Type check Python tooling
+typecheck:
+    uv run ty check
+
+# Lint Python tooling
+lint:
+    uv run ruff check
+
+# Format Python tooling
+format:
+    uv run ruff format
+
+# Fix Python lint and formatting issues
+fix:
+    uv run ruff format
+    uv run ruff check --fix
+
+# Run Python unit tests
+py-test:
+    uv run python -m unittest discover -s oci -p 'test_*.py' -v
+    uv run python -m unittest discover -s runtime -p 'test_*.py' -v
+
+# Check Rust workspace formatting, lints, and tests offline
+rust-check:
+    cargo fmt --check
+    cargo check --workspace --all-targets --offline
+    cargo clippy --workspace --all-targets --offline -- -D warnings
+    cargo test --workspace --offline
+
+# Run full offline verification suite
+check: typecheck lint py-test rust-check

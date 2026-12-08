@@ -11,10 +11,10 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Iterable, Sequence
 
 DEFAULT_MIN_FREE_GIB = 20
 DEFAULT_BUILDER_TAG = "xsim-builder:24.04"
@@ -197,7 +197,7 @@ set -euo pipefail
 
 JOBS={jobs}
 rm -rf /out/apfs-fuse /out/xsim_configd_host /out/darling-rootfs
-mkdir -p /out/darling-rootfs /work/build-apfs /work/build-darling /work/net
+mkdir -p /out/darling-rootfs /work/build-apfs /work/build-darling /work/build-adapters
 
 echo "[1/3] Building apfs-fuse..."
 mkdir -p /work/build-darling /work/build-adapters
@@ -282,8 +282,12 @@ def build_staged_artifacts(
     ]
     if engine == "podman":
         cmd.append("--userns=keep-id")
+    build_apfs_dir = work_dir / "build-apfs"
     build_darling_dir = work_dir / "build-darling"
+    build_adapters_dir = work_dir / "build-adapters"
+    build_apfs_dir.mkdir(parents=True, exist_ok=True)
     build_darling_dir.mkdir(parents=True, exist_ok=True)
+    build_adapters_dir.mkdir(parents=True, exist_ok=True)
     cmd.extend(
         [
             "-e",
@@ -299,7 +303,11 @@ def build_staged_artifacts(
             "-v",
             f"{BUILD_ADAPTERS_SCRIPT}:/work/build_adapters.py:ro",
             "-v",
+            f"{build_apfs_dir}:/work/build-apfs:rw",
+            "-v",
             f"{build_darling_dir}:/work/build-darling:rw",
+            "-v",
+            f"{build_adapters_dir}:/work/build-adapters:rw",
             "-v",
             f"{build_script}:/work/build_inside_container.sh:ro",
             "-v",
@@ -476,7 +484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     receipt = {
         "schema_version": 1,
         "milestone": milestone,
-        "built_at_utc": datetime.now(timezone.utc).isoformat(),
+        "built_at_utc": datetime.now(UTC).isoformat(),
         "engine": args.engine,
         "builder_tag": args.builder_tag,
         "runtime_tag": args.tag,

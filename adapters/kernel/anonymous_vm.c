@@ -24,6 +24,7 @@ extern void xsim_raw__kernelrpc_mach_vm_deallocate(void);
 #define XSIM_VM_DEALLOCATE_ENTRY ((uintptr_t)__linux_syscall+XSIM_VM_DEALLOCATE_MIG_DELTA)
 #endif
 extern uint32_t mach_task_self_;
+extern int mach_port_deallocate(uint32_t,uint32_t);
 extern int xsim_original_mach_vm_map(uint32_t,uint64_t *,uint64_t,uint64_t,int,uint32_t,uint64_t,int,int,int,int);
 extern int xsim_original_mach_make_memory_entry_64(uint32_t,uint64_t *,uint64_t,int,uint32_t *,uint32_t);
 extern int xsim_original_mach_vm_protect(uint32_t,uint64_t,uint64_t,int,int);
@@ -95,6 +96,41 @@ static void forget(uint64_t address,uint64_t size)
 #include "memory_entry_share.h"
 #include "private_vm_share.h"
 static struct share_snapshot fork_snapshots[COUNT];
+static char *xsim_append_hex(char *cursor,uint64_t v)
+{
+    char buf[16];int n=0;
+    do{buf[n++]="0123456789abcdef"[v&0xf];v>>=4;}while(v);
+    while(n)*cursor++=buf[--n];
+    return cursor;
+}
+static void xsim_maybe_register_shared_backing(uint32_t task,uint64_t allocated,uint64_t rounded,int current)
+{
+    static atomic_int map_files_state=0;
+    int state=atomic_load_explicit(&map_files_state,memory_order_acquire);
+    if(state==1)return;
+    if(state==0){
+        char path[96],*p=path;
+        const char *pre="/proc/self/map_files/";
+        while(*pre)*p++=*pre++;
+        p=xsim_append_hex(p,allocated);
+        *p++='-';
+        p=xsim_append_hex(p,allocated+rounded);
+        *p='\0';
+        long probe=__linux_syscall(SYS_OPENAT,-100,(long)path,0x80000,0,0,0);
+        if(probe>=0){
+            __linux_syscall(SYS_CLOSE,probe,0,0,0,0,0);
+            atomic_store_explicit(&map_files_state,1,memory_order_release);
+            return;
+        }
+        if(probe!=-1&&probe!=-13)return;
+        atomic_store_explicit(&map_files_state,-1,memory_order_release);
+    }
+    if(!(current&1))__linux_syscall(SYS_MPROTECT,(long)allocated,PAGE,(long)(current|1),0,0,0);
+    uint64_t sz=PAGE;uint32_t tmp_port=0;
+    if(!xsim_original_mach_make_memory_entry_64(task,&sz,allocated,0x400001,&tmp_port,0)&&tmp_port)
+        mach_port_deallocate(task,tmp_port);
+    if(!(current&1))__linux_syscall(SYS_MPROTECT,(long)allocated,PAGE,(long)current,0,0,0);
+}
 int xsim_mach_vm_map(uint32_t task,uint64_t *address,uint64_t size,uint64_t mask,
     int flags,uint32_t object,uint64_t offset,int copy,int current,int maximum,int inheritance)
 {
@@ -259,8 +295,9 @@ int xsim_mach_vm_map(uint32_t task,uint64_t *address,uint64_t size,uint64_t mask
         __linux_syscall(SYS_CLOSE,fd,0,0,0,0,0);unlock(token);return K_RESOURCE_SHORTAGE;
     }
     long allocated=__linux_syscall(SYS_MMAP,(long)(hint&~(uint64_t)(PAGE-1)),(long)rounded,current,MAP_SHARED,fd,0);
+    if(allocated<0&&allocated>=-4095){__linux_syscall(SYS_CLOSE,fd,0,0,0,0,0);unlock(token);return K_RESOURCE_SHORTAGE;}
+    xsim_maybe_register_shared_backing(task,(uint64_t)allocated,rounded,current);
     __linux_syscall(SYS_CLOSE,fd,0,0,0,0,0);
-    if(allocated<0&&allocated>=-4095){unlock(token);return K_RESOURCE_SHORTAGE;}
     if(__linux_syscall(SYS_MADVISE,allocated,(long)rounded,MADV_DONTFORK,0,0,0)){
         __linux_syscall(SYS_MUNMAP,allocated,(long)rounded,0,0,0,0);unlock(token);return K_NOT_SUPPORTED;
     }
@@ -291,8 +328,10 @@ int xsim_mach_make_memory_entry_64(uint32_t task,uint64_t *size,uint64_t offset,
         else if(requested&&requested<=SHARE_LIMIT&&offset<=UINT64_MAX-requested-(PAGE-1)){
             uint64_t base=offset&~(uint64_t)(PAGE-1);
             uint64_t extent=((offset+requested+PAGE-1)&~(uint64_t)(PAGE-1))-base;
-            result=share_convert(base,extent);
+            long keep_fd=-1;
+            result=share_convert(base,extent,&keep_fd);
             if(!result)result=xsim_original_mach_make_memory_entry_64(task,size,offset,permission,handle,parent);
+            if(keep_fd>=0)__linux_syscall(SYS_CLOSE,keep_fd,0,0,0,0,0);
         }
     }
     unlock(token);return result;

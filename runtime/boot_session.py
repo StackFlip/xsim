@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""Host-side OCI session orchestrator verifying real cold/warm boot and Tier-2 standby resume."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Sequence
+from dataclasses import asdict
+from pathlib import Path
+
+RUNTIME_DIR = Path(__file__).resolve().parent
+REPO_ROOT = RUNTIME_DIR.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from runtime.common import (  # noqa: E402
+    CONTAINER_BOOT_SCRIPT_MOUNT,
+    CONTAINER_CORESIM_MOUNT,
+    CONTAINER_DYLD_CACHE_MOUNT,
+    CONTAINER_OVERLAY_MOUNT,
+    CONTAINER_PREFIX_MOUNT,
+    CONTAINER_PREPARED_MOUNT,
+    CONTAINER_RUNTIME_MOUNT,
+    CONTAINER_SESSION_MOUNT,
+    CONTAINER_SOCKET_MOUNT,
+    DEFAULT_IMAGE,
+    DEFAULT_MIN_FREE_GIB,
+    build_oci_run_argv,
+    check_disk_floor,
+)
+from runtime.frame_receiver import FrameReceiverServer  # noqa: E402
+from runtime.prepare_runtime import compile_iokit_power_bridge  # noqa: E402
+
+
+def sanitize_power_owner(name: str) -> str:
+    """Sanitize `--owner` for `iokit-power-bridge` (1-32 chars of `[a-z0-9-]`)."""
+    cleaned = "".join(ch if ("a" <= ch <= "z" or "0" <= ch <= "9" or ch == "-") else "-" for ch in name.lower())
+    cleaned = cleaned.strip("-")[:32].strip("-")
+    return cleaned or "xsim"
+
+
+def ensure_iokit_power_bridge_binary(manifest: dict, out_dir: Path) -> Path:
+    """Locate prepared `iokit-power-bridge` or compile it lazily into `out_dir`."""
+    meta = manifest.get("bridges", {}).get("iokit_power_bridge")
+    if isinstance(meta, dict):
+        raw = meta.get("path")
+        if raw:
+            candidate = Path(str(raw))
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+    target = out_dir / "iokit-power-bridge"
+    if target.is_file() and os.access(target, os.X_OK):
+        return target
+    compile_iokit_power_bridge(target)
+    return target
+
+
+def build_session_container_argv(
+    *,
+    engine: str,
+    image: str,
+    session_id: str,
+    prepared_dir: Path,
+    session_dir: Path,
+    socket_dir: Path,
+    boot_profile: str = "fast",
+    debug_logs: bool = False,
+    refresh_centihz: int = 6000,
+    udid: str | None = None,
+) -> list[str]:
+    """Build exact Podman/Docker detached container command from `prepared-manifest.json`."""
+    prepared_dir = Path(prepared_dir).resolve()
+    manifest = json.loads((prepared_dir / "prepared-manifest.json").read_text())
+    runtime_root = Path(manifest["runtime_root"])
+    coresim_root = Path(manifest["coresim"]["coresim_root"])
+    overlay_dir = Path(manifest["overlay"]["overlay_dir"])
+    catalog = manifest["catalog"]
+    dyld_info = manifest.get("dyld_cache")
+
+    mounts: list[tuple[Path | str, str, str]] = [
+        (socket_dir, CONTAINER_SOCKET_MOUNT, "rw"),
+        (runtime_root, CONTAINER_RUNTIME_MOUNT, "ro"),
+        (overlay_dir, CONTAINER_OVERLAY_MOUNT, "ro"),
+        (runtime_root / "Applications", f"{CONTAINER_OVERLAY_MOUNT}/Applications", "ro"),
+        (prepared_dir, CONTAINER_PREPARED_MOUNT, "ro"),
+        (coresim_root, CONTAINER_CORESIM_MOUNT, "ro"),
+        (session_dir, CONTAINER_SESSION_MOUNT, "rw"),
+        (RUNTIME_DIR / "in_container_boot.py", CONTAINER_BOOT_SCRIPT_MOUNT, "ro"),
+    ]
+    if dyld_info and dyld_info.get("path"):
+        mounts.append((Path(dyld_info["path"]), CONTAINER_DYLD_CACHE_MOUNT, "ro"))
+
+    env_vars = [
+        ("DPREFIX", CONTAINER_PREFIX_MOUNT),
+        ("XSIM_CATALOG_PATH", f"{CONTAINER_PREPARED_MOUNT}/catalog/server.v2.tsv"),
+        ("XSIM_CATALOG_SHA", str(catalog["catalog_sha256"])),
+        ("XSIM_ENTITLEMENTS_PATH", f"{CONTAINER_PREPARED_MOUNT}/catalog/entitlements.bin"),
+        ("XSIM_ENTITLEMENTS_SHA", str(catalog["entitlements_sha256"])),
+        ("XSIM_IOKIT_POWER_BRIDGE", f"{CONTAINER_SOCKET_MOUNT}/power.sock"),
+        ("DSERVER_LOG_LEVEL", "info" if debug_logs else "error"),
+    ]
+
+    cmd: list[str] = [
+        "python3",
+        CONTAINER_BOOT_SCRIPT_MOUNT,
+        "--boot-profile",
+        boot_profile,
+        "--refresh-centihz",
+        str(refresh_centihz),
+    ]
+    if debug_logs:
+        cmd.append("--debug-logs")
+    if udid:
+        cmd.extend(["--udid", udid])
+
+    return build_oci_run_argv(
+        engine=engine,
+        image=image,
+        session_id=session_id,
+        mounts=mounts,
+        env_vars=env_vars,
+        detach=True,
+        remove=False,
+        command=cmd,
+    )
+
+
+def remove_container_force(engine: str, container_name: str) -> None:
+    subprocess.run(
+        [engine, "rm", "-f", container_name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def run_boot_session(
+    *,
+    prepared_dir: Path,
+    session_dir: Path,
+    out_dir: Path,
+    engine: str = "podman",
+    image: str = DEFAULT_IMAGE,
+    session_id: str = "boot01",
+    boot_profile: str = "fast",
+    boot_timeout: float = 90.0,
+    test_standby: bool = False,
+    standby_timeout_ms: float = 5000.0,
+    debug_logs: bool = False,
+    udid: str | None = None,
+    min_free_gib: int = DEFAULT_MIN_FREE_GIB,
+) -> dict[str, object]:
+    """Start frame receiver, boot unmodified iOS runtime inside container, and optionally test standby resume."""
+    prepared_dir = Path(prepared_dir).resolve()
+    session_dir = Path(session_dir).resolve()
+    out_dir = Path(out_dir).resolve()
+    session_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    check_disk_floor(session_dir, min_free_gib)
+
+    home_marker = session_dir / "home-ready"
+    home_marker.unlink(missing_ok=True)
+
+    socket_dir = out_dir / "sockets"
+    socket_dir.mkdir(parents=True, exist_ok=True)
+
+    container_name = f"xsim-{session_id}"
+    remove_container_force(engine, container_name)
+
+    manifest = json.loads((prepared_dir / "prepared-manifest.json").read_text())
+    power_bridge_bin = ensure_iokit_power_bridge_binary(manifest, out_dir)
+    power_sock = socket_dir / "power.sock"
+    power_log = out_dir / "iokit-power-bridge.jsonl"
+    power_sock.unlink(missing_ok=True)
+    power_log.unlink(missing_ok=True)
+    power_owner = sanitize_power_owner(container_name)
+    power_proc = subprocess.Popen(
+        [
+            str(power_bridge_bin),
+            "--socket",
+            str(power_sock),
+            "--log",
+            str(power_log),
+            "--owner",
+            power_owner,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    power_deadline = time.monotonic() + 5.0
+    while not power_sock.exists():
+        rc = power_proc.poll()
+        if rc is not None:
+            out = power_proc.stdout.read() if power_proc.stdout else ""
+            raise RuntimeError(f"iokit-power-bridge exited early ({rc}): {out}")
+        if time.monotonic() >= power_deadline:
+            power_proc.terminate()
+            power_proc.wait(timeout=2)
+            out = power_proc.stdout.read() if power_proc.stdout else ""
+            raise RuntimeError(f"Timed out waiting for {power_sock}: {out}")
+        time.sleep(0.02)
+
+    def _on_home_ready(_frame: object) -> None:
+        home_marker.write_text("1\n")
+
+    receiver = FrameReceiverServer(
+        display_socket=socket_dir / "display.sock",
+        input_socket=socket_dir / "input.sock",
+        output_dir=out_dir,
+        on_home_ready=_on_home_ready,
+    )
+    receiver.start()
+
+    container_logs = ""
+    standby_result: dict[str, object] | None = None
+    home_frame = None
+    boot_elapsed_ms: float | None = None
+
+    try:
+        run_argv = build_session_container_argv(
+            engine=engine,
+            image=image,
+            session_id=session_id,
+            prepared_dir=prepared_dir,
+            session_dir=session_dir,
+            socket_dir=socket_dir,
+            boot_profile=boot_profile,
+            debug_logs=debug_logs,
+            udid=udid,
+        )
+        t_boot0 = time.monotonic()
+        receiver.reset_boot_clock()
+        subprocess.run(run_argv, check=True, stdout=subprocess.DEVNULL)
+
+        # Wait for Home Screen frame while also watching for early container exit.
+        deadline = t_boot0 + boot_timeout
+        while time.monotonic() < deadline:
+            home_frame = receiver.wait_for_home_frame(timeout=0.5)
+            if home_frame is not None:
+                boot_elapsed_ms = round((time.monotonic() - t_boot0) * 1000.0, 2)
+                break
+            insp = subprocess.run(
+                [engine, "inspect", container_name, "--format", "{{.State.Running}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if insp.returncode != 0 or insp.stdout.strip() != "true":
+                break
+
+        if home_frame is None:
+            log_proc = subprocess.run(
+                [engine, "logs", container_name],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+            container_logs = log_proc.stdout or ""
+            (out_dir / "container.log").write_text(container_logs)
+            raise RuntimeError(
+                f"Did not reach Home Screen frame within {boot_timeout}s; "
+                f"frames={receiver.current_frame_count()} logs={container_logs[-2000:]}"
+            )
+
+        if test_standby:
+            receiver.wait_for_input_client(timeout=15.0)
+            time.sleep(0.5)
+            subprocess.run([engine, "pause", container_name], check=True, stdout=subprocess.DEVNULL)
+            time.sleep(2.0)
+
+            before_count = receiver.current_frame_count()
+            t_res0 = time.monotonic()
+            subprocess.run([engine, "unpause", container_name], check=True, stdout=subprocess.DEVNULL)
+            budget_s = standby_timeout_ms / 1000.0
+            first_wait_s = min(2.5, budget_s)
+            receiver.send_touch_tap(0.50, 0.832, hold_seconds=0.05)
+            resumed_frame = receiver.wait_for_new_frame(before_count, timeout=first_wait_s)
+            resume_ms = round((time.monotonic() - t_res0) * 1000.0, 2)
+            if resumed_frame is None:
+                remaining_s = max(0.0, (t_res0 + budget_s) - time.monotonic())
+                if remaining_s > 0.05:
+                    receiver.send_touch_tap(0.845, 0.465, hold_seconds=0.05)
+                    resumed_frame = receiver.wait_for_new_frame(before_count, timeout=remaining_s)
+                    resume_ms = round((time.monotonic() - t_res0) * 1000.0, 2)
+            latest_png = out_dir / "frames/latest.png"
+            post_resume_png = out_dir / "frames/post-standby-resume.png"
+            if latest_png.is_file():
+                post_resume_png.write_bytes(latest_png.read_bytes())
+            standby_result = {
+                "resume_elapsed_ms": resume_ms,
+                "within_budget": resume_ms <= standby_timeout_ms and resumed_frame is not None,
+                "resumed_frame": asdict(resumed_frame) if resumed_frame else None,
+                "post_resume_png": str(post_resume_png) if post_resume_png.is_file() else None,
+            }
+
+        log_proc = subprocess.run(
+            [engine, "logs", container_name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        container_logs = log_proc.stdout or ""
+        (out_dir / "container.log").write_text(container_logs)
+    finally:
+        # Ask in-container supervisor to `darling shutdown`, then force-remove container.
+        subprocess.run(
+            [engine, "kill", "-s", "TERM", container_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        time.sleep(1.0)
+        remove_container_force(engine, container_name)
+        receiver.stop()
+        if power_proc.poll() is None:
+            power_proc.terminate()
+            try:
+                power_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                power_proc.kill()
+                power_proc.wait(timeout=2)
+        if power_proc.stdout is not None:
+            power_proc.stdout.close()
+        power_sock.unlink(missing_ok=True)
+
+    phases_path = session_dir / "boot-phases.json"
+    boot_phases = json.loads(phases_path.read_text()) if phases_path.is_file() else {}
+    report = {
+        "schema": "xsim-boot-report-v1",
+        "engine": engine,
+        "image": image,
+        "session_id": session_id,
+        "boot_profile": boot_profile,
+        "boot_to_home_ms": boot_elapsed_ms,
+        "home_frame": asdict(home_frame) if home_frame else None,
+        "boot_phases": boot_phases,
+        "standby_resume": standby_result,
+        "frames_timeline": str(out_dir / "frames-timeline.json"),
+        "container_logs_tail": container_logs[-2000:],
+    }
+    (out_dir / "boot-report.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prepared-dir", type=Path, required=True)
+    parser.add_argument("--session-dir", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--engine", choices=("podman", "docker"), default="podman")
+    parser.add_argument("--image", default=DEFAULT_IMAGE)
+    parser.add_argument("--session-id", default="boot01")
+    parser.add_argument("--boot-profile", choices=("fast", "full"), default="fast")
+    parser.add_argument("--boot-timeout", type=float, default=90.0)
+    parser.add_argument("--test-standby", action="store_true")
+    parser.add_argument("--standby-timeout-ms", type=float, default=5000.0)
+    parser.add_argument("--debug-logs", action="store_true")
+    parser.add_argument("--udid", default=None)
+    parser.add_argument("--min-free-gib", type=int, default=DEFAULT_MIN_FREE_GIB)
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    report = run_boot_session(
+        prepared_dir=args.prepared_dir,
+        session_dir=args.session_dir,
+        out_dir=args.out_dir,
+        engine=args.engine,
+        image=args.image,
+        session_id=args.session_id,
+        boot_profile=args.boot_profile,
+        boot_timeout=args.boot_timeout,
+        test_standby=args.test_standby,
+        standby_timeout_ms=args.standby_timeout_ms,
+        debug_logs=args.debug_logs,
+        udid=args.udid,
+        min_free_gib=args.min_free_gib,
+    )
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

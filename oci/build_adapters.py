@@ -6,14 +6,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import shutil
 import struct
 import subprocess
 import sys
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Iterable, Sequence
 
 KQUEUE_PUBLIC_SYMBOLS = (
     "kqueue_impl",
@@ -432,7 +431,9 @@ def build_watchports_objects(
     )
     spawn = spawn.replace(
         "  int bound = xsim_watchports_rpc(2, watch_token, NULL, 0, my_pid, &ignored);",
-        "  int bound = 0, sent = sizeof(bound);\n  if (watch_token) {\n  bound = xsim_watchports_rpc(2, watch_token, NULL, 0, my_pid, &ignored);",
+        "  int bound = 0, sent = sizeof(bound);\n"
+        "  if (watch_token) {\n"
+        "  bound = xsim_watchports_rpc(2, watch_token, NULL, 0, my_pid, &ignored);",
     )
     spawn = spawn.replace(
         "  int sent;\n  do { sent = LINUX_SYSCALL",
@@ -444,21 +445,24 @@ def build_watchports_objects(
     )
     spawn = spawn.replace(
         "\t\tret = sys_execve((char*) path, argvp, envp);",
-        """
-        if (desc && desc->attrp) {
-            ret = xsim_watchports_rpc(6, xsim_spawnattr_metadata_flags((const struct xsim_spawnattr_legacy*)desc->attrp),
-                NULL, desc->attrp->psa_apptype, ((const struct xsim_spawnattr_legacy*)desc->attrp)->darwin_role, &ignored);
-            if (ret) goto fail;
-        }
-        ret = sys_execve((char*) path, argvp, envp);
-        if (desc && desc->attrp) {
-            int cleanup = xsim_watchports_rpc(7, 0, NULL, 0, 0, &ignored);
-            if (cleanup) ret = cleanup;
-        }""",
+        "\n        if (desc && desc->attrp) {\n"
+        "            const struct xsim_spawnattr_legacy* legacy = (const struct xsim_spawnattr_legacy*)desc->attrp;\n"
+        "            ret = xsim_watchports_rpc(\n"
+        "                6, xsim_spawnattr_metadata_flags(legacy),\n"
+        "                NULL, desc->attrp->psa_apptype, legacy->darwin_role, &ignored);\n"
+        "            if (ret) goto fail;\n"
+        "        }\n"
+        "        ret = sys_execve((char*) path, argvp, envp);\n"
+        "        if (desc && desc->attrp) {\n"
+        "            int cleanup = xsim_watchports_rpc(7, 0, NULL, 0, 0, &ignored);\n"
+        "            if (cleanup) ret = cleanup;\n"
+        "        }",
     )
     spawn = spawn.replace(
-        "#define _libkernel_functions (*(_libkernel_functions_t*)((char*)__linux_syscall + XSIM_LIBKERNEL_FUNCTIONS_DELTA))",
-        "extern _libkernel_functions_t xsim_raw__libkernel_functions;\n#define _libkernel_functions xsim_raw__libkernel_functions",
+        "#define _libkernel_functions (*(_libkernel_functions_t*)"
+        "((char*)__linux_syscall + XSIM_LIBKERNEL_FUNCTIONS_DELTA))",
+        "extern _libkernel_functions_t xsim_raw__libkernel_functions;\n"
+        "#define _libkernel_functions xsim_raw__libkernel_functions",
     )
     spawn_c.write_text(spawn, encoding="utf-8")
 
@@ -1370,7 +1374,17 @@ def build_section_c_display_and_metal(
     for exe_name, extra_libs, objs in (
         (
             "iosurface-remote-server",
-            ["-framework", "IOKit", f"-L{sysroot / 'usr/lib/system'}", "-lxpc", str(iosurface_dylib), "-rpath", "@executable_path", "-rpath", disp_rpath],
+            [
+                "-framework",
+                "IOKit",
+                f"-L{sysroot / 'usr/lib/system'}",
+                "-lxpc",
+                str(iosurface_dylib),
+                "-rpath",
+                "@executable_path",
+                "-rpath",
+                disp_rpath,
+            ],
             [
                 compile_host_obj(adapters_display / "iosurface_remote_server.c", "iosurf_remote_srv"),
                 iosurf_exp_o,
@@ -1408,7 +1422,15 @@ def build_section_c_display_and_metal(
         ),
         (
             "metal-sim-server",
-            [f"-L{sysroot / 'usr/lib/system'}", "-lxpc", str(iosurface_dylib), "-rpath", "@executable_path", "-rpath", disp_rpath],
+            [
+                f"-L{sysroot / 'usr/lib/system'}",
+                "-lxpc",
+                str(iosurface_dylib),
+                "-rpath",
+                "@executable_path",
+                "-rpath",
+                disp_rpath,
+            ],
             [
                 compile_host_obj(adapters_display / "metal_sim_server.c", "metal_sim_srv"),
                 boot_legacy_o,
