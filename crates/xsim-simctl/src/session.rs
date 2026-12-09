@@ -1,7 +1,7 @@
 //! Live container/daemon session lifecycle (`boot`, `shutdown`, `bootstatus`, `screenshot`, `spawn`, `launch`, `install`).
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -121,25 +121,243 @@ pub fn probe_serve_health(sock_path: &Path) -> Option<ServeHealth> {
     serde_json::from_slice::<ServeHealth>(&body).ok()
 }
 
-/// Check whether the persisted session container + `xsim-serve` daemon are both live.
+/// Liveness and power state of a simulator container session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    Booted,
+    Standby,
+    Dead,
+}
+
+/// Probe live container state and host `xsim-serve` input readiness in a single RPC.
+#[must_use]
+pub fn inspect_standby_fast(record: &SessionRecord) -> Option<(SessionState, bool)> {
+    let Some(health) = probe_serve_health(&record.socket_dir.join("serve.sock")) else {
+        return Some((SessionState::Dead, false));
+    };
+    if !health.ok {
+        return Some((SessionState::Dead, false));
+    }
+    match fast_proc_alive(record) {
+        Some(false) => Some((SessionState::Dead, false)),
+        Some(true) => Some((inspect_live_freeze_state(record), health.input_connected)),
+        None => None,
+    }
+}
+
+/// Inspect the persisted container and host `xsim-serve` liveness and freeze state.
+#[must_use]
+pub fn inspect_session_state(record: &SessionRecord) -> SessionState {
+    if !probe_serve_health(&record.socket_dir.join("serve.sock")).is_some_and(|h| h.ok) {
+        return SessionState::Dead;
+    }
+    match fast_proc_alive(record) {
+        Some(false) => SessionState::Dead,
+        Some(true) => inspect_live_freeze_state(record),
+        None => inspect_engine_fallback_state(record),
+    }
+}
+
+/// Check whether the persisted session container + `xsim-serve` daemon are both live and unpaused.
 #[must_use]
 pub fn is_session_live(record: &SessionRecord) -> bool {
-    probe_serve_health(&record.socket_dir.join("serve.sock")).is_some_and(|h| h.ok)
-        && container_is_running(&record.engine, &record.container_name)
+    inspect_session_state(record) == SessionState::Booted
+}
+
+fn inspect_live_freeze_state(record: &SessionRecord) -> SessionState {
+    match record
+        .cgroup_freeze_path
+        .as_deref()
+        .and_then(is_cgroup_frozen)
+    {
+        Some(true) => SessionState::Standby,
+        Some(false) if record.standby => {
+            if inspect_container_running_paused(&record.engine, &record.container_name)
+                .is_some_and(|(_, paused)| paused)
+            {
+                SessionState::Standby
+            } else {
+                SessionState::Booted
+            }
+        }
+        Some(false) => SessionState::Booted,
+        None => {
+            if record.standby
+                && inspect_container_running_paused(&record.engine, &record.container_name)
+                    .is_some_and(|(_, paused)| paused)
+            {
+                SessionState::Standby
+            } else {
+                SessionState::Booted
+            }
+        }
+    }
+}
+
+fn inspect_engine_fallback_state(record: &SessionRecord) -> SessionState {
+    match inspect_container_running_paused(&record.engine, &record.container_name) {
+        Some((_, true)) => SessionState::Standby,
+        Some((true, false)) => {
+            if record
+                .cgroup_freeze_path
+                .as_deref()
+                .and_then(is_cgroup_frozen)
+                == Some(true)
+            {
+                SessionState::Standby
+            } else {
+                SessionState::Booted
+            }
+        }
+        Some((false, false)) | None => SessionState::Dead,
+    }
 }
 
 /// Query OCI engine whether `container_name` is currently running.
 #[must_use]
 pub fn container_is_running(engine: &str, container_name: &str) -> bool {
-    Command::new(engine)
-        .args(["inspect", "-f", "{{.State.Running}}", container_name])
+    inspect_container_running_paused(engine, container_name).is_some_and(|(running, _)| running)
+}
+
+fn inspect_container_running_paused(engine: &str, container_name: &str) -> Option<(bool, bool)> {
+    let out = Command::new(engine)
+        .args([
+            "inspect",
+            "-f",
+            "{{.State.Running}}|{{.State.Paused}}",
+            container_name,
+        ])
         .output()
-        .is_ok_and(|out| {
-            out.status.success()
-                && String::from_utf8_lossy(&out.stdout)
-                    .trim()
-                    .eq_ignore_ascii_case("true")
-        })
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (run_tok, pause_tok) = text.trim().split_once('|')?;
+    Some((
+        run_tok.trim().eq_ignore_ascii_case("true"),
+        pause_tok.trim().eq_ignore_ascii_case("true"),
+    ))
+}
+
+/// Read field 22 (`starttime` in clock ticks) from `/proc/<pid>/stat`, rejecting zombies.
+#[must_use]
+pub fn read_proc_starttime(pid: u32) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_starttime(&text)
+}
+
+pub(crate) fn parse_proc_stat_starttime(stat_line: &str) -> Option<u64> {
+    let rparen = stat_line.rfind(')')?;
+    let after = stat_line.get(rparen + 1..)?;
+    let mut parts = after.split_whitespace();
+    let state = parts.next()?;
+    if state == "Z" || state == "X" {
+        return None;
+    }
+    parts.nth(18)?.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
+fn fast_proc_alive(record: &SessionRecord) -> Option<bool> {
+    let pid = record.container_pid?;
+    let expected_start = record.container_starttime?;
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(text) => Some(parse_proc_stat_starttime(&text) == Some(expected_start)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+pub(crate) fn parse_cgroup_v2_rel_path(cgroup_text: &str) -> Option<&str> {
+    for line in cgroup_text.lines() {
+        if let Some(rest) = line.strip_prefix("0::") {
+            let rel = rest.trim().trim_start_matches('/');
+            if !rel.is_empty() {
+                return Some(rel);
+            }
+        }
+    }
+    None
+}
+
+fn discover_cgroup_freeze_path(pid: u32) -> Option<PathBuf> {
+    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let rel = parse_cgroup_v2_rel_path(&text)?;
+    let path = Path::new("/sys/fs/cgroup").join(rel).join("cgroup.freeze");
+    OpenOptions::new().write(true).open(&path).ok()?;
+    Some(path)
+}
+
+pub(crate) fn is_cgroup_frozen(freeze_path: &Path) -> Option<bool> {
+    let text = fs::read_to_string(freeze_path).ok()?;
+    match text.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn write_cgroup_freeze(freeze_path: &Path, freeze: bool) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(freeze_path)
+        .map_err(|e| format!("open `{}` failed: {e}", freeze_path.display()))?;
+    let target = if freeze { b"1\n" } else { b"0\n" };
+    file.write_all(target)
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("write `{}` failed: {e}", freeze_path.display()))?;
+    drop(file);
+
+    let events_path = freeze_path.with_file_name("cgroup.events");
+    if !events_path.is_file() {
+        return Ok(());
+    }
+    let want = if freeze { "frozen 1" } else { "frozen 0" };
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        if fs::read_to_string(&events_path)
+            .is_ok_and(|text| text.lines().any(|ln| ln.trim() == want))
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for `{want}` in `{}`",
+                events_path.display()
+            ));
+        }
+        thread::sleep(Duration::from_micros(200));
+    }
+}
+
+fn inspect_container_init_pid(engine: &str, container_name: &str) -> Option<u32> {
+    let out = Command::new(engine)
+        .args(["inspect", "-f", "{{.State.Pid}}", container_name])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&pid| pid > 0)
+}
+
+fn run_engine_pause_op(engine: &str, op: &str, container_name: &str) -> Result<(), String> {
+    let out = Command::new(engine)
+        .args([op, container_name])
+        .output()
+        .map_err(|e| format!("`{engine} {op}` failed: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(format!(
+        "`{engine} {op} {container_name}` failed: {}",
+        stderr.trim()
+    ))
 }
 
 fn short_udid_slug(udid: &str) -> String {
@@ -269,7 +487,6 @@ pub fn boot_device(
 
     let session_id = format!("simctl-{}", short_udid_slug(&device.udid));
     let container_name = format!("xsim-{session_id}");
-    run_status_best_effort(Command::new(engine.binary_name()).args(["rm", "-f", &container_name]));
 
     let daemons = start_host_daemons(
         &layout,
@@ -279,7 +496,7 @@ pub fn boot_device(
         engine,
         env_vars,
     )?;
-    if let Err(err) = launch_container_and_wait(
+    match launch_container_and_wait(
         paths,
         &layout,
         runtime,
@@ -290,23 +507,16 @@ pub fn boot_device(
         engine,
         env_vars,
     ) {
-        daemons.teardown_all();
-        drop(fs::remove_file(&layout.session_json));
-        return Err(err);
+        Ok(record) => {
+            save_session_record(paths, &record)?;
+            Ok(record)
+        }
+        Err(err) => {
+            daemons.teardown_all();
+            drop(fs::remove_file(&layout.session_json));
+            Err(err)
+        }
     }
-
-    let record = SessionRecord {
-        udid: device.udid.clone(),
-        engine: engine.as_str().to_owned(),
-        container_name: daemons.container_name,
-        gpud_pid: Some(daemons.gpud_pid),
-        serve_pid: Some(daemons.serve_pid),
-        power_pid: Some(daemons.power_pid),
-        socket_dir,
-        session_dir: layout.session_dir,
-    };
-    save_session_record(paths, &record)?;
-    Ok(record)
 }
 
 /// Remove a directory tree, retrying inside Podman's subuid namespace when needed.
@@ -412,30 +622,56 @@ fn start_host_daemons(
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<SpawnedDaemons, String> {
-    let power_pid = start_power_daemon(layout, runtime, socket_dir, container_name, env_vars)?;
-    let gpud_pid = match start_gpud_daemon(layout, socket_dir, env_vars) {
-        Ok(pid) => pid,
-        Err(err) => {
-            terminate_pid_if_owned(power_pid);
-            return Err(err);
+    let (power_res, gpud_res, serve_res) = thread::scope(|s| {
+        let rm_handle = s.spawn(|| {
+            run_status_best_effort(Command::new(engine.binary_name()).args([
+                "rm",
+                "-f",
+                container_name,
+            ]));
+        });
+        let p =
+            s.spawn(|| start_power_daemon(layout, runtime, socket_dir, container_name, env_vars));
+        let g = s.spawn(|| start_gpud_daemon(layout, socket_dir, env_vars));
+        let sv = s.spawn(|| start_serve_daemon(layout, socket_dir, env_vars));
+        drop(rm_handle.join());
+        let p_res = p
+            .join()
+            .unwrap_or_else(|_| Err("power daemon spawn panicked".to_owned()));
+        let g_res = g
+            .join()
+            .unwrap_or_else(|_| Err("gpud daemon spawn panicked".to_owned()));
+        let s_res = sv
+            .join()
+            .unwrap_or_else(|_| Err("serve daemon spawn panicked".to_owned()));
+        (p_res, g_res, s_res)
+    });
+    match (power_res, gpud_res, serve_res) {
+        (Ok(power_pid), Ok(gpud_pid), Ok(serve_pid)) => Ok(SpawnedDaemons {
+            container_name: container_name.to_owned(),
+            power_pid,
+            gpud_pid,
+            serve_pid,
+            socket_dir: socket_dir.to_path_buf(),
+            engine: engine.as_str().to_owned(),
+        }),
+        (p_res, g_res, s_res) => {
+            if let Ok(pid) = s_res {
+                terminate_pid_if_owned(pid);
+            }
+            if let Ok(pid) = g_res {
+                terminate_pid_if_owned(pid);
+            }
+            if let Ok(pid) = p_res {
+                terminate_pid_if_owned(pid);
+            }
+            Err(p_res
+                .and(g_res)
+                .and(s_res)
+                .err()
+                .unwrap_or_else(|| "host daemon startup failed".to_owned()))
         }
-    };
-    let serve_pid = match start_serve_daemon(layout, socket_dir, env_vars) {
-        Ok(pid) => pid,
-        Err(err) => {
-            terminate_pid_if_owned(gpud_pid);
-            terminate_pid_if_owned(power_pid);
-            return Err(err);
-        }
-    };
-    Ok(SpawnedDaemons {
-        container_name: container_name.to_owned(),
-        power_pid,
-        gpud_pid,
-        serve_pid,
-        socket_dir: socket_dir.to_path_buf(),
-        engine: engine.as_str().to_owned(),
-    })
+    }
 }
 
 fn start_power_daemon(
@@ -616,7 +852,7 @@ fn launch_container_and_wait(
     daemons: &SpawnedDaemons,
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
-) -> Result<(), String> {
+) -> Result<SessionRecord, String> {
     let boot_profile = if env_vars
         .get("XSIM_BOOT_PROFILE")
         .is_some_and(|v| v.trim() == "fast")
@@ -663,6 +899,9 @@ fn launch_container_and_wait(
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(DEFAULT_BOOT_TIMEOUT_SECS);
+    let container_pid = inspect_container_init_pid(engine.binary_name(), &daemons.container_name);
+    let container_starttime = container_pid.and_then(read_proc_starttime);
+    let cgroup_freeze_path = container_pid.and_then(discover_cgroup_freeze_path);
     let temp_rec = SessionRecord {
         udid: device.udid.clone(),
         engine: engine.as_str().to_owned(),
@@ -670,11 +909,16 @@ fn launch_container_and_wait(
         gpud_pid: Some(daemons.gpud_pid),
         serve_pid: Some(daemons.serve_pid),
         power_pid: Some(daemons.power_pid),
+        container_pid,
+        container_starttime,
+        cgroup_freeze_path,
+        standby: false,
         socket_dir: daemons.socket_dir.clone(),
         session_dir: layout.session_dir.clone(),
     };
     save_session_record(paths, &temp_rec)?;
-    wait_for_boot_ready(&temp_rec, Duration::from_secs(timeout_secs))
+    wait_for_boot_ready(&temp_rec, Duration::from_secs(timeout_secs))?;
+    Ok(temp_rec)
 }
 
 /// Poll `serve.sock` `/health` until the simulator emits at least one frame and connects Indigo input.
@@ -684,7 +928,8 @@ fn launch_container_and_wait(
 pub fn wait_for_boot_ready(record: &SessionRecord, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     let serve_sock = record.socket_dir.join("serve.sock");
-    while Instant::now() < deadline {
+    let mut last_liveness_check = Instant::now();
+    loop {
         if let Some(health) = probe_serve_health(&serve_sock)
             && health.ok
             && health.frames_received >= 1
@@ -692,19 +937,143 @@ pub fn wait_for_boot_ready(record: &SessionRecord, timeout: Duration) -> Result<
         {
             return Ok(());
         }
-        if !container_is_running(&record.engine, &record.container_name) {
-            let tail = read_container_logs_tail(&record.engine, &record.container_name);
-            return Err(format!(
-                "container `{}` stopped before simulator readiness: {tail}",
-                record.container_name
-            ));
+        let now = Instant::now();
+        if now.duration_since(last_liveness_check) >= Duration::from_secs(1) {
+            last_liveness_check = now;
+            let alive = fast_proc_alive(record)
+                .unwrap_or_else(|| container_is_running(&record.engine, &record.container_name));
+            if !alive {
+                let tail = read_container_logs_tail(&record.engine, &record.container_name);
+                return Err(format!(
+                    "container `{}` stopped before simulator readiness: {tail}",
+                    record.container_name
+                ));
+            }
         }
-        thread::sleep(Duration::from_millis(250));
+        if now >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
     Err(format!(
         "timed out after {}s waiting for simulator readiness",
         timeout.as_secs()
     ))
+}
+
+/// Freeze a booted simulator container to zero CPU via cgroup v2 `cgroup.freeze` (or engine `pause`).
+///
+/// # Errors
+/// Returns an error string if freezing fails or persisting `session.json` fails.
+pub fn standby_device(paths: &XsimPaths, record: &SessionRecord) -> Result<SessionRecord, String> {
+    let freeze_path = record
+        .cgroup_freeze_path
+        .clone()
+        .or_else(|| record.container_pid.and_then(discover_cgroup_freeze_path));
+    let froze_direct = freeze_path
+        .as_deref()
+        .is_some_and(|path| write_cgroup_freeze(path, true).is_ok());
+    if !froze_direct {
+        run_engine_pause_op(&record.engine, "pause", &record.container_name)?;
+    }
+    let updated = SessionRecord {
+        cgroup_freeze_path: freeze_path,
+        standby: true,
+        ..record.clone()
+    };
+    save_session_record(paths, &updated)?;
+    Ok(updated)
+}
+
+/// Resume a standby simulator via direct cgroup v2 thaw without redundant health polling.
+///
+/// # Errors
+/// Returns an error string when cgroup thaw or `session.json` persistence fails.
+pub fn resume_device_fast(
+    paths: &XsimPaths,
+    record: &SessionRecord,
+    freeze_path: &Path,
+) -> Result<SessionRecord, String> {
+    write_cgroup_freeze(freeze_path, false)?;
+    let updated = SessionRecord {
+        standby: false,
+        ..record.clone()
+    };
+    save_session_record(paths, &updated)?;
+    Ok(updated)
+}
+
+/// Resume a standby simulator container instantaneously via cgroup v2 thaw (or engine `unpause`).
+///
+/// # Errors
+/// Returns an error string if thawing fails, `xsim-serve` health check fails, or persisting state fails.
+pub fn resume_device(paths: &XsimPaths, record: &SessionRecord) -> Result<SessionRecord, String> {
+    let direct_frozen = record
+        .cgroup_freeze_path
+        .as_deref()
+        .and_then(is_cgroup_frozen)
+        == Some(true);
+    let mut need_engine_unpause = !direct_frozen;
+    if let Some(path) = record
+        .cgroup_freeze_path
+        .as_deref()
+        .filter(|_| direct_frozen)
+        && write_cgroup_freeze(path, false).is_err()
+    {
+        need_engine_unpause = true;
+    }
+    if need_engine_unpause
+        && inspect_container_running_paused(&record.engine, &record.container_name)
+            .is_some_and(|(_, paused)| paused)
+    {
+        run_engine_pause_op(&record.engine, "unpause", &record.container_name)?;
+    }
+    wait_for_resume_health(
+        &record.socket_dir.join("serve.sock"),
+        Duration::from_secs(2),
+    )?;
+    let updated = SessionRecord {
+        standby: false,
+        ..record.clone()
+    };
+    save_session_record(paths, &updated)?;
+    Ok(updated)
+}
+
+fn wait_for_resume_health(serve_sock: &Path, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(health) = probe_serve_health(serve_sock)
+            && health.ok
+            && health.input_connected
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out after {}ms waiting for resumed simulator health on `{}`",
+                timeout.as_millis(),
+                serve_sock.display()
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn thaw_before_shutdown(record: &SessionRecord) {
+    if let Some(path) = record.cgroup_freeze_path.as_deref()
+        && is_cgroup_frozen(path) == Some(true)
+    {
+        drop(write_cgroup_freeze(path, false));
+    }
+    if record.standby
+        || inspect_container_running_paused(&record.engine, &record.container_name)
+            .is_some_and(|(_, paused)| paused)
+    {
+        run_status_best_effort(
+            Command::new(&record.engine).args(["unpause", &record.container_name]),
+        );
+    }
 }
 
 fn read_container_logs_tail(engine: &str, container_name: &str) -> String {
@@ -727,6 +1096,7 @@ fn read_container_logs_tail(engine: &str, container_name: &str) -> String {
 /// # Errors
 /// Returns an error string when state file cleanup fails.
 pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), String> {
+    thaw_before_shutdown(record);
     // Stop and remove the container before closing xsim-serve / frame.sock so
     // backboardd does not observe an abrupt SimFramebuffer server disconnect.
     run_status_best_effort(Command::new(&record.engine).args([
@@ -1648,7 +2018,7 @@ fn wait_for_daemon_file(
         if path.exists() {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(20));
     }
     Err(format!(
         "timed out waiting for `{label}` at `{}`",
@@ -1673,7 +2043,7 @@ fn wait_for_gpud_ready(
         {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(20));
     }
     let tail = read_log_tail(log_path, 1000);
     Err(format!(
@@ -1697,7 +2067,7 @@ fn wait_for_serve_ready(
         if sock_path.exists() && probe_serve_health(sock_path).is_some_and(|h| h.ok) {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(20));
     }
     let tail = read_log_tail(log_path, 1000);
     Err(format!(
@@ -1869,6 +2239,41 @@ mod tests {
             record_video_device(&sock_path, &out_mp4, false, Some(Duration::from_secs(1)));
         assert!(no_force.is_err());
 
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn parses_proc_stat_starttime_and_cgroup_v2_rel_path() {
+        let stat = "4210 (my (proc) 1) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654321 0";
+        assert_eq!(parse_proc_stat_starttime(stat), Some(987_654_321));
+        let zombie = "4210 (dead) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654321 0";
+        assert_eq!(parse_proc_stat_starttime(zombie), None);
+        assert!(read_proc_starttime(process::id()).is_some());
+
+        let cgroup_ok = "1:name=systemd:/user.slice\n0::/user.slice/user-1000.slice/libpod-123.scope/container\n";
+        assert_eq!(
+            parse_cgroup_v2_rel_path(cgroup_ok),
+            Some("user.slice/user-1000.slice/libpod-123.scope/container")
+        );
+        assert_eq!(parse_cgroup_v2_rel_path("0::/\n"), None);
+    }
+
+    #[test]
+    fn cgroup_freeze_helper_writes_and_observes_events_file() {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-cg-{}", now_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let freeze = root.join("cgroup.freeze");
+        let events = root.join("cgroup.events");
+        fs::write(&freeze, "0\n").unwrap();
+        fs::write(&events, "populated 1\nfrozen 1\n").unwrap();
+        assert_eq!(is_cgroup_frozen(&freeze), Some(false));
+        assert_eq!(write_cgroup_freeze(&freeze, true), Ok(()));
+        assert_eq!(fs::read_to_string(&freeze).unwrap(), "1\n");
+        assert_eq!(is_cgroup_frozen(&freeze), Some(true));
+
+        fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+        assert_eq!(write_cgroup_freeze(&freeze, false), Ok(()));
+        assert_eq!(fs::read_to_string(&freeze).unwrap(), "0\n");
         assert!(fs::remove_dir_all(&root).is_ok());
     }
 }

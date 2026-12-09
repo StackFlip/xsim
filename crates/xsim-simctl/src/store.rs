@@ -52,6 +52,14 @@ pub struct SessionRecord {
     pub serve_pid: Option<u32>,
     #[serde(default)]
     pub power_pid: Option<u32>,
+    #[serde(default)]
+    pub container_pid: Option<u32>,
+    #[serde(default)]
+    pub container_starttime: Option<u64>,
+    #[serde(default)]
+    pub cgroup_freeze_path: Option<PathBuf>,
+    #[serde(default)]
+    pub standby: bool,
     pub socket_dir: PathBuf,
     pub session_dir: PathBuf,
 }
@@ -523,5 +531,24 @@ mod tests {
         assert!(layout.gpud_cache_dir.starts_with(&layout.device_dir));
         assert!(!layout.host_logs_dir.starts_with(&layout.session_dir));
         assert!(!layout.gpud_cache_dir.starts_with(&layout.session_dir));
+    }
+
+    #[test]
+    fn session_record_deserializes_legacy_json_without_standby_fields() {
+        let legacy = r#"{
+            "udid": "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+            "engine": "podman",
+            "container_name": "xsim-simctl-sim-aaaaaaaa",
+            "gpud_pid": 11,
+            "serve_pid": 22,
+            "power_pid": 33,
+            "socket_dir": "/tmp/s",
+            "session_dir": "/tmp/sess"
+        }"#;
+        let rec: SessionRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(rec.container_pid, None);
+        assert_eq!(rec.container_starttime, None);
+        assert_eq!(rec.cgroup_freeze_path, None);
+        assert!(!rec.standby);
     }
 }

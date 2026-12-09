@@ -11,9 +11,10 @@ use xsim_core::env::XsimPaths;
 use xsim_runtime::{ContainerEngine, DiscoveredRuntime, discover_prepared_runtimes};
 
 use crate::session::{
-    boot_device, extract_simctl_child_env, is_session_live, launch_app_in_device,
-    probe_serve_health, record_video_device, screenshot_device, shutdown_device,
-    spawn_in_device_with_env, wait_for_boot_ready,
+    SessionState, boot_device, extract_simctl_child_env, inspect_session_state,
+    inspect_standby_fast, launch_app_in_device, probe_serve_health, record_video_device,
+    resume_device, resume_device_fast, screenshot_device, shutdown_device,
+    spawn_in_device_with_env, standby_device, wait_for_boot_ready,
 };
 use crate::store::{
     DeviceSet, SessionRecord, StoredDevice, device_layout, find_app_bundle, generate_uuid_v4_upper,
@@ -68,37 +69,60 @@ impl SimctlOutcome {
     }
 }
 
+struct DeviceSessionSet {
+    set: DeviceSet,
+    live_sessions: Vec<Option<SessionRecord>>,
+    session_states: Vec<SessionState>,
+    booted_flags: Vec<bool>,
+}
+
 struct LoadedState {
     runtimes: Vec<DiscoveredRuntime>,
     set: DeviceSet,
     live_sessions: Vec<Option<SessionRecord>>,
+    session_states: Vec<SessionState>,
     booted_flags: Vec<bool>,
+}
+
+fn load_device_sessions(ctx: &SimctlContext) -> Result<DeviceSessionSet, String> {
+    let set = load_device_set(&ctx.paths)?;
+    let mut live_sessions = Vec::with_capacity(set.devices.len());
+    let mut session_states = Vec::with_capacity(set.devices.len());
+    let mut booted_flags = Vec::with_capacity(set.devices.len());
+    for dev in &set.devices {
+        let maybe_rec = load_session_record(&ctx.paths, &dev.udid)?;
+        let (active, sess_state) = match maybe_rec {
+            Some(rec) => match inspect_session_state(&rec) {
+                state @ (SessionState::Booted | SessionState::Standby) => (Some(rec), state),
+                SessionState::Dead => {
+                    let path = device_layout(&ctx.paths, &rec.udid).session_json;
+                    drop(fs::remove_file(path));
+                    (None, SessionState::Dead)
+                }
+            },
+            None => (None, SessionState::Dead),
+        };
+        booted_flags.push(sess_state == SessionState::Booted);
+        session_states.push(sess_state);
+        live_sessions.push(active);
+    }
+    Ok(DeviceSessionSet {
+        set,
+        live_sessions,
+        session_states,
+        booted_flags,
+    })
 }
 
 fn load_reconciled_state(ctx: &SimctlContext) -> Result<LoadedState, String> {
     let runtimes = discover_prepared_runtimes(&ctx.paths.runtimes_dir)?;
-    let set = load_device_set(&ctx.paths)?;
-    let mut live_sessions = Vec::with_capacity(set.devices.len());
-    let mut booted_flags = Vec::with_capacity(set.devices.len());
-    for dev in &set.devices {
-        let maybe_rec = load_session_record(&ctx.paths, &dev.udid)?;
-        let active = match maybe_rec {
-            Some(rec) if is_session_live(&rec) => Some(rec),
-            Some(stale) => {
-                let path = device_layout(&ctx.paths, &stale.udid).session_json;
-                drop(fs::remove_file(path));
-                None
-            }
-            None => None,
-        };
-        booted_flags.push(active.is_some());
-        live_sessions.push(active);
-    }
+    let sessions = load_device_sessions(ctx)?;
     Ok(LoadedState {
         runtimes,
-        set,
-        live_sessions,
-        booted_flags,
+        set: sessions.set,
+        live_sessions: sessions.live_sessions,
+        session_states: sessions.session_states,
+        booted_flags: sessions.booted_flags,
     })
 }
 
@@ -119,7 +143,8 @@ pub fn execute_simctl(cmd: &SimctlCommand, ctx: &SimctlContext) -> SimctlOutcome
         SimctlCommand::Delete { target } => exec_delete(ctx, target),
         SimctlCommand::Erase { target } => exec_erase(ctx, target),
         SimctlCommand::Boot { device, fresh } => exec_boot(ctx, device, *fresh),
-        SimctlCommand::Shutdown { device } => exec_shutdown(ctx, device),
+        SimctlCommand::Standby { device } => exec_standby(ctx, device),
+        SimctlCommand::Shutdown { device, standby } => exec_shutdown(ctx, device, *standby),
         SimctlCommand::BootStatus {
             device,
             boot_if_needed,
@@ -229,7 +254,7 @@ fn build_device_map(
     available_only: bool,
 ) -> BTreeMap<String, Vec<DeviceEntry>> {
     let mut map: BTreeMap<String, Vec<DeviceEntry>> = BTreeMap::new();
-    for (dev, &booted) in state.set.devices.iter().zip(state.booted_flags.iter()) {
+    for (dev, &sess_state) in state.set.devices.iter().zip(state.session_states.iter()) {
         let is_available = state
             .runtimes
             .iter()
@@ -237,11 +262,16 @@ fn build_device_map(
         if available_only && !is_available {
             continue;
         }
+        let state_label = match sess_state {
+            SessionState::Booted => "Booted",
+            SessionState::Standby => "Standby",
+            SessionState::Dead => "Shutdown",
+        };
         let layout = device_layout(&ctx.paths, &dev.udid);
         let entry = DeviceEntry {
             udid: dev.udid.clone(),
             name: dev.name.clone(),
-            state: if booted { "Booted" } else { "Shutdown" }.to_owned(),
+            state: state_label.to_owned(),
             is_available,
             availability_error: (!is_available)
                 .then(|| "runtime profile not found in XSIM_RUNTIMES_DIR".to_owned()),
@@ -384,7 +414,11 @@ fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
     let mut keep = Vec::new();
     let mut removed_any = false;
     for (idx, dev) in state.set.devices.iter().enumerate() {
-        let is_booted = state.booted_flags.get(idx).copied().unwrap_or(false);
+        let sess_state = state
+            .session_states
+            .get(idx)
+            .copied()
+            .unwrap_or(SessionState::Dead);
         let is_available = state
             .runtimes
             .iter()
@@ -395,11 +429,11 @@ fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
             DeleteTarget::Device(sel) => dev.udid.eq_ignore_ascii_case(sel) || dev.name == *sel,
         };
         if should_delete {
-            if is_booted {
+            if let Some(state_name) = active_state_label(sess_state) {
                 return SimctlOutcome::err(
                     EXIT_INVALID_STATE,
                     format!(
-                        "Unable to delete device in current state: Booted ({})",
+                        "Unable to delete device in current state: {state_name} ({})",
                         dev.udid
                     ),
                 );
@@ -437,17 +471,21 @@ fn exec_erase(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
     };
     let mut erased_any = false;
     for (idx, dev) in state.set.devices.iter().enumerate() {
-        let is_booted = state.booted_flags.get(idx).copied().unwrap_or(false);
+        let sess_state = state
+            .session_states
+            .get(idx)
+            .copied()
+            .unwrap_or(SessionState::Dead);
         let matches_target = match target {
             EraseTarget::All => true,
             EraseTarget::Device(sel) => dev.udid.eq_ignore_ascii_case(sel) || dev.name == *sel,
         };
         if matches_target {
-            if is_booted {
+            if let Some(state_name) = active_state_label(sess_state) {
                 return SimctlOutcome::err(
                     EXIT_INVALID_STATE,
                     format!(
-                        "Unable to erase contents and settings in current state: Booted ({})",
+                        "Unable to erase contents and settings in current state: {state_name} ({})",
                         dev.udid
                     ),
                 );
@@ -470,8 +508,101 @@ fn exec_erase(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
     SimctlOutcome::ok_text(String::new())
 }
 
+fn active_state_label(state: SessionState) -> Option<&'static str> {
+    match state {
+        SessionState::Booted => Some("Booted"),
+        SessionState::Standby => Some("Standby"),
+        SessionState::Dead => None,
+    }
+}
+
+fn touch_last_booted_at(ctx: &SimctlContext, set: &mut DeviceSet, udid: &str) -> SimctlOutcome {
+    if let Some(stored) = set.devices.iter_mut().find(|d| d.udid == udid) {
+        stored.last_booted_at = Some(now_epoch_secs().to_string());
+    }
+    if let Err(err) = save_device_set(&ctx.paths, set) {
+        return SimctlOutcome::err(1, err);
+    }
+    SimctlOutcome::ok_text(String::new())
+}
+
+fn select_unique_device_index(
+    devices: &[StoredDevice],
+    selector: &str,
+) -> Result<Option<usize>, SimctlOutcome> {
+    if let Some(pos) = devices
+        .iter()
+        .position(|d| d.udid.eq_ignore_ascii_case(selector))
+    {
+        return Ok(Some(pos));
+    }
+    let name_matches: Vec<usize> = devices
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, dev)| (dev.name == selector).then_some(idx))
+        .collect();
+    match name_matches.as_slice() {
+        [only] => Ok(Some(*only)),
+        [] => Err(SimctlOutcome::err(
+            EXIT_INVALID_DEVICE,
+            format!("Invalid device: {selector}"),
+        )),
+        _ => Ok(None),
+    }
+}
+
+fn try_fast_boot_from_standby(ctx: &SimctlContext, selector: &str) -> Option<SimctlOutcome> {
+    if selector.eq_ignore_ascii_case("booted") {
+        return None;
+    }
+    let mut set = match load_device_set(&ctx.paths) {
+        Ok(s) => s,
+        Err(err) => return Some(SimctlOutcome::err(1, err)),
+    };
+    let dev_idx = match select_unique_device_index(&set.devices, selector) {
+        Ok(Some(idx)) => idx,
+        Ok(None) => return None,
+        Err(out) => return Some(out),
+    };
+    let udid = set.devices.get(dev_idx)?.udid.clone();
+    let rec = match load_session_record(&ctx.paths, &udid) {
+        Ok(Some(r)) => r,
+        Ok(None) => return None,
+        Err(err) => return Some(SimctlOutcome::err(1, err)),
+    };
+    let (state, input_connected) =
+        inspect_standby_fast(&rec).unwrap_or_else(|| (inspect_session_state(&rec), false));
+    match state {
+        SessionState::Standby => {
+            let res = match rec.cgroup_freeze_path.as_deref() {
+                Some(freeze_path) if input_connected => {
+                    resume_device_fast(&ctx.paths, &rec, freeze_path)
+                }
+                _ => resume_device(&ctx.paths, &rec),
+            };
+            if let Err(err) = res {
+                return Some(SimctlOutcome::err(1, err));
+            }
+            Some(touch_last_booted_at(ctx, &mut set, &udid))
+        }
+        SessionState::Booted => Some(SimctlOutcome::err(
+            EXIT_INVALID_STATE,
+            format!("Unable to boot device in current state: Booted ({udid})"),
+        )),
+        SessionState::Dead => {
+            drop(fs::remove_file(
+                device_layout(&ctx.paths, &udid).session_json,
+            ));
+            None
+        }
+    }
+}
+
 fn exec_boot(ctx: &SimctlContext, selector: &str, fresh: bool) -> SimctlOutcome {
-    let state = match load_reconciled_state(ctx) {
+    if !fresh && let Some(out) = try_fast_boot_from_standby(ctx, selector) {
+        return out;
+    }
+    let mut state = match load_reconciled_state(ctx) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -480,14 +611,35 @@ fn exec_boot(ctx: &SimctlContext, selector: &str, fresh: bool) -> SimctlOutcome 
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
     let idx = state.set.devices.iter().position(|d| d.udid == dev.udid);
-    if idx.is_some_and(|i| state.booted_flags.get(i).copied().unwrap_or(false)) {
-        return SimctlOutcome::err(
-            EXIT_INVALID_STATE,
-            format!(
-                "Unable to boot device in current state: Booted ({})",
-                dev.udid
-            ),
-        );
+    let sess_state = idx
+        .and_then(|i| state.session_states.get(i).copied())
+        .unwrap_or(SessionState::Dead);
+    let active_rec = idx.and_then(|i| state.live_sessions.get(i).and_then(Option::as_ref));
+    match sess_state {
+        SessionState::Booted => {
+            return SimctlOutcome::err(
+                EXIT_INVALID_STATE,
+                format!(
+                    "Unable to boot device in current state: Booted ({})",
+                    dev.udid
+                ),
+            );
+        }
+        SessionState::Standby => {
+            let Some(rec) = active_rec else {
+                return SimctlOutcome::err(1, "missing standby session record");
+            };
+            if !fresh {
+                if let Err(err) = resume_device(&ctx.paths, rec) {
+                    return SimctlOutcome::err(1, err);
+                }
+                return touch_last_booted_at(ctx, &mut state.set, &dev.udid);
+            }
+            if let Err(err) = shutdown_device(&ctx.paths, rec) {
+                return SimctlOutcome::err(1, err);
+            }
+        }
+        SessionState::Dead => {}
     }
     let rt = match resolve_runtime(&state.runtimes, Some(&dev.runtime_identifier)) {
         Ok(r) => r,
@@ -496,17 +648,57 @@ fn exec_boot(ctx: &SimctlContext, selector: &str, fresh: bool) -> SimctlOutcome 
     if let Err(err) = boot_device(&ctx.paths, rt, &dev, ctx.engine, fresh, &ctx.env_vars) {
         return SimctlOutcome::err(1, err);
     }
-    let mut set = state.set;
-    if let Some(stored) = set.devices.iter_mut().find(|d| d.udid == dev.udid) {
-        stored.last_booted_at = Some(now_epoch_secs().to_string());
-    }
-    if let Err(err) = save_device_set(&ctx.paths, &set) {
-        return SimctlOutcome::err(1, err);
-    }
-    SimctlOutcome::ok_text(String::new())
+    touch_last_booted_at(ctx, &mut state.set, &dev.udid)
 }
 
-fn exec_shutdown(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
+fn exec_standby(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
+    let sessions = match load_device_sessions(ctx) {
+        Ok(s) => s,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    let dev = match resolve_device(&sessions.set.devices, &sessions.booted_flags, selector) {
+        Ok(d) => d.clone(),
+        Err((code, msg)) => return SimctlOutcome::err(code, msg),
+    };
+    let Some(idx) = sessions.set.devices.iter().position(|d| d.udid == dev.udid) else {
+        return SimctlOutcome::err(EXIT_INVALID_DEVICE, format!("Invalid device: {selector}"));
+    };
+    let sess_state = sessions
+        .session_states
+        .get(idx)
+        .copied()
+        .unwrap_or(SessionState::Dead);
+    match sess_state {
+        SessionState::Standby => SimctlOutcome::err(
+            EXIT_INVALID_STATE,
+            format!(
+                "Unable to standby device in current state: Standby ({})",
+                dev.udid
+            ),
+        ),
+        SessionState::Dead => SimctlOutcome::err(
+            EXIT_INVALID_STATE,
+            format!(
+                "Unable to standby device in current state: Shutdown ({})",
+                dev.udid
+            ),
+        ),
+        SessionState::Booted => {
+            let Some(Some(record)) = sessions.live_sessions.get(idx) else {
+                return SimctlOutcome::err(1, "missing active session record");
+            };
+            if let Err(err) = standby_device(&ctx.paths, record) {
+                return SimctlOutcome::err(1, err);
+            }
+            SimctlOutcome::ok_text(String::new())
+        }
+    }
+}
+
+fn exec_shutdown(ctx: &SimctlContext, selector: &str, standby: bool) -> SimctlOutcome {
+    if standby {
+        return exec_standby(ctx, selector);
+    }
     let state = match load_reconciled_state(ctx) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -543,10 +735,29 @@ fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) ->
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
     let idx = state.set.devices.iter().position(|d| d.udid == dev.udid);
+    let sess_state = idx
+        .and_then(|i| state.session_states.get(i).copied())
+        .unwrap_or(SessionState::Dead);
     let active = idx.and_then(|i| state.live_sessions.get(i).and_then(Option::as_ref));
-    let record = match active {
-        Some(rec) => rec.clone(),
-        None if boot_if_needed => {
+    let record = match sess_state {
+        SessionState::Booted => match active {
+            Some(rec) => rec.clone(),
+            None => return SimctlOutcome::err(1, "missing booted session record"),
+        },
+        SessionState::Standby if boot_if_needed => match active {
+            Some(rec) => match resume_device(&ctx.paths, rec) {
+                Ok(updated) => updated,
+                Err(err) => return SimctlOutcome::err(1, err),
+            },
+            None => return SimctlOutcome::err(1, "missing standby session record"),
+        },
+        SessionState::Standby => {
+            return SimctlOutcome::err(
+                EXIT_INVALID_STATE,
+                format!("Device {} is in standby (pass -b to resume).", dev.udid),
+            );
+        }
+        SessionState::Dead if boot_if_needed => {
             let rt = match resolve_runtime(&state.runtimes, Some(&dev.runtime_identifier)) {
                 Ok(r) => r,
                 Err(err) => return SimctlOutcome::err(1, err),
@@ -556,7 +767,7 @@ fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) ->
                 Err(err) => return SimctlOutcome::err(1, err),
             }
         }
-        None => {
+        SessionState::Dead => {
             return SimctlOutcome::err(
                 EXIT_INVALID_STATE,
                 format!("Device {} is not booted (pass -b to boot).", dev.udid),
@@ -575,15 +786,9 @@ fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) ->
 }
 
 fn exec_spawn(ctx: &SimctlContext, selector: &str, binary: &str, args: &[String]) -> SimctlOutcome {
-    let record = match resolve_device_and_session(ctx, selector) {
-        Err((code, msg)) => return SimctlOutcome::err(code, msg),
-        Ok((dev, None, _)) => {
-            return SimctlOutcome::err(
-                EXIT_INVALID_STATE,
-                format!("Unable to spawn in state: Shutdown ({})", dev.udid),
-            );
-        }
-        Ok((_dev, Some(rec), _)) => rec,
+    let (_dev, record, _runtimes) = match resolve_booted_session(ctx, selector) {
+        Ok(tuple) => tuple,
+        Err(out) => return out,
     };
     let child_env = extract_simctl_child_env(&ctx.env_vars);
     match spawn_in_device_with_env(&record, binary, args, &child_env) {
@@ -675,10 +880,16 @@ fn exec_terminate(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> Simct
 }
 
 fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlOutcome {
-    let (dev, maybe_rec, runtimes) = match resolve_device_and_session(ctx, selector) {
+    let (dev, maybe_rec, sess_state, runtimes) = match resolve_device_and_session(ctx, selector) {
         Ok(tuple) => tuple,
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
+    if sess_state == SessionState::Standby {
+        return SimctlOutcome::err(
+            EXIT_INVALID_STATE,
+            format!("Unable to install in current state: Standby ({})", dev.udid),
+        );
+    }
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
     let rt = find_device_runtime(&runtimes, &dev);
     if let (Some(record), Some(appctl)) = (maybe_rec, appctl_darwin_path(rt)) {
@@ -719,10 +930,19 @@ fn exec_install_booted(
 }
 
 fn exec_uninstall(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> SimctlOutcome {
-    let (dev, maybe_rec, runtimes) = match resolve_device_and_session(ctx, selector) {
+    let (dev, maybe_rec, sess_state, runtimes) = match resolve_device_and_session(ctx, selector) {
         Ok(tuple) => tuple,
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
+    if sess_state == SessionState::Standby {
+        return SimctlOutcome::err(
+            EXIT_INVALID_STATE,
+            format!(
+                "Unable to uninstall in current state: Standby ({})",
+                dev.udid
+            ),
+        );
+    }
     let rt = find_device_runtime(&runtimes, &dev);
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
     if let Some(rt_ref) = rt
@@ -756,13 +976,14 @@ fn exec_get_app_container(
     bundle_id: &str,
     kind: AppContainerKind,
 ) -> SimctlOutcome {
-    let (dev, maybe_rec, runtimes) = match resolve_device_and_session(ctx, selector) {
+    let (dev, maybe_rec, sess_state, runtimes) = match resolve_device_and_session(ctx, selector) {
         Ok(tuple) => tuple,
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
     let rt = find_device_runtime(&runtimes, &dev);
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
-    if let (Some(record), Some(appctl)) = (maybe_rec, appctl_darwin_path(rt))
+    if sess_state == SessionState::Booted
+        && let (Some(record), Some(appctl)) = (maybe_rec, appctl_darwin_path(rt))
         && let Some(outcome) =
             exec_get_app_container_booted(&record, &data_dir, rt, &appctl, bundle_id, kind)
     {
@@ -977,7 +1198,12 @@ fn exec_openurl(ctx: &SimctlContext, selector: &str, url: &str) -> SimctlOutcome
     }
 }
 
-type DeviceSessionTuple = (StoredDevice, Option<SessionRecord>, Vec<DiscoveredRuntime>);
+type DeviceSessionTuple = (
+    StoredDevice,
+    Option<SessionRecord>,
+    SessionState,
+    Vec<DiscoveredRuntime>,
+);
 
 fn resolve_device_and_session(
     ctx: &SimctlContext,
@@ -987,25 +1213,35 @@ fn resolve_device_and_session(
     let dev = resolve_device(&state.set.devices, &state.booted_flags, selector)?.clone();
     let idx = state.set.devices.iter().position(|d| d.udid == dev.udid);
     let rec = idx.and_then(|i| state.live_sessions.get(i).and_then(Option::clone));
-    Ok((dev, rec, state.runtimes))
+    let sess_state = idx
+        .and_then(|i| state.session_states.get(i).copied())
+        .unwrap_or(SessionState::Dead);
+    Ok((dev, rec, sess_state, state.runtimes))
 }
 
 fn resolve_booted_session(
     ctx: &SimctlContext,
     selector: &str,
 ) -> Result<(StoredDevice, SessionRecord, Vec<DiscoveredRuntime>), SimctlOutcome> {
-    let (dev, maybe_rec, runtimes) =
+    let (dev, maybe_rec, sess_state, runtimes) =
         resolve_device_and_session(ctx, selector).map_err(|(c, m)| SimctlOutcome::err(c, m))?;
-    let Some(rec) = maybe_rec else {
-        return Err(SimctlOutcome::err(
+    match (sess_state, maybe_rec) {
+        (SessionState::Booted, Some(rec)) => Ok((dev, rec, runtimes)),
+        (SessionState::Standby, _) => Err(SimctlOutcome::err(
+            EXIT_INVALID_STATE,
+            format!(
+                "Unable to perform operation in current state: Standby ({})",
+                dev.udid
+            ),
+        )),
+        _ => Err(SimctlOutcome::err(
             EXIT_INVALID_STATE,
             format!(
                 "Unable to perform operation in current state: Shutdown ({})",
                 dev.udid
             ),
-        ));
-    };
-    Ok((dev, rec, runtimes))
+        )),
+    }
 }
 
 fn json_outcome<T: Serialize>(val: &T) -> SimctlOutcome {
@@ -1151,5 +1387,160 @@ mod tests {
         );
         assert_eq!(no_dev.exit_code, EXIT_INVALID_DEVICE);
         assert!(fs::remove_dir_all(&state_dir).is_ok());
+    }
+
+    fn spawn_mock_serve_health(
+        serve_sock: &Path,
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = UnixListener::bind(serve_sock).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        assert!(listener.set_nonblocking(true).is_ok());
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let mut buf = [0_u8; 256];
+                        drop(conn.read(&mut buf));
+                        let body = r#"{"ok":true,"frames_received":5,"input_connected":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        drop(conn.write_all(resp.as_bytes()));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (stop, handle)
+    }
+
+    fn setup_mock_standby_ctx(root: &Path, udid: &str) -> SimctlContext {
+        let ctx = SimctlContext {
+            paths: XsimPaths {
+                apple_store: root.join("apple"),
+                runtimes_dir: root.join("empty-rt"),
+                state_dir: root.join("state"),
+            },
+            engine: ContainerEngine::Podman,
+            env_vars: BTreeMap::new(),
+        };
+        let set = DeviceSet {
+            devices: vec![StoredDevice {
+                udid: udid.to_owned(),
+                name: "StandbyPhone".to_owned(),
+                device_type_identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17e"
+                    .to_owned(),
+                runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned(),
+                created_at_epoch_s: 1,
+                last_booted_at: None,
+            }],
+            ..DeviceSet::default()
+        };
+        assert!(save_device_set(&ctx.paths, &set).is_ok());
+        ctx
+    }
+
+    fn assert_device_list_state(ctx: &SimctlContext, expected_state: &str) {
+        let listed = execute_simctl(
+            &SimctlCommand::List {
+                filter: ListFilter::Devices,
+                available_only: false,
+                json: true,
+            },
+            ctx,
+        );
+        assert_eq!(listed.exit_code, EXIT_OK);
+        assert!(
+            listed
+                .stdout
+                .contains(&format!(r#""state": "{expected_state}""#))
+        );
+    }
+
+    #[test]
+    fn standby_requires_booted_device_and_reports_standby_state_errors() {
+        let nanos = crate::session::read_proc_starttime(std::process::id()).unwrap_or(1);
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-exec-standby-{nanos}-{}",
+            std::process::id()
+        ));
+        let sock_dir = root.join("sock");
+        assert!(fs::create_dir_all(&sock_dir).is_ok());
+        let udid = generate_uuid_v4_upper().unwrap();
+        let ctx = setup_mock_standby_ctx(&root, &udid);
+
+        let shut_sb = execute_simctl(
+            &SimctlCommand::Standby {
+                device: udid.clone(),
+            },
+            &ctx,
+        );
+        assert_eq!(shut_sb.exit_code, EXIT_INVALID_STATE);
+        assert!(shut_sb.stderr.contains("Shutdown"));
+
+        let freeze_file = root.join("cgroup.freeze");
+        assert!(fs::write(&freeze_file, "1\n").is_ok());
+        let (srv_stop, srv_thread) = spawn_mock_serve_health(&sock_dir.join("serve.sock"));
+        let rec = SessionRecord {
+            udid: udid.clone(),
+            engine: "podman".to_owned(),
+            container_name: "xsim-mock-standby".to_owned(),
+            gpud_pid: None,
+            serve_pid: None,
+            power_pid: None,
+            container_pid: Some(std::process::id()),
+            container_starttime: Some(nanos),
+            cgroup_freeze_path: Some(freeze_file),
+            standby: true,
+            socket_dir: sock_dir,
+            session_dir: device_layout(&ctx.paths, &udid).session_dir,
+        };
+        assert!(crate::store::save_session_record(&ctx.paths, &rec).is_ok());
+
+        assert_device_list_state(&ctx, "Standby");
+        for cmd in [
+            SimctlCommand::Standby {
+                device: udid.clone(),
+            },
+            SimctlCommand::Delete {
+                target: DeleteTarget::Device(udid.clone()),
+            },
+            SimctlCommand::Spawn {
+                device: udid.clone(),
+                binary: "/usr/bin/true".to_owned(),
+                args: Vec::new(),
+            },
+        ] {
+            let err_out = execute_simctl(&cmd, &ctx);
+            assert_eq!(err_out.exit_code, EXIT_INVALID_STATE);
+            assert!(err_out.stderr.contains("Standby"));
+        }
+
+        let resumed = execute_simctl(
+            &SimctlCommand::Boot {
+                device: udid,
+                fresh: false,
+            },
+            &ctx,
+        );
+        assert_eq!(resumed.exit_code, EXIT_OK, "{}", resumed.stderr);
+        assert_device_list_state(&ctx, "Booted");
+
+        srv_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        srv_thread.join().unwrap();
+        assert!(fs::remove_dir_all(&root).is_ok());
     }
 }

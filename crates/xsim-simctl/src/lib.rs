@@ -77,8 +77,10 @@ pub enum SimctlCommand {
     Erase { target: EraseTarget },
     /// `simctl boot <device> [--fresh]`
     Boot { device: String, fresh: bool },
-    /// `simctl shutdown <device>`
-    Shutdown { device: String },
+    /// `simctl standby <device>`
+    Standby { device: String },
+    /// `simctl shutdown [--standby] <device>`
+    Shutdown { device: String, standby: bool },
     /// `simctl bootstatus <device> [-b]`
     BootStatus {
         device: String,
@@ -257,10 +259,13 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "create" => parse_create(rest),
         "delete" => parse_delete(rest),
         "erase" => parse_erase(rest),
-        "boot" => parse_boot(rest),
-        "shutdown" => {
-            parse_single_device("shutdown", rest).map(|device| SimctlCommand::Shutdown { device })
+        "boot" => parse_device_with_flag("boot", "--fresh", rest)
+            .map(|(device, fresh)| SimctlCommand::Boot { device, fresh }),
+        "standby" => {
+            parse_single_device("standby", rest).map(|device| SimctlCommand::Standby { device })
         }
+        "shutdown" => parse_device_with_flag("shutdown", "--standby", rest)
+            .map(|(device, standby)| SimctlCommand::Shutdown { device, standby }),
         "bootstatus" => parse_bootstatus(rest),
         "spawn" => parse_spawn(rest),
         "launch" => parse_launch(rest),
@@ -357,15 +362,19 @@ fn parse_erase(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     Ok(SimctlCommand::Erase { target })
 }
 
-fn parse_boot(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+fn parse_device_with_flag(
+    subcommand: &'static str,
+    opt_flag: &str,
+    args: &[String],
+) -> Result<(String, bool), SimctlParseError> {
     let mut device: Option<String> = None;
-    let mut fresh = false;
+    let mut flag_set = false;
     for tok in args {
-        if tok == "--fresh" {
-            fresh = true;
+        if tok == opt_flag {
+            flag_set = true;
         } else if tok.starts_with('-') || device.is_some() {
             return Err(SimctlParseError::UnknownFlag {
-                subcommand: "boot",
+                subcommand,
                 flag: tok.clone(),
             });
         } else {
@@ -374,11 +383,11 @@ fn parse_boot(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     }
     let Some(device) = device else {
         return Err(SimctlParseError::MissingArg {
-            subcommand: "boot",
+            subcommand,
             arg: "device",
         });
     };
-    Ok(SimctlCommand::Boot { device, fresh })
+    Ok((device, flag_set))
 }
 
 fn parse_bootstatus(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
@@ -415,6 +424,12 @@ fn parse_single_device(sub: &'static str, args: &[String]) -> Result<String, Sim
             arg: "device",
         });
     };
+    if dev.starts_with('-') {
+        return Err(SimctlParseError::UnknownFlag {
+            subcommand: sub,
+            flag: dev.clone(),
+        });
+    }
     if let Some(extra) = rest.first() {
         return Err(SimctlParseError::UnknownFlag {
             subcommand: sub,
@@ -742,6 +757,37 @@ mod tests {
     }
 
     #[test]
+    fn parses_standby_and_shutdown_standby_flags() {
+        assert_eq!(
+            parse_simctl_args(&vecs(&["standby", "booted"])).unwrap(),
+            SimctlCommand::Standby {
+                device: "booted".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&["shutdown", "booted"])).unwrap(),
+            SimctlCommand::Shutdown {
+                device: "booted".to_owned(),
+                standby: false,
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&["shutdown", "--standby", "booted"])).unwrap(),
+            SimctlCommand::Shutdown {
+                device: "booted".to_owned(),
+                standby: true,
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&["shutdown", "booted", "--standby"])).unwrap(),
+            SimctlCommand::Shutdown {
+                device: "booted".to_owned(),
+                standby: true,
+            }
+        );
+    }
+
+    #[test]
     fn rejects_unknown_subcommands_flags_and_missing_args() {
         assert!(matches!(
             parse_simctl_args(&[]),
@@ -753,6 +799,18 @@ mod tests {
         ));
         assert!(matches!(
             parse_simctl_args(&vecs(&["boot", "--bogus"])),
+            Err(SimctlParseError::UnknownFlag { .. })
+        ));
+        assert!(matches!(
+            parse_simctl_args(&vecs(&["shutdown", "--bogus", "booted"])),
+            Err(SimctlParseError::UnknownFlag { .. })
+        ));
+        assert!(matches!(
+            parse_simctl_args(&vecs(&["standby", "--bogus"])),
+            Err(SimctlParseError::UnknownFlag { .. })
+        ));
+        assert!(matches!(
+            parse_simctl_args(&vecs(&["standby", "dev1", "dev2"])),
             Err(SimctlParseError::UnknownFlag { .. })
         ));
         assert!(matches!(

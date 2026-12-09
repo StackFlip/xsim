@@ -270,6 +270,7 @@ fn full_offline_device_and_app_lifecycle_enforces_apple_exit_codes() {
     let shut_err = execute_simctl(
         &SimctlCommand::Shutdown {
             device: udid.clone(),
+            standby: false,
         },
         &ctx,
     );
@@ -278,6 +279,7 @@ fn full_offline_device_and_app_lifecycle_enforces_apple_exit_codes() {
     let booted_err = execute_simctl(
         &SimctlCommand::Shutdown {
             device: "booted".to_owned(),
+            standby: false,
         },
         &ctx,
     );
@@ -351,5 +353,126 @@ fn captures_live_png_screenshot_from_xsim_serve() {
         }
         drop(handle);
     }
+    assert!(fs::remove_dir_all(root).is_ok());
+}
+
+fn spawn_mock_serve_listener(
+    serve_sock: &Path,
+) -> Option<(
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread::JoinHandle<()>,
+)> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = std::os::unix::net::UnixListener::bind(serve_sock).ok()?;
+    listener.set_nonblocking(true).ok()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut conn, _)) => {
+                    let mut buf = [0_u8; 256];
+                    drop(std::io::Read::read(&mut conn, &mut buf));
+                    let body = r#"{"ok":true,"frames_received":3,"input_connected":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    drop(conn.write_all(resp.as_bytes()));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Some((stop, handle))
+}
+
+fn seed_fastpath_session(ctx: &SimctlContext, sock_dir: &Path, freeze_file: &Path) {
+    let rec = xsim_simctl::store::SessionRecord {
+        udid: SAMPLE_UDID.to_owned(),
+        engine: "podman".to_owned(),
+        container_name: "xsim-mock-fastpath".to_owned(),
+        gpud_pid: None,
+        serve_pid: None,
+        power_pid: None,
+        container_pid: Some(std::process::id()),
+        container_starttime: xsim_simctl::session::read_proc_starttime(std::process::id()),
+        cgroup_freeze_path: Some(freeze_file.to_path_buf()),
+        standby: false,
+        socket_dir: sock_dir.to_path_buf(),
+        session_dir: ctx
+            .paths
+            .state_dir
+            .join("devices")
+            .join(SAMPLE_UDID)
+            .join("session"),
+    };
+    assert!(xsim_simctl::store::save_session_record(&ctx.paths, &rec).is_ok());
+}
+
+#[test]
+fn standby_and_fast_resume_work_without_runtimes_dir() {
+    use std::sync::atomic::Ordering;
+
+    let root = unique_root("standby-fastpath");
+    let sock_dir = root.join("sock");
+    assert!(fs::create_dir_all(&sock_dir).is_ok());
+    let Some((stop, srv_thread)) = spawn_mock_serve_listener(&sock_dir.join("serve.sock")) else {
+        panic!("bind serve.sock failed");
+    };
+
+    // Point XSIM_RUNTIMES_DIR at a file (unreadable as a dir) to prove fast-path skips runtime discovery.
+    let broken_rt_marker = root.join("not-a-runtimes-dir");
+    assert!(fs::write(&broken_rt_marker, b"blocked").is_ok());
+    let ctx = SimctlContext {
+        paths: XsimPaths {
+            apple_store: root.join("apple"),
+            runtimes_dir: broken_rt_marker,
+            state_dir: root.join("state"),
+        },
+        engine: ContainerEngine::Podman,
+        env_vars: BTreeMap::new(),
+    };
+    seed_fixed_udid_device(&ctx);
+    let freeze_file = root.join("cgroup.freeze");
+    assert!(fs::write(&freeze_file, "0\n").is_ok());
+    seed_fastpath_session(&ctx, &sock_dir, &freeze_file);
+
+    let sb_out = execute_simctl(
+        &SimctlCommand::Standby {
+            device: SAMPLE_UDID.to_owned(),
+        },
+        &ctx,
+    );
+    assert_eq!(sb_out.exit_code, EXIT_OK, "{}", sb_out.stderr);
+    assert_eq!(
+        fs::read_to_string(&freeze_file).ok().as_deref(),
+        Some("1\n")
+    );
+
+    let boot_out = execute_simctl(
+        &SimctlCommand::Boot {
+            device: SAMPLE_UDID.to_owned(),
+            fresh: false,
+        },
+        &ctx,
+    );
+    assert_eq!(boot_out.exit_code, EXIT_OK, "{}", boot_out.stderr);
+    assert_eq!(
+        fs::read_to_string(&freeze_file).ok().as_deref(),
+        Some("0\n")
+    );
+    let resumed_rec = xsim_simctl::store::load_session_record(&ctx.paths, SAMPLE_UDID)
+        .ok()
+        .flatten();
+    assert_eq!(resumed_rec.map(|r| r.standby), Some(false));
+
+    stop.store(true, Ordering::Relaxed);
+    assert!(srv_thread.join().is_ok());
     assert!(fs::remove_dir_all(root).is_ok());
 }

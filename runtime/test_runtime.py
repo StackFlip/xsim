@@ -432,9 +432,17 @@ class RuntimeUnitTests(unittest.TestCase):
                 *in_container_boot.FULL_ONLY_SYMLINK_JOBS,
             )
             for label in base_symlinks:
-                (daemons / f"{label}.plist").write_bytes(
-                    plistlib.dumps({"Label": label, "Program": f"/usr/libexec/{label}"})
-                )
+                payload: dict[str, object] = {"Label": label, "Program": f"/usr/libexec/{label}"}
+                if label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS:
+                    payload.update(
+                        {
+                            "RunAtLoad": True,
+                            "KeepAlive": {"SuccessfulExit": False},
+                            "StartInterval": 60,
+                            "MachServices": {f"{label}.service": True},
+                        }
+                    )
+                (daemons / f"{label}.plist").write_bytes(plistlib.dumps(payload))
             for label in in_container_boot.UI_JOBS:
                 parent_dir = angels if label == "com.apple.SpringBoard" else daemons
                 (parent_dir / f"{label}.plist").write_bytes(
@@ -565,12 +573,27 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertIn("DYLD_INSERT_LIBRARIES", bp_full["Bootstrap"]["Self"])
             self.assertNotIn("OS_ACTIVITY_MODE", bp_full["Bootstrap"]["Child"])
             self.assertTrue((sess_full / "config/jobs/com.apple.chronod.plist").is_symlink())
-            self.assertTrue((sess_full / "config/jobs/com.apple.locationd.plist").is_symlink())
-            self.assertTrue((sess_full / "config/jobs/com.apple.navd.plist").is_symlink())
-            self.assertTrue((sess_full / "config/jobs/com.apple.dmd.plist").is_symlink())
+            self.assertTrue((sess_full / "config/jobs/com.apple.fontservicesd.plist").is_symlink())
+            for ondemand_label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS:
+                ondemand_dst = sess_full / f"config/jobs/{ondemand_label}.plist"
+                self.assertTrue(ondemand_dst.is_file())
+                self.assertFalse(ondemand_dst.is_symlink())
+                self.assertFalse((sess_full / f"deferred-config/jobs/{ondemand_label}.plist").exists())
+                ondemand_pl = plistlib.loads(ondemand_dst.read_bytes())
+                self.assertIs(ondemand_pl["RunAtLoad"], False)
+                self.assertNotIn("KeepAlive", ondemand_pl)
+                self.assertNotIn("StartInterval", ondemand_pl)
+                self.assertEqual(ondemand_pl["MachServices"], {f"{ondemand_label}.service": True})
+            self.assertFalse((sess_full / "config/jobs/com.apple.dmd.plist").exists())
+            self.assertFalse((sess_full / "deferred-config/jobs/com.apple.chronod.plist").exists())
+            self.assertFalse((sess_full / "deferred-config/jobs/com.apple.fontservicesd.plist").exists())
+            self.assertTrue((sess_full / "deferred-config/jobs/com.apple.dmd.plist").is_symlink())
             deferred_full = staged_full["deferred_jobs"]
             assert isinstance(deferred_full, list)
-            self.assertEqual(len(deferred_full), 7)
+            self.assertEqual(
+                len(deferred_full),
+                len(in_container_boot.DEFERRED_SYMLINK_JOBS) + len(in_container_boot.FULL_DEFERRED_SYMLINK_JOBS),
+            )
             self.assertTrue((sess_full / "deferred-config/jobs/com.apple.tccd.plist").is_symlink())
             self.assertFalse((sess_full / "config/jobs/com.apple.tccd.plist").exists())
             self.assertFalse((sess_full / "config/jobs/com.apple.FileProvider.plist").exists())
@@ -910,9 +933,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 frame_trace=False,
             )
         }
-        self.assertFalse(
-            any(item.startswith("XSIM_METAL_VULKAN_SOCKET=") for item in no_gpu_svcs["sfb-listener"])
-        )
+        self.assertFalse(any(item.startswith("XSIM_METAL_VULKAN_SOCKET=") for item in no_gpu_svcs["sfb-listener"]))
 
         traced_svcs = {
             name: env_list
@@ -928,6 +949,28 @@ class RuntimeUnitTests(unittest.TestCase):
         self.assertIn("XSIM_FRAME_TRACE=1", traced_svcs["sfb-listener"])
         self.assertIn("XSIM_FRAME_TRACE=1", traced_svcs["metal-sim-server"])
         self.assertNotIn("XSIM_FRAME_TRACE=1", traced_svcs["iosurface-remote-server"])
+
+    def test_ensure_owned_uid_gid_walks_and_skips_matching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "owned"
+            sub = root / "sub"
+            sub.mkdir(parents=True)
+            f = sub / "item.plist"
+            f.write_text("ok")
+            link = root / "link.plist"
+            link.symlink_to("sub/item.plist")
+
+            calls: list[tuple[str, int, int]] = []
+            uid_now = os.getuid()
+            gid_now = os.getgid()
+            with mock.patch("os.lchown", side_effect=lambda p, u, g: calls.append((str(p), u, g))):
+                in_container_boot._ensure_owned_uid_gid(root, uid_now, gid_now)
+                self.assertEqual(calls, [])
+                in_container_boot._ensure_owned_uid_gid(root, uid_now + 1, gid_now + 1)
+                self.assertEqual(
+                    {Path(p) for p, u, g in calls if u == uid_now + 1 and g == gid_now + 1},
+                    {root, sub, f, link},
+                )
 
     def test_zero_lab_paths_across_repo_code(self) -> None:
         for rel_dir in ("oci", "runtime", "crates"):

@@ -352,9 +352,9 @@ def _dismiss_maps_modals(
 def _detect_any_location_or_widget_alert(frame_path: Path) -> tuple[float, float] | None:
     """Detect either a SpringBoard location alert or widget location alert during Home return."""
     tsv_data = _run_ocr_tsv(frame_path)
-    return _detect_widget_location_alert_target(
+    return _detect_widget_location_alert_target(frame_path, tsv_data=tsv_data) or _detect_location_permission_target(
         frame_path, tsv_data=tsv_data
-    ) or _detect_location_permission_target(frame_path, tsv_data=tsv_data)
+    )
 
 
 def _is_transient_fbs_error(stderr: str) -> bool:

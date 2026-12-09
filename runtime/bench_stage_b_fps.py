@@ -248,9 +248,7 @@ def parse_frame_trace_logs(logs_dir: Path) -> dict[str, Any]:
             "sfb_listener_reply_destroy_mean_us": _field_mean(sfb_sum, "reply_destroy_us"),
             "sfb_listener_cb_mean_us": _field_mean(sfb_sum, "cb_us"),
             "metal_sim_count": int(metal_sum["count"]),
-            "metal_sim_skipped_iosurfaces_count": sum(
-                rec.get("skipped_iosurfaces", 0) for rec in metal_records
-            ),
+            "metal_sim_skipped_iosurfaces_count": sum(rec.get("skipped_iosurfaces", 0) for rec in metal_records),
             "metal_sim_total_mean_us": _field_mean(metal_sum, "total_us"),
             "metal_sim_readback_mean_us": _field_mean(metal_sum, "readback_us"),
             "metal_sim_rpc_mean_us": _field_mean(metal_sum, "rpc_us"),
@@ -346,9 +344,7 @@ def _read_dserver_call_stats_json(stats_path: Path, engine: str) -> dict[str, An
     return loaded if isinstance(loaded, dict) else None
 
 
-def _diff_dserver_call_stats(
-    before: dict[str, Any], after: dict[str, Any], top_n: int = 30
-) -> dict[str, Any]:
+def _diff_dserver_call_stats(before: dict[str, Any], after: dict[str, Any], top_n: int = 30) -> dict[str, Any]:
     def _counter_delta(key: str) -> dict[str, Any]:
         raw_b = before.get(key)
         raw_a = after.get(key)
@@ -481,12 +477,12 @@ def _extract_proc_comm(stat_line: str) -> str:
 
 def _snapshot_container_proc(engine: str, container_name: str) -> dict[tuple[str, int], tuple[str, int]]:
     script = (
-        'for d in /proc/[0-9]*; do '
+        "for d in /proc/[0-9]*; do "
         '[ -r "$d/stat" ] || continue; '
         's=$(cat "$d/stat" 2>/dev/null) || continue; '
         'c=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null | cut -c1-80); '
         'printf "%s\\t%s\\n" "$s" "$c"; '
-        'done'
+        "done"
     )
     res = subprocess.run(
         [engine, "exec", container_name, "sh", "-c", script],
@@ -509,17 +505,17 @@ def _snapshot_container_proc(engine: str, container_name: str) -> dict[tuple[str
 
 def _snapshot_dserver_threads(engine: str, container_name: str) -> dict[int, tuple[str, int]]:
     script = (
-        'for p in /proc/[0-9]*/comm; do '
+        "for p in /proc/[0-9]*/comm; do "
         '[ -r "$p" ] || continue; '
         'c=$(cat "$p" 2>/dev/null) || continue; '
         'if [ "$c" = "darlingserver" ]; then '
-        'd=${p%/comm}; '
+        "d=${p%/comm}; "
         'for t in "$d"/task/[0-9]*/stat; do '
         '[ -r "$t" ] && cat "$t" 2>/dev/null; '
-        'done; '
-        'break; '
-        'fi; '
-        'done'
+        "done; "
+        "break; "
+        "fi; "
+        "done"
     )
     res = subprocess.run(
         [engine, "exec", container_name, "sh", "-c", script],
@@ -577,9 +573,7 @@ def _snapshot_host_proc() -> dict[tuple[str, int], tuple[str, int]]:
         first_tok = cmdline.strip().split(" ", 1)[0]
         tok_name = first_tok.rsplit("/", 1)[-1]
         if not (
-            comm.startswith("xsim")
-            or tok_name.startswith("xsim")
-            or tok_name in ("conmon", "apfs-fuse", "podman")
+            comm.startswith("xsim") or tok_name.startswith("xsim") or tok_name in ("conmon", "apfs-fuse", "podman")
         ):
             continue
         parsed = _parse_proc_stat_line(stat_line, cmdline)
@@ -997,19 +991,17 @@ def run_stage_b_bench(
 
         traced_env = dict(base_env)
         traced_env["XSIM_FRAME_TRACE"] = "1"
-        cmd_ms, first_ms, settled_ms, home_metrics, home_grid, _wall, container_name, sock_dir = (
-            _boot_and_settle_home(
-                xsim_bin=xsim_bin,
-                env=traced_env,
-                engine=engine,
-                state_dir=state_dir,
-                udid=udid,
-                shot_path=out_dir / "home-traced.png",
-                boot_timeout_secs=boot_timeout_secs,
-                home_timeout_secs=360.0,
-                wallpaper_grace_secs=150.0,
-                require_wallpaper=True,
-            )
+        cmd_ms, first_ms, settled_ms, home_metrics, home_grid, _wall, container_name, sock_dir = _boot_and_settle_home(
+            xsim_bin=xsim_bin,
+            env=traced_env,
+            engine=engine,
+            state_dir=state_dir,
+            udid=udid,
+            shot_path=out_dir / "home-traced.png",
+            boot_timeout_secs=boot_timeout_secs,
+            home_timeout_secs=360.0,
+            wallpaper_grace_secs=150.0,
+            require_wallpaper=True,
         )
         active_container = container_name
         print(
@@ -1110,9 +1102,7 @@ def run_stage_b_bench(
                             **_snapshot_container_proc(engine, container_name),
                             **_snapshot_host_proc(),
                         }
-                        cpu_profile[name] = _diff_proc_snapshots(
-                            snap_before, snap_after, t_w_ms / 1000.0
-                        )
+                        cpu_profile[name] = _diff_proc_snapshots(snap_before, snap_after, t_w_ms / 1000.0)
                         if thr_before is not None:
                             thr_after = _snapshot_dserver_threads(engine, container_name)
                             dserver_thread_profile[name] = _diff_thread_snapshots(
@@ -1121,9 +1111,7 @@ def run_stage_b_bench(
                         if calls_before is not None:
                             calls_after = _read_dserver_call_stats_json(live_call_stats_path, engine)
                             if calls_after is not None:
-                                dserver_call_stats_delta[name] = _diff_dserver_call_stats(
-                                    calls_before, calls_after
-                                )
+                                dserver_call_stats_delta[name] = _diff_dserver_call_stats(calls_before, calls_after)
                 stats = compute_active_fps_stats(sampler.slice_timestamps(w_start, w_end))
                 stats["wall_ms"] = t_w_ms
                 workload_stats[name] = stats

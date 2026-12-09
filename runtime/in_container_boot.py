@@ -150,6 +150,23 @@ FULL_ONLY_SYMLINK_JOBS = (
     "com.apple.sleepd",
 )
 
+FULL_EAGER_SYMLINK_JOBS = (
+    "com.apple.chronod",
+    "com.apple.fontservicesd",
+)
+
+FULL_ONDEMAND_EAGER_JOBS = (
+    "com.apple.locationd",
+    "com.apple.navd",
+    "com.apple.sleepd",
+)
+
+FULL_DEFERRED_SYMLINK_JOBS = tuple(
+    label
+    for label in FULL_ONLY_SYMLINK_JOBS
+    if label not in FULL_EAGER_SYMLINK_JOBS and label not in FULL_ONDEMAND_EAGER_JOBS
+)
+
 UI_JOBS = (
     "com.apple.runningboardd",
     "com.apple.backboardd",
@@ -551,6 +568,19 @@ def stage_boot_configurations(
         # Relative target preserves Darling's `/Volumes/SystemRoot` root translation.
         dst.symlink_to(os.path.relpath(src.resolve(), jobs_dir.resolve()))
 
+    def write_ondemand_job(jobs_dir: Path, label: str) -> None:
+        src = resolve_job_plist(runtime_root, label)
+        job = copy.deepcopy(plistlib.loads(src.read_bytes()))
+        if job.get("Label") != label:
+            raise ValueError(f"Unexpected Label in {src}: {job.get('Label')!r}")
+        job["RunAtLoad"] = False
+        job.pop("KeepAlive", None)
+        job.pop("StartInterval", None)
+        dst = jobs_dir / f"{label}.plist"
+        dst.unlink(missing_ok=True)
+        dst.write_bytes(plistlib.dumps(job, sort_keys=False))
+        os.chmod(dst, 0o644)
+
     config_dir = session_dir / "config"
     config_jobs = config_dir / "jobs"
     ui_config_dir = session_dir / "ui-config"
@@ -570,9 +600,13 @@ def stage_boot_configurations(
         write_rewritten_job(config_jobs, label, base_extra)
 
     base_symlinks = list(CORE_SYMLINK_JOBS)
+    deferred_list = list(DEFERRED_SYMLINK_JOBS)
     if boot_profile == "full":
-        base_symlinks.extend(FULL_ONLY_SYMLINK_JOBS)
-    for label in DEFERRED_SYMLINK_JOBS:
+        base_symlinks.extend(FULL_EAGER_SYMLINK_JOBS)
+        deferred_list.extend(FULL_DEFERRED_SYMLINK_JOBS)
+        for label in FULL_ONDEMAND_EAGER_JOBS:
+            write_ondemand_job(config_jobs, label)
+    for label in deferred_list:
         write_symlink_job(deferred_jobs, label)
     for label in base_symlinks:
         write_symlink_job(config_jobs, label)
@@ -656,7 +690,7 @@ def stage_boot_configurations(
         "boot_profile": boot_profile,
         "self_env": self_env,
         "child_env": child_env,
-        "deferred_jobs": list(DEFERRED_SYMLINK_JOBS),
+        "deferred_jobs": deferred_list,
     }
 
 
@@ -716,7 +750,7 @@ def start_mdns_bridge(
             and sock_path.is_socket()
         ):
             return proc
-        time.sleep(0.05)
+        time.sleep(0.01)
     proc.terminate()
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=2.0)
@@ -767,11 +801,7 @@ def build_host_services_spec(
                 f"{display_bin}/iosurface-remote-server",
                 "--service",
                 "com.apple.IOSurface.Remote",
-                *(
-                    ["--vulkan-socket", darwin_path(metal_socket_container)]
-                    if metal_socket_container
-                    else []
-                ),
+                *(["--vulkan-socket", darwin_path(metal_socket_container)] if metal_socket_container else []),
             ],
         ),
         (
@@ -1009,6 +1039,24 @@ def _shm_has_home_ui(shm_path: Path) -> bool:
     return non_black_frac >= 0.002 and (colorful_frac >= 0.005 or bucket_count >= 16)
 
 
+def _ensure_owned_uid_gid(root: Path, uid: int = 1000, gid: int = 1000) -> None:
+    """Recursively ensure `root` and its descendants belong to `uid:gid` without subprocess overhead."""
+    stack: list[Path] = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            continue
+        if st.st_uid != uid or st.st_gid != gid:
+            with contextlib.suppress(OSError):
+                os.lchown(cur, uid, gid)
+        if stat.S_ISDIR(st.st_mode):
+            with contextlib.suppress(OSError), os.scandir(cur) as it:
+                for entry in it:
+                    stack.append(Path(entry.path))
+
+
 def _shm_has_full_wallpaper(shm_path: Path) -> bool:
     """Return True when the latest `frames.shm` slot shows settled full-screen wallpaper colors."""
     sampled = _sample_shm_ratios(shm_path)
@@ -1096,48 +1144,54 @@ def main(argv: Sequence[str] | None = None) -> int:
         logs_dir,
         host_home_dir,
     ):
-        subprocess.run(["chown", "-R", "1000:1000", str(owned_root)], check=True)
+        _ensure_owned_uid_gid(owned_root, 1000, 1000)
     ensure_networking_writable_dirs(data_dir)
     phases["prepare_stage_ms"] = round((time.monotonic() - t_start) * 1000.0, 2)
 
-    # 2. Start L2 mDNS bridge, prepare /private/var/tmp on host FS, start darlingserver, and wire /var/run/mDNSResponder
-    mdns_proc = start_mdns_bridge(socket_dir, logs_dir)
+    # 2. Wire /var/run/mDNSResponder before mounting overlayfs, then start L2 mDNS bridge and darlingserver concurrently
+    mdns_proc: subprocess.Popen[bytes] | None = None
     try:
-        t_srv = time.monotonic()
         prefix_tmp = prefix / "private/var/tmp"
         prefix_tmp.mkdir(parents=True, exist_ok=True)
         os.chmod(prefix_tmp, 0o1777)
+        if Path(MDNS_BRIDGE_BIN_CONTAINER).is_file():
+            t_mdns = time.monotonic()
+            mdns_darwin = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock"
+            priv_run = prefix / "private/var/run"
+            priv_run.mkdir(parents=True, exist_ok=True)
+            priv_link = priv_run / "mDNSResponder"
+            if priv_link.is_symlink() or priv_link.exists():
+                priv_link.unlink()
+            priv_link.symlink_to(mdns_darwin)
+            var_run = prefix / "var/run"
+            if var_run.is_dir() and not var_run.is_symlink():
+                var_link = var_run / "mDNSResponder"
+                if var_link.is_symlink() or var_link.exists():
+                    var_link.unlink()
+                var_link.symlink_to(mdns_darwin)
+            phases["mdns_link_ms"] = round((time.monotonic() - t_mdns) * 1000.0, 2)
+
+        t_srv = time.monotonic()
         dserver_env = (
             {"XSIM_DSERVER_CALL_STATS": str(logs_dir / "dserver-call-stats.txt")}
             if os.environ.get("XSIM_FRAME_TRACE") == "1"
             else None
         )
-        res_srv = run_darling(prefix, "shell", "/usr/bin/true", env_extra=dserver_env, check=False)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as prep_pool:
+            fut_mdns = prep_pool.submit(start_mdns_bridge, socket_dir, logs_dir)
+            fut_srv = prep_pool.submit(
+                run_darling,
+                prefix,
+                "shell",
+                "/usr/bin/true",
+                env_extra=dserver_env,
+                check=False,
+            )
+            mdns_proc = fut_mdns.result()
+            res_srv = fut_srv.result()
         if res_srv.returncode != 0:
             raise RuntimeError(f"darlingserver readiness check failed: rc={res_srv.returncode} err={res_srv.stderr!r}")
         phases["darlingserver_ready_ms"] = round((time.monotonic() - t_srv) * 1000.0, 2)
-
-        if mdns_proc is not None:
-            t_mdns = time.monotonic()
-            mdns_darwin = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock"
-            res_link = run_darling(
-                prefix,
-                "shell",
-                "/bin/sh",
-                "-c",
-                (
-                    "mkdir -p /var/run /private/var/run "
-                    "&& rm -f /var/run/mDNSResponder /private/var/run/mDNSResponder "
-                    '&& ln -sf "$1" /var/run/mDNSResponder '
-                    '&& ln -sf "$1" /private/var/run/mDNSResponder'
-                ),
-                "_",
-                mdns_darwin,
-                check=False,
-            )
-            if res_link.returncode != 0:
-                raise RuntimeError(f"link mDNSResponder failed: rc={res_link.returncode} err={res_link.stderr!r}")
-            phases["mdns_link_ms"] = round((time.monotonic() - t_mdns) * 1000.0, 2)
 
         # 3. Start host Mach receivers and load parent launchd_sim job in parallel
         t_host = time.monotonic()
@@ -1176,32 +1230,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             phases["load_parent_ms"] = fut_parent.result()
         phases["host_services_ms"] = round((time.monotonic() - t_host) * 1000.0, 2)
 
-        t_reg = time.monotonic()
         liblaunch_sim = f"{staged['overlay_darwin']}/usr/lib/system/host/liblaunch_sim.dylib"
         helpers_darwin = "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers"
-        res_reg = run_darling(
-            prefix,
-            "shell",
-            "/usr/bin/env",
-            "XSIM_BOOTSTRAP_REGISTRAR_EUID=1000",
-            f"{helpers_darwin}/bootstrap-host-rendezvous",
-            "register-parent",
-            liblaunch_sim,
-            str(staged["sim_label"]),
-            check=False,
-        )
-        if res_reg.returncode != 0:
-            raise RuntimeError(f"register-parent failed: {res_reg.stdout!r} {res_reg.stderr!r}")
-        phases["register_host_ms"] = round((time.monotonic() - t_reg) * 1000.0, 2)
-
         t_imp = time.monotonic()
         sorted_env = [f"{k}={v}" for k, v in sorted(self_env.items())]
         res_imp = run_darling(
             prefix,
             "shell",
-            "/usr/bin/env",
-            "-i",
-            "XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1",
+            "/bin/sh",
+            "-c",
+            (
+                'XSIM_BOOTSTRAP_REGISTRAR_EUID=1000 "$1" register-parent "$2" "$3" && '
+                'shift 3 && exec /usr/bin/env -i XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1 "$@"'
+            ),
+            "_",
+            f"{helpers_darwin}/bootstrap-host-rendezvous",
+            liblaunch_sim,
+            str(staged["sim_label"]),
             f"{helpers_darwin}/bootstrap-numeric-exec",
             f"{helpers_darwin}/bootstrap-runtime-launch",
             liblaunch_sim,
@@ -1218,8 +1263,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             check=False,
         )
         if res_imp.returncode != 0:
-            raise RuntimeError(f"import-ui failed: {res_imp.stdout!r} {res_imp.stderr!r}")
-        phases["import_ui_ms"] = round((time.monotonic() - t_imp) * 1000.0, 2)
+            raise RuntimeError(f"register-and-import-ui failed: {res_imp.stdout!r} {res_imp.stderr!r}")
+        imp_ms = round((time.monotonic() - t_imp) * 1000.0, 2)
+        phases["register_and_import_ui_ms"] = imp_ms
+        phases["register_host_ms"] = 0.0
+        phases["import_ui_ms"] = imp_ms
         phases["total_in_container_launch_ms"] = round((time.monotonic() - t_start) * 1000.0, 2)
 
         phases_file = session_dir / "boot-phases.json"
@@ -1255,13 +1303,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         deferred_loaded = False
         home_seen_at: float | None = None
         wallpaper_seen_at: float | None = None
-        poll_tick = 0
         shm_path = socket_dir / "frames.shm"
         while not stopping:
-            poll_tick += 1
             if not deferred_loaded and staged["deferred_jobs"]:
                 if home_seen_at is None and (
-                    home_ready_marker.is_file() or (poll_tick % 5 == 0 and _shm_has_home_ui(shm_path))
+                    home_ready_marker.is_file() or _shm_has_home_ui(shm_path)
                 ):
                     home_seen_at = time.monotonic()
                 should_trigger = False
@@ -1269,12 +1315,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if args.boot_profile == "fast":
                         should_trigger = True
                     else:
-                        if wallpaper_seen_at is None and poll_tick % 5 == 0 and _shm_has_full_wallpaper(shm_path):
+                        if wallpaper_seen_at is None and _shm_has_full_wallpaper(shm_path):
                             wallpaper_seen_at = time.monotonic()
                         now_mono = time.monotonic()
-                        if (wallpaper_seen_at is not None and (now_mono - wallpaper_seen_at) >= 3.0) or (
-                            now_mono - home_seen_at
-                        ) >= 90.0:
+                        if wallpaper_seen_at is not None or (now_mono - home_seen_at) >= 90.0:
                             should_trigger = True
                 if should_trigger:
                     deferred_loaded = True

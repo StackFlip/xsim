@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 from runtime import (  # noqa: E402
     adhoc_codesign,
     bench_stage_b_fps,
+    bench_stage_c_boot,
     corpus_sources,
     in_container_boot,
     run_compat_suite,
@@ -357,6 +358,21 @@ void* __bsd_syscall_table[600] = {
         self.assertEqual(len(in_container_boot.DEFERRED_SYMLINK_JOBS), 7)
         self.assertEqual(set(in_container_boot.DEFERRED_SYMLINK_JOBS), expected_deferred)
         self.assertEqual(in_container_boot.FULL_ONLY_SYMLINK_JOBS, expected_full_only)
+        self.assertEqual(
+            in_container_boot.FULL_EAGER_SYMLINK_JOBS,
+            ("com.apple.chronod", "com.apple.fontservicesd"),
+        )
+        self.assertEqual(
+            in_container_boot.FULL_ONDEMAND_EAGER_JOBS,
+            ("com.apple.locationd", "com.apple.navd", "com.apple.sleepd"),
+        )
+        eager_set = set(in_container_boot.FULL_EAGER_SYMLINK_JOBS)
+        ondemand_set = set(in_container_boot.FULL_ONDEMAND_EAGER_JOBS)
+        deferred_set = set(in_container_boot.FULL_DEFERRED_SYMLINK_JOBS)
+        self.assertEqual(eager_set | ondemand_set | deferred_set, set(in_container_boot.FULL_ONLY_SYMLINK_JOBS))
+        self.assertEqual(eager_set & ondemand_set, set())
+        self.assertEqual(eager_set & deferred_set, set())
+        self.assertEqual(ondemand_set & deferred_set, set())
         self.assertIn("var/db/lsd", in_container_boot.DEVICE_DATA_DIRS)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -608,9 +624,7 @@ void* __bsd_syscall_table[600] = {
         self.assertAlmostEqual(loc_pt[0], (324 + 737) / (2 * 1170), places=3)
         self.assertAlmostEqual(loc_pt[1], (1527 + 1576) / (2 * 2532), places=3)
 
-        not_now_pt = run_stage_a_parity._detect_not_now_target(
-            Path("unused.png"), tsv_data=(1170, 2532, maps_tsv)
-        )
+        not_now_pt = run_stage_a_parity._detect_not_now_target(Path("unused.png"), tsv_data=(1170, 2532, maps_tsv))
         self.assertIsNotNone(not_now_pt)
         assert not_now_pt is not None
         self.assertAlmostEqual(not_now_pt[0], (486 + 686) / (2 * 1170), places=3)
@@ -634,9 +648,7 @@ void* __bsd_syscall_table[600] = {
             )
         )
         self.assertIsNone(
-            run_stage_a_parity._detect_not_now_target(
-                Path("unused.png"), tsv_data=(1170, 2532, negative_tsv)
-            )
+            run_stage_a_parity._detect_not_now_target(Path("unused.png"), tsv_data=(1170, 2532, negative_tsv))
         )
 
         widget_tsv = header + "\n".join(
@@ -814,6 +826,25 @@ void* __bsd_syscall_table[600] = {
             stats = bench_stage_b_fps.compute_active_fps_stats(timestamps)
             self.assertEqual(stats["interval_count"], 3)
             self.assertGreater(stats["active_fps"], 0.0)
+
+    def test_stage_c_cpu_stat_parser_and_shm_seq_advance(self) -> None:
+        text = "usage_usec 123456\nuser_usec 100000\nsystem_usec 23456\n"
+        self.assertEqual(bench_stage_c_boot.parse_cgroup_cpu_usage_usec(text), 123456)
+        self.assertIsNone(bench_stage_c_boot.parse_cgroup_cpu_usage_usec("user_usec 5\n"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shm_path = Path(tmp) / "frames.shm"
+            hdr = bytearray(64)
+            struct.pack_into("<IIIIQ", hdr, 0, bench_stage_b_fps.XSFR_MAGIC, 1, 64, 3, 4096)
+            struct.pack_into("<Q", hdr, bench_stage_b_fps.XSFR_SEQ_OFFSET, 7)
+            shm_path.write_bytes(bytes(hdr) + b"\x00" * (3 * 4096))
+            self.assertEqual(bench_stage_c_boot.read_shm_seq_now(shm_path), 7)
+            struct.pack_into("<Q", hdr, bench_stage_b_fps.XSFR_SEQ_OFFSET, 9)
+            with shm_path.open("r+b") as fh:
+                fh.write(hdr[:64])
+            adv = bench_stage_c_boot.wait_for_shm_seq_advance(shm_path, 7, timeout_s=1.0)
+            assert adv is not None
+            self.assertEqual(adv[0], 9)
 
 
 if __name__ == "__main__":
