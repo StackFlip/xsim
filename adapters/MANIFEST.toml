@@ -75,12 +75,12 @@ sha256 = "ccbfeb38cd81137d6f29fd3c8df03db814a1ec6d8f31538417f15cf532fe3e47"
 [[files]]
 path = "display/iosurface_cpu.h"
 group = "display"
-sha256 = "e59056b0cd3fa2eda5e4116204da648c81e1f5a6d4c4811c6470e8aa95bbce7f"
+sha256 = "6667748d42198599f59bce1ba54ac06f4438e085b65beb4b94883138298e4a1f"
 
 [[files]]
 path = "display/iosurface_cpu.m"
 group = "display"
-sha256 = "f4348b52b8bd35f47fda6e0ae4c1bd5b7e9daf307cb177454346d72478c365b0"
+sha256 = "44ff827267be3260be0f1f98d39f941e5fcc2a81a51ddd852e6e609dcfd6ad0b"
 
 [[files]]
 path = "display/iosurface_export.c"
@@ -105,7 +105,7 @@ sha256 = "8b3e52dfbd8cdc77a6b73eb1cfee733532ef8814e81ab4df9fd962e52a77ea59"
 [[files]]
 path = "display/iosurface_remote_server.c"
 group = "display"
-sha256 = "6dae62f5d2466dc178e388721ebaeb050f63bfa88a76e9c6c46fde320364041a"
+sha256 = "2349987ff7bb50339c6ac6cc52bf2d8bd7ce4d65555586d79ec8b856ba2a50a0"
 
 [[files]]
 path = "display/metal_host_compat.c"
@@ -125,12 +125,12 @@ sha256 = "7678d2239d4bbeefcaa8b531b814c26824078760bd84dc6a4a3b1ab96a7488fa"
 [[files]]
 path = "display/metal_sim_server.c"
 group = "display"
-sha256 = "35f5f6e8128aeecc1f69d1c1764176dba75f856f5e5430b67397500a0e2d479c"
+sha256 = "3f0e5026d169fe02d429053aaab77d4369f4a91a3e1ade88cbfab53c95ff9434"
 
 [[files]]
 path = "display/metal_vulkan_ipc.h"
 group = "display"
-sha256 = "fb8a2b9e82bc1c69707f9104b2b77985f6aab853f45735c965c30a5b08c0ba92"
+sha256 = "988115b784240e8df1722326e004853e6755fb7b4f1b75fa4b82489600021bc8"
 
 [[files]]
 path = "display/protocol.h"
@@ -140,7 +140,7 @@ sha256 = "99e0f07d672b2cf7ff27067eaf3c709ed5843598babdc1b10290ee857660f5ed"
 [[files]]
 path = "display/runtime_host_init.c"
 group = "display"
-sha256 = "2af07a2073ca4e5063a7d64e7483a7a3f4a0a9c1179da6355de603f961358b2f"
+sha256 = "be68819930acff822b9f2c6a7b0c9ab66d356d7d0d871b8ec5b0f9386c278aa7"
 
 [[files]]
 path = "display/sfb_fence_compat.c"
@@ -195,7 +195,7 @@ sha256 = "fed6cc7648be10fbc96216b17b6d952f08ae70c3feec3134242318aca8ae5b71"
 [[files]]
 path = "kernel/anonymous_vm.c"
 group = "kernel"
-sha256 = "c7c9e89de4008cbe09c11496b99ad11ddf3036e24c5633908e8bde24b06ef121"
+sha256 = "e46900e6021f5f3255daac97233cb5e46666c7aed761c3f045bc3b3efda9b3c0"
 
 [[files]]
 path = "kernel/anonymous_vm_forward.S"
@@ -410,7 +410,7 @@ sha256 = "cf8314d5a74e5607a23d5e0b03798d5378c43eff4e533f29b89476b10f53dd0a"
 [[files]]
 path = "kernel/private_vm_share.h"
 group = "kernel"
-sha256 = "2d8e292726bff159e398d2ce4c84bc7207ba03d48ad54bfc745a2de38abde29c"
+sha256 = "404f316ee7e3011f9910077c33f420ff033d98bf8f00c0067aa4617625bc927b"
 
 [[files]]
 path = "kernel/proc_info.c"
@@ -570,7 +570,7 @@ sha256 = "947ab04b5fa6334d0934ed64771ff5d83584a0d477977d2a16e38e63ef137ccc"
 [[files]]
 path = "kernel/xpc_shmem_wire.c"
 group = "kernel"
-sha256 = "4a64dd3892c1ae42c2bfd716217bf39417db2fd8cfa1c0e8a143590d5c55a521"
+sha256 = "97c331dfb6f2b5ecd59c65bba7b84a2ab2ee6b140874b7dc21c768c207344e69"
 
 [[files]]
 path = "kernel/xpc_string_wire.c"

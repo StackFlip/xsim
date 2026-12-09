@@ -317,6 +317,7 @@ def generate_sim_tbds(obj_paths: Sequence[Path], stub_dir: Path) -> list[Path]:
     stub_dir.mkdir(parents=True, exist_ok=True)
     buckets: dict[str, tuple[str, list[str]]] = {
         "libSystem": ("/usr/lib/libSystem.B.dylib", []),
+        "libdyld": ("/usr/lib/system/libdyld.dylib", []),
         "libxpc": ("/usr/lib/system/libxpc.dylib", []),
         "libobjc": ("/usr/lib/libobjc.A.dylib", []),
         "CoreFoundation": (
@@ -331,7 +332,9 @@ def generate_sim_tbds(obj_paths: Sequence[Path], stub_dir: Path) -> list[Path]:
     }
 
     for sym in undefined_symbols(obj_paths):
-        if sym.startswith("_xpc_") or sym.startswith("__xpc_"):
+        if sym.startswith("_dyld_") or sym.startswith("__dyld_"):
+            buckets["libdyld"][1].append(sym)
+        elif sym.startswith("_xpc_") or sym.startswith("__xpc_"):
             buckets["libxpc"][1].append(sym)
         elif (
             sym.startswith("_objc_")
@@ -1472,7 +1475,11 @@ def build_section_c_display_and_metal(
                 disp_rpath,
             ],
             [
-                compile_host_obj(adapters_display / "metal_sim_server.c", "metal_sim_srv"),
+                compile_host_obj(
+                    adapters_display / "metal_sim_server.c",
+                    "metal_sim_srv",
+                    ("-msse4.2",),
+                ),
                 boot_legacy_o,
                 boot_host_o,
             ],

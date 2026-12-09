@@ -12,8 +12,8 @@ use super::bindings::{
     for_each_texture_binding, lookup_opt_sampler,
 };
 use super::{
-    ActiveEncoder, ExecutionReport, lookup_buffer, lookup_fence, lookup_texture, next_command,
-    opt_buffer, opt_texture, require_len, validate_u32_list,
+    ActiveEncoder, ActiveRenderEncoder, ExecutionReport, lookup_buffer, lookup_fence,
+    lookup_texture, next_command, opt_buffer, opt_texture, require_len, validate_u32_list,
 };
 use crate::backend::ProcessState;
 use crate::wire::{f32_le, f64_le, i16_le, i64_le, map_enum, u16_le, u32_le, u64_le, u64_to_u32};
@@ -187,9 +187,8 @@ fn decode_color_attachments(
 fn decode_render_pass_descriptor(
     pay: &[u8],
     proc: &ProcessState,
-    gpu_written_buffers: &mut Vec<u32>,
-    gpu_written_textures: &mut Vec<u32>,
-) -> Result<RenderPassDescriptor, String> {
+    report: &mut ExecutionReport,
+) -> Result<(RenderPassDescriptor, Option<u32>), String> {
     if pay.len() != 584 {
         return Err(format!(
             "render pass cmd 26: expected 584 payload bytes, got {}",
@@ -199,20 +198,27 @@ fn decode_render_pass_descriptor(
     let mut desc = RenderPassDescriptor::default();
     let has_d = decode_depth_attachment(pay, proc, &mut desc)?;
     let has_s = decode_stencil_attachment(pay, proc, &mut desc)?;
-    let has_c = decode_color_attachments(pay, proc, &mut desc, gpu_written_textures)?;
-    let vis_ref = u32_le(pay, 0x22c)?;
-    if vis_ref != 0 {
-        let buf = lookup_buffer(proc, vis_ref, "renderPass.visibilityResultBuffer")?;
+    let has_c = decode_color_attachments(pay, proc, &mut desc, &mut report.gpu_written_textures)?;
+    let raw_vis_ref = u32_le(pay, 0x22c)?;
+    let vis_buf_ref = if raw_vis_ref != 0 {
+        let buf = lookup_buffer(
+            proc,
+            raw_vis_ref,
+            "renderPass.visibilityResultBuffer",
+            &mut report.gpu_touched_buffers,
+        )?;
         desc.visibility_result_buffer = Some(buf.clone());
-        gpu_written_buffers.push(vis_ref);
-    }
+        Some(raw_vis_ref)
+    } else {
+        None
+    };
     desc.render_target_array_length = u64_to_u32(u64_le(pay, 0x230)?, "renderTargetArrayLength")?;
     desc.render_target_width = u64_to_u32(u64_le(pay, 0x238)?, "renderTargetWidth")?;
     desc.render_target_height = u64_to_u32(u64_le(pay, 0x240)?, "renderTargetHeight")?;
     if !(has_d || has_s || has_c) && desc.render_target_width > 0 && desc.render_target_height > 0 {
         desc.default_raster_sample_count = 1;
     }
-    Ok(desc)
+    Ok((desc, vis_buf_ref))
 }
 
 #[expect(
@@ -232,9 +238,9 @@ pub(super) fn execute_block(
     let ctx = format!("render seg {seg_idx}");
     let mut boff = 0usize;
 
-    let mut enc = if is_continuation {
+    let mut state = if is_continuation {
         match active.take() {
-            Some(ActiveEncoder::Render(enc)) => enc,
+            Some(ActiveEncoder::Render(state)) => state,
             Some(_) => {
                 return Err(format!(
                     "{ctx}: render continuation conflicts with active encoder"
@@ -260,27 +266,27 @@ pub(super) fn execute_block(
         if cmd_id != 26 {
             return Err(format!("{ctx}: must start with cmd 26, got {cmd_id}"));
         }
-        let rp_desc = decode_render_pass_descriptor(
-            pay,
-            proc,
-            &mut report.gpu_written_buffers,
-            &mut report.gpu_written_textures,
-        )?;
+        let (rp_desc, vis_buf_ref) = decode_render_pass_descriptor(pay, proc, report)?;
         report.passes += 1;
-        Box::new(
-            cb.render_command_encoder(&rp_desc)
-                .map_err(|e| format!("{ctx}: render_command_encoder failed: {e}"))?,
-        )
+        let enc = cb
+            .render_command_encoder(&rp_desc)
+            .map_err(|e| format!("{ctx}: render_command_encoder failed: {e}"))?;
+        Box::new(ActiveRenderEncoder {
+            enc,
+            vis_buf_ref,
+            vis_enabled: false,
+            vis_written: false,
+        })
     };
 
     while let Some((cmd_id, pay)) = next_command(block, &mut boff, &ctx)? {
-        execute_command(&mut enc, proc, cmd_id, pay, report)?;
+        execute_command(&mut state, proc, cmd_id, pay, report)?;
     }
 
     if keep_open {
-        *active = Some(ActiveEncoder::Render(enc));
+        *active = Some(ActiveEncoder::Render(state));
     } else {
-        enc.end_encoding();
+        state.enc.end_encoding();
     }
     Ok(())
 }
@@ -311,9 +317,10 @@ fn bind_buffers(
     stage: ShaderStage,
     cmd_id: u32,
     pay: &[u8],
+    report: &mut ExecutionReport,
 ) -> Result<(), String> {
     for_each_buffer_binding(cmd_id, pay, |slot, buf_ref, offset| {
-        let buf = opt_buffer(proc, buf_ref, "setBuffers")?;
+        let buf = opt_buffer(proc, buf_ref, "setBuffers", &mut report.gpu_touched_buffers)?;
         match stage {
             ShaderStage::Vertex => enc.set_vertex_buffer(buf, offset, slot),
             ShaderStage::Fragment => enc.set_fragment_buffer(buf, offset, slot),
@@ -420,7 +427,12 @@ fn exec_draw_indexed(
 ) -> Result<(), String> {
     let prim: PrimitiveType = map_enum(raw_prim, "MTLPrimitiveType")?;
     let index_type: IndexType = map_enum(raw_itype, "MTLIndexType")?;
-    let ibuf = lookup_buffer(proc, ibuf_ref, "drawIndexed.indexBuffer")?;
+    let ibuf = lookup_buffer(
+        proc,
+        ibuf_ref,
+        "drawIndexed.indexBuffer",
+        &mut report.gpu_touched_buffers,
+    )?;
     report.draws += 1;
     enc.draw_indexed_primitives(
         prim,
@@ -437,21 +449,32 @@ fn exec_draw_indexed(
     .map_err(|e| format!("cmd {cmd_id} draw_indexed_primitives failed: {e}"))
 }
 
+fn mark_visibility_written(state: &mut ActiveRenderEncoder, report: &mut ExecutionReport) {
+    if state.vis_enabled && !state.vis_written {
+        state.vis_written = true;
+        if let Some(vis_ref) = state.vis_buf_ref {
+            report.gpu_written_buffers.push(vis_ref);
+        }
+    }
+}
+
 fn execute_draw_cmd(
-    enc: &mut RenderCommandEncoder,
+    state: &mut ActiveRenderEncoder,
     proc: &ProcessState,
     cmd_id: u32,
     pay: &[u8],
     report: &mut ExecutionReport,
 ) -> Result<(), String> {
     match cmd_id {
-        0..=2 => exec_draw_prim_basic(enc, cmd_id, pay, report),
-        3..=5 => exec_draw_prim_instanced(enc, cmd_id, pay, report),
+        0..=2 => exec_draw_prim_basic(&mut state.enc, cmd_id, pay, report)?,
+        3..=5 => exec_draw_prim_instanced(&mut state.enc, cmd_id, pay, report)?,
         6..=11 | 16 | 17 | 28 | 29 => {
-            execute_indexed_or_indirect_draw(enc, proc, cmd_id, pay, report)
+            execute_indexed_or_indirect_draw(&mut state.enc, proc, cmd_id, pay, report)?;
         }
-        other => Err(format!("unexpected render draw cmd {other}")),
+        other => return Err(format!("unexpected render draw cmd {other}")),
     }
+    mark_visibility_written(state, report);
+    Ok(())
 }
 
 fn exec_draw_prim_basic(
@@ -716,7 +739,12 @@ fn exec_draw_indirect(
     match cmd_id {
         16 => {
             require_len(pay, 16, cmd_id)?;
-            let ind_buf = lookup_buffer(proc, u32_le(pay, 8)?, "draw16.indirectBuffer")?;
+            let ind_buf = lookup_buffer(
+                proc,
+                u32_le(pay, 8)?,
+                "draw16.indirectBuffer",
+                &mut report.gpu_touched_buffers,
+            )?;
             let prim: PrimitiveType = map_enum(u32::from(u16_le(pay, 12)?), "MTLPrimitiveType")?;
             report.draws += 1;
             enc.draw_primitives_indirect(prim, ind_buf, u64_le(pay, 0)?)
@@ -726,8 +754,18 @@ fn exec_draw_indirect(
             require_len(pay, 28, cmd_id)?;
             let prim: PrimitiveType = map_enum(u32::from(u16_le(pay, 0)?), "MTLPrimitiveType")?;
             let index_type: IndexType = map_enum(u32::from(u16_le(pay, 2)?), "MTLIndexType")?;
-            let ibuf = lookup_buffer(proc, u32_le(pay, 4)?, "draw17.indexBuffer")?;
-            let ind_buf = lookup_buffer(proc, u32_le(pay, 8)?, "draw17.indirectBuffer")?;
+            let ibuf = lookup_buffer(
+                proc,
+                u32_le(pay, 4)?,
+                "draw17.indexBuffer",
+                &mut report.gpu_touched_buffers,
+            )?;
+            let ind_buf = lookup_buffer(
+                proc,
+                u32_le(pay, 8)?,
+                "draw17.indirectBuffer",
+                &mut report.gpu_touched_buffers,
+            )?;
             report.draws += 1;
             enc.draw_indexed_primitives_indirect(
                 prim,
@@ -746,19 +784,21 @@ fn exec_draw_indirect(
 }
 
 fn execute_command(
-    enc: &mut RenderCommandEncoder,
+    state: &mut ActiveRenderEncoder,
     proc: &ProcessState,
     cmd_id: u32,
     pay: &[u8],
     report: &mut ExecutionReport,
 ) -> Result<(), String> {
     match cmd_id {
-        0..=11 | 16 | 17 | 28 | 29 => execute_draw_cmd(enc, proc, cmd_id, pay, report),
+        0..=11 | 16 | 17 | 28 | 29 => execute_draw_cmd(state, proc, cmd_id, pay, report),
         22 | 148 | 149 => Ok(()),
         23 => require_len(pay, 4, cmd_id),
-        24 | 25 => exec_render_fence(enc, proc, cmd_id, pay),
-        101..=109 | 115..=124 | 130..=138 => exec_render_state(enc, proc, cmd_id, pay),
-        110..=114 | 125..=129 | 141 | 142 => exec_render_bindings(enc, proc, cmd_id, pay),
+        24 | 25 => exec_render_fence(&mut state.enc, proc, cmd_id, pay),
+        101..=109 | 115..=124 | 130..=138 => exec_render_state(state, proc, cmd_id, pay, report),
+        110..=114 | 125..=129 | 141 | 142 => {
+            exec_render_bindings(&mut state.enc, proc, cmd_id, pay, report)
+        }
         other => Err(format!("unsupported render command {other}")),
     }
 }
@@ -785,9 +825,10 @@ fn exec_render_bindings(
     proc: &ProcessState,
     cmd_id: u32,
     pay: &[u8],
+    report: &mut ExecutionReport,
 ) -> Result<(), String> {
     match cmd_id {
-        110 => bind_buffers(enc, proc, ShaderStage::Fragment, cmd_id, pay),
+        110 => bind_buffers(enc, proc, ShaderStage::Fragment, cmd_id, pay, report),
         111 => {
             require_len(pay, 12, cmd_id)?;
             enc.set_fragment_buffer_offset(u64_le(pay, 4)?, u32_le(pay, 0)?)
@@ -796,7 +837,7 @@ fn exec_render_bindings(
         112 => bind_samplers(enc, proc, ShaderStage::Fragment, cmd_id, pay),
         113 => bind_samplers_lod(enc, proc, ShaderStage::Fragment, cmd_id, pay),
         114 => bind_textures(enc, proc, ShaderStage::Fragment, cmd_id, pay),
-        125 => bind_buffers(enc, proc, ShaderStage::Vertex, cmd_id, pay),
+        125 => bind_buffers(enc, proc, ShaderStage::Vertex, cmd_id, pay, report),
         126 => {
             require_len(pay, 12, cmd_id)?;
             enc.set_vertex_buffer_offset(u64_le(pay, 4)?, u32_le(pay, 0)?)
@@ -812,16 +853,17 @@ fn exec_render_bindings(
 }
 
 fn exec_render_state(
-    enc: &mut RenderCommandEncoder,
+    state: &mut ActiveRenderEncoder,
     proc: &ProcessState,
     cmd_id: u32,
     pay: &[u8],
+    report: &mut ExecutionReport,
 ) -> Result<(), String> {
     match cmd_id {
-        101..=106 => exec_render_state_low(enc, proc, cmd_id, pay),
-        107..=116 => exec_render_state_mid(enc, proc, cmd_id, pay),
-        117..=124 => exec_render_state_ext_geom(enc, proc, cmd_id, pay),
-        _ => exec_render_state_ext_view(enc, cmd_id, pay),
+        101..=106 => exec_render_state_low(&mut state.enc, proc, cmd_id, pay),
+        107..=116 => exec_render_state_mid(&mut state.enc, proc, cmd_id, pay),
+        117..=124 => exec_render_state_ext_geom(&mut state.enc, proc, cmd_id, pay, report),
+        _ => exec_render_state_ext_view(state, proc, cmd_id, pay, report),
     }
 }
 
@@ -917,7 +959,8 @@ fn exec_render_state_mid(
                 .render_pipelines
                 .get(&pipe_ref)
                 .ok_or_else(|| format!("cmd 116: unknown renderPipeline ref {pipe_ref}"))?;
-            enc.set_render_pipeline_state(&rp.state)
+            let state = rp.async_pipe.wait_state()?;
+            enc.set_render_pipeline_state(&state)
                 .map_err(|e| format!("cmd 116 set_render_pipeline_state failed: {e}"))
         }
         other => Err(format!("unsupported render state command {other}")),
@@ -929,6 +972,7 @@ fn exec_render_state_ext_geom(
     proc: &ProcessState,
     cmd_id: u32,
     pay: &[u8],
+    report: &mut ExecutionReport,
 ) -> Result<(), String> {
     match cmd_id {
         117 => {
@@ -964,7 +1008,12 @@ fn exec_render_state_ext_geom(
         121 => require_len(pay, 8, cmd_id),
         122 => {
             require_len(pay, 20, cmd_id)?;
-            let buf = opt_buffer(proc, u32_le(pay, 0)?, "cmd 122.tessellationFactorBuffer")?;
+            let buf = opt_buffer(
+                proc,
+                u32_le(pay, 0)?,
+                "cmd 122.tessellationFactorBuffer",
+                &mut report.gpu_touched_buffers,
+            )?;
             enc.set_tessellation_factor_buffer(buf, u64_le(pay, 4)?, u64_le(pay, 12)?)
                 .map_err(|e| format!("cmd 122 set_tessellation_factor_buffer failed: {e}"))
         }
@@ -981,15 +1030,35 @@ fn exec_render_state_ext_geom(
     }
 }
 
-fn exec_render_state_ext_view(
-    enc: &mut RenderCommandEncoder,
+fn mark_render_used_buffers(
+    proc: &ProcessState,
     cmd_id: u32,
     pay: &[u8],
+    report: &mut ExecutionReport,
+) -> Result<(), String> {
+    let count = validate_u32_list(cmd_id, pay, 8, "resource list")?;
+    for i in 0..count {
+        let res_ref = u32_le(pay, 8 + i * 4)?;
+        if res_ref != 0 && proc.buffers.contains_key(&res_ref) {
+            report.gpu_touched_buffers.push(res_ref);
+        }
+    }
+    Ok(())
+}
+
+fn exec_render_state_ext_view(
+    state: &mut ActiveRenderEncoder,
+    proc: &ProcessState,
+    cmd_id: u32,
+    pay: &[u8],
+    report: &mut ExecutionReport,
 ) -> Result<(), String> {
     match cmd_id {
         130 => {
             require_len(pay, 48, cmd_id)?;
-            enc.set_viewport(read_viewport(pay, 0)?)
+            state
+                .enc
+                .set_viewport(read_viewport(pay, 0)?)
                 .map_err(|e| format!("cmd 130 set_viewport failed: {e}"))
         }
         131 => {
@@ -1004,27 +1073,36 @@ fn exec_render_state_ext_view(
             for i in 0..count {
                 viewports.push(read_viewport(pay, 4 + i * 48)?);
             }
-            enc.set_viewports(&viewports)
+            state
+                .enc
+                .set_viewports(&viewports)
                 .map_err(|e| format!("cmd 131 set_viewports failed: {e}"))
         }
         132 => {
             require_len(pay, 16, cmd_id)?;
-            enc.set_visibility_result_mode(map_visibility_mode(u64_le(pay, 8)?)?, u64_le(pay, 0)?)
-                .map_err(|e| format!("cmd 132 set_visibility_result_mode failed: {e}"))
+            let mode = map_visibility_mode(u64_le(pay, 8)?)?;
+            let offset = u64_le(pay, 0)?;
+            state
+                .enc
+                .set_visibility_result_mode(mode, offset)
+                .map_err(|e| format!("cmd 132 set_visibility_result_mode failed: {e}"))?;
+            state.vis_enabled = !matches!(mode, VisibilityResultMode::Disabled);
+            Ok(())
         }
-        133 => enc
+        133 => state
+            .enc
             .memory_barrier()
             .map_err(|e| format!("cmd 133 memory_barrier failed: {e}")),
         134 => validate_u32_list(cmd_id, pay, 4, "heap list").map(|_| ()),
-        135 | 137 => validate_u32_list(cmd_id, pay, 8, "resource list").map(|_| ()),
+        135 | 137 => mark_render_used_buffers(proc, cmd_id, pay, report),
         136 => {
             require_len(pay, 4, cmd_id)?;
-            enc.set_line_width(f32_le(pay, 0)?);
+            state.enc.set_line_width(f32_le(pay, 0)?);
             Ok(())
         }
         138 => {
             require_len(pay, 4, cmd_id)?;
-            enc.set_alpha_test_reference_value(f32_le(pay, 0)?);
+            state.enc.set_alpha_test_reference_value(f32_le(pay, 0)?);
             Ok(())
         }
         other => Err(format!("unsupported render state command {other}")),

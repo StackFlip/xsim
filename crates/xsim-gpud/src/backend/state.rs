@@ -1,7 +1,7 @@
 //! Per-process Vulkan/Metal resource ownership and async in-flight queue tracking.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use metal2vulkan::library::{Function, FunctionStage};
 use metal2vulkan_runtime::{
@@ -10,7 +10,7 @@ use metal2vulkan_runtime::{
     Texture, TextureDescriptor,
 };
 
-use crate::protocol::MmapShared;
+use crate::protocol::{MmapShared, WRITTEN_LAZY_GPU_BIT};
 
 #[cfg(test)]
 pub(crate) static LIVE_VULKAN_LOCK_IMPL: Mutex<()> = Mutex::new(());
@@ -55,17 +55,94 @@ impl IndexPool {
     }
 }
 
+/// Hash `data` into a 128-bit digest using 4-way hardware CRC32C when available.
+#[must_use]
+pub(crate) fn hash_shmem_128(data: &[u8]) -> (u64, u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_SSE42: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *HAS_SSE42.get_or_init(|| std::arch::is_x86_feature_detected!("sse4.2")) {
+            // SAFETY: SSE4.2 availability was checked via `is_x86_feature_detected!("sse4.2")`.
+            return unsafe { hash_shmem_128_sse42(data) };
+        }
+    }
+    hash_shmem_128_fallback(data)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn hash_shmem_128_sse42(data: &[u8]) -> (u64, u64) {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+    let mut c0 = 0x243f_6a88_85a3_08d3u64;
+    let mut c1 = 0x1319_8a2e_0370_7344u64;
+    let mut c2 = 0xa409_3822_299f_31d0u64;
+    let mut c3 = 0x082e_fa98_ec4e_6c89u64;
+    let (blocks, rem32) = data.as_chunks::<32>();
+    for blk in blocks {
+        let (words, _) = blk.as_chunks::<8>();
+        if let [w0, w1, w2, w3] = *words {
+            c0 = _mm_crc32_u64(c0, u64::from_le_bytes(w0));
+            c1 = _mm_crc32_u64(c1, u64::from_le_bytes(w1));
+            c2 = _mm_crc32_u64(c2, u64::from_le_bytes(w2));
+            c3 = _mm_crc32_u64(c3, u64::from_le_bytes(w3));
+        }
+    }
+    let (tail_words, rem8) = rem32.as_chunks::<8>();
+    for &w in tail_words {
+        c0 = _mm_crc32_u64(c0, u64::from_le_bytes(w));
+    }
+    for &b in rem8 {
+        let seed = u32::try_from(c1 & u64::from(u32::MAX)).unwrap_or(0);
+        c1 = u64::from(_mm_crc32_u8(seed, b));
+    }
+    let lo = c0 ^ c2.rotate_left(17) ^ (data.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let hi = c1 ^ c3.rotate_left(29) ^ lo.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    (lo, hi)
+}
+
+fn hash_shmem_128_fallback(data: &[u8]) -> (u64, u64) {
+    let mut lo = 0xcbf2_9ce4_8422_2325u64 ^ (data.len() as u64);
+    let mut hi = 0x1000_0000_01b3u64.wrapping_add(data.len() as u64);
+    let (words, rem) = data.as_chunks::<8>();
+    for &w in words {
+        let v = u64::from_le_bytes(w);
+        lo = (lo ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hi = (hi ^ v.rotate_left(23)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    for &b in rem {
+        lo = (lo ^ u64::from(b)).wrapping_mul(0x1000_0000_01b3);
+        hi = (hi ^ u64::from(b)).rotate_left(7);
+    }
+    (lo, hi)
+}
+
 /// Drop order is load-bearing: `buffer` drops before `_block` before `guest_shmem`.
 pub(crate) struct HostedBuffer {
     pub(crate) buffer: Buffer,
     pub(crate) _block: Block,
     pub(crate) guest_shmem: Option<MmapShared>,
+    pub(crate) last_shmem_hash: Option<(u64, u64)>,
     pub(crate) _options: u64,
 }
 
 impl HostedBuffer {
     pub(crate) const fn has_guest_shmem(&self) -> bool {
         self.guest_shmem.is_some()
+    }
+
+    pub(crate) fn shmem_prefix(&self) -> Result<Option<&[u8]>, String> {
+        let Some(shmem) = &self.guest_shmem else {
+            return Ok(None);
+        };
+        let len = usize::try_from(self.buffer.length())
+            .map_err(|_| format!("buffer length {} overflows usize", self.buffer.length()))?;
+        let prefix = shmem.as_slice().get(..len).ok_or_else(|| {
+            format!(
+                "shmem len {} is smaller than buffer length {len}",
+                shmem.len()
+            )
+        })?;
+        Ok(Some(prefix))
     }
 
     fn shmem_copy_params(
@@ -125,6 +202,9 @@ impl HostedBuffer {
                 len,
             );
         }
+        if let Some(prefix) = shmem.as_slice().get(..len) {
+            self.last_shmem_hash = Some(hash_shmem_128(prefix));
+        }
         Ok(len)
     }
 }
@@ -149,9 +229,99 @@ pub(crate) struct HostedFunction {
     pub(crate) stage: FunctionStage,
 }
 
+enum RenderPipelineSlotState {
+    Pending,
+    Ready {
+        state: RenderPipelineState,
+        constexpr_sampler_indices: Vec<u32>,
+    },
+    Failed(String),
+}
+
+pub(crate) struct AsyncRenderPipeline {
+    inner: Mutex<RenderPipelineSlotState>,
+    ready: Condvar,
+}
+
+impl AsyncRenderPipeline {
+    pub(crate) fn new_pending() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(RenderPipelineSlotState::Pending),
+            ready: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn resolve(&self, result: Result<(RenderPipelineState, Vec<u32>), String>) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = match result {
+            Ok((state, constexpr_sampler_indices)) => RenderPipelineSlotState::Ready {
+                state,
+                constexpr_sampler_indices,
+            },
+            Err(msg) => RenderPipelineSlotState::Failed(msg),
+        };
+        self.ready.notify_all();
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        matches!(*guard, RenderPipelineSlotState::Pending)
+    }
+
+    pub(crate) fn wait_ready(&self) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match &*guard {
+                RenderPipelineSlotState::Pending => {
+                    guard = self
+                        .ready
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                RenderPipelineSlotState::Ready { .. } => return Ok(()),
+                RenderPipelineSlotState::Failed(msg) => return Err(msg.clone()),
+            }
+        }
+    }
+
+    pub(crate) fn wait_state(&self) -> Result<RenderPipelineState, String> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match &*guard {
+                RenderPipelineSlotState::Pending => {
+                    guard = self
+                        .ready
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                RenderPipelineSlotState::Ready { state, .. } => return Ok(state.clone()),
+                RenderPipelineSlotState::Failed(msg) => return Err(msg.clone()),
+            }
+        }
+    }
+
+    pub(crate) fn wait_and_take_sampler_indices(&self) -> Vec<u32> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match &mut *guard {
+                RenderPipelineSlotState::Pending => {
+                    guard = self
+                        .ready
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                RenderPipelineSlotState::Ready {
+                    constexpr_sampler_indices,
+                    ..
+                } => return std::mem::take(constexpr_sampler_indices),
+                RenderPipelineSlotState::Failed(_) => return Vec::new(),
+            }
+        }
+    }
+}
+
 pub(crate) struct HostedRenderPipeline {
-    pub(crate) state: RenderPipelineState,
-    pub(crate) constexpr_sampler_indices: Vec<u32>,
+    pub(crate) async_pipe: Arc<AsyncRenderPipeline>,
     pub(crate) _label: String,
 }
 
@@ -159,6 +329,12 @@ pub(crate) struct HostedComputePipeline {
     pub(crate) state: ComputePipelineState,
     pub(crate) constexpr_sampler_indices: Vec<u32>,
     pub(crate) _label: String,
+}
+
+pub(crate) struct InFlightSubmission {
+    pub(crate) cb: CommandBuffer,
+    pub(crate) touched_buffers: Vec<u32>,
+    pub(crate) written_buffers: Vec<u32>,
 }
 
 pub(crate) struct ProcessState {
@@ -172,7 +348,7 @@ pub(crate) struct ProcessState {
     pub(crate) render_pipelines: BTreeMap<u32, HostedRenderPipeline>,
     pub(crate) compute_pipelines: BTreeMap<u32, HostedComputePipeline>,
     pub(crate) queues: BTreeMap<u32, CommandQueue>,
-    pub(crate) in_flight: VecDeque<CommandBuffer>,
+    pub(crate) in_flight: VecDeque<InFlightSubmission>,
 }
 
 impl ProcessState {
@@ -205,13 +381,13 @@ impl ProcessState {
     }
 
     pub(crate) fn alloc_ref(&mut self) -> Result<u32, String> {
-        for _ in 0..u32::MAX {
+        for _ in 1..WRITTEN_LAZY_GPU_BIT {
             let candidate = self.next_ref;
             self.next_ref = self.next_ref.wrapping_add(1);
-            if self.next_ref == 0 {
+            if self.next_ref == 0 || self.next_ref >= WRITTEN_LAZY_GPU_BIT {
                 self.next_ref = 1;
             }
-            if candidate != 0 && !self.contains_ref(candidate) {
+            if candidate != 0 && candidate < WRITTEN_LAZY_GPU_BIT && !self.contains_ref(candidate) {
                 return Ok(candidate);
             }
         }
@@ -221,12 +397,12 @@ impl ProcessState {
     /// Reap already-finished front command buffers without blocking.
     pub(crate) fn reap_completed(&mut self) -> Result<(), String> {
         while let Some(front) = self.in_flight.front() {
-            match front.status() {
+            match front.cb.status() {
                 CommandBufferStatus::Completed => {
                     let _ = self.in_flight.pop_front();
                 }
                 CommandBufferStatus::Error => {
-                    let err = front.error();
+                    let err = front.cb.error();
                     let _ = self.in_flight.pop_front();
                     return Err(format!("async command buffer failed: {err:?}"));
                 }
@@ -238,7 +414,30 @@ impl ProcessState {
 
     /// Drain all queued command buffer handles out of `in_flight` without waiting yet.
     pub(crate) fn take_in_flight(&mut self) -> Vec<CommandBuffer> {
-        self.in_flight.drain(..).collect()
+        self.in_flight.drain(..).map(|entry| entry.cb).collect()
+    }
+
+    /// Drain queued command buffers only up through the last one touching (or writing) any ref in `buf_refs`.
+    pub(crate) fn take_in_flight_for_buffers(
+        &mut self,
+        buf_refs: &[u32],
+        writes_only: bool,
+    ) -> Vec<CommandBuffer> {
+        if buf_refs.is_empty() {
+            return Vec::new();
+        }
+        let last_idx = self.in_flight.iter().rposition(|entry| {
+            let haystack = if writes_only {
+                &entry.written_buffers
+            } else {
+                &entry.touched_buffers
+            };
+            buf_refs.iter().any(|r| haystack.contains(r))
+        });
+        let Some(idx) = last_idx else {
+            return Vec::new();
+        };
+        self.in_flight.drain(..=idx).map(|entry| entry.cb).collect()
     }
 
     /// Wait for every pending in-flight command buffer on this process before CPU read/mutation.
@@ -254,6 +453,7 @@ pub(crate) struct SharedSurfaceEntry {
     pub(crate) index: Option<u32>,
     pub(crate) desc: TextureDescriptor,
     pub(crate) holders: BTreeSet<(u64, u32)>,
+    pub(crate) gpu_dirty_writer: Option<u64>,
 }
 
 fn iosurface_desc_compatible(existing: &TextureDescriptor, requested: &TextureDescriptor) -> bool {
@@ -322,8 +522,54 @@ impl PresentedSurfaceRegistry {
                 index,
                 desc,
                 holders,
+                gpu_dirty_writer: None,
             },
         );
+    }
+
+    pub(crate) fn mark_gpu_dirty(&mut self, iosurface_id: u32, writer_process_ref: u64) {
+        if iosurface_id != 0
+            && let Some(entry) = self.surfaces.get_mut(&iosurface_id)
+        {
+            entry.gpu_dirty_writer = Some(writer_process_ref);
+        }
+    }
+
+    pub(crate) fn clear_gpu_dirty(&mut self, iosurface_id: u32) {
+        if iosurface_id != 0
+            && let Some(entry) = self.surfaces.get_mut(&iosurface_id)
+        {
+            entry.gpu_dirty_writer = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_gpu_dirty(&self, iosurface_id: u32) -> bool {
+        iosurface_id != 0
+            && self
+                .surfaces
+                .get(&iosurface_id)
+                .is_some_and(|entry| entry.gpu_dirty_writer.is_some())
+    }
+
+    pub(crate) fn lookup_readback_source(
+        &self,
+        iosurface_id: u32,
+    ) -> Option<(Texture, TextureDescriptor, Vec<u64>)> {
+        if iosurface_id == 0 {
+            return None;
+        }
+        let entry = self.surfaces.get(&iosurface_id)?;
+        let mut procs = Vec::with_capacity(entry.holders.len() + 1);
+        if let Some(writer) = entry.gpu_dirty_writer {
+            procs.push(writer);
+        }
+        for &(holder_proc, _) in &entry.holders {
+            if !procs.contains(&holder_proc) {
+                procs.push(holder_proc);
+            }
+        }
+        Some((entry.texture.clone(), entry.desc, procs))
     }
 
     pub(crate) fn attach_holder(&mut self, iosurface_id: u32, process_ref: u64, tex_ref: u32) {

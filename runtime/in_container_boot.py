@@ -147,6 +147,7 @@ FULL_ONLY_SYMLINK_JOBS = (
     "com.apple.webprivacyd",
     "com.apple.Safari.History",
     "com.apple.managedconfiguration.profiled",
+    "com.apple.sleepd",
 )
 
 UI_JOBS = (
@@ -762,7 +763,16 @@ def build_host_services_spec(
                     for lib in ("XsimUlock.dylib", "XsimXPCShmem.dylib", "XsimXPCStringWire.dylib")
                 ),
             ],
-            [f"{display_bin}/iosurface-remote-server", "--service", "com.apple.IOSurface.Remote"],
+            [
+                f"{display_bin}/iosurface-remote-server",
+                "--service",
+                "com.apple.IOSurface.Remote",
+                *(
+                    ["--vulkan-socket", darwin_path(metal_socket_container)]
+                    if metal_socket_container
+                    else []
+                ),
+            ],
         ),
         (
             "sfb-listener",

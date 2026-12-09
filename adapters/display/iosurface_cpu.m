@@ -339,6 +339,8 @@ failed:;
     *_storage = (struct SurfaceStorage){XSIM_SURFACE_MAGIC, 1, width, height,
         stride, format, _mappingBytes,
         ((uint32_t)getpid() << 16) ^ identity, 0, 0, (uint32_t)allocationBytes};
+    __atomic_store_n((uint32_t *)((unsigned char *)_storage + sizeof(struct SurfaceStorage)),
+                     0u, __ATOMIC_RELEASE);
     return self;
 }
 
@@ -475,4 +477,23 @@ int xsim_iosurface_copy_memory(const void *raw, struct xsim_surface_memory *out)
         if (!out->name[i]) return 0;
     }
     return -1;
+}
+
+static uint32_t *surface_gpu_dirty_ptr(const void *raw)
+{
+    IOSurface *surface = (IOSurface *)raw;
+    if (!surface || !surface->_storage || !storage_valid(surface->_storage)) return 0;
+    return (uint32_t *)((unsigned char *)surface->_storage + sizeof(struct SurfaceStorage));
+}
+
+void xsim_iosurface_set_gpu_dirty(const void *raw, uint32_t dirty)
+{
+    uint32_t *ptr = surface_gpu_dirty_ptr(raw);
+    if (ptr) __atomic_store_n(ptr, dirty ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+uint32_t xsim_iosurface_get_gpu_dirty(const void *raw)
+{
+    uint32_t *ptr = surface_gpu_dirty_ptr(raw);
+    return ptr ? __atomic_load_n(ptr, __ATOMIC_ACQUIRE) : 0u;
 }

@@ -30,10 +30,17 @@ pub const OP_NEW_TEXTURE_VIEW_EX: u32 = 19;
 pub const OP_NEW_FENCE: u32 = 20;
 pub const OP_PRESENT_IOSURFACE: u32 = 21;
 pub const OP_GET_PRESENTED_DMABUF: u32 = 22;
+pub const OP_READBACK_IOSURFACE: u32 = 23;
+pub const OP_SYNC_BUFFERS_BATCH: u32 = 24;
+
+pub const WRITTEN_LAZY_GPU_BIT: u32 = 0x8000_0000;
+pub const WRITTEN_SHMEM_BUF_BIT: u32 = 0x4000_0000;
 
 pub const FLAG_HAS_SHMEM_FD: u32 = 1;
 pub const FLAG_INLINE_BYTES: u32 = 2;
 pub const FLAG_HAS_DMABUF_FD: u32 = 4;
+pub const FLAG_ASYNC_SHMEM_WRITEBACK: u32 = 8;
+pub const FLAG_SYNC_TO_SHMEM: u32 = 16;
 
 pub const MAX_INLINE_BYTES: u32 = 64 * 1024 * 1024;
 pub const MAX_RESP_PAYLOAD: usize = MAX_INLINE_BYTES as usize;

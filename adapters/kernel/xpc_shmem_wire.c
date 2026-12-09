@@ -93,6 +93,8 @@ struct ImageInfo {
     void *address;
 };
 extern int dladdr(const void *, struct ImageInfo *);
+extern void *dlsym(void *, const char *);
+#define DARWIN_RTLD_DEFAULT ((void *)(intptr_t)-2)
 extern const char *getenv(const char *);
 extern int strcmp(const char *, const char *);
 extern int printf(const char *, ...), fflush(void *);
@@ -120,6 +122,12 @@ static unsigned int ool_unpack_logs;
 static void (*super_dealloc)(void *, void *);
 static void *(*orig_init_without_header)(void *, void *, void *);
 static void (*orig_deserializer_dealloc)(void *, void *);
+static int (*map_ro_dealloc_fn)(uint32_t, uint64_t, void **, size_t *, size_t *);
+static void *(*dispatch_data_create_fn)(const void *, size_t, void *, void *);
+static void *(*dispatch_data_create_subrange_fn)(void *, size_t, size_t);
+static void (*dispatch_release_fn)(void *);
+static void *(*xpc_data_create_with_dispatch_data_fn)(void *);
+static void *destructor_munmap_block;
 
 static void spin_lock(volatile int *lock)
 {
@@ -438,6 +446,43 @@ static void *deserialize_data(void *self_cls, void *selector, void *deserializer
         return 0;
     }
 
+    if (map_ro_dealloc_fn && dispatch_data_create_fn && dispatch_data_create_subrange_fn &&
+        dispatch_release_fn && xpc_data_create_with_dispatch_data_fn && destructor_munmap_block) {
+        void *base = 0;
+        size_t map_size = 0;
+        size_t within_page = 0;
+        int map_rc = map_ro_dealloc_fn(port, (uint64_t)length, &base, &map_size, &within_page);
+        if (map_rc == 0 && base && (size_t)length <= map_size &&
+            within_page <= map_size - (size_t)length) {
+            void *leaf = dispatch_data_create_fn(base, map_size, 0, destructor_munmap_block);
+            if (!leaf) {
+                mach_vm_deallocate(mach_task_self_, (uint64_t)(uintptr_t)base, (uint64_t)map_size);
+                return 0;
+            }
+            void *ddata = leaf;
+            if (within_page != 0 || (size_t)length != map_size) {
+                ddata = dispatch_data_create_subrange_fn(leaf, within_page, (size_t)length);
+                dispatch_release_fn(leaf);
+                if (!ddata) return 0;
+            }
+            void *obj = xpc_data_create_with_dispatch_data_fn(ddata);
+            dispatch_release_fn(ddata);
+            return obj;
+        }
+        if (map_rc == 0 && base) {
+            mach_vm_deallocate(mach_task_self_, (uint64_t)(uintptr_t)base, (uint64_t)map_size);
+            return 0;
+        }
+        if (map_rc == -2) {
+            if (should_log_cap(&wire_fail_logs, WIRE_FAIL_LOG_LIMIT)) {
+                printf("Host XPC data mmap failed after port dealloc port=%u length=%u\n",
+                       port, length);
+                fflush(0);
+            }
+            return 0;
+        }
+    }
+
     uint64_t address = 0;
     int kr = mach_vm_map(mach_task_self_, &address, (uint64_t)length, 0,
                          VM_FLAGS_ANYWHERE, port, 0, 0,
@@ -598,6 +643,24 @@ __attribute__((constructor)) static void install_host_shmem_wire(void)
         fflush(0);
         exit(78);
     }
-    printf("Host XPC shmem+data+ool wire enabled (0xc000 + 0x8000>16KiB -> mach_vm_map, OOL @XPC body)\n");
+    map_ro_dealloc_fn = (int (*)(uint32_t, uint64_t, void **, size_t *, size_t *))dlsym(
+        DARWIN_RTLD_DEFAULT, "xsim_map_readonly_named_entry_and_dealloc");
+    dispatch_data_create_fn = (void *(*)(const void *, size_t, void *, void *))dlsym(
+        DARWIN_RTLD_DEFAULT, "dispatch_data_create");
+    dispatch_data_create_subrange_fn = (void *(*)(void *, size_t, size_t))dlsym(
+        DARWIN_RTLD_DEFAULT, "dispatch_data_create_subrange");
+    dispatch_release_fn = (void (*)(void *))dlsym(
+        DARWIN_RTLD_DEFAULT, "dispatch_release");
+    xpc_data_create_with_dispatch_data_fn = (void *(*)(void *))dlsym(
+        DARWIN_RTLD_DEFAULT, "xpc_data_create_with_dispatch_data");
+    void *const *munmap_slot = (void *const *)dlsym(
+        DARWIN_RTLD_DEFAULT, "_dispatch_data_destructor_munmap");
+    destructor_munmap_block = munmap_slot ? *munmap_slot : 0;
+
+    printf("Host XPC shmem+data+ool wire enabled (0xc000 + 0x8000>16KiB -> %s, OOL @XPC body)\n",
+           (map_ro_dealloc_fn && dispatch_data_create_fn && dispatch_data_create_subrange_fn &&
+            dispatch_release_fn && xpc_data_create_with_dispatch_data_fn && destructor_munmap_block)
+               ? "zero_copy_munmap"
+               : "mach_vm_map");
     fflush(0);
 }

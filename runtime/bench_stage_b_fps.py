@@ -290,7 +290,7 @@ def parse_frame_trace_logs(logs_dir: Path) -> dict[str, Any]:
 
 
 def parse_dserver_call_stats(stats_path: Path, top_n: int = 30) -> dict[str, Any] | None:
-    """Parse `darlingserver` JSON call frequency histogram if present."""
+    """Parse `darlingserver` JSON call frequency and timing histogram if present."""
     if not stats_path.is_file():
         return None
     try:
@@ -301,10 +301,153 @@ def parse_dserver_call_stats(stats_path: Path, top_n: int = 30) -> dict[str, Any
         return None
     raw_calls = loaded.get("calls")
     top_calls = raw_calls[:top_n] if isinstance(raw_calls, list) else []
-    return {
+    result: dict[str, Any] = {
         "total": int(loaded.get("total", 0)),
         "other": int(loaded.get("other", 0)),
         "top_calls": top_calls,
+    }
+    if isinstance(loaded.get("kernel_async"), dict):
+        result["kernel_async"] = loaded["kernel_async"]
+    if isinstance(loaded.get("fiber_resumes"), dict):
+        result["fiber_resumes"] = loaded["fiber_resumes"]
+    if isinstance(loaded.get("top_pids"), list):
+        result["top_pids"] = loaded["top_pids"][:40]
+    if isinstance(loaded.get("top_mig"), list):
+        result["top_mig"] = loaded["top_mig"][:30]
+    return result
+
+
+def _read_dserver_call_stats_json(stats_path: Path, engine: str) -> dict[str, Any] | None:
+    raw = ""
+    try:
+        if not stats_path.is_file():
+            return None
+        raw = stats_path.read_text(encoding="utf-8", errors="replace")
+    except PermissionError:
+        if engine == "podman":
+            res = subprocess.run(
+                ["podman", "unshare", "cat", str(stats_path)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if res.returncode != 0:
+                return None
+            raw = res.stdout
+    except OSError:
+        return None
+    if not raw.strip():
+        return None
+    try:
+        loaded = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _diff_dserver_call_stats(
+    before: dict[str, Any], after: dict[str, Any], top_n: int = 30
+) -> dict[str, Any]:
+    def _counter_delta(key: str) -> dict[str, Any]:
+        raw_b = before.get(key)
+        raw_a = after.get(key)
+        b: dict[str, Any] = raw_b if isinstance(raw_b, dict) else {}
+        a: dict[str, Any] = raw_a if isinstance(raw_a, dict) else {}
+        dc = max(0, int(a.get("count", 0)) - int(b.get("count", 0)))
+        dns = max(0, int(a.get("total_ns", 0)) - int(b.get("total_ns", 0)))
+        return {"count": dc, "total_ns": dns, "total_ms": round(dns / 1_000_000.0, 2)}
+
+    b_calls: dict[str, dict[str, Any]] = {}
+    for c in before.get("calls") or []:
+        if isinstance(c, dict) and "name" in c:
+            b_calls[str(c.get("number", c["name"]))] = c
+    call_deltas: list[dict[str, Any]] = []
+    for c in after.get("calls") or []:
+        if not isinstance(c, dict) or "name" not in c:
+            continue
+        k = str(c.get("number", c["name"]))
+        bc = b_calls.get(k, {})
+        dc = max(0, int(c.get("count", 0)) - int(bc.get("count", 0)))
+        de = max(0, int(c.get("exec_count", 0)) - int(bc.get("exec_count", 0)))
+        dns = max(0, int(c.get("total_ns", 0)) - int(bc.get("total_ns", 0)))
+        di = max(0, int(c.get("inline_count", 0)) - int(bc.get("inline_count", 0)))
+        df = max(0, int(c.get("fiber_count", 0)) - int(bc.get("fiber_count", 0)))
+        if dc == 0 and de == 0 and dns == 0:
+            continue
+        call_deltas.append(
+            {
+                "number": c.get("number"),
+                "raw": c.get("raw"),
+                "name": c.get("name"),
+                "count": dc,
+                "exec_count": de,
+                "total_ns": dns,
+                "total_ms": round(dns / 1_000_000.0, 2),
+                "inline_count": di,
+                "fiber_count": df,
+            }
+        )
+    call_deltas.sort(key=lambda r: (r["total_ns"], r["count"]), reverse=True)
+
+    b_pids: dict[int, dict[str, Any]] = {}
+    for p in before.get("top_pids") or []:
+        if isinstance(p, dict) and "linux_pid" in p:
+            b_pids[int(p["linux_pid"])] = p
+    pid_deltas: list[dict[str, Any]] = []
+    for p in after.get("top_pids") or []:
+        if not isinstance(p, dict) or "linux_pid" not in p:
+            continue
+        lpid = int(p["linux_pid"])
+        bp = b_pids.get(lpid, {})
+        dc = max(0, int(p.get("count", 0)) - int(bp.get("count", 0)))
+        dns = max(0, int(p.get("total_ns", 0)) - int(bp.get("total_ns", 0)))
+        if dc == 0 and dns == 0:
+            continue
+        pid_deltas.append(
+            {
+                "linux_pid": lpid,
+                "darwin_pid": p.get("darwin_pid"),
+                "comm": p.get("comm"),
+                "count": dc,
+                "total_ns": dns,
+                "total_ms": round(dns / 1_000_000.0, 2),
+            }
+        )
+    pid_deltas.sort(key=lambda r: (r["total_ns"], r["count"]), reverse=True)
+
+    b_mig: dict[int, dict[str, Any]] = {}
+    for m in before.get("top_mig") or []:
+        if isinstance(m, dict) and "msgh_id" in m:
+            b_mig[int(m["msgh_id"])] = m
+    mig_deltas: list[dict[str, Any]] = []
+    for m in after.get("top_mig") or []:
+        if not isinstance(m, dict) or "msgh_id" not in m:
+            continue
+        mid = int(m["msgh_id"])
+        bm = b_mig.get(mid, {})
+        dc = max(0, int(m.get("count", 0)) - int(bm.get("count", 0)))
+        dns = max(0, int(m.get("total_ns", 0)) - int(bm.get("total_ns", 0)))
+        if dc == 0 and dns == 0:
+            continue
+        mig_deltas.append(
+            {
+                "msgh_id": mid,
+                "count": dc,
+                "total_ns": dns,
+                "total_ms": round(dns / 1_000_000.0, 2),
+            }
+        )
+    mig_deltas.sort(key=lambda r: (r["total_ns"], r["count"]), reverse=True)
+
+    return {
+        "total": max(0, int(after.get("total", 0)) - int(before.get("total", 0))),
+        "other": max(0, int(after.get("other", 0)) - int(before.get("other", 0))),
+        "kernel_async": _counter_delta("kernel_async"),
+        "fiber_resumes": _counter_delta("fiber_resumes"),
+        "calls": call_deltas[:top_n],
+        "top_pids": pid_deltas[:top_n],
+        "top_mig": mig_deltas[:top_n],
     }
 
 
@@ -674,6 +817,22 @@ def _run_home_swipes(serve_sock: Path) -> None:
         time.sleep(1.2)
 
 
+def _launch_app_with_retry(
+    *,
+    xsim_bin: Path,
+    env: dict[str, str],
+    udid: str,
+    bundle_id: str,
+    label: str,
+) -> None:
+    res = compat._run_xsim(xsim_bin, env, ["simctl", "launch", udid, bundle_id], timeout=45)
+    if res.returncode != 0 and parity._is_transient_fbs_error(res.stderr):
+        time.sleep(5.0)
+        res = compat._run_xsim(xsim_bin, env, ["simctl", "launch", udid, bundle_id], timeout=45)
+    if res.returncode != 0:
+        raise RuntimeError(f"{label} launch failed: {res.stderr}")
+
+
 def _run_settings_scroll(
     *,
     xsim_bin: Path,
@@ -683,9 +842,13 @@ def _run_settings_scroll(
     shm_path: Path,
     home_grid: list[tuple[int, int, int]],
 ) -> None:
-    res = compat._run_xsim(xsim_bin, env, ["simctl", "launch", udid, "com.apple.Preferences"], timeout=45)
-    if res.returncode != 0:
-        raise RuntimeError(f"Settings launch failed: {res.stderr}")
+    _launch_app_with_retry(
+        xsim_bin=xsim_bin,
+        env=env,
+        udid=udid,
+        bundle_id="com.apple.Preferences",
+        label="Settings",
+    )
     time.sleep(3.0)
     for _ in range(3):
         parity.swipe_norm(serve_sock, (0.50, 0.78), (0.50, 0.25), steps=14, duration_s=0.25)
@@ -723,9 +886,13 @@ def _run_maps_pan_zoom(
     home_grid: list[tuple[int, int, int]],
     probe_dir: Path,
 ) -> None:
-    res = compat._run_xsim(xsim_bin, env, ["simctl", "launch", udid, "com.apple.Maps"], timeout=45)
-    if res.returncode != 0:
-        raise RuntimeError(f"Maps launch failed: {res.stderr}")
+    _launch_app_with_retry(
+        xsim_bin=xsim_bin,
+        env=env,
+        udid=udid,
+        bundle_id="com.apple.Maps",
+        label="Maps",
+    )
     time.sleep(4.0)
     parity._dismiss_maps_modals(
         xsim_bin=xsim_bin,
@@ -813,6 +980,21 @@ def run_stage_b_bench(
             if shut_warm.returncode != 0:
                 raise RuntimeError(f"warmup simctl shutdown failed: {shut_warm.stderr}")
 
+        session_dir = state_dir / "devices" / udid / "session"
+        for stale_log in (
+            session_dir / "prefix" / "private" / "var" / "log" / "dserver.log",
+            session_dir / "logs" / "dserver-call-stats.txt",
+            session_dir / "logs" / "dserver-call-stats.txt.tmp",
+        ):
+            try:
+                stale_log.unlink(missing_ok=True)
+            except PermissionError:
+                if engine == "podman":
+                    subprocess.run(
+                        ["podman", "unshare", "rm", "-f", str(stale_log)],
+                        check=False,
+                    )
+
         traced_env = dict(base_env)
         traced_env["XSIM_FRAME_TRACE"] = "1"
         cmd_ms, first_ms, settled_ms, home_metrics, home_grid, _wall, container_name, sock_dir = (
@@ -840,6 +1022,26 @@ def run_stage_b_bench(
         shm_path = sock_dir / "frames.shm"
         probe_dir = out_dir / "modal-probes"
         probe_dir.mkdir(parents=True, exist_ok=True)
+        home_modals = parity._dismiss_maps_modals(
+            xsim_bin=xsim_bin,
+            env=traced_env,
+            udid=udid,
+            shm_path=shm_path,
+            serve_sock=serve_sock,
+            tmp_dir=probe_dir,
+        )
+        if any(home_modals.values()):
+            print(f"[stage-b] dismissed pre-benchmark Home modal(s): {home_modals}", flush=True)
+            time.sleep(1.5)
+            compat._run_xsim(
+                xsim_bin,
+                traced_env,
+                ["simctl", "io", udid, "screenshot", str(out_dir / "home-traced.png")],
+                timeout=30,
+            )
+            latest_home = compat.read_shm_frame_metrics(shm_path)
+            if latest_home is not None:
+                home_metrics, home_grid = latest_home
 
         sampler = ShmFrameSampler(shm_path, poll_interval_s=0.002)
         sampler.start()
@@ -882,10 +1084,13 @@ def run_stage_b_bench(
             overall_start = sampler.mark()
             cpu_profile: dict[str, list[dict[str, Any]]] = {}
             dserver_thread_profile: dict[str, list[dict[str, Any]]] = {}
-            profile_workloads = {"home_swipes", "settings_scroll"}
+            dserver_call_stats_delta: dict[str, dict[str, Any]] = {}
+            profile_workloads = {"home_swipes", "settings_scroll", "app_transitions", "maps_pan_zoom"}
+            live_call_stats_path = state_dir / "devices" / udid / "session" / "logs" / "dserver-call-stats.txt"
             for name, fn in workloads:
                 snap_before: dict[tuple[str, int], tuple[str, int]] | None = None
                 thr_before: dict[int, tuple[str, int]] | None = None
+                calls_before: dict[str, Any] | None = None
                 if name in profile_workloads:
                     with contextlib.suppress(Exception):
                         snap_before = {
@@ -893,6 +1098,7 @@ def run_stage_b_bench(
                             **_snapshot_host_proc(),
                         }
                         thr_before = _snapshot_dserver_threads(engine, container_name)
+                        calls_before = _read_dserver_call_stats_json(live_call_stats_path, engine)
                 w_start = sampler.mark()
                 t_w0 = time.monotonic()
                 fn()
@@ -912,6 +1118,12 @@ def run_stage_b_bench(
                             dserver_thread_profile[name] = _diff_thread_snapshots(
                                 thr_before, thr_after, t_w_ms / 1000.0
                             )
+                        if calls_before is not None:
+                            calls_after = _read_dserver_call_stats_json(live_call_stats_path, engine)
+                            if calls_after is not None:
+                                dserver_call_stats_delta[name] = _diff_dserver_call_stats(
+                                    calls_before, calls_after
+                                )
                 stats = compute_active_fps_stats(sampler.slice_timestamps(w_start, w_end))
                 stats["wall_ms"] = t_w_ms
                 workload_stats[name] = stats
@@ -970,6 +1182,7 @@ def run_stage_b_bench(
             "cpu_profile": cpu_profile,
             "dserver_thread_profile": dserver_thread_profile,
             "dserver_call_stats": dserver_call_stats,
+            "dserver_call_stats_delta": dserver_call_stats_delta,
             "audit": audit_info,
         }
         (out_dir / report_name).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

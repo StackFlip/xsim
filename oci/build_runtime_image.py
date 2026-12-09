@@ -202,6 +202,7 @@ install -m 0755 /work/build-apfs/apfs-fuse /out/apfs-fuse
 echo "[2/3] Building Darling core + cli;gui + darlingserver + mldr..."
 cat <<'EOF' > /work/build-darling/xsim-opt-o2.cmake
 add_compile_options($<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-O2>)
+cmake_language(DEFER CALL add_compile_options $<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-O2>)
 EOF
 env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
     cmake -G "Unix Makefiles" -S /src/darling -B /work/build-darling \
@@ -216,6 +217,10 @@ env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
     -DCMAKE_PROJECT_libc-pthreads_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
     -DCMAKE_PROJECT_libplatform_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
     -DCMAKE_PROJECT_kqueue_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
+    -DCMAKE_PROJECT_libdispatch_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
+    -DCMAKE_PROJECT_xpc_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
+    -DCMAKE_PROJECT_darling-libsystem_c_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
+    -DCMAKE_PROJECT_darling-libsystem_malloc_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DDEBIAN_PACKAGING=ON \
@@ -229,8 +234,13 @@ for fm in \
     /work/build-darling/src/libsimple-linux/CMakeFiles/libsimple_darlingserver.dir/flags.make \
     /work/build-darling/src/startup/mldr/CMakeFiles/mldr.dir/flags.make \
     /work/build-darling/src/external/xnu/darling/src/libsystem_kernel/emulation/CMakeFiles/emulation.dir/flags.make \
-    /work/build-darling/src/external/libkqueue/CMakeFiles/kqueue.dir/flags.make; do
-    grep -q -- '-O2' "${{fm}}" || {{ echo "Missing -O2 in ${{fm}}" >&2; exit 1; }}
+    /work/build-darling/src/external/libkqueue/CMakeFiles/kqueue.dir/flags.make \
+    /work/build-darling/src/external/libdispatch/CMakeFiles/libdispatch_shared_obj.dir/flags.make \
+    /work/build-darling/src/external/libxpc/CMakeFiles/xpc.dir/flags.make \
+    /work/build-darling/src/external/libc/CMakeFiles/system_c.dir/flags.make \
+    /work/build-darling/src/external/libmalloc/CMakeFiles/system_malloc.dir/flags.make; do
+    last_opt="$(grep -E '^C_FLAGS =' "${{fm}}" | grep -oE -- '-O[0-9s]+' | tail -n1 || true)"
+    [ "${{last_opt}}" = "-O2" ] || {{ echo "Final opt flag is not -O2 in ${{fm}} (got ${{last_opt}})" >&2; exit 1; }}
 done
 if grep -q -- '-O2' /work/build-darling/src/external/libunwind/CMakeFiles/unwind_static.dir/flags.make; then
     echo "Unexpected -O2 in unwind_static flags.make" >&2

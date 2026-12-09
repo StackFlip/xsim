@@ -351,6 +351,7 @@ void* __bsd_syscall_table[600] = {
             "com.apple.webprivacyd",
             "com.apple.Safari.History",
             "com.apple.managedconfiguration.profiled",
+            "com.apple.sleepd",
         )
         self.assertEqual(set(in_container_boot.CORE_SYMLINK_JOBS), expected_core)
         self.assertEqual(len(in_container_boot.DEFERRED_SYMLINK_JOBS), 7)

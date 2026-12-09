@@ -15,19 +15,20 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{
-    PipelineFinisher, PreparedComputePipeline, PreparedGetBytes, PreparedRenderPipeline,
-    PreparedReplaceRegion, PresentedSurfaceRegistry, VulkanHost, decode_texture_view_ex_req,
+    PipelineFinisher, PreparedComputePipeline, PreparedGetBytes, PreparedReplaceRegion,
+    PresentedSurfaceRegistry, VulkanHost, decode_texture_view_ex_req,
 };
 use crate::config::DaemonArgs;
 use crate::display::DisplayPresenter;
 use crate::protocol::{
-    FLAG_HAS_SHMEM_FD, FLAG_INLINE_BYTES, MAX_RESP_PAYLOAD, MvhReq, MvhResp, OP_COMPUTE_INFO,
-    OP_DELETE_OBJECT, OP_GET_BYTES, OP_GET_PRESENTED_DMABUF, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE,
-    OP_NEW_COMPUTE_PIPELINE, OP_NEW_DEPTH_STENCIL, OP_NEW_FENCE, OP_NEW_FUNCTION, OP_NEW_PROCESS,
-    OP_NEW_RENDER_PIPELINE, OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW,
-    OP_NEW_TEXTURE_VIEW_EX, OP_PING, OP_PRESENT_IOSURFACE, OP_RELEASE_PROCESS, OP_REPLACE_REGION,
-    OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER, OP_TEXTURE_ALIGNMENT, recv_req, send_resp,
-    send_resp_with_fd,
+    FLAG_ASYNC_SHMEM_WRITEBACK, FLAG_HAS_SHMEM_FD, FLAG_INLINE_BYTES, FLAG_SYNC_TO_SHMEM,
+    MAX_RESP_PAYLOAD, MvhReq, MvhResp, OP_COMPUTE_INFO, OP_DELETE_OBJECT, OP_GET_BYTES,
+    OP_GET_PRESENTED_DMABUF, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE, OP_NEW_COMPUTE_PIPELINE,
+    OP_NEW_DEPTH_STENCIL, OP_NEW_FENCE, OP_NEW_FUNCTION, OP_NEW_PROCESS, OP_NEW_RENDER_PIPELINE,
+    OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW, OP_NEW_TEXTURE_VIEW_EX, OP_PING,
+    OP_PRESENT_IOSURFACE, OP_READBACK_IOSURFACE, OP_RELEASE_PROCESS, OP_REPLACE_REGION,
+    OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER, OP_SYNC_BUFFERS_BATCH, OP_TEXTURE_ALIGNMENT,
+    WRITTEN_SHMEM_BUF_BIT, recv_req, send_resp, send_resp_with_fd,
 };
 use crate::wire::{slice_checked, u16_le, u32_le, u64_le, u64_to_u32, usize_to_u32};
 
@@ -194,10 +195,17 @@ fn dispatch_request(
             req,
             dispatch_pipeline_op(host, finisher, req, payload, t_req),
         ),
-        OP_REPLACE_REGION | OP_GET_BYTES | OP_SYNC_BUFFER => {
+        OP_REPLACE_REGION | OP_GET_BYTES | OP_SYNC_BUFFER | OP_SYNC_BUFFERS_BATCH => {
             ok_or_err(req, dispatch_transfer_op(host, req, payload, t_req))
         }
-        _ => dispatch_locked_request(host, req, fd, payload, t_req),
+        OP_READBACK_IOSURFACE => {
+            ok_or_err(req, dispatch_readback_iosurface(host, surfaces, req, t_req))
+        }
+        OP_SUBMIT_COMMAND_BUFFER => ok_or_err(
+            req,
+            dispatch_submit_command_buffer(host, req, payload, t_req),
+        ),
+        _ => dispatch_locked_request(host, req, fd, payload),
     };
     (resp, resp_payload, out_fd)
 }
@@ -240,10 +248,14 @@ fn dispatch_delete_object(
         guard.take_process_in_flight(req.process_ref)?
     };
     VulkanHost::drain_cbs(&cbs)?;
-    let removed = {
+    let (removed, cleanup) = {
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.delete_object_drained(req.process_ref, req.arg0, req.arg1)?
+        guard.delete_object_drained_async(req.process_ref, req.arg0, req.arg1)?
     };
+    if let Some((slot, sampler_pool)) = cleanup {
+        let indices = slot.wait_and_take_sampler_indices();
+        VulkanHost::release_sampler_pool(&sampler_pool, indices);
+    }
     Ok((MvhResp::ok(u64::from(removed), 0), Vec::new()))
 }
 
@@ -252,10 +264,8 @@ fn dispatch_locked_request(
     req: &MvhReq,
     fd: Option<OwnedFd>,
     payload: &[u8],
-    t_req: Option<Instant>,
 ) -> (MvhResp, Vec<u8>) {
     let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-    let lock_wait_us = t_req.map_or(0, elapsed_us);
     match req.op {
         OP_PING => {
             log_op(&format!("xsim-gpud ping arg0={}", req.arg0));
@@ -284,10 +294,6 @@ fn dispatch_locked_request(
         OP_NEW_TEXTURE_VIEW | OP_NEW_TEXTURE_VIEW_EX | OP_TEXTURE_ALIGNMENT => {
             ok_or_err(req, dispatch_view_or_alignment_op(&mut guard, req, payload))
         }
-        OP_SUBMIT_COMMAND_BUFFER => ok_or_err(
-            req,
-            dispatch_submit_command_buffer(&mut guard, req, payload, t_req, lock_wait_us),
-        ),
         other => err_resp(req, &format!("unsupported op {other}")),
     }
 }
@@ -458,22 +464,13 @@ fn dispatch_new_render_pipeline(
     payload: &[u8],
     t_req: Option<Instant>,
 ) -> Result<(MvhResp, Vec<u8>), String> {
-    let t_lock1 = t_req.map(|_| Instant::now());
-    let prep: PreparedRenderPipeline = {
-        let guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_render_pipeline(req.process_ref, payload)?
-    };
-    let lock_wait1 = t_lock1.map_or(0, elapsed_us);
-    let t_compile = t_req.map(|_| Instant::now());
-    let compiled = VulkanHost::compile_render_pipeline(prep)?;
-    let compile_us = t_compile.map_or(0, elapsed_us);
-    let t_lock2 = t_req.map(|_| Instant::now());
-    let (ref_id, label, finish_state) = {
+    let t_lock = t_req.map(|_| Instant::now());
+    let (ref_id, label, prep, slot) = {
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.commit_render_pipeline(req.process_ref, compiled)?
+        guard.prepare_and_reserve_render_pipeline(req.process_ref, payload)?
     };
-    finisher.enqueue_render(finish_state);
-    let lock_wait_us = lock_wait1.saturating_add(t_lock2.map_or(0, elapsed_us));
+    let lock_wait_us = t_lock.map_or(0, elapsed_us);
+    finisher.enqueue_compile_render(prep, slot, req.process_ref, ref_id);
     log_op(&format!(
         "xsim-gpud new_render_pipeline process_ref={} ref={ref_id} label=\"{label}\"",
         req.process_ref
@@ -483,7 +480,7 @@ fn dispatch_new_render_pipeline(
         req.process_ref,
         ref_id,
         lock_wait_us,
-        compile_us,
+        0,
         t_req,
     );
     Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()))
@@ -544,8 +541,63 @@ fn dispatch_transfer_op(
         OP_REPLACE_REGION => dispatch_replace_region(host, req, payload, t_req),
         OP_GET_BYTES => dispatch_get_bytes(host, req, payload, t_req),
         OP_SYNC_BUFFER => dispatch_sync_buffer(host, req, payload, t_req),
+        OP_SYNC_BUFFERS_BATCH => dispatch_sync_buffers_batch(host, req, payload, t_req),
         other => Err(format!("unexpected transfer op {other}")),
     }
+}
+
+fn dispatch_readback_iosurface(
+    host: &Arc<Mutex<VulkanHost>>,
+    surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
+    req: &MvhReq,
+    t_req: Option<Instant>,
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let iosurface_id = u64_to_u32(req.arg0, "iosurface_id")?;
+    let prep = {
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.prepare_readback_iosurface(iosurface_id, req.arg1, req.arg2)?
+    };
+    let lock_wait_us = t_req.map_or(0, elapsed_us);
+    let Some(prep) = prep else {
+        return Ok((MvhResp::ok(0, 0), Vec::new()));
+    };
+    let t_op = t_req.map(|_| Instant::now());
+    let buf = VulkanHost::finish_readback_iosurface(&prep, surfaces)?;
+    let buf_len = usize_to_u32(buf.len(), "readback_iosurface")?;
+    if let (Some(t0), Some(t1)) = (t_req, t_op) {
+        log_line(&format!(
+            "FRAME_TRACE vulkan_lazy_readback ts_wall_us={} iosurface_id={iosurface_id} lock_wait_us={lock_wait_us} readback_us={} total_us={} bytes={buf_len}",
+            now_wall_us(),
+            elapsed_us(t1),
+            elapsed_us(t0),
+        ));
+    }
+    Ok((MvhResp::ok_payload(u64::from(buf_len), 0, buf_len), buf))
+}
+
+fn dispatch_sync_buffers_batch(
+    host: &Arc<Mutex<VulkanHost>>,
+    req: &MvhReq,
+    payload: &[u8],
+    t_req: Option<Instant>,
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let (pending_cbs, entries) = {
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.prepare_sync_buffers_batch(req.process_ref, payload)?
+    };
+    let lock_wait_us = t_req.map_or(0, elapsed_us);
+    let t_op = t_req.map(|_| Instant::now());
+    let (total_bytes, count) = VulkanHost::finish_sync_buffers_batch(&pending_cbs, &entries)?;
+    if let (Some(t0), Some(t1)) = (t_req, t_op) {
+        log_line(&format!(
+            "FRAME_TRACE vulkan_sync_buffers_batch ts_wall_us={} process_ref={} count={count} lock_wait_us={lock_wait_us} sync_us={} total_us={} bytes={total_bytes}",
+            now_wall_us(),
+            req.process_ref,
+            elapsed_us(t1),
+            elapsed_us(t0),
+        ));
+    }
+    Ok((MvhResp::ok(total_bytes, u64::from(count)), Vec::new()))
 }
 
 fn dispatch_replace_region(
@@ -600,6 +652,37 @@ fn dispatch_get_bytes(
     Ok((MvhResp::ok_payload(u64::from(tex_ref), 0, buf_len), buf))
 }
 
+fn dispatch_sync_buffer_to_shmem(
+    host: &Arc<Mutex<VulkanHost>>,
+    req: &MvhReq,
+    buf_ref: u32,
+    t_req: Option<Instant>,
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let pending_cbs = {
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .prepare_sync_buffer(req.process_ref, buf_ref, false)?
+            .0
+    };
+    let lock_wait_us = t_req.map_or(0, elapsed_us);
+    let t_op = t_req.map(|_| Instant::now());
+    VulkanHost::drain_cbs(&pending_cbs)?;
+    let copied = {
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.finish_sync_buffer_to_shmem(req.process_ref, buf_ref)?
+    };
+    if let (Some(t0), Some(t1)) = (t_req, t_op) {
+        log_line(&format!(
+            "FRAME_TRACE vulkan_sync_buffer ts_wall_us={} process_ref={} buf_ref={buf_ref} dir=out_shmem lock_wait_us={lock_wait_us} sync_us={} total_us={} bytes={copied}",
+            now_wall_us(),
+            req.process_ref,
+            elapsed_us(t1),
+            elapsed_us(t0),
+        ));
+    }
+    Ok((MvhResp::ok(copied as u64, 0), Vec::new()))
+}
+
 fn dispatch_sync_buffer(
     host: &Arc<Mutex<VulkanHost>>,
     req: &MvhReq,
@@ -613,9 +696,12 @@ fn dispatch_sync_buffer(
     if req.arg1 == 1 && !payload.is_empty() {
         return Err("sync_buffer dir=out does not accept request payload".to_owned());
     }
+    if req.arg1 == 1 && (req.flags & FLAG_SYNC_TO_SHMEM) != 0 {
+        return dispatch_sync_buffer_to_shmem(host, req, buf_ref, t_req);
+    }
     let (pending_cbs, buffer) = {
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_sync_buffer(req.process_ref, buf_ref)?
+        guard.prepare_sync_buffer(req.process_ref, buf_ref, req.arg1 == 0)?
     };
     let lock_wait_us = t_req.map_or(0, elapsed_us);
     let t_op = t_req.map(|_| Instant::now());
@@ -650,26 +736,21 @@ fn dispatch_sync_buffer(
     ))
 }
 
-fn dispatch_submit_command_buffer(
-    guard: &mut VulkanHost,
-    req: &MvhReq,
-    payload: &[u8],
-    t_req: Option<Instant>,
-    lock_wait_us: u64,
-) -> Result<(MvhResp, Vec<u8>), String> {
-    let queue_ref = u64_to_u32(req.arg0, "queue_ref")?;
-    let cb_ref = u64_to_u32(req.arg1, "cmd_buf_ref")?;
-    let seg_count = usize::try_from(req.arg2)
-        .map_err(|_| format!("segment_count {} exceeds usize", req.arg2))?;
-    let res =
-        guard.submit_command_buffer(req.process_ref, queue_ref, cb_ref, seg_count, payload)?;
-    let written_buf = res.gpu_written_buffers.len();
-    let written_tex = res.gpu_written_textures.len();
-    let mut out = Vec::with_capacity((written_buf + written_tex) * 4);
-    for buf_ref in &res.gpu_written_buffers {
-        out.extend_from_slice(&buf_ref.to_le_bytes());
+fn encode_submit_written_resources(
+    written_buffers: &[u32],
+    shmem_written_mask: &[bool],
+    written_textures: &[u32],
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((written_buffers.len() + written_textures.len()) * 4);
+    for (&buf_ref, &is_shmem) in written_buffers.iter().zip(shmem_written_mask.iter()) {
+        let encoded = if is_shmem {
+            buf_ref | WRITTEN_SHMEM_BUF_BIT
+        } else {
+            buf_ref
+        };
+        out.extend_from_slice(&encoded.to_le_bytes());
     }
-    for tex_ref in &res.gpu_written_textures {
+    for tex_ref in written_textures {
         out.extend_from_slice(&tex_ref.to_le_bytes());
     }
     if out.len() > MAX_RESP_PAYLOAD {
@@ -678,10 +759,61 @@ fn dispatch_submit_command_buffer(
             out.len()
         ));
     }
+    Ok(out)
+}
+
+fn dispatch_submit_command_buffer(
+    host: &Arc<Mutex<VulkanHost>>,
+    req: &MvhReq,
+    payload: &[u8],
+    t_req: Option<Instant>,
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let queue_ref = u64_to_u32(req.arg0, "queue_ref")?;
+    let cb_ref = u64_to_u32(req.arg1, "cmd_buf_ref")?;
+    let seg_count = usize::try_from(req.arg2)
+        .map_err(|_| format!("segment_count {} exceeds usize", req.arg2))?;
+    let pending = {
+        let guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.collect_pending_render_pipelines(req.process_ref, seg_count, payload)
+    };
+    let t_pipe = t_req.map(|_| Instant::now());
+    for slot in pending {
+        if let Err(_err) = slot.wait_ready() {
+            // `cmd 116` inside `submit_command_buffer` surfaces the pipeline compile error cleanly.
+        }
+    }
+    let pipe_wait_us = t_pipe.map_or(0, elapsed_us);
+    let async_wb = (req.flags & FLAG_ASYNC_SHMEM_WRITEBACK) != 0;
+    let t_lock = t_req.map(|_| Instant::now());
+    let (res, lock_wait_us, shmem_written_mask) = {
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        let lock_wait_us = t_lock.map_or(0, elapsed_us);
+        let res = guard.submit_command_buffer_with_options(
+            req.process_ref,
+            queue_ref,
+            cb_ref,
+            seg_count,
+            payload,
+            async_wb,
+        )?;
+        let mask: Vec<bool> = res
+            .gpu_written_buffers
+            .iter()
+            .map(|&buf_ref| async_wb && guard.is_guest_shmem_buffer(req.process_ref, buf_ref))
+            .collect();
+        (res, lock_wait_us, mask)
+    };
+    let written_buf = res.gpu_written_buffers.len();
+    let written_tex = res.gpu_written_textures.len();
+    let out = encode_submit_written_resources(
+        &res.gpu_written_buffers,
+        &shmem_written_mask,
+        &res.gpu_written_textures,
+    )?;
     let out_len = usize_to_u32(out.len(), "written_resources")?;
     if let Some(t0) = t_req {
         log_line(&format!(
-            "FRAME_TRACE vulkan_host ts_wall_us={} process_ref={} queue={queue_ref} cb_ref={cb_ref} segs={seg_count} passes={} draws={} blits={} dispatches={} written_tex={written_tex} written_buf={written_buf} lock_wait_us={lock_wait_us} sync_in_us={} encode_us={} wait_us={} sync_out_us={} total_us={} status={}",
+            "FRAME_TRACE vulkan_host ts_wall_us={} process_ref={} queue={queue_ref} cb_ref={cb_ref} segs={seg_count} passes={} draws={} blits={} dispatches={} written_tex={written_tex} written_buf={written_buf} pipe_wait_us={pipe_wait_us} lock_wait_us={lock_wait_us} sync_in_us={} encode_us={} wait_us={} sync_out_us={} total_us={} status={}",
             now_wall_us(),
             req.process_ref,
             res.passes,
@@ -971,8 +1103,9 @@ mod tests {
     use super::*;
     use crate::backend::LIVE_VULKAN_LOCK;
     use crate::backend::tests::{
-        build_test_blit_copy_tex_to_buf_cmd, build_test_render_pass_clear_cmd,
-        build_test_segment_block, pack_test_segments,
+        TEST_SOLID_FRAGMENT_AIR, TEST_SOLID_VERTEX_AIR, build_test_blit_copy_tex_to_buf_cmd,
+        build_test_render_pass_clear_cmd, build_test_segment_block, make_cmd_packet,
+        pack_test_segments,
     };
     use crate::config::BackendPreference;
     use crate::protocol::{MVH_MAGIC, RESP_SIZE, create_memfd_with_bytes, send_req_with_fds};
@@ -1190,6 +1323,219 @@ mod tests {
         worker.join().expect("join");
         let Ok(host_mutex) = Arc::try_unwrap(host) else {
             panic!("arc still referenced");
+        };
+        assert!(host_mutex.into_inner().unwrap().shutdown());
+    }
+
+    #[test]
+    fn ipc_client_lazy_readback_iosurface_roundtrip() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (host, mut stream, worker) = spawn_test_server();
+        let pref = rpc_call(&mut stream, OP_NEW_PROCESS, 0, [0; 3], 0, &[])
+            .0
+            .value0;
+        let q_ref = rpc_call(&mut stream, OP_NEW_COMMAND_QUEUE, pref, [64, 0, 0], 0, &[])
+            .0
+            .value0;
+
+        let rb_miss = rpc_call(
+            &mut stream,
+            OP_READBACK_IOSURFACE,
+            0,
+            [987_654, 64, 16],
+            0,
+            &[],
+        )
+        .0;
+        assert_eq!((rb_miss.status, rb_miss.value0), (0, 0));
+
+        let tex_ref = rpc_u32(
+            &mut stream,
+            OP_NEW_TEXTURE,
+            pref,
+            [0, 1, 7777],
+            FLAG_INLINE_BYTES,
+            &make_bgra_tex_desc(),
+        );
+        let rgba = [68.0 / 255.0, 85.0 / 255.0, 102.0 / 255.0, 1.0];
+        let clear = build_test_render_pass_clear_cmd(tex_ref, 4, 4, rgba);
+        let seg = build_test_segment_block(0, 0, 0, &clear);
+        let (sresp, s_pay) = rpc_call(
+            &mut stream,
+            OP_SUBMIT_COMMAND_BUFFER,
+            pref,
+            [q_ref, 2, 1],
+            FLAG_INLINE_BYTES,
+            &pack_test_segments(&[seg]),
+        );
+        assert_eq!((sresp.status, s_pay.len()), (0, 4));
+        let tagged = u32::from_le_bytes(s_pay[0..4].try_into().expect("4 bytes"));
+        assert_eq!(tagged, tex_ref | crate::protocol::WRITTEN_LAZY_GPU_BIT);
+
+        let (rb_hit, rb_pay) = rpc_call(
+            &mut stream,
+            OP_READBACK_IOSURFACE,
+            0,
+            [7777, 64, 16],
+            0,
+            &[],
+        );
+        assert_eq!((rb_hit.status, rb_hit.value0), (0, 64));
+        assert_eq!(&rb_pay[0..4], &[0x66, 0x55, 0x44, 0xff]);
+
+        assert_eq!(
+            rpc_call(&mut stream, OP_RELEASE_PROCESS, pref, [0; 3], 0, &[])
+                .0
+                .status,
+            0
+        );
+        drop(stream);
+        worker.join().expect("join");
+        let Ok(host_mutex) = Arc::try_unwrap(host) else {
+            panic!("arc still referenced");
+        };
+        assert!(host_mutex.into_inner().unwrap().shutdown());
+    }
+
+    fn build_test_render_pipeline_cpl(vert_ref: u32, frag_ref: u32) -> Vec<u8> {
+        let mut cpl = vec![4u8];
+        let header_len = 1 + 4 * 6;
+        let label = b"solid_pipe\0";
+        let label_off = u32::try_from(header_len).expect("label offset fits u32");
+        let ca_list_off = u32::try_from(header_len + label.len()).expect("ca offset fits u32");
+        for (tag, val) in [
+            (0u8, label_off),
+            (1u8, vert_ref),
+            (2u8, frag_ref),
+            (8u8, ca_list_off),
+        ] {
+            cpl.push(tag);
+            cpl.push(4);
+            cpl.extend_from_slice(&val.to_le_bytes());
+        }
+        cpl.extend_from_slice(label);
+        cpl.extend_from_slice(&1u32.to_le_bytes());
+        cpl.extend_from_slice(&8u32.to_le_bytes());
+        cpl.extend_from_slice(&[2u8, 0, 4, 0, 0, 0, 0, 1, 4]);
+        cpl.extend_from_slice(&80u32.to_le_bytes());
+        cpl
+    }
+
+    fn rpc_u32(
+        stream: &mut UnixStream,
+        op: u32,
+        pref: u64,
+        args: [u64; 3],
+        flags: u32,
+        payload: &[u8],
+    ) -> u32 {
+        let (resp, _) = rpc_call(stream, op, pref, args, flags, payload);
+        assert_eq!(resp.status, 0);
+        u32::try_from(resp.value0).expect("value0 fits u32")
+    }
+
+    fn create_test_async_render_pipeline(stream: &mut UnixStream, pref: u64) -> u32 {
+        let vref = rpc_u32(
+            stream,
+            OP_NEW_FUNCTION,
+            pref,
+            [0; 3],
+            FLAG_INLINE_BYTES,
+            TEST_SOLID_VERTEX_AIR,
+        );
+        let fref = rpc_u32(
+            stream,
+            OP_NEW_FUNCTION,
+            pref,
+            [0; 3],
+            FLAG_INLINE_BYTES,
+            TEST_SOLID_FRAGMENT_AIR,
+        );
+        let rp_cpl = build_test_render_pipeline_cpl(vref, fref);
+        rpc_u32(
+            stream,
+            OP_NEW_RENDER_PIPELINE,
+            pref,
+            [0; 3],
+            FLAG_INLINE_BYTES,
+            &rp_cpl,
+        )
+    }
+
+    #[test]
+    fn ipc_client_async_render_pipeline_compile_and_draw_roundtrip() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (host, mut stream, worker) = spawn_test_server();
+        let pref = rpc_call(&mut stream, OP_NEW_PROCESS, 0, [0; 3], 0, &[])
+            .0
+            .value0;
+        let q_ref = rpc_call(&mut stream, OP_NEW_COMMAND_QUEUE, pref, [64, 0, 0], 0, &[])
+            .0
+            .value0;
+        let pipe_ref = create_test_async_render_pipeline(&mut stream, pref);
+        let tex_ref = rpc_u32(
+            &mut stream,
+            OP_NEW_TEXTURE,
+            pref,
+            [0; 3],
+            FLAG_INLINE_BYTES,
+            &make_bgra_tex_desc(),
+        );
+        let buf_ref = rpc_u32(&mut stream, OP_NEW_BUFFER, pref, [64, 0, 0], 0, &[]);
+
+        let mut draw_pay = Vec::with_capacity(20);
+        draw_pay.extend_from_slice(&3u32.to_le_bytes());
+        draw_pay.extend_from_slice(&0u64.to_le_bytes());
+        draw_pay.extend_from_slice(&3u64.to_le_bytes());
+        let mut cmds = build_test_render_pass_clear_cmd(tex_ref, 4, 4, [0.0, 0.0, 0.0, 1.0]);
+        cmds.extend_from_slice(&make_cmd_packet(116, &pipe_ref.to_le_bytes()));
+        cmds.extend_from_slice(&make_cmd_packet(0, &draw_pay));
+        let seg0 = build_test_segment_block(0, 0, 0, &cmds);
+        let blit = build_test_blit_copy_tex_to_buf_cmd(tex_ref, buf_ref, [4, 4, 1], 0, 16, 64);
+        let seg1 = build_test_segment_block(2, 0, 0, &blit);
+        let (sresp, _) = rpc_call(
+            &mut stream,
+            OP_SUBMIT_COMMAND_BUFFER,
+            pref,
+            [q_ref, 1, 2],
+            FLAG_INLINE_BYTES,
+            &pack_test_segments(&[seg0, seg1]),
+        );
+        assert_eq!((sresp.status, sresp.value0, sresp.value1), (0, 4, 0));
+
+        let (bresp, pixels) = rpc_call(
+            &mut stream,
+            OP_SYNC_BUFFER,
+            pref,
+            [u64::from(buf_ref), 1, 64],
+            0,
+            &[],
+        );
+        assert_eq!(bresp.status, 0);
+        assert_eq!(&pixels[0..4], &[0x00, 0xff, 0x00, 0xff]);
+        let (del_resp, _) = rpc_call(
+            &mut stream,
+            OP_DELETE_OBJECT,
+            pref,
+            [1007, u64::from(pipe_ref), 0],
+            0,
+            &[],
+        );
+        assert_eq!((del_resp.status, del_resp.value0), (0, 1));
+        assert_eq!(
+            rpc_call(&mut stream, OP_RELEASE_PROCESS, pref, [0; 3], 0, &[])
+                .0
+                .status,
+            0
+        );
+        drop(stream);
+        worker.join().expect("join");
+        let Ok(host_mutex) = Arc::try_unwrap(host) else {
+            panic!("arc still referenced")
         };
         assert!(host_mutex.into_inner().unwrap().shutdown());
     }

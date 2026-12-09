@@ -96,18 +96,20 @@ class BuildRuntimeImageTests(unittest.TestCase):
         darling_section = script.split("[2/3]")[1]
         self.assertIn("-DCMAKE_BUILD_TYPE=", darling_section)
         self.assertNotIn("-DCMAKE_BUILD_TYPE=Release", darling_section)
-        self.assertIn(
-            "-DCMAKE_PROJECT_darlingserver-duct-tape_INCLUDE=/work/build-darling/xsim-opt-o2.cmake",
-            script,
-        )
-        self.assertIn(
-            "-DCMAKE_PROJECT_emulation_INCLUDE=/work/build-darling/xsim-opt-o2.cmake",
-            script,
-        )
-        self.assertIn(
-            "-DCMAKE_PROJECT_kqueue_INCLUDE=/work/build-darling/xsim-opt-o2.cmake",
-            script,
-        )
+        self.assertIn("cmake_language(DEFER CALL", script)
+        for project in (
+            "darlingserver-duct-tape",
+            "emulation",
+            "kqueue",
+            "libdispatch",
+            "xpc",
+            "darling-libsystem_c",
+            "darling-libsystem_malloc",
+        ):
+            self.assertIn(
+                f"-DCMAKE_PROJECT_{project}_INCLUDE=/work/build-darling/xsim-opt-o2.cmake",
+                script,
+            )
         self.assertIn("-DCOMPONENTS=cli;gui", script)
         self.assertIn("apfs-fuse", script)
 

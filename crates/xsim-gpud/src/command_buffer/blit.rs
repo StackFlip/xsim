@@ -84,7 +84,12 @@ fn blit_buf_to_tex(
     report: &mut ExecutionReport,
 ) -> Result<(), String> {
     require_len(pay, 88, cmd_id)?;
-    let src_buf = lookup_buffer(proc, u32_le(pay, 0)?, "blit300.sourceBuffer")?;
+    let src_buf = lookup_buffer(
+        proc,
+        u32_le(pay, 0)?,
+        "blit300.sourceBuffer",
+        &mut report.gpu_touched_buffers,
+    )?;
     let dst_tex_ref = u32_le(pay, 4)?;
     let dst_tex = lookup_texture(proc, dst_tex_ref, "blit300.destinationTexture")?;
     let layout = BufferLayout {
@@ -115,7 +120,12 @@ fn blit_tex_to_buf(
     require_len(pay, 88, cmd_id)?;
     let src_tex = lookup_texture(proc, u32_le(pay, 0)?, "blit302.sourceTexture")?;
     let dst_ref = u32_le(pay, 4)?;
-    let dst_buf = lookup_buffer(proc, dst_ref, "blit302.destinationBuffer")?;
+    let dst_buf = lookup_buffer(
+        proc,
+        dst_ref,
+        "blit302.destinationBuffer",
+        &mut report.gpu_touched_buffers,
+    )?;
     let from = TexturePlace {
         origin: read_u64_triple_u32(pay, 8, "blit302.sourceOrigin")?,
         slice: u32::from(u16_le(pay, 80)?),
@@ -270,9 +280,19 @@ fn blit_buf_to_buf(
     report: &mut ExecutionReport,
 ) -> Result<(), String> {
     require_len(pay, 32, cmd_id)?;
-    let src_buf = lookup_buffer(proc, u32_le(pay, 0)?, "blit301.sourceBuffer")?;
+    let src_buf = lookup_buffer(
+        proc,
+        u32_le(pay, 0)?,
+        "blit301.sourceBuffer",
+        &mut report.gpu_touched_buffers,
+    )?;
     let dst_ref = u32_le(pay, 4)?;
-    let dst_buf = lookup_buffer(proc, dst_ref, "blit301.destinationBuffer")?;
+    let dst_buf = lookup_buffer(
+        proc,
+        dst_ref,
+        "blit301.destinationBuffer",
+        &mut report.gpu_touched_buffers,
+    )?;
     enc.copy_from_buffer_to_buffer(
         src_buf,
         u64_le(pay, 8)?,
@@ -294,7 +314,12 @@ fn blit_fill_buf(
 ) -> Result<(), String> {
     require_len(pay, 24, cmd_id)?;
     let buf_ref = u32_le(pay, 0)?;
-    let buf = lookup_buffer(proc, buf_ref, "blit306.buffer")?;
+    let buf = lookup_buffer(
+        proc,
+        buf_ref,
+        "blit306.buffer",
+        &mut report.gpu_touched_buffers,
+    )?;
     let loc = u64_le(pay, 4)?;
     let len = u64_le(pay, 12)?;
     let value = *pay
@@ -328,6 +353,7 @@ fn blit_sync_resource(
     if let Some(buf) = proc.buffers.get(&res_ref) {
         enc.synchronize_resource(Resource::Buffer(&buf.buffer))
             .map_err(|e| format!("cmd 314 synchronize_resource(buffer) failed: {e}"))?;
+        report.gpu_touched_buffers.push(res_ref);
         report.gpu_written_buffers.push(res_ref);
         Ok(())
     } else if let Some(tex) = proc.textures.get(&res_ref) {

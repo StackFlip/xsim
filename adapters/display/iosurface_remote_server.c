@@ -2,6 +2,7 @@
  * requests. XPC and Mach transport are real; MemoryObject uses the explicitly
  * tagged POSIX compatibility contract, rather than Apple's shmem wire type. */
 #include "iosurface_cpu.h"
+#include "metal_vulkan_ipc.h"
 #include "protocol.h"
 #include "xpc_abi.h"
 #include "bootstrap_legacy.h"
@@ -37,13 +38,25 @@ extern const char *xpc_dictionary_get_string(xpc_object_t, const char *);
 #ifdef XSIM_REMOTE_PROPERTIES_DIAGNOSTIC
 extern void CFShow(const void *);
 #endif
+extern void *IOSurfaceGetBaseAddress(const void *);
 extern void *calloc(size_t, size_t);
+extern void *realloc(void *, size_t);
 extern void free(void *);
+extern void *memcpy(void *, const void *, size_t);
+extern void *memset(void *, int, size_t);
+extern size_t strlen(const char *);
 extern char *getenv(const char *);
 extern int printf(const char *, ...), fflush(void *), strcmp(const char *, const char *);
 extern uint32_t bootstrap_port, mach_task_self_;
 extern int bootstrap_register(uint32_t, const char *, uint32_t);
 extern int mach_port_deallocate(uint32_t, uint32_t);
+extern int socket(int, int, int);
+extern int connect(int, const void *, unsigned);
+extern int setsockopt(int, int, int, const void *, unsigned);
+extern long read(int, void *, size_t);
+extern long write(int, const void *, size_t);
+extern int close(int);
+extern int *__error(void);
 extern void exit(int) __attribute__((noreturn));
 #ifdef XSIM_REMOTE_NAMESPACE_DIAGNOSTIC
 extern int bootstrap_look_up(uint32_t, const char *, uint32_t *);
@@ -97,6 +110,175 @@ static struct Allocation *allocations;
 static uint64_t allocated_bytes;
 static int diagnostic;
 static int quiet_logging;
+static const char *g_vulkan_socket = 0;
+static int g_gpud_fd = -1;
+static unsigned char *g_rb_buf = 0;
+static size_t g_rb_cap = 0;
+
+#define DARWIN_EINTR        4
+#define DARWIN_AF_UNIX      1
+#define DARWIN_SOCK_STREAM  1
+#define DARWIN_SOL_SOCKET   0xffff
+#define DARWIN_SO_NOSIGPIPE 0x1022
+
+static int gpud_write_all(int fd, const void *buf, size_t len)
+{
+    const unsigned char *p = buf;
+    size_t off = 0;
+    while (off < len) {
+        long n = write(fd, p + off, len - off);
+        if (n < 0) {
+            if (*__error() == DARWIN_EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int gpud_read_all(int fd, void *buf, size_t len)
+{
+    unsigned char *p = buf;
+    size_t off = 0;
+    while (off < len) {
+        long n = read(fd, p + off, len - off);
+        if (n < 0) {
+            if (*__error() == DARWIN_EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int gpud_connect(const char *sock_path)
+{
+    if (!sock_path || !sock_path[0]) return -1;
+    size_t len = strlen(sock_path);
+    struct {
+        unsigned char sun_len;
+        unsigned char sun_family;
+        char sun_path[104];
+    } addr;
+    if (len >= sizeof(addr.sun_path)) return -1;
+    int fd = socket(DARWIN_AF_UNIX, DARWIN_SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    if (setsockopt(fd, DARWIN_SOL_SOCKET, DARWIN_SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+        close(fd);
+        return -1;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_len = (unsigned char)(len + 3);
+    addr.sun_family = DARWIN_AF_UNIX;
+    memcpy(addr.sun_path, sock_path, len + 1);
+    if (connect(fd, &addr, addr.sun_len) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void sync_gpu_surface_to_cpu_if_dirty(struct Allocation *a)
+{
+    if (!a || !a->surface || !g_vulkan_socket || !xsim_iosurface_get_gpu_dirty(a->surface)) {
+        return;
+    }
+    unsigned long height = IOSurfaceGetHeight(a->surface);
+    unsigned long bpr = IOSurfaceGetBytesPerRow(a->surface);
+    unsigned long alloc_size = IOSurfaceGetAllocSize(a->surface);
+    if (height == 0 || bpr == 0 || height > SIZE_MAX / bpr) {
+        printf("IOSurface.Remote lazy_readback_error id=%u reason=size_overflow h=%lu bpr=%lu\n",
+               a->id, height, bpr);
+        fflush(0);
+        return;
+    }
+    size_t want = (size_t)height * (size_t)bpr;
+    if ((alloc_size > 0 && want > (size_t)alloc_size) || want > XSIM_MVH_MAX_RESP_PAYLOAD) {
+        printf("IOSurface.Remote lazy_readback_error id=%u reason=size_bounds want=%zu alloc=%lu\n",
+               a->id, want, alloc_size);
+        fflush(0);
+        return;
+    }
+    if (want > g_rb_cap) {
+        unsigned char *grown = realloc(g_rb_buf, want);
+        if (!grown) {
+            printf("IOSurface.Remote lazy_readback_error id=%u reason=oom want=%zu\n", a->id, want);
+            fflush(0);
+            return;
+        }
+        g_rb_buf = grown;
+        g_rb_cap = want;
+    }
+
+    struct XsimMvhReq req;
+    memset(&req, 0, sizeof(req));
+    req.magic = XSIM_MVH_MAGIC;
+    req.op = XSIM_MVH_OP_READBACK_IOSURFACE;
+    req.arg0 = (uint64_t)a->id;
+    req.arg1 = (uint64_t)want;
+    req.arg2 = (uint64_t)bpr;
+
+    struct XsimMvhResp resp;
+    int ok = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (g_gpud_fd < 0) {
+            g_gpud_fd = gpud_connect(g_vulkan_socket);
+            if (g_gpud_fd < 0) {
+                continue;
+            }
+        }
+        memset(&resp, 0, sizeof(resp));
+        if (gpud_write_all(g_gpud_fd, &req, sizeof(req)) != 0 ||
+            gpud_read_all(g_gpud_fd, &resp, sizeof(resp)) != 0 ||
+            resp.magic != XSIM_MVH_MAGIC) {
+            close(g_gpud_fd);
+            g_gpud_fd = -1;
+            continue;
+        }
+        size_t keep = (size_t)resp.payload_len <= want ? (size_t)resp.payload_len : want;
+        if (keep > 0 && gpud_read_all(g_gpud_fd, g_rb_buf, keep) != 0) {
+            close(g_gpud_fd);
+            g_gpud_fd = -1;
+            continue;
+        }
+        size_t rem = (size_t)resp.payload_len - keep;
+        unsigned char drain[4096];
+        while (rem > 0) {
+            size_t chunk = rem < sizeof(drain) ? rem : sizeof(drain);
+            if (gpud_read_all(g_gpud_fd, drain, chunk) != 0) {
+                close(g_gpud_fd);
+                g_gpud_fd = -1;
+                rem = 1;
+                break;
+            }
+            rem -= chunk;
+        }
+        if (g_gpud_fd < 0) continue;
+        ok = 1;
+        break;
+    }
+
+    if (!ok || resp.status != 0) {
+        printf("IOSurface.Remote lazy_readback_error id=%u ok=%d status=%u\n",
+               a->id, ok, (unsigned)resp.status);
+        fflush(0);
+        return;
+    }
+    if (resp.payload_len > 0u) {
+        size_t copy_len = (size_t)resp.payload_len <= want ? (size_t)resp.payload_len : want;
+        void *base = IOSurfaceGetBaseAddress(a->surface);
+        if (!base) {
+            printf("IOSurface.Remote lazy_readback_error id=%u reason=null_base\n", a->id);
+            fflush(0);
+            return;
+        }
+        memcpy(base, g_rb_buf, copy_len);
+    }
+    xsim_iosurface_set_gpu_dirty(a->surface, 0u);
+}
 
 static struct Allocation *find(uint32_t id)
 {
@@ -502,7 +684,11 @@ static uint32_t handle(struct Peer *peer, xpc_object_t request, xpc_object_t rep
     if (method == 4) {
         if (a->lock_owner) return BUSY;
         result = (uint32_t)IOSurfaceLock(a->surface, (uint32_t)options, &seed);
-        if (!result) { a->lock_owner = peer; a->lock_options = (uint32_t)options; }
+        if (!result) {
+            a->lock_owner = peer;
+            a->lock_options = (uint32_t)options;
+            sync_gpu_surface_to_cpu_if_dirty(a);
+        }
     } else {
         if (a->lock_owner != peer) return BAD_ARGUMENT;
         result = (uint32_t)IOSurfaceUnlock(a->surface, (uint32_t)options, &seed);
@@ -563,8 +749,10 @@ int main(int argc, char **argv)
             diagnostic = 1;
         } else if (!strcmp(argv[i], "--quiet")) {
             quiet_logging = 1;
+        } else if (!strcmp(argv[i], "--vulkan-socket") && i + 1 < argc) {
+            g_vulkan_socket = argv[++i];
         } else {
-            printf("Usage: iosurface-remote-server [--service name] [--diagnostic] [--quiet]\n");
+            printf("Usage: iosurface-remote-server [--service name] [--diagnostic] [--quiet] [--vulkan-socket path]\n");
             return 2;
         }
     }

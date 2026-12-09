@@ -143,6 +143,7 @@ fn exec_use_resources(
                     .use_resource(Resource::Buffer(&hosted.buffer), u)
                     .map_err(|e| format!("cmd 135 use_resource(buffer {res_ref}): {e}"))?;
             }
+            report.gpu_touched_buffers.push(res_ref);
             if writes {
                 report.gpu_written_buffers.push(res_ref);
             }
@@ -184,7 +185,12 @@ fn exec_compute_dispatch(
             require_len(pay, 36, cmd_id)?;
             let tptg = read_u64_triple_u32(pay, 0, "cmd 201.threadsPerThreadgroup")?;
             let ind_off = u64_le(pay, 24)?;
-            let ind_buf = lookup_buffer(proc, u32_le(pay, 32)?, "cmd 201.indirectBuffer")?;
+            let ind_buf = lookup_buffer(
+                proc,
+                u32_le(pay, 32)?,
+                "cmd 201.indirectBuffer",
+                &mut report.gpu_touched_buffers,
+            )?;
             state
                 .enc
                 .dispatch_threadgroups_with_indirect_buffer(ind_buf, ind_off, tptg)
@@ -213,10 +219,16 @@ fn exec_compute_bindings(
     proc: &ProcessState,
     cmd_id: u32,
     pay: &[u8],
+    report: &mut ExecutionReport,
 ) -> Result<(), String> {
     match cmd_id {
         203 => for_each_buffer_binding(cmd_id, pay, |slot, buf_ref, offset| {
-            let buf = opt_buffer(proc, buf_ref, "compute.setBuffers")?;
+            let buf = opt_buffer(
+                proc,
+                buf_ref,
+                "compute.setBuffers",
+                &mut report.gpu_touched_buffers,
+            )?;
             state
                 .enc
                 .set_buffer(buf, offset, slot)
@@ -266,8 +278,8 @@ fn execute_command(
         134 => validate_u32_list(cmd_id, pay, 4, "heap list").map(|_| ()),
         135 => exec_use_resources(state, proc, cmd_id, pay, report),
         200..=202 => exec_compute_dispatch(state, proc, cmd_id, pay, report),
-        203..=206 => exec_compute_bindings(state, proc, cmd_id, pay),
-        207..=211 => exec_compute_state(state, proc, cmd_id, pay),
+        203..=206 => exec_compute_bindings(state, proc, cmd_id, pay, report),
+        207..=211 => exec_compute_state(state, proc, cmd_id, pay, report),
         212..=215 => exec_compute_sync(state, proc, cmd_id, pay),
         other => Err(format!("unsupported compute command {other}")),
     }
@@ -278,6 +290,7 @@ fn exec_compute_state(
     proc: &ProcessState,
     cmd_id: u32,
     pay: &[u8],
+    report: &mut ExecutionReport,
 ) -> Result<(), String> {
     match cmd_id {
         207 => {
@@ -311,7 +324,12 @@ fn exec_compute_state(
         }
         210 => {
             require_len(pay, 12, cmd_id)?;
-            let ind_buf = lookup_buffer(proc, u32_le(pay, 0)?, "cmd 210.indirectBuffer")?;
+            let ind_buf = lookup_buffer(
+                proc,
+                u32_le(pay, 0)?,
+                "cmd 210.indirectBuffer",
+                &mut report.gpu_touched_buffers,
+            )?;
             state
                 .enc
                 .set_stage_in_region_with_indirect_buffer(ind_buf, u64_le(pay, 4)?)

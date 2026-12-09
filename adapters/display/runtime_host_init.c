@@ -218,6 +218,22 @@ void xsim_runtime_host_clear(void)
     set_sfb(0); clear_hid(); clear_surface(); ready = 0;
 }
 
+extern _Bool dyld_shared_cache_some_image_overridden(void);
+
+static _Bool xsim_dyld_shared_cache_some_image_overridden(void)
+{
+    return 0;
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct {
+    const void *replacement;
+    const void *replacee;
+} xsim_dyld_overridden_interpose = {
+    (const void *)xsim_dyld_shared_cache_some_image_overridden,
+    (const void *)dyld_shared_cache_some_image_overridden,
+};
+
 __attribute__((constructor)) static void configure_runtime_child(void)
 {
     if (equal(getprogname(), "xpcproxy_sim")) return;

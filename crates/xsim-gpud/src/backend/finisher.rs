@@ -9,9 +9,19 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use metal2vulkan_runtime::{ComputePipelineState, RenderPipelineState};
 
+use super::state::AsyncRenderPipeline;
+use super::{PreparedRenderPipeline, VulkanHost};
+
 enum FinishJob {
+    #[expect(dead_code, reason = "retained sync-compile render finish variant")]
     Render(RenderPipelineState),
     Compute(ComputePipelineState),
+    CompileAndFinishRender {
+        prep: Box<PreparedRenderPipeline>,
+        slot: Arc<AsyncRenderPipeline>,
+        process_ref: u64,
+        ref_id: u32,
+    },
 }
 
 struct FinisherQueue {
@@ -32,11 +42,11 @@ impl fmt::Debug for PipelineFinisher {
 }
 
 impl PipelineFinisher {
-    /// Spawn `2..=4` worker threads draining queued pipeline finish jobs.
+    /// Spawn `4..=6` worker threads draining queued pipeline compile and finish jobs.
     pub(crate) fn new(trace_enabled: bool) -> Self {
         let count = thread::available_parallelism()
-            .map_or(2, usize::from)
-            .clamp(2, 4);
+            .map_or(4, usize::from)
+            .clamp(4, 6);
         let queue = Arc::new((
             Mutex::new(FinisherQueue {
                 jobs: VecDeque::new(),
@@ -60,12 +70,36 @@ impl PipelineFinisher {
         }
     }
 
+    #[expect(dead_code, reason = "retained sync-compile enqueue helper")]
     pub(crate) fn enqueue_render(&self, state: RenderPipelineState) {
         self.enqueue(FinishJob::Render(state));
     }
 
     pub(crate) fn enqueue_compute(&self, state: ComputePipelineState) {
         self.enqueue(FinishJob::Compute(state));
+    }
+
+    pub(crate) fn enqueue_compile_render(
+        &self,
+        prep: PreparedRenderPipeline,
+        slot: Arc<AsyncRenderPipeline>,
+        process_ref: u64,
+        ref_id: u32,
+    ) {
+        let (lock, cvar) = &*self.queue;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.shutdown {
+            drop(state);
+            slot.resolve(Err("pipeline finisher shutting down".to_owned()));
+            return;
+        }
+        state.jobs.push_back(FinishJob::CompileAndFinishRender {
+            prep: Box::new(prep),
+            slot,
+            process_ref,
+            ref_id,
+        });
+        cvar.notify_one();
     }
 
     fn enqueue(&self, job: FinishJob) {
@@ -123,13 +157,29 @@ fn worker_loop(queue: &Arc<(Mutex<FinisherQueue>, Condvar)>, trace_enabled: bool
 }
 
 fn run_finish_job(job: FinishJob, trace_enabled: bool) {
+    match job {
+        FinishJob::Render(state) => {
+            finish_precompiled("render", || state.finish_pipeline(), trace_enabled);
+        }
+        FinishJob::Compute(state) => {
+            finish_precompiled("compute", || state.finish_pipeline(), trace_enabled);
+        }
+        FinishJob::CompileAndFinishRender {
+            prep,
+            slot,
+            process_ref,
+            ref_id,
+        } => run_compile_render_job(&prep, &slot, process_ref, ref_id, trace_enabled),
+    }
+}
+
+fn finish_precompiled<E: fmt::Display>(
+    kind: &str,
+    run: impl FnOnce() -> Result<(), E>,
+    trace_enabled: bool,
+) {
     let t0 = Instant::now();
-    let (kind, res) = match job {
-        FinishJob::Render(state) => ("render", state.finish_pipeline()),
-        FinishJob::Compute(state) => ("compute", state.finish_pipeline()),
-    };
-    let finish_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let ok = match res {
+    let ok = match run() {
         Ok(()) => 1u8,
         Err(err) => {
             write_log_line(
@@ -139,10 +189,9 @@ fn run_finish_job(job: FinishJob, trace_enabled: bool) {
             0u8
         }
     };
+    let finish_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
     if trace_trace(trace_enabled) {
-        let wall_us = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
+        let wall_us = now_wall_us();
         write_log_line(
             false,
             &format!(
@@ -150,6 +199,60 @@ fn run_finish_job(job: FinishJob, trace_enabled: bool) {
             ),
         );
     }
+}
+
+fn run_compile_render_job(
+    prep: &PreparedRenderPipeline,
+    slot: &AsyncRenderPipeline,
+    process_ref: u64,
+    ref_id: u32,
+    trace_enabled: bool,
+) {
+    let t_compile = Instant::now();
+    match VulkanHost::compile_render_pipeline(prep) {
+        Ok(compiled) => {
+            let compile_us = u64::try_from(t_compile.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let t_finish = Instant::now();
+            let ok = match compiled.state.finish_pipeline() {
+                Ok(()) => 1u8,
+                Err(err) => {
+                    write_log_line(
+                        true,
+                        &format!(
+                            "xsim-gpud background render finish_pipeline failed process_ref={process_ref} ref={ref_id}: {err}"
+                        ),
+                    );
+                    0u8
+                }
+            };
+            let finish_us = u64::try_from(t_finish.elapsed().as_micros()).unwrap_or(u64::MAX);
+            slot.resolve(Ok((compiled.state, compiled.allocated)));
+            if trace_trace(trace_enabled) {
+                let wall_us = now_wall_us();
+                write_log_line(
+                    false,
+                    &format!(
+                        "FRAME_TRACE gpud_pipeline_finish ts_wall_us={wall_us} kind=render_async process_ref={process_ref} ref={ref_id} compile_us={compile_us} finish_us={finish_us} ok={ok}"
+                    ),
+                );
+            }
+        }
+        Err(err) => {
+            write_log_line(
+                true,
+                &format!(
+                    "xsim-gpud background render compile failed process_ref={process_ref} ref={ref_id}: {err}"
+                ),
+            );
+            slot.resolve(Err(err));
+        }
+    }
+}
+
+fn now_wall_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
 }
 
 const fn trace_trace(enabled: bool) -> bool {

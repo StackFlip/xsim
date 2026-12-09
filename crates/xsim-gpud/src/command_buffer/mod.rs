@@ -12,15 +12,23 @@ use metal2vulkan_runtime::{
 use crate::backend::ProcessState;
 use crate::wire::{slice_checked, u32_le};
 
-/// Counts and GPU-written resources accumulated across one submitted command buffer.
+/// Counts and GPU-written/touched resources accumulated across one submitted command buffer.
 #[derive(Debug, Default)]
 pub(crate) struct ExecutionReport {
     pub passes: usize,
     pub draws: usize,
     pub blits: usize,
     pub dispatches: usize,
+    pub gpu_touched_buffers: Vec<u32>,
     pub gpu_written_buffers: Vec<u32>,
     pub gpu_written_textures: Vec<u32>,
+}
+
+pub(crate) struct ActiveRenderEncoder {
+    pub enc: RenderCommandEncoder,
+    pub vis_buf_ref: Option<u32>,
+    pub vis_enabled: bool,
+    pub vis_written: bool,
 }
 
 pub(crate) struct ActiveComputeEncoder {
@@ -31,9 +39,201 @@ pub(crate) struct ActiveComputeEncoder {
 }
 
 pub(crate) enum ActiveEncoder {
-    Render(Box<RenderCommandEncoder>),
+    Render(Box<ActiveRenderEncoder>),
     Compute(Box<ActiveComputeEncoder>),
     Blit(Box<BlitCommandEncoder>),
+}
+
+fn push_unique_buf_ref(refs: &mut Vec<u32>, buf_ref: u32) {
+    if buf_ref != 0 && !refs.contains(&buf_ref) {
+        refs.push(buf_ref);
+    }
+}
+
+fn collect_u32_table_refs(
+    pay: &[u8],
+    count_off: usize,
+    stride: usize,
+    refs: &mut Vec<u32>,
+) -> Result<(), ()> {
+    if pay.len() < 8 {
+        return Err(());
+    }
+    let cnt = u32_le(pay, count_off).map_err(|_| ())? as usize;
+    if cnt > (pay.len() - 8) / stride {
+        return Err(());
+    }
+    for j in 0..cnt {
+        let r = u32_le(pay, 8 + j * stride).map_err(|_| ())?;
+        push_unique_buf_ref(refs, r);
+    }
+    Ok(())
+}
+
+fn collect_render_cmd_refs(cmd_id: u32, pay: &[u8], refs: &mut Vec<u32>) -> Result<(), ()> {
+    match cmd_id {
+        26 if pay.len() == 584 => {
+            push_unique_buf_ref(refs, u32_le(pay, 0x22c).map_err(|_| ())?);
+        }
+        6..=11 | 28..=29 if pay.len() >= 8 => {
+            push_unique_buf_ref(refs, u32_le(pay, 4).map_err(|_| ())?);
+        }
+        16 if pay.len() >= 12 => {
+            push_unique_buf_ref(refs, u32_le(pay, 8).map_err(|_| ())?);
+        }
+        17 if pay.len() >= 12 => {
+            push_unique_buf_ref(refs, u32_le(pay, 4).map_err(|_| ())?);
+            push_unique_buf_ref(refs, u32_le(pay, 8).map_err(|_| ())?);
+        }
+        110 | 125 => collect_u32_table_refs(pay, 4, 12, refs)?,
+        122 if pay.len() >= 4 => {
+            push_unique_buf_ref(refs, u32_le(pay, 0).map_err(|_| ())?);
+        }
+        135 | 137 => collect_u32_table_refs(pay, 0, 4, refs)?,
+        0..=5
+        | 22..=25
+        | 101..=109
+        | 111..=121
+        | 124
+        | 126..=134
+        | 136
+        | 138
+        | 141..=142
+        | 148..=149 => {}
+        _ => return Err(()),
+    }
+    Ok(())
+}
+
+fn collect_compute_or_blit_cmd_refs(
+    enc_type: u8,
+    cmd_id: u32,
+    pay: &[u8],
+    refs: &mut Vec<u32>,
+) -> Result<(), ()> {
+    if enc_type == 1 {
+        match cmd_id {
+            135 => return collect_u32_table_refs(pay, 0, 4, refs),
+            201 if pay.len() >= 36 => {
+                push_unique_buf_ref(refs, u32_le(pay, 32).map_err(|_| ())?);
+            }
+            203 => return collect_u32_table_refs(pay, 4, 12, refs),
+            210 if pay.len() >= 4 => {
+                push_unique_buf_ref(refs, u32_le(pay, 0).map_err(|_| ())?);
+            }
+            134 | 200 | 202 | 204..=209 | 211..=215 => {}
+            _ => return Err(()),
+        }
+        return Ok(());
+    }
+    match cmd_id {
+        300 | 306 | 314 if pay.len() >= 4 => {
+            push_unique_buf_ref(refs, u32_le(pay, 0).map_err(|_| ())?);
+        }
+        301 if pay.len() >= 8 => {
+            push_unique_buf_ref(refs, u32_le(pay, 0).map_err(|_| ())?);
+            push_unique_buf_ref(refs, u32_le(pay, 4).map_err(|_| ())?);
+        }
+        302 if pay.len() >= 8 => {
+            push_unique_buf_ref(refs, u32_le(pay, 4).map_err(|_| ())?);
+        }
+        303..=304 | 307..=309 | 315..=318 => {}
+        _ => return Err(()),
+    }
+    Ok(())
+}
+
+fn collect_segment_ref_ids(seg: &[u8], refs: &mut Vec<u32>) -> Result<(), ()> {
+    let used_bytes = u32_le(seg, 0).map_err(|_| ())? as usize;
+    let enc_type = *seg.get(4).ok_or(())?;
+    if enc_type > 2 || used_bytes < 8 || used_bytes > seg.len() {
+        return Err(());
+    }
+    let block = slice_checked(seg, 8, used_bytes, "refs").map_err(|_| ())?;
+    let mut off = 0usize;
+    while let Some((cmd_id, pay)) = next_command(block, &mut off, "refs").map_err(|_| ())? {
+        if enc_type == 0 {
+            collect_render_cmd_refs(cmd_id, pay, refs)?;
+        } else {
+            collect_compute_or_blit_cmd_refs(enc_type, cmd_id, pay, refs)?;
+        }
+    }
+    Ok(())
+}
+
+/// Collect exact buffer refs referenced by serialized segments (`None` on unknown op/framing).
+#[must_use]
+pub(crate) fn collect_referenced_buffer_refs(
+    segment_count: usize,
+    payload: &[u8],
+) -> Option<Vec<u32>> {
+    let min_bytes = segment_count.checked_mul(4)?;
+    if min_bytes > payload.len() {
+        return None;
+    }
+    let mut refs = Vec::new();
+    let mut pay_off = 0usize;
+    for _ in 0..segment_count {
+        let seg_len = u32_le(payload, pay_off).ok()? as usize;
+        pay_off += 4;
+        let seg_end = pay_off.checked_add(seg_len)?;
+        let seg = slice_checked(payload, pay_off, seg_end, "refs seg").ok()?;
+        pay_off = seg_end;
+        collect_segment_ref_ids(seg, &mut refs).ok()?;
+    }
+    (pay_off == payload.len()).then_some(refs)
+}
+
+/// Collect unique render pipeline refs referenced by `cmd 116` in graphics segments.
+#[must_use]
+pub(crate) fn collect_render_pipeline_refs(segment_count: usize, payload: &[u8]) -> Vec<u32> {
+    let mut refs = Vec::new();
+    let Some(min_bytes) = segment_count.checked_mul(4) else {
+        return refs;
+    };
+    if min_bytes > payload.len() {
+        return refs;
+    }
+    let mut pay_off = 0usize;
+    for _ in 0..segment_count {
+        let Ok(seg_len) = u32_le(payload, pay_off).map(|n| n as usize) else {
+            break;
+        };
+        pay_off += 4;
+        let Some(seg_end) = pay_off.checked_add(seg_len) else {
+            break;
+        };
+        let Ok(seg) = slice_checked(payload, pay_off, seg_end, "scan seg") else {
+            break;
+        };
+        pay_off = seg_end;
+        if seg.len() < 8 || seg.get(4).copied() != Some(0) {
+            continue;
+        }
+        let Ok(used_bytes) = u32_le(seg, 0).map(|n| n as usize) else {
+            continue;
+        };
+        if used_bytes < 8 || used_bytes > seg.len() {
+            continue;
+        }
+        if let Ok(block) = slice_checked(seg, 8, used_bytes, "scan block") {
+            collect_block_render_pipeline_refs(block, &mut refs);
+        }
+    }
+    refs
+}
+
+fn collect_block_render_pipeline_refs(block: &[u8], refs: &mut Vec<u32>) {
+    let mut off = 0usize;
+    while let Ok(Some((cmd_id, pay))) = next_command(block, &mut off, "scan") {
+        if cmd_id == 116
+            && pay.len() >= 4
+            && let Ok(pipe_ref) = u32_le(pay, 0)
+            && !refs.contains(&pipe_ref)
+        {
+            refs.push(pipe_ref);
+        }
+    }
 }
 
 /// Unpack and record `segment_count` serialized segments into `cb`.
@@ -89,7 +289,7 @@ pub(crate) fn execute_segments(
 
 fn close_active_encoder(active: &mut Option<ActiveEncoder>) {
     match active.take() {
-        Some(ActiveEncoder::Render(enc)) => enc.end_encoding(),
+        Some(ActiveEncoder::Render(state)) => state.enc.end_encoding(),
         Some(ActiveEncoder::Compute(state)) => state.enc.end_encoding(),
         Some(ActiveEncoder::Blit(enc)) => enc.end_encoding(),
         None => {}
@@ -206,11 +406,17 @@ pub(crate) fn lookup_buffer<'a>(
     proc: &'a ProcessState,
     buf_ref: u32,
     field: &str,
+    touched_buffers: &mut Vec<u32>,
 ) -> Result<&'a metal2vulkan_runtime::Buffer, String> {
-    proc.buffers
+    let buffer = proc
+        .buffers
         .get(&buf_ref)
         .map(|h| &h.buffer)
-        .ok_or_else(|| format!("{field}: unknown buffer ref {buf_ref}"))
+        .ok_or_else(|| format!("{field}: unknown buffer ref {buf_ref}"))?;
+    if buf_ref != 0 {
+        touched_buffers.push(buf_ref);
+    }
+    Ok(buffer)
 }
 
 pub(crate) fn lookup_texture<'a>(
@@ -228,11 +434,12 @@ pub(crate) fn opt_buffer<'a>(
     proc: &'a ProcessState,
     buf_ref: u32,
     field: &str,
+    touched_buffers: &mut Vec<u32>,
 ) -> Result<Option<&'a metal2vulkan_runtime::Buffer>, String> {
     if buf_ref == 0 {
         Ok(None)
     } else {
-        Ok(Some(lookup_buffer(proc, buf_ref, field)?))
+        Ok(Some(lookup_buffer(proc, buf_ref, field, touched_buffers)?))
     }
 }
 
