@@ -125,7 +125,7 @@ sha256 = "7678d2239d4bbeefcaa8b531b814c26824078760bd84dc6a4a3b1ab96a7488fa"
 [[files]]
 path = "display/metal_sim_server.c"
 group = "display"
-sha256 = "1162be8758fcfea5f01b4274e5ad12c3e23fb2cfaa420ea0d23feed28d39a987"
+sha256 = "8e9d5da6d7356bece76b5beeeb7c09cf8e9cbeb24296e7e43e070f66230854f0"
 
 [[files]]
 path = "display/metal_vulkan_ipc.h"

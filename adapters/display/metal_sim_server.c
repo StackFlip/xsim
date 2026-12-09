@@ -813,26 +813,50 @@ static void inspect_request_fields(uint64_t seq, uint64_t msg_type,
     });
 }
 
+typedef uint64_t xsim_v2u64 __attribute__((vector_size(16)));
+
 static void hash_buffer_128(const uint8_t *data, size_t len, uint64_t *out_lo, uint64_t *out_hi)
 {
-    uint64_t h1 = 0x9e3779b97f4a7c15ULL ^ (uint64_t)len;
-    uint64_t h2 = 0xbf58476d1ce4e5b9ULL ^ ((uint64_t)len * 0x94d049bb133111ebULL);
-    uint64_t h3 = 0x517cc1b727220a95ULL ^ (uint64_t)len;
-    uint64_t h4 = 0xd6e8feb86659fd93ULL ^ ((uint64_t)len * 0x9e3779b97f4a7c15ULL);
+    xsim_v2u64 a0 = {
+        0x9e3779b97f4a7c15ULL ^ (uint64_t)len,
+        0xbf58476d1ce4e5b9ULL ^ ((uint64_t)len * 0x94d049bb133111ebULL),
+    };
+    xsim_v2u64 a1 = {
+        0x517cc1b727220a95ULL ^ (uint64_t)len,
+        0xd6e8feb86659fd93ULL ^ ((uint64_t)len * 0x9e3779b97f4a7c15ULL),
+    };
+    xsim_v2u64 a2 = { 0x94d049bb133111ebULL ^ (uint64_t)len, 0x9e3779b97f4a7c15ULL };
+    xsim_v2u64 a3 = { 0xbf58476d1ce4e5b9ULL, 0x517cc1b727220a95ULL ^ (uint64_t)len };
     if (data && len) {
         size_t i = 0;
-        while (i + 32u <= len) {
-            uint64_t v0 = 0, v1 = 0, v2 = 0, v3 = 0;
-            memcpy(&v0, data + i + 0u, 8u);
-            memcpy(&v1, data + i + 8u, 8u);
-            memcpy(&v2, data + i + 16u, 8u);
-            memcpy(&v3, data + i + 24u, 8u);
-            h1 = (h1 ^ v0) * 0xbf58476d1ce4e5b9ULL;
-            h2 = (h2 ^ v1) * 0x94d049bb133111ebULL;
-            h3 = (h3 ^ v2) * 0xd6e8feb86659fd93ULL;
-            h4 = (h4 ^ v3) * 0x517cc1b727220a95ULL;
-            i += 32u;
+        while (i + 64u <= len) {
+            xsim_v2u64 v0, v1, v2, v3;
+            memcpy(&v0, data + i + 0u, 16u);
+            memcpy(&v1, data + i + 16u, 16u);
+            memcpy(&v2, data + i + 32u, 16u);
+            memcpy(&v3, data + i + 48u, 16u);
+            a0 ^= v0;
+            a0 += (a0 << 13) ^ (a0 >> 7);
+            a1 ^= v1;
+            a1 += (a1 << 17) ^ (a1 >> 11);
+            a2 ^= v2;
+            a2 += (a2 << 23) ^ (a2 >> 13);
+            a3 ^= v3;
+            a3 += (a3 << 29) ^ (a3 >> 19);
+            i += 64u;
         }
+        while (i + 16u <= len) {
+            xsim_v2u64 v;
+            memcpy(&v, data + i, 16u);
+            a0 ^= v;
+            a0 += (a0 << 13) ^ (a0 >> 7);
+            i += 16u;
+        }
+        a0 ^= a2;
+        a1 ^= a3;
+        a0 += (a1 << 7) ^ (a1 >> 9);
+        uint64_t h1 = a0[0] ^ a1[0];
+        uint64_t h2 = a0[1] ^ a1[1];
         while (i + 8u <= len) {
             uint64_t v = 0;
             memcpy(&v, data + i, 8u);
@@ -846,15 +870,20 @@ static void hash_buffer_128(const uint8_t *data, size_t len, uint64_t *out_lo, u
             h1 = (h1 ^ tail) * 0xbf58476d1ce4e5b9ULL;
             h2 += tail ^ (h1 >> 17);
         }
-        h1 ^= h3 ^ (h3 >> 31);
-        h2 ^= h4 ^ (h4 >> 29);
         h1 *= 0xbf58476d1ce4e5b9ULL;
         h2 *= 0x94d049bb133111ebULL;
         h1 ^= h1 >> 31;
         h2 ^= h2 >> 29;
+        h1 *= 0x94d049bb133111ebULL;
+        h2 *= 0xbf58476d1ce4e5b9ULL;
+        h1 ^= h1 >> 31;
+        h2 ^= h2 >> 29;
+        *out_lo = h1;
+        *out_hi = h2;
+        return;
     }
-    *out_lo = h1;
-    *out_hi = h2;
+    *out_lo = a0[0];
+    *out_hi = a0[1];
 }
 
 static struct TrackedBuffer *find_tracked_buffer_locked(uint64_t process_ref, uint32_t buffer_ref)

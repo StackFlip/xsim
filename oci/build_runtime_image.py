@@ -200,8 +200,22 @@ cmake --build /work/build-apfs --target apfs-fuse -j "${{JOBS}}"
 install -m 0755 /work/build-apfs/apfs-fuse /out/apfs-fuse
 
 echo "[2/3] Building Darling core + cli;gui + darlingserver + mldr..."
+cat <<'EOF' > /work/build-darling/xsim-opt-o2.cmake
+add_compile_options($<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-O2>)
+EOF
 env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
     cmake -G "Unix Makefiles" -S /src/darling -B /work/build-darling \
+    -DCMAKE_BUILD_TYPE= \
+    -DCMAKE_PROJECT_darlingserver_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
+    -DCMAKE_PROJECT_darlingserver-duct-tape_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
+    -DCMAKE_PROJECT_libsimple_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
+    -DCMAKE_PROJECT_dyld-bin_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
+    -DCMAKE_PROJECT_mldr_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
+    -DCMAKE_PROJECT_darling-libsystem_kernel_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
+    -DCMAKE_PROJECT_emulation_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
+    -DCMAKE_PROJECT_libc-pthreads_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
+    -DCMAKE_PROJECT_libplatform_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
+    -DCMAKE_PROJECT_kqueue_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DDEBIAN_PACKAGING=ON \
@@ -209,6 +223,19 @@ env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
     "-DCOMPONENTS=cli;gui" \
     -DTARGET_i386=OFF \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+for fm in \
+    /work/build-darling/src/external/darlingserver/duct-tape/CMakeFiles/darlingserver_duct_tape.dir/flags.make \
+    /work/build-darling/src/libsimple-linux/CMakeFiles/libsimple_darlingserver.dir/flags.make \
+    /work/build-darling/src/startup/mldr/CMakeFiles/mldr.dir/flags.make \
+    /work/build-darling/src/external/xnu/darling/src/libsystem_kernel/emulation/CMakeFiles/emulation.dir/flags.make \
+    /work/build-darling/src/external/libkqueue/CMakeFiles/kqueue.dir/flags.make; do
+    grep -q -- '-O2' "${{fm}}" || {{ echo "Missing -O2 in ${{fm}}" >&2; exit 1; }}
+done
+if grep -q -- '-O2' /work/build-darling/src/external/libunwind/CMakeFiles/unwind_static.dir/flags.make; then
+    echo "Unexpected -O2 in unwind_static flags.make" >&2
+    exit 1
+fi
 
 cmake --build /work/build-darling -j "${{JOBS}}"
 

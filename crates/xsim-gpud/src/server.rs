@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{
     PreparedComputePipeline, PreparedGetBytes, PreparedRenderPipeline, PreparedReplaceRegion,
-    VulkanHost, decode_texture_view_ex_req,
+    PresentedSurfaceRegistry, VulkanHost, decode_texture_view_ex_req,
 };
 use crate::config::DaemonArgs;
 use crate::display::DisplayPresenter;
@@ -174,6 +174,7 @@ fn ok_or_err(req: &MvhReq, res: Result<(MvhResp, Vec<u8>), String>) -> (MvhResp,
 fn dispatch_request(
     host: &Arc<Mutex<VulkanHost>>,
     display: &Arc<Mutex<DisplayPresenter>>,
+    surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     req: &MvhReq,
     fd: Option<OwnedFd>,
     payload: &[u8],
@@ -184,8 +185,10 @@ fn dispatch_request(
         OP_GET_PRESENTED_DMABUF => dispatch_get_presented_dmabuf(display, req, &mut out_fd),
         OP_PRESENT_IOSURFACE => ok_or_err(
             req,
-            dispatch_present_iosurface(host, display, req, payload, t_req),
+            dispatch_present_iosurface(surfaces, display, req, payload, t_req),
         ),
+        OP_DELETE_OBJECT => ok_or_err(req, dispatch_delete_object(host, req)),
+        OP_RELEASE_PROCESS => dispatch_release_process(host, req),
         OP_NEW_FUNCTION | OP_NEW_RENDER_PIPELINE | OP_NEW_COMPUTE_PIPELINE => {
             ok_or_err(req, dispatch_pipeline_op(host, req, payload, t_req))
         }
@@ -195,6 +198,46 @@ fn dispatch_request(
         _ => dispatch_locked_request(host, req, fd, payload, t_req),
     };
     (resp, resp_payload, out_fd)
+}
+
+fn dispatch_release_process(host: &Arc<Mutex<VulkanHost>>, req: &MvhReq) -> (MvhResp, Vec<u8>) {
+    let detached = {
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.detach_process(req.process_ref)
+    };
+    let ok = if let Some(proc_state) = detached {
+        let (tex_indices, sampler_indices) = VulkanHost::drain_and_drop_process(proc_state);
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.finish_release_process(tex_indices, sampler_indices);
+        true
+    } else {
+        false
+    };
+    log_op(&format!(
+        "xsim-gpud release_process process_ref={} ok={ok}",
+        req.process_ref
+    ));
+    if ok {
+        (MvhResp::ok(1, 0), Vec::new())
+    } else {
+        MvhResp::err(1, &format!("unknown process_ref {}", req.process_ref))
+    }
+}
+
+fn dispatch_delete_object(
+    host: &Arc<Mutex<VulkanHost>>,
+    req: &MvhReq,
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let cbs = {
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.take_process_in_flight(req.process_ref)?
+    };
+    VulkanHost::drain_cbs(&cbs)?;
+    let removed = {
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.delete_object_drained(req.process_ref, req.arg0, req.arg1)?
+    };
+    Ok((MvhResp::ok(u64::from(removed), 0), Vec::new()))
 }
 
 fn dispatch_locked_request(
@@ -219,18 +262,6 @@ fn dispatch_locked_request(
             ));
             (MvhResp::ok(pref, reg_id), Vec::new())
         }
-        OP_RELEASE_PROCESS => {
-            let ok = guard.release_process(req.process_ref);
-            log_op(&format!(
-                "xsim-gpud release_process process_ref={} ok={ok}",
-                req.process_ref
-            ));
-            if ok {
-                (MvhResp::ok(1, 0), Vec::new())
-            } else {
-                MvhResp::err(1, &format!("unknown process_ref {}", req.process_ref))
-            }
-        }
         OP_COMPUTE_INFO => {
             let info = guard.compute_info();
             ok_or_err(
@@ -239,8 +270,8 @@ fn dispatch_locked_request(
                     .map(|len| (MvhResp::ok_payload(0, 0, len), info.to_vec())),
             )
         }
-        OP_NEW_BUFFER | OP_NEW_COMMAND_QUEUE | OP_DELETE_OBJECT | OP_NEW_TEXTURE
-        | OP_NEW_SAMPLER | OP_NEW_DEPTH_STENCIL | OP_NEW_FENCE => {
+        OP_NEW_BUFFER | OP_NEW_COMMAND_QUEUE | OP_NEW_TEXTURE | OP_NEW_SAMPLER
+        | OP_NEW_DEPTH_STENCIL | OP_NEW_FENCE => {
             ok_or_err(req, dispatch_resource_op(&mut guard, req, fd, payload))
         }
         OP_NEW_TEXTURE_VIEW | OP_NEW_TEXTURE_VIEW_EX | OP_TEXTURE_ALIGNMENT => {
@@ -284,10 +315,6 @@ fn dispatch_resource_op(
         OP_NEW_COMMAND_QUEUE => {
             let ref_id = guard.new_command_queue(req.process_ref, req.arg0)?;
             Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()))
-        }
-        OP_DELETE_OBJECT => {
-            let removed = guard.delete_object(req.process_ref, req.arg0, req.arg1)?;
-            Ok((MvhResp::ok(u64::from(removed), 0), Vec::new()))
         }
         OP_NEW_TEXTURE => {
             let iosurface_id = u32::try_from(req.arg2).unwrap_or(0);
@@ -681,7 +708,7 @@ fn dispatch_get_presented_dmabuf(
 }
 
 fn dispatch_present_iosurface(
-    host: &Arc<Mutex<VulkanHost>>,
+    surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     display: &Arc<Mutex<DisplayPresenter>>,
     req: &MvhReq,
     payload: &[u8],
@@ -690,7 +717,7 @@ fn dispatch_present_iosurface(
     let iosurface_id = u64_to_u32(req.arg0, "iosurface_id")?;
     let present_req = DisplayPresenter::decode_present_req(req.arg1, req.arg2, payload)?;
     let src_tex = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = surfaces.lock().unwrap_or_else(PoisonError::into_inner);
         guard.resolve_present_source(iosurface_id)
     };
     let lock_wait_us = t_req.map_or(0, elapsed_us);
@@ -724,6 +751,7 @@ fn handle_client(
     mut stream: UnixStream,
     host: &Arc<Mutex<VulkanHost>>,
     display: &Arc<Mutex<DisplayPresenter>>,
+    surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     shutdown: &AtomicBool,
 ) {
     if let Err(e) = stream.set_read_timeout(Some(Duration::from_millis(200))) {
@@ -734,7 +762,7 @@ fn handle_client(
         match recv_req(&mut stream) {
             Ok(Some((req, fd, payload))) => {
                 let (resp, resp_payload, resp_fd) =
-                    dispatch_request(host, display, &req, fd, &payload);
+                    dispatch_request(host, display, surfaces, &req, fd, &payload);
                 if let Err(e) = send_resp_with_fd(
                     &mut stream,
                     &resp,
@@ -781,6 +809,7 @@ fn accept_client_loop(
     listener: &UnixListener,
     host: &Arc<Mutex<VulkanHost>>,
     display: &Arc<Mutex<DisplayPresenter>>,
+    surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
 ) -> Result<Vec<JoinHandle<()>>, String> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     while !SHUTDOWN.load(Ordering::Acquire) {
@@ -789,9 +818,18 @@ fn accept_client_loop(
                 reap_finished(&mut workers);
                 let host_clone = Arc::clone(host);
                 let display_clone = Arc::clone(display);
+                let surfaces_clone = Arc::clone(surfaces);
                 let handle = thread::Builder::new()
                     .name("xsim-gpud-client".to_owned())
-                    .spawn(move || handle_client(stream, &host_clone, &display_clone, &SHUTDOWN))
+                    .spawn(move || {
+                        handle_client(
+                            stream,
+                            &host_clone,
+                            &display_clone,
+                            &surfaces_clone,
+                            &SHUTDOWN,
+                        );
+                    })
                     .map_err(|e| format!("failed to spawn client thread: {e}"))?;
                 workers.push(handle);
             }
@@ -836,10 +874,10 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
     let wg = host.max_compute_workgroup_size();
     let listener = bind_socket(&args.socket_path)?;
     let host = Arc::new(Mutex::new(host));
-    let display = host
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .display_handle();
+    let (display, surfaces) = {
+        let guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        (guard.display_handle(), guard.surfaces_handle())
+    };
 
     log_line(&format!(
         "xsim-gpud ready socket={} device=\"{}\" type={} backend={} registry_id=0x{:x} max_in_flight={} max_tg_mem={max_tg_mem} workgroup=[{},{},{}]",
@@ -854,9 +892,10 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
         wg[2],
     ));
 
-    let workers = accept_client_loop(&listener, &host, &display)?;
+    let workers = accept_client_loop(&listener, &host, &display, &surfaces)?;
     drop(listener);
     drop(display);
+    drop(surfaces);
     for handle in workers {
         join_worker(handle);
     }
@@ -906,15 +945,15 @@ mod tests {
             VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None)
                 .expect("VulkanHost::open"),
         ));
-        let display = host
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .display_handle();
+        let (display, surfaces) = {
+            let guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+            (guard.display_handle(), guard.surfaces_handle())
+        };
         let shutdown = Arc::new(AtomicBool::new(false));
         let (server_stream, client_stream) = UnixStream::pair().expect("pair");
         let host_srv = Arc::clone(&host);
         let worker = thread::spawn(move || {
-            handle_client(server_stream, &host_srv, &display, &shutdown);
+            handle_client(server_stream, &host_srv, &display, &surfaces, &shutdown);
         });
         (host, client_stream, worker)
     }

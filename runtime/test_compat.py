@@ -742,6 +742,11 @@ void* __bsd_syscall_table[600] = {
         line = "42 (Web Content (1)) S 1 42 42 0 -1 4194304 100 0 0 0 15 5 0 0 20 0 1 0 100 0 0"
         parsed = bench_stage_b_fps._parse_proc_stat_line(line, "")
         self.assertEqual(parsed, (42, "Web Content (1)", 15, 5))
+        pref_line = "55 (Preferences) S 1 55 55 0 -1 4194304 100 0 0 0 10 2 0 0 20 0 1 0 100 0 0"
+        self.assertEqual(
+            bench_stage_b_fps._parse_proc_stat_line(pref_line, "mldr"),
+            (55, "Preferences [mldr]", 10, 2),
+        )
         before = {("container", 42): ("Web Content (1)", 20)}
         after = {("container", 42): ("Web Content (1)", 70), ("host", 99): ("xsim-gpud", 30)}
         diff = bench_stage_b_fps._diff_proc_snapshots(before, after, wall_s=1.0)

@@ -5,7 +5,7 @@ mod state;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,7 +24,7 @@ use state::{
     HostedBuffer, HostedComputePipeline, HostedFunction, HostedRenderPipeline, HostedSampler,
     HostedTexture, IndexPool, alloc_constexpr_samplers, release_sampler_indices, wait_all_cbs,
 };
-pub(crate) use state::{ProcessState, wait_verify_cb};
+pub(crate) use state::{PresentedSurfaceRegistry, ProcessState, wait_verify_cb};
 
 pub use decode::{
     TextureViewExReq, decode_depth_stencil_descriptor, decode_sampler_descriptor,
@@ -145,8 +145,7 @@ pub(crate) struct PreparedGetBytes {
 /// Host `metal2vulkan-runtime` state backed by Vulkan (`NVIDIA` hardware or Mesa `lavapipe`).
 pub struct VulkanHost {
     processes: BTreeMap<u64, ProcessState>,
-    iosurface_owners: BTreeMap<u32, (u64, u32)>,
-    presented_iosurfaces: BTreeSet<u32>,
+    surfaces: Arc<Mutex<PresentedSurfaceRegistry>>,
     display: Arc<Mutex<DisplayPresenter>>,
     device: Device,
     instance: Instance,
@@ -276,8 +275,7 @@ impl VulkanHost {
 
         Ok(Self {
             processes: BTreeMap::new(),
-            iosurface_owners: BTreeMap::new(),
-            presented_iosurfaces: BTreeSet::new(),
+            surfaces: Arc::new(Mutex::new(PresentedSurfaceRegistry::new())),
             display,
             device,
             instance,
@@ -316,6 +314,10 @@ impl VulkanHost {
         Arc::clone(&self.display)
     }
 
+    pub(crate) fn surfaces_handle(&self) -> Arc<Mutex<PresentedSurfaceRegistry>> {
+        Arc::clone(&self.surfaces)
+    }
+
     pub fn new_process(&mut self) -> u64 {
         loop {
             let pref = self.next_process_ref;
@@ -330,10 +332,18 @@ impl VulkanHost {
         }
     }
 
-    pub fn release_process(&mut self, pref: u64) -> bool {
-        let Some(mut proc) = self.processes.remove(&pref) else {
-            return false;
-        };
+    /// Detach `pref` and prune its `IOSurface` registrations under short lock so draining can run lock-free.
+    pub(crate) fn detach_process(&mut self, pref: u64) -> Option<ProcessState> {
+        let proc = self.processes.remove(&pref)?;
+        self.surfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_process(pref);
+        Some(proc)
+    }
+
+    /// Drain in-flight GPU work and collect released texture/sampler heap indices (no [`VulkanHost`] lock).
+    pub(crate) fn drain_and_drop_process(mut proc: ProcessState) -> (Vec<u32>, Vec<u32>) {
         drain_best_effort(&mut proc);
         let tex_indices: Vec<u32> = proc.textures.values().filter_map(|t| t.index).collect();
         let sampler_indices: Vec<u32> = proc
@@ -352,12 +362,28 @@ impl VulkanHost {
             )
             .collect();
         drop(proc);
-        self.iosurface_owners
-            .retain(|_, &mut (owner_proc, _)| owner_proc != pref);
+        (tex_indices, sampler_indices)
+    }
+
+    /// Return collected texture and sampler indices to host pools after lock-free process teardown.
+    pub(crate) fn finish_release_process(
+        &mut self,
+        tex_indices: Vec<u32>,
+        sampler_indices: Vec<u32>,
+    ) {
         for idx in tex_indices {
             self.texture_indices.release(idx);
         }
         release_sampler_indices(&self.sampler_indices, sampler_indices);
+    }
+
+    #[cfg(test)]
+    pub fn release_process(&mut self, pref: u64) -> bool {
+        let Some(proc) = self.detach_process(pref) else {
+            return false;
+        };
+        let (tex_indices, sampler_indices) = Self::drain_and_drop_process(proc);
+        self.finish_release_process(tex_indices, sampler_indices);
         true
     }
 
@@ -577,6 +603,11 @@ impl VulkanHost {
                 return Err(e);
             }
         };
+        let reg_tex = if is_iosurface && iosurface_id != 0 {
+            Some(texture.clone())
+        } else {
+            None
+        };
         proc.textures.insert(
             ref_id,
             HostedTexture {
@@ -587,9 +618,11 @@ impl VulkanHost {
                 iosurface_id: if is_iosurface { iosurface_id } else { 0 },
             },
         );
-        if is_iosurface && iosurface_id != 0 {
-            self.iosurface_owners
-                .insert(iosurface_id, (process_ref, ref_id));
+        if let Some(tex) = reg_tex {
+            self.surfaces
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .register_owner(iosurface_id, process_ref, ref_id, tex);
         }
         Ok((ref_id, desc, assigned_idx))
     }
@@ -846,11 +879,14 @@ impl VulkanHost {
         let encode_us = u64::try_from(t_encode.elapsed().as_micros()).unwrap_or(u64::MAX);
 
         let dedup_bufs = dedup_refs(report.gpu_written_buffers);
-        let dedup_tex = filter_presented_textures(
-            proc,
-            &self.presented_iosurfaces,
-            dedup_textures_with_parents(proc, &report.gpu_written_textures),
-        );
+        let dedup_tex = {
+            let surfaces = self.surfaces.lock().unwrap_or_else(PoisonError::into_inner);
+            filter_presented_textures(
+                proc,
+                &surfaces,
+                dedup_textures_with_parents(proc, &report.gpu_written_textures),
+            )
+        };
         let counts = [report.passes, report.draws, report.blits, report.dispatches];
         let needs_immediate_writeback = dedup_bufs.iter().any(|r| {
             proc.buffers
@@ -1366,11 +1402,34 @@ impl VulkanHost {
         Self::finish_get_bytes(&prep)
     }
 
-    /// Destroy one Metal resource object (drains in-flight GPU work first).
+    /// Drain queued command buffer handles for `process_ref` so waiting runs outside [`VulkanHost`].
+    ///
+    /// # Errors
+    /// Returns an error if `process_ref` is unknown.
+    pub(crate) fn take_process_in_flight(
+        &mut self,
+        process_ref: u64,
+    ) -> Result<Vec<CommandBuffer>, String> {
+        let proc = self
+            .processes
+            .get_mut(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        Ok(proc.take_in_flight())
+    }
+
+    /// Wait for previously detached GPU command buffers outside [`VulkanHost`].
+    ///
+    /// # Errors
+    /// Returns an error if any command buffer fails.
+    pub(crate) fn drain_cbs(cbs: &[CommandBuffer]) -> Result<(), String> {
+        wait_all_cbs(cbs)
+    }
+
+    /// Destroy one Metal resource object after in-flight GPU work has already been drained.
     ///
     /// # Errors
     /// Returns an error if `process_ref` is unknown or `delete_op` is invalid.
-    pub fn delete_object(
+    pub(crate) fn delete_object_drained(
         &mut self,
         process_ref: u64,
         delete_op: u64,
@@ -1380,28 +1439,25 @@ impl VulkanHost {
             .processes
             .get_mut(&process_ref)
             .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        proc.drain_in_flight()?;
         let obj_id = u32::try_from(object_ref).ok();
         match delete_op {
             1000 => Ok(obj_id.is_some_and(|id| proc.buffers.remove(&id).is_some())),
             1001 => {
-                if let Some(hosted) = obj_id.and_then(|id| proc.textures.remove(&id)) {
-                    let idx = hosted.index;
-                    let surface_id = hosted.iosurface_id;
-                    let target = obj_id.unwrap_or(0);
-                    drop(hosted);
-                    if let Some(i) = idx {
-                        self.texture_indices.release(i);
-                    }
-                    if surface_id != 0
-                        && self.iosurface_owners.get(&surface_id) == Some(&(process_ref, target))
-                    {
-                        self.iosurface_owners.remove(&surface_id);
-                    }
-                    Ok(true)
-                } else {
-                    Ok(false)
+                let Some(hosted) = obj_id.and_then(|id| proc.textures.remove(&id)) else {
+                    return Ok(false);
+                };
+                let (idx, surface_id) = (hosted.index, hosted.iosurface_id);
+                drop(hosted);
+                if let Some(i) = idx {
+                    self.texture_indices.release(i);
                 }
+                if surface_id != 0 {
+                    self.surfaces
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove_owner_if_match(surface_id, process_ref, obj_id.unwrap_or(0));
+                }
+                Ok(true)
             }
             1002 => Ok(obj_id.is_some_and(|id| proc.depth_stencils.remove(&id).is_some())),
             1003 => {
@@ -1440,6 +1496,22 @@ impl VulkanHost {
             1010..=1013 => Ok(false),
             _ => Err(format!("invalid delete_op {delete_op}")),
         }
+    }
+
+    /// Destroy one Metal resource object (drains in-flight GPU work first).
+    ///
+    /// # Errors
+    /// Returns an error if `process_ref` is unknown or `delete_op` is invalid.
+    #[cfg(test)]
+    pub fn delete_object(
+        &mut self,
+        process_ref: u64,
+        delete_op: u64,
+        object_ref: u64,
+    ) -> Result<bool, String> {
+        let cbs = self.take_process_in_flight(process_ref)?;
+        Self::drain_cbs(&cbs)?;
+        self.delete_object_drained(process_ref, delete_op, object_ref)
     }
 
     #[must_use]
@@ -1485,24 +1557,6 @@ impl VulkanHost {
         }
     }
 
-    /// Record `iosurface_id` as presented by `SFB` and clone its source GPU `Texture` under short lock.
-    pub(crate) fn resolve_present_source(&mut self, iosurface_id: u32) -> Option<Texture> {
-        if iosurface_id == 0 {
-            return None;
-        }
-        self.presented_iosurfaces.insert(iosurface_id);
-        let &(owner_proc, owner_tex) = self.iosurface_owners.get(&iosurface_id)?;
-        let src_tex = self
-            .processes
-            .get(&owner_proc)
-            .and_then(|p| p.textures.get(&owner_tex))
-            .map(|h| h.texture.clone());
-        if src_tex.is_none() {
-            self.iosurface_owners.remove(&iosurface_id);
-        }
-        src_tex
-    }
-
     /// Present one `IOSurface` directly from its owning GPU texture to `GpuCanvas` + async `frames.shm`.
     ///
     /// # Errors
@@ -1516,7 +1570,12 @@ impl VulkanHost {
         payload: &[u8],
     ) -> Result<(u64, u32, Option<PresentStats>), String> {
         let req = DisplayPresenter::decode_present_req(seq, arg2, payload)?;
-        let Some(src_tex) = self.resolve_present_source(iosurface_id) else {
+        let Some(src_tex) = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resolve_present_source(iosurface_id)
+        else {
             return Ok((seq, 0, None));
         };
         let stats = self
@@ -1547,7 +1606,10 @@ impl VulkanHost {
             drain_best_effort(proc);
         }
         self.processes.clear();
-        self.iosurface_owners.clear();
+        self.surfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.display
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1563,12 +1625,14 @@ impl VulkanHost {
         }
         let Self {
             processes,
+            surfaces,
             display,
             device,
             instance,
             ..
         } = self;
         drop(processes);
+        drop(surfaces);
         drop(display);
         drop(device);
         let _ = instance.wait_until_devices_torn_down(Duration::from_secs(5));
@@ -1814,15 +1878,16 @@ fn dedup_refs(refs: Vec<u32>) -> Vec<u32> {
 
 fn filter_presented_textures(
     proc: &ProcessState,
-    presented_iosurfaces: &BTreeSet<u32>,
+    surfaces: &PresentedSurfaceRegistry,
     tex_refs: Vec<u32>,
 ) -> Vec<u32> {
     tex_refs
         .into_iter()
         .filter(|tex_ref| {
-            !proc.textures.get(tex_ref).is_some_and(|t| {
-                t.iosurface_id != 0 && presented_iosurfaces.contains(&t.iosurface_id)
-            })
+            !proc
+                .textures
+                .get(tex_ref)
+                .is_some_and(|t| surfaces.is_presented(t.iosurface_id))
         })
         .collect()
 }

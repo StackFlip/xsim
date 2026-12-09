@@ -1,6 +1,6 @@
 //! Per-process Vulkan/Metal resource ownership and async in-flight queue tracking.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Mutex, PoisonError};
 
 use metal2vulkan::library::{Function, FunctionStage};
@@ -244,6 +244,74 @@ impl ProcessState {
     pub(crate) fn drain_in_flight(&mut self) -> Result<(), String> {
         let pending = self.take_in_flight();
         wait_all_cbs(&pending)
+    }
+}
+
+/// Thread-safe registry mapping `IOSurfaceID` to owning GPU texture and presented-state set.
+pub(crate) struct PresentedSurfaceRegistry {
+    owners: BTreeMap<u32, (u64, u32, Texture)>,
+    presented_ids: BTreeSet<u32>,
+}
+
+impl PresentedSurfaceRegistry {
+    pub(crate) const fn new() -> Self {
+        Self {
+            owners: BTreeMap::new(),
+            presented_ids: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn register_owner(
+        &mut self,
+        iosurface_id: u32,
+        process_ref: u64,
+        tex_ref: u32,
+        texture: Texture,
+    ) {
+        if iosurface_id != 0 {
+            self.owners
+                .insert(iosurface_id, (process_ref, tex_ref, texture));
+        }
+    }
+
+    pub(crate) fn remove_owner_if_match(
+        &mut self,
+        iosurface_id: u32,
+        process_ref: u64,
+        tex_ref: u32,
+    ) {
+        if iosurface_id != 0
+            && self
+                .owners
+                .get(&iosurface_id)
+                .is_some_and(|&(p, t, _)| p == process_ref && t == tex_ref)
+        {
+            self.owners.remove(&iosurface_id);
+        }
+    }
+
+    pub(crate) fn remove_process(&mut self, process_ref: u64) {
+        self.owners
+            .retain(|_, &mut (owner_proc, _, _)| owner_proc != process_ref);
+    }
+
+    pub(crate) fn resolve_present_source(&mut self, iosurface_id: u32) -> Option<Texture> {
+        if iosurface_id == 0 {
+            return None;
+        }
+        self.presented_ids.insert(iosurface_id);
+        self.owners
+            .get(&iosurface_id)
+            .map(|(_, _, tex)| tex.clone())
+    }
+
+    pub(crate) fn is_presented(&self, iosurface_id: u32) -> bool {
+        iosurface_id != 0 && self.presented_ids.contains(&iosurface_id)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.owners.clear();
+        self.presented_ids.clear();
     }
 }
 

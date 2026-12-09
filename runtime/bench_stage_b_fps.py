@@ -288,8 +288,17 @@ def _parse_proc_stat_line(stat_line: str, cmdline: str = "") -> tuple[int, str, 
     except ValueError:
         return None
     comm = stat_line[lparen + 1 : rparen]
-    label = cmdline.strip() or comm
+    cmd = cmdline.strip()
+    label = f"{comm} [{cmd}]" if cmd and comm not in cmd else cmd or comm
     return (pid, label, utime, stime)
+
+
+def _extract_proc_comm(stat_line: str) -> str:
+    lparen = stat_line.find("(")
+    rparen = stat_line.rfind(")")
+    if lparen < 0 or rparen <= lparen:
+        return ""
+    return stat_line[lparen + 1 : rparen]
 
 
 def _snapshot_container_proc(engine: str, container_name: str) -> dict[tuple[str, int], tuple[str, int]]:
@@ -334,6 +343,15 @@ def _snapshot_host_proc() -> dict[tuple[str, int], tuple[str, int]]:
         except OSError:
             continue
         cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace")[:80]
+        comm = _extract_proc_comm(stat_line)
+        first_tok = cmdline.strip().split(" ", 1)[0]
+        tok_name = first_tok.rsplit("/", 1)[-1]
+        if not (
+            comm.startswith("xsim")
+            or tok_name.startswith("xsim")
+            or tok_name in ("conmon", "apfs-fuse", "podman")
+        ):
+            continue
         parsed = _parse_proc_stat_line(stat_line, cmdline)
         if parsed is not None:
             pid, label, utime, stime = parsed

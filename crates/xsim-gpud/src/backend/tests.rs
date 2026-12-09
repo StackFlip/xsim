@@ -963,6 +963,7 @@ fn live_lavapipe_lock_split_pipeline_and_present() {
     let mut host =
         VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let display = host.display_handle();
+    let surfaces = host.surfaces_handle();
     let pref = host.new_process();
 
     let parsed = VulkanHost::parse_function_ir(TEST_COMPUTE_WRITE_TAG_AIR).expect("parse IR");
@@ -990,8 +991,17 @@ fn live_lavapipe_lock_split_pipeline_and_present() {
     host.submit_command_buffer(pref, queue_ref, 1, 1, &pack_test_segments(&[clear]))
         .expect("submit");
 
-    assert!(host.resolve_present_source(0).is_none());
-    let src_tex = host.resolve_present_source(999).expect("resolve surface");
+    let src_tex = surfaces
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .resolve_present_source(999)
+        .expect("resolve surface");
+    assert!(
+        surfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_presented(999)
+    );
     let arg2 = (u64::from(crate::display::XSIM_FRAME_BGRA) << 32) | 1;
     let present_req = DisplayPresenter::decode_present_req(
         1,
@@ -1005,8 +1015,62 @@ fn live_lavapipe_lock_split_pipeline_and_present() {
         .present_iosurface(&src_tex, &present_req)
         .expect("display present");
     assert!(stats.is_full);
-    drop(display);
+    drop((display, surfaces));
     assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}
+
+#[test]
+fn live_lavapipe_lock_free_surface_delete_and_detach() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let surfaces = host.surfaces_handle();
+    let pref = host.new_process();
+    let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
+    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, true, 999).expect("tex");
+    let queue_ref = host.new_command_queue(pref, 64).expect("queue");
+    let clear = build_test_segment_block(
+        0,
+        0,
+        0,
+        &build_test_render_pass_clear_cmd(tex_ref, 4, 4, [0.0, 0.5, 1.0, 1.0]),
+    );
+    host.submit_command_buffer(pref, queue_ref, 1, 1, &pack_test_segments(&[clear]))
+        .expect("submit");
+    assert!(
+        surfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resolve_present_source(0)
+            .is_none()
+    );
+    assert!(
+        surfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resolve_present_source(999)
+            .is_some()
+    );
+    let cbs = host.take_process_in_flight(pref).expect("take in flight");
+    VulkanHost::drain_cbs(&cbs).expect("drain cbs");
+    assert!(
+        host.delete_object_drained(pref, 1001, u64::from(tex_ref))
+            .expect("delete tex drained")
+    );
+    assert!(
+        surfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resolve_present_source(999)
+            .is_none()
+    );
+    drop(surfaces);
+    let detached = host.detach_process(pref).expect("detach process");
+    let (tex_idx, samp_idx) = VulkanHost::drain_and_drop_process(detached);
+    host.finish_release_process(tex_idx, samp_idx);
     assert!(host.shutdown());
 }
 

@@ -92,6 +92,22 @@ class BuildRuntimeImageTests(unittest.TestCase):
         script = oci_build.render_in_container_build_script(jobs=8)
         self.assertIn("JOBS=8", script)
         self.assertIn("/work/build_adapters.py", script)
+        self.assertIn("xsim-opt-o2.cmake", script)
+        darling_section = script.split("[2/3]")[1]
+        self.assertIn("-DCMAKE_BUILD_TYPE=", darling_section)
+        self.assertNotIn("-DCMAKE_BUILD_TYPE=Release", darling_section)
+        self.assertIn(
+            "-DCMAKE_PROJECT_darlingserver-duct-tape_INCLUDE=/work/build-darling/xsim-opt-o2.cmake",
+            script,
+        )
+        self.assertIn(
+            "-DCMAKE_PROJECT_emulation_INCLUDE=/work/build-darling/xsim-opt-o2.cmake",
+            script,
+        )
+        self.assertIn(
+            "-DCMAKE_PROJECT_kqueue_INCLUDE=/work/build-darling/xsim-opt-o2.cmake",
+            script,
+        )
         self.assertIn("-DCOMPONENTS=cli;gui", script)
         self.assertIn("apfs-fuse", script)
 
