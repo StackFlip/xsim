@@ -1,0 +1,540 @@
+{
+  "schema_version": 1,
+  "runtime_version": "26.5",
+  "apps": [
+    {
+      "slug": "swift-collections",
+      "name": "Collections Explorer",
+      "bundle_id": "dev.stackflip.corpus.swift-collections",
+      "category": "github-oss",
+      "repo": "apple/swift-collections",
+      "url": "https://github.com/apple/swift-collections.git",
+      "commit": "7b847a3b7008b2dc2f47ca3110d8c782fb2e5c7e",
+      "license": "Apache-2.0",
+      "module": "OrderedCollections",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "swift-numerics",
+      "name": "Numerics Lab",
+      "bundle_id": "dev.stackflip.corpus.swift-numerics",
+      "category": "github-oss",
+      "repo": "apple/swift-numerics",
+      "url": "https://github.com/apple/swift-numerics.git",
+      "commit": "eb58826429e1eae3a573a3a7b1a6ee3707b81b5f",
+      "license": "Apache-2.0",
+      "module": "Numerics",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "swift-algorithms",
+      "name": "Algorithms Bench",
+      "bundle_id": "dev.stackflip.corpus.swift-algorithms",
+      "category": "github-oss",
+      "repo": "apple/swift-algorithms",
+      "url": "https://github.com/apple/swift-algorithms.git",
+      "commit": "8fdd7fe21dc07a4538d6b3b7c873f497ab4d60fe",
+      "license": "Apache-2.0",
+      "module": "Algorithms",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "swift-async-algorithms",
+      "name": "Async Streams",
+      "bundle_id": "dev.stackflip.corpus.swift-async-algorithms",
+      "category": "github-oss",
+      "repo": "apple/swift-async-algorithms",
+      "url": "https://github.com/apple/swift-async-algorithms.git",
+      "commit": "963eecf5ee65da8baf9ca30322d0e39f48312f33",
+      "license": "Apache-2.0",
+      "module": "AsyncAlgorithms",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "swift-markdown",
+      "name": "Markdown AST Viewer",
+      "bundle_id": "dev.stackflip.corpus.swift-markdown",
+      "category": "github-oss",
+      "repo": "apple/swift-markdown",
+      "url": "https://github.com/apple/swift-markdown.git",
+      "commit": "ea1d88be47afe8a731b3971d7b3fb7a3a6db1a5a",
+      "license": "Apache-2.0",
+      "module": "Markdown",
+      "dependencies": [
+        {
+          "repo": "swiftlang/swift-cmark",
+          "url": "https://github.com/swiftlang/swift-cmark.git",
+          "branch": "gfm",
+          "commit": "437611671145d47e6d9679761b8a5987766f4ae5"
+        }
+      ],
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "swift-http-types",
+      "name": "HTTP Types Inspector",
+      "bundle_id": "dev.stackflip.corpus.swift-http-types",
+      "category": "github-oss",
+      "repo": "apple/swift-http-types",
+      "url": "https://github.com/apple/swift-http-types.git",
+      "commit": "4b64693c2dc5e66cc8f0b446b81ee7de24479767",
+      "license": "Apache-2.0",
+      "module": "HTTPTypes",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "swift-log",
+      "name": "Structured Logger",
+      "bundle_id": "dev.stackflip.corpus.swift-log",
+      "category": "github-oss",
+      "repo": "apple/swift-log",
+      "url": "https://github.com/apple/swift-log.git",
+      "commit": "486d438867227ad1e41c28aa26bbf3fffa2f3fd4",
+      "license": "Apache-2.0",
+      "module": "Logging",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "swift-atomics",
+      "name": "LockFree Atomics",
+      "bundle_id": "dev.stackflip.corpus.swift-atomics",
+      "category": "github-oss",
+      "repo": "apple/swift-atomics",
+      "url": "https://github.com/apple/swift-atomics.git",
+      "commit": "3414b07b3ad442e6122e3fcaa1bd4ed419c49baf",
+      "license": "Apache-2.0",
+      "module": "Atomics",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "swift-system",
+      "name": "System POSIX Probe",
+      "bundle_id": "dev.stackflip.corpus.swift-system",
+      "category": "github-oss",
+      "repo": "apple/swift-system",
+      "url": "https://github.com/apple/swift-system.git",
+      "commit": "009dd038a6cce73ad5a01e23a56a6a3c60377241",
+      "license": "Apache-2.0",
+      "module": "SystemPackage",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "swift-argument-parser",
+      "name": "CLI Spec Parser",
+      "bundle_id": "dev.stackflip.corpus.swift-argument-parser",
+      "category": "github-oss",
+      "repo": "apple/swift-argument-parser",
+      "url": "https://github.com/apple/swift-argument-parser.git",
+      "commit": "56a2bc5f22e05cce8d3dfddda6112bd7aca01141",
+      "license": "Apache-2.0",
+      "module": "ArgumentParser",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "swift-identified-collections",
+      "name": "Identified Store",
+      "bundle_id": "dev.stackflip.corpus.swift-identified-collections",
+      "category": "github-oss",
+      "repo": "pointfreeco/swift-identified-collections",
+      "url": "https://github.com/pointfreeco/swift-identified-collections.git",
+      "commit": "3abaf5156efa9437192f8608fa94e6e4e7abf36a",
+      "license": "MIT",
+      "module": "IdentifiedCollections",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "yams",
+      "name": "YAML Tree Viewer",
+      "bundle_id": "dev.stackflip.corpus.yams",
+      "category": "github-oss",
+      "repo": "jpsim/Yams",
+      "url": "https://github.com/jpsim/Yams.git",
+      "commit": "a2bfbce1e81b25c497111762e8082d1062c9cee0",
+      "license": "MIT",
+      "module": "Yams",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "zipfoundation",
+      "name": "ZIP Archive Tool",
+      "bundle_id": "dev.stackflip.corpus.zipfoundation",
+      "category": "github-oss",
+      "repo": "weichsel/ZIPFoundation",
+      "url": "https://github.com/weichsel/ZIPFoundation.git",
+      "commit": "e7048f0569f0ba37df26f8357f560b9d25e9a284",
+      "license": "MIT",
+      "module": "ZIPFoundation",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "sqlite-swift",
+      "name": "SQLite Browser",
+      "bundle_id": "dev.stackflip.corpus.sqlite-swift",
+      "category": "github-oss",
+      "repo": "stephencelis/SQLite.swift",
+      "url": "https://github.com/stephencelis/SQLite.swift.git",
+      "commit": "fa0763a8b908dc1017935c2ea6c2b6926ac1e1b4",
+      "license": "MIT",
+      "module": "SQLite",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "lottie-ios",
+      "name": "Lottie Vector Stage",
+      "bundle_id": "dev.stackflip.corpus.lottie-ios",
+      "category": "github-oss",
+      "repo": "airbnb/lottie-ios",
+      "url": "https://github.com/airbnb/lottie-ios.git",
+      "commit": "4944dc7915a92e5ff3c2c8ce9598aec12ba7629b",
+      "license": "Apache-2.0",
+      "module": "Lottie",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "QuartzCore",
+        "CoreGraphics",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "kingfisher",
+      "name": "Kingfisher Cache View",
+      "bundle_id": "dev.stackflip.corpus.kingfisher",
+      "category": "github-oss",
+      "repo": "onevcat/Kingfisher",
+      "url": "https://github.com/onevcat/Kingfisher.git",
+      "commit": "e29847474496bc8f9972ee3d6e611e0cbe95ad06",
+      "license": "MIT",
+      "module": "Kingfisher",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "CoreGraphics",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "nuke",
+      "name": "Nuke Pipeline View",
+      "bundle_id": "dev.stackflip.corpus.nuke",
+      "category": "github-oss",
+      "repo": "kean/Nuke",
+      "url": "https://github.com/kean/Nuke.git",
+      "commit": "c240552c973374c25dc32dd4b8a426754449b5d3",
+      "license": "MIT",
+      "module": "Nuke",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "CoreGraphics",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "swiftui-introspect",
+      "name": "UIKit Introspect",
+      "bundle_id": "dev.stackflip.corpus.swiftui-introspect",
+      "category": "github-oss",
+      "repo": "siteline/swiftui-introspect",
+      "url": "https://github.com/siteline/swiftui-introspect.git",
+      "commit": "ddf684942927ff2768b08b7124ee101311411327",
+      "license": "MIT",
+      "module": "SwiftUIIntrospect",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "popupview",
+      "name": "PopupView Overlay",
+      "bundle_id": "dev.stackflip.corpus.popupview",
+      "category": "github-oss",
+      "repo": "exyte/PopupView",
+      "url": "https://github.com/exyte/PopupView.git",
+      "commit": "6cd75162259fad358d30532fd7a949587a5c8e67",
+      "license": "MIT",
+      "module": "PopupView",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "swift-protobuf",
+      "name": "Protobuf Codec",
+      "bundle_id": "dev.stackflip.corpus.swift-protobuf",
+      "category": "github-oss",
+      "repo": "apple/swift-protobuf",
+      "url": "https://github.com/apple/swift-protobuf.git",
+      "commit": "0c8bd809d31c7322762454fbc2395ce25d1e661f",
+      "license": "Apache-2.0",
+      "module": "SwiftProtobuf",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-coregraphics",
+      "name": "CoreGraphics Canvas",
+      "bundle_id": "dev.stackflip.corpus.fw-coregraphics",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "CoreGraphics",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-coreanimation",
+      "name": "CoreAnimation Stage",
+      "bundle_id": "dev.stackflip.corpus.fw-coreanimation",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "QuartzCore",
+        "CoreGraphics",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-coreimage",
+      "name": "CoreImage Filters",
+      "bundle_id": "dev.stackflip.corpus.fw-coreimage",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "CoreImage",
+        "CoreGraphics",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-coretext",
+      "name": "CoreText Typesetter",
+      "bundle_id": "dev.stackflip.corpus.fw-coretext",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "CoreText",
+        "CoreGraphics",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-metal",
+      "name": "Metal Compute & Shader",
+      "bundle_id": "dev.stackflip.corpus.fw-metal",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Metal",
+        "MetalKit",
+        "QuartzCore",
+        "CoreGraphics",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-webkit",
+      "name": "WebKit Browser Probe",
+      "bundle_id": "dev.stackflip.corpus.fw-webkit",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "WebKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-coredata",
+      "name": "CoreData Store Probe",
+      "bundle_id": "dev.stackflip.corpus.fw-coredata",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "CoreData",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-security",
+      "name": "Security Keychain Probe",
+      "bundle_id": "dev.stackflip.corpus.fw-security",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Security",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-cryptokit",
+      "name": "CryptoKit Digest Probe",
+      "bundle_id": "dev.stackflip.corpus.fw-cryptokit",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "CryptoKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-urlsession",
+      "name": "URLSession Loopback",
+      "bundle_id": "dev.stackflip.corpus.fw-urlsession",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Network",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-combine",
+      "name": "Combine & Async Flow",
+      "bundle_id": "dev.stackflip.corpus.fw-combine",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Combine",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-mapkit",
+      "name": "MapKit Geodesic",
+      "bundle_id": "dev.stackflip.corpus.fw-mapkit",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "MapKit",
+        "CoreLocation",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-swiftui",
+      "name": "SwiftUI Layout & Nav",
+      "bundle_id": "dev.stackflip.corpus.fw-swiftui",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-avfoundation",
+      "name": "AVFoundation Audio",
+      "bundle_id": "dev.stackflip.corpus.fw-avfoundation",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "AVFoundation",
+        "AudioToolbox",
+        "CoreMedia",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-foundation",
+      "name": "Foundation FS & Codable",
+      "bundle_id": "dev.stackflip.corpus.fw-foundation",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "fw-tier2-degradation",
+      "name": "Tier2 Service Checks",
+      "bundle_id": "dev.stackflip.corpus.fw-tier2-degradation",
+      "category": "framework-probe",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "CloudKit",
+        "StoreKit",
+        "UserNotifications",
+        "LocalAuthentication",
+        "Foundation"
+      ]
+    }
+  ]
+}

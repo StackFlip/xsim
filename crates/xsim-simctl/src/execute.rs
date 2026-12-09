@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -11,8 +11,9 @@ use xsim_core::env::XsimPaths;
 use xsim_runtime::{ContainerEngine, DiscoveredRuntime, discover_prepared_runtimes};
 
 use crate::session::{
-    boot_device, is_session_live, launch_app_in_device, probe_serve_health, screenshot_device,
-    shutdown_device, spawn_in_device, wait_for_boot_ready,
+    boot_device, extract_simctl_child_env, is_session_live, launch_app_in_device,
+    probe_serve_health, screenshot_device, shutdown_device, spawn_in_device_with_env,
+    wait_for_boot_ready,
 };
 use crate::store::{
     DeviceSet, SessionRecord, StoredDevice, device_layout, find_app_bundle, generate_uuid_v4_upper,
@@ -133,9 +134,7 @@ pub fn execute_simctl(cmd: &SimctlCommand, ctx: &SimctlContext) -> SimctlOutcome
             bundle_id,
             args,
         } => exec_launch(ctx, device, bundle_id, args),
-        SimctlCommand::Terminate { device, bundle_id } => {
-            exec_unwired_device_op(ctx, device, &format!("terminate {bundle_id}"))
-        }
+        SimctlCommand::Terminate { device, bundle_id } => exec_terminate(ctx, device, bundle_id),
         SimctlCommand::Install { device, app_path } => exec_install(ctx, device, app_path),
         SimctlCommand::Uninstall { device, bundle_id } => exec_uninstall(ctx, device, bundle_id),
         SimctlCommand::GetAppContainer {
@@ -588,7 +587,8 @@ fn exec_spawn(ctx: &SimctlContext, selector: &str, binary: &str, args: &[String]
         }
         Ok((_dev, Some(rec), _)) => rec,
     };
-    match spawn_in_device(&record, binary, args) {
+    let child_env = extract_simctl_child_env(&ctx.env_vars);
+    match spawn_in_device_with_env(&record, binary, args, &child_env) {
         Ok((code, stdout, stderr)) => SimctlOutcome {
             exit_code: code,
             stdout,
@@ -609,9 +609,10 @@ fn exec_launch(
         Ok(tuple) => tuple,
         Err(out) => return out,
     };
-    let rt = runtimes
-        .iter()
-        .find(|r| r.runtime_identifier == dev.runtime_identifier);
+    let rt = find_device_runtime(&runtimes, &dev);
+    if let Some(appctl) = appctl_darwin_path(rt) {
+        return exec_launch_via_appctl(&record, &appctl, bundle_id, args);
+    }
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
     let bundle = match find_app_bundle(rt, &data_dir, bundle_id) {
         Ok(b) => b,
@@ -624,36 +625,127 @@ fn exec_launch(
     }
 }
 
-fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlOutcome {
-    let state = match load_reconciled_state(ctx) {
-        Ok(s) => s,
-        Err(err) => return SimctlOutcome::err(1, err),
+fn exec_launch_via_appctl(
+    record: &SessionRecord,
+    appctl: &str,
+    bundle_id: &str,
+    args: &[String],
+) -> SimctlOutcome {
+    let mut spawn_args = Vec::with_capacity(2 + args.len());
+    spawn_args.push("open".to_owned());
+    spawn_args.push(bundle_id.to_owned());
+    spawn_args.extend(args.iter().cloned());
+    match spawn_in_device_with_env(record, appctl, &spawn_args, &BTreeMap::new()) {
+        Ok((0, stdout, stderr)) => match parse_appctl_pid(&stdout) {
+            Some(pid) => SimctlOutcome::ok_text(format!("{bundle_id}: {pid}\n")),
+            None => SimctlOutcome::err(
+                1,
+                format!(
+                    "simctl launch {bundle_id}: missing guest PID (`{}`) {}",
+                    stdout.trim(),
+                    stderr.trim()
+                ),
+            ),
+        },
+        Ok((code, stdout, stderr)) => {
+            appctl_failure_outcome(code, &format!("launch {bundle_id}"), &stdout, &stderr)
+        }
+        Err(err) => SimctlOutcome::err(1, err),
+    }
+}
+
+fn exec_terminate(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> SimctlOutcome {
+    let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
+        Ok(tuple) => tuple,
+        Err(out) => return out,
     };
-    let dev = match resolve_device(&state.set.devices, &state.booted_flags, selector) {
-        Ok(d) => d.clone(),
+    let rt = find_device_runtime(&runtimes, &dev);
+    let Some(appctl) = appctl_darwin_path(rt) else {
+        return SimctlOutcome::err(
+            EXIT_UNSUPPORTED,
+            format!("simctl terminate {bundle_id}: in-guest appctl bridge is unavailable"),
+        );
+    };
+    let args = ["terminate".to_owned(), bundle_id.to_owned()];
+    match spawn_in_device_with_env(&record, &appctl, &args, &BTreeMap::new()) {
+        Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
+        Ok((code, stdout, stderr)) => {
+            appctl_failure_outcome(code, &format!("terminate {bundle_id}"), &stdout, &stderr)
+        }
+        Err(err) => SimctlOutcome::err(1, err),
+    }
+}
+
+fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlOutcome {
+    let (dev, maybe_rec, runtimes) = match resolve_device_and_session(ctx, selector) {
+        Ok(tuple) => tuple,
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
+    let rt = find_device_runtime(&runtimes, &dev);
+    if let (Some(record), Some(appctl)) = (maybe_rec, appctl_darwin_path(rt)) {
+        return exec_install_booted(&record, &data_dir, &appctl, app_path, ctx.engine);
+    }
     if let Err(err) = crate::session::install_app(&data_dir, app_path, ctx.engine) {
         return SimctlOutcome::err(1, err);
     }
     SimctlOutcome::ok_text(String::new())
 }
 
-fn exec_uninstall(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> SimctlOutcome {
-    let state = match load_reconciled_state(ctx) {
-        Ok(s) => s,
+fn exec_install_booted(
+    record: &SessionRecord,
+    data_dir: &Path,
+    appctl: &str,
+    app_path: &Path,
+    engine: ContainerEngine,
+) -> SimctlOutcome {
+    let (bundle_id, _exec) = match crate::store::read_bundle_plist(app_path) {
+        Ok(info) => info,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let dev = match resolve_device(&state.set.devices, &state.booted_flags, selector) {
-        Ok(d) => d.clone(),
+    let (stage_dir, darwin_app) =
+        match crate::session::stage_bundle_for_appctl(data_dir, app_path, engine) {
+            Ok(staged) => staged,
+            Err(err) => return SimctlOutcome::err(1, err),
+        };
+    let args = ["install".to_owned(), darwin_app, bundle_id.clone()];
+    let spawn_res = spawn_in_device_with_env(record, appctl, &args, &BTreeMap::new());
+    drop(crate::session::remove_dir_tree(&stage_dir, engine));
+    match spawn_res {
+        Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
+        Ok((code, stdout, stderr)) => {
+            appctl_failure_outcome(code, &format!("install {bundle_id}"), &stdout, &stderr)
+        }
+        Err(err) => SimctlOutcome::err(1, err),
+    }
+}
+
+fn exec_uninstall(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> SimctlOutcome {
+    let (dev, maybe_rec, runtimes) = match resolve_device_and_session(ctx, selector) {
+        Ok(tuple) => tuple,
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
-    let rt = state
-        .runtimes
-        .iter()
-        .find(|r| r.runtime_identifier == dev.runtime_identifier);
+    let rt = find_device_runtime(&runtimes, &dev);
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
+    if let Some(rt_ref) = rt
+        && let Ok(bundle) = find_app_bundle(Some(rt_ref), &data_dir, bundle_id)
+        && bundle.is_system
+    {
+        return SimctlOutcome::err(
+            1,
+            format!("cannot uninstall system application `{bundle_id}`"),
+        );
+    }
+    if let (Some(record), Some(appctl)) = (maybe_rec, appctl_darwin_path(rt)) {
+        let args = ["uninstall".to_owned(), bundle_id.to_owned()];
+        return match spawn_in_device_with_env(&record, &appctl, &args, &BTreeMap::new()) {
+            Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
+            Ok((code, stdout, stderr)) => {
+                appctl_failure_outcome(code, &format!("uninstall {bundle_id}"), &stdout, &stderr)
+            }
+            Err(err) => SimctlOutcome::err(1, err),
+        };
+    }
     if let Err(err) = crate::session::uninstall_app(rt, &data_dir, bundle_id, ctx.engine) {
         return SimctlOutcome::err(1, err);
     }
@@ -666,33 +758,139 @@ fn exec_get_app_container(
     bundle_id: &str,
     kind: AppContainerKind,
 ) -> SimctlOutcome {
-    let state = match load_reconciled_state(ctx) {
-        Ok(s) => s,
-        Err(err) => return SimctlOutcome::err(1, err),
-    };
-    let dev = match resolve_device(&state.set.devices, &state.booted_flags, selector) {
-        Ok(d) => d.clone(),
+    let (dev, maybe_rec, runtimes) = match resolve_device_and_session(ctx, selector) {
+        Ok(tuple) => tuple,
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
-    let rt = state
-        .runtimes
-        .iter()
-        .find(|r| r.runtime_identifier == dev.runtime_identifier);
+    let rt = find_device_runtime(&runtimes, &dev);
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
-    let bundle = match find_app_bundle(rt, &data_dir, bundle_id) {
+    if let (Some(record), Some(appctl)) = (maybe_rec, appctl_darwin_path(rt))
+        && let Some(outcome) =
+            exec_get_app_container_booted(&record, &data_dir, rt, &appctl, bundle_id, kind)
+    {
+        return outcome;
+    }
+    exec_get_app_container_offline(rt, &data_dir, bundle_id, kind, ctx.engine)
+}
+
+fn exec_get_app_container_booted(
+    record: &SessionRecord,
+    data_dir: &Path,
+    rt: Option<&DiscoveredRuntime>,
+    appctl: &str,
+    bundle_id: &str,
+    kind: AppContainerKind,
+) -> Option<SimctlOutcome> {
+    let kind_str = match kind {
+        AppContainerKind::App => "app",
+        AppContainerKind::Data => "data",
+    };
+    let args = [
+        "container".to_owned(),
+        bundle_id.to_owned(),
+        kind_str.to_owned(),
+    ];
+    let Ok((0, stdout, _)) = spawn_in_device_with_env(record, appctl, &args, &BTreeMap::new())
+    else {
+        return None;
+    };
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let runtime_root = rt.map_or(data_dir, |r| r.manifest.runtime_root.as_path());
+    match map_darwin_container_path(trimmed, data_dir, runtime_root) {
+        Ok(host_path) => Some(SimctlOutcome::ok_text(format!("{}\n", host_path.display()))),
+        Err(err) => Some(SimctlOutcome::err(1, err)),
+    }
+}
+
+fn exec_get_app_container_offline(
+    rt: Option<&DiscoveredRuntime>,
+    data_dir: &Path,
+    bundle_id: &str,
+    kind: AppContainerKind,
+    engine: ContainerEngine,
+) -> SimctlOutcome {
+    let bundle = match find_app_bundle(rt, data_dir, bundle_id) {
         Ok(b) => b,
         Err(err) => return SimctlOutcome::err(1, err),
     };
     let target_path = match kind {
         AppContainerKind::App => bundle.app_dir,
         AppContainerKind::Data => {
-            if let Err(err) = crate::session::ensure_device_dir(&bundle.data_dir, ctx.engine) {
+            if let Err(err) = crate::session::ensure_device_dir(&bundle.data_dir, engine) {
                 return SimctlOutcome::err(1, err);
             }
             bundle.data_dir
         }
     };
     SimctlOutcome::ok_text(format!("{}\n", target_path.display()))
+}
+
+fn find_device_runtime<'a>(
+    runtimes: &'a [DiscoveredRuntime],
+    dev: &StoredDevice,
+) -> Option<&'a DiscoveredRuntime> {
+    runtimes
+        .iter()
+        .find(|r| r.runtime_identifier == dev.runtime_identifier)
+}
+
+fn appctl_darwin_path(rt: Option<&DiscoveredRuntime>) -> Option<String> {
+    let runtime = rt?;
+    if runtime.prepared_dir.join("bridges/xsim-appctl").is_file() {
+        return Some("/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/xsim-appctl".to_owned());
+    }
+    None
+}
+
+fn parse_appctl_pid(stdout: &str) -> Option<u32> {
+    let marker = "pid=";
+    let pos = stdout.find(marker)?;
+    let after = stdout.get(pos + marker.len()..)?;
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn map_darwin_container_path(
+    darwin_path: &str,
+    device_data_dir: &Path,
+    runtime_root: &Path,
+) -> Result<PathBuf, String> {
+    let trimmed = darwin_path.trim();
+    for (prefix, host_base) in [
+        (
+            "/Volumes/SystemRoot/var/lib/xsim/session/device/data",
+            device_data_dir,
+        ),
+        ("/Volumes/SystemRoot/var/lib/xsim/overlay", runtime_root),
+        ("/Volumes/SystemRoot/ios-mount", runtime_root),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rel = rest.trim_start_matches('/');
+            return Ok(if rel.is_empty() {
+                host_base.to_path_buf()
+            } else {
+                host_base.join(rel)
+            });
+        }
+    }
+    Err(format!("unexpected Darwin container path `{trimmed}`"))
+}
+
+fn appctl_failure_outcome(code: i32, op_label: &str, stdout: &str, stderr: &str) -> SimctlOutcome {
+    let detail = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else if !stdout.trim().is_empty() {
+        stdout.trim()
+    } else {
+        "in-guest xsim-appctl failed"
+    };
+    SimctlOutcome::err(
+        if code == 0 { 1 } else { code },
+        format!("simctl {op_label}: {detail}"),
+    )
 }
 
 fn exec_io(ctx: &SimctlContext, selector: &str, action: &IoAction) -> SimctlOutcome {
@@ -772,5 +970,111 @@ fn json_outcome<T: Serialize>(val: &T) -> SimctlOutcome {
     match serde_json::to_string_pretty(val) {
         Ok(body) => SimctlOutcome::ok_text(format!("{body}\n")),
         Err(err) => SimctlOutcome::err(1, format!("JSON serialization failed: {err}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xsim_runtime::{CatalogMeta, CoreSimMeta, OverlayMeta, PreparedRuntimeManifest};
+
+    #[test]
+    fn parses_appctl_pid_and_maps_darwin_container_paths() {
+        assert_eq!(parse_appctl_pid("pid=2939\n"), Some(2939));
+        assert_eq!(parse_appctl_pid("pid=0\n"), None);
+        assert_eq!(parse_appctl_pid("no pid"), None);
+
+        let data_dir = Path::new("/tmp/state/devices/U/session/device/data");
+        let rt_root = Path::new("/tmp/prepared/RuntimeRoot");
+        assert_eq!(
+            map_darwin_container_path(
+                "/Volumes/SystemRoot/var/lib/xsim/session/device/data/Containers/Bundle/Application/UUID/Foo.app",
+                data_dir,
+                rt_root,
+            ),
+            Ok(data_dir.join("Containers/Bundle/Application/UUID/Foo.app"))
+        );
+        assert_eq!(
+            map_darwin_container_path(
+                "/Volumes/SystemRoot/var/lib/xsim/overlay/Applications/Preferences.app",
+                data_dir,
+                rt_root,
+            ),
+            Ok(rt_root.join("Applications/Preferences.app"))
+        );
+        assert!(map_darwin_container_path("/var/mobile/unknown", data_dir, rt_root).is_err());
+    }
+
+    #[test]
+    fn detects_appctl_bridge_presence_in_prepared_dir() {
+        let nanos = now_epoch_secs();
+        let prep = PathBuf::from(format!("/tmp/xsim-exec-appctl-{nanos}"));
+        let bridges = prep.join("bridges");
+        assert!(fs::create_dir_all(&bridges).is_ok());
+        let rt = DiscoveredRuntime {
+            prepared_dir: prep.clone(),
+            runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned(),
+            runtime_name: "iOS 26.5".to_owned(),
+            version: "26.5".to_owned(),
+            build_version: "23F77".to_owned(),
+            device_type_identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17e".to_owned(),
+            device_type_name: "iPhone 17e".to_owned(),
+            product_family: "iPhone".to_owned(),
+            manifest: PreparedRuntimeManifest {
+                schema: "xsim-prepared-runtime-v1".to_owned(),
+                engine: "podman".to_owned(),
+                image: "localhost/xsim-runtime:wave6.27e".to_owned(),
+                runtime_root: prep.join("RuntimeRoot"),
+                runtime_version: "26.5".to_owned(),
+                runtime_build: "23F77".to_owned(),
+                coresim: CoreSimMeta {
+                    coresim_root: PathBuf::from("/tmp/cs"),
+                    coresimulator_version: Some("1".to_owned()),
+                    device_type_name: "iPhone 17e".to_owned(),
+                    model_identifier: Some("iPhone18,5".to_owned()),
+                },
+                dyld_cache: None,
+                catalog: CatalogMeta {
+                    catalog_sha256: "0".repeat(64),
+                    entitlements_sha256: "0".repeat(64),
+                },
+                overlay: OverlayMeta {
+                    overlay_dir: prep.join("overlay"),
+                },
+                bridges: None,
+            },
+        };
+        assert_eq!(appctl_darwin_path(Some(&rt)), None);
+        assert!(fs::write(bridges.join("xsim-appctl"), b"").is_ok());
+        assert_eq!(
+            appctl_darwin_path(Some(&rt)),
+            Some("/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/xsim-appctl".to_owned())
+        );
+        assert!(fs::remove_dir_all(&prep).is_ok());
+    }
+
+    #[test]
+    fn terminate_requires_booted_device_without_faking() {
+        let nanos = now_epoch_secs();
+        let state_dir = PathBuf::from(format!("/tmp/xsim-exec-term-{nanos}"));
+        let ctx = SimctlContext {
+            paths: XsimPaths {
+                apple_store: PathBuf::from("/tmp/apple"),
+                runtimes_dir: PathBuf::from("/tmp/empty-rt"),
+                state_dir: state_dir.clone(),
+            },
+            engine: ContainerEngine::Podman,
+            env_vars: BTreeMap::new(),
+        };
+        assert!(fs::create_dir_all(&state_dir).is_ok());
+        let out = execute_simctl(
+            &SimctlCommand::Terminate {
+                device: "booted".to_owned(),
+                bundle_id: "dev.stackflip.Test".to_owned(),
+            },
+            &ctx,
+        );
+        assert_eq!(out.exit_code, EXIT_INVALID_DEVICE);
+        assert!(fs::remove_dir_all(&state_dir).is_ok());
     }
 }

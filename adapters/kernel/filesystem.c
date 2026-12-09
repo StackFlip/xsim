@@ -450,11 +450,72 @@ static void attr_statx_common(const struct attr_linux_statx *st,unsigned type,
     if(type==1 && (st->mask&0x200))*files|=0x200U;
     if(type==1 && (st->mask&0x400) && st->blocks<=INT64_MAX/512)*files|=0x400U;
 }
+/* XNU vnode.h:741 va_nchildren is the number of items, not st_nlink.
+ * Count actual non-dot entries on an independent open description so this
+ * never changes the caller's enumeration cookie. Validate the pinned object
+ * before and after; lookup/read failures become named error records. */
+static int bulk_children(int fd,const struct attr_linux_statx *before,uint32_t *count)
+{
+    int held=__linux_syscall(257,fd,(long)".",0x90800,0,0,0);
+    if(held<0)return held;
+    struct attr_linux_statx st={0};uint32_t total=0;
+    int rc=__linux_syscall(332,held,(long)"",0x1100,0x1fff,(long)&st,0);
+    if(rc>=0 && !attr_same(before,&st))rc=-116;
+    unsigned char entries[8192];
+    while(rc>=0) {
+        int bytes=__linux_syscall(217,held,(long)entries,sizeof(entries),0,0,0);
+        if(bytes<=0){rc=bytes;break;}
+        size_t pos=0;
+        while(pos<(size_t)bytes) {
+            uint16_t width;
+            if((size_t)bytes-pos<20){rc=-5;break;}
+            for(size_t i=0;i<2;i++)((unsigned char *)&width)[i]=entries[pos+16+i];
+            if(width<20 || width>(size_t)bytes-pos){rc=-5;break;}
+            const char *name=(const char *)entries+pos+19;size_t length=0;
+            while(length<(size_t)width-19 && name[length])length++;
+            if(!length || length==(size_t)width-19){rc=-5;break;}
+            if(!((length==1 && name[0]=='.') ||
+                 (length==2 && name[0]=='.' && name[1]=='.'))) {
+                if(total==UINT32_MAX){rc=-75;break;}
+                total++;
+            }
+            pos+=width;
+        }
+        if(rc<0)break;
+    }
+    if(rc>=0) {
+        rc=__linux_syscall(332,held,(long)"",0x1100,0x1fff,(long)&st,0);
+        if(rc>=0 && !attr_same(before,&st))rc=-116;
+    }
+    __linux_syscall(3,held,0,0,0,0,0);
+    if(rc>=0)*count=total;
+    return rc;
+}
+/* XNU vfs_attrlist.c:2225-2253 adds resource-fork length and rounded
+ * block allocation when the ResourceFork xattr is present on regular files. */
+static int attr_rsrc_size(int fd,const struct attr_linux_statx *st,
+                          uint64_t *rlength,uint64_t *ralloc)
+{
+    if((st->mode&0170000)!=0100000){*rlength=0;*ralloc=0;return 0;}
+    char p[48];attr_fdpath(fd,p);
+    long rc=__linux_syscall(191,(long)p,(long)"user.com.apple.ResourceFork",0,0,0,0);
+    if(rc<0) {
+        if(rc==-61 || rc==-95 || rc==-1 || rc==-13 || rc==-2){*rlength=0;*ralloc=0;return 0;}
+        return (int)rc;
+    }
+    uint64_t rlen=(uint64_t)rc;
+    uint64_t blk=st->blocksize?(uint64_t)st->blocksize:512ULL;
+    if(rlen>UINT64_MAX-(blk-1))return -75;
+    *rlength=rlen;
+    *ralloc=rlen?(((rlen+blk-1)/blk)*blk):0;
+    return 0;
+}
 struct attr_values {
     struct xsim_attrs req;
     uint32_t common,dirs,files,extended;
     uint32_t type,devid,flags,useraccess,children,mountstatus,realdev;
     uint32_t fsid[2];
+    uint64_t totalsize,totalalloc;
     unsigned char fndrinfo[32];
     const struct attr_linux_statx *st;
     const char *name;
@@ -483,6 +544,8 @@ static size_t attr_fixed_size(struct xsim_attrs a,unsigned type)
         if(a.directory&4)fixed+=4;
     } else {
         if(a.file&1)fixed+=4;
+        if(a.file&2)fixed+=8;
+        if(a.file&4)fixed+=8;
         if(a.file&0x200)fixed+=8;
         if(a.file&0x400)fixed+=8;
         if(a.file&0x1000)fixed+=8;
@@ -545,6 +608,9 @@ static void attr_pack_record(struct attr_record *r,const struct attr_values *v)
     } else {
         uint32_t f=(v->options&8)?v->req.file:v->files;
         if(f&1)attr_u32(r,(v->files&1)?v->st->links:0);
+        uint64_t totalsize=(v->files&2)?v->totalsize:0,totalalloc=(v->files&4)?v->totalalloc:0;
+        if(f&2)attr_bytes(r,&totalsize,8);
+        if(f&4)attr_bytes(r,&totalalloc,8);
         uint64_t data=(v->files&0x200)?v->st->size:0, allocation=(v->files&0x400)?v->st->blocks*512:0;
         if(f&0x200)attr_bytes(r,&data,8);
         if(f&0x400)attr_bytes(r,&allocation,8);
@@ -574,6 +640,156 @@ static void attr_pack_record(struct attr_record *r,const struct attr_values *v)
         while(r->cursor&3)r->bytes[r->cursor++]=0;
     }
 }
+static long attr_modern_fd(int fd,struct xsim_attrs a,void *buffer,size_t capacity,
+                           unsigned long options,int require_linked)
+{
+    int (*translate)(int)=(void *)((uintptr_t)&__linux_syscall+XSIM_ERRNO_POINTER_DELTA);
+    if(options&~0x2dUL)return -45;
+    long result=0;
+    struct attr_linux_statx st={0};
+    int error=__linux_syscall(332,fd,(long)"",0x1100,((a.directory&6U)||(a.common&0x40000U))?0x1fff:0xfff,(long)&st,0);
+    if(error<0)return translate(error);
+    if(require_linked && (st.mask&4) && !st.links)return -2;
+    if(capacity<4)return -34;
+    if(a.count!=5 || a.reserved)return -22;
+    /* Never reinterpret legacy fork bits as extended common attributes.
+     * XNU vfs_attrlist.c:3338-3374 also requires extended mode for the
+     * recycled GEN_COUNT/DOCUMENT_ID bits and RETURNED_ATTRS for PACK_INVAL. */
+    if((a.common&0x180000 && !(options&0x20)) ||
+       (a.fork && !(options&0x20)) ||
+       ((options&0x20) && (a.fork&3)) ||
+       ((options&8) && !(a.common&0x80000000U))) return -22;
+    /* XNU vfs_attrlist.c:2091-2096 packs FULLPATH with other common,
+     * type-specific and extended attributes. Reuse this held descriptor and
+     * the existing validity/slot packer. The separate volume backend has no
+     * FULLPATH implementation; do not silently omit it there. */
+    if((a.common&0x08000000U) && a.volume)return -45;
+    if(a.volume)return attr_volume(fd,a,buffer,capacity,options);
+    /* CSI and InstalledContentLibrary request Finder info, ACL and owner
+     * GUIDs, directory entry counts, and file total/alloc sizes. Recognize
+     * their actual layouts; unavailable metadata is omitted with
+     * RETURNED_ATTRS, not ENOTSUP (XNU vfs_attrlist.c:2868-2910,3096-3108). */
+    if((a.common&~0xffffde0fU) || (a.directory&~7U) ||
+       (a.file&~0x3607U) || (a.fork&~0x350U)) return -45;
+    if(!(st.mask&1))return -45;
+    unsigned type=attr_objtype(st.mode);
+    if(!type)return -45;
+    struct attr_values v={0};
+    v.req=a;v.common=0x80000008U;v.type=type;v.st=&st;v.options=options;
+    /* XNU vfs_attrlist.c:1725-1728: successful nonbulk ERROR is packed
+     * before NAME only without RETURNED_ATTRS or with PACK_INVAL. */
+    if((a.common&0x20000000U) && (!(a.common&0x80000000U) || (options&8)))v.common|=0x20000000U;
+    if(a.common&0x4000U) {
+        error=attr_finderinfo(fd,&st,v.fndrinfo);
+        if(error<0)return translate(error);
+        if(!error)v.common|=0x4000U;
+    }
+    if(a.common&0x40000U) {
+        error=attr_flags(fd,&st,&v.flags);
+        if(error<0)return translate(error);
+        if(!error)v.common|=0x40000U;
+    }
+    if(a.common&0x200000U) {
+        error=attr_useraccess(fd,&v.useraccess);
+        if(error<0)return translate(error);
+        if(!error)v.common|=0x200000U;
+    }
+    char canonical[4120]={0};
+    if(a.common&0x08000000U) {
+        error=attr_fullpath(fd,canonical);
+        if(error<0)return translate(error);
+        while(v.pathlen<4096 && canonical[v.pathlen])v.pathlen++;
+        if(v.pathlen==4096)return -63;
+        v.pathlen++;v.fullpath=canonical;v.common|=0x08000000U;
+    }
+    char name[4096];
+    if(a.common&1) {
+        char link[48];attr_fdpath(fd,link);
+        int length=__linux_syscall(89,(long)link,(long)name,sizeof(name)-1,0,0,0);
+        if(length<0)return translate(length);
+        if(length==(int)sizeof(name)-1)return -63;
+        name[length]=0;
+        size_t first=0;
+        for(int i=0;i<length;i++)if(name[i]=='/' && i+1<length)first=(size_t)i+1;
+        v.namelen=(size_t)length-first+1;
+        for(size_t i=0;i<v.namelen;i++)name[i]=name[first+i];
+        v.name=name;v.common|=1;
+    }
+    uint64_t fs[15]={0}; /* Linux struct statfs, f_fsid at offset 56. */
+    if((a.common&4) || (a.fork&0x40)) {
+        error=__linux_syscall(138,fd,(long)fs,0,0,0,0);
+        if(error<0)return translate(error);
+    }
+    uint32_t identity[2]={0};
+#ifdef XSIM_FILESYSTEM_IDENTITY
+    /* XNU kpi_vfs.c:2992-2994 defaults va_fsid to the mount FSID low word;
+     * vfs_attrlist.c:1734-1748 and vfs_vnops.c:1568-1573 use it for DEVID
+     * and st_dev. Use the same checked guest identity as our stat producers,
+     * on this held descriptor, never a Linux device or mount-ID truncation. */
+    if((a.common&6) || (a.fork&0x40)) {
+        error=xsim_filesystem_identity(fd,identity);
+        if(error)return error;
+    }
+    if(a.common&2) {
+        /* dev_t is a 32-bit bit pattern; NODEV (-1) is reserved. */
+        if(!identity[0] || identity[0]==UINT32_MAX)return -84;
+        v.common|=2;
+    }
+#endif
+    if((a.common&4) || (a.fork&0x40)) {
+#ifdef XSIM_FILESYSTEM_IDENTITY
+        for(size_t i=0;i<8;i++)((unsigned char *)&fs[7])[i]=((unsigned char *)identity)[i];
+#endif
+        v.common|=4;v.extended|=0x40;
+    }
+    v.devid=identity[0];
+    for(size_t i=0;i<8;i++)((unsigned char *)v.fsid)[i]=((unsigned char *)&fs[7])[i];
+    v.realdev=v.fsid[0];
+    attr_statx_common(&st,type,&v.common,&v.files,&v.extended);
+    /* Linux st_nlink includes '.' and child '..' references. It cannot be
+     * substituted for va_dirlinkcount (vnode.h:742). Omit it. Mount-root
+     * status is available only when statx explicitly supports that flag. */
+    if(type==2 && (a.directory&2U)) {
+        error=bulk_children(fd,&st,&v.children);
+        if(error<0)return translate(error);
+        v.dirs|=2U;
+    }
+    if(type==2 && (a.directory&4)) {
+        error=attr_mount(fd,&st,&v.mountstatus);
+        if(error<0)return translate(error);
+        if(!error)v.dirs|=4;
+    }
+    if(type==1 && (a.file&6U)) {
+        uint64_t rlength=0,ralloc=0;
+        error=attr_rsrc_size(fd,&st,&rlength,&ralloc);
+        if(error<0)return translate(error);
+        if((a.file&2U) && (st.mask&0x200) && st.size<=(uint64_t)INT64_MAX-rlength) {
+            v.totalsize=st.size+rlength;v.files|=2U;
+        }
+        if((a.file&4U) && (st.mask&0x400) && st.blocks<=(uint64_t)INT64_MAX/512 &&
+           st.blocks*512<=(uint64_t)INT64_MAX-ralloc) {
+            v.totalalloc=st.blocks*512+ralloc;v.files|=4U;
+        }
+    }
+    v.common&=a.common;v.dirs&=a.directory;v.files&=a.file;v.extended&=a.fork;
+    /* Outside the checked FLAGS/USERACCESS backends above, no flags value is
+     * claimed. No backend for generation/document IDs, added time, protection
+     * class or extended flags. No validity bit or purported value for them.
+     * PACK_INVAL emits their specified zero placeholders with clear bits.
+     * Without RETURNED_ATTRS, XNU returns EINVAL for unavailable metadata. */
+    if(!(a.common&0x80000000U) &&
+       ((a.common&~v.common) || ((type==2?a.directory:a.file)&~(type==2?v.dirs:v.files)) ||
+        (a.fork&~v.extended))) return -22;
+    struct attr_record r={{0},0};
+    attr_pack_record(&r,&v);
+    size_t size=r.cursor;
+    /* XNU nonbulk allocated==needed here (vfs_attrlist.c:2948,3051).
+     * Its length word uses allocation/needed, not copy_size (:3094,3108). */
+    attr_patch_u32(&r,0,(uint32_t)size);
+    if(capacity>size)capacity=size;
+    result=attr_copy(buffer,r.bytes,capacity,1)?-14:0;
+    return result;
+}
 static long attr_modern(int directory,const char *path,struct xsim_attrs a,
                         void *buffer,size_t capacity,unsigned long options)
 {
@@ -594,135 +810,26 @@ static long attr_modern(int directory,const char *path,struct xsim_attrs a,
     int fd=__linux_syscall(257,lookup.directory,(long)lookup.path,
                           0x200000|0x80000|((options&1)?0x20000:0),0,0,0);
     if(fd<0)return translate(fd);
-    long result=0;
-    struct attr_linux_statx st={0};
-    error=__linux_syscall(332,fd,(long)"",0x1100,((a.directory&4)||(a.common&0x40000))?0x1fff:0xfff,(long)&st,0);
-    if(error<0){result=translate(error);goto out;}
-    if((st.mask&4) && !st.links){result=-2;goto out;}
-    if(capacity<4){result=-34;goto out;}
-    if(a.count!=5 || a.reserved){result=-22;goto out;}
-    /* Never reinterpret legacy fork bits as extended common attributes.
-     * XNU vfs_attrlist.c:3338-3374 also requires extended mode for the
-     * recycled GEN_COUNT/DOCUMENT_ID bits and RETURNED_ATTRS for PACK_INVAL. */
-    if((a.common&0x180000 && !(options&0x20)) ||
-       (a.fork && !(options&0x20)) ||
-       ((options&0x20) && (a.fork&3)) ||
-       ((options&8) && !(a.common&0x80000000U))) {result=-22;goto out;}
-    /* XNU vfs_attrlist.c:2091-2096 packs FULLPATH with other common,
-     * type-specific and extended attributes. Reuse this held descriptor and
-     * the existing validity/slot packer. The separate volume backend has no
-     * FULLPATH implementation; do not silently omit it there. */
-    if((a.common&0x08000000U) && a.volume){result=-45;goto out;}
-    if(a.volume){result=attr_volume(fd,a,buffer,capacity,options);goto out;}
-    /* CSI's replacement preflight also requests Finder info, ACL and owner
-     * GUIDs, and data/resource-fork lengths. Recognize their actual layouts;
-     * unavailable metadata is omitted with RETURNED_ATTRS, not a whole-call
-     * ENOTSUP (XNU vfs_attrlist.c:2868-2910,3096-3108). */
-    if((a.common&~0xffffde0fU) || (a.directory&~5U) ||
-       (a.file&~0x3601U) || (a.fork&~0x350U)) {result=-45;goto out;}
-    if(!(st.mask&1)){result=-45;goto out;}
-    unsigned type=attr_objtype(st.mode);
-    if(!type){result=-45;goto out;}
-    struct attr_values v={0};
-    v.req=a;v.common=0x80000008U;v.type=type;v.st=&st;v.options=options;
-    /* XNU vfs_attrlist.c:1725-1728: successful nonbulk ERROR is packed
-     * before NAME only without RETURNED_ATTRS or with PACK_INVAL. */
-    if((a.common&0x20000000U) && (!(a.common&0x80000000U) || (options&8)))v.common|=0x20000000U;
-    if(a.common&0x4000U) {
-        error=attr_finderinfo(fd,&st,v.fndrinfo);
-        if(error<0){result=translate(error);goto out;}
-        if(!error)v.common|=0x4000U;
-    }
-    if(a.common&0x40000U) {
-        error=attr_flags(fd,&st,&v.flags);
-        if(error<0){result=translate(error);goto out;}
-        if(!error)v.common|=0x40000U;
-    }
-    if(a.common&0x200000U) {
-        error=attr_useraccess(fd,&v.useraccess);
-        if(error<0){result=translate(error);goto out;}
-        if(!error)v.common|=0x200000U;
-    }
-    char canonical[4120]={0};
-    if(a.common&0x08000000U) {
-        error=attr_fullpath(fd,canonical);
-        if(error<0){result=translate(error);goto out;}
-        while(v.pathlen<4096 && canonical[v.pathlen])v.pathlen++;
-        if(v.pathlen==4096){result=-63;goto out;}
-        v.pathlen++;v.fullpath=canonical;v.common|=0x08000000U;
-    }
-    char name[4096];
-    if(a.common&1) {
-        char link[48];attr_fdpath(fd,link);
-        int length=__linux_syscall(89,(long)link,(long)name,sizeof(name)-1,0,0,0);
-        if(length<0){result=translate(length);goto out;}
-        if(length==(int)sizeof(name)-1){result=-63;goto out;}
-        name[length]=0;
-        size_t first=0;
-        for(int i=0;i<length;i++)if(name[i]=='/' && i+1<length)first=(size_t)i+1;
-        v.namelen=(size_t)length-first+1;
-        for(size_t i=0;i<v.namelen;i++)name[i]=name[first+i];
-        v.name=name;v.common|=1;
-    }
-    uint64_t fs[15]={0}; /* Linux struct statfs, f_fsid at offset 56. */
-    if((a.common&4) || (a.fork&0x40)) {
-        error=__linux_syscall(138,fd,(long)fs,0,0,0,0);
-        if(error<0){result=translate(error);goto out;}
-    }
-    uint32_t identity[2]={0};
-#ifdef XSIM_FILESYSTEM_IDENTITY
-    /* XNU kpi_vfs.c:2992-2994 defaults va_fsid to the mount FSID low word;
-     * vfs_attrlist.c:1734-1748 and vfs_vnops.c:1568-1573 use it for DEVID
-     * and st_dev. Use the same checked guest identity as our stat producers,
-     * on this held descriptor, never a Linux device or mount-ID truncation. */
-    if((a.common&6) || (a.fork&0x40)) {
-        error=xsim_filesystem_identity(fd,identity);
-        if(error){result=error;goto out;}
-    }
-    if(a.common&2) {
-        /* dev_t is a 32-bit bit pattern; NODEV (-1) is reserved. */
-        if(!identity[0] || identity[0]==UINT32_MAX){result=-84;goto out;}
-        v.common|=2;
-    }
-#endif
-    if((a.common&4) || (a.fork&0x40)) {
-#ifdef XSIM_FILESYSTEM_IDENTITY
-        for(size_t i=0;i<8;i++)((unsigned char *)&fs[7])[i]=((unsigned char *)identity)[i];
-#endif
-        v.common|=4;v.extended|=0x40;
-    }
-    v.devid=identity[0];
-    for(size_t i=0;i<8;i++)((unsigned char *)v.fsid)[i]=((unsigned char *)&fs[7])[i];
-    v.realdev=v.fsid[0];
-    attr_statx_common(&st,type,&v.common,&v.files,&v.extended);
-    /* Linux st_nlink includes '.' and child '..' references. It cannot be
-     * substituted for va_dirlinkcount (vnode.h:742). Omit it. Mount-root
-     * status is available only when statx explicitly supports that flag. */
-    if(type==2 && (a.directory&4)) {
-        error=attr_mount(fd,&st,&v.mountstatus);
-        if(error<0){result=translate(error);goto out;}
-        if(!error)v.dirs|=4;
-    }
-    v.common&=a.common;v.dirs&=a.directory;v.files&=a.file;v.extended&=a.fork;
-    /* Outside the checked FLAGS/USERACCESS backends above, no flags value is
-     * claimed. No backend for generation/document IDs, added time, protection
-     * class or extended flags. No validity bit or purported value for them.
-     * PACK_INVAL emits their specified zero placeholders with clear bits.
-     * Without RETURNED_ATTRS, XNU returns EINVAL for unavailable metadata. */
-    if(!(a.common&0x80000000U) &&
-       ((a.common&~v.common) || ((type==2?a.directory:a.file)&~(type==2?v.dirs:v.files)) ||
-        (a.fork&~v.extended))) {result=-22;goto out;}
-    struct attr_record r={{0},0};
-    attr_pack_record(&r,&v);
-    size_t size=r.cursor;
-    /* XNU nonbulk allocated==needed here (vfs_attrlist.c:2948,3051).
-     * Its length word uses allocation/needed, not copy_size (:3094,3108). */
-    attr_patch_u32(&r,0,(uint32_t)size);
-    if(capacity>size)capacity=size;
-    result=attr_copy(buffer,r.bytes,capacity,1)?-14:0;
-out:
+    long result=attr_modern_fd(fd,a,buffer,capacity,options,1);
     __linux_syscall(3,fd,0,0,0,0,0);
     return result;
+}
+
+long xsim_sys_fgetattrlist(int fd,const struct xsim_attrs *attributes,
+                           void *buffer,size_t capacity,unsigned long options)
+{
+    if(fd<0)return -9;
+    struct xsim_attrs a;
+    if(attr_copy(&a,attributes,sizeof(a),0))return -14;
+    if(!(a.common&0x08000000U)) {
+        if(a.volume || (a.common&~0x4010U) || (a.directory&~2U) ||
+           (a.file&~0x1000U) || a.fork)
+            return attr_modern_fd(fd,a,buffer,capacity,options,0);
+        long (*original)(int,const struct xsim_attrs *,void *,size_t,unsigned long)=
+            (void *)((uintptr_t)&__linux_syscall+XSIM_FGETATTRLIST_POINTER_DELTA);
+        return original(fd,attributes,buffer,capacity,options);
+    }
+    return attr_modern_fd(fd,a,buffer,capacity,options,0);
 }
 
 long xsim_sys_getattrlistat(int directory,const char *path,const struct xsim_attrs *attributes,
@@ -787,47 +894,6 @@ static long bulk_seek(int fd,int64_t offset,int whence)
     return raw(8,fd,offset,whence,0,0,0);
 #endif
 }
-/* XNU vnode.h:741 va_nchildren is the number of items, not st_nlink.
- * Count actual non-dot entries on an independent open description so this
- * never changes the caller's enumeration cookie. Validate the pinned object
- * before and after; lookup/read failures become named error records. */
-static int bulk_children(int fd,const struct attr_linux_statx *before,uint32_t *count)
-{
-    int held=__linux_syscall(257,fd,(long)".",0x90800,0,0,0);
-    if(held<0)return held;
-    struct attr_linux_statx st={0};uint32_t total=0;
-    int rc=__linux_syscall(332,held,(long)"",0x1100,0x1fff,(long)&st,0);
-    if(rc>=0 && !attr_same(before,&st))rc=-116;
-    unsigned char entries[8192];
-    while(rc>=0) {
-        int bytes=__linux_syscall(217,held,(long)entries,sizeof(entries),0,0,0);
-        if(bytes<=0){rc=bytes;break;}
-        size_t pos=0;
-        while(pos<(size_t)bytes) {
-            uint16_t width;
-            if((size_t)bytes-pos<20){rc=-5;break;}
-            for(size_t i=0;i<2;i++)((unsigned char *)&width)[i]=entries[pos+16+i];
-            if(width<20 || width>(size_t)bytes-pos){rc=-5;break;}
-            const char *name=(const char *)entries+pos+19;size_t length=0;
-            while(length<(size_t)width-19 && name[length])length++;
-            if(!length || length==(size_t)width-19){rc=-5;break;}
-            if(!((length==1 && name[0]=='.') ||
-                 (length==2 && name[0]=='.' && name[1]=='.'))) {
-                if(total==UINT32_MAX){rc=-75;break;}
-                total++;
-            }
-            pos+=width;
-        }
-        if(rc<0)break;
-    }
-    if(rc>=0) {
-        rc=__linux_syscall(332,held,(long)"",0x1100,0x1fff,(long)&st,0);
-        if(rc>=0 && !attr_same(before,&st))rc=-116;
-    }
-    __linux_syscall(3,held,0,0,0,0,0);
-    if(rc>=0)*count=total;
-    return rc;
-}
 static int bulk_packet(int directory,const char *name,size_t namelen,uint64_t inode,
                        uint64_t mount,const struct xsim_attrs *a,uint64_t options,
                        struct attr_record *r)
@@ -891,6 +957,20 @@ static int bulk_packet(int directory,const char *name,size_t namelen,uint64_t in
             if(rc<0)error=(int)-translate(rc);
             else if(!rc)v.dirs|=4U;
         }
+        if(!error && v.type==1 && (a->file&6U)) {
+            uint64_t rlength=0,ralloc=0;
+            rc=attr_rsrc_size(fd,&st,&rlength,&ralloc);
+            if(rc<0)error=(int)-translate(rc);
+            else {
+                if((a->file&2U) && (st.mask&0x200) && st.size<=(uint64_t)INT64_MAX-rlength) {
+                    v.totalsize=st.size+rlength;v.files|=2U;
+                }
+                if((a->file&4U) && (st.mask&0x400) && st.blocks<=(uint64_t)INT64_MAX/512 &&
+                   st.blocks*512<=(uint64_t)INT64_MAX-ralloc) {
+                    v.totalalloc=st.blocks*512+ralloc;v.files|=4U;
+                }
+            }
+        }
         if(!error) {
             rc=__linux_syscall(332,fd,(long)"",0x1100,0x1fff,(long)&after,0);
             if(rc<0)error=(int)-translate(rc);
@@ -931,7 +1011,7 @@ long xsim_sys_getattrlistbulk(int directory,const struct xsim_attrs *attributes,
      * InstalledContentLibrary, and CoreServicesInternal callers. Bulk
      * implicitly enables extended mode in XNU vfs_attrlist.c:4283. */
     if((options&~0x28ULL) || (a.common&~0xf7ffde0fU) || (a.directory&~7U) ||
-       (a.file&~0x3601U) || (a.fork&~0x350U))return -45;
+       (a.file&~0x3607U) || (a.fork&~0x350U))return -45;
     if(capacity<=32)return -34;
     if(capacity>1024*1024)return -45;
     if(__atomic_test_and_set(&bulk_busy,__ATOMIC_ACQUIRE))return -35;

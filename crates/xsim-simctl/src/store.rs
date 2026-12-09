@@ -342,11 +342,7 @@ fn scan_app_dir(
             && bid == target_bundle_id
         {
             let executable_path = app_dir.join(&exec_name);
-            let data_dir = device_data_dir
-                .join("Containers")
-                .join("Data")
-                .join("Application")
-                .join(&bid);
+            let data_dir = find_data_container_dir(device_data_dir, &bid);
             return Ok(Some(AppBundleInfo {
                 bundle_id: bid,
                 executable_name: exec_name,
@@ -358,6 +354,39 @@ fn scan_app_dir(
         }
     }
     Ok(None)
+}
+
+/// Resolve the real `containermanagerd` UUID data container when present, else `<bundle_id>`.
+#[must_use]
+pub fn find_data_container_dir(device_data_dir: &Path, target_bundle_id: &str) -> PathBuf {
+    let data_root = device_data_dir
+        .join("Containers")
+        .join("Data")
+        .join("Application");
+    if let Ok(entries) = fs::read_dir(&data_root) {
+        let mut candidates: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        candidates.sort();
+        for dir in candidates {
+            if data_container_matches_id(&dir, target_bundle_id) {
+                return dir;
+            }
+        }
+    }
+    data_root.join(target_bundle_id)
+}
+
+fn data_container_matches_id(container_dir: &Path, target_bundle_id: &str) -> bool {
+    let meta = container_dir.join(".com.apple.mobile_container_manager.metadata.plist");
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(val) = plist::Value::from_file(&meta) else {
+        return false;
+    };
+    val.as_dictionary()
+        .and_then(|d| d.get("MCMMetadataIdentifier"))
+        .and_then(plist::Value::as_string)
+        == Some(target_bundle_id)
 }
 
 /// Read `CFBundleIdentifier` and `CFBundleExecutable` from `<app_dir>/Info.plist` (binary or XML).
@@ -448,6 +477,38 @@ mod tests {
             Ok(("com.apple.Preferences".to_owned(), "Preferences".to_owned()))
         );
         assert!(fs::remove_dir_all(&app_dir).is_ok());
+    }
+
+    #[test]
+    fn resolves_mcm_metadata_data_container_uuid_before_fallback() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let data_dir = PathBuf::from(format!("/tmp/xsim-simctl-mcm-{nanos}"));
+        let uuid_dir =
+            data_dir.join("Containers/Data/Application/11111111-2222-4333-8444-555555555555");
+        assert!(fs::create_dir_all(&uuid_dir).is_ok());
+
+        let mut meta = plist::Dictionary::new();
+        meta.insert(
+            "MCMMetadataIdentifier".to_owned(),
+            plist::Value::String("dev.stackflip.HelloSwiftUI".to_owned()),
+        );
+        assert!(
+            plist::Value::Dictionary(meta)
+                .to_file_binary(uuid_dir.join(".com.apple.mobile_container_manager.metadata.plist"))
+                .is_ok()
+        );
+
+        assert_eq!(
+            find_data_container_dir(&data_dir, "dev.stackflip.HelloSwiftUI"),
+            uuid_dir
+        );
+        assert_eq!(
+            find_data_container_dir(&data_dir, "dev.stackflip.Missing"),
+            data_dir.join("Containers/Data/Application/dev.stackflip.Missing")
+        );
+        assert!(fs::remove_dir_all(&data_dir).is_ok());
     }
 
     #[test]

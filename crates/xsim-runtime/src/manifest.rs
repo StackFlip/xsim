@@ -61,6 +61,8 @@ pub struct BridgePathMeta {
 pub struct BridgesMeta {
     #[serde(default)]
     pub iokit_power_bridge: Option<BridgePathMeta>,
+    #[serde(default)]
+    pub appctl: Option<BridgePathMeta>,
 }
 
 /// Subset of `prepared-manifest.json` required for OCI runtime discovery and session boot.
@@ -434,6 +436,34 @@ pub fn build_exec_spawn_argv(
     guest_binary: &str,
     args: &[String],
 ) -> (&'static str, Vec<String>) {
+    build_exec_spawn_argv_with_env(
+        engine,
+        container_name,
+        spawn_env,
+        stdout_darwin,
+        stderr_darwin,
+        guest_binary,
+        args,
+        &BTreeMap::new(),
+    )
+}
+
+/// Build `(engine, argv)` for spawning a process inside `launchd_sim` with extra `SIMCTL_CHILD_*` env vars.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "container exec + spawn environment forwarding requires explicit fields"
+)]
+#[must_use]
+pub fn build_exec_spawn_argv_with_env(
+    engine: ContainerEngine,
+    container_name: &str,
+    spawn_env: &SpawnEnv,
+    stdout_darwin: &str,
+    stderr_darwin: &str,
+    guest_binary: &str,
+    args: &[String],
+    extra_env: &BTreeMap<String, String>,
+) -> (&'static str, Vec<String>) {
     let resolved = resolve_guest_binary(&spawn_env.overlay_darwin, guest_binary);
     let mut cmd_tokens = vec![
         "exec".to_owned(),
@@ -456,7 +486,9 @@ pub fn build_exec_spawn_argv(
     ];
     cmd_tokens.extend(args.iter().cloned());
     cmd_tokens.push("--".to_owned());
-    for (k, v) in &spawn_env.env {
+
+    let merged = merge_spawn_env(&spawn_env.env, extra_env);
+    for (k, v) in &merged {
         cmd_tokens.push(format!("{k}={v}"));
     }
     if !stdout_darwin.is_empty() {
@@ -466,6 +498,25 @@ pub fn build_exec_spawn_argv(
         cmd_tokens.push(format!("XSIM_SPAWN_STDERR_PATH={stderr_darwin}"));
     }
     (engine.binary_name(), cmd_tokens)
+}
+
+fn merge_spawn_env(
+    base: &BTreeMap<String, String>,
+    extra: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut merged = base.clone();
+    for (k, v) in extra {
+        if k == "DYLD_INSERT_LIBRARIES"
+            && let Some(existing) = merged.get(k)
+            && !existing.is_empty()
+            && !v.is_empty()
+        {
+            merged.insert(k.clone(), format!("{existing}:{v}"));
+        } else {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    merged
 }
 
 #[cfg(test)]
@@ -609,5 +660,53 @@ mod tests {
                     .to_owned(),
             ])
         );
+    }
+
+    #[test]
+    fn merges_simctl_child_env_and_appends_dyld_insert_libraries() {
+        let spawn_env = SpawnEnv {
+            sim_label: "org.xsim.device.U.launchd_sim".to_owned(),
+            overlay_darwin: "/Volumes/SystemRoot/var/lib/xsim/overlay".to_owned(),
+            helpers_darwin: "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers".to_owned(),
+            liblaunch_sim:
+                "/Volumes/SystemRoot/var/lib/xsim/overlay/usr/lib/system/host/liblaunch_sim.dylib"
+                    .to_owned(),
+            data_darwin: "/Volumes/SystemRoot/var/lib/xsim/session/device/data".to_owned(),
+            logs_darwin: "/Volumes/SystemRoot/var/lib/xsim/session/logs".to_owned(),
+            env: BTreeMap::from([
+                ("A_KEY".to_owned(), "1".to_owned()),
+                (
+                    "DYLD_INSERT_LIBRARIES".to_owned(),
+                    "/base/libA.dylib".to_owned(),
+                ),
+            ]),
+        };
+        let extra = BTreeMap::from([
+            (
+                "DYLD_INSERT_LIBRARIES".to_owned(),
+                "/extra/libB.dylib".to_owned(),
+            ),
+            (
+                "DYLD_FRAMEWORK_PATH".to_owned(),
+                "/tmp/Frameworks".to_owned(),
+            ),
+            ("A_KEY".to_owned(), "2".to_owned()),
+        ]);
+        let (_bin, merged_argv) = build_exec_spawn_argv_with_env(
+            ContainerEngine::Podman,
+            "xsim-simctl-123",
+            &spawn_env,
+            "/out.log",
+            "/err.log",
+            "/Developer/usr/bin/xctest",
+            &[],
+            &extra,
+        );
+        assert!(
+            merged_argv
+                .contains(&"DYLD_INSERT_LIBRARIES=/base/libA.dylib:/extra/libB.dylib".to_owned())
+        );
+        assert!(merged_argv.contains(&"DYLD_FRAMEWORK_PATH=/tmp/Frameworks".to_owned()));
+        assert!(merged_argv.contains(&"A_KEY=2".to_owned()));
     }
 }

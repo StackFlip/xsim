@@ -50,8 +50,10 @@ WRAP(getfsstat64,(void *b,int n,int flags),xsim_identity_getfsstat(b,(size_t)n,f
 /* The known CSI public metadata route. */
 extern long xsim_sys_getattrlist(const char *,const void *,void *,size_t,unsigned long);
 extern long xsim_sys_getattrlistat(int,const char *,const void *,void *,size_t,unsigned long);
+extern long xsim_sys_fgetattrlist(int,const void *,void *,size_t,unsigned long);
 WRAP(getattrlist,(const char *p,const void *a,void *b,size_t n,unsigned long o),xsim_sys_getattrlist(p,a,b,n,o))
 WRAP(getattrlistat,(int f,const char *p,const void *a,void *b,size_t n,unsigned long o),xsim_sys_getattrlistat(f,p,a,b,n,o))
+WRAP(fgetattrlist,(int f,const void *a,void *b,size_t n,unsigned long o),xsim_sys_fgetattrlist(f,a,b,n,o))
 extern long original_fsgetpath(char *,size_t,const void *,uint64_t) __asm__("_fsgetpath");
 long xsim_identity_public_fsgetpath(char *b,size_t n,const void *fsid,uint64_t objid) {
  long value=xsim_identity_fsgetpath(b,n,fsid,objid);

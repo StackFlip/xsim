@@ -21,6 +21,7 @@ REPO_ROOT = RUNTIME_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from runtime.adhoc_codesign import sign_macho_adhoc  # noqa: E402
 from runtime.common import (  # noqa: E402
     CONTAINER_DYLD_CACHE_MOUNT,
     CONTAINER_PREPARED_MOUNT,
@@ -1033,6 +1034,132 @@ def compile_spawn_stdio_bridge(
     }
 
 
+APPCTL_ENTITLEMENTS: dict[str, object] = {
+    "com.apple.frontboard.launchapplications": True,
+    "com.apple.frontboard.shutdown": True,
+    "com.apple.lsapplicationworkspace.rebuildappdatabases": True,
+    "com.apple.multitasking.termination": True,
+    "com.apple.private.MobileContainerManager.allowed": True,
+    "com.apple.private.MobileInstallationHelperService.InstallDaemonOpsEnabled": True,
+    "com.apple.private.MobileInstallationHelperService.allowed": True,
+    "com.apple.private.coreservices.can-register-install-results": True,
+    "com.apple.private.mobileinstall.allowedSPI": [
+        "Install",
+        "InstallForLaunchServices",
+        "Uninstall",
+        "UninstallForLaunchServices",
+        "Lookup",
+        "Browse",
+        "CheckCapabilitiesMatch",
+        "StageForInstall",
+    ],
+    "com.apple.private.mobileinstall.upgrade-enabled": True,
+    "com.apple.private.security.storage.AppBundles": True,
+    "com.apple.private.uninstall.deletion": True,
+    "com.apple.runningboard.terminateprocess": True,
+    "com.apple.springboard.launchapplications": True,
+}
+
+
+def resolve_ios_sim_sdk(sdk_root: Path | None = None) -> Path | None:
+    """Locate local `iPhoneSimulator.sdk` when available on the build host."""
+    candidates: list[Path] = []
+    if sdk_root is not None:
+        candidates.append(sdk_root)
+    env_sdk = os.environ.get("XSIM_IOS_SDK", "").strip()
+    if env_sdk:
+        candidates.append(Path(env_sdk))
+    candidates.append(
+        Path.home()
+        / ".swiftpm"
+        / "swift-sdks"
+        / "darwin.artifactbundle"
+        / "Developer"
+        / "Platforms"
+        / "iPhoneSimulator.platform"
+        / "Developer"
+        / "SDKs"
+        / "iPhoneSimulator.sdk"
+    )
+    for cand in candidates:
+        if cand.is_dir() and (cand / "SDKSettings.plist").is_file():
+            return cand
+    return None
+
+
+def compile_appctl_bridge(
+    output_path: Path,
+    runtime_version: str = "26.5",
+    sdk_root: Path | None = None,
+) -> dict[str, object] | None:
+    """Compile and ad-hoc sign `runtime/xsim_appctl.m` for in-guest lifecycle control."""
+    sdk = resolve_ios_sim_sdk(sdk_root)
+    if sdk is None:
+        return None
+    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
+    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    src = REPO_ROOT / "runtime" / "xsim_appctl.m"
+    if not src.is_file():
+        raise FileNotFoundError(f"Missing xsim_appctl source: {src}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.exists():
+        os.chmod(output_path, 0o755)
+        output_path.unlink()
+    work = output_path.parent / f".work-{output_path.stem}"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        obj = work / "xsim_appctl.o"
+        subprocess.run(
+            [
+                clang,
+                "--target=x86_64-apple-ios17.0-simulator",
+                "-isysroot",
+                str(sdk),
+                "-fobjc-arc",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-c",
+                str(src),
+                "-o",
+                str(obj),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                lld,
+                "-arch",
+                "x86_64",
+                "-platform_version",
+                "ios-simulator",
+                "17.0",
+                runtime_version,
+                "-syslibroot",
+                str(sdk),
+                "-framework",
+                "Foundation",
+                "-lobjc",
+                "-lSystem",
+                "-o",
+                str(output_path),
+                str(obj),
+            ],
+            check=True,
+        )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    sign_macho_adhoc(output_path, identifier="dev.stackflip.xsim-appctl", entitlements=APPCTL_ENTITLEMENTS)
+    os.chmod(output_path, 0o555)
+    return {
+        "path": str(output_path),
+        "sha256": sha256_file(output_path),
+    }
+
+
 def build_overlay(
     *,
     runtime_root: Path,
@@ -1205,6 +1332,12 @@ def prepare_runtime(
         out_dir / "bridges" / "XsimSpawnStdioSim.dylib",
         runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
     )
+    appctl_info = compile_appctl_bridge(
+        out_dir / "bridges" / "xsim-appctl",
+        runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
+    )
+    if appctl_info is not None:
+        bridges["appctl"] = appctl_info
     catalog_info = verify_and_install_catalog_v2(catalog_dir, out_dir / "catalog")
     overlay_info = build_overlay(
         runtime_root=resolved_rr,

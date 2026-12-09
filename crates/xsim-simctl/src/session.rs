@@ -14,7 +14,7 @@ use serde::Deserialize;
 use xsim_core::env::XsimPaths;
 use xsim_runtime::{
     CONTAINER_SESSION_MOUNT, ContainerEngine, DiscoveredRuntime, EMBEDDED_IN_CONTAINER_BOOT_PY,
-    PreparedSessionLaunch, SpawnEnv, build_exec_spawn_argv,
+    PreparedSessionLaunch, SpawnEnv, build_exec_spawn_argv, build_exec_spawn_argv_with_env,
 };
 
 use crate::store::{
@@ -738,6 +738,20 @@ pub fn screenshot_device(sock_path: &Path, output_path: &Path) -> Result<Option<
     Ok(None)
 }
 
+/// Extract child environment overrides prefixed with `SIMCTL_CHILD_`.
+#[must_use]
+pub fn extract_simctl_child_env(env_vars: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in env_vars {
+        if let Some(child_key) = k.strip_prefix("SIMCTL_CHILD_")
+            && !child_key.is_empty()
+        {
+            out.insert(child_key.to_owned(), v.clone());
+        }
+    }
+    out
+}
+
 /// Spawn `binary [args...]` inside the booted `launchd_sim` domain via `exec` + `bootstrap-runtime-launch`.
 ///
 /// # Errors
@@ -746,6 +760,19 @@ pub fn spawn_in_device(
     record: &SessionRecord,
     binary: &str,
     args: &[String],
+) -> Result<(i32, String, String), String> {
+    spawn_in_device_with_env(record, binary, args, &BTreeMap::new())
+}
+
+/// Spawn `binary [args...]` inside `launchd_sim` forwarding `child_env` variables.
+///
+/// # Errors
+/// Returns an error string when `spawn-env.json` is missing or OCI `exec` cannot run.
+pub fn spawn_in_device_with_env(
+    record: &SessionRecord,
+    binary: &str,
+    args: &[String],
+    child_env: &BTreeMap<String, String>,
 ) -> Result<(i32, String, String), String> {
     let spawn_env_path = record.session_dir.join("spawn-env.json");
     let spawn_text = fs::read_to_string(&spawn_env_path)
@@ -764,7 +791,7 @@ pub fn spawn_in_device(
     let out_darwin = format!("{}/{out_name}", spawn_env.logs_darwin);
     let err_darwin = format!("{}/{err_name}", spawn_env.logs_darwin);
 
-    let (prog, cmd_tokens) = build_exec_spawn_argv(
+    let (prog, cmd_tokens) = build_exec_spawn_argv_with_env(
         engine,
         &record.container_name,
         &spawn_env,
@@ -772,6 +799,7 @@ pub fn spawn_in_device(
         &err_darwin,
         binary,
         args,
+        child_env,
     );
     let res = Command::new(prog)
         .args(&cmd_tokens)
@@ -1012,6 +1040,64 @@ pub fn ensure_device_dir(dir: &Path, engine: ContainerEngine) -> Result<(), Stri
             dir.display()
         )),
     }
+}
+
+/// Copy `<app_path>` into `<device_data>/tmp/xsim-install-<nonce>/` and return `(host_stage_dir, darwin_app_path)`.
+///
+/// # Errors
+/// Returns an error string when `app_path` is invalid or staging fails on host and `podman unshare`.
+pub fn stage_bundle_for_appctl(
+    device_data_dir: &Path,
+    app_path: &Path,
+    engine: ContainerEngine,
+) -> Result<(PathBuf, String), String> {
+    if app_path.extension().and_then(|s| s.to_str()) != Some("app") || !app_path.is_dir() {
+        return Err(format!(
+            "invalid .app bundle path: `{}`",
+            app_path.display()
+        ));
+    }
+    let app_name = app_path
+        .file_name()
+        .ok_or_else(|| "app_path missing directory name".to_owned())?;
+    let nonce = format!("xsim-install-{}", now_nanos());
+    let stage_dir = device_data_dir.join("tmp").join(&nonce);
+    let staged_host = stage_dir.join(app_name);
+    if let Err(err) = install_bundle_on_host(&stage_dir, app_path, &staged_host) {
+        if engine == ContainerEngine::Podman {
+            podman_stage_tmp_bundle(app_path, &stage_dir)?;
+        } else {
+            return Err(err);
+        }
+    }
+    let darwin_path = format!(
+        "/Volumes/SystemRoot/var/lib/xsim/session/device/data/tmp/{nonce}/{}",
+        app_name.to_string_lossy()
+    );
+    Ok((stage_dir, darwin_path))
+}
+
+fn podman_stage_tmp_bundle(app_path: &Path, stage_dir: &Path) -> Result<(), String> {
+    let out = Command::new("podman")
+        .args([
+            "unshare",
+            "sh",
+            "-c",
+            "mkdir -p \"$2\" && cp -a \"$1\" \"$2/\" && chmod -R a+rX \"$2\" && chown -R 1000:1000 \"$2\"",
+            "_",
+        ])
+        .arg(app_path)
+        .arg(stage_dir)
+        .output()
+        .map_err(|e| format!("podman unshare stage `{}` failed: {e}", app_path.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "podman unshare stage into `{}` failed: {stderr}",
+            stage_dir.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Remove a user-installed application bundle by `CFBundleIdentifier`.
@@ -1255,5 +1341,25 @@ mod tests {
         assert_eq!(remove_dir_tree(&root, ContainerEngine::Podman), Ok(()));
         assert!(!root.exists());
         assert_eq!(remove_dir_tree(&root, ContainerEngine::Podman), Ok(()));
+    }
+
+    #[test]
+    fn extracts_simctl_child_env_prefix() {
+        let vars = BTreeMap::from([
+            ("HOME".to_owned(), "/home/dev".to_owned()),
+            ("SIMCTL_CHILD_".to_owned(), "ignored".to_owned()),
+            (
+                "SIMCTL_CHILD_DYLD_FRAMEWORK_PATH".to_owned(),
+                "/tmp/fw".to_owned(),
+            ),
+            ("SIMCTL_CHILD_FOO".to_owned(), "bar".to_owned()),
+        ]);
+        let child = extract_simctl_child_env(&vars);
+        assert_eq!(child.len(), 2);
+        assert_eq!(
+            child.get("DYLD_FRAMEWORK_PATH").map(String::as_str),
+            Some("/tmp/fw")
+        );
+        assert_eq!(child.get("FOO").map(String::as_str), Some("bar"));
     }
 }

@@ -29,6 +29,7 @@ SOURCE_BINDING_MAP: dict[str, str] = {
     "XSIM_ATFD_POINTER_DELTA": "xsim_raw_atfd",
     "XSIM_UNEXPAND_POINTER_DELTA": "xsim_raw_vchroot_unexpand",
     "XSIM_GETATTRLISTAT_POINTER_DELTA": "xsim_raw_sys_getattrlistat",
+    "XSIM_FGETATTRLIST_POINTER_DELTA": "xsim_raw_sys_fgetattrlist",
     "XSIM_ERRNO_POINTER_DELTA": "xsim_raw_errno_linux_to_bsd",
     "XSIM_ERRNO_DELTA": "xsim_raw_errno_linux_to_bsd",
     "XSIM_VOUCHER_POINTER_DELTA": "xsim_raw__libkernel_voucher_functions",

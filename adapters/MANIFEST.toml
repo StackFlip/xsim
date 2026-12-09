@@ -305,12 +305,12 @@ sha256 = "0c370d27002580bbfacca4b3d5f456a59143b6b82263818a0757c557e68203ff"
 [[files]]
 path = "kernel/filesystem.c"
 group = "kernel"
-sha256 = "2b8ceec9499f6307c544107a3fe65c6d792e286e0bbcbd2713a3fe65866d077c"
+sha256 = "71f6ffb93a88e0dc582af1ec38e45400398a8bd7bf5fbba483384f9de99d4965"
 
 [[files]]
 path = "kernel/filesystem_api_interpose.c"
 group = "kernel"
-sha256 = "54c0926e1ae8997a76c0835081d0b01a1796bd3f26ad5fcafe91e607a2bc9f36"
+sha256 = "b07f579374f00bf7f7bdeb0109db4817c8b35a616792cd00a24ffcd78648d8f9"
 
 [[files]]
 path = "kernel/filesystem_enumeration_bridge.c"

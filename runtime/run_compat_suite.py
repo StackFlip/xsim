@@ -23,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from runtime.adhoc_codesign import sign_macho_adhoc  # noqa: E402
 from runtime.frame_receiver import (  # noqa: E402
     XSIM_FRAME_BGRA,
     XSIM_FRAME_RGBA,
@@ -153,20 +154,44 @@ def compile_xnu_contract_probe(sdk_root: Path, output_path: Path, runtime_versio
 
 
 def build_smoke_test_app(sdk_root: Path, app_dir: Path, runtime_version: str = "26.5") -> Path:
-    """Compile a minimal unsigned x86_64 `.app` bundle for `simctl install/launch/uninstall` checks."""
+    """Compile and ad-hoc sign a minimal x86_64 UIKit `.app` bundle for `simctl` lifecycle checks."""
     clang = _find_tool(("clang-19", "clang"), ("/usr/lib/llvm-19/bin/clang-19", "/usr/lib/llvm-19/bin/clang"))
     lld = _find_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
     app_dir.mkdir(parents=True, exist_ok=True)
-    src = app_dir.parent / "mini_main.c"
+    src = app_dir.parent / "mini_main.m"
     obj = app_dir.parent / "mini_main.o"
     exe = app_dir / "CompatSmokeApp"
-    src.write_text('#include <stdio.h>\nint main(void) { puts("XSIM_SMOKE_APP_OK"); return 0; }\n', encoding="utf-8")
+    src.write_text(
+        "#import <UIKit/UIKit.h>\n"
+        "@interface XsimSmokeDelegate : UIResponder <UIApplicationDelegate>\n"
+        "@property (nonatomic, strong) UIWindow *window;\n"
+        "@end\n"
+        "@implementation XsimSmokeDelegate\n"
+        "- (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {\n"
+        "    (void)app; (void)opts;\n"
+        "    NSLog(@\"XSIM_SMOKE_APP_OK\");\n"
+        "    self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];\n"
+        "    UIViewController *vc = [UIViewController new];\n"
+        "    vc.view.backgroundColor = [UIColor systemTealColor];\n"
+        "    self.window.rootViewController = vc;\n"
+        "    [self.window makeKeyAndVisible];\n"
+        "    return YES;\n"
+        "}\n"
+        "@end\n"
+        "int main(int argc, char *argv[]) {\n"
+        "    @autoreleasepool {\n"
+        "        return UIApplicationMain(argc, argv, nil, NSStringFromClass([XsimSmokeDelegate class]));\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
     subprocess.run(
         [
             clang,
             "--target=x86_64-apple-ios17.0-simulator",
             "-isysroot",
             str(sdk_root),
+            "-fobjc-arc",
             "-O2",
             "-c",
             str(src),
@@ -186,6 +211,11 @@ def build_smoke_test_app(sdk_root: Path, app_dir: Path, runtime_version: str = "
             runtime_version,
             "-syslibroot",
             str(sdk_root),
+            "-framework",
+            "UIKit",
+            "-framework",
+            "Foundation",
+            "-lobjc",
             "-lSystem",
             "-o",
             str(exe),
@@ -195,14 +225,22 @@ def build_smoke_test_app(sdk_root: Path, app_dir: Path, runtime_version: str = "
     )
     src.unlink(missing_ok=True)
     obj.unlink(missing_ok=True)
+    sign_macho_adhoc(exe, identifier="dev.stackflip.CompatSmokeApp")
     os.chmod(exe, 0o755)
     info = {
-        "CFBundleIdentifier": "dev.stackflip.CompatSmokeApp",
-        "CFBundleName": "CompatSmokeApp",
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": "CompatSmokeApp",
         "CFBundleExecutable": "CompatSmokeApp",
-        "CFBundleVersion": "1.0",
+        "CFBundleIdentifier": "dev.stackflip.CompatSmokeApp",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "CompatSmokeApp",
+        "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": "1.0",
+        "CFBundleSupportedPlatforms": ["iPhoneSimulator"],
+        "CFBundleVersion": "1.0",
         "LSRequiresIPhoneOS": True,
+        "MinimumOSVersion": "17.0",
+        "UILaunchScreen": {},
     }
     (app_dir / "Info.plist").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML))
     return app_dir
@@ -832,7 +870,6 @@ def _collect_logs_for_audit(
 def _check_host_simctl_tier3_cases(xsim_bin: Path, env: dict[str, str], udid: str) -> list[dict[str, Any]]:
     checks = (
         ("simctl.tier3_openurl_exit2", ["simctl", "openurl", udid, "https://example.org"]),
-        ("simctl.tier3_terminate_exit2", ["simctl", "terminate", udid, "com.apple.Preferences"]),
         ("simctl.tier3_record_video_exit2", ["simctl", "io", udid, "recordVideo", "/tmp/unused.mov"]),
     )
     out: list[dict[str, Any]] = []
@@ -862,6 +899,9 @@ def _verify_smoke_app_lifecycle(xsim_bin: Path, env: dict[str, str], udid: str, 
         raise RuntimeError(
             f"simctl launch CompatSmokeApp failed ({launch.returncode}): {launch.stdout} {launch.stderr}"
         )
+    term = _run_xsim(xsim_bin, env, ["simctl", "terminate", udid, "dev.stackflip.CompatSmokeApp"], timeout=30)
+    if term.returncode != 0:
+        raise RuntimeError(f"simctl terminate failed ({term.returncode}): {term.stderr}")
     uninst = _run_xsim(xsim_bin, env, ["simctl", "uninstall", udid, "dev.stackflip.CompatSmokeApp"], timeout=60)
     if uninst.returncode != 0:
         raise RuntimeError(f"simctl uninstall failed ({uninst.returncode}): {uninst.stderr}")

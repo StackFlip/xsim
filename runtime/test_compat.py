@@ -17,7 +17,14 @@ REPO_ROOT = RUNTIME_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from runtime import in_container_boot, run_compat_suite, scan_ios_symbols  # noqa: E402
+from runtime import (  # noqa: E402
+    adhoc_codesign,
+    corpus_sources,
+    in_container_boot,
+    run_compat_suite,
+    run_third_party_corpus,
+    scan_ios_symbols,
+)
 
 BANNED_HOST_TOKENS = (
     "/home/" + "sal",
@@ -195,6 +202,12 @@ void* __bsd_syscall_table[600] = {
             "runtime/test_compat.py",
             "runtime/run_compat_suite.py",
             "runtime/xnu_contract_probe.m",
+            "runtime/adhoc_codesign.py",
+            "runtime/xsim_appctl.m",
+            "runtime/build_corpus.py",
+            "runtime/corpus_sources.py",
+            "runtime/run_third_party_corpus.py",
+            "runtime/corpus_manifest.json",
         ):
             content = (REPO_ROOT / rel).read_text(encoding="utf-8")
             for token in BANNED_HOST_TOKENS:
@@ -348,6 +361,140 @@ void* __bsd_syscall_table[600] = {
         self.assertGreater(run_compat_suite.compute_grid_lower_mad(home_grid, app_grid), 20.0)
         self.assertFalse(run_compat_suite._is_home_frame(home_grid, app_metrics, app_grid))
         self.assertTrue(run_compat_suite._is_app_open_frame(home_grid, app_metrics, app_grid)[0])
+
+    def test_adhoc_codesign_signs_and_resigns_with_entitlements(self) -> None:
+        raw_macho = _build_thin_x86_64_macho(["_NSLog"])
+        text_seg = struct.pack(
+            "<II16sQQQQiiii",
+            adhoc_codesign.LC_SEGMENT_64,
+            72,
+            b"__TEXT".ljust(16, b"\x00"),
+            0x100000000,
+            4096,
+            0,
+            4096,
+            5,
+            5,
+            0,
+            0,
+        )
+        linkedit_seg = struct.pack(
+            "<II16sQQQQiiii",
+            adhoc_codesign.LC_SEGMENT_64,
+            72,
+            b"__LINKEDIT".ljust(16, b"\x00"),
+            0x100001000,
+            4096,
+            4096,
+            0,
+            1,
+            1,
+            0,
+            0,
+        )
+        cmds = text_seg + linkedit_seg
+        header = struct.pack("<IIIIIIII", adhoc_codesign.MH_MAGIC_64, 0x01000007, 3, 2, 2, len(cmds), 0, 0)
+        padded = header + cmds + b"\x00" * (4096 - len(header) - len(cmds))
+        assert len(raw_macho) > 0
+        signed = adhoc_codesign.sign_macho_adhoc_bytes(
+            padded,
+            identifier="dev.stackflip.unit-test",
+            entitlements={"dev.stackflip.test": True},
+        )
+        magic, _cputype, _sub, _ft, ncmds, sizeofcmds, _fl, _res = struct.unpack_from("<IIIIIIII", signed, 0)
+        self.assertEqual(magic, adhoc_codesign.MH_MAGIC_64)
+        self.assertEqual(ncmds, 3)
+        cmd_id, cmd_sz, data_off, data_size = struct.unpack_from(
+            "<IIII", signed, 32 + sizeofcmds - adhoc_codesign._LINKEDIT_DATA_SIZE
+        )
+        self.assertEqual(cmd_id, adhoc_codesign.LC_CODE_SIGNATURE)
+        self.assertEqual(cmd_sz, 16)
+        self.assertEqual(data_off, 4096)
+        self.assertGreater(data_size, 112)
+        sb_magic, _sb_len, sb_count = struct.unpack_from(">III", signed, data_off)
+        self.assertEqual(sb_magic, adhoc_codesign.CSMAGIC_EMBEDDED_SIGNATURE)
+        self.assertEqual(sb_count, 2)
+        resigned = adhoc_codesign.sign_macho_adhoc_bytes(
+            signed,
+            identifier="dev.stackflip.unit-test",
+            entitlements={"dev.stackflip.test": True},
+        )
+        self.assertEqual(signed, resigned)
+
+    def test_corpus_manifest_integrity_and_specs_parity(self) -> None:
+        manifest = json.loads((REPO_ROOT / "runtime/corpus_manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["runtime_version"], "26.5")
+        apps = manifest["apps"]
+        self.assertEqual(len(apps), 36)
+        oss = [a for a in apps if a["category"] == "github-oss"]
+        fw = [a for a in apps if a["category"] == "framework-probe"]
+        self.assertEqual(len(oss), 20)
+        self.assertEqual(len(fw), 16)
+        for entry in oss:
+            self.assertRegex(entry["commit"], r"^[0-9a-f]{40}$")
+            for dep in entry.get("dependencies", []):
+                self.assertRegex(dep["commit"], r"^[0-9a-f]{40}$")
+        slugs = [a["slug"] for a in apps]
+        bundle_ids = [a["bundle_id"] for a in apps]
+        self.assertEqual(len(set(slugs)), 36)
+        self.assertEqual(len(set(bundle_ids)), 36)
+        self.assertEqual(set(slugs), set(corpus_sources.CORPUS_SPECS.keys()))
+
+    def test_merge_corpus_reports_builds_valid_schema(self) -> None:
+        bundled = [
+            {
+                "backend": "nvidia",
+                "apps": [{"name": "Calendar", "bundle_id": "com.apple.mobilecal", "opened": True}],
+            },
+            {
+                "backend": "lavapipe",
+                "apps": [{"name": "Calendar", "bundle_id": "com.apple.mobilecal", "opened": True}],
+            },
+        ]
+        third = [
+            {
+                "backend": "nvidia",
+                "apps": [
+                    {
+                        "name": "Collections",
+                        "bundle_id": "dev.stackflip.corpus.swift-collections",
+                        "category": "github-oss",
+                        "tier1_passed": True,
+                        "xctest_passed": True,
+                        "blocking_refusals": 0,
+                    }
+                ],
+            },
+            {
+                "backend": "lavapipe",
+                "apps": [
+                    {
+                        "name": "Metal Probe",
+                        "bundle_id": "dev.stackflip.corpus.fw-metal",
+                        "category": "framework-probe",
+                        "tier1_passed": True,
+                        "xctest_passed": False,
+                        "blocking_refusals": 0,
+                    }
+                ],
+            },
+        ]
+        merged = run_third_party_corpus.merge_corpus_reports(bundled_reports=bundled, third_party_reports=third)
+        self.assertEqual(merged["runtime_version"], "26.5")
+        self.assertEqual(merged["backends"], ["nvidia", "lavapipe"])
+        self.assertEqual(merged["bundled_apps_passed"], 2)
+        self.assertEqual(merged["bundled_apps_total"], 2)
+        self.assertEqual(merged["third_party_apps_passed"], 2)
+        self.assertEqual(merged["third_party_apps_total"], 2)
+        self.assertEqual(merged["xctest_suites_passed"], 1)
+        self.assertEqual(merged["xctest_suites_total"], 2)
+        self.assertEqual(len(merged["entries"]), 4)
+        self.assertEqual(merged["entries"][0]["category"], "bundled")
+        for row in merged["entries"]:
+            self.assertEqual(
+                set(row.keys()),
+                {"name", "bundle_id", "category", "backend", "tier1_passed", "xctest_passed", "blocking_refusals"},
+            )
 
 
 if __name__ == "__main__":
