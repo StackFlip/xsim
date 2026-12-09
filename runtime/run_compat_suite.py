@@ -169,7 +169,7 @@ def build_smoke_test_app(sdk_root: Path, app_dir: Path, runtime_version: str = "
         "@implementation XsimSmokeDelegate\n"
         "- (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {\n"
         "    (void)app; (void)opts;\n"
-        "    NSLog(@\"XSIM_SMOKE_APP_OK\");\n"
+        '    NSLog(@"XSIM_SMOKE_APP_OK");\n'
         "    self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];\n"
         "    UIViewController *vc = [UIViewController new];\n"
         "    vc.view.backgroundColor = [UIColor systemTealColor];\n"

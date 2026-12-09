@@ -365,12 +365,8 @@ def _run_one_corpus_item(
             installed = True
 
         if tier1_ok:
-            cont_app = _run_xsim(
-                xsim_bin, env, ["simctl", "get_app_container", udid, bundle_id, "app"], timeout=30
-            )
-            cont_data = _run_xsim(
-                xsim_bin, env, ["simctl", "get_app_container", udid, bundle_id, "data"], timeout=30
-            )
+            cont_app = _run_xsim(xsim_bin, env, ["simctl", "get_app_container", udid, bundle_id, "app"], timeout=30)
+            cont_data = _run_xsim(xsim_bin, env, ["simctl", "get_app_container", udid, bundle_id, "data"], timeout=30)
             app_container = cont_app.stdout.strip()
             data_container = cont_data.stdout.strip()
             if cont_app.returncode != 0 or not app_container or not Path(app_container).is_dir():
@@ -426,9 +422,7 @@ def _run_one_corpus_item(
             mean_luma = float(shm_m.get("mean_luma", 0.0))
             if not rendered_ok or shm_g is None:
                 tier1_ok = False
-                notes.append(
-                    f"frame timeout nonblack={nonblack_frac} mad_home={mad_vs_home} mad_prev={mad_vs_prev}"
-                )
+                notes.append(f"frame timeout nonblack={nonblack_frac} mad_home={mad_vs_home} mad_prev={mad_vs_prev}")
             else:
                 next_prev_grid = shm_g
 
@@ -674,9 +668,7 @@ def run_third_party_backend(
     finally:
         if container_name is not None and not logs_collected:
             with contextlib.suppress(Exception):
-                _collect_logs_for_audit(
-                    state_dir, udid, engine, container_name, logs_dir, include_container_logs=True
-                )
+                _collect_logs_for_audit(state_dir, udid, engine, container_name, logs_dir, include_container_logs=True)
         _run_xsim(xsim_bin, env, ["simctl", "shutdown", udid], timeout=30)
         _run_xsim(xsim_bin, env, ["simctl", "delete", udid], timeout=60)
 

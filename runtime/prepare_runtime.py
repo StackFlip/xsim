@@ -270,9 +270,7 @@ def build_runtime_ino_index(
             with out_path.open("rb") as fh:
                 hdr_bytes = fh.read(header_struct.size)
             if len(hdr_bytes) == header_struct.size:
-                magic, version, reserved, cached_root_ino, count, strings_bytes = header_struct.unpack(
-                    hdr_bytes
-                )
+                magic, version, reserved, cached_root_ino, count, strings_bytes = header_struct.unpack(hdr_bytes)
                 expected_bytes = header_struct.size + count * rec_struct.size + strings_bytes
                 if (
                     magic == INO_INDEX_MAGIC
@@ -352,8 +350,7 @@ def verify_coresim_root(coresim_root: Path, device_profile: Path | None) -> dict
         / "Platforms/iphoneos/Library/Frameworks/SimulatorHID.framework"
     )
     coresim_info = (
-        coresim_root
-        / "Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/Info.plist"
+        coresim_root / "Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/Info.plist"
     )
     for required in (host_sfb, sim_sfb, coresim_info):
         if not required.is_file():
@@ -917,9 +914,7 @@ def pkg_config_flags(package: str) -> list[str]:
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(
-            f"pkg-config failed for {package} ({proc.returncode}): {proc.stderr.strip()}"
-        )
+        raise RuntimeError(f"pkg-config failed for {package} ({proc.returncode}): {proc.stderr.strip()}")
     return shlex.split(proc.stdout)
 
 
@@ -1329,9 +1324,7 @@ def prepare_runtime(
         sim_system_dir=Path(str(toolchain["sim_system"])),
         bridges_dir=out_dir / "bridges",
     )
-    bridges["iokit_power_bridge"] = compile_iokit_power_bridge(
-        out_dir / "bridges" / "iokit-power-bridge"
-    )
+    bridges["iokit_power_bridge"] = compile_iokit_power_bridge(out_dir / "bridges" / "iokit-power-bridge")
     bridges["spawn_stdio_sim"] = compile_spawn_stdio_bridge(
         out_dir / "bridges" / "XsimSpawnStdioSim.dylib",
         runtime_version=str(sys_ver.get("ProductVersion", "26.5")),

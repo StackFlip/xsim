@@ -71,9 +71,7 @@ class PackagingTests(unittest.TestCase):
         bad_ldd = ok_ldd + "\n\tlibvulkan.so.1 => /lib/x86_64-linux-gnu/libvulkan.so.1 (0x00007f05)\n"
         bad_libs = build_release.parse_ldd_libs(bad_ldd)
         bad_disallowed = [
-            name
-            for name in bad_libs
-            if not any(name.startswith(pref) for pref in build_release.ALLOWED_LDD_PREFIXES)
+            name for name in bad_libs if not any(name.startswith(pref) for pref in build_release.ALLOWED_LDD_PREFIXES)
         ]
         self.assertEqual(bad_disallowed, ["libvulkan.so.1"])
 

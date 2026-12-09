@@ -23,6 +23,7 @@ from runtime import (  # noqa: E402
     in_container_boot,
     run_compat_suite,
     run_multifs_matrix,
+    run_stage_a_parity,
     run_third_party_corpus,
     scan_ios_symbols,
 )
@@ -313,13 +314,19 @@ void* __bsd_syscall_table[600] = {
             self.assertGreater(run_compat_suite.compute_grid_mad(grey[1], colorful[1]), 5.0)
 
     def test_ensure_device_data_and_deferred_daemon_set(self) -> None:
-        expected_deferred = {
-            "com.apple.FileCoordination",
+        expected_core = {
+            "com.apple.systemstatusd",
+            "com.apple.iconservices.iconservicesagent",
             "com.apple.PosterBoard",
             "com.apple.pluginkit.pkd",
+            "com.apple.FileCoordination",
+            "com.apple.configd_sim",
+            "com.apple.trustd",
+            "com.apple.distnoted.xpc.daemon",
             "com.apple.geod",
+        }
+        expected_deferred = {
             "com.apple.assetsd",
-            "com.apple.nanoregistryd",
             "com.apple.tccd",
             "com.apple.pasteboard.pasted",
             "com.apple.contactsd",
@@ -327,20 +334,50 @@ void* __bsd_syscall_table[600] = {
             "com.apple.accountsd",
             "com.apple.searchd",
         }
-        self.assertEqual(len(in_container_boot.DEFERRED_SYMLINK_JOBS), 12)
+        expected_full_only = (
+            "com.apple.chronod",
+            "com.apple.locationd",
+            "com.apple.navd",
+            "com.apple.nanoregistryd",
+            "com.apple.swcd",
+            "com.apple.dmd",
+            "com.apple.AppSSODaemon",
+            "com.apple.Safari.SafeBrowsing.Service",
+            "com.apple.fontservicesd",
+            "com.apple.TextInput.kbd",
+            "com.apple.webprivacyd",
+            "com.apple.Safari.History",
+            "com.apple.managedconfiguration.profiled",
+        )
+        self.assertEqual(set(in_container_boot.CORE_SYMLINK_JOBS), expected_core)
+        self.assertEqual(len(in_container_boot.DEFERRED_SYMLINK_JOBS), 7)
         self.assertEqual(set(in_container_boot.DEFERRED_SYMLINK_JOBS), expected_deferred)
-        self.assertEqual(in_container_boot.FULL_ONLY_SYMLINK_JOBS, ("com.apple.chronod",))
+        self.assertEqual(in_container_boot.FULL_ONLY_SYMLINK_JOBS, expected_full_only)
+        self.assertIn("var/db/lsd", in_container_boot.DEVICE_DATA_DIRS)
 
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "data"
             in_container_boot.ensure_device_data(data_dir)
             in_container_boot.ensure_device_data(data_dir)
+            self.assertTrue((data_dir / "var/db/lsd").is_dir())
+
+            for writable_rel in (
+                "private/var/protected/trustd",
+                "private/var/protected/trustd/private",
+                "Library/Keychains",
+                "Library/Keychains/Analytics",
+                "Library/Caches/locationd",
+                "private/var/root/Library/Caches/locationd",
+                "private/var/db/locationd",
+                "Library/Caches/GeoServices",
+                "Library/Caches/GeoServices/Navd",
+            ):
+                self.assertEqual((data_dir / writable_rel).stat().st_mode & 0o777, 0o777, writable_rel)
 
             prefs = data_dir / "Library/Preferences"
-            migration = plistlib.loads((prefs / "com.apple.migration.plist").read_bytes())
             support = plistlib.loads((prefs / "com.apple.assistant.support.plist").read_bytes())
             backedup = plistlib.loads((prefs / "com.apple.assistant.backedup.plist").read_bytes())
-            self.assertEqual(migration, {"LastSystemVersion": "20A1"})
+            self.assertFalse((prefs / "com.apple.migration.plist").exists())
             self.assertFalse(support["Assistant Enabled"])
             self.assertEqual(support["Offline Dictation Status"], {})
             self.assertEqual(backedup, {"Session Language": "en-US"})
@@ -518,6 +555,118 @@ void* __bsd_syscall_table[600] = {
         self.assertEqual(
             run_multifs_matrix.parse_mount_point("Mounted /dev/loop14 at /media/dev/xsimxfs."),
             Path("/media/dev/xsimxfs"),
+        )
+
+    def test_stage_a_parity_helpers_and_17_app_inventory(self) -> None:
+        self.assertEqual(len(run_compat_suite.PAGE1_BUNDLED_APPS), 10)
+        self.assertEqual(len(run_stage_a_parity.PAGE2_BUNDLED_APPS), 7)
+        all_bids = [row[2] for row in run_compat_suite.PAGE1_BUNDLED_APPS] + [
+            row[2] for row in run_stage_a_parity.PAGE2_BUNDLED_APPS
+        ]
+        self.assertEqual(len(set(all_bids)), 17)
+        self.assertEqual(run_stage_a_parity.encode_input_packet(5, 0xE3, 1), b"\x05\x00\x00\xe3\x00\x01")
+        self.assertFalse(
+            run_stage_a_parity.is_full_wallpaper_metrics(
+                {"nonblack_frac": 0.35, "colorful_frac": 0.01, "mean_luma": 55}
+            )
+        )
+        self.assertTrue(
+            run_stage_a_parity.is_full_wallpaper_metrics(
+                {"nonblack_frac": 0.99, "colorful_frac": 0.74, "mean_luma": 120}
+            )
+        )
+
+    def test_stage_a_modal_ocr_detectors(self) -> None:
+        header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+        maps_tsv = header + "\n".join(
+            [
+                "5\t1\t1\t1\t2\t1\t197\t813\t127\t39\t96\tAllow",
+                "5\t1\t1\t1\t2\t2\t341\t815\t173\t45\t76\t“Maps”",
+                "5\t1\t1\t1\t3\t2\t317\t878\t211\t40\t95\tlocation?",
+                "5\t1\t1\t1\t9\t1\t455\t1360\t124\t39\t96\tAllow",
+                "5\t1\t1\t1\t9\t2\t595\t1361\t120\t38\t96\tOnce",
+                "5\t1\t1\t1\t10\t1\t324\t1528\t124\t39\t96\tAllow",
+                "5\t1\t1\t1\t10\t2\t463\t1527\t128\t40\t96\tWhile",
+                "5\t1\t1\t1\t10\t3\t609\t1527\t128\t49\t96\tUsing",
+                "5\t1\t1\t1\t11\t1\t430\t1696\t140\t39\t96\tDon’t",
+                "5\t1\t1\t1\t11\t2\t593\t1696\t125\t39\t96\tAllow",
+                "5\t1\t1\t1\t14\t1\t350\t2173\t156\t38\t96\tEnable",
+                "5\t1\t1\t1\t14\t2\t523\t2172\t299\t39\t96\tNotifications",
+                "5\t1\t1\t1\t15\t1\t486\t2322\t81\t37\t96\tNot",
+                "5\t1\t1\t1\t15\t2\t584\t2322\t102\t37\t96\tNow",
+            ]
+        )
+        loc_pt = run_stage_a_parity._detect_location_permission_target(
+            Path("unused.png"), tsv_data=(1170, 2532, maps_tsv)
+        )
+        self.assertIsNotNone(loc_pt)
+        assert loc_pt is not None
+        self.assertAlmostEqual(loc_pt[0], (324 + 737) / (2 * 1170), places=3)
+        self.assertAlmostEqual(loc_pt[1], (1527 + 1576) / (2 * 2532), places=3)
+
+        not_now_pt = run_stage_a_parity._detect_not_now_target(
+            Path("unused.png"), tsv_data=(1170, 2532, maps_tsv)
+        )
+        self.assertIsNotNone(not_now_pt)
+        assert not_now_pt is not None
+        self.assertAlmostEqual(not_now_pt[0], (486 + 686) / (2 * 1170), places=3)
+        self.assertAlmostEqual(not_now_pt[1], (2322 + 2359) / (2 * 2532), places=3)
+
+        # Reject Don't Allow and Enable Notifications when positive buttons are absent.
+        negative_tsv = header + "\n".join(
+            [
+                "5\t1\t1\t1\t2\t1\t197\t813\t127\t39\t96\tAllow",
+                "5\t1\t1\t1\t2\t2\t341\t815\t173\t45\t76\tMaps",
+                "5\t1\t1\t1\t3\t2\t317\t878\t211\t40\t95\tlocation?",
+                "5\t1\t1\t1\t11\t1\t430\t1696\t140\t39\t96\tDon’t",
+                "5\t1\t1\t1\t11\t2\t593\t1696\t125\t39\t96\tAllow",
+                "5\t1\t1\t1\t14\t1\t350\t2173\t156\t38\t96\tEnable",
+                "5\t1\t1\t1\t14\t2\t523\t2172\t299\t39\t96\tNotifications",
+            ]
+        )
+        self.assertIsNone(
+            run_stage_a_parity._detect_location_permission_target(
+                Path("unused.png"), tsv_data=(1170, 2532, negative_tsv)
+            )
+        )
+        self.assertIsNone(
+            run_stage_a_parity._detect_not_now_target(
+                Path("unused.png"), tsv_data=(1170, 2532, negative_tsv)
+            )
+        )
+
+        widget_tsv = header + "\n".join(
+            [
+                "5\t1\t1\t1\t1\t1\t200\t1050\t120\t36\t96\tAllow",
+                "5\t1\t1\t1\t1\t2\t340\t1050\t140\t36\t96\twidgets",
+                "5\t1\t1\t1\t1\t3\t500\t1050\t140\t36\t96\tlocation",
+                "5\t1\t1\t2\t2\t1\t240\t1460\t210\t40\t96\tDon't",
+                "5\t1\t1\t2\t2\t2\t460\t1460\t110\t40\t96\tAllow",
+                "5\t1\t1\t2\t2\t3\t760\t1460\t130\t40\t96\tAllow",
+            ]
+        )
+        widget_pt = run_stage_a_parity._detect_widget_location_alert_target(
+            Path("unused.png"), tsv_data=(1170, 2532, widget_tsv)
+        )
+        self.assertIsNotNone(widget_pt)
+        assert widget_pt is not None
+        self.assertAlmostEqual(widget_pt[0], (760 + 890) / (2 * 1170), places=3)
+        self.assertAlmostEqual(widget_pt[1], (1460 + 1500) / (2 * 2532), places=3)
+
+        # Reject widget alert when only Don't Allow exists in the right-side/bottom band.
+        widget_neg_tsv = header + "\n".join(
+            [
+                "5\t1\t1\t1\t1\t1\t200\t1050\t120\t36\t96\tAllow",
+                "5\t1\t1\t1\t1\t2\t340\t1050\t140\t36\t96\twidgets",
+                "5\t1\t1\t1\t1\t3\t500\t1050\t140\t36\t96\tlocation",
+                "5\t1\t1\t2\t2\t1\t700\t1460\t110\t40\t96\tDon't",
+                "5\t1\t1\t2\t2\t2\t820\t1460\t110\t40\t96\tAllow",
+            ]
+        )
+        self.assertIsNone(
+            run_stage_a_parity._detect_widget_location_alert_target(
+                Path("unused.png"), tsv_data=(1170, 2532, widget_neg_tsv)
+            )
         )
 
 

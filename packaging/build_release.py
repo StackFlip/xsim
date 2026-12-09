@@ -172,9 +172,11 @@ def _add_deterministic_file(tf: tarfile.TarFile, arcname: str, src: Path, mode: 
 def _write_deterministic_tar_gz(entries: list[tuple[str, Path, int]], out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
-    with tmp_path.open("wb") as raw_out, gzip.GzipFile(
-        filename="", mode="wb", fileobj=raw_out, mtime=0
-    ) as gz, tarfile.open(fileobj=gz, mode="w") as tf:
+    with (
+        tmp_path.open("wb") as raw_out,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         for arcname, src, mode in sorted(entries, key=lambda item: item[0]):
             _add_deterministic_file(tf, arcname, src, mode)
     tmp_path.replace(out_path)
@@ -482,9 +484,7 @@ def _load_podman_image_into_docker(local_tag: str, archive_diff_ids: list[str]) 
             raise RuntimeError(f"docker load failed (rc={load_rc}): {(load_err or load_out).strip()}")
 
     id_match = re.search(r"Loaded image ID:\s*(sha256:[0-9a-f]{64})", load_out)
-    tag_probe = subprocess.run(
-        ["docker", "image", "inspect", local_tag], capture_output=True, text=True, check=False
-    )
+    tag_probe = subprocess.run(["docker", "image", "inspect", local_tag], capture_output=True, text=True, check=False)
     if tag_probe.returncode != 0:
         if not id_match:
             raise RuntimeError(f"docker load succeeded but tag {local_tag} missing: {load_out}")

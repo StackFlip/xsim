@@ -11,6 +11,7 @@ import json
 import os
 import plistlib
 import signal
+import stat
 import struct
 import subprocess
 import time
@@ -26,6 +27,16 @@ CONTAINER_CORESIM_MOUNT = "/var/lib/xsim/coresim"
 CONTAINER_PREPARED_MOUNT = "/var/lib/xsim/prepared"
 CONTAINER_OVERLAY_MOUNT = "/var/lib/xsim/overlay"
 CONTAINER_DYLD_CACHE_MOUNT = "/var/lib/xsim/dyld-cache"
+
+CONFIGD_HOST_ADAPTER_LABEL = "org.xsim.configd-host"
+CONFIGD_HOST_BIN_CONTAINER = "/usr/local/libexec/xsim/networking/xsim_configd_host"
+MDNS_BRIDGE_BIN_CONTAINER = "/usr/local/libexec/xsim/networking/xsim_mdns_bridge"
+NETWORKING_L2_SYMLINK_JOBS = (
+    "com.apple.configd_sim",
+    "com.apple.trustd",
+    "com.apple.distnoted.xpc.daemon",
+    "com.apple.geod",
+)
 
 
 def darwin_path(container_path: str) -> str:
@@ -106,15 +117,14 @@ REWRITTEN_BASE_JOBS = (
 CORE_SYMLINK_JOBS = (
     "com.apple.systemstatusd",
     "com.apple.iconservices.iconservicesagent",
+    "com.apple.PosterBoard",
+    "com.apple.pluginkit.pkd",
+    "com.apple.FileCoordination",
+    *NETWORKING_L2_SYMLINK_JOBS,
 )
 
 DEFERRED_SYMLINK_JOBS = (
-    "com.apple.FileCoordination",
-    "com.apple.PosterBoard",
-    "com.apple.pluginkit.pkd",
-    "com.apple.geod",
     "com.apple.assetsd",
-    "com.apple.nanoregistryd",
     "com.apple.tccd",
     "com.apple.pasteboard.pasted",
     "com.apple.contactsd",
@@ -123,7 +133,21 @@ DEFERRED_SYMLINK_JOBS = (
     "com.apple.searchd",
 )
 
-FULL_ONLY_SYMLINK_JOBS = ("com.apple.chronod",)
+FULL_ONLY_SYMLINK_JOBS = (
+    "com.apple.chronod",
+    "com.apple.locationd",
+    "com.apple.navd",
+    "com.apple.nanoregistryd",
+    "com.apple.swcd",
+    "com.apple.dmd",
+    "com.apple.AppSSODaemon",
+    "com.apple.Safari.SafeBrowsing.Service",
+    "com.apple.fontservicesd",
+    "com.apple.TextInput.kbd",
+    "com.apple.webprivacyd",
+    "com.apple.Safari.History",
+    "com.apple.managedconfiguration.profiled",
+)
 
 UI_JOBS = (
     "com.apple.runningboardd",
@@ -134,6 +158,7 @@ UI_JOBS = (
 DEVICE_DATA_DIRS = (
     "tmp",
     "var/run",
+    "var/db/lsd",
     "Library/Logs",
     "Library/Logs/DiagnosticReports",
     "Library/Preferences/Logging",
@@ -232,10 +257,36 @@ def ensure_prefix_accounts(prefix: Path) -> list[str]:
     return updated
 
 
+def ensure_networking_writable_dirs(data_dir: Path) -> None:
+    """Ensure L2 networking/trustd/locationd directories stay traversable and writable across daemon UIDs."""
+    specs: tuple[tuple[str, int], ...] = (
+        ("private/var/protected/trustd/private", 2),
+        ("Library/Keychains/Analytics", 2),
+        ("Library/Caches/locationd", 1),
+        ("private/var/root/Library/Caches/locationd", 1),
+        ("private/var/db/locationd", 1),
+        ("Library/Caches/GeoServices/Navd", 2),
+    )
+    for rel, tail_writable_count in specs:
+        cur = data_dir
+        parts = Path(rel).parts
+        writable_start = len(parts) - tail_writable_count
+        for idx, part in enumerate(parts):
+            cur = cur / part
+            cur.mkdir(exist_ok=True)
+            if idx >= writable_start:
+                os.chmod(cur, 0o777)
+            else:
+                mode = stat.S_IMODE(cur.stat().st_mode)
+                if (mode & 0o755) != 0o755:
+                    os.chmod(cur, mode | 0o755)
+
+
 def ensure_device_data(data_dir: Path) -> None:
     """Create Simulator device data hierarchy and default preferences idempotently."""
     for rel in DEVICE_DATA_DIRS:
         (data_dir / rel).mkdir(parents=True, exist_ok=True)
+    ensure_networking_writable_dirs(data_dir)
     prefs_dir = data_dir / "Library/Preferences"
     prefs_dir.mkdir(parents=True, exist_ok=True)
     assistant_plists: tuple[tuple[str, dict[str, object]], ...] = (
@@ -252,10 +303,6 @@ def ensure_device_data(data_dir: Path) -> None:
         (
             "com.apple.assistant.backedup.plist",
             {"Session Language": "en-US"},
-        ),
-        (
-            "com.apple.migration.plist",
-            {"LastSystemVersion": "20A1"},
         ),
     )
     for filename, payload in assistant_plists:
@@ -523,13 +570,24 @@ def stage_boot_configurations(
 
     base_symlinks = list(CORE_SYMLINK_JOBS)
     if boot_profile == "full":
-        base_symlinks.extend(DEFERRED_SYMLINK_JOBS)
         base_symlinks.extend(FULL_ONLY_SYMLINK_JOBS)
-    else:
-        for label in DEFERRED_SYMLINK_JOBS:
-            write_symlink_job(deferred_jobs, label)
+    for label in DEFERRED_SYMLINK_JOBS:
+        write_symlink_job(deferred_jobs, label)
     for label in base_symlinks:
         write_symlink_job(config_jobs, label)
+
+    configd_host_plist = {
+        "Label": CONFIGD_HOST_ADAPTER_LABEL,
+        "ProgramArguments": [darwin_path(CONFIGD_HOST_BIN_CONTAINER)],
+        "RootedSimulatorPath": True,
+        "MachServices": {"com.apple.SystemConfiguration.configd": True},
+        "LimitLoadToSessionType": "System",
+        "StandardOutPath": f"{logs_darwin}/{CONFIGD_HOST_ADAPTER_LABEL}.stdout.log",
+        "StandardErrorPath": f"{logs_darwin}/{CONFIGD_HOST_ADAPTER_LABEL}.stderr.log",
+    }
+    configd_job_path = config_jobs / f"{CONFIGD_HOST_ADAPTER_LABEL}.plist"
+    configd_job_path.write_bytes(plistlib.dumps(configd_host_plist, sort_keys=False))
+    os.chmod(configd_job_path, 0o644)
 
     for label in UI_JOBS:
         ui_extra = {"XSIM_RUNTIME_HOST_INIT": "1"}
@@ -597,7 +655,7 @@ def stage_boot_configurations(
         "boot_profile": boot_profile,
         "self_env": self_env,
         "child_env": child_env,
-        "deferred_jobs": list(DEFERRED_SYMLINK_JOBS) if boot_profile == "fast" else [],
+        "deferred_jobs": list(DEFERRED_SYMLINK_JOBS),
     }
 
 
@@ -624,6 +682,45 @@ def wait_for_log_marker(log_path: Path, marker: str, timeout: float = 20.0) -> N
         time.sleep(0.01)
     tail = log_path.read_text(errors="replace")[-1000:] if log_path.is_file() else "<missing>"
     raise TimeoutError(f"Timed out waiting for {marker!r} in {log_path}; tail={tail!r}")
+
+
+def start_mdns_bridge(
+    socket_dir: Path,
+    logs_dir: Path,
+    timeout: float = 10.0,
+) -> subprocess.Popen[bytes] | None:
+    """Start in-container `xsim_mdns_bridge` listening on `<socket_dir>/mdns.sock` if packaged."""
+    bridge_bin = Path(MDNS_BRIDGE_BIN_CONTAINER)
+    if not bridge_bin.is_file():
+        return None
+    sock_path = socket_dir / "mdns.sock"
+    sock_path.unlink(missing_ok=True)
+    log_path = logs_dir / "mdns-bridge.log"
+    log_path.write_text("", encoding="utf-8")
+    proc = subprocess.Popen(
+        [str(bridge_bin), "--socket", str(sock_path), "--log", str(log_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            err_bytes = proc.stderr.read() if proc.stderr is not None else b""
+            err_text = err_bytes.decode("utf-8", errors="replace")
+            tail = log_path.read_text(errors="replace")[-1000:] if log_path.is_file() else ""
+            raise RuntimeError(f"xsim_mdns_bridge exited early rc={proc.returncode}: {err_text} {tail}".strip())
+        if (
+            log_path.is_file()
+            and "xsim-mdns-bridge ready " in log_path.read_text(errors="replace")
+            and sock_path.is_socket()
+        ):
+            return proc
+        time.sleep(0.05)
+    proc.terminate()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=2.0)
+    tail = log_path.read_text(errors="replace")[-1000:] if log_path.is_file() else ""
+    raise TimeoutError(f"Timed out waiting for xsim_mdns_bridge ready; tail={tail!r}")
 
 
 def start_host_services(
@@ -797,18 +894,18 @@ def start_host_services(
     return timings
 
 
-def _shm_has_home_ui(shm_path: Path) -> bool:
-    """Inspect latest `frames.shm` (`XSFR` v1) ring slot without external dependencies."""
+def _sample_shm_ratios(shm_path: Path) -> tuple[float, float, int] | None:
+    """Sample latest `frames.shm` (`XSFR` v1) ring slot returning `(nonblack_frac, colorful_frac, bucket_count)`."""
     if not shm_path.is_file():
-        return False
+        return None
     with contextlib.suppress(OSError, ValueError, struct.error):
         file_size = shm_path.stat().st_size
         if file_size < 64:
-            return False
+            return None
         with shm_path.open("rb") as fh:
             hdr = fh.read(64)
             if len(hdr) != 64:
-                return False
+                return None
             magic, ver, hdr_sz, slot_cnt, slot_cap, seq, slot, w, h, bpr, pix_fmt, payload_len, _ = struct.unpack(
                 "<IIIIQQIIIIIQI", hdr
             )
@@ -825,16 +922,16 @@ def _shm_has_home_ui(shm_path: Path) -> bool:
                 or payload_len > slot_cap
                 or pix_fmt not in (0x42475241, 0x52474241)
             ):
-                return False
+                return None
             slot_off = 64 + slot * slot_cap
             if slot_off + payload_len > file_size:
-                return False
+                return None
             fh.seek(slot_off)
             payload = fh.read(payload_len)
             if len(payload) != payload_len:
-                return False
-        step_y = max(1, min(32, h))
-        step_x = max(1, min(32, w))
+                return None
+        step_y = max(1, min(32, h // 16))
+        step_x = max(1, min(32, w // 16))
         mv = memoryview(payload)
         bgra = pix_fmt == 0x42475241
         total = 0
@@ -857,8 +954,28 @@ def _shm_has_home_ui(shm_path: Path) -> bool:
                 if hi - lo > 18:
                     colorful += 1
                 buckets.add(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4))
-        return total > 0 and (non_black / total) >= 0.002 and ((colorful / total) >= 0.005 or len(buckets) >= 16)
-    return False
+        if total <= 0:
+            return None
+        return non_black / total, colorful / total, len(buckets)
+    return None
+
+
+def _shm_has_home_ui(shm_path: Path) -> bool:
+    """Return True when the latest `frames.shm` slot looks like a rendered Home UI frame."""
+    sampled = _sample_shm_ratios(shm_path)
+    if sampled is None:
+        return False
+    non_black_frac, colorful_frac, bucket_count = sampled
+    return non_black_frac >= 0.002 and (colorful_frac >= 0.005 or bucket_count >= 16)
+
+
+def _shm_has_full_wallpaper(shm_path: Path) -> bool:
+    """Return True when the latest `frames.shm` slot shows settled full-screen wallpaper colors."""
+    sampled = _sample_shm_ratios(shm_path)
+    if sampled is None:
+        return False
+    non_black_frac, colorful_frac, _ = sampled
+    return non_black_frac >= 0.85 and colorful_frac >= 0.30
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -940,189 +1057,238 @@ def main(argv: Sequence[str] | None = None) -> int:
         host_home_dir,
     ):
         subprocess.run(["chown", "-R", "1000:1000", str(owned_root)], check=True)
+    ensure_networking_writable_dirs(data_dir)
     phases["prepare_stage_ms"] = round((time.monotonic() - t_start) * 1000.0, 2)
 
-    # 2. Prepare /private/var/tmp on host FS and start darlingserver
-    t_srv = time.monotonic()
-    prefix_tmp = prefix / "private/var/tmp"
-    prefix_tmp.mkdir(parents=True, exist_ok=True)
-    os.chmod(prefix_tmp, 0o1777)
-    res_srv = run_darling(prefix, "shell", "/usr/bin/true", check=False)
-    if res_srv.returncode != 0:
-        raise RuntimeError(f"darlingserver readiness check failed: rc={res_srv.returncode} err={res_srv.stderr!r}")
-    phases["darlingserver_ready_ms"] = round((time.monotonic() - t_srv) * 1000.0, 2)
+    # 2. Start L2 mDNS bridge, prepare /private/var/tmp on host FS, start darlingserver, and wire /var/run/mDNSResponder
+    mdns_proc = start_mdns_bridge(socket_dir, logs_dir)
+    try:
+        t_srv = time.monotonic()
+        prefix_tmp = prefix / "private/var/tmp"
+        prefix_tmp.mkdir(parents=True, exist_ok=True)
+        os.chmod(prefix_tmp, 0o1777)
+        res_srv = run_darling(prefix, "shell", "/usr/bin/true", check=False)
+        if res_srv.returncode != 0:
+            raise RuntimeError(f"darlingserver readiness check failed: rc={res_srv.returncode} err={res_srv.stderr!r}")
+        phases["darlingserver_ready_ms"] = round((time.monotonic() - t_srv) * 1000.0, 2)
 
-    # 3. Start host Mach receivers and load parent launchd_sim job in parallel
-    t_host = time.monotonic()
-    self_env = staged["self_env"]
-    assert isinstance(self_env, dict)
-
-    def _load_parent() -> float:
-        t_lp = time.monotonic()
-        res_load = run_darling(
-            prefix,
-            "shell",
-            "/bin/launchctl",
-            "load",
-            f"{staged['session_darwin']}/config/parent-job.plist",
-            check=False,
-        )
-        if res_load.returncode != 0:
-            raise RuntimeError(f"launchctl load parent-job failed: {res_load.stderr!r}")
-        return round((time.monotonic() - t_lp) * 1000.0, 2)
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        fut_host = pool.submit(
-            start_host_services,
-            prefix=prefix,
-            logs_dir=logs_dir,
-            logs_darwin=f"{staged['session_darwin']}/logs",
-            width=int(self_env["SIMULATOR_MAINSCREEN_WIDTH"]),
-            height=int(self_env["SIMULATOR_MAINSCREEN_HEIGHT"]),
-            scale=int(float(self_env["SIMULATOR_MAINSCREEN_SCALE"])),
-            refresh_centihz=args.refresh_centihz,
-            metal_socket_container=args.metal_socket,
-            debug_logs=args.debug_logs,
-        )
-        fut_parent = pool.submit(_load_parent)
-        host_svc_timings = fut_host.result()
-        phases["load_parent_ms"] = fut_parent.result()
-    phases["host_services_ms"] = round((time.monotonic() - t_host) * 1000.0, 2)
-
-    t_reg = time.monotonic()
-    liblaunch_sim = f"{staged['overlay_darwin']}/usr/lib/system/host/liblaunch_sim.dylib"
-    helpers_darwin = "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers"
-    res_reg = run_darling(
-        prefix,
-        "shell",
-        "/usr/bin/env",
-        "XSIM_BOOTSTRAP_REGISTRAR_EUID=1000",
-        f"{helpers_darwin}/bootstrap-host-rendezvous",
-        "register-parent",
-        liblaunch_sim,
-        str(staged["sim_label"]),
-        check=False,
-    )
-    if res_reg.returncode != 0:
-        raise RuntimeError(f"register-parent failed: {res_reg.stdout!r} {res_reg.stderr!r}")
-    phases["register_host_ms"] = round((time.monotonic() - t_reg) * 1000.0, 2)
-
-    t_imp = time.monotonic()
-    sorted_env = [f"{k}={v}" for k, v in sorted(self_env.items())]
-    res_imp = run_darling(
-        prefix,
-        "shell",
-        "/usr/bin/env",
-        "-i",
-        "XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1",
-        f"{helpers_darwin}/bootstrap-numeric-exec",
-        f"{helpers_darwin}/bootstrap-runtime-launch",
-        liblaunch_sim,
-        str(staged["sim_label"]),
-        str(staged["data_darwin"]),
-        f"{staged['session_darwin']}/logs/import.stdout.log",
-        f"{staged['session_darwin']}/logs/import.stderr.log",
-        f"{staged['overlay_darwin']}/bin/launchctl",
-        "bootstrap",
-        "system",
-        f"{staged['session_darwin']}/ui-config/jobs",
-        "--",
-        *sorted_env,
-        check=False,
-    )
-    if res_imp.returncode != 0:
-        raise RuntimeError(f"import-ui failed: {res_imp.stdout!r} {res_imp.stderr!r}")
-    phases["import_ui_ms"] = round((time.monotonic() - t_imp) * 1000.0, 2)
-    phases["total_in_container_launch_ms"] = round((time.monotonic() - t_start) * 1000.0, 2)
-
-    phases_file = session_dir / "boot-phases.json"
-    phases_file.write_text(
-        json.dumps(
-            {
-                "boot_profile": args.boot_profile,
-                "metal_enabled": metal_enabled,
-                "icons_cache_owned": icons_cache_owned,
-                "accounts_updated": accounts_updated,
-                "phases_ms": phases,
-                "host_services_ms": host_svc_timings,
-                "deferred_jobs": staged["deferred_jobs"],
-            },
-            indent=2,
-        )
-        + "\n"
-    )
-    os.chmod(phases_file, 0o644)
-    print("XSIM_BOOT_DISPATCHED", json.dumps(phases), flush=True)
-
-    stopping = False
-
-    def _on_signal(_signum: int, _frame: object) -> None:
-        nonlocal stopping
-        stopping = True
-
-    signal.signal(signal.SIGTERM, _on_signal)
-    signal.signal(signal.SIGINT, _on_signal)
-
-    home_ready_marker = session_dir / "home-ready"
-    deferred_loaded = False
-    poll_tick = 0
-    shm_path = socket_dir / "frames.shm"
-    while not stopping:
-        poll_tick += 1
-        if (
-            args.boot_profile == "fast"
-            and not deferred_loaded
-            and staged["deferred_jobs"]
-            and (home_ready_marker.is_file() or (poll_tick % 5 == 0 and _shm_has_home_ui(shm_path)))
-        ):
-            deferred_loaded = True
-            if not home_ready_marker.is_file():
-                with contextlib.suppress(OSError):
-                    home_ready_marker.write_text("1\n")
-            t_def = time.monotonic()
-            res_def = run_darling(
+        if mdns_proc is not None:
+            t_mdns = time.monotonic()
+            mdns_darwin = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock"
+            res_link = run_darling(
                 prefix,
                 "shell",
-                "/usr/bin/env",
-                "-i",
-                "XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1",
-                f"{helpers_darwin}/bootstrap-numeric-exec",
-                f"{helpers_darwin}/bootstrap-runtime-launch",
-                liblaunch_sim,
-                str(staged["sim_label"]),
-                str(staged["data_darwin"]),
-                f"{staged['session_darwin']}/logs/deferred.stdout.log",
-                f"{staged['session_darwin']}/logs/deferred.stderr.log",
-                f"{staged['overlay_darwin']}/bin/launchctl",
-                "bootstrap",
-                "system",
-                f"{staged['session_darwin']}/deferred-config/jobs",
-                "--",
-                *sorted_env,
+                "/bin/sh",
+                "-c",
+                (
+                    "mkdir -p /var/run /private/var/run "
+                    "&& rm -f /var/run/mDNSResponder /private/var/run/mDNSResponder "
+                    '&& ln -sf "$1" /var/run/mDNSResponder '
+                    '&& ln -sf "$1" /private/var/run/mDNSResponder'
+                ),
+                "_",
+                mdns_darwin,
                 check=False,
             )
-            phases["deferred_jobs_ms"] = round((time.monotonic() - t_def) * 1000.0, 2)
-            phases["deferred_rc"] = res_def.returncode
-            phases_file.write_text(
-                json.dumps(
-                    {
-                        "boot_profile": args.boot_profile,
-                        "metal_enabled": metal_enabled,
-                        "icons_cache_owned": icons_cache_owned,
-                        "accounts_updated": accounts_updated,
-                        "phases_ms": phases,
-                        "host_services_ms": host_svc_timings,
-                        "deferred_jobs": staged["deferred_jobs"],
-                    },
-                    indent=2,
-                )
-                + "\n"
-            )
-            os.chmod(phases_file, 0o644)
-        time.sleep(0.1)
+            if res_link.returncode != 0:
+                raise RuntimeError(f"link mDNSResponder failed: rc={res_link.returncode} err={res_link.stderr!r}")
+            phases["mdns_link_ms"] = round((time.monotonic() - t_mdns) * 1000.0, 2)
 
-    run_darling(prefix, "shutdown", env_extra={"XSIM_FAST_SHUTDOWN": "1"}, check=False)
-    return 0
+        # 3. Start host Mach receivers and load parent launchd_sim job in parallel
+        t_host = time.monotonic()
+        self_env = staged["self_env"]
+        assert isinstance(self_env, dict)
+
+        def _load_parent() -> float:
+            t_lp = time.monotonic()
+            res_load = run_darling(
+                prefix,
+                "shell",
+                "/bin/launchctl",
+                "load",
+                f"{staged['session_darwin']}/config/parent-job.plist",
+                check=False,
+            )
+            if res_load.returncode != 0:
+                raise RuntimeError(f"launchctl load parent-job failed: {res_load.stderr!r}")
+            return round((time.monotonic() - t_lp) * 1000.0, 2)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fut_host = pool.submit(
+                start_host_services,
+                prefix=prefix,
+                logs_dir=logs_dir,
+                logs_darwin=f"{staged['session_darwin']}/logs",
+                width=int(self_env["SIMULATOR_MAINSCREEN_WIDTH"]),
+                height=int(self_env["SIMULATOR_MAINSCREEN_HEIGHT"]),
+                scale=int(float(self_env["SIMULATOR_MAINSCREEN_SCALE"])),
+                refresh_centihz=args.refresh_centihz,
+                metal_socket_container=args.metal_socket,
+                debug_logs=args.debug_logs,
+            )
+            fut_parent = pool.submit(_load_parent)
+            host_svc_timings = fut_host.result()
+            phases["load_parent_ms"] = fut_parent.result()
+        phases["host_services_ms"] = round((time.monotonic() - t_host) * 1000.0, 2)
+
+        t_reg = time.monotonic()
+        liblaunch_sim = f"{staged['overlay_darwin']}/usr/lib/system/host/liblaunch_sim.dylib"
+        helpers_darwin = "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers"
+        res_reg = run_darling(
+            prefix,
+            "shell",
+            "/usr/bin/env",
+            "XSIM_BOOTSTRAP_REGISTRAR_EUID=1000",
+            f"{helpers_darwin}/bootstrap-host-rendezvous",
+            "register-parent",
+            liblaunch_sim,
+            str(staged["sim_label"]),
+            check=False,
+        )
+        if res_reg.returncode != 0:
+            raise RuntimeError(f"register-parent failed: {res_reg.stdout!r} {res_reg.stderr!r}")
+        phases["register_host_ms"] = round((time.monotonic() - t_reg) * 1000.0, 2)
+
+        t_imp = time.monotonic()
+        sorted_env = [f"{k}={v}" for k, v in sorted(self_env.items())]
+        res_imp = run_darling(
+            prefix,
+            "shell",
+            "/usr/bin/env",
+            "-i",
+            "XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1",
+            f"{helpers_darwin}/bootstrap-numeric-exec",
+            f"{helpers_darwin}/bootstrap-runtime-launch",
+            liblaunch_sim,
+            str(staged["sim_label"]),
+            str(staged["data_darwin"]),
+            f"{staged['session_darwin']}/logs/import.stdout.log",
+            f"{staged['session_darwin']}/logs/import.stderr.log",
+            f"{staged['overlay_darwin']}/bin/launchctl",
+            "bootstrap",
+            "system",
+            f"{staged['session_darwin']}/ui-config/jobs",
+            "--",
+            *sorted_env,
+            check=False,
+        )
+        if res_imp.returncode != 0:
+            raise RuntimeError(f"import-ui failed: {res_imp.stdout!r} {res_imp.stderr!r}")
+        phases["import_ui_ms"] = round((time.monotonic() - t_imp) * 1000.0, 2)
+        phases["total_in_container_launch_ms"] = round((time.monotonic() - t_start) * 1000.0, 2)
+
+        phases_file = session_dir / "boot-phases.json"
+        phases_file.write_text(
+            json.dumps(
+                {
+                    "boot_profile": args.boot_profile,
+                    "metal_enabled": metal_enabled,
+                    "networking_l2": mdns_proc is not None,
+                    "icons_cache_owned": icons_cache_owned,
+                    "accounts_updated": accounts_updated,
+                    "phases_ms": phases,
+                    "host_services_ms": host_svc_timings,
+                    "deferred_jobs": staged["deferred_jobs"],
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        os.chmod(phases_file, 0o644)
+        print("XSIM_BOOT_DISPATCHED", json.dumps(phases), flush=True)
+
+        stopping = False
+
+        def _on_signal(_signum: int, _frame: object) -> None:
+            nonlocal stopping
+            stopping = True
+
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+
+        home_ready_marker = session_dir / "home-ready"
+        deferred_loaded = False
+        home_seen_at: float | None = None
+        wallpaper_seen_at: float | None = None
+        poll_tick = 0
+        shm_path = socket_dir / "frames.shm"
+        while not stopping:
+            poll_tick += 1
+            if not deferred_loaded and staged["deferred_jobs"]:
+                if home_seen_at is None and (
+                    home_ready_marker.is_file() or (poll_tick % 5 == 0 and _shm_has_home_ui(shm_path))
+                ):
+                    home_seen_at = time.monotonic()
+                should_trigger = False
+                if home_seen_at is not None:
+                    if args.boot_profile == "fast":
+                        should_trigger = True
+                    else:
+                        if wallpaper_seen_at is None and poll_tick % 5 == 0 and _shm_has_full_wallpaper(shm_path):
+                            wallpaper_seen_at = time.monotonic()
+                        now_mono = time.monotonic()
+                        if (wallpaper_seen_at is not None and (now_mono - wallpaper_seen_at) >= 3.0) or (
+                            now_mono - home_seen_at
+                        ) >= 90.0:
+                            should_trigger = True
+                if should_trigger:
+                    deferred_loaded = True
+                    if not home_ready_marker.is_file():
+                        with contextlib.suppress(OSError):
+                            home_ready_marker.write_text("1\n")
+                    t_def = time.monotonic()
+                    res_def = run_darling(
+                        prefix,
+                        "shell",
+                        "/usr/bin/env",
+                        "-i",
+                        "XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1",
+                        f"{helpers_darwin}/bootstrap-numeric-exec",
+                        f"{helpers_darwin}/bootstrap-runtime-launch",
+                        liblaunch_sim,
+                        str(staged["sim_label"]),
+                        str(staged["data_darwin"]),
+                        f"{staged['session_darwin']}/logs/deferred.stdout.log",
+                        f"{staged['session_darwin']}/logs/deferred.stderr.log",
+                        f"{staged['overlay_darwin']}/bin/launchctl",
+                        "bootstrap",
+                        "system",
+                        f"{staged['session_darwin']}/deferred-config/jobs",
+                        "--",
+                        *sorted_env,
+                        check=False,
+                    )
+                    phases["deferred_jobs_ms"] = round((time.monotonic() - t_def) * 1000.0, 2)
+                    phases["deferred_rc"] = res_def.returncode
+                    phases_file.write_text(
+                        json.dumps(
+                            {
+                                "boot_profile": args.boot_profile,
+                                "metal_enabled": metal_enabled,
+                                "networking_l2": mdns_proc is not None,
+                                "icons_cache_owned": icons_cache_owned,
+                                "accounts_updated": accounts_updated,
+                                "phases_ms": phases,
+                                "host_services_ms": host_svc_timings,
+                                "deferred_jobs": staged["deferred_jobs"],
+                            },
+                            indent=2,
+                        )
+                        + "\n"
+                    )
+                    os.chmod(phases_file, 0o644)
+            time.sleep(0.1)
+
+        run_darling(prefix, "shutdown", env_extra={"XSIM_FAST_SHUTDOWN": "1"}, check=False)
+        return 0
+    finally:
+        if mdns_proc is not None and mdns_proc.poll() is None:
+            mdns_proc.terminate()
+            try:
+                mdns_proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                mdns_proc.kill()
+                mdns_proc.wait(timeout=2.0)
 
 
 if __name__ == "__main__":

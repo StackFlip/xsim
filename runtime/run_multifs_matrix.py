@@ -41,12 +41,7 @@ MOUNT_AT_RE = re.compile(r"\bat\s+(.+?)\.?\s*$")
 
 
 def _unescape_mountinfo_path(raw: str) -> str:
-    return (
-        raw.replace("\\040", " ")
-        .replace("\\011", "\t")
-        .replace("\\012", "\n")
-        .replace("\\134", "\\")
-    )
+    return raw.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
 
 
 def parse_mountinfo_fs_type(mountinfo: str, target: Path) -> str | None:
@@ -133,9 +128,7 @@ def _launch_app_with_retry(
         if last_rc == 0 and pid > 0:
             return pid, before_seq
         transient = (
-            "FBSOpenApplicationService" in last_err
-            or "FBSSystemService" in last_err
-            or "timeout" in last_err.lower()
+            "FBSOpenApplicationService" in last_err or "FBSSystemService" in last_err or "timeout" in last_err.lower()
         )
         if attempt < 2 and transient:
             print(f"[{cell_id}] retry launch {bundle_id} ({attempt + 1}/2) after transient FBS error", flush=True)
@@ -204,8 +197,7 @@ def run_portability_cell(
         loop_free_gib = shutil.disk_usage(state_dir).free / (1024**3)
         if loop_free_gib < 1.0:
             raise RuntimeError(
-                f"[{cell_id}] insufficient free space on loopback mount {state_dir}: "
-                f"{loop_free_gib:.2f} GiB < 1.00 GiB"
+                f"[{cell_id}] insufficient free space on loopback mount {state_dir}: {loop_free_gib:.2f} GiB < 1.00 GiB"
             )
 
     actual_fs = probe_filesystem_type(state_dir)
@@ -340,8 +332,7 @@ def run_portability_cell(
             home_warm_shot,
         )
         print(
-            f"[{cell_id}] ({actual_fs}/{engine}) warm boot={warm_boot_ms}ms "
-            f"app_mad={app_mad_home} nb={app_nonblack}",
+            f"[{cell_id}] ({actual_fs}/{engine}) warm boot={warm_boot_ms}ms app_mad={app_mad_home} nb={app_nonblack}",
             flush=True,
         )
 
@@ -546,9 +537,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "xsim_bin": str(args.xsim_bin.resolve()),
         "sample_app_slug": args.sample_slug,
         "sample_app_bundle_id": sample_bundle_id,
-        "all_passed": all(
-            bool(c["app_passed"] and c["audit_passed"] and c["delete_cleaned_dir"]) for c in cells
-        ),
+        "all_passed": all(bool(c["app_passed"] and c["audit_passed"] and c["delete_cleaned_dir"]) for c in cells),
         "cells": cells,
     }
     args.out_json.parent.mkdir(parents=True, exist_ok=True)

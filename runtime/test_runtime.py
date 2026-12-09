@@ -281,8 +281,19 @@ class RuntimeUnitTests(unittest.TestCase):
             )
             shm_file.write_bytes(xsfr_hdr + bytes(logo) + b"\x00" * (2 * cap))
             self.assertFalse(in_container_boot._shm_has_home_ui(shm_file))
+            self.assertFalse(in_container_boot._shm_has_full_wallpaper(shm_file))
             shm_file.write_bytes(xsfr_hdr + bytes(home) + b"\x00" * (2 * cap))
             self.assertTrue(in_container_boot._shm_has_home_ui(shm_file))
+            self.assertTrue(in_container_boot._shm_has_full_wallpaper(shm_file))
+            # Sparse colorful strip (12.5% of frame, no full wallpaper) passes home_ui but not full_wallpaper.
+            sparse_ui = bytearray(black)
+            for y in range(4):
+                for x in range(w):
+                    off = y * bpr + x * 4
+                    sparse_ui[off : off + 4] = bytes([0, 200, 220, 255])
+            shm_file.write_bytes(xsfr_hdr + bytes(sparse_ui) + b"\x00" * (2 * cap))
+            self.assertTrue(in_container_boot._shm_has_home_ui(shm_file))
+            self.assertFalse(in_container_boot._shm_has_full_wallpaper(shm_file))
 
         png = frame_receiver.encode_png(bytes(home), w, h, bpr, frame_receiver.XSIM_FRAME_BGRA)
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
@@ -483,7 +494,7 @@ class RuntimeUnitTests(unittest.TestCase):
             )
             deferred = staged["deferred_jobs"]
             assert isinstance(deferred, list)
-            self.assertEqual(len(deferred), 12)
+            self.assertEqual(len(deferred), 7)
             bp = plistlib.loads((sess_fast / "config/launchd_bootstrap.plist").read_bytes())
             self.assertEqual(bp["Bootstrap"]["Self"]["XSIM_RUNTIME_HOST_INIT"], "0")
             self.assertNotIn("XSIM_RUNTIME_HOST_INIT", bp["Bootstrap"]["Child"])
@@ -509,10 +520,27 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertEqual(sb["EnvironmentVariables"]["XSIM_RUNTIME_HOST_INIT"], "1")
             self.assertEqual(sb["EnvironmentVariables"]["OS_ACTIVITY_MODE"], "off")
             self.assertEqual(bp["Bootstrap"]["Child"]["OS_ACTIVITY_MODE"], "off")
-            self.assertTrue((sess_fast / "deferred-config/jobs/com.apple.PosterBoard.plist").is_symlink())
-            self.assertFalse((sess_fast / "config/jobs/com.apple.PosterBoard.plist").exists())
+            self.assertTrue((sess_fast / "config/jobs/com.apple.PosterBoard.plist").is_symlink())
+            self.assertTrue((sess_fast / "config/jobs/com.apple.configd_sim.plist").is_symlink())
+            self.assertTrue((sess_fast / "config/jobs/com.apple.trustd.plist").is_symlink())
+            self.assertTrue((sess_fast / "config/jobs/com.apple.distnoted.xpc.daemon.plist").is_symlink())
+            self.assertTrue((sess_fast / "config/jobs/com.apple.geod.plist").is_symlink())
+            self.assertTrue((sess_fast / "deferred-config/jobs/com.apple.tccd.plist").is_symlink())
+            self.assertFalse((sess_fast / "config/jobs/com.apple.tccd.plist").exists())
+            self.assertFalse((sess_fast / "deferred-config/jobs/com.apple.FileProvider.plist").exists())
+            self.assertFalse((sess_fast / "config/jobs/com.apple.FileProvider.plist").exists())
             self.assertFalse((sess_fast / "deferred-config/jobs/com.apple.chronod.plist").exists())
             self.assertFalse((sess_fast / "config/jobs/com.apple.chronod.plist").exists())
+            self.assertFalse((sess_fast / "config/jobs/com.apple.locationd.plist").exists())
+            self.assertFalse((sess_fast / "config/jobs/com.apple.navd.plist").exists())
+            cfg_host = plistlib.loads(
+                (sess_fast / "config/jobs" / f"{in_container_boot.CONFIGD_HOST_ADAPTER_LABEL}.plist").read_bytes()
+            )
+            self.assertEqual(cfg_host["MachServices"], {"com.apple.SystemConfiguration.configd": True})
+            self.assertEqual(
+                cfg_host["ProgramArguments"],
+                ["/Volumes/SystemRoot/usr/local/libexec/xsim/networking/xsim_configd_host"],
+            )
             spawn_env = json.loads((sess_fast / "spawn-env.json").read_text())
             self.assertEqual(spawn_env["sim_label"], staged["sim_label"])
             self.assertEqual(spawn_env["overlay_darwin"], staged["overlay_darwin"])
@@ -522,7 +550,7 @@ class RuntimeUnitTests(unittest.TestCase):
 
             sess_full = root / "sess-full"
             sess_full.mkdir()
-            in_container_boot.stage_boot_configurations(
+            staged_full = in_container_boot.stage_boot_configurations(
                 session_dir=sess_full,
                 runtime_root=rr,
                 coresim_root=cs,
@@ -537,6 +565,16 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertIn("DYLD_INSERT_LIBRARIES", bp_full["Bootstrap"]["Self"])
             self.assertNotIn("OS_ACTIVITY_MODE", bp_full["Bootstrap"]["Child"])
             self.assertTrue((sess_full / "config/jobs/com.apple.chronod.plist").is_symlink())
+            self.assertTrue((sess_full / "config/jobs/com.apple.locationd.plist").is_symlink())
+            self.assertTrue((sess_full / "config/jobs/com.apple.navd.plist").is_symlink())
+            self.assertTrue((sess_full / "config/jobs/com.apple.dmd.plist").is_symlink())
+            deferred_full = staged_full["deferred_jobs"]
+            assert isinstance(deferred_full, list)
+            self.assertEqual(len(deferred_full), 7)
+            self.assertTrue((sess_full / "deferred-config/jobs/com.apple.tccd.plist").is_symlink())
+            self.assertFalse((sess_full / "config/jobs/com.apple.tccd.plist").exists())
+            self.assertFalse((sess_full / "config/jobs/com.apple.FileProvider.plist").exists())
+            self.assertTrue((sess_full / "config/jobs/org.xsim.configd-host.plist").is_file())
 
             self.assertEqual(boot_session.sanitize_power_owner("Xsim_Boot.01"), "xsim-boot-01")
             self.assertEqual(boot_session.sanitize_power_owner("___"), "xsim")

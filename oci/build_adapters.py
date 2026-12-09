@@ -416,9 +416,7 @@ def compile_aliased_source(
     pp = obj_path.with_suffix(".i")
     alias_defs = [f"-D{k}={v}" for k, v in sorted(aliases.items())]
     run_checked(["clang-19", *prep_flags, *alias_defs, "-E", source, "-o", pp])
-    run_checked(
-        ["clang-19", *compile_flags, "-x", "cpp-output", "-c", pp, "-o", obj_path]
-    )
+    run_checked(["clang-19", *compile_flags, "-x", "cpp-output", "-c", pp, "-o", obj_path])
 
 
 def build_watchports_objects(
@@ -521,9 +519,7 @@ def build_watchports_objects(
 
     dserver_src = darling_src / "src/external/darlingserver"
     gen_dir = wp_dir / "generated"
-    rpc_full = build_rpc_table(dserver_src / "scripts/generate-rpc-wrappers.py", gen_dir).read_text(
-        encoding="utf-8"
-    )
+    rpc_full = build_rpc_table(dserver_src / "scripts/generate-rpc-wrappers.py", gen_dir).read_text(encoding="utf-8")
     prefix = rpc_full[: rpc_full.index("int dserver_rpc_explicit_checkin(")]
     body = rpc_full[rpc_full.index("int dserver_rpc_explicit_watchports(") :]
     renames = "#define dserver_rpc_watchports xsim_watchports_rpc\n"
@@ -553,8 +549,7 @@ def build_watchports_objects(
     sdk_inc = darling_src / "Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include"
     xnu_dir = darling_src / "src/external/xnu"
     rpc_defs = (
-        xnu_dir
-        / "darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h"
+        xnu_dir / "darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h"
     )
     elfcalls_inc = darling_src / "src/startup/mldr/elfcalls"
     startup_inc = darling_src / "src/startup"
@@ -711,10 +706,7 @@ def build_kqueue_objects(
             "fs",
         )
     )
-    sources.extend(
-        kq_src / f"src/common/{name}.c"
-        for name in ("filter", "knote", "map", "kevent", "kqueue")
-    )
+    sources.extend(kq_src / f"src/common/{name}.c" for name in ("filter", "knote", "map", "kevent", "kqueue"))
     sources.append(kq_src / "src/darling/listenregistry.c")
 
     objs: list[Path] = []
@@ -859,9 +851,7 @@ def build_section_a_kernel(
         encoding="utf-8",
     )
     fwd_obj = obj_dir / "anonymous_vm_forward.o"
-    run_checked(
-        ["clang-19", "--target=x86_64-apple-macos11.0", "-fPIC", "-c", fwd_asm, "-o", fwd_obj]
-    )
+    run_checked(["clang-19", "--target=x86_64-apple-macos11.0", "-fPIC", "-c", fwd_asm, "-o", fwd_obj])
 
     all_base_objs = [*base_objs, fwd_obj, spawn_obj, watchports_rpc_obj, *kqueue_objs]
 
@@ -1055,9 +1045,7 @@ def build_section_a_kernel(
     timer_work.mkdir(parents=True, exist_ok=True)
     dserver_src = darling_src / "src/external/darlingserver"
     timer_gen = timer_work / "protocol"
-    rpc_text = build_rpc_table(dserver_src / "scripts/generate-rpc-wrappers.py", timer_gen).read_text(
-        encoding="utf-8"
-    )
+    rpc_text = build_rpc_table(dserver_src / "scripts/generate-rpc-wrappers.py", timer_gen).read_text(encoding="utf-8")
     prefix = rpc_text[: rpc_text.index("int dserver_rpc_explicit_checkin(")]
     body = rpc_text[rpc_text.index("int dserver_rpc_explicit_mk_timer_arm_leeway(") :]
     timer_rpc_c = timer_work / "rpc.c"
@@ -1068,8 +1056,7 @@ def build_section_a_kernel(
     sdk_inc = darling_src / "Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include"
     xnu_dir = darling_src / "src/external/xnu"
     rpc_defs = (
-        xnu_dir
-        / "darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h"
+        xnu_dir / "darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h"
     )
     timer_prep = [
         "--target=x86_64-apple-macos11.0",
@@ -1922,9 +1909,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    clang_res_inc = subprocess.check_output(
-        ["clang-19", "-print-resource-dir"], text=True
-    ).strip()
+    clang_res_inc = subprocess.check_output(["clang-19", "-print-resource-dir"], text=True).strip()
 
     built: dict[str, Path] = {}
     built.update(
@@ -1968,9 +1953,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     manifest = {
         "schema_version": 1,
         "artifact_count": len(built),
-        "artifacts": {
-            key: sha256_file(path) for key, path in sorted(built.items())
-        },
+        "artifacts": {key: sha256_file(path) for key, path in sorted(built.items())},
     }
     manifest_path = out_dir / "adapters-manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

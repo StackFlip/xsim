@@ -29,13 +29,14 @@ const PNG_MAGIC: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const PINNED_OCI_TOML: &str = include_str!("../../../pins/oci.toml");
 const DEFAULT_LOCAL_OCI_TAG: &str = "localhost/xsim-runtime:wave6.27e";
-const SOCK_FILES: [&str; 6] = [
+const SOCK_FILES: [&str; 7] = [
     "display.sock",
     "input.sock",
     "frames.shm",
     "gpud.sock",
     "power.sock",
     "serve.sock",
+    "mdns.sock",
 ];
 
 /// Health JSON subset returned by `GET /health` on `serve.sock`.
@@ -597,11 +598,11 @@ fn launch_container_and_wait(
 ) -> Result<(), String> {
     let boot_profile = if env_vars
         .get("XSIM_BOOT_PROFILE")
-        .is_some_and(|v| v.trim() == "full")
+        .is_some_and(|v| v.trim() == "fast")
     {
-        "full".to_owned()
-    } else {
         "fast".to_owned()
+    } else {
+        "full".to_owned()
     };
     let mut manifest = runtime.manifest.clone();
     if let Some(image_override) = env_vars.get("XSIM_OCI_IMAGE")

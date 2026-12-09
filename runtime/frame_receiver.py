@@ -241,12 +241,7 @@ def encode_png(
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
     idat = zlib.compress(bytes(scanlines), level=1)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + _png_chunk(b"IHDR", ihdr)
-        + _png_chunk(b"IDAT", idat)
-        + _png_chunk(b"IEND", b"")
-    )
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
 
 
 def encode_input_packet(
@@ -532,14 +527,8 @@ class FrameReceiverServer:
             ring_hdr = fh.read(XSIM_FRAME_SHM_HEADER_SIZE)
             if len(ring_hdr) != XSIM_FRAME_SHM_HEADER_SIZE:
                 raise ValueError(f"Short XSFR header in {self.shm_path}: {len(ring_hdr)}")
-            magic, ver, hdr_sz, slot_count, slot_cap, *_rest = struct.unpack(
-                XSIM_FRAME_SHM_HEADER_FMT, ring_hdr
-            )
-            if (
-                magic != XSIM_FRAME_SHM_MAGIC
-                or ver != XSIM_FRAME_SHM_VERSION
-                or hdr_sz != XSIM_FRAME_SHM_HEADER_SIZE
-            ):
+            magic, ver, hdr_sz, slot_count, slot_cap, *_rest = struct.unpack(XSIM_FRAME_SHM_HEADER_FMT, ring_hdr)
+            if magic != XSIM_FRAME_SHM_MAGIC or ver != XSIM_FRAME_SHM_VERSION or hdr_sz != XSIM_FRAME_SHM_HEADER_SIZE:
                 raise ValueError(f"Invalid XSFR header in {self.shm_path}: magic={magic:#x} v={ver}")
             if slot >= slot_count or hdr.payload_bytes > slot_cap:
                 raise ValueError(

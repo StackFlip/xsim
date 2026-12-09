@@ -146,9 +146,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
             self.assertEqual(dataoff % 8, 0)
             self.assertEqual(len(updated), dataoff + 8)
             self.assertEqual(updated[dataoff:], b"\x00" * 8)
-            _, _, new_vmsize, new_fileoff, new_filesize = struct.unpack_from(
-                "<16s4Q", updated, 32 + 8
-            )
+            _, _, new_vmsize, new_fileoff, new_filesize = struct.unpack_from("<16s4Q", updated, 32 + 8)
             self.assertEqual(new_filesize, (dataoff + 8) - new_fileoff)
             self.assertEqual(new_vmsize % 4096, 0)
             self.assertGreaterEqual(new_vmsize, new_filesize)

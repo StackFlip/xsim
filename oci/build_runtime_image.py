@@ -92,8 +92,7 @@ def check_disk_floor(target_dir: Path, min_free_gib: int) -> int:
     if free_bytes < min_bytes:
         free_gib = free_bytes / (1024**3)
         raise RuntimeError(
-            f"insufficient disk space at {anchor}: {free_gib:.2f} GiB free < "
-            f"{min_free_gib} GiB required"
+            f"insufficient disk space at {anchor}: {free_gib:.2f} GiB free < {min_free_gib} GiB required"
         )
     return free_bytes
 
@@ -123,28 +122,20 @@ def verify_forks(
     for pin in pins:
         fork_path = forks_dir / pin.name
         if not fork_path.is_dir():
-            raise FileNotFoundError(
-                f"missing fork directory {fork_path} for pin {pin.name}"
-            )
+            raise FileNotFoundError(f"missing fork directory {fork_path} for pin {pin.name}")
         head_proc = run_checked(
             ["git", "-C", str(fork_path), "rev-parse", "HEAD"],
             capture=True,
         )
         head = head_proc.stdout.strip()
         if head != pin.commit:
-            raise RuntimeError(
-                f"fork {pin.name} at {fork_path} has HEAD {head}, "
-                f"expected {pin.commit}"
-            )
+            raise RuntimeError(f"fork {pin.name} at {fork_path} has HEAD {head}, expected {pin.commit}")
         status_proc = run_checked(
             ["git", "-C", str(fork_path), "status", "--porcelain"],
             capture=True,
         )
         if status_proc.stdout.strip():
-            raise RuntimeError(
-                f"fork {pin.name} at {fork_path} has uncommitted changes:\n"
-                f"{status_proc.stdout}"
-            )
+            raise RuntimeError(f"fork {pin.name} at {fork_path} has uncommitted changes:\n{status_proc.stdout}")
         resolved[pin.name] = head
     return resolved
 
@@ -247,8 +238,7 @@ def verify_apfs_fuse_submodule(forks_dir: Path) -> None:
     lzfse_header = forks_dir / "apfs-fuse" / "3rdparty" / "lzfse" / "src" / "lzfse.h"
     if not lzfse_header.is_file():
         raise FileNotFoundError(
-            f"missing {lzfse_header}; run `git -C {forks_dir / 'apfs-fuse'} "
-            "submodule update --init --recursive` first"
+            f"missing {lzfse_header}; run `git -C {forks_dir / 'apfs-fuse'} submodule update --init --recursive` first"
         )
 
 
@@ -494,9 +484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "forks": resolved_forks,
         "artifacts": {
             "apfs_fuse_sha256": sha256_file(context_dir / "apfs-fuse"),
-            "xsim_configd_host_sha256": sha256_file(
-                context_dir / "xsim-adapters/networking/xsim_configd_host"
-            ),
+            "xsim_configd_host_sha256": sha256_file(context_dir / "xsim-adapters/networking/xsim_configd_host"),
             "adapters_manifest_sha256": sha256_file(adapters_manifest_path),
             "adapter_artifact_count": adapters_manifest["artifact_count"],
         },
