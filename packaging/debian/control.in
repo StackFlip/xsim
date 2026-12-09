@@ -1,0 +1,14 @@
+Package: xsim
+Version: @VERSION@
+Architecture: amd64
+Section: devel
+Priority: optional
+Maintainer: StackFlip <releases@stackflip.dev>
+Homepage: https://stackflip.dev
+Depends: libc6, podman | docker.io
+Recommends: mesa-vulkan-drivers | nvidia-vulkan-icd
+Description: StackFlip iOS Simulator runtime and simctl platform for Linux
+ Executes unmodified Apple iOS Simulator binaries inside an upstream OCI
+ container (rootless Podman default or Docker option) with host-native
+ Vulkan Metal translation (xsim-gpud), headless HTTP/WebSocket streaming
+ (xsim-serve), and a zero-copy Vulkan desktop viewport (xsim-viewer).

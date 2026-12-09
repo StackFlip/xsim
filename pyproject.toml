@@ -23,4 +23,4 @@ select = ["E", "F", "UP", "B", "SIM", "I"]
 python-version = "3.12"
 
 [tool.ty.src]
-include = ["oci", "runtime"]
+include = ["oci", "runtime", "packaging"]

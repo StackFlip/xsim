@@ -23,6 +23,7 @@ fix:
 py-test:
     uv run python -m unittest discover -s oci -p 'test_*.py' -v
     uv run python -m unittest discover -s runtime -p 'test_*.py' -v
+    uv run python -m unittest discover -s packaging -p 'test_*.py' -v
 
 # Check Rust workspace formatting, lints, and tests offline
 rust-check:

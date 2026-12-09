@@ -7,12 +7,11 @@ via StackFlip's Darling forks, while Metal-on-Vulkan,
 IOSurface ownership (`dma-buf`/`memfd`), headless streaming (`serve-sim`), and
 the zero-copy `winit + ash` desktop viewport run natively on the Linux host.
 
-> Status: **Stage 4.1a + 4.1b Bootstrap (2026-12-07)**. The 8 StackFlip upstream
-> forks are synced and tagged at `xsim-wave6.27e` ([pins/forks.toml](pins/forks.toml)),
-> ADRs `0001`–`0004` lock the architecture, and the TigerStyle Cargo workspace compiles
-> cleanly offline. Next: Stage 4.1c (port C interposition adapters, build the clean
-> signed Darling OCI image for Podman/Docker, and implement the `<= 20 s` real boot +
-> `<= 5 s` standby resume path).
+> Status: **Stage 4.4 Complete (2026-12-09)**. Stage 4 (real iOS 26.5 runtime self-boot,
+> `xsim-gpud` Metal-on-Vulkan, `xsim-serve`, `winit + ash` `xsim-viewer`, `xsim-simctl`,
+> 3-Tier compatibility & 5-Part guarantee, release packaging with Ed25519 signing +
+> GPL-3.0 source bundle, and live `btrfs`/`ext4`/`xfs` + `Podman`/`Docker` portability)
+> is verified green. Next: Stage 5 (joint v1.0 wiring into `xtoolbox`).
 
 ## Workspace Crates
 
@@ -26,13 +25,17 @@ the zero-copy `winit + ash` desktop viewport run natively on the Linux host.
 | `xsim-gpud` | `LGPL-3.0-or-later OR GPL-2.0-or-later` | Unified host GPU/display daemon contract (`metal2vulkan`, IOSurface `dma-buf`/`memfd`, SFB present, async timeline queue). |
 | `xsim-cli` | `MIT OR Apache-2.0` | `xsim` binary entry point (`simctl`, `version --json`, `doctor --json`, and subcommand dispatch). |
 
-## Verification
+## Quick Setup & Diagnostics
 
 ```bash
-cargo fmt --check
-cargo check --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+# Inspect pinned OCI image digest, engine availability, distro install plan, and backing filesystem
+xsim doctor --json
+
+# Persist default container engine preference (podman default, docker option)
+xsim setup --json --persist
+
+# Run the full offline Rust + Python verification suite
+just check
 ```
 
-See [docs/roadmap.md](docs/roadmap.md) and [docs/adr/README.md](docs/adr/README.md).
+See [docs/roadmap.md](docs/roadmap.md), [docs/compatibility-matrix.md](docs/compatibility-matrix.md), [docs/portability-matrix.md](docs/portability-matrix.md), [docs/releasing.md](docs/releasing.md), and [docs/adr/README.md](docs/adr/README.md).

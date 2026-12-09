@@ -369,3 +369,73 @@ fn compat_matrix_renders_markdown_and_json() {
     assert!(out_json.is_file());
     assert!(std::fs::remove_dir_all(root).is_ok());
 }
+
+#[test]
+fn setup_persists_engine_config_and_doctor_reports_pinned_oci_digest() {
+    let bin = env!("CARGO_BIN_EXE_xsim");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let root = std::path::PathBuf::from(format!("/tmp/xsim-cli-setup-{nanos}"));
+    let cfg_dir = root.join("config");
+    let state_dir = root.join("state");
+    assert!(std::fs::create_dir_all(&state_dir).is_ok());
+
+    let setup_out = Command::new(bin)
+        .args(["setup", "--json"])
+        .env("XSIM_CONFIG_DIR", &cfg_dir)
+        .output()
+        .unwrap();
+    assert_eq!(setup_out.status.code(), Some(0));
+    let setup_json: serde_json::Value = serde_json::from_slice(&setup_out.stdout).unwrap();
+    assert_eq!(setup_json["ok"], true);
+    assert!(
+        setup_json["pinned_oci_ref"]
+            .as_str()
+            .unwrap()
+            .starts_with("ghcr.io/stackflip/xsim-runtime@sha256:")
+    );
+    assert_eq!(setup_json["persisted"], false);
+
+    let persist_out = Command::new(bin)
+        .args(["setup", "--json", "--engine", "docker", "--persist"])
+        .env("XSIM_CONFIG_DIR", &cfg_dir)
+        .output()
+        .unwrap();
+    assert_eq!(persist_out.status.code(), Some(0));
+    let persist_json: serde_json::Value = serde_json::from_slice(&persist_out.stdout).unwrap();
+    assert_eq!(persist_json["persisted"], true);
+    assert_eq!(persist_json["configured_engine"], "docker");
+    assert!(cfg_dir.join("config.toml").is_file());
+
+    let doc_persisted = Command::new(bin)
+        .args(["doctor", "--json"])
+        .env("XSIM_CONFIG_DIR", &cfg_dir)
+        .env("XSIM_STATE_DIR", &state_dir)
+        .output()
+        .unwrap();
+    assert_eq!(doc_persisted.status.code(), Some(0));
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_persisted.stdout).unwrap();
+    assert_eq!(doc_json["container_engine"], "docker");
+    assert_eq!(doc_json["configured_engine"], "docker");
+    assert!(
+        doc_json["pinned_oci_digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
+    assert!(doc_json["state_fs_type"].is_string());
+
+    let doc_override = Command::new(bin)
+        .args(["--engine", "podman", "doctor", "--json"])
+        .env("XSIM_CONFIG_DIR", &cfg_dir)
+        .env("XSIM_STATE_DIR", &state_dir)
+        .output()
+        .unwrap();
+    assert_eq!(doc_override.status.code(), Some(0));
+    let override_json: serde_json::Value = serde_json::from_slice(&doc_override.stdout).unwrap();
+    assert_eq!(override_json["container_engine"], "podman");
+    assert_eq!(override_json["configured_engine"], "docker");
+
+    assert!(std::fs::remove_dir_all(root).is_ok());
+}

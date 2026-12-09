@@ -1,0 +1,24 @@
+StackFlip xsim License Isolation & Corresponding Source Notice (ADR-0001)
+==========================================================================
+
+1. Host MIT / Apache-2.0 Workspace Crates
+   - xsim-core, xsim-simctl, xsim-runtime, xsim-serve, xsim-viewer, xsim-cli
+   - Dual-licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE).
+   - Zero GPL or LGPL code is linked into the xsim CLI, simctl library,
+     runtime orchestrator, headless server, or Vulkan viewer.
+
+2. Standalone Host GPU Daemon (LGPL-3.0-or-later OR GPL-2.0-or-later)
+   - xsim-gpud runs strictly as a separate host OS process speaking over
+     Unix domain sockets and memfd / dma-buf file descriptors.
+   - Its crate dependencies (including metal2vulkan translation components) are
+     isolated inside crates/xsim-gpud under LGPL-3.0-or-later OR GPL-2.0-or-later.
+
+3. Containerized GPL-3.0 Forks & Corresponding Source Offer
+   - Inside the upstream OCI runtime image (ghcr.io/stackflip/xsim-runtime),
+     StackFlip ships modified Darling and apfs-fuse components licensed under
+     GPL-3.0 (plus APSL-2.0 / BSD-2-Clause library subcomponents), pinned to
+     exact commits in pins/forks.toml.
+   - Complete corresponding source for every release is published alongside the
+     release artifacts as xsim-gpl-source-<milestone>.tar.zst (with
+     gpl-source-manifest.json and adapters/ + oci/ build recipes).
+   - Written source requests may also be directed to releases@stackflip.dev.

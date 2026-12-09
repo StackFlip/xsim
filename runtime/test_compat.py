@@ -22,6 +22,7 @@ from runtime import (  # noqa: E402
     corpus_sources,
     in_container_boot,
     run_compat_suite,
+    run_multifs_matrix,
     run_third_party_corpus,
     scan_ios_symbols,
 )
@@ -495,6 +496,29 @@ void* __bsd_syscall_table[600] = {
                 set(row.keys()),
                 {"name", "bundle_id", "category", "backend", "tier1_passed", "xctest_passed", "blocking_refusals"},
             )
+
+    def test_multifs_mountinfo_xfs_protofile_and_udisksctl_parsers(self) -> None:
+        sample = (
+            "28 1 259:6 / / rw,relatime - ext4 /dev/nvme0n1p6 rw\n"
+            "47 28 0:34 / /mnt/cache rw,relatime - btrfs /dev/sdb1 rw,compress=zstd:3\n"
+            "91 28 7:5 / /media/user/xsimxfs rw,nosuid - xfs /dev/loop5 rw,attr2\n"
+        )
+        self.assertEqual(run_multifs_matrix.parse_mountinfo_fs_type(sample, Path("/tmp/xsim/state")), "ext4")
+        self.assertEqual(run_multifs_matrix.parse_mountinfo_fs_type(sample, Path("/mnt/cache/state")), "btrfs")
+        self.assertEqual(
+            run_multifs_matrix.parse_mountinfo_fs_type(sample, Path("/media/user/xsimxfs/state")),
+            "xfs",
+        )
+        proto = run_multifs_matrix.build_xfs_protofile(1000, 1000)
+        self.assertEqual(proto.splitlines(), ["/tmp/xsim-xfs-proto", "0 0", "d--755 1000 1000", "$"])
+        self.assertEqual(
+            run_multifs_matrix.parse_loop_setup_device("Mapped file /tmp/x.img as /dev/loop14."),
+            "/dev/loop14",
+        )
+        self.assertEqual(
+            run_multifs_matrix.parse_mount_point("Mounted /dev/loop14 at /media/dev/xsimxfs."),
+            Path("/media/dev/xsimxfs"),
+        )
 
 
 if __name__ == "__main__":

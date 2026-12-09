@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+  <vendor>StackFlip</vendor>
+  <vendor_url>https://stackflip.dev</vendor_url>
+  <action id="dev.stackflip.xsim.install-engine">
+    <description>Install container runtime dependency for StackFlip xsim</description>
+    <message>Authentication is required to install Podman for StackFlip xsim.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

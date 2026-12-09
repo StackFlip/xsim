@@ -1,0 +1,9 @@
+# Exact pinned StackFlip XSim OCI runtime image digest for Stage 4.4 packaging.
+schema_version = 1
+milestone = "xsim-wave6.27e"
+repository = "ghcr.io/stackflip/xsim-runtime"
+local_tag = "localhost/xsim-runtime:wave6.27e"
+tag = "wave6.27e"
+digest = "sha256:c6ee5488830f9fc28154757110fa4b0275bb8ed8e542f97102b7e5928dda84d3"
+image_id = "7020aa28aa867fbe2ebea1bb0c677864a6b2d78b0f86ab96ff6db6c441553c8a"
+platform = "linux/amd64"

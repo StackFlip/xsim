@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release SemVer string (e.g. 0.1.0-rc.1 or 1.0.0)
+        required: true
+      release_base_url:
+        description: Public HTTPS base URL where release artifacts are hosted
+        required: true
+        default: https://releases.stackflip.dev/xsim
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-and-sign:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked
+      - uses: sigstore/cosign-installer@v3.7.0
+      - name: Install packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            podman dpkg zstd openssl vulkan-tools mesa-vulkan-drivers
+      - name: Build release binaries
+        run: |
+          cargo build --release --offline --locked \
+            --bin xsim --bin xsim-serve --bin xsim-viewer --bin xsim-gpud
+      - name: Package host tarball and deb
+        env:
+          REL_VER: ${{ github.event.inputs.version || github.ref_name }}
+        run: |
+          mkdir -p dist
+          python3 packaging/build_release.py package-host \
+            --version "${REL_VER#v}" \
+            --target-dir target/release \
+            --out-dir dist
+          python3 packaging/build_release.py package-deb \
+            --version "${REL_VER#v}" \
+            --target-dir target/release \
+            --out-dir dist
+      - name: Sign pinned OCI digest with cosign
+        if: env.COSIGN_PRIVATE_KEY != ''
+        run: |
+          OCI_REF=$(python3 -c "import tomllib; d = tomllib.load(open('pins/oci.toml', 'rb')); print(d['repository'] + '@' + d['digest'])")
+          cosign sign --yes "${OCI_REF}"
+      - name: Sign and verify release manifest (if release key configured)
+        if: env.XSIM_RELEASE_KEY != '' && env.XSIM_RELEASE_PUB != ''
+        env:
+          REL_VER: ${{ github.event.inputs.version || github.ref_name }}
+          BASE_URL: ${{ github.event.inputs.release_base_url }}
+        run: |
+          KEY_DIR=$(mktemp -d)
+          trap 'rm -rf "${KEY_DIR}"' EXIT
+          printf '%s\n' "${XSIM_RELEASE_KEY}" > "${KEY_DIR}/release.key"
+          chmod 600 "${KEY_DIR}/release.key"
+          printf '%s\n' "${XSIM_RELEASE_PUB}" > "${KEY_DIR}/release.pub.pem"
+          python3 packaging/build_release.py build-manifest \
+            --version "${REL_VER#v}" \
+            --release-base-url "${BASE_URL}/${REL_VER#v}" \
+            --dist-dir dist \
+            --secret-key "${KEY_DIR}/release.key"
+          python3 packaging/build_release.py verify-release \
+            --dist-dir dist \
+            --public-key "${KEY_DIR}/release.pub.pem"

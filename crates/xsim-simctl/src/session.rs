@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use xsim_core::env::XsimPaths;
+use xsim_core::oci_pin::OciImagePin;
 use xsim_runtime::{
     CONTAINER_SESSION_MOUNT, ContainerEngine, DiscoveredRuntime, EMBEDDED_IN_CONTAINER_BOOT_PY,
     PreparedSessionLaunch, SpawnEnv, build_exec_spawn_argv, build_exec_spawn_argv_with_env,
@@ -26,6 +27,8 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_BOOT_TIMEOUT_SECS: u64 = 180;
 const PNG_MAGIC: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const PINNED_OCI_TOML: &str = include_str!("../../../pins/oci.toml");
+const DEFAULT_LOCAL_OCI_TAG: &str = "localhost/xsim-runtime:wave6.27e";
 const SOCK_FILES: [&str; 6] = [
     "display.sock",
     "input.sock",
@@ -322,9 +325,28 @@ pub fn remove_dir_tree(path: &Path, engine: ContainerEngine) -> Result<(), Strin
                         .args(["unshare", "rm", "-rf"])
                         .arg(path),
                 );
-                if !path.exists() {
-                    return Ok(());
-                }
+            } else if engine == ContainerEngine::Docker {
+                let local_tag = OciImagePin::parse_toml(PINNED_OCI_TOML)
+                    .map_or_else(|_| DEFAULT_LOCAL_OCI_TAG.to_owned(), |pin| pin.local_tag);
+                let clean_bind = format!("{}:/xsim-clean:rw", path.display());
+                run_status_best_effort(Command::new("docker").args([
+                    "run",
+                    "--rm",
+                    "--user",
+                    "0:0",
+                    "-v",
+                    &clean_bind,
+                    &local_tag,
+                    "find",
+                    "/xsim-clean",
+                    "-mindepth",
+                    "1",
+                    "-delete",
+                ]));
+                drop(fs::remove_dir_all(path));
+            }
+            if !path.exists() {
+                return Ok(());
             }
             Err(format!("remove `{}` failed: {err}", path.display()))
         }
@@ -581,12 +603,18 @@ fn launch_container_and_wait(
     } else {
         "fast".to_owned()
     };
+    let mut manifest = runtime.manifest.clone();
+    if let Some(image_override) = env_vars.get("XSIM_OCI_IMAGE")
+        && !image_override.trim().is_empty()
+    {
+        image_override.trim().clone_into(&mut manifest.image);
+    }
     let launch = PreparedSessionLaunch {
         engine,
         session_id: session_id.to_owned(),
         udid: device.udid.clone(),
         prepared_dir: runtime.prepared_dir.clone(),
-        manifest: runtime.manifest.clone(),
+        manifest,
         session_dir: layout.session_dir.clone(),
         socket_dir: daemons.socket_dir.clone(),
         boot_script_host_path: boot_script.to_path_buf(),

@@ -1,0 +1,23 @@
+# Maintainer: StackFlip <releases@stackflip.dev>
+pkgname=xsim
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="StackFlip iOS Simulator runtime and simctl platform for Linux"
+arch=('x86_64')
+url="https://stackflip.dev"
+license=('MIT' 'Apache-2.0' 'LGPL-3.0-or-later')
+depends=('glibc')
+optdepends=(
+  'podman: default rootless OCI container engine (recommended)'
+  'docker: optional OCI container engine'
+  'vulkan-icd-loader: hardware or lavapipe Vulkan ICD for Metal rendering'
+)
+
+package() {
+  install -Dm755 "${srcdir}/bin/xsim" "${pkgdir}/usr/bin/xsim"
+  install -Dm755 "${srcdir}/bin/xsim-serve" "${pkgdir}/usr/bin/xsim-serve"
+  install -Dm755 "${srcdir}/bin/xsim-viewer" "${pkgdir}/usr/bin/xsim-viewer"
+  install -Dm755 "${srcdir}/bin/xsim-gpud" "${pkgdir}/usr/bin/xsim-gpud"
+  install -Dm644 "${srcdir}/packaging/polkit/dev.stackflip.xsim.policy" \
+    "${pkgdir}/usr/share/polkit-1/actions/dev.stackflip.xsim.policy"
+}

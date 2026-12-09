@@ -2,6 +2,7 @@
 //! `xsim` CLI dispatcher (`simctl`, `version --json`, `doctor --json`, `compat`, `serve`, `viewer`, and `gpud`).
 
 mod compat;
+mod setup;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -9,9 +10,15 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use serde::Serialize;
-use xsim_core::env::XsimPaths;
+use xsim_core::config::{XsimConfig, resolve_config_path};
+use xsim_core::env::{PathError, XsimPaths};
+use xsim_core::oci_pin::OciImagePin;
 use xsim_core::pins::ForkManifest;
-use xsim_runtime::{BootBudget, ContainerEngine, OciContainerSpec};
+use xsim_runtime::{
+    BootBudget, ContainerEngine, EngineInstallPlan, EngineProbe, OciContainerSpec,
+    detect_host_distro, install_plan_for_distro, probe_filesystem_type, probe_host_engines,
+    resolve_engine,
+};
 use xsim_serve::{FRAME_MAGIC, VideoCodec};
 use xsim_simctl::execute::{SimctlContext, execute_simctl};
 use xsim_simctl::parse_simctl_args;
@@ -24,6 +31,7 @@ pub const EXIT_USAGE: i32 = 64;
 const DEFAULT_GPUD_ASYNC_QUEUE_DEPTH: u8 = 4;
 
 const PINNED_FORKS_TOML: &str = include_str!("../../../pins/forks.toml");
+const PINNED_OCI_TOML: &str = include_str!("../../../pins/oci.toml");
 
 /// Captured outcome of executing the `xsim` CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,13 +63,21 @@ struct DoctorReport {
     gpud_async_queue_depth: u8,
     container_engine: &'static str,
     oci_preview_image: String,
+    pinned_oci_ref: String,
+    pinned_oci_digest: String,
+    config_path: Option<String>,
+    configured_engine: Option<String>,
+    engine_probe: EngineProbe,
+    engine_selection: &'static str,
+    install_plan: EngineInstallPlan,
+    state_fs_type: Option<String>,
     codecs: [String; 2],
 }
 
 /// Dispatch CLI arguments (excluding `argv[0]`) against an explicit environment map.
 #[must_use]
 pub fn run_cli(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutcome {
-    let (engine_override, cleaned_args) = match extract_engine_flag(args) {
+    let (cli_override, cleaned_args) = match extract_engine_flag(args) {
         Ok(parsed) => parsed,
         Err(msg) => {
             return CliOutcome {
@@ -71,20 +87,48 @@ pub fn run_cli(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutco
             };
         }
     };
-    let engine = engine_override.unwrap_or_default();
+    let explicit_override = match resolve_env_engine_override(cli_override, env_vars) {
+        Ok(eng) => eng,
+        Err(msg) => {
+            return CliOutcome {
+                exit_code: EXIT_USAGE,
+                stdout: String::new(),
+                stderr: format!("{msg}\n"),
+            };
+        }
+    };
     let Some((cmd, rest)) = cleaned_args.split_first() else {
         return CliOutcome {
             exit_code: 1,
             stdout: String::new(),
-            stderr: "usage: xsim [--engine podman|docker] <version|doctor|compat|simctl|gpud|serve|viewer> [args]\n"
+            stderr: "usage: xsim [--engine podman|docker] <version|doctor|setup|compat|simctl|gpud|serve|viewer> [args]\n"
                 .to_owned(),
         };
     };
-    match cmd.as_str() {
+    dispatch_subcommand(cmd, rest, env_vars, explicit_override)
+}
+
+fn dispatch_subcommand(
+    cmd: &str,
+    rest: &[String],
+    env_vars: &BTreeMap<String, String>,
+    explicit_override: Option<ContainerEngine>,
+) -> CliOutcome {
+    match cmd {
         "version" => handle_version(rest),
-        "doctor" => handle_doctor(rest, env_vars, engine),
+        "doctor" => handle_doctor(rest, env_vars, explicit_override),
+        "setup" => {
+            let Ok(oci_pin) = OciImagePin::parse_toml(PINNED_OCI_TOML) else {
+                return CliOutcome {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "invalid embedded pins/oci.toml\n".to_owned(),
+                };
+            };
+            setup::handle_setup(rest, env_vars, explicit_override, &oci_pin)
+        }
         "compat" => compat::handle_compat(rest),
-        "simctl" => handle_simctl(rest, env_vars, engine),
+        "simctl" => handle_simctl_resolved(rest, env_vars, explicit_override),
         "serve" => handle_serve(rest),
         "viewer" => handle_viewer(rest),
         "gpud" => handle_gpud(rest, env_vars),
@@ -92,6 +136,74 @@ pub fn run_cli(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutco
             exit_code: 1,
             stdout: String::new(),
             stderr: format!("unknown xsim subcommand: {cmd}\n"),
+        },
+    }
+}
+
+fn resolve_env_engine_override(
+    cli_override: Option<ContainerEngine>,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<Option<ContainerEngine>, String> {
+    if cli_override.is_some() {
+        return Ok(cli_override);
+    }
+    let Some(raw) = env_vars.get("XSIM_ENGINE") else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    ContainerEngine::parse_name(raw)
+        .map(Some)
+        .map_err(|err| format!("XSIM_ENGINE error: {err}"))
+}
+
+#[derive(Debug)]
+struct ResolvedEngineConfig {
+    active_engine: ContainerEngine,
+    config_path: Option<PathBuf>,
+    configured_engine: Option<ContainerEngine>,
+}
+
+fn resolve_active_engine(
+    explicit_override: Option<ContainerEngine>,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<ResolvedEngineConfig, String> {
+    let config_path = match resolve_config_path(env_vars) {
+        Ok(p) => Some(p),
+        Err(PathError::MissingBaseDir { .. }) => None,
+        Err(err) => return Err(format!("config path error: {err}")),
+    };
+    let configured_engine = match &config_path {
+        Some(path) => {
+            let cfg = XsimConfig::load_from_path(path)
+                .map_err(|err| format!("load config failed: {err}"))?;
+            match cfg.container_engine.as_deref() {
+                Some(raw) => Some(ContainerEngine::parse_name(raw).map_err(|e| e.to_string())?),
+                None => None,
+            }
+        }
+        None => None,
+    };
+    let active_engine = explicit_override.or(configured_engine).unwrap_or_default();
+    Ok(ResolvedEngineConfig {
+        active_engine,
+        config_path,
+        configured_engine,
+    })
+}
+
+fn handle_simctl_resolved(
+    rest: &[String],
+    env_vars: &BTreeMap<String, String>,
+    explicit_override: Option<ContainerEngine>,
+) -> CliOutcome {
+    match resolve_active_engine(explicit_override, env_vars) {
+        Ok(resolved) => handle_simctl(rest, env_vars, resolved.active_engine),
+        Err(msg) => CliOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("simctl config error: {msg}\n"),
         },
     }
 }
@@ -158,7 +270,7 @@ fn handle_version(args: &[String]) -> CliOutcome {
 fn handle_doctor(
     args: &[String],
     env_vars: &BTreeMap<String, String>,
-    engine: ContainerEngine,
+    explicit_override: Option<ContainerEngine>,
 ) -> CliOutcome {
     if args != ["--json"] {
         return CliOutcome {
@@ -177,6 +289,16 @@ fn handle_doctor(
             };
         }
     };
+    let resolved_cfg = match resolve_active_engine(explicit_override, env_vars) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            return CliOutcome {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("xsim doctor config failed: {msg}\n"),
+            };
+        }
+    };
     let Ok(manifest) = ForkManifest::parse_toml(PINNED_FORKS_TOML) else {
         return CliOutcome {
             exit_code: 1,
@@ -184,7 +306,20 @@ fn handle_doctor(
             stderr: "invalid embedded pins/forks.toml\n".to_owned(),
         };
     };
-    match build_doctor_report(&paths, &manifest, engine) {
+    let Ok(oci_pin) = OciImagePin::parse_toml(PINNED_OCI_TOML) else {
+        return CliOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "invalid embedded pins/oci.toml\n".to_owned(),
+        };
+    };
+    match build_doctor_report(
+        &paths,
+        &manifest,
+        &oci_pin,
+        &resolved_cfg,
+        explicit_override,
+    ) {
         Ok(report) => json_ok(&report),
         Err(msg) => CliOutcome {
             exit_code: 1,
@@ -197,9 +332,12 @@ fn handle_doctor(
 fn build_doctor_report(
     paths: &XsimPaths,
     manifest: &ForkManifest,
-    engine: ContainerEngine,
+    oci_pin: &OciImagePin,
+    resolved_cfg: &ResolvedEngineConfig,
+    explicit_override: Option<ContainerEngine>,
 ) -> Result<DoctorReport, &'static str> {
     let budget = BootBudget::default();
+    let engine = resolved_cfg.active_engine;
     let viewer = ViewerConfig {
         serve_socket: paths.state_dir.join("serve.sock"),
         gpud_socket: paths.state_dir.join("gpud.sock"),
@@ -207,9 +345,10 @@ fn build_doctor_report(
         fps_tier: TargetFpsTier::Expected60,
         window_title: "xsim".to_owned(),
     };
+    let pinned_oci_ref = oci_pin.pinned_ref();
     let container = OciContainerSpec {
         engine,
-        image: format!("ghcr.io/stackflip/xsim-runtime:{}", manifest.milestone),
+        image: pinned_oci_ref.clone(),
         session_id: "doctor-check".to_owned(),
         host_uid: 1000,
         host_gid: 1000,
@@ -223,6 +362,9 @@ fn build_doctor_report(
     {
         return Err("xsim doctor configuration check failed");
     }
+    let probe = probe_host_engines();
+    let selection = resolve_engine(explicit_override, resolved_cfg.configured_engine, probe);
+    let install_plan = install_plan_for_distro(detect_host_distro());
     Ok(DoctorReport {
         ok: true,
         apple_store: paths.apple_store.display().to_string(),
@@ -235,6 +377,19 @@ fn build_doctor_report(
         gpud_async_queue_depth: DEFAULT_GPUD_ASYNC_QUEUE_DEPTH,
         container_engine: engine.as_str(),
         oci_preview_image: container.image,
+        pinned_oci_ref,
+        pinned_oci_digest: oci_pin.digest.clone(),
+        config_path: resolved_cfg
+            .config_path
+            .as_ref()
+            .map(|p| p.display().to_string()),
+        configured_engine: resolved_cfg
+            .configured_engine
+            .map(|eng| eng.as_str().to_owned()),
+        engine_probe: probe,
+        engine_selection: setup::selection_label(selection),
+        install_plan,
+        state_fs_type: probe_filesystem_type(&paths.state_dir),
         codecs: [
             format!("{:?}", VideoCodec::AvccH264),
             format!("{:?}", VideoCodec::Mjpeg),
