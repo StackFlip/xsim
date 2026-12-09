@@ -1035,7 +1035,9 @@ def compile_spawn_stdio_bridge(
 
 
 APPCTL_ENTITLEMENTS: dict[str, object] = {
+    "com.apple.backboardd.launchapplications": True,
     "com.apple.frontboard.launchapplications": True,
+    "com.apple.frontboard.open": True,
     "com.apple.frontboard.shutdown": True,
     "com.apple.lsapplicationworkspace.rebuildappdatabases": True,
     "com.apple.multitasking.termination": True,
@@ -1043,6 +1045,7 @@ APPCTL_ENTITLEMENTS: dict[str, object] = {
     "com.apple.private.MobileInstallationHelperService.InstallDaemonOpsEnabled": True,
     "com.apple.private.MobileInstallationHelperService.allowed": True,
     "com.apple.private.coreservices.can-register-install-results": True,
+    "com.apple.private.coreservices.openURL": True,
     "com.apple.private.mobileinstall.allowedSPI": [
         "Install",
         "InstallForLaunchServices",
@@ -1058,6 +1061,7 @@ APPCTL_ENTITLEMENTS: dict[str, object] = {
     "com.apple.private.uninstall.deletion": True,
     "com.apple.runningboard.terminateprocess": True,
     "com.apple.springboard.launchapplications": True,
+    "com.apple.springboard.opensensitiveurl": True,
 }
 
 

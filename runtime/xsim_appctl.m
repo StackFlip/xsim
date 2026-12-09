@@ -389,10 +389,159 @@ static int cmd_terminate(const char *bundle_id) {
     return 1;
 }
 
+static BOOL open_url_via_workspace(NSURL *url) {
+    id ws = get_default_workspace();
+    if (!ws) {
+        return NO;
+    }
+
+    SEL cfgOpenSel = sel_registerName("openURL:configuration:completionHandler:");
+    if ([ws respondsToSelector:cfgOpenSel]) {
+        Class cfgCls = objc_getClass("_LSOpenConfiguration");
+        id cfg = cfgCls ? [[cfgCls alloc] init] : nil;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block uintptr_t cb_raw = 0;
+        __block NSError *cb_err = nil;
+        void (^cb)(uintptr_t, NSError *) = ^(uintptr_t raw, NSError *error) {
+            cb_raw = raw;
+            cb_err = error;
+            dispatch_semaphore_signal(sem);
+        };
+        ((void(*)(id, SEL, id, id, id))objc_msgSend)(ws, cfgOpenSel, url, cfg, cb);
+        long w = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+        fprintf(stderr, "openURL:configuration:completionHandler: -> w=%ld raw=0x%lx err=%s\n",
+                w, (unsigned long)cb_raw, cb_err ? [[cb_err description] UTF8String] : "nil");
+        if (w == 0 && cb_raw != 0 && cb_err == nil) {
+            return YES;
+        }
+    }
+
+    SEL sensSel = sel_registerName("openSensitiveURL:withOptions:error:");
+    if ([ws respondsToSelector:sensSel]) {
+        NSError *err = nil;
+        BOOL ok = ((BOOL(*)(id, SEL, id, id, NSError *__autoreleasing *))objc_msgSend)(
+            ws, sensSel, url, @{}, &err);
+        fprintf(stderr, "openSensitiveURL:withOptions:error: -> ok=%d err=%s\n",
+                (int)ok, err ? [[err description] UTF8String] : "nil");
+        if (ok && err == nil) {
+            return YES;
+        }
+    }
+
+    SEL optsSel = sel_registerName("openURL:withOptions:error:");
+    if ([ws respondsToSelector:optsSel]) {
+        NSError *err = nil;
+        BOOL ok = ((BOOL(*)(id, SEL, id, id, NSError *__autoreleasing *))objc_msgSend)(
+            ws, optsSel, url, @{}, &err);
+        fprintf(stderr, "openURL:withOptions:error: -> ok=%d err=%s\n",
+                (int)ok, err ? [[err description] UTF8String] : "nil");
+        if (ok && err == nil) {
+            return YES;
+        }
+    }
+
+    SEL legacySel = sel_registerName("openURL:");
+    if ([ws respondsToSelector:legacySel]) {
+        BOOL ok = ((BOOL(*)(id, SEL, id))objc_msgSend)(ws, legacySel, url);
+        fprintf(stderr, "openURL: -> ok=%d\n", (int)ok);
+        if (ok) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL open_http_url_via_frontboard(NSURL *url) {
+    NSString * const *symPtr = (NSString * const *)dlsym(RTLD_DEFAULT, "FBSOpenApplicationOptionKeyPayloadURL");
+    NSString *payloadKey = (symPtr && *symPtr) ? *symPtr : @"__PayloadURL";
+    NSDictionary *optsDict = @{ payloadKey: url };
+
+    Class svcCls = objc_getClass("FBSOpenApplicationService");
+    if (svcCls) {
+        id svc = ((id(*)(Class, SEL))objc_msgSend)(svcCls, sel_registerName("serviceWithDefaultShellEndpoint"));
+        SEL openSel = sel_registerName("openApplication:withOptions:completion:");
+        if (svc && [svc respondsToSelector:openSel]) {
+            Class optsCls = objc_getClass("FBSOpenApplicationOptions");
+            SEL optsSel = sel_registerName("optionsWithDictionary:");
+            id openOpts = (optsCls && [optsCls respondsToSelector:optsSel])
+                ? ((id(*)(Class, SEL, id))objc_msgSend)(optsCls, optsSel, optsDict)
+                : optsDict;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block id handleOut = nil;
+            __block NSError *openErr = nil;
+            void (^cb)(id, NSError *) = ^(id handle, NSError *error) {
+                handleOut = handle;
+                openErr = error;
+                dispatch_semaphore_signal(sem);
+            };
+            ((void(*)(id, SEL, id, id, id))objc_msgSend)(
+                svc, openSel, @"com.apple.mobilesafari", openOpts, cb);
+            long w = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+            fprintf(stderr, "FBS openURL mobilesafari -> w=%ld handle=%s err=%s\n",
+                    w, handleOut ? [[handleOut description] UTF8String] : "nil",
+                    openErr ? [[openErr description] UTF8String] : "nil");
+            if (w == 0 && openErr == nil) {
+                return YES;
+            }
+        }
+    }
+
+    Class sysCls = objc_getClass("FBSSystemService");
+    id sysSvc = sysCls ? ((id(*)(Class, SEL))objc_msgSend)(sysCls, sel_registerName("sharedService")) : nil;
+    if (sysSvc) {
+        SEL openSys = sel_registerName("openApplication:options:withResult:");
+        if ([sysSvc respondsToSelector:openSys]) {
+            dispatch_semaphore_t sem2 = dispatch_semaphore_create(0);
+            __block NSError *sysErr = nil;
+            void (^cb2)(NSError *) = ^(NSError *error) {
+                sysErr = error;
+                dispatch_semaphore_signal(sem2);
+            };
+            ((void(*)(id, SEL, id, id, id))objc_msgSend)(
+                sysSvc, openSys, @"com.apple.mobilesafari", optsDict, cb2);
+            long w = dispatch_semaphore_wait(sem2, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+            fprintf(stderr, "FBSSystemService openURL mobilesafari -> w=%ld err=%s\n",
+                    w, sysErr ? [[sysErr description] UTF8String] : "nil");
+            if (w == 0 && sysErr == nil) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static int cmd_openurl(const char *raw_url) {
+    if (!raw_url || raw_url[0] == '\0') {
+        fprintf(stderr, "openurl requires a non-empty URL\n");
+        return 64;
+    }
+    NSString *urlStr = [NSString stringWithUTF8String:raw_url];
+    NSURL *url = urlStr ? [NSURL URLWithString:urlStr] : nil;
+    if (!url || url.scheme.length == 0) {
+        fprintf(stderr, "invalid URL `%s` (expected URL with scheme)\n", raw_url);
+        return 64;
+    }
+    if (!load_fw("/System/Library/Frameworks/CoreServices.framework/CoreServices")) {
+        return 2;
+    }
+    load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices");
+
+    if (open_url_via_workspace(url)) {
+        return 0;
+    }
+    NSString *scheme = url.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) {
+        if (open_http_url_via_frontboard(url)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc < 3) {
-            fprintf(stderr, "usage: xsim-appctl <install <path> <bid> | register <path> <bid> | unregister <path> <bid> | uninstall <bid> | container <bid> [app|data] | open <bid> [args...] | terminate <bid>>\n");
+            fprintf(stderr, "usage: xsim-appctl <install <path> <bid> | register <path> <bid> | unregister <path> <bid> | uninstall <bid> | container <bid> [app|data] | open <bid> [args...] | terminate <bid> | openurl <url>>\n");
             return 64;
         }
         const char *sub = argv[1];
@@ -417,6 +566,9 @@ int main(int argc, const char *argv[]) {
         }
         if (strcmp(sub, "terminate") == 0) {
             return cmd_terminate(argv[2]);
+        }
+        if (strcmp(sub, "openurl") == 0) {
+            return cmd_openurl(argv[2]);
         }
         fprintf(stderr, "invalid xsim-appctl invocation\n");
         return 64;

@@ -2,7 +2,7 @@
 
 - **Milestone:** `Stage 4.4 (Packaging & Multi-FS Portability)`
 - **Tested Binary:** Extracted `xsim` from release host tarball `xsim-0.1.0-dev-linux-x86_64.tar.gz` (`version = 0.1.0-dev`, `milestone = xsim-wave6.27e`)
-- **Pinned OCI Runtime:** `localhost/xsim-runtime:wave6.27e` (`ghcr.io/stackflip/xsim-runtime@sha256:c6ee5488830f9fc28154757110fa4b0275bb8ed8e542f97102b7e5928dda84d3`, `image_id = 7020aa28aa867fbe2ebea1bb0c677864a6b2d78b0f86ab96ff6db6c441553c8a`)
+- **Pinned OCI Runtime:** `localhost/xsim-runtime:wave6.27e` (`ghcr.io/stackflip/xsim-runtime@sha256:91353a61712b9012c7bed30d29e0094129ea11b8806c209b81faf97e00d5256f`, `image_id = 48b4b90b2b6642ea0f4fe5d5195bdc1c2ace95c168096d276d22bc89ad6487a6`)
 - **Runner:** [`runtime/run_multifs_matrix.py`](../runtime/run_multifs_matrix.py) (`schema = xsim-multifs-portability-v1`, GPU backend `hardware`, sample app `kingfisher` / `dev.stackflip.corpus.kingfisher`)
 
 ## Live 4-Cell Verification Matrix (`all_passed: true`)
@@ -24,19 +24,19 @@ All 8 captured visual screenshots (`home-cold`, `app`, and `home-warm` across `b
 2. **XFS `ftype=1` `d_type` requirement:** Rootless `podman` overlay and Darwin `getdirentriesattr` require `d_type` support (`mkfs.xfs -n ftype=1`). Tested unprivileged via `udisksctl loop-setup` / `udisksctl mount`, with complete loop unmount/detach verified afterward.
 3. **`sys_futimes` `NULL` `timeval` and `timespec` conversion (`darling-xnu` `a51a428` -> `darling` `6db0b29af`):** First live `ext4` rehearsal exposed a latent Darling bug in `sys_futimes(int fd, struct bsd_timeval* tv)` (`darling-xnu/.../bsd/impl/time/futimes.c`), which dereferenced `tv[0]` when `tv == NULL` and passed microseconds in `struct linux_timeval` to Linux `__NR_utimensat` instead of nanosecond `struct timespec`. Fixing `tv == NULL` handling and converting `tv_usec * 1000` to `tv_nsec` (matching XNU `bsd/vfs/vfs_syscalls.c:8455-8632`) eliminated all `ext4` fatal signals (`0` fatal faults across all 4 cells).
 4. **Docker root-owned session file cleanup:** `xsim-simctl` removes `Docker` UID 0 session artifacts via a targeted `--user 0:0` container helper during `simctl delete`, leaving zero leftover files or containers while keeping the `simctl` host process unprivileged.
-5. **Dual-engine image portability (`Podman` + `Docker`):** [`packaging/build_release.py`](../packaging/build_release.py) exports strict `oci-archive` (`xsim-runtime-wave6.27e-oci.tar`) while supporting `--load-docker` by streaming `podman save --format docker-archive` into `docker load` and verifying `RootFS.Layers` identity across all 7 layers (`docker_loaded_id = sha256:7020aa28aa867fbe2ebea1bb0c677864a6b2d78b0f86ab96ff6db6c441553c8a`).
+5. **Dual-engine image portability (`Podman` + `Docker`):** [`packaging/build_release.py`](../packaging/build_release.py) exports strict `oci-archive` (`xsim-runtime-wave6.27e-oci.tar`) while supporting `--load-docker` by streaming `podman save --format docker-archive` into `docker load` and verifying `RootFS.Layers` identity across all 7 layers (`docker_loaded_id = sha256:48b4b90b2b6642ea0f4fe5d5195bdc1c2ace95c168096d276d22bc89ad6487a6`).
 
 ## Release Packaging Verification Receipt
 
-Local end-to-end packaging rehearsal via [`packaging/build_release.py`](../packaging/build_release.py) (`verify-release` passed `verified: true`):
+Local end-to-end packaging rehearsal via [`packaging/build_release.py`](../packaging/build_release.py) (`verify-release` passed `verified: true`, refreshed after Stage 5.2 `simctl openurl` / `recordVideo` & `darlingserver` `be552834` `lsopen` support):
 
 | Artifact | Size (Bytes) | SHA-256 |
 | --- | ---: | --- |
-| `xsim-0.1.0-dev-linux-x86_64.tar.gz` | `8,554,029` | `669143d6dc20dc336dfcb4b63358f27903c83560fb19592adbe94d1cc3440556` |
-| `xsim_0.1.0~dev_amd64.deb` | `6,472,808` | `d76be8250d32ec22e6a4225c38bb3e832d3ecb863a1f6cecb064ed18a96b73b3` |
-| `xsim-gpl-source-xsim-wave6.27e.tar.zst` | `25,540,254` | `904328c42c4a6a0ddb96285d6787a93e618b2f4ddc8583be76a3f442f8aba375` |
-| `gpl-source-manifest.json` | `3,544` | `9b3786c983ff32206fb011eb9a849b8a615dda2fbb9db6f87e02cc87ce8928ef` |
-| `xsim-runtime-wave6.27e-oci.tar` | `199,226,880` | `be5dff1fa4d80a660d3612e0a179ee7ff1001faa22495e220459de95d88ec887` |
-| `xsim-release-manifest.json` | — | `90e08a000e9e659adfd9be14d12298ff6b2f6893b2827b3d65ff83b21b19692a` |
+| `xsim-0.1.0-dev-linux-x86_64.tar.gz` | `8,565,302` | `c61cb9eb745790d347158e5644590c9e374b6724f77cffa93d4bf06012091c8a` |
+| `xsim_0.1.0~dev_amd64.deb` | `6,478,766` | `2b0b7c4e0a32abdff1fd32cec3562076a47ebf50be7cd9e204d3350fad78f890` |
+| `xsim-gpl-source-xsim-wave6.27e.tar.zst` | `25,540,420` | `b41296c11067a46411ba808990dc9a8156eb30be4ec7616d1ed696ffdc97c73e` |
+| `gpl-source-manifest.json` | `3,544` | `e17bc93a784ced892ffd7760cdeec11f8c25eb7a98ebda20e8ecbf3949818290` |
+| `xsim-runtime-wave6.27e-oci.tar` | `199,227,392` | `872a4694ddfbbdfd49dc80825bd6bc8867528c0d8e65aa1b85ca4162dec02e4e` |
+| `xsim-release-manifest.json` | — | `6e295711c596dda54a5f6371b26e8946087d61ca392a9aaf6d978f79d708f98c` |
 
 Shared-library verification (`ldd` across extracted `bin/{xsim,xsim-serve,xsim-viewer,xsim-gpud}`): every binary dynamically links solely `linux-vdso.so.1`, `libgcc_s.so.1`, `libm.so.6` (`xsim`, `xsim-viewer`, `xsim-gpud`), `libc.so.6`, and `/lib64/ld-linux-x86-64.so.2` with zero Qt, X11, Wayland, or `libvulkan` host links, and `xsim_0.1.0~dev_amd64.deb` declares `Depends: libc6, podman | docker.io`.

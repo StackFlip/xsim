@@ -117,8 +117,14 @@ pub enum SimctlCommand {
 /// Capture action supported under `simctl io`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IoAction {
-    Screenshot { output_path: PathBuf },
-    RecordVideo { output_path: PathBuf },
+    Screenshot {
+        output_path: PathBuf,
+    },
+    RecordVideo {
+        output_path: PathBuf,
+        force: bool,
+        duration_secs: Option<u64>,
+    },
 }
 
 /// One simulator device record matching Apple `simctl list devices --json` fields.
@@ -536,6 +542,23 @@ fn parse_io(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
             arg: "operation",
         });
     };
+    let action = match verb.as_str() {
+        "screenshot" => parse_io_screenshot(tail)?,
+        "recordVideo" => parse_io_record_video(tail)?,
+        _ => {
+            return Err(SimctlParseError::UnknownFlag {
+                subcommand: "io",
+                flag: verb.clone(),
+            });
+        }
+    };
+    Ok(SimctlCommand::Io {
+        device: device.clone(),
+        action,
+    })
+}
+
+fn parse_io_screenshot(tail: &[String]) -> Result<IoAction, SimctlParseError> {
     let Some((path, extra)) = tail.split_first() else {
         return Err(SimctlParseError::MissingArg {
             subcommand: "io",
@@ -548,21 +571,82 @@ fn parse_io(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
             flag: flag.clone(),
         });
     }
-    let output_path = PathBuf::from(path);
-    let action = match verb.as_str() {
-        "screenshot" => IoAction::Screenshot { output_path },
-        "recordVideo" => IoAction::RecordVideo { output_path },
-        _ => {
+    Ok(IoAction::Screenshot {
+        output_path: PathBuf::from(path),
+    })
+}
+
+fn parse_io_record_video(tail: &[String]) -> Result<IoAction, SimctlParseError> {
+    let mut force = false;
+    let mut duration_secs: Option<u64> = None;
+    let mut output_path: Option<PathBuf> = None;
+    let mut idx = 0_usize;
+    while let Some(tok) = tail.get(idx) {
+        if tok == "-f" || tok == "--force" {
+            force = true;
+        } else if let Some(val) = tok.strip_prefix("--codec=") {
+            validate_record_codec(val)?;
+        } else if tok == "--codec" {
+            idx += 1;
+            let Some(val) = tail.get(idx) else {
+                return Err(SimctlParseError::MissingArg {
+                    subcommand: "io",
+                    arg: "codec",
+                });
+            };
+            validate_record_codec(val)?;
+        } else if let Some(raw) = tok.strip_prefix("--duration=") {
+            duration_secs = Some(parse_record_duration(raw)?);
+        } else if tok == "--duration" {
+            idx += 1;
+            let Some(raw) = tail.get(idx) else {
+                return Err(SimctlParseError::MissingArg {
+                    subcommand: "io",
+                    arg: "duration",
+                });
+            };
+            duration_secs = Some(parse_record_duration(raw)?);
+        } else if tok.starts_with('-') || output_path.is_some() {
             return Err(SimctlParseError::UnknownFlag {
                 subcommand: "io",
-                flag: verb.clone(),
+                flag: tok.clone(),
             });
+        } else {
+            output_path = Some(PathBuf::from(tok));
         }
+        idx += 1;
+    }
+    let Some(output_path) = output_path else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "io",
+            arg: "path",
+        });
     };
-    Ok(SimctlCommand::Io {
-        device: device.clone(),
-        action,
+    Ok(IoAction::RecordVideo {
+        output_path,
+        force,
+        duration_secs,
     })
+}
+
+fn validate_record_codec(codec: &str) -> Result<(), SimctlParseError> {
+    if codec == "h264" {
+        return Ok(());
+    }
+    Err(SimctlParseError::UnknownFlag {
+        subcommand: "io",
+        flag: format!("--codec={codec}"),
+    })
+}
+
+fn parse_record_duration(raw: &str) -> Result<u64, SimctlParseError> {
+    raw.parse::<u64>()
+        .ok()
+        .filter(|&secs| (1..=3600).contains(&secs))
+        .ok_or_else(|| SimctlParseError::UnknownFlag {
+            subcommand: "io",
+            flag: format!("--duration={raw}"),
+        })
 }
 
 fn parse_openurl(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
@@ -632,6 +716,27 @@ mod tests {
                 },
             }
         );
+        assert_eq!(
+            parse_simctl_args(&vecs(&[
+                "io",
+                "booted",
+                "recordVideo",
+                "--force",
+                "--codec=h264",
+                "--duration",
+                "4",
+                "/tmp/out.mp4",
+            ]))
+            .unwrap(),
+            SimctlCommand::Io {
+                device: "booted".to_owned(),
+                action: IoAction::RecordVideo {
+                    output_path: PathBuf::from("/tmp/out.mp4"),
+                    force: true,
+                    duration_secs: Some(4),
+                },
+            }
+        );
         let serialized = serde_json::to_string(&DeviceListJson::default()).unwrap();
         assert_eq!(serialized, r#"{"devices":{}}"#);
     }
@@ -653,6 +758,26 @@ mod tests {
         assert!(matches!(
             parse_simctl_args(&vecs(&["openurl", "booted"])),
             Err(SimctlParseError::MissingArg { arg: "url", .. })
+        ));
+        assert!(matches!(
+            parse_simctl_args(&vecs(&[
+                "io",
+                "booted",
+                "recordVideo",
+                "--codec=hevc",
+                "/tmp/out.mp4"
+            ])),
+            Err(SimctlParseError::UnknownFlag { .. })
+        ));
+        assert!(matches!(
+            parse_simctl_args(&vecs(&[
+                "io",
+                "booted",
+                "recordVideo",
+                "--duration=0",
+                "/tmp/out.mp4"
+            ])),
+            Err(SimctlParseError::UnknownFlag { .. })
         ));
     }
 }

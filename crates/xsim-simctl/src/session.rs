@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -766,6 +766,387 @@ pub fn screenshot_device(sock_path: &Path, output_path: &Path) -> Result<Option<
     Ok(None)
 }
 
+/// Video capture summary returned by [`record_video_device`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordVideoStats {
+    pub frames_written: u64,
+    pub bytes_written: u64,
+}
+
+const XSF0_MAGIC: [u8; 4] = *b"XSF0";
+const XSF0_HEADER_LEN: usize = 25;
+const XSF0_CODEC_AVCC_H264: u8 = 1;
+const MAX_RECORD_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const RECORD_READ_TICK: Duration = Duration::from_millis(250);
+const DEFAULT_UNBOUNDED_RECORD_SECS: u64 = 3600;
+
+/// Convert `4`-byte big-endian length-prefixed `AVCC` `H.264` NAL units into Annex B (`00 00 00 01`) bytes.
+///
+/// # Errors
+/// Returns an error string when `avcc` is empty, truncated, has zero-length NALUs, or contains no units.
+pub fn avcc_to_annexb(avcc: &[u8]) -> Result<Vec<u8>, String> {
+    if avcc.is_empty() {
+        return Err("AVCC payload is empty".to_owned());
+    }
+    let mut out = Vec::with_capacity(avcc.len().saturating_add(16));
+    let mut offset = 0_usize;
+    while offset < avcc.len() {
+        let Some(len_slice) = avcc.get(offset..offset.saturating_add(4)) else {
+            return Err("truncated AVCC NALU length prefix".to_owned());
+        };
+        let len_arr: [u8; 4] = len_slice
+            .try_into()
+            .map_err(|_| "AVCC length slice mismatch".to_owned())?;
+        let nal_len = usize::try_from(u32::from_be_bytes(len_arr))
+            .map_err(|_| "AVCC NALU length exceeds usize".to_owned())?;
+        if nal_len == 0 {
+            return Err("AVCC NALU length must be non-zero".to_owned());
+        }
+        let nal_start = offset.saturating_add(4);
+        let nal_end = nal_start
+            .checked_add(nal_len)
+            .ok_or_else(|| "AVCC NALU length overflow".to_owned())?;
+        let Some(nal) = avcc.get(nal_start..nal_end) else {
+            return Err(format!(
+                "truncated AVCC NALU payload (need {nal_len} bytes at offset {nal_start})"
+            ));
+        };
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+        offset = nal_end;
+    }
+    if out.is_empty() {
+        return Err("AVCC payload contained zero NAL units".to_owned());
+    }
+    Ok(out)
+}
+
+/// Record live `AVCC H.264` frames from `serve.sock` (`/stream.xsf0?codec=h264`) into an MP4 file via `ffmpeg`.
+///
+/// # Errors
+/// Returns an error string when `output_path` exists without `force`, socket streaming fails, or `ffmpeg` fails.
+pub fn record_video_device(
+    sock_path: &Path,
+    output_path: &Path,
+    force: bool,
+    duration: Option<Duration>,
+) -> Result<RecordVideoStats, String> {
+    prepare_video_output_path(output_path, force)?;
+    let stream = connect_video_stream(sock_path)?;
+    let mut reader = BufReader::new(stream);
+    let head_deadline = Instant::now() + Duration::from_secs(5);
+    read_http_stream_head(&mut reader, head_deadline)?;
+
+    let (mux_target, movflags, rename_after) = if duration.is_some() {
+        (
+            output_path.with_extension(format!("mp4.tmp.{}", process::id())),
+            "+faststart",
+            true,
+        )
+    } else {
+        (
+            output_path.to_path_buf(),
+            "+frag_keyframe+empty_moov+default_base_moof",
+            false,
+        )
+    };
+    let res = run_ffmpeg_mux(&mut reader, &mux_target, movflags, duration);
+    match res {
+        Ok(frames_written) => {
+            finalize_video_file(output_path, &mux_target, rename_after, frames_written)
+        }
+        Err(err) => {
+            if rename_after {
+                drop(fs::remove_file(&mux_target));
+            }
+            Err(err)
+        }
+    }
+}
+
+fn prepare_video_output_path(output_path: &Path, force: bool) -> Result<(), String> {
+    if output_path == Path::new("-") {
+        return Err("recordVideo requires a file path (stdout '-' is unsupported)".to_owned());
+    }
+    if output_path.exists() && !force {
+        return Err(format!(
+            "output path `{}` already exists (pass --force to overwrite)",
+            output_path.display()
+        ));
+    }
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all `{}` failed: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn connect_video_stream(sock_path: &Path) -> Result<UnixStream, String> {
+    let mut stream = UnixStream::connect(sock_path)
+        .map_err(|e| format!("connect `{}` failed: {e}", sock_path.display()))?;
+    stream
+        .set_read_timeout(Some(RECORD_READ_TICK))
+        .map_err(|e| format!("set_read_timeout failed: {e}"))?;
+    stream
+        .set_write_timeout(Some(HTTP_TIMEOUT))
+        .map_err(|e| format!("set_write_timeout failed: {e}"))?;
+    let req =
+        "GET /stream.xsf0?codec=h264 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("write /stream.xsf0 request failed: {e}"))?;
+    Ok(stream)
+}
+
+fn read_http_stream_head(
+    reader: &mut BufReader<UnixStream>,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut head = Vec::with_capacity(256);
+    let mut byte = [0_u8; 1];
+    while head.len() < 8192 {
+        if !read_exact_with_deadline(reader, &mut byte, deadline)? {
+            return Err("timed out or EOF before /stream.xsf0 HTTP response header".to_owned());
+        }
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            let text = std::str::from_utf8(&head)
+                .map_err(|_| "non-UTF8 /stream.xsf0 response header".to_owned())?;
+            let status_line = text
+                .lines()
+                .next()
+                .ok_or_else(|| "empty /stream.xsf0 HTTP response".to_owned())?;
+            let code_tok = status_line
+                .split_whitespace()
+                .nth(1)
+                .ok_or_else(|| format!("malformed HTTP status line: `{status_line}`"))?;
+            if code_tok != "200" {
+                return Err(format!("/stream.xsf0 returned HTTP {code_tok}"));
+            }
+            return Ok(());
+        }
+    }
+    Err("/stream.xsf0 HTTP header exceeded 8192 bytes".to_owned())
+}
+
+fn run_ffmpeg_mux(
+    reader: &mut BufReader<UnixStream>,
+    mux_target: &Path,
+    movflags: &str,
+    duration: Option<Duration>,
+) -> Result<u64, String> {
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "h264",
+            "-r",
+            "30",
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "copy",
+            "-f",
+            "mp4",
+            "-movflags",
+            movflags,
+        ])
+        .arg(mux_target)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn ffmpeg for recordVideo: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "ffmpeg recordVideo stdin missing".to_owned())?;
+    let stream_res = stream_xsf0_packets_to_stdin(reader, &mut stdin, duration);
+    drop(stdin);
+    let stderr_text = read_child_stderr(child.stderr.take());
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait for ffmpeg recordVideo failed: {e}"))?;
+    let frames_written = stream_res?;
+    if !status.success() {
+        return Err(format!(
+            "ffmpeg recordVideo mux failed ({status}): {}",
+            stderr_text.trim()
+        ));
+    }
+    Ok(frames_written)
+}
+
+fn stream_xsf0_packets_to_stdin(
+    reader: &mut BufReader<UnixStream>,
+    stdin: &mut impl Write,
+    duration: Option<Duration>,
+) -> Result<u64, String> {
+    let dur = duration.unwrap_or_else(|| Duration::from_secs(DEFAULT_UNBOUNDED_RECORD_SECS));
+    let capture_deadline = Instant::now() + dur;
+    let first_frame_deadline = Instant::now() + dur.max(Duration::from_secs(10));
+    let mut frames_written = 0_u64;
+    let mut hdr = [0_u8; XSF0_HEADER_LEN];
+    loop {
+        let step_deadline = if frames_written == 0 {
+            first_frame_deadline
+        } else {
+            capture_deadline
+        };
+        if !read_exact_with_deadline(reader, &mut hdr, step_deadline)? {
+            break;
+        }
+        let payload_len = parse_xsf0_h264_header(&hdr)?;
+        let mut payload = vec![0_u8; payload_len];
+        let payload_deadline = Instant::now() + Duration::from_secs(5);
+        if !read_exact_with_deadline(reader, &mut payload, payload_deadline)? {
+            return Err("stream ended mid-packet while reading H.264 payload".to_owned());
+        }
+        let annexb = avcc_to_annexb(&payload)?;
+        stdin
+            .write_all(&annexb)
+            .map_err(|e| format!("write H.264 bytes to ffmpeg failed: {e}"))?;
+        frames_written = frames_written.saturating_add(1);
+    }
+    if frames_written == 0 {
+        return Err("no H.264 frames received from /stream.xsf0 before timeout".to_owned());
+    }
+    stdin
+        .flush()
+        .map_err(|e| format!("flush ffmpeg stdin failed: {e}"))?;
+    Ok(frames_written)
+}
+
+fn parse_xsf0_h264_header(hdr: &[u8; XSF0_HEADER_LEN]) -> Result<usize, String> {
+    if hdr.get(..4) != Some(&XSF0_MAGIC) {
+        return Err("invalid XSF0 frame magic from /stream.xsf0".to_owned());
+    }
+    let codec = hdr.get(4).copied().unwrap_or(0);
+    if codec != XSF0_CODEC_AVCC_H264 {
+        return Err(format!("unexpected XSF0 codec id {codec} (expected 1)"));
+    }
+    let width = read_be_u32(hdr, 5)?;
+    let height = read_be_u32(hdr, 9)?;
+    if width == 0 || height == 0 {
+        return Err("XSF0 frame reported zero dimensions".to_owned());
+    }
+    let payload_len_u32 = read_be_u32(hdr, 21)?;
+    let payload_len = usize::try_from(payload_len_u32)
+        .map_err(|_| "XSF0 frame payload length overflow".to_owned())?;
+    if payload_len == 0 || payload_len > MAX_RECORD_FRAME_BYTES {
+        return Err(format!(
+            "XSF0 frame payload length {payload_len} out of range"
+        ));
+    }
+    Ok(payload_len)
+}
+
+fn read_be_u32(bytes: &[u8], offset: usize) -> Result<u32, String> {
+    let Some(slice) = bytes.get(offset..offset.saturating_add(4)) else {
+        return Err("truncated XSF0 header field".to_owned());
+    };
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| "XSF0 header field length mismatch".to_owned())?;
+    Ok(u32::from_be_bytes(arr))
+}
+
+fn read_exact_with_deadline(
+    reader: &mut BufReader<UnixStream>,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<bool, String> {
+    let mut offset = 0_usize;
+    let mut grace_deadline: Option<Instant> = None;
+    while offset < buf.len() {
+        let active_deadline = if offset == 0 {
+            deadline
+        } else {
+            *grace_deadline
+                .get_or_insert_with(|| deadline.max(Instant::now() + Duration::from_secs(2)))
+        };
+        if Instant::now() >= active_deadline {
+            return if offset == 0 {
+                Ok(false)
+            } else {
+                Err("timed out mid-packet while reading /stream.xsf0".to_owned())
+            };
+        }
+        let Some(tail) = buf.get_mut(offset..) else {
+            break;
+        };
+        match reader.read(tail) {
+            Ok(0) => {
+                return if offset == 0 {
+                    Ok(false)
+                } else {
+                    Err("unexpected EOF mid-packet on /stream.xsf0".to_owned())
+                };
+            }
+            Ok(n) => offset = offset.saturating_add(n),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(err) => return Err(format!("read /stream.xsf0 failed: {err}")),
+        }
+    }
+    Ok(true)
+}
+
+fn read_child_stderr(stderr: Option<process::ChildStderr>) -> String {
+    let Some(mut pipe) = stderr else {
+        return String::new();
+    };
+    let mut text = String::new();
+    if pipe.read_to_string(&mut text).is_err() {
+        return String::new();
+    }
+    text
+}
+
+fn finalize_video_file(
+    output_path: &Path,
+    mux_target: &Path,
+    rename_after: bool,
+    frames_written: u64,
+) -> Result<RecordVideoStats, String> {
+    if rename_after {
+        fs::rename(mux_target, output_path).map_err(|e| {
+            drop(fs::remove_file(mux_target));
+            format!(
+                "rename `{}` -> `{}` failed: {e}",
+                mux_target.display(),
+                output_path.display()
+            )
+        })?;
+    }
+    let meta = fs::metadata(output_path).map_err(|e| {
+        format!(
+            "stat recorded video `{}` failed: {e}",
+            output_path.display()
+        )
+    })?;
+    let bytes_written = meta.len();
+    if bytes_written == 0 {
+        return Err(format!(
+            "recorded video `{}` is empty",
+            output_path.display()
+        ));
+    }
+    Ok(RecordVideoStats {
+        frames_written,
+        bytes_written,
+    })
+}
+
 /// Extract child environment overrides prefixed with `SIMCTL_CHILD_`.
 #[must_use]
 pub fn extract_simctl_child_env(env_vars: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -1389,5 +1770,82 @@ mod tests {
             Some("/tmp/fw")
         );
         assert_eq!(child.get("FOO").map(String::as_str), Some("bar"));
+    }
+
+    #[test]
+    fn avcc_to_annexb_converts_valid_and_rejects_malformed_packets() {
+        let avcc = [0, 0, 0, 2, 0x67, 0x42, 0, 0, 0, 2, 0x65, 0x88];
+        assert_eq!(
+            avcc_to_annexb(&avcc).unwrap(),
+            vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88]
+        );
+        assert!(avcc_to_annexb(&[]).is_err());
+        assert!(avcc_to_annexb(&[0, 0, 0]).is_err());
+        assert!(avcc_to_annexb(&[0, 0, 0, 0]).is_err());
+        assert!(avcc_to_annexb(&[0, 0, 0, 5, 0x65, 0x88]).is_err());
+    }
+
+    #[test]
+    fn record_video_device_muxes_loopback_h264_xsf0_and_enforces_force() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use xsim_serve::encode::H264StreamEncoder;
+        use xsim_serve::frame_store::{FrameTransport, RawFrame};
+        use xsim_serve::ingest::XSIM_FRAME_BGRA;
+        use xsim_serve::{FrameHeader, VideoCodec};
+
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-recvid-{}", now_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let sock_path = root.join("serve.sock");
+        let out_mp4 = root.join("clip.mp4");
+
+        let mut enc = H264StreamEncoder::new(PathBuf::from("ffmpeg"));
+        let frame = RawFrame {
+            seq: 1,
+            width: 64,
+            height: 64,
+            bytes_per_row: 64 * 4,
+            pixel_format: XSIM_FRAME_BGRA,
+            transport: FrameTransport::Inline,
+            received_at: Instant::now(),
+            pixels: Arc::from(vec![0x80_u8; 64 * 64 * 4]),
+        };
+        let avcc = enc.encode_frame(&frame).unwrap();
+        let hdr = FrameHeader {
+            codec: VideoCodec::AvccH264,
+            width: 64,
+            height: 64,
+            seq: 1,
+            payload_len: u32::try_from(avcc.len()).unwrap(),
+        }
+        .encode()
+        .unwrap();
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req_buf = [0_u8; 512];
+            assert!(conn.read(&mut req_buf).is_ok());
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n")
+                .unwrap();
+            conn.write_all(&hdr).unwrap();
+            conn.write_all(&avcc).unwrap();
+            conn.flush().unwrap();
+        });
+
+        let stats =
+            record_video_device(&sock_path, &out_mp4, false, Some(Duration::from_secs(1))).unwrap();
+        srv.join().unwrap();
+        assert_eq!(stats.frames_written, 1);
+        assert!(stats.bytes_written > 0);
+        let mp4_bytes = fs::read(&out_mp4).unwrap();
+        assert!(mp4_bytes.windows(4).any(|w| w == b"ftyp"));
+        assert!(mp4_bytes.windows(4).any(|w| w == b"moov"));
+
+        let no_force =
+            record_video_device(&sock_path, &out_mp4, false, Some(Duration::from_secs(1)));
+        assert!(no_force.is_err());
+
+        assert!(fs::remove_dir_all(&root).is_ok());
     }
 }

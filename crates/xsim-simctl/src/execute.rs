@@ -12,8 +12,8 @@ use xsim_runtime::{ContainerEngine, DiscoveredRuntime, discover_prepared_runtime
 
 use crate::session::{
     boot_device, extract_simctl_child_env, is_session_live, launch_app_in_device,
-    probe_serve_health, screenshot_device, shutdown_device, spawn_in_device_with_env,
-    wait_for_boot_ready,
+    probe_serve_health, record_video_device, screenshot_device, shutdown_device,
+    spawn_in_device_with_env, wait_for_boot_ready,
 };
 use crate::store::{
     DeviceSet, SessionRecord, StoredDevice, device_layout, find_app_bundle, generate_uuid_v4_upper,
@@ -23,8 +23,8 @@ use crate::store::{
 use crate::{
     AppContainerKind, DeleteTarget, DeviceEntry, DeviceListJson, DeviceTypeEntry,
     DeviceTypeListJson, EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_OK, EXIT_UNSUPPORTED,
-    EraseTarget, FullListJson, IoAction, ListFilter, RuntimeEntry, RuntimeListJson, SimctlCommand,
-    SupportedDeviceTypeEntry,
+    EXIT_USAGE, EraseTarget, FullListJson, IoAction, ListFilter, RuntimeEntry, RuntimeListJson,
+    SimctlCommand, SupportedDeviceTypeEntry,
 };
 
 /// Host execution context passed by `xsim cli` into [`execute_simctl`].
@@ -143,9 +143,7 @@ pub fn execute_simctl(cmd: &SimctlCommand, ctx: &SimctlContext) -> SimctlOutcome
             kind,
         } => exec_get_app_container(ctx, device, bundle_id, *kind),
         SimctlCommand::Io { device, action } => exec_io(ctx, device, action),
-        SimctlCommand::OpenUrl { device, url } => {
-            exec_unwired_device_op(ctx, device, &format!("openurl {url}"))
-        }
+        SimctlCommand::OpenUrl { device, url } => exec_openurl(ctx, device, url),
     }
 }
 
@@ -915,24 +913,68 @@ fn exec_io(ctx: &SimctlContext, selector: &str, action: &IoAction) -> SimctlOutc
                 Err(err) => SimctlOutcome::err(1, err),
             }
         }
-        IoAction::RecordVideo { output_path } => SimctlOutcome::err(
-            EXIT_UNSUPPORTED,
-            format!(
-                "simctl io recordVideo ({}) is not yet wired to xsim-serve H.264 stream muxer",
-                output_path.display()
-            ),
-        ),
+        IoAction::RecordVideo {
+            output_path,
+            force,
+            duration_secs,
+        } => {
+            let sock = record.socket_dir.join("serve.sock");
+            let dur = duration_secs.map(Duration::from_secs);
+            match record_video_device(&sock, output_path, *force, dur) {
+                Ok(stats) => SimctlOutcome::ok_text(format!(
+                    "Wrote video to: {} (frames={}, bytes={})\n",
+                    output_path.display(),
+                    stats.frames_written,
+                    stats.bytes_written
+                )),
+                Err(err) => SimctlOutcome::err(1, err),
+            }
+        }
     }
 }
 
-fn exec_unwired_device_op(ctx: &SimctlContext, selector: &str, op_label: &str) -> SimctlOutcome {
-    if let Err(err_out) = resolve_booted_session(ctx, selector) {
-        return err_out;
+fn is_valid_openurl_scheme(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
     }
-    SimctlOutcome::err(
-        EXIT_UNSUPPORTED,
-        format!("simctl {op_label}: in-guest SpringBoard/XPC action handler is not yet wired"),
-    )
+    let Some((scheme, _rest)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn exec_openurl(ctx: &SimctlContext, selector: &str, url: &str) -> SimctlOutcome {
+    if !is_valid_openurl_scheme(url) {
+        return SimctlOutcome::err(
+            EXIT_USAGE,
+            format!("simctl openurl: invalid URL `{url}` (missing URL scheme)"),
+        );
+    }
+    let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
+        Ok(tuple) => tuple,
+        Err(out) => return out,
+    };
+    let rt = find_device_runtime(&runtimes, &dev);
+    let Some(appctl) = appctl_darwin_path(rt) else {
+        return SimctlOutcome::err(
+            EXIT_UNSUPPORTED,
+            format!("simctl openurl {url}: in-guest appctl bridge is unavailable"),
+        );
+    };
+    let args = ["openurl".to_owned(), url.trim().to_owned()];
+    match spawn_in_device_with_env(&record, &appctl, &args, &BTreeMap::new()) {
+        Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
+        Ok((code, stdout, stderr)) => {
+            appctl_failure_outcome(code, &format!("openurl {url}"), &stdout, &stderr)
+        }
+        Err(err) => SimctlOutcome::err(1, err),
+    }
 }
 
 type DeviceSessionTuple = (StoredDevice, Option<SessionRecord>, Vec<DiscoveredRuntime>);
@@ -1075,6 +1117,39 @@ mod tests {
             &ctx,
         );
         assert_eq!(out.exit_code, EXIT_INVALID_DEVICE);
+        assert!(fs::remove_dir_all(&state_dir).is_ok());
+    }
+
+    #[test]
+    fn openurl_validates_scheme_and_requires_booted_device() {
+        let nanos = now_epoch_secs();
+        let state_dir = PathBuf::from(format!("/tmp/xsim-exec-openurl-{nanos}"));
+        let ctx = SimctlContext {
+            paths: XsimPaths {
+                apple_store: PathBuf::from("/tmp/apple"),
+                runtimes_dir: PathBuf::from("/tmp/empty-rt"),
+                state_dir: state_dir.clone(),
+            },
+            engine: ContainerEngine::Podman,
+            env_vars: BTreeMap::new(),
+        };
+        assert!(fs::create_dir_all(&state_dir).is_ok());
+        let bad = execute_simctl(
+            &SimctlCommand::OpenUrl {
+                device: "booted".to_owned(),
+                url: "not-a-url".to_owned(),
+            },
+            &ctx,
+        );
+        assert_eq!(bad.exit_code, EXIT_USAGE);
+        let no_dev = execute_simctl(
+            &SimctlCommand::OpenUrl {
+                device: "booted".to_owned(),
+                url: "https://stackflip.dev".to_owned(),
+            },
+            &ctx,
+        );
+        assert_eq!(no_dev.exit_code, EXIT_INVALID_DEVICE);
         assert!(fs::remove_dir_all(&state_dir).is_ok());
     }
 }
