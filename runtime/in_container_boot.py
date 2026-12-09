@@ -723,19 +723,18 @@ def start_mdns_bridge(
     raise TimeoutError(f"Timed out waiting for xsim_mdns_bridge ready; tail={tail!r}")
 
 
-def start_host_services(
+def build_host_services_spec(
     *,
-    prefix: Path,
-    logs_dir: Path,
-    logs_darwin: str,
     width: int,
     height: int,
     scale: int,
     refresh_centihz: int,
     metal_socket_container: str | None = None,
     debug_logs: bool = False,
-) -> dict[str, float]:
-    """Start `iosurface-remote-server`, `sfb-listener`, `indigo-input-bridge`, and optional `metal-sim-server`."""
+    frame_trace: bool = False,
+    disable_shm_ring: bool = False,
+) -> list[tuple[str, str, str, list[str], list[str]]]:
+    """Build `(name, label, ready_marker, env_list, argv)` tuples for display/Metal host services."""
     display_bin = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
     socket_darwin = darwin_path(CONTAINER_SOCKET_MOUNT)
     coresim_darwin = darwin_path(CONTAINER_CORESIM_MOUNT)
@@ -743,7 +742,7 @@ def start_host_services(
         f"{coresim_darwin}/Library/Developer/PrivateFrameworks/CoreSimulator.framework"
         "/Versions/A/Frameworks/SimFramebuffer.framework/Versions/A/SimFramebuffer"
     )
-    launchctl_ctx = f"{display_bin}/launchctl-context"
+    trace_env = ["XSIM_FRAME_TRACE=1"] if frame_trace else []
 
     services = [
         (
@@ -775,11 +774,8 @@ def start_host_services(
                 f"DYLD_FRAMEWORK_PATH={display_bin}",
                 f"DYLD_LIBRARY_PATH={display_bin}",
                 "SIMULATOR_FRAMEBUFFER_FRAMEWORK=1",
-                *(
-                    ()
-                    if os.environ.get("XSIM_DISABLE_SHM_RING") == "1"
-                    else (f"XSIM_FRAME_SHM_PATH={socket_darwin}/frames.shm",)
-                ),
+                *([] if disable_shm_ring else [f"XSIM_FRAME_SHM_PATH={socket_darwin}/frames.shm"]),
+                *trace_env,
                 "DYLD_INSERT_LIBRARIES="
                 + ":".join(
                     f"{display_bin}/{lib}"
@@ -828,6 +824,7 @@ def start_host_services(
             f"DYLD_LIBRARY_PATH={display_bin}",
             "XSIM_HOST_XPC_STRING_WIRE=1",
             "XSIM_HOST_XPC_SHMEM_WIRE=1",
+            *trace_env,
             "DYLD_INSERT_LIBRARIES="
             + ":".join(
                 f"{display_bin}/{lib}"
@@ -855,6 +852,34 @@ def start_host_services(
                 metal_args,
             )
         )
+    return services
+
+
+def start_host_services(
+    *,
+    prefix: Path,
+    logs_dir: Path,
+    logs_darwin: str,
+    width: int,
+    height: int,
+    scale: int,
+    refresh_centihz: int,
+    metal_socket_container: str | None = None,
+    debug_logs: bool = False,
+) -> dict[str, float]:
+    """Start `iosurface-remote-server`, `sfb-listener`, `indigo-input-bridge`, and optional `metal-sim-server`."""
+    display_bin = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
+    launchctl_ctx = f"{display_bin}/launchctl-context"
+    services = build_host_services_spec(
+        width=width,
+        height=height,
+        scale=scale,
+        refresh_centihz=refresh_centihz,
+        metal_socket_container=metal_socket_container,
+        debug_logs=debug_logs,
+        frame_trace=os.environ.get("XSIM_FRAME_TRACE") == "1",
+        disable_shm_ring=os.environ.get("XSIM_DISABLE_SHM_RING") == "1",
+    )
 
     timings: dict[str, float] = {}
 

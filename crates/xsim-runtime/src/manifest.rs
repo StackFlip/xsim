@@ -222,6 +222,7 @@ pub struct PreparedSessionLaunch {
     pub debug_logs: bool,
     pub refresh_centihz: u32,
     pub boot_profile: String,
+    pub frame_trace: bool,
 }
 
 impl PreparedSessionLaunch {
@@ -373,6 +374,10 @@ impl PreparedSessionLaunch {
         for (k, v) in envs {
             argv.push("-e".to_owned());
             argv.push(format!("{k}={v}"));
+        }
+        if self.frame_trace {
+            argv.push("-e".to_owned());
+            argv.push("XSIM_FRAME_TRACE=1".to_owned());
         }
     }
 
@@ -598,6 +603,7 @@ mod tests {
             debug_logs: false,
             refresh_centihz: 6000,
             boot_profile: "fast".to_owned(),
+            frame_trace: false,
         }
     }
 
@@ -612,6 +618,18 @@ mod tests {
         assert!(podman_argv.contains(&"/tmp/sock:/run/xsim:rw,Z".to_owned()));
         assert!(podman_argv.contains(&"--metal-socket".to_owned()));
         assert!(podman_argv.contains(&"fast".to_owned()));
+        assert!(!podman_argv.contains(&"XSIM_FRAME_TRACE=1".to_owned()));
+
+        let mut traced = sample_launch(ContainerEngine::Podman);
+        traced.frame_trace = true;
+        let Ok((_, traced_argv)) = traced.to_detached_run_argv() else {
+            panic!("traced detached argv failed");
+        };
+        assert!(
+            traced_argv
+                .windows(2)
+                .any(|w| w == ["-e", "XSIM_FRAME_TRACE=1"])
+        );
 
         let Ok((dprog, docker_argv)) =
             sample_launch(ContainerEngine::Docker).to_detached_run_argv()

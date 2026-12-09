@@ -478,6 +478,12 @@ fn start_power_daemon(
     Ok(pid)
 }
 
+fn frame_trace_enabled(env_vars: &BTreeMap<String, String>) -> bool {
+    env_vars
+        .get("XSIM_FRAME_TRACE")
+        .is_some_and(|v| v.trim() == "1")
+}
+
 fn start_gpud_daemon(
     layout: &DeviceLayout,
     socket_dir: &Path,
@@ -512,11 +518,17 @@ fn start_gpud_daemon(
     if !debug_logs_enabled(env_vars) {
         args.push("--quiet".to_owned());
     }
-    let mut child = Command::new(&gpud_bin)
-        .args(&args)
+    let mut cmd = Command::new(&gpud_bin);
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(gpud_log)
-        .stderr(gpud_err)
+        .stderr(gpud_err);
+    if frame_trace_enabled(env_vars) {
+        cmd.env("XSIM_FRAME_TRACE", "1");
+    } else {
+        cmd.env_remove("XSIM_FRAME_TRACE");
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn `{}` failed: {e}", gpud_bin.display()))?;
     let pid = child.id();
@@ -559,6 +571,9 @@ fn start_serve_daemon(
     ];
     if !debug_logs_enabled(env_vars) {
         args.push("--quiet".to_owned());
+    }
+    if frame_trace_enabled(env_vars) {
+        args.push("--frame-trace".to_owned());
     }
     let mut child = Command::new(&serve_bin)
         .args(&args)
@@ -623,6 +638,7 @@ fn launch_container_and_wait(
         debug_logs: debug_logs_enabled(env_vars),
         refresh_centihz: 6000,
         boot_profile,
+        frame_trace: frame_trace_enabled(env_vars),
     };
     let (prog, argv) = launch
         .to_detached_run_argv()

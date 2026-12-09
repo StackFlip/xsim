@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import mmap
 import plistlib
 import re
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -19,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from runtime import (  # noqa: E402
     adhoc_codesign,
+    bench_stage_b_fps,
     corpus_sources,
     in_container_boot,
     run_compat_suite,
@@ -668,6 +671,94 @@ void* __bsd_syscall_table[600] = {
                 Path("unused.png"), tsv_data=(1170, 2532, widget_neg_tsv)
             )
         )
+
+    def test_stage_b_fps_stats_and_trace_parser(self) -> None:
+        empty_stats = bench_stage_b_fps.compute_active_fps_stats([])
+        self.assertEqual(empty_stats["frame_count"], 0)
+        self.assertEqual(empty_stats["active_fps"], 0.0)
+
+        # Includes a 2.5s idle gap between two 50 ms / 20 ms bursts that must be ignored.
+        timestamps = [1.000, 1.050, 1.100, 1.120, 3.620, 3.670, 3.720]
+        stats = bench_stage_b_fps.compute_active_fps_stats(timestamps)
+        self.assertEqual(stats["frame_count"], 7)
+        self.assertEqual(stats["interval_count"], 5)
+        self.assertEqual(stats["median_dt_ms"], 50.0)
+        self.assertEqual(stats["active_fps"], 20.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            (logs_dir / "sfb-listener.log").write_text(
+                "FRAME_TRACE sfb_listener ts_wall_us=100 sfb_seq=1 transport_seq=1 surface_id=7 "
+                "width=1170 height=2532 lookup_us=120 export_us=4500 export_copy_us=2100 "
+                "export_send_us=2000 export_sha256_us=0 reply_destroy_us=400 cb_us=180 "
+                "total_us=5200 payload_bytes=12300672\n",
+                encoding="utf-8",
+            )
+            (logs_dir / "metal-sim-server.log").write_text(
+                "FRAME_TRACE metal_sim ts_wall_us=101 seq=2 peer=1 client_pid=10 cb_ref=3 queue=1 "
+                "segs=1 synced_bufs=1 skipped_bufs=0 buf_hash_us=300 buf_in_us=50 tex_in_us=120 "
+                "sync_in_us=470 pack_us=200 rpc_us=15000 readback_us=9000 iosurface_copy_us=1400 "
+                "buf_out_us=100 status_us=250 total_us=26500 bytes_in=4096 seg_bytes=1024 "
+                "bytes_out=10485760 status=4\n",
+                encoding="utf-8",
+            )
+            (logs_dir / "gpud.log").write_text(
+                "FRAME_TRACE vulkan_host ts_wall_us=102 process_ref=1 queue=1 cb_ref=3 segs=1 passes=1 "
+                "draws=2 blits=0 dispatches=0 written_tex=1 written_buf=0 lock_wait_us=100 sync_in_us=200 "
+                "encode_us=500 wait_us=11000 sync_out_us=100 total_us=12000 status=4\n"
+                "FRAME_TRACE vulkan_get_bytes ts_wall_us=103 process_ref=1 tex_ref=4 lock_wait_us=50 "
+                "get_bytes_us=8500 total_us=8800 bytes=10485760\n",
+                encoding="utf-8",
+            )
+            (logs_dir / "serve.log").write_text(
+                "xsim-serve ingest seq=1 transport=shm_ring 1170x2532 bytes=12300672 ingest_us=1800\n",
+                encoding="utf-8",
+            )
+            parsed = bench_stage_b_fps.parse_frame_trace_logs(logs_dir)
+            attr = parsed["attribution_summary"]
+            self.assertEqual(attr["sfb_listener_count"], 1)
+            self.assertEqual(attr["sfb_listener_total_mean_us"], 5200.0)
+            self.assertEqual(attr["metal_sim_count"], 1)
+            self.assertEqual(attr["metal_sim_readback_mean_us"], 9000.0)
+            self.assertEqual(attr["metal_sim_bytes_out_mb"], 10.0)
+            self.assertEqual(attr["gpud_submit_count"], 1)
+            self.assertEqual(attr["gpud_submit_wait_mean_us"], 11000.0)
+            self.assertEqual(attr["gpud_get_bytes_count"], 1)
+            self.assertEqual(attr["gpud_get_bytes_total_mb"], 10.0)
+            self.assertEqual(attr["serve_ingest_count"], 1)
+            self.assertEqual(attr["serve_ingest_mean_us"], 1800.0)
+
+    def test_shm_frame_sampler_observes_in_place_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shm_path = Path(tmp) / "frames.shm"
+            hdr = bytearray(64)
+            struct.pack_into("<IIIIQ", hdr, 0, bench_stage_b_fps.XSFR_MAGIC, 1, 64, 3, 4096)
+            struct.pack_into("<Q", hdr, bench_stage_b_fps.XSFR_SEQ_OFFSET, 10)
+            shm_path.write_bytes(bytes(hdr) + b"\x00" * (3 * 4096))
+
+            sampler = bench_stage_b_fps.ShmFrameSampler(shm_path, poll_interval_s=0.002)
+            sampler.start()
+            try:
+                self.assertEqual(sampler.mark(), 0)
+                self.assertEqual(sampler.last_seq, 10)
+                start_idx = sampler.mark()
+                with shm_path.open("r+b") as fh, mmap.mmap(fh.fileno(), 64, access=mmap.ACCESS_WRITE) as mm:
+                    for seq in (11, 12, 13, 14):
+                        time.sleep(0.015)
+                        mm[bench_stage_b_fps.XSFR_SEQ_OFFSET : bench_stage_b_fps.XSFR_SEQ_OFFSET + 8] = struct.pack(
+                            "<Q", seq
+                        )
+                    time.sleep(0.020)
+                end_idx = sampler.mark()
+            finally:
+                sampler.stop()
+
+            timestamps = sampler.slice_timestamps(start_idx, end_idx)
+            self.assertEqual(len(timestamps), 4)
+            self.assertEqual(sampler.last_seq, 14)
+            stats = bench_stage_b_fps.compute_active_fps_stats(timestamps)
+            self.assertEqual(stats["interval_count"], 3)
+            self.assertGreater(stats["active_fps"], 0.0)
 
 
 if __name__ == "__main__":

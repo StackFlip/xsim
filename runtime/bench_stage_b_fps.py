@@ -1,0 +1,759 @@
+#!/usr/bin/env python3
+"""Stage B live interactive animation FPS benchmark and host frame-time attribution profiler."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import shutil
+import statistics
+import struct
+import sys
+import threading
+import time
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from runtime import run_compat_suite as compat  # noqa: E402
+from runtime import run_stage_a_parity as parity  # noqa: E402
+
+MIN_FREE_BYTES = compat.MIN_FREE_BYTES
+XSFR_MAGIC = compat.XSIM_FRAME_SHM_MAGIC
+XSFR_SEQ_OFFSET = 24
+ACTIVE_INTERVAL_MIN_MS = 0.5
+ACTIVE_INTERVAL_MAX_MS = 1000.0
+
+SFB_FIELDS = (
+    "lookup_us",
+    "export_us",
+    "export_copy_us",
+    "export_send_us",
+    "export_sha256_us",
+    "reply_destroy_us",
+    "cb_us",
+    "total_us",
+    "payload_bytes",
+)
+METAL_SIM_FIELDS = (
+    "buf_hash_us",
+    "buf_in_us",
+    "tex_in_us",
+    "sync_in_us",
+    "pack_us",
+    "rpc_us",
+    "readback_us",
+    "iosurface_copy_us",
+    "buf_out_us",
+    "status_us",
+    "total_us",
+    "bytes_in",
+    "bytes_out",
+)
+GPUD_SUBMIT_FIELDS = (
+    "lock_wait_us",
+    "sync_in_us",
+    "encode_us",
+    "wait_us",
+    "sync_out_us",
+    "total_us",
+    "segs",
+    "passes",
+    "draws",
+    "blits",
+    "dispatches",
+    "written_tex",
+    "written_buf",
+)
+GPUD_GET_BYTES_FIELDS = ("lock_wait_us", "get_bytes_us", "total_us", "bytes")
+SERVE_INGEST_FIELDS = ("ingest_us", "bytes")
+
+
+def _nearest_rank_percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    idx = min(len(sorted_vals) - 1, max(0, int((len(sorted_vals) - 1) * pct)))
+    return float(sorted_vals[idx])
+
+
+def compute_active_fps_stats(timestamps: Sequence[float]) -> dict[str, Any]:
+    """Compute active-burst interval distribution and FPS from frame arrival timestamps (seconds)."""
+    ordered = sorted(float(ts) for ts in timestamps)
+    intervals_ms = [
+        (t1 - t0) * 1000.0
+        for t0, t1 in zip(ordered, ordered[1:], strict=False)
+        if ACTIVE_INTERVAL_MIN_MS <= (t1 - t0) * 1000.0 <= ACTIVE_INTERVAL_MAX_MS
+    ]
+    if not intervals_ms:
+        return {
+            "frame_count": len(ordered),
+            "interval_count": 0,
+            "median_dt_ms": 0.0,
+            "p90_dt_ms": 0.0,
+            "mean_dt_ms": 0.0,
+            "active_fps": 0.0,
+        }
+    sorted_dt = sorted(intervals_ms)
+    median_dt = float(statistics.median(sorted_dt))
+    p90_dt = _nearest_rank_percentile(sorted_dt, 0.90)
+    mean_dt = sum(sorted_dt) / float(len(sorted_dt))
+    return {
+        "frame_count": len(ordered),
+        "interval_count": len(sorted_dt),
+        "median_dt_ms": round(median_dt, 2),
+        "p90_dt_ms": round(p90_dt, 2),
+        "mean_dt_ms": round(mean_dt, 2),
+        "active_fps": round(1000.0 / median_dt, 2) if median_dt > 0.0 else 0.0,
+    }
+
+
+def _parse_kv_ints(line: str) -> dict[str, int]:
+    fields: dict[str, int] = {}
+    for token in line.split():
+        if "=" not in token:
+            continue
+        key, val = token.split("=", 1)
+        if val.isdigit():
+            fields[key] = int(val)
+    return fields
+
+
+def _summarize_trace_records(records: list[dict[str, int]], fields: tuple[str, ...]) -> dict[str, Any]:
+    summary: dict[str, Any] = {"count": len(records)}
+    if not records:
+        return summary
+    metrics: dict[str, dict[str, float]] = {}
+    for field in fields:
+        vals = [float(rec[field]) for rec in records if field in rec]
+        if not vals:
+            continue
+        vals_sorted = sorted(vals)
+        mean_v = sum(vals_sorted) / float(len(vals_sorted))
+        med_v = float(statistics.median(vals_sorted))
+        p90_v = _nearest_rank_percentile(vals_sorted, 0.90)
+        if field.endswith("_bytes") or field in ("bytes", "bytes_in", "bytes_out"):
+            metrics[field] = {
+                "mean_bytes": round(mean_v, 1),
+                "total_mb": round(sum(vals_sorted) / (1024.0 * 1024.0), 2),
+            }
+        else:
+            metrics[field] = {
+                "mean": round(mean_v, 2),
+                "median": round(med_v, 2),
+                "p90": round(p90_v, 2),
+                "total_ms": round(sum(vals_sorted) / 1000.0, 2),
+            }
+    summary["metrics"] = metrics
+    return summary
+
+
+def _field_mean(section: dict[str, Any], field: str) -> float:
+    metrics = section.get("metrics")
+    if not isinstance(metrics, dict):
+        return 0.0
+    entry = metrics.get(field)
+    if not isinstance(entry, dict):
+        return 0.0
+    return float(entry.get("mean", entry.get("mean_bytes", 0.0)))
+
+
+def _field_total(section: dict[str, Any], field: str, key: str = "total_ms") -> float:
+    metrics = section.get("metrics")
+    if not isinstance(metrics, dict):
+        return 0.0
+    entry = metrics.get(field)
+    if not isinstance(entry, dict):
+        return 0.0
+    return float(entry.get(key, 0.0))
+
+
+def parse_frame_trace_logs(logs_dir: Path) -> dict[str, Any]:
+    """Parse `FRAME_TRACE` lines from `sfb-listener`, `metal-sim-server`, `gpud`, and `serve` logs."""
+    sfb_records: list[dict[str, int]] = []
+    metal_records: list[dict[str, int]] = []
+    gpud_submit_records: list[dict[str, int]] = []
+    gpud_get_bytes_records: list[dict[str, int]] = []
+    serve_ingest_records: list[dict[str, int]] = []
+
+    log_specs: tuple[tuple[str, str, list[dict[str, int]]], ...] = (
+        ("sfb-listener.log", "FRAME_TRACE sfb_listener ", sfb_records),
+        ("metal-sim-server.log", "FRAME_TRACE metal_sim ", metal_records),
+        ("gpud.log", "FRAME_TRACE vulkan_host ", gpud_submit_records),
+        ("gpud.log", "FRAME_TRACE vulkan_get_bytes ", gpud_get_bytes_records),
+        ("serve.log", "xsim-serve ingest ", serve_ingest_records),
+    )
+    by_file: dict[str, list[tuple[str, list[dict[str, int]]]]] = {}
+    for fname, marker, dest in log_specs:
+        by_file.setdefault(fname, []).append((marker, dest))
+
+    for fname, extractors in by_file.items():
+        path = logs_dir / fname
+        if not path.is_file():
+            continue
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            for marker, dest in extractors:
+                if marker in raw_line:
+                    dest.append(_parse_kv_ints(raw_line))
+                    break
+
+    sfb_sum = _summarize_trace_records(sfb_records, SFB_FIELDS)
+    metal_sum = _summarize_trace_records(metal_records, METAL_SIM_FIELDS)
+    gpud_submit_sum = _summarize_trace_records(gpud_submit_records, GPUD_SUBMIT_FIELDS)
+    gpud_gb_sum = _summarize_trace_records(gpud_get_bytes_records, GPUD_GET_BYTES_FIELDS)
+    serve_sum = _summarize_trace_records(serve_ingest_records, SERVE_INGEST_FIELDS)
+
+    return {
+        "sfb_listener": sfb_sum,
+        "metal_sim": metal_sum,
+        "gpud_submit": gpud_submit_sum,
+        "gpud_get_bytes": gpud_gb_sum,
+        "serve_ingest": serve_sum,
+        "attribution_summary": {
+            "sfb_listener_count": int(sfb_sum["count"]),
+            "sfb_listener_total_mean_us": _field_mean(sfb_sum, "total_us"),
+            "sfb_listener_lookup_mean_us": _field_mean(sfb_sum, "lookup_us"),
+            "sfb_listener_export_mean_us": _field_mean(sfb_sum, "export_us"),
+            "sfb_listener_export_copy_mean_us": _field_mean(sfb_sum, "export_copy_us"),
+            "sfb_listener_export_send_mean_us": _field_mean(sfb_sum, "export_send_us"),
+            "sfb_listener_reply_destroy_mean_us": _field_mean(sfb_sum, "reply_destroy_us"),
+            "sfb_listener_cb_mean_us": _field_mean(sfb_sum, "cb_us"),
+            "metal_sim_count": int(metal_sum["count"]),
+            "metal_sim_total_mean_us": _field_mean(metal_sum, "total_us"),
+            "metal_sim_readback_mean_us": _field_mean(metal_sum, "readback_us"),
+            "metal_sim_rpc_mean_us": _field_mean(metal_sum, "rpc_us"),
+            "metal_sim_iosurface_copy_mean_us": _field_mean(metal_sum, "iosurface_copy_us"),
+            "metal_sim_buf_hash_mean_us": _field_mean(metal_sum, "buf_hash_us"),
+            "metal_sim_bytes_out_mb": _field_total(metal_sum, "bytes_out", "total_mb"),
+            "gpud_submit_count": int(gpud_submit_sum["count"]),
+            "gpud_submit_total_mean_us": _field_mean(gpud_submit_sum, "total_us"),
+            "gpud_submit_wait_mean_us": _field_mean(gpud_submit_sum, "wait_us"),
+            "gpud_submit_encode_mean_us": _field_mean(gpud_submit_sum, "encode_us"),
+            "gpud_submit_sync_in_mean_us": _field_mean(gpud_submit_sum, "sync_in_us"),
+            "gpud_submit_lock_wait_mean_us": _field_mean(gpud_submit_sum, "lock_wait_us"),
+            "gpud_get_bytes_count": int(gpud_gb_sum["count"]),
+            "gpud_get_bytes_mean_us": _field_mean(gpud_gb_sum, "get_bytes_us"),
+            "gpud_get_bytes_total_us": _field_mean(gpud_gb_sum, "total_us"),
+            "gpud_get_bytes_total_mb": _field_total(gpud_gb_sum, "bytes", "total_mb"),
+            "serve_ingest_count": int(serve_sum["count"]),
+            "serve_ingest_mean_us": _field_mean(serve_sum, "ingest_us"),
+        },
+    }
+
+
+def _read_shm_seq(fd: int) -> int | None:
+    hdr = os.pread(fd, 32, 0)
+    if len(hdr) != 32:
+        return None
+    magic, ver = struct.unpack("<II", hdr[:8])
+    if magic != XSFR_MAGIC or ver != 1:
+        return None
+    return int(struct.unpack("<Q", hdr[XSFR_SEQ_OFFSET:32])[0])
+
+
+class ShmFrameSampler:
+    """High-frequency `frames.shm` `XSFR` sequence poller for live animation FPS measurement."""
+
+    def __init__(self, shm_path: Path, poll_interval_s: float = 0.002) -> None:
+        """Initialize poller targeting `shm_path` at `poll_interval_s` cadence."""
+        self.shm_path = shm_path
+        self.poll_interval_s = poll_interval_s
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._samples: list[tuple[float, int]] = []
+        self._last_seq = 0
+        self._thread: threading.Thread | None = None
+
+    @property
+    def last_seq(self) -> int:
+        """Return the highest `XSFR` sequence number observed."""
+        with self._lock:
+            return self._last_seq
+
+    def start(self) -> None:
+        """Start the background sampler thread after recording any pre-existing sequence."""
+        if self._thread is not None:
+            return
+        if self.shm_path.is_file():
+            with contextlib.suppress(OSError):
+                fd = os.open(self.shm_path, os.O_RDONLY)
+                try:
+                    cur_seq = _read_shm_seq(fd)
+                finally:
+                    os.close(fd)
+                if cur_seq is not None:
+                    with self._lock:
+                        self._last_seq = cur_seq
+        self._thread = threading.Thread(target=self._run, name="shm-frame-sampler", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop the background sampler thread and wait briefly for exit."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+    def mark(self) -> int:
+        """Return the current sample count as a window boundary marker."""
+        with self._lock:
+            return len(self._samples)
+
+    def slice_timestamps(self, start_idx: int, end_idx: int) -> list[float]:
+        """Return timestamps captured in `[start_idx, end_idx)`."""
+        with self._lock:
+            return [ts for ts, _seq in self._samples[start_idx:end_idx]]
+
+    def _run(self) -> None:
+        fd: int | None = None
+        fd_ino: int | None = None
+        poll_count = 0
+        try:
+            while not self._stop.is_set():
+                if fd is None:
+                    if self.shm_path.is_file():
+                        try:
+                            new_fd = os.open(self.shm_path, os.O_RDONLY)
+                            try:
+                                fd_ino = os.fstat(new_fd).st_ino
+                            except OSError:
+                                os.close(new_fd)
+                                raise
+                            fd = new_fd
+                        except OSError:
+                            fd = None
+                            fd_ino = None
+                    if fd is None:
+                        time.sleep(self.poll_interval_s)
+                        continue
+                poll_count += 1
+                try:
+                    if poll_count % 50 == 0 and os.stat(self.shm_path).st_ino != fd_ino:
+                        os.close(fd)
+                        fd = None
+                        fd_ino = None
+                        continue
+                    seq = _read_shm_seq(fd)
+                    if seq is None:
+                        with contextlib.suppress(OSError):
+                            if os.stat(self.shm_path).st_ino != fd_ino:
+                                os.close(fd)
+                                fd = None
+                                fd_ino = None
+                                continue
+                    elif seq > self._last_seq:
+                        now = time.monotonic()
+                        with self._lock:
+                            self._last_seq = seq
+                            self._samples.append((now, seq))
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    fd = None
+                    fd_ino = None
+                time.sleep(self.poll_interval_s)
+        finally:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+
+def _resolve_or_create_persistent_device(
+    *,
+    xsim_bin: Path,
+    base_env: dict[str, str],
+    engine: str,
+    out_dir: Path,
+    reuse_udid: str | None,
+) -> tuple[str, bool]:
+    udid_file = out_dir / "device-udid.txt"
+    if reuse_udid is not None:
+        udid = reuse_udid.strip()
+        udid_file.write_text(f"{udid}\n", encoding="utf-8")
+        return udid, False
+    if udid_file.is_file():
+        saved = udid_file.read_text(encoding="utf-8").strip()
+        if saved:
+            return saved, False
+    create_res = compat._run_xsim(
+        xsim_bin, base_env, [f"--engine={engine}", "simctl", "create", "StageB-Bench", "iPhone 17e"]
+    )
+    if create_res.returncode != 0:
+        raise RuntimeError(f"simctl create failed: {create_res.stderr}")
+    udid = create_res.stdout.strip()
+    udid_file.write_text(f"{udid}\n", encoding="utf-8")
+    return udid, True
+
+
+def _boot_and_settle_home(
+    *,
+    xsim_bin: Path,
+    env: dict[str, str],
+    engine: str,
+    state_dir: Path,
+    udid: str,
+    shot_path: Path,
+    boot_timeout_secs: int,
+    home_timeout_secs: float,
+    wallpaper_grace_secs: float,
+    require_wallpaper: bool,
+) -> tuple[float, float, float, dict[str, float | int], list[tuple[int, int, int]], bool, str, Path]:
+    t0 = time.monotonic()
+    boot = compat._run_xsim(
+        xsim_bin,
+        env,
+        [f"--engine={engine}", "simctl", "boot", udid],
+        timeout=boot_timeout_secs + 60,
+    )
+    if boot.returncode != 0:
+        raise RuntimeError(f"simctl boot failed: {boot.stderr}")
+    boot_cmd_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    sess_json = json.loads((state_dir / "devices" / udid / "session.json").read_text(encoding="utf-8"))
+    container_name = str(sess_json["container_name"])
+    sock_dir = Path(sess_json["socket_dir"])
+    serve_sock = sock_dir / "serve.sock"
+    shm_path = sock_dir / "frames.shm"
+    first_ms, settled_ms, metrics, grid, wallpaper_ok = parity.wait_full_home_settled(
+        xsim_bin=xsim_bin,
+        env=env,
+        udid=udid,
+        shm_path=shm_path,
+        serve_sock=serve_sock,
+        shot_path=shot_path,
+        t_boot_0=t0,
+        home_timeout_secs=home_timeout_secs,
+        wallpaper_grace_secs=wallpaper_grace_secs,
+        require_wallpaper=require_wallpaper,
+    )
+    parity._wait_deferred_jobs(state_dir, udid, engine)
+    return boot_cmd_ms, first_ms, settled_ms, metrics, grid, wallpaper_ok, container_name, sock_dir
+
+
+def _run_home_swipes(serve_sock: Path) -> None:
+    for _ in range(3):
+        parity.swipe_norm(serve_sock, (0.85, 0.50), (0.15, 0.50), steps=16, duration_s=0.35)
+        time.sleep(1.2)
+        parity.swipe_norm(serve_sock, (0.15, 0.50), (0.85, 0.50), steps=16, duration_s=0.35)
+        time.sleep(1.2)
+
+
+def _run_settings_scroll(
+    *,
+    xsim_bin: Path,
+    env: dict[str, str],
+    udid: str,
+    serve_sock: Path,
+    shm_path: Path,
+    home_grid: list[tuple[int, int, int]],
+) -> None:
+    res = compat._run_xsim(xsim_bin, env, ["simctl", "launch", udid, "com.apple.Preferences"], timeout=45)
+    if res.returncode != 0:
+        raise RuntimeError(f"Settings launch failed: {res.stderr}")
+    time.sleep(3.0)
+    for _ in range(3):
+        parity.swipe_norm(serve_sock, (0.50, 0.78), (0.50, 0.25), steps=14, duration_s=0.25)
+        time.sleep(1.0)
+    parity.swipe_norm(serve_sock, (0.50, 0.25), (0.50, 0.78), steps=14, duration_s=0.25)
+    time.sleep(1.0)
+    compat._wait_return_home(shm_path, serve_sock, home_grid)
+
+
+def _run_app_transitions(
+    *,
+    serve_sock: Path,
+    shm_path: Path,
+    home_grid: list[tuple[int, int, int]],
+) -> None:
+    by_slug = {slug: coords for slug, _, _, coords in compat.PAGE1_BUNDLED_APPS}
+    cal_x, cal_y = by_slug["calendar"]
+    wal_x, wal_y = by_slug["wallet"]
+    parity.tap_norm(serve_sock, cal_x, cal_y)
+    time.sleep(4.0)
+    compat._wait_return_home(shm_path, serve_sock, home_grid)
+    time.sleep(3.0)
+    parity.tap_norm(serve_sock, wal_x, wal_y)
+    time.sleep(4.0)
+    compat._wait_return_home(shm_path, serve_sock, home_grid)
+
+
+def _run_maps_pan_zoom(
+    *,
+    xsim_bin: Path,
+    env: dict[str, str],
+    udid: str,
+    serve_sock: Path,
+    shm_path: Path,
+    home_grid: list[tuple[int, int, int]],
+    probe_dir: Path,
+) -> None:
+    res = compat._run_xsim(xsim_bin, env, ["simctl", "launch", udid, "com.apple.Maps"], timeout=45)
+    if res.returncode != 0:
+        raise RuntimeError(f"Maps launch failed: {res.stderr}")
+    time.sleep(4.0)
+    parity._dismiss_maps_modals(
+        xsim_bin=xsim_bin,
+        env=env,
+        udid=udid,
+        shm_path=shm_path,
+        serve_sock=serve_sock,
+        tmp_dir=probe_dir,
+    )
+    parity.swipe_norm(serve_sock, (0.50, 0.56), (0.50, 0.94), steps=12, duration_s=0.30)
+    time.sleep(1.0)
+    for _ in range(3):
+        parity.swipe_norm(serve_sock, (0.70, 0.45), (0.30, 0.45), steps=14, duration_s=0.30)
+        time.sleep(0.8)
+    for _ in range(6):
+        parity.send_key_combo(serve_sock, (0xE3,), 0x2D)
+        time.sleep(0.6)
+    compat._wait_return_home(shm_path, serve_sock, home_grid)
+
+
+def run_stage_b_bench(
+    *,
+    xsim_bin: Path,
+    state_dir: Path,
+    runtimes_dir: Path,
+    apple_store: Path,
+    out_dir: Path,
+    engine: str = "podman",
+    gpu_backend: str = "hardware",
+    reuse_udid: str | None = None,
+    warm_boot: bool = True,
+    boot_timeout_secs: int = 420,
+    report_name: str = "stage-b-baseline.json",
+) -> dict[str, Any]:
+    """Measure interactive animation FPS and `XSIM_FRAME_TRACE=1` host attribution on warm Home."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(state_dir).free < MIN_FREE_BYTES:
+        raise RuntimeError(f"Refusing live run: less than 20 GiB free on {state_dir}")
+
+    base_env = dict(os.environ)
+    base_env["XSIM_APPLE_STORE"] = str(apple_store)
+    base_env["XSIM_RUNTIMES_DIR"] = str(runtimes_dir)
+    base_env["XSIM_STATE_DIR"] = str(state_dir)
+    base_env["XSIM_GPU_BACKEND"] = gpu_backend
+    base_env["XSIM_BOOT_TIMEOUT_SECS"] = str(boot_timeout_secs)
+    base_env.pop("XSIM_BOOT_PROFILE", None)
+    base_env.pop("XSIM_FRAME_TRACE", None)
+
+    udid, created = _resolve_or_create_persistent_device(
+        xsim_bin=xsim_bin,
+        base_env=base_env,
+        engine=engine,
+        out_dir=out_dir,
+        reuse_udid=reuse_udid,
+    )
+    device_data_stamp = state_dir / "devices" / udid / "session" / "device" / "data" / ".xsim-owned"
+    needs_warmup = warm_boot and (created or not device_data_stamp.exists())
+
+    warmup_boot_info: dict[str, Any] | None = None
+    active_container: str | None = None
+    try:
+        if needs_warmup:
+            print(f"[stage-b] warming newly created device {udid} before traced run...", flush=True)
+            cmd_ms, first_ms, settled_ms, metrics, _grid, wall_ok, _cname, _sdir = _boot_and_settle_home(
+                xsim_bin=xsim_bin,
+                env=base_env,
+                engine=engine,
+                state_dir=state_dir,
+                udid=udid,
+                shot_path=out_dir / "home-warmup.png",
+                boot_timeout_secs=boot_timeout_secs,
+                home_timeout_secs=420.0,
+                wallpaper_grace_secs=150.0,
+                require_wallpaper=False,
+            )
+            warmup_boot_info = {
+                "boot_cmd_ms": cmd_ms,
+                "first_home_ms": first_ms,
+                "settled_home_ms": settled_ms,
+                "wallpaper_ready": wall_ok,
+                "home_metrics": metrics,
+            }
+            shut_warm = compat._run_xsim(xsim_bin, base_env, ["simctl", "shutdown", udid], timeout=60)
+            if shut_warm.returncode != 0:
+                raise RuntimeError(f"warmup simctl shutdown failed: {shut_warm.stderr}")
+
+        traced_env = dict(base_env)
+        traced_env["XSIM_FRAME_TRACE"] = "1"
+        cmd_ms, first_ms, settled_ms, home_metrics, home_grid, _wall, container_name, sock_dir = (
+            _boot_and_settle_home(
+                xsim_bin=xsim_bin,
+                env=traced_env,
+                engine=engine,
+                state_dir=state_dir,
+                udid=udid,
+                shot_path=out_dir / "home-traced.png",
+                boot_timeout_secs=boot_timeout_secs,
+                home_timeout_secs=360.0,
+                wallpaper_grace_secs=150.0,
+                require_wallpaper=True,
+            )
+        )
+        active_container = container_name
+        print(
+            f"[stage-b] traced warm boot settled_home={settled_ms}ms nonblack={home_metrics['nonblack_frac']} "
+            f"colorful={home_metrics['colorful_frac']}",
+            flush=True,
+        )
+
+        serve_sock = sock_dir / "serve.sock"
+        shm_path = sock_dir / "frames.shm"
+        probe_dir = out_dir / "modal-probes"
+        probe_dir.mkdir(parents=True, exist_ok=True)
+
+        sampler = ShmFrameSampler(shm_path, poll_interval_s=0.002)
+        sampler.start()
+        workload_stats: dict[str, dict[str, Any]] = {}
+        try:
+            workloads: tuple[tuple[str, Any], ...] = (
+                ("home_swipes", lambda: _run_home_swipes(serve_sock)),
+                (
+                    "settings_scroll",
+                    lambda: _run_settings_scroll(
+                        xsim_bin=xsim_bin,
+                        env=traced_env,
+                        udid=udid,
+                        serve_sock=serve_sock,
+                        shm_path=shm_path,
+                        home_grid=home_grid,
+                    ),
+                ),
+                (
+                    "app_transitions",
+                    lambda: _run_app_transitions(
+                        serve_sock=serve_sock,
+                        shm_path=shm_path,
+                        home_grid=home_grid,
+                    ),
+                ),
+                (
+                    "maps_pan_zoom",
+                    lambda: _run_maps_pan_zoom(
+                        xsim_bin=xsim_bin,
+                        env=traced_env,
+                        udid=udid,
+                        serve_sock=serve_sock,
+                        shm_path=shm_path,
+                        home_grid=home_grid,
+                        probe_dir=probe_dir,
+                    ),
+                ),
+            )
+            overall_start = sampler.mark()
+            for name, fn in workloads:
+                w_start = sampler.mark()
+                t_w0 = time.monotonic()
+                fn()
+                t_w_ms = round((time.monotonic() - t_w0) * 1000.0, 2)
+                w_end = sampler.mark()
+                stats = compute_active_fps_stats(sampler.slice_timestamps(w_start, w_end))
+                stats["wall_ms"] = t_w_ms
+                workload_stats[name] = stats
+                print(
+                    f"[stage-b] workload={name} frames={stats['frame_count']} "
+                    f"active_fps={stats['active_fps']} median_dt_ms={stats['median_dt_ms']} "
+                    f"p90_dt_ms={stats['p90_dt_ms']}",
+                    flush=True,
+                )
+            overall_end = sampler.mark()
+            overall_stats = compute_active_fps_stats(sampler.slice_timestamps(overall_start, overall_end))
+        finally:
+            sampler.stop()
+        overall_stats["sampler_last_seq"] = sampler.last_seq
+
+        logs_dir = out_dir / "traced-logs"
+        audit_info = parity._copy_and_audit_logs(
+            xsim_bin=xsim_bin,
+            env=traced_env,
+            state_dir=state_dir,
+            udid=udid,
+            engine=engine,
+            container_name=container_name,
+            logs_dir=logs_dir,
+            audit_path=out_dir / "audit-traced.json",
+        )
+        shut = compat._run_xsim(xsim_bin, traced_env, ["simctl", "shutdown", udid], timeout=60)
+        if shut.returncode != 0:
+            raise RuntimeError(f"traced simctl shutdown failed: {shut.stderr}")
+        active_container = None
+
+        attribution = parse_frame_trace_logs(logs_dir)
+        report = {
+            "udid": udid,
+            "engine": engine,
+            "gpu_backend": gpu_backend,
+            "warmup_boot": warmup_boot_info,
+            "traced_boot": {
+                "boot_cmd_ms": cmd_ms,
+                "first_home_ms": first_ms,
+                "settled_home_ms": settled_ms,
+                "home_metrics": home_metrics,
+            },
+            "overall": overall_stats,
+            "workloads": workload_stats,
+            "attribution": attribution,
+            "audit": audit_info,
+        }
+        (out_dir / report_name).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if not audit_info["passed"]:
+            raise RuntimeError("Strict compat audit failed during Stage B benchmark")
+        return report
+    except Exception:
+        if active_container is not None:
+            with contextlib.suppress(Exception):
+                parity._copy_and_audit_logs(
+                    xsim_bin=xsim_bin,
+                    env=base_env,
+                    state_dir=state_dir,
+                    udid=udid,
+                    engine=engine,
+                    container_name=active_container,
+                    logs_dir=out_dir / "failure-logs",
+                    audit_path=out_dir / "failure-audit.json",
+                )
+        raise
+    finally:
+        with contextlib.suppress(Exception):
+            compat._run_xsim(xsim_bin, base_env, ["simctl", "shutdown", udid], timeout=30)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for Stage B interactive animation FPS & attribution benchmark."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--xsim-bin", type=Path, required=True)
+    parser.add_argument("--state-dir", type=Path, required=True)
+    parser.add_argument("--runtimes-dir", type=Path, required=True)
+    parser.add_argument("--apple-store", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--engine", choices=("podman", "docker"), default="podman")
+    parser.add_argument("--gpu-backend", choices=("hardware", "lavapipe"), default="hardware")
+    parser.add_argument("--reuse-udid", default=None)
+    parser.add_argument("--no-warm-boot", action="store_true")
+    parser.add_argument("--report-name", default="stage-b-baseline.json")
+    args = parser.parse_args(argv)
+    report = run_stage_b_bench(
+        xsim_bin=args.xsim_bin,
+        state_dir=args.state_dir,
+        runtimes_dir=args.runtimes_dir,
+        apple_store=args.apple_store,
+        out_dir=args.out_dir,
+        engine=args.engine,
+        gpu_backend=args.gpu_backend,
+        reuse_udid=args.reuse_udid,
+        warm_boot=not args.no_warm_boot,
+        report_name=args.report_name,
+    )
+    print(json.dumps(report["overall"], indent=2))
+    print(json.dumps(report["attribution"]["attribution_summary"], indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

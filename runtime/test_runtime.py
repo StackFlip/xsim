@@ -880,6 +880,36 @@ class RuntimeUnitTests(unittest.TestCase):
                 build_dyld_cache=True,
             )
 
+    def test_display_host_services_frame_trace_opt_in(self) -> None:
+        default_svcs = {
+            name: env_list
+            for name, _, _, env_list, _ in in_container_boot.build_host_services_spec(
+                width=1170,
+                height=2532,
+                scale=3,
+                refresh_centihz=6000,
+                metal_socket_container="/run/xsim/gpud.sock",
+                frame_trace=False,
+            )
+        }
+        self.assertNotIn("XSIM_FRAME_TRACE=1", default_svcs["sfb-listener"])
+        self.assertNotIn("XSIM_FRAME_TRACE=1", default_svcs["metal-sim-server"])
+
+        traced_svcs = {
+            name: env_list
+            for name, _, _, env_list, _ in in_container_boot.build_host_services_spec(
+                width=1170,
+                height=2532,
+                scale=3,
+                refresh_centihz=6000,
+                metal_socket_container="/run/xsim/gpud.sock",
+                frame_trace=True,
+            )
+        }
+        self.assertIn("XSIM_FRAME_TRACE=1", traced_svcs["sfb-listener"])
+        self.assertIn("XSIM_FRAME_TRACE=1", traced_svcs["metal-sim-server"])
+        self.assertNotIn("XSIM_FRAME_TRACE=1", traced_svcs["iosurface-remote-server"])
+
     def test_zero_lab_paths_across_repo_code(self) -> None:
         for rel_dir in ("oci", "runtime", "crates"):
             base = REPO_ROOT / rel_dir
