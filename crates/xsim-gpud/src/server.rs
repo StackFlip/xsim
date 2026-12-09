@@ -15,8 +15,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{
-    PreparedComputePipeline, PreparedGetBytes, PreparedRenderPipeline, PreparedReplaceRegion,
-    PresentedSurfaceRegistry, VulkanHost, decode_texture_view_ex_req,
+    PipelineFinisher, PreparedComputePipeline, PreparedGetBytes, PreparedRenderPipeline,
+    PreparedReplaceRegion, PresentedSurfaceRegistry, VulkanHost, decode_texture_view_ex_req,
 };
 use crate::config::DaemonArgs;
 use crate::display::DisplayPresenter;
@@ -175,6 +175,7 @@ fn dispatch_request(
     host: &Arc<Mutex<VulkanHost>>,
     display: &Arc<Mutex<DisplayPresenter>>,
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
+    finisher: &Arc<PipelineFinisher>,
     req: &MvhReq,
     fd: Option<OwnedFd>,
     payload: &[u8],
@@ -188,10 +189,11 @@ fn dispatch_request(
             dispatch_present_iosurface(surfaces, display, req, payload, t_req),
         ),
         OP_DELETE_OBJECT => ok_or_err(req, dispatch_delete_object(host, req)),
-        OP_RELEASE_PROCESS => dispatch_release_process(host, req),
-        OP_NEW_FUNCTION | OP_NEW_RENDER_PIPELINE | OP_NEW_COMPUTE_PIPELINE => {
-            ok_or_err(req, dispatch_pipeline_op(host, req, payload, t_req))
-        }
+        OP_RELEASE_PROCESS => dispatch_release_process(host, surfaces, req),
+        OP_NEW_FUNCTION | OP_NEW_RENDER_PIPELINE | OP_NEW_COMPUTE_PIPELINE => ok_or_err(
+            req,
+            dispatch_pipeline_op(host, finisher, req, payload, t_req),
+        ),
         OP_REPLACE_REGION | OP_GET_BYTES | OP_SYNC_BUFFER => {
             ok_or_err(req, dispatch_transfer_op(host, req, payload, t_req))
         }
@@ -200,13 +202,18 @@ fn dispatch_request(
     (resp, resp_payload, out_fd)
 }
 
-fn dispatch_release_process(host: &Arc<Mutex<VulkanHost>>, req: &MvhReq) -> (MvhResp, Vec<u8>) {
+fn dispatch_release_process(
+    host: &Arc<Mutex<VulkanHost>>,
+    surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
+    req: &MvhReq,
+) -> (MvhResp, Vec<u8>) {
     let detached = {
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
         guard.detach_process(req.process_ref)
     };
     let ok = if let Some(proc_state) = detached {
-        let (tex_indices, sampler_indices) = VulkanHost::drain_and_drop_process(proc_state);
+        let (tex_indices, sampler_indices) =
+            VulkanHost::drain_and_drop_process(proc_state, req.process_ref, surfaces);
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
         guard.finish_release_process(tex_indices, sampler_indices);
         true
@@ -318,16 +325,21 @@ fn dispatch_resource_op(
         }
         OP_NEW_TEXTURE => {
             let iosurface_id = u32::try_from(req.arg2).unwrap_or(0);
-            let (ref_id, desc, assigned_idx) =
+            let (ref_id, desc, assigned_idx, share) =
                 guard.new_texture(req.process_ref, payload, req.arg1 != 0, iosurface_id)?;
             log_op(&format!(
-                "xsim-gpud new_texture process_ref={} ref={ref_id} idx={assigned_idx:?} pf={:?} {}x{} iosurface={iosurface_id}",
-                req.process_ref, desc.pixel_format, desc.width, desc.height
+                "xsim-gpud new_texture process_ref={} ref={ref_id} idx={assigned_idx:?} pf={:?} {}x{} iosurface={iosurface_id} shared={} reused={}",
+                req.process_ref,
+                desc.pixel_format,
+                desc.width,
+                desc.height,
+                share.in_shared_pool,
+                share.reused_existing,
             ));
-            Ok((
-                MvhResp::ok(u64::from(ref_id), u64::from(assigned_idx.unwrap_or(0))),
-                Vec::new(),
-            ))
+            let val1 = u64::from(assigned_idx.unwrap_or(0))
+                | if share.in_shared_pool { 1u64 << 32 } else { 0 }
+                | if share.reused_existing { 1u64 << 33 } else { 0 };
+            Ok((MvhResp::ok(u64::from(ref_id), val1), Vec::new()))
         }
         OP_NEW_SAMPLER => {
             let (ref_id, idx) = guard.new_sampler(req.process_ref, payload)?;
@@ -379,14 +391,17 @@ fn dispatch_view_or_alignment_op(
 
 fn dispatch_pipeline_op(
     host: &Arc<Mutex<VulkanHost>>,
+    finisher: &Arc<PipelineFinisher>,
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
 ) -> Result<(MvhResp, Vec<u8>), String> {
     match req.op {
         OP_NEW_FUNCTION => dispatch_new_function(host, req, payload, t_req),
-        OP_NEW_RENDER_PIPELINE => dispatch_new_render_pipeline(host, req, payload, t_req),
-        OP_NEW_COMPUTE_PIPELINE => dispatch_new_compute_pipeline(host, req, payload, t_req),
+        OP_NEW_RENDER_PIPELINE => dispatch_new_render_pipeline(host, finisher, req, payload, t_req),
+        OP_NEW_COMPUTE_PIPELINE => {
+            dispatch_new_compute_pipeline(host, finisher, req, payload, t_req)
+        }
         other => Err(format!("unexpected pipeline op {other}")),
     }
 }
@@ -438,6 +453,7 @@ fn dispatch_new_function(
 
 fn dispatch_new_render_pipeline(
     host: &Arc<Mutex<VulkanHost>>,
+    finisher: &Arc<PipelineFinisher>,
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
@@ -452,10 +468,11 @@ fn dispatch_new_render_pipeline(
     let compiled = VulkanHost::compile_render_pipeline(prep)?;
     let compile_us = t_compile.map_or(0, elapsed_us);
     let t_lock2 = t_req.map(|_| Instant::now());
-    let (ref_id, label) = {
+    let (ref_id, label, finish_state) = {
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
         guard.commit_render_pipeline(req.process_ref, compiled)?
     };
+    finisher.enqueue_render(finish_state);
     let lock_wait_us = lock_wait1.saturating_add(t_lock2.map_or(0, elapsed_us));
     log_op(&format!(
         "xsim-gpud new_render_pipeline process_ref={} ref={ref_id} label=\"{label}\"",
@@ -474,6 +491,7 @@ fn dispatch_new_render_pipeline(
 
 fn dispatch_new_compute_pipeline(
     host: &Arc<Mutex<VulkanHost>>,
+    finisher: &Arc<PipelineFinisher>,
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
@@ -488,10 +506,11 @@ fn dispatch_new_compute_pipeline(
     let compiled = VulkanHost::compile_compute_pipeline(prep)?;
     let compile_us = t_compile.map_or(0, elapsed_us);
     let t_lock2 = t_req.map(|_| Instant::now());
-    let (ref_id, label, reply24) = {
+    let (ref_id, label, reply24, finish_state) = {
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
         guard.commit_compute_pipeline(req.process_ref, compiled)?
     };
+    finisher.enqueue_compute(finish_state);
     let lock_wait_us = lock_wait1.saturating_add(t_lock2.map_or(0, elapsed_us));
     let max_threads = u16_le(&reply24, 8)?;
     let exec_width = u32_le(&reply24, 10)?;
@@ -752,6 +771,7 @@ fn handle_client(
     host: &Arc<Mutex<VulkanHost>>,
     display: &Arc<Mutex<DisplayPresenter>>,
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
+    finisher: &Arc<PipelineFinisher>,
     shutdown: &AtomicBool,
 ) {
     if let Err(e) = stream.set_read_timeout(Some(Duration::from_millis(200))) {
@@ -762,7 +782,7 @@ fn handle_client(
         match recv_req(&mut stream) {
             Ok(Some((req, fd, payload))) => {
                 let (resp, resp_payload, resp_fd) =
-                    dispatch_request(host, display, surfaces, &req, fd, &payload);
+                    dispatch_request(host, display, surfaces, finisher, &req, fd, &payload);
                 if let Err(e) = send_resp_with_fd(
                     &mut stream,
                     &resp,
@@ -810,6 +830,7 @@ fn accept_client_loop(
     host: &Arc<Mutex<VulkanHost>>,
     display: &Arc<Mutex<DisplayPresenter>>,
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
+    finisher: &Arc<PipelineFinisher>,
 ) -> Result<Vec<JoinHandle<()>>, String> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     while !SHUTDOWN.load(Ordering::Acquire) {
@@ -819,6 +840,7 @@ fn accept_client_loop(
                 let host_clone = Arc::clone(host);
                 let display_clone = Arc::clone(display);
                 let surfaces_clone = Arc::clone(surfaces);
+                let finisher_clone = Arc::clone(finisher);
                 let handle = thread::Builder::new()
                     .name("xsim-gpud-client".to_owned())
                     .spawn(move || {
@@ -827,6 +849,7 @@ fn accept_client_loop(
                             &host_clone,
                             &display_clone,
                             &surfaces_clone,
+                            &finisher_clone,
                             &SHUTDOWN,
                         );
                     })
@@ -853,6 +876,25 @@ fn accept_client_loop(
     Ok(workers)
 }
 
+fn log_cache_metrics(metrics: &metal2vulkan_runtime::Metrics) {
+    let translations = metrics.translations;
+    let translations_loaded = metrics.translations_loaded;
+    let translation_ms = metrics.translation_nanos / 1_000_000;
+    let render_records_read = metrics.render_records_read;
+    let render_records_stale = metrics.render_records_stale;
+    let creations_before_seed = metrics.creations_before_seed;
+    let finished_pipelines = metrics.finished_pipelines;
+    let finished_ms = metrics.finished_pipeline_nanos / 1_000_000;
+    let failed_finishes = metrics.failed_finishes;
+    let first_use_unfinished_waits = metrics.first_use_unfinished_waits;
+    let first_use_wait_ms = metrics.first_use_unfinished_wait_nanos / 1_000_000;
+    let cache_writes_dropped = metrics.cache_writes_dropped;
+    let cache_bytes_written = metrics.cache_bytes_written;
+    log_line(&format!(
+        "FRAME_TRACE gpud_cache_metrics translations={translations} translations_loaded={translations_loaded} translation_ms={translation_ms} render_records_read={render_records_read} render_records_stale={render_records_stale} creations_before_seed={creations_before_seed} finished_pipelines={finished_pipelines} finished_ms={finished_ms} failed_finishes={failed_finishes} first_use_unfinished_waits={first_use_unfinished_waits} first_use_wait_ms={first_use_wait_ms} cache_writes_dropped={cache_writes_dropped} cache_bytes_written={cache_bytes_written}"
+    ));
+}
+
 /// Run the host `xsim-gpud` Unix-domain daemon until `SIGINT` or `SIGTERM`.
 ///
 /// # Errors
@@ -862,21 +904,26 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
     FRAME_TRACE.store(args.frame_trace, Ordering::Relaxed);
     install_signal_handlers()?;
 
-    let host = VulkanHost::open(
+    let host = VulkanHost::open_with_trace(
         args.cache_dir.clone(),
         args.backend,
         args.max_in_flight,
         args.shm_path.clone(),
         args.display_socket.clone(),
+        args.frame_trace,
     )?;
     let summary = host.device_summary().clone();
     let max_tg_mem = host.max_threadgroup_memory_length();
     let wg = host.max_compute_workgroup_size();
     let listener = bind_socket(&args.socket_path)?;
     let host = Arc::new(Mutex::new(host));
-    let (display, surfaces) = {
+    let (display, surfaces, finisher) = {
         let guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        (guard.display_handle(), guard.surfaces_handle())
+        (
+            guard.display_handle(),
+            guard.surfaces_handle(),
+            guard.finisher_handle(),
+        )
     };
 
     log_line(&format!(
@@ -892,19 +939,23 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
         wg[2],
     ));
 
-    let workers = accept_client_loop(&listener, &host, &display, &surfaces)?;
+    let workers = accept_client_loop(&listener, &host, &display, &surfaces, &finisher)?;
     drop(listener);
     drop(display);
     drop(surfaces);
+    drop(finisher);
     for handle in workers {
         join_worker(handle);
     }
     let host_mutex = Arc::try_unwrap(host)
         .map_err(|_| "internal error: client threads still hold VulkanHost".to_owned())?;
-    let idle = host_mutex
+    let host_val = host_mutex
         .into_inner()
-        .unwrap_or_else(PoisonError::into_inner)
-        .shutdown();
+        .unwrap_or_else(PoisonError::into_inner);
+    if FRAME_TRACE.load(Ordering::Relaxed) {
+        log_cache_metrics(&host_val.device_metrics());
+    }
+    let idle = host_val.shutdown();
     cleanup_socket(&args.socket_path);
     log_line(&format!("xsim-gpud shutdown idle={idle}"));
 
@@ -945,15 +996,26 @@ mod tests {
             VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None)
                 .expect("VulkanHost::open"),
         ));
-        let (display, surfaces) = {
+        let (display, surfaces, finisher) = {
             let guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-            (guard.display_handle(), guard.surfaces_handle())
+            (
+                guard.display_handle(),
+                guard.surfaces_handle(),
+                guard.finisher_handle(),
+            )
         };
         let shutdown = Arc::new(AtomicBool::new(false));
         let (server_stream, client_stream) = UnixStream::pair().expect("pair");
         let host_srv = Arc::clone(&host);
         let worker = thread::spawn(move || {
-            handle_client(server_stream, &host_srv, &display, &surfaces, &shutdown);
+            handle_client(
+                server_stream,
+                &host_srv,
+                &display,
+                &surfaces,
+                &finisher,
+                &shutdown,
+            );
         });
         (host, client_stream, worker)
     }

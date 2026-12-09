@@ -352,7 +352,7 @@ fn live_lavapipe_pipelined_async_submit_bounds_and_get_bytes_drain() {
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
     let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
-    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, true, 0).expect("tex");
+    let (tex_ref, _, _, _) = host.new_texture(pref, &tex_raw, true, 0).expect("tex");
 
     // Submit 5 non-shmem clears while max_in_flight == 2; the final clear color must win after drain.
     for step in 1..=5u8 {
@@ -413,7 +413,7 @@ fn live_lavapipe_render_view_ex_and_fences() {
 
     // Render + Blit tex->buf with shmem memfd writeback
     let tex_raw = make_raw_texture_desc(2, 0x17, 80, 4, 4, 1, 0);
-    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, false, 0).expect("tex");
+    let (tex_ref, _, _, _) = host.new_texture(pref, &tex_raw, false, 0).expect("tex");
     let memfd = crate::protocol::create_memfd_with_bytes("blit-dst-shmem", &[0u8; 64], 4096);
     let (dst_buf_ref, _) = host
         .new_buffer(pref, 64, 0, 4096, Some(memfd), &[])
@@ -465,7 +465,7 @@ fn live_lavapipe_view_ex_and_fences() {
 
     // TextureViewEx subrange + Fence across encoders
     let mip64_raw = make_raw_texture_desc_ex(2, 0x17, 80, [64, 64, 1], 4, 1, 0);
-    let (mip64_ref, _, _) = host.new_texture(pref, &mip64_raw, false, 0).expect("mip64");
+    let (mip64_ref, _, _, _) = host.new_texture(pref, &mip64_raw, false, 0).expect("mip64");
     let (mip16_ref, _, mip16_desc) = host
         .new_texture_view_ex(
             pref,
@@ -865,7 +865,7 @@ fn live_lavapipe_present_iosurface_suppresses_readback_and_publishes_shm_ring() 
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
     let tex_raw = make_raw_texture_desc(2, 0x17, 80, 4, 4, 1, 0);
-    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, true, 777).expect("tex");
+    let (tex_ref, _, _, _) = host.new_texture(pref, &tex_raw, true, 777).expect("tex");
 
     let clear1 = build_test_segment_block(
         0,
@@ -928,7 +928,7 @@ fn live_hardware_dmabuf_export_returns_fd_when_available() {
     };
     let pref = host.new_process();
     let tex_raw = make_raw_texture_desc(2, 0x17, 80, 16, 16, 1, 0);
-    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, true, 888).expect("tex");
+    let (tex_ref, _, _, _) = host.new_texture(pref, &tex_raw, true, 888).expect("tex");
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
     let seg = build_test_segment_block(
         0,
@@ -974,13 +974,14 @@ fn live_lavapipe_lock_split_pipeline_and_present() {
         .prepare_compute_pipeline(pref, &test_compute_pipeline_cpl(fn_ref))
         .expect("prepare cp");
     let compiled_cp = VulkanHost::compile_compute_pipeline(prep_cp).expect("compile cp");
-    let (cp_ref, _, _) = host
+    let (cp_ref, _, _, cp_state) = host
         .commit_compute_pipeline(pref, compiled_cp)
         .expect("commit cp");
+    host.finisher_handle().enqueue_compute(cp_state);
     assert!(cp_ref > 0);
 
     let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
-    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, true, 999).expect("tex");
+    let (tex_ref, _, _, _) = host.new_texture(pref, &tex_raw, true, 999).expect("tex");
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
     let clear = build_test_segment_block(
         0,
@@ -1030,7 +1031,7 @@ fn live_lavapipe_lock_free_surface_delete_and_detach() {
     let surfaces = host.surfaces_handle();
     let pref = host.new_process();
     let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
-    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, true, 999).expect("tex");
+    let (tex_ref, _, _, _) = host.new_texture(pref, &tex_raw, true, 999).expect("tex");
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
     let clear = build_test_segment_block(
         0,
@@ -1068,8 +1069,11 @@ fn live_lavapipe_lock_free_surface_delete_and_detach() {
             .is_none()
     );
     drop(surfaces);
+    let surfaces_for_drop = host.surfaces_handle();
     let detached = host.detach_process(pref).expect("detach process");
-    let (tex_idx, samp_idx) = VulkanHost::drain_and_drop_process(detached);
+    let (tex_idx, samp_idx) =
+        VulkanHost::drain_and_drop_process(detached, pref, &surfaces_for_drop);
+    drop(surfaces_for_drop);
     host.finish_release_process(tex_idx, samp_idx);
     assert!(host.shutdown());
 }
@@ -1083,7 +1087,7 @@ fn live_lavapipe_lock_split_transfers() {
         VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
-    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, true, 0).expect("tex");
+    let (tex_ref, _, _, _) = host.new_texture(pref, &tex_raw, true, 0).expect("tex");
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
     let buf_fd = crate::protocol::create_memfd_with_bytes("split-buf", &[0u8; 64], 4096);
     let (buf_ref, _) = host
@@ -1116,5 +1120,85 @@ fn live_lavapipe_lock_split_transfers() {
     let (_, pixels) = VulkanHost::finish_get_bytes(&prep_get).expect("finish get_bytes");
     assert_eq!(&pixels[0..4], &[255, 128, 0, 255]);
     assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}
+
+#[test]
+fn live_lavapipe_shared_iosurface_cross_process_visibility_and_refcount() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let proc_a = host.new_process();
+    let proc_b = host.new_process();
+    let tex_raw = make_raw_texture_desc(2, 0x07, 80, 2, 2, 1, 0);
+
+    let (tex_a, _, _, share_a) = host
+        .new_texture(proc_a, &tex_raw, true, 4242)
+        .expect("tex A");
+    assert!(share_a.in_shared_pool);
+    assert!(!share_a.reused_existing);
+
+    let upload: [u8; 16] = [
+        10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+    ];
+    let rep_cmd = build_texture_region_cmd(2, tex_a, [0; 3], [2, 2, 1], (0, 0), (8, 0), &upload);
+    host.replace_region(proc_a, &rep_cmd)
+        .expect("replace_region");
+
+    let (tex_b, _, _, share_b) = host
+        .new_texture(proc_b, &tex_raw, true, 4242)
+        .expect("tex B");
+    assert!(share_b.in_shared_pool);
+    assert!(share_b.reused_existing);
+
+    let get_b = build_texture_region_cmd(5, tex_b, [0; 3], [2, 2, 1], (0, 0), (8, 0), &[]);
+    let (_, read_b) = host.get_bytes(proc_b, &get_b, 16).expect("get_bytes B");
+    assert_eq!(read_b, upload);
+
+    assert!(host.release_process(proc_a));
+    let (_, got_after_a) = host
+        .get_bytes(proc_b, &get_b, 16)
+        .expect("get_bytes B after A exit");
+    assert_eq!(got_after_a, upload);
+
+    assert!(host.release_process(proc_b));
+    let proc_c = host.new_process();
+    let (_, _, _, share_c) = host
+        .new_texture(proc_c, &tex_raw, true, 4242)
+        .expect("tex C");
+    assert!(share_c.in_shared_pool);
+    assert!(!share_c.reused_existing);
+    assert!(host.release_process(proc_c));
+    assert!(host.shutdown());
+}
+
+#[test]
+fn live_lavapipe_async_pipeline_finisher_draws_without_error() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host =
+        VulkanHost::open_with_trace(None, BackendPreference::Lavapipe, 4, None, None, true)
+            .expect("open");
+    let finisher = host.finisher_handle();
+    let proc_ref = host.new_process();
+    let parsed = VulkanHost::parse_function_ir(TEST_COMPUTE_WRITE_TAG_AIR).expect("parse IR");
+    let (fn_ref, _, _) = host
+        .insert_parsed_function(proc_ref, parsed)
+        .expect("insert fn");
+    let prep = host
+        .prepare_compute_pipeline(proc_ref, &test_compute_pipeline_cpl(fn_ref))
+        .expect("prep cp");
+    let compiled = VulkanHost::compile_compute_pipeline(prep).expect("compile cp");
+    let (cp_ref, _, _, state) = host
+        .commit_compute_pipeline(proc_ref, compiled)
+        .expect("commit");
+    finisher.enqueue_compute(state);
+    finisher.drain_and_join();
+    drop(finisher);
+    assert!(cp_ref > 0);
+    assert!(host.release_process(proc_ref));
     assert!(host.shutdown());
 }

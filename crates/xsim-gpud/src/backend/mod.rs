@@ -1,6 +1,7 @@
 //! Host Vulkan device ownership, physical device scoring, and async queue execution.
 
 mod decode;
+mod finisher;
 mod state;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -20,6 +21,7 @@ use metal2vulkan_runtime::{
     Texture, TextureDescriptor, TextureLevelQuery, TextureType, TextureUsage,
 };
 
+pub(crate) use finisher::PipelineFinisher;
 use state::{
     HostedBuffer, HostedComputePipeline, HostedFunction, HostedRenderPipeline, HostedSampler,
     HostedTexture, IndexPool, alloc_constexpr_samplers, release_sampler_indices, wait_all_cbs,
@@ -142,11 +144,22 @@ pub(crate) struct PreparedGetBytes {
     pending_cbs: Vec<CommandBuffer>,
 }
 
+/// Result of registering or attaching a GPU texture, reporting cross-process `IOSurface` reuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureShareFlags {
+    pub in_shared_pool: bool,
+    pub reused_existing: bool,
+}
+
+/// Tuple returned by [`VulkanHost::new_texture`] and its shared `IOSurface` helpers.
+pub(crate) type CreatedTexture = (u32, TextureDescriptor, Option<u32>, TextureShareFlags);
+
 /// Host `metal2vulkan-runtime` state backed by Vulkan (`NVIDIA` hardware or Mesa `lavapipe`).
 pub struct VulkanHost {
     processes: BTreeMap<u64, ProcessState>,
     surfaces: Arc<Mutex<PresentedSurfaceRegistry>>,
     display: Arc<Mutex<DisplayPresenter>>,
+    finisher: Arc<PipelineFinisher>,
     device: Device,
     instance: Instance,
     _texture_grant: metal2vulkan_runtime::IndexGrant,
@@ -217,12 +230,35 @@ impl VulkanHost {
     ///
     /// # Errors
     /// Returns an error if `max_in_flight` is invalid, no compatible Vulkan device exists, or device initialization fails.
+    #[cfg(test)]
     pub fn open(
         cache_dir: Option<PathBuf>,
         backend_pref: BackendPreference,
         max_in_flight: u8,
         shm_path: Option<PathBuf>,
         display_socket: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::open_with_trace(
+            cache_dir,
+            backend_pref,
+            max_in_flight,
+            shm_path,
+            display_socket,
+            false,
+        )
+    }
+
+    /// Open a Vulkan device matching `backend_pref` with pipelined queue depth and optional tracing.
+    ///
+    /// # Errors
+    /// Returns an error if `max_in_flight` is invalid, no compatible Vulkan device exists, or device initialization fails.
+    pub fn open_with_trace(
+        cache_dir: Option<PathBuf>,
+        backend_pref: BackendPreference,
+        max_in_flight: u8,
+        shm_path: Option<PathBuf>,
+        display_socket: Option<PathBuf>,
+        trace_enabled: bool,
     ) -> Result<Self, String> {
         if max_in_flight == 0 || max_in_flight > MAX_IN_FLIGHT_SUBMITS {
             return Err(format!(
@@ -272,11 +308,13 @@ impl VulkanHost {
             shm_path,
             display_socket,
         )?));
+        let finisher = Arc::new(PipelineFinisher::new(trace_enabled));
 
         Ok(Self {
             processes: BTreeMap::new(),
             surfaces: Arc::new(Mutex::new(PresentedSurfaceRegistry::new())),
             display,
+            finisher,
             device,
             instance,
             _texture_grant: texture_grant,
@@ -318,6 +356,15 @@ impl VulkanHost {
         Arc::clone(&self.surfaces)
     }
 
+    pub(crate) fn finisher_handle(&self) -> Arc<PipelineFinisher> {
+        Arc::clone(&self.finisher)
+    }
+
+    #[must_use]
+    pub fn device_metrics(&self) -> metal2vulkan_runtime::Metrics {
+        self.device.counters().metrics()
+    }
+
     pub fn new_process(&mut self) -> u64 {
         loop {
             let pref = self.next_process_ref;
@@ -332,20 +379,24 @@ impl VulkanHost {
         }
     }
 
-    /// Detach `pref` and prune its `IOSurface` registrations under short lock so draining can run lock-free.
+    /// Detach `pref` from host map so draining and shared-surface release run lock-free.
     pub(crate) fn detach_process(&mut self, pref: u64) -> Option<ProcessState> {
-        let proc = self.processes.remove(&pref)?;
-        self.surfaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove_process(pref);
-        Some(proc)
+        self.processes.remove(&pref)
     }
 
-    /// Drain in-flight GPU work and collect released texture/sampler heap indices (no [`VulkanHost`] lock).
-    pub(crate) fn drain_and_drop_process(mut proc: ProcessState) -> (Vec<u32>, Vec<u32>) {
+    /// Drain in-flight GPU work, release shared `IOSurface` holders after draining, and collect freed indices.
+    pub(crate) fn drain_and_drop_process(
+        mut proc: ProcessState,
+        pref: u64,
+        surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
+    ) -> (Vec<u32>, Vec<u32>) {
         drain_best_effort(&mut proc);
-        let tex_indices: Vec<u32> = proc.textures.values().filter_map(|t| t.index).collect();
+        let mut tex_indices: Vec<u32> = proc
+            .textures
+            .values()
+            .filter(|t| !t.shared_iosurface)
+            .filter_map(|t| t.index)
+            .collect();
         let sampler_indices: Vec<u32> = proc
             .samplers
             .values()
@@ -362,6 +413,11 @@ impl VulkanHost {
             )
             .collect();
         drop(proc);
+        let shared_released = surfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_process(pref);
+        tex_indices.extend(shared_released);
         (tex_indices, sampler_indices)
     }
 
@@ -382,7 +438,8 @@ impl VulkanHost {
         let Some(proc) = self.detach_process(pref) else {
             return false;
         };
-        let (tex_indices, sampler_indices) = Self::drain_and_drop_process(proc);
+        let (tex_indices, sampler_indices) =
+            Self::drain_and_drop_process(proc, pref, &self.surfaces);
         self.finish_release_process(tex_indices, sampler_indices);
         true
     }
@@ -550,7 +607,178 @@ impl VulkanHost {
         Ok(ref_id)
     }
 
-    /// Create a Metal texture (forcing `Shared` storage mode for IOSurface-backed textures).
+    fn insert_hosted_texture(
+        &mut self,
+        process_ref: u64,
+        hosted: HostedTexture,
+    ) -> Result<u32, String> {
+        let proc = self
+            .processes
+            .get_mut(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        let ref_id = proc.alloc_ref()?;
+        proc.textures.insert(ref_id, hosted);
+        Ok(ref_id)
+    }
+
+    fn alloc_raw_device_texture(
+        &mut self,
+        desc: &TextureDescriptor,
+    ) -> Result<(Texture, Option<u32>), String> {
+        let idx = self.texture_indices.alloc()?;
+        match self.device.new_texture(desc, Some(idx)) {
+            Ok(texture) => Ok((texture, Some(idx))),
+            Err(metal2vulkan_runtime::Error::Refused(
+                metal2vulkan_runtime::Refusal::TextureIndex { .. },
+            )) => {
+                self.texture_indices.release(idx);
+                let texture = self
+                    .device
+                    .new_texture(desc, None)
+                    .map_err(|e| format!("new_texture(no index) failed: {e}"))?;
+                Ok((texture, None))
+            }
+            Err(e) => {
+                self.texture_indices.release(idx);
+                Err(format!("new_texture failed: {e}"))
+            }
+        }
+    }
+
+    fn alloc_device_texture(
+        &mut self,
+        desc: TextureDescriptor,
+        widen_shared: bool,
+    ) -> Result<(Texture, Option<u32>, TextureDescriptor), String> {
+        let mut actual_desc = desc;
+        if widen_shared && !metal2vulkan::metal::format::is_depth_stencil(desc.pixel_format) {
+            actual_desc.usage = desc.usage
+                | TextureUsage::SHADER_READ
+                | TextureUsage::RENDER_TARGET
+                | TextureUsage::PIXEL_FORMAT_VIEW;
+        }
+        match self.alloc_raw_device_texture(&actual_desc) {
+            Ok((tex, idx)) => Ok((tex, idx, actual_desc)),
+            Err(_) if widen_shared && actual_desc.usage != desc.usage => {
+                let (tex, idx) = self.alloc_raw_device_texture(&desc)?;
+                Ok((tex, idx, desc))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn try_create_shared_view(
+        &mut self,
+        process_ref: u64,
+        iosurface_id: u32,
+        base_tex: &Texture,
+        base_desc: TextureDescriptor,
+        desc: TextureDescriptor,
+    ) -> Result<Option<CreatedTexture>, String> {
+        if !base_desc.usage.contains(TextureUsage::PIXEL_FORMAT_VIEW) {
+            return Ok(None);
+        }
+        let Ok((tt, lvl_s, lvl_n, sl_s, sl_n)) =
+            resolve_view_subrange("new_texture(shared)", base_desc, None)
+        else {
+            return Ok(None);
+        };
+        let view_idx = if texture_needs_index(desc.pixel_format, desc.usage) {
+            Some(self.texture_indices.alloc()?)
+        } else {
+            None
+        };
+        let Ok(view) = base_tex.new_texture_view(
+            desc.pixel_format,
+            tt,
+            lvl_s..(lvl_s + lvl_n),
+            sl_s..(sl_s + sl_n),
+            view_idx,
+        ) else {
+            if let Some(i) = view_idx {
+                self.texture_indices.release(i);
+            }
+            return Ok(None);
+        };
+        let view_desc =
+            derived_view_descriptor(base_desc, desc.pixel_format, tt, lvl_s, lvl_n, sl_n);
+        let hosted = HostedTexture {
+            texture: view,
+            index: view_idx,
+            descriptor: view_desc,
+            parent_ref: None,
+            iosurface_id,
+            shared_iosurface: false,
+        };
+        match self.insert_hosted_texture(process_ref, hosted) {
+            Ok(ref_id) => Ok(Some((
+                ref_id,
+                view_desc,
+                view_idx,
+                TextureShareFlags {
+                    in_shared_pool: true,
+                    reused_existing: true,
+                },
+            ))),
+            Err(e) => {
+                if let Some(i) = view_idx {
+                    self.texture_indices.release(i);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn try_reuse_shared_iosurface(
+        &mut self,
+        process_ref: u64,
+        iosurface_id: u32,
+        desc: TextureDescriptor,
+    ) -> Result<Option<CreatedTexture>, String> {
+        let hit = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .lookup_shared(iosurface_id, &desc);
+        let Some((base_tex, base_idx, base_desc, exact_format)) = hit else {
+            return Ok(None);
+        };
+        if !exact_format {
+            return self.try_create_shared_view(
+                process_ref,
+                iosurface_id,
+                &base_tex,
+                base_desc,
+                desc,
+            );
+        }
+        let ref_id = self.insert_hosted_texture(
+            process_ref,
+            HostedTexture {
+                texture: base_tex,
+                index: base_idx,
+                descriptor: base_desc,
+                parent_ref: None,
+                iosurface_id,
+                shared_iosurface: true,
+            },
+        )?;
+        self.surfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .attach_holder(iosurface_id, process_ref, ref_id);
+        Ok(Some((
+            ref_id,
+            base_desc,
+            base_idx,
+            TextureShareFlags {
+                in_shared_pool: true,
+                reused_existing: true,
+            },
+        )))
+    }
+
+    /// Create or attach to a Metal texture (sharing `IOSurface` GPU backing across processes).
     ///
     /// # Errors
     /// Returns an error for invalid descriptors or device allocation failures.
@@ -560,7 +788,7 @@ impl VulkanHost {
         raw_desc: &[u8],
         is_iosurface: bool,
         iosurface_id: u32,
-    ) -> Result<(u32, TextureDescriptor, Option<u32>), String> {
+    ) -> Result<(u32, TextureDescriptor, Option<u32>, TextureShareFlags), String> {
         if !self.processes.contains_key(&process_ref) {
             return Err(format!("unknown process_ref {process_ref}"));
         }
@@ -568,63 +796,61 @@ impl VulkanHost {
         if is_iosurface && desc.storage_mode != StorageMode::Shared {
             desc.storage_mode = StorageMode::Shared;
         }
-        let idx = self.texture_indices.alloc()?;
-        let (texture, assigned_idx) = match self.device.new_texture(&desc, Some(idx)) {
-            Ok(texture) => (texture, Some(idx)),
-            Err(metal2vulkan_runtime::Error::Refused(
-                metal2vulkan_runtime::Refusal::TextureIndex { .. },
-            )) => {
-                self.texture_indices.release(idx);
-                let texture = self
-                    .device
-                    .new_texture(&desc, None)
-                    .map_err(|e| format!("new_texture(no index) failed: {e}"))?;
-                (texture, None)
-            }
-            Err(e) => {
-                self.texture_indices.release(idx);
-                return Err(format!("new_texture failed: {e}"));
-            }
+        let track_iosurface = is_iosurface && iosurface_id != 0;
+        if track_iosurface
+            && let Some(reused) =
+                self.try_reuse_shared_iosurface(process_ref, iosurface_id, desc)?
+        {
+            return Ok(reused);
+        }
+        let register_new_shared = track_iosurface
+            && !self
+                .surfaces
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .has_entry(iosurface_id);
+        let (texture, assigned_idx, actual_desc) =
+            self.alloc_device_texture(desc, register_new_shared)?;
+        let reg_tex = register_new_shared.then(|| texture.clone());
+        let hosted = HostedTexture {
+            texture,
+            index: assigned_idx,
+            descriptor: actual_desc,
+            parent_ref: None,
+            iosurface_id: if is_iosurface { iosurface_id } else { 0 },
+            shared_iosurface: register_new_shared,
         };
-        let Some(proc) = self.processes.get_mut(&process_ref) else {
-            drop(texture);
-            if let Some(i) = assigned_idx {
-                self.texture_indices.release(i);
-            }
-            return Err(format!("unknown process_ref {process_ref}"));
-        };
-        let ref_id = match proc.alloc_ref() {
+        let ref_id = match self.insert_hosted_texture(process_ref, hosted) {
             Ok(id) => id,
             Err(e) => {
-                drop(texture);
                 if let Some(i) = assigned_idx {
                     self.texture_indices.release(i);
                 }
                 return Err(e);
             }
         };
-        let reg_tex = if is_iosurface && iosurface_id != 0 {
-            Some(texture.clone())
-        } else {
-            None
-        };
-        proc.textures.insert(
-            ref_id,
-            HostedTexture {
-                texture,
-                index: assigned_idx,
-                descriptor: desc,
-                parent_ref: None,
-                iosurface_id: if is_iosurface { iosurface_id } else { 0 },
-            },
-        );
         if let Some(tex) = reg_tex {
             self.surfaces
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .register_owner(iosurface_id, process_ref, ref_id, tex);
+                .register_shared(
+                    iosurface_id,
+                    process_ref,
+                    ref_id,
+                    tex,
+                    assigned_idx,
+                    actual_desc,
+                );
         }
-        Ok((ref_id, desc, assigned_idx))
+        Ok((
+            ref_id,
+            actual_desc,
+            assigned_idx,
+            TextureShareFlags {
+                in_shared_pool: register_new_shared,
+                reused_existing: false,
+            },
+        ))
     }
 
     fn create_texture_view_inner(
@@ -700,6 +926,7 @@ impl VulkanHost {
                 descriptor: desc,
                 parent_ref: Some(base_tex_ref),
                 iosurface_id: 0,
+                shared_iosurface: false,
             },
         );
         Ok((ref_id, idx, desc))
@@ -1082,10 +1309,10 @@ impl VulkanHost {
         })
     }
 
-    /// Compile and finish a prepared render pipeline without holding [`VulkanHost`].
+    /// Lower and create a prepared render pipeline state without blocking on `finish_pipeline()`.
     ///
     /// # Errors
-    /// Returns an error if Vulkan pipeline state creation or finishing fails.
+    /// Returns an error if Vulkan pipeline state creation fails.
     pub(crate) fn compile_render_pipeline(
         prep: PreparedRenderPipeline,
     ) -> Result<CompiledRenderPipeline, String> {
@@ -1102,11 +1329,6 @@ impl VulkanHost {
                 return Err(format!("new_render_pipeline_state failed: {e}"));
             }
         };
-        if let Err(e) = state.finish_pipeline() {
-            drop(state);
-            release_sampler_indices(sampler_pool, allocated);
-            return Err(format!("render pipeline compilation failed: {e}"));
-        }
         Ok(CompiledRenderPipeline {
             state,
             allocated,
@@ -1115,7 +1337,7 @@ impl VulkanHost {
         })
     }
 
-    /// Commit a compiled render pipeline state into `process_ref`.
+    /// Commit a compiled render pipeline state into `process_ref`, returning its state for async finishing.
     ///
     /// # Errors
     /// Returns an error if `process_ref` was released while compiling or ref allocation fails.
@@ -1123,7 +1345,7 @@ impl VulkanHost {
         &mut self,
         process_ref: u64,
         compiled: CompiledRenderPipeline,
-    ) -> Result<(u32, String), String> {
+    ) -> Result<(u32, String, RenderPipelineState), String> {
         let CompiledRenderPipeline {
             state,
             allocated,
@@ -1143,6 +1365,7 @@ impl VulkanHost {
                 return Err(e);
             }
         };
+        let finish_state = state.clone();
         proc.render_pipelines.insert(
             ref_id,
             HostedRenderPipeline {
@@ -1151,7 +1374,7 @@ impl VulkanHost {
                 _label: label.clone(),
             },
         );
-        Ok((ref_id, label))
+        Ok((ref_id, label, finish_state))
     }
 
     /// Decode a compute pipeline descriptor under short host lock so Vulkan compile can run lock-free.
@@ -1176,10 +1399,10 @@ impl VulkanHost {
         })
     }
 
-    /// Compile and finish a prepared compute pipeline without holding [`VulkanHost`].
+    /// Lower and create a prepared compute pipeline state without blocking on `finish_pipeline()`.
     ///
     /// # Errors
-    /// Returns an error if Vulkan pipeline state creation or finishing fails.
+    /// Returns an error if Vulkan pipeline state creation fails.
     pub(crate) fn compile_compute_pipeline(
         prep: PreparedComputePipeline,
     ) -> Result<CompiledComputePipeline, String> {
@@ -1196,11 +1419,6 @@ impl VulkanHost {
                 return Err(format!("new_compute_pipeline_state failed: {e}"));
             }
         };
-        if let Err(e) = state.finish_pipeline() {
-            drop(state);
-            release_sampler_indices(sampler_pool, allocated);
-            return Err(format!("compute pipeline compilation failed: {e}"));
-        }
         Ok(CompiledComputePipeline {
             state,
             allocated,
@@ -1209,7 +1427,7 @@ impl VulkanHost {
         })
     }
 
-    /// Commit a compiled compute pipeline state into `process_ref`, returning metrics header.
+    /// Commit a compiled compute pipeline state into `process_ref`, returning metrics and state for async finishing.
     ///
     /// # Errors
     /// Returns an error if `process_ref` was released while compiling or ref allocation fails.
@@ -1217,7 +1435,7 @@ impl VulkanHost {
         &mut self,
         process_ref: u64,
         compiled: CompiledComputePipeline,
-    ) -> Result<(u32, String, [u8; 24]), String> {
+    ) -> Result<(u32, String, [u8; 24], ComputePipelineState), String> {
         let CompiledComputePipeline {
             state,
             allocated,
@@ -1249,6 +1467,7 @@ impl VulkanHost {
             state.thread_execution_width(),
             u64::from(state.static_threadgroup_memory_length()),
         );
+        let finish_state = state.clone();
         proc.compute_pipelines.insert(
             ref_id,
             HostedComputePipeline {
@@ -1257,7 +1476,7 @@ impl VulkanHost {
                 _label: label.clone(),
             },
         );
-        Ok((ref_id, label, reply24))
+        Ok((ref_id, label, reply24, finish_state))
     }
 
     /// Compile and register a compute pipeline state, returning a 24-byte metrics header.
@@ -1272,7 +1491,10 @@ impl VulkanHost {
     ) -> Result<(u32, String, [u8; 24]), String> {
         let prep = self.prepare_compute_pipeline(process_ref, raw_cpl)?;
         let compiled = Self::compile_compute_pipeline(prep)?;
-        self.commit_compute_pipeline(process_ref, compiled)
+        let (ref_id, label, reply24, finish_state) =
+            self.commit_compute_pipeline(process_ref, compiled)?;
+        self.finisher.enqueue_compute(finish_state);
+        Ok((ref_id, label, reply24))
     }
 
     /// Snapshot texture handle and pending work so upload/drain can run outside [`VulkanHost`].
@@ -1446,16 +1668,20 @@ impl VulkanHost {
                 let Some(hosted) = obj_id.and_then(|id| proc.textures.remove(&id)) else {
                     return Ok(false);
                 };
-                let (idx, surface_id) = (hosted.index, hosted.iosurface_id);
+                let (idx, surface_id, shared) =
+                    (hosted.index, hosted.iosurface_id, hosted.shared_iosurface);
                 drop(hosted);
-                if let Some(i) = idx {
-                    self.texture_indices.release(i);
-                }
-                if surface_id != 0 {
-                    self.surfaces
+                if shared {
+                    let released = self
+                        .surfaces
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .remove_owner_if_match(surface_id, process_ref, obj_id.unwrap_or(0));
+                        .remove_holder(surface_id, process_ref, obj_id.unwrap_or(0));
+                    if let Some(i) = released {
+                        self.texture_indices.release(i);
+                    }
+                } else if let Some(i) = idx {
+                    self.texture_indices.release(i);
                 }
                 Ok(true)
             }
@@ -1600,8 +1826,9 @@ impl VulkanHost {
             .export_presented_dmabuf()
     }
 
-    /// Drain pending GPU work, quiesce the Vulkan device, and tear down cleanly.
+    /// Drain pending GPU work, join pipeline finisher workers, quiesce Vulkan, and tear down cleanly.
     pub fn shutdown(mut self) -> bool {
+        self.finisher.drain_and_join();
         for proc in self.processes.values_mut() {
             drain_best_effort(proc);
         }
@@ -1627,10 +1854,12 @@ impl VulkanHost {
             processes,
             surfaces,
             display,
+            finisher,
             device,
             instance,
             ..
         } = self;
+        drop(finisher);
         drop(processes);
         drop(surfaces);
         drop(display);

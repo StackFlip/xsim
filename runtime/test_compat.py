@@ -696,8 +696,8 @@ void* __bsd_syscall_table[600] = {
             )
             (logs_dir / "metal-sim-server.log").write_text(
                 "FRAME_TRACE metal_sim ts_wall_us=101 seq=2 peer=1 client_pid=10 cb_ref=3 queue=1 "
-                "segs=1 synced_bufs=1 skipped_bufs=0 buf_hash_us=300 buf_in_us=50 tex_in_us=120 "
-                "sync_in_us=470 pack_us=200 rpc_us=15000 readback_us=9000 iosurface_copy_us=1400 "
+                "segs=1 synced_bufs=1 skipped_bufs=0 skipped_iosurfaces=2 buf_hash_us=300 buf_in_us=50 "
+                "tex_in_us=120 sync_in_us=470 pack_us=200 rpc_us=15000 readback_us=9000 iosurface_copy_us=1400 "
                 "buf_out_us=100 status_us=250 total_us=26500 bytes_in=4096 seg_bytes=1024 "
                 "bytes_out=10485760 status=4\n",
                 encoding="utf-8",
@@ -711,7 +711,25 @@ void* __bsd_syscall_table[600] = {
                 "FRAME_TRACE gpud_present ts_wall_us=104 surface_id=7 seq=1 gpu_direct=1 full=true "
                 "dmabuf=true shm_queued=false rect_bytes=12300672 lock_wait_us=15 present_us=90 total_us=120\n"
                 "FRAME_TRACE gpud_pipeline ts_wall_us=105 op=new_render_pipeline process_ref=1 ref=9 "
-                "lock_wait_us=20 compile_us=14000 total_us=14050\n",
+                "lock_wait_us=20 compile_us=14000 total_us=14050\n"
+                "FRAME_TRACE gpud_pipeline_finish ts_wall_us=106 kind=render finish_us=3200 ok=1\n"
+                "FRAME_TRACE gpud_cache_metrics translations=10 translations_loaded=45 translation_ms=120 "
+                "render_records_read=30 render_records_stale=1 creations_before_seed=0 finished_pipelines=12 "
+                "finished_ms=800 failed_finishes=0 first_use_unfinished_waits=2 first_use_wait_ms=15 "
+                "cache_writes_dropped=0 cache_bytes_written=65536\n",
+                encoding="utf-8",
+            )
+            (logs_dir / "dserver-call-stats.txt").write_text(
+                json.dumps(
+                    {
+                        "total": 5000,
+                        "other": 12,
+                        "calls": [
+                            {"number": "0x2", "raw": 2, "name": "mach_msg_overwrite", "count": 2100},
+                            {"number": "0x7", "raw": 7, "name": "vchroot", "count": 900},
+                        ],
+                    }
+                ),
                 encoding="utf-8",
             )
             (logs_dir / "serve.log").write_text(
@@ -723,6 +741,7 @@ void* __bsd_syscall_table[600] = {
             self.assertEqual(attr["sfb_listener_count"], 1)
             self.assertEqual(attr["sfb_listener_total_mean_us"], 5200.0)
             self.assertEqual(attr["metal_sim_count"], 1)
+            self.assertEqual(attr["metal_sim_skipped_iosurfaces_count"], 2)
             self.assertEqual(attr["metal_sim_readback_mean_us"], 9000.0)
             self.assertEqual(attr["metal_sim_bytes_out_mb"], 10.0)
             self.assertEqual(attr["gpud_submit_count"], 1)
@@ -735,6 +754,15 @@ void* __bsd_syscall_table[600] = {
             self.assertEqual(attr["gpud_present_lock_wait_mean_us"], 15.0)
             self.assertEqual(attr["gpud_pipeline_count"], 1)
             self.assertEqual(attr["gpud_pipeline_compile_mean_us"], 14000.0)
+            self.assertEqual(attr["gpud_pipeline_finish_count"], 1)
+            self.assertEqual(attr["gpud_pipeline_finish_ok_count"], 1)
+            self.assertEqual(attr["gpud_pipeline_finish_mean_us"], 3200.0)
+            self.assertEqual(parsed["gpud_cache_metrics"]["translations_loaded"], 45)
+            self.assertEqual(parsed["gpud_cache_metrics"]["render_records_read"], 30)
+            call_stats = bench_stage_b_fps.parse_dserver_call_stats(logs_dir / "dserver-call-stats.txt")
+            assert call_stats is not None
+            self.assertEqual(call_stats["total"], 5000)
+            self.assertEqual(call_stats["top_calls"][0]["name"], "mach_msg_overwrite")
             self.assertEqual(attr["serve_ingest_count"], 1)
             self.assertEqual(attr["serve_ingest_mean_us"], 1800.0)
 

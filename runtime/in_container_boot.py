@@ -1097,7 +1097,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         prefix_tmp = prefix / "private/var/tmp"
         prefix_tmp.mkdir(parents=True, exist_ok=True)
         os.chmod(prefix_tmp, 0o1777)
-        res_srv = run_darling(prefix, "shell", "/usr/bin/true", check=False)
+        dserver_env = (
+            {"XSIM_DSERVER_CALL_STATS": str(logs_dir / "dserver-call-stats.txt")}
+            if os.environ.get("XSIM_FRAME_TRACE") == "1"
+            else None
+        )
+        res_srv = run_darling(prefix, "shell", "/usr/bin/true", env_extra=dserver_env, check=False)
         if res_srv.returncode != 0:
             raise RuntimeError(f"darlingserver readiness check failed: rc={res_srv.returncode} err={res_srv.stderr!r}")
         phases["darlingserver_ready_ms"] = round((time.monotonic() - t_srv) * 1000.0, 2)

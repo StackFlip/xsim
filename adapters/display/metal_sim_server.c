@@ -148,6 +148,7 @@ struct TrackedBuffer {
 struct TrackedIosurfaceTexture {
     uint64_t process_ref;
     uint32_t texture_ref;
+    uint32_t iosurface_id;
     const void *surface;
     unsigned long width;
     unsigned long height;
@@ -157,8 +158,20 @@ struct TrackedIosurfaceTexture {
     uint32_t pixel_format;
     uint32_t last_seed;
     int synced_once;
+    int gpu_shared;
     int active;
 };
+
+#define MAX_GPU_SURFACE_SEEDS 1024u
+
+struct GpuSurfaceSeedEntry {
+    uint32_t surf_id;
+    uint32_t seed;
+    int valid;
+};
+
+static struct GpuSurfaceSeedEntry g_gpu_surface_seeds[MAX_GPU_SURFACE_SEEDS];
+static size_t g_gpu_surface_seed_cursor = 0;
 
 struct Peer {
     uint64_t id;
@@ -391,20 +404,25 @@ static int open_map_file_fd(uint64_t seq, const void *addr, size_t len)
     return fd;
 }
 
-static int vulkan_rpc_fd(int fd, uint32_t op, uint64_t process_ref,
-                         uint64_t arg0, uint64_t arg1, uint64_t arg2,
-                         uint32_t flags, int send_fd,
-                         const void *inline_bytes, size_t inline_len,
-                         struct XsimMvhResp *out_resp,
-                         void *out_payload, size_t out_cap, size_t *out_payload_len)
+static int vulkan_rpc_fd_2part(int fd, uint32_t op, uint64_t process_ref,
+                               uint64_t arg0, uint64_t arg1, uint64_t arg2,
+                               uint32_t flags, int send_fd,
+                               const void *prefix_bytes, size_t prefix_len,
+                               const void *inline_bytes, size_t inline_len,
+                               struct XsimMvhResp *out_resp,
+                               void *out_payload, size_t out_cap, size_t *out_payload_len)
 {
     if (out_resp) memset(out_resp, 0, sizeof(*out_resp));
     if (out_payload_len) *out_payload_len = 0;
-    if (fd < 0 || !out_resp || inline_len > XSIM_MVH_MAX_INLINE_BYTES ||
+    if (fd < 0 || !out_resp ||
+        prefix_len > XSIM_MVH_MAX_INLINE_BYTES ||
+        inline_len > XSIM_MVH_MAX_INLINE_BYTES - prefix_len ||
+        (prefix_len > 0 && !prefix_bytes) ||
         (inline_len > 0 && !inline_bytes)) {
         return -1;
     }
 
+    size_t total_inline = prefix_len + inline_len;
     struct XsimMvhReq req;
     memset(&req, 0, sizeof(req));
     req.magic = XSIM_MVH_MAGIC;
@@ -414,7 +432,7 @@ static int vulkan_rpc_fd(int fd, uint32_t op, uint64_t process_ref,
     req.arg1 = arg1;
     req.arg2 = arg2;
     req.flags = flags;
-    req.payload_len = (uint32_t)inline_len;
+    req.payload_len = (uint32_t)total_inline;
 
     int err = 0;
     if (send_fd >= 0) {
@@ -456,6 +474,14 @@ static int vulkan_rpc_fd(int fd, uint32_t op, uint64_t process_ref,
     } else if (write_all_counted(fd, &req, sizeof(req), 0, &err) != 0) {
         printf("metal-sim-server vulkan_write_req_failed op=%u errno=%d\n",
                (unsigned)op, err);
+        fflush(0);
+        return -1;
+    }
+
+    if (prefix_len > 0 &&
+        write_all_counted(fd, prefix_bytes, prefix_len, 0, &err) != 0) {
+        printf("metal-sim-server vulkan_write_prefix_failed op=%u len=%zu errno=%d\n",
+               (unsigned)op, prefix_len, err);
         fflush(0);
         return -1;
     }
@@ -515,6 +541,18 @@ static int vulkan_rpc_fd(int fd, uint32_t op, uint64_t process_ref,
     if (out_payload_len) *out_payload_len = keep;
     *out_resp = resp;
     return 0;
+}
+
+static int vulkan_rpc_fd(int fd, uint32_t op, uint64_t process_ref,
+                         uint64_t arg0, uint64_t arg1, uint64_t arg2,
+                         uint32_t flags, int send_fd,
+                         const void *inline_bytes, size_t inline_len,
+                         struct XsimMvhResp *out_resp,
+                         void *out_payload, size_t out_cap, size_t *out_payload_len)
+{
+    return vulkan_rpc_fd_2part(fd, op, process_ref, arg0, arg1, arg2, flags, send_fd,
+                               0, 0, inline_bytes, inline_len,
+                               out_resp, out_payload, out_cap, out_payload_len);
 }
 
 static int vulkan_rpc(uint32_t op, uint64_t process_ref,
@@ -615,22 +653,24 @@ static int connect_vulkan_host(const char *sock_path)
     return 0;
 }
 
-static int vulkan_rpc_peer(struct Peer *peer, uint32_t op, uint64_t process_ref,
-                           uint64_t arg0, uint64_t arg1, uint64_t arg2,
-                           uint32_t flags, int send_fd,
-                           const void *inline_bytes, size_t inline_len,
-                           struct XsimMvhResp *out_resp,
-                           void *out_payload, size_t out_cap, size_t *out_payload_len)
+static int vulkan_rpc_peer_2part(struct Peer *peer, uint32_t op, uint64_t process_ref,
+                                 uint64_t arg0, uint64_t arg1, uint64_t arg2,
+                                 uint32_t flags, int send_fd,
+                                 const void *prefix_bytes, size_t prefix_len,
+                                 const void *inline_bytes, size_t inline_len,
+                                 struct XsimMvhResp *out_resp,
+                                 void *out_payload, size_t out_cap, size_t *out_payload_len)
 {
     if (peer && peer->lane && cfg_vulkan_socket) {
         if (peer->lane->vulkan_fd < 0) {
             peer->lane->vulkan_fd = connect_vulkan_fd_only(cfg_vulkan_socket);
         }
         if (peer->lane->vulkan_fd >= 0) {
-            int rc = vulkan_rpc_fd(peer->lane->vulkan_fd, op, process_ref,
-                                   arg0, arg1, arg2, flags, send_fd,
-                                   inline_bytes, inline_len,
-                                   out_resp, out_payload, out_cap, out_payload_len);
+            int rc = vulkan_rpc_fd_2part(peer->lane->vulkan_fd, op, process_ref,
+                                         arg0, arg1, arg2, flags, send_fd,
+                                         prefix_bytes, prefix_len,
+                                         inline_bytes, inline_len,
+                                         out_resp, out_payload, out_cap, out_payload_len);
             if (rc != 0) {
                 close(peer->lane->vulkan_fd);
                 peer->lane->vulkan_fd = -1;
@@ -638,8 +678,28 @@ static int vulkan_rpc_peer(struct Peer *peer, uint32_t op, uint64_t process_ref,
             return rc;
         }
     }
-    return vulkan_rpc(op, process_ref, arg0, arg1, arg2, flags, send_fd,
-                      inline_bytes, inline_len, out_resp, out_payload, out_cap, out_payload_len);
+    if (prefix_len == 0) {
+        return vulkan_rpc(op, process_ref, arg0, arg1, arg2, flags, send_fd,
+                          inline_bytes, inline_len, out_resp, out_payload, out_cap, out_payload_len);
+    }
+    os_unfair_lock_lock(&g_fallback_rpc_lock);
+    int rc = vulkan_rpc_fd_2part(vulkan_fd, op, process_ref, arg0, arg1, arg2, flags, send_fd,
+                                 prefix_bytes, prefix_len, inline_bytes, inline_len,
+                                 out_resp, out_payload, out_cap, out_payload_len);
+    os_unfair_lock_unlock(&g_fallback_rpc_lock);
+    return rc;
+}
+
+static int vulkan_rpc_peer(struct Peer *peer, uint32_t op, uint64_t process_ref,
+                           uint64_t arg0, uint64_t arg1, uint64_t arg2,
+                           uint32_t flags, int send_fd,
+                           const void *inline_bytes, size_t inline_len,
+                           struct XsimMvhResp *out_resp,
+                           void *out_payload, size_t out_cap, size_t *out_payload_len)
+{
+    return vulkan_rpc_peer_2part(peer, op, process_ref, arg0, arg1, arg2, flags, send_fd,
+                                 0, 0, inline_bytes, inline_len,
+                                 out_resp, out_payload, out_cap, out_payload_len);
 }
 
 static void dump_blob(uint64_t seq, uint64_t msg_type, const char *tag,
@@ -1003,7 +1063,62 @@ static struct TrackedIosurfaceTexture *find_tracked_iosurface_texture_locked(uin
     return 0;
 }
 
+static void gpu_surface_seed_set(uint32_t surf_id, uint32_t seed)
+{
+    if (surf_id == 0u) return;
+    os_unfair_lock_lock(&g_metal_lock);
+    size_t empty_idx = MAX_GPU_SURFACE_SEEDS;
+    for (size_t i = 0; i < MAX_GPU_SURFACE_SEEDS; ++i) {
+        if (g_gpu_surface_seeds[i].valid && g_gpu_surface_seeds[i].surf_id == surf_id) {
+            g_gpu_surface_seeds[i].seed = seed;
+            os_unfair_lock_unlock(&g_metal_lock);
+            return;
+        }
+        if (!g_gpu_surface_seeds[i].valid && empty_idx == MAX_GPU_SURFACE_SEEDS) {
+            empty_idx = i;
+        }
+    }
+    size_t slot = (empty_idx < MAX_GPU_SURFACE_SEEDS)
+        ? empty_idx
+        : (g_gpu_surface_seed_cursor++ % MAX_GPU_SURFACE_SEEDS);
+    g_gpu_surface_seeds[slot].surf_id = surf_id;
+    g_gpu_surface_seeds[slot].seed = seed;
+    g_gpu_surface_seeds[slot].valid = 1;
+    os_unfair_lock_unlock(&g_metal_lock);
+}
+
+static int gpu_surface_seed_matches(uint32_t surf_id, uint32_t seed)
+{
+    if (surf_id == 0u) return 0;
+    os_unfair_lock_lock(&g_metal_lock);
+    int matched = 0;
+    for (size_t i = 0; i < MAX_GPU_SURFACE_SEEDS; ++i) {
+        if (g_gpu_surface_seeds[i].valid && g_gpu_surface_seeds[i].surf_id == surf_id) {
+            matched = (g_gpu_surface_seeds[i].seed == seed) ? 1 : 0;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_metal_lock);
+    return matched;
+}
+
+static void gpu_surface_seed_clear(uint32_t surf_id)
+{
+    if (surf_id == 0u) return;
+    os_unfair_lock_lock(&g_metal_lock);
+    for (size_t i = 0; i < MAX_GPU_SURFACE_SEEDS; ++i) {
+        if (g_gpu_surface_seeds[i].valid && g_gpu_surface_seeds[i].surf_id == surf_id) {
+            g_gpu_surface_seeds[i].valid = 0;
+            g_gpu_surface_seeds[i].surf_id = 0u;
+            g_gpu_surface_seeds[i].seed = 0u;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_metal_lock);
+}
+
 static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
+                                     uint32_t surf_id, int gpu_shared,
                                      const void *surface,
                                      unsigned long width, unsigned long height,
                                      unsigned long bytes_per_row,
@@ -1020,6 +1135,7 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
         if (existing->surface && existing->surface != surface) {
             old_surface = existing->surface;
         }
+        existing->iosurface_id = surf_id;
         existing->surface = surface;
         existing->width = width;
         existing->height = height;
@@ -1029,12 +1145,14 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
         existing->pixel_format = pixel_format;
         existing->last_seed = seed;
         existing->synced_once = 0;
+        existing->gpu_shared = gpu_shared;
         rc = 0;
     } else {
         for (size_t i = 0; i < MAX_TRACKED_IOSURFACE_TEXTURES; ++i) {
             if (!tracked_iosurface_textures[i].active) {
                 tracked_iosurface_textures[i].process_ref = process_ref;
                 tracked_iosurface_textures[i].texture_ref = texture_ref;
+                tracked_iosurface_textures[i].iosurface_id = surf_id;
                 tracked_iosurface_textures[i].surface = surface;
                 tracked_iosurface_textures[i].width = width;
                 tracked_iosurface_textures[i].height = height;
@@ -1044,6 +1162,7 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
                 tracked_iosurface_textures[i].pixel_format = pixel_format;
                 tracked_iosurface_textures[i].last_seed = seed;
                 tracked_iosurface_textures[i].synced_once = 0;
+                tracked_iosurface_textures[i].gpu_shared = gpu_shared;
                 tracked_iosurface_textures[i].active = 1;
                 rc = 0;
                 break;
@@ -1747,7 +1866,12 @@ static void handle_vulkan_new_iosurface_texture(struct Peer *peer, uint64_t seq,
                              &resp, err_buf, sizeof(err_buf) - 1, &err_len);
     if (rc == 0 && resp.status == 0 && resp.value0 != 0) {
         uint32_t r32 = (uint32_t)resp.value0;
-        if (track_iosurface_texture(peer->process_ref, r32, surface,
+        int gpu_shared = ((resp.value1 >> 32) & 1ULL) != 0;
+        int reused_existing = ((resp.value1 >> 33) & 1ULL) != 0;
+        if (!reused_existing && surf_id != 0u) {
+            gpu_surface_seed_clear(surf_id);
+        }
+        if (track_iosurface_texture(peer->process_ref, r32, surf_id, gpu_shared, surface,
                                     width, height, bpr, bpe, alloc_size, fmt, seed) != 0) {
             CFRelease(surface);
             const char *emsg = "iosurface texture table full";
@@ -2299,6 +2423,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
 
     int synced_bufs = 0;
     int skipped_bufs = 0;
+    int skipped_iosurfaces = 0;
     uint16_t buf_slots[MAX_TRACKED_BUFFERS];
     size_t buf_slot_count = 0;
     os_unfair_lock_lock(&g_metal_lock);
@@ -2392,6 +2517,13 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
         if (!ti->active || ti->process_ref != peer->process_ref || !ti->surface) continue;
         uint32_t cur_seed = IOSurfaceGetSeed(ti->surface);
         if (ti->synced_once && cur_seed == ti->last_seed) continue;
+        if (ti->gpu_shared && ti->iosurface_id != 0 &&
+            gpu_surface_seed_matches(ti->iosurface_id, cur_seed)) {
+            ti->last_seed = cur_seed;
+            ti->synced_once = 1;
+            skipped_iosurfaces++;
+            continue;
+        }
         if (ti->width == 0 || ti->height == 0 || ti->bytes_per_row == 0 ||
             ti->height > SIZE_MAX / (size_t)ti->bytes_per_row) {
             ti->synced_once = 1;
@@ -2416,14 +2548,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
         size_t first_nz = copy_bytes;
         size_t nz = (!g_fast_mode && base) ? count_nonzero_bytes(base, copy_bytes, &first_nz) : 0;
         if (base && (g_fast_mode || cur_seed != ti->last_seed || nz > 0)) {
-            unsigned char *pkt = malloc(92u + copy_bytes);
-            if (!pkt) {
-                IOSurfaceUnlock(ti->surface, 1u, 0);
-                printf("metal-sim-server iosurface_sync_in_error seq=%llu tex=%u reason=oom bytes=%zu\n",
-                       (unsigned long long)seq, (unsigned)ti->texture_ref, 92u + copy_bytes);
-                fflush(0);
-                continue;
-            }
+            unsigned char cmd92[92];
             uint32_t op2 = 2u;
             uint32_t total2 = (uint32_t)(92u + copy_bytes);
             uint64_t zero64 = 0u;
@@ -2432,31 +2557,33 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
             uint64_t d64 = 1u;
             uint64_t bpr64 = (uint64_t)ti->bytes_per_row;
             uint64_t bpi64 = (uint64_t)copy_bytes;
-            memcpy(pkt + 0, &op2, 4);
-            memcpy(pkt + 4, &total2, 4);
-            memcpy(pkt + 8, &ti->texture_ref, 4);
-            memcpy(pkt + 12, &zero64, 8);
-            memcpy(pkt + 20, &zero64, 8);
-            memcpy(pkt + 28, &zero64, 8);
-            memcpy(pkt + 36, &w64, 8);
-            memcpy(pkt + 44, &h64, 8);
-            memcpy(pkt + 52, &d64, 8);
-            memcpy(pkt + 60, &zero64, 8);
-            memcpy(pkt + 68, &zero64, 8);
-            memcpy(pkt + 76, &bpr64, 8);
-            memcpy(pkt + 84, &bpi64, 8);
-            memcpy(pkt + 92, base, copy_bytes);
+            memcpy(cmd92 + 0, &op2, 4);
+            memcpy(cmd92 + 4, &total2, 4);
+            memcpy(cmd92 + 8, &ti->texture_ref, 4);
+            memcpy(cmd92 + 12, &zero64, 8);
+            memcpy(cmd92 + 20, &zero64, 8);
+            memcpy(cmd92 + 28, &zero64, 8);
+            memcpy(cmd92 + 36, &w64, 8);
+            memcpy(cmd92 + 44, &h64, 8);
+            memcpy(cmd92 + 52, &d64, 8);
+            memcpy(cmd92 + 60, &zero64, 8);
+            memcpy(cmd92 + 68, &zero64, 8);
+            memcpy(cmd92 + 76, &bpr64, 8);
+            memcpy(cmd92 + 84, &bpi64, 8);
             struct XsimMvhResp sresp;
             char ser_buf[256];
             size_t ser_len = 0;
             bytes_in += copy_bytes;
-            int src = vulkan_rpc_peer(peer, XSIM_MVH_OP_REPLACE_REGION, peer->process_ref,
-                                      (uint64_t)ti->texture_ref, 0u, 0u,
-                                      XSIM_MVH_FLAG_INLINE_BYTES, -1,
-                                      pkt, 92u + copy_bytes,
-                                      &sresp, ser_buf, sizeof(ser_buf) - 1, &ser_len);
-            free(pkt);
+            int src = vulkan_rpc_peer_2part(peer, XSIM_MVH_OP_REPLACE_REGION, peer->process_ref,
+                                            (uint64_t)ti->texture_ref, 0u, 0u,
+                                            XSIM_MVH_FLAG_INLINE_BYTES, -1,
+                                            cmd92, sizeof(cmd92),
+                                            base, copy_bytes,
+                                            &sresp, ser_buf, sizeof(ser_buf) - 1, &ser_len);
             if (src == 0 && sresp.status == 0) {
+                if (ti->gpu_shared && ti->iosurface_id != 0) {
+                    gpu_surface_seed_set(ti->iosurface_id, cur_seed);
+                }
                 if (!g_fast_mode) {
                     printf("metal-sim-server iosurface_sync_in seq=%llu tex=%u bytes=%zu nz=%zu first_nz=%zu seed=%u\n",
                            (unsigned long long)seq, (unsigned)ti->texture_ref, copy_bytes, nz, first_nz,
@@ -2641,6 +2768,9 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
                         }
                         ti->last_seed = IOSurfaceGetSeed(ti->surface);
                         ti->synced_once = 1;
+                        if (ti->gpu_shared && ti->iosurface_id != 0) {
+                            gpu_surface_seed_set(ti->iosurface_id, ti->last_seed);
+                        }
                         if (!g_fast_mode) {
                             size_t first_nz = read_len;
                             size_t nz = count_nonzero_bytes(tmp_tex, read_len, &first_nz);
@@ -2758,7 +2888,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
         uint64_t ts_wall_us = xsim_now_wall_us();
         uint64_t sync_in_us = buf_in_us + tex_in_us;
         uint64_t total_us = xsim_us_diff(t_total_0, t_end);
-        printf("FRAME_TRACE metal_sim ts_wall_us=%llu seq=%llu peer=%llu client_pid=%d cb_ref=%llu queue=%llu segs=%zu synced_bufs=%d skipped_bufs=%d buf_hash_us=%llu buf_in_us=%llu tex_in_us=%llu sync_in_us=%llu pack_us=%llu rpc_us=%llu readback_us=%llu iosurface_copy_us=%llu buf_out_us=%llu status_us=%llu total_us=%llu bytes_in=%zu seg_bytes=%zu bytes_out=%zu status=%llu\n",
+        printf("FRAME_TRACE metal_sim ts_wall_us=%llu seq=%llu peer=%llu client_pid=%d cb_ref=%llu queue=%llu segs=%zu synced_bufs=%d skipped_bufs=%d skipped_iosurfaces=%d buf_hash_us=%llu buf_in_us=%llu tex_in_us=%llu sync_in_us=%llu pack_us=%llu rpc_us=%llu readback_us=%llu iosurface_copy_us=%llu buf_out_us=%llu status_us=%llu total_us=%llu bytes_in=%zu seg_bytes=%zu bytes_out=%zu status=%llu\n",
                (unsigned long long)ts_wall_us,
                (unsigned long long)seq,
                (unsigned long long)peer->id,
@@ -2768,6 +2898,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
                seg_count,
                synced_bufs,
                skipped_bufs,
+               skipped_iosurfaces,
                (unsigned long long)buf_hash_us,
                (unsigned long long)buf_in_us,
                (unsigned long long)tex_in_us,

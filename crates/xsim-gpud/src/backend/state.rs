@@ -135,6 +135,7 @@ pub(crate) struct HostedTexture {
     pub(crate) descriptor: TextureDescriptor,
     pub(crate) parent_ref: Option<u32>,
     pub(crate) iosurface_id: u32,
+    pub(crate) shared_iosurface: bool,
 }
 
 pub(crate) struct HostedSampler {
@@ -247,52 +248,132 @@ impl ProcessState {
     }
 }
 
-/// Thread-safe registry mapping `IOSurfaceID` to owning GPU texture and presented-state set.
+/// Shared GPU texture entry keyed by `iosurface_id` across processes.
+pub(crate) struct SharedSurfaceEntry {
+    pub(crate) texture: Texture,
+    pub(crate) index: Option<u32>,
+    pub(crate) desc: TextureDescriptor,
+    pub(crate) holders: BTreeSet<(u64, u32)>,
+}
+
+fn iosurface_desc_compatible(existing: &TextureDescriptor, requested: &TextureDescriptor) -> bool {
+    existing.texture_type == requested.texture_type
+        && existing.width == requested.width
+        && existing.height == requested.height
+        && existing.depth == requested.depth
+        && existing.mipmap_level_count == requested.mipmap_level_count
+        && existing.array_length == requested.array_length
+        && existing.sample_count == requested.sample_count
+        && (existing.usage.as_raw() & requested.usage.as_raw()) == requested.usage.as_raw()
+}
+
+/// Thread-safe registry mapping `IOSurfaceID` to shared GPU texture and presented-state set.
 pub(crate) struct PresentedSurfaceRegistry {
-    owners: BTreeMap<u32, (u64, u32, Texture)>,
+    surfaces: BTreeMap<u32, SharedSurfaceEntry>,
     presented_ids: BTreeSet<u32>,
 }
 
 impl PresentedSurfaceRegistry {
     pub(crate) const fn new() -> Self {
         Self {
-            owners: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
             presented_ids: BTreeSet::new(),
         }
     }
 
-    pub(crate) fn register_owner(
+    pub(crate) fn has_entry(&self, iosurface_id: u32) -> bool {
+        iosurface_id != 0 && self.surfaces.contains_key(&iosurface_id)
+    }
+
+    pub(crate) fn lookup_shared(
+        &self,
+        iosurface_id: u32,
+        desc: &TextureDescriptor,
+    ) -> Option<(Texture, Option<u32>, TextureDescriptor, bool)> {
+        if iosurface_id == 0 {
+            return None;
+        }
+        let entry = self.surfaces.get(&iosurface_id)?;
+        if !iosurface_desc_compatible(&entry.desc, desc) {
+            return None;
+        }
+        let exact_format = entry.desc.pixel_format == desc.pixel_format;
+        Some((entry.texture.clone(), entry.index, entry.desc, exact_format))
+    }
+
+    pub(crate) fn register_shared(
         &mut self,
         iosurface_id: u32,
         process_ref: u64,
         tex_ref: u32,
         texture: Texture,
+        index: Option<u32>,
+        desc: TextureDescriptor,
     ) {
-        if iosurface_id != 0 {
-            self.owners
-                .insert(iosurface_id, (process_ref, tex_ref, texture));
+        if iosurface_id == 0 {
+            return;
+        }
+        let mut holders = BTreeSet::new();
+        holders.insert((process_ref, tex_ref));
+        self.surfaces.insert(
+            iosurface_id,
+            SharedSurfaceEntry {
+                texture,
+                index,
+                desc,
+                holders,
+            },
+        );
+    }
+
+    pub(crate) fn attach_holder(&mut self, iosurface_id: u32, process_ref: u64, tex_ref: u32) {
+        if iosurface_id != 0
+            && let Some(entry) = self.surfaces.get_mut(&iosurface_id)
+        {
+            entry.holders.insert((process_ref, tex_ref));
         }
     }
 
-    pub(crate) fn remove_owner_if_match(
+    pub(crate) fn remove_holder(
         &mut self,
         iosurface_id: u32,
         process_ref: u64,
         tex_ref: u32,
-    ) {
-        if iosurface_id != 0
-            && self
-                .owners
-                .get(&iosurface_id)
-                .is_some_and(|&(p, t, _)| p == process_ref && t == tex_ref)
-        {
-            self.owners.remove(&iosurface_id);
+    ) -> Option<u32> {
+        if iosurface_id == 0 {
+            return None;
+        }
+        let is_empty = {
+            let entry = self.surfaces.get_mut(&iosurface_id)?;
+            entry.holders.remove(&(process_ref, tex_ref));
+            entry.holders.is_empty()
+        };
+        if is_empty {
+            self.surfaces.remove(&iosurface_id).and_then(|e| e.index)
+        } else {
+            None
         }
     }
 
-    pub(crate) fn remove_process(&mut self, process_ref: u64) {
-        self.owners
-            .retain(|_, &mut (owner_proc, _, _)| owner_proc != process_ref);
+    pub(crate) fn remove_process(&mut self, process_ref: u64) -> Vec<u32> {
+        let mut empty_ids = Vec::new();
+        for (&surface_id, entry) in &mut self.surfaces {
+            entry
+                .holders
+                .retain(|&(owner_proc, _)| owner_proc != process_ref);
+            if entry.holders.is_empty() {
+                empty_ids.push(surface_id);
+            }
+        }
+        let mut released_indices = Vec::new();
+        for id in empty_ids {
+            if let Some(entry) = self.surfaces.remove(&id)
+                && let Some(idx) = entry.index
+            {
+                released_indices.push(idx);
+            }
+        }
+        released_indices
     }
 
     pub(crate) fn resolve_present_source(&mut self, iosurface_id: u32) -> Option<Texture> {
@@ -300,9 +381,9 @@ impl PresentedSurfaceRegistry {
             return None;
         }
         self.presented_ids.insert(iosurface_id);
-        self.owners
+        self.surfaces
             .get(&iosurface_id)
-            .map(|(_, _, tex)| tex.clone())
+            .map(|entry| entry.texture.clone())
     }
 
     pub(crate) fn is_presented(&self, iosurface_id: u32) -> bool {
@@ -310,7 +391,7 @@ impl PresentedSurfaceRegistry {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.owners.clear();
+        self.surfaces.clear();
         self.presented_ids.clear();
     }
 }
