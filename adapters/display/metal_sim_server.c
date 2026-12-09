@@ -38,6 +38,7 @@ extern unsigned long IOSurfaceGetBytesPerRow(const void *);
 extern unsigned long IOSurfaceGetBytesPerElement(const void *);
 extern unsigned long IOSurfaceGetAllocSize(const void *);
 extern uint32_t IOSurfaceGetPixelFormat(const void *);
+extern uint32_t IOSurfaceGetID(const void *);
 extern uint32_t IOSurfaceGetSeed(const void *);
 extern void *IOSurfaceGetBaseAddress(const void *);
 extern int IOSurfaceLock(const void *, uint32_t, uint32_t *);
@@ -317,8 +318,11 @@ static int read_all(int fd, void *buf, size_t len, int *out_errno)
     return (off == len && err == 0) ? 0 : -1;
 }
 
+static int g_map_files_eperm = 0;
+
 static int open_map_file_fd(uint64_t seq, const void *addr, size_t len)
 {
+    if (g_map_files_eperm) return -1;
     char path[256];
     uintptr_t start = (uintptr_t)addr;
     if (!addr || !len || len > (size_t)(~(uintptr_t)0) - start) {
@@ -340,10 +344,14 @@ static int open_map_file_fd(uint64_t seq, const void *addr, size_t len)
     *__error() = 0;
     int fd = open(path, DARWIN_O_RDWR);
     int err = (fd < 0) ? *__error() : 0;
+    if (fd < 0 && err == 1) {
+        g_map_files_eperm = 1;
+    }
     int should_log = !g_fast_mode || (fd < 0 && g_map_file_err_logs < 8);
     if (should_log) {
-        printf("metal-sim-server map_files seq=%llu path=%s fd=%d errno=%d\n",
-               (unsigned long long)seq, path, fd, err);
+        printf("metal-sim-server map_files seq=%llu path=%s fd=%d errno=%d%s\n",
+               (unsigned long long)seq, path, fd, err,
+               g_map_files_eperm ? " (caching EPERM)" : "");
         if (g_fast_mode && fd < 0 && ++g_map_file_err_logs == 8) {
             printf("metal-sim-server map_files suppressing further fast-mode errors\n");
         }
@@ -730,29 +738,41 @@ static void hash_buffer_128(const uint8_t *data, size_t len, uint64_t *out_lo, u
 {
     uint64_t h1 = 0x9e3779b97f4a7c15ULL ^ (uint64_t)len;
     uint64_t h2 = 0xbf58476d1ce4e5b9ULL ^ ((uint64_t)len * 0x94d049bb133111ebULL);
+    uint64_t h3 = 0x517cc1b727220a95ULL ^ (uint64_t)len;
+    uint64_t h4 = 0xd6e8feb86659fd93ULL ^ ((uint64_t)len * 0x9e3779b97f4a7c15ULL);
     if (data && len) {
         size_t i = 0;
+        while (i + 32u <= len) {
+            uint64_t v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+            memcpy(&v0, data + i + 0u, 8u);
+            memcpy(&v1, data + i + 8u, 8u);
+            memcpy(&v2, data + i + 16u, 8u);
+            memcpy(&v3, data + i + 24u, 8u);
+            h1 = (h1 ^ v0) * 0xbf58476d1ce4e5b9ULL;
+            h2 = (h2 ^ v1) * 0x94d049bb133111ebULL;
+            h3 = (h3 ^ v2) * 0xd6e8feb86659fd93ULL;
+            h4 = (h4 ^ v3) * 0x517cc1b727220a95ULL;
+            i += 32u;
+        }
         while (i + 8u <= len) {
             uint64_t v = 0;
             memcpy(&v, data + i, 8u);
-            h1 ^= v;
-            h1 *= 0xbf58476d1ce4e5b9ULL;
-            h1 ^= h1 >> 31;
+            h1 = (h1 ^ v) * 0xbf58476d1ce4e5b9ULL;
             h2 += v ^ (h1 >> 17);
-            h2 *= 0x94d049bb133111ebULL;
-            h2 ^= h2 >> 29;
             i += 8u;
         }
         if (i < len) {
             uint64_t tail = 0;
             memcpy(&tail, data + i, len - i);
-            h1 ^= tail;
-            h1 *= 0xbf58476d1ce4e5b9ULL;
-            h1 ^= h1 >> 31;
+            h1 = (h1 ^ tail) * 0xbf58476d1ce4e5b9ULL;
             h2 += tail ^ (h1 >> 17);
-            h2 *= 0x94d049bb133111ebULL;
-            h2 ^= h2 >> 29;
         }
+        h1 ^= h3 ^ (h3 >> 31);
+        h2 ^= h4 ^ (h4 >> 29);
+        h1 *= 0xbf58476d1ce4e5b9ULL;
+        h2 *= 0x94d049bb133111ebULL;
+        h1 ^= h1 >> 31;
+        h2 ^= h2 >> 29;
     }
     *out_lo = h1;
     *out_hi = h2;
@@ -1468,6 +1488,7 @@ static void handle_vulkan_new_iosurface_texture(struct Peer *peer, uint64_t seq,
     unsigned long alloc_size = IOSurfaceGetAllocSize(surface);
     uint32_t fmt = IOSurfaceGetPixelFormat(surface);
     uint32_t seed = IOSurfaceGetSeed(surface);
+    uint32_t surf_id = IOSurfaceGetID(surface);
     uint32_t desc_w = 0;
     uint32_t desc_h = 0;
     memcpy(&desc_w, cmd_bytes + 16, 4);
@@ -1481,7 +1502,7 @@ static void handle_vulkan_new_iosurface_texture(struct Peer *peer, uint64_t seq,
     err_buf[0] = 0;
     size_t err_len = 0;
     int rc = vulkan_rpc(XSIM_MVH_OP_NEW_TEXTURE, peer->process_ref,
-                        (uint64_t)client_ref, 1ULL, 0u,
+                        (uint64_t)client_ref, 1ULL, (uint64_t)surf_id,
                         XSIM_MVH_FLAG_INLINE_BYTES, -1,
                         cmd_bytes + 12, 32u,
                         &resp, err_buf, sizeof(err_buf) - 1, &err_len);

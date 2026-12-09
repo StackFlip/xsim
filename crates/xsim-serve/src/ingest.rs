@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::frame_store::{FrameStore, FrameTransport, RawFrame};
+use crate::frame_store::{FrameStore, FrameTransport, RawFrame, ShmSlotMeta};
 
 /// Little-endian magic identifying `XSSF` socket headers.
 pub const XSIM_FRAME_MAGIC: u32 = 0x4653_5358;
@@ -193,83 +193,47 @@ pub fn run_ingest_loop(
     }
 }
 
-fn handle_display_client(
-    mut stream: UnixStream,
-    shm_path: &Path,
-    store: &FrameStore,
-    shutdown: &AtomicBool,
-    frame_trace: bool,
-) {
-    if stream.set_nonblocking(false).is_err()
-        || stream
-            .set_read_timeout(Some(Duration::from_millis(250)))
-            .is_err()
-    {
-        return;
-    }
-    while !shutdown.load(Ordering::Relaxed) {
-        let mut hdr_buf = [0_u8; XSIM_FRAME_HEADER_SIZE];
-        match read_exact_or_shutdown(&mut stream, &mut hdr_buf, shutdown) {
-            Ok(true) => {}
-            Ok(false) | Err(_) => break,
+struct ShmRingHeaderCache {
+    slot_count: u32,
+    slot_capacity: u64,
+}
+
+impl ShmRingHeaderCache {
+    fn resolve_offset(
+        cache: &mut Option<Self>,
+        shm_path: &Path,
+        slot: u32,
+        payload_len: usize,
+    ) -> Result<u64, String> {
+        let payload_u64 =
+            u64::try_from(payload_len).map_err(|_| "payload length overflow".to_owned())?;
+        if let Some(entry) = cache
+            && slot < entry.slot_count
+            && payload_u64 <= entry.slot_capacity
+        {
+            return Ok(slot_byte_offset(slot, entry.slot_capacity));
         }
-        let Ok(hdr) = XssfHeader::decode(&hdr_buf) else {
-            break;
-        };
-        let t0 = Instant::now();
-        let Ok(payload_len) = usize::try_from(hdr.payload_bytes) else {
-            break;
-        };
-        let (transport, pixels) = if let Some(slot) = hdr.shm_slot() {
-            match read_shm_ring_payload(shm_path, slot, payload_len) {
-                Ok(buf) => (FrameTransport::ShmRing, buf),
-                Err(_) => break,
-            }
-        } else {
-            let mut buf = vec![0_u8; payload_len];
-            match read_exact_or_shutdown(&mut stream, &mut buf, shutdown) {
-                Ok(true) => (FrameTransport::Inline, buf),
-                Ok(false) | Err(_) => break,
-            }
-        };
-        let ingest_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-        store.publish(
-            RawFrame {
-                seq: hdr.sequence,
-                width: hdr.width,
-                height: hdr.height,
-                bytes_per_row: hdr.bytes_per_row,
-                pixel_format: hdr.pixel_format,
-                transport,
-                received_at: Instant::now(),
-                pixels: Arc::from(pixels),
-            },
-            ingest_us,
-        );
-        if frame_trace {
-            let mut out = io::stderr().lock();
-            writeln!(
-                out,
-                "xsim-serve ingest seq={} transport={} {}x{} bytes={payload_len} ingest_us={ingest_us}",
-                hdr.sequence,
-                transport.as_str(),
-                hdr.width,
-                hdr.height,
-            )
-            .ok();
+        let (slot_count, slot_capacity) = read_xsfr_ring_geometry(shm_path)?;
+        if slot >= slot_count || payload_u64 > slot_capacity {
+            return Err(format!(
+                "XSFR slot bounds failed slot={slot}/{slot_count} bytes={payload_u64}/{slot_capacity}"
+            ));
         }
+        *cache = Some(Self {
+            slot_count,
+            slot_capacity,
+        });
+        Ok(slot_byte_offset(slot, slot_capacity))
     }
 }
 
-/// Read `payload_len` bytes from slot `slot` inside `frames.shm` (`XSFR` ring file).
-///
-/// # Errors
-/// Returns an error string when the file header is invalid, slot exceeds bounds, or short reads occur.
-pub fn read_shm_ring_payload(
-    shm_path: &Path,
-    slot: u32,
-    payload_len: usize,
-) -> Result<Vec<u8>, String> {
+fn slot_byte_offset(slot: u32, slot_capacity: u64) -> u64 {
+    u64::try_from(XSIM_FRAME_SHM_HEADER_SIZE)
+        .unwrap_or(64)
+        .saturating_add(u64::from(slot).saturating_mul(slot_capacity))
+}
+
+fn read_xsfr_ring_geometry(shm_path: &Path) -> Result<(u32, u64), String> {
     let file =
         File::open(shm_path).map_err(|e| format!("open {} failed: {e}", shm_path.display()))?;
     let mut ring_hdr = [0_u8; XSIM_FRAME_SHM_HEADER_SIZE];
@@ -288,6 +252,128 @@ pub fn read_shm_ring_payload(
             "invalid XSFR header magic=0x{magic:08x} v={version}"
         ));
     }
+    Ok((slot_count, slot_capacity))
+}
+
+fn handle_display_client(
+    mut stream: UnixStream,
+    shm_path: &Path,
+    store: &FrameStore,
+    shutdown: &AtomicBool,
+    frame_trace: bool,
+) {
+    if stream.set_nonblocking(false).is_err()
+        || stream
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .is_err()
+    {
+        return;
+    }
+    let mut hdr_cache: Option<ShmRingHeaderCache> = None;
+    while !shutdown.load(Ordering::Relaxed) {
+        if !ingest_one_display_frame(
+            &mut stream,
+            shm_path,
+            store,
+            shutdown,
+            frame_trace,
+            &mut hdr_cache,
+        ) {
+            break;
+        }
+    }
+}
+
+fn ingest_one_display_frame(
+    stream: &mut UnixStream,
+    shm_path: &Path,
+    store: &FrameStore,
+    shutdown: &AtomicBool,
+    frame_trace: bool,
+    hdr_cache: &mut Option<ShmRingHeaderCache>,
+) -> bool {
+    let mut hdr_buf = [0_u8; XSIM_FRAME_HEADER_SIZE];
+    match read_exact_or_shutdown(stream, &mut hdr_buf, shutdown) {
+        Ok(true) => {}
+        Ok(false) | Err(_) => return false,
+    }
+    let Ok(hdr) = XssfHeader::decode(&hdr_buf) else {
+        return false;
+    };
+    let t0 = Instant::now();
+    let Ok(payload_len) = usize::try_from(hdr.payload_bytes) else {
+        return false;
+    };
+    let transport = if let Some(slot) = hdr.shm_slot() {
+        let Ok(offset) = ShmRingHeaderCache::resolve_offset(hdr_cache, shm_path, slot, payload_len)
+        else {
+            return false;
+        };
+        let ingest_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        store.publish_shm_slot(
+            ShmSlotMeta {
+                shm_path: shm_path.to_path_buf(),
+                offset,
+                payload_len,
+                seq: hdr.sequence,
+                width: hdr.width,
+                height: hdr.height,
+                bytes_per_row: hdr.bytes_per_row,
+                pixel_format: hdr.pixel_format,
+                received_at: Instant::now(),
+            },
+            ingest_us,
+        );
+        (FrameTransport::ShmRing, ingest_us)
+    } else {
+        let mut buf = vec![0_u8; payload_len];
+        match read_exact_or_shutdown(stream, &mut buf, shutdown) {
+            Ok(true) => {
+                let ingest_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                store.publish(
+                    RawFrame {
+                        seq: hdr.sequence,
+                        width: hdr.width,
+                        height: hdr.height,
+                        bytes_per_row: hdr.bytes_per_row,
+                        pixel_format: hdr.pixel_format,
+                        transport: FrameTransport::Inline,
+                        received_at: Instant::now(),
+                        pixels: Arc::from(buf),
+                    },
+                    ingest_us,
+                );
+                (FrameTransport::Inline, ingest_us)
+            }
+            Ok(false) | Err(_) => return false,
+        }
+    };
+    if frame_trace {
+        let mut out = io::stderr().lock();
+        writeln!(
+            out,
+            "xsim-serve ingest seq={} transport={} {}x{} bytes={payload_len} ingest_us={}",
+            hdr.sequence,
+            transport.0.as_str(),
+            hdr.width,
+            hdr.height,
+            transport.1,
+        )
+        .ok();
+    }
+    true
+}
+
+/// Read `payload_len` bytes from slot `slot` inside `frames.shm` (`XSFR` ring file).
+///
+/// # Errors
+/// Returns an error string when the file header is invalid, slot exceeds bounds, or short reads occur.
+pub fn read_shm_ring_payload(
+    shm_path: &Path,
+    slot: u32,
+    payload_len: usize,
+) -> Result<Vec<u8>, String> {
+    let (slot_count, slot_capacity) = read_xsfr_ring_geometry(shm_path)?;
     let payload_u64 =
         u64::try_from(payload_len).map_err(|_| "payload length overflow".to_owned())?;
     if slot >= slot_count || payload_u64 > slot_capacity {
@@ -295,9 +381,9 @@ pub fn read_shm_ring_payload(
             "XSFR slot bounds failed slot={slot}/{slot_count} bytes={payload_u64}/{slot_capacity}"
         ));
     }
-    let offset = u64::try_from(XSIM_FRAME_SHM_HEADER_SIZE)
-        .unwrap_or(64)
-        .saturating_add(u64::from(slot).saturating_mul(slot_capacity));
+    let file =
+        File::open(shm_path).map_err(|e| format!("open {} failed: {e}", shm_path.display()))?;
+    let offset = slot_byte_offset(slot, slot_capacity);
     let mut pixels = vec![0_u8; payload_len];
     file.read_exact_at(&mut pixels, offset)
         .map_err(|e| format!("read XSFR slot {slot} failed: {e}"))?;

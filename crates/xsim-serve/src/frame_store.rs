@@ -1,6 +1,9 @@
 //! Thread-safe latest-frame store and health telemetry for `xsim-serve`.
 
 use std::collections::VecDeque;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,6 +43,75 @@ pub struct RawFrame {
     pub pixels: Arc<[u8]>,
 }
 
+/// Metadata referencing an active slot inside `frames.shm` without eager pixel copy.
+#[derive(Debug, Clone)]
+pub struct ShmSlotMeta {
+    pub shm_path: PathBuf,
+    pub offset: u64,
+    pub payload_len: usize,
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bytes_per_row: u32,
+    pub pixel_format: u32,
+    pub received_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+enum StoredLatest {
+    Inline(Arc<RawFrame>),
+    Shm(ShmSlotMeta),
+}
+
+impl StoredLatest {
+    fn seq(&self) -> u64 {
+        match self {
+            Self::Inline(frame) => frame.seq,
+            Self::Shm(meta) => meta.seq,
+        }
+    }
+
+    fn summary(&self) -> (u64, u32, u32, &'static str) {
+        match self {
+            Self::Inline(frame) => (
+                frame.seq,
+                frame.width,
+                frame.height,
+                frame.transport.as_str(),
+            ),
+            Self::Shm(meta) => (
+                meta.seq,
+                meta.width,
+                meta.height,
+                FrameTransport::ShmRing.as_str(),
+            ),
+        }
+    }
+
+    fn materialize(&self) -> Option<Arc<RawFrame>> {
+        match self {
+            Self::Inline(frame) => Some(Arc::clone(frame)),
+            Self::Shm(meta) => materialize_shm_slot(meta).map(Arc::new),
+        }
+    }
+}
+
+fn materialize_shm_slot(meta: &ShmSlotMeta) -> Option<RawFrame> {
+    let file = File::open(&meta.shm_path).ok()?;
+    let mut pixels = vec![0_u8; meta.payload_len];
+    file.read_exact_at(&mut pixels, meta.offset).ok()?;
+    Some(RawFrame {
+        seq: meta.seq,
+        width: meta.width,
+        height: meta.height,
+        bytes_per_row: meta.bytes_per_row,
+        pixel_format: meta.pixel_format,
+        transport: FrameTransport::ShmRing,
+        received_at: meta.received_at,
+        pixels: Arc::from(pixels),
+    })
+}
+
 /// JSON-serializable server health report returned by `GET /health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthReport {
@@ -59,7 +131,7 @@ pub struct HealthReport {
 
 #[derive(Debug)]
 struct StoreInner {
-    latest: Option<Arc<RawFrame>>,
+    latest: Option<StoredLatest>,
     frames_received: u64,
     inline_frames: u64,
     shm_frames: u64,
@@ -101,53 +173,71 @@ impl FrameStore {
         }
     }
 
-    /// Publish a freshly ingested frame and wake waiting stream subscribers.
+    /// Publish a freshly ingested inline frame and wake waiting stream subscribers.
     pub fn publish(&self, frame: RawFrame, ingest_us: u64) {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = frame.received_at;
-        guard.last_inter_frame_us = guard.recent_timestamps.back().map_or(0, |prev| {
-            u64::try_from(now.saturating_duration_since(*prev).as_micros()).unwrap_or(u64::MAX)
-        });
-        if guard.recent_timestamps.len() >= FPS_WINDOW_SAMPLES {
-            let _popped = guard.recent_timestamps.pop_front();
-        }
-        guard.recent_timestamps.push_back(now);
-        guard.frames_received = guard.frames_received.saturating_add(1);
-        match frame.transport {
-            FrameTransport::Inline => guard.inline_frames = guard.inline_frames.saturating_add(1),
-            FrameTransport::ShmRing => guard.shm_frames = guard.shm_frames.saturating_add(1),
-        }
-        guard.last_ingest_us = ingest_us;
-        guard.latest = Some(Arc::new(frame));
+        record_publish_metrics(&mut guard, frame.received_at, frame.transport, ingest_us);
+        guard.latest = Some(StoredLatest::Inline(Arc::new(frame)));
         self.cond.notify_all();
     }
 
-    /// Return the most recently published frame, if any.
-    #[must_use]
-    pub fn latest(&self) -> Option<Arc<RawFrame>> {
-        let guard = self
+    /// Publish an `XSSF` v2 `frames.shm` slot reference lazily without allocating pixels.
+    pub fn publish_shm_slot(&self, meta: ShmSlotMeta, ingest_us: u64) {
+        let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.latest.clone()
+        record_publish_metrics(
+            &mut guard,
+            meta.received_at,
+            FrameTransport::ShmRing,
+            ingest_us,
+        );
+        guard.latest = Some(StoredLatest::Shm(meta));
+        self.cond.notify_all();
+    }
+
+    /// Return the most recently published frame, reading `frames.shm` lazily if needed.
+    #[must_use]
+    pub fn latest(&self) -> Option<Arc<RawFrame>> {
+        let entry = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.latest.clone()
+        };
+        entry.and_then(|stored| stored.materialize())
     }
 
     /// Wait up to `timeout` for a published frame with `seq > after_seq`, returning `None` on shutdown or timeout.
     #[must_use]
     pub fn wait_next(&self, after_seq: u64, timeout: Duration) -> Option<Arc<RawFrame>> {
         let deadline = Instant::now() + timeout;
+        loop {
+            let entry = self.wait_next_entry(after_seq, deadline)?;
+            if let Some(frame) = entry.materialize() {
+                return Some(frame);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+        }
+    }
+
+    fn wait_next_entry(&self, after_seq: u64, deadline: Instant) -> Option<StoredLatest> {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !guard.shutting_down {
-            if let Some(frame) = &guard.latest
-                && frame.seq > after_seq
+            if let Some(latest) = &guard.latest
+                && latest.seq() > after_seq
             {
-                return Some(Arc::clone(frame));
+                return Some(latest.clone());
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
@@ -190,12 +280,10 @@ impl FrameStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (seq, width, height, transport) = match &guard.latest {
-            Some(frame) => (
-                frame.seq,
-                frame.width,
-                frame.height,
-                Some(frame.transport.as_str().to_owned()),
-            ),
+            Some(latest) => {
+                let (s, w, h, tr) = latest.summary();
+                (s, w, h, Some(tr.to_owned()))
+            }
             None => (0, 0, 0, None),
         };
         let fps_x100 = compute_fps_x100(&guard.recent_timestamps);
@@ -214,6 +302,27 @@ impl FrameStore {
             input_connected,
         }
     }
+}
+
+fn record_publish_metrics(
+    guard: &mut StoreInner,
+    now: Instant,
+    transport: FrameTransport,
+    ingest_us: u64,
+) {
+    guard.last_inter_frame_us = guard.recent_timestamps.back().map_or(0, |prev| {
+        u64::try_from(now.saturating_duration_since(*prev).as_micros()).unwrap_or(u64::MAX)
+    });
+    if guard.recent_timestamps.len() >= FPS_WINDOW_SAMPLES {
+        let _popped = guard.recent_timestamps.pop_front();
+    }
+    guard.recent_timestamps.push_back(now);
+    guard.frames_received = guard.frames_received.saturating_add(1);
+    match transport {
+        FrameTransport::Inline => guard.inline_frames = guard.inline_frames.saturating_add(1),
+        FrameTransport::ShmRing => guard.shm_frames = guard.shm_frames.saturating_add(1),
+    }
+    guard.last_ingest_us = ingest_us;
 }
 
 fn compute_fps_x100(samples: &VecDeque<Instant>) -> u64 {
@@ -277,5 +386,39 @@ mod tests {
         assert_eq!(h.last_inter_frame_us, 50_000);
         assert_eq!(h.fps_x100, 2000);
         assert!(h.input_connected);
+    }
+
+    #[test]
+    fn lazy_shm_slot_publish_reads_pixels_only_on_consumer_access() {
+        let pid = std::process::id();
+        let shm_path = PathBuf::from(format!("/tmp/xsim-serve-lazy-{pid}.shm"));
+        let expected = vec![0x5c_u8; 8 * 8 * 4];
+        let mut backing = vec![0_u8; 64 + 4096];
+        backing[64..64 + expected.len()].copy_from_slice(&expected);
+        std::fs::write(&shm_path, &backing).expect("write shm backing");
+
+        let store = FrameStore::new();
+        store.publish_shm_slot(
+            ShmSlotMeta {
+                shm_path: shm_path.clone(),
+                offset: 64,
+                payload_len: expected.len(),
+                seq: 7,
+                width: 8,
+                height: 8,
+                bytes_per_row: 32,
+                pixel_format: 0x4247_5241,
+                received_at: Instant::now(),
+            },
+            4,
+        );
+        let h = store.health(false);
+        assert_eq!((h.seq, h.shm_frames, h.width, h.height), (7, 1, 8, 8));
+        assert_eq!(h.transport.as_deref(), Some("shm_ring"));
+
+        let materialized = store.latest().expect("lazy materialize");
+        assert_eq!(materialized.seq, 7);
+        assert_eq!(materialized.pixels.as_ref(), expected.as_slice());
+        drop(std::fs::remove_file(&shm_path));
     }
 }

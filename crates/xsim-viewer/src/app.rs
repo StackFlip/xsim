@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ use xsim_serve::InputEvent;
 
 use crate::TargetFpsTier;
 use crate::config::{SwapchainPresentMode, ViewerBackend, ViewerCliConfig, ViewportRect};
+use crate::dmabuf::{DmaBufClient, DmaBufHandle};
 use crate::input_client::{ServeEndpoint, ServeInputClient, map_winit_key};
 use crate::shm::{ShmFrameMeta, ShmRingReader};
 use crate::vulkan::{VulkanAdapterSummary, VulkanWindowPresenter, run_headless_benchmark};
@@ -27,6 +28,7 @@ pub struct ViewerRunReport {
     pub adapter: VulkanAdapterSummary,
     pub backend: ViewerBackend,
     pub effective_present_mode: SwapchainPresentMode,
+    pub present_transport: String,
     pub frames_presented: u64,
     pub last_sequence: u64,
     pub frame_width: u32,
@@ -52,6 +54,7 @@ pub fn run_viewer(cfg: &ViewerCliConfig, out: &mut dyn Write) -> Result<ViewerRu
             adapter: bench.adapter,
             backend: cfg.backend,
             effective_present_mode: cfg.present_mode,
+            present_transport: "headless".to_owned(),
             frames_presented: u64::from(bench.frames),
             last_sequence: u64::from(bench.frames),
             frame_width: bench.width,
@@ -79,6 +82,13 @@ fn run_window_loop(cfg: &ViewerCliConfig, out: &mut dyn Write) -> Result<ViewerR
         .shm_path
         .clone()
         .ok_or_else(|| "--shm-path is required".to_owned())?;
+    let gpud_path = cfg.gpud_socket.clone().unwrap_or_else(|| {
+        shm_path
+            .parent()
+            .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
+            .join("gpud.sock")
+    });
+    let dmabuf = (cfg.backend != ViewerBackend::Lavapipe).then(|| DmaBufClient::new(gpud_path));
     let endpoint = cfg
         .serve_socket
         .clone()
@@ -88,7 +98,7 @@ fn run_window_loop(cfg: &ViewerCliConfig, out: &mut dyn Write) -> Result<ViewerR
 
     let event_loop =
         EventLoop::new().map_err(|err| format!("winit EventLoop creation failed: {err}"))?;
-    let mut app = ViewerApp::new(cfg.clone(), shm_path, input);
+    let mut app = ViewerApp::new(cfg.clone(), shm_path, dmabuf, input);
     event_loop
         .run_app(&mut app)
         .map_err(|err| format!("winit run_app failed: {err}"))?;
@@ -129,8 +139,11 @@ fn write_atomic_report(path: &Path, json: &str) -> Result<(), String> {
 struct ViewerApp {
     cfg: ViewerCliConfig,
     shm: ShmRingReader,
+    dmabuf: Option<DmaBufClient>,
     scratch: Vec<u8>,
     pending_meta: Option<ShmFrameMeta>,
+    pending_dmabuf: Option<DmaBufHandle>,
+    present_transport: String,
     input: Option<ServeInputClient>,
     window: Option<Arc<Window>>,
     presenter: Option<VulkanWindowPresenter>,
@@ -152,7 +165,8 @@ struct ViewerApp {
 impl ViewerApp {
     fn new(
         cfg: ViewerCliConfig,
-        shm_path: std::path::PathBuf,
+        shm_path: PathBuf,
+        dmabuf: Option<DmaBufClient>,
         input: Option<ServeInputClient>,
     ) -> Self {
         let win_w = cfg.width;
@@ -161,8 +175,11 @@ impl ViewerApp {
         Self {
             cfg,
             shm: ShmRingReader::new(shm_path),
+            dmabuf,
             scratch: Vec::new(),
             pending_meta: None,
+            pending_dmabuf: None,
+            present_transport: "shm_ring".to_owned(),
             input,
             window: None,
             presenter: None,
@@ -200,45 +217,37 @@ impl ViewerApp {
         event_loop.exit();
     }
 
-    fn poll_shm_frame(&mut self) -> Result<bool, String> {
+    fn poll_next_frame(&mut self) -> Result<bool, String> {
+        if self.pending_dmabuf.is_some() {
+            return Ok(true);
+        }
+        if let Some(client) = &mut self.dmabuf
+            && let Ok(Some(handle)) = client.poll_latest(self.last_sequence)
+        {
+            self.frame_size = (handle.desc.width, handle.desc.height);
+            self.pending_dmabuf = Some(handle);
+            self.pending_meta = None;
+            return Ok(true);
+        }
         let Some(meta) = self.shm.poll_latest(&mut self.scratch)? else {
             return Ok(false);
         };
+        if meta.sequence <= self.last_sequence {
+            return Ok(false);
+        }
         self.frame_size = (meta.width, meta.height);
         self.pending_meta = Some(meta);
         Ok(true)
     }
 
     fn handle_redraw(&mut self, event_loop: &ActiveEventLoop) {
-        if let Err(err) = self.poll_shm_frame() {
+        if let Err(err) = self.poll_next_frame() {
             self.shutdown_with_error(event_loop, err);
             return;
         }
-        let Some(presenter) = self.presenter.as_mut() else {
+        if let Err(err) = self.present_pending() {
+            self.shutdown_with_error(event_loop, err);
             return;
-        };
-        let (win_w, win_h) = self.window_size;
-        if let Some(meta) = self.pending_meta {
-            match presenter.present_frame(meta, &self.scratch, win_w, win_h, self.cfg.present_mode)
-            {
-                Ok(Some(rect)) => {
-                    self.last_viewport = rect;
-                    self.last_sequence = meta.sequence;
-                    self.frames_presented = self.frames_presented.saturating_add(1);
-                    self.pending_meta = None;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    self.shutdown_with_error(event_loop, err);
-                    return;
-                }
-            }
-        } else if !self.cleared_initial {
-            if let Err(err) = presenter.present_clear_black(win_w, win_h, self.cfg.present_mode) {
-                self.shutdown_with_error(event_loop, err);
-                return;
-            }
-            self.cleared_initial = true;
         }
         if self
             .cfg
@@ -247,6 +256,53 @@ impl ViewerApp {
         {
             self.shutdown_clean(event_loop);
         }
+    }
+
+    fn present_pending(&mut self) -> Result<(), String> {
+        let (win_w, win_h) = self.window_size;
+        if let Some(handle) = self.pending_dmabuf.take() {
+            let seq = handle.desc.seq;
+            let Some(presenter) = self.presenter.as_mut() else {
+                return Ok(());
+            };
+            match presenter.present_dmabuf(handle, win_w, win_h, self.cfg.present_mode) {
+                Ok(Some(rect)) => {
+                    self.last_viewport = rect;
+                    self.last_sequence = seq;
+                    self.frames_presented = self.frames_presented.saturating_add(1);
+                    "dmabuf".clone_into(&mut self.present_transport);
+                    return Ok(());
+                }
+                Ok(None) => return Ok(()),
+                Err(_) => {
+                    self.dmabuf = None;
+                    if let Some(meta) = self.shm.poll_latest(&mut self.scratch)?
+                        && meta.sequence > self.last_sequence
+                    {
+                        self.frame_size = (meta.width, meta.height);
+                        self.pending_meta = Some(meta);
+                    }
+                }
+            }
+        }
+        let Some(presenter) = self.presenter.as_mut() else {
+            return Ok(());
+        };
+        if let Some(meta) = self.pending_meta {
+            if let Some(rect) =
+                presenter.present_frame(meta, &self.scratch, win_w, win_h, self.cfg.present_mode)?
+            {
+                self.last_viewport = rect;
+                self.last_sequence = meta.sequence;
+                self.frames_presented = self.frames_presented.saturating_add(1);
+                "shm_ring".clone_into(&mut self.present_transport);
+                self.pending_meta = None;
+            }
+        } else if !self.cleared_initial {
+            presenter.present_clear_black(win_w, win_h, self.cfg.present_mode)?;
+            self.cleared_initial = true;
+        }
+        Ok(())
     }
 
     fn handle_pointer_button(&mut self, state: ElementState, button: MouseButton) {
@@ -295,6 +351,7 @@ impl ViewerApp {
             adapter,
             backend: self.cfg.backend,
             effective_present_mode: self.effective_present_mode,
+            present_transport: self.present_transport.clone(),
             frames_presented: self.frames_presented,
             last_sequence: self.last_sequence,
             frame_width: self.frame_size.0,
@@ -345,6 +402,10 @@ impl ApplicationHandler for ViewerApp {
         };
         self.adapter = Some(presenter.adapter().clone());
         self.effective_present_mode = presenter.effective_present_mode();
+        if !presenter.supports_dmabuf_import() {
+            self.dmabuf = None;
+            self.pending_dmabuf = None;
+        }
         self.presenter = Some(presenter);
         win.request_redraw();
         self.window = Some(win);
@@ -417,7 +478,7 @@ impl ApplicationHandler for ViewerApp {
             self.shutdown_clean(event_loop);
             return;
         }
-        match self.poll_shm_frame() {
+        match self.poll_next_frame() {
             Ok(true) => {
                 if let Some(win) = &self.window {
                     win.request_redraw();

@@ -9,6 +9,11 @@ mod backend;
 mod command_buffer;
 #[forbid(unsafe_code)]
 mod config;
+#[expect(
+    unsafe_code,
+    reason = "mmap frames.shm ring, dup dma-buf fd, and read Shared Vulkan staging buffer"
+)]
+mod display;
 #[expect(unsafe_code, reason = "POSIX SCM_RIGHTS and mmap syscalls")]
 mod protocol;
 #[expect(

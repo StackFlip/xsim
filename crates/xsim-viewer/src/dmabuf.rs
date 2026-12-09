@@ -1,0 +1,383 @@
+//! `OP_GET_PRESENTED_DMABUF` Unix-socket IPC client and `SCM_RIGHTS` FD receiver for `xsim-viewer`.
+
+use std::io::{self, ErrorKind, Read, Write};
+use std::mem::zeroed;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::time::{Duration, Instant};
+
+const XSIM_MVH_MAGIC: u32 = 0x3156_4D58;
+const OP_GET_PRESENTED_DMABUF: u32 = 22;
+const FLAG_HAS_DMABUF_FD: u32 = 4;
+const REQ_SIZE: usize = 48;
+const RESP_SIZE: usize = 32;
+/// Fixed wire size of `OP_GET_PRESENTED_DMABUF` response payload (`xsim-gpud/src/display.rs`).
+pub const DMABUF_DESC_LEN: usize = 56;
+const MAX_PAYLOAD_LEN: usize = 4096;
+const CONNECT_RETRY_COOLDOWN: Duration = Duration::from_millis(250);
+const IO_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Decoded 56-byte descriptor returned by `xsim-gpud` `OP_GET_PRESENTED_DMABUF`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmaBufFrameDesc {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub pixel_format: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub drm_modifier: u64,
+    pub memory_type: u32,
+    pub has_fd: u32,
+}
+
+impl DmaBufFrameDesc {
+    /// Decode 56-byte little-endian `dma-buf` metadata returned by `xsim-gpud`.
+    ///
+    /// # Errors
+    /// Returns an error string when slice length != 56 bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let raw: &[u8; DMABUF_DESC_LEN] = bytes.try_into().map_err(|_| {
+            format!(
+                "dma-buf descriptor expected {DMABUF_DESC_LEN} bytes, got {}",
+                bytes.len()
+            )
+        })?;
+        Ok(Self {
+            seq: le_u64(raw, 0)?,
+            width: le_u32(raw, 8)?,
+            height: le_u32(raw, 12)?,
+            stride: le_u32(raw, 16)?,
+            pixel_format: le_u32(raw, 20)?,
+            offset: le_u64(raw, 24)?,
+            size: le_u64(raw, 32)?,
+            drm_modifier: le_u64(raw, 40)?,
+            memory_type: le_u32(raw, 48)?,
+            has_fd: le_u32(raw, 52)?,
+        })
+    }
+}
+
+/// Exported `dma-buf` file descriptor, kernel identity, and frame geometry.
+#[derive(Debug)]
+pub struct DmaBufHandle {
+    pub desc: DmaBufFrameDesc,
+    pub fd: OwnedFd,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Persistent lazy `gpud.sock` client polling presented `dma-buf` FDs via `SCM_RIGHTS`.
+#[derive(Debug)]
+pub struct DmaBufClient {
+    socket_path: PathBuf,
+    stream: Option<UnixStream>,
+    last_connect_attempt: Option<Instant>,
+}
+
+impl DmaBufClient {
+    /// Create a lazily connecting client bound to `socket_path` (`gpud.sock`).
+    #[must_use]
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            stream: None,
+            last_connect_attempt: None,
+        }
+    }
+
+    /// Configured Unix socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Fetch the latest presented `dma-buf` when `seq > min_after_seq`.
+    ///
+    /// Returns `Ok(None)` cleanly when `gpud.sock` is unavailable, no frame has been presented yet,
+    /// `has_fd == 0`, or `desc.seq <= min_after_seq`.
+    ///
+    /// # Errors
+    /// Returns an error string on protocol corruption or `fstat` failure on a live descriptor.
+    pub fn poll_latest(&mut self, min_after_seq: u64) -> Result<Option<DmaBufHandle>, String> {
+        let Some(stream) = self.ensure_connected() else {
+            return Ok(None);
+        };
+        let mut req = [0_u8; REQ_SIZE];
+        req[0..4].copy_from_slice(&XSIM_MVH_MAGIC.to_le_bytes());
+        req[4..8].copy_from_slice(&OP_GET_PRESENTED_DMABUF.to_le_bytes());
+        if stream.write_all(&req).is_err() {
+            self.stream = None;
+            return Ok(None);
+        }
+        let Ok((resp_hdr, opt_fd, payload)) = recv_mvh_resp(stream) else {
+            self.stream = None;
+            return Ok(None);
+        };
+        handle_dmabuf_resp(&resp_hdr, opt_fd, &payload, min_after_seq)
+    }
+
+    fn ensure_connected(&mut self) -> Option<&mut UnixStream> {
+        if self.stream.is_some() {
+            return self.stream.as_mut();
+        }
+        if let Some(last) = self.last_connect_attempt
+            && last.elapsed() < CONNECT_RETRY_COOLDOWN
+        {
+            return None;
+        }
+        self.last_connect_attempt = Some(Instant::now());
+        let stream = UnixStream::connect(&self.socket_path).ok()?;
+        stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
+        stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
+        self.stream = Some(stream);
+        self.stream.as_mut()
+    }
+}
+
+fn handle_dmabuf_resp(
+    resp_hdr: &[u8; RESP_SIZE],
+    opt_fd: Option<OwnedFd>,
+    payload: &[u8],
+    min_after_seq: u64,
+) -> Result<Option<DmaBufHandle>, String> {
+    let magic = le_u32(resp_hdr, 0)?;
+    if magic != XSIM_MVH_MAGIC {
+        return Err(format!("invalid gpud response magic 0x{magic:08x}"));
+    }
+    let status = le_u32(resp_hdr, 4)?;
+    let flags = le_u32(resp_hdr, 24)?;
+    if status != 0 || payload.is_empty() {
+        return Ok(None);
+    }
+    let desc = DmaBufFrameDesc::decode(payload)?;
+    if desc.has_fd == 0 || (flags & FLAG_HAS_DMABUF_FD) == 0 || desc.seq <= min_after_seq {
+        return Ok(None);
+    }
+    let Some(fd) = opt_fd else {
+        return Ok(None);
+    };
+    let (dev, ino) = stat_fd_dev_ino(&fd)?;
+    Ok(Some(DmaBufHandle { desc, fd, dev, ino }))
+}
+
+type RawMvhResp = ([u8; RESP_SIZE], Option<OwnedFd>, Vec<u8>);
+
+fn recv_mvh_resp(stream: &mut UnixStream) -> Result<RawMvhResp, String> {
+    let mut hdr = [0_u8; RESP_SIZE];
+    let (read_n, fd) = recv_first_chunk(stream.as_raw_fd(), &mut hdr)
+        .map_err(|e| format!("recvmsg failed: {e}"))?;
+    if read_n == 0 {
+        return Err("gpud socket closed".to_owned());
+    }
+    if read_n < RESP_SIZE {
+        let rest = hdr
+            .get_mut(read_n..RESP_SIZE)
+            .ok_or_else(|| "header slice bounds error".to_owned())?;
+        stream
+            .read_exact(rest)
+            .map_err(|e| format!("read header tail failed: {e}"))?;
+    }
+    let payload_len = usize::try_from(le_u32(&hdr, 28)?).unwrap_or(usize::MAX);
+    if payload_len > MAX_PAYLOAD_LEN {
+        return Err(format!(
+            "dma-buf payload length {payload_len} exceeds limit"
+        ));
+    }
+    let mut payload = vec![0_u8; payload_len];
+    if payload_len > 0 {
+        stream
+            .read_exact(&mut payload)
+            .map_err(|e| format!("read payload failed: {e}"))?;
+    }
+    Ok((hdr, fd, payload))
+}
+
+fn recv_first_chunk(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
+    let cmsg_space = cmsg_fd_space();
+    let mut cmsg_buf = vec![0_u8; cmsg_space];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let mut msg = make_msghdr(&mut iov, &mut cmsg_buf);
+    // SAFETY: `sock` is a live Unix stream FD and `msg` points to valid stack/heap buffers.
+    let n = unsafe { libc::recvmsg(sock, &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = extract_cmsg_fd(&msg);
+    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "SCM_RIGHTS control message truncated",
+        ));
+    }
+    let count = usize::try_from(n).unwrap_or(0);
+    Ok((count, fd))
+}
+
+fn cmsg_fd_space() -> usize {
+    // SAFETY: `CMSG_SPACE` is a pure size calculation helper in `libc`.
+    let raw = unsafe { libc::CMSG_SPACE(u32::try_from(size_of::<RawFd>()).unwrap_or(4)) };
+    usize::try_from(raw).unwrap_or(64)
+}
+
+fn make_msghdr(iov: &mut libc::iovec, cmsg_buf: &mut [u8]) -> libc::msghdr {
+    // SAFETY: `libc::msghdr` is a plain C struct where zero-init is valid before setting fields.
+    let mut msg: libc::msghdr = unsafe { zeroed() };
+    msg.msg_iov = ptr::from_mut(iov);
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_buf.len();
+    msg
+}
+
+fn extract_cmsg_fd(msg: &libc::msghdr) -> Option<OwnedFd> {
+    let mut out: Option<OwnedFd> = None;
+    // SAFETY: `msg` was just populated by `recvmsg` with valid `msg_control` storage.
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(ptr::from_ref(msg)) };
+    while !cmsg.is_null() {
+        // SAFETY: `CMSG_FIRSTHDR`/`CMSG_NXTHDR` guarantees valid alignment and bounds of `cmsg`.
+        let hdr = unsafe { &*cmsg };
+        if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == libc::SCM_RIGHTS {
+            let mut raw_fd: RawFd = -1;
+            let fd_len = size_of::<RawFd>();
+            // SAFETY: `CMSG_DATA` points to the payload bytes after `cmsghdr`.
+            let data = unsafe { libc::CMSG_DATA(cmsg) };
+            // SAFETY: `SCM_RIGHTS` delivers a 4-byte `RawFd` aligned inside `cmsg_buf`.
+            unsafe { ptr::copy_nonoverlapping(data, ptr::from_mut(&mut raw_fd).cast(), fd_len) };
+            if raw_fd >= 0 {
+                // SAFETY: `raw_fd` was received from `recvmsg(MSG_CMSG_CLOEXEC)` and is owned here.
+                let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+                if out.is_none() {
+                    out = Some(owned);
+                }
+            }
+        }
+        // SAFETY: `cmsg` is a valid header inside `msg.msg_control`.
+        cmsg = unsafe { libc::CMSG_NXTHDR(ptr::from_ref(msg), cmsg) };
+    }
+    out
+}
+
+/// Read kernel `(st_dev, st_ino)` for an open file descriptor via `fstat`.
+///
+/// # Errors
+/// Returns an error string when `fstat` fails.
+pub fn stat_fd_dev_ino(fd: &OwnedFd) -> Result<(u64, u64), String> {
+    // SAFETY: `libc::stat` is a C POD struct valid under zero-initialization.
+    let mut st: libc::stat = unsafe { zeroed() };
+    // SAFETY: `fd` is an open owned FD and `st` is writable stack storage.
+    let rc = unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) };
+    if rc != 0 {
+        return Err(format!("fstat failed: {}", io::Error::last_os_error()));
+    }
+    Ok((st.st_dev, st.st_ino))
+}
+
+fn le_u32(bytes: &[u8], off: usize) -> Result<u32, String> {
+    let slice: &[u8; 4] = bytes
+        .get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| format!("u32 read out of bounds at offset {off}"))?;
+    Ok(u32::from_le_bytes(*slice))
+}
+
+fn le_u64(bytes: &[u8], off: usize) -> Result<u64, String> {
+    let slice: &[u8; 8] = bytes
+        .get(off..off + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| format!("u64 read out of bounds at offset {off}"))?;
+    Ok(u64::from_le_bytes(*slice))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn send_resp_with_fd_test(
+        stream: &UnixStream,
+        hdr: &[u8; RESP_SIZE],
+        fd: RawFd,
+        payload: &[u8],
+    ) {
+        let cmsg_space = cmsg_fd_space();
+        let mut cmsg_buf = vec![0_u8; cmsg_space];
+        let mut iov = libc::iovec {
+            iov_base: hdr.as_ptr().cast_mut().cast(),
+            iov_len: hdr.len(),
+        };
+        // SAFETY: `libc::msghdr` is zero-initialized before setting iov and control fields.
+        let mut msg: libc::msghdr = unsafe { zeroed() };
+        msg.msg_iov = ptr::from_mut(&mut iov);
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_buf.len();
+        // SAFETY: `CMSG_FIRSTHDR` returns pointer into `cmsg_buf`.
+        let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+        assert!(!cmsg.is_null());
+        let len_u32 = u32::try_from(size_of::<RawFd>()).unwrap();
+        // SAFETY: `CMSG_LEN` computes payload length for one `RawFd`.
+        let cmsg_len = unsafe { libc::CMSG_LEN(len_u32) };
+        // SAFETY: `cmsg` points into `cmsg_buf` with `CMSG_SPACE` capacity.
+        let cmsg_hdr = unsafe { &mut *cmsg };
+        cmsg_hdr.cmsg_level = libc::SOL_SOCKET;
+        cmsg_hdr.cmsg_type = libc::SCM_RIGHTS;
+        cmsg_hdr.cmsg_len = usize::try_from(cmsg_len).unwrap();
+        // SAFETY: `CMSG_DATA` points inside `cmsg_buf` right after the header.
+        let data = unsafe { libc::CMSG_DATA(cmsg) };
+        // SAFETY: destination holds `size_of::<RawFd>()` bytes.
+        unsafe { ptr::copy_nonoverlapping(ptr::from_ref(&fd).cast(), data, size_of::<RawFd>()) };
+        msg.msg_controllen = usize::try_from(cmsg_len).unwrap();
+        // SAFETY: `stream` and `msg` are valid.
+        let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &raw const msg, 0) };
+        assert_eq!(sent, isize::try_from(RESP_SIZE).unwrap());
+        let mut s_ref = stream;
+        s_ref.write_all(payload).unwrap();
+    }
+
+    #[test]
+    fn decodes_desc_and_receives_scm_rights_with_matching_dev_ino() {
+        // SAFETY: valid static NUL-terminated name and `MFD_CLOEXEC` flag.
+        let mem_raw =
+            unsafe { libc::memfd_create(c"xsim-dmabuf-test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(mem_raw >= 0);
+        // SAFETY: `mem_raw` is a fresh owned file descriptor from `memfd_create`.
+        let backing_owned = unsafe { OwnedFd::from_raw_fd(mem_raw) };
+        let (exp_dev, exp_ino) = stat_fd_dev_ino(&backing_owned).unwrap();
+
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let mut hdr = [0_u8; RESP_SIZE];
+        hdr[0..4].copy_from_slice(&XSIM_MVH_MAGIC.to_le_bytes());
+        hdr[24..28].copy_from_slice(&FLAG_HAS_DMABUF_FD.to_le_bytes());
+        hdr[28..32].copy_from_slice(&(u32::try_from(DMABUF_DESC_LEN).unwrap()).to_le_bytes());
+
+        let mut payload = [0_u8; DMABUF_DESC_LEN];
+        payload[0..8].copy_from_slice(&9_u64.to_le_bytes());
+        payload[8..12].copy_from_slice(&1170_u32.to_le_bytes());
+        payload[12..16].copy_from_slice(&2532_u32.to_le_bytes());
+        payload[16..20].copy_from_slice(&4864_u32.to_le_bytes());
+        payload[20..24].copy_from_slice(&0x4247_5241_u32.to_le_bytes());
+        payload[24..32].copy_from_slice(&0_u64.to_le_bytes());
+        payload[32..40].copy_from_slice(&(12_315_648_u64).to_le_bytes());
+        payload[40..48].copy_from_slice(&0_u64.to_le_bytes());
+        payload[48..52].copy_from_slice(&3_u32.to_le_bytes());
+        payload[52..56].copy_from_slice(&1_u32.to_le_bytes());
+
+        send_resp_with_fd_test(&server, &hdr, backing_owned.as_raw_fd(), &payload);
+        let (got_hdr, got_fd, got_payload) = recv_mvh_resp(&mut client).unwrap();
+        let parsed = handle_dmabuf_resp(&got_hdr, got_fd, &got_payload, 5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.desc.seq, 9);
+        assert_eq!(parsed.desc.width, 1170);
+        assert_eq!(parsed.desc.height, 2532);
+        assert_eq!(parsed.desc.stride, 4864);
+        assert_eq!(parsed.desc.drm_modifier, 0);
+        assert_eq!((parsed.dev, parsed.ino), (exp_dev, exp_ino));
+    }
+}

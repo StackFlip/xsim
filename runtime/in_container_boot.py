@@ -775,6 +775,11 @@ def build_host_services_spec(
                 f"DYLD_LIBRARY_PATH={display_bin}",
                 "SIMULATOR_FRAMEBUFFER_FRAMEWORK=1",
                 *([] if disable_shm_ring else [f"XSIM_FRAME_SHM_PATH={socket_darwin}/frames.shm"]),
+                *(
+                    [f"XSIM_METAL_VULKAN_SOCKET={darwin_path(metal_socket_container)}"]
+                    if metal_socket_container
+                    else []
+                ),
                 *trace_env,
                 "DYLD_INSERT_LIBRARIES="
                 + ":".join(

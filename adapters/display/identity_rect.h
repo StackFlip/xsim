@@ -2,6 +2,8 @@
 #define XSIM_IDENTITY_RECT_H
 #include "protocol.h"
 
+extern void *memcpy(void *, const void *, unsigned long);
+
 /* Restricted identity contract on a fixed full-surface canvas. Both tuples
  * must be identical; source and canvas use the same pixel coordinates.
  * A complete seed must precede a patch. No scaling or blending is inferred. */
@@ -22,11 +24,14 @@ static inline int xsim_identity_rect_copy(unsigned char *canvas, const unsigned 
     if (!seeded && !full) return -1;
     /* Full presentations preserve their real row padding too. Patches leave
      * every byte outside their actual pixel rectangle unchanged. */
-    unsigned long row_bytes = full ? stride : (unsigned long)a[2] * 4;
-    unsigned long first = (unsigned long)a[1] * stride + (unsigned long)a[0] * 4;
-    for (unsigned long y = 0; y < a[3]; ++y)
-        for (unsigned long x = 0; x < row_bytes; ++x)
-            canvas[first + y * stride + x] = source[first + y * stride + x];
+    if (full) {
+        memcpy(canvas, source, stride * height);
+    } else {
+        unsigned long row_bytes = (unsigned long)a[2] * 4;
+        unsigned long first = (unsigned long)a[1] * stride + (unsigned long)a[0] * 4;
+        for (unsigned long y = 0; y < a[3]; ++y)
+            memcpy(canvas + first + y * stride, source + first + y * stride, row_bytes);
+    }
     return 0;
 }
 #endif

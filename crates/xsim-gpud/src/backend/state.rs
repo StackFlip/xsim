@@ -133,6 +133,7 @@ pub(crate) struct HostedTexture {
     pub(crate) index: Option<u32>,
     pub(crate) descriptor: TextureDescriptor,
     pub(crate) parent_ref: Option<u32>,
+    pub(crate) iosurface_id: u32,
 }
 
 pub(crate) struct HostedSampler {

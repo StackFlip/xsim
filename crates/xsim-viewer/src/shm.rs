@@ -18,12 +18,20 @@ pub enum PixelFormat {
 }
 
 impl PixelFormat {
-    fn decode(fourcc: u32) -> Result<Self, String> {
+    /// Decode a `FourCC` pixel format (`BGRA` or `RGBA`).
+    ///
+    /// # Errors
+    /// Returns an error string for unsupported pixel format tags.
+    pub fn from_fourcc(fourcc: u32) -> Result<Self, String> {
         match fourcc {
             XSIM_FRAME_BGRA => Ok(Self::Bgra8888),
             XSIM_FRAME_RGBA => Ok(Self::Rgba8888),
             other => Err(format!("unsupported XSFR pixel_format=0x{other:08x}")),
         }
+    }
+
+    fn decode(fourcc: u32) -> Result<Self, String> {
+        Self::from_fourcc(fourcc)
     }
 }
 

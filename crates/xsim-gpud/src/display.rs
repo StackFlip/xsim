@@ -1,0 +1,1029 @@
+//! GPU-direct `IOSurface` presentation, `dma-buf` export, and async `frames.shm` publisher.
+
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+
+use metal2vulkan_runtime::{
+    Block, Buffer, BufferLayout, CommandBuffer, CommandQueue, Device, ExportHandle, MemoryClass,
+    PixelFormat, PlaneSpec, StorageMode, Surface, SurfaceForm, SurfaceSpec, Texture,
+    TextureDescriptor, TexturePlace, TextureType, TextureUsage,
+};
+
+use crate::backend::wait_verify_cb;
+use crate::wire::{u32_le, usize_to_u32};
+
+pub const XSIM_FRAME_MAGIC: u32 = 0x4653_5358;
+pub const XSIM_FRAME_VERSION_SHM: u32 = 2;
+pub const XSIM_FRAME_HEADER_SIZE: usize = 48;
+pub const XSIM_FRAME_FLAG_DIAGNOSTIC: u32 = 1;
+pub const XSIM_FRAME_FLAG_SHM_RING: u32 = 2;
+pub const XSIM_FRAME_BGRA: u32 = 0x4247_5241;
+pub const XSIM_FRAME_RGBA: u32 = 0x5247_4241;
+pub const XSIM_FRAME_SHM_MAGIC: u32 = 0x5246_5358;
+pub const XSIM_FRAME_SHM_VERSION: u32 = 1;
+pub const XSIM_FRAME_SHM_HEADER_SIZE: usize = 64;
+pub const XSIM_FRAME_SHM_SLOTS: usize = 3;
+pub const XSIM_FRAME_SHM_SLOT_ALIGN: usize = 4096;
+pub const XSIM_FRAME_MAX_DIMENSION: u32 = 16_384;
+pub const XSIM_FRAME_MAX_BYTES: u64 = 128 * 1024 * 1024;
+pub const DMABUF_DESC_LEN: usize = 56;
+const READBACK_SLOT_COUNT: usize = 3;
+const PRESENT_REQ_PAYLOAD_LEN: usize = 48;
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+const DRM_FORMAT_MOD_INVALID: u64 = u64::MAX;
+
+/// Decoded `OP_PRESENT_IOSURFACE` geometry and dirty-rect parameters.
+#[derive(Debug, Clone, Copy)]
+pub struct PresentIosurfaceReq {
+    pub seq: u64,
+    pub flags: u32,
+    pub pixel_format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub rect0: [u32; 4],
+}
+
+/// Statistics returned from [`DisplayPresenter::present_iosurface`].
+#[derive(Debug, Clone, Copy)]
+pub struct PresentStats {
+    pub is_full: bool,
+    pub has_dmabuf: bool,
+    pub shm_queued: bool,
+    pub rect_bytes: usize,
+}
+
+#[derive(Debug)]
+struct PresentedDmaBuf {
+    seq: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    pixel_format: u32,
+    offset: u64,
+    size: u64,
+    drm_modifier: u64,
+    memory_type: u32,
+    export_fd: Option<Arc<OwnedFd>>,
+}
+
+struct GpuCanvas {
+    width: u32,
+    height: u32,
+    pixel_format: PixelFormat,
+    wire_pixel_format: u32,
+    surface: Option<Surface>,
+    texture: Texture,
+    export_fd: Option<Arc<OwnedFd>>,
+    export_offset: u64,
+    export_row_pitch: u64,
+    export_size: u64,
+    export_memory_type: u32,
+    drm_modifier: u64,
+    released_to_external: bool,
+    seeded: bool,
+}
+
+/// Drop order is load-bearing: `buffer` drops before `_block`.
+struct ReadbackSlot {
+    buffer: Buffer,
+    _block: Block,
+    capacity: usize,
+    busy: AtomicBool,
+}
+
+struct PublishJob {
+    cb: CommandBuffer,
+    slot: Arc<ReadbackSlot>,
+    seq: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    pixel_format: u32,
+    flags: u32,
+    rect0: [u32; 4],
+    is_full: bool,
+    rect_bpr: u32,
+    rect_bytes: usize,
+}
+
+struct PublisherQueue {
+    jobs: VecDeque<PublishJob>,
+    shutdown: bool,
+}
+
+struct ShmRingMap {
+    ptr: *mut u8,
+    map_len: usize,
+    slot_capacity: usize,
+    ino: u64,
+}
+
+// SAFETY: `ShmRingMap` exclusively owns its `MAP_SHARED` mapping and unmaps it in `Drop`.
+unsafe impl Send for ShmRingMap {}
+
+impl Drop for ShmRingMap {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.map_len > 0 {
+            // SAFETY: `self.ptr` and `self.map_len` came directly from `libc::mmap`.
+            unsafe {
+                libc::munmap(self.ptr.cast::<libc::c_void>(), self.map_len);
+            }
+        }
+    }
+}
+
+struct PublisherState {
+    shm_path: PathBuf,
+    display_socket: Option<PathBuf>,
+    ring: Option<ShmRingMap>,
+    display_stream: Option<UnixStream>,
+    last_slot: Option<usize>,
+    last_dims: (u32, u32, u32),
+}
+
+struct SlotBusyGuard(Arc<ReadbackSlot>);
+
+impl Drop for SlotBusyGuard {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::Release);
+    }
+}
+
+/// GPU presentation state, `dma-buf` exporter, and async `frames.shm` publisher.
+pub struct DisplayPresenter {
+    device: Device,
+    queue: CommandQueue,
+    shm_path: Option<PathBuf>,
+    canvas: Option<GpuCanvas>,
+    readback_slots: Vec<Arc<ReadbackSlot>>,
+    shm_dirty_full: bool,
+    latest_dmabuf: Arc<Mutex<Option<PresentedDmaBuf>>>,
+    publisher_sync: Option<Arc<(Mutex<PublisherQueue>, Condvar)>>,
+    publisher_thread: Option<JoinHandle<()>>,
+    dmabuf_log_once: bool,
+}
+
+impl std::fmt::Debug for DisplayPresenter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DisplayPresenter")
+            .field("has_shm_path", &self.shm_path.is_some())
+            .field("has_canvas", &self.canvas.is_some())
+            .field("readback_slots", &self.readback_slots.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DisplayPresenter {
+    /// Construct a presenter sharing `device` for GPU copies and async SHM/doorbell publication.
+    ///
+    /// # Errors
+    /// Returns an error if command queue or background publisher creation fails.
+    pub fn new(
+        device: Device,
+        shm_path: Option<PathBuf>,
+        display_socket: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let queue = device
+            .new_command_queue(16)
+            .map_err(|e| format!("display queue creation failed: {e}"))?;
+        let (publisher_sync, publisher_thread) = match shm_path.clone() {
+            Some(shm) => {
+                let sync = Arc::new((
+                    Mutex::new(PublisherQueue {
+                        jobs: VecDeque::new(),
+                        shutdown: false,
+                    }),
+                    Condvar::new(),
+                ));
+                let sync_worker = Arc::clone(&sync);
+                let handle = thread::Builder::new()
+                    .name("xsim-gpud-display".to_owned())
+                    .spawn(move || run_publisher_loop(&shm, display_socket, &sync_worker))
+                    .map_err(|e| format!("spawn display publisher failed: {e}"))?;
+                (Some(sync), Some(handle))
+            }
+            None => (None, None),
+        };
+        Ok(Self {
+            device,
+            queue,
+            shm_path,
+            canvas: None,
+            readback_slots: Vec::new(),
+            shm_dirty_full: false,
+            latest_dmabuf: Arc::new(Mutex::new(None)),
+            publisher_sync,
+            publisher_thread,
+            dmabuf_log_once: false,
+        })
+    }
+
+    /// Decode raw `OP_PRESENT_IOSURFACE` arguments and 48-byte payload.
+    ///
+    /// # Errors
+    /// Returns an error if payload length or identity-rect bounds fail validation.
+    pub fn decode_present_req(
+        arg1: u64,
+        arg2: u64,
+        payload: &[u8],
+    ) -> Result<PresentIosurfaceReq, String> {
+        if payload.len() != PRESENT_REQ_PAYLOAD_LEN {
+            return Err(format!(
+                "present_iosurface expected {PRESENT_REQ_PAYLOAD_LEN} payload bytes, got {}",
+                payload.len()
+            ));
+        }
+        let flags = u32::try_from(arg2 & 0xffff_ffff).unwrap_or(0);
+        let pixel_format = u32::try_from((arg2 >> 32) & 0xffff_ffff).unwrap_or(0);
+        if pixel_format != XSIM_FRAME_BGRA && pixel_format != XSIM_FRAME_RGBA {
+            return Err(format!("unsupported pixel format 0x{pixel_format:08x}"));
+        }
+        let width = u32_le(payload, 0)?;
+        let height = u32_le(payload, 4)?;
+        let stride = u32_le(payload, 8)?;
+        let pres_flags = u32_le(payload, 12)?;
+        let rect0 = [
+            u32_le(payload, 16)?,
+            u32_le(payload, 20)?,
+            u32_le(payload, 24)?,
+            u32_le(payload, 28)?,
+        ];
+        let rect1 = [
+            u32_le(payload, 32)?,
+            u32_le(payload, 36)?,
+            u32_le(payload, 40)?,
+            u32_le(payload, 44)?,
+        ];
+        validate_identity_rect(width, height, stride, pres_flags, rect0, rect1)?;
+        Ok(PresentIosurfaceReq {
+            seq: arg1,
+            flags,
+            pixel_format,
+            width,
+            height,
+            stride,
+            rect0,
+        })
+    }
+
+    /// Copy `src_tex`'s dirty region to the persistent GPU canvas (non-blocking) and queue async SHM publish.
+    ///
+    /// # Errors
+    /// Returns an error if texture formats mismatch, identity-rect invariants fail, or encoding fails.
+    pub fn present_iosurface(
+        &mut self,
+        src_tex: &Texture,
+        req: &PresentIosurfaceReq,
+    ) -> Result<PresentStats, String> {
+        let src_desc = src_tex.descriptor();
+        validate_source_extent(src_desc, req)?;
+        let is_full = req.rect0[0] == 0
+            && req.rect0[1] == 0
+            && req.rect0[2] == req.width
+            && req.rect0[3] == req.height;
+        self.ensure_canvas(req, src_desc.pixel_format)?;
+        if !self.canvas.as_ref().is_some_and(|c| c.seeded) && !is_full {
+            return Err("partial SFB presentation before initial full-frame seed".to_owned());
+        }
+
+        let shm_copy_full = is_full || self.shm_dirty_full;
+        let (copy_bpr, copy_bytes) = shm_copy_layout(req, shm_copy_full)?;
+        let claimed_slot = self.try_claim_shm_slot(copy_bytes)?;
+        let cb = self.encode_and_commit_blit(
+            src_tex,
+            req,
+            shm_copy_full,
+            (copy_bpr, copy_bytes),
+            claimed_slot.as_ref(),
+        )?;
+
+        self.publish_latest_dmabuf(req);
+        let copy_rect = if shm_copy_full {
+            [0, 0, req.width, req.height]
+        } else {
+            req.rect0
+        };
+        let shm_queued = self.enqueue_publish_job(
+            cb,
+            claimed_slot,
+            req,
+            copy_rect,
+            shm_copy_full,
+            (copy_bpr, copy_bytes),
+        );
+        Ok(PresentStats {
+            is_full,
+            has_dmabuf: self.canvas.as_ref().is_some_and(|c| c.export_fd.is_some()),
+            shm_queued,
+            rect_bytes: copy_bytes,
+        })
+    }
+
+    /// Snapshot latest presented `dma-buf` metadata and duplicate its FD for `xsim-viewer`.
+    ///
+    /// # Errors
+    /// Returns an error if `fcntl(F_DUPFD_CLOEXEC)` fails.
+    pub fn export_presented_dmabuf(
+        &self,
+    ) -> Result<(Option<OwnedFd>, [u8; DMABUF_DESC_LEN]), String> {
+        let guard = self
+            .latest_dmabuf
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(info) = guard.as_ref() else {
+            return Ok((None, [0u8; DMABUF_DESC_LEN]));
+        };
+        let dup_fd = match &info.export_fd {
+            Some(fd) => Some(dup_fd_cloexec(fd)?),
+            None => None,
+        };
+        let has_fd: u32 = u32::from(dup_fd.is_some());
+        let mut out = [0u8; DMABUF_DESC_LEN];
+        out[0..8].copy_from_slice(&info.seq.to_le_bytes());
+        out[8..12].copy_from_slice(&info.width.to_le_bytes());
+        out[12..16].copy_from_slice(&info.height.to_le_bytes());
+        out[16..20].copy_from_slice(&info.stride.to_le_bytes());
+        out[20..24].copy_from_slice(&info.pixel_format.to_le_bytes());
+        out[24..32].copy_from_slice(&info.offset.to_le_bytes());
+        out[32..40].copy_from_slice(&info.size.to_le_bytes());
+        out[40..48].copy_from_slice(&info.drm_modifier.to_le_bytes());
+        out[48..52].copy_from_slice(&info.memory_type.to_le_bytes());
+        out[52..56].copy_from_slice(&has_fd.to_le_bytes());
+        Ok((dup_fd, out))
+    }
+
+    /// Stop background publisher thread cleanly before Vulkan device quiescence.
+    pub fn shutdown(&mut self) {
+        if let Some(sync) = &self.publisher_sync {
+            let (lock, cond) = &**sync;
+            let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            q.shutdown = true;
+            cond.notify_all();
+        }
+        if let Some(handle) = self.publisher_thread.take()
+            && handle.join().is_err()
+        {
+            // Best-effort join on daemon shutdown.
+        }
+        self.canvas = None;
+        self.readback_slots.clear();
+    }
+
+    fn try_claim_shm_slot(
+        &mut self,
+        copy_bytes: usize,
+    ) -> Result<Option<Arc<ReadbackSlot>>, String> {
+        if self.shm_path.is_none() {
+            return Ok(None);
+        }
+        let slot = self.claim_readback_slot(copy_bytes)?;
+        self.shm_dirty_full = slot.is_none();
+        Ok(slot)
+    }
+
+    fn encode_and_commit_blit(
+        &mut self,
+        src_tex: &Texture,
+        req: &PresentIosurfaceReq,
+        shm_copy_full: bool,
+        copy_layout: (u32, usize),
+        claimed_slot: Option<&Arc<ReadbackSlot>>,
+    ) -> Result<CommandBuffer, String> {
+        let Some(canvas) = self.canvas.as_mut() else {
+            return Err("display canvas unexpectedly missing".to_owned());
+        };
+        if canvas.released_to_external
+            && let Some(surface) = &canvas.surface
+        {
+            surface
+                .external_writes_done()
+                .map_err(|e| format!("external_writes_done failed: {e}"))?;
+            canvas.released_to_external = false;
+        }
+        let cb = self
+            .queue
+            .command_buffer()
+            .map_err(|e| format!("display command_buffer failed: {e}"))?;
+        let mut blit = cb
+            .blit_command_encoder()
+            .map_err(|e| format!("display blit_command_encoder failed: {e}"))?;
+        let dirty_place = TexturePlace {
+            slice: 0,
+            level: 0,
+            origin: [req.rect0[0], req.rect0[1], 0],
+        };
+        let dirty_size = [req.rect0[2], req.rect0[3], 1];
+        blit.copy_from_texture(
+            src_tex,
+            dirty_place,
+            dirty_size,
+            &canvas.texture,
+            dirty_place,
+        )
+        .map_err(|e| format!("display copy_from_texture failed: {e}"))?;
+
+        if let Some(slot) = claimed_slot {
+            let (shm_place, shm_size) = if shm_copy_full {
+                (
+                    TexturePlace {
+                        slice: 0,
+                        level: 0,
+                        origin: [0, 0, 0],
+                    },
+                    [req.width, req.height, 1],
+                )
+            } else {
+                (dirty_place, dirty_size)
+            };
+            let layout = BufferLayout {
+                offset: 0,
+                bytes_per_row: u64::from(copy_layout.0),
+                bytes_per_image: u64::try_from(copy_layout.1).unwrap_or(0),
+            };
+            blit.copy_from_texture_to_buffer(
+                &canvas.texture,
+                shm_place,
+                shm_size,
+                &slot.buffer,
+                layout,
+            )
+            .map_err(|e| format!("display copy_from_texture_to_buffer failed: {e}"))?;
+        }
+        if let Some(surface) = &canvas.surface {
+            blit.release_surface_to_external(surface)
+                .map_err(|e| format!("display release_surface_to_external failed: {e}"))?;
+            canvas.released_to_external = true;
+        }
+        blit.end_encoding();
+        cb.commit()
+            .map_err(|e| format!("display cb.commit failed: {e}"))?;
+        canvas.seeded = true;
+        Ok(cb)
+    }
+
+    fn ensure_canvas(
+        &mut self,
+        req: &PresentIosurfaceReq,
+        pixel_format: PixelFormat,
+    ) -> Result<(), String> {
+        let same = self.canvas.as_ref().is_some_and(|c| {
+            c.width == req.width
+                && c.height == req.height
+                && c.pixel_format == pixel_format
+                && c.wire_pixel_format == req.pixel_format
+        });
+        if same {
+            return Ok(());
+        }
+        let mut desc =
+            TextureDescriptor::new(TextureType::Type2D, pixel_format, req.width, req.height);
+        desc.storage_mode = StorageMode::Private;
+        desc.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+        let canvas = self.allocate_gpu_canvas(req, &desc)?;
+        self.canvas = Some(canvas);
+        Ok(())
+    }
+
+    fn allocate_gpu_canvas(
+        &mut self,
+        req: &PresentIosurfaceReq,
+        desc: &TextureDescriptor,
+    ) -> Result<GpuCanvas, String> {
+        let spec = SurfaceSpec {
+            handle: ExportHandle::DmaBuf,
+            pitch_multiple: 256,
+            start_multiple: 256,
+            planes: &[PlaneSpec {
+                descriptor: *desc,
+                index: None,
+                rows_below: 0,
+            }],
+        };
+        if let Ok((surface, export)) = self.device.new_exported_surface(&spec) {
+            return build_exported_canvas(surface, export, desc.pixel_format, req.pixel_format);
+        }
+        if !self.dmabuf_log_once {
+            self.dmabuf_log_once = true;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort diagnostic notice when dma-buf export falls back"
+            )]
+            let _ = writeln!(
+                std::io::stdout(),
+                "xsim-gpud display dma-buf export unavailable; using private GPU canvas"
+            );
+        }
+        let tex = self
+            .device
+            .new_texture(desc, None)
+            .map_err(|e| format!("display canvas new_texture failed: {e}"))?;
+        Ok(GpuCanvas {
+            width: req.width,
+            height: req.height,
+            pixel_format: desc.pixel_format,
+            wire_pixel_format: req.pixel_format,
+            surface: None,
+            texture: tex,
+            export_fd: None,
+            export_offset: 0,
+            export_row_pitch: u64::from(req.stride),
+            export_size: 0,
+            export_memory_type: 0,
+            drm_modifier: DRM_FORMAT_MOD_INVALID,
+            released_to_external: false,
+            seeded: false,
+        })
+    }
+
+    fn claim_readback_slot(
+        &mut self,
+        needed_bytes: usize,
+    ) -> Result<Option<Arc<ReadbackSlot>>, String> {
+        let len_u64 = u64::try_from(needed_bytes)
+            .map_err(|_| "readback slot size overflow".to_owned())?
+            .max(4096);
+        for slot in &mut self.readback_slots {
+            if slot
+                .busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if slot.capacity >= needed_bytes {
+                    return Ok(Some(Arc::clone(slot)));
+                }
+                let grown = alloc_readback_slot(&self.device, len_u64, needed_bytes)?;
+                *slot = grown;
+                return Ok(Some(Arc::clone(slot)));
+            }
+        }
+        if self.readback_slots.len() < READBACK_SLOT_COUNT {
+            let slot = alloc_readback_slot(&self.device, len_u64, needed_bytes)?;
+            self.readback_slots.push(Arc::clone(&slot));
+            return Ok(Some(slot));
+        }
+        Ok(None)
+    }
+
+    fn publish_latest_dmabuf(&self, req: &PresentIosurfaceReq) {
+        let Some(canvas) = &self.canvas else {
+            return;
+        };
+        let mut guard = self
+            .latest_dmabuf
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(PresentedDmaBuf {
+            seq: req.seq,
+            width: canvas.width,
+            height: canvas.height,
+            stride: u32::try_from(canvas.export_row_pitch).unwrap_or(req.stride),
+            pixel_format: canvas.wire_pixel_format,
+            offset: canvas.export_offset,
+            size: canvas.export_size,
+            drm_modifier: canvas.drm_modifier,
+            memory_type: canvas.export_memory_type,
+            export_fd: canvas.export_fd.as_ref().map(Arc::clone),
+        });
+    }
+
+    fn enqueue_publish_job(
+        &self,
+        cb: CommandBuffer,
+        claimed_slot: Option<Arc<ReadbackSlot>>,
+        req: &PresentIosurfaceReq,
+        copy_rect: [u32; 4],
+        shm_copy_full: bool,
+        copy_layout: (u32, usize),
+    ) -> bool {
+        let (Some(slot), Some(sync)) = (claimed_slot, &self.publisher_sync) else {
+            return false;
+        };
+        let (lock, cond) = &**sync;
+        let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if q.shutdown {
+            slot.busy.store(false, Ordering::Release);
+            return false;
+        }
+        q.jobs.push_back(PublishJob {
+            cb,
+            slot,
+            seq: req.seq,
+            width: req.width,
+            height: req.height,
+            stride: req.stride,
+            pixel_format: req.pixel_format,
+            flags: req.flags,
+            rect0: copy_rect,
+            is_full: shm_copy_full,
+            rect_bpr: copy_layout.0,
+            rect_bytes: copy_layout.1,
+        });
+        cond.notify_one();
+        true
+    }
+}
+
+impl Drop for DisplayPresenter {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn build_exported_canvas(
+    surface: Surface,
+    export: metal2vulkan_runtime::SurfaceExport,
+    pixel_format: PixelFormat,
+    wire_pixel_format: u32,
+) -> Result<GpuCanvas, String> {
+    let plane = export
+        .planes
+        .first()
+        .copied()
+        .ok_or_else(|| "exported surface returned no planes".to_owned())?;
+    let tex = surface
+        .planes()
+        .first()
+        .cloned()
+        .ok_or_else(|| "exported surface returned no plane textures".to_owned())?;
+    let drm_modifier = match export.form {
+        SurfaceForm::InPlace => DRM_FORMAT_MOD_LINEAR,
+        SurfaceForm::Copy(_) => DRM_FORMAT_MOD_INVALID,
+    };
+    let width = tex.descriptor().width;
+    let height = tex.descriptor().height;
+    Ok(GpuCanvas {
+        width,
+        height,
+        pixel_format,
+        wire_pixel_format,
+        surface: Some(surface),
+        texture: tex,
+        export_fd: Some(Arc::new(export.export.handle)),
+        export_offset: plane.offset,
+        export_row_pitch: plane.row_pitch,
+        export_size: export.export.size,
+        export_memory_type: export.export.memory_type,
+        drm_modifier,
+        released_to_external: false,
+        seeded: false,
+    })
+}
+
+fn validate_source_extent(
+    src_desc: &TextureDescriptor,
+    req: &PresentIosurfaceReq,
+) -> Result<(), String> {
+    let needed_w = req.rect0[0].saturating_add(req.rect0[2]);
+    let needed_h = req.rect0[1].saturating_add(req.rect0[3]);
+    if src_desc.width < needed_w || src_desc.height < needed_h {
+        return Err(format!(
+            "source texture {}x{} smaller than rect {}x{}@{},{}",
+            src_desc.width, src_desc.height, req.rect0[2], req.rect0[3], req.rect0[0], req.rect0[1]
+        ));
+    }
+    Ok(())
+}
+
+fn validate_identity_rect(
+    width: u32,
+    height: u32,
+    stride: u32,
+    pres_flags: u32,
+    rect0: [u32; 4],
+    rect1: [u32; 4],
+) -> Result<(), String> {
+    if pres_flags != 24
+        || width == 0
+        || height == 0
+        || width > XSIM_FRAME_MAX_DIMENSION
+        || height > XSIM_FRAME_MAX_DIMENSION
+    {
+        return Err("invalid presentation geometry or flags".to_owned());
+    }
+    let min_stride = u64::from(width).saturating_mul(4);
+    let payload_bytes = u64::from(stride).saturating_mul(u64::from(height));
+    if u64::from(stride) < min_stride || payload_bytes > XSIM_FRAME_MAX_BYTES {
+        return Err("invalid presentation stride or frame byte size".to_owned());
+    }
+    if rect0 != rect1 || rect0[2] == 0 || rect0[3] == 0 {
+        return Err("mismatched or empty SFB rect tuple".to_owned());
+    }
+    if rect0[0] > width
+        || rect0[1] > height
+        || rect0[2] > width - rect0[0]
+        || rect0[3] > height - rect0[1]
+    {
+        return Err("SFB rect exceeds framebuffer dimensions".to_owned());
+    }
+    Ok(())
+}
+
+fn shm_copy_layout(req: &PresentIosurfaceReq, shm_copy_full: bool) -> Result<(u32, usize), String> {
+    let (rect_bpr, rows) = if shm_copy_full {
+        (req.stride, req.height)
+    } else {
+        let bpr = req.rect0[2]
+            .checked_mul(4)
+            .ok_or_else(|| "dirty rect bytes_per_row overflow".to_owned())?;
+        (bpr, req.rect0[3])
+    };
+    let rect_bytes_u64 = u64::from(rect_bpr).saturating_mul(u64::from(rows));
+    let rect_bytes = usize::try_from(rect_bytes_u64)
+        .map_err(|_| "dirty rect byte count overflows usize".to_owned())?;
+    Ok((rect_bpr, rect_bytes))
+}
+
+fn alloc_readback_slot(
+    device: &Device,
+    block_len: u64,
+    capacity: usize,
+) -> Result<Arc<ReadbackSlot>, String> {
+    let block = device
+        .take_block(MemoryClass::Shared, block_len)
+        .map_err(|e| format!("display take_block(Shared) failed: {e}"))?;
+    let buffer = device
+        .new_buffer(block.id, 0, block_len, None)
+        .map_err(|e| format!("display new_buffer(Shared) failed: {e}"))?;
+    Ok(Arc::new(ReadbackSlot {
+        buffer,
+        _block: block,
+        capacity,
+        busy: AtomicBool::new(true),
+    }))
+}
+
+fn dup_fd_cloexec(fd: &OwnedFd) -> Result<OwnedFd, String> {
+    // SAFETY: `fd` is an open owned file descriptor.
+    let raw = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(format!(
+            "fcntl(F_DUPFD_CLOEXEC) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `raw` is a newly created file descriptor returned by `F_DUPFD_CLOEXEC`.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn run_publisher_loop(
+    shm_path: &Path,
+    display_socket: Option<PathBuf>,
+    sync: &Arc<(Mutex<PublisherQueue>, Condvar)>,
+) {
+    let mut state = PublisherState {
+        shm_path: shm_path.to_path_buf(),
+        display_socket,
+        ring: None,
+        display_stream: None,
+        last_slot: None,
+        last_dims: (0, 0, 0),
+    };
+    loop {
+        let job = {
+            let (lock, cond) = &**sync;
+            let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while q.jobs.is_empty() && !q.shutdown {
+                q = cond.wait(q).unwrap_or_else(PoisonError::into_inner);
+            }
+            let Some(next) = q.jobs.pop_front() else {
+                if q.shutdown {
+                    break;
+                }
+                continue;
+            };
+            next
+        };
+        process_publish_job(&mut state, &job);
+    }
+}
+
+/// # Safety
+/// Both `src` (`len` bytes) and `dst` (`len` bytes) must be valid, non-overlapping slices.
+unsafe fn copy_ptr_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    // SAFETY: Caller guarantees non-overlapping readable/writable spans of `len` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+fn ring_offset_ptr(ring_ptr: *mut u8, byte_off: usize) -> *mut u8 {
+    // SAFETY: Caller ensures `byte_off` stays inside the mapped ring allocation.
+    unsafe { ring_ptr.add(byte_off) }
+}
+
+fn process_publish_job(state: &mut PublisherState, job: &PublishJob) {
+    let _busy_guard = SlotBusyGuard(Arc::clone(&job.slot));
+    if wait_verify_cb(&job.cb).is_err() {
+        return;
+    }
+    let Some(src_ptr) = job.slot.buffer.contents() else {
+        return;
+    };
+    let frame_size_u64 = u64::from(job.stride).saturating_mul(u64::from(job.height));
+    let Ok(frame_size) = usize::try_from(frame_size_u64) else {
+        return;
+    };
+    if ensure_publisher_ring(state, frame_size).is_err() {
+        return;
+    }
+    let Some(ring) = state.ring.as_mut() else {
+        return;
+    };
+    let slot_idx = usize::try_from(job.seq).unwrap_or(0) % XSIM_FRAME_SHM_SLOTS;
+    let slot_off = XSIM_FRAME_SHM_HEADER_SIZE + slot_idx * ring.slot_capacity;
+    let cur_dims = (job.width, job.height, job.stride);
+    if job.is_full {
+        let dst = ring_offset_ptr(ring.ptr, slot_off);
+        // SAFETY: `src_ptr` and `dst` are disjoint spans of `frame_size.min(job.rect_bytes)` bytes.
+        unsafe { copy_ptr_bytes(src_ptr.as_ptr(), dst, frame_size.min(job.rect_bytes)) };
+    } else {
+        let Some(prev_slot) = state.last_slot.filter(|_| state.last_dims == cur_dims) else {
+            return;
+        };
+        if prev_slot != slot_idx {
+            let prev_off = XSIM_FRAME_SHM_HEADER_SIZE + prev_slot * ring.slot_capacity;
+            let src = ring_offset_ptr(ring.ptr, prev_off);
+            let dst = ring_offset_ptr(ring.ptr, slot_off);
+            // SAFETY: Distinct ring slots are disjoint spans of `frame_size` bytes.
+            unsafe { copy_ptr_bytes(src, dst, frame_size) };
+        }
+        copy_dirty_rows_to_slot(src_ptr.as_ptr(), ring.ptr, slot_off, job);
+    }
+    publish_ring_header(ring, slot_idx, job, frame_size_u64);
+    state.last_slot = Some(slot_idx);
+    state.last_dims = cur_dims;
+    send_xssf_v2_doorbell(state, job, slot_idx, frame_size_u64);
+}
+
+fn copy_dirty_rows_to_slot(
+    src_ptr: *const u8,
+    ring_ptr: *mut u8,
+    slot_off: usize,
+    job: &PublishJob,
+) {
+    let copy_len = usize::try_from(job.rect_bpr).unwrap_or(0);
+    let dst_stride = usize::try_from(job.stride).unwrap_or(0);
+    let x_bytes = usize::try_from(job.rect0[0]).unwrap_or(0).saturating_mul(4);
+    let y0 = usize::try_from(job.rect0[1]).unwrap_or(0);
+    let rows = usize::try_from(job.rect0[3]).unwrap_or(0);
+    for row in 0..rows {
+        let src_off = row * copy_len;
+        let dst_off = slot_off + (y0 + row) * dst_stride + x_bytes;
+        if src_off + copy_len > job.rect_bytes {
+            break;
+        }
+        // SAFETY: `src_off` stays inside `job.rect_bytes` of the staging buffer.
+        let src = unsafe { src_ptr.add(src_off) };
+        let dst = ring_offset_ptr(ring_ptr, dst_off);
+        // SAFETY: Staging buffer and SHM ring slot are disjoint spans of `copy_len` bytes.
+        unsafe { copy_ptr_bytes(src, dst, copy_len) };
+    }
+}
+
+fn ensure_publisher_ring(state: &mut PublisherState, payload_bytes: usize) -> Result<(), String> {
+    let align = XSIM_FRAME_SHM_SLOT_ALIGN;
+    let needed_cap = payload_bytes.max(1).div_ceil(align) * align;
+    let current_ino = std::fs::metadata(&state.shm_path).map(|m| m.ino()).ok();
+    if let Some(ring) = &state.ring
+        && ring.slot_capacity >= needed_cap
+        && current_ino == Some(ring.ino)
+    {
+        return Ok(());
+    }
+    state.ring = None;
+    state.last_slot = None;
+
+    if let Some(parent) = state.shm_path.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        return Err(format!("create_dir_all {} failed: {err}", parent.display()));
+    }
+    let total_len = XSIM_FRAME_SHM_HEADER_SIZE + XSIM_FRAME_SHM_SLOTS * needed_cap;
+    let file = open_shm_ring_file(&state.shm_path, total_len)?;
+    let ino = file.metadata().map_err(|e| e.to_string())?.ino();
+    // SAFETY: `file` is resized to `total_len` bytes and opened read-write.
+    let raw_ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            total_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if raw_ptr == libc::MAP_FAILED || raw_ptr.is_null() {
+        return Err(format!(
+            "mmap frames.shm failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let ptr = raw_ptr.cast::<u8>();
+    init_xsfr_header(ptr, needed_cap);
+    state.ring = Some(ShmRingMap {
+        ptr,
+        map_len: total_len,
+        slot_capacity: needed_cap,
+        ino,
+    });
+    Ok(())
+}
+
+fn open_shm_ring_file(path: &Path, total_len: usize) -> Result<File, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))
+        .map_err(|e| format!("chmod {} failed: {e}", path.display()))?;
+    file.set_len(u64::try_from(total_len).unwrap_or(0))
+        .map_err(|e| format!("set_len {} failed: {e}", path.display()))?;
+    Ok(file)
+}
+
+fn init_xsfr_header(ptr: *mut u8, slot_capacity: usize) {
+    let mut hdr = [0u8; XSIM_FRAME_SHM_HEADER_SIZE];
+    hdr[0..4].copy_from_slice(&XSIM_FRAME_SHM_MAGIC.to_le_bytes());
+    hdr[4..8].copy_from_slice(&XSIM_FRAME_SHM_VERSION.to_le_bytes());
+    let hdr_sz = usize_to_u32(XSIM_FRAME_SHM_HEADER_SIZE, "hdr_size").unwrap_or(64);
+    let slots = usize_to_u32(XSIM_FRAME_SHM_SLOTS, "slots").unwrap_or(3);
+    hdr[8..12].copy_from_slice(&hdr_sz.to_le_bytes());
+    hdr[12..16].copy_from_slice(&slots.to_le_bytes());
+    hdr[16..24].copy_from_slice(&(u64::try_from(slot_capacity).unwrap_or(0)).to_le_bytes());
+    // SAFETY: `ptr` maps at least `XSIM_FRAME_SHM_HEADER_SIZE` bytes of the freshly opened ring.
+    unsafe {
+        std::ptr::copy_nonoverlapping(hdr.as_ptr(), ptr, XSIM_FRAME_SHM_HEADER_SIZE);
+    }
+    fence(Ordering::Release);
+}
+
+fn publish_ring_header(ring: &ShmRingMap, slot_idx: usize, job: &PublishJob, frame_size: u64) {
+    let mut meta = [0u8; 32];
+    meta[0..4].copy_from_slice(&(usize_to_u32(slot_idx, "slot").unwrap_or(0)).to_le_bytes());
+    meta[4..8].copy_from_slice(&job.width.to_le_bytes());
+    meta[8..12].copy_from_slice(&job.height.to_le_bytes());
+    meta[12..16].copy_from_slice(&job.stride.to_le_bytes());
+    meta[16..20].copy_from_slice(&job.pixel_format.to_le_bytes());
+    meta[20..28].copy_from_slice(&frame_size.to_le_bytes());
+    let meta_dst = ring_offset_ptr(ring.ptr, 32);
+    // SAFETY: `meta_dst` points to `32..64` inside the mapped 64-byte header.
+    unsafe { copy_ptr_bytes(meta.as_ptr(), meta_dst, 32) };
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "mmap base is page-aligned so byte offset 24 is 8-byte aligned"
+    )]
+    let seq_ptr = ring_offset_ptr(ring.ptr, 24).cast::<u64>();
+    // SAFETY: `seq_ptr` points to the aligned 8-byte sequence word in the mapped SHM header.
+    let seq_atomic = unsafe { AtomicU64::from_ptr(seq_ptr) };
+    seq_atomic.store(job.seq, Ordering::Release);
+}
+
+fn send_xssf_v2_doorbell(
+    state: &mut PublisherState,
+    job: &PublishJob,
+    slot_idx: usize,
+    frame_size: u64,
+) {
+    let Some(sock_path) = &state.display_socket else {
+        return;
+    };
+    let slot_u32 = u32::try_from(slot_idx).unwrap_or(0) & 0xff;
+    let v2_flags =
+        (job.flags & XSIM_FRAME_FLAG_DIAGNOSTIC) | XSIM_FRAME_FLAG_SHM_RING | (slot_u32 << 8);
+    let mut hdr = [0u8; XSIM_FRAME_HEADER_SIZE];
+    hdr[0..4].copy_from_slice(&XSIM_FRAME_MAGIC.to_le_bytes());
+    hdr[4..8].copy_from_slice(&XSIM_FRAME_VERSION_SHM.to_le_bytes());
+    hdr[8..12].copy_from_slice(
+        &(usize_to_u32(XSIM_FRAME_HEADER_SIZE, "xssf_hdr").unwrap_or(48)).to_le_bytes(),
+    );
+    hdr[12..16].copy_from_slice(&v2_flags.to_le_bytes());
+    hdr[16..24].copy_from_slice(&job.seq.to_le_bytes());
+    hdr[24..28].copy_from_slice(&job.width.to_le_bytes());
+    hdr[28..32].copy_from_slice(&job.height.to_le_bytes());
+    hdr[32..36].copy_from_slice(&job.stride.to_le_bytes());
+    hdr[36..40].copy_from_slice(&job.pixel_format.to_le_bytes());
+    hdr[40..48].copy_from_slice(&frame_size.to_le_bytes());
+
+    for _attempt in 0..2 {
+        if state.display_stream.is_none() {
+            state.display_stream = UnixStream::connect(sock_path).ok();
+        }
+        let Some(stream) = state.display_stream.as_mut() else {
+            return;
+        };
+        if stream.write_all(&hdr).is_ok() {
+            return;
+        }
+        state.display_stream = None;
+    }
+}

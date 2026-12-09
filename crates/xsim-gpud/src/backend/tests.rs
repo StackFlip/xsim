@@ -290,8 +290,8 @@ fn live_lavapipe_full_lifecycle() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4).expect("VulkanHost::open lavapipe");
+    let mut host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None)
+        .expect("VulkanHost::open lavapipe");
     assert_eq!(host.device_summary().backend, VulkanBackend::LavapipeMemfd);
 
     let info = host.compute_info();
@@ -348,12 +348,12 @@ fn live_lavapipe_pipelined_async_submit_bounds_and_get_bytes_drain() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 2).expect("VulkanHost::open");
+    let mut host = VulkanHost::open(None, BackendPreference::Lavapipe, 2, None, None)
+        .expect("VulkanHost::open");
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
     let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
-    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, true).expect("tex");
+    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, true, 0).expect("tex");
 
     // Submit 5 non-shmem clears while max_in_flight == 2; the final clear color must win after drain.
     for step in 1..=5u8 {
@@ -407,13 +407,14 @@ fn live_lavapipe_render_view_ex_and_fences() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host = VulkanHost::open(None, BackendPreference::Lavapipe, 4).expect("open");
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
 
     // Render + Blit tex->buf with shmem memfd writeback
     let tex_raw = make_raw_texture_desc(2, 0x17, 80, 4, 4, 1, 0);
-    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, false).expect("tex");
+    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, false, 0).expect("tex");
     let memfd = crate::protocol::create_memfd_with_bytes("blit-dst-shmem", &[0u8; 64], 4096);
     let (dst_buf_ref, _) = host
         .new_buffer(pref, 64, 0, 4096, Some(memfd), &[])
@@ -458,13 +459,14 @@ fn live_lavapipe_view_ex_and_fences() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host = VulkanHost::open(None, BackendPreference::Lavapipe, 4).expect("open");
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
 
     // TextureViewEx subrange + Fence across encoders
     let mip64_raw = make_raw_texture_desc_ex(2, 0x17, 80, [64, 64, 1], 4, 1, 0);
-    let (mip64_ref, _, _) = host.new_texture(pref, &mip64_raw, false).expect("mip64");
+    let (mip64_ref, _, _) = host.new_texture(pref, &mip64_raw, false, 0).expect("mip64");
     let (mip16_ref, _, mip16_desc) = host
         .new_texture_view_ex(
             pref,
@@ -727,7 +729,8 @@ fn live_lavapipe_compute_air_shader_dispatch() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host = VulkanHost::open(None, BackendPreference::Lavapipe, 4).expect("open");
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
     let (fn_ref, fn_name, fn_stage) = host
@@ -792,4 +795,163 @@ fn decode_metallib_enum_reexports_match() {
             Winding::Clockwise,
         )
     );
+}
+
+fn build_present_payload(w: u32, h: u32, stride: u32, rect: [u32; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(&stride.to_le_bytes());
+    out.extend_from_slice(&24u32.to_le_bytes());
+    for v in rect {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in rect {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn verify_shm_ring_doorbell_and_patch(
+    listener: &std::os::unix::net::UnixListener,
+    shm_path: &std::path::Path,
+) {
+    use std::io::Read;
+    let (mut conn, _) = listener.accept().expect("accept doorbell");
+    conn.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let mut hdr1 = [0u8; 48];
+    let mut hdr2 = [0u8; 48];
+    conn.read_exact(&mut hdr1).expect("read doorbell 1");
+    conn.read_exact(&mut hdr2).expect("read doorbell 2");
+    assert_eq!(u32_le(&hdr2, 0), Ok(crate::display::XSIM_FRAME_MAGIC));
+    assert_eq!(u32_le(&hdr2, 4), Ok(crate::display::XSIM_FRAME_VERSION_SHM));
+    assert_eq!(u64::from_le_bytes(hdr2[16..24].try_into().unwrap()), 2);
+
+    let shm_bytes = std::fs::read(shm_path).expect("read frames.shm");
+    assert_eq!(
+        u32_le(&shm_bytes, 0),
+        Ok(crate::display::XSIM_FRAME_SHM_MAGIC)
+    );
+    let slot_cap =
+        usize::try_from(u64::from_le_bytes(shm_bytes[16..24].try_into().unwrap())).unwrap();
+    let slot = usize::try_from(u32_le(&shm_bytes, 32).unwrap()).unwrap();
+    let off = 64 + slot * slot_cap;
+    assert_eq!(&shm_bytes[off..off + 4], &[0, 255, 0, 255]);
+    assert_eq!(&shm_bytes[off + 8..off + 12], &[0, 0, 255, 255]);
+}
+
+#[test]
+fn live_lavapipe_present_iosurface_suppresses_readback_and_publishes_shm_ring() {
+    use std::os::unix::net::UnixListener;
+
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let tmp_dir = PathBuf::from(format!("/tmp/xsim-gpud-present-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&tmp_dir));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let shm_path = tmp_dir.join("frames.shm");
+    let display_sock = tmp_dir.join("display.sock");
+    let listener = UnixListener::bind(&display_sock).expect("bind display.sock");
+
+    let mut host = VulkanHost::open(
+        None,
+        BackendPreference::Lavapipe,
+        4,
+        Some(shm_path.clone()),
+        Some(display_sock),
+    )
+    .expect("VulkanHost::open");
+    let pref = host.new_process();
+    let queue_ref = host.new_command_queue(pref, 64).expect("queue");
+    let tex_raw = make_raw_texture_desc(2, 0x17, 80, 4, 4, 1, 0);
+    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, true, 777).expect("tex");
+
+    let clear1 = build_test_segment_block(
+        0,
+        0,
+        0,
+        &build_test_render_pass_clear_cmd(tex_ref, 4, 4, [1.0, 0.0, 0.0, 1.0]),
+    );
+    let r1 = host
+        .submit_command_buffer(pref, queue_ref, 1, 1, &pack_test_segments(&[clear1]))
+        .expect("submit 1");
+    assert!(r1.gpu_written_textures.contains(&tex_ref));
+
+    let arg2 = (u64::from(crate::display::XSIM_FRAME_BGRA) << 32) | 1;
+    let p1 = build_present_payload(4, 4, 16, [0, 0, 4, 4]);
+    assert_eq!(
+        host.present_iosurface(777, 1, arg2, &p1)
+            .expect("present 1")
+            .1,
+        1
+    );
+
+    let clear2 = build_test_segment_block(
+        0,
+        0,
+        0,
+        &build_test_render_pass_clear_cmd(tex_ref, 4, 4, [0.0, 1.0, 0.0, 1.0]),
+    );
+    let r2 = host
+        .submit_command_buffer(pref, queue_ref, 2, 1, &pack_test_segments(&[clear2]))
+        .expect("submit 2");
+    assert!(!r2.gpu_written_textures.contains(&tex_ref));
+
+    let p2 = build_present_payload(4, 4, 16, [0, 0, 2, 2]);
+    assert_eq!(
+        host.present_iosurface(777, 2, arg2, &p2)
+            .expect("present 2")
+            .1,
+        1
+    );
+    verify_shm_ring_doorbell_and_patch(&listener, &shm_path);
+
+    let (dmabuf_fd, desc) = host
+        .export_presented_dmabuf()
+        .expect("export_presented_dmabuf");
+    assert_eq!(u64::from_le_bytes(desc[0..8].try_into().unwrap()), 2);
+    assert_eq!((u32_le(&desc, 8), u32_le(&desc, 12)), (Ok(4), Ok(4)));
+    assert_eq!(dmabuf_fd.is_some(), desc[52] == 1);
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+    drop(std::fs::remove_dir_all(&tmp_dir));
+}
+
+#[test]
+fn live_hardware_dmabuf_export_returns_fd_when_available() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Ok(mut host) = VulkanHost::open(None, BackendPreference::Hardware, 4, None, None) else {
+        return;
+    };
+    let pref = host.new_process();
+    let tex_raw = make_raw_texture_desc(2, 0x17, 80, 16, 16, 1, 0);
+    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, true, 888).expect("tex");
+    let queue_ref = host.new_command_queue(pref, 64).expect("queue");
+    let seg = build_test_segment_block(
+        0,
+        0,
+        0,
+        &build_test_render_pass_clear_cmd(tex_ref, 16, 16, [0.2, 0.4, 0.8, 1.0]),
+    );
+    host.submit_command_buffer(pref, queue_ref, 1, 1, &pack_test_segments(&[seg]))
+        .expect("submit");
+    let payload = build_present_payload(16, 16, 64, [0, 0, 16, 16]);
+    let arg2 = (u64::from(crate::display::XSIM_FRAME_BGRA) << 32) | 1;
+    let (_, gpu_direct, stats) = host
+        .present_iosurface(888, 1, arg2, &payload)
+        .expect("present hardware");
+    assert_eq!(gpu_direct, 1);
+    assert!(
+        stats.expect("stats").has_dmabuf,
+        "hardware Vulkan must export dma-buf fd"
+    );
+    let (fd, desc) = host.export_presented_dmabuf().expect("export dmabuf");
+    assert!(fd.is_some(), "hardware dma-buf fd should duplicate cleanly");
+    assert_eq!(u32_le(&desc, 52), Ok(1));
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
 }

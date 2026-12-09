@@ -3,6 +3,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -17,11 +18,12 @@ use crate::backend::{VulkanHost, decode_texture_view_ex_req};
 use crate::config::DaemonArgs;
 use crate::protocol::{
     FLAG_HAS_SHMEM_FD, FLAG_INLINE_BYTES, MAX_RESP_PAYLOAD, MvhReq, MvhResp, OP_COMPUTE_INFO,
-    OP_DELETE_OBJECT, OP_GET_BYTES, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE, OP_NEW_COMPUTE_PIPELINE,
-    OP_NEW_DEPTH_STENCIL, OP_NEW_FENCE, OP_NEW_FUNCTION, OP_NEW_PROCESS, OP_NEW_RENDER_PIPELINE,
-    OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW, OP_NEW_TEXTURE_VIEW_EX, OP_PING,
-    OP_RELEASE_PROCESS, OP_REPLACE_REGION, OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER,
-    OP_TEXTURE_ALIGNMENT, recv_req, send_resp,
+    OP_DELETE_OBJECT, OP_GET_BYTES, OP_GET_PRESENTED_DMABUF, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE,
+    OP_NEW_COMPUTE_PIPELINE, OP_NEW_DEPTH_STENCIL, OP_NEW_FENCE, OP_NEW_FUNCTION, OP_NEW_PROCESS,
+    OP_NEW_RENDER_PIPELINE, OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW,
+    OP_NEW_TEXTURE_VIEW_EX, OP_PING, OP_PRESENT_IOSURFACE, OP_RELEASE_PROCESS, OP_REPLACE_REGION,
+    OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER, OP_TEXTURE_ALIGNMENT, recv_req, send_resp,
+    send_resp_with_fd,
 };
 use crate::wire::{u16_le, u32_le, u64_le, u64_to_u32, usize_to_u32};
 
@@ -168,13 +170,14 @@ fn ok_or_err(req: &MvhReq, res: Result<(MvhResp, Vec<u8>), String>) -> (MvhResp,
 fn dispatch_request(
     host: &Arc<Mutex<VulkanHost>>,
     req: &MvhReq,
-    fd: Option<std::os::fd::OwnedFd>,
+    fd: Option<OwnedFd>,
     payload: &[u8],
-) -> (MvhResp, Vec<u8>) {
+) -> (MvhResp, Vec<u8>, Option<OwnedFd>) {
     let t_req = FRAME_TRACE.load(Ordering::Relaxed).then(Instant::now);
     let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
     let lock_wait_us = t_req.map_or(0, elapsed_us);
-    match req.op {
+    let mut out_fd: Option<OwnedFd> = None;
+    let (resp, resp_payload) = match req.op {
         OP_PING => {
             log_op(&format!("xsim-gpud ping arg0={}", req.arg0));
             (MvhResp::ok(req.arg0, 0), Vec::new())
@@ -223,14 +226,20 @@ fn dispatch_request(
             req,
             dispatch_transfer_or_submit_op(&mut guard, req, payload, t_req, lock_wait_us),
         ),
+        OP_PRESENT_IOSURFACE => ok_or_err(
+            req,
+            dispatch_present_iosurface(&mut guard, req, payload, t_req, lock_wait_us),
+        ),
+        OP_GET_PRESENTED_DMABUF => dispatch_get_presented_dmabuf(&guard, req, &mut out_fd),
         other => err_resp(req, &format!("unsupported op {other}")),
-    }
+    };
+    (resp, resp_payload, out_fd)
 }
 
 fn dispatch_resource_op(
     guard: &mut VulkanHost,
     req: &MvhReq,
-    fd: Option<std::os::fd::OwnedFd>,
+    fd: Option<OwnedFd>,
     payload: &[u8],
 ) -> Result<(MvhResp, Vec<u8>), String> {
     match req.op {
@@ -263,10 +272,11 @@ fn dispatch_resource_op(
             Ok((MvhResp::ok(u64::from(removed), 0), Vec::new()))
         }
         OP_NEW_TEXTURE => {
+            let iosurface_id = u32::try_from(req.arg2).unwrap_or(0);
             let (ref_id, desc, assigned_idx) =
-                guard.new_texture(req.process_ref, payload, req.arg1 != 0)?;
+                guard.new_texture(req.process_ref, payload, req.arg1 != 0, iosurface_id)?;
             log_op(&format!(
-                "xsim-gpud new_texture process_ref={} ref={ref_id} idx={assigned_idx:?} pf={:?} {}x{}",
+                "xsim-gpud new_texture process_ref={} ref={ref_id} idx={assigned_idx:?} pf={:?} {}x{} iosurface={iosurface_id}",
                 req.process_ref, desc.pixel_format, desc.width, desc.height
             ));
             Ok((
@@ -496,6 +506,52 @@ fn dispatch_submit_command_buffer(
     ))
 }
 
+fn dispatch_get_presented_dmabuf(
+    guard: &VulkanHost,
+    req: &MvhReq,
+    out_fd: &mut Option<OwnedFd>,
+) -> (MvhResp, Vec<u8>) {
+    ok_or_err(
+        req,
+        match guard.export_presented_dmabuf() {
+            Ok((fd_opt, desc)) => {
+                *out_fd = fd_opt;
+                let seq = u64_le(&desc, 0).unwrap_or(0);
+                let has_fd = u64::from(out_fd.is_some());
+                let len = usize_to_u32(desc.len(), "dmabuf_desc").unwrap_or(56);
+                Ok((MvhResp::ok_payload(seq, has_fd, len), desc.to_vec()))
+            }
+            Err(e) => Err(e),
+        },
+    )
+}
+
+fn dispatch_present_iosurface(
+    guard: &mut VulkanHost,
+    req: &MvhReq,
+    payload: &[u8],
+    t_req: Option<Instant>,
+    lock_wait_us: u64,
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let t_op = t_req.map(|_| Instant::now());
+    let iosurface_id = u64_to_u32(req.arg0, "iosurface_id")?;
+    let (seq, gpu_direct, stats) =
+        guard.present_iosurface(iosurface_id, req.arg1, req.arg2, payload)?;
+    if let (Some(t0), Some(t1)) = (t_req, t_op) {
+        let (is_full, has_dmabuf, shm_queued, rect_bytes) = stats
+            .map_or((false, false, false, 0), |s| {
+                (s.is_full, s.has_dmabuf, s.shm_queued, s.rect_bytes)
+            });
+        log_line(&format!(
+            "FRAME_TRACE gpud_present ts_wall_us={} surface_id={iosurface_id} seq={seq} gpu_direct={gpu_direct} full={is_full} dmabuf={has_dmabuf} shm_queued={shm_queued} rect_bytes={rect_bytes} lock_wait_us={lock_wait_us} present_us={} total_us={}",
+            now_wall_us(),
+            elapsed_us(t1),
+            elapsed_us(t0),
+        ));
+    }
+    Ok((MvhResp::ok(seq, u64::from(gpu_direct)), Vec::new()))
+}
+
 fn handle_client(mut stream: UnixStream, host: &Arc<Mutex<VulkanHost>>, shutdown: &AtomicBool) {
     if let Err(e) = stream.set_read_timeout(Some(Duration::from_millis(200))) {
         log_line(&format!("xsim-gpud client set_read_timeout failed: {e}"));
@@ -504,8 +560,13 @@ fn handle_client(mut stream: UnixStream, host: &Arc<Mutex<VulkanHost>>, shutdown
     while !shutdown.load(Ordering::Acquire) {
         match recv_req(&mut stream) {
             Ok(Some((req, fd, payload))) => {
-                let (resp, resp_payload) = dispatch_request(host, &req, fd, &payload);
-                if let Err(e) = send_resp(&mut stream, &resp, &resp_payload) {
+                let (resp, resp_payload, resp_fd) = dispatch_request(host, &req, fd, &payload);
+                if let Err(e) = send_resp_with_fd(
+                    &mut stream,
+                    &resp,
+                    &resp_payload,
+                    resp_fd.as_ref().map(AsRawFd::as_raw_fd),
+                ) {
                     log_line(&format!("xsim-gpud client send_resp failed: {e}"));
                     break;
                 }
@@ -551,7 +612,13 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
     FRAME_TRACE.store(args.frame_trace, Ordering::Relaxed);
     install_signal_handlers()?;
 
-    let host = VulkanHost::open(args.cache_dir.clone(), args.backend, args.max_in_flight)?;
+    let host = VulkanHost::open(
+        args.cache_dir.clone(),
+        args.backend,
+        args.max_in_flight,
+        args.shm_path.clone(),
+        args.display_socket.clone(),
+    )?;
     let summary = host.device_summary().clone();
     let max_tg_mem = host.max_threadgroup_memory_length();
     let wg = host.max_compute_workgroup_size();
@@ -626,7 +693,6 @@ mod tests {
     use crate::config::BackendPreference;
     use crate::protocol::{MVH_MAGIC, RESP_SIZE, create_memfd_with_bytes, send_req_with_fds};
     use std::io::Read;
-    use std::os::fd::AsRawFd;
 
     fn read_resp(stream: &mut UnixStream) -> (MvhResp, Vec<u8>) {
         let mut hdr = [0u8; RESP_SIZE];
@@ -643,7 +709,8 @@ mod tests {
 
     fn spawn_test_server() -> (Arc<Mutex<VulkanHost>>, UnixStream, JoinHandle<()>) {
         let host = Arc::new(Mutex::new(
-            VulkanHost::open(None, BackendPreference::Lavapipe, 4).expect("VulkanHost::open"),
+            VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None)
+                .expect("VulkanHost::open"),
         ));
         let shutdown = Arc::new(AtomicBool::new(false));
         let (server_stream, client_stream) = UnixStream::pair().expect("pair");

@@ -12,7 +12,7 @@ pub const MAX_IN_FLIGHT_SUBMITS: u8 = 16;
 pub const DEFAULT_MAX_IN_FLIGHT_SUBMITS: u8 = 4;
 
 /// Usage banner returned for `--help` and CLI parsing failures.
-pub const DAEMON_USAGE: &str = "Usage: xsim-gpud --socket <path> [--cache-dir <path>] [--backend auto|hardware|lavapipe] [--max-in-flight <1..=16>] [--quiet] [--frame-trace]";
+pub const DAEMON_USAGE: &str = "Usage: xsim-gpud --socket <path> [--cache-dir <path>] [--shm-path <path>] [--display-socket <path>] [--backend auto|hardware|lavapipe] [--max-in-flight <1..=16>] [--quiet] [--frame-trace]";
 
 /// Vulkan execution and backing allocation strategy for `xsim-gpud`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +90,8 @@ pub struct DeviceSummary {
 pub struct DaemonArgs {
     pub socket_path: PathBuf,
     pub cache_dir: Option<PathBuf>,
+    pub shm_path: Option<PathBuf>,
+    pub display_socket: Option<PathBuf>,
     pub backend: BackendPreference,
     pub max_in_flight: u8,
     pub quiet: bool,
@@ -211,6 +213,8 @@ where
     let mut iter = args.into_iter().map(Into::into);
     let mut socket_path: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut shm_path: Option<PathBuf> = None;
+    let mut display_socket: Option<PathBuf> = None;
     let mut backend = BackendPreference::Auto;
     let mut max_in_flight = DEFAULT_MAX_IN_FLIGHT_SUBMITS;
     let mut quiet = env_quiet;
@@ -222,6 +226,15 @@ where
             "--socket" => socket_path = Some(PathBuf::from(next_arg_value(&mut iter, "--socket")?)),
             "--cache-dir" => {
                 cache_dir = Some(PathBuf::from(next_arg_value(&mut iter, "--cache-dir")?));
+            }
+            "--shm-path" => {
+                shm_path = Some(PathBuf::from(next_arg_value(&mut iter, "--shm-path")?));
+            }
+            "--display-socket" => {
+                display_socket = Some(PathBuf::from(next_arg_value(
+                    &mut iter,
+                    "--display-socket",
+                )?));
             }
             "--backend" => {
                 let val = next_arg_value(&mut iter, "--backend")?;
@@ -245,6 +258,8 @@ where
     Ok(DaemonArgs {
         socket_path,
         cache_dir,
+        shm_path: shm_path.filter(|p| !p.as_os_str().is_empty()),
+        display_socket: display_socket.filter(|p| !p.as_os_str().is_empty()),
         backend,
         max_in_flight,
         quiet,
@@ -291,6 +306,8 @@ mod tests {
         assert_eq!(plain.max_in_flight, DEFAULT_MAX_IN_FLIGHT_SUBMITS);
         assert!(!plain.quiet);
         assert!(!plain.frame_trace);
+        assert_eq!(plain.shm_path, None);
+        assert_eq!(plain.display_socket, None);
 
         let custom = parse_daemon_args(
             [
@@ -298,6 +315,10 @@ mod tests {
                 "/tmp/gpud.sock",
                 "--cache-dir",
                 "/tmp/cache",
+                "--shm-path",
+                "/tmp/frames.shm",
+                "--display-socket",
+                "/tmp/display.sock",
                 "--backend",
                 "hardware",
                 "--max-in-flight",
@@ -314,6 +335,11 @@ mod tests {
         assert!(custom.quiet);
         assert!(custom.frame_trace);
         assert_eq!(custom.cache_dir, Some(PathBuf::from("/tmp/cache")));
+        assert_eq!(custom.shm_path, Some(PathBuf::from("/tmp/frames.shm")));
+        assert_eq!(
+            custom.display_socket,
+            Some(PathBuf::from("/tmp/display.sock"))
+        );
 
         let env_inherited =
             parse_daemon_args(["--socket", "/tmp/gpud.sock"], true, true).expect("env flags");

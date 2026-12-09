@@ -5,6 +5,7 @@
  * Unsupported composition fails explicitly instead of acknowledging. SFB's
  * receive-right fence is released only after the synchronous pixel copy. */
 #include "iosurface_export.h"
+#include "metal_vulkan_ipc.h"
 #include "protocol.h"
 #include <stdint.h>
 
@@ -42,6 +43,115 @@ extern int mach_port_request_notification(uint32_t, uint32_t, int, uint32_t,
 extern int getpid(void);
 extern const char *getenv(const char *);
 extern int clock_gettime(int, void *);
+extern long read(int, void *, unsigned long);
+extern long write(int, const void *, unsigned long);
+extern int *__error(void);
+extern void *memset(void *, int, unsigned long);
+extern void *memcpy(void *, const void *, unsigned long);
+
+static int g_gpud_fd = -1;
+static unsigned g_gpud_retry_cooldown = 0;
+
+static int gpud_rw_fd(int fd, void *buf, unsigned long len, int is_write)
+{
+    unsigned char *p = (unsigned char *)buf;
+    unsigned long off = 0;
+    while (off < len) {
+        long n = is_write ? write(fd, p + off, len - off) : read(fd, p + off, len - off);
+        if (n < 0 && *__error() == 4) continue; /* Darwin EINTR */
+        if (n <= 0) return -1;
+        off += (unsigned long)n;
+    }
+    return 0;
+}
+
+static void gpud_close_conn(void)
+{
+    if (g_gpud_fd >= 0) {
+        close(g_gpud_fd);
+        g_gpud_fd = -1;
+    }
+}
+
+static int gpud_present_iosurface(const char *sock_path,
+                                  uint32_t surface_id,
+                                  uint64_t seq,
+                                  uint32_t flags,
+                                  uint32_t pixel_format,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  uint32_t stride,
+                                  uint32_t pres_flags,
+                                  const uint32_t rect0[4],
+                                  const uint32_t rect1[4],
+                                  int *out_gpu_direct)
+{
+    if (out_gpu_direct) *out_gpu_direct = 0;
+    if (!sock_path || !sock_path[0]) return -1;
+    if (g_gpud_fd < 0) {
+        if (g_gpud_retry_cooldown > 0) {
+            --g_gpud_retry_cooldown;
+            return -1;
+        }
+        g_gpud_fd = xsim_display_connect(sock_path);
+        if (g_gpud_fd < 0) {
+            g_gpud_retry_cooldown = 60u;
+            return -1;
+        }
+    }
+
+    struct XsimMvhReq req;
+    memset(&req, 0, sizeof(req));
+    req.magic = XSIM_MVH_MAGIC;
+    req.op = XSIM_MVH_OP_PRESENT_IOSURFACE;
+    req.process_ref = 0;
+    req.arg0 = (uint64_t)surface_id;
+    req.arg1 = seq;
+    req.arg2 = ((uint64_t)pixel_format << 32) | (uint64_t)flags;
+    req.flags = XSIM_MVH_FLAG_INLINE_BYTES;
+    req.payload_len = 48u;
+
+    unsigned char payload[48];
+    xsim_write_u32(payload + 0, width);
+    xsim_write_u32(payload + 4, height);
+    xsim_write_u32(payload + 8, stride);
+    xsim_write_u32(payload + 12, pres_flags);
+    for (unsigned i = 0; i < 4; ++i) {
+        xsim_write_u32(payload + 16u + i * 4u, rect0[i]);
+        xsim_write_u32(payload + 32u + i * 4u, rect1[i]);
+    }
+
+    unsigned char wire[sizeof(req) + sizeof(payload)];
+    memcpy(wire, &req, sizeof(req));
+    memcpy(wire + sizeof(req), payload, sizeof(payload));
+    if (gpud_rw_fd(g_gpud_fd, wire, sizeof(wire), 1) != 0) {
+        gpud_close_conn();
+        g_gpud_retry_cooldown = 60u;
+        return -1;
+    }
+
+    struct XsimMvhResp resp;
+    memset(&resp, 0, sizeof(resp));
+    if (gpud_rw_fd(g_gpud_fd, &resp, sizeof(resp), 0) != 0 || resp.magic != XSIM_MVH_MAGIC) {
+        gpud_close_conn();
+        g_gpud_retry_cooldown = 60u;
+        return -1;
+    }
+    uint32_t rem = resp.payload_len;
+    unsigned char drain[256];
+    while (rem > 0) {
+        uint32_t chunk = rem < (uint32_t)sizeof(drain) ? rem : (uint32_t)sizeof(drain);
+        if (gpud_rw_fd(g_gpud_fd, drain, chunk, 0) != 0) {
+            gpud_close_conn();
+            g_gpud_retry_cooldown = 60u;
+            return -1;
+        }
+        rem -= chunk;
+    }
+    if (resp.status != 0) return -2;
+    if (out_gpu_direct) *out_gpu_direct = (resp.value1 != 0) ? 1 : 0;
+    return 0;
+}
 
 #define XSIM_DARWIN_CLOCK_REALTIME  0
 
@@ -179,16 +289,20 @@ static void send_present_callback(const struct AppleSFB *api,
                                   uint64_t orig_seq,
                                   uint64_t orig_timestamp,
                                   long refresh_centihz,
+                                  uint64_t *vsync_anchor_ns,
                                   int traceOrigin)
 {
     if (!api->presentCallback || !callbackPort || !swapchainID) return;
     void *cb_msg = api->create(12, session);
     if (!cb_msg) return;
-    uint64_t present_ns = mach_absolute_time();
-    if (orig_timestamp > present_ns) present_ns = orig_timestamp;
+    uint64_t now_ns = mach_absolute_time();
+    uint64_t base_ns = orig_timestamp > now_ns ? orig_timestamp : now_ns;
     uint64_t period_ns = refresh_centihz > 0
         ? (100000000000ULL / (uint64_t)refresh_centihz)
         : 16666667ULL;
+    uint64_t anchor = (vsync_anchor_ns && *vsync_anchor_ns) ? *vsync_anchor_ns : base_ns;
+    if (vsync_anchor_ns && !*vsync_anchor_ns) *vsync_anchor_ns = anchor;
+    uint64_t present_ns = anchor + ((base_ns - anchor) / period_ns) * period_ns;
     uint64_t deadline_ns = present_ns + period_ns;
     unsigned char cb28[28];
     xsim_write_u64(cb28 + 0, orig_seq);
@@ -289,17 +403,100 @@ static void add_display(struct AppleSFB *api, void *reply, const char *name, uin
  * rendering connection. Session UUIDs and callback lifetimes must be separate;
  * a query connection neither replaces nor acquires the current swapchain. */
 #define SFB_CLIENT_LIMIT 16u
+#define SFB_SURFACE_CACHE_SIZE 16u
+struct SFBSurfaceEntry {
+    uint32_t port;
+    uint32_t surface_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t format;
+    xsim_iosurface_ref surface;
+};
+
 struct SFBClient {
     unsigned char session[16];
     uint32_t callbackPort, swapchainID;
     struct xsim_frame_canvas canvas;
+    struct SFBSurfaceEntry surface_cache[SFB_SURFACE_CACHE_SIZE];
+    unsigned surface_cache_next;
+    uint64_t vsync_anchor_ns;
+    int gpud_seeded;
 };
+
+static void clear_surface_cache(struct SFBClient *client)
+{
+    if (!client) return;
+    for (unsigned i = 0; i < SFB_SURFACE_CACHE_SIZE; ++i) {
+        if (client->surface_cache[i].surface) {
+            CFRelease(client->surface_cache[i].surface);
+            memset(&client->surface_cache[i], 0, sizeof(client->surface_cache[i]));
+        }
+    }
+    client->surface_cache_next = 0;
+    client->gpud_seeded = 0;
+}
+
+static void cleanup_all_clients(struct SFBClient *clients)
+{
+    for (unsigned i = 0; i < SFB_CLIENT_LIMIT; ++i) {
+        clear_surface_cache(&clients[i]);
+        xsim_display_clear_canvas(&clients[i].canvas);
+    }
+    gpud_close_conn();
+}
+
+static const struct SFBSurfaceEntry *lookup_cached_surface(struct SFBClient *client,
+                                                           uint32_t surfacePort)
+{
+    if (!client || !surfacePort) return 0;
+    unsigned free_slot = SFB_SURFACE_CACHE_SIZE;
+    for (unsigned i = 0; i < SFB_SURFACE_CACHE_SIZE; ++i) {
+        struct SFBSurfaceEntry *e = &client->surface_cache[i];
+        if (!e->surface) {
+            if (free_slot == SFB_SURFACE_CACHE_SIZE) free_slot = i;
+            continue;
+        }
+        if (e->port == surfacePort) {
+            uint32_t ptype = 0;
+            if (mach_port_type(mach_task_self_, surfacePort, &ptype) == 0 && !(ptype & 0x00100000u)) {
+                return e;
+            }
+            CFRelease(e->surface);
+            memset(e, 0, sizeof(*e));
+            if (free_slot == SFB_SURFACE_CACHE_SIZE) free_slot = i;
+        }
+    }
+    xsim_iosurface_ref surface = IOSurfaceLookupFromMachPort(surfacePort);
+    if (!surface) return 0;
+    if (free_slot == SFB_SURFACE_CACHE_SIZE) {
+        free_slot = client->surface_cache_next % SFB_SURFACE_CACHE_SIZE;
+        ++client->surface_cache_next;
+        if (client->surface_cache[free_slot].surface) {
+            CFRelease(client->surface_cache[free_slot].surface);
+        }
+    }
+    struct SFBSurfaceEntry *dst = &client->surface_cache[free_slot];
+    dst->port = surfacePort;
+    dst->surface_id = IOSurfaceGetID(surface);
+    dst->width = (uint32_t)IOSurfaceGetWidth(surface);
+    dst->height = (uint32_t)IOSurfaceGetHeight(surface);
+    dst->stride = (uint32_t)IOSurfaceGetBytesPerRow(surface);
+    dst->format = IOSurfaceGetPixelFormat(surface);
+    dst->surface = surface;
+    return dst;
+}
 
 static int reap_clients(struct SFBClient *clients)
 {
-    for (unsigned i = 0; i < SFB_CLIENT_LIMIT; ++i)
-        if (reap_client(&clients[i].callbackPort, &clients[i].swapchainID, &clients[i].canvas) < 0)
-            return -1;
+    for (unsigned i = 0; i < SFB_CLIENT_LIMIT; ++i) {
+        int r = reap_client(&clients[i].callbackPort, &clients[i].swapchainID, &clients[i].canvas);
+        if (r < 0) return -1;
+        if (r > 0) {
+            clear_surface_cache(&clients[i]);
+            clients[i].vsync_anchor_ns = 0;
+        }
+    }
     return 0;
 }
 
@@ -316,6 +513,7 @@ int main(int argc, char **argv)
     const char *ft = getenv("XSIM_FRAME_TRACE");
     int frameTrace = ft && ft[0] == '1' && !ft[1];
     if (frameTrace) xsim_display_set_export_trace(1);
+    const char *gpudSocket = getenv("XSIM_METAL_VULKAN_SOCKET");
     if (argc < 4) {
         printf("Usage: sfb-listener <Mach-service> <Darling-viewer-socket> "
                "--diagnostic|--runtime [--frames N] [--apple-library PATH] "
@@ -405,6 +603,7 @@ int main(int argc, char **argv)
         mach_msg_destroy(bytes);
         if (result < 0) return 6;
         if (limit && frames >= (uint64_t)limit && !any_client(clients)) {
+            cleanup_all_clients(clients);
             close(fd); printf("Apple SFB client teardown observed\n"); return 0;
         }
         continue;
@@ -497,6 +696,10 @@ int main(int argc, char **argv)
                 /* An already dead name cannot acquire a dead-name request
                  * (XNU ipc_right.c:587-622). Do not acknowledge that client. */
                 int retired = reap_client(&client->callbackPort, &client->swapchainID, &client->canvas);
+                if (retired > 0) {
+                    clear_surface_cache(client);
+                    client->vsync_anchor_ns = 0;
+                }
                 if (!retired) { mach_port_deallocate(mach_task_self_, client->callbackPort); client->callbackPort = 0; }
                 if (retired < 0) return 6;
                 refuse(&api, bytes, reply, 45, "Could not watch the SFB callback port");
@@ -522,6 +725,7 @@ int main(int argc, char **argv)
                 }
                 client->swapchainID = 0;
                 xsim_display_clear_canvas(&client->canvas);
+                clear_surface_cache(client);
                 printf("Apple SFB swapchain destroyed\n"); fflush(0);
                 offset += length;
                 continue;
@@ -541,6 +745,8 @@ int main(int argc, char **argv)
             if (!nextSwapchainID) return 6;
             client->swapchainID = nextSwapchainID++;
             xsim_display_clear_canvas(&client->canvas);
+            clear_surface_cache(client);
+            client->vsync_anchor_ns = 0;
             xsim_write_u32(swapchain + 12, client->swapchainID);
             xsim_write_u32(swapchain + 16, XSIM_FRAME_BGRA);
             api.swapchain(reply, swapchain);
@@ -572,8 +778,8 @@ int main(int argc, char **argv)
             if (index >= descriptors || bytes[28 + index * 12 + 11] != 0) return 6;
             uint32_t surfacePort = xsim_read_u32(bytes + 28 + index * 12);
             uint64_t tLookup0 = frameTrace ? xsim_now_mono_us() : 0;
-            xsim_iosurface_ref surface = IOSurfaceLookupFromMachPort(surfacePort);
-            if (!surface) {
+            const struct SFBSurfaceEntry *cached = lookup_cached_surface(client, surfacePort);
+            if (!cached) {
                 printf("Presented IOSurface lookup failed: stage=lookup surface_port=%u sequence=%llu; refusing request\n",
                        surfacePort, (unsigned long long)xsim_read_u64(data)); fflush(0);
                 if (reply) refuse(&api, bytes, reply, 5, "Presented IOSurface lookup failed");
@@ -581,9 +787,10 @@ int main(int argc, char **argv)
                 refused = 1;
                 break;
             }
-            uint32_t width = (uint32_t)IOSurfaceGetWidth(surface);
-            uint32_t height = (uint32_t)IOSurfaceGetHeight(surface);
-            unsigned long stride = IOSurfaceGetBytesPerRow(surface);
+            xsim_iosurface_ref surface = cached->surface;
+            uint32_t width = cached->width;
+            uint32_t height = cached->height;
+            unsigned long stride = (unsigned long)cached->stride;
             if (frameTrace) {
                 lookupUs = xsim_us_diff(tLookup0, xsim_now_mono_us());
                 presWidth = width;
@@ -593,29 +800,56 @@ int main(int argc, char **argv)
             if (traceOrigin) {
                 printf("SFB presentation surface: host_pid=%d sequence=%llu surface_port=%u surface_id=%u width=%u height=%u stride=%lu format=0x%x\n",
                        getpid(), (unsigned long long)xsim_read_u64(data), surfacePort,
-                        IOSurfaceGetID(surface), width, height, stride,
-                        IOSurfaceGetPixelFormat(surface)); fflush(0);
+                        cached->surface_id, width, height, stride,
+                        cached->format); fflush(0);
             }
             uint32_t rect0[4], rect1[4];
             for (unsigned j = 0; j < 4; ++j) {
                 rect0[j] = xsim_read_u32(data + 24 + 4 * j);
                 rect1[j] = xsim_read_u32(data + 40 + 4 * j);
             }
-            origin.surface_id = IOSurfaceGetID(surface);
+            origin.surface_id = cached->surface_id;
             origin.original_sequence = xsim_read_u64(data);
             origin.timestamp = xsim_read_u64(data + 8);
             origin.presentation_flags = xsim_read_u64(data + 16);
             uint64_t tExport0 = frameTrace ? xsim_now_mono_us() : 0;
-            status = xsim_display_send_surface_identity_observed(fd, surface, frames + 1, flags,
-                &client->canvas, rect0, rect1, origin.presentation_flags,
-                traceOrigin ? report_frame : 0, &origin);
-            CFRelease(surface);
+            int gpuDirect = 0;
+            if (!traceOrigin && gpudSocket && gpudSocket[0]) {
+                int gres = gpud_present_iosurface(
+                    gpudSocket, cached->surface_id, frames + 1, flags,
+                    cached->format, width, height, cached->stride,
+                    (uint32_t)origin.presentation_flags, rect0, rect1, &gpuDirect);
+                if (gres == 0 && gpuDirect) {
+                    status = 0;
+                    client->gpud_seeded = 1;
+                }
+            }
+            if (!gpuDirect) {
+                uint32_t fullRect[4] = {0u, 0u, width, height};
+                const uint32_t *cpuRect0 = rect0;
+                const uint32_t *cpuRect1 = rect1;
+                if (client->gpud_seeded && !client->canvas.pixels) {
+                    cpuRect0 = fullRect;
+                    cpuRect1 = fullRect;
+                }
+                status = xsim_display_send_surface_identity_observed(fd, surface, frames + 1, flags,
+                    &client->canvas, cpuRect0, cpuRect1, origin.presentation_flags,
+                    traceOrigin ? report_frame : 0, &origin);
+            }
             if (frameTrace) {
                 exportUs = xsim_us_diff(tExport0, xsim_now_mono_us());
-                xsim_display_get_last_export_timing(&exportCopyUs, &exportSendUs, &exportSha256Us);
+                if (!gpuDirect) {
+                    xsim_display_get_last_export_timing(&exportCopyUs, &exportSendUs, &exportSha256Us);
+                } else {
+                    exportCopyUs = 0;
+                    exportSendUs = 0;
+                    exportSha256Us = 0;
+                }
             }
-            printf("Apple SimFramebuffer presentation exported: %d\n", status);
-            fflush(0);
+            if (status != 0 || traceOrigin) {
+                printf("Apple SimFramebuffer presentation exported: %d\n", status);
+                fflush(0);
+            }
             if (status == XSIM_IDENTITY_REJECTED) {
                 /* No transport bytes were written. Refuse only this request;
                  * destroying its received descriptors also releases its fence. */
@@ -654,7 +888,8 @@ int main(int argc, char **argv)
     if (presentations && client && client->callbackPort && client->swapchainID) {
         uint64_t tCb0 = frameTrace ? xsim_now_mono_us() : 0;
         send_present_callback(&api, client->session, client->callbackPort, client->swapchainID,
-                              origin.original_sequence, origin.timestamp, refresh, traceOrigin);
+                              origin.original_sequence, origin.timestamp, refresh,
+                              &client->vsync_anchor_ns, traceOrigin);
         if (frameTrace) cbUs = xsim_us_diff(tCb0, xsim_now_mono_us());
     }
     if (frameTrace && presentations) {
@@ -685,6 +920,7 @@ int main(int argc, char **argv)
                diagnosticFencePort, query, portType); fflush(0);
     }
     if (limit && frames >= (uint64_t)limit && !any_client(clients)) {
+        cleanup_all_clients(clients);
         close(fd); return 0;
     }
     }

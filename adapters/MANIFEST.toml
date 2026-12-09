@@ -55,7 +55,7 @@ sha256 = "fb9c5547368cb2738819b551a8955a849db7370f9f3f00073a345a0494fbf45c"
 [[files]]
 path = "display/identity_rect.h"
 group = "display"
-sha256 = "7749d13801e334ebbdbc18cdaa5a5a03d283d1fca0507ba909a5609c37fdcb36"
+sha256 = "544dca33bbe07a9f1e7c6ca6e4a12c5e119b5334c60c3f7bb50417e8561d178e"
 
 [[files]]
 path = "display/indigo_input_bridge.c"
@@ -125,12 +125,12 @@ sha256 = "7678d2239d4bbeefcaa8b531b814c26824078760bd84dc6a4a3b1ab96a7488fa"
 [[files]]
 path = "display/metal_sim_server.c"
 group = "display"
-sha256 = "865a9fafd1349e18b29d384004226d7c3ca6870e7f7a5f1f83e68ed7e7e6fc15"
+sha256 = "1e1baf79dcb1ce216eb1971184c7b705fb7ac76c4e22d49bd3735aa1ab825fc1"
 
 [[files]]
 path = "display/metal_vulkan_ipc.h"
 group = "display"
-sha256 = "378f92ddc467a2cf4f5060f2b472d7c492239cc8770c3d60afd9f286a249ed71"
+sha256 = "fb8a2b9e82bc1c69707f9104b2b77985f6aab853f45735c965c30a5b08c0ba92"
 
 [[files]]
 path = "display/protocol.h"
@@ -150,7 +150,7 @@ sha256 = "f282f3728189a2a5d5bab9c0d44ba1df50c49aad07f0343a7865d888ec1a0185"
 [[files]]
 path = "display/sfb_listener.c"
 group = "display"
-sha256 = "6548b8664ba4add36238c98e55f6c339cc8886d6cad2b7d3e07c8d81c5dc937d"
+sha256 = "2a83568b6f5ddeb45bee2eb8d1959e6a3c009e680df53621abec9c72e88e628b"
 
 [[files]]
 path = "display/spawn_stdio_sim.c"

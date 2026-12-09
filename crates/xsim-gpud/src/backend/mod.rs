@@ -5,7 +5,7 @@ mod state;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -18,11 +18,11 @@ use metal2vulkan_runtime::{
     TextureLevelQuery, TextureType, TextureUsage,
 };
 
-pub(crate) use state::ProcessState;
 use state::{
     HostedBuffer, HostedComputePipeline, HostedFunction, HostedRenderPipeline, HostedSampler,
-    HostedTexture, IndexPool, alloc_constexpr_samplers, release_sampler_indices, wait_verify_cb,
+    HostedTexture, IndexPool, alloc_constexpr_samplers, release_sampler_indices,
 };
+pub(crate) use state::{ProcessState, wait_verify_cb};
 
 pub use decode::{
     TextureViewExReq, decode_depth_stencil_descriptor, decode_sampler_descriptor,
@@ -30,6 +30,7 @@ pub use decode::{
 };
 
 use crate::config::{BackendPreference, DeviceSummary, MAX_IN_FLIGHT_SUBMITS, VulkanBackend};
+use crate::display::{DMABUF_DESC_LEN, DisplayPresenter, PresentStats};
 use crate::protocol::{MAX_RESP_PAYLOAD, MmapShared};
 use crate::wire::slice_checked;
 
@@ -98,6 +99,9 @@ const fn device_type_label(device_type: vk::PhysicalDeviceType) -> &'static str 
 /// Host `metal2vulkan-runtime` state backed by Vulkan (`NVIDIA` hardware or Mesa `lavapipe`).
 pub struct VulkanHost {
     processes: BTreeMap<u64, ProcessState>,
+    iosurface_owners: BTreeMap<u32, (u64, u32)>,
+    presented_iosurfaces: BTreeSet<u32>,
+    display: DisplayPresenter,
     device: Device,
     instance: Instance,
     _texture_grant: metal2vulkan_runtime::IndexGrant,
@@ -172,6 +176,8 @@ impl VulkanHost {
         cache_dir: Option<PathBuf>,
         backend_pref: BackendPreference,
         max_in_flight: u8,
+        shm_path: Option<PathBuf>,
+        display_socket: Option<PathBuf>,
     ) -> Result<Self, String> {
         if max_in_flight == 0 || max_in_flight > MAX_IN_FLIGHT_SUBMITS {
             return Err(format!(
@@ -216,9 +222,13 @@ impl VulkanHost {
             .map_err(|e| format!("grant_indices(Sampler) failed: {e}"))?;
         let texture_indices = IndexPool::new(texture_grant);
         let sampler_indices = IndexPool::new(sampler_grant);
+        let display = DisplayPresenter::new(device.clone(), shm_path, display_socket)?;
 
         Ok(Self {
             processes: BTreeMap::new(),
+            iosurface_owners: BTreeMap::new(),
+            presented_iosurfaces: BTreeSet::new(),
+            display,
             device,
             instance,
             _texture_grant: texture_grant,
@@ -288,6 +298,8 @@ impl VulkanHost {
             )
             .collect();
         drop(proc);
+        self.iosurface_owners
+            .retain(|_, &mut (owner_proc, _)| owner_proc != pref);
         for idx in tex_indices {
             self.texture_indices.release(idx);
         }
@@ -469,6 +481,7 @@ impl VulkanHost {
         process_ref: u64,
         raw_desc: &[u8],
         is_iosurface: bool,
+        iosurface_id: u32,
     ) -> Result<(u32, TextureDescriptor, Option<u32>), String> {
         if !self.processes.contains_key(&process_ref) {
             return Err(format!("unknown process_ref {process_ref}"));
@@ -519,8 +532,13 @@ impl VulkanHost {
                 index: assigned_idx,
                 descriptor: desc,
                 parent_ref: None,
+                iosurface_id: if is_iosurface { iosurface_id } else { 0 },
             },
         );
+        if is_iosurface && iosurface_id != 0 {
+            self.iosurface_owners
+                .insert(iosurface_id, (process_ref, ref_id));
+        }
         Ok((ref_id, desc, assigned_idx))
     }
 
@@ -596,6 +614,7 @@ impl VulkanHost {
                 index: idx,
                 descriptor: desc,
                 parent_ref: Some(base_tex_ref),
+                iosurface_id: 0,
             },
         );
         Ok((ref_id, idx, desc))
@@ -755,7 +774,11 @@ impl VulkanHost {
         let encode_us = u64::try_from(t_encode.elapsed().as_micros()).unwrap_or(u64::MAX);
 
         let dedup_bufs = dedup_refs(report.gpu_written_buffers);
-        let dedup_tex = dedup_textures_with_parents(proc, &report.gpu_written_textures);
+        let dedup_tex = filter_presented_textures(
+            proc,
+            &self.presented_iosurfaces,
+            dedup_textures_with_parents(proc, &report.gpu_written_textures),
+        );
         let counts = [report.passes, report.draws, report.blits, report.dispatches];
         let needs_immediate_writeback = dedup_bufs.iter().any(|r| {
             proc.buffers
@@ -1115,9 +1138,16 @@ impl VulkanHost {
             1001 => {
                 if let Some(hosted) = obj_id.and_then(|id| proc.textures.remove(&id)) {
                     let idx = hosted.index;
+                    let surface_id = hosted.iosurface_id;
+                    let target = obj_id.unwrap_or(0);
                     drop(hosted);
                     if let Some(i) = idx {
                         self.texture_indices.release(i);
+                    }
+                    if surface_id != 0
+                        && self.iosurface_owners.get(&surface_id) == Some(&(process_ref, target))
+                    {
+                        self.iosurface_owners.remove(&surface_id);
                     }
                     Ok(true)
                 } else {
@@ -1206,12 +1236,56 @@ impl VulkanHost {
         }
     }
 
+    /// Present one `IOSurface` directly from its owning GPU texture to `GpuCanvas` + async `frames.shm`.
+    ///
+    /// # Errors
+    /// Returns an error if request geometry is invalid or GPU encoding fails.
+    pub fn present_iosurface(
+        &mut self,
+        iosurface_id: u32,
+        seq: u64,
+        arg2: u64,
+        payload: &[u8],
+    ) -> Result<(u64, u32, Option<PresentStats>), String> {
+        let req = DisplayPresenter::decode_present_req(seq, arg2, payload)?;
+        if iosurface_id == 0 {
+            return Ok((seq, 0, None));
+        }
+        self.presented_iosurfaces.insert(iosurface_id);
+        let Some(&(owner_proc, owner_tex)) = self.iosurface_owners.get(&iosurface_id) else {
+            return Ok((seq, 0, None));
+        };
+        let Some(src_tex) = self
+            .processes
+            .get(&owner_proc)
+            .and_then(|p| p.textures.get(&owner_tex))
+            .map(|h| h.texture.clone())
+        else {
+            self.iosurface_owners.remove(&iosurface_id);
+            return Ok((seq, 0, None));
+        };
+        let stats = self.display.present_iosurface(&src_tex, &req)?;
+        Ok((seq, 1, Some(stats)))
+    }
+
+    /// Snapshot latest presented `dma-buf` metadata and duplicate its FD for `xsim-viewer`.
+    ///
+    /// # Errors
+    /// Returns an error if FD duplication fails.
+    pub fn export_presented_dmabuf(
+        &self,
+    ) -> Result<(Option<OwnedFd>, [u8; DMABUF_DESC_LEN]), String> {
+        self.display.export_presented_dmabuf()
+    }
+
     /// Drain pending GPU work, quiesce the Vulkan device, and tear down cleanly.
     pub fn shutdown(mut self) -> bool {
         for proc in self.processes.values_mut() {
             drain_best_effort(proc);
         }
         self.processes.clear();
+        self.iosurface_owners.clear();
+        self.display.shutdown();
         let idle = self.device.quiesce(Duration::from_secs(5));
         if !idle {
             #[expect(
@@ -1223,11 +1297,13 @@ impl VulkanHost {
         }
         let Self {
             processes,
+            display,
             device,
             instance,
             ..
         } = self;
         drop(processes);
+        drop(display);
         drop(device);
         let _ = instance.wait_until_devices_torn_down(Duration::from_secs(5));
         drop(instance);
@@ -1468,6 +1544,21 @@ fn dedup_refs(refs: Vec<u32>) -> Vec<u32> {
         }
     }
     out
+}
+
+fn filter_presented_textures(
+    proc: &ProcessState,
+    presented_iosurfaces: &BTreeSet<u32>,
+    tex_refs: Vec<u32>,
+) -> Vec<u32> {
+    tex_refs
+        .into_iter()
+        .filter(|tex_ref| {
+            !proc.textures.get(tex_ref).is_some_and(|t| {
+                t.iosurface_id != 0 && presented_iosurfaces.contains(&t.iosurface_id)
+            })
+        })
+        .collect()
 }
 
 fn dedup_textures_with_parents(proc: &ProcessState, tex_refs: &[u32]) -> Vec<u32> {

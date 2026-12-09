@@ -6,6 +6,11 @@
 pub mod app;
 #[forbid(unsafe_code)]
 pub mod config;
+#[expect(
+    unsafe_code,
+    reason = "SCM_RIGHTS recvmsg and fstat inode check for dma-buf IPC"
+)]
+pub mod dmabuf;
 #[forbid(unsafe_code)]
 pub mod input_client;
 #[forbid(unsafe_code)]
@@ -18,6 +23,7 @@ pub use config::{
     SwapchainPresentMode, VIEWER_USAGE, ViewerBackend, ViewerCliConfig, ViewportRect,
     parse_viewer_args,
 };
+pub use dmabuf::{DmaBufClient, DmaBufFrameDesc, DmaBufHandle};
 pub use shm::{PixelFormat, ShmFrameMeta, ShmRingReader};
 
 use std::fmt;

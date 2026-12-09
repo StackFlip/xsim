@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{PresentMode, TargetFpsTier, ViewerConfig, ViewerConfigError};
 
 /// CLI usage summary for `xsim viewer` and `xsim-viewer`.
-pub const VIEWER_USAGE: &str = "usage: xsim viewer [--shm-path <PATH>] [--serve-socket <PATH> | --serve-http <ADDR:PORT>] [--backend auto|hardware|lavapipe] [--fps-tier 30|60|120] [--present-mode mailbox|fifo] [--width <PX>] [--height <PX>] [--headless-bench <FRAMES>] [--exit-after-frames <N>] [--exit-after-ms <MS>] [--report-json <PATH>] [--quiet]";
+pub const VIEWER_USAGE: &str = "usage: xsim viewer [--shm-path <PATH>] [--gpud-socket <PATH>] [--serve-socket <PATH> | --serve-http <ADDR:PORT>] [--backend auto|hardware|lavapipe] [--fps-tier 30|60|120] [--present-mode mailbox|fifo] [--width <PX>] [--height <PX>] [--headless-bench <FRAMES>] [--exit-after-frames <N>] [--exit-after-ms <MS>] [--report-json <PATH>] [--quiet]";
 
 /// Default portrait desktop viewport width (matching `1170x2532` aspect ratio).
 pub const DEFAULT_WINDOW_WIDTH: u32 = 420;
@@ -145,6 +145,7 @@ fn scale_basis_points(delta: f64, span: f64) -> u16 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewerCliConfig {
     pub shm_path: Option<PathBuf>,
+    pub gpud_socket: Option<PathBuf>,
     pub serve_socket: Option<PathBuf>,
     pub serve_http: Option<SocketAddr>,
     pub backend: ViewerBackend,
@@ -163,6 +164,7 @@ impl Default for ViewerCliConfig {
     fn default() -> Self {
         Self {
             shm_path: None,
+            gpud_socket: None,
             serve_socket: None,
             serve_http: None,
             backend: ViewerBackend::Auto,
@@ -194,7 +196,10 @@ impl ViewerCliConfig {
             .serve_socket
             .clone()
             .unwrap_or_else(|| shm_dir.join("serve.sock"));
-        let gpud_socket = shm_dir.join("gpud.sock");
+        let gpud_socket = self
+            .gpud_socket
+            .clone()
+            .unwrap_or_else(|| shm_dir.join("gpud.sock"));
         let transport = if self.backend == ViewerBackend::Lavapipe {
             PresentMode::MemfdFallback
         } else {
@@ -221,6 +226,9 @@ impl ViewerCliConfig {
         }
         if let Some(path) = &self.shm_path {
             ensure_abs("--shm-path", path)?;
+        }
+        if let Some(path) = &self.gpud_socket {
+            ensure_abs("--gpud-socket", path)?;
         }
         if let Some(path) = &self.serve_socket {
             ensure_abs("--serve-socket", path)?;
@@ -265,6 +273,7 @@ fn apply_viewer_flag(
 ) -> Result<(), String> {
     match flag {
         "--shm-path" => cfg.shm_path = Some(PathBuf::from(next_val(flag, iter)?)),
+        "--gpud-socket" => cfg.gpud_socket = Some(PathBuf::from(next_val(flag, iter)?)),
         "--serve-socket" => cfg.serve_socket = Some(PathBuf::from(next_val(flag, iter)?)),
         "--serve-http" => cfg.serve_http = Some(parse_socket_addr(next_val(flag, iter)?)?),
         "--backend" => cfg.backend = parse_backend(next_val(flag, iter)?)?,

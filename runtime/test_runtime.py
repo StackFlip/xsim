@@ -894,6 +894,25 @@ class RuntimeUnitTests(unittest.TestCase):
         }
         self.assertNotIn("XSIM_FRAME_TRACE=1", default_svcs["sfb-listener"])
         self.assertNotIn("XSIM_FRAME_TRACE=1", default_svcs["metal-sim-server"])
+        self.assertIn(
+            "XSIM_METAL_VULKAN_SOCKET=/Volumes/SystemRoot/run/xsim/gpud.sock",
+            default_svcs["sfb-listener"],
+        )
+
+        no_gpu_svcs = {
+            name: env_list
+            for name, _, _, env_list, _ in in_container_boot.build_host_services_spec(
+                width=1170,
+                height=2532,
+                scale=3,
+                refresh_centihz=6000,
+                metal_socket_container=None,
+                frame_trace=False,
+            )
+        }
+        self.assertFalse(
+            any(item.startswith("XSIM_METAL_VULKAN_SOCKET=") for item in no_gpu_svcs["sfb-listener"])
+        )
 
         traced_svcs = {
             name: env_list

@@ -504,6 +504,8 @@ fn start_gpud_daemon(
         .try_clone()
         .map_err(|e| format!("clone gpud.log fd failed: {e}"))?;
     let gpud_sock = socket_dir.join("gpud.sock");
+    let shm_path = socket_dir.join("frames.shm");
+    let display_sock = socket_dir.join("display.sock");
     let backend = env_vars
         .get("XSIM_GPU_BACKEND")
         .map_or("auto", |v| v.trim());
@@ -512,6 +514,10 @@ fn start_gpud_daemon(
         gpud_sock.display().to_string(),
         "--cache-dir".to_owned(),
         layout.gpud_cache_dir.display().to_string(),
+        "--shm-path".to_owned(),
+        shm_path.display().to_string(),
+        "--display-socket".to_owned(),
+        display_sock.display().to_string(),
         "--backend".to_owned(),
         backend.to_owned(),
     ];

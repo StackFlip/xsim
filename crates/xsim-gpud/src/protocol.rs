@@ -28,9 +28,12 @@ pub const OP_TEXTURE_ALIGNMENT: u32 = 17;
 pub const OP_NEW_COMPUTE_PIPELINE: u32 = 18;
 pub const OP_NEW_TEXTURE_VIEW_EX: u32 = 19;
 pub const OP_NEW_FENCE: u32 = 20;
+pub const OP_PRESENT_IOSURFACE: u32 = 21;
+pub const OP_GET_PRESENTED_DMABUF: u32 = 22;
 
 pub const FLAG_HAS_SHMEM_FD: u32 = 1;
 pub const FLAG_INLINE_BYTES: u32 = 2;
+pub const FLAG_HAS_DMABUF_FD: u32 = 4;
 
 pub const MAX_INLINE_BYTES: u32 = 64 * 1024 * 1024;
 pub const MAX_RESP_PAYLOAD: usize = MAX_INLINE_BYTES as usize;
@@ -450,11 +453,16 @@ fn read_exact_mid_frame(stream: &mut UnixStream, buf: &mut [u8]) -> io::Result<(
     })
 }
 
-/// Write an `MvhResp` header and optional payload bytes to `stream`.
+/// Write an `MvhResp` header, optional `SCM_RIGHTS` fd, and optional payload bytes to `stream`.
 ///
 /// # Errors
 /// Returns `io::Error` if `payload` exceeds `MAX_RESP_PAYLOAD` or writing fails.
-pub fn send_resp(stream: &mut UnixStream, resp: &MvhResp, payload: &[u8]) -> io::Result<()> {
+pub fn send_resp_with_fd(
+    stream: &mut UnixStream,
+    resp: &MvhResp,
+    payload: &[u8],
+    fd: Option<RawFd>,
+) -> io::Result<()> {
     let Ok(payload_len) = u32::try_from(payload.len()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -472,9 +480,84 @@ pub fn send_resp(stream: &mut UnixStream, resp: &MvhResp, payload: &[u8]) -> io:
     }
     let mut header = *resp;
     header.payload_len = payload_len;
-    stream.write_all(&header.encode())?;
+    if fd.is_some() {
+        header.flags |= FLAG_HAS_DMABUF_FD;
+    } else {
+        header.flags &= !FLAG_HAS_DMABUF_FD;
+    }
+    let hdr_bytes = header.encode();
+    if let Some(raw_fd) = fd {
+        send_hdr_with_fd(stream, &hdr_bytes, raw_fd)?;
+    } else {
+        stream.write_all(&hdr_bytes)?;
+    }
     if !payload.is_empty() {
         stream.write_all(payload)?;
+    }
+    Ok(())
+}
+
+/// Write an `MvhResp` header and optional payload bytes to `stream`.
+///
+/// # Errors
+/// Returns `io::Error` if `payload` exceeds `MAX_RESP_PAYLOAD` or writing fails.
+pub fn send_resp(stream: &mut UnixStream, resp: &MvhResp, payload: &[u8]) -> io::Result<()> {
+    send_resp_with_fd(stream, resp, payload, None)
+}
+
+fn send_hdr_with_fd(
+    stream: &UnixStream,
+    hdr_bytes: &[u8; RESP_SIZE],
+    raw_fd: RawFd,
+) -> io::Result<()> {
+    let mut iov = libc::iovec {
+        iov_base: hdr_bytes.as_ptr().cast::<libc::c_void>().cast_mut(),
+        iov_len: hdr_bytes.len(),
+    };
+    let mut cmsg_buf = AlignedCmsgBuf::<64>::zeroed();
+    // SAFETY: `libc::msghdr` is C POD; zeroing initializes padding cleanly.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    let data_bytes = u32::try_from(size_of::<RawFd>()).unwrap_or(4);
+    msg.msg_control = cmsg_buf.bytes.as_mut_ptr().cast::<libc::c_void>();
+    // SAFETY: `CMSG_SPACE` accepts a constant `RawFd` byte size.
+    let space = unsafe { libc::CMSG_SPACE(data_bytes) };
+    msg.msg_controllen = usize::try_from(space).unwrap_or(0);
+    // SAFETY: `msg` holds `AlignedCmsgBuf::<64>` with valid length.
+    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+    if cmsg.is_null() {
+        return Err(io::Error::other("CMSG_FIRSTHDR returned null"));
+    }
+    // SAFETY: `CMSG_LEN` takes valid small `RawFd` byte size.
+    let cmsg_len = unsafe { libc::CMSG_LEN(data_bytes) };
+    // SAFETY: `cmsg` points within `AlignedCmsgBuf` storage.
+    let mut chdr = unsafe { *cmsg };
+    chdr.cmsg_level = libc::SOL_SOCKET;
+    chdr.cmsg_type = libc::SCM_RIGHTS;
+    chdr.cmsg_len = usize::try_from(cmsg_len).unwrap_or(0);
+    // SAFETY: `cmsg` is valid aligned writable `cmsghdr` storage.
+    unsafe { *cmsg = chdr };
+    // SAFETY: `cmsg` has at least `size_of::<RawFd>()` payload bytes.
+    let data_ptr = unsafe { libc::CMSG_DATA(cmsg) };
+    // SAFETY: `data_ptr` is valid for `size_of::<RawFd>()` bytes disjoint from `raw_fd`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&raw const raw_fd).cast::<u8>(),
+            data_ptr,
+            size_of::<RawFd>(),
+        );
+    }
+    // SAFETY: `stream` is open and `msg` points to stack buffers valid for `sendmsg`.
+    let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &raw const msg, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if usize::try_from(n).unwrap_or(0) != hdr_bytes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "short sendmsg writing response header",
+        ));
     }
     Ok(())
 }
@@ -931,5 +1014,41 @@ mod tests {
         let mmap = MmapShared::open(&fd, 4096, 1032).expect("mmap /dev/zero fallback");
         assert_eq!(mmap.len(), 4096);
         assert!(mmap.as_slice()[..1032].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn send_resp_with_fd_roundtrips_scm_rights_payload() {
+        let (mut tx, mut rx) = UnixStream::pair().expect("pair");
+        let memfd = create_memfd_with_bytes("resp-dmabuf", b"DMABUF_OK", 4096);
+        let resp = MvhResp::ok_payload(42, 1, 4);
+        send_resp_with_fd(&mut rx, &resp, b"ABCD", Some(memfd.as_raw_fd())).expect("send");
+        drop(memfd);
+
+        let mut hdr_buf = [0u8; RESP_SIZE];
+        let mut cmsg_buf = AlignedCmsgBuf::<128>::zeroed();
+        let mut iov = libc::iovec {
+            iov_base: hdr_buf.as_mut_ptr().cast::<libc::c_void>(),
+            iov_len: hdr_buf.len(),
+        };
+        // SAFETY: `msghdr` is POD.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &raw mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.bytes.as_mut_ptr().cast::<libc::c_void>();
+        msg.msg_controllen = cmsg_buf.bytes.len();
+        // SAFETY: `tx` is valid and buffers live across `recvmsg`.
+        let n = unsafe { libc::recvmsg(tx.as_raw_fd(), &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
+        assert_eq!(n, 32);
+        // SAFETY: `msg` was populated by `recvmsg`.
+        let fds = unsafe { extract_scm_rights_fds(&msg) };
+        assert_eq!(fds.len(), 1);
+        let mut got_payload = [0u8; 4];
+        tx.read_exact(&mut got_payload).expect("payload");
+        assert_eq!(&got_payload, b"ABCD");
+        let decoded = MvhResp::decode(&hdr_buf);
+        assert_eq!(decoded.value0, 42);
+        assert_eq!(decoded.flags & FLAG_HAS_DMABUF_FD, FLAG_HAS_DMABUF_FD);
+        let mapped = MmapShared::open(&fds[0], 4096, 9).expect("mmap received fd");
+        assert_eq!(&mapped.as_slice()[..9], b"DMABUF_OK");
     }
 }
