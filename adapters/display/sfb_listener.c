@@ -302,7 +302,9 @@ static void send_present_callback(const struct AppleSFB *api,
         : 16666667ULL;
     uint64_t anchor = (vsync_anchor_ns && *vsync_anchor_ns) ? *vsync_anchor_ns : base_ns;
     if (vsync_anchor_ns && !*vsync_anchor_ns) *vsync_anchor_ns = anchor;
-    uint64_t present_ns = anchor + ((base_ns - anchor) / period_ns) * period_ns;
+    uint64_t diff = base_ns >= anchor ? (base_ns - anchor) : 0ULL;
+    uint64_t ticks = (diff + period_ns - 1ULL) / period_ns;
+    uint64_t present_ns = anchor + ticks * period_ns;
     uint64_t deadline_ns = present_ns + period_ns;
     unsigned char cb28[28];
     xsim_write_u64(cb28 + 0, orig_seq);

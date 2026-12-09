@@ -8,19 +8,21 @@ pub(crate) mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ash::vk;
-use metal2vulkan::library::{FunctionStage, Library};
+use metal2vulkan::library::{Function, FunctionStage, Library};
 use metal2vulkan_runtime::{
-    CommandBuffer, CommandBufferStatus, Device, DeviceOptions, HostBytes, IndexClass, Instance,
-    MAX_BUFFER_LENGTH, MemoryClass, PhysicalDevice, PixelFormat, StorageMode, TextureDescriptor,
-    TextureLevelQuery, TextureType, TextureUsage,
+    Buffer, CommandBuffer, CommandBufferStatus, ComputePipelineDescriptor, ComputePipelineState,
+    Device, DeviceOptions, HostBytes, IndexClass, Instance, MAX_BUFFER_LENGTH, MemoryClass,
+    PhysicalDevice, PixelFormat, RenderPipelineDescriptor, RenderPipelineState, StorageMode,
+    Texture, TextureDescriptor, TextureLevelQuery, TextureType, TextureUsage,
 };
 
 use state::{
     HostedBuffer, HostedComputePipeline, HostedFunction, HostedRenderPipeline, HostedSampler,
-    HostedTexture, IndexPool, alloc_constexpr_samplers, release_sampler_indices,
+    HostedTexture, IndexPool, alloc_constexpr_samplers, release_sampler_indices, wait_all_cbs,
 };
 pub(crate) use state::{ProcessState, wait_verify_cb};
 
@@ -30,8 +32,11 @@ pub use decode::{
 };
 
 use crate::config::{BackendPreference, DeviceSummary, MAX_IN_FLIGHT_SUBMITS, VulkanBackend};
-use crate::display::{DMABUF_DESC_LEN, DisplayPresenter, PresentStats};
+use crate::display::DisplayPresenter;
+#[cfg(test)]
+use crate::display::{DMABUF_DESC_LEN, PresentStats};
 use crate::protocol::{MAX_RESP_PAYLOAD, MmapShared};
+#[cfg(test)]
 use crate::wire::slice_checked;
 
 #[cfg(test)]
@@ -96,18 +101,59 @@ const fn device_type_label(device_type: vk::PhysicalDeviceType) -> &'static str 
     }
 }
 
+pub(crate) struct PreparedRenderPipeline {
+    device: Device,
+    sampler_indices: Arc<Mutex<IndexPool>>,
+    desc: RenderPipelineDescriptor,
+    label: String,
+}
+
+pub(crate) struct CompiledRenderPipeline {
+    state: RenderPipelineState,
+    allocated: Vec<u32>,
+    label: String,
+    sampler_indices: Arc<Mutex<IndexPool>>,
+}
+
+pub(crate) struct PreparedComputePipeline {
+    device: Device,
+    sampler_indices: Arc<Mutex<IndexPool>>,
+    desc: ComputePipelineDescriptor,
+    label: String,
+}
+
+pub(crate) struct CompiledComputePipeline {
+    state: ComputePipelineState,
+    allocated: Vec<u32>,
+    label: String,
+    sampler_indices: Arc<Mutex<IndexPool>>,
+}
+
+pub(crate) struct PreparedReplaceRegion {
+    cmd: decode::TextureRegionCmd,
+    texture: Texture,
+    pending_cbs: Vec<CommandBuffer>,
+}
+
+pub(crate) struct PreparedGetBytes {
+    cmd: decode::TextureRegionCmd,
+    texture: Texture,
+    read_len: usize,
+    pending_cbs: Vec<CommandBuffer>,
+}
+
 /// Host `metal2vulkan-runtime` state backed by Vulkan (`NVIDIA` hardware or Mesa `lavapipe`).
 pub struct VulkanHost {
     processes: BTreeMap<u64, ProcessState>,
     iosurface_owners: BTreeMap<u32, (u64, u32)>,
     presented_iosurfaces: BTreeSet<u32>,
-    display: DisplayPresenter,
+    display: Arc<Mutex<DisplayPresenter>>,
     device: Device,
     instance: Instance,
     _texture_grant: metal2vulkan_runtime::IndexGrant,
     _sampler_grant: metal2vulkan_runtime::IndexGrant,
     texture_indices: IndexPool,
-    sampler_indices: IndexPool,
+    sampler_indices: Arc<Mutex<IndexPool>>,
     max_compute_workgroup_size: [u32; 3],
     summary: DeviceSummary,
     max_in_flight: usize,
@@ -221,8 +267,12 @@ impl VulkanHost {
             .grant_indices(IndexClass::Sampler, 1, 3999)
             .map_err(|e| format!("grant_indices(Sampler) failed: {e}"))?;
         let texture_indices = IndexPool::new(texture_grant);
-        let sampler_indices = IndexPool::new(sampler_grant);
-        let display = DisplayPresenter::new(device.clone(), shm_path, display_socket)?;
+        let sampler_indices = Arc::new(Mutex::new(IndexPool::new(sampler_grant)));
+        let display = Arc::new(Mutex::new(DisplayPresenter::new(
+            device.clone(),
+            shm_path,
+            display_socket,
+        )?));
 
         Ok(Self {
             processes: BTreeMap::new(),
@@ -260,6 +310,10 @@ impl VulkanHost {
     #[must_use]
     pub const fn max_compute_workgroup_size(&self) -> [u32; 3] {
         self.max_compute_workgroup_size
+    }
+
+    pub(crate) fn display_handle(&self) -> Arc<Mutex<DisplayPresenter>> {
+        Arc::clone(&self.display)
     }
 
     pub fn new_process(&mut self) -> u64 {
@@ -303,9 +357,7 @@ impl VulkanHost {
         for idx in tex_indices {
             self.texture_indices.release(idx);
         }
-        for idx in sampler_indices {
-            self.sampler_indices.release(idx);
-        }
+        release_sampler_indices(&self.sampler_indices, sampler_indices);
         true
     }
 
@@ -658,30 +710,43 @@ impl VulkanHost {
         )
     }
 
-    /// Copy guest buffer bytes into a Shared Vulkan buffer (drains in-flight GPU work first).
+    /// Snapshot `in_flight` queue + `Buffer` handle so waiting/transfer can run outside host lock.
     ///
     /// # Errors
-    /// Returns an error on out-of-bounds write or non-host-visible buffer.
-    pub fn sync_buffer_in(
+    /// Returns an error if `process_ref` or `buffer_ref` is unknown.
+    pub(crate) fn prepare_sync_buffer(
         &mut self,
         process_ref: u64,
         buffer_ref: u32,
-        offset: u64,
-        bytes: &[u8],
-    ) -> Result<usize, String> {
+    ) -> Result<(Vec<CommandBuffer>, Buffer), String> {
         let proc = self
             .processes
             .get_mut(&process_ref)
             .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        proc.drain_in_flight()?;
+        let pending_cbs = proc.take_in_flight();
         let hosted = proc
             .buffers
             .get(&buffer_ref)
             .ok_or_else(|| format!("unknown buffer ref {buffer_ref}"))?;
-        let contents = hosted.buffer.contents().ok_or_else(|| {
+        Ok((pending_cbs, hosted.buffer.clone()))
+    }
+
+    /// Wait for pending GPU work and copy `bytes` into `buffer` at `offset` (no `VulkanHost` lock).
+    ///
+    /// # Errors
+    /// Returns an error on GPU failure, out-of-bounds write, or non-host-visible buffer.
+    pub(crate) fn finish_sync_buffer_in(
+        pending_cbs: &[CommandBuffer],
+        buffer: &Buffer,
+        buffer_ref: u32,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<usize, String> {
+        wait_all_cbs(pending_cbs)?;
+        let contents = buffer.contents().ok_or_else(|| {
             format!("sync_buffer_in: buffer ref {buffer_ref} is not host-visible")
         })?;
-        let buf_len = hosted.buffer.length();
+        let buf_len = buffer.length();
         let end = offset
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| "sync_buffer_in: offset + len overflows u64".to_owned())?;
@@ -703,29 +768,21 @@ impl VulkanHost {
         Ok(bytes.len())
     }
 
-    /// Read Shared Vulkan buffer bytes back to host (drains in-flight GPU work first).
+    /// Wait for pending GPU work and read Shared Vulkan `buffer` back to host (no `VulkanHost` lock).
     ///
     /// # Errors
-    /// Returns an error if buffer is private or `buf_len` exceeds `max_bytes` / `MAX_RESP_PAYLOAD`.
-    pub fn sync_buffer_out(
-        &mut self,
-        process_ref: u64,
+    /// Returns an error on GPU failure, private buffer, or exceeded length limits.
+    pub(crate) fn finish_sync_buffer_out(
+        pending_cbs: &[CommandBuffer],
+        buffer: &Buffer,
         buffer_ref: u32,
         max_bytes: u64,
     ) -> Result<Vec<u8>, String> {
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        proc.drain_in_flight()?;
-        let hosted = proc
-            .buffers
-            .get(&buffer_ref)
-            .ok_or_else(|| format!("unknown buffer ref {buffer_ref}"))?;
-        let contents = hosted.buffer.contents().ok_or_else(|| {
+        wait_all_cbs(pending_cbs)?;
+        let contents = buffer.contents().ok_or_else(|| {
             format!("sync_buffer_out: buffer ref {buffer_ref} is not host-visible")
         })?;
-        let buf_len = hosted.buffer.length();
+        let buf_len = buffer.length();
         if buf_len > max_bytes || buf_len > MAX_RESP_PAYLOAD as u64 {
             return Err(format!(
                 "sync_buffer_out: buffer length {buf_len} exceeds limit (max_bytes={max_bytes})"
@@ -736,6 +793,21 @@ impl VulkanHost {
         // SAFETY: `contents` points to `len` host-mapped bytes of the Shared Vulkan buffer.
         let slice = unsafe { std::slice::from_raw_parts(contents.as_ptr(), len) };
         Ok(slice.to_vec())
+    }
+
+    /// Read Shared Vulkan buffer bytes back to host (drains in-flight GPU work first).
+    ///
+    /// # Errors
+    /// Returns an error if buffer is private or `buf_len` exceeds `max_bytes` / `MAX_RESP_PAYLOAD`.
+    #[cfg(test)]
+    pub fn sync_buffer_out(
+        &mut self,
+        process_ref: u64,
+        buffer_ref: u32,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, String> {
+        let (pending, buffer) = self.prepare_sync_buffer(process_ref, buffer_ref)?;
+        Self::finish_sync_buffer_out(&pending, &buffer, buffer_ref, max_bytes)
     }
 
     /// Submit `segment_count` encoded segments to `queue_ref`.
@@ -817,24 +889,28 @@ impl VulkanHost {
             return Err(format!("unknown process_ref {process_ref}"));
         }
         let desc = decode_sampler_descriptor(raw_desc)?;
-        let idx = self.sampler_indices.alloc()?;
+        let idx = self
+            .sampler_indices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .alloc()?;
         let sampler = match self.device.new_sampler_state(&desc, idx) {
             Ok(sampler) => sampler,
             Err(e) => {
-                self.sampler_indices.release(idx);
+                release_sampler_indices(&self.sampler_indices, vec![idx]);
                 return Err(format!("new_sampler_state failed: {e}"));
             }
         };
         let Some(proc) = self.processes.get_mut(&process_ref) else {
             drop(sampler);
-            self.sampler_indices.release(idx);
+            release_sampler_indices(&self.sampler_indices, vec![idx]);
             return Err(format!("unknown process_ref {process_ref}"));
         };
         let ref_id = match proc.alloc_ref() {
             Ok(id) => id,
             Err(e) => {
                 drop(sampler);
-                self.sampler_indices.release(idx);
+                release_sampler_indices(&self.sampler_indices, vec![idx]);
                 return Err(e);
             }
         };
@@ -882,18 +958,13 @@ impl VulkanHost {
         Ok(ref_id)
     }
 
-    /// Parse a single-function AIR metallib blob and retain its compiled `Function`.
+    /// Parse a single-function AIR metallib without holding [`VulkanHost`].
     ///
     /// # Errors
-    /// Returns an error if metallib parsing fails or does not hold exactly one function.
-    pub fn new_function(
-        &mut self,
-        process_ref: u64,
+    /// Returns an error if parsing fails or the metallib does not hold one function.
+    pub(crate) fn parse_function_ir(
         ir_bytes: &[u8],
-    ) -> Result<(u32, String, FunctionStage), String> {
-        if !self.processes.contains_key(&process_ref) {
-            return Err(format!("unknown process_ref {process_ref}"));
-        }
+    ) -> Result<(Function, String, FunctionStage), String> {
         let lib = Library::parse(ir_bytes).map_err(|e| format!("Library::parse failed: {e}"))?;
         let infos: Vec<_> = lib.functions().collect();
         let [info] = infos.as_slice() else {
@@ -907,6 +978,19 @@ impl VulkanHost {
         let function = lib
             .function(&name)
             .map_err(|e| format!("Library::function({name:?}) failed: {e}"))?;
+        Ok((function, name, stage))
+    }
+
+    /// Insert a previously parsed AIR `Function` into `process_ref`.
+    ///
+    /// # Errors
+    /// Returns an error if `process_ref` is unknown or ref allocation fails.
+    pub(crate) fn insert_parsed_function(
+        &mut self,
+        process_ref: u64,
+        parsed: (Function, String, FunctionStage),
+    ) -> Result<(u32, String, FunctionStage), String> {
+        let (function, name, stage) = parsed;
         let proc = self
             .processes
             .get_mut(&process_ref)
@@ -923,48 +1007,103 @@ impl VulkanHost {
         Ok((ref_id, name, stage))
     }
 
-    /// Compile and register a render pipeline state from a serialized `CompactPropertyList`.
+    /// Parse a single-function AIR metallib blob and retain its compiled `Function`.
     ///
     /// # Errors
-    /// Returns an error if decoding or shader/pipeline compilation fails.
-    pub fn new_render_pipeline(
+    /// Returns an error if metallib parsing fails or does not hold exactly one function.
+    #[cfg(test)]
+    pub fn new_function(
         &mut self,
         process_ref: u64,
+        ir_bytes: &[u8],
+    ) -> Result<(u32, String, FunctionStage), String> {
+        if !self.processes.contains_key(&process_ref) {
+            return Err(format!("unknown process_ref {process_ref}"));
+        }
+        let parsed = Self::parse_function_ir(ir_bytes)?;
+        self.insert_parsed_function(process_ref, parsed)
+    }
+
+    /// Decode a render pipeline descriptor under short host lock so Vulkan compile can run lock-free.
+    ///
+    /// # Errors
+    /// Returns an error if `process_ref` is unknown or descriptor decoding fails.
+    pub(crate) fn prepare_render_pipeline(
+        &self,
+        process_ref: u64,
         raw_cpl: &[u8],
-    ) -> Result<(u32, String), String> {
-        let (desc, label) = {
-            let proc = self
-                .processes
-                .get(&process_ref)
-                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-            decode::decode_render_pipeline_descriptor(raw_cpl, &proc.functions)?
-        };
+    ) -> Result<PreparedRenderPipeline, String> {
+        let proc = self
+            .processes
+            .get(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        let (desc, label) = decode::decode_render_pipeline_descriptor(raw_cpl, &proc.functions)?;
+        Ok(PreparedRenderPipeline {
+            device: self.device.clone(),
+            sampler_indices: Arc::clone(&self.sampler_indices),
+            desc,
+            label,
+        })
+    }
+
+    /// Compile and finish a prepared render pipeline without holding [`VulkanHost`].
+    ///
+    /// # Errors
+    /// Returns an error if Vulkan pipeline state creation or finishing fails.
+    pub(crate) fn compile_render_pipeline(
+        prep: PreparedRenderPipeline,
+    ) -> Result<CompiledRenderPipeline, String> {
         let mut allocated = Vec::new();
-        let sampler_pool = &mut self.sampler_indices;
-        let state = match self.device.new_render_pipeline_state(&desc, |samplers| {
-            alloc_constexpr_samplers(sampler_pool, &mut allocated, samplers)
-        }) {
+        let sampler_pool = &prep.sampler_indices;
+        let state = match prep
+            .device
+            .new_render_pipeline_state(&prep.desc, |samplers| {
+                alloc_constexpr_samplers(sampler_pool, &mut allocated, samplers)
+            }) {
             Ok(state) => state,
             Err(e) => {
-                release_sampler_indices(&mut self.sampler_indices, allocated);
+                release_sampler_indices(sampler_pool, allocated);
                 return Err(format!("new_render_pipeline_state failed: {e}"));
             }
         };
         if let Err(e) = state.finish_pipeline() {
             drop(state);
-            release_sampler_indices(&mut self.sampler_indices, allocated);
+            release_sampler_indices(sampler_pool, allocated);
             return Err(format!("render pipeline compilation failed: {e}"));
         }
+        Ok(CompiledRenderPipeline {
+            state,
+            allocated,
+            label: prep.label,
+            sampler_indices: prep.sampler_indices,
+        })
+    }
+
+    /// Commit a compiled render pipeline state into `process_ref`.
+    ///
+    /// # Errors
+    /// Returns an error if `process_ref` was released while compiling or ref allocation fails.
+    pub(crate) fn commit_render_pipeline(
+        &mut self,
+        process_ref: u64,
+        compiled: CompiledRenderPipeline,
+    ) -> Result<(u32, String), String> {
+        let CompiledRenderPipeline {
+            state,
+            allocated,
+            label,
+            sampler_indices,
+        } = compiled;
         let Some(proc) = self.processes.get_mut(&process_ref) else {
             drop(state);
-            release_sampler_indices(&mut self.sampler_indices, allocated);
+            release_sampler_indices(&sampler_indices, allocated);
             return Err(format!("unknown process_ref {process_ref}"));
         };
         let ref_id = match proc.alloc_ref() {
             Ok(id) => id,
             Err(e) => {
                 drop(state);
-                release_sampler_indices(&mut self.sampler_indices, allocated);
+                release_sampler_indices(&sampler_indices, allocated);
                 return Err(e);
             }
         };
@@ -979,48 +1118,86 @@ impl VulkanHost {
         Ok((ref_id, label))
     }
 
-    /// Compile and register a compute pipeline state, returning a 24-byte metrics header.
+    /// Decode a compute pipeline descriptor under short host lock so Vulkan compile can run lock-free.
     ///
     /// # Errors
-    /// Returns an error if decoding or shader/pipeline compilation fails.
-    pub fn new_compute_pipeline(
-        &mut self,
+    /// Returns an error if `process_ref` is unknown or descriptor decoding fails.
+    pub(crate) fn prepare_compute_pipeline(
+        &self,
         process_ref: u64,
         raw_cpl: &[u8],
-    ) -> Result<(u32, String, [u8; 24]), String> {
-        let (desc, label) = {
-            let proc = self
-                .processes
-                .get(&process_ref)
-                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-            decode::decode_compute_pipeline_descriptor(raw_cpl, &proc.functions)?
-        };
+    ) -> Result<PreparedComputePipeline, String> {
+        let proc = self
+            .processes
+            .get(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        let (desc, label) = decode::decode_compute_pipeline_descriptor(raw_cpl, &proc.functions)?;
+        Ok(PreparedComputePipeline {
+            device: self.device.clone(),
+            sampler_indices: Arc::clone(&self.sampler_indices),
+            desc,
+            label,
+        })
+    }
+
+    /// Compile and finish a prepared compute pipeline without holding [`VulkanHost`].
+    ///
+    /// # Errors
+    /// Returns an error if Vulkan pipeline state creation or finishing fails.
+    pub(crate) fn compile_compute_pipeline(
+        prep: PreparedComputePipeline,
+    ) -> Result<CompiledComputePipeline, String> {
         let mut allocated = Vec::new();
-        let sampler_pool = &mut self.sampler_indices;
-        let state = match self.device.new_compute_pipeline_state(&desc, |samplers| {
-            alloc_constexpr_samplers(sampler_pool, &mut allocated, samplers)
-        }) {
+        let sampler_pool = &prep.sampler_indices;
+        let state = match prep
+            .device
+            .new_compute_pipeline_state(&prep.desc, |samplers| {
+                alloc_constexpr_samplers(sampler_pool, &mut allocated, samplers)
+            }) {
             Ok(state) => state,
             Err(e) => {
-                release_sampler_indices(&mut self.sampler_indices, allocated);
+                release_sampler_indices(sampler_pool, allocated);
                 return Err(format!("new_compute_pipeline_state failed: {e}"));
             }
         };
         if let Err(e) = state.finish_pipeline() {
             drop(state);
-            release_sampler_indices(&mut self.sampler_indices, allocated);
+            release_sampler_indices(sampler_pool, allocated);
             return Err(format!("compute pipeline compilation failed: {e}"));
         }
+        Ok(CompiledComputePipeline {
+            state,
+            allocated,
+            label: prep.label,
+            sampler_indices: prep.sampler_indices,
+        })
+    }
+
+    /// Commit a compiled compute pipeline state into `process_ref`, returning metrics header.
+    ///
+    /// # Errors
+    /// Returns an error if `process_ref` was released while compiling or ref allocation fails.
+    pub(crate) fn commit_compute_pipeline(
+        &mut self,
+        process_ref: u64,
+        compiled: CompiledComputePipeline,
+    ) -> Result<(u32, String, [u8; 24]), String> {
+        let CompiledComputePipeline {
+            state,
+            allocated,
+            label,
+            sampler_indices,
+        } = compiled;
         let Some(proc) = self.processes.get_mut(&process_ref) else {
             drop(state);
-            release_sampler_indices(&mut self.sampler_indices, allocated);
+            release_sampler_indices(&sampler_indices, allocated);
             return Err(format!("unknown process_ref {process_ref}"));
         };
         let ref_id = match proc.alloc_ref() {
             Ok(id) => id,
             Err(e) => {
                 drop(state);
-                release_sampler_indices(&mut self.sampler_indices, allocated);
+                release_sampler_indices(&sampler_indices, allocated);
                 return Err(e);
             }
         };
@@ -1047,74 +1224,146 @@ impl VulkanHost {
         Ok((ref_id, label, reply24))
     }
 
+    /// Compile and register a compute pipeline state, returning a 24-byte metrics header.
+    ///
+    /// # Errors
+    /// Returns an error if decoding or shader/pipeline compilation fails.
+    #[cfg(test)]
+    pub fn new_compute_pipeline(
+        &mut self,
+        process_ref: u64,
+        raw_cpl: &[u8],
+    ) -> Result<(u32, String, [u8; 24]), String> {
+        let prep = self.prepare_compute_pipeline(process_ref, raw_cpl)?;
+        let compiled = Self::compile_compute_pipeline(prep)?;
+        self.commit_compute_pipeline(process_ref, compiled)
+    }
+
+    /// Snapshot texture handle and pending work so upload/drain can run outside [`VulkanHost`].
+    ///
+    /// # Errors
+    /// Returns an error if command payload or `process_ref`/texture lookup fails.
+    pub(crate) fn prepare_replace_region(
+        &mut self,
+        process_ref: u64,
+        cmd_bytes: &[u8],
+    ) -> Result<PreparedReplaceRegion, String> {
+        let cmd = decode::decode_texture_region_cmd(cmd_bytes, 2)?;
+        let proc = self
+            .processes
+            .get_mut(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        let pending_cbs = proc.take_in_flight();
+        let hosted = proc
+            .textures
+            .get(&cmd.tex_ref)
+            .ok_or_else(|| format!("unknown texture ref {}", cmd.tex_ref))?;
+        Ok(PreparedReplaceRegion {
+            cmd,
+            texture: hosted.texture.clone(),
+            pending_cbs,
+        })
+    }
+
+    /// Drain pending GPU work and upload pixels into the prepared texture (no [`VulkanHost`] lock).
+    ///
+    /// # Errors
+    /// Returns an error on GPU failure or `Texture::replace_region` error.
+    pub(crate) fn finish_replace_region(
+        prep: &PreparedReplaceRegion,
+        pixels: &[u8],
+    ) -> Result<(u32, usize), String> {
+        wait_all_cbs(&prep.pending_cbs)?;
+        prep.texture
+            .replace_region(
+                prep.cmd.region,
+                prep.cmd.level,
+                prep.cmd.slice,
+                HostBytes::from(pixels),
+                prep.cmd.bytes_per_row,
+                prep.cmd.bytes_per_image,
+            )
+            .map_err(|e| format!("Texture::replace_region failed: {e}"))?;
+        Ok((prep.cmd.tex_ref, pixels.len()))
+    }
+
     /// Upload CPU pixel bytes into a Shared texture region (drains in-flight GPU work first).
     ///
     /// # Errors
     /// Returns an error if texture is unknown or `replace_region` fails.
+    #[cfg(test)]
     pub fn replace_region(
         &mut self,
         process_ref: u64,
         cmd_bytes: &[u8],
     ) -> Result<(u32, usize), String> {
-        let cmd = decode::decode_texture_region_cmd(cmd_bytes, 2)?;
         let pixels = slice_checked(cmd_bytes, 92, cmd_bytes.len(), "replace_region pixels")?;
+        let prep = self.prepare_replace_region(process_ref, cmd_bytes)?;
+        Self::finish_replace_region(&prep, pixels)
+    }
+
+    /// Snapshot texture handle, read span, and pending work so readback can run lock-free.
+    ///
+    /// # Errors
+    /// Returns an error if read span exceeds limits or texture lookup fails.
+    pub(crate) fn prepare_get_bytes(
+        &mut self,
+        process_ref: u64,
+        cmd_bytes: &[u8],
+        max_bytes: u64,
+    ) -> Result<PreparedGetBytes, String> {
+        let cmd = decode::decode_texture_region_cmd(cmd_bytes, 5)?;
         let proc = self
             .processes
             .get_mut(&process_ref)
             .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        proc.drain_in_flight()?;
+        let pending_cbs = proc.take_in_flight();
         let hosted = proc
             .textures
             .get(&cmd.tex_ref)
             .ok_or_else(|| format!("unknown texture ref {}", cmd.tex_ref))?;
-        hosted
-            .texture
-            .replace_region(
-                cmd.region,
-                cmd.level,
-                cmd.slice,
-                HostBytes::from(pixels),
-                cmd.bytes_per_row,
-                cmd.bytes_per_image,
+        let read_len = compute_get_bytes_len(&self.device, hosted, &cmd, max_bytes)?;
+        Ok(PreparedGetBytes {
+            cmd,
+            texture: hosted.texture.clone(),
+            read_len,
+            pending_cbs,
+        })
+    }
+
+    /// Drain pending GPU work and read back CPU pixels (no [`VulkanHost`] lock).
+    ///
+    /// # Errors
+    /// Returns an error on GPU failure or `Texture::get_bytes` error.
+    pub(crate) fn finish_get_bytes(prep: &PreparedGetBytes) -> Result<(u32, Vec<u8>), String> {
+        wait_all_cbs(&prep.pending_cbs)?;
+        let mut buf = vec![0u8; prep.read_len];
+        prep.texture
+            .get_bytes(
+                &mut buf,
+                prep.cmd.bytes_per_row,
+                prep.cmd.bytes_per_image,
+                prep.cmd.region,
+                prep.cmd.level,
+                prep.cmd.slice,
             )
-            .map_err(|e| format!("Texture::replace_region failed: {e}"))?;
-        Ok((cmd.tex_ref, pixels.len()))
+            .map_err(|e| format!("Texture::get_bytes failed: {e}"))?;
+        Ok((prep.cmd.tex_ref, buf))
     }
 
     /// Read back CPU pixel bytes from a Shared texture region (drains in-flight GPU work first).
     ///
     /// # Errors
     /// Returns an error if texture is non-shared, read span exceeds limits, or `get_bytes` fails.
+    #[cfg(test)]
     pub fn get_bytes(
         &mut self,
         process_ref: u64,
         cmd_bytes: &[u8],
         max_bytes: u64,
     ) -> Result<(u32, Vec<u8>), String> {
-        let cmd = decode::decode_texture_region_cmd(cmd_bytes, 5)?;
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        proc.drain_in_flight()?;
-        let hosted = proc
-            .textures
-            .get(&cmd.tex_ref)
-            .ok_or_else(|| format!("unknown texture ref {}", cmd.tex_ref))?;
-        let read_len = compute_get_bytes_len(&self.device, hosted, &cmd, max_bytes)?;
-        let mut buf = vec![0u8; read_len];
-        hosted
-            .texture
-            .get_bytes(
-                &mut buf,
-                cmd.bytes_per_row,
-                cmd.bytes_per_image,
-                cmd.region,
-                cmd.level,
-                cmd.slice,
-            )
-            .map_err(|e| format!("Texture::get_bytes failed: {e}"))?;
-        Ok((cmd.tex_ref, buf))
+        let prep = self.prepare_get_bytes(process_ref, cmd_bytes, max_bytes)?;
+        Self::finish_get_bytes(&prep)
     }
 
     /// Destroy one Metal resource object (drains in-flight GPU work first).
@@ -1159,7 +1408,7 @@ impl VulkanHost {
                 if let Some(hosted) = obj_id.and_then(|id| proc.samplers.remove(&id)) {
                     let idx = hosted.index;
                     drop(hosted);
-                    self.sampler_indices.release(idx);
+                    release_sampler_indices(&self.sampler_indices, vec![idx]);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -1170,7 +1419,7 @@ impl VulkanHost {
                 if let Some(mut hosted) = obj_id.and_then(|id| proc.compute_pipelines.remove(&id)) {
                     let indices = std::mem::take(&mut hosted.constexpr_sampler_indices);
                     drop(hosted);
-                    release_sampler_indices(&mut self.sampler_indices, indices);
+                    release_sampler_indices(&self.sampler_indices, indices);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -1180,7 +1429,7 @@ impl VulkanHost {
                 if let Some(mut hosted) = obj_id.and_then(|id| proc.render_pipelines.remove(&id)) {
                     let indices = std::mem::take(&mut hosted.constexpr_sampler_indices);
                     drop(hosted);
-                    release_sampler_indices(&mut self.sampler_indices, indices);
+                    release_sampler_indices(&self.sampler_indices, indices);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -1236,10 +1485,29 @@ impl VulkanHost {
         }
     }
 
+    /// Record `iosurface_id` as presented by `SFB` and clone its source GPU `Texture` under short lock.
+    pub(crate) fn resolve_present_source(&mut self, iosurface_id: u32) -> Option<Texture> {
+        if iosurface_id == 0 {
+            return None;
+        }
+        self.presented_iosurfaces.insert(iosurface_id);
+        let &(owner_proc, owner_tex) = self.iosurface_owners.get(&iosurface_id)?;
+        let src_tex = self
+            .processes
+            .get(&owner_proc)
+            .and_then(|p| p.textures.get(&owner_tex))
+            .map(|h| h.texture.clone());
+        if src_tex.is_none() {
+            self.iosurface_owners.remove(&iosurface_id);
+        }
+        src_tex
+    }
+
     /// Present one `IOSurface` directly from its owning GPU texture to `GpuCanvas` + async `frames.shm`.
     ///
     /// # Errors
     /// Returns an error if request geometry is invalid or GPU encoding fails.
+    #[cfg(test)]
     pub fn present_iosurface(
         &mut self,
         iosurface_id: u32,
@@ -1248,23 +1516,14 @@ impl VulkanHost {
         payload: &[u8],
     ) -> Result<(u64, u32, Option<PresentStats>), String> {
         let req = DisplayPresenter::decode_present_req(seq, arg2, payload)?;
-        if iosurface_id == 0 {
-            return Ok((seq, 0, None));
-        }
-        self.presented_iosurfaces.insert(iosurface_id);
-        let Some(&(owner_proc, owner_tex)) = self.iosurface_owners.get(&iosurface_id) else {
+        let Some(src_tex) = self.resolve_present_source(iosurface_id) else {
             return Ok((seq, 0, None));
         };
-        let Some(src_tex) = self
-            .processes
-            .get(&owner_proc)
-            .and_then(|p| p.textures.get(&owner_tex))
-            .map(|h| h.texture.clone())
-        else {
-            self.iosurface_owners.remove(&iosurface_id);
-            return Ok((seq, 0, None));
-        };
-        let stats = self.display.present_iosurface(&src_tex, &req)?;
+        let stats = self
+            .display
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .present_iosurface(&src_tex, &req)?;
         Ok((seq, 1, Some(stats)))
     }
 
@@ -1272,10 +1531,14 @@ impl VulkanHost {
     ///
     /// # Errors
     /// Returns an error if FD duplication fails.
+    #[cfg(test)]
     pub fn export_presented_dmabuf(
         &self,
     ) -> Result<(Option<OwnedFd>, [u8; DMABUF_DESC_LEN]), String> {
-        self.display.export_presented_dmabuf()
+        self.display
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .export_presented_dmabuf()
     }
 
     /// Drain pending GPU work, quiesce the Vulkan device, and tear down cleanly.
@@ -1285,7 +1548,10 @@ impl VulkanHost {
         }
         self.processes.clear();
         self.iosurface_owners.clear();
-        self.display.shutdown();
+        self.display
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shutdown();
         let idle = self.device.quiesce(Duration::from_secs(5));
         if !idle {
             #[expect(

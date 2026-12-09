@@ -707,7 +707,11 @@ void* __bsd_syscall_table[600] = {
                 "draws=2 blits=0 dispatches=0 written_tex=1 written_buf=0 lock_wait_us=100 sync_in_us=200 "
                 "encode_us=500 wait_us=11000 sync_out_us=100 total_us=12000 status=4\n"
                 "FRAME_TRACE vulkan_get_bytes ts_wall_us=103 process_ref=1 tex_ref=4 lock_wait_us=50 "
-                "get_bytes_us=8500 total_us=8800 bytes=10485760\n",
+                "get_bytes_us=8500 total_us=8800 bytes=10485760\n"
+                "FRAME_TRACE gpud_present ts_wall_us=104 surface_id=7 seq=1 gpu_direct=1 full=true "
+                "dmabuf=true shm_queued=false rect_bytes=12300672 lock_wait_us=15 present_us=90 total_us=120\n"
+                "FRAME_TRACE gpud_pipeline ts_wall_us=105 op=new_render_pipeline process_ref=1 ref=9 "
+                "lock_wait_us=20 compile_us=14000 total_us=14050\n",
                 encoding="utf-8",
             )
             (logs_dir / "serve.log").write_text(
@@ -725,8 +729,25 @@ void* __bsd_syscall_table[600] = {
             self.assertEqual(attr["gpud_submit_wait_mean_us"], 11000.0)
             self.assertEqual(attr["gpud_get_bytes_count"], 1)
             self.assertEqual(attr["gpud_get_bytes_total_mb"], 10.0)
+            self.assertEqual(attr["gpud_present_count"], 1)
+            self.assertEqual(attr["gpud_present_gpu_direct_count"], 1)
+            self.assertEqual(attr["gpud_present_dmabuf_count"], 1)
+            self.assertEqual(attr["gpud_present_lock_wait_mean_us"], 15.0)
+            self.assertEqual(attr["gpud_pipeline_count"], 1)
+            self.assertEqual(attr["gpud_pipeline_compile_mean_us"], 14000.0)
             self.assertEqual(attr["serve_ingest_count"], 1)
             self.assertEqual(attr["serve_ingest_mean_us"], 1800.0)
+
+    def test_proc_stat_line_and_snapshot_diff(self) -> None:
+        line = "42 (Web Content (1)) S 1 42 42 0 -1 4194304 100 0 0 0 15 5 0 0 20 0 1 0 100 0 0"
+        parsed = bench_stage_b_fps._parse_proc_stat_line(line, "")
+        self.assertEqual(parsed, (42, "Web Content (1)", 15, 5))
+        before = {("container", 42): ("Web Content (1)", 20)}
+        after = {("container", 42): ("Web Content (1)", 70), ("host", 99): ("xsim-gpud", 30)}
+        diff = bench_stage_b_fps._diff_proc_snapshots(before, after, wall_s=1.0)
+        self.assertEqual(diff[0]["pid"], 42)
+        self.assertEqual(diff[0]["ticks"], 50)
+        self.assertEqual(diff[1]["pid"], 99)
 
     def test_shm_frame_sampler_observes_in_place_updates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

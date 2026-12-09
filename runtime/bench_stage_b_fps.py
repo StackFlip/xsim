@@ -10,6 +10,7 @@ import os
 import shutil
 import statistics
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -72,6 +73,8 @@ GPUD_SUBMIT_FIELDS = (
     "written_buf",
 )
 GPUD_GET_BYTES_FIELDS = ("lock_wait_us", "get_bytes_us", "total_us", "bytes")
+GPUD_PRESENT_FIELDS = ("gpu_direct", "dmabuf", "lock_wait_us", "present_us", "total_us", "rect_bytes")
+GPUD_PIPELINE_FIELDS = ("lock_wait_us", "compile_us", "total_us")
 SERVE_INGEST_FIELDS = ("ingest_us", "bytes")
 
 
@@ -121,6 +124,10 @@ def _parse_kv_ints(line: str) -> dict[str, int]:
         key, val = token.split("=", 1)
         if val.isdigit():
             fields[key] = int(val)
+        elif val == "true":
+            fields[key] = 1
+        elif val == "false":
+            fields[key] = 0
     return fields
 
 
@@ -179,6 +186,8 @@ def parse_frame_trace_logs(logs_dir: Path) -> dict[str, Any]:
     metal_records: list[dict[str, int]] = []
     gpud_submit_records: list[dict[str, int]] = []
     gpud_get_bytes_records: list[dict[str, int]] = []
+    gpud_present_records: list[dict[str, int]] = []
+    gpud_pipeline_records: list[dict[str, int]] = []
     serve_ingest_records: list[dict[str, int]] = []
 
     log_specs: tuple[tuple[str, str, list[dict[str, int]]], ...] = (
@@ -186,6 +195,8 @@ def parse_frame_trace_logs(logs_dir: Path) -> dict[str, Any]:
         ("metal-sim-server.log", "FRAME_TRACE metal_sim ", metal_records),
         ("gpud.log", "FRAME_TRACE vulkan_host ", gpud_submit_records),
         ("gpud.log", "FRAME_TRACE vulkan_get_bytes ", gpud_get_bytes_records),
+        ("gpud.log", "FRAME_TRACE gpud_present ", gpud_present_records),
+        ("gpud.log", "FRAME_TRACE gpud_pipeline ", gpud_pipeline_records),
         ("serve.log", "xsim-serve ingest ", serve_ingest_records),
     )
     by_file: dict[str, list[tuple[str, list[dict[str, int]]]]] = {}
@@ -206,6 +217,8 @@ def parse_frame_trace_logs(logs_dir: Path) -> dict[str, Any]:
     metal_sum = _summarize_trace_records(metal_records, METAL_SIM_FIELDS)
     gpud_submit_sum = _summarize_trace_records(gpud_submit_records, GPUD_SUBMIT_FIELDS)
     gpud_gb_sum = _summarize_trace_records(gpud_get_bytes_records, GPUD_GET_BYTES_FIELDS)
+    gpud_present_sum = _summarize_trace_records(gpud_present_records, GPUD_PRESENT_FIELDS)
+    gpud_pipeline_sum = _summarize_trace_records(gpud_pipeline_records, GPUD_PIPELINE_FIELDS)
     serve_sum = _summarize_trace_records(serve_ingest_records, SERVE_INGEST_FIELDS)
 
     return {
@@ -213,6 +226,8 @@ def parse_frame_trace_logs(logs_dir: Path) -> dict[str, Any]:
         "metal_sim": metal_sum,
         "gpud_submit": gpud_submit_sum,
         "gpud_get_bytes": gpud_gb_sum,
+        "gpud_present": gpud_present_sum,
+        "gpud_pipeline": gpud_pipeline_sum,
         "serve_ingest": serve_sum,
         "attribution_summary": {
             "sfb_listener_count": int(sfb_sum["count"]),
@@ -240,10 +255,123 @@ def parse_frame_trace_logs(logs_dir: Path) -> dict[str, Any]:
             "gpud_get_bytes_mean_us": _field_mean(gpud_gb_sum, "get_bytes_us"),
             "gpud_get_bytes_total_us": _field_mean(gpud_gb_sum, "total_us"),
             "gpud_get_bytes_total_mb": _field_total(gpud_gb_sum, "bytes", "total_mb"),
+            "gpud_present_count": int(gpud_present_sum["count"]),
+            "gpud_present_gpu_direct_count": sum(rec.get("gpu_direct", 0) for rec in gpud_present_records),
+            "gpud_present_dmabuf_count": sum(rec.get("dmabuf", 0) for rec in gpud_present_records),
+            "gpud_present_lock_wait_mean_us": _field_mean(gpud_present_sum, "lock_wait_us"),
+            "gpud_present_lock_wait_total_ms": _field_total(gpud_present_sum, "lock_wait_us", "total_ms"),
+            "gpud_present_mean_us": _field_mean(gpud_present_sum, "present_us"),
+            "gpud_present_total_mean_us": _field_mean(gpud_present_sum, "total_us"),
+            "gpud_pipeline_count": int(gpud_pipeline_sum["count"]),
+            "gpud_pipeline_compile_mean_us": _field_mean(gpud_pipeline_sum, "compile_us"),
+            "gpud_pipeline_compile_total_ms": _field_total(gpud_pipeline_sum, "compile_us", "total_ms"),
+            "gpud_pipeline_lock_wait_mean_us": _field_mean(gpud_pipeline_sum, "lock_wait_us"),
+            "gpud_pipeline_total_mean_us": _field_mean(gpud_pipeline_sum, "total_us"),
             "serve_ingest_count": int(serve_sum["count"]),
             "serve_ingest_mean_us": _field_mean(serve_sum, "ingest_us"),
         },
     }
+
+
+def _parse_proc_stat_line(stat_line: str, cmdline: str = "") -> tuple[int, str, int, int] | None:
+    lparen = stat_line.find("(")
+    rparen = stat_line.rfind(")")
+    if lparen < 0 or rparen <= lparen:
+        return None
+    rest = stat_line[rparen + 2 :].split()
+    if len(rest) < 13:
+        return None
+    try:
+        pid = int(stat_line[:lparen].strip())
+        utime = int(rest[11])
+        stime = int(rest[12])
+    except ValueError:
+        return None
+    comm = stat_line[lparen + 1 : rparen]
+    label = cmdline.strip() or comm
+    return (pid, label, utime, stime)
+
+
+def _snapshot_container_proc(engine: str, container_name: str) -> dict[tuple[str, int], tuple[str, int]]:
+    script = (
+        'for d in /proc/[0-9]*; do '
+        '[ -r "$d/stat" ] || continue; '
+        's=$(cat "$d/stat" 2>/dev/null) || continue; '
+        'c=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null | cut -c1-80); '
+        'printf "%s\\t%s\\n" "$s" "$c"; '
+        'done'
+    )
+    res = subprocess.run(
+        [engine, "exec", container_name, "sh", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    if res.returncode != 0:
+        return {}
+    snap: dict[tuple[str, int], tuple[str, int]] = {}
+    for raw in res.stdout.splitlines():
+        stat_part, _, cmdline = raw.partition("\t")
+        parsed = _parse_proc_stat_line(stat_part, cmdline)
+        if parsed is not None:
+            pid, label, utime, stime = parsed
+            snap[("container", pid)] = (label, utime + stime)
+    return snap
+
+
+def _snapshot_host_proc() -> dict[tuple[str, int], tuple[str, int]]:
+    snap: dict[tuple[str, int], tuple[str, int]] = {}
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return snap
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat_line = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            raw_cmd = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace")[:80]
+        parsed = _parse_proc_stat_line(stat_line, cmdline)
+        if parsed is not None:
+            pid, label, utime, stime = parsed
+            snap[("host", pid)] = (label, utime + stime)
+    return snap
+
+
+def _diff_proc_snapshots(
+    before: dict[tuple[str, int], tuple[str, int]],
+    after: dict[tuple[str, int], tuple[str, int]],
+    wall_s: float,
+    top_n: int = 12,
+) -> list[dict[str, Any]]:
+    clk_tck = float(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100.0
+    rows: list[tuple[int, dict[str, Any]]] = []
+    for key, (label, ticks_after) in after.items():
+        prev = before.get(key)
+        delta = ticks_after if (prev is None or ticks_after < prev[1]) else (ticks_after - prev[1])
+        if delta <= 0:
+            continue
+        cpu_ms = round(1000.0 * float(delta) / clk_tck, 1)
+        cpu_pct = round(100.0 * float(delta) / (clk_tck * wall_s), 1) if wall_s > 0.0 else 0.0
+        scope, pid = key
+        rows.append(
+            (
+                delta,
+                {
+                    "scope": scope,
+                    "pid": pid,
+                    "proc": label,
+                    "ticks": delta,
+                    "cpu_ms": cpu_ms,
+                    "cpu_pct": cpu_pct,
+                },
+            )
+        )
+    rows.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in rows[:top_n]]
 
 
 def _read_shm_seq(fd: int) -> int | None:
@@ -647,12 +775,30 @@ def run_stage_b_bench(
                 ),
             )
             overall_start = sampler.mark()
+            cpu_profile: dict[str, list[dict[str, Any]]] = {}
+            profile_workloads = {"home_swipes", "settings_scroll"}
             for name, fn in workloads:
+                snap_before: dict[tuple[str, int], tuple[str, int]] | None = None
+                if name in profile_workloads:
+                    with contextlib.suppress(Exception):
+                        snap_before = {
+                            **_snapshot_container_proc(engine, container_name),
+                            **_snapshot_host_proc(),
+                        }
                 w_start = sampler.mark()
                 t_w0 = time.monotonic()
                 fn()
                 t_w_ms = round((time.monotonic() - t_w0) * 1000.0, 2)
                 w_end = sampler.mark()
+                if name in profile_workloads and snap_before is not None:
+                    with contextlib.suppress(Exception):
+                        snap_after = {
+                            **_snapshot_container_proc(engine, container_name),
+                            **_snapshot_host_proc(),
+                        }
+                        cpu_profile[name] = _diff_proc_snapshots(
+                            snap_before, snap_after, t_w_ms / 1000.0
+                        )
                 stats = compute_active_fps_stats(sampler.slice_timestamps(w_start, w_end))
                 stats["wall_ms"] = t_w_ms
                 workload_stats[name] = stats
@@ -699,6 +845,7 @@ def run_stage_b_bench(
             "overall": overall_stats,
             "workloads": workload_stats,
             "attribution": attribution,
+            "cpu_profile": cpu_profile,
             "audit": audit_info,
         }
         (out_dir / report_name).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

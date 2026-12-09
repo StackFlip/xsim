@@ -1,6 +1,7 @@
 //! Per-process Vulkan/Metal resource ownership and async in-flight queue tracking.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Mutex, PoisonError};
 
 use metal2vulkan::library::{Function, FunctionStage};
 use metal2vulkan_runtime::{
@@ -12,7 +13,7 @@ use metal2vulkan_runtime::{
 use crate::protocol::MmapShared;
 
 #[cfg(test)]
-pub(crate) static LIVE_VULKAN_LOCK_IMPL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static LIVE_VULKAN_LOCK_IMPL: Mutex<()> = Mutex::new(());
 
 pub(crate) struct IndexPool {
     first: u32,
@@ -234,13 +235,24 @@ impl ProcessState {
         Ok(())
     }
 
+    /// Drain all queued command buffer handles out of `in_flight` without waiting yet.
+    pub(crate) fn take_in_flight(&mut self) -> Vec<CommandBuffer> {
+        self.in_flight.drain(..).collect()
+    }
+
     /// Wait for every pending in-flight command buffer on this process before CPU read/mutation.
     pub(crate) fn drain_in_flight(&mut self) -> Result<(), String> {
-        while let Some(cb) = self.in_flight.pop_front() {
-            wait_verify_cb(&cb)?;
-        }
-        Ok(())
+        let pending = self.take_in_flight();
+        wait_all_cbs(&pending)
     }
+}
+
+/// Wait for all command buffers in `pending` to finish without errors.
+pub(crate) fn wait_all_cbs(pending: &[CommandBuffer]) -> Result<(), String> {
+    for cb in pending {
+        wait_verify_cb(cb)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn wait_verify_cb(cb: &CommandBuffer) -> Result<(), String> {
@@ -256,19 +268,20 @@ pub(crate) fn wait_verify_cb(cb: &CommandBuffer) -> Result<(), String> {
 }
 
 pub(crate) fn alloc_constexpr_samplers(
-    sampler_pool: &mut IndexPool,
+    sampler_pool: &Mutex<IndexPool>,
     allocated: &mut Vec<u32>,
     samplers: &[NumberedSampler],
 ) -> Result<Vec<u32>, metal2vulkan_runtime::Error> {
-    let max_samplers = sampler_pool.end.saturating_sub(sampler_pool.first);
+    let mut pool = sampler_pool.lock().unwrap_or_else(PoisonError::into_inner);
+    let max_samplers = pool.end.saturating_sub(pool.first);
     let mut ids = Vec::with_capacity(samplers.len());
     for _ in samplers {
-        if let Ok(id) = sampler_pool.alloc() {
+        if let Ok(id) = pool.alloc() {
             allocated.push(id);
             ids.push(id);
         } else {
             for id in allocated.drain(..) {
-                sampler_pool.release(id);
+                pool.release(id);
             }
             return Err(metal2vulkan_runtime::Error::Limit(
                 metal2vulkan_runtime::Limit::DeviceSamplers { max: max_samplers },
@@ -278,7 +291,11 @@ pub(crate) fn alloc_constexpr_samplers(
     Ok(ids)
 }
 
-pub(crate) fn release_sampler_indices(pool: &mut IndexPool, indices: Vec<u32>) {
+pub(crate) fn release_sampler_indices(sampler_pool: &Mutex<IndexPool>, indices: Vec<u32>) {
+    if indices.is_empty() {
+        return;
+    }
+    let mut pool = sampler_pool.lock().unwrap_or_else(PoisonError::into_inner);
     for idx in indices {
         pool.release(idx);
     }

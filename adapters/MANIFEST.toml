@@ -125,7 +125,7 @@ sha256 = "7678d2239d4bbeefcaa8b531b814c26824078760bd84dc6a4a3b1ab96a7488fa"
 [[files]]
 path = "display/metal_sim_server.c"
 group = "display"
-sha256 = "1e1baf79dcb1ce216eb1971184c7b705fb7ac76c4e22d49bd3735aa1ab825fc1"
+sha256 = "1162be8758fcfea5f01b4274e5ad12c3e23fb2cfaa420ea0d23feed28d39a987"
 
 [[files]]
 path = "display/metal_vulkan_ipc.h"
@@ -150,7 +150,7 @@ sha256 = "f282f3728189a2a5d5bab9c0d44ba1df50c49aad07f0343a7865d888ec1a0185"
 [[files]]
 path = "display/sfb_listener.c"
 group = "display"
-sha256 = "2a83568b6f5ddeb45bee2eb8d1959e6a3c009e680df53621abec9c72e88e628b"
+sha256 = "9c84d5a7b4708405c3d9c44e9365734d71140b079f1ad10d8970a07274aadbc2"
 
 [[files]]
 path = "display/spawn_stdio_sim.c"

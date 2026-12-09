@@ -7,7 +7,6 @@ use metal2vulkan::metal::{
     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction,
     TessellationPartitionMode, Winding,
 };
-use std::sync::PoisonError;
 
 fn push_metallib_tag(out: &mut Vec<u8>, fourcc: [u8; 4], bytes: &[u8]) {
     out.extend_from_slice(&fourcc);
@@ -952,6 +951,106 @@ fn live_hardware_dmabuf_export_returns_fd_when_available() {
     let (fd, desc) = host.export_presented_dmabuf().expect("export dmabuf");
     assert!(fd.is_some(), "hardware dma-buf fd should duplicate cleanly");
     assert_eq!(u32_le(&desc, 52), Ok(1));
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}
+
+#[test]
+fn live_lavapipe_lock_split_pipeline_and_present() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let display = host.display_handle();
+    let pref = host.new_process();
+
+    let parsed = VulkanHost::parse_function_ir(TEST_COMPUTE_WRITE_TAG_AIR).expect("parse IR");
+    let (fn_ref, _, _) = host
+        .insert_parsed_function(pref, parsed)
+        .expect("insert fn");
+    let prep_cp = host
+        .prepare_compute_pipeline(pref, &test_compute_pipeline_cpl(fn_ref))
+        .expect("prepare cp");
+    let compiled_cp = VulkanHost::compile_compute_pipeline(prep_cp).expect("compile cp");
+    let (cp_ref, _, _) = host
+        .commit_compute_pipeline(pref, compiled_cp)
+        .expect("commit cp");
+    assert!(cp_ref > 0);
+
+    let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
+    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, true, 999).expect("tex");
+    let queue_ref = host.new_command_queue(pref, 64).expect("queue");
+    let clear = build_test_segment_block(
+        0,
+        0,
+        0,
+        &build_test_render_pass_clear_cmd(tex_ref, 4, 4, [0.0, 0.5, 1.0, 1.0]),
+    );
+    host.submit_command_buffer(pref, queue_ref, 1, 1, &pack_test_segments(&[clear]))
+        .expect("submit");
+
+    assert!(host.resolve_present_source(0).is_none());
+    let src_tex = host.resolve_present_source(999).expect("resolve surface");
+    let arg2 = (u64::from(crate::display::XSIM_FRAME_BGRA) << 32) | 1;
+    let present_req = DisplayPresenter::decode_present_req(
+        1,
+        arg2,
+        &build_present_payload(4, 4, 16, [0, 0, 4, 4]),
+    )
+    .expect("decode present");
+    let stats = display
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .present_iosurface(&src_tex, &present_req)
+        .expect("display present");
+    assert!(stats.is_full);
+    drop(display);
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}
+
+#[test]
+fn live_lavapipe_lock_split_transfers() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process();
+    let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
+    let (tex_ref, _, _) = host.new_texture(pref, &tex_raw, true, 0).expect("tex");
+    let queue_ref = host.new_command_queue(pref, 64).expect("queue");
+    let buf_fd = crate::protocol::create_memfd_with_bytes("split-buf", &[0u8; 64], 4096);
+    let (buf_ref, _) = host
+        .new_buffer(pref, 64, 0, 4096, Some(buf_fd), &[])
+        .expect("buf");
+
+    let (cbs_in, sync_buf) = host.prepare_sync_buffer(pref, buf_ref).expect("prep sync");
+    assert_eq!(
+        VulkanHost::finish_sync_buffer_in(&cbs_in, &sync_buf, buf_ref, 0, &[9, 8, 7, 6])
+            .expect("sync_in"),
+        4
+    );
+    let (cbs_out, sync_buf_out) = host.prepare_sync_buffer(pref, buf_ref).expect("prep out");
+    let out_bytes =
+        VulkanHost::finish_sync_buffer_out(&cbs_out, &sync_buf_out, buf_ref, 64).expect("sync_out");
+    assert_eq!(&out_bytes[0..4], &[9, 8, 7, 6]);
+
+    let clear = build_test_segment_block(
+        0,
+        0,
+        0,
+        &build_test_render_pass_clear_cmd(tex_ref, 4, 4, [0.0, 0.5, 1.0, 1.0]),
+    );
+    host.submit_command_buffer(pref, queue_ref, 1, 1, &pack_test_segments(&[clear]))
+        .expect("submit");
+    let get_cmd = build_texture_region_cmd(5, tex_ref, [0; 3], [4, 4, 1], (0, 0), (16, 0), &[]);
+    let prep_get = host
+        .prepare_get_bytes(pref, &get_cmd, 64)
+        .expect("prep get_bytes");
+    let (_, pixels) = VulkanHost::finish_get_bytes(&prep_get).expect("finish get_bytes");
+    assert_eq!(&pixels[0..4], &[255, 128, 0, 255]);
     assert!(host.release_process(pref));
     assert!(host.shutdown());
 }
