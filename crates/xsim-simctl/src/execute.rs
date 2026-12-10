@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use xsim_core::env::XsimPaths;
@@ -25,7 +26,7 @@ use crate::{
     AppContainerKind, DeleteTarget, DeviceEntry, DeviceListJson, DeviceTypeEntry,
     DeviceTypeListJson, EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_OK, EXIT_UNSUPPORTED,
     EXIT_USAGE, EraseTarget, FullListJson, IoAction, ListFilter, RuntimeEntry, RuntimeListJson,
-    SimctlCommand, SupportedDeviceTypeEntry,
+    SimctlCommand, SupportedDeviceTypeEntry, TemplateAction,
 };
 
 /// Host execution context passed by `xsim cli` into [`execute_simctl`].
@@ -140,12 +141,15 @@ pub fn execute_simctl(cmd: &SimctlCommand, ctx: &SimctlContext) -> SimctlOutcome
             name,
             device_type,
             runtime,
-        } => exec_create(ctx, name, device_type, runtime.as_deref()),
+            no_template,
+        } => exec_create(ctx, name, device_type, runtime.as_deref(), *no_template),
         SimctlCommand::Delete { target } => exec_delete(ctx, target),
         SimctlCommand::Erase { target } => exec_erase(ctx, target),
         SimctlCommand::Boot { device, fresh } => exec_boot(ctx, device, *fresh),
+        SimctlCommand::Prewarm { device } => exec_prewarm(ctx, device),
         SimctlCommand::Standby { device } => exec_standby(ctx, device),
         SimctlCommand::Shutdown { device, standby } => exec_shutdown(ctx, device, *standby),
+        SimctlCommand::Template { action } => exec_template(ctx, action),
         SimctlCommand::BootStatus {
             device,
             boot_if_needed,
@@ -383,6 +387,7 @@ fn exec_create(
     name: &str,
     device_type: &str,
     runtime: Option<&str>,
+    no_template: bool,
 ) -> SimctlOutcome {
     if name.trim().is_empty() {
         return SimctlOutcome::err(1, "device name cannot be empty");
@@ -413,7 +418,23 @@ fn exec_create(
         Err(err) => return SimctlOutcome::err(1, err),
     };
     let layout = device_layout(&ctx.paths, &udid);
-    if let Err(err) = fs::create_dir_all(&layout.data_dir) {
+    let disable_env = ctx
+        .env_vars
+        .get("XSIM_DISABLE_GOLDEN_TEMPLATE")
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    let cloned_template = if !no_template
+        && !disable_env
+        && let Some(tpl_data) = crate::template::find_matching_template(&ctx.paths, rt)
+    {
+        if let Err(err) = crate::template::clone_data_tree(&tpl_data, &layout.data_dir, ctx.engine)
+        {
+            return SimctlOutcome::err(1, err);
+        }
+        true
+    } else {
+        false
+    };
+    if !cloned_template && let Err(err) = fs::create_dir_all(&layout.data_dir) {
         return SimctlOutcome::err(1, format!("create device dir failed: {err}"));
     }
     let mut set = state.set;
@@ -716,6 +737,159 @@ fn exec_standby(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
                 return SimctlOutcome::err(1, err);
             }
             SimctlOutcome::ok_text(String::new())
+        }
+    }
+}
+
+fn wait_for_prewarm_settle(
+    paths: &XsimPaths,
+    record: &SessionRecord,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let layout = device_layout(paths, &record.udid);
+    let timeout_secs = env_vars
+        .get("XSIM_PREWARM_SETTLE_SECS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(45);
+    let home_ready = layout.session_dir.join("home-ready");
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut last_alive_check = Instant::now();
+    while !home_ready.is_file() {
+        let now = Instant::now();
+        if now.duration_since(last_alive_check) >= Duration::from_secs(1) {
+            last_alive_check = now;
+            if inspect_session_state(record) == SessionState::Dead {
+                return Err(format!(
+                    "container `{}` exited during prewarm before home-ready",
+                    record.container_name
+                ));
+            }
+        }
+        if now >= deadline {
+            return Err(format!(
+                "timed out after {timeout_secs}s waiting for `{}`",
+                home_ready.display()
+            ));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    let boot_phases = layout.session_dir.join("boot-phases.json");
+    let def_deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < def_deadline {
+        if fs::read_to_string(&boot_phases).is_ok_and(|s| {
+            s.contains("\"deferred_jobs_ms\"") || s.contains("\"deferred_jobs\": []")
+        }) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    thread::sleep(Duration::from_secs(2));
+    Ok(())
+}
+
+fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
+    let mut state = match load_reconciled_state(ctx) {
+        Ok(s) => s,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    let dev = match resolve_device(&state.set.devices, &state.booted_flags, selector) {
+        Ok(d) => d.clone(),
+        Err((code, msg)) => return SimctlOutcome::err(code, msg),
+    };
+    let idx = state.set.devices.iter().position(|d| d.udid == dev.udid);
+    let sess_state = idx
+        .and_then(|i| state.session_states.get(i).copied())
+        .unwrap_or(SessionState::Dead);
+    match sess_state {
+        SessionState::Standby => return SimctlOutcome::ok_text(String::new()),
+        SessionState::Booted => {
+            return SimctlOutcome::err(
+                EXIT_INVALID_STATE,
+                format!(
+                    "Unable to prewarm device in current state: Booted ({})",
+                    dev.udid
+                ),
+            );
+        }
+        SessionState::Dead => {}
+    }
+    let rt = match resolve_runtime(&state.runtimes, Some(&dev.runtime_identifier)) {
+        Ok(r) => r,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    if let Err(err) = boot_device(&ctx.paths, rt, &dev, ctx.engine, false, &ctx.env_vars) {
+        return SimctlOutcome::err(1, err);
+    }
+    let record = match load_session_record(&ctx.paths, &dev.udid) {
+        Ok(Some(r)) => r,
+        Ok(None) => return SimctlOutcome::err(1, "missing session record after prewarm boot"),
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    if let Err(err) = wait_for_prewarm_settle(&ctx.paths, &record, &ctx.env_vars) {
+        drop(shutdown_device(&ctx.paths, &record));
+        return SimctlOutcome::err(1, err);
+    }
+    if let Err(err) = standby_device(&ctx.paths, &record) {
+        return SimctlOutcome::err(1, err);
+    }
+    touch_last_booted_at(ctx, &mut state.set, &dev.udid)
+}
+
+fn exec_template(ctx: &SimctlContext, action: &TemplateAction) -> SimctlOutcome {
+    match action {
+        TemplateAction::Capture { device } => {
+            let state = match load_reconciled_state(ctx) {
+                Ok(s) => s,
+                Err(err) => return SimctlOutcome::err(1, err),
+            };
+            let dev = match resolve_device(&state.set.devices, &state.booted_flags, device) {
+                Ok(d) => d.clone(),
+                Err((code, msg)) => return SimctlOutcome::err(code, msg),
+            };
+            let idx = state.set.devices.iter().position(|d| d.udid == dev.udid);
+            let sess_state = idx
+                .and_then(|i| state.session_states.get(i).copied())
+                .unwrap_or(SessionState::Dead);
+            if let Some(state_name) = active_state_label(sess_state) {
+                return SimctlOutcome::err(
+                    EXIT_INVALID_STATE,
+                    format!(
+                        "Unable to capture template in current state: {state_name} ({})",
+                        dev.udid
+                    ),
+                );
+            }
+            let launchd_sha = resolve_runtime(&state.runtimes, Some(&dev.runtime_identifier))
+                .ok()
+                .and_then(|rt| rt.manifest.launchd_sim_sha256.clone());
+            match crate::template::capture_template(&ctx.paths, ctx.engine, &dev, launchd_sha) {
+                Ok(entry) => SimctlOutcome::ok_text(format!("{}\n", entry.key)),
+                Err(err) => SimctlOutcome::err(1, err),
+            }
+        }
+        TemplateAction::List { json } => {
+            let entries = match crate::template::list_templates(&ctx.paths) {
+                Ok(list) => list,
+                Err(err) => return SimctlOutcome::err(1, err),
+            };
+            if *json {
+                return json_outcome(&entries);
+            }
+            let mut out = String::new();
+            for entry in &entries {
+                push_fmt(
+                    &mut out,
+                    format_args!("{}\t{}\n", entry.key, entry.source_udid),
+                );
+            }
+            SimctlOutcome::ok_text(out)
+        }
+        TemplateAction::Delete { target } => {
+            match crate::template::delete_template(&ctx.paths, ctx.engine, target) {
+                Ok(_) => SimctlOutcome::ok_text(String::new()),
+                Err(err) => SimctlOutcome::err(1, err),
+            }
         }
     }
 }
@@ -1335,6 +1509,7 @@ mod tests {
                 runtime_root: prep.join("RuntimeRoot"),
                 runtime_version: "26.5".to_owned(),
                 runtime_build: "23F77".to_owned(),
+                launchd_sim_sha256: None,
                 coresim: CoreSimMeta {
                     coresim_root: PathBuf::from("/tmp/cs"),
                     coresimulator_version: Some("1".to_owned()),
@@ -1425,7 +1600,7 @@ mod tests {
         serve_sock: &Path,
     ) -> (
         std::sync::Arc<std::sync::atomic::AtomicBool>,
-        std::thread::JoinHandle<()>,
+        thread::JoinHandle<()>,
     ) {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
@@ -1436,7 +1611,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         assert!(listener.set_nonblocking(true).is_ok());
-        let handle = std::thread::spawn(move || {
+        let handle = thread::spawn(move || {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut conn, _)) => {
@@ -1450,7 +1625,7 @@ mod tests {
                         drop(conn.write_all(resp.as_bytes()));
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
+                        thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
                 }
@@ -1639,6 +1814,170 @@ mod tests {
             &ctx,
         );
         assert_eq!(ui_err.exit_code, EXIT_INVALID_STATE);
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    fn setup_template_exec_ctx(root: &Path) -> SimctlContext {
+        let prep = root.join("runtimes/prepared-ios26.5");
+        assert!(fs::create_dir_all(&prep).is_ok());
+        let manifest_json = format!(
+            concat!(
+                "{{\"schema\":\"xsim-prepared-runtime-v1\",\"engine\":\"docker\",",
+                "\"image\":\"localhost/xsim-runtime:wave6.28\",\"runtime_root\":\"{}\",",
+                "\"runtime_version\":\"26.5\",\"runtime_build\":\"23F77\",",
+                "\"coresim\":{{\"coresim_root\":\"{}\",\"device_type_name\":\"iPhone 17e\"}},",
+                "\"catalog\":{{\"catalog_sha256\":\"aa\",\"entitlements_sha256\":\"bb\"}},",
+                "\"overlay\":{{\"overlay_dir\":\"{}\"}}}}"
+            ),
+            prep.join("RuntimeRoot").display(),
+            root.join("apple").display(),
+            prep.join("overlay").display()
+        );
+        assert!(fs::write(prep.join("prepared-manifest.json"), manifest_json).is_ok());
+        SimctlContext {
+            paths: XsimPaths {
+                apple_store: root.join("apple"),
+                runtimes_dir: root.join("runtimes"),
+                state_dir: root.join("state"),
+            },
+            engine: ContainerEngine::Docker,
+            env_vars: BTreeMap::new(),
+            stdin_bytes: None,
+        }
+    }
+
+    fn capture_sample_template(ctx: &SimctlContext) {
+        let src = execute_simctl(
+            &SimctlCommand::Create {
+                name: "Src".to_owned(),
+                device_type: "iPhone 17e".to_owned(),
+                runtime: None,
+                no_template: true,
+            },
+            ctx,
+        );
+        assert_eq!(src.exit_code, EXIT_OK, "{}", src.stderr);
+        let src_data = device_layout(&ctx.paths, src.stdout.trim()).data_dir;
+        assert!(fs::create_dir_all(src_data.join("Library/Preferences")).is_ok());
+        assert!(
+            fs::write(
+                src_data.join("Library/Preferences/com.apple.migration.plist"),
+                b"m"
+            )
+            .is_ok()
+        );
+        let cap = execute_simctl(
+            &SimctlCommand::Template {
+                action: TemplateAction::Capture {
+                    device: src.stdout.trim().to_owned(),
+                },
+            },
+            ctx,
+        );
+        assert_eq!(cap.exit_code, EXIT_OK, "{}", cap.stderr);
+    }
+
+    #[test]
+    fn golden_template_auto_clones_and_respects_opt_outs() {
+        let nanos = crate::session::read_proc_starttime(std::process::id()).unwrap_or(1);
+        let root = PathBuf::from(format!("/tmp/xsim-exec-tpl-{nanos}-{}", std::process::id()));
+        let ctx = setup_template_exec_ctx(&root);
+        capture_sample_template(&ctx);
+
+        let listed = execute_simctl(
+            &SimctlCommand::Template {
+                action: TemplateAction::List { json: true },
+            },
+            &ctx,
+        );
+        assert_eq!(listed.exit_code, EXIT_OK);
+        assert!(listed.stdout.contains("SimRuntime.iOS-26-5"));
+        assert!(listed.stdout.contains("SimDeviceType.iPhone-17e"));
+
+        for (name, no_template, env_off, expect_cloned) in [
+            ("AutoClone", false, false, true),
+            ("NoFlag", true, false, false),
+            ("EnvOff", false, true, false),
+        ] {
+            let mut run_ctx = ctx.clone();
+            if env_off {
+                run_ctx
+                    .env_vars
+                    .insert("XSIM_DISABLE_GOLDEN_TEMPLATE".to_owned(), "1".to_owned());
+            }
+            let out = execute_simctl(
+                &SimctlCommand::Create {
+                    name: name.to_owned(),
+                    device_type: "iPhone 17e".to_owned(),
+                    runtime: None,
+                    no_template,
+                },
+                &run_ctx,
+            );
+            assert_eq!(out.exit_code, EXIT_OK);
+            let plist = device_layout(&ctx.paths, out.stdout.trim())
+                .data_dir
+                .join("Library/Preferences/com.apple.migration.plist");
+            assert_eq!(plist.is_file(), expect_cloned);
+        }
+
+        let del = execute_simctl(
+            &SimctlCommand::Template {
+                action: TemplateAction::Delete {
+                    target: "all".to_owned(),
+                },
+            },
+            &ctx,
+        );
+        assert_eq!(del.exit_code, EXIT_OK);
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn prewarm_accepts_standby_and_rejects_booted() {
+        let nanos = crate::session::read_proc_starttime(std::process::id()).unwrap_or(1);
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-exec-prewarm-{nanos}-{}",
+            std::process::id()
+        ));
+        let sock_dir = root.join("sock");
+        assert!(fs::create_dir_all(&sock_dir).is_ok());
+        let udid = generate_uuid_v4_upper().unwrap();
+        let ctx = setup_mock_standby_ctx(&root, &udid);
+        let freeze_file = root.join("cgroup.freeze");
+        assert!(fs::write(&freeze_file, "1\n").is_ok());
+        let (srv_stop, srv_thread) = spawn_mock_serve_health(&sock_dir.join("serve.sock"));
+        let rec = SessionRecord {
+            udid: udid.clone(),
+            engine: "podman".to_owned(),
+            container_name: "xsim-mock-prewarm".to_owned(),
+            gpud_pid: None,
+            serve_pid: None,
+            serve_starttime: None,
+            power_pid: None,
+            container_pid: Some(std::process::id()),
+            container_starttime: Some(nanos),
+            cgroup_freeze_path: Some(freeze_file.clone()),
+            standby: true,
+            socket_dir: sock_dir,
+            session_dir: device_layout(&ctx.paths, &udid).session_dir,
+        };
+        assert!(crate::store::save_session_record(&ctx.paths, &rec).is_ok());
+
+        let sb = execute_simctl(
+            &SimctlCommand::Prewarm {
+                device: udid.clone(),
+            },
+            &ctx,
+        );
+        assert_eq!(sb.exit_code, EXIT_OK, "{}", sb.stderr);
+
+        assert!(fs::write(&freeze_file, "0\n").is_ok());
+        let booted = execute_simctl(&SimctlCommand::Prewarm { device: udid }, &ctx);
+        assert_eq!(booted.exit_code, EXIT_INVALID_STATE);
+
+        srv_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(srv_thread.join());
         assert!(fs::remove_dir_all(&root).is_ok());
     }
 }

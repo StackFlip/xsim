@@ -37,6 +37,7 @@ extern int pthread_create(void **,const void *,void *(*)(void *),void *), pthrea
 #define RECEIVE_TOO_LARGE 0x10004004
 
 static int trace_origin;
+static uint64_t last_touch_ts;
 
 struct Client { uint32_t port; int audit_available; uint32_t audit[8]; };
 struct Bridge {
@@ -99,6 +100,18 @@ static int send_indigo(const struct Client *client,uint64_t sequence,int cleanup
     unsigned char message[XSIM_INDIGO_MULTITOUCH_SIZE];
     uint32_t port=client->port;
     uint64_t time=mach_absolute_time();
+    if(type==XSIM_INPUT_TOUCH) {
+        uint64_t real_now=time;
+        if(state==XSIM_INPUT_DOWN) {
+            if(last_touch_ts && time<=last_touch_ts) time=last_touch_ts+1000000ULL;
+        } else if(last_touch_ts) {
+            uint64_t spaced=last_touch_ts+4000000ULL;
+            uint64_t cap=real_now+64000000ULL;
+            if(time<spaced) time=spaced<cap?spaced:cap;
+            if(time<=last_touch_ts) time=last_touch_ts+1000ULL;
+        }
+        last_touch_ts=time;
+    }
     uint32_t size=XSIM_INDIGO_TOUCH_SIZE;
     if(type==XSIM_INPUT_KEYBOARD) {
         xsim_indigo_keyboard(message,port,time,7,code,state==XSIM_INPUT_DOWN);

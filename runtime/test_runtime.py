@@ -1064,6 +1064,28 @@ class RuntimeUnitTests(unittest.TestCase):
         self.assertIn("XSIM_FRAME_TRACE=1", traced_svcs["metal-sim-server"])
         self.assertNotIn("XSIM_FRAME_TRACE=1", traced_svcs["iosurface-remote-server"])
 
+    def test_build_host_and_parent_batch_script(self) -> None:
+        svcs = in_container_boot.build_host_services_spec(
+            width=1170,
+            height=2532,
+            scale=3,
+            refresh_centihz=12000,
+            metal_socket_container="/run/xsim/gpud.sock",
+            frame_trace=False,
+        )
+        script = in_container_boot.build_host_and_parent_batch_script(
+            services=svcs,
+            logs_darwin="/Volumes/SystemRoot/var/lib/xsim/session/logs",
+            launchctl_ctx_darwin="/Volumes/SystemRoot/usr/local/libexec/xsim/display/launchctl-context",
+            parent_plist_darwin="/Volumes/SystemRoot/var/lib/xsim/session/config/parent-job.plist",
+        )
+        self.assertIn("org.xsim.display.iosurface-remote-server", script)
+        self.assertIn("org.xsim.display.sfb-listener", script)
+        self.assertIn("org.xsim.display.indigo-input-bridge", script)
+        self.assertIn("org.xsim.display.metal-sim-server", script)
+        self.assertIn("/bin/launchctl load /Volumes/SystemRoot/var/lib/xsim/session/config/parent-job.plist &", script)
+        self.assertIn("for pid in $pids; do wait \"$pid\" || rc=$?; done", script)
+
     def test_ensure_owned_uid_gid_walks_and_skips_matching(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "owned"
@@ -1143,6 +1165,82 @@ class RuntimeUnitTests(unittest.TestCase):
             shm.write_bytes(hdr2 + bytearray(payload_len))
             updated = in_container_boot._sample_shm_ratios(shm, cache=cache)
             self.assertEqual(updated, (0.0, 0.0, 1))
+
+    def test_stage_nvme_from_copies_hot_assets_and_symlinks_runtime_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rr = root / "cold/RuntimeRoot"
+            (rr / "sbin").mkdir(parents=True)
+            (rr / "sbin/launchd_sim").write_bytes(b"launchd")
+            src = root / "cold/prepared-ios26.5"
+            for sub in ("dyld-cache", "catalog", "bridges", "overlay", "toolchain-cache"):
+                (src / sub).mkdir(parents=True)
+            (src / "dyld-cache/dyld_sim_shared_cache_x86_64").write_bytes(b"cache")
+            (src / "catalog/server.v2.tsv").write_text("tsv", encoding="utf-8")
+            (src / "catalog/entitlements.bin").write_bytes(b"ent")
+            (src / "bridges/xsim-appctl").write_bytes(b"app")
+            (src / "overlay/bin").mkdir(parents=True)
+            (src / "ino-index.bin").write_bytes(b"ino")
+            (src / "toolchain-cache/toolchain-receipt.json").write_text(
+                json.dumps(
+                    {
+                        "image": "localhost/xsim-runtime:wave6.28",
+                        "sysroot": str(src / "toolchain-cache/darling-sysroot"),
+                        "sim_system": str(src / "toolchain-cache/sim-system"),
+                    }
+                )
+            )
+            src_manifest = {
+                "schema": "xsim-prepared-runtime-v1",
+                "engine": "podman",
+                "image": "localhost/xsim-runtime:wave6.28",
+                "runtime_root": str(rr),
+                "runtime_version": "26.5",
+                "runtime_build": "23F77",
+                "coresim": {"coresim_root": str(root / "cold/coresim"), "device_type_name": "iPhone 17e"},
+                "dyld_cache": {"path": str(src / "dyld-cache")},
+                "ino_index": {"path": str(src / "ino-index.bin")},
+                "catalog": {
+                    "catalog_path": str(src / "catalog/server.v2.tsv"),
+                    "catalog_sha256": "aa",
+                    "entitlements_path": str(src / "catalog/entitlements.bin"),
+                    "entitlements_sha256": "bb",
+                },
+                "overlay": {"overlay_dir": str(src / "overlay")},
+                "bridges": {"appctl": {"path": str(src / "bridges/xsim-appctl")}},
+            }
+            (src / "prepared-manifest.json").write_text(json.dumps(src_manifest))
+
+            nvme_coresim = root / "nvme/apple-system26"
+            nvme_coresim.mkdir(parents=True)
+            dst = root / "nvme/prepared-ios26.5"
+            args = prepare_runtime.parse_args(
+                [
+                    "--stage-nvme-from",
+                    str(src),
+                    "--coresim-root",
+                    str(nvme_coresim),
+                    "--out-dir",
+                    str(dst),
+                    "--min-free-gib",
+                    "1",
+                ]
+            )
+            self.assertEqual(args.stage_nvme_from, src)
+
+            out_manifest = prepare_runtime.stage_nvme_from(src, dst, coresim_root=nvme_coresim, min_free_gib=1)
+            self.assertTrue((dst / "RuntimeRoot").is_symlink())
+            self.assertEqual((dst / "RuntimeRoot").resolve(), rr.resolve())
+            self.assertEqual(out_manifest["runtime_root"], str(rr.resolve()))
+            self.assertEqual(out_manifest["dyld_cache"]["path"], str(dst / "dyld-cache"))
+            self.assertEqual(out_manifest["ino_index"]["path"], str(dst / "ino-index.bin"))
+            self.assertEqual(out_manifest["catalog"]["catalog_path"], str(dst / "catalog/server.v2.tsv"))
+            self.assertEqual(out_manifest["overlay"]["overlay_dir"], str(dst / "overlay"))
+            self.assertEqual(out_manifest["bridges"]["appctl"]["path"], str(dst / "bridges/xsim-appctl"))
+            self.assertEqual(out_manifest["coresim"]["coresim_root"], str(nvme_coresim.resolve()))
+            receipt = json.loads((dst / "toolchain-cache/toolchain-receipt.json").read_text())
+            self.assertEqual(receipt["sysroot"], str(dst / "toolchain-cache/darling-sysroot"))
+            self.assertEqual(receipt["sim_system"], str(dst / "toolchain-cache/sim-system"))
 
     def test_zero_lab_paths_across_repo_code(self) -> None:
         for rel_dir in ("oci", "runtime", "crates"):

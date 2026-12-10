@@ -15,6 +15,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 RUNTIME_DIR = Path(__file__).resolve().parent
 REPO_ROOT = RUNTIME_DIR.parent
@@ -1700,6 +1701,113 @@ def rebuild_bridges_only(
     return manifest
 
 
+def _rewrite_under_root(raw_path: str, src_candidates: Sequence[Path], dst_root: Path) -> str:
+    abs_path = Path(os.path.abspath(raw_path))
+    resolved_path = Path(raw_path).resolve()
+    for base in src_candidates:
+        for cand in (abs_path, resolved_path):
+            try:
+                rel = cand.relative_to(base)
+                return str(dst_root / rel)
+            except ValueError:
+                continue
+    return raw_path
+
+
+def _copy_hot_dir(src: Path, dst: Path) -> None:
+    if dst.exists() or dst.is_symlink():
+        make_tree_writable_for_replace(dst)
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        else:
+            shutil.rmtree(dst)
+    shutil.copytree(src, dst, symlinks=True)
+
+
+def stage_nvme_from(
+    src_dir: Path,
+    out_dir: Path,
+    *,
+    coresim_root: Path | None = None,
+    min_free_gib: int = DEFAULT_MIN_FREE_GIB,
+) -> dict[str, Any]:
+    """Copy hot runtime assets to NVMe `--out-dir` and symlink cold `RuntimeRoot`."""
+    src_raw = Path(os.path.abspath(src_dir))
+    src_res = Path(src_dir).resolve()
+    out_res = Path(out_dir).resolve()
+    if out_res == src_res:
+        raise ValueError(f"--out-dir must differ from --stage-nvme-from ({src_res})")
+    manifest_src = src_res / "prepared-manifest.json"
+    if not manifest_src.is_file():
+        raise FileNotFoundError(f"Missing prepared-manifest.json in {src_res}")
+
+    out_res.mkdir(parents=True, exist_ok=True)
+    check_disk_floor(out_res, min_free_gib)
+
+    manifest = json.loads(manifest_src.read_text(encoding="utf-8"))
+    resolved_rr = Path(str(manifest["runtime_root"])).resolve()
+    if not (resolved_rr / "sbin/launchd_sim").is_file():
+        raise FileNotFoundError(f"Invalid runtime_root in manifest: {resolved_rr}")
+
+    for name in ("dyld-cache", "catalog", "bridges", "overlay", "toolchain-cache"):
+        src_item = src_res / name
+        if src_item.is_dir():
+            _copy_hot_dir(src_item, out_res / name)
+
+    src_ino = src_res / "ino-index.bin"
+    dst_ino = out_res / "ino-index.bin"
+    if src_ino.is_file():
+        if dst_ino.exists() or dst_ino.is_symlink():
+            if not dst_ino.is_symlink():
+                os.chmod(dst_ino, 0o600)
+            dst_ino.unlink()
+        shutil.copy2(src_ino, dst_ino)
+
+    dst_rr = out_res / "RuntimeRoot"
+    if dst_rr.exists() and not dst_rr.is_symlink():
+        make_tree_writable_for_replace(dst_rr)
+        shutil.rmtree(dst_rr)
+    else:
+        dst_rr.unlink(missing_ok=True)
+    dst_rr.symlink_to(resolved_rr)
+
+    src_candidates = tuple(dict.fromkeys((src_raw, src_res)))
+    manifest["runtime_root"] = str(resolved_rr)
+    if isinstance(manifest.get("dyld_cache"), dict) and isinstance(manifest["dyld_cache"].get("path"), str):
+        manifest["dyld_cache"]["path"] = _rewrite_under_root(manifest["dyld_cache"]["path"], src_candidates, out_res)
+    if isinstance(manifest.get("ino_index"), dict) and isinstance(manifest["ino_index"].get("path"), str):
+        manifest["ino_index"]["path"] = _rewrite_under_root(manifest["ino_index"]["path"], src_candidates, out_res)
+    if isinstance(manifest.get("catalog"), dict):
+        for key in ("catalog_path", "entitlements_path"):
+            val = manifest["catalog"].get(key)
+            if isinstance(val, str):
+                manifest["catalog"][key] = _rewrite_under_root(val, src_candidates, out_res)
+    if isinstance(manifest.get("overlay"), dict) and isinstance(manifest["overlay"].get("overlay_dir"), str):
+        manifest["overlay"]["overlay_dir"] = _rewrite_under_root(
+            manifest["overlay"]["overlay_dir"], src_candidates, out_res
+        )
+    if isinstance(manifest.get("bridges"), dict):
+        for bridge in manifest["bridges"].values():
+            if isinstance(bridge, dict) and isinstance(bridge.get("path"), str):
+                bridge["path"] = _rewrite_under_root(bridge["path"], src_candidates, out_res)
+    if coresim_root is not None:
+        if not isinstance(manifest.get("coresim"), dict):
+            manifest["coresim"] = {}
+        manifest["coresim"]["coresim_root"] = str(Path(coresim_root).resolve())
+
+    receipt_path = out_res / "toolchain-cache" / "toolchain-receipt.json"
+    if receipt_path.is_file():
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        for key in ("sysroot", "sim_system"):
+            val = receipt.get(key)
+            if isinstance(val, str):
+                receipt[key] = _rewrite_under_root(val, src_candidates, out_res)
+        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+    (out_res / "prepared-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     src = parser.add_mutually_exclusive_group(required=False)
@@ -1709,6 +1817,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--rebuild-bridges-only",
         action="store_true",
         help="Recompile repo-owned bridges and refresh overlay in an existing --out-dir",
+    )
+    parser.add_argument(
+        "--stage-nvme-from",
+        type=Path,
+        help="Copy hot prepared runtime assets from <src-dir> into --out-dir and symlink cold RuntimeRoot",
     )
     parser.add_argument(
         "--unpack-runtime-root",
@@ -1740,7 +1853,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--engine", choices=("podman", "docker"), default="podman")
     parser.add_argument("--min-free-gib", type=int, default=DEFAULT_MIN_FREE_GIB)
     args = parser.parse_args(argv)
-    if not args.rebuild_bridges_only:
+    if args.rebuild_bridges_only and args.stage_nvme_from is not None:
+        parser.error("--rebuild-bridges-only and --stage-nvme-from are mutually exclusive")
+    if not args.rebuild_bridges_only and args.stage_nvme_from is None:
         if (args.dmg is None) == (args.runtime_root is None):
             parser.error("one of --dmg or --runtime-root is required unless --rebuild-bridges-only is passed")
         if args.coresim_root is None:
@@ -1752,7 +1867,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.rebuild_bridges_only:
+    if args.stage_nvme_from is not None:
+        manifest = stage_nvme_from(
+            args.stage_nvme_from,
+            args.out_dir,
+            coresim_root=args.coresim_root,
+            min_free_gib=args.min_free_gib,
+        )
+    elif args.rebuild_bridges_only:
         manifest = rebuild_bridges_only(args.out_dir, image=args.image, engine=args.engine)
     else:
         manifest = prepare_runtime(

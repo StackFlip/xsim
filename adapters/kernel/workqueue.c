@@ -109,8 +109,16 @@ static int xsim_local_sem_wait(struct xsim_local_sem *s, uint64_t timeout_secs) 
             ts.nsec = (long)(rem % 1000000000ULL);
             tsp = &ts;
         }
+        uint64_t wait_start_ns = timeout_secs ? local_mono_ns() : 0ULL;
         int r = __linux_syscall(202, (long)&s->count, 128, 0, (long)tsp, 0, 0);
         if (r == -110) {
+            if (timeout_secs) {
+                uint64_t elapsed_ns = local_mono_ns() - wait_start_ns;
+                if (elapsed_ns > timeout_secs * 1000000000ULL + 500000000ULL) {
+                    deadline_ns = local_mono_ns() + timeout_secs * 1000000000ULL;
+                    continue;
+                }
+            }
             c = atomic_load_explicit(&s->count, memory_order_acquire);
             while (c > 0u) {
                 if (atomic_compare_exchange_weak_explicit(&s->count, &c, c - 1u,
@@ -127,7 +135,7 @@ static int xsim_local_sem_wait(struct xsim_local_sem *s, uint64_t timeout_secs) 
     atomic_fetch_sub_explicit(&s->waiters, 1u, memory_order_relaxed);
     return rc;
 }
-struct bucket { unsigned long priority;int active;struct xsim_local_sem wake;unsigned int workers,pending,busy,waking,manager_target;int nice; };
+struct bucket { unsigned long priority;int active;struct xsim_local_sem wake;unsigned int workers,pending,busy,waking,manager_target;int nice;uint64_t last_retire_ns; };
 struct worker_start { struct bucket *bucket;struct xsim_local_sem ready;_Atomic int error; };
 static struct bucket buckets[BUCKETS];
 static struct xsim_workqueue_config configuration;
@@ -305,9 +313,13 @@ static void *worker(void *context)
         unlock();
         int kr = xsim_local_sem_wait(&bucket->wake, use_timeout ? idle_secs : 0ULL);
         if (kr == 49) {
+            uint64_t now_ns = local_mono_ns();
             lock();
             if (!bucket->pending && bucket->priority != 0x02000000UL &&
-                bucket->workers > 1 && bucket->workers > bucket->busy + bucket->waking) {
+                bucket->workers > 1 && bucket->workers > bucket->busy + bucket->waking &&
+                (bucket->last_retire_ns == 0 || now_ns < bucket->last_retire_ns ||
+                 (now_ns - bucket->last_retire_ns) >= 500000000ULL)) {
+                bucket->last_retire_ns = now_ns;
                 --bucket->workers;
                 --active_workers;
                 unlock();

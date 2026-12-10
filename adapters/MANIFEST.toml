@@ -65,7 +65,7 @@ sha256 = "544dca33bbe07a9f1e7c6ca6e4a12c5e119b5334c60c3f7bb50417e8561d178e"
 [[files]]
 path = "display/indigo_input_bridge.c"
 group = "display"
-sha256 = "b3fb573d187b1f817ef89df5ee6359f2d57ae19d577de3bd614826531f6d8a12"
+sha256 = "ddb21c944fe16b22b5b0d17a3d8f1b8336bba02a994abb225226990c066e4b92"
 
 [[files]]
 path = "display/indigo_wire.h"
@@ -550,7 +550,7 @@ sha256 = "9a61823ca626368092912f030444c1bde0768f63bc5290d8e5986197d71c5e28"
 [[files]]
 path = "kernel/workqueue.c"
 group = "kernel"
-sha256 = "033e1e7de0997d09f00184414c737c046fa4a50c57e70eec8c4f89b3c9627daa"
+sha256 = "3ac3949c01fc216918bd01e569a4bb9500a34f7553efe57f94c1465723ea40a1"
 
 [[files]]
 path = "kernel/workqueue.h"

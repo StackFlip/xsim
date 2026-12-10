@@ -76,6 +76,8 @@ pub struct PreparedRuntimeManifest {
     pub runtime_root: PathBuf,
     pub runtime_version: String,
     pub runtime_build: String,
+    #[serde(default)]
+    pub launchd_sim_sha256: Option<String>,
     pub coresim: CoreSimMeta,
     #[serde(default)]
     pub dyld_cache: Option<DyldCacheMeta>,
@@ -542,6 +544,7 @@ mod tests {
             runtime_root: PathBuf::from("/tmp/rt"),
             runtime_version: "26.5".to_owned(),
             runtime_build: "23F77".to_owned(),
+            launchd_sim_sha256: None,
             coresim: CoreSimMeta {
                 coresim_root: PathBuf::from("/tmp/cs"),
                 coresimulator_version: Some("1051.55".to_owned()),

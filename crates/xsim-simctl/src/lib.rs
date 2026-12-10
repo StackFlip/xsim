@@ -6,6 +6,7 @@ pub mod execute;
 pub mod parse_dev;
 pub mod session;
 pub mod store;
+pub mod template;
 
 pub use parse_dev::*;
 
@@ -60,6 +61,14 @@ pub enum AppContainerKind {
     Data,
 }
 
+/// Operation requested under `simctl template`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateAction {
+    Capture { device: String },
+    List { json: bool },
+    Delete { target: String },
+}
+
 /// Parsed Apple `simctl` subcommand and validated arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimctlCommand {
@@ -69,11 +78,12 @@ pub enum SimctlCommand {
         available_only: bool,
         json: bool,
     },
-    /// `simctl create <name> <device-type> [<runtime>]`
+    /// `simctl create [--no-template] <name> <device-type> [<runtime>]`
     Create {
         name: String,
         device_type: String,
         runtime: Option<String>,
+        no_template: bool,
     },
     /// `simctl delete <device|unavailable|all>`
     Delete { target: DeleteTarget },
@@ -81,10 +91,14 @@ pub enum SimctlCommand {
     Erase { target: EraseTarget },
     /// `simctl boot <device> [--fresh]`
     Boot { device: String, fresh: bool },
+    /// `simctl prewarm <device>`
+    Prewarm { device: String },
     /// `simctl standby <device>`
     Standby { device: String },
     /// `simctl shutdown [--standby] <device>`
     Shutdown { device: String, standby: bool },
+    /// `simctl template <capture|list|delete> ...`
+    Template { action: TemplateAction },
     /// `simctl bootstatus <device> [-b]`
     BootStatus {
         device: String,
@@ -311,11 +325,15 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "erase" => parse_erase(rest),
         "boot" => parse_device_with_flag("boot", "--fresh", rest)
             .map(|(device, fresh)| SimctlCommand::Boot { device, fresh }),
+        "prewarm" => {
+            parse_single_device("prewarm", rest).map(|device| SimctlCommand::Prewarm { device })
+        }
         "standby" => {
             parse_single_device("standby", rest).map(|device| SimctlCommand::Standby { device })
         }
         "shutdown" => parse_device_with_flag("shutdown", "--standby", rest)
             .map(|(device, standby)| SimctlCommand::Shutdown { device, standby }),
+        "template" => parse_template(rest),
         "bootstatus" => parse_bootstatus(rest),
         "spawn" => parse_spawn(rest),
         "launch" => parse_launch(rest),
@@ -371,34 +389,76 @@ fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
 }
 
 fn parse_create(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
-    let Some((name, rest1)) = args.split_first() else {
+    let mut no_template = false;
+    let mut pos: Vec<&str> = Vec::with_capacity(3);
+    for tok in args {
+        if tok == "--no-template" {
+            no_template = true;
+        } else if tok.starts_with('-') || pos.len() >= 3 {
+            return Err(SimctlParseError::UnknownFlag {
+                subcommand: "create",
+                flag: tok.clone(),
+            });
+        } else {
+            pos.push(tok.as_str());
+        }
+    }
+    let Some(&name) = pos.first() else {
         return Err(SimctlParseError::MissingArg {
             subcommand: "create",
             arg: "name",
         });
     };
-    let Some((device_type, rest2)) = rest1.split_first() else {
+    let Some(&device_type) = pos.get(1) else {
         return Err(SimctlParseError::MissingArg {
             subcommand: "create",
             arg: "device-type",
         });
     };
-    let runtime = if let Some((rt, tail)) = rest2.split_first() {
-        if let Some(extra) = tail.first() {
+    Ok(SimctlCommand::Create {
+        name: name.to_owned(),
+        device_type: device_type.to_owned(),
+        runtime: pos.get(2).map(|s| (*s).to_owned()),
+        no_template,
+    })
+}
+
+fn parse_template(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let Some((verb, tail)) = args.split_first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "template",
+            arg: "capture|list|delete",
+        });
+    };
+    let action = match verb.as_str() {
+        "capture" => TemplateAction::Capture {
+            device: parse_single_device("template capture", tail)?,
+        },
+        "list" => {
+            let mut json = false;
+            for tok in tail {
+                if tok == "--json" || tok == "-j" {
+                    json = true;
+                } else {
+                    return Err(SimctlParseError::UnknownFlag {
+                        subcommand: "template list",
+                        flag: tok.clone(),
+                    });
+                }
+            }
+            TemplateAction::List { json }
+        }
+        "delete" => TemplateAction::Delete {
+            target: parse_single_device("template delete", tail)?,
+        },
+        _ => {
             return Err(SimctlParseError::UnknownFlag {
-                subcommand: "create",
-                flag: extra.clone(),
+                subcommand: "template",
+                flag: verb.clone(),
             });
         }
-        Some(rt.clone())
-    } else {
-        None
     };
-    Ok(SimctlCommand::Create {
-        name: name.clone(),
-        device_type: device_type.clone(),
-        runtime,
-    })
+    Ok(SimctlCommand::Template { action })
 }
 
 fn parse_delete(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
@@ -772,6 +832,7 @@ mod tests {
                 name: "Phone".to_owned(),
                 device_type: "iPhone 17e".to_owned(),
                 runtime: None,
+                no_template: false,
             }
         );
         assert_eq!(
@@ -813,6 +874,47 @@ mod tests {
         );
         let serialized = serde_json::to_string(&DeviceListJson::default()).unwrap();
         assert_eq!(serialized, r#"{"devices":{}}"#);
+    }
+
+    #[test]
+    fn parses_wave_e4b_prewarm_and_template_commands() {
+        assert_eq!(
+            parse_simctl_args(&vecs(&["create", "--no-template", "Phone", "iPhone 17e"])).unwrap(),
+            SimctlCommand::Create {
+                name: "Phone".to_owned(),
+                device_type: "iPhone 17e".to_owned(),
+                runtime: None,
+                no_template: true,
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&["prewarm", "Phone"])).unwrap(),
+            SimctlCommand::Prewarm {
+                device: "Phone".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&["template", "capture", "Phone"])).unwrap(),
+            SimctlCommand::Template {
+                action: TemplateAction::Capture {
+                    device: "Phone".to_owned(),
+                },
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&["template", "list", "--json"])).unwrap(),
+            SimctlCommand::Template {
+                action: TemplateAction::List { json: true },
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&["template", "delete", "all"])).unwrap(),
+            SimctlCommand::Template {
+                action: TemplateAction::Delete {
+                    target: "all".to_owned(),
+                },
+            }
+        );
     }
 
     #[test]

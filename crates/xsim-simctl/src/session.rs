@@ -348,7 +348,7 @@ fn wait_cgroup_frozen(freeze_path: &Path, freeze: bool, budget: Duration) -> Res
                 events_path.display()
             ));
         }
-        thread::sleep(Duration::from_micros(200));
+        thread::sleep(Duration::from_micros(100));
     }
 }
 
@@ -1095,6 +1095,7 @@ pub fn resume_device_fast(
     freeze_path: &Path,
 ) -> Result<SessionRecord, String> {
     request_cgroup_freeze(freeze_path, false)?;
+    wait_cgroup_frozen(freeze_path, false, Duration::from_millis(100))?;
     let updated = SessionRecord {
         standby: false,
         ..record.clone()
@@ -2408,6 +2409,48 @@ mod tests {
 
         fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
         assert_eq!(write_cgroup_freeze(&freeze, false), Ok(()));
+        assert_eq!(fs::read_to_string(&freeze).unwrap(), "0\n");
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn resume_device_fast_waits_for_cgroup_events_thaw() {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-fast-{}", now_nanos()));
+        let paths = XsimPaths {
+            apple_store: root.join("apple"),
+            runtimes_dir: root.join("runtimes"),
+            state_dir: root.join("state"),
+        };
+        fs::create_dir_all(&root).unwrap();
+        let freeze = root.join("cgroup.freeze");
+        let events = root.join("cgroup.events");
+        fs::write(&freeze, "1\n").unwrap();
+        fs::write(&events, "populated 1\nfrozen 1\n").unwrap();
+
+        let rec = SessionRecord {
+            udid: "11111111-2222-4333-8444-555555555555".to_owned(),
+            engine: "podman".to_owned(),
+            container_name: "xsim-fast-test".to_owned(),
+            gpud_pid: None,
+            serve_pid: None,
+            serve_starttime: None,
+            power_pid: None,
+            container_pid: None,
+            container_starttime: None,
+            cgroup_freeze_path: Some(freeze.clone()),
+            standby: true,
+            socket_dir: root.join("sock"),
+            session_dir: root.join("session"),
+        };
+
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            drop(fs::write(&events, "populated 1\nfrozen 0\n"));
+        });
+        let resumed = resume_device_fast(&paths, &rec, &freeze);
+        assert!(handle.join().is_ok());
+        assert!(resumed.is_ok(), "unexpected error: {resumed:?}");
+        assert!(!resumed.unwrap().standby);
         assert_eq!(fs::read_to_string(&freeze).unwrap(), "0\n");
         assert!(fs::remove_dir_all(&root).is_ok());
     }

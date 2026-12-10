@@ -66,6 +66,7 @@ fn setup_fake_runtime(root: &Path) -> SimctlContext {
         runtime_root: rt_root,
         runtime_version: "26.5".to_owned(),
         runtime_build: "23F77".to_owned(),
+        launchd_sim_sha256: None,
         coresim: CoreSimMeta {
             coresim_root: coresim,
             coresimulator_version: Some("1051.55".to_owned()),
@@ -237,6 +238,7 @@ fn full_offline_device_and_app_lifecycle_enforces_apple_exit_codes() {
             name: "DevPhone".to_owned(),
             device_type: "iPhone 17e".to_owned(),
             runtime: None,
+            no_template: false,
         },
         &ctx,
     );

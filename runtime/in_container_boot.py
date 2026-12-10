@@ -10,6 +10,7 @@ import copy
 import json
 import os
 import plistlib
+import shlex
 import signal
 import stat
 import struct
@@ -1023,6 +1024,62 @@ def start_host_services(
     return timings
 
 
+def build_host_and_parent_batch_script(
+    *,
+    services: Sequence[tuple[str, str, str, list[str], list[str]]],
+    logs_darwin: str,
+    launchctl_ctx_darwin: str,
+    parent_plist_darwin: str,
+) -> str:
+    """Build a single Darling `/bin/sh -c` script launching all host services and `parent-job.plist`."""
+    lines = ["pids=''"]
+    for name, label, _marker, env_list, cmd_args in services:
+        darwin_log = f"{logs_darwin}/{name}.log"
+        argv = [
+            launchctl_ctx_darwin,
+            "submit",
+            "-l",
+            label,
+            "-o",
+            darwin_log,
+            "-e",
+            darwin_log,
+            "--",
+            "/usr/bin/env",
+            *env_list,
+            *cmd_args,
+        ]
+        lines.append(f"{shlex.join(argv)} &")
+        lines.append('pids="$pids $!"')
+    lines.append(f"/bin/launchctl load {shlex.quote(parent_plist_darwin)} &")
+    lines.append('pids="$pids $!"')
+    lines.append("rc=0")
+    lines.append('for pid in $pids; do wait "$pid" || rc=$?; done')
+    lines.append('exit "$rc"')
+    return "\n".join(lines)
+
+
+def wait_for_host_services_ready(
+    *,
+    logs_dir: Path,
+    services: Sequence[tuple[str, str, str, list[str], list[str]]],
+    timeout: float = 20.0,
+) -> dict[str, float]:
+    """Wait concurrently for all host service logs to emit their ready markers."""
+    t0 = time.monotonic()
+
+    def _wait_one(name: str, marker: str) -> float:
+        wait_for_log_marker(logs_dir / f"{name}.log", marker, timeout=timeout)
+        return round((time.monotonic() - t0) * 1000.0, 2)
+
+    timings: dict[str, float] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(services))) as pool:
+        futs = {pool.submit(_wait_one, name, marker): name for name, _, marker, _, _ in services}
+        for fut in futs:
+            timings[futs[fut]] = fut.result()
+    return timings
+
+
 def _sample_shm_ratios(
     shm_path: Path,
     cache: dict[str, tuple[int, tuple[float, float, int]]] | None = None,
@@ -1280,58 +1337,54 @@ def main(argv: Sequence[str] | None = None) -> int:
             if os.environ.get("XSIM_FRAME_TRACE") == "1"
             else None
         )
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as prep_pool:
-            fut_mdns = prep_pool.submit(start_mdns_bridge, socket_dir, logs_dir)
-            fut_srv = prep_pool.submit(
-                run_darling,
-                prefix,
-                "shell",
-                "/usr/bin/true",
-                env_extra=dserver_env,
-                check=False,
-            )
-            mdns_proc = fut_mdns.result()
-            res_srv = fut_srv.result()
-        if res_srv.returncode != 0:
-            raise RuntimeError(f"darlingserver readiness check failed: rc={res_srv.returncode} err={res_srv.stderr!r}")
-        phases["darlingserver_ready_ms"] = round((time.monotonic() - t_srv) * 1000.0, 2)
+        mdns_proc = start_mdns_bridge(socket_dir, logs_dir)
 
-        # 3. Start host Mach receivers and load parent launchd_sim job in parallel
-        t_host = time.monotonic()
         self_env = staged["self_env"]
         assert isinstance(self_env, dict)
-
-        def _load_parent() -> float:
-            t_lp = time.monotonic()
-            res_load = run_darling(
-                prefix,
-                "shell",
-                "/bin/launchctl",
-                "load",
-                f"{staged['session_darwin']}/config/parent-job.plist",
-                check=False,
+        display_bin = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
+        launchctl_ctx = f"{display_bin}/launchctl-context"
+        logs_darwin = f"{staged['session_darwin']}/logs"
+        services = build_host_services_spec(
+            width=int(self_env["SIMULATOR_MAINSCREEN_WIDTH"]),
+            height=int(self_env["SIMULATOR_MAINSCREEN_HEIGHT"]),
+            scale=int(float(self_env["SIMULATOR_MAINSCREEN_SCALE"])),
+            refresh_centihz=args.refresh_centihz,
+            metal_socket_container=args.metal_socket,
+            debug_logs=args.debug_logs,
+            frame_trace=os.environ.get("XSIM_FRAME_TRACE") == "1",
+            disable_shm_ring=os.environ.get("XSIM_DISABLE_SHM_RING") == "1",
+        )
+        for svc_name, _, _, _, _ in services:
+            (logs_dir / f"{svc_name}.log").unlink(missing_ok=True)
+        batch_script = build_host_and_parent_batch_script(
+            services=services,
+            logs_darwin=logs_darwin,
+            launchctl_ctx_darwin=launchctl_ctx,
+            parent_plist_darwin=f"{staged['session_darwin']}/config/parent-job.plist",
+        )
+        res_batch = run_darling(
+            prefix,
+            "shell",
+            "/bin/sh",
+            "-c",
+            batch_script,
+            env_extra=dserver_env,
+            check=False,
+        )
+        if res_batch.returncode != 0:
+            raise RuntimeError(
+                f"darlingserver/host/parent startup failed: rc={res_batch.returncode} "
+                f"stdout={res_batch.stdout!r} stderr={res_batch.stderr!r}"
             )
-            if res_load.returncode != 0:
-                raise RuntimeError(f"launchctl load parent-job failed: {res_load.stderr!r}")
-            return round((time.monotonic() - t_lp) * 1000.0, 2)
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            fut_host = pool.submit(
-                start_host_services,
-                prefix=prefix,
-                logs_dir=logs_dir,
-                logs_darwin=f"{staged['session_darwin']}/logs",
-                width=int(self_env["SIMULATOR_MAINSCREEN_WIDTH"]),
-                height=int(self_env["SIMULATOR_MAINSCREEN_HEIGHT"]),
-                scale=int(float(self_env["SIMULATOR_MAINSCREEN_SCALE"])),
-                refresh_centihz=args.refresh_centihz,
-                metal_socket_container=args.metal_socket,
-                debug_logs=args.debug_logs,
-            )
-            fut_parent = pool.submit(_load_parent)
-            host_svc_timings = fut_host.result()
-            phases["load_parent_ms"] = fut_parent.result()
-        phases["host_services_ms"] = round((time.monotonic() - t_host) * 1000.0, 2)
+        batch_ms = round((time.monotonic() - t_srv) * 1000.0, 2)
+        phases["darlingserver_ready_ms"] = batch_ms
+        phases["load_parent_ms"] = batch_ms
+        host_svc_timings = wait_for_host_services_ready(
+            logs_dir=logs_dir,
+            services=services,
+            timeout=20.0,
+        )
+        phases["host_services_ms"] = round((time.monotonic() - t_srv) * 1000.0, 2)
 
         liblaunch_sim = f"{staged['overlay_darwin']}/usr/lib/system/host/liblaunch_sim.dylib"
         helpers_darwin = "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers"

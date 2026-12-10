@@ -216,7 +216,7 @@ def _run_standby_cycle(
 
     def _run_wake_swipe() -> None:
         try:
-            parity.swipe_norm(serve_sock, (0.82, 0.50), (0.20, 0.50), steps=6, duration_s=0.08)
+            parity.swipe_norm(serve_sock, (0.82, 0.50), (0.20, 0.50), steps=14, duration_s=0.18)
         except Exception as exc:
             swipe_errors.append(exc)
 
@@ -232,9 +232,9 @@ def _run_standby_cycle(
     resume_to_first_frame_ms = round((t_frame - t_res0) * 1000.0, 2)
     after_thaw_to_frame_ms = round((t_frame - t_after_cli) * 1000.0, 2)
 
-    time.sleep(0.5)
-    parity.swipe_norm(serve_sock, (0.20, 0.50), (0.82, 0.50), steps=6, duration_s=0.08)
-    time.sleep(0.5)
+    time.sleep(0.8)
+    parity.swipe_norm(serve_sock, (0.20, 0.50), (0.82, 0.50), steps=14, duration_s=0.18)
+    time.sleep(1.0)
 
     state_after_resume = probe_simctl_device_state(xsim_bin, env, udid, engine)
     if state_after_resume != "Booted":
