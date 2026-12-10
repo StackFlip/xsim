@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Headless `serve-sim` AVCC `H.264` / `MJPEG` video, `PNG` capture, and binary `WebSocket` HID contract (ADR-0003).
 
+pub mod audio;
 pub mod config;
 pub mod encode;
 pub mod frame_store;
@@ -22,8 +23,54 @@ pub const FRAME_HEADER_LEN: usize = 25;
 pub const MAX_FRAME_PAYLOAD_BYTES: u32 = 16 * 1024 * 1024;
 /// Upper bound of normalized basis-point touch coordinates (`100.00%`).
 pub const MAX_COORD_BASIS_POINTS: u16 = 10_000;
+/// Maximum logical finger index (`0` primary, `1` secondary) for multi-touch gestures.
+pub const MAX_FINGER_INDEX: u8 = 1;
 /// Fixed encoded byte size of [`InputEvent`] frames.
 pub const INPUT_FRAME_LEN: usize = 6;
+
+/// Hardware button source codes matching `adapters/display/input_protocol.h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u16)]
+pub enum HardwareButton {
+    Home = 0,
+    Lock = 1,
+    Ringer = 401,
+    VolumeUp = 405,
+    VolumeDown = 406,
+}
+
+impl HardwareButton {
+    /// Wire integer code sent to `indigo-input-bridge`.
+    #[must_use]
+    pub const fn code(self) -> u16 {
+        self as u16
+    }
+
+    /// Decode a wire integer button code into [`HardwareButton`].
+    #[must_use]
+    pub const fn from_code(code: u16) -> Option<Self> {
+        match code {
+            0 => Some(Self::Home),
+            1 => Some(Self::Lock),
+            401 => Some(Self::Ringer),
+            405 => Some(Self::VolumeUp),
+            406 => Some(Self::VolumeDown),
+            _ => None,
+        }
+    }
+
+    /// Dense array slot index (`0..5`) for button down/up state tracking.
+    #[must_use]
+    pub const fn slot_index(self) -> usize {
+        match self {
+            Self::Home => 0,
+            Self::Lock => 1,
+            Self::Ringer => 2,
+            Self::VolumeUp => 3,
+            Self::VolumeDown => 4,
+        }
+    }
+}
 
 /// Supported video codecs exposed over headless `serve-sim`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,11 +93,50 @@ pub struct FrameHeader {
 /// Binary WebSocket input events accepted by `serve-sim`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputEvent {
-    TouchDown { x_norm_bp: u16, y_norm_bp: u16 },
-    TouchMove { x_norm_bp: u16, y_norm_bp: u16 },
-    TouchUp { x_norm_bp: u16, y_norm_bp: u16 },
+    TouchDown {
+        x_norm_bp: u16,
+        y_norm_bp: u16,
+    },
+    TouchMove {
+        x_norm_bp: u16,
+        y_norm_bp: u16,
+    },
+    TouchUp {
+        x_norm_bp: u16,
+        y_norm_bp: u16,
+    },
     HomeButton,
-    KeyPress { hid_usage: u16, pressed: bool },
+    KeyPress {
+        hid_usage: u16,
+        pressed: bool,
+    },
+    FingerTouchDown {
+        finger: u8,
+        x_norm_bp: u16,
+        y_norm_bp: u16,
+    },
+    FingerTouchMove {
+        finger: u8,
+        x_norm_bp: u16,
+        y_norm_bp: u16,
+    },
+    FingerTouchUp {
+        finger: u8,
+        x_norm_bp: u16,
+        y_norm_bp: u16,
+    },
+    HardwareButton {
+        button: HardwareButton,
+        pressed: bool,
+    },
+    HardwareButtonTap {
+        button: HardwareButton,
+    },
+    ScrollDelta {
+        x_norm_bp: u16,
+        y_norm_bp: u16,
+        delta_quarter_lines: i8,
+    },
 }
 
 /// Wire framing errors for `serve-sim` headers and input packets.
@@ -63,6 +149,8 @@ pub enum WireError {
     ZeroDimensions,
     UnknownInputTag(u8),
     CoordOutOfRange { x: u16, y: u16 },
+    InvalidFinger(u8),
+    UnknownButton(u16),
 }
 
 impl fmt::Display for WireError {
@@ -82,6 +170,10 @@ impl fmt::Display for WireError {
                     "normalized coord ({x}, {y}) exceeds {MAX_COORD_BASIS_POINTS}"
                 )
             }
+            Self::InvalidFinger(finger) => {
+                write!(f, "finger index {finger} exceeds {MAX_FINGER_INDEX}")
+            }
+            Self::UnknownButton(code) => write!(f, "unknown hardware button code {code}"),
         }
     }
 }
@@ -163,39 +255,15 @@ impl InputEvent {
     /// Encode input event into a 6-byte binary WebSocket payload.
     ///
     /// # Errors
-    /// Returns [`WireError::CoordOutOfRange`] when touch coordinates exceed `10_000` basis points.
+    /// Returns [`WireError::CoordOutOfRange`] or [`WireError::InvalidFinger`] on out-of-range fields.
     ///
     /// # Panics
     /// Panics only if internal cursor accounting fails to match `INPUT_FRAME_LEN`.
     pub fn encode(self) -> Result<[u8; INPUT_FRAME_LEN], WireError> {
-        let (tag, a, b) = match self {
-            Self::TouchDown {
-                x_norm_bp,
-                y_norm_bp,
-            } => {
-                check_coords(x_norm_bp, y_norm_bp)?;
-                (1_u8, x_norm_bp, y_norm_bp)
-            }
-            Self::TouchMove {
-                x_norm_bp,
-                y_norm_bp,
-            } => {
-                check_coords(x_norm_bp, y_norm_bp)?;
-                (2_u8, x_norm_bp, y_norm_bp)
-            }
-            Self::TouchUp {
-                x_norm_bp,
-                y_norm_bp,
-            } => {
-                check_coords(x_norm_bp, y_norm_bp)?;
-                (3_u8, x_norm_bp, y_norm_bp)
-            }
-            Self::HomeButton => (4_u8, 0, 0),
-            Self::KeyPress { hid_usage, pressed } => (5_u8, hid_usage, u16::from(pressed)),
-        };
+        let (tag, meta, a, b) = encode_event_fields(self)?;
         let mut out = [0_u8; INPUT_FRAME_LEN];
         let mut cursor = 0_usize;
-        write_bytes(&mut out, &mut cursor, &[tag, 0]);
+        write_bytes(&mut out, &mut cursor, &[tag, meta]);
         write_bytes(&mut out, &mut cursor, &a.to_be_bytes());
         write_bytes(&mut out, &mut cursor, &b.to_be_bytes());
         assert_eq!(cursor, INPUT_FRAME_LEN);
@@ -205,7 +273,7 @@ impl InputEvent {
     /// Decode a 6-byte binary WebSocket input event payload.
     ///
     /// # Errors
-    /// Returns [`WireError`] on invalid length, unknown tag, or out-of-range coordinates.
+    /// Returns [`WireError`] on invalid length, unknown tag/button/finger, or out-of-range coordinates.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         if bytes.len() != INPUT_FRAME_LEN {
             return Err(WireError::BadLength {
@@ -217,38 +285,156 @@ impl InputEvent {
             expected: INPUT_FRAME_LEN,
             actual: bytes.len(),
         })?;
+        let meta = *bytes.get(1).ok_or(WireError::BadLength {
+            expected: INPUT_FRAME_LEN,
+            actual: bytes.len(),
+        })?;
         let a = u16::from_be_bytes(read_array2(bytes, 2)?);
         let b = u16::from_be_bytes(read_array2(bytes, 4)?);
-        match tag {
-            1 => {
-                check_coords(a, b)?;
-                Ok(Self::TouchDown {
-                    x_norm_bp: a,
-                    y_norm_bp: b,
-                })
-            }
-            2 => {
-                check_coords(a, b)?;
-                Ok(Self::TouchMove {
-                    x_norm_bp: a,
-                    y_norm_bp: b,
-                })
-            }
-            3 => {
-                check_coords(a, b)?;
-                Ok(Self::TouchUp {
-                    x_norm_bp: a,
-                    y_norm_bp: b,
-                })
-            }
-            4 => Ok(Self::HomeButton),
-            5 => Ok(Self::KeyPress {
-                hid_usage: a,
-                pressed: b != 0,
-            }),
-            other => Err(WireError::UnknownInputTag(other)),
+        decode_event_fields(tag, meta, a, b)
+    }
+}
+
+fn encode_event_fields(ev: InputEvent) -> Result<(u8, u8, u16, u16), WireError> {
+    match ev {
+        InputEvent::TouchDown {
+            x_norm_bp,
+            y_norm_bp,
+        } => {
+            check_coords(x_norm_bp, y_norm_bp)?;
+            Ok((1_u8, 0, x_norm_bp, y_norm_bp))
+        }
+        InputEvent::TouchMove {
+            x_norm_bp,
+            y_norm_bp,
+        } => {
+            check_coords(x_norm_bp, y_norm_bp)?;
+            Ok((2_u8, 0, x_norm_bp, y_norm_bp))
+        }
+        InputEvent::TouchUp {
+            x_norm_bp,
+            y_norm_bp,
+        } => {
+            check_coords(x_norm_bp, y_norm_bp)?;
+            Ok((3_u8, 0, x_norm_bp, y_norm_bp))
+        }
+        InputEvent::HomeButton => Ok((4_u8, 0, 0, 0)),
+        InputEvent::KeyPress { hid_usage, pressed } => Ok((5_u8, 0, hid_usage, u16::from(pressed))),
+        InputEvent::FingerTouchDown {
+            finger,
+            x_norm_bp,
+            y_norm_bp,
+        } => encode_finger_fields(6_u8, finger, x_norm_bp, y_norm_bp),
+        InputEvent::FingerTouchMove {
+            finger,
+            x_norm_bp,
+            y_norm_bp,
+        } => encode_finger_fields(7_u8, finger, x_norm_bp, y_norm_bp),
+        InputEvent::FingerTouchUp {
+            finger,
+            x_norm_bp,
+            y_norm_bp,
+        } => encode_finger_fields(8_u8, finger, x_norm_bp, y_norm_bp),
+        InputEvent::HardwareButton { button, pressed } => {
+            Ok((9_u8, u8::from(pressed), button.code(), 0))
+        }
+        InputEvent::HardwareButtonTap { button } => Ok((10_u8, 0, button.code(), 0)),
+        InputEvent::ScrollDelta {
+            x_norm_bp,
+            y_norm_bp,
+            delta_quarter_lines,
+        } => {
+            check_coords(x_norm_bp, y_norm_bp)?;
+            Ok((
+                11_u8,
+                delta_quarter_lines.to_be_bytes()[0],
+                x_norm_bp,
+                y_norm_bp,
+            ))
         }
     }
+}
+
+fn encode_finger_fields(
+    tag: u8,
+    finger: u8,
+    x_norm_bp: u16,
+    y_norm_bp: u16,
+) -> Result<(u8, u8, u16, u16), WireError> {
+    check_finger(finger)?;
+    check_coords(x_norm_bp, y_norm_bp)?;
+    Ok((tag, finger, x_norm_bp, y_norm_bp))
+}
+
+fn decode_event_fields(tag: u8, meta: u8, a: u16, b: u16) -> Result<InputEvent, WireError> {
+    match tag {
+        1..=3 => {
+            check_coords(a, b)?;
+            Ok(match tag {
+                1 => InputEvent::TouchDown {
+                    x_norm_bp: a,
+                    y_norm_bp: b,
+                },
+                2 => InputEvent::TouchMove {
+                    x_norm_bp: a,
+                    y_norm_bp: b,
+                },
+                _ => InputEvent::TouchUp {
+                    x_norm_bp: a,
+                    y_norm_bp: b,
+                },
+            })
+        }
+        4 => Ok(InputEvent::HomeButton),
+        5 => Ok(InputEvent::KeyPress {
+            hid_usage: a,
+            pressed: b != 0,
+        }),
+        6..=8 => {
+            check_finger(meta)?;
+            check_coords(a, b)?;
+            Ok(match tag {
+                6 => InputEvent::FingerTouchDown {
+                    finger: meta,
+                    x_norm_bp: a,
+                    y_norm_bp: b,
+                },
+                7 => InputEvent::FingerTouchMove {
+                    finger: meta,
+                    x_norm_bp: a,
+                    y_norm_bp: b,
+                },
+                _ => InputEvent::FingerTouchUp {
+                    finger: meta,
+                    x_norm_bp: a,
+                    y_norm_bp: b,
+                },
+            })
+        }
+        9 => Ok(InputEvent::HardwareButton {
+            button: HardwareButton::from_code(a).ok_or(WireError::UnknownButton(a))?,
+            pressed: meta != 0,
+        }),
+        10 => Ok(InputEvent::HardwareButtonTap {
+            button: HardwareButton::from_code(a).ok_or(WireError::UnknownButton(a))?,
+        }),
+        11 => {
+            check_coords(a, b)?;
+            Ok(InputEvent::ScrollDelta {
+                x_norm_bp: a,
+                y_norm_bp: b,
+                delta_quarter_lines: i8::from_be_bytes([meta]),
+            })
+        }
+        other => Err(WireError::UnknownInputTag(other)),
+    }
+}
+
+fn check_finger(finger: u8) -> Result<(), WireError> {
+    if finger > MAX_FINGER_INDEX {
+        return Err(WireError::InvalidFinger(finger));
+    }
+    Ok(())
 }
 
 fn check_coords(x: u16, y: u16) -> Result<(), WireError> {
@@ -309,7 +495,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::config::{LogVerbosity, ServeConfig};
+    use super::config::{AudioBackendKind, LogVerbosity, ServeConfig};
     use super::frame_store::HealthReport;
     use super::ingest::{
         XSIM_FRAME_BGRA, XSIM_FRAME_FLAG_SHM_RING, XSIM_FRAME_HEADER_SIZE, XSIM_FRAME_MAGIC,
@@ -359,6 +545,33 @@ mod tests {
                 hid_usage: 45,
                 pressed: true,
             },
+            InputEvent::FingerTouchDown {
+                finger: 1,
+                x_norm_bp: 3000,
+                y_norm_bp: 4000,
+            },
+            InputEvent::FingerTouchMove {
+                finger: 1,
+                x_norm_bp: 3200,
+                y_norm_bp: 4200,
+            },
+            InputEvent::FingerTouchUp {
+                finger: 1,
+                x_norm_bp: 3200,
+                y_norm_bp: 4200,
+            },
+            InputEvent::HardwareButton {
+                button: HardwareButton::VolumeUp,
+                pressed: true,
+            },
+            InputEvent::HardwareButtonTap {
+                button: HardwareButton::Lock,
+            },
+            InputEvent::ScrollDelta {
+                x_norm_bp: 5000,
+                y_norm_bp: 5000,
+                delta_quarter_lines: -8,
+            },
         ] {
             let wire = ev.encode().unwrap();
             assert_eq!(InputEvent::decode(&wire).unwrap(), ev);
@@ -394,6 +607,19 @@ mod tests {
             bad_ev.encode(),
             Err(WireError::CoordOutOfRange { .. })
         ));
+        assert!(matches!(
+            InputEvent::FingerTouchDown {
+                finger: 2,
+                x_norm_bp: 100,
+                y_norm_bp: 100
+            }
+            .encode(),
+            Err(WireError::InvalidFinger(2))
+        ));
+        assert_eq!(
+            InputEvent::decode(&[9, 1, 0x03, 0xe7, 0, 0]).unwrap_err(),
+            WireError::UnknownButton(999)
+        );
     }
 
     fn write_test_shm_frame(
@@ -558,6 +784,9 @@ mod tests {
             http_listen: Some("127.0.0.1:0".parse().unwrap()),
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             verbosity: LogVerbosity::Quiet,
+            audio_socket: None,
+            audio_backend: AudioBackendKind::Auto,
+            control: None,
         };
         let handle = ServeHandle::start(&cfg).unwrap();
         let addr = handle.bound_http_addr().unwrap();
@@ -585,6 +814,169 @@ mod tests {
         )
         .unwrap();
         s_shut.flush().unwrap();
+        handle.shutdown();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    fn http_post_raw(addr: std::net::SocketAddr, path: &str, body: &[u8]) -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        s.write_all(body).unwrap();
+        s.flush().unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8(raw[..split].to_vec()).unwrap();
+        (head, raw[split + 4..].to_vec())
+    }
+
+    #[test]
+    fn control_and_clipboard_endpoints_report_unconfigured_and_proxy_when_configured() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = PathBuf::from(format!("/tmp/xsim-serve-ctrl-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+
+        let mock_bin = root.join("mock-xsim.sh");
+        let clip_file = root.join("clip.txt");
+        let log_file = root.join("calls.log");
+        let script = format!(
+            "#!/bin/sh\nprintf 'XSIM_STATE_DIR=%s XSIM_RUNTIMES_DIR=%s %s\\n' \"$XSIM_STATE_DIR\" \"$XSIM_RUNTIMES_DIR\" \"$*\" >> {log}\ncase \"$*\" in\n  *pbpaste*) cat {clip} 2>/dev/null || true ;;\n  *pbcopy*) cat > {clip} ;;\n  *) exit 0 ;;\nesac\n",
+            log = log_file.display(),
+            clip = clip_file.display()
+        );
+        fs::write(&mock_bin, script).unwrap();
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = ServeConfig {
+            display_socket: root.join("display.sock"),
+            input_socket: root.join("input.sock"),
+            shm_path: Some(root.join("frames.shm")),
+            serve_socket: None,
+            http_listen: Some("127.0.0.1:0".parse().unwrap()),
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            verbosity: LogVerbosity::Quiet,
+            audio_socket: None,
+            audio_backend: AudioBackendKind::Auto,
+            control: Some(config::SimctlControlConfig {
+                simctl_bin: mock_bin,
+                udid: "11111111-1111-1111-1111-111111111111".to_owned(),
+                state_dir: root.join("state"),
+                runtimes_dir: root.join("runtimes"),
+                engine: "podman".to_owned(),
+            }),
+        };
+        let handle = ServeHandle::start(&cfg).unwrap();
+        let addr = handle.bound_http_addr().unwrap();
+
+        let (shake_hdr, _) = http_post_raw(addr, "/control/shake", &[]);
+        assert!(shake_hdr.contains("200 OK"), "shake={shake_hdr}");
+        let (bad_rot_hdr, _) = http_post_raw(addr, "/control/orientation", b"upside-invalid");
+        assert!(bad_rot_hdr.contains("400 Bad Request"));
+        let (rot_hdr, _) = http_post_raw(addr, "/control/orientation", b"landscape-left");
+        assert!(rot_hdr.contains("200 OK"));
+        let (cp_post_hdr, _) = http_post_raw(addr, "/clipboard", "hello ios\n✓".as_bytes());
+        assert!(cp_post_hdr.contains("200 OK"));
+        let (cp_get_hdr, cp_body) = http_get(addr, "/clipboard");
+        assert!(cp_get_hdr.contains("200 OK"));
+        assert_eq!(String::from_utf8(cp_body).unwrap(), "hello ios\n✓");
+
+        let logged = fs::read_to_string(&log_file).unwrap();
+        let expected_env = format!(
+            "XSIM_STATE_DIR={} XSIM_RUNTIMES_DIR={} --engine podman simctl ",
+            root.join("state").display(),
+            root.join("runtimes").display()
+        );
+        assert!(logged.lines().all(|line| line.starts_with(&expected_env)));
+        assert!(
+            logged.contains("--engine podman simctl ui 11111111-1111-1111-1111-111111111111 shake")
+        );
+        assert!(
+            logged.contains("--engine podman simctl ui 11111111-1111-1111-1111-111111111111 orientation landscape-left")
+        );
+
+        handle.shutdown();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn serves_health_and_live_audio_pcm_over_http() {
+        let root = PathBuf::from(format!("/tmp/xsim-serve-audio-http-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        let audio_sock = root.join("audio.sock");
+
+        let cfg = ServeConfig {
+            display_socket: root.join("display.sock"),
+            input_socket: root.join("input.sock"),
+            shm_path: Some(root.join("frames.shm")),
+            serve_socket: None,
+            http_listen: Some("127.0.0.1:0".parse().unwrap()),
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            verbosity: LogVerbosity::Quiet,
+            audio_socket: Some(audio_sock.clone()),
+            audio_backend: AudioBackendKind::Null,
+            control: None,
+        };
+        let handle = ServeHandle::start(&cfg).unwrap();
+        let addr = handle.bound_http_addr().unwrap();
+
+        let mut audio_client = UnixStream::connect(&audio_sock).unwrap();
+        let mut hdr = [0_u8; 16];
+        hdr[0..4].copy_from_slice(b"XSA0");
+        hdr[4..8].copy_from_slice(&1_u32.to_le_bytes());
+        hdr[8..12].copy_from_slice(&48_000_u32.to_le_bytes());
+        hdr[12..14].copy_from_slice(&2_u16.to_le_bytes());
+        hdr[14..16].copy_from_slice(&1_u16.to_le_bytes());
+        audio_client.write_all(&hdr).unwrap();
+        audio_client.flush().unwrap();
+
+        // Start GET /audio.pcm subscriber before sending PCM chunk.
+        let mut pcm_http = TcpStream::connect(addr).unwrap();
+        pcm_http
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            pcm_http,
+            "GET /audio.pcm HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        pcm_http.flush().unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        let payload = vec![0x2A_u8; 4096];
+        audio_client.write_all(&4096_u32.to_le_bytes()).unwrap();
+        audio_client.write_all(&payload).unwrap();
+        audio_client.flush().unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        let (_, h_body) = http_get(addr, "/health");
+        let report: HealthReport = serde_json::from_slice(&h_body).unwrap();
+        assert!(report.audio_connected);
+        assert_eq!(report.audio_frames_received, 1);
+        assert_eq!(report.audio_backend.as_deref(), Some("null"));
+
+        let mut pcm_reader = BufReader::new(pcm_http);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = pcm_reader.read_line(&mut line).unwrap();
+            if n == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        let mut got_pcm = vec![0_u8; 4096];
+        pcm_reader.read_exact(&mut got_pcm).unwrap();
+        assert_eq!(got_pcm, payload);
+
+        drop(audio_client);
         handle.shutdown();
         fs::remove_dir_all(&root).ok();
     }

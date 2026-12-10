@@ -3,8 +3,80 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 /// CLI usage summary for `xsim serve` and `xsim-serve`.
-pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--http-listen <ADDR:PORT>] [--ffmpeg-bin <PATH>] [--quiet] [--frame-trace]";
+pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--http-listen <ADDR:PORT>] [--audio-socket <PATH>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--quiet] [--frame-trace]";
+
+/// Selected host audio output backend for guest `audio.sock` PCM streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AudioBackendKind {
+    #[default]
+    Auto,
+    PipeWire,
+    Pulse,
+    Null,
+}
+
+impl AudioBackendKind {
+    /// Parse an `--audio-backend` CLI value.
+    ///
+    /// # Errors
+    /// Returns a descriptive error for unrecognized backend names.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "auto" => Ok(Self::Auto),
+            "pipewire" => Ok(Self::PipeWire),
+            "pulse" => Ok(Self::Pulse),
+            "null" => Ok(Self::Null),
+            other => Err(format!(
+                "invalid --audio-backend {other:?}, expected auto|pipewire|pulse|null"
+            )),
+        }
+    }
+
+    /// Canonical lowercase backend identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PipeWire => "pipewire",
+            Self::Pulse => "pulse",
+            Self::Null => "null",
+        }
+    }
+}
+
+/// Optional `xsim simctl` invocation parameters for viewer/HTTP control endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimctlControlConfig {
+    pub simctl_bin: PathBuf,
+    pub udid: String,
+    pub state_dir: PathBuf,
+    pub runtimes_dir: PathBuf,
+    pub engine: String,
+}
+
+impl SimctlControlConfig {
+    /// Validate non-empty UDID/binary/engine and absolute state/runtimes directories.
+    ///
+    /// # Errors
+    /// Returns a descriptive error string when any control field is invalid.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.simctl_bin.as_os_str().is_empty() {
+            return Err("--simctl-bin cannot be empty".to_owned());
+        }
+        if self.udid.trim().is_empty() {
+            return Err("--simctl-udid cannot be empty".to_owned());
+        }
+        if self.engine.trim().is_empty() {
+            return Err("--simctl-engine cannot be empty".to_owned());
+        }
+        ensure_abs("simctl_state_dir", &self.state_dir)?;
+        ensure_abs("simctl_runtimes_dir", &self.runtimes_dir)?;
+        Ok(())
+    }
+}
 
 /// Runtime configuration for the headless `xsim-serve` daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +88,9 @@ pub struct ServeConfig {
     pub http_listen: Option<SocketAddr>,
     pub ffmpeg_bin: PathBuf,
     pub verbosity: LogVerbosity,
+    pub audio_socket: Option<PathBuf>,
+    pub audio_backend: AudioBackendKind,
+    pub control: Option<SimctlControlConfig>,
 }
 
 /// Logging verbosity selection for `xsim-serve`.
@@ -53,6 +128,12 @@ impl ServeConfig {
         if let Some(path) = &self.serve_socket {
             ensure_abs("serve_socket", path)?;
         }
+        if let Some(path) = &self.audio_socket {
+            ensure_abs("audio_socket", path)?;
+        }
+        if let Some(ctrl) = &self.control {
+            ctrl.validate()?;
+        }
         if self.serve_socket.is_none() && self.http_listen.is_none() {
             return Err("at least one of --serve-socket or --http-listen is required".to_owned());
         }
@@ -82,63 +163,155 @@ fn take_arg_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, 
     Ok(val.clone())
 }
 
+#[derive(Default)]
+struct ServeParseBuilder {
+    display_socket: Option<PathBuf>,
+    input_socket: Option<PathBuf>,
+    shm_path: Option<PathBuf>,
+    serve_socket: Option<PathBuf>,
+    http_listen: Option<SocketAddr>,
+    ffmpeg_bin: Option<PathBuf>,
+    verbosity: LogVerbosity,
+    audio_socket: Option<PathBuf>,
+    audio_backend: AudioBackendKind,
+    simctl_bin: Option<PathBuf>,
+    simctl_udid: Option<String>,
+    simctl_state_dir: Option<PathBuf>,
+    simctl_runtimes_dir: Option<PathBuf>,
+    simctl_engine: Option<String>,
+}
+
+impl ServeParseBuilder {
+    fn apply(&mut self, args: &[String], idx: &mut usize, flag: &str) -> Result<(), String> {
+        match flag {
+            "--help" | "-h" => return Err(SERVE_USAGE.to_owned()),
+            "--quiet" => self.verbosity = LogVerbosity::Quiet,
+            "--frame-trace" => self.verbosity = LogVerbosity::FrameTrace,
+            "--display-socket" => {
+                self.display_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
+                return Ok(());
+            }
+            "--input-socket" => {
+                self.input_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
+                return Ok(());
+            }
+            "--shm-path" => {
+                self.shm_path = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
+                return Ok(());
+            }
+            "--serve-socket" => {
+                self.serve_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
+                return Ok(());
+            }
+            "--audio-socket" => {
+                self.audio_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
+                return Ok(());
+            }
+            "--audio-backend" => {
+                let raw = take_arg_val(args, idx, flag)?;
+                self.audio_backend = AudioBackendKind::parse(&raw)?;
+                return Ok(());
+            }
+            "--ffmpeg-bin" => {
+                self.ffmpeg_bin = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
+                return Ok(());
+            }
+            "--http-listen" => {
+                let raw = take_arg_val(args, idx, flag)?;
+                self.http_listen = Some(
+                    raw.parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid --http-listen {raw:?}: {e}"))?,
+                );
+                return Ok(());
+            }
+            "--simctl-bin"
+            | "--simctl-udid"
+            | "--simctl-state-dir"
+            | "--simctl-runtimes-dir"
+            | "--simctl-engine" => return self.apply_control(args, idx, flag),
+            other => return Err(format!("unknown flag {other:?}\n{SERVE_USAGE}")),
+        }
+        *idx = idx.saturating_add(1);
+        Ok(())
+    }
+
+    fn apply_control(
+        &mut self,
+        args: &[String],
+        idx: &mut usize,
+        flag: &str,
+    ) -> Result<(), String> {
+        let val = take_arg_val(args, idx, flag)?;
+        match flag {
+            "--simctl-bin" => self.simctl_bin = Some(PathBuf::from(val)),
+            "--simctl-udid" => self.simctl_udid = Some(val),
+            "--simctl-state-dir" => self.simctl_state_dir = Some(PathBuf::from(val)),
+            "--simctl-runtimes-dir" => self.simctl_runtimes_dir = Some(PathBuf::from(val)),
+            "--simctl-engine" => self.simctl_engine = Some(val),
+            other => return Err(format!("unknown control flag {other:?}")),
+        }
+        Ok(())
+    }
+
+    fn finish_control(&self) -> Result<Option<SimctlControlConfig>, String> {
+        let any_set = self.simctl_bin.is_some()
+            || self.simctl_udid.is_some()
+            || self.simctl_state_dir.is_some()
+            || self.simctl_runtimes_dir.is_some()
+            || self.simctl_engine.is_some();
+        if !any_set {
+            return Ok(None);
+        }
+        Ok(Some(SimctlControlConfig {
+            simctl_bin: self
+                .simctl_bin
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("xsim")),
+            udid: self
+                .simctl_udid
+                .clone()
+                .ok_or_else(|| "missing --simctl-udid when control flags are set".to_owned())?,
+            state_dir: self.simctl_state_dir.clone().ok_or_else(|| {
+                "missing --simctl-state-dir when control flags are set".to_owned()
+            })?,
+            runtimes_dir: self.simctl_runtimes_dir.clone().ok_or_else(|| {
+                "missing --simctl-runtimes-dir when control flags are set".to_owned()
+            })?,
+            engine: self
+                .simctl_engine
+                .clone()
+                .unwrap_or_else(|| "podman".to_owned()),
+        }))
+    }
+}
+
 /// Parse command-line arguments after `xsim serve` or `xsim-serve`.
 ///
 /// # Errors
 /// Returns [`SERVE_USAGE`] when `--help`/`-h` is requested, or a descriptive error for invalid flags/values.
 pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
-    let mut display_socket: Option<PathBuf> = None;
-    let mut input_socket: Option<PathBuf> = None;
-    let mut shm_path: Option<PathBuf> = None;
-    let mut serve_socket: Option<PathBuf> = None;
-    let mut http_listen: Option<SocketAddr> = None;
-    let mut ffmpeg_bin = PathBuf::from("ffmpeg");
-    let mut verbosity = LogVerbosity::Normal;
-
+    let mut b = ServeParseBuilder::default();
     let mut idx = 0_usize;
-    while let Some(arg) = args.get(idx) {
-        match arg.as_str() {
-            "--help" | "-h" => return Err(SERVE_USAGE.to_owned()),
-            "--quiet" => {
-                verbosity = LogVerbosity::Quiet;
-                idx = idx.saturating_add(1);
-            }
-            "--frame-trace" => {
-                verbosity = LogVerbosity::FrameTrace;
-                idx = idx.saturating_add(1);
-            }
-            "--display-socket" => {
-                display_socket = Some(PathBuf::from(take_arg_val(args, &mut idx, arg)?));
-            }
-            "--input-socket" => {
-                input_socket = Some(PathBuf::from(take_arg_val(args, &mut idx, arg)?));
-            }
-            "--shm-path" => shm_path = Some(PathBuf::from(take_arg_val(args, &mut idx, arg)?)),
-            "--serve-socket" => {
-                serve_socket = Some(PathBuf::from(take_arg_val(args, &mut idx, arg)?));
-            }
-            "--ffmpeg-bin" => ffmpeg_bin = PathBuf::from(take_arg_val(args, &mut idx, arg)?),
-            "--http-listen" => {
-                let raw = take_arg_val(args, &mut idx, arg)?;
-                http_listen = Some(
-                    raw.parse::<SocketAddr>()
-                        .map_err(|e| format!("invalid --http-listen {raw:?}: {e}"))?,
-                );
-            }
-            other => return Err(format!("unknown flag {other:?}\n{SERVE_USAGE}")),
-        }
+    while let Some(arg) = args.get(idx).cloned() {
+        b.apply(args, &mut idx, &arg)?;
     }
 
+    let control = b.finish_control()?;
     let cfg = ServeConfig {
-        display_socket: display_socket
+        display_socket: b
+            .display_socket
             .ok_or_else(|| format!("missing --display-socket\n{SERVE_USAGE}"))?,
-        input_socket: input_socket
+        input_socket: b
+            .input_socket
             .ok_or_else(|| format!("missing --input-socket\n{SERVE_USAGE}"))?,
-        shm_path,
-        serve_socket,
-        http_listen,
-        ffmpeg_bin,
-        verbosity,
+        shm_path: b.shm_path,
+        serve_socket: b.serve_socket,
+        http_listen: b.http_listen,
+        ffmpeg_bin: b.ffmpeg_bin.unwrap_or_else(|| PathBuf::from("ffmpeg")),
+        verbosity: b.verbosity,
+        audio_socket: b.audio_socket,
+        audio_backend: b.audio_backend,
+        control,
     };
     cfg.validate()?;
     Ok(cfg)
@@ -161,6 +334,16 @@ mod tests {
             "/tmp/xsim/input.sock",
             "--http-listen",
             "127.0.0.1:0",
+            "--audio-socket",
+            "/tmp/xsim/audio.sock",
+            "--audio-backend",
+            "pipewire",
+            "--simctl-udid",
+            "11111111-1111-1111-1111-111111111111",
+            "--simctl-state-dir",
+            "/tmp/xsim/state",
+            "--simctl-runtimes-dir",
+            "/tmp/xsim/runtimes",
             "--frame-trace",
         ]))
         .unwrap();
@@ -169,6 +352,8 @@ mod tests {
             PathBuf::from("/tmp/xsim/frames.shm")
         );
         assert_eq!(cfg.verbosity, LogVerbosity::FrameTrace);
+        assert_eq!(cfg.audio_backend, AudioBackendKind::PipeWire);
+        assert!(cfg.control.is_some());
 
         assert!(
             parse_serve_args(&vecs(&[
@@ -187,6 +372,19 @@ mod tests {
                 "/tmp/d",
                 "--input-socket",
                 "/tmp/i"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_serve_args(&vecs(&[
+                "--display-socket",
+                "/tmp/d",
+                "--input-socket",
+                "/tmp/i",
+                "--http-listen",
+                "127.0.0.1:8080",
+                "--audio-backend",
+                "alsa"
             ]))
             .is_err()
         );

@@ -10,9 +10,16 @@
 #import <dlfcn.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <stdint.h>
 #import <stdio.h>
+#import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
+
+extern uint32_t notify_post(const char *name);
+extern uint32_t notify_register_check(const char *name, int *out_token);
+extern uint32_t notify_set_state(int token, uint64_t state64);
+extern uint32_t notify_cancel(int token);
 
 static BOOL load_fw(const char *path) {
     void *h = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
@@ -280,6 +287,8 @@ static int cmd_container(const char *bundle_id, const char *kind) {
     return 0;
 }
 
+static int cmd_terminate(const char *bundle_id);
+
 static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg_start) {
     if (!load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices")) {
         return 2;
@@ -304,35 +313,43 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
         }
     }
 
-    __block BOOL done = NO;
-    __block NSError *openErr = nil;
-    __block id handleOut = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-
     if (svcCls) {
         id svc = ((id(*)(Class, SEL))objc_msgSend)(svcCls, sel_registerName("serviceWithDefaultShellEndpoint"));
         SEL openSel = sel_registerName("openApplication:withOptions:completion:");
         if (svc && [svc respondsToSelector:openSel]) {
-            void (^cb)(id, NSError *) = ^(id handle, NSError *error) {
-                handleOut = handle;
-                openErr = error;
-                done = YES;
-                dispatch_semaphore_signal(sem);
-            };
-            ((void(*)(id, SEL, id, id, id))objc_msgSend)(svc, openSel, bid, openOpts, cb);
-            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
-            if (done && !openErr) {
-                int pid = query_fbs_pid(sysSvc, bid);
-                if (pid <= 0 && handleOut && [handleOut respondsToSelector:sel_registerName("pid")]) {
-                    pid = ((int(*)(id, SEL))objc_msgSend)(handleOut, sel_registerName("pid"));
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                __block BOOL done = NO;
+                __block NSError *openErr = nil;
+                __block id handleOut = nil;
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                void (^cb)(id, NSError *) = ^(id handle, NSError *error) {
+                    handleOut = handle;
+                    openErr = error;
+                    done = YES;
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void(*)(id, SEL, id, id, id))objc_msgSend)(svc, openSel, bid, openOpts, cb);
+                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+                if (done && !openErr) {
+                    int pid = query_fbs_pid(sysSvc, bid);
+                    if (pid <= 0 && handleOut && [handleOut respondsToSelector:sel_registerName("pid")]) {
+                        pid = ((int(*)(id, SEL))objc_msgSend)(handleOut, sel_registerName("pid"));
+                    }
+                    fprintf(stderr, "FBSOpenApplicationService ok handle=%s pid=%d\n",
+                            handleOut ? [[handleOut description] UTF8String] : "nil", pid);
+                    printf("pid=%d\n", pid > 0 ? pid : 0);
+                    return 0;
                 }
-                fprintf(stderr, "FBSOpenApplicationService ok handle=%s pid=%d\n",
-                        handleOut ? [[handleOut description] UTF8String] : "nil", pid);
-                printf("pid=%d\n", pid > 0 ? pid : 0);
-                return 0;
+                fprintf(stderr, "FBSOpenApplicationService err=%s\n",
+                        openErr ? [[openErr description] UTF8String] : "timeout");
+                if (attempt == 0 && query_fbs_pid(sysSvc, bid) > 0) {
+                    fprintf(stderr, "relaunch: terminating existing %s before retry\n", bundle_id);
+                    (void)cmd_terminate(bundle_id);
+                    usleep(300000);
+                    continue;
+                }
+                break;
             }
-            fprintf(stderr, "FBSOpenApplicationService err=%s\n",
-                    openErr ? [[openErr description] UTF8String] : "timeout");
         }
     }
 
@@ -538,10 +555,580 @@ static int cmd_openurl(const char *raw_url) {
     return 1;
 }
 
+static NSData *read_file_or_stdin(const char *path_or_null) {
+    if (path_or_null && path_or_null[0] != '\0') {
+        NSString *p = [NSString stringWithUTF8String:path_or_null];
+        return p ? [NSData dataWithContentsOfFile:p] : nil;
+    }
+    NSMutableData *buf = [NSMutableData data];
+    unsigned char tmp[8192];
+    ssize_t n = 0;
+    while ((n = read(STDIN_FILENO, tmp, sizeof(tmp))) > 0) {
+        [buf appendBytes:tmp length:(NSUInteger)n];
+    }
+    return buf;
+}
+
+static int cmd_pbcopy(const char *path_or_null) {
+    NSData *raw = read_file_or_stdin(path_or_null);
+    if (!raw) {
+        fprintf(stderr, "pbcopy: failed reading input bytes\n");
+        return 1;
+    }
+    if (!load_fw("/System/Library/PrivateFrameworks/Pasteboard.framework/Pasteboard")) {
+        return 2;
+    }
+    Class itemCls = objc_getClass("PBItem");
+    Class colCls = objc_getClass("PBItemCollection");
+    Class connCls = objc_getClass("PBServerConnection");
+    if (!itemCls || !colCls || !connCls) {
+        fprintf(stderr, "pbcopy: Pasteboard classes unavailable\n");
+        return 2;
+    }
+    id item = ((id(*)(Class, SEL, id, id))objc_msgSend)(
+        itemCls, sel_registerName("itemWithData:type:"), raw, @"public.utf8-plain-text");
+    NSArray *items = item ? @[item] : @[];
+    id col = ((id(*)(id, SEL, id))objc_msgSend)([colCls alloc], sel_registerName("initWithItems:"), items);
+    if (!col) {
+        return 1;
+    }
+    ((void(*)(id, SEL, id))objc_msgSend)(col, sel_registerName("setName:"), @"com.apple.UIKit.pboard.general");
+    ((void(*)(id, SEL, BOOL))objc_msgSend)(col, sel_registerName("setPersistent:"), YES);
+    id conn = ((id(*)(Class, SEL))objc_msgSend)(connCls, sel_registerName("defaultConnection"));
+    id endpoint = ((id(*)(id, SEL))objc_msgSend)(col, sel_registerName("dataConsumersEndpoint"));
+    NSError *err = nil;
+    id saveResp = ((id(*)(id, SEL, id, id, NSError *__autoreleasing *))objc_msgSend)(
+        conn, sel_registerName("savePasteboard:dataProviderEndpoint:error:"), col, endpoint, &err);
+    ((void(*)(id, SEL))objc_msgSend)(col, sel_registerName("shutdown"));
+    if (!saveResp || err != nil) {
+        fprintf(stderr, "pbcopy savePasteboard failed: %s\n",
+                err ? [[err description] UTF8String] : "nil response");
+        return 1;
+    }
+    return 0;
+}
+
+static int cmd_pbpaste(void) {
+    if (!load_fw("/System/Library/PrivateFrameworks/Pasteboard.framework/Pasteboard")) {
+        return 2;
+    }
+    Class connCls = objc_getClass("PBServerConnection");
+    id conn = connCls ? ((id(*)(Class, SEL))objc_msgSend)(connCls, sel_registerName("defaultConnection")) : nil;
+    if (!conn) {
+        return 2;
+    }
+    NSError *err = nil;
+    id col = ((id(*)(id, SEL, id, BOOL, id, id, NSError *__autoreleasing *))objc_msgSend)(
+        conn,
+        sel_registerName("pasteboardWithName:createIfNeeded:authenticationBlock:dataOwnerBlock:error:"),
+        @"com.apple.UIKit.pboard.general",
+        NO,
+        nil,
+        nil,
+        &err);
+    if (!col) {
+        return 0;
+    }
+    NSArray *items = ((id(*)(id, SEL))objc_msgSend)(col, sel_registerName("items"));
+    id first = items.firstObject;
+    if (!first) {
+        return 0;
+    }
+    NSUUID *colUuid = ((id(*)(id, SEL))objc_msgSend)(col, sel_registerName("UUID"));
+    NSArray *types = ((id(*)(id, SEL))objc_msgSend)(first, sel_registerName("availableTypes"));
+    NSString *chosen = nil;
+    for (NSString *cand in @[@"public.utf8-plain-text", @"public.plain-text", @"public.text"]) {
+        if ([types containsObject:cand]) {
+            chosen = cand;
+            break;
+        }
+    }
+    if (!chosen && types.count > 0) {
+        chosen = types.firstObject;
+    }
+    if (!chosen) {
+        return 0;
+    }
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSData *outData = nil;
+    SEL reqSel = sel_registerName(
+        "requestItemFromPasteboardWithName:UUID:authenticationMessage:itemIndex:typeIdentifier:dataOwner:loadContext:completionBlock:");
+    void (^cb)(id, id, id, id) = ^(id dataObj, id urlWrap, id respMeta, id cbErr) {
+        (void)respMeta;
+        if ([dataObj isKindOfClass:[NSData class]]) {
+            outData = (NSData *)dataObj;
+        } else if (urlWrap && [urlWrap respondsToSelector:sel_registerName("url")]) {
+            NSURL *u = ((id(*)(id, SEL))objc_msgSend)(urlWrap, sel_registerName("url"));
+            if (u) {
+                outData = [NSData dataWithContentsOfURL:u];
+            }
+        }
+        if (cbErr) {
+            fprintf(stderr, "pbpaste requestItem error: %s\n", [[cbErr description] UTF8String]);
+        }
+        dispatch_semaphore_signal(sem);
+    };
+    ((void(*)(id, SEL, id, id, id, NSUInteger, id, NSInteger, id, id))objc_msgSend)(
+        conn, reqSel, @"com.apple.UIKit.pboard.general", colUuid, nil, 0, chosen, 0, nil, cb);
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    if (outData && outData.length > 0) {
+        fwrite(outData.bytes, 1, outData.length, stdout);
+        fflush(stdout);
+    }
+    return 0;
+}
+
+static int cmd_ui_appearance(const char *arg_or_null) {
+    if (!load_fw("/System/Library/PrivateFrameworks/UIKitServices.framework/UIKitServices")) {
+        return 2;
+    }
+    Class cls = objc_getClass("UISUserInterfaceStyleMode");
+    if (!cls) {
+        return 2;
+    }
+    id mode = ((id(*)(id, SEL, id))objc_msgSend)([cls alloc], sel_registerName("initWithDelegate:"), nil);
+    if (!mode) {
+        return 1;
+    }
+    if (!arg_or_null || strcmp(arg_or_null, "get") == 0) {
+        long val = ((long(*)(id, SEL))objc_msgSend)(mode, sel_registerName("modeValue"));
+        printf("%s\n", val == 2 ? "dark" : "light");
+        fflush(stdout);
+        return 0;
+    }
+    long target = 0;
+    if (strcmp(arg_or_null, "light") == 0) {
+        target = 1;
+    } else if (strcmp(arg_or_null, "dark") == 0) {
+        target = 2;
+    } else {
+        fprintf(stderr, "ui-appearance: expected get|light|dark, got `%s`\n", arg_or_null);
+        return 64;
+    }
+    ((void(*)(id, SEL, long))objc_msgSend)(mode, sel_registerName("setModeValue:"), target);
+    return 0;
+}
+
+static int cmd_shake(void) {
+    uint32_t rc = notify_post("com.apple.UIKit.SimulatorShake");
+    if (rc != 0) {
+        fprintf(stderr, "notify_post SimulatorShake failed: %u\n", rc);
+        return 1;
+    }
+    return 0;
+}
+
+static int cmd_rotate(const char *orient) {
+    uint64_t code = 0;
+    if (strcmp(orient, "portrait") == 0) {
+        code = 1;
+    } else if (strcmp(orient, "portrait-upside-down") == 0) {
+        code = 2;
+    } else if (strcmp(orient, "landscape-right") == 0) {
+        code = 3;
+    } else if (strcmp(orient, "landscape-left") == 0) {
+        code = 4;
+    } else {
+        fprintf(stderr, "rotate: invalid orientation `%s`\n", orient);
+        return 64;
+    }
+    const char *keys[3] = {
+        "com.apple.backboardd.rawOrientation",
+        "com.apple.backboardd.orientation",
+        "com.apple.backboardd.unambiguousOrientation",
+    };
+    for (int i = 0; i < 3; ++i) {
+        int tok = 0;
+        if (notify_register_check(keys[i], &tok) == 0) {
+            notify_set_state(tok, code);
+            notify_cancel(tok);
+        }
+        notify_post(keys[i]);
+    }
+    return 0;
+}
+
+static int publish_status_bar_data(id pub, id domainData) {
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    SEL setSel = sel_registerName("setData:completion:");
+    if (![pub respondsToSelector:setSel]) {
+        return 2;
+    }
+    void (^done)(void) = ^{
+        dispatch_semaphore_signal(sem);
+    };
+    ((void(*)(id, SEL, id, id))objc_msgSend)(pub, setSel, domainData, done);
+    long w = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    return w == 0 ? 0 : 1;
+}
+
+static int cmd_status_bar_clear(void) {
+    if (!load_fw("/System/Library/PrivateFrameworks/SystemStatus.framework/SystemStatus")) {
+        return 2;
+    }
+    Class pubCls = objc_getClass("STStatusBarOverridesStatusDomainPublisher");
+    if (!pubCls) {
+        return 2;
+    }
+    id emptyData = ((id(*)(Class, SEL))objc_msgSend)(pubCls, sel_registerName("emptyData"));
+    id pub = [[pubCls alloc] init];
+    return publish_status_bar_data(pub, emptyData);
+}
+
+static NSInteger parse_wifi_status(const char *s) {
+    if (strcmp(s, "searching") == 0) return 4;
+    if (strcmp(s, "failed") == 0) return 1;
+    return 5; /* active */
+}
+
+static NSInteger parse_cell_status(const char *s) {
+    if (strcmp(s, "notSupported") == 0) return 0;
+    if (strcmp(s, "searching") == 0) return 4;
+    if (strcmp(s, "failed") == 0) return 1;
+    return 5; /* active */
+}
+
+static NSInteger parse_data_net(const char *s) {
+    if (strcmp(s, "hide") == 0) return 0;
+    if (strcmp(s, "wifi") == 0) return 1;
+    if (strcmp(s, "3g") == 0) return 3;
+    if (strcmp(s, "4g") == 0) return 4;
+    if (strcmp(s, "lte") == 0) return 5;
+    if (strcmp(s, "lte-a") == 0 || strcmp(s, "lte+") == 0) return 6;
+    if (strcmp(s, "5g") == 0) return 7;
+    if (strcmp(s, "5g+") == 0 || strcmp(s, "5g-uwb") == 0 || strcmp(s, "5g-uc") == 0) return 8;
+    return 5;
+}
+
+static NSInteger parse_battery_state(const char *s) {
+    if (strcmp(s, "charging") == 0) return 1;
+    if (strcmp(s, "charged") == 0) return 2;
+    return 0; /* discharging */
+}
+
+static int cmd_status_bar_override(int argc, const char *argv[], int start_idx) {
+    if (!load_fw("/System/Library/PrivateFrameworks/SystemStatus.framework/SystemStatus")) {
+        return 2;
+    }
+    Class pubCls = objc_getClass("STStatusBarOverridesStatusDomainPublisher");
+    Class mutCls = objc_getClass("STMutableStatusBarData");
+    Class dataCls = objc_getClass("STStatusBarOverridesStatusDomainData");
+    Class strEntryCls = objc_getClass("STStatusBarDataStringEntry");
+    Class wifiEntryCls = objc_getClass("STStatusBarDataWifiEntry");
+    Class cellEntryCls = objc_getClass("STStatusBarDataCellularEntry");
+    Class batEntryCls = objc_getClass("STStatusBarDataBatteryEntry");
+    if (!pubCls || !mutCls || !dataCls) {
+        return 2;
+    }
+    id sb = [[mutCls alloc] init];
+    NSString *timeStr = nil;
+    NSString *opName = nil;
+    BOOL setWifi = NO;
+    NSInteger wifiStatus = 5;
+    NSInteger wifiBars = 3;
+    BOOL setCell = NO;
+    NSInteger cellStatus = 5;
+    NSInteger cellBars = 4;
+    NSInteger dataNet = 5;
+    BOOL setBattery = NO;
+    NSInteger batState = 0;
+    NSInteger batLevel = 100;
+
+    for (int i = start_idx; i + 1 < argc; i += 2) {
+        const char *k = argv[i];
+        const char *v = argv[i + 1];
+        if (strcmp(k, "--time") == 0) {
+            timeStr = [NSString stringWithUTF8String:v];
+        } else if (strcmp(k, "--operatorName") == 0) {
+            opName = [NSString stringWithUTF8String:v];
+            setCell = YES;
+        } else if (strcmp(k, "--wifiMode") == 0) {
+            wifiStatus = parse_wifi_status(v);
+            setWifi = YES;
+        } else if (strcmp(k, "--wifiBars") == 0) {
+            wifiBars = strtol(v, NULL, 10);
+            setWifi = YES;
+        } else if (strcmp(k, "--cellularMode") == 0) {
+            cellStatus = parse_cell_status(v);
+            setCell = YES;
+        } else if (strcmp(k, "--cellularBars") == 0) {
+            cellBars = strtol(v, NULL, 10);
+            setCell = YES;
+        } else if (strcmp(k, "--dataNetwork") == 0) {
+            dataNet = parse_data_net(v);
+            setCell = YES;
+        } else if (strcmp(k, "--batteryState") == 0) {
+            batState = parse_battery_state(v);
+            setBattery = YES;
+        } else if (strcmp(k, "--batteryLevel") == 0) {
+            batLevel = strtol(v, NULL, 10);
+            setBattery = YES;
+        }
+    }
+
+    if (timeStr && strEntryCls) {
+        id e = ((id(*)(Class, SEL, id))objc_msgSend)(
+            strEntryCls, sel_registerName("entryWithStringValue:"), timeStr);
+        ((void(*)(id, SEL, id))objc_msgSend)(sb, sel_registerName("setTimeEntry:"), e);
+        SEL shortSel = sel_registerName("setShortTimeEntry:");
+        if ([sb respondsToSelector:shortSel]) {
+            ((void(*)(id, SEL, id))objc_msgSend)(sb, shortSel, e);
+        }
+    }
+    if (setWifi && wifiEntryCls) {
+        id e = ((id(*)(Class, SEL, NSInteger, NSInteger, BOOL, NSInteger, NSInteger, NSInteger))objc_msgSend)(
+            wifiEntryCls,
+            sel_registerName("entryWithType:status:lowDataMode:rawValue:displayValue:displayRawValue:"),
+            0, wifiStatus, NO, wifiBars, wifiBars, wifiBars);
+        ((void(*)(id, SEL, id))objc_msgSend)(sb, sel_registerName("setWifiEntry:"), e);
+    }
+    if (setCell && cellEntryCls) {
+        NSString *badge = opName ?: @"";
+        id e = ((id(*)(Class, SEL, NSInteger, id, id, id, BOOL, BOOL, BOOL, BOOL, BOOL, NSInteger, BOOL, NSInteger, NSInteger, NSInteger))objc_msgSend)(
+            cellEntryCls,
+            sel_registerName("entryWithType:stringValue:crossfadeStringValue:badgeStringValue:wifiCalling:callForwarding:showsSOSWhenDisabled:sosAvailable:isBootstrapCellular:status:lowDataMode:rawValue:displayValue:displayRawValue:"),
+            dataNet, badge, badge, badge, NO, NO, NO, NO, NO, cellStatus, NO, cellBars, cellBars, cellBars);
+        ((void(*)(id, SEL, id))objc_msgSend)(sb, sel_registerName("setCellularEntry:"), e);
+    }
+    if (setBattery && batEntryCls) {
+        NSString *detail = [NSString stringWithFormat:@"%ld%%", (long)batLevel];
+        id e = ((id(*)(Class, SEL, NSInteger, NSInteger, BOOL, BOOL, id))objc_msgSend)(
+            batEntryCls,
+            sel_registerName("entryWithCapacity:state:saverMode:prominentlyShowsDetailString:detailString:"),
+            batLevel, batState, NO, NO, detail);
+        ((void(*)(id, SEL, id))objc_msgSend)(sb, sel_registerName("setMainBatteryEntry:"), e);
+    }
+
+    id domainData = ((id(*)(id, SEL, id))objc_msgSend)(
+        [dataCls alloc], sel_registerName("initWithCustomOverrides:"), sb);
+    id pub = [[pubCls alloc] init];
+    return publish_status_bar_data(pub, domainData);
+}
+
+static int cmd_location(const char *mode, int argc, const char *argv[], int start_idx) {
+    if (!load_fw("/System/Library/Frameworks/CoreLocation.framework/CoreLocation")) {
+        return 2;
+    }
+    Class simCls = objc_getClass("CLSimulationManager");
+    Class locCls = objc_getClass("CLLocation");
+    if (!simCls || !locCls) {
+        return 2;
+    }
+    id mgr = [[simCls alloc] init];
+    ((void(*)(id, SEL))objc_msgSend)(mgr, sel_registerName("stopLocationSimulation"));
+    ((void(*)(id, SEL))objc_msgSend)(mgr, sel_registerName("clearSimulatedLocations"));
+    if (strcmp(mode, "location-clear") == 0) {
+        ((void(*)(id, SEL))objc_msgSend)(mgr, sel_registerName("flush"));
+        return 0;
+    }
+    for (int i = start_idx; i + 1 < argc; i += 2) {
+        double lat = strtod(argv[i], NULL);
+        double lon = strtod(argv[i + 1], NULL);
+        id loc = ((id(*)(id, SEL, double, double))objc_msgSend)(
+            [locCls alloc], sel_registerName("initWithLatitude:longitude:"), lat, lon);
+        ((void(*)(id, SEL, id))objc_msgSend)(mgr, sel_registerName("appendSimulatedLocation:"), loc);
+    }
+    ((void(*)(id, SEL))objc_msgSend)(mgr, sel_registerName("startLocationSimulation"));
+    ((void(*)(id, SEL))objc_msgSend)(mgr, sel_registerName("flush"));
+    return 0;
+}
+
+static int cmd_push(const char *bid_cstr, const char *json_path) {
+    NSData *raw = read_file_or_stdin(json_path);
+    if (!raw || raw.length == 0) {
+        fprintf(stderr, "push: failed reading payload from `%s`\n", json_path);
+        return 1;
+    }
+    NSError *jsonErr = nil;
+    id payload = [NSJSONSerialization JSONObjectWithData:raw options:0 error:&jsonErr];
+    if (![payload isKindOfClass:[NSDictionary class]]) {
+        fprintf(stderr, "push: invalid JSON payload: %s\n",
+                jsonErr ? [[jsonErr description] UTF8String] : "expected JSON object");
+        return 64;
+    }
+    if (!load_fw("/System/Library/Frameworks/UserNotifications.framework/UserNotifications")) {
+        return 2;
+    }
+    Class centerCls = objc_getClass("UNUserNotificationCenter");
+    Class reqCls = objc_getClass("UNNotificationRequest");
+    if (!centerCls || !reqCls) {
+        return 2;
+    }
+    NSString *bid = [NSString stringWithUTF8String:bid_cstr];
+    id center = ((id(*)(id, SEL, id))objc_msgSend)(
+        [centerCls alloc], sel_registerName("initWithBundleIdentifier:"), bid);
+    NSString *reqId = [[NSUUID UUID] UUIDString];
+    id req = ((id(*)(Class, SEL, id, id, id))objc_msgSend)(
+        reqCls, sel_registerName("requestWithIdentifier:pushPayload:bundleIdentifier:"), reqId, payload, bid);
+    if (!center || !req) {
+        return 1;
+    }
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSError *sendErr = nil;
+    void (^cb)(NSError *) = ^(NSError *error) {
+        sendErr = error;
+        dispatch_semaphore_signal(sem);
+    };
+    ((void(*)(id, SEL, id, id))objc_msgSend)(
+        center, sel_registerName("addNotificationRequest:withCompletionHandler:"), req, cb);
+    long w = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+    if (w != 0 || sendErr != nil) {
+        fprintf(stderr, "push failed (w=%ld): %s\n",
+                w, sendErr ? [[sendErr description] UTF8String] : "timeout");
+        return 1;
+    }
+    return 0;
+}
+
+static NSArray<NSString *> *resolve_tcc_symbols(const char *service) {
+    if (strcmp(service, "all") == 0) {
+        return @[
+            @"kTCCServiceCalendar",
+            @"kTCCServiceAddressBook",
+            @"kTCCServicePhotos",
+            @"kTCCServicePhotosAdd",
+            @"kTCCServiceMediaLibrary",
+            @"kTCCServiceMicrophone",
+            @"kTCCServiceCamera",
+            @"kTCCServiceMotion",
+            @"kTCCServiceReminders",
+            @"kTCCServiceSiri",
+        ];
+    }
+    if (strcmp(service, "calendar") == 0) return @[@"kTCCServiceCalendar"];
+    if (strcmp(service, "contacts") == 0 || strcmp(service, "contacts-limited") == 0) {
+        return @[@"kTCCServiceAddressBook"];
+    }
+    if (strcmp(service, "photos") == 0) return @[@"kTCCServicePhotos"];
+    if (strcmp(service, "photos-add") == 0) return @[@"kTCCServicePhotosAdd"];
+    if (strcmp(service, "media-library") == 0) return @[@"kTCCServiceMediaLibrary"];
+    if (strcmp(service, "microphone") == 0) return @[@"kTCCServiceMicrophone"];
+    if (strcmp(service, "camera") == 0) return @[@"kTCCServiceCamera"];
+    if (strcmp(service, "motion") == 0) return @[@"kTCCServiceMotion"];
+    if (strcmp(service, "reminders") == 0) return @[@"kTCCServiceReminders"];
+    if (strcmp(service, "siri") == 0) return @[@"kTCCServiceSiri"];
+    if (strcmp(service, "location") == 0 || strcmp(service, "location-always") == 0) {
+        return @[@"kTCCServiceLiverpool"];
+    }
+    return nil;
+}
+
+static int cmd_privacy(const char *action, const char *service, const char *bid_or_null) {
+    if (!load_fw("/System/Library/PrivateFrameworks/TCC.framework/TCC")) {
+        return 2;
+    }
+    NSArray<NSString *> *syms = resolve_tcc_symbols(service);
+    if (!syms) {
+        fprintf(stderr, "privacy: unrecognized service `%s`\n", service);
+        return 64;
+    }
+    typedef unsigned char (*TccSetFn)(CFStringRef, CFStringRef, unsigned char);
+    typedef unsigned char (*TccResetBidFn)(CFStringRef, CFStringRef);
+    typedef unsigned char (*TccResetFn)(CFStringRef);
+    TccSetFn setFn = (TccSetFn)dlsym(RTLD_DEFAULT, "TCCAccessSetForBundleId");
+    TccResetBidFn resetBidFn = (TccResetBidFn)dlsym(RTLD_DEFAULT, "TCCAccessResetForBundleId");
+    TccResetFn resetFn = (TccResetFn)dlsym(RTLD_DEFAULT, "TCCAccessReset");
+    NSString *bidStr = (bid_or_null && bid_or_null[0] != '\0')
+        ? [NSString stringWithUTF8String:bid_or_null]
+        : nil;
+
+    for (NSString *symName in syms) {
+        void *sym = dlsym(RTLD_DEFAULT, [symName UTF8String]);
+        CFStringRef svcRef = sym ? *(CFStringRef *)sym : (__bridge CFStringRef)symName;
+        if (strcmp(action, "grant") == 0) {
+            if (!setFn || !bidStr || !setFn(svcRef, (__bridge CFStringRef)bidStr, 1)) return 1;
+        } else if (strcmp(action, "revoke") == 0) {
+            if (!setFn || !bidStr || !setFn(svcRef, (__bridge CFStringRef)bidStr, 0)) return 1;
+        } else if (strcmp(action, "reset") == 0) {
+            if (bidStr) {
+                if (!resetBidFn || !resetBidFn(svcRef, (__bridge CFStringRef)bidStr)) return 1;
+            } else {
+                if (!resetFn || !resetFn(svcRef)) return 1;
+            }
+        } else {
+            return 64;
+        }
+    }
+    return 0;
+}
+
+static BOOL is_video_path(NSString *path) {
+    NSString *ext = path.pathExtension.lowercaseString;
+    return [ext isEqualToString:@"mov"] || [ext isEqualToString:@"mp4"] || [ext isEqualToString:@"m4v"];
+}
+
+static int cmd_addmedia(int argc, const char *argv[], int start_idx) {
+    (void)cmd_privacy("grant", "photos", "dev.stackflip.xsim-appctl");
+    (void)cmd_privacy("grant", "photos-add", "dev.stackflip.xsim-appctl");
+    if (!load_fw("/System/Library/Frameworks/Photos.framework/Photos")) {
+        return 2;
+    }
+    Class libCls = objc_getClass("PHPhotoLibrary");
+    Class reqCls = objc_getClass("PHAssetChangeRequest");
+    if (!libCls || !reqCls) {
+        return 2;
+    }
+    id lib = ((id(*)(Class, SEL))objc_msgSend)(libCls, sel_registerName("sharedPhotoLibrary"));
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *tmpDir = NSTemporaryDirectory();
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    for (int i = start_idx; i < argc; ++i) {
+        NSString *p = [NSString stringWithUTF8String:argv[i]];
+        if (!p || ![fm fileExistsAtPath:p]) {
+            fprintf(stderr, "addmedia: missing file `%s`\n", argv[i]);
+            return 1;
+        }
+        NSString *ext = p.pathExtension.length > 0 ? p.pathExtension : @"bin";
+        NSString *dst = [tmpDir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"xsim-addmedia-%d-%d.%@", (int)getpid(), i, ext]];
+        (void)[fm removeItemAtPath:dst error:nil];
+        NSError *cpErr = nil;
+        if ([fm copyItemAtPath:p toPath:dst error:&cpErr]) {
+            [urls addObject:[NSURL fileURLWithPath:dst]];
+        } else {
+            fprintf(stderr, "addmedia: copy `%s` -> `%s` failed: %s; using original\n",
+                    [p UTF8String], [dst UTF8String],
+                    cpErr ? [[cpErr description] UTF8String] : "unknown");
+            [urls addObject:[NSURL fileURLWithPath:p]];
+        }
+    }
+    NSError *err = nil;
+    BOOL ok = ((BOOL(*)(id, SEL, id, NSError *__autoreleasing *))objc_msgSend)(
+        lib,
+        sel_registerName("performChangesAndWait:error:"),
+        ^{
+            for (NSURL *u in urls) {
+                SEL s = is_video_path(u.path)
+                    ? sel_registerName("creationRequestForAssetFromVideoAtFileURL:")
+                    : sel_registerName("creationRequestForAssetFromImageAtFileURL:");
+                ((id(*)(Class, SEL, id))objc_msgSend)(reqCls, s, u);
+            }
+        },
+        &err);
+    for (NSURL *u in urls) {
+        if ([u.path hasPrefix:tmpDir]) {
+            (void)[fm removeItemAtURL:u error:nil];
+        }
+    }
+    if (!ok) {
+        fprintf(stderr, "addmedia performChangesAndWait failed: %s\n",
+                err ? [[err description] UTF8String] : "unknown");
+        if (err && err.userInfo.count > 0) {
+            fprintf(stderr, "addmedia userInfo: %s\n", [[err.userInfo description] UTF8String]);
+            id under = err.userInfo[NSUnderlyingErrorKey];
+            if (under) {
+                fprintf(stderr, "addmedia underlyingError: %s\n", [[under description] UTF8String]);
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc < 3) {
-            fprintf(stderr, "usage: xsim-appctl <install <path> <bid> | register <path> <bid> | unregister <path> <bid> | uninstall <bid> | container <bid> [app|data] | open <bid> [args...] | terminate <bid> | openurl <url>>\n");
+        if (argc < 2) {
+            fprintf(stderr, "usage: xsim-appctl <subcommand> [args...]\n");
             return 64;
         }
         const char *sub = argv[1];
@@ -554,21 +1141,57 @@ int main(int argc, const char *argv[]) {
         if (strcmp(sub, "unregister") == 0 && argc >= 4) {
             return cmd_uninstall(argv[2], argv[3]);
         }
-        if (strcmp(sub, "uninstall") == 0) {
+        if (strcmp(sub, "uninstall") == 0 && argc >= 3) {
             return cmd_uninstall("", argv[2]);
         }
-        if (strcmp(sub, "container") == 0) {
+        if (strcmp(sub, "container") == 0 && argc >= 3) {
             const char *kind = (argc >= 4) ? argv[3] : "app";
             return cmd_container(argv[2], kind);
         }
-        if (strcmp(sub, "open") == 0) {
+        if (strcmp(sub, "open") == 0 && argc >= 3) {
             return cmd_open(argv[2], argc, argv, 3);
         }
-        if (strcmp(sub, "terminate") == 0) {
+        if (strcmp(sub, "terminate") == 0 && argc >= 3) {
             return cmd_terminate(argv[2]);
         }
-        if (strcmp(sub, "openurl") == 0) {
+        if (strcmp(sub, "openurl") == 0 && argc >= 3) {
             return cmd_openurl(argv[2]);
+        }
+        if (strcmp(sub, "pbcopy") == 0) {
+            return cmd_pbcopy(argc >= 3 ? argv[2] : NULL);
+        }
+        if (strcmp(sub, "pbpaste") == 0) {
+            return cmd_pbpaste();
+        }
+        if (strcmp(sub, "ui-appearance") == 0) {
+            return cmd_ui_appearance(argc >= 3 ? argv[2] : "get");
+        }
+        if (strcmp(sub, "shake") == 0) {
+            return cmd_shake();
+        }
+        if (strcmp(sub, "rotate") == 0 && argc >= 3) {
+            return cmd_rotate(argv[2]);
+        }
+        if (strcmp(sub, "status-bar-clear") == 0) {
+            return cmd_status_bar_clear();
+        }
+        if (strcmp(sub, "status-bar-override") == 0) {
+            return cmd_status_bar_override(argc, argv, 2);
+        }
+        if (strcmp(sub, "location-clear") == 0) {
+            return cmd_location("location-clear", argc, argv, 2);
+        }
+        if ((strcmp(sub, "location-set") == 0 || strcmp(sub, "location-start") == 0) && argc >= 4) {
+            return cmd_location(sub, argc, argv, 2);
+        }
+        if (strcmp(sub, "push") == 0 && argc >= 4) {
+            return cmd_push(argv[2], argv[3]);
+        }
+        if (strcmp(sub, "privacy") == 0 && argc >= 4) {
+            return cmd_privacy(argv[2], argv[3], argc >= 5 ? argv[4] : NULL);
+        }
+        if (strcmp(sub, "addmedia") == 0 && argc >= 3) {
+            return cmd_addmedia(argc, argv, 2);
         }
         fprintf(stderr, "invalid xsim-appctl invocation\n");
         return 64;

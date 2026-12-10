@@ -13,6 +13,11 @@ group = "display"
 sha256 = "5b81bda0eae2a40d5e08f1dc19e280c7bf3bda17076d4c2fd3d6344c21218ea4"
 
 [[files]]
+path = "display/audio_host_sim.c"
+group = "display"
+sha256 = "d1f81f9209413419fed610f18b5f82c5a28fd7849ea8f60e3904ca14551ee8fb"
+
+[[files]]
 path = "display/bootstrap_host.c"
 group = "display"
 sha256 = "927a6c86eb19c8103091e8529f79af613e1d3a0bb4f5be5bc7f8a7ad27918f4e"
@@ -60,17 +65,17 @@ sha256 = "544dca33bbe07a9f1e7c6ca6e4a12c5e119b5334c60c3f7bb50417e8561d178e"
 [[files]]
 path = "display/indigo_input_bridge.c"
 group = "display"
-sha256 = "061a2493c620fcbb6b1377d0dd137f0bb027c6aa11b780c291cdf16dce85507c"
+sha256 = "b3fb573d187b1f817ef89df5ee6359f2d57ae19d577de3bd614826531f6d8a12"
 
 [[files]]
 path = "display/indigo_wire.h"
 group = "display"
-sha256 = "1c7d780e0e202b12057daa0c5408c7695ba4bba38899589995e95a44acb06431"
+sha256 = "2aea0b86a2a64eea64ee508335aff1a864495376577676792ed893e1c05f82d3"
 
 [[files]]
 path = "display/input_protocol.h"
 group = "display"
-sha256 = "ccbfeb38cd81137d6f29fd3c8df03db814a1ec6d8f31538417f15cf532fe3e47"
+sha256 = "b1084845f97039e47bc2375943dfc352533bad28622912db5e428943ff6420e8"
 
 [[files]]
 path = "display/iosurface_cpu.h"
@@ -195,7 +200,7 @@ sha256 = "fed6cc7648be10fbc96216b17b6d952f08ae70c3feec3134242318aca8ae5b71"
 [[files]]
 path = "kernel/anonymous_vm.c"
 group = "kernel"
-sha256 = "e46900e6021f5f3255daac97233cb5e46666c7aed761c3f045bc3b3efda9b3c0"
+sha256 = "96de926aa7aa29a21957d2f06edc65ffb8d601349fab811ee27b420b00a0c52a"
 
 [[files]]
 path = "kernel/anonymous_vm_forward.S"
@@ -330,7 +335,7 @@ sha256 = "a9a149bed17ff81b0673292183a8f6e2b829dcc9d1b3c0220eae974dcdf1508a"
 [[files]]
 path = "kernel/filesystem_private_dispatch.c"
 group = "kernel"
-sha256 = "a69a0f38d7f992effbbc109658e9b186960ce59a98b7d5ba36e4019b01f65d77"
+sha256 = "302a9c2f763b2aaf1fb5b450b82832c982e588f1155c69fe715ffa83865ab1db"
 
 [[files]]
 path = "kernel/filesystem_private_dispatch.h"

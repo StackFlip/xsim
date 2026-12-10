@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import mmap
 import plistlib
 import re
@@ -30,6 +31,7 @@ from runtime import (  # noqa: E402
     run_stage_a_parity,
     run_third_party_corpus,
     scan_ios_symbols,
+    verify_stage_d,
 )
 
 BANNED_HOST_TOKENS = (
@@ -214,6 +216,7 @@ void* __bsd_syscall_table[600] = {
             "runtime/corpus_sources.py",
             "runtime/run_third_party_corpus.py",
             "runtime/corpus_manifest.json",
+            "runtime/verify_stage_d.py",
         ):
             content = (REPO_ROOT / rel).read_text(encoding="utf-8")
             for token in BANNED_HOST_TOKENS:
@@ -353,6 +356,8 @@ void* __bsd_syscall_table[600] = {
             "com.apple.Safari.History",
             "com.apple.managedconfiguration.profiled",
             "com.apple.sleepd",
+            "com.apple.photos.ImageConversionService",
+            "com.apple.photos.VideoConversionService",
         )
         self.assertEqual(set(in_container_boot.CORE_SYMLINK_JOBS), expected_core)
         self.assertEqual(len(in_container_boot.DEFERRED_SYMLINK_JOBS), 7)
@@ -845,6 +850,32 @@ void* __bsd_syscall_table[600] = {
             adv = bench_stage_c_boot.wait_for_shm_seq_advance(shm_path, 7, timeout_s=1.0)
             assert adv is not None
             self.assertEqual(adv[0], 9)
+
+    def test_stage_d_input_pcm_and_png_helpers(self) -> None:
+        self.assertEqual(
+            verify_stage_d.encode_input_event(3, 1, 500, 600),
+            struct.pack(">BBHH", 3, 1, 500, 600),
+        )
+
+        pcm = bytearray()
+        for i in range(8192):
+            sample = 0.25 * math.sin(2.0 * math.pi * 440.0 * i / 48000.0)
+            pcm.extend(struct.pack("<ff", sample, sample))
+        metrics = verify_stage_d.analyze_pcm_440hz(bytes(pcm))
+        self.assertGreaterEqual(metrics["estimated_hz"], 430.0)
+        self.assertLessEqual(metrics["estimated_hz"], 450.0)
+        self.assertGreater(metrics["rms"], 0.1)
+
+        with self.assertRaises(ValueError):
+            verify_stage_d.analyze_pcm_440hz(b"\x00" * 16384)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = Path(tmp) / "test.png"
+            verify_stage_d.make_test_png(png_path, width=64, height=64)
+            raw = png_path.read_bytes()
+            self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
+            width, height = struct.unpack(">II", raw[16:24])
+            self.assertEqual((width, height), (64, 64))
 
 
 if __name__ == "__main__":

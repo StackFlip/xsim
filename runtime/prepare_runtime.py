@@ -1029,11 +1029,221 @@ def compile_spawn_stdio_bridge(
     }
 
 
+def compile_indigo_input_bridge(
+    output_path: Path,
+    sysroot_dir: Path,
+) -> dict[str, object]:
+    """Compile host Mach-O `indigo-input-bridge` from `adapters/display/indigo_input_bridge.c`."""
+    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
+    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    adapters_display = REPO_ROOT / "adapters" / "display"
+    sources: tuple[tuple[Path, tuple[str, ...]], ...] = (
+        (adapters_display / "indigo_input_bridge.c", ()),
+        (adapters_display / "iosurface_export.c", ("-DXSIM_DYNAMIC_ONLY", "-Wno-unused-function")),
+        (adapters_display / "bootstrap_legacy.c", ()),
+        (adapters_display / "bootstrap_host.c", ()),
+    )
+    for src, _ in sources:
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing indigo-input-bridge source: {src}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.exists():
+        os.chmod(output_path, 0o755)
+        output_path.unlink()
+    work = output_path.parent / f".work-{output_path.stem}"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        objs: list[str] = []
+        for idx, (src, extra) in enumerate(sources):
+            obj = work / f"obj-{idx}-{src.stem}.o"
+            subprocess.run(
+                [
+                    clang,
+                    "--target=x86_64-apple-macos11.0",
+                    "-ffreestanding",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fno-stack-protector",
+                    "-fblocks",
+                    *extra,
+                    "-c",
+                    str(src),
+                    "-o",
+                    str(obj),
+                ],
+                check=True,
+            )
+            objs.append(str(obj))
+        subprocess.run(
+            [
+                lld,
+                "-arch",
+                "x86_64",
+                "-platform_version",
+                "macos",
+                "11.0",
+                "11.0",
+                "-syslibroot",
+                str(sysroot_dir),
+                f"-L{sysroot_dir / 'usr/lib'}",
+                "-lSystem",
+                "-o",
+                str(output_path),
+                *objs,
+            ],
+            check=True,
+        )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    os.chmod(output_path, 0o555)
+    return {
+        "path": str(output_path),
+        "sha256": sha256_file(output_path),
+    }
+
+
+def compile_audio_host_bridge(
+    output_path: Path,
+    runtime_version: str = "26.5",
+) -> dict[str, object]:
+    """Compile iOS-simulator CoreAudio HAL interpose dylib from `adapters/display/audio_host_sim.c`."""
+    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
+    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    src = REPO_ROOT / "adapters" / "display" / "audio_host_sim.c"
+    if not src.is_file():
+        raise FileNotFoundError(f"Missing audio_host_sim source: {src}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.exists():
+        os.chmod(output_path, 0o755)
+        output_path.unlink()
+    work = output_path.parent / f".work-{output_path.stem}"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        obj = work / "audio_host_sim.o"
+        sys_tbd = work / "libSystem.tbd"
+        ca_tbd = work / "CoreAudio.tbd"
+        subprocess.run(
+            [
+                clang,
+                f"--target=x86_64-apple-ios{runtime_version}-simulator",
+                "-std=c11",
+                "-O2",
+                "-ffreestanding",
+                "-fPIC",
+                "-fblocks",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fno-stack-protector",
+                "-c",
+                str(src),
+                "-o",
+                str(obj),
+            ],
+            check=True,
+        )
+        sys_tbd.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            "targets:         [ x86_64-ios-simulator ]\n"
+            "install-name:    '/usr/lib/libSystem.B.dylib'\n"
+            "current-version: 1.0.0\n"
+            "compatibility-version: 1.0.0\n"
+            "exports:\n"
+            "  - targets:         [ x86_64-ios-simulator ]\n"
+            "    symbols:\n"
+            "      - ___error\n"
+            "      - _close\n"
+            "      - _connect\n"
+            "      - _dlsym\n"
+            "      - _getenv\n"
+            "      - _mach_absolute_time\n"
+            "      - _memcpy\n"
+            "      - _memset\n"
+            "      - _nanosleep\n"
+            "      - _pthread_create\n"
+            "      - _pthread_join\n"
+            "      - _pthread_mutex_init\n"
+            "      - _pthread_mutex_lock\n"
+            "      - _pthread_mutex_unlock\n"
+            "      - _setsockopt\n"
+            "      - _socket\n"
+            "      - _strlen\n"
+            "      - _write\n"
+            "...\n"
+        )
+        ca_tbd.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            "targets:         [ x86_64-ios-simulator ]\n"
+            "install-name:    '/System/Library/Frameworks/CoreAudio.framework/CoreAudio'\n"
+            "current-version: 1.0.0\n"
+            "compatibility-version: 1.0.0\n"
+            "exports:\n"
+            "  - targets:         [ x86_64-ios-simulator ]\n"
+            "    symbols:\n"
+            "      - _AudioDeviceCreateIOProcID\n"
+            "      - _AudioDeviceCreateIOProcIDWithBlock\n"
+            "      - _AudioDeviceDestroyIOProcID\n"
+            "      - _AudioDeviceGetCurrentTime\n"
+            "      - _AudioDeviceStart\n"
+            "      - _AudioDeviceStop\n"
+            "      - _AudioObjectAddPropertyListener\n"
+            "      - _AudioObjectGetPropertyData\n"
+            "      - _AudioObjectGetPropertyDataSize\n"
+            "      - _AudioObjectHasProperty\n"
+            "      - _AudioObjectIsPropertySettable\n"
+            "      - _AudioObjectRemovePropertyListener\n"
+            "      - _AudioObjectSetPropertyData\n"
+            "...\n"
+        )
+        install_name = darwin_path(f"{CONTAINER_PREPARED_MOUNT}/bridges/XsimAudioHostSim.dylib")
+        subprocess.run(
+            [
+                lld,
+                "-arch",
+                "x86_64",
+                "-platform_version",
+                "ios-simulator",
+                runtime_version,
+                runtime_version,
+                "-dylib",
+                "-install_name",
+                install_name,
+                "-o",
+                str(output_path),
+                str(obj),
+                str(sys_tbd),
+                str(ca_tbd),
+            ],
+            check=True,
+        )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    os.chmod(output_path, 0o555)
+    return {
+        "path": str(output_path),
+        "sha256": sha256_file(output_path),
+    }
+
+
 APPCTL_ENTITLEMENTS: dict[str, object] = {
+    "application-identifier": "dev.stackflip.xsim-appctl",
+    "com.apple.Pasteboard.background-access": True,
+    "com.apple.Pasteboard.paste-unchecked": True,
+    "com.apple.UIKit.status-bar-override-allow": True,
+    "com.apple.application-identifier": "dev.stackflip.xsim-appctl",
     "com.apple.backboardd.launchapplications": True,
     "com.apple.frontboard.launchapplications": True,
     "com.apple.frontboard.open": True,
     "com.apple.frontboard.shutdown": True,
+    "com.apple.locationd.authorizeapplications": True,
     "com.apple.lsapplicationworkspace.rebuildappdatabases": True,
     "com.apple.multitasking.termination": True,
     "com.apple.private.MobileContainerManager.allowed": True,
@@ -1053,10 +1263,19 @@ APPCTL_ENTITLEMENTS: dict[str, object] = {
     ],
     "com.apple.private.mobileinstall.upgrade-enabled": True,
     "com.apple.private.security.storage.AppBundles": True,
+    "com.apple.private.tcc.allow": [
+        "kTCCServicePhotos",
+        "kTCCServicePhotosAdd",
+        "kTCCServiceAddressBook",
+    ],
+    "com.apple.private.tcc.manager": True,
     "com.apple.private.uninstall.deletion": True,
+    "com.apple.private.usernotifications.notification-simulator": True,
     "com.apple.runningboard.terminateprocess": True,
     "com.apple.springboard.launchapplications": True,
     "com.apple.springboard.opensensitiveurl": True,
+    "com.apple.systemstatus.domains": ["status-bar-overrides"],
+    "com.apple.systemstatus.publisher.domains": ["status-bar-overrides"],
 }
 
 
@@ -1110,6 +1329,21 @@ def compile_appctl_bridge(
     work.mkdir(parents=True, exist_ok=True)
     try:
         obj = work / "xsim_appctl.o"
+        info_plist = work / "Info.plist"
+        info_plist.write_bytes(
+            plistlib.dumps(
+                {
+                    "CFBundleIdentifier": "dev.stackflip.xsim-appctl",
+                    "CFBundleExecutable": "xsim-appctl",
+                    "CFBundleName": "xsim-appctl",
+                    "CFBundleVersion": "1",
+                    "CFBundleShortVersionString": "1.0",
+                    "NSPhotoLibraryUsageDescription": "xsim addmedia",
+                    "NSPhotoLibraryAddUsageDescription": "xsim addmedia",
+                },
+                sort_keys=False,
+            )
+        )
         subprocess.run(
             [
                 clang,
@@ -1139,6 +1373,10 @@ def compile_appctl_bridge(
                 runtime_version,
                 "-syslibroot",
                 str(sdk),
+                "-sectcreate",
+                "__TEXT",
+                "__info_plist",
+                str(info_plist),
                 "-framework",
                 "Foundation",
                 "-lobjc",
@@ -1329,6 +1567,14 @@ def prepare_runtime(
         out_dir / "bridges" / "XsimSpawnStdioSim.dylib",
         runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
     )
+    bridges["audio_host_sim"] = compile_audio_host_bridge(
+        out_dir / "bridges" / "XsimAudioHostSim.dylib",
+        runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
+    )
+    bridges["indigo_input_bridge"] = compile_indigo_input_bridge(
+        out_dir / "bridges" / "indigo-input-bridge",
+        Path(str(toolchain["sysroot"])),
+    )
     appctl_info = compile_appctl_bridge(
         out_dir / "bridges" / "xsim-appctl",
         runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
@@ -1383,20 +1629,89 @@ def prepare_runtime(
     return manifest
 
 
+def rebuild_bridges_only(out_dir: Path) -> dict[str, object]:
+    """Recompile repo-owned bridges and refresh overlay in an existing prepared runtime."""
+    out_dir = Path(out_dir).resolve()
+    manifest_path = out_dir / "prepared-manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing prepared-manifest.json in {out_dir}")
+    manifest = json.loads(manifest_path.read_text())
+    resolved_rr = Path(str(manifest["runtime_root"])).resolve()
+    sys_ver_path = resolved_rr / "System/Library/CoreServices/SystemVersion.plist"
+    if not sys_ver_path.is_file():
+        raise FileNotFoundError(f"Missing SystemVersion.plist in {resolved_rr}")
+    sys_ver = plistlib.loads(sys_ver_path.read_bytes())
+    runtime_version = str(sys_ver.get("ProductVersion", manifest.get("runtime_version", "26.5")))
+
+    image = str(manifest.get("image") or "")
+    engine = str(manifest.get("engine") or "")
+    if image and engine:
+        toolchain = extract_toolchain_from_image(image, engine, out_dir / "toolchain-cache")
+        manifest["image_id"] = toolchain["image_id"]
+    else:
+        receipt_path = out_dir / "toolchain-cache" / "toolchain-receipt.json"
+        if not receipt_path.is_file():
+            raise FileNotFoundError(f"Missing toolchain-receipt.json in {out_dir / 'toolchain-cache'}")
+        toolchain = json.loads(receipt_path.read_text())
+    sysroot_dir = Path(str(toolchain["sysroot"]))
+    sim_system_dir = Path(str(toolchain["sim_system"]))
+
+    bridges = build_per_runtime_bridges(
+        runtime_root=resolved_rr,
+        sysroot_dir=sysroot_dir,
+        sim_system_dir=sim_system_dir,
+        bridges_dir=out_dir / "bridges",
+    )
+    bridges["iokit_power_bridge"] = compile_iokit_power_bridge(out_dir / "bridges" / "iokit-power-bridge")
+    bridges["spawn_stdio_sim"] = compile_spawn_stdio_bridge(
+        out_dir / "bridges" / "XsimSpawnStdioSim.dylib",
+        runtime_version=runtime_version,
+    )
+    bridges["audio_host_sim"] = compile_audio_host_bridge(
+        out_dir / "bridges" / "XsimAudioHostSim.dylib",
+        runtime_version=runtime_version,
+    )
+    bridges["indigo_input_bridge"] = compile_indigo_input_bridge(
+        out_dir / "bridges" / "indigo-input-bridge",
+        sysroot_dir,
+    )
+    appctl_info = compile_appctl_bridge(
+        out_dir / "bridges" / "xsim-appctl",
+        runtime_version=runtime_version,
+    )
+    if appctl_info is not None:
+        bridges["appctl"] = appctl_info
+    overlay_info = build_overlay(
+        runtime_root=resolved_rr,
+        sim_system_dir=sim_system_dir,
+        bridges_dir=out_dir / "bridges",
+        overlay_dir=out_dir / "overlay",
+    )
+    manifest["bridges"] = bridges
+    manifest["overlay"] = overlay_info
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    src = parser.add_mutually_exclusive_group(required=True)
+    src = parser.add_mutually_exclusive_group(required=False)
     src.add_argument("--dmg", type=Path, help="Path to Apple iOS Simulator .dmg")
     src.add_argument("--runtime-root", type=Path, help="Path to extracted read-only RuntimeRoot directory")
+    parser.add_argument(
+        "--rebuild-bridges-only",
+        action="store_true",
+        help="Recompile repo-owned bridges and refresh overlay in an existing --out-dir",
+    )
     parser.add_argument(
         "--unpack-runtime-root",
         action="store_true",
         help="Copy RuntimeRoot into <out-dir>/RuntimeRoot (read-only) to avoid FUSE overhead during boot",
     )
     parser.add_argument("--reunpack", action="store_true", help="Force re-unpacking RuntimeRoot if already present")
-    parser.add_argument("--coresim-root", type=Path, required=True, help="CoreSimulator framework + profiles tree")
+    parser.add_argument("--coresim-root", type=Path, help="CoreSimulator framework + profiles tree")
     parser.add_argument("--device-profile", type=Path, help="Explicit device profile.plist under --coresim-root")
-    parser.add_argument("--catalog-dir", type=Path, required=True, help="Verified XSIM_CATALOG_V2 directory")
+    parser.add_argument("--catalog-dir", type=Path, help="Verified XSIM_CATALOG_V2 directory")
     parser.add_argument("--dyld-cache-dir", type=Path, help="Optional uncompressed dyld_sim_shared_cache_x86_64 dir")
     parser.add_argument(
         "--build-dyld-cache",
@@ -1417,28 +1732,39 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--image", default=DEFAULT_IMAGE, help=f"OCI runtime image (default: {DEFAULT_IMAGE})")
     parser.add_argument("--engine", choices=("podman", "docker"), default="podman")
     parser.add_argument("--min-free-gib", type=int, default=DEFAULT_MIN_FREE_GIB)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not args.rebuild_bridges_only:
+        if (args.dmg is None) == (args.runtime_root is None):
+            parser.error("one of --dmg or --runtime-root is required unless --rebuild-bridges-only is passed")
+        if args.coresim_root is None:
+            parser.error("--coresim-root is required unless --rebuild-bridges-only is passed")
+        if args.catalog_dir is None:
+            parser.error("--catalog-dir is required unless --rebuild-bridges-only is passed")
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    manifest = prepare_runtime(
-        out_dir=args.out_dir,
-        coresim_root=args.coresim_root,
-        dmg_path=args.dmg,
-        runtime_root=args.runtime_root,
-        unpack_runtime_root=args.unpack_runtime_root,
-        reunpack=args.reunpack,
-        device_profile=args.device_profile,
-        catalog_dir=args.catalog_dir,
-        dyld_cache_dir=args.dyld_cache_dir,
-        build_dyld_cache=args.build_dyld_cache,
-        rebuild_dyld_cache=args.rebuild_dyld_cache,
-        sim_resources_dir=args.sim_resources_dir,
-        image=args.image,
-        engine=args.engine,
-        min_free_gib=args.min_free_gib,
-    )
+    if args.rebuild_bridges_only:
+        manifest = rebuild_bridges_only(args.out_dir)
+    else:
+        manifest = prepare_runtime(
+            out_dir=args.out_dir,
+            coresim_root=args.coresim_root,
+            dmg_path=args.dmg,
+            runtime_root=args.runtime_root,
+            unpack_runtime_root=args.unpack_runtime_root,
+            reunpack=args.reunpack,
+            device_profile=args.device_profile,
+            catalog_dir=args.catalog_dir,
+            dyld_cache_dir=args.dyld_cache_dir,
+            build_dyld_cache=args.build_dyld_cache,
+            rebuild_dyld_cache=args.rebuild_dyld_cache,
+            sim_resources_dir=args.sim_resources_dir,
+            image=args.image,
+            engine=args.engine,
+            min_free_gib=args.min_free_gib,
+        )
     print(json.dumps(manifest, indent=2))
     return 0
 

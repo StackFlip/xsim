@@ -656,8 +656,13 @@ int xsim_map_readonly_named_entry_and_dealloc(
         if (out_fd >= 0) __linux_syscall(SYS_CLOSE, out_fd, 0, 0, 0, 0, 0);
         return -1;
     }
+    struct lock_token token = lock();
     long mapped = __linux_syscall(SYS_MMAP, 0, (long)mrep.map_size, 1, MAP_SHARED,
                                   out_fd, (long)mrep.file_offset);
+    if (!(mapped < 0 && mapped >= -4095)) {
+        forget((uint64_t)mapped, mrep.map_size);
+    }
+    unlock(token);
     __linux_syscall(SYS_CLOSE, out_fd, 0, 0, 0, 0, 0);
     if (mapped < 0 && mapped >= -4095) {
         /* Port was already deallocated on the server before returning. */
@@ -771,6 +776,20 @@ static int xsim_make_named_copy_fast(uint64_t *size, uint64_t offset, int permis
 }
 #endif
 
+static int xsim_unmap_named_guard_locked(uint64_t addr, uint64_t rounded)
+{
+    long guard = __linux_syscall(SYS_MMAP, (long)addr, (long)rounded, 0,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+    if ((uint64_t)guard != addr) {
+        return -1;
+    }
+    if (xsim_untrack_named(addr, rounded) == 0) {
+        __linux_syscall(SYS_MUNMAP, (long)addr, (long)rounded, 0, 0, 0, 0);
+        return 0;
+    }
+    return 1;
+}
+
 static void xsim_maybe_register_shared_backing(uint32_t task,uint64_t allocated,uint64_t rounded,int current,int fd)
 {
     static atomic_int map_files_state=0;
@@ -877,8 +896,8 @@ int xsim_mach_vm_map(uint32_t task,uint64_t *address,uint64_t size,uint64_t mask
                     }
                     if((uint64_t)mrc!=(uint64_t)rva){
                         __linux_syscall(SYS_CLOSE,mapped_fd,0,0,0,0,0);
-                        __linux_syscall(SYS_MUNMAP,rva,(long)mrep.map_size,0,0,0,0);
                         xsim_untrack_named((uint64_t)rva,mrep.map_size);
+                        __linux_syscall(SYS_MUNMAP,rva,(long)mrep.map_size,0,0,0,0);
                         obj_clear(slot);
                         unlock(token);return K_NO_SPACE;
                     }
@@ -887,8 +906,9 @@ int xsim_mach_vm_map(uint32_t task,uint64_t *address,uint64_t size,uint64_t mask
                     int copied=!advice&&copy_memory(&out_addr,(uintptr_t)address,sizeof(out_addr),1);
                     if(!copied){
                         __linux_syscall(SYS_CLOSE,mapped_fd,0,0,0,0,0);
-                        __linux_syscall(SYS_MUNMAP,rva,(long)mrep.map_size,0,0,0,0);
-                        xsim_untrack_named((uint64_t)rva,mrep.map_size);
+                        if(xsim_unmap_named_guard_locked((uint64_t)rva,mrep.map_size)!=0){
+                            __linux_syscall(SYS_MUNMAP,rva,(long)mrep.map_size,0,0,0,0);
+                        }
                         copy_memory(&hint,(uintptr_t)address,sizeof(hint),1);
                         obj_clear(slot);
                         unlock(token);return advice?K_NOT_SUPPORTED:K_INVALID_ADDRESS;
@@ -1262,8 +1282,7 @@ int xsim_mach_vm_deallocate(uint32_t task,uint64_t address,uint64_t size)
            ((size+PAGE-1)&~(uint64_t)(PAGE-1))!=objects[i].size){unlock(token);return K_NOT_SUPPORTED;}
         int result;
         if(objects[i].named){
-            if(__linux_syscall(SYS_MUNMAP,(long)address,(long)objects[i].size,0,0,0,0))result=K_INVALID_ADDRESS;
-            else if(xsim_untrack_named(address,objects[i].size)==0)result=0;
+            if(xsim_unmap_named_guard_locked(address,objects[i].size)==0)result=0;
             else{
                 uintptr_t entry=XSIM_VM_DEALLOCATE_ENTRY;
                 int (*deallocate)(uint32_t,uint64_t,uint64_t)=(void *)entry;
@@ -1294,8 +1313,7 @@ long xsim_sys_munmap(void *address,size_t size)
         int (*deallocate)(uint32_t,uint64_t,uint64_t)=(void *)entry;
         if(!((uintptr_t)address&(PAGE-1))&&size&&size<=UINT64_MAX-(PAGE-1)){
             uint64_t rounded=((uint64_t)size+PAGE-1)&~(uint64_t)(PAGE-1);
-            if(!__linux_syscall(SYS_MUNMAP,(long)(uintptr_t)address,(long)rounded,0,0,0,0)&&
-               xsim_untrack_named((uintptr_t)address,rounded)==0){
+            if(xsim_unmap_named_guard_locked((uint64_t)(uintptr_t)address,rounded)==0){
                 forget((uintptr_t)address,rounded);
                 unlock(token);return 0;
             }

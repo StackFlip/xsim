@@ -77,6 +77,16 @@ struct DoctorReport {
 /// Dispatch CLI arguments (excluding `argv[0]`) against an explicit environment map.
 #[must_use]
 pub fn run_cli(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutcome {
+    run_cli_with_stdin(args, env_vars, None)
+}
+
+/// Dispatch CLI arguments with optional captured `stdin` bytes (used by `simctl pbcopy`/`push -`).
+#[must_use]
+pub fn run_cli_with_stdin(
+    args: &[String],
+    env_vars: &BTreeMap<String, String>,
+    stdin_bytes: Option<&[u8]>,
+) -> CliOutcome {
     let (cli_override, cleaned_args) = match extract_engine_flag(args) {
         Ok(parsed) => parsed,
         Err(msg) => {
@@ -105,7 +115,7 @@ pub fn run_cli(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutco
                 .to_owned(),
         };
     };
-    dispatch_subcommand(cmd, rest, env_vars, explicit_override)
+    dispatch_subcommand(cmd, rest, env_vars, explicit_override, stdin_bytes)
 }
 
 fn dispatch_subcommand(
@@ -113,6 +123,7 @@ fn dispatch_subcommand(
     rest: &[String],
     env_vars: &BTreeMap<String, String>,
     explicit_override: Option<ContainerEngine>,
+    stdin_bytes: Option<&[u8]>,
 ) -> CliOutcome {
     match cmd {
         "version" => handle_version(rest),
@@ -128,7 +139,7 @@ fn dispatch_subcommand(
             setup::handle_setup(rest, env_vars, explicit_override, &oci_pin)
         }
         "compat" => compat::handle_compat(rest),
-        "simctl" => handle_simctl_resolved(rest, env_vars, explicit_override),
+        "simctl" => handle_simctl_resolved(rest, env_vars, explicit_override, stdin_bytes),
         "serve" => handle_serve(rest),
         "viewer" => handle_viewer(rest),
         "gpud" => handle_gpud(rest, env_vars),
@@ -197,9 +208,10 @@ fn handle_simctl_resolved(
     rest: &[String],
     env_vars: &BTreeMap<String, String>,
     explicit_override: Option<ContainerEngine>,
+    stdin_bytes: Option<&[u8]>,
 ) -> CliOutcome {
     match resolve_active_engine(explicit_override, env_vars) {
-        Ok(resolved) => handle_simctl(rest, env_vars, resolved.active_engine),
+        Ok(resolved) => handle_simctl(rest, env_vars, resolved.active_engine, stdin_bytes),
         Err(msg) => CliOutcome {
             exit_code: 1,
             stdout: String::new(),
@@ -401,6 +413,7 @@ fn handle_simctl(
     args: &[String],
     env_vars: &BTreeMap<String, String>,
     engine: ContainerEngine,
+    stdin_bytes: Option<&[u8]>,
 ) -> CliOutcome {
     let parsed = match parse_simctl_args(args) {
         Ok(cmd) => cmd,
@@ -426,6 +439,7 @@ fn handle_simctl(
         paths,
         engine,
         env_vars: env_vars.clone(),
+        stdin_bytes: stdin_bytes.map(<[u8]>::to_vec),
     };
     let res = execute_simctl(&parsed, &ctx);
     if let Some(raw_bytes) = res.raw_stdout

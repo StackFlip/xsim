@@ -127,6 +127,12 @@ pub struct HealthReport {
     pub last_inter_frame_us: u64,
     pub fps_x100: u64,
     pub input_connected: bool,
+    #[serde(default)]
+    pub audio_connected: bool,
+    #[serde(default)]
+    pub audio_frames_received: u64,
+    #[serde(default)]
+    pub audio_backend: Option<String>,
 }
 
 #[derive(Debug)]
@@ -275,6 +281,18 @@ impl FrameStore {
     /// Snapshot current health metrics for `/health`.
     #[must_use]
     pub fn health(&self, input_connected: bool) -> HealthReport {
+        self.health_with_audio(input_connected, false, 0, None)
+    }
+
+    /// Snapshot current health metrics including audio state for `/health`.
+    #[must_use]
+    pub fn health_with_audio(
+        &self,
+        input_connected: bool,
+        audio_connected: bool,
+        audio_frames_received: u64,
+        audio_backend: Option<String>,
+    ) -> HealthReport {
         let guard = self
             .inner
             .lock()
@@ -300,6 +318,9 @@ impl FrameStore {
             last_inter_frame_us: guard.last_inter_frame_us,
             fps_x100,
             input_connected,
+            audio_connected,
+            audio_frames_received,
+            audio_backend,
         }
     }
 }

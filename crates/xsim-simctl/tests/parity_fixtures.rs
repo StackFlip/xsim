@@ -13,7 +13,7 @@ use xsim_core::env::XsimPaths;
 use xsim_runtime::{
     CatalogMeta, ContainerEngine, CoreSimMeta, OverlayMeta, PreparedRuntimeManifest,
 };
-use xsim_serve::config::{LogVerbosity, ServeConfig};
+use xsim_serve::config::{AudioBackendKind, LogVerbosity, ServeConfig};
 use xsim_serve::ingest::{
     XSIM_FRAME_BGRA, XSIM_FRAME_HEADER_SIZE, XSIM_FRAME_MAGIC, XSIM_FRAME_VERSION_INLINE,
 };
@@ -96,6 +96,7 @@ fn setup_fake_runtime(root: &Path) -> SimctlContext {
         },
         engine: ContainerEngine::Podman,
         env_vars: BTreeMap::new(),
+        stdin_bytes: None,
     }
 }
 
@@ -318,6 +319,9 @@ fn captures_live_png_screenshot_from_xsim_serve() {
         http_listen: None,
         ffmpeg_bin: PathBuf::from("ffmpeg"),
         verbosity: LogVerbosity::Quiet,
+        audio_socket: None,
+        audio_backend: AudioBackendKind::Auto,
+        control: None,
     };
     let handle_res = ServeHandle::start(&cfg);
     assert!(handle_res.is_ok(), "ServeHandle failed to start");
@@ -437,6 +441,7 @@ fn standby_and_fast_resume_work_without_runtimes_dir() {
         },
         engine: ContainerEngine::Podman,
         env_vars: BTreeMap::new(),
+        stdin_bytes: None,
     };
     seed_fixed_udid_device(&ctx);
     let freeze_file = root.join("cgroup.freeze");

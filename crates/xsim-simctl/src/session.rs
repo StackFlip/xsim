@@ -15,7 +15,7 @@ use xsim_core::env::XsimPaths;
 use xsim_core::oci_pin::OciImagePin;
 use xsim_runtime::{
     CONTAINER_SESSION_MOUNT, ContainerEngine, DiscoveredRuntime, EMBEDDED_IN_CONTAINER_BOOT_PY,
-    PreparedSessionLaunch, SpawnEnv, build_exec_spawn_argv, build_exec_spawn_argv_with_env,
+    PreparedSessionLaunch, SpawnEnv, build_exec_spawn_argv_with_env,
 };
 
 use crate::store::{
@@ -29,9 +29,10 @@ const PNG_MAGIC: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const PINNED_OCI_TOML: &str = include_str!("../../../pins/oci.toml");
 const DEFAULT_LOCAL_OCI_TAG: &str = "localhost/xsim-runtime:wave6.27e";
-const SOCK_FILES: [&str; 7] = [
+const SOCK_FILES: [&str; 8] = [
     "display.sock",
     "input.sock",
+    "audio.sock",
     "frames.shm",
     "gpud.sock",
     "power.sock",
@@ -489,8 +490,10 @@ pub fn boot_device(
     let container_name = format!("xsim-{session_id}");
 
     let daemons = start_host_daemons(
+        paths,
         &layout,
         runtime,
+        &device.udid,
         &socket_dir,
         &container_name,
         engine,
@@ -614,9 +617,15 @@ fn prepare_socket_dir(socket_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "spawns host power, gpud, and serve daemons in parallel"
+)]
 fn start_host_daemons(
+    paths: &XsimPaths,
     layout: &DeviceLayout,
     runtime: &DiscoveredRuntime,
+    udid: &str,
     socket_dir: &Path,
     container_name: &str,
     engine: ContainerEngine,
@@ -633,7 +642,7 @@ fn start_host_daemons(
         let p =
             s.spawn(|| start_power_daemon(layout, runtime, socket_dir, container_name, env_vars));
         let g = s.spawn(|| start_gpud_daemon(layout, socket_dir, env_vars));
-        let sv = s.spawn(|| start_serve_daemon(layout, socket_dir, env_vars));
+        let sv = s.spawn(|| start_serve_daemon(paths, layout, udid, engine, socket_dir, env_vars));
         drop(rm_handle.join());
         let p_res = p
             .join()
@@ -787,8 +796,20 @@ fn start_gpud_daemon(
     Ok(pid)
 }
 
+fn resolve_simctl_control_bin() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && exe.file_stem().and_then(|s| s.to_str()) == Some("xsim")
+    {
+        return exe;
+    }
+    PathBuf::from("xsim")
+}
+
 fn start_serve_daemon(
+    paths: &XsimPaths,
     layout: &DeviceLayout,
+    udid: &str,
+    engine: ContainerEngine,
     socket_dir: &Path,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<u32, String> {
@@ -801,15 +822,28 @@ fn start_serve_daemon(
         .try_clone()
         .map_err(|e| format!("clone serve.log fd failed: {e}"))?;
     let serve_sock = socket_dir.join("serve.sock");
+    let simctl_bin = resolve_simctl_control_bin();
     let mut args = vec![
         "--display-socket".to_owned(),
         socket_dir.join("display.sock").display().to_string(),
         "--input-socket".to_owned(),
         socket_dir.join("input.sock").display().to_string(),
+        "--audio-socket".to_owned(),
+        socket_dir.join("audio.sock").display().to_string(),
         "--shm-path".to_owned(),
         socket_dir.join("frames.shm").display().to_string(),
         "--serve-socket".to_owned(),
         serve_sock.display().to_string(),
+        "--simctl-bin".to_owned(),
+        simctl_bin.display().to_string(),
+        "--simctl-udid".to_owned(),
+        udid.to_owned(),
+        "--simctl-state-dir".to_owned(),
+        paths.state_dir.display().to_string(),
+        "--simctl-runtimes-dir".to_owned(),
+        paths.runtimes_dir.display().to_string(),
+        "--simctl-engine".to_owned(),
+        engine.as_str().to_owned(),
     ];
     if !debug_logs_enabled(env_vars) {
         args.push("--quiet".to_owned());
@@ -1593,6 +1627,12 @@ pub fn spawn_in_device_with_env(
     let out_darwin = format!("{}/{out_name}", spawn_env.logs_darwin);
     let err_darwin = format!("{}/{err_name}", spawn_env.logs_darwin);
 
+    let mut effective_env = child_env.clone();
+    if let Some(audio_dylib) = &spawn_env.audio_dylib_darwin
+        && !binary.ends_with("xsim-appctl")
+    {
+        append_dyld_insert(&mut effective_env, audio_dylib);
+    }
     let (prog, cmd_tokens) = build_exec_spawn_argv_with_env(
         engine,
         &record.container_name,
@@ -1601,7 +1641,7 @@ pub fn spawn_in_device_with_env(
         &err_darwin,
         binary,
         args,
-        child_env,
+        &effective_env,
     );
     let res = Command::new(prog)
         .args(&cmd_tokens)
@@ -1646,7 +1686,11 @@ pub fn launch_app_in_device(
     let meta_host = record.session_dir.join(format!("launch-{nonce}.meta.log"));
     let meta_container = format!("{CONTAINER_SESSION_MOUNT}/launch-{nonce}.meta.log");
 
-    let (prog, base_exec) = build_exec_spawn_argv(
+    let mut launch_env = BTreeMap::new();
+    if let Some(audio_dylib) = &spawn_env.audio_dylib_darwin {
+        launch_env.insert("DYLD_INSERT_LIBRARIES".to_owned(), audio_dylib.clone());
+    }
+    let (prog, base_exec) = build_exec_spawn_argv_with_env(
         engine,
         &record.container_name,
         &spawn_env,
@@ -1654,6 +1698,7 @@ pub fn launch_app_in_device(
         &err_darwin,
         &guest_exec,
         args,
+        &launch_env,
     );
     let Some(after_exec) = base_exec.get(2..) else {
         return Err("internal exec argv build error".to_owned());
@@ -1684,6 +1729,18 @@ pub fn launch_app_in_device(
     let res = poll_launch_pid(&meta_host, &bundle.bundle_id);
     drop(fs::remove_file(&meta_host));
     res
+}
+
+fn append_dyld_insert(env: &mut BTreeMap<String, String>, dylib: &str) {
+    match env.get_mut("DYLD_INSERT_LIBRARIES") {
+        Some(existing) if !existing.is_empty() => {
+            existing.push(':');
+            existing.push_str(dylib);
+        }
+        _ => {
+            env.insert("DYLD_INSERT_LIBRARIES".to_owned(), dylib.to_owned());
+        }
+    }
 }
 
 fn poll_launch_pid(meta_path: &Path, bundle_id: &str) -> Result<u32, String> {

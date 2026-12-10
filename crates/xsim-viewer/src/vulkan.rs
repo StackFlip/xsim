@@ -16,6 +16,7 @@ use crate::ShmFrameMeta;
 use crate::config::{SwapchainPresentMode, ViewerBackend, ViewportRect};
 use crate::dmabuf::{DmaBufFrameDesc, DmaBufHandle};
 use crate::shm::PixelFormat;
+use crate::toolbar::ToolbarStrip;
 
 const MAX_IN_FLIGHT: usize = 2;
 const BENCH_FRAME_W: u32 = 1170;
@@ -205,6 +206,8 @@ pub struct VulkanWindowPresenter {
     swapchain: Option<SwapchainBundle>,
     staging_buf: Option<StagingBuffer>,
     staging_img: Option<StagingImage>,
+    toolbar_buf: Option<StagingBuffer>,
+    toolbar_img: Option<StagingImage>,
     imported_dmabuf: Option<ImportedDmaBuf>,
     frame_slot: usize,
     _window: Arc<Window>,
@@ -213,6 +216,14 @@ pub struct VulkanWindowPresenter {
         reason = "keeps libvulkan.so.1 loaded until Instance, Device, and Surface finish dropping"
     )]
     entry: Entry,
+}
+
+/// Optional orientation and toolbar overlay settings for swapchain presentation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PresentOptions<'a> {
+    pub flip_180: bool,
+    pub top_inset_px: u32,
+    pub toolbar: Option<&'a ToolbarStrip>,
 }
 
 impl std::fmt::Debug for VulkanWindowPresenter {
@@ -339,6 +350,8 @@ impl VulkanWindowPresenter {
             swapchain: None,
             staging_buf: None,
             staging_img: None,
+            toolbar_buf: None,
+            toolbar_img: None,
             imported_dmabuf: None,
             frame_slot: 0,
             _window: window,
@@ -416,7 +429,31 @@ impl VulkanWindowPresenter {
         win_h: u32,
         requested: SwapchainPresentMode,
     ) -> Result<Option<ViewportRect>, String> {
+        self.present_frame_with_options(
+            meta,
+            pixels,
+            win_w,
+            win_h,
+            requested,
+            PresentOptions::default(),
+        )
+    }
+
+    /// Upload a CPU/SHM frame, composite an optional top toolbar, and blit with rotation options.
+    ///
+    /// # Errors
+    /// Returns an error string on Vulkan submission or staging allocation failures.
+    pub fn present_frame_with_options(
+        &mut self,
+        meta: ShmFrameMeta,
+        pixels: &[u8],
+        win_w: u32,
+        win_h: u32,
+        requested: SwapchainPresentMode,
+        opts: PresentOptions<'_>,
+    ) -> Result<Option<ViewportRect>, String> {
         self.ensure_staging(meta, pixels)?;
+        let has_toolbar = self.ensure_toolbar(opts.toolbar)?;
         let Some(bundle) = &self.swapchain else {
             return Ok(None);
         };
@@ -441,8 +478,21 @@ impl VulkanWindowPresenter {
         let target_img = slice_get(&bundle.images, idx_us, "swapchain image")?;
         let render_done = slice_get(&bundle.render_finished, idx_us, "render_finished")?;
         let bundle_handle = bundle.handle;
-        let rect = ViewportRect::fit_aspect(target_w, target_h, meta.width, meta.height);
+        let rect = ViewportRect::fit_aspect_below_inset(
+            target_w,
+            target_h,
+            opts.top_inset_px,
+            meta.width,
+            meta.height,
+        );
         let cmd = slice_get(&self.cmd_buffers, slot, "cmd_buffer")?;
+        let tb_refs = toolbar_refs(
+            has_toolbar,
+            self.toolbar_buf.as_ref(),
+            self.toolbar_img.as_mut(),
+            target_w,
+            target_h,
+        );
         record_swapchain_blit(
             &self.device,
             cmd,
@@ -451,6 +501,8 @@ impl VulkanWindowPresenter {
             target_img,
             meta,
             rect,
+            opts.flip_180,
+            tb_refs,
         )?;
         self.finish_swapchain_present(
             bundle_handle,
@@ -480,12 +532,22 @@ impl VulkanWindowPresenter {
         win_h: u32,
         requested: SwapchainPresentMode,
     ) -> Result<Option<ViewportRect>, String> {
-        let desc = handle.desc;
-        let src_fmt = pixel_format_to_vk(PixelFormat::from_fourcc(desc.pixel_format)?);
-        self.ensure_imported_dmabuf(handle)?;
-        if desc.drm_modifier == DRM_FORMAT_MOD_INVALID {
-            self.ensure_staging_image_only(desc.width, desc.height, src_fmt)?;
-        }
+        self.present_dmabuf_with_options(handle, win_w, win_h, requested, PresentOptions::default())
+    }
+
+    /// Zero-copy `dma-buf` swapchain blit with 180-degree flip and optional top toolbar composite.
+    ///
+    /// # Errors
+    /// Returns an error string on unsupported geometry, `dma-buf` import failure, or Vulkan errors.
+    pub fn present_dmabuf_with_options(
+        &mut self,
+        handle: DmaBufHandle,
+        win_w: u32,
+        win_h: u32,
+        requested: SwapchainPresentMode,
+        opts: PresentOptions<'_>,
+    ) -> Result<Option<ViewportRect>, String> {
+        let (desc, has_toolbar) = self.prepare_dmabuf_for_present(handle, opts.toolbar)?;
         let Some(bundle) = &self.swapchain else {
             return Ok(None);
         };
@@ -502,9 +564,12 @@ impl VulkanWindowPresenter {
                 }
                 Err(err) => return Err(format!("acquire_next_image failed: {err}")),
             };
-        let rect = ViewportRect::fit_aspect(
-            bundle.extent.width,
-            bundle.extent.height,
+        let target_w = bundle.extent.width;
+        let target_h = bundle.extent.height;
+        let rect = ViewportRect::fit_aspect_below_inset(
+            target_w,
+            target_h,
+            opts.top_inset_px,
             desc.width,
             desc.height,
         );
@@ -517,6 +582,13 @@ impl VulkanWindowPresenter {
             .imported_dmabuf
             .as_ref()
             .ok_or_else(|| "imported dma-buf missing after ensure".to_owned())?;
+        let tb_refs = toolbar_refs(
+            has_toolbar,
+            self.toolbar_buf.as_ref(),
+            self.toolbar_img.as_mut(),
+            target_w,
+            target_h,
+        );
         record_dmabuf_swapchain_blit(
             &self.device,
             cmd,
@@ -525,6 +597,8 @@ impl VulkanWindowPresenter {
             target_img,
             CopyFrameSpec::from_dmabuf(desc),
             rect,
+            opts.flip_180,
+            tb_refs,
         )?;
         self.finish_swapchain_present(
             bundle_handle,
@@ -539,6 +613,21 @@ impl VulkanWindowPresenter {
             suboptimal,
         )?;
         Ok(Some(rect))
+    }
+
+    fn prepare_dmabuf_for_present(
+        &mut self,
+        handle: DmaBufHandle,
+        toolbar: Option<&ToolbarStrip>,
+    ) -> Result<(DmaBufFrameDesc, bool), String> {
+        let desc = handle.desc;
+        let src_fmt = pixel_format_to_vk(PixelFormat::from_fourcc(desc.pixel_format)?);
+        self.ensure_imported_dmabuf(handle)?;
+        if desc.drm_modifier == DRM_FORMAT_MOD_INVALID {
+            self.ensure_staging_image_only(desc.width, desc.height, src_fmt)?;
+        }
+        let has_toolbar = self.ensure_toolbar(toolbar)?;
+        Ok((desc, has_toolbar))
     }
 
     #[expect(
@@ -576,16 +665,18 @@ impl VulkanWindowPresenter {
         Ok(())
     }
 
-    /// Present an empty black frame so newly mapped windows display before frame 1 arrives.
+    /// Present an empty black frame with an optional toolbar strip before frame 1 arrives.
     ///
     /// # Errors
     /// Returns an error string on Vulkan submission failures.
-    pub fn present_clear_black(
+    pub fn present_clear_with_options(
         &mut self,
         win_w: u32,
         win_h: u32,
         requested: SwapchainPresentMode,
+        toolbar: Option<&ToolbarStrip>,
     ) -> Result<(), String> {
+        let has_toolbar = self.ensure_toolbar(toolbar)?;
         let Some(bundle) = &self.swapchain else {
             return Ok(());
         };
@@ -603,10 +694,19 @@ impl VulkanWindowPresenter {
             }
             Err(err) => return Err(format!("acquire_next_image failed: {err}")),
         };
+        let target_w = bundle.extent.width;
+        let target_h = bundle.extent.height;
         let idx_us = usize::try_from(img_index).unwrap_or(0);
         let target_img = slice_get(&bundle.images, idx_us, "swapchain image")?;
         let cmd = slice_get(&self.cmd_buffers, slot, "cmd_buffer")?;
-        record_clear_only(&self.device, cmd, target_img)?;
+        let tb_refs = toolbar_refs(
+            has_toolbar,
+            self.toolbar_buf.as_ref(),
+            self.toolbar_img.as_mut(),
+            target_w,
+            target_h,
+        );
+        record_clear_only(&self.device, cmd, target_img, tb_refs)?;
         let render_done = slice_get(&bundle.render_finished, idx_us, "render_finished")?;
         submit_and_present(
             &self.device,
@@ -621,6 +721,66 @@ impl VulkanWindowPresenter {
         )?;
         self.frame_slot = self.frame_slot.saturating_add(1);
         Ok(())
+    }
+
+    /// Present an empty black frame so newly mapped windows display before frame 1 arrives.
+    ///
+    /// # Errors
+    /// Returns an error string on Vulkan submission failures.
+    pub fn present_clear_black(
+        &mut self,
+        win_w: u32,
+        win_h: u32,
+        requested: SwapchainPresentMode,
+    ) -> Result<(), String> {
+        self.present_clear_with_options(win_w, win_h, requested, None)
+    }
+
+    fn ensure_toolbar(&mut self, toolbar: Option<&ToolbarStrip>) -> Result<bool, String> {
+        let Some(strip) = toolbar else {
+            return Ok(false);
+        };
+        if strip.width == 0 || strip.height == 0 {
+            return Ok(false);
+        }
+        let payload_bytes = strip.pixels.len();
+        let need_buf = self
+            .toolbar_buf
+            .as_ref()
+            .is_none_or(|buf| buf.capacity < payload_bytes);
+        if need_buf {
+            if let Some(old) = self.toolbar_buf.take() {
+                destroy_staging_buffer(&self.device, &old);
+            }
+            self.toolbar_buf = Some(create_staging_buffer(
+                &self.instance,
+                &self.device,
+                self.physical,
+                payload_bytes,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?);
+        }
+        if let Some(buf) = &self.toolbar_buf {
+            copy_slice_to_mapped(buf, &strip.pixels)?;
+        }
+        let need_img = self
+            .toolbar_img
+            .as_ref()
+            .is_none_or(|img| img.width != strip.width || img.height != strip.height);
+        if need_img {
+            if let Some(old) = self.toolbar_img.take() {
+                destroy_staging_image(&self.device, &old);
+            }
+            self.toolbar_img = Some(create_staging_image(
+                &self.instance,
+                &self.device,
+                self.physical,
+                strip.width,
+                strip.height,
+                vk::Format::B8G8R8A8_UNORM,
+            )?);
+        }
+        Ok(true)
     }
 
     fn ensure_staging(&mut self, meta: ShmFrameMeta, pixels: &[u8]) -> Result<(), String> {
@@ -713,6 +873,12 @@ impl VulkanWindowPresenter {
             destroy_staging_buffer(&self.device, &buf);
         }
         if let Some(img) = self.staging_img.take() {
+            destroy_staging_image(&self.device, &img);
+        }
+        if let Some(buf) = self.toolbar_buf.take() {
+            destroy_staging_buffer(&self.device, &buf);
+        }
+        if let Some(img) = self.toolbar_img.take() {
             destroy_staging_image(&self.device, &img);
         }
         if let Some(bundle) = self.swapchain.take() {
@@ -1601,6 +1767,25 @@ fn read_first_pixel(buf: &StagingBuffer) -> Result<[u8; 4], String> {
     Ok(out)
 }
 
+type ToolbarDraw<'a> = (&'a StagingBuffer, &'a mut StagingImage, u32, u32);
+
+fn toolbar_refs<'a>(
+    enabled: bool,
+    buf: Option<&'a StagingBuffer>,
+    img: Option<&'a mut StagingImage>,
+    target_w: u32,
+    target_h: u32,
+) -> Option<ToolbarDraw<'a>> {
+    if !enabled {
+        return None;
+    }
+    Some((buf?, img?, target_w, target_h))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "command-buffer swapchain recording passes staging, target, rect, flip, and toolbar"
+)]
 fn record_swapchain_blit(
     device: &Device,
     cmd: vk::CommandBuffer,
@@ -1609,6 +1794,8 @@ fn record_swapchain_blit(
     target_img: vk::Image,
     meta: ShmFrameMeta,
     rect: ViewportRect,
+    flip_180: bool,
+    toolbar: Option<ToolbarDraw<'_>>,
 ) -> Result<(), String> {
     let Some(sbuf) = staging_buf else {
         return Err("missing staging buffer".to_owned());
@@ -1625,7 +1812,11 @@ fn record_swapchain_blit(
         target_img,
         CopyFrameSpec::from_shm(meta),
         rect,
+        flip_180,
     );
+    if let Some((tbuf, timg, tw, th)) = toolbar {
+        blit_toolbar_overlay(device, cmd, tbuf.buffer, timg, target_img, tw, th);
+    }
     cmd_barrier(
         device,
         cmd,
@@ -1640,6 +1831,10 @@ fn record_swapchain_blit(
     end_cmd(device, cmd)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "command-buffer dma-buf recording passes external image, staging, target, flip, and toolbar"
+)]
 fn record_dmabuf_swapchain_blit(
     device: &Device,
     cmd: vk::CommandBuffer,
@@ -1648,17 +1843,22 @@ fn record_dmabuf_swapchain_blit(
     target_img: vk::Image,
     spec: CopyFrameSpec,
     rect: ViewportRect,
+    flip_180: bool,
+    toolbar: Option<ToolbarDraw<'_>>,
 ) -> Result<(), String> {
     begin_one_time_cmd(device, cmd)?;
     match resource {
         ImportedDmaBufResource::Image { image, .. } => {
-            blit_external_image_cmds(device, cmd, image, target_img, spec, rect);
+            blit_external_image_cmds(device, cmd, image, target_img, spec, rect, flip_180);
         }
         ImportedDmaBufResource::Buffer { buffer, .. } => {
             let simg =
                 staging_img.ok_or_else(|| "missing staging image for copy dma-buf".to_owned())?;
-            upload_and_blit_cmds(device, cmd, buffer, simg, target_img, spec, rect);
+            upload_and_blit_cmds(device, cmd, buffer, simg, target_img, spec, rect, flip_180);
         }
+    }
+    if let Some((tbuf, timg, tw, th)) = toolbar {
+        blit_toolbar_overlay(device, cmd, tbuf.buffer, timg, target_img, tw, th);
     }
     cmd_barrier(
         device,
@@ -1681,6 +1881,7 @@ fn blit_external_image_cmds(
     target_img: vk::Image,
     spec: CopyFrameSpec,
     rect: ViewportRect,
+    flip_180: bool,
 ) {
     cmd_barrier(
         device,
@@ -1706,7 +1907,7 @@ fn blit_external_image_cmds(
     );
     cmd_clear_black(device, cmd, target_img);
     if rect.width > 0 && rect.height > 0 {
-        cmd_blit_rect(device, cmd, src_img, target_img, spec, rect);
+        cmd_blit_rect(device, cmd, src_img, target_img, spec, rect, flip_180);
     }
     cmd_barrier(
         device,
@@ -1725,6 +1926,7 @@ fn record_clear_only(
     device: &Device,
     cmd: vk::CommandBuffer,
     target_img: vk::Image,
+    toolbar: Option<ToolbarDraw<'_>>,
 ) -> Result<(), String> {
     begin_one_time_cmd(device, cmd)?;
     cmd_barrier(
@@ -1739,6 +1941,9 @@ fn record_clear_only(
         vk::PipelineStageFlags::TRANSFER,
     );
     cmd_clear_black(device, cmd, target_img);
+    if let Some((tbuf, timg, tw, th)) = toolbar {
+        blit_toolbar_overlay(device, cmd, tbuf.buffer, timg, target_img, tw, th);
+    }
     cmd_barrier(
         device,
         cmd,
@@ -1751,6 +1956,56 @@ fn record_clear_only(
         vk::PipelineStageFlags::BOTTOM_OF_PIPE,
     );
     end_cmd(device, cmd)
+}
+
+fn blit_toolbar_overlay(
+    device: &Device,
+    cmd: vk::CommandBuffer,
+    tbuf: vk::Buffer,
+    timg: &mut StagingImage,
+    target_img: vk::Image,
+    target_w: u32,
+    target_h: u32,
+) {
+    let spec = CopyFrameSpec {
+        width: timg.width,
+        height: timg.height,
+        bytes_per_row: timg.width.saturating_mul(4),
+        buffer_offset: 0,
+    };
+    cmd_barrier(
+        device,
+        cmd,
+        timg.image,
+        timg.layout,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        vk::AccessFlags::TRANSFER_READ,
+        vk::AccessFlags::TRANSFER_WRITE,
+        vk::PipelineStageFlags::TRANSFER,
+        vk::PipelineStageFlags::TRANSFER,
+    );
+    cmd_copy_buffer_to_image(device, cmd, tbuf, timg.image, spec);
+    cmd_barrier(
+        device,
+        cmd,
+        timg.image,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        vk::AccessFlags::TRANSFER_WRITE,
+        vk::AccessFlags::TRANSFER_READ,
+        vk::PipelineStageFlags::TRANSFER,
+        vk::PipelineStageFlags::TRANSFER,
+    );
+    timg.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+    let rect = ViewportRect {
+        x: 0,
+        y: 0,
+        width: timg.width.min(target_w),
+        height: timg.height.min(target_h),
+    };
+    if rect.width > 0 && rect.height > 0 {
+        cmd_blit_rect(device, cmd, timg.image, target_img, spec, rect, false);
+    }
 }
 
 fn record_offscreen_blit(
@@ -1777,6 +2032,7 @@ fn record_offscreen_blit(
         target.image,
         CopyFrameSpec::from_shm(meta),
         rect,
+        false,
     );
     if let Some(rb_buf) = readback {
         cmd_barrier(
@@ -1795,6 +2051,10 @@ fn record_offscreen_blit(
     end_cmd(device, cmd)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "records staging upload barrier sequence and swapchain blit"
+)]
 fn upload_and_blit_cmds(
     device: &Device,
     cmd: vk::CommandBuffer,
@@ -1803,6 +2063,7 @@ fn upload_and_blit_cmds(
     target_img: vk::Image,
     spec: CopyFrameSpec,
     rect: ViewportRect,
+    flip_180: bool,
 ) {
     cmd_barrier(
         device,
@@ -1842,7 +2103,15 @@ fn upload_and_blit_cmds(
     );
     cmd_clear_black(device, cmd, target_img);
     if rect.width > 0 && rect.height > 0 {
-        cmd_blit_rect(device, cmd, staging_img.image, target_img, spec, rect);
+        cmd_blit_rect(
+            device,
+            cmd,
+            staging_img.image,
+            target_img,
+            spec,
+            rect,
+            flip_180,
+        );
     }
 }
 
@@ -2007,6 +2276,7 @@ fn cmd_blit_rect(
     dst_img: vk::Image,
     spec: CopyFrameSpec,
     rect: ViewportRect,
+    flip_180: bool,
 ) {
     let src_w = i32::try_from(spec.width).unwrap_or(1);
     let src_h = i32::try_from(spec.height).unwrap_or(1);
@@ -2016,6 +2286,33 @@ fn cmd_blit_rect(
     let dst_b = rect
         .y
         .saturating_add(i32::try_from(rect.height).unwrap_or(0));
+    let dst_offsets = if flip_180 {
+        [
+            vk::Offset3D {
+                x: dst_r,
+                y: dst_b,
+                z: 0,
+            },
+            vk::Offset3D {
+                x: rect.x,
+                y: rect.y,
+                z: 1,
+            },
+        ]
+    } else {
+        [
+            vk::Offset3D {
+                x: rect.x,
+                y: rect.y,
+                z: 0,
+            },
+            vk::Offset3D {
+                x: dst_r,
+                y: dst_b,
+                z: 1,
+            },
+        ]
+    };
     let sub = vk::ImageSubresourceLayers::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .mip_level(0)
@@ -2032,18 +2329,7 @@ fn cmd_blit_rect(
             },
         ])
         .dst_subresource(sub)
-        .dst_offsets([
-            vk::Offset3D {
-                x: rect.x,
-                y: rect.y,
-                z: 0,
-            },
-            vk::Offset3D {
-                x: dst_r,
-                y: dst_b,
-                z: 1,
-            },
-        ]);
+        .dst_offsets(dst_offsets);
     // SAFETY: `src_img` is `TRANSFER_SRC_OPTIMAL` and `dst_img` is `TRANSFER_DST_OPTIMAL`.
     unsafe {
         device.cmd_blit_image(
@@ -2641,6 +2927,7 @@ mod tests {
             target.image,
             spec,
             rect,
+            false,
         );
         cmd_barrier(
             imp_dev,

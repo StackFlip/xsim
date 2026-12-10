@@ -63,6 +63,8 @@ pub struct BridgesMeta {
     pub iokit_power_bridge: Option<BridgePathMeta>,
     #[serde(default)]
     pub appctl: Option<BridgePathMeta>,
+    #[serde(default)]
+    pub audio_host_sim: Option<BridgePathMeta>,
 }
 
 /// Subset of `prepared-manifest.json` required for OCI runtime discovery and session boot.
@@ -416,6 +418,8 @@ pub struct SpawnEnv {
     pub data_darwin: String,
     pub logs_darwin: String,
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub audio_dylib_darwin: Option<String>,
 }
 
 /// Resolve a guest binary path inside Darling's rooted simulator overlay.
@@ -653,6 +657,7 @@ mod tests {
             data_darwin: "/Volumes/SystemRoot/var/lib/xsim/session/device/data".to_owned(),
             logs_darwin: "/Volumes/SystemRoot/var/lib/xsim/session/logs".to_owned(),
             env: BTreeMap::from([("A_KEY".to_owned(), "1".to_owned())]),
+            audio_dylib_darwin: None,
         };
         let (exec_bin, exec_argv) = build_exec_spawn_argv(
             ContainerEngine::Podman,
@@ -698,6 +703,7 @@ mod tests {
                     "/base/libA.dylib".to_owned(),
                 ),
             ]),
+            audio_dylib_darwin: None,
         };
         let extra = BTreeMap::from([
             (

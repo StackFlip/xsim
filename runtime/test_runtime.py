@@ -508,7 +508,8 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertNotIn("XSIM_RUNTIME_HOST_INIT", bp["Bootstrap"]["Child"])
             self.assertNotIn("DYLD_INSERT_LIBRARIES", bp["Bootstrap"]["Self"])
             self.assertNotIn("XSIM_METAL_HOST_BRIDGE", bp["Bootstrap"]["Self"])
-            self.assertIn("DYLD_INSERT_LIBRARIES", bp["Bootstrap"]["Child"])
+            self.assertNotIn("DYLD_INSERT_LIBRARIES", bp["Bootstrap"]["Child"])
+            self.assertIn("DYLD_INSERT_LIBRARIES", bp["Bootstrap"]["ChildDefaults"])
             self.assertEqual(
                 bp["Bootstrap"]["Child"]["DYLD_SHARED_CACHE_DIR"],
                 "/Volumes/SystemRoot/var/lib/xsim/dyld-cache",
@@ -555,6 +556,7 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertEqual(spawn_env["helpers_darwin"], "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers")
             self.assertTrue(str(spawn_env["liblaunch_sim"]).endswith("/usr/lib/system/host/liblaunch_sim.dylib"))
             self.assertEqual(spawn_env["env"]["XSIM_RUNTIME_HOST_INIT"], "0")
+            self.assertIn("DYLD_INSERT_LIBRARIES", spawn_env["env"])
 
             sess_full = root / "sess-full"
             sess_full.mkdir()
@@ -662,7 +664,7 @@ class RuntimeUnitTests(unittest.TestCase):
             )
             self.assertIn(
                 in_container_boot.METAL_SIM_BRIDGE_DYLIB,
-                bp_metal["Bootstrap"]["Child"]["DYLD_INSERT_LIBRARIES"],
+                bp_metal["Bootstrap"]["ChildDefaults"]["DYLD_INSERT_LIBRARIES"],
             )
             manifest_stdio = {
                 **manifest,
@@ -683,7 +685,7 @@ class RuntimeUnitTests(unittest.TestCase):
             )
             bp_stdio = plistlib.loads((sess_stdio / "config/launchd_bootstrap.plist").read_bytes())
             self.assertTrue(
-                bp_stdio["Bootstrap"]["Child"]["DYLD_INSERT_LIBRARIES"].endswith(
+                bp_stdio["Bootstrap"]["ChildDefaults"]["DYLD_INSERT_LIBRARIES"].endswith(
                     "/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/XsimSpawnStdioSim.dylib"
                 )
             )
@@ -698,6 +700,42 @@ class RuntimeUnitTests(unittest.TestCase):
             ):
                 job_plist = plistlib.loads(sw_job.read_bytes())
                 self.assertEqual(job_plist["EnvironmentVariables"]["XSIM_CA_SOFTWARE_RENDERER"], "1")
+
+            manifest_audio = {
+                **manifest,
+                "bridges": {
+                    "spawn_stdio_sim": {"path": str(root / "prepared/bridges/XsimSpawnStdioSim.dylib")},
+                    "audio_host_sim": {"path": str(root / "prepared/bridges/XsimAudioHostSim.dylib")},
+                },
+            }
+            sess_audio = root / "sess-audio"
+            sess_audio.mkdir()
+            in_container_boot.stage_boot_configurations(
+                session_dir=sess_audio,
+                runtime_root=rr,
+                coresim_root=cs,
+                manifest=manifest_audio,
+                udid="43b7326b-fa62-45de-8bdf-7836e1d245ca",
+                boot_profile="full",
+                dyld_cache_darwin="/Volumes/SystemRoot/var/lib/xsim/dyld-cache",
+                debug_logs=False,
+                metal_enabled=True,
+            )
+            bp_audio = plistlib.loads((sess_audio / "config/launchd_bootstrap.plist").read_bytes())
+            self.assertNotIn("DYLD_INSERT_LIBRARIES", bp_audio["Bootstrap"]["Child"])
+            audio_sim_inject = bp_audio["Bootstrap"]["ChildDefaults"]["DYLD_INSERT_LIBRARIES"]
+            self.assertNotIn("XsimAudioHostSim.dylib", audio_sim_inject)
+            sb_audio = plistlib.loads((sess_audio / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
+            sb_insert = sb_audio["EnvironmentVariables"]["DYLD_INSERT_LIBRARIES"]
+            self.assertTrue(sb_insert.startswith(f"{audio_sim_inject}:"))
+            self.assertTrue(sb_insert.endswith("/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/XsimAudioHostSim.dylib"))
+            spawn_env_audio = json.loads((sess_audio / "spawn-env.json").read_text())
+            self.assertTrue(
+                str(spawn_env_audio["audio_dylib_darwin"]).endswith(
+                    "/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/XsimAudioHostSim.dylib"
+                )
+            )
+            self.assertEqual(spawn_env_audio["env"]["DYLD_INSERT_LIBRARIES"], audio_sim_inject)
 
             # Verify IconsCache ownership logic and gpud binary resolution
             data_dir = root / "device-data"

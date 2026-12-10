@@ -6,6 +6,7 @@
 #define XSIM_INDIGO_RECORD_SIZE 160u
 #define XSIM_INDIGO_KEYBOARD_SIZE 192u
 #define XSIM_INDIGO_TOUCH_SIZE 352u
+#define XSIM_INDIGO_MULTITOUCH_SIZE 512u
 #define XSIM_INDIGO_KEYBOARD_TARGET 100u
 #define XSIM_INDIGO_MAIN_SCREEN_TARGET 50u
 #define XSIM_INDIGO_MAIN_SCREEN_BUTTONS_TARGET 51u
@@ -54,6 +55,28 @@ static inline void xsim_indigo_touch(unsigned char *out, uint32_t port, uint64_t
         xsim_write_u32(data + 68, down ? 1 : 0); xsim_write_u32(data + 72, down ? 1 : 0);
         xsim_write_u32(data + 76, XSIM_INDIGO_MAIN_SCREEN_TARGET); xsim_write_u32(data + 80, record ? 2 : 1);
         xsim_write_u32(data + 84, 2);
+    }
+}
+static inline void xsim_indigo_multitouch(unsigned char *out, uint32_t port, uint64_t time,
+                                          double x0, double y0, int down0, int moving0,
+                                          double x1, double y1, int down1, int moving1)
+{
+    xsim_indigo_header(out, port, XSIM_INDIGO_MULTITOUCH_SIZE, 3);
+    const double xs[3] = {(x0 + x1) * 0.5, x0, x1};
+    const double ys[3] = {(y0 + y1) * 0.5, y0, y1};
+    const int downs[3] = {(down0 || down1) ? 1 : 0, down0 ? 1 : 0, down1 ? 1 : 0};
+    const int moves[3] = {(moving0 || moving1) ? 1 : 0, moving0 ? 1 : 0, moving1 ? 1 : 0};
+    for (unsigned record = 0; record < 3; ++record) {
+        unsigned char *data = out + 32 + record * XSIM_INDIGO_RECORD_SIZE;
+        xsim_write_u32(data, 11); xsim_write_u64(data + 4, time);
+        xsim_write_u32(data + 16, record ? 1u : 0x400002u);
+        xsim_write_u32(data + 20, record + 1u);
+        xsim_write_u32(data + 24, moves[record] ? 4u : 3u);
+        xsim_indigo_double(data + 28, xs[record]); xsim_indigo_double(data + 36, ys[record]);
+        xsim_indigo_double(data + 52, downs[record] ? 1.0 : 0.0);
+        xsim_write_u32(data + 68, downs[record] ? 1u : 0u); xsim_write_u32(data + 72, downs[record] ? 1u : 0u);
+        xsim_write_u32(data + 76, XSIM_INDIGO_MAIN_SCREEN_TARGET); xsim_write_u32(data + 80, record + 1u);
+        xsim_write_u32(data + 84, 2u);
     }
 }
 #endif

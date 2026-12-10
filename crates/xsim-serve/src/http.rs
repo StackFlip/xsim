@@ -5,12 +5,16 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
+
+use crate::audio::AudioServer;
+use crate::config::SimctlControlConfig;
 
 use crate::encode::{H264StreamEncoder, encode_bgra_to_jpeg, encode_bgra_to_png};
 use crate::frame_store::FrameStore;
@@ -77,8 +81,10 @@ impl BidirStream for UnixStream {
 pub struct ServeCtx {
     pub store: Arc<FrameStore>,
     pub input: Arc<InputForwarder>,
+    pub audio: Option<Arc<AudioServer>>,
     pub shutdown: Arc<AtomicBool>,
     pub ffmpeg_bin: Arc<Path>,
+    pub control: Option<SimctlControlConfig>,
 }
 
 /// Accept `TCP` HTTP/WebSocket clients until `shutdown`.
@@ -140,6 +146,11 @@ struct ErrorResp<'a> {
     error: &'a str,
 }
 
+#[derive(Debug, Serialize)]
+struct OkResp {
+    ok: bool,
+}
+
 fn serve_stream(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
     if stream
         .set_read_timeout_opt(Some(Duration::from_secs(5)))
@@ -168,12 +179,27 @@ fn dispatch_request(
 ) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
-            write_json_ok(&mut writer, &ctx.store.health(ctx.input.is_connected()));
+            let (ac, af, ab) = ctx.audio.as_ref().map_or((false, 0, None), |srv| {
+                let h = srv.health();
+                (h.connected, h.frames_received, Some(h.backend.to_owned()))
+            });
+            write_json_ok(
+                &mut writer,
+                &ctx.store
+                    .health_with_audio(ctx.input.is_connected(), ac, af, ab),
+            );
         }
+        ("GET", "/audio.pcm") => handle_audio_pcm_stream(&mut writer, ctx),
         ("GET", "/screenshot.png") => handle_screenshot(&mut writer, ctx),
         ("GET", "/stream.mjpeg") => handle_mjpeg_stream(&mut writer, ctx),
         ("GET", "/stream.xsf0") => handle_xsf0_stream(&mut writer, req, ctx),
         ("POST", "/input") => handle_post_input(&mut writer, &req.body, ctx),
+        ("POST", "/control/shake") => handle_control_shake(&mut writer, ctx),
+        ("POST", "/control/orientation") => {
+            handle_control_orientation(&mut writer, &req.body, ctx);
+        }
+        ("GET", "/clipboard") => handle_get_clipboard(&mut writer, ctx),
+        ("POST", "/clipboard") => handle_post_clipboard(&mut writer, &req.body, ctx),
         ("POST", "/shutdown") => handle_shutdown(&mut writer, ctx),
         ("GET", "/ws") => handle_websocket(reader, writer, req, ctx),
         _ => write_json_status(
@@ -240,6 +266,207 @@ fn handle_shutdown(writer: &mut dyn Write, ctx: &ServeCtx) {
             shutting_down: true,
         },
     );
+}
+
+fn handle_control_shake(writer: &mut dyn Write, ctx: &ServeCtx) {
+    let Some(ctrl) = ctx.control.as_ref() else {
+        write_json_status(
+            writer,
+            "501 Not Implemented",
+            &ErrorResp {
+                error: "control_unconfigured",
+            },
+        );
+        return;
+    };
+    let udid = ctrl.udid.clone();
+    match run_simctl_control(ctrl, &["ui", &udid, "shake"], None) {
+        Ok(_) => write_json_ok(writer, &OkResp { ok: true }),
+        Err(status_and_err) => write_control_err(writer, status_and_err),
+    }
+}
+
+fn handle_control_orientation(writer: &mut dyn Write, body: &[u8], ctx: &ServeCtx) {
+    let Ok(raw) = std::str::from_utf8(body) else {
+        write_json_status(
+            writer,
+            "400 Bad Request",
+            &ErrorResp {
+                error: "invalid_orientation",
+            },
+        );
+        return;
+    };
+    let orientation = raw.trim();
+    if !matches!(
+        orientation,
+        "portrait" | "portrait-upside-down" | "landscape-left" | "landscape-right"
+    ) {
+        write_json_status(
+            writer,
+            "400 Bad Request",
+            &ErrorResp {
+                error: "invalid_orientation",
+            },
+        );
+        return;
+    }
+    let Some(ctrl) = ctx.control.as_ref() else {
+        write_json_status(
+            writer,
+            "501 Not Implemented",
+            &ErrorResp {
+                error: "control_unconfigured",
+            },
+        );
+        return;
+    };
+    let udid = ctrl.udid.clone();
+    match run_simctl_control(ctrl, &["ui", &udid, "orientation", orientation], None) {
+        Ok(_) => write_json_ok(writer, &OkResp { ok: true }),
+        Err(status_and_err) => write_control_err(writer, status_and_err),
+    }
+}
+
+fn handle_get_clipboard(writer: &mut dyn Write, ctx: &ServeCtx) {
+    let Some(ctrl) = ctx.control.as_ref() else {
+        write_json_status(
+            writer,
+            "501 Not Implemented",
+            &ErrorResp {
+                error: "control_unconfigured",
+            },
+        );
+        return;
+    };
+    let udid = ctrl.udid.clone();
+    match run_simctl_control(ctrl, &["pbpaste", &udid], None) {
+        Ok(bytes) => write_http_bytes(writer, "200 OK", "text/plain; charset=utf-8", &bytes),
+        Err(status_and_err) => write_control_err(writer, status_and_err),
+    }
+}
+
+fn handle_post_clipboard(writer: &mut dyn Write, body: &[u8], ctx: &ServeCtx) {
+    if std::str::from_utf8(body).is_err() {
+        write_json_status(
+            writer,
+            "400 Bad Request",
+            &ErrorResp {
+                error: "invalid_utf8",
+            },
+        );
+        return;
+    }
+    let Some(ctrl) = ctx.control.as_ref() else {
+        write_json_status(
+            writer,
+            "501 Not Implemented",
+            &ErrorResp {
+                error: "control_unconfigured",
+            },
+        );
+        return;
+    };
+    let udid = ctrl.udid.clone();
+    match run_simctl_control(ctrl, &["pbcopy", &udid], Some(body)) {
+        Ok(_) => write_json_ok(writer, &OkResp { ok: true }),
+        Err(status_and_err) => write_control_err(writer, status_and_err),
+    }
+}
+
+fn write_control_err(writer: &mut dyn Write, (status, err): (&'static str, &'static str)) {
+    write_json_status(writer, status, &ErrorResp { error: err });
+}
+
+fn run_simctl_control(
+    ctrl: &SimctlControlConfig,
+    sub_args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, (&'static str, &'static str)> {
+    let mut cmd = Command::new(&ctrl.simctl_bin);
+    cmd.arg("--engine")
+        .arg(&ctrl.engine)
+        .arg("simctl")
+        .args(sub_args)
+        .env("XSIM_STATE_DIR", &ctrl.state_dir)
+        .env("XSIM_RUNTIMES_DIR", &ctrl.runtimes_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| ("502 Bad Gateway", "simctl_spawn_failed"))?;
+    if let Some(payload) = stdin_bytes
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        if stdin.write_all(payload).is_err() || stdin.flush().is_err() {
+            drop(child.kill());
+            drop(child.wait());
+            return Err(("502 Bad Gateway", "simctl_stdin_failed"));
+        }
+        drop(stdin);
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                let output = child
+                    .wait_with_output()
+                    .map_err(|_| ("502 Bad Gateway", "simctl_wait_failed"))?;
+                if !output.status.success() {
+                    return Err(("502 Bad Gateway", "simctl_failed"));
+                }
+                return Ok(output.stdout);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(("504 Gateway Timeout", "simctl_timeout"));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return Err(("502 Bad Gateway", "simctl_wait_failed")),
+        }
+    }
+}
+
+fn handle_audio_pcm_stream(writer: &mut dyn Write, ctx: &ServeCtx) {
+    let Some(audio) = ctx.audio.as_ref() else {
+        write_json_status(
+            writer,
+            "503 Service Unavailable",
+            &ErrorResp {
+                error: "audio_unconfigured",
+            },
+        );
+        return;
+    };
+    let rx = audio.subscribe();
+    let hdr = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: application/octet-stream\r\n",
+        "Cache-Control: no-cache\r\n",
+        "Connection: close\r\n\r\n"
+    );
+    if writer.write_all(hdr.as_bytes()).is_err() || writer.flush().is_err() {
+        return;
+    }
+    while !ctx.shutdown.load(Ordering::Relaxed) {
+        match rx.recv_timeout(WAIT_TICK) {
+            Ok(chunk) => {
+                if writer.write_all(&chunk).is_err() || writer.flush().is_err() {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
 }
 
 fn handle_mjpeg_stream(writer: &mut dyn Write, ctx: &ServeCtx) {

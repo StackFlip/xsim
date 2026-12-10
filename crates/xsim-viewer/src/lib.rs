@@ -5,6 +5,8 @@
 #[forbid(unsafe_code)]
 pub mod app;
 #[forbid(unsafe_code)]
+pub mod clipboard;
+#[forbid(unsafe_code)]
 pub mod config;
 #[expect(
     unsafe_code,
@@ -14,7 +16,11 @@ pub mod dmabuf;
 #[forbid(unsafe_code)]
 pub mod input_client;
 #[forbid(unsafe_code)]
+pub mod rotate;
+#[forbid(unsafe_code)]
 pub mod shm;
+#[forbid(unsafe_code)]
+pub mod toolbar;
 #[expect(unsafe_code, reason = "Vulkan swapchain and staging upload via ash")]
 pub mod vulkan;
 

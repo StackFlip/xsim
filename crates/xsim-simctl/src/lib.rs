@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 //! Apple `xcrun simctl` CLI parser, device/runtime store, and session orchestration (ADR-0001).
 
+pub(crate) mod dev_ops;
 pub mod execute;
+pub mod parse_dev;
 pub mod session;
 pub mod store;
+
+pub use parse_dev::*;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -114,6 +118,52 @@ pub enum SimctlCommand {
     Io { device: String, action: IoAction },
     /// `simctl openurl <device> <url>`
     OpenUrl { device: String, url: String },
+    /// `simctl pbcopy <device>`
+    PbCopy { device: String },
+    /// `simctl pbpaste <device>`
+    PbPaste { device: String },
+    /// `simctl ui <device> appearance|orientation|shake`
+    Ui { device: String, action: UiAction },
+    /// `simctl status_bar <device> override|clear ...`
+    StatusBar {
+        device: String,
+        action: StatusBarAction,
+    },
+    /// `simctl location <device> set|clear|start ...`
+    Location {
+        device: String,
+        action: LocationAction,
+    },
+    /// `simctl push <device> <bundle-id> <json-file>`
+    Push {
+        device: String,
+        bundle_id: String,
+        payload_path: PathBuf,
+    },
+    /// `simctl privacy <device> grant|revoke|reset <service> [<bundle-id>]`
+    Privacy {
+        device: String,
+        action: PrivacyAction,
+        service: String,
+        bundle_id: Option<String>,
+    },
+    /// `simctl addmedia <device> <path>...`
+    AddMedia { device: String, paths: Vec<PathBuf> },
+    /// `simctl log <device> stream|show ...`
+    Log { device: String, action: LogAction },
+}
+
+/// Return `true` when `args` (after `--engine ... simctl`) consumes `stdin`.
+#[must_use]
+pub fn simctl_command_reads_stdin(args: &[String]) -> bool {
+    let Ok(cmd) = parse_simctl_args(args) else {
+        return false;
+    };
+    matches!(cmd, SimctlCommand::PbCopy { .. })
+        || matches!(
+            cmd,
+            SimctlCommand::Push { payload_path, .. } if payload_path == std::path::Path::new("-")
+        )
 }
 
 /// Capture action supported under `simctl io`.
@@ -280,6 +330,15 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "get_app_container" => parse_get_app_container(rest),
         "io" => parse_io(rest),
         "openurl" => parse_openurl(rest),
+        "pbcopy" => parse_pbcopy(rest),
+        "pbpaste" => parse_pbpaste(rest),
+        "ui" => parse_ui(rest),
+        "status_bar" => parse_status_bar(rest),
+        "location" => parse_location(rest),
+        "push" => parse_push(rest),
+        "privacy" => parse_privacy(rest),
+        "addmedia" => parse_addmedia(rest),
+        "log" => parse_log(rest),
         _ => Err(SimctlParseError::UnknownSubcommand(sub.clone())),
     }
 }
@@ -837,5 +896,138 @@ mod tests {
             ])),
             Err(SimctlParseError::UnknownFlag { .. })
         ));
+    }
+
+    #[test]
+    fn parses_wave3_ui_status_location_and_stdin_cmds() {
+        assert!(simctl_command_reads_stdin(&vecs(&["pbcopy", "booted"])));
+        assert!(simctl_command_reads_stdin(&vecs(&[
+            "push", "booted", "dev.test", "-"
+        ])));
+        assert!(!simctl_command_reads_stdin(&vecs(&[
+            "push",
+            "booted",
+            "dev.test",
+            "/tmp/p.json"
+        ])));
+        assert_eq!(
+            parse_simctl_args(&vecs(&["pbpaste", "booted"])).unwrap(),
+            SimctlCommand::PbPaste {
+                device: "booted".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&["ui", "booted", "appearance", "dark"])).unwrap(),
+            SimctlCommand::Ui {
+                device: "booted".to_owned(),
+                action: UiAction::Appearance(Some(UiAppearance::Dark)),
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&["ui", "booted", "orientation", "landscape-left"])).unwrap(),
+            SimctlCommand::Ui {
+                device: "booted".to_owned(),
+                action: UiAction::Orientation(UiOrientation::LandscapeLeft),
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&["ui", "booted", "shake"])).unwrap(),
+            SimctlCommand::Ui {
+                device: "booted".to_owned(),
+                action: UiAction::Shake,
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&[
+                "status_bar",
+                "booted",
+                "override",
+                "--time",
+                "9:41",
+                "--batteryLevel",
+                "100",
+                "--wifiBars",
+                "3"
+            ]))
+            .unwrap(),
+            SimctlCommand::StatusBar {
+                device: "booted".to_owned(),
+                action: StatusBarAction::Override(StatusBarOverrides {
+                    time: Some("9:41".to_owned()),
+                    wifi_bars: Some(3),
+                    battery_level: Some(100),
+                    ..StatusBarOverrides::default()
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_wave3_location_privacy_media_log_cmds() {
+        assert_eq!(
+            parse_simctl_args(&vecs(&["location", "booted", "set", "37.7749,-122.4194"])).unwrap(),
+            SimctlCommand::Location {
+                device: "booted".to_owned(),
+                action: LocationAction::Set {
+                    lat: "37.7749".to_owned(),
+                    lon: "-122.4194".to_owned(),
+                },
+            }
+        );
+        assert!(parse_simctl_args(&vecs(&["location", "booted", "set", "abc,def"])).is_err());
+        assert_eq!(
+            parse_simctl_args(&vecs(&[
+                "privacy",
+                "booted",
+                "grant",
+                "photos",
+                "com.apple.mobileslideshow"
+            ]))
+            .unwrap(),
+            SimctlCommand::Privacy {
+                device: "booted".to_owned(),
+                action: PrivacyAction::Grant,
+                service: "photos".to_owned(),
+                bundle_id: Some("com.apple.mobileslideshow".to_owned()),
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&["addmedia", "booted", "/tmp/a.png", "/tmp/b.mov"])).unwrap(),
+            SimctlCommand::AddMedia {
+                device: "booted".to_owned(),
+                paths: vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.mov")],
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&[
+                "log",
+                "booted",
+                "stream",
+                "--predicate",
+                "SpringBoard",
+                "--timeout",
+                "3"
+            ]))
+            .unwrap(),
+            SimctlCommand::Log {
+                device: "booted".to_owned(),
+                action: LogAction::Stream {
+                    predicate: Some("SpringBoard".to_owned()),
+                    style: None,
+                    timeout_secs: Some(3),
+                },
+            }
+        );
+        assert!(
+            parse_simctl_args(&vecs(&[
+                "status_bar",
+                "booted",
+                "override",
+                "--wifiBars",
+                "9"
+            ]))
+            .is_err()
+        );
+        assert!(parse_simctl_args(&vecs(&["privacy", "booted", "grant", "photos"])).is_err());
     }
 }

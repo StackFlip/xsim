@@ -34,6 +34,7 @@ pub struct SimctlContext {
     pub paths: XsimPaths,
     pub engine: ContainerEngine,
     pub env_vars: BTreeMap<String, String>,
+    pub stdin_bytes: Option<Vec<u8>>,
 }
 
 /// Result of executing one `xsim simctl` invocation (`stdout` or raw PNG bytes + `stderr` + exit code).
@@ -46,7 +47,7 @@ pub struct SimctlOutcome {
 }
 
 impl SimctlOutcome {
-    fn ok_text(stdout: String) -> Self {
+    pub(crate) fn ok_text(stdout: String) -> Self {
         Self {
             exit_code: EXIT_OK,
             stdout,
@@ -55,7 +56,7 @@ impl SimctlOutcome {
         }
     }
 
-    fn err(exit_code: i32, msg: impl Into<String>) -> Self {
+    pub(crate) fn err(exit_code: i32, msg: impl Into<String>) -> Self {
         let mut s = msg.into();
         if !s.ends_with('\n') {
             s.push('\n');
@@ -169,6 +170,30 @@ pub fn execute_simctl(cmd: &SimctlCommand, ctx: &SimctlContext) -> SimctlOutcome
         } => exec_get_app_container(ctx, device, bundle_id, *kind),
         SimctlCommand::Io { device, action } => exec_io(ctx, device, action),
         SimctlCommand::OpenUrl { device, url } => exec_openurl(ctx, device, url),
+        SimctlCommand::PbCopy { device } => crate::dev_ops::exec_pbcopy(ctx, device),
+        SimctlCommand::PbPaste { device } => crate::dev_ops::exec_pbpaste(ctx, device),
+        SimctlCommand::Ui { device, action } => crate::dev_ops::exec_ui(ctx, device, *action),
+        SimctlCommand::StatusBar { device, action } => {
+            crate::dev_ops::exec_status_bar(ctx, device, action)
+        }
+        SimctlCommand::Location { device, action } => {
+            crate::dev_ops::exec_location(ctx, device, action)
+        }
+        SimctlCommand::Push {
+            device,
+            bundle_id,
+            payload_path,
+        } => crate::dev_ops::exec_push(ctx, device, bundle_id, payload_path),
+        SimctlCommand::Privacy {
+            device,
+            action,
+            service,
+            bundle_id,
+        } => crate::dev_ops::exec_privacy(ctx, device, *action, service, bundle_id.as_deref()),
+        SimctlCommand::AddMedia { device, paths } => {
+            crate::dev_ops::exec_addmedia(ctx, device, paths)
+        }
+        SimctlCommand::Log { device, action } => crate::dev_ops::exec_log(ctx, device, action),
     }
 }
 
@@ -1047,7 +1072,7 @@ fn exec_get_app_container_offline(
     SimctlOutcome::ok_text(format!("{}\n", target_path.display()))
 }
 
-fn find_device_runtime<'a>(
+pub(crate) fn find_device_runtime<'a>(
     runtimes: &'a [DiscoveredRuntime],
     dev: &StoredDevice,
 ) -> Option<&'a DiscoveredRuntime> {
@@ -1056,7 +1081,7 @@ fn find_device_runtime<'a>(
         .find(|r| r.runtime_identifier == dev.runtime_identifier)
 }
 
-fn appctl_darwin_path(rt: Option<&DiscoveredRuntime>) -> Option<String> {
+pub(crate) fn appctl_darwin_path(rt: Option<&DiscoveredRuntime>) -> Option<String> {
     let runtime = rt?;
     if runtime.prepared_dir.join("bridges/xsim-appctl").is_file() {
         return Some("/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/xsim-appctl".to_owned());
@@ -1098,7 +1123,12 @@ fn map_darwin_container_path(
     Err(format!("unexpected Darwin container path `{trimmed}`"))
 }
 
-fn appctl_failure_outcome(code: i32, op_label: &str, stdout: &str, stderr: &str) -> SimctlOutcome {
+pub(crate) fn appctl_failure_outcome(
+    code: i32,
+    op_label: &str,
+    stdout: &str,
+    stderr: &str,
+) -> SimctlOutcome {
     let detail = if !stderr.trim().is_empty() {
         stderr.trim()
     } else if !stdout.trim().is_empty() {
@@ -1205,7 +1235,7 @@ type DeviceSessionTuple = (
     Vec<DiscoveredRuntime>,
 );
 
-fn resolve_device_and_session(
+pub(crate) fn resolve_device_and_session(
     ctx: &SimctlContext,
     selector: &str,
 ) -> Result<DeviceSessionTuple, (i32, String)> {
@@ -1219,7 +1249,7 @@ fn resolve_device_and_session(
     Ok((dev, rec, sess_state, state.runtimes))
 }
 
-fn resolve_booted_session(
+pub(crate) fn resolve_booted_session(
     ctx: &SimctlContext,
     selector: &str,
 ) -> Result<(StoredDevice, SessionRecord, Vec<DiscoveredRuntime>), SimctlOutcome> {
@@ -1343,6 +1373,7 @@ mod tests {
             },
             engine: ContainerEngine::Podman,
             env_vars: BTreeMap::new(),
+            stdin_bytes: None,
         };
         assert!(fs::create_dir_all(&state_dir).is_ok());
         let out = execute_simctl(
@@ -1368,6 +1399,7 @@ mod tests {
             },
             engine: ContainerEngine::Podman,
             env_vars: BTreeMap::new(),
+            stdin_bytes: None,
         };
         assert!(fs::create_dir_all(&state_dir).is_ok());
         let bad = execute_simctl(
@@ -1436,6 +1468,7 @@ mod tests {
             },
             engine: ContainerEngine::Podman,
             env_vars: BTreeMap::new(),
+            stdin_bytes: None,
         };
         let set = DeviceSet {
             devices: vec![StoredDevice {
@@ -1541,6 +1574,70 @@ mod tests {
 
         srv_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         srv_thread.join().unwrap();
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn wave3_log_show_and_validation_work_without_booted_session() {
+        let nanos = now_epoch_secs();
+        let root = PathBuf::from(format!("/tmp/xsim-exec-wave3-{nanos}"));
+        let udid = "22222222-2222-2222-2222-222222222222";
+        let ctx = setup_mock_standby_ctx(&root, udid);
+        let layout = device_layout(&ctx.paths, udid);
+        fs::create_dir_all(&layout.host_logs_dir).unwrap();
+        fs::write(
+            layout.host_logs_dir.join("gpud.log"),
+            "gpud ready\nSpringBoard frame=12\nother line\n",
+        )
+        .unwrap();
+
+        let shown = execute_simctl(
+            &SimctlCommand::Log {
+                device: udid.to_owned(),
+                action: crate::LogAction::Show {
+                    predicate: Some("process == \"SpringBoard\"".to_owned()),
+                    last: Some("10".to_owned()),
+                    style: None,
+                },
+            },
+            &ctx,
+        );
+        assert_eq!(shown.exit_code, EXIT_OK);
+        assert!(shown.stdout.contains("SpringBoard frame=12"));
+        assert!(!shown.stdout.contains("other line"));
+
+        let bad_push = execute_simctl(
+            &SimctlCommand::Push {
+                device: udid.to_owned(),
+                bundle_id: "dev.test.App".to_owned(),
+                payload_path: PathBuf::from("-"),
+            },
+            &SimctlContext {
+                stdin_bytes: Some(b"{not-json".to_vec()),
+                ..ctx.clone()
+            },
+        );
+        assert_eq!(bad_push.exit_code, EXIT_USAGE);
+
+        let bad_pbcopy = execute_simctl(
+            &SimctlCommand::PbCopy {
+                device: udid.to_owned(),
+            },
+            &SimctlContext {
+                stdin_bytes: Some(vec![0xFF, 0xFE]),
+                ..ctx.clone()
+            },
+        );
+        assert_eq!(bad_pbcopy.exit_code, EXIT_USAGE);
+
+        let ui_err = execute_simctl(
+            &SimctlCommand::Ui {
+                device: udid.to_owned(),
+                action: crate::UiAction::Shake,
+            },
+            &ctx,
+        );
+        assert_eq!(ui_err.exit_code, EXIT_INVALID_STATE);
         assert!(fs::remove_dir_all(&root).is_ok());
     }
 }

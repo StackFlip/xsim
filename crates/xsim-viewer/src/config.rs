@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{PresentMode, TargetFpsTier, ViewerConfig, ViewerConfigError};
 
 /// CLI usage summary for `xsim viewer` and `xsim-viewer`.
-pub const VIEWER_USAGE: &str = "usage: xsim viewer [--shm-path <PATH>] [--gpud-socket <PATH>] [--serve-socket <PATH> | --serve-http <ADDR:PORT>] [--backend auto|hardware|lavapipe] [--fps-tier 30|60|120] [--present-mode mailbox|fifo] [--width <PX>] [--height <PX>] [--headless-bench <FRAMES>] [--exit-after-frames <N>] [--exit-after-ms <MS>] [--report-json <PATH>] [--quiet]";
+pub const VIEWER_USAGE: &str = "usage: xsim viewer [--shm-path <PATH>] [--gpud-socket <PATH>] [--serve-socket <PATH> | --serve-http <ADDR:PORT>] [--backend auto|hardware|lavapipe] [--fps-tier 30|60|120] [--present-mode mailbox|fifo] [--width <PX>] [--height <PX>] [--no-toolbar] [--sync-clipboard] [--screenshot-dir <DIR>] [--headless-bench <FRAMES>] [--exit-after-frames <N>] [--exit-after-ms <MS>] [--report-json <PATH>] [--quiet]";
 
 /// Default portrait desktop viewport width (matching `1170x2532` aspect ratio).
 pub const DEFAULT_WINDOW_WIDTH: u32 = 420;
@@ -95,6 +95,23 @@ impl ViewportRect {
         }
     }
 
+    /// Compute centered aspect-preserving viewport bounds inside `(window_w, window_h - top_inset)`.
+    #[must_use]
+    pub fn fit_aspect_below_inset(
+        window_w: u32,
+        window_h: u32,
+        top_inset: u32,
+        frame_w: u32,
+        frame_h: u32,
+    ) -> Self {
+        let content_h = window_h.saturating_sub(top_inset);
+        let mut rect = Self::fit_aspect(window_w, content_h, frame_w, frame_h);
+        if rect.width > 0 && rect.height > 0 {
+            rect.y = rect.y.saturating_add(i32::try_from(top_inset).unwrap_or(0));
+        }
+        rect
+    }
+
     /// Map a window-space pointer point strictly inside the viewport to `0..=10000` basis points.
     #[must_use]
     pub fn map_pointer_bp(self, px: f64, py: f64) -> Option<(u16, u16)> {
@@ -158,6 +175,9 @@ pub struct ViewerCliConfig {
     pub exit_after_ms: Option<u64>,
     pub report_json: Option<PathBuf>,
     pub quiet: bool,
+    pub show_toolbar: bool,
+    pub sync_clipboard: bool,
+    pub screenshot_dir: Option<PathBuf>,
 }
 
 impl Default for ViewerCliConfig {
@@ -177,6 +197,9 @@ impl Default for ViewerCliConfig {
             exit_after_ms: None,
             report_json: None,
             quiet: false,
+            show_toolbar: true,
+            sync_clipboard: false,
+            screenshot_dir: None,
         }
     }
 }
@@ -239,6 +262,9 @@ impl ViewerCliConfig {
         if let Some(path) = &self.report_json {
             ensure_abs("--report-json", path)?;
         }
+        if let Some(path) = &self.screenshot_dir {
+            ensure_abs("--screenshot-dir", path)?;
+        }
         if self.width == 0 || self.height == 0 {
             return Err("--width and --height must be non-zero".to_owned());
         }
@@ -289,6 +315,9 @@ fn apply_viewer_flag(
         }
         "--exit-after-ms" => cfg.exit_after_ms = Some(parse_u64(flag, next_val(flag, iter)?)?),
         "--report-json" => cfg.report_json = Some(PathBuf::from(next_val(flag, iter)?)),
+        "--screenshot-dir" => cfg.screenshot_dir = Some(PathBuf::from(next_val(flag, iter)?)),
+        "--no-toolbar" => cfg.show_toolbar = false,
+        "--sync-clipboard" => cfg.sync_clipboard = true,
         "--quiet" => cfg.quiet = true,
         other => return Err(format!("unknown option `{other}`\n{VIEWER_USAGE}")),
     }
@@ -384,6 +413,10 @@ mod tests {
             "5000",
             "--report-json",
             "/tmp/xsim/report.json",
+            "--no-toolbar",
+            "--sync-clipboard",
+            "--screenshot-dir",
+            "/tmp/xsim/shots",
             "--quiet",
         ]));
         let Ok(cfg) = live else {
@@ -394,6 +427,9 @@ mod tests {
         assert_eq!(cfg.present_mode, SwapchainPresentMode::Mailbox);
         assert_eq!(cfg.width, 500);
         assert_eq!(cfg.height, 1000);
+        assert!(!cfg.show_toolbar);
+        assert!(cfg.sync_clipboard);
+        assert_eq!(cfg.screenshot_dir, Some(PathBuf::from("/tmp/xsim/shots")));
         assert!(cfg.to_viewer_contract().is_ok());
 
         let bench = parse_viewer_args(&vec_args(&[

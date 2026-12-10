@@ -1,25 +1,36 @@
 //! `winit` desktop window loop, aspect-preserving Vulkan presentation, and input forwarding.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
-use xsim_serve::InputEvent;
+use xsim_serve::{HardwareButton, InputEvent};
 
 use crate::TargetFpsTier;
+use crate::clipboard::ClipboardTool;
 use crate::config::{SwapchainPresentMode, ViewerBackend, ViewerCliConfig, ViewportRect};
 use crate::dmabuf::{DmaBufClient, DmaBufHandle};
-use crate::input_client::{ServeEndpoint, ServeInputClient, map_winit_key};
+use crate::input_client::{
+    ServeEndpoint, ServeInputClient, map_winit_key, request_control_orientation,
+    request_control_shake, request_get_clipboard, request_post_clipboard, request_screenshot_png,
+};
+use crate::rotate::{Rotation, rotate_shm_pixels};
 use crate::shm::{ShmFrameMeta, ShmRingReader};
-use crate::vulkan::{VulkanAdapterSummary, VulkanWindowPresenter, run_headless_benchmark};
+use crate::toolbar::{TOOLBAR_HEIGHT_PX, ToolbarAction, ToolbarStrip, hit_test, render_toolbar};
+use crate::vulkan::{
+    PresentOptions, VulkanAdapterSummary, VulkanWindowPresenter, run_headless_benchmark,
+};
 
 /// End-of-run telemetry emitted by `xsim viewer` and `--report-json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -94,11 +105,11 @@ fn run_window_loop(cfg: &ViewerCliConfig, out: &mut dyn Write) -> Result<ViewerR
         .clone()
         .map(ServeEndpoint::Unix)
         .or_else(|| cfg.serve_http.map(ServeEndpoint::Tcp));
-    let input = endpoint.map(ServeInputClient::spawn);
+    let input = endpoint.clone().map(ServeInputClient::spawn);
 
     let event_loop =
         EventLoop::new().map_err(|err| format!("winit EventLoop creation failed: {err}"))?;
-    let mut app = ViewerApp::new(cfg.clone(), shm_path, dmabuf, input);
+    let mut app = ViewerApp::new(cfg.clone(), shm_path, dmabuf, endpoint, input);
     event_loop
         .run_app(&mut app)
         .map_err(|err| format!("winit run_app failed: {err}"))?;
@@ -136,15 +147,25 @@ fn write_atomic_report(path: &Path, json: &str) -> Result<(), String> {
         .map_err(|e| format!("write `{}` failed: {e}", path.display()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerMode {
+    Idle,
+    SingleTouch,
+    Pinch,
+}
+
 struct ViewerApp {
     cfg: ViewerCliConfig,
     shm: ShmRingReader,
     dmabuf: Option<DmaBufClient>,
     scratch: Vec<u8>,
+    rotated_scratch: Vec<u8>,
     pending_meta: Option<ShmFrameMeta>,
     pending_dmabuf: Option<DmaBufHandle>,
     present_transport: String,
+    endpoint: Option<ServeEndpoint>,
     input: Option<ServeInputClient>,
+    clipboard_tool: Option<ClipboardTool>,
     window: Option<Arc<Window>>,
     presenter: Option<VulkanWindowPresenter>,
     adapter: Option<VulkanAdapterSummary>,
@@ -152,9 +173,17 @@ struct ViewerApp {
     window_size: (u32, u32),
     frame_size: (u32, u32),
     last_viewport: ViewportRect,
+    rotation: Rotation,
+    modifiers: ModifiersState,
+    pressed_hid_keys: BTreeSet<u16>,
     cursor_pos: (f64, f64),
-    touch_active: bool,
+    pointer_mode: PointerMode,
     last_bp: (u16, u16),
+    hovered_button: Option<ToolbarAction>,
+    pressed_button: Option<ToolbarAction>,
+    toolbar_strip: Option<ToolbarStrip>,
+    toolbar_dirty: bool,
+    screenshot_counter: u64,
     cleared_initial: bool,
     frames_presented: u64,
     last_sequence: u64,
@@ -167,20 +196,30 @@ impl ViewerApp {
         cfg: ViewerCliConfig,
         shm_path: PathBuf,
         dmabuf: Option<DmaBufClient>,
+        endpoint: Option<ServeEndpoint>,
         input: Option<ServeInputClient>,
     ) -> Self {
         let win_w = cfg.width;
         let win_h = cfg.height;
         let effective_present_mode = cfg.present_mode;
+        let clipboard_tool = if cfg.sync_clipboard {
+            ClipboardTool::detect()
+        } else {
+            None
+        };
+        let toolbar_dirty = cfg.show_toolbar;
         Self {
             cfg,
             shm: ShmRingReader::new(shm_path),
             dmabuf,
             scratch: Vec::new(),
+            rotated_scratch: Vec::new(),
             pending_meta: None,
             pending_dmabuf: None,
             present_transport: "shm_ring".to_owned(),
+            endpoint,
             input,
+            clipboard_tool,
             window: None,
             presenter: None,
             adapter: None,
@@ -193,9 +232,17 @@ impl ViewerApp {
                 width: win_w,
                 height: win_h,
             },
+            rotation: Rotation::Portrait0,
+            modifiers: ModifiersState::empty(),
+            pressed_hid_keys: BTreeSet::new(),
             cursor_pos: (0.0, 0.0),
-            touch_active: false,
+            pointer_mode: PointerMode::Idle,
             last_bp: (5000, 5000),
+            hovered_button: None,
+            pressed_button: None,
+            toolbar_strip: None,
+            toolbar_dirty,
+            screenshot_counter: 0,
             cleared_initial: false,
             frames_presented: 0,
             last_sequence: 0,
@@ -218,10 +265,12 @@ impl ViewerApp {
     }
 
     fn poll_next_frame(&mut self) -> Result<bool, String> {
-        if self.pending_dmabuf.is_some() {
+        if self.pending_dmabuf.is_some() && !self.rotation.swaps_axes() {
             return Ok(true);
         }
-        if let Some(client) = &mut self.dmabuf
+        self.pending_dmabuf = None;
+        if !self.rotation.swaps_axes()
+            && let Some(client) = &mut self.dmabuf
             && let Ok(Some(handle)) = client.poll_latest(self.last_sequence)
         {
             self.frame_size = (handle.desc.width, handle.desc.height);
@@ -232,12 +281,32 @@ impl ViewerApp {
         let Some(meta) = self.shm.poll_latest(&mut self.scratch)? else {
             return Ok(false);
         };
-        if meta.sequence <= self.last_sequence {
+        if meta.sequence <= self.last_sequence && self.pending_meta.is_some() {
+            return Ok(false);
+        }
+        if meta.sequence <= self.last_sequence && self.last_sequence != 0 {
             return Ok(false);
         }
         self.frame_size = (meta.width, meta.height);
         self.pending_meta = Some(meta);
         Ok(true)
+    }
+
+    fn refresh_toolbar_strip(&mut self, win_w: u32) {
+        if !self.cfg.show_toolbar {
+            self.toolbar_strip = None;
+            self.toolbar_dirty = false;
+            return;
+        }
+        let size_mismatch = self.toolbar_strip.as_ref().is_none_or(|t| t.width != win_w);
+        if self.toolbar_dirty || size_mismatch {
+            self.toolbar_strip = Some(render_toolbar(
+                win_w.max(1),
+                self.hovered_button,
+                self.pressed_button,
+            ));
+            self.toolbar_dirty = false;
+        }
     }
 
     fn handle_redraw(&mut self, event_loop: &ActiveEventLoop) {
@@ -260,85 +329,417 @@ impl ViewerApp {
 
     fn present_pending(&mut self) -> Result<(), String> {
         let (win_w, win_h) = self.window_size;
-        if let Some(handle) = self.pending_dmabuf.take() {
-            let seq = handle.desc.seq;
-            let Some(presenter) = self.presenter.as_mut() else {
-                return Ok(());
-            };
-            match presenter.present_dmabuf(handle, win_w, win_h, self.cfg.present_mode) {
-                Ok(Some(rect)) => {
-                    self.last_viewport = rect;
-                    self.last_sequence = seq;
-                    self.frames_presented = self.frames_presented.saturating_add(1);
-                    "dmabuf".clone_into(&mut self.present_transport);
-                    return Ok(());
+        self.refresh_toolbar_strip(win_w);
+        let top_inset_px = if self.cfg.show_toolbar {
+            TOOLBAR_HEIGHT_PX
+        } else {
+            0
+        };
+        if !self.rotation.swaps_axes()
+            && self.pending_dmabuf.is_some()
+            && self.try_present_dmabuf(win_w, win_h, top_inset_px)?
+        {
+            return Ok(());
+        }
+        self.present_shm_or_clear(win_w, win_h, top_inset_px)
+    }
+
+    fn try_present_dmabuf(
+        &mut self,
+        win_w: u32,
+        win_h: u32,
+        top_inset_px: u32,
+    ) -> Result<bool, String> {
+        let Some(handle) = self.pending_dmabuf.take() else {
+            return Ok(false);
+        };
+        let seq = handle.desc.seq;
+        let Some(vk_presenter) = self.presenter.as_mut() else {
+            return Ok(true);
+        };
+        let opts = PresentOptions {
+            flip_180: matches!(self.rotation, Rotation::PortraitUpsideDown180),
+            top_inset_px,
+            toolbar: self.toolbar_strip.as_ref(),
+        };
+        match vk_presenter.present_dmabuf_with_options(
+            handle,
+            win_w,
+            win_h,
+            self.cfg.present_mode,
+            opts,
+        ) {
+            Ok(Some(rect)) => {
+                self.last_viewport = rect;
+                self.last_sequence = seq;
+                self.frames_presented = self.frames_presented.saturating_add(1);
+                "dmabuf".clone_into(&mut self.present_transport);
+                Ok(true)
+            }
+            Ok(None) => Ok(true),
+            Err(_) => {
+                self.dmabuf = None;
+                if let Some(meta) = self.shm.poll_latest(&mut self.scratch)?
+                    && meta.sequence > self.last_sequence
+                {
+                    self.frame_size = (meta.width, meta.height);
+                    self.pending_meta = Some(meta);
                 }
-                Ok(None) => return Ok(()),
-                Err(_) => {
-                    self.dmabuf = None;
-                    if let Some(meta) = self.shm.poll_latest(&mut self.scratch)?
-                        && meta.sequence > self.last_sequence
-                    {
-                        self.frame_size = (meta.width, meta.height);
-                        self.pending_meta = Some(meta);
-                    }
-                }
+                Ok(false)
             }
         }
-        let Some(presenter) = self.presenter.as_mut() else {
+    }
+
+    fn present_shm_or_clear(
+        &mut self,
+        win_w: u32,
+        win_h: u32,
+        top_inset_px: u32,
+    ) -> Result<(), String> {
+        let Some(vk_presenter) = self.presenter.as_mut() else {
             return Ok(());
         };
+        let toolbar = self.toolbar_strip.as_ref();
         if let Some(meta) = self.pending_meta {
-            if let Some(rect) =
-                presenter.present_frame(meta, &self.scratch, win_w, win_h, self.cfg.present_mode)?
-            {
+            let blitted_rect = if self.rotation.swaps_axes()
+                && let Some(rot_meta) = rotate_shm_pixels(
+                    meta,
+                    &self.scratch,
+                    self.rotation,
+                    &mut self.rotated_scratch,
+                ) {
+                let rot_opts = PresentOptions {
+                    flip_180: false,
+                    top_inset_px,
+                    toolbar,
+                };
+                vk_presenter.present_frame_with_options(
+                    rot_meta,
+                    &self.rotated_scratch,
+                    win_w,
+                    win_h,
+                    self.cfg.present_mode,
+                    rot_opts,
+                )?
+            } else {
+                let opts = PresentOptions {
+                    flip_180: matches!(self.rotation, Rotation::PortraitUpsideDown180),
+                    top_inset_px,
+                    toolbar,
+                };
+                vk_presenter.present_frame_with_options(
+                    meta,
+                    &self.scratch,
+                    win_w,
+                    win_h,
+                    self.cfg.present_mode,
+                    opts,
+                )?
+            };
+            if let Some(rect) = blitted_rect {
                 self.last_viewport = rect;
                 self.last_sequence = meta.sequence;
                 self.frames_presented = self.frames_presented.saturating_add(1);
                 "shm_ring".clone_into(&mut self.present_transport);
                 self.pending_meta = None;
             }
-        } else if !self.cleared_initial {
-            presenter.present_clear_black(win_w, win_h, self.cfg.present_mode)?;
+        } else if !self.cleared_initial || self.toolbar_dirty {
+            vk_presenter.present_clear_with_options(
+                win_w,
+                win_h,
+                self.cfg.present_mode,
+                toolbar,
+            )?;
             self.cleared_initial = true;
         }
         Ok(())
+    }
+
+    fn handle_pointer_move(&mut self, px: f64, py: f64) {
+        self.cursor_pos = (px, py);
+        if self.cfg.show_toolbar {
+            let new_hover = hit_test(self.window_size.0, px, py);
+            if new_hover != self.hovered_button {
+                self.hovered_button = new_hover;
+                self.toolbar_dirty = true;
+                if let Some(win) = &self.window {
+                    win.request_redraw();
+                }
+            }
+        }
+        let Some(client) = &self.input else {
+            return;
+        };
+        let Some((u_bp, v_bp)) = self.last_viewport.clamp_pointer_bp(px, py) else {
+            return;
+        };
+        let (x_norm_bp, y_norm_bp) = self.rotation.transform_viewport_bp(u_bp, v_bp);
+        match self.pointer_mode {
+            PointerMode::Pinch => {
+                self.last_bp = (x_norm_bp, y_norm_bp);
+                client.send(InputEvent::FingerTouchMove {
+                    finger: 0,
+                    x_norm_bp,
+                    y_norm_bp,
+                });
+                client.send(InputEvent::FingerTouchMove {
+                    finger: 1,
+                    x_norm_bp: 10_000_u16.saturating_sub(x_norm_bp),
+                    y_norm_bp: 10_000_u16.saturating_sub(y_norm_bp),
+                });
+            }
+            PointerMode::SingleTouch => {
+                self.last_bp = (x_norm_bp, y_norm_bp);
+                client.send(InputEvent::TouchMove {
+                    x_norm_bp,
+                    y_norm_bp,
+                });
+            }
+            PointerMode::Idle => {}
+        }
     }
 
     fn handle_pointer_button(&mut self, state: ElementState, button: MouseButton) {
         if button != MouseButton::Left {
             return;
         }
+        let (px, py) = self.cursor_pos;
+        match state {
+            ElementState::Pressed => {
+                if self.cfg.show_toolbar && py < f64::from(TOOLBAR_HEIGHT_PX) {
+                    self.pressed_button = hit_test(self.window_size.0, px, py);
+                    self.toolbar_dirty = true;
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+                let Some(client) = &self.input else {
+                    return;
+                };
+                if let Some((u_bp, v_bp)) = self.last_viewport.map_pointer_bp(px, py) {
+                    let (x_norm_bp, y_norm_bp) = self.rotation.transform_viewport_bp(u_bp, v_bp);
+                    self.last_bp = (x_norm_bp, y_norm_bp);
+                    if self.modifiers.alt_key() {
+                        self.pointer_mode = PointerMode::Pinch;
+                        client.send(InputEvent::FingerTouchDown {
+                            finger: 0,
+                            x_norm_bp,
+                            y_norm_bp,
+                        });
+                        client.send(InputEvent::FingerTouchDown {
+                            finger: 1,
+                            x_norm_bp: 10_000_u16.saturating_sub(x_norm_bp),
+                            y_norm_bp: 10_000_u16.saturating_sub(y_norm_bp),
+                        });
+                    } else {
+                        self.pointer_mode = PointerMode::SingleTouch;
+                        client.send(InputEvent::TouchDown {
+                            x_norm_bp,
+                            y_norm_bp,
+                        });
+                    }
+                }
+            }
+            ElementState::Released => {
+                if let Some(btn) = self.pressed_button.take() {
+                    self.toolbar_dirty = true;
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    if self.cfg.show_toolbar && hit_test(self.window_size.0, px, py) == Some(btn) {
+                        self.trigger_action(btn);
+                    }
+                    return;
+                }
+                let (x_norm_bp, y_norm_bp) = self
+                    .last_viewport
+                    .clamp_pointer_bp(px, py)
+                    .map_or(self.last_bp, |(u, v)| {
+                        self.rotation.transform_viewport_bp(u, v)
+                    });
+                self.release_active_touches(x_norm_bp, y_norm_bp);
+            }
+        }
+    }
+
+    fn release_active_touches(&mut self, x_norm_bp: u16, y_norm_bp: u16) {
+        let mode = self.pointer_mode;
+        self.pointer_mode = PointerMode::Idle;
+        let Some(client) = &self.input else {
+            return;
+        };
+        match mode {
+            PointerMode::Pinch => {
+                self.last_bp = (x_norm_bp, y_norm_bp);
+                client.send(InputEvent::FingerTouchUp {
+                    finger: 1,
+                    x_norm_bp: 10_000_u16.saturating_sub(x_norm_bp),
+                    y_norm_bp: 10_000_u16.saturating_sub(y_norm_bp),
+                });
+                client.send(InputEvent::FingerTouchUp {
+                    finger: 0,
+                    x_norm_bp,
+                    y_norm_bp,
+                });
+            }
+            PointerMode::SingleTouch => {
+                self.last_bp = (x_norm_bp, y_norm_bp);
+                client.send(InputEvent::TouchUp {
+                    x_norm_bp,
+                    y_norm_bp,
+                });
+            }
+            PointerMode::Idle => {}
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "scroll delta quarter-lines strictly clamped inside i8 bounds [-120, 120]"
+    )]
+    fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
         let Some(client) = &self.input else {
             return;
         };
         let (px, py) = self.cursor_pos;
-        match state {
-            ElementState::Pressed => {
-                if let Some((x_norm_bp, y_norm_bp)) = self.last_viewport.map_pointer_bp(px, py) {
-                    self.touch_active = true;
-                    self.last_bp = (x_norm_bp, y_norm_bp);
-                    client.send(InputEvent::TouchDown {
-                        x_norm_bp,
-                        y_norm_bp,
-                    });
-                }
+        let Some((u_bp, v_bp)) = self.last_viewport.map_pointer_bp(px, py) else {
+            return;
+        };
+        let (x_norm_bp, y_norm_bp) = self.rotation.transform_viewport_bp(u_bp, v_bp);
+        let q = match delta {
+            MouseScrollDelta::LineDelta(_, y) => (f64::from(y) * 4.0).round().clamp(-120.0, 120.0),
+            MouseScrollDelta::PixelDelta(pos) => (pos.y / 12.0).round().clamp(-120.0, 120.0),
+        } as i8;
+        if q != 0 {
+            client.send(InputEvent::ScrollDelta {
+                x_norm_bp,
+                y_norm_bp,
+                delta_quarter_lines: q,
+            });
+        }
+    }
+
+    fn handle_key_event(&mut self, physical_key: PhysicalKey, state: ElementState, repeat: bool) {
+        let pressed = state == ElementState::Pressed;
+        if pressed && repeat {
+            return;
+        }
+        if pressed
+            && self.modifiers.control_key()
+            && let PhysicalKey::Code(code) = physical_key
+            && let Some(action) = hotkey_action(code, self.modifiers.shift_key())
+        {
+            self.trigger_action(action);
+            return;
+        }
+        let Some(mapped) = map_winit_key(physical_key, pressed) else {
+            return;
+        };
+        if let InputEvent::KeyPress { hid_usage, pressed } = mapped {
+            let changed = if pressed {
+                self.pressed_hid_keys.insert(hid_usage)
+            } else {
+                self.pressed_hid_keys.remove(&hid_usage)
+            };
+            if changed && let Some(client) = &self.input {
+                client.send(mapped);
             }
-            ElementState::Released => {
-                if self.touch_active {
-                    self.touch_active = false;
-                    let (x_norm_bp, y_norm_bp) = self
-                        .last_viewport
-                        .clamp_pointer_bp(px, py)
-                        .unwrap_or(self.last_bp);
-                    self.last_bp = (x_norm_bp, y_norm_bp);
-                    client.send(InputEvent::TouchUp {
-                        x_norm_bp,
-                        y_norm_bp,
+        }
+    }
+
+    fn handle_focus_change(&mut self, focused: bool) {
+        if !focused {
+            self.modifiers = ModifiersState::empty();
+            let (lx, ly) = self.last_bp;
+            self.release_active_touches(lx, ly);
+            if let Some(client) = &self.input {
+                let held: Vec<u16> = self.pressed_hid_keys.iter().copied().collect();
+                self.pressed_hid_keys.clear();
+                for hid_usage in held {
+                    client.send(InputEvent::KeyPress {
+                        hid_usage,
+                        pressed: false,
                     });
                 }
             }
         }
+        if let (Some(tool), Some(endpoint)) = (self.clipboard_tool, self.endpoint.clone()) {
+            thread::spawn(move || sync_clipboard_on_focus(tool, &endpoint, focused));
+        }
+    }
+
+    fn trigger_action(&mut self, action: ToolbarAction) {
+        match action {
+            ToolbarAction::Home => self.send_button_tap(HardwareButton::Home),
+            ToolbarAction::Lock => self.send_button_tap(HardwareButton::Lock),
+            ToolbarAction::VolumeUp => self.send_button_tap(HardwareButton::VolumeUp),
+            ToolbarAction::VolumeDown => self.send_button_tap(HardwareButton::VolumeDown),
+            ToolbarAction::RotateLeft => self.apply_rotation(self.rotation.rotate_ccw()),
+            ToolbarAction::RotateRight => self.apply_rotation(self.rotation.rotate_cw()),
+            ToolbarAction::Shake => {
+                if let Some(endpoint) = self.endpoint.clone() {
+                    thread::spawn(move || {
+                        drop(request_control_shake(&endpoint));
+                    });
+                }
+            }
+            ToolbarAction::Screenshot => self.capture_screenshot(),
+        }
+    }
+
+    fn send_button_tap(&self, button: HardwareButton) {
+        if let Some(client) = &self.input {
+            client.send(InputEvent::HardwareButtonTap { button });
+        }
+    }
+
+    fn apply_rotation(&mut self, next: Rotation) {
+        self.rotation = next;
+        let top_inset = if self.cfg.show_toolbar {
+            TOOLBAR_HEIGHT_PX
+        } else {
+            0
+        };
+        let (base_w, base_h) = (
+            self.cfg.width,
+            self.cfg.height.saturating_sub(top_inset).max(1),
+        );
+        let (new_w, new_h) = next.display_dims(base_w, base_h);
+        if let Some(win) = &self.window {
+            let requested = PhysicalSize::new(new_w.max(360), new_h.saturating_add(top_inset));
+            if let Some(new_sz) = win.request_inner_size(requested) {
+                self.window_size = (new_sz.width, new_sz.height);
+            }
+            win.request_redraw();
+        }
+        let orientation = next.as_orientation_str();
+        if let Some(endpoint) = self.endpoint.clone() {
+            thread::spawn(move || {
+                drop(request_control_orientation(&endpoint, orientation));
+            });
+        }
+    }
+
+    fn capture_screenshot(&mut self) {
+        let Some(endpoint) = self.endpoint.clone() else {
+            return;
+        };
+        self.screenshot_counter = self.screenshot_counter.saturating_add(1);
+        let seq = self.screenshot_counter;
+        let dir = self
+            .cfg
+            .screenshot_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        thread::spawn(move || {
+            if let Ok(png) = request_screenshot_png(&endpoint)
+                && fs::create_dir_all(&dir).is_ok()
+            {
+                let path = dir.join(format!("xsim-screenshot-{seq}.png"));
+                drop(fs::write(path, png));
+            }
+        });
     }
 
     fn build_report(&self) -> Result<ViewerRunReport, String> {
@@ -437,34 +838,26 @@ impl ApplicationHandler for ViewerApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor_pos = (position.x, position.y);
-                if self.touch_active
-                    && let (Some(client), Some((x_norm_bp, y_norm_bp))) = (
-                        &self.input,
-                        self.last_viewport.clamp_pointer_bp(position.x, position.y),
-                    )
-                {
-                    self.last_bp = (x_norm_bp, y_norm_bp);
-                    client.send(InputEvent::TouchMove {
-                        x_norm_bp,
-                        y_norm_bp,
-                    });
-                }
+                self.handle_pointer_move(position.x, position.y);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.handle_pointer_button(state, button);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.handle_mouse_wheel(delta);
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
+            WindowEvent::Focused(focused) => {
+                self.handle_focus_change(focused);
             }
             WindowEvent::KeyboardInput {
                 event: key_ev,
                 is_synthetic: false,
                 ..
             } => {
-                if let Some(client) = &self.input {
-                    let pressed = key_ev.state == ElementState::Pressed;
-                    if let Some(mapped) = map_winit_key(key_ev.physical_key, pressed) {
-                        client.send(mapped);
-                    }
-                }
+                self.handle_key_event(key_ev.physical_key, key_ev.state, key_ev.repeat);
             }
             WindowEvent::RedrawRequested => self.handle_redraw(event_loop),
             _ => {}
@@ -501,5 +894,29 @@ const fn fps_tier_interval(tier: TargetFpsTier) -> Duration {
         TargetFpsTier::Bare30 => Duration::from_micros(33_333),
         TargetFpsTier::Expected60 => Duration::from_micros(16_667),
         TargetFpsTier::Stretch120 => Duration::from_micros(8_333),
+    }
+}
+
+fn sync_clipboard_on_focus(tool: ClipboardTool, endpoint: &ServeEndpoint, focused: bool) {
+    if focused {
+        if let Ok(text) = tool.read_text() {
+            drop(request_post_clipboard(endpoint, &text));
+        }
+    } else if let Ok(text) = request_get_clipboard(endpoint) {
+        drop(tool.write_text(&text));
+    }
+}
+
+const fn hotkey_action(code: KeyCode, shift: bool) -> Option<ToolbarAction> {
+    match (code, shift) {
+        (KeyCode::KeyH, true) => Some(ToolbarAction::Home),
+        (KeyCode::KeyL, false) => Some(ToolbarAction::Lock),
+        (KeyCode::ArrowLeft, false) => Some(ToolbarAction::RotateLeft),
+        (KeyCode::ArrowRight, false) => Some(ToolbarAction::RotateRight),
+        (KeyCode::ArrowUp, false) => Some(ToolbarAction::VolumeUp),
+        (KeyCode::ArrowDown, false) => Some(ToolbarAction::VolumeDown),
+        (KeyCode::KeyZ, true) => Some(ToolbarAction::Shake),
+        (KeyCode::KeyS, false) => Some(ToolbarAction::Screenshot),
+        _ => None,
     }
 }

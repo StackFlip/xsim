@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::audio::AudioServer;
 use crate::config::{LogVerbosity, ServeConfig};
 use crate::frame_store::FrameStore;
 use crate::http::{ServeCtx, run_tcp_accept_loop, run_unix_accept_loop};
@@ -22,6 +23,7 @@ pub struct ServeHandle {
     shm_path: PathBuf,
     store: Arc<FrameStore>,
     input: Arc<InputForwarder>,
+    audio: Option<Arc<AudioServer>>,
     shutdown: Arc<AtomicBool>,
     http_addr: Option<SocketAddr>,
     threads: Vec<JoinHandle<()>>,
@@ -37,7 +39,7 @@ impl ServeHandle {
         let shm_path = config.effective_shm_path();
         fs::remove_file(&shm_path).ok();
 
-        let (display_listener, input_listener, tcp_listener, unix_http_listener) =
+        let (display_listener, input_listener, audio_listener, tcp_listener, unix_http_listener) =
             bind_endpoints(config)?;
         let http_addr = tcp_listener
             .as_ref()
@@ -45,10 +47,14 @@ impl ServeHandle {
 
         let store = Arc::new(FrameStore::new());
         let input = Arc::new(InputForwarder::new());
+        let audio = config
+            .audio_socket
+            .as_ref()
+            .map(|_| Arc::new(AudioServer::new(config.audio_backend)));
         let shutdown = Arc::new(AtomicBool::new(false));
         let trace = config.verbosity == LogVerbosity::FrameTrace;
 
-        let mut threads = Vec::with_capacity(4);
+        let mut threads = Vec::with_capacity(5);
         {
             let store_c = Arc::clone(&store);
             let shm_c = shm_path.clone();
@@ -64,12 +70,21 @@ impl ServeHandle {
                 input_c.run_accept_loop(&input_listener, &shut_c);
             }));
         }
+        if let (Some(audio_srv), Some(listener)) = (&audio, audio_listener) {
+            let audio_c = Arc::clone(audio_srv);
+            let shut_c = Arc::clone(&shutdown);
+            threads.push(thread::spawn(move || {
+                audio_c.run_accept_loop(&listener, &shut_c);
+            }));
+        }
 
         let ctx = ServeCtx {
             store: Arc::clone(&store),
             input: Arc::clone(&input),
+            audio: audio.clone(),
             shutdown: Arc::clone(&shutdown),
             ffmpeg_bin: Arc::from(config.ffmpeg_bin.as_path()),
+            control: config.control.clone(),
         };
         if let Some(listener) = tcp_listener {
             let ctx_c = ctx.clone();
@@ -88,6 +103,7 @@ impl ServeHandle {
             shm_path,
             store,
             input,
+            audio,
             shutdown,
             http_addr,
             threads,
@@ -110,6 +126,12 @@ impl ServeHandle {
     #[must_use]
     pub fn input(&self) -> Arc<InputForwarder> {
         Arc::clone(&self.input)
+    }
+
+    /// Return the optional [`AudioServer`].
+    #[must_use]
+    pub fn audio(&self) -> Option<Arc<AudioServer>> {
+        self.audio.clone()
     }
 
     /// Return `true` after `POST /shutdown` or [`Self::shutdown`] triggers termination.
@@ -151,23 +173,24 @@ impl ServeHandle {
         fs::remove_file(&self.config.display_socket).ok();
         fs::remove_file(&self.config.input_socket).ok();
         fs::remove_file(&self.shm_path).ok();
+        if let Some(audio_sock) = &self.config.audio_socket {
+            fs::remove_file(audio_sock).ok();
+        }
         if let Some(serve_sock) = &self.config.serve_socket {
             fs::remove_file(serve_sock).ok();
         }
     }
 }
 
-fn bind_endpoints(
-    config: &ServeConfig,
-) -> Result<
-    (
-        std::os::unix::net::UnixListener,
-        std::os::unix::net::UnixListener,
-        Option<TcpListener>,
-        Option<std::os::unix::net::UnixListener>,
-    ),
-    String,
-> {
+type BoundEndpoints = (
+    std::os::unix::net::UnixListener,
+    std::os::unix::net::UnixListener,
+    Option<std::os::unix::net::UnixListener>,
+    Option<TcpListener>,
+    Option<std::os::unix::net::UnixListener>,
+);
+
+fn bind_endpoints(config: &ServeConfig) -> Result<BoundEndpoints, String> {
     let display_listener = bind_unix_listener(&config.display_socket).map_err(|e| {
         format!(
             "bind display_socket {} failed: {e}",
@@ -180,6 +203,13 @@ fn bind_endpoints(
             config.input_socket.display()
         )
     })?;
+    let audio_listener = match &config.audio_socket {
+        Some(sock) => Some(
+            bind_unix_listener(sock)
+                .map_err(|e| format!("bind audio_socket {} failed: {e}", sock.display()))?,
+        ),
+        None => None,
+    };
     let tcp_listener = match config.http_listen {
         Some(addr) => {
             let listener = TcpListener::bind(addr)
@@ -201,6 +231,7 @@ fn bind_endpoints(
     Ok((
         display_listener,
         input_listener,
+        audio_listener,
         tcp_listener,
         unix_http_listener,
     ))

@@ -194,6 +194,46 @@ static int namespace_name(char *out,size_t capacity,const char *in,int convert) 
  for(size_t i=0;i<=n;i++)out[i]=scratch[i];
  return 0;
 }
+/* XNU bsd/sys/mount.h:296-339 exported mount flags. */
+#define XSIM_MNT_RDONLY      0x00000001U
+#define XSIM_MNT_SYNCHRONOUS 0x00000002U
+#define XSIM_MNT_NOEXEC      0x00000004U
+#define XSIM_MNT_NOSUID      0x00000008U
+#define XSIM_MNT_NODEV       0x00000010U
+#define XSIM_MNT_LOCAL       0x00001000U
+#define XSIM_MNT_NOATIME     0x10000000U
+
+static int str_equal(const char *a,const char *b) {
+ size_t i=0;
+ while(a[i] && b[i]){if(a[i]!=b[i])return 0;i++;}
+ return a[i]==b[i];
+}
+/* Truthful MNT_LOCAL classification from Linux statfs.f_type (<linux/magic.h>).
+ * Network filesystems (NFS, CIFS, SMB2, 9P, remote FUSE) return 0. */
+static int is_local_fs(uint64_t f_type,const char *fstype) {
+ switch(f_type) {
+  case 0xef53ULL:     /* EXT2/EXT3/EXT4_SUPER_MAGIC */
+  case 0x9123683eULL: /* BTRFS_SUPER_MAGIC */
+  case 0x58465342ULL: /* XFS_SUPER_MAGIC */
+  case 0x01021994ULL: /* TMPFS_MAGIC */
+  case 0x858458f6ULL: /* RAMFS_MAGIC */
+  case 0x794c7630ULL: /* OVERLAYFS_SUPER_MAGIC */
+  case 0xf2f52010ULL: /* F2FS_SUPER_MAGIC */
+  case 0x73717368ULL: /* SQUASHFS_MAGIC */
+  case 0xe0f5e1e2ULL: /* EROFS_SUPER_MAGIC_V1 */
+  case 0x2fc12fc1ULL: /* ZFS_SUPER_MAGIC */
+  case 0xca451a4eULL: /* BCACHEFS_SUPER_MAGIC */
+  case 0x4d44ULL:     /* MSDOS_SUPER_MAGIC */
+  case 0x2011bab0ULL: /* EXFAT_SUPER_MAGIC */
+  case 0x482bULL:     /* HFSPLUS_SUPER_MAGIC */
+  case 0x1cd1ULL:     /* DEVPTS_SUPER_MAGIC */
+   return 1;
+  case 0x65735546ULL: /* FUSE_SUPER_MAGIC: only local image-backed apfs-fuse */
+   return str_equal(fstype,"fuse.apfs-fuse");
+  default:
+   return 0;
+ }
+}
 static int fs_fd(int fd,const struct mount_row *r,struct fs64_record *out) {
  struct sx st={0};int rc=sx(fd,&st);if(rc)return rc;
  if(!(st.mask&0x1000) || st.mount_id!=r->id)return -70;
@@ -205,7 +245,13 @@ static int fs_fd(int fd,const struct mount_row *r,struct fs64_record *out) {
  value.bsize=(uint32_t)fs[1];value.iosize=(int32_t)fs[1];
  value.blocks=fs[2];value.bfree=fs[3];value.bavail=fs[4];value.files=fs[5];value.ffree=fs[6];
  value.fsid[0]=pair[0];value.fsid[1]=pair[1];
- value.flags=(fs[10]&1?1:0)|(fs[10]&2?8:0)|(fs[10]&4?4:0)|(fs[10]&8?2:0);
+ value.flags=(fs[10]&0x1U?XSIM_MNT_RDONLY:0U)
+  |(fs[10]&0x2U?XSIM_MNT_NOSUID:0U)
+  |(fs[10]&0x4U?XSIM_MNT_NODEV:0U)
+  |(fs[10]&0x8U?XSIM_MNT_NOEXEC:0U)
+  |(fs[10]&0x10U?XSIM_MNT_SYNCHRONOUS:0U)
+  |(fs[10]&0x400U?XSIM_MNT_NOATIME:0U)
+  |(is_local_fs(fs[0],r->type)?XSIM_MNT_LOCAL:0U);
  rc=namespace_name(value.on,sizeof(value.on),r->on,1);if(rc)return rc;
  rc=namespace_name(value.from,sizeof(value.from),r->from,r->from[0]=='/');if(rc)return rc;
  rc=namespace_name(value.typename,sizeof(value.typename),r->type,0);if(rc)return rc;

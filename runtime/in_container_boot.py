@@ -148,6 +148,8 @@ FULL_ONLY_SYMLINK_JOBS = (
     "com.apple.Safari.History",
     "com.apple.managedconfiguration.profiled",
     "com.apple.sleepd",
+    "com.apple.photos.ImageConversionService",
+    "com.apple.photos.VideoConversionService",
 )
 
 FULL_EAGER_SYMLINK_JOBS = (
@@ -159,6 +161,11 @@ FULL_ONDEMAND_EAGER_JOBS = (
     "com.apple.locationd",
     "com.apple.navd",
     "com.apple.sleepd",
+)
+
+FULL_OPTIONAL_ONDEMAND_JOBS = (
+    "com.apple.usernotificationsd",
+    "com.apple.logd",
 )
 
 FULL_DEFERRED_SYMLINK_JOBS = tuple(
@@ -503,10 +510,21 @@ def stage_boot_configurations(
     if has_stdio_bridge:
         sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimSpawnStdioSim.dylib")
     sim_inject = ":".join(sim_inject_paths)
+    has_audio_bridge = (Path(CONTAINER_PREPARED_MOUNT) / "bridges/XsimAudioHostSim.dylib").is_file() or (
+        isinstance(bridges_meta, dict) and bool(bridges_meta.get("audio_host_sim"))
+    )
+    audio_bridge_darwin: str | None = f"{prepared_darwin}/bridges/XsimAudioHostSim.dylib" if has_audio_bridge else None
+    if has_audio_bridge:
+        base_env["XSIM_AUDIO_HOST_BRIDGE"] = "1"
+        base_env["XSIM_AUDIO_SOCKET"] = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/audio.sock"
     child_env: dict[str, str] = {
         **base_env,
-        "DYLD_INSERT_LIBRARIES": sim_inject,
         "XSIM_IOSURFACE_HOST_BRIDGE": "1",
+    }
+    # launchd_sim locks Bootstrap.Child keys against per-job and launch_sim_spawn overrides;
+    # keep DYLD_INSERT_LIBRARIES in ChildDefaults so Audio-enabled jobs/spawns append XsimAudioHostSim.
+    child_defaults_env: dict[str, str] = {
+        "DYLD_INSERT_LIBRARIES": sim_inject,
     }
     if metal_enabled:
         child_env["XSIM_METAL_HOST_BRIDGE"] = "1"
@@ -526,6 +544,7 @@ def stage_boot_configurations(
     else:
         self_env = {
             **child_env,
+            "DYLD_INSERT_LIBRARIES": sim_inject,
             "XSIM_RUNTIME_HOST_INIT": "0",
         }
     if debug_logs:
@@ -606,6 +625,22 @@ def stage_boot_configurations(
         deferred_list.extend(FULL_DEFERRED_SYMLINK_JOBS)
         for label in FULL_ONDEMAND_EAGER_JOBS:
             write_ondemand_job(config_jobs, label)
+        for label in FULL_OPTIONAL_ONDEMAND_JOBS:
+            if (runtime_root / "System/Library/LaunchDaemons" / f"{label}.plist").is_file():
+                write_ondemand_job(config_jobs, label)
+        sound_daemon = "com.apple.audio.systemsoundserver-simd"
+        if (
+            audio_bridge_darwin is not None
+            and (runtime_root / "System/Library/LaunchDaemons" / f"{sound_daemon}.plist").is_file()
+        ):
+            write_rewritten_job(
+                config_jobs,
+                sound_daemon,
+                {
+                    **base_extra,
+                    "DYLD_INSERT_LIBRARIES": f"{sim_inject}:{audio_bridge_darwin}",
+                },
+            )
     for label in deferred_list:
         write_symlink_job(deferred_jobs, label)
     for label in base_symlinks:
@@ -628,6 +663,8 @@ def stage_boot_configurations(
         ui_extra = {"XSIM_RUNTIME_HOST_INIT": "1"}
         if metal_enabled:
             ui_extra["XSIM_CA_SOFTWARE_RENDERER"] = "0" if label == "com.apple.backboardd" else "1"
+        if label == "com.apple.SpringBoard" and audio_bridge_darwin is not None:
+            ui_extra["DYLD_INSERT_LIBRARIES"] = f"{sim_inject}:{audio_bridge_darwin}"
         write_rewritten_job(ui_jobs, label, ui_extra)
 
     sim_label = f"org.xsim.device.{udid}.launchd_sim"
@@ -635,6 +672,7 @@ def stage_boot_configurations(
         "Bootstrap": {
             "Self": self_env,
             "Child": child_env,
+            "ChildDefaults": child_defaults_env,
             "Paths": [f"{session_darwin}/config/jobs"],
             "SimulatorRuntimeRoot": overlay_darwin,
         },
@@ -675,7 +713,11 @@ def stage_boot_configurations(
         "liblaunch_sim": f"{overlay_darwin}/usr/lib/system/host/liblaunch_sim.dylib",
         "data_darwin": data_darwin,
         "logs_darwin": logs_darwin,
-        "env": self_env,
+        "env": {
+            **self_env,
+            "DYLD_INSERT_LIBRARIES": sim_inject,
+        },
+        "audio_dylib_darwin": audio_bridge_darwin,
     }
     spawn_env_path = session_dir / "spawn-env.json"
     spawn_env_path.write_text(json.dumps(spawn_env, indent=2) + "\n")
@@ -779,6 +821,12 @@ def build_host_services_spec(
     )
     trace_env = ["XSIM_FRAME_TRACE=1"] if frame_trace else []
 
+    prepared_indigo = Path(CONTAINER_PREPARED_MOUNT) / "bridges" / "indigo-input-bridge"
+    indigo_bin = (
+        f"{darwin_path(CONTAINER_PREPARED_MOUNT)}/bridges/indigo-input-bridge"
+        if prepared_indigo.is_file()
+        else f"{display_bin}/indigo-input-bridge"
+    )
     services = [
         (
             "iosurface-remote-server",
@@ -858,7 +906,7 @@ def build_host_services_spec(
                 f"DYLD_FRAMEWORK_PATH={display_bin}",
                 f"DYLD_LIBRARY_PATH={display_bin}",
             ],
-            [f"{display_bin}/indigo-input-bridge", f"{socket_darwin}/input.sock"],
+            [indigo_bin, f"{socket_darwin}/input.sock"],
         ),
     ]
     if metal_socket_container:
@@ -1106,6 +1154,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     data_dir.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
     host_home_dir.mkdir(parents=True, exist_ok=True)
+    (prefix / "private/var/log/dserver.log").unlink(missing_ok=True)
+    for stale_log in logs_dir.glob("*.log"):
+        stale_log.unlink(missing_ok=True)
 
     id_path = device_dir / "device.json"
     if args.udid:
