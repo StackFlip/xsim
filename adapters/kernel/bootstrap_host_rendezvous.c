@@ -104,11 +104,18 @@ int main(int argc, char **argv)
     result("real_managed_host_context", names[0], error, ports[0]);
     if (error || !ports[0]) { failed = 1; goto cleanup; }
     for (unsigned i = 1; i < 4; ++i) {
-        for (unsigned attempt = 0; ; ++attempt) {
+        unsigned long long waited_us = 0;
+        unsigned delay_us = 2000U;
+        for (;;) {
             error = bootstrap_look_up(ports[0], names[i], &ports[i]);
             result("direct_managed_host_lookup", names[i], error, ports[i]);
-            if (error != 1102 || attempt >= 599) break;
-            if (usleep(100000)) { failed = 1; goto cleanup; }
+            if (error != 1102 || waited_us >= 60000000ULL) break;
+            if (usleep(delay_us)) { failed = 1; goto cleanup; }
+            waited_us += delay_us;
+            if (delay_us < 100000U) {
+                delay_us *= 2U;
+                if (delay_us > 100000U) delay_us = 100000U;
+            }
         }
         if (error || !ports[i]) { failed = 1; goto cleanup; }
     }

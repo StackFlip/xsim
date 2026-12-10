@@ -514,8 +514,18 @@ pub fn boot_device(
 
     let session_id = format!("simctl-{}", short_udid_slug(&device.udid));
     let container_name = format!("xsim-{session_id}");
+    let (prog, argv) = build_detached_run_argv(
+        &layout,
+        runtime,
+        &device.udid,
+        &session_id,
+        &socket_dir,
+        &boot_script,
+        engine,
+        env_vars,
+    )?;
 
-    let daemons = start_host_daemons(
+    let daemons = start_daemons_and_launch_container(
         paths,
         &layout,
         runtime,
@@ -524,18 +534,10 @@ pub fn boot_device(
         &container_name,
         engine,
         env_vars,
+        prog,
+        &argv,
     )?;
-    match launch_container_and_wait(
-        paths,
-        &layout,
-        runtime,
-        device,
-        &session_id,
-        &boot_script,
-        &daemons,
-        engine,
-        env_vars,
-    ) {
+    match wait_launched_container_and_record(paths, &layout, device, &daemons, engine, env_vars) {
         Ok(record) => {
             save_session_record(paths, &record)?;
             Ok(record)
@@ -652,11 +654,30 @@ fn prepare_socket_dir(socket_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn cleanup_partial_daemons(
+    power_res: &Result<u32, String>,
+    gpud_res: &Result<u32, String>,
+    serve_res: &Result<u32, String>,
+    engine: ContainerEngine,
+    container_name: &str,
+) {
+    if let Ok(pid) = *serve_res {
+        terminate_pid_if_owned(pid);
+    }
+    if let Ok(pid) = *gpud_res {
+        terminate_pid_if_owned(pid);
+    }
+    if let Ok(pid) = *power_res {
+        terminate_pid_if_owned(pid);
+    }
+    run_status_best_effort(Command::new(engine.binary_name()).args(["rm", "-f", container_name]));
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "spawns host power, gpud, and serve daemons in parallel"
+    reason = "spawns host power/gpud/serve daemons and overlaps podman run with gpud Vulkan init"
 )]
-fn start_host_daemons(
+fn start_daemons_and_launch_container(
     paths: &XsimPaths,
     layout: &DeviceLayout,
     runtime: &DiscoveredRuntime,
@@ -665,9 +686,11 @@ fn start_host_daemons(
     container_name: &str,
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
+    prog: &'static str,
+    argv: &[String],
 ) -> Result<SpawnedDaemons, String> {
-    let (power_res, gpud_res, serve_res) = thread::scope(|s| {
-        let rm_handle = s.spawn(|| {
+    let (p_res, g_res, s_res, run_res) = thread::scope(|s| {
+        let rm_h = s.spawn(|| {
             run_status_best_effort(Command::new(engine.binary_name()).args([
                 "rm",
                 "-f",
@@ -678,44 +701,45 @@ fn start_host_daemons(
             s.spawn(|| start_power_daemon(layout, runtime, socket_dir, container_name, env_vars));
         let g = s.spawn(|| start_gpud_daemon(layout, socket_dir, env_vars));
         let sv = s.spawn(|| start_serve_daemon(paths, layout, udid, engine, socket_dir, env_vars));
-        drop(rm_handle.join());
+        drop(rm_h.join());
         let p_res = p
             .join()
             .unwrap_or_else(|_| Err("power daemon spawn panicked".to_owned()));
-        let g_res = g
-            .join()
-            .unwrap_or_else(|_| Err("gpud daemon spawn panicked".to_owned()));
         let s_res = sv
             .join()
             .unwrap_or_else(|_| Err("serve daemon spawn panicked".to_owned()));
-        (p_res, g_res, s_res)
+        let run_res = if p_res.is_ok() && s_res.is_ok() {
+            Command::new(prog)
+                .args(argv)
+                .output()
+                .map_err(|e| format!("spawn `{prog}` failed: {e}"))
+        } else {
+            Err("skipped container launch after host daemon failure".to_owned())
+        };
+        let g_res = g
+            .join()
+            .unwrap_or_else(|_| Err("gpud daemon spawn panicked".to_owned()));
+        (p_res, g_res, s_res, run_res)
     });
-    match (power_res, gpud_res, serve_res) {
-        (Ok(power_pid), Ok(gpud_pid), Ok(serve_pid)) => Ok(SpawnedDaemons {
+
+    if let (Ok(power_pid), Ok(gpud_pid), Ok(serve_pid), Ok(out)) =
+        (&p_res, &g_res, &s_res, &run_res)
+        && out.status.success()
+    {
+        return Ok(SpawnedDaemons {
             container_name: container_name.to_owned(),
-            power_pid,
-            gpud_pid,
-            serve_pid,
+            power_pid: *power_pid,
+            gpud_pid: *gpud_pid,
+            serve_pid: *serve_pid,
             socket_dir: socket_dir.to_path_buf(),
             engine: engine.as_str().to_owned(),
-        }),
-        (p_res, g_res, s_res) => {
-            if let Ok(pid) = s_res {
-                terminate_pid_if_owned(pid);
-            }
-            if let Ok(pid) = g_res {
-                terminate_pid_if_owned(pid);
-            }
-            if let Ok(pid) = p_res {
-                terminate_pid_if_owned(pid);
-            }
-            Err(p_res
-                .and(g_res)
-                .and(s_res)
-                .err()
-                .unwrap_or_else(|| "host daemon startup failed".to_owned()))
-        }
+        });
     }
+    cleanup_partial_daemons(&p_res, &g_res, &s_res, engine, container_name);
+    p_res.and(g_res).and(s_res)?;
+    let out = run_res?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(format!("`{prog} run` failed: {stderr}"))
 }
 
 fn start_power_daemon(
@@ -909,19 +933,18 @@ fn start_serve_daemon(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "detached OCI boot orchestration state"
+    reason = "detached OCI boot command construction"
 )]
-fn launch_container_and_wait(
-    paths: &XsimPaths,
+fn build_detached_run_argv(
     layout: &DeviceLayout,
     runtime: &DiscoveredRuntime,
-    device: &StoredDevice,
+    udid: &str,
     session_id: &str,
+    socket_dir: &Path,
     boot_script: &Path,
-    daemons: &SpawnedDaemons,
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
-) -> Result<SessionRecord, String> {
+) -> Result<(&'static str, Vec<String>), String> {
     let boot_profile = if env_vars
         .get("XSIM_BOOT_PROFILE")
         .is_some_and(|v| v.trim() == "fast")
@@ -939,11 +962,11 @@ fn launch_container_and_wait(
     let launch = PreparedSessionLaunch {
         engine,
         session_id: session_id.to_owned(),
-        udid: device.udid.clone(),
+        udid: udid.to_owned(),
         prepared_dir: runtime.prepared_dir.clone(),
         manifest,
         session_dir: layout.session_dir.clone(),
-        socket_dir: daemons.socket_dir.clone(),
+        socket_dir: socket_dir.to_path_buf(),
         boot_script_host_path: boot_script.to_path_buf(),
         metal_enabled: true,
         debug_logs: debug_logs_enabled(env_vars),
@@ -951,18 +974,19 @@ fn launch_container_and_wait(
         boot_profile,
         frame_trace: frame_trace_enabled(env_vars),
     };
-    let (prog, argv) = launch
+    launch
         .to_detached_run_argv()
-        .map_err(|e| format!("container spec error: {e}"))?;
-    let out = Command::new(prog)
-        .args(&argv)
-        .output()
-        .map_err(|e| format!("spawn `{prog}` failed: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`{prog} run` failed: {stderr}"));
-    }
+        .map_err(|e| format!("container spec error: {e}"))
+}
 
+fn wait_launched_container_and_record(
+    paths: &XsimPaths,
+    layout: &DeviceLayout,
+    device: &StoredDevice,
+    daemons: &SpawnedDaemons,
+    engine: ContainerEngine,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<SessionRecord, String> {
     let timeout_secs = env_vars
         .get("XSIM_BOOT_TIMEOUT_SECS")
         .and_then(|v| v.trim().parse::<u64>().ok())

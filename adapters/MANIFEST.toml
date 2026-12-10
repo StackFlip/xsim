@@ -230,7 +230,7 @@ sha256 = "46a3c07b457abac62f48ec27eedc3496ff86f2c3bd4e733b3bc6c26ce23b50e2"
 [[files]]
 path = "kernel/bootstrap_host_rendezvous.c"
 group = "kernel"
-sha256 = "75dfc8f9cf4406d430a5a30f677836576b14073d09b7bfcfb639efe2f5715ec9"
+sha256 = "bdc79b8b11380824534e3f99e106f7bc571b19013e5559bd15faa02436b821c4"
 
 [[files]]
 path = "kernel/bootstrap_numeric_exec.c"
@@ -550,7 +550,7 @@ sha256 = "9a61823ca626368092912f030444c1bde0768f63bc5290d8e5986197d71c5e28"
 [[files]]
 path = "kernel/workqueue.c"
 group = "kernel"
-sha256 = "31b5aaa0cb5a459ff72c320908fb3dc4046db0afcbbc2932bba0fc3394cf6e94"
+sha256 = "033e1e7de0997d09f00184414c737c046fa4a50c57e70eec8c4f89b3c9627daa"
 
 [[files]]
 path = "kernel/workqueue.h"

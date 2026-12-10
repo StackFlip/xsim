@@ -63,8 +63,72 @@ static int event_wait_log_enabled(void)
 }
 #endif
 enum { MAX_WORKERS=512,MAX_CONSTRAINED=64,BUCKETS=32,EVENTS=32,WORKQ=0x20,IMMEDIATE=1,ERROR_EVENTS=2 };
-struct bucket { unsigned long priority;uint32_t wake;unsigned int workers,pending,busy,waking,manager_target;int nice; };
-struct worker_start { struct bucket *bucket;uint32_t ready;_Atomic int error; };
+struct xsim_local_sem {
+    _Atomic uint32_t count;
+    _Atomic uint32_t waiters;
+};
+static uint64_t local_mono_ns(void) {
+    struct timespec t = {0, 0};
+    __linux_syscall(228, 1, (long)&t, 0, 0, 0, 0);
+    return (uint64_t)t.sec * 1000000000ULL + (uint64_t)t.nsec;
+}
+static void xsim_local_sem_post(struct xsim_local_sem *s) {
+    atomic_fetch_add_explicit(&s->count, 1u, memory_order_seq_cst);
+    if (atomic_load_explicit(&s->waiters, memory_order_seq_cst) > 0u) {
+        int r = __linux_syscall(202, (long)&s->count, 129, 1, 0, 0, 0);
+        if (r < 0) __builtin_trap();
+    }
+}
+static int xsim_local_sem_wait(struct xsim_local_sem *s, uint64_t timeout_secs) {
+    uint32_t c = atomic_load_explicit(&s->count, memory_order_acquire);
+    while (c > 0u) {
+        if (atomic_compare_exchange_weak_explicit(&s->count, &c, c - 1u,
+                memory_order_acquire, memory_order_relaxed))
+            return 0;
+    }
+    uint64_t deadline_ns = timeout_secs ? (local_mono_ns() + timeout_secs * 1000000000ULL) : 0ULL;
+    atomic_fetch_add_explicit(&s->waiters, 1u, memory_order_seq_cst);
+    int rc = 0;
+    for (;;) {
+        c = atomic_load_explicit(&s->count, memory_order_seq_cst);
+        if (c > 0u) {
+            if (atomic_compare_exchange_weak_explicit(&s->count, &c, c - 1u,
+                    memory_order_acquire, memory_order_relaxed)) {
+                rc = 0;
+                break;
+            }
+            continue;
+        }
+        struct timespec ts;
+        struct timespec *tsp = 0;
+        if (timeout_secs) {
+            uint64_t now_ns = local_mono_ns();
+            if (now_ns >= deadline_ns) { rc = 49; break; }
+            uint64_t rem = deadline_ns - now_ns;
+            ts.sec = (long)(rem / 1000000000ULL);
+            ts.nsec = (long)(rem % 1000000000ULL);
+            tsp = &ts;
+        }
+        int r = __linux_syscall(202, (long)&s->count, 128, 0, (long)tsp, 0, 0);
+        if (r == -110) {
+            c = atomic_load_explicit(&s->count, memory_order_acquire);
+            while (c > 0u) {
+                if (atomic_compare_exchange_weak_explicit(&s->count, &c, c - 1u,
+                        memory_order_acquire, memory_order_relaxed)) {
+                    atomic_fetch_sub_explicit(&s->waiters, 1u, memory_order_relaxed);
+                    return 0;
+                }
+            }
+            rc = 49;
+            break;
+        }
+        if (r != 0 && r != -4 && r != -11) __builtin_trap();
+    }
+    atomic_fetch_sub_explicit(&s->waiters, 1u, memory_order_relaxed);
+    return rc;
+}
+struct bucket { unsigned long priority;int active;struct xsim_local_sem wake;unsigned int workers,pending,busy,waking,manager_target;int nice; };
+struct worker_start { struct bucket *bucket;struct xsim_local_sem ready;_Atomic int error; };
 static struct bucket buckets[BUCKETS];
 static struct xsim_workqueue_config configuration;
 static xsim_local_mutex state_lock=XSIM_LOCAL_MUTEX_INIT;
@@ -78,14 +142,6 @@ static int base_nice;
  * event64 cannot represent, only after a successful backend change. */
 struct event_request { struct event_request *next;uint64_t ident;int16_t filter;int qos; uint16_t last_flags; uint64_t changed_ns; };
 static struct event_request *event_requests;
-/* XNU sync_sema.c returns KERN_ABORTED (14) when a signal interrupts a wait;
- * retry just like workloop_handoff.h:xsim_handoff_wait. */
-static int wait_semaphore(uint32_t sem)
-{
-    int kr;
-    do { kr = semaphore_wait(sem); } while (kr == 14);
-    return kr;
-}
 /* Experimental: round-10 original launchd bootstrap did not reach the UI.
  * Leave this build switch disabled pending spawn-path and fairness qualification.
  * Private serialization: this object is never returned to Apple code or IPC.
@@ -107,6 +163,14 @@ static uint64_t event_now(void) {
 }
 static void event_wake(void) { if(event_lock && xsim_event_post(&event_wait))__builtin_trap(); }
 #else
+/* XNU sync_sema.c returns KERN_ABORTED (14) when a signal interrupts a wait;
+ * retry just like workloop_handoff.h:xsim_handoff_wait. */
+static int wait_semaphore(uint32_t sem)
+{
+    int kr;
+    do { kr = semaphore_wait(sem); } while (kr == 14);
+    return kr;
+}
 static void event_wake(void) {}
 #endif
 void xsim_workqueue_fork_prepare(void) { if(event_lock)event_enter(); }
@@ -141,6 +205,14 @@ static void event_destroy(void) { event_lock=0;xsim_local_reset(&event_mutex);
 #endif
 }
 #else
+/* XNU sync_sema.c returns KERN_ABORTED (14) when a signal interrupts a wait;
+ * retry just like workloop_handoff.h:xsim_handoff_wait. */
+static int wait_semaphore(uint32_t sem)
+{
+    int kr;
+    do { kr = semaphore_wait(sem); } while (kr == 14);
+    return kr;
+}
 static void event_wake(void) {}
 static uint32_t event_lock;
 static void event_enter(void) { if(wait_semaphore(event_lock))__builtin_trap(); }
@@ -224,10 +296,27 @@ static void *worker(void *context)
     int error=result<0?-result:0;
     if(error && error!=1 && error!=13 && error!=22 && error!=3)error=45;
     atomic_store_explicit(&start->error,error,memory_order_release);
-    if(semaphore_signal(start->ready))__builtin_trap();
+    xsim_local_sem_post(&start->ready);
     if(error)return 0;
     for (;;) {
-        if (wait_semaphore(bucket->wake)) { _simple_dprintf(2,"xsim: real workqueue semaphore failed\n");__builtin_trap(); }
+        lock();
+        int use_timeout = (bucket->priority != 0x02000000UL && bucket->workers > 1);
+        uint64_t idle_secs = bucket->workers > 8 ? 5ULL : 10ULL;
+        unlock();
+        int kr = xsim_local_sem_wait(&bucket->wake, use_timeout ? idle_secs : 0ULL);
+        if (kr == 49) {
+            lock();
+            if (!bucket->pending && bucket->priority != 0x02000000UL &&
+                bucket->workers > 1 && bucket->workers > bucket->busy + bucket->waking) {
+                --bucket->workers;
+                --active_workers;
+                unlock();
+                return 0;
+            }
+            unlock();
+            continue;
+        }
+        if (kr) { _simple_dprintf(2,"xsim: real workqueue semaphore failed\n");__builtin_trap(); }
         lock();
         --bucket->waking;
         if (!bucket->pending || (!(bucket->priority&0x80000000UL) &&
@@ -264,7 +353,7 @@ static void *event_manager(void *unused)
     struct worker_start *start=unused;
     int scheduling=__linux_syscall(141,0,0,base_nice,0,0,0);
     atomic_store_explicit(&start->error,scheduling<0?-scheduling:0,memory_order_release);
-    if(semaphore_signal(start->ready))__builtin_trap();
+    xsim_local_sem_post(&start->ready);
     if(scheduling<0)return 0;
 #ifdef XSIM_WORKQUEUE_EVENT_WAIT
     int drain=0;struct event64 previous={0};int have_previous=0;
@@ -371,15 +460,13 @@ int xsim_pthread_workqueue_setup(const struct xsim_workqueue_config *candidate,s
     if (configuration.kevent_callback) {
         struct worker_start start={0};
         int result=event_init();
-        if(!result && semaphore_create(mach_task_self_,&start.ready,0,0))result=12;
         pthread_t thread;
         if(!result)result=xsim_workqueue_pthread_create(&thread,event_manager,&start);
         if(!result) {
             pthread_detach(thread);
-            if(wait_semaphore(start.ready))__builtin_trap();
+            if(xsim_local_sem_wait(&start.ready,0ULL))__builtin_trap();
             result=atomic_load_explicit(&start.error,memory_order_acquire);
         }
-        if(start.ready)semaphore_destroy(mach_task_self_,start.ready);
         if(result) {
             event_destroy();
             atomic_store(&ready,0);close(default_queue);default_queue=-1;unlock();return result;
@@ -403,13 +490,13 @@ static int addthreads_internal(int count,unsigned long priority,int cooperative)
     lock();
     struct bucket *bucket=0,*empty=0;
     for(unsigned int index=0;index<BUCKETS;index++) {
-        if(buckets[index].wake && buckets[index].priority==priority) {bucket=&buckets[index];break;}
-        if(!buckets[index].wake && !empty)empty=&buckets[index];
+        if(buckets[index].active && buckets[index].priority==priority) {bucket=&buckets[index];break;}
+        if(!buckets[index].active && !empty)empty=&buckets[index];
     }
     if(!bucket) {
         if(!empty) {unlock();return 35;}
         bucket=empty;
-        if(semaphore_create(mach_task_self_,&bucket->wake,0,0)) {unlock();return 12;}
+        bucket->active=1;
         bucket->priority=priority;bucket->nice=nice;
     }
     if(bucket->pending>4096-(unsigned int)count) {unlock();return 35;}
@@ -444,14 +531,12 @@ static int schedule_pending(void)
         unsigned int desired=b->priority==0x02000000UL?b->manager_target:b->busy+dispatch;
         while(b->workers<desired && active_workers<MAX_WORKERS) {
             struct worker_start start={.bucket=b};
-            if(semaphore_create(mach_task_self_,&start.ready,0,0))return 12;
             pthread_t thread;int result=xsim_workqueue_pthread_create(&thread,worker,&start);
             if(!result) {
                 pthread_detach(thread);
-                if(wait_semaphore(start.ready))__builtin_trap();
+                if(xsim_local_sem_wait(&start.ready,0ULL))__builtin_trap();
                 result=atomic_load_explicit(&start.error,memory_order_acquire);
             }
-            semaphore_destroy(mach_task_self_,start.ready);
             if(result)return result;
             ++b->workers;++active_workers;
         }
@@ -460,7 +545,7 @@ static int schedule_pending(void)
         if(constrained)reserved+=dispatch;
         while(b->waking<dispatch) {
             ++b->waking;
-            if(semaphore_signal(b->wake))__builtin_trap();
+            xsim_local_sem_post(&b->wake);
         }
     }
     return 0;

@@ -168,6 +168,8 @@ struct PublisherState {
     display_stream: Option<UnixStream>,
     last_slot: Option<usize>,
     last_dims: (u32, u32, u32),
+    slot_needs_full: [bool; XSIM_FRAME_SHM_SLOTS],
+    slot_dirty: [Option<[u32; 4]>; XSIM_FRAME_SHM_SLOTS],
 }
 
 struct SlotBusyGuard(Arc<ReadbackSlot>);
@@ -905,6 +907,8 @@ fn run_publisher_loop(
         display_stream: None,
         last_slot: None,
         last_dims: (0, 0, 0),
+        slot_needs_full: [true; XSIM_FRAME_SHM_SLOTS],
+        slot_dirty: [None; XSIM_FRAME_SHM_SLOTS],
     };
     loop {
         let job = {
@@ -937,6 +941,152 @@ fn ring_offset_ptr(ring_ptr: *mut u8, byte_off: usize) -> *mut u8 {
     unsafe { ring_ptr.add(byte_off) }
 }
 
+fn rect_union(existing: Option<[u32; 4]>, added: [u32; 4]) -> [u32; 4] {
+    let Some(cur) = existing else {
+        return added;
+    };
+    let x0 = cur[0].min(added[0]);
+    let y0 = cur[1].min(added[1]);
+    let x1 = cur[0]
+        .saturating_add(cur[2])
+        .max(added[0].saturating_add(added[2]));
+    let y1 = cur[1]
+        .saturating_add(cur[3])
+        .max(added[1].saturating_add(added[3]));
+    [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+}
+
+fn copy_slot_rect_from_prev(
+    ring_ptr: *mut u8,
+    prev_off: usize,
+    slot_off: usize,
+    job: &PublishJob,
+    frame_size: usize,
+    rect: [u32; 4],
+) -> usize {
+    let width = usize::try_from(job.width).unwrap_or(0);
+    let height = usize::try_from(job.height).unwrap_or(0);
+    let dst_stride = usize::try_from(job.stride).unwrap_or(0);
+    let x0 = usize::try_from(rect[0]).unwrap_or(0).min(width);
+    let y0 = usize::try_from(rect[1]).unwrap_or(0).min(height);
+    let x1 = usize::try_from(rect[0].saturating_add(rect[2]))
+        .unwrap_or(width)
+        .min(width);
+    let y1 = usize::try_from(rect[1].saturating_add(rect[3]))
+        .unwrap_or(height)
+        .min(height);
+    let x_bytes = x0.saturating_mul(4);
+    let row_bytes = x1.saturating_sub(x0).saturating_mul(4);
+    if row_bytes == 0 || y0 >= y1 || x_bytes.saturating_add(row_bytes) > dst_stride {
+        return 0;
+    }
+    let mut copied = 0usize;
+    for y in y0..y1 {
+        let off_in_slot = y * dst_stride + x_bytes;
+        if off_in_slot.saturating_add(row_bytes) > frame_size {
+            break;
+        }
+        let src = ring_offset_ptr(ring_ptr, prev_off + off_in_slot);
+        let dst = ring_offset_ptr(ring_ptr, slot_off + off_in_slot);
+        // SAFETY: Distinct ring slots are disjoint spans of `row_bytes` bytes.
+        unsafe { copy_ptr_bytes(src, dst, row_bytes) };
+        copied = copied.saturating_add(row_bytes);
+    }
+    copied
+}
+
+fn sync_partial_slot_from_prev(
+    state: &mut PublisherState,
+    ring_ptr: *mut u8,
+    slot_capacity: usize,
+    prev_slot: usize,
+    slot_idx: usize,
+    job: &PublishJob,
+    frame_size: usize,
+) -> usize {
+    let mut copied = 0usize;
+    if prev_slot != slot_idx {
+        let prev_off = XSIM_FRAME_SHM_HEADER_SIZE + prev_slot * slot_capacity;
+        let slot_off = XSIM_FRAME_SHM_HEADER_SIZE + slot_idx * slot_capacity;
+        let needs_full = state.slot_needs_full.get(slot_idx).copied().unwrap_or(true);
+        if needs_full {
+            let src = ring_offset_ptr(ring_ptr, prev_off);
+            let dst = ring_offset_ptr(ring_ptr, slot_off);
+            // SAFETY: Distinct ring slots are disjoint spans of `frame_size` bytes.
+            unsafe { copy_ptr_bytes(src, dst, frame_size) };
+            copied = frame_size;
+            if let Some(flag) = state.slot_needs_full.get_mut(slot_idx) {
+                *flag = false;
+            }
+        } else if let Some(dirty) = state.slot_dirty.get(slot_idx).copied().flatten() {
+            copied = copy_slot_rect_from_prev(ring_ptr, prev_off, slot_off, job, frame_size, dirty);
+        }
+    }
+    if let Some(dirty_entry) = state.slot_dirty.get_mut(slot_idx) {
+        *dirty_entry = None;
+    }
+    for other in 0..XSIM_FRAME_SHM_SLOTS {
+        if other == slot_idx {
+            continue;
+        }
+        let still_needs_full = state.slot_needs_full.get(other).copied().unwrap_or(true);
+        if !still_needs_full && let Some(entry) = state.slot_dirty.get_mut(other) {
+            *entry = Some(rect_union(*entry, job.rect0));
+        }
+    }
+    copied
+}
+
+fn publish_job_bytes(
+    state: &mut PublisherState,
+    job: &PublishJob,
+    src_ptr: *const u8,
+    frame_size: usize,
+) -> Option<(usize, usize)> {
+    let ring = state.ring.as_ref()?;
+    let ring_ptr = ring.ptr;
+    let slot_capacity = ring.slot_capacity;
+    let slot_idx = usize::try_from(job.seq).unwrap_or(0) % XSIM_FRAME_SHM_SLOTS;
+    let slot_off = XSIM_FRAME_SHM_HEADER_SIZE + slot_idx * slot_capacity;
+    let cur_dims = (job.width, job.height, job.stride);
+    let copied = if job.is_full {
+        let len = frame_size.min(job.rect_bytes);
+        let dst = ring_offset_ptr(ring_ptr, slot_off);
+        // SAFETY: `src_ptr` and `dst` are disjoint spans of `len` bytes.
+        unsafe { copy_ptr_bytes(src_ptr, dst, len) };
+        state.slot_needs_full = [true; XSIM_FRAME_SHM_SLOTS];
+        if let Some(flag) = state.slot_needs_full.get_mut(slot_idx) {
+            *flag = false;
+        }
+        state.slot_dirty = [None; XSIM_FRAME_SHM_SLOTS];
+        len
+    } else {
+        let prev_slot = state.last_slot.filter(|_| state.last_dims == cur_dims)?;
+        let sync_copied = sync_partial_slot_from_prev(
+            state,
+            ring_ptr,
+            slot_capacity,
+            prev_slot,
+            slot_idx,
+            job,
+            frame_size,
+        );
+        copy_dirty_rows_to_slot(src_ptr, ring_ptr, slot_off, job);
+        sync_copied.saturating_add(job.rect_bytes)
+    };
+    if let Some(ring_ref) = state.ring.as_ref() {
+        publish_ring_header(
+            ring_ref,
+            slot_idx,
+            job,
+            u64::try_from(frame_size).unwrap_or(0),
+        );
+    }
+    state.last_slot = Some(slot_idx);
+    state.last_dims = cur_dims;
+    Some((slot_idx, copied))
+}
+
 fn process_publish_job(state: &mut PublisherState, job: &PublishJob) {
     let _busy_guard = SlotBusyGuard(Arc::clone(&job.slot));
     if wait_verify_cb(&job.cb).is_err() {
@@ -952,33 +1102,9 @@ fn process_publish_job(state: &mut PublisherState, job: &PublishJob) {
     if ensure_publisher_ring(state, frame_size).is_err() {
         return;
     }
-    let Some(ring) = state.ring.as_mut() else {
-        return;
-    };
-    let slot_idx = usize::try_from(job.seq).unwrap_or(0) % XSIM_FRAME_SHM_SLOTS;
-    let slot_off = XSIM_FRAME_SHM_HEADER_SIZE + slot_idx * ring.slot_capacity;
-    let cur_dims = (job.width, job.height, job.stride);
-    if job.is_full {
-        let dst = ring_offset_ptr(ring.ptr, slot_off);
-        // SAFETY: `src_ptr` and `dst` are disjoint spans of `frame_size.min(job.rect_bytes)` bytes.
-        unsafe { copy_ptr_bytes(src_ptr.as_ptr(), dst, frame_size.min(job.rect_bytes)) };
-    } else {
-        let Some(prev_slot) = state.last_slot.filter(|_| state.last_dims == cur_dims) else {
-            return;
-        };
-        if prev_slot != slot_idx {
-            let prev_off = XSIM_FRAME_SHM_HEADER_SIZE + prev_slot * ring.slot_capacity;
-            let src = ring_offset_ptr(ring.ptr, prev_off);
-            let dst = ring_offset_ptr(ring.ptr, slot_off);
-            // SAFETY: Distinct ring slots are disjoint spans of `frame_size` bytes.
-            unsafe { copy_ptr_bytes(src, dst, frame_size) };
-        }
-        copy_dirty_rows_to_slot(src_ptr.as_ptr(), ring.ptr, slot_off, job);
+    if let Some((slot_idx, _copied)) = publish_job_bytes(state, job, src_ptr.as_ptr(), frame_size) {
+        send_xssf_v2_doorbell(state, job, slot_idx, frame_size_u64);
     }
-    publish_ring_header(ring, slot_idx, job, frame_size_u64);
-    state.last_slot = Some(slot_idx);
-    state.last_dims = cur_dims;
-    send_xssf_v2_doorbell(state, job, slot_idx, frame_size_u64);
 }
 
 fn copy_dirty_rows_to_slot(
@@ -1018,6 +1144,8 @@ fn ensure_publisher_ring(state: &mut PublisherState, payload_bytes: usize) -> Re
     }
     state.ring = None;
     state.last_slot = None;
+    state.slot_needs_full = [true; XSIM_FRAME_SHM_SLOTS];
+    state.slot_dirty = [None; XSIM_FRAME_SHM_SLOTS];
 
     if let Some(parent) = state.shm_path.parent()
         && let Err(err) = std::fs::create_dir_all(parent)
@@ -1276,5 +1404,114 @@ mod tests {
 
         presenter.shutdown();
         assert!(host.shutdown());
+    }
+
+    fn verify_shm_step(
+        state: &mut PublisherState,
+        slot: &Arc<ReadbackSlot>,
+        queue: &CommandQueue,
+        ref_fb: &mut [u8],
+        frame_size: usize,
+        step: (u64, bool, [u32; 4], u8),
+    ) -> usize {
+        let (seq, is_full, rect0, fill) = step;
+        let (w, h, stride) = (16u32, 16u32, 64u32);
+        let rect_bpr = rect0[2] * 4;
+        let rect_bytes = (rect_bpr * rect0[3]) as usize;
+        let staging = vec![fill; rect_bytes];
+        for r in 0..rect0[3] as usize {
+            let dst_start = ((rect0[1] as usize + r) * stride as usize) + (rect0[0] as usize * 4);
+            ref_fb[dst_start..dst_start + rect_bpr as usize].fill(fill);
+        }
+        let cb = queue.command_buffer().expect("cb");
+        let job = PublishJob {
+            cb,
+            slot: Arc::clone(slot),
+            seq,
+            width: w,
+            height: h,
+            stride,
+            pixel_format: XSIM_FRAME_BGRA,
+            flags: 0,
+            rect0,
+            is_full,
+            rect_bpr,
+            rect_bytes,
+        };
+        let (slot_idx, copied) =
+            publish_job_bytes(state, &job, staging.as_ptr(), frame_size).expect("publish");
+        let ring = state.ring.as_ref().expect("ring");
+        let slot_off = XSIM_FRAME_SHM_HEADER_SIZE + slot_idx * ring.slot_capacity;
+        // SAFETY: `ring.ptr.add(slot_off)` maps a readable `frame_size`-byte slot in SHM.
+        let got =
+            unsafe { std::slice::from_raw_parts(ring_offset_ptr(ring.ptr, slot_off), frame_size) };
+        assert_eq!(got, ref_fb, "mismatch at seq={seq}");
+        copied
+    }
+
+    #[test]
+    fn partial_slot_damage_union_matches_full_framebuffer() {
+        let dir = PathBuf::from(format!("/tmp/xsim-shm1-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let frame_size = (16u32 * 4 * 16u32) as usize;
+        let mut ref_fb = vec![0u8; frame_size];
+        let mut state = PublisherState {
+            shm_path: dir.join("frames.shm"),
+            display_socket: None,
+            ring: None,
+            display_stream: None,
+            last_slot: None,
+            last_dims: (0, 0, 0),
+            slot_needs_full: [true; XSIM_FRAME_SHM_SLOTS],
+            slot_dirty: [None; XSIM_FRAME_SHM_SLOTS],
+        };
+        ensure_publisher_ring(&mut state, frame_size).expect("ring");
+
+        let host_guard = crate::backend::LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let host = crate::backend::VulkanHost::open(
+            None,
+            crate::config::BackendPreference::Lavapipe,
+            4,
+            None,
+            None,
+        )
+        .expect("VulkanHost::open");
+        let block = host
+            .test_device()
+            .take_block(MemoryClass::Shared, 4096)
+            .expect("take_block");
+        let buf = host
+            .test_device()
+            .new_buffer(block.id, 0, 4096, None)
+            .expect("new_buffer");
+        let slot = Arc::new(ReadbackSlot {
+            buffer: buf,
+            _block: block,
+            capacity: 4096,
+            busy: AtomicBool::new(false),
+        });
+        let queue = host.test_device().new_command_queue(4).expect("queue");
+        let steps: &[(u64, bool, [u32; 4], u8)] = &[
+            (1, true, [0, 0, 16, 16], 0x11),
+            (2, false, [1, 1, 3, 2], 0x22),
+            (3, false, [10, 10, 4, 3], 0x33),
+            (4, false, [2, 2, 3, 2], 0x44),
+            (5, true, [0, 0, 16, 16], 0x55),
+            (6, false, [0, 12, 5, 4], 0x66),
+        ];
+        let bytes_copied: Vec<usize> = steps
+            .iter()
+            .map(|&s| verify_shm_step(&mut state, &slot, &queue, &mut ref_fb, frame_size, s))
+            .collect();
+        // Step 4 (`seq=4`, partial) reuses slot 1 which already had Frame 1 full seeded and only
+        // copies the union of dirty rectangles from frames 2 & 3, well below `frame_size`.
+        assert!(bytes_copied[3] < frame_size);
+
+        state.ring = None;
+        assert!(host.shutdown());
+        drop(host_guard);
+        drop(std::fs::remove_dir_all(&dir));
     }
 }
