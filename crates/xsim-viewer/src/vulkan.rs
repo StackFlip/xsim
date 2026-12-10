@@ -204,10 +204,11 @@ pub struct VulkanWindowPresenter {
     image_available: [vk::Semaphore; MAX_IN_FLIGHT],
     in_flight: [vk::Fence; MAX_IN_FLIGHT],
     swapchain: Option<SwapchainBundle>,
-    staging_buf: Option<StagingBuffer>,
+    staging_bufs: [Option<StagingBuffer>; MAX_IN_FLIGHT],
     staging_img: Option<StagingImage>,
     toolbar_buf: Option<StagingBuffer>,
     toolbar_img: Option<StagingImage>,
+    toolbar_uploaded_gen: Option<u64>,
     imported_dmabuf: Option<ImportedDmaBuf>,
     frame_slot: usize,
     _window: Arc<Window>,
@@ -224,6 +225,7 @@ pub struct PresentOptions<'a> {
     pub flip_180: bool,
     pub top_inset_px: u32,
     pub toolbar: Option<&'a ToolbarStrip>,
+    pub toolbar_gen: u64,
 }
 
 impl std::fmt::Debug for VulkanWindowPresenter {
@@ -348,10 +350,11 @@ impl VulkanWindowPresenter {
             image_available: sync.sems,
             in_flight: sync.fences,
             swapchain: None,
-            staging_buf: None,
+            staging_bufs: [None, None],
             staging_img: None,
             toolbar_buf: None,
             toolbar_img: None,
+            toolbar_uploaded_gen: None,
             imported_dmabuf: None,
             frame_slot: 0,
             _window: window,
@@ -452,69 +455,56 @@ impl VulkanWindowPresenter {
         requested: SwapchainPresentMode,
         opts: PresentOptions<'_>,
     ) -> Result<Option<ViewportRect>, String> {
-        self.ensure_staging(meta, pixels)?;
-        let has_toolbar = self.ensure_toolbar(opts.toolbar)?;
-        let Some(bundle) = &self.swapchain else {
+        if self.swapchain.is_none() {
             return Ok(None);
-        };
+        }
         let slot = self.frame_slot % MAX_IN_FLIGHT;
         let fence = slice_get(&self.in_flight, slot, "in_flight")?;
-        wait_and_reset_fence(&self.device, fence)?;
-
-        let img_avail = slice_get(&self.image_available, slot, "image_available")?;
-        let (img_index, suboptimal) =
-            match acquire_next_image(&self.swapchain_fn, bundle.handle, img_avail) {
-                Ok(pair) => pair,
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    self.recreate_swapchain(win_w, win_h, requested)?;
-                    return Ok(None);
-                }
-                Err(err) => return Err(format!("acquire_next_image failed: {err}")),
-            };
-
-        let target_w = bundle.extent.width;
-        let target_h = bundle.extent.height;
-        let idx_us = usize::try_from(img_index).unwrap_or(0);
-        let target_img = slice_get(&bundle.images, idx_us, "swapchain image")?;
-        let render_done = slice_get(&bundle.render_finished, idx_us, "render_finished")?;
-        let bundle_handle = bundle.handle;
+        wait_for_fence(&self.device, fence)?;
+        self.ensure_staging_for_slot(slot, meta, pixels)?;
+        let (has_toolbar, upload_toolbar) = self.ensure_toolbar(opts.toolbar, opts.toolbar_gen)?;
+        let Some(target) = self.acquire_swapchain_target(slot, fence, win_w, win_h, requested)?
+        else {
+            return Ok(None);
+        };
         let rect = ViewportRect::fit_aspect_below_inset(
-            target_w,
-            target_h,
+            target.target_w,
+            target.target_h,
             opts.top_inset_px,
             meta.width,
             meta.height,
         );
-        let cmd = slice_get(&self.cmd_buffers, slot, "cmd_buffer")?;
+        let staging_buf = self.staging_bufs.get(slot).and_then(Option::as_ref);
         let tb_refs = toolbar_refs(
             has_toolbar,
+            upload_toolbar,
             self.toolbar_buf.as_ref(),
             self.toolbar_img.as_mut(),
-            target_w,
-            target_h,
+            target.target_w,
+            target.target_h,
         );
         record_swapchain_blit(
             &self.device,
-            cmd,
-            self.staging_buf.as_ref(),
+            target.cmd,
+            staging_buf,
             self.staging_img.as_mut(),
-            target_img,
+            target.target_img,
             meta,
             rect,
             opts.flip_180,
             tb_refs,
         )?;
         self.finish_swapchain_present(
-            bundle_handle,
-            cmd,
-            img_avail,
-            render_done,
+            target.bundle_handle,
+            target.cmd,
+            target.img_avail,
+            target.render_done,
             fence,
-            img_index,
+            target.img_index,
             win_w,
             win_h,
             requested,
-            suboptimal,
+            target.suboptimal,
         )?;
         Ok(Some(rect))
     }
@@ -547,13 +537,74 @@ impl VulkanWindowPresenter {
         requested: SwapchainPresentMode,
         opts: PresentOptions<'_>,
     ) -> Result<Option<ViewportRect>, String> {
-        let (desc, has_toolbar) = self.prepare_dmabuf_for_present(handle, opts.toolbar)?;
+        if self.swapchain.is_none() {
+            return Ok(None);
+        }
+        let slot = self.frame_slot % MAX_IN_FLIGHT;
+        let fence = slice_get(&self.in_flight, slot, "in_flight")?;
+        wait_for_fence(&self.device, fence)?;
+        let (desc, has_toolbar, upload_toolbar) =
+            self.prepare_dmabuf_for_present(handle, opts.toolbar, opts.toolbar_gen)?;
+        let Some(target) = self.acquire_swapchain_target(slot, fence, win_w, win_h, requested)?
+        else {
+            return Ok(None);
+        };
+        let rect = ViewportRect::fit_aspect_below_inset(
+            target.target_w,
+            target.target_h,
+            opts.top_inset_px,
+            desc.width,
+            desc.height,
+        );
+        let imported = self
+            .imported_dmabuf
+            .as_ref()
+            .ok_or_else(|| "imported dma-buf missing after ensure".to_owned())?;
+        let tb_refs = toolbar_refs(
+            has_toolbar,
+            upload_toolbar,
+            self.toolbar_buf.as_ref(),
+            self.toolbar_img.as_mut(),
+            target.target_w,
+            target.target_h,
+        );
+        record_dmabuf_swapchain_blit(
+            &self.device,
+            target.cmd,
+            imported.resource,
+            self.staging_img.as_mut(),
+            target.target_img,
+            CopyFrameSpec::from_dmabuf(desc),
+            rect,
+            opts.flip_180,
+            tb_refs,
+        )?;
+        self.finish_swapchain_present(
+            target.bundle_handle,
+            target.cmd,
+            target.img_avail,
+            target.render_done,
+            fence,
+            target.img_index,
+            win_w,
+            win_h,
+            requested,
+            target.suboptimal,
+        )?;
+        Ok(Some(rect))
+    }
+
+    fn acquire_swapchain_target(
+        &mut self,
+        slot: usize,
+        fence: vk::Fence,
+        win_w: u32,
+        win_h: u32,
+        requested: SwapchainPresentMode,
+    ) -> Result<Option<AcquiredTarget>, String> {
         let Some(bundle) = &self.swapchain else {
             return Ok(None);
         };
-        let slot = self.frame_slot % MAX_IN_FLIGHT;
-        let fence = slice_get(&self.in_flight, slot, "in_flight")?;
-        wait_and_reset_fence(&self.device, fence)?;
         let img_avail = slice_get(&self.image_available, slot, "image_available")?;
         let (img_index, suboptimal) =
             match acquire_next_image(&self.swapchain_fn, bundle.handle, img_avail) {
@@ -564,70 +615,38 @@ impl VulkanWindowPresenter {
                 }
                 Err(err) => return Err(format!("acquire_next_image failed: {err}")),
             };
-        let target_w = bundle.extent.width;
-        let target_h = bundle.extent.height;
-        let rect = ViewportRect::fit_aspect_below_inset(
-            target_w,
-            target_h,
-            opts.top_inset_px,
-            desc.width,
-            desc.height,
-        );
+        reset_fence(&self.device, fence)?;
         let idx_us = usize::try_from(img_index).unwrap_or(0);
         let target_img = slice_get(&bundle.images, idx_us, "swapchain image")?;
         let render_done = slice_get(&bundle.render_finished, idx_us, "render_finished")?;
-        let bundle_handle = bundle.handle;
         let cmd = slice_get(&self.cmd_buffers, slot, "cmd_buffer")?;
-        let imported = self
-            .imported_dmabuf
-            .as_ref()
-            .ok_or_else(|| "imported dma-buf missing after ensure".to_owned())?;
-        let tb_refs = toolbar_refs(
-            has_toolbar,
-            self.toolbar_buf.as_ref(),
-            self.toolbar_img.as_mut(),
-            target_w,
-            target_h,
-        );
-        record_dmabuf_swapchain_blit(
-            &self.device,
-            cmd,
-            imported.resource,
-            self.staging_img.as_mut(),
+        Ok(Some(AcquiredTarget {
+            bundle_handle: bundle.handle,
+            img_index,
+            suboptimal,
+            target_w: bundle.extent.width,
+            target_h: bundle.extent.height,
             target_img,
-            CopyFrameSpec::from_dmabuf(desc),
-            rect,
-            opts.flip_180,
-            tb_refs,
-        )?;
-        self.finish_swapchain_present(
-            bundle_handle,
-            cmd,
             img_avail,
             render_done,
-            fence,
-            img_index,
-            win_w,
-            win_h,
-            requested,
-            suboptimal,
-        )?;
-        Ok(Some(rect))
+            cmd,
+        }))
     }
 
     fn prepare_dmabuf_for_present(
         &mut self,
         handle: DmaBufHandle,
         toolbar: Option<&ToolbarStrip>,
-    ) -> Result<(DmaBufFrameDesc, bool), String> {
+        toolbar_gen: u64,
+    ) -> Result<(DmaBufFrameDesc, bool, bool), String> {
         let desc = handle.desc;
         let src_fmt = pixel_format_to_vk(PixelFormat::from_fourcc(desc.pixel_format)?);
         self.ensure_imported_dmabuf(handle)?;
         if desc.drm_modifier == DRM_FORMAT_MOD_INVALID {
             self.ensure_staging_image_only(desc.width, desc.height, src_fmt)?;
         }
-        let has_toolbar = self.ensure_toolbar(toolbar)?;
-        Ok((desc, has_toolbar))
+        let (has_toolbar, upload_toolbar) = self.ensure_toolbar(toolbar, toolbar_gen)?;
+        Ok((desc, has_toolbar, upload_toolbar))
     }
 
     #[expect(
@@ -675,49 +694,38 @@ impl VulkanWindowPresenter {
         win_h: u32,
         requested: SwapchainPresentMode,
         toolbar: Option<&ToolbarStrip>,
+        toolbar_gen: u64,
     ) -> Result<(), String> {
-        let has_toolbar = self.ensure_toolbar(toolbar)?;
-        let Some(bundle) = &self.swapchain else {
+        if self.swapchain.is_none() {
             return Ok(());
-        };
+        }
         let slot = self.frame_slot % MAX_IN_FLIGHT;
         let fence = slice_get(&self.in_flight, slot, "in_flight")?;
-        wait_and_reset_fence(&self.device, fence)?;
-
-        let img_avail = slice_get(&self.image_available, slot, "image_available")?;
-        let (img_index, _) = match acquire_next_image(&self.swapchain_fn, bundle.handle, img_avail)
-        {
-            Ok(pair) => pair,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.recreate_swapchain(win_w, win_h, requested)?;
-                return Ok(());
-            }
-            Err(err) => return Err(format!("acquire_next_image failed: {err}")),
+        wait_for_fence(&self.device, fence)?;
+        let (has_toolbar, upload_toolbar) = self.ensure_toolbar(toolbar, toolbar_gen)?;
+        let Some(target) = self.acquire_swapchain_target(slot, fence, win_w, win_h, requested)?
+        else {
+            return Ok(());
         };
-        let target_w = bundle.extent.width;
-        let target_h = bundle.extent.height;
-        let idx_us = usize::try_from(img_index).unwrap_or(0);
-        let target_img = slice_get(&bundle.images, idx_us, "swapchain image")?;
-        let cmd = slice_get(&self.cmd_buffers, slot, "cmd_buffer")?;
         let tb_refs = toolbar_refs(
             has_toolbar,
+            upload_toolbar,
             self.toolbar_buf.as_ref(),
             self.toolbar_img.as_mut(),
-            target_w,
-            target_h,
+            target.target_w,
+            target.target_h,
         );
-        record_clear_only(&self.device, cmd, target_img, tb_refs)?;
-        let render_done = slice_get(&bundle.render_finished, idx_us, "render_finished")?;
+        record_clear_only(&self.device, target.cmd, target.target_img, tb_refs)?;
         submit_and_present(
             &self.device,
             &self.swapchain_fn,
             self.queue,
-            bundle.handle,
-            cmd,
-            img_avail,
-            render_done,
+            target.bundle_handle,
+            target.cmd,
+            target.img_avail,
+            target.render_done,
             fence,
-            img_index,
+            target.img_index,
         )?;
         self.frame_slot = self.frame_slot.saturating_add(1);
         Ok(())
@@ -733,16 +741,30 @@ impl VulkanWindowPresenter {
         win_h: u32,
         requested: SwapchainPresentMode,
     ) -> Result<(), String> {
-        self.present_clear_with_options(win_w, win_h, requested, None)
+        self.present_clear_with_options(win_w, win_h, requested, None, 0)
     }
 
-    fn ensure_toolbar(&mut self, toolbar: Option<&ToolbarStrip>) -> Result<bool, String> {
+    fn ensure_toolbar(
+        &mut self,
+        toolbar: Option<&ToolbarStrip>,
+        toolbar_gen: u64,
+    ) -> Result<(bool, bool), String> {
         let Some(strip) = toolbar else {
-            return Ok(false);
+            return Ok((false, false));
         };
         if strip.width == 0 || strip.height == 0 {
-            return Ok(false);
+            return Ok((false, false));
         }
+        let img_ready = self.toolbar_img.as_ref().is_some_and(|img| {
+            img.width == strip.width
+                && img.height == strip.height
+                && img.layout == vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        });
+        if self.toolbar_uploaded_gen == Some(toolbar_gen) && img_ready && self.toolbar_buf.is_some()
+        {
+            return Ok((true, false));
+        }
+        device_wait_idle(&self.device)?;
         let payload_bytes = strip.pixels.len();
         let need_buf = self
             .toolbar_buf
@@ -780,19 +802,28 @@ impl VulkanWindowPresenter {
                 vk::Format::B8G8R8A8_UNORM,
             )?);
         }
-        Ok(true)
+        self.toolbar_uploaded_gen = Some(toolbar_gen);
+        Ok((true, true))
     }
 
-    fn ensure_staging(&mut self, meta: ShmFrameMeta, pixels: &[u8]) -> Result<(), String> {
-        let need_buf = self
-            .staging_buf
+    fn ensure_staging_for_slot(
+        &mut self,
+        slot: usize,
+        meta: ShmFrameMeta,
+        pixels: &[u8],
+    ) -> Result<(), String> {
+        let slot_buf = self
+            .staging_bufs
+            .get_mut(slot)
+            .ok_or_else(|| format!("staging_bufs slot {slot} out of bounds"))?;
+        let need_buf = slot_buf
             .as_ref()
             .is_none_or(|buf| buf.capacity < meta.payload_bytes);
         if need_buf {
-            if let Some(old) = self.staging_buf.take() {
+            if let Some(old) = slot_buf.take() {
                 destroy_staging_buffer(&self.device, &old);
             }
-            self.staging_buf = Some(create_staging_buffer(
+            *slot_buf = Some(create_staging_buffer(
                 &self.instance,
                 &self.device,
                 self.physical,
@@ -800,7 +831,7 @@ impl VulkanWindowPresenter {
                 vk::BufferUsageFlags::TRANSFER_SRC,
             )?);
         }
-        if let Some(buf) = &self.staging_buf {
+        if let Some(buf) = slot_buf {
             copy_slice_to_mapped(buf, pixels)?;
         }
 
@@ -820,6 +851,7 @@ impl VulkanWindowPresenter {
             .as_ref()
             .is_none_or(|img| img.width != width || img.height != height || img.format != format);
         if need_img {
+            device_wait_idle(&self.device)?;
             if let Some(old) = self.staging_img.take() {
                 destroy_staging_image(&self.device, &old);
             }
@@ -869,8 +901,10 @@ impl VulkanWindowPresenter {
         if let Some(dmabuf) = self.imported_dmabuf.take() {
             destroy_imported_dmabuf(&self.device, &dmabuf);
         }
-        if let Some(buf) = self.staging_buf.take() {
-            destroy_staging_buffer(&self.device, &buf);
+        for slot_buf in &mut self.staging_bufs {
+            if let Some(buf) = slot_buf.take() {
+                destroy_staging_buffer(&self.device, &buf);
+            }
         }
         if let Some(img) = self.staging_img.take() {
             destroy_staging_image(&self.device, &img);
@@ -1767,10 +1801,29 @@ fn read_first_pixel(buf: &StagingBuffer) -> Result<[u8; 4], String> {
     Ok(out)
 }
 
-type ToolbarDraw<'a> = (&'a StagingBuffer, &'a mut StagingImage, u32, u32);
+struct AcquiredTarget {
+    bundle_handle: vk::SwapchainKHR,
+    img_index: u32,
+    suboptimal: bool,
+    target_w: u32,
+    target_h: u32,
+    target_img: vk::Image,
+    img_avail: vk::Semaphore,
+    render_done: vk::Semaphore,
+    cmd: vk::CommandBuffer,
+}
+
+struct ToolbarDraw<'a> {
+    buf: &'a StagingBuffer,
+    img: &'a mut StagingImage,
+    target_w: u32,
+    target_h: u32,
+    upload_needed: bool,
+}
 
 fn toolbar_refs<'a>(
     enabled: bool,
+    upload_needed: bool,
     buf: Option<&'a StagingBuffer>,
     img: Option<&'a mut StagingImage>,
     target_w: u32,
@@ -1779,7 +1832,13 @@ fn toolbar_refs<'a>(
     if !enabled {
         return None;
     }
-    Some((buf?, img?, target_w, target_h))
+    Some(ToolbarDraw {
+        buf: buf?,
+        img: img?,
+        target_w,
+        target_h,
+        upload_needed,
+    })
 }
 
 #[expect(
@@ -1814,8 +1873,8 @@ fn record_swapchain_blit(
         rect,
         flip_180,
     );
-    if let Some((tbuf, timg, tw, th)) = toolbar {
-        blit_toolbar_overlay(device, cmd, tbuf.buffer, timg, target_img, tw, th);
+    if let Some(mut tb) = toolbar {
+        blit_toolbar_overlay(device, cmd, &mut tb, target_img);
     }
     cmd_barrier(
         device,
@@ -1857,8 +1916,8 @@ fn record_dmabuf_swapchain_blit(
             upload_and_blit_cmds(device, cmd, buffer, simg, target_img, spec, rect, flip_180);
         }
     }
-    if let Some((tbuf, timg, tw, th)) = toolbar {
-        blit_toolbar_overlay(device, cmd, tbuf.buffer, timg, target_img, tw, th);
+    if let Some(mut tb) = toolbar {
+        blit_toolbar_overlay(device, cmd, &mut tb, target_img);
     }
     cmd_barrier(
         device,
@@ -1941,8 +2000,8 @@ fn record_clear_only(
         vk::PipelineStageFlags::TRANSFER,
     );
     cmd_clear_black(device, cmd, target_img);
-    if let Some((tbuf, timg, tw, th)) = toolbar {
-        blit_toolbar_overlay(device, cmd, tbuf.buffer, timg, target_img, tw, th);
+    if let Some(mut tb) = toolbar {
+        blit_toolbar_overlay(device, cmd, &mut tb, target_img);
     }
     cmd_barrier(
         device,
@@ -1961,50 +2020,49 @@ fn record_clear_only(
 fn blit_toolbar_overlay(
     device: &Device,
     cmd: vk::CommandBuffer,
-    tbuf: vk::Buffer,
-    timg: &mut StagingImage,
+    tb: &mut ToolbarDraw<'_>,
     target_img: vk::Image,
-    target_w: u32,
-    target_h: u32,
 ) {
     let spec = CopyFrameSpec {
-        width: timg.width,
-        height: timg.height,
-        bytes_per_row: timg.width.saturating_mul(4),
+        width: tb.img.width,
+        height: tb.img.height,
+        bytes_per_row: tb.img.width.saturating_mul(4),
         buffer_offset: 0,
     };
-    cmd_barrier(
-        device,
-        cmd,
-        timg.image,
-        timg.layout,
-        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        vk::AccessFlags::TRANSFER_READ,
-        vk::AccessFlags::TRANSFER_WRITE,
-        vk::PipelineStageFlags::TRANSFER,
-        vk::PipelineStageFlags::TRANSFER,
-    );
-    cmd_copy_buffer_to_image(device, cmd, tbuf, timg.image, spec);
-    cmd_barrier(
-        device,
-        cmd,
-        timg.image,
-        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-        vk::AccessFlags::TRANSFER_WRITE,
-        vk::AccessFlags::TRANSFER_READ,
-        vk::PipelineStageFlags::TRANSFER,
-        vk::PipelineStageFlags::TRANSFER,
-    );
-    timg.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+    if tb.upload_needed || tb.img.layout != vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
+        cmd_barrier(
+            device,
+            cmd,
+            tb.img.image,
+            tb.img.layout,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::AccessFlags::TRANSFER_READ,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+        cmd_copy_buffer_to_image(device, cmd, tb.buf.buffer, tb.img.image, spec);
+        cmd_barrier(
+            device,
+            cmd,
+            tb.img.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::TRANSFER_READ,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+        tb.img.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+    }
     let rect = ViewportRect {
         x: 0,
         y: 0,
-        width: timg.width.min(target_w),
-        height: timg.height.min(target_h),
+        width: tb.img.width.min(tb.target_w),
+        height: tb.img.height.min(tb.target_h),
     };
     if rect.width > 0 && rect.height > 0 {
-        cmd_blit_rect(device, cmd, timg.image, target_img, spec, rect, false);
+        cmd_blit_rect(device, cmd, tb.img.image, target_img, spec, rect, false);
     }
 }
 
@@ -2408,6 +2466,10 @@ fn submit_fence_only(
 
 fn wait_and_reset_fence(device: &Device, fence: vk::Fence) -> Result<(), String> {
     wait_for_fence(device, fence)?;
+    reset_fence(device, fence)
+}
+
+fn reset_fence(device: &Device, fence: vk::Fence) -> Result<(), String> {
     // SAFETY: `fence` was just waited on and belongs to `device`.
     unsafe { device.reset_fences(&[fence]) }.map_err(|e| format!("reset_fences failed: {e}"))
 }

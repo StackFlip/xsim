@@ -92,13 +92,16 @@ pub fn run_tcp_accept_loop(listener: &TcpListener, ctx: &ServeCtx) {
     while !ctx.shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if ctx.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 if stream.set_nonblocking(false).is_ok() {
                     let ctx_c = ctx.clone();
                     thread::spawn(move || serve_stream(Box::new(stream), &ctx_c));
                 }
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(1));
             }
             Err(_) => break,
         }
@@ -110,13 +113,16 @@ pub fn run_unix_accept_loop(listener: &UnixListener, ctx: &ServeCtx) {
     while !ctx.shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if ctx.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 if stream.set_nonblocking(false).is_ok() {
                     let ctx_c = ctx.clone();
                     thread::spawn(move || serve_stream(Box::new(stream), &ctx_c));
                 }
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(1));
             }
             Err(_) => break,
         }
@@ -151,6 +157,30 @@ struct OkResp {
     ok: bool,
 }
 
+struct HttpResponder<'a> {
+    writer: &'a mut dyn Write,
+    keep_alive: bool,
+}
+
+impl HttpResponder<'_> {
+    fn json_ok<T: Serialize>(&mut self, body: &T) -> bool {
+        self.json_status("200 OK", body)
+    }
+
+    fn json_status<T: Serialize>(&mut self, status: &str, body: &T) -> bool {
+        let json = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+        self.bytes(status, "application/json", &json)
+    }
+
+    fn control_err(&mut self, (status, err): (&'static str, &'static str)) -> bool {
+        self.json_status(status, &ErrorResp { error: err })
+    }
+
+    fn bytes(&mut self, status: &str, content_type: &str, body: &[u8]) -> bool {
+        write_http_bytes_mode(self.writer, status, content_type, body, self.keep_alive)
+    }
+}
+
 fn serve_stream(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
     if stream
         .set_read_timeout_opt(Some(Duration::from_secs(5)))
@@ -161,94 +191,154 @@ fn serve_stream(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
     {
         return;
     }
-    let Ok(writer_clone) = stream.try_clone_box() else {
+    let Ok(mut writer) = stream.try_clone_box() else {
         return;
     };
     let mut reader = BufReader::new(stream);
-    let Ok(Some(req)) = parse_http_request(&mut reader) else {
-        return;
-    };
-    dispatch_request(reader, writer_clone, &req, ctx);
+    let mut handled = 0_usize;
+    loop {
+        if handled > 0 && !await_keep_alive_request(&mut reader, &ctx.shutdown) {
+            return;
+        }
+        let Ok(Some(req)) = parse_http_request(&mut reader) else {
+            return;
+        };
+        if req.method == "GET" && req.path == "/ws" {
+            handle_websocket(reader, writer, &req, ctx);
+            return;
+        }
+        let keep_alive = wants_keep_alive(&req);
+        if !dispatch_non_ws_request(&mut *writer, &req, ctx, keep_alive) || !keep_alive {
+            return;
+        }
+        handled = handled.saturating_add(1);
+    }
 }
 
-fn dispatch_request(
-    reader: BufReader<Box<dyn BidirStream>>,
-    mut writer: Box<dyn BidirStream>,
+fn await_keep_alive_request(
+    reader: &mut BufReader<Box<dyn BidirStream>>,
+    shutdown: &AtomicBool,
+) -> bool {
+    if reader
+        .get_ref()
+        .set_read_timeout_opt(Some(Duration::from_millis(250)))
+        .is_err()
+    {
+        return false;
+    }
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        match reader.fill_buf() {
+            Ok(buf) => {
+                if buf.is_empty() {
+                    return false;
+                }
+                return reader
+                    .get_ref()
+                    .set_read_timeout_opt(Some(Duration::from_secs(5)))
+                    .is_ok();
+            }
+            Err(err)
+                if err.kind() == ErrorKind::WouldBlock
+                    || err.kind() == ErrorKind::TimedOut
+                    || err.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+fn wants_keep_alive(req: &HttpRequest) -> bool {
+    let closes_stream = matches!(
+        (req.method.as_str(), req.path.as_str()),
+        (
+            "GET",
+            "/audio.pcm" | "/stream.mjpeg" | "/stream.xsf0" | "/ws"
+        ) | ("POST", "/shutdown")
+    );
+    if closes_stream {
+        return false;
+    }
+    req.headers.get("connection").is_some_and(|val| {
+        val.split(',')
+            .any(|tok| tok.trim().eq_ignore_ascii_case("keep-alive"))
+    })
+}
+
+fn dispatch_non_ws_request(
+    writer: &mut dyn Write,
     req: &HttpRequest,
     ctx: &ServeCtx,
-) {
+    keep_alive: bool,
+) -> bool {
+    let mut resp = HttpResponder { writer, keep_alive };
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
             let (ac, af, ab) = ctx.audio.as_ref().map_or((false, 0, None), |srv| {
                 let h = srv.health();
                 (h.connected, h.frames_received, Some(h.backend.to_owned()))
             });
-            write_json_ok(
-                &mut writer,
+            resp.json_ok(
                 &ctx.store
                     .health_with_audio(ctx.input.is_connected(), ac, af, ab),
-            );
+            )
         }
-        ("GET", "/audio.pcm") => handle_audio_pcm_stream(&mut writer, ctx),
-        ("GET", "/screenshot.png") => handle_screenshot(&mut writer, ctx),
-        ("GET", "/stream.mjpeg") => handle_mjpeg_stream(&mut writer, ctx),
-        ("GET", "/stream.xsf0") => handle_xsf0_stream(&mut writer, req, ctx),
-        ("POST", "/input") => handle_post_input(&mut writer, &req.body, ctx),
-        ("POST", "/control/shake") => handle_control_shake(&mut writer, ctx),
-        ("POST", "/control/orientation") => {
-            handle_control_orientation(&mut writer, &req.body, ctx);
+        ("GET", "/audio.pcm") => {
+            handle_audio_pcm_stream(resp.writer, ctx);
+            false
         }
-        ("GET", "/clipboard") => handle_get_clipboard(&mut writer, ctx),
-        ("POST", "/clipboard") => handle_post_clipboard(&mut writer, &req.body, ctx),
-        ("POST", "/shutdown") => handle_shutdown(&mut writer, ctx),
-        ("GET", "/ws") => handle_websocket(reader, writer, req, ctx),
-        _ => write_json_status(
-            &mut writer,
-            "404 Not Found",
-            &ErrorResp { error: "not_found" },
-        ),
+        ("GET", "/screenshot.png") => handle_screenshot(&mut resp, ctx),
+        ("GET", "/stream.mjpeg") => {
+            handle_mjpeg_stream(resp.writer, ctx);
+            false
+        }
+        ("GET", "/stream.xsf0") => {
+            handle_xsf0_stream(resp.writer, req, ctx);
+            false
+        }
+        ("POST", "/input") => handle_post_input(&mut resp, &req.body, ctx),
+        ("POST", "/control/shake") => handle_control_shake(&mut resp, ctx),
+        ("POST", "/control/orientation") => handle_control_orientation(&mut resp, &req.body, ctx),
+        ("GET", "/clipboard") => handle_get_clipboard(&mut resp, ctx),
+        ("POST", "/clipboard") => handle_post_clipboard(&mut resp, &req.body, ctx),
+        ("POST", "/shutdown") => handle_shutdown(&mut resp, ctx),
+        _ => resp.json_status("404 Not Found", &ErrorResp { error: "not_found" }),
     }
 }
 
-fn handle_screenshot(writer: &mut dyn Write, ctx: &ServeCtx) {
+fn handle_screenshot(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
     let Some(frame) = ctx.store.latest() else {
-        write_json_status(
-            writer,
+        return resp.json_status(
             "503 Service Unavailable",
             &ErrorResp {
                 error: "no_frame_yet",
             },
         );
-        return;
     };
     let Ok(png_bytes) = encode_bgra_to_png(&frame) else {
-        write_json_status(
-            writer,
+        return resp.json_status(
             "500 Internal Server Error",
             &ErrorResp {
                 error: "png_encode_failed",
             },
         );
-        return;
     };
-    write_http_bytes(writer, "200 OK", "image/png", &png_bytes);
+    resp.bytes("200 OK", "image/png", &png_bytes)
 }
 
-fn handle_post_input(writer: &mut dyn Write, body: &[u8], ctx: &ServeCtx) {
+fn handle_post_input(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) -> bool {
     let Ok(ev) = InputEvent::decode(body) else {
-        write_json_status(
-            writer,
+        return resp.json_status(
             "400 Bad Request",
             &ErrorResp {
                 error: "invalid_input_event",
             },
         );
-        return;
     };
     match ctx.input.forward_event(ev) {
-        Ok(forwarded) => write_json_ok(writer, &ForwardedResp { forwarded }),
-        Err(_) => write_json_status(
-            writer,
+        Ok(forwarded) => resp.json_ok(&ForwardedResp { forwarded }),
+        Err(_) => resp.json_status(
             "503 Service Unavailable",
             &ErrorResp {
                 error: "input_unavailable",
@@ -257,125 +347,104 @@ fn handle_post_input(writer: &mut dyn Write, body: &[u8], ctx: &ServeCtx) {
     }
 }
 
-fn handle_shutdown(writer: &mut dyn Write, ctx: &ServeCtx) {
+fn handle_shutdown(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
     ctx.shutdown.store(true, Ordering::SeqCst);
     ctx.store.mark_shutdown();
-    write_json_ok(
-        writer,
-        &ShutdownResp {
-            shutting_down: true,
-        },
-    );
+    resp.json_ok(&ShutdownResp {
+        shutting_down: true,
+    })
 }
 
-fn handle_control_shake(writer: &mut dyn Write, ctx: &ServeCtx) {
+fn handle_control_shake(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
     let Some(ctrl) = ctx.control.as_ref() else {
-        write_json_status(
-            writer,
+        return resp.json_status(
             "501 Not Implemented",
             &ErrorResp {
                 error: "control_unconfigured",
             },
         );
-        return;
     };
     let udid = ctrl.udid.clone();
     match run_simctl_control(ctrl, &["ui", &udid, "shake"], None) {
-        Ok(_) => write_json_ok(writer, &OkResp { ok: true }),
-        Err(status_and_err) => write_control_err(writer, status_and_err),
+        Ok(_) => resp.json_ok(&OkResp { ok: true }),
+        Err(status_and_err) => resp.control_err(status_and_err),
     }
 }
 
-fn handle_control_orientation(writer: &mut dyn Write, body: &[u8], ctx: &ServeCtx) {
+fn handle_control_orientation(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) -> bool {
     let Ok(raw) = std::str::from_utf8(body) else {
-        write_json_status(
-            writer,
+        return resp.json_status(
             "400 Bad Request",
             &ErrorResp {
                 error: "invalid_orientation",
             },
         );
-        return;
     };
     let orientation = raw.trim();
     if !matches!(
         orientation,
         "portrait" | "portrait-upside-down" | "landscape-left" | "landscape-right"
     ) {
-        write_json_status(
-            writer,
+        return resp.json_status(
             "400 Bad Request",
             &ErrorResp {
                 error: "invalid_orientation",
             },
         );
-        return;
     }
     let Some(ctrl) = ctx.control.as_ref() else {
-        write_json_status(
-            writer,
+        return resp.json_status(
             "501 Not Implemented",
             &ErrorResp {
                 error: "control_unconfigured",
             },
         );
-        return;
     };
     let udid = ctrl.udid.clone();
     match run_simctl_control(ctrl, &["ui", &udid, "orientation", orientation], None) {
-        Ok(_) => write_json_ok(writer, &OkResp { ok: true }),
-        Err(status_and_err) => write_control_err(writer, status_and_err),
+        Ok(_) => resp.json_ok(&OkResp { ok: true }),
+        Err(status_and_err) => resp.control_err(status_and_err),
     }
 }
 
-fn handle_get_clipboard(writer: &mut dyn Write, ctx: &ServeCtx) {
+fn handle_get_clipboard(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
     let Some(ctrl) = ctx.control.as_ref() else {
-        write_json_status(
-            writer,
+        return resp.json_status(
             "501 Not Implemented",
             &ErrorResp {
                 error: "control_unconfigured",
             },
         );
-        return;
     };
     let udid = ctrl.udid.clone();
     match run_simctl_control(ctrl, &["pbpaste", &udid], None) {
-        Ok(bytes) => write_http_bytes(writer, "200 OK", "text/plain; charset=utf-8", &bytes),
-        Err(status_and_err) => write_control_err(writer, status_and_err),
+        Ok(bytes) => resp.bytes("200 OK", "text/plain; charset=utf-8", &bytes),
+        Err(status_and_err) => resp.control_err(status_and_err),
     }
 }
 
-fn handle_post_clipboard(writer: &mut dyn Write, body: &[u8], ctx: &ServeCtx) {
+fn handle_post_clipboard(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) -> bool {
     if std::str::from_utf8(body).is_err() {
-        write_json_status(
-            writer,
+        return resp.json_status(
             "400 Bad Request",
             &ErrorResp {
                 error: "invalid_utf8",
             },
         );
-        return;
     }
     let Some(ctrl) = ctx.control.as_ref() else {
-        write_json_status(
-            writer,
+        return resp.json_status(
             "501 Not Implemented",
             &ErrorResp {
                 error: "control_unconfigured",
             },
         );
-        return;
     };
     let udid = ctrl.udid.clone();
     match run_simctl_control(ctrl, &["pbcopy", &udid], Some(body)) {
-        Ok(_) => write_json_ok(writer, &OkResp { ok: true }),
-        Err(status_and_err) => write_control_err(writer, status_and_err),
+        Ok(_) => resp.json_ok(&OkResp { ok: true }),
+        Err(status_and_err) => resp.control_err(status_and_err),
     }
-}
-
-fn write_control_err(writer: &mut dyn Write, (status, err): (&'static str, &'static str)) {
-    write_json_status(writer, status, &ErrorResp { error: err });
 }
 
 fn run_simctl_control(
@@ -781,22 +850,24 @@ fn parse_headers<R: Read>(reader: &mut BufReader<R>) -> io::Result<BTreeMap<Stri
     ))
 }
 
-fn write_json_ok<T: Serialize>(writer: &mut dyn Write, body: &T) {
-    write_json_status(writer, "200 OK", body);
-}
-
 fn write_json_status<T: Serialize>(writer: &mut dyn Write, status: &str, body: &T) {
     let json = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
-    write_http_bytes(writer, status, "application/json", &json);
+    let _ = write_http_bytes_mode(writer, status, "application/json", &json, false);
 }
 
-fn write_http_bytes(writer: &mut dyn Write, status: &str, content_type: &str, body: &[u8]) {
+fn write_http_bytes_mode(
+    writer: &mut dyn Write,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    keep_alive: bool,
+) -> bool {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         body.len()
     );
-    if writer.write_all(hdr.as_bytes()).is_err()
-        || writer.write_all(body).is_err()
-        || writer.flush().is_err()
-    {}
+    writer.write_all(hdr.as_bytes()).is_ok()
+        && writer.write_all(body).is_ok()
+        && writer.flush().is_ok()
 }

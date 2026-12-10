@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -205,8 +206,26 @@ def _run_standby_cycle(
         raise RuntimeError(f"resume cycle {cycle_idx} failed: {res_boot.stderr}")
     resume_cli_ms = round((t_after_cli - t_res0) * 1000.0, 2)
 
-    parity.swipe_norm(serve_sock, (0.82, 0.50), (0.20, 0.50), steps=6, duration_s=0.08)
+    retained_seq = read_shm_seq_now(shm_path)
+    retained_frame_available_ms = (
+        round((time.monotonic() - t_after_cli) * 1000.0, 2)
+        if retained_seq is not None and retained_seq > 0
+        else None
+    )
+    swipe_errors: list[Exception] = []
+
+    def _run_wake_swipe() -> None:
+        try:
+            parity.swipe_norm(serve_sock, (0.82, 0.50), (0.20, 0.50), steps=6, duration_s=0.08)
+        except Exception as exc:
+            swipe_errors.append(exc)
+
+    swipe_thread = threading.Thread(target=_run_wake_swipe, daemon=True)
+    swipe_thread.start()
     adv = wait_for_shm_seq_advance(shm_path, before_seq, timeout_s=5.0)
+    swipe_thread.join(timeout=5.0)
+    if swipe_errors:
+        raise RuntimeError(f"Cycle {cycle_idx}: swipe failed: {swipe_errors[0]}") from swipe_errors[0]
     if adv is None:
         raise RuntimeError(f"Cycle {cycle_idx}: resumed simulator emitted no frame within 5s after swipe")
     new_seq, t_frame = adv
@@ -237,6 +256,7 @@ def _run_standby_cycle(
         "cgroup_freeze_path": freeze_raw,
         "standby_cpu_delta_usec_2s": cpu_delta_usec,
         "resume_cli_ms": resume_cli_ms,
+        "retained_frame_available_ms": retained_frame_available_ms,
         "resume_to_first_frame_ms": resume_to_first_frame_ms,
         "after_thaw_to_frame_ms": after_thaw_to_frame_ms,
         "seq_before": before_seq,

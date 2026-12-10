@@ -1,6 +1,6 @@
 //! Non-blocking HTTP `POST /input` client forwarding touch and HID keys to `xsim-serve`.
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -70,6 +70,18 @@ impl ServeInputClient {
     pub fn failed_count(&self) -> u64 {
         self.failed_count.load(Ordering::Relaxed)
     }
+
+    #[cfg(test)]
+    fn shutdown_and_counts(mut self) -> (u64, u64) {
+        self.tx.take();
+        if let Some(handle) = self.worker.take() {
+            drop(handle.join());
+        }
+        (
+            self.sent_count.load(Ordering::Relaxed),
+            self.failed_count.load(Ordering::Relaxed),
+        )
+    }
 }
 
 impl Drop for ServeInputClient {
@@ -87,10 +99,11 @@ fn worker_loop(
     sent: &AtomicU64,
     failed: &AtomicU64,
 ) {
+    let mut conn: Option<KeepAliveStream> = None;
     while let Ok(first) = rx.recv() {
         let batch = drain_coalesced(first, rx);
         for ev in batch {
-            if post_input_event(endpoint, ev).is_ok() {
+            if post_input_keep_alive(endpoint, &mut conn, ev).is_ok() {
                 sent.fetch_add(1, Ordering::Relaxed);
             } else {
                 failed.fetch_add(1, Ordering::Relaxed);
@@ -255,59 +268,197 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
     Ok((code, body))
 }
 
-fn post_input_event(endpoint: &ServeEndpoint, ev: InputEvent) -> Result<(), String> {
-    let payload = ev.encode().map_err(|err| format!("encode error: {err}"))?;
-    let header = format!(
-        "POST /input HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        payload.len()
-    );
-    let mut resp = [0_u8; 64];
-    let n = match endpoint {
-        ServeEndpoint::Unix(path) => {
-            let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
-            stream
-                .set_read_timeout(Some(IO_TIMEOUT))
-                .map_err(|e| e.to_string())?;
-            stream
-                .set_write_timeout(Some(IO_TIMEOUT))
-                .map_err(|e| e.to_string())?;
-            stream
-                .write_all(header.as_bytes())
-                .map_err(|e| e.to_string())?;
-            stream.write_all(&payload).map_err(|e| e.to_string())?;
-            read_status_prefix(&mut stream, &mut resp)?
+enum KeepAliveStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl KeepAliveStream {
+    fn connect(endpoint: &ServeEndpoint) -> Result<Self, String> {
+        match endpoint {
+            ServeEndpoint::Unix(path) => {
+                let stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+                stream
+                    .set_read_timeout(Some(IO_TIMEOUT))
+                    .map_err(|e| e.to_string())?;
+                stream
+                    .set_write_timeout(Some(IO_TIMEOUT))
+                    .map_err(|e| e.to_string())?;
+                Ok(Self::Unix(stream))
+            }
+            ServeEndpoint::Tcp(addr) => {
+                let stream =
+                    TcpStream::connect_timeout(addr, IO_TIMEOUT).map_err(|e| e.to_string())?;
+                stream.set_nodelay(true).map_err(|e| e.to_string())?;
+                stream
+                    .set_read_timeout(Some(IO_TIMEOUT))
+                    .map_err(|e| e.to_string())?;
+                stream
+                    .set_write_timeout(Some(IO_TIMEOUT))
+                    .map_err(|e| e.to_string())?;
+                Ok(Self::Tcp(stream))
+            }
         }
-        ServeEndpoint::Tcp(addr) => {
-            let mut stream =
-                TcpStream::connect_timeout(addr, IO_TIMEOUT).map_err(|e| e.to_string())?;
-            stream
-                .set_read_timeout(Some(IO_TIMEOUT))
-                .map_err(|e| e.to_string())?;
-            stream
-                .set_write_timeout(Some(IO_TIMEOUT))
-                .map_err(|e| e.to_string())?;
-            stream
-                .write_all(header.as_bytes())
-                .map_err(|e| e.to_string())?;
-            stream.write_all(&payload).map_err(|e| e.to_string())?;
-            read_status_prefix(&mut stream, &mut resp)?
-        }
-    };
-    let line = std::str::from_utf8(resp.get(..n).unwrap_or_default())
-        .map_err(|_| "invalid HTTP status line".to_owned())?;
-    if line.starts_with("HTTP/1.1 200") {
-        Ok(())
-    } else {
-        Err(format!("unexpected /input HTTP status: {line}"))
     }
 }
 
-fn read_status_prefix(reader: &mut impl Read, buf: &mut [u8; 64]) -> Result<usize, String> {
-    match reader.read(buf) {
-        Ok(n) => Ok(n),
-        Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(0),
-        Err(err) => Err(err.to_string()),
+impl Read for KeepAliveStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.read(buf),
+            Self::Tcp(s) => s.read(buf),
+        }
     }
+}
+
+impl Write for KeepAliveStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.write(buf),
+            Self::Tcp(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.flush(),
+            Self::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+fn post_input_keep_alive(
+    endpoint: &ServeEndpoint,
+    conn: &mut Option<KeepAliveStream>,
+    ev: InputEvent,
+) -> Result<(), String> {
+    let payload = ev.encode().map_err(|err| format!("encode error: {err}"))?;
+    let mut req_buf = [0_u8; 192];
+    let req_len = encode_keep_alive_input_req(&payload, &mut req_buf)?;
+    let req_bytes = req_buf
+        .get(..req_len)
+        .ok_or_else(|| "encoded request bounds error".to_owned())?;
+
+    for _attempt in 0..2 {
+        let was_reused = conn.is_some();
+        if conn.is_none() {
+            *conn = Some(KeepAliveStream::connect(endpoint)?);
+        }
+        let Some(stream) = conn.as_mut() else {
+            return Err("keep-alive stream unavailable".to_owned());
+        };
+        match exchange_keep_alive_input(stream, req_bytes) {
+            Ok((200, should_close)) => {
+                if should_close {
+                    *conn = None;
+                }
+                return Ok(());
+            }
+            Ok((code, _)) => {
+                *conn = None;
+                return Err(format!("unexpected /input HTTP status: {code}"));
+            }
+            Err(err) => {
+                *conn = None;
+                if !was_reused {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Err("keep-alive /input retry exhausted".to_owned())
+}
+
+fn encode_keep_alive_input_req(payload: &[u8], out: &mut [u8; 192]) -> Result<usize, String> {
+    let mut cursor = Cursor::new(out.as_mut_slice());
+    write!(
+        cursor,
+        "POST /input HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        payload.len()
+    )
+    .map_err(|e| e.to_string())?;
+    cursor.write_all(payload).map_err(|e| e.to_string())?;
+    usize::try_from(cursor.position()).map_err(|e| e.to_string())
+}
+
+fn exchange_keep_alive_input(
+    stream: &mut KeepAliveStream,
+    req_bytes: &[u8],
+) -> Result<(u16, bool), String> {
+    stream.write_all(req_bytes).map_err(|e| e.to_string())?;
+    let mut resp_buf = [0_u8; 512];
+    let mut total = 0_usize;
+    let head_end = loop {
+        if let Some(end) = find_header_end(resp_buf.get(..total).unwrap_or_default()) {
+            break end;
+        }
+        let dst = resp_buf
+            .get_mut(total..)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "HTTP response headers exceeded 512 bytes".to_owned())?;
+        let n = stream.read(dst).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("unexpected EOF before HTTP response headers".to_owned());
+        }
+        total += n;
+    };
+    let head_bytes = resp_buf.get(..head_end).unwrap_or_default();
+    let (status, content_len, conn_close) = parse_keep_alive_headers(head_bytes)?;
+    let already_read = total.saturating_sub(head_end + 4);
+    let body_rem = content_len.unwrap_or(0).saturating_sub(already_read);
+    if body_rem > 0 {
+        drain_keep_alive_body(stream, body_rem)?;
+    }
+    Ok((status, conn_close || content_len.is_none()))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_keep_alive_headers(head_bytes: &[u8]) -> Result<(u16, Option<usize>, bool), String> {
+    let head =
+        std::str::from_utf8(head_bytes).map_err(|_| "invalid HTTP response headers".to_owned())?;
+    let mut lines = head.split("\r\n");
+    let first = lines
+        .next()
+        .ok_or_else(|| "missing HTTP status line".to_owned())?;
+    let code = first
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("unparseable HTTP status `{first}`"))?;
+    let mut content_len = None;
+    let mut conn_close = false;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let trimmed = val.trim();
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_len = trimmed.parse::<usize>().ok();
+            } else if name.trim().eq_ignore_ascii_case("connection")
+                && trimmed.eq_ignore_ascii_case("close")
+            {
+                conn_close = true;
+            }
+        }
+    }
+    Ok((code, content_len, conn_close))
+}
+
+fn drain_keep_alive_body(stream: &mut KeepAliveStream, mut remaining: usize) -> Result<(), String> {
+    let mut scratch = [0_u8; 128];
+    while remaining > 0 {
+        let want = remaining.min(scratch.len());
+        let dst = scratch
+            .get_mut(..want)
+            .ok_or_else(|| "body scratch bounds error".to_owned())?;
+        let n = stream.read(dst).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("unexpected EOF reading HTTP response body".to_owned());
+        }
+        remaining -= n;
+    }
+    Ok(())
 }
 
 /// Map a `winit` physical key event to USB HID Usage Page `0x07`.
@@ -547,5 +698,76 @@ mod tests {
         assert!(bridge.read_exact(&mut pkt).is_ok());
         drop(handle);
         assert!(std::fs::remove_dir_all(dir).is_ok());
+    }
+
+    fn read_exact_mock_http_request(stream: &mut TcpStream) -> bool {
+        let mut buf = [0_u8; 256];
+        let mut total = 0_usize;
+        let head_end = loop {
+            if let Some(pos) = find_header_end(buf.get(..total).unwrap_or_default()) {
+                break pos;
+            }
+            let Some(dst) = buf.get_mut(total..) else {
+                return false;
+            };
+            match stream.read(dst) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => total += n,
+            }
+        };
+        let have_body = total.saturating_sub(head_end + 4);
+        let mut rem = [0_u8; 16];
+        if have_body < 6 {
+            let need = 6 - have_body;
+            if stream
+                .read_exact(rem.get_mut(..need).unwrap_or_default())
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn keep_alive_worker_reuses_connection_and_recovers_on_peer_close() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicU64::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::Relaxed);
+            for _ in 0..2 {
+                assert!(read_exact_mock_http_request(&mut s1));
+                s1.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                )
+                .unwrap();
+            }
+            drop(s1);
+            let (mut s2, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::Relaxed);
+            assert!(read_exact_mock_http_request(&mut s2));
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+
+        let client = ServeInputClient::spawn(ServeEndpoint::Tcp(addr));
+        client.send(InputEvent::TouchDown {
+            x_norm_bp: 1000,
+            y_norm_bp: 2000,
+        });
+        client.send(InputEvent::TouchMove {
+            x_norm_bp: 1500,
+            y_norm_bp: 2500,
+        });
+        client.send(InputEvent::TouchUp {
+            x_norm_bp: 1500,
+            y_norm_bp: 2500,
+        });
+        assert_eq!(client.shutdown_and_counts(), (3, 0));
+        server.join().unwrap();
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
     }
 }

@@ -15,7 +15,7 @@ const AUDIO_MAGIC: [u8; 4] = *b"XSA0";
 const HEADER_LEN: usize = 16;
 const MAX_FRAME_BYTES: usize = 256 * 1024;
 const SUBSCRIBER_QUEUE: usize = 64;
-const POLL_TICK: Duration = Duration::from_millis(10);
+const POLL_TICK: Duration = Duration::from_millis(1);
 
 /// Thread-safe audio ingest and host playback hub for `xsim-serve`.
 #[derive(Debug)]
@@ -87,7 +87,12 @@ impl AudioServer {
     pub fn run_accept_loop(&self, listener: &UnixListener, shutdown: &AtomicBool) {
         while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((stream, _)) => self.serve_client(stream, shutdown),
+                Ok((stream, _)) => {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    self.serve_client(stream, shutdown);
+                }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => thread::sleep(POLL_TICK),
                 Err(_) => break,
             }

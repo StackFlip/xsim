@@ -380,14 +380,18 @@ fn recv_hdr_and_fds(
 }
 
 /// Decoded `XMV1` request tuple: header, optional `SCM_RIGHTS` fd, and inline payload.
+#[cfg(test)]
 pub type DecodedReq = (MvhReq, Option<OwnedFd>, Vec<u8>);
 
-/// Receive one `XMV1` request header, optional `SCM_RIGHTS` fd, and optional inline payload.
+/// Receive one `XMV1` request header, optional `SCM_RIGHTS` fd, and inline payload into `payload`.
 /// Returns `Ok(None)` on clean EOF before any header byte is read.
 ///
 /// # Errors
 /// Returns `io::Error` on socket failure, malformed header magic/length, or truncated ancillary data.
-pub fn recv_req(stream: &mut UnixStream) -> io::Result<Option<DecodedReq>> {
+pub fn recv_req_into(
+    stream: &mut UnixStream,
+    payload: &mut Vec<u8>,
+) -> io::Result<Option<(MvhReq, Option<OwnedFd>)>> {
     let mut hdr_buf = [0u8; REQ_SIZE];
     let (first_n, msg_flags, mut owned_fds) = recv_hdr_and_fds(stream, &mut hdr_buf)?;
     let mut first_fd = if owned_fds.is_empty() {
@@ -440,11 +444,25 @@ pub fn recv_req(stream: &mut UnixStream) -> io::Result<Option<DecodedReq>> {
         drop(first_fd.take());
     }
 
-    let mut payload = vec![0u8; req.payload_len as usize];
+    payload.resize(req.payload_len as usize, 0);
     if !payload.is_empty() {
-        read_exact_mid_frame(stream, &mut payload)?;
+        read_exact_mid_frame(stream, payload)?;
     }
-    Ok(Some((req, first_fd, payload)))
+    Ok(Some((req, first_fd)))
+}
+
+/// Receive one `XMV1` request header, optional `SCM_RIGHTS` fd, and optional inline payload.
+/// Returns `Ok(None)` on clean EOF before any header byte is read.
+///
+/// # Errors
+/// Returns `io::Error` on socket failure, malformed header magic/length, or truncated ancillary data.
+#[cfg(test)]
+pub fn recv_req(stream: &mut UnixStream) -> io::Result<Option<DecodedReq>> {
+    let mut payload = Vec::new();
+    match recv_req_into(stream, &mut payload)? {
+        Some((req, fd)) => Ok(Some((req, fd, payload))),
+        None => Ok(None),
+    }
 }
 
 fn read_exact_mid_frame(stream: &mut UnixStream, buf: &mut [u8]) -> io::Result<()> {
@@ -495,11 +513,57 @@ pub fn send_resp_with_fd(
     let hdr_bytes = header.encode();
     if let Some(raw_fd) = fd {
         send_hdr_with_fd(stream, &hdr_bytes, raw_fd)?;
-    } else {
+        if !payload.is_empty() {
+            stream.write_all(payload)?;
+        }
+    } else if payload.is_empty() {
         stream.write_all(&hdr_bytes)?;
+    } else {
+        write_all_vectored_pair(stream, &hdr_bytes, payload)?;
     }
-    if !payload.is_empty() {
-        stream.write_all(payload)?;
+    Ok(())
+}
+
+fn write_all_vectored_pair(stream: &mut UnixStream, a: &[u8], b: &[u8]) -> io::Result<()> {
+    let mut off_a = 0usize;
+    let mut off_b = 0usize;
+    while off_a < a.len() || off_b < b.len() {
+        let mut iovs = [io::IoSlice::new(&[]), io::IoSlice::new(&[])];
+        let mut count = 0usize;
+        if let Some(sa) = a.get(off_a..)
+            && !sa.is_empty()
+        {
+            if let Some(slot) = iovs.get_mut(count) {
+                *slot = io::IoSlice::new(sa);
+            }
+            count += 1;
+        }
+        if let Some(sb) = b.get(off_b..)
+            && !sb.is_empty()
+        {
+            if let Some(slot) = iovs.get_mut(count) {
+                *slot = io::IoSlice::new(sb);
+            }
+            count += 1;
+        }
+        let Some(active) = iovs.get(..count) else {
+            break;
+        };
+        let written = match stream.write_vectored(active) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole vectored response",
+                ));
+            }
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let rem_a = a.len().saturating_sub(off_a);
+        let take_a = written.min(rem_a);
+        off_a += take_a;
+        off_b += written.saturating_sub(take_a);
     }
     Ok(())
 }

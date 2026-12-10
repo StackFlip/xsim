@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use metal2vulkan_runtime::{
     Block, Buffer, BufferLayout, CommandBuffer, CommandQueue, Device, ExportHandle, MemoryClass,
@@ -62,6 +63,14 @@ pub struct PresentStats {
 }
 
 #[derive(Debug)]
+pub struct LatestDmaBufState {
+    latest: Option<PresentedDmaBuf>,
+    shutdown: bool,
+}
+
+/// Shared signal and latest `dma-buf` slot waited on outside `Mutex<DisplayPresenter>`.
+pub type DmaBufSignal = Arc<(Mutex<LatestDmaBufState>, Condvar)>;
+
 struct PresentedDmaBuf {
     seq: u64,
     width: u32,
@@ -73,6 +82,17 @@ struct PresentedDmaBuf {
     drm_modifier: u64,
     memory_type: u32,
     export_fd: Option<Arc<OwnedFd>>,
+}
+
+impl std::fmt::Debug for PresentedDmaBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PresentedDmaBuf")
+            .field("seq", &self.seq)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("has_fd", &self.export_fd.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 struct GpuCanvas {
@@ -166,7 +186,7 @@ pub struct DisplayPresenter {
     canvas: Option<GpuCanvas>,
     readback_slots: Vec<Arc<ReadbackSlot>>,
     shm_dirty_full: bool,
-    latest_dmabuf: Arc<Mutex<Option<PresentedDmaBuf>>>,
+    latest_dmabuf: DmaBufSignal,
     publisher_sync: Option<Arc<(Mutex<PublisherQueue>, Condvar)>>,
     publisher_thread: Option<JoinHandle<()>>,
     dmabuf_log_once: bool,
@@ -220,7 +240,13 @@ impl DisplayPresenter {
             canvas: None,
             readback_slots: Vec::new(),
             shm_dirty_full: false,
-            latest_dmabuf: Arc::new(Mutex::new(None)),
+            latest_dmabuf: Arc::new((
+                Mutex::new(LatestDmaBufState {
+                    latest: None,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
             publisher_sync,
             publisher_thread,
             dmabuf_log_once: false,
@@ -328,41 +354,31 @@ impl DisplayPresenter {
         })
     }
 
+    /// Cloneable condvar signal for awaiting new `dma-buf` frames without locking `DisplayPresenter`.
+    #[must_use]
+    pub fn dmabuf_signal(&self) -> DmaBufSignal {
+        Arc::clone(&self.latest_dmabuf)
+    }
+
     /// Snapshot latest presented `dma-buf` metadata and duplicate its FD for `xsim-viewer`.
     ///
     /// # Errors
     /// Returns an error if `fcntl(F_DUPFD_CLOEXEC)` fails.
+    #[cfg(test)]
     pub fn export_presented_dmabuf(
         &self,
     ) -> Result<(Option<OwnedFd>, [u8; DMABUF_DESC_LEN]), String> {
-        let guard = self
-            .latest_dmabuf
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(info) = guard.as_ref() else {
-            return Ok((None, [0u8; DMABUF_DESC_LEN]));
-        };
-        let dup_fd = match &info.export_fd {
-            Some(fd) => Some(dup_fd_cloexec(fd)?),
-            None => None,
-        };
-        let has_fd: u32 = u32::from(dup_fd.is_some());
-        let mut out = [0u8; DMABUF_DESC_LEN];
-        out[0..8].copy_from_slice(&info.seq.to_le_bytes());
-        out[8..12].copy_from_slice(&info.width.to_le_bytes());
-        out[12..16].copy_from_slice(&info.height.to_le_bytes());
-        out[16..20].copy_from_slice(&info.stride.to_le_bytes());
-        out[20..24].copy_from_slice(&info.pixel_format.to_le_bytes());
-        out[24..32].copy_from_slice(&info.offset.to_le_bytes());
-        out[32..40].copy_from_slice(&info.size.to_le_bytes());
-        out[40..48].copy_from_slice(&info.drm_modifier.to_le_bytes());
-        out[48..52].copy_from_slice(&info.memory_type.to_le_bytes());
-        out[52..56].copy_from_slice(&has_fd.to_le_bytes());
-        Ok((dup_fd, out))
+        export_presented_dmabuf_since(&self.latest_dmabuf, 0, 0)
     }
 
     /// Stop background publisher thread cleanly before Vulkan device quiescence.
     pub fn shutdown(&mut self) {
+        {
+            let (lock, cvar) = &*self.latest_dmabuf;
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.shutdown = true;
+            cvar.notify_all();
+        }
         if let Some(sync) = &self.publisher_sync {
             let (lock, cond) = &**sync;
             let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -577,11 +593,9 @@ impl DisplayPresenter {
         let Some(canvas) = &self.canvas else {
             return;
         };
-        let mut guard = self
-            .latest_dmabuf
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard = Some(PresentedDmaBuf {
+        let (lock, cvar) = &*self.latest_dmabuf;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.latest = Some(PresentedDmaBuf {
             seq: req.seq,
             width: canvas.width,
             height: canvas.height,
@@ -593,6 +607,7 @@ impl DisplayPresenter {
             memory_type: canvas.export_memory_type,
             export_fd: canvas.export_fd.as_ref().map(Arc::clone),
         });
+        cvar.notify_all();
     }
 
     fn enqueue_publish_job(
@@ -636,6 +651,65 @@ impl Drop for DisplayPresenter {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Wait up to `wait_ms` (capped at `200 ms`) for a presented `dma-buf` with `seq > min_after_seq`
+/// and duplicate its FD only when newer than `min_after_seq` (or when `min_after_seq == 0`).
+///
+/// # Errors
+/// Returns an error if `fcntl(F_DUPFD_CLOEXEC)` fails.
+pub fn export_presented_dmabuf_since(
+    signal: &DmaBufSignal,
+    min_after_seq: u64,
+    wait_ms: u64,
+) -> Result<(Option<OwnedFd>, [u8; DMABUF_DESC_LEN]), String> {
+    let (lock, cvar) = &**signal;
+    let wait = Duration::from_millis(wait_ms.min(200));
+    let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if !wait.is_zero() && !guard.shutdown {
+        let deadline = Instant::now() + wait;
+        while !guard.shutdown
+            && guard
+                .latest
+                .as_ref()
+                .is_none_or(|info| info.seq <= min_after_seq)
+        {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (next_guard, _wait) = cvar
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next_guard;
+        }
+    }
+    let Some(info) = guard.latest.as_ref() else {
+        return Ok((None, [0u8; DMABUF_DESC_LEN]));
+    };
+    let should_export = min_after_seq == 0 || info.seq > min_after_seq;
+    let dup_fd = if should_export {
+        info.export_fd.as_deref().map(dup_fd_cloexec).transpose()?
+    } else {
+        None
+    };
+    let desc = encode_dmabuf_desc(info, dup_fd.is_some());
+    Ok((dup_fd, desc))
+}
+
+fn encode_dmabuf_desc(info: &PresentedDmaBuf, has_fd: bool) -> [u8; DMABUF_DESC_LEN] {
+    let mut out = [0u8; DMABUF_DESC_LEN];
+    out[0..8].copy_from_slice(&info.seq.to_le_bytes());
+    out[8..12].copy_from_slice(&info.width.to_le_bytes());
+    out[12..16].copy_from_slice(&info.height.to_le_bytes());
+    out[16..20].copy_from_slice(&info.stride.to_le_bytes());
+    out[20..24].copy_from_slice(&info.pixel_format.to_le_bytes());
+    out[24..32].copy_from_slice(&info.offset.to_le_bytes());
+    out[32..40].copy_from_slice(&info.size.to_le_bytes());
+    out[40..48].copy_from_slice(&info.drm_modifier.to_le_bytes());
+    out[48..52].copy_from_slice(&info.memory_type.to_le_bytes());
+    out[52..56].copy_from_slice(&u32::from(has_fd).to_le_bytes());
+    out
 }
 
 fn build_exported_canvas(
@@ -1025,5 +1099,65 @@ fn send_xssf_v2_doorbell(
             return;
         }
         state.display_stream = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dmabuf_signal_skips_duplicate_seq_and_wakes_on_publish() {
+        let signal: DmaBufSignal = Arc::new((
+            Mutex::new(LatestDmaBufState {
+                latest: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let (fd0, desc0) = export_presented_dmabuf_since(&signal, 0, 0).expect("empty");
+        assert!(fd0.is_none());
+        assert_eq!(desc0.get(..8), Some(0u64.to_le_bytes().as_slice()));
+
+        let (r_fd, _w_fd) = UnixStream::pair().expect("pair");
+        let export_fd = Arc::new(OwnedFd::from(r_fd));
+        let make_frame = |seq: u64, fd: &Arc<OwnedFd>| PresentedDmaBuf {
+            seq,
+            width: 4,
+            height: 4,
+            stride: 16,
+            pixel_format: XSIM_FRAME_BGRA,
+            offset: 0,
+            size: 64,
+            drm_modifier: 0,
+            memory_type: 1,
+            export_fd: Some(Arc::clone(fd)),
+        };
+        signal
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .latest = Some(make_frame(5, &export_fd));
+
+        let (dup_skip, desc_skip) = export_presented_dmabuf_since(&signal, 5, 0).expect("skip");
+        assert!(dup_skip.is_none());
+        assert_eq!(desc_skip.get(52..56), Some(0u32.to_le_bytes().as_slice()));
+
+        let (dup_hit, desc_hit) = export_presented_dmabuf_since(&signal, 4, 0).expect("hit");
+        assert!(dup_hit.is_some());
+        assert_eq!(desc_hit.get(52..56), Some(1u32.to_le_bytes().as_slice()));
+
+        let wake_sig = Arc::clone(&signal);
+        let prod_fd = Arc::clone(&export_fd);
+        let producer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            let mut state = wake_sig.0.lock().unwrap_or_else(PoisonError::into_inner);
+            state.latest = Some(make_frame(6, &prod_fd));
+            wake_sig.1.notify_all();
+        });
+        let (dup_wake, desc_wake) = export_presented_dmabuf_since(&signal, 5, 200).expect("wake");
+        producer.join().expect("join");
+        assert!(dup_wake.is_some());
+        assert_eq!(desc_wake.get(..8), Some(6u64.to_le_bytes().as_slice()));
     }
 }

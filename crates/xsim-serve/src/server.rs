@@ -2,7 +2,8 @@
 
 use std::fs;
 use std::io::Write;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +14,7 @@ use crate::audio::AudioServer;
 use crate::config::{LogVerbosity, ServeConfig};
 use crate::frame_store::FrameStore;
 use crate::http::{ServeCtx, run_tcp_accept_loop, run_unix_accept_loop};
-use crate::ingest::{bind_unix_listener, run_ingest_loop};
+use crate::ingest::{bind_unix_listener_blocking, run_ingest_loop};
 use crate::input::InputForwarder;
 
 /// Running `xsim-serve` daemon handle owning socket listeners and background worker threads.
@@ -167,6 +168,7 @@ impl ServeHandle {
     fn stop_inner(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.store.mark_shutdown();
+        wake_accept_loops(&self.config, self.http_addr);
         while let Some(handle) = self.threads.pop() {
             handle.join().ok();
         }
@@ -182,6 +184,20 @@ impl ServeHandle {
     }
 }
 
+fn wake_accept_loops(config: &ServeConfig, http_addr: Option<SocketAddr>) {
+    drop(UnixStream::connect(&config.display_socket));
+    drop(UnixStream::connect(&config.input_socket));
+    if let Some(audio_sock) = &config.audio_socket {
+        drop(UnixStream::connect(audio_sock));
+    }
+    if let Some(serve_sock) = &config.serve_socket {
+        drop(UnixStream::connect(serve_sock));
+    }
+    if let Some(addr) = http_addr {
+        drop(TcpStream::connect_timeout(&addr, Duration::from_millis(50)));
+    }
+}
+
 type BoundEndpoints = (
     std::os::unix::net::UnixListener,
     std::os::unix::net::UnixListener,
@@ -191,13 +207,13 @@ type BoundEndpoints = (
 );
 
 fn bind_endpoints(config: &ServeConfig) -> Result<BoundEndpoints, String> {
-    let display_listener = bind_unix_listener(&config.display_socket).map_err(|e| {
+    let display_listener = bind_unix_listener_blocking(&config.display_socket).map_err(|e| {
         format!(
             "bind display_socket {} failed: {e}",
             config.display_socket.display()
         )
     })?;
-    let input_listener = bind_unix_listener(&config.input_socket).map_err(|e| {
+    let input_listener = bind_unix_listener_blocking(&config.input_socket).map_err(|e| {
         format!(
             "bind input_socket {} failed: {e}",
             config.input_socket.display()
@@ -205,7 +221,7 @@ fn bind_endpoints(config: &ServeConfig) -> Result<BoundEndpoints, String> {
     })?;
     let audio_listener = match &config.audio_socket {
         Some(sock) => Some(
-            bind_unix_listener(sock)
+            bind_unix_listener_blocking(sock)
                 .map_err(|e| format!("bind audio_socket {} failed: {e}", sock.display()))?,
         ),
         None => None,
@@ -215,7 +231,7 @@ fn bind_endpoints(config: &ServeConfig) -> Result<BoundEndpoints, String> {
             let listener = TcpListener::bind(addr)
                 .map_err(|e| format!("bind http_listen {addr} failed: {e}"))?;
             listener
-                .set_nonblocking(true)
+                .set_nonblocking(false)
                 .map_err(|e| format!("set_nonblocking on http_listen failed: {e}"))?;
             Some(listener)
         }
@@ -223,7 +239,7 @@ fn bind_endpoints(config: &ServeConfig) -> Result<BoundEndpoints, String> {
     };
     let unix_http_listener = match &config.serve_socket {
         Some(sock) => Some(
-            bind_unix_listener(sock)
+            bind_unix_listener_blocking(sock)
                 .map_err(|e| format!("bind serve_socket {} failed: {e}", sock.display()))?,
         ),
         None => None,
@@ -253,9 +269,7 @@ pub fn run_foreground(config: &ServeConfig, ready_out: &mut dyn Write) -> Result
         let line = handle.ready_line();
         if writeln!(ready_out, "{line}").is_err() || ready_out.flush().is_err() {}
     }
-    while !handle.is_shutting_down() {
-        thread::sleep(Duration::from_millis(25));
-    }
+    while !handle.is_shutting_down() && !handle.store().wait_shutdown(Duration::from_millis(250)) {}
     handle.shutdown();
     Ok(())
 }

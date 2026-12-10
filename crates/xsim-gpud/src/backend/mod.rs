@@ -9,7 +9,8 @@ pub(crate) mod tests;
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -27,7 +28,7 @@ use state::{
     HostedSampler, HostedTexture, InFlightSubmission, IndexPool, alloc_constexpr_samplers,
     hash_shmem_128, release_sampler_indices, wait_all_cbs,
 };
-pub(crate) use state::{PresentedSurfaceRegistry, ProcessState, wait_verify_cb};
+pub(crate) use state::{DeferredReleases, PresentedSurfaceRegistry, ProcessState, wait_verify_cb};
 
 pub use decode::{
     TextureViewExReq, decode_depth_stencil_descriptor, decode_sampler_descriptor,
@@ -115,7 +116,44 @@ pub(crate) struct CompiledRenderPipeline {
     allocated: Vec<u32>,
 }
 
-pub(crate) type PendingPipelineCleanup = (Arc<AsyncRenderPipeline>, Arc<Mutex<IndexPool>>);
+pub(crate) struct PreparedSubmit {
+    pub(crate) pending_pipelines: Vec<Arc<AsyncRenderPipeline>>,
+    pub(crate) pending_cbs: Vec<CommandBuffer>,
+    pub(crate) dirty_shmem: Vec<DirtyShmemEntry>,
+    pub(crate) deferred: DeferredReleases,
+}
+
+impl PreparedSubmit {
+    pub(crate) fn needs_unlocked_wait(&self) -> bool {
+        !self.pending_pipelines.is_empty()
+            || !self.pending_cbs.is_empty()
+            || !self.deferred.is_empty()
+    }
+}
+
+pub(crate) struct PendingSyncWriteback {
+    pub(crate) cb: CommandBuffer,
+    pub(crate) prior_cbs: Vec<CommandBuffer>,
+    pub(crate) prior_deferred: DeferredReleases,
+    pub(crate) counts: [usize; 4],
+    pub(crate) gpu_written_buffers: Vec<u32>,
+    pub(crate) gpu_written_textures: Vec<u32>,
+    pub(crate) sync_in_us: u64,
+    pub(crate) encode_us: u64,
+    pub(crate) prior_wait_us: u64,
+}
+
+pub(crate) enum SubmitStepOutcome {
+    Done(SubmitResult, Vec<bool>),
+    NeedSyncWriteback(PendingSyncWriteback),
+}
+
+pub(crate) struct DeleteObjectPlan {
+    pub(crate) removed: bool,
+    pub(crate) cbs_to_drain: Vec<CommandBuffer>,
+    pub(crate) deferred: DeferredReleases,
+    pub(crate) sampler_indices: Arc<Mutex<IndexPool>>,
+}
 
 pub(crate) struct PreparedComputePipeline {
     device: Device,
@@ -135,6 +173,7 @@ pub(crate) struct PreparedReplaceRegion {
     cmd: decode::TextureRegionCmd,
     texture: Texture,
     pending_cbs: Vec<CommandBuffer>,
+    pub(crate) deferred: DeferredReleases,
 }
 
 pub(crate) struct PreparedGetBytes {
@@ -142,6 +181,7 @@ pub(crate) struct PreparedGetBytes {
     texture: Texture,
     read_len: usize,
     pending_cbs: Vec<CommandBuffer>,
+    pub(crate) deferred: DeferredReleases,
 }
 
 pub(crate) struct PreparedReadbackIosurface {
@@ -152,6 +192,7 @@ pub(crate) struct PreparedReadbackIosurface {
     bytes_per_row: u64,
     read_len: usize,
     pending_cbs: Vec<CommandBuffer>,
+    pub(crate) deferred: DeferredReleases,
 }
 
 pub(crate) struct PreparedBatchBuffer<'a> {
@@ -376,6 +417,10 @@ impl VulkanHost {
         Arc::clone(&self.finisher)
     }
 
+    pub(crate) fn sampler_indices_handle(&self) -> Arc<Mutex<IndexPool>> {
+        Arc::clone(&self.sampler_indices)
+    }
+
     #[must_use]
     pub fn device_metrics(&self) -> metal2vulkan_runtime::Metrics {
         self.device.counters().metrics()
@@ -406,12 +451,13 @@ impl VulkanHost {
         pref: u64,
         surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     ) -> (Vec<u32>, Vec<u32>) {
-        drain_best_effort(&mut proc);
+        let deferred = drain_best_effort(&mut proc);
         let mut tex_indices: Vec<u32> = proc
             .textures
             .values()
             .filter(|t| !t.shared_iosurface)
             .filter_map(|t| t.index)
+            .chain(deferred.texture_indices)
             .collect();
         let sampler_indices: Vec<u32> = proc
             .samplers
@@ -426,6 +472,13 @@ impl VulkanHost {
                 proc.compute_pipelines
                     .values()
                     .flat_map(|p| p.constexpr_sampler_indices.iter().copied()),
+            )
+            .chain(deferred.sampler_indices)
+            .chain(
+                deferred
+                    .pending_pipelines
+                    .into_iter()
+                    .flat_map(|p| p.wait_and_take_sampler_indices()),
             )
             .collect();
         drop(proc);
@@ -447,6 +500,96 @@ impl VulkanHost {
             self.texture_indices.release(idx);
         }
         release_sampler_indices(&self.sampler_indices, sampler_indices);
+    }
+
+    pub(crate) fn apply_deferred_releases_locked(
+        &mut self,
+        mut released: DeferredReleases,
+    ) -> Vec<Arc<AsyncRenderPipeline>> {
+        for idx in released.texture_indices.drain(..) {
+            self.texture_indices.release(idx);
+        }
+        release_sampler_indices(
+            &self.sampler_indices,
+            std::mem::take(&mut released.sampler_indices),
+        );
+        released.pending_pipelines
+    }
+
+    pub(crate) fn drain_deferred_pipelines_unlocked(
+        sampler_pool: &Arc<Mutex<IndexPool>>,
+        pending: Vec<Arc<AsyncRenderPipeline>>,
+    ) {
+        for slot in pending {
+            let indices = slot.wait_and_take_sampler_indices();
+            release_sampler_indices(sampler_pool, indices);
+        }
+    }
+
+    fn apply_deferred_releases_sync(&mut self, released: DeferredReleases) {
+        let pending = self.apply_deferred_releases_locked(released);
+        Self::drain_deferred_pipelines_unlocked(&self.sampler_indices, pending);
+    }
+
+    fn reap_all_completed_into(&mut self) {
+        let mut released = DeferredReleases::default();
+        for proc in self.processes.values_mut() {
+            if proc.reap_completed_into(&mut released).is_err() {
+                // Keep any already-completed indices collected before the failed CB.
+            }
+        }
+        self.apply_deferred_releases_sync(released);
+    }
+
+    fn drain_one_deferred_bucket(&mut self) -> bool {
+        let mut popped: Option<(Vec<CommandBuffer>, DeferredReleases)> = None;
+        for proc in self.processes.values_mut() {
+            if let Some(found) = proc.take_until_deferred_indices() {
+                popped = Some(found);
+                break;
+            }
+        }
+        let Some((cbs, released)) = popped else {
+            return false;
+        };
+        if wait_all_cbs(&cbs).is_err() {
+            self.apply_deferred_releases_sync(released);
+            return true;
+        }
+        self.apply_deferred_releases_sync(released);
+        true
+    }
+
+    fn alloc_texture_index(&mut self) -> Result<u32, String> {
+        if let Ok(idx) = self.texture_indices.alloc() {
+            return Ok(idx);
+        }
+        self.reap_all_completed_into();
+        if let Ok(idx) = self.texture_indices.alloc() {
+            return Ok(idx);
+        }
+        while self.drain_one_deferred_bucket() {
+            if let Ok(idx) = self.texture_indices.alloc() {
+                return Ok(idx);
+            }
+        }
+        self.texture_indices.alloc()
+    }
+
+    fn alloc_single_sampler_index(&mut self) -> Result<u32, String> {
+        if let Ok(idx) = try_alloc_sampler(&self.sampler_indices) {
+            return Ok(idx);
+        }
+        self.reap_all_completed_into();
+        if let Ok(idx) = try_alloc_sampler(&self.sampler_indices) {
+            return Ok(idx);
+        }
+        while self.drain_one_deferred_bucket() {
+            if let Ok(idx) = try_alloc_sampler(&self.sampler_indices) {
+                return Ok(idx);
+            }
+        }
+        try_alloc_sampler(&self.sampler_indices)
     }
 
     #[cfg(test)]
@@ -648,7 +791,7 @@ impl VulkanHost {
         &mut self,
         desc: &TextureDescriptor,
     ) -> Result<(Texture, Option<u32>), String> {
-        let idx = self.texture_indices.alloc()?;
+        let idx = self.alloc_texture_index()?;
         match self.device.new_texture(desc, Some(idx)) {
             Ok(texture) => Ok((texture, Some(idx))),
             Err(metal2vulkan_runtime::Error::Refused(
@@ -707,7 +850,7 @@ impl VulkanHost {
             return Ok(None);
         };
         let view_idx = if texture_needs_index(desc.pixel_format, desc.usage) {
-            Some(self.texture_indices.alloc()?)
+            Some(self.alloc_texture_index()?)
         } else {
             None
         };
@@ -904,7 +1047,7 @@ impl VulkanHost {
         let (tt, lvl_s, lvl_n, sl_s, sl_n) = resolve_view_subrange(ctx, base_desc, explicit)?;
         let need_idx = texture_needs_index(pixel_format, base_desc.usage);
         let idx = if need_idx {
-            Some(self.texture_indices.alloc()?)
+            Some(self.alloc_texture_index()?)
         } else {
             None
         };
@@ -1002,20 +1145,29 @@ impl VulkanHost {
         process_ref: u64,
         buffer_ref: u32,
         write_from_host: bool,
-    ) -> Result<(Vec<CommandBuffer>, Buffer), String> {
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        proc.reap_completed()?;
-        let buffer = proc
-            .buffers
-            .get(&buffer_ref)
-            .ok_or_else(|| format!("unknown buffer ref {buffer_ref}"))?
-            .buffer
-            .clone();
-        let pending_cbs = proc.take_in_flight_for_buffers(&[buffer_ref], !write_from_host);
-        Ok((pending_cbs, buffer))
+    ) -> Result<(Vec<CommandBuffer>, Buffer, DeferredReleases), String> {
+        let mut released = DeferredReleases::default();
+        let (buffer, pending_cbs) = {
+            let proc = self
+                .processes
+                .get_mut(&process_ref)
+                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            proc.reap_completed_into(&mut released)?;
+            let buffer = proc
+                .buffers
+                .get(&buffer_ref)
+                .ok_or_else(|| format!("unknown buffer ref {buffer_ref}"))?
+                .buffer
+                .clone();
+            let (cbs, d) = proc.take_in_flight_for_buffers(&[buffer_ref], !write_from_host);
+            released.merge(d);
+            (buffer, cbs)
+        };
+        if pending_cbs.is_empty() && !released.is_empty() {
+            self.apply_deferred_releases_sync(released);
+            released = DeferredReleases::default();
+        }
+        Ok((pending_cbs, buffer, released))
     }
 
     /// Wait for pending GPU work and copy `bytes` into `buffer` at `offset` (no `VulkanHost` lock).
@@ -1093,8 +1245,11 @@ impl VulkanHost {
         buffer_ref: u32,
         max_bytes: u64,
     ) -> Result<Vec<u8>, String> {
-        let (pending, buffer) = self.prepare_sync_buffer(process_ref, buffer_ref, false)?;
-        Self::finish_sync_buffer_out(&pending, &buffer, buffer_ref, max_bytes)
+        let (pending, buffer, deferred) =
+            self.prepare_sync_buffer(process_ref, buffer_ref, false)?;
+        let res = Self::finish_sync_buffer_out(&pending, &buffer, buffer_ref, max_bytes);
+        self.apply_deferred_releases_sync(deferred);
+        res
     }
 
     /// Report whether `(process_ref, buffer_ref)` is backed by a guest `MmapShared`.
@@ -1150,12 +1305,10 @@ impl VulkanHost {
     }
 
     /// Submit `segment_count` encoded segments to `queue_ref` with optional async shmem writeback.
-    /// Pipelined non-blocking by default (`in_flight` queue depth `<= max_in_flight`);
-    /// synchronously completes only when guest-mapped shmem buffers were written on GPU and
-    /// `async_shmem_writeback` is `false`.
     ///
     /// # Errors
     /// Returns an error on malformed segments, unknown refs, or queue/device failure.
+    #[cfg(test)]
     pub(crate) fn submit_command_buffer_with_options(
         &mut self,
         process_ref: u64,
@@ -1167,38 +1320,142 @@ impl VulkanHost {
     ) -> Result<SubmitResult, String> {
         let ref_bufs =
             crate::command_buffer::collect_referenced_buffer_refs(segment_count, payload);
+        let prep = self.prepare_submit(process_ref, ref_bufs.as_deref(), segment_count, payload)?;
+        for slot in &prep.pending_pipelines {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "pipeline failure surfaces cleanly during submit encoding"
+            )]
+            let _ = slot.wait_ready();
+        }
+        let t_wait = Instant::now();
+        wait_all_cbs(&prep.pending_cbs)?;
+        let wait_us = if prep.pending_cbs.is_empty() {
+            0
+        } else {
+            u64::try_from(t_wait.elapsed().as_micros()).unwrap_or(u64::MAX)
+        };
+        self.apply_deferred_releases_sync(prep.deferred);
+        match self.encode_and_commit_submit(
+            process_ref,
+            queue_ref,
+            segment_count,
+            payload,
+            async_shmem_writeback,
+            &prep.dirty_shmem,
+            wait_us,
+        )? {
+            SubmitStepOutcome::Done(res, _) => Ok(res),
+            SubmitStepOutcome::NeedSyncWriteback(wb) => {
+                let res = Self::wait_sync_writeback(&wb)?;
+                self.apply_deferred_releases_sync(wb.prior_deferred);
+                self.finish_sync_writeback_deferred(process_ref, res)
+            }
+        }
+    }
+
+    pub(crate) fn prepare_submit(
+        &mut self,
+        process_ref: u64,
+        ref_bufs: Option<&[u32]>,
+        segment_count: usize,
+        payload: &[u8],
+    ) -> Result<PreparedSubmit, String> {
+        let mut reaped = DeferredReleases::default();
+        let max_in_flight = self.max_in_flight;
+        let prep = {
+            let proc = self
+                .processes
+                .get_mut(&process_ref)
+                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            proc.reap_completed_into(&mut reaped)?;
+            let pending_pipelines = collect_proc_pending_pipelines(proc, segment_count, payload);
+            let dirty_shmem = collect_dirty_shmem_bufs(proc, ref_bufs)?;
+            let mut deferred = DeferredReleases::default();
+            let mut pending_cbs = if dirty_shmem.is_empty() {
+                Vec::new()
+            } else {
+                let dirty_refs: Vec<u32> = dirty_shmem.iter().map(|&(r, _)| r).collect();
+                let (cbs, d) = proc.take_in_flight_for_buffers(&dirty_refs, false);
+                deferred.merge(d);
+                cbs
+            };
+            let excess = (proc.in_flight.len() + 1).saturating_sub(max_in_flight);
+            if excess > 0 {
+                let (cbs, d) = proc.pop_oldest_in_flight(excess);
+                pending_cbs.extend(cbs);
+                deferred.merge(d);
+            }
+            PreparedSubmit {
+                pending_pipelines,
+                pending_cbs,
+                dirty_shmem,
+                deferred,
+            }
+        };
+        let leftover = self.apply_deferred_releases_locked(reaped);
+        if !leftover.is_empty() {
+            let mut out = prep;
+            out.deferred.pending_pipelines.extend(leftover);
+            return Ok(out);
+        }
+        Ok(prep)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPU submission encoding merges prepared shmem syncs, pipeline waits, and writeback classification"
+    )]
+    pub(crate) fn encode_and_commit_submit(
+        &mut self,
+        process_ref: u64,
+        queue_ref: u32,
+        segment_count: usize,
+        payload: &[u8],
+        async_shmem_writeback: bool,
+        dirty_shmem: &[DirtyShmemEntry],
+        prior_wait_us: u64,
+    ) -> Result<SubmitStepOutcome, String> {
+        let mut reaped = DeferredReleases::default();
+        let sync_res = {
+            let proc = self
+                .processes
+                .get_mut(&process_ref)
+                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            proc.reap_completed_into(&mut reaped)?;
+            apply_dirty_shmem_and_encode(proc, queue_ref, segment_count, payload, dirty_shmem)?
+        };
+        let leftover = self.apply_deferred_releases_locked(reaped);
+        Self::drain_deferred_pipelines_unlocked(&self.sampler_indices, leftover);
+        self.commit_encoded_submit(process_ref, sync_res, async_shmem_writeback, prior_wait_us)
+    }
+
+    fn commit_encoded_submit(
+        &mut self,
+        process_ref: u64,
+        sync_res: (
+            CommandBuffer,
+            crate::command_buffer::ExecutionReport,
+            u64,
+            u64,
+        ),
+        async_shmem_writeback: bool,
+        prior_wait_us: u64,
+    ) -> Result<SubmitStepOutcome, String> {
+        let (cb, report, sync_in_us, encode_us) = sync_res;
         let proc = self
             .processes
             .get_mut(&process_ref)
             .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        proc.reap_completed()?;
-
-        let sync_in_us = sync_shmem_in_if_needed(proc, ref_bufs.as_deref())?;
-
-        let t_encode = Instant::now();
-        let queue = proc
-            .queues
-            .get(&queue_ref)
-            .ok_or_else(|| format!("unknown commandQueue ref {queue_ref}"))?;
-        let cb = queue
-            .command_buffer()
-            .map_err(|e| format!("CommandQueue::command_buffer failed: {e}"))?;
-        let report = crate::command_buffer::execute_segments(&cb, proc, segment_count, payload)?;
-        cb.commit()
-            .map_err(|e| format!("CommandBuffer::commit failed: {e}"))?;
-        let encode_us = u64::try_from(t_encode.elapsed().as_micros()).unwrap_or(u64::MAX);
-
         let dedup_bufs = dedup_refs(report.gpu_written_buffers);
         let dedup_touched = dedup_refs(report.gpu_touched_buffers);
-        let dedup_tex = {
-            let mut surfaces = self.surfaces.lock().unwrap_or_else(PoisonError::into_inner);
-            classify_written_textures(
-                proc,
-                process_ref,
-                &mut surfaces,
-                dedup_textures_with_parents(proc, &report.gpu_written_textures),
-            )
-        };
+        let (touched_tex, dedup_tex) = collect_submit_texture_sets(
+            proc,
+            &self.surfaces,
+            process_ref,
+            &report.gpu_touched_textures,
+            &report.gpu_written_textures,
+        );
         let counts = [report.passes, report.draws, report.blits, report.dispatches];
         let sync_writeback = !async_shmem_writeback
             && dedup_bufs.iter().any(|r| {
@@ -1207,27 +1464,110 @@ impl VulkanHost {
                     .is_some_and(HostedBuffer::has_guest_shmem)
             });
         if sync_writeback {
-            return complete_sync_submit(
-                proc,
-                &cb,
+            let (prior_cbs, prior_deferred) = proc.take_in_flight();
+            return Ok(SubmitStepOutcome::NeedSyncWriteback(PendingSyncWriteback {
+                cb,
+                prior_cbs,
+                prior_deferred,
                 counts,
-                dedup_bufs,
-                dedup_tex,
-                (sync_in_us, encode_us),
-            );
+                gpu_written_buffers: dedup_bufs,
+                gpu_written_textures: dedup_tex,
+                sync_in_us,
+                encode_us,
+                prior_wait_us,
+            }));
         }
-        submit_pipelined(
+        let shmem_mask: Vec<bool> = dedup_bufs
+            .iter()
+            .map(|&r| {
+                async_shmem_writeback
+                    && proc
+                        .buffers
+                        .get(&r)
+                        .is_some_and(HostedBuffer::has_guest_shmem)
+            })
+            .collect();
+        let submission = InFlightSubmission {
+            cb,
+            touched_buffers: dedup_touched,
+            written_buffers: dedup_bufs,
+            touched_textures: touched_tex,
+            deferred_texture_indices: Vec::new(),
+            deferred_sampler_indices: Vec::new(),
+            deferred_pending_pipelines: Vec::new(),
+        };
+        let (mut res, overflow_deferred) = submit_pipelined(
             proc,
             self.max_in_flight,
-            InFlightSubmission {
-                cb,
-                touched_buffers: dedup_touched,
-                written_buffers: dedup_bufs,
-            },
+            submission,
             counts,
             dedup_tex,
             (sync_in_us, encode_us),
-        )
+        )?;
+        res.wait_us = res.wait_us.saturating_add(prior_wait_us);
+        if !overflow_deferred.is_empty() {
+            let extra = self.apply_deferred_releases_locked(overflow_deferred);
+            Self::drain_deferred_pipelines_unlocked(&self.sampler_indices, extra);
+        }
+        Ok(SubmitStepOutcome::Done(res, shmem_mask))
+    }
+
+    pub(crate) fn wait_sync_writeback(wb: &PendingSyncWriteback) -> Result<SubmitResult, String> {
+        let t_wait = Instant::now();
+        wait_all_cbs(&wb.prior_cbs)?;
+        let wait_res = wb.cb.wait_until_completed();
+        let wait_us = u64::try_from(t_wait.elapsed().as_micros())
+            .unwrap_or(u64::MAX)
+            .saturating_add(wb.prior_wait_us);
+        let (status, error) = match (wait_res, wb.cb.status(), wb.cb.error()) {
+            (Ok(()), CommandBufferStatus::Completed, _) => (4u32, 0u32),
+            _ => (5u32, 1u32),
+        };
+        let (gpu_written_buffers, gpu_written_textures) = if status == 4 {
+            (
+                wb.gpu_written_buffers.clone(),
+                wb.gpu_written_textures.clone(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Ok(SubmitResult {
+            status,
+            error,
+            passes: wb.counts[0],
+            draws: wb.counts[1],
+            blits: wb.counts[2],
+            dispatches: wb.counts[3],
+            gpu_written_buffers,
+            gpu_written_textures,
+            sync_in_us: wb.sync_in_us,
+            encode_us: wb.encode_us,
+            wait_us,
+            sync_out_us: 0,
+        })
+    }
+
+    pub(crate) fn finish_sync_writeback_deferred(
+        &mut self,
+        process_ref: u64,
+        mut res: SubmitResult,
+    ) -> Result<SubmitResult, String> {
+        if res.status != 4 {
+            return Ok(res);
+        }
+        let Some(proc) = self.processes.get_mut(&process_ref) else {
+            return Ok(res);
+        };
+        let t_sync_out = Instant::now();
+        for &buf_ref in &res.gpu_written_buffers {
+            if let Some(hosted) = proc.buffers.get_mut(&buf_ref) {
+                hosted
+                    .sync_to_guest_shmem()
+                    .map_err(|e| format!("sync_to_guest_shmem(buf_ref={buf_ref}) failed: {e}"))?;
+            }
+        }
+        res.sync_out_us = u64::try_from(t_sync_out.elapsed().as_micros()).unwrap_or(u64::MAX);
+        Ok(res)
     }
 
     /// Create a Metal sampler state.
@@ -1239,11 +1579,7 @@ impl VulkanHost {
             return Err(format!("unknown process_ref {process_ref}"));
         }
         let desc = decode_sampler_descriptor(raw_desc)?;
-        let idx = self
-            .sampler_indices
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .alloc()?;
+        let idx = self.alloc_single_sampler_index()?;
         let sampler = match self.device.new_sampler_state(&desc, idx) {
             Ok(sampler) => sampler,
             Err(e) => {
@@ -1308,13 +1644,25 @@ impl VulkanHost {
         Ok(ref_id)
     }
 
-    /// Parse a single-function AIR metallib without holding [`VulkanHost`].
+    /// Parse a single-function AIR metallib without holding [`VulkanHost`], backed by a shared
+    /// content-verified cache across processes.
     ///
     /// # Errors
     /// Returns an error if parsing fails or the metallib does not hold one function.
     pub(crate) fn parse_function_ir(
         ir_bytes: &[u8],
     ) -> Result<(Function, String, FunctionStage), String> {
+        const MAX_CACHE_BYTES: usize = 2 * 1024 * 1024;
+        let cacheable = ir_bytes.len() <= MAX_CACHE_BYTES;
+        let ir_hash = if cacheable {
+            let h = hash_shmem_128(ir_bytes);
+            if let Some(hit) = lookup_cached_function(h, ir_bytes) {
+                return Ok(hit);
+            }
+            Some(h)
+        } else {
+            None
+        };
         let lib = Library::parse(ir_bytes).map_err(|e| format!("Library::parse failed: {e}"))?;
         let infos: Vec<_> = lib.functions().collect();
         let [info] = infos.as_slice() else {
@@ -1328,6 +1676,9 @@ impl VulkanHost {
         let function = lib
             .function(&name)
             .map_err(|e| format!("Library::function({name:?}) failed: {e}"))?;
+        if let Some(h) = ir_hash {
+            insert_cached_function(h, ir_bytes, &function, &name, stage);
+        }
         Ok((function, name, stage))
     }
 
@@ -1442,7 +1793,8 @@ impl VulkanHost {
             .get_mut(&process_ref)
             .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
         let ref_id = proc.alloc_ref()?;
-        let slot = AsyncRenderPipeline::new_pending();
+        let slot =
+            AsyncRenderPipeline::new_pending(Some(Arc::clone(&proc.pending_render_pipelines)));
         let label = prep.label.clone();
         proc.render_pipelines.insert(
             ref_id,
@@ -1452,37 +1804,6 @@ impl VulkanHost {
             },
         );
         Ok((ref_id, label, prep, slot))
-    }
-
-    /// Collect any still-pending async render pipeline slots referenced by `cmd 116` in `payload`.
-    #[must_use]
-    pub(crate) fn collect_pending_render_pipelines(
-        &self,
-        process_ref: u64,
-        segment_count: usize,
-        payload: &[u8],
-    ) -> Vec<Arc<AsyncRenderPipeline>> {
-        let Some(proc) = self.processes.get(&process_ref) else {
-            return Vec::new();
-        };
-        if !proc
-            .render_pipelines
-            .values()
-            .any(|rp| rp.async_pipe.is_pending())
-        {
-            return Vec::new();
-        }
-        crate::command_buffer::collect_render_pipeline_refs(segment_count, payload)
-            .into_iter()
-            .filter_map(|ref_id| proc.render_pipelines.get(&ref_id))
-            .filter(|rp| rp.async_pipe.is_pending())
-            .map(|rp| Arc::clone(&rp.async_pipe))
-            .collect()
-    }
-
-    /// Release constexpr sampler indices back to `sampler_pool` outside [`VulkanHost`] lock.
-    pub(crate) fn release_sampler_pool(sampler_pool: &Arc<Mutex<IndexPool>>, indices: Vec<u32>) {
-        release_sampler_indices(sampler_pool, indices);
     }
 
     /// Decode a compute pipeline descriptor under short host lock so Vulkan compile can run lock-free.
@@ -1615,25 +1936,38 @@ impl VulkanHost {
         cmd_bytes: &[u8],
     ) -> Result<PreparedReplaceRegion, String> {
         let cmd = decode::decode_texture_region_cmd(cmd_bytes, 2)?;
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        let pending_cbs = proc.take_in_flight();
-        let hosted = proc
-            .textures
-            .get(&cmd.tex_ref)
-            .ok_or_else(|| format!("unknown texture ref {}", cmd.tex_ref))?;
-        if hosted.iosurface_id != 0 {
+        let mut deferred = DeferredReleases::default();
+        let (texture, iosurface_id, pending_cbs) = {
+            let proc = self
+                .processes
+                .get_mut(&process_ref)
+                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            proc.reap_completed_into(&mut deferred)?;
+            let target_refs = texture_family_refs(proc, cmd.tex_ref);
+            let hosted = proc
+                .textures
+                .get(&cmd.tex_ref)
+                .ok_or_else(|| format!("unknown texture ref {}", cmd.tex_ref))?;
+            let (texture, iosurface_id) = (hosted.texture.clone(), hosted.iosurface_id);
+            let (cbs, d) = proc.take_in_flight_for_texture(&target_refs);
+            deferred.merge(d);
+            (texture, iosurface_id, cbs)
+        };
+        if iosurface_id != 0 {
             self.surfaces
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .clear_gpu_dirty(hosted.iosurface_id);
+                .clear_gpu_dirty(iosurface_id);
+        }
+        if pending_cbs.is_empty() && !deferred.is_empty() {
+            self.apply_deferred_releases_sync(deferred);
+            deferred = DeferredReleases::default();
         }
         Ok(PreparedReplaceRegion {
             cmd,
-            texture: hosted.texture.clone(),
+            texture,
             pending_cbs,
+            deferred,
         })
     }
 
@@ -1685,21 +2019,34 @@ impl VulkanHost {
         max_bytes: u64,
     ) -> Result<PreparedGetBytes, String> {
         let cmd = decode::decode_texture_region_cmd(cmd_bytes, 5)?;
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        let pending_cbs = proc.take_in_flight();
-        let hosted = proc
-            .textures
-            .get(&cmd.tex_ref)
-            .ok_or_else(|| format!("unknown texture ref {}", cmd.tex_ref))?;
-        let read_len = compute_get_bytes_len(&self.device, hosted, &cmd, max_bytes)?;
+        let mut deferred = DeferredReleases::default();
+        let (texture, read_len, pending_cbs) = {
+            let proc = self
+                .processes
+                .get_mut(&process_ref)
+                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            proc.reap_completed_into(&mut deferred)?;
+            let target_refs = texture_family_refs(proc, cmd.tex_ref);
+            let hosted = proc
+                .textures
+                .get(&cmd.tex_ref)
+                .ok_or_else(|| format!("unknown texture ref {}", cmd.tex_ref))?;
+            let read_len = compute_get_bytes_len(&self.device, hosted, &cmd, max_bytes)?;
+            let tex = hosted.texture.clone();
+            let (cbs, d) = proc.take_in_flight_for_texture(&target_refs);
+            deferred.merge(d);
+            (tex, read_len, cbs)
+        };
+        if pending_cbs.is_empty() && !deferred.is_empty() {
+            self.apply_deferred_releases_sync(deferred);
+            deferred = DeferredReleases::default();
+        }
         Ok(PreparedGetBytes {
             cmd,
-            texture: hosted.texture.clone(),
+            texture,
             read_len,
             pending_cbs,
+            deferred,
         })
     }
 
@@ -1746,56 +2093,72 @@ impl VulkanHost {
         &mut self,
         process_ref: u64,
         payload: &'a [u8],
-    ) -> Result<(Vec<CommandBuffer>, Vec<PreparedBatchBuffer<'a>>), String> {
+    ) -> Result<
+        (
+            Vec<CommandBuffer>,
+            Vec<PreparedBatchBuffer<'a>>,
+            DeferredReleases,
+        ),
+        String,
+    > {
         let count = u32_le(payload, 0)? as usize;
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        proc.reap_completed()?;
-        let mut entries = Vec::with_capacity(count);
-        let mut batch_refs = Vec::with_capacity(count);
-        let mut off = 4usize;
-        for idx in 0..count {
-            let buf_ref = u32_le(payload, off)?;
-            let byte_len = u32_le(payload, off + 4)? as usize;
-            off += 8;
-            let end = off
-                .checked_add(byte_len)
-                .ok_or_else(|| format!("sync_buffers_batch entry {idx} length overflow"))?;
-            let bytes = slice_checked(payload, off, end, "sync_buffers_batch entry")?;
-            off = end;
-            let hosted = proc
-                .buffers
-                .get(&buf_ref)
-                .ok_or_else(|| format!("unknown buffer ref {buf_ref}"))?;
-            if hosted.buffer.contents().is_none() {
+        let mut deferred = DeferredReleases::default();
+        let (pending_cbs, entries) = {
+            let proc = self
+                .processes
+                .get_mut(&process_ref)
+                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            proc.reap_completed_into(&mut deferred)?;
+            let mut entries = Vec::with_capacity(count);
+            let mut batch_refs = Vec::with_capacity(count);
+            let mut off = 4usize;
+            for idx in 0..count {
+                let buf_ref = u32_le(payload, off)?;
+                let byte_len = u32_le(payload, off + 4)? as usize;
+                off += 8;
+                let end = off
+                    .checked_add(byte_len)
+                    .ok_or_else(|| format!("sync_buffers_batch entry {idx} length overflow"))?;
+                let bytes = slice_checked(payload, off, end, "sync_buffers_batch entry")?;
+                off = end;
+                let hosted = proc
+                    .buffers
+                    .get(&buf_ref)
+                    .ok_or_else(|| format!("unknown buffer ref {buf_ref}"))?;
+                if hosted.buffer.contents().is_none() {
+                    return Err(format!(
+                        "sync_buffers_batch: buffer ref {buf_ref} is not host-visible"
+                    ));
+                }
+                let buf_len = hosted.buffer.length();
+                if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > buf_len {
+                    return Err(format!(
+                        "sync_buffers_batch: {} bytes exceeds buffer {buf_ref} length {buf_len}",
+                        bytes.len()
+                    ));
+                }
+                batch_refs.push(buf_ref);
+                entries.push(PreparedBatchBuffer {
+                    buf_ref,
+                    buffer: hosted.buffer.clone(),
+                    bytes,
+                });
+            }
+            if off != payload.len() {
                 return Err(format!(
-                    "sync_buffers_batch: buffer ref {buf_ref} is not host-visible"
+                    "sync_buffers_batch: {} trailing payload bytes",
+                    payload.len() - off
                 ));
             }
-            let buf_len = hosted.buffer.length();
-            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > buf_len {
-                return Err(format!(
-                    "sync_buffers_batch: {} bytes exceeds buffer {buf_ref} length {buf_len}",
-                    bytes.len()
-                ));
-            }
-            batch_refs.push(buf_ref);
-            entries.push(PreparedBatchBuffer {
-                buf_ref,
-                buffer: hosted.buffer.clone(),
-                bytes,
-            });
+            let (cbs, d) = proc.take_in_flight_for_buffers(&batch_refs, false);
+            deferred.merge(d);
+            (cbs, entries)
+        };
+        if pending_cbs.is_empty() && !deferred.is_empty() {
+            self.apply_deferred_releases_sync(deferred);
+            deferred = DeferredReleases::default();
         }
-        if off != payload.len() {
-            return Err(format!(
-                "sync_buffers_batch: {} trailing payload bytes",
-                payload.len() - off
-            ));
-        }
-        let pending_cbs = proc.take_in_flight_for_buffers(&batch_refs, false);
-        Ok((pending_cbs, entries))
+        Ok((pending_cbs, entries, deferred))
     }
 
     /// Wait for pending GPU work once and copy every batch buffer entry into Shared Vulkan memory.
@@ -1839,9 +2202,12 @@ impl VulkanHost {
         let (bytes_per_row, read_len) =
             compute_iosurface_readback_layout(&self.device, &desc, max_bytes, explicit_bpr)?;
         let mut pending_cbs = Vec::new();
+        let mut deferred = DeferredReleases::default();
         for pref in holder_procs {
             if let Some(proc) = self.processes.get_mut(&pref) {
-                pending_cbs.extend(proc.take_in_flight());
+                let (cbs, d) = proc.take_in_flight();
+                pending_cbs.extend(cbs);
+                deferred.merge(d);
             }
         }
         Ok(Some(PreparedReadbackIosurface {
@@ -1852,6 +2218,7 @@ impl VulkanHost {
             bytes_per_row,
             read_len,
             pending_cbs,
+            deferred,
         }))
     }
 
@@ -1887,21 +2254,6 @@ impl VulkanHost {
         Ok(buf)
     }
 
-    /// Drain queued command buffer handles for `process_ref` so waiting runs outside [`VulkanHost`].
-    ///
-    /// # Errors
-    /// Returns an error if `process_ref` is unknown.
-    pub(crate) fn take_process_in_flight(
-        &mut self,
-        process_ref: u64,
-    ) -> Result<Vec<CommandBuffer>, String> {
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        Ok(proc.take_in_flight())
-    }
-
     /// Wait for previously detached GPU command buffers outside [`VulkanHost`].
     ///
     /// # Errors
@@ -1910,99 +2262,61 @@ impl VulkanHost {
         wait_all_cbs(cbs)
     }
 
-    /// Destroy one Metal resource object after in-flight GPU work has already been drained,
-    /// returning any pending render pipeline cleanup to wait on outside [`VulkanHost`].
+    /// Delete one Metal object without draining the GPU pipeline on the hot path, deferring
+    /// bindless index reuse onto the tail in-flight command buffer (or returning them immediately).
     ///
     /// # Errors
     /// Returns an error if `process_ref` is unknown or `delete_op` is invalid.
-    pub(crate) fn delete_object_drained_async(
+    pub(crate) fn prepare_delete_object(
         &mut self,
         process_ref: u64,
         delete_op: u64,
         object_ref: u64,
-    ) -> Result<(bool, Option<PendingPipelineCleanup>), String> {
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+    ) -> Result<DeleteObjectPlan, String> {
+        let mut cbs_to_drain = Vec::new();
+        let mut deferred = DeferredReleases::default();
         let obj_id = u32::try_from(object_ref).ok();
-        let removed = match delete_op {
-            1000 => obj_id.is_some_and(|id| proc.buffers.remove(&id).is_some()),
-            1001 => {
-                let Some(hosted) = obj_id.and_then(|id| proc.textures.remove(&id)) else {
-                    return Ok((false, None));
-                };
-                let (idx, surface_id, shared) =
-                    (hosted.index, hosted.iosurface_id, hosted.shared_iosurface);
-                drop(hosted);
-                if shared {
-                    let released = self
-                        .surfaces
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove_holder(surface_id, process_ref, obj_id.unwrap_or(0));
-                    if let Some(i) = released {
-                        self.texture_indices.release(i);
-                    }
-                } else if let Some(i) = idx {
-                    self.texture_indices.release(i);
-                }
-                true
-            }
-            1002 => obj_id.is_some_and(|id| proc.depth_stencils.remove(&id).is_some()),
-            1003 => {
-                if let Some(hosted) = obj_id.and_then(|id| proc.samplers.remove(&id)) {
-                    let idx = hosted.index;
-                    drop(hosted);
-                    release_sampler_indices(&self.sampler_indices, vec![idx]);
-                    true
-                } else {
-                    false
-                }
-            }
-            1005 => obj_id.is_some_and(|id| proc.functions.remove(&id).is_some()),
-            1006 => {
-                if let Some(mut hosted) = obj_id.and_then(|id| proc.compute_pipelines.remove(&id)) {
-                    let indices = std::mem::take(&mut hosted.constexpr_sampler_indices);
-                    drop(hosted);
-                    release_sampler_indices(&self.sampler_indices, indices);
-                    true
-                } else {
-                    false
-                }
-            }
-            1007 => {
-                return Ok(obj_id
-                    .and_then(|id| proc.render_pipelines.remove(&id))
-                    .map_or((false, None), |hosted| {
-                        (
-                            true,
-                            Some((hosted.async_pipe, Arc::clone(&self.sampler_indices))),
-                        )
-                    }));
-            }
-            1008 => obj_id.is_some_and(|id| proc.queues.remove(&id).is_some()),
-            1009 => obj_id.is_some_and(|id| proc.fences.remove(&id).is_some()),
-            1010..=1013 => false,
-            _ => return Err(format!("invalid delete_op {delete_op}")),
+        let (removed, shared_released) = {
+            let proc = self
+                .processes
+                .get_mut(&process_ref)
+                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            proc.reap_completed_into(&mut deferred)?;
+            dispatch_delete_op(
+                proc,
+                process_ref,
+                delete_op,
+                obj_id,
+                &self.surfaces,
+                &mut cbs_to_drain,
+                &mut deferred,
+            )?
         };
-        Ok((removed, None))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn delete_object_drained(
-        &mut self,
-        process_ref: u64,
-        delete_op: u64,
-        object_ref: u64,
-    ) -> Result<bool, String> {
-        let (removed, cleanup) =
-            self.delete_object_drained_async(process_ref, delete_op, object_ref)?;
-        if let Some((slot, sampler_pool)) = cleanup {
-            let indices = slot.wait_and_take_sampler_indices();
-            release_sampler_indices(&sampler_pool, indices);
+        if let Some(shared_idx) = shared_released {
+            for p in self.processes.values_mut() {
+                let (cbs, d) = p.take_in_flight();
+                cbs_to_drain.extend(cbs);
+                deferred.merge(d);
+            }
+            deferred.texture_indices.push(shared_idx);
         }
-        Ok(removed)
+        if !cbs_to_drain.is_empty() || !deferred.pending_pipelines.is_empty() {
+            return Ok(DeleteObjectPlan {
+                removed,
+                cbs_to_drain,
+                deferred,
+                sampler_indices: Arc::clone(&self.sampler_indices),
+            });
+        }
+        let leftover = self.apply_deferred_releases_locked(deferred);
+        debug_assert!(leftover.is_empty());
+        drop(leftover);
+        Ok(DeleteObjectPlan {
+            removed,
+            cbs_to_drain: Vec::new(),
+            deferred: DeferredReleases::default(),
+            sampler_indices: Arc::clone(&self.sampler_indices),
+        })
     }
 
     /// Destroy one Metal resource object (drains in-flight GPU work first).
@@ -2016,9 +2330,11 @@ impl VulkanHost {
         delete_op: u64,
         object_ref: u64,
     ) -> Result<bool, String> {
-        let cbs = self.take_process_in_flight(process_ref)?;
-        Self::drain_cbs(&cbs)?;
-        self.delete_object_drained(process_ref, delete_op, object_ref)
+        let plan = self.prepare_delete_object(process_ref, delete_op, object_ref)?;
+        Self::drain_cbs(&plan.cbs_to_drain)?;
+        let pending = self.apply_deferred_releases_locked(plan.deferred);
+        Self::drain_deferred_pipelines_unlocked(&plan.sampler_indices, pending);
+        Ok(plan.removed)
     }
 
     #[must_use]
@@ -2151,12 +2467,283 @@ impl VulkanHost {
     }
 }
 
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "best-effort command buffer drain during process or host teardown"
-)]
-fn drain_best_effort(proc: &mut ProcessState) {
-    let _ = proc.drain_in_flight();
+fn collect_submit_texture_sets(
+    proc: &ProcessState,
+    surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
+    process_ref: u64,
+    raw_touched: &[u32],
+    raw_written: &[u32],
+) -> (Vec<u32>, Vec<u32>) {
+    let mut touched_tex = dedup_textures_with_parents(proc, raw_touched);
+    let written_parents = dedup_textures_with_parents(proc, raw_written);
+    for t in &written_parents {
+        if !touched_tex.contains(t) {
+            touched_tex.push(*t);
+        }
+    }
+    let dedup_tex = {
+        let mut guard = surfaces.lock().unwrap_or_else(PoisonError::into_inner);
+        classify_written_textures(proc, process_ref, &mut guard, written_parents)
+    };
+    (touched_tex, dedup_tex)
+}
+
+fn dispatch_delete_op(
+    proc: &mut ProcessState,
+    process_ref: u64,
+    delete_op: u64,
+    obj_id: Option<u32>,
+    surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
+    cbs_to_drain: &mut Vec<CommandBuffer>,
+    deferred: &mut DeferredReleases,
+) -> Result<(bool, Option<u32>), String> {
+    match delete_op {
+        1000 => Ok((
+            delete_buffer_deferred(proc, obj_id, cbs_to_drain, deferred),
+            None,
+        )),
+        1001 => Ok(delete_texture_deferred(
+            proc,
+            process_ref,
+            obj_id,
+            surfaces,
+            deferred,
+        )),
+        1002 => Ok((
+            obj_id.is_some_and(|id| proc.depth_stencils.remove(&id).is_some()),
+            None,
+        )),
+        1003 => Ok((delete_sampler_deferred(proc, obj_id, deferred), None)),
+        1005 => Ok((
+            obj_id.is_some_and(|id| proc.functions.remove(&id).is_some()),
+            None,
+        )),
+        1006 => Ok((delete_compute_pipe_deferred(proc, obj_id, deferred), None)),
+        1007 => Ok((delete_render_pipe_deferred(proc, obj_id, deferred), None)),
+        1008 => Ok((
+            obj_id.is_some_and(|id| proc.queues.remove(&id).is_some()),
+            None,
+        )),
+        1009 => Ok((
+            obj_id.is_some_and(|id| proc.fences.remove(&id).is_some()),
+            None,
+        )),
+        1010..=1013 => Ok((false, None)),
+        _ => Err(format!("invalid delete_op {delete_op}")),
+    }
+}
+
+fn drain_best_effort(proc: &mut ProcessState) -> DeferredReleases {
+    proc.drain_in_flight().unwrap_or_default()
+}
+
+fn try_alloc_sampler(sampler_indices: &Arc<Mutex<IndexPool>>) -> Result<u32, String> {
+    sampler_indices
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .alloc()
+}
+
+struct CachedAirFunction {
+    ir: Vec<u8>,
+    function: Function,
+    name: String,
+    stage: FunctionStage,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct AirFunctionCache {
+    clock: u64,
+    entries: BTreeMap<(u64, u64), CachedAirFunction>,
+}
+
+fn air_function_cache() -> &'static Mutex<AirFunctionCache> {
+    static CACHE: OnceLock<Mutex<AirFunctionCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(AirFunctionCache::default()))
+}
+
+fn lookup_cached_function(
+    ir_hash: (u64, u64),
+    ir_bytes: &[u8],
+) -> Option<(Function, String, FunctionStage)> {
+    let mut cache = air_function_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    cache.clock = cache.clock.wrapping_add(1);
+    let tick = cache.clock;
+    let entry = cache.entries.get_mut(&ir_hash)?;
+    if entry.ir.len() != ir_bytes.len() || entry.ir.as_slice() != ir_bytes {
+        return None;
+    }
+    entry.last_used = tick;
+    Some((entry.function.clone(), entry.name.clone(), entry.stage))
+}
+
+fn insert_cached_function(
+    ir_hash: (u64, u64),
+    ir_bytes: &[u8],
+    function: &Function,
+    name: &str,
+    stage: FunctionStage,
+) {
+    const MAX_ENTRIES: usize = 512;
+    let mut cache = air_function_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !cache.entries.contains_key(&ir_hash)
+        && cache.entries.len() >= MAX_ENTRIES
+        && let Some((&oldest_key, _)) = cache.entries.iter().min_by_key(|(_, e)| e.last_used)
+    {
+        cache.entries.remove(&oldest_key);
+    }
+    cache.clock = cache.clock.wrapping_add(1);
+    let tick = cache.clock;
+    cache.entries.insert(
+        ir_hash,
+        CachedAirFunction {
+            ir: ir_bytes.to_vec(),
+            function: function.clone(),
+            name: name.to_owned(),
+            stage,
+            last_used: tick,
+        },
+    );
+}
+
+fn collect_proc_pending_pipelines(
+    proc: &ProcessState,
+    segment_count: usize,
+    payload: &[u8],
+) -> Vec<Arc<AsyncRenderPipeline>> {
+    if proc.pending_render_pipelines.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    crate::command_buffer::collect_render_pipeline_refs(segment_count, payload)
+        .into_iter()
+        .filter_map(|ref_id| proc.render_pipelines.get(&ref_id))
+        .filter(|rp| rp.async_pipe.is_pending())
+        .map(|rp| Arc::clone(&rp.async_pipe))
+        .collect()
+}
+
+fn texture_family_refs(proc: &ProcessState, tex_ref: u32) -> Vec<u32> {
+    let mut refs = dedup_textures_with_parents(proc, &[tex_ref]);
+    for (&candidate, hosted) in &proc.textures {
+        if hosted.parent_ref == Some(tex_ref) && !refs.contains(&candidate) {
+            refs.push(candidate);
+        }
+    }
+    refs
+}
+
+fn delete_buffer_deferred(
+    proc: &mut ProcessState,
+    obj_id: Option<u32>,
+    cbs_to_drain: &mut Vec<CommandBuffer>,
+    deferred: &mut DeferredReleases,
+) -> bool {
+    let Some(id) = obj_id else {
+        return false;
+    };
+    let Some(hosted) = proc.buffers.remove(&id) else {
+        return false;
+    };
+    if hosted.has_guest_shmem() {
+        let (cbs, d) = proc.take_in_flight_for_buffers(&[id], true);
+        cbs_to_drain.extend(cbs);
+        deferred.merge(d);
+    }
+    drop(hosted);
+    true
+}
+
+fn delete_texture_deferred(
+    proc: &mut ProcessState,
+    process_ref: u64,
+    obj_id: Option<u32>,
+    surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
+    deferred: &mut DeferredReleases,
+) -> (bool, Option<u32>) {
+    let Some(id) = obj_id else {
+        return (false, None);
+    };
+    let Some(hosted) = proc.textures.remove(&id) else {
+        return (false, None);
+    };
+    let (idx, surface_id, shared) = (hosted.index, hosted.iosurface_id, hosted.shared_iosurface);
+    drop(hosted);
+    if shared {
+        let released = surfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_holder(surface_id, process_ref, id);
+        return (true, released);
+    }
+    if let Some(i) = idx {
+        defer_or_collect_tex_index(proc, i, deferred);
+    }
+    (true, None)
+}
+
+fn defer_or_collect_tex_index(proc: &mut ProcessState, idx: u32, deferred: &mut DeferredReleases) {
+    if let Some(tail) = proc.in_flight.back_mut() {
+        tail.deferred_texture_indices.push(idx);
+    } else {
+        deferred.texture_indices.push(idx);
+    }
+}
+
+fn delete_sampler_deferred(
+    proc: &mut ProcessState,
+    obj_id: Option<u32>,
+    deferred: &mut DeferredReleases,
+) -> bool {
+    let Some(hosted) = obj_id.and_then(|id| proc.samplers.remove(&id)) else {
+        return false;
+    };
+    let idx = hosted.index;
+    drop(hosted);
+    if let Some(tail) = proc.in_flight.back_mut() {
+        tail.deferred_sampler_indices.push(idx);
+    } else {
+        deferred.sampler_indices.push(idx);
+    }
+    true
+}
+
+fn delete_compute_pipe_deferred(
+    proc: &mut ProcessState,
+    obj_id: Option<u32>,
+    deferred: &mut DeferredReleases,
+) -> bool {
+    let Some(mut hosted) = obj_id.and_then(|id| proc.compute_pipelines.remove(&id)) else {
+        return false;
+    };
+    let mut indices = std::mem::take(&mut hosted.constexpr_sampler_indices);
+    drop(hosted);
+    if let Some(tail) = proc.in_flight.back_mut() {
+        tail.deferred_sampler_indices.append(&mut indices);
+    } else {
+        deferred.sampler_indices.append(&mut indices);
+    }
+    true
+}
+
+fn delete_render_pipe_deferred(
+    proc: &mut ProcessState,
+    obj_id: Option<u32>,
+    deferred: &mut DeferredReleases,
+) -> bool {
+    let Some(hosted) = obj_id.and_then(|id| proc.render_pipelines.remove(&id)) else {
+        return false;
+    };
+    if let Some(tail) = proc.in_flight.back_mut() {
+        tail.deferred_pending_pipelines.push(hosted.async_pipe);
+    } else {
+        deferred.pending_pipelines.push(hosted.async_pipe);
+    }
+    true
 }
 
 fn pack_compute_reply24(
@@ -2304,26 +2891,44 @@ fn collect_dirty_shmem_bufs(
     Ok(dirty)
 }
 
-fn sync_shmem_in_if_needed(
+fn apply_dirty_shmem_and_encode(
     proc: &mut ProcessState,
-    referenced_refs: Option<&[u32]>,
-) -> Result<u64, String> {
+    queue_ref: u32,
+    segment_count: usize,
+    payload: &[u8],
+    dirty_shmem: &[DirtyShmemEntry],
+) -> Result<
+    (
+        CommandBuffer,
+        crate::command_buffer::ExecutionReport,
+        u64,
+        u64,
+    ),
+    String,
+> {
     let t_sync_in = Instant::now();
-    let dirty = collect_dirty_shmem_bufs(proc, referenced_refs)?;
-    if !dirty.is_empty() {
-        let dirty_refs: Vec<u32> = dirty.iter().map(|&(r, _)| r).collect();
-        let pending = proc.take_in_flight_for_buffers(&dirty_refs, false);
-        wait_all_cbs(&pending)?;
-        for (buf_ref, new_hash) in dirty {
-            if let Some(hosted) = proc.buffers.get_mut(&buf_ref) {
-                hosted
-                    .sync_from_guest_shmem()
-                    .map_err(|e| format!("sync_from_guest_shmem(buf_ref={buf_ref}) failed: {e}"))?;
-                hosted.last_shmem_hash = Some(new_hash);
-            }
+    for &(buf_ref, new_hash) in dirty_shmem {
+        if let Some(hosted) = proc.buffers.get_mut(&buf_ref) {
+            hosted
+                .sync_from_guest_shmem()
+                .map_err(|e| format!("sync_from_guest_shmem(buf_ref={buf_ref}) failed: {e}"))?;
+            hosted.last_shmem_hash = Some(new_hash);
         }
     }
-    Ok(u64::try_from(t_sync_in.elapsed().as_micros()).unwrap_or(u64::MAX))
+    let sync_in_us = u64::try_from(t_sync_in.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let t_encode = Instant::now();
+    let queue = proc
+        .queues
+        .get(&queue_ref)
+        .ok_or_else(|| format!("unknown commandQueue ref {queue_ref}"))?;
+    let cb = queue
+        .command_buffer()
+        .map_err(|e| format!("CommandQueue::command_buffer failed: {e}"))?;
+    let report = crate::command_buffer::execute_segments(&cb, proc, segment_count, payload)?;
+    cb.commit()
+        .map_err(|e| format!("CommandBuffer::commit failed: {e}"))?;
+    let encode_us = u64::try_from(t_encode.elapsed().as_micros()).unwrap_or(u64::MAX);
+    Ok((cb, report, sync_in_us, encode_us))
 }
 
 fn submit_pipelined(
@@ -2333,92 +2938,39 @@ fn submit_pipelined(
     counts: [usize; 4],
     gpu_written_textures: Vec<u32>,
     timings_us: (u64, u64),
-) -> Result<SubmitResult, String> {
+) -> Result<(SubmitResult, DeferredReleases), String> {
     let (sync_in_us, encode_us) = timings_us;
     let gpu_written_buffers = submission.written_buffers.clone();
     proc.in_flight.push_back(submission);
     let mut wait_us = 0u64;
+    let mut overflow_deferred = DeferredReleases::default();
     if proc.in_flight.len() > max_in_flight {
         let t_wait = Instant::now();
         while proc.in_flight.len() > max_in_flight {
-            if let Some(front) = proc.in_flight.pop_front() {
+            if let Some(mut front) = proc.in_flight.pop_front() {
+                overflow_deferred.append_from(&mut front);
                 wait_verify_cb(&front.cb)?;
             }
         }
         wait_us = u64::try_from(t_wait.elapsed().as_micros()).unwrap_or(u64::MAX);
     }
-    Ok(SubmitResult {
-        status: 4,
-        error: 0,
-        passes: counts[0],
-        draws: counts[1],
-        blits: counts[2],
-        dispatches: counts[3],
-        gpu_written_buffers,
-        gpu_written_textures,
-        sync_in_us,
-        encode_us,
-        wait_us,
-        sync_out_us: 0,
-    })
-}
-
-fn complete_sync_submit(
-    proc: &mut ProcessState,
-    cb: &CommandBuffer,
-    counts: [usize; 4],
-    gpu_written_buffers: Vec<u32>,
-    gpu_written_textures: Vec<u32>,
-    timings_us: (u64, u64),
-) -> Result<SubmitResult, String> {
-    let (sync_in_us, encode_us) = timings_us;
-    let t_wait = Instant::now();
-    proc.drain_in_flight()?;
-    let wait_res = cb.wait_until_completed();
-    let wait_us = u64::try_from(t_wait.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let (status, error) = match (wait_res, cb.status(), cb.error()) {
-        (Ok(()), CommandBufferStatus::Completed, _) => (4u32, 0u32),
-        _ => (5u32, 1u32),
-    };
-    if status != 4 {
-        return Ok(SubmitResult {
-            status,
-            error,
+    Ok((
+        SubmitResult {
+            status: 4,
+            error: 0,
             passes: counts[0],
             draws: counts[1],
             blits: counts[2],
             dispatches: counts[3],
-            gpu_written_buffers: Vec::new(),
-            gpu_written_textures: Vec::new(),
+            gpu_written_buffers,
+            gpu_written_textures,
             sync_in_us,
             encode_us,
             wait_us,
             sync_out_us: 0,
-        });
-    }
-    let t_sync_out = Instant::now();
-    for &buf_ref in &gpu_written_buffers {
-        if let Some(hosted) = proc.buffers.get_mut(&buf_ref) {
-            hosted
-                .sync_to_guest_shmem()
-                .map_err(|e| format!("sync_to_guest_shmem(buf_ref={buf_ref}) failed: {e}"))?;
-        }
-    }
-    let sync_out_us = u64::try_from(t_sync_out.elapsed().as_micros()).unwrap_or(u64::MAX);
-    Ok(SubmitResult {
-        status,
-        error,
-        passes: counts[0],
-        draws: counts[1],
-        blits: counts[2],
-        dispatches: counts[3],
-        gpu_written_buffers,
-        gpu_written_textures,
-        sync_in_us,
-        encode_us,
-        wait_us,
-        sync_out_us,
-    })
+        },
+        overflow_deferred,
+    ))
 }
 
 fn dedup_refs(refs: Vec<u32>) -> Vec<u32> {

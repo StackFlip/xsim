@@ -52,6 +52,7 @@ impl Default for ForwarderState {
 #[derive(Debug)]
 pub struct InputForwarder {
     state: Mutex<ForwarderState>,
+    connected: AtomicBool,
 }
 
 impl Default for InputForwarder {
@@ -66,6 +67,7 @@ impl InputForwarder {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(ForwarderState::default()),
+            connected: AtomicBool::new(false),
         }
     }
 
@@ -74,6 +76,9 @@ impl InputForwarder {
         while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
                     if stream.set_nonblocking(false).is_err()
                         || stream
                             .set_write_timeout(Some(Duration::from_secs(2)))
@@ -89,9 +94,10 @@ impl InputForwarder {
                         client: Some(stream),
                         ..ForwarderState::default()
                     };
+                    self.connected.store(true, Ordering::Release);
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(1));
                 }
                 Err(_) => break,
             }
@@ -101,56 +107,174 @@ impl InputForwarder {
     /// Return `true` when an `indigo-input-bridge` client is currently connected.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.client.is_some()
+        self.connected.load(Ordering::Acquire)
     }
 
     /// Normalize and forward an [`InputEvent`] to the connected `indigo-input-bridge`.
-    /// Returns the number of 48-byte packets transmitted (`0`, `1`, or `2`).
+    /// Returns the number of 48-byte packets transmitted.
+    ///
+    /// Timed multi-step sequences (`ScrollDelta`, `HomeButton`, `HardwareButtonTap`) release the
+    /// forwarder mutex between delayed packets while assigning sequence numbers at write time so
+    /// concurrent touch/key events never block or reorder sequence numbers.
     ///
     /// # Errors
     /// Returns an error when no client is connected, normalized coords are invalid, or socket write fails.
     pub fn forward_event(&self, ev: InputEvent) -> Result<u64, String> {
+        match ev {
+            InputEvent::HomeButton => self.forward_button_tap(HardwareButton::Home),
+            InputEvent::HardwareButtonTap { button } => self.forward_button_tap(button),
+            InputEvent::ScrollDelta {
+                x_norm_bp,
+                y_norm_bp,
+                delta_quarter_lines,
+            } => self.forward_scroll_delta(x_norm_bp, y_norm_bp, delta_quarter_lines),
+            other => self.with_connected_state(|guard| {
+                let packets = plan_immediate_packets(guard, other)?;
+                let count = u64::try_from(packets.len()).unwrap_or(0);
+                write_packet_batch(guard, &packets)?;
+                Ok(count)
+            }),
+        }
+    }
+
+    fn with_connected_state<T>(
+        &self,
+        op: impl FnOnce(&mut ForwarderState) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.client.is_none() {
+            self.connected.store(false, Ordering::Release);
             return Err("no connected indigo-input-bridge client".to_owned());
         }
-        let packets = plan_normalized_packets(&mut guard, ev)?;
-        let count = u64::try_from(packets.len()).unwrap_or(0);
-        let delay = inter_packet_delay(ev);
-        for (idx, pkt) in packets.iter().enumerate() {
-            if let Some(d) = delay
-                && idx > 0
-            {
-                thread::sleep(d);
-            }
-            write_packet(&mut guard, pkt)?;
+        let res = op(&mut guard);
+        if guard.client.is_none() {
+            self.connected.store(false, Ordering::Release);
         }
-        Ok(count)
+        res
+    }
+
+    fn forward_button_tap(&self, button: HardwareButton) -> Result<u64, String> {
+        let down_count = self.with_connected_state(|guard| {
+            let mut pkts = Vec::with_capacity(2);
+            let slot = button.slot_index();
+            if guard.buttons_down.get(slot).copied() == Some(true) {
+                plan_button_state(guard, button, false, &mut pkts);
+            }
+            plan_button_state(guard, button, true, &mut pkts);
+            write_packet_batch(guard, &pkts)?;
+            Ok(u64::try_from(pkts.len()).unwrap_or(0))
+        })?;
+        thread::sleep(Duration::from_millis(80));
+        let up_count = self.with_connected_state(|guard| {
+            let mut pkts = Vec::with_capacity(1);
+            plan_button_state(guard, button, false, &mut pkts);
+            write_packet_batch(guard, &pkts)?;
+            Ok(u64::try_from(pkts.len()).unwrap_or(0))
+        })?;
+        Ok(down_count.saturating_add(up_count))
+    }
+
+    fn forward_scroll_delta(
+        &self,
+        x_norm_bp: u16,
+        y_norm_bp: u16,
+        delta_quarter_lines: i8,
+    ) -> Result<u64, String> {
+        let (raw_x, raw_y) = norm_bp_pair(x_norm_bp, y_norm_bp)?;
+        if delta_quarter_lines == 0 {
+            return self.with_connected_state(|_| Ok(0));
+        }
+        let x = raw_x.clamp(0.05, 0.95);
+        let start_y = raw_y.clamp(0.15, 0.85);
+        let dy = (f64::from(delta_quarter_lines) * 0.025).clamp(-0.35, 0.35);
+        let end_y = (start_y + dy).clamp(0.05, 0.95);
+        let mut sent = self.scroll_press(x, start_y)?;
+        for step in 1_u8..=4 {
+            thread::sleep(Duration::from_millis(10));
+            let frac = f64::from(step) / 5.0;
+            let cur_y = start_y + (end_y - start_y) * frac;
+            if !self.scroll_move_if_touching(x, cur_y)? {
+                return Ok(sent);
+            }
+            sent = sent.saturating_add(1);
+        }
+        thread::sleep(Duration::from_millis(10));
+        if self.scroll_release_if_touching(x, end_y)? {
+            sent = sent.saturating_add(1);
+        }
+        Ok(sent)
+    }
+
+    fn scroll_press(&self, x: f64, y: f64) -> Result<u64, String> {
+        self.with_connected_state(|guard| {
+            let mut pkts = Vec::with_capacity(2);
+            if guard.touching.first().copied() == Some(true) {
+                let lx = guard.last_x.first().copied().unwrap_or(0.5);
+                let ly = guard.last_y.first().copied().unwrap_or(0.5);
+                let seq = next_seq(guard);
+                pkts.push(encode_indigo_packet(
+                    XSIM_INPUT_TOUCH,
+                    seq,
+                    lx,
+                    ly,
+                    0,
+                    XSIM_INPUT_UP,
+                ));
+                set_touch_slot(guard, 0, false, lx, ly);
+            }
+            let seq = next_seq(guard);
+            pkts.push(encode_indigo_packet(
+                XSIM_INPUT_TOUCH,
+                seq,
+                x,
+                y,
+                0,
+                XSIM_INPUT_DOWN,
+            ));
+            set_touch_slot(guard, 0, true, x, y);
+            write_packet_batch(guard, &pkts)?;
+            Ok(u64::try_from(pkts.len()).unwrap_or(0))
+        })
+    }
+
+    fn scroll_move_if_touching(&self, x: f64, y: f64) -> Result<bool, String> {
+        self.with_connected_state(|guard| {
+            if guard.touching.first().copied() != Some(true) {
+                return Ok(false);
+            }
+            let seq = next_seq(guard);
+            let pkt = encode_indigo_packet(XSIM_INPUT_TOUCH, seq, x, y, 0, XSIM_INPUT_MOVE);
+            set_touch_slot(guard, 0, true, x, y);
+            write_packet(guard, &pkt)?;
+            Ok(true)
+        })
+    }
+
+    fn scroll_release_if_touching(&self, x: f64, y: f64) -> Result<bool, String> {
+        self.with_connected_state(|guard| {
+            if guard.touching.first().copied() != Some(true) {
+                return Ok(false);
+            }
+            let seq = next_seq(guard);
+            let pkt = encode_indigo_packet(XSIM_INPUT_TOUCH, seq, x, y, 0, XSIM_INPUT_UP);
+            set_touch_slot(guard, 0, false, x, y);
+            write_packet(guard, &pkt)?;
+            Ok(true)
+        })
     }
 }
 
-const fn inter_packet_delay(ev: InputEvent) -> Option<Duration> {
-    match ev {
-        InputEvent::HomeButton | InputEvent::HardwareButtonTap { .. } => {
-            Some(Duration::from_millis(80))
-        }
-        InputEvent::ScrollDelta { .. } => Some(Duration::from_millis(10)),
-        InputEvent::TouchDown { .. }
-        | InputEvent::TouchMove { .. }
-        | InputEvent::TouchUp { .. }
-        | InputEvent::KeyPress { .. }
-        | InputEvent::FingerTouchDown { .. }
-        | InputEvent::FingerTouchMove { .. }
-        | InputEvent::FingerTouchUp { .. }
-        | InputEvent::HardwareButton { .. } => None,
+fn write_packet_batch(
+    state: &mut ForwarderState,
+    packets: &[[u8; XSIM_INPUT_SIZE]],
+) -> Result<(), String> {
+    for pkt in packets {
+        write_packet(state, pkt)?;
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -160,11 +284,11 @@ enum TouchPhase {
     Up,
 }
 
-fn plan_normalized_packets(
+fn plan_immediate_packets(
     state: &mut ForwarderState,
     ev: InputEvent,
 ) -> Result<Vec<[u8; XSIM_INPUT_SIZE]>, String> {
-    let mut out = Vec::with_capacity(6);
+    let mut out = Vec::with_capacity(2);
     match ev {
         InputEvent::TouchDown {
             x_norm_bp,
@@ -214,19 +338,15 @@ fn plan_normalized_packets(
             y_norm_bp,
             &mut out,
         )?,
-        InputEvent::HomeButton => plan_button_tap(state, HardwareButton::Home, &mut out),
-        InputEvent::HardwareButtonTap { button } => plan_button_tap(state, button, &mut out),
         InputEvent::HardwareButton { button, pressed } => {
             plan_button_state(state, button, pressed, &mut out);
         }
         InputEvent::KeyPress { hid_usage, pressed } => {
             plan_key_event(state, hid_usage, pressed, &mut out);
         }
-        InputEvent::ScrollDelta {
-            x_norm_bp,
-            y_norm_bp,
-            delta_quarter_lines,
-        } => plan_scroll_swipe(state, x_norm_bp, y_norm_bp, delta_quarter_lines, &mut out)?,
+        InputEvent::HomeButton
+        | InputEvent::HardwareButtonTap { .. }
+        | InputEvent::ScrollDelta { .. } => {}
     }
     Ok(out)
 }
@@ -339,83 +459,6 @@ fn plan_button_state(
     if let Some(s) = state.buttons_down.get_mut(slot) {
         *s = pressed;
     }
-}
-
-fn plan_button_tap(
-    state: &mut ForwarderState,
-    button: HardwareButton,
-    out: &mut Vec<[u8; XSIM_INPUT_SIZE]>,
-) {
-    let slot = button.slot_index();
-    if state.buttons_down.get(slot).copied() == Some(true) {
-        plan_button_state(state, button, false, out);
-    }
-    plan_button_state(state, button, true, out);
-    plan_button_state(state, button, false, out);
-}
-
-fn plan_scroll_swipe(
-    state: &mut ForwarderState,
-    x_norm_bp: u16,
-    y_norm_bp: u16,
-    delta_quarter_lines: i8,
-    out: &mut Vec<[u8; XSIM_INPUT_SIZE]>,
-) -> Result<(), String> {
-    let (raw_x, raw_y) = norm_bp_pair(x_norm_bp, y_norm_bp)?;
-    if delta_quarter_lines == 0 {
-        return Ok(());
-    }
-    if state.touching.first().copied() == Some(true) {
-        let lx = state.last_x.first().copied().unwrap_or(0.5);
-        let ly = state.last_y.first().copied().unwrap_or(0.5);
-        let seq = next_seq(state);
-        out.push(encode_indigo_packet(
-            XSIM_INPUT_TOUCH,
-            seq,
-            lx,
-            ly,
-            0,
-            XSIM_INPUT_UP,
-        ));
-        set_touch_slot(state, 0, false, lx, ly);
-    }
-    let x = raw_x.clamp(0.05, 0.95);
-    let start_y = raw_y.clamp(0.15, 0.85);
-    let dy = (f64::from(delta_quarter_lines) * 0.025).clamp(-0.35, 0.35);
-    let end_y = (start_y + dy).clamp(0.05, 0.95);
-
-    let seq_down = next_seq(state);
-    out.push(encode_indigo_packet(
-        XSIM_INPUT_TOUCH,
-        seq_down,
-        x,
-        start_y,
-        0,
-        XSIM_INPUT_DOWN,
-    ));
-    for step in 1_u8..=4 {
-        let frac = f64::from(step) / 5.0;
-        let cur_y = start_y + (end_y - start_y) * frac;
-        let seq_move = next_seq(state);
-        out.push(encode_indigo_packet(
-            XSIM_INPUT_TOUCH,
-            seq_move,
-            x,
-            cur_y,
-            0,
-            XSIM_INPUT_MOVE,
-        ));
-    }
-    let seq_up = next_seq(state);
-    out.push(encode_indigo_packet(
-        XSIM_INPUT_TOUCH,
-        seq_up,
-        x,
-        end_y,
-        0,
-        XSIM_INPUT_UP,
-    ));
-    Ok(())
 }
 
 fn plan_key_event(
@@ -676,6 +719,61 @@ mod tests {
             );
         }
         assert_sequences(&mut client, 18);
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().ok();
+        std::fs::remove_file(&sock_path).ok();
+    }
+
+    #[test]
+    fn scroll_delta_releases_mutex_between_steps_without_reordering_seq() {
+        let sock_path = PathBuf::from(format!(
+            "/tmp/xsim-serve-input-concurrent-test-{}.sock",
+            std::process::id()
+        ));
+        let listener = bind_unix_listener(&sock_path).unwrap();
+        let fwd = Arc::new(InputForwarder::new());
+        let fwd_c = Arc::clone(&fwd);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || fwd_c.run_accept_loop(&listener, &stop_c));
+        let mut client = UnixStream::connect(&sock_path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        while !fwd.is_connected() {
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let fwd_scroll = Arc::clone(&fwd);
+        let scroll_th = thread::spawn(move || {
+            fwd_scroll
+                .forward_event(InputEvent::ScrollDelta {
+                    x_norm_bp: 5000,
+                    y_norm_bp: 5000,
+                    delta_quarter_lines: -4,
+                })
+                .unwrap()
+        });
+        thread::sleep(Duration::from_millis(8));
+        let t0 = std::time::Instant::now();
+        assert!(fwd.is_connected());
+        let key_count = fwd
+            .forward_event(InputEvent::KeyPress {
+                hid_usage: 4,
+                pressed: true,
+            })
+            .unwrap();
+        assert_eq!(key_count, 1);
+        assert!(
+            t0.elapsed() < Duration::from_millis(25),
+            "concurrent key event stalled on scroll sleep: {:?}",
+            t0.elapsed()
+        );
+        let scroll_count = scroll_th.join().unwrap();
+        assert_eq!(scroll_count, 6);
+        assert_sequences(&mut client, 7);
 
         stop.store(true, Ordering::Relaxed);
         handle.join().ok();

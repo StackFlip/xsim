@@ -5,14 +5,15 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 use xsim_serve::{HardwareButton, InputEvent};
@@ -93,13 +94,14 @@ fn run_window_loop(cfg: &ViewerCliConfig, out: &mut dyn Write) -> Result<ViewerR
         .shm_path
         .clone()
         .ok_or_else(|| "--shm-path is required".to_owned())?;
-    let gpud_path = cfg.gpud_socket.clone().unwrap_or_else(|| {
-        shm_path
-            .parent()
-            .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
-            .join("gpud.sock")
+    let gpud_path = (cfg.backend != ViewerBackend::Lavapipe).then(|| {
+        cfg.gpud_socket.clone().unwrap_or_else(|| {
+            shm_path
+                .parent()
+                .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
+                .join("gpud.sock")
+        })
     });
-    let dmabuf = (cfg.backend != ViewerBackend::Lavapipe).then(|| DmaBufClient::new(gpud_path));
     let endpoint = cfg
         .serve_socket
         .clone()
@@ -107,9 +109,11 @@ fn run_window_loop(cfg: &ViewerCliConfig, out: &mut dyn Write) -> Result<ViewerR
         .or_else(|| cfg.serve_http.map(ServeEndpoint::Tcp));
     let input = endpoint.clone().map(ServeInputClient::spawn);
 
-    let event_loop =
-        EventLoop::new().map_err(|err| format!("winit EventLoop creation failed: {err}"))?;
-    let mut app = ViewerApp::new(cfg.clone(), shm_path, dmabuf, endpoint, input);
+    let event_loop = EventLoop::<ViewerUserEvent>::with_user_event()
+        .build()
+        .map_err(|err| format!("winit EventLoop creation failed: {err}"))?;
+    let proxy = event_loop.create_proxy();
+    let mut app = ViewerApp::new(cfg.clone(), shm_path, gpud_path, proxy, endpoint, input);
     event_loop
         .run_app(&mut app)
         .map_err(|err| format!("winit run_app failed: {err}"))?;
@@ -147,6 +151,11 @@ fn write_atomic_report(path: &Path, json: &str) -> Result<(), String> {
         .map_err(|e| format!("write `{}` failed: {e}", path.display()))
 }
 
+#[derive(Debug)]
+enum ViewerUserEvent {
+    DmaBufFrame(DmaBufHandle),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PointerMode {
     Idle,
@@ -157,7 +166,11 @@ enum PointerMode {
 struct ViewerApp {
     cfg: ViewerCliConfig,
     shm: ShmRingReader,
-    dmabuf: Option<DmaBufClient>,
+    gpud_path: Option<PathBuf>,
+    proxy: EventLoopProxy<ViewerUserEvent>,
+    dmabuf_stop: Option<Arc<AtomicBool>>,
+    dmabuf_watcher: Option<JoinHandle<()>>,
+    dmabuf_stream_active: bool,
     scratch: Vec<u8>,
     rotated_scratch: Vec<u8>,
     pending_meta: Option<ShmFrameMeta>,
@@ -183,6 +196,7 @@ struct ViewerApp {
     pressed_button: Option<ToolbarAction>,
     toolbar_strip: Option<ToolbarStrip>,
     toolbar_dirty: bool,
+    toolbar_gen: u64,
     screenshot_counter: u64,
     cleared_initial: bool,
     frames_presented: u64,
@@ -195,7 +209,8 @@ impl ViewerApp {
     fn new(
         cfg: ViewerCliConfig,
         shm_path: PathBuf,
-        dmabuf: Option<DmaBufClient>,
+        gpud_path: Option<PathBuf>,
+        proxy: EventLoopProxy<ViewerUserEvent>,
         endpoint: Option<ServeEndpoint>,
         input: Option<ServeInputClient>,
     ) -> Self {
@@ -211,7 +226,11 @@ impl ViewerApp {
         Self {
             cfg,
             shm: ShmRingReader::new(shm_path),
-            dmabuf,
+            gpud_path,
+            proxy,
+            dmabuf_stop: None,
+            dmabuf_watcher: None,
+            dmabuf_stream_active: false,
             scratch: Vec::new(),
             rotated_scratch: Vec::new(),
             pending_meta: None,
@@ -242,6 +261,7 @@ impl ViewerApp {
             pressed_button: None,
             toolbar_strip: None,
             toolbar_dirty,
+            toolbar_gen: 0,
             screenshot_counter: 0,
             cleared_initial: false,
             frames_presented: 0,
@@ -251,7 +271,38 @@ impl ViewerApp {
         }
     }
 
+    fn start_dmabuf_watcher(&mut self) {
+        if self.dmabuf_watcher.is_some() {
+            return;
+        }
+        let Some(gpud_path) = self.gpud_path.clone() else {
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let proxy = self.proxy.clone();
+        let init_seq = self.last_sequence;
+        let builder = thread::Builder::new().name("xsim-dmabuf-watch".to_owned());
+        if let Ok(handle) =
+            builder.spawn(move || dmabuf_watcher_loop(gpud_path, init_seq, &stop_c, &proxy))
+        {
+            self.dmabuf_stop = Some(stop);
+            self.dmabuf_watcher = Some(handle);
+        }
+    }
+
+    fn stop_dmabuf_watcher(&mut self) {
+        if let Some(stop) = self.dmabuf_stop.take() {
+            stop.store(true, Ordering::Release);
+        }
+        if let Some(handle) = self.dmabuf_watcher.take() {
+            drop(handle.join());
+        }
+        self.dmabuf_stream_active = false;
+    }
+
     fn shutdown_with_error(&mut self, event_loop: &ActiveEventLoop, err: String) {
+        self.stop_dmabuf_watcher();
         self.fatal_error = Some(err);
         self.presenter.take();
         self.window.take();
@@ -259,6 +310,7 @@ impl ViewerApp {
     }
 
     fn shutdown_clean(&mut self, event_loop: &ActiveEventLoop) {
+        self.stop_dmabuf_watcher();
         self.presenter.take();
         self.window.take();
         event_loop.exit();
@@ -269,14 +321,8 @@ impl ViewerApp {
             return Ok(true);
         }
         self.pending_dmabuf = None;
-        if !self.rotation.swaps_axes()
-            && let Some(client) = &mut self.dmabuf
-            && let Ok(Some(handle)) = client.poll_latest(self.last_sequence)
-        {
-            self.frame_size = (handle.desc.width, handle.desc.height);
-            self.pending_dmabuf = Some(handle);
-            self.pending_meta = None;
-            return Ok(true);
+        if self.dmabuf_stream_active && !self.rotation.swaps_axes() {
+            return Ok(false);
         }
         let Some(meta) = self.shm.poll_latest(&mut self.scratch)? else {
             return Ok(false);
@@ -305,6 +351,7 @@ impl ViewerApp {
                 self.hovered_button,
                 self.pressed_button,
             ));
+            self.toolbar_gen = self.toolbar_gen.wrapping_add(1);
             self.toolbar_dirty = false;
         }
     }
@@ -361,6 +408,7 @@ impl ViewerApp {
             flip_180: matches!(self.rotation, Rotation::PortraitUpsideDown180),
             top_inset_px,
             toolbar: self.toolbar_strip.as_ref(),
+            toolbar_gen: self.toolbar_gen,
         };
         match vk_presenter.present_dmabuf_with_options(
             handle,
@@ -378,7 +426,8 @@ impl ViewerApp {
             }
             Ok(None) => Ok(true),
             Err(_) => {
-                self.dmabuf = None;
+                self.stop_dmabuf_watcher();
+                self.gpud_path = None;
                 if let Some(meta) = self.shm.poll_latest(&mut self.scratch)?
                     && meta.sequence > self.last_sequence
                 {
@@ -412,6 +461,7 @@ impl ViewerApp {
                     flip_180: false,
                     top_inset_px,
                     toolbar,
+                    toolbar_gen: self.toolbar_gen,
                 };
                 vk_presenter.present_frame_with_options(
                     rot_meta,
@@ -426,6 +476,7 @@ impl ViewerApp {
                     flip_180: matches!(self.rotation, Rotation::PortraitUpsideDown180),
                     top_inset_px,
                     toolbar,
+                    toolbar_gen: self.toolbar_gen,
                 };
                 vk_presenter.present_frame_with_options(
                     meta,
@@ -449,6 +500,7 @@ impl ViewerApp {
                 win_h,
                 self.cfg.present_mode,
                 toolbar,
+                self.toolbar_gen,
             )?;
             self.cleared_initial = true;
         }
@@ -771,7 +823,13 @@ impl ViewerApp {
     }
 }
 
-impl ApplicationHandler for ViewerApp {
+impl Drop for ViewerApp {
+    fn drop(&mut self) {
+        self.stop_dmabuf_watcher();
+    }
+}
+
+impl ApplicationHandler<ViewerUserEvent> for ViewerApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -803,13 +861,31 @@ impl ApplicationHandler for ViewerApp {
         };
         self.adapter = Some(presenter.adapter().clone());
         self.effective_present_mode = presenter.effective_present_mode();
-        if !presenter.supports_dmabuf_import() {
-            self.dmabuf = None;
+        if presenter.supports_dmabuf_import() {
+            self.start_dmabuf_watcher();
+        } else {
+            self.gpud_path = None;
             self.pending_dmabuf = None;
         }
         self.presenter = Some(presenter);
         win.request_redraw();
         self.window = Some(win);
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ViewerUserEvent) {
+        match event {
+            ViewerUserEvent::DmaBufFrame(handle) => {
+                if !self.rotation.swaps_axes() && handle.desc.seq > self.last_sequence {
+                    self.frame_size = (handle.desc.width, handle.desc.height);
+                    self.pending_dmabuf = Some(handle);
+                    self.pending_meta = None;
+                    self.dmabuf_stream_active = true;
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                }
+            }
+        }
     }
 
     fn window_event(
@@ -883,9 +959,47 @@ impl ApplicationHandler for ViewerApp {
                 return;
             }
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + fps_tier_interval(self.cfg.fps_tier),
-        ));
+        let flow = if self.dmabuf_stream_active && !self.rotation.swaps_axes() {
+            self.cfg
+                .exit_after_ms
+                .map_or(ControlFlow::Wait, |limit_ms| {
+                    ControlFlow::WaitUntil(self.started_at + Duration::from_millis(limit_ms))
+                })
+        } else {
+            ControlFlow::WaitUntil(Instant::now() + fps_tier_interval(self.cfg.fps_tier))
+        };
+        event_loop.set_control_flow(flow);
+    }
+}
+
+fn dmabuf_watcher_loop(
+    gpud_path: PathBuf,
+    init_seq: u64,
+    stop: &AtomicBool,
+    proxy: &EventLoopProxy<ViewerUserEvent>,
+) {
+    let mut client = DmaBufClient::new(gpud_path);
+    let mut last_seq = init_seq;
+    while !stop.load(Ordering::Acquire) {
+        match client.wait_next(last_seq, 100) {
+            Ok(Some(handle)) => {
+                last_seq = handle.desc.seq;
+                if proxy
+                    .send_event(ViewerUserEvent::DmaBufFrame(handle))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(None) => {
+                if !client.is_connected() {
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
     }
 }
 

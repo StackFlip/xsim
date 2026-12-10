@@ -152,18 +152,30 @@ fn validate_geometry(
     Ok(())
 }
 
-/// Bind `display_socket` with `0o666` permissions for container clients.
+/// Bind a non-blocking `UnixListener` with `0o666` permissions for standalone tests and callers.
 ///
 /// # Errors
 /// Returns an `io::Error` if parent directories or socket binding fail.
 pub fn bind_unix_listener(path: &Path) -> io::Result<UnixListener> {
+    bind_unix_listener_with_mode(path, true)
+}
+
+/// Bind a blocking `UnixListener` with `0o666` permissions for wake-on-shutdown accept loops.
+///
+/// # Errors
+/// Returns an `io::Error` if parent directories or socket binding fail.
+pub fn bind_unix_listener_blocking(path: &Path) -> io::Result<UnixListener> {
+    bind_unix_listener_with_mode(path, false)
+}
+
+fn bind_unix_listener_with_mode(path: &Path, nonblocking: bool) -> io::Result<UnixListener> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let _removed = fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o666))?;
-    listener.set_nonblocking(true)?;
+    listener.set_nonblocking(nonblocking)?;
     Ok(listener)
 }
 
@@ -178,6 +190,9 @@ pub fn run_ingest_loop(
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 let store_c = Arc::clone(store);
                 let shm_c = shm_path.to_path_buf();
                 let shut_c = Arc::clone(shutdown);
@@ -186,7 +201,7 @@ pub fn run_ingest_loop(
                 });
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(1));
             }
             Err(_) => break,
         }

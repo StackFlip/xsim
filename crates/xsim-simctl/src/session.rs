@@ -133,17 +133,17 @@ pub enum SessionState {
 /// Probe live container state and host `xsim-serve` input readiness in a single RPC.
 #[must_use]
 pub fn inspect_standby_fast(record: &SessionRecord) -> Option<(SessionState, bool)> {
+    let proc_alive = fast_proc_alive(record);
+    if proc_alive == Some(false) {
+        return Some((SessionState::Dead, false));
+    }
     let Some(health) = probe_serve_health(&record.socket_dir.join("serve.sock")) else {
         return Some((SessionState::Dead, false));
     };
     if !health.ok {
         return Some((SessionState::Dead, false));
     }
-    match fast_proc_alive(record) {
-        Some(false) => Some((SessionState::Dead, false)),
-        Some(true) => Some((inspect_live_freeze_state(record), health.input_connected)),
-        None => None,
-    }
+    (proc_alive == Some(true)).then(|| (inspect_live_freeze_state(record), health.input_connected))
 }
 
 /// Inspect the persisted container and host `xsim-serve` liveness and freeze state.

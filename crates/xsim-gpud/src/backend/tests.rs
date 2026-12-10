@@ -1342,12 +1342,13 @@ fn live_lavapipe_lock_free_surface_delete_and_detach() {
             .resolve_present_source(999)
             .is_some()
     );
-    let cbs = host.take_process_in_flight(pref).expect("take in flight");
-    VulkanHost::drain_cbs(&cbs).expect("drain cbs");
-    assert!(
-        host.delete_object_drained(pref, 1001, u64::from(tex_ref))
-            .expect("delete tex drained")
-    );
+    let plan = host
+        .prepare_delete_object(pref, 1001, u64::from(tex_ref))
+        .expect("prepare delete tex");
+    VulkanHost::drain_cbs(&plan.cbs_to_drain).expect("drain cbs");
+    let pending = host.apply_deferred_releases_locked(plan.deferred);
+    VulkanHost::drain_deferred_pipelines_unlocked(&plan.sampler_indices, pending);
+    assert!(plan.removed);
     assert!(
         surfaces
             .lock()
@@ -1381,17 +1382,19 @@ fn live_lavapipe_lock_split_transfers() {
         .new_buffer(pref, 64, 0, 4096, Some(buf_fd), &[])
         .expect("buf");
 
-    let (cbs_in, sync_buf) = host
+    let (cbs_in, sync_buf, def_in) = host
         .prepare_sync_buffer(pref, buf_ref, true)
         .expect("prep sync");
+    host.apply_deferred_releases_sync(def_in);
     assert_eq!(
         VulkanHost::finish_sync_buffer_in(&cbs_in, &sync_buf, buf_ref, 0, &[9, 8, 7, 6])
             .expect("sync_in"),
         4
     );
-    let (cbs_out, sync_buf_out) = host
+    let (cbs_out, sync_buf_out, def_out) = host
         .prepare_sync_buffer(pref, buf_ref, false)
         .expect("prep out");
+    host.apply_deferred_releases_sync(def_out);
     let out_bytes =
         VulkanHost::finish_sync_buffer_out(&cbs_out, &sync_buf_out, buf_ref, 64).expect("sync_out");
     assert_eq!(&out_bytes[0..4], &[9, 8, 7, 6]);
@@ -1572,9 +1575,10 @@ fn live_lavapipe_batch_buffer_sync() {
     batch_pay.extend_from_slice(&b2.to_le_bytes());
     batch_pay.extend_from_slice(&3u32.to_le_bytes());
     batch_pay.extend_from_slice(&[9, 8, 7]);
-    let (cbs, entries) = host
+    let (cbs, entries, def_batch) = host
         .prepare_sync_buffers_batch(pref, &batch_pay)
         .expect("prepare batch");
+    host.apply_deferred_releases_sync(def_batch);
     let (total_bytes, count) =
         VulkanHost::finish_sync_buffers_batch(&cbs, &entries).expect("finish batch");
     assert_eq!((total_bytes, count), (7, 2));
@@ -1595,6 +1599,47 @@ fn live_lavapipe_batch_buffer_sync() {
     assert!(host.shutdown());
 }
 
+fn verify_selective_buffer_drain(host: &mut VulkanHost, pref: u64, queue_ref: u32, bufs: [u32; 4]) {
+    let [b_read, b_write, b_disjoint, b_unused] = bufs;
+    let proc = host.processes.get_mut(&pref).expect("proc");
+    let queue = proc.queues.get(&queue_ref).expect("queue");
+    for (touched, written) in [
+        (vec![b_read], vec![]),
+        (vec![b_read, b_write], vec![b_write]),
+        (vec![b_disjoint], vec![b_disjoint]),
+    ] {
+        let cb = queue.command_buffer().expect("cb");
+        proc.in_flight.push_back(InFlightSubmission {
+            cb,
+            touched_buffers: touched,
+            written_buffers: written,
+            touched_textures: vec![],
+            deferred_texture_indices: vec![],
+            deferred_sampler_indices: vec![],
+            deferred_pending_pipelines: vec![],
+        });
+    }
+    assert!(
+        proc.take_in_flight_for_buffers(&[b_unused], false)
+            .0
+            .is_empty()
+    );
+    assert_eq!(proc.in_flight.len(), 3);
+    assert!(
+        proc.take_in_flight_for_buffers(&[b_read], true)
+            .0
+            .is_empty()
+    );
+    assert_eq!(proc.in_flight.len(), 3);
+    assert_eq!(proc.take_in_flight_for_buffers(&[b_read], false).0.len(), 2);
+    assert_eq!(proc.in_flight.len(), 1);
+    assert_eq!(
+        proc.take_in_flight_for_buffers(&[b_disjoint], true).0.len(),
+        1
+    );
+    assert!(proc.in_flight.is_empty());
+}
+
 #[test]
 fn live_lavapipe_selective_in_flight_drains_only_conflicting_buffers() {
     let _guard = LIVE_VULKAN_LOCK
@@ -1612,57 +1657,26 @@ fn live_lavapipe_selective_in_flight_drains_only_conflicting_buffers() {
     let (b_unused, _) = host
         .new_buffer(pref, 64, 0, 0, None, &[])
         .expect("b_unused");
+    verify_selective_buffer_drain(
+        &mut host,
+        pref,
+        queue_ref,
+        [b_read, b_write, b_disjoint, b_unused],
+    );
 
-    {
-        let proc = host.processes.get_mut(&pref).expect("proc");
-        let queue = proc.queues.get(&queue_ref).expect("queue");
-        for (touched, written) in [
-            (vec![b_read], vec![]),
-            (vec![b_read, b_write], vec![b_write]),
-            (vec![b_disjoint], vec![b_disjoint]),
-        ] {
-            let cb = queue.command_buffer().expect("cb");
-            proc.in_flight.push_back(InFlightSubmission {
-                cb,
-                touched_buffers: touched,
-                written_buffers: written,
-            });
-        }
-
-        // Unused buffer leaves all 3 submissions untouched.
-        assert!(
-            proc.take_in_flight_for_buffers(&[b_unused], false)
-                .is_empty()
-        );
-        assert_eq!(proc.in_flight.len(), 3);
-
-        // `writes_only = true` skips read-only/unrelated submissions.
-        assert!(proc.take_in_flight_for_buffers(&[b_read], true).is_empty());
-        assert_eq!(proc.in_flight.len(), 3);
-
-        // `writes_only = false` on `b_read` drains only 0..=1, leaving entry 2 (`b_disjoint`).
-        let drained_read = proc.take_in_flight_for_buffers(&[b_read], false);
-        assert_eq!(drained_read.len(), 2);
-        assert_eq!(proc.in_flight.len(), 1);
-
-        // Matching `b_disjoint` drains the remaining submission.
-        let drained_disjoint = proc.take_in_flight_for_buffers(&[b_disjoint], true);
-        assert_eq!(drained_disjoint.len(), 1);
-        assert!(proc.in_flight.is_empty());
-    }
-
-    // Exercise host-level prepare_sync_buffer / prepare_sync_buffers_batch end-to-end.
-    let (cbs_in, buf_in) = host
+    let (cbs_in, buf_in, _) = host
         .prepare_sync_buffer(pref, b_read, true)
         .expect("sync in");
     VulkanHost::finish_sync_buffer_in(&cbs_in, &buf_in, b_read, 0, &[1, 2, 3, 4])
         .expect("finish in");
-    let mut batch = Vec::new();
-    batch.extend_from_slice(&1u32.to_le_bytes());
-    batch.extend_from_slice(&b_disjoint.to_le_bytes());
-    batch.extend_from_slice(&4u32.to_le_bytes());
-    batch.extend_from_slice(&[5, 6, 7, 8]);
-    let (cbs_batch, entries) = host
+    let batch = [
+        &1u32.to_le_bytes()[..],
+        &b_disjoint.to_le_bytes(),
+        &4u32.to_le_bytes(),
+        &[5, 6, 7, 8],
+    ]
+    .concat();
+    let (cbs_batch, entries, _) = host
         .prepare_sync_buffers_batch(pref, &batch)
         .expect("batch");
     let (total_bytes, count) =
@@ -1801,9 +1815,10 @@ fn live_lavapipe_shmem_dirty_hash_skip_and_async_writeback() {
     assert_eq!(res.sync_out_us, 0);
     assert_eq!(res.gpu_written_buffers, vec![out_ref]);
 
-    let (pending, _) = host
+    let (pending, _, def_out) = host
         .prepare_sync_buffer(pref, out_ref, false)
         .expect("prep out");
+    host.apply_deferred_releases_sync(def_out);
     VulkanHost::drain_cbs(&pending).expect("drain");
     assert_eq!(
         host.finish_sync_buffer_to_shmem(pref, out_ref)
@@ -1817,4 +1832,128 @@ fn live_lavapipe_shmem_dirty_hash_skip_and_async_writeback() {
     assert_eq!(res2.gpu_written_buffers, vec![out_ref]);
     assert!(host.release_process(pref));
     assert!(host.shutdown());
+}
+
+#[test]
+fn live_lavapipe_selective_in_flight_drains_only_matching_texture() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process();
+    let queue_ref = host.new_command_queue(pref, 64).expect("queue");
+    let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
+    let (t_a, _, _, _) = host.new_texture(pref, &tex_raw, false, 0).expect("t_a");
+    let (t_b, _, _, _) = host.new_texture(pref, &tex_raw, false, 0).expect("t_b");
+    {
+        let proc = host.processes.get_mut(&pref).expect("proc");
+        let queue = proc.queues.get(&queue_ref).expect("queue");
+        for touched_tex in [vec![t_a], vec![t_b]] {
+            let cb = queue.command_buffer().expect("cb");
+            proc.in_flight.push_back(InFlightSubmission {
+                cb,
+                touched_buffers: vec![],
+                written_buffers: vec![],
+                touched_textures: touched_tex,
+                deferred_texture_indices: vec![],
+                deferred_sampler_indices: vec![],
+                deferred_pending_pipelines: vec![],
+            });
+        }
+        assert!(proc.take_in_flight_for_texture(&[999_999]).0.is_empty());
+        assert_eq!(proc.in_flight.len(), 2);
+        let (drained_a, _) = proc.take_in_flight_for_texture(&[t_a]);
+        assert_eq!(drained_a.len(), 1);
+        assert_eq!(proc.in_flight.len(), 1);
+        let (drained_b, _) = proc.take_in_flight_for_texture(&[t_b]);
+        assert_eq!(drained_b.len(), 1);
+        assert!(proc.in_flight.is_empty());
+    }
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}
+
+#[test]
+fn live_lavapipe_deferred_delete_texture_reclaims_index_only_after_drain() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process();
+    let queue_ref = host.new_command_queue(pref, 64).expect("queue");
+    let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
+    let (tex_ref, _, _, _) = host.new_texture(pref, &tex_raw, false, 0).expect("tex");
+    let idx = {
+        let proc = host.processes.get_mut(&pref).expect("proc");
+        let idx = proc
+            .textures
+            .get(&tex_ref)
+            .expect("hosted")
+            .index
+            .expect("idx");
+        let cb = proc
+            .queues
+            .get(&queue_ref)
+            .expect("q")
+            .command_buffer()
+            .expect("cb");
+        proc.in_flight.push_back(InFlightSubmission {
+            cb,
+            touched_buffers: vec![],
+            written_buffers: vec![],
+            touched_textures: vec![tex_ref],
+            deferred_texture_indices: vec![],
+            deferred_sampler_indices: vec![],
+            deferred_pending_pipelines: vec![],
+        });
+        idx
+    };
+    let plan = host
+        .prepare_delete_object(pref, 1001, u64::from(tex_ref))
+        .expect("prepare delete");
+    assert!(plan.removed);
+    assert!(plan.cbs_to_drain.is_empty());
+    assert!(plan.deferred.is_empty());
+    assert!(!host.texture_indices.free.contains(&idx));
+    let (cbs, def) = host
+        .processes
+        .get_mut(&pref)
+        .expect("proc")
+        .take_in_flight();
+    assert_eq!(cbs.len(), 1);
+    assert_eq!(def.texture_indices, vec![idx]);
+    for cb in &cbs {
+        cb.commit().expect("commit");
+    }
+    VulkanHost::drain_cbs(&cbs).expect("drain cbs");
+    assert!(host.apply_deferred_releases_locked(def).is_empty());
+    assert!(host.texture_indices.free.contains(&idx));
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}
+
+#[test]
+fn parse_function_ir_caches_and_reuses_entries() {
+    let ir_hash = hash_shmem_128(TEST_SOLID_VERTEX_AIR);
+    let (_, name_a, stage_a) = VulkanHost::parse_function_ir(TEST_SOLID_VERTEX_AIR).expect("first");
+    let tick_a = air_function_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entries
+        .get(&ir_hash)
+        .expect("cached entry")
+        .last_used;
+    let (_, name_b, stage_b) =
+        VulkanHost::parse_function_ir(TEST_SOLID_VERTEX_AIR).expect("second");
+    let tick_b = air_function_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entries
+        .get(&ir_hash)
+        .expect("cached entry")
+        .last_used;
+    assert_eq!((name_a, stage_a), (name_b, stage_b));
+    assert!(tick_b > tick_a);
 }

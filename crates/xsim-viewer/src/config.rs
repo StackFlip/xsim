@@ -42,8 +42,8 @@ impl ViewerBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SwapchainPresentMode {
-    #[default]
     Fifo,
+    #[default]
     Mailbox,
 }
 
@@ -189,7 +189,7 @@ impl Default for ViewerCliConfig {
             serve_http: None,
             backend: ViewerBackend::Auto,
             fps_tier: TargetFpsTier::Expected60,
-            present_mode: SwapchainPresentMode::Fifo,
+            present_mode: SwapchainPresentMode::Mailbox,
             width: DEFAULT_WINDOW_WIDTH,
             height: DEFAULT_WINDOW_HEIGHT,
             headless_bench_frames: None,
@@ -431,6 +431,10 @@ mod tests {
         assert!(cfg.sync_clipboard);
         assert_eq!(cfg.screenshot_dir, Some(PathBuf::from("/tmp/xsim/shots")));
         assert!(cfg.to_viewer_contract().is_ok());
+        assert_eq!(
+            ViewerCliConfig::default().present_mode,
+            SwapchainPresentMode::Mailbox
+        );
 
         let bench = parse_viewer_args(&vec_args(&[
             "--headless-bench",

@@ -77,16 +77,23 @@ fn decode_depth_attachment(
     pay: &[u8],
     proc: &ProcessState,
     desc: &mut RenderPassDescriptor,
+    gpu_touched_textures: &mut Vec<u32>,
 ) -> Result<bool, String> {
     let depth_tex_ref = u32_le(pay, 0x00)?;
     if depth_tex_ref == 0 {
         return Ok(false);
     }
-    let tex = lookup_texture(proc, depth_tex_ref, "renderPass.depthAttachment.texture")?;
+    let tex = lookup_texture(
+        proc,
+        depth_tex_ref,
+        "renderPass.depthAttachment.texture",
+        gpu_touched_textures,
+    )?;
     let resolve_tex = opt_texture(
         proc,
         u32_le(pay, 0x04)?,
         "renderPass.depthAttachment.resolveTexture",
+        gpu_touched_textures,
     )?;
     desc.depth_attachment.texture = Some(tex.clone());
     desc.depth_attachment.resolve_texture = resolve_tex.cloned();
@@ -106,6 +113,7 @@ fn decode_stencil_attachment(
     pay: &[u8],
     proc: &ProcessState,
     desc: &mut RenderPassDescriptor,
+    gpu_touched_textures: &mut Vec<u32>,
 ) -> Result<bool, String> {
     let stencil_tex_ref = u32_le(pay, 0x28)?;
     if stencil_tex_ref == 0 {
@@ -115,11 +123,13 @@ fn decode_stencil_attachment(
         proc,
         stencil_tex_ref,
         "renderPass.stencilAttachment.texture",
+        gpu_touched_textures,
     )?;
     let resolve_tex = opt_texture(
         proc,
         u32_le(pay, 0x2c)?,
         "renderPass.stencilAttachment.resolveTexture",
+        gpu_touched_textures,
     )?;
     desc.stencil_attachment.texture = Some(tex.clone());
     desc.stencil_attachment.resolve_texture = resolve_tex.cloned();
@@ -140,6 +150,7 @@ fn decode_color_attachments(
     pay: &[u8],
     proc: &ProcessState,
     desc: &mut RenderPassDescriptor,
+    gpu_touched_textures: &mut Vec<u32>,
     gpu_written_textures: &mut Vec<u32>,
 ) -> Result<bool, String> {
     let mut any = false;
@@ -150,12 +161,18 @@ fn decode_color_attachments(
             continue;
         }
         any = true;
-        let tex = lookup_texture(proc, tex_ref, "renderPass.colorAttachment.texture")?;
+        let tex = lookup_texture(
+            proc,
+            tex_ref,
+            "renderPass.colorAttachment.texture",
+            gpu_touched_textures,
+        )?;
         let resolve_tex_ref = u32_le(pay, base + 0x04)?;
         let resolve_tex = opt_texture(
             proc,
             resolve_tex_ref,
             "renderPass.colorAttachment.resolveTexture",
+            gpu_touched_textures,
         )?;
         gpu_written_textures.push(tex_ref);
         if resolve_tex_ref != 0 {
@@ -196,9 +213,15 @@ fn decode_render_pass_descriptor(
         ));
     }
     let mut desc = RenderPassDescriptor::default();
-    let has_d = decode_depth_attachment(pay, proc, &mut desc)?;
-    let has_s = decode_stencil_attachment(pay, proc, &mut desc)?;
-    let has_c = decode_color_attachments(pay, proc, &mut desc, &mut report.gpu_written_textures)?;
+    let has_d = decode_depth_attachment(pay, proc, &mut desc, &mut report.gpu_touched_textures)?;
+    let has_s = decode_stencil_attachment(pay, proc, &mut desc, &mut report.gpu_touched_textures)?;
+    let has_c = decode_color_attachments(
+        pay,
+        proc,
+        &mut desc,
+        &mut report.gpu_touched_textures,
+        &mut report.gpu_written_textures,
+    )?;
     let raw_vis_ref = u32_le(pay, 0x22c)?;
     let vis_buf_ref = if raw_vis_ref != 0 {
         let buf = lookup_buffer(
@@ -396,9 +419,15 @@ fn bind_textures(
     stage: ShaderStage,
     cmd_id: u32,
     pay: &[u8],
+    report: &mut ExecutionReport,
 ) -> Result<(), String> {
     for_each_texture_binding(cmd_id, pay, |slot, tex_ref| {
-        let tex = opt_texture(proc, tex_ref, "setTextures")?;
+        let tex = opt_texture(
+            proc,
+            tex_ref,
+            "setTextures",
+            &mut report.gpu_touched_textures,
+        )?;
         match stage {
             ShaderStage::Vertex => enc.set_vertex_texture(tex, slot),
             ShaderStage::Fragment => enc.set_fragment_texture(tex, slot),
@@ -836,7 +865,7 @@ fn exec_render_bindings(
         }
         112 => bind_samplers(enc, proc, ShaderStage::Fragment, cmd_id, pay),
         113 => bind_samplers_lod(enc, proc, ShaderStage::Fragment, cmd_id, pay),
-        114 => bind_textures(enc, proc, ShaderStage::Fragment, cmd_id, pay),
+        114 => bind_textures(enc, proc, ShaderStage::Fragment, cmd_id, pay, report),
         125 => bind_buffers(enc, proc, ShaderStage::Vertex, cmd_id, pay, report),
         126 => {
             require_len(pay, 12, cmd_id)?;
@@ -845,7 +874,7 @@ fn exec_render_bindings(
         }
         127 => bind_samplers(enc, proc, ShaderStage::Vertex, cmd_id, pay),
         128 => bind_samplers_lod(enc, proc, ShaderStage::Vertex, cmd_id, pay),
-        129 => bind_textures(enc, proc, ShaderStage::Vertex, cmd_id, pay),
+        129 => bind_textures(enc, proc, ShaderStage::Vertex, cmd_id, pay, report),
         141 => bind_single_sampler_lod(enc, proc, ShaderStage::Vertex, cmd_id, pay),
         142 => bind_single_sampler_lod(enc, proc, ShaderStage::Fragment, cmd_id, pay),
         other => Err(format!("unexpected render binding cmd {other}")),
@@ -1039,8 +1068,13 @@ fn mark_render_used_buffers(
     let count = validate_u32_list(cmd_id, pay, 8, "resource list")?;
     for i in 0..count {
         let res_ref = u32_le(pay, 8 + i * 4)?;
-        if res_ref != 0 && proc.buffers.contains_key(&res_ref) {
+        if res_ref == 0 {
+            continue;
+        }
+        if proc.buffers.contains_key(&res_ref) {
             report.gpu_touched_buffers.push(res_ref);
+        } else if proc.textures.contains_key(&res_ref) {
+            report.gpu_touched_textures.push(res_ref);
         }
     }
     Ok(())

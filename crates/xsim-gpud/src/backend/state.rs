@@ -1,6 +1,7 @@
 //! Per-process Vulkan/Metal resource ownership and async in-flight queue tracking.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use metal2vulkan::library::{Function, FunctionStage};
@@ -241,14 +242,29 @@ enum RenderPipelineSlotState {
 pub(crate) struct AsyncRenderPipeline {
     inner: Mutex<RenderPipelineSlotState>,
     ready: Condvar,
+    pending_count: Option<Arc<AtomicUsize>>,
+    cleared: AtomicBool,
 }
 
 impl AsyncRenderPipeline {
-    pub(crate) fn new_pending() -> Arc<Self> {
+    pub(crate) fn new_pending(pending_count: Option<Arc<AtomicUsize>>) -> Arc<Self> {
+        if let Some(counter) = &pending_count {
+            counter.fetch_add(1, Ordering::Release);
+        }
         Arc::new(Self {
             inner: Mutex::new(RenderPipelineSlotState::Pending),
             ready: Condvar::new(),
+            pending_count,
+            cleared: AtomicBool::new(false),
         })
+    }
+
+    fn clear_pending(&self) {
+        if !self.cleared.swap(true, Ordering::AcqRel)
+            && let Some(counter) = &self.pending_count
+        {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     pub(crate) fn resolve(&self, result: Result<(RenderPipelineState, Vec<u32>), String>) {
@@ -260,6 +276,8 @@ impl AsyncRenderPipeline {
             },
             Err(msg) => RenderPipelineSlotState::Failed(msg),
         };
+        drop(guard);
+        self.clear_pending();
         self.ready.notify_all();
     }
 
@@ -320,6 +338,42 @@ impl AsyncRenderPipeline {
     }
 }
 
+impl Drop for AsyncRenderPipeline {
+    fn drop(&mut self) {
+        self.clear_pending();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DeferredReleases {
+    pub(crate) texture_indices: Vec<u32>,
+    pub(crate) sampler_indices: Vec<u32>,
+    pub(crate) pending_pipelines: Vec<Arc<AsyncRenderPipeline>>,
+}
+
+impl DeferredReleases {
+    pub(crate) fn append_from(&mut self, sub: &mut InFlightSubmission) {
+        self.texture_indices
+            .append(&mut sub.deferred_texture_indices);
+        self.sampler_indices
+            .append(&mut sub.deferred_sampler_indices);
+        self.pending_pipelines
+            .append(&mut sub.deferred_pending_pipelines);
+    }
+
+    pub(crate) fn merge(&mut self, mut other: Self) {
+        self.texture_indices.append(&mut other.texture_indices);
+        self.sampler_indices.append(&mut other.sampler_indices);
+        self.pending_pipelines.append(&mut other.pending_pipelines);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.texture_indices.is_empty()
+            && self.sampler_indices.is_empty()
+            && self.pending_pipelines.is_empty()
+    }
+}
+
 pub(crate) struct HostedRenderPipeline {
     pub(crate) async_pipe: Arc<AsyncRenderPipeline>,
     pub(crate) _label: String,
@@ -335,6 +389,10 @@ pub(crate) struct InFlightSubmission {
     pub(crate) cb: CommandBuffer,
     pub(crate) touched_buffers: Vec<u32>,
     pub(crate) written_buffers: Vec<u32>,
+    pub(crate) touched_textures: Vec<u32>,
+    pub(crate) deferred_texture_indices: Vec<u32>,
+    pub(crate) deferred_sampler_indices: Vec<u32>,
+    pub(crate) deferred_pending_pipelines: Vec<Arc<AsyncRenderPipeline>>,
 }
 
 pub(crate) struct ProcessState {
@@ -346,6 +404,7 @@ pub(crate) struct ProcessState {
     pub(crate) fences: BTreeMap<u32, Fence>,
     pub(crate) functions: BTreeMap<u32, HostedFunction>,
     pub(crate) render_pipelines: BTreeMap<u32, HostedRenderPipeline>,
+    pub(crate) pending_render_pipelines: Arc<AtomicUsize>,
     pub(crate) compute_pipelines: BTreeMap<u32, HostedComputePipeline>,
     pub(crate) queues: BTreeMap<u32, CommandQueue>,
     pub(crate) in_flight: VecDeque<InFlightSubmission>,
@@ -362,6 +421,7 @@ impl ProcessState {
             fences: BTreeMap::new(),
             functions: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
+            pending_render_pipelines: Arc::new(AtomicUsize::new(0)),
             compute_pipelines: BTreeMap::new(),
             queues: BTreeMap::new(),
             in_flight: VecDeque::new(),
@@ -394,16 +454,23 @@ impl ProcessState {
         Err("exhausted per-process object references".to_owned())
     }
 
-    /// Reap already-finished front command buffers without blocking.
-    pub(crate) fn reap_completed(&mut self) -> Result<(), String> {
+    /// Reap already-finished front command buffers without blocking, collecting any deferred releases.
+    pub(crate) fn reap_completed_into(
+        &mut self,
+        released: &mut DeferredReleases,
+    ) -> Result<(), String> {
         while let Some(front) = self.in_flight.front() {
             match front.cb.status() {
                 CommandBufferStatus::Completed => {
-                    let _ = self.in_flight.pop_front();
+                    if let Some(mut done) = self.in_flight.pop_front() {
+                        released.append_from(&mut done);
+                    }
                 }
                 CommandBufferStatus::Error => {
                     let err = front.cb.error();
-                    let _ = self.in_flight.pop_front();
+                    if let Some(mut failed) = self.in_flight.pop_front() {
+                        released.append_from(&mut failed);
+                    }
                     return Err(format!("async command buffer failed: {err:?}"));
                 }
                 _ => break,
@@ -412,9 +479,28 @@ impl ProcessState {
         Ok(())
     }
 
+    fn drain_prefix(&mut self, count: usize) -> (Vec<CommandBuffer>, DeferredReleases) {
+        let take_n = count.min(self.in_flight.len());
+        let mut cbs = Vec::with_capacity(take_n);
+        let mut released = DeferredReleases::default();
+        for mut entry in self.in_flight.drain(..take_n) {
+            released.append_from(&mut entry);
+            cbs.push(entry.cb);
+        }
+        (cbs, released)
+    }
+
     /// Drain all queued command buffer handles out of `in_flight` without waiting yet.
-    pub(crate) fn take_in_flight(&mut self) -> Vec<CommandBuffer> {
-        self.in_flight.drain(..).map(|entry| entry.cb).collect()
+    pub(crate) fn take_in_flight(&mut self) -> (Vec<CommandBuffer>, DeferredReleases) {
+        self.drain_prefix(self.in_flight.len())
+    }
+
+    /// Drain up to `count` oldest command buffers for backpressure without waiting yet.
+    pub(crate) fn pop_oldest_in_flight(
+        &mut self,
+        count: usize,
+    ) -> (Vec<CommandBuffer>, DeferredReleases) {
+        self.drain_prefix(count)
     }
 
     /// Drain queued command buffers only up through the last one touching (or writing) any ref in `buf_refs`.
@@ -422,9 +508,9 @@ impl ProcessState {
         &mut self,
         buf_refs: &[u32],
         writes_only: bool,
-    ) -> Vec<CommandBuffer> {
+    ) -> (Vec<CommandBuffer>, DeferredReleases) {
         if buf_refs.is_empty() {
-            return Vec::new();
+            return (Vec::new(), DeferredReleases::default());
         }
         let last_idx = self.in_flight.iter().rposition(|entry| {
             let haystack = if writes_only {
@@ -435,15 +521,46 @@ impl ProcessState {
             buf_refs.iter().any(|r| haystack.contains(r))
         });
         let Some(idx) = last_idx else {
-            return Vec::new();
+            return (Vec::new(), DeferredReleases::default());
         };
-        self.in_flight.drain(..=idx).map(|entry| entry.cb).collect()
+        self.drain_prefix(idx + 1)
+    }
+
+    /// Drain queued command buffers only up through the last one touching any ref in `tex_refs`.
+    pub(crate) fn take_in_flight_for_texture(
+        &mut self,
+        tex_refs: &[u32],
+    ) -> (Vec<CommandBuffer>, DeferredReleases) {
+        if tex_refs.is_empty() {
+            return (Vec::new(), DeferredReleases::default());
+        }
+        let last_idx = self
+            .in_flight
+            .iter()
+            .rposition(|entry| tex_refs.iter().any(|r| entry.touched_textures.contains(r)));
+        let Some(idx) = last_idx else {
+            return (Vec::new(), DeferredReleases::default());
+        };
+        self.drain_prefix(idx + 1)
+    }
+
+    /// Drain up through the first submission carrying deferred bindless indices when pools fill.
+    pub(crate) fn take_until_deferred_indices(
+        &mut self,
+    ) -> Option<(Vec<CommandBuffer>, DeferredReleases)> {
+        let pos = self.in_flight.iter().position(|entry| {
+            !entry.deferred_texture_indices.is_empty()
+                || !entry.deferred_sampler_indices.is_empty()
+                || !entry.deferred_pending_pipelines.is_empty()
+        })?;
+        Some(self.drain_prefix(pos + 1))
     }
 
     /// Wait for every pending in-flight command buffer on this process before CPU read/mutation.
-    pub(crate) fn drain_in_flight(&mut self) -> Result<(), String> {
-        let pending = self.take_in_flight();
-        wait_all_cbs(&pending)
+    pub(crate) fn drain_in_flight(&mut self) -> Result<DeferredReleases, String> {
+        let (pending, released) = self.take_in_flight();
+        wait_all_cbs(&pending)?;
+        Ok(released)
     }
 }
 

@@ -21,6 +21,7 @@ pub(crate) struct ExecutionReport {
     pub dispatches: usize,
     pub gpu_touched_buffers: Vec<u32>,
     pub gpu_written_buffers: Vec<u32>,
+    pub gpu_touched_textures: Vec<u32>,
     pub gpu_written_textures: Vec<u32>,
 }
 
@@ -423,11 +424,17 @@ pub(crate) fn lookup_texture<'a>(
     proc: &'a ProcessState,
     tex_ref: u32,
     field: &str,
+    touched_textures: &mut Vec<u32>,
 ) -> Result<&'a metal2vulkan_runtime::Texture, String> {
-    proc.textures
+    let texture = proc
+        .textures
         .get(&tex_ref)
         .map(|h| &h.texture)
-        .ok_or_else(|| format!("{field}: unknown texture ref {tex_ref}"))
+        .ok_or_else(|| format!("{field}: unknown texture ref {tex_ref}"))?;
+    if tex_ref != 0 {
+        touched_textures.push(tex_ref);
+    }
+    Ok(texture)
 }
 
 pub(crate) fn opt_buffer<'a>(
@@ -447,11 +454,17 @@ pub(crate) fn opt_texture<'a>(
     proc: &'a ProcessState,
     tex_ref: u32,
     field: &str,
+    touched_textures: &mut Vec<u32>,
 ) -> Result<Option<&'a metal2vulkan_runtime::Texture>, String> {
     if tex_ref == 0 {
         Ok(None)
     } else {
-        Ok(Some(lookup_texture(proc, tex_ref, field)?))
+        Ok(Some(lookup_texture(
+            proc,
+            tex_ref,
+            field,
+            touched_textures,
+        )?))
     }
 }
 

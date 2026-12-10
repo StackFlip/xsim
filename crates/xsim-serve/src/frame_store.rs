@@ -278,6 +278,23 @@ impl FrameStore {
         guard.shutting_down
     }
 
+    /// Block up to `timeout` until shutdown is signaled on this store, returning the flag state.
+    #[must_use]
+    pub fn wait_shutdown(&self, timeout: Duration) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.shutting_down {
+            return true;
+        }
+        let (next_guard, _res) = self
+            .cond
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        next_guard.shutting_down
+    }
+
     /// Snapshot current health metrics for `/health`.
     #[must_use]
     pub fn health(&self, input_connected: bool) -> HealthReport {

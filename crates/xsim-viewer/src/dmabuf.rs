@@ -17,7 +17,8 @@ const RESP_SIZE: usize = 32;
 pub const DMABUF_DESC_LEN: usize = 56;
 const MAX_PAYLOAD_LEN: usize = 4096;
 const CONNECT_RETRY_COOLDOWN: Duration = Duration::from_millis(250);
-const IO_TIMEOUT: Duration = Duration::from_millis(50);
+const IO_TIMEOUT: Duration = Duration::from_millis(400);
+const CMSG_STACK_CAP: usize = 64;
 
 /// Decoded 56-byte descriptor returned by `xsim-gpud` `OP_GET_PRESENTED_DMABUF`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +96,13 @@ impl DmaBufClient {
         &self.socket_path
     }
 
-    /// Fetch the latest presented `dma-buf` when `seq > min_after_seq`.
+    /// Whether a persistent `gpud.sock` connection is currently active.
+    #[must_use]
+    pub const fn is_connected(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// Fetch the latest presented `dma-buf` immediately when `seq > min_after_seq`.
     ///
     /// Returns `Ok(None)` cleanly when `gpud.sock` is unavailable, no frame has been presented yet,
     /// `has_fd == 0`, or `desc.seq <= min_after_seq`.
@@ -103,21 +110,44 @@ impl DmaBufClient {
     /// # Errors
     /// Returns an error string on protocol corruption or `fstat` failure on a live descriptor.
     pub fn poll_latest(&mut self, min_after_seq: u64) -> Result<Option<DmaBufHandle>, String> {
+        self.request_dmabuf(min_after_seq, 0)
+    }
+
+    /// Wait up to `wait_ms` (clamped at 200 ms) for a frame newer than `min_after_seq`.
+    ///
+    /// # Errors
+    /// Returns an error string on protocol corruption or `fstat` failure on a live descriptor.
+    pub fn wait_next(
+        &mut self,
+        min_after_seq: u64,
+        wait_ms: u64,
+    ) -> Result<Option<DmaBufHandle>, String> {
+        self.request_dmabuf(min_after_seq, wait_ms.min(200))
+    }
+
+    fn request_dmabuf(
+        &mut self,
+        min_after_seq: u64,
+        wait_ms: u64,
+    ) -> Result<Option<DmaBufHandle>, String> {
         let Some(stream) = self.ensure_connected() else {
             return Ok(None);
         };
         let mut req = [0_u8; REQ_SIZE];
         req[0..4].copy_from_slice(&XSIM_MVH_MAGIC.to_le_bytes());
         req[4..8].copy_from_slice(&OP_GET_PRESENTED_DMABUF.to_le_bytes());
+        req[16..24].copy_from_slice(&min_after_seq.to_le_bytes());
+        req[24..32].copy_from_slice(&wait_ms.to_le_bytes());
         if stream.write_all(&req).is_err() {
             self.stream = None;
             return Ok(None);
         }
-        let Ok((resp_hdr, opt_fd, payload)) = recv_mvh_resp(stream) else {
+        let Ok((resp_hdr, opt_fd, payload_buf, payload_len)) = recv_mvh_resp(stream) else {
             self.stream = None;
             return Ok(None);
         };
-        handle_dmabuf_resp(&resp_hdr, opt_fd, &payload, min_after_seq)
+        let payload = payload_buf.get(..payload_len).unwrap_or_default();
+        handle_dmabuf_resp(&resp_hdr, opt_fd, payload, min_after_seq)
     }
 
     fn ensure_connected(&mut self) -> Option<&mut UnixStream> {
@@ -164,7 +194,12 @@ fn handle_dmabuf_resp(
     Ok(Some(DmaBufHandle { desc, fd, dev, ino }))
 }
 
-type RawMvhResp = ([u8; RESP_SIZE], Option<OwnedFd>, Vec<u8>);
+type RawMvhResp = (
+    [u8; RESP_SIZE],
+    Option<OwnedFd>,
+    [u8; DMABUF_DESC_LEN],
+    usize,
+);
 
 fn recv_mvh_resp(stream: &mut UnixStream) -> Result<RawMvhResp, String> {
     let mut hdr = [0_u8; RESP_SIZE];
@@ -187,23 +222,58 @@ fn recv_mvh_resp(stream: &mut UnixStream) -> Result<RawMvhResp, String> {
             "dma-buf payload length {payload_len} exceeds limit"
         ));
     }
-    let mut payload = vec![0_u8; payload_len];
-    if payload_len > 0 {
-        stream
-            .read_exact(&mut payload)
-            .map_err(|e| format!("read payload failed: {e}"))?;
+    let mut payload = [0_u8; DMABUF_DESC_LEN];
+    if payload_len == 0 {
+        return Ok((hdr, fd, payload, 0));
     }
-    Ok((hdr, fd, payload))
+    if payload_len <= DMABUF_DESC_LEN {
+        let dst = payload
+            .get_mut(..payload_len)
+            .ok_or_else(|| "payload slice bounds error".to_owned())?;
+        stream
+            .read_exact(dst)
+            .map_err(|e| format!("read payload failed: {e}"))?;
+        return Ok((hdr, fd, payload, payload_len));
+    }
+    drain_extra_payload(stream, payload_len)?;
+    Ok((hdr, fd, payload, 0))
+}
+
+fn drain_extra_payload(stream: &mut UnixStream, mut remaining: usize) -> Result<(), String> {
+    let mut discard = [0_u8; 256];
+    while remaining > 0 {
+        let take = remaining.min(discard.len());
+        let dst = discard
+            .get_mut(..take)
+            .ok_or_else(|| "discard slice bounds error".to_owned())?;
+        stream
+            .read_exact(dst)
+            .map_err(|e| format!("drain payload failed: {e}"))?;
+        remaining -= take;
+    }
+    Ok(())
 }
 
 fn recv_first_chunk(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
     let cmsg_space = cmsg_fd_space();
-    let mut cmsg_buf = vec![0_u8; cmsg_space];
+    if cmsg_space > CMSG_STACK_CAP {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "SCM_RIGHTS control buffer exceeds stack capacity",
+        ));
+    }
+    let mut cmsg_buf = [0_u8; CMSG_STACK_CAP];
+    let cmsg_slice = cmsg_buf.get_mut(..cmsg_space).ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            "SCM_RIGHTS control slice out of range",
+        )
+    })?;
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
     };
-    let mut msg = make_msghdr(&mut iov, &mut cmsg_buf);
+    let mut msg = make_msghdr(&mut iov, cmsg_slice);
     // SAFETY: `sock` is a live Unix stream FD and `msg` points to valid stack/heap buffers.
     let n = unsafe { libc::recvmsg(sock, &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
     if n < 0 {
@@ -369,15 +439,42 @@ mod tests {
         payload[52..56].copy_from_slice(&1_u32.to_le_bytes());
 
         send_resp_with_fd_test(&server, &hdr, backing_owned.as_raw_fd(), &payload);
-        let (got_hdr, got_fd, got_payload) = recv_mvh_resp(&mut client).unwrap();
-        let parsed = handle_dmabuf_resp(&got_hdr, got_fd, &got_payload, 5)
-            .unwrap()
-            .unwrap();
+        let (got_hdr, got_fd, got_payload, got_len) = recv_mvh_resp(&mut client).unwrap();
+        let parsed = handle_dmabuf_resp(
+            &got_hdr,
+            got_fd,
+            got_payload.get(..got_len).unwrap_or_default(),
+            5,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(parsed.desc.seq, 9);
         assert_eq!(parsed.desc.width, 1170);
         assert_eq!(parsed.desc.height, 2532);
         assert_eq!(parsed.desc.stride, 4864);
         assert_eq!(parsed.desc.drm_modifier, 0);
         assert_eq!((parsed.dev, parsed.ino), (exp_dev, exp_ino));
+    }
+
+    #[test]
+    fn wait_next_encodes_min_seq_and_wait_ms() {
+        let (mut server, client_stream) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut req = [0_u8; REQ_SIZE];
+            server.read_exact(&mut req).unwrap();
+            assert_eq!(req.get(16..24), Some(&42_u64.to_le_bytes()[..]));
+            assert_eq!(req.get(24..32), Some(&200_u64.to_le_bytes()[..]));
+            let mut resp = [0_u8; RESP_SIZE];
+            resp[0..4].copy_from_slice(&XSIM_MVH_MAGIC.to_le_bytes());
+            resp[8..16].copy_from_slice(&42_u64.to_le_bytes());
+            server.write_all(&resp).unwrap();
+        });
+        let mut client = DmaBufClient {
+            socket_path: PathBuf::from("/unused"),
+            stream: Some(client_stream),
+            last_connect_attempt: None,
+        };
+        assert!(client.wait_next(42, 350).unwrap().is_none());
+        worker.join().unwrap();
     }
 }

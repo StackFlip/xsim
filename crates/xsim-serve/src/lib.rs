@@ -980,4 +980,108 @@ mod tests {
         handle.shutdown();
         fs::remove_dir_all(&root).ok();
     }
+
+    #[test]
+    fn unix_socket_supports_http_keep_alive_and_instant_accept() {
+        let root = PathBuf::from(format!("/tmp/xsim-serve-keepalive-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        let (in_sock, serve_sock) = (root.join("input.sock"), root.join("serve.sock"));
+        let cfg = ServeConfig {
+            display_socket: root.join("display.sock"),
+            input_socket: in_sock.clone(),
+            shm_path: Some(root.join("frames.shm")),
+            serve_socket: Some(serve_sock.clone()),
+            http_listen: None,
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            verbosity: LogVerbosity::Quiet,
+            audio_socket: None,
+            audio_backend: AudioBackendKind::Auto,
+            control: None,
+        };
+        let handle = ServeHandle::start(&cfg).unwrap();
+        let mut indigo = UnixStream::connect(&in_sock).unwrap();
+        indigo
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        while !handle.input().is_connected() {
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let mut conn = UnixStream::connect(&serve_sock).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reader = BufReader::new(conn.try_clone().unwrap());
+        let t0 = std::time::Instant::now();
+        for ev in [
+            InputEvent::TouchDown {
+                x_norm_bp: 5000,
+                y_norm_bp: 5000,
+            },
+            InputEvent::TouchUp {
+                x_norm_bp: 5000,
+                y_norm_bp: 5000,
+            },
+        ] {
+            let body = post_keep_alive_input(&mut conn, &mut reader, ev);
+            assert!(body.contains("\"forwarded\":1"), "body={body}");
+        }
+        write!(
+            conn,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        conn.flush().unwrap();
+        let health_body = read_keep_alive_http_body(&mut reader);
+        assert!(
+            health_body.contains("\"input_connected\":true"),
+            "{health_body}"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(1));
+
+        let mut indigo_buf = [0_u8; 96];
+        indigo.read_exact(&mut indigo_buf).unwrap();
+        drop(reader);
+        drop(conn);
+        drop(indigo);
+        handle.shutdown();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    fn post_keep_alive_input<R: Read>(
+        conn: &mut UnixStream,
+        reader: &mut BufReader<R>,
+        ev: InputEvent,
+    ) -> String {
+        let payload = ev.encode().unwrap();
+        write!(
+            conn,
+            "POST /input HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            payload.len()
+        )
+        .unwrap();
+        conn.write_all(&payload).unwrap();
+        conn.flush().unwrap();
+        read_keep_alive_http_body(reader)
+    }
+
+    fn read_keep_alive_http_body<R: Read>(reader: &mut BufReader<R>) -> String {
+        let mut line = String::new();
+        let mut content_len = 0_usize;
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0);
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.trim().split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_len = v.trim().parse::<usize>().unwrap();
+            }
+        }
+        let mut body = vec![0_u8; content_len];
+        reader.read_exact(&mut body).unwrap();
+        String::from_utf8(body).unwrap()
+    }
 }

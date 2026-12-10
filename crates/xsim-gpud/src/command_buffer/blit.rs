@@ -91,7 +91,12 @@ fn blit_buf_to_tex(
         &mut report.gpu_touched_buffers,
     )?;
     let dst_tex_ref = u32_le(pay, 4)?;
-    let dst_tex = lookup_texture(proc, dst_tex_ref, "blit300.destinationTexture")?;
+    let dst_tex = lookup_texture(
+        proc,
+        dst_tex_ref,
+        "blit300.destinationTexture",
+        &mut report.gpu_touched_textures,
+    )?;
     let layout = BufferLayout {
         offset: u64_le(pay, 8)?,
         bytes_per_row: u64_le(pay, 16)?,
@@ -118,7 +123,12 @@ fn blit_tex_to_buf(
     report: &mut ExecutionReport,
 ) -> Result<(), String> {
     require_len(pay, 88, cmd_id)?;
-    let src_tex = lookup_texture(proc, u32_le(pay, 0)?, "blit302.sourceTexture")?;
+    let src_tex = lookup_texture(
+        proc,
+        u32_le(pay, 0)?,
+        "blit302.sourceTexture",
+        &mut report.gpu_touched_textures,
+    )?;
     let dst_ref = u32_le(pay, 4)?;
     let dst_buf = lookup_buffer(
         proc,
@@ -161,9 +171,19 @@ fn blit_tex_to_tex(
             ));
         }
     }
-    let src_tex = lookup_texture(proc, u32_le(pay, 0)?, "blit303.sourceTexture")?;
+    let src_tex = lookup_texture(
+        proc,
+        u32_le(pay, 0)?,
+        "blit303.sourceTexture",
+        &mut report.gpu_touched_textures,
+    )?;
     let dst_tex_ref = u32_le(pay, 4)?;
-    let dst_tex = lookup_texture(proc, dst_tex_ref, "blit303.destinationTexture")?;
+    let dst_tex = lookup_texture(
+        proc,
+        dst_tex_ref,
+        "blit303.destinationTexture",
+        &mut report.gpu_touched_textures,
+    )?;
     let from = TexturePlace {
         origin: read_u64_triple_u32(pay, 8, "blit303.sourceOrigin")?,
         slice: u32::from(u16_le(pay, 80)?),
@@ -189,9 +209,19 @@ fn blit_tex_slices(
     report: &mut ExecutionReport,
 ) -> Result<(), String> {
     require_len(pay, 20, cmd_id)?;
-    let src_tex = lookup_texture(proc, u32_le(pay, 0)?, "blit318.sourceTexture")?;
+    let src_tex = lookup_texture(
+        proc,
+        u32_le(pay, 0)?,
+        "blit318.sourceTexture",
+        &mut report.gpu_touched_textures,
+    )?;
     let dst_tex_ref = u32_le(pay, 4)?;
-    let dst_tex = lookup_texture(proc, dst_tex_ref, "blit318.destinationTexture")?;
+    let dst_tex = lookup_texture(
+        proc,
+        dst_tex_ref,
+        "blit318.destinationTexture",
+        &mut report.gpu_touched_textures,
+    )?;
     let (src_slice, src_level) = (u32::from(u16_le(pay, 8)?), u32::from(u16_le(pay, 10)?));
     let (dst_slice, dst_level) = (u32::from(u16_le(pay, 12)?), u32::from(u16_le(pay, 14)?));
     let (slice_count, level_count) = (u32::from(u16_le(pay, 16)?), u32::from(u16_le(pay, 18)?));
@@ -254,7 +284,12 @@ fn execute_command(
         307 => {
             require_len(pay, 4, cmd_id)?;
             let tex_ref = u32_le(pay, 0)?;
-            let tex = lookup_texture(proc, tex_ref, "blit307.texture")?;
+            let tex = lookup_texture(
+                proc,
+                tex_ref,
+                "blit307.texture",
+                &mut report.gpu_touched_textures,
+            )?;
             enc.generate_mipmaps(tex)
                 .map_err(|e| format!("cmd 307 generate_mipmaps failed: {e}"))?;
             report.gpu_written_textures.push(tex_ref);
@@ -262,7 +297,12 @@ fn execute_command(
         }
         308 | 309 => {
             require_len(pay, 4, cmd_id)?;
-            let _ = lookup_texture(proc, u32_le(pay, 0)?, "blitOptimize.texture")?;
+            let _ = lookup_texture(
+                proc,
+                u32_le(pay, 0)?,
+                "blitOptimize.texture",
+                &mut report.gpu_touched_textures,
+            )?;
             Ok(())
         }
         314 | 315 => blit_sync_resource(enc, proc, cmd_id, pay, report),
@@ -343,7 +383,12 @@ fn blit_sync_resource(
 ) -> Result<(), String> {
     if cmd_id == 315 {
         require_len(pay, 8, cmd_id)?;
-        let tex = lookup_texture(proc, u32_le(pay, 0)?, "blit315.texture")?;
+        let tex = lookup_texture(
+            proc,
+            u32_le(pay, 0)?,
+            "blit315.texture",
+            &mut report.gpu_touched_textures,
+        )?;
         return enc
             .synchronize_resource(Resource::Texture(tex))
             .map_err(|e| format!("cmd 315 synchronize_resource failed: {e}"));
@@ -357,6 +402,7 @@ fn blit_sync_resource(
         report.gpu_written_buffers.push(res_ref);
         Ok(())
     } else if let Some(tex) = proc.textures.get(&res_ref) {
+        report.gpu_touched_textures.push(res_ref);
         enc.synchronize_resource(Resource::Texture(&tex.texture))
             .map_err(|e| format!("cmd 314 synchronize_resource(texture) failed: {e}"))
     } else {

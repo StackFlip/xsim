@@ -154,6 +154,7 @@ fn exec_use_resources(
                     .use_resource(Resource::Texture(&hosted.texture), u)
                     .map_err(|e| format!("cmd 135 use_resource(texture {res_ref}): {e}"))?;
             }
+            report.gpu_touched_textures.push(res_ref);
             if writes {
                 report.gpu_written_textures.push(res_ref);
             }
@@ -253,7 +254,12 @@ fn exec_compute_bindings(
                 .map_err(|e| format!("cmd 205 slot {slot}: {e}"))
         }),
         206 => for_each_texture_binding(cmd_id, pay, |slot, tex_ref| {
-            let tex = opt_texture(proc, tex_ref, "compute.setTextures")?;
+            let tex = opt_texture(
+                proc,
+                tex_ref,
+                "compute.setTextures",
+                &mut report.gpu_touched_textures,
+            )?;
             state
                 .enc
                 .set_texture(tex, slot)
