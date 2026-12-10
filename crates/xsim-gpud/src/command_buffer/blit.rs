@@ -34,7 +34,6 @@ pub(super) fn execute_block(
     active: &mut Option<ActiveEncoder>,
     report: &mut ExecutionReport,
 ) -> Result<(), String> {
-    let ctx = format!("blit seg {seg_idx}");
     let mut boff = 0usize;
 
     let mut enc = if is_continuation {
@@ -42,29 +41,31 @@ pub(super) fn execute_block(
             Some(ActiveEncoder::Blit(enc)) => enc,
             Some(_) => {
                 return Err(format!(
-                    "{ctx}: blit continuation conflicts with active encoder"
+                    "blit seg {seg_idx}: blit continuation conflicts with active encoder"
                 ));
             }
             None => {
                 return Err(format!(
-                    "{ctx}: blit continuation with no active blit encoder"
+                    "blit seg {seg_idx}: blit continuation with no active blit encoder"
                 ));
             }
         }
     } else {
         if active.is_some() {
             return Err(format!(
-                "{ctx}: previous encoder still open before new blit"
+                "blit seg {seg_idx}: previous encoder still open before new blit"
             ));
         }
         report.passes += 1;
         Box::new(
             cb.blit_command_encoder()
-                .map_err(|e| format!("{ctx}: blit_command_encoder failed: {e}"))?,
+                .map_err(|e| format!("blit seg {seg_idx}: blit_command_encoder failed: {e}"))?,
         )
     };
 
-    while let Some((cmd_id, pay)) = next_command(block, &mut boff, &ctx)? {
+    while let Some((cmd_id, pay)) =
+        next_command(block, &mut boff, || format!("blit seg {seg_idx}"))?
+    {
         execute_command(&mut enc, proc, cmd_id, pay, report)?;
     }
 

@@ -282,53 +282,6 @@ static int load_apple(struct AppleSFB *api, const char *path)
              api->swapchain && api->error && api->reply && api->deallocate && api->header) ? -1 : 0;
 }
 
-static void send_present_callback(const struct AppleSFB *api,
-                                  const unsigned char session[16],
-                                  uint32_t callbackPort,
-                                  uint32_t swapchainID,
-                                  uint64_t orig_seq,
-                                  uint64_t orig_timestamp,
-                                  long refresh_centihz,
-                                  uint64_t *vsync_anchor_ns,
-                                  int traceOrigin)
-{
-    if (!api->presentCallback || !callbackPort || !swapchainID) return;
-    void *cb_msg = api->create(12, session);
-    if (!cb_msg) return;
-    uint64_t now_ns = mach_absolute_time();
-    uint64_t base_ns = orig_timestamp > now_ns ? orig_timestamp : now_ns;
-    uint64_t period_ns = refresh_centihz > 0
-        ? (100000000000ULL / (uint64_t)refresh_centihz)
-        : 16666667ULL;
-    uint64_t anchor = (vsync_anchor_ns && *vsync_anchor_ns) ? *vsync_anchor_ns : base_ns;
-    if (vsync_anchor_ns && !*vsync_anchor_ns) *vsync_anchor_ns = anchor;
-    uint64_t diff = base_ns >= anchor ? (base_ns - anchor) : 0ULL;
-    uint64_t ticks = (diff + period_ns - 1ULL) / period_ns;
-    uint64_t present_ns = anchor + ticks * period_ns;
-    uint64_t deadline_ns = present_ns + period_ns;
-    unsigned char cb28[28];
-    xsim_write_u64(cb28 + 0, orig_seq);
-    xsim_write_u64(cb28 + 8, present_ns);
-    xsim_write_u64(cb28 + 16, deadline_ns);
-    xsim_write_u32(cb28 + 24, swapchainID);
-    api->presentCallback(cb_msg, cb28);
-    unsigned char *hdr = (unsigned char *)(uintptr_t)api->header(cb_msg);
-    /* _simFramebufferMessageSendOneShot header layout (complex | COPY_SEND). */
-    xsim_write_u32(hdr + 0, 0x80000013u);
-    xsim_write_u32(hdr + 8, callbackPort);
-    xsim_write_u32(hdr + 12, 0);
-    uint32_t msg_size = xsim_read_u32(hdr + 4);
-    /* MACH_SEND_MSG (0x1) | MACH_SEND_TIMEOUT (0x10), 100 ms timeout. */
-    int rc = mach_msg(hdr, 0x11u, msg_size, 0, 0, 100, 0);
-    if (rc != 0 || traceOrigin) {
-        printf("SFB present callback: port=%u swapchain=%u seq=%llu present_ns=%llu deadline_ns=%llu rc=0x%x\n",
-               callbackPort, swapchainID, (unsigned long long)orig_seq,
-               (unsigned long long)present_ns, (unsigned long long)deadline_ns, (unsigned)rc);
-        fflush(0);
-    }
-    api->deallocate(cb_msg, 0, 1);
-}
-
 /* XNU ipc_right_check adds the notification's reference when it converts a
  * send right to a dead name (osfmk/ipc/ipc_right.c:704-735). Query the actual
  * right before releasing it, including when a check-in beats the notification
@@ -425,6 +378,10 @@ struct SFBClient {
     unsigned surface_cache_next;
     uint64_t vsync_anchor_ns;
     int gpud_seeded;
+    unsigned char cached_cb_buf[512] __attribute__((aligned(8)));
+    uint32_t cached_cb_size;
+    uint32_t cached_cb_payload_off;
+    int cached_cb_valid;
 };
 
 static void clear_surface_cache(struct SFBClient *client)
@@ -438,6 +395,90 @@ static void clear_surface_cache(struct SFBClient *client)
     }
     client->surface_cache_next = 0;
     client->gpud_seeded = 0;
+    client->cached_cb_valid = 0;
+    client->cached_cb_size = 0;
+    client->cached_cb_payload_off = 0;
+}
+
+static void send_present_callback(const struct AppleSFB *api,
+                                  struct SFBClient *client,
+                                  uint64_t orig_seq,
+                                  uint64_t orig_timestamp,
+                                  long refresh_centihz,
+                                  int traceOrigin)
+{
+    if (!client || !api->presentCallback || !client->callbackPort || !client->swapchainID) return;
+    uint32_t callbackPort = client->callbackPort;
+    uint32_t swapchainID = client->swapchainID;
+    uint64_t now_ns = mach_absolute_time();
+    uint64_t base_ns = orig_timestamp > now_ns ? orig_timestamp : now_ns;
+    uint64_t period_ns = refresh_centihz > 0
+        ? (100000000000ULL / (uint64_t)refresh_centihz)
+        : 16666667ULL;
+    uint64_t anchor = client->vsync_anchor_ns ? client->vsync_anchor_ns : base_ns;
+    if (!client->vsync_anchor_ns) client->vsync_anchor_ns = anchor;
+    uint64_t diff = base_ns >= anchor ? (base_ns - anchor) : 0ULL;
+    uint64_t ticks = (diff + period_ns - 1ULL) / period_ns;
+    uint64_t present_ns = anchor + ticks * period_ns;
+    uint64_t deadline_ns = present_ns + period_ns;
+    unsigned char cb28[28];
+    xsim_write_u64(cb28 + 0, orig_seq);
+    xsim_write_u64(cb28 + 8, present_ns);
+    xsim_write_u64(cb28 + 16, deadline_ns);
+    xsim_write_u32(cb28 + 24, swapchainID);
+
+    int rc = 0;
+    if (client->cached_cb_valid && client->cached_cb_size >= 24u &&
+        client->cached_cb_payload_off + 28u <= client->cached_cb_size) {
+        unsigned char *hdr = client->cached_cb_buf;
+        xsim_write_u32(hdr + 0, 0x80000013u);
+        xsim_write_u32(hdr + 8, callbackPort);
+        xsim_write_u32(hdr + 12, 0);
+        memcpy(hdr + client->cached_cb_payload_off, cb28, sizeof(cb28));
+        /* MACH_SEND_MSG (0x1) | MACH_SEND_TIMEOUT (0x10), 100 ms timeout. */
+        rc = mach_msg(hdr, 0x11u, client->cached_cb_size, 0, 0, 100, 0);
+    } else {
+        void *cb_msg = api->create(12, client->session);
+        if (!cb_msg) return;
+        api->presentCallback(cb_msg, cb28);
+        unsigned char *hdr = (unsigned char *)(uintptr_t)api->header(cb_msg);
+        /* _simFramebufferMessageSendOneShot header layout (complex | COPY_SEND). */
+        xsim_write_u32(hdr + 0, 0x80000013u);
+        xsim_write_u32(hdr + 8, callbackPort);
+        xsim_write_u32(hdr + 12, 0);
+        uint32_t msg_size = xsim_read_u32(hdr + 4);
+        if (msg_size >= 52u && msg_size <= sizeof(client->cached_cb_buf)) {
+            unsigned hits = 0u;
+            uint32_t found_off = 0u;
+            for (uint32_t off = 24u; off + 28u <= msg_size; ++off) {
+                if (hdr[off] == cb28[0] && hdr[off + 8] == cb28[8]) {
+                    int eq = 1;
+                    for (uint32_t k = 0; k < 28u; ++k) {
+                        if (hdr[off + k] != cb28[k]) { eq = 0; break; }
+                    }
+                    if (eq) {
+                        found_off = off;
+                        hits++;
+                    }
+                }
+            }
+            if (hits == 1u) {
+                memcpy(client->cached_cb_buf, hdr, msg_size);
+                client->cached_cb_size = msg_size;
+                client->cached_cb_payload_off = found_off;
+                client->cached_cb_valid = 1;
+            }
+        }
+        /* MACH_SEND_MSG (0x1) | MACH_SEND_TIMEOUT (0x10), 100 ms timeout. */
+        rc = mach_msg(hdr, 0x11u, msg_size, 0, 0, 100, 0);
+        api->deallocate(cb_msg, 0, 1);
+    }
+    if (rc != 0 || traceOrigin) {
+        printf("SFB present callback: port=%u swapchain=%u seq=%llu present_ns=%llu deadline_ns=%llu rc=0x%x\n",
+               callbackPort, swapchainID, (unsigned long long)orig_seq,
+               (unsigned long long)present_ns, (unsigned long long)deadline_ns, (unsigned)rc);
+        fflush(0);
+    }
 }
 
 static void cleanup_all_clients(struct SFBClient *clients)
@@ -898,9 +939,8 @@ int main(int argc, char **argv)
     }
     if (presentations && client && client->callbackPort && client->swapchainID) {
         uint64_t tCb0 = frameTrace ? xsim_now_mono_us() : 0;
-        send_present_callback(&api, client->session, client->callbackPort, client->swapchainID,
-                              origin.original_sequence, origin.timestamp, refresh,
-                              &client->vsync_anchor_ns, traceOrigin);
+        send_present_callback(&api, client, origin.original_sequence,
+                              origin.timestamp, refresh, traceOrigin);
         if (frameTrace) cbUs = xsim_us_diff(tCb0, xsim_now_mono_us());
     }
     if (frameTrace && presentations) {

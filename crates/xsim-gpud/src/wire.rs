@@ -39,6 +39,33 @@ pub fn slice_checked<'a>(
     })
 }
 
+/// Read an explicit byte slice `[start..end]` with lazy error context.
+///
+/// # Errors
+/// Returns an error if `start..end` overflows or exceeds `bytes.len()`.
+#[inline]
+pub fn slice_checked_lazy<F>(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    ctx: F,
+) -> Result<&[u8], String>
+where
+    F: FnOnce() -> String,
+{
+    if end < start {
+        return Err(format!("{}: inverted slice bounds {start}..{end}", ctx()));
+    }
+    bytes.get(start..end).ok_or_else(|| {
+        format!(
+            "{}: need bytes {start}..{end}, buffer len {}",
+            ctx(),
+            bytes.len()
+        )
+    })
+}
+
+#[inline]
 fn read_array<const N: usize>(bytes: &[u8], off: usize) -> Result<[u8; N], String> {
     let end = off
         .checked_add(N)
@@ -54,6 +81,7 @@ fn read_array<const N: usize>(bytes: &[u8], off: usize) -> Result<[u8; N], Strin
 ///
 /// # Errors
 /// Returns an error if `off..off + 2` is out of bounds.
+#[inline]
 pub fn u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
     read_array::<2>(bytes, off).map(u16::from_le_bytes)
 }
@@ -62,6 +90,7 @@ pub fn u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
 ///
 /// # Errors
 /// Returns an error if `off..off + 2` is out of bounds.
+#[inline]
 pub fn i16_le(bytes: &[u8], off: usize) -> Result<i16, String> {
     read_array::<2>(bytes, off).map(i16::from_le_bytes)
 }
@@ -70,6 +99,7 @@ pub fn i16_le(bytes: &[u8], off: usize) -> Result<i16, String> {
 ///
 /// # Errors
 /// Returns an error if `off..off + 4` is out of bounds.
+#[inline]
 pub fn u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
     read_array::<4>(bytes, off).map(u32::from_le_bytes)
 }
@@ -78,6 +108,7 @@ pub fn u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
 ///
 /// # Errors
 /// Returns an error if `off..off + 8` is out of bounds.
+#[inline]
 pub fn u64_le(bytes: &[u8], off: usize) -> Result<u64, String> {
     read_array::<8>(bytes, off).map(u64::from_le_bytes)
 }
@@ -86,6 +117,7 @@ pub fn u64_le(bytes: &[u8], off: usize) -> Result<u64, String> {
 ///
 /// # Errors
 /// Returns an error if `off..off + 8` is out of bounds.
+#[inline]
 pub fn i64_le(bytes: &[u8], off: usize) -> Result<i64, String> {
     read_array::<8>(bytes, off).map(i64::from_le_bytes)
 }
@@ -94,6 +126,7 @@ pub fn i64_le(bytes: &[u8], off: usize) -> Result<i64, String> {
 ///
 /// # Errors
 /// Returns an error if `off..off + 4` is out of bounds.
+#[inline]
 pub fn f32_le(bytes: &[u8], off: usize) -> Result<f32, String> {
     read_array::<4>(bytes, off).map(f32::from_le_bytes)
 }
@@ -102,6 +135,7 @@ pub fn f32_le(bytes: &[u8], off: usize) -> Result<f32, String> {
 ///
 /// # Errors
 /// Returns an error if `off..off + 8` is out of bounds.
+#[inline]
 pub fn f64_le(bytes: &[u8], off: usize) -> Result<f64, String> {
     read_array::<8>(bytes, off).map(f64::from_le_bytes)
 }

@@ -122,6 +122,7 @@ pub(crate) struct HostedBuffer {
     pub(crate) buffer: Buffer,
     pub(crate) block: Block,
     pub(crate) guest_shmem: Option<MmapShared>,
+    pub(crate) host_imported: bool,
     pub(crate) last_shmem_hash: Option<(u64, u64)>,
     pub(crate) options: u64,
 }
@@ -129,6 +130,10 @@ pub(crate) struct HostedBuffer {
 impl HostedBuffer {
     pub(crate) const fn has_guest_shmem(&self) -> bool {
         self.guest_shmem.is_some()
+    }
+
+    pub(crate) const fn needs_gpu_write_drain(&self) -> bool {
+        self.host_imported || self.guest_shmem.is_some()
     }
 
     pub(crate) fn shmem_prefix(&self) -> Result<Option<&[u8]>, String> {
@@ -179,6 +184,9 @@ impl HostedBuffer {
     }
 
     pub(crate) fn sync_to_guest_shmem(&mut self) -> Result<usize, String> {
+        if self.host_imported {
+            return Ok(0);
+        }
         let len = usize::try_from(self.buffer.length())
             .map_err(|_| format!("buffer length {} overflows usize", self.buffer.length()))?;
         let Some(shmem) = self.guest_shmem.as_mut() else {

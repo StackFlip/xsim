@@ -10,7 +10,7 @@ use metal2vulkan_runtime::{
 };
 
 use crate::backend::ProcessState;
-use crate::wire::{slice_checked, u32_le};
+use crate::wire::{slice_checked, slice_checked_lazy, u32_le};
 
 /// Counts and GPU-written/touched resources accumulated across one submitted command buffer.
 #[derive(Debug, Default)]
@@ -23,6 +23,21 @@ pub(crate) struct ExecutionReport {
     pub gpu_written_buffers: Vec<u32>,
     pub gpu_touched_textures: Vec<u32>,
     pub gpu_written_textures: Vec<u32>,
+}
+
+impl ExecutionReport {
+    pub(crate) fn with_segment_hint(segment_count: usize) -> Self {
+        Self {
+            passes: 0,
+            draws: 0,
+            blits: 0,
+            dispatches: 0,
+            gpu_touched_buffers: Vec::with_capacity(segment_count.saturating_mul(2).clamp(8, 64)),
+            gpu_written_buffers: Vec::with_capacity(4),
+            gpu_touched_textures: Vec::with_capacity(segment_count.saturating_mul(2).clamp(8, 64)),
+            gpu_written_textures: Vec::with_capacity(segment_count.clamp(4, 32)),
+        }
+    }
 }
 
 pub(crate) struct ActiveRenderEncoder {
@@ -152,7 +167,9 @@ fn collect_segment_ref_ids(seg: &[u8], refs: &mut Vec<u32>) -> Result<(), ()> {
     }
     let block = slice_checked(seg, 8, used_bytes, "refs").map_err(|_| ())?;
     let mut off = 0usize;
-    while let Some((cmd_id, pay)) = next_command(block, &mut off, "refs").map_err(|_| ())? {
+    while let Some((cmd_id, pay)) =
+        next_command(block, &mut off, || "refs".to_owned()).map_err(|_| ())?
+    {
         if enc_type == 0 {
             collect_render_cmd_refs(cmd_id, pay, refs)?;
         } else {
@@ -231,7 +248,7 @@ pub(crate) fn collect_render_pipeline_refs(segment_count: usize, payload: &[u8])
 
 fn collect_block_render_pipeline_refs(block: &[u8], refs: &mut Vec<u32>) {
     let mut off = 0usize;
-    while let Ok(Some((cmd_id, pay))) = next_command(block, &mut off, "scan") {
+    while let Ok(Some((cmd_id, pay))) = next_command(block, &mut off, || "scan".to_owned()) {
         if cmd_id == 116
             && pay.len() >= 4
             && let Ok(pipe_ref) = u32_le(pay, 0)
@@ -262,7 +279,7 @@ pub(crate) fn execute_segments(
         ));
     }
 
-    let mut report = ExecutionReport::default();
+    let mut report = ExecutionReport::with_segment_hint(segment_count);
     let mut active: Option<ActiveEncoder> = None;
     let mut pay_off = 0usize;
 
@@ -272,12 +289,9 @@ pub(crate) fn execute_segments(
         let seg_end = pay_off
             .checked_add(seg_len)
             .ok_or_else(|| format!("submit_command_buffer: segment {seg_idx} length overflow"))?;
-        let seg = slice_checked(
-            payload,
-            pay_off,
-            seg_end,
-            &format!("submit_command_buffer seg {seg_idx}"),
-        )?;
+        let seg = slice_checked_lazy(payload, pay_off, seg_end, || {
+            format!("submit_command_buffer seg {seg_idx}")
+        })?;
         pay_off = seg_end;
         execute_segment_blocks(cb, proc, seg_idx, seg, &mut active, &mut report)?;
     }
@@ -332,7 +346,7 @@ fn execute_segment_blocks(
             seg.len()
         ));
     }
-    let block = slice_checked(seg, 8, used_bytes, &format!("segment {seg_idx} block"))?;
+    let block = slice_checked_lazy(seg, 8, used_bytes, || format!("segment {seg_idx} block"))?;
 
     match encoder_type {
         0 => render::execute_block(
@@ -369,17 +383,22 @@ fn execute_segment_blocks(
     }
 }
 
-pub(crate) fn next_command<'a>(
+#[inline]
+pub(crate) fn next_command<'a, F>(
     block: &'a [u8],
     off: &mut usize,
-    ctx: &str,
-) -> Result<Option<(u32, &'a [u8])>, String> {
+    ctx: F,
+) -> Result<Option<(u32, &'a [u8])>, String>
+where
+    F: Fn() -> String,
+{
     if *off == block.len() {
         return Ok(None);
     }
     if *off + 8 > block.len() {
         return Err(format!(
-            "{ctx}: truncated command header at {off} (block len {})",
+            "{}: truncated command header at {off} (block len {})",
+            ctx(),
             block.len()
         ));
     }
@@ -387,13 +406,14 @@ pub(crate) fn next_command<'a>(
     let total_size = u32_le(block, *off + 4)? as usize;
     if total_size < 8 {
         return Err(format!(
-            "{ctx}: command {cmd_id} at {off} has invalid totalSize {total_size}"
+            "{}: command {cmd_id} at {off} has invalid totalSize {total_size}",
+            ctx()
         ));
     }
     let end = off
         .checked_add(total_size)
-        .ok_or_else(|| format!("{ctx}: command {cmd_id} totalSize overflow"))?;
-    let pay = slice_checked(block, *off + 8, end, &format!("{ctx}: cmd {cmd_id}"))?;
+        .ok_or_else(|| format!("{}: command {cmd_id} totalSize overflow", ctx()))?;
+    let pay = slice_checked_lazy(block, *off + 8, end, || format!("{}: cmd {cmd_id}", ctx()))?;
     *off = end;
     Ok(Some((cmd_id, pay)))
 }

@@ -258,7 +258,6 @@ pub(super) fn execute_block(
     active: &mut Option<ActiveEncoder>,
     report: &mut ExecutionReport,
 ) -> Result<(), String> {
-    let ctx = format!("render seg {seg_idx}");
     let mut boff = 0usize;
 
     let mut state = if is_continuation {
@@ -266,34 +265,38 @@ pub(super) fn execute_block(
             Some(ActiveEncoder::Render(state)) => state,
             Some(_) => {
                 return Err(format!(
-                    "{ctx}: render continuation conflicts with active encoder"
+                    "render seg {seg_idx}: render continuation conflicts with active encoder"
                 ));
             }
             None => {
                 return Err(format!(
-                    "{ctx}: render continuation with no active render encoder"
+                    "render seg {seg_idx}: render continuation with no active render encoder"
                 ));
             }
         }
     } else {
         if active.is_some() {
             return Err(format!(
-                "{ctx}: previous encoder still open before new render"
+                "render seg {seg_idx}: previous encoder still open before new render"
             ));
         }
-        let Some((cmd_id, pay)) = next_command(block, &mut boff, &ctx)? else {
+        let Some((cmd_id, pay)) =
+            next_command(block, &mut boff, || format!("render seg {seg_idx}"))?
+        else {
             return Err(format!(
-                "{ctx}: non-continuation render block missing cmd 26 header"
+                "render seg {seg_idx}: non-continuation render block missing cmd 26 header"
             ));
         };
         if cmd_id != 26 {
-            return Err(format!("{ctx}: must start with cmd 26, got {cmd_id}"));
+            return Err(format!(
+                "render seg {seg_idx}: must start with cmd 26, got {cmd_id}"
+            ));
         }
         let (rp_desc, vis_buf_ref) = decode_render_pass_descriptor(pay, proc, report)?;
         report.passes += 1;
         let enc = cb
             .render_command_encoder(&rp_desc)
-            .map_err(|e| format!("{ctx}: render_command_encoder failed: {e}"))?;
+            .map_err(|e| format!("render seg {seg_idx}: render_command_encoder failed: {e}"))?;
         Box::new(ActiveRenderEncoder {
             enc,
             vis_buf_ref,
@@ -302,7 +305,9 @@ pub(super) fn execute_block(
         })
     };
 
-    while let Some((cmd_id, pay)) = next_command(block, &mut boff, &ctx)? {
+    while let Some((cmd_id, pay)) =
+        next_command(block, &mut boff, || format!("render seg {seg_idx}"))?
+    {
         execute_command(&mut state, proc, cmd_id, pay, report)?;
     }
 

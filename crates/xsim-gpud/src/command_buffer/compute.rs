@@ -29,7 +29,6 @@ pub(super) fn execute_block(
     active: &mut Option<ActiveEncoder>,
     report: &mut ExecutionReport,
 ) -> Result<(), String> {
-    let ctx = format!("compute seg {seg_idx}");
     let mut boff = 0usize;
 
     let mut state = if is_continuation {
@@ -37,25 +36,25 @@ pub(super) fn execute_block(
             Some(ActiveEncoder::Compute(state)) => state,
             Some(_) => {
                 return Err(format!(
-                    "{ctx}: compute continuation conflicts with active encoder"
+                    "compute seg {seg_idx}: compute continuation conflicts with active encoder"
                 ));
             }
             None => {
                 return Err(format!(
-                    "{ctx}: compute continuation with no active compute encoder"
+                    "compute seg {seg_idx}: compute continuation with no active compute encoder"
                 ));
             }
         }
     } else {
         if active.is_some() {
             return Err(format!(
-                "{ctx}: previous encoder still open before new compute"
+                "compute seg {seg_idx}: previous encoder still open before new compute"
             ));
         }
         report.passes += 1;
         let enc = cb
             .compute_command_encoder(DispatchType::Serial)
-            .map_err(|e| format!("{ctx}: compute_command_encoder failed: {e}"))?;
+            .map_err(|e| format!("compute seg {seg_idx}: compute_command_encoder failed: {e}"))?;
         Box::new(ActiveComputeEncoder {
             enc,
             pipeline_ref: None,
@@ -64,7 +63,9 @@ pub(super) fn execute_block(
         })
     };
 
-    while let Some((cmd_id, pay)) = next_command(block, &mut boff, &ctx)? {
+    while let Some((cmd_id, pay)) =
+        next_command(block, &mut boff, || format!("compute seg {seg_idx}"))?
+    {
         execute_command(&mut state, proc, cmd_id, pay, report)?;
     }
 

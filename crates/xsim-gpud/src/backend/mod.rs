@@ -6,10 +6,11 @@ mod state;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -17,9 +18,10 @@ use ash::vk;
 use metal2vulkan::library::{Function, FunctionStage, Library};
 use metal2vulkan_runtime::{
     Buffer, CommandBuffer, CommandBufferStatus, ComputePipelineDescriptor, ComputePipelineState,
-    Device, DeviceOptions, HostBytes, IndexClass, Instance, MAX_BUFFER_LENGTH, MemoryClass,
-    PhysicalDevice, PixelFormat, Region, RenderPipelineDescriptor, RenderPipelineState,
-    StorageMode, Texture, TextureDescriptor, TextureLevelQuery, TextureType, TextureUsage,
+    Device, DeviceOptions, Error as RuntimeError, HostBytes, IndexClass, Instance, Limit,
+    MAX_BUFFER_LENGTH, MemoryClass, PhysicalDevice, PixelFormat, Region, RenderPipelineDescriptor,
+    RenderPipelineState, StorageMode, Texture, TextureDescriptor, TextureLevelQuery, TextureType,
+    TextureUsage,
 };
 
 pub(crate) use finisher::PipelineFinisher;
@@ -61,7 +63,11 @@ pub struct SubmitResult {
     pub encode_us: u64,
     pub wait_us: u64,
     pub sync_out_us: u64,
+    pub prep_us: u64,
 }
+
+const MIN_HOST_IMPORT_BYTES: u64 = 16 * 1024;
+const MAX_LIVE_HOST_IMPORTS: usize = 512;
 
 /// Score candidate Vulkan physical device against caller's `BackendPreference`.
 #[must_use]
@@ -122,6 +128,7 @@ pub(crate) struct PreparedSubmit {
     pub(crate) pending_cbs: Vec<CommandBuffer>,
     pub(crate) dirty_shmem: Vec<DirtyShmemEntry>,
     pub(crate) deferred: DeferredReleases,
+    pub(crate) prep_us: u64,
 }
 
 impl PreparedSubmit {
@@ -142,6 +149,7 @@ pub(crate) struct PendingSyncWriteback {
     pub(crate) sync_in_us: u64,
     pub(crate) encode_us: u64,
     pub(crate) prior_wait_us: u64,
+    pub(crate) prep_us: u64,
 }
 
 pub(crate) enum SubmitStepOutcome {
@@ -229,6 +237,8 @@ pub struct VulkanHost {
     summary: DeviceSummary,
     max_in_flight: usize,
     next_process_ref: u64,
+    host_import_enabled: AtomicBool,
+    live_host_imports: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for VulkanHost {
@@ -384,6 +394,8 @@ impl VulkanHost {
             summary,
             max_in_flight: usize::from(max_in_flight),
             next_process_ref: 1,
+            host_import_enabled: AtomicBool::new(true),
+            live_host_imports: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -618,7 +630,7 @@ impl VulkanHost {
         mapped_len: u64,
         shmem_fd: Option<OwnedFd>,
         inline_bytes: &[u8],
-    ) -> Result<(u32, &'static str), String> {
+    ) -> Result<(u32, Cow<'static, str>), String> {
         if length == 0 || length > MAX_BUFFER_LENGTH {
             return Err(format!(
                 "new_buffer: length {length} outside 1..={MAX_BUFFER_LENGTH}"
@@ -649,10 +661,11 @@ impl VulkanHost {
                         buffer,
                         block,
                         guest_shmem: None,
+                        host_imported: false,
                         last_shmem_hash: None,
                         options,
                     },
-                    "private",
+                    Cow::Borrowed("private"),
                 )
             }
             _ => return Err(format!("Unsupported storageMode {storage_mode}")),
@@ -666,6 +679,132 @@ impl VulkanHost {
         Ok((ref_id, hosted.1))
     }
 
+    fn reserve_host_import_slot(&self) -> bool {
+        if !self.host_import_enabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.live_host_imports
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                (cur < MAX_LIVE_HOST_IMPORTS).then_some(cur + 1)
+            })
+            .is_ok()
+    }
+
+    fn try_host_import_shmem(
+        &self,
+        fd: &OwnedFd,
+        length: u64,
+        options: u64,
+        mapped_len: u64,
+    ) -> Result<Result<HostedBuffer, (MmapShared, String)>, String> {
+        let mmap = MmapShared::open(fd, mapped_len, length)?;
+        let import_len = u64::try_from(mmap.len())
+            .map_err(|_| format!("new_buffer: shmem len {} overflows u64", mmap.len()))?;
+        let Some(base_ptr) = mmap.as_non_null() else {
+            return Ok(Err((mmap, "null_mmap_ptr".to_owned())));
+        };
+        if import_len < MIN_HOST_IMPORT_BYTES || !self.reserve_host_import_slot() {
+            return Ok(Err((mmap, String::new())));
+        }
+        let shared = Arc::new(mmap);
+        let release_ref = Arc::clone(&shared);
+        let counter = Arc::clone(&self.live_host_imports);
+        let release: Box<dyn FnOnce() + Send> = Box::new(move || {
+            counter.fetch_sub(1, Ordering::Relaxed);
+            drop(release_ref);
+        });
+        // SAFETY: `base_ptr` covers `import_len` writable/readable shared mmap bytes inside `shared`,
+        // kept live inside `release` until `vkFreeMemory` runs on the block-maker thread.
+        let imported = unsafe {
+            self.device
+                .import_host_memory(base_ptr, import_len, Some(release))
+        };
+        match imported {
+            Ok((block, _mem_type)) => {
+                drop(shared);
+                let buffer = self
+                    .device
+                    .new_buffer(block.id, 0, length, None)
+                    .map_err(|e| format!("new_buffer(HostImport, {length}) failed: {e}"))?;
+                Ok(Ok(HostedBuffer {
+                    buffer,
+                    block,
+                    guest_shmem: None,
+                    host_imported: true,
+                    last_shmem_hash: None,
+                    options,
+                }))
+            }
+            Err(err) => {
+                self.live_host_imports.fetch_sub(1, Ordering::Relaxed);
+                if matches!(
+                    err,
+                    RuntimeError::Limit(Limit::NoImport { .. } | Limit::ImportCoherence { .. })
+                ) {
+                    self.host_import_enabled.store(false, Ordering::Relaxed);
+                }
+                let recovered = Arc::into_inner(shared).ok_or_else(|| {
+                    "host import error left dangling shared mapping reference".to_owned()
+                })?;
+                Ok(Err((recovered, err.to_string())))
+            }
+        }
+    }
+
+    fn alloc_fd_shared_buffer(
+        &self,
+        fd: &OwnedFd,
+        length: u64,
+        options: u64,
+        mapped_len: u64,
+    ) -> Result<(HostedBuffer, Cow<'static, str>), String> {
+        let len_usize = usize::try_from(length)
+            .map_err(|_| format!("new_buffer: length {length} overflows usize"))?;
+        let mut mode_label: Cow<'static, str> = Cow::Borrowed("fd");
+        let mmap = match self.try_host_import_shmem(fd, length, options, mapped_len)? {
+            Ok(hosted) => return Ok((hosted, Cow::Borrowed("host_import"))),
+            Err((m, reason)) => {
+                if !reason.is_empty() {
+                    mode_label = Cow::Owned(format!("fd({reason})"));
+                }
+                m
+            }
+        };
+        let block = self
+            .device
+            .take_block(MemoryClass::Shared, length.max(4096))
+            .map_err(|e| format!("take_block(Shared) failed: {e}"))?;
+        let buffer = self
+            .device
+            .new_buffer(block.id, 0, length, Some(0))
+            .map_err(|e| format!("new_buffer(Shared, {length}) failed: {e}"))?;
+        let contents = buffer
+            .contents()
+            .ok_or_else(|| "Shared buffer unexpectedly has no host mapping".to_owned())?;
+        let prefix = mmap.as_slice().get(..len_usize).ok_or_else(|| {
+            format!(
+                "shmem len {} is smaller than buffer length {len_usize}",
+                mmap.len()
+            )
+        })?;
+        let init_hash = hash_shmem_128(prefix);
+        // SAFETY: `contents` points to `length` bytes of the Shared Vulkan buffer, disjoint from `mmap`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(prefix.as_ptr(), contents.as_ptr(), len_usize);
+        }
+        Ok((
+            HostedBuffer {
+                buffer,
+                block,
+                guest_shmem: Some(mmap),
+                host_imported: false,
+                last_shmem_hash: Some(init_hash),
+                options,
+            },
+            mode_label,
+        ))
+    }
+
     fn alloc_shared_buffer(
         &self,
         length: u64,
@@ -673,9 +812,12 @@ impl VulkanHost {
         mapped_len: u64,
         shmem_fd: Option<OwnedFd>,
         inline_bytes: &[u8],
-    ) -> Result<(HostedBuffer, &'static str), String> {
+    ) -> Result<(HostedBuffer, Cow<'static, str>), String> {
         if shmem_fd.is_some() && !inline_bytes.is_empty() {
             return Err("new_buffer: cannot specify both shmem_fd and inline_bytes".to_owned());
+        }
+        if let Some(fd) = shmem_fd {
+            return self.alloc_fd_shared_buffer(&fd, length, options, mapped_len);
         }
         let len_usize = usize::try_from(length)
             .map_err(|_| format!("new_buffer: length {length} overflows usize"))?;
@@ -687,33 +829,6 @@ impl VulkanHost {
             .device
             .new_buffer(block.id, 0, length, Some(0))
             .map_err(|e| format!("new_buffer(Shared, {length}) failed: {e}"))?;
-        if let Some(fd) = shmem_fd {
-            let mmap = MmapShared::open(&fd, mapped_len, length)?;
-            let contents = buffer
-                .contents()
-                .ok_or_else(|| "Shared buffer unexpectedly has no host mapping".to_owned())?;
-            let prefix = mmap.as_slice().get(..len_usize).ok_or_else(|| {
-                format!(
-                    "shmem len {} is smaller than buffer length {len_usize}",
-                    mmap.len()
-                )
-            })?;
-            let init_hash = hash_shmem_128(prefix);
-            // SAFETY: `contents` points to `length` bytes of the Shared Vulkan buffer, disjoint from `mmap`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(prefix.as_ptr(), contents.as_ptr(), len_usize);
-            }
-            return Ok((
-                HostedBuffer {
-                    buffer,
-                    block,
-                    guest_shmem: Some(mmap),
-                    last_shmem_hash: Some(init_hash),
-                    options,
-                },
-                "fd",
-            ));
-        }
         if !inline_bytes.is_empty() {
             let copy_len = inline_bytes.len().min(len_usize);
             let contents = buffer
@@ -728,10 +843,11 @@ impl VulkanHost {
                     buffer,
                     block,
                     guest_shmem: None,
+                    host_imported: false,
                     last_shmem_hash: None,
                     options,
                 },
-                "inline",
+                Cow::Borrowed("inline"),
             ));
         }
         Ok((
@@ -739,10 +855,11 @@ impl VulkanHost {
                 buffer,
                 block,
                 guest_shmem: None,
+                host_imported: false,
                 last_shmem_hash: None,
                 options,
             },
-            "zero",
+            Cow::Borrowed("zero"),
         ))
     }
 
@@ -1260,13 +1377,13 @@ impl VulkanHost {
         res
     }
 
-    /// Report whether `(process_ref, buffer_ref)` is backed by a guest `MmapShared`.
+    /// Report whether `(process_ref, buffer_ref)` requires GPU completion drain before guest shmem reads.
     #[must_use]
     pub(crate) fn is_guest_shmem_buffer(&self, process_ref: u64, buffer_ref: u32) -> bool {
         self.processes
             .get(&process_ref)
             .and_then(|proc| proc.buffers.get(&buffer_ref))
-            .is_some_and(HostedBuffer::has_guest_shmem)
+            .is_some_and(HostedBuffer::needs_gpu_write_drain)
     }
 
     /// Copy GPU buffer contents into its guest `MmapShared` mapping and refresh `last_shmem_hash`.
@@ -1352,6 +1469,7 @@ impl VulkanHost {
             async_shmem_writeback,
             &prep.dirty_shmem,
             wait_us,
+            prep.prep_us,
         )? {
             SubmitStepOutcome::Done(res, _) => Ok(res),
             SubmitStepOutcome::NeedSyncWriteback(wb) => {
@@ -1423,10 +1541,11 @@ impl VulkanHost {
         segment_count: usize,
         payload: &[u8],
     ) -> Result<PreparedSubmit, String> {
+        let t_prep = Instant::now();
         let mut reaped = DeferredReleases::default();
         let max_in_flight = self.max_in_flight;
         let device = &self.device;
-        let prep = {
+        let mut prep = {
             let proc = self
                 .processes
                 .get_mut(&process_ref)
@@ -1458,14 +1577,14 @@ impl VulkanHost {
                 pending_cbs,
                 dirty_shmem,
                 deferred,
+                prep_us: 0,
             }
         };
         let leftover = self.apply_deferred_releases_locked(reaped);
         if !leftover.is_empty() {
-            let mut out = prep;
-            out.deferred.pending_pipelines.extend(leftover);
-            return Ok(out);
+            prep.deferred.pending_pipelines.extend(leftover);
         }
+        prep.prep_us = u64::try_from(t_prep.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok(prep)
     }
 
@@ -1482,6 +1601,7 @@ impl VulkanHost {
         async_shmem_writeback: bool,
         dirty_shmem: &[DirtyShmemEntry],
         prior_wait_us: u64,
+        prep_us: u64,
     ) -> Result<SubmitStepOutcome, String> {
         let mut reaped = DeferredReleases::default();
         let sync_res = {
@@ -1494,7 +1614,13 @@ impl VulkanHost {
         };
         let leftover = self.apply_deferred_releases_locked(reaped);
         Self::drain_deferred_pipelines_unlocked(&self.sampler_indices, leftover);
-        self.commit_encoded_submit(process_ref, sync_res, async_shmem_writeback, prior_wait_us)
+        self.commit_encoded_submit(
+            process_ref,
+            sync_res,
+            async_shmem_writeback,
+            prior_wait_us,
+            prep_us,
+        )
     }
 
     fn commit_encoded_submit(
@@ -1508,6 +1634,7 @@ impl VulkanHost {
         ),
         async_shmem_writeback: bool,
         prior_wait_us: u64,
+        prep_us: u64,
     ) -> Result<SubmitStepOutcome, String> {
         let (cb, report, sync_in_us, encode_us) = sync_res;
         let proc = self
@@ -1528,7 +1655,7 @@ impl VulkanHost {
             && dedup_bufs.iter().any(|r| {
                 proc.buffers
                     .get(r)
-                    .is_some_and(HostedBuffer::has_guest_shmem)
+                    .is_some_and(HostedBuffer::needs_gpu_write_drain)
             });
         if sync_writeback {
             let (prior_cbs, prior_deferred) = proc.take_in_flight();
@@ -1542,6 +1669,7 @@ impl VulkanHost {
                 sync_in_us,
                 encode_us,
                 prior_wait_us,
+                prep_us,
             }));
         }
         let shmem_mask: Vec<bool> = dedup_bufs
@@ -1551,7 +1679,7 @@ impl VulkanHost {
                     && proc
                         .buffers
                         .get(&r)
-                        .is_some_and(HostedBuffer::has_guest_shmem)
+                        .is_some_and(HostedBuffer::needs_gpu_write_drain)
             })
             .collect();
         let submission = InFlightSubmission {
@@ -1570,7 +1698,7 @@ impl VulkanHost {
             submission,
             counts,
             dedup_tex,
-            (sync_in_us, encode_us),
+            (sync_in_us, encode_us, prep_us),
         )?;
         res.wait_us = res.wait_us.saturating_add(prior_wait_us);
         if !overflow_deferred.is_empty() {
@@ -1612,6 +1740,7 @@ impl VulkanHost {
             encode_us: wb.encode_us,
             wait_us,
             sync_out_us: 0,
+            prep_us: wb.prep_us,
         })
     }
 
@@ -2752,7 +2881,7 @@ fn delete_buffer_deferred(
     let Some(hosted) = proc.buffers.remove(&id) else {
         return false;
     };
-    if hosted.has_guest_shmem() {
+    if hosted.needs_gpu_write_drain() {
         let (cbs, d) = proc.take_in_flight_for_buffers(&[id], true);
         cbs_to_drain.extend(cbs);
         deferred.merge(d);
@@ -3040,9 +3169,9 @@ fn submit_pipelined(
     submission: InFlightSubmission,
     counts: [usize; 4],
     gpu_written_textures: Vec<u32>,
-    timings_us: (u64, u64),
+    timings_us: (u64, u64, u64),
 ) -> Result<(SubmitResult, DeferredReleases), String> {
-    let (sync_in_us, encode_us) = timings_us;
+    let (sync_in_us, encode_us, prep_us) = timings_us;
     let gpu_written_buffers = submission.written_buffers.clone();
     proc.in_flight.push_back(submission);
     let mut wait_us = 0u64;
@@ -3071,6 +3200,7 @@ fn submit_pipelined(
             encode_us,
             wait_us,
             sync_out_us: 0,
+            prep_us,
         },
         overflow_deferred,
     ))

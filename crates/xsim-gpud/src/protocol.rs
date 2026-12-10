@@ -651,6 +651,9 @@ impl fmt::Debug for MmapShared {
 
 // SAFETY: `MmapShared` exclusively owns the `mmap` range and `munmap` is safe from any thread.
 unsafe impl Send for MmapShared {}
+// SAFETY: `&MmapShared` only permits immutable slice reads or passing the fixed page-aligned base
+// pointer into synchronized Vulkan host-memory imports; mutable slices still require `&mut self`.
+unsafe impl Sync for MmapShared {}
 
 fn query_page_size_and_stat(fd: &OwnedFd, label: &str) -> Result<(u64, libc::stat), String> {
     // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
@@ -813,6 +816,11 @@ impl MmapShared {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    #[must_use]
+    pub const fn as_non_null(&self) -> Option<std::ptr::NonNull<u8>> {
+        std::ptr::NonNull::new(self.ptr.cast::<u8>())
     }
 
     #[must_use]

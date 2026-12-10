@@ -2052,3 +2052,74 @@ fn live_lavapipe_renames_read_only_dirty_buffer_and_stalls_written_buffer() {
     assert!(host.release_process(pref));
     assert!(host.shutdown());
 }
+
+#[test]
+fn live_lavapipe_handles_large_and_small_memfd_shared_buffers() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process();
+    let small_fd = crate::protocol::create_memfd_with_bytes("shm-small", &[0x5au8; 64], 4096);
+    let large_payload = vec![0xa5u8; 20480];
+    let large_fd = crate::protocol::create_memfd_with_bytes("shm-large", &large_payload, 20480);
+    let (small_ref, small_mode) = host
+        .new_buffer(pref, 64, 0, 4096, Some(small_fd), &[])
+        .expect("small buf");
+    let (large_ref, large_mode) = host
+        .new_buffer(pref, 20480, 0, 20480, Some(large_fd), &[])
+        .expect("large buf");
+    assert_eq!(small_mode, "fd");
+    assert!(
+        large_mode == "host_import" || large_mode.starts_with("fd"),
+        "unexpected large mode {large_mode}"
+    );
+    assert!(host.is_guest_shmem_buffer(pref, small_ref));
+    assert!(host.is_guest_shmem_buffer(pref, large_ref));
+    {
+        let proc = host.processes.get(&pref).expect("proc");
+        let small = proc.buffers.get(&small_ref).expect("small");
+        let large = proc.buffers.get(&large_ref).expect("large");
+        assert!(!small.host_imported);
+        if large_mode == "host_import" {
+            assert!(large.host_imported);
+            assert!(large.guest_shmem.is_none());
+            assert!(large.buffer.contents().is_some());
+        } else {
+            assert!(!large.host_imported);
+            assert!(large.guest_shmem.is_some());
+        }
+    }
+    let _ = host
+        .prepare_submit(pref, Some(&[small_ref, large_ref]), 0, &[])
+        .expect("prepare");
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}
+
+#[test]
+fn live_hardware_host_import_memfd_when_available() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Ok(mut host) = VulkanHost::open(None, BackendPreference::Hardware, 4, None, None) else {
+        return;
+    };
+    let pref = host.new_process();
+    let large_payload = vec![0x3cu8; 32768];
+    let large_fd = crate::protocol::create_memfd_with_bytes("hw-shm", &large_payload, 32768);
+    let (buf_ref, mode) = host
+        .new_buffer(pref, 32768, 0, 32768, Some(large_fd), &[])
+        .expect("hw large buf");
+    eprintln!("HW host import probe mode={mode}");
+    assert!(
+        mode == "host_import" || mode.starts_with("fd"),
+        "unexpected mode {mode}"
+    );
+    let _ = host
+        .prepare_submit(pref, Some(&[buf_ref]), 0, &[])
+        .expect("prepare");
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}

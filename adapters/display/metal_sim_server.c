@@ -143,6 +143,7 @@ struct ClientLane {
     unsigned char *writeback_scratch;
     size_t writeback_scratch_cap;
     uint32_t pending_writebacks;
+    uint32_t pending_lane_jobs;
 };
 
 #define MAX_LANE_SCRATCH_CACHE (32u * 1024u * 1024u)
@@ -255,6 +256,8 @@ static unsigned getbytes_dumps_written = 0;
 static unsigned iosurface_wb_dumps_written = 0;
 static struct ProcessPeers tracked_processes[MAX_TRACKED_PROCESSES];
 static struct TrackedBuffer tracked_buffers[MAX_TRACKED_BUFFERS];
+static size_t g_max_tracked_buf_slot = 0;
+static size_t g_active_tracked_buf_count = 0;
 static struct TrackedIosurfaceTexture tracked_iosurface_textures[MAX_TRACKED_IOSURFACE_TEXTURES];
 static size_t g_max_iosurface_slot = 0;
 
@@ -1100,7 +1103,7 @@ static void hash_buffer_128(const uint8_t *data, size_t len, uint64_t *out_lo, u
 static struct TrackedBuffer *find_tracked_buffer_locked(uint64_t process_ref, uint32_t buffer_ref)
 {
     if (!process_ref || !buffer_ref) return 0;
-    for (size_t i = 0; i < MAX_TRACKED_BUFFERS; ++i) {
+    for (size_t i = 0; i < g_max_tracked_buf_slot; ++i) {
         if (tracked_buffers[i].active &&
             tracked_buffers[i].process_ref == process_ref &&
             tracked_buffers[i].buffer_ref == buffer_ref) {
@@ -1145,6 +1148,8 @@ static int track_inline_buffer(uint64_t process_ref, uint32_t buffer_ref,
                 tracked_buffers[i].last_synced_len = 0;
                 tracked_buffers[i].has_synced = 0;
                 tracked_buffers[i].active = 1;
+                __atomic_add_fetch(&g_active_tracked_buf_count, 1u, __ATOMIC_RELEASE);
+                if (i + 1u > g_max_tracked_buf_slot) g_max_tracked_buf_slot = i + 1u;
                 rc = 0;
                 break;
             }
@@ -1166,7 +1171,7 @@ static void untrack_buffers(uint64_t process_ref, uint32_t buffer_ref, int match
         size_t batch = 0;
         int more = 0;
         os_unfair_lock_lock(&g_metal_lock);
-        for (size_t i = 0; i < MAX_TRACKED_BUFFERS; ++i) {
+        for (size_t i = 0; i < g_max_tracked_buf_slot; ++i) {
             if (tracked_buffers[i].active &&
                 tracked_buffers[i].process_ref == process_ref &&
                 (match_all || tracked_buffers[i].buffer_ref == buffer_ref)) {
@@ -1180,7 +1185,12 @@ static void untrack_buffers(uint64_t process_ref, uint32_t buffer_ref, int match
                     ++batch;
                 }
                 memset(&tracked_buffers[i], 0, sizeof(tracked_buffers[i]));
+                __atomic_sub_fetch(&g_active_tracked_buf_count, 1u, __ATOMIC_RELEASE);
             }
+        }
+        while (g_max_tracked_buf_slot > 0u &&
+               !tracked_buffers[g_max_tracked_buf_slot - 1u].active) {
+            g_max_tracked_buf_slot--;
         }
         os_unfair_lock_unlock(&g_metal_lock);
         for (size_t k = 0; k < batch; ++k) {
@@ -1446,6 +1456,7 @@ static struct ClientLane *acquire_client_lane(int pid)
     lane->writeback_scratch = 0;
     lane->writeback_scratch_cap = 0;
     lane->pending_writebacks = 0u;
+    lane->pending_lane_jobs = 0u;
     lane->client_pid = pid;
     lane->ref_count = 1u;
     lane->active = 1;
@@ -1462,6 +1473,13 @@ static void drain_lane_writebacks(struct ClientLane *lane)
 {
     if (!lane || !lane->writeback_queue) return;
     if (__atomic_load_n(&lane->pending_writebacks, __ATOMIC_ACQUIRE) == 0u) return;
+    dispatch_sync_f(lane->writeback_queue, 0, noop_sync_fn);
+}
+
+static void drain_lane_all_jobs(struct ClientLane *lane)
+{
+    if (!lane || !lane->writeback_queue) return;
+    if (__atomic_load_n(&lane->pending_lane_jobs, __ATOMIC_ACQUIRE) == 0u) return;
     dispatch_sync_f(lane->writeback_queue, 0, noop_sync_fn);
 }
 
@@ -1485,7 +1503,7 @@ static void release_client_lane(struct ClientLane *lane)
     }
     os_unfair_lock_unlock(&g_metal_lock);
     if (should_drain) {
-        drain_lane_writebacks(lane);
+        drain_lane_all_jobs(lane);
     }
     os_unfair_lock_lock(&g_metal_lock);
     if (lane->ref_count > 1u) {
@@ -1505,6 +1523,7 @@ static void release_client_lane(struct ClientLane *lane)
         lane->writeback_scratch = 0;
         lane->writeback_scratch_cap = 0;
         lane->pending_writebacks = 0u;
+        lane->pending_lane_jobs = 0u;
         lane->client_pid = 0;
         lane->ref_count = 0;
         lane->active = 0;
@@ -2976,6 +2995,8 @@ struct AsyncWritebackJob {
     uint64_t cb_status;
     uint64_t cb_error;
     int client_pid;
+    int send_100;
+    int counted_wb;
     size_t count;
     struct AsyncWritebackBuf bufs[MAX_ASYNC_WB_BUFS];
 };
@@ -3060,6 +3081,9 @@ static void run_async_writeback(void *ctx)
     struct AsyncWritebackJob *job = (struct AsyncWritebackJob *)ctx;
     uint64_t t_wb_0 = g_frame_trace ? xsim_now_mono_us() : 0;
     size_t bytes_out = 0;
+    if (job->send_100) {
+        send_command_buffer_status_msg(job->conn, 100u, job->cmd_buf_ref, 3u, 0u);
+    }
     for (size_t k = 0; k < job->count; ++k) {
         sync_tracked_buffer_out(0, job->lane, 1, job->seq, job->process_ref,
                                 &job->bufs[k], &bytes_out);
@@ -3067,7 +3091,7 @@ static void run_async_writeback(void *ctx)
     uint64_t t_st_0 = g_frame_trace ? xsim_now_mono_us() : 0;
     send_command_buffer_status_msg(job->conn, 101u, job->cmd_buf_ref,
                                    job->cb_status, job->cb_error);
-    if (g_frame_trace) {
+    if (g_frame_trace && job->count > 0u) {
         uint64_t t_end = xsim_now_mono_us();
         uint64_t wb_us = xsim_us_diff(t_wb_0, t_st_0);
         uint64_t status_us = xsim_us_diff(t_st_0, t_end);
@@ -3083,7 +3107,10 @@ static void run_async_writeback(void *ctx)
         fflush(0);
     }
     xpc_release(job->conn);
-    __atomic_sub_fetch(&job->lane->pending_writebacks, 1u, __ATOMIC_RELEASE);
+    if (job->counted_wb) {
+        __atomic_sub_fetch(&job->lane->pending_writebacks, 1u, __ATOMIC_RELEASE);
+    }
+    __atomic_sub_fetch(&job->lane->pending_lane_jobs, 1u, __ATOMIC_RELEASE);
     free(job);
 }
 
@@ -3115,31 +3142,34 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
     int fail_enc = -1;
     uint32_t fail_cmd = 0u;
     int fail_reason = 0;
-    int refs_exact = collect_segment_buffer_refs(segments, seg_count, &ref_set,
-                                                 &fail_enc, &fail_cmd, &fail_reason);
-    if (!refs_exact &&
-        __atomic_load_n(&g_refs_fallback_logs, __ATOMIC_RELAXED) < 8u &&
-        __atomic_fetch_add(&g_refs_fallback_logs, 1u, __ATOMIC_RELAXED) < 8u) {
-        printf("metal-sim-server refs_exact_fallback seq=%llu client_pid=%d segs=%zu enc=%d cmd=%u reason=%d count=%zu\n",
-               (unsigned long long)seq, peer->client_pid, seg_count,
-               fail_enc, (unsigned)fail_cmd, fail_reason, ref_set.count);
-        fflush(0);
-    }
-
+    int refs_exact = 1;
     int synced_bufs = 0;
     int skipped_bufs = 0;
     int skipped_iosurfaces = 0;
     uint16_t buf_slots[MAX_TRACKED_BUFFERS];
     size_t buf_slot_count = 0;
-    os_unfair_lock_lock(&g_metal_lock);
-    for (size_t i = 0; i < MAX_TRACKED_BUFFERS; ++i) {
-        if (tracked_buffers[i].active &&
-            tracked_buffers[i].process_ref == peer->process_ref &&
-            (!refs_exact || ref_set_contains(&ref_set, tracked_buffers[i].buffer_ref))) {
-            buf_slots[buf_slot_count++] = (uint16_t)i;
+    if (__atomic_load_n(&g_active_tracked_buf_count, __ATOMIC_ACQUIRE) > 0u) {
+        refs_exact = collect_segment_buffer_refs(segments, seg_count, &ref_set,
+                                                 &fail_enc, &fail_cmd, &fail_reason);
+        if (!refs_exact &&
+            __atomic_load_n(&g_refs_fallback_logs, __ATOMIC_RELAXED) < 8u &&
+            __atomic_fetch_add(&g_refs_fallback_logs, 1u, __ATOMIC_RELAXED) < 8u) {
+            printf("metal-sim-server refs_exact_fallback seq=%llu client_pid=%d segs=%zu enc=%d cmd=%u reason=%d count=%zu\n",
+                   (unsigned long long)seq, peer->client_pid, seg_count,
+                   fail_enc, (unsigned)fail_cmd, fail_reason, ref_set.count);
+            fflush(0);
         }
+
+        os_unfair_lock_lock(&g_metal_lock);
+        for (size_t i = 0; i < g_max_tracked_buf_slot; ++i) {
+            if (tracked_buffers[i].active &&
+                tracked_buffers[i].process_ref == peer->process_ref &&
+                (!refs_exact || ref_set_contains(&ref_set, tracked_buffers[i].buffer_ref))) {
+                buf_slots[buf_slot_count++] = (uint16_t)i;
+            }
+        }
+        os_unfair_lock_unlock(&g_metal_lock);
     }
-    os_unfair_lock_unlock(&g_metal_lock);
     struct DirtyBufSlot {
         size_t slot_idx;
         size_t send_len;
@@ -3756,8 +3786,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
     }
     int sent_100_101 = (target_peer && target_peer->connection) ? 1 : 0;
     int queued_async_wb = 0;
-    if (wb_count > 0u && !wb_overflow && peer->lane && peer->lane->writeback_queue &&
-        sent_100_101) {
+    if (!wb_overflow && peer->lane && peer->lane->writeback_queue && sent_100_101) {
         struct AsyncWritebackJob *job = calloc(1, sizeof(*job));
         if (job) {
             job->lane = peer->lane;
@@ -3769,18 +3798,35 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
             job->cb_error = cb_error;
             job->client_pid = peer->client_pid;
             job->count = wb_count;
-            memcpy(job->bufs, wb_list, wb_count * sizeof(wb_list[0]));
-            uint64_t t_st_0 = g_frame_trace ? xsim_now_mono_us() : 0;
-            int ok100 = send_command_buffer_status_msg(target_peer->connection, 100u,
-                                                       cmd_buf_ref, 3u, 0u);
-            if (g_frame_trace) {
-                status_us = xsim_us_diff(t_st_0, xsim_now_mono_us());
+            if (wb_count > 0u) {
+                memcpy(job->bufs, wb_list, wb_count * sizeof(wb_list[0]));
+                job->send_100 = 0;
+                job->counted_wb = 1;
+                uint64_t t_st_0 = g_frame_trace ? xsim_now_mono_us() : 0;
+                int ok100 = send_command_buffer_status_msg(target_peer->connection, 100u,
+                                                           cmd_buf_ref, 3u, 0u);
+                if (g_frame_trace) {
+                    status_us = xsim_us_diff(t_st_0, xsim_now_mono_us());
+                }
+                sent_100_101 = ok100 ? 1 : 0;
+                __atomic_add_fetch(&peer->lane->pending_writebacks, 1u, __ATOMIC_RELEASE);
+            } else {
+                job->send_100 = 1;
+                job->counted_wb = 0;
+                uint64_t t_st_0 = g_frame_trace ? xsim_now_mono_us() : 0;
+                __atomic_add_fetch(&peer->lane->pending_lane_jobs, 1u, __ATOMIC_RELEASE);
+                dispatch_async_f(peer->lane->writeback_queue, job, run_async_writeback);
+                if (g_frame_trace) {
+                    status_us = xsim_us_diff(t_st_0, xsim_now_mono_us());
+                }
+                queued_async_wb = 1;
             }
-            __atomic_add_fetch(&peer->lane->pending_writebacks, 1u, __ATOMIC_RELEASE);
-            dispatch_async_f(peer->lane->writeback_queue, job, run_async_writeback);
-            wb_async = wb_count;
-            sent_100_101 = ok100 ? 1 : 0;
-            queued_async_wb = 1;
+            if (!queued_async_wb) {
+                __atomic_add_fetch(&peer->lane->pending_lane_jobs, 1u, __ATOMIC_RELEASE);
+                dispatch_async_f(peer->lane->writeback_queue, job, run_async_writeback);
+                wb_async = wb_count;
+                queued_async_wb = 1;
+            }
         }
     }
     if (!queued_async_wb) {

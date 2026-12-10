@@ -969,6 +969,7 @@ fn execute_submit_phases(
             async_wb,
             &prep.dirty_shmem,
             prior_wait_us,
+            prep.prep_us,
         )?;
         drop(guard2);
         VulkanHost::drain_deferred_pipelines_unlocked(&sampler_pool, pending_pipes);
@@ -982,6 +983,7 @@ fn execute_submit_phases(
             async_wb,
             &prep.dirty_shmem,
             0,
+            prep.prep_us,
         )?;
         drop(guard);
         (outcome, 0)
@@ -1036,13 +1038,14 @@ fn dispatch_submit_command_buffer(
     let out_len = usize_to_u32(out.len(), "written_resources")?;
     if let Some(t0) = t_req {
         log_line(&format!(
-            "FRAME_TRACE vulkan_host ts_wall_us={} process_ref={} queue={queue_ref} cb_ref={cb_ref} segs={seg_count} passes={} draws={} blits={} dispatches={} written_tex={written_tex} written_buf={written_buf} pipe_wait_us={pipe_wait_us} lock_wait_us={lock_wait_us} sync_in_us={} encode_us={} wait_us={} sync_out_us={} total_us={} status={}",
+            "FRAME_TRACE vulkan_host ts_wall_us={} process_ref={} queue={queue_ref} cb_ref={cb_ref} segs={seg_count} passes={} draws={} blits={} dispatches={} written_tex={written_tex} written_buf={written_buf} pipe_wait_us={pipe_wait_us} lock_wait_us={lock_wait_us} prep_us={} sync_in_us={} encode_us={} wait_us={} sync_out_us={} total_us={} status={}",
             now_wall_us(),
             req.process_ref,
             res.passes,
             res.draws,
             res.blits,
             res.dispatches,
+            res.prep_us,
             res.sync_in_us,
             res.encode_us,
             res.wait_us,
