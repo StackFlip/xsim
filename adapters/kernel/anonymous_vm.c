@@ -128,6 +128,9 @@ static struct lock_token lock(void)
         if(owner==token.owner){lock_depth++;break;}
         if((unsigned int)(owner>>32)!=token.pid)atomic_compare_exchange_strong_explicit(
                     &lock_owner,&owner,0,memory_order_relaxed,memory_order_relaxed);
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
     }
     if(last_lock_pid!=token.pid){
         int new_max=0;

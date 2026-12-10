@@ -18,7 +18,7 @@ from pathlib import Path
 
 DEFAULT_MIN_FREE_GIB = 20
 DEFAULT_BUILDER_TAG = "xsim-builder:24.04"
-DEFAULT_RUNTIME_TAG = "localhost/xsim-runtime:wave6.27e"
+DEFAULT_RUNTIME_TAG = "localhost/xsim-runtime:wave6.28"
 DEFAULT_INSTALL_COMPONENTS = (
     "core",
     "system",

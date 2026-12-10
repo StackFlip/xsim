@@ -1012,7 +1012,10 @@ def start_host_services(
     return timings
 
 
-def _sample_shm_ratios(shm_path: Path) -> tuple[float, float, int] | None:
+def _sample_shm_ratios(
+    shm_path: Path,
+    cache: dict[str, tuple[int, tuple[float, float, int]]] | None = None,
+) -> tuple[float, float, int] | None:
     """Sample latest `frames.shm` (`XSFR` v1) ring slot returning `(nonblack_frac, colorful_frac, bucket_count)`."""
     if not shm_path.is_file():
         return None
@@ -1041,46 +1044,56 @@ def _sample_shm_ratios(shm_path: Path) -> tuple[float, float, int] | None:
                 or pix_fmt not in (0x42475241, 0x52474241)
             ):
                 return None
+            cache_key = str(shm_path)
+            if cache is not None:
+                cached = cache.get(cache_key)
+                if cached is not None and cached[0] == seq:
+                    return cached[1]
             slot_off = 64 + slot * slot_cap
             if slot_off + payload_len > file_size:
                 return None
-            fh.seek(slot_off)
-            payload = fh.read(payload_len)
-            if len(payload) != payload_len:
-                return None
-        step_y = max(1, min(32, h // 16))
-        step_x = max(1, min(32, w // 16))
-        mv = memoryview(payload)
-        bgra = pix_fmt == 0x42475241
-        total = 0
-        non_black = 0
-        colorful = 0
-        buckets: set[int] = set()
-        for y in range(0, h, step_y):
-            row_base = y * bpr
-            for x in range(0, w, step_x):
-                off = row_base + x * 4
-                if bgra:
-                    b, g, r = mv[off], mv[off + 1], mv[off + 2]
-                else:
-                    r, g, b = mv[off], mv[off + 1], mv[off + 2]
-                total += 1
-                hi = max(r, g, b)
-                lo = min(r, g, b)
-                if hi > 12:
-                    non_black += 1
-                if hi - lo > 18:
-                    colorful += 1
-                buckets.add(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4))
+            step_y = max(1, min(32, h // 16))
+            step_x = max(1, min(32, w // 16))
+            bgra = pix_fmt == 0x42475241
+            row_bytes = w * 4
+            total = 0
+            non_black = 0
+            colorful = 0
+            buckets: set[int] = set()
+            for y in range(0, h, step_y):
+                fh.seek(slot_off + y * bpr)
+                row = fh.read(row_bytes)
+                if len(row) != row_bytes:
+                    return None
+                for x in range(0, w, step_x):
+                    off = x * 4
+                    if bgra:
+                        b, g, r = row[off], row[off + 1], row[off + 2]
+                    else:
+                        r, g, b = row[off], row[off + 1], row[off + 2]
+                    total += 1
+                    hi = max(r, g, b)
+                    lo = min(r, g, b)
+                    if hi > 12:
+                        non_black += 1
+                    if hi - lo > 18:
+                        colorful += 1
+                    buckets.add(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4))
         if total <= 0:
             return None
-        return non_black / total, colorful / total, len(buckets)
+        result = (non_black / total, colorful / total, len(buckets))
+        if cache is not None:
+            cache[cache_key] = (seq, result)
+        return result
     return None
 
 
-def _shm_has_home_ui(shm_path: Path) -> bool:
+def _shm_has_home_ui(
+    shm_path: Path,
+    cache: dict[str, tuple[int, tuple[float, float, int]]] | None = None,
+) -> bool:
     """Return True when the latest `frames.shm` slot looks like a rendered Home UI frame."""
-    sampled = _sample_shm_ratios(shm_path)
+    sampled = _sample_shm_ratios(shm_path, cache=cache)
     if sampled is None:
         return False
     non_black_frac, colorful_frac, bucket_count = sampled
@@ -1105,9 +1118,12 @@ def _ensure_owned_uid_gid(root: Path, uid: int = 1000, gid: int = 1000) -> None:
                     stack.append(Path(entry.path))
 
 
-def _shm_has_full_wallpaper(shm_path: Path) -> bool:
+def _shm_has_full_wallpaper(
+    shm_path: Path,
+    cache: dict[str, tuple[int, tuple[float, float, int]]] | None = None,
+) -> bool:
     """Return True when the latest `frames.shm` slot shows settled full-screen wallpaper colors."""
-    sampled = _sample_shm_ratios(shm_path)
+    sampled = _sample_shm_ratios(shm_path, cache=cache)
     if sampled is None:
         return False
     non_black_frac, colorful_frac, _ = sampled
@@ -1355,10 +1371,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         home_seen_at: float | None = None
         wallpaper_seen_at: float | None = None
         shm_path = socket_dir / "frames.shm"
+        shm_ratio_cache: dict[str, tuple[int, tuple[float, float, int]]] = {}
         while not stopping:
             if not deferred_loaded and staged["deferred_jobs"]:
                 if home_seen_at is None and (
-                    home_ready_marker.is_file() or _shm_has_home_ui(shm_path)
+                    home_ready_marker.is_file() or _shm_has_home_ui(shm_path, cache=shm_ratio_cache)
                 ):
                     home_seen_at = time.monotonic()
                 should_trigger = False
@@ -1366,7 +1383,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if args.boot_profile == "fast":
                         should_trigger = True
                     else:
-                        if wallpaper_seen_at is None and _shm_has_full_wallpaper(shm_path):
+                        if wallpaper_seen_at is None and _shm_has_full_wallpaper(
+                            shm_path, cache=shm_ratio_cache
+                        ):
                             wallpaper_seen_at = time.monotonic()
                         now_mono = time.monotonic()
                         if wallpaper_seen_at is not None or (now_mono - home_seen_at) >= 90.0:
@@ -1417,7 +1436,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         + "\n"
                     )
                     os.chmod(phases_file, 0o644)
-            time.sleep(0.1)
+            time.sleep(0.5 if deferred_loaded else 0.1)
 
         run_darling(prefix, "shutdown", env_extra={"XSIM_FAST_SHUTDOWN": "1"}, check=False)
         return 0

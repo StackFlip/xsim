@@ -33,7 +33,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
 
     def test_load_fork_pins_matches_eight_wave_forks(self) -> None:
         milestone, pins = oci_build.load_fork_pins()
-        self.assertEqual(milestone, "xsim-wave6.27e")
+        self.assertEqual(milestone, "xsim-wave6.28")
         self.assertEqual(len(pins), 8)
         names = {pin.name for pin in pins}
         self.assertIn("darling", names)

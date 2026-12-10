@@ -413,6 +413,7 @@ struct SFBSurfaceEntry {
     uint32_t height;
     uint32_t stride;
     uint32_t format;
+    uint32_t hits;
     xsim_iosurface_ref surface;
 };
 
@@ -460,6 +461,9 @@ static const struct SFBSurfaceEntry *lookup_cached_surface(struct SFBClient *cli
             continue;
         }
         if (e->port == surfacePort) {
+            if ((++e->hits & 63u) != 0u) {
+                return e;
+            }
             uint32_t ptype = 0;
             if (mach_port_type(mach_task_self_, surfacePort, &ptype) == 0 && !(ptype & 0x00100000u)) {
                 return e;
@@ -485,6 +489,7 @@ static const struct SFBSurfaceEntry *lookup_cached_surface(struct SFBClient *cli
     dst->height = (uint32_t)IOSurfaceGetHeight(surface);
     dst->stride = (uint32_t)IOSurfaceGetBytesPerRow(surface);
     dst->format = IOSurfaceGetPixelFormat(surface);
+    dst->hits = 1u;
     dst->surface = surface;
     return dst;
 }
@@ -582,7 +587,8 @@ int main(int argc, char **argv)
     uint32_t nextSwapchainID = 1;
     uint64_t frames = 0;
     for (;;) {
-    unsigned char bytes[65536] __attribute__((aligned(8))) = {0};
+    unsigned char bytes[65536] __attribute__((aligned(8)));
+    memset(bytes, 0, 32);
     int status = mach_msg(bytes, 2 | (flags ? 0x100 : 0) | (traceOrigin ? 0x03000000 : 0), 0, sizeof(bytes), port,
                           flags ? (uint32_t)diagnosticTimeout : 0, 0);
     if (status) { printf("Presentation receive failed: %x\n", status); return 5; }
@@ -618,7 +624,10 @@ int main(int argc, char **argv)
     uint32_t segments = xsim_read_u32(bytes + metadata + 24);
     if (segments > 256) { mach_msg_destroy(bytes); return 6; }
     uint32_t messageID = xsim_read_u32(bytes + 20), replyPort = xsim_read_u32(bytes + 8);
-    if (reap_clients(clients) < 0) { mach_msg_destroy(bytes); return 6; }
+    if ((messageID == 1 || messageID == 72 || (frames & 63u) == 0u) && reap_clients(clients) < 0) {
+        mach_msg_destroy(bytes);
+        return 6;
+    }
     struct SFBClient *client = 0;
     for (unsigned i = 0; i < SFB_CLIENT_LIMIT; ++i) {
         if (messageID == 1) {

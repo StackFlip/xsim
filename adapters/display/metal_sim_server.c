@@ -105,6 +105,7 @@ struct xsim_iovec {
     void *iov_base;
     size_t iov_len;
 };
+extern long writev(int, const struct xsim_iovec *, int);
 
 struct xsim_msghdr {
     void *msg_name;
@@ -249,6 +250,7 @@ static unsigned iosurface_wb_dumps_written = 0;
 static struct ProcessPeers tracked_processes[MAX_TRACKED_PROCESSES];
 static struct TrackedBuffer tracked_buffers[MAX_TRACKED_BUFFERS];
 static struct TrackedIosurfaceTexture tracked_iosurface_textures[MAX_TRACKED_IOSURFACE_TEXTURES];
+static size_t g_max_iosurface_slot = 0;
 
 static inline uint16_t read_u16_le(const unsigned char *p)
 {
@@ -341,6 +343,44 @@ static int write_all_counted(int fd, const void *buf, size_t len,
     if (out_written) *out_written = off;
     if (out_errno) *out_errno = err;
     return (off == len && err == 0) ? 0 : -1;
+}
+
+static int writev_all_iovecs(int fd, struct xsim_iovec *iovs, int iov_cnt, int *out_errno)
+{
+    int idx = 0;
+    int err = 0;
+    while (idx < iov_cnt) {
+        if (iovs[idx].iov_len == 0) {
+            idx++;
+            continue;
+        }
+        int rem_cnt = iov_cnt - idx;
+        long n = (rem_cnt == 1)
+            ? write(fd, iovs[idx].iov_base, iovs[idx].iov_len)
+            : writev(fd, &iovs[idx], rem_cnt);
+        if (n < 0) {
+            if (*__error() == DARWIN_EINTR) continue;
+            err = *__error();
+            break;
+        }
+        if (n == 0) {
+            err = 5;
+            break;
+        }
+        size_t adv = (size_t)n;
+        while (idx < iov_cnt && adv > 0) {
+            if (adv >= iovs[idx].iov_len) {
+                adv -= iovs[idx].iov_len;
+                idx++;
+            } else {
+                iovs[idx].iov_base = (void *)((const unsigned char *)iovs[idx].iov_base + adv);
+                iovs[idx].iov_len -= adv;
+                adv = 0;
+            }
+        }
+    }
+    if (out_errno) *out_errno = err;
+    return (idx >= iov_cnt && err == 0) ? 0 : -1;
 }
 
 static int read_all(int fd, void *buf, size_t len, int *out_errno)
@@ -453,9 +493,25 @@ static int vulkan_rpc_fd_2part(int fd, uint32_t op, uint64_t process_ref,
     req.flags = flags;
     req.payload_len = (uint32_t)total_inline;
 
+    struct xsim_iovec iovs[3];
+    int iov_cnt = 0;
+    iovs[iov_cnt].iov_base = &req;
+    iovs[iov_cnt].iov_len = sizeof(req);
+    iov_cnt++;
+    if (prefix_len > 0) {
+        iovs[iov_cnt].iov_base = (void *)prefix_bytes;
+        iovs[iov_cnt].iov_len = prefix_len;
+        iov_cnt++;
+    }
+    if (inline_len > 0) {
+        iovs[iov_cnt].iov_base = (void *)inline_bytes;
+        iovs[iov_cnt].iov_len = inline_len;
+        iov_cnt++;
+    }
+    size_t total_send = sizeof(req) + total_inline;
+
     int err = 0;
     if (send_fd >= 0) {
-        struct xsim_iovec iov = { &req, sizeof(req) };
         struct {
             unsigned len;
             int level;
@@ -464,8 +520,8 @@ static int vulkan_rpc_fd_2part(int fd, uint32_t op, uint64_t process_ref,
         } cmsg = { 16u, DARWIN_SOL_SOCKET, DARWIN_SCM_RIGHTS, send_fd };
         struct xsim_msghdr msg;
         memset(&msg, 0, sizeof(msg));
-        msg.msg_iov = &iov;
-        msg.msg_iovlen = 1;
+        msg.msg_iov = iovs;
+        msg.msg_iovlen = iov_cnt;
         msg.msg_control = &cmsg;
         msg.msg_controllen = (unsigned)sizeof(cmsg);
 
@@ -476,39 +532,34 @@ static int vulkan_rpc_fd_2part(int fd, uint32_t op, uint64_t process_ref,
             if (sent < 0 && *__error() == DARWIN_EINTR) continue;
             break;
         }
-        if (sent <= 0 || (size_t)sent > sizeof(req)) {
+        if (sent <= 0 || (size_t)sent > total_send) {
             printf("metal-sim-server vulkan_sendmsg_failed op=%u fd=%d sent=%ld errno=%d\n",
                    (unsigned)op, send_fd, sent, *__error());
             fflush(0);
             return -1;
         }
-        if ((size_t)sent < sizeof(req) &&
-            write_all_counted(fd, (const unsigned char *)&req + sent,
-                              sizeof(req) - (size_t)sent, 0, &err) != 0) {
+        size_t adv = (size_t)sent;
+        int rem_idx = 0;
+        while (rem_idx < iov_cnt && adv > 0) {
+            if (adv >= iovs[rem_idx].iov_len) {
+                adv -= iovs[rem_idx].iov_len;
+                rem_idx++;
+            } else {
+                iovs[rem_idx].iov_base = (void *)((const unsigned char *)iovs[rem_idx].iov_base + adv);
+                iovs[rem_idx].iov_len -= adv;
+                adv = 0;
+            }
+        }
+        if (rem_idx < iov_cnt &&
+            writev_all_iovecs(fd, &iovs[rem_idx], iov_cnt - rem_idx, &err) != 0) {
             printf("metal-sim-server vulkan_write_rem_failed op=%u errno=%d\n",
                    (unsigned)op, err);
             fflush(0);
             return -1;
         }
-    } else if (write_all_counted(fd, &req, sizeof(req), 0, &err) != 0) {
-        printf("metal-sim-server vulkan_write_req_failed op=%u errno=%d\n",
+    } else if (writev_all_iovecs(fd, iovs, iov_cnt, &err) != 0) {
+        printf("metal-sim-server vulkan_writev_req_failed op=%u errno=%d\n",
                (unsigned)op, err);
-        fflush(0);
-        return -1;
-    }
-
-    if (prefix_len > 0 &&
-        write_all_counted(fd, prefix_bytes, prefix_len, 0, &err) != 0) {
-        printf("metal-sim-server vulkan_write_prefix_failed op=%u len=%zu errno=%d\n",
-               (unsigned)op, prefix_len, err);
-        fflush(0);
-        return -1;
-    }
-
-    if (inline_len > 0 &&
-        write_all_counted(fd, inline_bytes, inline_len, 0, &err) != 0) {
-        printf("metal-sim-server vulkan_write_inline_failed op=%u len=%zu errno=%d\n",
-               (unsigned)op, inline_len, err);
         fflush(0);
         return -1;
     }
@@ -1258,6 +1309,7 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
                 tracked_iosurface_textures[i].synced_once = 0;
                 tracked_iosurface_textures[i].gpu_shared = gpu_shared;
                 tracked_iosurface_textures[i].active = 1;
+                if (i + 1u > g_max_iosurface_slot) g_max_iosurface_slot = i + 1u;
                 rc = 0;
                 break;
             }
@@ -1278,7 +1330,7 @@ static void untrack_iosurface_textures(uint64_t process_ref, uint32_t texture_re
         size_t batch = 0;
         int more = 0;
         os_unfair_lock_lock(&g_metal_lock);
-        for (size_t i = 0; i < MAX_TRACKED_IOSURFACE_TEXTURES; ++i) {
+        for (size_t i = 0; i < g_max_iosurface_slot; ++i) {
             if (tracked_iosurface_textures[i].active &&
                 tracked_iosurface_textures[i].process_ref == process_ref &&
                 (match_all || tracked_iosurface_textures[i].texture_ref == texture_ref)) {
@@ -1291,6 +1343,10 @@ static void untrack_iosurface_textures(uint64_t process_ref, uint32_t texture_re
                 }
                 memset(&tracked_iosurface_textures[i], 0, sizeof(tracked_iosurface_textures[i]));
             }
+        }
+        while (g_max_iosurface_slot > 0u &&
+               !tracked_iosurface_textures[g_max_iosurface_slot - 1u].active) {
+            g_max_iosurface_slot--;
         }
         os_unfair_lock_unlock(&g_metal_lock);
         for (size_t k = 0; k < batch; ++k) {
@@ -2206,8 +2262,9 @@ static void handle_vulkan_get_bytes(struct Peer *peer, uint64_t seq,
     }
 
     size_t alloc_len = mapped <= XSIM_MVH_MAX_RESP_PAYLOAD ? mapped : XSIM_MVH_MAX_RESP_PAYLOAD;
-    unsigned char *tmp = malloc(alloc_len);
-    if (!tmp) {
+    const int direct_shmem = (g_fast_mode && !cfg_dump_dir);
+    unsigned char *tmp = direct_shmem ? 0 : malloc(alloc_len);
+    if (!direct_shmem && !tmp) {
         munmap(addr, mapped);
         const char *emsg = "out of memory for getBytes";
         xpc_dictionary_set_string(reply, "error", emsg);
@@ -2215,6 +2272,7 @@ static void handle_vulkan_get_bytes(struct Peer *peer, uint64_t seq,
                (unsigned long long)seq, alloc_len);
         return;
     }
+    void *recv_dst = direct_shmem ? addr : (void *)tmp;
 
     drain_lane_writebacks(peer->lane);
     struct XsimMvhResp resp;
@@ -2223,44 +2281,46 @@ static void handle_vulkan_get_bytes(struct Peer *peer, uint64_t seq,
                              (uint64_t)alloc_len, 0, 0,
                              XSIM_MVH_FLAG_INLINE_BYTES, -1,
                              cmd_ptr, 92u,
-                             &resp, tmp, alloc_len, &out_len);
+                             &resp, recv_dst, alloc_len, &out_len);
     if (rc == 0 && resp.status == 0 && resp.payload_len == out_len &&
         out_len <= alloc_len && out_len <= mapped) {
         uint32_t tex_ref = 0;
         memcpy(&tex_ref, (const unsigned char *)cmd_ptr + 8, 4);
-        if (!g_fast_mode) {
-            size_t tmp_first_nz = out_len;
-            size_t tmp_nz = out_len > 0
-                ? count_nonzero_bytes(tmp, out_len, &tmp_first_nz)
-                : 0;
-            size_t pre_first_nz = out_len;
-            size_t shmem_pre_nz = out_len > 0
-                ? count_nonzero_bytes((const unsigned char *)addr, out_len, &pre_first_nz)
-                : 0;
-            if (out_len > 0) {
+        if (!direct_shmem) {
+            if (!g_fast_mode) {
+                size_t tmp_first_nz = out_len;
+                size_t tmp_nz = out_len > 0
+                    ? count_nonzero_bytes(tmp, out_len, &tmp_first_nz)
+                    : 0;
+                size_t pre_first_nz = out_len;
+                size_t shmem_pre_nz = out_len > 0
+                    ? count_nonzero_bytes((const unsigned char *)addr, out_len, &pre_first_nz)
+                    : 0;
+                if (out_len > 0) {
+                    memcpy(addr, tmp, out_len);
+                }
+                size_t post_first_nz = out_len;
+                size_t shmem_post_nz = out_len > 0
+                    ? count_nonzero_bytes((const unsigned char *)addr, out_len, &post_first_nz)
+                    : 0;
+                printf("metal-sim-server getbytes_stats seq=%llu tex=%u bytes=%zu tmp_nz=%zu tmp_first_nz=%zu shmem_pre_nz=%zu shmem_post_nz=%zu",
+                       (unsigned long long)seq, (unsigned)tex_ref, out_len,
+                       tmp_nz, tmp_first_nz, shmem_pre_nz, shmem_post_nz);
+                if (tmp_nz > 0 && tmp_first_nz < out_len) {
+                    print_hex_prefix("nz_head", tmp + tmp_first_nz, out_len - tmp_first_nz, 16);
+                }
+                printf("\n");
+                fflush(0);
+            } else if (out_len > 0) {
                 memcpy(addr, tmp, out_len);
             }
-            size_t post_first_nz = out_len;
-            size_t shmem_post_nz = out_len > 0
-                ? count_nonzero_bytes((const unsigned char *)addr, out_len, &post_first_nz)
-                : 0;
-            printf("metal-sim-server getbytes_stats seq=%llu tex=%u bytes=%zu tmp_nz=%zu tmp_first_nz=%zu shmem_pre_nz=%zu shmem_post_nz=%zu",
-                   (unsigned long long)seq, (unsigned)tex_ref, out_len,
-                   tmp_nz, tmp_first_nz, shmem_pre_nz, shmem_post_nz);
-            if (tmp_nz > 0 && tmp_first_nz < out_len) {
-                print_hex_prefix("nz_head", tmp + tmp_first_nz, out_len - tmp_first_nz, 16);
+            if (cfg_dump_dir && out_len > 0 &&
+                __atomic_load_n(&getbytes_dumps_written, __ATOMIC_RELAXED) < 6u &&
+                __atomic_fetch_add(&getbytes_dumps_written, 1u, __ATOMIC_RELAXED) < 6u) {
+                char tag[64];
+                snprintf(tag, sizeof(tag), "getbytes-tex%u", (unsigned)tex_ref);
+                dump_blob(seq, 10, tag, tmp, out_len);
             }
-            printf("\n");
-            fflush(0);
-        } else if (out_len > 0) {
-            memcpy(addr, tmp, out_len);
-        }
-        if (cfg_dump_dir && out_len > 0 &&
-            __atomic_load_n(&getbytes_dumps_written, __ATOMIC_RELAXED) < 6u &&
-            __atomic_fetch_add(&getbytes_dumps_written, 1u, __ATOMIC_RELAXED) < 6u) {
-            char tag[64];
-            snprintf(tag, sizeof(tag), "getbytes-tex%u", (unsigned)tex_ref);
-            dump_blob(seq, 10, tag, tmp, out_len);
         }
         if (!g_fast_mode) {
             printf("metal-sim-server reply seq=%llu messageType=10 op=5 getBytes=ok bytes=%zu\n",
@@ -2271,7 +2331,7 @@ static void handle_vulkan_get_bytes(struct Peer *peer, uint64_t seq,
         err_msg[0] = 0;
         if (rc == 0 && resp.status != 0 && out_len > 0) {
             size_t copy_len = out_len < sizeof(err_msg) - 1 ? out_len : sizeof(err_msg) - 1;
-            memcpy(err_msg, tmp, copy_len);
+            memcpy(err_msg, recv_dst, copy_len);
             err_msg[copy_len] = 0;
         }
         const char *emsg = err_msg[0] ? err_msg : "getBytes failed";
@@ -2281,7 +2341,7 @@ static void handle_vulkan_get_bytes(struct Peer *peer, uint64_t seq,
                (unsigned)resp.payload_len, out_len);
     }
 
-    free(tmp);
+    if (tmp) free(tmp);
     munmap(addr, mapped);
 }
 
@@ -3210,7 +3270,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
     uint16_t tex_slots[MAX_TRACKED_IOSURFACE_TEXTURES];
     size_t tex_slot_count = 0;
     os_unfair_lock_lock(&g_metal_lock);
-    for (size_t i = 0; i < MAX_TRACKED_IOSURFACE_TEXTURES; ++i) {
+    for (size_t i = 0; i < g_max_iosurface_slot; ++i) {
         if (tracked_iosurface_textures[i].active &&
             tracked_iosurface_textures[i].process_ref == peer->process_ref &&
             tracked_iosurface_textures[i].surface) {

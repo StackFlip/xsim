@@ -22,6 +22,8 @@ extern uint32_t mach_task_self_;
 extern int mach_port_allocate(uint32_t, int, uint32_t *);
 extern int mach_port_insert_right(uint32_t, uint32_t, uint32_t, int);
 extern int mach_port_mod_refs(uint32_t, uint32_t, int, int);
+extern int mach_port_move_member(uint32_t, uint32_t, uint32_t);
+extern int mach_port_request_notification(uint32_t, uint32_t, int, uint32_t, uint32_t, int, uint32_t *);
 extern int mach_port_deallocate(uint32_t, uint32_t);
 extern uint32_t mach_reply_port(void);
 extern int mach_msg(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -114,7 +116,9 @@ static inline unsigned xsim_surface_format_bpe(uint32_t format)
 struct MachHeader { uint32_t bits, size, remote, local, voucher; int32_t id; };
 struct LookupRequest { struct MachHeader header; uint32_t magic, version; };
 struct LookupReply { struct MachHeader header; uint32_t magic, length; char name[100]; };
-static void *serve_surface(void *context);
+static int mark_surface_port_deferred(uint32_t port, unsigned char unlink_on_reap);
+static void unregister_surface_port(uint32_t port);
+static void *serve_surface_set(void *context);
 
 @interface IOSurface : NSObject {
 @public
@@ -124,6 +128,7 @@ static void *serve_surface(void *context);
     unsigned _lockOptions;
     unsigned char _isLocked;
     unsigned char _ownsStorage;
+    unsigned char _portRegistered;
     char _sharedName[100];
 }
 - (id)initWithProperties:(const void *)properties;
@@ -187,9 +192,19 @@ static int storage_valid(const struct SurfaceStorage *storage)
 /* LOOKUP_DIAGNOSTICS_BEGIN: also compiled against the fault-injection host. */
 static uint64_t lookup_now(void)
 {
-    struct { uint32_t numer, denom; } scale = {1, 1};
-    mach_timebase_info(&scale);
-    return mach_absolute_time() * scale.numer / scale.denom;
+    static uint32_t g_numer = 0;
+    static uint32_t g_denom = 0;
+    uint32_t numer = __atomic_load_n(&g_numer, __ATOMIC_ACQUIRE);
+    uint32_t denom = __atomic_load_n(&g_denom, __ATOMIC_RELAXED);
+    if (!denom) {
+        struct { uint32_t numer, denom; } scale = {1, 1};
+        mach_timebase_info(&scale);
+        numer = scale.numer ? scale.numer : 1u;
+        denom = scale.denom ? scale.denom : 1u;
+        __atomic_store_n(&g_denom, denom, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_numer, numer, __ATOMIC_RELEASE);
+    }
+    return mach_absolute_time() * numer / denom;
 }
 static const char *const lookup_stages[] = {
     "rpc", "reply", "shm_open", "header_mmap", "header_validation",
@@ -356,9 +371,25 @@ failed:;
 
 - (void)dealloc
 {
-    if (_memoryPort) mach_port_deallocate(mach_task_self_, _memoryPort);
     if (_storage) munmap(_storage, (unsigned long)_mappingBytes);
-    if (_ownsStorage && _sharedName[0]) shm_unlink(_sharedName);
+    if (_memoryPort && _portRegistered) {
+        int deferred = mark_surface_port_deferred(_memoryPort, _ownsStorage);
+        mach_port_deallocate(mach_task_self_, _memoryPort);
+        uint32_t prev = 0;
+        int nrc = deferred
+            ? mach_port_request_notification(mach_task_self_, _memoryPort, 70, 0, _memoryPort, 21, &prev)
+            : -1;
+        if (prev) mach_port_deallocate(mach_task_self_, prev);
+        if (nrc != 0) {
+            unregister_surface_port(_memoryPort);
+            mach_port_move_member(mach_task_self_, _memoryPort, 0);
+            mach_port_mod_refs(mach_task_self_, _memoryPort, 1, -1);
+            if (_ownsStorage && _sharedName[0]) shm_unlink(_sharedName);
+        }
+    } else {
+        if (_memoryPort) mach_port_deallocate(mach_task_self_, _memoryPort);
+        if (_ownsStorage && _sharedName[0]) shm_unlink(_sharedName);
+    }
     [super dealloc];
 }
 - (unsigned long)_cfTypeID { return (unsigned long)[IOSurface self]; }
@@ -397,29 +428,227 @@ failed:;
 }
 @end
 
-static void *serve_surface(void *context)
+#define SURFACE_PORT_CAP 2048u
+struct SurfacePortEntry {
+    uint32_t port;
+    unsigned char deferred_unlink;
+    char shared_name[100];
+};
+static struct SurfacePortEntry g_port_table[SURFACE_PORT_CAP];
+static volatile int g_port_table_lock;
+static volatile int g_create_port_lock;
+static volatile int g_worker_init_state;
+static uint32_t g_port_set;
+
+static void spin_acquire(volatile int *lock)
 {
-    IOSurface *surface = context;
+    while (__atomic_test_and_set(lock, __ATOMIC_ACQUIRE)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+}
+
+static void spin_release(volatile int *lock)
+{
+    __atomic_clear(lock, __ATOMIC_RELEASE);
+}
+
+static uint32_t surface_port_hash(uint32_t port)
+{
+    return (port * 2654435761u) & (SURFACE_PORT_CAP - 1u);
+}
+
+static int find_surface_slot_locked(uint32_t port, uint32_t *out_pos)
+{
+    uint32_t idx = surface_port_hash(port);
+    for (uint32_t step = 0; step < SURFACE_PORT_CAP; ++step) {
+        uint32_t pos = (idx + step) & (SURFACE_PORT_CAP - 1u);
+        if (!g_port_table[pos].port) break;
+        if (g_port_table[pos].port == port) {
+            *out_pos = pos;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void remove_surface_slot_locked(uint32_t pos)
+{
+    uint32_t hole = pos;
+    uint32_t cur = (hole + 1u) & (SURFACE_PORT_CAP - 1u);
+    while (g_port_table[cur].port) {
+        uint32_t want = surface_port_hash(g_port_table[cur].port);
+        if (((cur - want) & (SURFACE_PORT_CAP - 1u)) >= ((cur - hole) & (SURFACE_PORT_CAP - 1u))) {
+            g_port_table[hole] = g_port_table[cur];
+            hole = cur;
+        }
+        cur = (cur + 1u) & (SURFACE_PORT_CAP - 1u);
+    }
+    g_port_table[hole].port = 0;
+    g_port_table[hole].deferred_unlink = 0;
+    g_port_table[hole].shared_name[0] = 0;
+}
+
+static int register_surface_port(uint32_t port, const char *name)
+{
+    if (!port || !name || !name[0]) return -1;
+    spin_acquire(&g_port_table_lock);
+    uint32_t idx = surface_port_hash(port);
+    for (uint32_t step = 0; step < SURFACE_PORT_CAP; ++step) {
+        uint32_t pos = (idx + step) & (SURFACE_PORT_CAP - 1u);
+        if (!g_port_table[pos].port || g_port_table[pos].port == port) {
+            g_port_table[pos].port = port;
+            g_port_table[pos].deferred_unlink = 0;
+            for (unsigned i = 0; i < sizeof(g_port_table[pos].shared_name); ++i) {
+                g_port_table[pos].shared_name[i] = name[i];
+                if (!name[i]) break;
+            }
+            g_port_table[pos].shared_name[sizeof(g_port_table[pos].shared_name) - 1u] = 0;
+            spin_release(&g_port_table_lock);
+            return 0;
+        }
+    }
+    spin_release(&g_port_table_lock);
+    return -1;
+}
+
+static int mark_surface_port_deferred(uint32_t port, unsigned char unlink_on_reap)
+{
+    if (!port) return 0;
+    spin_acquire(&g_port_table_lock);
+    uint32_t pos = 0;
+    int found = find_surface_slot_locked(port, &pos);
+    if (found) {
+        g_port_table[pos].deferred_unlink = unlink_on_reap ? 2u : 1u;
+    }
+    spin_release(&g_port_table_lock);
+    return found;
+}
+
+static int reap_deferred_surface_port(uint32_t port, char out_name[100], unsigned char *out_unlink)
+{
+    if (!port) return 0;
+    spin_acquire(&g_port_table_lock);
+    uint32_t pos = 0;
+    if (!find_surface_slot_locked(port, &pos) || g_port_table[pos].deferred_unlink == 0u) {
+        spin_release(&g_port_table_lock);
+        return 0;
+    }
+    for (unsigned i = 0; i < 100u; ++i) {
+        out_name[i] = g_port_table[pos].shared_name[i];
+        if (!out_name[i]) break;
+    }
+    out_name[99] = 0;
+    *out_unlink = g_port_table[pos].deferred_unlink;
+    remove_surface_slot_locked(pos);
+    spin_release(&g_port_table_lock);
+    return 1;
+}
+
+static int lookup_surface_port(uint32_t port, char out[100])
+{
+    if (!port) return 0;
+    spin_acquire(&g_port_table_lock);
+    uint32_t pos = 0;
+    if (find_surface_slot_locked(port, &pos)) {
+        for (unsigned i = 0; i < 100u; ++i) {
+            out[i] = g_port_table[pos].shared_name[i];
+            if (!out[i]) break;
+        }
+        out[99] = 0;
+        spin_release(&g_port_table_lock);
+        return 1;
+    }
+    spin_release(&g_port_table_lock);
+    return 0;
+}
+
+static void unregister_surface_port(uint32_t port)
+{
+    if (!port) return;
+    spin_acquire(&g_port_table_lock);
+    uint32_t pos = 0;
+    if (find_surface_slot_locked(port, &pos)) {
+        remove_surface_slot_locked(pos);
+    }
+    spin_release(&g_port_table_lock);
+}
+
+static void *serve_surface_set(void *context)
+{
+    (void)context;
+    uint32_t port_set = __atomic_load_n(&g_port_set, __ATOMIC_ACQUIRE);
     for (;;) {
-        union { struct LookupRequest request; struct LookupReply reply; unsigned char bytes[512]; } msg = {0};
-        if (mach_msg(&msg, 2, 0, sizeof(msg), surface->_memoryPort, 0, 0)) break;
+        union { struct LookupRequest request; struct LookupReply reply; unsigned char bytes[512]; } msg;
+        msg.request.header.bits = 0;
+        msg.request.header.size = 0;
+        msg.request.header.remote = 0;
+        msg.request.header.local = 0;
+        msg.request.header.voucher = 0;
+        msg.request.header.id = 0;
+        if (mach_msg(&msg, 2, 0, sizeof(msg), port_set, 0, 0)) break;
+        uint32_t local = msg.request.header.local;
+        if (msg.request.header.id == 70) {
+            char dead_name[100];
+            unsigned char unlink_flag = 0;
+            if (reap_deferred_surface_port(local, dead_name, &unlink_flag)) {
+                mach_port_move_member(mach_task_self_, local, 0);
+                mach_port_mod_refs(mach_task_self_, local, 1, -1);
+                if (unlink_flag == 2u && dead_name[0]) shm_unlink(dead_name);
+            }
+            continue;
+        }
         uint32_t destination = msg.request.header.remote;
         if (msg.request.header.size != sizeof(struct LookupRequest) ||
             msg.request.header.id != 0x58534901 || msg.request.magic != XSIM_SURFACE_MAGIC ||
             msg.request.version != 1) continue;
+        char shared_name[100];
+        if (!lookup_surface_port(local, shared_name)) continue;
         struct LookupReply reply = {{18, sizeof(struct LookupReply), destination, 0, 0,
             0x58534965}, XSIM_SURFACE_MAGIC, 0, {0}};
-        while (surface->_sharedName[reply.length]) {
-            reply.name[reply.length] = surface->_sharedName[reply.length];
+        while (reply.length < sizeof(reply.name) - 1u && shared_name[reply.length]) {
+            reply.name[reply.length] = shared_name[reply.length];
             ++reply.length;
         }
         uint64_t started = lookup_now();
         int sent = mach_msg(&reply, 1, sizeof(reply), 0, 0, 0, 0);
         if (sent) dprintf(2, "IOSurface worker reply failed: surface_port=%u destination=%u result=%d elapsed_ns=%llu\n",
-            surface->_memoryPort, destination, sent, (unsigned long long)(lookup_now() - started));
+            local, destination, sent, (unsigned long long)(lookup_now() - started));
     }
-    [surface release];
     return 0;
+}
+
+static int ensure_surface_worker(void)
+{
+    int state = __atomic_load_n(&g_worker_init_state, __ATOMIC_ACQUIRE);
+    if (state == 2) return 0;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&g_worker_init_state, &expected, 1, 0,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        uint32_t set = 0;
+        unsigned long thread = 0;
+        if (mach_port_allocate(mach_task_self_, 3, &set)) {
+            __atomic_store_n(&g_worker_init_state, 0, __ATOMIC_RELEASE);
+            return -1;
+        }
+        __atomic_store_n(&g_port_set, set, __ATOMIC_RELEASE);
+        if (pthread_create(&thread, 0, serve_surface_set, 0)) {
+            __atomic_store_n(&g_port_set, 0, __ATOMIC_RELEASE);
+            mach_port_mod_refs(mach_task_self_, set, 3, -1);
+            __atomic_store_n(&g_worker_init_state, 0, __ATOMIC_RELEASE);
+            return -1;
+        }
+        pthread_detach(thread);
+        __atomic_store_n(&g_worker_init_state, 2, __ATOMIC_RELEASE);
+        return 0;
+    }
+    while (__atomic_load_n(&g_worker_init_state, __ATOMIC_ACQUIRE) == 1) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+    return __atomic_load_n(&g_worker_init_state, __ATOMIC_ACQUIRE) == 2 ? 0 : -1;
 }
 
 unsigned long IOSurfaceGetTypeID(void) { return (unsigned long)[IOSurface self]; }
@@ -430,19 +659,27 @@ const void *IOSurfaceLookupFromMachPort(uint32_t port)
 uint32_t IOSurfaceCreateMachPort(IOSurface *surface)
 {
     if (!surface) return 0;
-    if (!surface->_memoryPort) {
-        uint32_t port = 0;
-        if (mach_port_allocate(mach_task_self_, 1, &port) ||
-            mach_port_insert_right(mach_task_self_, port, port, 20)) return 0;
-        surface->_memoryPort = port;
-        [surface retain];
-        unsigned long thread;
-        if (pthread_create(&thread, 0, serve_surface, surface)) {
-            [surface release]; surface->_memoryPort = 0;
-            mach_port_mod_refs(mach_task_self_, port, 1, -1);
-            return 0;
+    if (!__atomic_load_n(&surface->_memoryPort, __ATOMIC_ACQUIRE)) {
+        if (ensure_surface_worker()) return 0;
+        spin_acquire(&g_create_port_lock);
+        if (!surface->_memoryPort) {
+            uint32_t port = 0;
+            if (mach_port_allocate(mach_task_self_, 1, &port) ||
+                mach_port_insert_right(mach_task_self_, port, port, 20) ||
+                register_surface_port(port, surface->_sharedName) ||
+                mach_port_move_member(mach_task_self_, port, g_port_set)) {
+                if (port) {
+                    unregister_surface_port(port);
+                    mach_port_mod_refs(mach_task_self_, port, 1, -1);
+                    mach_port_deallocate(mach_task_self_, port);
+                }
+                spin_release(&g_create_port_lock);
+                return 0;
+            }
+            surface->_portRegistered = 1;
+            __atomic_store_n(&surface->_memoryPort, port, __ATOMIC_RELEASE);
         }
-        pthread_detach(thread);
+        spin_release(&g_create_port_lock);
     }
     if (mach_port_mod_refs(mach_task_self_, surface->_memoryPort, 0, 1)) return 0;
     return surface->_memoryPort;

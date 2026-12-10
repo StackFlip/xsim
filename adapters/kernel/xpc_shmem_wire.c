@@ -23,8 +23,8 @@
 #define VM_FLAGS_ANYWHERE 1
 #define VM_PROT_IS_MASK_RW 0x43
 #define VM_INHERIT_NONE 2
-#define SHMEM_TABLE_CAPACITY 4096
-#define OOL_TABLE_CAPACITY 1024
+#define SHMEM_TABLE_CAPACITY 8192u
+#define OOL_TABLE_CAPACITY 2048u
 #define WIRE_FAIL_LOG_LIMIT 64u
 #define OOL_UNPACK_LOG_LIMIT 8u
 
@@ -128,10 +128,27 @@ static void *(*dispatch_data_create_subrange_fn)(void *, size_t, size_t);
 static void (*dispatch_release_fn)(void *);
 static void *(*xpc_data_create_with_dispatch_data_fn)(void *);
 static void *destructor_munmap_block;
+static void *sel_read_u32;
+static void *sel_read_u64;
+static void *sel_read_port;
+static void *sel_consume_region;
+static void *sel_alloc;
+static void *sel_init;
+static void *sel_init_with_bytes;
+
+static size_t ptr_hash(const void *p, size_t cap)
+{
+    uintptr_t v = (uintptr_t)p >> 4;
+    return (size_t)((v * 11400714819323198485ULL) & (uintptr_t)(cap - 1u));
+}
 
 static void spin_lock(volatile int *lock)
 {
-    while (__atomic_test_and_set(lock, __ATOMIC_ACQUIRE)) {}
+    while (__atomic_test_and_set(lock, __ATOMIC_ACQUIRE)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
 }
 
 static void spin_unlock(volatile int *lock)
@@ -150,11 +167,13 @@ static int track_shmem(void *obj, uint32_t port, uint64_t length)
 {
     if (!obj || !port || !length) return -1;
     spin_lock(&shmem_lock);
-    for (size_t i = 0; i < SHMEM_TABLE_CAPACITY; ++i) {
-        if (!shmem_slots[i].obj) {
-            shmem_slots[i].obj = obj;
-            shmem_slots[i].port = port;
-            shmem_slots[i].length = length;
+    size_t idx = ptr_hash(obj, SHMEM_TABLE_CAPACITY);
+    for (size_t step = 0; step < SHMEM_TABLE_CAPACITY; ++step) {
+        size_t pos = (idx + step) & (SHMEM_TABLE_CAPACITY - 1u);
+        if (!shmem_slots[pos].obj || shmem_slots[pos].obj == obj) {
+            shmem_slots[pos].obj = obj;
+            shmem_slots[pos].port = port;
+            shmem_slots[pos].length = length;
             spin_unlock(&shmem_lock);
             return 0;
         }
@@ -167,10 +186,13 @@ static int lookup_shmem(const void *obj, uint32_t *out_port, uint64_t *out_lengt
 {
     if (!obj) return 0;
     spin_lock(&shmem_lock);
-    for (size_t i = 0; i < SHMEM_TABLE_CAPACITY; ++i) {
-        if (shmem_slots[i].obj == obj) {
-            *out_port = shmem_slots[i].port;
-            *out_length = shmem_slots[i].length;
+    size_t idx = ptr_hash(obj, SHMEM_TABLE_CAPACITY);
+    for (size_t step = 0; step < SHMEM_TABLE_CAPACITY; ++step) {
+        size_t pos = (idx + step) & (SHMEM_TABLE_CAPACITY - 1u);
+        if (!shmem_slots[pos].obj) break;
+        if (shmem_slots[pos].obj == obj) {
+            *out_port = shmem_slots[pos].port;
+            *out_length = shmem_slots[pos].length;
             spin_unlock(&shmem_lock);
             return 1;
         }
@@ -183,13 +205,27 @@ static int take_shmem(const void *obj, uint32_t *out_port, uint64_t *out_length)
 {
     if (!obj) return 0;
     spin_lock(&shmem_lock);
-    for (size_t i = 0; i < SHMEM_TABLE_CAPACITY; ++i) {
-        if (shmem_slots[i].obj == obj) {
-            *out_port = shmem_slots[i].port;
-            *out_length = shmem_slots[i].length;
-            shmem_slots[i].obj = 0;
-            shmem_slots[i].port = 0;
-            shmem_slots[i].length = 0;
+    size_t idx = ptr_hash(obj, SHMEM_TABLE_CAPACITY);
+    for (size_t step = 0; step < SHMEM_TABLE_CAPACITY; ++step) {
+        size_t pos = (idx + step) & (SHMEM_TABLE_CAPACITY - 1u);
+        if (!shmem_slots[pos].obj) break;
+        if (shmem_slots[pos].obj == obj) {
+            *out_port = shmem_slots[pos].port;
+            *out_length = shmem_slots[pos].length;
+            size_t hole = pos;
+            size_t cur = (hole + 1u) & (SHMEM_TABLE_CAPACITY - 1u);
+            while (shmem_slots[cur].obj) {
+                size_t want = ptr_hash(shmem_slots[cur].obj, SHMEM_TABLE_CAPACITY);
+                if (((cur - want) & (SHMEM_TABLE_CAPACITY - 1u)) >=
+                    ((cur - hole) & (SHMEM_TABLE_CAPACITY - 1u))) {
+                    shmem_slots[hole] = shmem_slots[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1u) & (SHMEM_TABLE_CAPACITY - 1u);
+            }
+            shmem_slots[hole].obj = 0;
+            shmem_slots[hole].port = 0;
+            shmem_slots[hole].length = 0;
             spin_unlock(&shmem_lock);
             return 1;
         }
@@ -202,22 +238,20 @@ static int track_ool(void *deser, uint64_t addr, uint64_t size)
 {
     if (!deser || !addr || !size) return -1;
     spin_lock(&ool_lock);
-    size_t free_idx = OOL_TABLE_CAPACITY;
-    for (size_t i = 0; i < OOL_TABLE_CAPACITY; ++i) {
-        if (ool_slots[i].deser == deser) {
+    size_t idx = ptr_hash(deser, OOL_TABLE_CAPACITY);
+    for (size_t step = 0; step < OOL_TABLE_CAPACITY; ++step) {
+        size_t pos = (idx + step) & (OOL_TABLE_CAPACITY - 1u);
+        if (ool_slots[pos].deser == deser) {
             spin_unlock(&ool_lock);
             return -1;
         }
-        if (!ool_slots[i].deser && free_idx == OOL_TABLE_CAPACITY) {
-            free_idx = i;
+        if (!ool_slots[pos].deser) {
+            ool_slots[pos].deser = deser;
+            ool_slots[pos].addr = addr;
+            ool_slots[pos].size = size;
+            spin_unlock(&ool_lock);
+            return 0;
         }
-    }
-    if (free_idx < OOL_TABLE_CAPACITY) {
-        ool_slots[free_idx].deser = deser;
-        ool_slots[free_idx].addr = addr;
-        ool_slots[free_idx].size = size;
-        spin_unlock(&ool_lock);
-        return 0;
     }
     spin_unlock(&ool_lock);
     return -1;
@@ -227,13 +261,27 @@ static int take_ool(const void *deser, uint64_t *out_addr, uint64_t *out_size)
 {
     if (!deser) return 0;
     spin_lock(&ool_lock);
-    for (size_t i = 0; i < OOL_TABLE_CAPACITY; ++i) {
-        if (ool_slots[i].deser == deser) {
-            *out_addr = ool_slots[i].addr;
-            *out_size = ool_slots[i].size;
-            ool_slots[i].deser = 0;
-            ool_slots[i].addr = 0;
-            ool_slots[i].size = 0;
+    size_t idx = ptr_hash(deser, OOL_TABLE_CAPACITY);
+    for (size_t step = 0; step < OOL_TABLE_CAPACITY; ++step) {
+        size_t pos = (idx + step) & (OOL_TABLE_CAPACITY - 1u);
+        if (!ool_slots[pos].deser) break;
+        if (ool_slots[pos].deser == deser) {
+            *out_addr = ool_slots[pos].addr;
+            *out_size = ool_slots[pos].size;
+            size_t hole = pos;
+            size_t cur = (hole + 1u) & (OOL_TABLE_CAPACITY - 1u);
+            while (ool_slots[cur].deser) {
+                size_t want = ptr_hash(ool_slots[cur].deser, OOL_TABLE_CAPACITY);
+                if (((cur - want) & (OOL_TABLE_CAPACITY - 1u)) >=
+                    ((cur - hole) & (OOL_TABLE_CAPACITY - 1u))) {
+                    ool_slots[hole] = ool_slots[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1u) & (OOL_TABLE_CAPACITY - 1u);
+            }
+            ool_slots[hole].deser = 0;
+            ool_slots[hole].addr = 0;
+            ool_slots[hole].size = 0;
             spin_unlock(&ool_lock);
             return 1;
         }
@@ -262,9 +310,9 @@ static void *deserialize_shmem(void *self_cls, void *selector, void *deserialize
     uint64_t length = 0;
     uint32_t port = 0;
 
-    signed char tag_ok = read_u32(deserializer, sel_registerName("readU32:"), &tag);
+    signed char tag_ok = read_u32(deserializer, sel_read_u32, &tag);
     signed char len_ok = (tag_ok && tag == XPC_WIRE_SHMEM_TAG)
-                             ? read_u64(deserializer, sel_registerName("readU64:"), &length)
+                             ? read_u64(deserializer, sel_read_u64, &length)
                              : 0;
     if (!tag_ok || tag != XPC_WIRE_SHMEM_TAG || !len_ok ||
         !length || length > (uint64_t)SIZE_MAX) {
@@ -276,7 +324,7 @@ static void *deserialize_shmem(void *self_cls, void *selector, void *deserialize
         return 0;
     }
 
-    signed char port_ok = read_port(deserializer, sel_registerName("readPort:type:"),
+    signed char port_ok = read_port(deserializer, sel_read_port,
                                     &port, MACH_MSG_TYPE_PORT_SEND);
     if (!port_ok || !port) {
         if (should_log_cap(&wire_fail_logs, WIRE_FAIL_LOG_LIMIT)) {
@@ -288,8 +336,8 @@ static void *deserialize_shmem(void *self_cls, void *selector, void *deserialize
         return 0;
     }
 
-    void *obj = send_void(self_cls, sel_registerName("alloc"));
-    if (obj) obj = send_void(obj, sel_registerName("init"));
+    void *obj = send_void(self_cls, sel_alloc);
+    if (obj) obj = send_void(obj, sel_init);
     if (!obj || track_shmem(obj, port, length)) {
         if (should_log_cap(&wire_fail_logs, WIRE_FAIL_LOG_LIMIT)) {
             printf("Host XPC shmem alloc/track failed: obj=%p port=0x%x tag=0x%x length=%llu\n",
@@ -367,7 +415,7 @@ static void *alloc_xpc_data(void *self_cls, const void *bytes, size_t length)
 {
     void *(*send_void)(void *, void *) = (void *)objc_msgSend;
     void *(*init_bytes)(void *, void *, const void *, size_t) = (void *)objc_msgSend;
-    void *obj = send_void(self_cls, sel_registerName("alloc"));
+    void *obj = send_void(self_cls, sel_alloc);
     if (!obj) {
         if (should_log_cap(&wire_fail_logs, WIRE_FAIL_LOG_LIMIT)) {
             printf("Host XPC data alloc failed length=%zu\n", length);
@@ -375,7 +423,7 @@ static void *alloc_xpc_data(void *self_cls, const void *bytes, size_t length)
         }
         return 0;
     }
-    void *inited = init_bytes(obj, sel_registerName("initWithBytes:length:"), bytes, length);
+    void *inited = init_bytes(obj, sel_init_with_bytes, bytes, length);
     if (!inited && should_log_cap(&wire_fail_logs, WIRE_FAIL_LOG_LIMIT)) {
         printf("Host XPC data initWithBytes failed length=%zu\n", length);
         fflush(0);
@@ -401,9 +449,9 @@ static void *deserialize_data(void *self_cls, void *selector, void *deserializer
     uint32_t tag = 0;
     uint32_t length = 0;
 
-    signed char tag_ok = read_u32(deserializer, sel_registerName("readU32:"), &tag);
+    signed char tag_ok = read_u32(deserializer, sel_read_u32, &tag);
     signed char len_ok = (tag_ok && tag == XPC_WIRE_DATA_TAG)
-                             ? read_u32(deserializer, sel_registerName("readU32:"), &length)
+                             ? read_u32(deserializer, sel_read_u32, &length)
                              : 0;
     if (!tag_ok || tag != XPC_WIRE_DATA_TAG || !len_ok) {
         if (should_log_cap(&wire_fail_logs, WIRE_FAIL_LOG_LIMIT)) {
@@ -420,7 +468,7 @@ static void *deserialize_data(void *self_cls, void *selector, void *deserializer
             return alloc_xpc_data(self_cls, &dummy, 0);
         }
         const void *bytes = 0;
-        signed char consume_ok = consume_region(deserializer, sel_registerName("consume:region:"),
+        signed char consume_ok = consume_region(deserializer, sel_consume_region,
                                                 (size_t)length, &bytes);
         if (!consume_ok || !bytes) {
             if (should_log_cap(&wire_fail_logs, WIRE_FAIL_LOG_LIMIT)) {
@@ -434,7 +482,7 @@ static void *deserialize_data(void *self_cls, void *selector, void *deserializer
     }
 
     uint32_t port = 0;
-    signed char port_ok = read_port(deserializer, sel_registerName("readPort:type:"),
+    signed char port_ok = read_port(deserializer, sel_read_port,
                                     &port, MACH_MSG_TYPE_PORT_SEND);
     if (!port_ok || !port) {
         if (should_log_cap(&wire_fail_logs, WIRE_FAIL_LOG_LIMIT)) {
@@ -624,6 +672,14 @@ __attribute__((constructor)) static void install_host_shmem_wire(void)
     void *data_meta = 0;
     require_libxpc_class("OS_xpc_data", &data_meta, 0);
     void *deser_cls = require_libxpc_class("OS_xpc_deserializer", 0, 0);
+
+    sel_read_u32 = sel_registerName("readU32:");
+    sel_read_u64 = sel_registerName("readU64:");
+    sel_read_port = sel_registerName("readPort:type:");
+    sel_consume_region = sel_registerName("consume:region:");
+    sel_alloc = sel_registerName("alloc");
+    sel_init = sel_registerName("init");
+    sel_init_with_bytes = sel_registerName("initWithBytes:length:");
 
     void *deser_sel = sel_registerName("deserialize:");
     void *dealloc_sel = sel_registerName("dealloc");

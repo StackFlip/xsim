@@ -1010,6 +1010,64 @@ class RuntimeUnitTests(unittest.TestCase):
                     {root, sub, f, link},
                 )
 
+    def test_sample_shm_ratios_row_sampled_and_cached_by_seq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shm = Path(tmp) / "frames.shm"
+            w, h = 64, 64
+            bpr = w * 4
+            payload_len = bpr * h
+            slot_cap = payload_len
+            hdr = struct.pack(
+                "<IIIIQQIIIIIQI",
+                0x52465358,
+                1,
+                64,
+                1,
+                slot_cap,
+                7,
+                0,
+                w,
+                h,
+                bpr,
+                0x42475241,
+                payload_len,
+                0,
+            )
+            pixels = bytearray(b"\x10\x80\xff\xff" * (w * h))
+            shm.write_bytes(hdr + pixels)
+            cache: dict[str, tuple[int, tuple[float, float, int]]] = {}
+            first = in_container_boot._sample_shm_ratios(shm, cache=cache)
+            self.assertIsNotNone(first)
+            assert first is not None
+            self.assertEqual(first[0], 1.0)
+            self.assertEqual(first[1], 1.0)
+            # With explicit cache, same seq returns cached value even before overwrite is seen
+            shm.write_bytes(hdr + bytearray(payload_len))
+            cached = in_container_boot._sample_shm_ratios(shm, cache=cache)
+            self.assertEqual(cached, first)
+            # Stateless default reads updated payload immediately even with same seq
+            self.assertEqual(in_container_boot._sample_shm_ratios(shm), (0.0, 0.0, 1))
+            # Advancing seq invalidates explicit cache and reads updated rows
+            hdr2 = struct.pack(
+                "<IIIIQQIIIIIQI",
+                0x52465358,
+                1,
+                64,
+                1,
+                slot_cap,
+                8,
+                0,
+                w,
+                h,
+                bpr,
+                0x42475241,
+                payload_len,
+                0,
+            )
+            shm.write_bytes(hdr2 + bytearray(payload_len))
+            updated = in_container_boot._sample_shm_ratios(shm, cache=cache)
+            self.assertEqual(updated, (0.0, 0.0, 1))
+
     def test_zero_lab_paths_across_repo_code(self) -> None:
         for rel_dir in ("oci", "runtime", "crates"):
             base = REPO_ROOT / rel_dir

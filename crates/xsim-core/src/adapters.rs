@@ -272,7 +272,7 @@ mod tests {
     fn checked_in_adapter_manifest_matches_disk_sha256_and_completeness() {
         let manifest = AdapterManifest::parse_toml(CHECKED_IN_MANIFEST).unwrap();
         assert_eq!(manifest.schema_version, 1);
-        assert_eq!(manifest.milestone, "xsim-wave6.27e");
+        assert_eq!(manifest.milestone, "xsim-wave6.28");
         assert_eq!(manifest.files.len(), 119);
 
         let adapters_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters");

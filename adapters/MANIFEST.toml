@@ -1,6 +1,6 @@
-# Pinned SHA-256 inventory of active Wave 6.27e C/ASM/ObjC/H adapters migrated into xsim.
+# Pinned SHA-256 inventory of active Wave 6.28 C/ASM/ObjC/H adapters migrated into xsim.
 schema_version = 1
-milestone = "xsim-wave6.27e"
+milestone = "xsim-wave6.28"
 
 [[files]]
 path = "display/apple_image.h"
@@ -85,7 +85,7 @@ sha256 = "6667748d42198599f59bce1ba54ac06f4438e085b65beb4b94883138298e4a1f"
 [[files]]
 path = "display/iosurface_cpu.m"
 group = "display"
-sha256 = "44ff827267be3260be0f1f98d39f941e5fcc2a81a51ddd852e6e609dcfd6ad0b"
+sha256 = "cefe875448db91bd562418eb52525df8ead38ab462110547b08f9ed25c272411"
 
 [[files]]
 path = "display/iosurface_export.c"
@@ -110,7 +110,7 @@ sha256 = "8b3e52dfbd8cdc77a6b73eb1cfee733532ef8814e81ab4df9fd962e52a77ea59"
 [[files]]
 path = "display/iosurface_remote_server.c"
 group = "display"
-sha256 = "2349987ff7bb50339c6ac6cc52bf2d8bd7ce4d65555586d79ec8b856ba2a50a0"
+sha256 = "9b4a710a492fad53f4253a2533cd9ff9e11c3d763a94e9441dbcd90bfb1804ba"
 
 [[files]]
 path = "display/metal_host_compat.c"
@@ -130,7 +130,7 @@ sha256 = "7678d2239d4bbeefcaa8b531b814c26824078760bd84dc6a4a3b1ab96a7488fa"
 [[files]]
 path = "display/metal_sim_server.c"
 group = "display"
-sha256 = "3f0e5026d169fe02d429053aaab77d4369f4a91a3e1ade88cbfab53c95ff9434"
+sha256 = "091c0388a70af7f8b023405afbb519b3e5c87c155be0f4ba5a2b008b2c064a27"
 
 [[files]]
 path = "display/metal_vulkan_ipc.h"
@@ -155,7 +155,7 @@ sha256 = "f282f3728189a2a5d5bab9c0d44ba1df50c49aad07f0343a7865d888ec1a0185"
 [[files]]
 path = "display/sfb_listener.c"
 group = "display"
-sha256 = "9c84d5a7b4708405c3d9c44e9365734d71140b079f1ad10d8970a07274aadbc2"
+sha256 = "20ed0107e31b313216f44984cd78c8d12f83dbbf0d2e2fa791b35bcd87f43c7a"
 
 [[files]]
 path = "display/spawn_stdio_sim.c"
@@ -200,7 +200,7 @@ sha256 = "fed6cc7648be10fbc96216b17b6d952f08ae70c3feec3134242318aca8ae5b71"
 [[files]]
 path = "kernel/anonymous_vm.c"
 group = "kernel"
-sha256 = "96de926aa7aa29a21957d2f06edc65ffb8d601349fab811ee27b420b00a0c52a"
+sha256 = "a8b67e75bab18e87e06cebb144eb491325185053b947456bb84db74ef5b26dbd"
 
 [[files]]
 path = "kernel/anonymous_vm_forward.S"
@@ -575,7 +575,7 @@ sha256 = "947ab04b5fa6334d0934ed64771ff5d83584a0d477977d2a16e38e63ef137ccc"
 [[files]]
 path = "kernel/xpc_shmem_wire.c"
 group = "kernel"
-sha256 = "97c331dfb6f2b5ecd59c65bba7b84a2ab2ee6b140874b7dc21c768c207344e69"
+sha256 = "6d594a159f30c72c6dbed7179ada527a693841193d65aac891657f6370278f4b"
 
 [[files]]
 path = "kernel/xpc_string_wire.c"

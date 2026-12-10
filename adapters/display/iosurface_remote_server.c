@@ -92,21 +92,42 @@ static void namespace_lookup(const char *stage, uint32_t context,
 #define XSIM_IOSURFACE_POOL_MAX_BYTES (1024ULL * 1024ULL * 1024ULL)
 #endif
 
+#define ALLOC_HASH_BUCKETS 1024u
+#define PEER_REF_BUCKETS 64u
+
 struct Peer;
 struct Allocation {
     const void *surface;
     struct Allocation *next;
+    struct Allocation *id_next;
+    struct Allocation *port_next;
     struct Peer *lock_owner;
     uint32_t id, references, lock_options;
+    uint32_t mach_port;
+    int cached_state_valid;
+    uint32_t cached_state[18];
+    struct xsim_surface_memory cached_memory;
     uint64_t bytes;
     uint64_t use_count;
     uint32_t purgeable_state;  /* IOSurfacePurgeableState set via method 13 */
     void *values;              /* CF dictionary set through methods 9, 11 and 12 */
     xpc_object_t attachments;  /* validated bulk attachment fields from method 20 */
 };
-struct Reference { struct Reference *next; struct Allocation *allocation; unsigned count; uint64_t use_count[2]; };
-struct Peer { xpc_connection_t connection; struct Reference *references; };
+struct Reference {
+    struct Reference *next;
+    struct Reference *bucket_next;
+    struct Allocation *allocation;
+    unsigned count;
+    uint64_t use_count[2];
+};
+struct Peer {
+    xpc_connection_t connection;
+    struct Reference *references;
+    struct Reference *ref_buckets[PEER_REF_BUCKETS];
+};
 static struct Allocation *allocations;
+static struct Allocation *alloc_id_buckets[ALLOC_HASH_BUCKETS];
+static struct Allocation *alloc_port_buckets[ALLOC_HASH_BUCKETS];
 static uint64_t allocated_bytes;
 static int diagnostic;
 static int quiet_logging;
@@ -282,14 +303,69 @@ static void sync_gpu_surface_to_cpu_if_dirty(struct Allocation *a)
 
 static struct Allocation *find(uint32_t id)
 {
-    for (struct Allocation *a = allocations; a; a = a->next) if (a->id == id) return a;
+    for (struct Allocation *a = alloc_id_buckets[id & (ALLOC_HASH_BUCKETS - 1u)]; a; a = a->id_next) {
+        if (a->id == id) return a;
+    }
     return 0;
+}
+
+static struct Allocation *find_by_mach_port(uint32_t port)
+{
+    if (!port) return 0;
+    for (struct Allocation *a = alloc_port_buckets[port & (ALLOC_HASH_BUCKETS - 1u)]; a; a = a->port_next) {
+        if (a->mach_port == port) return a;
+    }
+    return 0;
+}
+
+static void link_allocation(struct Allocation *a)
+{
+    a->next = allocations;
+    allocations = a;
+    uint32_t b = a->id & (ALLOC_HASH_BUCKETS - 1u);
+    a->id_next = alloc_id_buckets[b];
+    alloc_id_buckets[b] = a;
+    allocated_bytes += a->bytes;
+}
+
+static void register_allocation_port(struct Allocation *a, uint32_t port)
+{
+    if (!a || !port || a->mach_port == port) return;
+    if (a->mach_port) return;
+    a->mach_port = port;
+    uint32_t b = port & (ALLOC_HASH_BUCKETS - 1u);
+    a->port_next = alloc_port_buckets[b];
+    alloc_port_buckets[b] = a;
+}
+
+static void unlink_allocation(struct Allocation *a)
+{
+    struct Allocation **link = &allocations;
+    while (*link && *link != a) link = &(*link)->next;
+    if (*link == a) *link = a->next;
+
+    uint32_t ib = a->id & (ALLOC_HASH_BUCKETS - 1u);
+    struct Allocation **ilink = &alloc_id_buckets[ib];
+    while (*ilink && *ilink != a) ilink = &(*ilink)->id_next;
+    if (*ilink == a) *ilink = a->id_next;
+
+    if (a->mach_port) {
+        uint32_t pb = a->mach_port & (ALLOC_HASH_BUCKETS - 1u);
+        struct Allocation **plink = &alloc_port_buckets[pb];
+        while (*plink && *plink != a) plink = &(*plink)->port_next;
+        if (*plink == a) *plink = a->port_next;
+        a->mach_port = 0;
+    }
+    allocated_bytes -= a->bytes;
 }
 
 static struct Reference *reference(struct Peer *peer, struct Allocation *allocation)
 {
-    for (struct Reference *r = peer->references; r; r = r->next)
+    if (!allocation) return 0;
+    uint32_t b = allocation->id & (PEER_REF_BUCKETS - 1u);
+    for (struct Reference *r = peer->ref_buckets[b]; r; r = r->bucket_next) {
         if (r->allocation == allocation) return r;
+    }
     return 0;
 }
 
@@ -299,7 +375,12 @@ static int add_reference(struct Peer *peer, struct Allocation *allocation)
     if (!r) {
         r = calloc(1, sizeof(*r));
         if (!r) return -1;
-        r->allocation = allocation; r->next = peer->references; peer->references = r;
+        r->allocation = allocation;
+        r->next = peer->references;
+        peer->references = r;
+        uint32_t b = allocation->id & (PEER_REF_BUCKETS - 1u);
+        r->bucket_next = peer->ref_buckets[b];
+        peer->ref_buckets[b] = r;
     }
     ++r->count; ++allocation->references;
     return 0;
@@ -313,12 +394,15 @@ static void release_reference(struct Peer *peer, struct Reference *r)
         a->use_count = a->use_count > held ? a->use_count - held : 0;
         struct Reference **link = &peer->references;
         while (*link != r) link = &(*link)->next;
-        *link = r->next; free(r);
+        *link = r->next;
+        uint32_t b = a->id & (PEER_REF_BUCKETS - 1u);
+        struct Reference **blink = &peer->ref_buckets[b];
+        while (*blink != r) blink = &(*blink)->bucket_next;
+        *blink = r->bucket_next;
+        free(r);
     }
     if (--a->references == 0) {
-        struct Allocation **link = &allocations;
-        while (*link != a) link = &(*link)->next;
-        *link = a->next; allocated_bytes -= a->bytes;
+        unlink_allocation(a);
         if (a->values) CFRelease(a->values);
         if (a->attachments) xpc_release(a->attachments);
         CFRelease(a->surface); free(a);
@@ -440,34 +524,42 @@ static uint32_t copy_attachments(struct Allocation *a, xpc_object_t reply)
     return 0;
 }
 
+static int ensure_cached_state(struct Allocation *a)
+{
+    if (a->cached_state_valid) return 0;
+    if (xsim_iosurface_copy_memory(a->surface, &a->cached_memory)) return -1;
+    memset(a->cached_state, 0, sizeof(a->cached_state));
+    a->cached_state[1] = a->id;
+    a->cached_state[2] = (uint32_t)IOSurfaceGetAllocSize(a->surface);
+    a->cached_state[3] = (uint32_t)IOSurfaceGetWidth(a->surface);
+    a->cached_state[4] = (uint32_t)IOSurfaceGetHeight(a->surface);
+    a->cached_state[5] = (uint32_t)IOSurfaceGetBytesPerRow(a->surface);
+    a->cached_state[6] = a->cached_memory.pixel_offset;
+    a->cached_state[7] = IOSurfaceGetPixelFormat(a->surface);
+    a->cached_state[10] = (uint32_t)IOSurfaceGetBytesPerElement(a->surface);
+    a->cached_state[11] = 1;
+    a->cached_state[12] = 1;
+    a->cached_state_valid = 1;
+    return 0;
+}
+
 static void state(xpc_object_t reply, struct Allocation *a)
 {
-    struct xsim_surface_memory memory;
-    if (xsim_iosurface_copy_memory(a->surface, &memory)) return;
+    if (ensure_cached_state(a)) return;
     /* Exact decoded state offsets. Unknown fields remain zero and planar/GPU
      * controls return unsupported. This is a packed, CPU-backed allocation. */
-    uint32_t value[18] = {0};
-    value[1] = a->id;
-    value[2] = (uint32_t)IOSurfaceGetAllocSize(a->surface);
-    value[3] = (uint32_t)IOSurfaceGetWidth(a->surface);
-    value[4] = (uint32_t)IOSurfaceGetHeight(a->surface);
-    value[5] = (uint32_t)IOSurfaceGetBytesPerRow(a->surface);
-    value[6] = memory.pixel_offset;
-    value[7] = IOSurfaceGetPixelFormat(a->surface);
-    value[10] = (uint32_t)IOSurfaceGetBytesPerElement(a->surface); value[11] = 1; value[12] = 1;
-    value[13] = IOSurfaceGetSeed(a->surface);
-    xpc_dictionary_set_data(reply, "SurfaceState", value, sizeof(value));
+    a->cached_state[13] = IOSurfaceGetSeed(a->surface);
+    xpc_dictionary_set_data(reply, "SurfaceState", a->cached_state, sizeof(a->cached_state));
 }
 
 static uint32_t memory_reply(xpc_object_t reply, struct Allocation *a)
 {
-    struct xsim_surface_memory memory;
-    if (xsim_iosurface_copy_memory(a->surface, &memory)) return BAD_ARGUMENT;
+    if (ensure_cached_state(a)) return BAD_ARGUMENT;
     xpc_object_t descriptor = xpc_dictionary_create(0, 0, 0);
     if (!descriptor) return NO_MEMORY;
     xpc_dictionary_set_uint64(descriptor, "XsimPOSIXSharedMemory", 1);
-    xpc_dictionary_set_string(descriptor, "Name", memory.name);
-    xpc_dictionary_set_uint64(descriptor, "Length", memory.mapping_bytes);
+    xpc_dictionary_set_string(descriptor, "Name", a->cached_memory.name);
+    xpc_dictionary_set_uint64(descriptor, "Length", a->cached_memory.mapping_bytes);
     xpc_dictionary_set_value(reply, "MemoryObject", descriptor);
     xpc_release(descriptor);
     state(reply, a);
@@ -553,11 +645,16 @@ static uint32_t create_or_lookup(struct Peer *peer, xpc_object_t request, xpc_ob
     } else {
         uint32_t port = xpc_dictionary_copy_mach_send(request, "MachPort");
         if (!port) return BAD_ARGUMENT;
-        surface = IOSurfaceLookupFromMachPort(port);
-        mach_port_deallocate(mach_task_self_, port);
-        if (!surface) return NOT_FOUND;
-        a = find(IOSurfaceGetID(surface));
-        if (a) { CFRelease(surface); surface = 0; }
+        a = find_by_mach_port(port);
+        if (a) {
+            mach_port_deallocate(mach_task_self_, port);
+        } else {
+            surface = IOSurfaceLookupFromMachPort(port);
+            mach_port_deallocate(mach_task_self_, port);
+            if (!surface) return NOT_FOUND;
+            a = find(IOSurfaceGetID(surface));
+            if (a) { CFRelease(surface); surface = 0; }
+        }
     }
     if (!a) {
         struct xsim_surface_memory memory;
@@ -573,6 +670,8 @@ static uint32_t create_or_lookup(struct Peer *peer, xpc_object_t request, xpc_ob
             CFRelease(surface); return NO_MEMORY;
         }
         a->surface = surface; a->id = IOSurfaceGetID(surface); a->bytes = memory.mapping_bytes;
+        a->cached_memory = memory;
+        (void)ensure_cached_state(a);
         if (creation_properties) {
             if (!values(a)) {
                 CFRelease(creation_properties);
@@ -584,12 +683,12 @@ static uint32_t create_or_lookup(struct Peer *peer, xpc_object_t request, xpc_ob
             CFRelease(creation_properties);
             creation_properties = 0;
         }
-        a->next = allocations; allocations = a; allocated_bytes += a->bytes;
+        link_allocation(a);
     }
     if (creation_properties) CFRelease(creation_properties);
     if (add_reference(peer, a)) {
         if (!a->references) {
-            allocations = a->next; allocated_bytes -= a->bytes;
+            unlink_allocation(a);
             if (a->values) CFRelease(a->values);
             CFRelease(a->surface); free(a);
         }
@@ -674,6 +773,7 @@ static uint32_t handle(struct Peer *peer, xpc_object_t request, xpc_object_t rep
     if (method == 14) {
         uint32_t port = IOSurfaceCreateMachPort(a->surface);
         if (!port) return NO_MEMORY;
+        register_allocation_port(a, port);
         xpc_dictionary_set_mach_send(reply, "MachPort", port);
         mach_port_deallocate(mach_task_self_, port);
         return 0;
@@ -687,7 +787,7 @@ static uint32_t handle(struct Peer *peer, xpc_object_t request, xpc_object_t rep
         if (!result) {
             a->lock_owner = peer;
             a->lock_options = (uint32_t)options;
-            sync_gpu_surface_to_cpu_if_dirty(a);
+            if (!(options & 2u)) sync_gpu_surface_to_cpu_if_dirty(a);
         }
     } else {
         if (a->lock_owner != peer) return BAD_ARGUMENT;

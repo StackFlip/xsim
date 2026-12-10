@@ -28,7 +28,7 @@ const DEFAULT_BOOT_TIMEOUT_SECS: u64 = 180;
 const PNG_MAGIC: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const PINNED_OCI_TOML: &str = include_str!("../../../pins/oci.toml");
-const DEFAULT_LOCAL_OCI_TAG: &str = "localhost/xsim-runtime:wave6.27e";
+const DEFAULT_LOCAL_OCI_TAG: &str = "localhost/xsim-runtime:wave6.28";
 const SOCK_FILES: [&str; 8] = [
     "display.sock",
     "input.sock",
@@ -571,6 +571,15 @@ fn debug_logs_enabled(env_vars: &BTreeMap<String, String>) -> bool {
     env_vars.get("XSIM_DEBUG_LOGS").is_some_and(|v| v == "1")
 }
 
+/// Resolve display refresh rate in hundredths of Hz (`3000..=12000`), defaulting to `6000`.
+fn refresh_centihz_from_env(env_vars: &BTreeMap<String, String>) -> u32 {
+    env_vars
+        .get("XSIM_REFRESH_CENTIHZ")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&hz| (3000..=12000).contains(&hz))
+        .unwrap_or(6000)
+}
+
 fn prepare_boot_dirs(
     layout: &DeviceLayout,
     fresh: bool,
@@ -912,7 +921,7 @@ fn launch_container_and_wait(
         boot_script_host_path: boot_script.to_path_buf(),
         metal_enabled: true,
         debug_logs: debug_logs_enabled(env_vars),
-        refresh_centihz: 6000,
+        refresh_centihz: refresh_centihz_from_env(env_vars),
         boot_profile,
         frame_trace: frame_trace_enabled(env_vars),
     };
@@ -2313,6 +2322,18 @@ mod tests {
             Some("user.slice/user-1000.slice/libpod-123.scope/container")
         );
         assert_eq!(parse_cgroup_v2_rel_path("0::/\n"), None);
+    }
+
+    #[test]
+    fn resolves_refresh_centihz_with_bounds_and_fallback() {
+        let mut env = BTreeMap::new();
+        assert_eq!(refresh_centihz_from_env(&env), 6000);
+        env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "12000".to_owned());
+        assert_eq!(refresh_centihz_from_env(&env), 12000);
+        env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "900".to_owned());
+        assert_eq!(refresh_centihz_from_env(&env), 6000);
+        env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "invalid".to_owned());
+        assert_eq!(refresh_centihz_from_env(&env), 6000);
     }
 
     #[test]
