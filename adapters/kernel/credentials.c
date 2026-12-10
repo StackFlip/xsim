@@ -34,16 +34,71 @@ static long credentials(uint32_t operation,uint32_t first,uint32_t second)
     }
     return message.reply.result?message.reply.result:(long)message.reply.value;
 }
-long xsim_sys_getuid(void){return credentials(XSIM_GETUID,0,0);}
-long xsim_sys_geteuid(void){return credentials(XSIM_GETEUID,0,0);}
-long xsim_sys_getgid(void){return credentials(XSIM_GETGID,0,0);}
-long xsim_sys_getegid(void){return credentials(XSIM_GETEGID,0,0);}
-long xsim_sys_setuid(uint32_t uid){return credentials(XSIM_SETUID,uid,0);}
-long xsim_sys_seteuid(uint32_t uid){return credentials(XSIM_SETEUID,uid,0);}
-long xsim_sys_setgid(uint32_t gid){return credentials(XSIM_SETGID,gid,0);}
-long xsim_sys_setegid(uint32_t gid){return credentials(XSIM_SETEGID,gid,0);}
-long xsim_sys_setreuid(uint32_t real,uint32_t effective){return credentials(XSIM_SETREUID,real,effective);}
-long xsim_sys_setregid(uint32_t real,uint32_t effective){return credentials(XSIM_SETREGID,real,effective);}
+static uint32_t overrides_seen;
+static volatile int cred_cache_lock;
+static uint32_t cred_cache_seq;
+static uint32_t cred_cache_mask;
+static uint32_t cred_cache_vals[4];
+
+static inline void cred_lock_acquire(void)
+{
+    while (__atomic_test_and_set(&cred_cache_lock, __ATOMIC_ACQUIRE)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+}
+
+static inline void cred_lock_release(void)
+{
+    __atomic_clear(&cred_cache_lock, __ATOMIC_RELEASE);
+}
+
+static long cached_get_cred(uint32_t op)
+{
+    if (op < 4u && !__atomic_load_n(&overrides_seen, __ATOMIC_ACQUIRE)) {
+        uint32_t s1 = __atomic_load_n(&cred_cache_seq, __ATOMIC_ACQUIRE);
+        if ((s1 & 1u) == 0u && (__atomic_load_n(&cred_cache_mask, __ATOMIC_ACQUIRE) & (1u << op))) {
+            uint32_t v = __atomic_load_n(&cred_cache_vals[op], __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&cred_cache_seq, __ATOMIC_RELAXED) == s1) return (long)v;
+        }
+    }
+    uint32_t s0 = __atomic_load_n(&cred_cache_seq, __ATOMIC_ACQUIRE);
+    long r = credentials(op, 0, 0);
+    if (op < 4u && r >= 0 && (s0 & 1u) == 0u && !__atomic_load_n(&overrides_seen, __ATOMIC_ACQUIRE)) {
+        cred_lock_acquire();
+        if (__atomic_load_n(&cred_cache_seq, __ATOMIC_RELAXED) == s0 &&
+            !__atomic_load_n(&overrides_seen, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&cred_cache_vals[op], (uint32_t)r, __ATOMIC_RELAXED);
+            __atomic_fetch_or(&cred_cache_mask, 1u << op, __ATOMIC_RELEASE);
+        }
+        cred_lock_release();
+    }
+    return r;
+}
+
+static long mutating_set_cred(uint32_t op, uint32_t first, uint32_t second)
+{
+    cred_lock_acquire();
+    __atomic_fetch_add(&cred_cache_seq, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&cred_cache_mask, 0u, __ATOMIC_RELEASE);
+    long r = credentials(op, first, second);
+    __atomic_fetch_add(&cred_cache_seq, 1u, __ATOMIC_RELEASE);
+    cred_lock_release();
+    return r;
+}
+
+long xsim_sys_getuid(void){return cached_get_cred(XSIM_GETUID);}
+long xsim_sys_geteuid(void){return cached_get_cred(XSIM_GETEUID);}
+long xsim_sys_getgid(void){return cached_get_cred(XSIM_GETGID);}
+long xsim_sys_getegid(void){return cached_get_cred(XSIM_GETEGID);}
+long xsim_sys_setuid(uint32_t uid){return mutating_set_cred(XSIM_SETUID,uid,0);}
+long xsim_sys_seteuid(uint32_t uid){return mutating_set_cred(XSIM_SETEUID,uid,0);}
+long xsim_sys_setgid(uint32_t gid){return mutating_set_cred(XSIM_SETGID,gid,0);}
+long xsim_sys_setegid(uint32_t gid){return mutating_set_cred(XSIM_SETEGID,gid,0);}
+long xsim_sys_setreuid(uint32_t real,uint32_t effective){return mutating_set_cred(XSIM_SETREUID,real,effective);}
+long xsim_sys_setregid(uint32_t real,uint32_t effective){return mutating_set_cred(XSIM_SETREGID,real,effective);}
 
 /* Calling-thread requests. The server copies user memory, so a bad address
  * is EFAULT rather than a fault in this library. */
@@ -74,12 +129,21 @@ static long thread_credentials(uint32_t operation,uint32_t first,uint32_t second
 }
 /* No thread of this image has had an override until settid succeeds; only
  * then can creation or fork need to carry one (overrides end at exec). */
-static uint32_t overrides_seen;
-long xsim_sys_gettid(uint32_t *uid,uint32_t *gid){return thread_credentials(XSIM_GETTID,0,0,(uintptr_t)uid,(uintptr_t)gid);}
+long xsim_sys_gettid(uint32_t *uid,uint32_t *gid)
+{
+    if(!__atomic_load_n(&overrides_seen,__ATOMIC_ACQUIRE))return -3; /* -ESRCH */
+    return thread_credentials(XSIM_GETTID,0,0,(uintptr_t)uid,(uintptr_t)gid);
+}
 long xsim_sys_settid(uint32_t uid,uint32_t gid)
 {
     long result=thread_credentials(XSIM_SETTID,uid,gid,0,0);
-    if(!result&&uid!=XSIM_KAUTH_UID_NONE)__atomic_store_n(&overrides_seen,1,__ATOMIC_RELEASE);
+    if(!result&&uid!=XSIM_KAUTH_UID_NONE) {
+        cred_lock_acquire();
+        __atomic_fetch_add(&cred_cache_seq,2u,__ATOMIC_ACQ_REL);
+        __atomic_store_n(&cred_cache_mask,0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&overrides_seen,1,__ATOMIC_RELEASE);
+        cred_lock_release();
+    }
     return result;
 }
 long xsim_sys_getgroups(uint32_t size,uint32_t *groups){return thread_credentials(XSIM_GETGROUPS,size,0,(uintptr_t)groups,0);}
@@ -177,7 +241,11 @@ static void failed_fork_child(long pid)
  * stack displacement. Normalize it before C uses aligned stack objects. */
 __attribute__((force_align_arg_pointer)) long xsim_credential_sys_fork(void)
 {
-    if(!__atomic_load_n(&overrides_seen,__ATOMIC_ACQUIRE))return xsim_sys_fork();
+    if(!__atomic_load_n(&overrides_seen,__ATOMIC_ACQUIRE)) {
+        long r=xsim_sys_fork();
+        if(r==0){cred_cache_lock=0;cred_cache_mask=0;cred_cache_seq=0;}
+        return r;
+    }
     uint64_t token=0;
     long prepared=thread_credentials(XSIM_FORK_PREPARE,0,0,(uintptr_t)&token,0);
     if(prepared)return prepared;
@@ -207,7 +275,7 @@ __attribute__((force_align_arg_pointer)) long xsim_credential_sys_fork(void)
         if(!now||now>=deadline)break;
         fork_pause();
     }
-    if(!status)return 0;
+    if(!status){cred_cache_lock=0;cred_cache_mask=0;cred_cache_seq=0;return 0;}
     /* A failed/unverifiable claim cannot expose the inherited process ID.
      * The parent observes the refusal or timeout and returns a fork error. */
     linux_call(231,127,0,0,0); /* exit_group, before libc returns to user code */

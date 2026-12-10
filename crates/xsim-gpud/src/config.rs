@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_IN_FLIGHT_SUBMITS: u8 = 16;
 
 /// Default pipelined in-flight command-buffer queue depth.
-pub const DEFAULT_MAX_IN_FLIGHT_SUBMITS: u8 = 4;
+pub const DEFAULT_MAX_IN_FLIGHT_SUBMITS: u8 = 8;
 
 /// Usage banner returned for `--help` and CLI parsing failures.
 pub const DAEMON_USAGE: &str = "Usage: xsim-gpud --socket <path> [--cache-dir <path>] [--shm-path <path>] [--display-socket <path>] [--backend auto|hardware|lavapipe] [--max-in-flight <1..=16>] [--quiet] [--frame-trace]";

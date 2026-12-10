@@ -285,7 +285,7 @@ sha256 = "ff32b098cc58346628853aca36c94d8c9c137772ba369981f850090c702de392"
 [[files]]
 path = "kernel/credentials.c"
 group = "kernel"
-sha256 = "f37f6ec983f8042ff1c9ac67cf0118a33fb64447fb0d32c8e4861e64cad12bf9"
+sha256 = "1551637d10a1681e0799effb37e19d4675577f60a6be6fff149bc30d1233a802"
 
 [[files]]
 path = "kernel/csops_status.c"

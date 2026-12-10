@@ -1629,7 +1629,12 @@ def prepare_runtime(
     return manifest
 
 
-def rebuild_bridges_only(out_dir: Path) -> dict[str, object]:
+def rebuild_bridges_only(
+    out_dir: Path,
+    *,
+    image: str | None = None,
+    engine: str | None = None,
+) -> dict[str, object]:
     """Recompile repo-owned bridges and refresh overlay in an existing prepared runtime."""
     out_dir = Path(out_dir).resolve()
     manifest_path = out_dir / "prepared-manifest.json"
@@ -1643,10 +1648,12 @@ def rebuild_bridges_only(out_dir: Path) -> dict[str, object]:
     sys_ver = plistlib.loads(sys_ver_path.read_bytes())
     runtime_version = str(sys_ver.get("ProductVersion", manifest.get("runtime_version", "26.5")))
 
-    image = str(manifest.get("image") or "")
-    engine = str(manifest.get("engine") or "")
-    if image and engine:
-        toolchain = extract_toolchain_from_image(image, engine, out_dir / "toolchain-cache")
+    resolved_image = image or str(manifest.get("image") or "")
+    resolved_engine = engine or str(manifest.get("engine") or "")
+    if resolved_image and resolved_engine:
+        toolchain = extract_toolchain_from_image(resolved_image, resolved_engine, out_dir / "toolchain-cache")
+        manifest["image"] = resolved_image
+        manifest["engine"] = resolved_engine
         manifest["image_id"] = toolchain["image_id"]
     else:
         receipt_path = out_dir / "toolchain-cache" / "toolchain-receipt.json"
@@ -1746,7 +1753,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     if args.rebuild_bridges_only:
-        manifest = rebuild_bridges_only(args.out_dir)
+        manifest = rebuild_bridges_only(args.out_dir, image=args.image, engine=args.engine)
     else:
         manifest = prepare_runtime(
             out_dir=args.out_dir,

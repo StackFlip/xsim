@@ -760,6 +760,10 @@ impl VulkanHost {
         } else {
             u32::try_from(max_command_buffer_count.min(1024)).unwrap_or(1024)
         };
+        let min_count = u32::try_from(self.max_in_flight)
+            .unwrap_or(8)
+            .saturating_mul(2);
+        let count = count.max(min_count).min(1024);
         let queue = self
             .device
             .new_command_queue(count)
@@ -2423,6 +2427,18 @@ impl VulkanHost {
             .export_presented_dmabuf()
     }
 
+    /// Expose the owned Vulkan device handle for unit tests in sibling modules.
+    #[cfg(test)]
+    pub(crate) const fn test_device(&self) -> &Device {
+        &self.device
+    }
+
+    /// Allocate a test texture using the host's bindless texture index pool.
+    #[cfg(test)]
+    pub(crate) fn test_new_texture(&mut self, desc: &TextureDescriptor) -> Result<Texture, String> {
+        Ok(self.alloc_raw_device_texture(desc)?.0)
+    }
+
     /// Drain pending GPU work, join pipeline finisher workers, quiesce Vulkan, and tear down cleanly.
     pub fn shutdown(mut self) -> bool {
         self.finisher.drain_and_join();
@@ -2973,14 +2989,10 @@ fn submit_pipelined(
     ))
 }
 
-fn dedup_refs(refs: Vec<u32>) -> Vec<u32> {
-    let mut out = Vec::with_capacity(refs.len());
-    for r in refs {
-        if !out.contains(&r) {
-            out.push(r);
-        }
-    }
-    out
+fn dedup_refs(mut refs: Vec<u32>) -> Vec<u32> {
+    refs.sort_unstable();
+    refs.dedup();
+    refs
 }
 
 fn classify_written_textures(

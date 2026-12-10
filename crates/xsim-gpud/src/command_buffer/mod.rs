@@ -46,7 +46,7 @@ pub(crate) enum ActiveEncoder {
 }
 
 fn push_unique_buf_ref(refs: &mut Vec<u32>, buf_ref: u32) {
-    if buf_ref != 0 && !refs.contains(&buf_ref) {
+    if buf_ref != 0 {
         refs.push(buf_ref);
     }
 }
@@ -182,7 +182,12 @@ pub(crate) fn collect_referenced_buffer_refs(
         pay_off = seg_end;
         collect_segment_ref_ids(seg, &mut refs).ok()?;
     }
-    (pay_off == payload.len()).then_some(refs)
+    if pay_off != payload.len() {
+        return None;
+    }
+    refs.sort_unstable();
+    refs.dedup();
+    Some(refs)
 }
 
 /// Collect unique render pipeline refs referenced by `cmd 116` in graphics segments.

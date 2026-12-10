@@ -13,9 +13,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use metal2vulkan_runtime::{
-    Block, Buffer, BufferLayout, CommandBuffer, CommandQueue, Device, ExportHandle, MemoryClass,
-    PixelFormat, PlaneSpec, StorageMode, Surface, SurfaceForm, SurfaceSpec, Texture,
-    TextureDescriptor, TexturePlace, TextureType, TextureUsage,
+    BlitCommandEncoder, Block, Buffer, BufferLayout, CommandBuffer, CommandQueue, Device,
+    ExportHandle, MemoryClass, PixelFormat, PlaneSpec, StorageMode, Surface, SurfaceForm,
+    SurfaceSpec, Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
 };
 
 use crate::backend::wait_verify_cb;
@@ -183,7 +183,8 @@ pub struct DisplayPresenter {
     device: Device,
     queue: CommandQueue,
     shm_path: Option<PathBuf>,
-    canvas: Option<GpuCanvas>,
+    canvases: [Option<GpuCanvas>; 2],
+    active_canvas: usize,
     readback_slots: Vec<Arc<ReadbackSlot>>,
     shm_dirty_full: bool,
     latest_dmabuf: DmaBufSignal,
@@ -196,7 +197,8 @@ impl std::fmt::Debug for DisplayPresenter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DisplayPresenter")
             .field("has_shm_path", &self.shm_path.is_some())
-            .field("has_canvas", &self.canvas.is_some())
+            .field("has_canvas", &self.active_canvas_ref().is_some())
+            .field("active_canvas", &self.active_canvas)
             .field("readback_slots", &self.readback_slots.len())
             .finish_non_exhaustive()
     }
@@ -237,7 +239,8 @@ impl DisplayPresenter {
             device,
             queue,
             shm_path,
-            canvas: None,
+            canvases: [None, None],
+            active_canvas: 0,
             readback_slots: Vec::new(),
             shm_dirty_full: false,
             latest_dmabuf: Arc::new((
@@ -316,8 +319,12 @@ impl DisplayPresenter {
             && req.rect0[1] == 0
             && req.rect0[2] == req.width
             && req.rect0[3] == req.height;
+        let active_seeded = self.active_canvas_ref().is_some_and(|c| c.seeded);
+        if is_full && active_seeded {
+            self.active_canvas = usize::from(self.active_canvas == 0);
+        }
         self.ensure_canvas(req, src_desc.pixel_format)?;
-        if !self.canvas.as_ref().is_some_and(|c| c.seeded) && !is_full {
+        if !self.active_canvas_ref().is_some_and(|c| c.seeded) && !is_full {
             return Err("partial SFB presentation before initial full-frame seed".to_owned());
         }
 
@@ -348,7 +355,9 @@ impl DisplayPresenter {
         );
         Ok(PresentStats {
             is_full,
-            has_dmabuf: self.canvas.as_ref().is_some_and(|c| c.export_fd.is_some()),
+            has_dmabuf: self
+                .active_canvas_ref()
+                .is_some_and(|c| c.export_fd.is_some()),
             shm_queued,
             rect_bytes: copy_bytes,
         })
@@ -390,8 +399,21 @@ impl DisplayPresenter {
         {
             // Best-effort join on daemon shutdown.
         }
-        self.canvas = None;
+        self.canvases = [None, None];
+        self.active_canvas = 0;
         self.readback_slots.clear();
+    }
+
+    fn active_canvas_ref(&self) -> Option<&GpuCanvas> {
+        self.canvases
+            .get(self.active_canvas)
+            .and_then(Option::as_ref)
+    }
+
+    fn active_canvas_slot_mut(&mut self) -> Result<&mut Option<GpuCanvas>, String> {
+        self.canvases
+            .get_mut(self.active_canvas)
+            .ok_or_else(|| "active display canvas index out of bounds".to_owned())
     }
 
     fn try_claim_shm_slot(
@@ -414,7 +436,11 @@ impl DisplayPresenter {
         copy_layout: (u32, usize),
         claimed_slot: Option<&Arc<ReadbackSlot>>,
     ) -> Result<CommandBuffer, String> {
-        let Some(canvas) = self.canvas.as_mut() else {
+        let Some(canvas) = self
+            .canvases
+            .get_mut(self.active_canvas)
+            .and_then(Option::as_mut)
+        else {
             return Err("display canvas unexpectedly missing".to_owned());
         };
         if canvas.released_to_external
@@ -448,31 +474,14 @@ impl DisplayPresenter {
         .map_err(|e| format!("display copy_from_texture failed: {e}"))?;
 
         if let Some(slot) = claimed_slot {
-            let (shm_place, shm_size) = if shm_copy_full {
-                (
-                    TexturePlace {
-                        slice: 0,
-                        level: 0,
-                        origin: [0, 0, 0],
-                    },
-                    [req.width, req.height, 1],
-                )
-            } else {
-                (dirty_place, dirty_size)
-            };
-            let layout = BufferLayout {
-                offset: 0,
-                bytes_per_row: u64::from(copy_layout.0),
-                bytes_per_image: u64::try_from(copy_layout.1).unwrap_or(0),
-            };
-            blit.copy_from_texture_to_buffer(
+            copy_canvas_to_shm(
+                &mut blit,
                 &canvas.texture,
-                shm_place,
-                shm_size,
-                &slot.buffer,
-                layout,
-            )
-            .map_err(|e| format!("display copy_from_texture_to_buffer failed: {e}"))?;
+                req,
+                shm_copy_full,
+                copy_layout,
+                slot,
+            )?;
         }
         if let Some(surface) = &canvas.surface {
             blit.release_surface_to_external(surface)
@@ -491,7 +500,7 @@ impl DisplayPresenter {
         req: &PresentIosurfaceReq,
         pixel_format: PixelFormat,
     ) -> Result<(), String> {
-        let same = self.canvas.as_ref().is_some_and(|c| {
+        let same = self.active_canvas_ref().is_some_and(|c| {
             c.width == req.width
                 && c.height == req.height
                 && c.pixel_format == pixel_format
@@ -505,7 +514,7 @@ impl DisplayPresenter {
         desc.storage_mode = StorageMode::Private;
         desc.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
         let canvas = self.allocate_gpu_canvas(req, &desc)?;
-        self.canvas = Some(canvas);
+        *self.active_canvas_slot_mut()? = Some(canvas);
         Ok(())
     }
 
@@ -590,7 +599,7 @@ impl DisplayPresenter {
     }
 
     fn publish_latest_dmabuf(&self, req: &PresentIosurfaceReq) {
-        let Some(canvas) = &self.canvas else {
+        let Some(canvas) = self.active_canvas_ref() else {
             return;
         };
         let (lock, cvar) = &*self.latest_dmabuf;
@@ -799,6 +808,42 @@ fn validate_identity_rect(
         return Err("SFB rect exceeds framebuffer dimensions".to_owned());
     }
     Ok(())
+}
+
+fn copy_canvas_to_shm(
+    blit: &mut BlitCommandEncoder,
+    canvas_tex: &Texture,
+    req: &PresentIosurfaceReq,
+    shm_copy_full: bool,
+    copy_layout: (u32, usize),
+    slot: &ReadbackSlot,
+) -> Result<(), String> {
+    let (shm_place, shm_size) = if shm_copy_full {
+        (
+            TexturePlace {
+                slice: 0,
+                level: 0,
+                origin: [0, 0, 0],
+            },
+            [req.width, req.height, 1],
+        )
+    } else {
+        (
+            TexturePlace {
+                slice: 0,
+                level: 0,
+                origin: [req.rect0[0], req.rect0[1], 0],
+            },
+            [req.rect0[2], req.rect0[3], 1],
+        )
+    };
+    let layout = BufferLayout {
+        offset: 0,
+        bytes_per_row: u64::from(copy_layout.0),
+        bytes_per_image: u64::try_from(copy_layout.1).unwrap_or(0),
+    };
+    blit.copy_from_texture_to_buffer(canvas_tex, shm_place, shm_size, &slot.buffer, layout)
+        .map_err(|e| format!("display copy_from_texture_to_buffer failed: {e}"))
 }
 
 fn shm_copy_layout(req: &PresentIosurfaceReq, shm_copy_full: bool) -> Result<(u32, usize), String> {
@@ -1159,5 +1204,77 @@ mod tests {
         producer.join().expect("join");
         assert!(dup_wake.is_some());
         assert_eq!(desc_wake.get(..8), Some(6u64.to_le_bytes().as_slice()));
+    }
+
+    fn create_test_tex(host: &mut crate::backend::VulkanHost) -> Texture {
+        let mut desc = TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA8Unorm, 4, 4);
+        desc.storage_mode = StorageMode::Shared;
+        desc.usage = TextureUsage::RENDER_TARGET;
+        let tex = host.test_new_texture(&desc).expect("src_tex");
+        let pixels = [0xAAu8; 64];
+        tex.replace_region(
+            metal2vulkan_runtime::Region {
+                origin: [0, 0, 0],
+                size: [4, 4, 1],
+            },
+            0,
+            0,
+            metal2vulkan_runtime::HostBytes::from(pixels.as_slice()),
+            16,
+            64,
+        )
+        .expect("replace_region");
+        tex
+    }
+
+    #[test]
+    fn double_buffered_canvas_flips_on_full_and_keeps_slot_on_partial() {
+        let _guard = crate::backend::LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut host = crate::backend::VulkanHost::open(
+            None,
+            crate::config::BackendPreference::Lavapipe,
+            4,
+            None,
+            None,
+        )
+        .expect("VulkanHost::open");
+        let src_tex = create_test_tex(&mut host);
+        let mut presenter =
+            DisplayPresenter::new(host.test_device().clone(), None, None).expect("presenter");
+        let mk_req = |seq: u64, rect0: [u32; 4]| PresentIosurfaceReq {
+            seq,
+            flags: 0,
+            pixel_format: XSIM_FRAME_BGRA,
+            width: 4,
+            height: 4,
+            stride: 16,
+            rect0,
+        };
+        assert!(
+            presenter
+                .present_iosurface(&src_tex, &mk_req(1, [0, 0, 2, 2]))
+                .is_err()
+        );
+        let assert_step = |p: &mut DisplayPresenter, seq, rect0, want_full, want_slot| {
+            let stats = p
+                .present_iosurface(&src_tex, &mk_req(seq, rect0))
+                .expect("present");
+            assert_eq!(stats.is_full, want_full);
+            assert_eq!(p.active_canvas, want_slot);
+            let (_, dmabuf) = p.export_presented_dmabuf().expect("export");
+            assert_eq!(dmabuf.get(..8), Some(seq.to_le_bytes().as_slice()));
+        };
+        assert_step(&mut presenter, 1, [0, 0, 4, 4], true, 0);
+        assert!(presenter.canvases[1].is_none());
+        assert_step(&mut presenter, 2, [0, 0, 4, 4], true, 1);
+        assert!(presenter.canvases[0].as_ref().is_some_and(|c| c.seeded));
+        assert!(presenter.canvases[1].as_ref().is_some_and(|c| c.seeded));
+        assert_step(&mut presenter, 3, [0, 0, 2, 2], false, 1);
+        assert_step(&mut presenter, 4, [0, 0, 4, 4], true, 0);
+
+        presenter.shutdown();
+        assert!(host.shutdown());
     }
 }
