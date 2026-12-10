@@ -517,6 +517,38 @@ impl DisplayPresenter {
         desc.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
         let canvas = self.allocate_gpu_canvas(req, &desc)?;
         *self.active_canvas_slot_mut()? = Some(canvas);
+        if self.shm_path.is_some() {
+            let full_bytes =
+                usize::try_from(u64::from(req.stride).saturating_mul(u64::from(req.height)))
+                    .unwrap_or(0);
+            if full_bytes > 0 {
+                self.prewarm_readback_slots(full_bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prewarm_readback_slots(&mut self, needed_bytes: usize) -> Result<(), String> {
+        let len_u64 = u64::try_from(needed_bytes)
+            .map_err(|_| "readback slot size overflow".to_owned())?
+            .max(4096);
+        for slot in &mut self.readback_slots {
+            if slot.capacity < needed_bytes
+                && slot
+                    .busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let grown = alloc_readback_slot(&self.device, len_u64, needed_bytes)?;
+                grown.busy.store(false, Ordering::Release);
+                *slot = grown;
+            }
+        }
+        while self.readback_slots.len() < READBACK_SLOT_COUNT {
+            let slot = alloc_readback_slot(&self.device, len_u64, needed_bytes)?;
+            slot.busy.store(false, Ordering::Release);
+            self.readback_slots.push(slot);
+        }
         Ok(())
     }
 

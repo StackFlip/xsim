@@ -1532,11 +1532,11 @@ fn live_lavapipe_shared_iosurface_lazy_readback() {
             .is_gpu_dirty(5150)
     );
 
-    let prep_rb = host
+    let mut prep_rb = host
         .prepare_readback_iosurface(5150, 64, 16)
         .expect("prepare readback")
         .expect("surface exists");
-    let pixels = VulkanHost::finish_readback_iosurface(&prep_rb, &surfaces).expect("readback");
+    let pixels = VulkanHost::finish_readback_iosurface(&mut prep_rb, &surfaces).expect("readback");
     assert_eq!(pixels.len(), 64);
     assert_eq!(&pixels[0..4], &[255, 128, 0, 255]);
     assert!(
@@ -1553,6 +1553,130 @@ fn live_lavapipe_shared_iosurface_lazy_readback() {
 
     drop(surfaces);
     assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}
+
+#[test]
+fn live_lavapipe_shared_iosurface_lazy_readback_after_texture_delete() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let surfaces = host.surfaces_handle();
+    let pref = host.new_process();
+    let queue_ref = host.new_command_queue(pref, 64).expect("queue");
+
+    let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
+    let (tex_ref, _, idx_opt, share) = host.new_texture(pref, &tex_raw, true, 5151).expect("tex");
+    assert!(share.in_shared_pool);
+    let idx = idx_opt.expect("shared texture index");
+
+    let clear = build_test_segment_block(
+        0,
+        0,
+        0,
+        &build_test_render_pass_clear_cmd(tex_ref, 4, 4, [0.0, 0.5, 1.0, 1.0]),
+    );
+    let res = host
+        .submit_command_buffer(pref, queue_ref, 1, 1, &pack_test_segments(&[clear]))
+        .expect("submit");
+    assert_eq!(
+        res.gpu_written_textures,
+        vec![tex_ref | WRITTEN_LAZY_GPU_BIT]
+    );
+
+    assert!(
+        host.delete_object(pref, 1001, u64::from(tex_ref))
+            .expect("delete tex")
+    );
+    {
+        let reg = surfaces.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(reg.has_entry(5151));
+        assert!(reg.is_gpu_dirty(5151));
+    }
+    assert!(!host.texture_indices.free.contains(&idx));
+
+    let mut prep_rb = host
+        .prepare_readback_iosurface(5151, 64, 16)
+        .expect("prepare readback")
+        .expect("orphan dirty surface retained");
+    let pixels = VulkanHost::finish_readback_iosurface(&mut prep_rb, &surfaces).expect("readback");
+    assert_eq!(pixels.len(), 64);
+    assert_eq!(&pixels[0..4], &[255, 128, 0, 255]);
+    assert!(prep_rb.deferred.texture_indices.contains(&idx));
+    {
+        let reg = surfaces.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!reg.has_entry(5151));
+        assert!(!reg.is_gpu_dirty(5151));
+    }
+
+    let pending = host.apply_deferred_releases_locked(std::mem::take(&mut prep_rb.deferred));
+    VulkanHost::drain_deferred_pipelines_unlocked(&host.sampler_indices_handle(), pending);
+    assert!(host.texture_indices.free.contains(&idx));
+
+    drop(surfaces);
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}
+
+#[test]
+fn live_lavapipe_shared_iosurface_lazy_readback_after_process_release() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let surfaces = host.surfaces_handle();
+    let pref = host.new_process();
+    let queue_ref = host.new_command_queue(pref, 64).expect("queue");
+
+    let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
+    let (tex_ref, _, idx_opt, share) = host.new_texture(pref, &tex_raw, true, 5152).expect("tex");
+    assert!(share.in_shared_pool);
+    let idx = idx_opt.expect("shared texture index");
+
+    let clear = build_test_segment_block(
+        0,
+        0,
+        0,
+        &build_test_render_pass_clear_cmd(tex_ref, 4, 4, [0.0, 0.5, 1.0, 1.0]),
+    );
+    let res = host
+        .submit_command_buffer(pref, queue_ref, 1, 1, &pack_test_segments(&[clear]))
+        .expect("submit");
+    assert_eq!(
+        res.gpu_written_textures,
+        vec![tex_ref | WRITTEN_LAZY_GPU_BIT]
+    );
+
+    assert!(host.release_process(pref));
+    {
+        let reg = surfaces.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(reg.has_entry(5152));
+        assert!(reg.is_gpu_dirty(5152));
+    }
+    assert!(!host.texture_indices.free.contains(&idx));
+
+    let mut prep_rb = host
+        .prepare_readback_iosurface(5152, 64, 16)
+        .expect("prepare readback")
+        .expect("orphan dirty surface retained");
+    let pixels = VulkanHost::finish_readback_iosurface(&mut prep_rb, &surfaces).expect("readback");
+    assert_eq!(pixels.len(), 64);
+    assert_eq!(&pixels[0..4], &[255, 128, 0, 255]);
+    assert!(prep_rb.deferred.texture_indices.contains(&idx));
+    {
+        let reg = surfaces.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!reg.has_entry(5152));
+        assert!(!reg.is_gpu_dirty(5152));
+    }
+
+    let pending = host.apply_deferred_releases_locked(std::mem::take(&mut prep_rb.deferred));
+    VulkanHost::drain_deferred_pipelines_unlocked(&host.sampler_indices_handle(), pending);
+    assert!(host.texture_indices.free.contains(&idx));
+
+    drop(surfaces);
     assert!(host.shutdown());
 }
 
@@ -2062,26 +2186,35 @@ fn live_lavapipe_handles_large_and_small_memfd_shared_buffers() {
         VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let small_fd = crate::protocol::create_memfd_with_bytes("shm-small", &[0x5au8; 64], 4096);
+    let mid_fd = crate::protocol::create_memfd_with_bytes("shm-12k", &[0x33u8; 12288], 12288);
     let large_payload = vec![0xa5u8; 20480];
     let large_fd = crate::protocol::create_memfd_with_bytes("shm-large", &large_payload, 20480);
     let (small_ref, small_mode) = host
         .new_buffer(pref, 64, 0, 4096, Some(small_fd), &[])
         .expect("small buf");
+    let (mid_ref, mid_mode) = host
+        .new_buffer(pref, 12288, 0, 12288, Some(mid_fd), &[])
+        .expect("mid buf");
     let (large_ref, large_mode) = host
         .new_buffer(pref, 20480, 0, 20480, Some(large_fd), &[])
         .expect("large buf");
     assert_eq!(small_mode, "fd");
+    assert_eq!(mid_mode, "fd");
     assert!(
         large_mode == "host_import" || large_mode.starts_with("fd"),
         "unexpected large mode {large_mode}"
     );
     assert!(host.is_guest_shmem_buffer(pref, small_ref));
+    assert!(host.is_guest_shmem_buffer(pref, mid_ref));
     assert!(host.is_guest_shmem_buffer(pref, large_ref));
     {
         let proc = host.processes.get(&pref).expect("proc");
         let small = proc.buffers.get(&small_ref).expect("small");
+        let mid = proc.buffers.get(&mid_ref).expect("mid");
         let large = proc.buffers.get(&large_ref).expect("large");
         assert!(!small.host_imported);
+        assert!(!mid.host_imported);
+        assert!(mid.guest_shmem.is_some());
         if large_mode == "host_import" {
             assert!(large.host_imported);
             assert!(large.guest_shmem.is_none());
@@ -2092,7 +2225,7 @@ fn live_lavapipe_handles_large_and_small_memfd_shared_buffers() {
         }
     }
     let _ = host
-        .prepare_submit(pref, Some(&[small_ref, large_ref]), 0, &[])
+        .prepare_submit(pref, Some(&[small_ref, mid_ref, large_ref]), 0, &[])
         .expect("prepare");
     assert!(host.release_process(pref));
     assert!(host.shutdown());

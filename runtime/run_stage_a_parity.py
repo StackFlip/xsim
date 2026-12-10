@@ -9,6 +9,7 @@ import csv
 import json
 import os
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -83,12 +84,76 @@ def swipe_norm(
             encode_input_packet(2, max(0, min(10000, round(cx * 10000))), max(0, min(10000, round(cy * 10000))))
         )
     packets.append(encode_input_packet(3, max(0, min(10000, round(ex * 10000))), max(0, min(10000, round(ey * 10000)))))
-    for idx, pkt in enumerate(packets):
-        code, _ = compat._send_unix_http(serve_sock, "POST", "/input", pkt)
-        if code != 200:
-            raise RuntimeError(f"swipe /input failed HTTP {code} at step {idx}")
-        if idx + 1 < len(packets):
-            time.sleep(step_delay)
+    sock: socket.socket | None = None
+    rx_buf = bytearray()
+    try:
+        for idx, pkt in enumerate(packets):
+            code = 0
+            if sock is None:
+                try:
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    sock.settimeout(15.0)
+                    sock.connect(str(serve_sock))
+                except OSError:
+                    if sock is not None:
+                        sock.close()
+                        sock = None
+            if sock is not None:
+                try:
+                    hdr = (
+                        f"POST /input HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(pkt)}\r\n"
+                        "Connection: keep-alive\r\n\r\n"
+                    ).encode("ascii")
+                    sock.sendall(hdr + pkt)
+                    while b"\r\n\r\n" not in rx_buf:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            raise OSError("unexpected EOF reading keep-alive HTTP header")
+                        rx_buf.extend(chunk)
+                    hdr_end = rx_buf.find(b"\r\n\r\n")
+                    raw_hdr = bytes(rx_buf[:hdr_end]).decode("ascii", "replace")
+                    del rx_buf[: hdr_end + 4]
+                    lines = raw_hdr.split("\r\n")
+                    parts = lines[0].split(" ", 2)
+                    code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+                    content_len = 0
+                    close_after = False
+                    for line in lines[1:]:
+                        if ":" not in line:
+                            continue
+                        k, v = line.split(":", 1)
+                        kl = k.strip().lower()
+                        vl = v.strip()
+                        if kl == "content-length" and vl.isdigit():
+                            content_len = int(vl)
+                        elif kl == "connection" and "close" in vl.lower():
+                            close_after = True
+                    while len(rx_buf) < content_len:
+                        chunk = sock.recv(max(4096, content_len - len(rx_buf)))
+                        if not chunk:
+                            raise OSError("unexpected EOF reading keep-alive HTTP body")
+                        rx_buf.extend(chunk)
+                    if content_len > 0:
+                        del rx_buf[:content_len]
+                    if close_after:
+                        sock.close()
+                        sock = None
+                        rx_buf.clear()
+                except OSError:
+                    if sock is not None:
+                        sock.close()
+                    sock = None
+                    rx_buf.clear()
+                    code, _ = compat._send_unix_http(serve_sock, "POST", "/input", pkt)
+            else:
+                code, _ = compat._send_unix_http(serve_sock, "POST", "/input", pkt)
+            if code != 200:
+                raise RuntimeError(f"swipe /input failed HTTP {code} at step {idx}")
+            if idx + 1 < len(packets):
+                time.sleep(step_delay)
+    finally:
+        if sock is not None:
+            sock.close()
 
 
 def send_key_combo(

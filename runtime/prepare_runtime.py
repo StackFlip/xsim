@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import plistlib
@@ -78,6 +79,9 @@ SLOT7_MAGIC = 0xFADE7172
 INO_INDEX_MAGIC = b"XSIMINO1"
 INO_INDEX_HEADER_FMT = "<8sIIQQQ"
 INO_INDEX_RECORD_FMT = "<QII"
+RO_HASH_INDEX_MAGIC = b"XSIMROH1"
+RO_HASH_INDEX_HEADER_FMT = "<8sII32sQQ"
+RO_HASH_INDEX_RECORD_FMT = "<QqqqqqQQ32s32s"
 
 
 def find_llvm_tool(preferred_names: Sequence[str], fallback_paths: Sequence[str] = ()) -> str:
@@ -329,6 +333,178 @@ def build_runtime_ino_index(
         "root_ino": root_ino,
         "entry_count": count,
         "size_bytes": total_bytes,
+    }
+
+
+def _hash_file_full_and_slice(
+    path: Path,
+    slice_offset: int,
+    slice_size: int,
+    *,
+    file_size: int,
+) -> tuple[bytes, bytes]:
+    img_hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(262144):
+            img_hasher.update(chunk)
+        img_digest = img_hasher.digest()
+        if slice_offset == 0 and slice_size == file_size:
+            return img_digest, img_digest
+        slice_hasher = hashlib.sha256()
+        fh.seek(slice_offset)
+        remaining = slice_size
+        while remaining > 0:
+            block = fh.read(min(262144, remaining))
+            if not block:
+                raise OSError(f"Unexpected EOF hashing slice of {path}")
+            slice_hasher.update(block)
+            remaining -= len(block)
+        return img_digest, slice_hasher.digest()
+
+
+def build_ro_hash_index(
+    runtime_root: Path,
+    catalog_tsv: Path,
+    out_path: Path,
+    *,
+    force: bool = False,
+) -> dict[str, object]:
+    """Build or reuse pinned binary RO executable SHA-256 index (`XSIMROH1`) for `SignatureCatalog`."""
+    runtime_root = Path(runtime_root).resolve()
+    catalog_tsv = Path(catalog_tsv)
+    out_path = Path(out_path)
+    tsv_lines = catalog_tsv.read_text(encoding="utf-8").splitlines()
+    if not tsv_lines:
+        raise ValueError(f"Empty catalog TSV: {catalog_tsv}")
+    hdr_fields = tsv_lines[0].split("\t")
+    if len(hdr_fields) < 2 or hdr_fields[0] not in {"XSIM_CATALOG_V1", "XSIM_CATALOG_V2"}:
+        raise ValueError(f"Invalid catalog TSV header in {catalog_tsv}: {tsv_lines[0]!r}")
+    gen_hex = hdr_fields[1]
+    if not _is_hex(gen_hex, 64):
+        raise ValueError(f"Malformed catalog generation SHA-256 in {catalog_tsv}")
+    gen_bytes = bytes.fromhex(gen_hex)
+
+    root_ino = runtime_root.stat().st_ino
+    header_struct = struct.Struct(RO_HASH_INDEX_HEADER_FMT)
+    rec_struct = struct.Struct(RO_HASH_INDEX_RECORD_FMT)
+
+    if not force and out_path.is_file():
+        try:
+            with out_path.open("rb") as fh:
+                hdr_bytes = fh.read(header_struct.size)
+            if len(hdr_bytes) == header_struct.size:
+                magic, version, reserved, cached_gen, cached_root_ino, count = header_struct.unpack(hdr_bytes)
+                expected_bytes = header_struct.size + count * rec_struct.size
+                if (
+                    magic == RO_HASH_INDEX_MAGIC
+                    and version == 1
+                    and reserved == 0
+                    and cached_gen == gen_bytes
+                    and cached_root_ino == root_ino
+                    and out_path.stat().st_size == expected_bytes
+                ):
+                    return {
+                        "path": str(out_path),
+                        "sha256": sha256_file(out_path),
+                        "record_count": count,
+                        "size_bytes": expected_bytes,
+                    }
+        except OSError:
+            pass
+
+    records_by_size: dict[int, dict[bytes, tuple[bytes, int, int]]] = {}
+    for raw_line in tsv_lines[1:]:
+        if not raw_line:
+            continue
+        fields = raw_line.split("\t")
+        if len(fields) < 6:
+            continue
+        img_hex, slc_hex = fields[0], fields[1]
+        if not _is_hex(img_hex, 64) or not _is_hex(slc_hex, 64):
+            continue
+        fsize = int(fields[2])
+        soff = int(fields[3])
+        ssize = int(fields[4])
+        records_by_size.setdefault(fsize, {})[bytes.fromhex(img_hex)] = (bytes.fromhex(slc_hex), soff, ssize)
+
+    rows: list[tuple[int, int, int, int, int, int, int, int, bytes, bytes]] = []
+    stack: list[Path] = [runtime_root]
+    while stack:
+        dir_path = stack.pop()
+        with os.scandir(dir_path) as it:
+            for item in it:
+                if item.is_symlink():
+                    continue
+                if item.is_dir(follow_symlinks=False):
+                    stack.append(Path(item.path))
+                    continue
+                if not item.is_file(follow_symlinks=False):
+                    continue
+                st = item.stat(follow_symlinks=False)
+                candidates = records_by_size.get(st.st_size)
+                if not candidates:
+                    continue
+                fpath = Path(item.path)
+                img_sha = hashlib.sha256()
+                with fpath.open("rb") as fh:
+                    while chunk := fh.read(262144):
+                        img_sha.update(chunk)
+                img_digest = img_sha.digest()
+                matched = candidates.get(img_digest)
+                if matched is None:
+                    continue
+                exp_slc_digest, soff, ssize = matched
+                if soff == 0 and ssize == st.st_size:
+                    slc_digest = img_digest
+                else:
+                    _, slc_digest = _hash_file_full_and_slice(fpath, soff, ssize, file_size=st.st_size)
+                if slc_digest != exp_slc_digest:
+                    continue
+                mtim_sec, mtim_nsec = divmod(st.st_mtime_ns, 1_000_000_000)
+                ctim_sec, ctim_nsec = divmod(st.st_ctime_ns, 1_000_000_000)
+                rows.append(
+                    (
+                        st.st_ino,
+                        st.st_size,
+                        mtim_sec,
+                        mtim_nsec,
+                        ctim_sec,
+                        ctim_nsec,
+                        soff,
+                        ssize,
+                        img_digest,
+                        slc_digest,
+                    )
+                )
+
+    rows.sort(key=lambda r: (r[0], r[6], r[7]))
+    header_bytes = header_struct.pack(RO_HASH_INDEX_MAGIC, 1, 0, gen_bytes, root_ino, len(rows))
+    rec_buf = bytearray(len(rows) * rec_struct.size)
+    for idx, row in enumerate(rows):
+        rec_struct.pack_into(rec_buf, idx * rec_struct.size, *row)
+    payload = header_bytes + rec_buf
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    parent_mode = out_path.parent.stat().st_mode & 0o7777
+    restored_parent = (parent_mode & 0o200) == 0
+    if restored_parent:
+        os.chmod(out_path.parent, parent_mode | 0o700)
+    try:
+        tmp_path = out_path.with_suffix(".bin.tmp")
+        if tmp_path.exists():
+            os.chmod(tmp_path, 0o600)
+        tmp_path.write_bytes(payload)
+        os.chmod(tmp_path, 0o444)
+        os.replace(tmp_path, out_path)
+    finally:
+        if restored_parent:
+            os.chmod(out_path.parent, parent_mode)
+
+    return {
+        "path": str(out_path),
+        "sha256": sha256_bytes(payload),
+        "record_count": len(rows),
+        "size_bytes": len(payload),
     }
 
 
@@ -1583,6 +1759,12 @@ def prepare_runtime(
     if appctl_info is not None:
         bridges["appctl"] = appctl_info
     catalog_info = verify_and_install_catalog_v2(catalog_dir, out_dir / "catalog")
+    ro_hash_info = build_ro_hash_index(
+        resolved_rr,
+        Path(str(catalog_info["catalog_path"])),
+        out_dir / "catalog" / "ro-hash-index.bin",
+        force=reunpack,
+    )
     overlay_info = build_overlay(
         runtime_root=resolved_rr,
         sim_system_dir=Path(str(toolchain["sim_system"])),
@@ -1618,6 +1800,7 @@ def prepare_runtime(
         "runtime_build": str(sys_ver.get("ProductBuildVersion", "")),
         "system_version_sha256": sha256_file(sys_ver_path),
         "launchd_sim_sha256": sha256_file(launchd_sim),
+        "ro_hash_index_sha256": str(ro_hash_info["sha256"]),
         "coresim": coresim_info,
         "dyld_cache": dyld_cache_info,
         "catalog": catalog_info,
@@ -1697,6 +1880,10 @@ def rebuild_bridges_only(
     )
     manifest["bridges"] = bridges
     manifest["overlay"] = overlay_info
+    tsv_path = out_dir / "catalog" / "server.v2.tsv"
+    if tsv_path.is_file():
+        ro_hash_info = build_ro_hash_index(resolved_rr, tsv_path, out_dir / "catalog" / "ro-hash-index.bin")
+        manifest["ro_hash_index_sha256"] = str(ro_hash_info["sha256"])
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 
@@ -1782,6 +1969,13 @@ def stage_nvme_from(
             val = manifest["catalog"].get(key)
             if isinstance(val, str):
                 manifest["catalog"][key] = _rewrite_under_root(val, src_candidates, out_res)
+    ro_dst = out_res / "catalog" / "ro-hash-index.bin"
+    tsv_dst = out_res / "catalog" / "server.v2.tsv"
+    if ro_dst.is_file():
+        manifest["ro_hash_index_sha256"] = sha256_file(ro_dst)
+    elif tsv_dst.is_file() and tsv_dst.read_bytes().startswith(b"XSIM_CATALOG_V2\t"):
+        ro_hash_info = build_ro_hash_index(resolved_rr, tsv_dst, ro_dst)
+        manifest["ro_hash_index_sha256"] = str(ro_hash_info["sha256"])
     if isinstance(manifest.get("overlay"), dict) and isinstance(manifest["overlay"].get("overlay_dir"), str):
         manifest["overlay"]["overlay_dir"] = _rewrite_under_root(
             manifest["overlay"]["overlay_dir"], src_candidates, out_res

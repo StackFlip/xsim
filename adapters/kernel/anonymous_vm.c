@@ -34,8 +34,10 @@ extern long xsim_original_sys_fork(void),xsim_original_sys_mmap(void *,size_t,in
 extern long xsim_original_sys_munmap(void *,size_t);
 enum { K_INVALID_ADDRESS=1,K_PROTECTION_FAILURE=2,K_NO_SPACE=3,K_INVALID_ARGUMENT=4,K_RESOURCE_SHORTAGE=6,K_NOT_SUPPORTED=46 };
 enum { SYS_WRITE=1,SYS_CLOSE=3,SYS_FSTAT=5,SYS_MMAP=9,SYS_MPROTECT=10,SYS_MUNMAP=11,SYS_MSYNC=26,SYS_MADVISE=28,SYS_GETPID=39,
-       SYS_SENDTO=44,SYS_SENDMSG=46,SYS_RECVMSG=47,SYS_FTRUNCATE=77,SYS_FSTATFS=138,SYS_GETTID=186,SYS_OPENAT=257,
-       SYS_MEMFD_CREATE=319,MFD_CLOEXEC=1,MAP_SHARED=1,MAP_PRIVATE=2,MAP_FIXED=0x10,MAP_ANONYMOUS=0x20,
+       SYS_SENDTO=44,SYS_SENDMSG=46,SYS_RECVMSG=47,SYS_FCNTL=72,SYS_FTRUNCATE=77,SYS_FSTATFS=138,SYS_GETTID=186,SYS_OPENAT=257,
+       SYS_MEMFD_CREATE=319,MFD_CLOEXEC=1,MFD_ALLOW_SEALING=2,
+       F_ADD_SEALS=1033,F_SEAL_SEAL=1,F_SEAL_SHRINK=2,F_SEAL_GROW=4,F_SEAL_WRITE=8,
+       MAP_SHARED=1,MAP_PRIVATE=2,MAP_FIXED=0x10,MAP_ANONYMOUS=0x20,
        MAP_NORESERVE=0x4000,MADV_DONTFORK=10,VM_INHERIT_SHARE=0,VM_INHERIT_COPY=1,VM_INHERIT_NONE=2,
        VM_FLAGS_ANYWHERE=1,VM_FLAGS_OVERWRITE=0x4000,VM_FLAGS_ALIAS_MASK=0xFF000000U };
 enum { PAGE=4096,COUNT=4096 };
@@ -695,7 +697,8 @@ static int xsim_make_named_copy_fast(uint64_t *size, uint64_t offset, int permis
         return -1;
     }
     uint64_t data_offset = (permission & 0x100000) ? (offset - map_start) : 0;
-    long fd = __linux_syscall(SYS_MEMFD_CREATE, (long)"xsim-named-copy", MFD_CLOEXEC, 0, 0, 0, 0);
+    long memfd_flags = ((permission & 0x2) == 0) ? (MFD_CLOEXEC | MFD_ALLOW_SEALING) : MFD_CLOEXEC;
+    long fd = __linux_syscall(SYS_MEMFD_CREATE, (long)"xsim-named-copy", memfd_flags, 0, 0, 0, 0);
     if (fd < 0) return -1;
     size_t written = 0;
     const char *src = (const char *)(uintptr_t)map_start;
@@ -712,6 +715,11 @@ static int xsim_make_named_copy_fast(uint64_t *size, uint64_t offset, int permis
             return -1;
         }
         written += (size_t)n;
+    }
+    if ((permission & 0x2) == 0) {
+        (void)__linux_syscall(SYS_FCNTL, fd, F_ADD_SEALS,
+                              F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL,
+                              0, 0, 0);
     }
     struct xsim_make_named_copy_req req;
     xsim_zero_bytes(&req, sizeof(req));

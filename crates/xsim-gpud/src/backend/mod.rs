@@ -153,7 +153,7 @@ pub(crate) struct PendingSyncWriteback {
 }
 
 pub(crate) enum SubmitStepOutcome {
-    Done(SubmitResult, Vec<bool>),
+    Done(SubmitResult, Vec<u32>),
     NeedSyncWriteback(PendingSyncWriteback),
 }
 
@@ -377,13 +377,12 @@ impl VulkanHost {
             shm_path,
             display_socket,
         )?));
-        let finisher = Arc::new(PipelineFinisher::new(trace_enabled));
 
         Ok(Self {
             processes: BTreeMap::new(),
             surfaces: Arc::new(Mutex::new(PresentedSurfaceRegistry::new())),
             display,
-            finisher,
+            finisher: Arc::new(PipelineFinisher::new(trace_enabled)),
             device,
             instance,
             _texture_grant: texture_grant,
@@ -1122,8 +1121,9 @@ impl VulkanHost {
                 return Err(e);
             }
         };
-        if let Some(tex) = reg_tex {
-            self.surfaces
+        if let Some(tex) = reg_tex
+            && let Some(old_idx) = self
+                .surfaces
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .register_shared(
@@ -1133,7 +1133,9 @@ impl VulkanHost {
                     tex,
                     assigned_idx,
                     actual_desc,
-                );
+                )
+        {
+            self.texture_indices.release(old_idx);
         }
         Ok((
             ref_id,
@@ -1378,12 +1380,22 @@ impl VulkanHost {
     }
 
     /// Report whether `(process_ref, buffer_ref)` requires GPU completion drain before guest shmem reads.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn is_guest_shmem_buffer(&self, process_ref: u64, buffer_ref: u32) -> bool {
         self.processes
             .get(&process_ref)
             .and_then(|proc| proc.buffers.get(&buffer_ref))
             .is_some_and(HostedBuffer::needs_gpu_write_drain)
+    }
+
+    /// Return the async writeback protocol bit for `(process_ref, buffer_ref)`.
+    #[must_use]
+    pub(crate) fn written_buffer_tag(&self, process_ref: u64, buffer_ref: u32) -> u32 {
+        self.processes
+            .get(&process_ref)
+            .and_then(|proc| proc.buffers.get(&buffer_ref))
+            .map_or(0, HostedBuffer::async_writeback_tag)
     }
 
     /// Copy GPU buffer contents into its guest `MmapShared` mapping and refresh `last_shmem_hash`.
@@ -1651,13 +1663,7 @@ impl VulkanHost {
             &report.gpu_written_textures,
         );
         let counts = [report.passes, report.draws, report.blits, report.dispatches];
-        let sync_writeback = !async_shmem_writeback
-            && dedup_bufs.iter().any(|r| {
-                proc.buffers
-                    .get(r)
-                    .is_some_and(HostedBuffer::needs_gpu_write_drain)
-            });
-        if sync_writeback {
+        if !async_shmem_writeback && any_buffer_needs_gpu_write_drain(proc, &dedup_bufs) {
             let (prior_cbs, prior_deferred) = proc.take_in_flight();
             return Ok(SubmitStepOutcome::NeedSyncWriteback(PendingSyncWriteback {
                 cb,
@@ -1672,16 +1678,7 @@ impl VulkanHost {
                 prep_us,
             }));
         }
-        let shmem_mask: Vec<bool> = dedup_bufs
-            .iter()
-            .map(|&r| {
-                async_shmem_writeback
-                    && proc
-                        .buffers
-                        .get(&r)
-                        .is_some_and(HostedBuffer::needs_gpu_write_drain)
-            })
-            .collect();
+        let written_buf_tags = collect_written_buf_tags(proc, &dedup_bufs, async_shmem_writeback);
         let submission = InFlightSubmission {
             cb,
             touched_buffers: dedup_touched,
@@ -1705,7 +1702,7 @@ impl VulkanHost {
             let extra = self.apply_deferred_releases_locked(overflow_deferred);
             Self::drain_deferred_pipelines_unlocked(&self.sampler_indices, extra);
         }
-        Ok(SubmitStepOutcome::Done(res, shmem_mask))
+        Ok(SubmitStepOutcome::Done(res, written_buf_tags))
     }
 
     pub(crate) fn wait_sync_writeback(wb: &PendingSyncWriteback) -> Result<SubmitResult, String> {
@@ -2158,10 +2155,14 @@ impl VulkanHost {
             (texture, iosurface_id, cached_shm, cbs)
         };
         if iosurface_id != 0 {
-            self.surfaces
+            let released_idx = self
+                .surfaces
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear_gpu_dirty(iosurface_id);
+            if let Some(idx) = released_idx {
+                deferred.texture_indices.push(idx);
+            }
         }
         if pending_cbs.is_empty() && !deferred.is_empty() {
             self.apply_deferred_releases_sync(deferred);
@@ -2447,7 +2448,7 @@ impl VulkanHost {
     /// # Errors
     /// Returns an error if GPU wait or `Texture::get_bytes` fails.
     pub(crate) fn finish_readback_iosurface(
-        prep: &PreparedReadbackIosurface,
+        prep: &mut PreparedReadbackIosurface,
         surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     ) -> Result<Vec<u8>, String> {
         wait_all_cbs(&prep.pending_cbs)?;
@@ -2467,10 +2468,13 @@ impl VulkanHost {
                 )
                 .map_err(|e| format!("readback_iosurface get_bytes failed: {e}"))?;
         }
-        surfaces
+        let released_idx = surfaces
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear_gpu_dirty(prep.iosurface_id);
+        if let Some(released_idx) = released_idx {
+            prep.deferred.texture_indices.push(released_idx);
+        }
         Ok(buf)
     }
 
@@ -2697,6 +2701,32 @@ impl VulkanHost {
         drop(instance);
         true
     }
+}
+
+fn any_buffer_needs_gpu_write_drain(proc: &ProcessState, buf_refs: &[u32]) -> bool {
+    buf_refs.iter().any(|r| {
+        proc.buffers
+            .get(r)
+            .is_some_and(HostedBuffer::needs_gpu_write_drain)
+    })
+}
+
+fn collect_written_buf_tags(
+    proc: &ProcessState,
+    buf_refs: &[u32],
+    async_shmem_writeback: bool,
+) -> Vec<u32> {
+    if !async_shmem_writeback {
+        return vec![0; buf_refs.len()];
+    }
+    buf_refs
+        .iter()
+        .map(|&r| {
+            proc.buffers
+                .get(&r)
+                .map_or(0, HostedBuffer::async_writeback_tag)
+        })
+        .collect()
 }
 
 fn collect_submit_texture_sets(
@@ -3284,20 +3314,18 @@ fn compute_iosurface_readback_layout(
 fn dedup_textures_with_parents(proc: &ProcessState, tex_refs: &[u32]) -> Vec<u32> {
     let mut out = Vec::with_capacity(tex_refs.len());
     for &tex_ref in tex_refs {
-        if !out.contains(&tex_ref) {
-            out.push(tex_ref);
-        }
+        out.push(tex_ref);
         let mut cur = tex_ref;
         for _ in 0..8 {
             let Some(parent) = proc.textures.get(&cur).and_then(|t| t.parent_ref) else {
                 break;
             };
-            if !out.contains(&parent) {
-                out.push(parent);
-            }
+            out.push(parent);
             cur = parent;
         }
     }
+    out.sort_unstable();
+    out.dedup();
     out
 }
 

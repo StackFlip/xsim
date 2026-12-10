@@ -1078,6 +1078,20 @@ class RuntimeUnitTests(unittest.TestCase):
             logs_darwin="/Volumes/SystemRoot/var/lib/xsim/session/logs",
             launchctl_ctx_darwin="/Volumes/SystemRoot/usr/local/libexec/xsim/display/launchctl-context",
             parent_plist_darwin="/Volumes/SystemRoot/var/lib/xsim/session/config/parent-job.plist",
+            mdns_sock_darwin="/Volumes/SystemRoot/run/xsim/mdns.sock",
+        )
+        self.assertIn(
+            "ln -sf /Volumes/SystemRoot/run/xsim/mdns.sock /private/var/run/mDNSResponder",
+            script,
+        )
+        self.assertIn(
+            "if [ -d /var/run ] && [ ! -L /var ]; then "
+            "ln -sf /Volumes/SystemRoot/run/xsim/mdns.sock /var/run/mDNSResponder; fi",
+            script,
+        )
+        self.assertLess(
+            script.index("ln -sf /Volumes/SystemRoot/run/xsim/mdns.sock /private/var/run/mDNSResponder"),
+            script.index("org.xsim.display.iosurface-remote-server"),
         )
         self.assertIn("org.xsim.display.iosurface-remote-server", script)
         self.assertIn("org.xsim.display.sfb-listener", script)
@@ -1085,6 +1099,47 @@ class RuntimeUnitTests(unittest.TestCase):
         self.assertIn("org.xsim.display.metal-sim-server", script)
         self.assertIn("/bin/launchctl load /Volumes/SystemRoot/var/lib/xsim/session/config/parent-job.plist &", script)
         self.assertIn("for pid in $pids; do wait \"$pid\" || rc=$?; done", script)
+
+    def test_ensure_prefix_accounts_keeps_var_unshadowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "prefix"
+            etc_dir = prefix / "private/etc"
+            etc_dir.mkdir(parents=True)
+            for fname in ("passwd", "master.passwd", "group"):
+                (etc_dir / fname).write_text("", encoding="utf-8")
+            (prefix / "var/log").mkdir(parents=True)
+            (prefix / "var/tmp/launchd").mkdir(parents=True)
+            (prefix / "var/tmp/launchd/state").write_text("ok", encoding="utf-8")
+            stale_var_run = prefix / "var/run"
+            stale_var_run.mkdir(parents=True)
+            (stale_var_run / "mDNSResponder").symlink_to("/stale/mdns.sock")
+            (stale_var_run / "shellspawn.sock").write_text("", encoding="utf-8")
+
+            in_container_boot.ensure_prefix_accounts(prefix)
+            self.assertTrue((prefix / "var").is_symlink())
+            self.assertEqual(os.readlink(prefix / "var"), "private/var")
+            self.assertTrue((prefix / "private/var/run").is_dir())
+            self.assertTrue((prefix / "private/var/log").is_dir())
+            self.assertEqual(
+                (prefix / "private/var/tmp/launchd/state").read_text(encoding="utf-8"),
+                "ok",
+            )
+            self.assertFalse((prefix / "private/var/run/mDNSResponder").is_symlink())
+            self.assertFalse((prefix / "private/var/run/mDNSResponder").exists())
+            self.assertFalse((prefix / "private/var/run/shellspawn.sock").exists())
+
+            # Idempotent re-run cleans stale private/var/run entries and keeps symlink.
+            (prefix / "private/var/run/mDNSResponder").symlink_to("/stale/mdns.sock")
+            (prefix / "private/var/run/shellspawn.sock").write_text("", encoding="utf-8")
+            in_container_boot.ensure_prefix_accounts(prefix)
+            self.assertTrue((prefix / "var").is_symlink())
+            self.assertEqual(os.readlink(prefix / "var"), "private/var")
+            self.assertFalse((prefix / "private/var/run/mDNSResponder").is_symlink())
+            self.assertFalse((prefix / "private/var/run/shellspawn.sock").exists())
+            self.assertEqual(
+                (prefix / "private/var/tmp/launchd/state").read_text(encoding="utf-8"),
+                "ok",
+            )
 
     def test_ensure_owned_uid_gid_walks_and_skips_matching(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1241,6 +1296,81 @@ class RuntimeUnitTests(unittest.TestCase):
             receipt = json.loads((dst / "toolchain-cache/toolchain-receipt.json").read_text())
             self.assertEqual(receipt["sysroot"], str(dst / "toolchain-cache/darling-sysroot"))
             self.assertEqual(receipt["sim_system"], str(dst / "toolchain-cache/sim-system"))
+
+    def test_ro_hash_index_build_reuse_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rr = root / "RuntimeRoot"
+            (rr / "bin").mkdir(parents=True)
+            exe = rr / "bin/demo"
+            payload = b"prefix" + b"SLICE_BYTES" + b"suffix"
+            exe.write_bytes(payload)
+            img_hex = hashlib.sha256(payload).hexdigest()
+            slc_off = len(b"prefix")
+            slc_len = len(b"SLICE_BYTES")
+            slc_hex = hashlib.sha256(b"SLICE_BYTES").hexdigest()
+            gen_hex = hashlib.sha256(b"gen1").hexdigest()
+            ent_hex = hashlib.sha256(b"ent1").hexdigest()
+            z64 = "0" * 64
+            z40 = "0" * 40
+            row = "\t".join(
+                [
+                    img_hex,
+                    slc_hex,
+                    str(len(payload)),
+                    str(slc_off),
+                    str(slc_len),
+                    str(len(payload)),
+                    z40,
+                    "com.apple.demo",
+                    "-",
+                    z64,
+                    z64,
+                    z64,
+                    "0",
+                    "0",
+                    "-",
+                    "0",
+                    "0",
+                    "-",
+                    "0",
+                    "0",
+                    "-",
+                    "0",
+                    "0",
+                    "-",
+                ]
+            )
+            cat_dir = root / "catalog"
+            cat_dir.mkdir()
+            tsv = cat_dir / "server.v2.tsv"
+            tsv.write_text(f"XSIM_CATALOG_V2\t{gen_hex}\t{ent_hex}\n{row}\n", encoding="utf-8")
+            os.chmod(cat_dir, 0o555)
+            try:
+                out_bin = cat_dir / "ro-hash-index.bin"
+                info1 = prepare_runtime.build_ro_hash_index(rr, tsv, out_bin)
+                self.assertEqual(info1["record_count"], 1)
+                self.assertEqual(info1["size_bytes"], 64 + 128)
+                self.assertEqual(os.stat(cat_dir).st_mode & 0o777, 0o555)
+                self.assertEqual(os.stat(out_bin).st_mode & 0o777, 0o444)
+                info2 = prepare_runtime.build_ro_hash_index(rr, tsv, out_bin)
+                self.assertEqual(info2["sha256"], info1["sha256"])
+                raw = out_bin.read_bytes()
+                magic, ver, res, cgen, cino, cnt = struct.unpack_from(
+                    prepare_runtime.RO_HASH_INDEX_HEADER_FMT, raw, 0
+                )
+                self.assertEqual(magic, b"XSIMROH1")
+                self.assertEqual((ver, res, cnt), (1, 0, 1))
+                self.assertEqual(cgen.hex(), gen_hex)
+                self.assertEqual(cino, rr.stat().st_ino)
+                rec = struct.unpack_from(prepare_runtime.RO_HASH_INDEX_RECORD_FMT, raw, 64)
+                self.assertEqual(rec[0], exe.stat().st_ino)
+                self.assertEqual(rec[1], len(payload))
+                self.assertEqual((rec[6], rec[7]), (slc_off, slc_len))
+                self.assertEqual(rec[8].hex(), img_hex)
+                self.assertEqual(rec[9].hex(), slc_hex)
+            finally:
+                os.chmod(cat_dir, 0o755)
 
     def test_zero_lab_paths_across_repo_code(self) -> None:
         for rel_dir in ("oci", "runtime", "crates"):

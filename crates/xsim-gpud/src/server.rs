@@ -29,8 +29,7 @@ use crate::protocol::{
     OP_NEW_RENDER_PIPELINE, OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW,
     OP_NEW_TEXTURE_VIEW_EX, OP_PING, OP_PRESENT_IOSURFACE, OP_READBACK_IOSURFACE,
     OP_RELEASE_PROCESS, OP_REPLACE_REGION, OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER,
-    OP_SYNC_BUFFERS_BATCH, OP_TEXTURE_ALIGNMENT, WRITTEN_SHMEM_BUF_BIT, recv_req_into, send_resp,
-    send_resp_with_fd,
+    OP_SYNC_BUFFERS_BATCH, OP_TEXTURE_ALIGNMENT, recv_req_into, send_resp, send_resp_with_fd,
 };
 use crate::wire::{slice_checked, u16_le, u32_le, u64_le, u64_to_u32, usize_to_u32};
 
@@ -908,17 +907,12 @@ fn dispatch_sync_buffer(
 
 fn encode_submit_written_resources(
     written_buffers: &[u32],
-    shmem_written_mask: &[bool],
+    written_buf_tags: &[u32],
     written_textures: &[u32],
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity((written_buffers.len() + written_textures.len()) * 4);
-    for (&buf_ref, &is_shmem) in written_buffers.iter().zip(shmem_written_mask.iter()) {
-        let encoded = if is_shmem {
-            buf_ref | WRITTEN_SHMEM_BUF_BIT
-        } else {
-            buf_ref
-        };
-        out.extend_from_slice(&encoded.to_le_bytes());
+    for (&buf_ref, &tag) in written_buffers.iter().zip(written_buf_tags.iter()) {
+        out.extend_from_slice(&(buf_ref | tag).to_le_bytes());
     }
     for tex_ref in written_textures {
         out.extend_from_slice(&tex_ref.to_le_bytes());
@@ -940,7 +934,7 @@ fn execute_submit_phases(
     payload: &[u8],
     async_wb: bool,
     t_req: Option<Instant>,
-) -> Result<(SubmitResult, Vec<bool>, u64, u64), String> {
+) -> Result<(SubmitResult, Vec<u32>, u64, u64), String> {
     let ref_bufs = crate::command_buffer::collect_referenced_buffer_refs(seg_count, payload);
     let t_lock = t_req.map(|_| Instant::now());
     let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
@@ -996,14 +990,17 @@ fn execute_submit_phases(
             let sampler_pool = guard3.sampler_indices_handle();
             let pending_pipes = guard3.apply_deferred_releases_locked(wb.prior_deferred);
             let res = guard3.finish_sync_writeback_deferred(process_ref, sync_res)?;
-            let mask: Vec<bool> = res
-                .gpu_written_buffers
-                .iter()
-                .map(|&r| async_wb && guard3.is_guest_shmem_buffer(process_ref, r))
-                .collect();
+            let tags: Vec<u32> = if async_wb {
+                res.gpu_written_buffers
+                    .iter()
+                    .map(|&r| guard3.written_buffer_tag(process_ref, r))
+                    .collect()
+            } else {
+                vec![0; res.gpu_written_buffers.len()]
+            };
             drop(guard3);
             VulkanHost::drain_deferred_pipelines_unlocked(&sampler_pool, pending_pipes);
-            Ok((res, mask, pipe_wait_us, lock_wait_us))
+            Ok((res, tags, pipe_wait_us, lock_wait_us))
         }
     }
 }

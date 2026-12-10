@@ -388,6 +388,7 @@ mod tests {
                     catalog_sha256: "a".repeat(64),
                     entitlements_sha256: "b".repeat(64),
                 },
+                ro_hash_index_sha256: None,
                 overlay: xsim_runtime::manifest::OverlayMeta {
                     overlay_dir: root.join("overlay"),
                 },

@@ -86,6 +86,30 @@ def wait_for_shm_seq_advance(
         os.close(fd)
 
 
+def _wait_shm_quiescent(shm_path: Path, *, quiet_ms: float = 250.0, timeout_s: float = 3.0) -> None:
+    """Wait until `frames.shm` sequence number stays unchanged for `quiet_ms` before standby."""
+    if not shm_path.is_file():
+        return
+    fd = os.open(shm_path, os.O_RDONLY)
+    try:
+        last_seq = bench_b._read_shm_seq(fd)
+        now = time.monotonic()
+        stable_since = now
+        deadline = now + timeout_s
+        quiet_s = quiet_ms / 1000.0
+        while now < deadline:
+            if now - stable_since >= quiet_s:
+                return
+            time.sleep(0.02)
+            now = time.monotonic()
+            cur_seq = bench_b._read_shm_seq(fd)
+            if cur_seq != last_seq:
+                last_seq = cur_seq
+                stable_since = now
+    finally:
+        os.close(fd)
+
+
 def _clear_dserver_trace_logs(state_dir: Path, udid: str, engine: str) -> None:
     session_dir = state_dir / "devices" / udid / "session"
     for stale_log in (
@@ -162,6 +186,7 @@ def _run_standby_cycle(
     shm_path: Path,
     out_dir: Path,
 ) -> dict[str, Any]:
+    _wait_shm_quiescent(shm_path)
     standby_args = (
         [f"--engine={engine}", "simctl", "shutdown", "--standby", udid]
         if use_shutdown_flag

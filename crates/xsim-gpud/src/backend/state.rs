@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use metal2vulkan::library::{Function, FunctionStage};
 use metal2vulkan_runtime::{
@@ -11,7 +11,7 @@ use metal2vulkan_runtime::{
     Texture, TextureDescriptor,
 };
 
-use crate::protocol::{MmapReadOnly, MmapShared, WRITTEN_LAZY_GPU_BIT};
+use crate::protocol::{MmapReadOnly, MmapShared, WRITTEN_HOST_IMPORTED_BIT, WRITTEN_SHMEM_BUF_BIT};
 
 #[cfg(test)]
 pub(crate) static LIVE_VULKAN_LOCK_IMPL: Mutex<()> = Mutex::new(());
@@ -61,7 +61,7 @@ impl IndexPool {
 pub(crate) fn hash_shmem_128(data: &[u8]) -> (u64, u64) {
     #[cfg(target_arch = "x86_64")]
     {
-        static HAS_SSE42: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static HAS_SSE42: OnceLock<bool> = OnceLock::new();
         if *HAS_SSE42.get_or_init(|| std::arch::is_x86_feature_detected!("sse4.2")) {
             // SAFETY: SSE4.2 availability was checked via `is_x86_feature_detected!("sse4.2")`.
             return unsafe { hash_shmem_128_sse42(data) };
@@ -128,6 +128,16 @@ pub(crate) struct HostedBuffer {
 }
 
 impl HostedBuffer {
+    /// Both `guest_shmem` and `host_imported` GPU writes must increment `pending_writebacks`
+    /// in `metal-sim-server` so subsequent submits/deletes/reads drain in-flight compute writes.
+    pub(crate) const fn async_writeback_tag(&self) -> u32 {
+        if self.guest_shmem.is_some() || self.host_imported {
+            WRITTEN_SHMEM_BUF_BIT
+        } else {
+            0
+        }
+    }
+
     pub(crate) const fn has_guest_shmem(&self) -> bool {
         self.guest_shmem.is_some()
     }
@@ -250,6 +260,7 @@ enum RenderPipelineSlotState {
 
 pub(crate) struct AsyncRenderPipeline {
     inner: Mutex<RenderPipelineSlotState>,
+    ready_state: OnceLock<RenderPipelineState>,
     ready: Condvar,
     pending_count: Option<Arc<AtomicUsize>>,
     cleared: AtomicBool,
@@ -262,6 +273,7 @@ impl AsyncRenderPipeline {
         }
         Arc::new(Self {
             inner: Mutex::new(RenderPipelineSlotState::Pending),
+            ready_state: OnceLock::new(),
             ready: Condvar::new(),
             pending_count,
             cleared: AtomicBool::new(false),
@@ -279,10 +291,13 @@ impl AsyncRenderPipeline {
     pub(crate) fn resolve(&self, result: Result<(RenderPipelineState, Vec<u32>), String>) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = match result {
-            Ok((state, constexpr_sampler_indices)) => RenderPipelineSlotState::Ready {
-                state,
-                constexpr_sampler_indices,
-            },
+            Ok((state, constexpr_sampler_indices)) => {
+                self.ready_state.get_or_init(|| state.clone());
+                RenderPipelineSlotState::Ready {
+                    state,
+                    constexpr_sampler_indices,
+                }
+            }
             Err(msg) => RenderPipelineSlotState::Failed(msg),
         };
         drop(guard);
@@ -291,11 +306,17 @@ impl AsyncRenderPipeline {
     }
 
     pub(crate) fn is_pending(&self) -> bool {
+        if self.ready_state.get().is_some() {
+            return false;
+        }
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         matches!(*guard, RenderPipelineSlotState::Pending)
     }
 
     pub(crate) fn wait_ready(&self) -> Result<(), String> {
+        if self.ready_state.get().is_some() {
+            return Ok(());
+        }
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             match &*guard {
@@ -312,6 +333,9 @@ impl AsyncRenderPipeline {
     }
 
     pub(crate) fn wait_state(&self) -> Result<RenderPipelineState, String> {
+        if let Some(state) = self.ready_state.get() {
+            return Ok(state.clone());
+        }
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             match &*guard {
@@ -470,13 +494,16 @@ impl ProcessState {
     }
 
     pub(crate) fn alloc_ref(&mut self) -> Result<u32, String> {
-        for _ in 1..WRITTEN_LAZY_GPU_BIT {
+        for _ in 1..WRITTEN_HOST_IMPORTED_BIT {
             let candidate = self.next_ref;
             self.next_ref = self.next_ref.wrapping_add(1);
-            if self.next_ref == 0 || self.next_ref >= WRITTEN_LAZY_GPU_BIT {
+            if self.next_ref == 0 || self.next_ref >= WRITTEN_HOST_IMPORTED_BIT {
                 self.next_ref = 1;
             }
-            if candidate != 0 && candidate < WRITTEN_LAZY_GPU_BIT && !self.contains_ref(candidate) {
+            if candidate != 0
+                && candidate < WRITTEN_HOST_IMPORTED_BIT
+                && !self.contains_ref(candidate)
+            {
                 return Ok(candidate);
             }
         }
@@ -664,12 +691,15 @@ impl ProcessState {
     }
 }
 
+const MAX_ORPHAN_DIRTY_SURFACES: usize = 64;
+
 /// Shared GPU texture entry keyed by `iosurface_id` across processes.
 pub(crate) struct SharedSurfaceEntry {
     pub(crate) texture: Texture,
     pub(crate) index: Option<u32>,
     pub(crate) desc: TextureDescriptor,
     pub(crate) holders: BTreeSet<(u64, u32)>,
+    pub(crate) gpu_dirty: bool,
     pub(crate) gpu_dirty_writer: Option<u64>,
 }
 
@@ -688,6 +718,7 @@ fn iosurface_desc_compatible(existing: &TextureDescriptor, requested: &TextureDe
 pub(crate) struct PresentedSurfaceRegistry {
     surfaces: BTreeMap<u32, SharedSurfaceEntry>,
     presented_ids: BTreeSet<u32>,
+    orphan_dirty_order: VecDeque<u32>,
 }
 
 impl PresentedSurfaceRegistry {
@@ -695,6 +726,7 @@ impl PresentedSurfaceRegistry {
         Self {
             surfaces: BTreeMap::new(),
             presented_ids: BTreeSet::new(),
+            orphan_dirty_order: VecDeque::new(),
         }
     }
 
@@ -726,37 +758,53 @@ impl PresentedSurfaceRegistry {
         texture: Texture,
         index: Option<u32>,
         desc: TextureDescriptor,
-    ) {
+    ) -> Option<u32> {
         if iosurface_id == 0 {
-            return;
+            return None;
         }
+        self.orphan_dirty_order.retain(|&id| id != iosurface_id);
         let mut holders = BTreeSet::new();
         holders.insert((process_ref, tex_ref));
-        self.surfaces.insert(
-            iosurface_id,
-            SharedSurfaceEntry {
-                texture,
-                index,
-                desc,
-                holders,
-                gpu_dirty_writer: None,
-            },
-        );
+        self.surfaces
+            .insert(
+                iosurface_id,
+                SharedSurfaceEntry {
+                    texture,
+                    index,
+                    desc,
+                    holders,
+                    gpu_dirty: false,
+                    gpu_dirty_writer: None,
+                },
+            )
+            .and_then(|old| old.index)
     }
 
     pub(crate) fn mark_gpu_dirty(&mut self, iosurface_id: u32, writer_process_ref: u64) {
         if iosurface_id != 0
+            && !self.presented_ids.contains(&iosurface_id)
             && let Some(entry) = self.surfaces.get_mut(&iosurface_id)
         {
+            entry.gpu_dirty = true;
             entry.gpu_dirty_writer = Some(writer_process_ref);
         }
     }
 
-    pub(crate) fn clear_gpu_dirty(&mut self, iosurface_id: u32) {
-        if iosurface_id != 0
-            && let Some(entry) = self.surfaces.get_mut(&iosurface_id)
-        {
+    pub(crate) fn clear_gpu_dirty(&mut self, iosurface_id: u32) -> Option<u32> {
+        if iosurface_id == 0 {
+            return None;
+        }
+        let is_empty = {
+            let entry = self.surfaces.get_mut(&iosurface_id)?;
+            entry.gpu_dirty = false;
             entry.gpu_dirty_writer = None;
+            entry.holders.is_empty()
+        };
+        if is_empty {
+            self.orphan_dirty_order.retain(|&id| id != iosurface_id);
+            self.surfaces.remove(&iosurface_id).and_then(|e| e.index)
+        } else {
+            None
         }
     }
 
@@ -766,7 +814,7 @@ impl PresentedSurfaceRegistry {
             && self
                 .surfaces
                 .get(&iosurface_id)
-                .is_some_and(|entry| entry.gpu_dirty_writer.is_some())
+                .is_some_and(|entry| entry.gpu_dirty)
     }
 
     pub(crate) fn lookup_readback_source(
@@ -794,6 +842,26 @@ impl PresentedSurfaceRegistry {
             && let Some(entry) = self.surfaces.get_mut(&iosurface_id)
         {
             entry.holders.insert((process_ref, tex_ref));
+            self.orphan_dirty_order.retain(|&id| id != iosurface_id);
+        }
+    }
+
+    fn track_orphan_dirty_into(&mut self, iosurface_id: u32, released: &mut Vec<u32>) {
+        self.orphan_dirty_order.retain(|&id| id != iosurface_id);
+        self.orphan_dirty_order.push_back(iosurface_id);
+        while self.orphan_dirty_order.len() > MAX_ORPHAN_DIRTY_SURFACES {
+            let Some(evict_id) = self.orphan_dirty_order.pop_front() else {
+                break;
+            };
+            if self
+                .surfaces
+                .get(&evict_id)
+                .is_some_and(|e| e.holders.is_empty())
+                && let Some(evicted) = self.surfaces.remove(&evict_id)
+                && let Some(idx) = evicted.index
+            {
+                released.push(idx);
+            }
         }
     }
 
@@ -806,35 +874,53 @@ impl PresentedSurfaceRegistry {
         if iosurface_id == 0 {
             return None;
         }
-        let is_empty = {
+        let (is_empty, is_dirty) = {
             let entry = self.surfaces.get_mut(&iosurface_id)?;
             entry.holders.remove(&(process_ref, tex_ref));
-            entry.holders.is_empty()
+            (entry.holders.is_empty(), entry.gpu_dirty)
         };
-        if is_empty {
-            self.surfaces.remove(&iosurface_id).and_then(|e| e.index)
-        } else {
-            None
+        if !is_empty {
+            return None;
         }
+        if !is_dirty || self.presented_ids.contains(&iosurface_id) {
+            self.orphan_dirty_order.retain(|&id| id != iosurface_id);
+            return self.surfaces.remove(&iosurface_id).and_then(|e| e.index);
+        }
+        let mut evicted = Vec::new();
+        self.track_orphan_dirty_into(iosurface_id, &mut evicted);
+        debug_assert!(evicted.len() <= 1);
+        evicted.into_iter().next()
     }
 
     pub(crate) fn remove_process(&mut self, process_ref: u64) -> Vec<u32> {
-        let mut empty_ids = Vec::new();
+        let mut empty_clean_ids = Vec::new();
+        let mut empty_dirty_ids = Vec::new();
         for (&surface_id, entry) in &mut self.surfaces {
             entry
                 .holders
                 .retain(|&(owner_proc, _)| owner_proc != process_ref);
+            if entry.gpu_dirty_writer == Some(process_ref) {
+                entry.gpu_dirty_writer = None;
+            }
             if entry.holders.is_empty() {
-                empty_ids.push(surface_id);
+                if entry.gpu_dirty && !self.presented_ids.contains(&surface_id) {
+                    empty_dirty_ids.push(surface_id);
+                } else {
+                    empty_clean_ids.push(surface_id);
+                }
             }
         }
         let mut released_indices = Vec::new();
-        for id in empty_ids {
+        for id in empty_clean_ids {
+            self.orphan_dirty_order.retain(|&oid| oid != id);
             if let Some(entry) = self.surfaces.remove(&id)
                 && let Some(idx) = entry.index
             {
                 released_indices.push(idx);
             }
+        }
+        for id in empty_dirty_ids {
+            self.track_orphan_dirty_into(id, &mut released_indices);
         }
         released_indices
     }
@@ -844,9 +930,11 @@ impl PresentedSurfaceRegistry {
             return None;
         }
         self.presented_ids.insert(iosurface_id);
-        self.surfaces
-            .get(&iosurface_id)
-            .map(|entry| entry.texture.clone())
+        self.orphan_dirty_order.retain(|&id| id != iosurface_id);
+        let entry = self.surfaces.get_mut(&iosurface_id)?;
+        entry.gpu_dirty = false;
+        entry.gpu_dirty_writer = None;
+        Some(entry.texture.clone())
     }
 
     pub(crate) fn is_presented(&self, iosurface_id: u32) -> bool {
@@ -856,6 +944,7 @@ impl PresentedSurfaceRegistry {
     pub(crate) fn clear(&mut self) {
         self.surfaces.clear();
         self.presented_ids.clear();
+        self.orphan_dirty_order.clear();
     }
 }
 

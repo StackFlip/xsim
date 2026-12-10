@@ -1510,6 +1510,7 @@ mod tests {
                 runtime_version: "26.5".to_owned(),
                 runtime_build: "23F77".to_owned(),
                 launchd_sim_sha256: None,
+                ro_hash_index_sha256: None,
                 coresim: CoreSimMeta {
                     coresim_root: PathBuf::from("/tmp/cs"),
                     coresimulator_version: Some("1".to_owned()),

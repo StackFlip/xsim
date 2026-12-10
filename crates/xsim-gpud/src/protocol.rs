@@ -35,6 +35,7 @@ pub const OP_SYNC_BUFFERS_BATCH: u32 = 24;
 
 pub const WRITTEN_LAZY_GPU_BIT: u32 = 0x8000_0000;
 pub const WRITTEN_SHMEM_BUF_BIT: u32 = 0x4000_0000;
+pub const WRITTEN_HOST_IMPORTED_BIT: u32 = 0x2000_0000;
 
 pub const FLAG_HAS_SHMEM_FD: u32 = 1;
 pub const FLAG_INLINE_BYTES: u32 = 2;
@@ -872,7 +873,7 @@ impl MmapReadOnly {
         Ok((st.st_dev, st.st_ino))
     }
 
-    /// Map `offset + byte_len` bytes from `fd` read-only `MAP_SHARED | MAP_POPULATE` after verifying `st_size`.
+    /// Map `offset + byte_len` bytes from `fd` read-only `MAP_SHARED` after verifying `st_size`.
     ///
     /// # Errors
     /// Returns an explanatory error if bounds, `fstat`, page alignment, or `mmap` fails.
@@ -882,7 +883,7 @@ impl MmapReadOnly {
             fd,
             map_len,
             libc::PROT_READ,
-            libc::MAP_SHARED | libc::MAP_POPULATE,
+            libc::MAP_SHARED,
             "readonly shmem",
         )?;
         Ok(Self {

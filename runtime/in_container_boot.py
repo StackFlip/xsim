@@ -11,6 +11,7 @@ import json
 import os
 import plistlib
 import shlex
+import shutil
 import signal
 import stat
 import struct
@@ -223,6 +224,38 @@ ICONS_CACHE_REL = Path(
 RUNTIME_JOB_DIRS = ("System/Library/LaunchDaemons", "System/Library/LaunchAngels")
 
 
+_STALE_RUN_SOCKETS = ("mDNSResponder", "shellspawn.sock")
+
+
+def _unlink_stale_run_entries(run_dir: Path) -> None:
+    """Remove stale Darling daemon sockets/symlinks before boot starts."""
+    for sock_name in _STALE_RUN_SOCKETS:
+        target = run_dir / sock_name
+        if target.is_symlink() or target.exists():
+            with contextlib.suppress(OSError):
+                target.unlink()
+
+
+def _merge_tree_into(src: Path, dst: Path) -> None:
+    """Merge any prefix/var subtree into prefix/private/var without overwriting existing files."""
+    if src.is_dir() and not src.is_symlink():
+        if dst.is_dir() and not dst.is_symlink():
+            for child in list(src.iterdir()):
+                _merge_tree_into(child, dst / child.name)
+            src.rmdir()
+            return
+        if not dst.is_symlink() and not dst.exists():
+            shutil.move(str(src), str(dst))
+            return
+        shutil.rmtree(src)
+        return
+    if not dst.is_symlink() and not dst.exists():
+        shutil.move(str(src), str(dst))
+        return
+    with contextlib.suppress(OSError):
+        src.unlink()
+
+
 def ensure_prefix_accounts(prefix: Path) -> list[str]:
     """Idempotently populate UID 1000, Apple system accounts, resolv.conf, and iokitd override."""
     etc_dir = prefix / "private/etc"
@@ -263,10 +296,32 @@ def ensure_prefix_accounts(prefix: Path) -> list[str]:
             resolv_dst.write_bytes(src_bytes)
             os.chmod(resolv_dst, 0o644)
 
-    for rel_run in ("var/run", "private/var/run"):
-        run_dir = prefix / rel_run
-        run_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(run_dir, 0o777)
+    priv_var = prefix / "private/var"
+    priv_run = priv_var / "run"
+    for subdir in ("run", "log", "tmp"):
+        (priv_var / subdir).mkdir(parents=True, exist_ok=True)
+    os.chmod(priv_run, 0o777)
+    _unlink_stale_run_entries(priv_run)
+
+    # Fresh darling --help (setupPrefix) creates real prefix/var/{run,log,tmp} dirs.
+    # Leave any real directory at prefix/var and it shadows lowerdir's /var -> private/var
+    # symlink in overlayfs, hiding private/var/run and breaking shellspawn.sock.
+    var_dir = prefix / "var"
+    if var_dir.is_dir() and not var_dir.is_symlink():
+        var_run = var_dir / "run"
+        if var_run.is_dir() and not var_run.is_symlink():
+            _unlink_stale_run_entries(var_run)
+        for child in list(var_dir.iterdir()):
+            _merge_tree_into(child, priv_var / child.name)
+        var_dir.rmdir()
+    elif var_dir.is_symlink():
+        if os.readlink(var_dir) != "private/var":
+            var_dir.unlink()
+    elif var_dir.exists():
+        var_dir.unlink()
+
+    if not var_dir.is_symlink():
+        var_dir.symlink_to("private/var")
 
     overrides_path = prefix / "private/var/db/launchd.db/com.apple.launchd/overrides.plist"
     overrides_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1030,9 +1085,15 @@ def build_host_and_parent_batch_script(
     logs_darwin: str,
     launchctl_ctx_darwin: str,
     parent_plist_darwin: str,
+    mdns_sock_darwin: str | None = None,
 ) -> str:
     """Build a single Darling `/bin/sh -c` script launching all host services and `parent-job.plist`."""
     lines = ["pids=''"]
+    if mdns_sock_darwin:
+        quoted_sock = shlex.quote(mdns_sock_darwin)
+        lines.append("mkdir -p /private/var/run")
+        lines.append(f"ln -sf {quoted_sock} /private/var/run/mDNSResponder")
+        lines.append(f"if [ -d /var/run ] && [ ! -L /var ]; then ln -sf {quoted_sock} /var/run/mDNSResponder; fi")
     for name, label, _marker, env_list, cmd_args in services:
         darwin_log = f"{logs_darwin}/{name}.log"
         argv = [
@@ -1308,28 +1369,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ensure_networking_writable_dirs(data_dir)
     phases["prepare_stage_ms"] = round((time.monotonic() - t_start) * 1000.0, 2)
 
-    # 2. Wire /var/run/mDNSResponder before mounting overlayfs, then start L2 mDNS bridge and darlingserver concurrently
+    # 2. Start L2 mDNS bridge and darlingserver, then link /var/run/mDNSResponder inside overlayfs
     mdns_proc: subprocess.Popen[bytes] | None = None
     try:
         prefix_tmp = prefix / "private/var/tmp"
         prefix_tmp.mkdir(parents=True, exist_ok=True)
         os.chmod(prefix_tmp, 0o1777)
-        if Path(MDNS_BRIDGE_BIN_CONTAINER).is_file():
-            t_mdns = time.monotonic()
-            mdns_darwin = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock"
-            priv_run = prefix / "private/var/run"
-            priv_run.mkdir(parents=True, exist_ok=True)
-            priv_link = priv_run / "mDNSResponder"
-            if priv_link.is_symlink() or priv_link.exists():
-                priv_link.unlink()
-            priv_link.symlink_to(mdns_darwin)
-            var_run = prefix / "var/run"
-            if var_run.is_dir() and not var_run.is_symlink():
-                var_link = var_run / "mDNSResponder"
-                if var_link.is_symlink() or var_link.exists():
-                    var_link.unlink()
-                var_link.symlink_to(mdns_darwin)
-            phases["mdns_link_ms"] = round((time.monotonic() - t_mdns) * 1000.0, 2)
 
         t_srv = time.monotonic()
         dserver_env = (
@@ -1338,6 +1383,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             else None
         )
         mdns_proc = start_mdns_bridge(socket_dir, logs_dir)
+        mdns_sock_darwin = (
+            f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock"
+            if mdns_proc is not None
+            else None
+        )
+        phases["mdns_link_ms"] = 0.0
 
         self_env = staged["self_env"]
         assert isinstance(self_env, dict)
@@ -1361,6 +1412,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             logs_darwin=logs_darwin,
             launchctl_ctx_darwin=launchctl_ctx,
             parent_plist_darwin=f"{staged['session_darwin']}/config/parent-job.plist",
+            mdns_sock_darwin=mdns_sock_darwin,
         )
         res_batch = run_darling(
             prefix,

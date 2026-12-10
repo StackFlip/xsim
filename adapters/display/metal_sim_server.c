@@ -3571,6 +3571,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
     uint64_t cb_error = 1u;
     struct AsyncWritebackBuf wb_list[MAX_ASYNC_WB_BUFS];
     size_t wb_count = 0;
+    int has_cpu_wb = 0;
     int wb_overflow = 0;
     if (pack_ok && vulkan_rc == 0 && submit_resp.status == 0) {
         cb_status = submit_resp.value0;
@@ -3596,10 +3597,13 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
                     }
                     continue;
                 }
-                if ((wref & XSIM_MVH_WRITTEN_SHMEM_BUF_BIT) != 0u) {
+                if ((wref & (XSIM_MVH_WRITTEN_SHMEM_BUF_BIT | XSIM_MVH_WRITTEN_HOST_IMPORTED_BIT)) != 0u) {
                     struct AsyncWritebackBuf wb_cand;
                     memset(&wb_cand, 0, sizeof(wb_cand));
-                    wb_cand.buf_ref = wref & ~XSIM_MVH_WRITTEN_SHMEM_BUF_BIT;
+                    if ((wref & XSIM_MVH_WRITTEN_SHMEM_BUF_BIT) != 0u) {
+                        has_cpu_wb = 1;
+                    }
+                    wb_cand.buf_ref = wref & ~(XSIM_MVH_WRITTEN_SHMEM_BUF_BIT | XSIM_MVH_WRITTEN_HOST_IMPORTED_BIT);
                     wb_cand.is_shmem = 1;
                     if (!wb_overflow && wb_count < MAX_ASYNC_WB_BUFS) {
                         wb_list[wb_count++] = wb_cand;
@@ -3752,6 +3756,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
                     continue;
                 }
                 if (!wb_overflow && wb_count < MAX_ASYNC_WB_BUFS) {
+                    has_cpu_wb = 1;
                     wb_list[wb_count++] = wb_cand;
                 } else {
                     wb_overflow = 1;
@@ -3801,7 +3806,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
             if (wb_count > 0u) {
                 memcpy(job->bufs, wb_list, wb_count * sizeof(wb_list[0]));
                 job->send_100 = 0;
-                job->counted_wb = 1;
+                job->counted_wb = has_cpu_wb ? 1 : 0;
                 uint64_t t_st_0 = g_frame_trace ? xsim_now_mono_us() : 0;
                 int ok100 = send_command_buffer_status_msg(target_peer->connection, 100u,
                                                            cmd_buf_ref, 3u, 0u);
@@ -3809,7 +3814,9 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
                     status_us = xsim_us_diff(t_st_0, xsim_now_mono_us());
                 }
                 sent_100_101 = ok100 ? 1 : 0;
-                __atomic_add_fetch(&peer->lane->pending_writebacks, 1u, __ATOMIC_RELEASE);
+                if (has_cpu_wb) {
+                    __atomic_add_fetch(&peer->lane->pending_writebacks, 1u, __ATOMIC_RELEASE);
+                }
             } else {
                 job->send_100 = 1;
                 job->counted_wb = 0;

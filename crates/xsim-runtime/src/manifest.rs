@@ -78,6 +78,8 @@ pub struct PreparedRuntimeManifest {
     pub runtime_build: String,
     #[serde(default)]
     pub launchd_sim_sha256: Option<String>,
+    #[serde(default)]
+    pub ro_hash_index_sha256: Option<String>,
     pub coresim: CoreSimMeta,
     #[serde(default)]
     pub dyld_cache: Option<DyldCacheMeta>,
@@ -383,6 +385,20 @@ impl PreparedSessionLaunch {
             argv.push("-e".to_owned());
             argv.push("XSIM_FRAME_TRACE=1".to_owned());
         }
+        if let Some(ro_sha) = &self.manifest.ro_hash_index_sha256
+            && !ro_sha.is_empty()
+            && self
+                .prepared_dir
+                .join("catalog/ro-hash-index.bin")
+                .is_file()
+        {
+            argv.push("-e".to_owned());
+            argv.push(format!(
+                "XSIM_RO_HASH_INDEX_PATH={CONTAINER_PREPARED_MOUNT}/catalog/ro-hash-index.bin"
+            ));
+            argv.push("-e".to_owned());
+            argv.push(format!("XSIM_RO_HASH_INDEX_SHA={ro_sha}"));
+        }
     }
 
     fn push_container_cmd(&self, argv: &mut Vec<String>) {
@@ -545,6 +561,7 @@ mod tests {
             runtime_version: "26.5".to_owned(),
             runtime_build: "23F77".to_owned(),
             launchd_sim_sha256: None,
+            ro_hash_index_sha256: None,
             coresim: CoreSimMeta {
                 coresim_root: PathBuf::from("/tmp/cs"),
                 coresimulator_version: Some("1051.55".to_owned()),

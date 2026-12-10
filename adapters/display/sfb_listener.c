@@ -502,7 +502,7 @@ static const struct SFBSurfaceEntry *lookup_cached_surface(struct SFBClient *cli
             continue;
         }
         if (e->port == surfacePort) {
-            if ((++e->hits & 63u) != 0u) {
+            if ((++e->hits & 4095u) != 0u) {
                 return e;
             }
             uint32_t ptype = 0;
