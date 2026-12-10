@@ -287,6 +287,36 @@ def parse_frame_trace_logs(logs_dir: Path) -> dict[str, Any]:
     }
 
 
+def parse_sfb_wall_timestamps_us(logs_dir: Path) -> list[int]:
+    """Extract sorted `ts_wall_us` integers from `FRAME_TRACE sfb_listener` lines."""
+    path = logs_dir / "sfb-listener.log"
+    if not path.is_file():
+        return []
+    timestamps: list[int] = []
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if "FRAME_TRACE sfb_listener " not in raw_line:
+            continue
+        ts_us = _parse_kv_ints(raw_line).get("ts_wall_us")
+        if ts_us is not None:
+            timestamps.append(ts_us)
+    timestamps.sort()
+    return timestamps
+
+
+def compute_source_timing_for_window(
+    sfb_timestamps_us: Sequence[int],
+    start_wall_us: int,
+    end_wall_us: int,
+) -> dict[str, Any]:
+    """Compute unquantized FPS statistics from container `sfb-listener` timestamps inside `[start, end]`."""
+    window_secs = [
+        float(ts) / 1_000_000.0
+        for ts in sfb_timestamps_us
+        if start_wall_us <= ts <= end_wall_us
+    ]
+    return compute_active_fps_stats(window_secs)
+
+
 def parse_dserver_call_stats(stats_path: Path, top_n: int = 30) -> dict[str, Any] | None:
     """Parse `darlingserver` JSON call frequency and timing histogram if present."""
     if not stats_path.is_file():
@@ -1074,6 +1104,8 @@ def run_stage_b_bench(
                 ),
             )
             overall_start = sampler.mark()
+            overall_wall_start_us = int(time.time() * 1_000_000)
+            workload_wall_bounds: dict[str, tuple[int, int]] = {}
             cpu_profile: dict[str, list[dict[str, Any]]] = {}
             dserver_thread_profile: dict[str, list[dict[str, Any]]] = {}
             dserver_call_stats_delta: dict[str, dict[str, Any]] = {}
@@ -1092,10 +1124,13 @@ def run_stage_b_bench(
                         thr_before = _snapshot_dserver_threads(engine, container_name)
                         calls_before = _read_dserver_call_stats_json(live_call_stats_path, engine)
                 w_start = sampler.mark()
+                w_wall_start_us = int(time.time() * 1_000_000)
                 t_w0 = time.monotonic()
                 fn()
                 t_w_ms = round((time.monotonic() - t_w0) * 1000.0, 2)
+                w_wall_end_us = int(time.time() * 1_000_000)
                 w_end = sampler.mark()
+                workload_wall_bounds[name] = (w_wall_start_us, w_wall_end_us)
                 if name in profile_workloads and snap_before is not None:
                     with contextlib.suppress(Exception):
                         snap_after = {
@@ -1121,6 +1156,7 @@ def run_stage_b_bench(
                     f"p90_dt_ms={stats['p90_dt_ms']}",
                     flush=True,
                 )
+            overall_wall_end_us = int(time.time() * 1_000_000)
             overall_end = sampler.mark()
             overall_stats = compute_active_fps_stats(sampler.slice_timestamps(overall_start, overall_end))
         finally:
@@ -1152,6 +1188,19 @@ def run_stage_b_bench(
         compat._copy_session_artifact(call_stats_src, call_stats_dst, engine)
 
         attribution = parse_frame_trace_logs(logs_dir)
+        sfb_timestamps_us = parse_sfb_wall_timestamps_us(logs_dir)
+        overall_stats["source_timing"] = compute_source_timing_for_window(
+            sfb_timestamps_us, overall_wall_start_us, overall_wall_end_us
+        )
+        for name, (w_lo, w_hi) in workload_wall_bounds.items():
+            src = compute_source_timing_for_window(sfb_timestamps_us, w_lo, w_hi)
+            workload_stats[name]["source_timing"] = src
+            print(
+                f"[stage-b] source_timing={name} frames={src['frame_count']} "
+                f"source_fps={src['active_fps']} median_dt_ms={src['median_dt_ms']} "
+                f"p90_dt_ms={src['p90_dt_ms']}",
+                flush=True,
+            )
         dserver_call_stats = parse_dserver_call_stats(call_stats_dst)
         report = {
             "udid": udid,

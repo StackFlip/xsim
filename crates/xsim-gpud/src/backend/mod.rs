@@ -25,8 +25,8 @@ use metal2vulkan_runtime::{
 pub(crate) use finisher::PipelineFinisher;
 use state::{
     AsyncRenderPipeline, HostedBuffer, HostedComputePipeline, HostedFunction, HostedRenderPipeline,
-    HostedSampler, HostedTexture, InFlightSubmission, IndexPool, alloc_constexpr_samplers,
-    hash_shmem_128, release_sampler_indices, wait_all_cbs,
+    HostedSampler, HostedTexture, InFlightSubmission, IndexPool, MAX_RENAME_BUFFER_BYTES,
+    RetiredBuffer, alloc_constexpr_samplers, hash_shmem_128, release_sampler_indices, wait_all_cbs,
 };
 pub(crate) use state::{DeferredReleases, PresentedSurfaceRegistry, ProcessState, wait_verify_cb};
 
@@ -513,6 +513,7 @@ impl VulkanHost {
             &self.sampler_indices,
             std::mem::take(&mut released.sampler_indices),
         );
+        released.buffers.clear();
         released.pending_pipelines
     }
 
@@ -644,10 +645,10 @@ impl VulkanHost {
                 (
                     HostedBuffer {
                         buffer,
-                        _block: block,
+                        block,
                         guest_shmem: None,
                         last_shmem_hash: None,
-                        _options: options,
+                        options,
                     },
                     "private",
                 )
@@ -703,10 +704,10 @@ impl VulkanHost {
             return Ok((
                 HostedBuffer {
                     buffer,
-                    _block: block,
+                    block,
                     guest_shmem: Some(mmap),
                     last_shmem_hash: Some(init_hash),
-                    _options: options,
+                    options,
                 },
                 "fd",
             ));
@@ -723,10 +724,10 @@ impl VulkanHost {
             return Ok((
                 HostedBuffer {
                     buffer,
-                    _block: block,
+                    block,
                     guest_shmem: None,
                     last_shmem_hash: None,
-                    _options: options,
+                    options,
                 },
                 "inline",
             ));
@@ -734,10 +735,10 @@ impl VulkanHost {
         Ok((
             HostedBuffer {
                 buffer,
-                _block: block,
+                block,
                 guest_shmem: None,
                 last_shmem_hash: None,
-                _options: options,
+                options,
             },
             "zero",
         ))
@@ -1358,6 +1359,60 @@ impl VulkanHost {
         }
     }
 
+    fn try_rename_dirty_buffers(
+        device: &Device,
+        proc: &mut ProcessState,
+        dirty_shmem: &[DirtyShmemEntry],
+    ) -> Vec<u32> {
+        let mut stall_refs = Vec::new();
+        for &(buf_ref, _) in dirty_shmem {
+            let (any_touched, any_written) = proc.in_flight_read_status(buf_ref);
+            if any_written {
+                stall_refs.push(buf_ref);
+                continue;
+            }
+            if !any_touched {
+                continue;
+            }
+            let Some((len, is_shared_shmem)) = proc.buffers.get(&buf_ref).map(|h| {
+                let mode = (h.options >> 4) & 0xf;
+                (h.buffer.length(), h.has_guest_shmem() && mode == 0)
+            }) else {
+                continue;
+            };
+            if !is_shared_shmem || len == 0 || len > MAX_RENAME_BUFFER_BYTES {
+                stall_refs.push(buf_ref);
+                continue;
+            }
+            let replacement = if let Some(spare) = proc.take_spare_buffer(len) {
+                Some(spare)
+            } else if let Ok(block) = device.take_block(MemoryClass::Shared, len.max(4096)) {
+                device
+                    .new_buffer(block.id, 0, len, None)
+                    .ok()
+                    .map(|buffer| RetiredBuffer { buffer, block })
+            } else {
+                None
+            };
+            let Some(rep) = replacement else {
+                stall_refs.push(buf_ref);
+                continue;
+            };
+            let Some(hosted) = proc.buffers.get_mut(&buf_ref) else {
+                stall_refs.push(buf_ref);
+                continue;
+            };
+            let old = RetiredBuffer {
+                buffer: std::mem::replace(&mut hosted.buffer, rep.buffer),
+                block: std::mem::replace(&mut hosted.block, rep.block),
+            };
+            if proc.detach_in_flight_buffer_read(buf_ref, old).is_some() {
+                stall_refs.push(buf_ref);
+            }
+        }
+        stall_refs
+    }
+
     pub(crate) fn prepare_submit(
         &mut self,
         process_ref: u64,
@@ -1367,6 +1422,7 @@ impl VulkanHost {
     ) -> Result<PreparedSubmit, String> {
         let mut reaped = DeferredReleases::default();
         let max_in_flight = self.max_in_flight;
+        let device = &self.device;
         let prep = {
             let proc = self
                 .processes
@@ -1379,10 +1435,14 @@ impl VulkanHost {
             let mut pending_cbs = if dirty_shmem.is_empty() {
                 Vec::new()
             } else {
-                let dirty_refs: Vec<u32> = dirty_shmem.iter().map(|&(r, _)| r).collect();
-                let (cbs, d) = proc.take_in_flight_for_buffers(&dirty_refs, false);
-                deferred.merge(d);
-                cbs
+                let stall_refs = Self::try_rename_dirty_buffers(device, proc, &dirty_shmem);
+                if stall_refs.is_empty() {
+                    Vec::new()
+                } else {
+                    let (cbs, d) = proc.take_in_flight_for_buffers(&stall_refs, false);
+                    deferred.merge(d);
+                    cbs
+                }
             };
             let excess = (proc.in_flight.len() + 1).saturating_sub(max_in_flight);
             if excess > 0 {
@@ -1499,6 +1559,7 @@ impl VulkanHost {
             deferred_texture_indices: Vec::new(),
             deferred_sampler_indices: Vec::new(),
             deferred_pending_pipelines: Vec::new(),
+            deferred_buffers: Vec::new(),
         };
         let (mut res, overflow_deferred) = submit_pipelined(
             proc,

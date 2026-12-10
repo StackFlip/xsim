@@ -403,6 +403,7 @@ fn seed_fastpath_session(ctx: &SimctlContext, sock_dir: &Path, freeze_file: &Pat
         container_name: "xsim-mock-fastpath".to_owned(),
         gpud_pid: None,
         serve_pid: None,
+        serve_starttime: None,
         power_pid: None,
         container_pid: Some(std::process::id()),
         container_starttime: xsim_simctl::session::read_proc_starttime(std::process::id()),

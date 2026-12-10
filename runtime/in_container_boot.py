@@ -482,6 +482,7 @@ def stage_boot_configurations(
     debug_logs: bool,
     metal_enabled: bool = False,
     metal_target_prog: str = "",
+    device_unmigrated: bool = False,
 ) -> dict[str, object]:
     """Generate `config/`, `ui-config/`, and optional `deferred-config/` job plists."""
     session_darwin = darwin_path(CONTAINER_SESSION_MOUNT)
@@ -641,8 +642,18 @@ def stage_boot_configurations(
                     "DYLD_INSERT_LIBRARIES": f"{sim_inject}:{audio_bridge_darwin}",
                 },
             )
-    for label in deferred_list:
-        write_symlink_job(deferred_jobs, label)
+    if device_unmigrated:
+        for label in deferred_list:
+            write_ondemand_job(config_jobs, label)
+        print(
+            "[xsim-boot] cold_unmigrated=true: "
+            f"registered {len(deferred_list)} deferred jobs on-demand in initial config",
+            flush=True,
+        )
+        deferred_list = []
+    else:
+        for label in deferred_list:
+            write_symlink_job(deferred_jobs, label)
     for label in base_symlinks:
         write_symlink_job(config_jobs, label)
 
@@ -1186,6 +1197,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # 1. Pre-darlingserver prefix setup + device directories + job plists
     accounts_updated = ensure_prefix_accounts(prefix)
     ensure_device_data(data_dir)
+    device_unmigrated = not (data_dir / "Library/Preferences/com.apple.migration.plist").is_file()
     staged = stage_boot_configurations(
         session_dir=session_dir,
         runtime_root=runtime_root,
@@ -1197,6 +1209,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         debug_logs=args.debug_logs,
         metal_enabled=metal_enabled,
         metal_target_prog=args.metal_target_prog,
+        device_unmigrated=device_unmigrated,
     )
     device_owned_stamp = data_dir / ".xsim-owned"
     if not device_owned_stamp.exists():

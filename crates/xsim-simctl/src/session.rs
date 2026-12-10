@@ -137,6 +137,17 @@ pub fn inspect_standby_fast(record: &SessionRecord) -> Option<(SessionState, boo
     if proc_alive == Some(false) {
         return Some((SessionState::Dead, false));
     }
+    if record.standby
+        && proc_alive == Some(true)
+        && fast_serve_alive(record) == Some(true)
+        && record
+            .cgroup_freeze_path
+            .as_deref()
+            .and_then(is_cgroup_frozen)
+            == Some(true)
+    {
+        return Some((SessionState::Standby, true));
+    }
     let Some(health) = probe_serve_health(&record.socket_dir.join("serve.sock")) else {
         return Some((SessionState::Dead, false));
     };
@@ -259,14 +270,22 @@ pub(crate) fn parse_proc_stat_starttime(stat_line: &str) -> Option<u64> {
     parts.nth(18)?.parse::<u64>().ok().filter(|&v| v > 0)
 }
 
-fn fast_proc_alive(record: &SessionRecord) -> Option<bool> {
-    let pid = record.container_pid?;
-    let expected_start = record.container_starttime?;
+fn proc_pid_alive(pid: Option<u32>, expected_start: Option<u64>) -> Option<bool> {
+    let pid = pid?;
+    let expected_start = expected_start?;
     match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(text) => Some(parse_proc_stat_starttime(&text) == Some(expected_start)),
         Err(err) if err.kind() == ErrorKind::NotFound => Some(false),
         Err(_) => None,
     }
+}
+
+fn fast_proc_alive(record: &SessionRecord) -> Option<bool> {
+    proc_pid_alive(record.container_pid, record.container_starttime)
+}
+
+fn fast_serve_alive(record: &SessionRecord) -> Option<bool> {
+    proc_pid_alive(record.serve_pid, record.serve_starttime)
 }
 
 pub(crate) fn parse_cgroup_v2_rel_path(cgroup_text: &str) -> Option<&str> {
@@ -298,7 +317,7 @@ pub(crate) fn is_cgroup_frozen(freeze_path: &Path) -> Option<bool> {
     }
 }
 
-pub(crate) fn write_cgroup_freeze(freeze_path: &Path, freeze: bool) -> Result<(), String> {
+pub(crate) fn request_cgroup_freeze(freeze_path: &Path, freeze: bool) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .write(true)
         .open(freeze_path)
@@ -307,14 +326,16 @@ pub(crate) fn write_cgroup_freeze(freeze_path: &Path, freeze: bool) -> Result<()
     file.write_all(target)
         .and_then(|()| file.flush())
         .map_err(|e| format!("write `{}` failed: {e}", freeze_path.display()))?;
-    drop(file);
+    Ok(())
+}
 
+fn wait_cgroup_frozen(freeze_path: &Path, freeze: bool, budget: Duration) -> Result<(), String> {
     let events_path = freeze_path.with_file_name("cgroup.events");
     if !events_path.is_file() {
         return Ok(());
     }
     let want = if freeze { "frozen 1" } else { "frozen 0" };
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + budget;
     loop {
         if fs::read_to_string(&events_path)
             .is_ok_and(|text| text.lines().any(|ln| ln.trim() == want))
@@ -329,6 +350,11 @@ pub(crate) fn write_cgroup_freeze(freeze_path: &Path, freeze: bool) -> Result<()
         }
         thread::sleep(Duration::from_micros(200));
     }
+}
+
+pub(crate) fn write_cgroup_freeze(freeze_path: &Path, freeze: bool) -> Result<(), String> {
+    request_cgroup_freeze(freeze_path, freeze)?;
+    wait_cgroup_frozen(freeze_path, freeze, Duration::from_millis(500))
 }
 
 fn inspect_container_init_pid(engine: &str, container_name: &str) -> Option<u32> {
@@ -942,6 +968,7 @@ fn launch_container_and_wait(
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(DEFAULT_BOOT_TIMEOUT_SECS);
+    let serve_starttime = read_proc_starttime(daemons.serve_pid);
     let container_pid = inspect_container_init_pid(engine.binary_name(), &daemons.container_name);
     let container_starttime = container_pid.and_then(read_proc_starttime);
     let cgroup_freeze_path = container_pid.and_then(discover_cgroup_freeze_path);
@@ -951,6 +978,7 @@ fn launch_container_and_wait(
         container_name: daemons.container_name.clone(),
         gpud_pid: Some(daemons.gpud_pid),
         serve_pid: Some(daemons.serve_pid),
+        serve_starttime,
         power_pid: Some(daemons.power_pid),
         container_pid,
         container_starttime,
@@ -1013,9 +1041,14 @@ pub fn standby_device(paths: &XsimPaths, record: &SessionRecord) -> Result<Sessi
         .cgroup_freeze_path
         .clone()
         .or_else(|| record.container_pid.and_then(discover_cgroup_freeze_path));
-    let froze_direct = freeze_path
-        .as_deref()
-        .is_some_and(|path| write_cgroup_freeze(path, true).is_ok());
+    let froze_direct = freeze_path.as_deref().is_some_and(|path| {
+        if request_cgroup_freeze(path, true).is_ok() {
+            drop(wait_cgroup_frozen(path, true, Duration::from_millis(500)));
+            true
+        } else {
+            false
+        }
+    });
     if !froze_direct {
         run_engine_pause_op(&record.engine, "pause", &record.container_name)?;
     }
@@ -1037,7 +1070,7 @@ pub fn resume_device_fast(
     record: &SessionRecord,
     freeze_path: &Path,
 ) -> Result<SessionRecord, String> {
-    write_cgroup_freeze(freeze_path, false)?;
+    request_cgroup_freeze(freeze_path, false)?;
     let updated = SessionRecord {
         standby: false,
         ..record.clone()

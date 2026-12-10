@@ -117,13 +117,13 @@ fn hash_shmem_128_fallback(data: &[u8]) -> (u64, u64) {
     (lo, hi)
 }
 
-/// Drop order is load-bearing: `buffer` drops before `_block` before `guest_shmem`.
+/// Drop order is load-bearing: `buffer` drops before `block` before `guest_shmem`.
 pub(crate) struct HostedBuffer {
     pub(crate) buffer: Buffer,
-    pub(crate) _block: Block,
+    pub(crate) block: Block,
     pub(crate) guest_shmem: Option<MmapShared>,
     pub(crate) last_shmem_hash: Option<(u64, u64)>,
-    pub(crate) _options: u64,
+    pub(crate) options: u64,
 }
 
 impl HostedBuffer {
@@ -344,11 +344,23 @@ impl Drop for AsyncRenderPipeline {
     }
 }
 
+/// Retired GPU buffer and backing block kept alive until referencing command buffers finish.
+/// Drop order is load-bearing: `buffer` drops before `block`.
+pub(crate) struct RetiredBuffer {
+    pub(crate) buffer: Buffer,
+    pub(crate) block: Block,
+}
+
+pub(crate) const MAX_RENAME_BUFFER_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SPARE_BUFFERS: usize = 16;
+const MAX_SPARE_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Default)]
 pub(crate) struct DeferredReleases {
     pub(crate) texture_indices: Vec<u32>,
     pub(crate) sampler_indices: Vec<u32>,
     pub(crate) pending_pipelines: Vec<Arc<AsyncRenderPipeline>>,
+    pub(crate) buffers: Vec<RetiredBuffer>,
 }
 
 impl DeferredReleases {
@@ -359,18 +371,21 @@ impl DeferredReleases {
             .append(&mut sub.deferred_sampler_indices);
         self.pending_pipelines
             .append(&mut sub.deferred_pending_pipelines);
+        self.buffers.append(&mut sub.deferred_buffers);
     }
 
     pub(crate) fn merge(&mut self, mut other: Self) {
         self.texture_indices.append(&mut other.texture_indices);
         self.sampler_indices.append(&mut other.sampler_indices);
         self.pending_pipelines.append(&mut other.pending_pipelines);
+        self.buffers.append(&mut other.buffers);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.texture_indices.is_empty()
             && self.sampler_indices.is_empty()
             && self.pending_pipelines.is_empty()
+            && self.buffers.is_empty()
     }
 }
 
@@ -393,11 +408,14 @@ pub(crate) struct InFlightSubmission {
     pub(crate) deferred_texture_indices: Vec<u32>,
     pub(crate) deferred_sampler_indices: Vec<u32>,
     pub(crate) deferred_pending_pipelines: Vec<Arc<AsyncRenderPipeline>>,
+    pub(crate) deferred_buffers: Vec<RetiredBuffer>,
 }
 
 pub(crate) struct ProcessState {
     next_ref: u32,
     pub(crate) buffers: BTreeMap<u32, HostedBuffer>,
+    pub(crate) spare_buffers: Vec<RetiredBuffer>,
+    pub(crate) spare_buffer_bytes: u64,
     pub(crate) textures: BTreeMap<u32, HostedTexture>,
     pub(crate) samplers: BTreeMap<u32, HostedSampler>,
     pub(crate) depth_stencils: BTreeMap<u32, DepthStencilState>,
@@ -415,6 +433,8 @@ impl ProcessState {
         Self {
             next_ref: 1,
             buffers: BTreeMap::new(),
+            spare_buffers: Vec::new(),
+            spare_buffer_bytes: 0,
             textures: BTreeMap::new(),
             samplers: BTreeMap::new(),
             depth_stencils: BTreeMap::new(),
@@ -454,15 +474,84 @@ impl ProcessState {
         Err("exhausted per-process object references".to_owned())
     }
 
+    /// Reclaim a completed backing buffer of exact byte length `len` from the per-process spare pool.
+    pub(crate) fn take_spare_buffer(&mut self, len: u64) -> Option<RetiredBuffer> {
+        let pos = self
+            .spare_buffers
+            .iter()
+            .position(|entry| entry.buffer.length() == len)?;
+        let retired = self.spare_buffers.swap_remove(pos);
+        self.spare_buffer_bytes = self
+            .spare_buffer_bytes
+            .saturating_sub(retired.buffer.length());
+        Some(retired)
+    }
+
+    /// Retain completed backing buffers in the bounded spare pool for future read-only renames.
+    pub(crate) fn recycle_buffers(&mut self, buffers: Vec<RetiredBuffer>) {
+        for retired in buffers {
+            let len = retired.buffer.length();
+            if len > MAX_RENAME_BUFFER_BYTES
+                || self.spare_buffers.len() >= MAX_SPARE_BUFFERS
+                || self.spare_buffer_bytes.saturating_add(len) > MAX_SPARE_BUFFER_BYTES
+            {
+                continue;
+            }
+            self.spare_buffer_bytes = self.spare_buffer_bytes.saturating_add(len);
+            self.spare_buffers.push(retired);
+        }
+    }
+
+    /// Return whether `buf_ref` is currently read-only in flight and safe to rename without draining.
+    pub(crate) fn in_flight_read_status(&self, buf_ref: u32) -> (bool, bool) {
+        let mut any_touched = false;
+        let mut any_written = false;
+        for entry in &self.in_flight {
+            if entry.written_buffers.contains(&buf_ref) {
+                any_written = true;
+            }
+            if entry.touched_buffers.contains(&buf_ref) {
+                any_touched = true;
+            }
+        }
+        (any_touched, any_written)
+    }
+
+    /// Attach a retired backing buffer to the latest in-flight CB that referenced `buf_ref`
+    /// and detach `buf_ref` from `0..=last_idx` so subsequent submits do not stall on prior reads.
+    pub(crate) fn detach_in_flight_buffer_read(
+        &mut self,
+        buf_ref: u32,
+        retired: RetiredBuffer,
+    ) -> Option<RetiredBuffer> {
+        let last_idx = self
+            .in_flight
+            .iter()
+            .rposition(|entry| entry.touched_buffers.contains(&buf_ref));
+        let Some(idx) = last_idx else {
+            return Some(retired);
+        };
+        let Some(last) = self.in_flight.get_mut(idx) else {
+            return Some(retired);
+        };
+        last.deferred_buffers.push(retired);
+        for entry in self.in_flight.iter_mut().take(idx + 1) {
+            entry.touched_buffers.retain(|&r| r != buf_ref);
+        }
+        None
+    }
+
     /// Reap already-finished front command buffers without blocking, collecting any deferred releases.
     pub(crate) fn reap_completed_into(
         &mut self,
         released: &mut DeferredReleases,
     ) -> Result<(), String> {
+        let mut completed_buffers = Vec::new();
         while let Some(front) = self.in_flight.front() {
             match front.cb.status() {
                 CommandBufferStatus::Completed => {
                     if let Some(mut done) = self.in_flight.pop_front() {
+                        completed_buffers.append(&mut done.deferred_buffers);
                         released.append_from(&mut done);
                     }
                 }
@@ -471,11 +560,13 @@ impl ProcessState {
                     if let Some(mut failed) = self.in_flight.pop_front() {
                         released.append_from(&mut failed);
                     }
+                    self.recycle_buffers(completed_buffers);
                     return Err(format!("async command buffer failed: {err:?}"));
                 }
                 _ => break,
             }
         }
+        self.recycle_buffers(completed_buffers);
         Ok(())
     }
 

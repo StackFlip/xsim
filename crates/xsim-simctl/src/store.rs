@@ -51,6 +51,8 @@ pub struct SessionRecord {
     #[serde(default)]
     pub serve_pid: Option<u32>,
     #[serde(default)]
+    pub serve_starttime: Option<u64>,
+    #[serde(default)]
     pub power_pid: Option<u32>,
     #[serde(default)]
     pub container_pid: Option<u32>,

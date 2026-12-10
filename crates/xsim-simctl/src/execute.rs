@@ -1533,6 +1533,7 @@ mod tests {
             container_name: "xsim-mock-standby".to_owned(),
             gpud_pid: None,
             serve_pid: None,
+            serve_starttime: None,
             power_pid: None,
             container_pid: Some(std::process::id()),
             container_starttime: Some(nanos),

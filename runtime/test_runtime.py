@@ -601,6 +601,27 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertFalse((sess_full / "config/jobs/com.apple.FileProvider.plist").exists())
             self.assertTrue((sess_full / "config/jobs/org.xsim.configd-host.plist").is_file())
 
+            sess_cold = root / "sess-cold"
+            sess_cold.mkdir()
+            staged_cold = in_container_boot.stage_boot_configurations(
+                session_dir=sess_cold,
+                runtime_root=rr,
+                coresim_root=cs,
+                manifest=manifest,
+                udid="43b7326b-fa62-45de-8bdf-7836e1d245ca",
+                boot_profile="full",
+                dyld_cache_darwin=None,
+                debug_logs=False,
+                device_unmigrated=True,
+            )
+            self.assertEqual(staged_cold["deferred_jobs"], [])
+            self.assertEqual(list((sess_cold / "deferred-config/jobs").iterdir()), [])
+            cold_tccd = plistlib.loads((sess_cold / "config/jobs/com.apple.tccd.plist").read_bytes())
+            self.assertIs(cold_tccd["RunAtLoad"], False)
+            self.assertNotIn("KeepAlive", cold_tccd)
+            cold_dmd = plistlib.loads((sess_cold / "config/jobs/com.apple.dmd.plist").read_bytes())
+            self.assertIs(cold_dmd["RunAtLoad"], False)
+
             self.assertEqual(boot_session.sanitize_power_owner("Xsim_Boot.01"), "xsim-boot-01")
             self.assertEqual(boot_session.sanitize_power_owner("___"), "xsim")
             self.assertEqual(len(boot_session.sanitize_power_owner("a" * 50)), 32)

@@ -1617,6 +1617,7 @@ fn verify_selective_buffer_drain(host: &mut VulkanHost, pref: u64, queue_ref: u3
             deferred_texture_indices: vec![],
             deferred_sampler_indices: vec![],
             deferred_pending_pipelines: vec![],
+            deferred_buffers: vec![],
         });
     }
     assert!(
@@ -1859,6 +1860,7 @@ fn live_lavapipe_selective_in_flight_drains_only_matching_texture() {
                 deferred_texture_indices: vec![],
                 deferred_sampler_indices: vec![],
                 deferred_pending_pipelines: vec![],
+                deferred_buffers: vec![],
             });
         }
         assert!(proc.take_in_flight_for_texture(&[999_999]).0.is_empty());
@@ -1907,6 +1909,7 @@ fn live_lavapipe_deferred_delete_texture_reclaims_index_only_after_drain() {
             deferred_texture_indices: vec![],
             deferred_sampler_indices: vec![],
             deferred_pending_pipelines: vec![],
+            deferred_buffers: vec![],
         });
         idx
     };
@@ -1956,4 +1959,96 @@ fn parse_function_ir_caches_and_reuses_entries() {
         .last_used;
     assert_eq!((name_a, stage_a), (name_b, stage_b));
     assert!(tick_b > tick_a);
+}
+
+fn push_test_in_flight_buffers(
+    proc: &mut ProcessState,
+    queue_ref: u32,
+    touched_buffers: Vec<u32>,
+    written_buffers: Vec<u32>,
+    commit: bool,
+) {
+    let cb = proc
+        .queues
+        .get(&queue_ref)
+        .expect("q")
+        .command_buffer()
+        .expect("cb");
+    if commit {
+        cb.commit().expect("commit");
+    }
+    proc.in_flight.push_back(InFlightSubmission {
+        cb,
+        touched_buffers,
+        written_buffers,
+        touched_textures: vec![],
+        deferred_texture_indices: vec![],
+        deferred_sampler_indices: vec![],
+        deferred_pending_pipelines: vec![],
+        deferred_buffers: vec![],
+    });
+}
+
+#[test]
+fn live_lavapipe_renames_read_only_dirty_buffer_and_stalls_written_buffer() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process();
+    let queue_ref = host.new_command_queue(pref, 64).expect("queue");
+    let source_fd = crate::protocol::create_memfd_with_bytes("shm-ro", &[1u8; 64], 4096);
+    let target_fd = crate::protocol::create_memfd_with_bytes("shm-rw", &[2u8; 64], 4096);
+    let (readonly_buf, _) = host
+        .new_buffer(pref, 64, 0, 4096, Some(source_fd), &[])
+        .expect("ro");
+    let (written_buf, _) = host
+        .new_buffer(pref, 64, 0, 4096, Some(target_fd), &[])
+        .expect("rw");
+    {
+        let proc = host.processes.get_mut(&pref).expect("proc");
+        push_test_in_flight_buffers(
+            proc,
+            queue_ref,
+            vec![readonly_buf, written_buf],
+            vec![written_buf],
+            true,
+        );
+        let shmem = proc
+            .buffers
+            .get_mut(&readonly_buf)
+            .and_then(|h| h.guest_shmem.as_mut())
+            .expect("ro shmem");
+        shmem.as_mut_slice()[0] = 99;
+    }
+    let prep_ro = host
+        .prepare_submit(pref, Some(&[readonly_buf]), 0, &[])
+        .expect("prepare ro");
+    assert!(prep_ro.pending_cbs.is_empty());
+    assert_eq!(prep_ro.dirty_shmem.len(), 1);
+    {
+        let proc = host.processes.get_mut(&pref).expect("proc");
+        let front = proc.in_flight.front().expect("front");
+        assert_eq!(front.deferred_buffers.len(), 1);
+        assert!(!front.touched_buffers.contains(&readonly_buf));
+        VulkanHost::drain_cbs(std::slice::from_ref(&front.cb)).expect("wait");
+        let mut reaped = DeferredReleases::default();
+        proc.reap_completed_into(&mut reaped).expect("reap");
+        assert_eq!(proc.spare_buffers.len(), 1);
+        let shmem = proc
+            .buffers
+            .get_mut(&written_buf)
+            .and_then(|h| h.guest_shmem.as_mut())
+            .expect("rw shmem");
+        shmem.as_mut_slice()[0] = 77;
+        push_test_in_flight_buffers(proc, queue_ref, vec![written_buf], vec![written_buf], false);
+    }
+    let prep_wt = host
+        .prepare_submit(pref, Some(&[written_buf]), 0, &[])
+        .expect("prepare wt");
+    assert_eq!(prep_wt.pending_cbs.len(), 1);
+    host.apply_deferred_releases_sync(prep_wt.deferred);
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
 }

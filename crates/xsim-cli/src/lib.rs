@@ -210,6 +210,9 @@ fn handle_simctl_resolved(
     explicit_override: Option<ContainerEngine>,
     stdin_bytes: Option<&[u8]>,
 ) -> CliOutcome {
+    if let Some(engine) = explicit_override {
+        return handle_simctl(rest, env_vars, engine, stdin_bytes);
+    }
     match resolve_active_engine(explicit_override, env_vars) {
         Ok(resolved) => handle_simctl(rest, env_vars, resolved.active_engine, stdin_bytes),
         Err(msg) => CliOutcome {
