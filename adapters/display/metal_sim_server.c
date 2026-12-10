@@ -4,6 +4,7 @@
  * subsequent serialized commands, functionIR blobs, segments, or shmem. */
 #include "xpc_abi.h"
 #include "bootstrap_legacy.h"
+#include "iosurface_cpu.h"
 #include "metal_vulkan_ipc.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -44,7 +45,7 @@ extern void *IOSurfaceGetBaseAddress(const void *);
 extern int IOSurfaceLock(const void *, uint32_t, uint32_t *);
 extern int IOSurfaceUnlock(const void *, uint32_t, uint32_t *);
 extern void CFRelease(const void *);
-extern void xsim_iosurface_set_gpu_dirty(const void *, uint32_t);
+extern int shm_open(const char *, int, unsigned);
 extern void *malloc(size_t);
 extern void *calloc(size_t, size_t);
 extern void *realloc(void *, size_t);
@@ -89,6 +90,7 @@ struct xsim_timespec {
     long tv_nsec;
 };
 
+#define DARWIN_O_RDONLY     0x0000
 #define DARWIN_O_RDWR       0x0002
 #define DARWIN_O_WRONLY     0x0001
 #define DARWIN_O_CREAT      0x0200
@@ -178,6 +180,10 @@ struct TrackedIosurfaceTexture {
     uint32_t last_seed;
     int synced_once;
     int gpu_shared;
+    int shm_fd;
+    uint64_t shm_pixel_offset;
+    uint64_t shm_mapping_bytes;
+    int shm_open_tried;
     int active;
 };
 
@@ -1273,6 +1279,7 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
 {
     if (!process_ref || !texture_ref || !surface) return -1;
     const void *old_surface = 0;
+    int old_shm_fd = -1;
     int rc = -1;
     os_unfair_lock_lock(&g_metal_lock);
     struct TrackedIosurfaceTexture *existing = find_tracked_iosurface_texture_locked(process_ref, texture_ref);
@@ -1280,6 +1287,7 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
         if (existing->surface && existing->surface != surface) {
             old_surface = existing->surface;
         }
+        old_shm_fd = existing->shm_fd;
         existing->iosurface_id = surf_id;
         existing->surface = surface;
         existing->width = width;
@@ -1291,6 +1299,10 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
         existing->last_seed = seed;
         existing->synced_once = 0;
         existing->gpu_shared = gpu_shared;
+        existing->shm_fd = -1;
+        existing->shm_pixel_offset = 0;
+        existing->shm_mapping_bytes = 0;
+        existing->shm_open_tried = 0;
         rc = 0;
     } else {
         for (size_t i = 0; i < MAX_TRACKED_IOSURFACE_TEXTURES; ++i) {
@@ -1308,6 +1320,10 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
                 tracked_iosurface_textures[i].last_seed = seed;
                 tracked_iosurface_textures[i].synced_once = 0;
                 tracked_iosurface_textures[i].gpu_shared = gpu_shared;
+                tracked_iosurface_textures[i].shm_fd = -1;
+                tracked_iosurface_textures[i].shm_pixel_offset = 0;
+                tracked_iosurface_textures[i].shm_mapping_bytes = 0;
+                tracked_iosurface_textures[i].shm_open_tried = 0;
                 tracked_iosurface_textures[i].active = 1;
                 if (i + 1u > g_max_iosurface_slot) g_max_iosurface_slot = i + 1u;
                 rc = 0;
@@ -1316,6 +1332,9 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
         }
     }
     os_unfair_lock_unlock(&g_metal_lock);
+    if (old_shm_fd >= 0) {
+        close(old_shm_fd);
+    }
     if (old_surface) {
         CFRelease(old_surface);
     }
@@ -1327,21 +1346,28 @@ static void untrack_iosurface_textures(uint64_t process_ref, uint32_t texture_re
     if (!process_ref || (!match_all && !texture_ref)) return;
     for (;;) {
         const void *rel_surfaces[64];
+        int rel_fds[64];
         size_t batch = 0;
+        size_t fd_batch = 0;
         int more = 0;
         os_unfair_lock_lock(&g_metal_lock);
         for (size_t i = 0; i < g_max_iosurface_slot; ++i) {
             if (tracked_iosurface_textures[i].active &&
                 tracked_iosurface_textures[i].process_ref == process_ref &&
                 (match_all || tracked_iosurface_textures[i].texture_ref == texture_ref)) {
-                if (batch == 64u) {
+                if (batch == 64u || fd_batch == 64u) {
                     more = 1;
                     break;
                 }
                 if (tracked_iosurface_textures[i].surface) {
                     rel_surfaces[batch++] = tracked_iosurface_textures[i].surface;
                 }
+                if (tracked_iosurface_textures[i].shm_fd >= 0) {
+                    rel_fds[fd_batch++] = tracked_iosurface_textures[i].shm_fd;
+                    tracked_iosurface_textures[i].shm_fd = -1;
+                }
                 memset(&tracked_iosurface_textures[i], 0, sizeof(tracked_iosurface_textures[i]));
+                tracked_iosurface_textures[i].shm_fd = -1;
             }
         }
         while (g_max_iosurface_slot > 0u &&
@@ -1349,6 +1375,9 @@ static void untrack_iosurface_textures(uint64_t process_ref, uint32_t texture_re
             g_max_iosurface_slot--;
         }
         os_unfair_lock_unlock(&g_metal_lock);
+        for (size_t k = 0; k < fd_batch; ++k) {
+            close(rel_fds[k]);
+        }
         for (size_t k = 0; k < batch; ++k) {
             CFRelease(rel_surfaces[k]);
         }
@@ -3340,13 +3369,55 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
             char ser_buf[256];
             size_t ser_len = 0;
             bytes_in += copy_bytes;
-            int src = vulkan_rpc_peer_2part(peer, XSIM_MVH_OP_REPLACE_REGION, peer->process_ref,
+            int src = -1;
+            int used_shm_fd = 0;
+            if (copy_bytes >= 65536u) {
+                if (!ti->shm_open_tried) {
+                    ti->shm_open_tried = 1;
+                    struct xsim_surface_memory smem;
+                    memset(&smem, 0, sizeof(smem));
+                    if (xsim_iosurface_copy_memory(ti->surface, &smem) == 0 &&
+                        smem.name[0] != '\0' &&
+                        (uint64_t)smem.pixel_offset <= smem.mapping_bytes) {
+                        int sfd = shm_open(smem.name, DARWIN_O_RDONLY, 0);
+                        if (sfd >= 0) {
+                            ti->shm_fd = sfd;
+                            ti->shm_pixel_offset = (uint64_t)smem.pixel_offset;
+                            ti->shm_mapping_bytes = smem.mapping_bytes;
+                        }
+                    }
+                }
+                if (ti->shm_fd >= 0 &&
+                    (uint64_t)copy_bytes <= ti->shm_mapping_bytes - ti->shm_pixel_offset) {
+                    src = vulkan_rpc_peer(peer, XSIM_MVH_OP_REPLACE_REGION, peer->process_ref,
+                                          (uint64_t)ti->texture_ref,
+                                          ti->shm_pixel_offset,
+                                          (uint64_t)copy_bytes,
+                                          XSIM_MVH_FLAG_HAS_SHMEM_FD, ti->shm_fd,
+                                          cmd92, sizeof(cmd92),
+                                          &sresp, ser_buf, sizeof(ser_buf) - 1, &ser_len);
+                    used_shm_fd = 1;
+                }
+            }
+            if (!used_shm_fd) {
+                src = vulkan_rpc_peer_2part(peer, XSIM_MVH_OP_REPLACE_REGION, peer->process_ref,
                                             (uint64_t)ti->texture_ref, 0u, 0u,
                                             XSIM_MVH_FLAG_INLINE_BYTES, -1,
                                             cmd92, sizeof(cmd92),
                                             base, copy_bytes,
                                             &sresp, ser_buf, sizeof(ser_buf) - 1, &ser_len);
+            }
             if (src == 0 && sresp.status == 0) {
+                if (used_shm_fd) {
+                    static unsigned g_iosurface_shm_fd_logs = 0;
+                    if (__atomic_load_n(&g_iosurface_shm_fd_logs, __ATOMIC_RELAXED) < 4u &&
+                        __atomic_fetch_add(&g_iosurface_shm_fd_logs, 1u, __ATOMIC_RELAXED) < 4u) {
+                        printf("metal-sim-server iosurface_shm_fd seq=%llu tex=%u bytes=%zu offset=%llu\n",
+                               (unsigned long long)seq, (unsigned)ti->texture_ref,
+                               copy_bytes, (unsigned long long)ti->shm_pixel_offset);
+                        fflush(0);
+                    }
+                }
                 xsim_iosurface_set_gpu_dirty(ti->surface, 0u);
                 if (ti->gpu_shared && ti->iosurface_id != 0) {
                     gpu_surface_seed_set(ti->iosurface_id, cur_seed);

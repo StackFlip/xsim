@@ -23,13 +23,14 @@ use crate::config::DaemonArgs;
 use crate::display::{DisplayPresenter, DmaBufSignal, export_presented_dmabuf_since};
 use crate::protocol::{
     FLAG_ASYNC_SHMEM_WRITEBACK, FLAG_HAS_SHMEM_FD, FLAG_INLINE_BYTES, FLAG_SYNC_TO_SHMEM,
-    MAX_RESP_PAYLOAD, MvhReq, MvhResp, OP_COMPUTE_INFO, OP_DELETE_OBJECT, OP_GET_BYTES,
-    OP_GET_PRESENTED_DMABUF, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE, OP_NEW_COMPUTE_PIPELINE,
-    OP_NEW_DEPTH_STENCIL, OP_NEW_FENCE, OP_NEW_FUNCTION, OP_NEW_PROCESS, OP_NEW_RENDER_PIPELINE,
-    OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW, OP_NEW_TEXTURE_VIEW_EX, OP_PING,
-    OP_PRESENT_IOSURFACE, OP_READBACK_IOSURFACE, OP_RELEASE_PROCESS, OP_REPLACE_REGION,
-    OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER, OP_SYNC_BUFFERS_BATCH, OP_TEXTURE_ALIGNMENT,
-    WRITTEN_SHMEM_BUF_BIT, recv_req_into, send_resp, send_resp_with_fd,
+    MAX_INLINE_BYTES, MAX_RESP_PAYLOAD, MmapReadOnly, MvhReq, MvhResp, OP_COMPUTE_INFO,
+    OP_DELETE_OBJECT, OP_GET_BYTES, OP_GET_PRESENTED_DMABUF, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE,
+    OP_NEW_COMPUTE_PIPELINE, OP_NEW_DEPTH_STENCIL, OP_NEW_FENCE, OP_NEW_FUNCTION, OP_NEW_PROCESS,
+    OP_NEW_RENDER_PIPELINE, OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW,
+    OP_NEW_TEXTURE_VIEW_EX, OP_PING, OP_PRESENT_IOSURFACE, OP_READBACK_IOSURFACE,
+    OP_RELEASE_PROCESS, OP_REPLACE_REGION, OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER,
+    OP_SYNC_BUFFERS_BATCH, OP_TEXTURE_ALIGNMENT, WRITTEN_SHMEM_BUF_BIT, recv_req_into, send_resp,
+    send_resp_with_fd,
 };
 use crate::wire::{slice_checked, u16_le, u32_le, u64_le, u64_to_u32, usize_to_u32};
 
@@ -227,7 +228,7 @@ fn dispatch_request(
         ),
         OP_REPLACE_REGION | OP_GET_BYTES | OP_SYNC_BUFFER | OP_SYNC_BUFFERS_BATCH => ok_or_err(
             req,
-            dispatch_transfer_op(&handles.host, req, payload, t_req),
+            dispatch_transfer_op(&handles.host, req, fd, payload, t_req),
         ),
         OP_READBACK_IOSURFACE => ok_or_err(
             req,
@@ -578,11 +579,12 @@ fn dispatch_new_compute_pipeline(
 fn dispatch_transfer_op(
     host: &Arc<Mutex<VulkanHost>>,
     req: &MvhReq,
+    fd: Option<OwnedFd>,
     payload: &[u8],
     t_req: Option<Instant>,
 ) -> Result<(MvhResp, Vec<u8>), String> {
     match req.op {
-        OP_REPLACE_REGION => dispatch_replace_region(host, req, payload, t_req),
+        OP_REPLACE_REGION => dispatch_replace_region(host, req, fd, payload, t_req),
         OP_GET_BYTES => dispatch_get_bytes(host, req, payload, t_req),
         OP_SYNC_BUFFER => dispatch_sync_buffer(host, req, payload, t_req),
         OP_SYNC_BUFFERS_BATCH => dispatch_sync_buffers_batch(host, req, payload, t_req),
@@ -646,21 +648,135 @@ fn dispatch_sync_buffers_batch(
     Ok((MvhResp::ok(total_bytes, u64::from(count)), Vec::new()))
 }
 
+struct ReplaceRegionShmemMeta {
+    fd: OwnedFd,
+    dev: u64,
+    ino: u64,
+    offset: u64,
+    byte_len: u64,
+    off_usize: usize,
+    end_usize: usize,
+}
+
+fn parse_replace_region_shmem_meta(
+    req: &MvhReq,
+    fd: Option<OwnedFd>,
+    payload: &[u8],
+) -> Result<ReplaceRegionShmemMeta, String> {
+    if payload.len() != 92 {
+        return Err(format!(
+            "replace_region with FLAG_HAS_SHMEM_FD expected 92 payload bytes, got {}",
+            payload.len()
+        ));
+    }
+    let Some(owned_fd) = fd else {
+        return Err("replace_region missing shmem fd".to_owned());
+    };
+    let offset = req.arg1;
+    let byte_len = req.arg2;
+    if byte_len == 0 || byte_len > u64::from(MAX_INLINE_BYTES) {
+        return Err(format!(
+            "replace_region shmem byte_len {byte_len} out of bounds"
+        ));
+    }
+    let off_usize =
+        usize::try_from(offset).map_err(|_| "replace_region shmem offset overflow".to_owned())?;
+    let end_usize = offset
+        .checked_add(byte_len)
+        .and_then(|end| usize::try_from(end).ok())
+        .ok_or_else(|| "replace_region shmem range overflow".to_owned())?;
+    let (dev, ino) = MmapReadOnly::stat_identity(&owned_fd)?;
+    Ok(ReplaceRegionShmemMeta {
+        fd: owned_fd,
+        dev,
+        ino,
+        offset,
+        byte_len,
+        off_usize,
+        end_usize,
+    })
+}
+
+fn finish_replace_region_post_lock(
+    host: &Arc<Mutex<VulkanHost>>,
+    process_ref: u64,
+    tex_ref: u32,
+    shmem_meta: Option<&ReplaceRegionShmemMeta>,
+    newly_mapped: Option<Arc<MmapReadOnly>>,
+    deferred: DeferredReleases,
+) {
+    if deferred.is_empty() && newly_mapped.is_none() {
+        return;
+    }
+    let (sampler_pool, pending_pipes) = {
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        if let (Some(meta), Some(new_map)) = (shmem_meta, newly_mapped) {
+            guard.cache_replace_region_shm(process_ref, tex_ref, meta.dev, meta.ino, new_map);
+        }
+        if deferred.is_empty() {
+            (None, Vec::new())
+        } else {
+            let pool = guard.sampler_indices_handle();
+            let pending = guard.apply_deferred_releases_locked(deferred);
+            (Some(pool), pending)
+        }
+    };
+    if let Some(pool) = sampler_pool {
+        VulkanHost::drain_deferred_pipelines_unlocked(&pool, pending_pipes);
+    }
+}
+
 fn dispatch_replace_region(
     host: &Arc<Mutex<VulkanHost>>,
     req: &MvhReq,
+    fd: Option<OwnedFd>,
     payload: &[u8],
     t_req: Option<Instant>,
 ) -> Result<(MvhResp, Vec<u8>), String> {
-    let pixels = slice_checked(payload, 92, payload.len(), "replace_region pixels")?;
+    let shmem_meta = if (req.flags & FLAG_HAS_SHMEM_FD) != 0 {
+        Some(parse_replace_region_shmem_meta(req, fd, payload)?)
+    } else {
+        None
+    };
+    let shm_lookup = shmem_meta.as_ref().map(|m| (m.dev, m.ino, m.end_usize));
     let mut prep: PreparedReplaceRegion = {
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_replace_region(req.process_ref, payload)?
+        guard.prepare_replace_region(req.process_ref, payload, shm_lookup)?
     };
     let lock_wait_us = t_req.map_or(0, elapsed_us);
+    let mut newly_mapped: Option<Arc<MmapReadOnly>> = None;
+    let map_guard: Option<Arc<MmapReadOnly>> = match &shmem_meta {
+        Some(meta) => {
+            if let Some(hit) = prep.cached_shm.as_ref() {
+                Some(Arc::clone(hit))
+            } else {
+                let opened = Arc::new(MmapReadOnly::open(&meta.fd, meta.offset, meta.byte_len)?);
+                newly_mapped = Some(Arc::clone(&opened));
+                Some(opened)
+            }
+        }
+        None => None,
+    };
+    let pixels = match (&shmem_meta, &map_guard) {
+        (Some(meta), Some(mapped)) => slice_checked(
+            mapped.as_slice(),
+            meta.off_usize,
+            meta.end_usize,
+            "replace_region shmem pixels",
+        )?,
+        _ => slice_checked(payload, 92, payload.len(), "replace_region pixels")?,
+    };
     let t_op = t_req.map(|_| Instant::now());
     let (tex_ref, written) = VulkanHost::finish_replace_region(&prep, pixels)?;
-    finish_deferred_after_wait(host, std::mem::take(&mut prep.deferred));
+    drop(map_guard);
+    finish_replace_region_post_lock(
+        host,
+        req.process_ref,
+        tex_ref,
+        shmem_meta.as_ref(),
+        newly_mapped,
+        std::mem::take(&mut prep.deferred),
+    );
     if let (Some(t0), Some(t1)) = (t_req, t_op) {
         log_line(&format!(
             "FRAME_TRACE vulkan_replace_region ts_wall_us={} process_ref={} tex_ref={tex_ref} lock_wait_us={lock_wait_us} replace_us={} total_us={} bytes={written}",
@@ -1586,6 +1702,102 @@ mod tests {
             &[],
         );
         assert_eq!((del_resp.status, del_resp.value0), (0, 1));
+        assert_eq!(
+            rpc_call(&mut stream, OP_RELEASE_PROCESS, pref, [0; 3], 0, &[])
+                .0
+                .status,
+            0
+        );
+        drop(stream);
+        worker.join().expect("join");
+        let Ok(host_mutex) = Arc::try_unwrap(host) else {
+            panic!("arc still referenced")
+        };
+        assert!(host_mutex.into_inner().unwrap().shutdown());
+    }
+
+    fn build_test_tex_region_cmd(op: u32, tex_ref: u32, bpi: u64) -> Vec<u8> {
+        let mut cmd = vec![0u8; 92];
+        cmd[0..4].copy_from_slice(&op.to_le_bytes());
+        cmd[4..8].copy_from_slice(&92u32.to_le_bytes());
+        cmd[8..12].copy_from_slice(&tex_ref.to_le_bytes());
+        cmd[36..44].copy_from_slice(&4u64.to_le_bytes());
+        cmd[44..52].copy_from_slice(&4u64.to_le_bytes());
+        cmd[52..60].copy_from_slice(&1u64.to_le_bytes());
+        cmd[76..84].copy_from_slice(&16u64.to_le_bytes());
+        cmd[84..92].copy_from_slice(&bpi.to_le_bytes());
+        cmd
+    }
+
+    fn assert_tex_bytes(stream: &mut UnixStream, pref: u64, tex_ref: u32, expected: &[u8]) {
+        let get_cmd = build_test_tex_region_cmd(5, tex_ref, 0);
+        let (get_resp, got) = rpc_call(
+            stream,
+            OP_GET_BYTES,
+            pref,
+            [expected.len() as u64, 0, 0],
+            FLAG_INLINE_BYTES,
+            &get_cmd,
+        );
+        assert_eq!(get_resp.status, 0);
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn ipc_client_replace_region_shm_fd_roundtrip() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (host, mut stream, worker) = spawn_test_server();
+        let pref = rpc_call(&mut stream, OP_NEW_PROCESS, 0, [0; 3], 0, &[])
+            .0
+            .value0;
+        let tex_ref = rpc_u32(
+            &mut stream,
+            OP_NEW_TEXTURE,
+            pref,
+            [0; 3],
+            FLAG_INLINE_BYTES,
+            &make_bgra_tex_desc(),
+        );
+        let pixels: Vec<u8> = (0..64u8)
+            .map(|i| i.wrapping_mul(3).wrapping_add(7))
+            .collect();
+        let mut shmem = vec![0u8; 4096];
+        shmem.extend_from_slice(&pixels);
+        let memfd = create_memfd_with_bytes("tex-shm-fd", &shmem, 8192);
+        let cmd92 = build_test_tex_region_cmd(2, tex_ref, 64);
+        let rep_req = MvhReq {
+            magic: MVH_MAGIC,
+            op: OP_REPLACE_REGION,
+            process_ref: pref,
+            arg0: u64::from(tex_ref),
+            arg1: 4096,
+            arg2: 64,
+            flags: FLAG_HAS_SHMEM_FD,
+            payload_len: 92,
+        };
+        send_req_with_fds(&stream, &rep_req, &[memfd.as_raw_fd()], &cmd92)
+            .expect("send replace_region fd 1");
+        let (rep_resp, _) = read_resp(&mut stream);
+        assert_eq!(
+            (rep_resp.status, rep_resp.value0, rep_resp.value1),
+            (0, u64::from(tex_ref), 64)
+        );
+        assert_tex_bytes(&mut stream, pref, tex_ref, &pixels);
+
+        let pixels_v2: Vec<u8> = (0..64u8)
+            .map(|i| i.wrapping_mul(5).wrapping_add(19))
+            .collect();
+        let mut rw = crate::protocol::MmapShared::open(&memfd, 8192, 4160).expect("rw map");
+        rw.as_mut_slice()[4096..4160].copy_from_slice(&pixels_v2);
+        drop(rw);
+        send_req_with_fds(&stream, &rep_req, &[memfd.as_raw_fd()], &cmd92)
+            .expect("send replace_region fd 2");
+        drop(memfd);
+        assert_eq!(read_resp(&mut stream).0.status, 0);
+        assert_tex_bytes(&mut stream, pref, tex_ref, &pixels_v2);
+
         assert_eq!(
             rpc_call(&mut stream, OP_RELEASE_PROCESS, pref, [0; 3], 0, &[])
                 .0

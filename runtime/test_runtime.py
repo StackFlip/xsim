@@ -622,6 +622,61 @@ class RuntimeUnitTests(unittest.TestCase):
             cold_dmd = plistlib.loads((sess_cold / "config/jobs/com.apple.dmd.plist").read_bytes())
             self.assertIs(cold_dmd["RunAtLoad"], False)
 
+            self.assertFalse(
+                in_container_boot._should_trigger_deferred_jobs(
+                    boot_profile="full",
+                    home_ready_exists=False,
+                    home_seen_at=None,
+                    wallpaper_seen_at=None,
+                    now_mono=10.0,
+                )
+            )
+            self.assertFalse(
+                in_container_boot._should_trigger_deferred_jobs(
+                    boot_profile="full",
+                    home_ready_exists=False,
+                    home_seen_at=10.0,
+                    wallpaper_seen_at=12.0,
+                    now_mono=14.0,
+                )
+            )
+            self.assertTrue(
+                in_container_boot._should_trigger_deferred_jobs(
+                    boot_profile="full",
+                    home_ready_exists=False,
+                    home_seen_at=10.0,
+                    wallpaper_seen_at=12.0,
+                    now_mono=12.0 + in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S,
+                )
+            )
+            self.assertTrue(
+                in_container_boot._should_trigger_deferred_jobs(
+                    boot_profile="full",
+                    home_ready_exists=False,
+                    home_seen_at=10.0,
+                    wallpaper_seen_at=None,
+                    now_mono=100.0,
+                )
+            )
+            self.assertTrue(
+                in_container_boot._should_trigger_deferred_jobs(
+                    boot_profile="fast",
+                    home_ready_exists=False,
+                    home_seen_at=10.0,
+                    wallpaper_seen_at=None,
+                    now_mono=10.0,
+                )
+            )
+            self.assertTrue(
+                in_container_boot._should_trigger_deferred_jobs(
+                    boot_profile="full",
+                    home_ready_exists=True,
+                    home_seen_at=None,
+                    wallpaper_seen_at=None,
+                    now_mono=10.0,
+                )
+            )
+
             self.assertEqual(boot_session.sanitize_power_owner("Xsim_Boot.01"), "xsim-boot-01")
             self.assertEqual(boot_session.sanitize_power_owner("___"), "xsim")
             self.assertEqual(len(boot_session.sanitize_power_owner("a" * 50)), 32)

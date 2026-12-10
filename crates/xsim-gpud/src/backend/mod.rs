@@ -39,6 +39,7 @@ use crate::config::{BackendPreference, DeviceSummary, MAX_IN_FLIGHT_SUBMITS, Vul
 use crate::display::DisplayPresenter;
 #[cfg(test)]
 use crate::display::{DMABUF_DESC_LEN, PresentStats};
+use crate::protocol::MmapReadOnly;
 use crate::protocol::{MAX_RESP_PAYLOAD, MmapShared, WRITTEN_LAZY_GPU_BIT};
 use crate::wire::{slice_checked, u32_le};
 
@@ -173,6 +174,7 @@ pub(crate) struct PreparedReplaceRegion {
     cmd: decode::TextureRegionCmd,
     texture: Texture,
     pending_cbs: Vec<CommandBuffer>,
+    pub(crate) cached_shm: Option<Arc<MmapReadOnly>>,
     pub(crate) deferred: DeferredReleases,
 }
 
@@ -880,6 +882,7 @@ impl VulkanHost {
             parent_ref: None,
             iosurface_id,
             shared_iosurface: false,
+            shm_cache: None,
         };
         match self.insert_hosted_texture(process_ref, hosted) {
             Ok(ref_id) => Ok(Some((
@@ -932,6 +935,7 @@ impl VulkanHost {
                 parent_ref: None,
                 iosurface_id,
                 shared_iosurface: true,
+                shm_cache: None,
             },
         )?;
         self.surfaces
@@ -990,6 +994,7 @@ impl VulkanHost {
             parent_ref: None,
             iosurface_id: if is_iosurface { iosurface_id } else { 0 },
             shared_iosurface: register_new_shared,
+            shm_cache: None,
         };
         let ref_id = match self.insert_hosted_texture(process_ref, hosted) {
             Ok(id) => id,
@@ -1050,12 +1055,9 @@ impl VulkanHost {
             (base.texture.clone(), base.descriptor)
         };
         let (tt, lvl_s, lvl_n, sl_s, sl_n) = resolve_view_subrange(ctx, base_desc, explicit)?;
-        let need_idx = texture_needs_index(pixel_format, base_desc.usage);
-        let idx = if need_idx {
-            Some(self.alloc_texture_index()?)
-        } else {
-            None
-        };
+        let idx = texture_needs_index(pixel_format, base_desc.usage)
+            .then(|| self.alloc_texture_index())
+            .transpose()?;
         let view = match base_texture.new_texture_view(
             pixel_format,
             tt,
@@ -1098,6 +1100,7 @@ impl VulkanHost {
                 parent_ref: Some(base_tex_ref),
                 iosurface_id: 0,
                 shared_iosurface: false,
+                shm_cache: None,
             },
         );
         Ok((ref_id, idx, desc))
@@ -1999,10 +2002,11 @@ impl VulkanHost {
         &mut self,
         process_ref: u64,
         cmd_bytes: &[u8],
+        shm_lookup: Option<(u64, u64, usize)>,
     ) -> Result<PreparedReplaceRegion, String> {
         let cmd = decode::decode_texture_region_cmd(cmd_bytes, 2)?;
         let mut deferred = DeferredReleases::default();
-        let (texture, iosurface_id, pending_cbs) = {
+        let (texture, iosurface_id, cached_shm, pending_cbs) = {
             let proc = self
                 .processes
                 .get_mut(&process_ref)
@@ -2014,9 +2018,15 @@ impl VulkanHost {
                 .get(&cmd.tex_ref)
                 .ok_or_else(|| format!("unknown texture ref {}", cmd.tex_ref))?;
             let (texture, iosurface_id) = (hosted.texture.clone(), hosted.iosurface_id);
+            let cached_shm = shm_lookup.and_then(|(dev, ino, min_len)| {
+                hosted.shm_cache.as_ref().and_then(|(c_dev, c_ino, map)| {
+                    (*c_dev == dev && *c_ino == ino && map.len() >= min_len)
+                        .then(|| Arc::clone(map))
+                })
+            });
             let (cbs, d) = proc.take_in_flight_for_texture(&target_refs);
             deferred.merge(d);
-            (texture, iosurface_id, cbs)
+            (texture, iosurface_id, cached_shm, cbs)
         };
         if iosurface_id != 0 {
             self.surfaces
@@ -2032,8 +2042,24 @@ impl VulkanHost {
             cmd,
             texture,
             pending_cbs,
+            cached_shm,
             deferred,
         })
+    }
+
+    pub(crate) fn cache_replace_region_shm(
+        &mut self,
+        process_ref: u64,
+        tex_ref: u32,
+        dev: u64,
+        ino: u64,
+        map: Arc<MmapReadOnly>,
+    ) {
+        if let Some(proc) = self.processes.get_mut(&process_ref)
+            && let Some(hosted) = proc.textures.get_mut(&tex_ref)
+        {
+            hosted.shm_cache = Some((dev, ino, map));
+        }
     }
 
     /// Drain pending GPU work and upload pixels into the prepared texture (no [`VulkanHost`] lock).
@@ -2069,7 +2095,7 @@ impl VulkanHost {
         cmd_bytes: &[u8],
     ) -> Result<(u32, usize), String> {
         let pixels = slice_checked(cmd_bytes, 92, cmd_bytes.len(), "replace_region pixels")?;
-        let prep = self.prepare_replace_region(process_ref, cmd_bytes)?;
+        let prep = self.prepare_replace_region(process_ref, cmd_bytes, None)?;
         Self::finish_replace_region(&prep, pixels)
     }
 

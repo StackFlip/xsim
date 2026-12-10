@@ -1141,6 +1141,29 @@ def _shm_has_full_wallpaper(
     return non_black_frac >= 0.85 and colorful_frac >= 0.30
 
 
+DEFERRED_WALLPAPER_SETTLE_DELAY_S = 2.8
+
+
+def _should_trigger_deferred_jobs(
+    *,
+    boot_profile: str,
+    home_ready_exists: bool,
+    home_seen_at: float | None,
+    wallpaper_seen_at: float | None,
+    now_mono: float,
+) -> bool:
+    """Return True when deferred daemon bootstrap should start without racing initial Home settle."""
+    if home_ready_exists:
+        return True
+    if home_seen_at is None:
+        return False
+    if boot_profile == "fast":
+        return True
+    if wallpaper_seen_at is not None and (now_mono - wallpaper_seen_at) >= DEFERRED_WALLPAPER_SETTLE_DELAY_S:
+        return True
+    return (now_mono - home_seen_at) >= 90.0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--boot-profile", choices=("fast", "full"), default="full")
@@ -1387,22 +1410,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         shm_ratio_cache: dict[str, tuple[int, tuple[float, float, int]]] = {}
         while not stopping:
             if not deferred_loaded and staged["deferred_jobs"]:
+                home_ready_exists = home_ready_marker.is_file()
                 if home_seen_at is None and (
-                    home_ready_marker.is_file() or _shm_has_home_ui(shm_path, cache=shm_ratio_cache)
+                    home_ready_exists or _shm_has_home_ui(shm_path, cache=shm_ratio_cache)
                 ):
                     home_seen_at = time.monotonic()
-                should_trigger = False
-                if home_seen_at is not None:
-                    if args.boot_profile == "fast":
-                        should_trigger = True
-                    else:
-                        if wallpaper_seen_at is None and _shm_has_full_wallpaper(
-                            shm_path, cache=shm_ratio_cache
-                        ):
-                            wallpaper_seen_at = time.monotonic()
-                        now_mono = time.monotonic()
-                        if wallpaper_seen_at is not None or (now_mono - home_seen_at) >= 90.0:
-                            should_trigger = True
+                if (
+                    not home_ready_exists
+                    and home_seen_at is not None
+                    and args.boot_profile != "fast"
+                    and wallpaper_seen_at is None
+                    and _shm_has_full_wallpaper(shm_path, cache=shm_ratio_cache)
+                ):
+                    wallpaper_seen_at = time.monotonic()
+                now_mono = time.monotonic()
+                should_trigger = _should_trigger_deferred_jobs(
+                    boot_profile=str(args.boot_profile),
+                    home_ready_exists=home_ready_exists,
+                    home_seen_at=home_seen_at,
+                    wallpaper_seen_at=wallpaper_seen_at,
+                    now_mono=now_mono,
+                )
                 if should_trigger:
                     deferred_loaded = True
                     if not home_ready_marker.is_file():

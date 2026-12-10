@@ -652,11 +652,7 @@ impl fmt::Debug for MmapShared {
 // SAFETY: `MmapShared` exclusively owns the `mmap` range and `munmap` is safe from any thread.
 unsafe impl Send for MmapShared {}
 
-fn compute_shmem_usable_len(
-    fd: &OwnedFd,
-    mapped_len_hint: u64,
-    length: u64,
-) -> Result<(usize, usize), String> {
+fn query_page_size_and_stat(fd: &OwnedFd, label: &str) -> Result<(u64, libc::stat), String> {
     // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
     let raw_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     let Ok(page_size) = u64::try_from(raw_page) else {
@@ -670,10 +666,69 @@ fn compute_shmem_usable_len(
     // SAFETY: `fd` is open and `&raw mut st` is a valid stat output buffer.
     if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
         return Err(format!(
-            "fstat(shmem fd) failed: {}",
+            "fstat({label} fd) failed: {}",
             io::Error::last_os_error()
         ));
     }
+    Ok((page_size, st))
+}
+
+fn align_mmap_len(usable_u64: u64, page_size: u64, label: &str) -> Result<(usize, usize), String> {
+    let map_len_u64 = usable_u64
+        .checked_next_multiple_of(page_size)
+        .ok_or_else(|| format!("{label} size {usable_u64} overflows page alignment"))?;
+    let usable_len = usize::try_from(usable_u64)
+        .map_err(|_| format!("{label} usable size {usable_u64} exceeds usize"))?;
+    let map_len = usize::try_from(map_len_u64)
+        .map_err(|_| format!("{label} map size {map_len_u64} exceeds usize"))?;
+    if isize::try_from(map_len).is_err() {
+        return Err(format!("{label} map size {map_len} exceeds isize::MAX"));
+    }
+    Ok((usable_len, map_len))
+}
+
+fn mmap_fd_region(
+    fd: &OwnedFd,
+    map_len: usize,
+    prot: libc::c_int,
+    flags: libc::c_int,
+    label: &str,
+) -> Result<*mut libc::c_void, String> {
+    // SAFETY: `fd` is valid, `map_len` is positive and page-aligned, and offset is 0.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            map_len,
+            prot,
+            flags,
+            fd.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED || ptr.is_null() {
+        return Err(format!(
+            "mmap({label} len={map_len}) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(ptr)
+}
+
+fn munmap_region(ptr: *mut libc::c_void, map_len: usize) {
+    if !ptr.is_null() && map_len > 0 {
+        // SAFETY: `ptr` and `map_len` came directly from `mmap_fd_region`.
+        unsafe {
+            libc::munmap(ptr, map_len);
+        }
+    }
+}
+
+fn compute_shmem_usable_len(
+    fd: &OwnedFd,
+    mapped_len_hint: u64,
+    length: u64,
+) -> Result<(usize, usize), String> {
+    let (page_size, st) = query_page_size_and_stat(fd, "shmem")?;
     let usable_u64 = if st.st_size > 0 {
         let backing = u64::try_from(st.st_size).unwrap_or(0);
         if mapped_len_hint > 0 {
@@ -697,17 +752,32 @@ fn compute_shmem_usable_len(
             "shmem usable size ({usable_u64}) invalid for requested length ({length})"
         ));
     }
-    let map_len_u64 = usable_u64
-        .checked_next_multiple_of(page_size)
-        .ok_or_else(|| format!("shmem size {usable_u64} overflows page alignment"))?;
-    let usable_len = usize::try_from(usable_u64)
-        .map_err(|_| format!("shmem usable size {usable_u64} exceeds usize"))?;
-    let map_len = usize::try_from(map_len_u64)
-        .map_err(|_| format!("shmem map size {map_len_u64} exceeds usize"))?;
-    if isize::try_from(map_len).is_err() {
-        return Err(format!("shmem map size {map_len} exceeds isize::MAX"));
+    align_mmap_len(usable_u64, page_size, "shmem")
+}
+
+fn compute_readonly_shmem_len(
+    fd: &OwnedFd,
+    offset: u64,
+    byte_len: u64,
+) -> Result<(usize, usize), String> {
+    if byte_len == 0 {
+        return Err("readonly shmem byte_len must be non-zero".to_owned());
     }
-    Ok((usable_len, map_len))
+    let end = offset
+        .checked_add(byte_len)
+        .ok_or_else(|| "readonly shmem offset + byte_len overflow".to_owned())?;
+    let (page_size, st) = query_page_size_and_stat(fd, "readonly shmem")?;
+    if st.st_size <= 0 {
+        return Err("readonly shmem fd has zero or negative st_size".to_owned());
+    }
+    let backing = u64::try_from(st.st_size)
+        .map_err(|_| "readonly shmem backing st_size invalid".to_owned())?;
+    if end > backing {
+        return Err(format!(
+            "readonly shmem range {offset}..{end} exceeds backing st_size ({backing})"
+        ));
+    }
+    align_mmap_len(end, page_size, "readonly shmem")
 }
 
 impl MmapShared {
@@ -717,23 +787,13 @@ impl MmapShared {
     /// Returns an explanatory error if `fstat`, bounds checks, page alignment, or `mmap` fails.
     pub fn open(fd: &OwnedFd, mapped_len_hint: u64, length: u64) -> Result<Self, String> {
         let (usable_len, map_len) = compute_shmem_usable_len(fd, mapped_len_hint, length)?;
-        // SAFETY: `fd` is valid, `map_len` is positive and page-aligned, and offset is 0.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED || ptr.is_null() {
-            return Err(format!(
-                "mmap(shmem len={map_len}) failed: {}",
-                io::Error::last_os_error()
-            ));
-        }
+        let ptr = mmap_fd_region(
+            fd,
+            map_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            "shmem",
+        )?;
         Ok(Self {
             ptr,
             len: usable_len,
@@ -769,12 +829,85 @@ impl MmapShared {
 
 impl Drop for MmapShared {
     fn drop(&mut self) {
-        if !self.ptr.is_null() && self.map_len > 0 {
-            // SAFETY: `self.ptr` and `self.map_len` came directly from `libc::mmap` in `open`.
-            unsafe {
-                libc::munmap(self.ptr, self.map_len);
-            }
-        }
+        munmap_region(self.ptr, self.map_len);
+    }
+}
+
+/// RAII wrapper around a read-only `MAP_SHARED` `mmap` region backed by a shmem fd.
+pub struct MmapReadOnly {
+    ptr: *mut libc::c_void,
+    len: usize,
+    map_len: usize,
+}
+
+impl fmt::Debug for MmapReadOnly {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MmapReadOnly")
+            .field("len", &self.len)
+            .field("map_len", &self.map_len)
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: `MmapReadOnly` exclusively owns its read-only `mmap` range and `munmap` is safe from any thread.
+unsafe impl Send for MmapReadOnly {}
+// SAFETY: `MmapReadOnly` only exposes shared read-only (`&[u8]`) access to its immutable `PROT_READ` mapping.
+unsafe impl Sync for MmapReadOnly {}
+
+impl MmapReadOnly {
+    /// Query `(st_dev, st_ino)` identity for cache validation of a shmem file descriptor.
+    ///
+    /// # Errors
+    /// Returns an error if `fstat` fails.
+    pub fn stat_identity(fd: &OwnedFd) -> Result<(u64, u64), String> {
+        let (_, st) = query_page_size_and_stat(fd, "readonly shmem")?;
+        Ok((st.st_dev, st.st_ino))
+    }
+
+    /// Map `offset + byte_len` bytes from `fd` read-only `MAP_SHARED | MAP_POPULATE` after verifying `st_size`.
+    ///
+    /// # Errors
+    /// Returns an explanatory error if bounds, `fstat`, page alignment, or `mmap` fails.
+    pub fn open(fd: &OwnedFd, offset: u64, byte_len: u64) -> Result<Self, String> {
+        let (usable_len, map_len) = compute_readonly_shmem_len(fd, offset, byte_len)?;
+        let ptr = mmap_fd_region(
+            fd,
+            map_len,
+            libc::PROT_READ,
+            libc::MAP_SHARED | libc::MAP_POPULATE,
+            "readonly shmem",
+        )?;
+        Ok(Self {
+            ptr,
+            len: usable_len,
+            map_len,
+        })
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[expect(
+        dead_code,
+        reason = "paired with MmapReadOnly::len for clippy::len_without_is_empty"
+    )]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` was mapped `PROT_READ` for `self.map_len` bytes and `self.len <= self.map_len`.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+    }
+}
+
+impl Drop for MmapReadOnly {
+    fn drop(&mut self) {
+        munmap_region(self.ptr, self.map_len);
     }
 }
 
@@ -1121,5 +1254,21 @@ mod tests {
         assert_eq!(decoded.flags & FLAG_HAS_DMABUF_FD, FLAG_HAS_DMABUF_FD);
         let mapped = MmapShared::open(&fds[0], 4096, 9).expect("mmap received fd");
         assert_eq!(&mapped.as_slice()[..9], b"DMABUF_OK");
+    }
+
+    #[test]
+    fn mmap_readonly_bounds_and_slice() {
+        let mut backing = vec![0u8; 4096];
+        backing.extend_from_slice(b"PIXELS_AT_4096");
+        let fd = create_memfd_with_bytes("ro-tex", &backing, 8192);
+
+        let ro = MmapReadOnly::open(&fd, 4096, 14).expect("readonly mmap at offset 4096");
+        assert_eq!(&ro.as_slice()[4096..4110], b"PIXELS_AT_4096");
+
+        let zero_err = MmapReadOnly::open(&fd, 0, 0).unwrap_err();
+        assert!(zero_err.contains("non-zero"), "unexpected err: {zero_err}");
+
+        let oob_err = MmapReadOnly::open(&fd, 4096, 4097).unwrap_err();
+        assert!(oob_err.contains("exceeds"), "unexpected err: {oob_err}");
     }
 }

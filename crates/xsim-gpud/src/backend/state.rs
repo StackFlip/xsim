@@ -11,7 +11,7 @@ use metal2vulkan_runtime::{
     Texture, TextureDescriptor,
 };
 
-use crate::protocol::{MmapShared, WRITTEN_LAZY_GPU_BIT};
+use crate::protocol::{MmapReadOnly, MmapShared, WRITTEN_LAZY_GPU_BIT};
 
 #[cfg(test)]
 pub(crate) static LIVE_VULKAN_LOCK_IMPL: Mutex<()> = Mutex::new(());
@@ -217,6 +217,7 @@ pub(crate) struct HostedTexture {
     pub(crate) parent_ref: Option<u32>,
     pub(crate) iosurface_id: u32,
     pub(crate) shared_iosurface: bool,
+    pub(crate) shm_cache: Option<(u64, u64, Arc<MmapReadOnly>)>,
 }
 
 pub(crate) struct HostedSampler {
