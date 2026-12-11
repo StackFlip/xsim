@@ -9,13 +9,14 @@ pub mod multi_os;
 pub mod onboarding;
 pub mod pool;
 pub mod supervisor;
+pub mod tz;
 
 pub use manifest::{
     BridgePathMeta, BridgesMeta, CONTAINER_BOOT_SCRIPT_MOUNT, CONTAINER_DYLD_CACHE_MOUNT,
     CatalogMeta, CoreSimMeta, DiscoveredRuntime, DyldCacheMeta, EMBEDDED_IN_CONTAINER_BOOT_PY,
-    OverlayMeta, PreparedRuntimeManifest, PreparedSessionLaunch, SpawnEnv, build_exec_spawn_argv,
-    build_exec_spawn_argv_with_env, device_type_identifier_for_name, discover_prepared_runtimes,
-    resolve_guest_binary, runtime_identifier_for_version,
+    GuestDiagnostics, OverlayMeta, PreparedRuntimeManifest, PreparedSessionLaunch, SpawnEnv,
+    build_exec_spawn_argv, build_exec_spawn_argv_with_env, device_type_identifier_for_name,
+    discover_prepared_runtimes, resolve_guest_binary, runtime_identifier_for_version,
 };
 pub use onboarding::{
     DistroFamily, EngineInstallPlan, detect_host_distro, install_plan_for_distro,
