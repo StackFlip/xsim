@@ -732,10 +732,28 @@ struct DisplayRouteSlot {
 }
 
 /// Multi-display and multi-client router multiplexing [`DisplayPresenter`]s on one Vulkan device.
+type ScopeTargetMap = BTreeMap<u64, (Option<PathBuf>, Option<PathBuf>)>;
+
+fn retire_route_slot(
+    slot: &mut DisplayRouteSlot,
+    presenters: &mut Vec<Arc<Mutex<DisplayPresenter>>>,
+) {
+    {
+        let (lock, cvar) = &*slot.signal;
+        let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        st.shutdown = true;
+        cvar.notify_all();
+    }
+    if let Some(p) = slot.presenter.take() {
+        presenters.push(p);
+    }
+}
+
 pub struct DisplayRouter {
     device: Device,
     base_shm_path: Option<PathBuf>,
     base_display_socket: Option<PathBuf>,
+    scope_targets: Mutex<ScopeTargetMap>,
     routes: Mutex<BTreeMap<DisplayRouteKey, DisplayRouteSlot>>,
 }
 
@@ -772,7 +790,47 @@ impl DisplayRouter {
             device,
             base_shm_path,
             base_display_socket,
+            scope_targets: Mutex::new(BTreeMap::new()),
             routes: Mutex::new(routes),
+        }
+    }
+
+    /// Register custom `(shm_path, display_socket)` base targets for one `client_scope`.
+    pub fn register_scope_target(
+        &self,
+        client_scope: u64,
+        shm_path: Option<PathBuf>,
+        display_socket: Option<PathBuf>,
+    ) {
+        self.scope_targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(client_scope, (shm_path, display_socket));
+    }
+
+    /// Remove `client_scope` target overrides and shut down all presenters for that scope.
+    pub fn unregister_scope_target(&self, client_scope: u64) {
+        self.scope_targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&client_scope);
+        let presenters = {
+            let mut guard = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+            let keys: Vec<DisplayRouteKey> = guard
+                .keys()
+                .copied()
+                .filter(|&(scope, _)| scope == client_scope)
+                .collect();
+            let mut list = Vec::new();
+            for key in keys {
+                if let Some(mut slot) = guard.remove(&key) {
+                    retire_route_slot(&mut slot, &mut list);
+                }
+            }
+            list
+        };
+        for p in presenters {
+            p.lock().unwrap_or_else(PoisonError::into_inner).shutdown();
         }
     }
 
@@ -814,12 +872,23 @@ impl DisplayRouter {
                 return Ok(Arc::clone(existing));
             }
         }
-        let (shm, sock) = derive_display_paths(
-            self.base_shm_path.as_deref(),
-            self.base_display_socket.as_deref(),
-            client_scope,
-            display_id,
-        );
+        let custom_target = self
+            .scope_targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&client_scope)
+            .cloned();
+        let (shm, sock) = match custom_target {
+            Some((custom_shm, custom_sock)) => {
+                derive_display_paths(custom_shm.as_deref(), custom_sock.as_deref(), 0, display_id)
+            }
+            None => derive_display_paths(
+                self.base_shm_path.as_deref(),
+                self.base_display_socket.as_deref(),
+                client_scope,
+                display_id,
+            ),
+        };
         let created = Arc::new(Mutex::new(DisplayPresenter::new_with_signal(
             self.device.clone(),
             shm,
@@ -849,15 +918,7 @@ impl DisplayRouter {
             let mut guard = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
             let mut list = Vec::new();
             for slot in guard.values_mut() {
-                {
-                    let (lock, cvar) = &*slot.signal;
-                    let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.shutdown = true;
-                    cvar.notify_all();
-                }
-                if let Some(p) = slot.presenter.take() {
-                    list.push(p);
-                }
+                retire_route_slot(slot, &mut list);
             }
             list
         };

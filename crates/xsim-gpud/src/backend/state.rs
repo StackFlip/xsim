@@ -1191,6 +1191,28 @@ impl PresentedSurfaceRegistry {
         self.presented_ids.clear();
         self.orphan_dirty_order.clear();
     }
+
+    pub(crate) fn purge_scope(&mut self, client_scope: u64) -> Vec<u32> {
+        let keys: Vec<(u64, u32)> = self
+            .surfaces
+            .keys()
+            .copied()
+            .filter(|&(scope, _)| scope == client_scope)
+            .collect();
+        let mut indices = Vec::new();
+        for key in keys {
+            if let Some(entry) = self.surfaces.remove(&key)
+                && let Some(idx) = entry.index
+            {
+                indices.push(idx);
+            }
+        }
+        self.presented_ids
+            .retain(|&(scope, _)| scope != client_scope);
+        self.orphan_dirty_order
+            .retain(|&(scope, _)| scope != client_scope);
+        indices
+    }
 }
 
 /// Wait for all command buffers in `pending` to finish without errors.

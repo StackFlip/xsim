@@ -577,6 +577,13 @@ impl VulkanHost {
             .ok_or_else(|| format!("unknown process_ref {process_ref}"))
     }
 
+    pub(crate) fn processes_in_scope(&self, client_scope: u64) -> Vec<u64> {
+        self.processes
+            .iter()
+            .filter_map(|(&pref, proc)| (proc.client_scope == client_scope).then_some(pref))
+            .collect()
+    }
+
     pub(crate) fn surfaces_handle(&self) -> Arc<Mutex<PresentedSurfaceRegistry>> {
         Arc::clone(&self.surfaces)
     }
