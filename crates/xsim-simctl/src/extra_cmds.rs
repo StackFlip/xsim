@@ -338,6 +338,12 @@ pub(crate) fn execute_stage_i_cmd(ctx: &SimctlContext, cmd: &SimctlCommand) -> S
         SimctlCommand::Help { subcommand } => exec_help(subcommand.as_deref()),
         SimctlCommand::XcTest { action } => crate::xctest::exec_xctest(ctx, action),
         SimctlCommand::A11y { action } => crate::a11y::exec_a11y(ctx, action),
+        SimctlCommand::WebInspector { action } => {
+            crate::web_inspector::exec_web_inspector(ctx, action)
+        }
+        SimctlCommand::Profile { action } => crate::profiler::exec_profile(ctx, action),
+        SimctlCommand::Net { action } => crate::net_mock::exec_net(ctx, action),
+        SimctlCommand::DebugServer { action } => crate::gdb_stub::exec_debugserver(ctx, action),
         _ => SimctlOutcome::err(1, "unhandled Stage I simctl command"),
     }
 }

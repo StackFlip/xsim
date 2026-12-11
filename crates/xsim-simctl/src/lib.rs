@@ -7,10 +7,14 @@ pub mod command_table;
 pub(crate) mod dev_ops;
 pub mod execute;
 pub mod extra_cmds;
+pub mod gdb_stub;
+pub mod net_mock;
 pub mod parse_dev;
+pub mod profiler;
 pub mod session;
 pub mod store;
 pub mod template;
+pub mod web_inspector;
 pub mod xctest;
 
 pub use parse_dev::*;
@@ -196,6 +200,16 @@ pub enum SimctlCommand {
     XcTest { action: xctest::XctestAction },
     /// `simctl a11y <snapshot|diff|audit|ocr|tap> ...`
     A11y { action: a11y::A11yAction },
+    /// `simctl web_inspector <device> <targets|eval|dom|navigate|console> ...`
+    WebInspector {
+        action: web_inspector::WebInspectorAction,
+    },
+    /// `simctl profile <record|fold|flamegraph|inspect> ...`
+    Profile { action: profiler::ProfileAction },
+    /// `simctl net <rule-add|rule-list|rule-clear|capture|export-har|simulate> ...`
+    Net { action: net_mock::NetAction },
+    /// `simctl debugserver <probe|lldb-config|serve> ...`
+    DebugServer { action: gdb_stub::DebugServerAction },
 }
 
 /// Return `true` when `args` (after `--engine ... simctl`) consumes `stdin`.
@@ -409,6 +423,10 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         }),
         "xctest" => xctest::parse_xctest(rest),
         "a11y" => a11y::parse_a11y(rest),
+        "web_inspector" => web_inspector::parse_web_inspector(rest),
+        "profile" => profiler::parse_profile(rest),
+        "net" => net_mock::parse_net(rest),
+        "debugserver" => gdb_stub::parse_debugserver(rest),
         _ => Err(SimctlParseError::UnknownSubcommand(sub.clone())),
     }
 }

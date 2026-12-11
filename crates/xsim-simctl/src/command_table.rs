@@ -571,6 +571,62 @@ const PARAMS_A11Y: &[ParamSpec] = &[
     P_ARGS_OPT,
 ];
 
+const PARAMS_WEB_INSPECTOR: &[ParamSpec] = &[
+    P_DEVICE_REQ,
+    ParamSpec {
+        name: "action",
+        description: "Web Inspector command (targets, eval, dom, navigate, console)",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &["targets", "eval", "dom", "navigate", "console"],
+        binding: CliBinding::Positional,
+    },
+    P_ARGS_OPT,
+];
+
+const PARAMS_PROFILE: &[ParamSpec] = &[
+    ParamSpec {
+        name: "action",
+        description: "CPU profiler action (record, fold, flamegraph, inspect)",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &["record", "fold", "flamegraph", "inspect"],
+        binding: CliBinding::Positional,
+    },
+    P_ARGS_OPT,
+];
+
+const PARAMS_NET: &[ParamSpec] = &[
+    ParamSpec {
+        name: "action",
+        description: "Zero-proxy net action (rule-add, rule-list, rule-clear, capture, export-har, simulate)",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &[
+            "rule-add",
+            "rule-list",
+            "rule-clear",
+            "capture",
+            "export-har",
+            "simulate",
+        ],
+        binding: CliBinding::Positional,
+    },
+    P_ARGS_OPT,
+];
+
+const PARAMS_DEBUGSERVER: &[ParamSpec] = &[
+    ParamSpec {
+        name: "action",
+        description: "LLDB/GDB RSP debugserver action (probe, lldb-config, serve)",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &["probe", "lldb-config", "serve"],
+        binding: CliBinding::Positional,
+    },
+    P_ARGS_OPT,
+];
+
 /// Single unified table of `simctl` commands, `xtoolbox`-compatible RPC methods, and MCP tools.
 pub const COMMAND_TABLE: &[CommandSpec] = &[
     CommandSpec {
@@ -1173,6 +1229,66 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         params: PARAMS_A11Y,
         result_key: None,
     },
+    CommandSpec {
+        cli_verb: "web_inspector",
+        rpc_method: "sim.web_inspector",
+        mcp_name: "sim_web_inspector",
+        category: "debugging",
+        summary: "Bridge to WebKit Remote Web Inspector targets, JS eval, DOM, and console",
+        usage: "web_inspector <device> <targets|eval|dom|navigate|console> [args...]",
+        fixed_prefix: &["web_inspector"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: MUTATING,
+        params: PARAMS_WEB_INSPECTOR,
+        result_key: None,
+    },
+    CommandSpec {
+        cli_verb: "profile",
+        rpc_method: "sim.profile",
+        mcp_name: "sim_profile",
+        category: "debugging",
+        summary: "Sample guest CPU stacks via perf_event_open, fold stacks, and render SVG flamegraphs",
+        usage: "profile <record|fold|flamegraph|inspect> [args...]",
+        fixed_prefix: &["profile"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: MUTATING,
+        params: PARAMS_PROFILE,
+        result_key: None,
+    },
+    CommandSpec {
+        cli_verb: "net",
+        rpc_method: "sim.net",
+        mcp_name: "sim_net",
+        category: "debugging",
+        summary: "Zero-proxy network capture ledger, HAR 1.2 export, and mock/fault-injection rules",
+        usage: "net <rule-add|rule-list|rule-clear|capture|export-har|simulate> [args...]",
+        fixed_prefix: &["net"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: MUTATING,
+        params: PARAMS_NET,
+        result_key: None,
+    },
+    CommandSpec {
+        cli_verb: "debugserver",
+        rpc_method: "sim.debugserver",
+        mcp_name: "sim_debugserver",
+        category: "debugging",
+        summary: "Swift-aware GDB RSP stub and remote-ios LLDB attach configuration",
+        usage: "debugserver <probe|lldb-config|serve> [args...]",
+        fixed_prefix: &["debugserver"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: MUTATING,
+        params: PARAMS_DEBUGSERVER,
+        result_key: None,
+    },
 ];
 
 /// Look up a primary CLI entry by `simctl` subcommand verb.
@@ -1747,6 +1863,38 @@ mod tests {
                 json!({"action": "audit", "args": ["snap.json", "--strict", "--json"]}),
                 json!({"action": "ocr", "args": ["screen.png", "--json"]}),
                 json!({"action": "tap", "args": ["booted", "@e1"]}),
+            ],
+            _ => sample_stage_i_dx_param_objects(spec),
+        }
+    }
+
+    fn sample_stage_i_dx_param_objects(spec: &CommandSpec) -> Vec<Value> {
+        match spec.rpc_method {
+            "sim.web_inspector" => vec![
+                json!({"device": "booted", "action": "targets", "args": ["--json"]}),
+                json!({"device": "booted", "action": "eval", "args": ["t1", "1+1"]}),
+                json!({"device": "booted", "action": "dom", "args": ["t1", "--depth", "2"]}),
+                json!({"device": "booted", "action": "navigate", "args": ["https://example.com"]}),
+                json!({"device": "booted", "action": "console", "args": ["--json"]}),
+            ],
+            "sim.profile" => vec![
+                json!({"action": "record", "args": ["booted", "--duration", "1"]}),
+                json!({"action": "fold", "args": ["--input", "perf.script"]}),
+                json!({"action": "flamegraph", "args": ["-i", "perf.folded", "-o", "out.svg"]}),
+                json!({"action": "inspect", "args": ["--input", "perf.data", "--json"]}),
+            ],
+            "sim.net" => vec![
+                json!({"action": "rule-add", "args": ["booted", "--url", "https://*", "--action", "mock"]}),
+                json!({"action": "rule-list", "args": ["booted", "--json"]}),
+                json!({"action": "rule-clear", "args": ["booted"]}),
+                json!({"action": "capture", "args": ["booted", "--json"]}),
+                json!({"action": "export-har", "args": ["booted", "-o", "out.har"]}),
+                json!({"action": "simulate", "args": ["booted", "--url", "https://example.com"]}),
+            ],
+            "sim.debugserver" => vec![
+                json!({"action": "probe", "args": ["booted", "--arch", "arm64", "--json"]}),
+                json!({"action": "lldb-config", "args": ["booted", "--port", "2158"]}),
+                json!({"action": "serve", "args": ["booted", "--listen", "127.0.0.1:0"]}),
             ],
             _ => vec![default_params_object(spec)],
         }

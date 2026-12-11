@@ -792,7 +792,10 @@ fn exec_tap(
         Ok(coords) => coords,
         Err(err) => return SimctlOutcome::err(EXIT_USAGE, err),
     };
-    let (x_bp, y_bp) = pixels_to_basis_points(cx, cy, sw, sh);
+    let (x_bp, y_bp) = match pixels_to_basis_points(cx, cy, sw, sh) {
+        Ok(bp) => bp,
+        Err(err) => return SimctlOutcome::err(EXIT_USAGE, err),
+    };
     let serve_sock = rec.socket_dir.join("serve.sock");
     if let Err(err) = dispatch_serve_tap(&serve_sock, x_bp, y_bp) {
         return SimctlOutcome::err(EXIT_INVALID_STATE, err);
@@ -823,7 +826,13 @@ fn resolve_tap_coords(
 ) -> Result<(u32, u32, u32, u32), String> {
     if !target.starts_with('@') {
         let (x, y) = parse_xy_pair(target)?;
-        return Ok((x, y, DEFAULT_SCREEN_W_PX, DEFAULT_SCREEN_H_PX));
+        let (sw, sh) = resolve_screen_dimensions(rec, snapshot_path, screenshot_path)?;
+        if x >= sw || y >= sh {
+            return Err(format!(
+                "tap coordinate ({x},{y}) out of bounds for {sw}x{sh} screen"
+            ));
+        }
+        return Ok((x, y, sw, sh));
     }
     let snap = if let Some(path) = snapshot_path {
         load_snapshot_file(path)?
@@ -846,6 +855,22 @@ fn resolve_tap_coords(
     ))
 }
 
+fn resolve_screen_dimensions(
+    rec: &SessionRecord,
+    snapshot_path: Option<&Path>,
+    screenshot_path: Option<&Path>,
+) -> Result<(u32, u32), String> {
+    if let Some(path) = snapshot_path {
+        let snap = load_snapshot_file(path)?;
+        return Ok((snap.screen_width_px.max(1), snap.screen_height_px.max(1)));
+    }
+    if let Some(bytes) = resolve_png_bytes(screenshot_path, Some(rec))? {
+        let img = decode_png_rgba(&bytes)?;
+        return Ok((img.width.max(1), img.height.max(1)));
+    }
+    Ok((DEFAULT_SCREEN_W_PX, DEFAULT_SCREEN_H_PX))
+}
+
 fn parse_xy_pair(raw: &str) -> Result<(u32, u32), String> {
     let Some((xs, ys)) = raw.split_once(',') else {
         return Err(format!(
@@ -863,15 +888,18 @@ fn parse_xy_pair(raw: &str) -> Result<(u32, u32), String> {
     Ok((x, y))
 }
 
-fn pixels_to_basis_points(x: u32, y: u32, width: u32, height: u32) -> (u16, u16) {
-    let w = width.max(1);
-    let h = height.max(1);
-    let xb = (u64::from(x.min(w)) * u64::from(MAX_BASIS_POINTS)) / u64::from(w);
-    let yb = (u64::from(y.min(h)) * u64::from(MAX_BASIS_POINTS)) / u64::from(h);
-    (
-        u16::try_from(xb.min(u64::from(MAX_BASIS_POINTS))).unwrap_or(10_000),
-        u16::try_from(yb.min(u64::from(MAX_BASIS_POINTS))).unwrap_or(10_000),
-    )
+fn pixels_to_basis_points(x: u32, y: u32, width: u32, height: u32) -> Result<(u16, u16), String> {
+    if width == 0 || height == 0 || x >= width || y >= height {
+        return Err(format!(
+            "tap coordinate ({x},{y}) out of bounds for {width}x{height} screen"
+        ));
+    }
+    let xb = (u64::from(x) * u64::from(MAX_BASIS_POINTS)) / u64::from(width);
+    let yb = (u64::from(y) * u64::from(MAX_BASIS_POINTS)) / u64::from(height);
+    Ok((
+        u16::try_from(xb).unwrap_or(10_000),
+        u16::try_from(yb).unwrap_or(10_000),
+    ))
 }
 
 fn dispatch_serve_tap(serve_sock: &Path, x_bp: u16, y_bp: u16) -> Result<(), String> {
@@ -916,11 +944,15 @@ fn capture_snapshot(
     scale: f64,
 ) -> Result<A11ySnapshot, SimctlOutcome> {
     if tree_path.is_some() || screenshot_path.is_some() {
-        let udid = resolve_device_or_synthetic_udid(ctx, device);
-        let tree_raw = resolve_tree_raw_from_paths(tree_path, None)
+        let booted = resolve_booted_session(ctx, device).ok();
+        let udid = booted
+            .as_ref()
+            .map_or_else(|| device.to_owned(), |(d, _, _)| d.udid.clone());
+        let rec_opt = booted.as_ref().map(|(_, r, _)| r);
+        let tree_raw = resolve_tree_raw_from_paths(tree_path, rec_opt)
             .map_err(|err| SimctlOutcome::err(1, err))?;
-        let png_bytes =
-            resolve_png_bytes(screenshot_path, None).map_err(|err| SimctlOutcome::err(1, err))?;
+        let png_bytes = resolve_png_bytes(screenshot_path, rec_opt)
+            .map_err(|err| SimctlOutcome::err(1, err))?;
         return build_snapshot_from_inputs(
             &udid,
             tree_raw.as_deref(),
@@ -949,13 +981,6 @@ fn capture_snapshot(
         ocr,
     )
     .map_err(|err| SimctlOutcome::err(1, err))
-}
-
-fn resolve_device_or_synthetic_udid(ctx: &SimctlContext, selector: &str) -> String {
-    if let Ok((dev, _rec, _rts)) = resolve_booted_session(ctx, selector) {
-        return dev.udid;
-    }
-    selector.to_owned()
 }
 
 fn resolve_tree_raw_from_paths(

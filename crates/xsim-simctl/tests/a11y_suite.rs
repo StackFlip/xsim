@@ -418,20 +418,71 @@ fn live_serve_screenshot_ocr_snapshot_tap_and_negative_space_rejections() {
     let tap = run_cmd(&ctx, &["a11y", "tap", udid, "@e1", "--json"]);
     assert_eq!(tap.exit_code, EXIT_OK, "stderr: {}", tap.stderr);
 
-    // Negative space checks.
-    assert!(decode_png_rgba(b"not a png").is_err());
-    assert_eq!(
-        run_cmd(&ctx, &["a11y", "snapshot", udid, "--scale", "0"]).exit_code,
-        EXIT_USAGE
+    // Direct <x>,<y> tap uses true live 400x200 /screenshot.png bounds (not 1170x2532 fallback).
+    let xy_tap = run_cmd(&ctx, &["a11y", "tap", udid, "200,100", "--json"]);
+    assert_eq!(xy_tap.exit_code, EXIT_OK, "stderr: {}", xy_tap.stderr);
+    let xy_json: Value = serde_json::from_str(&xy_tap.stdout).unwrap_or(Value::Null);
+    assert_eq!(xy_json.get("x_norm_bp").and_then(Value::as_u64), Some(5000));
+    assert_eq!(xy_json.get("y_norm_bp").and_then(Value::as_u64), Some(5000));
+
+    // Snapshot with --tree on a booted device still fetches live /screenshot.png for WCAG/OCR.
+    let tree_file = root.join("booted_tree.json");
+    assert!(
+        fs::write(
+            &tree_file,
+            r#"[{"role":"button","label":"Go","x":95,"y":55,"width":60,"height":30}]"#
+        )
+        .is_ok()
     );
-    assert_eq!(
-        run_cmd(&ctx, &["a11y", "tap", udid, "@e99", "--json"]).exit_code,
-        EXIT_USAGE
+    let tree_snap = run_cmd(
+        &ctx,
+        &[
+            "a11y",
+            "snapshot",
+            udid,
+            "--tree",
+            &tree_file.display().to_string(),
+            "--json",
+        ],
     );
+    assert_eq!(tree_snap.exit_code, EXIT_OK, "stderr: {}", tree_snap.stderr);
+    let ts_val: Value = serde_json::from_str(&tree_snap.stdout).unwrap_or(Value::Null);
+    assert_eq!(
+        ts_val.get("screen_width_px").and_then(Value::as_u64),
+        Some(400)
+    );
+
+    // Negative space checks (including out-of-bounds direct pixel tap).
+    assert_live_tap_negative_cases(&ctx, &root, udid);
     stop_srv.store(true, Ordering::Relaxed);
     let events = srv_handle.join().unwrap_or_default();
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 4);
     assert!(matches!(events.first(), Some(InputEvent::TouchDown { .. })));
     assert!(matches!(events.get(1), Some(InputEvent::TouchUp { .. })));
+    assert!(matches!(
+        events.get(2),
+        Some(InputEvent::TouchDown {
+            x_norm_bp: 5000,
+            y_norm_bp: 5000
+        })
+    ));
     assert!(fs::remove_dir_all(&root).is_ok());
+}
+
+fn assert_live_tap_negative_cases(ctx: &SimctlContext, root: &Path, udid: &str) {
+    assert!(decode_png_rgba(b"not a png").is_err());
+    assert_eq!(
+        run_cmd(ctx, &["a11y", "snapshot", udid, "--scale", "0"]).exit_code,
+        EXIT_USAGE
+    );
+    assert_eq!(
+        run_cmd(ctx, &["a11y", "tap", udid, "@e99", "--json"]).exit_code,
+        EXIT_USAGE
+    );
+    assert_eq!(
+        run_cmd(ctx, &["a11y", "tap", udid, "450,100", "--json"]).exit_code,
+        EXIT_USAGE
+    );
+    let tree_file = root.join("booted_tree.json");
+    assert!(tree_file.is_file());
 }
