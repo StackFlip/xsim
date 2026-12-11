@@ -8,6 +8,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
+#import <mach/mach.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <stdint.h>
@@ -722,6 +723,181 @@ static int cmd_ui_appearance(const char *arg_or_null) {
     return 0;
 }
 
+typedef struct {
+    const char *token;
+    const char *category;
+} ContentSizeEntry;
+
+static const ContentSizeEntry kContentSizes[] = {
+    {"extra-small", "UICTContentSizeCategoryXS"},
+    {"small", "UICTContentSizeCategoryS"},
+    {"medium", "UICTContentSizeCategoryM"},
+    {"large", "UICTContentSizeCategoryL"},
+    {"extra-large", "UICTContentSizeCategoryXL"},
+    {"extra-extra-large", "UICTContentSizeCategoryXXL"},
+    {"extra-extra-extra-large", "UICTContentSizeCategoryXXXL"},
+    {"accessibility-medium", "UICTContentSizeCategoryAccessibilityM"},
+    {"accessibility-large", "UICTContentSizeCategoryAccessibilityL"},
+    {"accessibility-extra-large", "UICTContentSizeCategoryAccessibilityXL"},
+    {"accessibility-extra-extra-large", "UICTContentSizeCategoryAccessibilityXXL"},
+    {"accessibility-extra-extra-extra-large", "UICTContentSizeCategoryAccessibilityXXXL"},
+};
+#define CONTENT_SIZE_COUNT ((int)(sizeof(kContentSizes) / sizeof(kContentSizes[0])))
+
+static BOOL load_libaccessibility(void) {
+    return load_fw("/usr/lib/libAccessibility.dylib");
+}
+
+static int content_size_index_of_category(CFStringRef cat) {
+    if (!cat) {
+        return -1;
+    }
+    for (int i = 0; i < CONTENT_SIZE_COUNT; ++i) {
+        NSString *name = [NSString stringWithUTF8String:kContentSizes[i].category];
+        if ([(__bridge NSString *)cat isEqualToString:name]) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int content_size_target_index(const char *arg, int current) {
+    if (strcmp(arg, "increment") == 0) {
+        return current < 0 ? -1 : (current + 1 < CONTENT_SIZE_COUNT ? current + 1 : current);
+    }
+    if (strcmp(arg, "decrement") == 0) {
+        return current < 0 ? -1 : (current > 0 ? current - 1 : current);
+    }
+    for (int i = 0; i < CONTENT_SIZE_COUNT; ++i) {
+        if (strcmp(arg, kContentSizes[i].token) == 0) {
+            return i;
+        }
+    }
+    return -2;
+}
+
+static int cmd_ui_content_size(const char *arg_or_null) {
+    typedef CFStringRef (*CopyFn)(void);
+    typedef void (*SetFn)(CFStringRef);
+    if (!load_libaccessibility()) {
+        fprintf(stderr, "ui-content-size: libAccessibility is unavailable\n");
+        return 2;
+    }
+    CopyFn copyFn = (CopyFn)dlsym(RTLD_DEFAULT, "_AXSCopyPreferredContentSizeCategoryName");
+    SetFn setFn = (SetFn)dlsym(RTLD_DEFAULT, "_AXSSetPreferredContentSizeCategoryName");
+    if (!copyFn || !setFn) {
+        fprintf(stderr, "ui-content-size: content size SPI is unavailable\n");
+        return 2;
+    }
+    CFStringRef cur = copyFn();
+    int curIdx = content_size_index_of_category(cur);
+    if (!arg_or_null || strcmp(arg_or_null, "get") == 0) {
+        printf("%s\n", curIdx >= 0 ? kContentSizes[curIdx].token : "unknown");
+        fflush(stdout);
+        if (cur) CFRelease(cur);
+        return 0;
+    }
+    if (cur) CFRelease(cur);
+    int target = content_size_target_index(arg_or_null, curIdx);
+    if (target == -2) {
+        fprintf(stderr, "ui-content-size: invalid content size `%s`\n", arg_or_null);
+        return 64;
+    }
+    if (target < 0) {
+        fprintf(stderr, "ui-content-size: current content size is unknown; cannot step\n");
+        return 1;
+    }
+    setFn((__bridge CFStringRef)[NSString stringWithUTF8String:kContentSizes[target].category]);
+    CFNotificationCenterPostNotification(
+        CFNotificationCenterGetDarwinNotifyCenter(),
+        CFSTR("ApplePreferredContentSizeCategoryChangedNotification"),
+        NULL, NULL, true);
+    return 0;
+}
+
+static int cmd_ui_increase_contrast(const char *arg_or_null) {
+    typedef Boolean (*GetFn)(void);
+    typedef void (*SetFn)(Boolean);
+    if (!load_libaccessibility()) {
+        fprintf(stderr, "ui-increase-contrast: libAccessibility is unavailable\n");
+        return 2;
+    }
+    GetFn getFn = (GetFn)dlsym(RTLD_DEFAULT, "_AXDarkenSystemColors");
+    SetFn setFn = (SetFn)dlsym(RTLD_DEFAULT, "_AXSSetDarkenSystemColors");
+    if (!getFn || !setFn) {
+        fprintf(stderr, "ui-increase-contrast: darken-system-colors SPI is unavailable\n");
+        return 2;
+    }
+    if (!arg_or_null || strcmp(arg_or_null, "get") == 0) {
+        printf("%s\n", getFn() ? "enabled" : "disabled");
+        fflush(stdout);
+        return 0;
+    }
+    if (strcmp(arg_or_null, "enabled") == 0) {
+        setFn(1);
+    } else if (strcmp(arg_or_null, "disabled") == 0) {
+        setFn(0);
+    } else {
+        fprintf(stderr, "ui-increase-contrast: expected get|enabled|disabled, got `%s`\n", arg_or_null);
+        return 64;
+    }
+    return 0;
+}
+
+static void print_json_string(const char *s) {
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p == '"' || *p == '\\') {
+            printf("\\%c", *p);
+        } else if (*p < 0x20) {
+            printf("\\u%04x", *p);
+        } else {
+            putchar(*p);
+        }
+    }
+    putchar('"');
+}
+
+static int cmd_frontmost(void) {
+    typedef CFStringRef (*FrontFn)(void);
+    typedef Boolean (*PidFn)(CFStringRef, int *);
+    typedef mach_port_t (*PortFn)(void);
+    if (!load_fw("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices")) {
+        fprintf(stderr, "frontmost: SpringBoardServices is unavailable\n");
+        return 2;
+    }
+    FrontFn frontFn = (FrontFn)dlsym(RTLD_DEFAULT, "SBSCopyFrontmostApplicationDisplayIdentifier");
+    PidFn pidFn = (PidFn)dlsym(RTLD_DEFAULT, "SBSProcessIDForDisplayIdentifier");
+    PortFn portFn = (PortFn)dlsym(RTLD_DEFAULT, "SBSSpringBoardServerPort");
+    if (!frontFn) {
+        fprintf(stderr, "frontmost: SBSCopyFrontmostApplicationDisplayIdentifier is unavailable\n");
+        return 2;
+    }
+    if (portFn && portFn() == MACH_PORT_NULL) {
+        fprintf(stderr, "frontmost: SpringBoard IPC port is unreachable\n");
+        return 1;
+    }
+    CFStringRef front = frontFn();
+    if (!front || CFStringGetLength(front) == 0) {
+        if (front) CFRelease(front);
+        printf("{\"bundleId\":null}\n");
+        fflush(stdout);
+        return 0;
+    }
+    const char *bid = [(__bridge NSString *)front UTF8String];
+    int pid = 0;
+    BOOL havePid = pidFn && pidFn(front, &pid) && pid > 0;
+    printf("{\"bundleId\":");
+    print_json_string(bid ? bid : "");
+    if (havePid) {
+        printf(",\"pid\":%d", pid);
+    }
+    printf("}\n");
+    fflush(stdout);
+    CFRelease(front);
+    return 0;
+}
+
 static int cmd_shake(void) {
     uint32_t rc = notify_post("com.apple.UIKit.SimulatorShake");
     if (rc != 0) {
@@ -1006,6 +1182,7 @@ static NSArray<NSString *> *resolve_tcc_symbols(const char *service) {
             @"kTCCServiceMotion",
             @"kTCCServiceReminders",
             @"kTCCServiceSiri",
+            @"kTCCServiceFaceID",
         ];
     }
     if (strcmp(service, "calendar") == 0) return @[@"kTCCServiceCalendar"];
@@ -1020,13 +1197,68 @@ static NSArray<NSString *> *resolve_tcc_symbols(const char *service) {
     if (strcmp(service, "motion") == 0) return @[@"kTCCServiceMotion"];
     if (strcmp(service, "reminders") == 0) return @[@"kTCCServiceReminders"];
     if (strcmp(service, "siri") == 0) return @[@"kTCCServiceSiri"];
-    if (strcmp(service, "location") == 0 || strcmp(service, "location-always") == 0) {
-        return @[@"kTCCServiceLiverpool"];
-    }
+    if (strcmp(service, "faceid") == 0) return @[@"kTCCServiceFaceID"];
     return nil;
 }
 
-static int cmd_privacy(const char *action, const char *service, const char *bid_or_null) {
+static BOOL is_location_service(const char *service) {
+    return strcmp(service, "location") == 0 || strcmp(service, "location-always") == 0;
+}
+
+static int location_target_status(const char *action, const char *service) {
+    if (strcmp(action, "grant") == 0) {
+        return strcmp(service, "location-always") == 0 ? 3 : 4;
+    }
+    if (strcmp(action, "revoke") == 0) {
+        return 2;
+    }
+    return strcmp(action, "reset") == 0 ? 0 : -1;
+}
+
+/* Truthful CoreLocation authorization via CLLocationManager SPI; no faked success. */
+static int cmd_privacy_location(const char *action, const char *service, const char *bid_or_null) {
+    int status = location_target_status(action, service);
+    if (status < 0) {
+        return 64;
+    }
+    if (!bid_or_null || bid_or_null[0] == '\0') {
+        fprintf(stderr, "privacy: %s %s requires a bundle identifier (global location reset is unsupported)\n",
+                action, service);
+        return 2;
+    }
+    if (!load_fw("/System/Library/Frameworks/CoreLocation.framework/CoreLocation")) {
+        fprintf(stderr, "privacy: CoreLocation is unavailable\n");
+        return 2;
+    }
+    Class cls = objc_getClass("CLLocationManager");
+    SEL byType = sel_registerName("setAuthorizationStatusByType:forBundleIdentifier:");
+    SEL legacy = sel_registerName("setAuthorizationStatus:forBundleIdentifier:");
+    NSString *bid = [NSString stringWithUTF8String:bid_or_null];
+    if (cls && [cls respondsToSelector:byType]) {
+        ((void(*)(Class, SEL, int, id))objc_msgSend)(cls, byType, status, bid);
+    } else if (cls && [cls respondsToSelector:legacy]) {
+        ((void(*)(Class, SEL, BOOL, id))objc_msgSend)(cls, legacy, status == 3 || status == 4, bid);
+    } else {
+        fprintf(stderr, "privacy: CLLocationManager authorization SPI is unavailable\n");
+        return 2;
+    }
+    SEL readBack = sel_registerName("authorizationStatusForBundleIdentifier:");
+    if (![cls respondsToSelector:readBack]) {
+        return 0;
+    }
+    for (int i = 0; i < 20; ++i) {
+        int now = ((int(*)(Class, SEL, id))objc_msgSend)(cls, readBack, bid);
+        if (now == status) {
+            return 0;
+        }
+        usleep(50 * 1000);
+    }
+    fprintf(stderr, "privacy: locationd did not apply %s %s for `%s` (unreachable or refused)\n",
+            action, service, bid_or_null);
+    return 1;
+}
+
+static int cmd_privacy_tcc(const char *action, const char *service, const char *bid_or_null) {
     if (!load_fw("/System/Library/PrivateFrameworks/TCC.framework/TCC")) {
         return 2;
     }
@@ -1063,6 +1295,22 @@ static int cmd_privacy(const char *action, const char *service, const char *bid_
         }
     }
     return 0;
+}
+
+static int cmd_privacy(const char *action, const char *service, const char *bid_or_null) {
+    if (is_location_service(service)) {
+        return cmd_privacy_location(action, service, bid_or_null);
+    }
+    int rc = cmd_privacy_tcc(action, service, bid_or_null);
+    if (rc != 0 || strcmp(service, "all") != 0) {
+        return rc;
+    }
+    /* `all` also covers CoreLocation, which is not a TCC service. */
+    if (!bid_or_null || bid_or_null[0] == '\0') {
+        fprintf(stderr, "privacy: all: location not changed (CoreLocation needs a bundle identifier)\n");
+        return 0;
+    }
+    return cmd_privacy_location(action, "location", bid_or_null);
 }
 
 static BOOL is_video_path(NSString *path) {
@@ -1175,6 +1423,15 @@ int main(int argc, const char *argv[]) {
         }
         if (strcmp(sub, "pbpaste") == 0) {
             return cmd_pbpaste();
+        }
+        if (strcmp(sub, "ui-content-size") == 0) {
+            return cmd_ui_content_size(argc >= 3 ? argv[2] : "get");
+        }
+        if (strcmp(sub, "ui-increase-contrast") == 0) {
+            return cmd_ui_increase_contrast(argc >= 3 ? argv[2] : "get");
+        }
+        if (strcmp(sub, "frontmost") == 0) {
+            return cmd_frontmost();
         }
         if (strcmp(sub, "ui-appearance") == 0) {
             return cmd_ui_appearance(argc >= 3 ? argv[2] : "get");

@@ -44,12 +44,82 @@ impl UiOrientation {
     }
 }
 
+/// Content size category passed to `simctl ui <device> content_size`.
+///
+/// `Increment` and `Decrement` are setter-only relative steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiContentSize {
+    ExtraSmall,
+    Small,
+    Medium,
+    Large,
+    ExtraLarge,
+    ExtraExtraLarge,
+    ExtraExtraExtraLarge,
+    AccessibilityMedium,
+    AccessibilityLarge,
+    AccessibilityExtraLarge,
+    AccessibilityExtraExtraLarge,
+    AccessibilityExtraExtraExtraLarge,
+    Increment,
+    Decrement,
+}
+
+impl UiContentSize {
+    /// Canonical Apple `xcrun simctl ui content_size` token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExtraSmall => "extra-small",
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+            Self::ExtraLarge => "extra-large",
+            Self::ExtraExtraLarge => "extra-extra-large",
+            Self::ExtraExtraExtraLarge => "extra-extra-extra-large",
+            Self::AccessibilityMedium => "accessibility-medium",
+            Self::AccessibilityLarge => "accessibility-large",
+            Self::AccessibilityExtraLarge => "accessibility-extra-large",
+            Self::AccessibilityExtraExtraLarge => "accessibility-extra-extra-large",
+            Self::AccessibilityExtraExtraExtraLarge => "accessibility-extra-extra-extra-large",
+            Self::Increment => "increment",
+            Self::Decrement => "decrement",
+        }
+    }
+
+    /// Parse an Apple content-size token.
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        const ALL: [UiContentSize; 14] = [
+            UiContentSize::ExtraSmall,
+            UiContentSize::Small,
+            UiContentSize::Medium,
+            UiContentSize::Large,
+            UiContentSize::ExtraLarge,
+            UiContentSize::ExtraExtraLarge,
+            UiContentSize::ExtraExtraExtraLarge,
+            UiContentSize::AccessibilityMedium,
+            UiContentSize::AccessibilityLarge,
+            UiContentSize::AccessibilityExtraLarge,
+            UiContentSize::AccessibilityExtraExtraLarge,
+            UiContentSize::AccessibilityExtraExtraExtraLarge,
+            UiContentSize::Increment,
+            UiContentSize::Decrement,
+        ];
+        ALL.into_iter().find(|c| c.as_str() == token)
+    }
+}
+
 /// Sub-operation accepted by `simctl ui <device> ...`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiAction {
     Appearance(Option<UiAppearance>),
     Orientation(UiOrientation),
     Shake,
+    /// `content_size [<category>|increment|decrement]`; `None` queries.
+    ContentSize(Option<UiContentSize>),
+    /// `increase_contrast [enabled|disabled]`; `None` queries.
+    IncreaseContrast(Option<bool>),
 }
 
 /// Overrides accepted by `simctl status_bar <device> override`.
@@ -137,6 +207,8 @@ pub(crate) fn parse_ui(args: &[String]) -> Result<SimctlCommand, SimctlParseErro
     let action = match verb.as_str() {
         "appearance" => parse_ui_appearance(tail)?,
         "orientation" => parse_ui_orientation(tail)?,
+        "content_size" => parse_ui_content_size(tail)?,
+        "increase_contrast" => parse_ui_increase_contrast(tail)?,
         "shake" => {
             if let Some(extra) = tail.first() {
                 return Err(SimctlParseError::UnknownFlag {
@@ -177,6 +249,44 @@ fn parse_ui_appearance(args: &[String]) -> Result<UiAction, SimctlParseError> {
         }
     };
     Ok(UiAction::Appearance(Some(parsed)))
+}
+
+fn parse_ui_content_size(args: &[String]) -> Result<UiAction, SimctlParseError> {
+    let Some((val, tail)) = args.split_first() else {
+        return Ok(UiAction::ContentSize(None));
+    };
+    if let Some(extra) = tail.first() {
+        return Err(SimctlParseError::UnknownFlag {
+            subcommand: "ui",
+            flag: extra.clone(),
+        });
+    }
+    UiContentSize::from_token(val)
+        .map(|size| UiAction::ContentSize(Some(size)))
+        .ok_or_else(|| SimctlParseError::UnknownFlag {
+            subcommand: "ui",
+            flag: val.clone(),
+        })
+}
+
+fn parse_ui_increase_contrast(args: &[String]) -> Result<UiAction, SimctlParseError> {
+    let Some((val, tail)) = args.split_first() else {
+        return Ok(UiAction::IncreaseContrast(None));
+    };
+    if let Some(extra) = tail.first() {
+        return Err(SimctlParseError::UnknownFlag {
+            subcommand: "ui",
+            flag: extra.clone(),
+        });
+    }
+    match val.as_str() {
+        "enabled" => Ok(UiAction::IncreaseContrast(Some(true))),
+        "disabled" => Ok(UiAction::IncreaseContrast(Some(false))),
+        _ => Err(SimctlParseError::UnknownFlag {
+            subcommand: "ui",
+            flag: val.clone(),
+        }),
+    }
 }
 
 fn parse_ui_orientation(args: &[String]) -> Result<UiAction, SimctlParseError> {

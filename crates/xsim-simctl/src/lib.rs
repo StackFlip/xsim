@@ -17,6 +17,7 @@ pub mod template;
 pub mod web_inspector;
 pub mod xctest;
 
+pub use dev_ops::exec_frontmost;
 pub use parse_dev::*;
 
 use std::collections::BTreeMap;
@@ -145,7 +146,7 @@ pub enum SimctlCommand {
     PbCopy { device: String },
     /// `simctl pbpaste <device>`
     PbPaste { device: String },
-    /// `simctl ui <device> appearance|orientation|shake`
+    /// `simctl ui <device> appearance|orientation|content_size|increase_contrast|shake`
     Ui { device: String, action: UiAction },
     /// `simctl status_bar <device> override|clear ...`
     StatusBar {

@@ -150,6 +150,11 @@ fn dispatch_subcommand(
         "mcp" => resolve_and_run_with_engine(rest, env_vars, explicit_override, |r, e, eng| {
             mcp::handle_mcp(r, e, eng, stdin_bytes)
         }),
+        "internal" => {
+            resolve_and_run_with_engine(rest, env_vars, explicit_override, |r, e, eng| {
+                handle_internal(r, e, eng)
+            })
+        }
         "serve" => handle_serve(rest),
         "viewer" => handle_viewer(rest),
         "gpud" => handle_gpud(rest, env_vars),
@@ -494,6 +499,50 @@ fn handle_simctl(
             stderr: format!("simctl stdout write error: {err}\n"),
         };
     }
+    CliOutcome {
+        exit_code: res.exit_code,
+        stdout: res.stdout,
+        stderr: res.stderr,
+    }
+}
+
+/// Host-only helpers that are not Apple `simctl` verbs (`xsim internal frontmost <udid>`).
+fn handle_internal(
+    args: &[String],
+    env_vars: &BTreeMap<String, String>,
+    engine: ContainerEngine,
+) -> CliOutcome {
+    let usage = |msg: &str| CliOutcome {
+        exit_code: EXIT_USAGE,
+        stdout: String::new(),
+        stderr: format!("{msg}\nusage: xsim internal frontmost <udid>\n"),
+    };
+    let Some((verb, rest)) = args.split_first() else {
+        return usage("xsim internal: missing subcommand");
+    };
+    if verb != "frontmost" {
+        return usage(&format!("xsim internal: unknown subcommand `{verb}`"));
+    }
+    let [udid] = rest else {
+        return usage("xsim internal frontmost: expected exactly one <udid>");
+    };
+    let paths = match XsimPaths::from_env_map(env_vars) {
+        Ok(p) => p,
+        Err(err) => {
+            return CliOutcome {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("xsim internal path error: {err}\n"),
+            };
+        }
+    };
+    let ctx = SimctlContext {
+        paths,
+        engine,
+        env_vars: env_vars.clone(),
+        stdin_bytes: None,
+    };
+    let res = xsim_simctl::exec_frontmost(&ctx, udid);
     CliOutcome {
         exit_code: res.exit_code,
         stdout: res.stdout,

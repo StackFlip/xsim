@@ -446,10 +446,16 @@ const PARAMS_UI: &[ParamSpec] = &[
     P_DEVICE_REQ,
     ParamSpec {
         name: "operation",
-        description: "UI action (appearance, orientation, or shake)",
+        description: "UI action (appearance, orientation, content_size, increase_contrast, or shake)",
         kind: ParamKind::String,
         required: true,
-        enum_values: &["appearance", "orientation", "shake"],
+        enum_values: &[
+            "appearance",
+            "orientation",
+            "content_size",
+            "increase_contrast",
+            "shake",
+        ],
         binding: CliBinding::Positional,
     },
     P_ARGS_OPT,
@@ -1099,8 +1105,8 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.ui",
         mcp_name: "sim_ui",
         category: "device_io",
-        summary: "Query/set appearance, change orientation, or trigger shake",
-        usage: "ui <device> <appearance [light|dark]|orientation <val>|shake>",
+        summary: "Query/set appearance, content size, or contrast; change orientation; trigger shake",
+        usage: "ui <device> <appearance [light|dark]|orientation <val>|content_size [<val>]|increase_contrast [enabled|disabled]|shake>",
         fixed_prefix: &["ui"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1820,6 +1826,9 @@ mod tests {
             "sim.ui" => vec![
                 json!({"device": "booted", "operation": "appearance", "args": ["dark"]}),
                 json!({"device": "booted", "operation": "orientation", "args": ["portrait"]}),
+                json!({"device": "booted", "operation": "content_size", "args": ["large"]}),
+                json!({"device": "booted", "operation": "content_size"}),
+                json!({"device": "booted", "operation": "increase_contrast", "args": ["enabled"]}),
                 json!({"device": "booted", "operation": "shake"}),
             ],
             "sim.status_bar" => vec![
@@ -1844,6 +1853,8 @@ mod tests {
                 json!({"device": "booted", "action": "grant", "args": ["photos", "com.x.app"]}),
                 json!({"device": "booted", "action": "revoke", "args": ["camera", "com.x.app"]}),
                 json!({"device": "booted", "action": "reset", "args": ["all"]}),
+                json!({"device": "booted", "action": "grant", "args": ["faceid", "com.x.app"]}),
+                json!({"device": "booted", "action": "grant", "args": ["location-always", "com.x.app"]}),
             ],
             "sim.log" => vec![
                 json!({"device": "booted", "action": "show", "args": ["--last", "5m"]}),
