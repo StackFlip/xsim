@@ -398,6 +398,118 @@ def verify_fex_upstream_checkout(fex_src_dir: Path) -> dict[str, str | bool]:
     }
 
 
+def verify_darling_cell3_checkout(
+    darling_src_dir: Path,
+    darling_xnu_dir: Path | None = None,
+    qemu_bin: Path | None = None,
+) -> dict[str, str | bool]:
+    """Validate Darling + darling-xnu Cell 3 (ARM64xARM64) ABI contracts and optional QEMU probe."""
+    xnu_dir = darling_xnu_dir if darling_xnu_dir is not None else (darling_src_dir / "src/external/xnu")
+    loader_c = darling_src_dir / "src/startup/mldr/loader.c"
+    commpage_c = darling_src_dir / "src/startup/mldr/commpage.c"
+    tsd_trap_h = xnu_dir / "darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/tsd_trap.h"
+    for req in (loader_c, commpage_c, tsd_trap_h):
+        if not req.is_file():
+            raise FileNotFoundError(f"missing Cell 3 Darling file: {req}")
+
+    loader_text = loader_c.read_text(encoding="utf-8", errors="replace")
+    commpage_text = commpage_c.read_text(encoding="utf-8", errors="replace")
+    tsd_text = tsd_trap_h.read_text(encoding="utf-8", errors="replace")
+
+    mldr_pages = (
+        "mldr_get_host_page_size" in loader_text
+        and "mldr_get_macho_page_size" in loader_text
+        and "0x4000" in loader_text
+    )
+    commpage_hardened = "MAP_FIXED_NOREPLACE" in commpage_text and "PROT_READ" in commpage_text
+    tsd_masks = (
+        "DARLING_TSD_TRAP_BASE" in tsd_text
+        and "0x927DB000u" in tsd_text
+        and "0x927DF000u" in tsd_text
+    )
+
+    qemu_passed: bool | str = "skipped_no_tool"
+    clang = find_aarch64_clang()
+    lld = shutil.which("lld-19") or shutil.which("ld.lld")
+    if clang is not None and lld is not None and qemu_bin is not None and qemu_bin.is_file():
+        probe_c = f"""
+#include <stdbool.h>
+#include <stdint.h>
+#include "{tsd_trap_h}"
+
+static void halt_exit(int code) {{
+    register long x8 __asm__("x8") = 93;
+    register long x0 __asm__("x0") = code;
+    __asm__ volatile("svc #0" :: "r"(x8), "r"(x0) : "memory");
+    __builtin_unreachable();
+}}
+
+void _start(void) {{
+    uint32_t dec = 99;
+    if (!darling_tsd_trap_decode(darling_tsd_trap_encode(8), &dec) || dec != 8) halt_exit(1);
+    if (darling_tsd_trap_decode(0xD53BD068u, &dec)) halt_exit(2);
+
+    uint64_t regs[31] = {{0}};
+    uint32_t rt = 99, rn = 99;
+    uint64_t off = 99;
+    bool is64 = false;
+
+    const uint32_t seq_direct[2] = {{0xD53BD068u, 0xF9402500u}};
+    if (!darling_tpidrro_sigsegv_decode(seq_direct, 2, regs, 0x48, &rt, &rn, &off, &is64)) halt_exit(3);
+    if (rt != 0 || rn != 8 || off != 0x48 || !is64) halt_exit(4);
+
+    const uint32_t seq_64mask[3] = {{0xD53BD068u, 0x927DF109u, 0xB9401122u}};
+    if (!darling_tpidrro_sigsegv_decode(seq_64mask, 3, regs, 0x10, &rt, &rn, &off, &is64)) halt_exit(5);
+    if (rt != 2 || rn != 9 || off != 0x10 || is64) halt_exit(6);
+
+    const uint32_t seq_48mask[3] = {{0xD53BD068u, 0x927DB109u, 0xF9401121u}};
+    if (!darling_tpidrro_sigsegv_decode(seq_48mask, 3, regs, 0x20, &rt, &rn, &off, &is64)) halt_exit(7);
+    if (rt != 1 || rn != 9 || off != 0x20 || !is64) halt_exit(8);
+
+    const uint32_t seq_mov_ldur[3] = {{0xD53BD068u, 0xAA0803EAu, 0xF8418143u}};
+    if (!darling_tpidrro_sigsegv_decode(seq_mov_ldur, 3, regs, 0x18, &rt, &rn, &off, &is64)) halt_exit(9);
+    if (rt != 3 || rn != 10 || off != 0x18 || !is64) halt_exit(10);
+
+    if (darling_tpidrro_sigsegv_decode(seq_64mask, 3, regs, 0x2000, &rt, &rn, &off, &is64)) halt_exit(11);
+    const uint32_t seq_non_tpidr[2] = {{0xD2800008u, 0xF9402500u}};
+    if (darling_tpidrro_sigsegv_decode(seq_non_tpidr, 2, regs, 0x48, &rt, &rn, &off, &is64)) halt_exit(12);
+    halt_exit(0);
+}}
+"""
+        with tempfile.TemporaryDirectory(prefix="xsim-cell3-probe-") as tmp:
+            src = Path(tmp) / "cell3_tsd_probe.c"
+            elf = Path(tmp) / "cell3_tsd_probe.elf"
+            src.write_text(probe_c, encoding="utf-8")
+            subprocess.run(
+                [
+                    clang,
+                    "--target=aarch64-linux-gnu",
+                    "-ffreestanding",
+                    "-O2",
+                    f"-fuse-ld={Path(lld).name}",
+                    "-nostdlib",
+                    "-static",
+                    str(src),
+                    "-o",
+                    str(elf),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            run_proc = subprocess.run([str(qemu_bin), str(elf)], check=False, capture_output=True, text=True)
+            qemu_passed = run_proc.returncode == 0
+
+    return {
+        "darling_src_dir": str(darling_src_dir),
+        "darling_xnu_dir": str(xnu_dir),
+        "mldr_4k_16k_pages": mldr_pages,
+        "commpage_hardening": commpage_hardened,
+        "tsd_trap_64bit_and_48bit": tsd_masks,
+        "qemu_tsd_probe_passed": qemu_passed,
+    }
+
+
 class CrossArchQualificationTests(unittest.TestCase):
     """Offline & tool-assisted tests for Cross-Arch Matrix Cells 2 and 3."""
 
@@ -570,6 +682,9 @@ class CrossArchQualificationTests(unittest.TestCase):
             or (isinstance(platforms, list) and "linux/amd64" in platforms),
             f"unexpected pins/oci.toml platform wiring: {oci_meta}",
         )
+        build_img_py = (REPO_ROOT / "oci/build_runtime_image.py").read_text(encoding="utf-8")
+        if "ARCH_PLATFORMS" in build_img_py:
+            self.assertIn('"arm64": "linux/arm64"', build_img_py)
 
     def test_optional_fex_upstream_checkout_spec(self) -> None:
         raw = os.environ.get("XSIM_FEX_SRC_DIR")
@@ -581,6 +696,23 @@ class CrossArchQualificationTests(unittest.TestCase):
         self.assertTrue(report["tso_config"])
         self.assertTrue(report["half_barrier_tso"])
         self.assertTrue(report["unalign_atomic_prctl"])
+
+    def test_optional_darling_cell3_checkout_and_qemu_probe(self) -> None:
+        raw_darling = os.environ.get("XSIM_DARLING_SRC_DIR")
+        if not raw_darling:
+            return
+        raw_xnu = os.environ.get("XSIM_DARLING_XNU_SRC_DIR")
+        raw_qemu = os.environ.get("XSIM_QEMU_AARCH64")
+        report = verify_darling_cell3_checkout(
+            Path(raw_darling),
+            darling_xnu_dir=Path(raw_xnu) if raw_xnu else None,
+            qemu_bin=Path(raw_qemu) if raw_qemu else None,
+        )
+        self.assertTrue(report["mldr_4k_16k_pages"])
+        self.assertTrue(report["commpage_hardening"])
+        self.assertTrue(report["tsd_trap_64bit_and_48bit"])
+        if raw_qemu:
+            self.assertIs(report["qemu_tsd_probe_passed"], True)
 
     def test_stage_f_ios27_downloader_aea1_pbzx_and_guards(self) -> None:
         import base64
@@ -996,16 +1128,31 @@ class CrossArchQualificationTests(unittest.TestCase):
 def _main() -> int:
     parser = argparse.ArgumentParser(description="Cross-arch Cell 2 & Cell 3 qualification harness")
     parser.add_argument("--fex-src-dir", type=Path, help="Optional upstream FEX checkout path to verify")
+    parser.add_argument("--darling-src-dir", type=Path, help="Optional Darling checkout path for Cell 3 checks")
+    parser.add_argument("--darling-xnu-dir", type=Path, help="Optional darling-xnu checkout path for Cell 3 checks")
+    parser.add_argument("--qemu-bin", type=Path, help="Optional qemu-aarch64 oracle path")
     parser.add_argument("--check-rust-cross-compile", action="store_true", help="Run offline aarch64 cargo check")
     parser.add_argument("--json", action="store_true", help="Print JSON summary")
     args, remaining = parser.parse_known_args()
 
     if args.fex_src_dir is not None:
         os.environ["XSIM_FEX_SRC_DIR"] = str(args.fex_src_dir)
+    if args.darling_src_dir is not None:
+        os.environ["XSIM_DARLING_SRC_DIR"] = str(args.darling_src_dir)
+    if args.darling_xnu_dir is not None:
+        os.environ["XSIM_DARLING_XNU_SRC_DIR"] = str(args.darling_xnu_dir)
+    if args.qemu_bin is not None:
+        os.environ["XSIM_QEMU_AARCH64"] = str(args.qemu_bin)
 
     summary: dict[str, object] = {}
     if args.fex_src_dir is not None:
         summary["fex_upstream"] = verify_fex_upstream_checkout(args.fex_src_dir)
+    if args.darling_src_dir is not None:
+        summary["darling_cell3"] = verify_darling_cell3_checkout(
+            args.darling_src_dir,
+            darling_xnu_dir=args.darling_xnu_dir,
+            qemu_bin=args.qemu_bin,
+        )
     if args.check_rust_cross_compile:
         proc = subprocess.run(
             [
