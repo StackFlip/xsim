@@ -509,21 +509,26 @@ pub fn decode_arm64_tpidrro_fault_step(
 
 fn trace_tpidrro_origin(prior_insns: &[u32], target_reg: u8) -> bool {
     let mut tracked_reg = target_reg;
+    let mut allow_and = true;
     for &insn in prior_insns.iter().rev().take(2) {
         if (insn & A64_MRS_TPIDRRO_MASK) == A64_MRS_TPIDRRO_MATCH {
             let rt = u8::try_from(insn & 0x1F).unwrap_or(31);
-            if rt == tracked_reg {
-                return true;
-            }
+            return rt == tracked_reg;
         }
         let masked_and = insn & A64_AND_IMM_REG_MASK;
-        if masked_and == A64_AND_TPIDRRO_MASK_48 || masked_and == A64_AND_TPIDRRO_MASK_64 {
+        if allow_and
+            && (masked_and == A64_AND_TPIDRRO_MASK_48 || masked_and == A64_AND_TPIDRRO_MASK_64)
+        {
             let rd = u8::try_from(insn & 0x1F).unwrap_or(31);
             let rn = u8::try_from((insn >> 5) & 0x1F).unwrap_or(31);
-            if rd == tracked_reg {
-                tracked_reg = rn;
+            if rd != tracked_reg {
+                return false;
             }
+            tracked_reg = rn;
+            allow_and = false;
+            continue;
         }
+        return false;
     }
     false
 }
@@ -619,5 +624,76 @@ mod tests {
         assert!(decode_arm64_tpidrro_fault_step(0x18, &[mrs_x8, and_x8], str_w8).is_err());
         let nop = 0xD503_201F_u32;
         assert!(decode_arm64_tpidrro_fault_step(0x18, &[nop, nop], ldr_w8).is_err());
+
+        // Reject clobbering or intervening unrelated instruction between `mrs` and `ldr`.
+        let movz_x8_0 = 0xD280_0008_u32;
+        assert!(decode_arm64_tpidrro_fault_step(0x18, &[mrs_x8, movz_x8_0], ldr_w8).is_err());
+        assert!(decode_arm64_tpidrro_fault_step(0x18, &[mrs_x8, nop], ldr_w8).is_err());
+        assert!(decode_arm64_tpidrro_fault_step(0x18, &[and_x8, and_x8], ldr_w8).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_guest_launch_contract_variants() {
+        let valid = GuestLaunchContract::for_cell(
+            AbiHostArch::X86_64,
+            AbiGuestArch::Arm64,
+            GuestBackendKind::MldrArm64Jit,
+            4096,
+            PathBuf::from("/run/xsim"),
+        )
+        .unwrap();
+
+        let mut bad_schema = valid.clone();
+        bad_schema.schema = "wrong".to_owned();
+        assert!(matches!(
+            bad_schema.validate(),
+            Err(GuestAbiError::UnsupportedSchema(_))
+        ));
+
+        let mut bad_host_page = valid.clone();
+        bad_host_page.host_page_bytes = 8192;
+        assert_eq!(
+            bad_host_page.validate(),
+            Err(GuestAbiError::InvalidHostPageBytes(8192))
+        );
+
+        let mut bad_guest_page = valid.clone();
+        bad_guest_page.guest_page_bytes = 4096;
+        assert_eq!(
+            bad_guest_page.validate(),
+            Err(GuestAbiError::InvalidGuestPageBytes(4096))
+        );
+
+        let mut bad_commpage = valid.clone();
+        bad_commpage.commpage_base = 0x1000;
+        assert!(matches!(
+            bad_commpage.validate(),
+            Err(GuestAbiError::InvalidCommpageBase { .. })
+        ));
+
+        let mut bad_tpidr = valid.clone();
+        bad_tpidr.tpidrro_strategy = TpidrroEl0Strategy::NotApplicableX64;
+        assert!(matches!(
+            bad_tpidr.validate(),
+            Err(GuestAbiError::InvalidTpidrroStrategy { .. })
+        ));
+
+        let mut rel_dir = valid;
+        rel_dir.ipc_socket_dir = PathBuf::from("rel/xsim");
+        assert!(matches!(
+            rel_dir.validate(),
+            Err(GuestAbiError::RelativeIpcSocketDir(_))
+        ));
+
+        assert!(matches!(
+            GuestLaunchContract::for_cell(
+                AbiHostArch::Aarch64,
+                AbiGuestArch::X86_64,
+                GuestBackendKind::NativeDarling,
+                4096,
+                PathBuf::from("/run/xsim"),
+            ),
+            Err(GuestAbiError::IncompatibleBackend { .. })
+        ));
     }
 }

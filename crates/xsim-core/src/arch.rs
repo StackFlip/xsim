@@ -540,4 +540,34 @@ mod tests {
         assert!(!isa.supports(Arm64IsaFeature::Mte));
         assert!(!isa.supports(Arm64IsaFeature::PAuth));
     }
+
+    #[test]
+    fn rejects_unknown_guest_arch_and_execution_backends() {
+        assert_eq!(GuestArch::parse("amd64"), Ok(GuestArch::X86_64));
+        assert_eq!(GuestArch::parse("aarch64"), Ok(GuestArch::Arm64));
+        assert!(matches!(
+            GuestArch::parse("ppc64"),
+            Err(ArchError::UnknownGuestArch(_))
+        ));
+        assert_eq!(
+            GuestExecutionBackend::parse("native_darling"),
+            Ok(GuestExecutionBackend::NativeDarling)
+        );
+        assert_eq!(
+            GuestExecutionBackend::parse("fex"),
+            Ok(GuestExecutionBackend::FexUsermode)
+        );
+        assert_eq!(
+            GuestExecutionBackend::parse("mldr_arm64_jit"),
+            Ok(GuestExecutionBackend::MldrArm64Jit)
+        );
+        assert_eq!(
+            GuestExecutionBackend::parse("qemu_tcg_oracle"),
+            Ok(GuestExecutionBackend::QemuTcgOracle)
+        );
+        assert!(matches!(
+            GuestExecutionBackend::parse("box64"),
+            Err(ArchError::UnknownBackend(_))
+        ));
+    }
 }

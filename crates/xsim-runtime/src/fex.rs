@@ -109,6 +109,7 @@ pub enum FexError {
     MissingSigrtminDelegation,
     RelativePath { field: &'static str, path: PathBuf },
     EmptyField(&'static str),
+    UnsupportedContainerEngine(String),
     RequiresCommpagePreReserve,
     Json(String),
 }
@@ -148,6 +149,12 @@ impl fmt::Display for FexError {
                 )
             }
             Self::EmptyField(field) => write!(f, "FEX field {field:?} cannot be empty"),
+            Self::UnsupportedContainerEngine(engine) => {
+                write!(
+                    f,
+                    "unsupported FEX container_engine {engine:?} (expected \"podman\" or \"docker\")"
+                )
+            }
             Self::RequiresCommpagePreReserve => write!(
                 f,
                 "FEX default stack [0x7ffff8000000..0x800000000000) overlaps Darling commpage 0x7fffffe00000; pre_reserve_commpage must be enabled"
@@ -220,8 +227,13 @@ impl FexLauncherSpec {
         if self.oci_image.trim().is_empty() {
             return Err(FexError::EmptyField("oci_image"));
         }
-        if self.container_engine != "podman" && self.container_engine != "docker" {
+        if self.container_engine.trim().is_empty() {
             return Err(FexError::EmptyField("container_engine"));
+        }
+        if self.container_engine != "podman" && self.container_engine != "docker" {
+            return Err(FexError::UnsupportedContainerEngine(
+                self.container_engine.clone(),
+            ));
         }
         for (field, path) in [
             ("fex_interpreter_path", &self.fex_interpreter_path),
@@ -345,5 +357,53 @@ mod tests {
             .unwrap();
         assert!(argv.windows(2).any(|w| w == ["--platform", "linux/amd64"]));
         assert!(argv.contains(&"/usr/bin/FEXInterpreter".to_owned()));
+    }
+
+    #[test]
+    fn rejects_all_invalid_fex_qualification_and_launcher_errors() {
+        let mut q = sample_qual(48, 8192);
+        assert_eq!(q.qualify(), Err(FexError::UnsupportedHostPageBytes(8192)));
+        q = sample_qual(48, 4096);
+        q.has_fp = false;
+        assert_eq!(
+            q.qualify(),
+            Err(FexError::MissingRequiredArm64Feature("FEAT_FP"))
+        );
+        q.has_fp = true;
+        q.has_crc32 = false;
+        assert_eq!(
+            q.qualify(),
+            Err(FexError::MissingRequiredArm64Feature("FEAT_CRC32"))
+        );
+        q.has_crc32 = true;
+        q.procmap_query_supported = false;
+        assert_eq!(q.qualify(), Err(FexError::MissingProcmapQuerySupport));
+        q.procmap_query_supported = true;
+        q.sigrtmin_delegated = false;
+        assert_eq!(q.qualify(), Err(FexError::MissingSigrtminDelegation));
+
+        let base = FexLauncherSpec {
+            fex_interpreter_path: PathBuf::from("/usr/bin/FEXInterpreter"),
+            guest_rootfs_dir: PathBuf::from("/var/lib/xsim/fex-rootfs"),
+            oci_image: "localhost/xsim-runtime:wave6.28".to_owned(),
+            container_engine: "podman".to_owned(),
+            half_barrier_tso: true,
+            pre_reserve_commpage: true,
+            host_qualification: sample_qual(48, 4096),
+        };
+        let mut s = base.clone();
+        s.oci_image = " ".to_owned();
+        assert_eq!(s.validate(), Err(FexError::EmptyField("oci_image")));
+        s = base.clone();
+        s.container_engine = String::new();
+        assert_eq!(s.validate(), Err(FexError::EmptyField("container_engine")));
+        s.container_engine = "bwrap".to_owned();
+        assert_eq!(
+            s.validate(),
+            Err(FexError::UnsupportedContainerEngine("bwrap".to_owned()))
+        );
+        s = base;
+        s.fex_interpreter_path = PathBuf::from("bin/FEXInterpreter");
+        assert!(matches!(s.validate(), Err(FexError::RelativePath { .. })));
     }
 }

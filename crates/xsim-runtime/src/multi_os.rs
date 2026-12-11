@@ -12,6 +12,9 @@ use crate::guest_abi::GuestLaunchContract;
 /// Primary simulator display ID (`display.sock` / `frames.shm`).
 pub const PRIMARY_DISPLAY_ID: u32 = 0;
 
+/// Maximum per-axis display resolution enforced by the host runtime router.
+pub const MAX_RUNTIME_DISPLAY_DIMENSION: u32 = 16_384;
+
 /// Supported Apple simulator OS targets.
 #[expect(
     clippy::enum_variant_names,
@@ -109,12 +112,19 @@ impl DisplayRoute {
         if self.display_id > u32::from(u16::MAX) {
             return Err(MultiOsRuntimeError::DisplayIdOutOfRange(self.display_id));
         }
-        if self.width == 0 || self.height == 0 || !(1..=4).contains(&self.scale) {
+        if self.width == 0
+            || self.height == 0
+            || self.width > MAX_RUNTIME_DISPLAY_DIMENSION
+            || self.height > MAX_RUNTIME_DISPLAY_DIMENSION
+        {
             return Err(MultiOsRuntimeError::InvalidGeometry {
                 display_id: self.display_id,
                 width: self.width,
                 height: self.height,
             });
+        }
+        if !(1..=4).contains(&self.scale) {
+            return Err(MultiOsRuntimeError::InvalidScale(self.scale));
         }
         if !(3000..=12_000).contains(&self.refresh_centihz) {
             return Err(MultiOsRuntimeError::InvalidRefresh(self.refresh_centihz));
@@ -157,6 +167,7 @@ pub enum MultiOsRuntimeError {
         width: u32,
         height: u32,
     },
+    InvalidScale(u32),
     InvalidRefresh(u32),
     RelativeDisplayPath(u32),
     MissingPrimaryDisplay,
@@ -181,6 +192,9 @@ impl fmt::Display for MultiOsRuntimeError {
                 f,
                 "display {display_id} has invalid geometry {width}x{height}"
             ),
+            Self::InvalidScale(scale) => {
+                write!(f, "invalid display scale {scale} (expected 1..=4)")
+            }
             Self::InvalidRefresh(hz) => write!(f, "invalid refresh_centihz {hz}"),
             Self::RelativeDisplayPath(id) => {
                 write!(f, "display {id} socket/shm paths must be absolute")
@@ -240,11 +254,17 @@ impl MultiOsLaunchPlan {
             .map_err(|e| MultiOsRuntimeError::Serialization(e.to_string()))?;
         env.insert("XSIM_DISPLAY_ROUTES".to_owned(), routes_json);
         if let Some(pair) = &self.paired_companion {
+            let companion_udid = match self.os_kind {
+                RuntimeOsKind::WatchOs => pair.iphone_udid.clone(),
+                RuntimeOsKind::IOs => pair.watch_udid.clone(),
+                _ => {
+                    return Err(MultiOsRuntimeError::InvalidPairing(
+                        "only watchOS and iOS support Watch+iPhone pairing",
+                    ));
+                }
+            };
             env.insert("XSIM_PAIR_ID".to_owned(), pair.pair_id.clone());
-            env.insert(
-                "XSIM_PAIRED_COMPANION_UDID".to_owned(),
-                pair.iphone_udid.clone(),
-            );
+            env.insert("XSIM_PAIRED_COMPANION_UDID".to_owned(), companion_udid);
             env.insert(
                 "XSIM_NANOREGISTRY_SOCKET".to_owned(),
                 pair.nanoregistry_socket.display().to_string(),
@@ -281,11 +301,31 @@ fn validate_pairing(
     device_udid: &str,
     pair: &PairedCompanionPlan,
 ) -> Result<(), MultiOsRuntimeError> {
-    if os_kind != RuntimeOsKind::WatchOs && os_kind != RuntimeOsKind::IOs {
-        return Err(MultiOsRuntimeError::InvalidPairing(
-            "only watchOS and iOS support Watch+iPhone pairing",
-        ));
+    match os_kind {
+        RuntimeOsKind::WatchOs => {
+            if device_udid != pair.watch_udid {
+                return Err(MultiOsRuntimeError::InvalidPairing(
+                    "watchOS session udid must match pair.watch_udid",
+                ));
+            }
+        }
+        RuntimeOsKind::IOs => {
+            if device_udid != pair.iphone_udid {
+                return Err(MultiOsRuntimeError::InvalidPairing(
+                    "iOS session udid must match pair.iphone_udid",
+                ));
+            }
+        }
+        _ => {
+            return Err(MultiOsRuntimeError::InvalidPairing(
+                "only watchOS and iOS support Watch+iPhone pairing",
+            ));
+        }
     }
+    validate_pairing_fields(pair)
+}
+
+fn validate_pairing_fields(pair: &PairedCompanionPlan) -> Result<(), MultiOsRuntimeError> {
     if pair.pair_id.trim().is_empty()
         || pair.iphone_udid.trim().is_empty()
         || pair.watch_udid.trim().is_empty()
@@ -297,11 +337,6 @@ fn validate_pairing(
     if pair.iphone_udid == pair.watch_udid {
         return Err(MultiOsRuntimeError::InvalidPairing(
             "iphone_udid and watch_udid must be distinct",
-        ));
-    }
-    if device_udid != pair.iphone_udid && device_udid != pair.watch_udid {
-        return Err(MultiOsRuntimeError::InvalidPairing(
-            "device udid must match either iphone_udid or watch_udid",
         ));
     }
     if !pair.nanoregistry_socket.is_absolute() {
@@ -409,7 +444,7 @@ mod tests {
             os_kind: RuntimeOsKind::TvOs,
             udid: "22222222-2222-4222-8222-222222222222".to_owned(),
             runtime_version: "27.2".to_owned(),
-            guest_abi: abi,
+            guest_abi: abi.clone(),
             display_routes: vec![base_route(0, "LCD", 1920, 1080)],
             paired_companion: Some(PairedCompanionPlan {
                 pair_id: "p1".to_owned(),
@@ -422,6 +457,123 @@ mod tests {
         assert!(matches!(
             bad_tv_pair.validate(),
             Err(MultiOsRuntimeError::InvalidPairing(_))
+        ));
+
+        let paired_iphone = MultiOsLaunchPlan {
+            os_kind: RuntimeOsKind::IOs,
+            udid: "44444444-4444-4444-8444-444444444444".to_owned(),
+            runtime_version: "27.2".to_owned(),
+            guest_abi: abi.clone(),
+            display_routes: vec![base_route(0, "LCD", 1179, 2556)],
+            paired_companion: Some(PairedCompanionPlan {
+                pair_id: "p1".to_owned(),
+                iphone_udid: "44444444-4444-4444-8444-444444444444".to_owned(),
+                watch_udid: "22222222-2222-4222-8222-222222222222".to_owned(),
+                nanoregistry_socket: PathBuf::from("/run/xsim/nr.sock"),
+                active: true,
+            }),
+        };
+        let iphone_env = paired_iphone.to_launch_env().unwrap();
+        assert_eq!(
+            iphone_env
+                .get("XSIM_PAIRED_COMPANION_UDID")
+                .map(String::as_str),
+            Some("22222222-2222-4222-8222-222222222222")
+        );
+
+        let mut swapped_watch = paired_iphone;
+        swapped_watch.os_kind = RuntimeOsKind::WatchOs;
+        assert!(matches!(
+            swapped_watch.validate(),
+            Err(MultiOsRuntimeError::InvalidPairing(_))
+        ));
+
+        let dup_displays = MultiOsLaunchPlan {
+            os_kind: RuntimeOsKind::IOs,
+            udid: "u1".to_owned(),
+            runtime_version: "27.2".to_owned(),
+            guest_abi: abi,
+            display_routes: vec![base_route(0, "A", 800, 600), base_route(0, "B", 800, 600)],
+            paired_companion: None,
+        };
+        assert_eq!(
+            dup_displays.validate(),
+            Err(MultiOsRuntimeError::DuplicateDisplayId(0))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_display_routes_and_plan_fields() {
+        let mut r = base_route(0, " ", 800, 600);
+        assert_eq!(
+            r.validate(),
+            Err(MultiOsRuntimeError::EmptyField("display.label"))
+        );
+        r.label = "LCD".to_owned();
+        r.display_id = 70_000;
+        assert_eq!(
+            r.validate(),
+            Err(MultiOsRuntimeError::DisplayIdOutOfRange(70_000))
+        );
+        r.display_id = 0;
+        r.width = MAX_RUNTIME_DISPLAY_DIMENSION + 1;
+        assert!(matches!(
+            r.validate(),
+            Err(MultiOsRuntimeError::InvalidGeometry { .. })
+        ));
+        r.width = 0;
+        assert!(matches!(
+            r.validate(),
+            Err(MultiOsRuntimeError::InvalidGeometry { .. })
+        ));
+        r.width = 800;
+        r.scale = 5;
+        assert_eq!(r.validate(), Err(MultiOsRuntimeError::InvalidScale(5)));
+        r.scale = 2;
+        r.refresh_centihz = 2000;
+        assert_eq!(r.validate(), Err(MultiOsRuntimeError::InvalidRefresh(2000)));
+        r.refresh_centihz = 6000;
+        r.host_shm_path = PathBuf::from("rel.shm");
+        assert_eq!(
+            r.validate(),
+            Err(MultiOsRuntimeError::RelativeDisplayPath(0))
+        );
+
+        let abi = GuestLaunchContract::for_cell(
+            AbiHostArch::X86_64,
+            AbiGuestArch::Arm64,
+            GuestBackendKind::MldrArm64Jit,
+            4096,
+            PathBuf::from("/run/xsim"),
+        )
+        .unwrap();
+        let mut plan = MultiOsLaunchPlan {
+            os_kind: RuntimeOsKind::IOs,
+            udid: " ".to_owned(),
+            runtime_version: "27.2".to_owned(),
+            guest_abi: abi,
+            display_routes: vec![base_route(1, "Ext", 800, 600)],
+            paired_companion: None,
+        };
+        assert_eq!(
+            plan.validate(),
+            Err(MultiOsRuntimeError::EmptyField("udid"))
+        );
+        plan.udid = "u1".to_owned();
+        plan.runtime_version = String::new();
+        assert_eq!(
+            plan.validate(),
+            Err(MultiOsRuntimeError::EmptyField("runtime_version"))
+        );
+        plan.runtime_version = "27.2".to_owned();
+        assert_eq!(
+            plan.validate(),
+            Err(MultiOsRuntimeError::MissingPrimaryDisplay)
+        );
+        plan.guest_abi.patch_apple_text = true;
+        assert!(matches!(
+            plan.validate(),
+            Err(MultiOsRuntimeError::GuestAbi(_))
         ));
     }
 }

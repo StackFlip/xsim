@@ -478,5 +478,30 @@ mod tests {
             no_primary.validate(),
             Err(MultiOsError::MissingPrimaryDisplay)
         );
+
+        let mut empty_name = MultiOsProfile::canonical(SimPlatform::IOs);
+        empty_name.displays[0].name = " ".to_owned();
+        assert_eq!(
+            empty_name.validate(),
+            Err(MultiOsError::EmptyField("display.name"))
+        );
+
+        let mut too_wide = MultiOsProfile::canonical(SimPlatform::IOs);
+        too_wide.displays[0].width = MAX_DISPLAY_DIMENSION + 1;
+        assert!(matches!(
+            too_wide.validate(),
+            Err(MultiOsError::InvalidDisplayGeometry { .. })
+        ));
+
+        let mut bad_scale = MultiOsProfile::canonical(SimPlatform::IOs);
+        bad_scale.displays[0].scale = 0;
+        assert_eq!(bad_scale.validate(), Err(MultiOsError::InvalidScale(0)));
+
+        let mut bad_refresh = MultiOsProfile::canonical(SimPlatform::IOs);
+        bad_refresh.displays[0].refresh_centihz = 2999;
+        assert_eq!(
+            bad_refresh.validate(),
+            Err(MultiOsError::InvalidRefresh(2999))
+        );
     }
 }
