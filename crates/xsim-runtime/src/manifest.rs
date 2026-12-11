@@ -12,6 +12,27 @@ use crate::{
     CONTAINER_SOCKET_MOUNT, ContainerEngine, RuntimeSpecError,
 };
 
+/// Default container UID matching `oci/Runtime.Containerfile` (`xsim`).
+pub const DEFAULT_CONTAINER_UID: u32 = 1000;
+/// Default container GID matching `oci/Runtime.Containerfile` (`xsim`).
+pub const DEFAULT_CONTAINER_GID: u32 = 1000;
+/// Default per-device container memory ceiling (`4 GiB`).
+pub const DEFAULT_CONTAINER_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Default per-device soft memory reservation (`3 GiB`).
+pub const DEFAULT_CONTAINER_MEMORY_RESERVATION_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+/// Default per-device CPU quota in millicores (`4.000` vCPUs).
+pub const DEFAULT_CONTAINER_CPU_MILLICORES: u32 = 4_000;
+/// Default per-device `/dev/shm` size (`2 GiB`).
+pub const DEFAULT_CONTAINER_SHM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default per-device PID ceiling.
+pub const DEFAULT_CONTAINER_PIDS_LIMIT: u32 = 8_192;
+/// Default cgroup block-I/O relative weight (`10..=1000`).
+pub const DEFAULT_CONTAINER_BLKIO_WEIGHT: u16 = 500;
+/// Minimum valid memory ceiling (`256 MiB`).
+const MIN_CONTAINER_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+/// Minimum valid `/dev/shm` size (`64 MiB`).
+const MIN_CONTAINER_SHM_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Embedded `in_container_boot.py` entrypoint staged cleanly alongside device sessions.
 pub const EMBEDDED_IN_CONTAINER_BOOT_PY: &str =
     include_str!("../../../runtime/in_container_boot.py");
@@ -213,6 +234,560 @@ pub fn discover_prepared_runtimes(runtimes_dir: &Path) -> Result<Vec<DiscoveredR
     Ok(runtimes)
 }
 
+/// Non-root UID/GID identity inside the OCI simulator container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerUidGid {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl ContainerUidGid {
+    /// Resolve the current host user UID/GID, substituting `1000:1000` if running as `0:0`.
+    #[must_use]
+    pub fn from_host_non_root() -> Self {
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        Self {
+            uid: if uid == 0 { DEFAULT_CONTAINER_UID } else { uid },
+            gid: if gid == 0 { DEFAULT_CONTAINER_GID } else { gid },
+        }
+    }
+
+    fn validate(self) -> Result<(), String> {
+        if self.uid == 0 || self.gid == 0 {
+            return Err(format!(
+                "refusing root container uid:gid {}:{} (non-root required by ADR-0002)",
+                self.uid, self.gid
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for ContainerUidGid {
+    fn default() -> Self {
+        Self {
+            uid: DEFAULT_CONTAINER_UID,
+            gid: DEFAULT_CONTAINER_GID,
+        }
+    }
+}
+
+/// Seccomp and MAC confinement posture for OCI simulator containers.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ContainerSeccompPosture {
+    /// Use the engine's built-in default seccomp filter (never `unconfined`).
+    #[default]
+    EngineDefault,
+    /// Enforce an explicit seccomp profile JSON file on the host (`--security-opt seccomp=<path>`).
+    CustomProfile(PathBuf),
+    /// Explicit diagnostic escape hatch; emits `seccomp=unconfined` and is disabled by default.
+    UnconfinedDebug,
+}
+
+/// Podman user namespace mapping mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PodmanUsernsMode {
+    /// Emit `--userns=keep-id` so rootless Podman maps the host UID cleanly (ADR-0002).
+    KeepId,
+    /// Omit `--userns=keep-id` (for Docker or non-keep-id configurations).
+    EngineDefault,
+}
+
+/// Container MAC (`AppArmor`) posture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MacPosture {
+    /// Rely on the OCI engine's default MAC policy.
+    #[default]
+    EngineDefault,
+    /// Explicitly pass `--security-opt apparmor=unconfined`.
+    AppArmorUnconfined,
+}
+
+/// Container isolation, capability drop/add, and namespace posture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerIsolationProfile {
+    pub identity: ContainerUidGid,
+    pub userns: PodmanUsernsMode,
+    pub drop_all_caps: bool,
+    pub added_caps: Vec<String>,
+    pub fuse_device: bool,
+    pub no_new_privileges: bool,
+    pub seccomp: ContainerSeccompPosture,
+    pub mac: MacPosture,
+}
+
+impl ContainerIsolationProfile {
+    /// Construct ADR-0002-aligned defaults for `Podman` (rootless `keep-id`) or `Docker` (non-root).
+    #[must_use]
+    pub fn for_engine(engine: ContainerEngine) -> Self {
+        match engine {
+            ContainerEngine::Podman => Self {
+                identity: ContainerUidGid::default(),
+                userns: PodmanUsernsMode::KeepId,
+                drop_all_caps: true,
+                added_caps: vec![
+                    "SYS_PTRACE".to_owned(),
+                    "SYS_NICE".to_owned(),
+                    "SYS_ADMIN".to_owned(),
+                ],
+                fuse_device: true,
+                no_new_privileges: false,
+                seccomp: ContainerSeccompPosture::EngineDefault,
+                mac: MacPosture::EngineDefault,
+            },
+            ContainerEngine::Docker => Self {
+                identity: ContainerUidGid::default(),
+                userns: PodmanUsernsMode::EngineDefault,
+                drop_all_caps: true,
+                added_caps: vec!["SYS_PTRACE".to_owned(), "SYS_NICE".to_owned()],
+                fuse_device: false,
+                no_new_privileges: true,
+                seccomp: ContainerSeccompPosture::EngineDefault,
+                mac: MacPosture::EngineDefault,
+            },
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        self.identity.validate()?;
+        for cap in &self.added_caps {
+            if cap.trim().is_empty()
+                || !cap
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return Err(format!("invalid Linux capability token {cap:?}"));
+            }
+        }
+        if let ContainerSeccompPosture::CustomProfile(path) = &self.seccomp
+            && !path.is_absolute()
+        {
+            return Err(format!(
+                "seccomp profile path must be absolute, got {}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Per-device block-I/O throttle limits passed to OCI `--device-*-{bps,iops}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockIoDeviceLimit {
+    pub device: PathBuf,
+    #[serde(default)]
+    pub read_bps: Option<u64>,
+    #[serde(default)]
+    pub write_bps: Option<u64>,
+    #[serde(default)]
+    pub read_iops: Option<u32>,
+    #[serde(default)]
+    pub write_iops: Option<u32>,
+}
+
+impl BlockIoDeviceLimit {
+    fn validate(&self) -> Result<(), String> {
+        if !self.device.is_absolute() {
+            return Err(format!(
+                "blkio device path must be absolute, got {}",
+                self.device.display()
+            ));
+        }
+        for (name, val) in [
+            ("read_bps", self.read_bps),
+            ("write_bps", self.write_bps),
+            ("read_iops", self.read_iops.map(u64::from)),
+            ("write_iops", self.write_iops.map(u64::from)),
+        ] {
+            if val == Some(0) {
+                return Err(format!("blkio limit `{name}` must be > 0"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Per-device cgroup CPU, memory, PID, shm, and block-I/O caps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerResourceCaps {
+    pub memory_bytes: u64,
+    #[serde(default)]
+    pub memory_swap_bytes: Option<u64>,
+    #[serde(default)]
+    pub memory_reservation_bytes: Option<u64>,
+    pub cpus_millicores: u32,
+    pub pids_limit: u32,
+    pub shm_size_bytes: u64,
+    #[serde(default)]
+    pub blkio_weight: Option<u16>,
+    #[serde(default)]
+    pub cgroup_parent: Option<String>,
+    #[serde(default)]
+    pub io_limits: Vec<BlockIoDeviceLimit>,
+}
+
+impl Default for ContainerResourceCaps {
+    fn default() -> Self {
+        Self {
+            memory_bytes: DEFAULT_CONTAINER_MEMORY_BYTES,
+            memory_swap_bytes: Some(DEFAULT_CONTAINER_MEMORY_BYTES),
+            memory_reservation_bytes: Some(DEFAULT_CONTAINER_MEMORY_RESERVATION_BYTES),
+            cpus_millicores: DEFAULT_CONTAINER_CPU_MILLICORES,
+            pids_limit: DEFAULT_CONTAINER_PIDS_LIMIT,
+            shm_size_bytes: DEFAULT_CONTAINER_SHM_BYTES,
+            blkio_weight: Some(DEFAULT_CONTAINER_BLKIO_WEIGHT),
+            cgroup_parent: None,
+            io_limits: Vec::new(),
+        }
+    }
+}
+
+impl ContainerResourceCaps {
+    fn validate(&self) -> Result<(), String> {
+        if self.memory_bytes < MIN_CONTAINER_MEMORY_BYTES {
+            return Err(format!(
+                "container memory_bytes {} below minimum {MIN_CONTAINER_MEMORY_BYTES}",
+                self.memory_bytes
+            ));
+        }
+        if let Some(swap) = self.memory_swap_bytes
+            && swap < self.memory_bytes
+        {
+            return Err(format!(
+                "memory_swap_bytes {swap} cannot be less than memory_bytes {}",
+                self.memory_bytes
+            ));
+        }
+        if let Some(res) = self.memory_reservation_bytes
+            && res > self.memory_bytes
+        {
+            return Err(format!(
+                "memory_reservation_bytes {res} exceeds memory_bytes {}",
+                self.memory_bytes
+            ));
+        }
+        self.validate_cpu_and_io()
+    }
+
+    fn validate_cpu_and_io(&self) -> Result<(), String> {
+        if self.cpus_millicores < 100 {
+            return Err(format!(
+                "cpus_millicores {} below minimum 100",
+                self.cpus_millicores
+            ));
+        }
+        if self.pids_limit < 64 {
+            return Err(format!("pids_limit {} below minimum 64", self.pids_limit));
+        }
+        if self.shm_size_bytes < MIN_CONTAINER_SHM_BYTES {
+            return Err(format!(
+                "shm_size_bytes {} below minimum {MIN_CONTAINER_SHM_BYTES}",
+                self.shm_size_bytes
+            ));
+        }
+        if let Some(w) = self.blkio_weight
+            && !(10..=1000).contains(&w)
+        {
+            return Err(format!("blkio_weight {w} must be within 10..=1000"));
+        }
+        if let Some(parent) = &self.cgroup_parent
+            && (parent.trim().is_empty() || parent.contains(char::is_whitespace))
+        {
+            return Err(format!("invalid cgroup_parent {parent:?}"));
+        }
+        for limit in &self.io_limits {
+            limit.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Complete hardened launch configuration combining isolation posture and cgroup resource limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerLaunchOptions {
+    pub isolation: ContainerIsolationProfile,
+    pub resources: ContainerResourceCaps,
+}
+
+impl ContainerLaunchOptions {
+    /// Build default hardened options for `engine`.
+    #[must_use]
+    pub fn for_engine(engine: ContainerEngine) -> Self {
+        Self {
+            isolation: ContainerIsolationProfile::for_engine(engine),
+            resources: ContainerResourceCaps::default(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        self.isolation.validate()?;
+        self.resources.validate()
+    }
+}
+
+const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
+    "accept",
+    "accept4",
+    "access",
+    "arch_prctl",
+    "bind",
+    "brk",
+    "capget",
+    "capset",
+    "chdir",
+    "chmod",
+    "chown",
+    "clock_getres",
+    "clock_gettime",
+    "clock_nanosleep",
+    "clone",
+    "clone3",
+    "close",
+    "close_range",
+    "connect",
+    "copy_file_range",
+    "dup",
+    "dup2",
+    "dup3",
+    "epoll_create1",
+    "epoll_ctl",
+    "epoll_pwait",
+    "epoll_wait",
+    "eventfd2",
+    "execve",
+    "execveat",
+    "exit",
+    "exit_group",
+    "faccessat",
+    "faccessat2",
+    "fallocate",
+    "fchdir",
+    "fchmod",
+    "fchmodat",
+    "fchown",
+    "fchownat",
+    "fcntl",
+    "fdatasync",
+    "flock",
+    "fork",
+    "fstat",
+    "fstatfs",
+    "fsync",
+    "ftruncate",
+    "futex",
+    "getcpu",
+    "getcwd",
+    "getdents64",
+    "getegid",
+    "geteuid",
+    "getgid",
+    "getgroups",
+    "getitimer",
+    "getpeername",
+    "getpgid",
+    "getpgrp",
+    "getpid",
+    "getppid",
+    "getpriority",
+    "getrandom",
+    "getresgid",
+    "getresuid",
+    "getrlimit",
+    "getrusage",
+    "getsid",
+    "getsockname",
+    "getsockopt",
+    "gettid",
+    "gettimeofday",
+    "getuid",
+    "getxattr",
+    "inotify_add_watch",
+    "inotify_init1",
+    "inotify_rm_watch",
+    "ioctl",
+    "kill",
+    "lchown",
+    "lgetxattr",
+    "link",
+    "linkat",
+    "listen",
+    "listxattr",
+    "llistxattr",
+    "lseek",
+    "lstat",
+    "madvise",
+    "memfd_create",
+    "mkdir",
+    "mkdirat",
+    "mknodat",
+    "mlock",
+    "mmap",
+    "modify_ldt",
+    "mprotect",
+    "mremap",
+    "msync",
+    "munlock",
+    "munmap",
+    "nanosleep",
+    "newfstatat",
+    "open",
+    "openat",
+    "openat2",
+    "pause",
+    "pipe",
+    "pipe2",
+    "poll",
+    "ppoll",
+    "prctl",
+    "pread64",
+    "preadv",
+    "prlimit64",
+    "process_vm_readv",
+    "process_vm_writev",
+    "pselect6",
+    "ptrace",
+    "pwrite64",
+    "pwritev",
+    "read",
+    "readlink",
+    "readlinkat",
+    "readv",
+    "recvfrom",
+    "recvmsg",
+    "rename",
+    "renameat",
+    "renameat2",
+    "restart_syscall",
+    "rmdir",
+    "rseq",
+    "rt_sigaction",
+    "rt_sigpending",
+    "rt_sigprocmask",
+    "rt_sigqueueinfo",
+    "rt_sigreturn",
+    "rt_sigsuspend",
+    "rt_sigtimedwait",
+    "rt_tgsigqueueinfo",
+    "sched_getaffinity",
+    "sched_getparam",
+    "sched_getscheduler",
+    "sched_setaffinity",
+    "sched_setparam",
+    "sched_setscheduler",
+    "sched_yield",
+    "select",
+    "sendfile",
+    "sendmmsg",
+    "sendmsg",
+    "sendto",
+    "set_robust_list",
+    "set_tid_address",
+    "setitimer",
+    "setpgid",
+    "setpriority",
+    "setrlimit",
+    "setsid",
+    "setsockopt",
+    "shutdown",
+    "sigaltstack",
+    "socket",
+    "socketpair",
+    "splice",
+    "stat",
+    "statfs",
+    "statx",
+    "symlink",
+    "symlinkat",
+    "sync",
+    "tgkill",
+    "timerfd_create",
+    "timerfd_gettime",
+    "timerfd_settime",
+    "tkill",
+    "truncate",
+    "umask",
+    "uname",
+    "unlink",
+    "unlinkat",
+    "userfaultfd",
+    "utimensat",
+    "vfork",
+    "wait4",
+    "waitid",
+    "write",
+    "writev",
+];
+
+/// Generate a minimal hardened OCI seccomp JSON policy allowing POSIX + Darling syscalls.
+#[must_use]
+pub fn default_xsim_seccomp_profile_json() -> String {
+    serde_json::json!({
+        "defaultAction": "SCMP_ACT_ERRNO",
+        "defaultErrnoRet": 1,
+        "architectures": ["SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"],
+        "syscalls": [{
+            "names": XSIM_SECCOMP_SYSCALLS,
+            "action": "SCMP_ACT_ALLOW"
+        }]
+    })
+    .to_string()
+}
+
+/// Persist the hardened `xsim` seccomp JSON profile under `dir` and return its host path.
+///
+/// # Errors
+/// Returns an error string when directory creation or atomic write fails.
+pub fn write_seccomp_profile(dir: &Path) -> Result<PathBuf, String> {
+    if !dir.is_absolute() {
+        return Err(format!(
+            "seccomp profile directory must be absolute, got {}",
+            dir.display()
+        ));
+    }
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("create seccomp dir {} failed: {e}", dir.display()))?;
+    let path = dir.join("xsim-seccomp.json");
+    let tmp = dir.join(format!(".xsim-seccomp.json.tmp.{}", std::process::id()));
+    fs::write(&tmp, default_xsim_seccomp_profile_json())
+        .map_err(|e| format!("write seccomp profile {} failed: {e}", tmp.display()))?;
+    fs::rename(&tmp, &path)
+        .map_err(|e| format!("rename seccomp profile {} failed: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Resolve the `/dev/...` block device backing `path` by inspecting `/proc/self/mountinfo`.
+#[must_use]
+pub fn resolve_backing_block_device(path: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    parse_mountinfo_block_device(&text, path)
+}
+
+fn parse_mountinfo_block_device(mountinfo: &str, path: &Path) -> Option<PathBuf> {
+    let mut best: Option<(usize, String)> = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut lfields = left.split_whitespace();
+        let mount_point = lfields.nth(4)?;
+        let mut rfields = right.split_whitespace();
+        let _fs_type = rfields.next()?;
+        let source = rfields.next()?;
+        if !source.starts_with("/dev/") {
+            continue;
+        }
+        let mp_path = Path::new(mount_point);
+        if path.starts_with(mp_path) {
+            let depth = mount_point.len();
+            if best.as_ref().is_none_or(|(d, _)| depth > *d) {
+                best = Some((depth, source.to_owned()));
+            }
+        }
+    }
+    best.map(|(_, dev)| PathBuf::from(dev))
+}
+
 /// Complete launch specification for detached OCI boot of a prepared simulator session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedSessionLaunch {
@@ -232,41 +807,85 @@ pub struct PreparedSessionLaunch {
 }
 
 impl PreparedSessionLaunch {
-    /// Build detached `(program, argv)` matching `runtime/boot_session.py::build_session_container_argv`.
+    /// Build hardened detached `(program, argv)` matching ADR-0002 defaults for `self.engine`.
+    ///
+    /// Uses `--userns=keep-id` + non-root UID/GID on `Podman`, non-root UID/GID + dropped
+    /// capabilities + engine-confined seccomp on `Docker`, and default per-device OCI cgroup caps.
     ///
     /// # Errors
     /// Returns [`RuntimeSpecError`] on relative host paths or invalid `session_id` / empty `image`.
     pub fn to_detached_run_argv(&self) -> Result<(&'static str, Vec<String>), RuntimeSpecError> {
         self.validate()?;
+        let opts = ContainerLaunchOptions::for_engine(self.engine);
+        Ok(self.build_argv_unchecked(&opts))
+    }
+
+    /// Build hardened detached `(program, argv)` with explicit [`ContainerLaunchOptions`].
+    ///
+    /// # Errors
+    /// Returns an error string when launch fields, isolation posture, or resource caps fail validation.
+    pub fn to_detached_run_argv_with_options(
+        &self,
+        opts: &ContainerLaunchOptions,
+    ) -> Result<(&'static str, Vec<String>), String> {
+        self.validate().map_err(|e| e.to_string())?;
+        opts.validate()?;
+        Ok(self.build_argv_unchecked(opts))
+    }
+
+    fn build_argv_unchecked(&self, opts: &ContainerLaunchOptions) -> (&'static str, Vec<String>) {
         let mut argv = vec![
             "run".to_owned(),
             "-d".to_owned(),
             "--name".to_owned(),
             format!("xsim-{}", self.session_id),
-            "--user".to_owned(),
-            "0:0".to_owned(),
-            "--device".to_owned(),
-            "/dev/fuse".to_owned(),
-            "--cap-add".to_owned(),
-            "SYS_ADMIN".to_owned(),
-            "--cap-add".to_owned(),
-            "SYS_PTRACE".to_owned(),
-            "--cap-add".to_owned(),
-            "SYS_NICE".to_owned(),
-            "--security-opt".to_owned(),
-            "apparmor=unconfined".to_owned(),
-            "--security-opt".to_owned(),
-            "seccomp=unconfined".to_owned(),
-            "--shm-size".to_owned(),
-            "2g".to_owned(),
-            "--pids-limit".to_owned(),
-            "8192".to_owned(),
         ];
+        self.push_isolation_flags(&mut argv, &opts.isolation);
+        push_resource_cap_flags(&mut argv, &opts.resources);
         self.push_bind_mounts(&mut argv);
         self.push_env_vars(&mut argv);
         argv.push(self.manifest.image.clone());
         self.push_container_cmd(&mut argv);
-        Ok((self.engine.binary_name(), argv))
+        (self.engine.binary_name(), argv)
+    }
+
+    fn push_isolation_flags(&self, argv: &mut Vec<String>, iso: &ContainerIsolationProfile) {
+        if self.engine == ContainerEngine::Podman && iso.userns == PodmanUsernsMode::KeepId {
+            argv.push("--userns=keep-id".to_owned());
+        }
+        argv.push("--user".to_owned());
+        argv.push(format!("{}:{}", iso.identity.uid, iso.identity.gid));
+        if iso.fuse_device {
+            argv.push("--device".to_owned());
+            argv.push("/dev/fuse".to_owned());
+        }
+        if iso.drop_all_caps {
+            argv.push("--cap-drop".to_owned());
+            argv.push("ALL".to_owned());
+        }
+        for cap in &iso.added_caps {
+            argv.push("--cap-add".to_owned());
+            argv.push(cap.clone());
+        }
+        if iso.no_new_privileges {
+            argv.push("--security-opt".to_owned());
+            argv.push("no-new-privileges:true".to_owned());
+        }
+        if iso.mac == MacPosture::AppArmorUnconfined {
+            argv.push("--security-opt".to_owned());
+            argv.push("apparmor=unconfined".to_owned());
+        }
+        match &iso.seccomp {
+            ContainerSeccompPosture::EngineDefault => {}
+            ContainerSeccompPosture::CustomProfile(path) => {
+                argv.push("--security-opt".to_owned());
+                argv.push(format!("seccomp={}", path.display()));
+            }
+            ContainerSeccompPosture::UnconfinedDebug => {
+                argv.push("--security-opt".to_owned());
+                argv.push("seccomp=unconfined".to_owned());
+            }
+        }
     }
 
     fn validate(&self) -> Result<(), RuntimeSpecError> {
@@ -418,6 +1037,63 @@ impl PreparedSessionLaunch {
         if self.metal_enabled {
             argv.push("--metal-socket".to_owned());
             argv.push(format!("{CONTAINER_SOCKET_MOUNT}/gpud.sock"));
+        }
+    }
+}
+
+fn format_shm_size(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes.is_multiple_of(GIB) {
+        format!("{}g", bytes / GIB)
+    } else {
+        format!("{}m", bytes / MIB)
+    }
+}
+
+fn push_resource_cap_flags(argv: &mut Vec<String>, res: &ContainerResourceCaps) {
+    argv.extend([
+        "--memory".to_owned(),
+        format!("{}b", res.memory_bytes),
+        "--cpus".to_owned(),
+        format!(
+            "{}.{:03}",
+            res.cpus_millicores / 1000,
+            res.cpus_millicores % 1000
+        ),
+        "--shm-size".to_owned(),
+        format_shm_size(res.shm_size_bytes),
+        "--pids-limit".to_owned(),
+        res.pids_limit.to_string(),
+    ]);
+    if let Some(swap) = res.memory_swap_bytes {
+        argv.push("--memory-swap".to_owned());
+        argv.push(format!("{swap}b"));
+    }
+    if let Some(reservation) = res.memory_reservation_bytes {
+        argv.push("--memory-reservation".to_owned());
+        argv.push(format!("{reservation}b"));
+    }
+    if let Some(weight) = res.blkio_weight {
+        argv.push("--blkio-weight".to_owned());
+        argv.push(weight.to_string());
+    }
+    if let Some(parent) = &res.cgroup_parent {
+        argv.push("--cgroup-parent".to_owned());
+        argv.push(parent.clone());
+    }
+    for io in &res.io_limits {
+        let dev = path_str(&io.device);
+        for (flag, val) in [
+            ("--device-read-bps", io.read_bps),
+            ("--device-write-bps", io.write_bps),
+            ("--device-read-iops", io.read_iops.map(u64::from)),
+            ("--device-write-iops", io.write_iops.map(u64::from)),
+        ] {
+            if let Some(limit) = val {
+                argv.push(flag.to_owned());
+                argv.push(format!("{dev}:{limit}"));
+            }
         }
     }
 }
@@ -662,11 +1338,106 @@ mod tests {
         };
         assert_eq!(dprog, "docker");
         assert!(docker_argv.contains(&"/tmp/sock:/run/xsim:rw".to_owned()));
-        for pair in [["--shm-size", "2g"], ["--pids-limit", "8192"]] {
-            assert!(podman_argv.windows(2).any(|w| w == pair));
-            assert!(docker_argv.windows(2).any(|w| w == pair));
+        assert!(podman_argv.contains(&"--userns=keep-id".to_owned()));
+        assert!(!docker_argv.contains(&"--userns=keep-id".to_owned()));
+        for argv in [&podman_argv, &docker_argv] {
+            assert!(argv.windows(2).any(|w| w == ["--user", "1000:1000"]));
+            assert!(argv.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
+            assert!(argv.windows(2).any(|w| w == ["--shm-size", "2g"]));
+            assert!(argv.windows(2).any(|w| w == ["--pids-limit", "8192"]));
+            assert!(argv.windows(2).any(|w| w == ["--cpus", "4.000"]));
+            assert!(argv.windows(2).any(|w| w == ["--blkio-weight", "500"]));
+            assert!(
+                argv.windows(2)
+                    .any(|w| w == ["--memory", &format!("{DEFAULT_CONTAINER_MEMORY_BYTES}b")])
+            );
+            assert!(!argv.iter().any(|a| a == "0:0" || a == "seccomp=unconfined"));
         }
+        assert!(
+            docker_argv
+                .windows(2)
+                .any(|w| w == ["--security-opt", "no-new-privileges:true"])
+        );
+        assert!(
+            !docker_argv
+                .windows(2)
+                .any(|w| w == ["--cap-add", "SYS_ADMIN"])
+        );
+        assert!(
+            podman_argv
+                .windows(2)
+                .any(|w| w == ["--cap-add", "SYS_ADMIN"])
+        );
+    }
 
+    #[test]
+    fn enforces_custom_seccomp_io_caps_and_refuses_root_uid() {
+        let mut opts = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
+        opts.isolation.identity.uid = 0;
+        assert!(
+            sample_launch(ContainerEngine::Docker)
+                .to_detached_run_argv_with_options(&opts)
+                .is_err()
+        );
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let sec_dir = PathBuf::from(format!("/tmp/xsim-sec-{nanos}"));
+        let profile = write_seccomp_profile(&sec_dir).unwrap();
+        let mut hardened = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
+        hardened.isolation.seccomp = ContainerSeccompPosture::CustomProfile(profile.clone());
+        hardened.resources.cgroup_parent = Some("xsim-fleet.slice".to_owned());
+        hardened.resources.io_limits.push(BlockIoDeviceLimit {
+            device: PathBuf::from("/dev/nvme0n1"),
+            read_bps: Some(100_000_000),
+            write_bps: Some(50_000_000),
+            read_iops: Some(2000),
+            write_iops: None,
+        });
+        let (_, argv) = sample_launch(ContainerEngine::Docker)
+            .to_detached_run_argv_with_options(&hardened)
+            .unwrap();
+        let sec_opt = format!("seccomp={}", profile.display());
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--security-opt", sec_opt.as_str()])
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--cgroup-parent", "xsim-fleet.slice"])
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--device-read-bps", "/dev/nvme0n1:100000000"])
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--device-write-bps", "/dev/nvme0n1:50000000"])
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--device-read-iops", "/dev/nvme0n1:2000"])
+        );
+        assert!(fs::remove_dir_all(&sec_dir).is_ok());
+    }
+
+    #[test]
+    fn parses_mountinfo_block_device_by_longest_prefix() {
+        let sample = "36 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n\
+                      98 36 259:5 / /var/lib/data rw,relatime shared:2 - ext4 /dev/nvme1n1p1 rw\n";
+        assert_eq!(
+            parse_mountinfo_block_device(sample, Path::new("/tmp/foo")),
+            Some(PathBuf::from("/dev/nvme0n1p2"))
+        );
+        assert_eq!(
+            parse_mountinfo_block_device(sample, Path::new("/var/lib/data/xsim")),
+            Some(PathBuf::from("/dev/nvme1n1p1"))
+        );
+    }
+
+    #[test]
+    fn builds_exec_spawn_argv_with_default_stdio() {
         let spawn_env = SpawnEnv {
             sim_label: "org.xsim.device.U.launchd_sim".to_owned(),
             overlay_darwin: "/Volumes/SystemRoot/var/lib/xsim/overlay".to_owned(),
