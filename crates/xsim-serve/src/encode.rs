@@ -4,10 +4,10 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::codec_ffi::jpeg::encode_with_libjpeg8;
-use crate::codec_ffi::{CodecPreference, H264BackendKind, InProcessH264Session};
-use crate::frame_store::RawFrame;
+use crate::codec_ffi::{CodecPreference, DEFAULT_H264_FPS, H264BackendKind, InProcessH264Session};
+use crate::frame_store::{FrameView, RawFrame};
 use crate::ingest::{XSIM_FRAME_BGRA, XSIM_FRAME_RGBA};
-use crate::jpeg::encode_baseline_jpeg;
+use crate::jpeg::encode_baseline_jpeg_view;
 
 const DEFAULT_JPEG_QUALITY: i32 = 82;
 
@@ -16,6 +16,14 @@ const DEFAULT_JPEG_QUALITY: i32 = 82;
 /// # Errors
 /// Returns an error when dimensions, pixel format, stride, or buffer size are invalid.
 pub fn tight_rgba_rows(frame: &RawFrame) -> Result<Vec<u8>, String> {
+    tight_rgba_rows_view(frame.as_view())
+}
+
+/// Borrowed-view variant of [`tight_rgba_rows`].
+///
+/// # Errors
+/// Same as [`tight_rgba_rows`].
+pub fn tight_rgba_rows_view(frame: FrameView<'_>) -> Result<Vec<u8>, String> {
     convert_pixel_rows(frame, true)
 }
 
@@ -24,6 +32,14 @@ pub fn tight_rgba_rows(frame: &RawFrame) -> Result<Vec<u8>, String> {
 /// # Errors
 /// Returns an error when dimensions, pixel format, stride, or buffer size are invalid.
 pub fn tight_bgra_rows(frame: &RawFrame) -> Result<Vec<u8>, String> {
+    tight_bgra_rows_view(frame.as_view())
+}
+
+/// Borrowed-view variant of [`tight_bgra_rows`].
+///
+/// # Errors
+/// Same as [`tight_bgra_rows`].
+pub fn tight_bgra_rows_view(frame: FrameView<'_>) -> Result<Vec<u8>, String> {
     convert_pixel_rows(frame, false)
 }
 
@@ -32,10 +48,18 @@ pub fn tight_bgra_rows(frame: &RawFrame) -> Result<Vec<u8>, String> {
 /// # Errors
 /// Returns an error when dimensions, pixel format, stride, or buffer size are invalid.
 pub fn tight_native_rows(frame: &RawFrame) -> Result<Vec<u8>, String> {
+    tight_native_rows_view(frame.as_view())
+}
+
+/// Borrowed-view variant of [`tight_native_rows`].
+///
+/// # Errors
+/// Same as [`tight_native_rows`].
+pub fn tight_native_rows_view(frame: FrameView<'_>) -> Result<Vec<u8>, String> {
     convert_pixel_rows(frame, frame.pixel_format == XSIM_FRAME_RGBA)
 }
 
-fn convert_pixel_rows(frame: &RawFrame, target_rgba: bool) -> Result<Vec<u8>, String> {
+fn convert_pixel_rows(frame: FrameView<'_>, target_rgba: bool) -> Result<Vec<u8>, String> {
     if frame.width == 0 || frame.height == 0 {
         return Err("frame dimensions must be non-zero".to_owned());
     }
@@ -92,7 +116,15 @@ fn convert_pixel_rows(frame: &RawFrame, target_rgba: bool) -> Result<Vec<u8>, St
 /// # Errors
 /// Returns an error on invalid pixel geometry or `png` encoding failure.
 pub fn encode_bgra_to_png(frame: &RawFrame) -> Result<Vec<u8>, String> {
-    let rgba = tight_rgba_rows(frame)?;
+    encode_bgra_to_png_view(frame.as_view())
+}
+
+/// Borrowed-view variant of [`encode_bgra_to_png`].
+///
+/// # Errors
+/// Same as [`encode_bgra_to_png`].
+pub fn encode_bgra_to_png_view(frame: FrameView<'_>) -> Result<Vec<u8>, String> {
+    let rgba = tight_rgba_rows_view(frame)?;
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, frame.width, frame.height);
@@ -116,8 +148,19 @@ pub fn encode_bgra_to_png(frame: &RawFrame) -> Result<Vec<u8>, String> {
 ///
 /// # Errors
 /// Returns an error if pixel conversion fails.
-pub fn encode_bgra_to_jpeg(frame: &RawFrame, _ffmpeg_bin: &Path) -> Result<Vec<u8>, String> {
-    let tight = tight_native_rows(frame)?;
+pub fn encode_bgra_to_jpeg(frame: &RawFrame, ffmpeg_bin: &Path) -> Result<Vec<u8>, String> {
+    encode_bgra_to_jpeg_view(frame.as_view(), ffmpeg_bin)
+}
+
+/// Borrowed-view variant of [`encode_bgra_to_jpeg`].
+///
+/// # Errors
+/// Returns an error if pixel conversion fails.
+pub fn encode_bgra_to_jpeg_view(
+    frame: FrameView<'_>,
+    _ffmpeg_bin: &Path,
+) -> Result<Vec<u8>, String> {
+    let tight = tight_native_rows_view(frame)?;
     let is_rgba = frame.pixel_format == XSIM_FRAME_RGBA;
     if let Ok(turbo) = encode_with_libjpeg8(
         &tight,
@@ -128,7 +171,7 @@ pub fn encode_bgra_to_jpeg(frame: &RawFrame, _ffmpeg_bin: &Path) -> Result<Vec<u
     ) {
         return Ok(turbo);
     }
-    encode_baseline_jpeg(frame, &tight)
+    encode_baseline_jpeg_view(frame, &tight)
 }
 
 /// Encode one raw framebuffer using strictly the pure-Rust baseline `JPEG` encoder.
@@ -136,14 +179,23 @@ pub fn encode_bgra_to_jpeg(frame: &RawFrame, _ffmpeg_bin: &Path) -> Result<Vec<u
 /// # Errors
 /// Returns an error on invalid geometry or dimensions exceeding `u16::MAX`.
 pub fn encode_bgra_to_jpeg_pure(frame: &RawFrame) -> Result<Vec<u8>, String> {
-    let tight = tight_native_rows(frame)?;
-    encode_baseline_jpeg(frame, &tight)
+    encode_bgra_to_jpeg_pure_view(frame.as_view())
+}
+
+/// Borrowed-view variant of [`encode_bgra_to_jpeg_pure`].
+///
+/// # Errors
+/// Same as [`encode_bgra_to_jpeg_pure`].
+pub fn encode_bgra_to_jpeg_pure_view(frame: FrameView<'_>) -> Result<Vec<u8>, String> {
+    let tight = tight_native_rows_view(frame)?;
+    encode_baseline_jpeg_view(frame, &tight)
 }
 
 /// Stateful in-process `H.264` encoder (`NVENC -> VA-API -> OpenH264`) emitting `AVCC` packets.
 #[derive(Debug)]
 pub struct H264StreamEncoder {
     preference: CodecPreference,
+    target_fps: u32,
     session: Option<ActiveH264Session>,
 }
 
@@ -164,8 +216,15 @@ impl H264StreamEncoder {
     /// Create an in-process `H.264` encoder with an explicit backend cascade preference.
     #[must_use]
     pub const fn with_preference(preference: CodecPreference) -> Self {
+        Self::with_preference_and_fps(preference, DEFAULT_H264_FPS)
+    }
+
+    /// Create an in-process `H.264` encoder targeting `target_fps` (matches display refresh).
+    #[must_use]
+    pub const fn with_preference_and_fps(preference: CodecPreference, target_fps: u32) -> Self {
         Self {
             preference,
+            target_fps,
             session: None,
         }
     }
@@ -181,7 +240,15 @@ impl H264StreamEncoder {
     /// # Errors
     /// Returns an error if no in-process codec is available or native encoding fails.
     pub fn encode_frame(&mut self, frame: &RawFrame) -> Result<Vec<u8>, String> {
-        self.encode_frame_with_idr(frame, false)
+        self.encode_frame_with_idr_view(frame.as_view(), false)
+    }
+
+    /// Borrowed-view variant of [`Self::encode_frame`].
+    ///
+    /// # Errors
+    /// Returns an error if no in-process codec is available or native encoding fails.
+    pub fn encode_frame_view(&mut self, frame: FrameView<'_>) -> Result<Vec<u8>, String> {
+        self.encode_frame_with_idr_view(frame, false)
     }
 
     /// Encode one frame with an optional keyframe (`IDR`) request.
@@ -193,6 +260,18 @@ impl H264StreamEncoder {
         frame: &RawFrame,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
+        self.encode_frame_with_idr_view(frame.as_view(), force_idr)
+    }
+
+    /// Borrowed-view variant of [`Self::encode_frame_with_idr`].
+    ///
+    /// # Errors
+    /// Returns an error if no in-process codec is available or native encoding fails.
+    pub fn encode_frame_with_idr_view(
+        &mut self,
+        frame: FrameView<'_>,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         let needs_restart = self
             .session
             .as_ref()
@@ -200,7 +279,12 @@ impl H264StreamEncoder {
         let first_frame = needs_restart;
         if needs_restart {
             self.session = None;
-            let codec = InProcessH264Session::open(frame.width, frame.height, self.preference)?;
+            let codec = InProcessH264Session::open_with_fps(
+                frame.width,
+                frame.height,
+                self.preference,
+                self.target_fps,
+            )?;
             self.session = Some(ActiveH264Session {
                 width: frame.width,
                 height: frame.height,
@@ -213,7 +297,7 @@ impl H264StreamEncoder {
         };
         let annexb = active
             .codec
-            .encode_annexb(frame, force_idr || first_frame)?;
+            .encode_annexb_view(frame, force_idr || first_frame)?;
         annexb_to_avcc(&annexb)
     }
 }
