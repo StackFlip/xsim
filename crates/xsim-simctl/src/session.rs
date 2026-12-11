@@ -2312,6 +2312,36 @@ pub fn spawn_in_device(
     spawn_in_device_with_env(record, binary, args, &BTreeMap::new())
 }
 
+/// Exit code of `bootstrap-runtime-launch` when its `SIGALRM` watchdog fires.
+pub const BOOTSTRAP_LAUNCH_TIMEOUT_EXIT: i32 = 124;
+
+/// Env key read by `bootstrap-runtime-launch` for its watchdog (`10..=900` seconds).
+pub const BOOTSTRAP_LAUNCH_TIMEOUT_ENV: &str = "XSIM_BOOTSTRAP_LAUNCH_TIMEOUT_SECS";
+
+/// Env key read by `xsim-appctl install` for each `MIInstallerClient` wait (`10..=900` seconds).
+pub const APPCTL_INSTALL_TIMEOUT_ENV: &str = "XSIM_APPCTL_INSTALL_TIMEOUT_SECS";
+
+/// Watchdog seconds for `simctl install`: large bundles take minutes in guest `installd`.
+pub const INSTALL_LAUNCH_TIMEOUT_SECS: u32 = 600;
+
+/// Per-attempt `MIInstallerClient` wait seconds for `simctl install`.
+pub const INSTALL_APPCTL_WAIT_SECS: u32 = 300;
+
+/// Child environment applied to the `install` appctl spawn.
+#[must_use]
+pub fn install_child_env() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (
+            BOOTSTRAP_LAUNCH_TIMEOUT_ENV.to_owned(),
+            INSTALL_LAUNCH_TIMEOUT_SECS.to_string(),
+        ),
+        (
+            APPCTL_INSTALL_TIMEOUT_ENV.to_owned(),
+            INSTALL_APPCTL_WAIT_SECS.to_string(),
+        ),
+    ])
+}
+
 /// Spawn `binary [args...]` inside `launchd_sim` forwarding `child_env` variables.
 ///
 /// # Errors
@@ -2366,11 +2396,33 @@ pub fn spawn_in_device_with_env(
 
     let output = res?;
     let exit_code = output.status.code().unwrap_or(1);
-    if exit_code == 78 && child_stderr.is_empty() {
-        let diag = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        return Ok((exit_code, child_stdout, format!("{diag}\n")));
-    }
+    let diag = String::from_utf8_lossy(&output.stdout).into_owned();
+    let child_stderr = merge_launcher_diag(exit_code, &diag, &child_stderr);
     Ok((exit_code, child_stdout, child_stderr))
+}
+
+/// Combine the launcher's own diagnostic with the child's stderr.
+///
+/// Exit `124` (watchdog) always appends the launcher diagnostic so the timeout cause is never
+/// lost behind child output; exit `78` only substitutes it when the child wrote nothing.
+#[must_use]
+pub fn merge_launcher_diag(exit_code: i32, launcher_stdout: &str, child_stderr: &str) -> String {
+    let diag = launcher_stdout.trim();
+    if exit_code == BOOTSTRAP_LAUNCH_TIMEOUT_EXIT {
+        if child_stderr.is_empty() {
+            return format!("{diag}\n");
+        }
+        let sep = if child_stderr.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        return format!("{child_stderr}{sep}{diag}\n");
+    }
+    if exit_code == 78 && child_stderr.is_empty() {
+        return format!("{diag}\n");
+    }
+    child_stderr.to_owned()
 }
 
 /// Launch an installed/system iOS app bundle inside the running simulator and return its guest PID.
@@ -2545,7 +2597,27 @@ pub fn install_app(
 fn install_bundle_on_host(bundle_root: &Path, app_path: &Path, dest: &Path) -> Result<(), String> {
     fs::create_dir_all(bundle_root)
         .map_err(|e| format!("create_dir_all `{}` failed: {e}", bundle_root.display()))?;
+    if let Some(parent) = dest.parent()
+        && fs::create_dir_all(parent).is_ok()
+        && reflink_copy_bundle(app_path, parent)
+    {
+        return Ok(());
+    }
+    // Partial reflink output must not leak into the plain-copy fallback.
+    drop(fs::remove_dir_all(dest));
     copy_dir_recursive(app_path, dest)
+}
+
+/// Copy-on-write clone `app_path` into `dest_parent` (`cp --reflink=auto` degrades to a
+/// normal copy when the filesystem lacks reflink support; never hardlinks, so the guest
+/// installer cannot mutate the user's source bundle).
+fn reflink_copy_bundle(app_path: &Path, dest_parent: &Path) -> bool {
+    Command::new("cp")
+        .args(["-R", "--reflink=auto", "--preserve=mode,timestamps"])
+        .arg(app_path)
+        .arg(dest_parent)
+        .output()
+        .is_ok_and(|out| out.status.success())
 }
 
 fn podman_install_bundle(
@@ -2914,6 +2986,65 @@ fn now_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_launcher_diag_cases() {
+        assert_eq!(merge_launcher_diag(124, "timed out", ""), "timed out\n");
+        assert_eq!(
+            merge_launcher_diag(124, "timed out", "try=1 err\n"),
+            "try=1 err\ntimed out\n"
+        );
+        assert_eq!(merge_launcher_diag(124, "timed out", "x"), "x\ntimed out\n");
+        assert_eq!(merge_launcher_diag(78, "diag", ""), "diag\n");
+        assert_eq!(merge_launcher_diag(78, "diag", "child"), "child");
+        assert_eq!(merge_launcher_diag(0, "diag", "child"), "child");
+    }
+
+    #[test]
+    fn install_child_env_timeouts_are_in_range_and_ordered() {
+        let env = install_child_env();
+        let watchdog: u32 = env[BOOTSTRAP_LAUNCH_TIMEOUT_ENV].parse().unwrap_or(0);
+        let wait: u32 = env[APPCTL_INSTALL_TIMEOUT_ENV].parse().unwrap_or(0);
+        assert!((10..=900).contains(&watchdog));
+        assert!((10..=900).contains(&wait));
+        assert!(
+            watchdog > 120,
+            "install watchdog must exceed the old 120s alarm"
+        );
+        assert!(wait <= watchdog);
+        assert_eq!(BOOTSTRAP_LAUNCH_TIMEOUT_EXIT, 124);
+    }
+
+    #[test]
+    fn stage_bundle_copies_contents_and_leaves_source_intact() {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-stage-{}", now_nanos()));
+        let app = root.join("src/My.app");
+        assert!(fs::create_dir_all(app.join("Frameworks")).is_ok());
+        assert!(fs::write(app.join("Info.plist"), b"plist").is_ok());
+        assert!(fs::write(app.join("Frameworks/lib.bin"), b"binary").is_ok());
+        let data = root.join("data");
+        let staged = stage_bundle_for_appctl(&data, &app, ContainerEngine::Docker);
+        let (stage_dir, darwin) = staged.unwrap_or_default();
+        assert!(darwin.ends_with("/My.app"));
+        assert_eq!(
+            fs::read(stage_dir.join("My.app/Frameworks/lib.bin")).unwrap_or_default(),
+            b"binary"
+        );
+        assert_eq!(
+            fs::read(app.join("Info.plist")).unwrap_or_default(),
+            b"plist"
+        );
+        drop(fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn stage_bundle_rejects_non_app_paths() {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-stage-bad-{}", now_nanos()));
+        assert!(fs::create_dir_all(root.join("NotAnApp")).is_ok());
+        let res = stage_bundle_for_appctl(&root, &root.join("NotAnApp"), ContainerEngine::Docker);
+        assert!(res.is_err());
+        drop(fs::remove_dir_all(&root));
+    }
 
     #[test]
     fn remove_dir_tree_removes_nested_dirs_and_allows_missing_paths() {
