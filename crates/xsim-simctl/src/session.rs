@@ -2384,11 +2384,33 @@ pub fn spawn_in_device_with_env(
 
     let output = res?;
     let exit_code = output.status.code().unwrap_or(1);
-    if (exit_code == 78 || exit_code == BOOTSTRAP_LAUNCH_TIMEOUT_EXIT) && child_stderr.is_empty() {
-        let diag = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        return Ok((exit_code, child_stdout, format!("{diag}\n")));
-    }
+    let diag = String::from_utf8_lossy(&output.stdout).into_owned();
+    let child_stderr = merge_launcher_diag(exit_code, &diag, &child_stderr);
     Ok((exit_code, child_stdout, child_stderr))
+}
+
+/// Combine the launcher's own diagnostic with the child's stderr.
+///
+/// Exit `124` (watchdog) always appends the launcher diagnostic so the timeout cause is never
+/// lost behind child output; exit `78` only substitutes it when the child wrote nothing.
+#[must_use]
+pub fn merge_launcher_diag(exit_code: i32, launcher_stdout: &str, child_stderr: &str) -> String {
+    let diag = launcher_stdout.trim();
+    if exit_code == BOOTSTRAP_LAUNCH_TIMEOUT_EXIT {
+        if child_stderr.is_empty() {
+            return format!("{diag}\n");
+        }
+        let sep = if child_stderr.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        return format!("{child_stderr}{sep}{diag}\n");
+    }
+    if exit_code == 78 && child_stderr.is_empty() {
+        return format!("{diag}\n");
+    }
+    child_stderr.to_owned()
 }
 
 /// Launch an installed/system iOS app bundle inside the running simulator and return its guest PID.
@@ -2952,6 +2974,19 @@ fn now_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_launcher_diag_cases() {
+        assert_eq!(merge_launcher_diag(124, "timed out", ""), "timed out\n");
+        assert_eq!(
+            merge_launcher_diag(124, "timed out", "try=1 err\n"),
+            "try=1 err\ntimed out\n"
+        );
+        assert_eq!(merge_launcher_diag(124, "timed out", "x"), "x\ntimed out\n");
+        assert_eq!(merge_launcher_diag(78, "diag", ""), "diag\n");
+        assert_eq!(merge_launcher_diag(78, "diag", "child"), "child");
+        assert_eq!(merge_launcher_diag(0, "diag", "child"), "child");
+    }
 
     #[test]
     fn install_child_env_timeouts_are_in_range_and_ordered() {

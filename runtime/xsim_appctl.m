@@ -91,7 +91,11 @@ static id build_install_options(NSString *bid) {
 
 static int64_t install_wait_secs(void) {
     const char *raw = getenv("XSIM_APPCTL_INSTALL_TIMEOUT_SECS");
-    long v = raw ? strtol(raw, NULL, 10) : 300;
+    char *end = NULL;
+    long v = raw ? strtol(raw, &end, 10) : 300;
+    if (raw && (end == raw || *end != '\0')) {
+        v = 300;
+    }
     if (v < 10 || v > 900) {
         v = 300;
     }
