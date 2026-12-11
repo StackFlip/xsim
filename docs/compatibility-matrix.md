@@ -1,8 +1,8 @@
 # xsim Compatibility Matrix (iOS 26.5)
 
-- **Generated:** `1970-01-01T00:00:00Z`
-- **Milestone:** `Stage 4.3 (Complete)`
-- **Contract:** [ADR-0004](adr/0004-two-tier-boot-and-three-tier-compatibility-contract.md)
+- **Generated:** `1970-01-01T00:00:00Z` (Stage 4.3 scan snapshot; continuously verified via [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) & [`.github/workflows/oci-multiarch-smoke.yml`](../.github/workflows/oci-multiarch-smoke.yml))
+- **Milestone:** `Stage 4.3 (Complete) — Reconciled with Stage H (M2 Folding, -O2 & Source Provenance)`
+- **Contract:** [ADR-0004](adr/0004-two-tier-boot-and-three-tier-compatibility-contract.md) & [ADR-0001](adr/0001-product-scope-simctl-parity-and-licensing.md)
 
 ## 5-Part Guarantee Status
 
@@ -25,6 +25,9 @@
 | dyld Shared Cache Images (2716) | 2716 | 2716 | - | 70 | 0 |
 
 Metrics: `2827` Mach-O binaries scanned, `53` Mach traps (`64` referenced), `18` `IOSurface.Remote` methods, `21` Metal RPC ops + `85` command-buffer opcodes, `70` IOKit symbols.
+
+> [!NOTE]
+> **Stage H M2 Folding & `simctl` Reconciliation:** The `51` syscall adapters originally compiled out-of-tree under `adapters/kernel/` have been folded directly into `darling-xnu` (`darling/src/libsystem_kernel/emulation/xsim/`, pinned in [`pins/forks.toml`](../pins/forks.toml)). [`adapters/MANIFEST.toml`](../adapters/MANIFEST.toml) now tracks `57` source-only display/kernel-interpose/networking adapters (`0` `.S` trampolines, `0` opaque binaries), and `simctl` `openurl`, `terminate`, `recordVideo`, `prewarm`, `standby`, and `template` lifecycle subcommands are implemented in `xsim-simctl` ([ADR-0001](adr/0001-product-scope-simctl-parity-and-licensing.md)).
 
 ## Per-Op XNU Contract Suites
 

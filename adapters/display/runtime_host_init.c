@@ -28,6 +28,7 @@ static int equal(const char *a, const char *b)
     return *a == *b;
 }
 
+#if defined(__x86_64__)
 static int segname_equals(const unsigned char *seg, const char *expected)
 {
     size_t i = 0;
@@ -36,6 +37,7 @@ static int segname_equals(const unsigned char *seg, const char *expected)
     }
     return expected[i] == 0 && (i == 16 || seg[i] == 0);
 }
+#endif
 
 /* Verify Apple's original libxpc.dylib UUID and bootstrap_look_up preamble
  * across both standalone (__TEXT.vmaddr=0) and dyld_sim shared-cache
@@ -43,6 +45,7 @@ static int segname_equals(const unsigned char *seg, const char *expected)
 int xsim_runtime_host_check_xpc_lookup_gate(const void *base, const unsigned char **lookup_out)
 {
     if (lookup_out) *lookup_out = 0;
+#if defined(__x86_64__)
     if (!base) return -1;
     const uint32_t *header = base;
     if (header[0] != 0xfeedfacfu || header[1] != 0x01000007u ||
@@ -106,6 +109,10 @@ int xsim_runtime_host_check_xpc_lookup_gate(const void *base, const unsigned cha
 
     if (lookup_out) *lookup_out = lookup;
     return 0;
+#else
+    (void)base;
+    return -1;
+#endif
 }
 
 int xsim_runtime_host_initialize(void)
@@ -172,10 +179,15 @@ int xsim_runtime_host_initialize(void)
     set_sfb = sfb ? dlsym(sfb, "_SFBSetServerPort") : 0;
     uint32_t (*get_sfb)(void) = sfb ? dlsym(sfb, "_SFBGetServerPort") : 0;
     struct xsim_dl_info sfb_info = {0};
+#if defined(__x86_64__)
     if (!set_sfb || !get_sfb || !dladdr(set_sfb, &sfb_info) ||
         !xsim_apple_image_uuid(set_sfb, "2558e10ed0373bedabcdf81a7285e6c9") ||
         (uintptr_t)set_sfb - (uintptr_t)sfb_info.base != 0x9533 ||
         (uintptr_t)get_sfb - (uintptr_t)sfb_info.base != 0x95a0) { result = 45; goto done; }
+#else
+    (void)sfb_info;
+    result = 45; goto done;
+#endif
     phase = "actual_sfb_host_lookup";
     result = xsim_bootstrap_legacy_lookup(parent, "com.apple.CoreSimulator.SimFramebufferServer", &server);
     if (result || !server) { if (!result) result = 15; goto done; }

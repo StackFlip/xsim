@@ -4,8 +4,15 @@
 #include <stddef.h>
 struct xsim_dl_info { const char *path; void *base; const char *symbol; void *address; };
 extern int dladdr(const void *, struct xsim_dl_info *);
+#if defined(__x86_64__)
+#define XSIM_APPLE_IMAGE_CPUTYPE 0x01000007u
+#elif defined(__aarch64__) || defined(__arm64__)
+#define XSIM_APPLE_IMAGE_CPUTYPE 0x0100000cu
+#else
+#error "Unsupported Mach-O CPU architecture"
+#endif
 /* Only image identity is read here. No private object layout is assumed. */
-static int xsim_apple_image_uuid(const void *symbol, const char *expected)
+static inline int xsim_apple_image_uuid(const void *symbol, const char *expected)
 {
     struct xsim_dl_info info = {0};
     if (!symbol || !dladdr(symbol, &info) || !expected) return 0;
@@ -13,7 +20,7 @@ static int xsim_apple_image_uuid(const void *symbol, const char *expected)
     while (length < 33 && expected[length]) ++length;
     if (length != 32) return 0;
     const uint32_t *header = info.base;
-    if (!header || header[0] != 0xfeedfacf || header[1] != 0x01000007 ||
+    if (!header || header[0] != 0xfeedfacf || header[1] != XSIM_APPLE_IMAGE_CPUTYPE ||
         header[4] > 256 || header[5] > 1048576) return 0;
     const unsigned char *cursor = (const void *)(header + 8);
     const unsigned char *end = cursor + header[5];

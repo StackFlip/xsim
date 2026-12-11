@@ -1,4 +1,4 @@
-/* Host Linux /var/run/mDNSResponder IPC bridge for iOS 26.5 Simulator (x86_64). */
+/* Host Linux /var/run/mDNSResponder IPC bridge for iOS Simulator (x86_64 / arm64). */
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
 

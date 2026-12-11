@@ -33,6 +33,7 @@ void xsim_hid_host_clear_parent_port(void)
 }
 static int checked_caller(void *caller)
 {
+#if defined(__x86_64__)
     struct xsim_dl_info info={0};
     static const unsigned char gate[]={0xe8,0xa7,0x90,0,0,0x85,0xc0,0x0f,0x85,0x67,2,0,0};
     if(!dladdr(caller,&info) || (uintptr_t)caller-(uintptr_t)info.base!=0x5589 ||
@@ -40,6 +41,10 @@ static int checked_caller(void *caller)
     const unsigned char *entry=(const unsigned char *)info.base+0x5584;
     for(unsigned i=0;i<sizeof(gate);++i) if(entry[i]!=gate[i]) return 0;
     return 1;
+#else
+    (void)caller;
+    return 0;
+#endif
 }
 static int lookup_registration(uint32_t bootstrap,const char *name,uint32_t *port)
 {

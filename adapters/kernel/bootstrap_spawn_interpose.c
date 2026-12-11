@@ -10,6 +10,7 @@ struct image_info {const char *path;void *base;const char *symbol;void *address;
 extern int dladdr(const void *,struct image_info *);
 static int caller(const void *address,size_t offset,const unsigned char *bytes,size_t length)
 {
+#if defined(__x86_64__)
     struct image_info info={0};if(!dladdr(address,&info)||!info.base)return 0;
     const unsigned char *base=info.base;
     if((const unsigned char *)address!=base+offset||*(const uint32_t *)base!=0xfeedfacfU)return 0;
@@ -24,6 +25,10 @@ static int caller(const void *address,size_t offset,const unsigned char *bytes,s
     if(!uuid||offset<length)return 0;
     for(size_t i=0;i<length;i++)if(base[offset-length+i]!=bytes[i])return 0;
     return 1;
+#else
+    (void)address; (void)offset; (void)bytes; (void)length;
+    return 0;
+#endif
 }
 static int spawn(int *,const char *,const void *,const void *,char *const *,char *const *);
 static int special(void *,uint32_t,int);

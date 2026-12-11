@@ -1,92 +1,103 @@
 #!/usr/bin/env python3
-"""Compile runtime-independent StackFlip XSim C/ASM/ObjC adapters cleanly."""
+"""Compile StackFlip XSim adapters from source cleanly with multi-arch & provenance checks."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import re
+import platform
 import shutil
 import struct
 import subprocess
 import sys
+import tomllib
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
-KQUEUE_PUBLIC_SYMBOLS = (
-    "kqueue_impl",
-    "kevent_impl",
-    "kevent64_impl",
-    "kqueue_close",
-    "kqueue_closed_fd",
-    "kqueue_dup",
-    "kqueue_atfork",
-)
-
-SOURCE_BINDING_MAP: dict[str, str] = {
-    "XSIM_VCHROOT_POINTER_DELTA": "xsim_raw_vchroot_expand",
-    "XSIM_ATFD_POINTER_DELTA": "xsim_raw_atfd",
-    "XSIM_UNEXPAND_POINTER_DELTA": "xsim_raw_vchroot_unexpand",
-    "XSIM_GETATTRLISTAT_POINTER_DELTA": "xsim_raw_sys_getattrlistat",
-    "XSIM_FGETATTRLIST_POINTER_DELTA": "xsim_raw_sys_fgetattrlist",
-    "XSIM_ERRNO_POINTER_DELTA": "xsim_raw_errno_linux_to_bsd",
-    "XSIM_ERRNO_DELTA": "xsim_raw_errno_linux_to_bsd",
-    "XSIM_VOUCHER_POINTER_DELTA": "xsim_raw__libkernel_voucher_functions",
-    "XSIM_PLATFORM_PFZ_POINTER_DELTA": "xsim_raw_pfz_setup",
-    "XSIM_PLATFORM_UNFAIR_LOCK_POINTER_DELTA": "xsim_platform_unfair_lock",
-    "XSIM_PLATFORM_UNFAIR_UNLOCK_POINTER_DELTA": "xsim_platform_unfair_unlock",
-    "XSIM_ULOCK_WAIT_DELTA": "xsim_raw_sys_ulock_wait",
-    "XSIM_ULOCK_WAKE_DELTA": "xsim_raw_sys_ulock_wake",
-    "XSIM_PROC_INFO_POINTER_DELTA": "sys_proc_info",
-    "XSIM_PROC_INFO_CONTINUATION": "xsim_proc_info_continuation",
-    "XSIM_BSDTHREAD_CREATE_POINTER_DELTA": "xsim_raw_sys_bsdthread_create",
-    "XSIM_SYSCTL_POINTER_DELTA": "xsim_raw_sys_sysctlbyname",
-    "XSIM_SYSCTL_MIB_POINTER_DELTA": "xsim_raw_sys_sysctl",
-    "XSIM_SYS_POSIX_SPAWN_POINTER_DELTA": "xsim_raw_sys_posix_spawn",
-    "XSIM_VM_DEALLOCATE_MIG_DELTA": "xsim_raw__kernelrpc_mach_vm_deallocate",
-    "XSIM_AF_EXPAND": "xsim_raw_vchroot_expand",
-    "XSIM_AF_UNEXPAND": "xsim_raw_vchroot_unexpand",
-    "XSIM_AF_ATFD": "xsim_raw_atfd",
-    "XSIM_AF_ERRNO": "xsim_raw_errno_linux_to_bsd",
-    "XSIM_AF_CANCELED": "xsim_raw_sys_pthread_canceled",
-    "XSIM_AF_BIND": "xsim_raw_sys_bind",
-    "XSIM_AF_CONNECT": "xsim_raw_sys_connect_nocancel",
-    "XSIM_AF_GETSOCKNAME": "xsim_raw_sys_getsockname",
-    "XSIM_AF_GETPEERNAME": "xsim_raw_sys_getpeername",
-    "XSIM_AF_ACCEPT": "xsim_raw_sys_accept_nocancel",
-    "XSIM_AF_SENDTO": "xsim_raw_sys_sendto_nocancel",
-    "XSIM_AF_RECVFROM": "xsim_raw_sys_recvfrom_nocancel",
-    "XSIM_AF_SENDMSG": "xsim_raw_sys_sendmsg_nocancel",
-    "XSIM_AF_RECVMSG": "xsim_raw_sys_recvmsg_nocancel",
-    "XSIM_AF_FLAGS": "xsim_raw_msgflags_bsd_to_linux",
-}
-
-MACOS_HOST_CFLAGS = (
-    "clang-19",
-    "--target=x86_64-apple-macos11.0",
-    "-std=c11",
-    "-ffreestanding",
-    "-fPIC",
-    "-O2",
-    "-Wall",
-    "-Wextra",
-    "-Werror",
-    "-fno-stack-protector",
-)
-
-SIM_CFLAGS = (
-    "clang-19",
-    "--target=x86_64-apple-ios26.5-simulator",
-    "-ffreestanding",
-    "-O2",
-    "-Wall",
-    "-Wextra",
-    "-Werror",
-    "-fno-stack-protector",
-)
-
 LD64_LLD = "/usr/lib/llvm-19/bin/ld64.lld"
+
+BANNED_SOURCE_SUFFIXES = frozenset({".S", ".s", ".dylib", ".so", ".o", ".a"})
+BINARY_HEADER_MAGICS = (
+    b"\xcf\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xce",
+    b"\xca\xfe\xba\xbe",
+    b"\x7fELF",
+)
+
+MACHO_CPU_X86_64 = 0x01000007
+MACHO_CPU_ARM64 = 0x0100000C
+SUPPORTED_MACHO_CPUS = frozenset({MACHO_CPU_X86_64, MACHO_CPU_ARM64})
+
+
+@dataclass(frozen=True)
+class ArchSpec:
+    """Target architecture parameters for Mach-O adapters and Linux bridges."""
+
+    name: str
+    macho_arch: str
+    cpu_type: int
+    macos_target: str
+    ios_sim_target: str
+    tapi_sim_target: str
+    elf_machine: int
+    page_size: int
+    metal_server_cflags: tuple[str, ...]
+
+    def macos_cflags(self) -> tuple[str, ...]:
+        return (
+            "clang-19",
+            f"--target={self.macos_target}",
+            "-std=c11",
+            "-ffreestanding",
+            "-fPIC",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fno-stack-protector",
+        )
+
+    def sim_cflags(self) -> tuple[str, ...]:
+        return (
+            "clang-19",
+            f"--target={self.ios_sim_target}",
+            "-ffreestanding",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fno-stack-protector",
+        )
+
+
+ARCH_SPECS: dict[str, ArchSpec] = {
+    "x86_64": ArchSpec(
+        name="x86_64",
+        macho_arch="x86_64",
+        cpu_type=MACHO_CPU_X86_64,
+        macos_target="x86_64-apple-macos11.0",
+        ios_sim_target="x86_64-apple-ios26.5-simulator",
+        tapi_sim_target="x86_64-ios-simulator",
+        elf_machine=62,
+        page_size=4096,
+        metal_server_cflags=("-msse4.2",),
+    ),
+    "arm64": ArchSpec(
+        name="arm64",
+        macho_arch="arm64",
+        cpu_type=MACHO_CPU_ARM64,
+        macos_target="arm64-apple-macos11.0",
+        ios_sim_target="arm64-apple-ios26.5-simulator",
+        tapi_sim_target="arm64-ios-simulator",
+        elf_machine=183,
+        page_size=16384,
+        metal_server_cflags=(),
+    ),
+}
 
 
 def sha256_file(path: Path) -> str:
@@ -104,17 +115,70 @@ def run_checked(cmd: Sequence[str | Path], *, cwd: Path | None = None) -> None:
     subprocess.run(argv, cwd=cwd, check=True)
 
 
+def verify_adapter_sources(adapters_dir: Path) -> tuple[str, dict[str, str]]:
+    """Enforce zero opaque Mach-O/ELF binaries or ASM shims under adapters/ and verify MANIFEST.toml."""
+    manifest_path = adapters_dir / "MANIFEST.toml"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"missing adapter manifest: {manifest_path}")
+    manifest_sha256 = sha256_file(manifest_path)
+
+    with manifest_path.open("rb") as handle:
+        doc = tomllib.load(handle)
+    if doc.get("schema_version") != 1:
+        raise ValueError(f"unsupported adapters/MANIFEST.toml schema_version: {doc.get('schema_version')!r}")
+
+    recorded: dict[str, str] = {}
+    for entry in doc.get("files", []):
+        rel = str(entry["path"])
+        group = str(entry["group"])
+        expected_sha = str(entry["sha256"])
+        if not rel.startswith(f"{group}/") or ".." in Path(rel).parts:
+            raise ValueError(f"invalid adapter manifest path {rel!r} for group {group!r}")
+        if rel in recorded:
+            raise ValueError(f"duplicate adapter manifest entry: {rel}")
+        recorded[rel] = expected_sha
+
+    on_disk: dict[str, str] = {}
+    for group in ("display", "kernel", "networking"):
+        group_dir = adapters_dir / group
+        if not group_dir.is_dir():
+            raise FileNotFoundError(f"missing adapter group directory: {group_dir}")
+        for path in sorted(group_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(adapters_dir).as_posix()
+            if path.suffix in BANNED_SOURCE_SUFFIXES:
+                raise RuntimeError(f"disallowed binary or assembly artifact under adapters/: {rel}")
+            head = path.read_bytes()[:4]
+            if head in BINARY_HEADER_MAGICS:
+                raise RuntimeError(f"opaque binary magic {head.hex()} found in adapters/: {rel}")
+            actual_sha = sha256_file(path)
+            if rel not in recorded:
+                raise RuntimeError(f"unlisted adapter source not pinned in MANIFEST.toml: {rel}")
+            if recorded[rel] != actual_sha:
+                raise RuntimeError(f"SHA-256 mismatch for {rel}: expected {recorded[rel]}, got {actual_sha}")
+            on_disk[rel] = actual_sha
+
+    missing = sorted(set(recorded) - set(on_disk))
+    if missing:
+        raise RuntimeError(f"MANIFEST.toml lists missing files on disk: {missing}")
+    return manifest_sha256, on_disk
+
+
 def set_macho_platform(
     path: Path,
-    platform: int,
+    platform_id: int,
     minos: int = 0x0D0000,
     sdk: int = 0x0D0000,
+    expected_cpu: int | None = None,
 ) -> None:
-    """Rewrite LC_BUILD_VERSION / platform load commands on our Mach-O binaries."""
+    """Rewrite LC_BUILD_VERSION / platform load commands on x86_64 or arm64 Mach-O binaries."""
     data = bytearray(path.read_bytes())
     magic, cpu, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", data, 0)
-    if magic != 0xFEEDFACF or cpu != 0x01000007:
-        raise ValueError(f"{path} is not x86_64 Mach-O (magic={magic:#x}, cpu={cpu:#x})")
+    if magic != 0xFEEDFACF or cpu not in SUPPORTED_MACHO_CPUS:
+        raise ValueError(f"{path} is not a 64-bit x86_64/arm64 Mach-O (magic={magic:#x}, cpu={cpu:#x})")
+    if expected_cpu is not None and cpu != expected_cpu:
+        raise ValueError(f"{path} Mach-O CPU {cpu:#x} != expected {expected_cpu:#x}")
 
     platform_commands = {0x24, 0x25, 0x2F, 0x30, 0x32}
     kept: list[bytes] = []
@@ -130,7 +194,7 @@ def set_macho_platform(
             kept.append(bytes(data[cursor : cursor + cmdsize]))
         cursor += cmdsize
 
-    build_version = struct.pack("<6I", 0x32, 24, platform, minos, sdk, 0)
+    build_version = struct.pack("<6I", 0x32, 24, platform_id, minos, sdk, 0)
     new_cmds = b"".join(kept) + build_version
     span = max(sizeofcmds, len(new_cmds))
     if len(new_cmds) > sizeofcmds and any(data[32 + sizeofcmds : 32 + len(new_cmds)]):
@@ -138,79 +202,6 @@ def set_macho_platform(
     data[32 : 32 + span] = new_cmds.ljust(span, b"\x00")
     struct.pack_into("<II", data, 16, len(kept) + 1, len(new_cmds))
     path.write_bytes(data)
-
-
-def rewrite_kernel_source_bindings(filename: str, src_text: str) -> str:
-    """Convert raw pointer-delta expressions to direct source-bound extern symbols."""
-    if filename == "anonymous_vm_forward.S":
-        return ".text\n"
-
-    before = src_text
-    out = src_text
-
-    if filename == "afunix.c":
-        decls = "".join(
-            f"extern void {target}(void);\n#define {key} {target}\n"
-            for key, target in SOURCE_BINDING_MAP.items()
-            if key.startswith("XSIM_AF_")
-        )
-        out = decls + out
-        out = out.replace(
-            "#define HELPER(name,type) ((type)((uintptr_t)&__linux_syscall + XSIM_AF_##name))",
-            "#define HELPER(name,type) ((type)XSIM_AF_##name)",
-        )
-        return out
-
-    if filename == "kernel_init.c":
-        start_marker = "__attribute__((naked)) static void original_init"
-        end_marker = "\nvoid xsim_libkernel_init"
-        if start_marker in out and end_marker in out:
-            start = out.index(start_marker)
-            end = out.index(end_marker, start)
-            decl = (
-                "extern void xsim_original___libkernel_init("
-                "const struct xsim_kernel_functions *, "
-                "const char *const *, const char *const *, const void *);\n"
-                "#define original_init xsim_original___libkernel_init\n"
-            )
-            out = out[:start] + decl + out[end:]
-
-    for key, target in SOURCE_BINDING_MAP.items():
-        if key.startswith("XSIM_AF_") or key == "XSIM_VOUCHER_POINTER_DELTA":
-            continue
-        pat = (
-            r"\(\s*(?:u?intptr_t)\s*\)\s*(?:\(\s*void\s*\*\s*\)\s*)?&?__linux_syscall"
-            r"\s*\+\s*(?:\(\s*intptr_t\s*\)\s*)?" + re.escape(key)
-        )
-        out = re.sub(pat, f"((uintptr_t)&{target})", out)
-
-    if filename == "voucher.c":
-        out = out.replace(
-            "(uintptr_t)&mach_msg+XSIM_VOUCHER_POINTER_DELTA",
-            "(uintptr_t)&xsim_raw__libkernel_voucher_functions",
-        )
-
-    if filename == "platform_compat.c":
-        for key, target in SOURCE_BINDING_MAP.items():
-            if key.startswith("XSIM_PLATFORM_"):
-                out = out.replace(
-                    f"((uintptr_t)&__libplatform_init + {key})",
-                    f"((uintptr_t)&{target})",
-                )
-
-    used = [
-        target
-        for target in dict.fromkeys(SOURCE_BINDING_MAP.values())
-        if re.search(r"\b" + re.escape(target) + r"\b", out)
-        and not re.search(r"\b" + re.escape(target) + r"\b", before)
-    ]
-    if used:
-        out = "\n".join(f"extern void {sym}(void);" for sym in sorted(set(used))) + "\n" + out
-
-    for key in SOURCE_BINDING_MAP:
-        if not key.startswith("XSIM_AF_") and key != "XSIM_KERNEL_INIT_CONTINUATION_DELTA":
-            out = out.replace(key, "XSIM_SOURCE_BINDINGS")
-    return out
 
 
 def undefined_symbols(obj_paths: Iterable[Path]) -> list[str]:
@@ -238,13 +229,13 @@ def defined_globals(dylib: Path) -> set[str]:
 
 
 def reexported_dylib_paths(dylib: Path) -> list[str]:
-    """Return all `LC_REEXPORT_DYLIB` install paths referenced by an x86_64 Mach-O."""
+    """Return all `LC_REEXPORT_DYLIB` install paths referenced by an x86_64 or arm64 Mach-O."""
     data = dylib.read_bytes()
     if len(data) < 32:
         raise ValueError(f"{dylib} truncated before Mach-O header")
     magic, cpu, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", data, 0)
-    if magic != 0xFEEDFACF or cpu != 0x01000007:
-        raise ValueError(f"{dylib} is not an x86_64 Mach-O (magic={magic:#x}, cpu={cpu:#x})")
+    if magic != 0xFEEDFACF or cpu not in SUPPORTED_MACHO_CPUS:
+        raise ValueError(f"{dylib} is not a 64-bit x86_64/arm64 Mach-O (magic={magic:#x}, cpu={cpu:#x})")
     end = 32 + sizeofcmds
     if end > len(data):
         raise ValueError(f"{dylib} load commands extend past EOF")
@@ -312,7 +303,11 @@ def write_tapi_v4_tbd(
     )
 
 
-def generate_sim_tbds(obj_paths: Sequence[Path], stub_dir: Path) -> list[Path]:
+def generate_sim_tbds(
+    obj_paths: Sequence[Path],
+    stub_dir: Path,
+    target: str = "x86_64-ios-simulator",
+) -> list[Path]:
     """Auto-classify undefined symbols across simulator objects into Apple TAPI stubs."""
     stub_dir.mkdir(parents=True, exist_ok=True)
     buckets: dict[str, tuple[str, list[str]]] = {
@@ -357,803 +352,154 @@ def generate_sim_tbds(obj_paths: Sequence[Path], stub_dir: Path) -> list[Path]:
         if not syms:
             continue
         tbd_path = stub_dir / f"{name}.tbd"
-        write_tapi_v4_tbd(tbd_path, install_name, syms)
+        write_tapi_v4_tbd(tbd_path, install_name, syms, target=target)
         tbds.append(tbd_path)
     return tbds
 
 
-def build_rpc_table(generator: Path, out_dir: Path) -> Path:
-    """Run darlingserver generate-rpc-wrappers.py and return generated rpc.c."""
-    inc_dir = out_dir / "darlingserver"
-    inc_dir.mkdir(parents=True, exist_ok=True)
-    rpc_c = out_dir / "rpc.c"
-    run_checked(
-        [
-            sys.executable,
-            str(generator),
-            str(inc_dir / "rpc.h"),
-            str(inc_dir / "rpc.internal.h"),
-            str(rpc_c),
-            '"darlingserver/rpc.h"',
-        ]
-    )
-    return rpc_c
-
-
-def resolve_kernel_helper_aliases(
-    obj_path: Path,
-    libkernel_exports: set[str],
-    skip_symbols: set[str],
-) -> dict[str, str]:
-    """Map undefined Mach-O helpers in an object to libsystem_kernel raw/original exports."""
-    aliases: dict[str, str] = {}
-    for sym in undefined_symbols([obj_path]):
-        if sym in skip_symbols or sym.startswith("_xsim_"):
-            continue
-        c_name = sym[1:] if sym.startswith("_") else sym
-        raw_sym = f"_xsim_raw_{c_name}"
-        orig_sym = f"_xsim_original_{c_name}"
-        if raw_sym in libkernel_exports:
-            aliases[c_name] = raw_sym[1:]
-        elif orig_sym in libkernel_exports:
-            aliases[c_name] = orig_sym[1:]
-        elif sym in libkernel_exports:
-            continue
-        else:
-            raise RuntimeError(
-                f"unresolved helper {sym} in {obj_path.name}; "
-                "not exported as raw/original/direct symbol in libsystem_kernel.dylib"
-            )
-    return aliases
-
-
-def compile_aliased_source(
-    *,
-    source: Path,
-    obj_path: Path,
-    prep_flags: Sequence[str],
-    compile_flags: Sequence[str],
-    aliases: dict[str, str],
-) -> None:
-    """Preprocess with macro aliases and compile .i -> .o without changing line layout."""
-    pp = obj_path.with_suffix(".i")
-    alias_defs = [f"-D{k}={v}" for k, v in sorted(aliases.items())]
-    run_checked(["clang-19", *prep_flags, *alias_defs, "-E", source, "-o", pp])
-    run_checked(["clang-19", *compile_flags, "-x", "cpp-output", "-c", pp, "-o", obj_path])
-
-
-def build_watchports_objects(
-    *,
-    darling_src: Path,
-    darling_build: Path,
-    adapters_kernel: Path,
-    work_dir: Path,
-    libkernel_exports: set[str],
-    clang_res_inc: str,
-) -> tuple[Path, Path]:
-    """Patch posix_spawn.c for watchports and generate/compile watchports_rpc.c."""
-    wp_dir = work_dir / "watchports"
-    if wp_dir.exists():
-        shutil.rmtree(wp_dir)
-    wp_dir.mkdir(parents=True)
-
-    raw_src = (
-        darling_src
-        / "src/external/xnu/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c"
-    )
-    spawn_c = wp_dir / "posix_spawn.c"
-    spawn_text = raw_src.read_text(encoding="utf-8").replace(
-        'long __attribute__((visibility("default"))) sys_posix_spawn(',
-        "long sys_posix_spawn(",
-    )
-    spawn_c.write_text(spawn_text, encoding="utf-8")
-
-    patch_file = wp_dir / "darling-spawn-watchports.patch"
-    shutil.copy2(adapters_kernel / "patches" / "darling-spawn-watchports.patch", patch_file)
-    run_checked(
-        [
-            "patch",
-            "--batch",
-            "--fuzz=0",
-            "-p1",
-            "-d",
-            str(wp_dir),
-            "-i",
-            str(patch_file),
-        ]
-    )
-
-    shutil.copy2(adapters_kernel / "spawnattr.h", wp_dir / "spawnattr.h")
-    shutil.copy2(adapters_kernel / "watchports.h", wp_dir / "watchports.h")
-
-    spawn = '#include "spawnattr.h"\n' + spawn_c.read_text(encoding="utf-8")
-    spawn = spawn.replace(
-        "ret = LINUX_SYSCALL(__NR_socketpair, 1, 5 | 02000000, 0, gate);",
-        "ret = watch_token ? LINUX_SYSCALL(__NR_socketpair, 1, 5 | 02000000, 0, gate) : 0;",
-    )
-    spawn = spawn.replace(
-        "  close_internal(gate[1]);\n  int admitted;",
-        "  if (watch_token) {\n  close_internal(gate[1]);\n  int admitted;",
-    )
-    spawn = spawn.replace(
-        "  if (ret) goto fail;\n\nno_fork:",
-        "  if (ret) goto fail;\n  }\n\nno_fork:",
-    )
-    spawn = spawn.replace(
-        "  close_internal(gate[0]);\n\t\tif (my_pid < 0)",
-        "  if (watch_token) close_internal(gate[0]);\n\t\tif (my_pid < 0)",
-    )
-    spawn = spawn.replace(
-        "  int bound = xsim_watchports_rpc(2, watch_token, NULL, 0, my_pid, &ignored);",
-        "  int bound = 0, sent = sizeof(bound);\n"
-        "  if (watch_token) {\n"
-        "  bound = xsim_watchports_rpc(2, watch_token, NULL, 0, my_pid, &ignored);",
-    )
-    spawn = spawn.replace(
-        "  int sent;\n  do { sent = LINUX_SYSCALL",
-        "  do { sent = LINUX_SYSCALL",
-    )
-    spawn = spawn.replace(
-        "  close_internal(gate[1]);\n\n\t\tif (pid != NULL)",
-        "  close_internal(gate[1]);\n  }\n\n\t\tif (pid != NULL)",
-    )
-    spawn = spawn.replace(
-        "\t\tret = sys_execve((char*) path, argvp, envp);",
-        "\n        if (desc && desc->attrp) {\n"
-        "            const struct xsim_spawnattr_legacy* legacy = (const struct xsim_spawnattr_legacy*)desc->attrp;\n"
-        "            ret = xsim_watchports_rpc(\n"
-        "                6, xsim_spawnattr_metadata_flags(legacy),\n"
-        "                NULL, desc->attrp->psa_apptype, legacy->darwin_role, &ignored);\n"
-        "            if (ret) goto fail;\n"
-        "        }\n"
-        "        ret = sys_execve((char*) path, argvp, envp);\n"
-        "        if (desc && desc->attrp) {\n"
-        "            int cleanup = xsim_watchports_rpc(7, 0, NULL, 0, 0, &ignored);\n"
-        "            if (cleanup) ret = cleanup;\n"
-        "        }",
-    )
-    spawn = spawn.replace(
-        "#define _libkernel_functions (*(_libkernel_functions_t*)"
-        "((char*)__linux_syscall + XSIM_LIBKERNEL_FUNCTIONS_DELTA))",
-        "extern _libkernel_functions_t xsim_raw__libkernel_functions;\n"
-        "#define _libkernel_functions xsim_raw__libkernel_functions",
-    )
-    spawn_c.write_text(spawn, encoding="utf-8")
-
-    dserver_src = darling_src / "src/external/darlingserver"
-    gen_dir = wp_dir / "generated"
-    rpc_full = build_rpc_table(dserver_src / "scripts/generate-rpc-wrappers.py", gen_dir).read_text(encoding="utf-8")
-    prefix = rpc_full[: rpc_full.index("int dserver_rpc_explicit_checkin(")]
-    body = rpc_full[rpc_full.index("int dserver_rpc_explicit_watchports(") :]
-    renames = "#define dserver_rpc_watchports xsim_watchports_rpc\n"
-    for rpc_name, xsim_base in (
-        ("kqchan_mach_port_io", "xsim_kqchan"),
-        ("fileport", "xsim_fileport"),
-        ("workloop_sync_ipc", "xsim_workloop_sync_ipc"),
-        ("workloop_sync_ipc_backend", "xsim_workloop_sync_ipc_backend"),
-        ("sandbox", "xsim_sandbox"),
-        ("csops_status", "xsim_csops_status"),
-        ("filesystem_identity", "xsim_filesystem_identity"),
-    ):
-        if f"int dserver_rpc_explicit_{rpc_name}(" in rpc_full:
-            if rpc_name == "kqchan_mach_port_io":
-                renames += (
-                    "#define dserver_rpc_kqchan_mach_port_io xsim_kqchan_io_rpc\n"
-                    "#define dserver_rpc_explicit_kqchan_mach_port_io xsim_kqchan_explicit_io_rpc\n"
-                )
-            else:
-                renames += (
-                    f"#define dserver_rpc_{rpc_name} {xsim_base}_rpc\n"
-                    f"#define dserver_rpc_explicit_{rpc_name} {xsim_base}_explicit_rpc\n"
-                )
-    rpc_c = wp_dir / "watchports_rpc.c"
-    rpc_c.write_text(renames + prefix + body, encoding="utf-8")
-
-    sdk_inc = darling_src / "Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include"
-    xnu_dir = darling_src / "src/external/xnu"
-    rpc_defs = (
-        xnu_dir / "darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h"
-    )
-    elfcalls_inc = darling_src / "src/startup/mldr/elfcalls"
-    startup_inc = darling_src / "src/startup"
-
-    prep_flags = [
-        "--target=x86_64-apple-macos11.0",
-        "-std=gnu11",
-        "-O2",
-        "-fPIC",
-        "-fno-stack-protector",
-        "-nostdinc",
-        "-D_DARWIN_C_SOURCE",
-        "-DDARLING",
-        "-DPLATFORM_MacOSX=1",
-        "-Wno-nullability-completeness",
-        "-Wno-expansion-to-defined",
-        "-Wno-macro-redefined",
-        "-Wno-availability",
-        "-Wno-error=int-conversion",
-        "-I",
-        str(gen_dir),
-        "-I",
-        str(wp_dir),
-        "-I",
-        str(sdk_inc),
-        "-I",
-        str(xnu_dir),
-        "-I",
-        str(dserver_src / "include"),
-        "-I",
-        str(elfcalls_inc),
-        "-I",
-        str(startup_inc),
-        "-I",
-        str(darling_build / "src/startup"),
-        "-isystem",
-        f"{clang_res_inc}/include",
-    ]
-    c_flags = [
-        "--target=x86_64-apple-macos11.0",
-        "-O2",
-        "-fPIC",
-        "-fno-stack-protector",
-        "-Wno-error=int-conversion",
-    ]
-
-    spawn_obj = wp_dir / "posix_spawn.o"
-    run_checked(["clang-19", *prep_flags, "-O2", "-c", spawn_c, "-o", spawn_obj])
-    spawn_aliases = resolve_kernel_helper_aliases(spawn_obj, libkernel_exports, set())
-    if spawn_aliases:
-        compile_aliased_source(
-            source=spawn_c,
-            obj_path=spawn_obj,
-            prep_flags=prep_flags,
-            compile_flags=c_flags,
-            aliases=spawn_aliases,
-        )
-
-    rpc_obj = wp_dir / "watchports_rpc.o"
-    rpc_prep = [*prep_flags, "-include", str(rpc_defs)]
-    run_checked(["clang-19", *rpc_prep, "-O2", "-c", rpc_c, "-o", rpc_obj])
-    rpc_aliases = resolve_kernel_helper_aliases(
-        rpc_obj,
-        libkernel_exports,
-        {"_xsim_s2c_mmap"},
-    )
-    if rpc_aliases:
-        compile_aliased_source(
-            source=rpc_c,
-            obj_path=rpc_obj,
-            prep_flags=rpc_prep,
-            compile_flags=c_flags,
-            aliases=rpc_aliases,
-        )
-    return spawn_obj, rpc_obj
-
-
-def build_kqueue_objects(
-    *,
-    darling_src: Path,
-    darling_build: Path,
-    work_dir: Path,
-    clang_res_inc: str,
-) -> list[Path]:
-    """Compile all 17 darling-libkqueue translation units with XSIM_WORKLOOP_DATA."""
-    kq_work = work_dir / "kqueue"
-    kq_work.mkdir(parents=True, exist_ok=True)
-    kq_src = darling_src / "src/external/libkqueue"
-    xnu_dir = darling_src / "src/external/xnu"
-    ext_inc = xnu_dir / "darling/src/libsystem_kernel/emulation/include/linux_premigration/ext"
-    sdk_inc = darling_src / "Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include"
-    dserver_src = darling_src / "src/external/darlingserver"
-    dserver_build_inc = darling_build / "src/external/darlingserver/include"
-
-    flags = [
-        "clang-19",
-        "--target=x86_64-apple-macos11.0",
-        "-DXSIM_WORKLOOP_DATA=1",
-        "-DDARLING=1",
-        "-DPLATFORM_MacOSX=1",
-        "-D_DARWIN_C_SOURCE=1",
-        "-D__linux__",
-        "-DHAVE_SYS_EVENTFD_H",
-        "-DHAVE_SYS_SIGNALFD_H",
-        "-DHAVE_SYS_TIMERFD_H",
-        "-D_XOPEN_SOURCE=600",
-        "-std=c99",
-        "-O2",
-        "-fPIC",
-        "-fvisibility=hidden",
-        "-fno-stack-protector",
-        "-nostdinc",
-        "-Wno-nullability-completeness",
-        "-Wno-expansion-to-defined",
-        "-Wno-macro-redefined",
-        "-Wno-availability",
-        "-Wno-error=int-conversion",
-        "-I",
-        str(ext_inc),
-        "-I",
-        str(sdk_inc),
-        "-I",
-        str(xnu_dir),
-        "-I",
-        str(kq_src / "src/common"),
-        "-I",
-        str(kq_src / "src"),
-        "-I",
-        str(kq_src / "include"),
-        "-I",
-        str(dserver_src / "include"),
-        "-I",
-        str(dserver_build_inc),
-        "-I",
-        str(darling_build / "src/startup"),
-        "-isystem",
-        f"{clang_res_inc}/include",
-        *[f"-D{name}=xsim_{name}" for name in KQUEUE_PUBLIC_SYMBOLS],
-    ]
-
-    sources = [kq_src / "src/posix/platform.c"]
-    sources.extend(
-        kq_src / f"src/linux/{name}.c"
-        for name in (
-            "platform",
-            "signal",
-            "timer",
-            "user",
-            "vnode",
-            "write",
-            "read",
-            "proc",
-            "machport",
-            "fs",
-        )
-    )
-    sources.extend(kq_src / f"src/common/{name}.c" for name in ("filter", "knote", "map", "kevent", "kqueue"))
-    sources.append(kq_src / "src/darling/listenregistry.c")
-
-    objs: list[Path] = []
-    for src in sources:
-        obj = kq_work / f"{src.parent.name}_{src.stem}.o"
-        run_checked([*flags, "-c", src, "-o", obj])
-        objs.append(obj)
-    return objs
-
-
 def build_section_a_kernel(
     *,
-    darling_src: Path,
-    darling_build: Path,
     darling_rootfs: Path,
     adapters_kernel: Path,
     out_dir: Path,
     work_dir: Path,
-    clang_res_inc: str,
+    arch: ArchSpec,
 ) -> dict[str, Path]:
-    """Compile all 10 kernel Mach-O adapter dylibs (5 host + 5 sim)."""
+    """Build thin reexport & filesystem interpose `libxsim_*.dylib` shims over M2-folded libsystem_kernel."""
     sysroot = darling_rootfs / "usr/libexec/darling"
     sys_lib_dir = sysroot / "usr/lib/system"
     libkernel_path = sys_lib_dir / "libsystem_kernel.dylib"
-    libkernel_exports = defined_globals(libkernel_path)
-    stubs_dir = darling_build / "xsim-link-stubs"
-    dserver_xsim = darling_src / "src/external/darlingserver/xsim"
+    if not libkernel_path.is_file():
+        raise FileNotFoundError(f"missing Darling M2-folded kernel library: {libkernel_path}")
 
     sec_work = work_dir / "section-a"
-    rewritten_dir = sec_work / "rewritten"
-    obj_dir = sec_work / "objs"
-    rewritten_dir.mkdir(parents=True, exist_ok=True)
-    obj_dir.mkdir(parents=True, exist_ok=True)
-
-    spawn_obj, watchports_rpc_obj = build_watchports_objects(
-        darling_src=darling_src,
-        darling_build=darling_build,
-        adapters_kernel=adapters_kernel,
-        work_dir=sec_work,
-        libkernel_exports=libkernel_exports,
-        clang_res_inc=clang_res_inc,
-    )
-    kqueue_objs = build_kqueue_objects(
-        darling_src=darling_src,
-        darling_build=darling_build,
-        work_dir=sec_work,
-        clang_res_inc=clang_res_inc,
-    )
-
-    extra_flags: dict[str, list[str]] = {
-        "filesystem": ["-DXSIM_FILEPORT_BACKEND"],
-        "spawnattr": ["-DXSIM_WATCHPORTS_ENABLED"],
-        "spawn_ports": ["-DXSIM_WATCHPORTS_ENABLED"],
-        "kernel_init": ["-DXSIM_KERNEL_INIT_SPAWNATTR", "-DXSIM_KERNEL_INIT_KQUEUE"],
-        "workqueue": [
-            "-DXSIM_WORKQUEUE_ENABLE_FEATURES",
-            "-DXSIM_WORKLOOP_ENABLE_FEATURES",
-            "-DXSIM_WORKQUEUE_EVENT_WAIT",
-        ],
-        "workloop": [
-            "-DXSIM_SYNC_IPC_VALIDATION",
-            "-DXSIM_SYNC_IPC_BACKEND",
-            "-DXSIM_WORKLOOP_EVENT_WAIT",
-            "-DXSIM_WORKLOOP_LOCAL_HANDOFF",
-        ],
-        "anonymous_vm": ["-mstackrealign", "-DXSIM_SANDBOX_BACKEND"],
-    }
-
-    base_c_units = (
-        "mach_msg2",
-        "mach_msg_aux",
-        "voucher",
-        "pthread_compat",
-        "platform_compat",
-        "filesystem",
-        "afunix",
-        "fileport",
-        "sandbox",
-        "csops_status",
-        "channel",
-        "kernel_init",
-        "spawnattr",
-        "spawn_ports",
-        "workqueue",
-        "ulock",
-        "workloop",
-        "voucher_trap",
-        "bootargs",
-        "bootargs_sysctl",
-        "activity",
-        "proc_info",
-        "credentials",
-        "anonymous_vm",
-        "proc_info_platform_trace",
-    )
-
-    inc_flags = [
-        "-DXSIM_SOURCE_BINDINGS=1",
-        "-I",
-        str(dserver_xsim),
-        "-I",
-        str(adapters_kernel),
-    ]
-
-    base_objs: list[Path] = []
-    for unit in base_c_units:
-        src = adapters_kernel / f"{unit}.c"
-        rewritten = rewritten_dir / f"base_{unit}.c"
-        rewritten.write_text(
-            rewrite_kernel_source_bindings(src.name, src.read_text(encoding="utf-8")),
-            encoding="utf-8",
-        )
-        obj = obj_dir / f"base_{unit}.o"
-        run_checked(
-            [
-                *MACOS_HOST_CFLAGS,
-                *extra_flags.get(unit, []),
-                *inc_flags,
-                "-c",
-                rewritten,
-                "-o",
-                obj,
-            ]
-        )
-        if unit == "proc_info":
-            run_checked(
-                [
-                    "llvm-objcopy-19",
-                    "--redefine-sym",
-                    "_xsim_sys_proc_info=_xsim_retained_proc_info",
-                    obj,
-                ]
-            )
-        base_objs.append(obj)
-
-    fwd_asm = rewritten_dir / "anonymous_vm_forward.S"
-    fwd_asm.write_text(
-        rewrite_kernel_source_bindings(
-            "anonymous_vm_forward.S",
-            (adapters_kernel / "anonymous_vm_forward.S").read_text(encoding="utf-8"),
-        ),
-        encoding="utf-8",
-    )
-    fwd_obj = obj_dir / "anonymous_vm_forward.o"
-    run_checked(["clang-19", "--target=x86_64-apple-macos11.0", "-fPIC", "-c", fwd_asm, "-o", fwd_obj])
-
-    all_base_objs = [*base_objs, fwd_obj, spawn_obj, watchports_rpc_obj, *kqueue_objs]
-
-    stage_out = out_dir / "host-system"
+    stage_out = sec_work / "host-system"
     sim_out = out_dir / "sim-system"
+    sec_work.mkdir(parents=True, exist_ok=True)
     stage_out.mkdir(parents=True, exist_ok=True)
     sim_out.mkdir(parents=True, exist_ok=True)
 
+    anchor_c = sec_work / "reexport_anchor.c"
+    anchor_c.write_text("int xsim_reexport_anchor_v2(void) { return 2; }\n", encoding="utf-8")
+    anchor_o = sec_work / "reexport_anchor.o"
+    run_checked([*arch.macos_cflags(), "-c", anchor_c, "-o", anchor_o])
+
+    base_link_flags = [
+        LD64_LLD,
+        "-dylib",
+        "-arch",
+        arch.macho_arch,
+        "-platform_version",
+        "macos",
+        "11.0",
+        "11.0",
+        "-syslibroot",
+        str(sysroot),
+        f"-L{sys_lib_dir}",
+        f"-L{sysroot / 'usr/lib'}",
+    ]
+
+    # 1. libxsim_kernel_base.dylib (reexports M2-folded /usr/lib/system/libsystem_kernel.dylib)
     base_host = stage_out / "libxsim_kernel_base.dylib"
     run_checked(
         [
-            LD64_LLD,
-            "-dylib",
-            "-arch",
-            "x86_64",
-            "-platform_version",
-            "macos",
-            "11.0",
-            "11.0",
-            "-syslibroot",
-            str(sysroot),
-            f"-L{stubs_dir}",
-            f"-L{sys_lib_dir}",
-            f"-L{sysroot / 'usr/lib'}",
-            "-lsystem_kernel",
-            "-ldyld",
-            "-lsystem_c",
-            "-lsystem_malloc",
-            "-lsystem_pthread",
-            "-lsystem_platform",
-            "-current_version",
-            "1.0",
-            "-compatibility_version",
-            "1.0",
+            *base_link_flags,
+            "-reexport_library",
+            str(libkernel_path),
             "-install_name",
             "/usr/lib/system/libxsim_kernel_base.dylib",
             "-o",
             str(base_host),
-            *all_base_objs,
+            str(anchor_o),
         ]
     )
+    installed_base = sys_lib_dir / "libxsim_kernel_base.dylib"
+    shutil.copy2(base_host, installed_base)
     base_sim = sim_out / "libxsim_kernel_base.dylib"
     shutil.copy2(base_host, base_sim)
-    set_macho_platform(base_sim, 7)
+    set_macho_platform(base_sim, 7, expected_cpu=arch.cpu_type)
 
-    # libxsim_kernel{,_sim}.dylib
-    kernel_units = (
-        ("filesystem", "filesystem.c", ["-DXSIM_FILESYSTEM_IDENTITY", "-DXSIM_FILEPORT_BACKEND"]),
-        (
-            "filesystem_identity",
-            "filesystem_identity.c",
-            ["-DXSIM_FILESYSTEM_IDENTITY", "-DXSIM_FILESYSTEM_IDENTITY_CACHE", "-DXSIM_FILEPORT_BACKEND"],
-        ),
-        (
-            "filesystem_private_dispatch",
-            "filesystem_private_dispatch.c",
-            ["-DXSIM_FILESYSTEM_IDENTITY", "-DXSIM_FILEPORT_BACKEND"],
-        ),
-        ("interpose_host", "filesystem_api_interpose.c", ["-DXSIM_DISABLE_PUBLIC_INTERPOSE"]),
-        ("interpose_sim", "filesystem_api_interpose.c", ["-DXSIM_SIMULATOR_PUBLIC"]),
-    )
-    kernel_objs: dict[str, Path] = {}
-    for label, src_name, extra in kernel_units:
-        src = adapters_kernel / src_name
-        rewritten = rewritten_dir / f"kern_{label}.c"
-        rewritten.write_text(
-            rewrite_kernel_source_bindings(src.name, src.read_text(encoding="utf-8")),
-            encoding="utf-8",
-        )
-        obj = obj_dir / f"kern_{label}.o"
-        run_checked([*MACOS_HOST_CFLAGS, *extra, *inc_flags, "-c", rewritten, "-o", obj])
-        kernel_objs[label] = obj
-
-    kern_host = stage_out / "libxsim_kernel.dylib"
+    # 2. libxsim_kernel.dylib (filesystem public interposition over M2-folded kernel exports)
+    interpose_src = adapters_kernel / "filesystem_api_interpose.c"
+    interpose_host_o = sec_work / "filesystem_api_interpose_host.o"
+    interpose_sim_o = sec_work / "filesystem_api_interpose_sim.o"
     run_checked(
         [
-            LD64_LLD,
-            "-dylib",
-            "-arch",
-            "x86_64",
-            "-platform_version",
-            "macos",
-            "11.0",
-            "11.0",
-            "-syslibroot",
-            str(sysroot),
-            f"-L{stubs_dir}",
-            f"-L{sys_lib_dir}",
-            f"-L{sysroot / 'usr/lib'}",
-            "-lsystem_kernel",
-            "-lsystem_c",
-            "-lsystem_platform",
-            "-lsystem_malloc",
-            "-ldyld",
-            "-weak_library",
-            str(base_host),
-            "-reexport_library",
-            str(base_host),
-            "-install_name",
-            "/usr/lib/system/libxsim_kernel.dylib",
+            *arch.macos_cflags(),
+            "-I",
+            str(adapters_kernel),
+            "-DXSIM_DISABLE_PUBLIC_INTERPOSE",
+            "-c",
+            str(interpose_src),
             "-o",
-            str(kern_host),
-            str(watchports_rpc_obj),
-            str(kernel_objs["filesystem"]),
-            str(kernel_objs["filesystem_identity"]),
-            str(kernel_objs["filesystem_private_dispatch"]),
-            str(kernel_objs["interpose_host"]),
+            str(interpose_host_o),
+        ]
+    )
+    run_checked(
+        [
+            *arch.macos_cflags(),
+            "-I",
+            str(adapters_kernel),
+            "-DXSIM_SIMULATOR_PUBLIC",
+            "-c",
+            str(interpose_src),
+            "-o",
+            str(interpose_sim_o),
         ]
     )
 
-    kern_sim = sim_out / "libxsim_kernel.dylib"
-    run_checked(
-        [
-            LD64_LLD,
-            "-dylib",
-            "-arch",
-            "x86_64",
-            "-platform_version",
-            "macos",
-            "11.0",
-            "11.0",
-            "-syslibroot",
-            str(sysroot),
-            f"-L{stubs_dir}",
-            f"-L{sys_lib_dir}",
-            f"-L{sysroot / 'usr/lib'}",
-            "-lsystem_kernel",
-            "-lsystem_c",
-            "-lsystem_platform",
-            "-lsystem_malloc",
-            "-ldyld",
-            "-weak_library",
-            str(base_host),
-            "-reexport_library",
-            str(base_host),
-            "-install_name",
-            "/usr/lib/system/libxsim_kernel.dylib",
-            "-o",
-            str(kern_sim),
-            str(watchports_rpc_obj),
-            str(kernel_objs["filesystem"]),
-            str(kernel_objs["filesystem_identity"]),
-            str(kernel_objs["filesystem_private_dispatch"]),
-            str(kernel_objs["interpose_sim"]),
-        ]
-    )
-    set_macho_platform(kern_sim, 7)
-
-    # libxsim_process and libxsim_remap
-    for short_name, src_name in (
-        ("process", "process_lifecycle.c"),
-        ("remap", "remap_mmap.c"),
+    for out_dylib, obj_path, platform_id in (
+        (stage_out / "libxsim_kernel.dylib", interpose_host_o, None),
+        (sim_out / "libxsim_kernel.dylib", interpose_sim_o, 7),
     ):
-        src = adapters_kernel / src_name
-        rewritten = rewritten_dir / f"small_{src_name}"
-        rewritten.write_text(
-            rewrite_kernel_source_bindings(src.name, src.read_text(encoding="utf-8")),
-            encoding="utf-8",
+        run_checked(
+            [
+                *base_link_flags,
+                "-lsystem_kernel",
+                "-lsystem_c",
+                "-lsystem_platform",
+                "-lsystem_malloc",
+                "-ldyld",
+                "-weak_library",
+                str(installed_base),
+                "-reexport_library",
+                str(installed_base),
+                "-install_name",
+                "/usr/lib/system/libxsim_kernel.dylib",
+                "-o",
+                str(out_dylib),
+                str(obj_path),
+            ]
         )
-        obj = obj_dir / f"small_{short_name}.o"
-        run_checked([*MACOS_HOST_CFLAGS, *inc_flags, "-c", rewritten, "-o", obj])
+        if platform_id is not None:
+            set_macho_platform(out_dylib, platform_id, expected_cpu=arch.cpu_type)
+
+    # 3. Thin reexports preserving SIM_SYSTEM_LIBS surface (`mk_timer`, `process`, `remap`)
+    for short_name in ("mk_timer", "process", "remap"):
         host_lib = stage_out / f"libxsim_{short_name}.dylib"
         run_checked(
             [
-                LD64_LLD,
-                "-dylib",
-                "-arch",
-                "x86_64",
-                "-platform_version",
-                "macos",
-                "11.0",
-                "11.0",
+                *base_link_flags,
+                "-reexport_library",
+                str(libkernel_path),
                 "-install_name",
                 f"/usr/lib/system/libxsim_{short_name}.dylib",
-                f"-L{stubs_dir}",
-                f"-L{sys_lib_dir}",
-                f"-L{sysroot / 'usr/lib'}",
-                "-lsystem_kernel",
-                "-ldyld",
                 "-o",
                 str(host_lib),
-                str(obj),
+                str(anchor_o),
             ]
         )
         sim_lib = sim_out / f"libxsim_{short_name}.dylib"
         shutil.copy2(host_lib, sim_lib)
-        set_macho_platform(sim_lib, 7)
+        set_macho_platform(sim_lib, 7, expected_cpu=arch.cpu_type)
 
-    # libxsim_mk_timer{,_sim}.dylib
-    timer_work = sec_work / "mk_timer"
-    timer_work.mkdir(parents=True, exist_ok=True)
-    dserver_src = darling_src / "src/external/darlingserver"
-    timer_gen = timer_work / "protocol"
-    rpc_text = build_rpc_table(dserver_src / "scripts/generate-rpc-wrappers.py", timer_gen).read_text(encoding="utf-8")
-    prefix = rpc_text[: rpc_text.index("int dserver_rpc_explicit_checkin(")]
-    body = rpc_text[rpc_text.index("int dserver_rpc_explicit_mk_timer_arm_leeway(") :]
-    timer_rpc_c = timer_work / "rpc.c"
-    timer_rpc_c.write_text(prefix + body, encoding="utf-8")
-    timer_entry_c = timer_work / "mk_timer_arm_leeway.c"
-    shutil.copy2(adapters_kernel / "mk_timer_arm_leeway.c", timer_entry_c)
-
-    sdk_inc = darling_src / "Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include"
-    xnu_dir = darling_src / "src/external/xnu"
-    rpc_defs = (
-        xnu_dir / "darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h"
-    )
-    timer_prep = [
-        "--target=x86_64-apple-macos11.0",
-        "-std=gnu11",
-        "-O2",
-        "-fPIC",
-        "-fno-stack-protector",
-        "-nostdinc",
-        "-D_DARWIN_C_SOURCE",
-        "-DDARLING",
-        "-DPLATFORM_MacOSX=1",
-        "-Wno-nullability-completeness",
-        "-Wno-expansion-to-defined",
-        "-Wno-macro-redefined",
-        "-Wno-availability",
-        "-Wno-error=int-conversion",
-        "-I",
-        str(timer_gen),
-        "-I",
-        str(sdk_inc),
-        "-I",
-        str(xnu_dir),
-        "-I",
-        str(dserver_src / "include"),
-        "-I",
-        str(darling_src / "src/startup/mldr/elfcalls"),
-        "-I",
-        str(darling_src / "src/startup"),
-        "-I",
-        str(darling_build / "src/startup"),
-        "-isystem",
-        f"{clang_res_inc}/include",
-    ]
-    timer_cflags = [
-        "--target=x86_64-apple-macos11.0",
-        "-O2",
-        "-fPIC",
-        "-fno-stack-protector",
-        "-Wno-error=int-conversion",
-    ]
-    timer_objs: list[Path] = []
-    for src, extra in ((timer_rpc_c, ["-include", str(rpc_defs)]), (timer_entry_c, [])):
-        obj = timer_work / f"{src.stem}.o"
-        run_checked(["clang-19", *timer_prep, *extra, "-c", src, "-o", obj])
-        aliases = resolve_kernel_helper_aliases(
-            obj,
-            libkernel_exports,
-            {"_dserver_rpc_mk_timer_arm_leeway", "_xsim_s2c_mmap"},
-        )
-        if aliases:
-            compile_aliased_source(
-                source=src,
-                obj_path=obj,
-                prep_flags=[*timer_prep, *extra],
-                compile_flags=timer_cflags,
-                aliases=aliases,
-            )
-        timer_objs.append(obj)
-
-    timer_host = stage_out / "libxsim_mk_timer.dylib"
-    run_checked(
-        [
-            LD64_LLD,
-            "-dylib",
-            "-arch",
-            "x86_64",
-            "-platform_version",
-            "macos",
-            "11.0",
-            "11.0",
-            "-install_name",
-            "/usr/lib/system/libxsim_mk_timer.dylib",
-            f"-L{stubs_dir}",
-            f"-L{sys_lib_dir}",
-            f"-L{sysroot / 'usr/lib'}",
-            str(sys_lib_dir / "libdyld.dylib"),
-            "-lsystem_kernel",
-            "-o",
-            str(timer_host),
-            *timer_objs,
-        ]
-    )
-    timer_sim = sim_out / "libxsim_mk_timer.dylib"
-    shutil.copy2(timer_host, timer_sim)
-    set_macho_platform(timer_sim, 7)
-
-    # Install host platform-1 kernel adapters into darling-rootfs
     built: dict[str, Path] = {}
-    for dylib in stage_out.glob("libxsim_*.dylib"):
+    for dylib in sorted(stage_out.glob("libxsim_*.dylib")):
         dst = sys_lib_dir / dylib.name
         shutil.copy2(dylib, dst)
         dst.chmod(0o444)
         built[f"host-system/{dylib.name}"] = dst
-    for dylib in sim_out.glob("libxsim_*.dylib"):
+    for dylib in sorted(sim_out.glob("libxsim_*.dylib")):
         dylib.chmod(0o444)
         built[f"sim-system/{dylib.name}"] = dylib
     return built
@@ -1165,6 +511,7 @@ def build_section_b_helpers_and_net(
     adapters_dir: Path,
     out_dir: Path,
     work_dir: Path,
+    arch: ArchSpec,
 ) -> dict[str, Path]:
     """Build bootstrap host helpers and Linux/Mach-O networking bridges."""
     sysroot = darling_rootfs / "usr/libexec/darling"
@@ -1188,7 +535,7 @@ def build_section_b_helpers_and_net(
         obj = sec_work / f"{src_stem}.o"
         run_checked(
             [
-                *MACOS_HOST_CFLAGS,
+                *arch.macos_cflags(),
                 "-I",
                 str(adapters_dir),
                 "-I",
@@ -1204,7 +551,7 @@ def build_section_b_helpers_and_net(
             [
                 LD64_LLD,
                 "-arch",
-                "x86_64",
+                arch.macho_arch,
                 "-platform_version",
                 "macos",
                 "11.0",
@@ -1244,7 +591,7 @@ def build_section_b_helpers_and_net(
     cfg_obj = sec_work / "xsim_configd_host.o"
     run_checked(
         [
-            *SIM_CFLAGS,
+            *arch.sim_cflags(),
             "-std=c11",
             "-c",
             str(adapters_net / "xsim_configd_host.c"),
@@ -1253,13 +600,18 @@ def build_section_b_helpers_and_net(
         ]
     )
     cfg_tbd = sec_work / "configd_libSystem.tbd"
-    write_tapi_v4_tbd(cfg_tbd, "/usr/lib/libSystem.B.dylib", undefined_symbols([cfg_obj]))
+    write_tapi_v4_tbd(
+        cfg_tbd,
+        "/usr/lib/libSystem.B.dylib",
+        undefined_symbols([cfg_obj]),
+        target=arch.tapi_sim_target,
+    )
     cfg_bin = net_out / "xsim_configd_host"
     run_checked(
         [
             LD64_LLD,
             "-arch",
-            "x86_64",
+            arch.macho_arch,
             "-platform_version",
             "ios-simulator",
             "26.5",
@@ -1283,6 +635,7 @@ def build_section_c_display_and_metal(
     adapters_dir: Path,
     out_dir: Path,
     work_dir: Path,
+    arch: ArchSpec,
 ) -> dict[str, Path]:
     """Build host display Mach-O services/dylibs and platform-7 sim bridge dylibs."""
     sysroot = darling_rootfs / "usr/libexec/darling"
@@ -1303,7 +656,7 @@ def build_section_c_display_and_metal(
         run_checked(
             [
                 "clang-19",
-                "--target=x86_64-apple-macos11.0",
+                f"--target={arch.macos_target}",
                 "-ffreestanding",
                 "-O2",
                 "-Wall",
@@ -1323,7 +676,7 @@ def build_section_c_display_and_metal(
     base_host_link = [
         LD64_LLD,
         "-arch",
-        "x86_64",
+        arch.macho_arch,
         "-platform_version",
         "macos",
         "11.0",
@@ -1478,7 +831,7 @@ def build_section_c_display_and_metal(
                 compile_host_obj(
                     adapters_display / "metal_sim_server.c",
                     "metal_sim_srv",
-                    ("-msse4.2",),
+                    arch.metal_server_cflags,
                 ),
                 boot_legacy_o,
                 boot_host_o,
@@ -1506,7 +859,7 @@ def build_section_c_display_and_metal(
         [
             LD64_LLD,
             "-arch",
-            "x86_64",
+            arch.macho_arch,
             "-platform_version",
             "macos",
             "11.0",
@@ -1525,32 +878,20 @@ def build_section_c_display_and_metal(
         ]
     )
     ver_26_5 = (26 << 16) | (5 << 8)
-    set_macho_platform(shmem_sim_dylib, 7, minos=ver_26_5, sdk=ver_26_5)
+    set_macho_platform(shmem_sim_dylib, 7, minos=ver_26_5, sdk=ver_26_5, expected_cpu=arch.cpu_type)
     shmem_sim_dylib.chmod(0o555)
     built["sim-bridge/XsimXPCShmemSim.dylib"] = shmem_sim_dylib
 
-    # Platform-7 native iOS Simulator bridge dylibs
+    # Platform-7 native iOS Simulator bridge dylibs (all C, zero ASM trampolines)
     sim_boot_legacy_o = sec_work / "sim_boot_legacy.o"
     run_checked(
         [
-            *SIM_CFLAGS,
+            *arch.sim_cflags(),
             "-fblocks",
             "-c",
             str(adapters_display / "bootstrap_legacy.c"),
             "-o",
             str(sim_boot_legacy_o),
-        ]
-    )
-
-    sim_tramp_o = sec_work / "sim_metal_trampoline.o"
-    run_checked(
-        [
-            "clang-19",
-            "--target=x86_64-apple-ios26.5-simulator",
-            "-c",
-            str(adapters_display / "metal_host_trampoline.S"),
-            "-o",
-            str(sim_tramp_o),
         ]
     )
 
@@ -1578,7 +919,7 @@ def build_section_c_display_and_metal(
         (
             "XsimMetalHostSim.dylib",
             [(adapters_display / "metal_host_compat.c", "sim_metal_host", ("-fblocks",))],
-            [sim_boot_legacy_o, sim_tramp_o],
+            [sim_boot_legacy_o],
         ),
     ]
 
@@ -1586,16 +927,20 @@ def build_section_c_display_and_metal(
         objs: list[Path] = []
         for src, obj_stem, extra in c_units:
             obj = sec_work / f"{obj_stem}.o"
-            run_checked([*SIM_CFLAGS, *extra, "-c", str(src), "-o", str(obj)])
+            run_checked([*arch.sim_cflags(), *extra, "-c", str(src), "-o", str(obj)])
             objs.append(obj)
         all_objs = [*objs, *extra_objs]
-        tbds = generate_sim_tbds(all_objs, sec_work / f"stubs_{Path(dylib_name).stem}")
+        tbds = generate_sim_tbds(
+            all_objs,
+            sec_work / f"stubs_{Path(dylib_name).stem}",
+            target=arch.tapi_sim_target,
+        )
         dylib = sim_out / dylib_name
         run_checked(
             [
                 LD64_LLD,
                 "-arch",
-                "x86_64",
+                arch.macho_arch,
                 "-platform_version",
                 "ios-simulator",
                 "26.5",
@@ -1616,11 +961,12 @@ def build_section_c_display_and_metal(
 
 
 def append_empty_segment_split_info(path: Path) -> None:
-    """Append an empty 8-byte `LC_SEGMENT_SPLIT_INFO` load command to an x86_64 thin Mach-O."""
+    """Append an empty 8-byte `LC_SEGMENT_SPLIT_INFO` load command to an x86_64/arm64 thin Mach-O."""
     data = bytearray(path.read_bytes())
     magic, cpu, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", data, 0)
-    if magic != 0xFEEDFACF or cpu != 0x01000007:
-        raise ValueError(f"{path} is not x86_64 thin Mach-O (magic={magic:#x}, cpu={cpu:#x})")
+    if magic != 0xFEEDFACF or cpu not in SUPPORTED_MACHO_CPUS:
+        raise ValueError(f"{path} is not x86_64/arm64 thin Mach-O (magic={magic:#x}, cpu={cpu:#x})")
+    page_align = 16384 if cpu == MACHO_CPU_ARM64 else 4096
 
     cursor = 32
     end = 32 + sizeofcmds
@@ -1656,7 +1002,7 @@ def append_empty_segment_split_info(path: Path) -> None:
     data.extend(b"\x00" * (split_off - len(data) + 8))
 
     new_filesize = (split_off + 8) - linkedit_fileoff
-    aligned_vmsize = ((new_filesize + 4095) // 4096) * 4096
+    aligned_vmsize = ((new_filesize + page_align - 1) // page_align) * page_align
     new_vmsize = max(linkedit_vmsize, aligned_vmsize)
     struct.pack_into("<Q", data, linkedit_off + 32, new_vmsize)
     struct.pack_into("<Q", data, linkedit_off + 48, new_filesize)
@@ -1673,6 +1019,7 @@ def build_section_d_dyld_cache_tools(
     out_dir: Path,
     work_dir: Path,
     clang_res_inc: str,
+    arch: ArchSpec,
 ) -> dict[str, Path]:
     """Build self-contained `dyld-cache-tools` (redirector, sqlite3 with serialize, stub libs)."""
     sysroot = darling_rootfs / "usr/libexec/darling"
@@ -1693,7 +1040,7 @@ def build_section_d_dyld_cache_tools(
     run_checked(
         [
             "clang-19",
-            "--target=x86_64-apple-macos11.0",
+            f"--target={arch.macos_target}",
             "-std=c11",
             "-O2",
             "-fPIC",
@@ -1717,7 +1064,7 @@ def build_section_d_dyld_cache_tools(
         [
             LD64_LLD,
             "-arch",
-            "x86_64",
+            arch.macho_arch,
             "-platform_version",
             "macos",
             "11.0",
@@ -1743,7 +1090,7 @@ def build_section_d_dyld_cache_tools(
     run_checked(
         [
             "clang-19",
-            "--target=x86_64-apple-macos11.0",
+            f"--target={arch.macos_target}",
             "-O2",
             "-fPIC",
             "-w",
@@ -1780,7 +1127,7 @@ def build_section_d_dyld_cache_tools(
         [
             LD64_LLD,
             "-arch",
-            "x86_64",
+            arch.macho_arch,
             "-platform_version",
             "macos",
             "11.0",
@@ -1809,7 +1156,7 @@ def build_section_d_dyld_cache_tools(
     sqlite_link.symlink_to("libsqlite3.0.dylib")
     built["dyld-cache-tools/libsqlite3.0.dylib"] = sqlite_dylib
 
-    # 3. Split-segment stub host libsystem_{kernel,platform,pthread}.dylib
+    # 3. Split-segment C stubs for host libsystem_{kernel,platform,pthread}.dylib
     required_stub_exports: dict[str, tuple[str, ...]] = {
         "libsystem_kernel.dylib": (
             "_mach_msg2_internal",
@@ -1837,21 +1184,24 @@ def build_section_d_dyld_cache_tools(
         exports = sorted(export_set)
         if not exports:
             raise RuntimeError(f"No global exports found in {sys_lib_dir / lib_name}")
-        asm_lines = [".text", ".p2align 12"]
-        for sym in exports:
+
+        c_lines: list[str] = []
+        for idx, sym in enumerate(exports):
             escaped = sym.replace("\\", "\\\\").replace('"', '\\"')
-            asm_lines.append(f'.globl "{escaped}"')
-            asm_lines.append(f'"{escaped}":')
-            asm_lines.append("    ret")
-        asm_path = sec_work / f"{lib_name}.S"
-        asm_path.write_text("\n".join(asm_lines) + "\n", encoding="utf-8")
+            c_lines.append(f'void __xsim_stub_{idx}(void) __asm__("{escaped}");')
+            c_lines.append(f"void __xsim_stub_{idx}(void) {{}}")
+        stub_c_path = sec_work / f"{lib_name}.c"
+        stub_c_path.write_text("\n".join(c_lines) + "\n", encoding="utf-8")
         obj_path = sec_work / f"{lib_name}.o"
         run_checked(
             [
                 "clang-19",
-                "--target=x86_64-apple-macos11.0",
+                f"--target={arch.macos_target}",
+                "-O2",
+                "-ffreestanding",
+                "-fno-stack-protector",
                 "-c",
-                str(asm_path),
+                str(stub_c_path),
                 "-o",
                 str(obj_path),
             ]
@@ -1861,7 +1211,7 @@ def build_section_d_dyld_cache_tools(
             [
                 LD64_LLD,
                 "-arch",
-                "x86_64",
+                arch.macho_arch,
                 "-platform_version",
                 "macos",
                 "11.0",
@@ -1887,27 +1237,170 @@ def build_section_d_dyld_cache_tools(
     return built
 
 
+def inspect_built_artifact(path: Path, arch: ArchSpec) -> dict[str, object]:
+    """Verify binary provenance metadata and target architecture of a compiled output."""
+    header = path.read_bytes()[:24]
+    if len(header) < 20:
+        raise ValueError(f"built artifact too short: {path}")
+    magic = struct.unpack_from("<I", header, 0)[0]
+    if magic == 0xFEEDFACF:
+        cpu = struct.unpack_from("<I", header, 4)[0]
+        if cpu != arch.cpu_type:
+            raise RuntimeError(f"Mach-O {path} built for CPU {cpu:#x}, expected {arch.cpu_type:#x} ({arch.name})")
+        fmt = f"macho_{arch.name}"
+    elif header[:4] == b"\x7fELF":
+        e_machine = struct.unpack_from("<H", header, 18)[0]
+        elf_name = {62: "x86_64", 183: "aarch64"}.get(e_machine, f"machine_{e_machine}")
+        fmt = f"elf_{elf_name}"
+    else:
+        raise RuntimeError(f"built artifact has unexpected binary magic {header[:4].hex()}: {path}")
+    return {
+        "sha256": sha256_file(path),
+        "format": fmt,
+        "optimization": "-O2",
+        "source_built": True,
+    }
+
+
+def compile_smoke_adapters(*, adapters_dir: Path, work_dir: Path, arch: ArchSpec) -> int:
+    """Compile target-independent adapter sources at -O2 without requiring a Darling rootfs."""
+    smoke_dir = work_dir / f"smoke-{arch.name}"
+    if smoke_dir.exists():
+        shutil.rmtree(smoke_dir)
+    smoke_dir.mkdir(parents=True, exist_ok=True)
+    adapters_display = adapters_dir / "display"
+    adapters_kernel = adapters_dir / "kernel"
+    adapters_net = adapters_dir / "networking"
+
+    sim_units: tuple[tuple[Path, tuple[str, ...]], ...] = (
+        (adapters_display / "metal_host_compat.c", ("-fblocks",)),
+        (adapters_display / "iosurface_host_compat.c", ("-fblocks",)),
+        (adapters_display / "ca_software_compat.c", ()),
+        (adapters_display / "hid_host_compat.c", ()),
+        (adapters_display / "runtime_host_init.c", ()),
+        (adapters_display / "bootstrap_legacy.c", ("-fblocks",)),
+        (adapters_display / "ulock_compat.c", ()),
+        (adapters_display / "apple_log_compat.c", ()),
+        (adapters_display / "sfb_fence_compat.c", ()),
+        (adapters_display / "xsim_diag_stderr.c", ()),
+        (adapters_display / "spawn_stdio_sim.c", ()),
+        (adapters_display / "audio_host_sim.c", ()),
+        (adapters_net / "xsim_configd_host.c", ("-std=c11",)),
+    )
+    host_units: tuple[tuple[Path, tuple[str, ...]], ...] = (
+        (adapters_display / "bootstrap_host.c", ()),
+        (adapters_display / "bootstrap_managed_launch.c", ()),
+        (adapters_display / "iosurface_export.c", ()),
+        (adapters_display / "iosurface_remote_server.c", ()),
+        (adapters_display / "sfb_listener.c", ()),
+        (adapters_display / "indigo_input_bridge.c", ()),
+        (adapters_display / "metal_sim_server.c", arch.metal_server_cflags),
+        (adapters_display / "iosurface_cpu.m", ("-fblocks",)),
+        (adapters_display / "weak_map_compat.m", ("-fblocks",)),
+        (adapters_kernel / "xpc_shmem.c", ()),
+        (adapters_kernel / "xpc_shmem_wire.c", ()),
+        (adapters_kernel / "xpc_shmem_interpose.c", ()),
+        (adapters_kernel / "xpc_string_wire.c", ()),
+        (adapters_kernel / "bootstrap_host_rendezvous.c", ()),
+        (adapters_kernel / "bootstrap_numeric_exec.c", ()),
+        (adapters_kernel / "bootstrap_runtime_launch.c", ()),
+        (adapters_kernel / "bootstrap_spawn.c", ()),
+        (adapters_kernel / "filesystem_enumeration_bridge.c", ()),
+        (adapters_kernel / "sim_kernel_init.c", ()),
+        (adapters_kernel / "filesystem_api_interpose.c", ("-DXSIM_SIMULATOR_PUBLIC",)),
+    )
+    compiled = 0
+    for src, extra in sim_units:
+        obj = smoke_dir / f"sim_{src.stem}.o"
+        run_checked([*arch.sim_cflags(), *extra, "-c", str(src), "-o", str(obj)])
+        compiled += 1
+    for src, extra in host_units:
+        obj = smoke_dir / f"host_{src.stem}.o"
+        run_checked(
+            [
+                *arch.macos_cflags(),
+                "-fblocks",
+                "-I",
+                str(adapters_dir),
+                "-I",
+                str(adapters_display),
+                "-I",
+                str(adapters_kernel),
+                *extra,
+                "-c",
+                str(src),
+                "-o",
+                str(obj),
+            ]
+        )
+        compiled += 1
+    return compiled
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for build_adapters.py."""
     parser = argparse.ArgumentParser(
-        description="Compile StackFlip XSim kernel, display, helper, and networking adapters."
+        description="Compile StackFlip XSim kernel, display, helper, and networking adapters.",
     )
-    parser.add_argument("--darling-src", type=Path, required=True)
-    parser.add_argument("--darling-build", type=Path, required=True)
-    parser.add_argument("--darling-rootfs", type=Path, required=True)
+    parser.add_argument(
+        "--arch",
+        choices=tuple(ARCH_SPECS),
+        default="x86_64",
+        help="Target Mach-O/adapter architecture (default: x86_64).",
+    )
+    parser.add_argument("--darling-src", type=Path, default=None)
+    parser.add_argument("--darling-build", type=Path, default=None)
+    parser.add_argument("--darling-rootfs", type=Path, default=None)
     parser.add_argument("--adapters-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--work-dir", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--work-dir", type=Path, default=None)
+    parser.add_argument(
+        "--verify-sources-only",
+        action="store_true",
+        help="Only verify adapters/MANIFEST.toml & zero opaque binaries/ASM shims.",
+    )
+    parser.add_argument(
+        "--compile-smoke-only",
+        action="store_true",
+        help="Verify adapter sources and compile all standalone units at -O2 for --arch.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Build all adapters and emit adapters-manifest.json."""
+    """Build all adapters and emit adapters-manifest.json and xsim-provenance.json."""
     args = parse_args(argv)
-    darling_src = args.darling_src.resolve()
-    darling_build = args.darling_build.resolve()
-    darling_rootfs = args.darling_rootfs.resolve()
+    arch = ARCH_SPECS[args.arch]
     adapters_dir = args.adapters_dir.resolve()
+    manifest_sha256, source_hashes = verify_adapter_sources(adapters_dir)
+
+    if args.verify_sources_only:
+        print(f"Verified {len(source_hashes)} source-only adapters cleanly (manifest sha256={manifest_sha256[:12]})")
+        return 0
+
+    if args.compile_smoke_only:
+        if args.work_dir is None:
+            raise ValueError("--work-dir is required with --compile-smoke-only")
+        count = compile_smoke_adapters(adapters_dir=adapters_dir, work_dir=args.work_dir.resolve(), arch=arch)
+        print(f"Compiled {count} adapter translation units at -O2 for {arch.name}")
+        return 0
+
+    for flag, val in (
+        ("--darling-src", args.darling_src),
+        ("--darling-rootfs", args.darling_rootfs),
+        ("--out-dir", args.out_dir),
+        ("--work-dir", args.work_dir),
+    ):
+        if val is None:
+            raise ValueError(f"{flag} is required for full adapter build")
+
+    assert args.darling_src is not None
+    assert args.darling_rootfs is not None
+    assert args.out_dir is not None
+    assert args.work_dir is not None
+
+    darling_src = args.darling_src.resolve()
+    darling_rootfs = args.darling_rootfs.resolve()
     out_dir = args.out_dir.resolve()
     work_dir = args.work_dir.resolve()
 
@@ -1921,13 +1414,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     built: dict[str, Path] = {}
     built.update(
         build_section_a_kernel(
-            darling_src=darling_src,
-            darling_build=darling_build,
             darling_rootfs=darling_rootfs,
             adapters_kernel=adapters_dir / "kernel",
             out_dir=out_dir,
             work_dir=work_dir,
-            clang_res_inc=clang_res_inc,
+            arch=arch,
         )
     )
     built.update(
@@ -1936,6 +1427,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             adapters_dir=adapters_dir,
             out_dir=out_dir,
             work_dir=work_dir,
+            arch=arch,
         )
     )
     built.update(
@@ -1944,6 +1436,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             adapters_dir=adapters_dir,
             out_dir=out_dir,
             work_dir=work_dir,
+            arch=arch,
         )
     )
     built.update(
@@ -1954,17 +1447,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_dir=out_dir,
             work_dir=work_dir,
             clang_res_inc=clang_res_inc,
+            arch=arch,
         )
     )
 
+    provenance_artifacts = {key: inspect_built_artifact(path, arch) for key, path in sorted(built.items())}
     manifest = {
         "schema_version": 1,
+        "arch": arch.name,
         "artifact_count": len(built),
-        "artifacts": {key: sha256_file(path) for key, path in sorted(built.items())},
+        "artifacts": {key: str(val["sha256"]) for key, val in provenance_artifacts.items()},
     }
-    manifest_path = out_dir / "adapters-manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"Built {len(built)} adapter artifacts cleanly into {out_dir}")
+    (out_dir / "adapters-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    provenance = {
+        "schema_version": 1,
+        "arch": arch.name,
+        "host_machine": platform.machine(),
+        "macho_cpu_type": f"{arch.cpu_type:#x}",
+        "optimization": "-O2",
+        "opaque_binaries_rejected": True,
+        "adapters_manifest_sha256": manifest_sha256,
+        "adapter_sources": source_hashes,
+        "built_artifacts": provenance_artifacts,
+    }
+    (out_dir / "xsim-provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+    print(f"Built {len(built)} {arch.name} source-provenance adapter artifacts cleanly into {out_dir}")
     return 0
 
 

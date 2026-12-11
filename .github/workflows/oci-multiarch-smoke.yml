@@ -1,0 +1,65 @@
+name: Multi-Arch OCI & Adapter Smoke
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "adapters/**"
+      - "oci/**"
+      - "pins/**"
+      - "crates/xsim-core/**"
+      - ".github/workflows/oci-multiarch-smoke.yml"
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+jobs:
+  adapter-and-container-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Install LLVM-19 and OCI tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 llvm-19 podman python3
+      - name: Verify adapter source provenance and zero opaque binaries
+        run: |
+          python3 oci/build_adapters.py \
+            --verify-sources-only \
+            --adapters-dir adapters \
+            --arch "${{ matrix.arch }}"
+      - name: Compile-smoke adapters at -O2 for ${{ matrix.arch }}
+        run: |
+          WORK_DIR=$(mktemp -d)
+          trap 'rm -rf "${WORK_DIR}"' EXIT
+          python3 oci/build_adapters.py \
+            --compile-smoke-only \
+            --adapters-dir adapters \
+            --work-dir "${WORK_DIR}" \
+            --arch "${{ matrix.arch }}"
+      - name: Run offline OCI unit tests and Rust core pin verification
+        run: |
+          python3 -m unittest discover -s oci -p 'test_*.py' -v
+          cargo test -p xsim-core --locked --offline
+      - name: Validate Builder Containerfile recipe for ${{ matrix.platform }} (scheduled / manual)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          podman build \
+            --platform "${{ matrix.platform }}" \
+            -f oci/Builder.Containerfile \
+            -t "xsim-builder:${{ matrix.arch }}-smoke" \
+            oci
