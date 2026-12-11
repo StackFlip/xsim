@@ -1,4 +1,7 @@
-# Exact pinned StackFlip XSim OCI runtime image digest for Stage 4.4 packaging.
+# Pinned StackFlip XSim OCI runtime image digest (Stage 4.4 linux/amd64 baseline).
+# Stage H multi-arch (`--arch x86_64|arm64`) M2-folded Containerfile & build_adapters
+# recipes target the updated pins in `pins/forks.toml`; this digest remains pinned to
+# the last live-built `linux/amd64` container image until the next OCI rebuild.
 schema_version = 1
 milestone = "xsim-wave6.28"
 repository = "ghcr.io/stackflip/xsim-runtime"

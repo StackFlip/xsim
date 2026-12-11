@@ -273,7 +273,7 @@ mod tests {
         let manifest = AdapterManifest::parse_toml(CHECKED_IN_MANIFEST).unwrap();
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(manifest.milestone, "xsim-wave6.28");
-        assert_eq!(manifest.files.len(), 119);
+        assert_eq!(manifest.files.len(), 57);
 
         let adapters_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters");
         assert_eq!(manifest.verify_directory(&adapters_root), Ok(()));
@@ -281,7 +281,8 @@ mod tests {
 
     #[test]
     fn rejects_path_traversal_bad_digest_and_wrong_group_prefix() {
-        let bad_path = CHECKED_IN_MANIFEST.replace("kernel/afunix.c", "kernel/../escape.c");
+        let bad_path =
+            CHECKED_IN_MANIFEST.replace("kernel/sim_kernel_init.c", "kernel/../escape.c");
         assert!(matches!(
             AdapterManifest::parse_toml(&bad_path),
             Err(AdapterManifestError::UnsafeRelativePath { .. })

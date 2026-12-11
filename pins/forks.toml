@@ -1,4 +1,4 @@
-# Exact pinned StackFlip upstream forks synced through Wave 6.28.
+# Exact pinned StackFlip upstream forks (synced through Wave 6.28 + Stage H M2 folding, arm64-support & -O2).
 # Never reference private lab clones or local cache paths from xsim code.
 schema_version = 1
 milestone = "xsim-wave6.28"
@@ -9,9 +9,9 @@ repo = "https://github.com/StackFlip/darling.git"
 upstream = "https://github.com/darlinghq/darling.git"
 branch = "xsim"
 tag = "xsim-wave6.28"
-commit = "4bedc1ed93384bf79500e5f1909c6ae8b1599dc3"
+commit = "a5f9f92f3e922d1728a23c2c1b09dc6236912557"
 license = "GPL-3.0"
-role = "Top-level Darling superproject, mldr bounds/stack/commpage patches & submodule pins"
+role = "Top-level Darling superproject, arm64-support merge, mldr 4K/16K & commpage hardening, -O2 & submodule pins (incl. libxpc 2d885940)"
 
 [[forks]]
 name = "darlingserver"
@@ -19,9 +19,9 @@ repo = "https://github.com/StackFlip/darlingserver.git"
 upstream = "https://github.com/darlinghq/darlingserver.git"
 branch = "xsim"
 tag = "xsim-wave6.28"
-commit = "e94987746e9e3c572c5a84347704319f24d9a7d8"
+commit = "b3d767dfc8652b114b4d64dd679b6c304199aa55"
 license = "GPL-3.0"
-role = "Userspace Mach/BSD server, sandbox tokens, workloop & Wave 6.27e fixes"
+role = "Userspace Mach/BSD server, arm64-support merge, ARM_PGSHIFT, sandbox tokens, workloop & -O2"
 
 [[forks]]
 name = "darling-xnu"
@@ -29,9 +29,9 @@ repo = "https://github.com/StackFlip/darling-xnu.git"
 upstream = "https://github.com/darlinghq/darling-xnu.git"
 branch = "xsim"
 tag = "xsim-wave6.28"
-commit = "e46c601b4dd8ceb3b491a3668d6e0a2e4111c7fe"
+commit = "37116610ab7d2e0b5cf7a718622dbee2265581bd"
 license = "GPL-3.0"
-role = "libsystem_kernel emulation, guarded FDs, work_interval_ctl & PF_ROUTE/NECP networking"
+role = "M2-folded libsystem_kernel emulation/xsim, guarded FDs, TPIDRRO_EL0 handling & -O2"
 
 [[forks]]
 name = "darling-dyld"
@@ -39,9 +39,9 @@ repo = "https://github.com/StackFlip/darling-dyld.git"
 upstream = "https://github.com/darlinghq/darling-dyld.git"
 branch = "xsim"
 tag = "xsim-wave6.28"
-commit = "813f8e1c297a5beb5e2f02807b952cb30df1a678"
+commit = "27534b3a9c35497fa148a1917836498de12953a5"
 license = "GPL-3.0"
-role = "Dynamic linker with simulator library interposition policy preserved"
+role = "Dynamic linker with simulator library interposition policy preserved & -O2"
 
 [[forks]]
 name = "darling-libkqueue"
@@ -49,9 +49,9 @@ repo = "https://github.com/StackFlip/darling-libkqueue.git"
 upstream = "https://github.com/darlinghq/darling-libkqueue.git"
 branch = "xsim"
 tag = "xsim-wave6.28"
-commit = "a9a1dd0f458bc15695549c72e1fb66889be83d37"
+commit = "dca5842122905040945b2c5f8aef21ff6a13eed5"
 license = "BSD-2-Clause"
-role = "Wait-free bitset fd map, direct-syscall vnode/fs & EVFILT_SOCK/READ/WRITE fixes"
+role = "Wait-free bitset fd map, direct-syscall vnode/fs, clear-type EVFILT_* fixes & -O2"
 
 [[forks]]
 name = "darling-libplatform"
@@ -59,9 +59,9 @@ repo = "https://github.com/StackFlip/darling-libplatform.git"
 upstream = "https://github.com/darlinghq/darling-libplatform.git"
 branch = "xsim"
 tag = "xsim-wave6.28"
-commit = "31486f569fefd6d504f573b5babfccb474c0fb45"
+commit = "6e25e46eebe52a4f15d9eeef62b8f207c12d5390"
 license = "APSL-2.0"
-role = "PFZ adapter bindings & x86-64 rep stosq/SSE2/tzcntq fast string ops"
+role = "PFZ adapter bindings, x86-64/ARM64 fast string ops & -O2"
 
 [[forks]]
 name = "darling-libpthread"
@@ -69,9 +69,9 @@ repo = "https://github.com/StackFlip/darling-libpthread.git"
 upstream = "https://github.com/darlinghq/darling-libpthread.git"
 branch = "xsim"
 tag = "xsim-wave6.28"
-commit = "32aa3b1eb7c10411c36f75ed484d3aafd737336e"
+commit = "50e27ca0a445f93464c52b64f5c4215979ad2aa3"
 license = "APSL-2.0"
-role = "Workqueue adapter hooks and platform link ordering"
+role = "Workqueue adapter hooks, platform link ordering & -O2"
 
 [[forks]]
 name = "apfs-fuse"
@@ -79,6 +79,6 @@ repo = "https://github.com/StackFlip/apfs-fuse.git"
 upstream = "https://github.com/sgan81/apfs-fuse.git"
 branch = "xsim"
 tag = "xsim-wave6.28"
-commit = "a8952655089d5dca84f871fc2cb147457e7fa60f"
+commit = "ce52f68e6d92f60bcdf4b86837e3ef661da799be"
 license = "GPL-3.0"
-role = "Read-only APFS FUSE driver with multi-threaded LRU cache & F_GETPATH lookup"
+role = "Read-only APFS FUSE driver with multi-threaded LRU cache, F_GETPATH lookup & -O2"

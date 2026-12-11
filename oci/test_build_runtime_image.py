@@ -89,104 +89,136 @@ class BuildRuntimeImageTests(unittest.TestCase):
                 oci_build.verify_forks(root, [missing])
 
     def test_render_build_script_uses_expected_toolchain(self) -> None:
-        script = oci_build.render_in_container_build_script(jobs=8)
-        self.assertIn("JOBS=8", script)
-        self.assertIn("/work/build_adapters.py", script)
-        self.assertIn("xsim-opt-o2.cmake", script)
-        darling_section = script.split("[2/3]")[1]
-        self.assertIn("-DCMAKE_BUILD_TYPE=", darling_section)
-        self.assertNotIn("-DCMAKE_BUILD_TYPE=Release", darling_section)
-        self.assertIn("cmake_language(DEFER CALL", script)
-        for project in (
-            "darlingserver-duct-tape",
-            "emulation",
-            "kqueue",
-            "libdispatch",
-            "xpc",
-            "darling-libsystem_c",
-            "darling-libsystem_malloc",
-        ):
-            self.assertIn(
-                f"-DCMAKE_PROJECT_{project}_INCLUDE=/work/build-darling/xsim-opt-o2.cmake",
-                script,
-            )
-        self.assertIn("-DCOMPONENTS=cli;gui", script)
-        self.assertIn("apfs-fuse", script)
+        for arch, sys_proc in (("x86_64", "x86_64"), ("arm64", "aarch64")):
+            script = oci_build.render_in_container_build_script(jobs=8, arch=arch)
+            self.assertIn("JOBS=8", script)
+            self.assertIn("/work/build_adapters.py", script)
+            self.assertIn(f"--arch {arch}", script)
+            self.assertIn(f"-DCMAKE_SYSTEM_PROCESSOR={sys_proc}", script)
+            self.assertNotIn("xsim-opt-o2.cmake", script)
+            darling_section = script.split("[2/3]")[1]
+            self.assertIn("-DCMAKE_BUILD_TYPE=Release", darling_section)
+            self.assertIn("-DCOMPONENTS=cli;gui", script)
+            self.assertIn("apfs-fuse", script)
 
-    def test_rewrite_kernel_source_bindings(self) -> None:
-        self.assertEqual(
-            build_adapters.rewrite_kernel_source_bindings("anonymous_vm_forward.S", "addq $X"),
-            ".text\n",
-        )
-        raw_init = (
-            "void f() { spawn_function o = (spawn_function)"
-            "((intptr_t)__linux_syscall+XSIM_SYS_POSIX_SPAWN_POINTER_DELTA); }\n"
-            "__attribute__((naked)) static void original_init(void) {}\n"
-            "\nvoid xsim_libkernel_init(void) {}\n"
-        )
-        rewritten = build_adapters.rewrite_kernel_source_bindings("kernel_init.c", raw_init)
-        self.assertIn("xsim_raw_sys_posix_spawn", rewritten)
-        self.assertIn("xsim_original___libkernel_init", rewritten)
-        self.assertNotIn("XSIM_SYS_POSIX_SPAWN_POINTER_DELTA", rewritten)
-        self.assertNotIn("__attribute__((naked))", rewritten)
+        with self.assertRaises(ValueError):
+            oci_build.render_in_container_build_script(jobs=4, arch="riscv64")
 
-    def test_set_macho_platform_updates_build_version(self) -> None:
-        import struct
+    def test_verify_adapter_sources_and_rejects_opaque_binaries(self) -> None:
+        import hashlib
+        import shutil
+
+        manifest_sha, hashes = build_adapters.verify_adapter_sources(OCI_DIR.parent / "adapters")
+        self.assertEqual(len(manifest_sha), 64)
+        self.assertEqual(len(hashes), 57)
 
         with tempfile.TemporaryDirectory() as tmp:
-            macho = Path(tmp) / "test.dylib"
-            lc = struct.pack("<6I", 0x32, 24, 1, 0x0B0000, 0x0B0000, 0)
-            hdr = struct.pack("<8I", 0xFEEDFACF, 0x01000007, 3, 6, 1, len(lc), 0, 0)
-            macho.write_bytes(hdr + lc + b"\x00" * 64)
-            build_adapters.set_macho_platform(macho, 7, minos=0x1A0500, sdk=0x1A0500)
-            raw = macho.read_bytes()
-            cmd, sz, plat, minos, sdk, ntools = struct.unpack_from("<6I", raw, 32)
-            self.assertEqual((cmd, sz, plat, minos, sdk, ntools), (0x32, 24, 7, 0x1A0500, 0x1A0500, 0))
+            root = Path(tmp) / "adapters"
+            for grp in ("display", "kernel", "networking"):
+                (root / grp).mkdir(parents=True)
+            sample = root / "kernel" / "sample.c"
+            sample.write_text("int ok(void) { return 0; }\n", encoding="utf-8")
+            digest = hashlib.sha256(sample.read_bytes()).hexdigest()
+            manifest = root / "MANIFEST.toml"
+            manifest.write_text(
+                'schema_version = 1\nmilestone = "xsim-wave6.28"\n'
+                f'[[files]]\npath = "kernel/sample.c"\ngroup = "kernel"\nsha256 = "{digest}"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(build_adapters.verify_adapter_sources(root)[1], {"kernel/sample.c": digest})
+
+            opaque = root / "display" / "opaque.macho"
+            opaque.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 60)
+            with self.assertRaises(RuntimeError):
+                build_adapters.verify_adapter_sources(root)
+            opaque.unlink()
+
+            asm = root / "kernel" / "stub.S"
+            asm.write_text(".text\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                build_adapters.verify_adapter_sources(root)
+            asm.unlink()
+
+            shutil.rmtree(root)
+
+    def test_set_macho_platform_updates_build_version_x86_and_arm64(self) -> None:
+        import struct
+
+        for cpu in (build_adapters.MACHO_CPU_X86_64, build_adapters.MACHO_CPU_ARM64):
+            with tempfile.TemporaryDirectory() as tmp:
+                macho = Path(tmp) / "test.dylib"
+                lc = struct.pack("<6I", 0x32, 24, 1, 0x0B0000, 0x0B0000, 0)
+                hdr = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 6, 1, len(lc), 0, 0)
+                macho.write_bytes(hdr + lc + b"\x00" * 64)
+                build_adapters.set_macho_platform(macho, 7, minos=0x1A0500, sdk=0x1A0500, expected_cpu=cpu)
+                raw = macho.read_bytes()
+                cmd, sz, plat, minos, sdk, ntools = struct.unpack_from("<6I", raw, 32)
+                self.assertEqual((cmd, sz, plat, minos, sdk, ntools), (0x32, 24, 7, 0x1A0500, 0x1A0500, 0))
+                with self.assertRaises(ValueError):
+                    build_adapters.set_macho_platform(macho, 7, expected_cpu=cpu ^ 1)
 
     def test_append_empty_segment_split_info(self) -> None:
         import struct
 
-        with tempfile.TemporaryDirectory() as tmp:
-            macho = Path(tmp) / "stub.dylib"
-            segname = b"__LINKEDIT".ljust(16, b"\x00")
-            le_cmd = struct.pack("<2I16s4Q4I", 0x19, 72, segname, 0x4000, 4096, 4096, 16, 1, 1, 0, 0)
-            hdr = struct.pack("<8I", 0xFEEDFACF, 0x01000007, 3, 6, 1, len(le_cmd), 0, 0)
-            blob = hdr + le_cmd + b"\x00" * (4096 - 32 - len(le_cmd)) + b"\x11" * 16 + b"\x22" * 5
-            macho.write_bytes(blob)
+        for cpu, align in (
+            (build_adapters.MACHO_CPU_X86_64, 4096),
+            (build_adapters.MACHO_CPU_ARM64, 16384),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                macho = Path(tmp) / "stub.dylib"
+                segname = b"__LINKEDIT".ljust(16, b"\x00")
+                le_cmd = struct.pack("<2I16s4Q4I", 0x19, 72, segname, 0x4000, align, 4096, 16, 1, 1, 0, 0)
+                hdr = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 6, 1, len(le_cmd), 0, 0)
+                blob = hdr + le_cmd + b"\x00" * (4096 - 32 - len(le_cmd)) + b"\x11" * 16 + b"\x22" * 5
+                macho.write_bytes(blob)
 
-            build_adapters.append_empty_segment_split_info(macho)
-            updated = macho.read_bytes()
-            _, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", updated, 0)
-            self.assertEqual(ncmds, 2)
-            self.assertEqual(sizeofcmds, 72 + 16)
-            split_cmd, split_sz, dataoff, datasize = struct.unpack_from("<4I", updated, 32 + 72)
-            self.assertEqual((split_cmd, split_sz, datasize), (0x1E, 16, 8))
-            self.assertEqual(dataoff % 8, 0)
-            self.assertEqual(len(updated), dataoff + 8)
-            self.assertEqual(updated[dataoff:], b"\x00" * 8)
-            _, _, new_vmsize, new_fileoff, new_filesize = struct.unpack_from("<16s4Q", updated, 32 + 8)
-            self.assertEqual(new_filesize, (dataoff + 8) - new_fileoff)
-            self.assertEqual(new_vmsize % 4096, 0)
-            self.assertGreaterEqual(new_vmsize, new_filesize)
-
-            with self.assertRaises(ValueError):
                 build_adapters.append_empty_segment_split_info(macho)
+                updated = macho.read_bytes()
+                _, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", updated, 0)
+                self.assertEqual(ncmds, 2)
+                self.assertEqual(sizeofcmds, 72 + 16)
+                split_cmd, split_sz, dataoff, datasize = struct.unpack_from("<4I", updated, 32 + 72)
+                self.assertEqual((split_cmd, split_sz, datasize), (0x1E, 16, 8))
+                self.assertEqual(dataoff % 8, 0)
+                self.assertEqual(len(updated), dataoff + 8)
+                self.assertEqual(updated[dataoff:], b"\x00" * 8)
+                _, _, new_vmsize, new_fileoff, new_filesize = struct.unpack_from("<16s4Q", updated, 32 + 8)
+                self.assertEqual(new_filesize, (dataoff + 8) - new_fileoff)
+                self.assertEqual(new_vmsize % align, 0)
+                self.assertGreaterEqual(new_vmsize, new_filesize)
 
-    def test_reexported_dylib_paths(self) -> None:
+                with self.assertRaises(ValueError):
+                    build_adapters.append_empty_segment_split_info(macho)
+
+    def test_reexported_dylib_paths_and_arch_provenance_validation(self) -> None:
         import struct
 
-        with tempfile.TemporaryDirectory() as tmp:
-            macho = Path(tmp) / "reexp.dylib"
-            target_bytes = b"/usr/lib/system/libxsim_kernel.dylib\x00"
-            cmdsize = ((24 + len(target_bytes) + 7) // 8) * 8
-            lc = struct.pack("<6I", 0x8000001F, cmdsize, 24, 2, 0x10000, 0x10000) + target_bytes
-            lc = lc.ljust(cmdsize, b"\x00")
-            hdr = struct.pack("<8I", 0xFEEDFACF, 0x01000007, 3, 6, 1, len(lc), 0, 0)
-            macho.write_bytes(hdr + lc)
-            self.assertEqual(
-                build_adapters.reexported_dylib_paths(macho),
-                ["/usr/lib/system/libxsim_kernel.dylib"],
-            )
+        for cpu, arch_name in (
+            (build_adapters.MACHO_CPU_X86_64, "x86_64"),
+            (build_adapters.MACHO_CPU_ARM64, "arm64"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                macho = Path(tmp) / "reexp.dylib"
+                target_bytes = b"/usr/lib/system/libxsim_kernel.dylib\x00"
+                cmdsize = ((24 + len(target_bytes) + 7) // 8) * 8
+                lc = struct.pack("<6I", 0x8000001F, cmdsize, 24, 2, 0x10000, 0x10000) + target_bytes
+                lc = lc.ljust(cmdsize, b"\x00")
+                hdr = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 6, 1, len(lc), 0, 0)
+                macho.write_bytes(hdr + lc)
+                self.assertEqual(
+                    build_adapters.reexported_dylib_paths(macho),
+                    ["/usr/lib/system/libxsim_kernel.dylib"],
+                )
+                meta = build_adapters.inspect_built_artifact(macho, build_adapters.ARCH_SPECS[arch_name])
+                self.assertEqual(meta["format"], f"macho_{arch_name}")
+                self.assertEqual(meta["optimization"], "-O2")
+                self.assertTrue(meta["source_built"])
+                other = "arm64" if arch_name == "x86_64" else "x86_64"
+                with self.assertRaises(RuntimeError):
+                    build_adapters.inspect_built_artifact(macho, build_adapters.ARCH_SPECS[other])
+
+        self.assertEqual(build_adapters.ARCH_SPECS["arm64"].metal_server_cflags, ())
+        self.assertEqual(oci_build.resolve_target_platform("arm64", "linux/arm64"), "linux/arm64")
 
     def test_no_lab_paths_hardcoded_in_oci_files(self) -> None:
         for path in OCI_DIR.iterdir():

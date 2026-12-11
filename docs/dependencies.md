@@ -6,16 +6,31 @@ Keep the transitive tree minimal and respect crate-level license boundaries
 
 ## Workspace Runtime Dependencies (MIT / Apache-2.0)
 
-| Crate | Pulled in by | Why |
+| Crate | Pulled in by | License / Role |
 | --- | --- | --- |
-| `serde` `=1.0.229` (`derive`) | `xsim-core`, `xsim-simctl`, `xsim-runtime`, `xsim-serve`, `xsim-viewer`, `xsim-gpud`, `xsim-cli` | Structured serialization for `pins/forks.toml`, `adapters/MANIFEST.toml`, `simctl --json`, refusal ledger, and config structs. |
-| `serde_json` `=1.0.154` | `xsim-simctl`, `xsim-cli` | Deterministic JSON parsing and output matching macOS `xcrun simctl` schemas and CLI diagnostics. |
-| `sha2` `=0.10.9` | `xsim-core` | Pure-Rust streaming SHA-256 verification for `adapters/MANIFEST.toml` and staged container artifacts. |
-| `toml` `=1.1.2` | `xsim-core` | Reading and validating [pins/forks.toml](../pins/forks.toml), [adapters/MANIFEST.toml](../adapters/MANIFEST.toml), and runtime manifests. |
+| `plist` `=1.10.5` | `xsim-simctl` | `MIT` — Binary/XML Info.plist and simulator runtime plist parsing (`simctl`). |
+| `png` `=0.18.1` | `xsim-serve` | `MIT OR Apache-2.0` — Pure-Rust RGBA screenshot encoding (`/screenshot.png`, `simctl io screenshot`). |
+| `ash` `=0.38.0` (`std`, `loaded`) | `xsim-viewer` | `MIT OR Apache-2.0` — Dynamic Vulkan loader & zero-copy swapchain presentation. |
+| `ash-window` `=0.13.0` | `xsim-viewer` | `MIT OR Apache-2.0` — WSI Vulkan surface creation over `raw-window-handle`. |
+| `raw-window-handle` `=0.6.2` | `xsim-viewer` | `MIT OR Apache-2.0` — Native X11/Wayland surface handle traits. |
+| `winit` `=0.30.13` (`rwh_06`, `x11`, `wayland`) | `xsim-viewer` | `Apache-2.0` — Zero-Qt Linux desktop viewport windowing & input events. |
+| `libc` `=0.2.191` | `xsim-viewer`, `xsim-gpud`, `xsim-serve` (Stage G) | `MIT OR Apache-2.0` — Linux POSIX FD / `dma-buf` / `dlopen` ABI types (`#[forbid(unsafe_code)]` preserved outside isolated FFI modules). |
+| `serde` `=1.0.229` (`derive`) | `xsim-core`, `xsim-simctl`, `xsim-runtime`, `xsim-serve`, `xsim-viewer`, `xsim-gpud`, `xsim-cli` | `MIT OR Apache-2.0` — Structured serialization for `pins/*.toml`, `adapters/MANIFEST.toml`, `simctl --json`, refusal ledger, and config structs. |
+| `serde_json` `=1.0.154` | `xsim-simctl`, `xsim-runtime`, `xsim-serve`, `xsim-viewer`, `xsim-cli` | `MIT OR Apache-2.0` — Deterministic JSON parsing and output matching macOS `xcrun simctl` schemas and HTTP/MCP APIs. |
+| `sha2` `=0.10.9` (`std`) | `xsim-core`, `xsim-serve` (Stage G) | `MIT OR Apache-2.0` — Pure-Rust streaming SHA-256 verification for `adapters/MANIFEST.toml`, staged container artifacts, and RFC 6455 / OAuth2 tokens. |
+| `toml` `=1.1.2` | `xsim-core` | `MIT OR Apache-2.0` — Reading and validating [`pins/forks.toml`](../pins/forks.toml), [`pins/oci.toml`](../pins/oci.toml), and [`adapters/MANIFEST.toml`](../adapters/MANIFEST.toml). |
+| `rustix` `=1.1.6` | `xsim-runtime` (Stage G) | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` — Safe Linux cgroup/flock/process supervision without `unsafe` in `xsim-runtime`. |
+| `libloading` `=0.8.9` | `xsim-serve` (Stage G) | `ISC` — Runtime `dlopen` of optional system video/audio codecs (`NVENC`/`VA-API`/`OpenH264`, `libjpeg.so.8`, `libopus.so.0`) isolated inside `codec_ffi/`. |
 
-## Planned Dependencies (Future Stage 4.1c–4.4 Milestones)
+## Isolated GPU Daemon Dependencies (`LGPL-3.0-or-later OR GPL-2.0-or-later`, `crates/xsim-gpud` only)
 
-- **Stage 4.1c (`xsim-runtime`):** container/process supervision and APFS mount orchestration (`rustix` for safe POSIX FD/socket handling).
-- **Stage 4.2 (`xsim-gpud`, LGPL/GPL isolated):** `metal2vulkan` + `ash` Vulkan 1.3 + `dma-buf`/`memfd` FD export.
-- **Stage 4.2 (`xsim-viewer`, MIT/Apache-2.0):** `winit` + `ash` zero-copy Vulkan swapchain presentation (zero Qt dependency).
-- **Stage 4.2 (`xsim-serve`, MIT/Apache-2.0):** lightweight HTTP + WebSocket endpoint for AVCC H.264 / MJPEG streaming and binary touch/key input.
+| Dependency | Version / Rev | Why |
+| --- | --- | --- |
+| `metal2vulkan` + `metal2vulkan-runtime` | git rev `d8735b75f08b42544c610bf86999dafd00c3c54d` | Metal-on-Vulkan translation inside isolated `xsim-gpud` process over Unix domain socket + `dma-buf`/`memfd` FD IPC (`ADR-0001`). |
+| `ash` | `0.38` (`std`) | Vulkan 1.3 command buffer submission & `dma-buf` memory export inside `xsim-gpud`. |
+
+## Adapter & Container Source Provenance Rule (Stage H)
+
+- Zero opaque committed Mach-O, ELF, `.S` assembly trampolines, or `.a`/`.dylib` binaries are permitted under [`adapters/`](../adapters/) or [`oci/`](../oci/).
+- Every active adapter source is SHA-256 pinned in [`adapters/MANIFEST.toml`](../adapters/MANIFEST.toml) and compiled reproducibly from source at `-O2` via [`oci/build_adapters.py`](../oci/build_adapters.py), emitting `xsim-provenance.json`.
+- M2 kernel adapters live cleanly in the 8 GPL/APSL/BSD StackFlip forks pinned in [`pins/forks.toml`](../pins/forks.toml).

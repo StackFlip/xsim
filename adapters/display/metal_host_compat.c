@@ -24,20 +24,20 @@ extern void xpc_connection_enable_sim2host_4sim(xpc_connection_t);
 
 #define MAX_ADAPTED_CONNECTIONS 64
 
-extern int xsim_metal_tramp_lookup(uint32_t, const char *, uint32_t *);
-extern xpc_connection_t xsim_metal_tramp_create(const char *, dispatch_queue_t, uint64_t);
-extern void xsim_metal_tramp_enable(xpc_connection_t);
+static int xsim_metal_tramp_lookup(uint32_t, const char *, uint32_t *);
+static xpc_connection_t xsim_metal_tramp_create(const char *, dispatch_queue_t, uint64_t);
+static void xsim_metal_tramp_enable(xpc_connection_t);
 
 __attribute__((used, visibility("hidden"), section("__DATA,__interpose")))
-struct { const void *replacement; int (*original)(uint32_t, const char *, uint32_t *); }
+static struct { const void *replacement; int (*original)(uint32_t, const char *, uint32_t *); }
 xsim_metal_lookup_interpose = { xsim_metal_tramp_lookup, bootstrap_look_up };
 
 __attribute__((used, visibility("hidden"), section("__DATA,__interpose")))
-struct { const void *replacement; xpc_connection_t (*original)(const char *, dispatch_queue_t, uint64_t); }
+static struct { const void *replacement; xpc_connection_t (*original)(const char *, dispatch_queue_t, uint64_t); }
 xsim_metal_create_interpose = { xsim_metal_tramp_create, xpc_connection_create_mach_service };
 
 __attribute__((used, visibility("hidden"), section("__DATA,__interpose")))
-struct { const void *replacement; void (*original)(xpc_connection_t); }
+static struct { const void *replacement; void (*original)(xpc_connection_t); }
 xsim_metal_enable_interpose = { xsim_metal_tramp_enable, xpc_connection_enable_sim2host_4sim };
 
 static uint32_t parent_bootstrap;
@@ -122,12 +122,14 @@ void xsim_metal_host_clear_parent_port(void)
     if (parent) mach_port_deallocate(mach_task_self_, parent);
 }
 
+#if defined(__x86_64__)
 static int matches(const unsigned char *a, const unsigned char *b, size_t length)
 {
     for (size_t i = 0; i < length; ++i)
         if (a[i] != b[i]) return 0;
     return 1;
 }
+#endif
 
 static int flag_enabled(const char *name)
 {
@@ -177,6 +179,7 @@ static int matches_metal_service(const char *name)
     return name[i] == 0 || (name[i] == '.' && name[i + 1] != 0);
 }
 
+#if defined(__x86_64__)
 static int segname_equals(const unsigned char *seg, const char *expected)
 {
     size_t i = 0;
@@ -224,9 +227,11 @@ static int image_uuid(const unsigned char *base, const unsigned char *uuid, size
     }
     return 0;
 }
+#endif
 
 int xsim_metal_host_check_xpc_image(const void *base)
 {
+#if defined(__x86_64__)
     static const unsigned char uuid[] = {0x5c,0x74,0xd9,0x4f,0xa6,0x5c,0x39,0xd3,0x82,0x3c,0x1f,0x19,0xb9,0x94,0xdb,0x3d};
     static const unsigned char getter[] = {0x8b,0x87,0xc0,0,0,0,0xc3};
     static const unsigned char setter[] = {0xc7,0x83,0xc0,0,0,0,2,0,0,0};
@@ -238,10 +243,15 @@ int xsim_metal_host_check_xpc_image(const void *base)
     return matches(image + 0xb541, getter, sizeof(getter)) &&
            matches(image + 0xe45e, setter, sizeof(setter)) &&
            matches(image + 0x36ca0, magic, sizeof(magic)) ? 0 : -1;
+#else
+    (void)base;
+    return -1;
+#endif
 }
 
 int xsim_metal_host_check_driver_image(const void *base)
 {
+#if defined(__x86_64__)
     static const unsigned char uuid[] = {0x1b,0x77,0xa2,0x23,0xcc,0x08,0x3c,0x90,0xac,0xf2,0x40,0x1d,0xf0,0xd4,0xb1,0x4a};
     static const unsigned char lookup_call[] = {0xe8,0x59,0x0c,0x02,0x00};
     static const unsigned char create_call[] = {0xe8,0xe4,0x0c,0x02,0x00};
@@ -253,6 +263,10 @@ int xsim_metal_host_check_driver_image(const void *base)
     return matches(image + 0x31b2, lookup_call, sizeof(lookup_call)) &&
            matches(image + 0x3259, create_call, sizeof(create_call)) &&
            matches(image + 0x3273, enable_call, sizeof(enable_call)) ? 0 : -1;
+#else
+    (void)base;
+    return -1;
+#endif
 }
 
 static int driver_caller(void *caller, size_t expected_return_offset)
@@ -382,8 +396,7 @@ static int select_host_mode(xpc_connection_t connection)
     return 0;
 }
 
-__attribute__((visibility("hidden")))
-int xsim_metal_should_intercept_lookup(const char *name, void *caller)
+static int xsim_metal_should_intercept_lookup(const char *name, void *caller)
 {
     return matches_metal_service(name) &&
            flag_enabled("XSIM_METAL_HOST_BRIDGE") &&
@@ -391,8 +404,7 @@ int xsim_metal_should_intercept_lookup(const char *name, void *caller)
            driver_caller(caller, 0x31b7);
 }
 
-__attribute__((visibility("hidden")))
-int xsim_metal_should_intercept_create(const char *name, uint64_t flags, void *caller)
+static int xsim_metal_should_intercept_create(const char *name, uint64_t flags, void *caller)
 {
     return !flags &&
            matches_metal_service(name) &&
@@ -401,8 +413,7 @@ int xsim_metal_should_intercept_create(const char *name, uint64_t flags, void *c
            driver_caller(caller, 0x325e);
 }
 
-__attribute__((visibility("hidden")))
-int xsim_metal_should_intercept_enable(xpc_connection_t connection, void *caller)
+static int xsim_metal_should_intercept_enable(xpc_connection_t connection, void *caller)
 {
     return is_tracked_connection(connection) &&
            flag_enabled("XSIM_METAL_HOST_BRIDGE") &&
@@ -410,8 +421,7 @@ int xsim_metal_should_intercept_enable(xpc_connection_t connection, void *caller
            driver_caller(caller, 0x3278);
 }
 
-__attribute__((visibility("hidden")))
-int xsim_metal_bridged_lookup(uint32_t bootstrap, const char *name, uint32_t *port)
+static int xsim_metal_bridged_lookup(uint32_t bootstrap, const char *name, uint32_t *port)
 {
     int (*original)(uint32_t, const char *, uint32_t *) =
         ((volatile __typeof__(xsim_metal_lookup_interpose) *)&xsim_metal_lookup_interpose)->original;
@@ -432,8 +442,7 @@ int xsim_metal_bridged_lookup(uint32_t bootstrap, const char *name, uint32_t *po
     return result;
 }
 
-__attribute__((visibility("hidden")))
-xpc_connection_t xsim_metal_create_host_service(const char *name, dispatch_queue_t queue, uint64_t flags)
+static xpc_connection_t xsim_metal_create_host_service(const char *name, dispatch_queue_t queue, uint64_t flags)
 {
     xpc_connection_t (*original)(const char *, dispatch_queue_t, uint64_t) =
         ((volatile __typeof__(xsim_metal_create_interpose) *)&xsim_metal_create_interpose)->original;
@@ -476,8 +485,7 @@ xpc_connection_t xsim_metal_create_host_service(const char *name, dispatch_queue
     return conn;
 }
 
-__attribute__((visibility("hidden")))
-void xsim_metal_enable_host_mode(xpc_connection_t connection)
+static void xsim_metal_enable_host_mode(xpc_connection_t connection)
 {
     void (*original)(xpc_connection_t) =
         ((volatile __typeof__(xsim_metal_enable_interpose) *)&xsim_metal_enable_interpose)->original;
@@ -488,4 +496,43 @@ void xsim_metal_enable_host_mode(xpc_connection_t connection)
                getpid(), prog ? prog : "<null>", connection);
         fflush(0);
     }
+}
+
+/* Tail-call trampolines preserve the original caller's return address across
+ * dyld interpose chains (`XsimIOSurfaceHostSim`, `XsimHIDHostSim`) cleanly
+ * on both x86_64 and arm64 without architecture-specific `.S` stubs. */
+static int xsim_metal_tramp_lookup(uint32_t bootstrap, const char *name, uint32_t *port)
+{
+    if (xsim_metal_should_intercept_lookup(name, __builtin_return_address(0))) {
+        __attribute__((musttail))
+        return xsim_metal_bridged_lookup(bootstrap, name, port);
+    }
+    int (*original)(uint32_t, const char *, uint32_t *) =
+        ((volatile __typeof__(xsim_metal_lookup_interpose) *)&xsim_metal_lookup_interpose)->original;
+    __attribute__((musttail))
+    return original(bootstrap, name, port);
+}
+
+static xpc_connection_t xsim_metal_tramp_create(const char *name, dispatch_queue_t queue, uint64_t flags)
+{
+    if (xsim_metal_should_intercept_create(name, flags, __builtin_return_address(0))) {
+        __attribute__((musttail))
+        return xsim_metal_create_host_service(name, queue, flags);
+    }
+    xpc_connection_t (*original)(const char *, dispatch_queue_t, uint64_t) =
+        ((volatile __typeof__(xsim_metal_create_interpose) *)&xsim_metal_create_interpose)->original;
+    __attribute__((musttail))
+    return original(name, queue, flags);
+}
+
+static void xsim_metal_tramp_enable(xpc_connection_t connection)
+{
+    if (xsim_metal_should_intercept_enable(connection, __builtin_return_address(0))) {
+        __attribute__((musttail))
+        return xsim_metal_enable_host_mode(connection);
+    }
+    void (*original)(xpc_connection_t) =
+        ((volatile __typeof__(xsim_metal_enable_interpose) *)&xsim_metal_enable_interpose)->original;
+    __attribute__((musttail))
+    return original(connection);
 }

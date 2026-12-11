@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -16,9 +17,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+import build_adapters
+
 DEFAULT_MIN_FREE_GIB = 20
 DEFAULT_BUILDER_TAG = "xsim-builder:24.04"
 DEFAULT_RUNTIME_TAG = "localhost/xsim-runtime:wave6.28"
+ARCH_PLATFORMS = {
+    "x86_64": "linux/amd64",
+    "arm64": "linux/arm64",
+}
 DEFAULT_INSTALL_COMPONENTS = (
     "core",
     "system",
@@ -153,6 +160,8 @@ def ensure_builder_image(
     engine: str,
     builder_tag: str,
     builder_file: Path,
+    *,
+    platform_name: str | None = None,
 ) -> None:
     """Ensure the Ubuntu 24.04 Darling + LLVM-19 builder image is present."""
     probe = subprocess.run(
@@ -161,28 +170,38 @@ def ensure_builder_image(
         stderr=subprocess.DEVNULL,
         check=False,
     )
-    if probe.returncode == 0:
+    if probe.returncode == 0 and platform_name is None:
         return
 
     cmd = [
         engine,
         "build",
         "--network=host",
-        "-f",
-        str(builder_file),
-        "-t",
-        builder_tag,
-        str(builder_file.parent),
     ]
+    if platform_name is not None:
+        cmd.extend(["--platform", platform_name])
+    cmd.extend(
+        [
+            "-f",
+            str(builder_file),
+            "-t",
+            builder_tag,
+            str(builder_file.parent),
+        ]
+    )
     run_checked(cmd)
 
 
 def render_in_container_build_script(
     jobs: int,
     install_components: Sequence[str] = DEFAULT_INSTALL_COMPONENTS,
+    arch: str = "x86_64",
 ) -> str:
-    """Generate the offline in-container shell script compiling all artifacts."""
+    """Generate the offline in-container shell script compiling all artifacts at -O2."""
+    if arch not in ARCH_PLATFORMS:
+        raise ValueError(f"unsupported target arch: {arch!r}")
     comp_list = " ".join(install_components)
+    sys_proc = "aarch64" if arch == "arm64" else "x86_64"
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
@@ -190,7 +209,7 @@ JOBS={jobs}
 rm -rf /out/apfs-fuse /out/xsim_configd_host /out/darling-rootfs
 mkdir -p /out/darling-rootfs /work/build-apfs /work/build-darling /work/build-adapters
 
-echo "[1/3] Building apfs-fuse..."
+echo "[1/3] Building apfs-fuse (-O2)..."
 mkdir -p /work/build-darling /work/build-adapters
 rm -rf /out/apfs-fuse /out/xsim_configd_host /out/xsim-adapters /out/darling-rootfs
 cmake -G Ninja -S /src/apfs-fuse -B /work/build-apfs \
@@ -199,28 +218,11 @@ cmake -G Ninja -S /src/apfs-fuse -B /work/build-apfs \
 cmake --build /work/build-apfs --target apfs-fuse -j "${{JOBS}}"
 install -m 0755 /work/build-apfs/apfs-fuse /out/apfs-fuse
 
-echo "[2/3] Building Darling core + cli;gui + darlingserver + mldr..."
-cat <<'EOF' > /work/build-darling/xsim-opt-o2.cmake
-add_compile_options($<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-O2>)
-cmake_language(DEFER CALL add_compile_options $<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-O2>)
-EOF
+echo "[2/3] Building Darling core + cli;gui + darlingserver + mldr (native Release -O2, {arch})..."
 env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
     cmake -G "Unix Makefiles" -S /src/darling -B /work/build-darling \
-    -DCMAKE_BUILD_TYPE= \
-    -DCMAKE_PROJECT_darlingserver_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
-    -DCMAKE_PROJECT_darlingserver-duct-tape_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
-    -DCMAKE_PROJECT_libsimple_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
-    -DCMAKE_PROJECT_dyld-bin_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
-    -DCMAKE_PROJECT_mldr_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
-    -DCMAKE_PROJECT_darling-libsystem_kernel_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
-    -DCMAKE_PROJECT_emulation_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
-    -DCMAKE_PROJECT_libc-pthreads_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
-    -DCMAKE_PROJECT_libplatform_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
-    -DCMAKE_PROJECT_kqueue_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
-    -DCMAKE_PROJECT_libdispatch_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
-    -DCMAKE_PROJECT_xpc_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
-    -DCMAKE_PROJECT_darling-libsystem_c_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
-    -DCMAKE_PROJECT_darling-libsystem_malloc_INCLUDE=/work/build-darling/xsim-opt-o2.cmake \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_SYSTEM_PROCESSOR={sys_proc} \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DDEBIAN_PACKAGING=ON \
@@ -255,8 +257,9 @@ for comp in {comp_list}; do
     DESTDIR=/out/darling-rootfs cmake --install /work/build-darling --component "${{comp}}"
 done
 
-echo "[3/3] Building StackFlip kernel, display, helper, and networking adapters..."
+echo "[3/3] Building StackFlip kernel, display, helper, and networking adapters ({arch}, -O2)..."
 python3 /work/build_adapters.py \
+    --arch {arch} \
     --darling-src /src/darling \
     --darling-build /work/build-darling \
     --darling-rootfs /out/darling-rootfs \
@@ -288,15 +291,18 @@ def build_staged_artifacts(
     context_dir: Path,
     work_dir: Path,
     jobs: int,
+    arch: str = "x86_64",
+    platform_name: str | None = None,
 ) -> None:
     """Run the offline builder container to populate context_dir."""
+    del adapters_net_dir
     verify_apfs_fuse_submodule(forks_dir)
     context_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
     build_script = work_dir / "build_inside_container.sh"
     build_script.write_text(
-        render_in_container_build_script(jobs=jobs),
+        render_in_container_build_script(jobs=jobs, arch=arch),
         encoding="utf-8",
     )
     build_script.chmod(0o755)
@@ -307,6 +313,8 @@ def build_staged_artifacts(
         "--rm",
         "--network=none",
     ]
+    if platform_name is not None:
+        cmd.extend(["--platform", platform_name])
     if engine == "podman":
         cmd.append("--userns=keep-id")
     build_apfs_dir = work_dir / "build-apfs"
@@ -353,18 +361,25 @@ def build_runtime_image(
     runtime_file: Path,
     runtime_tag: str,
     context_dir: Path,
+    platform_name: str | None = None,
 ) -> str:
     """Build the lean runtime OCI image and return its image ID."""
     cmd = [
         engine,
         "build",
         "--network=host",
-        "-f",
-        str(runtime_file),
-        "-t",
-        runtime_tag,
-        str(context_dir),
     ]
+    if platform_name is not None:
+        cmd.extend(["--platform", platform_name])
+    cmd.extend(
+        [
+            "-f",
+            str(runtime_file),
+            "-t",
+            runtime_tag,
+            str(context_dir),
+        ]
+    )
     run_checked(cmd)
     id_proc = run_checked(
         [engine, "image", "inspect", "--format", "{{.Id}}", runtime_tag],
@@ -452,11 +467,34 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Path to pins/forks.toml manifest.",
     )
     parser.add_argument(
+        "--arch",
+        choices=tuple(ARCH_PLATFORMS),
+        default="x86_64",
+        help="Target container and adapter architecture (default: x86_64).",
+    )
+    parser.add_argument(
+        "--platform",
+        default=None,
+        help="Optional explicit OCI platform (e.g. linux/amd64 or linux/arm64).",
+    )
+    parser.add_argument(
         "--skip-fork-check",
         action="store_true",
         help="Skip clean working tree / HEAD commit check against pins/forks.toml.",
     )
     return parser.parse_args(argv)
+
+
+def resolve_target_platform(arch: str, explicit_platform: str | None) -> str | None:
+    """Resolve OCI --platform argument when requested or targeting non-host arch."""
+    if explicit_platform:
+        return explicit_platform
+    host_arch = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}.get(
+        platform.machine().lower()
+    )
+    if host_arch != arch:
+        return ARCH_PLATFORMS[arch]
+    return None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -466,6 +504,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise ValueError(f"--jobs must be >= 1, got {args.jobs}")
     if not CONFIGD_SOURCE.is_file():
         raise FileNotFoundError(f"missing migrated adapter source {CONFIGD_SOURCE}")
+    build_adapters.verify_adapter_sources(ADAPTERS_DIR)
 
     check_disk_floor(args.build_dir, args.min_free_gib)
 
@@ -475,12 +514,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         resolved_forks = verify_forks(args.forks_dir.resolve(), pins)
 
+    platform_name = resolve_target_platform(args.arch, args.platform)
     builder_file = OCI_DIR / "Builder.Containerfile"
     runtime_file = OCI_DIR / "Runtime.Containerfile"
     context_dir = args.build_dir / "context"
     work_dir = args.build_dir / "work"
 
-    ensure_builder_image(args.engine, args.builder_tag, builder_file)
+    ensure_builder_image(
+        args.engine,
+        args.builder_tag,
+        builder_file,
+        platform_name=platform_name,
+    )
     build_staged_artifacts(
         engine=args.engine,
         builder_tag=args.builder_tag,
@@ -489,6 +534,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         context_dir=context_dir,
         work_dir=work_dir,
         jobs=args.jobs,
+        arch=args.arch,
+        platform_name=platform_name,
     )
 
     image_id = build_runtime_image(
@@ -496,6 +543,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         runtime_file=runtime_file,
         runtime_tag=args.tag,
         context_dir=context_dir,
+        platform_name=platform_name,
     )
 
     archive_sha256: str | None = None
@@ -507,10 +555,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     adapters_manifest_path = context_dir / "xsim-adapters" / "adapters-manifest.json"
+    provenance_path = context_dir / "xsim-adapters" / "xsim-provenance.json"
     adapters_manifest = json.loads(adapters_manifest_path.read_text(encoding="utf-8"))
     receipt = {
         "schema_version": 1,
         "milestone": milestone,
+        "arch": args.arch,
+        "platform": platform_name or ARCH_PLATFORMS[args.arch],
+        "optimization": "-O2",
         "built_at_utc": datetime.now(UTC).isoformat(),
         "engine": args.engine,
         "builder_tag": args.builder_tag,
@@ -523,6 +575,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "apfs_fuse_sha256": sha256_file(context_dir / "apfs-fuse"),
             "xsim_configd_host_sha256": sha256_file(context_dir / "xsim-adapters/networking/xsim_configd_host"),
             "adapters_manifest_sha256": sha256_file(adapters_manifest_path),
+            "xsim_provenance_sha256": sha256_file(provenance_path) if provenance_path.is_file() else None,
             "adapter_artifact_count": adapters_manifest["artifact_count"],
         },
     }

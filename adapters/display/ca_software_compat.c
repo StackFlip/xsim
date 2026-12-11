@@ -19,14 +19,17 @@ __attribute__((used, section("__DATA,__interpose")))
 static struct { const void *replacement; void *(*original)(void); }
 interpose = { declineCompositorMetal, MTLCreateSystemDefaultDevice };
 
+#if defined(__x86_64__)
 static int equals(const unsigned char *a, const unsigned char *b, size_t size)
 {
     for (size_t i = 0; i < size; ++i) if (a[i] != b[i]) return 0;
     return 1;
 }
+#endif
 
 int xsim_ca_software_check_image(const void *address)
 {
+#if defined(__x86_64__)
     static const unsigned char uuid[16] = {
         0xcf,0xc8,0xfd,0xdc,0x7c,0x8a,0x33,0x7e,
         0x85,0x11,0x9c,0x20,0x1e,0x36,0x02,0x79
@@ -61,6 +64,10 @@ int xsim_ca_software_check_image(const void *address)
            equals(base + 0x1a853a, updateFallback, sizeof(updateFallback)) &&
            equals(base + 0x1a8637, surfaceFallback, sizeof(surfaceFallback)) &&
            equals(base + 0x280648, cpuConstructor, sizeof(cpuConstructor)) ? 0 : -1;
+#else
+    (void)address;
+    return -1;
+#endif
 }
 
 static void *declineCompositorMetal(void)

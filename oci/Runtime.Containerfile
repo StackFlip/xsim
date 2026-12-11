@@ -1,6 +1,7 @@
 FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
+ARG TARGETARCH
 
 # Lean container runtime: no Qt, no Xvfb, no host GPU drivers.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -11,7 +12,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libfuse3-3 \
     libbz2-1.0 \
     libicu74 \
-    libc6-i386 \
     libstdc++6 \
     libglib2.0-0t64 \
     libfontconfig1 \
@@ -24,6 +24,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libudev1 \
     libxml2 \
     ca-certificates \
+    && if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
+        apt-get install -y --no-install-recommends libc6-i386; \
+    fi \
     && rm -rf /var/lib/apt/lists/*
 
 # Ensure UID/GID 1000 is named xsim (Ubuntu 24.04 ships ubuntu at 1000:1000).

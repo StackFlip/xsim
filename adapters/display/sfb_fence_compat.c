@@ -42,8 +42,10 @@ extern int printf(const char *, ...);
 extern int fflush(void *);
 
 static void (*originalSetCancel)(void *, const void *);
+#if defined(__x86_64__)
 static unsigned char (*originalWait)(Object, Selector, uint64_t);
 static void (*originalDealloc)(Object, Selector);
+#endif
 static uintptr_t supportedCancelInvoke;
 static struct Context *contexts;
 static uint32_t contextLock;
@@ -94,6 +96,7 @@ void dispatch_source_set_cancel_handler(void *source, const void *handler)
     dispatch_source_set_cancel_handler_f(source, cancelCompleted);
 }
 
+#if defined(__x86_64__)
 static unsigned char waitForCancellation(Object fence, Selector selector, uint64_t timeout)
 {
     struct Context *context = 0;
@@ -123,9 +126,11 @@ static void fenceDeallocated(Object fence, Selector selector)
     if (removed) releaseContext(removed);
     originalDealloc(fence, selector);
 }
+#endif
 
 int xsim_sfb_prepare_fences(void *library)
 {
+#if defined(__x86_64__)
     if (supportedCancelInvoke) return 0;
     struct DlInfo image = {0};
     void *acquire = dlsym(library, "SFBSwapchainAcquireSurfaceFence");
@@ -144,6 +149,10 @@ int xsim_sfb_prepare_fences(void *library)
     supportedCancelInvoke = (uintptr_t)image.base + 0xaa81;
     printf("Apple SFB original wait + cancellation completion adapter enabled\n"); fflush(0);
     return 0;
+#else
+    (void)library;
+    return -1;
+#endif
 }
 
 __attribute__((constructor)) static void loadOriginalCancel(void)
