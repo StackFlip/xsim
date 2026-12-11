@@ -24,11 +24,23 @@ pub struct StoredDevice {
     pub last_booted_at: Option<String>,
 }
 
+/// Persistent Watch-Phone device pair stored in [`DeviceSet`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPair {
+    pub pair_udid: String,
+    pub watch_udid: String,
+    pub phone_udid: String,
+    #[serde(default)]
+    pub active: bool,
+}
+
 /// On-disk registry stored atomically at `<state_dir>/devices/device_set.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSet {
     pub schema: String,
     pub devices: Vec<StoredDevice>,
+    #[serde(default)]
+    pub pairs: Vec<StoredPair>,
 }
 
 impl Default for DeviceSet {
@@ -36,8 +48,20 @@ impl Default for DeviceSet {
         Self {
             schema: DEVICE_SET_SCHEMA.to_owned(),
             devices: Vec::new(),
+            pairs: Vec::new(),
         }
     }
+}
+
+/// Resolve a device pair by case-insensitive pair UDID.
+///
+/// # Errors
+/// Returns an error string when no pair matches `selector`.
+pub fn resolve_pair<'a>(pairs: &'a [StoredPair], selector: &str) -> Result<&'a StoredPair, String> {
+    pairs
+        .iter()
+        .find(|p| p.pair_udid.eq_ignore_ascii_case(selector))
+        .ok_or_else(|| format!("Invalid device pair: {selector}"))
 }
 
 /// Active container/daemon session metadata persisted at `<device_dir>/session.json`.
@@ -552,5 +576,13 @@ mod tests {
         assert_eq!(rec.container_starttime, None);
         assert_eq!(rec.cgroup_freeze_path, None);
         assert!(!rec.standby);
+    }
+
+    #[test]
+    fn device_set_deserializes_legacy_json_without_pairs_field() {
+        let legacy = r#"{"schema":"xsim.deviceset.v1","devices":[]}"#;
+        let set: DeviceSet = serde_json::from_str(legacy).unwrap();
+        assert_eq!(set.devices.len(), 0);
+        assert_eq!(set.pairs.len(), 0);
     }
 }

@@ -1,0 +1,16 @@
+{
+  "com.example.SampleApp": {
+    "ApplicationType": "User",
+    "Bundle": "file:///tmp/Containers/Bundle/Application/SampleApp.app/",
+    "CFBundleDisplayName": "SampleApp",
+    "CFBundleExecutable": "SampleApp",
+    "CFBundleIdentifier": "com.example.SampleApp",
+    "CFBundleName": "SampleApp",
+    "CFBundleVersion": "1.0",
+    "DataContainer": "file:///tmp/Containers/Data/Application/11111111-1111-4111-8111-111111111111/",
+    "GroupContainers": {
+      "group.com.example.shared": "file:///tmp/Containers/Shared/AppGroup/33333333-3333-4333-8333-333333333333/"
+    },
+    "Path": "/tmp/Containers/Bundle/Application/SampleApp.app"
+  }
+}

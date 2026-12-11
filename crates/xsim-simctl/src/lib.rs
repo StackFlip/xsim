@@ -3,6 +3,7 @@
 
 pub(crate) mod dev_ops;
 pub mod execute;
+pub mod extra_cmds;
 pub mod parse_dev;
 pub mod session;
 pub mod store;
@@ -165,6 +166,26 @@ pub enum SimctlCommand {
     AddMedia { device: String, paths: Vec<PathBuf> },
     /// `simctl log <device> stream|show ...`
     Log { device: String, action: LogAction },
+    /// `simctl clone <device> <new name>`
+    Clone { device: String, new_name: String },
+    /// `simctl pair <watch device> <phone device>`
+    Pair {
+        watch_device: String,
+        phone_device: String,
+    },
+    /// `simctl unpair <pair>`
+    Unpair { pair: String },
+    /// `simctl pair_activate <pair>`
+    PairActivate { pair: String },
+    /// `simctl keychain <device> add-root-cert|add-cert|reset`
+    Keychain {
+        device: String,
+        action: extra_cmds::KeychainAction,
+    },
+    /// `simctl listapps <device> [--json]`
+    ListApps { device: String, json: bool },
+    /// `simctl getenv <device> <variable name>`
+    GetEnv { device: String, variable: String },
 }
 
 /// Return `true` when `args` (after `--engine ... simctl`) consumes `stdin`.
@@ -176,7 +197,16 @@ pub fn simctl_command_reads_stdin(args: &[String]) -> bool {
     matches!(cmd, SimctlCommand::PbCopy { .. })
         || matches!(
             cmd,
-            SimctlCommand::Push { payload_path, .. } if payload_path == std::path::Path::new("-")
+            SimctlCommand::Push { ref payload_path, .. }
+                if payload_path == std::path::Path::new("-")
+        )
+        || matches!(
+            cmd,
+            SimctlCommand::Keychain {
+                action: extra_cmds::KeychainAction::AddRootCert { ref path }
+                    | extra_cmds::KeychainAction::AddCert { ref path },
+                ..
+            } if path == std::path::Path::new("-")
         )
 }
 
@@ -357,6 +387,13 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "privacy" => parse_privacy(rest),
         "addmedia" => parse_addmedia(rest),
         "log" => parse_log(rest),
+        "clone" => extra_cmds::parse_clone(rest),
+        "pair" => extra_cmds::parse_pair(rest),
+        "unpair" => extra_cmds::parse_unpair(rest),
+        "pair_activate" => extra_cmds::parse_pair_activate(rest),
+        "keychain" => extra_cmds::parse_keychain(rest),
+        "listapps" => extra_cmds::parse_listapps(rest),
+        "getenv" => extra_cmds::parse_getenv(rest),
         _ => Err(SimctlParseError::UnknownSubcommand(sub.clone())),
     }
 }

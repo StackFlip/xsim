@@ -1,0 +1,1109 @@
+//! Additional Apple `simctl` parity verbs (`clone`, `pair`, `unpair`,
+//! `pair_activate`, `keychain`, `listapps`, `getenv`) for Stage I.
+
+use std::collections::{BTreeMap, hash_map::DefaultHasher};
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use xsim_runtime::manifest::SpawnEnv;
+
+use crate::execute::{
+    LoadedState, SimctlContext, SimctlOutcome, active_state_label, find_device_runtime,
+    json_outcome, load_reconciled_state, resolve_device_and_session,
+};
+use crate::session::{SessionState, ensure_device_dir, remove_dir_tree};
+use crate::store::{
+    DeviceSet, StoredDevice, StoredPair, device_layout, find_data_container_dir,
+    generate_uuid_v4_upper, load_device_set, now_epoch_secs, resolve_device, resolve_pair,
+    save_device_set,
+};
+use crate::template::clone_data_tree;
+use crate::{EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_USAGE, SimctlCommand, SimctlParseError};
+
+const PEM_BEGIN_CERT: &str = "-----BEGIN CERTIFICATE-----";
+const PEM_END_CERT: &str = "-----END CERTIFICATE-----";
+
+/// Action parsed for `simctl keychain <device> <action>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeychainAction {
+    /// Add a root CA certificate (`add-root-cert <path>`).
+    AddRootCert { path: PathBuf },
+    /// Add a leaf/intermediate certificate (`add-cert <path>`).
+    AddCert { path: PathBuf },
+    /// Reset the device trust store and keychain artifacts (`reset`).
+    Reset,
+}
+
+/// Summary of one endpoint in a `simctl list pairs` JSON entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PairDeviceSummary {
+    pub name: String,
+    pub udid: String,
+    pub state: String,
+}
+
+/// One device pair entry in `simctl list pairs --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PairJsonEntry {
+    pub watch: PairDeviceSummary,
+    pub phone: PairDeviceSummary,
+    pub state: String,
+}
+
+/// JSON wrapper for `simctl list pairs --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PairsListJson {
+    pub pairs: BTreeMap<String, PairJsonEntry>,
+}
+
+/// Detailed app record emitted by `simctl listapps`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct ListedAppEntry {
+    pub application_type: String,
+    pub bundle: String,
+    #[serde(rename = "CFBundleDisplayName")]
+    pub cf_bundle_display_name: String,
+    #[serde(rename = "CFBundleExecutable")]
+    pub cf_bundle_executable: String,
+    #[serde(rename = "CFBundleIdentifier")]
+    pub cf_bundle_identifier: String,
+    #[serde(rename = "CFBundleName")]
+    pub cf_bundle_name: String,
+    #[serde(rename = "CFBundleVersion")]
+    pub cf_bundle_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_container: Option<String>,
+    pub group_containers: BTreeMap<String, String>,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CertIndexEntry {
+    kind: String,
+    file: String,
+    digest: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct CertIndex {
+    schema: String,
+    entries: Vec<CertIndexEntry>,
+}
+
+/// Parse `simctl clone <device> <new name>`.
+///
+/// # Errors
+/// Returns [`SimctlParseError`] if arguments are missing or extra.
+pub(crate) fn parse_clone(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let Some(device) = args.first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "clone",
+            arg: "<device>",
+        });
+    };
+    let Some(new_name) = args.get(1).filter(|s| !s.trim().is_empty()) else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "clone",
+            arg: "<new name>",
+        });
+    };
+    if let Some(extra) = args.get(2) {
+        return Err(SimctlParseError::UnknownFlag {
+            subcommand: "clone",
+            flag: extra.clone(),
+        });
+    }
+    Ok(SimctlCommand::Clone {
+        device: device.clone(),
+        new_name: new_name.clone(),
+    })
+}
+
+/// Parse `simctl pair <watch device> <phone device>`.
+///
+/// # Errors
+/// Returns [`SimctlParseError`] if arguments are missing or extra.
+pub(crate) fn parse_pair(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let Some(watch_device) = args.first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "pair",
+            arg: "<watch device>",
+        });
+    };
+    let Some(phone_device) = args.get(1) else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "pair",
+            arg: "<phone device>",
+        });
+    };
+    if let Some(extra) = args.get(2) {
+        return Err(SimctlParseError::UnknownFlag {
+            subcommand: "pair",
+            flag: extra.clone(),
+        });
+    }
+    Ok(SimctlCommand::Pair {
+        watch_device: watch_device.clone(),
+        phone_device: phone_device.clone(),
+    })
+}
+
+/// Parse `simctl unpair <pair>`.
+///
+/// # Errors
+/// Returns [`SimctlParseError`] if `<pair>` is missing or extra args are passed.
+pub(crate) fn parse_unpair(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let Some(pair) = args.first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "unpair",
+            arg: "<pair>",
+        });
+    };
+    if let Some(extra) = args.get(1) {
+        return Err(SimctlParseError::UnknownFlag {
+            subcommand: "unpair",
+            flag: extra.clone(),
+        });
+    }
+    Ok(SimctlCommand::Unpair { pair: pair.clone() })
+}
+
+/// Parse `simctl pair_activate <pair>`.
+///
+/// # Errors
+/// Returns [`SimctlParseError`] if `<pair>` is missing or extra args are passed.
+pub(crate) fn parse_pair_activate(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let Some(pair) = args.first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "pair_activate",
+            arg: "<pair>",
+        });
+    };
+    if let Some(extra) = args.get(1) {
+        return Err(SimctlParseError::UnknownFlag {
+            subcommand: "pair_activate",
+            flag: extra.clone(),
+        });
+    }
+    Ok(SimctlCommand::PairActivate { pair: pair.clone() })
+}
+
+/// Parse `simctl keychain <device> add-root-cert|add-cert|reset`.
+///
+/// # Errors
+/// Returns [`SimctlParseError`] on invalid subcommand or missing path.
+pub(crate) fn parse_keychain(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let Some(device) = args.first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "keychain",
+            arg: "<device>",
+        });
+    };
+    let Some(op) = args.get(1) else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "keychain",
+            arg: "<add-root-cert|add-cert|reset>",
+        });
+    };
+    let rest = args.get(2..).unwrap_or_default();
+    let action = parse_keychain_action(op, rest)?;
+    Ok(SimctlCommand::Keychain {
+        device: device.clone(),
+        action,
+    })
+}
+
+fn parse_keychain_action(op: &str, rest: &[String]) -> Result<KeychainAction, SimctlParseError> {
+    match op {
+        "add-root-cert" => match rest {
+            [path] => Ok(KeychainAction::AddRootCert {
+                path: PathBuf::from(path),
+            }),
+            [] => Err(SimctlParseError::MissingArg {
+                subcommand: "keychain",
+                arg: "<cert path>",
+            }),
+            _ => Err(SimctlParseError::UnknownFlag {
+                subcommand: "keychain",
+                flag: rest.get(1).cloned().unwrap_or_default(),
+            }),
+        },
+        "add-cert" => match rest {
+            [path] => Ok(KeychainAction::AddCert {
+                path: PathBuf::from(path),
+            }),
+            [] => Err(SimctlParseError::MissingArg {
+                subcommand: "keychain",
+                arg: "<cert path>",
+            }),
+            _ => Err(SimctlParseError::UnknownFlag {
+                subcommand: "keychain",
+                flag: rest.get(1).cloned().unwrap_or_default(),
+            }),
+        },
+        "reset" => match rest {
+            [] => Ok(KeychainAction::Reset),
+            _ => Err(SimctlParseError::UnknownFlag {
+                subcommand: "keychain",
+                flag: rest.first().cloned().unwrap_or_default(),
+            }),
+        },
+        _ => Err(SimctlParseError::UnknownFlag {
+            subcommand: "keychain",
+            flag: op.to_owned(),
+        }),
+    }
+}
+
+/// Parse `simctl listapps <device> [--json|-j]`.
+///
+/// # Errors
+/// Returns [`SimctlParseError`] when `<device>` is missing or flags are invalid.
+pub(crate) fn parse_listapps(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let mut device: Option<String> = None;
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "-j" | "--json" => json = true,
+            _ if arg.starts_with('-') => {
+                return Err(SimctlParseError::UnknownFlag {
+                    subcommand: "listapps",
+                    flag: arg.clone(),
+                });
+            }
+            _ if device.is_none() => device = Some(arg.clone()),
+            _ => {
+                return Err(SimctlParseError::UnknownFlag {
+                    subcommand: "listapps",
+                    flag: arg.clone(),
+                });
+            }
+        }
+    }
+    let Some(device) = device else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "listapps",
+            arg: "<device>",
+        });
+    };
+    Ok(SimctlCommand::ListApps { device, json })
+}
+
+/// Parse `simctl getenv <device> <variable name>`.
+///
+/// # Errors
+/// Returns [`SimctlParseError`] when device or variable name is missing.
+pub(crate) fn parse_getenv(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let Some(device) = args.first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "getenv",
+            arg: "<device>",
+        });
+    };
+    let Some(variable) = args.get(1).filter(|s| !s.trim().is_empty()) else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "getenv",
+            arg: "<variable name>",
+        });
+    };
+    if let Some(extra) = args.get(2) {
+        return Err(SimctlParseError::UnknownFlag {
+            subcommand: "getenv",
+            flag: extra.clone(),
+        });
+    }
+    Ok(SimctlCommand::GetEnv {
+        device: device.clone(),
+        variable: variable.clone(),
+    })
+}
+
+/// Execute Stage I parity verbs (`clone`, `pair`, `unpair`, `pair_activate`, `keychain`,
+/// `listapps`, `getenv`) dispatched from [`crate::execute::execute_simctl`].
+pub(crate) fn execute_stage_i_cmd(ctx: &SimctlContext, cmd: &SimctlCommand) -> SimctlOutcome {
+    match cmd {
+        SimctlCommand::Clone { device, new_name } => exec_clone(ctx, device, new_name),
+        SimctlCommand::Pair {
+            watch_device,
+            phone_device,
+        } => exec_pair(ctx, watch_device, phone_device),
+        SimctlCommand::Unpair { pair } => exec_unpair(ctx, pair),
+        SimctlCommand::PairActivate { pair } => exec_pair_activate(ctx, pair),
+        SimctlCommand::Keychain { device, action } => exec_keychain(ctx, device, action),
+        SimctlCommand::ListApps { device, json } => exec_listapps(ctx, device, *json),
+        SimctlCommand::GetEnv { device, variable } => exec_getenv(ctx, device, variable),
+        _ => SimctlOutcome::err(1, "unhandled Stage I simctl command"),
+    }
+}
+
+/// Execute `simctl clone <device> <new name>`.
+pub(crate) fn exec_clone(ctx: &SimctlContext, device_sel: &str, new_name: &str) -> SimctlOutcome {
+    let mut state = match load_reconciled_state(ctx) {
+        Ok(s) => s,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    let source = match resolve_device(&state.set.devices, &state.booted_flags, device_sel) {
+        Ok(d) => d.clone(),
+        Err((code, msg)) => return SimctlOutcome::err(code, msg),
+    };
+    let idx = state.set.devices.iter().position(|d| d.udid == source.udid);
+    let sess_state = idx
+        .and_then(|i| state.session_states.get(i).copied())
+        .unwrap_or(SessionState::Dead);
+    if let Some(state_label) = active_state_label(sess_state) {
+        return SimctlOutcome::err(
+            EXIT_INVALID_STATE,
+            format!("Unable to clone device in current state: {state_label}"),
+        );
+    }
+    let new_udid = match generate_uuid_v4_upper() {
+        Ok(u) => u,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    let src_layout = device_layout(&ctx.paths, &source.udid);
+    let dst_layout = device_layout(&ctx.paths, &new_udid);
+    if let Err(err) = fs::create_dir_all(&dst_layout.device_dir) {
+        return SimctlOutcome::err(1, format!("create cloned device dir: {err}"));
+    }
+    let copy_res = if src_layout.data_dir.exists() {
+        clone_data_tree(&src_layout.data_dir, &dst_layout.data_dir, ctx.engine)
+    } else {
+        ensure_device_dir(&dst_layout.data_dir, ctx.engine)
+    };
+    if let Err(err) = copy_res {
+        return SimctlOutcome::err(1, err);
+    }
+    state.set.devices.push(StoredDevice {
+        udid: new_udid.clone(),
+        name: new_name.to_owned(),
+        device_type_identifier: source.device_type_identifier,
+        runtime_identifier: source.runtime_identifier,
+        created_at_epoch_s: now_epoch_secs(),
+        last_booted_at: None,
+    });
+    if let Err(err) = save_device_set(&ctx.paths, &state.set) {
+        return SimctlOutcome::err(1, err);
+    }
+    SimctlOutcome::ok_text(format!("{new_udid}\n"))
+}
+
+/// Execute `simctl pair <watch device> <phone device>`.
+pub(crate) fn exec_pair(ctx: &SimctlContext, watch_sel: &str, phone_sel: &str) -> SimctlOutcome {
+    let mut state = match load_reconciled_state(ctx) {
+        Ok(s) => s,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    let watch = match resolve_device(&state.set.devices, &state.booted_flags, watch_sel) {
+        Ok(d) => d.clone(),
+        Err((code, msg)) => return SimctlOutcome::err(code, msg),
+    };
+    let phone = match resolve_device(&state.set.devices, &state.booted_flags, phone_sel) {
+        Ok(d) => d.clone(),
+        Err((code, msg)) => return SimctlOutcome::err(code, msg),
+    };
+    if let Err(err) = validate_watch_phone_pair(&state.set, &watch, &phone) {
+        return SimctlOutcome::err(1, err);
+    }
+    let pair_udid = match generate_uuid_v4_upper() {
+        Ok(u) => u,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    deactivate_related_pairs(&mut state.set.pairs, &watch.udid, &phone.udid);
+    state.set.pairs.push(StoredPair {
+        pair_udid: pair_udid.clone(),
+        watch_udid: watch.udid,
+        phone_udid: phone.udid,
+        active: true,
+    });
+    if let Err(err) = save_device_set(&ctx.paths, &state.set) {
+        return SimctlOutcome::err(1, err);
+    }
+    SimctlOutcome::ok_text(format!("{pair_udid}\n"))
+}
+
+/// Execute `simctl unpair <pair>`.
+pub(crate) fn exec_unpair(ctx: &SimctlContext, pair_sel: &str) -> SimctlOutcome {
+    let mut set = match load_device_set(&ctx.paths) {
+        Ok(s) => s,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    let target_udid = match resolve_pair(&set.pairs, pair_sel) {
+        Ok(p) => p.pair_udid.clone(),
+        Err(err) => return SimctlOutcome::err(EXIT_INVALID_DEVICE, err),
+    };
+    set.pairs.retain(|p| p.pair_udid != target_udid);
+    if let Err(err) = save_device_set(&ctx.paths, &set) {
+        return SimctlOutcome::err(1, err);
+    }
+    SimctlOutcome::ok_text(String::new())
+}
+
+/// Execute `simctl pair_activate <pair>`.
+pub(crate) fn exec_pair_activate(ctx: &SimctlContext, pair_sel: &str) -> SimctlOutcome {
+    let mut set = match load_device_set(&ctx.paths) {
+        Ok(s) => s,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    let target = match resolve_pair(&set.pairs, pair_sel) {
+        Ok(p) => p.clone(),
+        Err(err) => return SimctlOutcome::err(EXIT_INVALID_DEVICE, err),
+    };
+    deactivate_related_pairs(&mut set.pairs, &target.watch_udid, &target.phone_udid);
+    for pair in &mut set.pairs {
+        if pair.pair_udid == target.pair_udid {
+            pair.active = true;
+        }
+    }
+    if let Err(err) = save_device_set(&ctx.paths, &set) {
+        return SimctlOutcome::err(1, err);
+    }
+    SimctlOutcome::ok_text(String::new())
+}
+
+/// Execute `simctl keychain <device> <action>`.
+pub(crate) fn exec_keychain(
+    ctx: &SimctlContext,
+    device_sel: &str,
+    action: &KeychainAction,
+) -> SimctlOutcome {
+    let state = match load_reconciled_state(ctx) {
+        Ok(s) => s,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    let device = match resolve_device(&state.set.devices, &state.booted_flags, device_sel) {
+        Ok(d) => d.clone(),
+        Err((code, msg)) => return SimctlOutcome::err(code, msg),
+    };
+    let layout = device_layout(&ctx.paths, &device.udid);
+    let keychains_dir = layout.data_dir.join("Library").join("Keychains");
+    match action {
+        KeychainAction::Reset => reset_keychain_dir(&keychains_dir, ctx.engine),
+        KeychainAction::AddRootCert { path } => install_certs(ctx, &keychains_dir, path, "root"),
+        KeychainAction::AddCert { path } => install_certs(ctx, &keychains_dir, path, "cert"),
+    }
+}
+
+/// Execute `simctl listapps <device> [--json]`.
+pub(crate) fn exec_listapps(ctx: &SimctlContext, device_sel: &str, json: bool) -> SimctlOutcome {
+    let (device, _rec, sess_state, runtimes) = match resolve_device_and_session(ctx, device_sel) {
+        Ok(tuple) => tuple,
+        Err((code, msg)) => return SimctlOutcome::err(code, msg),
+    };
+    if sess_state != SessionState::Booted {
+        let state_label = active_state_label(sess_state).unwrap_or("Shutdown");
+        return SimctlOutcome::err(
+            EXIT_INVALID_STATE,
+            format!("Unable to list apps in current state: {state_label}"),
+        );
+    }
+    let runtime_root =
+        find_device_runtime(&runtimes, &device).map(|rt| rt.manifest.runtime_root.clone());
+    let apps = collect_installed_apps(
+        &device_layout(&ctx.paths, &device.udid).data_dir,
+        runtime_root.as_deref(),
+    );
+    if json {
+        return json_outcome(&apps);
+    }
+    SimctlOutcome::ok_text(format_openstep_apps_plist(&apps))
+}
+
+/// Execute `simctl getenv <device> <variable name>`.
+pub(crate) fn exec_getenv(ctx: &SimctlContext, device_sel: &str, variable: &str) -> SimctlOutcome {
+    let (_device, maybe_rec, sess_state, _runtimes) =
+        match resolve_device_and_session(ctx, device_sel) {
+            Ok(tuple) => tuple,
+            Err((code, msg)) => return SimctlOutcome::err(code, msg),
+        };
+    if sess_state != SessionState::Booted {
+        let state_label = active_state_label(sess_state).unwrap_or("Shutdown");
+        return SimctlOutcome::err(
+            EXIT_INVALID_STATE,
+            format!("Unable to read environment in current state: {state_label}"),
+        );
+    }
+    let env_map = maybe_rec
+        .as_ref()
+        .map_or_else(BTreeMap::new, |rec| read_spawn_env_map(&rec.session_dir));
+    match env_map.get(variable) {
+        Some(val) => SimctlOutcome::ok_text(format!("{val}\n")),
+        None => SimctlOutcome {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: format!("'{variable}' not found\n"),
+            raw_stdout: None,
+        },
+    }
+}
+
+/// Build the `pairs` object map for `simctl list`.
+pub(crate) fn build_pair_map(state: &LoadedState) -> BTreeMap<String, PairJsonEntry> {
+    let mut out = BTreeMap::new();
+    for pair in &state.set.pairs {
+        let Some(watch) = state.set.devices.iter().find(|d| d.udid == pair.watch_udid) else {
+            continue;
+        };
+        let Some(phone) = state.set.devices.iter().find(|d| d.udid == pair.phone_udid) else {
+            continue;
+        };
+        let watch_state = device_state_for_udid(state, &watch.udid);
+        let phone_state = device_state_for_udid(state, &phone.udid);
+        let pair_state = if !pair.active {
+            "(inactive)".to_owned()
+        } else if watch_state == "Booted" && phone_state == "Booted" {
+            "(active, connected)".to_owned()
+        } else {
+            "(active, disconnected)".to_owned()
+        };
+        out.insert(
+            pair.pair_udid.clone(),
+            PairJsonEntry {
+                watch: PairDeviceSummary {
+                    name: watch.name.clone(),
+                    udid: watch.udid.clone(),
+                    state: watch_state,
+                },
+                phone: PairDeviceSummary {
+                    name: phone.name.clone(),
+                    udid: phone.udid.clone(),
+                    state: phone_state,
+                },
+                state: pair_state,
+            },
+        );
+    }
+    out
+}
+
+/// Append plain-text `== Device Pairs ==` lines matching `xcrun simctl list`.
+pub(crate) fn append_plain_pairs(out: &mut String, pairs: &BTreeMap<String, PairJsonEntry>) {
+    out.push_str("== Device Pairs ==\n");
+    for (pair_udid, entry) in pairs {
+        out.push_str(pair_udid);
+        out.push(' ');
+        out.push_str(&entry.state);
+        out.push('\n');
+        append_pair_endpoint(out, "Watch", &entry.watch);
+        append_pair_endpoint(out, "Phone", &entry.phone);
+    }
+}
+
+fn append_pair_endpoint(out: &mut String, label: &str, dev: &PairDeviceSummary) {
+    out.push_str("    ");
+    out.push_str(label);
+    out.push_str(": ");
+    out.push_str(&dev.name);
+    out.push_str(" (");
+    out.push_str(&dev.udid);
+    out.push_str(") (");
+    out.push_str(&dev.state);
+    out.push_str(")\n");
+}
+
+fn device_state_for_udid(state: &LoadedState, udid: &str) -> String {
+    let idx = state.set.devices.iter().position(|d| d.udid == udid);
+    let sess_state = idx
+        .and_then(|i| state.session_states.get(i).copied())
+        .unwrap_or(SessionState::Dead);
+    active_state_label(sess_state)
+        .unwrap_or("Shutdown")
+        .to_owned()
+}
+
+fn is_watch_device(device: &StoredDevice) -> bool {
+    device.device_type_identifier.contains("Apple-Watch")
+        || device.name.to_ascii_lowercase().contains("watch")
+}
+
+fn is_phone_device(device: &StoredDevice) -> bool {
+    device.device_type_identifier.contains("iPhone")
+        || device.name.to_ascii_lowercase().contains("iphone")
+}
+
+fn validate_watch_phone_pair(
+    set: &DeviceSet,
+    watch: &StoredDevice,
+    phone: &StoredDevice,
+) -> Result<(), String> {
+    if !is_watch_device(watch) {
+        return Err(format!(
+            "Invalid watch device: {} ({})",
+            watch.name, watch.udid
+        ));
+    }
+    if !is_phone_device(phone) {
+        return Err(format!(
+            "Invalid companion phone device: {} ({})",
+            phone.name, phone.udid
+        ));
+    }
+    if watch.udid == phone.udid {
+        return Err("Watch and phone devices must be distinct".to_owned());
+    }
+    let dup = set
+        .pairs
+        .iter()
+        .any(|p| p.watch_udid == watch.udid && p.phone_udid == phone.udid);
+    if dup {
+        return Err("Devices are already paired".to_owned());
+    }
+    Ok(())
+}
+
+fn deactivate_related_pairs(pairs: &mut [StoredPair], watch_udid: &str, phone_udid: &str) {
+    for pair in pairs {
+        if pair.watch_udid == watch_udid || pair.phone_udid == phone_udid {
+            pair.active = false;
+        }
+    }
+}
+
+fn reset_keychain_dir(
+    keychains_dir: &Path,
+    engine: xsim_runtime::ContainerEngine,
+) -> SimctlOutcome {
+    let certs_dir = keychains_dir.join("xsim-certs");
+    if certs_dir.exists()
+        && let Err(err) = remove_dir_tree(&certs_dir, engine)
+    {
+        return SimctlOutcome::err(1, err);
+    }
+    for name in ["TrustStore.sqlite3", "keychain-2.db"] {
+        let candidate = keychains_dir.join(name);
+        if candidate.exists()
+            && let Err(err) = fs::remove_file(&candidate)
+        {
+            return SimctlOutcome::err(1, format!("remove {}: {err}", candidate.display()));
+        }
+    }
+    if let Err(err) = ensure_device_dir(keychains_dir, engine) {
+        return SimctlOutcome::err(1, err);
+    }
+    SimctlOutcome::ok_text(String::new())
+}
+
+fn install_certs(
+    ctx: &SimctlContext,
+    keychains_dir: &Path,
+    path: &Path,
+    kind: &str,
+) -> SimctlOutcome {
+    let raw = if path == Path::new("-") {
+        let Some(stdin_bytes) = ctx.stdin_bytes.as_deref() else {
+            return SimctlOutcome::err(EXIT_USAGE, "missing certificate bytes on stdin");
+        };
+        stdin_bytes.to_vec()
+    } else {
+        match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) => return SimctlOutcome::err(1, format!("read {}: {err}", path.display())),
+        }
+    };
+    let ders = match parse_certificates(&raw) {
+        Ok(list) => list,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    if let Err(err) = write_cert_artifacts(keychains_dir, &ders, kind, ctx.engine) {
+        return SimctlOutcome::err(1, err);
+    }
+    SimctlOutcome::ok_text(String::new())
+}
+
+fn write_cert_artifacts(
+    keychains_dir: &Path,
+    ders: &[Vec<u8>],
+    kind: &str,
+    engine: xsim_runtime::ContainerEngine,
+) -> Result<(), String> {
+    let certs_dir = keychains_dir.join("xsim-certs");
+    ensure_device_dir(&certs_dir, engine)?;
+    let index_path = certs_dir.join("index.json");
+    let mut index = load_cert_index(&index_path)?;
+    let pem_name = if kind == "root" {
+        "extra-roots.pem"
+    } else {
+        "extra-certs.pem"
+    };
+    let mut pem_bundle = fs::read_to_string(certs_dir.join(pem_name)).unwrap_or_default();
+    for der in ders {
+        let digest = fnv1a_hex(der);
+        let file_name = format!("{kind}-{digest}.der");
+        fs::write(certs_dir.join(&file_name), der)
+            .map_err(|err| format!("write cert {file_name}: {err}"))?;
+        if !index
+            .entries
+            .iter()
+            .any(|e| e.kind == kind && e.digest == digest)
+        {
+            index.entries.push(CertIndexEntry {
+                kind: kind.to_owned(),
+                file: file_name,
+                digest,
+            });
+            pem_bundle.push_str(&encode_pem_cert(der));
+        }
+    }
+    fs::write(certs_dir.join(pem_name), pem_bundle)
+        .map_err(|err| format!("write {pem_name}: {err}"))?;
+    let json = serde_json::to_string_pretty(&index)
+        .map_err(|err| format!("serialize cert index: {err}"))?;
+    fs::write(index_path, json).map_err(|err| format!("write cert index: {err}"))
+}
+
+fn load_cert_index(index_path: &Path) -> Result<CertIndex, String> {
+    if !index_path.exists() {
+        return Ok(CertIndex {
+            schema: "xsim.keychain.v1".to_owned(),
+            entries: Vec::new(),
+        });
+    }
+    let raw = fs::read_to_string(index_path).map_err(|err| format!("read cert index: {err}"))?;
+    serde_json::from_str(&raw).map_err(|err| format!("parse cert index: {err}"))
+}
+
+fn parse_certificates(raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    if let Ok(text) = std::str::from_utf8(raw)
+        && text.contains("-----BEGIN ")
+    {
+        return parse_pem_certificates(text);
+    }
+    validate_der_cert(raw)?;
+    Ok(vec![raw.to_vec()])
+}
+
+fn parse_pem_certificates(text: &str) -> Result<Vec<Vec<u8>>, String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(begin) = rest.find(PEM_BEGIN_CERT) {
+        let after_begin = rest
+            .get(begin + PEM_BEGIN_CERT.len()..)
+            .ok_or_else(|| "truncated PEM header".to_owned())?;
+        let Some(end) = after_begin.find(PEM_END_CERT) else {
+            return Err("unterminated PEM certificate block".to_owned());
+        };
+        let b64 = after_begin
+            .get(..end)
+            .ok_or_else(|| "invalid PEM slice".to_owned())?;
+        let der = decode_base64(b64)?;
+        validate_der_cert(&der)?;
+        out.push(der);
+        rest = after_begin
+            .get(end + PEM_END_CERT.len()..)
+            .unwrap_or_default();
+    }
+    if out.is_empty() {
+        return Err("no PEM certificate blocks found".to_owned());
+    }
+    Ok(out)
+}
+
+fn validate_der_cert(der: &[u8]) -> Result<(), String> {
+    if der.len() < 8 || der.first().copied() != Some(0x30) {
+        return Err("invalid X.509 certificate: expected ASN.1 DER SEQUENCE".to_owned());
+    }
+    let len_byte = der.get(1).copied().unwrap_or(0);
+    let (hdr_len, content_len) = if len_byte < 0x80 {
+        (2usize, usize::from(len_byte))
+    } else {
+        let num_octets = usize::from(len_byte & 0x7f);
+        if num_octets == 0 || num_octets > 4 || der.len() < 2 + num_octets {
+            return Err("invalid X.509 certificate: bad DER length encoding".to_owned());
+        }
+        let mut len_val = 0usize;
+        for idx in 0..num_octets {
+            let b = der.get(2 + idx).copied().unwrap_or(0);
+            len_val = (len_val << 8) | usize::from(b);
+        }
+        (2 + num_octets, len_val)
+    };
+    if hdr_len.saturating_add(content_len) != der.len() {
+        return Err("invalid X.509 certificate: DER length mismatch".to_owned());
+    }
+    Ok(())
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let filtered: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if filtered.is_empty() || !filtered.len().is_multiple_of(4) {
+        return Err("invalid base64 certificate encoding".to_owned());
+    }
+    let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
+    let (chunks, _) = filtered.as_chunks::<4>();
+    for &[c0, c1, c2, c3] in chunks {
+        let v0 = b64_val(c0)?;
+        let v1 = b64_val(c1)?;
+        out.push((v0 << 2) | (v1 >> 4));
+        if c2 != b'=' {
+            let v2 = b64_val(c2)?;
+            out.push((v1 << 4) | (v2 >> 2));
+            if c3 != b'=' {
+                let v3 = b64_val(c3)?;
+                out.push((v2 << 6) | v3);
+            }
+        } else if c3 != b'=' {
+            return Err("invalid base64 padding".to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn b64_val(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'A'..=b'Z' => Ok(byte - b'A'),
+        b'a'..=b'z' => Ok(byte - b'a' + 26),
+        b'0'..=b'9' => Ok(byte - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err("invalid base64 character".to_owned()),
+    }
+}
+
+fn encode_pem_cert(der: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let b0 = usize::from(chunk.first().copied().unwrap_or(0));
+        let b1 = usize::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = usize::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        push_b64_char(&mut b64, TABLE, (triple >> 18) & 0x3f);
+        push_b64_char(&mut b64, TABLE, (triple >> 12) & 0x3f);
+        if chunk.len() > 1 {
+            push_b64_char(&mut b64, TABLE, (triple >> 6) & 0x3f);
+        } else {
+            b64.push('=');
+        }
+        if chunk.len() > 2 {
+            push_b64_char(&mut b64, TABLE, triple & 0x3f);
+        } else {
+            b64.push('=');
+        }
+    }
+    let mut out = format!("{PEM_BEGIN_CERT}\n");
+    for line in b64.as_bytes().chunks(64) {
+        if let Ok(s) = std::str::from_utf8(line) {
+            out.push_str(s);
+            out.push('\n');
+        }
+    }
+    out.push_str(PEM_END_CERT);
+    out.push('\n');
+    out
+}
+
+fn push_b64_char(buf: &mut String, table: &[u8; 64], idx: usize) {
+    if let Some(ch) = table.get(idx).copied() {
+        buf.push(char::from(ch));
+    }
+}
+
+fn fnv1a_hex(bytes: &[u8]) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        h1 ^= u64::from(*byte);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut hasher = DefaultHasher::new();
+    bytes.len().hash(&mut hasher);
+    h1.hash(&mut hasher);
+    let h2 = hasher.finish();
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn read_spawn_env_map(session_dir: &Path) -> BTreeMap<String, String> {
+    let Ok(raw) = fs::read_to_string(session_dir.join("spawn-env.json")) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<SpawnEnv>(&raw).map_or_default(|env| env.env)
+}
+
+fn collect_installed_apps(
+    data_dir: &Path,
+    runtime_root: Option<&Path>,
+) -> BTreeMap<String, ListedAppEntry> {
+    let mut apps = BTreeMap::new();
+    let user_apps_root = data_dir.join("Containers/Bundle/Application");
+    if let Ok(entries) = fs::read_dir(&user_apps_root) {
+        for container in entries.flatten() {
+            scan_app_dir(&container.path(), "User", Some(data_dir), &mut apps);
+        }
+    }
+    if let Some(rt) = runtime_root {
+        scan_app_dir(&rt.join("Applications"), "System", None, &mut apps);
+        let springboard = rt.join("System/Library/CoreServices/SpringBoard.app");
+        if springboard.is_dir() {
+            record_app_bundle(&springboard, "System", None, &mut apps);
+        }
+    }
+    apps
+}
+
+fn scan_app_dir(
+    dir: &Path,
+    app_type: &str,
+    data_dir: Option<&Path>,
+    out: &mut BTreeMap<String, ListedAppEntry>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("app") && path.is_dir() {
+            record_app_bundle(&path, app_type, data_dir, out);
+        }
+    }
+}
+
+fn record_app_bundle(
+    app_path: &Path,
+    app_type: &str,
+    data_dir: Option<&Path>,
+    out: &mut BTreeMap<String, ListedAppEntry>,
+) {
+    let plist_path = app_path.join("Info.plist");
+    let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_file(plist_path) else {
+        return;
+    };
+    let Some(bundle_id) = dict_str(&dict, "CFBundleIdentifier") else {
+        return;
+    };
+    let entry = build_listed_app_entry(app_path, app_type, data_dir, &bundle_id, &dict);
+    out.insert(entry.cf_bundle_identifier.clone(), entry);
+}
+
+fn dict_str(dict: &plist::Dictionary, key: &str) -> Option<String> {
+    dict.get(key)
+        .and_then(plist::Value::as_string)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn build_listed_app_entry(
+    app_path: &Path,
+    app_type: &str,
+    data_dir: Option<&Path>,
+    bundle_id: &str,
+    dict: &plist::Dictionary,
+) -> ListedAppEntry {
+    let stem = app_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("App")
+        .to_owned();
+    let bundle_name = dict_str(dict, "CFBundleName").unwrap_or_else(|| stem.clone());
+    let display_name = dict_str(dict, "CFBundleDisplayName").unwrap_or_else(|| bundle_name.clone());
+    let executable = dict_str(dict, "CFBundleExecutable").unwrap_or(stem);
+    let version = dict_str(dict, "CFBundleVersion")
+        .or_else(|| dict_str(dict, "CFBundleShortVersionString"))
+        .unwrap_or_else(|| "1".to_owned());
+    let data_container = data_dir
+        .map(|root| find_data_container_dir(root, bundle_id))
+        .filter(|p| p.exists())
+        .map(|p| path_file_url(&p, true));
+    let group_containers = data_dir.map_or_else(BTreeMap::new, collect_group_containers);
+    ListedAppEntry {
+        application_type: app_type.to_owned(),
+        bundle: path_file_url(app_path, true),
+        cf_bundle_display_name: display_name,
+        cf_bundle_executable: executable,
+        cf_bundle_identifier: bundle_id.to_owned(),
+        cf_bundle_name: bundle_name,
+        cf_bundle_version: version,
+        data_container,
+        group_containers,
+        path: app_path.display().to_string(),
+    }
+}
+
+fn collect_group_containers(data_dir: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let root = data_dir.join("Containers/Shared/AppGroup");
+    let Ok(entries) = fs::read_dir(root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let meta = dir.join(".com.apple.mobile_container_manager.metadata.plist");
+        let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_file(&meta) else {
+            continue;
+        };
+        if let Some(id) = dict
+            .get("MCMMetadataIdentifier")
+            .and_then(plist::Value::as_string)
+        {
+            out.insert(id.to_owned(), path_file_url(&dir, true));
+        }
+    }
+    out
+}
+
+fn path_file_url(path: &Path, dir_slash: bool) -> String {
+    let raw = path.display().to_string();
+    if dir_slash && !raw.ends_with('/') {
+        format!("file://{raw}/")
+    } else {
+        format!("file://{raw}")
+    }
+}
+
+fn format_openstep_apps_plist(apps: &BTreeMap<String, ListedAppEntry>) -> String {
+    let mut out = String::from("{\n");
+    for (bundle_id, app) in apps {
+        let key = format_openstep_atom(bundle_id);
+        out.push_str("    ");
+        out.push_str(&key);
+        out.push_str(" =     {\n");
+        push_plist_kv(&mut out, "ApplicationType", &app.application_type);
+        push_plist_kv(&mut out, "Bundle", &app.bundle);
+        push_plist_kv(&mut out, "CFBundleDisplayName", &app.cf_bundle_display_name);
+        push_plist_kv(&mut out, "CFBundleExecutable", &app.cf_bundle_executable);
+        push_plist_kv(&mut out, "CFBundleIdentifier", &app.cf_bundle_identifier);
+        push_plist_kv(&mut out, "CFBundleName", &app.cf_bundle_name);
+        push_plist_kv(&mut out, "CFBundleVersion", &app.cf_bundle_version);
+        if let Some(dc) = &app.data_container {
+            push_plist_kv(&mut out, "DataContainer", dc);
+        }
+        push_plist_groups(&mut out, &app.group_containers);
+        push_plist_kv(&mut out, "Path", &app.path);
+        out.push_str("    };\n");
+    }
+    out.push_str("}\n");
+    out
+}
+
+fn push_plist_kv(out: &mut String, key: &str, value: &str) {
+    out.push_str("        ");
+    out.push_str(&format_openstep_atom(key));
+    out.push_str(" = ");
+    out.push_str(&format_openstep_atom(value));
+    out.push_str(";\n");
+}
+
+fn push_plist_groups(out: &mut String, groups: &BTreeMap<String, String>) {
+    if groups.is_empty() {
+        out.push_str("        GroupContainers =         {\n        };\n");
+        return;
+    }
+    out.push_str("        GroupContainers =         {\n");
+    for (k, v) in groups {
+        out.push_str("            ");
+        out.push_str(&format_openstep_atom(k));
+        out.push_str(" = ");
+        out.push_str(&format_openstep_atom(v));
+        out.push_str(";\n");
+    }
+    out.push_str("        };\n");
+}
+
+fn format_openstep_atom(val: &str) -> String {
+    let bare = !val.is_empty() && val.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if bare {
+        return val.to_owned();
+    }
+    let escaped = val.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
