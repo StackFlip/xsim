@@ -47,6 +47,7 @@ pub struct ShmFrameMeta {
     pub bytes_per_row: u32,
     pub pixel_format: PixelFormat,
     pub payload_bytes: usize,
+    pub display_id: u32,
 }
 
 impl ShmFrameMeta {
@@ -80,6 +81,7 @@ impl ShmFrameMeta {
         let bytes_per_row = le_u32(buf, 44)?;
         let pixel_format = PixelFormat::decode(le_u32(buf, 48)?)?;
         let payload_u64 = le_u64(buf, 52)?;
+        let display_id = le_u32(buf, 60)?;
         validate_geometry(width, height, bytes_per_row, payload_u64, slot_capacity)?;
         let payload_bytes =
             usize::try_from(payload_u64).map_err(|_| "XSFR payload length overflow".to_owned())?;
@@ -93,6 +95,7 @@ impl ShmFrameMeta {
             bytes_per_row,
             pixel_format,
             payload_bytes,
+            display_id,
         }))
     }
 }
@@ -129,6 +132,18 @@ fn validate_geometry(
     Ok(())
 }
 
+/// Derive display-specific `frames.<display_id>.shm` path from primary `base_shm`.
+#[must_use]
+pub fn resolve_display_shm_path(base_shm: &Path, display_id: u32) -> PathBuf {
+    if display_id == 0 {
+        return base_shm.to_path_buf();
+    }
+    base_shm
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        .join(format!("frames.{display_id}.shm"))
+}
+
 /// Reusable reader that polls `frames.shm` without busy-allocating per frame.
 #[derive(Debug)]
 pub struct ShmRingReader {
@@ -152,6 +167,15 @@ impl ShmRingReader {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Retarget reader onto a different display `frames.<id>.shm` file cleanly.
+    pub fn switch_path(&mut self, next_path: PathBuf) {
+        if self.path != next_path {
+            self.file = None;
+            self.last_sequence = 0;
+            self.path = next_path;
+        }
     }
 
     /// Poll `frames.shm` and copy the newest unseen slot into `scratch` without tearing.
@@ -273,6 +297,7 @@ mod tests {
         buf[48..52].copy_from_slice(&XSIM_FRAME_BGRA.to_le_bytes());
         let payload_u64 = u64::try_from(payload).unwrap_or(0);
         buf[52..60].copy_from_slice(&payload_u64.to_le_bytes());
+        buf[60..64].copy_from_slice(&2_u32.to_le_bytes());
 
         let base = 64 + usize::try_from(u64::from(slot) * cap).unwrap_or(0);
         for row in 0..usize::try_from(h).unwrap_or(0) {
@@ -297,8 +322,19 @@ mod tests {
             panic!("expected decoded frame metadata: {res:?}");
         };
         assert_eq!(meta.sequence, 5);
+        assert_eq!(meta.display_id, 2);
         assert_eq!(meta.bytes_per_row, 32);
         assert_eq!(meta.payload_bytes, 96);
+        assert_eq!(
+            resolve_display_shm_path(Path::new("/tmp/dev/frames.shm"), 0),
+            PathBuf::from("/tmp/dev/frames.shm")
+        );
+        assert_eq!(
+            resolve_display_shm_path(Path::new("/tmp/dev/frames.shm"), 3),
+            PathBuf::from("/tmp/dev/frames.3.shm")
+        );
+        reader.switch_path(PathBuf::from("/tmp/dev/frames.3.shm"));
+        assert_eq!(reader.path(), Path::new("/tmp/dev/frames.3.shm"));
         assert_eq!(
             scratch.get(32..36),
             Some([0x11, 0x22, 0x33, 0xff].as_slice())

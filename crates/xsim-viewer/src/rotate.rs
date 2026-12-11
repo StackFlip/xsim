@@ -120,6 +120,7 @@ pub fn rotate_shm_pixels(
         bytes_per_row: out_bpr,
         pixel_format: meta.pixel_format,
         payload_bytes: total,
+        display_id: meta.display_id,
     })
 }
 
@@ -202,6 +203,7 @@ mod tests {
             bytes_per_row: 8,
             pixel_format: crate::shm::PixelFormat::Bgra8888,
             payload_bytes: 24,
+            display_id: 0,
         };
         let mut dst = Vec::new();
         let right_meta =
