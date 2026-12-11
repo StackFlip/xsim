@@ -8,7 +8,7 @@ use std::ptr;
 use libloading::Library;
 
 use super::frame_to_nv12;
-use crate::frame_store::RawFrame;
+use crate::frame_store::{FrameView, RawFrame};
 
 const VA_PROFILE_H264_CONSTRAINED_BASELINE: c_int = 5;
 const VA_PROFILE_H264_MAIN: c_int = 6;
@@ -324,6 +324,18 @@ impl VaapiH264Encoder {
     /// # Errors
     /// Returns an error when pixel conversion or `VA-API` render calls fail.
     pub fn encode_frame(&mut self, frame: &RawFrame, force_idr: bool) -> Result<Vec<u8>, String> {
+        self.encode_frame_view(frame.as_view(), force_idr)
+    }
+
+    /// Borrowed-view variant of [`Self::encode_frame`].
+    ///
+    /// # Errors
+    /// Returns an error when pixel conversion or `VA-API` render calls fail.
+    pub fn encode_frame_view(
+        &mut self,
+        frame: FrameView<'_>,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         let (y_plane, uv_plane) = frame_to_nv12(frame, self.enc_w, self.enc_h)?;
         let idx = usize::try_from(self.frame_num % 2).unwrap_or(0);
         let cur_surf = *self.surface_ids.get(idx).unwrap_or(&VA_INVALID_ID);

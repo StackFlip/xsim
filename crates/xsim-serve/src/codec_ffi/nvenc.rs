@@ -5,19 +5,24 @@ use std::ptr;
 
 use libloading::Library;
 
+use super::DEFAULT_H264_FPS;
 use super::validate_raw_frame;
-use crate::frame_store::RawFrame;
+use crate::frame_store::{FrameView, RawFrame};
 use crate::ingest::XSIM_FRAME_RGBA;
 
 const NV_ENC_DEVICE_TYPE_CUDA: u32 = 1;
 const NV_ENC_MEMORY_HEAP_SYSMEM_CACHED: u32 = 1;
-const NV_ENC_BUFFER_FORMAT_ARGB: u32 = 0x2000_0000;
-const NV_ENC_PIC_FLAG_FORCEIDR: u32 = 0x1 | 0x4;
+/// `NV_ENC_BUFFER_FORMAT_ARGB` (8-bit `A8R8G8B8`, little-endian bytes `[B, G, R, A]`).
+const NV_ENC_BUFFER_FORMAT_ARGB: u32 = 0x0100_0000;
+const NV_ENC_PIC_FLAG_FORCEIDR: u32 = 0x2 | 0x4;
 const NV_ENC_PIC_STRUCT_FRAME: u32 = 1;
 const NV_ENC_PIC_TYPE_IDR: u32 = 3;
 const NV_ENC_PIC_TYPE_P: u32 = 1;
 const NV_ENC_TUNING_LOW_LATENCY: u32 = 2;
 
+/// Highest frame rate retried when the GPU rejects a higher configured rate.
+const NVENC_FALLBACK_FPS: u32 = 60;
+const MAX_H264_FPS: u32 = 240;
 const NVENC_MIN_WIDTH: u32 = 160;
 const NVENC_MIN_HEIGHT: u32 = 64;
 
@@ -81,6 +86,7 @@ pub struct NvencH264Encoder {
     height: u32,
     buf_fmt: u32,
     frame_idx: u32,
+    fps: u32,
 }
 
 impl std::fmt::Debug for NvencH264Encoder {
@@ -102,6 +108,36 @@ impl NvencH264Encoder {
     /// # Errors
     /// Returns an error if NVIDIA libraries/hardware are absent or dimensions are unsupported.
     pub fn try_new(width: u32, height: u32) -> Result<Self, String> {
+        Self::try_new_with_fps(width, height, DEFAULT_H264_FPS)
+    }
+
+    /// Like [`Self::try_new`] targeting `fps` (clamped `1..=240`).
+    ///
+    /// If `NvEncInitializeEncoder` rejects `fps > NVENC_FALLBACK_FPS` (H.264 level
+    /// macroblock-rate limits on older GPUs such as Turing), the session is reopened at
+    /// `NVENC_FALLBACK_FPS`; the effective rate is reported by [`Self::fps`].
+    ///
+    /// # Errors
+    /// Returns an error if NVIDIA libraries/hardware are absent or dimensions are unsupported.
+    pub fn try_new_with_fps(width: u32, height: u32, fps: u32) -> Result<Self, String> {
+        let fps = fps.clamp(1, MAX_H264_FPS);
+        match Self::open_at_fps(width, height, fps) {
+            Err(err) if fps > NVENC_FALLBACK_FPS && err.contains("NvEncInitializeEncoder") => {
+                Self::open_at_fps(width, height, NVENC_FALLBACK_FPS).map_err(|e2| {
+                    format!("{err}; retry at {NVENC_FALLBACK_FPS} fps also failed: {e2}")
+                })
+            }
+            other => other,
+        }
+    }
+
+    /// Effective encoder frame rate (may be lower than requested after a fallback).
+    #[must_use]
+    pub const fn fps(&self) -> u32 {
+        self.fps
+    }
+
+    fn open_at_fps(width: u32, height: u32, fps: u32) -> Result<Self, String> {
         if width < NVENC_MIN_WIDTH || height < NVENC_MIN_HEIGHT {
             return Err(format!(
                 "NVENC minimum resolution is {NVENC_MIN_WIDTH}x{NVENC_MIN_HEIGHT}, got {width}x{height}"
@@ -143,6 +179,7 @@ impl NvencH264Encoder {
             height,
             buf_fmt,
             frame_idx: 0,
+            fps,
         };
         inst.configure_and_allocate()?;
         Ok(inst)
@@ -172,7 +209,7 @@ impl NvencH264Encoder {
     }
 
     fn init_encoder(&mut self, preset_cfg: &[u8], preset_guid: Guid) -> Result<(), String> {
-        let mut init_buf = vec![0_u8; 4096];
+        let mut init_buf = [0_u8; 4096];
         write_u32_le(&mut init_buf, 0, self.sv(7))?;
         write_bytes(&mut init_buf, 4, &H264_CODEC_GUID.bytes)?;
         write_bytes(&mut init_buf, 20, &preset_guid.bytes)?;
@@ -180,7 +217,7 @@ impl NvencH264Encoder {
         write_u32_le(&mut init_buf, 40, self.height)?;
         write_u32_le(&mut init_buf, 44, self.width)?;
         write_u32_le(&mut init_buf, 48, self.height)?;
-        write_u32_le(&mut init_buf, 52, 30)?;
+        write_u32_le(&mut init_buf, 52, self.fps)?;
         write_u32_le(&mut init_buf, 56, 1)?;
         write_u32_le(&mut init_buf, 64, 1)?;
         let cfg_addr = preset_cfg.as_ptr().wrapping_add(8).addr();
@@ -202,7 +239,7 @@ impl NvencH264Encoder {
     }
 
     fn allocate_io_buffers(&mut self) -> Result<(), String> {
-        let mut in_buf = vec![0_u8; 512];
+        let mut in_buf = [0_u8; 512];
         write_u32_le(&mut in_buf, 0, self.sv(1))?;
         write_u32_le(&mut in_buf, 4, self.width)?;
         write_u32_le(&mut in_buf, 8, self.height)?;
@@ -217,7 +254,7 @@ impl NvencH264Encoder {
         let in_ptr_raw = read_u64_le(&in_buf, 24)?;
         self.input_buf = ptr::with_exposed_provenance_mut(usize::try_from(in_ptr_raw).unwrap_or(0));
 
-        let mut bs_buf = vec![0_u8; 512];
+        let mut bs_buf = [0_u8; 512];
         write_u32_le(&mut bs_buf, 0, self.sv(1))?;
         let create_bs: NvEncPtrParamFn = table_fn(&self.fn_table, FN_CREATE_BS_BUF)?;
         // SAFETY: `bs_buf` matches `NV_ENC_CREATE_BITSTREAM_BUFFER` v1.
@@ -238,6 +275,18 @@ impl NvencH264Encoder {
     /// # Errors
     /// Returns an error if geometry changed, locking fails, or `NvEncEncodePicture` errors.
     pub fn encode_frame(&mut self, frame: &RawFrame, force_idr: bool) -> Result<Vec<u8>, String> {
+        self.encode_frame_view(frame.as_view(), force_idr)
+    }
+
+    /// Borrowed-view variant of [`Self::encode_frame`].
+    ///
+    /// # Errors
+    /// Returns an error if geometry changed, locking fails, or `NvEncEncodePicture` errors.
+    pub fn encode_frame_view(
+        &mut self,
+        frame: FrameView<'_>,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         validate_raw_frame(frame)?;
         if frame.width != self.width || frame.height != self.height {
             return Err(format!(
@@ -247,7 +296,7 @@ impl NvencH264Encoder {
         }
         let pitch = self.upload_frame_to_input(frame)?;
         let is_idr = force_idr || self.frame_idx == 0;
-        let mut pic = vec![0_u8; 4096];
+        let mut pic = [0_u8; 4096];
         write_u32_le(&mut pic, 0, self.sv(7))?;
         write_u32_le(&mut pic, 4, self.width)?;
         write_u32_le(&mut pic, 8, self.height)?;
@@ -286,8 +335,8 @@ impl NvencH264Encoder {
         self.read_locked_bitstream()
     }
 
-    fn upload_frame_to_input(&mut self, frame: &RawFrame) -> Result<u32, String> {
-        let mut req_buf = vec![0_u8; 512];
+    fn upload_frame_to_input(&mut self, frame: FrameView<'_>) -> Result<u32, String> {
+        let mut req_buf = [0_u8; 512];
         write_u32_le(&mut req_buf, 0, self.sv(1))?;
         write_u64_le(
             &mut req_buf,
@@ -314,7 +363,7 @@ impl NvencH264Encoder {
     }
 
     fn read_locked_bitstream(&mut self) -> Result<Vec<u8>, String> {
-        let mut lb = vec![0_u8; 1024];
+        let mut lb = [0_u8; 1024];
         write_u32_le(&mut lb, 0, self.sv(2))?;
         write_u64_le(&mut lb, 8, u64::try_from(self.bs_buf.addr()).unwrap_or(0))?;
         let lock_fn: NvEncPtrParamFn = table_fn(&self.fn_table, FN_LOCK_BITSTREAM)?;
@@ -380,7 +429,11 @@ impl Drop for NvencH264Encoder {
     }
 }
 
-fn copy_pixels_into_nvenc(frame: &RawFrame, data_addr: usize, pitch: u32) -> Result<(), String> {
+fn copy_pixels_into_nvenc(
+    frame: FrameView<'_>,
+    data_addr: usize,
+    pitch: u32,
+) -> Result<(), String> {
     if data_addr == 0 {
         return Err("NvEncLockInputBuffer returned null bufferDataPtr".to_owned());
     }
@@ -608,4 +661,109 @@ fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, String> {
         .try_into()
         .map_err(|_| "u64 slice mismatch".to_owned())?;
     Ok(u64::from_le_bytes(arr))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::frame_store::FrameTransport;
+    use crate::ingest::XSIM_FRAME_BGRA;
+
+    fn solid_frame(w: u32, h: u32, pixel_format: u32, rgb: [u8; 3]) -> RawFrame {
+        let px = if pixel_format == XSIM_FRAME_RGBA {
+            [rgb[0], rgb[1], rgb[2], 255]
+        } else {
+            [rgb[2], rgb[1], rgb[0], 255]
+        };
+        let pixels: Vec<u8> = px
+            .iter()
+            .copied()
+            .cycle()
+            .take((w * h * 4) as usize)
+            .collect();
+        RawFrame {
+            seq: 1,
+            width: w,
+            height: h,
+            bytes_per_row: w * 4,
+            pixel_format,
+            transport: FrameTransport::Inline,
+            received_at: Instant::now(),
+            pixels: Arc::from(pixels),
+        }
+    }
+
+    fn ffmpeg_center_rgb(annexb: &[u8], w: usize, h: usize) -> Option<[u8; 3]> {
+        let mut child = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "h264", "-i", "-", "-f", "rawvideo"])
+            .args(["-pix_fmt", "rgb24", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        child.stdin.take()?.write_all(annexb).ok()?;
+        let out = child.wait_with_output().ok()?;
+        let off = ((h / 2) * w + w / 2) * 3;
+        let px = out.stdout.get(off..off + 3)?;
+        Some([px[0], px[1], px[2]])
+    }
+
+    fn ffmpeg_available() -> bool {
+        Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn argb_buffer_format_is_8bit_a8r8g8b8() {
+        assert_eq!(NV_ENC_BUFFER_FORMAT_ARGB, 0x0100_0000);
+    }
+
+    #[test]
+    fn solid_colors_round_trip_for_bgra_and_rgba() {
+        let (w, h) = (320_u32, 256_u32);
+        let Ok(mut enc) = NvencH264Encoder::try_new(w, h) else {
+            return;
+        };
+        if !ffmpeg_available() {
+            return;
+        }
+        let colors: [[u8; 3]; 4] = [[0, 0, 0], [255, 0, 0], [0, 255, 0], [0, 0, 255]];
+        for fmt in [XSIM_FRAME_BGRA, XSIM_FRAME_RGBA] {
+            for want in colors {
+                let frame = solid_frame(w, h, fmt, want);
+                let annexb = enc.encode_frame(&frame, true).unwrap();
+                let got = ffmpeg_center_rgb(&annexb, w as usize, h as usize)
+                    .unwrap_or_else(|| panic!("ffmpeg decode failed fmt={fmt:#x}"));
+                for (g, e) in got.iter().zip(want) {
+                    assert!(
+                        g.abs_diff(e) <= 25,
+                        "fmt={fmt:#x} want={want:?} got={got:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn iphone_geometry_at_120_and_60_hz_opens_and_encodes() {
+        for fps in [120_u32, 60] {
+            let Ok(mut enc) = NvencH264Encoder::try_new_with_fps(1170, 2532, fps) else {
+                return;
+            };
+            assert!(enc.fps() == fps || enc.fps() == NVENC_FALLBACK_FPS);
+            let frame = solid_frame(1170, 2532, XSIM_FRAME_BGRA, [0, 255, 0]);
+            let annexb = enc.encode_frame(&frame, true).unwrap();
+            assert!(annexb.starts_with(&[0, 0, 0, 1]) || annexb.starts_with(&[0, 0, 1]));
+        }
+    }
 }

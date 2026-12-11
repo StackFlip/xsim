@@ -1546,6 +1546,10 @@ fn start_serve_daemon(
     let mut child = spawn_isolated_daemon(
         Command::new(&serve_bin)
             .args(&args)
+            .env(
+                "XSIM_REFRESH_CENTIHZ",
+                refresh_centihz_from_env(env_vars).to_string(),
+            )
             .stdin(Stdio::null())
             .stdout(serve_log)
             .stderr(serve_err),
