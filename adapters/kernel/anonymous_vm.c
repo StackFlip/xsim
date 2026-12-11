@@ -189,11 +189,21 @@ extern long xsim_s2c_mmap(long,long,long,long,long,long);
 #define XSIM_DSERVER_CALLNUM_UNTRACK_NAMED 0x5853000DU
 #define XSIM_DSERVER_CALLNUM_MAP_NAMED 0x5853000EU
 #define XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY 0x5853000FU
+#define XSIM_DSERVER_CALLNUM_REGISTER_COPY_ARENA 0x58530010U
+#define XSIM_DSERVER_CALLNUM_OPEN_COPY_ARENA 0x58530011U
+#define XSIM_DSERVER_CALLNUM_RELEASE_COPY_SLOTS 0x58530012U
 #define XSIM_DSERVER_CALLNUM_S2C 0x52CCA11
 #define VM_FLAGS_RETURN_DATA_ADDR 0x00100000U
 #define XSIM_MAP_NAMED_FLAG_FD_ONLY 0x80000000U
 #define XSIM_MAP_NAMED_FLAG_FD_ONLY_RO 0x40000000U
 #define XSIM_MAP_NAMED_FLAG_DEALLOC_PORT 0x20000000U
+#define XSIM_MAP_NAMED_FLAG_ARENA_OK 0x10000000U
+#define XSIM_COPY_ARENA_SLOT_SIZE 65536U
+#define XSIM_COPY_ARENA_SLOTS 512U
+#define XSIM_COPY_ARENA_STATUS_WORDS (XSIM_COPY_ARENA_SLOTS / 64U)
+#define XSIM_COPY_ARENA_BYTES ((uint64_t)XSIM_COPY_ARENA_SLOT_SIZE * (uint64_t)XSIM_COPY_ARENA_SLOTS)
+#define XSIM_MAX_PIGGYBACK_RELEASES 32U
+#define XSIM_CONSUMER_ARENA_CACHE_SIZE 64U
 
 struct xsim_linux_iovec {
     void *iov_base;
@@ -351,6 +361,75 @@ _Static_assert(sizeof(struct xsim_s2c_call_mmap) == 48, "s2c call mmap size");
 _Static_assert(sizeof(struct xsim_s2c_reply_mmap) == 40, "s2c reply mmap size");
 _Static_assert(sizeof(struct xsim_s2c_call_munmap) == 24, "s2c call munmap size");
 _Static_assert(sizeof(struct xsim_s2c_reply_munmap) == 28, "s2c reply munmap size");
+
+struct xsim_copy_arena_slot_ref {
+    uint64_t arena_id;
+    uint32_t slot_idx;
+    uint32_t reserved;
+};
+struct xsim_map_named_releases_hdr {
+    uint32_t release_count;
+    uint32_t reserved;
+};
+struct xsim_map_named_arena_reply {
+    struct xsim_map_named_reply base;
+    uint64_t arena_id;
+    uint32_t slot_idx;
+    uint32_t arena_flags;
+};
+struct xsim_make_named_copy_arena_req {
+    struct xsim_make_named_copy_req base;
+    uint64_t arena_id;
+    uint32_t slot_idx;
+    uint32_t reserved;
+};
+struct xsim_register_copy_arena_req {
+    uint32_t number;
+    int32_t pid;
+    int32_t tid;
+    uint32_t architecture;
+    int32_t fd_index;
+    uint32_t reserved;
+    uint64_t arena_bytes;
+};
+struct xsim_register_copy_arena_reply {
+    uint32_t number;
+    int32_t code;
+    int32_t status_fd_index;
+    uint32_t reserved;
+    uint64_t arena_id;
+};
+struct xsim_open_copy_arena_req {
+    uint32_t number;
+    int32_t pid;
+    int32_t tid;
+    uint32_t architecture;
+    uint64_t arena_id;
+};
+struct xsim_open_copy_arena_reply {
+    uint32_t number;
+    int32_t code;
+    int32_t fd_index;
+    uint32_t reserved;
+    uint64_t arena_bytes;
+};
+struct xsim_release_copy_slots_req {
+    uint32_t number;
+    int32_t pid;
+    int32_t tid;
+    uint32_t architecture;
+    uint32_t count;
+    uint32_t reserved;
+};
+_Static_assert(sizeof(struct xsim_copy_arena_slot_ref) == 16, "slot ref size");
+_Static_assert(sizeof(struct xsim_map_named_releases_hdr) == 8, "releases hdr size");
+_Static_assert(sizeof(struct xsim_map_named_arena_reply) == 64, "map named arena reply size");
+_Static_assert(sizeof(struct xsim_make_named_copy_arena_req) == 56, "make named copy arena req size");
+_Static_assert(sizeof(struct xsim_register_copy_arena_req) == 32, "register arena req size");
+_Static_assert(sizeof(struct xsim_register_copy_arena_reply) == 24, "register arena reply size");
+_Static_assert(sizeof(struct xsim_open_copy_arena_req) == 24, "open arena req size");
+_Static_assert(sizeof(struct xsim_open_copy_arena_reply) == 24, "open arena reply size");
+_Static_assert(sizeof(struct xsim_release_copy_slots_req) == 24, "release copy slots req size");
 _Static_assert(sizeof(struct xsim_s2c_call_mprotect) == 32, "s2c call mprotect size");
 _Static_assert(sizeof(struct xsim_s2c_reply_mprotect) == 28, "s2c reply mprotect size");
 _Static_assert(sizeof(struct xsim_s2c_call_msync) == 32, "s2c call msync size");
@@ -630,6 +709,260 @@ int xsim_map_readonly_named_entry_and_dealloc(
     uint64_t length,
     void **base_out,
     size_t *map_size_out,
+    size_t *within_page_out);
+
+struct xsim_arena_spin {
+    atomic_uint_least64_t owner;
+};
+static struct xsim_arena_spin xsim_prod_spin;
+static struct xsim_arena_spin xsim_cons_spin;
+
+static uint64_t xsim_arena_lock(struct xsim_arena_spin *s, unsigned int pid)
+{
+    uint64_t saved_mask = 0;
+    uint64_t blocked = UINT64_MAX;
+    __linux_syscall(14, 2, (long)&blocked, (long)&saved_mask, 8, 0, 0);
+    unsigned int tid = (unsigned int)xsim_fast_tid();
+    uint64_t me = ((uint64_t)pid << 32) | tid;
+    for (;;) {
+        uint64_t cur = 0;
+        if (atomic_compare_exchange_weak_explicit(&s->owner, &cur, me,
+                                                  memory_order_acquire, memory_order_relaxed)) {
+            return saved_mask;
+        }
+        if ((unsigned int)(cur >> 32) != pid) {
+            atomic_compare_exchange_strong_explicit(&s->owner, &cur, 0,
+                                                    memory_order_relaxed, memory_order_relaxed);
+        }
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+}
+
+static void xsim_arena_unlock(struct xsim_arena_spin *s, uint64_t saved_mask)
+{
+    atomic_store_explicit(&s->owner, 0, memory_order_release);
+    __linux_syscall(14, 2, (long)&saved_mask, 0, 8, 0, 0);
+}
+
+static void xsim_fast_copy_pages(void *dst, const void *src, size_t len)
+{
+#ifdef __x86_64__
+    size_t q = len >> 3;
+    void *d = dst;
+    const void *s = src;
+    __asm__ volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(q) :: "memory");
+#else
+    xsim_copy_bytes(dst, src, len);
+#endif
+}
+
+struct xsim_prod_arena_state {
+    unsigned int pid;
+    int failed;
+    uint64_t arena_id;
+    uint64_t arena_base;
+    const uint64_t *status_bits;
+    uint64_t local_busy[XSIM_COPY_ARENA_STATUS_WORDS];
+    uint32_t cursor;
+};
+static struct xsim_prod_arena_state g_prod_arena;
+
+struct xsim_cons_arena_entry {
+    uint64_t arena_id;
+    uint64_t base;
+    uint64_t last_use;
+    uint32_t active_holds;
+};
+struct xsim_cons_arena_state {
+    unsigned int pid;
+    uint64_t use_seq;
+    struct xsim_cons_arena_entry entries[XSIM_CONSUMER_ARENA_CACHE_SIZE];
+    struct xsim_copy_arena_slot_ref pending[XSIM_MAX_PIGGYBACK_RELEASES];
+    uint32_t pending_count;
+};
+static struct xsim_cons_arena_state g_cons_arena;
+
+static int xsim_release_copy_slots_rpc(const struct xsim_copy_arena_slot_ref *items, uint32_t count)
+{
+    if (!items || count == 0) return 0;
+    if (count > XSIM_MAX_PIGGYBACK_RELEASES) count = XSIM_MAX_PIGGYBACK_RELEASES;
+    struct {
+        struct xsim_release_copy_slots_req req;
+        struct xsim_copy_arena_slot_ref items[XSIM_MAX_PIGGYBACK_RELEASES];
+    } pkt;
+    xsim_zero_bytes(&pkt, sizeof(pkt.req));
+    pkt.req.number = XSIM_DSERVER_CALLNUM_RELEASE_COPY_SLOTS;
+    pkt.req.pid = (int32_t)xsim_fast_pid();
+    pkt.req.tid = (int32_t)xsim_fast_tid();
+    pkt.req.architecture = 2u;
+    pkt.req.count = count;
+    xsim_copy_bytes(pkt.items, items, (size_t)count * sizeof(pkt.items[0]));
+    int32_t code = -5;
+    size_t pkt_len = sizeof(pkt.req) + (size_t)count * sizeof(pkt.items[0]);
+    int rpc_err = xsim_dserver_fast_rpc(&pkt, pkt_len, XSIM_DSERVER_CALLNUM_RELEASE_COPY_SLOTS, -1, &code);
+    return rpc_err ? rpc_err : (int)code;
+}
+
+static int xsim_consumer_arena_acquire(uint64_t arena_id, uint64_t *out_base)
+{
+    *out_base = 0;
+    unsigned int pid = (unsigned int)xsim_fast_pid();
+    uint64_t sm = xsim_arena_lock(&xsim_cons_spin, pid);
+    if (g_cons_arena.pid != pid) {
+        xsim_zero_bytes(&g_cons_arena, sizeof(g_cons_arena));
+        g_cons_arena.pid = pid;
+    }
+    for (unsigned i = 0; i < XSIM_CONSUMER_ARENA_CACHE_SIZE; ++i) {
+        if (g_cons_arena.entries[i].arena_id == arena_id && g_cons_arena.entries[i].base != 0) {
+            g_cons_arena.entries[i].active_holds++;
+            g_cons_arena.entries[i].last_use = ++g_cons_arena.use_seq;
+            *out_base = g_cons_arena.entries[i].base;
+            xsim_arena_unlock(&xsim_cons_spin, sm);
+            return 0;
+        }
+    }
+    xsim_arena_unlock(&xsim_cons_spin, sm);
+
+    struct xsim_open_copy_arena_req oreq;
+    xsim_zero_bytes(&oreq, sizeof(oreq));
+    oreq.number = XSIM_DSERVER_CALLNUM_OPEN_COPY_ARENA;
+    oreq.pid = (int32_t)pid;
+    oreq.tid = (int32_t)xsim_fast_tid();
+    oreq.architecture = 2u;
+    oreq.arena_id = arena_id;
+    struct xsim_open_copy_arena_reply orep;
+    xsim_zero_bytes(&orep, sizeof(orep));
+    int ro_fd = -1;
+    int rpc_err = xsim_dserver_fast_rpc_ex(&oreq, sizeof(oreq), XSIM_DSERVER_CALLNUM_OPEN_COPY_ARENA,
+                                           -1, &orep, sizeof(orep), &ro_fd);
+    if (rpc_err != 0 || orep.code != 0 || ro_fd < 0 || orep.fd_index != 0 ||
+        orep.arena_bytes != XSIM_COPY_ARENA_BYTES) {
+        if (ro_fd >= 0) __linux_syscall(SYS_CLOSE, ro_fd, 0, 0, 0, 0, 0);
+        return -1;
+    }
+    long mapped = __linux_syscall(SYS_MMAP, 0, (long)XSIM_COPY_ARENA_BYTES, 1, MAP_SHARED, ro_fd, 0);
+    __linux_syscall(SYS_CLOSE, ro_fd, 0, 0, 0, 0, 0);
+    if ((mapped < 0 && mapped >= -4095) || mapped == 0) {
+        return -1;
+    }
+    if (__linux_syscall(SYS_MADVISE, mapped, (long)XSIM_COPY_ARENA_BYTES, MADV_DONTFORK, 0, 0, 0) != 0) {
+        __linux_syscall(SYS_MUNMAP, mapped, (long)XSIM_COPY_ARENA_BYTES, 0, 0, 0, 0);
+        return -1;
+    }
+    struct lock_token otoken = lock();
+    forget((uint64_t)mapped, XSIM_COPY_ARENA_BYTES);
+    unlock(otoken);
+
+    uint64_t discard_base = 0;
+    sm = xsim_arena_lock(&xsim_cons_spin, pid);
+    if (g_cons_arena.pid != pid) {
+        xsim_zero_bytes(&g_cons_arena, sizeof(g_cons_arena));
+        g_cons_arena.pid = pid;
+    }
+    int found = -1;
+    int free_idx = -1;
+    int evict_idx = -1;
+    uint64_t oldest_use = UINT64_MAX;
+    for (unsigned i = 0; i < XSIM_CONSUMER_ARENA_CACHE_SIZE; ++i) {
+        struct xsim_cons_arena_entry *e = &g_cons_arena.entries[i];
+        if (e->arena_id == arena_id && e->base != 0) {
+            found = (int)i;
+            break;
+        }
+        if (e->arena_id == 0 && e->base == 0) {
+            if (free_idx < 0) free_idx = (int)i;
+        } else if (e->active_holds == 0 && e->last_use < oldest_use) {
+            oldest_use = e->last_use;
+            evict_idx = (int)i;
+        }
+    }
+    if (found >= 0) {
+        discard_base = (uint64_t)mapped;
+        g_cons_arena.entries[found].active_holds++;
+        g_cons_arena.entries[found].last_use = ++g_cons_arena.use_seq;
+        *out_base = g_cons_arena.entries[found].base;
+    } else if (free_idx >= 0 || evict_idx >= 0) {
+        int slot = (free_idx >= 0) ? free_idx : evict_idx;
+        if (free_idx < 0) {
+            discard_base = g_cons_arena.entries[slot].base;
+        }
+        g_cons_arena.entries[slot].arena_id = arena_id;
+        g_cons_arena.entries[slot].base = (uint64_t)mapped;
+        g_cons_arena.entries[slot].last_use = ++g_cons_arena.use_seq;
+        g_cons_arena.entries[slot].active_holds = 1;
+        *out_base = (uint64_t)mapped;
+    } else {
+        discard_base = (uint64_t)mapped;
+    }
+    xsim_arena_unlock(&xsim_cons_spin, sm);
+
+    if (discard_base != 0) {
+        __linux_syscall(SYS_MUNMAP, (long)discard_base, (long)XSIM_COPY_ARENA_BYTES, 0, 0, 0, 0);
+    }
+    return (*out_base != 0) ? 0 : -1;
+}
+
+static int xsim_try_release_consumer_arena_addr(uint64_t addr, uint64_t size)
+{
+    if (!addr || size == 0 || size > XSIM_COPY_ARENA_SLOT_SIZE) {
+        return 0;
+    }
+    unsigned int pid = (unsigned int)xsim_fast_pid();
+    struct xsim_copy_arena_slot_ref flush_items[XSIM_MAX_PIGGYBACK_RELEASES];
+    uint32_t flush_count = 0;
+    int matched = 0;
+
+    uint64_t sm = xsim_arena_lock(&xsim_cons_spin, pid);
+    if (g_cons_arena.pid != pid) {
+        xsim_zero_bytes(&g_cons_arena, sizeof(g_cons_arena));
+        g_cons_arena.pid = pid;
+        xsim_arena_unlock(&xsim_cons_spin, sm);
+        return 0;
+    }
+    for (unsigned i = 0; i < XSIM_CONSUMER_ARENA_CACHE_SIZE; ++i) {
+        struct xsim_cons_arena_entry *e = &g_cons_arena.entries[i];
+        if (e->arena_id != 0 && e->base != 0 &&
+            addr >= e->base && addr < e->base + XSIM_COPY_ARENA_BYTES) {
+            uint64_t rel = addr - e->base;
+            uint32_t slot_idx = (uint32_t)(rel >> 16);
+            uint64_t in_slot = rel & (XSIM_COPY_ARENA_SLOT_SIZE - 1u);
+            if (in_slot + size > XSIM_COPY_ARENA_SLOT_SIZE) {
+                break;
+            }
+            matched = 1;
+            if (e->active_holds > 0) {
+                e->active_holds--;
+            }
+            e->last_use = ++g_cons_arena.use_seq;
+            if (g_cons_arena.pending_count < XSIM_MAX_PIGGYBACK_RELEASES) {
+                g_cons_arena.pending[g_cons_arena.pending_count++] =
+                    (struct xsim_copy_arena_slot_ref){ e->arena_id, slot_idx, 0 };
+            }
+            if (g_cons_arena.pending_count >= 16u) {
+                flush_count = g_cons_arena.pending_count;
+                xsim_copy_bytes(flush_items, g_cons_arena.pending,
+                                (size_t)flush_count * sizeof(flush_items[0]));
+                g_cons_arena.pending_count = 0;
+            }
+            break;
+        }
+    }
+    xsim_arena_unlock(&xsim_cons_spin, sm);
+
+    if (flush_count > 0) {
+        (void)xsim_release_copy_slots_rpc(flush_items, flush_count);
+    }
+    return matched;
+}
+
+__attribute__((visibility("default")))
+int xsim_map_readonly_named_entry_and_dealloc(
+    uint32_t port_name,
+    uint64_t length,
+    void **base_out,
+    size_t *map_size_out,
     size_t *within_page_out)
 {
     if (base_out) *base_out = NULL;
@@ -638,34 +971,94 @@ int xsim_map_readonly_named_entry_and_dealloc(
     if (!port_name || !mach_task_self_ || !length || !base_out || !map_size_out || !within_page_out) {
         return -1;
     }
-    struct xsim_map_named_req mreq;
-    xsim_zero_bytes(&mreq, sizeof(mreq));
-    mreq.number = XSIM_DSERVER_CALLNUM_MAP_NAMED;
-    mreq.pid = (int32_t)xsim_fast_pid();
-    mreq.tid = (int32_t)xsim_fast_tid();
-    mreq.architecture = 2u;
-    mreq.port_name = port_name;
-    mreq.flags = XSIM_MAP_NAMED_FLAG_FD_ONLY_RO | XSIM_MAP_NAMED_FLAG_DEALLOC_PORT;
-    mreq.initial_size = length;
-    mreq.cur_protection = 1;
-    mreq.max_protection = 1;
-    mreq.inheritance = VM_INHERIT_SHARE;
-    struct xsim_map_named_reply mrep;
+
+    unsigned int pid = (unsigned int)xsim_fast_pid();
+    struct {
+        struct xsim_map_named_req req;
+        struct xsim_map_named_releases_hdr rel_hdr;
+        struct xsim_copy_arena_slot_ref rel_items[XSIM_MAX_PIGGYBACK_RELEASES];
+    } mpkt;
+    xsim_zero_bytes(&mpkt.req, sizeof(mpkt.req));
+    mpkt.req.number = XSIM_DSERVER_CALLNUM_MAP_NAMED;
+    mpkt.req.pid = (int32_t)pid;
+    mpkt.req.tid = (int32_t)xsim_fast_tid();
+    mpkt.req.architecture = 2u;
+    mpkt.req.port_name = port_name;
+    mpkt.req.flags = XSIM_MAP_NAMED_FLAG_FD_ONLY_RO | XSIM_MAP_NAMED_FLAG_DEALLOC_PORT |
+                     XSIM_MAP_NAMED_FLAG_ARENA_OK;
+    mpkt.req.initial_size = length;
+    mpkt.req.cur_protection = 1;
+    mpkt.req.max_protection = 1;
+    mpkt.req.inheritance = VM_INHERIT_SHARE;
+
+    uint32_t rel_count = 0;
+    uint64_t sm = xsim_arena_lock(&xsim_cons_spin, pid);
+    if (g_cons_arena.pid != pid) {
+        xsim_zero_bytes(&g_cons_arena, sizeof(g_cons_arena));
+        g_cons_arena.pid = pid;
+    } else if (g_cons_arena.pending_count > 0) {
+        rel_count = g_cons_arena.pending_count;
+        if (rel_count > XSIM_MAX_PIGGYBACK_RELEASES) {
+            rel_count = XSIM_MAX_PIGGYBACK_RELEASES;
+        }
+        mpkt.rel_hdr.release_count = rel_count;
+        mpkt.rel_hdr.reserved = 0;
+        xsim_copy_bytes(mpkt.rel_items, g_cons_arena.pending,
+                        (size_t)rel_count * sizeof(mpkt.rel_items[0]));
+        g_cons_arena.pending_count -= rel_count;
+        if (g_cons_arena.pending_count > 0) {
+            for (uint32_t k = 0; k < g_cons_arena.pending_count; ++k) {
+                g_cons_arena.pending[k] = g_cons_arena.pending[k + rel_count];
+            }
+        }
+    }
+    xsim_arena_unlock(&xsim_cons_spin, sm);
+
+    size_t req_len = (rel_count > 0)
+        ? (sizeof(mpkt.req) + sizeof(mpkt.rel_hdr) + (size_t)rel_count * sizeof(mpkt.rel_items[0]))
+        : sizeof(mpkt.req);
+    struct xsim_map_named_arena_reply mrep;
     xsim_zero_bytes(&mrep, sizeof(mrep));
     int out_fd = -1;
-    int rpc_err = xsim_dserver_fast_rpc_ex(&mreq, sizeof(mreq), XSIM_DSERVER_CALLNUM_MAP_NAMED,
+    int rpc_err = xsim_dserver_fast_rpc_ex(&mpkt, req_len, XSIM_DSERVER_CALLNUM_MAP_NAMED,
                                            -1, &mrep, sizeof(mrep), &out_fd);
-    if (rpc_err != 0 || mrep.code != 0 || out_fd < 0 || mrep.fd_index != 0 ||
-        mrep.map_size == 0 || mrep.within_page >= mrep.map_size ||
-        length > mrep.map_size - mrep.within_page) {
+    if (rpc_err != 0 || mrep.base.code != 0 ||
+        mrep.base.map_size == 0 || mrep.base.within_page >= mrep.base.map_size ||
+        length > mrep.base.map_size - mrep.base.within_page) {
+        if (out_fd >= 0) __linux_syscall(SYS_CLOSE, out_fd, 0, 0, 0, 0, 0);
+        return -1;
+    }
+
+    if (mrep.arena_id != 0) {
+        if (out_fd >= 0) __linux_syscall(SYS_CLOSE, out_fd, 0, 0, 0, 0, 0);
+        if (mrep.slot_idx >= XSIM_COPY_ARENA_SLOTS ||
+            mrep.base.file_offset < (uint64_t)mrep.slot_idx * XSIM_COPY_ARENA_SLOT_SIZE ||
+            mrep.base.file_offset + mrep.base.map_size > (uint64_t)(mrep.slot_idx + 1U) * XSIM_COPY_ARENA_SLOT_SIZE) {
+            struct xsim_copy_arena_slot_ref bad_ref = { mrep.arena_id, mrep.slot_idx, 0 };
+            (void)xsim_release_copy_slots_rpc(&bad_ref, 1);
+            return -2;
+        }
+        uint64_t arena_base = 0;
+        if (xsim_consumer_arena_acquire(mrep.arena_id, &arena_base) != 0) {
+            struct xsim_copy_arena_slot_ref bad_ref = { mrep.arena_id, mrep.slot_idx, 0 };
+            (void)xsim_release_copy_slots_rpc(&bad_ref, 1);
+            return -2;
+        }
+        *base_out = (void *)(uintptr_t)(arena_base + mrep.base.file_offset);
+        *map_size_out = (size_t)mrep.base.map_size;
+        *within_page_out = (size_t)mrep.base.within_page;
+        return 0;
+    }
+
+    if (out_fd < 0 || mrep.base.fd_index != 0) {
         if (out_fd >= 0) __linux_syscall(SYS_CLOSE, out_fd, 0, 0, 0, 0, 0);
         return -1;
     }
     struct lock_token token = lock();
-    long mapped = __linux_syscall(SYS_MMAP, 0, (long)mrep.map_size, 1, MAP_SHARED,
-                                  out_fd, (long)mrep.file_offset);
+    long mapped = __linux_syscall(SYS_MMAP, 0, (long)mrep.base.map_size, 1, MAP_SHARED,
+                                  out_fd, (long)mrep.base.file_offset);
     if (!(mapped < 0 && mapped >= -4095)) {
-        forget((uint64_t)mapped, mrep.map_size);
+        forget((uint64_t)mapped, mrep.base.map_size);
     }
     unlock(token);
     __linux_syscall(SYS_CLOSE, out_fd, 0, 0, 0, 0, 0);
@@ -674,8 +1067,186 @@ int xsim_map_readonly_named_entry_and_dealloc(
         return -2;
     }
     *base_out = (void *)(uintptr_t)mapped;
-    *map_size_out = (size_t)mrep.map_size;
-    *within_page_out = (size_t)mrep.within_page;
+    *map_size_out = (size_t)mrep.base.map_size;
+    *within_page_out = (size_t)mrep.base.within_page;
+    return 0;
+}
+
+static int xsim_ensure_producer_arena(unsigned int pid)
+{
+    uint64_t sm = xsim_arena_lock(&xsim_prod_spin, pid);
+    if (g_prod_arena.pid != pid) {
+        xsim_zero_bytes(&g_prod_arena, sizeof(g_prod_arena));
+        g_prod_arena.pid = pid;
+    }
+    if (g_prod_arena.arena_base != 0) {
+        xsim_arena_unlock(&xsim_prod_spin, sm);
+        return 0;
+    }
+    if (g_prod_arena.failed) {
+        xsim_arena_unlock(&xsim_prod_spin, sm);
+        return -1;
+    }
+    xsim_arena_unlock(&xsim_prod_spin, sm);
+
+    long mfd = __linux_syscall(SYS_MEMFD_CREATE, (long)"xsim-copy-arena", MFD_CLOEXEC, 0, 0, 0, 0);
+    if (mfd < 0) return -1;
+    if (__linux_syscall(SYS_FTRUNCATE, mfd, (long)XSIM_COPY_ARENA_BYTES, 0, 0, 0, 0) != 0) {
+        __linux_syscall(SYS_CLOSE, mfd, 0, 0, 0, 0, 0);
+        return -1;
+    }
+    long base = __linux_syscall(SYS_MMAP, 0, (long)XSIM_COPY_ARENA_BYTES, 3, MAP_SHARED, mfd, 0);
+    if ((base < 0 && base >= -4095) || base == 0) {
+        __linux_syscall(SYS_CLOSE, mfd, 0, 0, 0, 0, 0);
+        return -1;
+    }
+    if (__linux_syscall(SYS_MADVISE, base, (long)XSIM_COPY_ARENA_BYTES, MADV_DONTFORK, 0, 0, 0) != 0) {
+        __linux_syscall(SYS_MUNMAP, base, (long)XSIM_COPY_ARENA_BYTES, 0, 0, 0, 0);
+        __linux_syscall(SYS_CLOSE, mfd, 0, 0, 0, 0, 0);
+        return -1;
+    }
+    struct lock_token otoken = lock();
+    forget((uint64_t)base, XSIM_COPY_ARENA_BYTES);
+    unlock(otoken);
+
+    struct xsim_register_copy_arena_req rreq;
+    xsim_zero_bytes(&rreq, sizeof(rreq));
+    rreq.number = XSIM_DSERVER_CALLNUM_REGISTER_COPY_ARENA;
+    rreq.pid = (int32_t)pid;
+    rreq.tid = (int32_t)xsim_fast_tid();
+    rreq.architecture = 2u;
+    rreq.fd_index = 0;
+    rreq.arena_bytes = XSIM_COPY_ARENA_BYTES;
+    struct xsim_register_copy_arena_reply rrep;
+    xsim_zero_bytes(&rrep, sizeof(rrep));
+    int status_fd = -1;
+    int rpc_err = xsim_dserver_fast_rpc_ex(&rreq, sizeof(rreq), XSIM_DSERVER_CALLNUM_REGISTER_COPY_ARENA,
+                                           (int)mfd, &rrep, sizeof(rrep), &status_fd);
+    __linux_syscall(SYS_CLOSE, mfd, 0, 0, 0, 0, 0);
+    if (rpc_err != 0 || rrep.code != 0 || rrep.arena_id == 0 || status_fd < 0 || rrep.status_fd_index != 0) {
+        if (status_fd >= 0) __linux_syscall(SYS_CLOSE, status_fd, 0, 0, 0, 0, 0);
+        __linux_syscall(SYS_MUNMAP, base, (long)XSIM_COPY_ARENA_BYTES, 0, 0, 0, 0);
+        sm = xsim_arena_lock(&xsim_prod_spin, pid);
+        if (g_prod_arena.pid == pid && g_prod_arena.arena_base == 0 && rpc_err == 0) {
+            g_prod_arena.failed = 1;
+        }
+        xsim_arena_unlock(&xsim_prod_spin, sm);
+        return -1;
+    }
+    long sbits = __linux_syscall(SYS_MMAP, 0, 4096, 1, MAP_SHARED, status_fd, 0);
+    __linux_syscall(SYS_CLOSE, status_fd, 0, 0, 0, 0, 0);
+    if ((sbits < 0 && sbits >= -4095) || sbits == 0) {
+        __linux_syscall(SYS_MUNMAP, base, (long)XSIM_COPY_ARENA_BYTES, 0, 0, 0, 0);
+        return -1;
+    }
+    if (__linux_syscall(SYS_MADVISE, sbits, 4096, MADV_DONTFORK, 0, 0, 0) != 0) {
+        __linux_syscall(SYS_MUNMAP, sbits, 4096, 0, 0, 0, 0);
+        __linux_syscall(SYS_MUNMAP, base, (long)XSIM_COPY_ARENA_BYTES, 0, 0, 0, 0);
+        return -1;
+    }
+
+    int raced = 0;
+    sm = xsim_arena_lock(&xsim_prod_spin, pid);
+    if (g_prod_arena.pid != pid) {
+        xsim_zero_bytes(&g_prod_arena, sizeof(g_prod_arena));
+        g_prod_arena.pid = pid;
+    }
+    if (g_prod_arena.arena_base == 0) {
+        g_prod_arena.arena_id = rrep.arena_id;
+        g_prod_arena.arena_base = (uint64_t)base;
+        g_prod_arena.status_bits = (const uint64_t *)(uintptr_t)sbits;
+        xsim_zero_bytes(g_prod_arena.local_busy, sizeof(g_prod_arena.local_busy));
+        g_prod_arena.cursor = 0;
+    } else {
+        raced = 1;
+    }
+    xsim_arena_unlock(&xsim_prod_spin, sm);
+    if (raced) {
+        __linux_syscall(SYS_MUNMAP, sbits, 4096, 0, 0, 0, 0);
+        __linux_syscall(SYS_MUNMAP, base, (long)XSIM_COPY_ARENA_BYTES, 0, 0, 0, 0);
+    }
+    return 0;
+}
+
+static int xsim_make_named_copy_arena_fast(uint64_t map_start, uint64_t map_size,
+                                           uint64_t data_offset, int permission,
+                                           uint64_t *size, uint32_t *handle)
+{
+    if ((permission & 0x2) != 0 || map_size == 0 || map_size > XSIM_COPY_ARENA_SLOT_SIZE) {
+        return -1;
+    }
+    unsigned int pid = (unsigned int)xsim_fast_pid();
+    if (xsim_ensure_producer_arena(pid) != 0) {
+        return -1;
+    }
+
+    uint64_t arena_id = 0;
+    uint64_t arena_base = 0;
+    uint32_t chosen_slot = XSIM_COPY_ARENA_SLOTS;
+    uint64_t sm = xsim_arena_lock(&xsim_prod_spin, pid);
+    if (g_prod_arena.pid == pid && g_prod_arena.arena_base != 0 && g_prod_arena.status_bits != NULL) {
+        uint32_t start = g_prod_arena.cursor & (XSIM_COPY_ARENA_SLOTS - 1u);
+        for (uint32_t off = 0; off < XSIM_COPY_ARENA_SLOTS; ++off) {
+            uint32_t slot = (start + off) & (XSIM_COPY_ARENA_SLOTS - 1u);
+            uint32_t word = slot >> 6;
+            uint64_t mask = 1ULL << (slot & 63u);
+            if ((g_prod_arena.local_busy[word] & mask) != 0) {
+                continue;
+            }
+            uint64_t sbits = __atomic_load_n(&g_prod_arena.status_bits[word], __ATOMIC_ACQUIRE);
+            if ((sbits & mask) != 0) {
+                continue;
+            }
+            g_prod_arena.local_busy[word] |= mask;
+            g_prod_arena.cursor = (slot + 1u) & (XSIM_COPY_ARENA_SLOTS - 1u);
+            arena_id = g_prod_arena.arena_id;
+            arena_base = g_prod_arena.arena_base;
+            chosen_slot = slot;
+            break;
+        }
+    }
+    xsim_arena_unlock(&xsim_prod_spin, sm);
+
+    if (chosen_slot >= XSIM_COPY_ARENA_SLOTS || arena_id == 0 || arena_base == 0) {
+        return -1;
+    }
+
+    void *dst = (void *)(uintptr_t)(arena_base + (uint64_t)chosen_slot * XSIM_COPY_ARENA_SLOT_SIZE);
+    xsim_fast_copy_pages(dst, (const void *)(uintptr_t)map_start, (size_t)map_size);
+
+    struct xsim_make_named_copy_arena_req areq;
+    xsim_zero_bytes(&areq, sizeof(areq));
+    areq.base.number = XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY;
+    areq.base.pid = (int32_t)pid;
+    areq.base.tid = (int32_t)xsim_fast_tid();
+    areq.base.architecture = 2u;
+    areq.base.fd_index = -1;
+    areq.base.protections = (uint32_t)(permission & 0x7);
+    areq.base.map_size = map_size;
+    areq.base.data_offset = data_offset;
+    areq.arena_id = arena_id;
+    areq.slot_idx = chosen_slot;
+    struct xsim_make_named_copy_reply rep;
+    xsim_zero_bytes(&rep, sizeof(rep));
+    int rpc_err = xsim_dserver_fast_rpc_ex(&areq, sizeof(areq), XSIM_DSERVER_CALLNUM_MAKE_NAMED_COPY,
+                                           -1, &rep, sizeof(rep), NULL);
+
+    sm = xsim_arena_lock(&xsim_prod_spin, pid);
+    if (g_prod_arena.pid == pid && g_prod_arena.arena_id == arena_id) {
+        g_prod_arena.local_busy[chosen_slot >> 6] &= ~(1ULL << (chosen_slot & 63u));
+    }
+    xsim_arena_unlock(&xsim_prod_spin, sm);
+
+    if (rpc_err != 0 || rep.code != 0 || !rep.port_name) {
+        return -1;
+    }
+    uint64_t reported_size = map_size - data_offset;
+    uint32_t new_port = rep.port_name;
+    if (!copy_memory(&reported_size, (uintptr_t)size, sizeof(reported_size), 1) ||
+        !copy_memory(&new_port, (uintptr_t)handle, sizeof(new_port), 1)) {
+        mach_port_deallocate(mach_task_self_, rep.port_name);
+        return K_INVALID_ADDRESS;
+    }
     return 0;
 }
 
@@ -697,6 +1268,13 @@ static int xsim_make_named_copy_fast(uint64_t *size, uint64_t offset, int permis
         return -1;
     }
     uint64_t data_offset = (permission & 0x100000) ? (offset - map_start) : 0;
+    if ((permission & 0x2) == 0 && map_size <= XSIM_COPY_ARENA_SLOT_SIZE) {
+        int arena_rc = xsim_make_named_copy_arena_fast(
+            map_start, map_size, data_offset, permission, size, handle);
+        if (arena_rc >= 0) {
+            return arena_rc;
+        }
+    }
     long memfd_flags = ((permission & 0x2) == 0) ? (MFD_CLOEXEC | MFD_ALLOW_SEALING) : MFD_CLOEXEC;
     long fd = __linux_syscall(SYS_MEMFD_CREATE, (long)"xsim-named-copy", memfd_flags, 0, 0, 0, 0);
     if (fd < 0) return -1;
@@ -784,6 +1362,11 @@ static int xsim_make_named_copy_fast(uint64_t *size, uint64_t offset, int permis
 {
     (void)size;(void)offset;(void)permission;(void)handle;
     return -1;
+}
+static int xsim_try_release_consumer_arena_addr(uint64_t addr, uint64_t size)
+{
+    (void)addr;(void)size;
+    return 0;
 }
 #endif
 
@@ -1243,6 +1826,7 @@ int xsim_mach_vm_deallocate(uint32_t task,uint64_t address,uint64_t size)
         uint64_t end=(address+size+PAGE-1)&~(uint64_t)(PAGE-1);
         address&=~(uint64_t)(PAGE-1);size=end-address;
     }
+    if(xsim_try_release_consumer_arena_addr(address,size))return 0;
     struct lock_token token=lock();
     int any_overlap=0,all_fixed_anon=1;
     if(size&&address<=UINT64_MAX-size){
@@ -1317,6 +1901,7 @@ static int partial_named_overlap(uint64_t address,uint64_t size)
 }
 long xsim_sys_munmap(void *address,size_t size)
 {
+    if(xsim_try_release_consumer_arena_addr((uint64_t)(uintptr_t)address,(uint64_t)size))return 0;
     struct lock_token token=lock();
     if(partial_named_overlap((uintptr_t)address,size)){unlock(token);return -45;}
     for(int i=0;i<max_used_slot;i++)if(objects[i].named&&overlaps((uintptr_t)address,size,&objects[i])){

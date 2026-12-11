@@ -328,6 +328,8 @@ fn dispatch_request(
             req,
             dispatch_readback_iosurface(&handles.host, &handles.surfaces, req, t_req),
         ),
+        OP_NEW_BUFFER => ok_or_err(req, dispatch_new_buffer(&handles.host, req, fd, payload)),
+        OP_NEW_TEXTURE => ok_or_err(req, dispatch_new_texture(&handles.host, req, payload)),
         OP_SUBMIT_COMMAND_BUFFER => {
             match dispatch_submit_command_buffer(&handles.host, req, payload, t_req) {
                 Ok((r, p, tr)) => {
@@ -337,7 +339,7 @@ fn dispatch_request(
                 Err(msg) => err_resp(req, &msg),
             }
         }
-        _ => dispatch_locked_request(&handles.host, req, fd, payload),
+        _ => dispatch_locked_request(&handles.host, req, payload),
     };
     (resp, resp_payload, out_fd, trace)
 }
@@ -406,7 +408,6 @@ fn dispatch_delete_object(
 fn dispatch_locked_request(
     host: &Arc<Mutex<VulkanHost>>,
     req: &MvhReq,
-    fd: Option<OwnedFd>,
     payload: &[u8],
 ) -> (MvhResp, Vec<u8>) {
     let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
@@ -431,9 +432,8 @@ fn dispatch_locked_request(
                     .map(|len| (MvhResp::ok_payload(0, 0, len), info.to_vec())),
             )
         }
-        OP_NEW_BUFFER | OP_NEW_COMMAND_QUEUE | OP_NEW_TEXTURE | OP_NEW_SAMPLER
-        | OP_NEW_DEPTH_STENCIL | OP_NEW_FENCE => {
-            ok_or_err(req, dispatch_resource_op(&mut guard, req, fd, payload))
+        OP_NEW_COMMAND_QUEUE | OP_NEW_SAMPLER | OP_NEW_DEPTH_STENCIL | OP_NEW_FENCE => {
+            ok_or_err(req, dispatch_resource_op(&mut guard, req, payload))
         }
         OP_NEW_TEXTURE_VIEW | OP_NEW_TEXTURE_VIEW_EX | OP_TEXTURE_ALIGNMENT => {
             ok_or_err(req, dispatch_view_or_alignment_op(&mut guard, req, payload))
@@ -442,54 +442,103 @@ fn dispatch_locked_request(
     }
 }
 
-fn dispatch_resource_op(
-    guard: &mut VulkanHost,
+fn dispatch_new_buffer(
+    host: &Arc<Mutex<VulkanHost>>,
     req: &MvhReq,
     fd: Option<OwnedFd>,
     payload: &[u8],
 ) -> Result<(MvhResp, Vec<u8>), String> {
-    match req.op {
-        OP_NEW_BUFFER => {
-            if (req.flags & FLAG_HAS_SHMEM_FD) != 0 && (req.flags & FLAG_INLINE_BYTES) != 0 {
-                return Err(
-                    "cannot specify both FLAG_HAS_SHMEM_FD and FLAG_INLINE_BYTES".to_owned(),
-                );
-            }
-            if (req.flags & FLAG_INLINE_BYTES) == 0 && !payload.is_empty() {
-                return Err("inline payload sent without FLAG_INLINE_BYTES".to_owned());
-            }
-            if (req.flags & FLAG_INLINE_BYTES) != 0 && payload.is_empty() {
-                return Err("FLAG_INLINE_BYTES set with empty payload".to_owned());
-            }
-            let (ref_id, mode) =
-                guard.new_buffer(req.process_ref, req.arg0, req.arg1, req.arg2, fd, payload)?;
-            log_op(&format!(
-                "xsim-gpud new_buffer process_ref={} ref={ref_id} len={} mode={mode}",
-                req.process_ref, req.arg0
-            ));
-            Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()))
+    if (req.flags & FLAG_HAS_SHMEM_FD) != 0 && (req.flags & FLAG_INLINE_BYTES) != 0 {
+        return Err("cannot specify both FLAG_HAS_SHMEM_FD and FLAG_INLINE_BYTES".to_owned());
+    }
+    if (req.flags & FLAG_INLINE_BYTES) == 0 && !payload.is_empty() {
+        return Err("inline payload sent without FLAG_INLINE_BYTES".to_owned());
+    }
+    if (req.flags & FLAG_INLINE_BYTES) != 0 && payload.is_empty() {
+        return Err("FLAG_INLINE_BYTES set with empty payload".to_owned());
+    }
+    let prep = {
+        let guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.prepare_new_buffer(
+            req.process_ref,
+            req.arg0,
+            req.arg1,
+            fd.is_some(),
+            !payload.is_empty(),
+        )?
+    };
+    let (hosted, mode) =
+        VulkanHost::alloc_buffer_unlocked(&prep, req.arg0, req.arg1, req.arg2, fd, payload)?;
+    let ref_id = {
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.commit_new_buffer(req.process_ref, hosted)?
+    };
+    log_op(&format!(
+        "xsim-gpud new_buffer process_ref={} ref={ref_id} len={} mode={mode}",
+        req.process_ref, req.arg0
+    ));
+    Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()))
+}
+
+fn dispatch_new_texture(
+    host: &Arc<Mutex<VulkanHost>>,
+    req: &MvhReq,
+    payload: &[u8],
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let iosurface_id = u32::try_from(req.arg2).unwrap_or(0);
+    let is_iosurface = req.arg1 != 0;
+    let desc_in = VulkanHost::decode_texture_desc(payload)?;
+    let prep_outcome = {
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.prepare_new_texture(req.process_ref, desc_in, is_iosurface, iosurface_id)?
+    };
+    let (ref_id, desc, assigned_idx, share) = match prep_outcome {
+        crate::backend::PreparedNewTexture::Reused(reused) => reused,
+        crate::backend::PreparedNewTexture::Allocate(prep) => {
+            let orig_desc = prep.orig_desc;
+            let reserved_idx = prep.reserved_idx;
+            let alloc = match VulkanHost::alloc_device_texture_unlocked(&prep) {
+                Ok(a) => a,
+                Err(e) => {
+                    let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.release_unused_texture_index(reserved_idx);
+                    return Err(e);
+                }
+            };
+            let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.commit_new_texture(
+                req.process_ref,
+                orig_desc,
+                is_iosurface,
+                iosurface_id,
+                alloc,
+            )?
         }
+    };
+    log_op(&format!(
+        "xsim-gpud new_texture process_ref={} ref={ref_id} idx={assigned_idx:?} pf={:?} {}x{} iosurface={iosurface_id} shared={} reused={}",
+        req.process_ref,
+        desc.pixel_format,
+        desc.width,
+        desc.height,
+        share.in_shared_pool,
+        share.reused_existing,
+    ));
+    let val1 = u64::from(assigned_idx.unwrap_or(0))
+        | if share.in_shared_pool { 1u64 << 32 } else { 0 }
+        | if share.reused_existing { 1u64 << 33 } else { 0 };
+    Ok((MvhResp::ok(u64::from(ref_id), val1), Vec::new()))
+}
+
+fn dispatch_resource_op(
+    guard: &mut VulkanHost,
+    req: &MvhReq,
+    payload: &[u8],
+) -> Result<(MvhResp, Vec<u8>), String> {
+    match req.op {
         OP_NEW_COMMAND_QUEUE => {
             let ref_id = guard.new_command_queue(req.process_ref, req.arg0)?;
             Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()))
-        }
-        OP_NEW_TEXTURE => {
-            let iosurface_id = u32::try_from(req.arg2).unwrap_or(0);
-            let (ref_id, desc, assigned_idx, share) =
-                guard.new_texture(req.process_ref, payload, req.arg1 != 0, iosurface_id)?;
-            log_op(&format!(
-                "xsim-gpud new_texture process_ref={} ref={ref_id} idx={assigned_idx:?} pf={:?} {}x{} iosurface={iosurface_id} shared={} reused={}",
-                req.process_ref,
-                desc.pixel_format,
-                desc.width,
-                desc.height,
-                share.in_shared_pool,
-                share.reused_existing,
-            ));
-            let val1 = u64::from(assigned_idx.unwrap_or(0))
-                | if share.in_shared_pool { 1u64 << 32 } else { 0 }
-                | if share.reused_existing { 1u64 << 33 } else { 0 };
-            Ok((MvhResp::ok(u64::from(ref_id), val1), Vec::new()))
         }
         OP_NEW_SAMPLER => {
             let (ref_id, idx) = guard.new_sampler(req.process_ref, payload)?;
@@ -1234,7 +1283,7 @@ fn dispatch_present_iosurface(
 }
 
 fn handle_client(mut stream: UnixStream, handles: &ServerHandles, shutdown: &AtomicBool) {
-    if let Err(e) = stream.set_read_timeout(Some(Duration::from_millis(200))) {
+    if let Err(e) = stream.set_read_timeout(Some(Duration::from_millis(50))) {
         log_line(&format!("xsim-gpud client set_read_timeout failed: {e}"));
         return;
     }
@@ -1320,7 +1369,7 @@ fn accept_client_loop(
                     revents: 0,
                 };
                 // SAFETY: `pfd` is a valid stack-allocated `pollfd` array of length 1.
-                let _poll_rc = unsafe { libc::poll(&raw mut pfd, 1, 100) };
+                let _poll_rc = unsafe { libc::poll(&raw mut pfd, 1, 50) };
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => {

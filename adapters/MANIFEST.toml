@@ -130,7 +130,7 @@ sha256 = "7678d2239d4bbeefcaa8b531b814c26824078760bd84dc6a4a3b1ab96a7488fa"
 [[files]]
 path = "display/metal_sim_server.c"
 group = "display"
-sha256 = "a12335d5afe6abd0f49b786b2017be53a0732480acbe67a6c07bd8393a2c0f95"
+sha256 = "e0b40152118778a3d99fef5768284c202d9f23c72619272ae0e7f1d47272394e"
 
 [[files]]
 path = "display/metal_vulkan_ipc.h"
@@ -155,7 +155,7 @@ sha256 = "f282f3728189a2a5d5bab9c0d44ba1df50c49aad07f0343a7865d888ec1a0185"
 [[files]]
 path = "display/sfb_listener.c"
 group = "display"
-sha256 = "6c601799a6ca2814746d4700a562fd4607707431ac726a7591bb49f4ba515c18"
+sha256 = "a78af273c885afaa92cfda84e9d42c8c4ea879f0420f95b78eb02d3ddbf96d51"
 
 [[files]]
 path = "display/spawn_stdio_sim.c"
@@ -200,7 +200,7 @@ sha256 = "fed6cc7648be10fbc96216b17b6d952f08ae70c3feec3134242318aca8ae5b71"
 [[files]]
 path = "kernel/anonymous_vm.c"
 group = "kernel"
-sha256 = "cd76b70bf755634b2740462e881e0612af5559b71bd990027eac53df77c3bf67"
+sha256 = "27e4dcc9e665ae4ddd4f665f4ea51e3ece7f7b7574146d1f9c93f4f1371c353a"
 
 [[files]]
 path = "kernel/anonymous_vm_forward.S"

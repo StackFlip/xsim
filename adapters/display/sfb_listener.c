@@ -367,6 +367,7 @@ struct SFBSurfaceEntry {
     uint32_t stride;
     uint32_t format;
     uint32_t hits;
+    uint32_t pending_send_refs;
     xsim_iosurface_ref surface;
 };
 
@@ -382,13 +383,28 @@ struct SFBClient {
     uint32_t cached_cb_size;
     uint32_t cached_cb_payload_off;
     int cached_cb_valid;
+    unsigned char cached_pres_reply_buf[256] __attribute__((aligned(8)));
+    uint32_t cached_pres_reply_size;
+    int cached_pres_reply_valid;
 };
+
+static void flush_surface_send_refs(struct SFBSurfaceEntry *e)
+{
+    if (!e || !e->port || !e->pending_send_refs) return;
+    int n = (int)e->pending_send_refs;
+    e->pending_send_refs = 0;
+    int rc = mach_port_mod_refs(mach_task_self_, e->port, 0, -n);
+    if (rc == 21) { /* KERN_INVALID_RIGHT -> already dead name */
+        (void)mach_port_mod_refs(mach_task_self_, e->port, 4, -n);
+    }
+}
 
 static void clear_surface_cache(struct SFBClient *client)
 {
     if (!client) return;
     for (unsigned i = 0; i < SFB_SURFACE_CACHE_SIZE; ++i) {
         if (client->surface_cache[i].surface) {
+            flush_surface_send_refs(&client->surface_cache[i]);
             CFRelease(client->surface_cache[i].surface);
             memset(&client->surface_cache[i], 0, sizeof(client->surface_cache[i]));
         }
@@ -398,6 +414,8 @@ static void clear_surface_cache(struct SFBClient *client)
     client->cached_cb_valid = 0;
     client->cached_cb_size = 0;
     client->cached_cb_payload_off = 0;
+    client->cached_pres_reply_valid = 0;
+    client->cached_pres_reply_size = 0;
 }
 
 static void send_present_callback(const struct AppleSFB *api,
@@ -490,8 +508,8 @@ static void cleanup_all_clients(struct SFBClient *clients)
     gpud_close_conn();
 }
 
-static const struct SFBSurfaceEntry *lookup_cached_surface(struct SFBClient *client,
-                                                           uint32_t surfacePort)
+static struct SFBSurfaceEntry *lookup_cached_surface(struct SFBClient *client,
+                                                     uint32_t surfacePort)
 {
     if (!client || !surfacePort) return 0;
     unsigned free_slot = SFB_SURFACE_CACHE_SIZE;
@@ -509,6 +527,7 @@ static const struct SFBSurfaceEntry *lookup_cached_surface(struct SFBClient *cli
             if (mach_port_type(mach_task_self_, surfacePort, &ptype) == 0 && !(ptype & 0x00100000u)) {
                 return e;
             }
+            flush_surface_send_refs(e);
             CFRelease(e->surface);
             memset(e, 0, sizeof(*e));
             if (free_slot == SFB_SURFACE_CACHE_SIZE) free_slot = i;
@@ -520,6 +539,7 @@ static const struct SFBSurfaceEntry *lookup_cached_surface(struct SFBClient *cli
         free_slot = client->surface_cache_next % SFB_SURFACE_CACHE_SIZE;
         ++client->surface_cache_next;
         if (client->surface_cache[free_slot].surface) {
+            flush_surface_send_refs(&client->surface_cache[free_slot]);
             CFRelease(client->surface_cache[free_slot].surface);
         }
     }
@@ -531,6 +551,7 @@ static const struct SFBSurfaceEntry *lookup_cached_surface(struct SFBClient *cli
     dst->stride = (uint32_t)IOSurfaceGetBytesPerRow(surface);
     dst->format = IOSurfaceGetPixelFormat(surface);
     dst->hits = 1u;
+    dst->pending_send_refs = 0u;
     dst->surface = surface;
     return dst;
 }
@@ -682,7 +703,9 @@ int main(int argc, char **argv)
     }
     if (flags && !client) client = &clients[0];
     if (messageID == 1 && client) uuid_generate_random(client->session);
-    void *reply = api.create && replyPort ? api.create((int)messageID,
+    int use_cached_pres_reply = (messageID == 11 && client && replyPort &&
+                                 client->cached_pres_reply_valid && !trace_wire && !traceOrigin);
+    void *reply = (api.create && replyPort && !use_cached_pres_reply) ? api.create((int)messageID,
         client ? client->session : bytes + metadata + 8) : 0;
     if (!client) {
         if (reply) refuse(&api, bytes, reply, messageID == 1 ? 24 : 22,
@@ -704,6 +727,8 @@ int main(int argc, char **argv)
     }
     unsigned presentations = 0;
     int refused = 0;
+    struct SFBSurfaceEntry *cached_pres_entry = 0;
+    uint32_t cached_pres_desc_index = UINT32_MAX;
     uint32_t diagnosticFencePort = 0;
     uint64_t presStartUs = 0, lookupUs = 0, exportUs = 0, replyDestroyUs = 0, cbUs = 0;
     uint64_t exportCopyUs = 0, exportSendUs = 0, exportSha256Us = 0;
@@ -830,15 +855,20 @@ int main(int argc, char **argv)
             if (index >= descriptors || bytes[28 + index * 12 + 11] != 0) return 6;
             uint32_t surfacePort = xsim_read_u32(bytes + 28 + index * 12);
             uint64_t tLookup0 = frameTrace ? xsim_now_mono_us() : 0;
-            const struct SFBSurfaceEntry *cached = lookup_cached_surface(client, surfacePort);
+            struct SFBSurfaceEntry *cached = lookup_cached_surface(client, surfacePort);
             if (!cached) {
                 printf("Presented IOSurface lookup failed: stage=lookup surface_port=%u sequence=%llu; refusing request\n",
                        surfacePort, (unsigned long long)xsim_read_u64(data)); fflush(0);
+                if (!reply && api.create && replyPort) {
+                    reply = api.create((int)messageID, client->session);
+                }
                 if (reply) refuse(&api, bytes, reply, 5, "Presented IOSurface lookup failed");
                 else mach_msg_destroy(bytes);
                 refused = 1;
                 break;
             }
+            cached_pres_entry = cached;
+            cached_pres_desc_index = index;
             xsim_iosurface_ref surface = cached->surface;
             uint32_t width = cached->width;
             uint32_t height = cached->height;
@@ -905,6 +935,9 @@ int main(int argc, char **argv)
             if (status == XSIM_IDENTITY_REJECTED) {
                 /* No transport bytes were written. Refuse only this request;
                  * destroying its received descriptors also releases its fence. */
+                if (!reply && api.create && replyPort) {
+                    reply = api.create((int)messageID, client->session);
+                }
                 if (reply) refuse(&api, bytes, reply, 45, "Unsupported SFB identity presentation");
                 else mach_msg_destroy(bytes);
                 refused = 1;
@@ -919,9 +952,33 @@ int main(int argc, char **argv)
     uint64_t tAfterSeg = (frameTrace && presentations) ? xsim_now_mono_us() : 0;
     if (reply) {
         status = api.reply(replyPort, reply);
+        if (status == 0 && messageID == 11 && client && !client->cached_pres_reply_valid &&
+            !trace_wire && !traceOrigin && api.header) {
+            const unsigned char *rhdr = (const unsigned char *)(uintptr_t)api.header(reply);
+            if (rhdr) {
+                uint32_t mbits = xsim_read_u32(rhdr + 0);
+                uint32_t msize = xsim_read_u32(rhdr + 4);
+                if ((mbits & 0x80000000u) == 0u &&
+                    (mbits & 0x1fu) == 18u &&
+                    msize >= 24u &&
+                    msize <= sizeof(client->cached_pres_reply_buf)) {
+                    memcpy(client->cached_pres_reply_buf, rhdr, msize);
+                    client->cached_pres_reply_size = msize;
+                    client->cached_pres_reply_valid = 1;
+                }
+            }
+        }
         report_wire("reply", api.header(reply));
         api.deallocate(reply, 0, 1);
         /* SendReply consumes the receive-side send-once right. */
+        xsim_write_u32(bytes + 8, 0);
+        if (status) { mach_msg_destroy(bytes); return 10; }
+    } else if (messageID == 11 && client && client->cached_pres_reply_valid &&
+               replyPort && !trace_wire && !traceOrigin) {
+        unsigned char *hdr = client->cached_pres_reply_buf;
+        xsim_write_u32(hdr + 8, replyPort);
+        xsim_write_u32(hdr + 12, 0);
+        status = mach_msg(hdr, 0x11u, client->cached_pres_reply_size, 0, 0, 100, 0);
         xsim_write_u32(bytes + 8, 0);
         if (status) { mach_msg_destroy(bytes); return 10; }
     } else if (!presentations) {
@@ -933,6 +990,17 @@ int main(int argc, char **argv)
      * allowing SFBSwapchainAcquireSurfaceFence to permit safe producer reuse.
      * This is a consumer reuse fence, not a renderer's GPU completion fence. */
     if (presentations && diagnosticHold) usleep((unsigned)diagnosticHold * 1000);
+    if (presentations && cached_pres_entry && cached_pres_desc_index < descriptors &&
+        bytes[28 + cached_pres_desc_index * 12 + 11] == 0 &&
+        bytes[28 + cached_pres_desc_index * 12 + 10] == 17u &&
+        xsim_read_u32(bytes + 28 + cached_pres_desc_index * 12) == cached_pres_entry->port &&
+        cached_pres_entry->port != 0) {
+        cached_pres_entry->pending_send_refs++;
+        xsim_write_u32(bytes + 28 + cached_pres_desc_index * 12, 0);
+        if (cached_pres_entry->pending_send_refs >= 64u) {
+            flush_surface_send_refs(cached_pres_entry);
+        }
+    }
     mach_msg_destroy(bytes);
     if (frameTrace && presentations) {
         replyDestroyUs = xsim_us_diff(tAfterSeg, xsim_now_mono_us());

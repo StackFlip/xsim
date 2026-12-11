@@ -67,7 +67,7 @@ pub struct SubmitResult {
 }
 
 const MIN_HOST_IMPORT_BYTES: u64 = 16 * 1024;
-const MAX_LIVE_HOST_IMPORTS: usize = 2048;
+const MAX_LIVE_HOST_IMPORTS: usize = 4096;
 
 /// Score candidate Vulkan physical device against caller's `BackendPreference`.
 #[must_use]
@@ -218,8 +218,34 @@ pub struct TextureShareFlags {
     pub reused_existing: bool,
 }
 
-/// Tuple returned by [`VulkanHost::new_texture`] and its shared `IOSurface` helpers.
+/// Tuple returned by [`VulkanHost::commit_new_texture`] and shared `IOSurface` helpers.
 pub(crate) type CreatedTexture = (u32, TextureDescriptor, Option<u32>, TextureShareFlags);
+
+pub(crate) struct PreparedBufferAlloc {
+    device: Device,
+    host_import_enabled: Arc<AtomicBool>,
+    live_host_imports: Arc<AtomicUsize>,
+    storage_mode: u64,
+}
+
+pub(crate) struct PreparedTextureAlloc {
+    pub(crate) device: Device,
+    pub(crate) orig_desc: TextureDescriptor,
+    pub(crate) widen_shared: bool,
+    pub(crate) reserved_idx: u32,
+}
+
+pub(crate) enum PreparedNewTexture {
+    Reused(CreatedTexture),
+    Allocate(PreparedTextureAlloc),
+}
+
+pub(crate) struct AllocatedDeviceTexture {
+    pub(crate) texture: Texture,
+    pub(crate) assigned_idx: Option<u32>,
+    pub(crate) actual_desc: TextureDescriptor,
+    pub(crate) unused_idx: Option<u32>,
+}
 
 /// Host `metal2vulkan-runtime` state backed by Vulkan (`NVIDIA` hardware or Mesa `lavapipe`).
 pub struct VulkanHost {
@@ -237,7 +263,7 @@ pub struct VulkanHost {
     summary: DeviceSummary,
     max_in_flight: usize,
     next_process_ref: u64,
-    host_import_enabled: AtomicBool,
+    host_import_enabled: Arc<AtomicBool>,
     live_host_imports: Arc<AtomicUsize>,
 }
 
@@ -393,7 +419,7 @@ impl VulkanHost {
             summary,
             max_in_flight: usize::from(max_in_flight),
             next_process_ref: 1,
-            host_import_enabled: AtomicBool::new(true),
+            host_import_enabled: Arc::new(AtomicBool::new(true)),
             live_host_imports: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -621,6 +647,7 @@ impl VulkanHost {
     ///
     /// # Errors
     /// Returns an error for zero/oversized length, invalid storage mode, or allocation failure.
+    #[cfg(test)]
     pub fn new_buffer(
         &mut self,
         process_ref: u64,
@@ -630,6 +657,33 @@ impl VulkanHost {
         shmem_fd: Option<OwnedFd>,
         inline_bytes: &[u8],
     ) -> Result<(u32, Cow<'static, str>), String> {
+        let prep = self.prepare_new_buffer(
+            process_ref,
+            length,
+            options,
+            shmem_fd.is_some(),
+            !inline_bytes.is_empty(),
+        )?;
+        let (hosted, mode) = Self::alloc_buffer_unlocked(
+            &prep,
+            length,
+            options,
+            mapped_len,
+            shmem_fd,
+            inline_bytes,
+        )?;
+        let ref_id = self.commit_new_buffer(process_ref, hosted)?;
+        Ok((ref_id, mode))
+    }
+
+    pub(crate) fn prepare_new_buffer(
+        &self,
+        process_ref: u64,
+        length: u64,
+        options: u64,
+        has_shmem_fd: bool,
+        has_inline_bytes: bool,
+    ) -> Result<PreparedBufferAlloc, String> {
         if length == 0 || length > MAX_BUFFER_LENGTH {
             return Err(format!(
                 "new_buffer: length {length} outside 1..={MAX_BUFFER_LENGTH}"
@@ -639,23 +693,64 @@ impl VulkanHost {
             return Err(format!("unknown process_ref {process_ref}"));
         }
         let storage_mode = (options >> 4) & 0xf;
-        let hosted = match storage_mode {
-            0 => self.alloc_shared_buffer(length, options, mapped_len, shmem_fd, inline_bytes)?,
+        match storage_mode {
+            0 => {
+                if has_shmem_fd && has_inline_bytes {
+                    return Err(
+                        "new_buffer: cannot specify both shmem_fd and inline_bytes".to_owned()
+                    );
+                }
+            }
             2 | 3 => {
-                if shmem_fd.is_some() || !inline_bytes.is_empty() {
+                if has_shmem_fd || has_inline_bytes {
                     return Err(format!(
                         "storageMode {storage_mode} does not accept shmem_fd or inline_bytes"
                     ));
                 }
-                let block = self
+            }
+            _ => return Err(format!("Unsupported storageMode {storage_mode}")),
+        }
+        Ok(PreparedBufferAlloc {
+            device: self.device.clone(),
+            host_import_enabled: Arc::clone(&self.host_import_enabled),
+            live_host_imports: Arc::clone(&self.live_host_imports),
+            storage_mode,
+        })
+    }
+
+    pub(crate) fn alloc_buffer_unlocked(
+        prep: &PreparedBufferAlloc,
+        length: u64,
+        options: u64,
+        mapped_len: u64,
+        shmem_fd: Option<OwnedFd>,
+        inline_bytes: &[u8],
+    ) -> Result<(HostedBuffer, Cow<'static, str>), String> {
+        match prep.storage_mode {
+            0 => Self::alloc_shared_buffer_unlocked(
+                prep,
+                length,
+                options,
+                mapped_len,
+                shmem_fd,
+                inline_bytes,
+            ),
+            2 | 3 => {
+                if shmem_fd.is_some() || !inline_bytes.is_empty() {
+                    return Err(format!(
+                        "storageMode {} does not accept shmem_fd or inline_bytes",
+                        prep.storage_mode
+                    ));
+                }
+                let block = prep
                     .device
                     .take_block(MemoryClass::Private, length.max(4096))
                     .map_err(|e| format!("take_block(Private) failed: {e}"))?;
-                let buffer = self
+                let buffer = prep
                     .device
                     .new_buffer(block.id, 0, length, None)
                     .map_err(|e| format!("new_buffer(Private, {length}) failed: {e}"))?;
-                (
+                Ok((
                     HostedBuffer {
                         buffer,
                         block,
@@ -665,32 +760,42 @@ impl VulkanHost {
                         options,
                     },
                     Cow::Borrowed("private"),
-                )
+                ))
             }
-            _ => return Err(format!("Unsupported storageMode {storage_mode}")),
-        };
+            other => Err(format!("Unsupported storageMode {other}")),
+        }
+    }
+
+    pub(crate) fn commit_new_buffer(
+        &mut self,
+        process_ref: u64,
+        hosted: HostedBuffer,
+    ) -> Result<u32, String> {
         let proc = self
             .processes
             .get_mut(&process_ref)
             .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
         let ref_id = proc.alloc_ref()?;
-        proc.buffers.insert(ref_id, hosted.0);
-        Ok((ref_id, hosted.1))
+        proc.buffers.insert(ref_id, hosted);
+        Ok(ref_id)
     }
 
-    fn reserve_host_import_slot(&self) -> bool {
-        if !self.host_import_enabled.load(Ordering::Relaxed) {
+    fn reserve_host_import_slot(
+        host_import_enabled: &AtomicBool,
+        live_host_imports: &AtomicUsize,
+    ) -> bool {
+        if !host_import_enabled.load(Ordering::Relaxed) {
             return false;
         }
-        self.live_host_imports
+        live_host_imports
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 (cur < MAX_LIVE_HOST_IMPORTS).then_some(cur + 1)
             })
             .is_ok()
     }
 
-    fn try_host_import_shmem(
-        &self,
+    fn try_host_import_shmem_unlocked(
+        prep: &PreparedBufferAlloc,
         fd: &OwnedFd,
         length: u64,
         options: u64,
@@ -702,12 +807,14 @@ impl VulkanHost {
         let Some(base_ptr) = mmap.as_non_null() else {
             return Ok(Err((mmap, "null_mmap_ptr".to_owned())));
         };
-        if import_len < MIN_HOST_IMPORT_BYTES || !self.reserve_host_import_slot() {
+        if import_len < MIN_HOST_IMPORT_BYTES
+            || !Self::reserve_host_import_slot(&prep.host_import_enabled, &prep.live_host_imports)
+        {
             return Ok(Err((mmap, String::new())));
         }
         let shared = Arc::new(mmap);
         let release_ref = Arc::clone(&shared);
-        let counter = Arc::clone(&self.live_host_imports);
+        let counter = Arc::clone(&prep.live_host_imports);
         let release: Box<dyn FnOnce() + Send> = Box::new(move || {
             counter.fetch_sub(1, Ordering::Relaxed);
             drop(release_ref);
@@ -715,13 +822,13 @@ impl VulkanHost {
         // SAFETY: `base_ptr` covers `import_len` writable/readable shared mmap bytes inside `shared`,
         // kept live inside `release` until `vkFreeMemory` runs on the block-maker thread.
         let imported = unsafe {
-            self.device
+            prep.device
                 .import_host_memory(base_ptr, import_len, Some(release))
         };
         match imported {
             Ok((block, _mem_type)) => {
                 drop(shared);
-                let buffer = self
+                let buffer = prep
                     .device
                     .new_buffer(block.id, 0, length, None)
                     .map_err(|e| format!("new_buffer(HostImport, {length}) failed: {e}"))?;
@@ -735,12 +842,12 @@ impl VulkanHost {
                 }))
             }
             Err(err) => {
-                self.live_host_imports.fetch_sub(1, Ordering::Relaxed);
+                prep.live_host_imports.fetch_sub(1, Ordering::Relaxed);
                 if matches!(
                     err,
                     RuntimeError::Limit(Limit::NoImport { .. } | Limit::ImportCoherence { .. })
                 ) {
-                    self.host_import_enabled.store(false, Ordering::Relaxed);
+                    prep.host_import_enabled.store(false, Ordering::Relaxed);
                 }
                 let recovered = Arc::into_inner(shared).ok_or_else(|| {
                     "host import error left dangling shared mapping reference".to_owned()
@@ -750,8 +857,8 @@ impl VulkanHost {
         }
     }
 
-    fn alloc_fd_shared_buffer(
-        &self,
+    fn alloc_fd_shared_buffer_unlocked(
+        prep: &PreparedBufferAlloc,
         fd: &OwnedFd,
         length: u64,
         options: u64,
@@ -760,20 +867,21 @@ impl VulkanHost {
         let len_usize = usize::try_from(length)
             .map_err(|_| format!("new_buffer: length {length} overflows usize"))?;
         let mut mode_label: Cow<'static, str> = Cow::Borrowed("fd");
-        let mmap = match self.try_host_import_shmem(fd, length, options, mapped_len)? {
-            Ok(hosted) => return Ok((hosted, Cow::Borrowed("host_import"))),
-            Err((m, reason)) => {
-                if !reason.is_empty() {
-                    mode_label = Cow::Owned(format!("fd({reason})"));
+        let mmap =
+            match Self::try_host_import_shmem_unlocked(prep, fd, length, options, mapped_len)? {
+                Ok(hosted) => return Ok((hosted, Cow::Borrowed("host_import"))),
+                Err((m, reason)) => {
+                    if !reason.is_empty() {
+                        mode_label = Cow::Owned(format!("fd({reason})"));
+                    }
+                    m
                 }
-                m
-            }
-        };
-        let block = self
+            };
+        let block = prep
             .device
             .take_block(MemoryClass::Shared, length.max(4096))
             .map_err(|e| format!("take_block(Shared) failed: {e}"))?;
-        let buffer = self
+        let buffer = prep
             .device
             .new_buffer(block.id, 0, length, Some(0))
             .map_err(|e| format!("new_buffer(Shared, {length}) failed: {e}"))?;
@@ -804,8 +912,8 @@ impl VulkanHost {
         ))
     }
 
-    fn alloc_shared_buffer(
-        &self,
+    fn alloc_shared_buffer_unlocked(
+        prep: &PreparedBufferAlloc,
         length: u64,
         options: u64,
         mapped_len: u64,
@@ -816,15 +924,15 @@ impl VulkanHost {
             return Err("new_buffer: cannot specify both shmem_fd and inline_bytes".to_owned());
         }
         if let Some(fd) = shmem_fd {
-            return self.alloc_fd_shared_buffer(&fd, length, options, mapped_len);
+            return Self::alloc_fd_shared_buffer_unlocked(prep, &fd, length, options, mapped_len);
         }
         let len_usize = usize::try_from(length)
             .map_err(|_| format!("new_buffer: length {length} overflows usize"))?;
-        let block = self
+        let block = prep
             .device
             .take_block(MemoryClass::Shared, length.max(4096))
             .map_err(|e| format!("take_block(Shared) failed: {e}"))?;
-        let buffer = self
+        let buffer = prep
             .device
             .new_buffer(block.id, 0, length, Some(0))
             .map_err(|e| format!("new_buffer(Shared, {length}) failed: {e}"))?;
@@ -910,50 +1018,176 @@ impl VulkanHost {
         Ok(ref_id)
     }
 
-    fn alloc_raw_device_texture(
-        &mut self,
+    fn alloc_raw_device_texture_unlocked(
+        device: &Device,
         desc: &TextureDescriptor,
-    ) -> Result<(Texture, Option<u32>), String> {
-        let idx = self.alloc_texture_index()?;
-        match self.device.new_texture(desc, Some(idx)) {
-            Ok(texture) => Ok((texture, Some(idx))),
+        reserved_idx: u32,
+    ) -> Result<(Texture, Option<u32>, Option<u32>), String> {
+        match device.new_texture(desc, Some(reserved_idx)) {
+            Ok(texture) => Ok((texture, Some(reserved_idx), None)),
             Err(metal2vulkan_runtime::Error::Refused(
                 metal2vulkan_runtime::Refusal::TextureIndex { .. },
             )) => {
-                self.texture_indices.release(idx);
-                let texture = self
-                    .device
+                let texture = device
                     .new_texture(desc, None)
                     .map_err(|e| format!("new_texture(no index) failed: {e}"))?;
-                Ok((texture, None))
+                Ok((texture, None, Some(reserved_idx)))
             }
-            Err(e) => {
-                self.texture_indices.release(idx);
-                Err(format!("new_texture failed: {e}"))
-            }
+            Err(e) => Err(format!("new_texture failed: {e}")),
         }
     }
 
-    fn alloc_device_texture(
-        &mut self,
-        desc: TextureDescriptor,
-        widen_shared: bool,
-    ) -> Result<(Texture, Option<u32>, TextureDescriptor), String> {
-        let mut actual_desc = desc;
-        if widen_shared && !metal2vulkan::metal::format::is_depth_stencil(desc.pixel_format) {
-            actual_desc.usage = desc.usage
+    pub(crate) fn alloc_device_texture_unlocked(
+        prep: &PreparedTextureAlloc,
+    ) -> Result<AllocatedDeviceTexture, String> {
+        let mut actual_desc = prep.orig_desc;
+        if prep.widen_shared
+            && !metal2vulkan::metal::format::is_depth_stencil(prep.orig_desc.pixel_format)
+        {
+            actual_desc.usage = prep.orig_desc.usage
                 | TextureUsage::SHADER_READ
                 | TextureUsage::RENDER_TARGET
                 | TextureUsage::PIXEL_FORMAT_VIEW;
         }
-        match self.alloc_raw_device_texture(&actual_desc) {
-            Ok((tex, idx)) => Ok((tex, idx, actual_desc)),
-            Err(_) if widen_shared && actual_desc.usage != desc.usage => {
-                let (tex, idx) = self.alloc_raw_device_texture(&desc)?;
-                Ok((tex, idx, desc))
+        match Self::alloc_raw_device_texture_unlocked(&prep.device, &actual_desc, prep.reserved_idx)
+        {
+            Ok((texture, assigned_idx, unused_idx)) => Ok(AllocatedDeviceTexture {
+                texture,
+                assigned_idx,
+                actual_desc,
+                unused_idx,
+            }),
+            Err(_) if prep.widen_shared && actual_desc.usage != prep.orig_desc.usage => {
+                let (texture, assigned_idx, unused_idx) = Self::alloc_raw_device_texture_unlocked(
+                    &prep.device,
+                    &prep.orig_desc,
+                    prep.reserved_idx,
+                )?;
+                Ok(AllocatedDeviceTexture {
+                    texture,
+                    assigned_idx,
+                    actual_desc: prep.orig_desc,
+                    unused_idx,
+                })
             }
             Err(e) => Err(e),
         }
+    }
+
+    pub(crate) fn decode_texture_desc(raw_desc: &[u8]) -> Result<TextureDescriptor, String> {
+        decode_texture_descriptor(raw_desc)
+    }
+
+    pub(crate) fn prepare_new_texture(
+        &mut self,
+        process_ref: u64,
+        mut desc: TextureDescriptor,
+        is_iosurface: bool,
+        iosurface_id: u32,
+    ) -> Result<PreparedNewTexture, String> {
+        if !self.processes.contains_key(&process_ref) {
+            return Err(format!("unknown process_ref {process_ref}"));
+        }
+        if is_iosurface && desc.storage_mode != StorageMode::Shared {
+            desc.storage_mode = StorageMode::Shared;
+        }
+        let track_iosurface = is_iosurface && iosurface_id != 0;
+        if track_iosurface
+            && let Some(reused) =
+                self.try_reuse_shared_iosurface(process_ref, iosurface_id, desc)?
+        {
+            return Ok(PreparedNewTexture::Reused(reused));
+        }
+        let widen_shared = track_iosurface
+            && !self
+                .surfaces
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .has_entry(iosurface_id);
+        let reserved_idx = self.alloc_texture_index()?;
+        Ok(PreparedNewTexture::Allocate(PreparedTextureAlloc {
+            device: self.device.clone(),
+            orig_desc: desc,
+            widen_shared,
+            reserved_idx,
+        }))
+    }
+
+    pub(crate) fn release_unused_texture_index(&mut self, idx: u32) {
+        self.texture_indices.release(idx);
+    }
+
+    pub(crate) fn commit_new_texture(
+        &mut self,
+        process_ref: u64,
+        orig_desc: TextureDescriptor,
+        is_iosurface: bool,
+        iosurface_id: u32,
+        alloc: AllocatedDeviceTexture,
+    ) -> Result<CreatedTexture, String> {
+        if let Some(unused) = alloc.unused_idx {
+            self.texture_indices.release(unused);
+        }
+        let track_iosurface = is_iosurface && iosurface_id != 0;
+        if track_iosurface
+            && let Some(reused) =
+                self.try_reuse_shared_iosurface(process_ref, iosurface_id, orig_desc)?
+        {
+            if let Some(i) = alloc.assigned_idx {
+                self.texture_indices.release(i);
+            }
+            return Ok(reused);
+        }
+        let register_new_shared = track_iosurface
+            && !self
+                .surfaces
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .has_entry(iosurface_id);
+        let reg_tex = register_new_shared.then(|| alloc.texture.clone());
+        let hosted = HostedTexture {
+            texture: alloc.texture,
+            index: alloc.assigned_idx,
+            descriptor: alloc.actual_desc,
+            parent_ref: None,
+            iosurface_id: if is_iosurface { iosurface_id } else { 0 },
+            shared_iosurface: register_new_shared,
+            shm_cache: None,
+        };
+        let ref_id = match self.insert_hosted_texture(process_ref, hosted) {
+            Ok(id) => id,
+            Err(e) => {
+                if let Some(i) = alloc.assigned_idx {
+                    self.texture_indices.release(i);
+                }
+                return Err(e);
+            }
+        };
+        if let Some(tex) = reg_tex
+            && let Some(old_idx) = self
+                .surfaces
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .register_shared(
+                    iosurface_id,
+                    process_ref,
+                    ref_id,
+                    tex,
+                    alloc.assigned_idx,
+                    alloc.actual_desc,
+                )
+        {
+            self.texture_indices.release(old_idx);
+        }
+        Ok((
+            ref_id,
+            alloc.actual_desc,
+            alloc.assigned_idx,
+            TextureShareFlags {
+                in_shared_pool: register_new_shared,
+                reused_existing: false,
+            },
+        ))
     }
 
     fn try_create_shared_view(
@@ -1073,6 +1307,7 @@ impl VulkanHost {
     ///
     /// # Errors
     /// Returns an error for invalid descriptors or device allocation failures.
+    #[cfg(test)]
     pub fn new_texture(
         &mut self,
         process_ref: u64,
@@ -1080,72 +1315,22 @@ impl VulkanHost {
         is_iosurface: bool,
         iosurface_id: u32,
     ) -> Result<(u32, TextureDescriptor, Option<u32>, TextureShareFlags), String> {
-        if !self.processes.contains_key(&process_ref) {
-            return Err(format!("unknown process_ref {process_ref}"));
-        }
-        let mut desc = decode_texture_descriptor(raw_desc)?;
-        if is_iosurface && desc.storage_mode != StorageMode::Shared {
-            desc.storage_mode = StorageMode::Shared;
-        }
-        let track_iosurface = is_iosurface && iosurface_id != 0;
-        if track_iosurface
-            && let Some(reused) =
-                self.try_reuse_shared_iosurface(process_ref, iosurface_id, desc)?
-        {
-            return Ok(reused);
-        }
-        let register_new_shared = track_iosurface
-            && !self
-                .surfaces
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .has_entry(iosurface_id);
-        let (texture, assigned_idx, actual_desc) =
-            self.alloc_device_texture(desc, register_new_shared)?;
-        let reg_tex = register_new_shared.then(|| texture.clone());
-        let hosted = HostedTexture {
-            texture,
-            index: assigned_idx,
-            descriptor: actual_desc,
-            parent_ref: None,
-            iosurface_id: if is_iosurface { iosurface_id } else { 0 },
-            shared_iosurface: register_new_shared,
-            shm_cache: None,
-        };
-        let ref_id = match self.insert_hosted_texture(process_ref, hosted) {
-            Ok(id) => id,
-            Err(e) => {
-                if let Some(i) = assigned_idx {
-                    self.texture_indices.release(i);
-                }
-                return Err(e);
+        let desc = Self::decode_texture_desc(raw_desc)?;
+        match self.prepare_new_texture(process_ref, desc, is_iosurface, iosurface_id)? {
+            PreparedNewTexture::Reused(reused) => Ok(reused),
+            PreparedNewTexture::Allocate(prep) => {
+                let orig_desc = prep.orig_desc;
+                let reserved_idx = prep.reserved_idx;
+                let alloc = match Self::alloc_device_texture_unlocked(&prep) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        self.release_unused_texture_index(reserved_idx);
+                        return Err(e);
+                    }
+                };
+                self.commit_new_texture(process_ref, orig_desc, is_iosurface, iosurface_id, alloc)
             }
-        };
-        if let Some(tex) = reg_tex
-            && let Some(old_idx) = self
-                .surfaces
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .register_shared(
-                    iosurface_id,
-                    process_ref,
-                    ref_id,
-                    tex,
-                    assigned_idx,
-                    actual_desc,
-                )
-        {
-            self.texture_indices.release(old_idx);
         }
-        Ok((
-            ref_id,
-            actual_desc,
-            assigned_idx,
-            TextureShareFlags {
-                in_shared_pool: register_new_shared,
-                reused_existing: false,
-            },
-        ))
     }
 
     fn create_texture_view_inner(
@@ -2656,7 +2841,19 @@ impl VulkanHost {
     /// Allocate a test texture using the host's bindless texture index pool.
     #[cfg(test)]
     pub(crate) fn test_new_texture(&mut self, desc: &TextureDescriptor) -> Result<Texture, String> {
-        Ok(self.alloc_raw_device_texture(desc)?.0)
+        let reserved_idx = self.alloc_texture_index()?;
+        match Self::alloc_raw_device_texture_unlocked(&self.device, desc, reserved_idx) {
+            Ok((tex, _assigned_idx, unused_idx)) => {
+                if let Some(i) = unused_idx {
+                    self.texture_indices.release(i);
+                }
+                Ok(tex)
+            }
+            Err(e) => {
+                self.texture_indices.release(reserved_idx);
+                Err(e)
+            }
+        }
     }
 
     /// Drain pending GPU work, join pipeline finisher workers, quiesce Vulkan, and tear down cleanly.

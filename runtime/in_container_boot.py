@@ -406,6 +406,11 @@ def ensure_icons_cache_ownership(data_dir: Path) -> bool:
     cache_dir = data_dir / ICONS_CACHE_REL
     if not cache_dir.is_dir() or cache_dir.is_symlink():
         return False
+    stamp = cache_dir / ".xsim-icons-owned"
+    if stamp.is_file():
+        st = cache_dir.stat()
+        if st.st_uid == 240 and st.st_gid == 1000 and stat.S_IMODE(st.st_mode) == 0o775:
+            return True
     subprocess.run(["chown", "-Rh", "240:1000", str(cache_dir)], check=True)
     _strip_acl_xattrs(cache_dir)
     os.chmod(cache_dir, 0o775)
@@ -421,6 +426,10 @@ def ensure_icons_cache_ownership(data_dir: Path) -> bool:
             _strip_acl_xattrs(fpath)
             if not fpath.is_symlink() and fpath.is_file():
                 os.chmod(fpath, 0o664)
+    stamp.write_text("1\n", encoding="utf-8")
+    with contextlib.suppress(PermissionError):
+        os.chown(stamp, 240, 1000)
+    os.chmod(stamp, 0o664)
     return True
 
 

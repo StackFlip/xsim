@@ -321,6 +321,27 @@ static size_t count_nonzero_bytes(const unsigned char *buf, size_t len, size_t *
     return nz;
 }
 
+static int has_any_nonzero_byte(const unsigned char *buf, size_t len)
+{
+    if (!buf || len == 0) return 0;
+    size_t i = 0;
+    while (i < len && (((uintptr_t)(buf + i)) & (sizeof(uint64_t) - 1u)) != 0u) {
+        if (buf[i] != 0) return 1;
+        ++i;
+    }
+    size_t aligned_end = i + ((len - i) & ~(sizeof(uint64_t) - 1u));
+    for (; i < aligned_end; i += sizeof(uint64_t)) {
+        uint64_t w = 0;
+        memcpy(&w, buf + i, sizeof(w));
+        if (w != 0) return 1;
+    }
+    while (i < len) {
+        if (buf[i] != 0) return 1;
+        ++i;
+    }
+    return 0;
+}
+
 static void sanitize_name(const char *src, char *dst, size_t cap)
 {
     if (!cap) return;
@@ -3415,6 +3436,14 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
             continue;
         }
         const unsigned char *base = (const unsigned char *)IOSurfaceGetBaseAddress(ti->surface);
+        if (base && !ti->synced_once && cur_seed == ti->last_seed &&
+            !has_any_nonzero_byte(base, copy_bytes)) {
+            IOSurfaceUnlock(ti->surface, 1u, 0);
+            ti->last_seed = cur_seed;
+            ti->synced_once = 1;
+            skipped_iosurfaces++;
+            continue;
+        }
         size_t first_nz = copy_bytes;
         size_t nz = (!g_fast_mode && base) ? count_nonzero_bytes(base, copy_bytes, &first_nz) : 0;
         if (base && (g_fast_mode || cur_seed != ti->last_seed || nz > 0)) {

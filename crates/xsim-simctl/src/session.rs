@@ -1048,7 +1048,7 @@ pub fn wait_for_boot_ready(record: &SessionRecord, timeout: Duration) -> Result<
         if now >= deadline {
             break;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(5));
     }
     Err(format!(
         "timed out after {}s waiting for simulator readiness",
@@ -2145,7 +2145,7 @@ fn wait_for_daemon_file(
         if path.exists() {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(5));
     }
     Err(format!(
         "timed out waiting for `{label}` at `{}`",
@@ -2170,7 +2170,7 @@ fn wait_for_gpud_ready(
         {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(5));
     }
     let tail = read_log_tail(log_path, 1000);
     Err(format!(
@@ -2194,7 +2194,7 @@ fn wait_for_serve_ready(
         if sock_path.exists() && probe_serve_health(sock_path).is_some_and(|h| h.ok) {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(5));
     }
     let tail = read_log_tail(log_path, 1000);
     Err(format!(
@@ -2224,7 +2224,12 @@ fn terminate_pid_if_owned(pid: u32) {
         return;
     }
     run_status_best_effort(Command::new("kill").args(["-TERM", &pid.to_string()]));
-    thread::sleep(Duration::from_millis(100));
+    for _ in 0..50 {
+        if !proc_cmd.exists() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     if proc_cmd.exists() {
         run_status_best_effort(Command::new("kill").args(["-KILL", &pid.to_string()]));
     }
