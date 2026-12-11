@@ -2716,6 +2716,8 @@ pub fn stage_bundle_for_appctl(
         } else {
             return Err(err);
         }
+    } else if engine == ContainerEngine::Podman {
+        podman_chown_staged_for_container_root(&stage_dir);
     }
     let darwin_path = format!(
         "/Volumes/SystemRoot/var/lib/xsim/session/device/data/tmp/{nonce}/{}",
@@ -2724,13 +2726,26 @@ pub fn stage_bundle_for_appctl(
     Ok((stage_dir, darwin_path))
 }
 
+/// Best-effort transfer of a disposable Podman staged bundle to container uid `0:0`
+/// (subuid `1:1` in `podman unshare` under `--userns=keep-id`) so guest
+/// `MobileInstallationHelperService` (`uid 0`, without `CAP_LEASE`) passes
+/// `ffsctl(FSIOC_FD_ONLY_OPEN_ONCE)` via `F_SETLEASE` without copying the bundle.
+fn podman_chown_staged_for_container_root(stage_dir: &Path) {
+    drop(
+        Command::new("podman")
+            .args(["unshare", "chown", "-Rh", "1:1"])
+            .arg(stage_dir)
+            .output(),
+    );
+}
+
 fn podman_stage_tmp_bundle(app_path: &Path, stage_dir: &Path) -> Result<(), String> {
     let out = Command::new("podman")
         .args([
             "unshare",
             "sh",
             "-c",
-            "mkdir -p \"$2\" && cp -a \"$1\" \"$2/\" && chmod -R a+rX \"$2\" && chown -R 1000:1000 \"$2\"",
+            "mkdir -p \"$2\" && cp -a --reflink=auto \"$1\" \"$2/\" && chmod -R a+rX \"$2\" && chown -Rh 1:1 \"$2\"",
             "_",
         ])
         .arg(app_path)
