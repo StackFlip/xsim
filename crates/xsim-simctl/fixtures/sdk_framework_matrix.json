@@ -1,0 +1,2810 @@
+{
+  "schema": "xsim-sdk-framework-matrix-v1",
+  "runtime_version": "26.5",
+  "sdk_platform": "iPhoneSimulator",
+  "framework_total": 288,
+  "tier_counts": {
+    "tier1-release-blocking": 138,
+    "tier2-v1x": 119,
+    "tier3-intentional-unsupported": 31
+  },
+  "corpus_covered_count": 26,
+  "frameworks": [
+    {
+      "framework": "ARKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AVFAudio",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AVFoundation",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-avfoundation",
+        "bluesky-ios"
+      ]
+    },
+    {
+      "framework": "AVKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AVRouting",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Accelerate",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Accessibility",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AccessoryLiveActivities",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AccessoryNotifications",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AccessorySetupKit",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AccessoryTransportExtension",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Accounts",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ActivityKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AdAttributionKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AdServices",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AdSupport",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AddressBook",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AddressBookUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AlarmKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AppClip",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AppIntents",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AppIntentsTypeSupport",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AppMigrationKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AppTrackingTransparency",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AssetsLibrary",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AudioToolbox",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-avfoundation"
+      ]
+    },
+    {
+      "framework": "AudioUnit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AuthenticationServices",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AutomatedDeviceEnrollment",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "AutomaticAssessmentConfiguration",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "BackgroundAssets",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "BackgroundTasks",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "BrowserEngineCore",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "BrowserEngineKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "BrowserKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "BusinessChat",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CFNetwork",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CallKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CarKey",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CarPlay",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Charts",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ClassKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ClassKitUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ClockKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CloudKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-tier2-degradation"
+      ]
+    },
+    {
+      "framework": "ColorSync",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Combine",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-combine",
+        "kickstarter-ios"
+      ]
+    },
+    {
+      "framework": "ComputeGraph",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ContactProvider",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Contacts",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ContactsUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreAudio",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreAudioKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreAudioTypes",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreBluetooth",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreData",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-coredata",
+        "netnewswire-ios",
+        "wikipedia-ios",
+        "duckduckgo-ios"
+      ]
+    },
+    {
+      "framework": "CoreFoundation",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreGraphics",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "lottie-ios",
+        "kingfisher",
+        "nuke",
+        "fw-coregraphics",
+        "fw-coreanimation",
+        "fw-coreimage",
+        "fw-coretext",
+        "fw-metal"
+      ]
+    },
+    {
+      "framework": "CoreHaptics",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreImage",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-coreimage",
+        "bluesky-ios"
+      ]
+    },
+    {
+      "framework": "CoreLocation",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-mapkit",
+        "wikipedia-ios"
+      ]
+    },
+    {
+      "framework": "CoreLocationUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreMIDI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreML",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreMedia",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-avfoundation"
+      ]
+    },
+    {
+      "framework": "CoreMotion",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreNFC",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreServices",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreSpotlight",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreTelephony",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreText",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-coretext"
+      ]
+    },
+    {
+      "framework": "CoreTransferable",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CoreVideo",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CreateMLComponents",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "CryptoKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-cryptokit",
+        "duckduckgo-ios"
+      ]
+    },
+    {
+      "framework": "CryptoTokenKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "DataDetection",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "DeclaredAgeRange",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "DeveloperToolsSupport",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "DeviceActivity",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "DeviceCheck",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "DeviceDiscoveryExtension",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "DeviceDiscoveryUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "EnergyKit",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "EventKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "EventKitUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ExposureNotification",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ExtensionFoundation",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ExtensionKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ExternalAccessory",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "FamilyControls",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "FileProvider",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "FileProviderUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "FinanceKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "FinanceKitUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Foundation",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "swift-collections",
+        "swift-numerics",
+        "swift-algorithms",
+        "swift-async-algorithms",
+        "swift-markdown",
+        "swift-http-types",
+        "swift-log",
+        "swift-atomics",
+        "swift-system",
+        "swift-argument-parser",
+        "swift-identified-collections",
+        "yams",
+        "zipfoundation",
+        "sqlite-swift",
+        "lottie-ios",
+        "kingfisher",
+        "nuke",
+        "swiftui-introspect",
+        "popupview",
+        "swift-protobuf",
+        "fw-coregraphics",
+        "fw-coreanimation",
+        "fw-coreimage",
+        "fw-coretext",
+        "fw-metal",
+        "fw-webkit",
+        "fw-coredata",
+        "fw-security",
+        "fw-cryptokit",
+        "fw-urlsession",
+        "fw-combine",
+        "fw-mapkit",
+        "fw-swiftui",
+        "fw-avfoundation",
+        "fw-foundation",
+        "fw-tier2-degradation",
+        "netnewswire-ios",
+        "bluesky-ios",
+        "wikipedia-ios",
+        "utm-ios",
+        "duckduckgo-ios",
+        "kickstarter-ios"
+      ]
+    },
+    {
+      "framework": "FoundationModels",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "GLKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "GSS",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "GameController",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "GameKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "GameSave",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "GameplayKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "GeoToolbox",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "GroupActivities",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "HealthKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "HealthKitUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "HomeKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "IOKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "IOSurface",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "IdentityDocumentServices",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "IdentityDocumentServicesUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "IdentityLookup",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "IdentityLookupUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ImageCaptureCore",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ImageIO",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ImagePlayground",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ImmersiveMediaSupport",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Intents",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "IntentsUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "JavaScriptCore",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "LinkPresentation",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "LinkSecurity",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "LiveCommunicationKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "LocalAuthentication",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-tier2-degradation"
+      ]
+    },
+    {
+      "framework": "LocalAuthenticationEmbeddedUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "LockedCameraCapture",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ManagedApp",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ManagedAppDistribution",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ManagedSettings",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ManagedSettingsUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MapKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-mapkit",
+        "wikipedia-ios"
+      ]
+    },
+    {
+      "framework": "MarketplaceKit",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Matter",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MatterSupport",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MediaAccessibility",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MediaIntelligence",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MediaIntents",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MediaPlayer",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MediaToolbox",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MessageUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Messages",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Metal",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-metal",
+        "utm-ios"
+      ]
+    },
+    {
+      "framework": "MetalKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-metal",
+        "utm-ios"
+      ]
+    },
+    {
+      "framework": "MetalPerformancePrimitives",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MetalPerformanceShaders",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MetalPerformanceShadersGraph",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MetricKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MobileCoreServices",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ModelIO",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MultipeerConnectivity",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MusicKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "MusicUnderstanding",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "NaturalLanguage",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "NearbyInteraction",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Network",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-urlsession",
+        "utm-ios",
+        "duckduckgo-ios"
+      ]
+    },
+    {
+      "framework": "NetworkExtension",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "NotificationCenter",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "NowPlaying",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "OSLog",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "OpenAL",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "OpenGLES",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "PDFKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "PHASE",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "PaperKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "PassKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "PencilKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "PermissionKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Photos",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "PhotosUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ProximityReader",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "PushKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "PushToTalk",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "QuartzCore",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "lottie-ios",
+        "fw-coreanimation",
+        "fw-metal"
+      ]
+    },
+    {
+      "framework": "QuickLook",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "QuickLookThumbnailing",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "RealityFoundation",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "RealityKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "RelevanceKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ReplayKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "RoomPlan",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "SafariServices",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "kickstarter-ios"
+      ]
+    },
+    {
+      "framework": "SafetyKit",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "SceneKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ScreenTime",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "SecureElementCredential",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Security",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-security"
+      ]
+    },
+    {
+      "framework": "SecurityUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "SensitiveContentAnalysis",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "SensorKit",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ServicesAccountLinking",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "SharedWithYou",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "SharedWithYouCore",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "ShazamKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Social",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "SoundAnalysis",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Speech",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "SpriteKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "StateReporting",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "StoreKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-tier2-degradation",
+        "kickstarter-ios"
+      ]
+    },
+    {
+      "framework": "SuggestedActions",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "SwiftData",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "SwiftUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "swift-collections",
+        "swift-numerics",
+        "swift-algorithms",
+        "swift-async-algorithms",
+        "swift-markdown",
+        "swift-http-types",
+        "swift-log",
+        "swift-atomics",
+        "swift-system",
+        "swift-argument-parser",
+        "swift-identified-collections",
+        "yams",
+        "zipfoundation",
+        "sqlite-swift",
+        "lottie-ios",
+        "kingfisher",
+        "nuke",
+        "swiftui-introspect",
+        "popupview",
+        "swift-protobuf",
+        "fw-coregraphics",
+        "fw-coreanimation",
+        "fw-coreimage",
+        "fw-coretext",
+        "fw-metal",
+        "fw-webkit",
+        "fw-coredata",
+        "fw-security",
+        "fw-cryptokit",
+        "fw-urlsession",
+        "fw-combine",
+        "fw-mapkit",
+        "fw-swiftui",
+        "fw-avfoundation",
+        "fw-foundation",
+        "fw-tier2-degradation",
+        "netnewswire-ios",
+        "bluesky-ios",
+        "wikipedia-ios",
+        "utm-ios",
+        "duckduckgo-ios",
+        "kickstarter-ios"
+      ]
+    },
+    {
+      "framework": "SwiftUICore",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Symbols",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "SystemConfiguration",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "SystemExtensions",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "TabularData",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "TelephonyMessagingKit",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Testing",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "TipKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "TouchController",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Translation",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "TranslationUIProvider",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "TrustInsights",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Twitter",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "UIKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "swift-collections",
+        "swift-numerics",
+        "swift-algorithms",
+        "swift-async-algorithms",
+        "swift-markdown",
+        "swift-http-types",
+        "swift-log",
+        "swift-atomics",
+        "swift-system",
+        "swift-argument-parser",
+        "swift-identified-collections",
+        "yams",
+        "zipfoundation",
+        "sqlite-swift",
+        "lottie-ios",
+        "kingfisher",
+        "nuke",
+        "swiftui-introspect",
+        "popupview",
+        "swift-protobuf",
+        "fw-coregraphics",
+        "fw-coreanimation",
+        "fw-coreimage",
+        "fw-coretext",
+        "fw-metal",
+        "fw-webkit",
+        "fw-coredata",
+        "fw-security",
+        "fw-cryptokit",
+        "fw-urlsession",
+        "fw-combine",
+        "fw-mapkit",
+        "fw-swiftui",
+        "fw-avfoundation",
+        "fw-foundation",
+        "fw-tier2-degradation",
+        "netnewswire-ios",
+        "bluesky-ios",
+        "wikipedia-ios",
+        "utm-ios",
+        "duckduckgo-ios",
+        "kickstarter-ios"
+      ]
+    },
+    {
+      "framework": "USDKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "UniformTypeIdentifiers",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "utm-ios"
+      ]
+    },
+    {
+      "framework": "UserNotifications",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-tier2-degradation",
+        "netnewswire-ios"
+      ]
+    },
+    {
+      "framework": "UserNotificationsUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "VideoSubscriberAccount",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "VideoToolbox",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "Vision",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "VisionKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "WatchConnectivity",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "WeatherKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "WebKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": true,
+      "corpus_slugs": [
+        "fw-webkit",
+        "netnewswire-ios",
+        "bluesky-ios",
+        "wikipedia-ios",
+        "duckduckgo-ios",
+        "kickstarter-ios"
+      ]
+    },
+    {
+      "framework": "WiFiAware",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "WidgetKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "WorkoutKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "XCTest",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "XCTestCore",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "XCUIAutomation",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_AVKit_SwiftUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_AdAttributionKit_StoreKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_AppIntents_HealthKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_AppIntents_SwiftUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_AppIntents_UIKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_AuthenticationServices_SwiftUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_Contacts_AppIntents",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_CoreData_CloudKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_CoreLocationUI_SwiftUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_CoreNFC_UIKit",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_CoreSpotlight_FoundationModels",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_DataDetection_SwiftUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_DeviceActivity_SwiftUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_DeviceDiscoveryUI_SwiftUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_FinanceKit_AppIntents",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_FoundationModels_SwiftUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_FoundationModels_UIKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_GameController_SwiftUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_GeoToolbox_AppIntents",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_GroupActivities_UIKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_HomeKit_SwiftUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_Intents_TipKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_LinkPresentation_AppIntents",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_LocationEssentials",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_MapKit_SwiftUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_MarketplaceKit_UIKit",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_MediaIntents_AppIntents",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_MediaPlayer_AppIntents",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_MusicKit_SwiftUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_NowPlaying_AppIntents",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_PassKit_SwiftUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_PermissionKit_SwiftUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_PermissionKit_UIKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_PhotosUI_SwiftUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_PhotosUI_WidgetKit",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_Photos_AppIntents",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_QuickLook_SwiftUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_RealityKit_ComputeGraph",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_RealityKit_SwiftUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_RelevanceKit_MapKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_SceneKit_SwiftUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_SecureElementCredential_SwiftUI",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_SecureElementCredential_UIKit",
+      "tier": "tier3-intentional-unsupported",
+      "status": "intentional-unsupported",
+      "backing": "truthful-refusal",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_SharedWithYou_AppIntents",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_SpriteKit_SwiftUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-metal-vulkan",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_StoreKit_SwiftUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_SwiftData_CoreData",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_SwiftData_SwiftUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "apple-dyld-overlay",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_Translation_SwiftUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_USDKit_RealityKit",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_UserNotifications_AppIntents",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_WebKit_SwiftUI",
+      "tier": "tier1-release-blocking",
+      "status": "implemented",
+      "backing": "xsim-host-bridge",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "_WorkoutKit_SwiftUI",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    },
+    {
+      "framework": "iAd",
+      "tier": "tier2-v1x",
+      "status": "partial-v1x",
+      "backing": "apple-runtime-graceful",
+      "apple_sim_sdk": true,
+      "corpus_covered": false,
+      "corpus_slugs": []
+    }
+  ]
+}

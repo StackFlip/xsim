@@ -496,19 +496,25 @@ void* __bsd_syscall_table[600] = {
         manifest = json.loads((REPO_ROOT / "runtime/corpus_manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["runtime_version"], "26.5")
         apps = manifest["apps"]
-        self.assertEqual(len(apps), 36)
+        self.assertGreaterEqual(len(apps), 42)
         oss = [a for a in apps if a["category"] == "github-oss"]
         fw = [a for a in apps if a["category"] == "framework-probe"]
+        shipping = [a for a in apps if a["category"] == "shipping-ios-app"]
         self.assertEqual(len(oss), 20)
         self.assertEqual(len(fw), 16)
-        for entry in oss:
+        self.assertGreaterEqual(len(shipping), 6)
+        self.assertEqual(len(oss) + len(fw) + len(shipping), len(apps))
+        for entry in [*oss, *shipping]:
             self.assertRegex(entry["commit"], r"^[0-9a-f]{40}$")
+            self.assertTrue(entry["url"].startswith("https://github.com/"))
+            self.assertTrue(bool(entry.get("license")))
+            self.assertTrue(isinstance(entry.get("frameworks"), list) and len(entry["frameworks"]) >= 3)
             for dep in entry.get("dependencies", []):
                 self.assertRegex(dep["commit"], r"^[0-9a-f]{40}$")
         slugs = [a["slug"] for a in apps]
         bundle_ids = [a["bundle_id"] for a in apps]
-        self.assertEqual(len(set(slugs)), 36)
-        self.assertEqual(len(set(bundle_ids)), 36)
+        self.assertEqual(len(set(slugs)), len(apps))
+        self.assertEqual(len(set(bundle_ids)), len(apps))
         self.assertEqual(set(slugs), set(corpus_sources.CORPUS_SPECS.keys()))
 
     def test_merge_corpus_reports_builds_valid_schema(self) -> None:

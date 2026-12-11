@@ -1,0 +1,102 @@
+{
+  "schema": "xsim-mac-ref-contracts-v1",
+  "exit_codes": {
+    "EXIT_OK": 0,
+    "EXIT_USAGE": 64,
+    "EXIT_INVALID_STATE": 149,
+    "EXIT_INVALID_DEVICE": 164
+  },
+  "list_schema_keys": [
+    "devices",
+    "devicetypes",
+    "pairs",
+    "runtimes"
+  ],
+  "pair_schema_keys": [
+    "phone",
+    "state",
+    "watch"
+  ],
+  "pair_endpoint_keys": [
+    "name",
+    "state",
+    "udid"
+  ],
+  "listapps_entry_keys": [
+    "ApplicationType",
+    "Bundle",
+    "CFBundleDisplayName",
+    "CFBundleExecutable",
+    "CFBundleIdentifier",
+    "CFBundleName",
+    "CFBundleVersion",
+    "DataContainer",
+    "GroupContainers",
+    "Path"
+  ],
+  "verb_contracts": [
+    {
+      "verb": "list",
+      "required_args": ["--json"],
+      "expected_exit_code": 0,
+      "output_format": "json",
+      "mac_ref_fixture": "list_full.json"
+    },
+    {
+      "verb": "list pairs",
+      "required_args": ["--json"],
+      "expected_exit_code": 0,
+      "output_format": "json",
+      "mac_ref_fixture": "list_pairs.json"
+    },
+    {
+      "verb": "clone",
+      "shutdown_required": true,
+      "booted_exit_code": 149,
+      "missing_device_exit_code": 164,
+      "stdout_format": "uuid_line"
+    },
+    {
+      "verb": "pair",
+      "expected_exit_code": 0,
+      "missing_device_exit_code": 164,
+      "stdout_format": "uuid_line"
+    },
+    {
+      "verb": "unpair",
+      "expected_exit_code": 0,
+      "missing_pair_exit_code": 164
+    },
+    {
+      "verb": "pair_activate",
+      "expected_exit_code": 0,
+      "missing_pair_exit_code": 164
+    },
+    {
+      "verb": "keychain",
+      "subcommands": ["add-root-cert", "add-cert", "reset"],
+      "invalid_payload_exit_code": 1,
+      "missing_usage_exit_code": 64
+    },
+    {
+      "verb": "listapps",
+      "booted_required": true,
+      "shutdown_exit_code": 149,
+      "default_format": "openstep_plist",
+      "json_fixture": "listapps.json",
+      "plist_fixture": "listapps.plist"
+    },
+    {
+      "verb": "getenv",
+      "booted_required": true,
+      "shutdown_exit_code": 149,
+      "missing_var_exit_code": 0,
+      "missing_var_stderr_pattern": "'<VAR>' not found"
+    }
+  ],
+  "unified_command_table_surfaces": [
+    "cli",
+    "rpc",
+    "mcp"
+  ]
+}

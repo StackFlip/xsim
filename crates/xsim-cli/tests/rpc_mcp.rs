@@ -371,3 +371,42 @@ fn rpc_and_mcp_reject_bad_flags_with_exit_64_in_cli_and_binary() {
     }
     assert!(fs::remove_dir_all(&root).is_ok());
 }
+
+#[test]
+fn mac_ref_parity_runner_passes_against_built_xsim_binary() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let Some(repo_root) = manifest_dir.parent().and_then(Path::parent) else {
+        panic!("CARGO_MANIFEST_DIR lacks workspace root parent");
+    };
+    let script = repo_root.join("runtime/mac_ref_parity.py");
+    let bin = env!("CARGO_BIN_EXE_xsim");
+    let Ok(output) = Command::new("python3")
+        .arg(&script)
+        .arg("--offline")
+        .arg("--xsim-bin")
+        .arg(bin)
+        .current_dir(repo_root)
+        .output()
+    else {
+        panic!("failed to spawn python3 for mac_ref_parity.py");
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "mac_ref_parity failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.code()
+    );
+    let parsed: Value = serde_json::from_str(&stdout).unwrap_or(Value::Null);
+    assert_eq!(
+        parsed.get("schema").and_then(Value::as_str),
+        Some("xsim-mac-ref-parity-v1")
+    );
+    assert_eq!(parsed.get("failed").and_then(Value::as_u64), Some(0));
+    assert!(
+        parsed
+            .get("passed")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n >= 9)
+    );
+}
