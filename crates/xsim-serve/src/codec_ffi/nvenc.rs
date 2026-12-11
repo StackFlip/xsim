@@ -1,0 +1,611 @@
+//! Runtime `dlopen` `NVENC` (`libnvidia-encode.so.1` + `libcuda.so.1`) H.264 encoder bindings.
+
+use std::ffi::{c_int, c_uint, c_void};
+use std::ptr;
+
+use libloading::Library;
+
+use super::validate_raw_frame;
+use crate::frame_store::RawFrame;
+use crate::ingest::XSIM_FRAME_RGBA;
+
+const NV_ENC_DEVICE_TYPE_CUDA: u32 = 1;
+const NV_ENC_MEMORY_HEAP_SYSMEM_CACHED: u32 = 1;
+const NV_ENC_BUFFER_FORMAT_ARGB: u32 = 0x2000_0000;
+const NV_ENC_PIC_FLAG_FORCEIDR: u32 = 0x1 | 0x4;
+const NV_ENC_PIC_STRUCT_FRAME: u32 = 1;
+const NV_ENC_PIC_TYPE_IDR: u32 = 3;
+const NV_ENC_PIC_TYPE_P: u32 = 1;
+const NV_ENC_TUNING_LOW_LATENCY: u32 = 2;
+
+const NVENC_MIN_WIDTH: u32 = 160;
+const NVENC_MIN_HEIGHT: u32 = 64;
+
+const FN_GET_ENCODE_GUIDS: usize = 5;
+const FN_GET_PRESET_GUIDS: usize = 10;
+const FN_INITIALIZE_ENCODER: usize = 12;
+const FN_CREATE_INPUT_BUF: usize = 13;
+const FN_DESTROY_INPUT_BUF: usize = 14;
+const FN_CREATE_BS_BUF: usize = 15;
+const FN_DESTROY_BS_BUF: usize = 16;
+const FN_ENCODE_PICTURE: usize = 17;
+const FN_LOCK_BITSTREAM: usize = 18;
+const FN_UNLOCK_BITSTREAM: usize = 19;
+const FN_LOCK_INPUT_BUF: usize = 20;
+const FN_UNLOCK_INPUT_BUF: usize = 21;
+const FN_DESTROY_ENCODER: usize = 28;
+const FN_OPEN_SESSION_EX: usize = 30;
+const FN_GET_PRESET_CFG_EX: usize = 40;
+
+type CuInitFn = unsafe extern "C" fn(c_uint) -> c_int;
+type CuDeviceGetFn = unsafe extern "C" fn(*mut c_int, c_int) -> c_int;
+type CuCtxCreateFn = unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> c_int;
+type CuCtxDestroyFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type NvMaxVerFn = unsafe extern "C" fn(*mut u32) -> c_int;
+type NvCreateInstFn = unsafe extern "C" fn(*mut u64) -> c_int;
+
+type NvOpenSessionExFn = unsafe extern "C" fn(*mut u8, *mut *mut c_void) -> c_int;
+type NvGetGuidsFn = unsafe extern "C" fn(*mut c_void, *mut u8, u32, *mut u32) -> c_int;
+type NvGetPresetsFn = unsafe extern "C" fn(*mut c_void, Guid, *mut u8, u32, *mut u32) -> c_int;
+type NvGetPresetCfgExFn = unsafe extern "C" fn(*mut c_void, Guid, Guid, u32, *mut u8) -> c_int;
+type NvEncPtrParamFn = unsafe extern "C" fn(*mut c_void, *mut u8) -> c_int;
+type NvEncHandleParamFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+type NvEncDestroyFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    bytes: [u8; 16],
+}
+
+const H264_CODEC_GUID: Guid = Guid {
+    bytes: [
+        0x62, 0x27, 0xc8, 0x6b, 0x63, 0x4e, 0xa4, 0x4c, 0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6,
+        0xbf,
+    ],
+};
+
+/// Live hardware `NVENC` H.264 encoder loaded dynamically from `libnvidia-encode.so.1`.
+pub struct NvencH264Encoder {
+    _cuda_lib: Library,
+    _nvenc_lib: Library,
+    cu_ctx: *mut c_void,
+    cu_ctx_destroy: CuCtxDestroyFn,
+    fn_table: Vec<u64>,
+    encoder: *mut c_void,
+    input_buf: *mut c_void,
+    bs_buf: *mut c_void,
+    api_maj: u32,
+    api_min: u32,
+    width: u32,
+    height: u32,
+    buf_fmt: u32,
+    frame_idx: u32,
+}
+
+impl std::fmt::Debug for NvencH264Encoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NvencH264Encoder")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("frame_idx", &self.frame_idx)
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: `NvencH264Encoder` exclusively owns its CUDA context and NVENC session behind `&mut self`.
+unsafe impl Send for NvencH264Encoder {}
+
+impl NvencH264Encoder {
+    /// Attempt to open an `NVENC` H.264 session on CUDA device 0 for `width x height`.
+    ///
+    /// # Errors
+    /// Returns an error if NVIDIA libraries/hardware are absent or dimensions are unsupported.
+    pub fn try_new(width: u32, height: u32) -> Result<Self, String> {
+        if width < NVENC_MIN_WIDTH || height < NVENC_MIN_HEIGHT {
+            return Err(format!(
+                "NVENC minimum resolution is {NVENC_MIN_WIDTH}x{NVENC_MIN_HEIGHT}, got {width}x{height}"
+            ));
+        }
+        let cuda_lib = load_lib(&["libcuda.so.1", "libcuda.so"], "libcuda.so.1")?;
+        let nvenc_lib = load_lib(
+            &["libnvidia-encode.so.1", "libnvidia-encode.so"],
+            "libnvidia-encode.so.1",
+        )?;
+        let (cu_ctx, cu_ctx_destroy) = init_cuda_context(&cuda_lib)?;
+        let (api_maj, api_min, fn_table) = create_nvenc_fn_table(&nvenc_lib).inspect_err(|_| {
+            // SAFETY: Destroy freshly created CUDA context if NVENC function table setup fails.
+            unsafe {
+                let _rc = cu_ctx_destroy(cu_ctx);
+            }
+        })?;
+
+        let encoder =
+            open_nvenc_session(&fn_table, cu_ctx, api_maj, api_min).inspect_err(|_| {
+                // SAFETY: Destroy CUDA context if NVENC session creation fails.
+                unsafe {
+                    let _rc = cu_ctx_destroy(cu_ctx);
+                }
+            })?;
+        let buf_fmt = NV_ENC_BUFFER_FORMAT_ARGB;
+        let mut inst = Self {
+            _cuda_lib: cuda_lib,
+            _nvenc_lib: nvenc_lib,
+            cu_ctx,
+            cu_ctx_destroy,
+            fn_table,
+            encoder,
+            input_buf: ptr::null_mut(),
+            bs_buf: ptr::null_mut(),
+            api_maj,
+            api_min,
+            width,
+            height,
+            buf_fmt,
+            frame_idx: 0,
+        };
+        inst.configure_and_allocate()?;
+        Ok(inst)
+    }
+
+    fn configure_and_allocate(&mut self) -> Result<(), String> {
+        let preset_guid = select_h264_preset(&self.fn_table, self.encoder)?;
+        let mut preset_cfg = vec![0_u8; 16_384];
+        write_u32_le(&mut preset_cfg, 0, self.sv(5))?;
+        write_u32_le(&mut preset_cfg, 8, self.sv(9))?;
+        let preset_fn: NvGetPresetCfgExFn = table_fn(&self.fn_table, FN_GET_PRESET_CFG_EX)?;
+        // SAFETY: `preset_cfg` matches `NV_ENC_PRESET_CONFIG` v5 / `NV_ENC_CONFIG` v9 ABI.
+        let rc = unsafe {
+            preset_fn(
+                self.encoder,
+                H264_CODEC_GUID,
+                preset_guid,
+                NV_ENC_TUNING_LOW_LATENCY,
+                preset_cfg.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("NvEncGetEncodePresetConfigEx failed ({rc})"));
+        }
+        self.init_encoder(&preset_cfg, preset_guid)?;
+        self.allocate_io_buffers()
+    }
+
+    fn init_encoder(&mut self, preset_cfg: &[u8], preset_guid: Guid) -> Result<(), String> {
+        let mut init_buf = vec![0_u8; 4096];
+        write_u32_le(&mut init_buf, 0, self.sv(7))?;
+        write_bytes(&mut init_buf, 4, &H264_CODEC_GUID.bytes)?;
+        write_bytes(&mut init_buf, 20, &preset_guid.bytes)?;
+        write_u32_le(&mut init_buf, 36, self.width)?;
+        write_u32_le(&mut init_buf, 40, self.height)?;
+        write_u32_le(&mut init_buf, 44, self.width)?;
+        write_u32_le(&mut init_buf, 48, self.height)?;
+        write_u32_le(&mut init_buf, 52, 30)?;
+        write_u32_le(&mut init_buf, 56, 1)?;
+        write_u32_le(&mut init_buf, 64, 1)?;
+        let cfg_addr = preset_cfg.as_ptr().wrapping_add(8).addr();
+        write_u64_le(&mut init_buf, 88, u64::try_from(cfg_addr).unwrap_or(0))?;
+        write_u32_le(&mut init_buf, 96, self.width)?;
+        write_u32_le(&mut init_buf, 100, self.height)?;
+        write_u32_le(&mut init_buf, 112, NV_ENC_TUNING_LOW_LATENCY)?;
+
+        let init_fn: NvEncPtrParamFn = table_fn(&self.fn_table, FN_INITIALIZE_ENCODER)?;
+        // SAFETY: `init_buf` stays pinned until `NvEncInitializeEncoder` completes.
+        let rc = unsafe { init_fn(self.encoder, init_buf.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(format!(
+                "NvEncInitializeEncoder({}x{}) failed ({rc})",
+                self.width, self.height
+            ));
+        }
+        Ok(())
+    }
+
+    fn allocate_io_buffers(&mut self) -> Result<(), String> {
+        let mut in_buf = vec![0_u8; 512];
+        write_u32_le(&mut in_buf, 0, self.sv(1))?;
+        write_u32_le(&mut in_buf, 4, self.width)?;
+        write_u32_le(&mut in_buf, 8, self.height)?;
+        write_u32_le(&mut in_buf, 12, NV_ENC_MEMORY_HEAP_SYSMEM_CACHED)?;
+        write_u32_le(&mut in_buf, 16, self.buf_fmt)?;
+        let create_in: NvEncPtrParamFn = table_fn(&self.fn_table, FN_CREATE_INPUT_BUF)?;
+        // SAFETY: `in_buf` matches `NV_ENC_CREATE_INPUT_BUFFER` v1.
+        let rc_in = unsafe { create_in(self.encoder, in_buf.as_mut_ptr()) };
+        if rc_in != 0 {
+            return Err(format!("NvEncCreateInputBuffer failed ({rc_in})"));
+        }
+        let in_ptr_raw = read_u64_le(&in_buf, 24)?;
+        self.input_buf = ptr::with_exposed_provenance_mut(usize::try_from(in_ptr_raw).unwrap_or(0));
+
+        let mut bs_buf = vec![0_u8; 512];
+        write_u32_le(&mut bs_buf, 0, self.sv(1))?;
+        let create_bs: NvEncPtrParamFn = table_fn(&self.fn_table, FN_CREATE_BS_BUF)?;
+        // SAFETY: `bs_buf` matches `NV_ENC_CREATE_BITSTREAM_BUFFER` v1.
+        let rc_bs = unsafe { create_bs(self.encoder, bs_buf.as_mut_ptr()) };
+        if rc_bs != 0 {
+            return Err(format!("NvEncCreateBitstreamBuffer failed ({rc_bs})"));
+        }
+        let bs_ptr_raw = read_u64_le(&bs_buf, 16)?;
+        self.bs_buf = ptr::with_exposed_provenance_mut(usize::try_from(bs_ptr_raw).unwrap_or(0));
+        if self.input_buf.is_null() || self.bs_buf.is_null() {
+            return Err("NVENC returned null input/bitstream buffer".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Encode one `RawFrame` into Annex B `H.264` bytes via `NVENC`.
+    ///
+    /// # Errors
+    /// Returns an error if geometry changed, locking fails, or `NvEncEncodePicture` errors.
+    pub fn encode_frame(&mut self, frame: &RawFrame, force_idr: bool) -> Result<Vec<u8>, String> {
+        validate_raw_frame(frame)?;
+        if frame.width != self.width || frame.height != self.height {
+            return Err(format!(
+                "NVENC geometry changed from {}x{} to {}x{}",
+                self.width, self.height, frame.width, frame.height
+            ));
+        }
+        let pitch = self.upload_frame_to_input(frame)?;
+        let is_idr = force_idr || self.frame_idx == 0;
+        let mut pic = vec![0_u8; 4096];
+        write_u32_le(&mut pic, 0, self.sv(7))?;
+        write_u32_le(&mut pic, 4, self.width)?;
+        write_u32_le(&mut pic, 8, self.height)?;
+        write_u32_le(&mut pic, 12, pitch)?;
+        write_u32_le(
+            &mut pic,
+            16,
+            if is_idr { NV_ENC_PIC_FLAG_FORCEIDR } else { 0 },
+        )?;
+        write_u32_le(&mut pic, 20, self.frame_idx)?;
+        write_u64_le(
+            &mut pic,
+            40,
+            u64::try_from(self.input_buf.addr()).unwrap_or(0),
+        )?;
+        write_u64_le(&mut pic, 48, u64::try_from(self.bs_buf.addr()).unwrap_or(0))?;
+        write_u32_le(&mut pic, 64, self.buf_fmt)?;
+        write_u32_le(&mut pic, 68, NV_ENC_PIC_STRUCT_FRAME)?;
+        write_u32_le(
+            &mut pic,
+            72,
+            if is_idr {
+                NV_ENC_PIC_TYPE_IDR
+            } else {
+                NV_ENC_PIC_TYPE_P
+            },
+        )?;
+        self.frame_idx = self.frame_idx.wrapping_add(1);
+
+        let enc_fn: NvEncPtrParamFn = table_fn(&self.fn_table, FN_ENCODE_PICTURE)?;
+        // SAFETY: Input and bitstream buffers remain allocated and unlocked for `NvEncEncodePicture`.
+        let rc = unsafe { enc_fn(self.encoder, pic.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(format!("NvEncEncodePicture failed ({rc})"));
+        }
+        self.read_locked_bitstream()
+    }
+
+    fn upload_frame_to_input(&mut self, frame: &RawFrame) -> Result<u32, String> {
+        let mut req_buf = vec![0_u8; 512];
+        write_u32_le(&mut req_buf, 0, self.sv(1))?;
+        write_u64_le(
+            &mut req_buf,
+            8,
+            u64::try_from(self.input_buf.addr()).unwrap_or(0),
+        )?;
+        let lock_fn: NvEncPtrParamFn = table_fn(&self.fn_table, FN_LOCK_INPUT_BUF)?;
+        // SAFETY: `self.input_buf` is valid and currently unlocked.
+        let rc = unsafe { lock_fn(self.encoder, req_buf.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(format!("NvEncLockInputBuffer failed ({rc})"));
+        }
+        let data_addr = usize::try_from(read_u64_le(&req_buf, 16)?).unwrap_or(0);
+        let pitch = read_u32_le(&req_buf, 24)?;
+        let copy_res = copy_pixels_into_nvenc(frame, data_addr, pitch);
+        let unlock_fn: NvEncHandleParamFn = table_fn(&self.fn_table, FN_UNLOCK_INPUT_BUF)?;
+        // SAFETY: Unlock input buffer even if row copy failed.
+        let rc_ul = unsafe { unlock_fn(self.encoder, self.input_buf) };
+        copy_res?;
+        if rc_ul != 0 {
+            return Err(format!("NvEncUnlockInputBuffer failed ({rc_ul})"));
+        }
+        Ok(pitch)
+    }
+
+    fn read_locked_bitstream(&mut self) -> Result<Vec<u8>, String> {
+        let mut lb = vec![0_u8; 1024];
+        write_u32_le(&mut lb, 0, self.sv(2))?;
+        write_u64_le(&mut lb, 8, u64::try_from(self.bs_buf.addr()).unwrap_or(0))?;
+        let lock_fn: NvEncPtrParamFn = table_fn(&self.fn_table, FN_LOCK_BITSTREAM)?;
+        // SAFETY: `self.bs_buf` holds encoded output after synchronous `NvEncEncodePicture`.
+        let rc = unsafe { lock_fn(self.encoder, lb.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(format!("NvEncLockBitstream failed ({rc})"));
+        }
+        let size = usize::try_from(read_u32_le(&lb, 36)?).unwrap_or(0);
+        let ptr_addr = usize::try_from(read_u64_le(&lb, 56)?).unwrap_or(0);
+        let bytes = if ptr_addr == 0 || size == 0 {
+            Err("NVENC locked bitstream is empty".to_owned())
+        } else {
+            let p: *const u8 = ptr::with_exposed_provenance(ptr_addr);
+            // SAFETY: `NvEncLockBitstream` keeps `bitstreamBufferPtr` valid until unlock.
+            Ok(unsafe { std::slice::from_raw_parts(p, size) }.to_vec())
+        };
+        let unlock_fn: NvEncHandleParamFn = table_fn(&self.fn_table, FN_UNLOCK_BITSTREAM)?;
+        // SAFETY: Always release bitstream lock before returning.
+        let rc_ul = unsafe { unlock_fn(self.encoder, self.bs_buf) };
+        let out = bytes?;
+        if rc_ul != 0 {
+            return Err(format!("NvEncUnlockBitstream failed ({rc_ul})"));
+        }
+        Ok(out)
+    }
+
+    const fn sv(&self, struct_ver: u32) -> u32 {
+        self.api_maj | (self.api_min << 24) | (struct_ver << 16) | (0x7 << 28)
+    }
+}
+
+impl Drop for NvencH264Encoder {
+    fn drop(&mut self) {
+        if !self.input_buf.is_null()
+            && let Ok(f) = table_fn::<NvEncHandleParamFn>(&self.fn_table, FN_DESTROY_INPUT_BUF)
+        {
+            // SAFETY: Destroy NVENC input buffer before encoder teardown.
+            unsafe {
+                let _rc = f(self.encoder, self.input_buf);
+            }
+        }
+        if !self.bs_buf.is_null()
+            && let Ok(f) = table_fn::<NvEncHandleParamFn>(&self.fn_table, FN_DESTROY_BS_BUF)
+        {
+            // SAFETY: Destroy NVENC bitstream buffer before encoder teardown.
+            unsafe {
+                let _rc = f(self.encoder, self.bs_buf);
+            }
+        }
+        if !self.encoder.is_null()
+            && let Ok(f) = table_fn::<NvEncDestroyFn>(&self.fn_table, FN_DESTROY_ENCODER)
+        {
+            // SAFETY: Destroy NVENC encoder handle before CUDA context teardown.
+            unsafe {
+                let _rc = f(self.encoder);
+            }
+        }
+        // SAFETY: Destroy CUDA context created by `init_cuda_context`.
+        unsafe {
+            let _rc = (self.cu_ctx_destroy)(self.cu_ctx);
+        }
+    }
+}
+
+fn copy_pixels_into_nvenc(frame: &RawFrame, data_addr: usize, pitch: u32) -> Result<(), String> {
+    if data_addr == 0 {
+        return Err("NvEncLockInputBuffer returned null bufferDataPtr".to_owned());
+    }
+    let w = usize::try_from(frame.width).map_err(|_| "width overflow".to_owned())?;
+    let h = usize::try_from(frame.height).map_err(|_| "height overflow".to_owned())?;
+    let src_stride = usize::try_from(frame.bytes_per_row).unwrap_or(0);
+    let dst_pitch = usize::try_from(pitch).unwrap_or(0);
+    let row_bytes = w.saturating_mul(4);
+    if dst_pitch < row_bytes {
+        return Err(format!("NVENC pitch {dst_pitch} < row {row_bytes}"));
+    }
+    let dst_base: *mut u8 = ptr::with_exposed_provenance_mut(data_addr);
+    // SAFETY: `NvEncLockInputBuffer` grants write access to `dst_pitch * h` bytes.
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst_base, dst_pitch.saturating_mul(h)) };
+    let swizzle_rgba = frame.pixel_format == XSIM_FRAME_RGBA;
+    for y in 0..h {
+        let s_off = y.saturating_mul(src_stride);
+        let d_off = y.saturating_mul(dst_pitch);
+        let src_row = frame
+            .pixels
+            .get(s_off..s_off.saturating_add(row_bytes))
+            .ok_or_else(|| "source row out of bounds".to_owned())?;
+        let dst_row = dst
+            .get_mut(d_off..d_off.saturating_add(row_bytes))
+            .ok_or_else(|| "NVENC dst row out of bounds".to_owned())?;
+        if swizzle_rgba {
+            for (&[r, g, b, a], out_px) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                out_px.copy_from_slice(&[b, g, r, a]);
+            }
+        } else {
+            dst_row.copy_from_slice(src_row);
+        }
+    }
+    Ok(())
+}
+
+fn init_cuda_context(cuda_lib: &Library) -> Result<(*mut c_void, CuCtxDestroyFn), String> {
+    let cu_init: CuInitFn = load_sym(cuda_lib, b"cuInit\0")?;
+    let cu_dev_get: CuDeviceGetFn = load_sym(cuda_lib, b"cuDeviceGet\0")?;
+    let cu_ctx_create: CuCtxCreateFn = load_sym(cuda_lib, b"cuCtxCreate_v2\0")?;
+    let cu_ctx_destroy: CuCtxDestroyFn = load_sym(cuda_lib, b"cuCtxDestroy_v2\0")?;
+
+    // SAFETY: `cuInit(0)` initializes CUDA driver API idempotently.
+    let rc_init = unsafe { cu_init(0) };
+    if rc_init != 0 {
+        return Err(format!("cuInit failed ({rc_init})"));
+    }
+    let mut dev: c_int = 0;
+    // SAFETY: Retrieve CUDA ordinal 0 handle into stack `dev`.
+    let rc_dev = unsafe { cu_dev_get(&raw mut dev, 0) };
+    if rc_dev != 0 {
+        return Err(format!("cuDeviceGet(0) failed ({rc_dev})"));
+    }
+    let mut ctx: *mut c_void = ptr::null_mut();
+    // SAFETY: Create CUDA context on device 0; cleaned up in `Drop` or error path.
+    let rc_ctx = unsafe { cu_ctx_create(&raw mut ctx, 0, dev) };
+    if rc_ctx != 0 || ctx.is_null() {
+        return Err(format!("cuCtxCreate_v2 failed ({rc_ctx})"));
+    }
+    Ok((ctx, cu_ctx_destroy))
+}
+
+fn create_nvenc_fn_table(nvenc_lib: &Library) -> Result<(u32, u32, Vec<u64>), String> {
+    let max_ver_fn: NvMaxVerFn = load_sym(nvenc_lib, b"NvEncodeAPIGetMaxSupportedVersion\0")?;
+    let create_inst: NvCreateInstFn = load_sym(nvenc_lib, b"NvEncodeAPICreateInstance\0")?;
+    let mut max_v: u32 = 0;
+    // SAFETY: Writes packed NVENC max `(major << 4) | minor` version into `max_v`.
+    let rc_ver = unsafe { max_ver_fn(&raw mut max_v) };
+    if rc_ver != 0 {
+        return Err(format!(
+            "NvEncodeAPIGetMaxSupportedVersion failed ({rc_ver})"
+        ));
+    }
+    let api_maj = max_v >> 4;
+    let api_min = max_v & 0xf;
+    let list_ver = api_maj | (api_min << 24) | (2 << 16) | (0x7 << 28);
+    let mut table = vec![0_u64; 160];
+    if let Some(head) = table.first_mut() {
+        *head = u64::from(list_ver);
+    }
+    // SAFETY: `table` matches `NV_ENCODE_API_FUNCTION_LIST` v2 size and alignment.
+    let rc_inst = unsafe { create_inst(table.as_mut_ptr()) };
+    if rc_inst != 0 {
+        return Err(format!("NvEncodeAPICreateInstance failed ({rc_inst})"));
+    }
+    Ok((api_maj, api_min, table))
+}
+
+fn open_nvenc_session(
+    table: &[u64],
+    cu_ctx: *mut c_void,
+    api_maj: u32,
+    api_min: u32,
+) -> Result<*mut c_void, String> {
+    let open_fn: NvOpenSessionExFn = table_fn(table, FN_OPEN_SESSION_EX)?;
+    let mut params = vec![0_u8; 1536];
+    let ver = api_maj | (api_min << 24) | (1 << 16) | (0x7 << 28);
+    write_u32_le(&mut params, 0, ver)?;
+    write_u32_le(&mut params, 4, NV_ENC_DEVICE_TYPE_CUDA)?;
+    write_u64_le(&mut params, 8, u64::try_from(cu_ctx.addr()).unwrap_or(0))?;
+    write_u32_le(&mut params, 24, api_maj | (api_min << 24))?;
+    let mut enc: *mut c_void = ptr::null_mut();
+    // SAFETY: `params` matches `NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS` v1 with live `CUcontext`.
+    let rc = unsafe { open_fn(params.as_mut_ptr(), &raw mut enc) };
+    if rc != 0 || enc.is_null() {
+        return Err(format!("NvEncOpenEncodeSessionEx failed ({rc})"));
+    }
+    Ok(enc)
+}
+
+fn select_h264_preset(table: &[u64], encoder: *mut c_void) -> Result<Guid, String> {
+    let guid_query_fn: NvGetGuidsFn = table_fn(table, FN_GET_ENCODE_GUIDS)?;
+    let mut guids = [0_u8; 64];
+    let mut guid_count: u32 = 0;
+    // SAFETY: Query up to 4 supported codec GUIDs into stack buffer.
+    let rc_g = unsafe { guid_query_fn(encoder, guids.as_mut_ptr(), 4, &raw mut guid_count) };
+    if rc_g != 0
+        || !(0..usize::try_from(guid_count).unwrap_or(0).min(4))
+            .any(|i| guids.get(i * 16..(i + 1) * 16) == Some(&H264_CODEC_GUID.bytes))
+    {
+        return Err("NVENC device does not report H.264 encode GUID".to_owned());
+    }
+
+    let preset_query_fn: NvGetPresetsFn = table_fn(table, FN_GET_PRESET_GUIDS)?;
+    let mut presets = vec![0_u8; 32 * 16];
+    let mut preset_count: u32 = 0;
+    // SAFETY: Query up to 32 preset GUIDs for `H264_CODEC_GUID`.
+    let rc_p = unsafe {
+        preset_query_fn(
+            encoder,
+            H264_CODEC_GUID,
+            presets.as_mut_ptr(),
+            32,
+            &raw mut preset_count,
+        )
+    };
+    if rc_p != 0 || preset_count == 0 {
+        return Err(format!("NvEncGetEncodePresetGUIDs failed ({rc_p})"));
+    }
+    let slice = presets
+        .get(..16)
+        .ok_or_else(|| "missing first preset GUID".to_owned())?;
+    let mut out = [0_u8; 16];
+    out.copy_from_slice(slice);
+    Ok(Guid { bytes: out })
+}
+
+fn load_lib(candidates: &[&str], err_label: &str) -> Result<Library, String> {
+    for candidate in candidates {
+        // SAFETY: Standard system shared library `dlopen` lookup by SONAME.
+        if let Ok(lib) = unsafe { Library::new(candidate) } {
+            return Ok(lib);
+        }
+    }
+    Err(format!("{err_label} not found"))
+}
+
+fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
+    // SAFETY: Caller supplies null-terminated C API symbol name and matching ABI signature.
+    let sym: libloading::Symbol<'_, T> = unsafe { lib.get(name) }
+        .map_err(|e| format!("missing symbol {:?}: {e}", String::from_utf8_lossy(name)))?;
+    Ok(*sym)
+}
+
+fn table_fn<F: Copy>(table: &[u64], slot: usize) -> Result<F, String> {
+    const {
+        assert!(size_of::<F>() == size_of::<u64>());
+    }
+    let raw = *table
+        .get(slot)
+        .ok_or_else(|| format!("NVENC slot {slot} out of bounds"))?;
+    if raw == 0 {
+        return Err(format!("NVENC slot {slot} is null"));
+    }
+    let ptr_val: *const c_void = ptr::with_exposed_provenance(usize::try_from(raw).unwrap_or(0));
+    // SAFETY: `NV_ENCODE_API_FUNCTION_LIST` slot matches verified C ABI function type `F`.
+    let typed = unsafe { ptr::read((&raw const ptr_val).cast::<F>()) };
+    Ok(typed)
+}
+
+fn write_u32_le(buf: &mut [u8], off: usize, val: u32) -> Result<(), String> {
+    let slot = buf
+        .get_mut(off..off.saturating_add(4))
+        .ok_or_else(|| format!("u32 write out of bounds at {off}"))?;
+    slot.copy_from_slice(&val.to_le_bytes());
+    Ok(())
+}
+
+fn write_u64_le(buf: &mut [u8], off: usize, val: u64) -> Result<(), String> {
+    let slot = buf
+        .get_mut(off..off.saturating_add(8))
+        .ok_or_else(|| format!("u64 write out of bounds at {off}"))?;
+    slot.copy_from_slice(&val.to_le_bytes());
+    Ok(())
+}
+
+fn write_bytes(buf: &mut [u8], off: usize, src: &[u8]) -> Result<(), String> {
+    let slot = buf
+        .get_mut(off..off.saturating_add(src.len()))
+        .ok_or_else(|| format!("byte write out of bounds at {off}"))?;
+    slot.copy_from_slice(src);
+    Ok(())
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
+    let slot = buf
+        .get(off..off.saturating_add(4))
+        .ok_or_else(|| format!("u32 read out of bounds at {off}"))?;
+    let arr: [u8; 4] = slot
+        .try_into()
+        .map_err(|_| "u32 slice mismatch".to_owned())?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, String> {
+    let slot = buf
+        .get(off..off.saturating_add(8))
+        .ok_or_else(|| format!("u64 read out of bounds at {off}"))?;
+    let arr: [u8; 8] = slot
+        .try_into()
+        .map_err(|_| "u64 slice mismatch".to_owned())?;
+    Ok(u64::from_le_bytes(arr))
+}

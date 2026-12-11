@@ -4,13 +4,14 @@ use std::fs;
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::audio::AudioServer;
+use crate::auth::ServeOptions;
 use crate::config::{LogVerbosity, ServeConfig};
 use crate::frame_store::FrameStore;
 use crate::http::{ServeCtx, run_tcp_accept_loop, run_unix_accept_loop};
@@ -36,7 +37,21 @@ impl ServeHandle {
     /// # Errors
     /// Returns an error string if configuration is invalid or any socket listener fails to bind.
     pub fn start(config: &ServeConfig) -> Result<Self, String> {
+        Self::start_with_options(config, ServeOptions::from_env())
+    }
+
+    /// Start `xsim-serve` with explicit [`ServeOptions`] for auth, hub discovery, and codec preference.
+    ///
+    /// # Errors
+    /// Returns an error string if configuration is invalid or any socket listener fails to bind.
+    pub fn start_with_options(
+        config: &ServeConfig,
+        mut options: ServeOptions,
+    ) -> Result<Self, String> {
         config.validate()?;
+        if options.state_dir.is_none() {
+            options.state_dir = config.control.as_ref().map(|c| c.state_dir.clone());
+        }
         let shm_path = config.effective_shm_path();
         fs::remove_file(&shm_path).ok();
 
@@ -55,29 +70,17 @@ impl ServeHandle {
         let shutdown = Arc::new(AtomicBool::new(false));
         let trace = config.verbosity == LogVerbosity::FrameTrace;
 
-        let mut threads = Vec::with_capacity(5);
-        {
-            let store_c = Arc::clone(&store);
-            let shm_c = shm_path.clone();
-            let shut_c = Arc::clone(&shutdown);
-            threads.push(thread::spawn(move || {
-                run_ingest_loop(&display_listener, &shm_c, &store_c, &shut_c, trace);
-            }));
-        }
-        {
-            let input_c = Arc::clone(&input);
-            let shut_c = Arc::clone(&shutdown);
-            threads.push(thread::spawn(move || {
-                input_c.run_accept_loop(&input_listener, &shut_c);
-            }));
-        }
-        if let (Some(audio_srv), Some(listener)) = (&audio, audio_listener) {
-            let audio_c = Arc::clone(audio_srv);
-            let shut_c = Arc::clone(&shutdown);
-            threads.push(thread::spawn(move || {
-                audio_c.run_accept_loop(&listener, &shut_c);
-            }));
-        }
+        let mut threads = spawn_ingest_and_media_threads(
+            display_listener,
+            input_listener,
+            audio_listener,
+            &shm_path,
+            &store,
+            &input,
+            audio.as_ref(),
+            &shutdown,
+            trace,
+        );
 
         let ctx = ServeCtx {
             store: Arc::clone(&store),
@@ -86,6 +89,8 @@ impl ServeHandle {
             shutdown: Arc::clone(&shutdown),
             ffmpeg_bin: Arc::from(config.ffmpeg_bin.as_path()),
             control: config.control.clone(),
+            options,
+            http_addr,
         };
         if let Some(listener) = tcp_listener {
             let ctx_c = ctx.clone();
@@ -184,6 +189,47 @@ impl ServeHandle {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps ServeHandle::start_with_options below 70-line TigerStyle limit"
+)]
+fn spawn_ingest_and_media_threads(
+    display_listener: std::os::unix::net::UnixListener,
+    input_listener: std::os::unix::net::UnixListener,
+    audio_listener: Option<std::os::unix::net::UnixListener>,
+    shm_path: &Path,
+    store: &Arc<FrameStore>,
+    input: &Arc<InputForwarder>,
+    audio: Option<&Arc<AudioServer>>,
+    shutdown: &Arc<AtomicBool>,
+    trace: bool,
+) -> Vec<JoinHandle<()>> {
+    let mut threads = Vec::with_capacity(5);
+    {
+        let store_c = Arc::clone(store);
+        let shm_c = shm_path.to_path_buf();
+        let shut_c = Arc::clone(shutdown);
+        threads.push(thread::spawn(move || {
+            run_ingest_loop(&display_listener, &shm_c, &store_c, &shut_c, trace);
+        }));
+    }
+    {
+        let input_c = Arc::clone(input);
+        let shut_c = Arc::clone(shutdown);
+        threads.push(thread::spawn(move || {
+            input_c.run_accept_loop(&input_listener, &shut_c);
+        }));
+    }
+    if let (Some(audio_srv), Some(listener)) = (audio, audio_listener) {
+        let audio_c = Arc::clone(audio_srv);
+        let shut_c = Arc::clone(shutdown);
+        threads.push(thread::spawn(move || {
+            audio_c.run_accept_loop(&listener, &shut_c);
+        }));
+    }
+    threads
+}
+
 fn wake_accept_loops(config: &ServeConfig, http_addr: Option<SocketAddr>) {
     drop(UnixStream::connect(&config.display_socket));
     drop(UnixStream::connect(&config.input_socket));
@@ -264,7 +310,19 @@ impl Drop for ServeHandle {
 /// # Errors
 /// Returns an error string if binding sockets fails.
 pub fn run_foreground(config: &ServeConfig, ready_out: &mut dyn Write) -> Result<(), String> {
-    let handle = ServeHandle::start(config)?;
+    run_foreground_with_options(config, ServeOptions::from_env(), ready_out)
+}
+
+/// Start `xsim-serve` with explicit [`ServeOptions`], emit ready line, and wait for shutdown.
+///
+/// # Errors
+/// Returns an error string if binding sockets fails.
+pub fn run_foreground_with_options(
+    config: &ServeConfig,
+    options: ServeOptions,
+    ready_out: &mut dyn Write,
+) -> Result<(), String> {
+    let handle = ServeHandle::start_with_options(config, options)?;
     if config.verbosity != LogVerbosity::Quiet {
         let line = handle.ready_line();
         if writeln!(ready_out, "{line}").is_err() || ready_out.flush().is_err() {}
