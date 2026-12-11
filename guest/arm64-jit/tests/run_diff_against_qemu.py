@@ -510,6 +510,75 @@ loop_fib:
 """,
         ["jit", "tiered", "interp"],
     ),
+    "ios27_real_isa_mix": (
+        "armv8.3-a+fp16+dotprod+sha3",
+        r"""
+.text
+.global _start
+.macro EMIT_V reg
+    sub sp, sp, #16
+    str \reg, [sp]
+    mov x8, #64
+    mov x0, #1
+    mov x1, sp
+    mov x2, #16
+    svc #0
+    add sp, sp, #16
+.endm
+_start:
+    // Empirical iOS 27.2 dyld_sim + dyld_sim_shared_cache_arm64 instruction mix:
+    // fcvt h,d (JavaScriptCore), fneg.4h (QuartzCore), ucvtf.8h (JSC), udot/sdot (CF/JSC/UIKit),
+    // eor3 (Foundation/Metal/UIKit), sha512 (dyld_sim), ldset/ldaprb (dyld_sim/CF).
+    adrp x20, i27_buf
+    add x20, x20, :lo12:i27_buf
+    ldr q0, [x20]
+    ldr q1, [x20, #16]
+    ldr q3, [x20, #32]
+    fcvt h4, d0
+    fcvt d5, h4
+    fmov x0, d5
+    fneg v6.4h, v0.4h
+    EMIT_V q6
+    ucvtf v6.8h, v3.8h
+    EMIT_V q6
+    movi v7.4s, #0
+    udot v7.4s, v0.16b, v1.16b
+    EMIT_V q7
+    movi v8.4s, #0
+    sdot v8.4s, v0.16b, v1.16b
+    EMIT_V q8
+    eor3 v9.16b, v0.16b, v1.16b, v3.16b
+    EMIT_V q9
+    mov v10.16b, v0.16b
+    sha512h q10, q1, v3.2d
+    EMIT_V q10
+    sha512su0 v10.2d, v1.2d
+    EMIT_V q10
+    add x19, x20, #48
+    mov x2, #0x000F
+    ldset x2, xzr, [x19]
+    ldaprb w4, [x19]
+    sub sp, sp, #16
+    stp x0, x4, [sp]
+    mov x8, #64
+    mov x0, #1
+    mov x1, sp
+    mov x2, #16
+    svc #0
+    add sp, sp, #16
+    mov x8, #93
+    mov x0, #0
+    svc #0
+.data
+.align 4
+i27_buf:
+    .quad 0x400921fb54442d18, 0x0102030405060708
+    .quad 0x1122334455667788, 0x99aabbccddeeff01
+    .hword 0x0001, 0x0007, 0x002A, 0x0100, 0x0400, 0x1000, 0xFFFF, 0x8000
+    .quad 0x0000000000000050, 0
+""",
+        ["jit", "tiered"],
+    ),
 }
 
 

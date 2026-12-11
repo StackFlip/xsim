@@ -212,13 +212,14 @@ def classify_a64_word(word: int) -> tuple[str | None, str | None]:
     if (word & 0xFFFF_FF3F) == 0xD503_241F:
         return "bti", "BTI"
 
-    # PAuth (ARMv8.3)
+    # PAuth (ARMv8.3): hint PACIA/AUTIA/XPACLRI, 1-src PAC/AUT, 2-src PACGA, RETAA/B, BRAA/BLRAA, LDRAA/B
     if (
-        (word & 0xFFFF_FF00) == 0xD503_2300
-        or (word & 0xFFFF_8000) == 0xDAC1_0000
+        (word & 0xFFFF_FF1F) == 0xD503_231F
+        or ((word & 0xFFFF_8000) == 0xDAC1_0000 and ((word >> 10) & 0x3F) <= 0x13)
+        or (word & 0xFFE0_FC00) == 0x9AC0_3000
         or (word & 0xFFFF_FBFF) == 0xD65F_0BFF
         or (word & 0xFEDF_FC00) == 0xD61F_0800
-        or (word & 0xFF60_0C00) == 0xF820_0400
+        or (word & 0xFF60_0400) == 0xF820_0400
     ):
         return "pauth", "PAUTH"
 
@@ -248,13 +249,17 @@ def classify_a64_word(word: int) -> tuple[str | None, str | None]:
     if (word & 0xFFFF_FC00) == 0x1E7E_0000:
         return "jscvt", "FJCVTZS"
 
-    # Scalar FP16 (ARMv8.2-FP16)
-    if (word & 0x5EC0_0000) == 0x1EC0_0000:
+    # Scalar FP16 (ARMv8.2-FP16): 1/2-src, cmp, csel, int<->fp (bit 29=0), 3-src FMADD H, and FCVT Hd, Sn/Dn
+    if (
+        (word & 0x7FC0_0000) == 0x1EC0_0000
+        or (word & 0xFFC0_0000) == 0x1FC0_0000
+        or (word & 0xFFBF_FC00) == 0x1E23_C000
+    ):
         return "fp16_scalar", "FP16_SCALAR"
 
-    # Vector FP16: three-same FP16 (bits[23:21]=010, bits[15:14]=00, bit10=1)
-    # and 2-reg misc FP16 (bits[20:16]=11001, bits[15:10]=1xx100/1xx110, e.g. scvtf/fcvtzs .4h/.8h).
-    if (word & 0x9FE0_C400) == 0x0E40_0400 or (word & 0x9F3F_8C00) == 0x0E39_8800:
+    # Vector FP16: three-same FP16 (bits[22:21]=10, bits[15:14]=00, bit10=1) and
+    # two-reg misc FP16 (bits[22:17]=111100, bit15=1, bits[11:10]=10).
+    if (word & 0x9F60_C400) == 0x0E40_0400 or (word & 0x9F7E_8C00) == 0x0E78_8800:
         return "fp16_vector", "FP16_VECTOR"
 
     # DotProd (ARMv8.2-DotProd)
@@ -326,6 +331,35 @@ def locate_runtime_root(mount_root: Path) -> Path:
     raise FileNotFoundError(f"could not locate RuntimeRoot under {mount_root}")
 
 
+def _scan_macho_slices(fpath: Path, rel: str, *, need_text: bool) -> tuple[list[MachOSliceInfo], bytes | None]:
+    """Load full Mach-O bytes when extracting `__text`, or 32 KiB per-slice headers otherwise."""
+    if need_text:
+        raw = fpath.read_bytes()
+        return parse_macho_slices(raw, rel), raw
+    with fpath.open("rb") as fh:
+        prefix = fh.read(32768)
+        if len(prefix) < 32:
+            return [], None
+        magic_be = struct.unpack_from(">I", prefix, 0)[0]
+        if magic_be not in (FAT_MAGIC, FAT_MAGIC_64):
+            return parse_macho_slices(prefix, rel), None
+        nfat = min(struct.unpack_from(">I", prefix, 4)[0], 16)
+        is_64 = magic_be == FAT_MAGIC_64
+        stride = 32 if is_64 else 20
+        all_slices: list[MachOSliceInfo] = []
+        for idx in range(nfat):
+            entry_off = 8 + idx * stride
+            if entry_off + stride > len(prefix):
+                break
+            if is_64:
+                _ct, _st, off, sz, _align, _res = struct.unpack_from(">IIQQII", prefix, entry_off)
+            else:
+                _ct, _st, off, sz, _align = struct.unpack_from(">IIIII", prefix, entry_off)
+            fh.seek(off)
+            all_slices.extend(parse_macho_slices(fh.read(min(sz, 32768)), rel))
+        return all_slices, None
+
+
 def scan_runtime_root(runtime_root: Path, *, max_macho_files: int = 400) -> dict[str, Any]:
     """Scan an iOS 27+ RuntimeRoot for SystemVersion, Mach-O arch/subtypes, shared cache, and A64 ISA."""
     if not runtime_root.is_dir():
@@ -347,10 +381,9 @@ def scan_runtime_root(runtime_root: Path, *, max_macho_files: int = 400) -> dict
             return
         scanned_paths.add(rel)
         try:
-            raw = fpath.read_bytes()
+            slices, raw = _scan_macho_slices(fpath, rel, need_text=collect_text_isa)
         except OSError:
             return
-        slices = parse_macho_slices(raw, rel)
         if not slices:
             return
         for sl in slices:
@@ -363,6 +396,7 @@ def scan_runtime_root(runtime_root: Path, *, max_macho_files: int = 400) -> dict
                     unaligned_16k_other.append(f"{rel} ({sl.arch_name})")
             if (
                 collect_text_isa
+                and raw is not None
                 and sl.cputype == CPU_TYPE_ARM64
                 and sl.text_fileoff is not None
                 and sl.text_filesize is not None

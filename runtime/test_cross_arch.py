@@ -1056,6 +1056,96 @@ class CrossArchQualificationTests(unittest.TestCase):
                 query_pallas_runtime(platform="ios")
             self.assertEqual(missing_reqs, [])
 
+    def test_stage_f_decoder_mask_regression_and_fat_scan(self) -> None:
+        import plistlib
+
+        from runtime.scan_ios27_arm64 import classify_a64_word, scan_runtime_root
+
+        # Positive decoder regressions covering PAuth, MTE, scalar FP16 (inc. FCVT H<-S/D),
+        # vector FP16 (both a=0/1 3-same and fneg/fabs/scvtf/fcvtzs 2-reg misc), DotProd, Crypto.
+        positive_cases = [
+            (0xD503_245F, "bti"),
+            (0xD503_233F, "pauth"),       # paciasp
+            (0xDAC1_0020, "pauth"),       # pacia x0, x1
+            (0x9AC2_3020, "pauth"),       # pacga x0, x1, x2
+            (0xD71F_0801, "pauth"),       # braa x0, x1
+            (0xD73F_0801, "pauth"),       # blraa x0, x1
+            (0xD61F_081F, "pauth"),       # braaz x0
+            (0xD65F_0FFF, "pauth"),       # retab
+            (0xF820_2C20, "pauth"),       # ldraa x0, [x1, #16]!
+            (0xF8A0_2420, "pauth"),       # ldrab x0, [x1, #16]
+            (0x9AC8_12D6, "mte"),         # irg x22, x22, x8
+            (0xD960_0008, "mte"),         # ldg x8, [x0]
+            (0x1EE1_2802, "fp16_scalar"), # fadd h2, h0, h1
+            (0x1FC1_0C02, "fp16_scalar"), # fmadd h2, h0, h1, h3
+            (0x1E23_C000, "fp16_scalar"), # fcvt h0, s0
+            (0x1E63_C000, "fp16_scalar"), # fcvt h0, d0
+            (0x4E41_1402, "fp16_vector"), # fadd v2.8h, v0.8h, v1.8h
+            (0x4EC1_1402, "fp16_vector"), # fsub v2.8h, v0.8h, v1.8h
+            (0x2E41_3C02, "fp16_vector"), # fdiv v2.4h, v0.4h, v1.4h
+            (0x2EF8_FBBE, "fp16_vector"), # fneg v30.4h, v29.4h
+            (0x6E79_D800, "fp16_vector"), # ucvtf v0.8h, v0.8h
+            (0x6E85_9431, "dotprod"),     # udot v17.4s, v1.16b, v5.16b
+            (0xCE62_8020, "sha512"),      # sha512h q0, q1, v2.2d
+            (0xCE02_0080, "sha3"),        # eor3 v0.16b, v4.16b, v2.16b, v0.16b
+        ]
+        for word, expected in positive_cases:
+            got, _det = classify_a64_word(word)
+            self.assertEqual(got, expected, f"word 0x{word:08x} misclassified as {got!r}")
+
+        negative_words = [
+            0xD503_2300,  # hint with Rt != 31
+            0xDAC1_FC00,  # unallocated pauth 1-src opcode (> 0x13)
+            0x3EC0_0000,  # bit 29 = 1 non-scalar-FP word
+            0x1E22_2820,  # fadd s0, s1, s2
+            0x1E62_2820,  # fadd d0, d1, d2
+            0x4E21_D402,  # fadd v2.4s, v0.4s, v1.4s
+            0x4E61_8402,  # add v2.8h, v0.8h, v1.8h
+            0x6EA0_F802,  # fneg v2.4s, v0.4s
+            0x4E41_1802,  # uzp1 v2.8h, v0.8h, v1.8h
+            0x0EE1_E002,  # pmull v2.1q, v0.1d, v1.1d
+            0x3DC0_0420,  # ldr q0, [x1, #16]
+            0x3CA2_6820,  # str q0, [x1, x2]
+            0x4E28_5820,  # aesd v0.16b, v1.16b
+            0x5E02_4020,  # sha256h q0, q1, v2.4s
+        ]
+        for word in negative_words:
+            got, det = classify_a64_word(word)
+            self.assertIsNone(got, f"false positive for 0x{word:08x}: {got}/{det}")
+
+        # Verify fat Mach-O slices located beyond 32 KiB header prefix are parsed cleanly in header-only mode.
+        with tempfile.TemporaryDirectory(prefix="xsim-fat-scan-") as tmp:
+            root = Path(tmp)
+            (root / "System/Library/CoreServices").mkdir(parents=True)
+            (root / "System/Library/CoreServices/SystemVersion.plist").write_bytes(
+                plistlib.dumps({"ProductVersion": "27.2", "ProductBuildVersion": "24B8117"})
+            )
+            (root / "usr/sbin").mkdir(parents=True)
+            slice0_off = 0x4000
+            slice1_off = 0xC000
+            slice_arm64 = struct.pack(
+                "<IIIIIIII", 0xFEED_FACF, 0x0100_000C, 0, 2, 0, 0, 0, 0
+            ).ljust(0x4000, b"\x00")
+            slice_arm64e = struct.pack(
+                "<IIIIIIII", 0xFEED_FACF, 0x0100_000C, 0x8000_0002, 2, 0, 0, 0, 0
+            ).ljust(0x4000, b"\x00")
+            fat_hdr = (
+                struct.pack(">II", 0xCAFE_BABE, 2)
+                + struct.pack(">IIIII", 0x0100_000C, 0, slice0_off, len(slice_arm64), 14)
+                + struct.pack(">IIIII", 0x0100_000C, 0x8000_0002, slice1_off, len(slice_arm64e), 14)
+            ).ljust(slice0_off, b"\x00")
+            pad_mid = b"\x00" * (slice1_off - slice0_off - len(slice_arm64))
+            (root / "usr/sbin/host_helper").write_bytes(fat_hdr + slice_arm64 + pad_mid + slice_arm64e)
+
+            rep = scan_runtime_root(root, max_macho_files=50)
+            self.assertEqual(rep["arch_counts"], {"arm64": 1, "arm64e": 1})
+            self.assertTrue(rep["arm64e_present"])
+            self.assertFalse(rep["x86_64_present"])
+
+        report_doc = (REPO_ROOT / "docs" / "ios27-arm64-scan.md").read_text(encoding="utf-8")
+        for forbidden_tok in ("/home/" + "sal", "/mnt/" + "DATA", "xsim" + "-linux", "x86" + "sim"):
+            self.assertNotIn(forbidden_tok, report_doc)
+
     def test_arm64_jit_clean_room_layout_and_patch(self) -> None:
         jit_dir = REPO_ROOT / "guest" / "arm64-jit"
         required_files = (
