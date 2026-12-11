@@ -1,0 +1,3127 @@
+diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
+index b234cd26..041c5ba2 100644
+--- a/src/dynarmic/CMakeLists.txt
++++ b/src/dynarmic/CMakeLists.txt
+@@ -19,6 +19,8 @@ add_library(dynarmic
+     common/fp/info.h
+     common/fp/mantissa_util.h
+     common/fp/op.h
++    common/fp/op/FP16Arith.cpp
++    common/fp/op/FP16Arith.h
+     common/fp/op/FPCompare.cpp
+     common/fp/op/FPCompare.h
+     common/fp/op/FPConvert.cpp
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp b/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
+index 450b16d0..ae7c6add 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <array>
+ #include <initializer_list>
++#include <mutex>
+ #include <tuple>
+ #include <utility>
+ 
+@@ -428,4 +429,249 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
+     code.L(skip);
+ }
+ 
++namespace {
++
++template<typename T>
++T ReadViaCallbacks(const A64::UserConfig& conf, A64::VAddr vaddr);
++
++template<>
++u8 ReadViaCallbacks<u8>(const A64::UserConfig& conf, A64::VAddr vaddr) {
++    return conf.callbacks->MemoryRead8(vaddr);
++}
++template<>
++u16 ReadViaCallbacks<u16>(const A64::UserConfig& conf, A64::VAddr vaddr) {
++    return conf.callbacks->MemoryRead16(vaddr);
++}
++template<>
++u32 ReadViaCallbacks<u32>(const A64::UserConfig& conf, A64::VAddr vaddr) {
++    return conf.callbacks->MemoryRead32(vaddr);
++}
++template<>
++u64 ReadViaCallbacks<u64>(const A64::UserConfig& conf, A64::VAddr vaddr) {
++    return conf.callbacks->MemoryRead64(vaddr);
++}
++template<>
++Vector ReadViaCallbacks<Vector>(const A64::UserConfig& conf, A64::VAddr vaddr) {
++    return conf.callbacks->MemoryRead128(vaddr);
++}
++
++template<typename T>
++bool WriteExclusiveViaCallbacks(const A64::UserConfig& conf, A64::VAddr vaddr, T value, T expected);
++
++template<>
++bool WriteExclusiveViaCallbacks<u8>(const A64::UserConfig& conf, A64::VAddr vaddr, u8 value, u8 expected) {
++    return conf.callbacks->MemoryWriteExclusive8(vaddr, value, expected);
++}
++template<>
++bool WriteExclusiveViaCallbacks<u16>(const A64::UserConfig& conf, A64::VAddr vaddr, u16 value, u16 expected) {
++    return conf.callbacks->MemoryWriteExclusive16(vaddr, value, expected);
++}
++template<>
++bool WriteExclusiveViaCallbacks<u32>(const A64::UserConfig& conf, A64::VAddr vaddr, u32 value, u32 expected) {
++    return conf.callbacks->MemoryWriteExclusive32(vaddr, value, expected);
++}
++template<>
++bool WriteExclusiveViaCallbacks<u64>(const A64::UserConfig& conf, A64::VAddr vaddr, u64 value, u64 expected) {
++    return conf.callbacks->MemoryWriteExclusive64(vaddr, value, expected);
++}
++template<>
++bool WriteExclusiveViaCallbacks<Vector>(const A64::UserConfig& conf, A64::VAddr vaddr, Vector value, Vector expected) {
++    return conf.callbacks->MemoryWriteExclusive128(vaddr, value, expected);
++}
++
++template<typename T>
++void WriteViaCallbacks(const A64::UserConfig& conf, A64::VAddr vaddr, T value);
++
++template<>
++void WriteViaCallbacks<u8>(const A64::UserConfig& conf, A64::VAddr vaddr, u8 value) {
++    conf.callbacks->MemoryWrite8(vaddr, value);
++}
++template<>
++void WriteViaCallbacks<u16>(const A64::UserConfig& conf, A64::VAddr vaddr, u16 value) {
++    conf.callbacks->MemoryWrite16(vaddr, value);
++}
++template<>
++void WriteViaCallbacks<u32>(const A64::UserConfig& conf, A64::VAddr vaddr, u32 value) {
++    conf.callbacks->MemoryWrite32(vaddr, value);
++}
++template<>
++void WriteViaCallbacks<u64>(const A64::UserConfig& conf, A64::VAddr vaddr, u64 value) {
++    conf.callbacks->MemoryWrite64(vaddr, value);
++}
++template<>
++void WriteViaCallbacks<Vector>(const A64::UserConfig& conf, A64::VAddr vaddr, Vector value) {
++    conf.callbacks->MemoryWrite128(vaddr, value);
++}
++
++std::mutex g_atomic_fallback_mutex;
++
++template<typename T>
++T HostAtomicCasHelper(const A64::UserConfig& conf, A64::VAddr vaddr, T cmp, T desired) {
++    for (int uncontended_tries = 0; uncontended_tries < 8; ++uncontended_tries) {
++        const T cur = ReadViaCallbacks<T>(conf, vaddr);
++        if (cur != cmp) {
++            return cur;
++        }
++        if (WriteExclusiveViaCallbacks<T>(conf, vaddr, desired, cmp)) {
++            if (conf.global_monitor) {
++                conf.global_monitor->Clear();
++            }
++            return cur;
++        }
++        const T after = ReadViaCallbacks<T>(conf, vaddr);
++        if (after != cmp) {
++            return after;
++        }
++    }
++    std::lock_guard lock(g_atomic_fallback_mutex);
++    const T cur = ReadViaCallbacks<T>(conf, vaddr);
++    if (cur == cmp) {
++        WriteViaCallbacks<T>(conf, vaddr, desired);
++        if (conf.global_monitor) {
++            conf.global_monitor->Clear();
++        }
++    }
++    return cur;
++}
++
++template<typename T>
++T ComputeRmwValue(T old_val, T arg, u8 op) {
++    using SignedT = std::make_signed_t<T>;
++    switch (op) {
++    case 0:  // Add
++        return static_cast<T>(old_val + arg);
++    case 1:  // Clr
++        return static_cast<T>(old_val & static_cast<T>(~arg));
++    case 2:  // Eor
++        return static_cast<T>(old_val ^ arg);
++    case 3:  // Set
++        return static_cast<T>(old_val | arg);
++    case 4:  // SMax
++        return static_cast<SignedT>(old_val) > static_cast<SignedT>(arg) ? old_val : arg;
++    case 5:  // SMin
++        return static_cast<SignedT>(old_val) < static_cast<SignedT>(arg) ? old_val : arg;
++    case 6:  // UMax
++        return old_val > arg ? old_val : arg;
++    case 7:  // UMin
++        return old_val < arg ? old_val : arg;
++    case 8:  // Swp
++    default:
++        return arg;
++    }
++}
++
++template<typename T>
++T HostAtomicRmwHelper(const A64::UserConfig& conf, A64::VAddr vaddr, T arg, u8 op) {
++    for (int uncontended_tries = 0; uncontended_tries < 16; ++uncontended_tries) {
++        const T old_val = ReadViaCallbacks<T>(conf, vaddr);
++        const T next_val = ComputeRmwValue<T>(old_val, arg, op);
++        if (WriteExclusiveViaCallbacks<T>(conf, vaddr, next_val, old_val)) {
++            if (conf.global_monitor) {
++                conf.global_monitor->Clear();
++            }
++            return old_val;
++        }
++    }
++    std::lock_guard lock(g_atomic_fallback_mutex);
++    const T old_val = ReadViaCallbacks<T>(conf, vaddr);
++    WriteViaCallbacks<T>(conf, vaddr, ComputeRmwValue<T>(old_val, arg, op));
++    if (conf.global_monitor) {
++        conf.global_monitor->Clear();
++    }
++    return old_val;
++}
++
++template<typename T>
++void EmitScalarCas(BlockOfCode& code, A64EmitContext& ctx, IR::Inst* inst, const A64::UserConfig& conf) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    ctx.reg_alloc.HostCall(inst, {}, args[1], args[2], args[3]);
++    code.mov(code.ABI_PARAM1, reinterpret_cast<u64>(&conf));
++    code.mfence();
++    code.CallFunction(&HostAtomicCasHelper<T>);
++    code.mfence();
++}
++
++template<typename T>
++void EmitScalarRmw(BlockOfCode& code, A64EmitContext& ctx, IR::Inst* inst, const A64::UserConfig& conf) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const u8 op = args[3].GetImmediateU8();
++    ctx.reg_alloc.HostCall(inst, {}, args[1], args[2]);
++    code.mov(code.ABI_PARAM1, reinterpret_cast<u64>(&conf));
++    code.mov(code.ABI_PARAM4.cvt32(), op);
++    code.mfence();
++    code.CallFunction(&HostAtomicRmwHelper<T>);
++    code.mfence();
++}
++
++}  // namespace
++
++void A64EmitX64::EmitA64AtomicCAS8(A64EmitContext& ctx, IR::Inst* inst) {
++    EmitScalarCas<u8>(code, ctx, inst, conf);
++    EmitCheckMemoryAbort(ctx, inst);
++}
++
++void A64EmitX64::EmitA64AtomicCAS16(A64EmitContext& ctx, IR::Inst* inst) {
++    EmitScalarCas<u16>(code, ctx, inst, conf);
++    EmitCheckMemoryAbort(ctx, inst);
++}
++
++void A64EmitX64::EmitA64AtomicCAS32(A64EmitContext& ctx, IR::Inst* inst) {
++    EmitScalarCas<u32>(code, ctx, inst, conf);
++    EmitCheckMemoryAbort(ctx, inst);
++}
++
++void A64EmitX64::EmitA64AtomicCAS64(A64EmitContext& ctx, IR::Inst* inst) {
++    EmitScalarCas<u64>(code, ctx, inst, conf);
++    EmitCheckMemoryAbort(ctx, inst);
++}
++
++void A64EmitX64::EmitA64AtomicCAS128(A64EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
++    ctx.reg_alloc.Use(args[1], ABI_PARAM2);
++    ctx.reg_alloc.Use(args[2], HostLoc::XMM1);
++    ctx.reg_alloc.Use(args[3], HostLoc::XMM2);
++    ctx.reg_alloc.EndOfAllocScope();
++    ctx.reg_alloc.HostCall(nullptr);
++
++    code.mov(code.ABI_PARAM1, reinterpret_cast<u64>(&conf));
++    ctx.reg_alloc.AllocStackSpace(48 + ABI_SHADOW_SPACE);
++    code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE + 0]);
++    code.lea(code.ABI_PARAM4, ptr[rsp + ABI_SHADOW_SPACE + 16]);
++    code.lea(code.ABI_PARAM5, ptr[rsp + ABI_SHADOW_SPACE + 32]);
++    code.movups(xword[code.ABI_PARAM4], xmm1);
++    code.movups(xword[code.ABI_PARAM5], xmm2);
++    code.mfence();
++    code.CallLambda(
++        [](const A64::UserConfig& conf, A64::VAddr vaddr, Vector& out, const Vector& cmp, const Vector& desired) {
++            out = HostAtomicCasHelper<Vector>(conf, vaddr, cmp, desired);
++        });
++    code.mfence();
++    code.movups(result, xword[rsp + ABI_SHADOW_SPACE + 0]);
++    ctx.reg_alloc.ReleaseStackSpace(48 + ABI_SHADOW_SPACE);
++
++    ctx.reg_alloc.DefineValue(inst, result);
++    EmitCheckMemoryAbort(ctx, inst);
++}
++
++void A64EmitX64::EmitA64AtomicRMW8(A64EmitContext& ctx, IR::Inst* inst) {
++    EmitScalarRmw<u8>(code, ctx, inst, conf);
++    EmitCheckMemoryAbort(ctx, inst);
++}
++
++void A64EmitX64::EmitA64AtomicRMW16(A64EmitContext& ctx, IR::Inst* inst) {
++    EmitScalarRmw<u16>(code, ctx, inst, conf);
++    EmitCheckMemoryAbort(ctx, inst);
++}
++
++void A64EmitX64::EmitA64AtomicRMW32(A64EmitContext& ctx, IR::Inst* inst) {
++    EmitScalarRmw<u32>(code, ctx, inst, conf);
++    EmitCheckMemoryAbort(ctx, inst);
++}
++
++void A64EmitX64::EmitA64AtomicRMW64(A64EmitContext& ctx, IR::Inst* inst) {
++    EmitScalarRmw<u64>(code, ctx, inst, conf);
++    EmitCheckMemoryAbort(ctx, inst);
++}
++
+ }  // namespace Dynarmic::Backend::X64
+diff --git a/src/dynarmic/backend/x64/emit_x64_floating_point.cpp b/src/dynarmic/backend/x64/emit_x64_floating_point.cpp
+index 182c8875..8b3a4349 100644
+--- a/src/dynarmic/backend/x64/emit_x64_floating_point.cpp
++++ b/src/dynarmic/backend/x64/emit_x64_floating_point.cpp
+@@ -2131,4 +2131,114 @@ void EmitX64::EmitFPFixedU64ToSingle(EmitContext& ctx, IR::Inst* inst) {
+ 
+     ctx.reg_alloc.DefineValue(inst, result);
+ }
++
++namespace {
++
++u32 FPCompare16QuietHelper(u16 a, u16 b, u32 fpcr_raw, FP::FPSR& fpsr) {
++    return FP::FPCompare16(a, b, false, FP::FPCR{fpcr_raw}, fpsr);
++}
++
++u32 FPCompare16SignalingHelper(u16 a, u16 b, u32 fpcr_raw, FP::FPSR& fpsr) {
++    return FP::FPCompare16(a, b, true, FP::FPCR{fpcr_raw}, fpsr);
++}
++
++template<auto Fn>
++void EmitBinaryFP16HostCall(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    ctx.reg_alloc.HostCall(inst, args[0], args[1]);
++    code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
++    code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
++    code.CallFunction(Fn);
++}
++
++template<auto Fn>
++void EmitFixedToHalfHostCall(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const size_t fbits = args[1].GetImmediateU8();
++    ctx.reg_alloc.HostCall(inst, args[0]);
++    code.mov(code.ABI_PARAM2, fbits);
++    code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
++    code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
++    code.CallFunction(Fn);
++}
++
++}  // namespace
++
++void EmitX64::EmitFPAdd16(EmitContext& ctx, IR::Inst* inst) {
++    EmitBinaryFP16HostCall<&FP::FPAdd16>(code, ctx, inst);
++}
++
++void EmitX64::EmitFPSub16(EmitContext& ctx, IR::Inst* inst) {
++    EmitBinaryFP16HostCall<&FP::FPSub16>(code, ctx, inst);
++}
++
++void EmitX64::EmitFPMul16(EmitContext& ctx, IR::Inst* inst) {
++    EmitBinaryFP16HostCall<&FP::FPMul16>(code, ctx, inst);
++}
++
++void EmitX64::EmitFPMulX16(EmitContext& ctx, IR::Inst* inst) {
++    EmitBinaryFP16HostCall<&FP::FPMulX16>(code, ctx, inst);
++}
++
++void EmitX64::EmitFPDiv16(EmitContext& ctx, IR::Inst* inst) {
++    EmitBinaryFP16HostCall<&FP::FPDiv16>(code, ctx, inst);
++}
++
++void EmitX64::EmitFPSqrt16(EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    ctx.reg_alloc.HostCall(inst, args[0]);
++    code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
++    code.lea(code.ABI_PARAM3, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
++    code.CallFunction(&FP::FPSqrt16);
++}
++
++void EmitX64::EmitFPMax16(EmitContext& ctx, IR::Inst* inst) {
++    EmitBinaryFP16HostCall<&FP::FPMax16>(code, ctx, inst);
++}
++
++void EmitX64::EmitFPMin16(EmitContext& ctx, IR::Inst* inst) {
++    EmitBinaryFP16HostCall<&FP::FPMin16>(code, ctx, inst);
++}
++
++void EmitX64::EmitFPMaxNumeric16(EmitContext& ctx, IR::Inst* inst) {
++    EmitBinaryFP16HostCall<&FP::FPMaxNumeric16>(code, ctx, inst);
++}
++
++void EmitX64::EmitFPMinNumeric16(EmitContext& ctx, IR::Inst* inst) {
++    EmitBinaryFP16HostCall<&FP::FPMinNumeric16>(code, ctx, inst);
++}
++
++void EmitX64::EmitFPCompare16(EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const bool exc_on_qnan = args[2].GetImmediateU1();
++    ctx.reg_alloc.HostCall(inst, args[0], args[1]);
++    code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
++    code.lea(code.ABI_PARAM4, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
++    code.CallFunction(exc_on_qnan ? &FPCompare16SignalingHelper : &FPCompare16QuietHelper);
++}
++
++void EmitX64::EmitFPFixedS32ToHalf(EmitContext& ctx, IR::Inst* inst) {
++    EmitFixedToHalfHostCall<&FP::FPFixedS32ToHalf>(code, ctx, inst);
++}
++
++void EmitX64::EmitFPFixedU32ToHalf(EmitContext& ctx, IR::Inst* inst) {
++    EmitFixedToHalfHostCall<&FP::FPFixedU32ToHalf>(code, ctx, inst);
++}
++
++void EmitX64::EmitFPFixedS64ToHalf(EmitContext& ctx, IR::Inst* inst) {
++    EmitFixedToHalfHostCall<&FP::FPFixedS64ToHalf>(code, ctx, inst);
++}
++
++void EmitX64::EmitFPFixedU64ToHalf(EmitContext& ctx, IR::Inst* inst) {
++    EmitFixedToHalfHostCall<&FP::FPFixedU64ToHalf>(code, ctx, inst);
++}
++
++void EmitX64::EmitFPToFixedJS_F64_S32(EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    ctx.reg_alloc.HostCall(inst, args[0]);
++    code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
++    code.lea(code.ABI_PARAM3, code.ptr[code.r15 + code.GetJitStateInfo().offsetof_fpsr_exc]);
++    code.CallFunction(&FP::FPToFixedJS_F64_S32);
++}
++
+ }  // namespace Dynarmic::Backend::X64
+diff --git a/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp b/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp
+index b8aa3eb6..693c3b96 100644
+--- a/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp
++++ b/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp
+@@ -2179,4 +2179,159 @@ void EmitX64::EmitFPVectorToUnsignedFixed64(EmitContext& ctx, IR::Inst* inst) {
+     EmitFPVectorToFixed<64, true>(code, ctx, inst);
+ }
+ 
++namespace {
++
++template<bool unsigned_>
++void EmitFPVectorFromFixed16Impl(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
++    const size_t fbits = inst->GetArg(1).GetU8();
++    using fbits_list = mp::lift_sequence<std::make_index_sequence<17>>;
++    static const auto lut = Common::GenerateLookupTableFromList(
++        []<typename I>(I) {
++            return std::pair{
++                mp::get<0, I>::value,
++                Common::FptrCast(
++                    [](VectorArray<u16>& output, const VectorArray<u16>& input, FP::FPCR fpcr, FP::FPSR& fpsr) {
++                        constexpr size_t fb = mp::get<0, I>::value;
++                        for (size_t i = 0; i < output.size(); ++i) {
++                            if constexpr (unsigned_) {
++                                output[i] = FP::FPFixedU32ToHalf(static_cast<u32>(input[i]), fb, fpcr, fpsr);
++                            } else {
++                                output[i] = FP::FPFixedS32ToHalf(static_cast<u32>(static_cast<s32>(static_cast<s16>(input[i]))), fb, fpcr, fpsr);
++                            }
++                        }
++                    })};
++        },
++        mp::cartesian_product<fbits_list>{});
++    EmitTwoOpFallback<3>(code, ctx, inst, lut.at(fbits));
++}
++
++}  // namespace
++
++void EmitX64::EmitFPVectorAdd16(EmitContext& ctx, IR::Inst* inst) {
++    EmitThreeOpFallback(code, ctx, inst, [](VectorArray<u16>& out, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
++        for (size_t i = 0; i < out.size(); ++i) {
++            out[i] = FP::FPAdd16(a[i], b[i], fpcr, fpsr);
++        }
++    });
++}
++
++void EmitX64::EmitFPVectorSub16(EmitContext& ctx, IR::Inst* inst) {
++    EmitThreeOpFallback(code, ctx, inst, [](VectorArray<u16>& out, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
++        for (size_t i = 0; i < out.size(); ++i) {
++            out[i] = FP::FPSub16(a[i], b[i], fpcr, fpsr);
++        }
++    });
++}
++
++void EmitX64::EmitFPVectorMul16(EmitContext& ctx, IR::Inst* inst) {
++    EmitThreeOpFallback(code, ctx, inst, [](VectorArray<u16>& out, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
++        for (size_t i = 0; i < out.size(); ++i) {
++            out[i] = FP::FPMul16(a[i], b[i], fpcr, fpsr);
++        }
++    });
++}
++
++void EmitX64::EmitFPVectorMulX16(EmitContext& ctx, IR::Inst* inst) {
++    EmitThreeOpFallback(code, ctx, inst, [](VectorArray<u16>& out, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
++        for (size_t i = 0; i < out.size(); ++i) {
++            out[i] = FP::FPMulX16(a[i], b[i], fpcr, fpsr);
++        }
++    });
++}
++
++void EmitX64::EmitFPVectorDiv16(EmitContext& ctx, IR::Inst* inst) {
++    EmitThreeOpFallback(code, ctx, inst, [](VectorArray<u16>& out, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
++        for (size_t i = 0; i < out.size(); ++i) {
++            out[i] = FP::FPDiv16(a[i], b[i], fpcr, fpsr);
++        }
++    });
++}
++
++void EmitX64::EmitFPVectorSqrt16(EmitContext& ctx, IR::Inst* inst) {
++    EmitTwoOpFallback<1>(code, ctx, inst, [](VectorArray<u16>& out, const VectorArray<u16>& a, FP::FPCR fpcr, FP::FPSR& fpsr) {
++        for (size_t i = 0; i < out.size(); ++i) {
++            out[i] = FP::FPSqrt16(a[i], fpcr, fpsr);
++        }
++    });
++}
++
++void EmitX64::EmitFPVectorMax16(EmitContext& ctx, IR::Inst* inst) {
++    EmitThreeOpFallback(code, ctx, inst, [](VectorArray<u16>& out, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
++        for (size_t i = 0; i < out.size(); ++i) {
++            out[i] = FP::FPMax16(a[i], b[i], fpcr, fpsr);
++        }
++    });
++}
++
++void EmitX64::EmitFPVectorMin16(EmitContext& ctx, IR::Inst* inst) {
++    EmitThreeOpFallback(code, ctx, inst, [](VectorArray<u16>& out, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
++        for (size_t i = 0; i < out.size(); ++i) {
++            out[i] = FP::FPMin16(a[i], b[i], fpcr, fpsr);
++        }
++    });
++}
++
++void EmitX64::EmitFPVectorMaxNumeric16(EmitContext& ctx, IR::Inst* inst) {
++    EmitThreeOpFallback(code, ctx, inst, [](VectorArray<u16>& out, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
++        for (size_t i = 0; i < out.size(); ++i) {
++            out[i] = FP::FPMaxNumeric16(a[i], b[i], fpcr, fpsr);
++        }
++    });
++}
++
++void EmitX64::EmitFPVectorMinNumeric16(EmitContext& ctx, IR::Inst* inst) {
++    EmitThreeOpFallback(code, ctx, inst, [](VectorArray<u16>& out, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
++        for (size_t i = 0; i < out.size(); ++i) {
++            out[i] = FP::FPMinNumeric16(a[i], b[i], fpcr, fpsr);
++        }
++    });
++}
++
++void EmitX64::EmitFPVectorGreater16(EmitContext& ctx, IR::Inst* inst) {
++    EmitThreeOpFallback(code, ctx, inst, [](VectorArray<u16>& out, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
++        for (size_t i = 0; i < out.size(); ++i) {
++            out[i] = (FP::FPCompare16(a[i], b[i], true, fpcr, fpsr) == 0x0100u) ? 0xFFFFu : 0u;
++        }
++    });
++}
++
++void EmitX64::EmitFPVectorGreaterEqual16(EmitContext& ctx, IR::Inst* inst) {
++    EmitThreeOpFallback(code, ctx, inst, [](VectorArray<u16>& out, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
++        for (size_t i = 0; i < out.size(); ++i) {
++            const u32 flags = FP::FPCompare16(a[i], b[i], true, fpcr, fpsr);
++            out[i] = (flags == 0x0100u || flags == 0x4100u) ? 0xFFFFu : 0u;
++        }
++    });
++}
++
++void EmitX64::EmitFPVectorPairedAdd16(EmitContext& ctx, IR::Inst* inst) {
++    EmitThreeOpFallback(code, ctx, inst, [](VectorArray<u16>& out, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
++        for (size_t i = 0; i < 4; ++i) {
++            out[i] = FP::FPAdd16(a[2 * i], a[2 * i + 1], fpcr, fpsr);
++            out[4 + i] = FP::FPAdd16(b[2 * i], b[2 * i + 1], fpcr, fpsr);
++        }
++    });
++}
++
++void EmitX64::EmitFPVectorPairedAddLower16(EmitContext& ctx, IR::Inst* inst) {
++    EmitThreeOpFallback(code, ctx, inst, [](VectorArray<u16>& out, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
++        out[0] = FP::FPAdd16(a[0], a[1], fpcr, fpsr);
++        out[1] = FP::FPAdd16(a[2], a[3], fpcr, fpsr);
++        out[2] = FP::FPAdd16(b[0], b[1], fpcr, fpsr);
++        out[3] = FP::FPAdd16(b[2], b[3], fpcr, fpsr);
++        out[4] = 0;
++        out[5] = 0;
++        out[6] = 0;
++        out[7] = 0;
++    });
++}
++
++void EmitX64::EmitFPVectorFromSignedFixed16(EmitContext& ctx, IR::Inst* inst) {
++    EmitFPVectorFromFixed16Impl<false>(code, ctx, inst);
++}
++
++void EmitX64::EmitFPVectorFromUnsignedFixed16(EmitContext& ctx, IR::Inst* inst) {
++    EmitFPVectorFromFixed16Impl<true>(code, ctx, inst);
++}
++
+ }  // namespace Dynarmic::Backend::X64
+diff --git a/src/dynarmic/common/fp/op.h b/src/dynarmic/common/fp/op.h
+index b30ff39c..26fecda9 100644
+--- a/src/dynarmic/common/fp/op.h
++++ b/src/dynarmic/common/fp/op.h
+@@ -5,6 +5,7 @@
+ 
+ #pragma once
+ 
++#include "dynarmic/common/fp/op/FP16Arith.h"
+ #include "dynarmic/common/fp/op/FPCompare.h"
+ #include "dynarmic/common/fp/op/FPConvert.h"
+ #include "dynarmic/common/fp/op/FPMulAdd.h"
+diff --git a/src/dynarmic/common/fp/op/FP16Arith.cpp b/src/dynarmic/common/fp/op/FP16Arith.cpp
+new file mode 100644
+index 00000000..20c9ea45
+--- /dev/null
++++ b/src/dynarmic/common/fp/op/FP16Arith.cpp
+@@ -0,0 +1,381 @@
++/* Clean-room IEEE-754 binary16 & ARMv8.3 FJCVTZS implementation.
++ * SPDX-License-Identifier: 0BSD
++ */
++
++#include "dynarmic/common/fp/op/FP16Arith.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++
++#include <mcl/bit/bit_field.hpp>
++#include <mcl/stdint.hpp>
++
++#include "dynarmic/common/fp/info.h"
++#include "dynarmic/common/fp/op/FPCompare.h"
++#include "dynarmic/common/fp/op/FPConvert.h"
++#include "dynarmic/common/fp/process_exception.h"
++#include "dynarmic/common/fp/process_nan.h"
++#include "dynarmic/common/fp/unpacked.h"
++
++namespace Dynarmic::FP {
++namespace {
++
++double UnpackedToExactDouble(const FPUnpacked& val) {
++    const double mag = std::ldexp(static_cast<double>(val.mantissa), val.exponent - static_cast<int>(normalized_point_position));
++    return val.sign ? -mag : mag;
++}
++
++FPUnpacked DoubleToNormalizedWithSticky(bool sign, double abs_val) {
++    if (abs_val == 0.0) {
++        return {sign, 0, 0};
++    }
++    int exp2 = 0;
++    const double norm = std::frexp(abs_val, &exp2);  // norm in [0.5, 1.0)
++    // Scale so bit 62 sits at 2^0: mant = norm * 2^63, exponent = exp2 - 1? Wait:
++    // val = mant / 2^62 * 2^exponent = (norm * 2^63) / 2^62 * 2^(exp2 - 1) = 2*norm * 2^(exp2-1) = norm * 2^exp2.
++    const double scaled = std::ldexp(norm, 63);
++    const u64 int_mant = static_cast<u64>(scaled);
++    return {sign, exp2 - 1, int_mant};
++}
++
++// Convert exact mathematical value of an IEEE binary64 quotient or sqrt result into normalized
++// FPUnpacked, setting sticky LSB if exactness check indicates remainder != 0.
++u16 RoundExactDoubleToHalf(bool sign, double abs_val, bool force_inexact, FPCR fpcr, FPSR& fpsr) {
++    if (abs_val == 0.0) {
++        return FPInfo<u16>::Zero(sign);
++    }
++    if (std::isinf(abs_val)) {
++        FPProcessException(FPExc::Overflow, fpcr, fpsr);
++        FPProcessException(FPExc::Inexact, fpcr, fpsr);
++        return FPInfo<u16>::Infinity(sign);
++    }
++    FPUnpacked unpacked = DoubleToNormalizedWithSticky(sign, abs_val);
++    if (force_inexact) {
++        unpacked.mantissa |= 1ULL;
++    }
++    return FPRound<u16>(unpacked, fpcr, fpcr.RMode(), fpsr);
++}
++
++u16 SelectDefaultZeroSign(bool sign_a, bool sign_b, FPCR fpcr) {
++    if (sign_a == sign_b) {
++        return FPInfo<u16>::Zero(sign_a);
++    }
++    return FPInfo<u16>::Zero(fpcr.RMode() == RoundingMode::TowardsMinusInfinity);
++}
++
++}  // namespace
++
++u16 FPAdd16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr) {
++    const auto [type1, sign1, val1] = FPUnpack(a, fpcr, fpsr);
++    const auto [type2, sign2, val2] = FPUnpack(b, fpcr, fpsr);
++    if (auto nan = FPProcessNaNs(type1, type2, a, b, fpcr, fpsr)) {
++        return *nan;
++    }
++    const bool inf1 = type1 == FPType::Infinity;
++    const bool inf2 = type2 == FPType::Infinity;
++    if (inf1 && inf2) {
++        if (sign1 != sign2) {
++            FPProcessException(FPExc::InvalidOp, fpcr, fpsr);
++            return FPInfo<u16>::DefaultNaN();
++        }
++        return FPInfo<u16>::Infinity(sign1);
++    }
++    if (inf1 || inf2) {
++        return FPInfo<u16>::Infinity(inf1 ? sign1 : sign2);
++    }
++    if (type1 == FPType::Zero && type2 == FPType::Zero) {
++        return SelectDefaultZeroSign(sign1, sign2, fpcr);
++    }
++    const double sum = UnpackedToExactDouble(val1) + UnpackedToExactDouble(val2);
++    if (sum == 0.0) {
++        return FPInfo<u16>::Zero(fpcr.RMode() == RoundingMode::TowardsMinusInfinity);
++    }
++    return RoundExactDoubleToHalf(sum < 0.0, std::fabs(sum), false, fpcr, fpsr);
++}
++
++u16 FPSub16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr) {
++    return FPAdd16(a, static_cast<u16>(b ^ 0x8000u), fpcr, fpsr);
++}
++
++u16 FPMul16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr) {
++    const auto [type1, sign1, val1] = FPUnpack(a, fpcr, fpsr);
++    const auto [type2, sign2, val2] = FPUnpack(b, fpcr, fpsr);
++    if (auto nan = FPProcessNaNs(type1, type2, a, b, fpcr, fpsr)) {
++        return *nan;
++    }
++    const bool res_sign = sign1 != sign2;
++    const bool inf1 = type1 == FPType::Infinity;
++    const bool inf2 = type2 == FPType::Infinity;
++    const bool zero1 = type1 == FPType::Zero;
++    const bool zero2 = type2 == FPType::Zero;
++    if ((inf1 && zero2) || (zero1 && inf2)) {
++        FPProcessException(FPExc::InvalidOp, fpcr, fpsr);
++        return FPInfo<u16>::DefaultNaN();
++    }
++    if (inf1 || inf2) {
++        return FPInfo<u16>::Infinity(res_sign);
++    }
++    if (zero1 || zero2) {
++        return FPInfo<u16>::Zero(res_sign);
++    }
++    const double prod = UnpackedToExactDouble(val1) * UnpackedToExactDouble(val2);
++    return RoundExactDoubleToHalf(res_sign, std::fabs(prod), false, fpcr, fpsr);
++}
++
++u16 FPMulX16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr) {
++    const auto [type1, sign1, val1] = FPUnpack(a, fpcr, fpsr);
++    const auto [type2, sign2, val2] = FPUnpack(b, fpcr, fpsr);
++    if (auto nan = FPProcessNaNs(type1, type2, a, b, fpcr, fpsr)) {
++        return *nan;
++    }
++    const bool res_sign = sign1 != sign2;
++    const bool inf1 = type1 == FPType::Infinity;
++    const bool inf2 = type2 == FPType::Infinity;
++    const bool zero1 = type1 == FPType::Zero;
++    const bool zero2 = type2 == FPType::Zero;
++    if ((inf1 && zero2) || (zero1 && inf2)) {
++        // ARM FMULX: 0 * Inf returns +/- 2.0 without InvalidOp exception.
++        return static_cast<u16>(0x4000u | (res_sign ? 0x8000u : 0u));
++    }
++    if (inf1 || inf2) {
++        return FPInfo<u16>::Infinity(res_sign);
++    }
++    if (zero1 || zero2) {
++        return FPInfo<u16>::Zero(res_sign);
++    }
++    const double prod = UnpackedToExactDouble(val1) * UnpackedToExactDouble(val2);
++    return RoundExactDoubleToHalf(res_sign, std::fabs(prod), false, fpcr, fpsr);
++}
++
++u16 FPDiv16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr) {
++    const auto [type1, sign1, val1] = FPUnpack(a, fpcr, fpsr);
++    const auto [type2, sign2, val2] = FPUnpack(b, fpcr, fpsr);
++    if (auto nan = FPProcessNaNs(type1, type2, a, b, fpcr, fpsr)) {
++        return *nan;
++    }
++    const bool res_sign = sign1 != sign2;
++    const bool inf1 = type1 == FPType::Infinity;
++    const bool inf2 = type2 == FPType::Infinity;
++    const bool zero1 = type1 == FPType::Zero;
++    const bool zero2 = type2 == FPType::Zero;
++    if ((inf1 && inf2) || (zero1 && zero2)) {
++        FPProcessException(FPExc::InvalidOp, fpcr, fpsr);
++        return FPInfo<u16>::DefaultNaN();
++    }
++    if (inf1 || zero2) {
++        if (zero2) {
++            FPProcessException(FPExc::DivideByZero, fpcr, fpsr);
++        }
++        return FPInfo<u16>::Infinity(res_sign);
++    }
++    if (zero1 || inf2) {
++        return FPInfo<u16>::Zero(res_sign);
++    }
++    const double d1 = std::fabs(UnpackedToExactDouble(val1));
++    const double d2 = std::fabs(UnpackedToExactDouble(val2));
++    const double quot = d1 / d2;
++    const bool inexact = (quot * d2 != d1);
++    return RoundExactDoubleToHalf(res_sign, quot, inexact, fpcr, fpsr);
++}
++
++u16 FPSqrt16(u16 a, FPCR fpcr, FPSR& fpsr) {
++    const auto [type1, sign1, val1] = FPUnpack(a, fpcr, fpsr);
++    if (type1 == FPType::SNaN || type1 == FPType::QNaN) {
++        return FPProcessNaN(type1, a, fpcr, fpsr);
++    }
++    if (type1 == FPType::Zero) {
++        return FPInfo<u16>::Zero(sign1);
++    }
++    if (sign1) {
++        FPProcessException(FPExc::InvalidOp, fpcr, fpsr);
++        return FPInfo<u16>::DefaultNaN();
++    }
++    if (type1 == FPType::Infinity) {
++        return FPInfo<u16>::Infinity(false);
++    }
++    const double d1 = UnpackedToExactDouble(val1);
++    const double root = std::sqrt(d1);
++    const bool inexact = (root * root != d1);
++    return RoundExactDoubleToHalf(false, root, inexact, fpcr, fpsr);
++}
++
++u16 FPMax16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr) {
++    const auto [type1, sign1, val1] = FPUnpack(a, fpcr, fpsr);
++    const auto [type2, sign2, val2] = FPUnpack(b, fpcr, fpsr);
++    if (auto nan = FPProcessNaNs(type1, type2, a, b, fpcr, fpsr)) {
++        return *nan;
++    }
++    if (type1 == FPType::Zero && type2 == FPType::Zero) {
++        return FPInfo<u16>::Zero(sign1 && sign2);
++    }
++    return UnpackedToExactDouble(val1) > UnpackedToExactDouble(val2)
++             ? (type1 == FPType::Zero ? FPInfo<u16>::Zero(sign1) : a)
++             : (type2 == FPType::Zero ? FPInfo<u16>::Zero(sign2) : b);
++}
++
++u16 FPMin16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr) {
++    const auto [type1, sign1, val1] = FPUnpack(a, fpcr, fpsr);
++    const auto [type2, sign2, val2] = FPUnpack(b, fpcr, fpsr);
++    if (auto nan = FPProcessNaNs(type1, type2, a, b, fpcr, fpsr)) {
++        return *nan;
++    }
++    if (type1 == FPType::Zero && type2 == FPType::Zero) {
++        return FPInfo<u16>::Zero(sign1 || sign2);
++    }
++    return UnpackedToExactDouble(val1) < UnpackedToExactDouble(val2)
++             ? (type1 == FPType::Zero ? FPInfo<u16>::Zero(sign1) : a)
++             : (type2 == FPType::Zero ? FPInfo<u16>::Zero(sign2) : b);
++}
++
++u16 FPMaxNumeric16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr) {
++    const auto [type1, sign1, val1] = FPUnpack(a, fpcr, fpsr);
++    const auto [type2, sign2, val2] = FPUnpack(b, fpcr, fpsr);
++    const bool nan1 = type1 == FPType::QNaN || type1 == FPType::SNaN;
++    const bool nan2 = type2 == FPType::QNaN || type2 == FPType::SNaN;
++    if (type1 == FPType::QNaN && !nan2) {
++        return type2 == FPType::Zero ? FPInfo<u16>::Zero(sign2) : b;
++    }
++    if (!nan1 && type2 == FPType::QNaN) {
++        return type1 == FPType::Zero ? FPInfo<u16>::Zero(sign1) : a;
++    }
++    if (auto nan = FPProcessNaNs(type1, type2, a, b, fpcr, fpsr)) {
++        return *nan;
++    }
++    return FPMax16(a, b, fpcr, fpsr);
++}
++
++u16 FPMinNumeric16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr) {
++    const auto [type1, sign1, val1] = FPUnpack(a, fpcr, fpsr);
++    const auto [type2, sign2, val2] = FPUnpack(b, fpcr, fpsr);
++    const bool nan1 = type1 == FPType::QNaN || type1 == FPType::SNaN;
++    const bool nan2 = type2 == FPType::QNaN || type2 == FPType::SNaN;
++    if (type1 == FPType::QNaN && !nan2) {
++        return type2 == FPType::Zero ? FPInfo<u16>::Zero(sign2) : b;
++    }
++    if (!nan1 && type2 == FPType::QNaN) {
++        return type1 == FPType::Zero ? FPInfo<u16>::Zero(sign1) : a;
++    }
++    if (auto nan = FPProcessNaNs(type1, type2, a, b, fpcr, fpsr)) {
++        return *nan;
++    }
++    return FPMin16(a, b, fpcr, fpsr);
++}
++
++u32 FPCompare16(u16 a, u16 b, bool exc_on_qnan, FPCR fpcr, FPSR& fpsr) {
++    const auto [type1, sign1, val1] = FPUnpack(a, fpcr, fpsr);
++    const auto [type2, sign2, val2] = FPUnpack(b, fpcr, fpsr);
++    const bool nan1 = type1 == FPType::QNaN || type1 == FPType::SNaN;
++    const bool nan2 = type2 == FPType::QNaN || type2 == FPType::SNaN;
++    if (nan1 || nan2) {
++        if (exc_on_qnan || type1 == FPType::SNaN || type2 == FPType::SNaN) {
++            FPProcessException(FPExc::InvalidOp, fpcr, fpsr);
++        }
++        return 0x0101u;  // NZCV = 0011
++    }
++    const double d1 = (type1 == FPType::Infinity) ? (sign1 ? -INFINITY : INFINITY) : UnpackedToExactDouble(val1);
++    const double d2 = (type2 == FPType::Infinity) ? (sign2 ? -INFINITY : INFINITY) : UnpackedToExactDouble(val2);
++    if (d1 == d2) {
++        return 0x4100u;  // NZCV = 0110
++    }
++    return d1 < d2 ? 0x8000u : 0x0100u;  // Less: 1000, Greater: 0010
++}
++
++namespace {
++u16 FixedToHalfUnsigned(u64 mag, bool sign, size_t fbits, FPCR fpcr, FPSR& fpsr) {
++    if (mag == 0) {
++        return FPInfo<u16>::Zero(false);
++    }
++    const int highest = mcl::bit::highest_set_bit(mag);
++    const int exponent = highest - static_cast<int>(fbits);
++    // Shift into normalized_point_position (bit 62). Preserve sticky in bit 0 if highest == 63.
++    const u64 normalized = (highest <= static_cast<int>(normalized_point_position))
++                             ? (mag << (static_cast<int>(normalized_point_position) - highest))
++                             : ((mag >> 1) | (mag & 1ULL));
++    FPUnpacked unpacked{sign, exponent, normalized};
++    return FPRoundCV<u16>(unpacked, fpcr, fpcr.RMode(), fpsr);
++}
++}  // namespace
++
++u16 FPFixedS32ToHalf(u32 val, size_t fbits, FPCR fpcr, FPSR& fpsr) {
++    const s32 s = static_cast<s32>(val);
++    const bool sign = s < 0;
++    const u64 mag = sign ? (0ULL - static_cast<u64>(static_cast<s64>(s))) : static_cast<u64>(s);
++    return FixedToHalfUnsigned(mag, sign, fbits, fpcr, fpsr);
++}
++
++u16 FPFixedU32ToHalf(u32 val, size_t fbits, FPCR fpcr, FPSR& fpsr) {
++    return FixedToHalfUnsigned(static_cast<u64>(val), false, fbits, fpcr, fpsr);
++}
++
++u16 FPFixedS64ToHalf(u64 val, size_t fbits, FPCR fpcr, FPSR& fpsr) {
++    const s64 s = static_cast<s64>(val);
++    const bool sign = s < 0;
++    const u64 mag = sign ? (0ULL - val) : val;
++    return FixedToHalfUnsigned(mag, sign, fbits, fpcr, fpsr);
++}
++
++u16 FPFixedU64ToHalf(u64 val, size_t fbits, FPCR fpcr, FPSR& fpsr) {
++    return FixedToHalfUnsigned(val, false, fbits, fpcr, fpsr);
++}
++
++u64 FPToFixedJS_F64_S32(u64 d_bits, FPCR fpcr, FPSR& fpsr) {
++    const bool sign = (d_bits >> 63) != 0;
++    const u32 biased_exp = static_cast<u32>((d_bits >> 52) & 0x7FFu);
++    const u64 frac = d_bits & 0x000F'FFFF'FFFF'FFFFULL;
++
++    if (biased_exp == 0x7FFu) {
++        FPProcessException(FPExc::InvalidOp, fpcr, fpsr);
++        return 0;  // w = 0, Z = 0
++    }
++    if (biased_exp == 0 && frac == 0) {
++        // +0.0 sets Z=1, -0.0 sets Z=0; neither sets FPSR flags.
++        const u64 nzcv_z = sign ? 0ULL : (1ULL << 30);
++        return nzcv_z << 32;
++    }
++
++    const int exp = (biased_exp == 0) ? -1022 : (static_cast<int>(biased_exp) - 1023);
++    const u64 sig = (biased_exp == 0) ? frac : (frac | (1ULL << 52));
++
++    u32 int_part = 0;
++    bool inexact = false;
++    bool overflow = false;
++
++    if (exp < 0) {
++        // Value in (-1, 1) nonzero: truncates to 0, always inexact.
++        int_part = 0;
++        inexact = true;
++    } else if (exp < 52) {
++        const int frac_bits = 52 - exp;
++        const u64 frac_mask = (1ULL << frac_bits) - 1ULL;
++        inexact = (sig & frac_mask) != 0;
++        const u64 shifted = sig >> frac_bits;
++        int_part = static_cast<u32>(shifted);
++        if (exp >= 32) {
++            overflow = true;
++        } else {
++            const s64 signed_val = sign ? -static_cast<s64>(shifted) : static_cast<s64>(shifted);
++            overflow = (signed_val < -0x8000'0000LL) || (signed_val > 0x7FFF'FFFFLL);
++        }
++    } else {
++        // exp >= 52: integer exact in IEEE f64, modulo 2^32 is (sig << (exp - 52)) & 0xFFFF_FFFF.
++        const int lshift = exp - 52;
++        int_part = (lshift >= 32) ? 0u : static_cast<u32>((sig << lshift) & 0xFFFF'FFFFULL);
++        overflow = true;
++    }
++
++    const u32 result = sign ? static_cast<u32>(0u - int_part) : int_part;
++    bool Z = false;
++    if (overflow) {
++        FPProcessException(FPExc::InvalidOp, fpcr, fpsr);
++    } else if (inexact) {
++        FPProcessException(FPExc::Inexact, fpcr, fpsr);
++    } else {
++        Z = true;
++    }
++
++    const u64 nzcv = Z ? (1ULL << 30) : 0ULL;
++    return (nzcv << 32) | static_cast<u64>(result);
++}
++
++}  // namespace Dynarmic::FP
+diff --git a/src/dynarmic/common/fp/op/FP16Arith.h b/src/dynarmic/common/fp/op/FP16Arith.h
+new file mode 100644
+index 00000000..cc75b7f3
+--- /dev/null
++++ b/src/dynarmic/common/fp/op/FP16Arith.h
+@@ -0,0 +1,36 @@
++/* Clean-room IEEE-754 binary16 & FJCVTZS helpers for ARMv8.2-v8.3.
++ * SPDX-License-Identifier: 0BSD
++ */
++
++#pragma once
++
++#include <mcl/stdint.hpp>
++
++#include "dynarmic/common/fp/fpcr.h"
++#include "dynarmic/common/fp/fpsr.h"
++
++namespace Dynarmic::FP {
++
++u16 FPAdd16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr);
++u16 FPSub16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr);
++u16 FPMul16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr);
++u16 FPMulX16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr);
++u16 FPDiv16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr);
++u16 FPSqrt16(u16 a, FPCR fpcr, FPSR& fpsr);
++u16 FPMax16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr);
++u16 FPMin16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr);
++u16 FPMaxNumeric16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr);
++u16 FPMinNumeric16(u16 a, u16 b, FPCR fpcr, FPSR& fpsr);
++
++/// Returns packed x64 RFLAGS-layout NZCV (N=0x8000, Z=0x4000, C=0x0100, V=0x0001).
++u32 FPCompare16(u16 a, u16 b, bool exc_on_qnan, FPCR fpcr, FPSR& fpsr);
++
++u16 FPFixedS32ToHalf(u32 val, size_t fbits, FPCR fpcr, FPSR& fpsr);
++u16 FPFixedU32ToHalf(u32 val, size_t fbits, FPCR fpcr, FPSR& fpsr);
++u16 FPFixedS64ToHalf(u64 val, size_t fbits, FPCR fpcr, FPSR& fpsr);
++u16 FPFixedU64ToHalf(u64 val, size_t fbits, FPCR fpcr, FPSR& fpsr);
++
++/// ARMv8.3 FJCVTZS Wd, Dn: low 32 bits = int32_t result, high 32 bits = ARM NZCV (bit 30 = Z).
++u64 FPToFixedJS_F64_S32(u64 d_bits, FPCR fpcr, FPSR& fpsr);
++
++}  // namespace Dynarmic::FP
+diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp b/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
+index 3f5a70bd..6c92f0a1 100644
+--- a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
++++ b/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
+@@ -182,6 +182,42 @@ IR::U32 IREmitter::ExclusiveWriteMemory128(const IR::U64& vaddr, const IR::U128&
+     return Inst<IR::U32>(Opcode::A64ExclusiveWriteMemory128, ImmCurrentLocationDescriptor(), vaddr, value, IR::Value{acc_type});
+ }
+ 
++IR::U8 IREmitter::AtomicCAS8(const IR::U64& vaddr, const IR::U8& cmp, const IR::U8& desired) {
++    return Inst<IR::U8>(Opcode::A64AtomicCAS8, ImmCurrentLocationDescriptor(), vaddr, cmp, desired);
++}
++
++IR::U16 IREmitter::AtomicCAS16(const IR::U64& vaddr, const IR::U16& cmp, const IR::U16& desired) {
++    return Inst<IR::U16>(Opcode::A64AtomicCAS16, ImmCurrentLocationDescriptor(), vaddr, cmp, desired);
++}
++
++IR::U32 IREmitter::AtomicCAS32(const IR::U64& vaddr, const IR::U32& cmp, const IR::U32& desired) {
++    return Inst<IR::U32>(Opcode::A64AtomicCAS32, ImmCurrentLocationDescriptor(), vaddr, cmp, desired);
++}
++
++IR::U64 IREmitter::AtomicCAS64(const IR::U64& vaddr, const IR::U64& cmp, const IR::U64& desired) {
++    return Inst<IR::U64>(Opcode::A64AtomicCAS64, ImmCurrentLocationDescriptor(), vaddr, cmp, desired);
++}
++
++IR::U128 IREmitter::AtomicCAS128(const IR::U64& vaddr, const IR::U128& cmp, const IR::U128& desired) {
++    return Inst<IR::U128>(Opcode::A64AtomicCAS128, ImmCurrentLocationDescriptor(), vaddr, cmp, desired);
++}
++
++IR::U8 IREmitter::AtomicRMW8(const IR::U64& vaddr, const IR::U8& operand, AtomicRmwOp op) {
++    return Inst<IR::U8>(Opcode::A64AtomicRMW8, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(static_cast<u8>(op)));
++}
++
++IR::U16 IREmitter::AtomicRMW16(const IR::U64& vaddr, const IR::U16& operand, AtomicRmwOp op) {
++    return Inst<IR::U16>(Opcode::A64AtomicRMW16, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(static_cast<u8>(op)));
++}
++
++IR::U32 IREmitter::AtomicRMW32(const IR::U64& vaddr, const IR::U32& operand, AtomicRmwOp op) {
++    return Inst<IR::U32>(Opcode::A64AtomicRMW32, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(static_cast<u8>(op)));
++}
++
++IR::U64 IREmitter::AtomicRMW64(const IR::U64& vaddr, const IR::U64& operand, AtomicRmwOp op) {
++    return Inst<IR::U64>(Opcode::A64AtomicRMW64, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(static_cast<u8>(op)));
++}
++
+ IR::U32 IREmitter::GetW(Reg reg) {
+     if (reg == Reg::ZR)
+         return Imm32(0);
+diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.h b/src/dynarmic/frontend/A64/a64_ir_emitter.h
+index 7fc8bea7..e10c5618 100644
+--- a/src/dynarmic/frontend/A64/a64_ir_emitter.h
++++ b/src/dynarmic/frontend/A64/a64_ir_emitter.h
+@@ -77,6 +77,29 @@ public:
+     IR::U32 ExclusiveWriteMemory64(const IR::U64& vaddr, const IR::U64& value, IR::AccType acc_type);
+     IR::U32 ExclusiveWriteMemory128(const IR::U64& vaddr, const IR::U128& value, IR::AccType acc_type);
+ 
++    enum class AtomicRmwOp : u8 {
++        Add = 0,
++        Clr = 1,
++        Eor = 2,
++        Set = 3,
++        SMax = 4,
++        SMin = 5,
++        UMax = 6,
++        UMin = 7,
++        Swp = 8,
++    };
++
++    IR::U8 AtomicCAS8(const IR::U64& vaddr, const IR::U8& cmp, const IR::U8& desired);
++    IR::U16 AtomicCAS16(const IR::U64& vaddr, const IR::U16& cmp, const IR::U16& desired);
++    IR::U32 AtomicCAS32(const IR::U64& vaddr, const IR::U32& cmp, const IR::U32& desired);
++    IR::U64 AtomicCAS64(const IR::U64& vaddr, const IR::U64& cmp, const IR::U64& desired);
++    IR::U128 AtomicCAS128(const IR::U64& vaddr, const IR::U128& cmp, const IR::U128& desired);
++
++    IR::U8 AtomicRMW8(const IR::U64& vaddr, const IR::U8& operand, AtomicRmwOp op);
++    IR::U16 AtomicRMW16(const IR::U64& vaddr, const IR::U16& operand, AtomicRmwOp op);
++    IR::U32 AtomicRMW32(const IR::U64& vaddr, const IR::U32& operand, AtomicRmwOp op);
++    IR::U64 AtomicRMW64(const IR::U64& vaddr, const IR::U64& operand, AtomicRmwOp op);
++
+     IR::U32 GetW(Reg source_reg);
+     IR::U64 GetX(Reg source_reg);
+     IR::U128 GetS(Vec source_vec);
+diff --git a/src/dynarmic/frontend/A64/decoder/a64.inc b/src/dynarmic/frontend/A64/decoder/a64.inc
+index 23f8b719..8cdfb8b7 100644
+--- a/src/dynarmic/frontend/A64/decoder/a64.inc
++++ b/src/dynarmic/frontend/A64/decoder/a64.inc
+@@ -182,10 +182,10 @@ INST(STLLR,                  "STLLRB, STLLRH, STLLR",                     "zz001
+ INST(STLR,                   "STLRB, STLRH, STLR",                        "zz00100010011111111111nnnnnttttt")
+ INST(LDLAR,                  "LDLARB, LDLARH, LDLAR",                     "zz00100011011111011111nnnnnttttt")
+ INST(LDAR,                   "LDARB, LDARH, LDAR",                        "zz00100011011111111111nnnnnttttt")
+-//INST(CASP,                   "CASP, CASPA, CASPAL, CASPL",                "0z0010000L1sssssp11111nnnnnttttt") // ARMv8.1
+-//INST(CASB,                   "CASB, CASAB, CASALB, CASLB",                "000010001L1sssssp11111nnnnnttttt") // ARMv8.1
+-//INST(CASH,                   "CASH, CASAH, CASALH, CASLH",                "010010001L1sssssp11111nnnnnttttt") // ARMv8.1
+-//INST(CAS,                    "CAS, CASA, CASAL, CASL",                    "1z0010001L1sssssp11111nnnnnttttt") // ARMv8.1
++INST(CASP,                   "CASP, CASPA, CASPAL, CASPL",                "0z0010000L1sssssp11111nnnnnttttt") // ARMv8.1
++INST(CASB,                   "CASB, CASAB, CASALB, CASLB",                "000010001L1sssssp11111nnnnnttttt") // ARMv8.1
++INST(CASH,                   "CASH, CASAH, CASALH, CASLH",                "010010001L1sssssp11111nnnnnttttt") // ARMv8.1
++INST(CAS,                    "CAS, CASA, CASAL, CASL",                    "1z0010001L1sssssp11111nnnnnttttt") // ARMv8.1
+ 
+ // Loads and stores - Load register (literal)
+ INST(LDR_lit_gen,            "LDR (literal)",                             "0z011000iiiiiiiiiiiiiiiiiiittttt")
+@@ -205,6 +205,7 @@ INST(UnallocatedEncoding,    "",                                          "--101
+ 
+ // Loads and stores - Load/Store register (unscaled immediate)
+ INST(STURx_LDURx,            "STURx/LDURx",                               "zz111000oo0iiiiiiiii00nnnnnttttt")
++INST(LDAPUR_STLUR_gen,       "LDAPUR/STLUR",                              "zz011001oo0iiiiiiiii00nnnnnttttt") // ARMv8.4
+ INST(UnallocatedEncoding,    "",                                          "111110001-0---------00----------")
+ INST(UnallocatedEncoding,    "",                                          "10111000110---------00----------")
+ INST(PRFM_imm,               "PRFM (immediate)",                          "1111100110iiiiiiiiiiiinnnnnttttt")
+@@ -239,36 +240,36 @@ INST(LDTR,                   "LDTR",                                      "zz111
+ INST(LDTRSW,                 "LDTRSW",                                    "10111000100iiiiiiiii10nnnnnttttt")
+ 
+ // Loads and stores - Atomic memory options
+-//INST(LDADDB,                 "LDADDB, LDADDAB, LDADDALB, LDADDLB",        "00111000AR1sssss000000nnnnnttttt")
+-//INST(LDCLRB,                 "LDCLRB, LDCLRAB, LDCLRALB, LDCLRLB",        "00111000AR1sssss000100nnnnnttttt")
+-//INST(LDEORB,                 "LDEORB, LDEORAB, LDEORALB, LDEORLB",        "00111000AR1sssss001000nnnnnttttt")
+-//INST(LDSETB,                 "LDSETB, LDSETAB, LDSETALB, LDSETLB",        "00111000AR1sssss001100nnnnnttttt")
+-//INST(LDSMAXB,                "LDSMAXB, LDSMAXAB, LDSMAXALB, LDSMAXLB",    "00111000AR1sssss010000nnnnnttttt")
+-//INST(LDSMINB,                "LDSMINB, LDSMINAB, LDSMINALB, LDSMINLB",    "00111000AR1sssss010100nnnnnttttt")
+-//INST(LDUMAXB,                "LDUMAXB, LDUMAXAB, LDUMAXALB, LDUMAXLB",    "00111000AR1sssss011000nnnnnttttt")
+-//INST(LDUMINB,                "LDUMINB, LDUMINAB, LDUMINALB, LDUMINLB",    "00111000AR1sssss011100nnnnnttttt")
+-//INST(SWPB,                   "SWPB, SWPAB, SWPALB, SWPLB",                "00111000AR1sssss100000nnnnnttttt")
+-//INST(LDAPRB,                 "LDAPRB",                                    "0011100010111111110000nnnnnttttt")
+-//INST(LDADDH,                 "LDADDH, LDADDAH, LDADDALH, LDADDLH",        "01111000AR1sssss000000nnnnnttttt")
+-//INST(LDCLRH,                 "LDCLRH, LDCLRAH, LDCLRALH, LDCLRLH",        "01111000AR1sssss000100nnnnnttttt")
+-//INST(LDEORH,                 "LDEORH, LDEORAH, LDEORALH, LDEORLH",        "01111000AR1sssss001000nnnnnttttt")
+-//INST(LDSETH,                 "LDSETH, LDSETAH, LDSETALH, LDSETLH",        "01111000AR1sssss001100nnnnnttttt")
+-//INST(LDSMAXH,                "LDSMAXH, LDSMAXAH, LDSMAXALH, LDSMAXLH",    "01111000AR1sssss010000nnnnnttttt")
+-//INST(LDSMINH,                "LDSMINH, LDSMINAH, LDSMINALH, LDSMINLH",    "01111000AR1sssss010100nnnnnttttt")
+-//INST(LDUMAXH,                "LDUMAXH, LDUMAXAH, LDUMAXALH, LDUMAXLH",    "01111000AR1sssss011000nnnnnttttt")
+-//INST(LDUMINH,                "LDUMINH, LDUMINAH, LDUMINALH, LDUMINLH",    "01111000AR1sssss011100nnnnnttttt")
+-//INST(SWPH,                   "SWPH, SWPAH, SWPALH, SWPLH",                "01111000AR1sssss100000nnnnnttttt")
+-//INST(LDAPRH,                 "LDAPRH",                                    "0111100010111111110000nnnnnttttt")
+-//INST(LDADD,                  "LDADD, LDADDA, LDADDAL, LDADDL",            "1-111000AR1sssss000000nnnnnttttt")
+-//INST(LDCLR,                  "LDCLR, LDCLRA, LDCLRAL, LDCLRL",            "1-111000AR1sssss000100nnnnnttttt")
+-//INST(LDEOR,                  "LDEOR, LDEORA, LDEORAL, LDEORL",            "1-111000AR1sssss001000nnnnnttttt")
+-//INST(LDSET,                  "LDSET, LDSETA, LDSETAL, LDSETL",            "1-111000AR1sssss001100nnnnnttttt")
+-//INST(LDSMAX,                 "LDSMAX, LDSMAXA, LDSMAXAL, LDSMAXL",        "1-111000AR1sssss010000nnnnnttttt")
+-//INST(LDSMIN,                 "LDSMIN, LDSMINA, LDSMINAL, LDSMINL",        "1-111000AR1sssss010100nnnnnttttt")
+-//INST(LDUMAX,                 "LDUMAX, LDUMAXA, LDUMAXAL, LDUMAXL",        "1-111000AR1sssss011000nnnnnttttt")
+-//INST(LDUMIN,                 "LDUMIN, LDUMINA, LDUMINAL, LDUMINL",        "1-111000AR1sssss011100nnnnnttttt")
+-//INST(SWP,                    "SWP, SWPA, SWPAL, SWPL",                    "1-111000AR1sssss100000nnnnnttttt")
+-//INST(LDAPR,                  "LDAPR",                                     "1-11100010111111110000nnnnnttttt")
++INST(LDADDB,                 "LDADDB, LDADDAB, LDADDALB, LDADDLB",        "00111000AR1sssss000000nnnnnttttt")
++INST(LDCLRB,                 "LDCLRB, LDCLRAB, LDCLRALB, LDCLRLB",        "00111000AR1sssss000100nnnnnttttt")
++INST(LDEORB,                 "LDEORB, LDEORAB, LDEORALB, LDEORLB",        "00111000AR1sssss001000nnnnnttttt")
++INST(LDSETB,                 "LDSETB, LDSETAB, LDSETALB, LDSETLB",        "00111000AR1sssss001100nnnnnttttt")
++INST(LDSMAXB,                "LDSMAXB, LDSMAXAB, LDSMAXALB, LDSMAXLB",    "00111000AR1sssss010000nnnnnttttt")
++INST(LDSMINB,                "LDSMINB, LDSMINAB, LDSMINALB, LDSMINLB",    "00111000AR1sssss010100nnnnnttttt")
++INST(LDUMAXB,                "LDUMAXB, LDUMAXAB, LDUMAXALB, LDUMAXLB",    "00111000AR1sssss011000nnnnnttttt")
++INST(LDUMINB,                "LDUMINB, LDUMINAB, LDUMINALB, LDUMINLB",    "00111000AR1sssss011100nnnnnttttt")
++INST(SWPB,                   "SWPB, SWPAB, SWPALB, SWPLB",                "00111000AR1sssss100000nnnnnttttt")
++INST(LDAPRB,                 "LDAPRB",                                    "0011100010111111110000nnnnnttttt")
++INST(LDADDH,                 "LDADDH, LDADDAH, LDADDALH, LDADDLH",        "01111000AR1sssss000000nnnnnttttt")
++INST(LDCLRH,                 "LDCLRH, LDCLRAH, LDCLRALH, LDCLRLH",        "01111000AR1sssss000100nnnnnttttt")
++INST(LDEORH,                 "LDEORH, LDEORAH, LDEORALH, LDEORLH",        "01111000AR1sssss001000nnnnnttttt")
++INST(LDSETH,                 "LDSETH, LDSETAH, LDSETALH, LDSETLH",        "01111000AR1sssss001100nnnnnttttt")
++INST(LDSMAXH,                "LDSMAXH, LDSMAXAH, LDSMAXALH, LDSMAXLH",    "01111000AR1sssss010000nnnnnttttt")
++INST(LDSMINH,                "LDSMINH, LDSMINAH, LDSMINALH, LDSMINLH",    "01111000AR1sssss010100nnnnnttttt")
++INST(LDUMAXH,                "LDUMAXH, LDUMAXAH, LDUMAXALH, LDUMAXLH",    "01111000AR1sssss011000nnnnnttttt")
++INST(LDUMINH,                "LDUMINH, LDUMINAH, LDUMINALH, LDUMINLH",    "01111000AR1sssss011100nnnnnttttt")
++INST(SWPH,                   "SWPH, SWPAH, SWPALH, SWPLH",                "01111000AR1sssss100000nnnnnttttt")
++INST(LDAPRH,                 "LDAPRH",                                    "0111100010111111110000nnnnnttttt")
++INST(LDADD,                  "LDADD, LDADDA, LDADDAL, LDADDL",            "1z111000AR1sssss000000nnnnnttttt")
++INST(LDCLR,                  "LDCLR, LDCLRA, LDCLRAL, LDCLRL",            "1z111000AR1sssss000100nnnnnttttt")
++INST(LDEOR,                  "LDEOR, LDEORA, LDEORAL, LDEORL",            "1z111000AR1sssss001000nnnnnttttt")
++INST(LDSET,                  "LDSET, LDSETA, LDSETAL, LDSETL",            "1z111000AR1sssss001100nnnnnttttt")
++INST(LDSMAX,                 "LDSMAX, LDSMAXA, LDSMAXAL, LDSMAXL",        "1z111000AR1sssss010000nnnnnttttt")
++INST(LDSMIN,                 "LDSMIN, LDSMINA, LDSMINAL, LDSMINL",        "1z111000AR1sssss010100nnnnnttttt")
++INST(LDUMAX,                 "LDUMAX, LDUMAXA, LDUMAXAL, LDUMAXL",        "1z111000AR1sssss011000nnnnnttttt")
++INST(LDUMIN,                 "LDUMIN, LDUMINA, LDUMINAL, LDUMINL",        "1z111000AR1sssss011100nnnnnttttt")
++INST(SWP,                    "SWP, SWPA, SWPAL, SWPL",                    "1z111000AR1sssss100000nnnnnttttt")
++INST(LDAPR,                  "LDAPR",                                     "1z11100010111111110000nnnnnttttt")
+ //INST(LD64B,                  "LD64B",                                     "1111100000111111110100nnnnnttttt") // v8.7
+ //INST(ST64B,                  "ST64B",                                     "1111100000111111100100nnnnnttttt") // v8.7
+ //INST(ST64BV,                 "ST64BV",                                    "11111000001sssss101100nnnnnttttt") // v8.7
+@@ -592,30 +593,30 @@ INST(INS_gen,                "INS (general)",                             "01001
+ INST(INS_elt,                "INS (element)",                             "01101110000iiiii0iiii1nnnnnddddd")
+ 
+ // Data Processing - FP and SIMD - SIMD Three same
+-//INST(FMULX_vec_3,            "FMULX",                                     "0Q001110010mmmmm000111nnnnnddddd")
++INST(FMULX_vec_3,            "FMULX",                                     "0Q001110010mmmmm000111nnnnnddddd")
+ INST(FCMEQ_reg_3,            "FCMEQ (register)",                          "0Q001110010mmmmm001001nnnnnddddd")
+ INST(FRECPS_3,               "FRECPS",                                    "0Q001110010mmmmm001111nnnnnddddd")
+ INST(FRSQRTS_3,              "FRSQRTS",                                   "0Q001110110mmmmm001111nnnnnddddd")
+-//INST(FCMGE_reg_3,            "FCMGE (register)",                          "0Q101110010mmmmm001001nnnnnddddd")
+-//INST(FACGE_3,                "FACGE",                                     "0Q101110010mmmmm001011nnnnnddddd")
+-//INST(FABD_3,                 "FABD",                                      "0Q101110110mmmmm000101nnnnnddddd")
+-//INST(FCMGT_reg_3,            "FCMGT (register)",                          "0Q101110110mmmmm001001nnnnnddddd")
+-//INST(FACGT_3,                "FACGT",                                     "0Q101110110mmmmm001011nnnnnddddd")
+-//INST(FMAXNM_1,               "FMAXNM (vector)",                           "0Q001110010mmmmm000001nnnnnddddd")
++INST(FCMGE_reg_3,            "FCMGE (register)",                          "0Q101110010mmmmm001001nnnnnddddd")
++INST(FACGE_3,                "FACGE",                                     "0Q101110010mmmmm001011nnnnnddddd")
++INST(FABD_3,                 "FABD",                                      "0Q101110110mmmmm000101nnnnnddddd")
++INST(FCMGT_reg_3,            "FCMGT (register)",                          "0Q101110110mmmmm001001nnnnnddddd")
++INST(FACGT_3,                "FACGT",                                     "0Q101110110mmmmm001011nnnnnddddd")
++INST(FMAXNM_1,               "FMAXNM (vector)",                           "0Q001110010mmmmm000001nnnnnddddd")
+ INST(FMLA_vec_1,             "FMLA (vector)",                             "0Q001110010mmmmm000011nnnnnddddd")
+-//INST(FADD_1,                 "FADD (vector)",                             "0Q001110010mmmmm000101nnnnnddddd")
+-//INST(FMAX_1,                 "FMAX (vector)",                             "0Q001110010mmmmm001101nnnnnddddd")
+-//INST(FMINNM_1,               "FMINNM (vector)",                           "0Q001110110mmmmm000001nnnnnddddd")
++INST(FADD_1,                 "FADD (vector)",                             "0Q001110010mmmmm000101nnnnnddddd")
++INST(FMAX_1,                 "FMAX (vector)",                             "0Q001110010mmmmm001101nnnnnddddd")
++INST(FMINNM_1,               "FMINNM (vector)",                           "0Q001110110mmmmm000001nnnnnddddd")
+ INST(FMLS_vec_1,             "FMLS (vector)",                             "0Q001110110mmmmm000011nnnnnddddd")
+-//INST(FSUB_1,                 "FSUB (vector)",                             "0Q001110110mmmmm000101nnnnnddddd")
+-//INST(FMIN_1,                 "FMIN (vector)",                             "0Q001110110mmmmm001101nnnnnddddd")
+-//INST(FMAXNMP_vec_1,          "FMAXNMP (vector)",                          "0Q101110010mmmmm000001nnnnnddddd")
+-//INST(FADDP_vec_1,            "FADDP (vector)",                            "0Q101110010mmmmm000101nnnnnddddd")
+-//INST(FMUL_vec_1,             "FMUL (vector)",                             "0Q101110010mmmmm000111nnnnnddddd")
+-//INST(FMAXP_vec_1,            "FMAXP (vector)",                            "0Q101110010mmmmm001101nnnnnddddd")
+-//INST(FDIV_1,                 "FDIV (vector)",                             "0Q101110010mmmmm001111nnnnnddddd")
+-//INST(FMINNMP_vec_1,          "FMINNMP (vector)",                          "0Q101110110mmmmm000001nnnnnddddd")
+-//INST(FMINP_vec_1,            "FMINP (vector)",                            "0Q101110110mmmmm001101nnnnnddddd")
++INST(FSUB_1,                 "FSUB (vector)",                             "0Q001110110mmmmm000101nnnnnddddd")
++INST(FMIN_1,                 "FMIN (vector)",                             "0Q001110110mmmmm001101nnnnnddddd")
++INST(FMAXNMP_vec_1,          "FMAXNMP (vector)",                          "0Q101110010mmmmm000001nnnnnddddd")
++INST(FADDP_vec_1,            "FADDP (vector)",                            "0Q101110010mmmmm000101nnnnnddddd")
++INST(FMUL_vec_1,             "FMUL (vector)",                             "0Q101110010mmmmm000111nnnnnddddd")
++INST(FMAXP_vec_1,            "FMAXP (vector)",                            "0Q101110010mmmmm001101nnnnnddddd")
++INST(FDIV_1,                 "FDIV (vector)",                             "0Q101110010mmmmm001111nnnnnddddd")
++INST(FMINNMP_vec_1,          "FMINNMP (vector)",                          "0Q101110110mmmmm000001nnnnnddddd")
++INST(FMINP_vec_1,            "FMINP (vector)",                            "0Q101110110mmmmm001101nnnnnddddd")
+ 
+ // Data Processing - FP and SIMD - SIMD Three same extra
+ //INST(SMMLA_vec,              "SMMLA",                                     "01001110100mmmmm101001nnnnnddddd") // v8.6
+@@ -650,19 +651,19 @@ INST(FRINTN_1,               "FRINTN (vector)",                           "0Q001
+ INST(FRINTN_2,               "FRINTN (vector)",                           "0Q0011100z100001100010nnnnnddddd")
+ INST(FRINTM_1,               "FRINTM (vector)",                           "0Q00111001111001100110nnnnnddddd")
+ INST(FRINTM_2,               "FRINTM (vector)",                           "0Q0011100z100001100110nnnnnddddd")
+-//INST(FCVTNS_3,               "FCVTNS (vector)",                           "0Q00111001111001101010nnnnnddddd")
++INST(FCVTNS_3,               "FCVTNS (vector)",                           "0Q00111001111001101010nnnnnddddd")
+ INST(FCVTNS_4,               "FCVTNS (vector)",                           "0Q0011100z100001101010nnnnnddddd")
+-//INST(FCVTMS_3,               "FCVTMS (vector)",                           "0Q00111001111001101110nnnnnddddd")
++INST(FCVTMS_3,               "FCVTMS (vector)",                           "0Q00111001111001101110nnnnnddddd")
+ INST(FCVTMS_4,               "FCVTMS (vector)",                           "0Q0011100z100001101110nnnnnddddd")
+-//INST(FCVTAS_3,               "FCVTAS (vector)",                           "0Q00111001111001110010nnnnnddddd")
++INST(FCVTAS_3,               "FCVTAS (vector)",                           "0Q00111001111001110010nnnnnddddd")
+ INST(FCVTAS_4,               "FCVTAS (vector)",                           "0Q0011100z100001110010nnnnnddddd")
+-//INST(SCVTF_int_3,            "SCVTF (vector, integer)",                   "0Q00111001111001110110nnnnnddddd")
++INST(SCVTF_int_3,            "SCVTF (vector, integer)",                   "0Q00111001111001110110nnnnnddddd")
+ INST(SCVTF_int_4,            "SCVTF (vector, integer)",                   "0Q0011100z100001110110nnnnnddddd")
+-//INST(FCMGT_zero_3,           "FCMGT (zero)",                              "0Q00111011111000110010nnnnnddddd")
++INST(FCMGT_zero_3,           "FCMGT (zero)",                              "0Q00111011111000110010nnnnnddddd")
+ INST(FCMGT_zero_4,           "FCMGT (zero)",                              "0Q0011101z100000110010nnnnnddddd")
+ INST(FCMEQ_zero_3,           "FCMEQ (zero)",                              "0Q00111011111000110110nnnnnddddd")
+ INST(FCMEQ_zero_4,           "FCMEQ (zero)",                              "0Q0011101z100000110110nnnnnddddd")
+-//INST(FCMLT_3,                "FCMLT (zero)",                              "0Q00111011111000111010nnnnnddddd")
++INST(FCMLT_3,                "FCMLT (zero)",                              "0Q00111011111000111010nnnnnddddd")
+ INST(FCMLT_4,                "FCMLT (zero)",                              "0Q0011101z100000111010nnnnnddddd")
+ INST(FABS_1,                 "FABS (vector)",                             "0Q00111011111000111110nnnnnddddd")
+ INST(FABS_2,                 "FABS (vector)",                             "0Q0011101z100000111110nnnnnddddd")
+@@ -670,9 +671,9 @@ INST(FRINTP_1,               "FRINTP (vector)",                           "0Q001
+ INST(FRINTP_2,               "FRINTP (vector)",                           "0Q0011101z100001100010nnnnnddddd")
+ INST(FRINTZ_1,               "FRINTZ (vector)",                           "0Q00111011111001100110nnnnnddddd")
+ INST(FRINTZ_2,               "FRINTZ (vector)",                           "0Q0011101z100001100110nnnnnddddd")
+-//INST(FCVTPS_3,               "FCVTPS (vector)",                           "0Q00111011111001101010nnnnnddddd")
++INST(FCVTPS_3,               "FCVTPS (vector)",                           "0Q00111011111001101010nnnnnddddd")
+ INST(FCVTPS_4,               "FCVTPS (vector)",                           "0Q0011101z100001101010nnnnnddddd")
+-//INST(FCVTZS_int_3,           "FCVTZS (vector, integer)",                  "0Q00111011111001101110nnnnnddddd")
++INST(FCVTZS_int_3,           "FCVTZS (vector, integer)",                  "0Q00111011111001101110nnnnnddddd")
+ INST(FCVTZS_int_4,           "FCVTZS (vector, integer)",                  "0Q0011101z100001101110nnnnnddddd")
+ INST(URECPE,                 "URECPE",                                    "0Q0011101z100001110010nnnnnddddd")
+ INST(FRECPE_3,               "FRECPE",                                    "0Q00111011111001110110nnnnnddddd")
+@@ -694,13 +695,13 @@ INST(FRINTA_1,               "FRINTA (vector)",                           "0Q101
+ INST(FRINTA_2,               "FRINTA (vector)",                           "0Q1011100z100001100010nnnnnddddd")
+ INST(FRINTX_1,               "FRINTX (vector)",                           "0Q10111001111001100110nnnnnddddd")
+ INST(FRINTX_2,               "FRINTX (vector)",                           "0Q1011100z100001100110nnnnnddddd")
+-//INST(FCVTNU_3,               "FCVTNU (vector)",                           "0Q10111001111001101010nnnnnddddd")
++INST(FCVTNU_3,               "FCVTNU (vector)",                           "0Q10111001111001101010nnnnnddddd")
+ INST(FCVTNU_4,               "FCVTNU (vector)",                           "0Q1011100z100001101010nnnnnddddd")
+-//INST(FCVTMU_3,               "FCVTMU (vector)",                           "0Q10111001111001101110nnnnnddddd")
++INST(FCVTMU_3,               "FCVTMU (vector)",                           "0Q10111001111001101110nnnnnddddd")
+ INST(FCVTMU_4,               "FCVTMU (vector)",                           "0Q1011100z100001101110nnnnnddddd")
+-//INST(FCVTAU_3,               "FCVTAU (vector)",                           "0Q10111001111001110010nnnnnddddd")
++INST(FCVTAU_3,               "FCVTAU (vector)",                           "0Q10111001111001110010nnnnnddddd")
+ INST(FCVTAU_4,               "FCVTAU (vector)",                           "0Q1011100z100001110010nnnnnddddd")
+-//INST(UCVTF_int_3,            "UCVTF (vector, integer)",                   "0Q10111001111001110110nnnnnddddd")
++INST(UCVTF_int_3,            "UCVTF (vector, integer)",                   "0Q10111001111001110110nnnnnddddd")
+ INST(UCVTF_int_4,            "UCVTF (vector, integer)",                   "0Q1011100z100001110110nnnnnddddd")
+ INST(NOT,                    "NOT",                                       "0Q10111000100000010110nnnnnddddd")
+ INST(RBIT_asimd,             "RBIT (vector)",                             "0Q10111001100000010110nnnnnddddd")
+@@ -708,18 +709,18 @@ INST(FNEG_1,                 "FNEG (vector)",                             "0Q101
+ INST(FNEG_2,                 "FNEG (vector)",                             "0Q1011101z100000111110nnnnnddddd")
+ INST(FRINTI_1,               "FRINTI (vector)",                           "0Q10111011111001100110nnnnnddddd")
+ INST(FRINTI_2,               "FRINTI (vector)",                           "0Q1011101z100001100110nnnnnddddd")
+-//INST(FCMGE_zero_3,           "FCMGE (zero)",                              "0Q10111011111000110010nnnnnddddd")
++INST(FCMGE_zero_3,           "FCMGE (zero)",                              "0Q10111011111000110010nnnnnddddd")
+ INST(FCMGE_zero_4,           "FCMGE (zero)",                              "0Q1011101z100000110010nnnnnddddd")
+-//INST(FCMLE_3,                "FCMLE (zero)",                              "0Q10111011111000110110nnnnnddddd")
++INST(FCMLE_3,                "FCMLE (zero)",                              "0Q10111011111000110110nnnnnddddd")
+ INST(FCMLE_4,                "FCMLE (zero)",                              "0Q1011101z100000110110nnnnnddddd")
+-//INST(FCVTPU_3,               "FCVTPU (vector)",                           "0Q10111011111001101010nnnnnddddd")
++INST(FCVTPU_3,               "FCVTPU (vector)",                           "0Q10111011111001101010nnnnnddddd")
+ INST(FCVTPU_4,               "FCVTPU (vector)",                           "0Q1011101z100001101010nnnnnddddd")
+-//INST(FCVTZU_int_3,           "FCVTZU (vector, integer)",                  "0Q10111011111001101110nnnnnddddd")
++INST(FCVTZU_int_3,           "FCVTZU (vector, integer)",                  "0Q10111011111001101110nnnnnddddd")
+ INST(FCVTZU_int_4,           "FCVTZU (vector, integer)",                  "0Q1011101z100001101110nnnnnddddd")
+ INST(URSQRTE,                "URSQRTE",                                   "0Q1011101z100001110010nnnnnddddd")
+ INST(FRSQRTE_3,              "FRSQRTE",                                   "0Q10111011111001110110nnnnnddddd")
+ INST(FRSQRTE_4,              "FRSQRTE",                                   "0Q1011101z100001110110nnnnnddddd")
+-//INST(FSQRT_1,                "FSQRT (vector)",                            "0Q10111011111001111110nnnnnddddd")
++INST(FSQRT_1,                "FSQRT (vector)",                            "0Q10111011111001111110nnnnnddddd")
+ INST(FSQRT_2,                "FSQRT (vector)",                            "0Q1011101z100001111110nnnnnddddd")
+ //INST(FRINT32X_1,             "FRINT32X (vector)",                         "0Q1011100z100001111110nnnnnddddd") // ARMv8.5
+ //INST(FRINT64X_1,             "FRINT64X (vector)",                         "0Q1011100z100001111010nnnnnddddd") // ARMv8.5
+@@ -968,7 +969,7 @@ INST(FCVTMS_float,           "FCVTMS (scalar)",                           "z0011
+ INST(FCVTMU_float,           "FCVTMU (scalar)",                           "z0011110yy110001000000nnnnnddddd")
+ INST(FCVTZS_float_int,       "FCVTZS (scalar, integer)",                  "z0011110yy111000000000nnnnnddddd")
+ INST(FCVTZU_float_int,       "FCVTZU (scalar, integer)",                  "z0011110yy111001000000nnnnnddddd")
+-//INST(FJCVTZS,                "FJCVTZS",                                   "0001111001111110000000nnnnnddddd")
++INST(FJCVTZS,                "FJCVTZS",                                   "0001111001111110000000nnnnnddddd")
+ 
+ // Data Processing - FP and SIMD - Floating point data processing
+ INST(FMOV_float,             "FMOV (register)",                           "00011110yy100000010000nnnnnddddd")
+diff --git a/src/dynarmic/frontend/A64/translate/impl/floating_point_compare.cpp b/src/dynarmic/frontend/A64/translate/impl/floating_point_compare.cpp
+index c1835b81..dba4e6bd 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/floating_point_compare.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/floating_point_compare.cpp
+@@ -9,12 +9,12 @@ namespace Dynarmic::A64 {
+ namespace {
+ bool FPCompare(TranslatorVisitor& v, Imm<2> type, Vec Vm, Vec Vn, bool exc_on_qnan, bool cmp_with_zero) {
+     const auto datasize = FPGetDataSize(type);
+-    if (!datasize || *datasize == 16) {
++    if (!datasize) {
+         return v.UnallocatedEncoding();
+     }
+ 
+-    const IR::U32U64 operand1 = v.V_scalar(*datasize, Vn);
+-    IR::U32U64 operand2;
++    const IR::U16U32U64 operand1 = v.V_scalar(*datasize, Vn);
++    IR::U16U32U64 operand2;
+     if (cmp_with_zero) {
+         operand2 = v.I(*datasize, 0);
+     } else {
+diff --git a/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_compare.cpp b/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_compare.cpp
+index a0b10224..c635156a 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_compare.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_compare.cpp
+@@ -9,13 +9,13 @@ namespace Dynarmic::A64 {
+ namespace {
+ bool FPCompare(TranslatorVisitor& v, Imm<2> type, Vec Vm, Cond cond, Vec Vn, Imm<4> nzcv, bool exc_on_qnan) {
+     const auto datasize = FPGetDataSize(type);
+-    if (!datasize || *datasize == 16) {
++    if (!datasize) {
+         return v.UnallocatedEncoding();
+     }
+     const u32 flags = nzcv.ZeroExtend<u32>() << 28;
+ 
+-    const IR::U32U64 operand1 = v.V_scalar(*datasize, Vn);
+-    const IR::U32U64 operand2 = v.V_scalar(*datasize, Vm);
++    const IR::U16U32U64 operand1 = v.V_scalar(*datasize, Vn);
++    const IR::U16U32U64 operand2 = v.V_scalar(*datasize, Vm);
+ 
+     const IR::NZCV then_flags = v.ir.FPCompare(operand1, operand2, exc_on_qnan);
+     const IR::NZCV else_flags = v.ir.NZCVFromPackedFlags(v.ir.Imm32(flags));
+diff --git a/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_select.cpp b/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_select.cpp
+index 11ce6f62..c3287a58 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_select.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_select.cpp
+@@ -9,10 +9,18 @@ namespace Dynarmic::A64 {
+ 
+ bool TranslatorVisitor::FCSEL_float(Imm<2> type, Vec Vm, Cond cond, Vec Vn, Vec Vd) {
+     const auto datasize = FPGetDataSize(type);
+-    if (!datasize || *datasize == 16) {
++    if (!datasize) {
+         return UnallocatedEncoding();
+     }
+ 
++    if (*datasize == 16) {
++        const IR::U32 operand1 = ir.ZeroExtendHalfToWord(V_scalar(16, Vn));
++        const IR::U32 operand2 = ir.ZeroExtendHalfToWord(V_scalar(16, Vm));
++        const IR::U16 result = ir.LeastSignificantHalf(ir.ConditionalSelect(cond, operand1, operand2));
++        V_scalar(16, Vd, result);
++        return true;
++    }
++
+     const IR::U32U64 operand1 = V_scalar(*datasize, Vn);
+     const IR::U32U64 operand2 = V_scalar(*datasize, Vm);
+     const IR::U32U64 result = ir.ConditionalSelect(cond, operand1, operand2);
+diff --git a/src/dynarmic/frontend/A64/translate/impl/floating_point_conversion_fixed_point.cpp b/src/dynarmic/frontend/A64/translate/impl/floating_point_conversion_fixed_point.cpp
+index 5fa7ac1f..d92e8fcb 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/floating_point_conversion_fixed_point.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/floating_point_conversion_fixed_point.cpp
+@@ -10,7 +10,7 @@ namespace Dynarmic::A64 {
+ bool TranslatorVisitor::SCVTF_float_fix(bool sf, Imm<2> type, Imm<6> scale, Reg Rn, Vec Vd) {
+     const size_t intsize = sf ? 64 : 32;
+     const auto fltsize = FPGetDataSize(type);
+-    if (!fltsize || *fltsize == 16) {
++    if (!fltsize) {
+         return UnallocatedEncoding();
+     }
+     if (!sf && !scale.Bit<5>()) {
+@@ -20,8 +20,10 @@ bool TranslatorVisitor::SCVTF_float_fix(bool sf, Imm<2> type, Imm<6> scale, Reg
+     const FP::RoundingMode rounding_mode = ir.current_location->FPCR().RMode();
+ 
+     const IR::U32U64 intval = X(intsize, Rn);
+-    const IR::U32U64 fltval = [&]() -> IR::U32U64 {
++    const IR::U16U32U64 fltval = [&]() -> IR::U16U32U64 {
+         switch (*fltsize) {
++        case 16:
++            return ir.FPSignedFixedToHalf(intval, fracbits, rounding_mode);
+         case 32:
+             return ir.FPSignedFixedToSingle(intval, fracbits, rounding_mode);
+         case 64:
+@@ -37,7 +39,7 @@ bool TranslatorVisitor::SCVTF_float_fix(bool sf, Imm<2> type, Imm<6> scale, Reg
+ bool TranslatorVisitor::UCVTF_float_fix(bool sf, Imm<2> type, Imm<6> scale, Reg Rn, Vec Vd) {
+     const size_t intsize = sf ? 64 : 32;
+     const auto fltsize = FPGetDataSize(type);
+-    if (!fltsize || *fltsize == 16) {
++    if (!fltsize) {
+         return UnallocatedEncoding();
+     }
+     if (!sf && !scale.Bit<5>()) {
+@@ -47,8 +49,10 @@ bool TranslatorVisitor::UCVTF_float_fix(bool sf, Imm<2> type, Imm<6> scale, Reg
+     const FP::RoundingMode rounding_mode = ir.current_location->FPCR().RMode();
+ 
+     const IR::U32U64 intval = X(intsize, Rn);
+-    const IR::U32U64 fltval = [&]() -> IR::U32U64 {
++    const IR::U16U32U64 fltval = [&]() -> IR::U16U32U64 {
+         switch (*fltsize) {
++        case 16:
++            return ir.FPUnsignedFixedToHalf(intval, fracbits, rounding_mode);
+         case 32:
+             return ir.FPUnsignedFixedToSingle(intval, fracbits, rounding_mode);
+         case 64:
+diff --git a/src/dynarmic/frontend/A64/translate/impl/floating_point_conversion_integer.cpp b/src/dynarmic/frontend/A64/translate/impl/floating_point_conversion_integer.cpp
+index 2f98ebfb..70e85303 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/floating_point_conversion_integer.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/floating_point_conversion_integer.cpp
+@@ -11,14 +11,16 @@ namespace Dynarmic::A64 {
+ bool TranslatorVisitor::SCVTF_float_int(bool sf, Imm<2> type, Reg Rn, Vec Vd) {
+     const size_t intsize = sf ? 64 : 32;
+     const auto fltsize = FPGetDataSize(type);
+-    if (!fltsize || *fltsize == 16) {
++    if (!fltsize) {
+         return UnallocatedEncoding();
+     }
+ 
+     const IR::U32U64 intval = X(intsize, Rn);
+-    IR::U32U64 fltval;
++    IR::U16U32U64 fltval;
+ 
+-    if (*fltsize == 32) {
++    if (*fltsize == 16) {
++        fltval = ir.FPSignedFixedToHalf(intval, 0, ir.current_location->FPCR().RMode());
++    } else if (*fltsize == 32) {
+         fltval = ir.FPSignedFixedToSingle(intval, 0, ir.current_location->FPCR().RMode());
+     } else if (*fltsize == 64) {
+         fltval = ir.FPSignedFixedToDouble(intval, 0, ir.current_location->FPCR().RMode());
+@@ -34,14 +36,16 @@ bool TranslatorVisitor::SCVTF_float_int(bool sf, Imm<2> type, Reg Rn, Vec Vd) {
+ bool TranslatorVisitor::UCVTF_float_int(bool sf, Imm<2> type, Reg Rn, Vec Vd) {
+     const size_t intsize = sf ? 64 : 32;
+     const auto fltsize = FPGetDataSize(type);
+-    if (!fltsize || *fltsize == 16) {
++    if (!fltsize) {
+         return UnallocatedEncoding();
+     }
+ 
+     const IR::U32U64 intval = X(intsize, Rn);
+-    IR::U32U64 fltval;
++    IR::U16U32U64 fltval;
+ 
+-    if (*fltsize == 32) {
++    if (*fltsize == 16) {
++        fltval = ir.FPUnsignedFixedToHalf(intval, 0, ir.current_location->FPCR().RMode());
++    } else if (*fltsize == 32) {
+         fltval = ir.FPUnsignedFixedToSingle(intval, 0, ir.current_location->FPCR().RMode());
+     } else if (*fltsize == 64) {
+         fltval = ir.FPUnsignedFixedToDouble(intval, 0, ir.current_location->FPCR().RMode());
+@@ -196,4 +200,12 @@ bool TranslatorVisitor::FCVTMU_float(bool sf, Imm<2> type, Vec Vn, Reg Rd) {
+     return FloaingPointConvertUnsignedInteger(*this, sf, type, Vn, Rd, FP::RoundingMode::TowardsMinusInfinity);
+ }
+ 
++bool TranslatorVisitor::FJCVTZS(Vec Vn, Reg Rd) {
++    const IR::U64 operand = V_scalar(64, Vn);
++    const IR::U64 packed = ir.FPToFixedJS_F64_S32(operand);
++    X(32, Rd, ir.LeastSignificantWord(packed));
++    ir.SetNZCVRaw(ir.MostSignificantWord(packed).result);
++    return true;
++}
++
+ }  // namespace Dynarmic::A64
+diff --git a/src/dynarmic/frontend/A64/translate/impl/floating_point_data_processing_one_register.cpp b/src/dynarmic/frontend/A64/translate/impl/floating_point_data_processing_one_register.cpp
+index 187f0a89..d22c9440 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/floating_point_data_processing_one_register.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/floating_point_data_processing_one_register.cpp
+@@ -45,12 +45,12 @@ bool TranslatorVisitor::FNEG_float(Imm<2> type, Vec Vn, Vec Vd) {
+ 
+ bool TranslatorVisitor::FSQRT_float(Imm<2> type, Vec Vn, Vec Vd) {
+     const auto datasize = FPGetDataSize(type);
+-    if (!datasize || *datasize == 16) {
++    if (!datasize) {
+         return UnallocatedEncoding();
+     }
+ 
+-    const IR::U32U64 operand = V_scalar(*datasize, Vn);
+-    const IR::U32U64 result = ir.FPSqrt(operand);
++    const IR::U16U32U64 operand = V_scalar(*datasize, Vn);
++    const IR::U16U32U64 result = ir.FPSqrt(operand);
+     V_scalar(*datasize, Vd, result);
+     return true;
+ }
+diff --git a/src/dynarmic/frontend/A64/translate/impl/floating_point_data_processing_two_register.cpp b/src/dynarmic/frontend/A64/translate/impl/floating_point_data_processing_two_register.cpp
+index a4dbda9c..b9d59666 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/floating_point_data_processing_two_register.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/floating_point_data_processing_two_register.cpp
+@@ -9,14 +9,14 @@ namespace Dynarmic::A64 {
+ 
+ bool TranslatorVisitor::FMUL_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+     const auto datasize = FPGetDataSize(type);
+-    if (!datasize || *datasize == 16) {
++    if (!datasize) {
+         return UnallocatedEncoding();
+     }
+ 
+-    const IR::U32U64 operand1 = V_scalar(*datasize, Vn);
+-    const IR::U32U64 operand2 = V_scalar(*datasize, Vm);
++    const IR::U16U32U64 operand1 = V_scalar(*datasize, Vn);
++    const IR::U16U32U64 operand2 = V_scalar(*datasize, Vm);
+ 
+-    const IR::U32U64 result = ir.FPMul(operand1, operand2);
++    const IR::U16U32U64 result = ir.FPMul(operand1, operand2);
+ 
+     V_scalar(*datasize, Vd, result);
+     return true;
+@@ -24,14 +24,14 @@ bool TranslatorVisitor::FMUL_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+ 
+ bool TranslatorVisitor::FDIV_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+     const auto datasize = FPGetDataSize(type);
+-    if (!datasize || *datasize == 16) {
++    if (!datasize) {
+         return UnallocatedEncoding();
+     }
+ 
+-    const IR::U32U64 operand1 = V_scalar(*datasize, Vn);
+-    const IR::U32U64 operand2 = V_scalar(*datasize, Vm);
++    const IR::U16U32U64 operand1 = V_scalar(*datasize, Vn);
++    const IR::U16U32U64 operand2 = V_scalar(*datasize, Vm);
+ 
+-    const IR::U32U64 result = ir.FPDiv(operand1, operand2);
++    const IR::U16U32U64 result = ir.FPDiv(operand1, operand2);
+ 
+     V_scalar(*datasize, Vd, result);
+     return true;
+@@ -39,14 +39,14 @@ bool TranslatorVisitor::FDIV_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+ 
+ bool TranslatorVisitor::FADD_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+     const auto datasize = FPGetDataSize(type);
+-    if (!datasize || *datasize == 16) {
++    if (!datasize) {
+         return UnallocatedEncoding();
+     }
+ 
+-    const IR::U32U64 operand1 = V_scalar(*datasize, Vn);
+-    const IR::U32U64 operand2 = V_scalar(*datasize, Vm);
++    const IR::U16U32U64 operand1 = V_scalar(*datasize, Vn);
++    const IR::U16U32U64 operand2 = V_scalar(*datasize, Vm);
+ 
+-    const IR::U32U64 result = ir.FPAdd(operand1, operand2);
++    const IR::U16U32U64 result = ir.FPAdd(operand1, operand2);
+ 
+     V_scalar(*datasize, Vd, result);
+     return true;
+@@ -54,14 +54,14 @@ bool TranslatorVisitor::FADD_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+ 
+ bool TranslatorVisitor::FSUB_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+     const auto datasize = FPGetDataSize(type);
+-    if (!datasize || *datasize == 16) {
++    if (!datasize) {
+         return UnallocatedEncoding();
+     }
+ 
+-    const IR::U32U64 operand1 = V_scalar(*datasize, Vn);
+-    const IR::U32U64 operand2 = V_scalar(*datasize, Vm);
++    const IR::U16U32U64 operand1 = V_scalar(*datasize, Vn);
++    const IR::U16U32U64 operand2 = V_scalar(*datasize, Vm);
+ 
+-    const IR::U32U64 result = ir.FPSub(operand1, operand2);
++    const IR::U16U32U64 result = ir.FPSub(operand1, operand2);
+ 
+     V_scalar(*datasize, Vd, result);
+     return true;
+@@ -69,14 +69,14 @@ bool TranslatorVisitor::FSUB_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+ 
+ bool TranslatorVisitor::FMAX_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+     const auto datasize = FPGetDataSize(type);
+-    if (!datasize || *datasize == 16) {
++    if (!datasize) {
+         return UnallocatedEncoding();
+     }
+ 
+-    const IR::U32U64 operand1 = V_scalar(*datasize, Vn);
+-    const IR::U32U64 operand2 = V_scalar(*datasize, Vm);
++    const IR::U16U32U64 operand1 = V_scalar(*datasize, Vn);
++    const IR::U16U32U64 operand2 = V_scalar(*datasize, Vm);
+ 
+-    const IR::U32U64 result = ir.FPMax(operand1, operand2);
++    const IR::U16U32U64 result = ir.FPMax(operand1, operand2);
+ 
+     V_scalar(*datasize, Vd, result);
+     return true;
+@@ -84,14 +84,14 @@ bool TranslatorVisitor::FMAX_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+ 
+ bool TranslatorVisitor::FMIN_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+     const auto datasize = FPGetDataSize(type);
+-    if (!datasize || *datasize == 16) {
++    if (!datasize) {
+         return UnallocatedEncoding();
+     }
+ 
+-    const IR::U32U64 operand1 = V_scalar(*datasize, Vn);
+-    const IR::U32U64 operand2 = V_scalar(*datasize, Vm);
++    const IR::U16U32U64 operand1 = V_scalar(*datasize, Vn);
++    const IR::U16U32U64 operand2 = V_scalar(*datasize, Vm);
+ 
+-    const IR::U32U64 result = ir.FPMin(operand1, operand2);
++    const IR::U16U32U64 result = ir.FPMin(operand1, operand2);
+ 
+     V_scalar(*datasize, Vd, result);
+     return true;
+@@ -99,14 +99,14 @@ bool TranslatorVisitor::FMIN_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+ 
+ bool TranslatorVisitor::FMAXNM_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+     const auto datasize = FPGetDataSize(type);
+-    if (!datasize || *datasize == 16) {
++    if (!datasize) {
+         return UnallocatedEncoding();
+     }
+ 
+-    const IR::U32U64 operand1 = V_scalar(*datasize, Vn);
+-    const IR::U32U64 operand2 = V_scalar(*datasize, Vm);
++    const IR::U16U32U64 operand1 = V_scalar(*datasize, Vn);
++    const IR::U16U32U64 operand2 = V_scalar(*datasize, Vm);
+ 
+-    const IR::U32U64 result = ir.FPMaxNumeric(operand1, operand2);
++    const IR::U16U32U64 result = ir.FPMaxNumeric(operand1, operand2);
+ 
+     V_scalar(*datasize, Vd, result);
+     return true;
+@@ -114,14 +114,14 @@ bool TranslatorVisitor::FMAXNM_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+ 
+ bool TranslatorVisitor::FMINNM_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+     const auto datasize = FPGetDataSize(type);
+-    if (!datasize || *datasize == 16) {
++    if (!datasize) {
+         return UnallocatedEncoding();
+     }
+ 
+-    const IR::U32U64 operand1 = V_scalar(*datasize, Vn);
+-    const IR::U32U64 operand2 = V_scalar(*datasize, Vm);
++    const IR::U16U32U64 operand1 = V_scalar(*datasize, Vn);
++    const IR::U16U32U64 operand2 = V_scalar(*datasize, Vm);
+ 
+-    const IR::U32U64 result = ir.FPMinNumeric(operand1, operand2);
++    const IR::U16U32U64 result = ir.FPMinNumeric(operand1, operand2);
+ 
+     V_scalar(*datasize, Vd, result);
+     return true;
+@@ -129,14 +129,14 @@ bool TranslatorVisitor::FMINNM_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+ 
+ bool TranslatorVisitor::FNMUL_float(Imm<2> type, Vec Vm, Vec Vn, Vec Vd) {
+     const auto datasize = FPGetDataSize(type);
+-    if (!datasize || *datasize == 16) {
++    if (!datasize) {
+         return UnallocatedEncoding();
+     }
+ 
+-    const IR::U32U64 operand1 = V_scalar(*datasize, Vn);
+-    const IR::U32U64 operand2 = V_scalar(*datasize, Vm);
++    const IR::U16U32U64 operand1 = V_scalar(*datasize, Vn);
++    const IR::U16U32U64 operand2 = V_scalar(*datasize, Vm);
+ 
+-    const IR::U32U64 result = ir.FPNeg(ir.FPMul(operand1, operand2));
++    const IR::U16U32U64 result = ir.FPNeg(ir.FPMul(operand1, operand2));
+ 
+     V_scalar(*datasize, Vd, result);
+     return true;
+diff --git a/src/dynarmic/frontend/A64/translate/impl/impl.h b/src/dynarmic/frontend/A64/translate/impl/impl.h
+index 86bc534d..451a74df 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/impl.h
++++ b/src/dynarmic/frontend/A64/translate/impl/impl.h
+@@ -272,6 +272,7 @@ struct TranslatorVisitor final {
+     bool STRx_LDRx_imm_1(Imm<2> size, Imm<2> opc, Imm<9> imm9, bool not_postindex, Reg Rn, Reg Rt);
+     bool STRx_LDRx_imm_2(Imm<2> size, Imm<2> opc, Imm<12> imm12, Reg Rn, Reg Rt);
+     bool STURx_LDURx(Imm<2> size, Imm<2> opc, Imm<9> imm9, Reg Rn, Reg Rt);
++    bool LDAPUR_STLUR_gen(Imm<2> size, Imm<2> opc, Imm<9> imm9, Reg Rn, Reg Rt);
+     bool PRFM_imm(Imm<12> imm12, Reg Rn, Reg Rt);
+     bool PRFM_unscaled_imm(Imm<9> imm9, Reg Rn, Reg Rt);
+     bool STR_imm_fpsimd_1(Imm<2> size, Imm<1> opc_1, Imm<9> imm9, bool not_postindex, Reg Rn, Vec Vt);
+@@ -313,16 +314,16 @@ struct TranslatorVisitor final {
+     bool LDUMINH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+     bool SWPH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+     bool LDAPRH(Reg Rn, Reg Rt);
+-    bool LDADD(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDCLR(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDEOR(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDSET(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDSMAX(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDSMIN(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDUMAX(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDUMIN(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool SWP(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+-    bool LDAPR(Reg Rn, Reg Rt);
++    bool LDADD(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDCLR(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDEOR(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDSET(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDSMAX(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDSMIN(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDUMAX(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDUMIN(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool SWP(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDAPR(bool sz, Reg Rn, Reg Rt);
+ 
+     // Loads and stores - Load/Store register (register offset)
+     bool STRx_reg(Imm<2> size, Imm<1> opc_1, Reg Rm, Imm<3> option, bool S, Reg Rn, Reg Rt);
+diff --git a/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp b/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp
+index 0e67e11b..643e7399 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp
+@@ -206,4 +206,126 @@ bool TranslatorVisitor::LDAR(Imm<2> sz, Reg Rn, Reg Rt) {
+     return OrderedSharedDecodeAndOperation(*this, size, L, o0, Rn, Rt);
+ }
+ 
++namespace {
++
++IR::U64 AtomicAddress(TranslatorVisitor& v, Reg Rn) {
++    return Rn == Reg::SP ? IR::U64{v.SP(64)} : IR::U64{v.X(64, Rn)};
++}
++
++bool AtomicRmwHelper(TranslatorVisitor& v, size_t size, Reg Rs, Reg Rn, Reg Rt, IREmitter::AtomicRmwOp op) {
++    const size_t elsize = 8 << size;
++    const size_t regsize = elsize == 64 ? 64 : 32;
++    const IR::U64 addr = AtomicAddress(v, Rn);
++    switch (elsize) {
++    case 8: {
++        const IR::U8 old = v.ir.AtomicRMW8(addr, v.X(8, Rs), op);
++        v.X(regsize, Rt, v.ir.ZeroExtendByteToWord(old));
++        return true;
++    }
++    case 16: {
++        const IR::U16 old = v.ir.AtomicRMW16(addr, v.X(16, Rs), op);
++        v.X(regsize, Rt, v.ir.ZeroExtendHalfToWord(old));
++        return true;
++    }
++    case 32: {
++        const IR::U32 old = v.ir.AtomicRMW32(addr, v.X(32, Rs), op);
++        v.X(32, Rt, old);
++        return true;
++    }
++    case 64: {
++        const IR::U64 old = v.ir.AtomicRMW64(addr, v.X(64, Rs), op);
++        v.X(64, Rt, old);
++        return true;
++    }
++    default:
++        UNREACHABLE();
++    }
++}
++
++}  // namespace
++
++bool TranslatorVisitor::CASP(bool sz, [[maybe_unused]] bool L, Reg Rs, [[maybe_unused]] bool o0, Reg Rn, Reg Rt) {
++    const size_t rs_idx = static_cast<size_t>(Rs);
++    const size_t rt_idx = static_cast<size_t>(Rt);
++    if ((rs_idx & 1u) != 0 || (rt_idx & 1u) != 0) {
++        return UnallocatedEncoding();
++    }
++    const Reg Rs1 = static_cast<Reg>(rs_idx + 1);
++    const Reg Rt1 = static_cast<Reg>(rt_idx + 1);
++    const IR::U64 addr = AtomicAddress(*this, Rn);
++    if (!sz) {
++        const IR::U64 cmp = ir.Pack2x32To1x64(X(32, Rs), X(32, Rs1));
++        const IR::U64 desired = ir.Pack2x32To1x64(X(32, Rt), X(32, Rt1));
++        const IR::U64 old = ir.AtomicCAS64(addr, cmp, desired);
++        X(32, Rs, ir.LeastSignificantWord(old));
++        X(32, Rs1, ir.MostSignificantWord(old).result);
++    } else {
++        const IR::U128 cmp = ir.Pack2x64To1x128(X(64, Rs), X(64, Rs1));
++        const IR::U128 desired = ir.Pack2x64To1x128(X(64, Rt), X(64, Rt1));
++        const IR::U128 old = ir.AtomicCAS128(addr, cmp, desired);
++        X(64, Rs, ir.VectorGetElement(64, old, 0));
++        X(64, Rs1, ir.VectorGetElement(64, old, 1));
++    }
++    return true;
++}
++
++bool TranslatorVisitor::CASB([[maybe_unused]] bool L, Reg Rs, [[maybe_unused]] bool o0, Reg Rn, Reg Rt) {
++    const IR::U64 addr = AtomicAddress(*this, Rn);
++    const IR::U8 old = ir.AtomicCAS8(addr, X(8, Rs), X(8, Rt));
++    X(32, Rs, ir.ZeroExtendByteToWord(old));
++    return true;
++}
++
++bool TranslatorVisitor::CASH([[maybe_unused]] bool L, Reg Rs, [[maybe_unused]] bool o0, Reg Rn, Reg Rt) {
++    const IR::U64 addr = AtomicAddress(*this, Rn);
++    const IR::U16 old = ir.AtomicCAS16(addr, X(16, Rs), X(16, Rt));
++    X(32, Rs, ir.ZeroExtendHalfToWord(old));
++    return true;
++}
++
++bool TranslatorVisitor::CAS(bool sz, [[maybe_unused]] bool L, Reg Rs, [[maybe_unused]] bool o0, Reg Rn, Reg Rt) {
++    const IR::U64 addr = AtomicAddress(*this, Rn);
++    if (!sz) {
++        const IR::U32 old = ir.AtomicCAS32(addr, X(32, Rs), X(32, Rt));
++        X(32, Rs, old);
++    } else {
++        const IR::U64 old = ir.AtomicCAS64(addr, X(64, Rs), X(64, Rt));
++        X(64, Rs, old);
++    }
++    return true;
++}
++
++bool TranslatorVisitor::LDADDB(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 0, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Add); }
++bool TranslatorVisitor::LDCLRB(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 0, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Clr); }
++bool TranslatorVisitor::LDEORB(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 0, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Eor); }
++bool TranslatorVisitor::LDSETB(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 0, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Set); }
++bool TranslatorVisitor::LDSMAXB(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 0, Rs, Rn, Rt, IREmitter::AtomicRmwOp::SMax); }
++bool TranslatorVisitor::LDSMINB(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 0, Rs, Rn, Rt, IREmitter::AtomicRmwOp::SMin); }
++bool TranslatorVisitor::LDUMAXB(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 0, Rs, Rn, Rt, IREmitter::AtomicRmwOp::UMax); }
++bool TranslatorVisitor::LDUMINB(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 0, Rs, Rn, Rt, IREmitter::AtomicRmwOp::UMin); }
++bool TranslatorVisitor::SWPB(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 0, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Swp); }
++bool TranslatorVisitor::LDAPRB(Reg Rn, Reg Rt) { return OrderedSharedDecodeAndOperation(*this, 0, true, false, Rn, Rt); }
++
++bool TranslatorVisitor::LDADDH(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 1, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Add); }
++bool TranslatorVisitor::LDCLRH(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 1, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Clr); }
++bool TranslatorVisitor::LDEORH(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 1, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Eor); }
++bool TranslatorVisitor::LDSETH(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 1, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Set); }
++bool TranslatorVisitor::LDSMAXH(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 1, Rs, Rn, Rt, IREmitter::AtomicRmwOp::SMax); }
++bool TranslatorVisitor::LDSMINH(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 1, Rs, Rn, Rt, IREmitter::AtomicRmwOp::SMin); }
++bool TranslatorVisitor::LDUMAXH(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 1, Rs, Rn, Rt, IREmitter::AtomicRmwOp::UMax); }
++bool TranslatorVisitor::LDUMINH(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 1, Rs, Rn, Rt, IREmitter::AtomicRmwOp::UMin); }
++bool TranslatorVisitor::SWPH(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, 1, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Swp); }
++bool TranslatorVisitor::LDAPRH(Reg Rn, Reg Rt) { return OrderedSharedDecodeAndOperation(*this, 1, true, false, Rn, Rt); }
++
++bool TranslatorVisitor::LDADD(bool sz, bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, sz ? 3 : 2, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Add); }
++bool TranslatorVisitor::LDCLR(bool sz, bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, sz ? 3 : 2, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Clr); }
++bool TranslatorVisitor::LDEOR(bool sz, bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, sz ? 3 : 2, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Eor); }
++bool TranslatorVisitor::LDSET(bool sz, bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, sz ? 3 : 2, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Set); }
++bool TranslatorVisitor::LDSMAX(bool sz, bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, sz ? 3 : 2, Rs, Rn, Rt, IREmitter::AtomicRmwOp::SMax); }
++bool TranslatorVisitor::LDSMIN(bool sz, bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, sz ? 3 : 2, Rs, Rn, Rt, IREmitter::AtomicRmwOp::SMin); }
++bool TranslatorVisitor::LDUMAX(bool sz, bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, sz ? 3 : 2, Rs, Rn, Rt, IREmitter::AtomicRmwOp::UMax); }
++bool TranslatorVisitor::LDUMIN(bool sz, bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, sz ? 3 : 2, Rs, Rn, Rt, IREmitter::AtomicRmwOp::UMin); }
++bool TranslatorVisitor::SWP(bool sz, bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwHelper(*this, sz ? 3 : 2, Rs, Rn, Rt, IREmitter::AtomicRmwOp::Swp); }
++bool TranslatorVisitor::LDAPR(bool sz, Reg Rn, Reg Rt) { return OrderedSharedDecodeAndOperation(*this, sz ? 3 : 2, true, false, Rn, Rt); }
++
+ }  // namespace Dynarmic::A64
+diff --git a/src/dynarmic/frontend/A64/translate/impl/load_store_register_immediate.cpp b/src/dynarmic/frontend/A64/translate/impl/load_store_register_immediate.cpp
+index d939c45f..ce74a7a3 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/load_store_register_immediate.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/load_store_register_immediate.cpp
+@@ -7,7 +7,7 @@
+ 
+ namespace Dynarmic::A64 {
+ 
+-static bool LoadStoreRegisterImmediate(TranslatorVisitor& v, bool wback, bool postindex, size_t scale, u64 offset, Imm<2> size, Imm<2> opc, Reg Rn, Reg Rt) {
++static bool LoadStoreRegisterImmediate(TranslatorVisitor& v, bool wback, bool postindex, size_t scale, u64 offset, Imm<2> size, Imm<2> opc, Reg Rn, Reg Rt, IR::AccType acctype = IR::AccType::NORMAL) {
+     IR::MemOp memop;
+     bool signed_ = false;
+     size_t regsize = 0;
+@@ -43,11 +43,11 @@ static bool LoadStoreRegisterImmediate(TranslatorVisitor& v, bool wback, bool po
+     switch (memop) {
+     case IR::MemOp::STORE: {
+         const auto data = v.X(datasize, Rt);
+-        v.Mem(address, datasize / 8, IR::AccType::NORMAL, data);
++        v.Mem(address, datasize / 8, acctype, data);
+         break;
+     }
+     case IR::MemOp::LOAD: {
+-        const auto data = v.Mem(address, datasize / 8, IR::AccType::NORMAL);
++        const auto data = v.Mem(address, datasize / 8, acctype);
+         if (signed_) {
+             v.X(regsize, Rt, v.SignExtend(data, regsize));
+         } else {
+@@ -102,6 +102,14 @@ bool TranslatorVisitor::STURx_LDURx(Imm<2> size, Imm<2> opc, Imm<9> imm9, Reg Rn
+     return LoadStoreRegisterImmediate(*this, wback, postindex, scale, offset, size, opc, Rn, Rt);
+ }
+ 
++bool TranslatorVisitor::LDAPUR_STLUR_gen(Imm<2> size, Imm<2> opc, Imm<9> imm9, Reg Rn, Reg Rt) {
++    const size_t scale = size.ZeroExtend<size_t>();
++    const u64 offset = imm9.SignExtend<u64>();
++    const auto acctype = opc.Bit<0>() ? IR::AccType::LIMITEDORDERED : IR::AccType::ORDERED;
++
++    return LoadStoreRegisterImmediate(*this, false, false, scale, offset, size, opc, Rn, Rt, acctype);
++}
++
+ bool TranslatorVisitor::PRFM_imm([[maybe_unused]] Imm<12> imm12, [[maybe_unused]] Reg Rn, [[maybe_unused]] Reg Rt) {
+     // Currently a NOP (which is valid behavior, as indicated by
+     // the ARMv8 architecture reference manual)
+diff --git a/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp b/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp
+index 5c8bf13a..c4f21f8f 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp
+@@ -130,12 +130,7 @@ enum class ComparisonType {
+     AbsoluteGT
+ };
+ 
+-bool FPCompareRegister(TranslatorVisitor& v, bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd, ComparisonType type) {
+-    if (sz && !Q) {
+-        return v.ReservedValue();
+-    }
+-
+-    const size_t esize = sz ? 64 : 32;
++bool FPCompareRegisterWithEsize(TranslatorVisitor& v, bool Q, size_t esize, Vec Vm, Vec Vn, Vec Vd, ComparisonType type) {
+     const size_t datasize = Q ? 128 : 64;
+ 
+     const IR::U128 operand1 = v.V(datasize, Vn);
+@@ -165,6 +160,13 @@ bool FPCompareRegister(TranslatorVisitor& v, bool Q, bool sz, Vec Vm, Vec Vn, Ve
+     return true;
+ }
+ 
++bool FPCompareRegister(TranslatorVisitor& v, bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd, ComparisonType type) {
++    if (sz && !Q) {
++        return v.ReservedValue();
++    }
++    return FPCompareRegisterWithEsize(v, Q, sz ? 64 : 32, Vm, Vn, Vd, type);
++}
++
+ enum class MinMaxOperation {
+     Min,
+     Max,
+@@ -203,12 +205,7 @@ bool VectorMinMaxOperation(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Ve
+     return true;
+ }
+ 
+-bool FPMinMaxOperation(TranslatorVisitor& v, bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd, MinMaxOperation operation) {
+-    if (sz && !Q) {
+-        return v.ReservedValue();
+-    }
+-
+-    const size_t esize = sz ? 64 : 32;
++bool FPMinMaxOperationWithEsize(TranslatorVisitor& v, bool Q, size_t esize, Vec Vm, Vec Vn, Vec Vd, MinMaxOperation operation) {
+     const size_t datasize = Q ? 128 : 64;
+ 
+     const IR::U128 operand1 = v.V(datasize, Vn);
+@@ -225,12 +222,14 @@ bool FPMinMaxOperation(TranslatorVisitor& v, bool Q, bool sz, Vec Vm, Vec Vn, Ve
+     return true;
+ }
+ 
+-bool FPMinMaxNumericOperation(TranslatorVisitor& v, bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd, MinMaxOperation operation) {
++bool FPMinMaxOperation(TranslatorVisitor& v, bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd, MinMaxOperation operation) {
+     if (sz && !Q) {
+         return v.ReservedValue();
+     }
++    return FPMinMaxOperationWithEsize(v, Q, sz ? 64 : 32, Vm, Vn, Vd, operation);
++}
+ 
+-    const size_t esize = sz ? 64 : 32;
++bool FPMinMaxNumericOperationWithEsize(TranslatorVisitor& v, bool Q, size_t esize, Vec Vm, Vec Vn, Vec Vd, MinMaxOperation operation) {
+     const size_t datasize = Q ? 128 : 64;
+ 
+     const IR::U128 operand1 = v.V(datasize, Vn);
+@@ -247,6 +246,13 @@ bool FPMinMaxNumericOperation(TranslatorVisitor& v, bool Q, bool sz, Vec Vm, Vec
+     return true;
+ }
+ 
++bool FPMinMaxNumericOperation(TranslatorVisitor& v, bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd, MinMaxOperation operation) {
++    if (sz && !Q) {
++        return v.ReservedValue();
++    }
++    return FPMinMaxNumericOperationWithEsize(v, Q, sz ? 64 : 32, Vm, Vn, Vd, operation);
++}
++
+ bool PairedMinMaxOperation(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd, MinMaxOperation operation, Signedness sign) {
+     if (size == 0b11) {
+         return v.ReservedValue();
+@@ -280,12 +286,7 @@ bool PairedMinMaxOperation(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Ve
+     return true;
+ }
+ 
+-bool FPPairedMinMax(TranslatorVisitor& v, bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd, IR::U32U64 (IREmitter::*fn)(const IR::U32U64&, const IR::U32U64&)) {
+-    if (sz && !Q) {
+-        return v.ReservedValue();
+-    }
+-
+-    const size_t esize = sz ? 64 : 32;
++bool FPPairedMinMaxWithEsize(TranslatorVisitor& v, bool Q, size_t esize, Vec Vm, Vec Vn, Vec Vd, IR::U16U32U64 (IREmitter::*fn)(const IR::U16U32U64&, const IR::U16U32U64&)) {
+     const size_t datasize = Q ? 128 : 64;
+     const size_t elements = datasize / esize;
+     const size_t boundary = elements / 2;
+@@ -311,6 +312,13 @@ bool FPPairedMinMax(TranslatorVisitor& v, bool Q, bool sz, Vec Vm, Vec Vn, Vec V
+     return true;
+ }
+ 
++bool FPPairedMinMax(TranslatorVisitor& v, bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd, IR::U16U32U64 (IREmitter::*fn)(const IR::U16U32U64&, const IR::U16U32U64&)) {
++    if (sz && !Q) {
++        return v.ReservedValue();
++    }
++    return FPPairedMinMaxWithEsize(v, Q, sz ? 64 : 32, Vm, Vn, Vd, fn);
++}
++
+ bool SaturatingArithmeticOperation(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd, Operation op, Signedness sign) {
+     if (size == 0b11 && !Q) {
+         return v.ReservedValue();
+@@ -625,6 +633,15 @@ bool TranslatorVisitor::ADDP_vec(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+     return true;
+ }
+ 
++bool TranslatorVisitor::FABD_3(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    const size_t datasize = Q ? 128 : 64;
++    const IR::U128 operand1 = V(datasize, Vn);
++    const IR::U128 operand2 = V(datasize, Vm);
++    const IR::U128 result = ir.FPVectorAbs(16, ir.FPVectorSub(16, operand1, operand2));
++    V(datasize, Vd, result);
++    return true;
++}
++
+ bool TranslatorVisitor::FABD_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     if (sz && !Q) {
+         return ReservedValue();
+@@ -641,14 +658,31 @@ bool TranslatorVisitor::FABD_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return true;
+ }
+ 
++bool TranslatorVisitor::FACGE_3(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    return FPCompareRegisterWithEsize(*this, Q, 16, Vm, Vn, Vd, ComparisonType::AbsoluteGE);
++}
++
+ bool TranslatorVisitor::FACGE_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return FPCompareRegister(*this, Q, sz, Vm, Vn, Vd, ComparisonType::AbsoluteGE);
+ }
+ 
++bool TranslatorVisitor::FACGT_3(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    return FPCompareRegisterWithEsize(*this, Q, 16, Vm, Vn, Vd, ComparisonType::AbsoluteGT);
++}
++
+ bool TranslatorVisitor::FACGT_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return FPCompareRegister(*this, Q, sz, Vm, Vn, Vd, ComparisonType::AbsoluteGT);
+ }
+ 
++bool TranslatorVisitor::FADD_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    const size_t datasize = Q ? 128 : 64;
++    const IR::U128 operand1 = V(datasize, Vn);
++    const IR::U128 operand2 = V(datasize, Vm);
++    const IR::U128 result = ir.FPVectorAdd(16, operand1, operand2);
++    V(datasize, Vd, result);
++    return true;
++}
++
+ bool TranslatorVisitor::FADD_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     if (sz && !Q) {
+         return ReservedValue();
+@@ -740,10 +774,18 @@ bool TranslatorVisitor::FCMEQ_reg_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return FPCompareRegister(*this, Q, sz, Vm, Vn, Vd, ComparisonType::EQ);
+ }
+ 
++bool TranslatorVisitor::FCMGE_reg_3(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    return FPCompareRegisterWithEsize(*this, Q, 16, Vm, Vn, Vd, ComparisonType::GE);
++}
++
+ bool TranslatorVisitor::FCMGE_reg_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return FPCompareRegister(*this, Q, sz, Vm, Vn, Vd, ComparisonType::GE);
+ }
+ 
++bool TranslatorVisitor::FCMGT_reg_3(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    return FPCompareRegisterWithEsize(*this, Q, 16, Vm, Vn, Vd, ComparisonType::GT);
++}
++
+ bool TranslatorVisitor::FCMGT_reg_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return FPCompareRegister(*this, Q, sz, Vm, Vn, Vd, ComparisonType::GT);
+ }
+@@ -925,6 +967,15 @@ bool TranslatorVisitor::UMINP(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+     return PairedMinMaxOperation(*this, Q, size, Vm, Vn, Vd, MinMaxOperation::Min, Signedness::Unsigned);
+ }
+ 
++bool TranslatorVisitor::FSUB_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    const size_t datasize = Q ? 128 : 64;
++    const IR::U128 operand1 = V(datasize, Vn);
++    const IR::U128 operand2 = V(datasize, Vm);
++    const IR::U128 result = ir.FPVectorSub(16, operand1, operand2);
++    V(datasize, Vd, result);
++    return true;
++}
++
+ bool TranslatorVisitor::FSUB_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     if (sz && !Q) {
+         return ReservedValue();
+@@ -1103,38 +1154,79 @@ bool TranslatorVisitor::EOR_asimd(bool Q, Vec Vm, Vec Vn, Vec Vd) {
+     return true;
+ }
+ 
++bool TranslatorVisitor::FMAX_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    return FPMinMaxOperationWithEsize(*this, Q, 16, Vm, Vn, Vd, MinMaxOperation::Max);
++}
++
+ bool TranslatorVisitor::FMAX_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return FPMinMaxOperation(*this, Q, sz, Vm, Vn, Vd, MinMaxOperation::Max);
+ }
+ 
++bool TranslatorVisitor::FMAXNM_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    return FPMinMaxNumericOperationWithEsize(*this, Q, 16, Vm, Vn, Vd, MinMaxOperation::Max);
++}
++
+ bool TranslatorVisitor::FMAXNM_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return FPMinMaxNumericOperation(*this, Q, sz, Vm, Vn, Vd, MinMaxOperation::Max);
+ }
+ 
++bool TranslatorVisitor::FMAXNMP_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    return FPPairedMinMaxWithEsize(*this, Q, 16, Vm, Vn, Vd, &IREmitter::FPMaxNumeric);
++}
++
+ bool TranslatorVisitor::FMAXNMP_vec_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return FPPairedMinMax(*this, Q, sz, Vm, Vn, Vd, &IREmitter::FPMaxNumeric);
+ }
+ 
++bool TranslatorVisitor::FMAXP_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    return FPPairedMinMaxWithEsize(*this, Q, 16, Vm, Vn, Vd, &IREmitter::FPMax);
++}
++
+ bool TranslatorVisitor::FMAXP_vec_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return FPPairedMinMax(*this, Q, sz, Vm, Vn, Vd, &IREmitter::FPMax);
+ }
+ 
++bool TranslatorVisitor::FMIN_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    return FPMinMaxOperationWithEsize(*this, Q, 16, Vm, Vn, Vd, MinMaxOperation::Min);
++}
++
+ bool TranslatorVisitor::FMIN_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return FPMinMaxOperation(*this, Q, sz, Vm, Vn, Vd, MinMaxOperation::Min);
+ }
+ 
++bool TranslatorVisitor::FMINNM_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    return FPMinMaxNumericOperationWithEsize(*this, Q, 16, Vm, Vn, Vd, MinMaxOperation::Min);
++}
++
+ bool TranslatorVisitor::FMINNM_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return FPMinMaxNumericOperation(*this, Q, sz, Vm, Vn, Vd, MinMaxOperation::Min);
+ }
+ 
++bool TranslatorVisitor::FMINNMP_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    return FPPairedMinMaxWithEsize(*this, Q, 16, Vm, Vn, Vd, &IREmitter::FPMinNumeric);
++}
++
+ bool TranslatorVisitor::FMINNMP_vec_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return FPPairedMinMax(*this, Q, sz, Vm, Vn, Vd, &IREmitter::FPMinNumeric);
+ }
+ 
++bool TranslatorVisitor::FMINP_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    return FPPairedMinMaxWithEsize(*this, Q, 16, Vm, Vn, Vd, &IREmitter::FPMin);
++}
++
+ bool TranslatorVisitor::FMINP_vec_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return FPPairedMinMax(*this, Q, sz, Vm, Vn, Vd, &IREmitter::FPMin);
+ }
+ 
++bool TranslatorVisitor::FADDP_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    const size_t datasize = Q ? 128 : 64;
++    const IR::U128 operand1 = V(datasize, Vn);
++    const IR::U128 operand2 = V(datasize, Vm);
++    const IR::U128 result = Q ? ir.FPVectorPairedAdd(16, operand1, operand2) : ir.FPVectorPairedAddLower(16, operand1, operand2);
++    V(datasize, Vd, result);
++    return true;
++}
++
+ bool TranslatorVisitor::FADDP_vec_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     if (sz && !Q) {
+         return ReservedValue();
+@@ -1150,6 +1242,15 @@ bool TranslatorVisitor::FADDP_vec_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return true;
+ }
+ 
++bool TranslatorVisitor::FMUL_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    const size_t datasize = Q ? 128 : 64;
++    const IR::U128 operand1 = V(datasize, Vn);
++    const IR::U128 operand2 = V(datasize, Vm);
++    const IR::U128 result = ir.FPVectorMul(16, operand1, operand2);
++    V(datasize, Vd, result);
++    return true;
++}
++
+ bool TranslatorVisitor::FMUL_vec_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     if (sz && !Q) {
+         return ReservedValue();
+@@ -1166,6 +1267,15 @@ bool TranslatorVisitor::FMUL_vec_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return true;
+ }
+ 
++bool TranslatorVisitor::FMULX_vec_3(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    const size_t datasize = Q ? 128 : 64;
++    const IR::U128 operand1 = V(datasize, Vn);
++    const IR::U128 operand2 = V(datasize, Vm);
++    const IR::U128 result = ir.FPVectorMulX(16, operand1, operand2);
++    V(datasize, Vd, result);
++    return true;
++}
++
+ bool TranslatorVisitor::FMULX_vec_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     if (sz && !Q) {
+         return ReservedValue();
+@@ -1182,6 +1292,15 @@ bool TranslatorVisitor::FMULX_vec_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     return true;
+ }
+ 
++bool TranslatorVisitor::FDIV_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
++    const size_t datasize = Q ? 128 : 64;
++    const IR::U128 operand1 = V(datasize, Vn);
++    const IR::U128 operand2 = V(datasize, Vm);
++    const IR::U128 result = ir.FPVectorDiv(16, operand1, operand2);
++    V(datasize, Vd, result);
++    return true;
++}
++
+ bool TranslatorVisitor::FDIV_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     if (sz && !Q) {
+         return ReservedValue();
+diff --git a/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp b/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp
+index ca3e3b95..fd0ee3ae 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp
+@@ -50,12 +50,7 @@ bool CompareAgainstZero(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vn, Vec V
+     return true;
+ }
+ 
+-bool FPCompareAgainstZero(TranslatorVisitor& v, bool Q, bool sz, Vec Vn, Vec Vd, ComparisonType type) {
+-    if (sz && !Q) {
+-        return v.ReservedValue();
+-    }
+-
+-    const size_t esize = sz ? 64 : 32;
++bool FPCompareAgainstZeroWithEsize(TranslatorVisitor& v, bool Q, size_t esize, Vec Vn, Vec Vd, ComparisonType type) {
+     const size_t datasize = Q ? 128 : 64;
+ 
+     const IR::U128 operand = v.V(datasize, Vn);
+@@ -81,18 +76,21 @@ bool FPCompareAgainstZero(TranslatorVisitor& v, bool Q, bool sz, Vec Vn, Vec Vd,
+     return true;
+ }
+ 
++bool FPCompareAgainstZero(TranslatorVisitor& v, bool Q, bool sz, Vec Vn, Vec Vd, ComparisonType type) {
++    if (sz && !Q) {
++        return v.ReservedValue();
++    }
++
++    return FPCompareAgainstZeroWithEsize(v, Q, sz ? 64 : 32, Vn, Vd, type);
++}
++
+ enum class Signedness {
+     Signed,
+     Unsigned
+ };
+ 
+-bool IntegerConvertToFloat(TranslatorVisitor& v, bool Q, bool sz, Vec Vn, Vec Vd, Signedness signedness) {
+-    if (sz && !Q) {
+-        return v.ReservedValue();
+-    }
+-
++bool IntegerConvertToFloatWithEsize(TranslatorVisitor& v, bool Q, size_t esize, Vec Vn, Vec Vd, Signedness signedness) {
+     const size_t datasize = Q ? 128 : 64;
+-    const size_t esize = sz ? 64 : 32;
+     const FP::RoundingMode rounding_mode = v.ir.current_location->FPCR().RMode();
+ 
+     const IR::U128 operand = v.V(datasize, Vn);
+@@ -104,13 +102,16 @@ bool IntegerConvertToFloat(TranslatorVisitor& v, bool Q, bool sz, Vec Vn, Vec Vd
+     return true;
+ }
+ 
+-bool FloatConvertToInteger(TranslatorVisitor& v, bool Q, bool sz, Vec Vn, Vec Vd, Signedness signedness, FP::RoundingMode rounding_mode) {
++bool IntegerConvertToFloat(TranslatorVisitor& v, bool Q, bool sz, Vec Vn, Vec Vd, Signedness signedness) {
+     if (sz && !Q) {
+         return v.ReservedValue();
+     }
+ 
++    return IntegerConvertToFloatWithEsize(v, Q, sz ? 64 : 32, Vn, Vd, signedness);
++}
++
++bool FloatConvertToIntegerWithEsize(TranslatorVisitor& v, bool Q, size_t esize, Vec Vn, Vec Vd, Signedness signedness, FP::RoundingMode rounding_mode) {
+     const size_t datasize = Q ? 128 : 64;
+-    const size_t esize = sz ? 64 : 32;
+ 
+     const IR::U128 operand = v.V(datasize, Vn);
+     const IR::U128 result = signedness == Signedness::Signed
+@@ -121,6 +122,14 @@ bool FloatConvertToInteger(TranslatorVisitor& v, bool Q, bool sz, Vec Vn, Vec Vd
+     return true;
+ }
+ 
++bool FloatConvertToInteger(TranslatorVisitor& v, bool Q, bool sz, Vec Vn, Vec Vd, Signedness signedness, FP::RoundingMode rounding_mode) {
++    if (sz && !Q) {
++        return v.ReservedValue();
++    }
++
++    return FloatConvertToIntegerWithEsize(v, Q, sz ? 64 : 32, Vn, Vd, signedness, rounding_mode);
++}
++
+ bool FloatRoundToIntegral(TranslatorVisitor& v, bool Q, bool sz, Vec Vn, Vec Vd, FP::RoundingMode rounding_mode, bool exact) {
+     if (sz && !Q) {
+         return v.ReservedValue();
+@@ -344,18 +353,34 @@ bool TranslatorVisitor::FCMEQ_zero_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FPCompareAgainstZero(*this, Q, sz, Vn, Vd, ComparisonType::EQ);
+ }
+ 
++bool TranslatorVisitor::FCMGE_zero_3(bool Q, Vec Vn, Vec Vd) {
++    return FPCompareAgainstZeroWithEsize(*this, Q, 16, Vn, Vd, ComparisonType::GE);
++}
++
+ bool TranslatorVisitor::FCMGE_zero_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FPCompareAgainstZero(*this, Q, sz, Vn, Vd, ComparisonType::GE);
+ }
+ 
++bool TranslatorVisitor::FCMGT_zero_3(bool Q, Vec Vn, Vec Vd) {
++    return FPCompareAgainstZeroWithEsize(*this, Q, 16, Vn, Vd, ComparisonType::GT);
++}
++
+ bool TranslatorVisitor::FCMGT_zero_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FPCompareAgainstZero(*this, Q, sz, Vn, Vd, ComparisonType::GT);
+ }
+ 
++bool TranslatorVisitor::FCMLE_3(bool Q, Vec Vn, Vec Vd) {
++    return FPCompareAgainstZeroWithEsize(*this, Q, 16, Vn, Vd, ComparisonType::LE);
++}
++
+ bool TranslatorVisitor::FCMLE_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FPCompareAgainstZero(*this, Q, sz, Vn, Vd, ComparisonType::LE);
+ }
+ 
++bool TranslatorVisitor::FCMLT_3(bool Q, Vec Vn, Vec Vd) {
++    return FPCompareAgainstZeroWithEsize(*this, Q, 16, Vn, Vd, ComparisonType::LT);
++}
++
+ bool TranslatorVisitor::FCMLT_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FPCompareAgainstZero(*this, Q, sz, Vn, Vd, ComparisonType::LT);
+ }
+@@ -410,18 +435,34 @@ bool TranslatorVisitor::FCVTN(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return true;
+ }
+ 
++bool TranslatorVisitor::FCVTNS_3(bool Q, Vec Vn, Vec Vd) {
++    return FloatConvertToIntegerWithEsize(*this, Q, 16, Vn, Vd, Signedness::Signed, FP::RoundingMode::ToNearest_TieEven);
++}
++
+ bool TranslatorVisitor::FCVTNS_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FloatConvertToInteger(*this, Q, sz, Vn, Vd, Signedness::Signed, FP::RoundingMode::ToNearest_TieEven);
+ }
+ 
++bool TranslatorVisitor::FCVTMS_3(bool Q, Vec Vn, Vec Vd) {
++    return FloatConvertToIntegerWithEsize(*this, Q, 16, Vn, Vd, Signedness::Signed, FP::RoundingMode::TowardsMinusInfinity);
++}
++
+ bool TranslatorVisitor::FCVTMS_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FloatConvertToInteger(*this, Q, sz, Vn, Vd, Signedness::Signed, FP::RoundingMode::TowardsMinusInfinity);
+ }
+ 
++bool TranslatorVisitor::FCVTAS_3(bool Q, Vec Vn, Vec Vd) {
++    return FloatConvertToIntegerWithEsize(*this, Q, 16, Vn, Vd, Signedness::Signed, FP::RoundingMode::ToNearest_TieAwayFromZero);
++}
++
+ bool TranslatorVisitor::FCVTAS_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FloatConvertToInteger(*this, Q, sz, Vn, Vd, Signedness::Signed, FP::RoundingMode::ToNearest_TieAwayFromZero);
+ }
+ 
++bool TranslatorVisitor::FCVTPS_3(bool Q, Vec Vn, Vec Vd) {
++    return FloatConvertToIntegerWithEsize(*this, Q, 16, Vn, Vd, Signedness::Signed, FP::RoundingMode::TowardsPlusInfinity);
++}
++
+ bool TranslatorVisitor::FCVTPS_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FloatConvertToInteger(*this, Q, sz, Vn, Vd, Signedness::Signed, FP::RoundingMode::TowardsPlusInfinity);
+ }
+@@ -446,26 +487,50 @@ bool TranslatorVisitor::FCVTXN_2(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return true;
+ }
+ 
++bool TranslatorVisitor::FCVTZS_int_3(bool Q, Vec Vn, Vec Vd) {
++    return FloatConvertToIntegerWithEsize(*this, Q, 16, Vn, Vd, Signedness::Signed, FP::RoundingMode::TowardsZero);
++}
++
+ bool TranslatorVisitor::FCVTZS_int_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FloatConvertToInteger(*this, Q, sz, Vn, Vd, Signedness::Signed, FP::RoundingMode::TowardsZero);
+ }
+ 
++bool TranslatorVisitor::FCVTNU_3(bool Q, Vec Vn, Vec Vd) {
++    return FloatConvertToIntegerWithEsize(*this, Q, 16, Vn, Vd, Signedness::Unsigned, FP::RoundingMode::ToNearest_TieEven);
++}
++
+ bool TranslatorVisitor::FCVTNU_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FloatConvertToInteger(*this, Q, sz, Vn, Vd, Signedness::Unsigned, FP::RoundingMode::ToNearest_TieEven);
+ }
+ 
++bool TranslatorVisitor::FCVTMU_3(bool Q, Vec Vn, Vec Vd) {
++    return FloatConvertToIntegerWithEsize(*this, Q, 16, Vn, Vd, Signedness::Unsigned, FP::RoundingMode::TowardsMinusInfinity);
++}
++
+ bool TranslatorVisitor::FCVTMU_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FloatConvertToInteger(*this, Q, sz, Vn, Vd, Signedness::Unsigned, FP::RoundingMode::TowardsMinusInfinity);
+ }
+ 
++bool TranslatorVisitor::FCVTAU_3(bool Q, Vec Vn, Vec Vd) {
++    return FloatConvertToIntegerWithEsize(*this, Q, 16, Vn, Vd, Signedness::Unsigned, FP::RoundingMode::ToNearest_TieAwayFromZero);
++}
++
+ bool TranslatorVisitor::FCVTAU_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FloatConvertToInteger(*this, Q, sz, Vn, Vd, Signedness::Unsigned, FP::RoundingMode::ToNearest_TieAwayFromZero);
+ }
+ 
++bool TranslatorVisitor::FCVTPU_3(bool Q, Vec Vn, Vec Vd) {
++    return FloatConvertToIntegerWithEsize(*this, Q, 16, Vn, Vd, Signedness::Unsigned, FP::RoundingMode::TowardsPlusInfinity);
++}
++
+ bool TranslatorVisitor::FCVTPU_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FloatConvertToInteger(*this, Q, sz, Vn, Vd, Signedness::Unsigned, FP::RoundingMode::TowardsPlusInfinity);
+ }
+ 
++bool TranslatorVisitor::FCVTZU_int_3(bool Q, Vec Vn, Vec Vd) {
++    return FloatConvertToIntegerWithEsize(*this, Q, 16, Vn, Vd, Signedness::Unsigned, FP::RoundingMode::TowardsZero);
++}
++
+ bool TranslatorVisitor::FCVTZU_int_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return FloatConvertToInteger(*this, Q, sz, Vn, Vd, Signedness::Unsigned, FP::RoundingMode::TowardsZero);
+ }
+@@ -552,6 +617,14 @@ bool TranslatorVisitor::FRECPE_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return true;
+ }
+ 
++bool TranslatorVisitor::FSQRT_1(bool Q, Vec Vn, Vec Vd) {
++    const size_t datasize = Q ? 128 : 64;
++    const IR::U128 operand = V(datasize, Vn);
++    const IR::U128 result = ir.FPVectorSqrt(16, operand);
++    V(datasize, Vd, result);
++    return true;
++}
++
+ bool TranslatorVisitor::FSQRT_2(bool Q, bool sz, Vec Vn, Vec Vd) {
+     if (sz && !Q) {
+         return ReservedValue();
+@@ -823,10 +896,18 @@ bool TranslatorVisitor::URSQRTE(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return true;
+ }
+ 
++bool TranslatorVisitor::SCVTF_int_3(bool Q, Vec Vn, Vec Vd) {
++    return IntegerConvertToFloatWithEsize(*this, Q, 16, Vn, Vd, Signedness::Signed);
++}
++
+ bool TranslatorVisitor::SCVTF_int_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return IntegerConvertToFloat(*this, Q, sz, Vn, Vd, Signedness::Signed);
+ }
+ 
++bool TranslatorVisitor::UCVTF_int_3(bool Q, Vec Vn, Vec Vd) {
++    return IntegerConvertToFloatWithEsize(*this, Q, 16, Vn, Vd, Signedness::Unsigned);
++}
++
+ bool TranslatorVisitor::UCVTF_int_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     return IntegerConvertToFloat(*this, Q, sz, Vn, Vd, Signedness::Unsigned);
+ }
+diff --git a/src/dynarmic/ir/ir_emitter.cpp b/src/dynarmic/ir/ir_emitter.cpp
+index fc4f69b3..bbbabb1e 100644
+--- a/src/dynarmic/ir/ir_emitter.cpp
++++ b/src/dynarmic/ir/ir_emitter.cpp
+@@ -2069,10 +2069,12 @@ U16U32U64 IREmitter::FPAbs(const U16U32U64& a) {
+     }
+ }
+ 
+-U32U64 IREmitter::FPAdd(const U32U64& a, const U32U64& b) {
++U16U32U64 IREmitter::FPAdd(const U16U32U64& a, const U16U32U64& b) {
+     ASSERT(a.GetType() == b.GetType());
+ 
+     switch (a.GetType()) {
++    case Type::U16:
++        return Inst<U16>(Opcode::FPAdd16, a, b);
+     case Type::U32:
+         return Inst<U32>(Opcode::FPAdd32, a, b);
+     case Type::U64:
+@@ -2082,12 +2084,14 @@ U32U64 IREmitter::FPAdd(const U32U64& a, const U32U64& b) {
+     }
+ }
+ 
+-NZCV IREmitter::FPCompare(const U32U64& a, const U32U64& b, bool exc_on_qnan) {
++NZCV IREmitter::FPCompare(const U16U32U64& a, const U16U32U64& b, bool exc_on_qnan) {
+     ASSERT(a.GetType() == b.GetType());
+ 
+     const IR::U1 exc_on_qnan_imm = Imm1(exc_on_qnan);
+ 
+     switch (a.GetType()) {
++    case Type::U16:
++        return Inst<NZCV>(Opcode::FPCompare16, a, b, exc_on_qnan_imm);
+     case Type::U32:
+         return Inst<NZCV>(Opcode::FPCompare32, a, b, exc_on_qnan_imm);
+     case Type::U64:
+@@ -2097,10 +2101,12 @@ NZCV IREmitter::FPCompare(const U32U64& a, const U32U64& b, bool exc_on_qnan) {
+     }
+ }
+ 
+-U32U64 IREmitter::FPDiv(const U32U64& a, const U32U64& b) {
++U16U32U64 IREmitter::FPDiv(const U16U32U64& a, const U16U32U64& b) {
+     ASSERT(a.GetType() == b.GetType());
+ 
+     switch (a.GetType()) {
++    case Type::U16:
++        return Inst<U16>(Opcode::FPDiv16, a, b);
+     case Type::U32:
+         return Inst<U32>(Opcode::FPDiv32, a, b);
+     case Type::U64:
+@@ -2110,10 +2116,12 @@ U32U64 IREmitter::FPDiv(const U32U64& a, const U32U64& b) {
+     }
+ }
+ 
+-U32U64 IREmitter::FPMax(const U32U64& a, const U32U64& b) {
++U16U32U64 IREmitter::FPMax(const U16U32U64& a, const U16U32U64& b) {
+     ASSERT(a.GetType() == b.GetType());
+ 
+     switch (a.GetType()) {
++    case Type::U16:
++        return Inst<U16>(Opcode::FPMax16, a, b);
+     case Type::U32:
+         return Inst<U32>(Opcode::FPMax32, a, b);
+     case Type::U64:
+@@ -2123,10 +2131,12 @@ U32U64 IREmitter::FPMax(const U32U64& a, const U32U64& b) {
+     }
+ }
+ 
+-U32U64 IREmitter::FPMaxNumeric(const U32U64& a, const U32U64& b) {
++U16U32U64 IREmitter::FPMaxNumeric(const U16U32U64& a, const U16U32U64& b) {
+     ASSERT(a.GetType() == b.GetType());
+ 
+     switch (a.GetType()) {
++    case Type::U16:
++        return Inst<U16>(Opcode::FPMaxNumeric16, a, b);
+     case Type::U32:
+         return Inst<U32>(Opcode::FPMaxNumeric32, a, b);
+     case Type::U64:
+@@ -2136,10 +2146,12 @@ U32U64 IREmitter::FPMaxNumeric(const U32U64& a, const U32U64& b) {
+     }
+ }
+ 
+-U32U64 IREmitter::FPMin(const U32U64& a, const U32U64& b) {
++U16U32U64 IREmitter::FPMin(const U16U32U64& a, const U16U32U64& b) {
+     ASSERT(a.GetType() == b.GetType());
+ 
+     switch (a.GetType()) {
++    case Type::U16:
++        return Inst<U16>(Opcode::FPMin16, a, b);
+     case Type::U32:
+         return Inst<U32>(Opcode::FPMin32, a, b);
+     case Type::U64:
+@@ -2149,10 +2161,12 @@ U32U64 IREmitter::FPMin(const U32U64& a, const U32U64& b) {
+     }
+ }
+ 
+-U32U64 IREmitter::FPMinNumeric(const U32U64& a, const U32U64& b) {
++U16U32U64 IREmitter::FPMinNumeric(const U16U32U64& a, const U16U32U64& b) {
+     ASSERT(a.GetType() == b.GetType());
+ 
+     switch (a.GetType()) {
++    case Type::U16:
++        return Inst<U16>(Opcode::FPMinNumeric16, a, b);
+     case Type::U32:
+         return Inst<U32>(Opcode::FPMinNumeric32, a, b);
+     case Type::U64:
+@@ -2162,10 +2176,12 @@ U32U64 IREmitter::FPMinNumeric(const U32U64& a, const U32U64& b) {
+     }
+ }
+ 
+-U32U64 IREmitter::FPMul(const U32U64& a, const U32U64& b) {
++U16U32U64 IREmitter::FPMul(const U16U32U64& a, const U16U32U64& b) {
+     ASSERT(a.GetType() == b.GetType());
+ 
+     switch (a.GetType()) {
++    case Type::U16:
++        return Inst<U16>(Opcode::FPMul16, a, b);
+     case Type::U32:
+         return Inst<U32>(Opcode::FPMul32, a, b);
+     case Type::U64:
+@@ -2205,10 +2221,12 @@ U16U32U64 IREmitter::FPMulSub(const U16U32U64& a, const U16U32U64& b, const U16U
+     }
+ }
+ 
+-U32U64 IREmitter::FPMulX(const U32U64& a, const U32U64& b) {
++U16U32U64 IREmitter::FPMulX(const U16U32U64& a, const U16U32U64& b) {
+     ASSERT(a.GetType() == b.GetType());
+ 
+     switch (a.GetType()) {
++    case Type::U16:
++        return Inst<U16>(Opcode::FPMulX16, a, b);
+     case Type::U32:
+         return Inst<U32>(Opcode::FPMulX32, a, b);
+     case Type::U64:
+@@ -2316,8 +2334,10 @@ U16U32U64 IREmitter::FPRSqrtStepFused(const U16U32U64& a, const U16U32U64& b) {
+     }
+ }
+ 
+-U32U64 IREmitter::FPSqrt(const U32U64& a) {
++U16U32U64 IREmitter::FPSqrt(const U16U32U64& a) {
+     switch (a.GetType()) {
++    case Type::U16:
++        return Inst<U16>(Opcode::FPSqrt16, a);
+     case Type::U32:
+         return Inst<U32>(Opcode::FPSqrt32, a);
+     case Type::U64:
+@@ -2327,10 +2347,12 @@ U32U64 IREmitter::FPSqrt(const U32U64& a) {
+     }
+ }
+ 
+-U32U64 IREmitter::FPSub(const U32U64& a, const U32U64& b) {
++U16U32U64 IREmitter::FPSub(const U16U32U64& a, const U16U32U64& b) {
+     ASSERT(a.GetType() == b.GetType());
+ 
+     switch (a.GetType()) {
++    case Type::U16:
++        return Inst<U16>(Opcode::FPSub16, a, b);
+     case Type::U32:
+         return Inst<U32>(Opcode::FPSub32, a, b);
+     case Type::U64:
+@@ -2340,6 +2362,10 @@ U32U64 IREmitter::FPSub(const U32U64& a, const U32U64& b) {
+     }
+ }
+ 
++U64 IREmitter::FPToFixedJS_F64_S32(const U64& a) {
++    return Inst<U64>(Opcode::FPToFixedJS_F64_S32, a);
++}
++
+ U16 IREmitter::FPDoubleToHalf(const U64& a, FP::RoundingMode rounding) {
+     return Inst<U16>(Opcode::FPDoubleToHalf, a, Imm8(static_cast<u8>(rounding)));
+ }
+@@ -2472,6 +2498,32 @@ U64 IREmitter::FPToFixedU64(const U16U32U64& a, size_t fbits, FP::RoundingMode r
+     }
+ }
+ 
++U16 IREmitter::FPSignedFixedToHalf(const U32U64& a, size_t fbits, [[maybe_unused]] FP::RoundingMode rounding) {
++    ASSERT(fbits <= (a.GetType() == Type::U32 ? 32 : 64));
++    const IR::U8 fbits_imm = Imm8(static_cast<u8>(fbits));
++    switch (a.GetType()) {
++    case Type::U32:
++        return Inst<U16>(Opcode::FPFixedS32ToHalf, a, fbits_imm);
++    case Type::U64:
++        return Inst<U16>(Opcode::FPFixedS64ToHalf, a, fbits_imm);
++    default:
++        UNREACHABLE();
++    }
++}
++
++U16 IREmitter::FPUnsignedFixedToHalf(const U32U64& a, size_t fbits, [[maybe_unused]] FP::RoundingMode rounding) {
++    ASSERT(fbits <= (a.GetType() == Type::U32 ? 32 : 64));
++    const IR::U8 fbits_imm = Imm8(static_cast<u8>(fbits));
++    switch (a.GetType()) {
++    case Type::U32:
++        return Inst<U16>(Opcode::FPFixedU32ToHalf, a, fbits_imm);
++    case Type::U64:
++        return Inst<U16>(Opcode::FPFixedU64ToHalf, a, fbits_imm);
++    default:
++        UNREACHABLE();
++    }
++}
++
+ U32 IREmitter::FPSignedFixedToSingle(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding) {
+     ASSERT(fbits <= (a.GetType() == Type::U16 ? 16 : (a.GetType() == Type::U32 ? 32 : 64)));
+ 
+@@ -2558,6 +2610,8 @@ U128 IREmitter::FPVectorAbs(size_t esize, const U128& a) {
+ 
+ U128 IREmitter::FPVectorAdd(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorAdd16, a, b, Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorAdd32, a, b, Imm1(fpcr_controlled));
+     case 64:
+@@ -2568,6 +2622,8 @@ U128 IREmitter::FPVectorAdd(size_t esize, const U128& a, const U128& b, bool fpc
+ 
+ U128 IREmitter::FPVectorDiv(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorDiv16, a, b, Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorDiv32, a, b, Imm1(fpcr_controlled));
+     case 64:
+@@ -2596,6 +2652,8 @@ U128 IREmitter::FPVectorFromHalf(size_t esize, const U128& a, FP::RoundingMode r
+ U128 IREmitter::FPVectorFromSignedFixed(size_t esize, const U128& a, size_t fbits, FP::RoundingMode rounding, bool fpcr_controlled) {
+     ASSERT(fbits <= esize);
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorFromSignedFixed16, a, Imm8(static_cast<u8>(fbits)), Imm8(static_cast<u8>(rounding)), Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorFromSignedFixed32, a, Imm8(static_cast<u8>(fbits)), Imm8(static_cast<u8>(rounding)), Imm1(fpcr_controlled));
+     case 64:
+@@ -2607,6 +2665,8 @@ U128 IREmitter::FPVectorFromSignedFixed(size_t esize, const U128& a, size_t fbit
+ U128 IREmitter::FPVectorFromUnsignedFixed(size_t esize, const U128& a, size_t fbits, FP::RoundingMode rounding, bool fpcr_controlled) {
+     ASSERT(fbits <= esize);
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorFromUnsignedFixed16, a, Imm8(static_cast<u8>(fbits)), Imm8(static_cast<u8>(rounding)), Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorFromUnsignedFixed32, a, Imm8(static_cast<u8>(fbits)), Imm8(static_cast<u8>(rounding)), Imm1(fpcr_controlled));
+     case 64:
+@@ -2617,6 +2677,8 @@ U128 IREmitter::FPVectorFromUnsignedFixed(size_t esize, const U128& a, size_t fb
+ 
+ U128 IREmitter::FPVectorGreater(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorGreater16, a, b, Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorGreater32, a, b, Imm1(fpcr_controlled));
+     case 64:
+@@ -2627,6 +2689,8 @@ U128 IREmitter::FPVectorGreater(size_t esize, const U128& a, const U128& b, bool
+ 
+ U128 IREmitter::FPVectorGreaterEqual(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorGreaterEqual16, a, b, Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorGreaterEqual32, a, b, Imm1(fpcr_controlled));
+     case 64:
+@@ -2637,6 +2701,8 @@ U128 IREmitter::FPVectorGreaterEqual(size_t esize, const U128& a, const U128& b,
+ 
+ U128 IREmitter::FPVectorMax(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorMax16, a, b, Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorMax32, a, b, Imm1(fpcr_controlled));
+     case 64:
+@@ -2647,6 +2713,8 @@ U128 IREmitter::FPVectorMax(size_t esize, const U128& a, const U128& b, bool fpc
+ 
+ U128 IREmitter::FPVectorMaxNumeric(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorMaxNumeric16, a, b, Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorMaxNumeric32, a, b, Imm1(fpcr_controlled));
+     case 64:
+@@ -2657,6 +2725,8 @@ U128 IREmitter::FPVectorMaxNumeric(size_t esize, const U128& a, const U128& b, b
+ 
+ U128 IREmitter::FPVectorMin(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorMin16, a, b, Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorMin32, a, b, Imm1(fpcr_controlled));
+     case 64:
+@@ -2667,6 +2737,8 @@ U128 IREmitter::FPVectorMin(size_t esize, const U128& a, const U128& b, bool fpc
+ 
+ U128 IREmitter::FPVectorMinNumeric(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorMinNumeric16, a, b, Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorMinNumeric32, a, b, Imm1(fpcr_controlled));
+     case 64:
+@@ -2677,6 +2749,8 @@ U128 IREmitter::FPVectorMinNumeric(size_t esize, const U128& a, const U128& b, b
+ 
+ U128 IREmitter::FPVectorMul(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorMul16, a, b, Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorMul32, a, b, Imm1(fpcr_controlled));
+     case 64:
+@@ -2699,6 +2773,8 @@ U128 IREmitter::FPVectorMulAdd(size_t esize, const U128& a, const U128& b, const
+ 
+ U128 IREmitter::FPVectorMulX(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorMulX16, a, b, Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorMulX32, a, b, Imm1(fpcr_controlled));
+     case 64:
+@@ -2721,6 +2797,8 @@ U128 IREmitter::FPVectorNeg(size_t esize, const U128& a) {
+ 
+ U128 IREmitter::FPVectorPairedAdd(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorPairedAdd16, a, b, Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorPairedAdd32, a, b, Imm1(fpcr_controlled));
+     case 64:
+@@ -2731,6 +2809,8 @@ U128 IREmitter::FPVectorPairedAdd(size_t esize, const U128& a, const U128& b, bo
+ 
+ U128 IREmitter::FPVectorPairedAddLower(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorPairedAddLower16, a, b, Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorPairedAddLower32, a, b, Imm1(fpcr_controlled));
+     case 64:
+@@ -2804,6 +2884,8 @@ U128 IREmitter::FPVectorRSqrtStepFused(size_t esize, const U128& a, const U128&
+ 
+ U128 IREmitter::FPVectorSqrt(size_t esize, const U128& a, bool fpcr_controlled) {
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorSqrt16, a, Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorSqrt32, a, Imm1(fpcr_controlled));
+     case 64:
+@@ -2814,6 +2896,8 @@ U128 IREmitter::FPVectorSqrt(size_t esize, const U128& a, bool fpcr_controlled)
+ 
+ U128 IREmitter::FPVectorSub(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
+     switch (esize) {
++    case 16:
++        return Inst<U128>(Opcode::FPVectorSub16, a, b, Imm1(fpcr_controlled));
+     case 32:
+         return Inst<U128>(Opcode::FPVectorSub32, a, b, Imm1(fpcr_controlled));
+     case 64:
+diff --git a/src/dynarmic/ir/ir_emitter.h b/src/dynarmic/ir/ir_emitter.h
+index d37df245..f528a616 100644
+--- a/src/dynarmic/ir/ir_emitter.h
++++ b/src/dynarmic/ir/ir_emitter.h
+@@ -326,17 +326,17 @@ public:
+     U128 ZeroVector();
+ 
+     U16U32U64 FPAbs(const U16U32U64& a);
+-    U32U64 FPAdd(const U32U64& a, const U32U64& b);
+-    NZCV FPCompare(const U32U64& a, const U32U64& b, bool exc_on_qnan);
+-    U32U64 FPDiv(const U32U64& a, const U32U64& b);
+-    U32U64 FPMax(const U32U64& a, const U32U64& b);
+-    U32U64 FPMaxNumeric(const U32U64& a, const U32U64& b);
+-    U32U64 FPMin(const U32U64& a, const U32U64& b);
+-    U32U64 FPMinNumeric(const U32U64& a, const U32U64& b);
+-    U32U64 FPMul(const U32U64& a, const U32U64& b);
++    U16U32U64 FPAdd(const U16U32U64& a, const U16U32U64& b);
++    NZCV FPCompare(const U16U32U64& a, const U16U32U64& b, bool exc_on_qnan);
++    U16U32U64 FPDiv(const U16U32U64& a, const U16U32U64& b);
++    U16U32U64 FPMax(const U16U32U64& a, const U16U32U64& b);
++    U16U32U64 FPMaxNumeric(const U16U32U64& a, const U16U32U64& b);
++    U16U32U64 FPMin(const U16U32U64& a, const U16U32U64& b);
++    U16U32U64 FPMinNumeric(const U16U32U64& a, const U16U32U64& b);
++    U16U32U64 FPMul(const U16U32U64& a, const U16U32U64& b);
+     U16U32U64 FPMulAdd(const U16U32U64& addend, const U16U32U64& op1, const U16U32U64& op2);
+     U16U32U64 FPMulSub(const U16U32U64& minuend, const U16U32U64& op1, const U16U32U64& op2);
+-    U32U64 FPMulX(const U32U64& a, const U32U64& b);
++    U16U32U64 FPMulX(const U16U32U64& a, const U16U32U64& b);
+     U16U32U64 FPNeg(const U16U32U64& a);
+     U16U32U64 FPRecipEstimate(const U16U32U64& a);
+     U16U32U64 FPRecipExponent(const U16U32U64& a);
+@@ -344,8 +344,9 @@ public:
+     U16U32U64 FPRoundInt(const U16U32U64& a, FP::RoundingMode rounding, bool exact);
+     U16U32U64 FPRSqrtEstimate(const U16U32U64& a);
+     U16U32U64 FPRSqrtStepFused(const U16U32U64& a, const U16U32U64& b);
+-    U32U64 FPSqrt(const U32U64& a);
+-    U32U64 FPSub(const U32U64& a, const U32U64& b);
++    U16U32U64 FPSqrt(const U16U32U64& a);
++    U16U32U64 FPSub(const U16U32U64& a, const U16U32U64& b);
++    U64 FPToFixedJS_F64_S32(const U64& a);
+     U16 FPDoubleToHalf(const U64& a, FP::RoundingMode rounding);
+     U32 FPDoubleToSingle(const U64& a, FP::RoundingMode rounding);
+     U64 FPHalfToDouble(const U16& a, FP::RoundingMode rounding);
+@@ -358,6 +359,8 @@ public:
+     U16 FPToFixedU16(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding);
+     U32 FPToFixedU32(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding);
+     U64 FPToFixedU64(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding);
++    U16 FPSignedFixedToHalf(const U32U64& a, size_t fbits, FP::RoundingMode rounding);
++    U16 FPUnsignedFixedToHalf(const U32U64& a, size_t fbits, FP::RoundingMode rounding);
+     U32 FPSignedFixedToSingle(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding);
+     U32 FPUnsignedFixedToSingle(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding);
+     U64 FPSignedFixedToDouble(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding);
+diff --git a/src/dynarmic/ir/microinstruction.cpp b/src/dynarmic/ir/microinstruction.cpp
+index 50af036d..1ee02737 100644
+--- a/src/dynarmic/ir/microinstruction.cpp
++++ b/src/dynarmic/ir/microinstruction.cpp
+@@ -70,6 +70,15 @@ bool Inst::IsSharedMemoryRead() const {
+     case Opcode::A64ReadMemory32:
+     case Opcode::A64ReadMemory64:
+     case Opcode::A64ReadMemory128:
++    case Opcode::A64AtomicCAS8:
++    case Opcode::A64AtomicCAS16:
++    case Opcode::A64AtomicCAS32:
++    case Opcode::A64AtomicCAS64:
++    case Opcode::A64AtomicCAS128:
++    case Opcode::A64AtomicRMW8:
++    case Opcode::A64AtomicRMW16:
++    case Opcode::A64AtomicRMW32:
++    case Opcode::A64AtomicRMW64:
+         return true;
+ 
+     default:
+@@ -88,6 +97,15 @@ bool Inst::IsSharedMemoryWrite() const {
+     case Opcode::A64WriteMemory32:
+     case Opcode::A64WriteMemory64:
+     case Opcode::A64WriteMemory128:
++    case Opcode::A64AtomicCAS8:
++    case Opcode::A64AtomicCAS16:
++    case Opcode::A64AtomicCAS32:
++    case Opcode::A64AtomicCAS64:
++    case Opcode::A64AtomicCAS128:
++    case Opcode::A64AtomicRMW8:
++    case Opcode::A64AtomicRMW16:
++    case Opcode::A64AtomicRMW32:
++    case Opcode::A64AtomicRMW64:
+         return true;
+ 
+     default:
+@@ -289,22 +307,31 @@ bool Inst::WritesToFPSRCumulativeExceptionBits() const {
+ 
+ bool Inst::ReadsFromAndWritesToFPSRCumulativeExceptionBits() const {
+     switch (op) {
++    case Opcode::FPAdd16:
+     case Opcode::FPAdd32:
+     case Opcode::FPAdd64:
++    case Opcode::FPCompare16:
+     case Opcode::FPCompare32:
+     case Opcode::FPCompare64:
++    case Opcode::FPDiv16:
+     case Opcode::FPDiv32:
+     case Opcode::FPDiv64:
++    case Opcode::FPMax16:
+     case Opcode::FPMax32:
+     case Opcode::FPMax64:
++    case Opcode::FPMaxNumeric16:
+     case Opcode::FPMaxNumeric32:
+     case Opcode::FPMaxNumeric64:
++    case Opcode::FPMin16:
+     case Opcode::FPMin32:
+     case Opcode::FPMin64:
++    case Opcode::FPMinNumeric16:
+     case Opcode::FPMinNumeric32:
+     case Opcode::FPMinNumeric64:
++    case Opcode::FPMul16:
+     case Opcode::FPMul32:
+     case Opcode::FPMul64:
++    case Opcode::FPMulX16:
+     case Opcode::FPMulAdd16:
+     case Opcode::FPMulAdd32:
+     case Opcode::FPMulAdd64:
+@@ -329,10 +356,17 @@ bool Inst::ReadsFromAndWritesToFPSRCumulativeExceptionBits() const {
+     case Opcode::FPRSqrtStepFused16:
+     case Opcode::FPRSqrtStepFused32:
+     case Opcode::FPRSqrtStepFused64:
++    case Opcode::FPSqrt16:
+     case Opcode::FPSqrt32:
+     case Opcode::FPSqrt64:
++    case Opcode::FPSub16:
+     case Opcode::FPSub32:
+     case Opcode::FPSub64:
++    case Opcode::FPToFixedJS_F64_S32:
++    case Opcode::FPFixedU32ToHalf:
++    case Opcode::FPFixedS32ToHalf:
++    case Opcode::FPFixedU64ToHalf:
++    case Opcode::FPFixedS64ToHalf:
+     case Opcode::FPHalfToDouble:
+     case Opcode::FPHalfToSingle:
+     case Opcode::FPSingleToDouble:
+@@ -359,28 +393,42 @@ bool Inst::ReadsFromAndWritesToFPSRCumulativeExceptionBits() const {
+     case Opcode::FPFixedS32ToDouble:
+     case Opcode::FPFixedS64ToDouble:
+     case Opcode::FPFixedS64ToSingle:
++    case Opcode::FPVectorAdd16:
+     case Opcode::FPVectorAdd32:
+     case Opcode::FPVectorAdd64:
++    case Opcode::FPVectorDiv16:
+     case Opcode::FPVectorDiv32:
+     case Opcode::FPVectorDiv64:
+     case Opcode::FPVectorEqual16:
+     case Opcode::FPVectorEqual32:
+     case Opcode::FPVectorEqual64:
++    case Opcode::FPVectorFromSignedFixed16:
+     case Opcode::FPVectorFromSignedFixed32:
+     case Opcode::FPVectorFromSignedFixed64:
++    case Opcode::FPVectorFromUnsignedFixed16:
+     case Opcode::FPVectorFromUnsignedFixed32:
+     case Opcode::FPVectorFromUnsignedFixed64:
++    case Opcode::FPVectorGreater16:
+     case Opcode::FPVectorGreater32:
+     case Opcode::FPVectorGreater64:
++    case Opcode::FPVectorGreaterEqual16:
+     case Opcode::FPVectorGreaterEqual32:
+     case Opcode::FPVectorGreaterEqual64:
++    case Opcode::FPVectorMax16:
++    case Opcode::FPVectorMaxNumeric16:
++    case Opcode::FPVectorMin16:
++    case Opcode::FPVectorMinNumeric16:
++    case Opcode::FPVectorMul16:
+     case Opcode::FPVectorMul32:
+     case Opcode::FPVectorMul64:
++    case Opcode::FPVectorMulX16:
+     case Opcode::FPVectorMulAdd16:
+     case Opcode::FPVectorMulAdd32:
+     case Opcode::FPVectorMulAdd64:
++    case Opcode::FPVectorPairedAddLower16:
+     case Opcode::FPVectorPairedAddLower32:
+     case Opcode::FPVectorPairedAddLower64:
++    case Opcode::FPVectorPairedAdd16:
+     case Opcode::FPVectorPairedAdd32:
+     case Opcode::FPVectorPairedAdd64:
+     case Opcode::FPVectorRecipEstimate16:
+@@ -398,8 +446,10 @@ bool Inst::ReadsFromAndWritesToFPSRCumulativeExceptionBits() const {
+     case Opcode::FPVectorRSqrtStepFused16:
+     case Opcode::FPVectorRSqrtStepFused32:
+     case Opcode::FPVectorRSqrtStepFused64:
++    case Opcode::FPVectorSqrt16:
+     case Opcode::FPVectorSqrt32:
+     case Opcode::FPVectorSqrt64:
++    case Opcode::FPVectorSub16:
+     case Opcode::FPVectorSub32:
+     case Opcode::FPVectorSub64:
+     case Opcode::FPVectorToSignedFixed16:
+diff --git a/src/dynarmic/ir/opcodes.inc b/src/dynarmic/ir/opcodes.inc
+index dd060e0a..a085fd26 100644
+--- a/src/dynarmic/ir/opcodes.inc
++++ b/src/dynarmic/ir/opcodes.inc
+@@ -559,20 +559,28 @@ OPCODE(ZeroVector,                                          U128,
+ OPCODE(FPAbs16,                                             U16,            U16                                                             )
+ OPCODE(FPAbs32,                                             U32,            U32                                                             )
+ OPCODE(FPAbs64,                                             U64,            U64                                                             )
++OPCODE(FPAdd16,                                             U16,            U16,            U16                                             )
+ OPCODE(FPAdd32,                                             U32,            U32,            U32                                             )
+ OPCODE(FPAdd64,                                             U64,            U64,            U64                                             )
++OPCODE(FPCompare16,                                         NZCV,           U16,            U16,            U1                              )
+ OPCODE(FPCompare32,                                         NZCV,           U32,            U32,            U1                              )
+ OPCODE(FPCompare64,                                         NZCV,           U64,            U64,            U1                              )
++OPCODE(FPDiv16,                                             U16,            U16,            U16                                             )
+ OPCODE(FPDiv32,                                             U32,            U32,            U32                                             )
+ OPCODE(FPDiv64,                                             U64,            U64,            U64                                             )
++OPCODE(FPMax16,                                             U16,            U16,            U16                                             )
+ OPCODE(FPMax32,                                             U32,            U32,            U32                                             )
+ OPCODE(FPMax64,                                             U64,            U64,            U64                                             )
++OPCODE(FPMaxNumeric16,                                      U16,            U16,            U16                                             )
+ OPCODE(FPMaxNumeric32,                                      U32,            U32,            U32                                             )
+ OPCODE(FPMaxNumeric64,                                      U64,            U64,            U64                                             )
++OPCODE(FPMin16,                                             U16,            U16,            U16                                             )
+ OPCODE(FPMin32,                                             U32,            U32,            U32                                             )
+ OPCODE(FPMin64,                                             U64,            U64,            U64                                             )
++OPCODE(FPMinNumeric16,                                      U16,            U16,            U16                                             )
+ OPCODE(FPMinNumeric32,                                      U32,            U32,            U32                                             )
+ OPCODE(FPMinNumeric64,                                      U64,            U64,            U64                                             )
++OPCODE(FPMul16,                                             U16,            U16,            U16                                             )
+ OPCODE(FPMul32,                                             U32,            U32,            U32                                             )
+ OPCODE(FPMul64,                                             U64,            U64,            U64                                             )
+ OPCODE(FPMulAdd16,                                          U16,            U16,            U16,            U16                             )
+@@ -581,6 +589,7 @@ OPCODE(FPMulAdd64,                                          U64,            U64,
+ OPCODE(FPMulSub16,                                          U16,            U16,            U16,            U16                             )
+ OPCODE(FPMulSub32,                                          U32,            U32,            U32,            U32                             )
+ OPCODE(FPMulSub64,                                          U64,            U64,            U64,            U64                             )
++OPCODE(FPMulX16,                                            U16,            U16,            U16                                             )
+ OPCODE(FPMulX32,                                            U32,            U32,            U32                                             )
+ OPCODE(FPMulX64,                                            U64,            U64,            U64                                             )
+ OPCODE(FPNeg16,                                             U16,            U16                                                             )
+@@ -604,10 +613,13 @@ OPCODE(FPRSqrtEstimate64,                                   U64,            U64
+ OPCODE(FPRSqrtStepFused16,                                  U16,            U16,            U16                                             )
+ OPCODE(FPRSqrtStepFused32,                                  U32,            U32,            U32                                             )
+ OPCODE(FPRSqrtStepFused64,                                  U64,            U64,            U64                                             )
++OPCODE(FPSqrt16,                                            U16,            U16                                                             )
+ OPCODE(FPSqrt32,                                            U32,            U32                                                             )
+ OPCODE(FPSqrt64,                                            U64,            U64                                                             )
++OPCODE(FPSub16,                                             U16,            U16,            U16                                             )
+ OPCODE(FPSub32,                                             U32,            U32,            U32                                             )
+ OPCODE(FPSub64,                                             U64,            U64,            U64                                             )
++OPCODE(FPToFixedJS_F64_S32,                                 U64,            U64                                                             )
+ 
+ // Floating-point conversions
+ OPCODE(FPHalfToDouble,                                      U64,            U16,            U8                                              )
+@@ -638,6 +650,10 @@ OPCODE(FPFixedU16ToSingle,                                  U32,            U16,
+ OPCODE(FPFixedS16ToSingle,                                  U32,            U16,            U8,             U8                              )
+ OPCODE(FPFixedU16ToDouble,                                  U64,            U16,            U8,             U8                              )
+ OPCODE(FPFixedS16ToDouble,                                  U64,            U16,            U8,             U8                              )
++OPCODE(FPFixedU32ToHalf,                                     U16,            U32,            U8                                              )
++OPCODE(FPFixedS32ToHalf,                                     U16,            U32,            U8                                              )
++OPCODE(FPFixedU64ToHalf,                                     U16,            U64,            U8                                              )
++OPCODE(FPFixedS64ToHalf,                                     U16,            U64,            U8                                              )
+ OPCODE(FPFixedU32ToSingle,                                  U32,            U32,            U8,             U8                              )
+ OPCODE(FPFixedS32ToSingle,                                  U32,            U32,            U8,             U8                              )
+ OPCODE(FPFixedU32ToDouble,                                  U64,            U32,            U8,             U8                              )
+@@ -651,42 +667,56 @@ OPCODE(FPFixedS64ToSingle,                                  U32,            U64,
+ OPCODE(FPVectorAbs16,                                       U128,           U128                                                            )
+ OPCODE(FPVectorAbs32,                                       U128,           U128                                                            )
+ OPCODE(FPVectorAbs64,                                       U128,           U128                                                            )
++OPCODE(FPVectorAdd16,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorAdd32,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorAdd64,                                       U128,           U128,           U128,           U1                              )
++OPCODE(FPVectorDiv16,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorDiv32,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorDiv64,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorEqual16,                                     U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorEqual32,                                     U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorEqual64,                                     U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorFromHalf32,                                  U128,           U128,           U8,             U1                              )
++OPCODE(FPVectorFromSignedFixed16,                           U128,           U128,           U8,             U8,             U1              )
+ OPCODE(FPVectorFromSignedFixed32,                           U128,           U128,           U8,             U8,             U1              )
+ OPCODE(FPVectorFromSignedFixed64,                           U128,           U128,           U8,             U8,             U1              )
++OPCODE(FPVectorFromUnsignedFixed16,                         U128,           U128,           U8,             U8,             U1              )
+ OPCODE(FPVectorFromUnsignedFixed32,                         U128,           U128,           U8,             U8,             U1              )
+ OPCODE(FPVectorFromUnsignedFixed64,                         U128,           U128,           U8,             U8,             U1              )
++OPCODE(FPVectorGreater16,                                   U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorGreater32,                                   U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorGreater64,                                   U128,           U128,           U128,           U1                              )
++OPCODE(FPVectorGreaterEqual16,                              U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorGreaterEqual32,                              U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorGreaterEqual64,                              U128,           U128,           U128,           U1                              )
++OPCODE(FPVectorMax16,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorMax32,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorMax64,                                       U128,           U128,           U128,           U1                              )
++OPCODE(FPVectorMaxNumeric16,                                U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorMaxNumeric32,                                U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorMaxNumeric64,                                U128,           U128,           U128,           U1                              )
++OPCODE(FPVectorMin16,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorMin32,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorMin64,                                       U128,           U128,           U128,           U1                              )
++OPCODE(FPVectorMinNumeric16,                                U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorMinNumeric32,                                U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorMinNumeric64,                                U128,           U128,           U128,           U1                              )
++OPCODE(FPVectorMul16,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorMul32,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorMul64,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorMulAdd16,                                    U128,           U128,           U128,           U128,           U1              )
+ OPCODE(FPVectorMulAdd32,                                    U128,           U128,           U128,           U128,           U1              )
+ OPCODE(FPVectorMulAdd64,                                    U128,           U128,           U128,           U128,           U1              )
++OPCODE(FPVectorMulX16,                                      U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorMulX32,                                      U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorMulX64,                                      U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorNeg16,                                       U128,           U128                                                            )
+ OPCODE(FPVectorNeg32,                                       U128,           U128                                                            )
+ OPCODE(FPVectorNeg64,                                       U128,           U128                                                            )
++OPCODE(FPVectorPairedAdd16,                                 U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorPairedAdd32,                                 U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorPairedAdd64,                                 U128,           U128,           U128,           U1                              )
++OPCODE(FPVectorPairedAddLower16,                            U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorPairedAddLower32,                            U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorPairedAddLower64,                            U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorRecipEstimate16,                             U128,           U128,           U1                                              )
+@@ -704,8 +734,10 @@ OPCODE(FPVectorRSqrtEstimate64,                             U128,           U128
+ OPCODE(FPVectorRSqrtStepFused16,                            U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorRSqrtStepFused32,                            U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorRSqrtStepFused64,                            U128,           U128,           U128,           U1                              )
++OPCODE(FPVectorSqrt16,                                      U128,           U128,           U1                                              )
+ OPCODE(FPVectorSqrt32,                                      U128,           U128,           U1                                              )
+ OPCODE(FPVectorSqrt64,                                      U128,           U128,           U1                                              )
++OPCODE(FPVectorSub16,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorSub32,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorSub64,                                       U128,           U128,           U128,           U1                              )
+ OPCODE(FPVectorToHalf32,                                    U128,           U128,           U8,             U1                              )
+@@ -757,6 +789,15 @@ A64OPC(ExclusiveWriteMemory16,                              U32,            U64,
+ A64OPC(ExclusiveWriteMemory32,                              U32,            U64,            U64,            U32,            AccType         )
+ A64OPC(ExclusiveWriteMemory64,                              U32,            U64,            U64,            U64,            AccType         )
+ A64OPC(ExclusiveWriteMemory128,                             U32,            U64,            U64,            U128,           AccType         )
++A64OPC(AtomicCAS8,                                          U8,             U64,            U64,            U8,             U8              )
++A64OPC(AtomicCAS16,                                         U16,            U64,            U64,            U16,            U16             )
++A64OPC(AtomicCAS32,                                         U32,            U64,            U64,            U32,            U32             )
++A64OPC(AtomicCAS64,                                         U64,            U64,            U64,            U64,            U64             )
++A64OPC(AtomicCAS128,                                        U128,           U64,            U64,            U128,           U128            )
++A64OPC(AtomicRMW8,                                          U8,             U64,            U64,            U8,             U8              )
++A64OPC(AtomicRMW16,                                         U16,            U64,            U64,            U16,            U8              )
++A64OPC(AtomicRMW32,                                         U32,            U64,            U64,            U32,            U8              )
++A64OPC(AtomicRMW64,                                         U64,            U64,            U64,            U64,            U8              )
+ 
+ // Coprocessor
+ A32OPC(CoprocInternalOperation,                             Void,           CoprocInfo                                                      )
