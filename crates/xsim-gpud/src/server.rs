@@ -1,5 +1,6 @@
 //! Unix-domain socket daemon loop and `XMV1` RPC dispatcher for `xsim-gpud`.
 
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
@@ -7,7 +8,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,13 +25,13 @@ use crate::display::{DisplayRouter, export_presented_dmabuf_since};
 use crate::protocol::{
     FLAG_ASYNC_SHMEM_WRITEBACK, FLAG_HAS_DMABUF_FD, FLAG_HAS_SHMEM_FD, FLAG_INLINE_BYTES,
     FLAG_SYNC_TO_SHMEM, MAX_INLINE_BYTES, MAX_RESP_PAYLOAD, MmapReadOnly, MvhReq, MvhResp,
-    OP_COMPUTE_INFO, OP_DELETE_OBJECT, OP_GET_BYTES, OP_GET_PRESENTED_DMABUF, OP_NEW_BUFFER,
-    OP_NEW_COMMAND_QUEUE, OP_NEW_COMPUTE_PIPELINE, OP_NEW_DEPTH_STENCIL, OP_NEW_FENCE,
-    OP_NEW_FUNCTION, OP_NEW_PROCESS, OP_NEW_RENDER_PIPELINE, OP_NEW_SAMPLER, OP_NEW_TEXTURE,
-    OP_NEW_TEXTURE_VIEW, OP_NEW_TEXTURE_VIEW_EX, OP_PING, OP_PRESENT_IOSURFACE,
-    OP_READBACK_IOSURFACE, OP_RELEASE_PROCESS, OP_REPLACE_REGION, OP_SET_CLIENT_SCOPE,
-    OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER, OP_SYNC_BUFFERS_BATCH, OP_TEXTURE_ALIGNMENT,
-    recv_req_into, send_resp, send_resp_with_fd,
+    OP_BIND_DEVICE_ENDPOINT, OP_COMPUTE_INFO, OP_DELETE_OBJECT, OP_GET_BYTES,
+    OP_GET_PRESENTED_DMABUF, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE, OP_NEW_COMPUTE_PIPELINE,
+    OP_NEW_DEPTH_STENCIL, OP_NEW_FENCE, OP_NEW_FUNCTION, OP_NEW_PROCESS, OP_NEW_RENDER_PIPELINE,
+    OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW, OP_NEW_TEXTURE_VIEW_EX, OP_PING,
+    OP_PRESENT_IOSURFACE, OP_READBACK_IOSURFACE, OP_RELEASE_PROCESS, OP_REPLACE_REGION,
+    OP_SET_CLIENT_SCOPE, OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER, OP_SYNC_BUFFERS_BATCH,
+    OP_TEXTURE_ALIGNMENT, OP_UNBIND_DEVICE_ENDPOINT, recv_req_into, send_resp, send_resp_with_fd,
 };
 use crate::wire::{slice_checked, u16_le, u32_le, u64_le, u64_to_u32, usize_to_u32};
 
@@ -174,12 +175,19 @@ fn ok_or_err(req: &MvhReq, res: Result<(MvhResp, Vec<u8>), String>) -> (MvhResp,
     res.unwrap_or_else(|msg| err_resp(req, &msg))
 }
 
+struct BoundEndpoint {
+    stop: Arc<AtomicBool>,
+    socket_path: PathBuf,
+    handle: Option<JoinHandle<()>>,
+}
+
 #[derive(Clone)]
 struct ServerHandles {
     host: Arc<Mutex<VulkanHost>>,
     displays: Arc<DisplayRouter>,
     surfaces: Arc<Mutex<PresentedSurfaceRegistry>>,
     finisher: Arc<PipelineFinisher>,
+    endpoints: Arc<Mutex<BTreeMap<u64, BoundEndpoint>>>,
 }
 
 impl ServerHandles {
@@ -197,6 +205,7 @@ impl ServerHandles {
             displays,
             surfaces,
             finisher,
+            endpoints: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 }
@@ -208,10 +217,10 @@ struct ConnectionSession {
 }
 
 impl ConnectionSession {
-    const fn new(handles: ServerHandles) -> Self {
+    const fn new_with_scope(handles: ServerHandles, initial_scope: u64) -> Self {
         Self {
             handles,
-            conn_scope: 0,
+            conn_scope: initial_scope,
             owned_processes: Vec::new(),
         }
     }
@@ -366,12 +375,13 @@ fn dispatch_request(
     let mut trace: Option<DeferredTrace> = None;
     let (resp, resp_payload) = match req.op {
         OP_GET_PRESENTED_DMABUF => {
-            dispatch_get_presented_dmabuf(&handles.displays, req, &mut out_fd)
+            dispatch_get_presented_dmabuf(&handles.displays, session.conn_scope, req, &mut out_fd)
         }
         OP_PRESENT_IOSURFACE => match dispatch_present_iosurface(
             &handles.host,
             &handles.surfaces,
             &handles.displays,
+            session.conn_scope,
             req,
             payload,
             t_req,
@@ -382,6 +392,10 @@ fn dispatch_request(
             }
             Err(msg) => err_resp(req, &msg),
         },
+        OP_BIND_DEVICE_ENDPOINT => {
+            ok_or_err(req, dispatch_bind_device_endpoint(handles, req, payload))
+        }
+        OP_UNBIND_DEVICE_ENDPOINT => ok_or_err(req, dispatch_unbind_device_endpoint(handles, req)),
         OP_DELETE_OBJECT => ok_or_err(req, dispatch_delete_object(&handles.host, req)),
         OP_RELEASE_PROCESS => {
             dispatch_release_process(&handles.host, &handles.surfaces, session, req)
@@ -396,7 +410,13 @@ fn dispatch_request(
         ),
         OP_READBACK_IOSURFACE => ok_or_err(
             req,
-            dispatch_readback_iosurface(&handles.host, &handles.surfaces, req, t_req),
+            dispatch_readback_iosurface(
+                &handles.host,
+                &handles.surfaces,
+                session.conn_scope,
+                req,
+                t_req,
+            ),
         ),
         OP_NEW_BUFFER => ok_or_err(req, dispatch_new_buffer(&handles.host, req, fd, payload)),
         OP_NEW_TEXTURE => ok_or_err(req, dispatch_new_texture(&handles.host, req, payload)),
@@ -839,6 +859,7 @@ fn dispatch_transfer_op(
 fn dispatch_readback_iosurface(
     host: &Arc<Mutex<VulkanHost>>,
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
+    default_scope: u64,
     req: &MvhReq,
     t_req: Option<Instant>,
 ) -> Result<(MvhResp, Vec<u8>), String> {
@@ -848,7 +869,7 @@ fn dispatch_readback_iosurface(
         let client_scope = if req.process_ref != 0 {
             guard.process_scope(req.process_ref)?
         } else {
-            0
+            default_scope
         };
         guard.prepare_readback_iosurface_scoped(client_scope, iosurface_id, req.arg1, req.arg2)?
     };
@@ -1313,10 +1334,15 @@ fn dispatch_submit_command_buffer(
 
 fn dispatch_get_presented_dmabuf(
     displays: &Arc<DisplayRouter>,
+    default_scope: u64,
     req: &MvhReq,
     out_fd: &mut Option<OwnedFd>,
 ) -> (MvhResp, Vec<u8>) {
-    let client_scope = req.process_ref;
+    let client_scope = if req.process_ref != 0 {
+        req.process_ref
+    } else {
+        default_scope
+    };
     let res = u64_to_u32(req.arg2, "display_id").and_then(|display_id| {
         let signal = displays.signal_for(client_scope, display_id);
         export_presented_dmabuf_since(&signal, req.arg0, req.arg1)
@@ -1337,6 +1363,7 @@ fn dispatch_present_iosurface(
     host: &Arc<Mutex<VulkanHost>>,
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     displays: &Arc<DisplayRouter>,
+    default_scope: u64,
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
@@ -1349,7 +1376,7 @@ fn dispatch_present_iosurface(
             .unwrap_or_else(PoisonError::into_inner)
             .process_scope(req.process_ref)?
     } else {
-        0
+        default_scope
     };
     let src_tex = {
         let mut guard = surfaces.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1394,15 +1421,192 @@ fn dispatch_present_iosurface(
     ))
 }
 
-fn handle_client(mut stream: UnixStream, handles: &ServerHandles, shutdown: &AtomicBool) {
+fn parse_bind_endpoint_payload(
+    payload: &[u8],
+) -> Result<(PathBuf, Option<PathBuf>, Option<PathBuf>), String> {
+    let text = std::str::from_utf8(payload)
+        .map_err(|_| "bind_device_endpoint payload must be UTF-8".to_owned())?;
+    let mut lines = text.lines();
+    let gpud_raw = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "bind_device_endpoint missing gpud_socket path".to_owned())?;
+    let shm = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let disp = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    Ok((PathBuf::from(gpud_raw), shm, disp))
+}
+
+fn retire_scope_resources(handles: &ServerHandles, client_scope: u64) {
+    handles.displays.unregister_scope_target(client_scope);
+    let prefs = {
+        handles
+            .host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .processes_in_scope(client_scope)
+    };
+    for pref in prefs {
+        let detached = {
+            handles
+                .host
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .detach_process(pref)
+        };
+        if let Some((proc_state, delta)) = detached {
+            retire_detached_process(&handles.host, &handles.surfaces, pref, proc_state, delta);
+        }
+    }
+    let extra_indices = handles
+        .surfaces
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .purge_scope(client_scope);
+    if !extra_indices.is_empty() {
+        let mut guard = handles.host.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.finish_release_process(
+            extra_indices,
+            Vec::new(),
+            ClientQuotaDelta {
+                client_scope,
+                buffers: 0,
+                textures: 0,
+                vram_bytes: 0,
+                host_imports: 0,
+                process_retired: false,
+            },
+        );
+    }
+}
+
+fn stop_bound_endpoint(mut ep: BoundEndpoint) {
+    ep.stop.store(true, Ordering::SeqCst);
+    cleanup_socket(&ep.socket_path);
+    if let Some(handle) = ep.handle.take() {
+        join_worker(handle);
+    }
+}
+
+fn dispatch_bind_device_endpoint(
+    handles: &ServerHandles,
+    req: &MvhReq,
+    payload: &[u8],
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let client_scope = req.arg0;
+    if client_scope == 0 {
+        return Err("bind_device_endpoint requires non-zero client_scope in arg0".to_owned());
+    }
+    let (gpud_sock, shm_path, disp_sock) = parse_bind_endpoint_payload(payload)?;
+    let prev = {
+        handles
+            .endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&client_scope)
+    };
+    if let Some(old_ep) = prev {
+        stop_bound_endpoint(old_ep);
+        retire_scope_resources(handles, client_scope);
+    }
+    let listener = bind_socket(&gpud_sock)?;
+    handles
+        .displays
+        .register_scope_target(client_scope, shm_path, disp_sock);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let handles_c = handles.clone();
+    let accept_handle = thread::Builder::new()
+        .name(format!("gpud-scope-{client_scope}"))
+        .spawn(move || {
+            let workers = accept_loop_until(&listener, &handles_c, client_scope, &stop_c);
+            for w in workers {
+                join_worker(w);
+            }
+        })
+        .map_err(|e| {
+            cleanup_socket(&gpud_sock);
+            handles.displays.unregister_scope_target(client_scope);
+            format!("spawn scoped gpud acceptor failed: {e}")
+        })?;
+    handles
+        .endpoints
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(
+            client_scope,
+            BoundEndpoint {
+                stop,
+                socket_path: gpud_sock,
+                handle: Some(accept_handle),
+            },
+        );
+    let reg_id = handles
+        .host
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .registry_id();
+    Ok((MvhResp::ok(client_scope, reg_id), Vec::new()))
+}
+
+fn dispatch_unbind_device_endpoint(
+    handles: &ServerHandles,
+    req: &MvhReq,
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let client_scope = req.arg0;
+    if client_scope == 0 {
+        return Err("unbind_device_endpoint requires non-zero client_scope in arg0".to_owned());
+    }
+    let removed = handles
+        .endpoints
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&client_scope);
+    let had_ep = removed.is_some();
+    if let Some(ep) = removed {
+        stop_bound_endpoint(ep);
+    }
+    retire_scope_resources(handles, client_scope);
+    Ok((MvhResp::ok(u64::from(had_ep), 0), Vec::new()))
+}
+
+fn shutdown_all_bound_endpoints(handles: &ServerHandles) {
+    let endpoints: Vec<(u64, BoundEndpoint)> = {
+        let mut guard = handles
+            .endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *guard).into_iter().collect()
+    };
+    for (scope, ep) in endpoints {
+        stop_bound_endpoint(ep);
+        retire_scope_resources(handles, scope);
+    }
+}
+
+fn handle_client_scoped(
+    stream: &mut UnixStream,
+    handles: &ServerHandles,
+    shutdown: &AtomicBool,
+    endpoint_stop: &AtomicBool,
+    initial_scope: u64,
+) {
     if let Err(e) = stream.set_read_timeout(Some(Duration::from_millis(50))) {
         log_line(&format!("xsim-gpud client set_read_timeout failed: {e}"));
         return;
     }
-    let mut session = ConnectionSession::new(handles.clone());
+    let mut session = ConnectionSession::new_with_scope(handles.clone(), initial_scope);
     let mut req_payload = Vec::new();
-    while !shutdown.load(Ordering::Acquire) {
-        match recv_req_into(&mut stream, &mut req_payload) {
+    while !shutdown.load(Ordering::Acquire) && !endpoint_stop.load(Ordering::Acquire) {
+        match recv_req_into(stream, &mut req_payload) {
             Ok(Some((req, fd))) => {
                 let (resp, resp_payload, resp_fd, deferred_trace) =
                     dispatch_request(handles, &mut session, &req, fd, &req_payload);
@@ -1411,7 +1615,7 @@ fn handle_client(mut stream: UnixStream, handles: &ServerHandles, shutdown: &Ato
                     req_payload.shrink_to(64 * 1024);
                 }
                 if let Err(e) = send_resp_with_fd(
-                    &mut stream,
+                    stream,
                     &resp,
                     &resp_payload,
                     resp_fd.as_ref().map(AsRawFd::as_raw_fd),
@@ -1436,7 +1640,7 @@ fn handle_client(mut stream: UnixStream, handles: &ServerHandles, shutdown: &Ato
                         reason = "best-effort error reply on malformed client frame"
                     )]
                     {
-                        let _ = send_resp(&mut stream, &resp, &resp_payload);
+                        let _ = send_resp(stream, &resp, &resp_payload);
                     }
                 }
                 log_line(&format!("xsim-gpud client recv_req failed: {e}"));
@@ -1458,31 +1662,48 @@ fn reap_finished(workers: &mut Vec<JoinHandle<()>>) {
     *workers = active;
 }
 
-fn accept_client_loop(
+fn poll_unix_listener_readable(listener: &UnixListener, timeout_ms: i32) {
+    let mut pfd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid stack-allocated `pollfd` struct of length 1.
+    let _poll_rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+}
+
+fn accept_loop_until(
     listener: &UnixListener,
     handles: &ServerHandles,
-) -> Result<Vec<JoinHandle<()>>, String> {
+    initial_scope: u64,
+    endpoint_stop: &Arc<AtomicBool>,
+) -> Vec<JoinHandle<()>> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    while !SHUTDOWN.load(Ordering::Acquire) {
+    while !SHUTDOWN.load(Ordering::Acquire) && !endpoint_stop.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((mut stream, _)) => {
                 reap_finished(&mut workers);
                 let client_handles = handles.clone();
-                let handle = thread::Builder::new()
+                let stop_c = Arc::clone(endpoint_stop);
+                let spawned = thread::Builder::new()
                     .name("xsim-gpud-client".to_owned())
-                    .spawn(move || handle_client(stream, &client_handles, &SHUTDOWN))
-                    .map_err(|e| format!("failed to spawn client thread: {e}"))?;
-                workers.push(handle);
+                    .spawn(move || {
+                        handle_client_scoped(
+                            &mut stream,
+                            &client_handles,
+                            &SHUTDOWN,
+                            &stop_c,
+                            initial_scope,
+                        );
+                    });
+                match spawned {
+                    Ok(handle) => workers.push(handle),
+                    Err(e) => log_line(&format!("failed to spawn client thread: {e}")),
+                }
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 reap_finished(&mut workers);
-                let mut pfd = libc::pollfd {
-                    fd: listener.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: `pfd` is a valid stack-allocated `pollfd` array of length 1.
-                let _poll_rc = unsafe { libc::poll(&raw mut pfd, 1, 50) };
+                poll_unix_listener_readable(listener, 50);
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => {
@@ -1491,7 +1712,12 @@ fn accept_client_loop(
             }
         }
     }
-    Ok(workers)
+    workers
+}
+
+fn accept_client_loop(listener: &UnixListener, handles: &ServerHandles) -> Vec<JoinHandle<()>> {
+    let never_stop = Arc::new(AtomicBool::new(false));
+    accept_loop_until(listener, handles, 0, &never_stop)
 }
 
 fn log_cache_metrics(metrics: &metal2vulkan_runtime::Metrics) {
@@ -1556,11 +1782,12 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
         wg[2],
     ));
 
-    let workers = accept_client_loop(&listener, &handles)?;
-    drop((listener, handles));
+    let workers = accept_client_loop(&listener, &handles);
     for handle in workers {
         join_worker(handle);
     }
+    shutdown_all_bound_endpoints(&handles);
+    drop((listener, handles));
     let host_mutex = Arc::try_unwrap(host)
         .map_err(|_| "internal error: client threads still hold VulkanHost".to_owned())?;
     let host_val = host_mutex
@@ -1622,8 +1849,11 @@ mod tests {
         ));
         let handles = ServerHandles::from_host(Arc::clone(&host));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let (server_stream, client_stream) = UnixStream::pair().expect("pair");
-        let worker = thread::spawn(move || handle_client(server_stream, &handles, &shutdown));
+        let (mut server_stream, client_stream) = UnixStream::pair().expect("pair");
+        let never_ep = AtomicBool::new(false);
+        let worker = thread::spawn(move || {
+            handle_client_scoped(&mut server_stream, &handles, &shutdown, &never_ep, 0);
+        });
         (host, client_stream, worker)
     }
 
@@ -2116,8 +2346,11 @@ mod tests {
     ) -> (UnixStream, JoinHandle<()>) {
         let handles = ServerHandles::from_host(Arc::clone(host));
         let stop = Arc::clone(shutdown);
-        let (server_stream, client_stream) = UnixStream::pair().expect("pair");
-        let worker = thread::spawn(move || handle_client(server_stream, &handles, &stop));
+        let never_ep = AtomicBool::new(false);
+        let (mut server_stream, client_stream) = UnixStream::pair().expect("pair");
+        let worker = thread::spawn(move || {
+            handle_client_scoped(&mut server_stream, &handles, &stop, &never_ep, 0);
+        });
         (client_stream, worker)
     }
 
@@ -2280,5 +2513,185 @@ mod tests {
                 .unwrap()
                 .shutdown()
         );
+    }
+
+    fn bind_test_device_endpoint(ctrl: &mut UnixStream, scope: u64, dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let payload = format!(
+            "{}\n{}\n{}\n",
+            dir.join("gpud.sock").display(),
+            dir.join("frames.shm").display(),
+            dir.join("display.sock").display(),
+        );
+        let (resp, _) = rpc_call(
+            ctrl,
+            OP_BIND_DEVICE_ENDPOINT,
+            0,
+            [scope, 0, 0],
+            FLAG_INLINE_BYTES,
+            payload.as_bytes(),
+        );
+        assert_eq!(resp.status, 0);
+    }
+
+    fn setup_test_scoped_surface(sock_path: &Path, surface_id: u32) -> UnixStream {
+        let mut client = UnixStream::connect(sock_path).expect("connect scoped endpoint");
+        let pref = rpc_call(&mut client, OP_NEW_PROCESS, 0, [0; 3], 0, &[])
+            .0
+            .value0;
+        let _tex = rpc_u32(
+            &mut client,
+            OP_NEW_TEXTURE,
+            pref,
+            [0, 1, u64::from(surface_id)],
+            FLAG_INLINE_BYTES,
+            &make_bgra_tex_desc(),
+        );
+        client
+    }
+
+    fn present_test_surface(client: &mut UnixStream, surface_id: u64, seq: u64) -> (u32, u64) {
+        let p52 = build_present_payload52(0);
+        let arg2 = (u64::from(crate::display::XSIM_FRAME_BGRA) << 32) | 1;
+        let resp = rpc_call(
+            client,
+            OP_PRESENT_IOSURFACE,
+            0,
+            [surface_id, seq, arg2],
+            FLAG_INLINE_BYTES,
+            &p52,
+        )
+        .0;
+        (resp.status, resp.value1)
+    }
+
+    #[test]
+    fn ipc_bind_device_endpoint_routes_scoped_present_and_retires_scope_cleanly() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (host, mut ctrl_stream, ctrl_worker) = spawn_test_server();
+        let root = PathBuf::from(format!("/tmp/xsim-gpud-ep-{}", now_wall_us()));
+        let (dir1, dir2) = (root.join("dev1"), root.join("dev2"));
+        bind_test_device_endpoint(&mut ctrl_stream, 1, &dir1);
+        bind_test_device_endpoint(&mut ctrl_stream, 2, &dir2);
+
+        let mut c1 = setup_test_scoped_surface(&dir1.join("gpud.sock"), 777);
+        let mut c2 = setup_test_scoped_surface(&dir2.join("gpud.sock"), 777);
+        assert_eq!(present_test_surface(&mut c1, 777, 1), (0, 1));
+        assert_eq!(present_test_surface(&mut c2, 777, 2), (0, 1));
+        thread::sleep(Duration::from_millis(60));
+        assert!(dir1.join("frames.shm").is_file());
+        assert!(dir2.join("frames.shm").is_file());
+
+        drop(c1);
+        let u1 = rpc_call(
+            &mut ctrl_stream,
+            OP_UNBIND_DEVICE_ENDPOINT,
+            0,
+            [1, 0, 0],
+            0,
+            &[],
+        )
+        .0;
+        assert_eq!((u1.status, u1.value0), (0, 1));
+        assert!(!dir1.join("gpud.sock").exists());
+
+        assert_eq!(present_test_surface(&mut c2, 777, 3), (0, 1));
+        drop(c2);
+        let u2 = rpc_call(
+            &mut ctrl_stream,
+            OP_UNBIND_DEVICE_ENDPOINT,
+            0,
+            [2, 0, 0],
+            0,
+            &[],
+        )
+        .0;
+        assert_eq!((u2.status, u2.value0), (0, 1));
+
+        drop(ctrl_stream);
+        ctrl_worker.join().expect("join ctrl");
+        assert!(
+            Arc::try_unwrap(host)
+                .unwrap()
+                .into_inner()
+                .unwrap()
+                .shutdown()
+        );
+        drop(fs::remove_dir_all(&root));
+    }
+
+    fn assert_bind_err(ctrl: &mut UnixStream, scope: u64, payload: &[u8], expect_substr: &str) {
+        let (resp, msg) = rpc_call(
+            ctrl,
+            OP_BIND_DEVICE_ENDPOINT,
+            0,
+            [scope, 0, 0],
+            FLAG_INLINE_BYTES,
+            payload,
+        );
+        assert_eq!(resp.status, 1);
+        assert!(String::from_utf8_lossy(&msg).contains(expect_substr));
+    }
+
+    #[test]
+    fn ipc_bind_unbind_device_endpoint_rejects_invalid_inputs_and_missing_scope() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (host, mut ctrl_stream, ctrl_worker) = spawn_test_server();
+        let root = PathBuf::from(format!("/tmp/xsim-gpud-ep-neg-{}", now_wall_us()));
+        fs::create_dir_all(&root).unwrap();
+
+        assert_bind_err(
+            &mut ctrl_stream,
+            0,
+            b"/tmp/unused.sock\n",
+            "non-zero client_scope",
+        );
+        assert_bind_err(&mut ctrl_stream, 3, &[0xff, 0xfe], "UTF-8");
+        assert_bind_err(
+            &mut ctrl_stream,
+            3,
+            b"\n/tmp/a.shm\n",
+            "missing gpud_socket",
+        );
+
+        let regular_file = root.join("not-a-socket");
+        fs::write(&regular_file, b"keep").unwrap();
+        let conflict_pay = format!("{}\n", regular_file.display());
+        assert_bind_err(&mut ctrl_stream, 3, conflict_pay.as_bytes(), "non-socket");
+
+        let (zero_unbind, _) = rpc_call(
+            &mut ctrl_stream,
+            OP_UNBIND_DEVICE_ENDPOINT,
+            0,
+            [0, 0, 0],
+            0,
+            &[],
+        );
+        assert_eq!(zero_unbind.status, 1);
+
+        let (missing_unbind, _) = rpc_call(
+            &mut ctrl_stream,
+            OP_UNBIND_DEVICE_ENDPOINT,
+            0,
+            [999, 0, 0],
+            0,
+            &[],
+        );
+        assert_eq!((missing_unbind.status, missing_unbind.value0), (0, 0));
+
+        drop(ctrl_stream);
+        ctrl_worker.join().expect("join ctrl");
+        assert!(
+            Arc::try_unwrap(host)
+                .unwrap()
+                .into_inner()
+                .unwrap()
+                .shutdown()
+        );
+        drop(fs::remove_dir_all(&root));
     }
 }

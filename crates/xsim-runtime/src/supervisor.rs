@@ -94,6 +94,8 @@ pub struct DeviceLease {
     pub cgroup_slice: Option<String>,
     #[serde(default)]
     pub vulkan_device_uuid: Option<String>,
+    #[serde(default)]
+    pub external_process_lease: bool,
 }
 
 /// Request payload for [`FleetSupervisor::acquire_lease`].
@@ -284,7 +286,18 @@ impl Drop for LeaseGuard {
             synthetic_meminfo: None,
         };
         drop(sup.release_lease_by_id(&self.lease.udid, &self.lease.lease_id));
+        // Explicitly release advisory flock so a concurrent fork()->execve() in another
+        // thread cannot briefly retain the open file description lock after Drop closes the FD.
+        unlock_best_effort(&self.lock_file);
     }
+}
+
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "best-effort advisory flock unlock during drop/handoff/error rollback"
+)]
+fn unlock_best_effort(file: &File) {
+    let _ = flock(file, FlockOperation::Unlock);
 }
 
 /// Host fleet coordinator managing `flock` admission, device leases, and reset actions.
@@ -393,8 +406,88 @@ impl FleetSupervisor {
     pub fn release_lease(&self, mut guard: LeaseGuard) -> Result<DeviceLease, String> {
         let lease = guard.lease.clone();
         guard.disarmed = true;
-        self.with_fleet_lock(|| self.release_lease_by_id_unlocked(&lease.udid, &lease.lease_id))?;
+        let res = self
+            .with_fleet_lock(|| self.release_lease_by_id_unlocked(&lease.udid, &lease.lease_id));
+        unlock_best_effort(&guard.lock_file);
+        res?;
         Ok(lease)
+    }
+
+    /// Transfer an acquired device lease to a long-lived detached daemon PID (`xsim-serve`)
+    /// so `simctl boot` can exit while `FleetSupervisor` continues tracking active admission.
+    ///
+    /// # Errors
+    /// Returns an error string when `holder_pid` is not live or lease state diverges on disk.
+    pub fn handoff_lease_to_process(
+        &self,
+        mut guard: LeaseGuard,
+        holder_pid: u32,
+        holder_start_ticks: u64,
+        vulkan_device_uuid: Option<&str>,
+    ) -> Result<DeviceLease, String> {
+        if holder_pid == 0 {
+            return Err("detached lease holder_pid must be > 0".to_owned());
+        }
+        let observed = read_proc_start_ticks(holder_pid)
+            .ok_or_else(|| format!("detached lease holder pid {holder_pid} is not alive"))?;
+        if observed != holder_start_ticks {
+            return Err(format!(
+                "detached lease holder pid {holder_pid} start_ticks mismatch ({observed} != {holder_start_ticks})"
+            ));
+        }
+        let now_ms = now_unix_ms();
+        let updated = self.with_fleet_lock(|| {
+            let path = self.lease_json_path(&guard.lease.udid);
+            let mut cur: DeviceLease = read_json_file(&path)?;
+            if cur.lease_id != guard.lease.lease_id {
+                return Err(format!(
+                    "lease {} superseded on disk by {}",
+                    guard.lease.lease_id, cur.lease_id
+                ));
+            }
+            cur.holder_pid = holder_pid;
+            cur.holder_start_ticks = holder_start_ticks;
+            cur.external_process_lease = true;
+            if let Some(uuid) = vulkan_device_uuid {
+                cur.vulkan_device_uuid = Some(uuid.to_owned());
+            }
+            write_json_atomic(&path, &cur)?;
+            let remaining = self.read_all_leases_locked()?;
+            self.write_admission_ledger(&remaining, now_ms)?;
+            Ok(cur)
+        })?;
+        guard.lease = updated.clone();
+        guard.disarmed = true;
+        unlock_best_effort(&guard.lock_file);
+        Ok(updated)
+    }
+
+    /// Release a detached lease owned by `owner_kind` during `simctl shutdown`, returning `true`
+    /// if a matching lease existed and was removed.
+    ///
+    /// # Errors
+    /// Returns an error string if `udid` is invalid or `fleet.lock` / JSON cleanup fails.
+    pub fn release_session_lease(
+        &self,
+        udid: &str,
+        owner_kind: LeaseOwnerKind,
+    ) -> Result<bool, String> {
+        validate_safe_token("udid", udid)?;
+        let now_ms = now_unix_ms();
+        self.with_fleet_lock(|| {
+            let path = self.lease_json_path(udid);
+            if !path.is_file() {
+                return Ok(false);
+            }
+            let current: DeviceLease = read_json_file(&path)?;
+            if current.owner_kind != owner_kind {
+                return Ok(false);
+            }
+            drop(fs::remove_file(&path));
+            let remaining = self.read_all_leases_locked()?;
+            self.write_admission_ledger(&remaining, now_ms)?;
+            Ok(true)
+        })
     }
 
     pub(crate) fn acquire_lease_unlocked(
@@ -517,8 +610,15 @@ impl FleetSupervisor {
             return Err(format!("device `{}` already locked: {err}", req.udid));
         }
         if self.lease_json_path(&req.udid).exists() {
-            let existing: DeviceLease = read_json_file(&self.lease_json_path(&req.udid))?;
+            let existing: DeviceLease = match read_json_file(&self.lease_json_path(&req.udid)) {
+                Ok(lease) => lease,
+                Err(err) => {
+                    unlock_best_effort(&lock_file);
+                    return Err(err);
+                }
+            };
             if !is_lease_stale(&existing, now_ms, false) {
+                unlock_best_effort(&lock_file);
                 return Err(format!(
                     "device `{}` actively leased by `{}`",
                     req.udid, existing.holder_id
@@ -543,6 +643,7 @@ impl FleetSupervisor {
             pool_slot: req.pool_slot.clone(),
             cgroup_slice: req.cgroup_slice.clone(),
             vulkan_device_uuid: req.vulkan_device_uuid.clone(),
+            external_process_lease: false,
         };
         write_json_atomic(&self.lease_json_path(&req.udid), &lease)?;
         let updated = self.read_all_leases_locked()?;
@@ -691,7 +792,7 @@ fn is_lease_stale(lease: &DeviceLease, now_ms: u64, lock_free: bool) -> bool {
     if now_ms >= lease.expires_unix_ms {
         return true;
     }
-    if lock_free {
+    if !lease.external_process_lease && lock_free {
         return true;
     }
     let Some(ticks) = read_proc_start_ticks(lease.holder_pid) else {
@@ -928,6 +1029,7 @@ mod tests {
             pool_slot: None,
             cgroup_slice: None,
             vulkan_device_uuid: None,
+            external_process_lease: false,
         };
         assert!(write_json_atomic(&sup.lease_json_path("DEV-STALE"), &dead_lease).is_ok());
         assert_eq!(sup.sweep_stale_leases().unwrap(), vec!["DEV-STALE"]);
@@ -1063,6 +1165,49 @@ mod tests {
         );
         assert!(
             FleetSupervisor::apply_device_reset("D1", ResetPolicy::Snapshot, &dev, None).is_err()
+        );
+        assert!(fs::remove_dir_all(&state).is_ok());
+    }
+
+    #[test]
+    fn detached_session_lease_survives_guard_handoff_until_shutdown_or_pid_exit() {
+        let state = temp_state_dir("handoff");
+        let sup = FleetSupervisor::new(&state, HostAdmissionPolicy::default())
+            .with_meminfo_override(plentiful_mem());
+        let guard = sup
+            .acquire_lease(&LeaseRequest::new(
+                "SIM-HANDOFF",
+                "simctl-handoff",
+                LeaseOwnerKind::Simctl,
+            ))
+            .unwrap();
+        let pid = std::process::id();
+        let ticks = read_proc_start_ticks(pid).unwrap();
+        let lease = sup
+            .handoff_lease_to_process(guard, pid, ticks, Some("01230123012301230123012301230123"))
+            .unwrap();
+        assert!(lease.external_process_lease);
+        assert_eq!(
+            lease.vulkan_device_uuid.as_deref(),
+            Some("01230123012301230123012301230123")
+        );
+        assert_eq!(sup.list_leases().unwrap().len(), 1);
+        assert!(
+            sup.acquire_lease(&LeaseRequest::new(
+                "SIM-HANDOFF",
+                "other",
+                LeaseOwnerKind::Simctl
+            ))
+            .is_err()
+        );
+        assert!(
+            sup.release_session_lease("SIM-HANDOFF", LeaseOwnerKind::Simctl)
+                .unwrap()
+        );
+        assert_eq!(sup.list_leases().unwrap().len(), 0);
+        assert!(
+            !sup.release_session_lease("SIM-HANDOFF", LeaseOwnerKind::Simctl)
+                .unwrap()
         );
         assert!(fs::remove_dir_all(&state).is_ok());
     }
