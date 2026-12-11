@@ -581,6 +581,254 @@ class CrossArchQualificationTests(unittest.TestCase):
         self.assertTrue(report["half_barrier_tso"])
         self.assertTrue(report["unalign_atomic_prctl"])
 
+    def test_stage_f_ios27_downloader_aea1_pbzx_and_guards(self) -> None:
+        import base64
+        import ctypes
+        import hashlib
+        import hmac
+        import lzma
+        import plistlib
+
+        from runtime.download_ios27_dmg import (
+            PbzxAa01DmgExtractor,
+            check_disk_floors,
+            decode_pallas_jwt,
+            enforce_ios27_only_guard,
+            hkdf_sha256,
+            hkdf_sha256_expand,
+            hkdf_sha256_extract,
+            iter_decrypted_aea1_segments,
+            murmur64_aea,
+            unpack_aar_to_dmg,
+        )
+
+        # Hard iOS-27-only guard prevents accidental multi-OS downloads.
+        self.assertEqual(enforce_ios27_only_guard("iOS", False), "ios")
+        for blocked in ("ipados", "tvos", "watchos", "visionos"):
+            with self.assertRaises(PermissionError):
+                enforce_ios27_only_guard(blocked, False)
+            with self.assertRaises(PermissionError):
+                enforce_ios27_only_guard(blocked, True)
+
+        disk = check_disk_floors(Path("/tmp"), min_free_gib=5.0)
+        self.assertEqual(disk.min_free_gib, 20.0)
+
+        jwt_body = base64.urlsafe_b64encode(b'{"Assets":[{"Build":"24B8117"}]}').decode().rstrip("=")
+        self.assertEqual(decode_pallas_jwt(f"hdr.{jwt_body}.sig")["Assets"][0]["Build"], "24B8117")
+        self.assertEqual(murmur64_aea(b"xsim-arm64-jit"), murmur64_aea(b"xsim-arm64-jit"))
+
+        synthetic_dmg = b"bvxn" + os.urandom(128) + b"koly" + struct.pack(">II", 4, 512) + (b"\x00" * 500)
+        dmg_sha384 = hashlib.sha384(synthetic_dmg).digest()
+        manifest_bytes = plistlib.dumps({
+            "BuildIdentities": [{"Manifest": {"Cryptex1,GenericDmg": {"Digest": dmg_sha384}}}]
+        })
+
+        def make_aa01_entry(rel_path: str, payload: bytes) -> bytes:
+            pat = rel_path.encode("utf-8")
+            body = bytearray()
+            body.extend(b"TYP1F")
+            body.extend(b"PATP" + struct.pack("<H", len(pat)) + pat)
+            body.extend(b"DATC" + struct.pack("<Q", len(payload)))
+            hdr = b"AA01" + struct.pack("<H", 6 + len(body)) + body
+            return hdr + payload
+
+        inner_stream = make_aa01_entry("AssetData/Restore/BuildManifest.plist", manifest_bytes) + make_aa01_entry(
+            "AssetData/Restore/iOSSimulatorRuntime_Cryptex.dmg", synthetic_dmg
+        )
+        xz_chunk = lzma.compress(inner_stream)
+        pbzx_stream = (
+            b"pbzx"
+            + struct.pack(">Q", 0x40_0000)
+            + struct.pack(">QQ", len(inner_stream), len(xz_chunk))
+            + xz_chunk
+        )
+        outer_body = b"TYP1M" + b"LBLP" + struct.pack("<H", 4) + b"main" + b"DATC" + struct.pack("<Q", len(pbzx_stream))
+        outer_aa = b"AA01" + struct.pack("<H", 6 + len(outer_body)) + outer_body + pbzx_stream
+
+        with tempfile.TemporaryDirectory(prefix="xsim-pbzx-test-") as tmp:
+            tmp_dir = Path(tmp)
+            ext = PbzxAa01DmgExtractor(tmp_dir, "out.dmg")
+            ext.feed(outer_aa[:17])
+            ext.feed(outer_aa[17:])
+            ext.finalize()
+            self.assertEqual(ext.dmg_path.read_bytes(), synthetic_dmg)
+
+            libcrypto = ctypes.CDLL("libcrypto.so.3")
+            libcrypto.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+            libcrypto.EVP_aes_256_ctr.restype = ctypes.c_void_p
+            libcrypto.EVP_EncryptInit_ex.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+            ]
+            libcrypto.EVP_EncryptUpdate.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.c_char_p,
+                ctypes.c_int,
+            ]
+            libcrypto.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+
+            def aes_enc(data: bytes, k: bytes, iv: bytes) -> bytes:
+                ctx = libcrypto.EVP_CIPHER_CTX_new()
+                libcrypto.EVP_EncryptInit_ex(ctx, libcrypto.EVP_aes_256_ctr(), None, k, iv)
+                buf = ctypes.create_string_buffer(len(data) + 16)
+                n = ctypes.c_int(0)
+                libcrypto.EVP_EncryptUpdate(ctx, buf, ctypes.byref(n), data, len(data))
+                libcrypto.EVP_CIPHER_CTX_free(ctx)
+                return buf.raw[: n.value]
+
+            def aea_mac(k: bytes, d: bytes, salt: bytes = b"") -> bytes:
+                m = hmac.new(k, digestmod=hashlib.sha256)
+                if salt:
+                    m.update(salt)
+                m.update(d)
+                m.update(struct.pack("<Q", len(salt)))
+                return m.digest()
+
+            sym_key = hashlib.sha256(b"clean-room-test-key").digest()
+            main_salt = b"S" * 32
+            prof_scrypt = 1
+            main_key = hkdf_sha256(main_salt, sym_key, b"AEA_AMK" + struct.pack("<I", prof_scrypt), 32)
+            ck = hkdf_sha256(b"", main_key, b"AEA_CK" + struct.pack("<I", 0), 32)
+            chek = hkdf_sha256(b"", ck, b"AEA_CHEK", 80)
+            cprk = hkdf_sha256_extract(b"", ck)
+            sk = hkdf_sha256_expand(cprk, b"AEA_SK" + struct.pack("<I", 0), 80)
+            seg_ct = aes_enc(outer_aa, sk[32:64], sk[64:80])
+            seg_mac = aea_mac(sk[:32], seg_ct)
+            hdrs_pt = struct.pack("<II32s", len(outer_aa), len(seg_ct), hashlib.sha256(outer_aa).digest())
+            hdrs_ct = aes_enc(hdrs_pt, chek[32:64], chek[64:80])
+            macs_blob = (b"\x00" * 32) + seg_mac
+            cl_mac = aea_mac(chek[:32], hdrs_ct, macs_blob)
+
+            rhek = hkdf_sha256(b"", main_key, b"AEA_RHEK", 80)
+            enc_size = 12 + 32 + 112 + len(hdrs_ct) + len(macs_blob) + len(seg_ct)
+            root_pt = struct.pack("<QQIIBB22s", len(outer_aa), enc_size, 1048576, 1, ord("-"), 2, b"\x00" * 22)
+            enc_root = aes_enc(root_pt, rhek[32:64], rhek[64:80])
+            rh_mac = hmac.new(
+                rhek[:32], cl_mac + enc_root + struct.pack("<Q", 32), hashlib.sha256
+            ).digest()
+
+            aar_path = tmp_dir / "test.aar"
+            aar_path.write_bytes(
+                b"AEA1"
+                + struct.pack("<II", prof_scrypt, 0)
+                + main_salt
+                + rh_mac
+                + enc_root
+                + cl_mac
+                + hdrs_ct
+                + macs_blob
+                + seg_ct
+            )
+            extracted_dmg, _ = unpack_aar_to_dmg(
+                aar_path=aar_path,
+                decryption_key_b64=base64.b64encode(sym_key).decode(),
+                out_dir=tmp_dir / "out",
+                dmg_filename="ios_27.2_arm64_24B8117.dmg",
+            )
+            self.assertEqual(extracted_dmg.read_bytes(), synthetic_dmg)
+
+            tampered = bytearray(aar_path.read_bytes())
+            tampered[-1] ^= 0xFF
+            aar_path.write_bytes(bytes(tampered))
+            with self.assertRaises(ValueError):
+                list(iter_decrypted_aea1_segments(aar_path, sym_key))
+
+    def test_stage_f_scan_ios27_arm64_and_multi_os_bringup(self) -> None:
+        import plistlib
+
+        from runtime.multi_os_bringup import build_bringup_plan, resolve_profile
+        from runtime.scan_ios27_arm64 import classify_a64_word, scan_runtime_root
+
+        self.assertEqual(classify_a64_word(0xD53B_D068), ("sysreg_mrs", "TPIDRRO_EL0"))
+        self.assertEqual(classify_a64_word(0x1E7E_0020), ("jscvt", "FJCVTZS"))
+        self.assertEqual(classify_a64_word(0xF8E0_0041), ("lse", "LDOP/SWP"))
+        self.assertEqual(classify_a64_word(0xB8BF_C020), ("rcpc", "LDAPR"))
+        self.assertEqual(classify_a64_word(0xD503_245F), ("bti", "BTI"))
+        self.assertEqual(classify_a64_word(0xD503_233F), ("pauth", "PAUTH"))
+
+        with tempfile.TemporaryDirectory(prefix="xsim-scan-root-") as tmp:
+            root = Path(tmp)
+            (root / "System/Library/CoreServices").mkdir(parents=True)
+            (root / "System/Library/CoreServices/SystemVersion.plist").write_bytes(
+                plistlib.dumps({"ProductVersion": "27.2", "ProductBuildVersion": "24B8117"})
+            )
+            (root / "usr/lib").mkdir(parents=True)
+            text_code = struct.pack("<IIII", 0xD53B_D068, 0x1E7E_0020, 0xF8E0_0041, 0xD400_1001)
+            text_off = 512
+            sect = (
+                b"__text".ljust(16, b"\x00")
+                + b"__TEXT".ljust(16, b"\x00")
+                + struct.pack("<QQI", 0x4000, len(text_code), text_off)
+                + (b"\x00" * 28)
+            )
+            seg_cmd = (
+                struct.pack("<II", 0x19, 72 + 80)
+                + b"__TEXT".ljust(16, b"\x00")
+                + struct.pack("<QQQQiiii", 0x4000, 0x4000, 0, 0x4000, 5, 5, 1, 0)
+                + sect
+            )
+            build_cmd = struct.pack("<IIIIII", 0x32, 24, 7, (27 << 16) | (2 << 8), (27 << 16) | (2 << 8), 0)
+            cmds = seg_cmd + build_cmd
+            mach_hdr = struct.pack("<IIIIIIII", 0xFEED_FACF, 0x0100_000C, 0, 6, 2, len(cmds), 0, 0)
+            blob = (mach_hdr + cmds).ljust(text_off, b"\x00") + text_code
+            (root / "usr/lib/dyld_sim").write_bytes(blob)
+
+            (root / "System/Library/Caches/com.apple.dyld").mkdir(parents=True)
+            cache_hdr = (b"dyld_v1   arm64".ljust(16, b"\x00")) + struct.pack("<IIII", 0x200, 3, 0x300, 42)
+            (root / "System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64").write_bytes(
+                cache_hdr.ljust(512, b"\x00")
+            )
+
+            report = scan_runtime_root(root)
+            self.assertTrue(report["arm64_only"])
+            self.assertFalse(report["x86_64_present"])
+            self.assertFalse(report["arm64e_present"])
+            self.assertEqual(report["priority_sysregs"].get("TPIDRRO_EL0"), 1)
+            self.assertEqual(report["priority_isa_totals"].get("jscvt"), 1)
+            self.assertEqual(report["dyld_shared_caches"][0]["images_count"], 42)
+
+            for p_name, code in [("ios", 7), ("ipados", 7), ("tvos", 8), ("watchos", 9), ("xrOS", 12)]:
+                self.assertEqual(resolve_profile(p_name).macho_platform_code, code)
+
+            vis = build_bringup_plan(
+                os_kind="visionos",
+                udid="11111111-1111-4111-8111-111111111111",
+                host_arch="x86_64",
+                guest_arch="arm64",
+                session_socket_dir=Path("/run/xsim/vis"),
+                runtime_root=root,
+            )
+            self.assertEqual(vis.execution_backend, "mldr_arm64_jit")
+            self.assertEqual(len(vis.display_routes), 2)
+            self.assertIn("/ws?display_id=1", vis.serve_display_endpoints)
+            self.assertIsNone(vis.truthful_refusal)
+
+            watch = build_bringup_plan(
+                os_kind="watchos",
+                udid="22222222-2222-4222-8222-222222222222",
+                host_arch="aarch64",
+                guest_arch="arm64",
+                session_socket_dir=Path("/run/xsim/watch"),
+                companion_iphone_udid="33333333-3333-4333-8333-333333333333",
+            )
+            self.assertEqual(watch.execution_backend, "native_darling")
+            self.assertIn("XSIM_NANOREGISTRY_SOCKET", watch.environment)
+            self.assertIsNotNone(watch.truthful_refusal)
+
+            with self.assertRaises(ValueError):
+                build_bringup_plan(
+                    os_kind="watchos",
+                    udid="22222222-2222-4222-8222-222222222222",
+                    host_arch="x86_64",
+                    guest_arch="arm64",
+                    session_socket_dir=Path("/run/xsim/watch"),
+                )
+
 
 def _main() -> int:
     parser = argparse.ArgumentParser(description="Cross-arch Cell 2 & Cell 3 qualification harness")
