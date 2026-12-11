@@ -67,7 +67,7 @@ pub struct SubmitResult {
 }
 
 const MIN_HOST_IMPORT_BYTES: u64 = 16 * 1024;
-const MAX_LIVE_HOST_IMPORTS: usize = 512;
+const MAX_LIVE_HOST_IMPORTS: usize = 2048;
 
 /// Score candidate Vulkan physical device against caller's `BackendPreference`.
 #[must_use]

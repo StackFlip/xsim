@@ -203,22 +203,117 @@ impl ServerHandles {
     }
 }
 
+enum DeferredTrace {
+    VulkanHost {
+        process_ref: u64,
+        queue_ref: u32,
+        cb_ref: u32,
+        seg_count: usize,
+        passes: usize,
+        draws: usize,
+        blits: usize,
+        dispatches: usize,
+        written_tex: usize,
+        written_buf: usize,
+        pipe_wait_us: u64,
+        lock_wait_us: u64,
+        prep_us: u64,
+        sync_in_us: u64,
+        encode_us: u64,
+        wait_us: u64,
+        sync_out_us: u64,
+        total_us: u64,
+        status: u32,
+    },
+    GpudPresent {
+        iosurface_id: u32,
+        seq: u64,
+        gpu_direct: u32,
+        is_full: bool,
+        has_dmabuf: bool,
+        shm_queued: bool,
+        rect_bytes: usize,
+        lock_wait_us: u64,
+        present_us: u64,
+        total_us: u64,
+    },
+}
+
+impl DeferredTrace {
+    fn emit(self) {
+        let ts_wall_us = now_wall_us();
+        match self {
+            Self::VulkanHost {
+                process_ref,
+                queue_ref,
+                cb_ref,
+                seg_count,
+                passes,
+                draws,
+                blits,
+                dispatches,
+                written_tex,
+                written_buf,
+                pipe_wait_us,
+                lock_wait_us,
+                prep_us,
+                sync_in_us,
+                encode_us,
+                wait_us,
+                sync_out_us,
+                total_us,
+                status,
+            } => {
+                log_line(&format!(
+                    "FRAME_TRACE vulkan_host ts_wall_us={ts_wall_us} process_ref={process_ref} queue={queue_ref} cb_ref={cb_ref} segs={seg_count} passes={passes} draws={draws} blits={blits} dispatches={dispatches} written_tex={written_tex} written_buf={written_buf} pipe_wait_us={pipe_wait_us} lock_wait_us={lock_wait_us} prep_us={prep_us} sync_in_us={sync_in_us} encode_us={encode_us} wait_us={wait_us} sync_out_us={sync_out_us} total_us={total_us} status={status}"
+                ));
+            }
+            Self::GpudPresent {
+                iosurface_id,
+                seq,
+                gpu_direct,
+                is_full,
+                has_dmabuf,
+                shm_queued,
+                rect_bytes,
+                lock_wait_us,
+                present_us,
+                total_us,
+            } => {
+                log_line(&format!(
+                    "FRAME_TRACE gpud_present ts_wall_us={ts_wall_us} surface_id={iosurface_id} seq={seq} gpu_direct={gpu_direct} full={is_full} dmabuf={has_dmabuf} shm_queued={shm_queued} rect_bytes={rect_bytes} lock_wait_us={lock_wait_us} present_us={present_us} total_us={total_us}"
+                ));
+            }
+        }
+    }
+}
+
 fn dispatch_request(
     handles: &ServerHandles,
     req: &MvhReq,
     fd: Option<OwnedFd>,
     payload: &[u8],
-) -> (MvhResp, Vec<u8>, Option<OwnedFd>) {
+) -> (MvhResp, Vec<u8>, Option<OwnedFd>, Option<DeferredTrace>) {
     let t_req = FRAME_TRACE.load(Ordering::Relaxed).then(Instant::now);
     let mut out_fd: Option<OwnedFd> = None;
+    let mut trace: Option<DeferredTrace> = None;
     let (resp, resp_payload) = match req.op {
         OP_GET_PRESENTED_DMABUF => {
             dispatch_get_presented_dmabuf(&handles.dmabuf_signal, req, &mut out_fd)
         }
-        OP_PRESENT_IOSURFACE => ok_or_err(
+        OP_PRESENT_IOSURFACE => match dispatch_present_iosurface(
+            &handles.surfaces,
+            &handles.display,
             req,
-            dispatch_present_iosurface(&handles.surfaces, &handles.display, req, payload, t_req),
-        ),
+            payload,
+            t_req,
+        ) {
+            Ok((r, p, tr)) => {
+                trace = tr;
+                (r, p)
+            }
+            Err(msg) => err_resp(req, &msg),
+        },
         OP_DELETE_OBJECT => ok_or_err(req, dispatch_delete_object(&handles.host, req)),
         OP_RELEASE_PROCESS => dispatch_release_process(&handles.host, &handles.surfaces, req),
         OP_NEW_FUNCTION | OP_NEW_RENDER_PIPELINE | OP_NEW_COMPUTE_PIPELINE => ok_or_err(
@@ -233,13 +328,18 @@ fn dispatch_request(
             req,
             dispatch_readback_iosurface(&handles.host, &handles.surfaces, req, t_req),
         ),
-        OP_SUBMIT_COMMAND_BUFFER => ok_or_err(
-            req,
-            dispatch_submit_command_buffer(&handles.host, req, payload, t_req),
-        ),
+        OP_SUBMIT_COMMAND_BUFFER => {
+            match dispatch_submit_command_buffer(&handles.host, req, payload, t_req) {
+                Ok((r, p, tr)) => {
+                    trace = tr;
+                    (r, p)
+                }
+                Err(msg) => err_resp(req, &msg),
+            }
+        }
         _ => dispatch_locked_request(&handles.host, req, fd, payload),
     };
-    (resp, resp_payload, out_fd)
+    (resp, resp_payload, out_fd, trace)
 }
 
 fn dispatch_release_process(
@@ -1010,7 +1110,7 @@ fn dispatch_submit_command_buffer(
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
-) -> Result<(MvhResp, Vec<u8>), String> {
+) -> Result<(MvhResp, Vec<u8>, Option<DeferredTrace>), String> {
     let queue_ref = u64_to_u32(req.arg0, "queue_ref")?;
     let cb_ref = u64_to_u32(req.arg1, "cmd_buf_ref")?;
     let seg_count = usize::try_from(req.arg2)
@@ -1033,27 +1133,31 @@ fn dispatch_submit_command_buffer(
         &res.gpu_written_textures,
     )?;
     let out_len = usize_to_u32(out.len(), "written_resources")?;
-    if let Some(t0) = t_req {
-        log_line(&format!(
-            "FRAME_TRACE vulkan_host ts_wall_us={} process_ref={} queue={queue_ref} cb_ref={cb_ref} segs={seg_count} passes={} draws={} blits={} dispatches={} written_tex={written_tex} written_buf={written_buf} pipe_wait_us={pipe_wait_us} lock_wait_us={lock_wait_us} prep_us={} sync_in_us={} encode_us={} wait_us={} sync_out_us={} total_us={} status={}",
-            now_wall_us(),
-            req.process_ref,
-            res.passes,
-            res.draws,
-            res.blits,
-            res.dispatches,
-            res.prep_us,
-            res.sync_in_us,
-            res.encode_us,
-            res.wait_us,
-            res.sync_out_us,
-            elapsed_us(t0),
-            res.status,
-        ));
-    }
+    let trace = t_req.map(|t0| DeferredTrace::VulkanHost {
+        process_ref: req.process_ref,
+        queue_ref,
+        cb_ref,
+        seg_count,
+        passes: res.passes,
+        draws: res.draws,
+        blits: res.blits,
+        dispatches: res.dispatches,
+        written_tex,
+        written_buf,
+        pipe_wait_us,
+        lock_wait_us,
+        prep_us: res.prep_us,
+        sync_in_us: res.sync_in_us,
+        encode_us: res.encode_us,
+        wait_us: res.wait_us,
+        sync_out_us: res.sync_out_us,
+        total_us: elapsed_us(t0),
+        status: res.status,
+    });
     Ok((
         MvhResp::ok_payload(u64::from(res.status), u64::from(res.error), out_len),
         out,
+        trace,
     ))
 }
 
@@ -1084,7 +1188,7 @@ fn dispatch_present_iosurface(
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
-) -> Result<(MvhResp, Vec<u8>), String> {
+) -> Result<(MvhResp, Vec<u8>, Option<DeferredTrace>), String> {
     let iosurface_id = u64_to_u32(req.arg0, "iosurface_id")?;
     let present_req = DisplayPresenter::decode_present_req(req.arg1, req.arg2, payload)?;
     let src_tex = {
@@ -1102,20 +1206,31 @@ fn dispatch_present_iosurface(
     } else {
         (0u32, None)
     };
-    if let (Some(t0), Some(t1)) = (t_req, t_op) {
+    let trace = if let (Some(t0), Some(t1)) = (t_req, t_op) {
         let (is_full, has_dmabuf, shm_queued, rect_bytes) = stats
             .map_or((false, false, false, 0), |s| {
                 (s.is_full, s.has_dmabuf, s.shm_queued, s.rect_bytes)
             });
-        log_line(&format!(
-            "FRAME_TRACE gpud_present ts_wall_us={} surface_id={iosurface_id} seq={} gpu_direct={gpu_direct} full={is_full} dmabuf={has_dmabuf} shm_queued={shm_queued} rect_bytes={rect_bytes} lock_wait_us={lock_wait_us} present_us={} total_us={}",
-            now_wall_us(),
-            req.arg1,
-            elapsed_us(t1),
-            elapsed_us(t0),
-        ));
-    }
-    Ok((MvhResp::ok(req.arg1, u64::from(gpu_direct)), Vec::new()))
+        Some(DeferredTrace::GpudPresent {
+            iosurface_id,
+            seq: req.arg1,
+            gpu_direct,
+            is_full,
+            has_dmabuf,
+            shm_queued,
+            rect_bytes,
+            lock_wait_us,
+            present_us: elapsed_us(t1),
+            total_us: elapsed_us(t0),
+        })
+    } else {
+        None
+    };
+    Ok((
+        MvhResp::ok(req.arg1, u64::from(gpu_direct)),
+        Vec::new(),
+        trace,
+    ))
 }
 
 fn handle_client(mut stream: UnixStream, handles: &ServerHandles, shutdown: &AtomicBool) {
@@ -1127,7 +1242,7 @@ fn handle_client(mut stream: UnixStream, handles: &ServerHandles, shutdown: &Ato
     while !shutdown.load(Ordering::Acquire) {
         match recv_req_into(&mut stream, &mut req_payload) {
             Ok(Some((req, fd))) => {
-                let (resp, resp_payload, resp_fd) =
+                let (resp, resp_payload, resp_fd, deferred_trace) =
                     dispatch_request(handles, &req, fd, &req_payload);
                 if req_payload.capacity() > 4 * 1024 * 1024 && req_payload.len() < 64 * 1024 {
                     req_payload.clear();
@@ -1139,8 +1254,14 @@ fn handle_client(mut stream: UnixStream, handles: &ServerHandles, shutdown: &Ato
                     &resp_payload,
                     resp_fd.as_ref().map(AsRawFd::as_raw_fd),
                 ) {
+                    if let Some(tr) = deferred_trace {
+                        tr.emit();
+                    }
                     log_line(&format!("xsim-gpud client send_resp failed: {e}"));
                     break;
+                }
+                if let Some(tr) = deferred_trace {
+                    tr.emit();
                 }
             }
             Ok(None) => break,

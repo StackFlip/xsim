@@ -110,7 +110,7 @@ sha256 = "8b3e52dfbd8cdc77a6b73eb1cfee733532ef8814e81ab4df9fd962e52a77ea59"
 [[files]]
 path = "display/iosurface_remote_server.c"
 group = "display"
-sha256 = "9b4a710a492fad53f4253a2533cd9ff9e11c3d763a94e9441dbcd90bfb1804ba"
+sha256 = "779bc89438e7c58cd74f961a4c880771e358d0a4360f6863f471f517955bc239"
 
 [[files]]
 path = "display/metal_host_compat.c"
@@ -130,7 +130,7 @@ sha256 = "7678d2239d4bbeefcaa8b531b814c26824078760bd84dc6a4a3b1ab96a7488fa"
 [[files]]
 path = "display/metal_sim_server.c"
 group = "display"
-sha256 = "8f7930d1f6e3f34a6e4d654ca0b103b35cc9d06a096828d0808ee4fcb6c99a3c"
+sha256 = "a12335d5afe6abd0f49b786b2017be53a0732480acbe67a6c07bd8393a2c0f95"
 
 [[files]]
 path = "display/metal_vulkan_ipc.h"

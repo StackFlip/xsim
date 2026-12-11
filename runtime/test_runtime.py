@@ -430,6 +430,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 *in_container_boot.CORE_SYMLINK_JOBS,
                 *in_container_boot.DEFERRED_SYMLINK_JOBS,
                 *in_container_boot.FULL_ONLY_SYMLINK_JOBS,
+                "com.apple.logd",
             )
             for label in base_symlinks:
                 payload: dict[str, object] = {"Label": label, "Program": f"/usr/libexec/{label}"}
@@ -503,6 +504,10 @@ class RuntimeUnitTests(unittest.TestCase):
             deferred = staged["deferred_jobs"]
             assert isinstance(deferred, list)
             self.assertEqual(len(deferred), 7)
+            self.assertTrue((sess_fast / "config/jobs/com.apple.diagnosticd.plist").is_file())
+            self.assertFalse((sess_fast / "deferred-config/jobs/com.apple.diagnosticd.plist").exists())
+            diag_fast = plistlib.loads((sess_fast / "config/jobs/com.apple.diagnosticd.plist").read_bytes())
+            self.assertIs(diag_fast["RunAtLoad"], False)
             bp = plistlib.loads((sess_fast / "config/launchd_bootstrap.plist").read_bytes())
             self.assertEqual(bp["Bootstrap"]["Self"]["XSIM_RUNTIME_HOST_INIT"], "0")
             self.assertNotIn("XSIM_RUNTIME_HOST_INIT", bp["Bootstrap"]["Child"])
@@ -574,8 +579,14 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertNotIn("DYLD_SHARED_REGION", bp_full["Bootstrap"]["Child"])
             self.assertIn("DYLD_INSERT_LIBRARIES", bp_full["Bootstrap"]["Self"])
             self.assertNotIn("OS_ACTIVITY_MODE", bp_full["Bootstrap"]["Child"])
-            self.assertTrue((sess_full / "config/jobs/com.apple.chronod.plist").is_symlink())
-            self.assertTrue((sess_full / "config/jobs/com.apple.fontservicesd.plist").is_symlink())
+            self.assertFalse((sess_full / "config/jobs/com.apple.chronod.plist").is_symlink())
+            self.assertFalse((sess_full / "config/jobs/com.apple.fontservicesd.plist").is_symlink())
+            self.assertTrue((sess_full / "config/jobs/com.apple.chronod.plist").is_file())
+            self.assertTrue((sess_full / "config/jobs/com.apple.fontservicesd.plist").is_file())
+            self.assertTrue((sess_full / "config/jobs/com.apple.logd.plist").is_file())
+            self.assertFalse((sess_full / "deferred-config/jobs/com.apple.logd.plist").exists())
+            logd_pl = plistlib.loads((sess_full / "config/jobs/com.apple.logd.plist").read_bytes())
+            self.assertIs(logd_pl["RunAtLoad"], False)
             for ondemand_label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS:
                 ondemand_dst = sess_full / f"config/jobs/{ondemand_label}.plist"
                 self.assertTrue(ondemand_dst.is_file())
@@ -585,7 +596,8 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertIs(ondemand_pl["RunAtLoad"], False)
                 self.assertNotIn("KeepAlive", ondemand_pl)
                 self.assertNotIn("StartInterval", ondemand_pl)
-                self.assertEqual(ondemand_pl["MachServices"], {f"{ondemand_label}.service": True})
+                if ondemand_label in ("com.apple.locationd", "com.apple.navd", "com.apple.sleepd"):
+                    self.assertEqual(ondemand_pl["MachServices"], {f"{ondemand_label}.service": True})
             self.assertFalse((sess_full / "config/jobs/com.apple.dmd.plist").exists())
             self.assertFalse((sess_full / "deferred-config/jobs/com.apple.chronod.plist").exists())
             self.assertFalse((sess_full / "deferred-config/jobs/com.apple.fontservicesd.plist").exists())
@@ -596,6 +608,8 @@ class RuntimeUnitTests(unittest.TestCase):
                 len(deferred_full),
                 len(in_container_boot.DEFERRED_SYMLINK_JOBS) + len(in_container_boot.FULL_DEFERRED_SYMLINK_JOBS),
             )
+            for deferred_entry in (sess_full / "deferred-config/jobs").iterdir():
+                self.assertTrue(deferred_entry.is_symlink(), deferred_entry.name)
             self.assertTrue((sess_full / "deferred-config/jobs/com.apple.tccd.plist").is_symlink())
             self.assertFalse((sess_full / "config/jobs/com.apple.tccd.plist").exists())
             self.assertFalse((sess_full / "config/jobs/com.apple.FileProvider.plist").exists())
@@ -616,6 +630,10 @@ class RuntimeUnitTests(unittest.TestCase):
             )
             self.assertEqual(staged_cold["deferred_jobs"], [])
             self.assertEqual(list((sess_cold / "deferred-config/jobs").iterdir()), [])
+            cold_diag = plistlib.loads((sess_cold / "config/jobs/com.apple.diagnosticd.plist").read_bytes())
+            self.assertIs(cold_diag["RunAtLoad"], False)
+            cold_logd = plistlib.loads((sess_cold / "config/jobs/com.apple.logd.plist").read_bytes())
+            self.assertIs(cold_logd["RunAtLoad"], False)
             cold_tccd = plistlib.loads((sess_cold / "config/jobs/com.apple.tccd.plist").read_bytes())
             self.assertIs(cold_tccd["RunAtLoad"], False)
             self.assertNotIn("KeepAlive", cold_tccd)

@@ -144,6 +144,10 @@ struct ClientLane {
     size_t writeback_scratch_cap;
     uint32_t pending_writebacks;
     uint32_t pending_lane_jobs;
+    uint32_t wb_refs_lock;
+    uint32_t pending_wb_refs[64];
+    uint32_t pending_wb_ref_count;
+    int pending_wb_refs_overflow;
 };
 
 #define MAX_LANE_SCRATCH_CACHE (32u * 1024u * 1024u)
@@ -1457,6 +1461,10 @@ static struct ClientLane *acquire_client_lane(int pid)
     lane->writeback_scratch_cap = 0;
     lane->pending_writebacks = 0u;
     lane->pending_lane_jobs = 0u;
+    lane->wb_refs_lock = 0u;
+    memset(lane->pending_wb_refs, 0, sizeof(lane->pending_wb_refs));
+    lane->pending_wb_ref_count = 0u;
+    lane->pending_wb_refs_overflow = 0;
     lane->client_pid = pid;
     lane->ref_count = 1u;
     lane->active = 1;
@@ -3108,7 +3116,13 @@ static void run_async_writeback(void *ctx)
     }
     xpc_release(job->conn);
     if (job->counted_wb) {
-        __atomic_sub_fetch(&job->lane->pending_writebacks, 1u, __ATOMIC_RELEASE);
+        os_unfair_lock_lock(&job->lane->wb_refs_lock);
+        uint32_t rem = __atomic_sub_fetch(&job->lane->pending_writebacks, 1u, __ATOMIC_ACQ_REL);
+        if (rem == 0u) {
+            job->lane->pending_wb_ref_count = 0u;
+            job->lane->pending_wb_refs_overflow = 0;
+        }
+        os_unfair_lock_unlock(&job->lane->wb_refs_lock);
     }
     __atomic_sub_fetch(&job->lane->pending_lane_jobs, 1u, __ATOMIC_RELEASE);
     free(job);
@@ -3117,9 +3131,7 @@ static void run_async_writeback(void *ctx)
 static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq, xpc_object_t event)
 {
     uint64_t t_total_0 = g_frame_trace ? xsim_now_mono_us() : 0;
-    drain_lane_writebacks(peer->lane);
-    uint64_t t_buf_in_0 = g_frame_trace ? xsim_now_mono_us() : 0;
-    uint64_t wb_drain_us = g_frame_trace ? xsim_us_diff(t_total_0, t_buf_in_0) : 0;
+    uint64_t wb_drain_us = 0;
     uint64_t buf_hash_us = 0;
     uint64_t buf_in_us = 0;
     uint64_t tex_in_us = 0;
@@ -3139,6 +3151,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
     size_t seg_count = segments ? xpc_array_get_count(segments) : 0;
 
     struct SegmentRefSet ref_set;
+    memset(&ref_set, 0, sizeof(ref_set));
     int fail_enc = -1;
     uint32_t fail_cmd = 0u;
     int fail_reason = 0;
@@ -3146,9 +3159,11 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
     int synced_bufs = 0;
     int skipped_bufs = 0;
     int skipped_iosurfaces = 0;
-    uint16_t buf_slots[MAX_TRACKED_BUFFERS];
-    size_t buf_slot_count = 0;
-    if (__atomic_load_n(&g_active_tracked_buf_count, __ATOMIC_ACQUIRE) > 0u) {
+    size_t active_tracked_bufs = __atomic_load_n(&g_active_tracked_buf_count, __ATOMIC_ACQUIRE);
+    uint32_t pending_wb_before = peer->lane
+        ? __atomic_load_n(&peer->lane->pending_writebacks, __ATOMIC_ACQUIRE)
+        : 0u;
+    if (active_tracked_bufs > 0u || pending_wb_before > 0u) {
         refs_exact = collect_segment_buffer_refs(segments, seg_count, &ref_set,
                                                  &fail_enc, &fail_cmd, &fail_reason);
         if (!refs_exact &&
@@ -3159,7 +3174,37 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
                    fail_enc, (unsigned)fail_cmd, fail_reason, ref_set.count);
             fflush(0);
         }
-
+    }
+    if (pending_wb_before > 0u) {
+        int need_drain = !refs_exact;
+        if (!need_drain) {
+            os_unfair_lock_lock(&peer->lane->wb_refs_lock);
+            if (__atomic_load_n(&peer->lane->pending_writebacks, __ATOMIC_ACQUIRE) > 0u) {
+                if (peer->lane->pending_wb_refs_overflow) {
+                    need_drain = 1;
+                } else {
+                    for (uint32_t j = 0; j < peer->lane->pending_wb_ref_count; ++j) {
+                        if (ref_set_contains(&ref_set, peer->lane->pending_wb_refs[j])) {
+                            need_drain = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            os_unfair_lock_unlock(&peer->lane->wb_refs_lock);
+        }
+        if (need_drain) {
+            uint64_t t_d0 = g_frame_trace ? xsim_now_mono_us() : 0;
+            drain_lane_writebacks(peer->lane);
+            if (g_frame_trace) {
+                wb_drain_us = xsim_us_diff(t_d0, xsim_now_mono_us());
+            }
+        }
+    }
+    uint64_t t_buf_in_0 = g_frame_trace ? xsim_now_mono_us() : 0;
+    uint16_t buf_slots[MAX_TRACKED_BUFFERS];
+    size_t buf_slot_count = 0;
+    if (active_tracked_bufs > 0u) {
         os_unfair_lock_lock(&g_metal_lock);
         for (size_t i = 0; i < g_max_tracked_buf_slot; ++i) {
             if (tracked_buffers[i].active &&
@@ -3815,7 +3860,30 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
                 }
                 sent_100_101 = ok100 ? 1 : 0;
                 if (has_cpu_wb) {
+                    os_unfair_lock_lock(&peer->lane->wb_refs_lock);
+                    if (!peer->lane->pending_wb_refs_overflow) {
+                        for (size_t k = 0; k < wb_count; ++k) {
+                            uint32_t r = wb_list[k].buf_ref;
+                            if (r == 0u) continue;
+                            int seen = 0;
+                            for (uint32_t j = 0; j < peer->lane->pending_wb_ref_count; ++j) {
+                                if (peer->lane->pending_wb_refs[j] == r) {
+                                    seen = 1;
+                                    break;
+                                }
+                            }
+                            if (!seen) {
+                                if (peer->lane->pending_wb_ref_count < 64u) {
+                                    peer->lane->pending_wb_refs[peer->lane->pending_wb_ref_count++] = r;
+                                } else {
+                                    peer->lane->pending_wb_refs_overflow = 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     __atomic_add_fetch(&peer->lane->pending_writebacks, 1u, __ATOMIC_RELEASE);
+                    os_unfair_lock_unlock(&peer->lane->wb_refs_lock);
                 }
             } else {
                 job->send_100 = 1;

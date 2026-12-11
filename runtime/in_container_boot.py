@@ -154,12 +154,11 @@ FULL_ONLY_SYMLINK_JOBS = (
     "com.apple.photos.VideoConversionService",
 )
 
-FULL_EAGER_SYMLINK_JOBS = (
-    "com.apple.chronod",
-    "com.apple.fontservicesd",
-)
+FULL_EAGER_SYMLINK_JOBS = ()
 
 FULL_ONDEMAND_EAGER_JOBS = (
+    "com.apple.chronod",
+    "com.apple.fontservicesd",
     "com.apple.locationd",
     "com.apple.navd",
     "com.apple.sleepd",
@@ -611,7 +610,13 @@ def stage_boot_configurations(
         self_env["OS_ACTIVITY_MODE"] = "off"
         child_env["OS_ACTIVITY_MODE"] = "off"
 
-    def write_rewritten_job(jobs_dir: Path, label: str, extra_env: dict[str, str]) -> None:
+    def write_rewritten_job(
+        jobs_dir: Path,
+        label: str,
+        extra_env: dict[str, str],
+        *,
+        ondemand: bool = False,
+    ) -> None:
         src = resolve_job_plist(runtime_root, label)
         job = copy.deepcopy(plistlib.loads(src.read_bytes()))
         if job.get("Label") != label:
@@ -621,6 +626,10 @@ def stage_boot_configurations(
             job["Program"] = overlay_darwin + "/" + str(job["Program"]).lstrip("/")
         if "ProgramArguments" in job and job["ProgramArguments"]:
             job["ProgramArguments"][0] = overlay_darwin + "/" + str(job["ProgramArguments"][0]).lstrip("/")
+        if ondemand:
+            job["RunAtLoad"] = False
+            job.pop("KeepAlive", None)
+            job.pop("StartInterval", None)
         merged = {**job.get("EnvironmentVariables", {}), **child_env, **extra_env}
         merged.pop("OS_ACTIVITY_DT_MODE", None)
         if debug_logs:
@@ -673,7 +682,12 @@ def stage_boot_configurations(
     if metal_enabled:
         base_extra["XSIM_CA_SOFTWARE_RENDERER"] = "1"
     for label in REWRITTEN_BASE_JOBS:
-        write_rewritten_job(config_jobs, label, base_extra)
+        write_rewritten_job(
+            config_jobs,
+            label,
+            base_extra,
+            ondemand=(label == "com.apple.diagnosticd"),
+        )
 
     base_symlinks = list(CORE_SYMLINK_JOBS)
     deferred_list = list(DEFERRED_SYMLINK_JOBS)

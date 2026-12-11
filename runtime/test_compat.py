@@ -363,14 +363,22 @@ void* __bsd_syscall_table[600] = {
         self.assertEqual(len(in_container_boot.DEFERRED_SYMLINK_JOBS), 7)
         self.assertEqual(set(in_container_boot.DEFERRED_SYMLINK_JOBS), expected_deferred)
         self.assertEqual(in_container_boot.FULL_ONLY_SYMLINK_JOBS, expected_full_only)
-        self.assertEqual(
-            in_container_boot.FULL_EAGER_SYMLINK_JOBS,
-            ("com.apple.chronod", "com.apple.fontservicesd"),
-        )
+        self.assertEqual(in_container_boot.FULL_EAGER_SYMLINK_JOBS, ())
         self.assertEqual(
             in_container_boot.FULL_ONDEMAND_EAGER_JOBS,
-            ("com.apple.locationd", "com.apple.navd", "com.apple.sleepd"),
+            (
+                "com.apple.chronod",
+                "com.apple.fontservicesd",
+                "com.apple.locationd",
+                "com.apple.navd",
+                "com.apple.sleepd",
+            ),
         )
+        self.assertEqual(
+            in_container_boot.FULL_OPTIONAL_ONDEMAND_JOBS,
+            ("com.apple.usernotificationsd", "com.apple.logd"),
+        )
+        self.assertIn("com.apple.diagnosticd", in_container_boot.REWRITTEN_BASE_JOBS)
         eager_set = set(in_container_boot.FULL_EAGER_SYMLINK_JOBS)
         ondemand_set = set(in_container_boot.FULL_ONDEMAND_EAGER_JOBS)
         deferred_set = set(in_container_boot.FULL_DEFERRED_SYMLINK_JOBS)

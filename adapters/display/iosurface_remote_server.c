@@ -34,6 +34,7 @@ extern unsigned char CFEqual(const void *, const void *);
 extern const void *kCFBooleanTrue;
 extern const unsigned char kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks;
 extern const unsigned char _xpc_type_data, _xpc_type_uint64;
+extern uint64_t xpc_uint64_get_value(xpc_object_t);
 extern const char *xpc_dictionary_get_string(xpc_object_t, const char *);
 #ifdef XSIM_REMOTE_PROPERTIES_DIAGNOSTIC
 extern void CFShow(const void *);
@@ -458,7 +459,7 @@ static uint32_t set_value(struct Allocation *a, xpc_object_t request)
 
 static uint32_t copy_values(struct Allocation *a, xpc_object_t reply)
 {
-    if (!a->values) return 0;
+    if (!a->values || !reply) return 0;
     const void *data = IOCFSerialize(a->values, 1);
     if (!data) return NO_MEMORY;
     xpc_dictionary_set_data(reply, "PropertiesDictionary", CFDataGetBytePtr(data),
@@ -515,7 +516,7 @@ static uint32_t set_attachments(struct Allocation *a, xpc_object_t request)
 
 static uint32_t copy_attachments(struct Allocation *a, xpc_object_t reply)
 {
-    if (!a->attachments) return 0;
+    if (!a->attachments || !reply) return 0;
     for (unsigned i = 0; i < BULK_DATA_COUNT + BULK_NUMBER_COUNT; ++i) {
         const char *name = i < BULK_DATA_COUNT ? bulk_data[i] : bulk_number[i - BULK_DATA_COUNT];
         xpc_object_t field = xpc_dictionary_get_value(a->attachments, name);
@@ -545,6 +546,7 @@ static int ensure_cached_state(struct Allocation *a)
 
 static void state(xpc_object_t reply, struct Allocation *a)
 {
+    if (!reply) return;
     if (ensure_cached_state(a)) return;
     /* Exact decoded state offsets. Unknown fields remain zero and planar/GPU
      * controls return unsupported. This is a packed, CPU-backed allocation. */
@@ -555,6 +557,7 @@ static void state(xpc_object_t reply, struct Allocation *a)
 static uint32_t memory_reply(xpc_object_t reply, struct Allocation *a)
 {
     if (ensure_cached_state(a)) return BAD_ARGUMENT;
+    if (!reply) return 0;
     xpc_object_t descriptor = xpc_dictionary_create(0, 0, 0);
     if (!descriptor) return NO_MEMORY;
     xpc_dictionary_set_uint64(descriptor, "XsimPOSIXSharedMemory", 1);
@@ -703,11 +706,11 @@ static uint32_t handle_set_purgeable(struct Allocation *a, xpc_object_t request,
 {
     xpc_object_t state_obj = xpc_dictionary_get_value(request, "NewState");
     if (!state_obj || xpc_get_type(state_obj) != &_xpc_type_uint64) return BAD_ARGUMENT;
-    uint64_t new_state = xpc_dictionary_get_uint64(request, "NewState");
+    uint64_t new_state = xpc_uint64_get_value(state_obj);
     if (new_state > 3) return BAD_ARGUMENT;
     uint32_t old_state = a->purgeable_state;
     if (new_state != 3) a->purgeable_state = (uint32_t)new_state;
-    xpc_dictionary_set_uint64(reply, "OldState", old_state);
+    if (reply) xpc_dictionary_set_uint64(reply, "OldState", old_state);
     return 0;
 }
 
@@ -715,14 +718,14 @@ static uint32_t handle_use_count(struct Allocation *a, struct Reference *r, uint
                                  xpc_object_t request, xpc_object_t reply)
 {
     if (method == 17) {
-        xpc_dictionary_set_bool(reply, "IsInUse", a->use_count > 0);
+        if (reply) xpc_dictionary_set_bool(reply, "IsInUse", a->use_count > 0);
         return 0;
     }
     uint64_t cat = 0;
     if (method == 22 || method == 23) {
         xpc_object_t cat_obj = xpc_dictionary_get_value(request, "Category");
         if (!cat_obj || xpc_get_type(cat_obj) != &_xpc_type_uint64) return BAD_ARGUMENT;
-        cat = xpc_dictionary_get_uint64(request, "Category");
+        cat = xpc_uint64_get_value(cat_obj);
         if (cat >= 2) return BAD_ARGUMENT;
     }
     if (method == 15 || method == 22) {
@@ -737,18 +740,22 @@ static uint32_t handle_use_count(struct Allocation *a, struct Reference *r, uint
     return 0;
 }
 
-static uint32_t handle(struct Peer *peer, xpc_object_t request, xpc_object_t reply)
+static uint32_t handle(struct Peer *peer, xpc_object_t request, xpc_object_t reply, uint64_t *method_out)
 {
-    uint64_t method = xpc_dictionary_get_uint64(request, "Method");
-    if (!xpc_dictionary_get_value(request, "Method")) return BAD_ARGUMENT;
+    xpc_object_t method_obj = xpc_dictionary_get_value(request, "Method");
+    if (!method_obj || xpc_get_type(method_obj) != &_xpc_type_uint64) return BAD_ARGUMENT;
+    uint64_t method = xpc_uint64_get_value(method_obj);
+    if (method_out) *method_out = method;
     if (method == 0) {
         if (xpc_dictionary_get_value(request, "XsimFinish") && (!diagnostic || allocated_bytes))
             return BAD_ARGUMENT;
         /* Masks and bounds decoded from the client's property accessors.
          * No client-memory, planar, Metal or event capabilities are advertised. */
-        uint32_t limits[10] = {1, 4095, 63, XSIM_FRAME_MAX_BYTES,
-                              XSIM_FRAME_MAX_DIMENSION, XSIM_FRAME_MAX_DIMENSION, 0, 0, 0, 0};
-        xpc_dictionary_set_data(reply, "Limits", limits, sizeof(limits));
+        if (reply) {
+            uint32_t limits[10] = {1, 4095, 63, XSIM_FRAME_MAX_BYTES,
+                                  XSIM_FRAME_MAX_DIMENSION, XSIM_FRAME_MAX_DIMENSION, 0, 0, 0, 0};
+            xpc_dictionary_set_data(reply, "Limits", limits, sizeof(limits));
+        }
         return 0;
     }
     if (method == 2) return create_or_lookup(peer, request, reply);
@@ -771,6 +778,7 @@ static uint32_t handle(struct Peer *peer, xpc_object_t request, xpc_object_t rep
     if (method == 21) return copy_attachments(a, reply);
     if (method == 13) return handle_set_purgeable(a, request, reply);
     if (method == 14) {
+        if (!reply) return 0;
         uint32_t port = IOSurfaceCreateMachPort(a->surface);
         if (!port) return NO_MEMORY;
         register_allocation_port(a, port);
@@ -794,7 +802,7 @@ static uint32_t handle(struct Peer *peer, xpc_object_t request, xpc_object_t rep
         result = (uint32_t)IOSurfaceUnlock(a->surface, (uint32_t)options, &seed);
         if (!result) a->lock_owner = 0;
     }
-    if (!result) state(reply, a);
+    if (!result && reply) state(reply, a);
     return result;
 }
 
@@ -818,19 +826,21 @@ static void event(struct Peer *peer, xpc_object_t request)
         return;
     }
     xpc_object_t reply = xpc_dictionary_create_reply(request);
-    int has_reply_port = reply != 0;
-    if (!reply) reply = xpc_dictionary_create(0, 0, 0);
-    uint32_t result = handle(peer, request, reply);
-    xpc_dictionary_set_uint64(reply, "ErrorCode", result);
+    uint64_t method = UINT64_MAX;
+    uint32_t result = handle(peer, request, reply, &method);
+    if (reply) xpc_dictionary_set_uint64(reply, "ErrorCode", result);
     if (!quiet_logging || result != 0 || diagnostic) {
         printf("IOSurface.Remote method=%llu result=0x%x allocations=%llu\n",
-               (unsigned long long)xpc_dictionary_get_uint64(request, "Method"), result,
+               (unsigned long long)(method == UINT64_MAX ? xpc_dictionary_get_uint64(request, "Method") : method),
+               result,
                (unsigned long long)allocated_bytes); fflush(0);
     }
     /* Asynchronous releases carry no send-once reply port. Sending only when
      * create_reply succeeds avoids manufacturing an unsolicited event. */
-    if (has_reply_port) xpc_connection_send_message(peer->connection, reply);
-    xpc_release(reply);
+    if (reply) {
+        xpc_connection_send_message(peer->connection, reply);
+        xpc_release(reply);
+    }
     if (!result && diagnostic && xpc_dictionary_get_uint64(request, "XsimFinish") == 1) {
         printf("IOSurface.Remote diagnostic cleanup complete\n"); fflush(0);
         xpc_connection_send_barrier(peer->connection, ^{ exit(0); });
