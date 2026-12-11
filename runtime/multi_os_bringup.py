@@ -84,7 +84,7 @@ class MultiOsProfile:
         has_primary = False
         for disp in self.displays:
             disp.validate()
-            if disp.display_id == PRIMARY_DISPLAY_ID:
+            if disp.display_id == PRIMARY_DISPLAY_ID and disp.kind in ("primary", "vision_shared_space"):
                 has_primary = True
             if disp.display_id in seen_ids:
                 raise ValueError(f"{self.os_kind}: duplicate display_id {disp.display_id}")
@@ -105,7 +105,7 @@ CANONICAL_PROFILES: dict[str, MultiOsProfile] = {
         default_product_class="N94AP",
         shell_services=OS_SHELL_PROCESSES["ios"],
         paired_companion_os=None,
-        displays=(DisplaySurfaceProfile(0, "primary", "LCD", 1179, 2556, 3, 6000),),
+        displays=(DisplaySurfaceProfile(0, "primary", "LCD", 1170, 2532, 3, 6000),),
     ),
     "ipados": MultiOsProfile(
         os_kind="ipados",
@@ -119,8 +119,8 @@ CANONICAL_PROFILES: dict[str, MultiOsProfile] = {
         shell_services=OS_SHELL_PROCESSES["ipados"],
         paired_companion_os=None,
         displays=(
-            DisplaySurfaceProfile(0, "primary", "LCD", 2048, 2732, 2, 12_000),
-            DisplaySurfaceProfile(1, "external", "StageManagerExternal", 1920, 1080, 1, 6000),
+            DisplaySurfaceProfile(0, "primary", "LCD", 2064, 2752, 2, 12_000),
+            DisplaySurfaceProfile(1, "external", "External", 1920, 1080, 1, 6000),
         ),
     ),
     "tvos": MultiOsProfile(
@@ -161,7 +161,7 @@ CANONICAL_PROFILES: dict[str, MultiOsProfile] = {
         shell_services=OS_SHELL_PROCESSES["visionos"],
         paired_companion_os=None,
         displays=(
-            DisplaySurfaceProfile(0, "primary", "LCD", 2560, 1440, 2, 9000),
+            DisplaySurfaceProfile(0, "vision_shared_space", "LCD", 2560, 1440, 2, 9000),
             DisplaySurfaceProfile(1, "vision_right_eye", "VisionRightEye", 2560, 1440, 2, 9000),
         ),
     ),
@@ -249,6 +249,7 @@ def build_bringup_plan(
     session_socket_dir: Path,
     runtime_root: Path | None = None,
     companion_iphone_udid: str | None = None,
+    companion_watch_udid: str | None = None,
     pair_id: str | None = None,
     backend_override: str | None = None,
 ) -> MultiOsBringupPlan:
@@ -288,32 +289,41 @@ def build_bringup_plan(
     }
 
     pairing_dict: dict[str, Any] | None = None
-    if profile.os_kind == "watchos" or companion_iphone_udid is not None:
-        if profile.os_kind not in ("watchos", "ios"):
-            raise ValueError(f"{profile.os_kind} does not support Watch+iPhone companion pairing")
+    if profile.os_kind == "watchos":
+        if companion_watch_udid is not None:
+            raise ValueError("watchos pairing takes companion_iphone_udid, not companion_watch_udid")
+        if companion_iphone_udid is None:
+            raise ValueError("watchos bringup requires --companion-iphone-udid (paired iPhone session)")
         resolved_pair = _validate_uuid(pair_id or str(uuid.uuid5(uuid.NAMESPACE_DNS, norm_udid)), "pair_id")
-        if profile.os_kind == "watchos":
-            if companion_iphone_udid is None:
-                raise ValueError("watchos bringup requires --companion-iphone-udid (paired iPhone session)")
-            wiring = PairedCompanionWiring(
-                pair_id=resolved_pair,
-                iphone_udid=_validate_uuid(companion_iphone_udid, "companion_iphone_udid"),
-                watch_udid=norm_udid,
-                nanoregistry_socket=sock_dir / "nanoregistry.sock",
-            )
-            companion_target = wiring.iphone_udid
-        else:
-            watch_udid = _validate_uuid(
-                companion_iphone_udid or "",
-                "companion_watch_udid",
-            )
+        wiring = PairedCompanionWiring(
+            pair_id=resolved_pair,
+            iphone_udid=_validate_uuid(companion_iphone_udid, "companion_iphone_udid"),
+            watch_udid=norm_udid,
+            nanoregistry_socket=sock_dir / "nanoregistry.sock",
+        )
+        companion_target = wiring.iphone_udid
+    elif profile.os_kind == "ios":
+        if companion_iphone_udid is not None:
+            raise ValueError("ios pairing takes companion_watch_udid, not companion_iphone_udid")
+        if companion_watch_udid is not None:
+            resolved_pair = _validate_uuid(pair_id or str(uuid.uuid5(uuid.NAMESPACE_DNS, norm_udid)), "pair_id")
             wiring = PairedCompanionWiring(
                 pair_id=resolved_pair,
                 iphone_udid=norm_udid,
-                watch_udid=watch_udid,
+                watch_udid=_validate_uuid(companion_watch_udid, "companion_watch_udid"),
                 nanoregistry_socket=sock_dir / "nanoregistry.sock",
             )
             companion_target = wiring.watch_udid
+        else:
+            wiring = None
+            companion_target = ""
+    else:
+        if companion_iphone_udid is not None or companion_watch_udid is not None:
+            raise ValueError(f"{profile.os_kind} does not support Watch+iPhone companion pairing")
+        wiring = None
+        companion_target = ""
+
+    if wiring is not None:
         wiring.validate()
         pairing_dict = {
             "pair_id": wiring.pair_id,
@@ -380,6 +390,7 @@ def main() -> int:
     parser.add_argument("--backend", help="Optional explicit backend override")
     parser.add_argument("--udid", help="Device UUID (auto-generated deterministic UUID if omitted)")
     parser.add_argument("--companion-iphone-udid", help="Paired iPhone UUID for watchOS bringup")
+    parser.add_argument("--companion-watch-udid", help="Optional paired Watch UUID for iOS bringup")
     parser.add_argument("--pair-id", help="Optional Watch+iPhone pair UUID")
     parser.add_argument(
         "--session-socket-dir",
@@ -398,7 +409,8 @@ def main() -> int:
     results: list[dict[str, Any]] = []
     for target in targets:
         dev_udid = args.udid or str(uuid.uuid5(uuid.NAMESPACE_DNS, f"xsim-preview-{target}")).upper()
-        companion = default_iphone if target == "watchos" else None
+        companion_iphone = default_iphone if target == "watchos" else None
+        companion_watch = args.companion_watch_udid if target == "ios" else None
         plan = build_bringup_plan(
             os_kind=target,
             udid=dev_udid,
@@ -406,7 +418,8 @@ def main() -> int:
             guest_arch=args.guest_arch,
             session_socket_dir=args.session_socket_dir,
             runtime_root=args.runtime_root,
-            companion_iphone_udid=companion,
+            companion_iphone_udid=companion_iphone,
+            companion_watch_udid=companion_watch,
             pair_id=args.pair_id,
             backend_override=args.backend,
         )

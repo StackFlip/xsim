@@ -805,8 +805,29 @@ class CrossArchQualificationTests(unittest.TestCase):
             )
             self.assertEqual(vis.execution_backend, "mldr_arm64_jit")
             self.assertEqual(len(vis.display_routes), 2)
+            self.assertEqual(vis.display_routes[0]["kind"], "vision_shared_space")
             self.assertIn("/ws?display_id=1", vis.serve_display_endpoints)
             self.assertIsNone(vis.truthful_refusal)
+
+            ios_plan = build_bringup_plan(
+                os_kind="ios",
+                udid="33333333-3333-4333-8333-333333333333",
+                host_arch="x86_64",
+                guest_arch="arm64",
+                session_socket_dir=Path("/run/xsim/ios"),
+                companion_watch_udid="22222222-2222-4222-8222-222222222222",
+            )
+            self.assertEqual(ios_plan.display_routes[0]["width"], 1170)
+            self.assertEqual(ios_plan.display_routes[0]["height"], 2532)
+            assert ios_plan.paired_companion is not None
+            self.assertEqual(
+                ios_plan.paired_companion["watch_udid"],
+                "22222222-2222-4222-8222-222222222222",
+            )
+
+            ipad_plan = resolve_profile("ipados")
+            self.assertEqual((ipad_plan.displays[0].width, ipad_plan.displays[0].height), (2064, 2752))
+            self.assertEqual(ipad_plan.displays[1].label, "External")
 
             watch = build_bringup_plan(
                 os_kind="watchos",
@@ -828,6 +849,79 @@ class CrossArchQualificationTests(unittest.TestCase):
                     guest_arch="arm64",
                     session_socket_dir=Path("/run/xsim/watch"),
                 )
+
+            # Negative paths: wrong companion parameter direction & unknown OS & non-arm64 scan
+            with self.assertRaises(ValueError):
+                build_bringup_plan(
+                    os_kind="ios",
+                    udid="33333333-3333-4333-8333-333333333333",
+                    host_arch="x86_64",
+                    guest_arch="arm64",
+                    session_socket_dir=Path("/run/xsim/ios"),
+                    companion_iphone_udid="44444444-4444-4444-8444-444444444444",
+                )
+            with self.assertRaises(ValueError):
+                resolve_profile("solaris")
+            with self.assertRaises(FileNotFoundError):
+                scan_runtime_root(root / "nonexistent-root")
+
+            # Inject an x86_64 Mach-O binary into synthetic root and verify arm64_only flips False
+            (root / "usr/lib/libx86.dylib").write_bytes(
+                struct.pack("<IIIIIIII", 0xFEED_FACF, 0x0100_0007, 3, 6, 0, 0, 0, 0)
+            )
+            mixed_report = scan_runtime_root(root)
+            self.assertFalse(mixed_report["arm64_only"])
+            self.assertTrue(mixed_report["x86_64_present"])
+
+    def test_stage_f_pallas_tls_pin_fail_closed(self) -> None:
+        import http.client
+        import ssl
+        import urllib.error
+        from unittest import mock
+
+        from runtime.download_ios27_dmg import query_pallas_runtime
+
+        class FakeSock:
+            def __init__(self, cert_bytes: bytes | None) -> None:
+                self._cert = cert_bytes
+
+            def getpeercert(self, binary_form: bool = False) -> bytes | None:
+                return self._cert if binary_form else None
+
+        def make_fake_conn(cert_bytes: bytes | None) -> tuple[type, list[str]]:
+            requests_sent: list[str] = []
+
+            class FakeConn:
+                def __init__(self, host: str, port: int, *, context: object = None, timeout: int = 30) -> None:
+                    self.sock = FakeSock(cert_bytes) if cert_bytes is not None else None
+
+                def connect(self) -> None:
+                    return None
+
+                def request(self, method: str, path: str, body: object = None, headers: object = None) -> None:
+                    requests_sent.append(f"{method} {path}")
+
+                def close(self) -> None:
+                    return None
+
+            return FakeConn, requests_sent
+
+        with mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("unknown ca")):
+            wrong_conn, wrong_reqs = make_fake_conn(b"wrong-der-cert")
+            with (
+                mock.patch.object(http.client, "HTTPSConnection", wrong_conn),
+                self.assertRaises(ssl.SSLError),
+            ):
+                query_pallas_runtime(platform="ios")
+            self.assertEqual(wrong_reqs, [])
+
+            missing_conn, missing_reqs = make_fake_conn(None)
+            with (
+                mock.patch.object(http.client, "HTTPSConnection", missing_conn),
+                self.assertRaises(ssl.SSLError),
+            ):
+                query_pallas_runtime(platform="ios")
+            self.assertEqual(missing_reqs, [])
 
 
 def _main() -> int:

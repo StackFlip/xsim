@@ -9,6 +9,7 @@ import ctypes
 import ctypes.util
 import hashlib
 import hmac
+import http.client
 import json
 import lzma
 import os
@@ -18,6 +19,7 @@ import ssl
 import struct
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from collections.abc import Iterator
@@ -703,9 +705,10 @@ def query_pallas_runtime(
     }
     if build:
         body["RequestedBuild"] = build
+    req_bytes = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         PALLAS_V2_URL,
-        data=json.dumps(body).encode("utf-8"),
+        data=req_bytes,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -715,15 +718,30 @@ def query_pallas_runtime(
     except urllib.error.URLError as err:
         if not allow_gdmf_pin_fallback:
             raise
-        # Verify leaf fingerprint matches gdmf.apple.com before accepting JWT payload on distros missing Apple Root CA.
+        # Verify pinned leaf SHA-256 on the TLS socket before sending POST payload.
+        parsed = urllib.parse.urlsplit(PALLAS_V2_URL)
+        host = parsed.hostname or "gdmf.apple.com"
+        port = parsed.port or 443
+        path = parsed.path or "/"
         ctx = _make_pallas_ssl_context(None, True)
-        with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
-            peercert_bin = resp._sslobj.getpeercert(binary_form=True) if hasattr(resp, "_sslobj") else None  # type: ignore[attr-defined]
-            if peercert_bin is not None:
-                fp = hashlib.sha256(peercert_bin).hexdigest()
-                if fp != PINNED_GDMF_LEAF_SHA256:
-                    raise ssl.SSLError(f"unexpected gdmf.apple.com leaf fingerprint {fp}") from err
-            jwt_raw = resp.read().decode("utf-8")
+        conn = http.client.HTTPSConnection(host, port, context=ctx, timeout=30)
+        try:
+            conn.connect()
+            peercert_bin = conn.sock.getpeercert(binary_form=True) if conn.sock is not None else None
+            if not peercert_bin:
+                raise ssl.SSLError("missing gdmf.apple.com peer certificate for TLS pin check") from err
+            fp = hashlib.sha256(peercert_bin).hexdigest()
+            if fp != PINNED_GDMF_LEAF_SHA256:
+                raise ssl.SSLError(f"unexpected gdmf.apple.com leaf fingerprint {fp}") from err
+            conn.request("POST", path, body=req_bytes, headers={"Content-Type": "application/json", "Host": host})
+            http_resp = conn.getresponse()
+            if http_resp.status >= 400:
+                raise urllib.error.HTTPError(
+                    PALLAS_V2_URL, http_resp.status, http_resp.reason, http_resp.headers, None
+                ) from err
+            jwt_raw = http_resp.read().decode("utf-8")
+        finally:
+            conn.close()
 
     payload = decode_pallas_jwt(jwt_raw)
     assets = payload.get("Assets", [])

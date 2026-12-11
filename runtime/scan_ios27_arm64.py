@@ -328,6 +328,8 @@ def locate_runtime_root(mount_root: Path) -> Path:
 
 def scan_runtime_root(runtime_root: Path, *, max_macho_files: int = 400) -> dict[str, Any]:
     """Scan an iOS 27+ RuntimeRoot for SystemVersion, Mach-O arch/subtypes, shared cache, and A64 ISA."""
+    if not runtime_root.is_dir():
+        raise FileNotFoundError(f"RuntimeRoot directory does not exist: {runtime_root}")
     sysver_path = runtime_root / "System/Library/CoreServices/SystemVersion.plist"
     system_version = plistlib.loads(sysver_path.read_bytes()) if sysver_path.is_file() else {}
 
