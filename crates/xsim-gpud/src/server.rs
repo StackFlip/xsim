@@ -2621,4 +2621,77 @@ mod tests {
         );
         drop(fs::remove_dir_all(&root));
     }
+
+    fn assert_bind_err(ctrl: &mut UnixStream, scope: u64, payload: &[u8], expect_substr: &str) {
+        let (resp, msg) = rpc_call(
+            ctrl,
+            OP_BIND_DEVICE_ENDPOINT,
+            0,
+            [scope, 0, 0],
+            FLAG_INLINE_BYTES,
+            payload,
+        );
+        assert_eq!(resp.status, 1);
+        assert!(String::from_utf8_lossy(&msg).contains(expect_substr));
+    }
+
+    #[test]
+    fn ipc_bind_unbind_device_endpoint_rejects_invalid_inputs_and_missing_scope() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (host, mut ctrl_stream, ctrl_worker) = spawn_test_server();
+        let root = PathBuf::from(format!("/tmp/xsim-gpud-ep-neg-{}", now_wall_us()));
+        fs::create_dir_all(&root).unwrap();
+
+        assert_bind_err(
+            &mut ctrl_stream,
+            0,
+            b"/tmp/unused.sock\n",
+            "non-zero client_scope",
+        );
+        assert_bind_err(&mut ctrl_stream, 3, &[0xff, 0xfe], "UTF-8");
+        assert_bind_err(
+            &mut ctrl_stream,
+            3,
+            b"\n/tmp/a.shm\n",
+            "missing gpud_socket",
+        );
+
+        let regular_file = root.join("not-a-socket");
+        fs::write(&regular_file, b"keep").unwrap();
+        let conflict_pay = format!("{}\n", regular_file.display());
+        assert_bind_err(&mut ctrl_stream, 3, conflict_pay.as_bytes(), "non-socket");
+
+        let (zero_unbind, _) = rpc_call(
+            &mut ctrl_stream,
+            OP_UNBIND_DEVICE_ENDPOINT,
+            0,
+            [0, 0, 0],
+            0,
+            &[],
+        );
+        assert_eq!(zero_unbind.status, 1);
+
+        let (missing_unbind, _) = rpc_call(
+            &mut ctrl_stream,
+            OP_UNBIND_DEVICE_ENDPOINT,
+            0,
+            [999, 0, 0],
+            0,
+            &[],
+        );
+        assert_eq!((missing_unbind.status, missing_unbind.value0), (0, 0));
+
+        drop(ctrl_stream);
+        ctrl_worker.join().expect("join ctrl");
+        assert!(
+            Arc::try_unwrap(host)
+                .unwrap()
+                .into_inner()
+                .unwrap()
+                .shutdown()
+        );
+        drop(fs::remove_dir_all(&root));
+    }
 }

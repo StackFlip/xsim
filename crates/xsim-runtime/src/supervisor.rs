@@ -286,7 +286,18 @@ impl Drop for LeaseGuard {
             synthetic_meminfo: None,
         };
         drop(sup.release_lease_by_id(&self.lease.udid, &self.lease.lease_id));
+        // Explicitly release advisory flock so a concurrent fork()->execve() in another
+        // thread cannot briefly retain the open file description lock after Drop closes the FD.
+        unlock_best_effort(&self.lock_file);
     }
+}
+
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "best-effort advisory flock unlock during drop/handoff/error rollback"
+)]
+fn unlock_best_effort(file: &File) {
+    let _ = flock(file, FlockOperation::Unlock);
 }
 
 /// Host fleet coordinator managing `flock` admission, device leases, and reset actions.
@@ -395,7 +406,10 @@ impl FleetSupervisor {
     pub fn release_lease(&self, mut guard: LeaseGuard) -> Result<DeviceLease, String> {
         let lease = guard.lease.clone();
         guard.disarmed = true;
-        self.with_fleet_lock(|| self.release_lease_by_id_unlocked(&lease.udid, &lease.lease_id))?;
+        let res = self
+            .with_fleet_lock(|| self.release_lease_by_id_unlocked(&lease.udid, &lease.lease_id));
+        unlock_best_effort(&guard.lock_file);
+        res?;
         Ok(lease)
     }
 
@@ -444,6 +458,7 @@ impl FleetSupervisor {
         })?;
         guard.lease = updated.clone();
         guard.disarmed = true;
+        unlock_best_effort(&guard.lock_file);
         Ok(updated)
     }
 
@@ -595,8 +610,15 @@ impl FleetSupervisor {
             return Err(format!("device `{}` already locked: {err}", req.udid));
         }
         if self.lease_json_path(&req.udid).exists() {
-            let existing: DeviceLease = read_json_file(&self.lease_json_path(&req.udid))?;
+            let existing: DeviceLease = match read_json_file(&self.lease_json_path(&req.udid)) {
+                Ok(lease) => lease,
+                Err(err) => {
+                    unlock_best_effort(&lock_file);
+                    return Err(err);
+                }
+            };
             if !is_lease_stale(&existing, now_ms, false) {
+                unlock_best_effort(&lock_file);
                 return Err(format!(
                     "device `{}` actively leased by `{}`",
                     req.udid, existing.holder_id
