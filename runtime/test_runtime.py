@@ -1406,6 +1406,16 @@ class RuntimeUnitTests(unittest.TestCase):
                         f"banned lab token {token!r} found in {path.relative_to(REPO_ROOT)}",
                     )
 
+    def test_lsd_db_dir_is_world_writable_after_device_data_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            lsd = data / "var/db/lsd"
+            lsd.mkdir(parents=True)
+            os.chmod(lsd, 0o755)
+            in_container_boot.ensure_device_data(data)
+            self.assertEqual(stat.S_IMODE(lsd.stat().st_mode), 0o777)
+            self.assertEqual(stat.S_IMODE((data / "var/db").stat().st_mode) & 0o755, 0o755)
+
 
 if __name__ == "__main__":
     unittest.main()

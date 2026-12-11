@@ -1129,7 +1129,8 @@ fn exec_install_booted(
             Err(err) => return SimctlOutcome::err(1, err),
         };
     let args = ["install".to_owned(), darwin_app, bundle_id.clone()];
-    let spawn_res = spawn_in_device_with_env(record, appctl, &args, &BTreeMap::new());
+    let spawn_res =
+        spawn_in_device_with_env(record, appctl, &args, &crate::session::install_child_env());
     drop(crate::session::remove_dir_tree(&stage_dir, engine));
     match spawn_res {
         Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),

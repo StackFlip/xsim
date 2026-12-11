@@ -19,8 +19,9 @@ use crate::auth::{
     percent_decode,
 };
 use crate::config::SimctlControlConfig;
-use crate::encode::{H264StreamEncoder, encode_bgra_to_jpeg, encode_bgra_to_png};
+use crate::encode::{H264StreamEncoder, encode_bgra_to_jpeg_view, encode_bgra_to_png};
 use crate::frame_store::FrameStore;
+use crate::frame_store::{FrameView, ShmFrameReader};
 use crate::hub::{HUB_HTML, SelfHubDescriptor, discover_fleet_devices};
 use crate::input::InputForwarder;
 use crate::mcp::{McpDispatchCtx, handle_mcp_http};
@@ -790,15 +791,17 @@ fn handle_mjpeg_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx
         return;
     }
     let mut last_seq = 0_u64;
+    let mut shm_reader = ShmFrameReader::new();
     while !ctx.shutdown.load(Ordering::Relaxed) {
-        let Some(frame) = ctx
-            .store
-            .wait_next_for_display(display_id, last_seq, WAIT_TICK)
+        let Some(frame) =
+            ctx.store
+                .wait_next_for_display_into(display_id, last_seq, WAIT_TICK, &mut shm_reader)
         else {
             continue;
         };
-        last_seq = frame.seq;
-        let Ok(jpeg) = encode_bgra_to_jpeg(&frame, &ctx.ffmpeg_bin) else {
+        let view = frame.as_view();
+        last_seq = view.seq;
+        let Ok(jpeg) = encode_bgra_to_jpeg_view(view, &ctx.ffmpeg_bin) else {
             continue;
         };
         let part_hdr = format!(
@@ -845,18 +848,24 @@ fn handle_xsf0_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx)
     if writer.write_all(hdr.as_bytes()).is_err() || writer.flush().is_err() {
         return;
     }
-    let mut h264 = (codec == VideoCodec::AvccH264)
-        .then(|| H264StreamEncoder::with_preference(ctx.options.codec_preference));
+    let mut h264 = (codec == VideoCodec::AvccH264).then(|| {
+        H264StreamEncoder::with_preference_and_fps(
+            ctx.options.codec_preference,
+            ctx.options.target_fps,
+        )
+    });
     let mut last_seq = 0_u64;
+    let mut shm_reader = ShmFrameReader::new();
     while !ctx.shutdown.load(Ordering::Relaxed) {
-        let Some(frame) = ctx
-            .store
-            .wait_next_for_display(display_id, last_seq, WAIT_TICK)
+        let Some(frame) =
+            ctx.store
+                .wait_next_for_display_into(display_id, last_seq, WAIT_TICK, &mut shm_reader)
         else {
             continue;
         };
-        last_seq = frame.seq;
-        let Ok(pkt) = encode_xsf0_packet(&frame, codec, h264.as_mut(), &ctx.ffmpeg_bin) else {
+        let view = frame.as_view();
+        last_seq = view.seq;
+        let Ok(pkt) = encode_xsf0_packet(view, codec, h264.as_mut(), &ctx.ffmpeg_bin) else {
             continue;
         };
         if writer.write_all(&pkt).is_err() || writer.flush().is_err() {
@@ -947,18 +956,24 @@ fn ws_video_loop(
     ctx: &ServeCtx,
     ws_stop: &AtomicBool,
 ) {
-    let mut h264 = (codec == VideoCodec::AvccH264)
-        .then(|| H264StreamEncoder::with_preference(ctx.options.codec_preference));
+    let mut h264 = (codec == VideoCodec::AvccH264).then(|| {
+        H264StreamEncoder::with_preference_and_fps(
+            ctx.options.codec_preference,
+            ctx.options.target_fps,
+        )
+    });
     let mut last_seq = 0_u64;
+    let mut shm_reader = ShmFrameReader::new();
     while !ws_stop.load(Ordering::Relaxed) && !ctx.shutdown.load(Ordering::Relaxed) {
-        let Some(frame) = ctx
-            .store
-            .wait_next_for_display(display_id, last_seq, WAIT_TICK)
+        let Some(frame) =
+            ctx.store
+                .wait_next_for_display_into(display_id, last_seq, WAIT_TICK, &mut shm_reader)
         else {
             continue;
         };
-        last_seq = frame.seq;
-        let Ok(pkt) = encode_xsf0_packet(&frame, codec, h264.as_mut(), &ctx.ffmpeg_bin) else {
+        let view = frame.as_view();
+        last_seq = view.seq;
+        let Ok(pkt) = encode_xsf0_packet(view, codec, h264.as_mut(), &ctx.ffmpeg_bin) else {
             continue;
         };
         let mut guard = writer
@@ -1010,16 +1025,16 @@ fn ws_input_loop(
 }
 
 fn encode_xsf0_packet(
-    frame: &crate::frame_store::RawFrame,
+    frame: FrameView<'_>,
     codec: VideoCodec,
     h264: Option<&mut H264StreamEncoder>,
     ffmpeg_bin: &Path,
 ) -> Result<Vec<u8>, String> {
     let payload = match codec {
-        VideoCodec::Mjpeg => encode_bgra_to_jpeg(frame, ffmpeg_bin)?,
+        VideoCodec::Mjpeg => encode_bgra_to_jpeg_view(frame, ffmpeg_bin)?,
         VideoCodec::AvccH264 => {
             let encoder = h264.ok_or_else(|| "missing h264 encoder".to_owned())?;
-            encoder.encode_frame(frame)?
+            encoder.encode_frame_view(frame)?
         }
     };
     let payload_len = u32::try_from(payload.len()).map_err(|_| "payload exceeds u32".to_owned())?;

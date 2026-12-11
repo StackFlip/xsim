@@ -8,8 +8,11 @@ pub mod vaapi;
 
 use std::fmt;
 
-use crate::frame_store::RawFrame;
+use crate::frame_store::{FrameView, RawFrame};
 use crate::ingest::{XSIM_FRAME_BGRA, XSIM_FRAME_RGBA};
+
+/// Default `H.264` target frame rate when no display refresh is configured.
+pub const DEFAULT_H264_FPS: u32 = 120;
 
 /// User/runtime codec selection preference for in-process `H.264` streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -84,6 +87,19 @@ impl InProcessH264Session {
     /// # Errors
     /// Returns the truthful list of backend initialization failures when no codec loads.
     pub fn open(width: u32, height: u32, pref: CodecPreference) -> Result<Self, String> {
+        Self::open_with_fps(width, height, pref, DEFAULT_H264_FPS)
+    }
+
+    /// Open an in-process `H.264` encoder targeting `fps` frames per second.
+    ///
+    /// # Errors
+    /// Returns the truthful list of backend initialization failures when no codec loads.
+    pub fn open_with_fps(
+        width: u32,
+        height: u32,
+        pref: CodecPreference,
+        fps: u32,
+    ) -> Result<Self, String> {
         let mut errs = Vec::new();
         let order: &[H264BackendKind] = match pref {
             CodecPreference::Auto => &[
@@ -96,7 +112,7 @@ impl InProcessH264Session {
             CodecPreference::Openh264 => &[H264BackendKind::Openh264],
         };
         for &backend in order {
-            match open_single_backend(backend, width, height) {
+            match open_single_backend(backend, width, height, fps) {
                 Ok(session) => return Ok(session),
                 Err(err) => errs.push(format!("{}: {err}", backend.as_str())),
             }
@@ -122,10 +138,22 @@ impl InProcessH264Session {
     /// # Errors
     /// Returns an error if stride validation or native codec execution fails.
     pub fn encode_annexb(&mut self, frame: &RawFrame, force_idr: bool) -> Result<Vec<u8>, String> {
+        self.encode_annexb_view(frame.as_view(), force_idr)
+    }
+
+    /// Borrowed-view variant of [`Self::encode_annexb`].
+    ///
+    /// # Errors
+    /// Returns an error if stride validation or native codec execution fails.
+    pub fn encode_annexb_view(
+        &mut self,
+        frame: FrameView<'_>,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         match self {
-            Self::Nvenc(enc) => enc.encode_frame(frame, force_idr),
-            Self::Vaapi(enc) => enc.encode_frame(frame, force_idr),
-            Self::Openh264(enc) => enc.encode_frame(frame, force_idr),
+            Self::Nvenc(enc) => enc.encode_frame_view(frame, force_idr),
+            Self::Vaapi(enc) => enc.encode_frame_view(frame, force_idr),
+            Self::Openh264(enc) => enc.encode_frame_view(frame, force_idr),
         }
     }
 }
@@ -134,16 +162,17 @@ fn open_single_backend(
     backend: H264BackendKind,
     width: u32,
     height: u32,
+    fps: u32,
 ) -> Result<InProcessH264Session, String> {
     match backend {
-        H264BackendKind::Nvenc => {
-            nvenc::NvencH264Encoder::try_new(width, height).map(InProcessH264Session::Nvenc)
-        }
+        H264BackendKind::Nvenc => nvenc::NvencH264Encoder::try_new_with_fps(width, height, fps)
+            .map(InProcessH264Session::Nvenc),
         H264BackendKind::Vaapi => {
             vaapi::VaapiH264Encoder::try_new(width, height).map(InProcessH264Session::Vaapi)
         }
         H264BackendKind::Openh264 => {
-            openh264::OpenH264Encoder::try_new(width, height).map(InProcessH264Session::Openh264)
+            openh264::OpenH264Encoder::try_new_with_fps(width, height, fps)
+                .map(InProcessH264Session::Openh264)
         }
     }
 }
@@ -164,7 +193,7 @@ pub struct I420Frame {
 ///
 /// # Errors
 /// Returns an error if the pixel format or buffer stride/size fails validation.
-pub fn frame_to_i420(frame: &RawFrame, min_dim: u32) -> Result<I420Frame, String> {
+pub fn frame_to_i420(frame: FrameView<'_>, min_dim: u32) -> Result<I420Frame, String> {
     validate_raw_frame(frame)?;
     let enc_w = even_up(frame.width.max(min_dim));
     let enc_h = even_up(frame.height.max(min_dim));
@@ -187,7 +216,7 @@ pub fn frame_to_i420(frame: &RawFrame, min_dim: u32) -> Result<I420Frame, String
         let sy = row.min(src_h.saturating_sub(1));
         for col in 0..width {
             let sx = col.min(src_w.saturating_sub(1));
-            let (red, green, blue) = sample_rgb(&frame.pixels, sy, sx, stride, is_rgba);
+            let (red, green, blue) = sample_rgb(frame.pixels, sy, sx, stride, is_rgba);
             if let Some(y_slot) = y_plane.get_mut(row * width + col) {
                 *y_slot = rgb_to_y(red, green, blue);
             }
@@ -216,7 +245,7 @@ pub fn frame_to_i420(frame: &RawFrame, min_dim: u32) -> Result<I420Frame, String
 /// # Errors
 /// Returns an error if the pixel format or buffer stride/size fails validation.
 pub fn frame_to_nv12(
-    frame: &RawFrame,
+    frame: FrameView<'_>,
     enc_w: u32,
     enc_h: u32,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -236,7 +265,7 @@ pub fn frame_to_nv12(
         let sy = row.min(src_h.saturating_sub(1));
         for col in 0..width {
             let sx = col.min(src_w.saturating_sub(1));
-            let (red, green, blue) = sample_rgb(&frame.pixels, sy, sx, stride, is_rgba);
+            let (red, green, blue) = sample_rgb(frame.pixels, sy, sx, stride, is_rgba);
             if let Some(y_slot) = y_plane.get_mut(row * width + col) {
                 *y_slot = rgb_to_y(red, green, blue);
             }
@@ -258,7 +287,7 @@ pub fn frame_to_nv12(
 ///
 /// # Errors
 /// Returns an error when dimensions, format, stride, or slice length are invalid.
-pub fn validate_raw_frame(frame: &RawFrame) -> Result<(), String> {
+pub fn validate_raw_frame(frame: FrameView<'_>) -> Result<(), String> {
     if frame.width == 0 || frame.height == 0 {
         return Err("frame dimensions must be non-zero".to_owned());
     }

@@ -5,8 +5,9 @@ use std::ptr;
 
 use libloading::Library;
 
+use super::DEFAULT_H264_FPS;
 use super::frame_to_i420;
-use crate::frame_store::RawFrame;
+use crate::frame_store::{FrameView, RawFrame};
 
 const VIDEO_FORMAT_I420: c_int = 23;
 const RC_BITRATE_MODE: c_int = 1;
@@ -107,6 +108,14 @@ impl OpenH264Encoder {
     /// # Errors
     /// Returns an error if `libopenh264.so.7` is missing or initialization fails.
     pub fn try_new(width: u32, height: u32) -> Result<Self, String> {
+        Self::try_new_with_fps(width, height, DEFAULT_H264_FPS)
+    }
+
+    /// Like [`Self::try_new`] with an explicit target `fps` (`max_frame_rate`).
+    ///
+    /// # Errors
+    /// Returns an error if `libopenh264.so.7` is missing or initialization fails.
+    pub fn try_new_with_fps(width: u32, height: u32, fps: u32) -> Result<Self, String> {
         let lib = load_openh264_library()?;
         let create_fn = load_create_fn(&lib)?;
         let destroy_fn = load_destroy_fn(&lib)?;
@@ -136,11 +145,11 @@ impl OpenH264Encoder {
             timestamp_ms: 0,
             bs_info: zeroed_bs_info(),
         };
-        inst.initialize(enc_w, enc_h)?;
+        inst.initialize(enc_w, enc_h, fps)?;
         Ok(inst)
     }
 
-    fn initialize(&mut self, enc_w: u32, enc_h: u32) -> Result<(), String> {
+    fn initialize(&mut self, enc_w: u32, enc_h: u32, fps: u32) -> Result<(), String> {
         let w_i = c_int::try_from(enc_w).map_err(|_| "width overflow".to_owned())?;
         let h_i = c_int::try_from(enc_h).map_err(|_| "height overflow".to_owned())?;
         let bitrate = c_int::try_from(
@@ -156,7 +165,7 @@ impl OpenH264Encoder {
             pic_height: h_i,
             target_bitrate: bitrate,
             rc_mode: RC_BITRATE_MODE,
-            max_frame_rate: 30.0,
+            max_frame_rate: f32::from(u16::try_from(fps.clamp(1, 240)).unwrap_or(30)),
         };
         let init_fn: InitBaseFn = self.vtable_fn(VTABLE_INITIALIZE)?;
         // SAFETY: `self.encoder` and `param` match `ISVCEncoder::Initialize` ABI.
@@ -174,6 +183,18 @@ impl OpenH264Encoder {
     /// # Errors
     /// Returns an error when frame conversion fails or `OpenH264` returns non-zero.
     pub fn encode_frame(&mut self, frame: &RawFrame, force_idr: bool) -> Result<Vec<u8>, String> {
+        self.encode_frame_view(frame.as_view(), force_idr)
+    }
+
+    /// Borrowed-view variant of [`Self::encode_frame`].
+    ///
+    /// # Errors
+    /// Returns an error when frame conversion fails or `OpenH264` returns non-zero.
+    pub fn encode_frame_view(
+        &mut self,
+        frame: FrameView<'_>,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         if force_idr {
             let force_fn: ForceIntraFn = self.vtable_fn(VTABLE_FORCE_INTRA)?;
             // SAFETY: `self.encoder` is initialized and slot 6 is `ForceIntraFrame(bool, int)`.

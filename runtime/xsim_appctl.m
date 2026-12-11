@@ -89,6 +89,19 @@ static id build_install_options(NSString *bid) {
     return opts;
 }
 
+static int64_t install_wait_secs(void) {
+    const char *raw = getenv("XSIM_APPCTL_INSTALL_TIMEOUT_SECS");
+    char *end = NULL;
+    long v = raw ? strtol(raw, &end, 10) : 300;
+    if (raw && (end == raw || *end != '\0')) {
+        v = 300;
+    }
+    if (v < 10 || v > 900) {
+        v = 300;
+    }
+    return v;
+}
+
 static int cmd_install(const char *app_path, const char *bundle_id, BOOL allow_register_fallback) {
     if (!load_fw("/System/Library/Frameworks/CoreServices.framework/CoreServices")) {
         return 2;
@@ -133,7 +146,7 @@ static int cmd_install(const char *app_path, const char *bundle_id, BOOL allow_r
                 ((void(*)(id, SEL, id, id, NSUInteger, id, BOOL, id))objc_msgSend)(
                     client, instSel, url, ident, domain, opts, YES, cb
                 );
-                long w = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+                long w = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, install_wait_secs() * NSEC_PER_SEC));
                 fprintf(stderr, "MIInstallerClient(domain=%lu,try=%d) w=%ld success=%d records=%lu promise=%s err=%s\n",
                         (unsigned long)domain,
                         attempt + 1,
