@@ -335,7 +335,21 @@ pub(crate) fn execute_stage_i_cmd(ctx: &SimctlContext, cmd: &SimctlCommand) -> S
         SimctlCommand::Keychain { device, action } => exec_keychain(ctx, device, action),
         SimctlCommand::ListApps { device, json } => exec_listapps(ctx, device, *json),
         SimctlCommand::GetEnv { device, variable } => exec_getenv(ctx, device, variable),
+        SimctlCommand::Help { subcommand } => exec_help(subcommand.as_deref()),
         _ => SimctlOutcome::err(1, "unhandled Stage I simctl command"),
+    }
+}
+
+fn exec_help(subcommand: Option<&str>) -> SimctlOutcome {
+    match subcommand {
+        None => SimctlOutcome::ok_text(crate::command_table::render_simctl_help()),
+        Some(sub) => match crate::command_table::find_by_cli(sub) {
+            Some(spec) => SimctlOutcome::ok_text(format!(
+                "{}: {}\nusage: simctl {}\n",
+                spec.cli_verb, spec.summary, spec.usage
+            )),
+            None => SimctlOutcome::err(EXIT_USAGE, format!("Unknown subcommand: {sub}")),
+        },
     }
 }
 
@@ -374,6 +388,7 @@ pub(crate) fn exec_clone(ctx: &SimctlContext, device_sel: &str, new_name: &str) 
         ensure_device_dir(&dst_layout.data_dir, ctx.engine)
     };
     if let Err(err) = copy_res {
+        drop(remove_dir_tree(&dst_layout.device_dir, ctx.engine));
         return SimctlOutcome::err(1, err);
     }
     state.set.devices.push(StoredDevice {
@@ -385,6 +400,7 @@ pub(crate) fn exec_clone(ctx: &SimctlContext, device_sel: &str, new_name: &str) 
         last_booted_at: None,
     });
     if let Err(err) = save_device_set(&ctx.paths, &state.set) {
+        drop(remove_dir_tree(&dst_layout.device_dir, ctx.engine));
         return SimctlOutcome::err(1, err);
     }
     SimctlOutcome::ok_text(format!("{new_udid}\n"))
@@ -614,13 +630,33 @@ fn device_state_for_udid(state: &LoadedState, udid: &str) -> String {
 }
 
 fn is_watch_device(device: &StoredDevice) -> bool {
-    device.device_type_identifier.contains("Apple-Watch")
-        || device.name.to_ascii_lowercase().contains("watch")
+    let dt = &device.device_type_identifier;
+    if dt.contains("Apple-Watch") {
+        return true;
+    }
+    if dt.contains("iPhone")
+        || dt.contains("iPad")
+        || dt.contains("Apple-TV")
+        || dt.contains("Apple-Vision")
+    {
+        return false;
+    }
+    device.name.to_ascii_lowercase().contains("watch")
 }
 
 fn is_phone_device(device: &StoredDevice) -> bool {
-    device.device_type_identifier.contains("iPhone")
-        || device.name.to_ascii_lowercase().contains("iphone")
+    let dt = &device.device_type_identifier;
+    if dt.contains("iPhone") {
+        return true;
+    }
+    if dt.contains("Apple-Watch")
+        || dt.contains("iPad")
+        || dt.contains("Apple-TV")
+        || dt.contains("Apple-Vision")
+    {
+        return false;
+    }
+    device.name.to_ascii_lowercase().contains("iphone")
 }
 
 fn validate_watch_phone_pair(

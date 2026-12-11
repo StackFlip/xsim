@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Apple `xcrun simctl` CLI parser, device/runtime store, and session orchestration (ADR-0001).
 
+pub mod command_table;
 pub(crate) mod dev_ops;
 pub mod execute;
 pub mod extra_cmds;
@@ -186,6 +187,8 @@ pub enum SimctlCommand {
     ListApps { device: String, json: bool },
     /// `simctl getenv <device> <variable name>`
     GetEnv { device: String, variable: String },
+    /// `simctl help [subcommand]`
+    Help { subcommand: Option<String> },
 }
 
 /// Return `true` when `args` (after `--engine ... simctl`) consumes `stdin`.
@@ -394,6 +397,9 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "keychain" => extra_cmds::parse_keychain(rest),
         "listapps" => extra_cmds::parse_listapps(rest),
         "getenv" => extra_cmds::parse_getenv(rest),
+        "help" => Ok(SimctlCommand::Help {
+            subcommand: rest.first().cloned(),
+        }),
         _ => Err(SimctlParseError::UnknownSubcommand(sub.clone())),
     }
 }

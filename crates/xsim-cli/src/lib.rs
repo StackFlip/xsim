@@ -2,10 +2,12 @@
 //! `xsim` CLI dispatcher (`simctl`, `version --json`, `doctor --json`, `compat`, `serve`, `viewer`, and `gpud`).
 
 mod compat;
+pub mod mcp;
+pub mod rpc;
 mod setup;
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -111,7 +113,7 @@ pub fn run_cli_with_stdin(
         return CliOutcome {
             exit_code: 1,
             stdout: String::new(),
-            stderr: "usage: xsim [--engine podman|docker] <version|doctor|setup|compat|simctl|gpud|serve|viewer> [args]\n"
+            stderr: "usage: xsim [--engine podman|docker] <version|doctor|setup|compat|simctl|rpc|mcp|gpud|serve|viewer> [args]\n"
                 .to_owned(),
         };
     };
@@ -139,7 +141,15 @@ fn dispatch_subcommand(
             setup::handle_setup(rest, env_vars, explicit_override, &oci_pin)
         }
         "compat" => compat::handle_compat(rest),
-        "simctl" => handle_simctl_resolved(rest, env_vars, explicit_override, stdin_bytes),
+        "simctl" => resolve_and_run_with_engine(rest, env_vars, explicit_override, |r, e, eng| {
+            handle_simctl(r, e, eng, stdin_bytes)
+        }),
+        "rpc" => resolve_and_run_with_engine(rest, env_vars, explicit_override, |r, e, eng| {
+            rpc::handle_rpc(r, e, eng, stdin_bytes)
+        }),
+        "mcp" => resolve_and_run_with_engine(rest, env_vars, explicit_override, |r, e, eng| {
+            mcp::handle_mcp(r, e, eng, stdin_bytes)
+        }),
         "serve" => handle_serve(rest),
         "viewer" => handle_viewer(rest),
         "gpud" => handle_gpud(rest, env_vars),
@@ -204,23 +214,53 @@ fn resolve_active_engine(
     })
 }
 
-fn handle_simctl_resolved(
+fn resolve_and_run_with_engine(
     rest: &[String],
     env_vars: &BTreeMap<String, String>,
     explicit_override: Option<ContainerEngine>,
-    stdin_bytes: Option<&[u8]>,
+    run: impl FnOnce(&[String], &BTreeMap<String, String>, ContainerEngine) -> CliOutcome,
 ) -> CliOutcome {
     if let Some(engine) = explicit_override {
-        return handle_simctl(rest, env_vars, engine, stdin_bytes);
+        return run(rest, env_vars, engine);
     }
     match resolve_active_engine(explicit_override, env_vars) {
-        Ok(resolved) => handle_simctl(rest, env_vars, resolved.active_engine, stdin_bytes),
+        Ok(resolved) => run(rest, env_vars, resolved.active_engine),
         Err(msg) => CliOutcome {
             exit_code: 1,
             stdout: String::new(),
-            stderr: format!("simctl config error: {msg}\n"),
+            stderr: format!("config error: {msg}\n"),
         },
     }
+}
+
+/// Run interactive streaming stdio transport for `xsim rpc` or `xsim mcp`.
+#[must_use]
+pub fn try_run_streaming_stdio(
+    args: &[String],
+    env_vars: &BTreeMap<String, String>,
+) -> Option<i32> {
+    let (cli_override, cleaned) = extract_engine_flag(args).ok()?;
+    let explicit_override = resolve_env_engine_override(cli_override, env_vars).ok()?;
+    let (cmd, rest) = cleaned.split_first()?;
+    if !matches!(cmd.as_str(), "rpc" | "mcp") {
+        return None;
+    }
+    let engine = match explicit_override {
+        Some(eng) => eng,
+        None => resolve_active_engine(None, env_vars).ok()?.active_engine,
+    };
+    let res = if cmd == "rpc" {
+        rpc::run_rpc_stdio_interactive(rest, env_vars, engine)
+    } else {
+        mcp::run_mcp_stdio_interactive(rest, env_vars, engine)
+    };
+    Some(match res {
+        Ok(code) => code,
+        Err(err) => {
+            drop(io::stderr().write_all(format!("{err}\n").as_bytes()));
+            1
+        }
+    })
 }
 
 fn extract_engine_flag(args: &[String]) -> Result<(Option<ContainerEngine>, Vec<String>), String> {
@@ -446,7 +486,7 @@ fn handle_simctl(
     };
     let res = execute_simctl(&parsed, &ctx);
     if let Some(raw_bytes) = res.raw_stdout
-        && let Err(err) = std::io::stdout().lock().write_all(&raw_bytes)
+        && let Err(err) = io::stdout().lock().write_all(&raw_bytes)
     {
         return CliOutcome {
             exit_code: 1,
@@ -463,7 +503,7 @@ fn handle_simctl(
 
 fn handle_serve(args: &[String]) -> CliOutcome {
     match xsim_serve::config::parse_serve_args(args) {
-        Ok(cfg) => match xsim_serve::server::run_foreground(&cfg, &mut std::io::stdout().lock()) {
+        Ok(cfg) => match xsim_serve::server::run_foreground(&cfg, &mut io::stdout().lock()) {
             Ok(()) => CliOutcome {
                 exit_code: 0,
                 stdout: String::new(),
@@ -495,7 +535,7 @@ fn handle_serve(args: &[String]) -> CliOutcome {
 
 fn handle_viewer(args: &[String]) -> CliOutcome {
     match xsim_viewer::parse_viewer_args(args) {
-        Ok(cfg) => match xsim_viewer::run_viewer(&cfg, &mut std::io::stdout().lock()) {
+        Ok(cfg) => match xsim_viewer::run_viewer(&cfg, &mut io::stdout().lock()) {
             Ok(_) => CliOutcome {
                 exit_code: 0,
                 stdout: String::new(),

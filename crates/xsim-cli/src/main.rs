@@ -20,6 +20,9 @@ fn main() -> process::ExitCode {
             env_vars.insert(key.to_owned(), val.to_owned());
         }
     }
+    if let Some(code) = xsim_cli::try_run_streaming_stdio(&args, &env_vars) {
+        return process::ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     let stdin_buf = read_optional_simctl_stdin(&args);
     let outcome = xsim_cli::run_cli_with_stdin(&args, &env_vars, stdin_buf.as_deref());
     #[expect(

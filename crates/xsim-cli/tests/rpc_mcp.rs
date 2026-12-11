@@ -1,0 +1,351 @@
+//! Integration tests for unified command table, `xsim rpc`, and `xsim mcp`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use xsim_cli::{run_cli, run_cli_with_stdin};
+use xsim_simctl::store::{DeviceSet, StoredDevice, save_device_set};
+
+fn fresh_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = PathBuf::from(format!("/tmp/xcli-{label}-{}-{nanos}", std::process::id()));
+    assert!(fs::create_dir_all(&dir).is_ok());
+    dir
+}
+
+fn env_for(root: &Path) -> BTreeMap<String, String> {
+    let apple = root.join("apple");
+    let runtimes = root.join("runtimes");
+    let state = root.join("state");
+    assert!(fs::create_dir_all(&apple).is_ok());
+    assert!(fs::create_dir_all(&runtimes).is_ok());
+    assert!(fs::create_dir_all(&state).is_ok());
+    BTreeMap::from([
+        ("XSIM_APPLE_STORE".to_owned(), apple.display().to_string()),
+        (
+            "XSIM_RUNTIMES_DIR".to_owned(),
+            runtimes.display().to_string(),
+        ),
+        ("XSIM_STATE_DIR".to_owned(), state.display().to_string()),
+    ])
+}
+
+fn seed_device(root: &Path, udid: &str, name: &str) {
+    let paths = xsim_core::env::XsimPaths {
+        apple_store: root.join("apple"),
+        runtimes_dir: root.join("runtimes"),
+        state_dir: root.join("state"),
+    };
+    let set = DeviceSet {
+        devices: vec![StoredDevice {
+            udid: udid.to_owned(),
+            name: name.to_owned(),
+            device_type_identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-16".to_owned(),
+            runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned(),
+            created_at_epoch_s: 1,
+            last_booted_at: None,
+        }],
+        ..DeviceSet::default()
+    };
+    assert!(save_device_set(&paths, &set).is_ok());
+}
+
+fn parse_lines(raw: &str) -> Vec<Value> {
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect()
+}
+
+#[test]
+fn rpc_schema_list_and_xtoolbox_v1_plus_jsonrpc2_stdio_roundtrip() {
+    let root = fresh_temp_dir("rpc-stdio");
+    let env = env_for(&root);
+    let udid = "11111111-1111-4111-8111-111111111111";
+    seed_device(&root, udid, "RpcPhone");
+
+    let list_out = run_cli(&["rpc".to_owned(), "--list".to_owned()], &env);
+    assert_eq!(list_out.exit_code, 0);
+    assert_eq!(list_out.stderr, "");
+    let disc: Value = serde_json::from_str(&list_out.stdout).unwrap_or(Value::Null);
+    assert_eq!(disc.get("protocol").and_then(Value::as_i64), Some(1));
+    assert!(
+        disc.get("methods")
+            .and_then(Value::as_array)
+            .is_some_and(|m| m.len() >= 25)
+    );
+
+    let reqs = build_sample_rpc_requests(udid);
+    let mut stdin_text = String::new();
+    for r in &reqs {
+        stdin_text.push_str(&serde_json::to_string(r).unwrap_or_default());
+        stdin_text.push('\n');
+    }
+
+    let out = run_cli_with_stdin(&["rpc".to_owned()], &env, Some(stdin_text.as_bytes()));
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stderr, "");
+    verify_sample_rpc_responses(&parse_lines(&out.stdout));
+    assert!(fs::remove_dir_all(&root).is_ok());
+}
+
+fn build_sample_rpc_requests(udid: &str) -> Vec<Value> {
+    let pem = "-----BEGIN CERTIFICATE-----\nMAgCAQEEAWFiYw==\n-----END CERTIFICATE-----\n";
+    vec![
+        json!({"protocol": 1, "id": 1, "method": "rpc.ping"}),
+        json!({"protocol": 1, "id": 2, "method": "sim.devices", "params": {}}),
+        json!({"protocol": 1, "id": 3, "method": "sim.runtimes", "params": {}}),
+        json!({"protocol": 1, "id": 4, "method": "sim.clone", "params": {"device": udid, "new_name": "ClonedRpc"}}),
+        json!({"protocol": 1, "id": 5, "method": "sim.keychain", "params": {"device": udid, "action": "add-root-cert", "pem": pem}}),
+        json!({"protocol": 1, "id": 6, "method": "sim.pbpaste", "params": {"device": udid}}),
+        json!({"jsonrpc": "2.0", "id": "v2-ok", "method": "sim.list", "params": {"filter": "devices"}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/ignored"}),
+        json!({"jsonrpc": "2.0", "id": "v2-missing", "method": "sim.no_such_verb"}),
+        json!({"protocol": 99, "id": 9, "method": "rpc.ping"}),
+    ]
+}
+
+fn verify_sample_rpc_responses(resps: &[Value]) {
+    assert_eq!(resps.len(), 9);
+    assert_eq!(
+        resps
+            .first()
+            .and_then(|v| v.get("ok"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(
+        resps
+            .get(3)
+            .and_then(|v| v.get("result"))
+            .and_then(|r| r.get("udid"))
+            .is_some_and(Value::is_string)
+    );
+    assert_eq!(
+        resps
+            .get(4)
+            .and_then(|v| v.get("ok"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        resps
+            .get(5)
+            .and_then(|v| v.get("error"))
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64),
+        Some(-32149)
+    );
+    assert_eq!(
+        resps
+            .get(6)
+            .and_then(|v| v.get("jsonrpc"))
+            .and_then(Value::as_str),
+        Some("2.0")
+    );
+    assert_eq!(
+        resps
+            .get(7)
+            .and_then(|v| v.get("error"))
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64),
+        Some(-32601)
+    );
+    assert_eq!(
+        resps
+            .get(8)
+            .and_then(|v| v.get("ok"))
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+}
+
+#[test]
+fn rpc_unix_socket_sets_0600_mode_and_serves_xtoolbox_requests() {
+    let root = fresh_temp_dir("rpc-sock");
+    let env = env_for(&root);
+    seed_device(&root, "22222222-2222-4222-8222-222222222222", "SockPhone");
+    let sock_path = root.join("rpc.sock");
+    let sock_arg = sock_path.display().to_string();
+    let env_bg = env;
+
+    let server = thread::spawn(move || {
+        run_cli(
+            &[
+                "rpc".to_owned(),
+                "--socket".to_owned(),
+                sock_arg,
+                "--once".to_owned(),
+            ],
+            &env_bg,
+        )
+    });
+
+    let mut connected = None;
+    for _ in 0..40 {
+        if let Ok(stream) = UnixStream::connect(&sock_path) {
+            connected = Some(stream);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let Some(mut stream) = connected else {
+        assert!(sock_path.exists());
+        return;
+    };
+    let mode = fs::metadata(&sock_path).map_or(0, |m| m.permissions().mode() & 0o777);
+    assert_eq!(mode, 0o600);
+
+    let msg = b"{\"protocol\":1,\"id\":42,\"method\":\"sim.devices\",\"params\":{}}\n";
+    assert!(stream.write_all(msg).is_ok());
+    assert!(stream.flush().is_ok());
+    drop(stream.shutdown(std::net::Shutdown::Write));
+    let mut line = String::new();
+    let mut reader = BufReader::new(&stream);
+    assert!(reader.read_line(&mut line).is_ok());
+    let resp: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+    assert_eq!(resp.get("protocol").and_then(Value::as_i64), Some(1));
+    assert_eq!(resp.get("id").and_then(Value::as_i64), Some(42));
+    assert_eq!(resp.get("ok").and_then(Value::as_bool), Some(true));
+    assert!(resp.get("result").and_then(|r| r.get("devices")).is_some());
+
+    if let Ok(srv_outcome) = server.join() {
+        assert_eq!(srv_outcome.exit_code, 0);
+    }
+    assert!(fs::remove_dir_all(&root).is_ok());
+}
+
+#[test]
+fn mcp_stdio_protocol_tools_list_and_call_roundtrip() {
+    let root = fresh_temp_dir("mcp");
+    let env = env_for(&root);
+    let udid = "33333333-3333-4333-8333-333333333333";
+    seed_device(&root, udid, "McpPhone");
+
+    let tools_out = run_cli(&["mcp".to_owned(), "--tools".to_owned()], &env);
+    assert_eq!(tools_out.exit_code, 0);
+    let tools_json: Value = serde_json::from_str(&tools_out.stdout).unwrap_or(Value::Null);
+    assert!(
+        tools_json
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|t| t.len() >= 25)
+    );
+
+    let msgs = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "sim_devices", "arguments": {}}}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "sim_clone", "arguments": {"device": udid, "new_name": "McpClone"}}}),
+        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "sim_boot", "arguments": {}}}),
+        json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "nonexistent_tool", "arguments": {}}}),
+    ];
+    let mut input = String::new();
+    for m in &msgs {
+        input.push_str(&serde_json::to_string(m).unwrap_or_default());
+        input.push('\n');
+    }
+    let out = run_cli_with_stdin(&["mcp".to_owned()], &env, Some(input.as_bytes()));
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(out.stderr, "");
+    let resps = parse_lines(&out.stdout);
+    assert_eq!(resps.len(), 7);
+    assert_eq!(
+        resps
+            .first()
+            .and_then(|v| v.get("result"))
+            .and_then(|r| r.get("protocolVersion"))
+            .and_then(Value::as_str),
+        Some("2024-11-05")
+    );
+    assert_eq!(
+        resps
+            .get(4)
+            .and_then(|v| v.get("result"))
+            .and_then(|r| r.get("isError"))
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        resps
+            .get(5)
+            .and_then(|v| v.get("result"))
+            .and_then(|r| r.get("isError"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        resps
+            .get(6)
+            .and_then(|v| v.get("error"))
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64),
+        Some(-32602)
+    );
+    assert!(fs::remove_dir_all(&root).is_ok());
+}
+
+#[test]
+fn interactive_mcp_subprocess_streams_response_before_stdin_eof() {
+    let root = fresh_temp_dir("mcp-live-pipe");
+    let env = env_for(&root);
+    let bin = env!("CARGO_BIN_EXE_xsim");
+    let mut child = match Command::new(bin)
+        .arg("mcp")
+        .envs(&env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            assert_eq!(err.to_string(), "");
+            return;
+        }
+    };
+
+    let Some(mut child_stdin) = child.stdin.take() else {
+        drop(child.kill());
+        return;
+    };
+    let Some(child_stdout) = child.stdout.take() else {
+        drop(child.kill());
+        return;
+    };
+    let mut reader = BufReader::new(child_stdout);
+
+    // Send one request while keeping stdin OPEN — proves no read_to_end EOF deadlock.
+    let init_line = b"{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"initialize\",\"params\":{}}\n";
+    assert!(child_stdin.write_all(init_line).is_ok());
+    assert!(child_stdin.flush().is_ok());
+
+    let mut first_resp = String::new();
+    assert!(reader.read_line(&mut first_resp).is_ok());
+    let parsed: Value = serde_json::from_str(&first_resp).unwrap_or(Value::Null);
+    assert_eq!(parsed.get("id").and_then(Value::as_i64), Some(101));
+    assert!(
+        parsed
+            .get("result")
+            .and_then(|r| r.get("serverInfo"))
+            .is_some()
+    );
+
+    drop(child_stdin);
+    if let Ok(status) = child.wait() {
+        assert!(status.success());
+    }
+    assert!(fs::remove_dir_all(&root).is_ok());
+}

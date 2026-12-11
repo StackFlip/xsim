@@ -675,3 +675,58 @@ fn rejects_invalid_args_and_negative_space_states_across_stage_i_verbs() {
     );
     assert!(fs::remove_dir_all(&root).is_ok());
 }
+
+#[test]
+fn pair_validates_device_type_over_name_and_help_reads_command_table() {
+    let root = fresh_temp_dir("pair-family-help");
+    let ctx = make_ctx(&root);
+    let sneaky_phone = "88888888-8888-4888-8888-888888888888";
+    let sneaky_watch = "99999999-9999-4999-8999-999999999999";
+    assert!(
+        save_device_set(
+            &ctx.paths,
+            &DeviceSet {
+                devices: vec![
+                    stored_dev(
+                        sneaky_phone,
+                        "Watch Tester",
+                        "com.apple.CoreSimulator.SimDeviceType.iPhone-16",
+                        "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+                    ),
+                    stored_dev(
+                        sneaky_watch,
+                        "iPhone Mirror",
+                        "com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Series-10-46mm",
+                        "com.apple.CoreSimulator.SimRuntime.watchOS-26-5",
+                    ),
+                ],
+                ..DeviceSet::default()
+            }
+        )
+        .is_ok()
+    );
+    assert_ne!(
+        run_cmd(&ctx, &["pair", sneaky_phone, sneaky_phone]).exit_code,
+        EXIT_OK
+    );
+    assert_ne!(
+        run_cmd(&ctx, &["pair", sneaky_watch, sneaky_watch]).exit_code,
+        EXIT_OK
+    );
+
+    let help_all = run_cmd(&ctx, &["help"]);
+    assert_eq!(help_all.exit_code, EXIT_OK);
+    assert!(help_all.stdout.contains("Subcommands:"));
+    assert!(help_all.stdout.contains("clone"));
+    assert!(help_all.stdout.contains("listapps"));
+
+    let help_clone = run_cmd(&ctx, &["help", "clone"]);
+    assert_eq!(help_clone.exit_code, EXIT_OK);
+    assert!(
+        help_clone
+            .stdout
+            .contains("simctl clone <device> <new name>")
+    );
+    assert_ne!(run_cmd(&ctx, &["help", "unknown_verb"]).exit_code, EXIT_OK);
+    assert!(fs::remove_dir_all(&root).is_ok());
+}
