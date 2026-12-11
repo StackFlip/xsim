@@ -24,6 +24,7 @@ public:
         : mem_(mem), stop_pc_(stop_pc), ticks_remaining_(max_steps), max_steps_(max_steps), refusals_(refusals) {}
 
     Dynarmic::A64::Jit* jit = nullptr;
+    bool completed_hit = false;
     bool memory_faulted = false;
     u64 fault_addr = 0;
     bool exit_requested = false;
@@ -34,9 +35,8 @@ public:
 
     std::optional<u32> MemoryReadCode(Dynarmic::VAddr vaddr) override {
         if (vaddr == stop_pc_) {
-            if (jit) {
-                jit->HaltExecution(Dynarmic::HaltReason::UserDefined1);
-            }
+            // Leave HaltExecution until ExceptionRaised(stop_pc_, NoExecuteFault) executes at runtime,
+            // because MemoryReadCode can be invoked speculatively at translation time.
             return std::nullopt;
         }
         return mem_.ReadU32LE(vaddr);
@@ -132,6 +132,21 @@ public:
             exception == Dynarmic::A64::Exception::WaitForInterrupt) {
             return;
         }
+        if (exception == Dynarmic::A64::Exception::NoExecuteFault) {
+            if (pc == stop_pc_) {
+                completed_hit = true;
+                if (jit) {
+                    jit->SetPC(stop_pc_);
+                    jit->HaltExecution(Dynarmic::HaltReason::UserDefined1);
+                }
+                return;
+            }
+            if (jit) {
+                jit->SetPC(pc);
+            }
+            TriggerFault(pc, "unmapped instruction fetch");
+            return;
+        }
         if (exception == Dynarmic::A64::Exception::Breakpoint) {
             breakpoint_hit = true;
             if (jit) {
@@ -142,6 +157,7 @@ public:
         refusals_.push_back({pc, opcode, "exception", "unimplemented or reserved A64 exception"});
         unimplemented_hit = true;
         if (jit) {
+            jit->SetPC(pc);
             jit->HaltExecution(Dynarmic::HaltReason::UserDefined3);
         }
     }
@@ -179,9 +195,12 @@ private:
         }
     }
 
-    void TriggerFault(Dynarmic::VAddr vaddr) {
-        memory_faulted = true;
-        fault_addr = vaddr;
+    void TriggerFault(Dynarmic::VAddr vaddr, const char* detail = "unmapped memory access") {
+        if (!memory_faulted) {
+            memory_faulted = true;
+            fault_addr = vaddr;
+            refusals_.push_back({vaddr, 0, "memory_fault", detail});
+        }
         if (jit) {
             jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
         }
@@ -329,6 +348,7 @@ RunResult Arm64ExecutionEngine::Run(GuestMemory& mem, GuestState state, u64 stop
         if (step.outcome == ColdInterpreter::StepOutcome::Fault) {
             out.halt_kind = HaltKind::MemoryFault;
             out.fault_addr = step.detail_value;
+            out.refusals.push_back({step.detail_value, mem.ReadU32LE(cur_pc).value_or(0), step.category, step.detail});
             out.state = state;
             return out;
         }
@@ -383,6 +403,8 @@ RunResult Arm64ExecutionEngine::Run(GuestMemory& mem, GuestState state, u64 stop
     if (cb.exit_requested || Dynarmic::Has(hr, Dynarmic::HaltReason::UserDefined2)) {
         out.halt_kind = HaltKind::ExitSyscall;
         out.exit_code = cb.exit_code;
+    } else if (cb.completed_hit || state.pc == stop_pc || Dynarmic::Has(hr, Dynarmic::HaltReason::UserDefined1)) {
+        out.halt_kind = HaltKind::Completed;
     } else if (cb.memory_faulted || Dynarmic::Has(hr, Dynarmic::HaltReason::MemoryAbort)) {
         out.halt_kind = HaltKind::MemoryFault;
         out.fault_addr = cb.fault_addr;
@@ -390,8 +412,6 @@ RunResult Arm64ExecutionEngine::Run(GuestMemory& mem, GuestState state, u64 stop
         out.halt_kind = HaltKind::UnimplementedInstruction;
     } else if (cb.breakpoint_hit || Dynarmic::Has(hr, Dynarmic::HaltReason::UserDefined4)) {
         out.halt_kind = HaltKind::Breakpoint;
-    } else if (state.pc == stop_pc || Dynarmic::Has(hr, Dynarmic::HaltReason::UserDefined1)) {
-        out.halt_kind = HaltKind::Completed;
     } else if (Dynarmic::Has(hr, Dynarmic::HaltReason::Step)) {
         out.halt_kind = HaltKind::StepLimit;
     } else {
