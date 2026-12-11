@@ -12,7 +12,7 @@ pub const MAX_IN_FLIGHT_SUBMITS: u8 = 16;
 pub const DEFAULT_MAX_IN_FLIGHT_SUBMITS: u8 = 8;
 
 /// Usage banner returned for `--help` and CLI parsing failures.
-pub const DAEMON_USAGE: &str = "Usage: xsim-gpud --socket <path> [--cache-dir <path>] [--shm-path <path>] [--display-socket <path>] [--backend auto|hardware|lavapipe] [--max-in-flight <1..=16>] [--quiet] [--frame-trace]";
+pub const DAEMON_USAGE: &str = "Usage: xsim-gpud --socket <path> [--cache-dir <path>] [--shm-path <path>] [--display-socket <path>] [--backend auto|hardware|lavapipe] [--device-uuid <uuid>] [--max-in-flight <1..=16>] [--max-clients <n>] [--max-client-textures <n>] [--max-client-buffers <n>] [--max-client-vram-bytes <bytes>] [--quiet] [--frame-trace]";
 
 /// Vulkan execution and backing allocation strategy for `xsim-gpud`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +74,69 @@ impl BackendPreference {
     }
 }
 
+/// Per-client-scope resource limits enforced when multiplexing concurrent devices on one GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientQuotaConfig {
+    pub clients: usize,
+    pub textures_per_client: usize,
+    pub buffers_per_client: usize,
+    pub vram_bytes_per_client: u64,
+    pub host_imports_per_client: usize,
+    pub in_flight_per_client: usize,
+}
+
+impl Default for ClientQuotaConfig {
+    fn default() -> Self {
+        Self {
+            clients: 16,
+            textures_per_client: 4096,
+            buffers_per_client: 4096,
+            vram_bytes_per_client: 4 * 1024 * 1024 * 1024,
+            host_imports_per_client: 1024,
+            in_flight_per_client: usize::from(DEFAULT_MAX_IN_FLIGHT_SUBMITS),
+        }
+    }
+}
+
+/// Format a 16-byte Vulkan `deviceUUID` as 32 lowercase hex digits.
+#[must_use]
+pub fn format_device_uuid(uuid: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in uuid {
+        if let (Some(&hi), Some(&lo)) =
+            (HEX.get(usize::from(b >> 4)), HEX.get(usize::from(b & 0xf)))
+        {
+            out.push(char::from(hi));
+            out.push(char::from(lo));
+        }
+    }
+    out
+}
+
+/// Parse a 32-hex-digit or 36-char hyphenated Vulkan `deviceUUID`.
+///
+/// # Errors
+/// Returns an error string when `raw` does not contain exactly 32 hexadecimal nibbles.
+pub fn parse_device_uuid(raw: &str) -> Result<[u8; 16], String> {
+    let hex_only: String = raw.trim().chars().filter(|&c| c != '-').collect();
+    if hex_only.len() != 32 {
+        return Err(format!(
+            "invalid --device-uuid {raw:?}: expected 32 hex digits"
+        ));
+    }
+    let mut out = [0u8; 16];
+    for (idx, byte) in out.iter_mut().enumerate() {
+        let start = idx * 2;
+        let pair = hex_only
+            .get(start..start + 2)
+            .ok_or_else(|| format!("invalid --device-uuid {raw:?}"))?;
+        *byte = u8::from_str_radix(pair, 16)
+            .map_err(|_| format!("invalid hex in --device-uuid {raw:?}"))?;
+    }
+    Ok(out)
+}
+
 /// Selected Vulkan physical device summary reported by `VulkanHost`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSummary {
@@ -81,6 +144,8 @@ pub struct DeviceSummary {
     pub device_type: String,
     pub vendor_id: u32,
     pub device_id: u32,
+    #[serde(default)]
+    pub device_uuid: String,
     pub registry_id: u64,
     pub backend: VulkanBackend,
 }
@@ -93,7 +158,9 @@ pub struct DaemonArgs {
     pub shm_path: Option<PathBuf>,
     pub display_socket: Option<PathBuf>,
     pub backend: BackendPreference,
+    pub device_uuid: Option<[u8; 16]>,
     pub max_in_flight: u8,
+    pub quota: ClientQuotaConfig,
     pub quiet: bool,
     pub frame_trace: bool,
 }
@@ -197,6 +264,82 @@ fn parse_max_in_flight(raw: &str) -> Result<u8, String> {
     Ok(val)
 }
 
+fn parse_positive_usize(flag: &str, raw: &str) -> Result<usize, String> {
+    let val: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid {flag} value {raw:?}"))?;
+    if val == 0 {
+        return Err(format!("{flag} must be >= 1"));
+    }
+    Ok(val)
+}
+
+fn parse_positive_u64(flag: &str, raw: &str) -> Result<u64, String> {
+    let val: u64 = raw
+        .parse()
+        .map_err(|_| format!("invalid {flag} value {raw:?}"))?;
+    if val == 0 {
+        return Err(format!("{flag} must be >= 1"));
+    }
+    Ok(val)
+}
+
+fn apply_daemon_flag(
+    flag: &str,
+    iter: &mut std::vec::IntoIter<std::ffi::OsString>,
+    args: &mut DaemonArgs,
+    quiet: &mut bool,
+    frame_trace: &mut bool,
+) -> Result<(), String> {
+    match flag {
+        "--socket" => args.socket_path = PathBuf::from(next_arg_value(iter, "--socket")?),
+        "--cache-dir" => {
+            args.cache_dir = Some(PathBuf::from(next_arg_value(iter, "--cache-dir")?));
+        }
+        "--shm-path" => args.shm_path = Some(PathBuf::from(next_arg_value(iter, "--shm-path")?)),
+        "--display-socket" => {
+            args.display_socket = Some(PathBuf::from(next_arg_value(iter, "--display-socket")?));
+        }
+        "--backend" => {
+            let val = next_arg_value(iter, "--backend")?;
+            args.backend = BackendPreference::parse_name(&val.to_string_lossy())?;
+        }
+        "--device-uuid" => {
+            let val = next_arg_value(iter, "--device-uuid")?;
+            args.device_uuid = Some(parse_device_uuid(&val.to_string_lossy())?);
+        }
+        "--max-in-flight" => {
+            let val = next_arg_value(iter, "--max-in-flight")?;
+            args.max_in_flight = parse_max_in_flight(&val.to_string_lossy())?;
+            args.quota.in_flight_per_client = usize::from(args.max_in_flight);
+        }
+        "--max-clients" => {
+            let val = next_arg_value(iter, "--max-clients")?;
+            args.quota.clients = parse_positive_usize("--max-clients", &val.to_string_lossy())?;
+        }
+        "--max-client-textures" => {
+            let val = next_arg_value(iter, "--max-client-textures")?;
+            args.quota.textures_per_client =
+                parse_positive_usize("--max-client-textures", &val.to_string_lossy())?;
+        }
+        "--max-client-buffers" => {
+            let val = next_arg_value(iter, "--max-client-buffers")?;
+            args.quota.buffers_per_client =
+                parse_positive_usize("--max-client-buffers", &val.to_string_lossy())?;
+        }
+        "--max-client-vram-bytes" => {
+            let val = next_arg_value(iter, "--max-client-vram-bytes")?;
+            args.quota.vram_bytes_per_client =
+                parse_positive_u64("--max-client-vram-bytes", &val.to_string_lossy())?;
+        }
+        "--quiet" => *quiet = true,
+        "--frame-trace" => *frame_trace = true,
+        "--help" | "-h" => return Err(DAEMON_USAGE.to_owned()),
+        other => return Err(format!("unknown argument: {other}")),
+    }
+    Ok(())
+}
+
 /// Pure CLI argument parser for `xsim-gpud` (`args` excludes `argv[0]`).
 ///
 /// # Errors
@@ -210,61 +353,43 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString>,
 {
-    let mut iter = args.into_iter().map(Into::into);
-    let mut socket_path: Option<PathBuf> = None;
-    let mut cache_dir: Option<PathBuf> = None;
-    let mut shm_path: Option<PathBuf> = None;
-    let mut display_socket: Option<PathBuf> = None;
-    let mut backend = BackendPreference::Auto;
-    let mut max_in_flight = DEFAULT_MAX_IN_FLIGHT_SUBMITS;
+    let mut iter = args
+        .into_iter()
+        .map(Into::into)
+        .collect::<Vec<std::ffi::OsString>>()
+        .into_iter();
+    let mut parsed = DaemonArgs {
+        socket_path: PathBuf::new(),
+        cache_dir: None,
+        shm_path: None,
+        display_socket: None,
+        backend: BackendPreference::Auto,
+        device_uuid: None,
+        max_in_flight: DEFAULT_MAX_IN_FLIGHT_SUBMITS,
+        quota: ClientQuotaConfig::default(),
+        quiet: env_quiet,
+        frame_trace: env_frame_trace,
+    };
     let mut quiet = env_quiet;
     let mut frame_trace = env_frame_trace;
-
     while let Some(arg) = iter.next() {
         let s = arg.to_string_lossy();
-        match s.as_ref() {
-            "--socket" => socket_path = Some(PathBuf::from(next_arg_value(&mut iter, "--socket")?)),
-            "--cache-dir" => {
-                cache_dir = Some(PathBuf::from(next_arg_value(&mut iter, "--cache-dir")?));
-            }
-            "--shm-path" => {
-                shm_path = Some(PathBuf::from(next_arg_value(&mut iter, "--shm-path")?));
-            }
-            "--display-socket" => {
-                display_socket = Some(PathBuf::from(next_arg_value(
-                    &mut iter,
-                    "--display-socket",
-                )?));
-            }
-            "--backend" => {
-                let val = next_arg_value(&mut iter, "--backend")?;
-                backend = BackendPreference::parse_name(&val.to_string_lossy())?;
-            }
-            "--max-in-flight" => {
-                let val = next_arg_value(&mut iter, "--max-in-flight")?;
-                max_in_flight = parse_max_in_flight(&val.to_string_lossy())?;
-            }
-            "--quiet" => quiet = true,
-            "--frame-trace" => frame_trace = true,
-            "--help" | "-h" => return Err(DAEMON_USAGE.to_owned()),
-            other => return Err(format!("unknown argument: {other}")),
-        }
+        apply_daemon_flag(
+            s.as_ref(),
+            &mut iter,
+            &mut parsed,
+            &mut quiet,
+            &mut frame_trace,
+        )?;
     }
-
-    let socket_path = socket_path
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| "--socket <path> is required".to_owned())?;
-
-    Ok(DaemonArgs {
-        socket_path,
-        cache_dir,
-        shm_path: shm_path.filter(|p| !p.as_os_str().is_empty()),
-        display_socket: display_socket.filter(|p| !p.as_os_str().is_empty()),
-        backend,
-        max_in_flight,
-        quiet,
-        frame_trace,
-    })
+    if parsed.socket_path.as_os_str().is_empty() {
+        return Err("--socket <path> is required".to_owned());
+    }
+    parsed.shm_path = parsed.shm_path.filter(|p| !p.as_os_str().is_empty());
+    parsed.display_socket = parsed.display_socket.filter(|p| !p.as_os_str().is_empty());
+    parsed.quiet = quiet;
+    parsed.frame_trace = frame_trace;
+    Ok(parsed)
 }
 
 #[cfg(test)]

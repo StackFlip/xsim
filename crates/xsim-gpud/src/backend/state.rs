@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
+use crate::config::ClientQuotaConfig;
+
 use metal2vulkan::library::{Function, FunctionStage};
 use metal2vulkan_runtime::{
     Block, Buffer, CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineState,
@@ -235,6 +237,7 @@ pub(crate) struct HostedTexture {
     pub(crate) parent_ref: Option<u32>,
     pub(crate) iosurface_id: u32,
     pub(crate) shared_iosurface: bool,
+    pub(crate) vram_bytes: u64,
     pub(crate) shm_cache: Option<(u64, u64, Arc<MmapReadOnly>)>,
 }
 
@@ -444,7 +447,197 @@ pub(crate) struct InFlightSubmission {
     pub(crate) deferred_buffers: Vec<RetiredBuffer>,
 }
 
+pub(crate) fn estimate_texture_vram_bytes(desc: &TextureDescriptor) -> u64 {
+    let w = u64::from(desc.width.max(1));
+    let h = u64::from(desc.height.max(1));
+    let d = u64::from(desc.depth.max(1));
+    let layers = u64::from(desc.array_length.max(1));
+    w.saturating_mul(h)
+        .saturating_mul(d)
+        .saturating_mul(layers)
+        .saturating_mul(4)
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ClientScopeUsage {
+    pub(crate) active_processes: usize,
+    pub(crate) textures: usize,
+    pub(crate) buffers: usize,
+    pub(crate) vram_bytes: u64,
+    pub(crate) host_imports: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct ClientQuotaLedger {
+    pub(crate) config: ClientQuotaConfig,
+    usage: BTreeMap<u64, ClientScopeUsage>,
+}
+
+impl ClientQuotaLedger {
+    pub(crate) fn new(config: ClientQuotaConfig) -> Self {
+        Self {
+            config,
+            usage: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn snapshot(&self, scope: u64) -> ClientScopeUsage {
+        self.usage.get(&scope).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn active_client_count(&self) -> usize {
+        self.usage.len()
+    }
+
+    pub(crate) fn reserve_process(&mut self, scope: u64) -> Result<(), String> {
+        if scope != 0 && !self.usage.contains_key(&scope) && self.usage.len() >= self.config.clients
+        {
+            return Err(format!(
+                "client quota exceeded: active clients {} >= max {}",
+                self.usage.len(),
+                self.config.clients
+            ));
+        }
+        let entry = self.usage.entry(scope).or_default();
+        entry.active_processes = entry.active_processes.saturating_add(1);
+        Ok(())
+    }
+
+    fn validate_buffer_quota(
+        &self,
+        scope: u64,
+        bytes: u64,
+        is_host_import: bool,
+    ) -> Result<(), String> {
+        let entry = self.snapshot(scope);
+        if entry.buffers.saturating_add(1) > self.config.buffers_per_client {
+            return Err(format!(
+                "client scope {scope} exceeded buffer quota ({} >= {})",
+                entry.buffers, self.config.buffers_per_client
+            ));
+        }
+        if is_host_import
+            && entry.host_imports.saturating_add(1) > self.config.host_imports_per_client
+        {
+            return Err(format!(
+                "client scope {scope} exceeded host_import quota ({} >= {})",
+                entry.host_imports, self.config.host_imports_per_client
+            ));
+        }
+        let next_vram = entry.vram_bytes.saturating_add(bytes);
+        if next_vram > self.config.vram_bytes_per_client {
+            return Err(format!(
+                "client scope {scope} exceeded vram quota ({next_vram} > {})",
+                self.config.vram_bytes_per_client
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_buffer(
+        &self,
+        scope: u64,
+        bytes: u64,
+        is_host_import: bool,
+    ) -> Result<(), String> {
+        self.validate_buffer_quota(scope, bytes, is_host_import)
+    }
+
+    pub(crate) fn reserve_buffer(
+        &mut self,
+        scope: u64,
+        bytes: u64,
+        is_host_import: bool,
+    ) -> Result<(), String> {
+        self.validate_buffer_quota(scope, bytes, is_host_import)?;
+        let entry = self.usage.entry(scope).or_default();
+        entry.buffers = entry.buffers.saturating_add(1);
+        entry.vram_bytes = entry.vram_bytes.saturating_add(bytes);
+        if is_host_import {
+            entry.host_imports = entry.host_imports.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_buffer(&mut self, scope: u64, bytes: u64, is_host_import: bool) {
+        if let Some(entry) = self.usage.get_mut(&scope) {
+            entry.buffers = entry.buffers.saturating_sub(1);
+            entry.vram_bytes = entry.vram_bytes.saturating_sub(bytes);
+            if is_host_import {
+                entry.host_imports = entry.host_imports.saturating_sub(1);
+            }
+            if entry.active_processes == 0 && entry.textures == 0 && entry.buffers == 0 {
+                self.usage.remove(&scope);
+            }
+        }
+    }
+
+    fn validate_texture_quota(&self, scope: u64, bytes: u64) -> Result<(), String> {
+        let entry = self.snapshot(scope);
+        if entry.textures.saturating_add(1) > self.config.textures_per_client {
+            return Err(format!(
+                "client scope {scope} exceeded texture quota ({} >= {})",
+                entry.textures, self.config.textures_per_client
+            ));
+        }
+        let next_vram = entry.vram_bytes.saturating_add(bytes);
+        if next_vram > self.config.vram_bytes_per_client {
+            return Err(format!(
+                "client scope {scope} exceeded vram quota ({next_vram} > {})",
+                self.config.vram_bytes_per_client
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_texture(&self, scope: u64, bytes: u64) -> Result<(), String> {
+        self.validate_texture_quota(scope, bytes)
+    }
+
+    pub(crate) fn reserve_texture(&mut self, scope: u64, bytes: u64) -> Result<(), String> {
+        self.validate_texture_quota(scope, bytes)?;
+        let entry = self.usage.entry(scope).or_default();
+        entry.textures = entry.textures.saturating_add(1);
+        entry.vram_bytes = entry.vram_bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    pub(crate) fn release_texture(&mut self, scope: u64, bytes: u64) {
+        if let Some(entry) = self.usage.get_mut(&scope) {
+            entry.textures = entry.textures.saturating_sub(1);
+            entry.vram_bytes = entry.vram_bytes.saturating_sub(bytes);
+            if entry.active_processes == 0 && entry.textures == 0 && entry.buffers == 0 {
+                self.usage.remove(&scope);
+            }
+        }
+    }
+
+    pub(crate) fn release_delta(
+        &mut self,
+        scope: u64,
+        buffers: usize,
+        textures: usize,
+        vram_bytes: u64,
+        host_imports: usize,
+        process_retired: bool,
+    ) {
+        if let Some(entry) = self.usage.get_mut(&scope) {
+            entry.buffers = entry.buffers.saturating_sub(buffers);
+            entry.textures = entry.textures.saturating_sub(textures);
+            entry.vram_bytes = entry.vram_bytes.saturating_sub(vram_bytes);
+            entry.host_imports = entry.host_imports.saturating_sub(host_imports);
+            if process_retired {
+                entry.active_processes = entry.active_processes.saturating_sub(1);
+            }
+            if entry.active_processes == 0 && entry.textures == 0 && entry.buffers == 0 {
+                self.usage.remove(&scope);
+            }
+        }
+    }
+}
+
 pub(crate) struct ProcessState {
+    pub(crate) client_scope: u64,
     next_ref: u32,
     pub(crate) buffers: BTreeMap<u32, HostedBuffer>,
     pub(crate) spare_buffers: Vec<RetiredBuffer>,
@@ -462,8 +655,9 @@ pub(crate) struct ProcessState {
 }
 
 impl ProcessState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new_with_scope(client_scope: u64) -> Self {
         Self {
+            client_scope,
             next_ref: 1,
             buffers: BTreeMap::new(),
             spare_buffers: Vec::new(),
@@ -714,11 +908,14 @@ fn iosurface_desc_compatible(existing: &TextureDescriptor, requested: &TextureDe
         && (existing.usage.as_raw() & requested.usage.as_raw()) == requested.usage.as_raw()
 }
 
-/// Thread-safe registry mapping `IOSurfaceID` to shared GPU texture and presented-state set.
+/// Composite namespace key `(client_scope, iosurface_id)` preventing collisions across concurrent devices.
+pub(crate) type SurfaceNamespaceKey = (u64, u32);
+
+/// Thread-safe registry mapping `(client_scope, IOSurfaceID)` to shared GPU texture and presented-state set.
 pub(crate) struct PresentedSurfaceRegistry {
-    surfaces: BTreeMap<u32, SharedSurfaceEntry>,
-    presented_ids: BTreeSet<u32>,
-    orphan_dirty_order: VecDeque<u32>,
+    surfaces: BTreeMap<SurfaceNamespaceKey, SharedSurfaceEntry>,
+    presented_ids: BTreeSet<SurfaceNamespaceKey>,
+    orphan_dirty_order: VecDeque<SurfaceNamespaceKey>,
 }
 
 impl PresentedSurfaceRegistry {
@@ -730,19 +927,25 @@ impl PresentedSurfaceRegistry {
         }
     }
 
-    pub(crate) fn has_entry(&self, iosurface_id: u32) -> bool {
-        iosurface_id != 0 && self.surfaces.contains_key(&iosurface_id)
+    pub(crate) fn has_entry_scoped(&self, client_scope: u64, iosurface_id: u32) -> bool {
+        iosurface_id != 0 && self.surfaces.contains_key(&(client_scope, iosurface_id))
     }
 
-    pub(crate) fn lookup_shared(
+    #[cfg(test)]
+    pub(crate) fn has_entry(&self, iosurface_id: u32) -> bool {
+        self.has_entry_scoped(0, iosurface_id)
+    }
+
+    pub(crate) fn lookup_shared_scoped(
         &self,
+        client_scope: u64,
         iosurface_id: u32,
         desc: &TextureDescriptor,
     ) -> Option<(Texture, Option<u32>, TextureDescriptor, bool)> {
         if iosurface_id == 0 {
             return None;
         }
-        let entry = self.surfaces.get(&iosurface_id)?;
+        let entry = self.surfaces.get(&(client_scope, iosurface_id))?;
         if !iosurface_desc_compatible(&entry.desc, desc) {
             return None;
         }
@@ -750,24 +953,25 @@ impl PresentedSurfaceRegistry {
         Some((entry.texture.clone(), entry.index, entry.desc, exact_format))
     }
 
-    pub(crate) fn register_shared(
+    pub(crate) fn register_shared_scoped(
         &mut self,
-        iosurface_id: u32,
+        key: SurfaceNamespaceKey,
         process_ref: u64,
         tex_ref: u32,
         texture: Texture,
         index: Option<u32>,
         desc: TextureDescriptor,
     ) -> Option<u32> {
+        let (_client_scope, iosurface_id) = key;
         if iosurface_id == 0 {
             return None;
         }
-        self.orphan_dirty_order.retain(|&id| id != iosurface_id);
+        self.orphan_dirty_order.retain(|&id| id != key);
         let mut holders = BTreeSet::new();
         holders.insert((process_ref, tex_ref));
         self.surfaces
             .insert(
-                iosurface_id,
+                key,
                 SharedSurfaceEntry {
                     texture,
                     index,
@@ -780,29 +984,40 @@ impl PresentedSurfaceRegistry {
             .and_then(|old| old.index)
     }
 
-    pub(crate) fn mark_gpu_dirty(&mut self, iosurface_id: u32, writer_process_ref: u64) {
+    pub(crate) fn mark_gpu_dirty_scoped(
+        &mut self,
+        client_scope: u64,
+        iosurface_id: u32,
+        writer_process_ref: u64,
+    ) {
+        let key = (client_scope, iosurface_id);
         if iosurface_id != 0
-            && !self.presented_ids.contains(&iosurface_id)
-            && let Some(entry) = self.surfaces.get_mut(&iosurface_id)
+            && !self.presented_ids.contains(&key)
+            && let Some(entry) = self.surfaces.get_mut(&key)
         {
             entry.gpu_dirty = true;
             entry.gpu_dirty_writer = Some(writer_process_ref);
         }
     }
 
-    pub(crate) fn clear_gpu_dirty(&mut self, iosurface_id: u32) -> Option<u32> {
+    pub(crate) fn clear_gpu_dirty_scoped(
+        &mut self,
+        client_scope: u64,
+        iosurface_id: u32,
+    ) -> Option<u32> {
         if iosurface_id == 0 {
             return None;
         }
+        let key = (client_scope, iosurface_id);
         let is_empty = {
-            let entry = self.surfaces.get_mut(&iosurface_id)?;
+            let entry = self.surfaces.get_mut(&key)?;
             entry.gpu_dirty = false;
             entry.gpu_dirty_writer = None;
             entry.holders.is_empty()
         };
         if is_empty {
-            self.orphan_dirty_order.retain(|&id| id != iosurface_id);
-            self.surfaces.remove(&iosurface_id).and_then(|e| e.index)
+            self.orphan_dirty_order.retain(|&id| id != key);
+            self.surfaces.remove(&key).and_then(|e| e.index)
         } else {
             None
         }
@@ -810,21 +1025,27 @@ impl PresentedSurfaceRegistry {
 
     #[cfg(test)]
     pub(crate) fn is_gpu_dirty(&self, iosurface_id: u32) -> bool {
+        self.is_gpu_dirty_scoped(0, iosurface_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_gpu_dirty_scoped(&self, client_scope: u64, iosurface_id: u32) -> bool {
         iosurface_id != 0
             && self
                 .surfaces
-                .get(&iosurface_id)
+                .get(&(client_scope, iosurface_id))
                 .is_some_and(|entry| entry.gpu_dirty)
     }
 
-    pub(crate) fn lookup_readback_source(
+    pub(crate) fn lookup_readback_source_scoped(
         &self,
+        client_scope: u64,
         iosurface_id: u32,
     ) -> Option<(Texture, TextureDescriptor, Vec<u64>)> {
         if iosurface_id == 0 {
             return None;
         }
-        let entry = self.surfaces.get(&iosurface_id)?;
+        let entry = self.surfaces.get(&(client_scope, iosurface_id))?;
         let mut procs = Vec::with_capacity(entry.holders.len() + 1);
         if let Some(writer) = entry.gpu_dirty_writer {
             procs.push(writer);
@@ -837,18 +1058,25 @@ impl PresentedSurfaceRegistry {
         Some((entry.texture.clone(), entry.desc, procs))
     }
 
-    pub(crate) fn attach_holder(&mut self, iosurface_id: u32, process_ref: u64, tex_ref: u32) {
+    pub(crate) fn attach_holder_scoped(
+        &mut self,
+        client_scope: u64,
+        iosurface_id: u32,
+        process_ref: u64,
+        tex_ref: u32,
+    ) {
+        let key = (client_scope, iosurface_id);
         if iosurface_id != 0
-            && let Some(entry) = self.surfaces.get_mut(&iosurface_id)
+            && let Some(entry) = self.surfaces.get_mut(&key)
         {
             entry.holders.insert((process_ref, tex_ref));
-            self.orphan_dirty_order.retain(|&id| id != iosurface_id);
+            self.orphan_dirty_order.retain(|&id| id != key);
         }
     }
 
-    fn track_orphan_dirty_into(&mut self, iosurface_id: u32, released: &mut Vec<u32>) {
-        self.orphan_dirty_order.retain(|&id| id != iosurface_id);
-        self.orphan_dirty_order.push_back(iosurface_id);
+    fn track_orphan_dirty_into(&mut self, key: SurfaceNamespaceKey, released: &mut Vec<u32>) {
+        self.orphan_dirty_order.retain(|&id| id != key);
+        self.orphan_dirty_order.push_back(key);
         while self.orphan_dirty_order.len() > MAX_ORPHAN_DIRTY_SURFACES {
             let Some(evict_id) = self.orphan_dirty_order.pop_front() else {
                 break;
@@ -865,8 +1093,9 @@ impl PresentedSurfaceRegistry {
         }
     }
 
-    pub(crate) fn remove_holder(
+    pub(crate) fn remove_holder_scoped(
         &mut self,
+        client_scope: u64,
         iosurface_id: u32,
         process_ref: u64,
         tex_ref: u32,
@@ -874,20 +1103,21 @@ impl PresentedSurfaceRegistry {
         if iosurface_id == 0 {
             return None;
         }
+        let key = (client_scope, iosurface_id);
         let (is_empty, is_dirty) = {
-            let entry = self.surfaces.get_mut(&iosurface_id)?;
+            let entry = self.surfaces.get_mut(&key)?;
             entry.holders.remove(&(process_ref, tex_ref));
             (entry.holders.is_empty(), entry.gpu_dirty)
         };
         if !is_empty {
             return None;
         }
-        if !is_dirty || self.presented_ids.contains(&iosurface_id) {
-            self.orphan_dirty_order.retain(|&id| id != iosurface_id);
-            return self.surfaces.remove(&iosurface_id).and_then(|e| e.index);
+        if !is_dirty || self.presented_ids.contains(&key) {
+            self.orphan_dirty_order.retain(|&id| id != key);
+            return self.surfaces.remove(&key).and_then(|e| e.index);
         }
         let mut evicted = Vec::new();
-        self.track_orphan_dirty_into(iosurface_id, &mut evicted);
+        self.track_orphan_dirty_into(key, &mut evicted);
         debug_assert!(evicted.len() <= 1);
         evicted.into_iter().next()
     }
@@ -895,7 +1125,7 @@ impl PresentedSurfaceRegistry {
     pub(crate) fn remove_process(&mut self, process_ref: u64) -> Vec<u32> {
         let mut empty_clean_ids = Vec::new();
         let mut empty_dirty_ids = Vec::new();
-        for (&surface_id, entry) in &mut self.surfaces {
+        for (&key, entry) in &mut self.surfaces {
             entry
                 .holders
                 .retain(|&(owner_proc, _)| owner_proc != process_ref);
@@ -903,10 +1133,10 @@ impl PresentedSurfaceRegistry {
                 entry.gpu_dirty_writer = None;
             }
             if entry.holders.is_empty() {
-                if entry.gpu_dirty && !self.presented_ids.contains(&surface_id) {
-                    empty_dirty_ids.push(surface_id);
+                if entry.gpu_dirty && !self.presented_ids.contains(&key) {
+                    empty_dirty_ids.push(key);
                 } else {
-                    empty_clean_ids.push(surface_id);
+                    empty_clean_ids.push(key);
                 }
             }
         }
@@ -925,20 +1155,35 @@ impl PresentedSurfaceRegistry {
         released_indices
     }
 
-    pub(crate) fn resolve_present_source(&mut self, iosurface_id: u32) -> Option<Texture> {
+    pub(crate) fn resolve_present_source_scoped(
+        &mut self,
+        client_scope: u64,
+        iosurface_id: u32,
+    ) -> Option<Texture> {
         if iosurface_id == 0 {
             return None;
         }
-        self.presented_ids.insert(iosurface_id);
-        self.orphan_dirty_order.retain(|&id| id != iosurface_id);
-        let entry = self.surfaces.get_mut(&iosurface_id)?;
+        let key = (client_scope, iosurface_id);
+        self.presented_ids.insert(key);
+        self.orphan_dirty_order.retain(|&id| id != key);
+        let entry = self.surfaces.get_mut(&key)?;
         entry.gpu_dirty = false;
         entry.gpu_dirty_writer = None;
         Some(entry.texture.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn resolve_present_source(&mut self, iosurface_id: u32) -> Option<Texture> {
+        self.resolve_present_source_scoped(0, iosurface_id)
+    }
+
+    pub(crate) fn is_presented_scoped(&self, client_scope: u64, iosurface_id: u32) -> bool {
+        iosurface_id != 0 && self.presented_ids.contains(&(client_scope, iosurface_id))
+    }
+
+    #[cfg(test)]
     pub(crate) fn is_presented(&self, iosurface_id: u32) -> bool {
-        iosurface_id != 0 && self.presented_ids.contains(&iosurface_id)
+        self.is_presented_scoped(0, iosurface_id)
     }
 
     pub(crate) fn clear(&mut self) {

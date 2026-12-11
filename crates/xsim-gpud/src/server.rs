@@ -15,21 +15,22 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{
-    DeferredReleases, PipelineFinisher, PreparedComputePipeline, PreparedGetBytes,
-    PreparedReplaceRegion, PresentedSurfaceRegistry, SubmitResult, SubmitStepOutcome, VulkanHost,
-    decode_texture_view_ex_req,
+    ClientQuotaDelta, DeferredReleases, PipelineFinisher, PreparedComputePipeline,
+    PreparedGetBytes, PreparedReplaceRegion, PresentedSurfaceRegistry, SubmitResult,
+    SubmitStepOutcome, VulkanHost, decode_texture_view_ex_req,
 };
 use crate::config::DaemonArgs;
-use crate::display::{DisplayPresenter, DmaBufSignal, export_presented_dmabuf_since};
+use crate::display::{DisplayRouter, export_presented_dmabuf_since};
 use crate::protocol::{
-    FLAG_ASYNC_SHMEM_WRITEBACK, FLAG_HAS_SHMEM_FD, FLAG_INLINE_BYTES, FLAG_SYNC_TO_SHMEM,
-    MAX_INLINE_BYTES, MAX_RESP_PAYLOAD, MmapReadOnly, MvhReq, MvhResp, OP_COMPUTE_INFO,
-    OP_DELETE_OBJECT, OP_GET_BYTES, OP_GET_PRESENTED_DMABUF, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE,
-    OP_NEW_COMPUTE_PIPELINE, OP_NEW_DEPTH_STENCIL, OP_NEW_FENCE, OP_NEW_FUNCTION, OP_NEW_PROCESS,
-    OP_NEW_RENDER_PIPELINE, OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW,
-    OP_NEW_TEXTURE_VIEW_EX, OP_PING, OP_PRESENT_IOSURFACE, OP_READBACK_IOSURFACE,
-    OP_RELEASE_PROCESS, OP_REPLACE_REGION, OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER,
-    OP_SYNC_BUFFERS_BATCH, OP_TEXTURE_ALIGNMENT, recv_req_into, send_resp, send_resp_with_fd,
+    FLAG_ASYNC_SHMEM_WRITEBACK, FLAG_HAS_DMABUF_FD, FLAG_HAS_SHMEM_FD, FLAG_INLINE_BYTES,
+    FLAG_SYNC_TO_SHMEM, MAX_INLINE_BYTES, MAX_RESP_PAYLOAD, MmapReadOnly, MvhReq, MvhResp,
+    OP_COMPUTE_INFO, OP_DELETE_OBJECT, OP_GET_BYTES, OP_GET_PRESENTED_DMABUF, OP_NEW_BUFFER,
+    OP_NEW_COMMAND_QUEUE, OP_NEW_COMPUTE_PIPELINE, OP_NEW_DEPTH_STENCIL, OP_NEW_FENCE,
+    OP_NEW_FUNCTION, OP_NEW_PROCESS, OP_NEW_RENDER_PIPELINE, OP_NEW_SAMPLER, OP_NEW_TEXTURE,
+    OP_NEW_TEXTURE_VIEW, OP_NEW_TEXTURE_VIEW_EX, OP_PING, OP_PRESENT_IOSURFACE,
+    OP_READBACK_IOSURFACE, OP_RELEASE_PROCESS, OP_REPLACE_REGION, OP_SET_CLIENT_SCOPE,
+    OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER, OP_SYNC_BUFFERS_BATCH, OP_TEXTURE_ALIGNMENT,
+    recv_req_into, send_resp, send_resp_with_fd,
 };
 use crate::wire::{slice_checked, u16_le, u32_le, u64_le, u64_to_u32, usize_to_u32};
 
@@ -176,29 +177,94 @@ fn ok_or_err(req: &MvhReq, res: Result<(MvhResp, Vec<u8>), String>) -> (MvhResp,
 #[derive(Clone)]
 struct ServerHandles {
     host: Arc<Mutex<VulkanHost>>,
-    display: Arc<Mutex<DisplayPresenter>>,
-    dmabuf_signal: DmaBufSignal,
+    displays: Arc<DisplayRouter>,
     surfaces: Arc<Mutex<PresentedSurfaceRegistry>>,
     finisher: Arc<PipelineFinisher>,
 }
 
 impl ServerHandles {
     fn from_host(host: Arc<Mutex<VulkanHost>>) -> Self {
-        let (display, dmabuf_signal, surfaces, finisher) = {
+        let (displays, surfaces, finisher) = {
             let guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-            let disp = guard.display_handle();
-            let sig = disp
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .dmabuf_signal();
-            (disp, sig, guard.surfaces_handle(), guard.finisher_handle())
+            (
+                guard.displays_handle(),
+                guard.surfaces_handle(),
+                guard.finisher_handle_live(),
+            )
         };
         Self {
             host,
-            display,
-            dmabuf_signal,
+            displays,
             surfaces,
             finisher,
+        }
+    }
+}
+
+struct ConnectionSession {
+    handles: ServerHandles,
+    conn_scope: u64,
+    owned_processes: Vec<u64>,
+}
+
+impl ConnectionSession {
+    const fn new(handles: ServerHandles) -> Self {
+        Self {
+            handles,
+            conn_scope: 0,
+            owned_processes: Vec::new(),
+        }
+    }
+
+    fn track_process(&mut self, pref: u64) {
+        if !self.owned_processes.contains(&pref) {
+            self.owned_processes.push(pref);
+        }
+    }
+
+    fn untrack_process(&mut self, pref: u64) {
+        self.owned_processes.retain(|&p| p != pref);
+    }
+}
+
+fn retire_detached_process(
+    host: &Arc<Mutex<VulkanHost>>,
+    surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
+    pref: u64,
+    proc_state: crate::backend::ProcessState,
+    delta: ClientQuotaDelta,
+) {
+    let (tex_indices, sampler_indices) =
+        VulkanHost::drain_and_drop_process(proc_state, pref, surfaces);
+    let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.finish_release_process(tex_indices, sampler_indices, delta);
+}
+
+impl Drop for ConnectionSession {
+    fn drop(&mut self) {
+        let remaining = std::mem::take(&mut self.owned_processes);
+        for pref in remaining {
+            let detached = {
+                let mut guard = self
+                    .handles
+                    .host
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard.detach_process(pref)
+            };
+            if let Some((proc_state, delta)) = detached {
+                retire_detached_process(
+                    &self.handles.host,
+                    &self.handles.surfaces,
+                    pref,
+                    proc_state,
+                    delta,
+                );
+                log_op(&format!(
+                    "xsim-gpud disconnect_reclaim process_ref={pref} scope={}",
+                    delta.client_scope
+                ));
+            }
         }
     }
 }
@@ -290,6 +356,7 @@ impl DeferredTrace {
 
 fn dispatch_request(
     handles: &ServerHandles,
+    session: &mut ConnectionSession,
     req: &MvhReq,
     fd: Option<OwnedFd>,
     payload: &[u8],
@@ -299,11 +366,12 @@ fn dispatch_request(
     let mut trace: Option<DeferredTrace> = None;
     let (resp, resp_payload) = match req.op {
         OP_GET_PRESENTED_DMABUF => {
-            dispatch_get_presented_dmabuf(&handles.dmabuf_signal, req, &mut out_fd)
+            dispatch_get_presented_dmabuf(&handles.displays, req, &mut out_fd)
         }
         OP_PRESENT_IOSURFACE => match dispatch_present_iosurface(
+            &handles.host,
             &handles.surfaces,
-            &handles.display,
+            &handles.displays,
             req,
             payload,
             t_req,
@@ -315,7 +383,9 @@ fn dispatch_request(
             Err(msg) => err_resp(req, &msg),
         },
         OP_DELETE_OBJECT => ok_or_err(req, dispatch_delete_object(&handles.host, req)),
-        OP_RELEASE_PROCESS => dispatch_release_process(&handles.host, &handles.surfaces, req),
+        OP_RELEASE_PROCESS => {
+            dispatch_release_process(&handles.host, &handles.surfaces, session, req)
+        }
         OP_NEW_FUNCTION | OP_NEW_RENDER_PIPELINE | OP_NEW_COMPUTE_PIPELINE => ok_or_err(
             req,
             dispatch_pipeline_op(&handles.host, &handles.finisher, req, payload, t_req),
@@ -339,7 +409,7 @@ fn dispatch_request(
                 Err(msg) => err_resp(req, &msg),
             }
         }
-        _ => dispatch_locked_request(&handles.host, req, payload),
+        _ => dispatch_locked_request(&handles.host, session, req, payload),
     };
     (resp, resp_payload, out_fd, trace)
 }
@@ -347,17 +417,16 @@ fn dispatch_request(
 fn dispatch_release_process(
     host: &Arc<Mutex<VulkanHost>>,
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
+    session: &mut ConnectionSession,
     req: &MvhReq,
 ) -> (MvhResp, Vec<u8>) {
     let detached = {
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
         guard.detach_process(req.process_ref)
     };
-    let ok = if let Some(proc_state) = detached {
-        let (tex_indices, sampler_indices) =
-            VulkanHost::drain_and_drop_process(proc_state, req.process_ref, surfaces);
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.finish_release_process(tex_indices, sampler_indices);
+    let ok = if let Some((proc_state, delta)) = detached {
+        session.untrack_process(req.process_ref);
+        retire_detached_process(host, surfaces, req.process_ref, proc_state, delta);
         true
     } else {
         false
@@ -407,9 +476,15 @@ fn dispatch_delete_object(
 
 fn dispatch_locked_request(
     host: &Arc<Mutex<VulkanHost>>,
+    session: &mut ConnectionSession,
     req: &MvhReq,
     payload: &[u8],
 ) -> (MvhResp, Vec<u8>) {
+    if req.op == OP_SET_CLIENT_SCOPE {
+        session.conn_scope = req.arg0;
+        log_op(&format!("xsim-gpud set_client_scope scope={}", req.arg0));
+        return (MvhResp::ok(req.arg0, 0), Vec::new());
+    }
     let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
     match req.op {
         OP_PING => {
@@ -417,12 +492,22 @@ fn dispatch_locked_request(
             (MvhResp::ok(req.arg0, 0), Vec::new())
         }
         OP_NEW_PROCESS => {
-            let pref = guard.new_process();
-            let reg_id = guard.registry_id();
-            log_op(&format!(
-                "xsim-gpud new_process process_ref={pref} registry_id=0x{reg_id:x}"
-            ));
-            (MvhResp::ok(pref, reg_id), Vec::new())
+            let scope = if req.arg0 != 0 {
+                req.arg0
+            } else {
+                session.conn_scope
+            };
+            match guard.new_process_with_scope(scope) {
+                Ok(pref) => {
+                    session.track_process(pref);
+                    let reg_id = guard.registry_id();
+                    log_op(&format!(
+                        "xsim-gpud new_process process_ref={pref} scope={scope} registry_id=0x{reg_id:x}"
+                    ));
+                    (MvhResp::ok(pref, reg_id), Vec::new())
+                }
+                Err(msg) => err_resp(req, &msg),
+            }
         }
         OP_COMPUTE_INFO => {
             let info = guard.compute_info();
@@ -448,23 +533,34 @@ fn dispatch_new_buffer(
     fd: Option<OwnedFd>,
     payload: &[u8],
 ) -> Result<(MvhResp, Vec<u8>), String> {
-    if (req.flags & FLAG_HAS_SHMEM_FD) != 0 && (req.flags & FLAG_INLINE_BYTES) != 0 {
-        return Err("cannot specify both FLAG_HAS_SHMEM_FD and FLAG_INLINE_BYTES".to_owned());
+    let has_shmem_flag = (req.flags & FLAG_HAS_SHMEM_FD) != 0;
+    let is_dmabuf_fd = (req.flags & FLAG_HAS_DMABUF_FD) != 0;
+    let has_inline_flag = (req.flags & FLAG_INLINE_BYTES) != 0;
+    if has_shmem_flag && is_dmabuf_fd {
+        return Err("cannot specify both FLAG_HAS_SHMEM_FD and FLAG_HAS_DMABUF_FD".to_owned());
     }
-    if (req.flags & FLAG_INLINE_BYTES) == 0 && !payload.is_empty() {
+    if (has_shmem_flag || is_dmabuf_fd) && has_inline_flag {
+        return Err("cannot specify both FD flag and FLAG_INLINE_BYTES".to_owned());
+    }
+    if (has_shmem_flag || is_dmabuf_fd) && fd.is_none() {
+        return Err("buffer FD flag set without attached file descriptor".to_owned());
+    }
+    if !has_inline_flag && !payload.is_empty() {
         return Err("inline payload sent without FLAG_INLINE_BYTES".to_owned());
     }
-    if (req.flags & FLAG_INLINE_BYTES) != 0 && payload.is_empty() {
+    if has_inline_flag && payload.is_empty() {
         return Err("FLAG_INLINE_BYTES set with empty payload".to_owned());
     }
+    let has_shmem_fd = fd.is_some() && !is_dmabuf_fd;
     let prep = {
         let guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_new_buffer(
+        guard.prepare_new_buffer_with_dmabuf(
             req.process_ref,
             req.arg0,
             req.arg1,
-            fd.is_some(),
+            has_shmem_fd,
             !payload.is_empty(),
+            is_dmabuf_fd,
         )?
     };
     let (hosted, mode) =
@@ -749,7 +845,12 @@ fn dispatch_readback_iosurface(
     let iosurface_id = u64_to_u32(req.arg0, "iosurface_id")?;
     let mut prep = {
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_readback_iosurface(iosurface_id, req.arg1, req.arg2)?
+        let client_scope = if req.process_ref != 0 {
+            guard.process_scope(req.process_ref)?
+        } else {
+            0
+        };
+        guard.prepare_readback_iosurface_scoped(client_scope, iosurface_id, req.arg1, req.arg2)?
     };
     let lock_wait_us = t_req.map_or(0, elapsed_us);
     let Some(ref mut prep) = prep else {
@@ -1211,43 +1312,54 @@ fn dispatch_submit_command_buffer(
 }
 
 fn dispatch_get_presented_dmabuf(
-    dmabuf_signal: &DmaBufSignal,
+    displays: &Arc<DisplayRouter>,
     req: &MvhReq,
     out_fd: &mut Option<OwnedFd>,
 ) -> (MvhResp, Vec<u8>) {
-    let res = export_presented_dmabuf_since(dmabuf_signal, req.arg0, req.arg1);
+    let client_scope = req.process_ref;
+    let res = u64_to_u32(req.arg2, "display_id").and_then(|display_id| {
+        let signal = displays.signal_for(client_scope, display_id);
+        export_presented_dmabuf_since(&signal, req.arg0, req.arg1)
+    });
     ok_or_err(
         req,
-        match res {
-            Ok((fd_opt, desc)) => {
-                *out_fd = fd_opt;
-                let seq = u64_le(&desc, 0).unwrap_or(0);
-                let has_fd = u64::from(out_fd.is_some());
-                let len = usize_to_u32(desc.len(), "dmabuf_desc").unwrap_or(56);
-                Ok((MvhResp::ok_payload(seq, has_fd, len), desc.to_vec()))
-            }
-            Err(e) => Err(e),
-        },
+        res.map(|(fd_opt, desc)| {
+            *out_fd = fd_opt;
+            let seq = u64_le(&desc, 0).unwrap_or(0);
+            let has_fd = u64::from(out_fd.is_some());
+            let len = usize_to_u32(desc.len(), "dmabuf_desc").unwrap_or(56);
+            (MvhResp::ok_payload(seq, has_fd, len), desc.to_vec())
+        }),
     )
 }
 
 fn dispatch_present_iosurface(
+    host: &Arc<Mutex<VulkanHost>>,
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
-    display: &Arc<Mutex<DisplayPresenter>>,
+    displays: &Arc<DisplayRouter>,
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
 ) -> Result<(MvhResp, Vec<u8>, Option<DeferredTrace>), String> {
     let iosurface_id = u64_to_u32(req.arg0, "iosurface_id")?;
-    let present_req = DisplayPresenter::decode_present_req(req.arg1, req.arg2, payload)?;
+    let present_req =
+        crate::display::DisplayPresenter::decode_present_req(req.arg1, req.arg2, payload)?;
+    let client_scope = if req.process_ref != 0 {
+        host.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .process_scope(req.process_ref)?
+    } else {
+        0
+    };
     let src_tex = {
         let mut guard = surfaces.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.resolve_present_source(iosurface_id)
+        guard.resolve_present_source_scoped(client_scope, iosurface_id)
     };
     let lock_wait_us = t_req.map_or(0, elapsed_us);
     let t_op = t_req.map(|_| Instant::now());
     let (gpu_direct, stats) = if let Some(src_tex) = src_tex {
-        let s = display
+        let disp = displays.presenter_for(client_scope, present_req.display_id)?;
+        let s = disp
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .present_iosurface(&src_tex, &present_req)?;
@@ -1287,12 +1399,13 @@ fn handle_client(mut stream: UnixStream, handles: &ServerHandles, shutdown: &Ato
         log_line(&format!("xsim-gpud client set_read_timeout failed: {e}"));
         return;
     }
+    let mut session = ConnectionSession::new(handles.clone());
     let mut req_payload = Vec::new();
     while !shutdown.load(Ordering::Acquire) {
         match recv_req_into(&mut stream, &mut req_payload) {
             Ok(Some((req, fd))) => {
                 let (resp, resp_payload, resp_fd, deferred_trace) =
-                    dispatch_request(handles, &req, fd, &req_payload);
+                    dispatch_request(handles, &mut session, &req, fd, &req_payload);
                 if req_payload.capacity() > 4 * 1024 * 1024 && req_payload.len() < 64 * 1024 {
                     req_payload.clear();
                     req_payload.shrink_to(64 * 1024);
@@ -1409,15 +1522,18 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
     FRAME_TRACE.store(args.frame_trace, Ordering::Relaxed);
     install_signal_handlers()?;
 
-    let host = VulkanHost::open_with_trace(
+    let host = VulkanHost::open_for_uuid(
         args.cache_dir.clone(),
         args.backend,
+        args.device_uuid,
         args.max_in_flight,
+        args.quota,
         args.shm_path.clone(),
         args.display_socket.clone(),
         args.frame_trace,
     )?;
     let summary = host.device_summary().clone();
+    let vendor_profile = host.vendor_import_profile();
     let max_tg_mem = host.max_threadgroup_memory_length();
     let wg = host.max_compute_workgroup_size();
     let listener = bind_socket(&args.socket_path)?;
@@ -1425,12 +1541,15 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
     let handles = ServerHandles::from_host(Arc::clone(&host));
 
     log_line(&format!(
-        "xsim-gpud ready socket={} device=\"{}\" type={} backend={} registry_id=0x{:x} max_in_flight={} max_tg_mem={max_tg_mem} workgroup=[{},{},{}]",
+        "xsim-gpud ready socket={} device=\"{}\" type={} backend={} uuid={} registry_id=0x{:x} vendor={:?} dmabuf_support={:?} max_in_flight={} max_tg_mem={max_tg_mem} workgroup=[{},{},{}]",
         args.socket_path.display(),
         summary.name,
         summary.device_type,
         summary.backend.as_str(),
+        summary.device_uuid,
         summary.registry_id,
+        vendor_profile.vendor,
+        vendor_profile.dma_buf_support,
         args.max_in_flight,
         wg[0],
         wg[1],
@@ -1447,8 +1566,17 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
     let host_val = host_mutex
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
+    let import_snap = host_val.import_metrics();
     if FRAME_TRACE.load(Ordering::Relaxed) {
         log_cache_metrics(&host_val.device_metrics());
+        log_line(&format!(
+            "FRAME_TRACE gpud_import_metrics dmabuf_direct={} udmabuf={} host_ptr={} coherence_fallback={} shared_copy={}",
+            import_snap.dmabuf_direct_imports,
+            import_snap.udmabuf_promoted_imports,
+            import_snap.host_pointer_imports,
+            import_snap.coherence_fallbacks,
+            import_snap.shared_copy_fallbacks,
+        ));
     }
     let idle = host_val.shutdown();
     cleanup_socket(&args.socket_path);
@@ -1980,5 +2108,177 @@ mod tests {
             panic!("arc still referenced")
         };
         assert!(host_mutex.into_inner().unwrap().shutdown());
+    }
+
+    fn connect_client(
+        host: &Arc<Mutex<VulkanHost>>,
+        shutdown: &Arc<AtomicBool>,
+    ) -> (UnixStream, JoinHandle<()>) {
+        let handles = ServerHandles::from_host(Arc::clone(host));
+        let stop = Arc::clone(shutdown);
+        let (server_stream, client_stream) = UnixStream::pair().expect("pair");
+        let worker = thread::spawn(move || handle_client(server_stream, &handles, &stop));
+        (client_stream, worker)
+    }
+
+    fn open_single_client_quota_host() -> Arc<Mutex<VulkanHost>> {
+        let quota = crate::config::ClientQuotaConfig {
+            clients: 1,
+            buffers_per_client: 1,
+            ..crate::config::ClientQuotaConfig::default()
+        };
+        Arc::new(Mutex::new(
+            VulkanHost::open_for_uuid(
+                None,
+                BackendPreference::Lavapipe,
+                None,
+                4,
+                quota,
+                None,
+                None,
+                false,
+            )
+            .expect("open_for_uuid"),
+        ))
+    }
+
+    #[test]
+    fn ipc_multi_client_disconnect_drains_and_retires_quota() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let host = open_single_client_quota_host();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (mut c1, w1) = connect_client(&host, &shutdown);
+        assert_eq!(
+            rpc_call(&mut c1, OP_SET_CLIENT_SCOPE, 0, [11, 0, 0], 0, &[])
+                .0
+                .status,
+            0
+        );
+        let p1 = rpc_call(&mut c1, OP_NEW_PROCESS, 0, [0; 3], 0, &[])
+            .0
+            .value0;
+        assert_eq!(
+            rpc_call(
+                &mut c1,
+                OP_NEW_BUFFER,
+                p1,
+                [64, 0, 0],
+                FLAG_INLINE_BYTES,
+                &[1u8; 4]
+            )
+            .0
+            .status,
+            0
+        );
+        assert_eq!(
+            rpc_call(
+                &mut c1,
+                OP_NEW_BUFFER,
+                p1,
+                [64, 0, 0],
+                FLAG_INLINE_BYTES,
+                &[2u8; 4]
+            )
+            .0
+            .status,
+            1
+        );
+
+        let (mut c2, w2) = connect_client(&host, &shutdown);
+        assert_eq!(
+            rpc_call(&mut c2, OP_NEW_PROCESS, 0, [22, 0, 0], 0, &[])
+                .0
+                .status,
+            1
+        );
+        drop(c1);
+        w1.join().expect("w1 disconnect drain");
+        let p2 = rpc_call(&mut c2, OP_NEW_PROCESS, 0, [22, 0, 0], 0, &[]).0;
+        assert_eq!(p2.status, 0);
+        drop(c2);
+        w2.join().expect("w2 disconnect drain");
+        let Ok(hm) = Arc::try_unwrap(host) else {
+            panic!("arc held")
+        };
+        assert!(hm.into_inner().unwrap().shutdown());
+    }
+
+    fn build_present_payload52(display_id: u32) -> Vec<u8> {
+        let mut p52 = vec![0u8; 52];
+        p52[0..4].copy_from_slice(&4u32.to_le_bytes());
+        p52[4..8].copy_from_slice(&4u32.to_le_bytes());
+        p52[8..12].copy_from_slice(&16u32.to_le_bytes());
+        p52[12..16].copy_from_slice(&24u32.to_le_bytes());
+        for off in [24usize, 28, 40, 44] {
+            p52[off..off + 4].copy_from_slice(&4u32.to_le_bytes());
+        }
+        p52[48..52].copy_from_slice(&display_id.to_le_bytes());
+        p52
+    }
+
+    #[test]
+    fn ipc_dmabuf_fd_refused_on_lavapipe_and_display_arg2_routing() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (host, mut stream, worker) = spawn_test_server();
+        assert_eq!(
+            rpc_call(&mut stream, OP_SET_CLIENT_SCOPE, 0, [55, 0, 0], 0, &[])
+                .0
+                .status,
+            0
+        );
+        let pref = rpc_call(&mut stream, OP_NEW_PROCESS, 0, [0; 3], 0, &[])
+            .0
+            .value0;
+        let memfd = create_memfd_with_bytes("dmabuf-test", &[0u8; 4096], 4096);
+        let dmabuf_req = MvhReq {
+            magic: MVH_MAGIC,
+            op: OP_NEW_BUFFER,
+            process_ref: pref,
+            arg0: 4096,
+            arg1: 0,
+            arg2: 4096,
+            flags: FLAG_HAS_DMABUF_FD,
+            payload_len: 0,
+        };
+        send_req_with_fds(&stream, &dmabuf_req, &[memfd.as_raw_fd()], &[]).expect("send");
+        let (dresp, dpay) = read_resp(&mut stream);
+        assert_eq!(dresp.status, 1);
+        assert!(String::from_utf8_lossy(&dpay).contains("external dma-buf import unsupported"));
+
+        let _tex_ref = rpc_u32(
+            &mut stream,
+            OP_NEW_TEXTURE,
+            pref,
+            [0, 1, 505],
+            FLAG_INLINE_BYTES,
+            &make_bgra_tex_desc(),
+        );
+        let p52 = build_present_payload52(3);
+        let arg2 = (u64::from(crate::display::XSIM_FRAME_BGRA) << 32) | 1;
+        let present_reply = rpc_call(
+            &mut stream,
+            OP_PRESENT_IOSURFACE,
+            pref,
+            [505, 1, arg2],
+            FLAG_INLINE_BYTES,
+            &p52,
+        );
+        assert_eq!(present_reply.0.value1, 1);
+        let (g3, _) = rpc_call(&mut stream, OP_GET_PRESENTED_DMABUF, 55, [0, 0, 3], 0, &[]);
+        let (g0, _) = rpc_call(&mut stream, OP_GET_PRESENTED_DMABUF, 55, [0, 0, 0], 0, &[]);
+        assert_eq!((g3.status, g3.value0, g0.status, g0.value0), (0, 1, 0, 0));
+        drop(stream);
+        worker.join().expect("join");
+        assert!(
+            Arc::try_unwrap(host)
+                .unwrap()
+                .into_inner()
+                .unwrap()
+                .shutdown()
+        );
     }
 }

@@ -21,11 +21,21 @@ mod protocol;
     reason = "POSIX signal handlers and unquiesced _exit syscalls"
 )]
 mod server;
+#[expect(
+    unsafe_code,
+    reason = "Linux /dev/udmabuf ioctl and memfd sealing queries"
+)]
+mod udmabuf;
 #[forbid(unsafe_code)]
 mod wire;
 
 pub use config::{
-    BackendPreference, DAEMON_USAGE, DEFAULT_MAX_IN_FLIGHT_SUBMITS, DaemonArgs, DeviceSummary,
-    GpudConfig, GpudConfigError, MAX_IN_FLIGHT_SUBMITS, VulkanBackend, parse_daemon_args,
+    BackendPreference, ClientQuotaConfig, DAEMON_USAGE, DEFAULT_MAX_IN_FLIGHT_SUBMITS, DaemonArgs,
+    DeviceSummary, GpudConfig, GpudConfigError, MAX_IN_FLIGHT_SUBMITS, VulkanBackend,
+    format_device_uuid, parse_daemon_args, parse_device_uuid,
 };
 pub use server::run_daemon;
+pub use udmabuf::{
+    BufferImportStep, ExternalDmaBufSupport, ExternalImportSnapshot, VendorGpuClass,
+    VendorImportProfile, plan_buffer_import_cascade,
+};
