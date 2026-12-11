@@ -1,20 +1,17 @@
-//! PNG, JPEG, and zero-latency AVCC `H.264` frame encoders for `xsim-serve`.
+//! PNG, in-process JPEG, and zero-subprocess in-process `NVENC`/`VA-API`/`OpenH264` `AVCC` `H.264` encoders (`#[forbid(unsafe_code)]`).
 
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::path::PathBuf;
 
+use crate::codec_ffi::jpeg::encode_with_libjpeg8;
+use crate::codec_ffi::{CodecPreference, H264BackendKind, InProcessH264Session};
 use crate::frame_store::RawFrame;
 use crate::ingest::{XSIM_FRAME_BGRA, XSIM_FRAME_RGBA};
+use crate::jpeg::encode_baseline_jpeg;
 
-const H264_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(3);
-const H264_COALESCE_QUIET: Duration = Duration::from_millis(12);
-const H264_MAX_WAIT: Duration = Duration::from_millis(150);
+const DEFAULT_JPEG_QUALITY: i32 = 82;
 
-/// Extract tight 4-bytes-per-pixel RGBA pixels from a raw `BGRA` or `RGBA` framebuffer.
+/// Extract tight 4-bytes-per-pixel `RGBA` pixels from a raw `BGRA` or `RGBA` framebuffer.
 ///
 /// # Errors
 /// Returns an error when dimensions, pixel format, stride, or buffer size are invalid.
@@ -22,12 +19,20 @@ pub fn tight_rgba_rows(frame: &RawFrame) -> Result<Vec<u8>, String> {
     convert_pixel_rows(frame, true)
 }
 
-/// Extract tight 4-bytes-per-pixel BGRA pixels from a raw `BGRA` or `RGBA` framebuffer.
+/// Extract tight 4-bytes-per-pixel `BGRA` pixels from a raw `BGRA` or `RGBA` framebuffer.
 ///
 /// # Errors
 /// Returns an error when dimensions, pixel format, stride, or buffer size are invalid.
 pub fn tight_bgra_rows(frame: &RawFrame) -> Result<Vec<u8>, String> {
     convert_pixel_rows(frame, false)
+}
+
+/// Extract tight 4-bytes-per-pixel rows keeping the frame's native `BGRA` or `RGBA` channel order.
+///
+/// # Errors
+/// Returns an error when dimensions, pixel format, stride, or buffer size are invalid.
+pub fn tight_native_rows(frame: &RawFrame) -> Result<Vec<u8>, String> {
+    convert_pixel_rows(frame, frame.pixel_format == XSIM_FRAME_RGBA)
 }
 
 fn convert_pixel_rows(frame: &RawFrame, target_rgba: bool) -> Result<Vec<u8>, String> {
@@ -105,309 +110,112 @@ pub fn encode_bgra_to_png(frame: &RawFrame) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Encode one raw framebuffer to a `JPEG` payload using `ffmpeg`.
+/// Encode one raw framebuffer to `JPEG` in-process (`libjpeg.so.8` or pure-Rust baseline fallback).
+///
+/// `_ffmpeg_bin` is retained only for signature parity and is never spawned.
 ///
 /// # Errors
-/// Returns an error if pixel conversion fails or `ffmpeg` fails to emit valid JPEG bytes.
-pub fn encode_bgra_to_jpeg(frame: &RawFrame, ffmpeg_bin: &Path) -> Result<Vec<u8>, String> {
-    let bgra = tight_bgra_rows(frame)?;
-    let dims = format!("{}x{}", frame.width, frame.height);
-    let child = Command::new(ffmpeg_bin)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgra",
-            "-s",
-            &dims,
-            "-i",
-            "pipe:0",
-            "-frames:v",
-            "1",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "-q:v",
-            "5",
-            "pipe:1",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn {} for jpeg: {e}", ffmpeg_bin.display()))?;
-    run_ffmpeg_jpeg_pipes(child, &bgra)
-}
-
-fn run_ffmpeg_jpeg_pipes(mut child: Child, bgra: &[u8]) -> Result<Vec<u8>, String> {
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "ffmpeg jpeg stdin missing".to_owned())?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "ffmpeg jpeg stdout missing".to_owned())?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "ffmpeg jpeg stderr missing".to_owned())?;
-
-    let (write_res, jpeg, err_text) = thread::scope(|scope| {
-        let writer = scope.spawn(move || {
-            let res = stdin.write_all(bgra);
-            drop(stdin);
-            res
-        });
-        let err_reader = scope.spawn(move || {
-            let mut s = String::new();
-            stderr.read_to_string(&mut s).ok();
-            s
-        });
-        let mut jpeg = Vec::with_capacity(64 * 1024);
-        let read_res = stdout.read_to_end(&mut jpeg);
-        let write_out = writer
-            .join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("writer panicked")));
-        let err_s = err_reader.join().unwrap_or_default();
-        (write_out.and(read_res), jpeg, err_s)
-    });
-
-    let status = child
-        .wait()
-        .map_err(|e| format!("ffmpeg jpeg wait failed: {e}"))?;
-    write_res.map_err(|e| format!("ffmpeg jpeg pipe failed: {e}"))?;
-    if !status.success() || jpeg.is_empty() {
-        return Err(format!(
-            "ffmpeg jpeg failed ({status}): {}",
-            err_text.trim()
-        ));
+/// Returns an error if pixel conversion fails.
+pub fn encode_bgra_to_jpeg(frame: &RawFrame, _ffmpeg_bin: &Path) -> Result<Vec<u8>, String> {
+    let tight = tight_native_rows(frame)?;
+    let is_rgba = frame.pixel_format == XSIM_FRAME_RGBA;
+    if let Ok(turbo) = encode_with_libjpeg8(
+        &tight,
+        frame.width,
+        frame.height,
+        is_rgba,
+        DEFAULT_JPEG_QUALITY,
+    ) {
+        return Ok(turbo);
     }
-    Ok(jpeg)
+    encode_baseline_jpeg(frame, &tight)
 }
 
-#[derive(Debug, Default)]
-struct PipeBufferState {
-    bytes: Vec<u8>,
-    last_append: Option<Instant>,
-    eof: bool,
+/// Encode one raw framebuffer using strictly the pure-Rust baseline `JPEG` encoder.
+///
+/// # Errors
+/// Returns an error on invalid geometry or dimensions exceeding `u16::MAX`.
+pub fn encode_bgra_to_jpeg_pure(frame: &RawFrame) -> Result<Vec<u8>, String> {
+    let tight = tight_native_rows(frame)?;
+    encode_baseline_jpeg(frame, &tight)
 }
 
-/// Persistent zero-latency `H.264` subprocess encoder converting Annex B NALs into `AVCC` packets.
+/// Stateful in-process `H.264` encoder (`NVENC -> VA-API -> OpenH264`) emitting `AVCC` packets.
 #[derive(Debug)]
 pub struct H264StreamEncoder {
-    ffmpeg_bin: PathBuf,
-    active: Option<ActiveH264Proc>,
+    preference: CodecPreference,
+    session: Option<ActiveH264Session>,
 }
 
 #[derive(Debug)]
-struct ActiveH264Proc {
+struct ActiveH264Session {
     width: u32,
     height: u32,
-    child: Child,
-    stdin: Option<ChildStdin>,
-    pipe_state: Arc<(Mutex<PipeBufferState>, Condvar)>,
-    reader_thread: Option<JoinHandle<()>>,
+    codec: InProcessH264Session,
 }
 
 impl H264StreamEncoder {
-    /// Create a persistent `H.264` encoder backed by `ffmpeg_bin`.
+    /// Create an in-process `H.264` encoder (`ffmpeg_bin` kept for API parity, never spawned).
     #[must_use]
-    pub const fn new(ffmpeg_bin: PathBuf) -> Self {
+    pub fn new(_ffmpeg_bin: PathBuf) -> Self {
+        Self::with_preference(CodecPreference::Auto)
+    }
+
+    /// Create an in-process `H.264` encoder with an explicit backend cascade preference.
+    #[must_use]
+    pub const fn with_preference(preference: CodecPreference) -> Self {
         Self {
-            ffmpeg_bin,
-            active: None,
+            preference,
+            session: None,
         }
     }
 
-    /// Encode one frame and return an `AVCC` length-prefixed `H.264` payload.
+    /// Return the active backend name (`nvenc`, `vaapi`, `openh264`) once initialized.
+    #[must_use]
+    pub fn backend_kind(&self) -> Option<H264BackendKind> {
+        self.session.as_ref().map(|s| s.codec.kind())
+    }
+
+    /// Encode one frame and return an `AVCC` 4-byte length-prefixed `H.264` payload.
     ///
     /// # Errors
-    /// Returns an error if `ffmpeg` exits or emits no Annex B NAL units before timeout.
+    /// Returns an error if no in-process codec is available or native encoding fails.
     pub fn encode_frame(&mut self, frame: &RawFrame) -> Result<Vec<u8>, String> {
+        self.encode_frame_with_idr(frame, false)
+    }
+
+    /// Encode one frame with an optional keyframe (`IDR`) request.
+    ///
+    /// # Errors
+    /// Returns an error if no in-process codec is available or native encoding fails.
+    pub fn encode_frame_with_idr(
+        &mut self,
+        frame: &RawFrame,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         let needs_restart = self
-            .active
+            .session
             .as_ref()
-            .is_none_or(|p| p.width != frame.width || p.height != frame.height);
+            .is_none_or(|s| s.width != frame.width || s.height != frame.height);
+        let first_frame = needs_restart;
         if needs_restart {
-            self.stop_active();
-            self.active = Some(spawn_h264_proc(
-                &self.ffmpeg_bin,
-                frame.width,
-                frame.height,
-            )?);
+            self.session = None;
+            let codec = InProcessH264Session::open(frame.width, frame.height, self.preference)?;
+            self.session = Some(ActiveH264Session {
+                width: frame.width,
+                height: frame.height,
+                codec,
+            });
         }
 
-        let bgra = tight_bgra_rows(frame)?;
-        let Some(proc) = self.active.as_mut() else {
-            return Err("missing active h264 encoder".to_owned());
+        let Some(active) = self.session.as_mut() else {
+            return Err("missing active in-process h264 encoder".to_owned());
         };
-        let Some(stdin) = proc.stdin.as_mut() else {
-            return Err("h264 stdin closed".to_owned());
-        };
-        stdin
-            .write_all(&bgra)
-            .and_then(|()| stdin.flush())
-            .map_err(|e| format!("h264 stdin write failed: {e}"))?;
-
-        let annexb = collect_au_bytes(&proc.pipe_state)?;
+        let annexb = active
+            .codec
+            .encode_annexb(frame, force_idr || first_frame)?;
         annexb_to_avcc(&annexb)
     }
-
-    fn stop_active(&mut self) {
-        if let Some(mut proc) = self.active.take() {
-            drop(proc.stdin.take());
-            proc.child.kill().ok();
-            proc.child.wait().ok();
-            if let Some(handle) = proc.reader_thread.take() {
-                handle.join().ok();
-            }
-        }
-    }
-}
-
-impl Drop for H264StreamEncoder {
-    fn drop(&mut self) {
-        self.stop_active();
-    }
-}
-
-fn spawn_h264_proc(ffmpeg_bin: &Path, width: u32, height: u32) -> Result<ActiveH264Proc, String> {
-    let dims = format!("{width}x{height}");
-    let mut child = Command::new(ffmpeg_bin)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgra",
-            "-s",
-            &dims,
-            "-r",
-            "30",
-            "-i",
-            "pipe:0",
-            "-an",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-tune",
-            "zerolatency",
-            "-bf",
-            "0",
-            "-pix_fmt",
-            "yuv420p",
-            "-g",
-            "30",
-            "-flush_packets",
-            "1",
-            "-f",
-            "h264",
-            "pipe:1",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("failed to spawn {} for h264: {e}", ffmpeg_bin.display()))?;
-
-    let stdin = child.stdin.take();
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "ffmpeg h264 stdout missing".to_owned())?;
-    let pipe_state = Arc::new((Mutex::new(PipeBufferState::default()), Condvar::new()));
-    let state_c = Arc::clone(&pipe_state);
-
-    let reader_thread = thread::spawn(move || {
-        let mut chunk = vec![0_u8; 64 * 1024];
-        loop_read_pipe(&mut stdout, &mut chunk, &state_c);
-    });
-
-    Ok(ActiveH264Proc {
-        width,
-        height,
-        child,
-        stdin,
-        pipe_state,
-        reader_thread: Some(reader_thread),
-    })
-}
-
-fn loop_read_pipe(
-    stdout: &mut impl Read,
-    chunk: &mut [u8],
-    pipe_state: &(Mutex<PipeBufferState>, Condvar),
-) {
-    let (lock, cond) = pipe_state;
-    let mut keep_reading = true;
-    while keep_reading {
-        match stdout.read(chunk) {
-            Ok(0) | Err(_) => {
-                let mut guard = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.eof = true;
-                cond.notify_all();
-                keep_reading = false;
-            }
-            Ok(n) => {
-                if let Some(bytes) = chunk.get(..n) {
-                    let mut guard = lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.bytes.extend_from_slice(bytes);
-                    guard.last_append = Some(Instant::now());
-                    cond.notify_all();
-                }
-            }
-        }
-    }
-}
-
-fn collect_au_bytes(pipe_state: &(Mutex<PipeBufferState>, Condvar)) -> Result<Vec<u8>, String> {
-    let (lock, cond) = pipe_state;
-    let mut guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let first_deadline = Instant::now() + H264_FIRST_BYTE_TIMEOUT;
-    while guard.bytes.is_empty() && !guard.eof {
-        let rem = first_deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err("timed out waiting for h264 frame output".to_owned());
-        }
-        let (next, _wait) = cond
-            .wait_timeout(guard, rem)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard = next;
-    }
-    if guard.bytes.is_empty() {
-        return Err("h264 encoder exited before producing bytes".to_owned());
-    }
-    let max_deadline = Instant::now() + H264_MAX_WAIT;
-    while !guard.eof {
-        let last = guard.last_append.unwrap_or_else(Instant::now);
-        let quiet_elapsed = last.elapsed();
-        let total_rem = max_deadline.saturating_duration_since(Instant::now());
-        if quiet_elapsed >= H264_COALESCE_QUIET || total_rem.is_zero() {
-            break;
-        }
-        let step = H264_COALESCE_QUIET
-            .saturating_sub(quiet_elapsed)
-            .min(total_rem);
-        let (next, _wait) = cond
-            .wait_timeout(guard, step)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard = next;
-    }
-    Ok(std::mem::take(&mut guard.bytes))
 }
 
 /// Convert Annex B `H.264` byte stream (`00 00 01` / `00 00 00 01`) to 4-byte length-prefixed `AVCC` format.
@@ -462,7 +270,11 @@ fn find_start_code(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
     use super::*;
+    use crate::codec_ffi::vaapi::probe_vaapi_status;
 
     fn sample_frame(w: u32, h: u32) -> RawFrame {
         let bpr = w * 4 + 16;
@@ -489,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn encodes_valid_png_jpeg_and_avcc_h264() {
+    fn encodes_valid_png_jpeg_and_avcc_h264_without_ffmpeg_subprocess() {
         let frame = sample_frame(64, 64);
         let png_bytes = encode_bgra_to_png(&frame).unwrap();
         let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
@@ -499,9 +311,13 @@ mod tests {
         assert_eq!((info.width, info.height), (64, 64));
         assert_eq!(&buf[0..4], &[30, 80, 200, 255]);
 
-        let jpeg = encode_bgra_to_jpeg(&frame, Path::new("ffmpeg")).unwrap();
+        let jpeg = encode_bgra_to_jpeg(&frame, Path::new("/nonexistent-ffmpeg")).unwrap();
         assert!(jpeg.starts_with(&[0xff, 0xd8]));
         assert!(jpeg.ends_with(&[0xff, 0xd9]));
+
+        let pure_jpeg = encode_bgra_to_jpeg_pure(&frame).unwrap();
+        assert!(pure_jpeg.starts_with(&[0xff, 0xd8]));
+        assert!(pure_jpeg.ends_with(&[0xff, 0xd9]));
 
         let avcc_unit = annexb_to_avcc(&[0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x65, 0x88]).unwrap();
         assert_eq!(
@@ -509,11 +325,33 @@ mod tests {
             vec![0, 0, 0, 2, 0x67, 0x42, 0, 0, 0, 2, 0x65, 0x88]
         );
 
-        let mut h264 = H264StreamEncoder::new(PathBuf::from("ffmpeg"));
+        let mut h264 = H264StreamEncoder::new(PathBuf::from("/nonexistent-ffmpeg"));
         let f0 = h264.encode_frame(&frame).unwrap();
         assert!(f0.len() > 8);
         let f0_first_len =
             usize::try_from(u32::from_be_bytes(f0[0..4].try_into().unwrap())).unwrap();
         assert!(f0_first_len > 0 && 4 + f0_first_len <= f0.len());
+    }
+
+    #[test]
+    fn openh264_and_nvenc_in_process_encode_multiple_frames_truthfully() {
+        let mut sw = H264StreamEncoder::with_preference(CodecPreference::Openh264);
+        let small = sample_frame(64, 64);
+        let p0 = sw.encode_frame(&small).unwrap();
+        assert_eq!(sw.backend_kind(), Some(H264BackendKind::Openh264));
+        let p1 = sw.encode_frame(&small).unwrap();
+        assert!(!p0.is_empty() && !p1.is_empty());
+
+        let big = sample_frame(256, 256);
+        let mut auto = H264StreamEncoder::with_preference(CodecPreference::Auto);
+        let auto_pkt = auto.encode_frame(&big).unwrap();
+        assert_ne!(auto_pkt, [] as [u8; 0]);
+        assert!(auto.backend_kind().is_some());
+        if crate::codec_ffi::nvenc::NvencH264Encoder::try_new(256, 256).is_ok() {
+            assert_eq!(auto.backend_kind(), Some(H264BackendKind::Nvenc));
+        }
+
+        // VA-API probe either reports an active H.264 encode profile or a truthful error.
+        let _va = probe_vaapi_status();
     }
 }

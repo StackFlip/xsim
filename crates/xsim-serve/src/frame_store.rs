@@ -1,6 +1,6 @@
 //! Thread-safe latest-frame store and health telemetry for `xsim-serve`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
@@ -112,8 +112,23 @@ fn materialize_shm_slot(meta: &ShmSlotMeta) -> Option<RawFrame> {
     })
 }
 
+/// JSON-serializable summary of one active `display_id` stream returned by `GET /displays`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayStreamSummary {
+    pub display_id: u32,
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub transport: String,
+    pub frames_received: u64,
+}
+
 /// JSON-serializable server health report returned by `GET /health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "HealthReport preserves JSON wire telemetry flags for /health"
+)]
 pub struct HealthReport {
     pub ok: bool,
     pub seq: u64,
@@ -133,10 +148,14 @@ pub struct HealthReport {
     pub audio_frames_received: u64,
     #[serde(default)]
     pub audio_backend: Option<String>,
+    #[serde(default)]
+    pub display_ids: Vec<u32>,
+    #[serde(default)]
+    pub audio_opus_ready: bool,
 }
 
-#[derive(Debug)]
-struct StoreInner {
+#[derive(Debug, Default)]
+struct DisplayBucket {
     latest: Option<StoredLatest>,
     frames_received: u64,
     inline_frames: u64,
@@ -144,6 +163,11 @@ struct StoreInner {
     last_ingest_us: u64,
     last_inter_frame_us: u64,
     recent_timestamps: VecDeque<Instant>,
+}
+
+#[derive(Debug)]
+struct StoreInner {
+    displays: BTreeMap<u32, DisplayBucket>,
     shutting_down: bool,
 }
 
@@ -166,65 +190,86 @@ impl FrameStore {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(StoreInner {
-                latest: None,
-                frames_received: 0,
-                inline_frames: 0,
-                shm_frames: 0,
-                last_ingest_us: 0,
-                last_inter_frame_us: 0,
-                recent_timestamps: VecDeque::with_capacity(FPS_WINDOW_SAMPLES),
+                displays: BTreeMap::new(),
                 shutting_down: false,
             }),
             cond: Condvar::new(),
         }
     }
 
-    /// Publish a freshly ingested inline frame and wake waiting stream subscribers.
+    /// Publish a freshly ingested inline frame on `display_id = 0` and wake subscribers.
     pub fn publish(&self, frame: RawFrame, ingest_us: u64) {
+        self.publish_display(0, frame, ingest_us);
+    }
+
+    /// Publish a freshly ingested inline frame on `display_id` and wake subscribers.
+    pub fn publish_display(&self, display_id: u32, frame: RawFrame, ingest_us: u64) {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        record_publish_metrics(&mut guard, frame.received_at, frame.transport, ingest_us);
-        guard.latest = Some(StoredLatest::Inline(Arc::new(frame)));
+        let bucket = guard.displays.entry(display_id).or_default();
+        record_publish_metrics(bucket, frame.received_at, frame.transport, ingest_us);
+        bucket.latest = Some(StoredLatest::Inline(Arc::new(frame)));
         self.cond.notify_all();
     }
 
-    /// Publish an `XSSF` v2 `frames.shm` slot reference lazily without allocating pixels.
+    /// Publish an `XSSF` v2 `frames.shm` slot reference lazily on `display_id = 0`.
     pub fn publish_shm_slot(&self, meta: ShmSlotMeta, ingest_us: u64) {
+        self.publish_shm_slot_display(0, meta, ingest_us);
+    }
+
+    /// Publish an `XSSF` v2 `frames.shm` slot reference lazily on `display_id`.
+    pub fn publish_shm_slot_display(&self, display_id: u32, meta: ShmSlotMeta, ingest_us: u64) {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        record_publish_metrics(
-            &mut guard,
-            meta.received_at,
-            FrameTransport::ShmRing,
-            ingest_us,
-        );
-        guard.latest = Some(StoredLatest::Shm(meta));
+        let bucket = guard.displays.entry(display_id).or_default();
+        record_publish_metrics(bucket, meta.received_at, FrameTransport::ShmRing, ingest_us);
+        bucket.latest = Some(StoredLatest::Shm(meta));
         self.cond.notify_all();
     }
 
-    /// Return the most recently published frame, reading `frames.shm` lazily if needed.
+    /// Return the most recently published frame for primary display `0`, reading `frames.shm` lazily if needed.
     #[must_use]
     pub fn latest(&self) -> Option<Arc<RawFrame>> {
+        self.latest_for_display(0)
+    }
+
+    /// Return the most recently published frame for `display_id`, reading `frames.shm` lazily if needed.
+    #[must_use]
+    pub fn latest_for_display(&self, display_id: u32) -> Option<Arc<RawFrame>> {
         let entry = {
             let guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.latest.clone()
+            guard
+                .displays
+                .get(&display_id)
+                .and_then(|bucket| bucket.latest.clone())
         };
         entry.and_then(|stored| stored.materialize())
     }
 
-    /// Wait up to `timeout` for a published frame with `seq > after_seq`, returning `None` on shutdown or timeout.
+    /// Wait up to `timeout` for a published frame on primary display `0` with `seq > after_seq`.
     #[must_use]
     pub fn wait_next(&self, after_seq: u64, timeout: Duration) -> Option<Arc<RawFrame>> {
+        self.wait_next_for_display(0, after_seq, timeout)
+    }
+
+    /// Wait up to `timeout` for a published frame on `display_id` with `seq > after_seq`.
+    #[must_use]
+    pub fn wait_next_for_display(
+        &self,
+        display_id: u32,
+        after_seq: u64,
+        timeout: Duration,
+    ) -> Option<Arc<RawFrame>> {
         let deadline = Instant::now() + timeout;
         loop {
-            let entry = self.wait_next_entry(after_seq, deadline)?;
+            let entry = self.wait_next_entry(display_id, after_seq, deadline)?;
             if let Some(frame) = entry.materialize() {
                 return Some(frame);
             }
@@ -234,13 +279,21 @@ impl FrameStore {
         }
     }
 
-    fn wait_next_entry(&self, after_seq: u64, deadline: Instant) -> Option<StoredLatest> {
+    fn wait_next_entry(
+        &self,
+        display_id: u32,
+        after_seq: u64,
+        deadline: Instant,
+    ) -> Option<StoredLatest> {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !guard.shutting_down {
-            if let Some(latest) = &guard.latest
+            if let Some(latest) = guard
+                .displays
+                .get(&display_id)
+                .and_then(|b| b.latest.as_ref())
                 && latest.seq() > after_seq
             {
                 return Some(latest.clone());
@@ -256,6 +309,31 @@ impl FrameStore {
             guard = next_guard;
         }
         None
+    }
+
+    /// List summaries of all currently active display streams sorted by `display_id`.
+    #[must_use]
+    pub fn displays(&self) -> Vec<DisplayStreamSummary> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .displays
+            .iter()
+            .filter_map(|(&display_id, bucket)| {
+                let latest = bucket.latest.as_ref()?;
+                let (seq, width, height, tr) = latest.summary();
+                Some(DisplayStreamSummary {
+                    display_id,
+                    seq,
+                    width,
+                    height,
+                    transport: tr.to_owned(),
+                    frames_received: bucket.frames_received,
+                })
+            })
+            .collect()
     }
 
     /// Wake all blocked streamers and mark the store as shutting down.
@@ -301,7 +379,7 @@ impl FrameStore {
         self.health_with_audio(input_connected, false, 0, None)
     }
 
-    /// Snapshot current health metrics including audio state for `/health`.
+    /// Snapshot current health metrics including audio state for `/health` on primary display `0`.
     #[must_use]
     pub fn health_with_audio(
         &self,
@@ -310,40 +388,65 @@ impl FrameStore {
         audio_frames_received: u64,
         audio_backend: Option<String>,
     ) -> HealthReport {
+        self.health_for_display(
+            0,
+            input_connected,
+            audio_connected,
+            audio_frames_received,
+            audio_backend,
+            false,
+        )
+    }
+
+    /// Snapshot current health metrics for `display_id` including audio & Opus readiness.
+    #[must_use]
+    pub fn health_for_display(
+        &self,
+        display_id: u32,
+        input_connected: bool,
+        audio_connected: bool,
+        audio_frames_received: u64,
+        audio_backend: Option<String>,
+        audio_opus_ready: bool,
+    ) -> HealthReport {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (seq, width, height, transport) = match &guard.latest {
+        let display_ids: Vec<u32> = guard.displays.keys().copied().collect();
+        let bucket = guard.displays.get(&display_id);
+        let (seq, width, height, transport) = match bucket.and_then(|b| b.latest.as_ref()) {
             Some(latest) => {
                 let (s, w, h, tr) = latest.summary();
                 (s, w, h, Some(tr.to_owned()))
             }
             None => (0, 0, 0, None),
         };
-        let fps_x100 = compute_fps_x100(&guard.recent_timestamps);
+        let fps_x100 = bucket.map_or(0, |b| compute_fps_x100(&b.recent_timestamps));
         HealthReport {
             ok: !guard.shutting_down,
             seq,
             width,
             height,
             transport,
-            frames_received: guard.frames_received,
-            inline_frames: guard.inline_frames,
-            shm_frames: guard.shm_frames,
-            last_ingest_us: guard.last_ingest_us,
-            last_inter_frame_us: guard.last_inter_frame_us,
+            frames_received: bucket.map_or(0, |b| b.frames_received),
+            inline_frames: bucket.map_or(0, |b| b.inline_frames),
+            shm_frames: bucket.map_or(0, |b| b.shm_frames),
+            last_ingest_us: bucket.map_or(0, |b| b.last_ingest_us),
+            last_inter_frame_us: bucket.map_or(0, |b| b.last_inter_frame_us),
             fps_x100,
             input_connected,
             audio_connected,
             audio_frames_received,
             audio_backend,
+            display_ids,
+            audio_opus_ready,
         }
     }
 }
 
 fn record_publish_metrics(
-    guard: &mut StoreInner,
+    guard: &mut DisplayBucket,
     now: Instant,
     transport: FrameTransport,
     ingest_us: u64,

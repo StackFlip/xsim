@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::auth::ServeOptions;
+use crate::codec_ffi::CodecPreference;
+
 /// CLI usage summary for `xsim serve` and `xsim-serve`.
-pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--http-listen <ADDR:PORT>] [--audio-socket <PATH>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--quiet] [--frame-trace]";
+pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--http-listen <ADDR:PORT>] [--audio-socket <PATH>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--auth-token <TOKEN>] [--oauth-secret <SECRET>] [--oauth-issuer <ISSUER>] [--oauth-audience <AUD>] [--oauth-client <ID:SECRET>] [--codec auto|nvenc|vaapi|openh264] [--state-dir <PATH>] [--disable-mcp] [--quiet] [--frame-trace]";
 
 /// Selected host audio output backend for guest `audio.sock` PCM streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -179,6 +182,7 @@ struct ServeParseBuilder {
     simctl_state_dir: Option<PathBuf>,
     simctl_runtimes_dir: Option<PathBuf>,
     simctl_engine: Option<String>,
+    options: Option<ServeOptions>,
 }
 
 impl ServeParseBuilder {
@@ -229,9 +233,51 @@ impl ServeParseBuilder {
             | "--simctl-state-dir"
             | "--simctl-runtimes-dir"
             | "--simctl-engine" => return self.apply_control(args, idx, flag),
+            "--auth-token" | "--oauth-secret" | "--oauth-issuer" | "--oauth-audience"
+            | "--oauth-client" | "--codec" | "--state-dir" | "--disable-mcp"
+                if self.options.is_some() =>
+            {
+                return self.apply_runtime_option(args, idx, flag);
+            }
             other => return Err(format!("unknown flag {other:?}\n{SERVE_USAGE}")),
         }
         *idx = idx.saturating_add(1);
+        Ok(())
+    }
+
+    fn apply_runtime_option(
+        &mut self,
+        args: &[String],
+        idx: &mut usize,
+        flag: &str,
+    ) -> Result<(), String> {
+        let Some(opts) = self.options.as_mut() else {
+            return Err(format!("unknown flag {flag:?}"));
+        };
+        if flag == "--disable-mcp" {
+            opts.mcp_enabled = false;
+            *idx = idx.saturating_add(1);
+            return Ok(());
+        }
+        let val = take_arg_val(args, idx, flag)?;
+        match flag {
+            "--auth-token" => opts.auth.add_static_token(&val),
+            "--oauth-secret" => opts.auth.oauth_hs256_secret = Some(val.into_bytes()),
+            "--oauth-issuer" => opts.auth.oauth_issuer = Some(val),
+            "--oauth-audience" => opts.auth.oauth_audience = Some(val),
+            "--oauth-client" => {
+                let Some((cid, csec)) = val.split_once(':') else {
+                    return Err("invalid --oauth-client (expected <ID:SECRET>)".to_owned());
+                };
+                if cid.is_empty() || csec.is_empty() {
+                    return Err("invalid --oauth-client (empty id or secret)".to_owned());
+                }
+                opts.auth.add_oauth_client(cid, csec);
+            }
+            "--codec" => opts.codec_preference = CodecPreference::parse(&val)?,
+            "--state-dir" => opts.state_dir = Some(PathBuf::from(val)),
+            other => return Err(format!("unknown option flag {other:?}")),
+        }
         Ok(())
     }
 
@@ -290,13 +336,37 @@ impl ServeParseBuilder {
 /// # Errors
 /// Returns [`SERVE_USAGE`] when `--help`/`-h` is requested, or a descriptive error for invalid flags/values.
 pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
-    let mut b = ServeParseBuilder::default();
+    parse_serve_args_inner(args, None).map(|(cfg, _)| cfg)
+}
+
+/// Parse command-line arguments together with extended auth/hub/codec [`ServeOptions`].
+///
+/// # Errors
+/// Returns [`SERVE_USAGE`] when `--help`/`-h` is requested, or a descriptive error for invalid flags/values.
+pub fn parse_serve_args_with_options(
+    args: &[String],
+) -> Result<(ServeConfig, ServeOptions), String> {
+    parse_serve_args_inner(args, Some(ServeOptions::from_env()))
+}
+
+fn parse_serve_args_inner(
+    args: &[String],
+    initial_opts: Option<ServeOptions>,
+) -> Result<(ServeConfig, ServeOptions), String> {
+    let mut b = ServeParseBuilder {
+        options: initial_opts,
+        ..ServeParseBuilder::default()
+    };
     let mut idx = 0_usize;
     while let Some(arg) = args.get(idx).cloned() {
         b.apply(args, &mut idx, &arg)?;
     }
 
     let control = b.finish_control()?;
+    let mut options = b.options.unwrap_or_default();
+    if options.state_dir.is_none() {
+        options.state_dir = control.as_ref().map(|c| c.state_dir.clone());
+    }
     let cfg = ServeConfig {
         display_socket: b
             .display_socket
@@ -314,7 +384,7 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
         control,
     };
     cfg.validate()?;
-    Ok(cfg)
+    Ok((cfg, options))
 }
 
 #[cfg(test)]

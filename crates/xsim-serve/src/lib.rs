@@ -1,14 +1,37 @@
-#![forbid(unsafe_code)]
-//! Headless `serve-sim` AVCC `H.264` / `MJPEG` video, `PNG` capture, and binary `WebSocket` HID contract (ADR-0003).
+//! Headless `serve-sim` AVCC `H.264` / `MJPEG` video, `Opus` audio, `PNG` capture, web hub, HTTP `MCP`, and binary `WebSocket` HID contract (ADR-0003).
 
+#[forbid(unsafe_code)]
 pub mod audio;
+#[forbid(unsafe_code)]
+pub mod auth;
+#[expect(
+    unsafe_code,
+    reason = "runtime dlopen codec FFI for NVENC, VA-API, OpenH264, Opus, and libjpeg"
+)]
+pub mod codec_ffi;
+#[forbid(unsafe_code)]
 pub mod config;
+#[forbid(unsafe_code)]
 pub mod encode;
+#[forbid(unsafe_code)]
 pub mod frame_store;
+#[forbid(unsafe_code)]
 pub mod http;
+#[forbid(unsafe_code)]
+pub mod hub;
+#[forbid(unsafe_code)]
 pub mod ingest;
+#[forbid(unsafe_code)]
 pub mod input;
+#[forbid(unsafe_code)]
+pub mod jpeg;
+#[forbid(unsafe_code)]
+pub mod mcp;
+#[forbid(unsafe_code)]
+pub mod opus_ogg;
+#[forbid(unsafe_code)]
 pub mod server;
+#[forbid(unsafe_code)]
 pub mod websocket;
 
 use std::fmt;

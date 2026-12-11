@@ -28,6 +28,8 @@ pub const XSIM_FRAME_RGBA: u32 = 0x5247_4241;
 pub const XSIM_FRAME_FLAG_DIAGNOSTIC: u32 = 1;
 /// Shared-memory ring flag bit in `XSSF` v2 headers.
 pub const XSIM_FRAME_FLAG_SHM_RING: u32 = 2;
+/// Display ID flag bit in `XSSF` v1/v2 headers (`(flags >> 16) & 0xff`).
+pub const XSIM_FRAME_FLAG_DISPLAY_ID: u32 = 4;
 /// Maximum supported framebuffer width or height.
 pub const XSIM_FRAME_MAX_DIMENSION: u32 = 16_384;
 /// Maximum single-frame payload bytes (`128 MiB`).
@@ -39,6 +41,8 @@ pub const XSIM_FRAME_SHM_MAGIC: u32 = 0x5246_5358;
 pub const XSIM_FRAME_SHM_VERSION: u32 = 1;
 /// Byte size of the `XSFR` header.
 pub const XSIM_FRAME_SHM_HEADER_SIZE: usize = 64;
+/// Byte offset of `display_id: u32` inside the 64-byte `XSFR` header.
+pub const XSIM_FRAME_SHM_DISPLAY_ID_OFFSET: usize = 60;
 
 /// Decoded 48-byte `XSSF` display socket header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,17 +104,34 @@ impl XssfHeader {
             None
         }
     }
+
+    /// Return the logical display ID if `XSIM_FRAME_FLAG_DISPLAY_ID` is set in `flags`.
+    #[must_use]
+    pub const fn display_id(&self) -> Option<u32> {
+        if (self.flags & XSIM_FRAME_FLAG_DISPLAY_ID) != 0 {
+            Some((self.flags >> 16) & 0xff)
+        } else {
+            None
+        }
+    }
 }
 
 fn validate_xssf_version_and_flags(version: u32, flags: u32) -> Result<(), String> {
+    let display_mask = if (flags & XSIM_FRAME_FLAG_DISPLAY_ID) != 0 {
+        XSIM_FRAME_FLAG_DISPLAY_ID | (0xff << 16)
+    } else {
+        0
+    };
     match version {
         XSIM_FRAME_VERSION_INLINE => {
-            if (flags & !XSIM_FRAME_FLAG_DIAGNOSTIC) != 0 {
+            let allowed = XSIM_FRAME_FLAG_DIAGNOSTIC | display_mask;
+            if (flags & !allowed) != 0 {
                 return Err(format!("invalid XSSF v1 flags 0x{flags:x}"));
             }
         }
         XSIM_FRAME_VERSION_SHM => {
-            let allowed = XSIM_FRAME_FLAG_DIAGNOSTIC | XSIM_FRAME_FLAG_SHM_RING | (0xff << 8);
+            let allowed =
+                XSIM_FRAME_FLAG_DIAGNOSTIC | XSIM_FRAME_FLAG_SHM_RING | (0xff << 8) | display_mask;
             if (flags & XSIM_FRAME_FLAG_SHM_RING) == 0 || (flags & !allowed) != 0 {
                 return Err(format!("invalid XSSF v2 flags 0x{flags:x}"));
             }
@@ -211,6 +232,7 @@ pub fn run_ingest_loop(
 struct ShmRingHeaderCache {
     slot_count: u32,
     slot_capacity: u64,
+    display_id: u32,
 }
 
 impl ShmRingHeaderCache {
@@ -219,16 +241,19 @@ impl ShmRingHeaderCache {
         shm_path: &Path,
         slot: u32,
         payload_len: usize,
-    ) -> Result<u64, String> {
+    ) -> Result<(u64, u32), String> {
         let payload_u64 =
             u64::try_from(payload_len).map_err(|_| "payload length overflow".to_owned())?;
         if let Some(entry) = cache
             && slot < entry.slot_count
             && payload_u64 <= entry.slot_capacity
         {
-            return Ok(slot_byte_offset(slot, entry.slot_capacity));
+            return Ok((
+                slot_byte_offset(slot, entry.slot_capacity),
+                entry.display_id,
+            ));
         }
-        let (slot_count, slot_capacity) = read_xsfr_ring_geometry(shm_path)?;
+        let (slot_count, slot_capacity, display_id) = read_xsfr_ring_geometry(shm_path)?;
         if slot >= slot_count || payload_u64 > slot_capacity {
             return Err(format!(
                 "XSFR slot bounds failed slot={slot}/{slot_count} bytes={payload_u64}/{slot_capacity}"
@@ -237,8 +262,9 @@ impl ShmRingHeaderCache {
         *cache = Some(Self {
             slot_count,
             slot_capacity,
+            display_id,
         });
-        Ok(slot_byte_offset(slot, slot_capacity))
+        Ok((slot_byte_offset(slot, slot_capacity), display_id))
     }
 }
 
@@ -248,7 +274,7 @@ fn slot_byte_offset(slot: u32, slot_capacity: u64) -> u64 {
         .saturating_add(u64::from(slot).saturating_mul(slot_capacity))
 }
 
-fn read_xsfr_ring_geometry(shm_path: &Path) -> Result<(u32, u64), String> {
+fn read_xsfr_ring_geometry(shm_path: &Path) -> Result<(u32, u64, u32), String> {
     let file =
         File::open(shm_path).map_err(|e| format!("open {} failed: {e}", shm_path.display()))?;
     let mut ring_hdr = [0_u8; XSIM_FRAME_SHM_HEADER_SIZE];
@@ -259,6 +285,7 @@ fn read_xsfr_ring_geometry(shm_path: &Path) -> Result<(u32, u64), String> {
     let hdr_size = le_u32(&ring_hdr, 8)?;
     let slot_count = le_u32(&ring_hdr, 12)?;
     let slot_capacity = le_u64(&ring_hdr, 16)?;
+    let display_id = le_u32(&ring_hdr, XSIM_FRAME_SHM_DISPLAY_ID_OFFSET)?;
     if magic != XSIM_FRAME_SHM_MAGIC
         || version != XSIM_FRAME_SHM_VERSION
         || hdr_size != u32::try_from(XSIM_FRAME_SHM_HEADER_SIZE).unwrap_or(64)
@@ -267,7 +294,7 @@ fn read_xsfr_ring_geometry(shm_path: &Path) -> Result<(u32, u64), String> {
             "invalid XSFR header magic=0x{magic:08x} v={version}"
         ));
     }
-    Ok((slot_count, slot_capacity))
+    Ok((slot_count, slot_capacity, display_id))
 }
 
 fn handle_display_client(
@@ -320,48 +347,12 @@ fn ingest_one_display_frame(
         return false;
     };
     let transport = if let Some(slot) = hdr.shm_slot() {
-        let Ok(offset) = ShmRingHeaderCache::resolve_offset(hdr_cache, shm_path, slot, payload_len)
-        else {
-            return false;
-        };
-        let ingest_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-        store.publish_shm_slot(
-            ShmSlotMeta {
-                shm_path: shm_path.to_path_buf(),
-                offset,
-                payload_len,
-                seq: hdr.sequence,
-                width: hdr.width,
-                height: hdr.height,
-                bytes_per_row: hdr.bytes_per_row,
-                pixel_format: hdr.pixel_format,
-                received_at: Instant::now(),
-            },
-            ingest_us,
-        );
-        (FrameTransport::ShmRing, ingest_us)
+        publish_shm_frame(hdr_cache, shm_path, store, &hdr, slot, payload_len, t0)
     } else {
-        let mut buf = vec![0_u8; payload_len];
-        match read_exact_or_shutdown(stream, &mut buf, shutdown) {
-            Ok(true) => {
-                let ingest_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                store.publish(
-                    RawFrame {
-                        seq: hdr.sequence,
-                        width: hdr.width,
-                        height: hdr.height,
-                        bytes_per_row: hdr.bytes_per_row,
-                        pixel_format: hdr.pixel_format,
-                        transport: FrameTransport::Inline,
-                        received_at: Instant::now(),
-                        pixels: Arc::from(buf),
-                    },
-                    ingest_us,
-                );
-                (FrameTransport::Inline, ingest_us)
-            }
-            Ok(false) | Err(_) => return false,
-        }
+        publish_inline_frame(stream, store, shutdown, &hdr, payload_len, t0)
+    };
+    let Some(transport) = transport else {
+        return false;
     };
     if frame_trace {
         let mut out = io::stderr().lock();
@@ -379,6 +370,68 @@ fn ingest_one_display_frame(
     true
 }
 
+fn publish_shm_frame(
+    hdr_cache: &mut Option<ShmRingHeaderCache>,
+    shm_path: &Path,
+    store: &FrameStore,
+    hdr: &XssfHeader,
+    slot: u32,
+    payload_len: usize,
+    t0: Instant,
+) -> Option<(FrameTransport, u64)> {
+    let (offset, xsfr_display) =
+        ShmRingHeaderCache::resolve_offset(hdr_cache, shm_path, slot, payload_len).ok()?;
+    let display_id = hdr.display_id().unwrap_or(xsfr_display);
+    let ingest_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+    store.publish_shm_slot_display(
+        display_id,
+        ShmSlotMeta {
+            shm_path: shm_path.to_path_buf(),
+            offset,
+            payload_len,
+            seq: hdr.sequence,
+            width: hdr.width,
+            height: hdr.height,
+            bytes_per_row: hdr.bytes_per_row,
+            pixel_format: hdr.pixel_format,
+            received_at: Instant::now(),
+        },
+        ingest_us,
+    );
+    Some((FrameTransport::ShmRing, ingest_us))
+}
+
+fn publish_inline_frame(
+    stream: &mut UnixStream,
+    store: &FrameStore,
+    shutdown: &AtomicBool,
+    hdr: &XssfHeader,
+    payload_len: usize,
+    t0: Instant,
+) -> Option<(FrameTransport, u64)> {
+    let mut buf = vec![0_u8; payload_len];
+    if !matches!(read_exact_or_shutdown(stream, &mut buf, shutdown), Ok(true)) {
+        return None;
+    }
+    let display_id = hdr.display_id().unwrap_or(0);
+    let ingest_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+    store.publish_display(
+        display_id,
+        RawFrame {
+            seq: hdr.sequence,
+            width: hdr.width,
+            height: hdr.height,
+            bytes_per_row: hdr.bytes_per_row,
+            pixel_format: hdr.pixel_format,
+            transport: FrameTransport::Inline,
+            received_at: Instant::now(),
+            pixels: Arc::from(buf),
+        },
+        ingest_us,
+    );
+    Some((FrameTransport::Inline, ingest_us))
+}
+
 /// Read `payload_len` bytes from slot `slot` inside `frames.shm` (`XSFR` ring file).
 ///
 /// # Errors
@@ -388,7 +441,7 @@ pub fn read_shm_ring_payload(
     slot: u32,
     payload_len: usize,
 ) -> Result<Vec<u8>, String> {
-    let (slot_count, slot_capacity) = read_xsfr_ring_geometry(shm_path)?;
+    let (slot_count, slot_capacity, _disp) = read_xsfr_ring_geometry(shm_path)?;
     let payload_u64 =
         u64::try_from(payload_len).map_err(|_| "payload length overflow".to_owned())?;
     if slot >= slot_count || payload_u64 > slot_capacity {

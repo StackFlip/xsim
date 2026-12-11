@@ -1,0 +1,421 @@
+//! End-to-end Stage G tests for `xsim-serve`: zero-subprocess codecs, Ogg/Opus, multi-display, OAuth2/JWT, Hub, and HTTP MCP.
+
+use std::error::Error;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use xsim_serve::auth::{AuthConfig, ServeOptions};
+use xsim_serve::config::{
+    AudioBackendKind, LogVerbosity, ServeConfig, parse_serve_args_with_options,
+};
+use xsim_serve::frame_store::HealthReport;
+use xsim_serve::ingest::{
+    XSIM_FRAME_BGRA, XSIM_FRAME_FLAG_DISPLAY_ID, XSIM_FRAME_HEADER_SIZE, XSIM_FRAME_MAGIC,
+    XSIM_FRAME_VERSION_INLINE,
+};
+use xsim_serve::opus_ogg::OPUS_FRAME_SAMPLES;
+use xsim_serve::server::ServeHandle;
+use xsim_serve::websocket::{WsOpcode, read_ws_frame};
+use xsim_serve::{FRAME_HEADER_LEN, FrameHeader, VideoCodec};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let p = PathBuf::from(format!(
+        "/tmp/xsim-stage-g-serve-{tag}-{}-{n}",
+        std::process::id()
+    ));
+    drop(fs::remove_dir_all(&p));
+    fs::create_dir_all(&p)?;
+    Ok(p)
+}
+
+fn base_cfg(root: &Path, audio: bool) -> ServeConfig {
+    ServeConfig {
+        display_socket: root.join("display.sock"),
+        input_socket: root.join("input.sock"),
+        shm_path: None,
+        serve_socket: Some(root.join("serve.sock")),
+        http_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        ffmpeg_bin: PathBuf::from("/nonexistent-ffmpeg-never-used"),
+        verbosity: LogVerbosity::Quiet,
+        audio_socket: audio.then(|| root.join("audio.sock")),
+        audio_backend: AudioBackendKind::Null,
+        control: None,
+    }
+}
+
+fn send_inline_frame(
+    sock: &Path,
+    display_id: u32,
+    seq: u64,
+    w: u32,
+    h: u32,
+    fill: [u8; 4],
+) -> Result<(), Box<dyn Error>> {
+    let mut stream = UnixStream::connect(sock)?;
+    let bpr = w * 4;
+    let payload_len = usize::try_from(bpr * h)?;
+    let mut hdr = [0_u8; XSIM_FRAME_HEADER_SIZE];
+    let flags = if display_id == 0 {
+        0
+    } else {
+        XSIM_FRAME_FLAG_DISPLAY_ID | ((display_id & 0xff) << 16)
+    };
+    hdr[0..4].copy_from_slice(&XSIM_FRAME_MAGIC.to_le_bytes());
+    hdr[4..8].copy_from_slice(&XSIM_FRAME_VERSION_INLINE.to_le_bytes());
+    hdr[8..12].copy_from_slice(&48_u32.to_le_bytes());
+    hdr[12..16].copy_from_slice(&flags.to_le_bytes());
+    hdr[16..24].copy_from_slice(&seq.to_le_bytes());
+    hdr[24..28].copy_from_slice(&w.to_le_bytes());
+    hdr[28..32].copy_from_slice(&h.to_le_bytes());
+    hdr[32..36].copy_from_slice(&bpr.to_le_bytes());
+    hdr[36..40].copy_from_slice(&XSIM_FRAME_BGRA.to_le_bytes());
+    hdr[40..48].copy_from_slice(&(payload_len as u64).to_le_bytes());
+    stream.write_all(&hdr)?;
+    let mut pixels = Vec::with_capacity(payload_len);
+    for _ in 0..(w * h) {
+        pixels.extend_from_slice(&fill);
+    }
+    stream.write_all(&pixels)?;
+    stream.flush()?;
+    thread::sleep(Duration::from_millis(40));
+    Ok(())
+}
+
+fn http_req(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    hdrs: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), Box<dyn Error>> {
+    let mut tcp = TcpStream::connect(addr)?;
+    tcp.set_read_timeout(Some(Duration::from_secs(3)))?;
+    write!(
+        tcp,
+        "{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+    )?;
+    for (k, v) in hdrs {
+        write!(tcp, "{k}: {v}\r\n")?;
+    }
+    if !body.is_empty() {
+        write!(tcp, "Content-Length: {}\r\n", body.len())?;
+    }
+    write!(tcp, "\r\n")?;
+    if !body.is_empty() {
+        tcp.write_all(body)?;
+    }
+    tcp.flush()?;
+
+    let mut raw = Vec::new();
+    tcp.read_to_end(&mut raw)?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("missing HTTP header separator")?;
+    let head = String::from_utf8_lossy(raw.get(..split).ok_or("header slice bounds")?);
+    let status_tok = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .ok_or("missing HTTP status line")?;
+    let status = status_tok.parse::<u16>()?;
+    let body_bytes = raw.get(split + 4..).ok_or("body slice bounds")?.to_vec();
+    Ok((status, body_bytes))
+}
+
+fn verify_ws_h264_display1(addr: SocketAddr, jwt: &str) -> Result<(), Box<dyn Error>> {
+    let mut ws = TcpStream::connect(addr)?;
+    ws.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let req_ws = format!(
+        "GET /ws?video=h264&display_id=1&token={jwt} HTTP/1.1\r\n\
+         Host: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws.write_all(req_ws.as_bytes())?;
+    let mut ws_reader = BufReader::new(ws);
+    let mut hdr_line = String::new();
+    ws_reader.read_line(&mut hdr_line)?;
+    assert!(hdr_line.contains("101 Switching Protocols"));
+    loop {
+        let mut line = String::new();
+        ws_reader.read_line(&mut line)?;
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+    }
+    let frame_ws = read_ws_frame(&mut ws_reader, 1024 * 1024)?;
+    assert_eq!(frame_ws.opcode, WsOpcode::Binary);
+    let hdr_bytes = frame_ws
+        .payload
+        .get(..FRAME_HEADER_LEN)
+        .ok_or("missing XSF0 header")?;
+    let fh = FrameHeader::decode(hdr_bytes)?;
+    assert_eq!(fh.codec, VideoCodec::AvccH264);
+    assert_eq!((fh.width, fh.height), (64, 64));
+    assert!(fh.payload_len > 8);
+    Ok(())
+}
+
+fn verify_hub_oauth_and_mcp(addr: SocketAddr) -> Result<String, Box<dyn Error>> {
+    let (st_hub, html) = http_req(addr, "GET", "/hub", &[], &[])?;
+    assert_eq!(st_hub, 200);
+    assert!(String::from_utf8_lossy(&html).contains("xsim Fleet Hub"));
+
+    let (st_unauth, _) = http_req(addr, "GET", "/devices", &[], &[])?;
+    assert_eq!(st_unauth, 401);
+
+    let (st_tok, tok_body) = http_req(
+        addr,
+        "POST",
+        "/oauth/token",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        b"grant_type=client_credentials&client_id=tester&client_secret=secret-pw&scope=read+input+mcp",
+    )?;
+    assert_eq!(st_tok, 200);
+    let tok_json: serde_json::Value = serde_json::from_slice(&tok_body)?;
+    let jwt = tok_json
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing access_token")?
+        .to_owned();
+    let auth_hdr = format!("Bearer {jwt}");
+
+    let (st_ctrl, _) = http_req(
+        addr,
+        "POST",
+        "/control/shake",
+        &[("Authorization", &auth_hdr)],
+        b"{}",
+    )?;
+    assert_eq!(st_ctrl, 403);
+
+    let (st_devs, devs_body) = http_req(
+        addr,
+        "GET",
+        "/devices",
+        &[("Authorization", &auth_hdr)],
+        &[],
+    )?;
+    assert_eq!(st_devs, 200);
+    assert!(String::from_utf8_lossy(&devs_body).contains("OTHER-UDID"));
+
+    let (st_mcp, mcp_body) = http_req(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_hdr), ("Content-Type", "application/json")],
+        br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"xsim.screenshot","arguments":{"display_id":1}}}"#,
+    )?;
+    assert_eq!(st_mcp, 200);
+    assert!(String::from_utf8_lossy(&mcp_body).contains("image/png"));
+
+    let (st_bad_mcp, bad_mcp) = http_req(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_hdr), ("Content-Type", "application/json")],
+        br#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"xsim.tap","arguments":{"x_norm":1.5,"y_norm":0.5}}}"#,
+    )?;
+    assert_eq!(st_bad_mcp, 200);
+    assert!(String::from_utf8_lossy(&bad_mcp).contains(r#""isError":true"#));
+    Ok(jwt)
+}
+
+fn verify_multi_display_queries(addr: SocketAddr, jwt: &str) -> Result<(), Box<dyn Error>> {
+    let auth_hdr = format!("Bearer {jwt}");
+    let (st_disp, disp_body) = http_req(
+        addr,
+        "GET",
+        "/displays",
+        &[("Authorization", &auth_hdr)],
+        &[],
+    )?;
+    assert_eq!(st_disp, 200);
+    let disp_json: serde_json::Value = serde_json::from_slice(&disp_body)?;
+    let disp_len = disp_json.as_array().ok_or("displays not array")?.len();
+    assert_eq!(disp_len, 2);
+
+    let (st_shot1, png1) = http_req(
+        addr,
+        "GET",
+        "/screenshot.png?display_id=1",
+        &[("Authorization", &auth_hdr)],
+        &[],
+    )?;
+    assert_eq!(st_shot1, 200);
+    let dec = png::Decoder::new(std::io::Cursor::new(&png1)).read_info()?;
+    assert_eq!((dec.info().width, dec.info().height), (64, 64));
+
+    let (st_missing, _) = http_req(
+        addr,
+        "GET",
+        "/screenshot.png?display_id=9",
+        &[("Authorization", &auth_hdr)],
+        &[],
+    )?;
+    assert_eq!(st_missing, 404);
+    let (st_bad, _) = http_req(
+        addr,
+        "GET",
+        "/screenshot.png?display_id=bogus",
+        &[("Authorization", &auth_hdr)],
+        &[],
+    )?;
+    assert_eq!(st_bad, 400);
+
+    let (st_h, h_body) = http_req(addr, "GET", "/health?display_id=1", &[], &[])?;
+    assert_eq!(st_h, 200);
+    let rep: HealthReport = serde_json::from_slice(&h_body)?;
+    assert_eq!((rep.width, rep.height), (64, 64));
+    assert_eq!(rep.display_ids, vec![0, 1]);
+    assert!(rep.audio_opus_ready);
+    Ok(())
+}
+
+#[test]
+fn multi_display_routing_hub_oauth_mcp_and_in_process_ws_h264_e2e() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("e2e")?;
+    let leases = root.join("fleet").join("leases");
+    fs::create_dir_all(&leases)?;
+    fs::write(
+        leases.join("OTHER-UDID.json"),
+        r#"{"udid":"OTHER-UDID","device_name":"iPhone 17e Lab","mode":"Booted","lease_id":"lane-9"}"#,
+    )?;
+
+    let mut auth = AuthConfig {
+        oauth_hs256_secret: Some(b"stage-g-test-secret".to_vec()),
+        oauth_issuer: Some("xsim".to_owned()),
+        oauth_audience: Some("hub".to_owned()),
+        ..AuthConfig::default()
+    };
+    auth.add_oauth_client("tester", "secret-pw");
+    let opts = ServeOptions {
+        auth,
+        state_dir: Some(root.clone()),
+        ..ServeOptions::default()
+    };
+    let cfg = base_cfg(&root, true);
+    let handle = ServeHandle::start_with_options(&cfg, opts)?;
+    let addr = handle.bound_http_addr().ok_or("missing http addr")?;
+    thread::sleep(Duration::from_millis(50));
+
+    send_inline_frame(&cfg.display_socket, 0, 1, 32, 32, [10, 200, 10, 255])?;
+    send_inline_frame(&cfg.display_socket, 1, 2, 64, 64, [200, 50, 20, 255])?;
+
+    let jwt = verify_hub_oauth_and_mcp(addr)?;
+    verify_multi_display_queries(addr, &jwt)?;
+    verify_ws_h264_display1(addr, &jwt)?;
+
+    handle.shutdown();
+    drop(fs::remove_dir_all(&root));
+    Ok(())
+}
+
+#[test]
+fn audio_opus_http_endpoint_streams_ogg_opus_and_cli_parses_options() -> Result<(), Box<dyn Error>>
+{
+    let root = temp_dir("opus")?;
+    let cfg = base_cfg(&root, true);
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing http addr")?;
+    thread::sleep(Duration::from_millis(50));
+
+    let audio_sock = cfg.audio_socket.as_ref().ok_or("missing audio sock")?;
+    let mut audio_client = UnixStream::connect(audio_sock)?;
+    let mut xsa0 = [0_u8; 16];
+    xsa0[0..4].copy_from_slice(b"XSA0");
+    xsa0[4..8].copy_from_slice(&1_u32.to_le_bytes());
+    xsa0[8..12].copy_from_slice(&48_000_u32.to_le_bytes());
+    xsa0[12..14].copy_from_slice(&2_u16.to_le_bytes());
+    xsa0[14..16].copy_from_slice(&1_u16.to_le_bytes());
+    audio_client.write_all(&xsa0)?;
+
+    let mut http_aud = TcpStream::connect(addr)?;
+    http_aud.set_read_timeout(Some(Duration::from_secs(3)))?;
+    http_aud
+        .write_all(b"GET /audio.opus HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    http_aud.flush()?;
+    thread::sleep(Duration::from_millis(50));
+
+    let mut pcm = Vec::with_capacity(OPUS_FRAME_SAMPLES * 2 * 4);
+    for i in 0..(OPUS_FRAME_SAMPLES * 2) {
+        let v = if i % 2 == 0 { 0.2_f32 } else { -0.2_f32 };
+        pcm.extend_from_slice(&v.to_le_bytes());
+    }
+    audio_client.write_all(&u32::try_from(pcm.len())?.to_le_bytes())?;
+    audio_client.write_all(&pcm)?;
+    audio_client.flush()?;
+
+    let mut buf = [0_u8; 4096];
+    let mut got = Vec::new();
+    for _ in 0..10 {
+        let n = http_aud.read(&mut buf).unwrap_or(0);
+        if let Some(chunk) = buf.get(..n) {
+            got.extend_from_slice(chunk);
+        }
+        if got.windows(4).filter(|w| *w == b"OggS").count() >= 3 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(String::from_utf8_lossy(&got).contains("audio/ogg; codecs=opus"));
+    assert!(got.windows(8).any(|w| w == b"OpusHead"));
+    assert!(got.windows(8).any(|w| w == b"OpusTags"));
+    assert!(got.windows(4).filter(|w| *w == b"OggS").count() >= 3);
+
+    verify_cli_options_parsing()?;
+    drop(audio_client);
+    drop(http_aud);
+    handle.shutdown();
+    drop(fs::remove_dir_all(&root));
+    Ok(())
+}
+
+fn verify_cli_options_parsing() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = [
+        "--display-socket",
+        "/tmp/d.sock",
+        "--input-socket",
+        "/tmp/i.sock",
+        "--http-listen",
+        "127.0.0.1:0",
+        "--auth-token",
+        "tok123",
+        "--oauth-secret",
+        "sec456",
+        "--oauth-client",
+        "c1:s1",
+        "--codec",
+        "openh264",
+        "--disable-mcp",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let (_parsed_cfg, opts) = parse_serve_args_with_options(&args)?;
+    assert!(opts.auth.is_enabled());
+    assert!(!opts.mcp_enabled);
+    assert!(
+        parse_serve_args_with_options(&[
+            "--display-socket".to_owned(),
+            "/tmp/d.sock".to_owned(),
+            "--input-socket".to_owned(),
+            "/tmp/i.sock".to_owned(),
+            "--http-listen".to_owned(),
+            "127.0.0.1:0".to_owned(),
+            "--codec".to_owned(),
+            "invalid-codec".to_owned(),
+        ])
+        .is_err()
+    );
+    Ok(())
+}

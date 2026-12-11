@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -14,17 +14,23 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::audio::AudioServer;
+use crate::auth::{
+    AuthDecision, ServeOptions, authorize_request, handle_oauth_token_request, now_unix_secs,
+    percent_decode,
+};
 use crate::config::SimctlControlConfig;
-
 use crate::encode::{H264StreamEncoder, encode_bgra_to_jpeg, encode_bgra_to_png};
 use crate::frame_store::FrameStore;
+use crate::hub::{HUB_HTML, SelfHubDescriptor, discover_fleet_devices};
 use crate::input::InputForwarder;
+use crate::mcp::{McpDispatchCtx, handle_mcp_http};
+use crate::opus_ogg::{OggOpusStreamer, opus_available};
 use crate::websocket::{WsOpcode, compute_ws_accept, read_ws_frame, write_ws_frame};
 use crate::{FrameHeader, InputEvent, VideoCodec};
 
 const MAX_HEADER_LINES: usize = 64;
 const MAX_LINE_BYTES: usize = 8192;
-const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
 const WAIT_TICK: Duration = Duration::from_millis(250);
 
 /// Bidirectional byte stream abstraction unifying `TCP` and `AF_UNIX` listeners.
@@ -85,6 +91,8 @@ pub struct ServeCtx {
     pub shutdown: Arc<AtomicBool>,
     pub ffmpeg_bin: Arc<Path>,
     pub control: Option<SimctlControlConfig>,
+    pub options: ServeOptions,
+    pub http_addr: Option<SocketAddr>,
 }
 
 /// Accept `TCP` HTTP/WebSocket clients until `shutdown`.
@@ -203,6 +211,9 @@ fn serve_stream(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
         let Ok(Some(req)) = parse_http_request(&mut reader) else {
             return;
         };
+        if !check_request_auth(&mut *writer, &req, ctx, wants_keep_alive(&req)) {
+            return;
+        }
         if req.method == "GET" && req.path == "/ws" {
             handle_websocket(reader, writer, &req, ctx);
             return;
@@ -212,6 +223,48 @@ fn serve_stream(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
             return;
         }
         handled = handled.saturating_add(1);
+    }
+}
+
+fn check_request_auth(
+    writer: &mut dyn Write,
+    req: &HttpRequest,
+    ctx: &ServeCtx,
+    keep_alive: bool,
+) -> bool {
+    let qtok = query_param(&req.query, "token").map(percent_decode);
+    match authorize_request(
+        &ctx.options.auth,
+        &req.method,
+        &req.path,
+        &req.headers,
+        qtok.as_deref(),
+        now_unix_secs(),
+    ) {
+        AuthDecision::Allow(_) => true,
+        AuthDecision::Unauthorized(detail) => {
+            let body = serde_json::json!({ "error": "unauthorized", "detail": detail }).to_string();
+            let conn = if keep_alive { "keep-alive" } else { "close" };
+            let hdr = format!(
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"xsim-serve\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
+                body.len()
+            );
+            let _ok = writer.write_all(hdr.as_bytes()).is_ok()
+                && writer.write_all(body.as_bytes()).is_ok()
+                && writer.flush().is_ok();
+            false
+        }
+        AuthDecision::Forbidden(detail) => {
+            let body = serde_json::json!({ "error": "forbidden", "detail": detail }).to_string();
+            let _ok = write_http_bytes_mode(
+                writer,
+                "403 Forbidden",
+                "application/json",
+                body.as_bytes(),
+                keep_alive,
+            );
+            false
+        }
     }
 }
 
@@ -254,7 +307,7 @@ fn wants_keep_alive(req: &HttpRequest) -> bool {
         (req.method.as_str(), req.path.as_str()),
         (
             "GET",
-            "/audio.pcm" | "/stream.mjpeg" | "/stream.xsf0" | "/ws"
+            "/audio.pcm" | "/audio.opus" | "/stream.mjpeg" | "/stream.xsf0" | "/ws"
         ) | ("POST", "/shutdown")
     );
     if closes_stream {
@@ -274,29 +327,35 @@ fn dispatch_non_ws_request(
 ) -> bool {
     let mut resp = HttpResponder { writer, keep_alive };
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/health") => {
-            let (ac, af, ab) = ctx.audio.as_ref().map_or((false, 0, None), |srv| {
-                let h = srv.health();
-                (h.connected, h.frames_received, Some(h.backend.to_owned()))
-            });
-            resp.json_ok(
-                &ctx.store
-                    .health_with_audio(ctx.input.is_connected(), ac, af, ab),
-            )
+        ("GET", "/" | "/hub") => {
+            resp.bytes("200 OK", "text/html; charset=utf-8", HUB_HTML.as_bytes())
         }
+        ("GET", "/devices") => {
+            let list =
+                discover_fleet_devices(ctx.options.state_dir.as_deref(), &self_hub_desc(ctx));
+            resp.json_ok(&list)
+        }
+        ("GET", "/displays") => resp.json_ok(&ctx.store.displays()),
+        ("GET", "/health") => handle_health(&mut resp, req, ctx),
         ("GET", "/audio.pcm") => {
             handle_audio_pcm_stream(resp.writer, ctx);
             false
         }
-        ("GET", "/screenshot.png") => handle_screenshot(&mut resp, ctx),
+        ("GET", "/audio.opus") => {
+            handle_audio_opus_stream(resp.writer, ctx);
+            false
+        }
+        ("GET", "/screenshot.png") => handle_screenshot(&mut resp, req, ctx),
         ("GET", "/stream.mjpeg") => {
-            handle_mjpeg_stream(resp.writer, ctx);
+            handle_mjpeg_stream(resp.writer, req, ctx);
             false
         }
         ("GET", "/stream.xsf0") => {
             handle_xsf0_stream(resp.writer, req, ctx);
             false
         }
+        ("POST", "/oauth/token") => handle_oauth_token(&mut resp, req, ctx),
+        ("POST", "/mcp") => handle_mcp_route(&mut resp, req, ctx),
         ("POST", "/input") => handle_post_input(&mut resp, &req.body, ctx),
         ("POST", "/control/shake") => handle_control_shake(&mut resp, ctx),
         ("POST", "/control/orientation") => handle_control_orientation(&mut resp, &req.body, ctx),
@@ -307,14 +366,116 @@ fn dispatch_non_ws_request(
     }
 }
 
-fn handle_screenshot(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
-    let Some(frame) = ctx.store.latest() else {
+fn handle_health(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx) -> bool {
+    let Ok(display_id) = parse_display_id(&req.query) else {
         return resp.json_status(
-            "503 Service Unavailable",
+            "400 Bad Request",
             &ErrorResp {
-                error: "no_frame_yet",
+                error: "invalid_display_id",
             },
         );
+    };
+    let (ac, af, ab) = ctx.audio.as_ref().map_or((false, 0, None), |srv| {
+        let h = srv.health();
+        (h.connected, h.frames_received, Some(h.backend.to_owned()))
+    });
+    resp.json_ok(&ctx.store.health_for_display(
+        display_id,
+        ctx.input.is_connected(),
+        ac,
+        af,
+        ab,
+        opus_available(),
+    ))
+}
+
+fn handle_oauth_token(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx) -> bool {
+    let ctype = req.headers.get("content-type").map(String::as_str);
+    let (status, json_body) =
+        handle_oauth_token_request(&ctx.options.auth, &req.body, ctype, now_unix_secs());
+    resp.bytes(
+        http_status_line(status),
+        "application/json",
+        json_body.as_bytes(),
+    )
+}
+
+fn handle_mcp_route(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx) -> bool {
+    if !ctx.options.mcp_enabled {
+        return resp.json_status(
+            "404 Not Found",
+            &ErrorResp {
+                error: "mcp_disabled",
+            },
+        );
+    }
+    let mcp_ctx = McpDispatchCtx {
+        store: &ctx.store,
+        input: &ctx.input,
+        audio: ctx.audio.as_deref(),
+        state_dir: ctx.options.state_dir.as_deref(),
+        self_desc: self_hub_desc(ctx),
+        control: ctx.control.as_ref(),
+    };
+    let (status, json_body) = handle_mcp_http(&mcp_ctx, &req.body);
+    resp.bytes(
+        http_status_line(status),
+        "application/json",
+        json_body.as_bytes(),
+    )
+}
+
+fn self_hub_desc(ctx: &ServeCtx) -> SelfHubDescriptor {
+    let udid = ctx
+        .control
+        .as_ref()
+        .map_or_else(|| "local-sim".to_owned(), |c| c.udid.clone());
+    let display_ids: Vec<u32> = ctx
+        .store
+        .displays()
+        .into_iter()
+        .map(|d| d.display_id)
+        .collect();
+    SelfHubDescriptor {
+        udid: udid.clone(),
+        name: udid,
+        http_addr: ctx.http_addr,
+        display_ids: if display_ids.is_empty() {
+            vec![0]
+        } else {
+            display_ids
+        },
+    }
+}
+
+const fn http_status_line(code: u16) -> &'static str {
+    match code {
+        202 => "202 Accepted",
+        400 => "400 Bad Request",
+        401 => "401 Unauthorized",
+        413 => "413 Payload Too Large",
+        500 => "500 Internal Server Error",
+        503 => "503 Service Unavailable",
+        _ => "200 OK",
+    }
+}
+
+fn handle_screenshot(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx) -> bool {
+    let Ok(display_id) = parse_display_id(&req.query) else {
+        return resp.json_status(
+            "400 Bad Request",
+            &ErrorResp {
+                error: "invalid_display_id",
+            },
+        );
+    };
+    let Some(frame) = ctx.store.latest_for_display(display_id) else {
+        let (status, err) = if display_id == 0 {
+            ("503 Service Unavailable", "no_frame_yet")
+        } else {
+            ("404 Not Found", "display_not_found")
+        };
+        return resp.json_status(status, &ErrorResp { error: err });
     };
     let Ok(png_bytes) = encode_bgra_to_png(&frame) else {
         return resp.json_status(
@@ -447,6 +608,23 @@ fn handle_post_clipboard(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeC
     }
 }
 
+pub(crate) fn run_clipboard_paste(control: Option<&SimctlControlConfig>) -> Result<String, String> {
+    let ctrl = control.ok_or_else(|| "simctl control unconfigured".to_owned())?;
+    let bytes = run_simctl_control(ctrl, &["pbpaste", &ctrl.udid], None)
+        .map_err(|(_, msg)| msg.to_owned())?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) fn run_clipboard_copy(
+    control: Option<&SimctlControlConfig>,
+    text: &str,
+) -> Result<(), String> {
+    let ctrl = control.ok_or_else(|| "simctl control unconfigured".to_owned())?;
+    let _out = run_simctl_control(ctrl, &["pbcopy", &ctrl.udid], Some(text.as_bytes()))
+        .map_err(|(_, msg)| msg.to_owned())?;
+    Ok(())
+}
+
 fn run_simctl_control(
     ctrl: &SimctlControlConfig,
     sub_args: &[&str],
@@ -538,7 +716,70 @@ fn handle_audio_pcm_stream(writer: &mut dyn Write, ctx: &ServeCtx) {
     }
 }
 
-fn handle_mjpeg_stream(writer: &mut dyn Write, ctx: &ServeCtx) {
+fn handle_audio_opus_stream(writer: &mut dyn Write, ctx: &ServeCtx) {
+    let Some(audio) = ctx.audio.as_ref() else {
+        write_json_status(
+            writer,
+            "503 Service Unavailable",
+            &ErrorResp {
+                error: "audio_unconfigured",
+            },
+        );
+        return;
+    };
+    let Ok(mut ogg) = OggOpusStreamer::try_new(0x7873_696d) else {
+        write_json_status(
+            writer,
+            "503 Service Unavailable",
+            &ErrorResp {
+                error: "libopus_unavailable",
+            },
+        );
+        return;
+    };
+    let rx = audio.subscribe();
+    let hdr = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: audio/ogg; codecs=opus\r\n",
+        "Cache-Control: no-cache\r\n",
+        "Connection: close\r\n\r\n"
+    );
+    let init_pages = ogg.take_stream_headers();
+    if writer.write_all(hdr.as_bytes()).is_err()
+        || writer.write_all(&init_pages).is_err()
+        || writer.flush().is_err()
+    {
+        return;
+    }
+    while !ctx.shutdown.load(Ordering::Relaxed) {
+        match rx.recv_timeout(WAIT_TICK) {
+            Ok(chunk) => {
+                let Ok(pages) = ogg.push_f32le_pcm(&chunk) else {
+                    continue;
+                };
+                if !pages.is_empty()
+                    && (writer.write_all(&pages).is_err() || writer.flush().is_err())
+                {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn handle_mjpeg_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx) {
+    let Ok(display_id) = parse_display_id(&req.query) else {
+        write_json_status(
+            writer,
+            "400 Bad Request",
+            &ErrorResp {
+                error: "invalid_display_id",
+            },
+        );
+        return;
+    };
     let hdr = concat!(
         "HTTP/1.1 200 OK\r\n",
         "Content-Type: multipart/x-mixed-replace; boundary=xsimframe\r\n",
@@ -550,7 +791,10 @@ fn handle_mjpeg_stream(writer: &mut dyn Write, ctx: &ServeCtx) {
     }
     let mut last_seq = 0_u64;
     while !ctx.shutdown.load(Ordering::Relaxed) {
-        let Some(frame) = ctx.store.wait_next(last_seq, WAIT_TICK) else {
+        let Some(frame) = ctx
+            .store
+            .wait_next_for_display(display_id, last_seq, WAIT_TICK)
+        else {
             continue;
         };
         last_seq = frame.seq;
@@ -572,6 +816,16 @@ fn handle_mjpeg_stream(writer: &mut dyn Write, ctx: &ServeCtx) {
 }
 
 fn handle_xsf0_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx) {
+    let Ok(display_id) = parse_display_id(&req.query) else {
+        write_json_status(
+            writer,
+            "400 Bad Request",
+            &ErrorResp {
+                error: "invalid_display_id",
+            },
+        );
+        return;
+    };
     let Some(codec) = parse_video_codec(&req.query, "codec", VideoCodec::Mjpeg) else {
         write_json_status(
             writer,
@@ -592,10 +846,13 @@ fn handle_xsf0_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx)
         return;
     }
     let mut h264 = (codec == VideoCodec::AvccH264)
-        .then(|| H264StreamEncoder::new(ctx.ffmpeg_bin.to_path_buf()));
+        .then(|| H264StreamEncoder::with_preference(ctx.options.codec_preference));
     let mut last_seq = 0_u64;
     while !ctx.shutdown.load(Ordering::Relaxed) {
-        let Some(frame) = ctx.store.wait_next(last_seq, WAIT_TICK) else {
+        let Some(frame) = ctx
+            .store
+            .wait_next_for_display(display_id, last_seq, WAIT_TICK)
+        else {
             continue;
         };
         last_seq = frame.seq;
@@ -614,6 +871,16 @@ fn handle_websocket(
     req: &HttpRequest,
     ctx: &ServeCtx,
 ) {
+    let Ok(display_id) = parse_display_id(&req.query) else {
+        write_json_status(
+            &mut writer,
+            "400 Bad Request",
+            &ErrorResp {
+                error: "invalid_display_id",
+            },
+        );
+        return;
+    };
     let Some(sec_key) = req.headers.get("sec-websocket-key") else {
         write_json_status(
             &mut writer,
@@ -663,7 +930,7 @@ fn handle_websocket(
         let ctx_c = ctx.clone();
         let w_c = Arc::clone(&writer_shared);
         let stop_c = Arc::clone(&ws_stop);
-        thread::spawn(move || ws_video_loop(&w_c, codec, &ctx_c, &stop_c))
+        thread::spawn(move || ws_video_loop(&w_c, codec, display_id, &ctx_c, &stop_c))
     });
 
     ws_input_loop(&mut reader, &writer_shared, ctx, &ws_stop);
@@ -676,14 +943,18 @@ fn handle_websocket(
 fn ws_video_loop(
     writer: &Mutex<Box<dyn BidirStream>>,
     codec: VideoCodec,
+    display_id: u32,
     ctx: &ServeCtx,
     ws_stop: &AtomicBool,
 ) {
     let mut h264 = (codec == VideoCodec::AvccH264)
-        .then(|| H264StreamEncoder::new(ctx.ffmpeg_bin.to_path_buf()));
+        .then(|| H264StreamEncoder::with_preference(ctx.options.codec_preference));
     let mut last_seq = 0_u64;
     while !ws_stop.load(Ordering::Relaxed) && !ctx.shutdown.load(Ordering::Relaxed) {
-        let Some(frame) = ctx.store.wait_next(last_seq, WAIT_TICK) else {
+        let Some(frame) = ctx
+            .store
+            .wait_next_for_display(display_id, last_seq, WAIT_TICK)
+        else {
             continue;
         };
         last_seq = frame.seq;
@@ -773,6 +1044,13 @@ fn parse_video_codec(query: &str, key: &str, default_codec: VideoCodec) -> Optio
         Some("mjpeg") => Some(VideoCodec::Mjpeg),
         Some("h264") => Some(VideoCodec::AvccH264),
         Some(_) => None,
+    }
+}
+
+fn parse_display_id(query: &str) -> Result<u32, &'static str> {
+    match query_param(query, "display_id") {
+        None | Some("") => Ok(0),
+        Some(raw) => raw.parse::<u32>().map_err(|_| "invalid_display_id"),
     }
 }
 
