@@ -1097,7 +1097,7 @@ fn build_present_payload(w: u32, h: u32, stride: u32, rect: [u32; 4]) -> Vec<u8>
 
 fn verify_shm_ring_doorbell_and_patch(
     listener: &std::os::unix::net::UnixListener,
-    shm_path: &std::path::Path,
+    shm_path: &Path,
 ) {
     use std::io::Read;
     let (mut conn, _) = listener.accept().expect("accept doorbell");
@@ -1358,11 +1358,11 @@ fn live_lavapipe_lock_free_surface_delete_and_detach() {
     );
     drop(surfaces);
     let surfaces_for_drop = host.surfaces_handle();
-    let detached = host.detach_process(pref).expect("detach process");
+    let (detached, delta) = host.detach_process(pref).expect("detach process");
     let (tex_idx, samp_idx) =
         VulkanHost::drain_and_drop_process(detached, pref, &surfaces_for_drop);
     drop(surfaces_for_drop);
-    host.finish_release_process(tex_idx, samp_idx);
+    host.finish_release_process(tex_idx, samp_idx, delta);
     assert!(host.shutdown());
 }
 
@@ -2255,4 +2255,146 @@ fn live_hardware_host_import_memfd_when_available() {
         .expect("prepare");
     assert!(host.release_process(pref));
     assert!(host.shutdown());
+}
+
+fn open_quota_lavapipe_host(
+    shm: Option<PathBuf>,
+    sock: Option<PathBuf>,
+    quota: ClientQuotaConfig,
+) -> VulkanHost {
+    let probe = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("probe");
+    let uuid =
+        crate::config::parse_device_uuid(&probe.device_summary().device_uuid).expect("parse uuid");
+    assert!(probe.shutdown());
+    assert!(
+        VulkanHost::open_for_uuid(
+            None,
+            BackendPreference::Lavapipe,
+            Some([0xfe; 16]),
+            2,
+            quota,
+            None,
+            None,
+            false,
+        )
+        .is_err()
+    );
+    VulkanHost::open_for_uuid(
+        None,
+        BackendPreference::Lavapipe,
+        Some(uuid),
+        2,
+        quota,
+        shm,
+        sock,
+        false,
+    )
+    .expect("open_for_uuid")
+}
+
+#[test]
+fn live_lavapipe_uuid_filtering_and_client_scope_quotas() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let quota = ClientQuotaConfig {
+        clients: 2,
+        textures_per_client: 2,
+        buffers_per_client: 1,
+        vram_bytes_per_client: 8192,
+        host_imports_per_client: 1,
+        in_flight_per_client: 2,
+    };
+    let mut host = open_quota_lavapipe_host(None, None, quota);
+    let pref1 = host.new_process_with_scope(0xAA01).expect("scope1");
+    let pref2 = host.new_process_with_scope(0xAA02).expect("scope2");
+    assert!(host.new_process_with_scope(0xAA03).is_err());
+
+    let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
+    let (t1, _, _, _) = host.new_texture(pref1, &tex_raw, true, 42).expect("t1");
+    let (t2, _, _, _) = host.new_texture(pref2, &tex_raw, true, 42).expect("t2");
+    assert_ne!((t1, pref1), (t2, pref2));
+    assert!(
+        host.surfaces_handle()
+            .lock()
+            .unwrap()
+            .resolve_present_source_scoped(0xAA01, 42)
+            .is_some()
+    );
+    assert!(
+        host.surfaces_handle()
+            .lock()
+            .unwrap()
+            .resolve_present_source_scoped(0xAA02, 42)
+            .is_some()
+    );
+
+    let (b1, _) = host
+        .new_buffer(pref1, 128, 0, 0, None, &[7u8; 4])
+        .expect("b1");
+    assert_eq!(host.client_usage(0xAA01).buffers, 1);
+    assert!(host.new_buffer(pref1, 128, 0, 0, None, &[8u8; 4]).is_err());
+    assert!(
+        host.delete_object(pref1, 1000, u64::from(b1))
+            .expect("del b1")
+    );
+    assert_eq!(host.client_usage(0xAA01).buffers, 0);
+    assert!(host.new_buffer(pref1, 128, 0, 0, None, &[9u8; 4]).is_ok());
+
+    assert!(host.release_process(pref1));
+    assert!(host.release_process(pref2));
+    assert_eq!(host.client_usage(0xAA01).active_processes, 0);
+    assert!(host.shutdown());
+}
+
+#[test]
+fn live_lavapipe_multi_display_present_and_dmabuf_routing() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let tmp_dir = PathBuf::from(format!("/tmp/xsim-gpud-multidisp-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&tmp_dir));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let shm_path = tmp_dir.join("frames.shm");
+    let mut host = open_quota_lavapipe_host(Some(shm_path), None, ClientQuotaConfig::default());
+    let pref = host.new_process_with_scope(77).expect("scope 77");
+    let q = host.new_command_queue(pref, 32).expect("queue");
+    let tex_raw = make_raw_texture_desc(2, 0x17, 80, 4, 4, 1, 0);
+    let (t0, _, _, _) = host.new_texture(pref, &tex_raw, true, 100).expect("t0");
+    let (t2, _, _, _) = host.new_texture(pref, &tex_raw, true, 101).expect("t2");
+    for (seq, tref) in [(1, t0), (2, t2)] {
+        let seg = build_test_segment_block(
+            0,
+            0,
+            0,
+            &build_test_render_pass_clear_cmd(tref, 4, 4, [0.1, 0.2, 0.3, 1.0]),
+        );
+        host.submit_command_buffer(pref, q, seq, 1, &pack_test_segments(&[seg]))
+            .expect("submit");
+    }
+    let arg2 = (u64::from(crate::display::XSIM_FRAME_BGRA) << 32) | 1;
+    let p0 = build_present_payload(4, 4, 16, [0, 0, 4, 4]);
+    let mut p2 = p0.clone();
+    p2.extend_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        host.present_iosurface_scoped(77, 100, 1, arg2, &p0)
+            .expect("disp0")
+            .1,
+        1
+    );
+    assert_eq!(
+        host.present_iosurface_scoped(77, 101, 2, arg2, &p2)
+            .expect("disp2")
+            .1,
+        1
+    );
+
+    let (_, d0) = host.export_presented_dmabuf_for(77, 0).expect("export d0");
+    let (_, d2) = host.export_presented_dmabuf_for(77, 2).expect("export d2");
+    assert_eq!(u64::from_le_bytes(d0[0..8].try_into().unwrap()), 1);
+    assert_eq!(u64::from_le_bytes(d2[0..8].try_into().unwrap()), 2);
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+    assert!(tmp_dir.join("frames.scope-77.2.shm").exists());
+    drop(std::fs::remove_dir_all(&tmp_dir));
 }

@@ -3,9 +3,12 @@
 
 pub mod fex;
 pub mod guest_abi;
+pub mod jetsam;
 pub mod manifest;
 pub mod multi_os;
 pub mod onboarding;
+pub mod pool;
+pub mod supervisor;
 
 pub use manifest::{
     BridgePathMeta, BridgesMeta, CONTAINER_BOOT_SCRIPT_MOUNT, CONTAINER_DYLD_CACHE_MOUNT,

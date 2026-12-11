@@ -9,7 +9,7 @@ pub(crate) mod tests;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -25,10 +25,13 @@ use metal2vulkan_runtime::{
 };
 
 pub(crate) use finisher::PipelineFinisher;
+#[cfg(test)]
+use state::ClientScopeUsage;
 use state::{
-    AsyncRenderPipeline, HostedBuffer, HostedComputePipeline, HostedFunction, HostedRenderPipeline,
-    HostedSampler, HostedTexture, InFlightSubmission, IndexPool, MAX_RENAME_BUFFER_BYTES,
-    RetiredBuffer, alloc_constexpr_samplers, hash_shmem_128, release_sampler_indices, wait_all_cbs,
+    AsyncRenderPipeline, ClientQuotaLedger, HostedBuffer, HostedComputePipeline, HostedFunction,
+    HostedRenderPipeline, HostedSampler, HostedTexture, InFlightSubmission, IndexPool,
+    MAX_RENAME_BUFFER_BYTES, RetiredBuffer, alloc_constexpr_samplers, estimate_texture_vram_bytes,
+    hash_shmem_128, release_sampler_indices, wait_all_cbs,
 };
 pub(crate) use state::{DeferredReleases, PresentedSurfaceRegistry, ProcessState, wait_verify_cb};
 
@@ -37,12 +40,19 @@ pub use decode::{
     decode_texture_descriptor, decode_texture_view_ex_req,
 };
 
-use crate::config::{BackendPreference, DeviceSummary, MAX_IN_FLIGHT_SUBMITS, VulkanBackend};
-use crate::display::DisplayPresenter;
+use crate::config::{
+    BackendPreference, ClientQuotaConfig, DeviceSummary, MAX_IN_FLIGHT_SUBMITS, VulkanBackend,
+    format_device_uuid,
+};
 #[cfg(test)]
 use crate::display::{DMABUF_DESC_LEN, PresentStats};
+use crate::display::{DisplayPresenter, DisplayRouter};
 use crate::protocol::MmapReadOnly;
 use crate::protocol::{MAX_RESP_PAYLOAD, MmapShared, WRITTEN_LAZY_GPU_BIT};
+use crate::udmabuf::{
+    ExternalImportMetrics, ExternalImportSnapshot, UDMABUF_DEV_PATH, VendorGpuClass,
+    VendorImportProfile, create_udmabuf_from_memfd, host_page_size,
+};
 use crate::wire::{slice_checked, u32_le};
 
 #[cfg(test)]
@@ -195,6 +205,7 @@ pub(crate) struct PreparedGetBytes {
 }
 
 pub(crate) struct PreparedReadbackIosurface {
+    client_scope: u64,
     iosurface_id: u32,
     texture: Texture,
     width: u32,
@@ -224,8 +235,22 @@ pub(crate) type CreatedTexture = (u32, TextureDescriptor, Option<u32>, TextureSh
 pub(crate) struct PreparedBufferAlloc {
     device: Device,
     host_import_enabled: Arc<AtomicBool>,
+    host_dmabuf_enabled: Arc<AtomicBool>,
     live_host_imports: Arc<AtomicUsize>,
+    vendor_profile: VendorImportProfile,
+    import_metrics: Arc<ExternalImportMetrics>,
     storage_mode: u64,
+    is_dmabuf_fd: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ClientQuotaDelta {
+    pub(crate) client_scope: u64,
+    pub(crate) buffers: usize,
+    pub(crate) textures: usize,
+    pub(crate) vram_bytes: u64,
+    pub(crate) host_imports: usize,
+    pub(crate) process_retired: bool,
 }
 
 pub(crate) struct PreparedTextureAlloc {
@@ -247,11 +272,12 @@ pub(crate) struct AllocatedDeviceTexture {
     pub(crate) unused_idx: Option<u32>,
 }
 
-/// Host `metal2vulkan-runtime` state backed by Vulkan (`NVIDIA` hardware or Mesa `lavapipe`).
+/// Host `metal2vulkan-runtime` state backed by Vulkan (`NVIDIA`, `AMD RADV`, `Intel ANV`, or Mesa `lavapipe`).
 pub struct VulkanHost {
     processes: BTreeMap<u64, ProcessState>,
+    client_quotas: ClientQuotaLedger,
     surfaces: Arc<Mutex<PresentedSurfaceRegistry>>,
-    display: Arc<Mutex<DisplayPresenter>>,
+    displays: Arc<DisplayRouter>,
     finisher: Arc<PipelineFinisher>,
     device: Device,
     instance: Instance,
@@ -261,10 +287,13 @@ pub struct VulkanHost {
     sampler_indices: Arc<Mutex<IndexPool>>,
     max_compute_workgroup_size: [u32; 3],
     summary: DeviceSummary,
+    vendor_profile: VendorImportProfile,
     max_in_flight: usize,
     next_process_ref: u64,
     host_import_enabled: Arc<AtomicBool>,
+    host_dmabuf_enabled: Arc<AtomicBool>,
     live_host_imports: Arc<AtomicUsize>,
+    import_metrics: Arc<ExternalImportMetrics>,
 }
 
 impl std::fmt::Debug for VulkanHost {
@@ -273,51 +302,118 @@ impl std::fmt::Debug for VulkanHost {
             .field("summary", &self.summary)
             .field("max_in_flight", &self.max_in_flight)
             .field("process_count", &self.processes.len())
+            .field("active_clients", &self.client_quotas.active_client_count())
             .finish_non_exhaustive()
     }
+}
+
+fn query_physical_device_uuid(
+    vk_instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    props: &vk::PhysicalDeviceProperties,
+) -> [u8; 16] {
+    if props.api_version >= vk::API_VERSION_1_1 {
+        let mut id_props = vk::PhysicalDeviceIDProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id_props);
+        // SAFETY: `physical` belongs to `vk_instance`, which supports Vulkan 1.1+.
+        unsafe { vk_instance.get_physical_device_properties2(physical, &mut props2) };
+        if id_props.device_uuid != [0u8; 16] {
+            return id_props.device_uuid;
+        }
+    }
+    let mut fallback = [0u8; 16];
+    fallback[0..4].copy_from_slice(&props.vendor_id.to_le_bytes());
+    fallback[4..8].copy_from_slice(&props.device_id.to_le_bytes());
+    fallback
+}
+
+fn evaluate_physical_candidate(
+    vk_instance: &ash::Instance,
+    physical: &PhysicalDevice,
+    pref: BackendPreference,
+    target_uuid: Option<[u8; 16]>,
+    rejects: &mut Vec<String>,
+) -> Option<(u8, vk::PhysicalDeviceProperties, [u8; 16])> {
+    // SAFETY: `physical` was enumerated from `vk_instance`.
+    let props = unsafe { vk_instance.get_physical_device_properties(physical.raw()) };
+    let dev_uuid = query_physical_device_uuid(vk_instance, physical.raw(), &props);
+    let name = props.device_name_as_c_str().map_or_else(
+        |_| "unknown".to_owned(),
+        |s| s.to_string_lossy().into_owned(),
+    );
+    if let Err(below) = physical.check() {
+        rejects.push(format!("{name}: below floor ({below})"));
+        return None;
+    }
+    if let Some(expected) = target_uuid
+        && dev_uuid != expected
+    {
+        rejects.push(format!(
+            "{name} (uuid={}) skipped by --device-uuid",
+            format_device_uuid(&dev_uuid)
+        ));
+        return None;
+    }
+    let Some(score) = score_physical_device(pref, props.device_type) else {
+        rejects.push(format!(
+            "{name} ({}) excluded by --backend {}",
+            device_type_label(props.device_type),
+            pref.as_str()
+        ));
+        return None;
+    };
+    Some((score, props, dev_uuid))
 }
 
 fn select_physical_device(
     instance: &Instance,
     physicals: Vec<PhysicalDevice>,
     pref: BackendPreference,
-) -> Result<(PhysicalDevice, vk::PhysicalDeviceProperties), String> {
+    target_uuid: Option<[u8; 16]>,
+) -> Result<(PhysicalDevice, vk::PhysicalDeviceProperties, [u8; 16]), String> {
     let (_, vk_instance) = instance.raw();
-    let mut best: Option<(u8, PhysicalDevice, vk::PhysicalDeviceProperties)> = None;
+    let mut best: Option<(u8, PhysicalDevice, vk::PhysicalDeviceProperties, [u8; 16])> = None;
     let mut rejects = Vec::new();
     for physical in physicals {
-        // SAFETY: `physical` was enumerated from `vk_instance`.
-        let props = unsafe { vk_instance.get_physical_device_properties(physical.raw()) };
-        let name = props.device_name_as_c_str().map_or_else(
-            |_| "unknown".to_owned(),
-            |s| s.to_string_lossy().into_owned(),
-        );
-        if let Err(below) = physical.check() {
-            rejects.push(format!("{name}: below floor ({below})"));
-            continue;
-        }
-        let Some(score) = score_physical_device(pref, props.device_type) else {
-            rejects.push(format!(
-                "{name} ({}) excluded by --backend {}",
-                device_type_label(props.device_type),
-                pref.as_str()
-            ));
-            continue;
-        };
-        if best
-            .as_ref()
-            .is_none_or(|(best_score, _, _)| score > *best_score)
+        if let Some((score, props, uuid)) =
+            evaluate_physical_candidate(vk_instance, &physical, pref, target_uuid, &mut rejects)
+            && best
+                .as_ref()
+                .is_none_or(|(best_score, _, _, _)| score > *best_score)
         {
-            best = Some((score, physical, props));
+            best = Some((score, physical, props, uuid));
         }
     }
-    best.map(|(_, phys, props)| (phys, props)).ok_or_else(|| {
-        format!(
-            "no Vulkan physical device matched --backend {}: {}",
-            pref.as_str(),
-            rejects.join("; ")
-        )
-    })
+    best.map(|(_, phys, props, uuid)| (phys, props, uuid))
+        .ok_or_else(|| {
+            format!(
+                "no Vulkan physical device matched --backend {}: {}",
+                pref.as_str(),
+                rejects.join("; ")
+            )
+        })
+}
+
+fn build_device_summary(props: &vk::PhysicalDeviceProperties, uuid: &[u8; 16]) -> DeviceSummary {
+    let raw_reg = (u64::from(props.vendor_id) << 32) | u64::from(props.device_id);
+    let registry_id = if raw_reg != 0 { raw_reg } else { 0x1_0000_0001 };
+    let backend = if props.device_type == vk::PhysicalDeviceType::CPU {
+        VulkanBackend::LavapipeMemfd
+    } else {
+        VulkanBackend::HardwareDmaBuf
+    };
+    DeviceSummary {
+        name: props.device_name_as_c_str().map_or_else(
+            |_| "unknown".to_owned(),
+            |s| s.to_string_lossy().into_owned(),
+        ),
+        device_type: device_type_label(props.device_type).to_owned(),
+        vendor_id: props.vendor_id,
+        device_id: props.device_id,
+        device_uuid: format_device_uuid(uuid),
+        registry_id,
+        backend,
+    }
 }
 
 impl VulkanHost {
@@ -347,10 +443,44 @@ impl VulkanHost {
     ///
     /// # Errors
     /// Returns an error if `max_in_flight` is invalid, no compatible Vulkan device exists, or device initialization fails.
+    #[cfg(test)]
     pub fn open_with_trace(
         cache_dir: Option<PathBuf>,
         backend_pref: BackendPreference,
         max_in_flight: u8,
+        shm_path: Option<PathBuf>,
+        display_socket: Option<PathBuf>,
+        trace_enabled: bool,
+    ) -> Result<Self, String> {
+        Self::open_for_uuid(
+            cache_dir,
+            backend_pref,
+            None,
+            max_in_flight,
+            ClientQuotaConfig {
+                in_flight_per_client: usize::from(max_in_flight),
+                ..ClientQuotaConfig::default()
+            },
+            shm_path,
+            display_socket,
+            trace_enabled,
+        )
+    }
+
+    /// Open a Vulkan device optionally filtered by `target_uuid` with per-client `quota` bounds.
+    ///
+    /// # Errors
+    /// Returns an error if `max_in_flight` is invalid, no compatible Vulkan device exists, or device initialization fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "daemon startup passes cache, backend, deviceUUID, queue depth, quota, display paths, and trace"
+    )]
+    pub fn open_for_uuid(
+        cache_dir: Option<PathBuf>,
+        backend_pref: BackendPreference,
+        target_uuid: Option<[u8; 16]>,
+        max_in_flight: u8,
+        quota: ClientQuotaConfig,
         shm_path: Option<PathBuf>,
         display_socket: Option<PathBuf>,
         trace_enabled: bool,
@@ -367,25 +497,10 @@ impl VulkanHost {
         if physicals.is_empty() {
             return Err("no Vulkan physical devices available".to_owned());
         }
-        let (physical, props) = select_physical_device(&instance, physicals, backend_pref)?;
-        let raw_reg = (u64::from(props.vendor_id) << 32) | u64::from(props.device_id);
-        let registry_id = if raw_reg != 0 { raw_reg } else { 0x1_0000_0001 };
-        let backend = if props.device_type == vk::PhysicalDeviceType::CPU {
-            VulkanBackend::LavapipeMemfd
-        } else {
-            VulkanBackend::HardwareDmaBuf
-        };
-        let summary = DeviceSummary {
-            name: props.device_name_as_c_str().map_or_else(
-                |_| "unknown".to_owned(),
-                |s| s.to_string_lossy().into_owned(),
-            ),
-            device_type: device_type_label(props.device_type).to_owned(),
-            vendor_id: props.vendor_id,
-            device_id: props.device_id,
-            registry_id,
-            backend,
-        };
+        let (physical, props, dev_uuid) =
+            select_physical_device(&instance, physicals, backend_pref, target_uuid)?;
+        let summary = build_device_summary(&props, &dev_uuid);
+        let is_cpu = props.device_type == vk::PhysicalDeviceType::CPU;
         let mut options = DeviceOptions::default();
         options.pipeline_cache_dir = cache_dir;
         let device =
@@ -396,32 +511,83 @@ impl VulkanHost {
         let sampler_grant = device
             .grant_indices(IndexClass::Sampler, 1, 3999)
             .map_err(|e| format!("grant_indices(Sampler) failed: {e}"))?;
-        let texture_indices = IndexPool::new(texture_grant);
-        let sampler_indices = Arc::new(Mutex::new(IndexPool::new(sampler_grant)));
-        let display = Arc::new(Mutex::new(DisplayPresenter::new(
+        let primary_display = Arc::new(Mutex::new(DisplayPresenter::new(
+            device.clone(),
+            shm_path.clone(),
+            display_socket.clone(),
+        )?));
+        let displays = Arc::new(DisplayRouter::new(
             device.clone(),
             shm_path,
             display_socket,
-        )?));
+            primary_display,
+        ));
+        let vendor_profile =
+            VendorGpuClass::from_vendor_id(props.vendor_id, is_cpu).import_profile(!is_cpu);
 
         Ok(Self {
             processes: BTreeMap::new(),
+            client_quotas: ClientQuotaLedger::new(quota),
             surfaces: Arc::new(Mutex::new(PresentedSurfaceRegistry::new())),
-            display,
+            displays,
             finisher: Arc::new(PipelineFinisher::new(trace_enabled)),
             device,
             instance,
             _texture_grant: texture_grant,
             _sampler_grant: sampler_grant,
-            texture_indices,
-            sampler_indices,
+            texture_indices: IndexPool::new(texture_grant),
+            sampler_indices: Arc::new(Mutex::new(IndexPool::new(sampler_grant))),
             max_compute_workgroup_size: props.limits.max_compute_work_group_size,
             summary,
+            vendor_profile,
             max_in_flight: usize::from(max_in_flight),
             next_process_ref: 1,
             host_import_enabled: Arc::new(AtomicBool::new(true)),
+            host_dmabuf_enabled: Arc::new(AtomicBool::new(
+                vendor_profile.prefers_udmabuf_for_memfd(),
+            )),
             live_host_imports: Arc::new(AtomicUsize::new(0)),
+            import_metrics: Arc::new(ExternalImportMetrics::default()),
         })
+    }
+
+    /// Snapshot vendor `dma-buf` / `/dev/udmabuf` / host-pointer import telemetry counters.
+    #[must_use]
+    pub fn import_metrics(&self) -> ExternalImportSnapshot {
+        self.import_metrics.snapshot()
+    }
+
+    /// Snapshot vendor `dma-buf` qualification profile detected on the active Vulkan GPU.
+    #[must_use]
+    pub const fn vendor_import_profile(&self) -> VendorImportProfile {
+        self.vendor_profile
+    }
+
+    /// Query per-client-scope resource usage counters.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn client_usage(&self, client_scope: u64) -> ClientScopeUsage {
+        self.client_quotas.snapshot(client_scope)
+    }
+
+    pub(crate) fn process_scope(&self, process_ref: u64) -> Result<u64, String> {
+        self.processes
+            .get(&process_ref)
+            .map(|p| p.client_scope)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))
+    }
+
+    pub(crate) fn surfaces_handle(&self) -> Arc<Mutex<PresentedSurfaceRegistry>> {
+        Arc::clone(&self.surfaces)
+    }
+
+    pub(crate) fn displays_handle(&self) -> Arc<DisplayRouter> {
+        Arc::clone(&self.displays)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn display_handle(&self) -> Arc<Mutex<DisplayPresenter>> {
+        self.displays.presenter_for(0, 0).unwrap()
     }
 
     #[must_use]
@@ -444,15 +610,12 @@ impl VulkanHost {
         self.max_compute_workgroup_size
     }
 
-    pub(crate) fn display_handle(&self) -> Arc<Mutex<DisplayPresenter>> {
-        Arc::clone(&self.display)
-    }
-
-    pub(crate) fn surfaces_handle(&self) -> Arc<Mutex<PresentedSurfaceRegistry>> {
-        Arc::clone(&self.surfaces)
-    }
-
+    #[cfg(test)]
     pub(crate) fn finisher_handle(&self) -> Arc<PipelineFinisher> {
+        Arc::clone(&self.finisher)
+    }
+
+    pub(crate) fn finisher_handle_live(&self) -> Arc<PipelineFinisher> {
         Arc::clone(&self.finisher)
     }
 
@@ -465,7 +628,17 @@ impl VulkanHost {
         self.device.counters().metrics()
     }
 
+    #[cfg(test)]
     pub fn new_process(&mut self) -> u64 {
+        self.new_process_with_scope(0).unwrap_or(0)
+    }
+
+    /// Allocate a new Metal guest process handle bound to device/client namespace `client_scope`.
+    ///
+    /// # Errors
+    /// Returns an error if adding `client_scope` exceeds `max_clients`.
+    pub(crate) fn new_process_with_scope(&mut self, client_scope: u64) -> Result<u64, String> {
+        self.client_quotas.reserve_process(client_scope)?;
         loop {
             let pref = self.next_process_ref;
             self.next_process_ref = self.next_process_ref.wrapping_add(1);
@@ -473,15 +646,28 @@ impl VulkanHost {
                 self.next_process_ref = 1;
             }
             if pref != 0 && !self.processes.contains_key(&pref) {
-                self.processes.insert(pref, ProcessState::new());
-                return pref;
+                self.processes
+                    .insert(pref, ProcessState::new_with_scope(client_scope));
+                return Ok(pref);
             }
         }
     }
 
     /// Detach `pref` from host map so draining and shared-surface release run lock-free.
-    pub(crate) fn detach_process(&mut self, pref: u64) -> Option<ProcessState> {
-        self.processes.remove(&pref)
+    pub(crate) fn detach_process(&mut self, pref: u64) -> Option<(ProcessState, ClientQuotaDelta)> {
+        let proc = self.processes.remove(&pref)?;
+        let buf_bytes: u64 = proc.buffers.values().map(|b| b.buffer.length()).sum();
+        let buf_imports = proc.buffers.values().filter(|b| b.host_imported).count();
+        let tex_bytes: u64 = proc.textures.values().map(|t| t.vram_bytes).sum();
+        let delta = ClientQuotaDelta {
+            client_scope: proc.client_scope,
+            buffers: proc.buffers.len(),
+            textures: proc.textures.len(),
+            vram_bytes: buf_bytes.saturating_add(tex_bytes),
+            host_imports: buf_imports,
+            process_retired: true,
+        };
+        Some((proc, delta))
     }
 
     /// Drain in-flight GPU work, release shared `IOSurface` holders after draining, and collect freed indices.
@@ -529,16 +715,25 @@ impl VulkanHost {
         (tex_indices, sampler_indices)
     }
 
-    /// Return collected texture and sampler indices to host pools after lock-free process teardown.
+    /// Return collected texture, sampler, and client-quota usage after lock-free process teardown.
     pub(crate) fn finish_release_process(
         &mut self,
         tex_indices: Vec<u32>,
         sampler_indices: Vec<u32>,
+        delta: ClientQuotaDelta,
     ) {
         for idx in tex_indices {
             self.texture_indices.release(idx);
         }
         release_sampler_indices(&self.sampler_indices, sampler_indices);
+        self.client_quotas.release_delta(
+            delta.client_scope,
+            delta.buffers,
+            delta.textures,
+            delta.vram_bytes,
+            delta.host_imports,
+            delta.process_retired,
+        );
     }
 
     pub(crate) fn apply_deferred_releases_locked(
@@ -634,12 +829,12 @@ impl VulkanHost {
 
     #[cfg(test)]
     pub fn release_process(&mut self, pref: u64) -> bool {
-        let Some(proc) = self.detach_process(pref) else {
+        let Some((proc, delta)) = self.detach_process(pref) else {
             return false;
         };
         let (tex_indices, sampler_indices) =
             Self::drain_and_drop_process(proc, pref, &self.surfaces);
-        self.finish_release_process(tex_indices, sampler_indices);
+        self.finish_release_process(tex_indices, sampler_indices, delta);
         true
     }
 
@@ -676,6 +871,7 @@ impl VulkanHost {
         Ok((ref_id, mode))
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_new_buffer(
         &self,
         process_ref: u64,
@@ -684,37 +880,64 @@ impl VulkanHost {
         has_shmem_fd: bool,
         has_inline_bytes: bool,
     ) -> Result<PreparedBufferAlloc, String> {
+        self.prepare_new_buffer_with_dmabuf(
+            process_ref,
+            length,
+            options,
+            has_shmem_fd,
+            has_inline_bytes,
+            false,
+        )
+    }
+
+    pub(crate) fn prepare_new_buffer_with_dmabuf(
+        &self,
+        process_ref: u64,
+        length: u64,
+        options: u64,
+        has_shmem_fd: bool,
+        has_inline_bytes: bool,
+        is_dmabuf_fd: bool,
+    ) -> Result<PreparedBufferAlloc, String> {
         if length == 0 || length > MAX_BUFFER_LENGTH {
             return Err(format!(
                 "new_buffer: length {length} outside 1..={MAX_BUFFER_LENGTH}"
             ));
         }
-        if !self.processes.contains_key(&process_ref) {
-            return Err(format!("unknown process_ref {process_ref}"));
-        }
+        let proc = self
+            .processes
+            .get(&process_ref)
+            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
         let storage_mode = (options >> 4) & 0xf;
         match storage_mode {
             0 => {
-                if has_shmem_fd && has_inline_bytes {
+                let fd_sources = u8::from(has_shmem_fd) + u8::from(is_dmabuf_fd);
+                if fd_sources > 1 || (fd_sources > 0 && has_inline_bytes) {
                     return Err(
-                        "new_buffer: cannot specify both shmem_fd and inline_bytes".to_owned()
+                        "new_buffer: cannot mix shmem_fd, dmabuf_fd, and inline_bytes".to_owned(),
                     );
                 }
             }
             2 | 3 => {
-                if has_shmem_fd || has_inline_bytes {
+                if has_shmem_fd || is_dmabuf_fd || has_inline_bytes {
                     return Err(format!(
-                        "storageMode {storage_mode} does not accept shmem_fd or inline_bytes"
+                        "storageMode {storage_mode} does not accept fd or inline_bytes"
                     ));
                 }
             }
             _ => return Err(format!("Unsupported storageMode {storage_mode}")),
         }
+        self.client_quotas
+            .check_buffer(proc.client_scope, length, is_dmabuf_fd)?;
         Ok(PreparedBufferAlloc {
             device: self.device.clone(),
             host_import_enabled: Arc::clone(&self.host_import_enabled),
+            host_dmabuf_enabled: Arc::clone(&self.host_dmabuf_enabled),
             live_host_imports: Arc::clone(&self.live_host_imports),
+            vendor_profile: self.vendor_profile,
+            import_metrics: Arc::clone(&self.import_metrics),
             storage_mode,
+            is_dmabuf_fd,
         })
     }
 
@@ -771,11 +994,22 @@ impl VulkanHost {
         process_ref: u64,
         hosted: HostedBuffer,
     ) -> Result<u32, String> {
+        let scope = self.process_scope(process_ref)?;
+        let bytes = hosted.buffer.length();
+        let host_imported = hosted.host_imported;
+        let ref_id = {
+            let proc = self
+                .processes
+                .get_mut(&process_ref)
+                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            proc.alloc_ref()?
+        };
+        self.client_quotas
+            .reserve_buffer(scope, bytes, host_imported)?;
         let proc = self
             .processes
             .get_mut(&process_ref)
             .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        let ref_id = proc.alloc_ref()?;
         proc.buffers.insert(ref_id, hosted);
         Ok(ref_id)
     }
@@ -828,6 +1062,9 @@ impl VulkanHost {
         match imported {
             Ok((block, _mem_type)) => {
                 drop(shared);
+                prep.import_metrics
+                    .host_pointer_imports
+                    .fetch_add(1, Ordering::Relaxed);
                 let buffer = prep
                     .device
                     .new_buffer(block.id, 0, length, None)
@@ -843,6 +1080,11 @@ impl VulkanHost {
             }
             Err(err) => {
                 prep.live_host_imports.fetch_sub(1, Ordering::Relaxed);
+                if matches!(err, RuntimeError::Limit(Limit::ImportCoherence { .. })) {
+                    prep.import_metrics
+                        .coherence_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 if matches!(
                     err,
                     RuntimeError::Limit(Limit::NoImport { .. } | Limit::ImportCoherence { .. })
@@ -857,18 +1099,129 @@ impl VulkanHost {
         }
     }
 
-    fn alloc_fd_shared_buffer_unlocked(
+    fn try_direct_dmabuf_import_unlocked(
         prep: &PreparedBufferAlloc,
-        fd: &OwnedFd,
+        fd: OwnedFd,
         length: u64,
         options: u64,
         mapped_len: u64,
     ) -> Result<(HostedBuffer, Cow<'static, str>), String> {
+        if !prep.vendor_profile.supports_external_dma_buf() {
+            return Err(format!(
+                "external dma-buf import unsupported on vendor {:?}",
+                prep.vendor_profile.vendor
+            ));
+        }
+        let import_len = mapped_len.max(length);
+        match prep.device.import_dma_buf(fd, import_len, None) {
+            Ok((block, _mem_type)) => {
+                prep.import_metrics
+                    .dmabuf_direct_imports
+                    .fetch_add(1, Ordering::Relaxed);
+                let buffer = prep
+                    .device
+                    .new_buffer(block.id, 0, length, None)
+                    .map_err(|e| format!("new_buffer(DmaBuf, {length}) failed: {e}"))?;
+                Ok((
+                    HostedBuffer {
+                        buffer,
+                        block,
+                        guest_shmem: None,
+                        host_imported: true,
+                        last_shmem_hash: None,
+                        options,
+                    },
+                    Cow::Borrowed("dmabuf_import"),
+                ))
+            }
+            Err(err) => {
+                if matches!(err, RuntimeError::Limit(Limit::ImportCoherence { .. })) {
+                    prep.import_metrics
+                        .coherence_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Err(format!("import_dma_buf(len={import_len}) failed: {err}"))
+            }
+        }
+    }
+
+    fn try_udmabuf_promote_unlocked(
+        prep: &PreparedBufferAlloc,
+        fd: &OwnedFd,
+        length: u64,
+        options: u64,
+        import_len: u64,
+    ) -> Result<Option<HostedBuffer>, String> {
+        if !prep.host_dmabuf_enabled.load(Ordering::Relaxed)
+            || !prep.vendor_profile.prefers_udmabuf_for_memfd()
+        {
+            return Ok(None);
+        }
+        let page = host_page_size();
+        if !import_len.is_multiple_of(page) {
+            return Ok(None);
+        }
+        let Ok(dmabuf_fd) =
+            create_udmabuf_from_memfd(Path::new(UDMABUF_DEV_PATH), fd, 0, import_len)
+        else {
+            return Ok(None);
+        };
+        match prep.device.import_dma_buf(dmabuf_fd, import_len, None) {
+            Ok((block, _mem_type)) => {
+                prep.import_metrics
+                    .udmabuf_promoted_imports
+                    .fetch_add(1, Ordering::Relaxed);
+                let buffer = prep
+                    .device
+                    .new_buffer(block.id, 0, length, None)
+                    .map_err(|e| format!("new_buffer(Udmabuf, {length}) failed: {e}"))?;
+                Ok(Some(HostedBuffer {
+                    buffer,
+                    block,
+                    guest_shmem: None,
+                    host_imported: true,
+                    last_shmem_hash: None,
+                    options,
+                }))
+            }
+            Err(err) => {
+                if matches!(err, RuntimeError::Limit(Limit::ImportCoherence { .. })) {
+                    prep.import_metrics
+                        .coherence_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if matches!(
+                    err,
+                    RuntimeError::Limit(Limit::NoImport { .. } | Limit::ImportCoherence { .. })
+                ) {
+                    prep.host_dmabuf_enabled.store(false, Ordering::Relaxed);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn alloc_fd_shared_buffer_unlocked(
+        prep: &PreparedBufferAlloc,
+        fd: OwnedFd,
+        length: u64,
+        options: u64,
+        mapped_len: u64,
+    ) -> Result<(HostedBuffer, Cow<'static, str>), String> {
+        if prep.is_dmabuf_fd {
+            return Self::try_direct_dmabuf_import_unlocked(prep, fd, length, options, mapped_len);
+        }
+        let udmabuf_len = mapped_len.max(length);
+        if let Some(hosted) =
+            Self::try_udmabuf_promote_unlocked(prep, &fd, length, options, udmabuf_len)?
+        {
+            return Ok((hosted, Cow::Borrowed("udmabuf_import")));
+        }
         let len_usize = usize::try_from(length)
             .map_err(|_| format!("new_buffer: length {length} overflows usize"))?;
         let mut mode_label: Cow<'static, str> = Cow::Borrowed("fd");
         let mmap =
-            match Self::try_host_import_shmem_unlocked(prep, fd, length, options, mapped_len)? {
+            match Self::try_host_import_shmem_unlocked(prep, &fd, length, options, mapped_len)? {
                 Ok(hosted) => return Ok((hosted, Cow::Borrowed("host_import"))),
                 Err((m, reason)) => {
                     if !reason.is_empty() {
@@ -877,6 +1230,9 @@ impl VulkanHost {
                     m
                 }
             };
+        prep.import_metrics
+            .shared_copy_fallbacks
+            .fetch_add(1, Ordering::Relaxed);
         let block = prep
             .device
             .take_block(MemoryClass::Shared, length.max(4096))
@@ -924,7 +1280,7 @@ impl VulkanHost {
             return Err("new_buffer: cannot specify both shmem_fd and inline_bytes".to_owned());
         }
         if let Some(fd) = shmem_fd {
-            return Self::alloc_fd_shared_buffer_unlocked(prep, &fd, length, options, mapped_len);
+            return Self::alloc_fd_shared_buffer_unlocked(prep, fd, length, options, mapped_len);
         }
         let len_usize = usize::try_from(length)
             .map_err(|_| format!("new_buffer: length {length} overflows usize"))?;
@@ -1009,11 +1365,20 @@ impl VulkanHost {
         process_ref: u64,
         hosted: HostedTexture,
     ) -> Result<u32, String> {
+        let scope = self.process_scope(process_ref)?;
+        let vram_bytes = hosted.vram_bytes;
+        let ref_id = {
+            let proc = self
+                .processes
+                .get_mut(&process_ref)
+                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            proc.alloc_ref()?
+        };
+        self.client_quotas.reserve_texture(scope, vram_bytes)?;
         let proc = self
             .processes
             .get_mut(&process_ref)
             .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        let ref_id = proc.alloc_ref()?;
         proc.textures.insert(ref_id, hosted);
         Ok(ref_id)
     }
@@ -1085,12 +1450,11 @@ impl VulkanHost {
         is_iosurface: bool,
         iosurface_id: u32,
     ) -> Result<PreparedNewTexture, String> {
-        if !self.processes.contains_key(&process_ref) {
-            return Err(format!("unknown process_ref {process_ref}"));
-        }
+        let scope = self.process_scope(process_ref)?;
         if is_iosurface && desc.storage_mode != StorageMode::Shared {
             desc.storage_mode = StorageMode::Shared;
         }
+        self.client_quotas.check_texture(scope, 0)?;
         let track_iosurface = is_iosurface && iosurface_id != 0;
         if track_iosurface
             && let Some(reused) =
@@ -1098,12 +1462,14 @@ impl VulkanHost {
         {
             return Ok(PreparedNewTexture::Reused(reused));
         }
+        self.client_quotas
+            .check_texture(scope, estimate_texture_vram_bytes(&desc))?;
         let widen_shared = track_iosurface
             && !self
                 .surfaces
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .has_entry(iosurface_id);
+                .has_entry_scoped(scope, iosurface_id);
         let reserved_idx = self.alloc_texture_index()?;
         Ok(PreparedNewTexture::Allocate(PreparedTextureAlloc {
             device: self.device.clone(),
@@ -1128,6 +1494,7 @@ impl VulkanHost {
         if let Some(unused) = alloc.unused_idx {
             self.texture_indices.release(unused);
         }
+        let scope = self.process_scope(process_ref)?;
         let track_iosurface = is_iosurface && iosurface_id != 0;
         if track_iosurface
             && let Some(reused) =
@@ -1143,7 +1510,7 @@ impl VulkanHost {
                 .surfaces
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .has_entry(iosurface_id);
+                .has_entry_scoped(scope, iosurface_id);
         let reg_tex = register_new_shared.then(|| alloc.texture.clone());
         let hosted = HostedTexture {
             texture: alloc.texture,
@@ -1152,6 +1519,7 @@ impl VulkanHost {
             parent_ref: None,
             iosurface_id: if is_iosurface { iosurface_id } else { 0 },
             shared_iosurface: register_new_shared,
+            vram_bytes: estimate_texture_vram_bytes(&alloc.actual_desc),
             shm_cache: None,
         };
         let ref_id = match self.insert_hosted_texture(process_ref, hosted) {
@@ -1168,8 +1536,8 @@ impl VulkanHost {
                 .surfaces
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .register_shared(
-                    iosurface_id,
+                .register_shared_scoped(
+                    (scope, iosurface_id),
                     process_ref,
                     ref_id,
                     tex,
@@ -1232,6 +1600,7 @@ impl VulkanHost {
             parent_ref: None,
             iosurface_id,
             shared_iosurface: false,
+            vram_bytes: 0,
             shm_cache: None,
         };
         match self.insert_hosted_texture(process_ref, hosted) {
@@ -1259,11 +1628,12 @@ impl VulkanHost {
         iosurface_id: u32,
         desc: TextureDescriptor,
     ) -> Result<Option<CreatedTexture>, String> {
+        let scope = self.process_scope(process_ref)?;
         let hit = self
             .surfaces
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .lookup_shared(iosurface_id, &desc);
+            .lookup_shared_scoped(scope, iosurface_id, &desc);
         let Some((base_tex, base_idx, base_desc, exact_format)) = hit else {
             return Ok(None);
         };
@@ -1285,13 +1655,14 @@ impl VulkanHost {
                 parent_ref: None,
                 iosurface_id,
                 shared_iosurface: true,
+                vram_bytes: 0,
                 shm_cache: None,
             },
         )?;
         self.surfaces
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .attach_holder(iosurface_id, process_ref, ref_id);
+            .attach_holder_scoped(scope, iosurface_id, process_ref, ref_id);
         Ok(Some((
             ref_id,
             base_desc,
@@ -1378,35 +1749,25 @@ impl VulkanHost {
             }
         };
         let desc = derived_view_descriptor(base_desc, pixel_format, tt, lvl_s, lvl_n, sl_n);
-        let Some(proc) = self.processes.get_mut(&process_ref) else {
-            drop(view);
-            if let Some(i) = idx {
-                self.texture_indices.release(i);
-            }
-            return Err(format!("unknown process_ref {process_ref}"));
+        let hosted = HostedTexture {
+            texture: view,
+            index: idx,
+            descriptor: desc,
+            parent_ref: Some(base_tex_ref),
+            iosurface_id: 0,
+            shared_iosurface: false,
+            vram_bytes: 0,
+            shm_cache: None,
         };
-        let ref_id = match proc.alloc_ref() {
+        let ref_id = match self.insert_hosted_texture(process_ref, hosted) {
             Ok(id) => id,
             Err(e) => {
-                drop(view);
                 if let Some(i) = idx {
                     self.texture_indices.release(i);
                 }
                 return Err(e);
             }
         };
-        proc.textures.insert(
-            ref_id,
-            HostedTexture {
-                texture: view,
-                index: idx,
-                descriptor: desc,
-                parent_ref: Some(base_tex_ref),
-                iosurface_id: 0,
-                shared_iosurface: false,
-                shm_cache: None,
-            },
-        );
         Ok((ref_id, idx, desc))
     }
 
@@ -1740,7 +2101,10 @@ impl VulkanHost {
     ) -> Result<PreparedSubmit, String> {
         let t_prep = Instant::now();
         let mut reaped = DeferredReleases::default();
-        let max_in_flight = self.max_in_flight;
+        let max_in_flight = self
+            .max_in_flight
+            .min(self.client_quotas.config.in_flight_per_client)
+            .max(1);
         let device = &self.device;
         let mut prep = {
             let proc = self
@@ -1876,7 +2240,9 @@ impl VulkanHost {
         };
         let (mut res, overflow_deferred) = submit_pipelined(
             proc,
-            self.max_in_flight,
+            self.max_in_flight
+                .min(self.client_quotas.config.in_flight_per_client)
+                .max(1),
             submission,
             counts,
             dedup_tex,
@@ -2317,11 +2683,12 @@ impl VulkanHost {
     ) -> Result<PreparedReplaceRegion, String> {
         let cmd = decode::decode_texture_region_cmd(cmd_bytes, 2)?;
         let mut deferred = DeferredReleases::default();
-        let (texture, iosurface_id, cached_shm, pending_cbs) = {
+        let (client_scope, texture, iosurface_id, cached_shm, pending_cbs) = {
             let proc = self
                 .processes
                 .get_mut(&process_ref)
                 .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            let client_scope = proc.client_scope;
             proc.reap_completed_into(&mut deferred)?;
             let target_refs = texture_family_refs(proc, cmd.tex_ref);
             let hosted = proc
@@ -2337,14 +2704,14 @@ impl VulkanHost {
             });
             let (cbs, d) = proc.take_in_flight_for_texture(&target_refs);
             deferred.merge(d);
-            (texture, iosurface_id, cached_shm, cbs)
+            (client_scope, texture, iosurface_id, cached_shm, cbs)
         };
         if iosurface_id != 0 {
             let released_idx = self
                 .surfaces
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .clear_gpu_dirty(iosurface_id);
+                .clear_gpu_dirty_scoped(client_scope, iosurface_id);
             if let Some(idx) = released_idx {
                 deferred.texture_indices.push(idx);
             }
@@ -2591,8 +2958,9 @@ impl VulkanHost {
     ///
     /// # Errors
     /// Returns an error if dimensions or stride exceed bounds.
-    pub(crate) fn prepare_readback_iosurface(
+    pub(crate) fn prepare_readback_iosurface_scoped(
         &mut self,
+        client_scope: u64,
         iosurface_id: u32,
         max_bytes: u64,
         explicit_bpr: u64,
@@ -2601,7 +2969,7 @@ impl VulkanHost {
             .surfaces
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .lookup_readback_source(iosurface_id)
+            .lookup_readback_source_scoped(client_scope, iosurface_id)
         else {
             return Ok(None);
         };
@@ -2617,6 +2985,7 @@ impl VulkanHost {
             }
         }
         Ok(Some(PreparedReadbackIosurface {
+            client_scope,
             iosurface_id,
             texture,
             width: desc.width,
@@ -2626,6 +2995,16 @@ impl VulkanHost {
             pending_cbs,
             deferred,
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_readback_iosurface(
+        &mut self,
+        iosurface_id: u32,
+        max_bytes: u64,
+        explicit_bpr: u64,
+    ) -> Result<Option<PreparedReadbackIosurface>, String> {
+        self.prepare_readback_iosurface_scoped(0, iosurface_id, max_bytes, explicit_bpr)
     }
 
     /// Wait for pending GPU work, download `IOSurface` pixels, and clear its GPU-dirty mark.
@@ -2656,7 +3035,7 @@ impl VulkanHost {
         let released_idx = surfaces
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clear_gpu_dirty(prep.iosurface_id);
+            .clear_gpu_dirty_scoped(prep.client_scope, prep.iosurface_id);
         if let Some(released_idx) = released_idx {
             prep.deferred.texture_indices.push(released_idx);
         }
@@ -2685,7 +3064,8 @@ impl VulkanHost {
         let mut cbs_to_drain = Vec::new();
         let mut deferred = DeferredReleases::default();
         let obj_id = u32::try_from(object_ref).ok();
-        let (removed, shared_released) = {
+        let scope = self.process_scope(process_ref)?;
+        let (removed, shared_released, quota_rel) = {
             let proc = self
                 .processes
                 .get_mut(&process_ref)
@@ -2701,6 +3081,18 @@ impl VulkanHost {
                 &mut deferred,
             )?
         };
+        match quota_rel {
+            DeletedQuota::Buffer {
+                bytes,
+                host_imported,
+            } => self
+                .client_quotas
+                .release_buffer(scope, bytes, host_imported),
+            DeletedQuota::Texture { vram_bytes } => {
+                self.client_quotas.release_texture(scope, vram_bytes);
+            }
+            DeletedQuota::None => {}
+        }
         if let Some(shared_idx) = shared_released {
             for p in self.processes.values_mut() {
                 let (cbs, d) = p.take_in_flight();
@@ -2789,7 +3181,7 @@ impl VulkanHost {
         }
     }
 
-    /// Present one `IOSurface` directly from its owning GPU texture to `GpuCanvas` + async `frames.shm`.
+    /// Present one `IOSurface` directly from its owning GPU texture to scoped `GpuCanvas` + async `frames.shm`.
     ///
     /// # Errors
     /// Returns an error if request geometry is invalid or GPU encoding fails.
@@ -2801,17 +3193,29 @@ impl VulkanHost {
         arg2: u64,
         payload: &[u8],
     ) -> Result<(u64, u32, Option<PresentStats>), String> {
+        self.present_iosurface_scoped(0, iosurface_id, seq, arg2, payload)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn present_iosurface_scoped(
+        &mut self,
+        client_scope: u64,
+        iosurface_id: u32,
+        seq: u64,
+        arg2: u64,
+        payload: &[u8],
+    ) -> Result<(u64, u32, Option<PresentStats>), String> {
         let req = DisplayPresenter::decode_present_req(seq, arg2, payload)?;
         let Some(src_tex) = self
             .surfaces
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .resolve_present_source(iosurface_id)
+            .resolve_present_source_scoped(client_scope, iosurface_id)
         else {
             return Ok((seq, 0, None));
         };
-        let stats = self
-            .display
+        let disp = self.displays.presenter_for(client_scope, req.display_id)?;
+        let stats = disp
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .present_iosurface(&src_tex, &req)?;
@@ -2826,10 +3230,17 @@ impl VulkanHost {
     pub fn export_presented_dmabuf(
         &self,
     ) -> Result<(Option<OwnedFd>, [u8; DMABUF_DESC_LEN]), String> {
-        self.display
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .export_presented_dmabuf()
+        self.export_presented_dmabuf_for(0, 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn export_presented_dmabuf_for(
+        &self,
+        client_scope: u64,
+        display_id: u32,
+    ) -> Result<(Option<OwnedFd>, [u8; DMABUF_DESC_LEN]), String> {
+        let sig = self.displays.signal_for(client_scope, display_id);
+        crate::display::export_presented_dmabuf_since(&sig, 0, 0)
     }
 
     /// Expose the owned Vulkan device handle for unit tests in sibling modules.
@@ -2867,10 +3278,7 @@ impl VulkanHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.display
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .shutdown();
+        self.displays.shutdown_all();
         let idle = self.device.quiesce(Duration::from_secs(5));
         if !idle {
             #[expect(
@@ -2883,7 +3291,7 @@ impl VulkanHost {
         let Self {
             processes,
             surfaces,
-            display,
+            displays,
             finisher,
             device,
             instance,
@@ -2892,7 +3300,7 @@ impl VulkanHost {
         drop(finisher);
         drop(processes);
         drop(surfaces);
-        drop(display);
+        drop(displays);
         drop(device);
         let _ = instance.wait_until_devices_torn_down(Duration::from_secs(5));
         drop(instance);
@@ -2947,6 +3355,12 @@ fn collect_submit_texture_sets(
     (touched_tex, dedup_tex)
 }
 
+enum DeletedQuota {
+    None,
+    Buffer { bytes: u64, host_imported: bool },
+    Texture { vram_bytes: u64 },
+}
+
 fn dispatch_delete_op(
     proc: &mut ProcessState,
     process_ref: u64,
@@ -2955,39 +3369,53 @@ fn dispatch_delete_op(
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     cbs_to_drain: &mut Vec<CommandBuffer>,
     deferred: &mut DeferredReleases,
-) -> Result<(bool, Option<u32>), String> {
+) -> Result<(bool, Option<u32>, DeletedQuota), String> {
     match delete_op {
-        1000 => Ok((
-            delete_buffer_deferred(proc, obj_id, cbs_to_drain, deferred),
-            None,
-        )),
-        1001 => Ok(delete_texture_deferred(
-            proc,
-            process_ref,
-            obj_id,
-            surfaces,
-            deferred,
-        )),
+        1000 => {
+            let (removed, quota) = delete_buffer_deferred(proc, obj_id, cbs_to_drain, deferred);
+            Ok((removed, None, quota))
+        }
+        1001 => {
+            let (removed, released, quota) =
+                delete_texture_deferred(proc, process_ref, obj_id, surfaces, deferred);
+            Ok((removed, released, quota))
+        }
         1002 => Ok((
             obj_id.is_some_and(|id| proc.depth_stencils.remove(&id).is_some()),
             None,
+            DeletedQuota::None,
         )),
-        1003 => Ok((delete_sampler_deferred(proc, obj_id, deferred), None)),
+        1003 => Ok((
+            delete_sampler_deferred(proc, obj_id, deferred),
+            None,
+            DeletedQuota::None,
+        )),
         1005 => Ok((
             obj_id.is_some_and(|id| proc.functions.remove(&id).is_some()),
             None,
+            DeletedQuota::None,
         )),
-        1006 => Ok((delete_compute_pipe_deferred(proc, obj_id, deferred), None)),
-        1007 => Ok((delete_render_pipe_deferred(proc, obj_id, deferred), None)),
+        1006 => Ok((
+            delete_compute_pipe_deferred(proc, obj_id, deferred),
+            None,
+            DeletedQuota::None,
+        )),
+        1007 => Ok((
+            delete_render_pipe_deferred(proc, obj_id, deferred),
+            None,
+            DeletedQuota::None,
+        )),
         1008 => Ok((
             obj_id.is_some_and(|id| proc.queues.remove(&id).is_some()),
             None,
+            DeletedQuota::None,
         )),
         1009 => Ok((
             obj_id.is_some_and(|id| proc.fences.remove(&id).is_some()),
             None,
+            DeletedQuota::None,
         )),
-        1010..=1013 => Ok((false, None)),
+        1010..=1013 => Ok((false, None, DeletedQuota::None)),
         _ => Err(format!("invalid delete_op {delete_op}")),
     }
 }
@@ -3101,12 +3529,16 @@ fn delete_buffer_deferred(
     obj_id: Option<u32>,
     cbs_to_drain: &mut Vec<CommandBuffer>,
     deferred: &mut DeferredReleases,
-) -> bool {
+) -> (bool, DeletedQuota) {
     let Some(id) = obj_id else {
-        return false;
+        return (false, DeletedQuota::None);
     };
     let Some(hosted) = proc.buffers.remove(&id) else {
-        return false;
+        return (false, DeletedQuota::None);
+    };
+    let quota = DeletedQuota::Buffer {
+        bytes: hosted.buffer.length(),
+        host_imported: hosted.host_imported,
     };
     if hosted.needs_gpu_write_drain() {
         let (cbs, d) = proc.take_in_flight_for_buffers(&[id], true);
@@ -3114,7 +3546,7 @@ fn delete_buffer_deferred(
         deferred.merge(d);
     }
     drop(hosted);
-    true
+    (true, quota)
 }
 
 fn delete_texture_deferred(
@@ -3123,26 +3555,31 @@ fn delete_texture_deferred(
     obj_id: Option<u32>,
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     deferred: &mut DeferredReleases,
-) -> (bool, Option<u32>) {
+) -> (bool, Option<u32>, DeletedQuota) {
     let Some(id) = obj_id else {
-        return (false, None);
+        return (false, None, DeletedQuota::None);
     };
     let Some(hosted) = proc.textures.remove(&id) else {
-        return (false, None);
+        return (false, None, DeletedQuota::None);
     };
-    let (idx, surface_id, shared) = (hosted.index, hosted.iosurface_id, hosted.shared_iosurface);
+    let (idx, surface_id, shared, vram_bytes) = (
+        hosted.index,
+        hosted.iosurface_id,
+        hosted.shared_iosurface,
+        hosted.vram_bytes,
+    );
     drop(hosted);
     if shared {
         let released = surfaces
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove_holder(surface_id, process_ref, id);
-        return (true, released);
+            .remove_holder_scoped(proc.client_scope, surface_id, process_ref, id);
+        return (true, released, DeletedQuota::Texture { vram_bytes });
     }
     if let Some(i) = idx {
         defer_or_collect_tex_index(proc, i, deferred);
     }
-    (true, None)
+    (true, None, DeletedQuota::Texture { vram_bytes })
 }
 
 fn defer_or_collect_tex_index(proc: &mut ProcessState, idx: u32, deferred: &mut DeferredReleases) {
@@ -3445,17 +3882,18 @@ fn classify_written_textures(
     surfaces: &mut PresentedSurfaceRegistry,
     tex_refs: Vec<u32>,
 ) -> Vec<u32> {
+    let scope = proc.client_scope;
     tex_refs
         .into_iter()
         .filter_map(|tex_ref| {
             let Some(hosted) = proc.textures.get(&tex_ref) else {
                 return Some(tex_ref);
             };
-            if surfaces.is_presented(hosted.iosurface_id) {
+            if surfaces.is_presented_scoped(scope, hosted.iosurface_id) {
                 return None;
             }
-            if hosted.iosurface_id != 0 && surfaces.has_entry(hosted.iosurface_id) {
-                surfaces.mark_gpu_dirty(hosted.iosurface_id, process_ref);
+            if hosted.iosurface_id != 0 && surfaces.has_entry_scoped(scope, hosted.iosurface_id) {
+                surfaces.mark_gpu_dirty_scoped(scope, hosted.iosurface_id, process_ref);
                 return Some(tex_ref | WRITTEN_LAZY_GPU_BIT);
             }
             Some(tex_ref)

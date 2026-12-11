@@ -32,6 +32,7 @@ pub const OP_PRESENT_IOSURFACE: u32 = 21;
 pub const OP_GET_PRESENTED_DMABUF: u32 = 22;
 pub const OP_READBACK_IOSURFACE: u32 = 23;
 pub const OP_SYNC_BUFFERS_BATCH: u32 = 24;
+pub const OP_SET_CLIENT_SCOPE: u32 = 25;
 
 pub const WRITTEN_LAZY_GPU_BIT: u32 = 0x8000_0000;
 pub const WRITTEN_SHMEM_BUF_BIT: u32 = 0x4000_0000;
@@ -435,13 +436,14 @@ pub fn recv_req_into(
             ),
         ));
     }
-    if (req.flags & FLAG_HAS_SHMEM_FD) != 0 && first_fd.is_none() {
+    let expects_fd = (req.flags & (FLAG_HAS_SHMEM_FD | FLAG_HAS_DMABUF_FD)) != 0;
+    if expects_fd && first_fd.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "FLAG_HAS_SHMEM_FD set without received file descriptor",
+            "request FD flag set without received file descriptor",
         ));
     }
-    if (req.flags & FLAG_HAS_SHMEM_FD) == 0 {
+    if !expects_fd {
         drop(first_fd.take());
     }
 

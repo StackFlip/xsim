@@ -23,6 +23,11 @@ pub mod shm;
 pub mod toolbar;
 #[expect(unsafe_code, reason = "Vulkan swapchain and staging upload via ash")]
 pub mod vulkan;
+#[expect(
+    unsafe_code,
+    reason = "Vulkan graphics render pass and textured quad rotation"
+)]
+mod vulkan_rotate;
 
 pub use app::{ViewerRunReport, run_viewer};
 pub use config::{

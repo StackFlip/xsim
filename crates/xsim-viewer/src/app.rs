@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -26,8 +26,8 @@ use crate::input_client::{
     ServeEndpoint, ServeInputClient, map_winit_key, request_control_orientation,
     request_control_shake, request_get_clipboard, request_post_clipboard, request_screenshot_png,
 };
-use crate::rotate::{Rotation, rotate_shm_pixels};
-use crate::shm::{ShmFrameMeta, ShmRingReader};
+use crate::rotate::Rotation;
+use crate::shm::{ShmFrameMeta, ShmRingReader, resolve_display_shm_path};
 use crate::toolbar::{TOOLBAR_HEIGHT_PX, ToolbarAction, ToolbarStrip, hit_test, render_toolbar};
 use crate::vulkan::{
     PresentOptions, VulkanAdapterSummary, VulkanWindowPresenter, run_headless_benchmark,
@@ -153,7 +153,10 @@ fn write_atomic_report(path: &Path, json: &str) -> Result<(), String> {
 
 #[derive(Debug)]
 enum ViewerUserEvent {
-    DmaBufFrame(DmaBufHandle),
+    DmaBufFrame {
+        display_id: u32,
+        handle: DmaBufHandle,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +168,8 @@ enum PointerMode {
 
 struct ViewerApp {
     cfg: ViewerCliConfig,
+    base_shm_path: PathBuf,
+    active_display_id: Arc<AtomicU32>,
     shm: ShmRingReader,
     gpud_path: Option<PathBuf>,
     proxy: EventLoopProxy<ViewerUserEvent>,
@@ -172,7 +177,6 @@ struct ViewerApp {
     dmabuf_watcher: Option<JoinHandle<()>>,
     dmabuf_stream_active: bool,
     scratch: Vec<u8>,
-    rotated_scratch: Vec<u8>,
     pending_meta: Option<ShmFrameMeta>,
     pending_dmabuf: Option<DmaBufHandle>,
     present_transport: String,
@@ -223,16 +227,19 @@ impl ViewerApp {
             None
         };
         let toolbar_dirty = cfg.show_toolbar;
+        let active_display = cfg.display_id;
+        let initial_shm = resolve_display_shm_path(&shm_path, active_display);
         Self {
             cfg,
-            shm: ShmRingReader::new(shm_path),
+            base_shm_path: shm_path,
+            active_display_id: Arc::new(AtomicU32::new(active_display)),
+            shm: ShmRingReader::new(initial_shm),
             gpud_path,
             proxy,
             dmabuf_stop: None,
             dmabuf_watcher: None,
             dmabuf_stream_active: false,
             scratch: Vec::new(),
-            rotated_scratch: Vec::new(),
             pending_meta: None,
             pending_dmabuf: None,
             present_transport: "shm_ring".to_owned(),
@@ -282,10 +289,11 @@ impl ViewerApp {
         let stop_c = Arc::clone(&stop);
         let proxy = self.proxy.clone();
         let init_seq = self.last_sequence;
+        let display_id = Arc::clone(&self.active_display_id);
         let builder = thread::Builder::new().name("xsim-dmabuf-watch".to_owned());
-        if let Ok(handle) =
-            builder.spawn(move || dmabuf_watcher_loop(gpud_path, init_seq, &stop_c, &proxy))
-        {
+        if let Ok(handle) = builder.spawn(move || {
+            dmabuf_watcher_loop(gpud_path, init_seq, &display_id, &stop_c, &proxy);
+        }) {
             self.dmabuf_stop = Some(stop);
             self.dmabuf_watcher = Some(handle);
         }
@@ -317,11 +325,10 @@ impl ViewerApp {
     }
 
     fn poll_next_frame(&mut self) -> Result<bool, String> {
-        if self.pending_dmabuf.is_some() && !self.rotation.swaps_axes() {
+        if self.pending_dmabuf.is_some() {
             return Ok(true);
         }
-        self.pending_dmabuf = None;
-        if self.dmabuf_stream_active && !self.rotation.swaps_axes() {
+        if self.dmabuf_stream_active {
             return Ok(false);
         }
         let Some(meta) = self.shm.poll_latest(&mut self.scratch)? else {
@@ -382,10 +389,7 @@ impl ViewerApp {
         } else {
             0
         };
-        if !self.rotation.swaps_axes()
-            && self.pending_dmabuf.is_some()
-            && self.try_present_dmabuf(win_w, win_h, top_inset_px)?
-        {
+        if self.pending_dmabuf.is_some() && self.try_present_dmabuf(win_w, win_h, top_inset_px)? {
             return Ok(());
         }
         self.present_shm_or_clear(win_w, win_h, top_inset_px)
@@ -405,7 +409,7 @@ impl ViewerApp {
             return Ok(true);
         };
         let opts = PresentOptions {
-            flip_180: matches!(self.rotation, Rotation::PortraitUpsideDown180),
+            rotation: self.rotation,
             top_inset_px,
             toolbar: self.toolbar_strip.as_ref(),
             toolbar_gen: self.toolbar_gen,
@@ -450,43 +454,20 @@ impl ViewerApp {
         };
         let toolbar = self.toolbar_strip.as_ref();
         if let Some(meta) = self.pending_meta {
-            let blitted_rect = if self.rotation.swaps_axes()
-                && let Some(rot_meta) = rotate_shm_pixels(
-                    meta,
-                    &self.scratch,
-                    self.rotation,
-                    &mut self.rotated_scratch,
-                ) {
-                let rot_opts = PresentOptions {
-                    flip_180: false,
-                    top_inset_px,
-                    toolbar,
-                    toolbar_gen: self.toolbar_gen,
-                };
-                vk_presenter.present_frame_with_options(
-                    rot_meta,
-                    &self.rotated_scratch,
-                    win_w,
-                    win_h,
-                    self.cfg.present_mode,
-                    rot_opts,
-                )?
-            } else {
-                let opts = PresentOptions {
-                    flip_180: matches!(self.rotation, Rotation::PortraitUpsideDown180),
-                    top_inset_px,
-                    toolbar,
-                    toolbar_gen: self.toolbar_gen,
-                };
-                vk_presenter.present_frame_with_options(
-                    meta,
-                    &self.scratch,
-                    win_w,
-                    win_h,
-                    self.cfg.present_mode,
-                    opts,
-                )?
+            let opts = PresentOptions {
+                rotation: self.rotation,
+                top_inset_px,
+                toolbar,
+                toolbar_gen: self.toolbar_gen,
             };
+            let blitted_rect = vk_presenter.present_frame_with_options(
+                meta,
+                &self.scratch,
+                win_w,
+                win_h,
+                self.cfg.present_mode,
+                opts,
+            )?;
             if let Some(rect) = blitted_rect {
                 self.last_viewport = rect;
                 self.last_sequence = meta.sequence;
@@ -680,10 +661,15 @@ impl ViewerApp {
         if pressed
             && self.modifiers.control_key()
             && let PhysicalKey::Code(code) = physical_key
-            && let Some(action) = hotkey_action(code, self.modifiers.shift_key())
         {
-            self.trigger_action(action);
-            return;
+            if self.modifiers.shift_key() && code == KeyCode::KeyD {
+                self.toggle_active_display();
+                return;
+            }
+            if let Some(action) = hotkey_action(code, self.modifiers.shift_key()) {
+                self.trigger_action(action);
+                return;
+            }
         }
         let Some(mapped) = map_winit_key(physical_key, pressed) else {
             return;
@@ -718,6 +704,25 @@ impl ViewerApp {
         }
         if let (Some(tool), Some(endpoint)) = (self.clipboard_tool, self.endpoint.clone()) {
             thread::spawn(move || sync_clipboard_on_focus(tool, &endpoint, focused));
+        }
+    }
+
+    fn toggle_active_display(&mut self) {
+        let cur = self.active_display_id.load(Ordering::Acquire);
+        let next = if cur == 0 {
+            self.cfg.display_id.max(1)
+        } else {
+            0
+        };
+        self.active_display_id.store(next, Ordering::Release);
+        self.shm
+            .switch_path(resolve_display_shm_path(&self.base_shm_path, next));
+        self.pending_meta = None;
+        self.pending_dmabuf = None;
+        self.dmabuf_stream_active = false;
+        self.last_sequence = 0;
+        if let Some(win) = &self.window {
+            win.request_redraw();
         }
     }
 
@@ -874,8 +879,10 @@ impl ApplicationHandler<ViewerUserEvent> for ViewerApp {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ViewerUserEvent) {
         match event {
-            ViewerUserEvent::DmaBufFrame(handle) => {
-                if !self.rotation.swaps_axes() && handle.desc.seq > self.last_sequence {
+            ViewerUserEvent::DmaBufFrame { display_id, handle } => {
+                if display_id == self.active_display_id.load(Ordering::Acquire)
+                    && handle.desc.seq > self.last_sequence
+                {
                     self.frame_size = (handle.desc.width, handle.desc.height);
                     self.pending_dmabuf = Some(handle);
                     self.pending_meta = None;
@@ -959,7 +966,7 @@ impl ApplicationHandler<ViewerUserEvent> for ViewerApp {
                 return;
             }
         }
-        let flow = if self.dmabuf_stream_active && !self.rotation.swaps_axes() {
+        let flow = if self.dmabuf_stream_active {
             self.cfg
                 .exit_after_ms
                 .map_or(ControlFlow::Wait, |limit_ms| {
@@ -975,17 +982,27 @@ impl ApplicationHandler<ViewerUserEvent> for ViewerApp {
 fn dmabuf_watcher_loop(
     gpud_path: PathBuf,
     init_seq: u64,
+    active_display: &AtomicU32,
     stop: &AtomicBool,
     proxy: &EventLoopProxy<ViewerUserEvent>,
 ) {
     let mut client = DmaBufClient::new(gpud_path);
     let mut last_seq = init_seq;
+    let mut cur_display = active_display.load(Ordering::Acquire);
     while !stop.load(Ordering::Acquire) {
-        match client.wait_next(last_seq, 100) {
+        let next_display = active_display.load(Ordering::Acquire);
+        if next_display != cur_display {
+            cur_display = next_display;
+            last_seq = 0;
+        }
+        match client.wait_next_display(last_seq, 100, cur_display) {
             Ok(Some(handle)) => {
                 last_seq = handle.desc.seq;
                 if proxy
-                    .send_event(ViewerUserEvent::DmaBufFrame(handle))
+                    .send_event(ViewerUserEvent::DmaBufFrame {
+                        display_id: cur_display,
+                        handle,
+                    })
                     .is_err()
                 {
                     break;

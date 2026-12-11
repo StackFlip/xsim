@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{PresentMode, TargetFpsTier, ViewerConfig, ViewerConfigError};
 
 /// CLI usage summary for `xsim viewer` and `xsim-viewer`.
-pub const VIEWER_USAGE: &str = "usage: xsim viewer [--shm-path <PATH>] [--gpud-socket <PATH>] [--serve-socket <PATH> | --serve-http <ADDR:PORT>] [--backend auto|hardware|lavapipe] [--fps-tier 30|60|120] [--present-mode mailbox|fifo] [--width <PX>] [--height <PX>] [--no-toolbar] [--sync-clipboard] [--screenshot-dir <DIR>] [--headless-bench <FRAMES>] [--exit-after-frames <N>] [--exit-after-ms <MS>] [--report-json <PATH>] [--quiet]";
+pub const VIEWER_USAGE: &str = "usage: xsim viewer [--shm-path <PATH>] [--gpud-socket <PATH>] [--display-id <ID>] [--serve-socket <PATH> | --serve-http <ADDR:PORT>] [--backend auto|hardware|lavapipe] [--fps-tier 30|60|120] [--present-mode mailbox|fifo] [--width <PX>] [--height <PX>] [--no-toolbar] [--sync-clipboard] [--screenshot-dir <DIR>] [--headless-bench <FRAMES>] [--exit-after-frames <N>] [--exit-after-ms <MS>] [--report-json <PATH>] [--quiet]";
 
 /// Default portrait desktop viewport width (matching `1170x2532` aspect ratio).
 pub const DEFAULT_WINDOW_WIDTH: u32 = 420;
@@ -163,6 +163,7 @@ fn scale_basis_points(delta: f64, span: f64) -> u16 {
 pub struct ViewerCliConfig {
     pub shm_path: Option<PathBuf>,
     pub gpud_socket: Option<PathBuf>,
+    pub display_id: u32,
     pub serve_socket: Option<PathBuf>,
     pub serve_http: Option<SocketAddr>,
     pub backend: ViewerBackend,
@@ -185,6 +186,7 @@ impl Default for ViewerCliConfig {
         Self {
             shm_path: None,
             gpud_socket: None,
+            display_id: 0,
             serve_socket: None,
             serve_http: None,
             backend: ViewerBackend::Auto,
@@ -300,6 +302,7 @@ fn apply_viewer_flag(
     match flag {
         "--shm-path" => cfg.shm_path = Some(PathBuf::from(next_val(flag, iter)?)),
         "--gpud-socket" => cfg.gpud_socket = Some(PathBuf::from(next_val(flag, iter)?)),
+        "--display-id" => cfg.display_id = parse_u32(flag, next_val(flag, iter)?)?,
         "--serve-socket" => cfg.serve_socket = Some(PathBuf::from(next_val(flag, iter)?)),
         "--serve-http" => cfg.serve_http = Some(parse_socket_addr(next_val(flag, iter)?)?),
         "--backend" => cfg.backend = parse_backend(next_val(flag, iter)?)?,
@@ -395,6 +398,8 @@ mod tests {
         let live = parse_viewer_args(&vec_args(&[
             "--shm-path",
             "/tmp/xsim/frames.shm",
+            "--display-id",
+            "2",
             "--serve-socket",
             "/tmp/xsim/serve.sock",
             "--backend",
@@ -422,6 +427,7 @@ mod tests {
         let Ok(cfg) = live else {
             panic!("expected valid live config");
         };
+        assert_eq!(cfg.display_id, 2);
         assert_eq!(cfg.backend, ViewerBackend::Hardware);
         assert_eq!(cfg.fps_tier, TargetFpsTier::Stretch120);
         assert_eq!(cfg.present_mode, SwapchainPresentMode::Mailbox);

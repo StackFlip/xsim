@@ -1,6 +1,6 @@
 //! GPU-direct `IOSurface` presentation, `dma-buf` export, and async `frames.shm` publisher.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -38,6 +38,7 @@ pub const XSIM_FRAME_MAX_BYTES: u64 = 128 * 1024 * 1024;
 pub const DMABUF_DESC_LEN: usize = 56;
 const READBACK_SLOT_COUNT: usize = 3;
 const PRESENT_REQ_PAYLOAD_LEN: usize = 48;
+const PRESENT_REQ_EXTENDED_PAYLOAD_LEN: usize = 52;
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 const DRM_FORMAT_MOD_INVALID: u64 = u64::MAX;
 
@@ -51,6 +52,7 @@ pub struct PresentIosurfaceReq {
     pub height: u32,
     pub stride: u32,
     pub rect0: [u32; 4],
+    pub display_id: u32,
 }
 
 /// Statistics returned from [`DisplayPresenter::present_iosurface`].
@@ -129,6 +131,7 @@ struct PublishJob {
     stride: u32,
     pixel_format: u32,
     flags: u32,
+    display_id: u32,
     rect0: [u32; 4],
     is_full: bool,
     rect_bpr: u32,
@@ -216,6 +219,27 @@ impl DisplayPresenter {
         shm_path: Option<PathBuf>,
         display_socket: Option<PathBuf>,
     ) -> Result<Self, String> {
+        let latest_dmabuf = Arc::new((
+            Mutex::new(LatestDmaBufState {
+                latest: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        Self::new_with_signal(device, shm_path, display_socket, latest_dmabuf)
+    }
+
+    /// Construct a presenter wired to a pre-shared [`DmaBufSignal`] so multi-display waiters can
+    /// register before the first frame lands.
+    ///
+    /// # Errors
+    /// Returns an error if command queue or background publisher creation fails.
+    pub fn new_with_signal(
+        device: Device,
+        shm_path: Option<PathBuf>,
+        display_socket: Option<PathBuf>,
+        latest_dmabuf: DmaBufSignal,
+    ) -> Result<Self, String> {
         let queue = device
             .new_command_queue(16)
             .map_err(|e| format!("display queue creation failed: {e}"))?;
@@ -245,20 +269,14 @@ impl DisplayPresenter {
             active_canvas: 0,
             readback_slots: Vec::new(),
             shm_dirty_full: false,
-            latest_dmabuf: Arc::new((
-                Mutex::new(LatestDmaBufState {
-                    latest: None,
-                    shutdown: false,
-                }),
-                Condvar::new(),
-            )),
+            latest_dmabuf,
             publisher_sync,
             publisher_thread,
             dmabuf_log_once: false,
         })
     }
 
-    /// Decode raw `OP_PRESENT_IOSURFACE` arguments and 48-byte payload.
+    /// Decode raw `OP_PRESENT_IOSURFACE` arguments and 48-byte (or 52-byte with `display_id`) payload.
     ///
     /// # Errors
     /// Returns an error if payload length or identity-rect bounds fail validation.
@@ -267,9 +285,11 @@ impl DisplayPresenter {
         arg2: u64,
         payload: &[u8],
     ) -> Result<PresentIosurfaceReq, String> {
-        if payload.len() != PRESENT_REQ_PAYLOAD_LEN {
+        if payload.len() != PRESENT_REQ_PAYLOAD_LEN
+            && payload.len() != PRESENT_REQ_EXTENDED_PAYLOAD_LEN
+        {
             return Err(format!(
-                "present_iosurface expected {PRESENT_REQ_PAYLOAD_LEN} payload bytes, got {}",
+                "present_iosurface expected {PRESENT_REQ_PAYLOAD_LEN} or {PRESENT_REQ_EXTENDED_PAYLOAD_LEN} payload bytes, got {}",
                 payload.len()
             ));
         }
@@ -294,6 +314,11 @@ impl DisplayPresenter {
             u32_le(payload, 40)?,
             u32_le(payload, 44)?,
         ];
+        let display_id = if payload.len() == PRESENT_REQ_EXTENDED_PAYLOAD_LEN {
+            u32_le(payload, 48)?
+        } else {
+            0
+        };
         validate_identity_rect(width, height, stride, pres_flags, rect0, rect1)?;
         Ok(PresentIosurfaceReq {
             seq: arg1,
@@ -303,6 +328,7 @@ impl DisplayPresenter {
             height,
             stride,
             rect0,
+            display_id,
         })
     }
 
@@ -680,6 +706,7 @@ impl DisplayPresenter {
             stride: req.stride,
             pixel_format: req.pixel_format,
             flags: req.flags,
+            display_id: req.display_id,
             rect0: copy_rect,
             is_full: shm_copy_full,
             rect_bpr: copy_layout.0,
@@ -694,6 +721,176 @@ impl Drop for DisplayPresenter {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Namespace key `(client_scope, display_id)` isolating displays across devices and screens.
+pub type DisplayRouteKey = (u64, u32);
+
+struct DisplayRouteSlot {
+    signal: DmaBufSignal,
+    presenter: Option<Arc<Mutex<DisplayPresenter>>>,
+}
+
+/// Multi-display and multi-client router multiplexing [`DisplayPresenter`]s on one Vulkan device.
+pub struct DisplayRouter {
+    device: Device,
+    base_shm_path: Option<PathBuf>,
+    base_display_socket: Option<PathBuf>,
+    routes: Mutex<BTreeMap<DisplayRouteKey, DisplayRouteSlot>>,
+}
+
+impl std::fmt::Debug for DisplayRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DisplayRouter")
+            .field("has_shm_path", &self.base_shm_path.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DisplayRouter {
+    /// Construct a router seeded with primary route `(0, 0)` backed by `primary_presenter`.
+    #[must_use]
+    pub fn new(
+        device: Device,
+        base_shm_path: Option<PathBuf>,
+        base_display_socket: Option<PathBuf>,
+        primary_presenter: Arc<Mutex<DisplayPresenter>>,
+    ) -> Self {
+        let primary_sig = primary_presenter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dmabuf_signal();
+        let mut routes = BTreeMap::new();
+        routes.insert(
+            (0, 0),
+            DisplayRouteSlot {
+                signal: primary_sig,
+                presenter: Some(primary_presenter),
+            },
+        );
+        Self {
+            device,
+            base_shm_path,
+            base_display_socket,
+            routes: Mutex::new(routes),
+        }
+    }
+
+    /// Return the [`DmaBufSignal`] for `(client_scope, display_id)`, pre-allocating a slot if absent.
+    #[must_use]
+    pub fn signal_for(&self, client_scope: u64, display_id: u32) -> DmaBufSignal {
+        let mut guard = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = guard
+            .entry((client_scope, display_id))
+            .or_insert_with(|| DisplayRouteSlot {
+                signal: Arc::new((
+                    Mutex::new(LatestDmaBufState {
+                        latest: None,
+                        shutdown: false,
+                    }),
+                    Condvar::new(),
+                )),
+                presenter: None,
+            });
+        Arc::clone(&slot.signal)
+    }
+
+    /// Return or initialize the [`DisplayPresenter`] bound to `(client_scope, display_id)`.
+    ///
+    /// # Errors
+    /// Returns an error if creating the underlying presenter fails.
+    pub fn presenter_for(
+        &self,
+        client_scope: u64,
+        display_id: u32,
+    ) -> Result<Arc<Mutex<DisplayPresenter>>, String> {
+        let sig = self.signal_for(client_scope, display_id);
+        {
+            let guard = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = guard
+                .get(&(client_scope, display_id))
+                .and_then(|s| s.presenter.as_ref())
+            {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let (shm, sock) = derive_display_paths(
+            self.base_shm_path.as_deref(),
+            self.base_display_socket.as_deref(),
+            client_scope,
+            display_id,
+        );
+        let created = Arc::new(Mutex::new(DisplayPresenter::new_with_signal(
+            self.device.clone(),
+            shm,
+            sock,
+            sig,
+        )?));
+        let mut guard = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = guard
+            .entry((client_scope, display_id))
+            .or_insert_with(|| DisplayRouteSlot {
+                signal: created
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .dmabuf_signal(),
+                presenter: None,
+            });
+        if let Some(winner) = slot.presenter.as_ref() {
+            return Ok(Arc::clone(winner));
+        }
+        slot.presenter = Some(Arc::clone(&created));
+        Ok(created)
+    }
+
+    /// Shut down all routed display presenters cleanly.
+    pub fn shutdown_all(&self) {
+        let presenters: Vec<Arc<Mutex<DisplayPresenter>>> = {
+            let mut guard = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut list = Vec::new();
+            for slot in guard.values_mut() {
+                {
+                    let (lock, cvar) = &*slot.signal;
+                    let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.shutdown = true;
+                    cvar.notify_all();
+                }
+                if let Some(p) = slot.presenter.take() {
+                    list.push(p);
+                }
+            }
+            list
+        };
+        for p in presenters {
+            p.lock().unwrap_or_else(PoisonError::into_inner).shutdown();
+        }
+    }
+}
+
+fn derive_display_paths(
+    base_shm: Option<&Path>,
+    base_sock: Option<&Path>,
+    client_scope: u64,
+    display_id: u32,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    if client_scope == 0 && display_id == 0 {
+        return (
+            base_shm.map(Path::to_path_buf),
+            base_sock.map(Path::to_path_buf),
+        );
+    }
+    let suffix = if client_scope == 0 {
+        format!("{display_id}")
+    } else {
+        format!("scope-{client_scope}.{display_id}")
+    };
+    let shm = base_shm
+        .and_then(Path::parent)
+        .map(|dir| dir.join(format!("frames.{suffix}.shm")));
+    let sock = base_sock
+        .and_then(Path::parent)
+        .map(|dir| dir.join(format!("display.{suffix}.sock")));
+    (shm, sock)
 }
 
 /// Wait up to `wait_ms` (capped at `200 ms`) for a presented `dma-buf` with `seq > min_after_seq`
@@ -1254,6 +1451,8 @@ fn publish_ring_header(ring: &ShmRingMap, slot_idx: usize, job: &PublishJob, fra
     meta[12..16].copy_from_slice(&job.stride.to_le_bytes());
     meta[16..20].copy_from_slice(&job.pixel_format.to_le_bytes());
     meta[20..28].copy_from_slice(&frame_size.to_le_bytes());
+    // Reserve bytes [60..64] of XSFR header carry `display_id: u32` (0 = primary).
+    meta[28..32].copy_from_slice(&job.display_id.to_le_bytes());
     let meta_dst = ring_offset_ptr(ring.ptr, 32);
     // SAFETY: `meta_dst` points to `32..64` inside the mapped 64-byte header.
     unsafe { copy_ptr_bytes(meta.as_ptr(), meta_dst, 32) };
@@ -1277,8 +1476,11 @@ fn send_xssf_v2_doorbell(
         return;
     };
     let slot_u32 = u32::try_from(slot_idx).unwrap_or(0) & 0xff;
-    let v2_flags =
-        (job.flags & XSIM_FRAME_FLAG_DIAGNOSTIC) | XSIM_FRAME_FLAG_SHM_RING | (slot_u32 << 8);
+    let disp_u16 = job.display_id & 0xffff;
+    let v2_flags = (job.flags & XSIM_FRAME_FLAG_DIAGNOSTIC)
+        | XSIM_FRAME_FLAG_SHM_RING
+        | (slot_u32 << 8)
+        | (disp_u16 << 16);
     let mut hdr = [0u8; XSIM_FRAME_HEADER_SIZE];
     hdr[0..4].copy_from_slice(&XSIM_FRAME_MAGIC.to_le_bytes());
     hdr[4..8].copy_from_slice(&XSIM_FRAME_VERSION_SHM.to_le_bytes());
@@ -1411,6 +1613,7 @@ mod tests {
             height: 4,
             stride: 16,
             rect0,
+            display_id: 0,
         };
         assert!(
             presenter
@@ -1465,6 +1668,7 @@ mod tests {
             stride,
             pixel_format: XSIM_FRAME_BGRA,
             flags: 0,
+            display_id: 0,
             rect0,
             is_full,
             rect_bpr,

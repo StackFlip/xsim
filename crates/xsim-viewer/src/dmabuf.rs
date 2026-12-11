@@ -75,6 +75,7 @@ pub struct DmaBufHandle {
 #[derive(Debug)]
 pub struct DmaBufClient {
     socket_path: PathBuf,
+    client_scope: u64,
     stream: Option<UnixStream>,
     last_connect_attempt: Option<Instant>,
 }
@@ -83,8 +84,15 @@ impl DmaBufClient {
     /// Create a lazily connecting client bound to `socket_path` (`gpud.sock`).
     #[must_use]
     pub fn new(socket_path: PathBuf) -> Self {
+        Self::with_scope(socket_path, 0)
+    }
+
+    /// Create a lazily connecting client bound to `socket_path` with `client_scope` namespace.
+    #[must_use]
+    pub fn with_scope(socket_path: PathBuf, client_scope: u64) -> Self {
         Self {
             socket_path,
+            client_scope,
             stream: None,
             last_connect_attempt: None,
         }
@@ -102,7 +110,7 @@ impl DmaBufClient {
         self.stream.is_some()
     }
 
-    /// Fetch the latest presented `dma-buf` immediately when `seq > min_after_seq`.
+    /// Fetch the latest presented `dma-buf` for display `0` immediately when `seq > min_after_seq`.
     ///
     /// Returns `Ok(None)` cleanly when `gpud.sock` is unavailable, no frame has been presented yet,
     /// `has_fd == 0`, or `desc.seq <= min_after_seq`.
@@ -110,10 +118,10 @@ impl DmaBufClient {
     /// # Errors
     /// Returns an error string on protocol corruption or `fstat` failure on a live descriptor.
     pub fn poll_latest(&mut self, min_after_seq: u64) -> Result<Option<DmaBufHandle>, String> {
-        self.request_dmabuf(min_after_seq, 0)
+        self.request_dmabuf(min_after_seq, 0, 0)
     }
 
-    /// Wait up to `wait_ms` (clamped at 200 ms) for a frame newer than `min_after_seq`.
+    /// Wait up to `wait_ms` (clamped at 200 ms) for display `0` frame newer than `min_after_seq`.
     ///
     /// # Errors
     /// Returns an error string on protocol corruption or `fstat` failure on a live descriptor.
@@ -122,22 +130,39 @@ impl DmaBufClient {
         min_after_seq: u64,
         wait_ms: u64,
     ) -> Result<Option<DmaBufHandle>, String> {
-        self.request_dmabuf(min_after_seq, wait_ms.min(200))
+        self.wait_next_display(min_after_seq, wait_ms, 0)
+    }
+
+    /// Wait up to `wait_ms` (clamped at 200 ms) for `display_id` frame newer than `min_after_seq`.
+    ///
+    /// # Errors
+    /// Returns an error string on protocol corruption or `fstat` failure on a live descriptor.
+    pub fn wait_next_display(
+        &mut self,
+        min_after_seq: u64,
+        wait_ms: u64,
+        display_id: u32,
+    ) -> Result<Option<DmaBufHandle>, String> {
+        self.request_dmabuf(min_after_seq, wait_ms.min(200), display_id)
     }
 
     fn request_dmabuf(
         &mut self,
         min_after_seq: u64,
         wait_ms: u64,
+        display_id: u32,
     ) -> Result<Option<DmaBufHandle>, String> {
+        let client_scope = self.client_scope;
         let Some(stream) = self.ensure_connected() else {
             return Ok(None);
         };
         let mut req = [0_u8; REQ_SIZE];
         req[0..4].copy_from_slice(&XSIM_MVH_MAGIC.to_le_bytes());
         req[4..8].copy_from_slice(&OP_GET_PRESENTED_DMABUF.to_le_bytes());
+        req[8..16].copy_from_slice(&client_scope.to_le_bytes());
         req[16..24].copy_from_slice(&min_after_seq.to_le_bytes());
         req[24..32].copy_from_slice(&wait_ms.to_le_bytes());
+        req[32..40].copy_from_slice(&u64::from(display_id).to_le_bytes());
         if stream.write_all(&req).is_err() {
             self.stream = None;
             return Ok(None);
@@ -462,8 +487,10 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let mut req = [0_u8; REQ_SIZE];
             server.read_exact(&mut req).unwrap();
+            assert_eq!(req.get(8..16), Some(&77_u64.to_le_bytes()[..]));
             assert_eq!(req.get(16..24), Some(&42_u64.to_le_bytes()[..]));
             assert_eq!(req.get(24..32), Some(&200_u64.to_le_bytes()[..]));
+            assert_eq!(req.get(32..40), Some(&3_u64.to_le_bytes()[..]));
             let mut resp = [0_u8; RESP_SIZE];
             resp[0..4].copy_from_slice(&XSIM_MVH_MAGIC.to_le_bytes());
             resp[8..16].copy_from_slice(&42_u64.to_le_bytes());
@@ -471,10 +498,11 @@ mod tests {
         });
         let mut client = DmaBufClient {
             socket_path: PathBuf::from("/unused"),
+            client_scope: 77,
             stream: Some(client_stream),
             last_connect_attempt: None,
         };
-        assert!(client.wait_next(42, 350).unwrap().is_none());
+        assert!(client.wait_next_display(42, 350, 3).unwrap().is_none());
         worker.join().unwrap();
     }
 }

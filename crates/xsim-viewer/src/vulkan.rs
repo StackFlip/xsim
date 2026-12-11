@@ -1,6 +1,6 @@
 //! Pure `ash` Vulkan swapchain presenter and host-visible staging uploader.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, c_char};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -15,8 +15,10 @@ use winit::window::Window;
 use crate::ShmFrameMeta;
 use crate::config::{SwapchainPresentMode, ViewerBackend, ViewportRect};
 use crate::dmabuf::{DmaBufFrameDesc, DmaBufHandle};
+use crate::rotate::Rotation;
 use crate::shm::PixelFormat;
 use crate::toolbar::ToolbarStrip;
+use crate::vulkan_rotate::VulkanRotatePass;
 
 const MAX_IN_FLIGHT: usize = 2;
 const BENCH_FRAME_W: u32 = 1170;
@@ -82,6 +84,7 @@ struct OffscreenTarget {
 
 struct SwapchainBundle {
     handle: vk::SwapchainKHR,
+    format: vk::Format,
     extent: vk::Extent2D,
     present_mode: vk::PresentModeKHR,
     images: Vec<vk::Image>,
@@ -210,6 +213,7 @@ pub struct VulkanWindowPresenter {
     toolbar_img: Option<StagingImage>,
     toolbar_uploaded_gen: Option<u64>,
     imported_dmabuf: Option<ImportedDmaBuf>,
+    rotate_pass: VulkanRotatePass,
     frame_slot: usize,
     _window: Arc<Window>,
     #[expect(
@@ -222,7 +226,7 @@ pub struct VulkanWindowPresenter {
 /// Optional orientation and toolbar overlay settings for swapchain presentation.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PresentOptions<'a> {
-    pub flip_180: bool,
+    pub rotation: Rotation,
     pub top_inset_px: u32,
     pub toolbar: Option<&'a ToolbarStrip>,
     pub toolbar_gen: u64,
@@ -333,6 +337,13 @@ impl VulkanWindowPresenter {
                 return Err(err);
             }
         };
+        let rotate_pass = match VulkanRotatePass::new(&device, vk::Format::B8G8R8A8_UNORM) {
+            Ok(rp) => rp,
+            Err(err) => {
+                cleanup_sync_and_device(&device, &sync, &surface_fn, surface_khr, &instance);
+                return Err(err);
+            }
+        };
         let mut presenter = Self {
             adapter: selected.summary,
             effective_present_mode: present_mode,
@@ -356,6 +367,7 @@ impl VulkanWindowPresenter {
             toolbar_img: None,
             toolbar_uploaded_gen: None,
             imported_dmabuf: None,
+            rotate_pass,
             frame_slot: 0,
             _window: window,
             entry,
@@ -396,6 +408,7 @@ impl VulkanWindowPresenter {
             return Ok(());
         }
         device_wait_idle(&self.device)?;
+        self.rotate_pass.invalidate_targets(&self.device);
         if let Some(old) = self.swapchain.take() {
             destroy_swapchain(&self.device, &self.swapchain_fn, &old);
         }
@@ -467,32 +480,22 @@ impl VulkanWindowPresenter {
         else {
             return Ok(None);
         };
+        let (disp_w, disp_h) = opts.rotation.display_dims(meta.width, meta.height);
         let rect = ViewportRect::fit_aspect_below_inset(
             target.target_w,
             target.target_h,
             opts.top_inset_px,
-            meta.width,
-            meta.height,
+            disp_w,
+            disp_h,
         );
-        let staging_buf = self.staging_bufs.get(slot).and_then(Option::as_ref);
-        let tb_refs = toolbar_refs(
-            has_toolbar,
-            upload_toolbar,
-            self.toolbar_buf.as_ref(),
-            self.toolbar_img.as_mut(),
-            target.target_w,
-            target.target_h,
-        );
-        record_swapchain_blit(
-            &self.device,
-            target.cmd,
-            staging_buf,
-            self.staging_img.as_mut(),
-            target.target_img,
+        self.record_shm_present_cmd(
+            slot,
+            &target,
             meta,
             rect,
-            opts.flip_180,
-            tb_refs,
+            opts.rotation,
+            has_toolbar,
+            upload_toolbar,
         )?;
         self.finish_swapchain_present(
             target.bundle_handle,
@@ -507,6 +510,88 @@ impl VulkanWindowPresenter {
             target.suboptimal,
         )?;
         Ok(Some(rect))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "selects zero-copy blit vs Vulkan rotation render pass for SHM frames"
+    )]
+    fn record_shm_present_cmd(
+        &mut self,
+        slot: usize,
+        target: &AcquiredTarget,
+        meta: ShmFrameMeta,
+        rect: ViewportRect,
+        rotation: Rotation,
+        has_toolbar: bool,
+        upload_toolbar: bool,
+    ) -> Result<(), String> {
+        let tb_refs = toolbar_refs(
+            has_toolbar,
+            upload_toolbar,
+            self.toolbar_buf.as_ref(),
+            self.toolbar_img.as_mut(),
+            target.target_w,
+            target.target_h,
+        );
+        if rotation == Rotation::Portrait0 {
+            let staging_buf = self.staging_bufs.get(slot).and_then(Option::as_ref);
+            return record_swapchain_blit(
+                &self.device,
+                target.cmd,
+                staging_buf,
+                self.staging_img.as_mut(),
+                target.target_img,
+                meta,
+                rect,
+                false,
+                tb_refs,
+            );
+        }
+        let sbuf = self
+            .staging_bufs
+            .get(slot)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| "missing staging buffer".to_owned())?;
+        let simg = self
+            .staging_img
+            .as_mut()
+            .ok_or_else(|| "missing staging image".to_owned())?;
+        let bundle = self
+            .swapchain
+            .as_ref()
+            .ok_or_else(|| "missing swapchain during rotated present".to_owned())?;
+        let src_view =
+            self.rotate_pass
+                .ensure_source_view(&self.device, simg.image, simg.format)?;
+        let idx = usize::try_from(target.img_index).unwrap_or(0);
+        let fb = self.rotate_pass.ensure_framebuffer(
+            &self.device,
+            bundle.format,
+            bundle.extent,
+            &bundle.images,
+            idx,
+        )?;
+        begin_one_time_cmd(&self.device, target.cmd)?;
+        upload_for_sampling_cmds(
+            &self.device,
+            target.cmd,
+            sbuf.buffer,
+            simg,
+            CopyFrameSpec::from_shm(meta),
+        );
+        self.rotate_pass.record_rotated_draw(
+            &self.device,
+            target.cmd,
+            slot,
+            src_view,
+            fb,
+            bundle.extent,
+            rect,
+            rotation,
+        )?;
+        finish_rotated_color_att(&self.device, target.cmd, target.target_img, tb_refs);
+        end_cmd(&self.device, target.cmd)
     }
 
     /// Zero-copy import (or GPU buffer copy) of an exported `dma-buf` frame and swapchain blit.
@@ -525,7 +610,7 @@ impl VulkanWindowPresenter {
         self.present_dmabuf_with_options(handle, win_w, win_h, requested, PresentOptions::default())
     }
 
-    /// Zero-copy `dma-buf` swapchain blit with 180-degree flip and optional top toolbar composite.
+    /// Zero-copy `dma-buf` swapchain blit or GPU rotation shader pass and optional top toolbar composite.
     ///
     /// # Errors
     /// Returns an error string on unsupported geometry, `dma-buf` import failure, or Vulkan errors.
@@ -543,41 +628,29 @@ impl VulkanWindowPresenter {
         let slot = self.frame_slot % MAX_IN_FLIGHT;
         let fence = slice_get(&self.in_flight, slot, "in_flight")?;
         wait_for_fence(&self.device, fence)?;
+        let needs_rotate = opts.rotation != Rotation::Portrait0;
         let (desc, has_toolbar, upload_toolbar) =
-            self.prepare_dmabuf_for_present(handle, opts.toolbar, opts.toolbar_gen)?;
+            self.prepare_dmabuf_for_present(handle, needs_rotate, opts.toolbar, opts.toolbar_gen)?;
         let Some(target) = self.acquire_swapchain_target(slot, fence, win_w, win_h, requested)?
         else {
             return Ok(None);
         };
+        let (disp_w, disp_h) = opts.rotation.display_dims(desc.width, desc.height);
         let rect = ViewportRect::fit_aspect_below_inset(
             target.target_w,
             target.target_h,
             opts.top_inset_px,
-            desc.width,
-            desc.height,
+            disp_w,
+            disp_h,
         );
-        let imported = self
-            .imported_dmabuf
-            .as_ref()
-            .ok_or_else(|| "imported dma-buf missing after ensure".to_owned())?;
-        let tb_refs = toolbar_refs(
+        self.record_dmabuf_present_cmd(
+            slot,
+            &target,
+            desc,
+            rect,
+            opts.rotation,
             has_toolbar,
             upload_toolbar,
-            self.toolbar_buf.as_ref(),
-            self.toolbar_img.as_mut(),
-            target.target_w,
-            target.target_h,
-        );
-        record_dmabuf_swapchain_blit(
-            &self.device,
-            target.cmd,
-            imported.resource,
-            self.staging_img.as_mut(),
-            target.target_img,
-            CopyFrameSpec::from_dmabuf(desc),
-            rect,
-            opts.flip_180,
-            tb_refs,
         )?;
         self.finish_swapchain_present(
             target.bundle_handle,
@@ -592,6 +665,82 @@ impl VulkanWindowPresenter {
             target.suboptimal,
         )?;
         Ok(Some(rect))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "selects direct dma-buf blit vs Vulkan rotation render pass"
+    )]
+    fn record_dmabuf_present_cmd(
+        &mut self,
+        slot: usize,
+        target: &AcquiredTarget,
+        desc: DmaBufFrameDesc,
+        rect: ViewportRect,
+        rotation: Rotation,
+        has_toolbar: bool,
+        upload_toolbar: bool,
+    ) -> Result<(), String> {
+        let imported_res = self
+            .imported_dmabuf
+            .as_ref()
+            .ok_or_else(|| "imported dma-buf missing after ensure".to_owned())?
+            .resource;
+        let tb_refs = toolbar_refs(
+            has_toolbar,
+            upload_toolbar,
+            self.toolbar_buf.as_ref(),
+            self.toolbar_img.as_mut(),
+            target.target_w,
+            target.target_h,
+        );
+        let spec = CopyFrameSpec::from_dmabuf(desc);
+        if rotation == Rotation::Portrait0 {
+            return record_dmabuf_swapchain_blit(
+                &self.device,
+                target.cmd,
+                imported_res,
+                self.staging_img.as_mut(),
+                target.target_img,
+                spec,
+                rect,
+                false,
+                tb_refs,
+            );
+        }
+        let simg = self
+            .staging_img
+            .as_mut()
+            .ok_or_else(|| "missing staging image for rotated dma-buf".to_owned())?;
+        let bundle = self
+            .swapchain
+            .as_ref()
+            .ok_or_else(|| "missing swapchain during rotated present".to_owned())?;
+        let src_view =
+            self.rotate_pass
+                .ensure_source_view(&self.device, simg.image, simg.format)?;
+        let idx = usize::try_from(target.img_index).unwrap_or(0);
+        let fb = self.rotate_pass.ensure_framebuffer(
+            &self.device,
+            bundle.format,
+            bundle.extent,
+            &bundle.images,
+            idx,
+        )?;
+        begin_one_time_cmd(&self.device, target.cmd)?;
+        stage_dmabuf_for_sampling_cmds(&self.device, target.cmd, imported_res, simg, spec);
+        self.rotate_pass.record_rotated_draw(
+            &self.device,
+            target.cmd,
+            slot,
+            src_view,
+            fb,
+            bundle.extent,
+            rect,
+            rotation,
+        )?;
+        finish_rotated_color_att(&self.device, target.cmd, target.target_img, tb_refs);
+        end_cmd(&self.device, target.cmd)
     }
 
     fn acquire_swapchain_target(
@@ -636,13 +785,14 @@ impl VulkanWindowPresenter {
     fn prepare_dmabuf_for_present(
         &mut self,
         handle: DmaBufHandle,
+        needs_rotate: bool,
         toolbar: Option<&ToolbarStrip>,
         toolbar_gen: u64,
     ) -> Result<(DmaBufFrameDesc, bool, bool), String> {
         let desc = handle.desc;
         let src_fmt = pixel_format_to_vk(PixelFormat::from_fourcc(desc.pixel_format)?);
         self.ensure_imported_dmabuf(handle)?;
-        if desc.drm_modifier == DRM_FORMAT_MOD_INVALID {
+        if desc.drm_modifier == DRM_FORMAT_MOD_INVALID || needs_rotate {
             self.ensure_staging_image_only(desc.width, desc.height, src_fmt)?;
         }
         let (has_toolbar, upload_toolbar) = self.ensure_toolbar(toolbar, toolbar_gen)?;
@@ -898,6 +1048,7 @@ impl VulkanWindowPresenter {
 
     fn cleanup(&mut self) {
         wait_idle_best_effort(&self.device);
+        self.rotate_pass.destroy(&self.device);
         if let Some(dmabuf) = self.imported_dmabuf.take() {
             destroy_imported_dmabuf(&self.device, &dmabuf);
         }
@@ -994,6 +1145,7 @@ fn bench_inputs() -> (ShmFrameMeta, Vec<u8>) {
         bytes_per_row: BENCH_FRAME_BPR,
         pixel_format: PixelFormat::Bgra8888,
         payload_bytes,
+        display_id: 0,
     };
     (meta, src_pixels)
 }
@@ -1175,7 +1327,7 @@ fn load_entry() -> Result<Entry, String> {
     unsafe { Entry::load() }.map_err(|e| format!("Vulkan Entry::load failed: {e}"))
 }
 
-fn create_instance(entry: &Entry, extra_exts: &[*const i8]) -> Result<Instance, String> {
+fn create_instance(entry: &Entry, extra_exts: &[*const c_char]) -> Result<Instance, String> {
     let app_name = c"xsim-viewer";
     let engine_name = c"xsim";
     let app_info = vk::ApplicationInfo::default()
@@ -1313,11 +1465,14 @@ const fn device_type_name(kind: vk::PhysicalDeviceType) -> &'static str {
     }
 }
 
-fn cstr_bytes_to_string(buf: &[i8]) -> String {
+fn cstr_bytes_to_string(buf: &[c_char]) -> String {
     let bytes: Vec<u8> = buf
         .iter()
         .take_while(|&&b| b != 0)
-        .map(|&b| b.cast_unsigned())
+        .map(|&b| {
+            let [u] = b.to_le_bytes();
+            u
+        })
         .collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
@@ -1334,7 +1489,13 @@ fn enumerate_device_exts(
     for ext in &exts {
         let len = ext.extension_name.iter().position(|&c| c == 0).unwrap_or(0);
         if let Some(raw) = ext.extension_name.get(..=len) {
-            let bytes: Vec<u8> = raw.iter().map(|&c| c.cast_unsigned()).collect();
+            let bytes: Vec<u8> = raw
+                .iter()
+                .map(|&c| {
+                    let [u] = c.to_le_bytes();
+                    u
+                })
+                .collect();
             if let Ok(cstr) = CStr::from_bytes_with_nul(&bytes) {
                 if cstr == vk::KHR_EXTERNAL_MEMORY_FD_NAME {
                     caps.external_memory_fd = true;
@@ -1402,7 +1563,7 @@ fn create_device_and_queue(
     String,
 > {
     let (_, caps) = enumerate_device_exts(instance, physical)?;
-    let mut enabled_exts: Vec<*const i8> = Vec::new();
+    let mut enabled_exts: Vec<*const c_char> = Vec::new();
     if enable_swapchain {
         enabled_exts.push(swapchain::NAME.as_ptr());
     }
@@ -1499,9 +1660,11 @@ fn create_swapchain_bundle(
         .map_err(|e| format!("surface_capabilities failed: {e}"))?;
     if !caps
         .supported_usage_flags
-        .contains(vk::ImageUsageFlags::TRANSFER_DST)
+        .contains(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
     {
-        return Err("swapchain does not support TRANSFER_DST image usage".to_owned());
+        return Err(
+            "swapchain does not support TRANSFER_DST and COLOR_ATTACHMENT usage".to_owned(),
+        );
     }
     // SAFETY: `physical` and `surface` are valid compatible handles.
     let formats = unsafe { surface_fn.get_physical_device_surface_formats(physical, surface) }
@@ -1539,6 +1702,7 @@ fn create_swapchain_bundle(
     }
     Ok(SwapchainBundle {
         handle,
+        format: chosen_fmt.format,
         extent,
         present_mode,
         images,
@@ -1673,7 +1837,11 @@ fn create_staging_image(
         .array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
         .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC)
+        .usage(
+            vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::SAMPLED,
+        )
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
     // SAFETY: `device` is valid and image extent is positive.
@@ -1710,7 +1878,11 @@ fn create_offscreen_target(
         .array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
         .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC)
+        .usage(
+            vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::SAMPLED,
+        )
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
     // SAFETY: `device` is valid and image extent is positive.
@@ -2109,6 +2281,187 @@ fn record_offscreen_blit(
     end_cmd(device, cmd)
 }
 
+fn upload_for_sampling_cmds(
+    device: &Device,
+    cmd: vk::CommandBuffer,
+    src_buf: vk::Buffer,
+    staging_img: &mut StagingImage,
+    spec: CopyFrameSpec,
+) {
+    cmd_barrier(
+        device,
+        cmd,
+        staging_img.image,
+        staging_img.layout,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+        vk::AccessFlags::TRANSFER_WRITE,
+        vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+        vk::PipelineStageFlags::TRANSFER,
+    );
+    cmd_copy_buffer_to_image(device, cmd, src_buf, staging_img.image, spec);
+    cmd_barrier(
+        device,
+        cmd,
+        staging_img.image,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        vk::AccessFlags::TRANSFER_WRITE,
+        vk::AccessFlags::SHADER_READ,
+        vk::PipelineStageFlags::TRANSFER,
+        vk::PipelineStageFlags::FRAGMENT_SHADER,
+    );
+    staging_img.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+}
+
+fn cmd_copy_image_2d(
+    device: &Device,
+    cmd: vk::CommandBuffer,
+    src_img: vk::Image,
+    dst_img: vk::Image,
+    width: u32,
+    height: u32,
+) {
+    let sub = vk::ImageSubresourceLayers::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .mip_level(0)
+        .base_array_layer(0)
+        .layer_count(1);
+    let region = vk::ImageCopy::default()
+        .src_subresource(sub)
+        .dst_subresource(sub)
+        .extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        });
+    // SAFETY: `src_img` (`TRANSFER_SRC_OPTIMAL`) and `dst_img` (`TRANSFER_DST_OPTIMAL`) match extent.
+    unsafe {
+        device.cmd_copy_image(
+            cmd,
+            src_img,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            dst_img,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[region],
+        );
+    }
+}
+
+fn stage_dmabuf_for_sampling_cmds(
+    device: &Device,
+    cmd: vk::CommandBuffer,
+    resource: ImportedDmaBufResource,
+    staging_img: &mut StagingImage,
+    spec: CopyFrameSpec,
+) {
+    match resource {
+        ImportedDmaBufResource::Buffer { buffer, .. } => {
+            upload_for_sampling_cmds(device, cmd, buffer, staging_img, spec);
+        }
+        ImportedDmaBufResource::Image { image, .. } => {
+            cmd_barrier(
+                device,
+                cmd,
+                image,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::AccessFlags::MEMORY_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            cmd_barrier(
+                device,
+                cmd,
+                staging_img.image,
+                staging_img.layout,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            cmd_copy_image_2d(
+                device,
+                cmd,
+                image,
+                staging_img.image,
+                spec.width,
+                spec.height,
+            );
+            cmd_barrier(
+                device,
+                cmd,
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::AccessFlags::empty(),
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            );
+            cmd_barrier(
+                device,
+                cmd,
+                staging_img.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            );
+            staging_img.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        }
+    }
+}
+
+fn finish_rotated_color_att(
+    device: &Device,
+    cmd: vk::CommandBuffer,
+    target_img: vk::Image,
+    toolbar: Option<ToolbarDraw<'_>>,
+) {
+    if let Some(mut tb) = toolbar {
+        cmd_barrier(
+            device,
+            cmd,
+            target_img,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+        blit_toolbar_overlay(device, cmd, &mut tb, target_img);
+        cmd_barrier(
+            device,
+            cmd,
+            target_img,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::PRESENT_SRC_KHR,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::empty(),
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+        );
+    } else {
+        cmd_barrier(
+            device,
+            cmd,
+            target_img,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::PRESENT_SRC_KHR,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags::empty(),
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+        );
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "records staging upload barrier sequence and swapchain blit"
@@ -2427,7 +2780,8 @@ fn submit_and_present(
     image_index: u32,
 ) -> Result<(), String> {
     let wait_sems = [wait_sem];
-    let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+    let wait_stages =
+        [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::TRANSFER];
     let cmds = [cmd];
     let signal_sems = [signal_sem];
     let submit = vk::SubmitInfo::default()
@@ -2491,6 +2845,24 @@ fn device_wait_idle(device: &Device) -> Result<(), String> {
 )]
 fn wait_idle_best_effort(device: &Device) {
     let _ = device_wait_idle(device);
+}
+
+fn cleanup_sync_and_device(
+    device: &Device,
+    sync: &SyncAndPool,
+    surface_fn: &surface::Instance,
+    surface_khr: vk::SurfaceKHR,
+    instance: &Instance,
+) {
+    for &fence in &sync.fences {
+        destroy_fence(device, fence);
+    }
+    for &sem in &sync.sems {
+        destroy_semaphore(device, sem);
+    }
+    destroy_command_pool(device, sync.pool);
+    destroy_device(device);
+    destroy_surface_and_instance(surface_fn, surface_khr, instance);
 }
 
 fn destroy_staging_buffer(device: &Device, buf: &StagingBuffer) {
@@ -2799,6 +3171,251 @@ fn import_dmabuf_buffer(
         return Err(format!("bind_buffer_memory (dma-buf) failed: {err}"));
     }
     Ok(ImportedDmaBufResource::Buffer { buffer, memory })
+}
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use super::*;
+
+    pub(crate) struct TestVulkanCtx {
+        entry: Entry,
+        instance: Instance,
+        physical: vk::PhysicalDevice,
+        pub(crate) device: Device,
+        queue: vk::Queue,
+        cmd_pool: vk::CommandPool,
+        cmd: vk::CommandBuffer,
+        fence: vk::Fence,
+    }
+
+    impl TestVulkanCtx {
+        pub(crate) fn destroy(self) {
+            wait_idle_best_effort(&self.device);
+            destroy_fence(&self.device, self.fence);
+            destroy_command_pool(&self.device, self.cmd_pool);
+            destroy_device(&self.device);
+            destroy_instance(&self.instance);
+            drop(self.entry);
+        }
+    }
+
+    pub(crate) struct TestImage {
+        pub(crate) image: vk::Image,
+        memory: vk::DeviceMemory,
+    }
+
+    pub(crate) struct TestBuffer {
+        pub(crate) buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+        mapped: NonNull<u8>,
+    }
+
+    pub(crate) fn open_test_vulkan(backend: ViewerBackend) -> Result<TestVulkanCtx, String> {
+        let entry = load_entry()?;
+        let instance = create_instance(&entry, &[])?;
+        let sel = match select_physical_device(&instance, None, backend) {
+            Ok(s) => s,
+            Err(e) => {
+                destroy_instance(&instance);
+                return Err(e);
+            }
+        };
+        let (device, queue, _, _) =
+            create_device_and_queue(&instance, sel.physical, sel.queue_family, false)?;
+        let sync = create_sync_and_pool(&device, sel.queue_family)?;
+        for &sem in &sync.sems {
+            destroy_semaphore(&device, sem);
+        }
+        destroy_fence(&device, sync.fences[1]);
+        Ok(TestVulkanCtx {
+            entry,
+            instance,
+            physical: sel.physical,
+            device,
+            queue,
+            cmd_pool: sync.pool,
+            cmd: sync.cmds[0],
+            fence: sync.fences[0],
+        })
+    }
+
+    pub(crate) fn alloc_test_image(
+        ctx: &TestVulkanCtx,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> TestImage {
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: `ctx.device` is live and `info` has valid positive dimensions.
+        let image = unsafe { ctx.device.create_image(&info, None) }.expect("create_image");
+        let memory = alloc_and_bind_device_image(&ctx.instance, &ctx.device, ctx.physical, image)
+            .expect("alloc_and_bind_device_image");
+        TestImage { image, memory }
+    }
+
+    pub(crate) fn destroy_test_image(ctx: &TestVulkanCtx, img: &TestImage) {
+        // SAFETY: `img.image` is idle on `ctx.device`.
+        unsafe { ctx.device.destroy_image(img.image, None) };
+        // SAFETY: `img.memory` is unbound.
+        unsafe { ctx.device.free_memory(img.memory, None) };
+    }
+
+    pub(crate) fn create_test_buffer(
+        ctx: &TestVulkanCtx,
+        size: usize,
+        usage: vk::BufferUsageFlags,
+        init: &[u8],
+    ) -> TestBuffer {
+        let sb = create_staging_buffer(&ctx.instance, &ctx.device, ctx.physical, size, usage)
+            .expect("create_staging_buffer");
+        if !init.is_empty() {
+            copy_slice_to_mapped(&sb, init).expect("copy_slice_to_mapped");
+        }
+        TestBuffer {
+            buffer: sb.buffer,
+            memory: sb.memory,
+            mapped: sb.mapped,
+        }
+    }
+
+    pub(crate) fn destroy_test_buffer(ctx: &TestVulkanCtx, buf: &TestBuffer) {
+        // SAFETY: `buf.memory` is currently mapped.
+        unsafe { ctx.device.unmap_memory(buf.memory) };
+        // SAFETY: `buf.buffer` is idle on `ctx.device`.
+        unsafe { ctx.device.destroy_buffer(buf.buffer, None) };
+        // SAFETY: `buf.memory` is unbound.
+        unsafe { ctx.device.free_memory(buf.memory, None) };
+    }
+
+    pub(crate) fn submit_and_wait_test_cmd<F: FnOnce(vk::CommandBuffer)>(
+        ctx: &TestVulkanCtx,
+        f: F,
+    ) {
+        wait_and_reset_fence(&ctx.device, ctx.fence).expect("reset fence");
+        begin_one_time_cmd(&ctx.device, ctx.cmd).expect("begin");
+        f(ctx.cmd);
+        end_cmd(&ctx.device, ctx.cmd).expect("end");
+        submit_fence_only(&ctx.device, ctx.queue, ctx.cmd, ctx.fence).expect("submit");
+        wait_for_fence(&ctx.device, ctx.fence).expect("wait fence");
+    }
+
+    pub(crate) fn upload_test_image(
+        ctx: &TestVulkanCtx,
+        src_buf: vk::Buffer,
+        dst_img: vk::Image,
+        w: u32,
+        h: u32,
+    ) {
+        submit_and_wait_test_cmd(ctx, |cmd| {
+            cmd_barrier(
+                &ctx.device,
+                cmd,
+                dst_img,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            cmd_copy_buffer_to_image(
+                &ctx.device,
+                cmd,
+                src_buf,
+                dst_img,
+                CopyFrameSpec {
+                    width: w,
+                    height: h,
+                    bytes_per_row: w * 4,
+                    buffer_offset: 0,
+                },
+            );
+        });
+    }
+
+    pub(crate) fn cmd_test_barrier(
+        ctx: &TestVulkanCtx,
+        img: vk::Image,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+    ) {
+        submit_and_wait_test_cmd(ctx, |cmd| {
+            cmd_barrier(
+                &ctx.device,
+                cmd,
+                img,
+                old_layout,
+                new_layout,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            );
+        });
+    }
+
+    pub(crate) fn readback_test_image(
+        ctx: &TestVulkanCtx,
+        src_img: vk::Image,
+        w: u32,
+        h: u32,
+    ) -> Vec<u8> {
+        let len = usize::try_from(w * h * 4).unwrap_or(0);
+        let rb = create_test_buffer(ctx, len.max(64), vk::BufferUsageFlags::TRANSFER_DST, &[]);
+        submit_and_wait_test_cmd(ctx, |cmd| {
+            cmd_barrier(
+                &ctx.device,
+                cmd,
+                src_img,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: w,
+                    height: h,
+                    depth: 1,
+                });
+            // SAFETY: `rb.buffer` has at least `len` bytes and `src_img` is `TRANSFER_SRC_OPTIMAL`.
+            unsafe {
+                ctx.device.cmd_copy_image_to_buffer(
+                    cmd,
+                    src_img,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    rb.buffer,
+                    &[region],
+                );
+            }
+        });
+        // SAFETY: `rb.mapped` is host-coherent and readable for `len` bytes after `wait_for_fence`.
+        let out = unsafe { std::slice::from_raw_parts(rb.mapped.as_ptr(), len) }.to_vec();
+        destroy_test_buffer(ctx, &rb);
+        out
+    }
 }
 
 #[cfg(test)]
