@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Apple `xcrun simctl` CLI parser, device/runtime store, and session orchestration (ADR-0001).
 
+pub mod a11y;
+pub(crate) mod a11y_ocr;
 pub mod command_table;
 pub(crate) mod dev_ops;
 pub mod execute;
@@ -192,6 +194,8 @@ pub enum SimctlCommand {
     Help { subcommand: Option<String> },
     /// `simctl xctest <parse|shard|coverage|merge-lcov|report|run> ...`
     XcTest { action: xctest::XctestAction },
+    /// `simctl a11y <snapshot|diff|audit|ocr|tap> ...`
+    A11y { action: a11y::A11yAction },
 }
 
 /// Return `true` when `args` (after `--engine ... simctl`) consumes `stdin`.
@@ -404,6 +408,7 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
             subcommand: rest.first().cloned(),
         }),
         "xctest" => xctest::parse_xctest(rest),
+        "a11y" => a11y::parse_a11y(rest),
         _ => Err(SimctlParseError::UnknownSubcommand(sub.clone())),
     }
 }

@@ -337,6 +337,7 @@ pub(crate) fn execute_stage_i_cmd(ctx: &SimctlContext, cmd: &SimctlCommand) -> S
         SimctlCommand::GetEnv { device, variable } => exec_getenv(ctx, device, variable),
         SimctlCommand::Help { subcommand } => exec_help(subcommand.as_deref()),
         SimctlCommand::XcTest { action } => crate::xctest::exec_xctest(ctx, action),
+        SimctlCommand::A11y { action } => crate::a11y::exec_a11y(ctx, action),
         _ => SimctlOutcome::err(1, "unhandled Stage I simctl command"),
     }
 }

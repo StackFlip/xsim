@@ -957,10 +957,11 @@ fn exec_run(
         Ok(p) => p,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let udids = match resolve_shard_devices(ctx, device_or_pool, shards) {
+    let mut udids = match resolve_shard_devices(ctx, device_or_pool, shards) {
         Ok(u) => u,
         Err(outcome) => return outcome,
     };
+    udids.truncate(shards.max(1));
     let cases = expand_plan_cases(&plan, only_testing, skip_testing);
     let shard_plans = build_test_shards(&cases, &udids, true);
     let run_id = format!("run-{}", now_unix_ms());
@@ -1081,6 +1082,8 @@ fn invoke_xctest_runner_py(
         .arg(xctestrun)
         .arg("--devices")
         .arg(udids.join(","))
+        .arg("--shards")
+        .arg(udids.len().max(1).to_string())
         .arg("--state-dir")
         .arg(&ctx.paths.state_dir)
         .arg("--runtimes-dir")

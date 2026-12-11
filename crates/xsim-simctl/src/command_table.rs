@@ -559,6 +559,18 @@ const PARAMS_XCTEST: &[ParamSpec] = &[
     P_ARGS_OPT,
 ];
 
+const PARAMS_A11Y: &[ParamSpec] = &[
+    ParamSpec {
+        name: "action",
+        description: "Accessibility inspection/OCR action (snapshot, diff, audit, ocr, tap)",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &["snapshot", "diff", "audit", "ocr", "tap"],
+        binding: CliBinding::Positional,
+    },
+    P_ARGS_OPT,
+];
+
 /// Single unified table of `simctl` commands, `xtoolbox`-compatible RPC methods, and MCP tools.
 pub const COMMAND_TABLE: &[CommandSpec] = &[
     CommandSpec {
@@ -1146,6 +1158,21 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         params: PARAMS_XCTEST,
         result_key: None,
     },
+    CommandSpec {
+        cli_verb: "a11y",
+        rpc_method: "sim.a11y",
+        mcp_name: "sim_a11y",
+        category: "device_io",
+        summary: "Capture semantic accessibility trees, WCAG audits, pure-Rust OCR, and @ref taps",
+        usage: "a11y <snapshot|diff|audit|ocr|tap> [args...]",
+        fixed_prefix: &["a11y"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: MUTATING,
+        params: PARAMS_A11Y,
+        result_key: None,
+    },
 ];
 
 /// Look up a primary CLI entry by `simctl` subcommand verb.
@@ -1713,6 +1740,13 @@ mod tests {
                 json!({"action": "merge-lcov", "args": ["a.info", "-o", "out.info"]}),
                 json!({"action": "report", "args": ["--events", "events.log"]}),
                 json!({"action": "run", "args": ["pool", "--xctestrun", "s.xctestrun", "--dry-run"]}),
+            ],
+            "sim.a11y" => vec![
+                json!({"action": "snapshot", "args": ["booted", "--ocr", "--json"]}),
+                json!({"action": "diff", "args": ["prev.json", "next.json", "--json"]}),
+                json!({"action": "audit", "args": ["snap.json", "--strict", "--json"]}),
+                json!({"action": "ocr", "args": ["screen.png", "--json"]}),
+                json!({"action": "tap", "args": ["booted", "@e1"]}),
             ],
             _ => vec![default_params_object(spec)],
         }
