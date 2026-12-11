@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::thread;
@@ -680,13 +681,16 @@ fn debug_logs_enabled(env_vars: &BTreeMap<String, String>) -> bool {
     env_vars.get("XSIM_DEBUG_LOGS").is_some_and(|v| v == "1")
 }
 
-/// Resolve display refresh rate in hundredths of Hz (`3000..=12000`), defaulting to `6000`.
+/// Default display refresh (120 Hz) in hundredths of Hz.
+const DEFAULT_REFRESH_CENTIHZ: u32 = 12000;
+
+/// Resolve display refresh rate in hundredths of Hz (`3000..=12000`), defaulting to `12000`.
 fn refresh_centihz_from_env(env_vars: &BTreeMap<String, String>) -> u32 {
     env_vars
         .get("XSIM_REFRESH_CENTIHZ")
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&hz| (3000..=12000).contains(&hz))
-        .unwrap_or(6000)
+        .unwrap_or(DEFAULT_REFRESH_CENTIHZ)
 }
 
 fn prepare_boot_dirs(
@@ -871,6 +875,7 @@ fn start_power_daemon(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("spawn `{}` failed: {e}", power_bin.display()))?;
     let pid = child.id();
@@ -1275,7 +1280,8 @@ fn spawn_gpud_child(
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(stdout_file)
-        .stderr(stderr_file);
+        .stderr(stderr_file)
+        .process_group(0);
     if frame_trace_enabled(env_vars) {
         cmd.env("XSIM_FRAME_TRACE", "1");
     } else {
@@ -1537,6 +1543,7 @@ fn start_serve_daemon(
         .stdin(Stdio::null())
         .stdout(serve_log)
         .stderr(serve_err)
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("spawn `{}` failed: {e}", serve_bin.display()))?;
     let pid = child.id();
@@ -3031,13 +3038,40 @@ mod tests {
     #[test]
     fn resolves_refresh_centihz_with_bounds_and_fallback() {
         let mut env = BTreeMap::new();
-        assert_eq!(refresh_centihz_from_env(&env), 6000);
-        env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "12000".to_owned());
         assert_eq!(refresh_centihz_from_env(&env), 12000);
+        env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "6000".to_owned());
+        assert_eq!(refresh_centihz_from_env(&env), 6000);
         env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "900".to_owned());
-        assert_eq!(refresh_centihz_from_env(&env), 6000);
+        assert_eq!(refresh_centihz_from_env(&env), 12000);
+        env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "12001".to_owned());
+        assert_eq!(refresh_centihz_from_env(&env), 12000);
         env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "invalid".to_owned());
-        assert_eq!(refresh_centihz_from_env(&env), 6000);
+        assert_eq!(refresh_centihz_from_env(&env), 12000);
+    }
+
+    fn proc_pgrp(pid: u32) -> u32 {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let rest = stat.rsplit_once(')').unwrap().1;
+        rest.split_whitespace().nth(2).unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn daemon_spawn_isolates_process_group() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let pgrp = proc_pgrp(pid);
+        let own = proc_pgrp(process::id());
+        drop(child.kill());
+        drop(child.wait());
+        assert_eq!(pgrp, pid);
+        assert_ne!(pgrp, own);
     }
 
     #[test]

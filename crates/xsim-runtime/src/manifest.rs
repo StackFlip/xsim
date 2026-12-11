@@ -1549,7 +1549,7 @@ mod tests {
             boot_script_host_path: PathBuf::from("/tmp/boot.py"),
             metal_enabled: true,
             debug_logs: false,
-            refresh_centihz: 6000,
+            refresh_centihz: 12000,
             boot_profile: "fast".to_owned(),
             frame_trace: false,
         }
