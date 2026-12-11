@@ -9,7 +9,7 @@ Keep the transitive tree minimal and respect crate-level license boundaries
 | Crate | Pulled in by | License / Role |
 | --- | --- | --- |
 | `plist` `=1.10.5` | `xsim-simctl` | `MIT` — Binary/XML Info.plist and simulator runtime plist parsing (`simctl`). |
-| `png` `=0.18.1` | `xsim-serve` | `MIT OR Apache-2.0` — Pure-Rust RGBA screenshot encoding (`/screenshot.png`, `simctl io screenshot`). |
+| `png` `=0.18.1` | `xsim-serve`, `xsim-simctl` (Stage I) | `MIT OR Apache-2.0` — Pure-Rust PNG screenshot encoding/decoding (`/screenshot.png`, `simctl io screenshot`, A11y contrast). |
 | `ash` `=0.38.0` (`std`, `loaded`) | `xsim-viewer` | `MIT OR Apache-2.0` — Dynamic Vulkan loader & zero-copy swapchain presentation. |
 | `ash-window` `=0.13.0` | `xsim-viewer` | `MIT OR Apache-2.0` — WSI Vulkan surface creation over `raw-window-handle`. |
 | `raw-window-handle` `=0.6.2` | `xsim-viewer` | `MIT OR Apache-2.0` — Native X11/Wayland surface handle traits. |
