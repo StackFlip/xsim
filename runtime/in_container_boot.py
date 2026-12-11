@@ -346,9 +346,6 @@ def ensure_networking_writable_dirs(data_dir: Path) -> None:
         ("private/var/root/Library/Caches/locationd", 1),
         ("private/var/db/locationd", 1),
         ("Library/Caches/GeoServices/Navd", 2),
-        # lsd/installd (container uid 0 mapped to a subuid) write *.csstore here; a 0755 dir
-        # owned by the host uid raises Code=513 / EACCES.
-        ("var/db/lsd", 1),
     )
     for rel, tail_writable_count in specs:
         cur = data_dir
