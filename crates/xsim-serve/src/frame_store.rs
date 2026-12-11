@@ -806,6 +806,27 @@ mod tests {
             .expect("shm frame");
         assert!(matches!(got, MaterializedFrame::Borrowed(_)));
         assert!(got.as_view().pixels.iter().all(|&b| b == 0x44));
+        drop(got);
+
+        store.publish(
+            RawFrame {
+                seq: 2,
+                width: 8,
+                height: 8,
+                bytes_per_row: 32,
+                pixel_format: 0x4247_5241,
+                transport: FrameTransport::Inline,
+                received_at: Instant::now(),
+                pixels: Arc::from(vec![0x55_u8; 8 * 8 * 4]),
+            },
+            2,
+        );
+        let inline = store
+            .wait_next_for_display_into(0, 1, Duration::from_millis(100), &mut reader)
+            .expect("inline frame");
+        assert!(matches!(inline, MaterializedFrame::Inline(_)));
+        assert_eq!(inline.as_view().seq, 2);
+        assert!(inline.as_view().pixels.iter().all(|&b| b == 0x55));
         drop(std::fs::remove_file(&path));
     }
 }

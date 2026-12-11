@@ -57,6 +57,29 @@ type NvEncPtrParamFn = unsafe extern "C" fn(*mut c_void, *mut u8) -> c_int;
 type NvEncHandleParamFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
 type NvEncDestroyFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 
+#[repr(C, align(8))]
+struct AlignedBuf<const N: usize>([u8; N]);
+
+impl<const N: usize> AlignedBuf<N> {
+    const fn zeroed() -> Self {
+        Self([0_u8; N])
+    }
+}
+
+impl<const N: usize> std::ops::Deref for AlignedBuf<N> {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<const N: usize> std::ops::DerefMut for AlignedBuf<N> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Guid {
@@ -209,7 +232,7 @@ impl NvencH264Encoder {
     }
 
     fn init_encoder(&mut self, preset_cfg: &[u8], preset_guid: Guid) -> Result<(), String> {
-        let mut init_buf = [0_u8; 4096];
+        let mut init_buf = AlignedBuf::<4096>::zeroed();
         write_u32_le(&mut init_buf, 0, self.sv(7))?;
         write_bytes(&mut init_buf, 4, &H264_CODEC_GUID.bytes)?;
         write_bytes(&mut init_buf, 20, &preset_guid.bytes)?;
@@ -239,7 +262,7 @@ impl NvencH264Encoder {
     }
 
     fn allocate_io_buffers(&mut self) -> Result<(), String> {
-        let mut in_buf = [0_u8; 512];
+        let mut in_buf = AlignedBuf::<512>::zeroed();
         write_u32_le(&mut in_buf, 0, self.sv(1))?;
         write_u32_le(&mut in_buf, 4, self.width)?;
         write_u32_le(&mut in_buf, 8, self.height)?;
@@ -254,7 +277,7 @@ impl NvencH264Encoder {
         let in_ptr_raw = read_u64_le(&in_buf, 24)?;
         self.input_buf = ptr::with_exposed_provenance_mut(usize::try_from(in_ptr_raw).unwrap_or(0));
 
-        let mut bs_buf = [0_u8; 512];
+        let mut bs_buf = AlignedBuf::<512>::zeroed();
         write_u32_le(&mut bs_buf, 0, self.sv(1))?;
         let create_bs: NvEncPtrParamFn = table_fn(&self.fn_table, FN_CREATE_BS_BUF)?;
         // SAFETY: `bs_buf` matches `NV_ENC_CREATE_BITSTREAM_BUFFER` v1.
@@ -296,7 +319,7 @@ impl NvencH264Encoder {
         }
         let pitch = self.upload_frame_to_input(frame)?;
         let is_idr = force_idr || self.frame_idx == 0;
-        let mut pic = [0_u8; 4096];
+        let mut pic = AlignedBuf::<4096>::zeroed();
         write_u32_le(&mut pic, 0, self.sv(7))?;
         write_u32_le(&mut pic, 4, self.width)?;
         write_u32_le(&mut pic, 8, self.height)?;
@@ -336,7 +359,7 @@ impl NvencH264Encoder {
     }
 
     fn upload_frame_to_input(&mut self, frame: FrameView<'_>) -> Result<u32, String> {
-        let mut req_buf = [0_u8; 512];
+        let mut req_buf = AlignedBuf::<512>::zeroed();
         write_u32_le(&mut req_buf, 0, self.sv(1))?;
         write_u64_le(
             &mut req_buf,
@@ -363,7 +386,7 @@ impl NvencH264Encoder {
     }
 
     fn read_locked_bitstream(&mut self) -> Result<Vec<u8>, String> {
-        let mut lb = [0_u8; 1024];
+        let mut lb = AlignedBuf::<1024>::zeroed();
         write_u32_le(&mut lb, 0, self.sv(2))?;
         write_u64_le(&mut lb, 8, u64::try_from(self.bs_buf.addr()).unwrap_or(0))?;
         let lock_fn: NvEncPtrParamFn = table_fn(&self.fn_table, FN_LOCK_BITSTREAM)?;
@@ -726,6 +749,8 @@ mod tests {
     #[test]
     fn argb_buffer_format_is_8bit_a8r8g8b8() {
         assert_eq!(NV_ENC_BUFFER_FORMAT_ARGB, 0x0100_0000);
+        assert_eq!(NV_ENC_PIC_FLAG_FORCEIDR, 0x2 | 0x4);
+        assert_eq!(align_of::<AlignedBuf<4096>>(), 8);
     }
 
     #[test]
