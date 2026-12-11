@@ -16,6 +16,7 @@ use crate::execute::{
 };
 use crate::parse_dev::{
     LocationAction, LogAction, PrivacyAction, StatusBarAction, StatusBarOverrides, UiAction,
+    UiContentSize,
 };
 use crate::session::spawn_in_device_with_env;
 use crate::store::{SessionRecord, device_layout};
@@ -62,21 +63,53 @@ pub(crate) fn exec_pbpaste(ctx: &SimctlContext, selector: &str) -> SimctlOutcome
     }
 }
 
-pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: UiAction) -> SimctlOutcome {
-    let args: Vec<String> = match action {
+fn ui_appctl_args(action: UiAction) -> Vec<String> {
+    match action {
         UiAction::Appearance(None) => vec!["ui-appearance".to_owned(), "get".to_owned()],
         UiAction::Appearance(Some(a)) => vec!["ui-appearance".to_owned(), a.as_str().to_owned()],
         UiAction::Orientation(o) => vec!["rotate".to_owned(), o.as_str().to_owned()],
         UiAction::Shake => vec!["shake".to_owned()],
-    };
-    match run_appctl(ctx, selector, "ui", &args) {
-        Ok((stdout, _)) => {
-            if matches!(action, UiAction::Appearance(None)) {
-                SimctlOutcome::ok_text(stdout)
-            } else {
-                SimctlOutcome::ok_text(String::new())
+        UiAction::ContentSize(val) => vec![
+            "ui-content-size".to_owned(),
+            val.map_or("get", UiContentSize::as_str).to_owned(),
+        ],
+        UiAction::IncreaseContrast(val) => vec![
+            "ui-increase-contrast".to_owned(),
+            match val {
+                None => "get",
+                Some(true) => "enabled",
+                Some(false) => "disabled",
             }
-        }
+            .to_owned(),
+        ],
+    }
+}
+
+pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: UiAction) -> SimctlOutcome {
+    let args = ui_appctl_args(action);
+    let is_query = matches!(
+        action,
+        UiAction::Appearance(None) | UiAction::ContentSize(None) | UiAction::IncreaseContrast(None)
+    );
+    match run_appctl(ctx, selector, "ui", &args) {
+        Ok((stdout, _)) if is_query => SimctlOutcome::ok_text(stdout),
+        Ok(_) => SimctlOutcome::ok_text(String::new()),
+        Err(out) => out,
+    }
+}
+
+/// Query the foreground app on a booted device via `xsim-appctl frontmost`.
+///
+/// Backs the host-only `xsim internal frontmost <udid>` route (not a `simctl` verb).
+/// On success stdout is exactly one compact JSON line.
+#[must_use]
+pub fn exec_frontmost(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
+    let args = ["frontmost".to_owned()];
+    match run_appctl(ctx, selector, "frontmost", &args) {
+        Ok((stdout, _)) => match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+            Ok(v) if v.get("bundleId").is_some() => SimctlOutcome::ok_text(format!("{v}\n")),
+            _ => SimctlOutcome::err(1, "simctl frontmost: guest returned malformed output"),
+        },
         Err(out) => out,
     }
 }
