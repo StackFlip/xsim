@@ -2,7 +2,7 @@
 //! LLVM `.profdata` / LCOV coverage engine, and Stage G fleet-aligned pool test sharding.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,6 +64,7 @@ pub enum XctestAction {
         shards: usize,
         coverage: bool,
         dry_run: bool,
+        xsim_bin: Option<PathBuf>,
         json: bool,
     },
 }
@@ -211,11 +212,12 @@ struct StandbyPoolSlot {
 }
 
 /// Guard representing an acquired Stage G shard lease.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ShardLeaseHandle {
     pub lease: FleetDeviceLease,
     pub json_path: PathBuf,
     pub lock_path: PathBuf,
+    lock_file: File,
 }
 
 /// Parse `simctl xctest ...` arguments.
@@ -292,17 +294,29 @@ fn parse_xctest_shard(args: &[String]) -> Result<XctestAction, SimctlParseError>
                 idx += 1;
             }
             "--shards" => {
-                shards = next_val(args, idx, "<shards>")?
+                let raw = next_val(args, idx, "<shards>")?;
+                shards = raw
                     .parse::<usize>()
-                    .map_err(|_| SimctlParseError::UnknownFlag {
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| SimctlParseError::UnknownFlag {
                         subcommand: "xctest",
-                        flag: args.get(idx + 1).cloned().unwrap_or_default(),
+                        flag: format!("--shards {raw}"),
                     })?;
                 idx += 1;
             }
             "--granularity" => {
                 let g = next_val(args, idx, "<suite|case>")?;
-                suite_granularity = g == "suite";
+                suite_granularity = match g {
+                    "suite" => true,
+                    "case" => false,
+                    _ => {
+                        return Err(SimctlParseError::UnknownFlag {
+                            subcommand: "xctest",
+                            flag: format!("--granularity {g}"),
+                        });
+                    }
+                };
                 idx += 1;
             }
             _ if arg.starts_with('-') => {
@@ -330,7 +344,7 @@ fn parse_xctest_shard(args: &[String]) -> Result<XctestAction, SimctlParseError>
             subcommand: "xctest",
             arg: "--xctestrun <path>",
         })?,
-        shards: shards.max(1),
+        shards,
         suite_granularity,
         json,
     })
@@ -509,6 +523,7 @@ struct RunCliBuilder {
     shards: usize,
     coverage: bool,
     dry_run: bool,
+    xsim_bin: Option<PathBuf>,
     json: bool,
 }
 
@@ -535,9 +550,10 @@ fn parse_xctest_run(args: &[String]) -> Result<XctestAction, SimctlParseError> {
         lcov_out: b.lcov_out,
         only_testing: b.only_testing,
         skip_testing: b.skip_testing,
-        shards: b.shards.max(1),
+        shards: b.shards,
         coverage: b.coverage,
         dry_run: b.dry_run,
+        xsim_bin: b.xsim_bin,
         json: b.json,
     })
 }
@@ -577,6 +593,10 @@ fn step_run_flag(
             b.lcov_out = Some(PathBuf::from(next_val(args, idx, "<lcov>")?));
             Ok(2)
         }
+        "--xsim-bin" => {
+            b.xsim_bin = Some(PathBuf::from(next_val(args, idx, "<xsim_bin>")?));
+            Ok(2)
+        }
         "--only-testing" => {
             b.only_testing.push(next_val(args, idx, "<id>")?.to_owned());
             Ok(2)
@@ -589,9 +609,11 @@ fn step_run_flag(
             let raw = next_val(args, idx, "<shards>")?;
             b.shards = raw
                 .parse::<usize>()
-                .map_err(|_| SimctlParseError::UnknownFlag {
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| SimctlParseError::UnknownFlag {
                     subcommand: "xctest",
-                    flag: raw.to_owned(),
+                    flag: format!("--shards {raw}"),
                 })?;
             Ok(2)
         }
@@ -690,6 +712,7 @@ fn exec_xctest_run_or_report(ctx: &SimctlContext, action: &XctestAction) -> Simc
             shards,
             coverage,
             dry_run,
+            xsim_bin,
             json,
         } => exec_run(
             ctx,
@@ -703,6 +726,7 @@ fn exec_xctest_run_or_report(ctx: &SimctlContext, action: &XctestAction) -> Simc
             *shards,
             *coverage,
             *dry_run,
+            xsim_bin.as_deref(),
             *json,
         ),
         _ => SimctlOutcome::err(1, "unreachable xctest action"),
@@ -926,6 +950,7 @@ fn exec_run(
     shards: usize,
     coverage: bool,
     dry_run: bool,
+    xsim_bin: Option<&Path>,
     json: bool,
 ) -> SimctlOutcome {
     let plan = match parse_xctestrun_plist(xctestrun) {
@@ -947,6 +972,7 @@ fn exec_run(
         let res = invoke_xctest_runner_py(
             ctx,
             xctestrun,
+            &run_id,
             &udids,
             result_bundle,
             junit_xml,
@@ -954,6 +980,7 @@ fn exec_run(
             only_testing,
             skip_testing,
             coverage,
+            xsim_bin,
         );
         release_all_leases(&ctx.paths, &leases);
         return res;
@@ -1024,6 +1051,7 @@ fn emit_dry_run_plan(
 fn invoke_xctest_runner_py(
     ctx: &SimctlContext,
     xctestrun: &Path,
+    run_id: &str,
     udids: &[String],
     result_bundle: Option<&Path>,
     junit_xml: Option<&Path>,
@@ -1031,6 +1059,7 @@ fn invoke_xctest_runner_py(
     only_testing: &[String],
     skip_testing: &[String],
     coverage: bool,
+    xsim_bin: Option<&Path>,
 ) -> SimctlOutcome {
     let runner_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/xctest_runner.py");
     if !runner_path.is_file() {
@@ -1042,6 +1071,10 @@ fn invoke_xctest_runner_py(
             ),
         );
     }
+    let resolved_bin = xsim_bin
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| PathBuf::from("xsim"));
     let mut cmd = Command::new("python3");
     cmd.arg(runner_path)
         .arg("--xctestrun")
@@ -1051,7 +1084,41 @@ fn invoke_xctest_runner_py(
         .arg("--state-dir")
         .arg(&ctx.paths.state_dir)
         .arg("--runtimes-dir")
-        .arg(&ctx.paths.runtimes_dir);
+        .arg(&ctx.paths.runtimes_dir)
+        .arg("--xsim-bin")
+        .arg(resolved_bin)
+        .arg("--run-id")
+        .arg(run_id)
+        .arg("--leases-held");
+    append_runner_opt_args(
+        &mut cmd,
+        result_bundle,
+        junit_xml,
+        lcov_out,
+        only_testing,
+        skip_testing,
+        coverage,
+    );
+    match cmd.output() {
+        Ok(out) => SimctlOutcome {
+            exit_code: out.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            raw_stdout: None,
+        },
+        Err(err) => SimctlOutcome::err(1, format!("spawn xctest_runner.py: {err}")),
+    }
+}
+
+fn append_runner_opt_args(
+    cmd: &mut Command,
+    result_bundle: Option<&Path>,
+    junit_xml: Option<&Path>,
+    lcov_out: Option<&Path>,
+    only_testing: &[String],
+    skip_testing: &[String],
+    coverage: bool,
+) {
     if let Some(rb) = result_bundle {
         cmd.arg("--result-bundle").arg(rb);
     }
@@ -1069,15 +1136,6 @@ fn invoke_xctest_runner_py(
     }
     for s in skip_testing {
         cmd.arg("--skip-testing").arg(s);
-    }
-    match cmd.output() {
-        Ok(out) => SimctlOutcome {
-            exit_code: out.status.code().unwrap_or(1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            raw_stdout: None,
-        },
-        Err(err) => SimctlOutcome::err(1, format!("spawn xctest_runner.py: {err}")),
     }
 }
 
@@ -1410,7 +1468,8 @@ fn resolve_shard_devices(
     requested_shards: usize,
 ) -> Result<Vec<String>, SimctlOutcome> {
     if selector == "pool" {
-        let ready = discover_ready_pool_udids(&ctx.paths);
+        let now = now_unix_ms();
+        let ready = discover_ready_pool_udids(&ctx.paths, now);
         if !ready.is_empty() {
             return Ok(ready.into_iter().take(requested_shards).collect());
         }
@@ -1419,13 +1478,14 @@ fn resolve_shard_devices(
             .set
             .devices
             .iter()
+            .filter(|d| !is_device_lease_active(&ctx.paths, &d.udid, now))
             .take(requested_shards)
             .map(|d| d.udid.clone())
             .collect();
         if all.is_empty() {
             return Err(SimctlOutcome::err(
                 EXIT_INVALID_DEVICE,
-                "No devices available in pool or device set",
+                "No unleased devices available in pool or device set",
             ));
         }
         return Ok(all);
@@ -1448,7 +1508,7 @@ fn resolve_shard_devices(
     Ok(udids)
 }
 
-fn discover_ready_pool_udids(paths: &XsimPaths) -> Vec<String> {
+fn discover_ready_pool_udids(paths: &XsimPaths, now_ms: u64) -> Vec<String> {
     let pool_root = paths.state_dir.join("fleet").join("pool");
     let mut udids = Vec::new();
     let Ok(groups) = fs::read_dir(&pool_root) else {
@@ -1464,6 +1524,7 @@ fn discover_ready_pool_udids(paths: &XsimPaths) -> Vec<String> {
             };
             if let Ok(slot) = serde_json::from_str::<StandbyPoolSlot>(&raw)
                 && slot.state == "ready"
+                && !is_device_lease_active(paths, &slot.udid, now_ms)
                 && !udids.contains(&slot.udid)
             {
                 udids.push(slot.udid);
@@ -1474,11 +1535,33 @@ fn discover_ready_pool_udids(paths: &XsimPaths) -> Vec<String> {
     udids
 }
 
+fn is_device_lease_active(paths: &XsimPaths, udid: &str, now_ms: u64) -> bool {
+    let leases_dir = paths.state_dir.join("fleet").join("leases");
+    let json_path = leases_dir.join(format!("{udid}.json"));
+    if let Ok(raw) = fs::read_to_string(&json_path)
+        && let Ok(existing) = serde_json::from_str::<FleetDeviceLease>(&raw)
+        && existing.expires_unix_ms > now_ms
+        && proc_alive(existing.holder_pid)
+    {
+        return true;
+    }
+    let lock_path = leases_dir.join(format!("{udid}.lock"));
+    if lock_path.exists()
+        && let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path)
+    {
+        if file.try_lock().is_err() {
+            return true;
+        }
+        drop(file.unlock());
+    }
+    false
+}
+
 /// Acquire Stage G-aligned fleet leases under `XSIM_STATE_DIR/fleet/leases/<udid>.{lock,json}`.
 ///
 /// # Errors
 /// Returns an error string if a requested device already holds an active unexpired lease
-/// or if writing the lease artifacts fails.
+/// or advisory `flock`, or if writing the lease artifacts fails.
 pub fn acquire_xctest_shard_leases(
     paths: &XsimPaths,
     run_id: &str,
@@ -1490,62 +1573,90 @@ pub fn acquire_xctest_shard_leases(
     fs::create_dir_all(&leases_dir).map_err(|e| format!("create fleet leases dir: {e}"))?;
     let mut handles = Vec::with_capacity(udids.len());
     let now = now_unix_ms();
-    let pid = std::process::id();
-    let ticks = crate::session::read_proc_starttime(pid).unwrap_or(0);
-
     for (idx, udid) in udids.iter().enumerate() {
-        let lock_path = leases_dir.join(format!("{udid}.lock"));
-        let json_path = leases_dir.join(format!("{udid}.json"));
-        if let Ok(raw) = fs::read_to_string(&json_path)
-            && let Ok(existing) = serde_json::from_str::<FleetDeviceLease>(&raw)
-            && existing.expires_unix_ms > now
-            && proc_alive(existing.holder_pid)
-        {
-            release_all_leases(paths, &handles);
-            return Err(format!(
-                "device {udid} already leased by {} (pid {})",
-                existing.holder_id, existing.holder_pid
-            ));
+        match acquire_single_lease(&leases_dir, udid, run_id, idx, ttl_ms, reset_policy, now) {
+            Ok(handle) => handles.push(handle),
+            Err(err) => {
+                release_all_leases(paths, &handles);
+                return Err(err);
+            }
         }
-        let mut lock_file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| format!("open lease lock {}: {e}", lock_path.display()))?;
-        lock_file
-            .write_all(format!("{pid}\n").as_bytes())
-            .map_err(|e| format!("write lease lock: {e}"))?;
-
-        let lease = FleetDeviceLease {
-            version: 1,
-            lease_id: format!("lease-{run_id}-{idx}"),
-            udid: udid.clone(),
-            holder_id: format!("xctest-{run_id}-shard-{idx}"),
-            holder_pid: pid,
-            holder_start_ticks: ticks,
-            owner_kind: "xctest".to_owned(),
-            reset_policy: reset_policy.to_owned(),
-            acquired_unix_ms: now,
-            expires_unix_ms: now.saturating_add(ttl_ms),
-            pool_slot: None,
-            cgroup_slice: None,
-            vulkan_device_uuid: None,
-        };
-        let encoded =
-            serde_json::to_string_pretty(&lease).map_err(|e| format!("encode lease: {e}"))?;
-        fs::write(&json_path, encoded)
-            .map_err(|e| format!("write lease {}: {e}", json_path.display()))?;
-        handles.push(ShardLeaseHandle {
-            lease,
-            json_path,
-            lock_path,
-        });
     }
     Ok(handles)
 }
 
-/// Release acquired shard leases owned by the current holder.
+fn acquire_single_lease(
+    leases_dir: &Path,
+    udid: &str,
+    run_id: &str,
+    idx: usize,
+    ttl_ms: u64,
+    reset_policy: &str,
+    now: u64,
+) -> Result<ShardLeaseHandle, String> {
+    let pid = std::process::id();
+    let lock_path = leases_dir.join(format!("{udid}.lock"));
+    let json_path = leases_dir.join(format!("{udid}.json"));
+    let mut lock_file = open_and_flock(&lock_path, udid)?;
+    if let Ok(raw) = fs::read_to_string(&json_path)
+        && let Ok(existing) = serde_json::from_str::<FleetDeviceLease>(&raw)
+        && existing.expires_unix_ms > now
+        && proc_alive(existing.holder_pid)
+    {
+        drop(lock_file.unlock());
+        return Err(format!(
+            "device {udid} already leased by {} (pid {})",
+            existing.holder_id, existing.holder_pid
+        ));
+    }
+    drop(lock_file.set_len(0));
+    lock_file
+        .write_all(format!("{pid}\n").as_bytes())
+        .map_err(|e| format!("write lease lock: {e}"))?;
+    let lease = FleetDeviceLease {
+        version: 1,
+        lease_id: format!("lease-{run_id}-{idx}"),
+        udid: udid.to_owned(),
+        holder_id: format!("xctest-{run_id}-shard-{idx}"),
+        holder_pid: pid,
+        holder_start_ticks: crate::session::read_proc_starttime(pid).unwrap_or(0),
+        owner_kind: "xctest".to_owned(),
+        reset_policy: reset_policy.to_owned(),
+        acquired_unix_ms: now,
+        expires_unix_ms: now.saturating_add(ttl_ms),
+        pool_slot: None,
+        cgroup_slice: None,
+        vulkan_device_uuid: None,
+    };
+    let encoded = serde_json::to_string_pretty(&lease).map_err(|e| format!("encode lease: {e}"))?;
+    fs::write(&json_path, encoded)
+        .map_err(|e| format!("write lease {}: {e}", json_path.display()))?;
+    Ok(ShardLeaseHandle {
+        lease,
+        json_path,
+        lock_path,
+        lock_file,
+    })
+}
+
+fn open_and_flock(lock_path: &Path, udid: &str) -> Result<File, String> {
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .map_err(|e| format!("open lease lock {}: {e}", lock_path.display()))?;
+    lock_file.try_lock().map_err(|e| {
+        format!(
+            "device {udid} advisory lock busy ({}): {e}",
+            lock_path.display()
+        )
+    })?;
+    Ok(lock_file)
+}
+
+/// Release acquired shard leases owned by the current holder without unlinking `.lock` inodes.
 pub fn release_all_leases(_paths: &XsimPaths, handles: &[ShardLeaseHandle]) {
     for handle in handles {
         if let Ok(raw) = fs::read_to_string(&handle.json_path)
@@ -1554,7 +1665,7 @@ pub fn release_all_leases(_paths: &XsimPaths, handles: &[ShardLeaseHandle]) {
         {
             drop(fs::remove_file(&handle.json_path));
         }
-        drop(fs::remove_file(&handle.lock_path));
+        drop(handle.lock_file.unlock());
     }
 }
 
@@ -1858,22 +1969,33 @@ pub fn parse_lcov(raw: &str) -> Result<Vec<FileCoverage>, String> {
             continue;
         }
         if let Some(sf) = line.strip_prefix("SF:") {
-            current = Some(FileCoverage {
+            if sf.is_empty() {
+                return Err("malformed LCOV SF record: empty source path".to_owned());
+            }
+            if let Some(prev) = current.replace(FileCoverage {
                 source_file: sf.to_owned(),
                 line_hits: BTreeMap::new(),
                 function_hits: BTreeMap::new(),
                 function_lines: BTreeMap::new(),
-            });
-        } else if line == "end_of_record" {
-            if let Some(fc) = current.take() {
-                files.push(fc);
+            }) {
+                files.push(prev);
             }
+        } else if line == "end_of_record" {
+            let Some(fc) = current.take() else {
+                return Err("malformed LCOV: end_of_record without active SF".to_owned());
+            };
+            files.push(fc);
         } else if let Some(fc) = current.as_mut() {
             apply_lcov_record(line, fc)?;
+        } else {
+            return Err(format!("malformed LCOV record outside SF block: {line}"));
         }
     }
     if let Some(fc) = current {
         files.push(fc);
+    }
+    if files.is_empty() {
+        return Err("invalid LCOV tracefile: no SF records found".to_owned());
     }
     Ok(files)
 }

@@ -21,9 +21,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-XCTEST_CASE_RE = re.compile(
-    r"^Test Case '([^']+)'\s+(passed|failed|skipped)\s+\(([0-9.]+)\s+seconds\)"
-)
+XCTEST_CASE_RE = re.compile(r"^Test Case '([^']+)'\s+(passed|failed|skipped)\s+\(([0-9.]+)\s+seconds\)")
 
 
 @dataclass(frozen=True)
@@ -93,8 +91,6 @@ class FleetLeaseGuard:
             fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
         with contextlib.suppress(OSError):
             os.close(self.lock_fd)
-        with contextlib.suppress(OSError):
-            self.lock_path.unlink(missing_ok=True)
 
 
 def _expand_macros(raw: str, test_root: Path, test_host: Path | None) -> str:
@@ -222,6 +218,18 @@ def build_shards(
     return [(i, dev, buckets[i]) for i, dev in enumerate(devices) if buckets[i] or i == 0]
 
 
+def _read_proc_starttime(pid: int) -> int:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return 0
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return 0
+    rest = raw[rparen + 1 :].split()
+    return int(rest[19]) if len(rest) > 19 and rest[19].isdigit() else 0
+
+
 def acquire_fleet_lease(
     state_dir: Path,
     udid: str,
@@ -250,7 +258,7 @@ def acquire_fleet_lease(
         "udid": udid,
         "holder_id": f"xctest-{run_id}-shard-{shard_idx}",
         "holder_pid": os.getpid(),
-        "holder_start_ticks": 0,
+        "holder_start_ticks": _read_proc_starttime(os.getpid()),
         "owner_kind": "xctest",
         "reset_policy": reset_policy,
         "acquired_unix_ms": now_ms,
@@ -373,15 +381,30 @@ def summarize_lcov_text(lcov_text: str) -> CoverageStats:
     cur_file = ""
     for line in lcov_text.splitlines():
         s = line.strip()
+        if not s or s.startswith("TN:"):
+            continue
         if s.startswith("SF:"):
             cur_file = s[3:]
+            if not cur_file:
+                raise ValueError("malformed LCOV SF record: empty path")
             files_seen.add(cur_file)
+        elif s == "end_of_record":
+            if not cur_file:
+                raise ValueError("malformed LCOV: end_of_record before SF")
+            cur_file = ""
         elif s.startswith("DA:"):
+            if not cur_file:
+                raise ValueError(f"malformed LCOV DA record before SF: {s}")
             parts = s[3:].split(",")
-            if len(parts) >= 2 and parts[1].isdigit():
-                lines_found += 1
-                if int(parts[1]) > 0:
-                    lines_hit += 1
+            if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                raise ValueError(f"malformed LCOV DA record: {s}")
+            lines_found += 1
+            if int(parts[1]) > 0:
+                lines_hit += 1
+        elif not cur_file:
+            raise ValueError(f"malformed LCOV record outside SF block: {s}")
+    if not files_seen:
+        raise ValueError("invalid LCOV input: no SF records found")
     pct = (lines_hit * 100.0 / lines_found) if lines_found > 0 else 0.0
     return CoverageStats(
         files_count=len(files_seen),
@@ -520,13 +543,19 @@ def _run_shard_on_device(
         env = os.environ.copy()
         for k, v in target.env_vars.items():
             env[f"SIMCTL_CHILD_{k}"] = v
+        env["SIMCTL_CHILD_XSIM_SHARD_INDEX"] = str(shard_idx)
+        env["SIMCTL_CHILD_XSIM_SHARD_TEST_ID"] = ident
         if profraw_dir is not None:
             env["SIMCTL_CHILD_LLVM_PROFILE_FILE"] = str(profraw_dir / f"shard{shard_idx}-%p-%m.profraw")
         extra_args: list[str] = list(target.command_line_args)
         event_path: Path | None = None
-        if target.framework == "swift-testing" and profraw_dir is not None:
-            event_path = profraw_dir / f"events-{shard_idx}.jsonl"
-            extra_args.extend(["--experimental-event-stream-output-path", str(event_path)])
+        if target.framework == "swift-testing":
+            if profraw_dir is not None:
+                event_path = profraw_dir / f"events-{shard_idx}.jsonl"
+                extra_args.extend(["--experimental-event-stream-output-path", str(event_path)])
+            extra_args.extend(["--filter", ident])
+        else:
+            extra_args.append(f"--only-testing:{ident}")
         cmd = [xsim_bin, "simctl", "spawn", udid, str(target.test_host_path), *extra_args]
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
         combined = proc.stdout + "\n" + proc.stderr
@@ -554,6 +583,14 @@ def _run_shard_on_device(
     return outcomes
 
 
+def _verify_held_leases(state_dir: Path, shards: list[tuple[int, str, list[tuple[XctestTarget, str]]]]) -> None:
+    leases_dir = state_dir / "fleet" / "leases"
+    for _idx, udid, _work in shards:
+        json_path = leases_dir / f"{udid}.json"
+        if not json_path.is_file():
+            raise RuntimeError(f"Expected caller-held fleet lease metadata at {json_path}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Clean-room xsim XCTest/XCUITest/Swift Testing runner")
     parser.add_argument("--xctestrun", type=Path, required=True)
@@ -561,6 +598,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--runtimes-dir", type=Path, required=False)
     parser.add_argument("--xsim-bin", default="xsim")
+    parser.add_argument("--run-id")
+    parser.add_argument("--leases-held", action="store_true", help="Caller already holds fleet/leases/<udid>")
+    parser.add_argument("--shards", type=int, help="Expected shard count (>= 1)")
     parser.add_argument("--result-bundle", type=Path)
     parser.add_argument("--junit", type=Path)
     parser.add_argument("--lcov", type=Path)
@@ -570,21 +610,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-testing", action="append", default=[])
     args = parser.parse_args(argv)
 
+    if args.shards is not None and args.shards < 1:
+        parser.error("--shards must be >= 1")
+
     _fmt, targets = parse_xctestrun(args.xctestrun)
     devices = [d.strip() for d in args.devices.split(",") if d.strip()]
+    if args.shards is not None:
+        devices = devices[: args.shards]
     items = expand_targets_to_cases(targets, args.only_testing, args.skip_testing)
     shards = build_shards(items, devices)
 
-    run_id = f"run-{int(time.time() * 1000)}"
+    run_id = args.run_id or f"run-{int(time.time() * 1000)}"
     profraw_dir = (args.state_dir / "fleet" / "profraw" / run_id) if (args.coverage or args.lcov) else None
     if profraw_dir is not None:
         profraw_dir.mkdir(parents=True, exist_ok=True)
 
     leases: list[FleetLeaseGuard] = []
     outcomes: list[TestOutcome] = []
+    failed_shards: list[tuple[int, str, list[tuple[XctestTarget, str]], Exception]] = []
+    healthy_devices: list[str] = []
     try:
-        for idx, udid, _work in shards:
-            leases.append(acquire_fleet_lease(args.state_dir, udid, run_id, idx))
+        if args.leases_held:
+            _verify_held_leases(args.state_dir, shards)
+        else:
+            for idx, udid, _work in shards:
+                leases.append(acquire_fleet_lease(args.state_dir, udid, run_id, idx))
         with ThreadPoolExecutor(max_workers=max(1, len(shards))) as pool:
             futs = {
                 pool.submit(_run_shard_on_device, args.xsim_bin, idx, udid, work, profraw_dir, args.dry_run): (
@@ -594,33 +644,36 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 for idx, udid, work in shards
             }
-            healthy = [udid for _i, udid, _w in shards]
             for fut in as_completed(futs):
                 idx, udid, work = futs[fut]
                 try:
                     outcomes.extend(fut.result())
+                    healthy_devices.append(udid)
                 except Exception as exc:
-                    fallback = [d for d in healthy if d != udid]
-                    if fallback and not args.dry_run:
-                        outcomes.extend(
-                            _run_shard_on_device(args.xsim_bin, idx, fallback[0], work, profraw_dir, False)
-                        )
-                    else:
-                        suite, name = _split_suite_name(work[0][1] if work else "Shard/Crash")
-                        outcomes.append(
-                            TestOutcome(
-                                identifier=f"{suite}/{name}",
-                                target="ShardRunner",
-                                suite=suite,
-                                name=name,
-                                framework="xctest",
-                                status="failed",
-                                duration_ms=0,
-                                device_udid=udid,
-                                shard_index=idx,
-                                failure_message=str(exc),
-                            )
-                        )
+                    failed_shards.append((idx, udid, work, exc))
+        for idx, udid, work, exc in failed_shards:
+            fallback = [d for d in healthy_devices if d != udid]
+            if fallback and not args.dry_run:
+                try:
+                    outcomes.extend(_run_shard_on_device(args.xsim_bin, idx, fallback[0], work, profraw_dir, False))
+                    continue
+                except Exception as rec_exc:
+                    exc = RuntimeError(f"{exc}; recovery on {fallback[0]} failed: {rec_exc}")
+            suite, name = _split_suite_name(work[0][1] if work else "Shard/Crash")
+            outcomes.append(
+                TestOutcome(
+                    identifier=f"{suite}/{name}",
+                    target="ShardRunner",
+                    suite=suite,
+                    name=name,
+                    framework="xctest",
+                    status="failed",
+                    duration_ms=0,
+                    device_udid=udid,
+                    shard_index=idx,
+                    failure_message=str(exc),
+                )
+            )
     finally:
         for lease in leases:
             lease.release()
