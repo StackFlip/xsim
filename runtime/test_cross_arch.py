@@ -9,6 +9,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -922,6 +923,74 @@ class CrossArchQualificationTests(unittest.TestCase):
             ):
                 query_pallas_runtime(platform="ios")
             self.assertEqual(missing_reqs, [])
+
+    def test_arm64_jit_clean_room_layout_and_patch(self) -> None:
+        jit_dir = REPO_ROOT / "guest" / "arm64-jit"
+        required_files = (
+            jit_dir / "CMakeLists.txt",
+            jit_dir / "include" / "mldr_arm64_jit.h",
+            jit_dir / "patches" / "dynarmic-a4660158-arm64-v81-v83.patch",
+            jit_dir / "src" / "aot_cache.cpp",
+            jit_dir / "src" / "cold_interpreter.cpp",
+            jit_dir / "src" / "elf_loader.cpp",
+            jit_dir / "src" / "jit_runtime.cpp",
+            jit_dir / "src" / "mldr_jit_cli.cpp",
+            jit_dir / "tests" / "unit_tests.cpp",
+            jit_dir / "tests" / "run_diff_against_qemu.py",
+        )
+        for path in required_files:
+            self.assertTrue(path.is_file(), f"missing arm64-jit artifact: {path}")
+
+        forbidden = (
+            "/home/" + "sal",
+            "/mnt/" + "DATA",
+            "xsim" + "-linux",
+            "xsim" + "-native",
+            "x86" + "sim",
+        )
+        for path in jit_dir.rglob("*"):
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for token in forbidden:
+                self.assertNotIn(token, text, f"forbidden token {token!r} in {path}")
+            if path.suffix in {".h", ".cpp", ".py"}:
+                self.assertIn("SPDX-License-Identifier: 0BSD", text, f"missing 0BSD SPDX in {path}")
+
+        patch_text = (jit_dir / "patches" / "dynarmic-a4660158-arm64-v81-v83.patch").read_text(encoding="utf-8")
+        for expected_marker in (
+            "diff --git a/src/dynarmic/common/fp/op/FP16Arith.h",
+            "diff --git a/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp",
+            "diff --git a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp",
+            "diff --git a/src/dynarmic/backend/x64/emit_x64_floating_point.cpp",
+            "diff --git a/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp",
+            "FPToFixedJS_F64_S32",
+            "A64AtomicCAS128",
+        ):
+            self.assertIn(expected_marker, patch_text)
+
+    def test_arm64_jit_live_ctest_and_qemu_diff_when_env_present(self) -> None:
+        jit_unit = os.environ.get("XSIM_MLDR_ARM64_JIT_TESTS")
+        jit_bin = os.environ.get("XSIM_MLDR_ARM64_JIT")
+        qemu_bin = os.environ.get("XSIM_QEMU_AARCH64")
+        if not (jit_unit and jit_bin and qemu_bin):
+            return
+        unit_proc = subprocess.run([jit_unit], capture_output=True, text=True, check=False)
+        self.assertEqual(unit_proc.returncode, 0, msg=unit_proc.stdout + unit_proc.stderr)
+        diff_proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "guest" / "arm64-jit" / "tests" / "run_diff_against_qemu.py"),
+                "--jit-bin",
+                jit_bin,
+                "--qemu-bin",
+                qemu_bin,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(diff_proc.returncode, 0, msg=diff_proc.stdout + diff_proc.stderr)
 
 
 def _main() -> int:
