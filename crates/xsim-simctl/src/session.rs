@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use xsim_core::env::XsimPaths;
 use xsim_core::oci_pin::OciImagePin;
 use xsim_runtime::jetsam::read_proc_start_ticks;
+use xsim_runtime::manifest::{
+    ContainerLaunchOptions, ContainerSeccompPosture, write_seccomp_profile,
+};
 use xsim_runtime::supervisor::{
     FleetSupervisor, HostAdmissionPolicy, LeaseOwnerKind, LeaseRequest, ResetPolicy,
     read_json_file, write_json_atomic,
@@ -1593,8 +1596,13 @@ fn build_detached_run_argv(
         boot_profile,
         frame_trace: frame_trace_enabled(env_vars),
     };
+    let mut opts = ContainerLaunchOptions::for_engine(engine);
+    if engine == ContainerEngine::Podman {
+        let seccomp_path = write_seccomp_profile(&layout.session_dir)?;
+        opts.isolation.seccomp = ContainerSeccompPosture::CustomProfile(seccomp_path);
+    }
     launch
-        .to_detached_run_argv()
+        .to_detached_run_argv_with_options(&opts)
         .map_err(|e| format!("container spec error: {e}"))
 }
 
@@ -3451,6 +3459,45 @@ mod tests {
         assert!(ops.contains(&(MVH_OP_BIND_DEVICE_ENDPOINT, 2)));
         assert!(ops.contains(&(MVH_OP_UNBIND_DEVICE_ENDPOINT, 1)));
         assert!(ops.contains(&(MVH_OP_UNBIND_DEVICE_ENDPOINT, 2)));
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn build_detached_run_argv_attaches_hardened_seccomp_profile_for_podman() {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-sec-{}", now_nanos()));
+        let udid = "33333333-4444-4555-8666-777777777777";
+        let (paths, runtime, _device) = make_synthetic_boot_inputs(&root, udid);
+        let layout = device_layout(&paths, udid);
+        let boot_script = layout.session_dir.join("in_container_boot.py");
+        let sock_dir = root.join("sock");
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::write(&boot_script, "#!/usr/bin/env python3\n").unwrap();
+        let env = BTreeMap::new();
+
+        let (prog, argv) = build_detached_run_argv(
+            &layout,
+            &runtime,
+            udid,
+            "sim-test",
+            &sock_dir,
+            &boot_script,
+            ContainerEngine::Podman,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(prog, "podman");
+        let seccomp_path = layout.session_dir.join("xsim-seccomp.json");
+        assert!(seccomp_path.is_file());
+        let expected_opt = format!("seccomp={}", seccomp_path.display());
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--security-opt", expected_opt.as_str()])
+        );
+        assert!(argv.contains(&"--userns=keep-id".to_owned()));
+        assert!(argv.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
+        assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_CHROOT"]));
+        assert!(!argv.iter().any(|a| a.contains("unconfined")));
         assert!(fs::remove_dir_all(&root).is_ok());
     }
 }

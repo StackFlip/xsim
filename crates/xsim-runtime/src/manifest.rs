@@ -234,7 +234,12 @@ pub fn discover_prepared_runtimes(runtimes_dir: &Path) -> Result<Vec<DiscoveredR
     Ok(runtimes)
 }
 
-/// Non-root UID/GID identity inside the OCI simulator container.
+/// Container-internal UID/GID identity inside the OCI simulator container.
+///
+/// Docker (and non-`keep-id` launches) enforce strictly non-root UID/GID (`uid > 0 && gid > 0`).
+/// Rootless Podman with `--userns=keep-id` may use container-local `0:0` (mapped to an
+/// unprivileged host subuid) so `in_container_boot.py` and `bootstrap-host-rendezvous` can
+/// drop privileges to host-mapped `1000:1000` (`--userns=keep-id`) without running as host root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContainerUidGid {
     pub uid: u32,
@@ -242,6 +247,12 @@ pub struct ContainerUidGid {
 }
 
 impl ContainerUidGid {
+    /// Container-local bootstrap identity (`0:0`) permitted strictly inside rootless `--userns=keep-id`.
+    #[must_use]
+    pub const fn rootless_keep_id_bootstrap() -> Self {
+        Self { uid: 0, gid: 0 }
+    }
+
     /// Resolve the current host user UID/GID, substituting `1000:1000` if running as `0:0`.
     #[must_use]
     pub fn from_host_non_root() -> Self {
@@ -256,7 +267,7 @@ impl ContainerUidGid {
     fn validate(self) -> Result<(), String> {
         if self.uid == 0 || self.gid == 0 {
             return Err(format!(
-                "refusing root container uid:gid {}:{} (non-root required by ADR-0002)",
+                "refusing root container uid:gid {}:{} (non-root required without --userns=keep-id)",
                 self.uid, self.gid
             ));
         }
@@ -318,19 +329,28 @@ pub struct ContainerIsolationProfile {
 }
 
 impl ContainerIsolationProfile {
-    /// Construct ADR-0002-aligned defaults for `Podman` (`--userns=keep-id`) or `Docker` (non-root)
-    /// derived dynamically from the host user's non-root UID/GID.
+    /// Construct ADR-0002-aligned defaults for `Podman` (`--userns=keep-id` + rootless container
+    /// bootstrap `0:0` mapped to host subuid while `1000:1000` device data maps to the host user)
+    /// or `Docker` (strict non-root host UID/GID).
     #[must_use]
     pub fn for_engine(engine: ContainerEngine) -> Self {
-        Self::for_engine_with_uid(engine, ContainerUidGid::from_host_non_root())
+        match engine {
+            ContainerEngine::Podman => {
+                Self::for_engine_with_uid(engine, ContainerUidGid::rootless_keep_id_bootstrap())
+            }
+            ContainerEngine::Docker => {
+                Self::for_engine_with_uid(engine, ContainerUidGid::from_host_non_root())
+            }
+        }
     }
 
-    /// Construct ADR-0002-aligned defaults for `engine` using explicit non-root `identity`.
+    /// Construct ADR-0002-aligned defaults for `engine` using explicit `identity`.
     ///
     /// Keeps `no_new_privileges: false` so setuid `/usr/bin/darling` (`chmod 4755`) can establish
-    /// Darling namespaces while `--cap-drop ALL` + scoped minimal capabilities (`SYS_PTRACE`,
-    /// `SYS_NICE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID`, plus `SYS_ADMIN` on
-    /// `Podman` rootless userns) maintain least privilege without disabling seccomp/MAC.
+    /// Darling namespaces while `--cap-drop ALL` + scoped minimal capabilities (`SYS_CHROOT` for
+    /// `setns(CLONE_NEWNS)`, `SYS_PTRACE`, `SYS_NICE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`,
+    /// `SETGID`, plus `SYS_ADMIN` on `Podman` rootless userns) maintain least privilege without
+    /// disabling seccomp/MAC.
     #[must_use]
     pub fn for_engine_with_uid(engine: ContainerEngine, identity: ContainerUidGid) -> Self {
         match engine {
@@ -340,6 +360,7 @@ impl ContainerIsolationProfile {
                 drop_all_caps: true,
                 added_caps: vec![
                     "SYS_ADMIN".to_owned(),
+                    "SYS_CHROOT".to_owned(),
                     "SYS_PTRACE".to_owned(),
                     "SYS_NICE".to_owned(),
                     "SETUID".to_owned(),
@@ -358,6 +379,7 @@ impl ContainerIsolationProfile {
                 userns: PodmanUsernsMode::EngineDefault,
                 drop_all_caps: true,
                 added_caps: vec![
+                    "SYS_CHROOT".to_owned(),
                     "SYS_PTRACE".to_owned(),
                     "SYS_NICE".to_owned(),
                     "SETUID".to_owned(),
@@ -375,7 +397,14 @@ impl ContainerIsolationProfile {
     }
 
     fn validate(&self) -> Result<(), String> {
-        self.identity.validate()?;
+        if self.userns != PodmanUsernsMode::KeepId {
+            self.identity.validate()?;
+        } else if (self.identity.uid == 0) != (self.identity.gid == 0) {
+            return Err(format!(
+                "podman --userns=keep-id identity {}:{} cannot mix 0 and non-zero uid/gid",
+                self.identity.uid, self.identity.gid
+            ));
+        }
         for cap in &self.added_caps {
             if cap.trim().is_empty()
                 || !cap
@@ -536,12 +565,23 @@ pub struct ContainerLaunchOptions {
 }
 
 impl ContainerLaunchOptions {
-    /// Build default hardened options for `engine`.
+    /// Build default hardened options for `engine`, gating Podman `--blkio-weight` on
+    /// whether the caller's Linux cgroup delegates the `io`/`blkio` controller.
     #[must_use]
     pub fn for_engine(engine: ContainerEngine) -> Self {
+        Self::for_engine_with_io_controller(engine, current_cgroup_has_io_controller())
+    }
+
+    /// Construct default options with explicit host `io`/`blkio` delegation knowledge.
+    #[must_use]
+    pub fn for_engine_with_io_controller(engine: ContainerEngine, io_controller: bool) -> Self {
+        let mut resources = ContainerResourceCaps::default();
+        if engine == ContainerEngine::Podman && !io_controller {
+            resources.blkio_weight = None;
+        }
         Self {
             isolation: ContainerIsolationProfile::for_engine(engine),
-            resources: ContainerResourceCaps::default(),
+            resources,
         }
     }
 
@@ -551,10 +591,69 @@ impl ContainerLaunchOptions {
     }
 }
 
+fn current_cgroup_has_io_controller() -> bool {
+    cgroup_supports_io_controller(Path::new("/proc/self/cgroup"), Path::new("/sys/fs/cgroup"))
+}
+
+fn cgroup_supports_io_controller(proc_cgroup: &Path, cgroup_mount: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(proc_cgroup) else {
+        return false;
+    };
+    for line in contents.lines() {
+        let mut parts = line.splitn(3, ':');
+        let Some(hier) = parts.next() else {
+            continue;
+        };
+        let Some(subsystems) = parts.next() else {
+            continue;
+        };
+        let Some(rel_path) = parts.next() else {
+            continue;
+        };
+        if hier == "0" && subsystems.is_empty() {
+            if cgroup_v2_has_io_controller(cgroup_mount, rel_path) {
+                return true;
+            }
+            continue;
+        }
+        if subsystems.split(',').any(|s| s == "blkio")
+            && cgroup_v1_has_blkio_weight(cgroup_mount, rel_path)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cgroup_v2_has_io_controller(cgroup_mount: &Path, rel_path: &str) -> bool {
+    let trimmed = rel_path.trim().trim_start_matches('/');
+    let ctrl_path = if trimmed.is_empty() {
+        cgroup_mount.join("cgroup.controllers")
+    } else {
+        cgroup_mount.join(trimmed).join("cgroup.controllers")
+    };
+    let Ok(controllers) = fs::read_to_string(ctrl_path) else {
+        return false;
+    };
+    controllers.split_whitespace().any(|c| c == "io")
+}
+
+fn cgroup_v1_has_blkio_weight(cgroup_mount: &Path, rel_path: &str) -> bool {
+    let trimmed = rel_path.trim().trim_start_matches('/');
+    let base = cgroup_mount.join("blkio");
+    let weight_path = if trimmed.is_empty() {
+        base.join("blkio.weight")
+    } else {
+        base.join(trimmed).join("blkio.weight")
+    };
+    weight_path.is_file()
+}
+
 const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "accept",
     "accept4",
     "access",
+    "alarm",
     "arch_prctl",
     "bind",
     "brk",
@@ -563,6 +662,7 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "chdir",
     "chmod",
     "chown",
+    "chroot",
     "clock_getres",
     "clock_gettime",
     "clock_nanosleep",
@@ -572,13 +672,17 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "close_range",
     "connect",
     "copy_file_range",
+    "creat",
     "dup",
     "dup2",
     "dup3",
+    "epoll_create",
     "epoll_create1",
     "epoll_ctl",
     "epoll_pwait",
+    "epoll_pwait2",
     "epoll_wait",
+    "eventfd",
     "eventfd2",
     "execve",
     "execveat",
@@ -586,23 +690,31 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "exit_group",
     "faccessat",
     "faccessat2",
+    "fadvise64",
     "fallocate",
     "fchdir",
     "fchmod",
     "fchmodat",
+    "fchmodat2",
     "fchown",
     "fchownat",
     "fcntl",
     "fdatasync",
+    "fgetxattr",
+    "flistxattr",
     "flock",
     "fork",
+    "fremovexattr",
+    "fsetxattr",
     "fstat",
     "fstatfs",
     "fsync",
     "ftruncate",
     "futex",
+    "get_robust_list",
     "getcpu",
     "getcwd",
+    "getdents",
     "getdents64",
     "getegid",
     "geteuid",
@@ -628,9 +740,14 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "getuid",
     "getxattr",
     "inotify_add_watch",
+    "inotify_init",
     "inotify_init1",
     "inotify_rm_watch",
     "ioctl",
+    "ioprio_get",
+    "ioprio_set",
+    "kcmp",
+    "keyctl",
     "kill",
     "lchown",
     "lgetxattr",
@@ -638,15 +755,22 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "linkat",
     "listen",
     "listxattr",
-    "llistxattr",
+    "lremovexattr",
     "lseek",
+    "lsetxattr",
+    "llistxattr",
     "lstat",
     "madvise",
+    "membarrier",
     "memfd_create",
+    "mincore",
     "mkdir",
     "mkdirat",
+    "mknod",
     "mknodat",
     "mlock",
+    "mlock2",
+    "mlockall",
     "mmap",
     "modify_ldt",
     "mount",
@@ -654,13 +778,19 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "mremap",
     "msync",
     "munlock",
+    "munlockall",
     "munmap",
     "nanosleep",
     "newfstatat",
+    "nice",
     "open",
     "openat",
     "openat2",
     "pause",
+    "personality",
+    "pidfd_getfd",
+    "pidfd_open",
+    "pidfd_send_signal",
     "pipe",
     "pipe2",
     "pivot_root",
@@ -669,6 +799,7 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "prctl",
     "pread64",
     "preadv",
+    "preadv2",
     "prlimit64",
     "process_vm_readv",
     "process_vm_writev",
@@ -676,12 +807,15 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "ptrace",
     "pwrite64",
     "pwritev",
+    "pwritev2",
     "read",
     "readlink",
     "readlinkat",
     "readv",
     "recvfrom",
+    "recvmmsg",
     "recvmsg",
+    "removexattr",
     "rename",
     "renameat",
     "renameat2",
@@ -696,13 +830,19 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "rt_sigsuspend",
     "rt_sigtimedwait",
     "rt_tgsigqueueinfo",
+    "sched_get_priority_max",
+    "sched_get_priority_min",
     "sched_getaffinity",
+    "sched_getattr",
     "sched_getparam",
     "sched_getscheduler",
+    "sched_rr_get_interval",
     "sched_setaffinity",
+    "sched_setattr",
     "sched_setparam",
     "sched_setscheduler",
     "sched_yield",
+    "seccomp",
     "select",
     "sendfile",
     "sendmmsg",
@@ -713,6 +853,7 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "setgid",
     "setgroups",
     "setitimer",
+    "setns",
     "setpgid",
     "setpriority",
     "setregid",
@@ -723,8 +864,15 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "setsid",
     "setsockopt",
     "setuid",
+    "setxattr",
+    "shmat",
+    "shmctl",
+    "shmdt",
+    "shmget",
     "shutdown",
     "sigaltstack",
+    "signalfd",
+    "signalfd4",
     "socket",
     "socketpair",
     "splice",
@@ -734,20 +882,34 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "symlink",
     "symlinkat",
     "sync",
+    "sync_file_range",
+    "syncfs",
+    "sysinfo",
+    "syslog",
+    "tee",
     "tgkill",
+    "timer_create",
+    "timer_delete",
+    "timer_getoverrun",
+    "timer_gettime",
+    "timer_settime",
     "timerfd_create",
     "timerfd_gettime",
     "timerfd_settime",
+    "times",
     "tkill",
     "truncate",
     "umask",
+    "umount",
     "umount2",
     "uname",
     "unlink",
     "unlinkat",
     "unshare",
     "userfaultfd",
+    "utime",
     "utimensat",
+    "utimes",
     "vfork",
     "wait4",
     "waitid",
@@ -755,17 +917,62 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "writev",
 ];
 
-/// Generate a minimal hardened OCI seccomp JSON policy allowing POSIX + Darling syscalls.
+/// High-risk / kernel-module / hardware-I/O syscalls denied unconditionally by `xsim-seccomp.json`.
+const XSIM_SECCOMP_DENIED_SYSCALLS: &[&str] = &[
+    "acct",
+    "afs_syscall",
+    "bdflush",
+    "bpf",
+    "create_module",
+    "delete_module",
+    "finit_module",
+    "get_kernel_syms",
+    "getpmsg",
+    "init_module",
+    "iopl",
+    "ioperm",
+    "kexec_file_load",
+    "kexec_load",
+    "lookup_dcookie",
+    "nfsservctl",
+    "putpmsg",
+    "query_module",
+    "reboot",
+    "security",
+    "swapon",
+    "swapoff",
+    "sysfs",
+    "tuxcall",
+    "uselib",
+    "ustat",
+    "vm86",
+    "vm86old",
+    "vserver",
+];
+
+/// Generate a hardened OCI seccomp JSON policy blocking dangerous kernel/privileged syscalls
+/// (`SCMP_ACT_ERRNO`) while preserving Darling/glibc/iOS Simulator runtime compatibility.
 #[must_use]
 pub fn default_xsim_seccomp_profile_json() -> String {
     serde_json::json!({
-        "defaultAction": "SCMP_ACT_ERRNO",
-        "defaultErrnoRet": 1,
-        "architectures": ["SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"],
-        "syscalls": [{
-            "names": XSIM_SECCOMP_SYSCALLS,
-            "action": "SCMP_ACT_ALLOW"
-        }]
+        "defaultAction": "SCMP_ACT_ALLOW",
+        "architectures": [
+            "SCMP_ARCH_X86_64",
+            "SCMP_ARCH_X86",
+            "SCMP_ARCH_X32",
+            "SCMP_ARCH_AARCH64"
+        ],
+        "syscalls": [
+            {
+                "names": XSIM_SECCOMP_DENIED_SYSCALLS,
+                "action": "SCMP_ACT_ERRNO",
+                "errnoRet": 1
+            },
+            {
+                "names": XSIM_SECCOMP_SYSCALLS,
+                "action": "SCMP_ACT_ALLOW"
+            }
+        ]
     })
     .to_string()
 }
@@ -775,6 +982,7 @@ pub fn default_xsim_seccomp_profile_json() -> String {
 /// # Errors
 /// Returns an error string when directory creation or atomic write fails.
 pub fn write_seccomp_profile(dir: &Path) -> Result<PathBuf, String> {
+    static NEXT_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     if !dir.is_absolute() {
         return Err(format!(
             "seccomp profile directory must be absolute, got {}",
@@ -784,7 +992,11 @@ pub fn write_seccomp_profile(dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(dir)
         .map_err(|e| format!("create seccomp dir {} failed: {e}", dir.display()))?;
     let path = dir.join("xsim-seccomp.json");
-    let tmp = dir.join(format!(".xsim-seccomp.json.tmp.{}", std::process::id()));
+    let nonce = NEXT_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".xsim-seccomp.json.tmp.{}.{nonce}",
+        std::process::id()
+    ));
     fs::write(&tmp, default_xsim_seccomp_profile_json())
         .map_err(|e| format!("write seccomp profile {} failed: {e}", tmp.display()))?;
     fs::rename(&tmp, &path)
@@ -1343,6 +1555,22 @@ mod tests {
         }
     }
 
+    fn assert_common_hardened_flags(argv: &[String]) {
+        assert!(argv.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
+        assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_CHROOT"]));
+        assert!(argv.windows(2).any(|w| w == ["--cap-add", "CHOWN"]));
+        assert!(argv.windows(2).any(|w| w == ["--cap-add", "SETUID"]));
+        assert!(argv.windows(2).any(|w| w == ["--device", "/dev/fuse"]));
+        assert!(argv.windows(2).any(|w| w == ["--shm-size", "2g"]));
+        assert!(argv.windows(2).any(|w| w == ["--pids-limit", "8192"]));
+        assert!(argv.windows(2).any(|w| w == ["--cpus", "4.000"]));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--memory", &format!("{DEFAULT_CONTAINER_MEMORY_BYTES}b")])
+        );
+        assert!(!argv.iter().any(|a| a == "seccomp=unconfined"));
+    }
+
     #[test]
     fn builds_podman_docker_detached_launch_and_exec_spawn_argv() {
         let Ok((prog, podman_argv)) = sample_launch(ContainerEngine::Podman).to_detached_run_argv()
@@ -1377,26 +1605,27 @@ mod tests {
         assert!(podman_argv.contains(&"--userns=keep-id".to_owned()));
         assert!(!docker_argv.contains(&"--userns=keep-id".to_owned()));
         let expected_id = ContainerUidGid::from_host_non_root();
-        let expected_user = format!("{}:{}", expected_id.uid, expected_id.gid);
-        for argv in [&podman_argv, &docker_argv] {
-            assert!(
-                argv.windows(2)
-                    .any(|w| w == ["--user", expected_user.as_str()])
-            );
-            assert!(argv.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
-            assert!(argv.windows(2).any(|w| w == ["--cap-add", "CHOWN"]));
-            assert!(argv.windows(2).any(|w| w == ["--cap-add", "SETUID"]));
-            assert!(argv.windows(2).any(|w| w == ["--device", "/dev/fuse"]));
-            assert!(argv.windows(2).any(|w| w == ["--shm-size", "2g"]));
-            assert!(argv.windows(2).any(|w| w == ["--pids-limit", "8192"]));
-            assert!(argv.windows(2).any(|w| w == ["--cpus", "4.000"]));
-            assert!(argv.windows(2).any(|w| w == ["--blkio-weight", "500"]));
-            assert!(
-                argv.windows(2)
-                    .any(|w| w == ["--memory", &format!("{DEFAULT_CONTAINER_MEMORY_BYTES}b")])
-            );
-            assert!(!argv.iter().any(|a| a == "0:0" || a == "seccomp=unconfined"));
-        }
+        let expected_docker_user = format!("{}:{}", expected_id.uid, expected_id.gid);
+        assert!(podman_argv.windows(2).any(|w| w == ["--user", "0:0"]));
+        assert!(
+            docker_argv
+                .windows(2)
+                .any(|w| w == ["--user", expected_docker_user.as_str()])
+        );
+        assert!(!docker_argv.iter().any(|a| a == "0:0"));
+        assert_common_hardened_flags(&podman_argv);
+        assert_common_hardened_flags(&docker_argv);
+        assert!(
+            docker_argv
+                .windows(2)
+                .any(|w| w == ["--blkio-weight", "500"])
+        );
+        assert_eq!(
+            podman_argv
+                .windows(2)
+                .any(|w| w == ["--blkio-weight", "500"]),
+            current_cgroup_has_io_controller()
+        );
         assert!(
             !docker_argv
                 .windows(2)
@@ -1410,13 +1639,44 @@ mod tests {
     }
 
     #[test]
+    fn gates_podman_blkio_weight_on_io_controller() {
+        let (_, podman_no_io) = sample_launch(ContainerEngine::Podman)
+            .to_detached_run_argv_with_options(
+                &ContainerLaunchOptions::for_engine_with_io_controller(
+                    ContainerEngine::Podman,
+                    false,
+                ),
+            )
+            .unwrap();
+        assert!(!podman_no_io.iter().any(|a| a == "--blkio-weight"));
+        let (_, podman_with_io) = sample_launch(ContainerEngine::Podman)
+            .to_detached_run_argv_with_options(
+                &ContainerLaunchOptions::for_engine_with_io_controller(
+                    ContainerEngine::Podman,
+                    true,
+                ),
+            )
+            .unwrap();
+        assert!(
+            podman_with_io
+                .windows(2)
+                .any(|w| w == ["--blkio-weight", "500"])
+        );
+    }
+
+    #[test]
     fn enforces_custom_seccomp_and_io_caps() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let sec_dir = PathBuf::from(format!("/tmp/xsim-sec-{nanos}"));
         let profile = write_seccomp_profile(&sec_dir).unwrap();
-        assert!(fs::read_to_string(&profile).unwrap().contains("mount"));
+        let profile_text = fs::read_to_string(&profile).unwrap();
+        assert!(profile_text.contains("mount"));
+        assert!(profile_text.contains("kexec_load"));
+        assert!(profile_text.contains("SCMP_ACT_ERRNO"));
+        assert!(profile_text.contains("personality"));
+        assert!(profile_text.contains("fchmodat2"));
         let mut hardened = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
         hardened.isolation.seccomp = ContainerSeccompPosture::CustomProfile(profile.clone());
         hardened.isolation.no_new_privileges = true;
@@ -1460,6 +1720,9 @@ mod tests {
                 .to_detached_run_argv_with_options(&opts)
                 .is_err()
         );
+        let mut keep_id_mixed = ContainerLaunchOptions::for_engine(ContainerEngine::Podman);
+        keep_id_mixed.isolation.identity.gid = 1000;
+        assert!(keep_id_mixed.validate().is_err());
         opts = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
         opts.isolation.added_caps.push("bad-cap".to_owned());
         assert!(opts.validate().is_err());
@@ -1633,5 +1896,56 @@ mod tests {
         );
         assert!(merged_argv.contains(&"DYLD_FRAMEWORK_PATH=/tmp/Frameworks".to_owned()));
         assert!(merged_argv.contains(&"A_KEY=2".to_owned()));
+    }
+
+    #[test]
+    fn detects_cgroup_io_controller_delegation_safely() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = PathBuf::from(format!("/tmp/xsim-cg-{nanos}"));
+        let proc_cg = root.join("proc_cgroup");
+        let cg_mount = root.join("cgroup");
+        let slice_dir = cg_mount.join("user.slice/user-1000.slice/user@1000.service");
+        assert!(fs::create_dir_all(&slice_dir).is_ok());
+
+        // Missing proc cgroup must fall back conservatively to false.
+        assert!(!cgroup_supports_io_controller(&proc_cg, &cg_mount));
+
+        // Rootless cgroup v2 delegating only cpu memory pids omits io.
+        assert!(
+            fs::write(
+                &proc_cg,
+                "0::/user.slice/user-1000.slice/user@1000.service\n"
+            )
+            .is_ok()
+        );
+        assert!(fs::write(slice_dir.join("cgroup.controllers"), "cpu memory pids\n").is_ok());
+        assert!(!cgroup_supports_io_controller(&proc_cg, &cg_mount));
+
+        // Adding `io` enables default Podman blkio_weight.
+        assert!(fs::write(slice_dir.join("cgroup.controllers"), "cpu io memory pids\n").is_ok());
+        assert!(cgroup_supports_io_controller(&proc_cg, &cg_mount));
+
+        // Root unified hierarchy (`0::/`) checks `<mount>/cgroup.controllers`.
+        assert!(fs::write(&proc_cg, "0::/\n").is_ok());
+        assert!(
+            fs::write(
+                cg_mount.join("cgroup.controllers"),
+                "cpuset cpu io memory\n"
+            )
+            .is_ok()
+        );
+        assert!(cgroup_supports_io_controller(&proc_cg, &cg_mount));
+
+        // Cgroup v1 blkio fallback checks `blkio/<rel>/blkio.weight`.
+        let v1_dir = cg_mount.join("blkio/user.slice");
+        assert!(fs::create_dir_all(&v1_dir).is_ok());
+        assert!(fs::write(&proc_cg, "4:blkio:/user.slice\n").is_ok());
+        assert!(!cgroup_supports_io_controller(&proc_cg, &cg_mount));
+        assert!(fs::write(v1_dir.join("blkio.weight"), "500\n").is_ok());
+        assert!(cgroup_supports_io_controller(&proc_cg, &cg_mount));
+
+        assert!(fs::remove_dir_all(&root).is_ok());
     }
 }
