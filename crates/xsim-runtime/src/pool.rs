@@ -237,14 +237,15 @@ impl StandbyPool {
             lease_req.requires_gpu = req.requires_gpu;
             lease_req.pool_slot = Some(candidate.slot_id.clone());
 
-            let guard = self
+            let mut guard = self
                 .supervisor
                 .acquire_lease_unlocked(&lease_req, now_unix_ms())?;
             if let Some(cg) = &candidate.cgroup_dir {
                 if let Err(err) = set_cgroup_freeze(cg, false) {
+                    let detached = guard.disarm();
                     drop(
                         self.supervisor
-                            .release_lease_by_id_unlocked(&candidate.udid, &guard.lease().lease_id),
+                            .release_lease_by_id_unlocked(&detached.udid, &detached.lease_id),
                     );
                     return Err(err);
                 }
@@ -253,7 +254,16 @@ impl StandbyPool {
             candidate.state = StandbySlotState::Leased;
             candidate.lease_id = Some(guard.lease().lease_id.clone());
             candidate.last_used_unix_ms = now_unix_ms();
-            write_json_atomic(&self.slot_path(&key, &candidate.slot_id), &candidate)?;
+            if let Err(err) =
+                write_json_atomic(&self.slot_path(&key, &candidate.slot_id), &candidate)
+            {
+                let detached = guard.disarm();
+                drop(
+                    self.supervisor
+                        .release_lease_by_id_unlocked(&detached.udid, &detached.lease_id),
+                );
+                return Err(err);
+            }
             Ok(PoolCheckout {
                 slot: candidate,
                 guard,
@@ -267,7 +277,7 @@ impl StandbyPool {
     /// Returns an error string when lease release, device reset, or re-freeze fails.
     pub fn return_slot(
         &self,
-        checkout: PoolCheckout,
+        mut checkout: PoolCheckout,
         reset_override: Option<ResetPolicy>,
         healthy: bool,
     ) -> Result<ReturnSlotOutcome, String> {
@@ -285,7 +295,7 @@ impl StandbyPool {
             checkout.slot.template_data_dir.as_deref(),
         )?;
 
-        let lease_detached = checkout.guard.into_detached();
+        let lease_detached = checkout.guard.disarm();
         let mut slot = checkout.slot;
         self.supervisor.with_fleet_lock(|| {
             self.supervisor
@@ -588,6 +598,88 @@ mod tests {
         assert_eq!(plan.drain_slot_ids, vec!["s2", "s3"]);
         assert_eq!(plan.ready_count, 1);
         assert_eq!(plan.to_prewarm, 1);
+        assert!(fs::remove_dir_all(&state).is_ok());
+    }
+
+    fn make_test_slot(id: &str, udid: &str, key: &str, cg: Option<PathBuf>) -> StandbySlot {
+        StandbySlot {
+            slot_id: id.to_owned(),
+            udid: udid.to_owned(),
+            pool_key: key.to_owned(),
+            runtime_identifier: "ios".to_owned(),
+            device_type_identifier: "iphone".to_owned(),
+            template_key: None,
+            state: StandbySlotState::Ready,
+            frozen: true,
+            rss_bytes: 100,
+            last_used_unix_ms: 1,
+            reset_count: 0,
+            consecutive_failures: 0,
+            lease_id: None,
+            cgroup_dir: cg,
+            device_data_dir: None,
+            template_data_dir: None,
+        }
+    }
+
+    #[test]
+    fn checkout_freeze_failure_releases_lease_without_deadlock() {
+        let state = temp_dir("neg-freeze");
+        let pool = StandbyPool::new(pool_supervisor(&state));
+        assert!(
+            pool.checkout(&CheckoutRequest::new(
+                "ios",
+                "iphone",
+                "h1",
+                LeaseOwnerKind::Xctest
+            ))
+            .is_err()
+        );
+        let key = canonical_pool_key("ios", "iphone");
+        let slot = make_test_slot("s-bad-cg", "U-BAD-CG", &key, Some(state.join("missing-cg")));
+        assert!(pool.register_slot(&slot).is_ok());
+        assert!(
+            pool.checkout(&CheckoutRequest::new(
+                "ios",
+                "iphone",
+                "h1",
+                LeaseOwnerKind::Xctest
+            ))
+            .is_err()
+        );
+        assert_eq!(pool.supervisor.list_leases().unwrap().len(), 0);
+        assert!(fs::remove_dir_all(&state).is_ok());
+    }
+
+    #[test]
+    fn return_slot_transitions_faulted_and_cold_warming_states() {
+        let state = temp_dir("neg-ret");
+        let pool = StandbyPool::new(pool_supervisor(&state));
+        let key = canonical_pool_key("ios", "iphone");
+        assert!(
+            pool.register_slot(&make_test_slot("s-ok", "U-OK", &key, None))
+                .is_ok()
+        );
+        let mut req1 = CheckoutRequest::new("ios", "iphone", "h1", LeaseOwnerKind::Xctest);
+        req1.reset_policy = ResetPolicy::Warm;
+        let co1 = pool.checkout(&req1).unwrap();
+        let ret_fail = pool.return_slot(co1, None, false).unwrap();
+        assert_eq!(ret_fail.slot.state, StandbySlotState::Faulted);
+        assert_eq!(ret_fail.slot.consecutive_failures, 1);
+
+        let _ = pool.mark_ready(&key, "s-ok", 100).unwrap();
+        let co2 = pool
+            .checkout(&CheckoutRequest::new(
+                "ios",
+                "iphone",
+                "h1",
+                LeaseOwnerKind::Xctest,
+            ))
+            .unwrap();
+        let ret_cold = pool
+            .return_slot(co2, Some(ResetPolicy::Cold), true)
+            .unwrap();
+        assert_eq!(ret_cold.slot.state, StandbySlotState::Warming);
         assert!(fs::remove_dir_all(&state).is_ok());
     }
 }

@@ -455,23 +455,23 @@ fn push_candidate_actions(
         });
     }
 
-    if tier != MemoryPressureTier::Emergency
-        && let Some(dir) = &cand.cgroup_dir
-    {
-        let est = policy
-            .soft_reclaim_chunk_bytes
-            .min(cand.rss_bytes / 2)
-            .max(1);
-        *recovered = recovered.saturating_add(est);
-        actions.push(JetsamAction {
-            udid: cand.udid.clone(),
-            band: cand.band,
-            estimated_reclaim_bytes: est,
-            action: JetsamActionKind::CgroupMemoryReclaim {
-                cgroup_dir: dir.clone(),
-                reclaim_bytes: policy.soft_reclaim_chunk_bytes,
-            },
-        });
+    if tier != MemoryPressureTier::Emergency {
+        if let Some(dir) = &cand.cgroup_dir {
+            let est = policy
+                .soft_reclaim_chunk_bytes
+                .min(cand.rss_bytes / 2)
+                .max(1);
+            *recovered = recovered.saturating_add(est);
+            actions.push(JetsamAction {
+                udid: cand.udid.clone(),
+                band: cand.band,
+                estimated_reclaim_bytes: est,
+                action: JetsamActionKind::CgroupMemoryReclaim {
+                    cgroup_dir: dir.clone(),
+                    reclaim_bytes: policy.soft_reclaim_chunk_bytes,
+                },
+            });
+        }
         return;
     }
 
@@ -517,9 +517,12 @@ fn parse_fixed_bps(raw: &str) -> Result<u32, String> {
     let whole = whole_s
         .parse::<u32>()
         .map_err(|e| format!("invalid PSI integer `{raw}`: {e}"))?;
+    if frac_s.is_empty() || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid PSI fraction `{raw}`"));
+    }
     let mut frac_digits = frac_s.bytes();
-    let d0 = u32::from(frac_digits.next().unwrap_or(b'0').saturating_sub(b'0'));
-    let d1 = u32::from(frac_digits.next().unwrap_or(b'0').saturating_sub(b'0'));
+    let d0 = u32::from(frac_digits.next().unwrap_or(b'0') - b'0');
+    let d1 = u32::from(frac_digits.next().unwrap_or(b'0') - b'0');
     Ok(whole.saturating_mul(100).saturating_add(d0 * 10 + d1))
 }
 
@@ -674,5 +677,45 @@ mod tests {
         };
         let err = execute_jetsam_action(&mismatch).unwrap_err();
         assert!(err.contains("mismatch"));
+    }
+
+    #[test]
+    fn jetsam_negative_space_and_no_evict_before_emergency_without_cgroup() {
+        assert!(MemInfoSnapshot::parse("MemAvailable: 10 kB\n").is_err());
+        assert!(MemInfoSnapshot::parse("MemTotal: 10 kB\n").is_err());
+        assert!(MemInfoSnapshot::parse("MemTotal: nope kB\nMemAvailable: 1 kB\n").is_err());
+        assert!(MemoryPsiSnapshot::parse("some avg10=1.ab avg60=0.00\n").is_err());
+        assert!(MemoryPsiSnapshot::parse("some avg10=bad avg60=0.00\n").is_err());
+        assert!(CgroupMemoryStats::read_from_dir(Path::new("/tmp/no-such-cg-dir-xsim")).is_err());
+        let missing_pid = JetsamAction {
+            udid: "NO-PID".to_owned(),
+            band: JetsamPriorityBand::BootedNonPinned,
+            estimated_reclaim_bytes: 1,
+            action: JetsamActionKind::EvictDevice {
+                pid: None,
+                start_ticks: None,
+            },
+        };
+        assert!(execute_jetsam_action(&missing_pid).is_err());
+
+        let crit_mem = MemInfoSnapshot {
+            total_bytes: 16 * 1024 * 1024 * 1024,
+            available_bytes: 1_500_000_000,
+            swap_total_bytes: 0,
+            swap_free_bytes: 0,
+        };
+        let cands = [JetsamCandidate {
+            udid: "NOCG".to_owned(),
+            band: JetsamPriorityBand::BootedNonPinned,
+            rss_bytes: 2_000_000_000,
+            last_active_unix_ms: 1,
+            frozen: false,
+            cgroup_dir: None,
+            container_pid: Some(1234),
+            container_start_ticks: Some(1),
+        }];
+        let plan = plan_jetsam_reclamation(crit_mem, None, JetsamPolicy::default(), &cands);
+        assert_eq!(plan.tier, MemoryPressureTier::Critical);
+        assert_eq!(plan.actions.len(), 0);
     }
 }

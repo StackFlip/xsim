@@ -411,25 +411,33 @@ def ensure_icons_cache_ownership(data_dir: Path) -> bool:
         st = cache_dir.stat()
         if st.st_uid == 240 and st.st_gid == 1000 and stat.S_IMODE(st.st_mode) == 0o775:
             return True
-    subprocess.run(["chown", "-Rh", "240:1000", str(cache_dir)], check=True)
+    try:
+        subprocess.run(["chown", "-Rh", "240:1000", str(cache_dir)], check=True)
+    except (subprocess.CalledProcessError, OSError):
+        if os.geteuid() == 0:
+            raise
     _strip_acl_xattrs(cache_dir)
-    os.chmod(cache_dir, 0o775)
+    with contextlib.suppress(PermissionError):
+        os.chmod(cache_dir, 0o775)
     for root, dirnames, filenames in os.walk(cache_dir, followlinks=False):
         root_path = Path(root)
         for name in dirnames:
             dpath = root_path / name
             _strip_acl_xattrs(dpath)
             if not dpath.is_symlink() and dpath.is_dir():
-                os.chmod(dpath, 0o775)
+                with contextlib.suppress(PermissionError):
+                    os.chmod(dpath, 0o775)
         for name in filenames:
             fpath = root_path / name
             _strip_acl_xattrs(fpath)
             if not fpath.is_symlink() and fpath.is_file():
-                os.chmod(fpath, 0o664)
+                with contextlib.suppress(PermissionError):
+                    os.chmod(fpath, 0o664)
     stamp.write_text("1\n", encoding="utf-8")
     with contextlib.suppress(PermissionError):
         os.chown(stamp, 240, 1000)
-    os.chmod(stamp, 0o664)
+    with contextlib.suppress(PermissionError):
+        os.chmod(stamp, 0o664)
     return True
 
 
@@ -1377,10 +1385,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     device_owned_stamp = data_dir / ".xsim-owned"
     if not device_owned_stamp.exists():
-        subprocess.run(["chown", "-R", "1000:1000", str(device_dir)], check=True)
-        device_owned_stamp.write_text("1\n")
-        subprocess.run(["chown", "1000:1000", str(device_owned_stamp)], check=True)
+        if os.geteuid() == 0:
+            subprocess.run(["chown", "-R", "1000:1000", str(device_dir)], check=True)
+            device_owned_stamp.write_text("1\n")
+            subprocess.run(["chown", "1000:1000", str(device_owned_stamp)], check=True)
+        else:
+            _ensure_owned_uid_gid(device_dir, os.geteuid(), os.getegid())
+            device_owned_stamp.write_text("1\n")
     icons_cache_owned = ensure_icons_cache_ownership(data_dir)
+    target_uid = 1000 if os.geteuid() == 0 else os.geteuid()
+    target_gid = 1000 if os.getegid() == 0 else os.getegid()
     for owned_root in (
         session_dir / "config",
         session_dir / "ui-config",
@@ -1388,7 +1402,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         logs_dir,
         host_home_dir,
     ):
-        _ensure_owned_uid_gid(owned_root, 1000, 1000)
+        _ensure_owned_uid_gid(owned_root, target_uid, target_gid)
     ensure_networking_writable_dirs(data_dir)
     phases["prepare_stage_ms"] = round((time.monotonic() - t_start) * 1000.0, 2)
 

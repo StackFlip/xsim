@@ -2,6 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -239,8 +240,9 @@ impl KsmStatus {
 #[derive(Debug)]
 pub struct LeaseGuard {
     fleet_root: PathBuf,
+    policy: HostAdmissionPolicy,
     lease: DeviceLease,
-    _lock_file: File,
+    lock_file: File,
     disarmed: bool,
 }
 
@@ -251,9 +253,21 @@ impl LeaseGuard {
         &self.lease
     }
 
-    /// Detach the guard without deleting `<udid>.json` when transferring lease lifetime.
-    #[must_use]
-    pub fn into_detached(mut self) -> DeviceLease {
+    /// Consume this guard while returning both the lease record and a duplicated `flock` lockfile
+    /// so the caller retains OS-level lock ownership across handoff.
+    ///
+    /// # Errors
+    /// Returns an error string when duplicating the lock descriptor fails (without disarming Drop).
+    pub fn into_parts(mut self) -> Result<(DeviceLease, File), String> {
+        let cloned = self
+            .lock_file
+            .try_clone()
+            .map_err(|e| format!("clone lease lock fd failed: {e}"))?;
+        self.disarmed = true;
+        Ok((self.lease.clone(), cloned))
+    }
+
+    pub(crate) fn disarm(&mut self) -> DeviceLease {
         self.disarmed = true;
         self.lease.clone()
     }
@@ -266,7 +280,7 @@ impl Drop for LeaseGuard {
         }
         let sup = FleetSupervisor {
             fleet_root: self.fleet_root.clone(),
-            policy: HostAdmissionPolicy::default(),
+            policy: self.policy,
             synthetic_meminfo: None,
         };
         drop(sup.release_lease_by_id(&self.lease.udid, &self.lease.lease_id));
@@ -535,8 +549,9 @@ impl FleetSupervisor {
         self.write_admission_ledger(&updated, now_ms)?;
         Ok(LeaseGuard {
             fleet_root: self.fleet_root.clone(),
+            policy: self.policy,
             lease,
-            _lock_file: lock_file,
+            lock_file,
             disarmed: false,
         })
     }
@@ -730,9 +745,16 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         let d_path = dst.join(ent.file_name());
         let meta = fs::symlink_metadata(&s_path)
             .map_err(|e| format!("metadata {} failed: {e}", s_path.display()))?;
-        if meta.is_dir() {
+        let ftype = meta.file_type();
+        if ftype.is_symlink() {
+            let target = fs::read_link(&s_path)
+                .map_err(|e| format!("read_link {} failed: {e}", s_path.display()))?;
+            symlink(&target, &d_path)
+                .map_err(|e| format!("symlink {} failed: {e}", d_path.display()))?;
+        } else if ftype.is_dir() {
             copy_dir_recursive(&s_path, &d_path)?;
-        } else if meta.is_file() {
+            drop(fs::set_permissions(&d_path, meta.permissions()));
+        } else if ftype.is_file() {
             fs::copy(&s_path, &d_path).map_err(|e| {
                 format!(
                     "copy {} -> {} failed: {e}",
@@ -740,6 +762,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
                     d_path.display()
                 )
             })?;
+            drop(fs::set_permissions(&d_path, meta.permissions()));
         }
     }
     Ok(())
@@ -949,5 +972,98 @@ mod tests {
         assert_eq!(updated.pages_to_scan, 1000);
         assert_eq!(updated.estimated_saved_bytes(4096), 4_194_304);
         assert!(fs::remove_dir_all(&ksm).is_ok());
+    }
+
+    #[test]
+    fn enforces_negative_space_validation_and_preserves_symlinks_permissions_and_policy() {
+        for bad in ["", ".", "..", "a/b", "a b"] {
+            assert!(validate_safe_token("udid", bad).is_err());
+        }
+        let state = temp_state_dir("neg");
+        let policy = HostAdmissionPolicy {
+            max_booted_devices: 5,
+            max_host_memory_bytes: 4 * 1024 * 1024 * 1024,
+            min_free_host_memory_bytes: 2 * 1024 * 1024 * 1024,
+            max_gpu_sessions: 1,
+        };
+        let sup = FleetSupervisor::new(&state, policy).with_meminfo_override(plentiful_mem());
+        let mut bad_ttl = LeaseRequest::new("D1", "h1", LeaseOwnerKind::Xctest);
+        bad_ttl.ttl_ms = 0;
+        assert!(sup.acquire_lease(&bad_ttl).is_err());
+
+        let mut g1 = sup
+            .acquire_lease(&LeaseRequest::new("D1", "h1", LeaseOwnerKind::Xctest))
+            .unwrap();
+        assert!(sup.renew_lease(&mut g1, 0).is_err());
+        assert!(sup.renew_lease(&mut g1, 60_000).is_ok());
+        assert!(
+            sup.acquire_lease(&LeaseRequest::new("D2", "h2", LeaseOwnerKind::Simctl))
+                .unwrap_err()
+                .contains("gpu admission full")
+        );
+
+        let low_mem_sup =
+            FleetSupervisor::new(&state, policy).with_meminfo_override(MemInfoSnapshot {
+                total_bytes: 4 * 1024 * 1024 * 1024,
+                available_bytes: 1024 * 1024 * 1024,
+                swap_total_bytes: 0,
+                swap_free_bytes: 0,
+            });
+        let mut no_gpu = LeaseRequest::new("D3", "h3", LeaseOwnerKind::Bench);
+        no_gpu.requires_gpu = false;
+        assert!(
+            low_mem_sup
+                .acquire_lease(&no_gpu)
+                .unwrap_err()
+                .contains("insufficient host memory")
+        );
+        no_gpu.requested_memory_bytes = 5 * 1024 * 1024 * 1024;
+        assert!(
+            sup.acquire_lease(&no_gpu)
+                .unwrap_err()
+                .contains("fleet memory cap exceeded")
+        );
+        drop(g1);
+        let ledger: AdmissionLedger = read_json_file(&state.join("fleet/admission.json")).unwrap();
+        assert_eq!(ledger.max_booted_devices, 5);
+        assert_eq!(ledger.max_gpu_sessions, 1);
+
+        assert!(KsmStatus::read_from_dir(&state.join("no-ksm")).is_err());
+        assert!(KsmStatus::apply_to_dir(&state.join("no-ksm"), KsmConfig::default()).is_err());
+        assert!(fs::remove_dir_all(&state).is_ok());
+    }
+
+    #[test]
+    fn preserves_symlinks_and_permissions_and_rejects_missing_snapshot() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let state = temp_state_dir("snap");
+        let tpl = state.join("tpl");
+        let dev = state.join("dev");
+        assert!(fs::create_dir_all(&tpl).is_ok());
+        let script = tpl.join("run.sh");
+        assert!(fs::write(&script, "#!/bin/sh\n").is_ok());
+        assert!(fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).is_ok());
+        assert!(symlink("run.sh", tpl.join("link.sh")).is_ok());
+
+        let out =
+            FleetSupervisor::apply_device_reset("D1", ResetPolicy::Snapshot, &dev, Some(&tpl))
+                .unwrap();
+        assert!(out.template_restored);
+        assert_eq!(
+            fs::read_link(dev.join("link.sh")).unwrap(),
+            PathBuf::from("run.sh")
+        );
+        assert_eq!(
+            fs::metadata(dev.join("run.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+        assert!(
+            FleetSupervisor::apply_device_reset("D1", ResetPolicy::Snapshot, &dev, None).is_err()
+        );
+        assert!(fs::remove_dir_all(&state).is_ok());
     }
 }

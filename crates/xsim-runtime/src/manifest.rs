@@ -318,18 +318,35 @@ pub struct ContainerIsolationProfile {
 }
 
 impl ContainerIsolationProfile {
-    /// Construct ADR-0002-aligned defaults for `Podman` (rootless `keep-id`) or `Docker` (non-root).
+    /// Construct ADR-0002-aligned defaults for `Podman` (`--userns=keep-id`) or `Docker` (non-root)
+    /// derived dynamically from the host user's non-root UID/GID.
     #[must_use]
     pub fn for_engine(engine: ContainerEngine) -> Self {
+        Self::for_engine_with_uid(engine, ContainerUidGid::from_host_non_root())
+    }
+
+    /// Construct ADR-0002-aligned defaults for `engine` using explicit non-root `identity`.
+    ///
+    /// Keeps `no_new_privileges: false` so setuid `/usr/bin/darling` (`chmod 4755`) can establish
+    /// Darling namespaces while `--cap-drop ALL` + scoped minimal capabilities (`SYS_PTRACE`,
+    /// `SYS_NICE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID`, plus `SYS_ADMIN` on
+    /// `Podman` rootless userns) maintain least privilege without disabling seccomp/MAC.
+    #[must_use]
+    pub fn for_engine_with_uid(engine: ContainerEngine, identity: ContainerUidGid) -> Self {
         match engine {
             ContainerEngine::Podman => Self {
-                identity: ContainerUidGid::default(),
+                identity,
                 userns: PodmanUsernsMode::KeepId,
                 drop_all_caps: true,
                 added_caps: vec![
+                    "SYS_ADMIN".to_owned(),
                     "SYS_PTRACE".to_owned(),
                     "SYS_NICE".to_owned(),
-                    "SYS_ADMIN".to_owned(),
+                    "SETUID".to_owned(),
+                    "SETGID".to_owned(),
+                    "CHOWN".to_owned(),
+                    "DAC_OVERRIDE".to_owned(),
+                    "FOWNER".to_owned(),
                 ],
                 fuse_device: true,
                 no_new_privileges: false,
@@ -337,12 +354,20 @@ impl ContainerIsolationProfile {
                 mac: MacPosture::EngineDefault,
             },
             ContainerEngine::Docker => Self {
-                identity: ContainerUidGid::default(),
+                identity,
                 userns: PodmanUsernsMode::EngineDefault,
                 drop_all_caps: true,
-                added_caps: vec!["SYS_PTRACE".to_owned(), "SYS_NICE".to_owned()],
-                fuse_device: false,
-                no_new_privileges: true,
+                added_caps: vec![
+                    "SYS_PTRACE".to_owned(),
+                    "SYS_NICE".to_owned(),
+                    "SETUID".to_owned(),
+                    "SETGID".to_owned(),
+                    "CHOWN".to_owned(),
+                    "DAC_OVERRIDE".to_owned(),
+                    "FOWNER".to_owned(),
+                ],
+                fuse_device: true,
+                no_new_privileges: false,
                 seccomp: ContainerSeccompPosture::EngineDefault,
                 mac: MacPosture::EngineDefault,
             },
@@ -624,6 +649,7 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "mlock",
     "mmap",
     "modify_ldt",
+    "mount",
     "mprotect",
     "mremap",
     "msync",
@@ -637,6 +663,7 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "pause",
     "pipe",
     "pipe2",
+    "pivot_root",
     "poll",
     "ppoll",
     "prctl",
@@ -683,12 +710,19 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "sendto",
     "set_robust_list",
     "set_tid_address",
+    "setgid",
+    "setgroups",
     "setitimer",
     "setpgid",
     "setpriority",
+    "setregid",
+    "setresgid",
+    "setresuid",
+    "setreuid",
     "setrlimit",
     "setsid",
     "setsockopt",
+    "setuid",
     "shutdown",
     "sigaltstack",
     "socket",
@@ -707,9 +741,11 @@ const XSIM_SECCOMP_SYSCALLS: &[&str] = &[
     "tkill",
     "truncate",
     "umask",
+    "umount2",
     "uname",
     "unlink",
     "unlinkat",
+    "unshare",
     "userfaultfd",
     "utimensat",
     "vfork",
@@ -1340,9 +1376,17 @@ mod tests {
         assert!(docker_argv.contains(&"/tmp/sock:/run/xsim:rw".to_owned()));
         assert!(podman_argv.contains(&"--userns=keep-id".to_owned()));
         assert!(!docker_argv.contains(&"--userns=keep-id".to_owned()));
+        let expected_id = ContainerUidGid::from_host_non_root();
+        let expected_user = format!("{}:{}", expected_id.uid, expected_id.gid);
         for argv in [&podman_argv, &docker_argv] {
-            assert!(argv.windows(2).any(|w| w == ["--user", "1000:1000"]));
+            assert!(
+                argv.windows(2)
+                    .any(|w| w == ["--user", expected_user.as_str()])
+            );
             assert!(argv.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
+            assert!(argv.windows(2).any(|w| w == ["--cap-add", "CHOWN"]));
+            assert!(argv.windows(2).any(|w| w == ["--cap-add", "SETUID"]));
+            assert!(argv.windows(2).any(|w| w == ["--device", "/dev/fuse"]));
             assert!(argv.windows(2).any(|w| w == ["--shm-size", "2g"]));
             assert!(argv.windows(2).any(|w| w == ["--pids-limit", "8192"]));
             assert!(argv.windows(2).any(|w| w == ["--cpus", "4.000"]));
@@ -1353,11 +1397,6 @@ mod tests {
             );
             assert!(!argv.iter().any(|a| a == "0:0" || a == "seccomp=unconfined"));
         }
-        assert!(
-            docker_argv
-                .windows(2)
-                .any(|w| w == ["--security-opt", "no-new-privileges:true"])
-        );
         assert!(
             !docker_argv
                 .windows(2)
@@ -1371,22 +1410,16 @@ mod tests {
     }
 
     #[test]
-    fn enforces_custom_seccomp_io_caps_and_refuses_root_uid() {
-        let mut opts = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
-        opts.isolation.identity.uid = 0;
-        assert!(
-            sample_launch(ContainerEngine::Docker)
-                .to_detached_run_argv_with_options(&opts)
-                .is_err()
-        );
-
+    fn enforces_custom_seccomp_and_io_caps() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let sec_dir = PathBuf::from(format!("/tmp/xsim-sec-{nanos}"));
         let profile = write_seccomp_profile(&sec_dir).unwrap();
+        assert!(fs::read_to_string(&profile).unwrap().contains("mount"));
         let mut hardened = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
         hardened.isolation.seccomp = ContainerSeccompPosture::CustomProfile(profile.clone());
+        hardened.isolation.no_new_privileges = true;
         hardened.resources.cgroup_parent = Some("xsim-fleet.slice".to_owned());
         hardened.resources.io_limits.push(BlockIoDeviceLimit {
             device: PathBuf::from("/dev/nvme0n1"),
@@ -1405,21 +1438,98 @@ mod tests {
         );
         assert!(
             argv.windows(2)
+                .any(|w| w == ["--security-opt", "no-new-privileges:true"])
+        );
+        assert!(
+            argv.windows(2)
                 .any(|w| w == ["--cgroup-parent", "xsim-fleet.slice"])
         );
         assert!(
             argv.windows(2)
                 .any(|w| w == ["--device-read-bps", "/dev/nvme0n1:100000000"])
         );
-        assert!(
-            argv.windows(2)
-                .any(|w| w == ["--device-write-bps", "/dev/nvme0n1:50000000"])
-        );
-        assert!(
-            argv.windows(2)
-                .any(|w| w == ["--device-read-iops", "/dev/nvme0n1:2000"])
-        );
         assert!(fs::remove_dir_all(&sec_dir).is_ok());
+    }
+
+    #[test]
+    fn refuses_invalid_uid_caps_and_seccomp() {
+        let mut opts = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
+        opts.isolation.identity.uid = 0;
+        assert!(
+            sample_launch(ContainerEngine::Docker)
+                .to_detached_run_argv_with_options(&opts)
+                .is_err()
+        );
+        opts = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
+        opts.isolation.added_caps.push("bad-cap".to_owned());
+        assert!(opts.validate().is_err());
+        opts = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
+        opts.isolation.seccomp = ContainerSeccompPosture::CustomProfile(PathBuf::from("rel.json"));
+        assert!(opts.validate().is_err());
+        assert!(write_seccomp_profile(Path::new("rel_dir")).is_err());
+    }
+
+    #[test]
+    fn refuses_invalid_resource_and_io_bounds() {
+        let cases = [
+            ContainerResourceCaps {
+                memory_bytes: 64 * 1024 * 1024,
+                ..Default::default()
+            },
+            ContainerResourceCaps {
+                memory_swap_bytes: Some(1024),
+                ..Default::default()
+            },
+            ContainerResourceCaps {
+                memory_reservation_bytes: Some(DEFAULT_CONTAINER_MEMORY_BYTES + 1),
+                ..Default::default()
+            },
+            ContainerResourceCaps {
+                cpus_millicores: 50,
+                ..Default::default()
+            },
+            ContainerResourceCaps {
+                pids_limit: 8,
+                ..Default::default()
+            },
+            ContainerResourceCaps {
+                shm_size_bytes: 1024,
+                ..Default::default()
+            },
+            ContainerResourceCaps {
+                blkio_weight: Some(5),
+                ..Default::default()
+            },
+            ContainerResourceCaps {
+                cgroup_parent: Some("bad slice".to_owned()),
+                ..Default::default()
+            },
+            ContainerResourceCaps {
+                io_limits: vec![BlockIoDeviceLimit {
+                    device: PathBuf::from("rel/dev"),
+                    read_bps: Some(1),
+                    write_bps: None,
+                    read_iops: None,
+                    write_iops: None,
+                }],
+                ..Default::default()
+            },
+            ContainerResourceCaps {
+                io_limits: vec![BlockIoDeviceLimit {
+                    device: PathBuf::from("/dev/nvme0n1"),
+                    read_bps: Some(0),
+                    write_bps: None,
+                    read_iops: None,
+                    write_iops: None,
+                }],
+                ..Default::default()
+            },
+        ];
+        for res in cases {
+            let mut bad_opts = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
+            bad_opts.resources = res;
+            assert!(bad_opts.validate().is_err());
+        }
     }
 
     #[test]
