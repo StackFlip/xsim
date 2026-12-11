@@ -535,6 +535,118 @@
         "LocalAuthentication",
         "Foundation"
       ]
+    },
+    {
+      "slug": "netnewswire-ios",
+      "name": "NetNewsWire RSS",
+      "bundle_id": "dev.stackflip.corpus.netnewswire-ios",
+      "category": "shipping-ios-app",
+      "repo": "Ranchero-Software/NetNewsWire",
+      "url": "https://github.com/Ranchero-Software/NetNewsWire.git",
+      "commit": "e0780be604470300665e4ee392108d710481b1fd",
+      "license": "MIT",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "WebKit",
+        "CoreData",
+        "UserNotifications",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "bluesky-ios",
+      "name": "Bluesky Social",
+      "bundle_id": "dev.stackflip.corpus.bluesky-ios",
+      "category": "shipping-ios-app",
+      "repo": "bluesky-social/social-app",
+      "url": "https://github.com/bluesky-social/social-app.git",
+      "commit": "d7cf2572ab5e8776af820d7173af742204b4db22",
+      "license": "MIT",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "WebKit",
+        "AVFoundation",
+        "CoreImage",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "wikipedia-ios",
+      "name": "Wikipedia iOS",
+      "bundle_id": "dev.stackflip.corpus.wikipedia-ios",
+      "category": "shipping-ios-app",
+      "repo": "wikimedia/wikipedia-ios",
+      "url": "https://github.com/wikimedia/wikipedia-ios.git",
+      "commit": "0ef95c2ed99ee1f157434e37a372af7f629f0576",
+      "license": "MIT",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "WebKit",
+        "CoreData",
+        "MapKit",
+        "CoreLocation",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "utm-ios",
+      "name": "UTM Virtual Machines",
+      "bundle_id": "dev.stackflip.corpus.utm-ios",
+      "category": "shipping-ios-app",
+      "repo": "utmapp/UTM",
+      "url": "https://github.com/utmapp/UTM.git",
+      "commit": "3d4b8d8cb1ce93a8b1a9610695c12487685f0c15",
+      "license": "Apache-2.0",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "Metal",
+        "MetalKit",
+        "Network",
+        "UniformTypeIdentifiers",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "duckduckgo-ios",
+      "name": "DuckDuckGo Browser",
+      "bundle_id": "dev.stackflip.corpus.duckduckgo-ios",
+      "category": "shipping-ios-app",
+      "repo": "duckduckgo/iOS",
+      "url": "https://github.com/duckduckgo/iOS.git",
+      "commit": "7b3f6010d27a3a69fe92a2ad698543f2e67c8900",
+      "license": "Apache-2.0",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "WebKit",
+        "CoreData",
+        "CryptoKit",
+        "Network",
+        "Foundation"
+      ]
+    },
+    {
+      "slug": "kickstarter-ios",
+      "name": "Kickstarter iOS",
+      "bundle_id": "dev.stackflip.corpus.kickstarter-ios",
+      "category": "shipping-ios-app",
+      "repo": "kickstarter/ios-oss",
+      "url": "https://github.com/kickstarter/ios-oss.git",
+      "commit": "b59f34d68f8e126a990523809e76e9b09794dbd9",
+      "license": "Apache-2.0",
+      "frameworks": [
+        "SwiftUI",
+        "UIKit",
+        "WebKit",
+        "Combine",
+        "SafariServices",
+        "StoreKit",
+        "Foundation"
+      ]
     }
   ]
 }

@@ -730,3 +730,47 @@ fn pair_validates_device_type_over_name_and_help_reads_command_table() {
     assert_ne!(run_cmd(&ctx, &["help", "unknown_verb"]).exit_code, EXIT_OK);
     assert!(fs::remove_dir_all(&root).is_ok());
 }
+
+#[test]
+fn sdk_framework_matrix_and_stage_i_contracts_fixtures_match_runtime() {
+    let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    let matrix_raw = fs::read_to_string(fixtures_dir.join("sdk_framework_matrix.json"));
+    assert!(matrix_raw.is_ok(), "read sdk_framework_matrix.json failed");
+    let matrix = parse_json(&matrix_raw.unwrap_or_default());
+    assert_eq!(
+        matrix.get("schema").and_then(Value::as_str),
+        Some("xsim-sdk-framework-matrix-v1")
+    );
+    assert_eq!(
+        matrix.get("framework_total").and_then(Value::as_u64),
+        Some(288)
+    );
+    let frameworks = matrix.get("frameworks").and_then(Value::as_array);
+    assert_eq!(frameworks.map(Vec::len), Some(288));
+
+    let contracts = parse_json(include_str!("../fixtures/stage_i_contracts.json"));
+    assert_eq!(
+        contracts.get("schema").and_then(Value::as_str),
+        Some("xsim-mac-ref-contracts-v1")
+    );
+    assert_eq!(
+        contracts
+            .get("exit_codes")
+            .and_then(|c| c.get("EXIT_INVALID_DEVICE"))
+            .and_then(Value::as_u64),
+        Some(164)
+    );
+    assert_eq!(
+        contracts
+            .get("exit_codes")
+            .and_then(|c| c.get("EXIT_INVALID_STATE"))
+            .and_then(Value::as_u64),
+        Some(149)
+    );
+    assert!(
+        contracts
+            .get("verb_contracts")
+            .and_then(Value::as_array)
+            .is_some_and(|v| v.len() >= 9)
+    );
+}

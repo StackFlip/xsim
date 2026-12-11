@@ -1,6 +1,6 @@
 # ruff: noqa: E501
 #!/usr/bin/env python3
-"""SwiftUI + XCTest source templates for all 36 entries in `runtime/corpus_manifest.json`."""
+"""SwiftUI + XCTest source templates for all entries in `runtime/corpus_manifest.json`."""
 
 from __future__ import annotations
 
@@ -1458,6 +1458,166 @@ CORPUS_SPECS: dict[str, CorpusCodeSpec] = {
             "    let ctx = LAContext()\n"
             "    var err: NSError?\n"
             "    _ = ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err)\n"
+            "}\n"
+        ),
+    ),
+    "netnewswire-ios": CorpusCodeSpec(
+        slug="netnewswire-ios",
+        accent_a="#00296B",
+        accent_b="#00509D",
+        extra_imports=("WebKit", "CoreData", "UserNotifications"),
+        app_state_compute=(
+            "let cfg = WKWebViewConfiguration()\n"
+            'let note = UNMutableNotificationContent()\nnote.title = "NetNewsWire"\n'
+            'return ["WKStore=\\(cfg.websiteDataStore.isPersistent)", "UNTitle=\\(note.title)"]'
+        ),
+        app_custom_view="",
+        app_aux_decls="",
+        xctest_methods=(
+            "func testNetNewsWireCoreDataAndWebKitSurface() throws {\n"
+            "    let model = NSManagedObjectModel()\n"
+            "    let entity = NSEntityDescription()\n"
+            '    entity.name = "FeedArticle"\n'
+            "    entity.managedObjectClassName = NSStringFromClass(NSManagedObject.self)\n"
+            "    let titleAttr = NSAttributeDescription()\n"
+            '    titleAttr.name = "title"\n'
+            "    titleAttr.attributeType = .stringAttributeType\n"
+            "    entity.properties = [titleAttr]\n"
+            "    model.entities = [entity]\n"
+            "    let psc = NSPersistentStoreCoordinator(managedObjectModel: model)\n"
+            "    try psc.addPersistentStore(ofType: NSInMemoryStoreType, configurationName: nil, at: nil)\n"
+            "    let ctx = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)\n"
+            "    ctx.persistentStoreCoordinator = psc\n"
+            '    let row = NSEntityDescription.insertNewObject(forEntityName: "FeedArticle", into: ctx)\n'
+            '    row.setValue("Swift 6 Summary", forKey: "title")\n'
+            "    try ctx.save()\n"
+            '    XCTAssertTrue(WKWebView.handlesURLScheme("https"))\n'
+            "    let note = UNMutableNotificationContent()\n"
+            '    note.title = "Unread"\n'
+            '    XCTAssertEqual(note.title, "Unread")\n'
+            "}\n"
+        ),
+    ),
+    "bluesky-ios": CorpusCodeSpec(
+        slug="bluesky-ios",
+        accent_a="#023E8A",
+        accent_b="#00B4D8",
+        extra_imports=("WebKit", "AVFoundation", "CoreImage"),
+        app_state_compute=(
+            "let fmt = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!\n"
+            "let img = CIImage(color: CIColor(red: 0.0, green: 0.5, blue: 1.0)).cropped(to: CGRect(x: 0, y: 0, width: 8, height: 8))\n"
+            'return ["AudioCh=\\(fmt.channelCount)", "CIExtent=\\(Int(img.extent.width))x\\(Int(img.extent.height))"]'
+        ),
+        app_custom_view="",
+        app_aux_decls="",
+        xctest_methods=(
+            "func testBlueskyMediaAndWebSurface() throws {\n"
+            "    let fmt = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))\n"
+            "    XCTAssertEqual(fmt.channelCount, 2)\n"
+            '    let filter = try XCTUnwrap(CIFilter(name: "CIColorInvert"))\n'
+            "    let src = CIImage(color: CIColor.blue).cropped(to: CGRect(x: 0, y: 0, width: 8, height: 8))\n"
+            "    filter.setValue(src, forKey: kCIInputImageKey)\n"
+            "    XCTAssertNotNil(filter.outputImage)\n"
+            "    let cfg = WKWebViewConfiguration()\n"
+            "    XCTAssertNotNil(cfg.websiteDataStore)\n"
+            "}\n"
+        ),
+    ),
+    "wikipedia-ios": CorpusCodeSpec(
+        slug="wikipedia-ios",
+        accent_a="#212529",
+        accent_b="#495057",
+        extra_imports=("WebKit", "CoreData", "MapKit", "CoreLocation"),
+        app_state_compute=(
+            "let loc = CLLocation(latitude: 37.7749, longitude: -122.4194)\n"
+            "let pt = MKMapPoint(loc.coordinate)\n"
+            'return ["WikiGeo=\\(Int(pt.x))", "WebKitHttps=\\(WKWebView.handlesURLScheme("https"))"]'
+        ),
+        app_custom_view="",
+        app_aux_decls="",
+        xctest_methods=(
+            "func testWikipediaGeoAndCoreDataSurface() throws {\n"
+            "    let a = CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194)\n"
+            "    let b = CLLocationCoordinate2D(latitude: 51.5074, longitude: -0.1278)\n"
+            "    XCTAssertGreaterThan(MKMapPoint(a).distance(to: MKMapPoint(b)), 8_000_000)\n"
+            "    let model = NSManagedObjectModel()\n"
+            "    XCTAssertEqual(model.entities.count, 0)\n"
+            '    XCTAssertTrue(WKWebView.handlesURLScheme("https"))\n'
+            "}\n"
+        ),
+    ),
+    "utm-ios": CorpusCodeSpec(
+        slug="utm-ios",
+        accent_a="#1B1B3A",
+        accent_b="#693668",
+        extra_imports=("Metal", "MetalKit", "Network", "UniformTypeIdentifiers"),
+        app_state_compute=(
+            'let devName = MTLCreateSystemDefaultDevice()?.name ?? "software"\n'
+            'let isoType = UTType(filenameExtension: "iso")?.identifier ?? "public.data"\n'
+            'return ["Metal=\\(devName)", "UTType=\\(isoType)"]'
+        ),
+        app_custom_view="",
+        app_aux_decls="",
+        xctest_methods=(
+            "func testUTMMetalNetworkAndUTTypeSurface() throws {\n"
+            "    let dev = try XCTUnwrap(MTLCreateSystemDefaultDevice())\n"
+            "    XCTAssertFalse(dev.name.isEmpty)\n"
+            '    let ut = try XCTUnwrap(UTType(filenameExtension: "iso"))\n'
+            "    XCTAssertTrue(ut.conforms(to: .data))\n"
+            "    let tcpOpts = NWProtocolTCP.Options()\n"
+            "    XCTAssertNotNil(tcpOpts)\n"
+            "}\n"
+        ),
+    ),
+    "duckduckgo-ios": CorpusCodeSpec(
+        slug="duckduckgo-ios",
+        accent_a="#DE5833",
+        accent_b="#9B2226",
+        extra_imports=("WebKit", "CoreData", "CryptoKit", "Network"),
+        app_state_compute=(
+            'let hashHex = SHA256.hash(data: Data("ddg-privacy".utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()\n'
+            "let params = NWParameters.tls\n"
+            'return ["SHA256Prefix=\\(hashHex)", "TLSProts=\\(params.defaultProtocolStack.transportProtocol != nil)"]'
+        ),
+        app_custom_view="",
+        app_aux_decls="",
+        xctest_methods=(
+            "func testDuckDuckGoPrivacyCryptoAndWebKitSurface() throws {\n"
+            "    let key = SymmetricKey(size: .bits256)\n"
+            '    let sealed = try AES.GCM.seal(Data("tracker-blocked".utf8), using: key)\n'
+            "    let opened = try AES.GCM.open(sealed, using: key)\n"
+            '    XCTAssertEqual(String(decoding: opened, as: UTF8.self), "tracker-blocked")\n'
+            "    let cfg = WKWebViewConfiguration()\n"
+            "    XCTAssertNotNil(cfg.userContentController)\n"
+            "    let model = NSManagedObjectModel()\n"
+            "    XCTAssertNotNil(model)\n"
+            "}\n"
+        ),
+    ),
+    "kickstarter-ios": CorpusCodeSpec(
+        slug="kickstarter-ios",
+        accent_a="#05CE78",
+        accent_b="#034752",
+        extra_imports=("WebKit", "Combine", "SafariServices", "StoreKit"),
+        app_state_compute=(
+            "let subj = CurrentValueSubject<Int, Never>(42)\n"
+            "let cfg = SFSafariViewController.Configuration()\n"
+            'return ["Backing=\\(subj.value)", "Reader=\\(cfg.entersReaderIfAvailable)", "Pay=\\(AppStore.canMakePayments)"]'
+        ),
+        app_custom_view="",
+        app_aux_decls="",
+        xctest_methods=(
+            "func testKickstarterCombineSafariAndStoreKitSurface() {\n"
+            "    let subj = PassthroughSubject<String, Never>()\n"
+            "    var out: [String] = []\n"
+            "    let tok = subj.sink { out.append($0) }\n"
+            '    subj.send("pledge")\n'
+            "    tok.cancel()\n"
+            '    XCTAssertEqual(out, ["pledge"])\n'
+            "    let cfg = SFSafariViewController.Configuration()\n"
+            "    XCTAssertFalse(cfg.entersReaderIfAvailable)\n"
+            "    _ = AppStore.canMakePayments\n"
+            '    XCTAssertTrue(WKWebView.handlesURLScheme("https"))\n'
             "}\n"
         ),
     ),
