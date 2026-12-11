@@ -349,3 +349,25 @@ fn interactive_mcp_subprocess_streams_response_before_stdin_eof() {
     }
     assert!(fs::remove_dir_all(&root).is_ok());
 }
+
+#[test]
+fn rpc_and_mcp_reject_bad_flags_with_exit_64_in_cli_and_binary() {
+    let root = fresh_temp_dir("badflags");
+    let env = env_for(&root);
+    let rpc_cli = run_cli(&["rpc".to_owned(), "--badflag".to_owned()], &env);
+    assert_eq!(rpc_cli.exit_code, 64);
+    let mcp_cli = run_cli(&["mcp".to_owned(), "--badflag".to_owned()], &env);
+    assert_eq!(mcp_cli.exit_code, 64);
+
+    let bin = env!("CARGO_BIN_EXE_xsim");
+    for sub in ["rpc", "mcp"] {
+        if let Ok(out) = Command::new(bin)
+            .args([sub, "--badflag"])
+            .envs(&env)
+            .output()
+        {
+            assert_eq!(out.status.code(), Some(64), "subcommand {sub} badflag exit");
+        }
+    }
+    assert!(fs::remove_dir_all(&root).is_ok());
+}

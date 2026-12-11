@@ -156,7 +156,7 @@ const PARAMS_LIST: &[ParamSpec] = &[
         kind: ParamKind::Boolean,
         required: false,
         enum_values: &[],
-        binding: CliBinding::BoolFlag("--available"),
+        binding: CliBinding::BoolFlag("available"),
     },
 ];
 
@@ -166,7 +166,7 @@ const PARAMS_DEVICES: &[ParamSpec] = &[ParamSpec {
     kind: ParamKind::Boolean,
     required: false,
     enum_values: &[],
-    binding: CliBinding::BoolFlag("--available"),
+    binding: CliBinding::BoolFlag("available"),
 }];
 
 const PARAMS_CREATE: &[ParamSpec] = &[
@@ -194,6 +194,14 @@ const PARAMS_CREATE: &[ParamSpec] = &[
         enum_values: &[],
         binding: CliBinding::Positional,
     },
+    ParamSpec {
+        name: "no_template",
+        description: "Skip cloning any pre-captured golden standby template (--no-template)",
+        kind: ParamKind::Boolean,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::BoolFlag("--no-template"),
+    },
 ];
 
 const PARAMS_CLONE: &[ParamSpec] = &[
@@ -220,32 +228,25 @@ const PARAMS_BOOT: &[ParamSpec] = &[
     },
 ];
 
-const PARAMS_PREWARM: &[ParamSpec] = &[
+const PARAMS_SHUTDOWN: &[ParamSpec] = &[
+    P_DEVICE_REQ,
     ParamSpec {
-        name: "runtime",
-        description: "Runtime identifier or version to prewarm",
-        kind: ParamKind::String,
-        required: true,
-        enum_values: &[],
-        binding: CliBinding::Positional,
-    },
-    ParamSpec {
-        name: "count",
-        description: "Target warm pool slot count",
-        kind: ParamKind::Integer,
+        name: "standby",
+        description: "Leave warm standby snapshot metadata intact (--standby)",
+        kind: ParamKind::Boolean,
         required: false,
         enum_values: &[],
-        binding: CliBinding::ValueFlag("--count"),
+        binding: CliBinding::BoolFlag("--standby"),
     },
 ];
 
 const PARAMS_TEMPLATE: &[ParamSpec] = &[
     ParamSpec {
         name: "action",
-        description: "Template subcommand (save, list, delete)",
+        description: "Template subcommand (capture, list, delete)",
         kind: ParamKind::String,
         required: true,
-        enum_values: &["save", "list", "delete"],
+        enum_values: &["capture", "list", "delete"],
         binding: CliBinding::Positional,
     },
     P_ARGS_OPT,
@@ -381,10 +382,10 @@ const PARAMS_GET_CONTAINER: &[ParamSpec] = &[
     },
     ParamSpec {
         name: "container",
-        description: "Container kind (app, data, groups, or group identifier)",
+        description: "Container kind (app or data)",
         kind: ParamKind::String,
         required: false,
-        enum_values: &[],
+        enum_values: &["app", "data"],
         binding: CliBinding::Positional,
     },
 ];
@@ -405,10 +406,10 @@ const PARAMS_IO: &[ParamSpec] = &[
     P_DEVICE_REQ,
     ParamSpec {
         name: "operation",
-        description: "Media I/O operation (screenshot, recordVideo, enumerate)",
+        description: "Media I/O operation (screenshot or recordVideo)",
         kind: ParamKind::String,
         required: true,
-        enum_values: &["screenshot", "recordVideo", "enumerate"],
+        enum_values: &["screenshot", "recordVideo"],
         binding: CliBinding::Positional,
     },
     P_ARGS_OPT,
@@ -441,14 +442,66 @@ const PARAMS_PBCOPY: &[ParamSpec] = &[
 const PARAMS_DEVICE_ONLY: &[ParamSpec] = &[P_DEVICE_REQ];
 const PARAMS_TARGET_ONLY: &[ParamSpec] = &[P_TARGET_REQ];
 
-const PARAMS_DEVICE_SUBACTION: &[ParamSpec] = &[
+const PARAMS_UI: &[ParamSpec] = &[
+    P_DEVICE_REQ,
+    ParamSpec {
+        name: "operation",
+        description: "UI action (appearance, orientation, or shake)",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &["appearance", "orientation", "shake"],
+        binding: CliBinding::Positional,
+    },
+    P_ARGS_OPT,
+];
+
+const PARAMS_STATUS_BAR: &[ParamSpec] = &[
+    P_DEVICE_REQ,
+    ParamSpec {
+        name: "operation",
+        description: "Status bar action (clear or override)",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &["clear", "override"],
+        binding: CliBinding::Positional,
+    },
+    P_ARGS_OPT,
+];
+
+const PARAMS_LOCATION: &[ParamSpec] = &[
+    P_DEVICE_REQ,
+    ParamSpec {
+        name: "operation",
+        description: "Location simulation action (clear, set, or start)",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &["clear", "set", "start"],
+        binding: CliBinding::Positional,
+    },
+    P_ARGS_OPT,
+];
+
+const PARAMS_PRIVACY: &[ParamSpec] = &[
     P_DEVICE_REQ,
     ParamSpec {
         name: "action",
-        description: "Subcommand action",
+        description: "Privacy permission action (grant, revoke, or reset)",
         kind: ParamKind::String,
         required: true,
-        enum_values: &[],
+        enum_values: &["grant", "revoke", "reset"],
+        binding: CliBinding::Positional,
+    },
+    P_ARGS_OPT,
+];
+
+const PARAMS_LOG: &[ParamSpec] = &[
+    P_DEVICE_REQ,
+    ParamSpec {
+        name: "action",
+        description: "Log query action (show or stream)",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &["show", "stream"],
         binding: CliBinding::Positional,
     },
     P_ARGS_OPT,
@@ -494,6 +547,18 @@ const PARAMS_ADDMEDIA: &[ParamSpec] = &[
     },
 ];
 
+const PARAMS_XCTEST: &[ParamSpec] = &[
+    ParamSpec {
+        name: "action",
+        description: "XCTest harness action (parse, shard, coverage, merge-lcov, report, run)",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &["parse", "shard", "coverage", "merge-lcov", "report", "run"],
+        binding: CliBinding::Positional,
+    },
+    P_ARGS_OPT,
+];
+
 /// Single unified table of `simctl` commands, `xtoolbox`-compatible RPC methods, and MCP tools.
 pub const COMMAND_TABLE: &[CommandSpec] = &[
     CommandSpec {
@@ -502,7 +567,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_list",
         category: "inventory",
         summary: "List available device types, runtimes, devices, and device pairs",
-        usage: "list [devicetypes|runtimes|devices|pairs] [--available] [-j|--json]",
+        usage: "list [devicetypes|runtimes|devices|pairs] [available] [-j|--json]",
         fixed_prefix: &["list"],
         fixed_suffix: &["--json"],
         is_primary_cli: true,
@@ -517,7 +582,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_devices",
         category: "inventory",
         summary: "List simulator devices grouped by runtime (`xtoolbox serve` parity)",
-        usage: "list devices [--available] --json",
+        usage: "list devices [available] --json",
         fixed_prefix: &["list", "devices"],
         fixed_suffix: &["--json"],
         is_primary_cli: false,
@@ -577,7 +642,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_create",
         category: "lifecycle",
         summary: "Create a new simulator device",
-        usage: "create <name> <device type id> [<runtime id>]",
+        usage: "create <name> <device type id> [<runtime id>] [--no-template]",
         fixed_prefix: &["create"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -666,14 +731,14 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.prewarm",
         mcp_name: "sim_prewarm",
         category: "lifecycle",
-        summary: "Prewarm standby simulator slots for a runtime",
-        usage: "prewarm <runtime> [--count N]",
+        summary: "Boot and freeze a device directly into warm standby",
+        usage: "prewarm <device>",
         fixed_prefix: &["prewarm"],
         fixed_suffix: &[],
         is_primary_cli: true,
         reads_stdin: false,
         safety: MUTATING,
-        params: PARAMS_PREWARM,
+        params: PARAMS_DEVICE_ONLY,
         result_key: None,
     },
     CommandSpec {
@@ -682,7 +747,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_template",
         category: "lifecycle",
         summary: "Manage fast-boot simulator device templates",
-        usage: "template <save <device> <name>|list|delete <name>>",
+        usage: "template <capture <device>|list [--json]|delete <target>>",
         fixed_prefix: &["template"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -696,14 +761,14 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.shutdown",
         mcp_name: "sim_shutdown",
         category: "lifecycle",
-        summary: "Shutdown a simulator device or all devices",
-        usage: "shutdown <device|all>",
+        summary: "Shutdown a simulator device or enter standby",
+        usage: "shutdown <device> [--standby]",
         fixed_prefix: &["shutdown"],
         fixed_suffix: &[],
         is_primary_cli: true,
         reads_stdin: false,
         safety: IDEMPOTENT_MUT,
-        params: PARAMS_TARGET_ONLY,
+        params: PARAMS_SHUTDOWN,
         result_key: None,
     },
     CommandSpec {
@@ -861,8 +926,8 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.get_app_container",
         mcp_name: "sim_get_app_container",
         category: "apps",
-        summary: "Print path to an installed app or data/group container",
-        usage: "get_app_container <device> <bundle identifier> [app|data|groups|<group>]",
+        summary: "Print path to an installed app or data container",
+        usage: "get_app_container <device> <bundle identifier> [app|data]",
         fixed_prefix: &["get_app_container"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -906,8 +971,8 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.io",
         mcp_name: "sim_io",
         category: "media",
-        summary: "Capture screenshots, record video, or enumerate displays",
-        usage: "io <device> <screenshot <path>|recordVideo <path>|enumerate>",
+        summary: "Capture screenshots or record simulator video",
+        usage: "io <device> <screenshot <path>|recordVideo [-f] [--codec=h264] <path>>",
         fixed_prefix: &["io"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -966,14 +1031,14 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.ui",
         mcp_name: "sim_ui",
         category: "device_io",
-        summary: "Inspect or override appearance, contrast, or content size",
-        usage: "ui <device> <appearance|increase_contrast|content_size> [value]",
+        summary: "Query/set appearance, change orientation, or trigger shake",
+        usage: "ui <device> <appearance [light|dark]|orientation <val>|shake>",
         fixed_prefix: &["ui"],
         fixed_suffix: &[],
         is_primary_cli: true,
         reads_stdin: false,
         safety: IDEMPOTENT_MUT,
-        params: PARAMS_DEVICE_SUBACTION,
+        params: PARAMS_UI,
         result_key: Some("value"),
     },
     CommandSpec {
@@ -982,13 +1047,13 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_status_bar",
         category: "device_io",
         summary: "Override or clear simulator status bar indicators",
-        usage: "status_bar <device> <override <flags...>|clear|list>",
+        usage: "status_bar <device> <clear|override <flags...>>",
         fixed_prefix: &["status_bar"],
         fixed_suffix: &[],
         is_primary_cli: true,
         reads_stdin: false,
         safety: IDEMPOTENT_MUT,
-        params: PARAMS_DEVICE_SUBACTION,
+        params: PARAMS_STATUS_BAR,
         result_key: None,
     },
     CommandSpec {
@@ -996,14 +1061,14 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.location",
         mcp_name: "sim_location",
         category: "device_io",
-        summary: "Set, clear, or replay simulated GPS coordinates",
-        usage: "location <device> <list|clear|set <lat,lon>|start [flags]>",
+        summary: "Clear, set, or replay simulated GPS coordinates",
+        usage: "location <device> <clear|set <lat,lon>|start <waypoints...>>",
         fixed_prefix: &["location"],
         fixed_suffix: &[],
         is_primary_cli: true,
         reads_stdin: false,
         safety: IDEMPOTENT_MUT,
-        params: PARAMS_DEVICE_SUBACTION,
+        params: PARAMS_LOCATION,
         result_key: None,
     },
     CommandSpec {
@@ -1033,7 +1098,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         is_primary_cli: true,
         reads_stdin: false,
         safety: IDEMPOTENT_MUT,
-        params: PARAMS_DEVICE_SUBACTION,
+        params: PARAMS_PRIVACY,
         result_key: None,
     },
     CommandSpec {
@@ -1063,7 +1128,22 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         is_primary_cli: true,
         reads_stdin: false,
         safety: READ_ONLY,
-        params: PARAMS_DEVICE_SUBACTION,
+        params: PARAMS_LOG,
+        result_key: None,
+    },
+    CommandSpec {
+        cli_verb: "xctest",
+        rpc_method: "sim.xctest",
+        mcp_name: "sim_xctest",
+        category: "testing",
+        summary: "Parse .xctestrun, shard test pools, run XCTest/XCUITest/Swift Testing, and export .xcresult/JUnit/LCOV",
+        usage: "xctest <parse|shard|coverage|merge-lcov|report|run> [args...]",
+        fixed_prefix: &["xctest"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: MUTATING,
+        params: PARAMS_XCTEST,
         result_key: None,
     },
 ];
@@ -1530,5 +1610,132 @@ mod tests {
             params_to_simctl_argv(pbcopy, &json!({ "device": "booted", "text": "hi" })).unwrap();
         assert_eq!(pb_argv, vec!["pbcopy", "booted"]);
         assert_eq!(pb_stdin.as_deref(), Some(b"hi".as_slice()));
+    }
+
+    #[test]
+    fn every_command_table_entry_and_enum_option_parses_via_simctl_parser() {
+        for spec in COMMAND_TABLE {
+            let samples = sample_param_objects_for_spec(spec);
+            assert!(
+                !samples.is_empty(),
+                "expected sample params for {}",
+                spec.rpc_method
+            );
+            for params in samples {
+                let (argv, _stdin) = params_to_simctl_argv(spec, &params).unwrap_or_else(|e| {
+                    panic!(
+                        "params_to_simctl_argv failed for {} ({params}): {}",
+                        spec.rpc_method, e.message
+                    )
+                });
+                let parsed = parse_simctl_args(&argv);
+                let method = spec.rpc_method;
+                assert!(
+                    parsed.is_ok(),
+                    "parse_simctl_args rejected {method} argv {argv:?}: {parsed:?}",
+                );
+            }
+        }
+    }
+
+    fn sample_param_objects_for_spec(spec: &CommandSpec) -> Vec<Value> {
+        match spec.rpc_method {
+            "sim.list" => vec![
+                json!({}),
+                json!({"filter": "devices", "available": true}),
+                json!({"filter": "devicetypes"}),
+                json!({"filter": "runtimes"}),
+                json!({"filter": "pairs"}),
+            ],
+            "sim.devices" => vec![json!({}), json!({"available": true})],
+            "sim.create" => vec![
+                json!({"name": "P", "device_type": "iPhone-16", "runtime": "iOS-26-5", "no_template": true}),
+            ],
+            "sim.template" => vec![
+                json!({"action": "capture", "args": ["booted"]}),
+                json!({"action": "list", "args": ["--json"]}),
+                json!({"action": "delete", "args": ["tpl1"]}),
+            ],
+            "sim.shutdown" => vec![
+                json!({"device": "booted"}),
+                json!({"device": "booted", "standby": true}),
+            ],
+            "sim.bootstatus" => vec![json!({"device": "booted", "boot_if_needed": true})],
+            "sim.keychain" => vec![
+                json!({"device": "booted", "action": "add-root-cert", "path": "/tmp/a.pem"}),
+                json!({"device": "booted", "action": "add-cert", "pem": "PEM"}),
+                json!({"device": "booted", "action": "reset"}),
+            ],
+            "sim.get_app_container" => vec![
+                json!({"device": "booted", "bundle_id": "com.x.app", "container": "app"}),
+                json!({"device": "booted", "bundle_id": "com.x.app", "container": "data"}),
+            ],
+            "sim.io" => vec![
+                json!({"device": "booted", "operation": "screenshot", "args": ["/tmp/s.png"]}),
+                json!({"device": "booted", "operation": "recordVideo", "args": ["--force", "/tmp/v.mp4"]}),
+            ],
+            "sim.ui" => vec![
+                json!({"device": "booted", "operation": "appearance", "args": ["dark"]}),
+                json!({"device": "booted", "operation": "orientation", "args": ["portrait"]}),
+                json!({"device": "booted", "operation": "shake"}),
+            ],
+            "sim.status_bar" => vec![
+                json!({"device": "booted", "operation": "clear"}),
+                json!({"device": "booted", "operation": "override", "args": ["--time", "9:41"]}),
+            ],
+            "sim.location" => vec![
+                json!({"device": "booted", "operation": "clear"}),
+                json!({"device": "booted", "operation": "set", "args": ["37.77,-122.41"]}),
+                json!({"device": "booted", "operation": "start", "args": ["37.7,-122.4"]}),
+            ],
+            "sim.push" => {
+                vec![json!({"device": "booted", "bundle_id": "com.x.app", "payload": {"aps": {}}})]
+            }
+            _ => sample_extra_param_objects(spec),
+        }
+    }
+
+    fn sample_extra_param_objects(spec: &CommandSpec) -> Vec<Value> {
+        match spec.rpc_method {
+            "sim.privacy" => vec![
+                json!({"device": "booted", "action": "grant", "args": ["photos", "com.x.app"]}),
+                json!({"device": "booted", "action": "revoke", "args": ["camera", "com.x.app"]}),
+                json!({"device": "booted", "action": "reset", "args": ["all"]}),
+            ],
+            "sim.log" => vec![
+                json!({"device": "booted", "action": "show", "args": ["--last", "5m"]}),
+                json!({"device": "booted", "action": "stream", "args": ["--style", "compact"]}),
+            ],
+            "sim.xctest" => vec![
+                json!({"action": "parse", "args": ["suite.xctestrun", "--json"]}),
+                json!({"action": "shard", "args": ["pool", "--xctestrun", "s.xctestrun"]}),
+                json!({"action": "coverage", "args": ["--profdata", "a.profdata", "--binary", "app"]}),
+                json!({"action": "merge-lcov", "args": ["a.info", "-o", "out.info"]}),
+                json!({"action": "report", "args": ["--events", "events.log"]}),
+                json!({"action": "run", "args": ["pool", "--xctestrun", "s.xctestrun", "--dry-run"]}),
+            ],
+            _ => vec![default_params_object(spec)],
+        }
+    }
+
+    fn default_params_object(spec: &CommandSpec) -> Value {
+        let mut map = Map::new();
+        for p in spec.params {
+            if !p.required {
+                continue;
+            }
+            let val = match p.kind {
+                ParamKind::String => {
+                    let chosen = p.enum_values.first().copied().unwrap_or("sample");
+                    Value::String(chosen.to_owned())
+                }
+                ParamKind::Boolean => Value::Bool(false),
+                ParamKind::Integer => json!(1),
+                ParamKind::StringList => json!(["item1"]),
+                ParamKind::JsonOrString => json!({"ok": true}),
+            };
+            map.insert(p.name.to_owned(), val);
+        }
+        Value::Object(map)
     }
 }

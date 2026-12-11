@@ -9,6 +9,7 @@ pub mod parse_dev;
 pub mod session;
 pub mod store;
 pub mod template;
+pub mod xctest;
 
 pub use parse_dev::*;
 
@@ -189,6 +190,8 @@ pub enum SimctlCommand {
     GetEnv { device: String, variable: String },
     /// `simctl help [subcommand]`
     Help { subcommand: Option<String> },
+    /// `simctl xctest <parse|shard|coverage|merge-lcov|report|run> ...`
+    XcTest { action: xctest::XctestAction },
 }
 
 /// Return `true` when `args` (after `--engine ... simctl`) consumes `stdin`.
@@ -400,6 +403,7 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "help" => Ok(SimctlCommand::Help {
             subcommand: rest.first().cloned(),
         }),
+        "xctest" => xctest::parse_xctest(rest),
         _ => Err(SimctlParseError::UnknownSubcommand(sub.clone())),
     }
 }

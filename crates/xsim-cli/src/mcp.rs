@@ -82,7 +82,12 @@ pub fn run_mcp_stdio_interactive(
     env_vars: &BTreeMap<String, String>,
     engine: ContainerEngine,
 ) -> Result<i32, String> {
-    validate_mcp_args(args)?;
+    if let Err(err) = validate_mcp_args(args) {
+        io::stderr()
+            .write_all(format!("{err}\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+        return Ok(64);
+    }
     if args.first().map(String::as_str) == Some("--tools") {
         let outcome = handle_mcp(args, env_vars, engine, None);
         io::stdout()

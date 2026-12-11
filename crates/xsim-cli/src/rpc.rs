@@ -132,7 +132,15 @@ pub fn run_rpc_stdio_interactive(
     env_vars: &BTreeMap<String, String>,
     engine: ContainerEngine,
 ) -> Result<i32, String> {
-    let mode = parse_rpc_args(args)?;
+    let mode = match parse_rpc_args(args) {
+        Ok(m) => m,
+        Err(err) => {
+            io::stderr()
+                .write_all(format!("{err}\n").as_bytes())
+                .map_err(|e| e.to_string())?;
+            return Ok(64);
+        }
+    };
     if mode == RpcMode::Stdio {
         let paths = XsimPaths::from_env_map(env_vars).map_err(|e| e.to_string())?;
         let ctx = SimctlContext {
