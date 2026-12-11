@@ -2195,6 +2195,7 @@ name = "xsim-simctl"
 version = "0.1.0-dev"
 dependencies = [
  "plist",
+ "png",
  "serde",
  "serde_json",
  "xsim-core",

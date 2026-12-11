@@ -1,0 +1,268 @@
+//! JSON-RPC 2.0 MCP server over stdio exposing the unified `COMMAND_TABLE`.
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+
+use serde_json::{Value, json};
+use xsim_core::env::XsimPaths;
+use xsim_runtime::ContainerEngine;
+use xsim_simctl::command_table::{
+    execute_typed_command, find_by_mcp, find_by_rpc, mcp_tools_list_json,
+};
+use xsim_simctl::execute::SimctlContext;
+
+use crate::CliOutcome;
+
+const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+
+/// Handle buffered or schema-inspect `xsim mcp` invocation.
+#[must_use]
+pub fn handle_mcp(
+    args: &[String],
+    env_vars: &BTreeMap<String, String>,
+    engine: ContainerEngine,
+    stdin_bytes: Option<&[u8]>,
+) -> CliOutcome {
+    if let Err(err) = validate_mcp_args(args) {
+        return CliOutcome {
+            exit_code: 64,
+            stdout: String::new(),
+            stderr: format!("{err}\n"),
+        };
+    }
+    if args.first().map(String::as_str) == Some("--tools") {
+        let mut stdout = serde_json::to_string_pretty(&mcp_tools_list_json())
+            .unwrap_or_else(|_| "{\"tools\":[]}".to_owned());
+        stdout.push('\n');
+        return CliOutcome {
+            exit_code: 0,
+            stdout,
+            stderr: String::new(),
+        };
+    }
+    let paths = match XsimPaths::from_env_map(env_vars) {
+        Ok(p) => p,
+        Err(err) => {
+            return CliOutcome {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("{err}\n"),
+            };
+        }
+    };
+    let ctx = SimctlContext {
+        paths,
+        engine,
+        env_vars: env_vars.clone(),
+        stdin_bytes: None,
+    };
+    let mut out = Vec::new();
+    let input = stdin_bytes.unwrap_or(&[]);
+    if let Err(err) = serve_mcp_stream(io::Cursor::new(input), &mut out, &ctx) {
+        return CliOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("{err}\n"),
+        };
+    }
+    CliOutcome {
+        exit_code: 0,
+        stdout: String::from_utf8_lossy(&out).into_owned(),
+        stderr: String::new(),
+    }
+}
+
+/// Run interactive streaming MCP stdio server without waiting for EOF.
+///
+/// # Errors
+/// Returns an error string on invalid arguments, path failure, or stream I/O error.
+pub fn run_mcp_stdio_interactive(
+    args: &[String],
+    env_vars: &BTreeMap<String, String>,
+    engine: ContainerEngine,
+) -> Result<i32, String> {
+    if let Err(err) = validate_mcp_args(args) {
+        io::stderr()
+            .write_all(format!("{err}\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+        return Ok(64);
+    }
+    if args.first().map(String::as_str) == Some("--tools") {
+        let outcome = handle_mcp(args, env_vars, engine, None);
+        io::stdout()
+            .write_all(outcome.stdout.as_bytes())
+            .map_err(|e| e.to_string())?;
+        return Ok(outcome.exit_code);
+    }
+    let paths = XsimPaths::from_env_map(env_vars).map_err(|e| e.to_string())?;
+    let ctx = SimctlContext {
+        paths,
+        engine,
+        env_vars: env_vars.clone(),
+        stdin_bytes: None,
+    };
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    serve_mcp_stream(stdin.lock(), stdout.lock(), &ctx)?;
+    Ok(0)
+}
+
+/// Serve JSON-RPC 2.0 MCP requests line-by-line over `reader` and `writer`.
+///
+/// # Errors
+/// Returns an error string when reading or writing fails.
+pub fn serve_mcp_stream<R: BufRead, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    ctx: &SimctlContext,
+) -> Result<(), String> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("mcp read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(resp) = process_mcp_line(trimmed, ctx) {
+            let mut bytes =
+                serde_json::to_vec(&resp).map_err(|e| format!("encode mcp response: {e}"))?;
+            bytes.push(b'\n');
+            writer
+                .write_all(&bytes)
+                .map_err(|e| format!("write mcp response: {e}"))?;
+            writer
+                .flush()
+                .map_err(|e| format!("flush mcp response: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn process_mcp_line(trimmed: &str, ctx: &SimctlContext) -> Option<Value> {
+    let val: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(err) => {
+            return Some(jsonrpc_err(
+                &Value::Null,
+                -32700,
+                &format!("Parse error: {err}"),
+            ));
+        }
+    };
+    let Some(obj) = val.as_object() else {
+        return Some(jsonrpc_err(&Value::Null, -32600, "Invalid Request"));
+    };
+    let has_id = obj.contains_key("id");
+    let id = obj.get("id").cloned().unwrap_or(Value::Null);
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(jsonrpc_err(&id, -32600, "jsonrpc must be '2.0'"));
+    }
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Some(jsonrpc_err(&id, -32600, "Missing method"));
+    };
+    if !has_id || method.starts_with("notifications/") {
+        return None;
+    }
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+    Some(dispatch_mcp_request(&id, method, &params, ctx))
+}
+
+fn dispatch_mcp_request(id: &Value, method: &str, params: &Value, ctx: &SimctlContext) -> Value {
+    match method {
+        "initialize" => {
+            let requested = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            let version = if SUPPORTED_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                DEFAULT_PROTOCOL_VERSION
+            };
+            jsonrpc_ok(
+                id,
+                &json!({
+                    "protocolVersion": version,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "xsim-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )
+        }
+        "ping" => jsonrpc_ok(id, &json!({})),
+        "tools/list" => jsonrpc_ok(id, &mcp_tools_list_json()),
+        "tools/call" => handle_tools_call(id, params, ctx),
+        _ => jsonrpc_err(id, -32601, &format!("Method not found: {method}")),
+    }
+}
+
+fn handle_tools_call(id: &Value, params: &Value, ctx: &SimctlContext) -> Value {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return jsonrpc_err(id, -32602, "tools/call requires string 'name'");
+    };
+    let Some(spec) = find_by_mcp(name).or_else(|| find_by_rpc(name)) else {
+        return jsonrpc_err(id, -32602, &format!("Unknown tool: {name}"));
+    };
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    match execute_typed_command(ctx, spec, &args) {
+        Ok(val) => {
+            let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_owned());
+            jsonrpc_ok(
+                id,
+                &json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "structuredContent": val,
+                    "isError": false
+                }),
+            )
+        }
+        Err(err) => jsonrpc_ok(
+            id,
+            &json!({
+                "content": [{ "type": "text", "text": err.message }],
+                "isError": true
+            }),
+        ),
+    }
+}
+
+fn validate_mcp_args(args: &[String]) -> Result<(), String> {
+    match args {
+        [] => Ok(()),
+        [flag] if matches!(flag.as_str(), "--stdio" | "--tools") => Ok(()),
+        _ => Err("usage: xsim mcp [--stdio | --tools]".to_owned()),
+    }
+}
+
+fn jsonrpc_ok(id: &Value, result: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+}
+
+fn jsonrpc_err(id: &Value, code: i32, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}

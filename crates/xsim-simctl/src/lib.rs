@@ -1,12 +1,21 @@
 #![forbid(unsafe_code)]
 //! Apple `xcrun simctl` CLI parser, device/runtime store, and session orchestration (ADR-0001).
 
+pub mod a11y;
+pub(crate) mod a11y_ocr;
+pub mod command_table;
 pub(crate) mod dev_ops;
 pub mod execute;
+pub mod extra_cmds;
+pub mod gdb_stub;
+pub mod net_mock;
 pub mod parse_dev;
+pub mod profiler;
 pub mod session;
 pub mod store;
 pub mod template;
+pub mod web_inspector;
+pub mod xctest;
 
 pub use parse_dev::*;
 
@@ -165,6 +174,42 @@ pub enum SimctlCommand {
     AddMedia { device: String, paths: Vec<PathBuf> },
     /// `simctl log <device> stream|show ...`
     Log { device: String, action: LogAction },
+    /// `simctl clone <device> <new name>`
+    Clone { device: String, new_name: String },
+    /// `simctl pair <watch device> <phone device>`
+    Pair {
+        watch_device: String,
+        phone_device: String,
+    },
+    /// `simctl unpair <pair>`
+    Unpair { pair: String },
+    /// `simctl pair_activate <pair>`
+    PairActivate { pair: String },
+    /// `simctl keychain <device> add-root-cert|add-cert|reset`
+    Keychain {
+        device: String,
+        action: extra_cmds::KeychainAction,
+    },
+    /// `simctl listapps <device> [--json]`
+    ListApps { device: String, json: bool },
+    /// `simctl getenv <device> <variable name>`
+    GetEnv { device: String, variable: String },
+    /// `simctl help [subcommand]`
+    Help { subcommand: Option<String> },
+    /// `simctl xctest <parse|shard|coverage|merge-lcov|report|run> ...`
+    XcTest { action: xctest::XctestAction },
+    /// `simctl a11y <snapshot|diff|audit|ocr|tap> ...`
+    A11y { action: a11y::A11yAction },
+    /// `simctl web_inspector <device> <targets|eval|dom|navigate|console> ...`
+    WebInspector {
+        action: web_inspector::WebInspectorAction,
+    },
+    /// `simctl profile <record|fold|flamegraph|inspect> ...`
+    Profile { action: profiler::ProfileAction },
+    /// `simctl net <rule-add|rule-list|rule-clear|capture|export-har|simulate> ...`
+    Net { action: net_mock::NetAction },
+    /// `simctl debugserver <probe|lldb-config|serve> ...`
+    DebugServer { action: gdb_stub::DebugServerAction },
 }
 
 /// Return `true` when `args` (after `--engine ... simctl`) consumes `stdin`.
@@ -176,7 +221,16 @@ pub fn simctl_command_reads_stdin(args: &[String]) -> bool {
     matches!(cmd, SimctlCommand::PbCopy { .. })
         || matches!(
             cmd,
-            SimctlCommand::Push { payload_path, .. } if payload_path == std::path::Path::new("-")
+            SimctlCommand::Push { ref payload_path, .. }
+                if payload_path == std::path::Path::new("-")
+        )
+        || matches!(
+            cmd,
+            SimctlCommand::Keychain {
+                action: extra_cmds::KeychainAction::AddRootCert { ref path }
+                    | extra_cmds::KeychainAction::AddCert { ref path },
+                ..
+            } if path == std::path::Path::new("-")
         )
 }
 
@@ -357,6 +411,22 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "privacy" => parse_privacy(rest),
         "addmedia" => parse_addmedia(rest),
         "log" => parse_log(rest),
+        "clone" => extra_cmds::parse_clone(rest),
+        "pair" => extra_cmds::parse_pair(rest),
+        "unpair" => extra_cmds::parse_unpair(rest),
+        "pair_activate" => extra_cmds::parse_pair_activate(rest),
+        "keychain" => extra_cmds::parse_keychain(rest),
+        "listapps" => extra_cmds::parse_listapps(rest),
+        "getenv" => extra_cmds::parse_getenv(rest),
+        "help" => Ok(SimctlCommand::Help {
+            subcommand: rest.first().cloned(),
+        }),
+        "xctest" => xctest::parse_xctest(rest),
+        "a11y" => a11y::parse_a11y(rest),
+        "web_inspector" => web_inspector::parse_web_inspector(rest),
+        "profile" => profiler::parse_profile(rest),
+        "net" => net_mock::parse_net(rest),
+        "debugserver" => gdb_stub::parse_debugserver(rest),
         _ => Err(SimctlParseError::UnknownSubcommand(sub.clone())),
     }
 }

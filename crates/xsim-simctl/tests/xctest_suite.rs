@@ -1,0 +1,601 @@
+//! Integration tests for Milestone 3 (`simctl xctest`: `.xctestrun`, `.xcresult`,
+//! `JUnit` XML, LCOV/profdata coverage, and Stage G fleet-aligned pool sharding).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+use xsim_core::env::XsimPaths;
+use xsim_runtime::ContainerEngine;
+use xsim_simctl::execute::{SimctlContext, SimctlOutcome, execute_simctl};
+use xsim_simctl::store::{DeviceSet, StoredDevice, save_device_set};
+use xsim_simctl::xctest::{
+    TestCaseSpec, TestFramework, acquire_xctest_shard_leases, build_test_shards,
+    merge_lcov_reports, parse_lcov, parse_mixed_test_events, parse_xctestrun_plist,
+    plan_recovery_shards, release_all_leases, render_lcov, should_run_identifier,
+    summarize_coverage,
+};
+use xsim_simctl::{EXIT_OK, EXIT_USAGE, parse_simctl_args};
+
+fn fresh_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = PathBuf::from(format!("/tmp/xxct-{label}-{}-{nanos}", std::process::id()));
+    assert!(fs::create_dir_all(&dir).is_ok());
+    dir
+}
+
+fn make_ctx(root: &Path) -> SimctlContext {
+    let paths = XsimPaths {
+        apple_store: root.join("apple"),
+        runtimes_dir: root.join("runtimes"),
+        state_dir: root.join("state"),
+    };
+    assert!(fs::create_dir_all(&paths.apple_store).is_ok());
+    assert!(fs::create_dir_all(&paths.runtimes_dir).is_ok());
+    assert!(fs::create_dir_all(&paths.state_dir).is_ok());
+    SimctlContext {
+        paths,
+        engine: ContainerEngine::Podman,
+        env_vars: BTreeMap::new(),
+        stdin_bytes: None,
+    }
+}
+
+fn run_cmd(ctx: &SimctlContext, args: &[&str]) -> SimctlOutcome {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    match parse_simctl_args(&owned) {
+        Ok(parsed) => execute_simctl(&parsed, ctx),
+        Err(err) => SimctlOutcome {
+            exit_code: EXIT_USAGE,
+            stdout: String::new(),
+            stderr: err.to_string(),
+            raw_stdout: None,
+        },
+    }
+}
+
+fn write_sample_xctestrun_v1(path: &Path) {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>__xctestrun_metadata__</key>
+  <dict>
+    <key>FormatVersion</key><integer>1</integer>
+  </dict>
+  <key>AppTests</key>
+  <dict>
+    <key>BlueprintName</key><string>AppTests</string>
+    <key>TestHostPath</key><string>__TESTROOT__/App.app</string>
+    <key>TestHostBundleIdentifier</key><string>dev.example.App</string>
+    <key>TestBundlePath</key><string>__TESTHOST__/PlugIns/AppTests.xctest</string>
+    <key>OnlyTestIdentifiers</key>
+    <array><string>AppTests/SuiteA</string><string>AppTests/SuiteB</string></array>
+    <key>SkipTestIdentifiers</key>
+    <array><string>AppTests/SuiteB/testSlow</string></array>
+  </dict>
+  <key>SwiftTests</key>
+  <dict>
+    <key>BlueprintName</key><string>SwiftTests</string>
+    <key>IsSwiftTesting</key><true/>
+    <key>TestHostPath</key><string>__TESTROOT__/SwiftHost</string>
+    <key>TestBundlePath</key><string>__TESTROOT__/SwiftTests.xctest</string>
+  </dict>
+</dict>
+</plist>
+"#;
+    assert!(fs::write(path, xml).is_ok());
+}
+
+fn write_sample_xctestrun_v2(path: &Path) {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>__xctestrun_metadata__</key>
+  <dict><key>FormatVersion</key><integer>2</integer></dict>
+  <key>TestConfigurations</key>
+  <array>
+    <dict>
+      <key>Name</key><string>Default</string>
+      <key>TestTargets</key>
+      <array>
+        <dict>
+          <key>BlueprintName</key><string>UITests</string>
+          <key>IsUITestBundle</key><true/>
+          <key>TestHostPath</key><string>__TESTROOT__/UITestRunner.app</string>
+          <key>UITargetAppPath</key><string>__TESTROOT__/App.app</string>
+          <key>TestBundlePath</key><string>__TESTHOST__/PlugIns/UITests.xctest</string>
+        </dict>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>
+"#;
+    assert!(fs::write(path, xml).is_ok());
+}
+
+#[test]
+fn parses_v1_and_v2_xctestrun_and_filters_identifiers() {
+    let root = fresh_temp_dir("parse");
+    let v1 = root.join("v1.xctestrun");
+    let v2 = root.join("v2.xctestrun");
+    write_sample_xctestrun_v1(&v1);
+    write_sample_xctestrun_v2(&v2);
+
+    let plan1 = parse_xctestrun_plist(&v1);
+    assert!(plan1.is_ok());
+    if let Ok(p) = plan1 {
+        assert_eq!(p.format_version, 1);
+        assert_eq!(p.targets.len(), 2);
+        assert!(
+            p.targets
+                .iter()
+                .any(|t| t.framework == TestFramework::SwiftTesting)
+        );
+        assert!(p.targets.iter().any(|t| {
+            t.test_bundle_path
+                .ends_with("App.app/PlugIns/AppTests.xctest")
+        }));
+    }
+
+    let plan2 = parse_xctestrun_plist(&v2);
+    assert!(plan2.is_ok());
+    if let Ok(p) = plan2 {
+        assert_eq!(p.format_version, 2);
+        assert_eq!(
+            p.targets.first().map(|t| t.framework),
+            Some(TestFramework::Xcuitest)
+        );
+    }
+
+    assert!(should_run_identifier(
+        "AppTests/SuiteA/testFast",
+        &["AppTests/SuiteA".to_owned()],
+        &["AppTests/SuiteB".to_owned()]
+    ));
+    assert!(!should_run_identifier(
+        "AppTests/SuiteA/testSlow",
+        &["AppTests/SuiteA".to_owned()],
+        &["AppTests/SuiteA/testSlow".to_owned()]
+    ));
+
+    let empty = root.join("empty.xctestrun");
+    assert!(
+        fs::write(
+            &empty,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict/></plist>"
+        )
+        .is_ok()
+    );
+    assert!(parse_xctestrun_plist(&empty).is_err());
+    assert!(fs::remove_dir_all(&root).is_ok());
+}
+
+#[test]
+fn lpt_sharding_recovery_and_stage_g_lease_lifecycle() {
+    let root = fresh_temp_dir("leases");
+    let ctx = make_ctx(&root);
+    let cases = vec![
+        TestCaseSpec {
+            identifier: "T/Suite1/a".to_owned(),
+            target: "T".to_owned(),
+            suite: "Suite1".to_owned(),
+            name: "a".to_owned(),
+            framework: TestFramework::Xctest,
+            estimated_duration_ms: 400,
+        },
+        TestCaseSpec {
+            identifier: "T/Suite2/b".to_owned(),
+            target: "T".to_owned(),
+            suite: "Suite2".to_owned(),
+            name: "b".to_owned(),
+            framework: TestFramework::Xctest,
+            estimated_duration_ms: 200,
+        },
+        TestCaseSpec {
+            identifier: "T/Suite3/c".to_owned(),
+            target: "T".to_owned(),
+            suite: "Suite3".to_owned(),
+            name: "c".to_owned(),
+            framework: TestFramework::SwiftTesting,
+            estimated_duration_ms: 150,
+        },
+    ];
+    let devices = vec!["DEV-A".to_owned(), "DEV-B".to_owned()];
+    let shards = build_test_shards(&cases, &devices, true);
+    assert_eq!(shards.len(), 2);
+    let total_cases: usize = shards.iter().map(|s| s.cases.len()).sum();
+    assert_eq!(total_cases, 3);
+
+    let recovered = plan_recovery_shards(
+        &shards.first().map_or_default(|s| s.cases.clone()),
+        &["DEV-B".to_owned()],
+    );
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(
+        recovered.first().map(|s| s.device_udid.as_str()),
+        Some("DEV-B")
+    );
+
+    let leased = acquire_xctest_shard_leases(&ctx.paths, "r1", &devices, 60_000, "warm");
+    assert!(leased.is_ok());
+    let conflict =
+        acquire_xctest_shard_leases(&ctx.paths, "r2", &["DEV-A".to_owned()], 60_000, "warm");
+    assert!(conflict.is_err());
+
+    let lease_json = ctx.paths.state_dir.join("fleet/leases/DEV-A.json");
+    assert!(lease_json.is_file());
+    let parsed: Value = serde_json::from_str(&fs::read_to_string(&lease_json).unwrap_or_default())
+        .unwrap_or(Value::Null);
+    assert_eq!(
+        parsed.get("owner_kind").and_then(Value::as_str),
+        Some("xctest")
+    );
+    assert_eq!(
+        parsed.get("reset_policy").and_then(Value::as_str),
+        Some("warm")
+    );
+
+    if let Ok(handles) = leased {
+        release_all_leases(&ctx.paths, &handles);
+    }
+    assert!(!lease_json.exists());
+    assert!(fs::remove_dir_all(&root).is_ok());
+}
+
+fn assert_mixed_report_outputs(ctx: &SimctlContext, root: &Path, merged_path: &Path) {
+    let events_raw = concat!(
+        "Test Case '-[AuthTests testLogin]' passed (0.042 seconds).\n",
+        "Test Case '-[AuthTests testBad<Xml>]' failed (0.100 seconds).\n",
+        "{\"kind\":\"event\",\"payload\":{\"kind\":\"testEnded\",\"testID\":\"SwiftSuite/fastMath\",\"durationMs\":12}}\n"
+    );
+    let parsed_events = parse_mixed_test_events(events_raw, "DEV-1", 0);
+    assert_eq!(parsed_events.len(), 3);
+
+    let ev_path = root.join("events.log");
+    let xcr_dir = root.join("out.xcresult");
+    let junit_path = root.join("junit.xml");
+    assert!(fs::write(&ev_path, events_raw).is_ok());
+
+    let rep = run_cmd(
+        ctx,
+        &[
+            "xctest",
+            "report",
+            "--events",
+            &ev_path.display().to_string(),
+            "--xcresult",
+            &xcr_dir.display().to_string(),
+            "--junit",
+            &junit_path.display().to_string(),
+            "--lcov",
+            &merged_path.display().to_string(),
+            "--json",
+        ],
+    );
+    assert_eq!(rep.exit_code, EXIT_OK, "stderr: {}", rep.stderr);
+    assert!(xcr_dir.join("Info.plist").is_file());
+    assert!(xcr_dir.join("summary.json").is_file());
+    let xml = fs::read_to_string(&junit_path).unwrap_or_default();
+    assert!(xml.contains("&lt;Xml&gt;"));
+    assert!(xml.contains("<failure "));
+    assert!(parse_lcov("SF:/x.swift\nDA:bad,1\nend_of_record\n").is_err());
+}
+
+#[test]
+fn lcov_merge_threshold_and_mixed_report_xcresult_junit_outputs() {
+    let root = fresh_temp_dir("cov-report");
+    let ctx = make_ctx(&root);
+    let cov_a = parse_lcov(
+        "SF:/src/a.swift\nFN:1,f1\nFNDA:2,f1\nDA:1,2\nDA:2,0\nLF:2\nLH:1\nend_of_record\n",
+    );
+    let cov_b = parse_lcov(
+        "SF:/src/a.swift\nFN:1,f1\nFNDA:1,f1\nDA:1,1\nDA:2,3\nLF:2\nLH:2\nend_of_record\n",
+    );
+    assert!(cov_a.is_ok() && cov_b.is_ok());
+    let merged = merge_lcov_reports(&[cov_a.unwrap_or_default(), cov_b.unwrap_or_default()]);
+    let summary = summarize_coverage(&merged);
+    assert_eq!(summary.lines_hit, 2);
+    assert_eq!(summary.lines_found, 2);
+    assert!(render_lcov(&merged).contains("DA:2,3"));
+
+    let lcov_a_path = root.join("a.info");
+    let lcov_b_path = root.join("b.info");
+    let merged_path = root.join("merged.info");
+    assert!(
+        fs::write(
+            &lcov_a_path,
+            "SF:/src/x.swift\nDA:1,1\nDA:2,0\nend_of_record\n"
+        )
+        .is_ok()
+    );
+    assert!(
+        fs::write(
+            &lcov_b_path,
+            "SF:/src/x.swift\nDA:1,0\nDA:2,1\nend_of_record\n"
+        )
+        .is_ok()
+    );
+
+    let merge_ok = run_cmd(
+        &ctx,
+        &[
+            "xctest",
+            "merge-lcov",
+            &lcov_a_path.display().to_string(),
+            &lcov_b_path.display().to_string(),
+            "-o",
+            &merged_path.display().to_string(),
+            "--min-pct",
+            "100",
+            "--json",
+        ],
+    );
+    assert_eq!(merge_ok.exit_code, EXIT_OK, "stderr: {}", merge_ok.stderr);
+    assert_mixed_report_outputs(&ctx, &root, &merged_path);
+    assert!(fs::remove_dir_all(&root).is_ok());
+}
+
+fn seed_pool_devices(ctx: &SimctlContext, d1: &str, d2: &str) {
+    let runtime = "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned();
+    let dtype = "com.apple.CoreSimulator.SimDeviceType.iPhone-16".to_owned();
+    let set = DeviceSet {
+        devices: vec![
+            StoredDevice {
+                udid: d1.to_owned(),
+                name: "PoolPhone1".to_owned(),
+                device_type_identifier: dtype.clone(),
+                runtime_identifier: runtime.clone(),
+                created_at_epoch_s: 1,
+                last_booted_at: None,
+            },
+            StoredDevice {
+                udid: d2.to_owned(),
+                name: "PoolPhone2".to_owned(),
+                device_type_identifier: dtype,
+                runtime_identifier: runtime,
+                created_at_epoch_s: 2,
+                last_booted_at: None,
+            },
+        ],
+        ..DeviceSet::default()
+    };
+    assert!(save_device_set(&ctx.paths, &set).is_ok());
+}
+
+#[test]
+fn dry_run_xctest_leases_and_releases_pool_devices_and_rejects_bad_flags() {
+    let root = fresh_temp_dir("dryrun");
+    let ctx = make_ctx(&root);
+    let d1 = "AAAAAAAA-1111-4111-8111-111111111111";
+    let d2 = "BBBBBBBB-2222-4222-8222-222222222222";
+    seed_pool_devices(&ctx, d1, d2);
+
+    let xcr = root.join("plan.xctestrun");
+    write_sample_xctestrun_v1(&xcr);
+    let out_xcresult = root.join("dry.xcresult");
+    let out_junit = root.join("dry-junit.xml");
+    let res = run_cmd(
+        &ctx,
+        &[
+            "xctest",
+            "run",
+            "pool",
+            "--xctestrun",
+            &xcr.display().to_string(),
+            "--shards",
+            "2",
+            "--result-bundle",
+            &out_xcresult.display().to_string(),
+            "--junit",
+            &out_junit.display().to_string(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(res.exit_code, EXIT_OK, "stderr: {}", res.stderr);
+    let payload: Value = serde_json::from_str(&res.stdout).unwrap_or(Value::Null);
+    assert_eq!(
+        payload
+            .get("shards")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+    assert!(
+        !ctx.paths
+            .state_dir
+            .join(format!("fleet/leases/{d1}.json"))
+            .exists()
+    );
+    assert!(out_xcresult.join("summary.json").is_file());
+    assert!(out_junit.is_file());
+
+    // Negative space: missing llvm binary for profdata export fails truthfully.
+    let bad_cov = run_cmd(
+        &ctx,
+        &[
+            "xctest",
+            "coverage",
+            "--profdata",
+            &root.join("missing.profdata").display().to_string(),
+        ],
+    );
+    assert_ne!(bad_cov.exit_code, EXIT_OK);
+    assert!(fs::remove_dir_all(&root).is_ok());
+}
+
+#[test]
+fn rejects_invalid_xctest_flags_malformed_lcov_and_threshold_failure() {
+    let root = fresh_temp_dir("neg");
+    let ctx = make_ctx(&root);
+    let xcr = root.join("plan.xctestrun");
+    write_sample_xctestrun_v1(&xcr);
+
+    let zero_shards = run_cmd(
+        &ctx,
+        &[
+            "xctest",
+            "run",
+            "pool",
+            "--xctestrun",
+            &xcr.display().to_string(),
+            "--shards",
+            "0",
+        ],
+    );
+    assert_eq!(zero_shards.exit_code, 64);
+
+    let bad_gran = run_cmd(
+        &ctx,
+        &[
+            "xctest",
+            "shard",
+            "pool",
+            "--xctestrun",
+            &xcr.display().to_string(),
+            "--granularity",
+            "bogus",
+        ],
+    );
+    assert_eq!(bad_gran.exit_code, 64);
+
+    assert!(parse_lcov("").is_err());
+    assert!(parse_lcov("arbitrary non-lcov text").is_err());
+    assert!(parse_lcov("DA:1,1\nend_of_record\n").is_err());
+    assert!(parse_lcov("SF:/a.swift\nDA:1,oops\nend_of_record\n").is_err());
+
+    let lcov_a = root.join("half.info");
+    let merged = root.join("merged.info");
+    assert!(fs::write(&lcov_a, "SF:/a.swift\nDA:1,1\nDA:2,0\nend_of_record\n").is_ok());
+    let low_cov = run_cmd(
+        &ctx,
+        &[
+            "xctest",
+            "merge-lcov",
+            &lcov_a.display().to_string(),
+            "-o",
+            &merged.display().to_string(),
+            "--min-pct",
+            "90",
+        ],
+    );
+    assert_ne!(low_cov.exit_code, EXIT_OK);
+    assert!(fs::remove_dir_all(&root).is_ok());
+}
+
+fn write_two_case_xctestrun(path: &Path) {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>__xctestrun_metadata__</key>
+  <dict><key>FormatVersion</key><integer>1</integer></dict>
+  <key>AppTests</key>
+  <dict>
+    <key>BlueprintName</key><string>AppTests</string>
+    <key>TestHostPath</key><string>__TESTROOT__/App.app</string>
+    <key>TestBundlePath</key><string>__TESTHOST__/PlugIns/AppTests.xctest</string>
+    <key>OnlyTestIdentifiers</key>
+    <array>
+      <string>AppTests/SuiteA/testOne</string>
+      <string>AppTests/SuiteB/testTwo</string>
+    </array>
+  </dict>
+</dict>
+</plist>"#;
+    assert!(fs::write(path, xml).is_ok());
+}
+
+fn write_stub_xsim_script(path: &Path, log_path: &Path, leases_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = format!(
+        "#!/bin/sh\nset -eu\nudid=\"$3\"\n[ -f \"{}/${{udid}}.json\" ]\nprintf '%s\\n' \"$*\" >> \"{}\"\necho \"Test Case '-[Shard testPass]' passed (0.005 seconds).\"\n",
+        leases_dir.display(),
+        log_path.display()
+    );
+    assert!(fs::write(path, script).is_ok());
+    assert!(fs::set_permissions(path, fs::Permissions::from_mode(0o755)).is_ok());
+}
+
+#[test]
+fn pool_skips_leased_device_and_live_run_forwards_bin_and_filters() {
+    let root = fresh_temp_dir("liverun");
+    let ctx = make_ctx(&root);
+    let d1 = "11111111-1111-4111-8111-111111111111";
+    let d2 = "22222222-2222-4222-8222-222222222222";
+    seed_pool_devices(&ctx, d1, d2);
+    let xcr = root.join("two.xctestrun");
+    write_two_case_xctestrun(&xcr);
+
+    let held = acquire_xctest_shard_leases(&ctx.paths, "ext", &[d1.to_owned()], 60_000, "warm");
+    assert!(held.is_ok());
+    let lock_f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(ctx.paths.state_dir.join(format!("fleet/leases/{d1}.lock")));
+    assert!(lock_f.is_ok_and(|f| f.try_lock().is_err()));
+
+    let pool_plan = run_cmd(
+        &ctx,
+        &[
+            "xctest",
+            "shard",
+            "pool",
+            "--xctestrun",
+            &xcr.display().to_string(),
+            "--shards",
+            "2",
+            "--json",
+        ],
+    );
+    assert_eq!(pool_plan.exit_code, EXIT_OK);
+    let plan_val: Value = serde_json::from_str(&pool_plan.stdout).unwrap_or(Value::Null);
+    let udids: Vec<&str> = plan_val
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.get("device_udid").and_then(Value::as_str))
+        .collect();
+    assert_eq!(udids, vec![d2]);
+    if let Ok(h) = held {
+        release_all_leases(&ctx.paths, &h);
+    }
+
+    let stub = root.join("fake-xsim");
+    let log = root.join("invocations.log");
+    write_stub_xsim_script(&stub, &log, &ctx.paths.state_dir.join("fleet/leases"));
+    let live = run_cmd(
+        &ctx,
+        &[
+            "xctest",
+            "run",
+            "pool",
+            "--xctestrun",
+            &xcr.display().to_string(),
+            "--shards",
+            "2",
+            "--xsim-bin",
+            &stub.display().to_string(),
+            "--result-bundle",
+            &root.join("live.xcresult").display().to_string(),
+        ],
+    );
+    assert_eq!(live.exit_code, EXIT_OK, "stderr: {}", live.stderr);
+    let logged = fs::read_to_string(&log).unwrap_or_default();
+    assert!(logged.contains("--only-testing:AppTests/SuiteA/testOne"));
+    assert!(logged.contains("--only-testing:AppTests/SuiteB/testTwo"));
+    assert!(
+        !ctx.paths
+            .state_dir
+            .join(format!("fleet/leases/{d1}.json"))
+            .exists()
+    );
+    assert!(fs::remove_dir_all(&root).is_ok());
+}

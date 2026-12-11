@@ -78,12 +78,12 @@ struct DeviceSessionSet {
     booted_flags: Vec<bool>,
 }
 
-struct LoadedState {
-    runtimes: Vec<DiscoveredRuntime>,
-    set: DeviceSet,
-    live_sessions: Vec<Option<SessionRecord>>,
-    session_states: Vec<SessionState>,
-    booted_flags: Vec<bool>,
+pub(crate) struct LoadedState {
+    pub(crate) runtimes: Vec<DiscoveredRuntime>,
+    pub(crate) set: DeviceSet,
+    pub(crate) live_sessions: Vec<Option<SessionRecord>>,
+    pub(crate) session_states: Vec<SessionState>,
+    pub(crate) booted_flags: Vec<bool>,
 }
 
 fn load_device_sessions(ctx: &SimctlContext) -> Result<DeviceSessionSet, String> {
@@ -116,7 +116,7 @@ fn load_device_sessions(ctx: &SimctlContext) -> Result<DeviceSessionSet, String>
     })
 }
 
-fn load_reconciled_state(ctx: &SimctlContext) -> Result<LoadedState, String> {
+pub(crate) fn load_reconciled_state(ctx: &SimctlContext) -> Result<LoadedState, String> {
     let runtimes = discover_prepared_runtimes(&ctx.paths.runtimes_dir)?;
     let sessions = load_device_sessions(ctx)?;
     Ok(LoadedState {
@@ -198,6 +198,7 @@ pub fn execute_simctl(cmd: &SimctlCommand, ctx: &SimctlContext) -> SimctlOutcome
             crate::dev_ops::exec_addmedia(ctx, device, paths)
         }
         SimctlCommand::Log { device, action } => crate::dev_ops::exec_log(ctx, device, action),
+        other => crate::extra_cmds::execute_stage_i_cmd(ctx, other),
     }
 }
 
@@ -214,30 +215,33 @@ fn exec_list(
     let devicetypes = build_device_type_entries(&state.runtimes);
     let runtimes = build_runtime_entries(&state.runtimes);
     let devices = build_device_map(ctx, &state, available_only);
+    let pair_entries = crate::extra_cmds::build_pair_map(&state);
 
     if !json {
-        return SimctlOutcome::ok_text(format_plain_list(
-            filter,
-            &devicetypes,
-            &runtimes,
-            &devices,
-            &state.runtimes,
-        ));
+        let mut text =
+            format_plain_list(filter, &devicetypes, &runtimes, &devices, &state.runtimes);
+        if matches!(filter, ListFilter::All | ListFilter::Pairs) {
+            crate::extra_cmds::append_plain_pairs(&mut text, &pair_entries);
+        }
+        return SimctlOutcome::ok_text(text);
     }
+    let pairs_json: BTreeMap<String, serde_json::Value> = pair_entries
+        .iter()
+        .filter_map(|(k, v)| serde_json::to_value(v).ok().map(|jv| (k.clone(), jv)))
+        .collect();
     match filter {
         ListFilter::All => json_outcome(&FullListJson {
             devicetypes,
             runtimes,
             devices,
-            pairs: BTreeMap::new(),
+            pairs: pairs_json,
         }),
         ListFilter::Devices => json_outcome(&DeviceListJson { devices }),
         ListFilter::Runtimes => json_outcome(&RuntimeListJson { runtimes }),
         ListFilter::DeviceTypes => json_outcome(&DeviceTypeListJson { devicetypes }),
-        ListFilter::Pairs => json_outcome(&BTreeMap::from([(
-            "pairs".to_owned(),
-            serde_json::Value::Object(serde_json::Map::new()),
-        )])),
+        ListFilter::Pairs => json_outcome(&crate::extra_cmds::PairsListJson {
+            pairs: pair_entries,
+        }),
     }
 }
 
@@ -368,9 +372,6 @@ fn format_plain_list(
             }
         }
     }
-    if matches!(filter, ListFilter::All | ListFilter::Pairs) {
-        out.push_str("== Device Pairs ==\n");
-    }
     out
 }
 
@@ -500,8 +501,19 @@ fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
     {
         return SimctlOutcome::err(EXIT_INVALID_DEVICE, format!("Invalid device: {sel}"));
     }
+    let kept_pairs: Vec<_> = state
+        .set
+        .pairs
+        .iter()
+        .filter(|pair| {
+            keep.iter().any(|d| d.udid == pair.watch_udid)
+                && keep.iter().any(|d| d.udid == pair.phone_udid)
+        })
+        .cloned()
+        .collect();
     let set = DeviceSet {
         devices: keep,
+        pairs: kept_pairs,
         ..state.set
     };
     if let Err(err) = save_device_set(&ctx.paths, &set) {
@@ -554,7 +566,7 @@ fn exec_erase(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
     SimctlOutcome::ok_text(String::new())
 }
 
-fn active_state_label(state: SessionState) -> Option<&'static str> {
+pub(crate) fn active_state_label(state: SessionState) -> Option<&'static str> {
     match state {
         SessionState::Booted => Some("Booted"),
         SessionState::Standby => Some("Standby"),
@@ -1448,7 +1460,7 @@ pub(crate) fn resolve_booted_session(
     }
 }
 
-fn json_outcome<T: Serialize>(val: &T) -> SimctlOutcome {
+pub(crate) fn json_outcome<T: Serialize>(val: &T) -> SimctlOutcome {
     match serde_json::to_string_pretty(val) {
         Ok(body) => SimctlOutcome::ok_text(format!("{body}\n")),
         Err(err) => SimctlOutcome::err(1, format!("JSON serialization failed: {err}")),
