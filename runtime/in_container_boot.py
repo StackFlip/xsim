@@ -1321,7 +1321,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--boot-profile", choices=("fast", "full"), default="full")
     parser.add_argument("--udid", default=None)
     parser.add_argument("--debug-logs", action="store_true")
-    parser.add_argument("--refresh-centihz", type=int, default=6000)
+    parser.add_argument("--refresh-centihz", type=int, default=12000)
     parser.add_argument("--metal-socket", default=None)
     parser.add_argument("--metal-target-prog", default="")
     args = parser.parse_args(argv)

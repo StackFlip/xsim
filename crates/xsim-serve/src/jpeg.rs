@@ -1,6 +1,6 @@
 //! Pure-Rust baseline `JFIF`/`SOF0` `JPEG` encoder fallback (`#[forbid(unsafe_code)]`).
 
-use crate::frame_store::RawFrame;
+use crate::frame_store::{FrameView, RawFrame};
 use crate::ingest::XSIM_FRAME_RGBA;
 
 const ZIGZAG: [usize; 64] = [
@@ -125,6 +125,17 @@ impl BitWriter {
 /// # Errors
 /// Returns an error if dimensions exceed `u16::MAX` or pixel bounds fail validation.
 pub fn encode_baseline_jpeg(frame: &RawFrame, tight_pixels: &[u8]) -> Result<Vec<u8>, String> {
+    encode_baseline_jpeg_view(frame.as_view(), tight_pixels)
+}
+
+/// Borrowed-view variant of [`encode_baseline_jpeg`].
+///
+/// # Errors
+/// Returns an error if dimensions exceed `u16::MAX` or pixel bounds fail validation.
+pub fn encode_baseline_jpeg_view(
+    frame: FrameView<'_>,
+    tight_pixels: &[u8],
+) -> Result<Vec<u8>, String> {
     let w = u16::try_from(frame.width)
         .map_err(|_| format!("jpeg width {} exceeds u16::MAX", frame.width))?;
     let h = u16::try_from(frame.height)

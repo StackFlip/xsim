@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::thread;
@@ -680,13 +681,22 @@ fn debug_logs_enabled(env_vars: &BTreeMap<String, String>) -> bool {
     env_vars.get("XSIM_DEBUG_LOGS").is_some_and(|v| v == "1")
 }
 
-/// Resolve display refresh rate in hundredths of Hz (`3000..=12000`), defaulting to `6000`.
+/// Spawn a simulator daemon in its own process group so a supervisor killing
+/// the `simctl boot` process group on exit cannot take the daemon down.
+fn spawn_isolated_daemon(cmd: &mut Command) -> std::io::Result<Child> {
+    cmd.process_group(0).spawn()
+}
+
+/// Default display refresh (120 Hz) in hundredths of Hz.
+const DEFAULT_REFRESH_CENTIHZ: u32 = 12000;
+
+/// Resolve display refresh rate in hundredths of Hz (`3000..=12000`), defaulting to `12000`.
 fn refresh_centihz_from_env(env_vars: &BTreeMap<String, String>) -> u32 {
     env_vars
         .get("XSIM_REFRESH_CENTIHZ")
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&hz| (3000..=12000).contains(&hz))
-        .unwrap_or(6000)
+        .unwrap_or(DEFAULT_REFRESH_CENTIHZ)
 }
 
 fn prepare_boot_dirs(
@@ -859,20 +869,21 @@ fn start_power_daemon(
     drop(fs::remove_file(&power_log));
     let owner = short_udid_slug(&container_name.replace("xsim-", ""));
     let power_sock = socket_dir.join("power.sock");
-    let mut child = Command::new(&power_bin)
-        .args([
-            "--socket",
-            &power_sock.display().to_string(),
-            "--log",
-            &power_log.display().to_string(),
-            "--owner",
-            &owner,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn `{}` failed: {e}", power_bin.display()))?;
+    let mut child = spawn_isolated_daemon(
+        Command::new(&power_bin)
+            .args([
+                "--socket",
+                &power_sock.display().to_string(),
+                "--log",
+                &power_log.display().to_string(),
+                "--owner",
+                &owner,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .map_err(|e| format!("spawn `{}` failed: {e}", power_bin.display()))?;
     let pid = child.id();
     if let Err(err) = wait_for_daemon_file(
         &mut child,
@@ -1281,7 +1292,7 @@ fn spawn_gpud_child(
     } else {
         cmd.env_remove("XSIM_FRAME_TRACE");
     }
-    cmd.spawn()
+    spawn_isolated_daemon(&mut cmd)
         .map_err(|e| format!("spawn `{}` failed: {e}", gpud_bin.display()))
 }
 
@@ -1532,13 +1543,18 @@ fn start_serve_daemon(
     if frame_trace_enabled(env_vars) {
         args.push("--frame-trace".to_owned());
     }
-    let mut child = Command::new(&serve_bin)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(serve_log)
-        .stderr(serve_err)
-        .spawn()
-        .map_err(|e| format!("spawn `{}` failed: {e}", serve_bin.display()))?;
+    let mut child = spawn_isolated_daemon(
+        Command::new(&serve_bin)
+            .args(&args)
+            .env(
+                "XSIM_REFRESH_CENTIHZ",
+                refresh_centihz_from_env(env_vars).to_string(),
+            )
+            .stdin(Stdio::null())
+            .stdout(serve_log)
+            .stderr(serve_err),
+    )
+    .map_err(|e| format!("spawn `{}` failed: {e}", serve_bin.display()))?;
     let pid = child.id();
     if let Err(err) = wait_for_serve_ready(
         &mut child,
@@ -3162,13 +3178,54 @@ mod tests {
     #[test]
     fn resolves_refresh_centihz_with_bounds_and_fallback() {
         let mut env = BTreeMap::new();
-        assert_eq!(refresh_centihz_from_env(&env), 6000);
-        env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "12000".to_owned());
         assert_eq!(refresh_centihz_from_env(&env), 12000);
+        env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "6000".to_owned());
+        assert_eq!(refresh_centihz_from_env(&env), 6000);
         env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "900".to_owned());
-        assert_eq!(refresh_centihz_from_env(&env), 6000);
+        assert_eq!(refresh_centihz_from_env(&env), 12000);
+        env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "12001".to_owned());
+        assert_eq!(refresh_centihz_from_env(&env), 12000);
         env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "invalid".to_owned());
-        assert_eq!(refresh_centihz_from_env(&env), 6000);
+        assert_eq!(refresh_centihz_from_env(&env), 12000);
+    }
+
+    fn proc_pgrp(pid: u32) -> u32 {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let rest = stat.rsplit_once(')').unwrap().1;
+        rest.split_whitespace().nth(2).unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn supervisor_group_kill_spares_isolated_daemon() {
+        let mut leader = Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = leader.id();
+        let mut daemon = spawn_isolated_daemon(Command::new("sleep").arg("30")).unwrap();
+        let daemon_pid = daemon.id();
+        assert_eq!(proc_pgrp(daemon_pid), daemon_pid);
+        assert_ne!(proc_pgrp(daemon_pid), proc_pgrp(process::id()));
+        let status = Command::new("kill")
+            .args(["-TERM", "--", &format!("-{group}")])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let leader_status = leader.wait().unwrap();
+        assert!(!leader_status.success());
+        assert!(daemon.try_wait().unwrap().is_none());
+        let stat = fs::read_to_string(format!("/proc/{daemon_pid}/stat")).unwrap();
+        assert!(
+            !stat
+                .rsplit_once(')')
+                .unwrap()
+                .1
+                .trim_start()
+                .starts_with('Z')
+        );
+        drop(daemon.kill());
+        drop(daemon.wait());
     }
 
     #[test]

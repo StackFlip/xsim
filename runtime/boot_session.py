@@ -98,7 +98,7 @@ def build_session_container_argv(
     socket_dir: Path,
     boot_profile: str = "full",
     debug_logs: bool = False,
-    refresh_centihz: int = 6000,
+    refresh_centihz: int = 12000,
     udid: str | None = None,
     metal_enabled: bool = False,
     metal_target_prog: str = "",

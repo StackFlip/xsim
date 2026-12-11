@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::codec_ffi::CodecPreference;
+pub use crate::codec_ffi::DEFAULT_H264_FPS;
 use crate::websocket::base64_encode;
 
 /// Runtime options extending `ServeConfig` without breaking literal struct initializers.
@@ -15,6 +16,8 @@ use crate::websocket::base64_encode;
 pub struct ServeOptions {
     pub auth: AuthConfig,
     pub codec_preference: CodecPreference,
+    /// `H.264` target frame rate (`1..=240`), matching the display refresh.
+    pub target_fps: u32,
     pub state_dir: Option<PathBuf>,
     pub mcp_enabled: bool,
 }
@@ -24,6 +27,7 @@ impl Default for ServeOptions {
         Self {
             auth: AuthConfig::default(),
             codec_preference: CodecPreference::Auto,
+            target_fps: DEFAULT_H264_FPS,
             state_dir: None,
             mcp_enabled: true,
         }
@@ -66,6 +70,12 @@ impl ServeOptions {
         {
             opts.codec_preference = pref;
         }
+        if let Some(fps) = target_fps_from_vars(
+            std::env::var("XSIM_SERVE_H264_FPS").ok().as_deref(),
+            std::env::var("XSIM_REFRESH_CENTIHZ").ok().as_deref(),
+        ) {
+            opts.target_fps = fps;
+        }
         if let Ok(raw) = std::env::var("XSIM_STATE_DIR")
             && !raw.trim().is_empty()
         {
@@ -78,6 +88,17 @@ impl ServeOptions {
         }
         opts
     }
+}
+
+/// Resolve `H.264` target fps from `XSIM_SERVE_H264_FPS`, else `XSIM_REFRESH_CENTIHZ / 100`, clamped `1..=240`.
+fn target_fps_from_vars(fps_raw: Option<&str>, centihz_raw: Option<&str>) -> Option<u32> {
+    let explicit = fps_raw.and_then(|v| v.trim().parse::<u32>().ok());
+    let from_refresh = || {
+        centihz_raw
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|c| c / 100)
+    };
+    explicit.or_else(from_refresh).map(|fps| fps.clamp(1, 240))
 }
 
 /// Bearer token + `OAuth2` (`HS256` JWT) configuration for remote `xsim-serve` sharing.
@@ -598,6 +619,18 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_fps_prefers_explicit_then_refresh_and_clamps() {
+        assert_eq!(target_fps_from_vars(None, None), None);
+        assert_eq!(target_fps_from_vars(Some("90"), Some("6000")), Some(90));
+        assert_eq!(target_fps_from_vars(None, Some("6000")), Some(60));
+        assert_eq!(target_fps_from_vars(None, Some("12000")), Some(120));
+        assert_eq!(target_fps_from_vars(Some("0"), None), Some(1));
+        assert_eq!(target_fps_from_vars(Some("9999"), None), Some(240));
+        assert_eq!(target_fps_from_vars(Some("junk"), Some("6000")), Some(60));
+        assert_eq!(ServeOptions::default().target_fps, DEFAULT_H264_FPS);
+    }
 
     #[test]
     fn oauth_token_exchange_issues_and_verifies_hs256_jwt_scopes() {

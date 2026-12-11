@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -41,6 +41,150 @@ pub struct RawFrame {
     pub transport: FrameTransport,
     pub received_at: Instant,
     pub pixels: Arc<[u8]>,
+}
+
+impl RawFrame {
+    /// Borrow this frame as a zero-copy [`FrameView`].
+    #[must_use]
+    pub fn as_view(&self) -> FrameView<'_> {
+        FrameView {
+            seq: self.seq,
+            width: self.width,
+            height: self.height,
+            bytes_per_row: self.bytes_per_row,
+            pixel_format: self.pixel_format,
+            transport: self.transport,
+            received_at: self.received_at,
+            pixels: &self.pixels,
+        }
+    }
+}
+
+/// Borrowed framebuffer view; pixels live in an inline frame or a [`ShmFrameReader`] scratch buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameView<'a> {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bytes_per_row: u32,
+    pub pixel_format: u32,
+    pub transport: FrameTransport,
+    pub received_at: Instant,
+    pub pixels: &'a [u8],
+}
+
+/// Frame returned by [`FrameStore::wait_next_for_display_into`].
+#[derive(Debug)]
+pub enum MaterializedFrame<'a> {
+    Inline(Arc<RawFrame>),
+    Borrowed(FrameView<'a>),
+}
+
+impl MaterializedFrame<'_> {
+    /// Borrow the frame pixels and metadata regardless of backing storage.
+    #[must_use]
+    pub fn as_view(&self) -> FrameView<'_> {
+        match self {
+            Self::Inline(frame) => frame.as_view(),
+            Self::Borrowed(view) => *view,
+        }
+    }
+}
+
+/// Reusable `frames.shm` reader caching the open file and a scratch pixel buffer.
+///
+/// Reopens automatically when the path or inode changes, or when a read fails (retrying once).
+#[derive(Debug, Default)]
+pub struct ShmFrameReader {
+    open: Option<OpenShm>,
+    scratch: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct OpenShm {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    file: File,
+}
+
+impl OpenShm {
+    fn open(path: &std::path::Path) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        let md = file.metadata().ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            dev: md.dev(),
+            ino: md.ino(),
+            file,
+        })
+    }
+
+    fn is_current(&self, path: &std::path::Path) -> bool {
+        self.path == path
+            && std::fs::metadata(path).is_ok_and(|md| md.dev() == self.dev && md.ino() == self.ino)
+    }
+}
+
+impl ShmFrameReader {
+    /// Create an empty reader with no cached file or scratch capacity.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Scratch buffer capacity pointer (test/diagnostic helper for reuse checks).
+    #[must_use]
+    pub fn scratch_ptr(&self) -> *const u8 {
+        self.scratch.as_ptr()
+    }
+
+    /// Inode of the cached file, if any.
+    #[must_use]
+    pub fn cached_ino(&self) -> Option<u64> {
+        self.open.as_ref().map(|o| o.ino)
+    }
+
+    /// Read `meta`'s slot into the scratch buffer and return a borrowed view.
+    pub fn read_slot(&mut self, meta: &ShmSlotMeta) -> Option<FrameView<'_>> {
+        self.fill(meta)?;
+        Some(self.view(meta))
+    }
+
+    fn fill(&mut self, meta: &ShmSlotMeta) -> Option<()> {
+        if !self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.is_current(&meta.shm_path))
+        {
+            self.open = OpenShm::open(&meta.shm_path);
+        }
+        self.scratch.resize(meta.payload_len, 0);
+        let first = self.read_cached(meta.offset);
+        if first.is_none() {
+            self.open = OpenShm::open(&meta.shm_path);
+            self.read_cached(meta.offset)?;
+        }
+        Some(())
+    }
+
+    fn view(&self, meta: &ShmSlotMeta) -> FrameView<'_> {
+        FrameView {
+            seq: meta.seq,
+            width: meta.width,
+            height: meta.height,
+            bytes_per_row: meta.bytes_per_row,
+            pixel_format: meta.pixel_format,
+            transport: FrameTransport::ShmRing,
+            received_at: meta.received_at,
+            pixels: &self.scratch,
+        }
+    }
+
+    fn read_cached(&mut self, offset: u64) -> Option<()> {
+        let open = self.open.as_ref()?;
+        open.file.read_exact_at(&mut self.scratch, offset).ok()
+    }
 }
 
 /// Metadata referencing an active slot inside `frames.shm` without eager pixel copy.
@@ -272,6 +416,35 @@ impl FrameStore {
             let entry = self.wait_next_entry(display_id, after_seq, deadline)?;
             if let Some(frame) = entry.materialize() {
                 return Some(frame);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+        }
+    }
+
+    /// Like [`Self::wait_next_for_display`] but reads `frames.shm` slots into `reader`'s reusable scratch.
+    #[must_use]
+    pub fn wait_next_for_display_into<'r>(
+        &self,
+        display_id: u32,
+        after_seq: u64,
+        timeout: Duration,
+        reader: &'r mut ShmFrameReader,
+    ) -> Option<MaterializedFrame<'r>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let entry = self.wait_next_entry(display_id, after_seq, deadline)?;
+            // Fill first, then borrow: returning a borrow from inside the loop upsets borrowck.
+            let ok = match &entry {
+                StoredLatest::Inline(_) => true,
+                StoredLatest::Shm(meta) => reader.fill(meta).is_some(),
+            };
+            if ok {
+                return Some(match entry {
+                    StoredLatest::Inline(frame) => MaterializedFrame::Inline(frame),
+                    StoredLatest::Shm(meta) => MaterializedFrame::Borrowed(reader.view(&meta)),
+                });
             }
             if Instant::now() >= deadline {
                 return None;
@@ -561,5 +734,99 @@ mod tests {
         assert_eq!(materialized.seq, 7);
         assert_eq!(materialized.pixels.as_ref(), expected.as_slice());
         drop(std::fs::remove_file(&shm_path));
+    }
+
+    fn slot_meta(path: &std::path::Path, seq: u64) -> ShmSlotMeta {
+        ShmSlotMeta {
+            shm_path: path.to_path_buf(),
+            offset: 16,
+            payload_len: 8 * 8 * 4,
+            seq,
+            width: 8,
+            height: 8,
+            bytes_per_row: 32,
+            pixel_format: 0x4247_5241,
+            received_at: Instant::now(),
+        }
+    }
+
+    fn write_backing(path: &std::path::Path, fill: u8) {
+        let mut backing = vec![0_u8; 16];
+        backing.extend(std::iter::repeat_n(fill, 8 * 8 * 4));
+        std::fs::write(path, backing).expect("write shm backing");
+    }
+
+    #[test]
+    fn shm_frame_reader_reuses_scratch_and_fd_across_frames() {
+        let path =
+            PathBuf::from("/tmp").join(format!("xsim-reader-reuse-{}.shm", std::process::id()));
+        write_backing(&path, 0x11);
+        let mut reader = ShmFrameReader::new();
+        let first = reader.read_slot(&slot_meta(&path, 1)).expect("first");
+        assert!(first.pixels.iter().all(|&b| b == 0x11));
+        let (ptr1, ino1) = (reader.scratch_ptr(), reader.cached_ino());
+        let second = reader.read_slot(&slot_meta(&path, 2)).expect("second");
+        assert_eq!(second.seq, 2);
+        assert_eq!(reader.scratch_ptr(), ptr1);
+        assert_eq!(reader.cached_ino(), ino1);
+        assert!(ino1.is_some());
+        drop(std::fs::remove_file(&path));
+    }
+
+    #[test]
+    fn shm_frame_reader_recovers_when_shm_replaced_by_new_inode() {
+        let path =
+            PathBuf::from("/tmp").join(format!("xsim-reader-swap-{}.shm", std::process::id()));
+        let tmp = path.with_extension("new");
+        write_backing(&path, 0x22);
+        let mut reader = ShmFrameReader::new();
+        let ino_old = {
+            let view = reader.read_slot(&slot_meta(&path, 1)).expect("old");
+            assert!(view.pixels.iter().all(|&b| b == 0x22));
+            reader.cached_ino()
+        };
+        write_backing(&tmp, 0x33);
+        std::fs::rename(&tmp, &path).expect("replace shm");
+        let view = reader.read_slot(&slot_meta(&path, 2)).expect("new");
+        assert!(view.pixels.iter().all(|&b| b == 0x33));
+        assert_ne!(reader.cached_ino(), ino_old);
+        drop(std::fs::remove_file(&path));
+    }
+
+    #[test]
+    fn wait_next_into_returns_borrowed_shm_and_inline_frames() {
+        let path =
+            PathBuf::from("/tmp").join(format!("xsim-reader-wait-{}.shm", std::process::id()));
+        write_backing(&path, 0x44);
+        let store = FrameStore::new();
+        store.publish_shm_slot(slot_meta(&path, 1), 1);
+        let mut reader = ShmFrameReader::new();
+        let got = store
+            .wait_next_for_display_into(0, 0, Duration::from_millis(100), &mut reader)
+            .expect("shm frame");
+        assert!(matches!(got, MaterializedFrame::Borrowed(_)));
+        assert!(got.as_view().pixels.iter().all(|&b| b == 0x44));
+        drop(got);
+
+        store.publish(
+            RawFrame {
+                seq: 2,
+                width: 8,
+                height: 8,
+                bytes_per_row: 32,
+                pixel_format: 0x4247_5241,
+                transport: FrameTransport::Inline,
+                received_at: Instant::now(),
+                pixels: Arc::from(vec![0x55_u8; 8 * 8 * 4]),
+            },
+            2,
+        );
+        let inline = store
+            .wait_next_for_display_into(0, 1, Duration::from_millis(100), &mut reader)
+            .expect("inline frame");
+        assert!(matches!(inline, MaterializedFrame::Inline(_)));
+        assert_eq!(inline.as_view().seq, 2);
+        assert!(inline.as_view().pixels.iter().all(|&b| b == 0x55));
+        drop(std::fs::remove_file(&path));
     }
 }
