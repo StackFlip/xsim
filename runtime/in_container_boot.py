@@ -842,12 +842,20 @@ def run_darling(
     *args: str,
     env_extra: dict[str, str] | None = None,
     check: bool = True,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["DPREFIX"] = str(prefix)
     if env_extra:
         env.update(env_extra)
-    return subprocess.run(["darling", *args], env=env, check=check, capture_output=True, text=True)
+    return subprocess.run(
+        ["darling", *args],
+        env=env,
+        check=check,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
 
 
 def wait_for_log_marker(log_path: Path, marker: str, timeout: float = 20.0) -> None:
@@ -857,7 +865,7 @@ def wait_for_log_marker(log_path: Path, marker: str, timeout: float = 20.0) -> N
             content = log_path.read_text(errors="replace")
             if marker in content:
                 return
-        time.sleep(0.01)
+        time.sleep(0.005)
     tail = log_path.read_text(errors="replace")[-1000:] if log_path.is_file() else "<missing>"
     raise TimeoutError(f"Timed out waiting for {marker!r} in {log_path}; tail={tail!r}")
 
@@ -1369,48 +1377,51 @@ def main(argv: Sequence[str] | None = None) -> int:
         udid = str(uuid.uuid4())
     id_path.write_text(json.dumps({"device_udid": udid}, indent=2) + "\n")
 
-    # 1. Pre-darlingserver prefix setup + device directories + job plists
-    accounts_updated = ensure_prefix_accounts(prefix)
-    ensure_device_data(data_dir)
-    device_unmigrated = not (data_dir / "Library/Preferences/com.apple.migration.plist").is_file()
-    staged = stage_boot_configurations(
-        session_dir=session_dir,
-        runtime_root=runtime_root,
-        coresim_root=coresim_root,
-        manifest=manifest,
-        udid=udid,
-        boot_profile=args.boot_profile,
-        dyld_cache_darwin=dyld_cache_darwin,
-        debug_logs=args.debug_logs,
-        metal_enabled=metal_enabled,
-        metal_target_prog=args.metal_target_prog,
-        device_unmigrated=device_unmigrated,
-    )
-    device_owned_stamp = data_dir / ".xsim-owned"
-    if not device_owned_stamp.exists():
-        if os.geteuid() == 0:
-            subprocess.run(["chown", "-R", "1000:1000", str(device_dir)], check=True)
-            device_owned_stamp.write_text("1\n")
-            subprocess.run(["chown", "1000:1000", str(device_owned_stamp)], check=True)
-        else:
-            _ensure_owned_uid_gid(device_dir, os.geteuid(), os.getegid())
-            device_owned_stamp.write_text("1\n")
-    icons_cache_owned = ensure_icons_cache_ownership(data_dir)
-    target_uid = 1000 if os.geteuid() == 0 else os.geteuid()
-    target_gid = 1000 if os.getegid() == 0 else os.getegid()
-    for owned_root in (
-        session_dir / "config",
-        session_dir / "ui-config",
-        session_dir / "deferred-config",
-        logs_dir,
-        host_home_dir,
-    ):
-        _ensure_owned_uid_gid(owned_root, target_uid, target_gid)
-    ensure_networking_writable_dirs(data_dir)
+    # 1. Start L2 mDNS bridge in parallel with prefix/device/job staging
+    mdns_proc: subprocess.Popen[bytes] | None = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as mdns_pool:
+        mdns_fut = mdns_pool.submit(start_mdns_bridge, socket_dir, logs_dir)
+        accounts_updated = ensure_prefix_accounts(prefix)
+        ensure_device_data(data_dir)
+        device_unmigrated = not (data_dir / "Library/Preferences/com.apple.migration.plist").is_file()
+        staged = stage_boot_configurations(
+            session_dir=session_dir,
+            runtime_root=runtime_root,
+            coresim_root=coresim_root,
+            manifest=manifest,
+            udid=udid,
+            boot_profile=args.boot_profile,
+            dyld_cache_darwin=dyld_cache_darwin,
+            debug_logs=args.debug_logs,
+            metal_enabled=metal_enabled,
+            metal_target_prog=args.metal_target_prog,
+            device_unmigrated=device_unmigrated,
+        )
+        device_owned_stamp = data_dir / ".xsim-owned"
+        if not device_owned_stamp.exists():
+            if os.geteuid() == 0:
+                subprocess.run(["chown", "-R", "1000:1000", str(device_dir)], check=True)
+                device_owned_stamp.write_text("1\n")
+                subprocess.run(["chown", "1000:1000", str(device_owned_stamp)], check=True)
+            else:
+                _ensure_owned_uid_gid(device_dir, os.geteuid(), os.getegid())
+                device_owned_stamp.write_text("1\n")
+        icons_cache_owned = ensure_icons_cache_ownership(data_dir)
+        target_uid = 1000 if os.geteuid() == 0 else os.geteuid()
+        target_gid = 1000 if os.getegid() == 0 else os.getegid()
+        for owned_root in (
+            session_dir / "config",
+            session_dir / "ui-config",
+            session_dir / "deferred-config",
+            logs_dir,
+            host_home_dir,
+        ):
+            _ensure_owned_uid_gid(owned_root, target_uid, target_gid)
+        ensure_networking_writable_dirs(data_dir)
+        mdns_proc = mdns_fut.result()
     phases["prepare_stage_ms"] = round((time.monotonic() - t_start) * 1000.0, 2)
 
-    # 2. Start L2 mDNS bridge and darlingserver, then link /var/run/mDNSResponder inside overlayfs
-    mdns_proc: subprocess.Popen[bytes] | None = None
+    # 2. Start darlingserver, link /var/run/mDNSResponder inside overlayfs, and launch host services
     try:
         prefix_tmp = prefix / "private/var/tmp"
         prefix_tmp.mkdir(parents=True, exist_ok=True)
@@ -1422,7 +1433,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             if os.environ.get("XSIM_FRAME_TRACE") == "1"
             else None
         )
-        mdns_proc = start_mdns_bridge(socket_dir, logs_dir)
         mdns_sock_darwin = (
             f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock"
             if mdns_proc is not None
@@ -1548,13 +1558,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         signal.signal(signal.SIGINT, _on_signal)
 
         home_ready_marker = session_dir / "home-ready"
-        deferred_loaded = False
+        home_ready_written = home_ready_marker.is_file()
+        deferred_loaded = not staged["deferred_jobs"]
         home_seen_at: float | None = None
         wallpaper_seen_at: float | None = None
         shm_path = socket_dir / "frames.shm"
         shm_ratio_cache: dict[str, tuple[int, tuple[float, float, int]]] = {}
         while not stopping:
-            if not deferred_loaded and staged["deferred_jobs"]:
+            if not home_ready_written or not deferred_loaded:
                 home_ready_exists = home_ready_marker.is_file()
                 if home_seen_at is None and (
                     home_ready_exists or _shm_has_home_ui(shm_path, cache=shm_ratio_cache)
@@ -1577,54 +1588,64 @@ def main(argv: Sequence[str] | None = None) -> int:
                     now_mono=now_mono,
                 )
                 if should_trigger:
-                    deferred_loaded = True
-                    if not home_ready_marker.is_file():
-                        with contextlib.suppress(OSError):
-                            home_ready_marker.write_text("1\n")
-                    t_def = time.monotonic()
-                    res_def = run_darling(
-                        prefix,
-                        "shell",
-                        "/usr/bin/env",
-                        "-i",
-                        "XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1",
-                        f"{helpers_darwin}/bootstrap-numeric-exec",
-                        f"{helpers_darwin}/bootstrap-runtime-launch",
-                        liblaunch_sim,
-                        str(staged["sim_label"]),
-                        str(staged["data_darwin"]),
-                        f"{staged['session_darwin']}/logs/deferred.stdout.log",
-                        f"{staged['session_darwin']}/logs/deferred.stderr.log",
-                        f"{staged['overlay_darwin']}/bin/launchctl",
-                        "bootstrap",
-                        "system",
-                        f"{staged['session_darwin']}/deferred-config/jobs",
-                        "--",
-                        *sorted_env,
-                        check=False,
-                    )
-                    phases["deferred_jobs_ms"] = round((time.monotonic() - t_def) * 1000.0, 2)
-                    phases["deferred_rc"] = res_def.returncode
-                    phases_file.write_text(
-                        json.dumps(
-                            {
-                                "boot_profile": args.boot_profile,
-                                "metal_enabled": metal_enabled,
-                                "networking_l2": mdns_proc is not None,
-                                "icons_cache_owned": icons_cache_owned,
-                                "accounts_updated": accounts_updated,
-                                "phases_ms": phases,
-                                "host_services_ms": host_svc_timings,
-                                "deferred_jobs": staged["deferred_jobs"],
-                            },
-                            indent=2,
+                    if not home_ready_written:
+                        home_ready_written = True
+                        if not home_ready_exists:
+                            with contextlib.suppress(OSError):
+                                home_ready_marker.write_text("1\n")
+                    if not deferred_loaded:
+                        deferred_loaded = True
+                        t_def = time.monotonic()
+                        res_def = run_darling(
+                            prefix,
+                            "shell",
+                            "/usr/bin/env",
+                            "-i",
+                            "XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1",
+                            f"{helpers_darwin}/bootstrap-numeric-exec",
+                            f"{helpers_darwin}/bootstrap-runtime-launch",
+                            liblaunch_sim,
+                            str(staged["sim_label"]),
+                            str(staged["data_darwin"]),
+                            f"{staged['session_darwin']}/logs/deferred.stdout.log",
+                            f"{staged['session_darwin']}/logs/deferred.stderr.log",
+                            f"{staged['overlay_darwin']}/bin/launchctl",
+                            "bootstrap",
+                            "system",
+                            f"{staged['session_darwin']}/deferred-config/jobs",
+                            "--",
+                            *sorted_env,
+                            check=False,
                         )
-                        + "\n"
-                    )
-                    os.chmod(phases_file, 0o644)
-            time.sleep(0.5 if deferred_loaded else 0.1)
+                        phases["deferred_jobs_ms"] = round((time.monotonic() - t_def) * 1000.0, 2)
+                        phases["deferred_rc"] = res_def.returncode
+                        phases_file.write_text(
+                            json.dumps(
+                                {
+                                    "boot_profile": args.boot_profile,
+                                    "metal_enabled": metal_enabled,
+                                    "networking_l2": mdns_proc is not None,
+                                    "icons_cache_owned": icons_cache_owned,
+                                    "accounts_updated": accounts_updated,
+                                    "phases_ms": phases,
+                                    "host_services_ms": host_svc_timings,
+                                    "deferred_jobs": staged["deferred_jobs"],
+                                },
+                                indent=2,
+                            )
+                            + "\n"
+                        )
+                        os.chmod(phases_file, 0o644)
+            time.sleep(0.5 if (home_ready_written and deferred_loaded) else 0.1)
 
-        run_darling(prefix, "shutdown", env_extra={"XSIM_FAST_SHUTDOWN": "1"}, check=False)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            run_darling(
+                prefix,
+                "shutdown",
+                env_extra={"XSIM_FAST_SHUTDOWN": "1"},
+                check=False,
+                timeout=2.0,
+            )
         return 0
     finally:
         if mdns_proc is not None and mdns_proc.poll() is None:

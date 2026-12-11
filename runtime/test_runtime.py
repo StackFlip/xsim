@@ -695,6 +695,27 @@ class RuntimeUnitTests(unittest.TestCase):
                 )
             )
 
+            captured_darling: dict[str, object] = {}
+
+            def _fake_darling_run(
+                cmd: list[str], **kwargs: object
+            ) -> in_container_boot.subprocess.CompletedProcess[str]:
+                captured_darling["cmd"] = cmd
+                captured_darling["timeout"] = kwargs.get("timeout")
+                return in_container_boot.subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(in_container_boot.subprocess, "run", side_effect=_fake_darling_run):
+                res_sd = in_container_boot.run_darling(
+                    Path("/tmp/prefix"),
+                    "shutdown",
+                    env_extra={"XSIM_FAST_SHUTDOWN": "1"},
+                    check=False,
+                    timeout=2.0,
+                )
+            self.assertEqual(res_sd.returncode, 0)
+            self.assertEqual(captured_darling["cmd"], ["darling", "shutdown"])
+            self.assertEqual(captured_darling["timeout"], 2.0)
+
             self.assertEqual(boot_session.sanitize_power_owner("Xsim_Boot.01"), "xsim-boot-01")
             self.assertEqual(boot_session.sanitize_power_owner("___"), "xsim")
             self.assertEqual(len(boot_session.sanitize_power_owner("a" * 50)), 32)

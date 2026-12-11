@@ -775,6 +775,34 @@ fn cleanup_partial_daemons(
     run_status_best_effort(Command::new(engine.binary_name()).args(["rm", "-f", container_name]));
 }
 
+fn is_container_name_conflict_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("already in use") || lower.contains("already exists")
+}
+
+fn launch_detached_container_with_stale_retry(
+    prog: &'static str,
+    argv: &[String],
+    container_name: &str,
+) -> Result<process::Output, String> {
+    let out = Command::new(prog)
+        .args(argv)
+        .output()
+        .map_err(|e| format!("spawn `{prog}` failed: {e}"))?;
+    if out.status.success() {
+        return Ok(out);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !is_container_name_conflict_stderr(&stderr) {
+        return Ok(out);
+    }
+    run_status_best_effort(Command::new(prog).args(["rm", "-f", container_name]));
+    Command::new(prog)
+        .args(argv)
+        .output()
+        .map_err(|e| format!("spawn `{prog}` failed: {e}"))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "spawns host power/gpud/serve daemons and overlaps podman run with gpud Vulkan init"
@@ -793,18 +821,10 @@ fn start_daemons_and_launch_container(
     argv: &[String],
 ) -> Result<SpawnedDaemons, String> {
     let (p_res, g_res, s_res, run_res) = thread::scope(|s| {
-        let rm_h = s.spawn(|| {
-            run_status_best_effort(Command::new(engine.binary_name()).args([
-                "rm",
-                "-f",
-                container_name,
-            ]));
-        });
         let p =
             s.spawn(|| start_power_daemon(layout, runtime, socket_dir, container_name, env_vars));
         let g = s.spawn(|| start_gpud_daemon(paths, layout, udid, socket_dir, env_vars, policy));
         let sv = s.spawn(|| start_serve_daemon(paths, layout, udid, engine, socket_dir, env_vars));
-        drop(rm_h.join());
         let p_res = p
             .join()
             .unwrap_or_else(|_| Err("power daemon spawn panicked".to_owned()));
@@ -812,10 +832,7 @@ fn start_daemons_and_launch_container(
             .join()
             .unwrap_or_else(|_| Err("serve daemon spawn panicked".to_owned()));
         let run_res = if p_res.is_ok() && s_res.is_ok() {
-            Command::new(prog)
-                .args(argv)
-                .output()
-                .map_err(|e| format!("spawn `{prog}` failed: {e}"))
+            launch_detached_container_with_stale_retry(prog, argv, container_name)
         } else {
             Err("skipped container launch after host daemon failure".to_owned())
         };
@@ -1856,7 +1873,7 @@ pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), 
 
     let serve_sock = record.socket_dir.join("serve.sock");
     shutdown_http_best_effort(&serve_sock);
-    thread::sleep(Duration::from_millis(150));
+    thread::sleep(Duration::from_millis(50));
 
     for pid in [record.serve_pid, record.gpud_pid, record.power_pid]
         .into_iter()
@@ -3173,6 +3190,20 @@ mod tests {
             Some("user.slice/user-1000.slice/libpod-123.scope/container")
         );
         assert_eq!(parse_cgroup_v2_rel_path("0::/\n"), None);
+    }
+
+    #[test]
+    fn detects_stale_container_name_conflict_truthfully() {
+        assert!(is_container_name_conflict_stderr(
+            "Error: creating container storage: the container name \"xsim-simctl-1\" is already in use by abc"
+        ));
+        assert!(is_container_name_conflict_stderr(
+            "Error response from daemon: Conflict. The container name already exists."
+        ));
+        assert!(!is_container_name_conflict_stderr(""));
+        assert!(!is_container_name_conflict_stderr(
+            "Error: image localhost/xsim-runtime:missing not known"
+        ));
     }
 
     #[test]
