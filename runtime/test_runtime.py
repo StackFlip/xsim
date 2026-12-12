@@ -545,6 +545,22 @@ class RuntimeUnitTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn(f'strcmp(sub, "{command}") == 0', source)
 
+    def test_appctl_run3_fixes(self) -> None:
+        source = (RUNTIME_DIR / "xsim_appctl.m").read_text()
+        self.assertNotIn('post_notification("com.apple.language.changed")', source)
+        self.assertIn("is_fbs_not_found", source)
+        self.assertIn("openurl: terminating running", source)
+        for token, enum_val in (
+            ("5g", 10),
+            ("5ge", 7),
+            ("lte", 6),
+            ("4g", 5),
+            ("3g", 4),
+        ):
+            with self.subTest(data_network=token):
+                self.assertIn(f'strcasecmp(s, "{token}") == 0', source)
+                self.assertIn(f"return {enum_val};", source)
+
     def _assert_ondemand_job(self, path: Path) -> dict:
         self.assertTrue(path.is_file(), path)
         self.assertFalse(path.is_symlink(), path)

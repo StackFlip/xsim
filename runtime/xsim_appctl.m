@@ -20,6 +20,7 @@
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
+#import <strings.h>
 #import <sys/stat.h>
 #import <sys/time.h>
 #import <unistd.h>
@@ -305,6 +306,17 @@ static int cmd_container(const char *bundle_id, const char *kind) {
 
 static int cmd_terminate(const char *bundle_id);
 
+static BOOL is_fbs_not_found(NSError *error) {
+    const int maxErrorDepth = 8;
+    for (int depth = 0; error && depth < maxErrorDepth; ++depth) {
+        if ([error.domain isEqualToString:@"FBSOpenApplicationErrorDomain"] && error.code == 4) {
+            return YES;
+        }
+        error = error.userInfo[NSUnderlyingErrorKey];
+    }
+    return NO;
+}
+
 static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg_start) {
     if (!load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices")) {
         return 2;
@@ -333,7 +345,8 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
         id svc = ((id(*)(Class, SEL))objc_msgSend)(svcCls, sel_registerName("serviceWithDefaultShellEndpoint"));
         SEL openSel = sel_registerName("openApplication:withOptions:completion:");
         if (svc && [svc respondsToSelector:openSel]) {
-            for (int attempt = 0; attempt < 2; ++attempt) {
+            int maxAttempts = 2;
+            for (int attempt = 0; attempt < maxAttempts; ++attempt) {
                 __block BOOL done = NO;
                 __block NSError *openErr = nil;
                 __block id handleOut = nil;
@@ -358,7 +371,7 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
                 }
                 fprintf(stderr, "FBSOpenApplicationService err=%s\n",
                         openErr ? [[openErr description] UTF8String] : "timeout");
-                if (attempt == 0) {
+                if (attempt + 1 < maxAttempts) {
                     if (query_fbs_pid(sysSvc, bid) > 0) {
                         fprintf(stderr, "relaunch: terminating existing %s before retry\n", bundle_id);
                         (void)cmd_terminate(bundle_id);
@@ -367,6 +380,14 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
                         fprintf(stderr, "launch: waiting before retrying %s\n", bundle_id);
                         usleep(1500000);
                     }
+                    continue;
+                }
+                if (maxAttempts == 2 && is_fbs_not_found(openErr)
+                    && load_fw("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+                    && check_proxy_installed(bid)) {
+                    maxAttempts = 4;
+                    fprintf(stderr, "launch: %s registered in LaunchServices; waiting for FrontBoard sync\n", bundle_id);
+                    usleep(1500000);
                     continue;
                 }
                 break;
@@ -666,6 +687,8 @@ static int cmd_openurl(const char *raw_url) {
         return open_url_via_workspace(url, NO) == OpenSucceeded ? 0 : 1;
     }
     BOOL hasFrontBoard = load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices");
+    Class sysCls = hasFrontBoard ? objc_getClass("FBSSystemService") : Nil;
+    id sysSvc = sysCls ? ((id(*)(Class, SEL))objc_msgSend)(sysCls, sel_registerName("sharedService")) : nil;
     NSString *bundleId = settings ? @"com.apple.Preferences" : @"com.apple.mobilesafari";
     const int maxAttempts = 3;
     const NSTimeInterval retryDelay = 1.5;
@@ -678,6 +701,19 @@ static int cmd_openurl(const char *raw_url) {
         if (frontBoard == OpenSucceeded) {
             return 0;
         }
+        int runningPid = query_fbs_pid(sysSvc, bundleId);
+        BOOL shouldRetryPrimary = (workspace == OpenRetry || frontBoard == OpenRetry || (settings && runningPid > 0));
+        if (attempt < maxAttempts && shouldRetryPrimary) {
+            if (runningPid > 0) {
+                fprintf(stderr, "openurl: terminating running %s (pid=%d) before retry\n",
+                        bundleId.UTF8String, runningPid);
+                (void)cmd_terminate(bundleId.UTF8String);
+                usleep(350000);
+            } else {
+                [NSThread sleepForTimeInterval:retryDelay];
+            }
+            continue;
+        }
         if (fallbackUrl) {
             if (open_url_via_workspace(fallbackUrl, settings) == OpenSucceeded) {
                 return 0;
@@ -686,10 +722,9 @@ static int cmd_openurl(const char *raw_url) {
                 return 0;
             }
         }
-        if (attempt == maxAttempts || (workspace != OpenRetry && frontBoard != OpenRetry)) {
+        if (attempt == maxAttempts || !shouldRetryPrimary) {
             break;
         }
-        [NSThread sleepForTimeInterval:retryDelay];
     }
     return 1;
 }
@@ -1049,7 +1084,6 @@ static int cmd_ui_locale(const char *arg) {
         fprintf(stderr, "ui-locale: expected a locale identifier of 2 to 32 letters, digits, '_' or '-'\n");
         return 64;
     }
-    NSString *previousLocale = current_locale();
     NSString *input = [NSString stringWithUTF8String:arg];
     NSString *localeVal = [input stringByReplacingOccurrencesOfString:@"-" withString:@"_"];
     NSString *langTag = [input stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
@@ -1062,10 +1096,8 @@ static int cmd_ui_locale(const char *arg) {
         fprintf(stderr, "ui-locale: could not synchronize global preferences\n");
         return 1;
     }
+    // Avoid com.apple.language.changed, which forces SpringBoard, lsd, and locationd to kill-restart mid-session.
     int failed = post_notification("AppleLanguagePreferencesChangedNotification");
-    if (!previousLocale || ![previousLocale isEqualToString:localeVal]) {
-        failed |= post_notification("com.apple.language.changed");
-    }
     failed |= post_notification("CFLocaleCurrentLocaleDidChangeNotification");
     if (failed) {
         return 1;
@@ -1346,15 +1378,23 @@ static NSInteger parse_cell_status(const char *s) {
 }
 
 static NSInteger parse_data_net(const char *s) {
-    if (strcmp(s, "hide") == 0) return 0;
-    if (strcmp(s, "wifi") == 0) return 1;
-    if (strcmp(s, "3g") == 0) return 3;
-    if (strcmp(s, "4g") == 0) return 4;
-    if (strcmp(s, "lte") == 0) return 5;
-    if (strcmp(s, "lte-a") == 0 || strcmp(s, "lte+") == 0) return 6;
-    if (strcmp(s, "5g") == 0) return 7;
-    if (strcmp(s, "5g+") == 0 || strcmp(s, "5g-uwb") == 0 || strcmp(s, "5g-uc") == 0) return 8;
-    return 5;
+    if (strcasecmp(s, "hide") == 0 || strcasecmp(s, "none") == 0) return 0;
+    if (strcasecmp(s, "1x") == 0) return 1;
+    if (strcasecmp(s, "gprs") == 0) return 2;
+    if (strcasecmp(s, "edge") == 0) return 3;
+    if (strcasecmp(s, "3g") == 0 || strcasecmp(s, "umts") == 0) return 4;
+    if (strcasecmp(s, "4g") == 0) return 5;
+    if (strcasecmp(s, "lte") == 0) return 6;
+    if (strcasecmp(s, "5ge") == 0) return 7;
+    if (strcasecmp(s, "lte-a") == 0) return 8;
+    if (strcasecmp(s, "lte+") == 0) return 9;
+    if (strcasecmp(s, "5g") == 0) return 10;
+    if (strcasecmp(s, "5g+") == 0) return 11;
+    if (strcasecmp(s, "5g-uwb") == 0) return 12;
+    if (strcasecmp(s, "5g-uc") == 0) return 13;
+    if (strcasecmp(s, "satellite") == 0) return 14;
+    if (strcasecmp(s, "5ga") == 0) return 15;
+    return 6; /* LTE */
 }
 
 static NSInteger parse_battery_state(const char *s) {
@@ -1384,9 +1424,10 @@ static int cmd_status_bar_override(int argc, const char *argv[], int start_idx) 
     NSInteger wifiStatus = 5;
     NSInteger wifiBars = 3;
     BOOL setCell = NO;
+    BOOL suppressWifiForCell = NO;
     NSInteger cellStatus = 5;
     NSInteger cellBars = 4;
-    NSInteger dataNet = 5;
+    NSInteger dataNet = 6; /* LTE */
     BOOL setBattery = NO;
     NSInteger batState = 0;
     NSInteger batLevel = 100;
@@ -1412,8 +1453,15 @@ static int cmd_status_bar_override(int argc, const char *argv[], int start_idx) 
             cellBars = strtol(v, NULL, 10);
             setCell = YES;
         } else if (strcmp(k, "--dataNetwork") == 0) {
-            dataNet = parse_data_net(v);
-            setCell = YES;
+            if (strcasecmp(v, "wifi") == 0) {
+                setWifi = YES;
+            } else {
+                dataNet = parse_data_net(v);
+                setCell = YES;
+                if (dataNet != 0) {
+                    suppressWifiForCell = YES;
+                }
+            }
         } else if (strcmp(k, "--batteryState") == 0) {
             batState = parse_battery_state(v);
             setBattery = YES;
@@ -1438,7 +1486,7 @@ static int cmd_status_bar_override(int argc, const char *argv[], int start_idx) 
             sel_registerName("entryWithType:status:lowDataMode:rawValue:displayValue:displayRawValue:"),
             0, wifiStatus, NO, wifiBars, wifiBars, wifiBars);
         ((void(*)(id, SEL, id))objc_msgSend)(sb, sel_registerName("setWifiEntry:"), e);
-    } else if (setCell && dataNet != 1 && dataNet != 0 && wifiEntryCls) {
+    } else if (suppressWifiForCell && wifiEntryCls) {
         SEL disSel = sel_registerName("disabledEntry");
         if ([wifiEntryCls respondsToSelector:disSel]) {
             id e = ((id(*)(Class, SEL))objc_msgSend)(wifiEntryCls, disSel);
