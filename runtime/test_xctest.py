@@ -6,7 +6,10 @@ from __future__ import annotations
 import json
 import os
 import plistlib
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 import uuid
 import xml.etree.ElementTree as ET
@@ -677,6 +680,43 @@ esac
             self.assertEqual(summary["total_count"], 1)
             self.assertEqual(summary["failed_count"], 0)
             self.assertEqual(list((data / "tmp").iterdir()), [])
+
+    def test_hosted_wait_script_matches_argv0_and_enforces_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = root / "Host.app"
+            app.mkdir()
+            exe = app / "Host"
+            exe.symlink_to(sys.executable)
+            child = subprocess.Popen([str(exe), "-c", "import time; time.sleep(0.4)"])
+            try:
+                timed_out = subprocess.run(
+                    [sys.executable, "-I", "-c", xctest_runner._HOSTED_WAIT_SCRIPT, "exit", str(app), "0.08"],
+                    capture_output=True,
+                    timeout=5,
+                )
+                self.assertEqual(timed_out.returncode, 124)
+                finished = subprocess.run(
+                    [sys.executable, "-I", "-c", xctest_runner._HOSTED_WAIT_SCRIPT, "exit", str(app), "5"],
+                    capture_output=True,
+                    timeout=5,
+                )
+                self.assertEqual(finished.returncode, 0)
+                self.assertIsNotNone(child.poll())
+            finally:
+                child.kill()
+                child.wait()
+
+            log = root / "host.stderr.log"
+            log.write_text("Test Suite 'All tests' passed at 2026.\n", encoding="utf-8")
+            t0 = time.monotonic()
+            fast = subprocess.run(
+                [sys.executable, "-I", "-c", xctest_runner._HOSTED_WAIT_SCRIPT, "exit", str(app), "5", str(log)],
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(fast.returncode, 0)
+            self.assertLess(time.monotonic() - t0, 1.5)
 
 
 if __name__ == "__main__":

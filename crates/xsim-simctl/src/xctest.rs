@@ -10,7 +10,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plist::Value as Plist;
 use serde::{Deserialize, Serialize};
@@ -1073,6 +1073,49 @@ fn emit_dry_run_plan(
 const GUEST_TMP: &str = "/Volumes/SystemRoot/var/lib/xsim/session/device/data/tmp";
 const PLATFORM: &str = "Platforms/iPhoneSimulator.platform/Developer";
 const ZERO_EVENTS: &str = "zero test events emitted; refusing silent pass";
+const HOSTED_WAIT_SCRIPT: &str = r#"
+import os, sys, time
+from pathlib import Path
+mode, needle, secs, *logs = sys.argv[1:]
+me, pre = os.getpid(), needle.rstrip("/") + "/"
+alt = needle if needle.startswith("/Volumes/SystemRoot") else "/Volumes/SystemRoot" + needle
+def alive():
+    for p in Path("/proc").iterdir():
+        if p.name.isdigit() and int(p.name) != me:
+            try:
+                argv0 = (p / "cmdline").read_bytes().split(b"\0", 1)[0].decode("utf-8", "replace")
+            except OSError:
+                continue
+            if pre in argv0 or argv0 in (needle, alt):
+                return True
+    return False
+def done():
+    for lp in logs:
+        try:
+            txt = Path(lp).read_text("utf-8", "replace")
+            if "Test Suite '" in txt or "Executed " in txt:
+                return True
+        except OSError:
+            pass
+    return False
+start = time.monotonic()
+deadline = start + float(secs)
+if mode == "gone":
+    while alive() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    sys.exit(0)
+appear = start + min(3.0, float(secs))
+seen = False
+while True:
+    if alive():
+        seen = True
+        if time.monotonic() >= deadline:
+            sys.exit(124)
+    elif seen or done() or time.monotonic() >= appear:
+        time.sleep(0.15)
+        sys.exit(0)
+    time.sleep(0.05)
+"#;
 
 struct SimulatorDevtools {
     runner: Option<PathBuf>,
@@ -1863,43 +1906,59 @@ impl LiveRun<'_> {
         Duration::from_secs(secs)
     }
 
-    fn wait_hosted_pid(&self, udid: &str, bundle_id: &str, pid: u32) -> bool {
+    fn container_path(darwin_path: &Path) -> String {
+        let s = darwin_path.to_string_lossy();
+        s.strip_prefix("/Volumes/SystemRoot")
+            .unwrap_or(&s)
+            .to_owned()
+    }
+
+    fn wait_hosted_app(
+        &self,
+        udid: &str,
+        bundle_id: &str,
+        installed_app: &Path,
+        mode: &str,
+        timeout_secs: u64,
+    ) -> bool {
         let Ok(Some(record)) = crate::store::load_session_record(&self.ctx.paths, udid) else {
             return false;
         };
         let Ok(engine) = ContainerEngine::parse_name(&record.engine) else {
             return false;
         };
-        let proc_dir = format!("/proc/{pid}");
-        let deadline = Instant::now() + self.hosted_timeout();
-        while Instant::now() < deadline {
-            let alive = Command::new(engine.binary_name())
-                .args(["exec", &record.container_name, "test", "-d", &proc_dir])
-                .output()
-                .is_ok_and(|out| out.status.success());
-            if !alive {
-                std::thread::sleep(Duration::from_millis(150));
-                return false;
+        let needle = Self::container_path(installed_app);
+        let out_dir = format!(
+            "{}/xsim-tests/output",
+            GUEST_TMP
+                .strip_prefix("/Volumes/SystemRoot")
+                .unwrap_or(GUEST_TMP)
+        );
+        let Ok(out) = Command::new(engine.binary_name())
+            .args([
+                "exec",
+                &record.container_name,
+                "python3",
+                "-I",
+                "-c",
+                HOSTED_WAIT_SCRIPT,
+                mode,
+                &needle,
+                &timeout_secs.to_string(),
+                &format!("{out_dir}/host.stdout.log"),
+                &format!("{out_dir}/host.stderr.log"),
+            ])
+            .output()
+        else {
+            return false;
+        };
+        if mode == "exit" && out.status.code() == Some(124) {
+            if let Ok(mut term) = self.simctl() {
+                drop(term.args(["terminate", udid, bundle_id]).output());
             }
-            std::thread::sleep(Duration::from_millis(100));
+            return true;
         }
-        if let Ok(mut term) = self.simctl() {
-            drop(term.args(["terminate", udid, bundle_id]).output());
-        }
-        true
-    }
-
-    fn parse_hosted_launch_pid(stdout: &str, bundle_id: &str) -> Option<u32> {
-        for line in stdout.lines() {
-            if let Some(rest) = line.trim().strip_prefix(bundle_id)
-                && let Some(pid_str) = rest.strip_prefix(':')
-                && let Ok(pid) = pid_str.trim().parse::<u32>()
-                && pid > 0
-            {
-                return Some(pid);
-            }
-        }
-        None
+        false
     }
 
     fn launch_and_collect_hosted_app(
@@ -1907,16 +1966,23 @@ impl LiveRun<'_> {
         cmd: &mut Command,
         udid: &str,
         bundle_id: &str,
+        installed_app: &Path,
         output: &Path,
     ) -> Result<(bool, String), String> {
         drop(self.simctl()?.args(["terminate", udid, bundle_id]).output());
+        self.wait_hosted_app(udid, bundle_id, installed_app, "gone", 2);
         let out = cmd
             .output()
             .map_err(|e| format!("launch hosted app: {e}"))?;
         let launch_stdout = String::from_utf8_lossy(&out.stdout);
         let timed_out = out.status.success()
-            && Self::parse_hosted_launch_pid(&launch_stdout, bundle_id)
-                .is_some_and(|pid| self.wait_hosted_pid(udid, bundle_id, pid));
+            && self.wait_hosted_app(
+                udid,
+                bundle_id,
+                installed_app,
+                "exit",
+                self.hosted_timeout().as_secs(),
+            );
         let mut raw = String::new();
         append_file_text(&mut raw, &output.join("host.stdout.log"))?;
         append_file_text(&mut raw, &output.join("host.stderr.log"))?;
@@ -2000,7 +2066,8 @@ impl LiveRun<'_> {
         guest_environment(&mut cmd, target, &guest_host);
         stage.install(&dev)?;
         let output = stage.tmp.join("xsim-tests/output");
-        let result = self.launch_and_collect_hosted_app(&mut cmd, udid, bundle_id, &output);
+        let result =
+            self.launch_and_collect_hosted_app(&mut cmd, udid, bundle_id, &installed_app, &output);
         stage.cleanup()?;
         result
     }

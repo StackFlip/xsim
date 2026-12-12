@@ -363,6 +363,17 @@ static BOOL is_fbs_not_found(NSError *error) {
     return NO;
 }
 
+static NSString *fbs_string_const(const char *sym, NSString *fallback) {
+    void *ptr = dlsym(RTLD_DEFAULT, sym);
+    if (ptr) {
+        NSString *val = *(NSString *__unsafe_unretained *)ptr;
+        if (val && [val isKindOfClass:[NSString class]]) {
+            return val;
+        }
+    }
+    return fallback;
+}
+
 static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg_start) {
     if (!load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices")) {
         return 2;
@@ -377,16 +388,18 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
     id openOpts = nil;
     if (argc > arg_start || [childEnv count] > 0) {
         openOptsDict = [NSMutableDictionary dictionary];
+        NSMutableDictionary *debugDict = [NSMutableDictionary dictionary];
         if (argc > arg_start) {
             NSMutableArray<NSString *> *argsArray = [NSMutableArray arrayWithCapacity:(NSUInteger)(argc - arg_start)];
             for (int i = arg_start; i < argc; ++i) {
                 [argsArray addObject:[NSString stringWithUTF8String:argv[i]]];
             }
-            openOptsDict[@"__Arguments"] = argsArray;
+            debugDict[fbs_string_const("FBSDebugOptionKeyArguments", @"__Arguments")] = argsArray;
         }
         if ([childEnv count] > 0) {
-            openOptsDict[@"__Environment"] = childEnv;
+            debugDict[fbs_string_const("FBSDebugOptionKeyEnvironment", @"__Environment")] = childEnv;
         }
+        openOptsDict[fbs_string_const("FBSOpenApplicationOptionKeyDebuggingOptions", @"__DebugOptions")] = debugDict;
         Class optsCls = objc_getClass("FBSOpenApplicationOptions");
         SEL optsSel = sel_registerName("optionsWithDictionary:");
         if (optsCls && [optsCls respondsToSelector:optsSel]) {
@@ -417,8 +430,10 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
                     if (pid <= 0 && handleOut && [handleOut respondsToSelector:sel_registerName("pid")]) {
                         pid = ((int(*)(id, SEL))objc_msgSend)(handleOut, sel_registerName("pid"));
                     }
-                    fprintf(stderr, "FBSOpenApplicationService ok handle=%s pid=%d\n",
-                            handleOut ? [[handleOut description] UTF8String] : "nil", pid);
+                    fprintf(stderr, "FBSOpenApplicationService ok handle=%s pid=%d debug_env=%lu\n",
+                            handleOut ? [[handleOut description] UTF8String] : "nil",
+                            pid,
+                            (unsigned long)[childEnv count]);
                     printf("pid=%d\n", pid > 0 ? pid : 0);
                     return 0;
                 }

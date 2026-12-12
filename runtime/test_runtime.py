@@ -560,6 +560,12 @@ class RuntimeUnitTests(unittest.TestCase):
 
     def test_appctl_can_modify_trust_anchors(self) -> None:
         self.assertIs(prepare_runtime.APPCTL_ENTITLEMENTS["modify-anchor-certificates"], True)
+        for key in (
+            "com.apple.backboardd.debugapplications",
+            "com.apple.frontboard.debugapplications",
+            "com.apple.springboard.debugapplications",
+        ):
+            self.assertIs(prepare_runtime.APPCTL_ENTITLEMENTS[key], True)
 
     def test_appctl_phase_f_subcommands(self) -> None:
         source = (RUNTIME_DIR / "xsim_appctl.m").read_text()

@@ -958,22 +958,91 @@ def _get_app_container_darwin(binary: str, udid: str, bundle_id: str, data_dir: 
     return Path("/Volumes/SystemRoot/var/lib/xsim/session/device/data") / rel
 
 
-def _wait_hosted_pid(
-    binary: str, udid: str, bundle_id: str, pid: int, engine: str, container_name: str | None, env: dict[str, str]
+_HOSTED_WAIT_SCRIPT = """
+import os, sys, time
+from pathlib import Path
+mode, needle, secs, *logs = sys.argv[1:]
+me, pre = os.getpid(), needle.rstrip("/") + "/"
+alt = needle if needle.startswith("/Volumes/SystemRoot") else "/Volumes/SystemRoot" + needle
+def alive():
+    for p in Path("/proc").iterdir():
+        if p.name.isdigit() and int(p.name) != me:
+            try:
+                argv0 = (p / "cmdline").read_bytes().split(b"\\0", 1)[0].decode("utf-8", "replace")
+            except OSError:
+                continue
+            if pre in argv0 or argv0 in (needle, alt):
+                return True
+    return False
+def done():
+    for lp in logs:
+        try:
+            txt = Path(lp).read_text("utf-8", "replace")
+            if "Test Suite '" in txt or "Executed " in txt:
+                return True
+        except OSError:
+            pass
+    return False
+start = time.monotonic()
+deadline = start + float(secs)
+if mode == "gone":
+    while alive() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    sys.exit(0)
+appear = start + min(3.0, float(secs))
+seen = False
+while True:
+    if alive():
+        seen = True
+        if time.monotonic() >= deadline:
+            sys.exit(124)
+    elif seen or done() or time.monotonic() >= appear:
+        time.sleep(0.15)
+        sys.exit(0)
+    time.sleep(0.05)
+"""
+
+
+def _wait_hosted_app(
+    binary: str,
+    udid: str,
+    bundle_id: str,
+    installed_app: Path | None,
+    engine: str,
+    container_name: str | None,
+    env: dict[str, str],
+    *,
+    mode: str = "exit",
+    timeout_secs: int | None = None,
 ) -> bool:
-    if pid <= 0 or not container_name:
+    if installed_app is None or not container_name:
         return False
-    raw_timeout = os.getenv("XSIM_XCTEST_TIMEOUT_SECS", "120").strip()
-    timeout_secs = int(raw_timeout) if raw_timeout.isdigit() and 5 <= int(raw_timeout) <= 600 else 120
-    deadline = time.monotonic() + timeout_secs
-    while time.monotonic() < deadline:
-        check = subprocess.run([engine, "exec", container_name, "test", "-d", f"/proc/{pid}"], capture_output=True)
-        if check.returncode != 0:
-            time.sleep(0.15)
-            return False
-        time.sleep(0.1)
-    subprocess.run([binary, "simctl", "terminate", udid, bundle_id], env=env, capture_output=True)
-    return True
+    if timeout_secs is None:
+        raw_timeout = os.getenv("XSIM_XCTEST_TIMEOUT_SECS", "120").strip()
+        timeout_secs = int(raw_timeout) if raw_timeout.isdigit() and 5 <= int(raw_timeout) <= 600 else 120
+    needle = str(installed_app).removeprefix("/Volumes/SystemRoot")
+    out_dir = str(TESTS).removeprefix("/Volumes/SystemRoot") + "/output"
+    proc = subprocess.run(
+        [
+            engine,
+            "exec",
+            container_name,
+            "python3",
+            "-I",
+            "-c",
+            _HOSTED_WAIT_SCRIPT,
+            mode,
+            needle,
+            str(timeout_secs),
+            f"{out_dir}/host.stdout.log",
+            f"{out_dir}/host.stderr.log",
+        ],
+        capture_output=True,
+    )
+    if mode == "exit" and proc.returncode == 124:
+        subprocess.run([binary, "simctl", "terminate", udid, bundle_id], env=env, capture_output=True)
+        return True
+    return False
 
 
 def _invoke(
@@ -1043,6 +1112,17 @@ def _invoke(
                 env["SIMCTL_CHILD_XSIM_SPAWN_STDOUT_PATH"] = str(TESTS / "output/host.stdout.log")
                 env["SIMCTL_CHILD_XSIM_SPAWN_STDERR_PATH"] = str(TESTS / "output/host.stderr.log")
                 subprocess.run([binary, "simctl", "terminate", udid, hosted_bundle_id], env=env, capture_output=True)
+                _wait_hosted_app(
+                    binary,
+                    udid,
+                    hosted_bundle_id,
+                    installed_app,
+                    engine,
+                    container_name,
+                    env,
+                    mode="gone",
+                    timeout_secs=2,
+                )
                 proc = subprocess.run(
                     [binary, "simctl", "launch", udid, hosted_bundle_id, *target.command_line_args],
                     env=env,
@@ -1051,10 +1131,9 @@ def _invoke(
                     errors="replace",
                 )
                 timed_out = False
-                pid_pat = rf"^{re.escape(hosted_bundle_id)}:\s*(\d+)\b"
-                if proc.returncode == 0 and (m := re.search(pid_pat, proc.stdout, re.M)):
-                    timed_out = _wait_hosted_pid(
-                        binary, udid, hosted_bundle_id, int(m.group(1)), engine, container_name, env
+                if proc.returncode == 0:
+                    timed_out = _wait_hosted_app(
+                        binary, udid, hosted_bundle_id, installed_app, engine, container_name, env, mode="exit"
                     )
                 stdout_log = output / "host.stdout.log"
                 stderr_log = output / "host.stderr.log"
