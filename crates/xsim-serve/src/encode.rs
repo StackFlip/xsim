@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::codec_ffi::jpeg::encode_with_libjpeg8;
 use crate::codec_ffi::{CodecPreference, DEFAULT_H264_FPS, H264BackendKind, InProcessH264Session};
-use crate::frame_store::{FrameView, RawFrame};
+use crate::frame_store::{DisplayOrientation, FrameView, RawFrame};
 use crate::ingest::{XSIM_FRAME_BGRA, XSIM_FRAME_RGBA};
 use crate::jpeg::encode_baseline_jpeg_view;
 
@@ -117,7 +117,46 @@ fn convert_pixel_rows(frame: FrameView<'_>, target_rgba: bool) -> Result<Vec<u8>
 /// # Errors
 /// Returns an error on invalid pixel geometry or `png` encoding failure.
 pub fn encode_bgra_to_png(frame: &RawFrame) -> Result<Vec<u8>, String> {
-    encode_bgra_to_png_view(frame.as_view())
+    encode_bgra_to_png_oriented(frame, DisplayOrientation::Portrait)
+}
+
+/// Encode a screenshot in the same orientation as the viewer.
+///
+/// # Errors
+/// Returns an error on invalid frame geometry, pixel format, or PNG encoding failure.
+pub fn encode_bgra_to_png_oriented(
+    frame: &RawFrame,
+    orientation: DisplayOrientation,
+) -> Result<Vec<u8>, String> {
+    let mut rgba = tight_rgba_rows(frame)?;
+    let (width, height) = match orientation {
+        DisplayOrientation::Portrait => (frame.width, frame.height),
+        DisplayOrientation::PortraitUpsideDown => {
+            // Reversing the pixel grid flips both axes without reversing channels.
+            rgba.as_chunks_mut::<4>().0.reverse();
+            (frame.width, frame.height)
+        }
+        DisplayOrientation::LandscapeRight | DisplayOrientation::LandscapeLeft => {
+            let w = usize::try_from(frame.width).map_err(|_| "width overflow")?;
+            let h = usize::try_from(frame.height).map_err(|_| "height overflow")?;
+            let mut rotated = vec![0; rgba.len()];
+            let (dst, _) = rotated.as_chunks_mut::<4>();
+            for (y, row) in rgba.as_chunks::<4>().0.chunks_exact(w).enumerate() {
+                for (x, pixel) in row.iter().enumerate() {
+                    let (dx, dy) = if orientation == DisplayOrientation::LandscapeRight {
+                        (h - 1 - y, x)
+                    } else {
+                        (y, w - 1 - x)
+                    };
+                    *dst.get_mut(dy * h + dx)
+                        .ok_or("rotated pixel out of bounds")? = *pixel;
+                }
+            }
+            rgba = rotated;
+            (frame.height, frame.width)
+        }
+    };
+    encode_rgba_png(width, height, &rgba)
 }
 
 /// Borrowed-view variant of [`encode_bgra_to_png`].
@@ -126,9 +165,13 @@ pub fn encode_bgra_to_png(frame: &RawFrame) -> Result<Vec<u8>, String> {
 /// Same as [`encode_bgra_to_png`].
 pub fn encode_bgra_to_png_view(frame: FrameView<'_>) -> Result<Vec<u8>, String> {
     let rgba = tight_rgba_rows_view(frame)?;
+    encode_rgba_png(frame.width, frame.height, &rgba)
+}
+
+fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     {
-        let mut encoder = png::Encoder::new(&mut out, frame.width, frame.height);
+        let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
@@ -137,7 +180,7 @@ pub fn encode_bgra_to_png_view(frame: FrameView<'_>) -> Result<Vec<u8>, String> 
             .write_header()
             .map_err(|e| format!("png header write failed: {e}"))?;
         writer
-            .write_image_data(&rgba)
+            .write_image_data(rgba)
             .map_err(|e| format!("png image data write failed: {e}"))?;
     }
     Ok(out)

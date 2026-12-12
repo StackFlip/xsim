@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,43 @@ use serde::{Deserialize, Serialize};
 use crate::codec_ffi::shm_mmap::ShmMmap;
 
 const FPS_WINDOW_SAMPLES: usize = 8;
+
+/// Clockwise rotation from the raw portrait framebuffer to the displayed image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[repr(u8)]
+pub enum DisplayOrientation {
+    #[default]
+    Portrait = 0,
+    LandscapeRight = 1,
+    PortraitUpsideDown = 2,
+    LandscapeLeft = 3,
+}
+
+impl DisplayOrientation {
+    /// Parse the orientation accepted by `simctl ui`.
+    #[must_use]
+    pub fn from_cli_str(value: &str) -> Option<Self> {
+        match value {
+            "portrait" => Some(Self::Portrait),
+            "landscape-right" => Some(Self::LandscapeRight),
+            "portrait-upside-down" => Some(Self::PortraitUpsideDown),
+            "landscape-left" => Some(Self::LandscapeLeft),
+            _ => None,
+        }
+    }
+
+    /// Return the canonical `simctl ui` orientation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Portrait => "portrait",
+            Self::LandscapeRight => "landscape-right",
+            Self::PortraitUpsideDown => "portrait-upside-down",
+            Self::LandscapeLeft => "landscape-left",
+        }
+    }
+}
 
 /// Underlying display frame transport used by the runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +375,7 @@ pub struct FrameStore {
     inner: Mutex<StoreInner>,
     cond: Condvar,
     keyframe_gen: AtomicU64,
+    orientation: AtomicU8,
 }
 
 impl Default for FrameStore {
@@ -357,6 +395,23 @@ impl FrameStore {
             }),
             cond: Condvar::new(),
             keyframe_gen: AtomicU64::new(0),
+            orientation: AtomicU8::new(DisplayOrientation::Portrait as u8),
+        }
+    }
+
+    /// Update display orientation independently of raw frame delivery.
+    pub fn set_orientation(&self, orientation: DisplayOrientation) {
+        self.orientation.store(orientation as u8, Ordering::Relaxed);
+    }
+
+    /// Return the device orientation used for screenshots and health telemetry.
+    #[must_use]
+    pub fn orientation(&self) -> DisplayOrientation {
+        match self.orientation.load(Ordering::Relaxed) {
+            1 => DisplayOrientation::LandscapeRight,
+            2 => DisplayOrientation::PortraitUpsideDown,
+            3 => DisplayOrientation::LandscapeLeft,
+            _ => DisplayOrientation::Portrait,
         }
     }
 

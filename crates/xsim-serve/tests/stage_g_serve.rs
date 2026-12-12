@@ -4,17 +4,18 @@ use std::error::Error;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use xsim_serve::auth::{AuthConfig, ServeOptions};
 use xsim_serve::config::{
-    AudioBackendKind, LogVerbosity, ServeConfig, parse_serve_args_with_options,
+    AudioBackendKind, LogVerbosity, ServeConfig, SimctlControlConfig, parse_serve_args_with_options,
 };
-use xsim_serve::frame_store::HealthReport;
+use xsim_serve::frame_store::{FrameTransport, HealthReport, RawFrame};
 use xsim_serve::ingest::{
     XSIM_FRAME_BGRA, XSIM_FRAME_FLAG_DISPLAY_ID, XSIM_FRAME_HEADER_SIZE, XSIM_FRAME_MAGIC,
     XSIM_FRAME_VERSION_INLINE,
@@ -131,6 +132,167 @@ fn http_req(
     let status = status_tok.parse::<u16>()?;
     let body_bytes = raw.get(split + 4..).ok_or("body slice bounds")?.to_vec();
     Ok((status, body_bytes))
+}
+
+fn assert_health_orientation(addr: SocketAddr, expected: &str) -> Result<(), Box<dyn Error>> {
+    let (status, body) = http_req(addr, "GET", "/health", &[], &[])?;
+    assert_eq!(status, 200);
+    let health: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(
+        health
+            .get("orientation")
+            .and_then(serde_json::Value::as_str),
+        Some(expected)
+    );
+    Ok(())
+}
+
+fn assert_screenshot(
+    addr: SocketAddr,
+    path: &str,
+    dims: (u32, u32),
+    order: [u8; 6],
+) -> Result<(), Box<dyn Error>> {
+    let (status, png) = http_req(addr, "GET", path, &[], &[])?;
+    assert_eq!(status, 200);
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info()?;
+    let mut pixels = [0; 24];
+    let info = reader.next_frame(&mut pixels)?;
+    assert_eq!((info.width, info.height), dims);
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    assert_eq!(pixels, order.map(|id| [id, 20, 30, 255]).as_flattened());
+    Ok(())
+}
+
+#[test]
+fn screenshots_follow_orientation_and_raw_preserves_portrait() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("rotate")?;
+    let handle = ServeHandle::start_with_options(&base_cfg(&root, false), ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing HTTP address")?;
+    // Two BGRA pixels and one padding word per row.
+    let pixels = [1, 2, 0, 3, 4, 0, 5, 6, 0].map(|id| [30, 20, id, 255]);
+    handle.store().publish(
+        RawFrame {
+            seq: 1,
+            width: 2,
+            height: 3,
+            bytes_per_row: 12,
+            pixel_format: XSIM_FRAME_BGRA,
+            transport: FrameTransport::Inline,
+            received_at: Instant::now(),
+            pixels: pixels.as_flattened().into(),
+        },
+        0,
+    );
+
+    assert_health_orientation(addr, "portrait")?;
+    let path = "/control/orientation?state_only=1";
+    assert_eq!(http_req(addr, "POST", path, &[], b"invalid")?.0, 400);
+    for (orientation, dims, order) in [
+        ("landscape-right", (3, 2), [5, 3, 1, 6, 4, 2]),
+        ("portrait-upside-down", (2, 3), [6, 5, 4, 3, 2, 1]),
+        ("landscape-left", (3, 2), [2, 4, 6, 1, 3, 5]),
+        ("portrait", (2, 3), [1, 2, 3, 4, 5, 6]),
+    ] {
+        let (status, body) = http_req(addr, "POST", path, &[], orientation.as_bytes())?;
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body)?,
+            serde_json::json!({"ok":true})
+        );
+        assert_health_orientation(addr, orientation)?;
+        assert_screenshot(addr, "/screenshot.png", dims, order)?;
+        assert_screenshot(addr, "/screenshot.png?raw=1", (2, 3), [1, 2, 3, 4, 5, 6])?;
+    }
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn controls_validate_before_requiring_simctl() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("unconfigured")?;
+    let handle = ServeHandle::start_with_options(&base_cfg(&root, false), ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing HTTP address")?;
+    for (path, mode, expected, error) in [
+        ("/control/keyboard", "bogus", 400, "invalid_keyboard_mode"),
+        ("/control/keyboard", "show", 501, "control_unconfigured"),
+        (
+            "/control/orientation",
+            "landscape-left",
+            501,
+            "control_unconfigured",
+        ),
+    ] {
+        let (status, body) = http_req(addr, "POST", path, &[], mode.as_bytes())?;
+        assert_eq!(status, expected);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body)?,
+            serde_json::json!({"error": error})
+        );
+    }
+    assert_health_orientation(addr, "portrait")?;
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn simctl_keyboard_modes_and_orientation_updates() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("controls")?;
+    let mut cfg = base_cfg(&root, false);
+    let simctl_bin = root.join("mock-xsim");
+    fs::write(
+        &simctl_bin,
+        r#"#!/bin/sh
+set -eu
+[ "$1 $2 $3 $4 $5" = "--engine podman simctl ui test-device" ] || exit 1
+case "$6 $7" in
+    "orientation landscape-left") exit 0 ;;
+    "keyboard toggle") echo shown > "$XSIM_STATE_DIR/keyboard" ;;
+    "keyboard show"|"keyboard hide") exit 0 ;;
+    "keyboard get") cat "$XSIM_STATE_DIR/keyboard" ;;
+    *) exit 1 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&simctl_bin, fs::Permissions::from_mode(0o700))?;
+    cfg.control = Some(SimctlControlConfig {
+        simctl_bin,
+        udid: "test-device".to_owned(),
+        state_dir: root.clone(),
+        runtimes_dir: root.clone(),
+        engine: "podman".to_owned(),
+    });
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing HTTP address")?;
+    let path = "/control/keyboard";
+    for (mode, state) in [
+        ("toggle", "shown"),
+        (" show\n", "shown"),
+        ("hide", "hidden"),
+        ("", "shown"),
+        ("get", "hidden"),
+    ] {
+        fs::write(root.join("keyboard"), "hidden\n")?;
+        let (status, body) = http_req(addr, "POST", path, &[], mode.as_bytes())?;
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body)?,
+            serde_json::json!({"ok":true, "keyboard":state})
+        );
+    }
+    fs::write(root.join("keyboard"), "unknown")?;
+    assert_eq!(http_req(addr, "POST", path, &[], b"get")?.0, 502);
+
+    let path = "/control/orientation";
+    assert_eq!(http_req(addr, "POST", path, &[], b"landscape-left")?.0, 200);
+    assert_health_orientation(addr, "landscape-left")?;
+    assert_eq!(http_req(addr, "POST", path, &[], b"portrait")?.0, 502);
+    assert_health_orientation(addr, "landscape-left")?;
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 fn verify_ws_h264_display1(addr: SocketAddr, jwt: &str) -> Result<(), Box<dyn Error>> {

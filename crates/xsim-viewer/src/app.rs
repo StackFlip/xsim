@@ -23,8 +23,9 @@ use crate::clipboard::ClipboardTool;
 use crate::config::{SwapchainPresentMode, ViewerBackend, ViewerCliConfig, ViewportRect};
 use crate::dmabuf::{DmaBufClient, DmaBufHandle};
 use crate::input_client::{
-    ServeEndpoint, ServeInputClient, map_winit_key, request_control_orientation,
-    request_control_shake, request_get_clipboard, request_post_clipboard, request_screenshot_png,
+    ServeEndpoint, ServeInputClient, map_winit_key, request_control_keyboard,
+    request_control_orientation, request_control_shake, request_get_clipboard,
+    request_post_clipboard, request_screenshot_png,
 };
 use crate::rotate::Rotation;
 use crate::shm::{ShmFrameMeta, ShmRingReader, resolve_display_shm_path};
@@ -658,6 +659,17 @@ impl ViewerApp {
         if pressed && repeat {
             return;
         }
+        if pressed && is_keyboard_toggle(physical_key, self.modifiers) {
+            let Some(endpoint) = self.endpoint.clone() else {
+                return;
+            };
+            thread::spawn(move || {
+                if let Err(err) = request_control_keyboard(&endpoint, "toggle") {
+                    drop(writeln!(std::io::stderr(), "Keyboard toggle failed: {err}"));
+                }
+            });
+            return;
+        }
         if pressed
             && self.modifiers.control_key()
             && let PhysicalKey::Code(code) = physical_key
@@ -1038,6 +1050,12 @@ fn sync_clipboard_on_focus(tool: ClipboardTool, endpoint: &ServeEndpoint, focuse
     }
 }
 
+fn is_keyboard_toggle(key: PhysicalKey, modifiers: ModifiersState) -> bool {
+    key == PhysicalKey::Code(KeyCode::KeyK)
+        && (modifiers.super_key() || modifiers.control_key())
+        && !modifiers.shift_key()
+}
+
 const fn hotkey_action(code: KeyCode, shift: bool) -> Option<ToolbarAction> {
     match (code, shift) {
         (KeyCode::KeyH, true) => Some(ToolbarAction::Home),
@@ -1049,5 +1067,24 @@ const fn hotkey_action(code: KeyCode, shift: bool) -> Option<ToolbarAction> {
         (KeyCode::KeyZ, true) => Some(ToolbarAction::Shake),
         (KeyCode::KeyS, false) => Some(ToolbarAction::Screenshot),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_toggle_requires_unshifted_command_or_control_k() {
+        let k = PhysicalKey::Code(KeyCode::KeyK);
+        assert!(!is_keyboard_toggle(k, ModifiersState::empty()));
+        for modifier in [ModifiersState::SUPER, ModifiersState::CONTROL] {
+            assert!(is_keyboard_toggle(k, modifier));
+            assert!(!is_keyboard_toggle(k, modifier | ModifiersState::SHIFT));
+            assert!(!is_keyboard_toggle(
+                PhysicalKey::Code(KeyCode::KeyS),
+                modifier
+            ));
+        }
     }
 }

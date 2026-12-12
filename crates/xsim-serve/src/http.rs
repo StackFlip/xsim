@@ -20,9 +20,11 @@ use crate::auth::{
     parse_stream_fps, percent_decode,
 };
 use crate::config::SimctlControlConfig;
-use crate::encode::{FramePacer, H264StreamEncoder, encode_bgra_to_jpeg_view, encode_bgra_to_png};
-use crate::frame_store::FrameStore;
-use crate::frame_store::{FrameView, ShmFrameReader};
+use crate::encode::{
+    FramePacer, H264StreamEncoder, encode_bgra_to_jpeg_view, encode_bgra_to_png,
+    encode_bgra_to_png_oriented,
+};
+use crate::frame_store::{DisplayOrientation, FrameStore, FrameView, ShmFrameReader};
 use crate::hub::{HUB_HTML, SelfHubDescriptor, discover_fleet_devices};
 use crate::input::InputForwarder;
 use crate::mcp::{McpDispatchCtx, handle_mcp_http};
@@ -367,7 +369,8 @@ fn dispatch_non_ws_request(
             resp.json_ok(&OkResp { ok: true })
         }
         ("POST", "/control/shake") => handle_control_shake(&mut resp, ctx),
-        ("POST", "/control/orientation") => handle_control_orientation(&mut resp, &req.body, ctx),
+        ("POST", "/control/orientation") => handle_control_orientation(&mut resp, req, ctx),
+        ("POST", "/control/keyboard") => handle_control_keyboard(&mut resp, &req.body, ctx),
         ("GET", "/clipboard") => handle_get_clipboard(&mut resp, ctx),
         ("POST", "/clipboard") => handle_post_clipboard(&mut resp, &req.body, ctx),
         ("POST", "/shutdown") => handle_shutdown(&mut resp, ctx),
@@ -398,6 +401,7 @@ fn handle_a11y(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
 struct HealthResponse {
     #[serde(flatten)]
     health: crate::frame_store::HealthReport,
+    pub orientation: &'static str,
     a11y_clients: usize,
 }
 
@@ -424,6 +428,7 @@ fn handle_health(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx
     );
     resp.json_ok(&HealthResponse {
         health,
+        orientation: ctx.store.orientation().as_str(),
         a11y_clients: ctx.a11y.as_ref().map_or(0, |hub| hub.client_count()),
     })
 }
@@ -516,7 +521,12 @@ fn handle_screenshot(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &Serv
         };
         return resp.json_status(status, &ErrorResp { error: err });
     };
-    let Ok(png_bytes) = encode_bgra_to_png(&frame) else {
+    let png = if query_param(&req.query, "raw") == Some("1") {
+        encode_bgra_to_png(&frame)
+    } else {
+        encode_bgra_to_png_oriented(&frame, ctx.store.orientation())
+    };
+    let Ok(png_bytes) = png else {
         return resp.json_status(
             "500 Internal Server Error",
             &ErrorResp {
@@ -571,39 +581,65 @@ fn handle_control_shake(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
     }
 }
 
-fn handle_control_orientation(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) -> bool {
-    let Ok(raw) = std::str::from_utf8(body) else {
-        return resp.json_status(
-            "400 Bad Request",
-            &ErrorResp {
-                error: "invalid_orientation",
-            },
-        );
+fn handle_control_orientation(
+    resp: &mut HttpResponder<'_>,
+    req: &HttpRequest,
+    ctx: &ServeCtx,
+) -> bool {
+    let Some(parsed) = std::str::from_utf8(&req.body)
+        .ok()
+        .and_then(|raw| DisplayOrientation::from_cli_str(raw.trim()))
+    else {
+        return resp.control_err(("400 Bad Request", "invalid_orientation"));
     };
-    let orientation = raw.trim();
-    if !matches!(
-        orientation,
-        "portrait" | "portrait-upside-down" | "landscape-left" | "landscape-right"
-    ) {
-        return resp.json_status(
-            "400 Bad Request",
-            &ErrorResp {
-                error: "invalid_orientation",
-            },
-        );
+    if query_param(&req.query, "state_only") != Some("1") {
+        let Some(ctrl) = ctx.control.as_ref() else {
+            return resp.control_err(("501 Not Implemented", "control_unconfigured"));
+        };
+        let args = ["ui", &ctrl.udid, "orientation", parsed.as_str()];
+        if let Err(err) = run_simctl_control(ctrl, &args, None) {
+            return resp.control_err(err);
+        }
     }
-    let Some(ctrl) = ctx.control.as_ref() else {
-        return resp.json_status(
-            "501 Not Implemented",
-            &ErrorResp {
-                error: "control_unconfigured",
-            },
-        );
+    ctx.store.set_orientation(parsed);
+    resp.json_ok(&OkResp { ok: true })
+}
+
+fn handle_control_keyboard(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) -> bool {
+    let mode = match std::str::from_utf8(body).map(str::trim) {
+        Ok("") => "toggle",
+        Ok(mode @ ("show" | "hide" | "toggle" | "get")) => mode,
+        _ => return resp.control_err(("400 Bad Request", "invalid_keyboard_mode")),
     };
-    let udid = ctrl.udid.clone();
-    match run_simctl_control(ctrl, &["ui", &udid, "orientation", orientation], None) {
-        Ok(_) => resp.json_ok(&OkResp { ok: true }),
-        Err(status_and_err) => resp.control_err(status_and_err),
+    let Some(ctrl) = ctx.control.as_ref() else {
+        return resp.control_err(("501 Not Implemented", "control_unconfigured"));
+    };
+    match run_keyboard_control(ctrl, mode) {
+        Ok(state) => resp.json_ok(&serde_json::json!({"ok": true, "keyboard": state})),
+        Err(err) => resp.control_err(err),
+    }
+}
+
+fn run_keyboard_control(
+    ctrl: &SimctlControlConfig,
+    mode: &str,
+) -> Result<&'static str, ControlError> {
+    let run = |mode: &str| run_simctl_control(ctrl, &["ui", &ctrl.udid, "keyboard", mode], None);
+    if let Some(state) = keyboard_state(&run(mode)?) {
+        return Ok(state);
+    }
+    match mode {
+        "show" => Ok("shown"),
+        "hide" => Ok("hidden"),
+        _ => keyboard_state(&run("get")?).ok_or(("502 Bad Gateway", "invalid_keyboard_state")),
+    }
+}
+
+fn keyboard_state(stdout: &[u8]) -> Option<&'static str> {
+    match std::str::from_utf8(stdout).ok()?.trim() {
+        "shown" => Some("shown"),
+        "hidden" => Some("hidden"),
+        _ => None,
     }
 }
 

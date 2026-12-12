@@ -39,6 +39,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use frame_store::DisplayOrientation;
+
 /// 4-byte wire magic identifying `serve-sim` frame headers.
 pub const FRAME_MAGIC: [u8; 4] = *b"XSF0";
 /// Fixed encoded byte size of [`FrameHeader`].

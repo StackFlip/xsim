@@ -170,6 +170,18 @@ pub fn request_control_orientation(
     }
 }
 
+/// Request a software keyboard action and return the server's JSON response.
+///
+/// # Errors
+/// Returns an error on transport failure, non-200 HTTP status, or a non-UTF-8 body.
+pub fn request_control_keyboard(endpoint: &ServeEndpoint, mode: &str) -> Result<String, String> {
+    let (status, body) = http_request_raw(endpoint, "POST", "/control/keyboard", mode.as_bytes())?;
+    if status != 200 {
+        return Err(format!("POST /control/keyboard returned HTTP {status}"));
+    }
+    String::from_utf8(body).map_err(|e| format!("keyboard response not UTF-8: {e}"))
+}
+
 /// Request `GET /clipboard` on `xsim-serve`.
 ///
 /// # Errors
@@ -699,6 +711,60 @@ mod tests {
         assert!(bridge.read_exact(&mut pkt).is_ok());
         drop(handle);
         assert!(std::fs::remove_dir_all(dir).is_ok());
+    }
+
+    fn assert_keyboard_request(stream: &TcpStream, mode: &str) -> io::Result<()> {
+        use std::io::{BufRead, BufReader};
+
+        let mut reader = BufReader::new(stream);
+        let mut headers = reader.by_ref().lines();
+        assert_eq!(
+            headers.next().transpose()?.as_deref(),
+            Some("POST /control/keyboard HTTP/1.1")
+        );
+        let mut length = None;
+        for line in headers {
+            let line = line?;
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = value.parse::<usize>().ok();
+            }
+        }
+        assert_eq!(length, Some(mode.len()));
+        let mut body = vec![0; mode.len()];
+        reader.read_exact(&mut body)?;
+        assert_eq!(body, mode.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn keyboard_control_posts_mode_and_checks_http_status() -> Result<(), Box<dyn std::error::Error>>
+    {
+        const RESPONSE: &str = r#"{"ok":true,"keyboard":"shown"}"#;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = ServeEndpoint::Tcp(listener.local_addr()?);
+        let server = thread::spawn(move || -> io::Result<()> {
+            for (mode, status) in [("toggle", "200 OK"), ("get", "501 Not Implemented")] {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(IO_TIMEOUT))?;
+                assert_keyboard_request(&stream, mode)?;
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{RESPONSE}",
+                    RESPONSE.len()
+                )?;
+            }
+            Ok(())
+        });
+        assert_eq!(request_control_keyboard(&endpoint, "toggle")?, RESPONSE);
+        let error = request_control_keyboard(&endpoint, "get")
+            .err()
+            .ok_or("expected HTTP error")?;
+        assert!(error.contains("501"));
+        server.join().map_err(|_| "mock keyboard server failed")??;
+        Ok(())
     }
 
     fn read_exact_mock_http_request(stream: &mut TcpStream) -> bool {
