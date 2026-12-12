@@ -368,22 +368,19 @@ void* __bsd_syscall_table[600] = {
             in_container_boot.FULL_ONDEMAND_EAGER_JOBS,
             ("com.apple.chronod", "com.apple.fontservicesd", "com.apple.sleepd"),
         )
-        for label in ("com.apple.locationd", "com.apple.navd"):
-            self.assertIn(label, in_container_boot.FULL_DEFERRED_SYMLINK_JOBS)
-            self.assertNotIn(label, in_container_boot.FULL_ONDEMAND_EAGER_JOBS)
-        self.assertNotIn("com.apple.chronod", in_container_boot.FULL_DEFERRED_SYMLINK_JOBS)
+        self.assertEqual(in_container_boot.DEFERRED_ONDEMAND_JOBS, ("com.apple.locationd", "com.apple.navd"))
         self.assertEqual(
             in_container_boot.FULL_OPTIONAL_ONDEMAND_JOBS,
             ("com.apple.usernotificationsd", "com.apple.logd"),
         )
         self.assertIn("com.apple.diagnosticd", in_container_boot.REWRITTEN_BASE_JOBS)
-        eager_set = set(in_container_boot.FULL_EAGER_SYMLINK_JOBS)
-        ondemand_set = set(in_container_boot.FULL_ONDEMAND_EAGER_JOBS)
-        deferred_set = set(in_container_boot.FULL_DEFERRED_SYMLINK_JOBS)
-        self.assertEqual(eager_set | ondemand_set | deferred_set, set(in_container_boot.FULL_ONLY_SYMLINK_JOBS))
-        self.assertEqual(eager_set & ondemand_set, set())
-        self.assertEqual(eager_set & deferred_set, set())
-        self.assertEqual(ondemand_set & deferred_set, set())
+        self.assertCountEqual(
+            in_container_boot.FULL_EAGER_SYMLINK_JOBS
+            + in_container_boot.FULL_ONDEMAND_EAGER_JOBS
+            + in_container_boot.FULL_DEFERRED_SYMLINK_JOBS
+            + in_container_boot.DEFERRED_ONDEMAND_JOBS,
+            expected_full_only,
+        )
         self.assertIn("var/db/lsd", in_container_boot.DEVICE_DATA_DIRS)
 
         with tempfile.TemporaryDirectory() as tmp:

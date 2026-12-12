@@ -416,6 +416,18 @@ class RuntimeUnitTests(unittest.TestCase):
                 timeline["frames"][1]["payload_sha256"],
             )
 
+    def test_boot_script_fits_clippy_include_limit(self) -> None:
+        self.assertLessEqual(len((RUNTIME_DIR / "in_container_boot.py").read_bytes()), 65_536)
+
+    def _assert_ondemand_job(self, path: Path) -> dict:
+        self.assertTrue(path.is_file(), path)
+        self.assertFalse(path.is_symlink(), path)
+        job = plistlib.loads(path.read_bytes())
+        self.assertIs(job["RunAtLoad"], False, path)
+        self.assertNotIn("KeepAlive", job, path)
+        self.assertNotIn("StartInterval", job, path)
+        return job
+
     def test_stage_boot_configurations_and_oci_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -432,9 +444,10 @@ class RuntimeUnitTests(unittest.TestCase):
                 *in_container_boot.FULL_ONLY_SYMLINK_JOBS,
                 "com.apple.logd",
             )
+            deferred_ondemand = ("com.apple.locationd", "com.apple.navd")
             for label in base_symlinks:
                 payload: dict[str, object] = {"Label": label, "Program": f"/usr/libexec/{label}"}
-                if label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS:
+                if label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS + deferred_ondemand:
                     payload.update(
                         {
                             "RunAtLoad": True,
@@ -547,6 +560,8 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertFalse((sess_fast / "config/jobs/com.apple.chronod.plist").exists())
             self.assertFalse((sess_fast / "config/jobs/com.apple.locationd.plist").exists())
             self.assertFalse((sess_fast / "config/jobs/com.apple.navd.plist").exists())
+            self.assertFalse((sess_fast / "deferred-config/jobs/com.apple.locationd.plist").exists())
+            self.assertFalse((sess_fast / "deferred-config/jobs/com.apple.navd.plist").exists())
             cfg_host = plistlib.loads(
                 (sess_fast / "config/jobs" / f"{in_container_boot.CONFIGD_HOST_ADAPTER_LABEL}.plist").read_bytes()
             )
@@ -587,32 +602,16 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertIs(logd_pl["RunAtLoad"], False)
             for ondemand_label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS:
                 ondemand_dst = sess_full / f"config/jobs/{ondemand_label}.plist"
-                self.assertTrue(ondemand_dst.is_file())
-                self.assertFalse(ondemand_dst.is_symlink())
                 self.assertFalse((sess_full / f"deferred-config/jobs/{ondemand_label}.plist").exists())
-                ondemand_pl = plistlib.loads(ondemand_dst.read_bytes())
-                self.assertIs(ondemand_pl["RunAtLoad"], False)
-                self.assertNotIn("KeepAlive", ondemand_pl)
-                self.assertNotIn("StartInterval", ondemand_pl)
-                if ondemand_label == "com.apple.sleepd":
-                    self.assertEqual(ondemand_pl["MachServices"], {f"{ondemand_label}.service": True})
+                ondemand_pl = self._assert_ondemand_job(ondemand_dst)
+                self.assertEqual(ondemand_pl["MachServices"], {f"{ondemand_label}.service": True})
             self.assertFalse((sess_full / "config/jobs/com.apple.dmd.plist").exists())
-            for deferred_label in ("com.apple.locationd", "com.apple.navd"):
-                self.assertTrue((sess_full / f"deferred-config/jobs/{deferred_label}.plist").is_symlink())
-                self.assertFalse((sess_full / f"config/jobs/{deferred_label}.plist").exists())
-            self.assertTrue((sess_full / "config/jobs/com.apple.chronod.plist").is_file())
-            self.assertFalse((sess_full / "deferred-config/jobs/com.apple.chronod.plist").exists())
-            self.assertFalse((sess_full / "deferred-config/jobs/com.apple.fontservicesd.plist").exists())
-            self.assertTrue((sess_full / "deferred-config/jobs/com.apple.dmd.plist").is_symlink())
             deferred_full = staged_full["deferred_jobs"]
             assert isinstance(deferred_full, list)
-            self.assertEqual(
-                len(deferred_full),
-                len(in_container_boot.DEFERRED_SYMLINK_JOBS) + len(in_container_boot.FULL_DEFERRED_SYMLINK_JOBS),
-            )
-            for deferred_entry in (sess_full / "deferred-config/jobs").iterdir():
-                self.assertTrue(deferred_entry.is_symlink(), deferred_entry.name)
-            self.assertTrue((sess_full / "deferred-config/jobs/com.apple.tccd.plist").is_symlink())
+            links = in_container_boot.DEFERRED_SYMLINK_JOBS + in_container_boot.FULL_DEFERRED_SYMLINK_JOBS
+            self.assertCountEqual(deferred_full, links + deferred_ondemand)
+            for label in links:
+                self.assertTrue((sess_full / f"deferred-config/jobs/{label}.plist").is_symlink(), label)
             self.assertFalse((sess_full / "config/jobs/com.apple.tccd.plist").exists())
             self.assertFalse((sess_full / "config/jobs/com.apple.FileProvider.plist").exists())
             self.assertTrue((sess_full / "config/jobs/org.xsim.configd-host.plist").is_file())
@@ -630,8 +629,16 @@ class RuntimeUnitTests(unittest.TestCase):
                 debug_logs=False,
                 device_unmigrated=True,
             )
-            self.assertEqual(staged_cold["deferred_jobs"], [])
-            self.assertEqual(list((sess_cold / "deferred-config/jobs").iterdir()), [])
+            deferred_cold = staged_cold["deferred_jobs"]
+            assert isinstance(deferred_cold, list)
+            self.assertCountEqual(deferred_cold, deferred_ondemand)
+            for session, expected in ((sess_full, deferred_full), (sess_cold, deferred_ondemand)):
+                jobs = session / "deferred-config/jobs"
+                self.assertCountEqual((path.stem for path in jobs.iterdir()), expected)
+                for label in deferred_ondemand:
+                    self.assertFalse((session / f"config/jobs/{label}.plist").exists())
+                    job = self._assert_ondemand_job(jobs / f"{label}.plist")
+                    self.assertEqual(job["MachServices"], {f"{label}.service": True})
             cold_diag = plistlib.loads((sess_cold / "config/jobs/com.apple.diagnosticd.plist").read_bytes())
             self.assertIs(cold_diag["RunAtLoad"], False)
             cold_logd = plistlib.loads((sess_cold / "config/jobs/com.apple.logd.plist").read_bytes())
@@ -1137,13 +1144,10 @@ class RuntimeUnitTests(unittest.TestCase):
             os.environ.pop("XSIM_CAPTURE_UI_DAEMON_LOGS", None)
             sess = self._stage(Path(tmp), "full")
             for label in ("com.apple.locationd", "com.apple.navd"):
-                self.assertTrue((sess / f"deferred-config/jobs/{label}.plist").is_symlink(), label)
+                self._assert_ondemand_job(sess / f"deferred-config/jobs/{label}.plist")
                 self.assertFalse((sess / f"config/jobs/{label}.plist").exists(), label)
-            chronod_path = sess / "config/jobs/com.apple.chronod.plist"
-            self.assertTrue(chronod_path.is_file() and not chronod_path.is_symlink())
+            self._assert_ondemand_job(sess / "config/jobs/com.apple.chronod.plist")
             self.assertFalse((sess / "deferred-config/jobs/com.apple.chronod.plist").exists())
-            chronod_plist = plistlib.loads(chronod_path.read_bytes())
-            self.assertFalse(chronod_plist["RunAtLoad"])
             self.assertEqual(in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S, 1.0)
 
     def test_capture_ui_daemon_logs_rewrites_three_daemons(self) -> None:

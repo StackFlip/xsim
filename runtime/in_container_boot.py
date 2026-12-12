@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
-import copy
 import json
 import os
 import plistlib
@@ -158,10 +157,11 @@ DEFERRED_SYMLINK_JOBS = (
     "com.apple.searchd",
 )
 
+DEFERRED_ONDEMAND_JOBS = ("com.apple.locationd", "com.apple.navd")
+
 FULL_ONLY_SYMLINK_JOBS = (
     "com.apple.chronod",
-    "com.apple.locationd",
-    "com.apple.navd",
+    *DEFERRED_ONDEMAND_JOBS,
     "com.apple.nanoregistryd",
     "com.apple.swcd",
     "com.apple.dmd",
@@ -200,7 +200,7 @@ FULL_OPTIONAL_ONDEMAND_JOBS = (
 FULL_DEFERRED_SYMLINK_JOBS = tuple(
     label
     for label in FULL_ONLY_SYMLINK_JOBS
-    if label not in FULL_EAGER_SYMLINK_JOBS and label not in FULL_ONDEMAND_EAGER_JOBS
+    if label not in FULL_EAGER_SYMLINK_JOBS + FULL_ONDEMAND_EAGER_JOBS + DEFERRED_ONDEMAND_JOBS
 )
 
 UI_JOBS = (
@@ -663,6 +663,21 @@ def stage_boot_configurations(
         self_env["OS_ACTIVITY_MODE"] = "off"
         child_env["OS_ACTIVITY_MODE"] = "off"
 
+    def load_job(label: str, *, ondemand: bool) -> dict:
+        src = resolve_job_plist(runtime_root, label)
+        job = plistlib.loads(src.read_bytes())
+        if job.get("Label") != label:
+            raise ValueError(f"Unexpected Label in {src}: {job.get('Label')!r}")
+        if ondemand:
+            job["RunAtLoad"] = False
+            job.pop("KeepAlive", None)
+            job.pop("StartInterval", None)
+        return job
+
+    def write_plist(dst: Path, payload: dict) -> None:
+        dst.write_bytes(plistlib.dumps(payload, sort_keys=False))
+        os.chmod(dst, 0o644)
+
     def write_rewritten_job(
         jobs_dir: Path,
         label: str,
@@ -672,19 +687,12 @@ def stage_boot_configurations(
         capture: bool = False,
     ) -> None:
         verbose = debug_logs or capture
-        src = resolve_job_plist(runtime_root, label)
-        job = copy.deepcopy(plistlib.loads(src.read_bytes()))
-        if job.get("Label") != label:
-            raise ValueError(f"Unexpected Label in {src}: {job.get('Label')!r}")
+        job = load_job(label, ondemand=ondemand)
         job["RootedSimulatorPath"] = True
         if "Program" in job:
             job["Program"] = overlay_darwin + "/" + str(job["Program"]).lstrip("/")
         if "ProgramArguments" in job and job["ProgramArguments"]:
             job["ProgramArguments"][0] = overlay_darwin + "/" + str(job["ProgramArguments"][0]).lstrip("/")
-        if ondemand:
-            job["RunAtLoad"] = False
-            job.pop("KeepAlive", None)
-            job.pop("StartInterval", None)
         merged = {**job.get("EnvironmentVariables", {}), **child_env, **extra_env}
         merged.pop("OS_ACTIVITY_DT_MODE", None)
         if verbose:
@@ -698,9 +706,7 @@ def stage_boot_configurations(
         job["EnvironmentVariables"] = merged
         job["StandardOutPath"] = f"{logs_darwin}/{label}.stdout.log"
         job["StandardErrorPath"] = f"{logs_darwin}/{label}.stderr.log"
-        dst = jobs_dir / f"{label}.plist"
-        dst.write_bytes(plistlib.dumps(job, sort_keys=False))
-        os.chmod(dst, 0o644)
+        write_plist(jobs_dir / f"{label}.plist", job)
 
     def write_symlink_job(jobs_dir: Path, label: str) -> None:
         src = resolve_job_plist(runtime_root, label)
@@ -710,17 +716,10 @@ def stage_boot_configurations(
         dst.symlink_to(os.path.relpath(src.resolve(), jobs_dir.resolve()))
 
     def write_ondemand_job(jobs_dir: Path, label: str) -> None:
-        src = resolve_job_plist(runtime_root, label)
-        job = copy.deepcopy(plistlib.loads(src.read_bytes()))
-        if job.get("Label") != label:
-            raise ValueError(f"Unexpected Label in {src}: {job.get('Label')!r}")
-        job["RunAtLoad"] = False
-        job.pop("KeepAlive", None)
-        job.pop("StartInterval", None)
+        job = load_job(label, ondemand=True)
         dst = jobs_dir / f"{label}.plist"
         dst.unlink(missing_ok=True)
-        dst.write_bytes(plistlib.dumps(job, sort_keys=False))
-        os.chmod(dst, 0o644)
+        write_plist(dst, job)
 
     config_dir = session_dir / "config"
     config_jobs = config_dir / "jobs"
@@ -780,6 +779,10 @@ def stage_boot_configurations(
     else:
         for label in deferred_list:
             write_symlink_job(deferred_jobs, label)
+    if boot_profile == "full":
+        for label in DEFERRED_ONDEMAND_JOBS:
+            write_ondemand_job(deferred_jobs, label)
+        deferred_list.extend(DEFERRED_ONDEMAND_JOBS)
     for label in base_symlinks:
         write_symlink_job(config_jobs, label)
     if capture_ui_logs:
@@ -788,7 +791,7 @@ def stage_boot_configurations(
                 existing = jobs_dir / f"{label}.plist"
                 if not (existing.is_symlink() or existing.is_file()):
                     continue
-                ondemand = not existing.is_symlink()  # regular files here are cold-boot on-demand jobs
+                ondemand = not existing.is_symlink()
                 existing.unlink()
                 write_rewritten_job(jobs_dir, label, {}, ondemand=ondemand, capture=True)
 
@@ -801,9 +804,7 @@ def stage_boot_configurations(
         "StandardOutPath": f"{logs_darwin}/{CONFIGD_HOST_ADAPTER_LABEL}.stdout.log",
         "StandardErrorPath": f"{logs_darwin}/{CONFIGD_HOST_ADAPTER_LABEL}.stderr.log",
     }
-    configd_job_path = config_jobs / f"{CONFIGD_HOST_ADAPTER_LABEL}.plist"
-    configd_job_path.write_bytes(plistlib.dumps(configd_host_plist, sort_keys=False))
-    os.chmod(configd_job_path, 0o644)
+    write_plist(config_jobs / f"{CONFIGD_HOST_ADAPTER_LABEL}.plist", configd_host_plist)
 
     for label in UI_JOBS:
         ui_extra = {"XSIM_RUNTIME_HOST_INIT": "1"}
@@ -825,8 +826,7 @@ def stage_boot_configurations(
         "LogAllBootstrapErrors": bool(debug_logs),
         "LogToFlatFile": bool(debug_logs),
     }
-    (config_dir / "launchd_bootstrap.plist").write_bytes(plistlib.dumps(bootstrap_plist, sort_keys=False))
-    os.chmod(config_dir / "launchd_bootstrap.plist", 0o644)
+    write_plist(config_dir / "launchd_bootstrap.plist", bootstrap_plist)
 
     parent_job = {
         "Label": sim_label,
@@ -849,8 +849,7 @@ def stage_boot_configurations(
         "StandardOutPath": f"{data_darwin}/Library/Logs/launchd_sim.stdout.log",
         "StandardErrorPath": f"{data_darwin}/Library/Logs/launchd_sim.stderr.log",
     }
-    (config_dir / "parent-job.plist").write_bytes(plistlib.dumps(parent_job, sort_keys=False))
-    os.chmod(config_dir / "parent-job.plist", 0o644)
+    write_plist(config_dir / "parent-job.plist", parent_job)
 
     spawn_env = {
         "sim_label": sim_label,
