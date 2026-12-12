@@ -218,11 +218,11 @@ fn build_inspector_action(
             json: st.json,
         }),
         "eval" => {
-            let Some(target_id) = st.positionals.first().cloned() else {
-                return Err(missing_arg("<target-id>"));
-            };
-            let Some(expression) = st.positionals.get(1).cloned() else {
-                return Err(missing_arg("<js-expression>"));
+            let (target_id, expression) = match st.positionals.as_slice() {
+                [expr] => (String::new(), expr.clone()),
+                [id, expr] => (id.clone(), expr.clone()),
+                [] => return Err(missing_arg("<js-expression>")),
+                _ => return Err(bad_flag("unexpected eval arguments".into())),
             };
             Ok(WebInspectorAction::Eval {
                 device,
@@ -355,7 +355,7 @@ fn action_rpc_payload(action: &WebInspectorAction) -> (&'static str, Value) {
             ..
         } => (
             "Runtime.evaluate",
-            json!({ "targetId": target_id, "expression": expression, "returnByValue": true }),
+            json!({ "targetId": (!target_id.is_empty()).then_some(target_id), "expression": expression, "returnByValue": true }),
         ),
         WebInspectorAction::Dom {
             target_id, depth, ..
@@ -399,11 +399,16 @@ fn run_inspector_rpc(
     if let Some(err_obj) = resp.get("error") {
         return SimctlOutcome::err(1, format!("web_inspector {method}: {err_obj}"));
     }
-    let result = resp.get("result").cloned().unwrap_or(Value::Null);
+    let Some(result) = resp.get("result") else {
+        return SimctlOutcome::err(
+            EXIT_INVALID_STATE,
+            "missing Web Inspector result".to_owned(),
+        );
+    };
     if json_out {
-        return json_outcome(&result);
+        return json_outcome(result);
     }
-    let pretty = serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string());
+    let pretty = serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string());
     SimctlOutcome::ok_text(format!("{pretty}\n"))
 }
 

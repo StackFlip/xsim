@@ -3,15 +3,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::execute::{SimctlContext, SimctlOutcome, json_outcome, resolve_booted_session};
+use crate::store::SessionRecord;
 use crate::{EXIT_USAGE, SimctlCommand, SimctlParseError};
 
 /// Target architecture emulated or inspected over GDB RSP.
@@ -34,7 +37,7 @@ impl DebugArch {
     #[must_use]
     pub const fn reg_count(self) -> usize {
         match self {
-            Self::X86_64 => 17,
+            Self::X86_64 => 24,
             Self::Arm64 => 34,
         }
     }
@@ -53,6 +56,8 @@ pub struct LoadedImage {
 pub enum DebugServerAction {
     Probe {
         device: String,
+        pid: Option<u32>,
+        bundle_id: Option<String>,
         arch: DebugArch,
         json: bool,
     },
@@ -66,6 +71,8 @@ pub enum DebugServerAction {
     },
     Serve {
         device: String,
+        pid: Option<u32>,
+        bundle_id: Option<String>,
         listen: String,
         arch: DebugArch,
         max_packets: usize,
@@ -85,9 +92,9 @@ pub fn parse_debugserver(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         });
     };
     let parsed = match action.as_str() {
-        "probe" => parse_dbg_probe(rest)?,
+        "probe" => parse_dbg_serve(rest, true)?,
         "lldb-config" => parse_dbg_lldb_config(rest)?,
-        "serve" => parse_dbg_serve(rest)?,
+        "serve" => parse_dbg_serve(rest, false)?,
         _ => {
             return Err(SimctlParseError::UnknownFlag {
                 subcommand: "debugserver",
@@ -96,31 +103,6 @@ pub fn parse_debugserver(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         }
     };
     Ok(SimctlCommand::DebugServer { action: parsed })
-}
-
-fn parse_dbg_probe(args: &[String]) -> Result<DebugServerAction, SimctlParseError> {
-    let mut device = None;
-    let mut arch = DebugArch::X86_64;
-    let mut json = false;
-    let mut i = 0_usize;
-    while let Some(tok) = args.get(i).map(String::as_str) {
-        match tok {
-            "-j" | "--json" => json = true,
-            "--arch" => {
-                i += 1;
-                arch = parse_arch_tok(req_dbg(args, i, "<x86_64|arm64>")?)?;
-            }
-            _ if tok.starts_with('-') => return Err(bad_dbg(tok.to_owned())),
-            _ if device.is_none() => device = Some(tok.to_owned()),
-            _ => return Err(bad_dbg(tok.to_owned())),
-        }
-        i += 1;
-    }
-    Ok(DebugServerAction::Probe {
-        device: device.ok_or(missing_dbg("<device>"))?,
-        arch,
-        json,
-    })
 }
 
 fn parse_dbg_lldb_config(args: &[String]) -> Result<DebugServerAction, SimctlParseError> {
@@ -171,17 +153,39 @@ fn parse_dbg_lldb_config(args: &[String]) -> Result<DebugServerAction, SimctlPar
     })
 }
 
-fn parse_dbg_serve(args: &[String]) -> Result<DebugServerAction, SimctlParseError> {
+fn parse_pid(raw: &str) -> Result<u32, SimctlParseError> {
+    raw.parse::<u32>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| bad_dbg(format!("--pid {raw}")))
+}
+
+fn parse_dbg_serve(args: &[String], probe: bool) -> Result<DebugServerAction, SimctlParseError> {
     let mut device = None;
     let mut listen = "127.0.0.1:0".to_owned();
     let mut arch = DebugArch::X86_64;
-    let mut max_packets = 64_usize;
+    let mut max_packets = None;
+    let mut pid = None;
+    let mut bundle_id = None;
     let mut json = false;
     let mut i = 0_usize;
     while let Some(tok) = args.get(i).map(String::as_str) {
         match tok {
             "-j" | "--json" => json = true,
-            "--listen" => {
+            "--pid" if pid.is_none() && bundle_id.is_none() => {
+                i += 1;
+                let raw = req_dbg(args, i, "<pid>")?;
+                pid = Some(parse_pid(raw)?);
+            }
+            "--bundle-id" if pid.is_none() && bundle_id.is_none() => {
+                i += 1;
+                let raw = req_dbg(args, i, "<bundle-id>")?;
+                if raw.is_empty() || raw.starts_with('-') {
+                    return Err(bad_dbg(raw.to_owned()));
+                }
+                bundle_id = Some(raw.to_owned());
+            }
+            "--listen" if !probe => {
                 i += 1;
                 req_dbg(args, i, "<host:port>")?.clone_into(&mut listen);
             }
@@ -189,14 +193,14 @@ fn parse_dbg_serve(args: &[String]) -> Result<DebugServerAction, SimctlParseErro
                 i += 1;
                 arch = parse_arch_tok(req_dbg(args, i, "<x86_64|arm64>")?)?;
             }
-            "--max-packets" => {
+            "--max-packets" if !probe => {
                 i += 1;
                 let raw = req_dbg(args, i, "<max_packets>")?;
-                max_packets = raw
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|&n| n >= 1)
-                    .ok_or_else(|| bad_dbg(format!("--max-packets {raw}")))?;
+                max_packets = Some(
+                    raw.parse::<usize>()
+                        .ok()
+                        .ok_or_else(|| bad_dbg(format!("--max-packets {raw}")))?,
+                );
             }
             _ if tok.starts_with('-') => return Err(bad_dbg(tok.to_owned())),
             _ if device.is_none() => device = Some(tok.to_owned()),
@@ -204,8 +208,22 @@ fn parse_dbg_serve(args: &[String]) -> Result<DebugServerAction, SimctlParseErro
         }
         i += 1;
     }
+    let device = device.ok_or(missing_dbg("<device>"))?;
+    if probe {
+        return Ok(DebugServerAction::Probe {
+            device,
+            pid,
+            bundle_id,
+            arch,
+            json,
+        });
+    }
+    let live = pid.is_some() || bundle_id.is_some();
+    let max_packets = max_packets.unwrap_or(if live { 0 } else { 64 });
     Ok(DebugServerAction::Serve {
-        device: device.ok_or(missing_dbg("<device>"))?,
+        device,
+        pid,
+        bundle_id,
         listen,
         arch,
         max_packets,
@@ -249,7 +267,13 @@ const fn missing_dbg(arg: &'static str) -> SimctlParseError {
 #[must_use]
 pub fn exec_debugserver(ctx: &SimctlContext, action: &DebugServerAction) -> SimctlOutcome {
     match action {
-        DebugServerAction::Probe { device, arch, json } => exec_probe(ctx, device, *arch, *json),
+        DebugServerAction::Probe {
+            device,
+            arch,
+            json,
+            pid,
+            bundle_id,
+        } => exec_probe(ctx, device, *arch, *json, (*pid, bundle_id.as_deref())),
         DebugServerAction::LldbConfig {
             device,
             port,
@@ -271,20 +295,52 @@ pub fn exec_debugserver(ctx: &SimctlContext, action: &DebugServerAction) -> Simc
             listen,
             arch,
             max_packets,
+            pid,
+            bundle_id,
             json,
-        } => exec_serve(ctx, device, listen, *arch, *max_packets, *json),
+        } => exec_serve(
+            ctx,
+            device,
+            listen,
+            *arch,
+            *max_packets,
+            *json,
+            (*pid, bundle_id.as_deref()),
+        ),
     }
 }
 
-fn exec_probe(ctx: &SimctlContext, device: &str, arch: DebugArch, json_out: bool) -> SimctlOutcome {
+fn exec_probe(
+    ctx: &SimctlContext,
+    device: &str,
+    arch: DebugArch,
+    json_out: bool,
+    selector: Selector<'_>,
+) -> SimctlOutcome {
     let (dev, rec, _rts) = match resolve_booted_session(ctx, device) {
         Ok(t) => t,
         Err(out) => return out,
     };
     let pid = rec.container_pid.unwrap_or(0);
+    let mut target = RspTargetState::new(pid, arch);
+    let mut session = match RspSession::open(&mut target, &rec, selector) {
+        Ok(s) => s,
+        Err(e) => return SimctlOutcome::err(1, e),
+    };
+    let attached_pid = session.backend.as_ref().map(|_| session.state.pid);
+    let threads = if attached_pid.is_some() {
+        session.threads.clone()
+    } else {
+        Vec::new()
+    };
+    if let Err(e) = session.close(false) {
+        return SimctlOutcome::err(1, e);
+    }
+
     let payload = json!({
         "udid": dev.udid,
         "pid": pid,
+        "attached_pid":attached_pid, "threads":threads,"attach_supported":attached_pid.is_some(),
         "arch": arch.as_str(),
         "ostype": "iossimulator",
         "protocol": "gdb-rsp-v1",
@@ -296,7 +352,8 @@ fn exec_probe(ctx: &SimctlContext, device: &str, arch: DebugArch, json_out: bool
     let udid = &dev.udid;
     let arch_str = arch.as_str();
     SimctlOutcome::ok_text(format!(
-        "debugserver ready udid={udid} pid={pid} arch={arch_str}\n"
+        "debugserver ready udid={udid} pid={pid} arch={arch_str} attached_pid={attached_pid:?} threads={threads:?} attach_supported={}\n",
+        attached_pid.is_some()
     ))
 }
 
@@ -337,6 +394,7 @@ fn exec_serve(
     arch: DebugArch,
     max_packets: usize,
     json_out: bool,
+    selector: Selector<'_>,
 ) -> SimctlOutcome {
     let (_dev, rec, _rts) = match resolve_booted_session(ctx, device) {
         Ok(t) => t,
@@ -350,7 +408,20 @@ fn exec_serve(
         .local_addr()
         .map_or_else(|_| listen.to_owned(), |a| a.to_string());
     let mut target = RspTargetState::new(rec.container_pid.unwrap_or(1), arch);
-    let served_packets = match accept_and_serve_rsp(&listener, &mut target, max_packets) {
+    let mut session = match RspSession::open(&mut target, &rec, selector) {
+        Ok(s) => s,
+        Err(e) => return SimctlOutcome::err(1, e),
+    };
+    if session.backend.is_some()
+        && let Err(e) = writeln!(
+            io::stderr().lock(),
+            "debugserver listening on {bound} pid={}",
+            session.state.pid
+        )
+    {
+        return SimctlOutcome::err(1, format!("report debugserver address: {e}"));
+    }
+    let served_packets = match serve_session(&listener, &mut session, max_packets) {
         Ok(n) => n,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -358,7 +429,7 @@ fn exec_serve(
         return json_outcome(&json!({
             "listen": bound,
             "packets_served": served_packets,
-            "killed": target.killed,
+            "killed": session.state.killed,
         }));
     }
     SimctlOutcome::ok_text(format!(
@@ -507,216 +578,12 @@ impl RspTargetState {
 
     /// Process a single RSP packet payload and emit the response packet body.
     pub fn handle_command(&mut self, cmd: &str) -> String {
-        if cmd == "?" {
-            return format!("T{:02x}thread:01;", self.stop_signal);
-        }
-        if cmd.starts_with("qSupported") {
-            return "PacketSize=4000;qXfer:libraries-svr4:read+;QStartNoAckMode+".to_owned();
-        }
-        if cmd == "QStartNoAckMode" {
-            self.no_ack_mode = true;
-            return "OK".to_owned();
-        }
-        if cmd == "qHostInfo" {
-            return format!(
-                "arch:{};ostype:iossimulator;vendor:apple;endian:little;ptrsize:8;",
-                self.arch.as_str()
-            );
-        }
-        if cmd == "qProcessInfo" {
-            return format!(
-                "pid:{:x};endian:little;ptrsize:8;ostype:iossimulator;",
-                self.pid
-            );
-        }
-        if cmd == "qfThreadInfo" {
-            return "m1".to_owned();
-        }
-        if cmd == "qsThreadInfo" {
-            return "l".to_owned();
-        }
-        if cmd == "qC" {
-            return "QC1".to_owned();
-        }
-        if cmd.starts_with("Hg") || cmd.starts_with("Hc") {
-            return "OK".to_owned();
-        }
-        if cmd == "qOffsets" {
-            return "Text=0;Data=0;Bss=0".to_owned();
-        }
-        if cmd.starts_with("qXfer:libraries-svr4:read:") {
-            return self.render_libraries_xml();
-        }
-        self.handle_mem_reg_exec_cmd(cmd)
+        let mut session = RspSession::offline(self);
+        session
+            .reply(cmd, None)
+            .and_then(|b| String::from_utf8(b).map_err(|e| e.to_string()))
+            .unwrap_or_else(|_| "E01".to_owned())
     }
-
-    fn handle_mem_reg_exec_cmd(&mut self, cmd: &str) -> String {
-        if cmd == "g" {
-            return self.encode_all_registers();
-        }
-        if let Some(hex_regs) = cmd.strip_prefix('G') {
-            return self.write_all_registers(hex_regs);
-        }
-        if let Some(rest) = cmd.strip_prefix('m') {
-            return self.read_memory_cmd(rest);
-        }
-        if let Some(rest) = cmd.strip_prefix('M') {
-            return self.write_memory_cmd(rest);
-        }
-        if let Some(rest) = cmd.strip_prefix("Z0,") {
-            return self.toggle_breakpoint(rest, true);
-        }
-        if let Some(rest) = cmd.strip_prefix("z0,") {
-            return self.toggle_breakpoint(rest, false);
-        }
-        if cmd == "c" || cmd == "s" {
-            return format!("T{:02x}thread:01;", self.stop_signal);
-        }
-        if cmd == "k" {
-            self.killed = true;
-            return "X09".to_owned();
-        }
-        String::new()
-    }
-
-    fn encode_all_registers(&self) -> String {
-        let mut bytes = Vec::with_capacity(self.registers.len() * 8);
-        for &val in &self.registers {
-            bytes.extend_from_slice(&val.to_le_bytes());
-        }
-        encode_hex(&bytes)
-    }
-
-    fn write_all_registers(&mut self, hex_regs: &str) -> String {
-        let Ok(bytes) = decode_hex(hex_regs) else {
-            return "E01".to_owned();
-        };
-        for (idx, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
-            if let Some(reg) = self.registers.get_mut(idx) {
-                *reg = u64::from_le_bytes(*chunk);
-            }
-        }
-        "OK".to_owned()
-    }
-
-    fn read_memory_cmd(&self, spec: &str) -> String {
-        let Some((addr_hex, len_hex)) = spec.split_once(',') else {
-            return "E02".to_owned();
-        };
-        let (Ok(addr), Ok(len)) = (
-            u64::from_str_radix(addr_hex, 16),
-            usize::from_str_radix(len_hex, 16),
-        ) else {
-            return "E02".to_owned();
-        };
-        if len > 4096 {
-            return "E03".to_owned();
-        }
-        let mut out = Vec::with_capacity(len);
-        for offset in 0..len {
-            let key = addr.saturating_add(u64::try_from(offset).unwrap_or(0));
-            let Some(&val) = self.memory.get(&key) else {
-                return "E14".to_owned();
-            };
-            out.push(val);
-        }
-        encode_hex(&out)
-    }
-
-    fn write_memory_cmd(&mut self, spec: &str) -> String {
-        let Some((addr_len, hex_bytes)) = spec.split_once(':') else {
-            return "E02".to_owned();
-        };
-        let Some((addr_hex, _len_hex)) = addr_len.split_once(',') else {
-            return "E02".to_owned();
-        };
-        let Ok(addr) = u64::from_str_radix(addr_hex, 16) else {
-            return "E02".to_owned();
-        };
-        let Ok(bytes) = decode_hex(hex_bytes) else {
-            return "E02".to_owned();
-        };
-        self.write_memory_slice(addr, &bytes);
-        "OK".to_owned()
-    }
-
-    fn toggle_breakpoint(&mut self, spec: &str, insert: bool) -> String {
-        let addr_hex = spec.split(',').next().unwrap_or("");
-        let Ok(addr) = u64::from_str_radix(addr_hex, 16) else {
-            return "E04".to_owned();
-        };
-        if insert {
-            self.breakpoints.insert(addr);
-        } else {
-            self.breakpoints.remove(&addr);
-        }
-        "OK".to_owned()
-    }
-
-    fn render_libraries_xml(&self) -> String {
-        let entries: Vec<String> = self
-            .images
-            .iter()
-            .map(|img| {
-                format!(
-                    "<library name=\"{}\" lm=\"0x{:x}\" l_addr=\"0x{:x}\" l_ld=\"0\"/>",
-                    img.name, img.base_addr, img.slide
-                )
-            })
-            .collect();
-        format!(
-            "l<library-list-svr4 version=\"1.0\">{}</library-list-svr4>",
-            entries.join("")
-        )
-    }
-}
-
-/// Serve RSP commands over one accepted TCP connection (public for loopback tests).
-///
-/// # Errors
-/// Returns an error string when socket accept or stream I/O fails.
-pub fn accept_and_serve_rsp(
-    listener: &TcpListener,
-    target: &mut RspTargetState,
-    max_packets: usize,
-) -> Result<usize, String> {
-    let (mut stream, _) = listener.accept().map_err(|e| format!("accept RSP: {e}"))?;
-    serve_rsp_stream(&mut stream, target, max_packets)
-}
-
-fn serve_rsp_stream(
-    stream: &mut TcpStream,
-    target: &mut RspTargetState,
-    max_packets: usize,
-) -> Result<usize, String> {
-    let mut pending = Vec::new();
-    let mut buf = [0_u8; 4096];
-    let mut served = 0_usize;
-    while served < max_packets && !target.killed {
-        if let Ok((cmd, used)) = decode_rsp_packet(&pending) {
-            let reply = target.handle_command(cmd);
-            if !target.no_ack_mode {
-                stream
-                    .write_all(b"+")
-                    .map_err(|e| format!("write ACK: {e}"))?;
-            }
-            let pkt = encode_rsp_packet(&reply);
-            stream
-                .write_all(&pkt)
-                .map_err(|e| format!("write RSP reply: {e}"))?;
-            pending.drain(..used);
-            served += 1;
-            continue;
-        }
-        let n = stream
-            .read(&mut buf)
-            .map_err(|e| format!("read RSP: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        pending.extend_from_slice(buf.get(..n).unwrap_or(&[]));
-    }
-    Ok(served)
 }
 
 /// Demangle a Swift `$s...` / `_$s...` symbol using `swift demangle` when present,
@@ -735,12 +602,762 @@ pub fn demangle_swift_symbol(mangled: &str) -> String {
     mangled.to_owned()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Discover the optional Swift tool at the host process boundary"
+)]
 fn find_swift_demangle_bin() -> Option<PathBuf> {
-    for cand in ["/usr/bin/swift-demangle", "/usr/local/bin/swift-demangle"] {
-        let p = PathBuf::from(cand);
-        if p.is_file() {
-            return Some(p);
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let shim =
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/mise/shims"));
+    std::env::split_paths(&paths)
+        .chain(shim)
+        .map(|dir| dir.join("swift-demangle"))
+        .find(|bin| {
+            bin.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+const HELPER: &str = include_str!("../../../runtime/ptrace_target.py");
+const PACKET_SIZE: usize = 0x4000;
+const MAX_HELPER_REPLY: u64 = 16 * 1024 * 1024;
+type Selector<'a> = (Option<u32>, Option<&'a str>);
+
+#[derive(Debug)]
+struct PtraceBackend {
+    child: Child,
+    reader: BufReader<ChildStdout>,
+}
+
+impl PtraceBackend {
+    fn spawn(rec: &SessionRecord) -> Result<Self, String> {
+        if !matches!(rec.engine.as_str(), "podman" | "docker")
+            || rec.container_name.starts_with('-')
+        {
+            return Err("invalid container engine or name".into());
+        }
+        // A non-interactive Python '-' reads to EOF. Execute one quoted statement
+        // interactively so the helper can keep reading JSON on the same pipe.
+        let mut child = Command::new(&rec.engine)
+            .args([
+                "exec",
+                "-i",
+                &rec.container_name,
+                "python3",
+                "-I",
+                "-q",
+                "-i",
+                "-u",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("launch ptrace helper: {e}"))?;
+        let reader = BufReader::new(child.stdout.take().ok_or("missing helper stdout")?);
+        let mut backend = Self { child, reader };
+        backend.send(&format!("exec({}); raise SystemExit", json!(HELPER)))?;
+        Ok(backend)
+    }
+
+    fn send(&mut self, line: &str) -> Result<(), String> {
+        let pipe = self.child.stdin.as_mut().ok_or("closed helper stdin")?;
+        writeln!(pipe, "{line}").map_err(|e| format!("send ptrace request: {e}"))
+    }
+
+    fn call<T: serde::de::DeserializeOwned>(&mut self, request: &Value) -> Result<T, String> {
+        self.send(&request.to_string())?;
+        let mut line = String::new();
+        self.reader
+            .by_ref()
+            .take(MAX_HELPER_REPLY)
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        if line.is_empty() {
+            let mut err = String::new();
+            if let Some(pipe) = self.child.stderr.take() {
+                drop(pipe.take(4096).read_to_string(&mut err));
+            }
+            return Err(format!("ptrace helper disconnected: {err}"));
+        }
+        let mut response: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        if let Some(err) = response.get("error") {
+            return Err(format!("ptrace: {err}"));
+        }
+        let value = response
+            .get_mut("result")
+            .ok_or("missing ptrace result")?
+            .take();
+        serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for PtraceBackend {
+    fn drop(&mut self) {
+        // EOF also runs the helper's finally block on disconnect / packet limit.
+        drop(self.child.stdin.take());
+        drop(self.child.wait());
+    }
+}
+
+#[derive(Deserialize)]
+struct Attached {
+    pid: u32,
+    threads: Vec<u32>,
+}
+
+struct RspSession<'a> {
+    state: &'a mut RspTargetState,
+    backend: Option<PtraceBackend>,
+    threads: Vec<u32>,
+    selected: u32,
+    stopped: u32,
+    resume_tid: Option<u32>,
+    finished: bool,
+}
+
+const X86_REGS: [&str; 24] = [
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13",
+    "r14", "r15", "rip", "eflags", "cs", "ss", "ds", "es", "fs", "gs",
+];
+
+fn reg_width(arch: DebugArch, index: usize) -> usize {
+    if arch == DebugArch::X86_64 && index >= 17 {
+        4
+    } else {
+        8
+    }
+}
+
+fn register_info(index: usize) -> String {
+    let Some(name) = X86_REGS.get(index) else {
+        return "E45".into();
+    };
+    let bits = reg_width(DebugArch::X86_64, index) * 8;
+    let offset = index.min(17) * 8 + index.saturating_sub(17) * 4;
+    let generic = match *name {
+        "rip" => "generic:pc;",
+        "rsp" => "generic:sp;",
+        "rbp" => "generic:fp;",
+        "eflags" => "generic:flags;",
+        _ => "",
+    };
+    format!(
+        "name:{name};bitsize:{bits};offset:{offset};encoding:uint;format:hex;set:General Purpose Registers;{generic}"
+    )
+}
+
+fn target_xml() -> String {
+    let regs = X86_REGS
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let bits = reg_width(DebugArch::X86_64, i) * 8;
+            let kind = match *name {
+                "rip" => "code_ptr",
+                "rsp" | "rbp" => "data_ptr",
+                _ => "int",
+            };
+            format!(r#"<reg name="{name}" bitsize="{bits}" regnum="{i}" type="{kind}"/>"#)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        r#"<?xml version="1.0"?><!DOCTYPE target SYSTEM "gdb-target.dtd"><target version="1.0"><architecture>i386:x86-64</architecture><feature name="org.gnu.gdb.i386.core">{regs}</feature></target>"#
+    )
+}
+
+fn libraries_xml(images: &[LoadedImage]) -> String {
+    let entries = images
+        .iter()
+        .map(|img| {
+            let name = img
+                .name
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            format!(
+                r#"<library name="{name}" lm="0x{:x}" l_addr="0x{:x}" l_ld="0"/>"#,
+                img.base_addr, img.slide
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(r#"<library-list-svr4 version="1.0">{entries}</library-list-svr4>"#)
+}
+
+fn range(spec: &str) -> Result<(u64, usize), String> {
+    let (addr, len) = spec.split_once(',').ok_or("missing length")?;
+    let addr = u64::from_str_radix(addr, 16).map_err(|e| e.to_string())?;
+    let len = usize::from_str_radix(len, 16).map_err(|e| e.to_string())?;
+    Ok((addr, len))
+}
+
+fn transfer(data: &str, spec: &str) -> Result<String, String> {
+    let (offset, len) = range(spec.trim_start_matches(':'))?;
+    let start = usize::try_from(offset).map_err(|e| e.to_string())?;
+    let Some(rest) = data.get(start..) else {
+        return Ok("l".into());
+    };
+    let end = rest.floor_char_boundary(len.min(PACKET_SIZE / 2 - 1).min(rest.len()));
+    let flag = if end < rest.len() { 'm' } else { 'l' };
+    Ok(format!(
+        "{flag}{}",
+        rest.get(..end).ok_or("invalid transfer")?
+    ))
+}
+
+impl<'a> RspSession<'a> {
+    fn offline(state: &'a mut RspTargetState) -> Self {
+        Self {
+            state,
+            backend: None,
+            threads: vec![1],
+            selected: 1,
+            stopped: 1,
+            resume_tid: None,
+            finished: false,
         }
     }
-    None
+
+    fn open(
+        state: &'a mut RspTargetState,
+        rec: &SessionRecord,
+        (pid, bundle): Selector<'_>,
+    ) -> Result<Self, String> {
+        if pid.is_none() && bundle.is_none() {
+            return Ok(Self::offline(state));
+        }
+        if state.arch != DebugArch::X86_64 {
+            return Err("live ptrace requires x86_64".into());
+        }
+        Self::attach(state, PtraceBackend::spawn(rec)?, (pid, bundle))
+    }
+
+    fn attach(
+        state: &'a mut RspTargetState,
+        mut backend: PtraceBackend,
+        (pid, bundle): Selector<'_>,
+    ) -> Result<Self, String> {
+        let mut session = Self::offline(state);
+        let target: Attached =
+            backend.call(&json!({"op":"attach","pid":pid,"bundle_id":bundle}))?;
+        session.state.pid = target.pid;
+        session.state.images.clear();
+        // The attach stop belongs to the debugger. LLDB would reinject SIGSTOP.
+        session.state.stop_signal = 5;
+        session.threads = target.threads;
+        session.selected = target.pid;
+        session.stopped = target.pid;
+        session.backend = Some(backend);
+        Ok(session)
+    }
+
+    fn close(&mut self, kill: bool) -> Result<(), String> {
+        if let Some(backend) = &mut self.backend {
+            let op = if kill { "kill" } else { "detach" };
+            backend.call::<()>(&json!({"op":op}))?;
+        }
+        self.finished = true;
+        self.state.killed = kill;
+        Ok(())
+    }
+
+    fn tid(&self, id: &str) -> Result<u32, String> {
+        if matches!(id, "0" | "-1") {
+            return Ok(self.stopped);
+        }
+        let tid = u32::from_str_radix(id, 16).map_err(|e| e.to_string())?;
+        if !self.threads.contains(&tid) {
+            return Err("unknown thread".into());
+        }
+        Ok(tid)
+    }
+
+    fn stop_reply(&self) -> String {
+        format!(
+            "T{:02x}thread:{:02x};",
+            self.state.stop_signal, self.stopped
+        )
+    }
+
+    fn query(&mut self, cmd: &str) -> Result<String, String> {
+        let arch = self.state.arch;
+        let host = match arch {
+            DebugArch::X86_64 => {
+                "triple:7838365f36342d6170706c652d696f73;ostype:iossimulator;vendor:apple;endian:little;ptrsize:8;cputype:16777223;cpusubtype:3;"
+            }
+            DebugArch::Arm64 => {
+                "arch:arm64;ostype:iossimulator;vendor:apple;endian:little;ptrsize:8;"
+            }
+        };
+        match cmd {
+            "qHostInfo" => return Ok(host.into()),
+            "qProcessInfo" => return Ok(format!("pid:{:x};{host}", self.state.pid)),
+            "qC" => return Ok(format!("QC{:x}", self.selected)),
+            "qfThreadInfo" => {
+                return Ok(format!(
+                    "m{}",
+                    self.threads
+                        .iter()
+                        .map(|tid| format!("{tid:x}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            }
+            "qsThreadInfo" => return Ok("l".into()),
+            "qOffsets" if self.backend.is_none() => return Ok("Text=0;Data=0;Bss=0".into()),
+            _ => {}
+        }
+        if cmd.starts_with("qSupported") {
+            let features = if arch == DebugArch::X86_64 {
+                "qXfer:features:read+;"
+            } else {
+                ""
+            };
+            return Ok(format!(
+                "PacketSize=4000;{features}qXfer:libraries-svr4:read+;vContSupported+;QStartNoAckMode+;QThreadSuffixSupported+"
+            ));
+        }
+        if arch == DebugArch::X86_64 {
+            if let Some(idx) = cmd.strip_prefix("qRegisterInfo") {
+                return Ok(register_info(
+                    usize::from_str_radix(idx, 16).map_err(|e| e.to_string())?,
+                ));
+            }
+            if let Some(spec) = cmd.strip_prefix("qXfer:features:read:target.xml:") {
+                return transfer(&target_xml(), spec);
+            }
+        }
+        if let Some(spec) = cmd.strip_prefix("qXfer:libraries-svr4:read:") {
+            self.refresh_images()?;
+            return transfer(&libraries_xml(&self.state.images), spec);
+        }
+        if cmd.starts_with("jGetLoadedDynamicLibrariesInfos") {
+            self.refresh_images()?;
+            let images = self
+                .state
+                .images
+                .iter()
+                .map(|img| json!({"pathname":img.name,"load_address":img.base_addr}))
+                .collect::<Vec<_>>();
+            return Ok(json!({"images":images}).to_string());
+        }
+        Ok(String::new())
+    }
+
+    fn refresh_images(&mut self) -> Result<(), String> {
+        if let Some(backend) = &mut self.backend {
+            self.state.images = backend.call(&json!({"op":"images"}))?;
+        }
+        Ok(())
+    }
+
+    fn registers(&mut self, cmd: &str, tid: u32) -> Result<String, String> {
+        if let Some(backend) = &mut self.backend {
+            self.state.registers = backend.call(&json!({"op":"regs","tid":tid}))?;
+        }
+        let mut values = self.state.registers.clone();
+        let (start, count, write) = if cmd == "g" {
+            (0, values.len(), None)
+        } else if let Some(data) = cmd.strip_prefix('G') {
+            (0, values.len(), Some(data))
+        } else {
+            let spec = cmd.get(1..).ok_or("missing register")?;
+            let (id, data) = if cmd.starts_with('P') {
+                let (id, data) = spec.split_once('=').ok_or("missing register value")?;
+                (id, Some(data))
+            } else {
+                (spec, None)
+            };
+            (
+                usize::from_str_radix(id, 16).map_err(|e| e.to_string())?,
+                1,
+                data,
+            )
+        };
+        let mut bytes = Vec::new();
+        let data = write.map(decode_hex).transpose()?.unwrap_or_default();
+        let mut remaining = data.as_slice();
+        for i in start..start.checked_add(count).ok_or("invalid register")? {
+            let val = values.get_mut(i).ok_or("unknown register")?;
+            let width = reg_width(self.state.arch, i);
+            if write.is_some() {
+                let (raw, rest) = remaining
+                    .split_at_checked(width)
+                    .ok_or("short register write")?;
+                remaining = rest;
+                let mut le = [0; 8];
+                le.get_mut(..width)
+                    .ok_or("register width")?
+                    .copy_from_slice(raw);
+                *val = u64::from_le_bytes(le);
+            } else {
+                bytes.extend_from_slice(val.to_le_bytes().get(..width).ok_or("register width")?);
+            }
+        }
+        if !remaining.is_empty() {
+            return Err("excess register bytes".into());
+        }
+        if write.is_none() {
+            return Ok(encode_hex(&bytes));
+        }
+        if let Some(backend) = &mut self.backend {
+            backend.call::<()>(&json!({"op":"set_regs","tid":tid,"values":values}))?;
+        }
+        self.state.registers = values;
+        Ok("OK".into())
+    }
+
+    fn read_memory(&mut self, spec: &str) -> Result<Vec<u8>, String> {
+        let (addr, len) = range(spec)?;
+        if len > PACKET_SIZE / 2 {
+            return Err("read exceeds packet size".into());
+        }
+        if let Some(backend) = &mut self.backend {
+            let hex: String = backend.call(&json!({"op":"read","addr":addr,"length":len}))?;
+            return decode_hex(&hex);
+        }
+        (0..len)
+            .map(|i| {
+                let key = addr.checked_add(i as u64).ok_or("address overflow")?;
+                self.state
+                    .memory
+                    .get(&key)
+                    .copied()
+                    .ok_or_else(|| "unmapped".into())
+            })
+            .collect()
+    }
+
+    fn write_memory(&mut self, spec: &str) -> Result<String, String> {
+        let (span, data) = spec.split_once(':').ok_or("missing bytes")?;
+        let (addr, len) = range(span)?;
+        let bytes = decode_hex(data)?;
+        if bytes.len() != len || addr.checked_add(len as u64).is_none() {
+            return Err("invalid memory write".into());
+        }
+        if let Some(backend) = &mut self.backend {
+            backend.call::<()>(&json!({"op":"write","addr":addr,"data":data}))?;
+        } else {
+            self.state.write_memory_slice(addr, &bytes);
+        }
+        Ok("OK".into())
+    }
+
+    fn breakpoint(&mut self, cmd: &str) -> Result<String, String> {
+        let (addr, kind) = range(cmd.get(3..).ok_or("missing breakpoint")?)?;
+        let insert = cmd.starts_with('Z');
+        if let Some(backend) = &mut self.backend {
+            if kind != 1 {
+                return Err("expected INT3".into());
+            }
+            let op = if insert { "insert_bp" } else { "remove_bp" };
+            backend.call::<()>(&json!({"op":op,"addr":addr}))?;
+        }
+        if insert {
+            self.state.breakpoints.insert(addr);
+        } else {
+            self.state.breakpoints.remove(&addr);
+        }
+        Ok("OK".into())
+    }
+
+    fn resume(&mut self, cmd: &str, stream: Option<&mut TcpStream>) -> Result<String, String> {
+        let actions = cmd.strip_prefix("vCont;").unwrap_or(cmd);
+        let mut selected = if cmd.starts_with("vCont;") {
+            None
+        } else {
+            self.resume_tid
+        };
+        let mut single = false;
+        for action in actions.split(';') {
+            let (op, id) = action
+                .split_once(':')
+                .map_or((action, None), |(op, id)| (op, Some(id)));
+            if !matches!(op, "s" | "c") {
+                return Ok(String::new());
+            }
+            if single {
+                continue;
+            }
+            single = op == "s";
+            if let Some(id) = id {
+                selected = if id == "-1" {
+                    None
+                } else {
+                    Some(self.tid(id)?)
+                };
+            }
+        }
+        let tid = selected.unwrap_or(self.stopped);
+        let Some(backend) = &mut self.backend else {
+            return Ok(self.stop_reply());
+        };
+        let req = json!({"op":"resume","tid":tid,"only":selected.is_some(),"single":single});
+        let mut reply: Option<Stop> = backend.call(&req)?;
+        if reply.is_none() {
+            let stream = stream.ok_or("missing debugger socket")?;
+            stream
+                .set_read_timeout(Some(Duration::from_millis(15)))
+                .map_err(|e| e.to_string())?;
+            let stopped = wait_for_stop(backend, stream);
+            stream.set_read_timeout(None).map_err(|e| e.to_string())?;
+            reply = Some(stopped?);
+        }
+        let stop = reply.ok_or("missing stop")?;
+        if let Some(status) = stop.exit {
+            self.finished = true;
+            return Ok(if stop.signal == 0 {
+                format!("W{status:02x}")
+            } else {
+                format!("X{:02x}", gdb_signal(stop.signal))
+            });
+        }
+        self.selected = stop.tid.ok_or("missing stop thread")?;
+        self.stopped = self.selected;
+        self.threads = stop.threads;
+        self.state.stop_signal = gdb_signal(stop.signal);
+        Ok(self.stop_reply())
+    }
+
+    fn reply(&mut self, cmd: &str, stream: Option<&mut TcpStream>) -> Result<Vec<u8>, String> {
+        if cmd != "x0,0"
+            && let Some(spec) = cmd.strip_prefix('x')
+        {
+            return self.read_memory(spec);
+        }
+        self.command(cmd, stream).map(String::into_bytes)
+    }
+
+    fn command(&mut self, cmd: &str, stream: Option<&mut TcpStream>) -> Result<String, String> {
+        if cmd.starts_with('q') || cmd.starts_with('j') {
+            return self.query(cmd);
+        }
+        let (cmd, tid) = if let Some((op, suffix)) = cmd.split_once(";thread:") {
+            (op, self.tid(suffix.trim_end_matches(';'))?)
+        } else {
+            (cmd, self.selected)
+        };
+        match cmd {
+            "?" => return Ok(self.stop_reply()),
+            "x0,0" => return Ok("OK".into()),
+            "QStartNoAckMode" => self.state.no_ack_mode = true,
+            "QThreadSuffixSupported" => {}
+            "vCont?" => return Ok("vCont;c;s".into()),
+            "k" | "D" => self.close(cmd == "k")?,
+            _ if cmd.starts_with("D;") => self.close(false)?,
+            _ if cmd.starts_with("Hg") || cmd.starts_with("Hc") => {
+                let id = cmd.get(2..).ok_or("missing thread")?;
+                let thread = self.tid(id)?;
+                if cmd.starts_with("Hg") {
+                    self.selected = thread;
+                } else {
+                    self.resume_tid = (!matches!(id, "-1" | "0")).then_some(thread);
+                }
+            }
+            _ if cmd.starts_with(['g', 'G', 'p', 'P']) => return self.registers(cmd, tid),
+            _ if cmd.starts_with("Z0,") || cmd.starts_with("z0,") => return self.breakpoint(cmd),
+            _ if cmd.starts_with('m') => {
+                return self
+                    .read_memory(cmd.get(1..).unwrap_or(""))
+                    .map(|data| encode_hex(&data));
+            }
+            _ if cmd.starts_with('M') => return self.write_memory(cmd.get(1..).unwrap_or("")),
+            _ if cmd.starts_with("vCont;") || matches!(cmd, "c" | "s") => {
+                return self.resume(cmd, stream);
+            }
+            _ => return Ok(String::new()),
+        }
+        Ok(if self.state.killed { "X09" } else { "OK" }.into())
+    }
+}
+
+#[derive(Deserialize)]
+struct Stop {
+    signal: u8,
+    tid: Option<u32>,
+    exit: Option<u8>,
+    #[serde(default)]
+    threads: Vec<u32>,
+}
+
+fn gdb_signal(sig: u8) -> u8 {
+    match sig {
+        7 => 10,
+        10 => 30,
+        12 => 31,
+        17 => 20,
+        18 => 19,
+        19 => 17,
+        20 => 18,
+        23 => 16,
+        29 => 23,
+        31 => 12,
+        _ => sig,
+    }
+}
+
+fn wait_for_stop(backend: &mut PtraceBackend, stream: &mut TcpStream) -> Result<Stop, String> {
+    let mut byte = [0];
+    let mut stop = backend.call::<Option<Stop>>(&json!({"op":"poll"}))?;
+    while stop.is_none() {
+        match stream.peek(&mut byte) {
+            Ok(0) => return Err("debugger disconnected".into()),
+            Ok(_) if byte == [3] => {
+                stream.read_exact(&mut byte).map_err(|e| e.to_string())?;
+                return backend.call(&json!({"op":"interrupt"}));
+            }
+            Ok(_) => std::thread::sleep(Duration::from_millis(15)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        stop = backend.call(&json!({"op":"poll"}))?;
+    }
+    stop.ok_or_else(|| "lost stop".into())
+}
+
+/// Serve one TCP session using the in-memory target.
+///
+/// # Errors
+/// Returns an error if accepting or exchanging RSP frames fails.
+pub fn accept_and_serve_rsp(
+    listener: &TcpListener,
+    target: &mut RspTargetState,
+    max_packets: usize,
+) -> Result<usize, String> {
+    serve_session(listener, &mut RspSession::offline(target), max_packets)
+}
+
+fn serve_session(
+    listener: &TcpListener,
+    session: &mut RspSession<'_>,
+    limit: usize,
+) -> Result<usize, String> {
+    let (mut stream, _) = listener.accept().map_err(|e| format!("accept RSP: {e}"))?;
+    stream.set_nodelay(true).map_err(|e| e.to_string())?;
+    let served =
+        serve_rsp_stream(&mut stream, session, limit).map_err(|e| format!("RSP stream: {e}"))?;
+    if !session.finished {
+        session.close(false)?;
+    }
+    Ok(served)
+}
+
+fn binary_frame(payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![b'$'];
+    for &b in payload {
+        if matches!(b, b'#' | b'$' | b'}' | b'*') {
+            frame.extend([b'}', b ^ 32]);
+        } else {
+            frame.push(b);
+        }
+    }
+    let sum = frame
+        .iter()
+        .skip(1)
+        .fold(0u8, |acc, b| acc.wrapping_add(*b));
+    frame.extend(format!("#{sum:02x}").bytes());
+    frame
+}
+
+fn serve_rsp_stream(
+    stream: &mut TcpStream,
+    session: &mut RspSession<'_>,
+    limit: usize,
+) -> io::Result<usize> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut last = Vec::new();
+    let mut served = 0;
+    while (limit == 0 || served < limit) && !session.finished {
+        let mut byte = [0];
+        if reader.read(&mut byte)? == 0 {
+            break;
+        }
+        match byte {
+            [b'-'] if !session.state.no_ack_mode => stream.write_all(&last)?,
+            [3] => stream.write_all(&encode_rsp_packet(&session.stop_reply()))?,
+            [b'$'] => {
+                let mut packet = vec![b'$'];
+                reader
+                    .by_ref()
+                    .take(PACKET_SIZE as u64 + 1)
+                    .read_until(b'#', &mut packet)?;
+                let mut check = [0; 2];
+                reader.read_exact(&mut check)?;
+                packet.extend(check);
+                let Ok((cmd, _)) = decode_rsp_packet(&packet) else {
+                    if !session.state.no_ack_mode {
+                        stream.write_all(b"-")?;
+                    }
+                    continue;
+                };
+                if !session.state.no_ack_mode {
+                    stream.write_all(b"+")?;
+                }
+                let result = session.reply(cmd, Some(stream));
+                last = binary_frame(&result.unwrap_or_else(|_| b"E14".to_vec()));
+                stream.write_all(&last)?;
+                served += 1;
+            }
+            _ => {}
+        }
+    }
+    Ok(served)
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires a local LLDB executable and Linux ptrace"]
+fn attach_local_lldb() -> Result<(), Box<dyn std::error::Error>> {
+    let mut child = Command::new("python3")
+        .args(["-I", "-q", "-i", "-u", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let reader = BufReader::new(child.stdout.take().ok_or("stdout")?);
+    let mut backend = PtraceBackend { child, reader };
+    let source = format!(
+        "import subprocess\nchild=subprocess.Popen(['sleep','30'])\nprint(child.pid,flush=True)\ntry:\n exec({})\nfinally:\n child.kill()\n child.wait()",
+        json!(HELPER)
+    );
+    backend.send(&format!("exec({}); raise SystemExit", json!(source)))?;
+    let mut line = String::new();
+    backend.reader.read_line(&mut line)?;
+    let pid = line.trim().parse::<u32>()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let server = std::thread::spawn(move || {
+        let mut state = RspTargetState::new(pid, DebugArch::X86_64);
+        let mut session = RspSession::attach(&mut state, backend, (Some(pid), None))?;
+        serve_session(&listener, &mut session, 0)
+    });
+    let result = Command::new("lldb")
+        .args([
+            "--no-lldbinit",
+            "--batch",
+            "-o",
+            "platform select remote-ios",
+            "-o",
+            "settings set target.default-arch x86_64",
+            "-o",
+            &format!("gdb-remote {addr}"),
+            "-o",
+            "register read rip rsp",
+            "-o",
+            "memory read --count 4 $rsp",
+            "-o",
+            "process detach",
+        ])
+        .status()?;
+    assert!(result.success());
+    assert!(server.join().unwrap().is_ok());
+    Ok(())
 }

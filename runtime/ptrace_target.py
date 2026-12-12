@@ -1,0 +1,429 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Single-session, all-stop x86-64 Linux debugger. One JSON reply per request."""
+
+import ctypes as c
+import json
+import os
+import platform
+import plistlib
+import signal
+import struct
+import sys
+from contextlib import suppress
+from pathlib import Path
+
+LIBC = c.CDLL(None, use_errno=True)
+LIBC.ptrace.restype = c.c_long
+PEEKDATA, POKEDATA, CONT, SINGLESTEP = 2, 5, 7, 9
+GETREGS, SETREGS, ATTACH, DETACH = 12, 13, 16, 17
+SETOPTIONS, GETEVENTMSG, TRACECLONE, EVENT_CLONE = 0x4200, 0x4201, 8, 3
+WALL = 0x40000000
+MAX_MEMORY = 16384
+MAX_COMMANDS = 1024 * 1024
+LINUX = [
+    "r15",
+    "r14",
+    "r13",
+    "r12",
+    "rbp",
+    "rbx",
+    "r11",
+    "r10",
+    "r9",
+    "r8",
+    "rax",
+    "rcx",
+    "rdx",
+    "rsi",
+    "rdi",
+    "orig_rax",
+    "rip",
+    "cs",
+    "eflags",
+    "rsp",
+    "ss",
+    "fs_base",
+    "gs_base",
+    "ds",
+    "es",
+    "fs",
+    "gs",
+]
+RSP = [
+    "rax",
+    "rbx",
+    "rcx",
+    "rdx",
+    "rsi",
+    "rdi",
+    "rbp",
+    "rsp",
+    "r8",
+    "r9",
+    "r10",
+    "r11",
+    "r12",
+    "r13",
+    "r14",
+    "r15",
+    "rip",
+    "eflags",
+    "cs",
+    "ss",
+    "ds",
+    "es",
+    "fs",
+    "gs",
+]
+INDICES = [LINUX.index(name) for name in RSP]
+Registers = c.c_ulonglong * len(LINUX)
+
+
+def trace(op: int, tid: int, addr: int = 0, data: int = 0) -> int:
+    c.set_errno(0)
+    result = LIBC.ptrace(op, tid, c.c_void_p(addr), c.c_void_p(data))
+    if result == -1 and (error := c.get_errno()):
+        raise OSError(error, f"ptrace({op}, {tid}): {os.strerror(error)}")
+    return result
+
+
+def matches(proc: Path, bundle: str) -> bool:
+    args = proc.joinpath("cmdline").read_bytes().decode(errors="replace").split("\0")
+    if bundle == proc.joinpath("comm").read_text(errors="replace").strip() or bundle in args:
+        return True
+    for arg in args:
+        if ".app/" not in arg or not arg.startswith("/"):
+            continue
+        app = Path(arg.split(".app/")[0] + ".app")
+        if app.stem == bundle:
+            return True
+        with suppress(OSError, plistlib.InvalidFileException, ValueError):
+            info = plistlib.loads((proc / "root" / app.relative_to("/") / "Info.plist").read_bytes())
+            if info.get("CFBundleIdentifier") == bundle:
+                return True
+    return False
+
+
+def resolve_pid(pid: int | None, bundle_id: str | None) -> int:
+    if (pid is not None) == bool(bundle_id):
+        raise ValueError("select exactly one pid or bundle id")
+    if pid is None and bundle_id:
+        found = []
+        for proc in Path("/proc").glob("[0-9]*"):
+            with suppress(OSError):
+                if int(proc.name) != os.getpid() and matches(proc, bundle_id):
+                    found.append(int(proc.name))
+        if len(found) != 1:
+            raise LookupError(f"expected one process for {bundle_id}, found {len(found)}")
+        pid = found[0]
+    if not pid or pid <= 0 or pid == os.getpid() or not Path(f"/proc/{pid}/task").exists():
+        raise ProcessLookupError(f"unavailable process {pid}")
+    return pid
+
+
+def image_info(base: int, path: str, commands: bytes) -> dict | None:
+    slide = 0
+    name = path if path.startswith("/") else ""
+    offset = 0
+    while offset + 8 <= len(commands):
+        kind, size = struct.unpack_from("<II", commands, offset)
+        if size < 8 or offset + size > len(commands):
+            return None
+        command = commands[offset : offset + size]
+        if kind == 0xD and size >= 24:  # LC_ID_DYLIB
+            start = struct.unpack_from("<I", command, 8)[0]
+            name = command[start:].split(b"\0", 1)[0].decode(errors="replace") or name
+        if kind == 0x19 and size >= 72:  # LC_SEGMENT_64
+            vmaddr, _, fileoff, filesize = struct.unpack_from("<4Q", command, 24)
+            if fileoff == 0 and filesize:
+                slide = (base - vmaddr) % (1 << 64)
+        offset += size
+    return {"name": name, "base_addr": base, "slide": slide} if name else None
+
+
+class PtraceTarget:
+    def __init__(self, pid: int):
+        self.pid = pid
+        self.proc = Path(f"/proc/{pid}")
+        self.threads: set[int] = set()
+        self.running: set[int] = set()
+        self.breakpoints: dict[int, bytes] = {}
+        self.pending_stop: set[int] = set()
+        self.newborn: set[int] = set()
+        self.exit_code = 0
+        self.term_signal = 0
+
+    def attach(self):
+        if platform.machine() != "x86_64":
+            raise OSError("live debugging requires Linux x86_64")
+        try:
+            # Stop all writers before installing any breakpoint. A disappearing
+            # or constantly changing thread group must not spin indefinitely.
+            for _ in range(32):
+                tids = {int(p.name) for p in (self.proc / "task").iterdir()} - self.threads
+                if not tids:
+                    break
+                for tid in sorted(tids):
+                    try:
+                        trace(ATTACH, tid)
+                    except ProcessLookupError:
+                        continue
+                    self.threads.add(tid)
+                    if self.wait(tid):
+                        trace(SETOPTIONS, tid, data=TRACECLONE)
+            else:
+                raise OSError("thread group did not stabilize")
+            if self.pid not in self.threads or self.registers(self.pid)[18] != 0x33:
+                raise OSError("expected a live x86_64 thread group leader")
+        except BaseException:
+            self.detach()
+            raise
+
+    def registers(self, tid: int) -> list[int]:
+        if tid not in self.threads:
+            raise LookupError("unknown thread")
+        regs = Registers()
+        trace(GETREGS, tid, data=c.addressof(regs))
+        return [regs[i] for i in INDICES]
+
+    def set_registers(self, tid: int, values: list[int]):
+        if tid not in self.threads or len(values) != len(RSP):
+            raise ValueError("invalid register write")
+        regs = Registers()
+        trace(GETREGS, tid, data=c.addressof(regs))
+        for i, value in zip(INDICES, values, strict=True):
+            regs[i] = value
+        trace(SETREGS, tid, data=c.addressof(regs))
+
+    def memory(self, addr: int, length: int, write: bytes | None = None) -> bytes:
+        if not 0 <= length <= MAX_MEMORY or addr < 0 or addr + length > 1 << 63:
+            raise ValueError("invalid memory range")
+        try:
+            with (self.proc / "mem").open("r+b" if write is not None else "rb", buffering=0) as mem:
+                if write is None:
+                    data = os.pread(mem.fileno(), length, addr)
+                    if len(data) == length:
+                        return data
+                elif os.pwrite(mem.fileno(), write, addr) == length:
+                    return write
+        except OSError:
+            pass  # Some kernels restrict forced writes to executable pages.
+        data = bytearray()
+        tid = next(iter(self.threads))
+        for pos in range(addr & ~7, addr + length, 8):
+            word = bytearray(struct.pack("<q", trace(PEEKDATA, tid, pos)))
+            start, end = max(0, addr - pos), min(8, addr + length - pos)
+            if write is not None:
+                word[start:end] = write[len(data) : len(data) + end - start]
+                trace(POKEDATA, tid, pos, int.from_bytes(word, "little"))
+            data.extend(word[start:end])
+        return bytes(data)
+
+    def write(self, addr: int, data: bytes):
+        patched = bytearray(data)
+        for bp in self.breakpoints:
+            if addr <= bp < addr + len(data):
+                patched[bp - addr] = 0xCC
+        self.memory(addr, len(data), bytes(patched))
+        for bp in self.breakpoints:
+            if addr <= bp < addr + len(data):
+                self.breakpoints[bp] = bytes([data[bp - addr]])
+
+    def images(self) -> list[dict]:
+        result = []
+        with (self.proc / "maps").open(errors="replace") as maps:
+            for line in maps:
+                region, perms, _, _, _, *path = line.rstrip().split(maxsplit=5)
+                base, end = (int(v, 16) for v in region.split("-"))
+                if perms[0] != "r" or end > 1 << 63:
+                    continue
+                with suppress(OSError, ValueError):
+                    header = self.memory(base, 32)
+                    magic, _, _, _, _, size = struct.unpack_from("<6I", header)
+                    if magic != 0xFEEDFACF or size > MAX_COMMANDS or size + 32 > end - base:
+                        continue
+                    commands = b"".join(
+                        self.memory(base + 32 + pos, min(size - pos, MAX_MEMORY)) for pos in range(0, size, MAX_MEMORY)
+                    )
+                    if image := image_info(base, "".join(path), commands):
+                        result.append(image)
+        return result
+
+    def insert_bp(self, addr: int):
+        if addr not in self.breakpoints:
+            saved = self.memory(addr, 1)
+            self.memory(addr, 1, b"\xcc")
+            self.breakpoints[addr] = saved
+
+    def remove_bp(self, addr: int):
+        if addr in self.breakpoints:
+            self.memory(addr, 1, self.breakpoints[addr])
+            del self.breakpoints[addr]
+
+    def wait(self, tid: int, *, nonblocking: bool = False, stepping: bool = False) -> tuple[int, int] | None:
+        tid, status = os.waitpid(tid, WALL | (os.WNOHANG if nonblocking else 0))
+        if not tid:
+            return None
+        self.running.discard(tid)
+        if not os.WIFSTOPPED(status):
+            self.threads.discard(tid)
+            self.pending_stop.discard(tid)
+            if tid == self.pid:
+                self.term_signal = os.WTERMSIG(status) if os.WIFSIGNALED(status) else 0
+                self.exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 0
+            return None
+        sig = os.WSTOPSIG(status)
+        # waitpid(-1) can report the new thread's initial stop before its
+        # creator's clone event. Never wait for that same stop twice.
+        if tid not in self.threads:
+            self.newborn.add(tid)
+            return None
+        if status >> 16 == EVENT_CLONE:
+            new = c.c_ulong()
+            trace(GETEVENTMSG, tid, data=c.addressof(new))
+            self.threads.add(new.value)
+            if new.value in self.newborn:
+                self.newborn.remove(new.value)
+            else:
+                self.wait(new.value)
+            return tid, 0
+        if sig == signal.SIGSTOP and tid in self.pending_stop:
+            self.pending_stop.remove(tid)
+            return tid, 0
+        if sig == signal.SIGTRAP and not stepping and self.breakpoints:
+            regs = self.registers(tid)
+            if regs[16] - 1 in self.breakpoints:
+                regs[16] -= 1
+                self.set_registers(tid, regs)
+        return tid, sig
+
+    def halt(self):
+        for tid in self.running.copy():
+            if LIBC.tgkill(self.pid, tid, signal.SIGSTOP) == 0:
+                self.pending_stop.add(tid)
+            self.wait(tid)
+
+    def run(self, tid: int, op: int):
+        trace(op, tid)
+        self.running.add(tid)
+
+    def step(self, tid: int) -> tuple[int, int] | None:
+        pc = self.registers(tid)[16]
+        saved = self.breakpoints.get(pc)
+        if saved:
+            self.memory(pc, 1, saved)
+        try:
+            while tid in self.threads:
+                self.run(tid, SINGLESTEP)
+                stop = self.wait(tid, stepping=True)
+                if stop and stop[1]:
+                    return stop
+        finally:
+            if saved and self.threads:
+                self.memory(pc, 1, b"\xcc")
+        return None
+
+    def resume(self, tid: int, single: bool, only: bool) -> dict | None:
+        if tid not in self.threads:
+            raise LookupError("unknown thread")
+        if single:
+            return self.stopped(self.step(tid))
+        selected = {tid} if only else self.threads.copy()
+        for thread in selected:
+            if self.breakpoints and self.registers(thread)[16] in self.breakpoints:
+                stop = self.step(thread)
+                if not stop or stop[1] != signal.SIGTRAP:
+                    return self.stopped(stop)
+        for thread in selected:
+            self.run(thread, CONT)
+        return None
+
+    def stopped(self, stop: tuple[int, int] | None) -> dict:
+        self.halt()
+        if not self.threads:
+            return {"exit": self.exit_code, "signal": self.term_signal}
+        tid, sig = stop or (min(self.threads), signal.SIGTRAP)
+        return {"tid": tid, "signal": sig, "threads": sorted(self.threads)}
+
+    def poll(self) -> dict | None:
+        while self.running:
+            before = self.threads.copy()
+            stop = self.wait(-1, nonblocking=True)
+            if not stop:
+                if before == self.threads:
+                    return None
+                continue
+            if stop[1]:
+                return self.stopped(stop)
+            for tid in self.threads - before | {stop[0]}:
+                self.run(tid, CONT)
+        return self.stopped(None)
+
+    def detach(self, kill: bool = False):
+        self.halt()
+        if self.threads:
+            for addr in list(self.breakpoints):
+                self.remove_bp(addr)
+            if kill:
+                os.kill(self.pid, signal.SIGKILL)
+            for tid in self.threads.copy():
+                with suppress(ProcessLookupError):
+                    trace(DETACH, tid)
+                self.threads.discard(tid)
+
+    def request(self, req: dict):
+        match req["op"]:
+            case "regs":
+                return self.registers(req["tid"])
+            case "set_regs":
+                self.set_registers(req["tid"], req["values"])
+            case "read":
+                return self.memory(req["addr"], req["length"]).hex()
+            case "write":
+                self.write(req["addr"], bytes.fromhex(req["data"]))
+            case "images":
+                return self.images()
+            case "insert_bp":
+                self.insert_bp(req["addr"])
+            case "remove_bp":
+                self.remove_bp(req["addr"])
+            case "resume":
+                return self.resume(req["tid"], req["single"], req["only"])
+            case "poll":
+                return self.poll()
+            case "interrupt":
+                return self.stopped((min(self.threads), signal.SIGINT))
+            case "detach" | "kill":
+                self.detach(req["op"] == "kill")
+            case _:
+                raise ValueError("unknown debugger operation")
+
+
+def main():
+    target = None
+    try:
+        for line in sys.stdin:
+            try:
+                req = json.loads(line)
+                if target is None:
+                    if req["op"] != "attach":
+                        raise ValueError("expected attach")
+                    target = PtraceTarget(resolve_pid(req.get("pid"), req.get("bundle_id")))
+                    target.attach()
+                    result = {"pid": target.pid, "threads": sorted(target.threads)}
+                else:
+                    result = target.request(req)
+                print(json.dumps({"result": result}), flush=True)
+                if not target.threads:
+                    break
+            except (OSError, ValueError, LookupError, TypeError) as error:
+                print(json.dumps({"error": str(error)}), flush=True)
+                if not target or not target.threads:
+                    break
+    finally:
+        if target:
+            target.detach()
+
+
+if __name__ == "__main__":
+    main()

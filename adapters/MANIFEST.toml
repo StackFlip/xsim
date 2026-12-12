@@ -188,6 +188,11 @@ group = "display"
 sha256 = "3282cf4032e5bfc9c6a10aa7c24828e6e147d8dc6b2183c3b63c6eede6c4e9c3"
 
 [[files]]
+path = "display/web_inspector_sim.c"
+group = "display"
+sha256 = "89a62272bcf8d5f12e696d9c73e1c2fca2390ba5ddef2463426172426ba8e1e9"
+
+[[files]]
 path = "display/xpc_abi.h"
 group = "display"
 sha256 = "9a3f149174aebf874fc5ed67b8145e86add8bd71e7e1d32c388b9601bdc15b90"

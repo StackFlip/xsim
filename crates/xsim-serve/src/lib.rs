@@ -32,6 +32,7 @@ pub mod mcp;
 pub mod opus_ogg;
 #[forbid(unsafe_code)]
 pub mod server;
+pub mod web_inspector;
 #[forbid(unsafe_code)]
 pub mod websocket;
 

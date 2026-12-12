@@ -544,3 +544,103 @@ fn assert_lldb_config_when_booted() {
     assert!(cfg.stdout.contains("gdb-remote 127.0.0.1:2158"));
     assert!(fs::remove_dir_all(&root).is_ok());
 }
+
+#[test]
+fn debugserver_target_selection_and_limits() {
+    use xsim_simctl::SimctlCommand;
+    use xsim_simctl::gdb_stub::{DebugServerAction, parse_debugserver};
+    let parse = |words: &str| {
+        parse_debugserver(
+            &words
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
+    };
+    for (args, limit) in [
+        ("serve booted", 64),
+        ("serve booted --pid 42", 0),
+        ("serve booted --bundle-id app.test", 0),
+        ("serve booted --max-packets 0", 0),
+        ("serve booted --max-packets 3 --pid 42", 3),
+    ] {
+        assert!(
+            matches!(parse(args), Ok(SimctlCommand::DebugServer{action:DebugServerAction::Serve{max_packets,..}}) if max_packets==limit)
+        );
+    }
+    assert!(matches!(
+        parse("probe booted --pid 42"),
+        Ok(SimctlCommand::DebugServer {
+            action: DebugServerAction::Probe { pid: Some(42), .. }
+        })
+    ));
+    for args in [
+        "probe booted --bundle-id",
+        "serve booted --pid 0",
+        "serve booted --pid 1 --bundle-id app.test",
+        "probe booted --max-packets 1",
+    ] {
+        assert!(parse(args).is_err());
+    }
+}
+
+#[test]
+fn x86_register_schema_xml_threads_and_memory() {
+    let mut target = RspTargetState::new(123, DebugArch::X86_64);
+    assert!(
+        target
+            .handle_command("qHostInfo")
+            .starts_with("triple:7838365f36342d6170706c652d696f73;")
+    );
+    assert!(
+        target
+            .handle_command("qRegisterInfo11")
+            .contains("bitsize:32;offset:136;")
+    );
+    let xml = target.handle_command("qXfer:features:read:target.xml:0,fff");
+    assert_eq!(xml.matches("<reg ").count(), 24);
+    assert_eq!(
+        target.handle_command("qXfer:features:read:target.xml:1,4"),
+        "m?xml"
+    );
+    assert_eq!(
+        target.handle_command("qXfer:libraries-svr4:read::0,1"),
+        "m<"
+    );
+    assert_eq!(
+        target.handle_command("P10=1234567812345678;thread:1;"),
+        "OK"
+    );
+    assert_eq!(target.handle_command("p10"), "1234567812345678");
+    let regs = target.handle_command("g");
+    assert_eq!(regs.len(), 328);
+    assert_eq!(target.handle_command(&format!("G{regs}")), "OK");
+    for invalid in ["G00", "P11=dead", "Hgff", "M100,2:00", "p18"] {
+        assert!(target.handle_command(invalid).starts_with('E'));
+    }
+    assert_eq!(target.handle_command("vCont?"), "vCont;c;s");
+    assert!(target.handle_command("vCont;s:1").starts_with("T05"));
+    assert_eq!(target.handle_command("D"), "OK");
+}
+
+#[test]
+fn unlimited_session_checksums_binary_escaping_and_detach() -> Result<(), Box<dyn std::error::Error>>
+{
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    let worker = thread::spawn(move || {
+        let mut target = RspTargetState::new(42, DebugArch::X86_64);
+        target.write_memory_slice(0x4000, b"#$}*\xff");
+        accept_and_serve_rsp(&listener, &mut target, 0)
+    });
+    client.write_all(b"$?#ff")?;
+    for cmd in ["QStartNoAckMode", "x4000,5", "D"] {
+        client.write_all(&encode_rsp_packet(cmd))?;
+    }
+    let mut raw = Vec::new();
+    client.read_to_end(&mut raw)?;
+    assert!(raw.starts_with(b"-+$OK#9a$}\x03}\x04}]}\x0a\xff"));
+    assert!(raw.ends_with(b"$OK#9a"));
+    assert_eq!(worker.join().ok().and_then(Result::ok), Some(3));
+    Ok(())
+}
