@@ -558,6 +558,23 @@ class RuntimeUnitTests(unittest.TestCase):
             staged = self._assert_ondemand_job(self._stage(root, "present") / job)
             self.assertEqual(staged["MachServices"], services)
 
+    def test_widget_locale_lookup_available_for_template_capture_and_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime_root, _, _ = self._stage_fixture(root)
+            label = "com.apple.localizationswitcherd"
+            name = f"{label}.plist"
+            self.assertFalse((self._stage(root, "missing") / "config/jobs" / name).exists())
+            daemon = runtime_root / "System/Library/LaunchDaemons" / name
+            services = {label: True}
+            daemon.write_bytes(plistlib.dumps({"Label": label, "MachServices": services, "KeepAlive": True}))
+            staged = self._stage(root, "present")
+            job = self._assert_ondemand_job(staged / "config/jobs" / name)
+            self.assertEqual(job["MachServices"], services)
+            self.assertFalse((staged / "deferred-config/jobs" / name).exists())
+            cold = self._stage(root, "cold", device_unmigrated=True)
+            self.assertEqual(self._assert_ondemand_job(cold / "config/jobs" / name)["MachServices"], services)
+
     def test_appctl_can_modify_trust_anchors(self) -> None:
         self.assertIs(prepare_runtime.APPCTL_ENTITLEMENTS["modify-anchor-certificates"], True)
         for key in (
@@ -1333,7 +1350,9 @@ class RuntimeUnitTests(unittest.TestCase):
         )
         return rr, cs, manifest
 
-    def _stage(self, root: Path, name: str, host_tz: str | None = None) -> Path:
+    def _stage(
+        self, root: Path, name: str, host_tz: str | None = None, *, device_unmigrated: bool = False
+    ) -> Path:
         rr, cs, manifest = self._stage_fixture(root)
         sess = root / name
         sess.mkdir()
@@ -1347,6 +1366,7 @@ class RuntimeUnitTests(unittest.TestCase):
             dyld_cache_darwin=None,
             debug_logs=False,
             host_tz=host_tz,
+            device_unmigrated=device_unmigrated,
         )
         return sess
 
@@ -1951,6 +1971,17 @@ class RuntimeUnitTests(unittest.TestCase):
                         f"banned lab token {token!r} found in {path.relative_to(REPO_ROOT)}",
                     )
 
+    def test_initial_locale_matches_simctl_and_preserves_saved_preferences(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            prefs = data / "Library/Preferences/.GlobalPreferences.plist"
+            in_container_boot.ensure_device_data(data)
+            self.assertEqual(plistlib.loads(prefs.read_bytes()), {"AppleLocale": "en_US", "AppleLanguages": ["en-US"]})
+            custom = plistlib.dumps({"AppleLanguages": ["fr-FR"], "AppleLocale": "fr_FR", "Other": True})
+            prefs.write_bytes(custom)
+            in_container_boot.ensure_device_data(data)
+            self.assertEqual(prefs.read_bytes(), custom)
+
     def test_lsd_db_dir_stays_non_world_writable_after_device_data_setup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)
@@ -2222,6 +2253,62 @@ int main(void) {
 
 
 class BootTimelineTests(unittest.TestCase):
+    def test_guest_exec_and_migration_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "dserver.log"
+            log.write_text(
+                "[100ms] execve expand /overlay/sbin/launchd_sim -> /ios-mount/sbin/launchd_sim, ret 0\n"
+                "[110ms] execve expand /overlay/usr/libexec/lsd -> /ios-mount/usr/libexec/lsd, ret 2\n"
+                "[120ms] execve expand /overlay/usr/libexec/lsd -> /ios-mount/usr/libexec/lsd, ret 0\n"
+                "[125ms] launching SpringBoard\n"
+                "[130ms] Starting services: _LSDReadService\n"
+                "[140ms] [SystemShell] checkIn(first): (waits for migration:YES)\n"
+                "[150ms] #LSDatabaseBuilder Seeding database with UID: 1000\n"
+                "[160ms] LSDatabaseBuilder: posting LSNotificationDatabaseSeedingComplete for UID 1000\n"
+                "[170ms] [SystemShell] checkIn(first): complete\n"
+                "[180ms] Error obtaining remote object proxy, service named com.apple.localizationswitcherd\n"
+                "[190ms] Reloading extension: widget descriptors that do not match current locale token: nil\n"
+                "[200ms] Reloading extension: widget descriptors that do not match current locale token: nil\n"
+                "[210ms] [Migration] Reaping snapshots for reasons: language change\n"
+                "[220ms] [DataStore] Dynamic descriptors have exceeded expiration interval '28800'\n"
+                "[230ms] XSIM_SB_DYING exit_code=139\n"
+            )
+            events = profile_boot_timeline.log_events(log, {}, [])
+            self.assertEqual(
+                [(e.name, e.elapsed_ms) for e in events],
+                [
+                    ("launch launchd_sim", 100),
+                    ("launch lsd", 120),
+                    ("launch SpringBoard", 125),
+                    ("SpringBoard first check-in started", 140),
+                    ("LaunchServices seeding started", 150),
+                    ("LaunchServices seeding complete", 160),
+                    ("SpringBoard first check-in complete", 170),
+                    ("localizationswitcherd lookup failed", 180),
+                    ("widget descriptor reload (missing locale token)", 190),
+                    ("PosterBoard discarding snapshots (language change)", 210),
+                    ("PosterBoard dynamic descriptors expired", 220),
+                    ("SpringBoard exited", 230),
+                ],
+            )
+
+    def test_inaccessible_server_log_preserves_readable_timings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "boot-phases.json").write_text('{"phases_ms":{"first_frame_ms":100}}')
+            (root / "dserver.log").write_text("[20ms] launch daemon com.apple.lsd\n")
+            original = Path.is_file
+
+            def restricted(path: Path) -> bool:
+                if "prefix" in path.parts:
+                    raise PermissionError
+                return original(path)
+
+            with mock.patch.object(Path, "is_file", restricted):
+                report = profile_boot_timeline.profile_session(root)
+            self.assertEqual(report["first_frame_ms"], 100)
+            self.assertEqual(report["milestones"][0]["name"], "launch com.apple.lsd")
+
     def test_session_clocks_and_phase_durations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2288,6 +2375,14 @@ class BootTimelineTests(unittest.TestCase):
             self.assertEqual(report["largest_phases"][0], {"name": "first_frame", "duration_ms": 610})
             command = [sys.executable, RUNTIME_DIR / "profile_boot_timeline.py", "--session-dir", root]
             self.assertEqual(json.loads(subprocess.check_output([*command, "--json"])), report)
+            self.assertIsNone(report["boot_cli_ms"])
+            measured = json.loads(subprocess.check_output([*command, "--boot-cli-ms", "940.5", "--json"]))
+            self.assertEqual(measured["boot_cli_ms"], 940.5)
+            for name in ("first_frame", "home_ui_seen", "wallpaper_seen", "home_ready"):
+                self.assertEqual(measured[name + "_ms"], by_name[name])
+            self.assertEqual(measured["milestones"], rows)
+            invalid = subprocess.run([*command, "--boot-cli-ms", "nan"], capture_output=True)
+            self.assertEqual(invalid.returncode, 2)
             self.assertIn("Largest phases  first_frame 610.00 ms", subprocess.check_output(command, text=True))
 
     def test_frame_ring_has_no_first_frame_timestamp(self) -> None:
@@ -2335,6 +2430,7 @@ class BootTimelineTests(unittest.TestCase):
                 (root / "boot-phases.json").write_text(content)
                 report = profile_boot_timeline.profile_session(root)
                 self.assertTrue(report["warnings"])
+                self.assertIsNone(report["home_ready_ms"])
                 first, second = report["milestones"]
                 self.assertEqual(first["name"], "XSIM_LSD_LOAD_VALID (invalid)")
                 self.assertEqual(first["unix_ms"], 1700000000100)

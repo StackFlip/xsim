@@ -17,9 +17,12 @@ from typing import Any
 
 LOAD = re.compile(r"\bXSIM_(?:SPRINGBOARD|LSD|INSTALLD)_LOAD_VALID\b")
 EXECUTABLE = re.compile(r"\bXSIM_EXECUTABLE_PATH\b.*?\bpath=(.+)")
+EXEC_EXPAND = re.compile(r"\bexecve expand /.+? -> (/.+?), ret 0\s*$")
 LAUNCH = re.compile(
     r"\b(?:launch(?:ed|ing)?|spawn(?:ed|ing)?|exec(?:ve|uting)?|start(?:ed|ing)?)\b"
-    r"[ :=]+(?:daemon |job |process )?(?:label=|path=)?[\"']?(?:/[^\s]+/)?([\w.-]+)",
+    r"[ :=]+(?:(?:daemon |job |process )(?:label=|path=)?|label=|path=|"
+    r"(?=[\"']?(?:/|com\.apple\.|[\w.-]+[\"']?\s*$)))"
+    r"[\"']?(?:/[^\s]+/)?([\w.-]+)",
     re.I,
 )
 STAMP = re.compile(r"^\s*\[?([0-9]{1,13}(?:\.\d{1,9})?)(ms|s)?(?:\]|\s)")
@@ -27,6 +30,7 @@ ISO = re.compile(r"^\[?(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d
 OFFSET = re.compile(r"\b(elapsed_ms|t_ms|mono_ms|monotonic_ms|mono_ns)=(\d+(?:\.\d+)?)\b")
 MAX_LOG_LINE = 65536
 MAX_EVENTS_PER_LOG = 256
+HOME_MILESTONES = ("first_frame", "home_ui_seen", "wallpaper_seen", "home_ready")
 
 
 @dataclass
@@ -99,7 +103,7 @@ def phase_events(data: dict[str, Any], warnings: list[str]) -> list[Milestone]:
     if launch is None and duration is not None:
         launch = previous + duration
     phase("total_in_container_launch", launch)
-    for name in ("first_frame", "home_ui_seen", "wallpaper_seen", "home_ready"):
+    for name in HOME_MILESTONES:
         phase(name, phases.get(name + "_ms"))
     if raw.get("deferred_rc", 0) != 0:
         warnings.append(f"Deferred job bootstrap failed (rc={raw['deferred_rc']})")
@@ -141,11 +145,31 @@ def timestamp(line: str, data: dict[str, Any]) -> tuple[float | None, float | No
 
 
 def marker(line: str, path: Path) -> str | None:
+    if "Reaping snapshots for reasons: language change" in line:
+        return "PosterBoard discarding snapshots (language change)"
+    if "[Migration] Data store migration not needed" in line:
+        return "PosterBoard migration skipped"
+    if "Dynamic descriptors have exceeded expiration interval" in line:
+        return "PosterBoard dynamic descriptors expired"
+    if "Error obtaining remote object proxy" in line and "com.apple.localizationswitcherd" in line:
+        return "localizationswitcherd lookup failed"
+    if "Reloading extension:" in line and "do not match current locale token: nil" in line:
+        return "widget descriptor reload (missing locale token)"
+    if "#LSDatabaseBuilder Seeding database" in line:
+        return "LaunchServices seeding started"
+    if "posting LSNotificationDatabaseSeedingComplete" in line:
+        return "LaunchServices seeding complete"
+    if "[SystemShell] checkIn(first): (waits for migration:" in line:
+        return "SpringBoard first check-in started"
+    if "[SystemShell] checkIn(first): complete" in line:
+        return "SpringBoard first check-in complete"
+    if "XSIM_SB_DYING" in line:
+        return "SpringBoard exited"
     if match := LOAD.search(line):
         if re.search(r"\bvalid=(?:0|false)\b", line):
             return match[0] + " (invalid)"
         return match[0]
-    if match := EXECUTABLE.search(line):
+    if match := EXEC_EXPAND.search(line) or EXECUTABLE.search(line):
         name = Path(match[1].strip()).name
         return "launch " + name if name else None
     if match := LAUNCH.search(line):
@@ -221,14 +245,19 @@ def frame_event(session: Path, data: dict[str, Any], warnings: list[str]) -> Mil
     return None
 
 
-def profile_session(session_dir: Path) -> dict[str, Any]:
+def profile_session(session_dir: Path, *, boot_cli_ms: float | None = None) -> dict[str, Any]:
     if not session_dir.is_dir():
         raise ValueError(f"Missing session directory {session_dir}")
     warnings: list[str] = []
     data = read_object(session_dir / "boot-phases.json", warnings)
     events = phase_events(data, warnings)
     dserver = session_dir / "prefix/private/var/log/dserver.log"
-    if not dserver.is_file() and (session_dir / "dserver.log").is_file():
+    # Rootless containers can restrict traversal of prefix/. Let log_events report the failure.
+    try:
+        nested_log = dserver.is_file()
+    except PermissionError:
+        nested_log = False
+    if not nested_log and (session_dir / "dserver.log").is_file():
         dserver = session_dir / "dserver.log"
     for path in (dserver, *sorted((session_dir / "logs").glob("*.log"))):
         events.extend(log_events(path, data, warnings))
@@ -238,8 +267,12 @@ def profile_session(session_dir: Path) -> dict[str, Any]:
     phases = [e for e in events if e.duration_ms is not None]
     largest = sorted(phases, key=lambda e: e.duration_ms or 0, reverse=True)[:3]
     profile = data.get("boot_profile")
+    # The host command and container have different start times. Never infer CLI latency from a frame.
+    elapsed = {event.name: event.elapsed_ms for event in phases}
     return {
         "boot_profile": profile if isinstance(profile, str) else None,
+        "boot_cli_ms": number(boot_cli_ms),
+        **{name + "_ms": elapsed.get(name) for name in HOME_MILESTONES},
         "milestones": [asdict(e) for e in events],
         "largest_phases": [{"name": e.name, "duration_ms": e.duration_ms} for e in largest],
         "warnings": warnings,
@@ -248,6 +281,8 @@ def profile_session(session_dir: Path) -> dict[str, Any]:
 
 def format_table(report: dict[str, Any]) -> str:
     lines = [f"{'Elapsed ms':>12} {'Phase ms':>11}  {'Source':<22}  Milestone"]
+    if report.get("boot_cli_ms") is not None:
+        lines.insert(0, f"Host boot command  {report['boot_cli_ms']:.2f} ms")
     for event in report["milestones"]:
         elapsed, duration = event["elapsed_ms"], event["duration_ms"]
         when = f"{elapsed:.2f}" if elapsed is not None else "-"
@@ -265,10 +300,13 @@ def format_table(report: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session-dir", required=True, type=Path)
+    parser.add_argument("--boot-cli-ms", type=float, help="Separately measured host boot command duration in ms")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
-        report = profile_session(args.session_dir)
+        if args.boot_cli_ms is not None and number(args.boot_cli_ms) is None:
+            parser.error("Invalid host boot duration")
+        report = profile_session(args.session_dir, boot_cli_ms=args.boot_cli_ms)
     except (ValueError, OSError) as exc:
         print(exc, file=sys.stderr)
         return 1

@@ -375,7 +375,9 @@ def ensure_device_data(data_dir: Path) -> None:
     ensure_networking_writable_dirs(data_dir)
     prefs_dir = data_dir / "Library/Preferences"
     prefs_dir.mkdir(parents=True, exist_ok=True)
-    assistant_plists: tuple[tuple[str, dict[str, object]], ...] = (
+    defaults: tuple[tuple[str, dict[str, object]], ...] = (
+        # Match simctl's initial locale before PosterBoard builds its first gallery.
+        (".GlobalPreferences.plist", {"AppleLocale": "en_US", "AppleLanguages": ["en-US"]}),
         (
             "com.apple.assistant.support.plist",
             {
@@ -395,7 +397,7 @@ def ensure_device_data(data_dir: Path) -> None:
             {"ApplicationAccessibilityEnabled": True, "AccessibilityEnabled": True},
         ),
     )
-    for filename, payload in assistant_plists:
+    for filename, payload in defaults:
         plist_path = prefs_dir / filename
         if not plist_path.exists():
             plist_path.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_BINARY))
@@ -724,7 +726,8 @@ def stage_boot_configurations(
         deferred_list.extend(FULL_DEFERRED_SYMLINK_JOBS)
         for label in FULL_ONDEMAND_EAGER_JOBS:
             write_ondemand_job(config_jobs, label)
-        for label in FULL_OPTIONAL_ONDEMAND_JOBS:
+        # chronod needs a locale token both to cache and to reuse widget descriptors.
+        for label in (*FULL_OPTIONAL_ONDEMAND_JOBS, "com.apple.localizationswitcherd"):
             if (runtime_root / "System/Library/LaunchDaemons" / f"{label}.plist").is_file():
                 write_ondemand_job(config_jobs, label)
         sound_daemon = "com.apple.audio.systemsoundserver-simd"
