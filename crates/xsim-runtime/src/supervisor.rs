@@ -1136,6 +1136,29 @@ mod tests {
     }
 
     #[test]
+    fn default_admission_policy_admits_adaptive_8_gib_containers_on_large_hosts() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let state = temp_state_dir("adaptive8g");
+        let sup = FleetSupervisor::new(&state, HostAdmissionPolicy::default())
+            .with_meminfo_override(MemInfoSnapshot {
+                total_bytes: 16 * GIB,
+                available_bytes: 13 * GIB,
+                swap_total_bytes: 0,
+                swap_free_bytes: 0,
+            });
+        let mut req = LeaseRequest::new("D1", "h1", LeaseOwnerKind::Simctl);
+        req.requested_memory_bytes = 8 * GIB;
+        req.requires_gpu = false;
+        let guard = sup.acquire_lease(&req).unwrap();
+        let mut second = LeaseRequest::new("D2", "h2", LeaseOwnerKind::Simctl);
+        second.requested_memory_bytes = 8 * GIB;
+        second.requires_gpu = false;
+        assert!(sup.acquire_lease(&second).is_ok());
+        drop(guard);
+        assert!(fs::remove_dir_all(&state).is_ok());
+    }
+
+    #[test]
     fn preserves_symlinks_and_permissions_and_rejects_missing_snapshot() {
         use std::os::unix::fs::PermissionsExt as _;
         let state = temp_state_dir("snap");

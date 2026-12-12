@@ -789,15 +789,37 @@ fn wait_for_prewarm_settle(
     let boot_phases = layout.session_dir.join("boot-phases.json");
     let def_deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < def_deadline {
-        if fs::read_to_string(&boot_phases).is_ok_and(|s| {
-            s.contains("\"deferred_jobs_ms\"") || s.contains("\"deferred_jobs\": []")
-        }) {
+        if fs::read_to_string(&boot_phases).is_ok_and(|s| deferred_jobs_settled(&s)) {
             break;
         }
         thread::sleep(Duration::from_millis(100));
     }
-    thread::sleep(Duration::from_secs(2));
+    bounded_prewarm_final_check(&boot_phases, &record.socket_dir.join("serve.sock"));
     Ok(())
+}
+
+/// Upper bound for the post-deferred-jobs readiness confirmation.
+const PREWARM_FINAL_CHECK_MAX: Duration = Duration::from_millis(200);
+
+/// `boot-phases.json` reports deferred daemons loaded (`deferred_rc`) or none were staged.
+fn deferred_jobs_settled(boot_phases_json: &str) -> bool {
+    boot_phases_json.contains("\"deferred_rc\"")
+        || boot_phases_json.contains("\"deferred_jobs_ms\"")
+        || boot_phases_json.contains("\"deferred_jobs\": []")
+}
+
+/// Wait at most [`PREWARM_FINAL_CHECK_MAX`] for `deferred_rc` plus at least one streamed frame.
+fn bounded_prewarm_final_check(boot_phases: &Path, serve_sock: &Path) {
+    let deadline = Instant::now() + PREWARM_FINAL_CHECK_MAX;
+    loop {
+        let deferred_done =
+            fs::read_to_string(boot_phases).is_ok_and(|s| deferred_jobs_settled(&s));
+        let frames_seen = probe_serve_health(serve_sock).is_some_and(|h| h.frames_received >= 1);
+        if (deferred_done && frames_seen) || Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
@@ -1993,5 +2015,29 @@ mod tests {
         srv_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         drop(srv_thread.join());
         assert!(fs::remove_dir_all(&root).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod prewarm_settle_tests {
+    use super::*;
+
+    #[test]
+    fn deferred_settled_detects_rc_and_empty_job_lists() {
+        assert!(deferred_jobs_settled(
+            "{\"phases_ms\": {\"deferred_rc\": 0}}"
+        ));
+        assert!(deferred_jobs_settled("{\"deferred_jobs\": []}"));
+        assert!(!deferred_jobs_settled("{\"deferred_jobs\": [\"a\"]}"));
+    }
+
+    #[test]
+    fn final_check_is_bounded_when_nothing_is_ready() {
+        let start = Instant::now();
+        bounded_prewarm_final_check(
+            Path::new("/nonexistent/boot-phases.json"),
+            Path::new("/nonexistent/serve.sock"),
+        );
+        assert!(start.elapsed() < Duration::from_millis(900));
     }
 }

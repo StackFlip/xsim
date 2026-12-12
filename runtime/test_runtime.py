@@ -579,9 +579,7 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertNotIn("DYLD_SHARED_REGION", bp_full["Bootstrap"]["Child"])
             self.assertIn("DYLD_INSERT_LIBRARIES", bp_full["Bootstrap"]["Self"])
             self.assertNotIn("OS_ACTIVITY_MODE", bp_full["Bootstrap"]["Child"])
-            self.assertFalse((sess_full / "config/jobs/com.apple.chronod.plist").is_symlink())
             self.assertFalse((sess_full / "config/jobs/com.apple.fontservicesd.plist").is_symlink())
-            self.assertTrue((sess_full / "config/jobs/com.apple.chronod.plist").is_file())
             self.assertTrue((sess_full / "config/jobs/com.apple.fontservicesd.plist").is_file())
             self.assertTrue((sess_full / "config/jobs/com.apple.logd.plist").is_file())
             self.assertFalse((sess_full / "deferred-config/jobs/com.apple.logd.plist").exists())
@@ -596,10 +594,14 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertIs(ondemand_pl["RunAtLoad"], False)
                 self.assertNotIn("KeepAlive", ondemand_pl)
                 self.assertNotIn("StartInterval", ondemand_pl)
-                if ondemand_label in ("com.apple.locationd", "com.apple.navd", "com.apple.sleepd"):
+                if ondemand_label == "com.apple.sleepd":
                     self.assertEqual(ondemand_pl["MachServices"], {f"{ondemand_label}.service": True})
             self.assertFalse((sess_full / "config/jobs/com.apple.dmd.plist").exists())
-            self.assertFalse((sess_full / "deferred-config/jobs/com.apple.chronod.plist").exists())
+            for deferred_label in ("com.apple.locationd", "com.apple.navd"):
+                self.assertTrue((sess_full / f"deferred-config/jobs/{deferred_label}.plist").is_symlink())
+                self.assertFalse((sess_full / f"config/jobs/{deferred_label}.plist").exists())
+            self.assertFalse((sess_full / "config/jobs/com.apple.chronod.plist").exists())
+            self.assertTrue((sess_full / "deferred-config/jobs/com.apple.chronod.plist").is_file())
             self.assertFalse((sess_full / "deferred-config/jobs/com.apple.fontservicesd.plist").exists())
             self.assertTrue((sess_full / "deferred-config/jobs/com.apple.dmd.plist").is_symlink())
             deferred_full = staged_full["deferred_jobs"]
@@ -609,6 +611,8 @@ class RuntimeUnitTests(unittest.TestCase):
                 len(in_container_boot.DEFERRED_SYMLINK_JOBS) + len(in_container_boot.FULL_DEFERRED_SYMLINK_JOBS),
             )
             for deferred_entry in (sess_full / "deferred-config/jobs").iterdir():
+                if deferred_entry.name == "com.apple.chronod.plist":
+                    continue  # debug_logs=True rewrites chronod with log capture paths
                 self.assertTrue(deferred_entry.is_symlink(), deferred_entry.name)
             self.assertTrue((sess_full / "deferred-config/jobs/com.apple.tccd.plist").is_symlink())
             self.assertFalse((sess_full / "config/jobs/com.apple.tccd.plist").exists())
@@ -655,7 +659,7 @@ class RuntimeUnitTests(unittest.TestCase):
                     home_ready_exists=False,
                     home_seen_at=10.0,
                     wallpaper_seen_at=12.0,
-                    now_mono=14.0,
+                    now_mono=12.0 + in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S - 0.1,
                 )
             )
             self.assertTrue(
@@ -1055,6 +1059,163 @@ class RuntimeUnitTests(unittest.TestCase):
                 dyld_cache_dir=Path("/tmp/dc"),
                 build_dyld_cache=True,
             )
+
+    def _stage_fixture(self, root: Path) -> tuple[Path, Path, dict]:
+        """Create (once per `root`) a minimal RuntimeRoot/CoreSim tree; return `(rr, cs, manifest)`."""
+        rr = root / "prepared/RuntimeRoot"
+        cs = root / "coresim"
+        manifest = {
+            "runtime_version": "26.5",
+            "runtime_build": "23F77",
+            "coresim": {
+                "device_profile_rel": "dt/Contents/Resources/profile.plist",
+                "device_type_name": "iPhone 17e",
+            },
+        }
+        if rr.exists():
+            return rr, cs, manifest
+        daemons = rr / "System/Library/LaunchDaemons"
+        angels = rr / "System/Library/LaunchAngels"
+        daemons.mkdir(parents=True)
+        angels.mkdir(parents=True)
+        labels = (
+            *in_container_boot.REWRITTEN_BASE_JOBS,
+            *in_container_boot.CORE_SYMLINK_JOBS,
+            *in_container_boot.DEFERRED_SYMLINK_JOBS,
+            *in_container_boot.FULL_ONLY_SYMLINK_JOBS,
+            "com.apple.logd",
+        )
+        for label in labels:
+            payload = {"Label": label, "Program": f"/usr/libexec/{label}", "RunAtLoad": True}
+            (daemons / f"{label}.plist").write_bytes(plistlib.dumps(payload))
+        for label in in_container_boot.UI_JOBS:
+            parent_dir = angels if label == "com.apple.SpringBoard" else daemons
+            (parent_dir / f"{label}.plist").write_bytes(
+                plistlib.dumps({"Label": label, "ProgramArguments": [f"/usr/libexec/{label}"]})
+            )
+        res = cs / "dt/Contents/Resources"
+        res.mkdir(parents=True)
+        (res / "profile.plist").write_bytes(
+            plistlib.dumps(
+                {
+                    "name": "iPhone 17e",
+                    "mainScreenWidth": 1170,
+                    "mainScreenHeight": 2532,
+                    "mainScreenScale": 3,
+                    "modelIdentifier": "iPhone18,5",
+                }
+            )
+        )
+        return rr, cs, manifest
+
+    def _stage(self, root: Path, name: str, host_tz: str | None = None) -> Path:
+        rr, cs, manifest = self._stage_fixture(root)
+        sess = root / name
+        sess.mkdir()
+        in_container_boot.stage_boot_configurations(
+            session_dir=sess,
+            runtime_root=rr,
+            coresim_root=cs,
+            manifest=manifest,
+            udid="43b7326b-fa62-45de-8bdf-7836e1d245ca",
+            boot_profile="full",
+            dyld_cache_darwin=None,
+            debug_logs=False,
+            host_tz=host_tz,
+        )
+        return sess
+
+    def test_chronod_locationd_navd_start_deferred_not_on_demand_eager(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("XSIM_CAPTURE_UI_DAEMON_LOGS", None)
+            sess = self._stage(Path(tmp), "full")
+            for label in ("com.apple.chronod", "com.apple.locationd", "com.apple.navd"):
+                self.assertTrue((sess / f"deferred-config/jobs/{label}.plist").is_symlink(), label)
+                self.assertFalse((sess / f"config/jobs/{label}.plist").exists(), label)
+            self.assertEqual(in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S, 0.5)
+
+    def test_capture_ui_daemon_logs_rewrites_three_daemons(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "1"}):
+                sess = self._stage(root, "capture")
+            logs = "/Volumes/SystemRoot/var/lib/xsim/session/logs"
+            for label, jobs in (
+                ("com.apple.iconservices.iconservicesagent", "config/jobs"),
+                ("com.apple.PosterBoard", "config/jobs"),
+                ("com.apple.chronod", "deferred-config/jobs"),
+            ):
+                path = sess / jobs / f"{label}.plist"
+                self.assertTrue(path.is_file() and not path.is_symlink(), label)
+                job = plistlib.loads(path.read_bytes())
+                self.assertEqual(job["StandardOutPath"], f"{logs}/{label}.stdout.log")
+                self.assertEqual(job["StandardErrorPath"], f"{logs}/{label}.stderr.log")
+                self.assertNotIn("OS_ACTIVITY_MODE", job["EnvironmentVariables"])
+                self.assertEqual(job["EnvironmentVariables"]["ACTIVITY_LOG_STDERR"], "1")
+            self.assertTrue((sess / "config/jobs/com.apple.systemstatusd.plist").is_symlink())
+            with mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "0"}):
+                quiet = self._stage(root, "quiet")
+            self.assertTrue((quiet / "config/jobs/com.apple.PosterBoard.plist").is_symlink())
+
+    def test_host_tz_validation_positive_and_negative(self) -> None:
+        for ok in ("UTC", "Europe/Paris", "Etc/GMT+5", "America/Argentina/Buenos_Aires"):
+            self.assertTrue(in_container_boot.is_valid_tz_name(ok), ok)
+        for bad in ("", "/etc/passwd", "../x", "a/../b", "a//b", "a/", "a b", "a.b", "Zürich", "A" * 65):
+            self.assertFalse(in_container_boot.is_valid_tz_name(bad), bad)
+        with tempfile.TemporaryDirectory() as tmp:
+            zi = Path(tmp)
+            (zi / "Europe").mkdir()
+            (zi / "Europe/Paris").write_bytes(b"TZif")
+            self.assertEqual(in_container_boot.resolve_host_tz("Europe/Paris", zi), ("Europe/Paris", None))
+            self.assertEqual(in_container_boot.resolve_host_tz(None, zi), ("UTC", None))
+            for bad in ("../../etc/passwd", "Mars/Olympus", "Europe/Paris;reboot"):
+                zone, warning = in_container_boot.resolve_host_tz(bad, zi)
+                self.assertEqual(zone, "UTC", bad)
+                self.assertIsNotNone(warning, bad)
+
+    def test_stage_timezone_links_localtime_and_replaces_stale_zone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            zi = root / "zoneinfo"
+            for zone in ("Europe/Paris", "Asia/Tokyo"):
+                (zi / zone).parent.mkdir(parents=True, exist_ok=True)
+                (zi / zone).write_bytes(f"TZif-{zone}".encode())
+            prefix = root / "prefix"
+            in_container_boot.stage_timezone(prefix, "Europe/Paris", zi)
+            target = "/var/db/timezone/zoneinfo/Europe/Paris"
+            for link in (prefix / "private/var/db/timezone/localtime", prefix / "private/etc/localtime"):
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(os.readlink(link), target)
+            copied = prefix / "private/var/db/timezone/zoneinfo/Europe/Paris"
+            self.assertEqual(copied.read_bytes(), b"TZif-Europe/Paris")
+            self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE((prefix / "private/var/db/timezone").stat().st_mode), 0o755)
+            in_container_boot.stage_timezone(prefix, "Asia/Tokyo", zi)
+            self.assertFalse((prefix / "private/var/db/timezone/zoneinfo/Europe").exists())
+            self.assertEqual(
+                os.readlink(prefix / "private/etc/localtime"), "/var/db/timezone/zoneinfo/Asia/Tokyo"
+            )
+
+    def test_host_tz_and_iosurface_diag_reach_guest_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"XSIM_IOSURFACE_DIAG": "1"}):
+                sess = self._stage(Path(tmp), "tz", host_tz="Europe/Paris")
+            bp = plistlib.loads((sess / "config/launchd_bootstrap.plist").read_bytes())
+            self.assertEqual(bp["Bootstrap"]["Child"]["TZ"], "Europe/Paris")
+            self.assertEqual(bp["Bootstrap"]["Self"]["TZ"], "Europe/Paris")
+            self.assertEqual(bp["Bootstrap"]["Child"]["XSIM_IOSURFACE_DIAG"], "1")
+            sess2 = self._stage(Path(tmp), "no-tz")
+            bp2 = plistlib.loads((sess2 / "config/launchd_bootstrap.plist").read_bytes())
+            self.assertNotIn("TZ", bp2["Bootstrap"]["Child"])
+        for diag in (False, True):
+            svcs = {
+                name: env_list
+                for name, _, _, env_list, _ in in_container_boot.build_host_services_spec(
+                    width=1170, height=2532, scale=3, refresh_centihz=6000, iosurface_diag=diag
+                )
+            }
+            self.assertEqual("XSIM_IOSURFACE_DIAG=1" in svcs["iosurface-remote-server"], diag)
+            self.assertNotIn("XSIM_IOSURFACE_DIAG=1", svcs["sfb-listener"])
 
     def test_display_host_services_frame_trace_opt_in(self) -> None:
         default_svcs = {

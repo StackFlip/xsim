@@ -366,14 +366,11 @@ void* __bsd_syscall_table[600] = {
         self.assertEqual(in_container_boot.FULL_EAGER_SYMLINK_JOBS, ())
         self.assertEqual(
             in_container_boot.FULL_ONDEMAND_EAGER_JOBS,
-            (
-                "com.apple.chronod",
-                "com.apple.fontservicesd",
-                "com.apple.locationd",
-                "com.apple.navd",
-                "com.apple.sleepd",
-            ),
+            ("com.apple.fontservicesd", "com.apple.sleepd"),
         )
+        for label in ("com.apple.chronod", "com.apple.locationd", "com.apple.navd"):
+            self.assertIn(label, in_container_boot.FULL_DEFERRED_SYMLINK_JOBS)
+            self.assertNotIn(label, in_container_boot.FULL_ONDEMAND_EAGER_JOBS)
         self.assertEqual(
             in_container_boot.FULL_OPTIONAL_ONDEMAND_JOBS,
             ("com.apple.usernotificationsd", "com.apple.logd"),

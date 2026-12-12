@@ -10,12 +10,14 @@ import copy
 import json
 import os
 import plistlib
+import re
 import shlex
 import shutil
 import signal
 import stat
 import struct
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Sequence
@@ -41,6 +43,58 @@ NETWORKING_L2_SYMLINK_JOBS = (
 )
 
 
+ZONEINFO_CONTAINER_DIR = Path("/usr/share/zoneinfo")
+FALLBACK_TZ = "UTC"
+_TZ_SEGMENT_RE = re.compile(r"[A-Za-z0-9_+-]+")
+
+
+def is_valid_tz_name(zone: str) -> bool:
+    """Return True for safe IANA names: <=64 ASCII bytes, no `..`, `/`-separated `[A-Za-z0-9_+-]+`."""
+    if not zone or len(zone) > 64 or not zone.isascii() or ".." in zone:
+        return False
+    return all(_TZ_SEGMENT_RE.fullmatch(seg) for seg in zone.split("/"))
+
+
+def resolve_host_tz(raw: str | None, zoneinfo_dir: Path = ZONEINFO_CONTAINER_DIR) -> tuple[str, str | None]:
+    """Validate `XSIM_HOST_TZ`; return `(zone, warning)`, falling back to `UTC` when invalid."""
+    zone = (raw or "").strip()
+    if not zone:
+        return FALLBACK_TZ, None
+    if not is_valid_tz_name(zone):
+        return FALLBACK_TZ, f"invalid XSIM_HOST_TZ {zone[:80]!r}; using {FALLBACK_TZ}"
+    if not (zoneinfo_dir / zone).is_file():
+        return FALLBACK_TZ, f"XSIM_HOST_TZ {zone!r} not in {zoneinfo_dir}; using {FALLBACK_TZ}"
+    return zone, None
+
+
+def stage_timezone(prefix: Path, zone: str, zoneinfo_dir: Path = ZONEINFO_CONTAINER_DIR) -> None:
+    """Copy `zone` into the prefix; link `/var/db/timezone/localtime` and `/etc/localtime` to it."""
+    tz_root = prefix / "private/var/db/timezone"
+    shutil.rmtree(tz_root / "zoneinfo", ignore_errors=True)
+    for dst in (tz_root / "zoneinfo" / zone, prefix / "usr/share/zoneinfo" / zone):
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(zoneinfo_dir / zone, dst)
+            os.chmod(dst, 0o644)
+    for link in (tz_root / "localtime", prefix / "private/etc/localtime"):
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.unlink(missing_ok=True)
+        link.symlink_to(f"/var/db/timezone/zoneinfo/{zone}")
+    uid, gid = os.geteuid(), os.getegid()
+    _ensure_owned_uid_gid(tz_root, uid or 1000, gid or 1000)
+    for dirpath, _dirs, _files in os.walk(tz_root):
+        os.chmod(dirpath, 0o755)
+
+
+def read_cgroup_memory_limit_bytes() -> int | None:
+    """Return the cgroup v2 memory ceiling in bytes, or `None` when unlimited/unknown."""
+    with contextlib.suppress(OSError):
+        raw = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        if raw.isdigit():
+            return int(raw)
+    return None
+
+
 def darwin_path(container_path: str) -> str:
     """Translate an absolute container path to its Darwin `/Volumes/SystemRoot` path."""
     if not container_path.startswith("/"):
@@ -48,61 +102,27 @@ def darwin_path(container_path: str) -> str:
     return f"/Volumes/SystemRoot{container_path}"
 
 
+def _account(name: str, uid: str, gecos: str, home: str, shell: str) -> tuple[str, str, dict[str, str]]:
+    """Build a `(name, uid, {passwd, master.passwd, group})` system account record."""
+    return (
+        name,
+        uid,
+        {
+            "passwd": f"{name}:*:{uid}:{uid}:{gecos}:{home}:{shell}",
+            "master.passwd": f"{name}:*:{uid}:{uid}::0:0:{gecos}:{home}:{shell}",
+            "group": f"{name}:*:{uid}:",
+        },
+    )
+
+
+_NOLOGIN = "/usr/bin/false"
 SYSTEM_ACCOUNTS: tuple[tuple[str, str, dict[str, str]], ...] = (
-    (
-        "xsim",
-        "1000",
-        {
-            "passwd": "xsim:*:1000:1000:Host service account:/home/xsim:/bin/bash",
-            "master.passwd": "xsim:*:1000:1000::0:0:Host service account:/home/xsim:/bin/bash",
-            "group": "xsim:*:1000:",
-        },
-    ),
-    (
-        "_iconservices",
-        "240",
-        {
-            "passwd": "_iconservices:*:240:240:IconServices:/var/empty:/usr/bin/false",
-            "master.passwd": "_iconservices:*:240:240::0:0:IconServices:/var/empty:/usr/bin/false",
-            "group": "_iconservices:*:240:",
-        },
-    ),
-    (
-        "_trustd",
-        "282",
-        {
-            "passwd": "_trustd:*:282:282:Trust Evaluation Agent:/var/empty:/usr/bin/false",
-            "master.passwd": "_trustd:*:282:282::0:0:Trust Evaluation Agent:/var/empty:/usr/bin/false",
-            "group": "_trustd:*:282:",
-        },
-    ),
-    (
-        "_securityd",
-        "64",
-        {
-            "passwd": "_securityd:*:64:64:securityd:/var/empty:/usr/bin/false",
-            "master.passwd": "_securityd:*:64:64::0:0:securityd:/var/empty:/usr/bin/false",
-            "group": "_securityd:*:64:",
-        },
-    ),
-    (
-        "_distnote",
-        "241",
-        {
-            "passwd": "_distnote:*:241:241:DistNote:/var/empty:/usr/bin/false",
-            "master.passwd": "_distnote:*:241:241::0:0:DistNote:/var/empty:/usr/bin/false",
-            "group": "_distnote:*:241:",
-        },
-    ),
-    (
-        "_locationd",
-        "205",
-        {
-            "passwd": "_locationd:*:205:205:Location Services:/var/db/locationd:/usr/bin/false",
-            "master.passwd": "_locationd:*:205:205::0:0:Location Services:/var/db/locationd:/usr/bin/false",
-            "group": "_locationd:*:205:",
-        },
-    ),
+    _account("xsim", "1000", "Host service account", "/home/xsim", "/bin/bash"),
+    _account("_iconservices", "240", "IconServices", "/var/empty", _NOLOGIN),
+    _account("_trustd", "282", "Trust Evaluation Agent", "/var/empty", _NOLOGIN),
+    _account("_securityd", "64", "securityd", "/var/empty", _NOLOGIN),
+    _account("_distnote", "241", "DistNote", "/var/empty", _NOLOGIN),
+    _account("_locationd", "205", "Location Services", "/var/db/locationd", _NOLOGIN),
 )
 
 REWRITTEN_BASE_JOBS = (
@@ -157,11 +177,15 @@ FULL_ONLY_SYMLINK_JOBS = (
 FULL_EAGER_SYMLINK_JOBS = ()
 
 FULL_ONDEMAND_EAGER_JOBS = (
-    "com.apple.chronod",
     "com.apple.fontservicesd",
-    "com.apple.locationd",
-    "com.apple.navd",
     "com.apple.sleepd",
+)
+
+# Daemons logged under `logs/` with `--debug-logs` or `XSIM_CAPTURE_UI_DAEMON_LOGS=1`.
+CAPTURE_LOG_JOBS = (
+    "com.apple.iconservices.iconservicesagent",
+    "com.apple.PosterBoard",
+    "com.apple.chronod",
 )
 
 FULL_OPTIONAL_ONDEMAND_JOBS = (
@@ -460,6 +484,7 @@ def build_base_environment(
     host_home_darwin: str,
     udid: str,
     dyld_cache_darwin: str | None,
+    host_tz: str | None = None,
 ) -> dict[str, str]:
     """Construct CoreSimulator-parity base simulator environment dictionary."""
     overlay_darwin = darwin_path(CONTAINER_OVERLAY_MOUNT)
@@ -499,6 +524,8 @@ def build_base_environment(
         "SIMULATOR_RUNTIME_VERSION": str(manifest.get("runtime_version", "")),
         "SIMULATOR_RUNTIME_BUILD_VERSION": str(manifest.get("runtime_build", "")),
     }
+    if host_tz:
+        env["TZ"] = host_tz
     if dyld_cache_darwin:
         env["DYLD_SHARED_CACHE_DIR"] = dyld_cache_darwin
         env["DYLD_SHARED_REGION"] = "use"
@@ -555,6 +582,7 @@ def stage_boot_configurations(
     metal_enabled: bool = False,
     metal_target_prog: str = "",
     device_unmigrated: bool = False,
+    host_tz: str | None = None,
 ) -> dict[str, object]:
     """Generate `config/`, `ui-config/`, and optional `deferred-config/` job plists."""
     session_darwin = darwin_path(CONTAINER_SESSION_MOUNT)
@@ -572,7 +600,9 @@ def stage_boot_configurations(
         host_home_darwin=host_home_darwin,
         udid=udid,
         dyld_cache_darwin=dyld_cache_darwin,
+        host_tz=host_tz,
     )
+    capture_ui_logs = debug_logs or os.environ.get("XSIM_CAPTURE_UI_DAEMON_LOGS") == "1"
 
     dylibs = (*SIM_BRIDGE_DYLIBS, METAL_SIM_BRIDGE_DYLIB) if metal_enabled else SIM_BRIDGE_DYLIBS
     sim_inject_paths = [f"/Volumes/SystemRoot/usr/local/libexec/xsim/sim-bridge/{name}" for name in dylibs]
@@ -620,6 +650,8 @@ def stage_boot_configurations(
             "DYLD_INSERT_LIBRARIES": sim_inject,
             "XSIM_RUNTIME_HOST_INIT": "0",
         }
+    if os.environ.get("XSIM_IOSURFACE_DIAG") == "1":
+        child_env["XSIM_IOSURFACE_DIAG"] = "1"
     if debug_logs:
         self_env["ACTIVITY_LOG_STDERR"] = "1"
         child_env["ACTIVITY_LOG_STDERR"] = "1"
@@ -633,7 +665,9 @@ def stage_boot_configurations(
         extra_env: dict[str, str],
         *,
         ondemand: bool = False,
+        capture: bool = False,
     ) -> None:
+        verbose = debug_logs or capture
         src = resolve_job_plist(runtime_root, label)
         job = copy.deepcopy(plistlib.loads(src.read_bytes()))
         if job.get("Label") != label:
@@ -649,7 +683,7 @@ def stage_boot_configurations(
             job.pop("StartInterval", None)
         merged = {**job.get("EnvironmentVariables", {}), **child_env, **extra_env}
         merged.pop("OS_ACTIVITY_DT_MODE", None)
-        if debug_logs:
+        if verbose:
             merged.pop("OS_ACTIVITY_MODE", None)
             merged["ACTIVITY_LOG_STDERR"] = "1"
             merged["OBJC_PRINT_EXCEPTIONS"] = "YES"
@@ -743,6 +777,15 @@ def stage_boot_configurations(
             write_symlink_job(deferred_jobs, label)
     for label in base_symlinks:
         write_symlink_job(config_jobs, label)
+    if capture_ui_logs:
+        for label in CAPTURE_LOG_JOBS:
+            for jobs_dir in (config_jobs, deferred_jobs):
+                existing = jobs_dir / f"{label}.plist"
+                if not (existing.is_symlink() or existing.is_file()):
+                    continue
+                ondemand = not existing.is_symlink()  # regular files here are cold-boot on-demand jobs
+                existing.unlink()
+                write_rewritten_job(jobs_dir, label, {}, ondemand=ondemand, capture=True)
 
     configd_host_plist = {
         "Label": CONFIGD_HOST_ADAPTER_LABEL,
@@ -831,6 +874,7 @@ def stage_boot_configurations(
         "self_env": self_env,
         "child_env": child_env,
         "deferred_jobs": deferred_list,
+        "capture_ui_logs": capture_ui_logs,
     }
 
 
@@ -916,6 +960,7 @@ def build_host_services_spec(
     debug_logs: bool = False,
     frame_trace: bool = False,
     disable_shm_ring: bool = False,
+    iosurface_diag: bool = False,
 ) -> list[tuple[str, str, str, list[str], list[str]]]:
     """Build `(name, label, ready_marker, env_list, argv)` tuples for display/Metal host services."""
     display_bin = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
@@ -945,6 +990,7 @@ def build_host_services_spec(
                 f"DYLD_LIBRARY_PATH={display_bin}",
                 "XSIM_HOST_XPC_STRING_WIRE=1",
                 "XSIM_IOSURFACE_QUIET=1",
+                *(["XSIM_IOSURFACE_DIAG=1"] if iosurface_diag else []),
                 "DYLD_INSERT_LIBRARIES="
                 + ":".join(
                     f"{display_bin}/{lib}"
@@ -1052,70 +1098,6 @@ def build_host_services_spec(
             )
         )
     return services
-
-
-def start_host_services(
-    *,
-    prefix: Path,
-    logs_dir: Path,
-    logs_darwin: str,
-    width: int,
-    height: int,
-    scale: int,
-    refresh_centihz: int,
-    metal_socket_container: str | None = None,
-    debug_logs: bool = False,
-) -> dict[str, float]:
-    """Start `iosurface-remote-server`, `sfb-listener`, `indigo-input-bridge`, and optional `metal-sim-server`."""
-    display_bin = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
-    launchctl_ctx = f"{display_bin}/launchctl-context"
-    services = build_host_services_spec(
-        width=width,
-        height=height,
-        scale=scale,
-        refresh_centihz=refresh_centihz,
-        metal_socket_container=metal_socket_container,
-        debug_logs=debug_logs,
-        frame_trace=os.environ.get("XSIM_FRAME_TRACE") == "1",
-        disable_shm_ring=os.environ.get("XSIM_DISABLE_SHM_RING") == "1",
-    )
-
-    timings: dict[str, float] = {}
-
-    def _submit_and_wait(name: str, label: str, marker: str, env_list: list[str], cmd_args: list[str]) -> float:
-        t0 = time.monotonic()
-        log_path = logs_dir / f"{name}.log"
-        log_path.unlink(missing_ok=True)
-        darwin_log = f"{logs_darwin}/{name}.log"
-        res = run_darling(
-            prefix,
-            "shell",
-            launchctl_ctx,
-            "submit",
-            "-l",
-            label,
-            "-o",
-            darwin_log,
-            "-e",
-            darwin_log,
-            "--",
-            "/usr/bin/env",
-            *env_list,
-            *cmd_args,
-            check=False,
-        )
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"Failed to submit {name} (rc={res.returncode}): stdout={res.stdout!r} stderr={res.stderr!r}"
-            )
-        wait_for_log_marker(log_path, marker, timeout=20.0)
-        return round((time.monotonic() - t0) * 1000.0, 2)
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(services)) as pool:
-        futs = {pool.submit(_submit_and_wait, *svc): svc[0] for svc in services}
-        for fut in futs:
-            timings[futs[fut]] = fut.result()
-    return timings
 
 
 def build_host_and_parent_batch_script(
@@ -1298,7 +1280,7 @@ def _shm_has_full_wallpaper(
     return non_black_frac >= 0.85 and colorful_frac >= 0.30
 
 
-DEFERRED_WALLPAPER_SETTLE_DELAY_S = 2.8
+DEFERRED_WALLPAPER_SETTLE_DELAY_S = 0.5
 
 
 def _should_trigger_deferred_jobs(
@@ -1374,12 +1356,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         udid = str(uuid.uuid4())
     id_path.write_text(json.dumps({"device_udid": udid}, indent=2) + "\n")
 
+    host_tz, tz_warning = resolve_host_tz(os.environ.get("XSIM_HOST_TZ"))
+    if tz_warning:
+        print(f"[xsim-boot] warning: {tz_warning}", file=sys.stderr, flush=True)
+
     # 1. Start L2 mDNS bridge in parallel with prefix/device/job staging
     mdns_proc: subprocess.Popen[bytes] | None = None
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as mdns_pool:
         mdns_fut = mdns_pool.submit(start_mdns_bridge, socket_dir, logs_dir)
         accounts_updated = ensure_prefix_accounts(prefix)
         ensure_device_data(data_dir)
+        try:
+            stage_timezone(prefix, host_tz)
+        except OSError as exc:
+            print(f"[xsim-boot] warning: staging timezone {host_tz!r} failed: {exc}", file=sys.stderr, flush=True)
         device_unmigrated = not (data_dir / "Library/Preferences/com.apple.migration.plist").is_file()
         staged = stage_boot_configurations(
             session_dir=session_dir,
@@ -1393,6 +1383,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             metal_enabled=metal_enabled,
             metal_target_prog=args.metal_target_prog,
             device_unmigrated=device_unmigrated,
+            host_tz=host_tz,
         )
         device_owned_stamp = data_dir / ".xsim-owned"
         if not device_owned_stamp.exists():
@@ -1430,11 +1421,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if os.environ.get("XSIM_FRAME_TRACE") == "1"
             else None
         )
-        mdns_sock_darwin = (
-            f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock"
-            if mdns_proc is not None
-            else None
-        )
+        mdns_sock_darwin = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock" if mdns_proc is not None else None
         phases["mdns_link_ms"] = 0.0
 
         self_env = staged["self_env"]
@@ -1451,6 +1438,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             debug_logs=args.debug_logs,
             frame_trace=os.environ.get("XSIM_FRAME_TRACE") == "1",
             disable_shm_ring=os.environ.get("XSIM_DISABLE_SHM_RING") == "1",
+            iosurface_diag=os.environ.get("XSIM_IOSURFACE_DIAG") == "1",
         )
         for svc_name, _, _, _, _ in services:
             (logs_dir / f"{svc_name}.log").unlink(missing_ok=True)
@@ -1526,23 +1514,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         phases["total_in_container_launch_ms"] = round((time.monotonic() - t_start) * 1000.0, 2)
 
         phases_file = session_dir / "boot-phases.json"
-        phases_file.write_text(
-            json.dumps(
-                {
-                    "boot_profile": args.boot_profile,
-                    "metal_enabled": metal_enabled,
-                    "networking_l2": mdns_proc is not None,
-                    "icons_cache_owned": icons_cache_owned,
-                    "accounts_updated": accounts_updated,
-                    "phases_ms": phases,
-                    "host_services_ms": host_svc_timings,
-                    "deferred_jobs": staged["deferred_jobs"],
-                },
-                indent=2,
-            )
-            + "\n"
-        )
-        os.chmod(phases_file, 0o644)
+        memory_limit_bytes = read_cgroup_memory_limit_bytes()
+
+        def write_boot_phases() -> None:
+            payload = {
+                "boot_profile": args.boot_profile,
+                "metal_enabled": metal_enabled,
+                "networking_l2": mdns_proc is not None,
+                "icons_cache_owned": icons_cache_owned,
+                "accounts_updated": accounts_updated,
+                "host_tz": host_tz,
+                "memory_limit_bytes": memory_limit_bytes,
+                "phases_ms": phases,
+                "host_services_ms": host_svc_timings,
+                "deferred_jobs": staged["deferred_jobs"],
+            }
+            phases_file.write_text(json.dumps(payload, indent=2) + "\n")
+            os.chmod(phases_file, 0o644)
+
+        write_boot_phases()
+
+        def mark_phase(key: str) -> None:
+            if key not in phases:
+                phases[key] = round((time.monotonic() - t_start) * 1000.0, 2)
+                write_boot_phases()
+
         print("XSIM_BOOT_DISPATCHED", json.dumps(phases), flush=True)
 
         stopping = False
@@ -1564,10 +1560,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         while not stopping:
             if not home_ready_written or not deferred_loaded:
                 home_ready_exists = home_ready_marker.is_file()
-                if home_seen_at is None and (
-                    home_ready_exists or _shm_has_home_ui(shm_path, cache=shm_ratio_cache)
-                ):
+                if "first_frame_ms" not in phases and _sample_shm_ratios(shm_path, cache=shm_ratio_cache) is not None:
+                    mark_phase("first_frame_ms")
+                if home_seen_at is None and (home_ready_exists or _shm_has_home_ui(shm_path, cache=shm_ratio_cache)):
                     home_seen_at = time.monotonic()
+                    mark_phase("home_ui_seen_ms")
                 if (
                     not home_ready_exists
                     and home_seen_at is not None
@@ -1576,6 +1573,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     and _shm_has_full_wallpaper(shm_path, cache=shm_ratio_cache)
                 ):
                     wallpaper_seen_at = time.monotonic()
+                    mark_phase("wallpaper_seen_ms")
                 now_mono = time.monotonic()
                 should_trigger = _should_trigger_deferred_jobs(
                     boot_profile=str(args.boot_profile),
@@ -1590,6 +1588,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         if not home_ready_exists:
                             with contextlib.suppress(OSError):
                                 home_ready_marker.write_text("1\n")
+                        mark_phase("home_ready_ms")
                     if not deferred_loaded:
                         deferred_loaded = True
                         t_def = time.monotonic()
@@ -1616,23 +1615,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         )
                         phases["deferred_jobs_ms"] = round((time.monotonic() - t_def) * 1000.0, 2)
                         phases["deferred_rc"] = res_def.returncode
-                        phases_file.write_text(
-                            json.dumps(
-                                {
-                                    "boot_profile": args.boot_profile,
-                                    "metal_enabled": metal_enabled,
-                                    "networking_l2": mdns_proc is not None,
-                                    "icons_cache_owned": icons_cache_owned,
-                                    "accounts_updated": accounts_updated,
-                                    "phases_ms": phases,
-                                    "host_services_ms": host_svc_timings,
-                                    "deferred_jobs": staged["deferred_jobs"],
-                                },
-                                indent=2,
-                            )
-                            + "\n"
-                        )
-                        os.chmod(phases_file, 0o644)
+                        write_boot_phases()
             time.sleep(0.5 if (home_ready_written and deferred_loaded) else 0.1)
 
         with contextlib.suppress(subprocess.TimeoutExpired):

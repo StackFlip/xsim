@@ -16,12 +16,13 @@ use xsim_core::env::XsimPaths;
 use xsim_core::oci_pin::OciImagePin;
 use xsim_runtime::jetsam::read_proc_start_ticks;
 use xsim_runtime::manifest::{
-    ContainerLaunchOptions, ContainerSeccompPosture, write_seccomp_profile,
+    ContainerLaunchOptions, ContainerSeccompPosture, GuestDiagnostics, write_seccomp_profile,
 };
 use xsim_runtime::supervisor::{
     FleetSupervisor, HostAdmissionPolicy, LeaseOwnerKind, LeaseRequest, ResetPolicy,
     read_json_file, write_json_atomic,
 };
+use xsim_runtime::tz::{is_valid_timezone_name, resolve_host_timezone};
 use xsim_runtime::{
     CONTAINER_SESSION_MOUNT, ContainerEngine, DiscoveredRuntime, EMBEDDED_IN_CONTAINER_BOOT_PY,
     PreparedSessionLaunch, SpawnEnv, build_exec_spawn_argv_with_env,
@@ -921,6 +922,50 @@ fn frame_trace_enabled(env_vars: &BTreeMap<String, String>) -> bool {
         .is_some_and(|v| v.trim() == "1")
 }
 
+fn env_flag_is_one(env_vars: &BTreeMap<String, String>, key: &str) -> bool {
+    env_vars.get(key).is_some_and(|v| v.trim() == "1")
+}
+
+fn warn_stderr(msg: &str) {
+    drop(std::io::stderr().write_all(format!("xsim: {msg}\n").as_bytes()));
+}
+
+/// Pick the validated host timezone: explicit `XSIM_HOST_TZ` override, else auto-detected.
+fn host_tz_from_env(env_vars: &BTreeMap<String, String>) -> String {
+    if let Some(raw) = env_vars.get("XSIM_HOST_TZ") {
+        let zone = raw.trim();
+        if is_valid_timezone_name(zone) {
+            return zone.to_owned();
+        }
+        warn_stderr(&format!("ignoring invalid XSIM_HOST_TZ {zone:?}"));
+    }
+    let (zone, warning) = resolve_host_timezone(env_vars.get("TZ").map(String::as_str));
+    if let Some(msg) = warning {
+        warn_stderr(&msg);
+    }
+    zone
+}
+
+/// Parse `XSIM_CONTAINER_MEMORY_BYTES` (preferred) or `XSIM_CONTAINER_MEMORY_MB` overrides.
+fn container_memory_override(env_vars: &BTreeMap<String, String>) -> Result<Option<u64>, String> {
+    if let Some(raw) = env_vars.get("XSIM_CONTAINER_MEMORY_BYTES") {
+        return raw
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("invalid XSIM_CONTAINER_MEMORY_BYTES `{raw}`"));
+    }
+    let Some(raw) = env_vars.get("XSIM_CONTAINER_MEMORY_MB") else {
+        return Ok(None);
+    };
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|mb| mb.checked_mul(1024 * 1024))
+        .map(Some)
+        .ok_or_else(|| format!("invalid XSIM_CONTAINER_MEMORY_MB `{raw}`"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SharedGpudRegistryEntry {
     key: String,
@@ -1628,8 +1673,16 @@ fn build_detached_run_argv(
         refresh_centihz: refresh_centihz_from_env(env_vars),
         boot_profile,
         frame_trace: frame_trace_enabled(env_vars),
+        host_tz: Some(host_tz_from_env(env_vars)),
+        diagnostics: GuestDiagnostics {
+            iosurface_diag: env_flag_is_one(env_vars, "XSIM_IOSURFACE_DIAG"),
+            capture_ui_daemon_logs: env_flag_is_one(env_vars, "XSIM_CAPTURE_UI_DAEMON_LOGS"),
+        },
     };
     let mut opts = ContainerLaunchOptions::for_engine(engine);
+    if let Some(memory) = container_memory_override(env_vars)? {
+        opts.resources = opts.resources.clone().with_memory_limit(memory);
+    }
     if engine == ContainerEngine::Podman {
         let seccomp_path = write_seccomp_profile(&layout.session_dir)?;
         opts.isolation.seccomp = ContainerSeccompPosture::CustomProfile(seccomp_path);
@@ -3733,5 +3786,72 @@ mod tests {
         assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_CHROOT"]));
         assert!(!argv.iter().any(|a| a.contains("unconfined")));
         assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn build_detached_run_argv_wires_tz_memory_and_diag_env() {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-tz-{}", now_nanos()));
+        let udid = "44444444-5555-4666-8777-888888888888";
+        let (paths, runtime, _device) = make_synthetic_boot_inputs(&root, udid);
+        let layout = device_layout(&paths, udid);
+        let boot_script = layout.session_dir.join("in_container_boot.py");
+        let sock_dir = root.join("sock");
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::write(&boot_script, "#!/usr/bin/env python3\n").unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("XSIM_HOST_TZ".to_owned(), "Asia/Tokyo".to_owned());
+        env.insert("XSIM_CONTAINER_MEMORY_MB".to_owned(), "3072".to_owned());
+        env.insert("XSIM_IOSURFACE_DIAG".to_owned(), "1".to_owned());
+        env.insert("XSIM_CAPTURE_UI_DAEMON_LOGS".to_owned(), "1".to_owned());
+        let build = |env: &BTreeMap<String, String>| {
+            build_detached_run_argv(
+                &layout,
+                &runtime,
+                udid,
+                "sim-test",
+                &sock_dir,
+                &boot_script,
+                ContainerEngine::Docker,
+                env,
+            )
+        };
+        let (_, argv) = build(&env).unwrap();
+        for kv in [
+            "XSIM_HOST_TZ=Asia/Tokyo",
+            "XSIM_IOSURFACE_DIAG=1",
+            "XSIM_CAPTURE_UI_DAEMON_LOGS=1",
+        ] {
+            assert!(argv.windows(2).any(|w| w == ["-e", kv]), "{kv}");
+        }
+        let mem = 3072_u64 * 1024 * 1024;
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--memory", &format!("{mem}b")])
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--memory-swap", &format!("{mem}b")])
+        );
+        let res = format!("{}b", mem / 4 * 3);
+        assert!(argv.windows(2).any(|w| w == ["--memory-reservation", &res]));
+        env.insert("XSIM_CONTAINER_MEMORY_BYTES".to_owned(), "1024".to_owned());
+        assert!(build(&env).unwrap_err().contains("below minimum"));
+        env.insert("XSIM_CONTAINER_MEMORY_BYTES".to_owned(), "lots".to_owned());
+        assert!(
+            build(&env)
+                .unwrap_err()
+                .contains("XSIM_CONTAINER_MEMORY_BYTES")
+        );
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn invalid_host_tz_override_is_never_forwarded() {
+        let mut env = BTreeMap::new();
+        env.insert("XSIM_HOST_TZ".to_owned(), "../../etc/passwd".to_owned());
+        let zone = host_tz_from_env(&env);
+        assert!(is_valid_timezone_name(&zone));
+        assert_ne!(zone, "../../etc/passwd");
     }
 }

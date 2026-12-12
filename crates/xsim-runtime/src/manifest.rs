@@ -30,6 +30,53 @@ pub const DEFAULT_CONTAINER_PIDS_LIMIT: u32 = 8_192;
 pub const DEFAULT_CONTAINER_BLKIO_WEIGHT: u16 = 500;
 /// Minimum valid memory ceiling (`256 MiB`).
 const MIN_CONTAINER_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+
+/// Parse `MemTotal:` from `/proc/meminfo` contents into bytes.
+#[must_use]
+pub fn parse_proc_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+    let mut parts = line.split_whitespace();
+    let value: u64 = parts.next()?.parse().ok()?;
+    let multiplier = match parts.next() {
+        Some(unit) if unit.eq_ignore_ascii_case("kb") => 1024,
+        None => 1,
+        Some(_) => return None,
+    };
+    value.checked_mul(multiplier)
+}
+
+/// Read the host's total physical RAM from `/proc/meminfo`, when available.
+#[must_use]
+pub fn detect_host_total_memory_bytes() -> Option<u64> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    parse_proc_meminfo_total_bytes(&text)
+}
+
+/// Pick `(memory_limit, memory_reservation)` bytes for one device container from host RAM.
+///
+/// `>= 16 GiB` gets `(8, 6)` GiB, `12..16 GiB` gets `(6, 4)`, `8..12 GiB` gets `(4, 3)`, and
+/// smaller hosts get half of RAM (at least `2 GiB`). Unknown RAM keeps the `4/3 GiB` defaults.
+#[must_use]
+pub fn adaptive_container_memory_caps(host_total_ram: Option<u64>) -> (u64, u64) {
+    let Some(host) = host_total_ram else {
+        return (
+            DEFAULT_CONTAINER_MEMORY_BYTES,
+            DEFAULT_CONTAINER_MEMORY_RESERVATION_BYTES,
+        );
+    };
+    match host {
+        h if h >= 16 * GIB => (8 * GIB, 6 * GIB),
+        h if h >= 12 * GIB => (6 * GIB, 4 * GIB),
+        h if h >= 8 * GIB => (4 * GIB, 3 * GIB),
+        h => {
+            let mem = (2 * GIB).max(h / 2).max(MIN_CONTAINER_MEMORY_BYTES);
+            let reservation = (1536 * MIB).max(mem / 4 * 3).min(mem);
+            (mem, reservation)
+        }
+    }
+}
 /// Minimum valid `/dev/shm` size (`64 MiB`).
 const MIN_CONTAINER_SHM_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -498,6 +545,21 @@ impl Default for ContainerResourceCaps {
 }
 
 impl ContainerResourceCaps {
+    /// Return caps with `memory_bytes`, swap pinned equal (no swap), and `reservation` applied.
+    #[must_use]
+    pub fn with_memory(mut self, memory_bytes: u64, reservation_bytes: u64) -> Self {
+        self.memory_bytes = memory_bytes;
+        self.memory_swap_bytes = Some(memory_bytes);
+        self.memory_reservation_bytes = Some(reservation_bytes.min(memory_bytes));
+        self
+    }
+
+    /// Return caps with an explicit memory ceiling and a `3/4` reservation.
+    #[must_use]
+    pub fn with_memory_limit(self, memory_bytes: u64) -> Self {
+        self.with_memory(memory_bytes, memory_bytes / 4 * 3)
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.memory_bytes < MIN_CONTAINER_MEMORY_BYTES {
             return Err(format!(
@@ -569,13 +631,29 @@ impl ContainerLaunchOptions {
     /// whether the caller's Linux cgroup delegates the `io`/`blkio` controller.
     #[must_use]
     pub fn for_engine(engine: ContainerEngine) -> Self {
-        Self::for_engine_with_io_controller(engine, current_cgroup_has_io_controller())
+        Self::for_engine_with_host_specs(
+            engine,
+            current_cgroup_has_io_controller(),
+            detect_host_total_memory_bytes(),
+        )
     }
 
-    /// Construct default options with explicit host `io`/`blkio` delegation knowledge.
+    /// Construct default options with explicit host `io`/`blkio` delegation knowledge and the
+    /// deterministic low-RAM fallback memory caps (`4 GiB` / `3 GiB`).
     #[must_use]
     pub fn for_engine_with_io_controller(engine: ContainerEngine, io_controller: bool) -> Self {
-        let mut resources = ContainerResourceCaps::default();
+        Self::for_engine_with_host_specs(engine, io_controller, None)
+    }
+
+    /// Construct default options from explicit host `io` delegation and total RAM knowledge.
+    #[must_use]
+    pub fn for_engine_with_host_specs(
+        engine: ContainerEngine,
+        io_controller: bool,
+        host_total_ram: Option<u64>,
+    ) -> Self {
+        let (memory, reservation) = adaptive_container_memory_caps(host_total_ram);
+        let mut resources = ContainerResourceCaps::default().with_memory(memory, reservation);
         if engine == ContainerEngine::Podman && !io_controller {
             resources.blkio_weight = None;
         }
@@ -1052,6 +1130,19 @@ pub struct PreparedSessionLaunch {
     pub refresh_centihz: u32,
     pub boot_profile: String,
     pub frame_trace: bool,
+    /// Validated host IANA timezone forwarded as `XSIM_HOST_TZ`.
+    pub host_tz: Option<String>,
+    /// Opt-in guest diagnostics forwarded to the in-container boot script.
+    pub diagnostics: GuestDiagnostics,
+}
+
+/// Opt-in guest diagnostic switches forwarded as environment variables.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GuestDiagnostics {
+    /// Forward `XSIM_IOSURFACE_DIAG=1`.
+    pub iosurface_diag: bool,
+    /// Forward `XSIM_CAPTURE_UI_DAEMON_LOGS=1`.
+    pub capture_ui_daemon_logs: bool,
 }
 
 impl PreparedSessionLaunch {
@@ -1252,6 +1343,7 @@ impl PreparedSessionLaunch {
             argv.push("-e".to_owned());
             argv.push("XSIM_FRAME_TRACE=1".to_owned());
         }
+        self.push_optional_env_vars(argv);
         if let Some(ro_sha) = &self.manifest.ro_hash_index_sha256
             && !ro_sha.is_empty()
             && self
@@ -1265,6 +1357,27 @@ impl PreparedSessionLaunch {
             ));
             argv.push("-e".to_owned());
             argv.push(format!("XSIM_RO_HASH_INDEX_SHA={ro_sha}"));
+        }
+    }
+
+    fn push_optional_env_vars(&self, argv: &mut Vec<String>) {
+        let mut extra: Vec<String> = Vec::new();
+        if let Some(zone) = self
+            .host_tz
+            .as_deref()
+            .filter(|z| crate::tz::is_valid_timezone_name(z))
+        {
+            extra.push(format!("XSIM_HOST_TZ={zone}"));
+        }
+        if self.diagnostics.iosurface_diag {
+            extra.push("XSIM_IOSURFACE_DIAG=1".to_owned());
+        }
+        if self.diagnostics.capture_ui_daemon_logs {
+            extra.push("XSIM_CAPTURE_UI_DAEMON_LOGS=1".to_owned());
+        }
+        for kv in extra {
+            argv.push("-e".to_owned());
+            argv.push(kv);
         }
     }
 
@@ -1552,6 +1665,8 @@ mod tests {
             refresh_centihz: 12000,
             boot_profile: "fast".to_owned(),
             frame_trace: false,
+            host_tz: None,
+            diagnostics: GuestDiagnostics::default(),
         }
     }
 
@@ -1564,9 +1679,12 @@ mod tests {
         assert!(argv.windows(2).any(|w| w == ["--shm-size", "2g"]));
         assert!(argv.windows(2).any(|w| w == ["--pids-limit", "8192"]));
         assert!(argv.windows(2).any(|w| w == ["--cpus", "4.000"]));
+        let memory = ContainerLaunchOptions::for_engine(ContainerEngine::Podman)
+            .resources
+            .memory_bytes;
         assert!(
             argv.windows(2)
-                .any(|w| w == ["--memory", &format!("{DEFAULT_CONTAINER_MEMORY_BYTES}b")])
+                .any(|w| w == ["--memory", &format!("{memory}b")])
         );
         assert!(!argv.iter().any(|a| a == "seccomp=unconfined"));
     }
@@ -1947,5 +2065,124 @@ mod tests {
         assert!(cgroup_supports_io_controller(&proc_cg, &cg_mount));
 
         assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn parses_proc_meminfo_total() {
+        let text = "MemTotal:       16384000 kB\nMemFree:  1 kB\n";
+        assert_eq!(
+            parse_proc_meminfo_total_bytes(text),
+            Some(16_384_000 * 1024)
+        );
+        assert_eq!(parse_proc_meminfo_total_bytes("MemFree: 1 kB\n"), None);
+        assert_eq!(parse_proc_meminfo_total_bytes("MemTotal: abc kB\n"), None);
+        assert_eq!(parse_proc_meminfo_total_bytes("MemTotal: 5 MB\n"), None);
+        assert_eq!(parse_proc_meminfo_total_bytes(""), None);
+    }
+
+    #[test]
+    fn adaptive_memory_caps_cover_all_tiers() {
+        assert_eq!(adaptive_container_memory_caps(None), (4 * GIB, 3 * GIB));
+        assert_eq!(
+            adaptive_container_memory_caps(Some(64 * GIB)),
+            (8 * GIB, 6 * GIB)
+        );
+        assert_eq!(
+            adaptive_container_memory_caps(Some(16 * GIB)),
+            (8 * GIB, 6 * GIB)
+        );
+        assert_eq!(
+            adaptive_container_memory_caps(Some(16 * GIB - 1)),
+            (6 * GIB, 4 * GIB)
+        );
+        assert_eq!(
+            adaptive_container_memory_caps(Some(12 * GIB)),
+            (6 * GIB, 4 * GIB)
+        );
+        assert_eq!(
+            adaptive_container_memory_caps(Some(12 * GIB - 1)),
+            (4 * GIB, 3 * GIB)
+        );
+        assert_eq!(
+            adaptive_container_memory_caps(Some(8 * GIB)),
+            (4 * GIB, 3 * GIB)
+        );
+        assert_eq!(
+            adaptive_container_memory_caps(Some(8 * GIB - 1)),
+            (4 * GIB - 1, (4 * GIB - 1) / 4 * 3)
+        );
+    }
+
+    #[test]
+    fn adaptive_memory_caps_scale_down_on_small_hosts() {
+        assert_eq!(
+            adaptive_container_memory_caps(Some(6 * GIB)),
+            (3 * GIB, 2304 * MIB)
+        );
+        assert_eq!(
+            adaptive_container_memory_caps(Some(2 * GIB)),
+            (2 * GIB, 1536 * MIB)
+        );
+        assert_eq!(
+            adaptive_container_memory_caps(Some(GIB)),
+            (2 * GIB, 1536 * MIB)
+        );
+        assert_eq!(
+            adaptive_container_memory_caps(Some(0)),
+            (2 * GIB, 1536 * MIB)
+        );
+    }
+
+    #[test]
+    fn launch_options_apply_host_specs_to_cgroup_flags() {
+        let big = ContainerLaunchOptions::for_engine_with_host_specs(
+            ContainerEngine::Docker,
+            true,
+            Some(32 * GIB),
+        );
+        assert_eq!(big.resources.memory_bytes, 8 * GIB);
+        assert_eq!(big.resources.memory_swap_bytes, Some(8 * GIB));
+        assert_eq!(big.resources.memory_reservation_bytes, Some(6 * GIB));
+        let (_, argv) = sample_launch(ContainerEngine::Docker)
+            .to_detached_run_argv_with_options(&big)
+            .unwrap();
+        assert!(argv.windows(2).any(|w| w == ["--memory", "8589934592b"]));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--memory-reservation", "6442450944b"])
+        );
+        let fallback =
+            ContainerLaunchOptions::for_engine_with_io_controller(ContainerEngine::Docker, true);
+        assert_eq!(
+            fallback.resources.memory_bytes,
+            DEFAULT_CONTAINER_MEMORY_BYTES
+        );
+        let limited = ContainerResourceCaps::default().with_memory_limit(GIB);
+        assert_eq!(limited.memory_swap_bytes, Some(GIB));
+        assert_eq!(limited.memory_reservation_bytes, Some(GIB / 4 * 3));
+        assert!(limited.validate().is_ok());
+    }
+
+    #[test]
+    fn forwards_host_tz_and_diag_env_only_when_valid() {
+        let mut launch = sample_launch(ContainerEngine::Podman);
+        let (_, argv) = launch.to_detached_run_argv().unwrap();
+        assert!(!argv.iter().any(|a| a.starts_with("XSIM_HOST_TZ=")));
+        launch.host_tz = Some("Europe/Paris".to_owned());
+        launch.diagnostics = GuestDiagnostics {
+            iosurface_diag: true,
+            capture_ui_daemon_logs: true,
+        };
+        let (_, argv) = launch.to_detached_run_argv().unwrap();
+        for kv in [
+            "XSIM_HOST_TZ=Europe/Paris",
+            "XSIM_IOSURFACE_DIAG=1",
+            "XSIM_CAPTURE_UI_DAEMON_LOGS=1",
+        ] {
+            assert!(argv.windows(2).any(|w| w == ["-e", kv]), "{kv}");
+        }
+        launch.host_tz = Some("../../etc/passwd".to_owned());
+        let (_, argv) = launch.to_detached_run_argv().unwrap();
+        assert!(!argv.iter().any(|a| a.starts_with("XSIM_HOST_TZ=")));
     }
 }
