@@ -5,7 +5,7 @@ milestone = "xsim-wave6.29"
 [[files]]
 path = "display/a11y_host_sim.c"
 group = "display"
-sha256 = "8f34b7ab8080241ca6716e863c76013b2683ccb8ec360f6bea80ef365bed92dc"
+sha256 = "c50b17c0de4cafacb8eb330e806c517a15c0ec9ed47a587c4c8d7be8d13a57f3"
 
 [[files]]
 path = "display/apple_image.h"

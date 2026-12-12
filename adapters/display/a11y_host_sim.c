@@ -49,7 +49,7 @@ extern int pthread_cond_timedwait(void *, void *, const Timespec *);
 
 enum {
     MaxDepth = 64, MaxVisited = 4096, MaxNodes = 2048, MaxCandidates = 256,
-    MaxPages = 64, MaxLine = 16384, MaxText = 4096, MaxReply = 16 * 1024 * 1024,
+    MaxPages = 64, MaxLine = 16384, MaxText = 4096, MaxReply = 8 * 1024 * 1024,
     MaxEdges = 16384, MainTimeout = 3, ConnectAttempts = 5,
     DarwinEintr = 4, DarwinSocketLevel = 0xffff, DarwinNoSigpipe = 0x1022
 };
@@ -68,9 +68,150 @@ static void *message;
 static void *stret;
 #endif
 static Id (*cls)(const char *);
-static Sel (*sel)(const char *);
+static const char *(*object_name)(Id);
 static void *(*pool_push)(void);
 static void (*pool_pop)(void *);
+
+#define SELECTORS(X) \
+    X(JSONObjectWithData_options_error, "JSONObjectWithData:options:error:") \
+    X(UTF8String, "UTF8String") \
+    X(_accessibilityFrontMostApplication, "_accessibilityFrontMostApplication") \
+    X(_webProcessIdentifier, "_webProcessIdentifier") \
+    X(accessibilityChildren, "accessibilityChildren") \
+    X(accessibilityElementAtIndex, "accessibilityElementAtIndex:") \
+    X(accessibilityElementCount, "accessibilityElementCount") \
+    X(accessibilityElements, "accessibilityElements") \
+    X(accessibilityElementsHidden, "accessibilityElementsHidden") \
+    X(accessibilityFrame, "accessibilityFrame") \
+    X(accessibilityHint, "accessibilityHint") \
+    X(accessibilityIdentifier, "accessibilityIdentifier") \
+    X(accessibilityLabel, "accessibilityLabel") \
+    X(accessibilityRootObjectWrapper, "accessibilityRootObjectWrapper") \
+    X(accessibilityTraits, "accessibilityTraits") \
+    X(accessibilityValue, "accessibilityValue") \
+    X(addObject, "addObject:") \
+    X(array, "array") \
+    X(allObjects, "allObjects") \
+    X(allWindowsIncludingInternalWindows_onlyVisibleWindows, "allWindowsIncludingInternalWindows:onlyVisibleWindows:") \
+    X(alpha, "alpha") \
+    X(bounds, "bounds") \
+    X(bundleIdentifier, "bundleIdentifier") \
+    X(characterAtIndex, "characterAtIndex:") \
+    X(connectedScenes, "connectedScenes") \
+    X(containsObject, "containsObject:") \
+    X(convertRect_toCoordinateSpace, "convertRect:toCoordinateSpace:") \
+    X(coordinateSpace, "coordinateSpace") \
+    X(count, "count") \
+    X(currentState, "currentState") \
+    X(currentTitle, "currentTitle") \
+    X(dataWithBytes_length, "dataWithBytes:length:") \
+    X(dealloc, "dealloc") \
+    X(endowmentInfos, "endowmentInfos") \
+    X(endowmentNamespace, "endowmentNamespace") \
+    X(environment, "environment") \
+    X(handleForIdentifier, "handleForIdentifier:") \
+    X(handleForIdentifier_error, "handleForIdentifier:error:") \
+    X(hidden, "hidden") \
+    X(identifierWithPid, "identifierWithPid:") \
+    X(init, "init") \
+    X(isAccessibilityElement, "isAccessibilityElement") \
+    X(isEnabled, "isEnabled") \
+    X(isForeground, "isForeground") \
+    X(isHidden, "isHidden") \
+    X(isKindOfClass, "isKindOfClass:") \
+    X(isOn, "isOn") \
+    X(isSecureTextEntry, "isSecureTextEntry") \
+    X(isUILocked, "isUILocked") \
+    X(length, "length") \
+    X(lengthOfBytesUsingEncoding, "lengthOfBytesUsingEncoding:") \
+    X(longLongValue, "longLongValue") \
+    X(mainBundle, "mainBundle") \
+    X(mainScreen, "mainScreen") \
+    X(name, "name") \
+    X(objCType, "objCType") \
+    X(objectAtIndex, "objectAtIndex:") \
+    X(objectForKey, "objectForKey:") \
+    X(originalText, "originalText") \
+    X(pid, "pid") \
+    X(placeholder, "placeholder") \
+    X(presentedViewController, "presentedViewController") \
+    X(processState, "processState") \
+    X(respondsToSelector, "respondsToSelector:") \
+    X(rootViewController, "rootViewController") \
+    X(runningApplications, "runningApplications") \
+    X(scale, "scale") \
+    X(sharedApplication, "sharedApplication") \
+    X(sharedInstanceIfExists, "sharedInstanceIfExists") \
+    X(stringWithUTF8String, "stringWithUTF8String:") \
+    X(substringToIndex, "substringToIndex:") \
+    X(subviews, "subviews") \
+    X(taskState, "taskState") \
+    X(text, "text") \
+    X(unsignedLongLongValue, "unsignedLongLongValue") \
+    X(windows, "windows") \
+    X(xsim_a11y_dealloc, "xsim_a11y_dealloc") \
+    X(xsim_a11y_init, "xsim_a11y_init")
+
+#define FOUNDATION_CLASSES(X) \
+    X(NSArray) \
+    X(NSBundle) \
+    X(NSData) \
+    X(NSDictionary) \
+    X(NSMutableArray) \
+    X(NSJSONSerialization) \
+    X(NSNumber) \
+    X(NSString)
+
+#define UI_CLASSES(X) \
+    X(RBSProcessHandle) \
+    X(RBSProcessIdentifier) \
+    X(SBApplicationController) \
+    X(SBLockScreenManager) \
+    X(STUIStatusBarStringView) \
+    X(UIApplication) \
+    X(UIButton) \
+    X(UICollectionViewCell) \
+    X(UIImageView) \
+    X(UILabel) \
+    X(UIRemoteKeyboardWindow) \
+    X(UIScreen) \
+    X(UISearchBar) \
+    X(UISlider) \
+    X(UISwitch) \
+    X(UITabBarItem) \
+    X(UITableViewCell) \
+    X(UITextEffectsWindow) \
+    X(UITextField) \
+    X(UITextView) \
+    X(UIView) \
+    X(UIWindow) \
+    X(WKWebView) \
+    X(_UIStatusBarStringView)
+
+#define SELECTOR_FIELD(field, name) Sel field;
+#define CLASS_FIELD(name) Id name;
+static struct { SELECTORS(SELECTOR_FIELD) } selectors;
+static struct {
+    FOUNDATION_CLASSES(CLASS_FIELD)
+    UI_CLASSES(CLASS_FIELD)
+    Id WKAccessibilityWebPageObject;
+} classes;
+#undef SELECTOR_FIELD
+#undef CLASS_FIELD
+
+/* The worker finishes Foundation setup before it schedules any snapshots.
+ * Only the main thread retries unresolved UI classes, once per request. */
+#define GET_CLASS(name) if (!classes.name) classes.name = cls(#name);
+static void load_foundation_classes(void)
+{
+    FOUNDATION_CLASSES(GET_CLASS)
+}
+
+static void refresh_ui_classes(void)
+{
+    UI_CLASSES(GET_CLASS)
+}
+#undef GET_CLASS
 
 static bool load_runtime(void)
 {
@@ -80,173 +221,263 @@ static bool load_runtime(void)
     if (!stret) return false;
 #endif
     cls = SYMBOL("objc_getClass");
-    sel = SYMBOL("sel_registerName");
+    Sel (*register_name)(const char *) = SYMBOL("sel_registerName");
+    object_name = SYMBOL("object_getClassName");
     pool_push = SYMBOL("objc_autoreleasePoolPush");
     pool_pop = SYMBOL("objc_autoreleasePoolPop");
-    return message && cls && sel && pool_push && pool_pop;
+    if (!message || !cls || !register_name || !object_name || !pool_push || !pool_pop) return false;
+#define GET_SELECTOR(field, name) selectors.field = register_name(name);
+    SELECTORS(GET_SELECTOR)
+#undef GET_SELECTOR
+    return true;
 }
 
-static bool has(Id obj, const char *name)
+static bool has(Id obj, Sel name)
 {
-    return obj && SEND(unsigned char, Sel)(obj, sel("respondsToSelector:"), sel(name));
+    return obj && SEND(unsigned char, Sel)(obj, selectors.respondsToSelector, name);
 }
 
-static Id get(Id obj, const char *name)
+static Id get(Id obj, Sel name)
 {
-    return has(obj, name) ? SEND(Id)(obj, sel(name)) : NULL;
+    return has(obj, name) ? SEND(Id)(obj, name) : NULL;
 }
 
-static Id with(Id obj, const char *name, Id arg)
+static Id with(Id obj, Sel name, Id arg)
 {
-    return arg && has(obj, name) ? SEND(Id, Id)(obj, sel(name), arg) : NULL;
+    return arg && has(obj, name) ? SEND(Id, Id)(obj, name, arg) : NULL;
 }
 
-static bool flag(Id obj, const char *name)
+static bool flag(Id obj, Sel name)
 {
-    return has(obj, name) && SEND(unsigned char)(obj, sel(name));
+    return has(obj, name) && SEND(unsigned char)(obj, name);
 }
 
-static bool isa(Id obj, const char *name)
+static bool isa(Id obj, Id type)
 {
-    Id type = cls(name);
-    return type && has(obj, "isKindOfClass:") && SEND(unsigned char, Id)(obj, sel("isKindOfClass:"), type);
+    return type && has(obj, selectors.isKindOfClass) && SEND(unsigned char, Id)(obj, selectors.isKindOfClass, type);
 }
 
-static Size size_of(Id obj, const char *name)
+static Size size_of(Id obj, Sel name)
 {
-    return has(obj, name) ? SEND(Size)(obj, sel(name)) : 0;
+    return has(obj, name) ? SEND(Size)(obj, name) : 0;
 }
 
 static Size count(Id array)
 {
-    Size n = size_of(array, "count");
+    Size n = size_of(array, selectors.count);
     return n < MaxVisited ? n : MaxVisited;
 }
 
-static Id indexed(Id obj, const char *name, Size i)
+static Id indexed(Id obj, Sel name, Size i)
 {
-    return has(obj, name) ? SEND(Id, Size)(obj, sel(name), i) : NULL;
+    return has(obj, name) ? SEND(Id, Size)(obj, name, i) : NULL;
 }
 
 static Id at(Id array, Size index)
 {
-    return indexed(array, "objectAtIndex:", index);
+    return indexed(array, selectors.objectAtIndex, index);
 }
 
 static Id objects(Id collection)
 {
-    return has(collection, "allObjects") ? get(collection, "allObjects") : collection;
+    return has(collection, selectors.allObjects) ? get(collection, selectors.allObjects) : collection;
 }
 
 static void append(Id array, Id value)
 {
-    if (value && has(array, "addObject:")) SEND(void, Id)(array, sel("addObject:"), value);
+    if (value && has(array, selectors.addObject)) SEND(void, Id)(array, selectors.addObject, value);
 }
 
 static Id string(const char *s)
 {
-    Id type = cls("NSString");
-    return s && has(type, "stringWithUTF8String:") ?
-        SEND(Id, const char *)(type, sel("stringWithUTF8String:"), s) : NULL;
+    Id type = classes.NSString;
+    return s && has(type, selectors.stringWithUTF8String) ?
+        SEND(Id, const char *)(type, selectors.stringWithUTF8String, s) : NULL;
 }
 
 static const char *utf8(Id value)
 {
-    if (!isa(value, "NSString") || !has(value, "UTF8String")) return "";
-    const char *result = SEND(const char *)(value, sel("UTF8String"));
+    if (!isa(value, classes.NSString) || !has(value, selectors.UTF8String)) return "";
+    const char *result = SEND(const char *)(value, selectors.UTF8String);
     return result ? result : "";
 }
 
-static Id text(Id obj, const char *key)
+static Id text(Id obj, Sel key)
 {
     Id value = get(obj, key);
-    if (!isa(value, "NSString")) return NULL;
-    Size n = size_of(value, "length");
-    if (n > MaxText) return indexed(value, "substringToIndex:", MaxText);
+    if (!isa(value, classes.NSString)) return NULL;
+    Size n = size_of(value, selectors.length);
+    if (n > MaxText) {
+        uint16_t last = SEND(uint16_t, Size)(value, selectors.characterAtIndex, MaxText - 1);
+        Size end = last >= 0xd800 && last <= 0xdbff ? MaxText - 1 : MaxText;
+        return indexed(value, selectors.substringToIndex, end);
+    }
     return n ? value : NULL;
 }
 
-static Id number(uint64_t n)
+/* The host reads one line of at most MaxReply bytes, including the newline.
+ * Grow geometrically and discard the entire packet on any encoding error. */
+typedef struct {
+    char *bytes;
+    Size length, capacity;
+    bool failed;
+} Json;
+
+static void write_bytes(Json *out, const char *bytes, Size n)
 {
-    Id type = cls("NSNumber");
-    return has(type, "numberWithUnsignedLongLong:") ?
-        SEND(Id, uint64_t)(type, sel("numberWithUnsignedLongLong:"), n) : NULL;
+    if (out->failed || !n) return;
+    if (n > MaxReply - out->length) {
+        out->failed = true;
+        return;
+    }
+    if (out->length + n > out->capacity) {
+        Size capacity = out->capacity ? out->capacity : 4096;
+        while (capacity < out->length + n) capacity *= 2;
+        char *grown = calloc(capacity, 1);
+        if (!grown) {
+            out->failed = true;
+            return;
+        }
+        if (out->length) memcpy(grown, out->bytes, out->length);
+        free(out->bytes);
+        out->bytes = grown;
+        out->capacity = capacity;
+    }
+    memcpy(out->bytes + out->length, bytes, n);
+    out->length += n;
 }
 
-static Id boolean(bool b)
+#define LITERAL(out, s) write_bytes(out, s, sizeof(s) - 1)
+
+static void json_uint(Json *out, uint64_t n)
 {
-    Id type = cls("NSNumber");
-    return has(type, "numberWithBool:") ? SEND(Id, unsigned char)(type, sel("numberWithBool:"), b) : NULL;
+    char digits[20];
+    Size pos = sizeof(digits);
+    do {
+        digits[--pos] = (char)('0' + n % 10);
+        n /= 10;
+    } while (n);
+    write_bytes(out, digits + pos, sizeof(digits) - pos);
 }
 
-static Id real(double d)
+static void json_real(Json *out, double value)
 {
-    Id type = cls("NSNumber");
-    return has(type, "numberWithDouble:") ?
-        SEND(Id, double)(type, sel("numberWithDouble:"), __builtin_isfinite(d) ? d : 0) : NULL;
+    if (!__builtin_isfinite(value)) value = 0;
+    if (value >= 0 && value <= UINT32_MAX && value == (uint32_t)value) {
+        json_uint(out, (uint32_t)value);
+        return;
+    }
+    char buf[48];
+    int n = snprintf(buf, sizeof(buf), "%.17g", value);
+    if (n <= 0 || (Size)n >= sizeof(buf)) {
+        out->failed = true;
+        return;
+    }
+    /* Decimal separator follows the process locale. Never change it globally. */
+    for (int i = 0; i < n; i++) {
+        char c = buf[i];
+        if (c == ',') buf[i] = '.';
+        else if ((c < '0' || c > '9') && c != '-' && c != '+' && c != '.' && c != 'e')
+            out->failed = true;
+    }
+    write_bytes(out, buf, (Size)n);
 }
 
-static void put(Id dict, const char *key, Id value)
+static void json_bool(Json *out, bool value)
 {
-    Id k = string(key);
-    if (!value) value = get(cls("NSNull"), "null");
-    if (value && k && has(dict, "setObject:forKey:"))
-        SEND(void, Id, Id)(dict, sel("setObject:forKey:"), value, k);
+    if (value) LITERAL(out, "true");
+    else LITERAL(out, "false");
 }
 
-static Id dictionary(void)
+/* Reject overlong encodings, surrogate code points and values above U+10FFFF. */
+static Size utf8_width(const unsigned char *p, Size left)
 {
-    return get(cls("NSMutableDictionary"), "dictionary");
+    unsigned c = p[0];
+    if (c < 128) return 1;
+    if (c < 0xc2 || c > 0xf4) return 0;
+    Size width = c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+    if (width > left) return 0;
+    for (Size i = 1; i < width; i++)
+        if ((p[i] & 0xc0) != 0x80) return 0;
+    if ((c == 0xe0 && p[1] < 0xa0) || (c == 0xed && p[1] >= 0xa0) ||
+        (c == 0xf0 && p[1] < 0x90) || (c == 0xf4 && p[1] > 0x8f)) return 0;
+    return width;
 }
 
-static Id array(void)
+static void json_string(Json *out, const char *s, Size n)
 {
-    return get(cls("NSMutableArray"), "array");
+    static const char hex[] = "0123456789abcdef";
+    LITERAL(out, "\"");
+    Size start = 0;
+    for (Size i = 0; i < n && !out->failed;) {
+        unsigned char c = (unsigned char)s[i];
+        Size width = utf8_width((const unsigned char *)s + i, n - i);
+        if (c < 32 || c == '"' || c == '\\' || !width) {
+            write_bytes(out, s + start, i - start);
+            if (!width) LITERAL(out, "\\ufffd");
+            else if (c < 32) {
+                char escape[] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]};
+                write_bytes(out, escape, sizeof(escape));
+            } else {
+                char escape[] = {'\\', (char)c};
+                write_bytes(out, escape, sizeof(escape));
+            }
+            start = ++i;
+        } else i += width;
+    }
+    write_bytes(out, s + start, n - start);
+    LITERAL(out, "\"");
 }
 
-/* Foundation handles UTF-8, JSON escaping, and locale-independent numbers.
- * The copied frame can outlive both the pool and a timed-out request. */
-static Packet encode(Id dict)
+static void json_text(Json *out, Id value)
 {
-    Id json = cls("NSJSONSerialization");
-    const char *encode_sel = "dataWithJSONObject:options:error:";
-    if (!dict || !has(json, encode_sel)) return (Packet){0};
-    Id data = SEND(Id, Id, Size, Id *)(json, sel(encode_sel), dict, 0, NULL);
-    Size n = size_of(data, "length");
-    if (!n || n > MaxReply || !has(data, "bytes")) return (Packet){0};
-    char *copy = calloc(n + 1, 1);
-    if (!copy) return (Packet){0};
-    memcpy(copy, SEND(const void *)(data, sel("bytes")), n);
-    copy[n] = '\n';
-    return (Packet){copy, n + 1};
+    if (!value) {
+        LITERAL(out, "null");
+        return;
+    }
+    /* NSString may contain embedded NULs. NSUTF8StringEncoding is 4. */
+    Size n = SEND(Size, Size)(value, selectors.lengthOfBytesUsingEncoding, 4);
+    const char *s = SEND(const char *)(value, selectors.UTF8String);
+    if (!s || n > MaxReply) out->failed = true;
+    else json_string(out, s, n);
+}
+
+static Packet finish(Json *out)
+{
+    LITERAL(out, "}\n");
+    if (out->failed) {
+        free(out->bytes);
+        return (Packet){0};
+    }
+    return (Packet){out->bytes, out->length};
 }
 
 static bool unsigned_value(Id value, uint64_t *out)
 {
-    if (!isa(value, "NSNumber") || !has(value, "objCType")) return false;
-    const char *type = SEND(const char *)(value, sel("objCType"));
+    if (!isa(value, classes.NSNumber) || !has(value, selectors.objCType)) return false;
+    const char *type = SEND(const char *)(value, selectors.objCType);
     if (!type || !*type || !strstr("iIlLqQsS", type)) return false;
-    if (*type != 'Q' && has(value, "longLongValue") && SEND(int64_t)(value, sel("longLongValue")) < 0)
+    if (*type != 'Q' && has(value, selectors.longLongValue) && SEND(int64_t)(value, selectors.longLongValue) < 0)
         return false;
-    if (!has(value, "unsignedLongLongValue")) return false;
-    *out = SEND(uint64_t)(value, sel("unsignedLongLongValue"));
+    if (!has(value, selectors.unsignedLongLongValue)) return false;
+    *out = SEND(uint64_t)(value, selectors.unsignedLongLongValue);
     return true;
 }
 
 static bool decode(const char *line, Size length, Request *request)
 {
-    Id data = cls("NSData"), json = cls("NSJSONSerialization");
-    const char *parse = "JSONObjectWithData:options:error:";
-    if (!has(data, "dataWithBytes:length:") || !has(json, parse)) return false;
-    Id bytes = SEND(Id, const char *, Size)(data, sel("dataWithBytes:length:"), line, length);
+    Id data = classes.NSData, json = classes.NSJSONSerialization;
+    Sel parse = selectors.JSONObjectWithData_options_error;
+    if (!has(data, selectors.dataWithBytes_length) || !has(json, parse)) return false;
+    Id bytes = SEND(Id, const char *, Size)(data, selectors.dataWithBytes_length, line, length);
     if (!bytes) return false;
-    Id dict = SEND(Id, Id, Size, Id *)(json, sel(parse), bytes, 0, NULL);
-    if (!isa(dict, "NSDictionary")) return false;
-    Id op = with(dict, "objectForKey:", string("op"));
-    Id rid = with(dict, "objectForKey:", string("req_id"));
-    Id pids = with(dict, "objectForKey:", string("candidate_pids"));
+    Id dict = SEND(Id, Id, Size, Id *)(json, parse, bytes, 0, NULL);
+    if (!isa(dict, classes.NSDictionary)) return false;
+    Id op = with(dict, selectors.objectForKey, string("op"));
+    Id rid = with(dict, selectors.objectForKey, string("req_id"));
+    Id pids = with(dict, selectors.objectForKey, string("candidate_pids"));
     if (strcmp(utf8(op), "snapshot") || !unsigned_value(rid, &request->req_id)) return false;
-    if (pids && !isa(pids, "NSArray")) return false;
+    if (pids && !isa(pids, classes.NSArray)) return false;
     Size n = count(pids);
     for (Size i = 0; i < n && request->count < MaxCandidates; i++) {
         uint64_t pid;
@@ -258,9 +489,9 @@ static bool decode(const char *line, Size length, Request *request)
 
 typedef enum { App, SpringBoard, WebContent } Kind;
 
-static Kind identify(Id dict)
+static Kind identify(Json *out)
 {
-    Id bundle = text(get(cls("NSBundle"), "mainBundle"), "bundleIdentifier");
+    Id bundle = text(get(classes.NSBundle, selectors.mainBundle), selectors.bundleIdentifier);
     const char *bid = utf8(bundle);
     Size len = strlen(bid), suffix = sizeof(".WebContent") - 1;
     Kind kind = App;
@@ -268,23 +499,29 @@ static Kind identify(Id dict)
         kind = SpringBoard;
     else if (strstr(program, "WebContent") || (len >= suffix && !strcmp(bid + len - suffix, ".WebContent")))
         kind = WebContent;
-    put(dict, "pid", number(getpid()));
-    put(dict, "process", string(program));
-    put(dict, "bundle_id", bundle ? bundle : string(""));
-    put(dict, "kind", string(kind == App ? "app" : kind == SpringBoard ? "springboard" : "webcontent"));
+    LITERAL(out, ",\"pid\":");
+    json_uint(out, getpid());
+    LITERAL(out, ",\"process\":");
+    json_string(out, program, strlen(program));
+    LITERAL(out, ",\"bundle_id\":");
+    if (bundle) json_text(out, bundle);
+    else LITERAL(out, "\"\"");
+    LITERAL(out, ",\"kind\":");
+    const char *name = kind == App ? "app" : kind == SpringBoard ? "springboard" : "webcontent";
+    json_string(out, name, strlen(name));
     return kind;
 }
 
 /* CGRect uses an indirect result on x86_64 and four FP registers on arm64.
  * The by-value rectangle argument also requires a fixed, non-variadic ABI. */
-static CGRect rectangle(Id obj, const char *name)
+static CGRect rectangle(Id obj, Sel name)
 {
     CGRect result = {0};
     if (!has(obj, name)) return result;
 #if defined(__x86_64__)
-    ((void (*)(CGRect *, Id, Sel))stret)(&result, obj, sel(name));
+    ((void (*)(CGRect *, Id, Sel))stret)(&result, obj, name);
 #elif defined(__aarch64__)
-    result = SEND(CGRect)(obj, sel(name));
+    result = SEND(CGRect)(obj, name);
 #else
 #error Unsupported simulator architecture
 #endif
@@ -301,43 +538,46 @@ static CGRect screen_frame(Id obj, Id space, bool prefer_bounds)
 {
     CGRect frame = {0};
     if (!prefer_bounds) {
-        frame = rectangle(obj, "accessibilityFrame");
+        frame = rectangle(obj, selectors.accessibilityFrame);
         if (valid(frame)) return frame;
     }
-    const char *convert = "convertRect:toCoordinateSpace:";
-    CGRect bounds = rectangle(obj, "bounds");
+    Sel convert = selectors.convertRect_toCoordinateSpace;
+    CGRect bounds = rectangle(obj, selectors.bounds);
     if (space && valid(bounds) && has(obj, convert)) {
 #if defined(__x86_64__)
-        ((void (*)(CGRect *, Id, Sel, CGRect, Id))stret)(&frame, obj, sel(convert), bounds, space);
+        ((void (*)(CGRect *, Id, Sel, CGRect, Id))stret)(&frame, obj, convert, bounds, space);
 #elif defined(__aarch64__)
-        frame = SEND(CGRect, CGRect, Id)(obj, sel(convert), bounds, space);
+        frame = SEND(CGRect, CGRect, Id)(obj, convert, bounds, space);
 #endif
     }
-    if (!valid(frame) && prefer_bounds) frame = rectangle(obj, "accessibilityFrame");
+    if (!valid(frame) && prefer_bounds) frame = rectangle(obj, selectors.accessibilityFrame);
     return frame;
 }
 
-static Id geometry(CGRect r)
+static void begin_rect(Json *out, CGRect r)
 {
-    Id dict = dictionary();
-    put(dict, "x", real(r.x));
-    put(dict, "y", real(r.y));
-    put(dict, "w", real(r.w));
-    put(dict, "h", real(r.h));
-    return dict;
+    LITERAL(out, "{\"x\":");
+    json_real(out, r.x);
+    LITERAL(out, ",\"y\":");
+    json_real(out, r.y);
+    LITERAL(out, ",\"w\":");
+    json_real(out, r.w);
+    LITERAL(out, ",\"h\":");
+    json_real(out, r.h);
 }
 
 static bool hidden(Id obj)
 {
-    if (flag(obj, "isHidden") || flag(obj, "hidden")) return true;
-    if (!has(obj, "alpha")) return false;
-    double alpha = SEND(double)(obj, sel("alpha"));
+    if (flag(obj, selectors.isHidden) || flag(obj, selectors.hidden)) return true;
+    if (!has(obj, selectors.alpha)) return false;
+    double alpha = SEND(double)(obj, selectors.alpha);
     return !__builtin_isfinite(alpha) || alpha <= 0.01;
 }
 
 static const char *class_name(Id obj)
 {
-    return utf8(get(get(obj, "class"), "description"));
+    const char *name = object_name(obj);
+    return name ? name : "";
 }
 
 static bool merge_windows(Id windows, Id source)
@@ -347,8 +587,8 @@ static bool merge_windows(Id windows, Id source)
     for (Size i = 0; i < n && count(windows) < MaxVisited; i++) {
         Id win = at(source, i);
         if (!win || hidden(win)) continue;
-        if (!isa(win, "UITextEffectsWindow") && !isa(win, "UIRemoteKeyboardWindow")) primary = true;
-        if (!has(windows, "containsObject:") || !SEND(unsigned char, Id)(windows, sel("containsObject:"), win))
+        if (!isa(win, classes.UITextEffectsWindow) && !isa(win, classes.UIRemoteKeyboardWindow)) primary = true;
+        if (!has(windows, selectors.containsObject) || !SEND(unsigned char, Id)(windows, selectors.containsObject, win))
             append(windows, win);
     }
     return primary;
@@ -356,73 +596,85 @@ static bool merge_windows(Id windows, Id source)
 
 static Id app_windows(Id app)
 {
-    Id windows = array();
-    bool primary = merge_windows(windows, get(app, "windows"));
-    Id scenes = objects(get(app, "connectedScenes"));
+    Id windows = get(classes.NSMutableArray, selectors.array);
+    bool primary = merge_windows(windows, get(app, selectors.windows));
+    Id scenes = objects(get(app, selectors.connectedScenes));
     Size n = count(scenes);
     for (Size i = 0; i < n; i++)
-        primary |= merge_windows(windows, get(at(scenes, i), "windows"));
-    Id type = cls("UIWindow");
-    const char *all = "allWindowsIncludingInternalWindows:onlyVisibleWindows:";
+        primary |= merge_windows(windows, get(at(scenes, i), selectors.windows));
+    Id type = classes.UIWindow;
+    Sel all = selectors.allWindowsIncludingInternalWindows_onlyVisibleWindows;
     if (!primary && has(type, all))
-        merge_windows(windows, SEND(Id, unsigned char, unsigned char)(type, sel(all), 1, 1));
+        merge_windows(windows, SEND(Id, unsigned char, unsigned char)(type, all, 1, 1));
     return windows;
 }
 
-static const char *role(Id obj, uint64_t traits, const char *name)
+static const char *role(Id obj, Id view, uint64_t traits, const char *name)
 {
-    if (isa(obj, "UISwitch") || strstr(name, "Toggle") ||
-        ((traits & BIT(5)) && (has(obj, "isOn") || strstr(name, "Switch")))) return "switch";
-    if (traits & BIT(10) || isa(obj, "UISearchBar")) return "search-field";
-    if (traits & BIT(18) || isa(obj, "UITextField") || isa(obj, "UITextView")) return "text-field";
-    if (strstr(name, "TabBarButton") || isa(obj, "UITabBarItem")) return "tab";
-    if (isa(obj, "UITableViewCell") || isa(obj, "UICollectionViewCell")) return "cell";
+    if (isa(view, classes.UISwitch) || strstr(name, "Toggle") ||
+        ((traits & BIT(5)) && (has(obj, selectors.isOn) || strstr(name, "Switch")))) return "switch";
+    if (traits & BIT(10) || isa(view, classes.UISearchBar)) return "search-field";
+    if (traits & BIT(18) || isa(view, classes.UITextField) || isa(view, classes.UITextView)) return "text-field";
+    if (strstr(name, "TabBarButton") || isa(obj, classes.UITabBarItem)) return "tab";
+    if (isa(view, classes.UITableViewCell) || isa(view, classes.UICollectionViewCell)) return "cell";
     if (traits & BIT(5)) return "keyboard-key";
     if (traits & BIT(1)) return "link";
     if (traits & BIT(16)) return "header";
-    if (traits & BIT(0) || isa(obj, "UIButton")) return "button";
-    if (traits & BIT(12) || isa(obj, "UISlider")) return "adjustable";
-    if (traits & BIT(2) || isa(obj, "UIImageView")) return "image";
-    if (traits & (BIT(6) | BIT(9)) || isa(obj, "UILabel") || strstr(name, "StatusBarStringView"))
+    if (traits & BIT(0) || isa(view, classes.UIButton)) return "button";
+    if (traits & BIT(12) || isa(view, classes.UISlider)) return "adjustable";
+    if (traits & BIT(2) || isa(view, classes.UIImageView)) return "image";
+    if (traits & (BIT(6) | BIT(9)) || isa(view, classes.UILabel) || strstr(name, "StatusBarStringView"))
         return "static-text";
     return "other";
 }
 
-static void collect_node(Id obj, Id nodes, CGRect frame)
+static bool collect_node(Id obj, Id view, Json *out, CGRect frame, bool leaf, bool status, bool comma)
 {
-    uint64_t traits = has(obj, "accessibilityTraits") ? SEND(uint64_t)(obj, sel("accessibilityTraits")) : 0;
-    Id label = text(obj, "accessibilityLabel");
-    Id value = text(obj, "accessibilityValue");
-    Id identifier = text(obj, "accessibilityIdentifier");
+    uint64_t traits = has(obj, selectors.accessibilityTraits) ? SEND(uint64_t)(obj, selectors.accessibilityTraits) : 0;
+    Id label = text(obj, selectors.accessibilityLabel);
+    Id value = text(obj, selectors.accessibilityValue);
+    Id identifier = text(obj, selectors.accessibilityIdentifier);
     const char *name = class_name(obj);
-    bool status = (traits & BIT(9)) || isa(obj, "STUIStatusBarStringView") || isa(obj, "_UIStatusBarStringView");
-    if (status) {
-        Id shown = text(obj, "text");
-        if (!shown) shown = text(obj, "originalText");
+    if (status || (traits & BIT(9))) {
+        Id shown = text(obj, selectors.text);
+        if (!shown) shown = text(obj, selectors.originalText);
         if (shown) label = shown;
     }
-    if (!label && isa(obj, "UILabel")) label = text(obj, "text");
-    if (!label && isa(obj, "UIButton")) label = text(obj, "currentTitle");
-    if (isa(obj, "UITextField") || isa(obj, "UITextView")) {
-        if (!value && !flag(obj, "isSecureTextEntry")) value = text(obj, "text");
-        if (!value) value = text(obj, "placeholder");
-        else if (!label) label = text(obj, "placeholder");
+    if (!label && isa(view, classes.UILabel)) label = text(obj, selectors.text);
+    if (!label && isa(view, classes.UIButton)) label = text(obj, selectors.currentTitle);
+    if (isa(view, classes.UITextField) || isa(view, classes.UITextView)) {
+        if (!value && !flag(obj, selectors.isSecureTextEntry)) value = text(obj, selectors.text);
+        if (!value) value = text(obj, selectors.placeholder);
+        else if (!label) label = text(obj, selectors.placeholder);
     }
-    if (!label && !value && !identifier && !traits && !flag(obj, "isAccessibilityElement")) return;
-    bool enabled = !(traits & BIT(8)) && (!has(obj, "isEnabled") || flag(obj, "isEnabled"));
-    Id node = geometry(frame);
-    put(node, "role", string(role(obj, traits, name)));
-    put(node, "label", label ? label : string(""));
-    put(node, "value", value);
-    put(node, "identifier", identifier);
-    put(node, "hint", text(obj, "accessibilityHint"));
-    put(node, "enabled", boolean(enabled));
-    put(node, "traits", number(traits));
-    append(nodes, node);
+    if (!label && !value && !identifier && !traits && !leaf) return false;
+    bool enabled = !(traits & BIT(8)) && (!has(obj, selectors.isEnabled) || SEND(unsigned char)(obj, selectors.isEnabled));
+    if (comma) LITERAL(out, ",");
+    begin_rect(out, frame);
+    const char *node_role = role(obj, view, traits, name);
+    LITERAL(out, ",\"role\":");
+    json_string(out, node_role, strlen(node_role));
+    LITERAL(out, ",\"label\":");
+    if (label) json_text(out, label);
+    else LITERAL(out, "\"\"");
+    LITERAL(out, ",\"value\":");
+    json_text(out, value);
+    LITERAL(out, ",\"identifier\":");
+    json_text(out, identifier);
+    LITERAL(out, ",\"hint\":");
+    json_text(out, text(obj, selectors.accessibilityHint));
+    LITERAL(out, ",\"enabled\":");
+    json_bool(out, enabled);
+    LITERAL(out, ",\"traits\":");
+    json_uint(out, traits);
+    LITERAL(out, "}");
+    return true;
 }
 
 typedef struct {
-    Id nodes, webviews, space;
+    Json reply, webviews;
+    Size node_count;
+    Id space;
     Id visited[MaxVisited * 2];
     Size used, edges;
     Kind kind;
@@ -442,21 +694,23 @@ static bool seen(Tree *tree, Id obj)
 
 static bool full(Tree *tree)
 {
-    return tree->used >= MaxVisited || tree->edges >= MaxEdges || count(tree->nodes) >= MaxNodes;
+    return tree->used >= MaxVisited || tree->edges >= MaxEdges || tree->node_count >= MaxNodes ||
+           tree->reply.failed || tree->webviews.failed;
 }
 
-static int pid_field(Id obj, const char *name)
+static int pid_field(Id obj, Sel name)
 {
-    int pid = has(obj, name) ? SEND(int)(obj, sel(name)) : 0;
+    int pid = has(obj, name) ? SEND(int)(obj, name) : 0;
     return pid > 0 ? pid : 0;
 }
 
 static void walk(Tree *tree, Id obj, unsigned depth);
 
-static void walk_list(Tree *tree, Id list, unsigned depth)
+static bool walk_list(Tree *tree, Id list, unsigned depth)
 {
     Size n = count(list);
     for (Size i = 0; i < n && !full(tree); i++) walk(tree, at(list, i), depth);
+    return n > 0;
 }
 
 static bool ui_noise_token(const char *s)
@@ -475,47 +729,55 @@ static bool ui_noise_token(const char *s)
 
 static bool status_view(Id obj)
 {
-    return isa(obj, "STUIStatusBarStringView") || isa(obj, "_UIStatusBarStringView");
+    return isa(obj, classes.STUIStatusBarStringView) || isa(obj, classes._UIStatusBarStringView);
+}
+
+static bool simple_view(Id obj)
+{
+    return isa(obj, classes.UILabel) || isa(obj, classes.UIImageView) || isa(obj, classes.UIButton) ||
+           isa(obj, classes.UITextField) || isa(obj, classes.UISwitch);
 }
 
 static void walk(Tree *tree, Id obj, unsigned depth)
 {
     if (depth > MaxDepth || full(tree)) return;
     tree->edges++;
-    if (!obj || seen(tree, obj) || hidden(obj) || flag(obj, "accessibilityElementsHidden")) return;
-    bool web = tree->kind == App && isa(obj, "WKWebView");
-    CGRect frame = screen_frame(obj, tree->space, web);
-    if (!valid(frame) && tree->kind == WebContent) frame = rectangle(obj, "bounds");
-    if (web && valid(frame)) {
-        Id view = geometry(frame);
-        put(view, "web_pid", number(pid_field(obj, "_webProcessIdentifier")));
-        append(tree->webviews, view);
-    }
-    bool leaf = flag(obj, "isAccessibilityElement");
-    if (leaf || status_view(obj)) {
-        if (valid(frame)) collect_node(obj, tree->nodes, frame);
+    if (!obj || seen(tree, obj)) return;
+    bool view = isa(obj, classes.UIView);
+    if ((view && hidden(obj)) || flag(obj, selectors.accessibilityElementsHidden)) return;
+    bool web = tree->kind == App && view && isa(obj, classes.WKWebView);
+    bool leaf = flag(obj, selectors.isAccessibilityElement);
+    bool status = view && status_view(obj);
+    if (web || leaf || status) {
+        CGRect frame = screen_frame(obj, tree->space, web);
+        if (!valid(frame) && tree->kind == WebContent) frame = rectangle(obj, selectors.bounds);
+        if (web && valid(frame)) {
+            Json *out = &tree->webviews;
+            if (out->length) LITERAL(out, ",");
+            begin_rect(out, frame);
+            LITERAL(out, ",\"web_pid\":");
+            json_uint(out, pid_field(obj, selectors._webProcessIdentifier));
+            LITERAL(out, "}");
+        }
+        if ((leaf || status) && valid(frame) &&
+            collect_node(obj, view ? obj : NULL, &tree->reply, frame, leaf, status, tree->node_count > 0))
+            tree->node_count++;
         if (leaf) return;
     }
     if (depth == MaxDepth || full(tree)) return;
-    Id elems = get(obj, "accessibilityElements");
-    if (count(elems) > 0) {
-        walk_list(tree, elems, depth + 1);
-        return;
-    }
-    Size n = size_of(obj, "accessibilityElementCount");
-    if (n != INT64_MAX && n != UINT64_MAX && n > 0 && has(obj, "accessibilityElementAtIndex:")) {
-        for (Size i = 0; i < n && !full(tree); i++)
-            walk(tree, indexed(obj, "accessibilityElementAtIndex:", i), depth + 1);
-        return;
-    }
-    if (tree->kind == WebContent || !isa(obj, "UIView")) {
-        Id children = get(obj, "accessibilityChildren");
-        if (count(children) > 0) {
-            walk_list(tree, children, depth + 1);
+    Id elems = get(obj, selectors.accessibilityElements);
+    if (walk_list(tree, elems, depth + 1)) return;
+    if (elems || !view || !simple_view(obj)) {
+        Size n = size_of(obj, selectors.accessibilityElementCount);
+        if (n && n != INT64_MAX && n != UINT64_MAX && has(obj, selectors.accessibilityElementAtIndex)) {
+            for (Size i = 0; i < n && !full(tree); i++)
+                walk(tree, SEND(Id, Size)(obj, selectors.accessibilityElementAtIndex, i), depth + 1);
             return;
         }
     }
-    if (isa(obj, "UIView")) walk_list(tree, get(obj, "subviews"), depth + 1);
+    if ((tree->kind == WebContent || !view) &&
+        walk_list(tree, get(obj, selectors.accessibilityChildren), depth + 1)) return;
+    if (view) walk_list(tree, get(obj, selectors.subviews), depth + 1);
 }
 
 static bool cover_sheet(Id windows)
@@ -527,7 +789,7 @@ static bool cover_sheet(Id windows)
         for (unsigned d = 0; current && d < MaxDepth; d++) {
             const char *name = class_name(current);
             if (strstr(name, "CoverSheet") || strstr(name, "LockScreen")) return true;
-            current = get(current, d ? "presentedViewController" : "rootViewController");
+            current = get(current, d ? selectors.presentedViewController : selectors.rootViewController);
         }
     }
     return false;
@@ -535,18 +797,18 @@ static bool cover_sheet(Id windows)
 
 static unsigned task_state(Id state)
 {
-    return has(state, "taskState") ? SEND(unsigned char)(state, sel("taskState")) : 0;
+    return has(state, selectors.taskState) ? SEND(unsigned char)(state, selectors.taskState) : 0;
 }
 
 static int foreground(Id app, Id *bundle)
 {
-    Id state = get(app, "processState");
-    Id bid = text(app, "bundleIdentifier");
+    Id state = get(app, selectors.processState);
+    Id bid = text(app, selectors.bundleIdentifier);
     const char *name = utf8(bid);
     if (!state || !bid || !*name || ui_noise_token(name)) return 0;
-    if (!flag(state, "isForeground") || task_state(state) == 3) return 0;
-    int pid = pid_field(state, "pid");
-    if (!pid) pid = pid_field(app, "pid");
+    if (!flag(state, selectors.isForeground) || task_state(state) == 3) return 0;
+    int pid = pid_field(state, selectors.pid);
+    if (!pid) pid = pid_field(app, selectors.pid);
     if (pid > 0 && pid != getpid()) {
         *bundle = bid;
         return pid;
@@ -556,12 +818,12 @@ static int foreground(Id app, Id *bundle)
 
 static int frontmost(Id app, Id *bundle)
 {
-    Id controller = get(cls("SBApplicationController"), "sharedInstanceIfExists");
-    Id front = get(app, "_accessibilityFrontMostApplication");
-    if (!front) front = get(controller, "_accessibilityFrontMostApplication");
+    Id controller = get(classes.SBApplicationController, selectors.sharedInstanceIfExists);
+    Id front = get(app, selectors._accessibilityFrontMostApplication);
+    if (!front) front = get(controller, selectors._accessibilityFrontMostApplication);
     int pid = foreground(front, bundle);
     if (pid) return pid;
-    Id apps = objects(get(controller, "runningApplications"));
+    Id apps = objects(get(controller, selectors.runningApplications));
     Size n = count(apps);
     for (Size i = 0; i < n; i++) {
         pid = foreground(at(apps, i), bundle);
@@ -572,13 +834,13 @@ static int frontmost(Id app, Id *bundle)
 
 static Id process_handle(int pid)
 {
-    Id type = cls("RBSProcessIdentifier");
-    if (!has(type, "identifierWithPid:")) return NULL;
-    Id identifier = SEND(Id, int)(type, sel("identifierWithPid:"), pid);
-    Id handles = cls("RBSProcessHandle");
-    Id handle = with(handles, "handleForIdentifier:", identifier);
-    if (!handle && identifier && has(handles, "handleForIdentifier:error:"))
-        handle = SEND(Id, Id, Id *)(handles, sel("handleForIdentifier:error:"), identifier, NULL);
+    Id type = classes.RBSProcessIdentifier;
+    if (!has(type, selectors.identifierWithPid)) return NULL;
+    Id identifier = SEND(Id, int)(type, selectors.identifierWithPid, pid);
+    Id handles = classes.RBSProcessHandle;
+    Id handle = with(handles, selectors.handleForIdentifier, identifier);
+    if (!handle && identifier && has(handles, selectors.handleForIdentifier_error))
+        handle = SEND(Id, Id, Id *)(handles, selectors.handleForIdentifier_error, identifier, NULL);
     return handle;
 }
 
@@ -586,15 +848,15 @@ static Id process_handle(int pid)
 static int visibility(Id state, int host)
 {
     const char *space = "com.apple.frontboard.visibility";
-    Id infos = objects(get(state, "endowmentInfos"));
+    Id infos = objects(get(state, selectors.endowmentInfos));
     Size n = count(infos);
     char pfx_p[48], pfx_s[48];
     int lp = snprintf(pfx_p, sizeof(pfx_p), "UIScene:%d(", host);
     int ls = snprintf(pfx_s, sizeof(pfx_s), "UIScene:%d/", host);
     for (Size i = 0; i < n; i++) {
         Id info = at(infos, i);
-        if (strcmp(utf8(get(info, "endowmentNamespace")), space)) continue;
-        const char *env = utf8(get(info, "environment"));
+        if (strcmp(utf8(get(info, selectors.endowmentNamespace)), space)) continue;
+        const char *env = utf8(get(info, selectors.environment));
         if (!strstr(env, "UISceneHosting") || ui_noise_token(env)) continue;
         const char *m_p = lp > 0 ? strstr(env, pfx_p) : NULL;
         const char *m_s = ls > 0 ? strstr(env, pfx_s) : NULL;
@@ -609,31 +871,36 @@ static int modal_pid(const Request *request, int host)
         int pid = request->candidates[i];
         if (pid == host || pid == getpid()) continue;
         Id handle = process_handle(pid);
-        const char *name = utf8(get(handle, "name"));
+        const char *name = utf8(get(handle, selectors.name));
         if (strstr(name, "WebContent") || strstr(name, "WebKit") || ui_noise_token(name)) continue;
-        Id state = get(handle, "currentState");
+        Id state = get(handle, selectors.currentState);
         if (task_state(state) != 4) continue;
         if (visibility(state, host) == 2) return pid;
     }
     return 0;
 }
 
-static void metadata(Id dict, Kind kind, Id app, Id windows, const Request *request)
+static void metadata(Json *out, Kind kind, Id app, Id windows, const Request *request)
 {
     bool locked = false, cover = false;
     Id bundle = NULL;
     int front = 0, modal = 0;
     if (kind == SpringBoard) {
-        locked = flag(get(cls("SBLockScreenManager"), "sharedInstanceIfExists"), "isUILocked");
+        locked = flag(get(classes.SBLockScreenManager, selectors.sharedInstanceIfExists), selectors.isUILocked);
         cover = cover_sheet(windows);
         if (!locked && !cover) front = frontmost(app, &bundle);
         if (front) modal = modal_pid(request, front);
     }
-    put(dict, "locked", boolean(locked));
-    put(dict, "cover_sheet", boolean(cover));
-    put(dict, "front_pid", number(front));
-    put(dict, "front_bundle", bundle);
-    put(dict, "modal_pid", number(modal));
+    LITERAL(out, ",\"locked\":");
+    json_bool(out, locked);
+    LITERAL(out, ",\"cover_sheet\":");
+    json_bool(out, cover);
+    LITERAL(out, ",\"front_pid\":");
+    json_uint(out, front);
+    LITERAL(out, ",\"front_bundle\":");
+    json_text(out, bundle);
+    LITERAL(out, ",\"modal_pid\":");
+    json_uint(out, modal);
 }
 
 /* Darwin LP64 pthread objects are opaque. Reserve aligned storage for the
@@ -682,7 +949,9 @@ static void page_dealloc(Id self, Sel cmd)
  * Never modify an ancestor's init or dealloc. */
 static bool install_page_hooks(void)
 {
-    Id type = cls("WKAccessibilityWebPageObject");
+    if (!classes.WKAccessibilityWebPageObject)
+        classes.WKAccessibilityWebPageObject = cls("WKAccessibilityWebPageObject");
+    Id type = classes.WKAccessibilityWebPageObject;
     if (!type) return false;
     void *(*method)(Id, Sel) = SYMBOL("class_getInstanceMethod");
     Id (*superclass)(Id) = SYMBOL("class_getSuperclass");
@@ -696,8 +965,8 @@ static bool install_page_hooks(void)
     if (!method || !superclass || !imp || !encoding || !add || !exchange ||
         !store_weak || !load_retained || !release)
         return false;
-    Sel init = sel("init"), dealloc = sel("dealloc");
-    Sel init_hook = sel("xsim_a11y_init"), dealloc_hook = sel("xsim_a11y_dealloc");
+    Sel init = selectors.init, dealloc = selectors.dealloc;
+    Sel init_hook = selectors.xsim_a11y_init, dealloc_hook = selectors.xsim_a11y_dealloc;
     void *a = method(type, init), *b = method(type, dealloc);
     if (!a || !b || method(type, init_hook) || method(type, dealloc_hook)) return false;
     original_init = imp(a);
@@ -715,12 +984,23 @@ static bool install_page_hooks(void)
     return true;
 }
 
-static bool tracking;
+/* dyld image callbacks can race a main-thread snapshot or re-enter during
+ * symbol lookup. Only one caller may install methods, and none may block dyld. */
+static bool track_pages(void)
+{
+    enum { Missing, Installing, Installed };
+    static int state;
+    int expected = Missing;
+    if (!__atomic_compare_exchange_n(&state, &expected, Installing, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE))
+        return expected == Installed;
+    bool ready = install_page_hooks();
+    __atomic_store_n(&state, ready ? Installed : Missing, __ATOMIC_RELEASE);
+    return ready;
+}
 
 static bool warm_cold_pages(Tree *tree)
 {
-    if (!tracking) tracking = install_page_hooks();
-    if (!tracking) return false;
+    if (!track_pages()) return false;
     bool warmed = false;
     for (int i = 0; i < MaxPages; i++) {
         pthread_mutex_lock(&page_lock);
@@ -742,9 +1022,9 @@ static bool warm_cold_pages(Tree *tree)
         pthread_mutex_unlock(&page_lock);
         if (!root_page) continue;
         if (!known) {
-            Id ax_root = get(root_page, "accessibilityRootObjectWrapper");
+            Id ax_root = get(root_page, selectors.accessibilityRootObjectWrapper);
             if (!ax_root) ax_root = root_page;
-            get(ax_root, "accessibilityChildren");
+            get(ax_root, selectors.accessibilityChildren);
             walk(tree, ax_root, 0);
             warmed = true;
         }
@@ -755,16 +1035,15 @@ static bool warm_cold_pages(Tree *tree)
 
 static void walk_page(Tree *tree)
 {
-    if (!tracking) tracking = install_page_hooks();
-    if (!tracking) return;
+    if (!track_pages()) return;
     for (int i = 0; i < MaxPages; i++) {
         pthread_mutex_lock(&page_lock);
         Id root_page = page_identities[i] ? load_retained(&pages[i]) : NULL;
         pthread_mutex_unlock(&page_lock);
         if (!root_page) continue;
-        Id ax_root = get(root_page, "accessibilityRootObjectWrapper");
+        Id ax_root = get(root_page, selectors.accessibilityRootObjectWrapper);
         if (!ax_root) ax_root = root_page;
-        get(ax_root, "accessibilityChildren");
+        get(ax_root, selectors.accessibilityChildren);
         walk(tree, ax_root, 0);
         release(root_page);
     }
@@ -772,40 +1051,49 @@ static void walk_page(Tree *tree)
 
 static Packet snapshot(const Request *request, bool can_defer, bool *deferred)
 {
-    Id reply = dictionary();
-    Kind kind = identify(reply);
-    put(reply, "op", string("snapshot_reply"));
-    put(reply, "req_id", number(request->req_id));
-    Id screen = get(cls("UIScreen"), "mainScreen");
-    CGRect bounds = rectangle(screen, "bounds");
-    double scale = has(screen, "scale") ? SEND(double)(screen, sel("scale")) : 0;
-    put(reply, "screen_w", real(valid(bounds) ? bounds.w : 0));
-    put(reply, "screen_h", real(valid(bounds) ? bounds.h : 0));
-    put(reply, "scale", real(scale > 0 ? scale : 0));
+    refresh_ui_classes();
     Tree *tree = calloc(1, sizeof(*tree));
     if (!tree) return (Packet){0};
-    tree->nodes = array();
-    tree->webviews = array();
-    tree->space = get(screen, "coordinateSpace");
+    Json *out = &tree->reply;
+    LITERAL(out, "{\"op\":\"snapshot_reply\",\"req_id\":");
+    json_uint(out, request->req_id);
+    Kind kind = identify(out);
+    Id screen = get(classes.UIScreen, selectors.mainScreen);
+    CGRect bounds = rectangle(screen, selectors.bounds);
+    double scale = has(screen, selectors.scale) ? SEND(double)(screen, selectors.scale) : 0;
+    LITERAL(out, ",\"screen_w\":");
+    json_real(out, valid(bounds) ? bounds.w : 0);
+    LITERAL(out, ",\"screen_h\":");
+    json_real(out, valid(bounds) ? bounds.h : 0);
+    LITERAL(out, ",\"scale\":");
+    json_real(out, scale > 0 ? scale : 0);
+    LITERAL(out, ",\"nodes\":[");
+    tree->space = get(screen, selectors.coordinateSpace);
     tree->kind = kind;
     Id app = NULL, windows = NULL;
     if (kind == WebContent) {
         if (can_defer && deferred && warm_cold_pages(tree)) {
+            free(out->bytes);
+            free(tree->webviews.bytes);
             free(tree);
             *deferred = true;
             return (Packet){0};
         }
         walk_page(tree);
     } else {
-        app = get(cls("UIApplication"), "sharedApplication");
+        app = get(classes.UIApplication, selectors.sharedApplication);
         windows = app_windows(app);
         walk_list(tree, windows, 0);
     }
-    metadata(reply, kind, app, windows, request);
-    put(reply, "webviews", tree->webviews);
-    put(reply, "nodes", tree->nodes);
+    LITERAL(out, "],\"webviews\":[");
+    if (tree->webviews.failed) out->failed = true;
+    write_bytes(out, tree->webviews.bytes, tree->webviews.length);
+    free(tree->webviews.bytes);
+    LITERAL(out, "]");
+    metadata(out, kind, app, windows, request);
+    Packet packet = finish(out);
     free(tree);
-    return encode(reply);
+    return packet;
 }
 
 /* One reader, one outstanding request. A timed-out callback may still be in
@@ -1044,10 +1332,11 @@ static void *worker(void *arg)
     int fd = connect_host();
     if (fd < 0) return NULL;
     void *pool = pool_push();
-    Id hello = dictionary();
-    put(hello, "op", string("hello"));
-    identify(hello);
-    Packet packet = encode(hello);
+    load_foundation_classes();
+    Json hello = {0};
+    LITERAL(&hello, "{\"op\":\"hello\"");
+    identify(&hello);
+    Packet packet = finish(&hello);
     pool_pop(pool);
     if (send_packet(fd, packet)) {
         setup_main_thread();
@@ -1097,7 +1386,7 @@ static void on_image_added(const void *mh, long slide)
 {
     (void)mh;
     (void)slide;
-    if (!tracking) tracking = install_page_hooks();
+    track_pages();
 }
 
 __attribute__((constructor))
@@ -1110,16 +1399,14 @@ static void start_accessibility(void)
     Size n = strlen(path);
     if (n >= sizeof(address.path) || !load_runtime()) return;
     bool web = strstr(program, "WebContent") != NULL;
+    classes.UIApplication = cls("UIApplication");
     if (!web && !SYMBOL("UIApplicationMain") && !SYMBOL("WKAccessibilityWebPageObject") &&
-        !cls("UIApplication")) return;
+        !classes.UIApplication) return;
     if (pthread_mutex_init(&slot.lock, NULL) || pthread_cond_init(&slot.changed, NULL) ||
         pthread_mutex_init(&page_lock, NULL)) return;
-    if (web) {
-        tracking = install_page_hooks();
-        if (!tracking) {
-            void (*reg)(void (*)(const void *, long)) = SYMBOL("_dyld_register_func_for_add_image");
-            if (reg) reg(on_image_added);
-        }
+    if (web && !track_pages()) {
+        void (*reg)(void (*)(const void *, long)) = SYMBOL("_dyld_register_func_for_add_image");
+        if (reg) reg(on_image_added);
     }
     address.family = 1;
     address.length = (unsigned char)(n + 3);

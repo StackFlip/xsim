@@ -7,8 +7,10 @@ import json
 import os
 import plistlib
 import resource
+import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,7 +23,15 @@ REPO_ROOT = RUNTIME_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from runtime import adhoc_codesign, boot_session, common, frame_receiver, in_container_boot, prepare_runtime  # noqa: E402
+from runtime import (  # noqa: E402
+    adhoc_codesign,
+    boot_session,
+    common,
+    frame_receiver,
+    in_container_boot,
+    prepare_runtime,
+    profile_boot_timeline,
+)
 
 BANNED_HOST_TOKENS = (
     "/home/" + "sal",
@@ -697,7 +707,7 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertTrue((sess_fast / "config/jobs/com.apple.configd_sim.plist").is_symlink())
             self.assertTrue((sess_fast / "config/jobs/com.apple.trustd.plist").is_symlink())
             self.assertTrue((sess_fast / "config/jobs/com.apple.distnoted.xpc.daemon.plist").is_symlink())
-            self.assertTrue((sess_fast / "config/jobs/com.apple.geod.plist").is_symlink())
+            self.assertFalse((sess_fast / "config/jobs/com.apple.geod.plist").exists())
             self.assertTrue((sess_fast / "deferred-config/jobs/com.apple.tccd.plist").is_symlink())
             self.assertFalse((sess_fast / "config/jobs/com.apple.tccd.plist").exists())
             self.assertFalse((sess_fast / "deferred-config/jobs/com.apple.FileProvider.plist").exists())
@@ -1322,7 +1332,49 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertFalse((sess / f"config/jobs/{label}.plist").exists(), label)
             self._assert_ondemand_job(sess / "config/jobs/com.apple.chronod.plist")
             self.assertFalse((sess / "deferred-config/jobs/com.apple.chronod.plist").exists())
-            self.assertEqual(in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S, 1.0)
+            self.assertEqual(in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S, 0.25)
+
+    def test_host_readiness_poll(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = Path(tmp)
+            service = ("display", "label", "display ready", [], [])
+
+            def publish(delay: float) -> None:
+                self.assertEqual(delay, 0.005)
+                (logs / "display.log").write_text("display ready")
+
+            with mock.patch.object(in_container_boot.time, "sleep", side_effect=publish) as sleep:
+                timings = in_container_boot.wait_for_host_services_ready(logs_dir=logs, services=[service])
+            sleep.assert_called_once_with(0.005)
+            self.assertIn("display", timings)
+
+    def test_audio_ondemand_preserves_services_and_injection(self) -> None:
+        label = "com.apple.audio.systemsoundserver-simd"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rr, _, _ = self._stage_fixture(root)
+            source = rr / f"System/Library/LaunchDaemons/{label}.plist"
+            job = {
+                "Label": label,
+                "RunAtLoad": True,
+                "KeepAlive": True,
+                "StartInterval": 60,
+                "MachServices": {"audio.service": True},
+                "ProgramArguments": ["/usr/libexec/systemsoundserver-simd"],
+            }
+            source.write_bytes(plistlib.dumps(job))
+            with mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", str(root / "prepared")):
+                absent = self._stage(root, "no-audio")
+                self.assertFalse((absent / f"config/jobs/{label}.plist").exists())
+                bridge = root / "prepared/bridges/XsimAudioHostSim.dylib"
+                bridge.parent.mkdir()
+                bridge.touch()
+                sess = self._stage(root, "audio")
+            staged = self._assert_ondemand_job(sess / f"config/jobs/{label}.plist")
+            self.assertEqual(staged["MachServices"], job["MachServices"])
+            self.assertIn(bridge.name, staged["EnvironmentVariables"]["DYLD_INSERT_LIBRARIES"])
+            self.assertEqual(staged["EnvironmentVariables"]["XSIM_AUDIO_HOST_BRIDGE"], "1")
+            self.assertEqual(plistlib.loads(source.read_bytes()), job)
 
     def test_capture_ui_daemon_logs_rewrites_three_daemons(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1979,6 +2031,289 @@ class RuntimeUnitTests(unittest.TestCase):
         ):
             in_container_boot._raise_nofile_soft_limit()
             setrlimit_mock.assert_not_called()
+
+
+class AccessibilityBridgeTests(unittest.TestCase):
+    def test_macho_linkage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for arch, cpu in (("x86_64", 0x01000007), ("arm64", 0x0100000C)):
+                output = Path(tmp) / arch
+                try:
+                    prepare_runtime.compile_a11y_host_bridge(output, arch=arch)
+                except FileNotFoundError as exc:
+                    if "Required LLVM tool not found" in str(exc):
+                        self.skipTest(str(exc))
+                    raise
+                data = output.read_bytes()
+                magic, actual_cpu, _, _, commands = struct.unpack_from("<5I", data)
+                self.assertEqual((magic, actual_cpu), (0xFEEDFACF, cpu))
+                offset = 32
+                dependencies = []
+                for _ in range(commands):
+                    kind, size, name = struct.unpack_from("<3I", data, offset)
+                    if kind == 0xC:  # LC_LOAD_DYLIB
+                        dependencies.append(data[offset + name : offset + size].split(b"\0")[0])
+                    offset += size
+                self.assertEqual(dependencies, [b"/usr/lib/libSystem.B.dylib"])
+
+    @unittest.skipUnless(shutil.which("cc"), "native C compiler required")
+    def test_native_walk_and_ndjson(self) -> None:
+        # Include the actual encoder in a native executable. No Darwin library or socket is needed.
+        harness = r"""
+#include "a11y_host_sim.c"
+const char *getprogname(void) { return ""; }
+int *__error(void) { static int err; return &err; }
+static Id missing(const char *name) { (void)name; return NULL; }
+static const char *node_name(Id obj) { (void)obj; return "AccessibilityNode"; }
+/* Model a non-UIView container with 17 leaves. Each successful probe
+ * selects a function matching the exact ABI of the next message send. */
+static int root, list, leaves[17], unexpected, measurements;
+static bool dom;
+static unsigned char probe(Id obj, Sel cmd, Sel key);
+static Id children(Id obj, Sel cmd) { message = probe; return &list; }
+static Size length(Id obj, Sel cmd) { message = probe; return 17; }
+static Id element(Id obj, Sel cmd, Size index) { message = probe; return &leaves[index]; }
+static unsigned char is_leaf(Id obj, Sel cmd) { message = probe; return obj != &root; }
+static CGRect frame(Id obj, Sel cmd) {
+    message = probe;
+    measurements++;
+    return (CGRect){1, 2, 3, 4};
+}
+#if defined(__x86_64__)
+static void indirect_frame(CGRect *out, Id obj, Sel cmd) { *out = frame(obj, cmd); }
+#endif
+static unsigned char probe(Id obj, Sel cmd, Sel key) {
+    if (key == selectors.alpha || key == selectors.isHidden || key == selectors.hidden ||
+        key == selectors.subviews || key == selectors.bounds ||
+        (obj == &root && (key == selectors.accessibilityFrame ||
+                          (!dom && key == selectors.accessibilityElementCount)))) unexpected++;
+    if (key == selectors.isAccessibilityElement) message = is_leaf;
+    else if (obj == &root && key == (dom ? selectors.accessibilityChildren : selectors.accessibilityElements))
+        message = children;
+    else if (obj == &list && key == selectors.count) message = length;
+    else if (obj == &list && key == selectors.objectAtIndex) message = element;
+    else if (key == selectors.accessibilityFrame) message = frame;
+    else return 0;
+    return 1;
+}
+static bool check_tree(bool web) {
+    dom = web;
+    measurements = 0;
+    message = probe;
+#if defined(__x86_64__)
+    stret = indirect_frame;
+#endif
+    Tree tree = {.kind = web ? WebContent : App};
+    walk(&tree, &root, 0);
+    free(tree.reply.bytes);
+    return !unexpected && tree.node_count == 17 && measurements == 17;
+}
+int main(void) {
+#define SET_SELECTOR(field, name) selectors.field = &selectors.field;
+    SELECTORS(SET_SELECTOR)
+    program = "Preferences";
+    cls = missing;
+    object_name = node_name;
+    Request request = {.req_id = UINT64_MAX};
+    if (!send_packet(1, snapshot(&request, false, NULL))) return 1;
+
+    Json out = {0};
+    LITERAL(&out, "{\"text\":");
+    const char sample[] = "\x00\t\r\n\x1f\"\\é🧭\x80\xf0";
+    json_string(&out, sample, sizeof(sample) - 1);
+    LITERAL(&out, ",\"numbers\":[");
+    json_real(&out, -3.125);
+    LITERAL(&out, ",");
+    json_real(&out, __builtin_inf());
+    LITERAL(&out, ",");
+    json_real(&out, __builtin_nan(""));
+    LITERAL(&out, "],\"nodes\":[");
+    for (int i = 0; i < 40; i++)
+        if (!collect_node(NULL, NULL, &out, (CGRect){1,2,3,4}, true, false, i != 0)) return 2;
+    LITERAL(&out, "]");
+    if (out.length <= 4096 || !send_packet(1, finish(&out))) return 3;
+
+    Json overflow = {0};
+    LITERAL(&overflow, "{");
+    write_bytes(&overflow, "", MaxReply);
+    if (!overflow.failed || finish(&overflow).bytes) return 4;
+    if (!check_tree(false) || !check_tree(true)) return 5;
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "encode"
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-I", REPO_ROOT / "adapters/display", "-x", "c", "-", "-ldl", "-o", binary],
+                input=harness.encode(),
+                check=True,
+            )
+            data = subprocess.check_output([binary], env={})
+        self.assertEqual(data.count(b"\n"), 2)
+        snapshot, encoded = map(json.loads, data.splitlines())
+        self.assertEqual(snapshot.pop("op"), "snapshot_reply")
+        self.assertEqual(snapshot.pop("req_id"), 2**64 - 1)
+        self.assertGreater(snapshot.pop("pid"), 0)
+        self.assertEqual(
+            snapshot,
+            dict(
+                process="Preferences",
+                bundle_id="",
+                kind="app",
+                screen_w=0,
+                screen_h=0,
+                scale=0,
+                locked=False,
+                cover_sheet=False,
+                front_pid=0,
+                front_bundle=None,
+                modal_pid=0,
+                nodes=[],
+                webviews=[],
+            ),
+        )
+        self.assertEqual(encoded["text"], '\x00\t\r\n\x1f"\\é🧭��')
+        self.assertEqual(encoded["numbers"], [-3.125, 0, 0])
+        self.assertEqual(len(encoded["nodes"]), 40)
+        self.assertEqual(
+            encoded["nodes"][0],
+            dict(
+                x=1,
+                y=2,
+                w=3,
+                h=4,
+                role="other",
+                label="",
+                value=None,
+                identifier=None,
+                hint=None,
+                enabled=True,
+                traits=0,
+            ),
+        )
+
+
+class BootTimelineTests(unittest.TestCase):
+    def test_session_clocks_and_phase_durations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = {
+                "boot_profile": "full",
+                "boot_start_unix_ms": 1700000000000,
+                "boot_start_monotonic_ms": 5000,
+                "phases_ms": {
+                    "prepare_stage_ms": 100,
+                    "services_start_ms": 105,
+                    "load_parent_ms": 50,
+                    "darlingserver_ready_ms": 50,
+                    "host_services_ms": 80,
+                    "service_wait_start_ms": 156,
+                    "register_and_import_ui_ms": 15,
+                    "import_ui_ms": 15,
+                    "total_in_container_launch_ms": 200,
+                    "first_frame_ms": 810,
+                    "home_ui_seen_ms": 890,
+                    "wallpaper_seen_ms": 900,
+                    "home_ready_ms": 1150,
+                    "deferred_jobs_ms": 32,
+                    "deferred_rc": 0,
+                },
+                "host_services_ms": {"display": 20, "input": 12},
+            }
+            (root / "boot-phases.json").write_text(json.dumps(data))
+            server = root / "prefix/private/var/log/dserver.log"
+            server.parent.mkdir(parents=True)
+            server.write_text(
+                "[1700000000.135000](call, Error)[P:14(2)] XSIM_EXECUTABLE_PATH pid=14(2) birth=1 "
+                "path=/usr/libexec/runningboardd\n"
+                "[1700000000.405123](process, Warning)[P:31(4)] XSIM_SPRINGBOARD_LOAD_VALID pid=31 epoch=1 valid=1\n"
+                "[1700000000.244000](process, Warning) XSIM_LSD_LOAD_VALID pid=12\n"
+                "[1700000000.250000](process, Warning) XSIM_INSTALLD_LOAD_VALID pid=13\n"
+                "[1700000000.550000](process, Warning) XSIM_LSD_LOAD_VALID pid=42\n"
+                "[1700000000.150000](process, Info) launching daemon com.apple.backboardd\n"
+            )
+            logs = root / "logs"
+            logs.mkdir()
+            (logs / "sfb.log").write_bytes(
+                b"\xff\nmono_ms=5160 presentation listener ready\n[780ms] SFB frame provenance: host_pid=1\n"
+            )
+            (logs / "ui.log").write_text("2023-11-14T22:13:20.500Z Runtime host initializer completed\n")
+            report = profile_boot_timeline.profile_session(root)
+            self.assertFalse(report["warnings"])
+            rows = report["milestones"]
+            times = [row["elapsed_ms"] for row in rows]
+            self.assertEqual(times, sorted(times))
+            by_name = {row["name"]: row["elapsed_ms"] for row in rows}
+            self.assertEqual(len(rows), len(by_name))
+            self.assertEqual(by_name["display ready"], 176)
+            self.assertEqual(by_name["host_services"], 185)
+            self.assertEqual(by_name["launch com.apple.backboardd"], 150)
+            self.assertEqual(by_name["launch runningboardd"], 135)
+            self.assertEqual(by_name["XSIM_SPRINGBOARD_LOAD_VALID"], 405.123)
+            self.assertEqual(by_name["XSIM_LSD_LOAD_VALID"], 244)
+            self.assertEqual(by_name["XSIM_INSTALLD_LOAD_VALID"], 250)
+            self.assertEqual(by_name["sfb ready"], 160)
+            self.assertEqual(by_name["sfb first frame"], 780)
+            self.assertEqual(by_name["ui initialized"], 500)
+            self.assertEqual(by_name["deferred_jobs"], 1182)
+            self.assertEqual(sum(row["duration_ms"] or 0 for row in rows), 1182)
+            self.assertEqual(report["largest_phases"][0], {"name": "first_frame", "duration_ms": 610})
+            command = [sys.executable, RUNTIME_DIR / "profile_boot_timeline.py", "--session-dir", root]
+            self.assertEqual(json.loads(subprocess.check_output([*command, "--json"])), report)
+            self.assertIn("Largest phases  first_frame 610.00 ms", subprocess.check_output(command, text=True))
+
+    def test_frame_ring_has_no_first_frame_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            root = parent / "session"
+            root.mkdir()
+            (root / "boot-phases.json").write_text('{"boot_start_unix_ms":1700000000000}')
+            sockets = parent / "run"
+            sockets.mkdir()
+            (parent / "session.json").write_text(json.dumps({"socket_dir": str(sockets)}))
+            ring = sockets / "frames.shm"
+            header = struct.pack("<4sIIIQQIIIIIQI", b"XSFR", 1, 64, 2, 16, 23, 1, 2, 2, 8, 0x42475241, 16, 0)
+            for broken in (header[:32], header + bytes(31), b"bad!" + header[4:] + bytes(32)):
+                ring.write_bytes(broken)
+                report = profile_boot_timeline.profile_session(root)
+                self.assertFalse(report["milestones"])
+                self.assertTrue(any("frames.shm" in message for message in report["warnings"]))
+            ring.write_bytes(header + bytes(32))
+            os.utime(ring, (1700000001, 1700000001))
+            (event,) = profile_boot_timeline.profile_session(root)["milestones"]
+            self.assertEqual(event["name"], "ring mtime (seq=23, 2x2)")
+            self.assertEqual(event["elapsed_ms"], 1000)
+            self.assertIsNone(event["duration_ms"])
+
+    def test_failed_deferred_bootstrap_and_exact_completion(self) -> None:
+        warnings: list[str] = []
+        phases = {"home_ready_ms": 125, "deferred_jobs_ms": 50, "deferred_done_ms": 180, "deferred_rc": 7}
+        events = profile_boot_timeline.phase_events({"phases_ms": phases}, warnings)
+        self.assertEqual(events[-1].elapsed_ms, 180)
+        self.assertEqual(events[-1].duration_ms, 55)
+        self.assertIn("rc=7", warnings[0])
+
+    def test_partial_and_invalid_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ValueError):
+                profile_boot_timeline.profile_session(root / "absent")
+            self.assertFalse(profile_boot_timeline.profile_session(root)["milestones"])
+            (root / "dserver.log").write_text(
+                "[1700000000.100000](process, Warning) XSIM_LSD_LOAD_VALID pid=31 epoch=23 valid=0\n"
+                "XSIM_INSTALLD_LOAD_VALID pid=17 epoch=111 valid=1\n"
+            )
+            for content in ("{", "[]", '{"phases_ms":[]}', '{"phases_ms":{"first_frame_ms":NaN,"home_ready_ms":-1}}'):
+                (root / "boot-phases.json").write_text(content)
+                report = profile_boot_timeline.profile_session(root)
+                self.assertTrue(report["warnings"])
+                first, second = report["milestones"]
+                self.assertEqual(first["name"], "XSIM_LSD_LOAD_VALID (invalid)")
+                self.assertEqual(first["unix_ms"], 1700000000100)
+                self.assertIsNone(first["elapsed_ms"])
+                self.assertIsNone(second["elapsed_ms"])
+                self.assertIsNone(second["unix_ms"])
+                self.assertFalse(report["largest_phases"])
 
 
 if __name__ == "__main__":

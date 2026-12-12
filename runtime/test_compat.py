@@ -355,7 +355,6 @@ void* __bsd_syscall_table[600] = {
             "com.apple.configd_sim",
             "com.apple.trustd",
             "com.apple.distnoted.xpc.daemon",
-            "com.apple.geod",
         }
         expected_deferred = {
             "com.apple.assetsd",
@@ -367,6 +366,7 @@ void* __bsd_syscall_table[600] = {
             "com.apple.searchd",
         }
         expected_full_only = (
+            "com.apple.geod",
             "com.apple.chronod",
             "com.apple.locationd",
             "com.apple.navd",
@@ -391,7 +391,7 @@ void* __bsd_syscall_table[600] = {
         self.assertEqual(in_container_boot.FULL_EAGER_SYMLINK_JOBS, ())
         self.assertEqual(
             in_container_boot.FULL_ONDEMAND_EAGER_JOBS,
-            ("com.apple.chronod", "com.apple.fontservicesd", "com.apple.sleepd"),
+            ("com.apple.geod", "com.apple.chronod", "com.apple.fontservicesd", "com.apple.sleepd"),
         )
         self.assertEqual(in_container_boot.DEFERRED_ONDEMAND_JOBS, ("com.apple.locationd", "com.apple.navd"))
         self.assertEqual(
