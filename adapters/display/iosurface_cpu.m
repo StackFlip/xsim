@@ -49,6 +49,12 @@ extern uint64_t mach_absolute_time(void);
 extern int mach_timebase_info(void *);
 extern int mach_port_type(uint32_t, uint32_t, uint32_t *);
 extern int mach_port_get_refs(uint32_t, uint32_t, int, uint32_t *);
+extern unsigned long CFDictionaryGetTypeID(void);
+extern unsigned long CFArrayGetTypeID(void);
+extern long CFArrayGetCount(const void *);
+extern const void *CFArrayGetValueAtIndex(const void *, long);
+extern char *getenv(const char *);
+extern int strcmp(const char *, const char *);
 
 const void *kIOSurfaceWidth = @"IOSurfaceWidth";
 const void *kIOSurfaceHeight = @"IOSurfaceHeight";
@@ -56,6 +62,18 @@ const void *kIOSurfaceBytesPerRow = @"IOSurfaceBytesPerRow";
 const void *kIOSurfaceBytesPerElement = @"IOSurfaceBytesPerElement";
 const void *kIOSurfacePixelFormat = @"IOSurfacePixelFormat";
 const void *kIOSurfaceAllocSize = @"IOSurfaceAllocSize";
+const void *kIOSurfaceElementWidth = @"IOSurfaceElementWidth";
+const void *kIOSurfaceElementHeight = @"IOSurfaceElementHeight";
+const void *kIOSurfacePlaneInfo = @"IOSurfacePlaneInfo";
+const void *kIOSurfacePlaneWidth = @"IOSurfacePlaneWidth";
+const void *kIOSurfacePlaneHeight = @"IOSurfacePlaneHeight";
+const void *kIOSurfacePlaneBytesPerRow = @"IOSurfacePlaneBytesPerRow";
+const void *kIOSurfacePlaneOffset = @"IOSurfacePlaneOffset";
+const void *kIOSurfacePlaneSize = @"IOSurfacePlaneSize";
+const void *kIOSurfacePlaneBytesPerElement = @"IOSurfacePlaneBytesPerElement";
+const void *kIOSurfacePlaneElementWidth = @"IOSurfacePlaneElementWidth";
+const void *kIOSurfacePlaneElementHeight = @"IOSurfacePlaneElementHeight";
+static const void *const kClientAddress = @"IOSurfaceClientAddress";
 
 #define XSIM_SURFACE_MAGIC 0x53535358u
 #define XSIM_SURFACE_PAGE 4096u
@@ -76,41 +94,53 @@ _Static_assert(sizeof(struct SurfaceStorage) == 48, "preserve shared surface hea
 _Static_assert(__builtin_offsetof(struct SurfaceStorage, allocation_bytes) == 44,
                "allocation size uses only reserved header padding");
 
-static inline unsigned xsim_surface_format_bpe(uint32_t format)
+/* Header page: the version-1 fields and GPU-dirty word keep their offsets.
+ * The layout record lives in formerly unused page bytes; a zero magic marks
+ * a legacy packed allocation whose geometry derives from the pixel format. */
+struct SurfaceHeaderPage {
+    struct SurfaceStorage storage;
+    uint32_t gpu_dirty;
+    uint32_t reserved[3];
+    struct xsim_surface_layout layout;
+};
+_Static_assert(__builtin_offsetof(struct SurfaceHeaderPage, gpu_dirty) == 48, "GPU dirty word offset");
+_Static_assert(__builtin_offsetof(struct SurfaceHeaderPage, layout) == 64, "layout record offset");
+_Static_assert(sizeof(struct SurfaceHeaderPage) <= XSIM_SURFACE_PAGE, "header fits its page");
+
+static uint64_t storage_allocation_bytes(const struct SurfaceStorage *s)
 {
-    switch (format) {
-    case 0x4c303038u: /* 'L008' */
-    case 0x41303038u: /* 'A008' */
-        return 1u;
-    case 0x4c353535u: /* 'L555' */
-    case 0x4c353635u: /* 'L565' */
-    case 0x34343434u: /* '4444' */
-    case 0x32433038u: /* '2C08' */
-    case 0x4c413038u: /* 'LA08' */
-    case 0x4c413838u: /* 'LA88' */
-    case 0x4c303136u: /* 'L016' */
-    case 0x4c303068u: /* 'L00h' */
-        return 2u;
-    case 0x42475241u: /* 'BGRA' */
-    case 0x52474241u: /* 'RGBA' */
-    case 0x5231306bu: /* 'R10k' */
-    case 0x6c313072u: /* 'l10r' */
-    case 0x32433068u: /* '2C0h' */
-    case 0x32433136u: /* '2C16' */
-    case 0x4c303066u: /* 'L00f' */
-    case 0x77333072u: /* 'w30r' */
-        return 4u;
-    case 0x52476841u: /* 'RGhA' */
-    case 0x52476861u: /* 'RGha' */
-    case 0x6c363472u: /* 'l64r' */
-    case 0x77343061u: /* 'w40a' */
-        return 8u;
-    case 0x52476641u: /* 'RGfA' */
-    case 0x52476661u: /* 'RGfa' */
-        return 16u;
-    default:
-        return 0u;
+    return s->allocation_bytes ? s->allocation_bytes : (uint64_t)s->stride * s->height;
+}
+
+/* A legacy header has no layout record: packed, format-derived geometry. */
+static void effective_layout(const struct SurfaceHeaderPage *page, struct xsim_surface_layout *out)
+{
+    if (page->layout.magic == XSIM_SURFACE_LAYOUT_MAGIC) { *out = page->layout; return; }
+    *out = (struct xsim_surface_layout){0};
+    out->bytes_per_element = xsim_surface_format_bpe(page->storage.format);
+    out->element_width = 1;
+    out->element_height = 1;
+}
+
+int xsim_iosurface_diag_enabled(void)
+{
+    static int state = -1;
+    int value = __atomic_load_n(&state, __ATOMIC_RELAXED);
+    if (value < 0) {
+        const char *env = getenv("XSIM_IOSURFACE_DIAG");
+        value = env && env[0] && strcmp(env, "0") != 0;
+        __atomic_store_n(&state, value, __ATOMIC_RELAXED);
     }
+    return value;
+}
+
+static void fourcc_text(uint32_t code, char out[5])
+{
+    for (unsigned i = 0; i < 4; ++i) {
+        char c = (char)(code >> (24 - 8 * i));
+        out[i] = c >= 0x20 && c < 0x7f ? c : '.';
+    }
+    out[4] = 0;
 }
 
 struct MachHeader { uint32_t bits, size, remote, local, voucher; int32_t id; };
@@ -125,8 +155,11 @@ static void *serve_surface_set(void *context);
     struct SurfaceStorage *_storage;
     uint64_t _mappingBytes;
     uint32_t _memoryPort;
-    unsigned _lockOptions;
-    unsigned char _isLocked;
+    /* Recursive lock depth held by this object; at most one read slot of
+     * the shared rwlock word (_storage->locked) is taken per object. */
+    uint32_t _readLockCount;
+    uint32_t _writeLockCount;
+    volatile int _lockGuard;
     unsigned char _ownsStorage;
     unsigned char _portRegistered;
     char _sharedName[100];
@@ -140,6 +173,7 @@ static void *serve_surface_set(void *context);
 - (unsigned long)bytesPerElement;
 - (uint32_t)pixelFormat;
 - (void *)baseAddress;
+- (int)tryLockWithOptions:(uint32_t)options seed:(uint32_t *)seed;
 - (int)lockWithOptions:(uint32_t)options seed:(uint32_t *)seed;
 - (int)unlockWithOptions:(uint32_t)options seed:(uint32_t *)seed;
 @end
@@ -173,20 +207,94 @@ static int number(const void *properties, const void *key, uint32_t *value, int 
     return 1;
 }
 
-static int storage_valid(const struct SurfaceStorage *storage)
+static int storage_valid(const struct SurfaceHeaderPage *page)
 {
-    uint64_t pixelBytes = (uint64_t)storage->stride * storage->height;
-    uint64_t allocationBytes = storage->allocation_bytes ? storage->allocation_bytes : pixelBytes;
-    unsigned bpe = xsim_surface_format_bpe(storage->format);
-    return storage->magic == XSIM_SURFACE_MAGIC && storage->version == 1 &&
-        storage->width && storage->height &&
-        storage->width <= XSIM_FRAME_MAX_DIMENSION &&
-        storage->height <= XSIM_FRAME_MAX_DIMENSION &&
-        bpe != 0 && (uint64_t)storage->stride >= (uint64_t)storage->width * bpe &&
-        allocationBytes >= pixelBytes && allocationBytes <= XSIM_FRAME_MAX_BYTES &&
-        storage->mapping_bytes >= XSIM_SURFACE_PAGE + allocationBytes &&
-        storage->mapping_bytes <= XSIM_FRAME_MAX_BYTES + XSIM_SURFACE_PAGE &&
-        !(storage->mapping_bytes % XSIM_SURFACE_PAGE);
+    const struct SurfaceStorage *storage = &page->storage;
+    uint64_t allocationBytes = storage_allocation_bytes(storage);
+    if (storage->magic != XSIM_SURFACE_MAGIC || storage->version != 1 ||
+        !storage->width || !storage->height ||
+        storage->width > XSIM_FRAME_MAX_DIMENSION || storage->height > XSIM_FRAME_MAX_DIMENSION ||
+        !allocationBytes || allocationBytes > XSIM_FRAME_MAX_BYTES ||
+        storage->mapping_bytes < XSIM_SURFACE_PAGE + allocationBytes ||
+        storage->mapping_bytes > XSIM_FRAME_MAX_BYTES + XSIM_SURFACE_PAGE ||
+        (storage->mapping_bytes % XSIM_SURFACE_PAGE)) return 0;
+    struct xsim_surface_layout layout;
+    effective_layout(page, &layout);
+    if (page->layout.magic != XSIM_SURFACE_LAYOUT_MAGIC) layout.magic = XSIM_SURFACE_LAYOUT_MAGIC;
+    return xsim_layout_valid(&layout, storage->width, storage->height, storage->stride, allocationBytes);
+}
+
+static struct SurfaceHeaderPage *surface_page(const struct SurfaceStorage *storage)
+{
+    return (struct SurfaceHeaderPage *)(uintptr_t)storage;
+}
+
+/* Decodes the creation dictionary. A non-zero return is a rejection reason. */
+static const char *parse_plane(const void *dict, struct xsim_surface_request *req, uint32_t i)
+{
+    struct xsim_surface_plane *p = &req->planes[i];
+    if (!dict || CFGetTypeID(dict) != CFDictionaryGetTypeID()) return "IOSurfacePlaneInfo entry is not a dictionary";
+    if (!number(dict, kIOSurfacePlaneWidth, &p->width, 0) ||
+        !number(dict, kIOSurfacePlaneHeight, &p->height, 0) ||
+        !number(dict, kIOSurfacePlaneBytesPerRow, &p->bytes_per_row, 0) ||
+        !number(dict, kIOSurfacePlaneOffset, &p->offset, 0) ||
+        !number(dict, kIOSurfacePlaneSize, &p->size, 0) ||
+        !number(dict, kIOSurfacePlaneBytesPerElement, &p->bytes_per_element, 0) ||
+        !number(dict, kIOSurfacePlaneElementWidth, &req->plane_element_width[i], 0) ||
+        !number(dict, kIOSurfacePlaneElementHeight, &req->plane_element_height[i], 0))
+        return "non-numeric IOSurfacePlaneInfo property";
+    if (CFDictionaryGetValue(dict, kIOSurfacePlaneOffset)) req->plane_offset_mask |= 1u << i;
+    return 0;
+}
+
+static const char *parse_request(const void *properties, struct xsim_surface_request *req)
+{
+    *req = (struct xsim_surface_request){0};
+    req->pixel_format = XSIM_FRAME_BGRA;
+    req->has_bytes_per_element = CFDictionaryGetValue(properties, kIOSurfaceBytesPerElement) != 0;
+    req->has_client_address = CFDictionaryGetValue(properties, kClientAddress) != 0;
+    if (!number(properties, kIOSurfaceWidth, &req->width, 1) ||
+        !number(properties, kIOSurfaceHeight, &req->height, 1)) return "missing or non-numeric width/height";
+    if (!number(properties, kIOSurfaceBytesPerRow, &req->bytes_per_row, 0) ||
+        !number(properties, kIOSurfacePixelFormat, &req->pixel_format, 0) ||
+        !number(properties, kIOSurfaceBytesPerElement, &req->bytes_per_element, 0) ||
+        !number(properties, kIOSurfaceElementWidth, &req->element_width, 0) ||
+        !number(properties, kIOSurfaceElementHeight, &req->element_height, 0) ||
+        !number(properties, kIOSurfaceAllocSize, &req->alloc_size, 0)) return "non-numeric geometry property";
+    /* Client-provided memory is another process's address: never read it. */
+    if (req->has_client_address) return "IOSurfaceClientAddress unsupported";
+    const void *info = CFDictionaryGetValue(properties, kIOSurfacePlaneInfo);
+    if (!info) return 0;
+    req->has_plane_info = 1;
+    if (CFGetTypeID(info) != CFArrayGetTypeID()) return "IOSurfacePlaneInfo is not an array";
+    long count = CFArrayGetCount(info);
+    req->plane_count = count <= 0 ? 0u : count > 0xffffL ? 0xffffu : (uint32_t)count;
+    for (uint32_t i = 0; i < req->plane_count && i < XSIM_SURFACE_MAX_PLANES; ++i) {
+        const char *why = parse_plane(CFArrayGetValueAtIndex(info, (long)i), req, i);
+        if (why) return why;
+    }
+    return 0;
+}
+
+static void diag_reject(const struct xsim_surface_request *r, const char *why)
+{
+    if (!xsim_iosurface_diag_enabled()) return;
+    char text[5];
+    fourcc_text(r->pixel_format, text);
+    dprintf(2, "IOSurface diag create_rejected pid=%d reason=\"%s\" format=0x%08x('%s') width=%u height=%u "
+               "bytes_per_row=%u bytes_per_element=%u(%s) element_width=%u element_height=%u alloc_size=%u "
+               "plane_info=%d plane_count=%u client_address=%d\n",
+            getpid(), why, r->pixel_format, text, r->width, r->height, r->bytes_per_row,
+            r->bytes_per_element, r->has_bytes_per_element ? "explicit" : "default", r->element_width,
+            r->element_height, r->alloc_size, r->has_plane_info, r->plane_count, r->has_client_address);
+    for (uint32_t i = 0; i < r->plane_count && i < XSIM_SURFACE_MAX_PLANES; ++i) {
+        const struct xsim_surface_plane *p = &r->planes[i];
+        dprintf(2, "IOSurface diag create_rejected_plane index=%u width=%u height=%u bytes_per_row=%u "
+                   "offset=%u(%s) size=%u bytes_per_element=%u element_width=%u element_height=%u\n",
+                i, p->width, p->height, p->bytes_per_row, p->offset,
+                (r->plane_offset_mask >> i) & 1u ? "explicit" : "default", p->size, p->bytes_per_element,
+                r->plane_element_width[i], r->plane_element_height[i]);
+    }
 }
 
 /* LOOKUP_DIAGNOSTICS_BEGIN: also compiled against the fault-injection host. */
@@ -228,7 +336,7 @@ static struct SurfaceStorage *lookup_storage(uint32_t port, uint64_t *mapping, c
     int peerResult = 0;
     uint64_t tick = lookup_now(), rpc_ns = 0;
     struct SurfaceStorage *storage = 0;
-    struct SurfaceStorage header = {0};
+    struct SurfaceHeaderPage header = {0};
     msg.request = (struct LookupRequest){{19 | (21 << 8), sizeof(struct LookupRequest),
         port, replyPort, 0, 0x58534901}, XSIM_SURFACE_MAGIC, 1};
     status = mach_msg(&msg, 1 | 2 | 0x100, sizeof(struct LookupRequest),
@@ -263,19 +371,19 @@ static struct SurfaceStorage *lookup_storage(uint32_t port, uint64_t *mapping, c
     error = headerMap == (void *)-1 ? *__error() : 0;
     lookup_elapsed(stage, tick);
     if (headerMap == (void *)-1) goto failed;
-    header = *(struct SurfaceStorage *)headerMap;
+    header = *(struct SurfaceHeaderPage *)headerMap;
     munmap(headerMap, XSIM_SURFACE_PAGE);
     stage = 4; tick = lookup_now();
     valid = storage_valid(&header);
     lookup_elapsed(stage, tick);
     if (!valid) goto failed;
     stage = 5; tick = lookup_now();
-    storage = mmap(0, (unsigned long)header.mapping_bytes, 3, 1, fd, 0);
+    storage = mmap(0, (unsigned long)header.storage.mapping_bytes, 3, 1, fd, 0);
     error = storage == (void *)-1 ? *__error() : 0;
     lookup_elapsed(stage, tick);
     if (storage == (void *)-1) { storage = 0; goto failed; }
     stage = 6; tick = lookup_now();
-    valid = storage_valid(storage) && storage->mapping_bytes == header.mapping_bytes;
+    valid = storage_valid(surface_page(storage)) && storage->mapping_bytes == header.storage.mapping_bytes;
     lookup_elapsed(stage, tick);
     if (!valid) goto failed;
     stage = 7; tick = lookup_now();
@@ -283,7 +391,7 @@ static struct SurfaceStorage *lookup_storage(uint32_t port, uint64_t *mapping, c
     lookup_elapsed(stage, tick);
     if (refsResult) goto failed;
     close(fd);
-    *mapping = header.mapping_bytes;
+    *mapping = header.storage.mapping_bytes;
     for (uint32_t i = 0; i <= msg.reply.length; ++i) name[i] = msg.reply.name[i];
     if (__atomic_add_fetch(&lookup_successes, 1, __ATOMIC_RELAXED) % 1000 == 0) {
         for (unsigned i = 0; i < 8; ++i)
@@ -301,61 +409,65 @@ failed:;
         msg.reply.header.bits, msg.reply.header.size, msg.reply.header.remote,
         msg.reply.header.local, msg.reply.header.voucher, msg.reply.header.id,
         typeResult, type, getRefs, refs, 100, msg.reply.name, error, valid, refsResult, cleanup);
-    if (storage) munmap(storage, (unsigned long)header.mapping_bytes);
+    if (storage) munmap(storage, (unsigned long)header.storage.mapping_bytes);
     if (fd >= 0) close(fd);
     return 0;
 }
 /* LOOKUP_DIAGNOSTICS_END */
+
+static void spin_guard_acquire(volatile int *lock)
+{
+    while (__atomic_test_and_set(lock, __ATOMIC_ACQUIRE)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+}
+
+static void spin_guard_release(volatile int *lock) { __atomic_clear(lock, __ATOMIC_RELEASE); }
+
+static void diag_lock_conflict(IOSurface *s, uint32_t options, const char *outcome)
+{
+    if (!xsim_iosurface_diag_enabled()) return;
+    uint32_t word = __atomic_load_n(&s->_storage->locked, __ATOMIC_RELAXED);
+    dprintf(2, "IOSurface diag lock_conflict pid=%d id=%u options=%u outcome=%s shared_writer=%u "
+               "shared_readers=%u local_reads=%u local_writes=%u\n",
+            getpid(), s->_storage->id, options, outcome, (word & XSIM_RW_WRITER) ? 1u : 0u,
+            word & XSIM_RW_READERS, s->_readLockCount, s->_writeLockCount);
+}
 
 @implementation IOSurface
 - (id)initWithProperties:(const void *)properties
 {
     self = [super init];
     if (!self || !properties) { [self release]; return 0; }
-    uint32_t width = 0, height = 0, stride = 0, format = XSIM_FRAME_BGRA;
-    uint32_t elementWidth = 1, elementHeight = 1, allocSize = 0;
-    if (!number(properties, kIOSurfaceWidth, &width, 1) ||
-        !number(properties, kIOSurfaceHeight, &height, 1) ||
-        !number(properties, kIOSurfaceBytesPerRow, &stride, 0) ||
-        !number(properties, kIOSurfacePixelFormat, &format, 0) ||
-        !number(properties, @"IOSurfaceElementWidth", &elementWidth, 0) ||
-        !number(properties, @"IOSurfaceElementHeight", &elementHeight, 0) ||
-        !number(properties, kIOSurfaceAllocSize, &allocSize, 0)) {
-        [self release]; return 0;
-    }
-    unsigned expectedElement = xsim_surface_format_bpe(format);
-    uint32_t element = expectedElement;
-    if (!number(properties, kIOSurfaceBytesPerElement, &element, 0) ||
-        CFDictionaryGetValue(properties, @"IOSurfacePlaneInfo") ||
-        CFDictionaryGetValue(properties, @"IOSurfaceClientAddress") ||
-        !width || !height || width > XSIM_FRAME_MAX_DIMENSION ||
-        height > XSIM_FRAME_MAX_DIMENSION || !expectedElement || element != expectedElement ||
-        elementWidth != 1 || elementHeight != 1) {
-        [self release]; return 0;
-    }
-    if (!stride) stride = (width * element + 63u) & ~63u;
-    uint64_t bytes = (uint64_t)stride * height;
-    uint64_t allocationBytes = allocSize ? allocSize : bytes;
-    if ((uint64_t)stride < (uint64_t)width * element || bytes > XSIM_FRAME_MAX_BYTES || allocationBytes < bytes ||
-        allocationBytes > XSIM_FRAME_MAX_BYTES) {
-        [self release]; return 0;
-    }
+    struct xsim_surface_request request;
+    struct xsim_surface_geometry geometry;
+    const char *why = parse_request(properties, &request);
+    if (!why) why = xsim_surface_compute(&request, &geometry);
+    if (why) { diag_reject(&request, why); [self release]; return 0; }
+    uint64_t allocationBytes = geometry.allocation_bytes;
     _mappingBytes = (XSIM_SURFACE_PAGE + allocationBytes + XSIM_SURFACE_PAGE - 1) &
                     ~(uint64_t)(XSIM_SURFACE_PAGE - 1);
     uint32_t identity = __atomic_add_fetch(&nextID, 1, __ATOMIC_RELAXED);
     snprintf(_sharedName, sizeof(_sharedName), "/xsim-iosurface-%d-%u", getpid(), identity);
     int fd = shm_open(_sharedName, 2 | 0x200 | 0x800, 0600); /* RDWR, CREAT, EXCL */
-    if (fd < 0) { [self release]; return 0; }
+    if (fd < 0) { diag_reject(&request, "shm_open failed"); [self release]; return 0; }
     _ownsStorage = 1;
-    if (ftruncate(fd, (int64_t)_mappingBytes)) { close(fd); [self release]; return 0; }
+    if (ftruncate(fd, (int64_t)_mappingBytes)) {
+        close(fd); diag_reject(&request, "ftruncate failed"); [self release]; return 0;
+    }
     _storage = mmap(0, (unsigned long)_mappingBytes, 3, 1, fd, 0); /* READ|WRITE, SHARED */
     close(fd);
-    if (_storage == (void *)-1) { _storage = 0; [self release]; return 0; }
-    *_storage = (struct SurfaceStorage){XSIM_SURFACE_MAGIC, 1, width, height,
-        stride, format, _mappingBytes,
+    if (_storage == (void *)-1) { _storage = 0; diag_reject(&request, "mmap failed"); [self release]; return 0; }
+    /* Fresh pages are zero, like Apple's kernel-backed surfaces: YpCbCr
+     * chroma is not pre-filled with 0x80. */
+    struct SurfaceHeaderPage *page = surface_page(_storage);
+    page->layout = geometry.layout;
+    *_storage = (struct SurfaceStorage){XSIM_SURFACE_MAGIC, 1, request.width, request.height,
+        geometry.bytes_per_row, request.pixel_format, _mappingBytes,
         ((uint32_t)getpid() << 16) ^ identity, 0, 0, (uint32_t)allocationBytes};
-    __atomic_store_n((uint32_t *)((unsigned char *)_storage + sizeof(struct SurfaceStorage)),
-                     0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&page->gpu_dirty, 0u, __ATOMIC_RELEASE);
     return self;
 }
 
@@ -396,39 +508,53 @@ failed:;
 - (unsigned long)width { return _storage->width; }
 - (unsigned long)height { return _storage->height; }
 - (unsigned long)bytesPerRow { return _storage->stride; }
-- (unsigned long)bytesPerElement { return xsim_surface_format_bpe(_storage->format); }
+- (unsigned long)bytesPerElement
+{
+    struct xsim_surface_layout layout;
+    effective_layout(surface_page(_storage), &layout);
+    return layout.bytes_per_element;
+}
 - (uint32_t)pixelFormat { return _storage->format; }
 - (void *)baseAddress { return (unsigned char *)_storage + XSIM_SURFACE_PAGE; }
+/* One non-blocking attempt. 0 = locked, 1 = contended, -1 = invalid. */
+- (int)tryLockWithOptions:(uint32_t)options seed:(uint32_t *)seed
+{
+    if (options & ~3u) return -1;
+    spin_guard_acquire(&_lockGuard);
+    int rc = xsim_rw_try_lock(&_storage->locked, &_readLockCount, &_writeLockCount, options);
+    spin_guard_release(&_lockGuard);
+    if (!rc && seed) *seed = __atomic_load_n(&_storage->seed, __ATOMIC_RELAXED);
+    return rc;
+}
 - (int)lockWithOptions:(uint32_t)options seed:(uint32_t *)seed
 {
-    if (options & ~3u || _isLocked) return XSIM_IOR_BAD_ARGUMENT;
     unsigned tries = 0;
     for (;;) {
-        uint32_t unlocked = 0;
-        if (__atomic_compare_exchange_n(&_storage->locked, &unlocked, 1, 0,
-                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
-        if (options & 2) return XSIM_IOR_BUSY;
-        if (++tries == 2000) return XSIM_IOR_TIMEOUT;
+        int rc = [self tryLockWithOptions:options seed:seed];
+        if (rc < 0) return XSIM_IOR_BAD_ARGUMENT;
+        if (!rc) return 0;
+        if ((options & 2) || ++tries == 2000) {
+            diag_lock_conflict(self, options, (options & 2) ? "busy" : "timeout");
+            return (options & 2) ? XSIM_IOR_BUSY : XSIM_IOR_TIMEOUT;
+        }
         usleep(1000);
     }
-    _isLocked = 1;
-    _lockOptions = options;
-    if (seed) *seed = __atomic_load_n(&_storage->seed, __ATOMIC_RELAXED);
-    return 0;
 }
 - (int)unlockWithOptions:(uint32_t)options seed:(uint32_t *)seed
 {
-    if (!_isLocked || (options & ~3u) || (options & 1) != (_lockOptions & 1))
-        return XSIM_IOR_BAD_ARGUMENT;
-    if (!(options & 1)) __atomic_add_fetch(&_storage->seed, 1, __ATOMIC_RELAXED);
+    if (options & ~3u) return XSIM_IOR_BAD_ARGUMENT;
+    spin_guard_acquire(&_lockGuard);
+    int rc = xsim_rw_unlock(&_storage->locked, &_readLockCount, &_writeLockCount, options);
+    /* The seed advances when a write lock is released. */
+    if (!rc && !(options & 1)) __atomic_add_fetch(&_storage->seed, 1, __ATOMIC_RELAXED);
+    spin_guard_release(&_lockGuard);
+    if (rc) return XSIM_IOR_BAD_ARGUMENT;
     if (seed) *seed = __atomic_load_n(&_storage->seed, __ATOMIC_RELAXED);
-    _isLocked = 0;
-    __atomic_store_n(&_storage->locked, 0, __ATOMIC_RELEASE);
     return 0;
 }
 @end
 
-#define SURFACE_PORT_CAP 2048u
+#define SURFACE_PORT_CAP 8192u
 struct SurfacePortEntry {
     uint32_t port;
     unsigned char deferred_unlink;
@@ -696,17 +822,69 @@ uint32_t IOSurfaceGetID(IOSurface *s) { return s ? s->_storage->id : 0; }
 uint32_t IOSurfaceGetSeed(IOSurface *s)
 { return s ? __atomic_load_n(&s->_storage->seed, __ATOMIC_RELAXED) : 0; }
 void *IOSurfaceGetBaseAddress(IOSurface *s) { return [s baseAddress]; }
-unsigned long IOSurfaceGetPlaneCount(IOSurface *s) { (void)s; return 0; }
+
+static int surface_plane(IOSurface *s, unsigned long index, struct xsim_surface_plane *out)
+{
+    if (!s || !s->_storage || index >= XSIM_SURFACE_MAX_PLANES) return -1;
+    const struct SurfaceHeaderPage *page = surface_page(s->_storage);
+    struct xsim_surface_layout layout;
+    effective_layout(page, &layout);
+    return xsim_layout_plane(&layout, page->storage.width, page->storage.height, page->storage.stride,
+                             storage_allocation_bytes(&page->storage), (uint32_t)index, out);
+}
+
+int xsim_iosurface_copy_plane(const void *raw, uint32_t index, struct xsim_surface_plane *out)
+{
+    return out ? surface_plane((IOSurface *)raw, index, out) : -1;
+}
+
+static int surface_layout(IOSurface *s, struct xsim_surface_layout *out)
+{
+    if (!s || !s->_storage) return -1;
+    effective_layout(surface_page(s->_storage), out);
+    return 0;
+}
+unsigned long IOSurfaceGetPlaneCount(IOSurface *s)
+{ struct xsim_surface_layout l; return surface_layout(s, &l) ? 0 : l.plane_count; }
+unsigned long IOSurfaceGetElementWidth(IOSurface *s)
+{ struct xsim_surface_layout l; return surface_layout(s, &l) ? 0 : l.element_width; }
+unsigned long IOSurfaceGetElementHeight(IOSurface *s)
+{ struct xsim_surface_layout l; return surface_layout(s, &l) ? 0 : l.element_height; }
+unsigned long IOSurfaceGetWidthOfPlane(IOSurface *s, unsigned long i)
+{ struct xsim_surface_plane p; return surface_plane(s, i, &p) ? 0 : p.width; }
+unsigned long IOSurfaceGetHeightOfPlane(IOSurface *s, unsigned long i)
+{ struct xsim_surface_plane p; return surface_plane(s, i, &p) ? 0 : p.height; }
+unsigned long IOSurfaceGetBytesPerRowOfPlane(IOSurface *s, unsigned long i)
+{ struct xsim_surface_plane p; return surface_plane(s, i, &p) ? 0 : p.bytes_per_row; }
+unsigned long IOSurfaceGetBytesPerElementOfPlane(IOSurface *s, unsigned long i)
+{ struct xsim_surface_plane p; return surface_plane(s, i, &p) ? 0 : p.bytes_per_element; }
+unsigned long IOSurfaceGetElementWidthOfPlane(IOSurface *s, unsigned long i)
+{ struct xsim_surface_plane p; return surface_plane(s, i, &p) ? 0 : p.element_width; }
+unsigned long IOSurfaceGetElementHeightOfPlane(IOSurface *s, unsigned long i)
+{ struct xsim_surface_plane p; return surface_plane(s, i, &p) ? 0 : p.element_height; }
+void *IOSurfaceGetBaseAddressOfPlane(IOSurface *s, unsigned long i)
+{
+    struct xsim_surface_plane p;
+    return surface_plane(s, i, &p) ? 0 : (unsigned char *)[s baseAddress] + p.offset;
+}
 int IOSurfaceLock(IOSurface *s, uint32_t options, uint32_t *seed)
 { return s ? [s lockWithOptions:options seed:seed] : XSIM_IOR_BAD_ARGUMENT; }
 int IOSurfaceUnlock(IOSurface *s, uint32_t options, uint32_t *seed)
 { return s ? [s unlockWithOptions:options seed:seed] : XSIM_IOR_BAD_ARGUMENT; }
 
+int xsim_iosurface_try_lock(const void *raw, uint32_t options, uint32_t *seed)
+{
+    IOSurface *s = (IOSurface *)raw;
+    if (!s) return XSIM_IOR_BAD_ARGUMENT;
+    int rc = [s tryLockWithOptions:options seed:seed];
+    return rc < 0 ? XSIM_IOR_BAD_ARGUMENT : rc ? XSIM_IOR_BUSY : 0;
+}
+
 int xsim_iosurface_copy_memory(const void *raw, struct xsim_surface_memory *out)
 {
     IOSurface *surface = (IOSurface *)raw;
     if (!surface || !out || !surface->_storage || !surface->_sharedName[0] ||
-        !storage_valid(surface->_storage)) return -1;
+        !storage_valid(surface_page(surface->_storage))) return -1;
     *out = (struct xsim_surface_memory){.mapping_bytes = surface->_mappingBytes,
                                      .pixel_offset = XSIM_SURFACE_PAGE};
     for (unsigned i = 0; i < sizeof(out->name); ++i) {
@@ -719,8 +897,8 @@ int xsim_iosurface_copy_memory(const void *raw, struct xsim_surface_memory *out)
 static uint32_t *surface_gpu_dirty_ptr(const void *raw)
 {
     IOSurface *surface = (IOSurface *)raw;
-    if (!surface || !surface->_storage || !storage_valid(surface->_storage)) return 0;
-    return (uint32_t *)((unsigned char *)surface->_storage + sizeof(struct SurfaceStorage));
+    if (!surface || !surface->_storage || !storage_valid(surface_page(surface->_storage))) return 0;
+    return &surface_page(surface->_storage)->gpu_dirty;
 }
 
 void xsim_iosurface_set_gpu_dirty(const void *raw, uint32_t dirty)

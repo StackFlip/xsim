@@ -14,6 +14,8 @@ extern uint32_t IOSurfaceGetID(const void *), IOSurfaceGetSeed(const void *);
 extern uint32_t IOSurfaceGetPixelFormat(const void *);
 extern unsigned long IOSurfaceGetWidth(const void *), IOSurfaceGetHeight(const void *);
 extern unsigned long IOSurfaceGetBytesPerRow(const void *), IOSurfaceGetBytesPerElement(const void *), IOSurfaceGetAllocSize(const void *);
+extern unsigned long IOSurfaceGetPlaneCount(const void *);
+extern unsigned long IOSurfaceGetElementWidth(const void *), IOSurfaceGetElementHeight(const void *);
 extern int IOSurfaceLock(const void *, uint32_t, uint32_t *);
 extern int IOSurfaceUnlock(const void *, uint32_t, uint32_t *);
 extern const void *IOCFUnserializeBinary(const char *, unsigned long, const void *, unsigned long, const void **);
@@ -36,6 +38,8 @@ extern const unsigned char kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValue
 extern const unsigned char _xpc_type_data, _xpc_type_uint64;
 extern uint64_t xpc_uint64_get_value(xpc_object_t);
 extern const char *xpc_dictionary_get_string(xpc_object_t, const char *);
+extern _Bool xpc_dictionary_apply(xpc_object_t, _Bool (^)(const char *, xpc_object_t));
+extern int usleep(unsigned);
 #ifdef XSIM_REMOTE_PROPERTIES_DIAGNOSTIC
 extern void CFShow(const void *);
 #endif
@@ -102,11 +106,12 @@ struct Allocation {
     struct Allocation *next;
     struct Allocation *id_next;
     struct Allocation *port_next;
-    struct Peer *lock_owner;
-    uint32_t id, references, lock_options;
+    /* write owner/count/options and total read locks across all peers */
+    struct xsim_alloc_locks locks;
+    uint32_t id, references;
     uint32_t mach_port;
     int cached_state_valid;
-    uint32_t cached_state[18];
+    uint32_t cached_state[XSIM_STATE_WORDS];
     struct xsim_surface_memory cached_memory;
     uint64_t bytes;
     uint64_t use_count;
@@ -119,6 +124,7 @@ struct Reference {
     struct Reference *bucket_next;
     struct Allocation *allocation;
     unsigned count;
+    struct xsim_peer_locks locks; /* this peer's recursive read/write depth */
     uint64_t use_count[2];
 };
 struct Peer {
@@ -131,6 +137,7 @@ static struct Allocation *alloc_id_buckets[ALLOC_HASH_BUCKETS];
 static struct Allocation *alloc_port_buckets[ALLOC_HASH_BUCKETS];
 static uint64_t allocated_bytes;
 static int diagnostic;
+static int iosurface_diag; /* XSIM_IOSURFACE_DIAG=1 */
 static int quiet_logging;
 static const char *g_vulkan_socket = 0;
 static int g_gpud_fd = -1;
@@ -530,16 +537,18 @@ static int ensure_cached_state(struct Allocation *a)
     if (a->cached_state_valid) return 0;
     if (xsim_iosurface_copy_memory(a->surface, &a->cached_memory)) return -1;
     memset(a->cached_state, 0, sizeof(a->cached_state));
-    a->cached_state[1] = a->id;
-    a->cached_state[2] = (uint32_t)IOSurfaceGetAllocSize(a->surface);
-    a->cached_state[3] = (uint32_t)IOSurfaceGetWidth(a->surface);
-    a->cached_state[4] = (uint32_t)IOSurfaceGetHeight(a->surface);
-    a->cached_state[5] = (uint32_t)IOSurfaceGetBytesPerRow(a->surface);
-    a->cached_state[6] = a->cached_memory.pixel_offset;
-    a->cached_state[7] = IOSurfaceGetPixelFormat(a->surface);
-    a->cached_state[10] = (uint32_t)IOSurfaceGetBytesPerElement(a->surface);
-    a->cached_state[11] = 1;
-    a->cached_state[12] = 1;
+    a->cached_state[XSIM_STATE_ID] = a->id;
+    a->cached_state[XSIM_STATE_ALLOC_SIZE] = (uint32_t)IOSurfaceGetAllocSize(a->surface);
+    a->cached_state[XSIM_STATE_WIDTH] = (uint32_t)IOSurfaceGetWidth(a->surface);
+    a->cached_state[XSIM_STATE_HEIGHT] = (uint32_t)IOSurfaceGetHeight(a->surface);
+    a->cached_state[XSIM_STATE_BYTES_PER_ROW] = (uint32_t)IOSurfaceGetBytesPerRow(a->surface);
+    a->cached_state[XSIM_STATE_PIXEL_OFFSET] = a->cached_memory.pixel_offset;
+    a->cached_state[XSIM_STATE_PIXEL_FORMAT] = IOSurfaceGetPixelFormat(a->surface);
+    /* PlaneCount > 0 makes the client fetch each plane through Method 6. */
+    a->cached_state[XSIM_STATE_PLANE_COUNT] = (uint32_t)IOSurfaceGetPlaneCount(a->surface);
+    a->cached_state[XSIM_STATE_BYTES_PER_ELEMENT] = (uint32_t)IOSurfaceGetBytesPerElement(a->surface);
+    a->cached_state[XSIM_STATE_ELEMENT_WIDTH] = (uint32_t)IOSurfaceGetElementWidth(a->surface);
+    a->cached_state[XSIM_STATE_ELEMENT_HEIGHT] = (uint32_t)IOSurfaceGetElementHeight(a->surface);
     a->cached_state_valid = 1;
     return 0;
 }
@@ -548,9 +557,9 @@ static void state(xpc_object_t reply, struct Allocation *a)
 {
     if (!reply) return;
     if (ensure_cached_state(a)) return;
-    /* Exact decoded state offsets. Unknown fields remain zero and planar/GPU
-     * controls return unsupported. This is a packed, CPU-backed allocation. */
-    a->cached_state[13] = IOSurfaceGetSeed(a->surface);
+    /* Exact decoded state offsets. Unknown fields remain zero; planes are
+     * served by Method 6. This is a CPU-backed allocation. */
+    a->cached_state[XSIM_STATE_SEED] = IOSurfaceGetSeed(a->surface);
     xpc_dictionary_set_data(reply, "SurfaceState", a->cached_state, sizeof(a->cached_state));
 }
 
@@ -601,13 +610,33 @@ static void copy_creation_property(const void *key, const void *value, void *tar
     CFDictionarySetValue(target, key, value);
 }
 
+static void diag_keys(const char *what, struct Peer *peer, xpc_object_t request, uint64_t method)
+{
+    if (!iosurface_diag) return;
+    printf("IOSurface.Remote diag %s peer=%p method=%llu keys=", what, (void *)peer,
+           (unsigned long long)method);
+    if (request && xpc_get_type(request) == &_xpc_type_dictionary) {
+        xpc_dictionary_apply(request, ^_Bool(const char *key, xpc_object_t value) {
+            (void)value;
+            printf("%s,", key);
+            return 1;
+        });
+    }
+    printf("\n"); fflush(0);
+}
+
+static const void *client_address_string;
+
 static uint32_t create_or_lookup(struct Peer *peer, xpc_object_t request, xpc_object_t reply)
 {
     const void *surface = 0;
     const void *creation_properties = 0;
     struct Allocation *a = 0;
     xpc_object_t property = xpc_dictionary_get_value(request, "PropertiesDictionary");
-    if (xpc_dictionary_get_value(request, "ClientProvidedShmem")) return UNSUPPORTED;
+    if (xpc_dictionary_get_value(request, "ClientProvidedShmem")) {
+        diag_keys("create_unsupported reason=ClientProvidedShmem", peer, request, 2);
+        return UNSUPPORTED;
+    }
     if (property) {
         size_t length = 0;
         const char *data = xpc_dictionary_get_data(request, "PropertiesDictionary", &length);
@@ -618,7 +647,10 @@ static uint32_t create_or_lookup(struct Peer *peer, xpc_object_t request, xpc_ob
             for (size_t i = 0; i < length; ++i) printf("%02x", (unsigned char)data[i]);
         printf("\n"); fflush(0);
 #endif
-        if (!data || !length || length > 65536) return BAD_ARGUMENT;
+        if (!data || !length || length > 65536) {
+            diag_keys("create_rejected reason=PropertiesDictionary_length", peer, request, 2);
+            return BAD_ARGUMENT;
+        }
         const void *error = 0;
         const void *properties = IOCFUnserializeBinary(data, length, 0, 0, &error);
 #ifdef XSIM_REMOTE_PROPERTIES_DIAGNOSTIC
@@ -627,7 +659,17 @@ static uint32_t create_or_lookup(struct Peer *peer, xpc_object_t request, xpc_ob
         if (error) CFShow(error);
 #endif
         if (error) CFRelease(error);
-        if (!properties) return BAD_ARGUMENT;
+        if (!properties) {
+            diag_keys("create_rejected reason=PropertiesDictionary_unserialize", peer, request, 2);
+            return BAD_ARGUMENT;
+        }
+        if (CFGetTypeID(properties) == CFDictionaryGetTypeID() &&
+            CFDictionaryGetValue(properties, client_address_string)) {
+            /* A client address names another process's memory; never map it. */
+            diag_keys("create_unsupported reason=IOSurfaceClientAddress", peer, request, 2);
+            CFRelease(properties);
+            return UNSUPPORTED;
+        }
         if (CFGetTypeID(properties) == CFDictionaryGetTypeID()) {
             surface = IOSurfaceCreate(properties);
             creation_properties = properties;
@@ -639,12 +681,21 @@ static uint32_t create_or_lookup(struct Peer *peer, xpc_object_t request, xpc_ob
                surface, creation_properties != 0); fflush(0);
 #endif
         if (!surface) {
+            int was_dictionary = creation_properties != 0;
             if (creation_properties) CFRelease(creation_properties);
+            /* The IOSurface port logs the decoded geometry and the exact
+             * reason as "IOSurface diag create_rejected" on stderr. */
+            diag_keys(was_dictionary ? "create_rejected reason=IOSurfaceCreate"
+                                     : "create_rejected reason=PropertiesDictionary_not_dictionary",
+                      peer, request, 2);
             return BAD_ARGUMENT;
         }
     } else if (xpc_dictionary_get_value(request, "LookupID")) {
         uint64_t id = xpc_dictionary_get_uint64(request, "LookupID");
-        if (id > UINT32_MAX || !(a = find((uint32_t)id))) return NOT_FOUND;
+        if (id > UINT32_MAX || !(a = find((uint32_t)id))) {
+            diag_keys("lookup_not_found reason=LookupID", peer, request, 2);
+            return NOT_FOUND;
+        }
     } else {
         uint32_t port = xpc_dictionary_copy_mach_send(request, "MachPort");
         if (!port) return BAD_ARGUMENT;
@@ -654,7 +705,10 @@ static uint32_t create_or_lookup(struct Peer *peer, xpc_object_t request, xpc_ob
         } else {
             surface = IOSurfaceLookupFromMachPort(port);
             mach_port_deallocate(mach_task_self_, port);
-            if (!surface) return NOT_FOUND;
+            if (!surface) {
+                diag_keys("lookup_not_found reason=MachPort", peer, request, 2);
+                return NOT_FOUND;
+            }
             a = find(IOSurfaceGetID(surface));
             if (a) { CFRelease(surface); surface = 0; }
         }
@@ -759,15 +813,32 @@ static uint32_t handle(struct Peer *peer, xpc_object_t request, xpc_object_t rep
         return 0;
     }
     if (method == 2) return create_or_lookup(peer, request, reply);
-    if (method != 3 && method != 4 && method != 5 &&
-        (method < 9 || method > 17) && (method < 20 || method > 23)) return UNSUPPORTED;
+    if (method != 3 && method != 4 && method != 5 && method != 6 &&
+        (method < 9 || method > 17) && (method < 20 || method > 23)) {
+        diag_keys("unsupported_method", peer, request, method);
+        return UNSUPPORTED;
+    }
     uint64_t id = xpc_dictionary_get_uint64(request, "SurfaceID");
     struct Allocation *a = id <= UINT32_MAX ? find((uint32_t)id) : 0;
     struct Reference *r = a ? reference(peer, a) : 0;
     if (!a || !r) return NOT_FOUND;
     if (method == 3) {
-        if (a->lock_owner == peer) return BUSY;
+        if (r->locks.read_count || r->locks.write_count) return BUSY;
         release_reference(peer, r); return 0;
+    }
+    if (method == 6) {
+        xpc_object_t plane_obj = xpc_dictionary_get_value(request, "PlaneIndex");
+        if (!plane_obj || xpc_get_type(plane_obj) != &_xpc_type_uint64) return BAD_ARGUMENT;
+        uint64_t plane_index = xpc_uint64_get_value(plane_obj);
+        if (plane_index > UINT32_MAX) return BAD_ARGUMENT;
+        struct xsim_surface_plane plane;
+        if (xsim_iosurface_copy_plane(a->surface, (uint32_t)plane_index, &plane)) return BAD_ARGUMENT;
+        if (reply) {
+            struct xsim_plane_state ps;
+            xsim_plane_state_fill(&ps, &plane);
+            xpc_dictionary_set_data(reply, "PlaneState", &ps, sizeof(ps));
+        }
+        return 0;
     }
     if (method == 9) return set_value(a, request);
     if (method == 10) return copy_values(a, reply);
@@ -790,17 +861,18 @@ static uint32_t handle(struct Peer *peer, xpc_object_t request, xpc_object_t rep
     if (options > 3) return BAD_ARGUMENT;
     uint32_t seed = 0, result;
     if (method == 4) {
-        if (a->lock_owner) return BUSY;
-        result = (uint32_t)IOSurfaceLock(a->surface, (uint32_t)options, &seed);
+        int check = xsim_ledger_check_lock(&a->locks, &r->locks, peer, (uint32_t)options);
+        if (check == XSIM_LEDGER_BUSY) return BUSY;
+        if (check != XSIM_LEDGER_OK) return BAD_ARGUMENT;
+        result = (uint32_t)xsim_iosurface_try_lock(a->surface, (uint32_t)options, &seed);
         if (!result) {
-            a->lock_owner = peer;
-            a->lock_options = (uint32_t)options;
             if (!(options & 2u)) sync_gpu_surface_to_cpu_if_dirty(a);
+            xsim_ledger_commit_lock(&a->locks, &r->locks, peer, (uint32_t)options);
         }
     } else {
-        if (a->lock_owner != peer) return BAD_ARGUMENT;
+        if (xsim_ledger_check_unlock(&r->locks, (uint32_t)options) != XSIM_LEDGER_OK) return BAD_ARGUMENT;
         result = (uint32_t)IOSurfaceUnlock(a->surface, (uint32_t)options, &seed);
-        if (!result) a->lock_owner = 0;
+        if (!result) xsim_ledger_commit_unlock(&a->locks, &r->locks, (uint32_t)options);
     }
     if (!result && reply) state(reply, a);
     return result;
@@ -815,11 +887,18 @@ static void event(struct Peer *peer, xpc_object_t request)
 #endif
     if (xpc_get_type(request) != &_xpc_type_dictionary) {
         while (peer->references) {
-            struct Allocation *a = peer->references->allocation;
-            if (a->lock_owner == peer) {
-                IOSurfaceUnlock(a->surface, a->lock_options, 0); a->lock_owner = 0;
+            struct Reference *r = peer->references;
+            struct Allocation *a = r->allocation;
+            while (r->locks.read_count > 0) {
+                IOSurfaceUnlock(a->surface, 1u, 0);
+                xsim_ledger_commit_unlock(&a->locks, &r->locks, 1u);
             }
-            release_reference(peer, peer->references);
+            while (r->locks.write_count > 0) {
+                uint32_t write_opts = a->locks.write_options & 2u;
+                IOSurfaceUnlock(a->surface, write_opts, 0);
+                xsim_ledger_commit_unlock(&a->locks, &r->locks, write_opts);
+            }
+            release_reference(peer, r);
         }
         /* XPC may deliver both interruption and invalidation. Its finalizer
          * frees the peer only after the retained event block is disposed. */
@@ -850,6 +929,7 @@ static void event(struct Peer *peer, xpc_object_t request)
 int main(int argc, char **argv)
 {
     const char *name = "com.apple.IOSurface.Remote";
+    iosurface_diag = xsim_iosurface_diag_enabled();
     const char *quiet_env = getenv("XSIM_IOSURFACE_QUIET");
     if (quiet_env && quiet_env[0] && strcmp(quiet_env, "0") != 0) quiet_logging = 1;
     for (int i = 1; i < argc; ++i) {
@@ -869,7 +949,8 @@ int main(int argc, char **argv)
     key_string = CFStringCreateWithCString(0, "key", 0x08000100u);
     value_string = CFStringCreateWithCString(0, "value", 0x08000100u);
     set_values_string = CFStringCreateWithCString(0, "isSetValues", 0x08000100u);
-    if (!key_string || !value_string || !set_values_string) return 3;
+    client_address_string = CFStringCreateWithCString(0, "IOSurfaceClientAddress", 0x08000100u);
+    if (!key_string || !value_string || !set_values_string || !client_address_string) return 3;
     dispatch_queue_t queue = dispatch_queue_create("org.xsim.IOSurface.Remote", 0);
     xpc_connection_t listener = xpc_connection_create(0, queue);
     if (!listener) return 3;

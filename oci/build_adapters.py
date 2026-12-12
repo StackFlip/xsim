@@ -1291,7 +1291,7 @@ def compile_smoke_adapters(*, adapters_dir: Path, work_dir: Path, arch: ArchSpec
         (adapters_display / "bootstrap_host.c", ()),
         (adapters_display / "bootstrap_managed_launch.c", ()),
         (adapters_display / "iosurface_export.c", ()),
-        (adapters_display / "iosurface_remote_server.c", ()),
+        (adapters_display / "iosurface_remote_server.c", ("-fblocks",)),
         (adapters_display / "sfb_listener.c", ()),
         (adapters_display / "indigo_input_bridge.c", ()),
         (adapters_display / "metal_sim_server.c", arch.metal_server_cflags),
