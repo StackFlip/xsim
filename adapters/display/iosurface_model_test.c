@@ -173,6 +173,134 @@ static void test_remote_lock_ledger_and_unwind(void)
     assert(alloc.write_owner == 0 && alloc.write_options == 0);
 }
 
+static void test_compressed_aux_header_planar_surfaces(void)
+{
+    /* Live iOS 26.5 'xf20' 88x88 aux-header planar surface. */
+    struct xsim_surface_request xf20 = {0};
+    xf20.width = 88;
+    xf20.height = 88;
+    xf20.bytes_per_row = 2028;
+    xf20.pixel_format = 0x78663230u; /* xf20 */
+    xf20.bytes_per_element = 1;
+    xf20.has_bytes_per_element = 1;
+    xf20.element_width = 1;
+    xf20.element_height = 1;
+    xf20.alloc_size = 178528;
+    xf20.has_plane_info = 1;
+    xf20.plane_count = 2;
+    xf20.plane_offset_mask = 0x3u;
+    xf20.planes[0] = (struct xsim_surface_plane){
+        .width = 88, .height = 88, .offset = 36608, .bytes_per_row = 512, .size = 118848, .bytes_per_element = 2
+    };
+    xf20.plane_element_width[0] = 1;
+    xf20.plane_element_height[0] = 1;
+    xf20.planes[1] = (struct xsim_surface_plane){
+        .width = 44, .height = 44, .offset = 137024, .bytes_per_row = 512, .size = 59456, .bytes_per_element = 4
+    };
+    xf20.plane_element_width[1] = 1;
+    xf20.plane_element_height[1] = 1;
+
+    struct xsim_surface_geometry geom;
+    assert(xsim_surface_compute(&xf20, &geom) == 0);
+    assert(geom.allocation_bytes == 178528u);
+    assert(geom.layout.plane_count == 2u);
+    assert(xsim_layout_valid(&geom.layout, xf20.width, xf20.height, geom.bytes_per_row,
+                             geom.allocation_bytes) == 1);
+
+    struct xsim_surface_plane p0 = {0}, p1 = {0};
+    assert(xsim_layout_plane(&geom.layout, xf20.width, xf20.height, geom.bytes_per_row,
+                             geom.allocation_bytes, 0, &p0) == 0);
+    assert(xsim_layout_plane(&geom.layout, xf20.width, xf20.height, geom.bytes_per_row,
+                             geom.allocation_bytes, 1, &p1) == 0);
+    assert(p0.offset == 36608u && p0.size == 118848u);
+    assert(p1.offset == 137024u && p1.size == 59456u);
+
+    /* Live iOS 26.5 '420f' 88x88 aux-header planar surface. */
+    struct xsim_surface_request f420 = {0};
+    f420.width = 88;
+    f420.height = 88;
+    f420.bytes_per_row = 1016;
+    f420.pixel_format = 0x34323066u; /* 420f */
+    f420.bytes_per_element = 1;
+    f420.has_bytes_per_element = 1;
+    f420.element_width = 1;
+    f420.element_height = 1;
+    f420.alloc_size = 89472;
+    f420.has_plane_info = 1;
+    f420.plane_count = 2;
+    f420.plane_offset_mask = 0x3u;
+    f420.planes[0] = (struct xsim_surface_plane){
+        .width = 88, .height = 88, .offset = 18368, .bytes_per_row = 256, .size = 59456, .bytes_per_element = 1
+    };
+    f420.plane_element_width[0] = 1;
+    f420.plane_element_height[0] = 1;
+    f420.planes[1] = (struct xsim_surface_plane){
+        .width = 44, .height = 44, .offset = 68608, .bytes_per_row = 256, .size = 29760, .bytes_per_element = 2
+    };
+    f420.plane_element_width[1] = 1;
+    f420.plane_element_height[1] = 1;
+
+    struct xsim_surface_geometry geom420;
+    assert(xsim_surface_compute(&f420, &geom420) == 0);
+    assert(geom420.allocation_bytes == 89472u);
+    assert(xsim_layout_valid(&geom420.layout, f420.width, f420.height, geom420.bytes_per_row,
+                             geom420.allocation_bytes) == 1);
+
+    /* Negative: alloc_size < sum(plane sizes) (118848 + 59456 = 178304). */
+    struct xsim_surface_request small_alloc = xf20;
+    small_alloc.alloc_size = 178303u;
+    assert(xsim_surface_compute(&small_alloc, &geom) != 0);
+    struct xsim_surface_layout bad_sum_layout = {
+        .magic = XSIM_SURFACE_LAYOUT_MAGIC,
+        .plane_count = 2,
+        .bytes_per_element = 1,
+        .element_width = 1,
+        .element_height = 1,
+        .planes = {xf20.planes[0], xf20.planes[1]},
+    };
+    bad_sum_layout.planes[0].element_width = 1;
+    bad_sum_layout.planes[0].element_height = 1;
+    bad_sum_layout.planes[1].element_width = 1;
+    bad_sum_layout.planes[1].element_height = 1;
+    assert(xsim_layout_valid(&bad_sum_layout, 88, 88, 2028, 178303u) == 0);
+
+    /* Negative: plane pixel span overflows alloc_size (170000 + 512*44 = 192528 > 178528). */
+    struct xsim_surface_request oob_offset = xf20;
+    oob_offset.planes[1].offset = 170000u;
+    assert(xsim_surface_compute(&oob_offset, &geom) != 0);
+    struct xsim_surface_layout bad_off_layout = bad_sum_layout;
+    bad_off_layout.planes[1].offset = 170000u;
+    assert(xsim_layout_valid(&bad_off_layout, 88, 88, 2028, 178528u) == 0);
+
+    /* Negative: single explicit plane with size > alloc_size must fail both. */
+    struct xsim_surface_request oversize_plane = {0};
+    oversize_plane.width = 64;
+    oversize_plane.height = 64;
+    oversize_plane.bytes_per_row = 256;
+    oversize_plane.pixel_format = 0x42475241u;
+    oversize_plane.alloc_size = 16384u;
+    oversize_plane.has_plane_info = 1;
+    oversize_plane.plane_count = 1;
+    oversize_plane.plane_offset_mask = 1u;
+    oversize_plane.planes[0] = (struct xsim_surface_plane){
+        .width = 64, .height = 64, .offset = 0, .bytes_per_row = 256, .size = 20000u, .bytes_per_element = 4
+    };
+    oversize_plane.plane_element_width[0] = 1;
+    oversize_plane.plane_element_height[0] = 1;
+    assert(xsim_surface_compute(&oversize_plane, &geom) != 0);
+    struct xsim_surface_layout bad_single = {
+        .magic = XSIM_SURFACE_LAYOUT_MAGIC,
+        .plane_count = 1,
+        .bytes_per_element = 4,
+        .element_width = 1,
+        .element_height = 1,
+        .planes = {oversize_plane.planes[0]},
+    };
+    bad_single.planes[0].element_width = 1;
+    bad_single.planes[0].element_height = 1;
+    assert(xsim_layout_valid(&bad_single, 64, 64, 256, 16384u) == 0);
+}
+
 int main(void)
 {
     test_plane_state_fill_and_packed();
@@ -180,6 +308,7 @@ int main(void)
     test_explicit_planar_info();
     test_cross_process_rwlock();
     test_remote_lock_ledger_and_unwind();
+    test_compressed_aux_header_planar_surfaces();
     puts("iosurface_model_test: OK");
     return 0;
 }

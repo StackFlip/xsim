@@ -110,12 +110,12 @@ sha256 = "8b3e52dfbd8cdc77a6b73eb1cfee733532ef8814e81ab4df9fd962e52a77ea59"
 [[files]]
 path = "display/iosurface_model.h"
 group = "display"
-sha256 = "4ba4f817395a8ead2fb2782a2b00b09871a5a56dfd9f9d0bb5dede1721ccc53c"
+sha256 = "d35d6b50befe50a24de20013cfe1139bf03ccf1d2396ea31287b066f274c89c8"
 
 [[files]]
 path = "display/iosurface_model_test.c"
 group = "display"
-sha256 = "493e329882703b4af7bdffb67676b7f8535b4ba609624298949ce1c878eb5e34"
+sha256 = "ec07896683e8ba452e24852e140936d206f2d8e705e4573f1b0f1fe9b8288093"
 
 [[files]]
 path = "display/iosurface_remote_server.c"

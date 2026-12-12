@@ -226,14 +226,22 @@ static inline const char *xsim_plane_resolve(struct xsim_surface_plane *p, uint3
     if (need > XSIM_FRAME_MAX_BYTES) return "plane size above limit";
     if (!p->size) p->size = (uint32_t)need;
     if (p->size < need) return "plane size below bytes per row * rows";
+    if (p->size > XSIM_FRAME_MAX_BYTES) return "plane size above limit";
     if (!has_offset) {
         uint64_t offset = xsim_align_up(*cursor, XSIM_SURFACE_ROW_ALIGN);
         if (offset > XSIM_FRAME_MAX_BYTES) return "plane offset above limit";
         p->offset = (uint32_t)offset;
+        uint64_t end = offset + p->size;
+        if (end > XSIM_FRAME_MAX_BYTES) return "plane end above limit";
+        if (end > *cursor) *cursor = end;
+    } else {
+        /* Apple compressed/aux-header planar surfaces place an inline metadata
+         * header before p->offset while including it in p->size, so
+         * p->offset + p->size double-counts the header. Check the pixel span. */
+        uint64_t pixel_end = (uint64_t)p->offset + need;
+        if (pixel_end > XSIM_FRAME_MAX_BYTES) return "plane end above limit";
+        if (pixel_end > *cursor) *cursor = pixel_end;
     }
-    uint64_t end = (uint64_t)p->offset + p->size;
-    if (end > XSIM_FRAME_MAX_BYTES) return "plane end above limit";
-    if (end > *cursor) *cursor = end;
     return 0;
 }
 
@@ -258,11 +266,15 @@ static inline const char *xsim_compute_planar(struct xsim_surface_request *req, 
                                               uint64_t *cursor)
 {
     if (req->plane_count > XSIM_SURFACE_MAX_PLANES) return "more than 16 planes";
+    uint64_t size_sum = 0;
     for (uint32_t i = 0; i < req->plane_count; ++i) {
         struct xsim_surface_plane *p = &req->planes[i];
         const char *why = xsim_plane_resolve(p, req->plane_element_width[i], req->plane_element_height[i],
                                              (req->plane_offset_mask >> i) & 1u, cursor);
         if (why) return why;
+        size_sum += p->size;
+        if (size_sum > XSIM_FRAME_MAX_BYTES) return "total plane size above limit";
+        if (size_sum > *cursor) *cursor = size_sum;
         out->layout.planes[i] = *p;
     }
     out->layout.plane_count = req->plane_count;
@@ -329,7 +341,8 @@ static inline int xsim_plane_valid(const struct xsim_surface_plane *p, uint64_t 
         !p->bytes_per_element || p->bytes_per_element > XSIM_SURFACE_MAX_BPE) return 0;
     uint64_t min_row = xsim_min_row_bytes(p->width, p->element_width, p->bytes_per_element);
     uint64_t need = (uint64_t)p->bytes_per_row * xsim_div_ceil(p->height, p->element_height);
-    return p->bytes_per_row >= min_row && p->size >= need && (uint64_t)p->offset + p->size <= alloc;
+    return p->bytes_per_row >= min_row && p->size >= need && p->size <= alloc && need <= alloc &&
+        (uint64_t)p->offset <= alloc - need;
 }
 
 /* Validates a layout read back from shared memory. */
@@ -343,8 +356,11 @@ static inline int xsim_layout_valid(const struct xsim_surface_layout *l, uint32_
         return l->bytes_per_element && l->bytes_per_element <= XSIM_SURFACE_MAX_BPE && stride >= min_row &&
             alloc >= (uint64_t)stride * xsim_div_ceil(height, l->element_height);
     }
+    uint64_t size_sum = 0;
     for (uint32_t i = 0; i < l->plane_count; ++i) {
         if (!xsim_plane_valid(&l->planes[i], alloc)) return 0;
+        size_sum += l->planes[i].size;
+        if (size_sum > alloc) return 0;
     }
     return 1;
 }
