@@ -402,7 +402,8 @@ const ADDITIONAL_CATALOG_RULES: &[CatalogRule] = &[
         tier: CompatTier::Tier3IntentionalUnsupported,
         status: CompatStatus::IntentionalUnsupported,
         expected_errno: DARWIN_ENOTSUP,
-        rationale: "Hardware Secure Enclave / FaceID sensor absent (ADR-0004 Tier 3)",
+        rationale: "Physical Secure Enclave sensor hardware remains Tier 3 ENOTSUP (ADR-0004). \
+                    simctl biometric handles simulated enrollment, match and nonmatch via BiometricKit_Sim.",
     },
     CatalogRule {
         kind: RefusalKind::XpcSelector,

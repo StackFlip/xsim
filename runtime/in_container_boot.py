@@ -208,6 +208,7 @@ CAPTURE_LOG_JOBS = (
 )
 
 FULL_OPTIONAL_ONDEMAND_JOBS = (
+    "com.apple.CoreAuthentication.daemon",
     "com.apple.usernotificationsd",
     "com.apple.logd",
 )

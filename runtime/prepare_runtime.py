@@ -1565,6 +1565,7 @@ APPCTL_ENTITLEMENTS: dict[str, object] = {
     "com.apple.springboard.opensensitiveurl": True,
     "com.apple.systemstatus.domains": ["status-bar-overrides"],
     "com.apple.systemstatus.publisher.domains": ["status-bar-overrides"],
+    "modify-anchor-certificates": True,
 }
 
 

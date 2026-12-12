@@ -509,7 +509,41 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertEqual(env["DYLD_INSERT_LIBRARIES"].split(":").count(path), 1)
 
     def test_boot_script_fits_clippy_include_limit(self) -> None:
-        self.assertLessEqual(len((RUNTIME_DIR / "in_container_boot.py").read_bytes()), 65_536)
+        self.assertLessEqual((RUNTIME_DIR / "in_container_boot.py").stat().st_size, 65_536)
+
+    def test_core_authentication_is_optional_and_on_demand(self) -> None:
+        label = "com.apple.CoreAuthentication.daemon"
+        self.assertIn(label, in_container_boot.FULL_OPTIONAL_ONDEMAND_JOBS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime_root, _, _ = self._stage_fixture(root)
+            job = Path("config/jobs") / f"{label}.plist"
+            self.assertFalse((self._stage(root, "missing") / job).exists())
+            daemon = runtime_root / "System/Library/LaunchDaemons" / job.name
+            services = {f"{label}.service": True}
+            daemon.write_bytes(
+                plistlib.dumps({"Label": label, "RunAtLoad": True, "KeepAlive": True, "MachServices": services})
+            )
+            staged = self._assert_ondemand_job(self._stage(root, "present") / job)
+            self.assertEqual(staged["MachServices"], services)
+
+    def test_appctl_can_modify_trust_anchors(self) -> None:
+        self.assertIs(prepare_runtime.APPCTL_ENTITLEMENTS["modify-anchor-certificates"], True)
+
+    def test_appctl_phase_f_subcommands(self) -> None:
+        source = (RUNTIME_DIR / "xsim_appctl.m").read_text()
+        for command in (
+            "openurl",
+            "ui-keyboard",
+            "ui-locale",
+            "ui-memory-warning",
+            "location-start",
+            "keychain-add-root",
+            "keychain-reset",
+            "biometric",
+        ):
+            with self.subTest(command=command):
+                self.assertIn(f'strcmp(sub, "{command}") == 0', source)
 
     def _assert_ondemand_job(self, path: Path) -> dict:
         self.assertTrue(path.is_file(), path)

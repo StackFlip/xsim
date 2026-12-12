@@ -396,7 +396,7 @@ void* __bsd_syscall_table[600] = {
         self.assertEqual(in_container_boot.DEFERRED_ONDEMAND_JOBS, ("com.apple.locationd", "com.apple.navd"))
         self.assertEqual(
             in_container_boot.FULL_OPTIONAL_ONDEMAND_JOBS,
-            ("com.apple.usernotificationsd", "com.apple.logd"),
+            ("com.apple.CoreAuthentication.daemon", "com.apple.usernotificationsd", "com.apple.logd"),
         )
         self.assertIn("com.apple.diagnosticd", in_container_boot.REWRITTEN_BASE_JOBS)
         self.assertCountEqual(

@@ -7,21 +7,22 @@
  * with matching simulator tool entitlements (`dev.stackflip.xsim-appctl`).
  */
 #import <Foundation/Foundation.h>
+#import <Security/SecCertificate.h>
 #import <dlfcn.h>
+#import <errno.h>
 #import <limits.h>
 #import <mach/mach.h>
+#import <math.h>
+#import <notify.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <stdint.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
+#import <sys/stat.h>
+#import <sys/time.h>
 #import <unistd.h>
-
-extern uint32_t notify_post(const char *name);
-extern uint32_t notify_register_check(const char *name, int *out_token);
-extern uint32_t notify_set_state(int token, uint64_t state64);
-extern uint32_t notify_cancel(int token);
 
 static BOOL load_fw(const char *path) {
     void *h = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
@@ -421,125 +422,144 @@ static int cmd_terminate(const char *bundle_id) {
     return 1;
 }
 
-static BOOL open_url_via_workspace(NSURL *url) {
-    id ws = get_default_workspace();
-    if (!ws) {
-        return NO;
-    }
+typedef enum { OpenFailed, OpenRetry, OpenSucceeded } OpenResult;
 
-    SEL cfgOpenSel = sel_registerName("openURL:configuration:completionHandler:");
-    if ([ws respondsToSelector:cfgOpenSel]) {
-        Class cfgCls = objc_getClass("_LSOpenConfiguration");
-        id cfg = cfgCls ? [[cfgCls alloc] init] : nil;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        __block uintptr_t cb_raw = 0;
-        __block NSError *cb_err = nil;
-        void (^cb)(uintptr_t, NSError *) = ^(uintptr_t raw, NSError *error) {
-            cb_raw = raw;
-            cb_err = error;
-            dispatch_semaphore_signal(sem);
-        };
-        ((void(*)(id, SEL, id, id, id))objc_msgSend)(ws, cfgOpenSel, url, cfg, cb);
-        long w = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
-        fprintf(stderr, "openURL:configuration:completionHandler: -> w=%ld raw=0x%lx err=%s\n",
-                w, (unsigned long)cb_raw, cb_err ? [[cb_err description] UTF8String] : "nil");
-        if (w == 0 && cb_raw != 0 && cb_err == nil) {
-            return YES;
+static OpenResult url_failure(NSError *error) {
+    // LaunchServices can wrap a FrontBoard failure in an underlying error.
+    const int maxErrorDepth = 8;
+    for (int depth = 0; error && depth < maxErrorDepth; ++depth) {
+        if ([error.domain isEqualToString:@"FBSOpenApplicationServiceErrorDomain"] && error.code == 3) {
+            return OpenRetry;
         }
-    }
-
-    SEL sensSel = sel_registerName("openSensitiveURL:withOptions:error:");
-    if ([ws respondsToSelector:sensSel]) {
-        NSError *err = nil;
-        BOOL ok = ((BOOL(*)(id, SEL, id, id, NSError *__autoreleasing *))objc_msgSend)(
-            ws, sensSel, url, @{}, &err);
-        fprintf(stderr, "openSensitiveURL:withOptions:error: -> ok=%d err=%s\n",
-                (int)ok, err ? [[err description] UTF8String] : "nil");
-        if (ok && err == nil) {
-            return YES;
+        if ([error.domain isEqualToString:NSPOSIXErrorDomain] && (error.code == EBUSY || error.code == EAGAIN)) {
+            return OpenRetry;
         }
+        error = error.userInfo[NSUnderlyingErrorKey];
     }
-
-    SEL optsSel = sel_registerName("openURL:withOptions:error:");
-    if ([ws respondsToSelector:optsSel]) {
-        NSError *err = nil;
-        BOOL ok = ((BOOL(*)(id, SEL, id, id, NSError *__autoreleasing *))objc_msgSend)(
-            ws, optsSel, url, @{}, &err);
-        fprintf(stderr, "openURL:withOptions:error: -> ok=%d err=%s\n",
-                (int)ok, err ? [[err description] UTF8String] : "nil");
-        if (ok && err == nil) {
-            return YES;
-        }
-    }
-
-    SEL legacySel = sel_registerName("openURL:");
-    if ([ws respondsToSelector:legacySel]) {
-        BOOL ok = ((BOOL(*)(id, SEL, id))objc_msgSend)(ws, legacySel, url);
-        fprintf(stderr, "openURL: -> ok=%d\n", (int)ok);
-        if (ok) {
-            return YES;
-        }
-    }
-    return NO;
+    return OpenFailed;
 }
 
-static BOOL open_http_url_via_frontboard(NSURL *url) {
+static OpenResult open_workspace_options(id ws, NSURL *url, const char *selector) {
+    SEL sel = sel_registerName(selector);
+    if (![ws respondsToSelector:sel]) {
+        return OpenFailed;
+    }
+    NSError *err = nil;
+    BOOL ok = ((BOOL(*)(id, SEL, id, id, NSError *__autoreleasing *))objc_msgSend)(
+        ws, sel, url, @{}, &err);
+    fprintf(stderr, "%s -> ok=%d err=%s\n", selector, (int)ok, err ? err.description.UTF8String : "nil");
+    return ok && !err ? OpenSucceeded : url_failure(err);
+}
+
+static OpenResult open_workspace_configured(id ws, NSURL *url) {
+    SEL sel = sel_registerName("openURL:configuration:completionHandler:");
+    if (![ws respondsToSelector:sel]) {
+        return OpenFailed;
+    }
+    Class cfgCls = objc_getClass("_LSOpenConfiguration");
+    id cfg = [[cfgCls alloc] init];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block uintptr_t result = 0;
+    __block NSError *err = nil;
+    void (^cb)(uintptr_t, NSError *) = ^(uintptr_t raw, NSError *error) {
+        result = raw;
+        err = error;
+        dispatch_semaphore_signal(sem);
+    };
+    ((void(*)(id, SEL, id, id, id))objc_msgSend)(ws, sel, url, cfg, cb);
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) != 0) {
+        fprintf(stderr, "openURL:configuration:completionHandler: timed out\n");
+        return OpenFailed;
+    }
+    fprintf(stderr, "openURL:configuration:completionHandler: -> raw=0x%lx err=%s\n",
+            (unsigned long)result, err ? err.description.UTF8String : "nil");
+    return result && !err ? OpenSucceeded : url_failure(err);
+}
+
+static OpenResult open_url_via_workspace(NSURL *url, BOOL settings) {
+    id ws = get_default_workspace();
+    if (!ws) {
+        return OpenFailed;
+    }
+    const char *sensitive = "openSensitiveURL:withOptions:error:";
+    OpenResult first = settings ? open_workspace_options(ws, url, sensitive) : open_workspace_configured(ws, url);
+    if (first == OpenSucceeded) {
+        return first;
+    }
+    OpenResult second = settings ? open_workspace_configured(ws, url) : open_workspace_options(ws, url, sensitive);
+    if (second == OpenSucceeded) {
+        return second;
+    }
+    OpenResult failure = first == OpenRetry ? first : second;
+    if (settings) {
+        return failure;
+    }
+    OpenResult options = open_workspace_options(ws, url, "openURL:withOptions:error:");
+    if (options == OpenSucceeded) {
+        return options;
+    }
+    SEL legacySel = sel_registerName("openURL:");
+    if ([ws respondsToSelector:legacySel] && ((BOOL(*)(id, SEL, id))objc_msgSend)(ws, legacySel, url)) {
+        return OpenSucceeded;
+    }
+    return options == OpenRetry ? options : failure;
+}
+
+static OpenResult open_url_with_frontboard(NSURL *url, NSString *bundleId) {
+    OpenResult failure = OpenFailed;
     NSString * const *symPtr = (NSString * const *)dlsym(RTLD_DEFAULT, "FBSOpenApplicationOptionKeyPayloadURL");
     NSString *payloadKey = (symPtr && *symPtr) ? *symPtr : @"__PayloadURL";
     NSDictionary *optsDict = @{ payloadKey: url };
 
     Class svcCls = objc_getClass("FBSOpenApplicationService");
-    if (svcCls) {
-        id svc = ((id(*)(Class, SEL))objc_msgSend)(svcCls, sel_registerName("serviceWithDefaultShellEndpoint"));
-        SEL openSel = sel_registerName("openApplication:withOptions:completion:");
-        if (svc && [svc respondsToSelector:openSel]) {
-            Class optsCls = objc_getClass("FBSOpenApplicationOptions");
-            SEL optsSel = sel_registerName("optionsWithDictionary:");
-            id openOpts = (optsCls && [optsCls respondsToSelector:optsSel])
-                ? ((id(*)(Class, SEL, id))objc_msgSend)(optsCls, optsSel, optsDict)
-                : optsDict;
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            __block id handleOut = nil;
-            __block NSError *openErr = nil;
-            void (^cb)(id, NSError *) = ^(id handle, NSError *error) {
-                handleOut = handle;
-                openErr = error;
-                dispatch_semaphore_signal(sem);
-            };
-            ((void(*)(id, SEL, id, id, id))objc_msgSend)(
-                svc, openSel, @"com.apple.mobilesafari", openOpts, cb);
-            long w = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
-            fprintf(stderr, "FBS openURL mobilesafari -> w=%ld handle=%s err=%s\n",
-                    w, handleOut ? [[handleOut description] UTF8String] : "nil",
-                    openErr ? [[openErr description] UTF8String] : "nil");
-            if (w == 0 && openErr == nil) {
-                return YES;
+    id svc = ((id(*)(Class, SEL))objc_msgSend)(svcCls, sel_registerName("serviceWithDefaultShellEndpoint"));
+    SEL openSel = sel_registerName("openApplication:withOptions:completion:");
+    if ([svc respondsToSelector:openSel]) {
+        Class optsCls = objc_getClass("FBSOpenApplicationOptions");
+        SEL optsSel = sel_registerName("optionsWithDictionary:");
+        id openOpts = [optsCls respondsToSelector:optsSel]
+            ? ((id(*)(Class, SEL, id))objc_msgSend)(optsCls, optsSel, optsDict)
+            : optsDict;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSError *openErr = nil;
+        void (^cb)(id, NSError *) = ^(id handle, NSError *error) {
+            (void)handle;
+            openErr = error;
+            dispatch_semaphore_signal(sem);
+        };
+        ((void(*)(id, SEL, id, id, id))objc_msgSend)(svc, openSel, bundleId, openOpts, cb);
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) == 0) {
+            if (!openErr) {
+                return OpenSucceeded;
             }
+            fprintf(stderr, "FBS openURL %s: %s\n", bundleId.UTF8String, openErr.description.UTF8String);
+            failure = url_failure(openErr);
+        } else {
+            fprintf(stderr, "FBS openURL %s timed out\n", bundleId.UTF8String);
         }
     }
 
     Class sysCls = objc_getClass("FBSSystemService");
-    id sysSvc = sysCls ? ((id(*)(Class, SEL))objc_msgSend)(sysCls, sel_registerName("sharedService")) : nil;
-    if (sysSvc) {
-        SEL openSys = sel_registerName("openApplication:options:withResult:");
-        if ([sysSvc respondsToSelector:openSys]) {
-            dispatch_semaphore_t sem2 = dispatch_semaphore_create(0);
-            __block NSError *sysErr = nil;
-            void (^cb2)(NSError *) = ^(NSError *error) {
-                sysErr = error;
-                dispatch_semaphore_signal(sem2);
-            };
-            ((void(*)(id, SEL, id, id, id))objc_msgSend)(
-                sysSvc, openSys, @"com.apple.mobilesafari", optsDict, cb2);
-            long w = dispatch_semaphore_wait(sem2, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
-            fprintf(stderr, "FBSSystemService openURL mobilesafari -> w=%ld err=%s\n",
-                    w, sysErr ? [[sysErr description] UTF8String] : "nil");
-            if (w == 0 && sysErr == nil) {
-                return YES;
+    id sysSvc = ((id(*)(Class, SEL))objc_msgSend)(sysCls, sel_registerName("sharedService"));
+    SEL openSys = sel_registerName("openApplication:options:withResult:");
+    if ([sysSvc respondsToSelector:openSys]) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSError *sysErr = nil;
+        void (^cb)(NSError *) = ^(NSError *error) {
+            sysErr = error;
+            dispatch_semaphore_signal(sem);
+        };
+        ((void(*)(id, SEL, id, id, id))objc_msgSend)(sysSvc, openSys, bundleId, optsDict, cb);
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) == 0) {
+            if (!sysErr) {
+                return OpenSucceeded;
             }
+            fprintf(stderr, "FBSSystemService openURL %s: %s\n", bundleId.UTF8String, sysErr.description.UTF8String);
+            return failure == OpenRetry ? failure : url_failure(sysErr);
         }
+        fprintf(stderr, "FBSSystemService openURL %s timed out\n", bundleId.UTF8String);
     }
-    return NO;
+    return failure;
 }
 
 static int cmd_openurl(const char *raw_url) {
@@ -553,19 +573,40 @@ static int cmd_openurl(const char *raw_url) {
         fprintf(stderr, "invalid URL `%s` (expected URL with scheme)\n", raw_url);
         return 64;
     }
+    NSString *scheme = url.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"app-settings"]) {
+        NSString *suffix = [urlStr substringFromIndex:scheme.length + 1];
+        url = [NSURL URLWithString:[@"App-prefs:" stringByAppendingString:suffix]];
+        if (!url) {
+            return 64;
+        }
+        scheme = url.scheme.lowercaseString;
+    }
+    BOOL settings = [scheme isEqualToString:@"app-prefs"] || [scheme isEqualToString:@"prefs"];
+    BOOL web = [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
     if (!load_fw("/System/Library/Frameworks/CoreServices.framework/CoreServices")) {
         return 2;
     }
-    load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices");
-
-    if (open_url_via_workspace(url)) {
-        return 0;
+    if (!settings && !web) {
+        return open_url_via_workspace(url, NO) == OpenSucceeded ? 0 : 1;
     }
-    NSString *scheme = url.scheme.lowercaseString;
-    if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) {
-        if (open_http_url_via_frontboard(url)) {
+    BOOL hasFrontBoard = load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices");
+    NSString *bundleId = settings ? @"com.apple.Preferences" : @"com.apple.mobilesafari";
+    const int maxAttempts = 3;
+    const NSTimeInterval retryDelay = 1.5;
+    for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
+        OpenResult workspace = open_url_via_workspace(url, settings);
+        if (workspace == OpenSucceeded) {
             return 0;
         }
+        OpenResult frontBoard = hasFrontBoard ? open_url_with_frontboard(url, bundleId) : OpenFailed;
+        if (frontBoard == OpenSucceeded) {
+            return 0;
+        }
+        if (attempt == maxAttempts || (workspace != OpenRetry && frontBoard != OpenRetry)) {
+            break;
+        }
+        [NSThread sleepForTimeInterval:retryDelay];
     }
     return 1;
 }
@@ -841,6 +882,132 @@ static int cmd_ui_increase_contrast(const char *arg_or_null) {
     } else {
         fprintf(stderr, "ui-increase-contrast: expected get|enabled|disabled, got `%s`\n", arg_or_null);
         return 64;
+    }
+    return 0;
+}
+
+static int cmd_ui_keyboard(const char *arg) {
+    BOOL get = strcmp(arg, "get") == 0;
+    BOOL hide = strcmp(arg, "hide") == 0;
+    BOOL toggle = strcmp(arg, "toggle") == 0;
+    if (!get && !hide && !toggle && strcmp(arg, "show") != 0) {
+        fprintf(stderr, "ui-keyboard: expected get|show|hide|toggle\n");
+        return 64;
+    }
+    if (!load_fw("/System/Library/PrivateFrameworks/GraphicsServices.framework/GraphicsServices")) {
+        return 2;
+    }
+    typedef Boolean (*GetFn)(void);
+    typedef void (*SetFn)(Boolean);
+    GetFn isAttached = (GetFn)dlsym(RTLD_DEFAULT, "GSEventIsHardwareKeyboardAttached");
+    SetFn setAttached = (SetFn)dlsym(RTLD_DEFAULT, "GSEventSetHardwareKeyboardAttached");
+    if (!isAttached || !setAttached) {
+        fprintf(stderr, "ui-keyboard: GraphicsServices keyboard SPI is unavailable\n");
+        return 2;
+    }
+    Boolean attached = isAttached();
+    if (!get) {
+        attached = toggle ? !attached : hide;
+        if (!attached) {
+            for (NSString *domain in @[@"com.apple.Preferences", @"com.apple.keyboard.preferences"]) {
+                CFStringRef app = (__bridge CFStringRef)domain;
+                CFPreferencesSetAppValue(CFSTR("AutomaticMinimizationEnabled"), kCFBooleanFalse, app);
+                if (!CFPreferencesAppSynchronize(app)) {
+                    fprintf(stderr, "ui-keyboard: could not synchronize %s\n", domain.UTF8String);
+                    return 1;
+                }
+            }
+        }
+        setAttached(attached);
+    }
+    puts(attached ? "hidden" : "shown");
+    fflush(stdout);
+    return 0;
+}
+
+static int post_notification(const char *name) {
+    uint32_t rc = notify_post(name);
+    if (rc != NOTIFY_STATUS_OK) {
+        fprintf(stderr, "notify_post %s failed: %u\n", name, rc);
+        return 1;
+    }
+    return 0;
+}
+
+static NSString *current_locale(void) {
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("AppleLocale"), kCFPreferencesAnyApplication));
+    if (![value isKindOfClass:[NSString class]] || ![value length]) {
+        id languages = CFBridgingRelease(
+            CFPreferencesCopyAppValue(CFSTR("AppleLanguages"), kCFPreferencesAnyApplication));
+        value = [languages isKindOfClass:[NSArray class]] ? [languages firstObject] : nil;
+    }
+    if (![value isKindOfClass:[NSString class]] || ![value length]) {
+        return nil;
+    }
+    NSString *locale = [value stringByReplacingOccurrencesOfString:@"-" withString:@"_"];
+    return [NSLocale canonicalLocaleIdentifierFromString:locale];
+}
+
+static int cmd_ui_locale(const char *arg) {
+    if (strcmp(arg, "get") == 0) {
+        NSString *locale = current_locale();
+        if (!locale.length) {
+            fprintf(stderr, "ui-locale: no locale or preferred language is configured\n");
+            return 1;
+        }
+        puts(locale.UTF8String);
+        fflush(stdout);
+        return 0;
+    }
+    const size_t maxLocaleLength = 32;
+    const char *allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+    size_t len = strlen(arg);
+    if (len < 2 || len > maxLocaleLength || strspn(arg, allowed) != len) {
+        fprintf(stderr, "ui-locale: expected a locale identifier of 2 to 32 letters, digits, '_' or '-'\n");
+        return 64;
+    }
+    NSString *input = [NSString stringWithUTF8String:arg];
+    NSString *localeVal = [input stringByReplacingOccurrencesOfString:@"-" withString:@"_"];
+    NSString *langTag = [input stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
+    NSArray *languages = [langTag isEqualToString:@"en-US"] ? @[langTag] : @[langTag, @"en-US"];
+    CFPreferencesSetValue(CFSTR("AppleLocale"), (__bridge CFStringRef)localeVal, kCFPreferencesAnyApplication,
+                          kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFPreferencesSetValue(CFSTR("AppleLanguages"), (__bridge CFArrayRef)languages, kCFPreferencesAnyApplication,
+                          kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (!CFPreferencesAppSynchronize(kCFPreferencesAnyApplication)) {
+        fprintf(stderr, "ui-locale: could not synchronize global preferences\n");
+        return 1;
+    }
+    int failed = post_notification("AppleLanguagePreferencesChangedNotification");
+    failed |= post_notification("com.apple.language.changed");
+    failed |= post_notification("CFLocaleCurrentLocaleDidChangeNotification");
+    if (failed) {
+        return 1;
+    }
+    puts(localeVal.UTF8String);
+    fflush(stdout);
+    return 0;
+}
+
+static int cmd_ui_memory_warning(void) {
+    const char *path = getenv("SIMULATOR_MEMORY_WARNINGS");
+    if (!path || path[0] == '\0') {
+        fprintf(stderr, "ui-memory-warning: SIMULATOR_MEMORY_WARNINGS is unset\n");
+        return 2;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        perror("ui-memory-warning: stat");
+        return 1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        fprintf(stderr, "ui-memory-warning: expected a regular file\n");
+        return 1;
+    }
+    // libdispatch watches this simulator file for EVFILT_VNODE / NOTE_ATTRIB.
+    if (chmod(path, 0644) != 0 || utimes(path, NULL) != 0) {
+        perror("ui-memory-warning: updating file attributes");
+        return 1;
     }
     return 0;
 }
@@ -1209,7 +1376,95 @@ static int cmd_status_bar_override(int argc, const char *argv[], int start_idx) 
     return publish_status_bar_data(pub, domainData);
 }
 
+typedef struct {
+    double interval;
+    double speed;
+    double distance;
+} LocationOptions;
+
+static BOOL parse_finite_double(const char *arg, double *value) {
+    char *end = NULL;
+    *value = strtod(arg, &end);
+    return end != arg && *end == '\0' && isfinite(*value);
+}
+
+static BOOL parse_location_options(int argc, const char *argv[], int *index, LocationOptions *options) {
+    while (*index < argc && strncmp(argv[*index], "--", 2) == 0) {
+        const char *flag = argv[(*index)++];
+        double value;
+        if (*index >= argc || !parse_finite_double(argv[(*index)++], &value) || value <= 0) {
+            return NO;
+        }
+        if (strcmp(flag, "--interval") == 0) {
+            options->interval = value;
+        } else if (strcmp(flag, "--speed") == 0) {
+            options->speed = value;
+        } else if (strcmp(flag, "--distance") == 0) {
+            options->distance = value;
+        } else {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static BOOL supports_location_options(id mgr, LocationOptions options) {
+    if (options.interval > 0 && ![mgr respondsToSelector:sel_registerName("setLocationInterval:")]) {
+        fprintf(stderr, "location-start: interval is unavailable\n");
+        return NO;
+    }
+    if (options.speed > 0 && ![mgr respondsToSelector:sel_registerName("setLocationSpeed:")]
+        && ![mgr respondsToSelector:sel_registerName("setLocationTravellingSpeed:")]) {
+        fprintf(stderr, "location-start: speed is unavailable\n");
+        return NO;
+    }
+    if (options.distance > 0 && ![mgr respondsToSelector:sel_registerName("setLocationDistance:")]) {
+        fprintf(stderr, "location-start: distance is unavailable\n");
+        return NO;
+    }
+    return YES;
+}
+
+static void set_location_double(id mgr, const char *name, double value) {
+    SEL sel = sel_registerName(name);
+    if ([mgr respondsToSelector:sel]) {
+        ((void(*)(id, SEL, double))objc_msgSend)(mgr, sel, value);
+    }
+}
+
+static void configure_location_route(id mgr, LocationOptions options) {
+    SEL repeat = sel_registerName("setLocationRepeatBehavior:");
+    if ([mgr respondsToSelector:repeat]) {
+        ((void(*)(id, SEL, NSInteger))objc_msgSend)(mgr, repeat, (NSInteger)0);
+    }
+    if (options.interval > 0) {
+        SEL delivery = sel_registerName("setLocationDeliveryBehavior:");
+        if ([mgr respondsToSelector:delivery]) {
+            ((void(*)(id, SEL, NSInteger))objc_msgSend)(mgr, delivery, (NSInteger)1);
+        }
+        set_location_double(mgr, "setLocationInterval:", options.interval);
+    }
+    if (options.speed > 0) {
+        set_location_double(mgr, "setLocationSpeed:", options.speed);
+        set_location_double(mgr, "setLocationTravellingSpeed:", options.speed);
+    }
+    if (options.distance > 0) {
+        set_location_double(mgr, "setLocationDistance:", options.distance);
+    }
+}
+
 static int cmd_location(const char *mode, int argc, const char *argv[], int start_idx) {
+    BOOL start = strcmp(mode, "location-start") == 0;
+    BOOL clear = strcmp(mode, "location-clear") == 0;
+    LocationOptions options = {0};
+    if (start && !parse_location_options(argc, argv, &start_idx, &options)) {
+        fprintf(stderr, "location-start: expected positive --interval, --speed or --distance and coordinate pairs\n");
+        return 64;
+    }
+    if (!clear && (start_idx >= argc || (argc - start_idx) % 2 != 0)) {
+        fprintf(stderr, "%s: expected latitude/longitude pairs\n", mode);
+        return 64;
+    }
     if (!load_fw("/System/Library/Frameworks/CoreLocation.framework/CoreLocation")) {
         return 2;
     }
@@ -1218,21 +1473,40 @@ static int cmd_location(const char *mode, int argc, const char *argv[], int star
     if (!simCls || !locCls) {
         return 2;
     }
-    id mgr = [[simCls alloc] init];
-    ((void(*)(id, SEL))objc_msgSend)(mgr, sel_registerName("stopLocationSimulation"));
-    ((void(*)(id, SEL))objc_msgSend)(mgr, sel_registerName("clearSimulatedLocations"));
-    if (strcmp(mode, "location-clear") == 0) {
-        ((void(*)(id, SEL))objc_msgSend)(mgr, sel_registerName("flush"));
-        return 0;
-    }
-    for (int i = start_idx; i + 1 < argc; i += 2) {
-        double lat = strtod(argv[i], NULL);
-        double lon = strtod(argv[i + 1], NULL);
+    // Validate the entire route before stopping a running simulation.
+    NSMutableArray *locations = [NSMutableArray array];
+    for (int i = start_idx; !clear && i < argc; i += 2) {
+        double lat, lon;
+        if (!parse_finite_double(argv[i], &lat) || !parse_finite_double(argv[i + 1], &lon)
+            || fabs(lat) > 90 || fabs(lon) > 180) {
+            fprintf(stderr, "%s: invalid latitude/longitude pair\n", mode);
+            return 64;
+        }
         id loc = ((id(*)(id, SEL, double, double))objc_msgSend)(
             [locCls alloc], sel_registerName("initWithLatitude:longitude:"), lat, lon);
+        if (!loc) {
+            return 1;
+        }
+        [locations addObject:loc];
+    }
+    id mgr = [[simCls alloc] init];
+    if (!mgr) {
+        return 1;
+    }
+    if (start && !supports_location_options(mgr, options)) {
+        return 2;
+    }
+    ((void(*)(id, SEL))objc_msgSend)(mgr, sel_registerName("stopLocationSimulation"));
+    ((void(*)(id, SEL))objc_msgSend)(mgr, sel_registerName("clearSimulatedLocations"));
+    for (id loc in locations) {
         ((void(*)(id, SEL, id))objc_msgSend)(mgr, sel_registerName("appendSimulatedLocation:"), loc);
     }
-    ((void(*)(id, SEL))objc_msgSend)(mgr, sel_registerName("startLocationSimulation"));
+    if (start) {
+        configure_location_route(mgr, options);
+    }
+    if (!clear) {
+        ((void(*)(id, SEL))objc_msgSend)(mgr, sel_registerName("startLocationSimulation"));
+    }
     ((void(*)(id, SEL))objc_msgSend)(mgr, sel_registerName("flush"));
     return 0;
 }
@@ -1503,6 +1777,158 @@ static int cmd_addmedia(int argc, const char *argv[], int start_idx) {
     return 0;
 }
 
+static int cmd_keychain(const char *derPath) {
+    if (!load_fw("/System/Library/Frameworks/Security.framework/Security")) {
+        return 2;
+    }
+    typedef CFTypeRef (*StoreFn)(int);
+    typedef SecCertificateRef (*CreateFn)(CFAllocatorRef, CFDataRef);
+    typedef OSStatus (*SetFn)(CFTypeRef, SecCertificateRef, CFTypeRef);
+    typedef OSStatus (*RemoveFn)(CFTypeRef);
+    StoreFn storeForDomain = (StoreFn)dlsym(RTLD_DEFAULT, "SecTrustStoreForDomain");
+    CreateFn createCert = (CreateFn)dlsym(RTLD_DEFAULT, "SecCertificateCreateWithData");
+    SetFn setTrust = (SetFn)dlsym(RTLD_DEFAULT, "SecTrustStoreSetTrustSettings");
+    RemoveFn removeAll = (RemoveFn)dlsym(RTLD_DEFAULT, "SecTrustStoreRemoveAll");
+    if (!storeForDomain || (derPath ? (!createCert || !setTrust) : !removeAll)) {
+        fprintf(stderr, "keychain: Security trust store SPI is unavailable\n");
+        return 2;
+    }
+    const int userDomain = 1; // kSecTrustStoreDomainUser
+    CFTypeRef store = storeForDomain(userDomain);
+    if (!store) {
+        fprintf(stderr, "SecTrustStoreForDomain: user trust store unavailable\n");
+        return 1;
+    }
+    if (!derPath) {
+        OSStatus st = removeAll(store);
+        if (st != 0) {
+            fprintf(stderr, "SecTrustStoreRemoveAll OSStatus=%d\n", (int)st);
+            return 1;
+        }
+        return 0;
+    }
+    NSString *path = [NSString stringWithUTF8String:derPath];
+    NSData *data = path ? [NSData dataWithContentsOfFile:path] : nil;
+    if (!data.length) {
+        fprintf(stderr, "keychain-add-root: cannot read DER certificate at %s\n", derPath);
+        return 1;
+    }
+    SecCertificateRef cert = createCert(NULL, (__bridge CFDataRef)data);
+    if (!cert) {
+        fprintf(stderr, "keychain-add-root: invalid DER certificate\n");
+        return 1;
+    }
+    OSStatus st = setTrust(store, cert, NULL);
+    CFRelease(cert);
+    if (st != 0) {
+        fprintf(stderr, "SecTrustStoreSetTrustSettings OSStatus=%d\n", (int)st);
+        return 1;
+    }
+    return 0;
+}
+
+static int biometric_enrollment(const char *action) {
+    const char *name = "com.apple.BiometricKit.enrollmentChanged";
+    BOOL query = strcmp(action, "status") == 0;
+    uint64_t state = strcmp(action, "enroll") == 0;
+    int token;
+    uint32_t rc = notify_register_check(name, &token);
+    if (rc != NOTIFY_STATUS_OK) {
+        fprintf(stderr, "biometric: notify_register_check failed: %u\n", rc);
+        return 1;
+    }
+    rc = query ? notify_get_state(token, &state) : notify_set_state(token, state);
+    int failed = 0;
+    if (rc != NOTIFY_STATUS_OK) {
+        fprintf(stderr, "biometric: %s failed: %u\n", action, rc);
+        failed = 1;
+    } else if (!query) {
+        failed = post_notification(name);
+        failed |= post_notification("com.apple.LocalAuthentication.environment.StateDidChange");
+    }
+    rc = notify_cancel(token);
+    if (rc != NOTIFY_STATUS_OK) {
+        fprintf(stderr, "biometric: notify_cancel failed: %u\n", rc);
+        return 1;
+    }
+    if (query && !failed) {
+        puts(state ? "enrolled" : "unenrolled");
+        fflush(stdout);
+    }
+    return failed;
+}
+
+static int cmd_biometric(const char *action, const char *kind) {
+    if (strcmp(action, "enroll") == 0 || strcmp(action, "unenroll") == 0 || strcmp(action, "status") == 0) {
+        return kind ? 64 : biometric_enrollment(action);
+    }
+    BOOL match = strcmp(action, "match") == 0;
+    if (!kind) {
+        kind = "auto";
+    }
+    BOOL both = strcmp(kind, "auto") == 0;
+    BOOL face = both || strcmp(kind, "face") == 0;
+    BOOL touch = both || strcmp(kind, "touch") == 0;
+    if ((!match && strcmp(action, "nonmatch") != 0) || (!face && !touch)) {
+        fprintf(stderr, "biometric: expected enroll|unenroll|status or match|nonmatch [face|touch|auto]\n");
+        return 64;
+    }
+    int failed = 0;
+    if (face) {
+        failed = post_notification(match ? "com.apple.BiometricKit_Sim.pearl.match"
+                                         : "com.apple.BiometricKit_Sim.pearl.nomatch");
+    }
+    if (touch) {
+        failed |= post_notification(match ? "com.apple.BiometricKit_Sim.fingerTouch.match"
+                                          : "com.apple.BiometricKit_Sim.fingerTouch.nomatch");
+    }
+    return failed;
+}
+
+static int dispatch_controls(const char *sub, int argc, const char *argv[]) {
+    if (strcmp(sub, "ui-content-size") == 0) {
+        return cmd_ui_content_size(argc >= 3 ? argv[2] : "get");
+    }
+    if (strcmp(sub, "ui-increase-contrast") == 0) {
+        return cmd_ui_increase_contrast(argc >= 3 ? argv[2] : "get");
+    }
+    if (strcmp(sub, "frontmost") == 0) {
+        return cmd_frontmost();
+    }
+    if (strcmp(sub, "ui-appearance") == 0) {
+        return cmd_ui_appearance(argc >= 3 ? argv[2] : "get");
+    }
+    if (strcmp(sub, "shake") == 0) {
+        return cmd_shake();
+    }
+    if (strcmp(sub, "rotate") == 0 && argc >= 3) {
+        return cmd_rotate(argv[2]);
+    }
+    if (strcmp(sub, "status-bar-clear") == 0) {
+        return cmd_status_bar_clear();
+    }
+    if (strcmp(sub, "status-bar-override") == 0) {
+        return cmd_status_bar_override(argc, argv, 2);
+    }
+    if (strcmp(sub, "location-clear") == 0) {
+        return cmd_location("location-clear", argc, argv, 2);
+    }
+    if ((strcmp(sub, "location-set") == 0 || strcmp(sub, "location-start") == 0) && argc >= 4) {
+        return cmd_location(sub, argc, argv, 2);
+    }
+    if (strcmp(sub, "push") == 0 && argc >= 4) {
+        return cmd_push(argv[2], argv[3]);
+    }
+    if (strcmp(sub, "privacy") == 0 && argc >= 4) {
+        return cmd_privacy(argv[2], argv[3], argc >= 5 ? argv[4] : NULL);
+    }
+    if (strcmp(sub, "addmedia") == 0 && argc >= 3) {
+        return cmd_addmedia(argc, argv, 2);
+    }
+    fprintf(stderr, "invalid xsim-appctl invocation\n");
+    return 64;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc < 2) {
@@ -1541,46 +1967,24 @@ int main(int argc, const char *argv[]) {
         if (strcmp(sub, "pbpaste") == 0) {
             return cmd_pbpaste();
         }
-        if (strcmp(sub, "ui-content-size") == 0) {
-            return cmd_ui_content_size(argc >= 3 ? argv[2] : "get");
+        if (strcmp(sub, "ui-keyboard") == 0 && argc <= 3) {
+            return cmd_ui_keyboard(argc == 3 ? argv[2] : "get");
         }
-        if (strcmp(sub, "ui-increase-contrast") == 0) {
-            return cmd_ui_increase_contrast(argc >= 3 ? argv[2] : "get");
+        if (strcmp(sub, "ui-locale") == 0 && argc <= 3) {
+            return cmd_ui_locale(argc == 3 ? argv[2] : "get");
         }
-        if (strcmp(sub, "frontmost") == 0) {
-            return cmd_frontmost();
+        if (strcmp(sub, "ui-memory-warning") == 0 && argc == 2) {
+            return cmd_ui_memory_warning();
         }
-        if (strcmp(sub, "ui-appearance") == 0) {
-            return cmd_ui_appearance(argc >= 3 ? argv[2] : "get");
+        if (strcmp(sub, "keychain-add-root") == 0 && argc >= 3) {
+            return cmd_keychain(argv[2]);
         }
-        if (strcmp(sub, "shake") == 0) {
-            return cmd_shake();
+        if (strcmp(sub, "keychain-reset") == 0 && argc == 2) {
+            return cmd_keychain(NULL);
         }
-        if (strcmp(sub, "rotate") == 0 && argc >= 3) {
-            return cmd_rotate(argv[2]);
+        if (strcmp(sub, "biometric") == 0 && argc >= 3 && argc <= 4) {
+            return cmd_biometric(argv[2], argc == 4 ? argv[3] : NULL);
         }
-        if (strcmp(sub, "status-bar-clear") == 0) {
-            return cmd_status_bar_clear();
-        }
-        if (strcmp(sub, "status-bar-override") == 0) {
-            return cmd_status_bar_override(argc, argv, 2);
-        }
-        if (strcmp(sub, "location-clear") == 0) {
-            return cmd_location("location-clear", argc, argv, 2);
-        }
-        if ((strcmp(sub, "location-set") == 0 || strcmp(sub, "location-start") == 0) && argc >= 4) {
-            return cmd_location(sub, argc, argv, 2);
-        }
-        if (strcmp(sub, "push") == 0 && argc >= 4) {
-            return cmd_push(argv[2], argv[3]);
-        }
-        if (strcmp(sub, "privacy") == 0 && argc >= 4) {
-            return cmd_privacy(argv[2], argv[3], argc >= 5 ? argv[4] : NULL);
-        }
-        if (strcmp(sub, "addmedia") == 0 && argc >= 3) {
-            return cmd_addmedia(argc, argv, 2);
-        }
-        fprintf(stderr, "invalid xsim-appctl invocation\n");
-        return 64;
+        return dispatch_controls(sub, argc, argv);
     }
 }
