@@ -885,3 +885,254 @@ fn error_reply_keeps_springboard_connected_for_subsequent_capture() -> Result<()
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+fn audio_stream(path: &Path, magic: [u8; 4]) -> Result<UnixStream, Box<dyn Error>> {
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(&magic)?;
+    stream.write_all(&1_u32.to_le_bytes())?;
+    stream.write_all(&48_000_u32.to_le_bytes())?;
+    stream.write_all(&2_u16.to_le_bytes())?;
+    stream.write_all(&1_u16.to_le_bytes())?;
+    Ok(stream)
+}
+
+fn mic_packet(stream: &mut UnixStream) -> Result<[u8; 4096], Box<dyn Error>> {
+    let mut size = [0; 4];
+    stream.read_exact(&mut size)?;
+    assert_eq!(u32::from_le_bytes(size), 4096);
+    let mut pcm = [0; 4096];
+    stream.read_exact(&mut pcm)?;
+    Ok(pcm)
+}
+
+fn mic_post(
+    addr: SocketAddr,
+    target: &str,
+    body: &[u8],
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    let (status, response) = http_req(addr, "POST", target, &[], body)?;
+    assert_eq!(status, 200);
+    let json: serde_json::Value = serde_json::from_slice(&response)?;
+    assert_eq!(
+        json.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+    Ok(json)
+}
+
+fn audio_health(addr: SocketAddr) -> Result<serde_json::Value, Box<dyn Error>> {
+    let (status, response) = http_req(addr, "GET", "/health", &[], &[])?;
+    assert_eq!(status, 200);
+    let json: serde_json::Value = serde_json::from_slice(&response)?;
+    json.get("audio")
+        .cloned()
+        .ok_or_else(|| "missing audio health".into())
+}
+
+fn verify_440_hz(mic: &mut UnixStream) -> Result<(), Box<dyn Error>> {
+    let mut samples = Vec::new();
+    for _ in 0..10 {
+        for frame in mic_packet(mic)?.as_chunks::<8>().0 {
+            let (left, right) = frame.split_first_chunk::<4>().ok_or("missing channel")?;
+            assert_eq!(left, right);
+            samples.push(f32::from_le_bytes(*left));
+        }
+    }
+    let crossings = samples
+        .array_windows::<2>()
+        .take(4799)
+        .filter(|[a, b]| *a <= 0.0 && *b > 0.0)
+        .count();
+    assert_eq!(crossings * 10, 440, "cycles in 100 ms");
+    let peak = samples.into_iter().fold(0.0_f32, f32::max);
+    assert!((peak - 0.5).abs() < 0.001);
+    Ok(())
+}
+
+#[test]
+fn mic_tone_and_speaker_stream_concurrently_until_clear() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("mic-tone")?;
+    let cfg = base_cfg(&root, true);
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing http")?;
+    let socket = cfg.audio_socket.as_deref().ok_or("missing audio")?;
+    let audio = handle.audio().ok_or("no server")?;
+    let output = audio.subscribe();
+    let mut speaker = audio_stream(socket, *b"XSA0")?;
+    let tone = br#"{"freq_hz":440.0,"amplitude":0.5,"duration_ms":2000,"loop":true}"#;
+    let response = mic_post(addr, "/audio/mic/tone", tone)?;
+    assert_eq!(response["frames_queued"], 96_000);
+    assert_eq!(response["looping"], true);
+    let before = audio_health(addr)?;
+    assert_eq!(before["mic_queued_frames"], 96_000);
+    assert_eq!(before["mic_connected"], false);
+    assert_eq!(before["mic_frames_sent"], 0);
+
+    let mut mic = audio_stream(socket, *b"XSI0")?;
+    verify_440_hz(&mut mic)?;
+    let pcm = 0.25_f32.to_le_bytes().repeat(1024);
+    speaker.write_all(&4096_u32.to_le_bytes())?;
+    speaker.write_all(&pcm)?;
+    assert_eq!(output.recv_timeout(Duration::from_secs(2))?, pcm);
+    let during = audio_health(addr)?;
+    assert_eq!(during["connected"], true);
+    assert_eq!(during["frames_received"], 1);
+    assert_eq!(during["mic_connected"], true);
+    assert!(during["mic_frames_sent"].as_u64().ok_or("missing sent")? >= 512 * 9);
+    mic_post(addr, "/audio/mic/clear", &[])?;
+    assert_eq!(audio_health(addr)?["mic_queued_frames"], 0);
+    // Previously written packets may still be buffered in the socket.
+    for _ in 0..64 {
+        if mic_packet(&mut mic)? == [0; 4096] {
+            break;
+        }
+    }
+    assert_eq!(mic_packet(&mut mic)?, [0; 4096]);
+    drop(speaker);
+    handle.shutdown();
+    assert!(!audio.health().mic_connected);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn mic_raw_loop_and_mono_pcm16_wav_on_an_open_stream() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("mic-pcm")?;
+    let cfg = base_cfg(&root, true);
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing http")?;
+    let raw = [0.5_f32.to_le_bytes(), (-0.5_f32).to_le_bytes()].concat();
+    let queued = mic_post(addr, "/audio/mic/pcm?loop=1", &raw)?;
+    assert_eq!(queued["frames_queued"], 1);
+    assert_eq!(queued["looping"], true);
+    let mut mic = audio_stream(&root.join("audio.sock"), *b"XSI0")?;
+    let expected = raw.repeat(512);
+    assert_eq!(mic_packet(&mut mic)?.as_slice(), expected);
+    assert_eq!(mic_packet(&mut mic)?.as_slice(), expected);
+
+    // Mono, 16 kHz PCM16 with two samples (0, 0.75). Linear resampling
+    // produces six stereo frames, followed by silence in the same packet.
+    let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x04\0\0\0\0\0\0\x60";
+    let queued = mic_post(addr, "/audio/mic/pcm", wav)?;
+    assert_eq!(queued["frames_queued"], 6);
+    assert_eq!(queued["looping"], false);
+    let mut packet = mic_packet(&mut mic)?;
+    for _ in 0..64 {
+        if packet.as_slice() != expected {
+            break;
+        }
+        packet = mic_packet(&mut mic)?;
+    }
+    let mut decoded: Vec<_> = [0.0_f32, 0.25, 0.5, 0.75, 0.75, 0.75]
+        .into_iter()
+        .flat_map(|v| v.to_le_bytes().repeat(2))
+        .collect();
+    decoded.resize(4096, 0);
+    assert_eq!(packet.as_slice(), decoded);
+    assert_eq!(mic_packet(&mut mic)?, [0; 4096]);
+    assert_eq!(audio_health(addr)?["mic_queued_frames"], 0);
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn mic_http_limits_and_tone_query_validation() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("mic-http")?;
+    let cfg = base_cfg(&root, true);
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing http")?;
+    let queued = mic_post(addr, "/audio/mic/pcm", &vec![0; 4 * 1024 * 1024])?;
+    assert_eq!(queued["frames_queued"], 524_288);
+    let (status, _) = http_req(
+        addr,
+        "POST",
+        "/audio/mic/pcm",
+        &[("Content-Length", "4194305")],
+        &[],
+    )?;
+    assert_eq!(status, 413);
+    for path in [
+        "/audio/mic/tone?freq=NaN&amplitude=0.5&duration_ms=100",
+        "/audio/mic/tone?freq=440&amplitude=1.1&duration_ms=100",
+        "/audio/mic/tone?freq=440&amplitude=0.5&duration_ms=30001",
+        "/audio/mic/tone?freq=440&amplitude=0.5&duration_ms=9",
+        "/audio/mic/tone?freq=20001&amplitude=0.5&duration_ms=10",
+        "/audio/mic/tone?freq=19&amplitude=0.5&duration_ms=10",
+        "/audio/mic/pcm?loop=maybe",
+        "/audio/mic/pcm",
+    ] {
+        assert_eq!(http_req(addr, "POST", path, &[], &[])?.0, 400);
+    }
+    for body in [b"RIFFbad!".as_slice(), &[0; 7], &[0xff; 8]] {
+        assert_eq!(http_req(addr, "POST", "/audio/mic/pcm", &[], body)?.0, 400);
+    }
+    assert_eq!(audio_health(addr)?["mic_queued_frames"], 524_288);
+    let queued = mic_post(
+        addr,
+        "/audio/mic/tone?freq=440&amplitude=0.5&duration_ms=2000&loop=1",
+        &[],
+    )?;
+    assert_eq!(queued["frames_queued"], 96_000);
+    assert_eq!(queued["looping"], true);
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn mic_mutations_require_control_scope() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("mic-auth")?;
+    let cfg = base_cfg(&root, true);
+    let secret = b"mic-test-key";
+    let mut options = ServeOptions::default();
+    options.auth.oauth_hs256_secret = Some(secret.to_vec());
+    let handle = ServeHandle::start_with_options(&cfg, options)?;
+    let addr = handle.bound_http_addr().ok_or("missing http")?;
+    for (scope, expected) in [("read", 403), ("control", 200)] {
+        let token =
+            xsim_serve::auth::issue_jwt_hs256(secret, "test", scope, None, None, 1, u64::MAX)?;
+        let auth = format!("Bearer {token}");
+        let (status, _) = http_req(
+            addr,
+            "POST",
+            "/audio/mic/clear",
+            &[("Authorization", &auth)],
+            &[],
+        )?;
+        assert_eq!(status, expected);
+    }
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn mic_clients_receive_the_same_one_shot_after_idle_silence() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("mic-fanout")?;
+    let cfg = base_cfg(&root, true);
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing http")?;
+    let socket = root.join("audio.sock");
+    let mut first = audio_stream(&socket, *b"XSI0")?;
+    let mut second = audio_stream(&socket, *b"XSI0")?;
+    assert_eq!(mic_packet(&mut first)?, [0; 4096]);
+    assert_eq!(mic_packet(&mut second)?, [0; 4096]);
+    let pcm = 0.125_f32.to_le_bytes().repeat(1024);
+    mic_post(addr, "/audio/mic/pcm", &pcm)?;
+    for client in [&mut first, &mut second] {
+        let mut packet = mic_packet(client)?;
+        for _ in 0..64 {
+            if packet != [0; 4096] {
+                break;
+            }
+            packet = mic_packet(client)?;
+        }
+        assert_eq!(packet.as_slice(), pcm);
+        assert_eq!(mic_packet(client)?, [0; 4096]);
+    }
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

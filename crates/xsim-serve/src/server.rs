@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::a11y::A11yHub;
 use crate::audio::AudioServer;
 use crate::auth::ServeOptions;
-use crate::config::{LogVerbosity, ServeConfig};
+use crate::config::{AudioBackendKind, LogVerbosity, ServeConfig};
 use crate::frame_store::FrameStore;
 use crate::http::{ServeCtx, run_tcp_accept_loop, run_unix_accept_loop};
 use crate::ingest::{bind_unix_listener_blocking, run_ingest_loop};
@@ -70,10 +70,9 @@ impl ServeHandle {
 
         let store = Arc::new(FrameStore::new());
         let input = Arc::new(InputForwarder::new());
-        let audio = config
-            .audio_socket
-            .as_ref()
-            .map(|_| Arc::new(AudioServer::new(config.audio_backend)));
+        let audio = config.audio_socket.as_ref().map(|_| {
+            Arc::new(AudioServer::new(config.audio_backend).with_live_source(mic_source()))
+        });
         let shutdown = Arc::new(AtomicBool::new(false));
         let trace = config.verbosity == LogVerbosity::FrameTrace;
 
@@ -187,6 +186,19 @@ impl ServeHandle {
         if let Some(serve_sock) = &self.config.serve_socket {
             fs::remove_file(serve_sock).ok();
         }
+    }
+}
+
+/// Only explicit backend names enable hardware microphone access.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "serve-sim process configuration boundary"
+)]
+fn mic_source() -> AudioBackendKind {
+    match std::env::var("XSIM_SERVE_MIC_SOURCE").as_deref() {
+        Ok("pipewire") => AudioBackendKind::PipeWire,
+        Ok("pulse") => AudioBackendKind::Pulse,
+        _ => AudioBackendKind::Null,
     }
 }
 

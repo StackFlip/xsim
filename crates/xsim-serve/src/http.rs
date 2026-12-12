@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::a11y::A11yHub;
-use crate::audio::AudioServer;
+use crate::audio::{AudioHealth, AudioServer, MAX_UPLOAD_BYTES};
 use crate::auth::{
     AuthDecision, ServeOptions, authorize_request, handle_oauth_token_request, now_unix_secs,
     parse_stream_fps, percent_decode,
@@ -213,8 +213,29 @@ fn serve_stream(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
         if handled > 0 && !await_keep_alive_request(&mut reader, &ctx.shutdown) {
             return;
         }
-        let Ok(Some(req)) = parse_http_request(&mut reader) else {
-            return;
+        let req = match parse_http_request(&mut reader) {
+            Ok(Some(req)) => req,
+            Err(err) if err.kind() == ErrorKind::FileTooLarge => {
+                write_json_status(
+                    &mut *writer,
+                    "413 Payload Too Large",
+                    &ErrorResp {
+                        error: "body_too_large",
+                    },
+                );
+                return;
+            }
+            Err(err) if err.kind() == ErrorKind::InvalidData => {
+                write_json_status(
+                    &mut *writer,
+                    "400 Bad Request",
+                    &ErrorResp {
+                        error: "invalid_request",
+                    },
+                );
+                return;
+            }
+            _ => return,
         };
         if !check_request_auth(&mut *writer, &req, ctx, wants_keep_alive(&req)) {
             return;
@@ -238,10 +259,16 @@ fn check_request_auth(
     keep_alive: bool,
 ) -> bool {
     let qtok = query_param(&req.query, "token").map(percent_decode);
+    // Mic injection changes device state and requires the control scope.
+    let auth_path = if req.method == "POST" && req.path.starts_with("/audio/mic/") {
+        "/control/mic"
+    } else {
+        &req.path
+    };
     match authorize_request(
         &ctx.options.auth,
         &req.method,
-        &req.path,
+        auth_path,
         &req.headers,
         qtok.as_deref(),
         now_unix_secs(),
@@ -343,6 +370,9 @@ fn dispatch_non_ws_request(
         ("GET", "/displays") => resp.json_ok(&ctx.store.displays()),
         ("GET", "/a11y/snapshot" | "/ax") => handle_a11y(&mut resp, ctx),
         ("GET", "/health") => handle_health(&mut resp, req, ctx),
+        ("POST", "/audio/mic/pcm" | "/audio/mic/tone" | "/audio/mic/clear") => {
+            handle_mic(&mut resp, req, ctx)
+        }
         ("GET", "/audio.pcm") => {
             handle_audio_pcm_stream(resp.writer, ctx);
             false
@@ -378,6 +408,69 @@ fn dispatch_non_ws_request(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tone {
+    freq_hz: f64,
+    amplitude: f64,
+    duration_ms: u32,
+    #[serde(default, rename = "loop")]
+    looping: bool,
+}
+
+fn parse_loop(query: &str) -> Result<bool, &'static str> {
+    match query_param(query, "loop") {
+        None | Some("0" | "false") => Ok(false),
+        Some("1" | "true") => Ok(true),
+        _ => Err("invalid_loop"),
+    }
+}
+
+fn parse_tone(req: &HttpRequest) -> Result<Tone, &'static str> {
+    if !req.body.is_empty() {
+        return serde_json::from_slice(&req.body).map_err(|_| "invalid_tone_json");
+    }
+    let param = |name| query_param(&req.query, name).ok_or("missing_tone_parameter");
+    Ok(Tone {
+        freq_hz: param("freq")?.parse().map_err(|_| "invalid_frequency")?,
+        amplitude: param("amplitude")?
+            .parse()
+            .map_err(|_| "invalid_amplitude")?,
+        duration_ms: param("duration_ms")?
+            .parse()
+            .map_err(|_| "invalid_duration")?,
+        looping: parse_loop(&req.query)?,
+    })
+}
+
+fn queue_mic(req: &HttpRequest, audio: &AudioServer) -> Result<(usize, bool), &'static str> {
+    if req.path == "/audio/mic/pcm" {
+        let looping = parse_loop(&req.query)?;
+        return Ok((audio.mic.upload(&req.body, looping)?, looping));
+    }
+    let tone = parse_tone(req)?;
+    let frames = audio
+        .mic
+        .tone(tone.freq_hz, tone.amplitude, tone.duration_ms, tone.looping)?;
+    Ok((frames, tone.looping))
+}
+
+fn handle_mic(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx) -> bool {
+    let Some(audio) = ctx.audio.as_deref() else {
+        return resp.control_err(("503 Service Unavailable", "audio_unconfigured"));
+    };
+    if req.path == "/audio/mic/clear" {
+        audio.mic.clear();
+        return resp.json_ok(&OkResp { ok: true });
+    }
+    match queue_mic(req, audio) {
+        Ok((frames, looping)) => resp.json_ok(&serde_json::json!({
+            "ok": true, "frames_queued": frames, "looping": looping
+        })),
+        Err(error) => resp.control_err(("400 Bad Request", error)),
+    }
+}
+
 fn handle_a11y(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
     let udid = ctx
         .control
@@ -401,6 +494,7 @@ fn handle_a11y(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
 struct HealthResponse {
     #[serde(flatten)]
     health: crate::frame_store::HealthReport,
+    audio: AudioHealth,
     pub orientation: &'static str,
     a11y_clients: usize,
 }
@@ -414,20 +508,24 @@ fn handle_health(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx
             },
         );
     };
-    let (ac, af, ab) = ctx.audio.as_ref().map_or((false, 0, None), |srv| {
-        let h = srv.health();
-        (h.connected, h.frames_received, Some(h.backend.to_owned()))
-    });
+    let audio = ctx.audio.as_ref().map_or_else(
+        || AudioHealth {
+            backend: "disabled",
+            ..AudioHealth::default()
+        },
+        |srv| srv.health(),
+    );
     let health = ctx.store.health_for_display(
         display_id,
         ctx.input.is_connected(),
-        ac,
-        af,
-        ab,
+        audio.connected,
+        audio.frames_received,
+        ctx.audio.as_ref().map(|_| audio.backend.to_owned()),
         opus_available(),
     );
     resp.json_ok(&HealthResponse {
         health,
+        audio,
         orientation: ctx.store.orientation().as_str(),
         a11y_clients: ctx.a11y.as_ref().map_or(0, |hub| hub.client_count()),
     })
@@ -1317,10 +1415,15 @@ fn parse_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<H
     let headers = parse_headers(reader)?;
     let content_len = headers
         .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
-    if content_len > MAX_BODY_BYTES {
-        return Err(io::Error::new(ErrorKind::InvalidData, "body too large"));
+        .map_or(Ok(0), |v| v.parse::<usize>())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid content length"))?;
+    let limit = if method == "POST" && path == "/audio/mic/pcm" {
+        MAX_UPLOAD_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    if content_len > limit {
+        return Err(io::Error::new(ErrorKind::FileTooLarge, "body too large"));
     }
     let mut body = vec![0_u8; content_len];
     reader.read_exact(&mut body)?;

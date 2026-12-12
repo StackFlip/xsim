@@ -20,7 +20,7 @@ sha256 = "5b81bda0eae2a40d5e08f1dc19e280c7bf3bda17076d4c2fd3d6344c21218ea4"
 [[files]]
 path = "display/audio_host_sim.c"
 group = "display"
-sha256 = "d1f81f9209413419fed610f18b5f82c5a28fd7849ea8f60e3904ca14551ee8fb"
+sha256 = "9508eb364da23304b10696fd61dd438c8f286fa74464efdec8b23d821e342219"
 
 [[files]]
 path = "display/bootstrap_host.c"

@@ -1,9 +1,9 @@
-/* CoreAudio HAL interpose bridge exporting iOS Simulator PCM audio over a Unix
- * socket (`XSA0` 48 kHz 2ch f32le) to host `xsim-serve`.
+/* CoreAudio HAL interpose bridge exchanging 48 kHz stereo f32le PCM with
+ * host `xsim-serve` over a Unix socket (XSA0 output, XSI0 input).
  *
  * Zero idle overhead: constructor reads environment variables only and never
  * connects a socket or spawns a thread until `AudioDeviceStart` is called on
- * the virtual output device `0x1001`. */
+ * a virtual device. */
 #include <stdint.h>
 
 extern const char *getenv(const char *name);
@@ -34,6 +34,8 @@ extern int nanosleep(const struct xsim_timespec *req, struct xsim_timespec *rem)
 #define kAudioObjectSystemObject 1u
 #define XSIM_AUDIO_DEVICE_ID 0x1001u
 #define XSIM_AUDIO_STREAM_ID 0x1002u
+#define XSIM_AUDIO_INPUT_DEVICE_ID 0x1003u
+#define XSIM_AUDIO_INPUT_STREAM_ID 0x1004u
 
 #define XSIM_SAMPLE_RATE 48000.0
 #define XSIM_CHANNELS 2u
@@ -71,6 +73,8 @@ extern int nanosleep(const struct xsim_timespec *req, struct xsim_timespec *rem)
 #define SEL_AVAIL_VIRT_FMT 0x76667423u    /* 'vft#' */
 #define SEL_LATENCY 0x6c746e63u           /* 'ltnc' */
 #define SEL_SAFETY_OFFSET 0x73616674u     /* 'saft' */
+#define SEL_STREAM_DIRECTION 0x73646972u  /* 'sdir' */
+#define SCOPE_OUTPUT 0x6f757470u          /* 'outp' */
 #define SCOPE_INPUT 0x696e7074u           /* 'inpt' */
 
 struct AudioObjectPropertyAddress {
@@ -172,7 +176,15 @@ extern int32_t AudioDeviceStart(uint32_t, AudioDeviceIOProcID);
 extern int32_t AudioDeviceStop(uint32_t, AudioDeviceIOProcID);
 extern int32_t AudioDeviceGetCurrentTime(uint32_t, struct AudioTimeStamp *);
 
+/* Resolve socket operations missing from the minimal libSystem link stub. */
+typedef long (*ReadFn)(int, void *, unsigned long);
+typedef int (*ShutdownFn)(int, int);
+
 struct IOProcSlot {
+    uint32_t device_id;
+    ReadFn read_fn;
+    ShutdownFn shutdown_fn;
+    int stopping;
     int used;
     int is_block;
     int running;
@@ -218,9 +230,25 @@ static void unlock_audio(void)
     if (g_lock_ready) pthread_mutex_unlock(g_lock);
 }
 
+static int is_our_device(uint32_t id)
+{
+    return g_enabled && (id == XSIM_AUDIO_DEVICE_ID || id == XSIM_AUDIO_INPUT_DEVICE_ID);
+}
+
 static int is_our_object(uint32_t id)
 {
-    return g_enabled && (id == XSIM_AUDIO_DEVICE_ID || id == XSIM_AUDIO_STREAM_ID);
+    return is_our_device(id) ||
+           (g_enabled && (id == XSIM_AUDIO_STREAM_ID || id == XSIM_AUDIO_INPUT_STREAM_ID));
+}
+
+static int is_input(uint32_t id)
+{
+    return id == XSIM_AUDIO_INPUT_DEVICE_ID || id == XSIM_AUDIO_INPUT_STREAM_ID;
+}
+
+static int has_stream(uint32_t id, uint32_t scope)
+{
+    return scope != (is_input(id) ? SCOPE_OUTPUT : SCOPE_INPUT);
 }
 
 static void fill_asbd(struct AudioStreamBasicDescription *asbd)
@@ -292,10 +320,10 @@ static void put_u16_le(unsigned char *dst, uint16_t v)
     dst[1] = (unsigned char)((v >> 8) & 0xffu);
 }
 
-static int send_stream_header(int fd)
+static int send_stream_header(int fd, uint32_t device_id)
 {
     unsigned char hdr[16];
-    hdr[0] = 'X'; hdr[1] = 'S'; hdr[2] = 'A'; hdr[3] = '0';
+    hdr[0] = 'X'; hdr[1] = 'S'; hdr[2] = is_input(device_id) ? 'I' : 'A'; hdr[3] = '0';
     put_u32_le(hdr + 4, 1u);
     put_u32_le(hdr + 8, 48000u);
     put_u16_le(hdr + 12, (uint16_t)XSIM_CHANNELS);
@@ -303,69 +331,95 @@ static int send_stream_header(int fd)
     return write_all_fd(fd, hdr, sizeof(hdr));
 }
 
+static int read_all_fd(ReadFn read_fn, int fd, void *buf, unsigned long len)
+{
+    unsigned char *p = buf;
+    while (len > 0) {
+        long n = read_fn(fd, p, len);
+        if (n < 0 && *__error() == 4) continue;
+        if (n <= 0 || (unsigned long)n > len) return -1;
+        p += n;
+        len -= (unsigned long)n;
+    }
+    return 0;
+}
+
+/* Slot registration and the socket stay owned until the worker exits.
+ * Never hold the registry lock across a callback or a blocking read/write. */
+static int invoke_io(struct IOProcSlot *slot, const struct AudioBufferList *in_abl,
+                     struct AudioBufferList *out_abl, uint32_t frames)
+{
+    lock_audio();
+    if (!slot->running) {
+        unlock_audio();
+        return 0;
+    }
+    uint64_t cursor = slot->sample_cursor;
+    slot->sample_cursor += frames;
+    unlock_audio();
+
+    struct AudioTimeStamp now = {0}, input = {0}, output = {0};
+    now.mSampleTime = (double)cursor;
+    now.mHostTime = mach_absolute_time();
+    now.mRateScalar = 1.0;
+    now.mFlags = 7u; /* sample + host + rate */
+    if (in_abl) input = now;
+    if (out_abl) {
+        output = now;
+        output.mSampleTime = (double)(cursor + frames);
+    }
+    if (slot->is_block) {
+        AudioDeviceIOBlock block = (AudioDeviceIOBlock)slot->block;
+        block(&now, in_abl, &input, out_abl, &output);
+    } else {
+        slot->fn(slot->device_id, &now, in_abl, &input, out_abl, &output, slot->client_data);
+    }
+    return 1;
+}
+
+static void finish_io(struct IOProcSlot *slot)
+{
+    lock_audio();
+    close(slot->sock_fd);
+    slot->sock_fd = -1;
+    slot->running = 0;
+    unlock_audio();
+}
+
+static void *audio_capture_thread(void *arg)
+{
+    struct IOProcSlot *slot = arg;
+    float pcm[XSIM_FRAMES_PER_BUF * XSIM_CHANNELS];
+    unsigned char len[4];
+    int fd = slot->sock_fd;
+    while (read_all_fd(slot->read_fn, fd, len, sizeof(len)) == 0) {
+        uint32_t in_bytes = (uint32_t)len[0] | ((uint32_t)len[1] << 8) |
+                            ((uint32_t)len[2] << 16) | ((uint32_t)len[3] << 24);
+        if (!in_bytes || in_bytes > sizeof(pcm) || in_bytes % XSIM_BYTES_PER_FRAME) break;
+        if (read_all_fd(slot->read_fn, fd, pcm, in_bytes) != 0) break;
+        struct AudioBufferList in_abl = {1u, {{XSIM_CHANNELS, in_bytes, pcm}}};
+        if (!invoke_io(slot, &in_abl, 0, in_bytes / XSIM_BYTES_PER_FRAME)) break;
+    }
+    finish_io(slot);
+    return 0;
+}
+
 static void *audio_render_thread(void *arg)
 {
-    struct IOProcSlot *slot = (struct IOProcSlot *)arg;
-    unsigned char frame_pkt[4 + XSIM_PCM_BYTES];
-    float *pcm = (float *)(void *)(frame_pkt + 4);
-    struct AudioBufferList out_abl;
-    struct AudioTimeStamp now_ts;
-    struct AudioTimeStamp in_ts;
-    struct AudioTimeStamp out_ts;
+    struct IOProcSlot *slot = arg;
+    _Alignas(float) unsigned char frame_pkt[4 + XSIM_PCM_BYTES];
     struct xsim_timespec interval = {0, XSIM_INTERVAL_NS};
-
     for (;;) {
-        lock_audio();
-        int running = slot->running;
-        int fd = slot->sock_fd;
-        int is_block = slot->is_block;
-        AudioDeviceIOProc fn = slot->fn;
-        void *cdata = slot->client_data;
-        void *blk = slot->block;
-        uint64_t cursor = slot->sample_cursor;
-        slot->sample_cursor += XSIM_FRAMES_PER_BUF;
-        unlock_audio();
-        if (!running || fd < 0) break;
-
-        memset(pcm, 0, XSIM_PCM_BYTES);
-        memset(&now_ts, 0, sizeof(now_ts));
-        memset(&in_ts, 0, sizeof(in_ts));
-        memset(&out_ts, 0, sizeof(out_ts));
-        uint64_t host_t = mach_absolute_time();
-        now_ts.mSampleTime = (double)cursor;
-        now_ts.mHostTime = host_t;
-        now_ts.mRateScalar = 1.0;
-        now_ts.mFlags = 7u; /* sample + host + rate */
-        out_ts = now_ts;
-        out_ts.mSampleTime = (double)(cursor + XSIM_FRAMES_PER_BUF);
-
-        out_abl.mNumberBuffers = 1u;
-        out_abl.mBuffers[0].mNumberChannels = XSIM_CHANNELS;
-        out_abl.mBuffers[0].mDataByteSize = XSIM_PCM_BYTES;
-        out_abl.mBuffers[0].mData = pcm;
-
-        if (is_block && blk) {
-            AudioDeviceIOBlock io_blk = (AudioDeviceIOBlock)blk;
-            io_blk(&now_ts, 0, &in_ts, &out_abl, &out_ts);
-        } else if (fn) {
-            fn(XSIM_AUDIO_DEVICE_ID, &now_ts, 0, &in_ts, &out_abl, &out_ts, cdata);
-        }
-
+        memset(frame_pkt + 4, 0, XSIM_PCM_BYTES);
+        struct AudioBufferList out_abl = {1u, {{XSIM_CHANNELS, XSIM_PCM_BYTES, frame_pkt + 4}}};
+        if (!invoke_io(slot, 0, &out_abl, XSIM_FRAMES_PER_BUF)) break;
         uint32_t out_bytes = out_abl.mBuffers[0].mDataByteSize;
         if (out_bytes == 0 || out_bytes > XSIM_PCM_BYTES) out_bytes = XSIM_PCM_BYTES;
         put_u32_le(frame_pkt, out_bytes);
-        if (write_all_fd(fd, frame_pkt, 4u + out_bytes) != 0) {
-            lock_audio();
-            if (slot->sock_fd == fd) {
-                close(fd);
-                slot->sock_fd = -1;
-            }
-            slot->running = 0;
-            unlock_audio();
-            break;
-        }
+        if (write_all_fd(slot->sock_fd, frame_pkt, 4u + out_bytes) != 0) break;
         nanosleep(&interval, 0);
     }
+    finish_io(slot);
     return 0;
 }
 
@@ -373,11 +427,11 @@ static int query_prop_size(uint32_t obj, const struct AudioObjectPropertyAddress
 {
     uint32_t sel = addr->mSelector;
     if (obj == kAudioObjectSystemObject) {
-        if (sel == SEL_DEVICES || sel == SEL_DEFAULT_OUTPUT || sel == SEL_SYSTEM_OUTPUT) {
-            *out_size = 4u;
+        if (sel == SEL_DEVICES) {
+            *out_size = 8u;
             return noErr;
         }
-        if (sel == SEL_DEFAULT_INPUT) {
+        if (sel == SEL_DEFAULT_OUTPUT || sel == SEL_SYSTEM_OUTPUT || sel == SEL_DEFAULT_INPUT) {
             *out_size = 4u;
             return noErr;
         }
@@ -391,12 +445,13 @@ static int query_prop_size(uint32_t obj, const struct AudioObjectPropertyAddress
     case SEL_HOG_MODE:
     case SEL_BUFFER_FRAMES:
     case SEL_STREAM_ACTIVE:
+    case SEL_STREAM_DIRECTION:
     case SEL_LATENCY:
     case SEL_SAFETY_OFFSET:
         *out_size = 4u;
         return noErr;
     case SEL_STREAMS:
-        *out_size = (addr->mScope == SCOPE_INPUT) ? 0u : 4u;
+        *out_size = has_stream(obj, addr->mScope) ? 4u : 0u;
         return noErr;
     case SEL_NOMINAL_RATE:
     case SEL_NAME:
@@ -408,7 +463,7 @@ static int query_prop_size(uint32_t obj, const struct AudioObjectPropertyAddress
         *out_size = (uint32_t)sizeof(struct AudioValueRange);
         return noErr;
     case SEL_STREAM_CONFIG:
-        *out_size = (addr->mScope == SCOPE_INPUT) ? 4u : (uint32_t)sizeof(struct AudioBufferList);
+        *out_size = has_stream(obj, addr->mScope) ? (uint32_t)sizeof(struct AudioBufferList) : 4u;
         return noErr;
     case SEL_PHYS_FORMAT:
     case SEL_VIRT_FORMAT:
@@ -423,66 +478,10 @@ static int query_prop_size(uint32_t obj, const struct AudioObjectPropertyAddress
     }
 }
 
-static int query_prop_data(uint32_t obj, const struct AudioObjectPropertyAddress *addr, uint32_t *size, void *out)
+static int query_format_data(uint32_t obj, const struct AudioObjectPropertyAddress *addr, uint32_t needed, void *out)
 {
-    uint32_t needed = 0;
-    int st = query_prop_size(obj, addr, &needed);
-    if (st != noErr) return st;
-    if (!size || !out || *size < needed) return kAudioHardwareBadPropertySizeError;
-    *size = needed;
-    if (needed == 0) return noErr;
     uint32_t sel = addr->mSelector;
-    if (obj == kAudioObjectSystemObject) {
-        uint32_t val = (sel == SEL_DEFAULT_INPUT) ? 0u : XSIM_AUDIO_DEVICE_ID;
-        memcpy(out, &val, 4u);
-        return noErr;
-    }
     switch (sel) {
-    case SEL_IS_ALIVE:
-    case SEL_STREAM_ACTIVE: {
-        uint32_t v = 1u;
-        memcpy(out, &v, 4u);
-        return noErr;
-    }
-    case SEL_IS_RUNNING:
-    case SEL_RUNNING_SOMEWHERE: {
-        uint32_t v = 0u;
-        lock_audio();
-        for (int i = 0; i < MAX_IOPROCS; ++i) {
-            if (g_slots[i].used && g_slots[i].running) { v = 1u; break; }
-        }
-        unlock_audio();
-        memcpy(out, &v, 4u);
-        return noErr;
-    }
-    case SEL_HOG_MODE: {
-        int32_t v = -1;
-        memcpy(out, &v, 4u);
-        return noErr;
-    }
-    case SEL_BUFFER_FRAMES:
-        memcpy(out, &g_buffer_frames, 4u);
-        return noErr;
-    case SEL_LATENCY: {
-        uint32_t v = XSIM_FRAMES_PER_BUF;
-        memcpy(out, &v, 4u);
-        return noErr;
-    }
-    case SEL_SAFETY_OFFSET: {
-        uint32_t v = 0u;
-        memcpy(out, &v, 4u);
-        return noErr;
-    }
-    case SEL_STREAMS: {
-        uint32_t s = XSIM_AUDIO_STREAM_ID;
-        memcpy(out, &s, 4u);
-        return noErr;
-    }
-    case SEL_NOMINAL_RATE: {
-        double r = XSIM_SAMPLE_RATE;
-        memcpy(out, &r, 8u);
-        return noErr;
-    }
     case SEL_AVAIL_RATES:
     case SEL_BUFFER_RANGE: {
         struct AudioValueRange rng;
@@ -494,7 +493,7 @@ static int query_prop_data(uint32_t obj, const struct AudioObjectPropertyAddress
     case SEL_STREAM_CONFIG: {
         struct AudioBufferList abl;
         memset(&abl, 0, sizeof(abl));
-        if (addr->mScope != SCOPE_INPUT) {
+        if (has_stream(obj, addr->mScope)) {
             abl.mNumberBuffers = 1u;
             abl.mBuffers[0].mNumberChannels = XSIM_CHANNELS;
             abl.mBuffers[0].mDataByteSize = XSIM_PCM_BYTES;
@@ -520,7 +519,9 @@ static int query_prop_data(uint32_t obj, const struct AudioObjectPropertyAddress
     }
     case SEL_NAME:
     case SEL_DEVICE_UID: {
-        void *cf = make_cfstring(sel == SEL_NAME ? "xsim Virtual Audio" : "xsim-virtual-audio-out");
+        const char *name = is_input(obj) ? "xsim Virtual Microphone" : "xsim Virtual Audio";
+        const char *uid = is_input(obj) ? "xsim-virtual-audio-in" : "xsim-virtual-audio-out";
+        void *cf = make_cfstring(sel == SEL_NAME ? name : uid);
         if (!cf) return kAudioHardwareUnknownPropertyError;
         memcpy(out, &cf, 8u);
         return noErr;
@@ -530,21 +531,91 @@ static int query_prop_data(uint32_t obj, const struct AudioObjectPropertyAddress
     }
 }
 
+static int query_prop_data(uint32_t obj, const struct AudioObjectPropertyAddress *addr, uint32_t *size, void *out)
+{
+    uint32_t needed = 0;
+    int st = query_prop_size(obj, addr, &needed);
+    if (st != noErr) return st;
+    if (!size || (!out && needed) || *size < needed) return kAudioHardwareBadPropertySizeError;
+    *size = needed;
+    if (needed == 0) return noErr;
+    uint32_t sel = addr->mSelector;
+    if (obj == kAudioObjectSystemObject) {
+        const uint32_t devices[] = {XSIM_AUDIO_DEVICE_ID, XSIM_AUDIO_INPUT_DEVICE_ID};
+        memcpy(out, devices + (sel == SEL_DEFAULT_INPUT), needed);
+        return noErr;
+    }
+    switch (sel) {
+    case SEL_IS_ALIVE:
+    case SEL_STREAM_ACTIVE:
+    case SEL_STREAM_DIRECTION: {
+        uint32_t v = (sel == SEL_STREAM_DIRECTION && !is_input(obj)) ? 0u : 1u;
+        memcpy(out, &v, 4u);
+        return noErr;
+    }
+    case SEL_IS_RUNNING:
+    case SEL_RUNNING_SOMEWHERE: {
+        uint32_t v = 0u;
+        lock_audio();
+        for (int i = 0; i < MAX_IOPROCS; ++i) {
+            if (g_slots[i].used && g_slots[i].running && is_input(g_slots[i].device_id) == is_input(obj)) {
+                v = 1u;
+                break;
+            }
+        }
+        unlock_audio();
+        memcpy(out, &v, 4u);
+        return noErr;
+    }
+    case SEL_HOG_MODE: {
+        int32_t v = -1;
+        memcpy(out, &v, 4u);
+        return noErr;
+    }
+    case SEL_BUFFER_FRAMES: {
+        uint32_t frames = is_input(obj) ? XSIM_FRAMES_PER_BUF : __atomic_load_n(&g_buffer_frames, __ATOMIC_RELAXED);
+        memcpy(out, &frames, 4u);
+        return noErr;
+    }
+    case SEL_LATENCY: {
+        uint32_t v = XSIM_FRAMES_PER_BUF;
+        memcpy(out, &v, 4u);
+        return noErr;
+    }
+    case SEL_SAFETY_OFFSET: {
+        uint32_t v = 0u;
+        memcpy(out, &v, 4u);
+        return noErr;
+    }
+    case SEL_STREAMS: {
+        uint32_t s = is_input(obj) ? XSIM_AUDIO_INPUT_STREAM_ID : XSIM_AUDIO_STREAM_ID;
+        memcpy(out, &s, 4u);
+        return noErr;
+    }
+    case SEL_NOMINAL_RATE: {
+        double r = XSIM_SAMPLE_RATE;
+        memcpy(out, &r, 8u);
+        return noErr;
+    }
+    default:
+        return query_format_data(obj, addr, needed, out);
+    }
+}
+
+static int handles_property(uint32_t obj, const struct AudioObjectPropertyAddress *addr)
+{
+    if (!g_enabled || !addr) return 0;
+    if (is_our_object(obj)) return 1;
+    if (obj != kAudioObjectSystemObject) return 0;
+    uint32_t size;
+    return query_prop_size(obj, addr, &size) == noErr;
+}
+
 static unsigned char xsim_has_prop(uint32_t obj, const struct AudioObjectPropertyAddress *addr)
 {
-    if (!g_enabled || !addr) return AudioObjectHasProperty(obj, addr);
-    if (obj == kAudioObjectSystemObject) {
-        if (addr->mSelector == SEL_DEVICES || addr->mSelector == SEL_DEFAULT_OUTPUT ||
-            addr->mSelector == SEL_SYSTEM_OUTPUT || addr->mSelector == SEL_DEFAULT_INPUT) {
-            return 1;
-        }
-        return AudioObjectHasProperty(obj, addr);
-    }
-    if (is_our_object(obj)) {
-        uint32_t sz = 0;
-        return query_prop_size(obj, addr, &sz) == noErr ? 1 : 0;
-    }
-    return AudioObjectHasProperty(obj, addr);
+    if (!handles_property(obj, addr)) return AudioObjectHasProperty(obj, addr);
+    uint32_t size;
+    return query_prop_size(obj, addr, &size) == noErr;
 }
 
 static int32_t xsim_is_settable(uint32_t obj, const struct AudioObjectPropertyAddress *addr, unsigned char *settable)
@@ -558,11 +629,7 @@ static int32_t xsim_is_settable(uint32_t obj, const struct AudioObjectPropertyAd
 
 static int32_t xsim_get_size(uint32_t obj, const struct AudioObjectPropertyAddress *addr, uint32_t qsz, const void *qd, uint32_t *out_sz)
 {
-    if (g_enabled && addr && out_sz &&
-        (is_our_object(obj) ||
-         (obj == kAudioObjectSystemObject &&
-          (addr->mSelector == SEL_DEVICES || addr->mSelector == SEL_DEFAULT_OUTPUT ||
-           addr->mSelector == SEL_SYSTEM_OUTPUT || addr->mSelector == SEL_DEFAULT_INPUT)))) {
+    if (out_sz && handles_property(obj, addr)) {
         return query_prop_size(obj, addr, out_sz);
     }
     return AudioObjectGetPropertyDataSize(obj, addr, qsz, qd, out_sz);
@@ -570,11 +637,7 @@ static int32_t xsim_get_size(uint32_t obj, const struct AudioObjectPropertyAddre
 
 static int32_t xsim_get_data(uint32_t obj, const struct AudioObjectPropertyAddress *addr, uint32_t qsz, const void *qd, uint32_t *sz, void *out)
 {
-    if (g_enabled && addr && sz && out &&
-        (is_our_object(obj) ||
-         (obj == kAudioObjectSystemObject &&
-          (addr->mSelector == SEL_DEVICES || addr->mSelector == SEL_DEFAULT_OUTPUT ||
-           addr->mSelector == SEL_SYSTEM_OUTPUT || addr->mSelector == SEL_DEFAULT_INPUT)))) {
+    if (handles_property(obj, addr)) {
         return query_prop_data(obj, addr, sz, out);
     }
     return AudioObjectGetPropertyData(obj, addr, qsz, qd, sz, out);
@@ -586,10 +649,17 @@ static int32_t xsim_set_data(uint32_t obj, const struct AudioObjectPropertyAddre
         if (addr->mSelector == SEL_BUFFER_FRAMES && data && sz == 4u) {
             uint32_t req = 0;
             memcpy(&req, data, 4u);
-            if (req > 0 && req <= 4096u) g_buffer_frames = req;
+            if (is_input(obj)) return req == XSIM_FRAMES_PER_BUF ? noErr : kAudioHardwareUnspecifiedError;
+            if (req > 0 && req <= 4096u) __atomic_store_n(&g_buffer_frames, req, __ATOMIC_RELAXED);
             return noErr;
         }
-        if (addr->mSelector == SEL_NOMINAL_RATE) return noErr;
+        if (addr->mSelector == SEL_NOMINAL_RATE) {
+            if (!is_input(obj)) return noErr;
+            if (!data || sz != sizeof(double)) return kAudioHardwareBadPropertySizeError;
+            double rate;
+            memcpy(&rate, data, sizeof(rate));
+            return rate == XSIM_SAMPLE_RATE ? noErr : kAudioHardwareUnspecifiedError;
+        }
         return kAudioHardwareUnknownPropertyError;
     }
     return AudioObjectSetPropertyData(obj, addr, qsz, qd, sz, data);
@@ -607,11 +677,12 @@ static int32_t xsim_remove_listener(uint32_t obj, const struct AudioObjectProper
     return AudioObjectRemovePropertyListener(obj, addr, proc, cd);
 }
 
-static struct IOProcSlot *alloc_slot(int is_block, AudioDeviceIOProc fn, void *cd, AudioDeviceIOBlock blk)
+static struct IOProcSlot *alloc_slot(uint32_t dev, int is_block, AudioDeviceIOProc fn, void *cd, AudioDeviceIOBlock blk)
 {
     for (int i = 0; i < MAX_IOPROCS; ++i) {
         if (!g_slots[i].used) {
             memset(&g_slots[i], 0, sizeof(g_slots[i]));
+            g_slots[i].device_id = dev;
             g_slots[i].used = 1;
             g_slots[i].is_block = is_block;
             g_slots[i].fn = fn;
@@ -620,7 +691,10 @@ static struct IOProcSlot *alloc_slot(int is_block, AudioDeviceIOProc fn, void *c
             if (is_block && blk) {
                 typedef void *(*BlockCopyFn)(const void *);
                 BlockCopyFn copy_fn = (BlockCopyFn)dlsym(RTLD_DEFAULT_PTR, "_Block_copy");
-                g_slots[i].block = copy_fn ? copy_fn((const void *)blk) : (void *)blk;
+                if (!copy_fn || !(g_slots[i].block = copy_fn((const void *)blk))) {
+                    g_slots[i].used = 0;
+                    return 0;
+                }
             }
             return &g_slots[i];
         }
@@ -628,20 +702,20 @@ static struct IOProcSlot *alloc_slot(int is_block, AudioDeviceIOProc fn, void *c
     return 0;
 }
 
-static struct IOProcSlot *find_slot(AudioDeviceIOProcID pid)
+static struct IOProcSlot *find_slot(uint32_t dev, AudioDeviceIOProcID pid)
 {
     for (int i = 0; i < MAX_IOPROCS; ++i) {
-        if (g_slots[i].used && (AudioDeviceIOProcID)&g_slots[i] == pid) return &g_slots[i];
+        if (g_slots[i].used && g_slots[i].device_id == dev && (AudioDeviceIOProcID)&g_slots[i] == pid) return &g_slots[i];
     }
     return 0;
 }
 
 static int32_t xsim_create_ioproc(uint32_t dev, AudioDeviceIOProc proc, void *cd, AudioDeviceIOProcID *out_id)
 {
-    if (!g_enabled || dev != XSIM_AUDIO_DEVICE_ID) return AudioDeviceCreateIOProcID(dev, proc, cd, out_id);
+    if (!is_our_device(dev)) return AudioDeviceCreateIOProcID(dev, proc, cd, out_id);
     if (!proc || !out_id) return kAudioHardwareUnspecifiedError;
     lock_audio();
-    struct IOProcSlot *slot = alloc_slot(0, proc, cd, 0);
+    struct IOProcSlot *slot = alloc_slot(dev, 0, proc, cd, 0);
     unlock_audio();
     if (!slot) return kAudioHardwareUnspecifiedError;
     *out_id = (AudioDeviceIOProcID)slot;
@@ -650,51 +724,63 @@ static int32_t xsim_create_ioproc(uint32_t dev, AudioDeviceIOProc proc, void *cd
 
 static int32_t xsim_create_ioproc_block(AudioDeviceIOProcID *out_id, uint32_t dev, void *dq, AudioDeviceIOBlock blk)
 {
-    if (!g_enabled || dev != XSIM_AUDIO_DEVICE_ID) return AudioDeviceCreateIOProcIDWithBlock(out_id, dev, dq, blk);
+    if (!is_our_device(dev)) return AudioDeviceCreateIOProcIDWithBlock(out_id, dev, dq, blk);
     if (!blk || !out_id) return kAudioHardwareUnspecifiedError;
     lock_audio();
-    struct IOProcSlot *slot = alloc_slot(1, 0, 0, blk);
+    struct IOProcSlot *slot = alloc_slot(dev, 1, 0, 0, blk);
     unlock_audio();
     if (!slot) return kAudioHardwareUnspecifiedError;
     *out_id = (AudioDeviceIOProcID)slot;
     return noErr;
 }
 
-static int32_t xsim_destroy_ioproc(uint32_t dev, AudioDeviceIOProcID pid)
+static int32_t stop_io(uint32_t dev, AudioDeviceIOProcID pid, int destroy)
 {
-    if (!g_enabled || dev != XSIM_AUDIO_DEVICE_ID) return AudioDeviceDestroyIOProcID(dev, pid);
     lock_audio();
-    struct IOProcSlot *slot = find_slot(pid);
-    void *th = 0;
-    int fd = -1;
-    void *blk = 0;
-    if (slot) {
-        slot->running = 0;
-        th = slot->thread;
-        fd = slot->sock_fd;
-        blk = slot->block;
-        slot->thread = 0;
-        slot->sock_fd = -1;
-        slot->block = 0;
-        slot->used = 0;
+    struct IOProcSlot *slot = find_slot(dev, pid);
+    if (!slot || slot->stopping) {
+        unlock_audio();
+        return kAudioHardwareBadObjectError;
     }
+    slot->stopping = 1;
+    slot->running = 0;
+    void *th = slot->thread;
+    if (slot->sock_fd >= 0) slot->shutdown_fn(slot->sock_fd, 2); /* SHUT_RDWR */
     unlock_audio();
-    if (th) pthread_join(th, 0);
-    if (fd >= 0) close(fd);
+
+    /* Shutdown wakes a blocked read. Only the worker closes its descriptor.
+     * Keep the slot reserved until the last callback returns. */
+    int status = th ? pthread_join(th, 0) : 0;
+    lock_audio();
+    slot->stopping = 0;
+    if (status != 0) {
+        unlock_audio();
+        return kAudioHardwareUnspecifiedError;
+    }
+    slot->thread = 0;
+    void *blk = destroy ? slot->block : 0;
+    if (destroy) memset(slot, 0, sizeof(*slot));
+    unlock_audio();
     if (blk) {
         typedef void (*BlockRelFn)(const void *);
         BlockRelFn rel_fn = (BlockRelFn)dlsym(RTLD_DEFAULT_PTR, "_Block_release");
         if (rel_fn) rel_fn(blk);
     }
-    return slot ? noErr : kAudioHardwareBadObjectError;
+    return noErr;
+}
+
+static int32_t xsim_destroy_ioproc(uint32_t dev, AudioDeviceIOProcID pid)
+{
+    if (!is_our_device(dev)) return AudioDeviceDestroyIOProcID(dev, pid);
+    return stop_io(dev, pid, 1);
 }
 
 static int32_t xsim_device_start(uint32_t dev, AudioDeviceIOProcID pid)
 {
-    if (!g_enabled || dev != XSIM_AUDIO_DEVICE_ID) return AudioDeviceStart(dev, pid);
+    if (!is_our_device(dev)) return AudioDeviceStart(dev, pid);
     lock_audio();
-    struct IOProcSlot *slot = find_slot(pid);
-    if (!slot) {
+    struct IOProcSlot *slot = find_slot(dev, pid);
+    if (!slot || slot->stopping) {
         unlock_audio();
         return kAudioHardwareBadObjectError;
     }
@@ -702,8 +788,20 @@ static int32_t xsim_device_start(uint32_t dev, AudioDeviceIOProcID pid)
         unlock_audio();
         return noErr;
     }
+    /* Reap a worker that exited after host disconnect before restarting. */
+    if (slot->thread && (slot->sock_fd >= 0 || pthread_join(slot->thread, 0) != 0)) {
+        unlock_audio();
+        return kAudioHardwareUnspecifiedError;
+    }
+    slot->thread = 0;
+    slot->shutdown_fn = (ShutdownFn)dlsym(RTLD_DEFAULT_PTR, "shutdown");
+    if (is_input(dev)) slot->read_fn = (ReadFn)dlsym(RTLD_DEFAULT_PTR, "read");
+    if (!slot->shutdown_fn || (is_input(dev) && !slot->read_fn)) {
+        unlock_audio();
+        return kAudioHardwareUnspecifiedError;
+    }
     int fd = connect_audio_socket(g_socket_path);
-    if (fd < 0 || send_stream_header(fd) != 0) {
+    if (fd < 0 || send_stream_header(fd, dev) != 0) {
         if (fd >= 0) close(fd);
         unlock_audio();
         return kAudioHardwareUnspecifiedError;
@@ -712,7 +810,7 @@ static int32_t xsim_device_start(uint32_t dev, AudioDeviceIOProcID pid)
     slot->running = 1;
     slot->sample_cursor = 0;
     void *th = 0;
-    int prc = pthread_create(&th, 0, audio_render_thread, slot);
+    int prc = pthread_create(&th, 0, is_input(dev) ? audio_capture_thread : audio_render_thread, slot);
     if (prc != 0) {
         slot->running = 0;
         slot->sock_fd = -1;
@@ -727,27 +825,13 @@ static int32_t xsim_device_start(uint32_t dev, AudioDeviceIOProcID pid)
 
 static int32_t xsim_device_stop(uint32_t dev, AudioDeviceIOProcID pid)
 {
-    if (!g_enabled || dev != XSIM_AUDIO_DEVICE_ID) return AudioDeviceStop(dev, pid);
-    lock_audio();
-    struct IOProcSlot *slot = find_slot(pid);
-    void *th = 0;
-    int fd = -1;
-    if (slot) {
-        slot->running = 0;
-        th = slot->thread;
-        fd = slot->sock_fd;
-        slot->thread = 0;
-        slot->sock_fd = -1;
-    }
-    unlock_audio();
-    if (th) pthread_join(th, 0);
-    if (fd >= 0) close(fd);
-    return slot ? noErr : kAudioHardwareBadObjectError;
+    if (!is_our_device(dev)) return AudioDeviceStop(dev, pid);
+    return stop_io(dev, pid, 0);
 }
 
 static int32_t xsim_get_time(uint32_t dev, struct AudioTimeStamp *ts)
 {
-    if (g_enabled && dev == XSIM_AUDIO_DEVICE_ID && ts) {
+    if (is_our_device(dev) && ts) {
         memset(ts, 0, sizeof(*ts));
         ts->mHostTime = mach_absolute_time();
         ts->mRateScalar = 1.0;
