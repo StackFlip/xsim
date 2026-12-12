@@ -417,6 +417,97 @@ class RuntimeUnitTests(unittest.TestCase):
                 timeline["frames"][1]["payload_sha256"],
             )
 
+    def test_compile_a11y_host_bridge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "bridges/XsimA11yHostSim.dylib"
+            for arch in ("x86_64", "arm64"):
+                with self.subTest(arch=arch):
+                    self._check_a11y_build(output, arch)
+            with self.assertRaises(ValueError):
+                prepare_runtime.compile_a11y_host_bridge(output, arch="invalid")
+
+    def _check_a11y_build(self, output: Path, arch: str) -> None:
+        def tool(args: list[str], *, check: bool) -> None:
+            self.assertTrue(check)
+            target = Path(args[args.index("-o") + 1])
+            if args[0] == "clang-19":
+                self.assertIn(f"--target={arch}-apple-ios26.4-simulator", args)
+                self.assertIn(str(REPO_ROOT / "adapters/display/a11y_host_sim.c"), args)
+                for flag in (
+                    "-std=c11",
+                    "-ffreestanding",
+                    "-O2",
+                    "-fPIC",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fno-stack-protector",
+                ):
+                    self.assertIn(flag, args)
+                self.assertNotIn("-fblocks", args)
+            else:
+                self.assertEqual(
+                    args[:7], ["ld64.lld", "-arch", arch, "-platform_version", "ios-simulator", "26.4", "26.4"]
+                )
+                self.assertIn("-dylib", args)
+                self.assertNotIn("-framework", args)
+                self.assertEqual(
+                    args[args.index("-install_name") + 1],
+                    "/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/XsimA11yHostSim.dylib",
+                )
+                stubs = [Path(arg) for arg in args if arg.endswith(".tbd")]
+                self.assertEqual([p.name for p in stubs], ["libSystem.B.tbd"])
+                stub = stubs[0].read_text()
+                self.assertIn(f"targets: [ {arch}-ios-simulator ]", stub)
+                self.assertIn("install-name: '/usr/lib/libSystem.B.dylib'", stub)
+                for symbol in (
+                    "_dlsym",
+                    "_getprogname",
+                    "_pthread_create",
+                    "_pthread_cond_timedwait",
+                    "_socket",
+                    "_connect",
+                    "_read",
+                    "_write",
+                    "___error",
+                ):
+                    self.assertIn(symbol, stub)
+                for symbol in ("objc_", "CFRunLoop", "dispatch_", "UIKit", "Block_"):
+                    self.assertNotIn(symbol, stub)
+            target.write_bytes(b"fixture")
+
+        with (
+            mock.patch.object(prepare_runtime, "find_llvm_tool", side_effect=["clang-19", "ld64.lld"]),
+            mock.patch.object(prepare_runtime.subprocess, "run", side_effect=tool) as run,
+        ):
+            info = prepare_runtime.compile_a11y_host_bridge(output, "26.4", arch=arch)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(info, {"path": str(output), "sha256": hashlib.sha256(b"fixture").hexdigest()})
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o555)
+        self.assertEqual(list(output.parent.iterdir()), [output])
+
+    def test_a11y_bridge_injection_requires_prepared_dylib(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prepared = root / "prepared"
+            bridge = prepared / "bridges/XsimA11yHostSim.dylib"
+            bridge.parent.mkdir(parents=True)
+            path = in_container_boot.darwin_path(str(bridge))
+            with mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", str(prepared)):
+                missing = self._stage(root, "missing")
+                bridge.touch()
+                ready = self._stage(root, "ready")
+            absent = json.loads((missing / "spawn-env.json").read_text())["env"]
+            self.assertNotIn("XSIM_A11Y_SOCKET", absent)
+            self.assertNotIn(bridge.name, absent["DYLD_INSERT_LIBRARIES"])
+            boot = plistlib.loads((ready / "config/launchd_bootstrap.plist").read_bytes())["Bootstrap"]
+            spawn = json.loads((ready / "spawn-env.json").read_text())["env"]
+            sb = plistlib.loads((ready / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
+            for env in (boot["Child"], boot["Self"], spawn, sb["EnvironmentVariables"]):
+                self.assertEqual(env["XSIM_A11Y_SOCKET"], "/Volumes/SystemRoot/run/xsim/a11y.sock")
+            for env in (boot["ChildDefaults"], boot["Self"], spawn):
+                self.assertEqual(env["DYLD_INSERT_LIBRARIES"].split(":").count(path), 1)
+
     def test_boot_script_fits_clippy_include_limit(self) -> None:
         self.assertLessEqual(len((RUNTIME_DIR / "in_container_boot.py").read_bytes()), 65_536)
 

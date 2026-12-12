@@ -3,6 +3,11 @@ schema_version = 1
 milestone = "xsim-wave6.29"
 
 [[files]]
+path = "display/a11y_host_sim.c"
+group = "display"
+sha256 = "3f326735d0ea0501e8e639c3354158c4235bd28be8489ea3c24151b8c54d2c24"
+
+[[files]]
 path = "display/apple_image.h"
 group = "display"
 sha256 = "e381065a07de000a8d7d2f9c754c6cbbc68d351433bc92b11faf0c8453ed8198"

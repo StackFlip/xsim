@@ -1294,6 +1294,7 @@ def compile_smoke_adapters(*, adapters_dir: Path, work_dir: Path, arch: ArchSpec
         (adapters_display / "xsim_diag_stderr.c", ()),
         (adapters_display / "spawn_stdio_sim.c", ()),
         (adapters_display / "audio_host_sim.c", ()),
+        (adapters_display / "a11y_host_sim.c", ("-std=c11", "-fPIC")),
         (adapters_net / "xsim_configd_host.c", ("-std=c11",)),
     )
     host_units: tuple[tuple[Path, tuple[str, ...]], ...] = (

@@ -1,0 +1,988 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0
+ * On-demand iOS Simulator accessibility snapshots. Only the socket worker
+ * touches the stream. All UI objects stay on the main thread.
+ */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef unsigned long Size;
+typedef void *Id;
+typedef void *Sel;
+typedef struct { double x, y, w, h; } CGRect;
+typedef struct { long sec, nsec; } Timespec;
+typedef void (*Callback)(void *);
+
+extern const char *getenv(const char *);
+extern const char *getprogname(void);
+extern int getpid(void);
+extern void *dlsym(void *, const char *);
+extern int strcmp(const char *, const char *);
+extern char *strstr(const char *, const char *);
+extern Size strlen(const char *);
+extern void *memcpy(void *, const void *, Size);
+extern void *calloc(Size, Size);
+extern void free(void *);
+extern int snprintf(char *, Size, const char *, ...);
+extern int socket(int, int, int);
+extern int setsockopt(int, int, int, const void *, unsigned);
+extern int connect(int, const void *, unsigned);
+extern int close(int);
+extern long read(int, void *, Size);
+extern long write(int, const void *, Size);
+extern int *__error(void);
+extern int nanosleep(const Timespec *, Timespec *);
+extern int clock_gettime(int, Timespec *);
+extern int pthread_create(void **, const void *, void *(*)(void *), void *);
+extern int pthread_detach(void *);
+extern int pthread_mutex_init(void *, const void *);
+extern int pthread_mutex_lock(void *);
+extern int pthread_mutex_unlock(void *);
+extern int pthread_cond_init(void *, const void *);
+extern int pthread_cond_signal(void *);
+extern int pthread_cond_timedwait(void *, void *, const Timespec *);
+
+#define DARWIN_RTLD_DEFAULT ((void *)-2)
+#define SYMBOL(name) dlsym(DARWIN_RTLD_DEFAULT, name)
+#define SEND(type, ...) ((type (*)(Id, Sel, ##__VA_ARGS__))message)
+#define BIT(n) (UINT64_C(1) << (n))
+
+enum {
+    MaxDepth = 48, MaxVisited = 4096, MaxNodes = 1024, MaxCandidates = 256,
+    MaxLine = 16384, MaxText = 4096, MaxReply = 16 * 1024 * 1024,
+    MaxEdges = 16384, MainTimeout = 2, ConnectAttempts = 5,
+    DarwinEintr = 4, DarwinSocketLevel = 0xffff, DarwinNoSigpipe = 0x1022
+};
+
+typedef struct {
+    uint64_t req_id;
+    Size count;
+    int candidates[MaxCandidates];
+} Request;
+
+typedef struct { char *bytes; Size length; } Packet;
+
+static const char *program;
+static void *message;
+#if defined(__x86_64__)
+static void *stret;
+#endif
+static Id (*cls)(const char *);
+static Sel (*sel)(const char *);
+static void *(*pool_push)(void);
+static void (*pool_pop)(void *);
+
+static bool load_runtime(void)
+{
+    message = SYMBOL("objc_msgSend");
+#if defined(__x86_64__)
+    stret = SYMBOL("objc_msgSend_stret");
+    if (!stret) return false;
+#endif
+    cls = SYMBOL("objc_getClass");
+    sel = SYMBOL("sel_registerName");
+    pool_push = SYMBOL("objc_autoreleasePoolPush");
+    pool_pop = SYMBOL("objc_autoreleasePoolPop");
+    return message && cls && sel && pool_push && pool_pop;
+}
+
+static bool has(Id obj, const char *name)
+{
+    return obj && SEND(unsigned char, Sel)(obj, sel("respondsToSelector:"), sel(name));
+}
+
+static Id get(Id obj, const char *name)
+{
+    return has(obj, name) ? SEND(Id)(obj, sel(name)) : NULL;
+}
+
+static Id with(Id obj, const char *name, Id arg)
+{
+    return arg && has(obj, name) ? SEND(Id, Id)(obj, sel(name), arg) : NULL;
+}
+
+static bool flag(Id obj, const char *name)
+{
+    return has(obj, name) && SEND(unsigned char)(obj, sel(name));
+}
+
+static bool isa(Id obj, const char *name)
+{
+    Id type = cls(name);
+    return type && has(obj, "isKindOfClass:") && SEND(unsigned char, Id)(obj, sel("isKindOfClass:"), type);
+}
+
+static Size size_of(Id obj, const char *name)
+{
+    return has(obj, name) ? SEND(Size)(obj, sel(name)) : 0;
+}
+
+static Size count(Id array)
+{
+    Size n = size_of(array, "count");
+    return n < MaxVisited ? n : MaxVisited;
+}
+
+static Id indexed(Id obj, const char *name, Size i)
+{
+    return has(obj, name) ? SEND(Id, Size)(obj, sel(name), i) : NULL;
+}
+
+static Id at(Id array, Size index)
+{
+    return indexed(array, "objectAtIndex:", index);
+}
+
+static Id objects(Id collection)
+{
+    return has(collection, "allObjects") ? get(collection, "allObjects") : collection;
+}
+
+static void append(Id array, Id value)
+{
+    if (value && has(array, "addObject:")) SEND(void, Id)(array, sel("addObject:"), value);
+}
+
+static Id string(const char *s)
+{
+    Id type = cls("NSString");
+    return s && has(type, "stringWithUTF8String:") ?
+        SEND(Id, const char *)(type, sel("stringWithUTF8String:"), s) : NULL;
+}
+
+static const char *utf8(Id value)
+{
+    if (!isa(value, "NSString") || !has(value, "UTF8String")) return "";
+    const char *result = SEND(const char *)(value, sel("UTF8String"));
+    return result ? result : "";
+}
+
+static Id text(Id obj, const char *key)
+{
+    Id value = get(obj, key);
+    if (!isa(value, "NSString")) return NULL;
+    Size n = size_of(value, "length");
+    if (n > MaxText) return indexed(value, "substringToIndex:", MaxText);
+    return n ? value : NULL;
+}
+
+static Id number(uint64_t n)
+{
+    Id type = cls("NSNumber");
+    return has(type, "numberWithUnsignedLongLong:") ?
+        SEND(Id, uint64_t)(type, sel("numberWithUnsignedLongLong:"), n) : NULL;
+}
+
+static Id boolean(bool b)
+{
+    Id type = cls("NSNumber");
+    return has(type, "numberWithBool:") ? SEND(Id, unsigned char)(type, sel("numberWithBool:"), b) : NULL;
+}
+
+static Id real(double d)
+{
+    Id type = cls("NSNumber");
+    return has(type, "numberWithDouble:") ?
+        SEND(Id, double)(type, sel("numberWithDouble:"), __builtin_isfinite(d) ? d : 0) : NULL;
+}
+
+static void put(Id dict, const char *key, Id value)
+{
+    Id k = string(key);
+    if (!value) value = get(cls("NSNull"), "null");
+    if (value && k && has(dict, "setObject:forKey:"))
+        SEND(void, Id, Id)(dict, sel("setObject:forKey:"), value, k);
+}
+
+static Id dictionary(void)
+{
+    return get(cls("NSMutableDictionary"), "dictionary");
+}
+
+static Id array(void)
+{
+    return get(cls("NSMutableArray"), "array");
+}
+
+/* Foundation handles UTF-8, JSON escaping, and locale-independent numbers.
+ * The copied frame can outlive both the pool and a timed-out request. */
+static Packet encode(Id dict)
+{
+    Id json = cls("NSJSONSerialization");
+    const char *encode_sel = "dataWithJSONObject:options:error:";
+    if (!dict || !has(json, encode_sel)) return (Packet){0};
+    Id data = SEND(Id, Id, Size, Id *)(json, sel(encode_sel), dict, 0, NULL);
+    Size n = size_of(data, "length");
+    if (!n || n > MaxReply || !has(data, "bytes")) return (Packet){0};
+    char *copy = calloc(n + 1, 1);
+    if (!copy) return (Packet){0};
+    memcpy(copy, SEND(const void *)(data, sel("bytes")), n);
+    copy[n] = '\n';
+    return (Packet){copy, n + 1};
+}
+
+static bool unsigned_value(Id value, uint64_t *out)
+{
+    if (!isa(value, "NSNumber") || !has(value, "objCType")) return false;
+    const char *type = SEND(const char *)(value, sel("objCType"));
+    if (!type || !*type || !strstr("iIlLqQsS", type)) return false;
+    if (*type != 'Q' && has(value, "longLongValue") && SEND(int64_t)(value, sel("longLongValue")) < 0)
+        return false;
+    if (!has(value, "unsignedLongLongValue")) return false;
+    *out = SEND(uint64_t)(value, sel("unsignedLongLongValue"));
+    return true;
+}
+
+static bool decode(const char *line, Size length, Request *request)
+{
+    Id data = cls("NSData"), json = cls("NSJSONSerialization");
+    const char *parse = "JSONObjectWithData:options:error:";
+    if (!has(data, "dataWithBytes:length:") || !has(json, parse)) return false;
+    Id bytes = SEND(Id, const char *, Size)(data, sel("dataWithBytes:length:"), line, length);
+    if (!bytes) return false;
+    Id dict = SEND(Id, Id, Size, Id *)(json, sel(parse), bytes, 0, NULL);
+    if (!isa(dict, "NSDictionary")) return false;
+    Id op = with(dict, "objectForKey:", string("op"));
+    Id rid = with(dict, "objectForKey:", string("req_id"));
+    Id pids = with(dict, "objectForKey:", string("candidate_pids"));
+    if (strcmp(utf8(op), "snapshot") || !unsigned_value(rid, &request->req_id)) return false;
+    if (pids && !isa(pids, "NSArray")) return false;
+    Size n = count(pids);
+    for (Size i = 0; i < n && request->count < MaxCandidates; i++) {
+        uint64_t pid;
+        if (unsigned_value(at(pids, i), &pid) && pid && pid <= INT32_MAX)
+            request->candidates[request->count++] = (int)pid;
+    }
+    return true;
+}
+
+typedef enum { App, SpringBoard, WebContent } Kind;
+
+static Kind identify(Id dict)
+{
+    Id bundle = text(get(cls("NSBundle"), "mainBundle"), "bundleIdentifier");
+    const char *bid = utf8(bundle);
+    Size len = strlen(bid), suffix = sizeof(".WebContent") - 1;
+    Kind kind = App;
+    if (!strcmp(program, "SpringBoard") || !strcmp(bid, "com.apple.springboard"))
+        kind = SpringBoard;
+    else if (strstr(program, "WebContent") || (len >= suffix && !strcmp(bid + len - suffix, ".WebContent")))
+        kind = WebContent;
+    put(dict, "pid", number(getpid()));
+    put(dict, "process", string(program));
+    put(dict, "bundle_id", bundle ? bundle : string(""));
+    put(dict, "kind", string(kind == App ? "app" : kind == SpringBoard ? "springboard" : "webcontent"));
+    return kind;
+}
+
+/* CGRect uses an indirect result on x86_64 and four FP registers on arm64.
+ * The by-value rectangle argument also requires a fixed, non-variadic ABI. */
+static CGRect rectangle(Id obj, const char *name)
+{
+    CGRect result = {0};
+    if (!has(obj, name)) return result;
+#if defined(__x86_64__)
+    ((void (*)(CGRect *, Id, Sel))stret)(&result, obj, sel(name));
+#elif defined(__aarch64__)
+    result = SEND(CGRect)(obj, sel(name));
+#else
+#error Unsupported simulator architecture
+#endif
+    return result;
+}
+
+static bool valid(CGRect r)
+{
+    return __builtin_isfinite(r.x) && __builtin_isfinite(r.y) &&
+           __builtin_isfinite(r.w) && __builtin_isfinite(r.h) && r.w > 0 && r.h > 0;
+}
+
+static CGRect screen_frame(Id obj, Id space, bool prefer_bounds)
+{
+    CGRect frame = {0};
+    if (!prefer_bounds) {
+        frame = rectangle(obj, "accessibilityFrame");
+        if (valid(frame)) return frame;
+    }
+    const char *convert = "convertRect:toCoordinateSpace:";
+    CGRect bounds = rectangle(obj, "bounds");
+    if (space && valid(bounds) && has(obj, convert)) {
+#if defined(__x86_64__)
+        ((void (*)(CGRect *, Id, Sel, CGRect, Id))stret)(&frame, obj, sel(convert), bounds, space);
+#elif defined(__aarch64__)
+        frame = SEND(CGRect, CGRect, Id)(obj, sel(convert), bounds, space);
+#endif
+    }
+    if (!valid(frame) && prefer_bounds) frame = rectangle(obj, "accessibilityFrame");
+    return frame;
+}
+
+static Id geometry(CGRect r)
+{
+    Id dict = dictionary();
+    put(dict, "x", real(r.x));
+    put(dict, "y", real(r.y));
+    put(dict, "w", real(r.w));
+    put(dict, "h", real(r.h));
+    return dict;
+}
+
+static bool hidden(Id obj)
+{
+    if (flag(obj, "isHidden") || flag(obj, "hidden")) return true;
+    if (!has(obj, "alpha")) return false;
+    double alpha = SEND(double)(obj, sel("alpha"));
+    return !__builtin_isfinite(alpha) || alpha <= 0.01;
+}
+
+static const char *class_name(Id obj)
+{
+    return utf8(get(get(obj, "class"), "description"));
+}
+
+static bool merge_windows(Id windows, Id source)
+{
+    bool primary = false;
+    Size n = count(source);
+    for (Size i = 0; i < n && count(windows) < MaxVisited; i++) {
+        Id win = at(source, i);
+        if (!win || hidden(win)) continue;
+        if (!isa(win, "UITextEffectsWindow") && !isa(win, "UIRemoteKeyboardWindow")) primary = true;
+        if (!has(windows, "containsObject:") || !SEND(unsigned char, Id)(windows, sel("containsObject:"), win))
+            append(windows, win);
+    }
+    return primary;
+}
+
+static Id app_windows(Id app)
+{
+    Id windows = array();
+    bool primary = merge_windows(windows, get(app, "windows"));
+    Id scenes = objects(get(app, "connectedScenes"));
+    Size n = count(scenes);
+    for (Size i = 0; i < n; i++)
+        primary |= merge_windows(windows, get(at(scenes, i), "windows"));
+    Id type = cls("UIWindow");
+    const char *all = "allWindowsIncludingInternalWindows:onlyVisibleWindows:";
+    if (!primary && has(type, all))
+        merge_windows(windows, SEND(Id, unsigned char, unsigned char)(type, sel(all), 1, 1));
+    return windows;
+}
+
+static const char *role(Id obj, uint64_t traits, const char *name)
+{
+    if (isa(obj, "UISwitch") || strstr(name, "Toggle") ||
+        ((traits & BIT(5)) && (has(obj, "isOn") || strstr(name, "Switch")))) return "switch";
+    if (traits & BIT(10) || isa(obj, "UISearchBar")) return "search-field";
+    if (traits & BIT(18) || isa(obj, "UITextField") || isa(obj, "UITextView")) return "text-field";
+    if (strstr(name, "TabBarButton") || isa(obj, "UITabBarItem")) return "tab";
+    if (isa(obj, "UITableViewCell") || isa(obj, "UICollectionViewCell")) return "cell";
+    if (traits & BIT(5)) return "keyboard-key";
+    if (traits & BIT(1)) return "link";
+    if (traits & BIT(16)) return "header";
+    if (traits & BIT(0) || isa(obj, "UIButton")) return "button";
+    if (traits & BIT(12) || isa(obj, "UISlider")) return "adjustable";
+    if (traits & BIT(2) || isa(obj, "UIImageView")) return "image";
+    if (traits & (BIT(6) | BIT(9)) || isa(obj, "UILabel") || strstr(name, "StatusBarStringView"))
+        return "static-text";
+    return "other";
+}
+
+static void collect_node(Id obj, Id nodes, CGRect frame)
+{
+    uint64_t traits = has(obj, "accessibilityTraits") ? SEND(uint64_t)(obj, sel("accessibilityTraits")) : 0;
+    Id label = text(obj, "accessibilityLabel");
+    Id value = text(obj, "accessibilityValue");
+    Id identifier = text(obj, "accessibilityIdentifier");
+    const char *name = class_name(obj);
+    bool status = (traits & BIT(9)) || isa(obj, "STUIStatusBarStringView") || isa(obj, "_UIStatusBarStringView");
+    if (status) {
+        Id shown = text(obj, "text");
+        if (!shown) shown = text(obj, "originalText");
+        if (shown) label = shown;
+    }
+    if (!label && isa(obj, "UILabel")) label = text(obj, "text");
+    if (!label && isa(obj, "UIButton")) label = text(obj, "currentTitle");
+    if (isa(obj, "UITextField") || isa(obj, "UITextView")) {
+        if (!value && !flag(obj, "isSecureTextEntry")) value = text(obj, "text");
+        if (!value) value = text(obj, "placeholder");
+        else if (!label) label = text(obj, "placeholder");
+    }
+    if (!label && !value && !identifier && !traits && !flag(obj, "isAccessibilityElement")) return;
+    bool enabled = !(traits & BIT(8)) && (!has(obj, "isEnabled") || flag(obj, "isEnabled"));
+    Id node = geometry(frame);
+    put(node, "role", string(role(obj, traits, name)));
+    put(node, "label", label ? label : string(""));
+    put(node, "value", value);
+    put(node, "identifier", identifier);
+    put(node, "hint", text(obj, "accessibilityHint"));
+    put(node, "enabled", boolean(enabled));
+    put(node, "traits", number(traits));
+    append(nodes, node);
+}
+
+typedef struct {
+    Id nodes, webviews, space;
+    Id visited[MaxVisited * 2];
+    Size used, edges;
+    Kind kind;
+} Tree;
+
+static bool seen(Tree *tree, Id obj)
+{
+    Size index = ((uintptr_t)obj >> 4) % (MaxVisited * 2);
+    while (tree->visited[index]) {
+        if (tree->visited[index] == obj) return true;
+        index = (index + 1) % (MaxVisited * 2);
+    }
+    tree->visited[index] = obj;
+    tree->used++;
+    return false;
+}
+
+static bool full(Tree *tree)
+{
+    return tree->used >= MaxVisited || tree->edges >= MaxEdges || count(tree->nodes) >= MaxNodes;
+}
+
+static int pid_field(Id obj, const char *name)
+{
+    int pid = has(obj, name) ? SEND(int)(obj, sel(name)) : 0;
+    return pid > 0 ? pid : 0;
+}
+
+static void walk(Tree *tree, Id obj, unsigned depth);
+
+static void walk_list(Tree *tree, Id list, unsigned depth)
+{
+    Size n = count(list);
+    for (Size i = 0; i < n && !full(tree); i++) walk(tree, at(list, i), depth);
+}
+
+static void walk(Tree *tree, Id obj, unsigned depth)
+{
+    if (depth > MaxDepth || full(tree)) return;
+    tree->edges++;
+    if (!obj || seen(tree, obj) || hidden(obj) || flag(obj, "accessibilityElementsHidden")) return;
+    bool web = tree->kind == App && isa(obj, "WKWebView");
+    CGRect frame = screen_frame(obj, tree->space, web);
+    if (!valid(frame) && tree->kind == WebContent) frame = rectangle(obj, "bounds");
+    if (valid(frame)) {
+        if (web) {
+            Id view = geometry(frame);
+            put(view, "web_pid", number(pid_field(obj, "_webProcessIdentifier")));
+            append(tree->webviews, view);
+        }
+        collect_node(obj, tree->nodes, frame);
+    }
+    if (depth == MaxDepth || full(tree)) return;
+    walk_list(tree, get(obj, "accessibilityElements"), depth + 1);
+    Size n = size_of(obj, "accessibilityElementCount");
+    if (n != INT64_MAX && n != UINT64_MAX && has(obj, "accessibilityElementAtIndex:")) {
+        for (Size i = 0; i < n && !full(tree); i++)
+            walk(tree, indexed(obj, "accessibilityElementAtIndex:", i), depth + 1);
+    }
+    walk_list(tree, get(obj, "accessibilityChildren"), depth + 1);
+    walk_list(tree, get(obj, "subviews"), depth + 1);
+}
+
+static bool cover_sheet(Id windows)
+{
+    Size n = count(windows);
+    for (Size i = 0; i < n; i++) {
+        Id win = at(windows, i);
+        Id current = win;
+        for (unsigned d = 0; current && d < MaxDepth; d++) {
+            const char *name = class_name(current);
+            if (strstr(name, "CoverSheet") || strstr(name, "LockScreen")) return true;
+            current = get(current, d ? "presentedViewController" : "rootViewController");
+        }
+    }
+    return false;
+}
+
+static unsigned task_state(Id state)
+{
+    return has(state, "taskState") ? SEND(unsigned char)(state, sel("taskState")) : 0;
+}
+
+static int foreground(Id app, bool preferred, Id *bundle)
+{
+    Id state = get(app, "processState");
+    Id bid = text(app, "bundleIdentifier");
+    if (!bid || strstr(utf8(bid), "InputUI") || task_state(state) == 3) return 0;
+    if (!preferred && !flag(state, "isForeground") && !flag(get(app, "mainScene"), "isVisible"))
+        return 0;
+    int pid = pid_field(state, "pid");
+    if (!pid) pid = pid_field(app, "pid");
+    if (pid > 0 && pid != getpid()) {
+        *bundle = bid;
+        return pid;
+    }
+    return 0;
+}
+
+static int frontmost(Id app, Id *bundle)
+{
+    Id controller = get(cls("SBApplicationController"), "sharedInstanceIfExists");
+    Id front = get(app, "_accessibilityFrontMostApplication");
+    if (!front) front = get(controller, "_accessibilityFrontMostApplication");
+    int pid = foreground(front, true, bundle);
+    if (pid) return pid;
+    Id apps = objects(get(controller, "runningApplications"));
+    Size n = count(apps);
+    for (Size i = 0; i < n; i++) {
+        pid = foreground(at(apps, i), false, bundle);
+        if (pid) break;
+    }
+    return pid;
+}
+
+static Id process_handle(int pid)
+{
+    Id type = cls("RBSProcessIdentifier");
+    if (!has(type, "identifierWithPid:")) return NULL;
+    Id identifier = SEND(Id, int)(type, sel("identifierWithPid:"), pid);
+    Id handles = cls("RBSProcessHandle");
+    Id handle = with(handles, "handleForIdentifier:", identifier);
+    if (!handle && identifier && has(handles, "handleForIdentifier:error:"))
+        handle = SEND(Id, Id, Id *)(handles, sel("handleForIdentifier:error:"), identifier, NULL);
+    return handle;
+}
+
+/* Prefer an explicit hosting relationship to a generic visibility grant. */
+static int visibility(Id state, int host)
+{
+    const char *space = "com.apple.frontboard.visibility";
+    Id infos = objects(get(state, "endowmentInfos"));
+    Size n = count(infos);
+    char owner[48];
+    int len = snprintf(owner, sizeof(owner), "UIScene:%d", host);
+    bool hosted = false;
+    for (Size i = 0; i < n; i++) {
+        Id info = at(infos, i);
+        if (strcmp(utf8(get(info, "endowmentNamespace")), space)) continue;
+        const char *env = utf8(get(info, "environment"));
+        if (!strstr(env, "UISceneHosting")) continue;
+        hosted = true;
+        const char *match = strstr(env, owner);
+        if (match && len > 0 && (match[len] == '(' || match[len] == '/') && !strstr(env, "InputUI"))
+            return 2;
+    }
+    if (hosted) return 0;
+    Id spaces = get(state, "endowmentNamespaces");
+    return has(spaces, "containsObject:") &&
+        SEND(unsigned char, Id)(spaces, sel("containsObject:"), string(space));
+}
+
+static int modal_pid(const Request *request, int host)
+{
+    int visible = 0;
+    for (Size i = 0; i < request->count; i++) {
+        int pid = request->candidates[i];
+        if (pid == host || pid == getpid()) continue;
+        Id handle = process_handle(pid);
+        const char *name = utf8(get(handle, "name"));
+        if (strstr(name, "InputUI") || strstr(name, "WebContent")) continue;
+        Id state = get(handle, "currentState");
+        if (task_state(state) != 4) continue;
+        int rank = visibility(state, host);
+        if (rank == 2) return pid;
+        if (rank && !visible) visible = pid;
+    }
+    return visible;
+}
+
+static void metadata(Id dict, Kind kind, Id app, Id windows, const Request *request)
+{
+    bool locked = false, cover = false;
+    Id bundle = NULL;
+    int front = 0, modal = 0;
+    if (kind == SpringBoard) {
+        locked = flag(get(cls("SBLockScreenManager"), "sharedInstanceIfExists"), "isUILocked");
+        cover = cover_sheet(windows);
+        if (!locked && !cover) front = frontmost(app, &bundle);
+        if (front) modal = modal_pid(request, front);
+    }
+    put(dict, "locked", boolean(locked));
+    put(dict, "cover_sheet", boolean(cover));
+    put(dict, "front_pid", number(front));
+    put(dict, "front_bundle", bundle);
+    put(dict, "modal_pid", number(modal));
+}
+
+/* Darwin LP64 pthread objects are opaque. Reserve aligned storage for the
+ * 64-byte mutex and 48-byte condition variable, initialized by libSystem. */
+typedef struct { uint64_t storage[8]; } Mutex;
+typedef struct { uint64_t storage[6]; } Condition;
+static Mutex page_lock;
+static Id page, page_identity;
+static Id (*store_weak)(Id *, Id);
+static Id (*load_retained)(Id *);
+static void (*release)(Id);
+static Id (*original_init)(Id, Sel);
+static void (*original_dealloc)(Id, Sel);
+
+static Id page_init(Id self, Sel cmd)
+{
+    Id result = original_init(self, cmd);
+    if (result) {
+        pthread_mutex_lock(&page_lock);
+        page_identity = store_weak(&page, result);
+        pthread_mutex_unlock(&page_lock);
+    }
+    return result;
+}
+
+static void page_dealloc(Id self, Sel cmd)
+{
+    pthread_mutex_lock(&page_lock);
+    if (page_identity == self) {
+        store_weak(&page, NULL);
+        page_identity = NULL;
+    }
+    pthread_mutex_unlock(&page_lock);
+    original_dealloc(self, cmd);
+}
+
+/* Materialize inherited methods locally before exchanging implementations.
+ * Never modify an ancestor's init or dealloc. */
+static bool install_page_hooks(void)
+{
+    Id type = cls("WKAccessibilityWebPageObject");
+    if (!type) return false;
+    void *(*method)(Id, Sel) = SYMBOL("class_getInstanceMethod");
+    Id (*superclass)(Id) = SYMBOL("class_getSuperclass");
+    void *(*imp)(void *) = SYMBOL("method_getImplementation");
+    const char *(*encoding)(void *) = SYMBOL("method_getTypeEncoding");
+    unsigned char (*add)(Id, Sel, void *, const char *) = SYMBOL("class_addMethod");
+    void (*exchange)(void *, void *) = SYMBOL("method_exchangeImplementations");
+    store_weak = SYMBOL("objc_storeWeakOrNil");
+    load_retained = SYMBOL("objc_loadWeakRetained");
+    release = SYMBOL("objc_release");
+    if (!method || !superclass || !imp || !encoding || !add || !exchange ||
+        !store_weak || !load_retained || !release)
+        return false;
+    Sel init = sel("init"), dealloc = sel("dealloc");
+    Sel init_hook = sel("xsim_a11y_init"), dealloc_hook = sel("xsim_a11y_dealloc");
+    void *a = method(type, init), *b = method(type, dealloc);
+    if (!a || !b || method(type, init_hook) || method(type, dealloc_hook)) return false;
+    original_init = imp(a);
+    original_dealloc = imp(b);
+    if (!original_init || !original_dealloc || !encoding(a) || !encoding(b)) return false;
+    add(type, init, original_init, encoding(a));
+    add(type, dealloc, original_dealloc, encoding(b));
+    Id parent = superclass(type);
+    if (parent && (method(type, init) == method(parent, init) ||
+                   method(type, dealloc) == method(parent, dealloc))) return false;
+    if (!add(type, init_hook, page_init, encoding(a)) ||
+        !add(type, dealloc_hook, page_dealloc, encoding(b))) return false;
+    exchange(method(type, dealloc), method(type, dealloc_hook));
+    exchange(method(type, init), method(type, init_hook));
+    return true;
+}
+
+static bool tracking;
+
+static void walk_page(Tree *tree)
+{
+    if (!tracking) tracking = install_page_hooks();
+    if (!tracking) return;
+    pthread_mutex_lock(&page_lock);
+    Id root = load_retained(&page);
+    pthread_mutex_unlock(&page_lock);
+    if (!root) return;
+    /* Query children now so WebKit can initialize its lazy AX tree. */
+    get(root, "accessibilityChildren");
+    walk(tree, root, 0);
+    release(root);
+}
+
+static Packet snapshot(const Request *request)
+{
+    Id reply = dictionary();
+    Kind kind = identify(reply);
+    put(reply, "op", string("snapshot_reply"));
+    put(reply, "req_id", number(request->req_id));
+    Id screen = get(cls("UIScreen"), "mainScreen");
+    CGRect bounds = rectangle(screen, "bounds");
+    double scale = has(screen, "scale") ? SEND(double)(screen, sel("scale")) : 0;
+    put(reply, "screen_w", real(valid(bounds) ? bounds.w : 0));
+    put(reply, "screen_h", real(valid(bounds) ? bounds.h : 0));
+    put(reply, "scale", real(scale > 0 ? scale : 0));
+    Tree *tree = calloc(1, sizeof(*tree));
+    if (!tree) return (Packet){0};
+    tree->nodes = array();
+    tree->webviews = array();
+    tree->space = get(screen, "coordinateSpace");
+    tree->kind = kind;
+    Id app = NULL, windows = NULL;
+    if (kind == WebContent) {
+        walk_page(tree);
+    } else {
+        app = get(cls("UIApplication"), "sharedApplication");
+        windows = app_windows(app);
+        walk_list(tree, windows, 0);
+    }
+    metadata(reply, kind, app, windows, request);
+    put(reply, "webviews", tree->webviews);
+    put(reply, "nodes", tree->nodes);
+    free(tree);
+    return encode(reply);
+}
+
+/* One reader, one outstanding request. A timed-out callback may still be in
+ * UIKit. It owns its local copy and can only publish to its own generation. */
+static struct {
+    Mutex lock;
+    Condition changed;
+    uint64_t generation;
+    Request request;
+    Packet reply;
+    bool pending, complete;
+} slot;
+
+static void perform(void *context)
+{
+    (void)context;
+    pthread_mutex_lock(&slot.lock);
+    if (!slot.pending) {
+        pthread_mutex_unlock(&slot.lock);
+        return;
+    }
+    slot.pending = false;
+    uint64_t generation = slot.generation;
+    Request request = slot.request;
+    pthread_mutex_unlock(&slot.lock);
+
+    void *pool = pool_push();
+    Packet result = snapshot(&request);
+    pool_pop(pool);
+
+    pthread_mutex_lock(&slot.lock);
+    if (slot.generation == generation) {
+        slot.reply = result;
+        slot.complete = true;
+        pthread_cond_signal(&slot.changed);
+    } else {
+        free(result.bytes);
+    }
+    pthread_mutex_unlock(&slot.lock);
+}
+
+typedef struct {
+    long version;
+    void *info, *retain, *release, *description, *equal, *hash, *schedule, *cancel;
+    Callback perform;
+} SourceContext;
+
+static struct {
+    void *loop, *source, *queue;
+    void (*signal)(void *);
+    void (*wake)(void *);
+    void *(*current_mode)(void *);
+    void (*release)(void *);
+    void (*async)(void *, void *, Callback);
+    void (*remove)(void *, void *, void *);
+    void *modes;
+} main_thread;
+
+static void setup_main_thread(void)
+{
+    main_thread.queue = SYMBOL("_dispatch_main_q");
+    main_thread.async = SYMBOL("dispatch_async_f");
+    void *(*main_loop)(void) = SYMBOL("CFRunLoopGetMain");
+    void *(*create)(void *, long, SourceContext *) = SYMBOL("CFRunLoopSourceCreate");
+    void (*add)(void *, void *, void *) = SYMBOL("CFRunLoopAddSource");
+    void **common = SYMBOL("kCFRunLoopCommonModes");
+    main_thread.remove = SYMBOL("CFRunLoopRemoveSource");
+    main_thread.signal = SYMBOL("CFRunLoopSourceSignal");
+    main_thread.wake = SYMBOL("CFRunLoopWakeUp");
+    main_thread.current_mode = SYMBOL("CFRunLoopCopyCurrentMode");
+    main_thread.release = SYMBOL("CFRelease");
+    if (!main_loop || !create || !add || !common || !*common || !main_thread.remove ||
+        !main_thread.signal || !main_thread.wake || !main_thread.release) return;
+    main_thread.loop = main_loop();
+    if (!main_thread.loop) return;
+    main_thread.modes = *common;
+    SourceContext context = {.perform = perform};
+    main_thread.source = create(NULL, 0, &context);
+    if (main_thread.source) add(main_thread.loop, main_thread.source, main_thread.modes);
+}
+
+static bool schedule(void)
+{
+    bool active = main_thread.source != NULL;
+    if (active && main_thread.current_mode) {
+        void *mode = main_thread.current_mode(main_thread.loop);
+        if (mode) main_thread.release(mode);
+        else active = false;
+    }
+    if (!active && main_thread.queue && main_thread.async) {
+        main_thread.async(main_thread.queue, NULL, perform);
+        return true;
+    }
+    if (!main_thread.source) return false;
+    main_thread.signal(main_thread.source);
+    main_thread.wake(main_thread.loop);
+    return true;
+}
+
+static bool send_all(int fd, const char *bytes, Size length)
+{
+    while (length) {
+        long n = write(fd, bytes, length);
+        if (n < 0 && *__error() == DarwinEintr) continue;
+        if (n <= 0) return false;
+        bytes += n;
+        length -= (Size)n;
+    }
+    return true;
+}
+
+static bool send_packet(int fd, Packet packet)
+{
+    bool ok = packet.bytes && send_all(fd, packet.bytes, packet.length);
+    free(packet.bytes);
+    return ok;
+}
+
+static bool send_error(int fd, uint64_t req_id, const char *reason)
+{
+    char line[192];
+    int n = snprintf(line, sizeof(line),
+        "{\"op\":\"snapshot_reply\",\"req_id\":%llu,\"pid\":%d,\"error\":\"%s\"}\n",
+        (unsigned long long)req_id, getpid(), reason);
+    return n > 0 && (Size)n < sizeof(line) && send_all(fd, line, (Size)n);
+}
+
+static bool serve_request(int fd, const Request *request)
+{
+    Timespec deadline;
+    if (clock_gettime(0, &deadline)) return send_error(fd, request->req_id, "clock_unavailable");
+    deadline.sec += MainTimeout;
+    pthread_mutex_lock(&slot.lock);
+    slot.request = *request;
+    slot.pending = true;
+    slot.complete = false;
+    slot.reply = (Packet){0};
+    pthread_mutex_unlock(&slot.lock);
+    bool queued = schedule();
+    pthread_mutex_lock(&slot.lock);
+    while (queued && !slot.complete) {
+        if (pthread_cond_timedwait(&slot.changed, &slot.lock, &deadline)) break;
+    }
+    Packet reply = slot.reply;
+    bool complete = slot.complete;
+    slot.pending = false;
+    slot.generation++;
+    pthread_mutex_unlock(&slot.lock);
+    if (!queued) return send_error(fd, request->req_id, "main_thread_unavailable");
+    if (!complete) return send_error(fd, request->req_id, "main_thread_timeout");
+    if (!reply.bytes) return send_error(fd, request->req_id, "snapshot_encoding_failed");
+    return send_packet(fd, reply);
+}
+
+static void read_requests(int fd)
+{
+    char chunk[4096], line[MaxLine];
+    Size used = 0;
+    for (;;) {
+        long n = read(fd, chunk, sizeof(chunk));
+        if (n < 0 && *__error() == DarwinEintr) continue;
+        if (n <= 0) return;
+        for (long i = 0; i < n; i++) {
+            if (chunk[i] != '\n') {
+                if (used == MaxLine) return;
+                line[used++] = chunk[i];
+                continue;
+            }
+            Request request = {0};
+            void *pool = pool_push();
+            bool parsed = used && decode(line, used, &request);
+            pool_pop(pool);
+            used = 0;
+            if (parsed && !serve_request(fd, &request)) return;
+        }
+    }
+}
+
+static struct {
+    unsigned char length, family;
+    char path[104];
+} address;
+
+static int connect_host(void)
+{
+    for (int attempt = 0; attempt < ConnectAttempts; attempt++) {
+        if (attempt) {
+            Timespec delay = {0, 50000000L * attempt};
+            nanosleep(&delay, NULL);
+        }
+        int fd = socket(1, 1, 0); /* Darwin AF_UNIX, SOCK_STREAM */
+        if (fd < 0) continue;
+        int yes = 1;
+        if (!setsockopt(fd, DarwinSocketLevel, DarwinNoSigpipe, &yes, sizeof(yes)) &&
+            !connect(fd, &address, address.length)) return fd;
+        close(fd);
+    }
+    return -1;
+}
+
+static void *worker(void *arg)
+{
+    (void)arg;
+    int fd = connect_host();
+    if (fd < 0) return NULL;
+    void *pool = pool_push();
+    Id hello = dictionary();
+    put(hello, "op", string("hello"));
+    identify(hello);
+    Packet packet = encode(hello);
+    pool_pop(pool);
+    if (send_packet(fd, packet)) {
+        setup_main_thread();
+        read_requests(fd);
+        if (main_thread.source) {
+            main_thread.remove(main_thread.loop, main_thread.source, main_thread.modes);
+            main_thread.release(main_thread.source);
+        }
+    }
+    close(fd);
+    return NULL;
+}
+
+static bool excluded(const char *name)
+{
+    static const char *const skip[] = {
+        "launchd_sim", "xpcproxy", "backboardd", "containermanagerd", "lsd",
+        "installd", "mobileassetd", "nsurlsessiond", "securityd", "mediaplaybackd",
+        "CoreSimulatorBridge", "simctl", "xctest", "PosterBoard", "MercuryPoster",
+        "WidgetRenderer", "InputUI", "notifyd", "syslogd", "aslmanager", "MobileGestaltHelper"
+    };
+    for (Size i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
+        if (!strcmp(skip[i], name)) return true;
+    return false;
+}
+
+__attribute__((constructor))
+static void start_accessibility(void)
+{
+    const char *path = getenv("XSIM_A11Y_SOCKET");
+    if (!path || !*path) return;
+    program = getprogname();
+    if (!program || excluded(program)) return;
+    Size n = strlen(path);
+    if (n >= sizeof(address.path) || !load_runtime()) return;
+    bool web = strstr(program, "WebContent") != NULL;
+    if (!web && !SYMBOL("UIApplicationMain") && !SYMBOL("WKAccessibilityWebPageObject") &&
+        !cls("UIApplication")) return;
+    if (pthread_mutex_init(&slot.lock, NULL) || pthread_cond_init(&slot.changed, NULL) ||
+        pthread_mutex_init(&page_lock, NULL)) return;
+    if (web) tracking = install_page_hooks();
+    address.family = 1;
+    address.length = (unsigned char)(n + 3);
+    memcpy(address.path, path, n + 1);
+    void *thread;
+    if (!pthread_create(&thread, NULL, worker, NULL)) pthread_detach(thread);
+}

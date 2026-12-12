@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -1283,6 +1284,111 @@ def compile_indigo_input_bridge(
     }
 
 
+def compile_a11y_host_bridge(
+    output_path: Path,
+    runtime_version: str = "26.5",
+    *,
+    arch: str = "x86_64",
+) -> dict[str, object]:
+    """Build the live accessibility bridge against libSystem alone."""
+    if arch not in ("x86_64", "arm64"):
+        raise ValueError(f"Unsupported simulator architecture: {arch}")
+    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
+    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    src = REPO_ROOT / "adapters" / "display" / "a11y_host_sim.c"
+    if not src.is_file():
+        raise FileNotFoundError(f"Missing a11y_host_sim source: {src}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        obj = Path(tmp) / "a11y_host_sim.o"
+        tbd = Path(tmp) / "libSystem.B.tbd"
+        dylib = Path(tmp) / "XsimA11yHostSim.dylib"
+        subprocess.run(
+            [
+                clang,
+                f"--target={arch}-apple-ios{runtime_version}-simulator",
+                "-std=c11",
+                "-ffreestanding",
+                "-O2",
+                "-fPIC",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fno-stack-protector",
+                "-c",
+                str(src),
+                "-o",
+                str(obj),
+            ],
+            check=True,
+        )
+        symbols = (
+            "___error",
+            "_bzero",
+            "_calloc",
+            "_clock_gettime",
+            "_close",
+            "_connect",
+            "_dlsym",
+            "_free",
+            "_getenv",
+            "_getpid",
+            "_getprogname",
+            "_memcpy",
+            "_memset",
+            "_nanosleep",
+            "_pthread_cond_init",
+            "_pthread_cond_signal",
+            "_pthread_cond_timedwait",
+            "_pthread_create",
+            "_pthread_detach",
+            "_pthread_mutex_init",
+            "_pthread_mutex_lock",
+            "_pthread_mutex_unlock",
+            "_read",
+            "_setsockopt",
+            "_snprintf",
+            "_socket",
+            "_strcmp",
+            "_strlen",
+            "_strstr",
+            "_write",
+        )
+        tbd.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version: 4\n"
+            f"targets: [ {arch}-ios-simulator ]\n"
+            "install-name: '/usr/lib/libSystem.B.dylib'\n"
+            "exports:\n"
+            f"  - targets: [ {arch}-ios-simulator ]\n"
+            f"    symbols: [ {', '.join(symbols)} ]\n"
+            "...\n"
+        )
+        install_name = darwin_path(f"{CONTAINER_PREPARED_MOUNT}/bridges/{dylib.name}")
+        subprocess.run(
+            [
+                lld,
+                "-arch",
+                arch,
+                "-platform_version",
+                "ios-simulator",
+                runtime_version,
+                runtime_version,
+                "-dylib",
+                "-install_name",
+                install_name,
+                "-o",
+                str(dylib),
+                str(obj),
+                str(tbd),
+            ],
+            check=True,
+        )
+        dylib.chmod(0o555)
+        dylib.replace(output_path)
+    return {"path": str(output_path), "sha256": sha256_file(output_path)}
+
+
 def compile_audio_host_bridge(
     output_path: Path,
     runtime_version: str = "26.5",
@@ -1754,6 +1860,10 @@ def prepare_runtime(
         out_dir / "bridges" / "XsimAudioHostSim.dylib",
         runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
     )
+    bridges["a11y_host_sim"] = compile_a11y_host_bridge(
+        out_dir / "bridges" / "XsimA11yHostSim.dylib",
+        runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
+    )
     bridges["indigo_input_bridge"] = compile_indigo_input_bridge(
         out_dir / "bridges" / "indigo-input-bridge",
         Path(str(toolchain["sysroot"])),
@@ -1866,6 +1976,10 @@ def rebuild_bridges_only(
     )
     bridges["audio_host_sim"] = compile_audio_host_bridge(
         out_dir / "bridges" / "XsimAudioHostSim.dylib",
+        runtime_version=runtime_version,
+    )
+    bridges["a11y_host_sim"] = compile_a11y_host_bridge(
+        out_dir / "bridges" / "XsimA11yHostSim.dylib",
         runtime_version=runtime_version,
     )
     bridges["indigo_input_bridge"] = compile_indigo_input_bridge(

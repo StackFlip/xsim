@@ -599,28 +599,28 @@ def stage_boot_configurations(
     dylibs = (*SIM_BRIDGE_DYLIBS, METAL_SIM_BRIDGE_DYLIB) if metal_enabled else SIM_BRIDGE_DYLIBS
     sim_inject_paths = [f"/Volumes/SystemRoot/usr/local/libexec/xsim/sim-bridge/{name}" for name in dylibs]
     bridges_meta = manifest.get("bridges")
-    has_stdio_bridge = (Path(CONTAINER_PREPARED_MOUNT) / "bridges/XsimSpawnStdioSim.dylib").is_file() or (
-        isinstance(bridges_meta, dict) and bool(bridges_meta.get("spawn_stdio_sim"))
-    )
-    if has_stdio_bridge:
+    bridges_dir = Path(CONTAINER_PREPARED_MOUNT) / "bridges"
+
+    def has_bridge(name: str, key: str) -> bool:
+        return (bridges_dir / name).is_file() or (isinstance(bridges_meta, dict) and bool(bridges_meta.get(key)))
+
+    if has_bridge("XsimSpawnStdioSim.dylib", "spawn_stdio_sim"):
         sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimSpawnStdioSim.dylib")
+    if (bridges_dir / "XsimA11yHostSim.dylib").is_file():
+        sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimA11yHostSim.dylib")
+        base_env["XSIM_A11Y_SOCKET"] = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/a11y.sock"
     sim_inject = ":".join(sim_inject_paths)
-    has_audio_bridge = (Path(CONTAINER_PREPARED_MOUNT) / "bridges/XsimAudioHostSim.dylib").is_file() or (
-        isinstance(bridges_meta, dict) and bool(bridges_meta.get("audio_host_sim"))
-    )
-    audio_bridge_darwin: str | None = f"{prepared_darwin}/bridges/XsimAudioHostSim.dylib" if has_audio_bridge else None
-    if has_audio_bridge:
+    audio_bridge_darwin = None
+    if has_bridge("XsimAudioHostSim.dylib", "audio_host_sim"):
+        audio_bridge_darwin = f"{prepared_darwin}/bridges/XsimAudioHostSim.dylib"
         base_env["XSIM_AUDIO_HOST_BRIDGE"] = "1"
         base_env["XSIM_AUDIO_SOCKET"] = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/audio.sock"
     child_env: dict[str, str] = {
         **base_env,
         "XSIM_IOSURFACE_HOST_BRIDGE": "1",
     }
-    # launchd_sim locks Bootstrap.Child keys against per-job and launch_sim_spawn overrides;
-    # keep DYLD_INSERT_LIBRARIES in ChildDefaults so Audio-enabled jobs/spawns append XsimAudioHostSim.
-    child_defaults_env: dict[str, str] = {
-        "DYLD_INSERT_LIBRARIES": sim_inject,
-    }
+    # Child keys are locked. Allow audio jobs to extend the default inserts.
+    child_defaults_env = {"DYLD_INSERT_LIBRARIES": sim_inject}
     if metal_enabled:
         child_env["XSIM_METAL_HOST_BRIDGE"] = "1"
         cleaned_target = metal_target_prog.strip()
@@ -629,8 +629,7 @@ def stage_boot_configurations(
         # Omit XSIM_CA_SOFTWARE_RENDERER here: launchd_sim locks Bootstrap.Child keys against per-job overrides.
     else:
         child_env["XSIM_CA_SOFTWARE_RENDERER"] = "1"
-    # Without dyld_sim_shared_cache, every launchd_sim spawn needs SIM_BRIDGE_DYLIBS;
-    # with an active shared cache, keep Bootstrap.Self minimal so launchd_sim skips eager inserts.
+    # With a shared cache, launchd_sim itself needs no eager inserts.
     if dyld_cache_darwin:
         self_env = {
             **base_env,
