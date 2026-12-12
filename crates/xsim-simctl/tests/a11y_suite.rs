@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read as _, Write as _};
-use std::os::unix::net::UnixListener;
+use std::io::{BufRead, BufReader, Read as _, Write as _};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +15,9 @@ use serde_json::Value;
 use xsim_core::env::XsimPaths;
 use xsim_runtime::ContainerEngine;
 use xsim_serve::InputEvent;
+use xsim_serve::auth::ServeOptions;
+use xsim_serve::config::{AudioBackendKind, LogVerbosity, ServeConfig};
+use xsim_serve::server::ServeHandle;
 use xsim_simctl::a11y::{
     A11yAuditReport, A11ySnapshot, audit_accessibility, build_snapshot_from_inputs,
     contrast_ratio_from_luminance, decode_png_rgba, diff_snapshots, extract_ocr_regions,
@@ -287,6 +290,7 @@ fn panic_fallback_snapshot() -> A11ySnapshot {
         scale: 3.0,
         nodes: Vec::new(),
         ocr_regions: Vec::new(),
+        metadata: BTreeMap::new(),
     }
 }
 
@@ -316,11 +320,7 @@ fn spawn_mock_serve_sock(
     (stop, handle)
 }
 
-fn handle_mock_serve_conn(
-    stream: &mut std::os::unix::net::UnixStream,
-    png_bytes: &[u8],
-    events: &mut Vec<InputEvent>,
-) {
+fn handle_mock_serve_conn(stream: &mut UnixStream, png_bytes: &[u8], events: &mut Vec<InputEvent>) {
     let mut buf = [0_u8; 4096];
     let Ok(n) = stream.read(&mut buf) else {
         return;
@@ -342,7 +342,7 @@ fn handle_mock_serve_conn(
     }
 }
 
-fn send_http_bytes(stream: &mut std::os::unix::net::UnixStream, ctype: &str, body: &[u8]) {
+fn send_http_bytes(stream: &mut UnixStream, ctype: &str, body: &[u8]) {
     let hdr = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -485,4 +485,291 @@ fn assert_live_tap_negative_cases(ctx: &SimctlContext, root: &Path, udid: &str) 
     );
     let tree_file = root.join("booted_tree.json");
     assert!(tree_file.is_file());
+}
+
+const LIVE_UDID: &str = "AAABBBBB-3333-4333-8333-333333333333";
+
+fn start_live_serve(root: &Path, ctx: &SimctlContext) -> Result<ServeHandle, String> {
+    seed_booted_device(ctx, LIVE_UDID, root);
+    let config = ServeConfig {
+        display_socket: root.join("display.sock"),
+        input_socket: root.join("input.sock"),
+        shm_path: None,
+        serve_socket: Some(root.join("serve.sock")),
+        http_listen: None,
+        ffmpeg_bin: PathBuf::from("ffmpeg"),
+        verbosity: LogVerbosity::Quiet,
+        a11y_socket: Some(root.join("a11y.sock")),
+        audio_socket: None,
+        audio_backend: AudioBackendKind::Null,
+        control: None,
+    };
+    ServeHandle::start_with_options(&config, ServeOptions::default())
+}
+
+fn live_app(root: &Path) -> std::io::Result<thread::JoinHandle<std::io::Result<usize>>> {
+    let mut stream = UnixStream::connect(root.join("a11y.sock"))?;
+    let reader = BufReader::new(stream.try_clone()?);
+    let hello = serde_json::json!({"op":"hello","kind":"app","pid":123,"process":"Settings","bundle_id":"test.settings"});
+    writeln!(stream, "{hello}")?;
+    Ok(thread::spawn(move || {
+        let mut count = 0;
+        for line in reader.lines() {
+            let req: Value = serde_json::from_str(&line?)?;
+            count += 1;
+            let reply = serde_json::json!({
+                "op":"snapshot_reply","req_id":req.get("req_id"),"pid":123,
+                "screen_w":200.0,"screen_h":400.0,"scale":2.0,
+                "nodes":[
+                    {"role":"button","label":"General Help","value":null,"identifier":null,
+                     "enabled":true,"x":0,"y":0,"w":20,"h":20,"traits":1},
+                    {"role":"button","label":"General","value":format!("Page {count}"),"identifier":"settings.main",
+                     "hint":if count >= 5 { "Ready to use" } else { "Loading" },
+                     "enabled":true,"x":20,"y":100,"w":160,"h":40,"traits":1},
+                    {"role":"button","label":"Offscreen","enabled":true,"x":10,"y":500,"w":30,"h":40,"traits":1}
+                ]
+            });
+            writeln!(stream, "{reply}")?;
+        }
+        Ok(count)
+    }))
+}
+
+fn wait_until_connected(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    for _ in 0..100 {
+        let (_, body) = xsim_simctl::session::unix_http_get(&root.join("serve.sock"), "/health")?;
+        let health: Value = serde_json::from_slice(&body)?;
+        if health.get("a11y_clients").and_then(Value::as_u64) == Some(1)
+            && health.get("input_connected").and_then(Value::as_bool) == Some(true)
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err("guest did not connect".into())
+}
+
+fn live_json(ctx: &SimctlContext, args: &[&str]) -> Result<Value, serde_json::Error> {
+    let out = run_cmd(ctx, args);
+    assert_eq!(out.exit_code, EXIT_OK, "{} {}", out.stdout, out.stderr);
+    serde_json::from_str(&out.stdout)
+}
+
+#[test]
+fn live_snapshot_label_tap_and_polling() -> Result<(), Box<dyn std::error::Error>> {
+    let root = fresh_temp_dir("live");
+    let ctx = make_ctx(&root);
+    let serve = start_live_serve(&root, &ctx)?;
+    let mut input = UnixStream::connect(root.join("input.sock"))?;
+    input.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let guest = live_app(&root)?;
+    wait_until_connected(&root)?;
+    let path = root.join("capture.json");
+    let dest = path.to_str().ok_or("non-UTF8 path")?;
+    let snap = live_json(
+        &ctx,
+        &["a11y", "snapshot", LIVE_UDID, "--json", "--out", dest],
+    )?;
+    assert_eq!(snap, serde_json::from_slice::<Value>(&fs::read(&path)?)?);
+    assert_eq!(snap["device_udid"], LIVE_UDID);
+    assert_eq!(snap["source"], "live_a11y");
+    assert_eq!(snap["bundle_id"], "test.settings");
+    assert_eq!(snap["nodes"][1]["value"], "Page 1");
+    assert_eq!(snap["nodes"][1]["bounds_px"]["width"], 320);
+    let tap = live_json(
+        &ctx,
+        &["a11y", "tap", LIVE_UDID, "--label", "gEnErAl", "--snapshot"],
+    )?;
+    assert_eq!(tap["target"], "gEnErAl");
+    assert_eq!(tap["x_px"], 200);
+    assert_eq!(tap["y_px"], 240);
+    assert_eq!(tap["x_norm_bp"], 5000);
+    assert_eq!(tap["y_norm_bp"], 3000);
+    assert_eq!(tap["snapshot"]["nodes"][1]["value"], "Page 3");
+    input.read_exact(&mut [0; 96])?;
+    let wait = live_json(
+        &ctx,
+        &[
+            "a11y",
+            "wait",
+            LIVE_UDID,
+            "--text",
+            "READY to",
+            "--interval-ms",
+            "10",
+            "--json",
+        ],
+    )?;
+    assert_eq!(wait["found"], true);
+    assert_eq!(wait["matched_node"]["value"], "Page 5");
+    assert_eq!(wait["snapshot"]["source"], "live_a11y");
+    let bad = run_cmd(&ctx, &["a11y", "tap", LIVE_UDID, "--label", "Missing"]);
+    assert_ne!(bad.exit_code, EXIT_OK);
+    assert!(bad.stderr.contains("Missing"));
+    assert_timeout(&ctx, "Offscreen")?;
+    verify_tap_sources(&ctx, dest)?;
+    serve.shutdown();
+    assert!(guest.join().map_err(|_| "app failed")?? >= 7);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn verify_tap_sources(ctx: &SimctlContext, dest: &str) -> Result<(), serde_json::Error> {
+    for args in [
+        vec!["a11y", "tap", LIVE_UDID, "@e2", "--json"],
+        vec!["a11y", "tap", LIVE_UDID, "--label", "TINGS.M", "--json"],
+        vec![
+            "a11y",
+            "tap",
+            LIVE_UDID,
+            "@e2",
+            "--snapshot",
+            dest,
+            "--json",
+        ],
+        vec![
+            "a11y",
+            "tap",
+            "--snapshot",
+            dest,
+            LIVE_UDID,
+            "@e2",
+            "--json",
+        ],
+        vec![
+            "a11y",
+            "tap",
+            LIVE_UDID,
+            "--from-snapshot",
+            dest,
+            "--label",
+            "PAGE 1",
+            "--return-snapshot",
+        ],
+        vec!["a11y", "tap", "--snapshot", LIVE_UDID, "@e2"],
+    ] {
+        let tap = live_json(ctx, &args)?;
+        assert_eq!(tap.get("x_px"), Some(&Value::from(200)));
+        assert_eq!(tap.get("y_px"), Some(&Value::from(240)));
+        let post = args.contains(&"--return-snapshot")
+            || (args.contains(&"--snapshot") && !args.contains(&dest));
+        assert_eq!(tap.get("snapshot").is_some(), post);
+    }
+    Ok(())
+}
+
+fn assert_timeout(ctx: &SimctlContext, text: &str) -> Result<(), serde_json::Error> {
+    let wait = run_cmd(
+        ctx,
+        &[
+            "a11y",
+            "wait",
+            LIVE_UDID,
+            "--text",
+            text,
+            "--timeout",
+            "0.1",
+            "--interval-ms",
+            "20",
+            "--json",
+        ],
+    );
+    assert_eq!(wait.exit_code, 1, "{}", wait.stderr);
+    let body: Value = serde_json::from_str(&wait.stdout)?;
+    assert_eq!(body.get("found"), Some(&Value::Bool(false)));
+    assert_eq!(body.get("ok"), Some(&Value::Bool(false)));
+    assert!(
+        body.get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("timeout waiting for accessibility text"))
+    );
+    Ok(())
+}
+
+#[test]
+fn no_guests_require_an_explicit_source_and_wait_ignores_saved_trees()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = fresh_temp_dir("empty");
+    let ctx = make_ctx(&root);
+    let serve = start_live_serve(&root, &ctx)?;
+    let args = ["a11y", "snapshot", LIVE_UDID, "--json"];
+    let out = run_cmd(&ctx, &args);
+    assert_ne!(out.exit_code, EXIT_OK);
+    assert!(out.stderr.contains("live accessibility unavailable"));
+    let dir = device_layout(&ctx.paths, LIVE_UDID).data_dir.join("tmp");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("a11y-tree.json"),
+        r#"[{"role":"button","label":"Fixture","width":10,"height":10}]"#,
+    )?;
+    let saved = live_json(&ctx, &args)?;
+    assert_eq!(saved["source"], "ax");
+    assert_eq!(saved["nodes"][0]["label"], "Fixture");
+    assert_timeout(&ctx, "Fixture")?;
+    for (flag, value) in [
+        ("--timeout", "0"),
+        ("--timeout", "301"),
+        ("--timeout", "NaN"),
+        ("--interval-ms", "0"),
+        ("--text", " "),
+    ] {
+        let invalid = run_cmd(
+            &ctx,
+            &["a11y", "wait", LIVE_UDID, "--text", "Fixture", flag, value],
+        );
+        assert_eq!(invalid.exit_code, EXIT_USAGE);
+    }
+    serve.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn wait_deadline_bounds_an_unresponsive_guest() -> Result<(), Box<dyn std::error::Error>> {
+    let root = fresh_temp_dir("slow");
+    let ctx = make_ctx(&root);
+    let serve = start_live_serve(&root, &ctx)?;
+    let _input = UnixStream::connect(root.join("input.sock"))?;
+    let mut stream = UnixStream::connect(root.join("a11y.sock"))?;
+    let hello = serde_json::json!({"op":"hello","kind":"app","pid":123,"process":"Slow","bundle_id":"test.slow"});
+    writeln!(stream, "{hello}")?;
+    wait_until_connected(&root)?;
+    let start = std::time::Instant::now();
+    assert_timeout(&ctx, "anything")?;
+    assert!(start.elapsed() < Duration::from_secs(2));
+    serve.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn wait_ocr_is_explicit_and_snapshot_never_silently_uses_a_screenshot()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = fresh_temp_dir("wait-ocr");
+    let ctx = make_ctx(&root);
+    seed_booted_device(&ctx, LIVE_UDID, &root);
+    let png = draw_text_png(400, 200, [255; 4], [0, 0, 0, 255], &[(100, 60, 3, "Go")]);
+    let (stop, worker) = spawn_mock_serve_sock(&root.join("serve.sock"), png);
+    let out = run_cmd(&ctx, &["a11y", "snapshot", LIVE_UDID, "--json"]);
+    assert_ne!(out.exit_code, EXIT_OK);
+    assert!(out.stderr.contains("live accessibility unavailable"));
+    let wait = run_cmd(
+        &ctx,
+        &[
+            "a11y",
+            "wait",
+            LIVE_UDID,
+            "--ocr",
+            "--text",
+            "GO",
+            "--timeout",
+            "2",
+        ],
+    );
+    stop.store(true, Ordering::Relaxed);
+    worker.join().map_err(|_| "mock server failed")?;
+    assert_eq!(wait.exit_code, EXIT_OK, "{}", wait.stderr);
+    assert!(wait.stdout.contains("@e1"));
+    fs::remove_dir_all(root)?;
+    Ok(())
 }

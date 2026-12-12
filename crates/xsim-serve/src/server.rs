@@ -3,13 +3,14 @@
 use std::fs;
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::a11y::A11yHub;
 use crate::audio::AudioServer;
 use crate::auth::ServeOptions;
 use crate::config::{LogVerbosity, ServeConfig};
@@ -57,6 +58,12 @@ impl ServeHandle {
 
         let (display_listener, input_listener, audio_listener, tcp_listener, unix_http_listener) =
             bind_endpoints(config)?;
+        let a11y_listener = config
+            .a11y_socket
+            .as_deref()
+            .map(bind_unix_listener_blocking)
+            .transpose()
+            .map_err(|e| format!("bind a11y_socket failed: {e}"))?;
         let http_addr = tcp_listener
             .as_ref()
             .and_then(|listener| listener.local_addr().ok());
@@ -85,6 +92,7 @@ impl ServeHandle {
         let ctx = ServeCtx {
             store: Arc::clone(&store),
             input: Arc::clone(&input),
+            a11y: a11y_listener.map(|listener| spawn_a11y(listener, &shutdown, &mut threads)),
             audio: audio.clone(),
             shutdown: Arc::clone(&shutdown),
             ffmpeg_bin: Arc::from(config.ffmpeg_bin.as_path()),
@@ -92,17 +100,7 @@ impl ServeHandle {
             options,
             http_addr,
         };
-        if let Some(listener) = tcp_listener {
-            let ctx_c = ctx.clone();
-            threads.push(thread::spawn(move || {
-                run_tcp_accept_loop(&listener, &ctx_c);
-            }));
-        }
-        if let Some(listener) = unix_http_listener {
-            threads.push(thread::spawn(move || {
-                run_unix_accept_loop(&listener, &ctx);
-            }));
-        }
+        spawn_http_threads(tcp_listener, unix_http_listener, ctx, &mut threads);
 
         Ok(Self {
             config: config.clone(),
@@ -180,6 +178,9 @@ impl ServeHandle {
         fs::remove_file(&self.config.display_socket).ok();
         fs::remove_file(&self.config.input_socket).ok();
         fs::remove_file(&self.shm_path).ok();
+        if let Some(sock) = &self.config.a11y_socket {
+            fs::remove_file(sock).ok();
+        }
         if let Some(audio_sock) = &self.config.audio_socket {
             fs::remove_file(audio_sock).ok();
         }
@@ -189,14 +190,47 @@ impl ServeHandle {
     }
 }
 
+fn spawn_a11y(
+    listener: UnixListener,
+    shutdown: &Arc<AtomicBool>,
+    threads: &mut Vec<JoinHandle<()>>,
+) -> Arc<A11yHub> {
+    let hub = Arc::new(A11yHub::default());
+    let worker = Arc::clone(&hub);
+    let stop = Arc::clone(shutdown);
+    threads.push(thread::spawn(move || {
+        worker.run_accept_loop(&listener, &stop);
+    }));
+    hub
+}
+
+fn spawn_http_threads(
+    tcp_listener: Option<TcpListener>,
+    unix_http_listener: Option<UnixListener>,
+    ctx: ServeCtx,
+    threads: &mut Vec<JoinHandle<()>>,
+) {
+    if let Some(listener) = tcp_listener {
+        let ctx_c = ctx.clone();
+        threads.push(thread::spawn(move || {
+            run_tcp_accept_loop(&listener, &ctx_c);
+        }));
+    }
+    if let Some(listener) = unix_http_listener {
+        threads.push(thread::spawn(move || {
+            run_unix_accept_loop(&listener, &ctx);
+        }));
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "keeps ServeHandle::start_with_options below 70-line TigerStyle limit"
 )]
 fn spawn_ingest_and_media_threads(
-    display_listener: std::os::unix::net::UnixListener,
-    input_listener: std::os::unix::net::UnixListener,
-    audio_listener: Option<std::os::unix::net::UnixListener>,
+    display_listener: UnixListener,
+    input_listener: UnixListener,
+    audio_listener: Option<UnixListener>,
     shm_path: &Path,
     store: &Arc<FrameStore>,
     input: &Arc<InputForwarder>,
@@ -233,6 +267,9 @@ fn spawn_ingest_and_media_threads(
 fn wake_accept_loops(config: &ServeConfig, http_addr: Option<SocketAddr>) {
     drop(UnixStream::connect(&config.display_socket));
     drop(UnixStream::connect(&config.input_socket));
+    if let Some(sock) = &config.a11y_socket {
+        drop(UnixStream::connect(sock));
+    }
     if let Some(audio_sock) = &config.audio_socket {
         drop(UnixStream::connect(audio_sock));
     }
@@ -245,11 +282,11 @@ fn wake_accept_loops(config: &ServeConfig, http_addr: Option<SocketAddr>) {
 }
 
 type BoundEndpoints = (
-    std::os::unix::net::UnixListener,
-    std::os::unix::net::UnixListener,
-    Option<std::os::unix::net::UnixListener>,
+    UnixListener,
+    UnixListener,
+    Option<UnixListener>,
     Option<TcpListener>,
-    Option<std::os::unix::net::UnixListener>,
+    Option<UnixListener>,
 );
 
 fn bind_endpoints(config: &ServeConfig) -> Result<BoundEndpoints, String> {

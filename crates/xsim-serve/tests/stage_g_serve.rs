@@ -46,6 +46,7 @@ fn base_cfg(root: &Path, audio: bool) -> ServeConfig {
         http_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
         ffmpeg_bin: PathBuf::from("/nonexistent-ffmpeg-never-used"),
         verbosity: LogVerbosity::Quiet,
+        a11y_socket: None,
         audio_socket: audio.then(|| root.join("audio.sock")),
         audio_backend: AudioBackendKind::Null,
         control: None,
@@ -417,5 +418,224 @@ fn verify_cli_options_parsing() -> Result<(), Box<dyn Error>> {
         ])
         .is_err()
     );
+    Ok(())
+}
+
+fn wait_for_guests(addr: SocketAddr, count: u64) -> Result<(), Box<dyn Error>> {
+    for _ in 0..100 {
+        let (_, body) = http_req(addr, "GET", "/health", &[], &[])?;
+        let health: serde_json::Value = serde_json::from_slice(&body)?;
+        if health
+            .get("a11y_clients")
+            .and_then(serde_json::Value::as_u64)
+            == Some(count)
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err(format!("expected {count} accessibility clients").into())
+}
+
+fn guest_connection(path: &Path, pid: u32, kind: &str) -> Result<UnixStream, Box<dyn Error>> {
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let hello = serde_json::json!({"op":"hello","pid":pid,"process":kind,"kind":kind,
+        "bundle_id":format!("test.{kind}")});
+    writeln!(stream, "{hello}")?;
+    Ok(stream)
+}
+
+fn mock_guest(
+    path: &Path,
+    pid: u32,
+    kind: &str,
+) -> Result<thread::JoinHandle<std::io::Result<usize>>, Box<dyn Error>> {
+    let mut stream = guest_connection(path, pid, kind)?;
+    let reader = BufReader::new(stream.try_clone()?);
+    Ok(thread::spawn(move || {
+        let mut count = 0;
+        for line in reader.lines() {
+            let req: serde_json::Value = serde_json::from_str(&line?)?;
+            assert_eq!(req.get("op"), Some(&serde_json::json!("snapshot")));
+            count += 1;
+            if pid == 1 {
+                let mut candidates: Vec<u32> =
+                    serde_json::from_value(req.get("candidate_pids").cloned().unwrap_or_default())?;
+                candidates.sort_unstable();
+                assert_eq!(candidates, [2, 3, 4]);
+            }
+            let reply = serde_json::json!({
+                "op":"snapshot_reply","req_id":req.get("req_id"),"pid":pid,
+                "screen_w":390.0,"screen_h":844.0,"scale":0,
+                "nodes":guest_nodes(pid),
+                "front_pid":if count == 5 { 0 } else { 2 },
+                "locked":pid == 1 && count == 2,
+                "cover_sheet":pid == 1 && count == 3,
+                "modal_pid":if (2..=4).contains(&count) { 4 } else { 0 },
+                "webviews": if pid == 2 {
+                    serde_json::json!([{"web_pid":3,"x":10,"y":96,"w":300,"h":650}])
+                } else { serde_json::json!([]) }
+            });
+            writeln!(stream, "{reply}")?;
+        }
+        Ok(count)
+    }))
+}
+
+fn guest_nodes(pid: u32) -> serde_json::Value {
+    match pid {
+        1 => serde_json::json!([
+            {"role":"statusbar","label":"Clock","enabled":true,"x":5,"y":5,"w":30,"h":15},
+            {"role":"statusbar","label":"Overlap","enabled":true,"x":20,"y":210,"w":4,"h":4},
+            {"role":"button","label":"Home","enabled":true,"x":5,"y":80,"w":30,"h":15}
+        ]),
+        3 => serde_json::json!([
+            {"role":"element","label":"Search","enabled":true,"x":0,"y":80,"w":320,"h":42,"traits":262_144},
+            {"role":"link","label":"Hidden","enabled":true,"x":0,"y":760,"w":20,"h":10},
+            {"role":"link","label":"Empty","enabled":true,"x":20,"y":100,"w":0,"h":10}
+        ]),
+        _ => {
+            serde_json::json!([{"role":"button","label":if pid == 2 { "General" } else { "Modal" },
+            "enabled":true,"x":16,"y":200,"w":358,"h":44,"traits":1}])
+        }
+    }
+}
+
+#[test]
+fn accessibility_foreground_composition_and_alias() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("ax")?;
+    let path = root.join("a11y.sock");
+    let mut cfg = base_cfg(&root, false);
+    cfg.a11y_socket = Some(path.clone());
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
+    let (status, body) = http_req(addr, "GET", "/ax", &[], &[])?;
+    assert_eq!(status, 503);
+    let error: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(error["error"], "live accessibility unavailable");
+    let board = mock_guest(&path, 1, "springboard")?;
+    let app = mock_guest(&path, 2, "app")?;
+    let web = mock_guest(&path, 3, "webcontent")?;
+    let modal = mock_guest(&path, 4, "app")?;
+    wait_for_guests(addr, 4)?;
+
+    let (status, body) = http_req(addr, "GET", "/a11y/snapshot", &[], &[])?;
+    assert_eq!(status, 200);
+    let snap: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(snap["schema"], "xsim-a11y-snapshot-v1");
+    assert_eq!(snap["source"], "live_a11y");
+    assert_eq!(snap["screen_width_px"], 1170);
+    assert_eq!(snap["screen_height_px"], 2532);
+    assert_eq!(snap["pid"], 2);
+    assert_eq!(snap["nodes"].as_array().ok_or("nodes")?.len(), 3);
+    assert_eq!(snap["nodes"][0]["label"], "General");
+    assert_eq!(snap["nodes"][1]["label"], "Clock");
+    let field = &snap["nodes"][2];
+    assert_eq!(field["role"], "textfield");
+    assert_eq!(field["interactive"], true);
+    assert_eq!(field["ref_id"], "@e3");
+    assert_eq!(
+        field["bounds_pt"],
+        serde_json::json!({"x":10.0,"y":96.0,"width":300.0,"height":26.0})
+    );
+    assert_eq!(
+        field["bounds_px"],
+        serde_json::json!({"x":30,"y":288,"width":900,"height":78})
+    );
+
+    send_inline_frame(&cfg.display_socket, 0, 1, 128, 256, [0; 4])?;
+    for (pid, locked, cover) in [
+        (1, true, false),
+        (1, false, true),
+        (4, false, false),
+        (1, false, false),
+    ] {
+        let (status, body) = http_req(addr, "GET", "/ax", &[], &[])?;
+        assert_eq!(status, 200);
+        let snap: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(snap["pid"], pid);
+        assert_eq!(snap["locked"], locked);
+        assert_eq!(snap["cover_sheet"], cover);
+        assert_eq!(snap["screen_width_px"], 128);
+        assert_eq!(snap["screen_height_px"], 256);
+    }
+    handle.shutdown();
+    assert!(!path.exists());
+    for (guest, count) in [(board, 5), (app, 1), (web, 1), (modal, 1)] {
+        assert_eq!(guest.join().map_err(|_| "guest failed")??, count);
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn accessibility_disconnect_and_silent_guest_fail_closed() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("ax-eof")?;
+    let path = root.join("a11y.sock");
+    let mut cfg = base_cfg(&root, false);
+    cfg.a11y_socket = Some(path.clone());
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
+    let silent = guest_connection(&path, 5, "app")?;
+    wait_for_guests(addr, 1)?;
+    let (status, body) = http_req(addr, "GET", "/ax", &[], &[])?;
+    assert_eq!(status, 503);
+    assert!(String::from_utf8(body)?.contains("timed out"));
+    drop(silent);
+    wait_for_guests(addr, 0)?;
+    let exiting = guest_connection(&path, 6, "app")?;
+    wait_for_guests(addr, 1)?;
+    let reader = thread::spawn(move || {
+        let mut line = String::new();
+        BufReader::new(exiting).read_line(&mut line)
+    });
+    let (status, body) = http_req(addr, "GET", "/a11y/snapshot", &[], &[])?;
+    assert_eq!(status, 503);
+    assert!(String::from_utf8(body)?.contains("disconnected"));
+    assert!(reader.join().map_err(|_| "reader failed")?? > 0);
+    wait_for_guests(addr, 0)?;
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn simultaneous_captures_match_out_of_order_replies() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("ax-concurrent")?;
+    let path = root.join("a11y.sock");
+    let mut cfg = base_cfg(&root, false);
+    cfg.a11y_socket = Some(path.clone());
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
+    let mut stream = guest_connection(&path, 5, "app")?;
+    let mut lines = BufReader::new(stream.try_clone()?).lines();
+    wait_for_guests(addr, 1)?;
+    let mut requests = Vec::new();
+    for endpoint in ["/ax", "/a11y/snapshot"] {
+        let worker = thread::spawn(move || {
+            http_req(addr, "GET", endpoint, &[], &[]).map_err(|e| e.to_string())
+        });
+        let req: serde_json::Value =
+            serde_json::from_str(&lines.next().ok_or("missing request")??)?;
+        let id = req["req_id"].as_u64().ok_or("missing request id")?;
+        requests.push((id, worker));
+    }
+    for (id, _) in requests.iter().rev() {
+        let reply = serde_json::json!({
+            "op":"snapshot_reply","req_id":id,"pid":5,
+            "screen_w":390,"screen_h":844,"scale":3,
+            "nodes":[{"role":"button","label":id.to_string(),"enabled":true,"x":0,"y":0,"w":30,"h":20}]
+        });
+        writeln!(stream, "{reply}")?;
+    }
+    for (id, worker) in requests {
+        let (status, body) = worker.join().map_err(|_| "HTTP worker failed")??;
+        assert_eq!(status, 200);
+        let snapshot: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(snapshot["nodes"][0]["label"], id.to_string());
+    }
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
     Ok(())
 }

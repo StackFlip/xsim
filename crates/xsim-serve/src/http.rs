@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::a11y::A11yHub;
 use crate::audio::AudioServer;
 use crate::auth::{
     AuthDecision, ServeOptions, authorize_request, handle_oauth_token_request, now_unix_secs,
@@ -88,6 +89,7 @@ impl BidirStream for UnixStream {
 pub struct ServeCtx {
     pub store: Arc<FrameStore>,
     pub input: Arc<InputForwarder>,
+    pub a11y: Option<Arc<A11yHub>>,
     pub audio: Option<Arc<AudioServer>>,
     pub shutdown: Arc<AtomicBool>,
     pub ffmpeg_bin: Arc<Path>,
@@ -337,6 +339,7 @@ fn dispatch_non_ws_request(
             resp.json_ok(&list)
         }
         ("GET", "/displays") => resp.json_ok(&ctx.store.displays()),
+        ("GET", "/a11y/snapshot" | "/ax") => handle_a11y(&mut resp, ctx),
         ("GET", "/health") => handle_health(&mut resp, req, ctx),
         ("GET", "/audio.pcm") => {
             handle_audio_pcm_stream(resp.writer, ctx);
@@ -372,6 +375,32 @@ fn dispatch_non_ws_request(
     }
 }
 
+fn handle_a11y(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
+    let udid = ctx
+        .control
+        .as_ref()
+        .map_or("", |control| control.udid.as_str());
+    let result = ctx
+        .a11y
+        .as_ref()
+        .ok_or_else(|| "a11y socket disabled".to_owned())
+        .and_then(|hub| hub.capture_snapshot(&ctx.store, udid));
+    match result {
+        Ok(snapshot) => resp.json_ok(&snapshot),
+        Err(detail) => resp.json_status(
+            "503 Service Unavailable",
+            &serde_json::json!({"error":"live accessibility unavailable", "detail":detail}),
+        ),
+    }
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    #[serde(flatten)]
+    health: crate::frame_store::HealthReport,
+    a11y_clients: usize,
+}
+
 fn handle_health(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx) -> bool {
     let Ok(display_id) = parse_display_id(&req.query) else {
         return resp.json_status(
@@ -385,14 +414,18 @@ fn handle_health(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx
         let h = srv.health();
         (h.connected, h.frames_received, Some(h.backend.to_owned()))
     });
-    resp.json_ok(&ctx.store.health_for_display(
+    let health = ctx.store.health_for_display(
         display_id,
         ctx.input.is_connected(),
         ac,
         af,
         ab,
         opus_available(),
-    ))
+    );
+    resp.json_ok(&HealthResponse {
+        health,
+        a11y_clients: ctx.a11y.as_ref().map_or(0, |hub| hub.client_count()),
+    })
 }
 
 fn handle_oauth_token(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx) -> bool {

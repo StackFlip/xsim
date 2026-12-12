@@ -322,6 +322,7 @@ fn captures_live_png_screenshot_from_xsim_serve() {
         http_listen: None,
         ffmpeg_bin: PathBuf::from("ffmpeg"),
         verbosity: LogVerbosity::Quiet,
+        a11y_socket: None,
         audio_socket: None,
         audio_backend: AudioBackendKind::Auto,
         control: None,

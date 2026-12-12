@@ -568,10 +568,10 @@ const PARAMS_XCTEST: &[ParamSpec] = &[
 const PARAMS_A11Y: &[ParamSpec] = &[
     ParamSpec {
         name: "action",
-        description: "Accessibility inspection/OCR action (snapshot, diff, audit, ocr, tap)",
+        description: "Accessibility inspection/OCR action (snapshot, diff, audit, ocr, tap, wait)",
         kind: ParamKind::String,
         required: true,
-        enum_values: &["snapshot", "diff", "audit", "ocr", "tap"],
+        enum_values: &["snapshot", "diff", "audit", "ocr", "tap", "wait"],
         binding: CliBinding::Positional,
     },
     P_ARGS_OPT,
@@ -1225,8 +1225,8 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.a11y",
         mcp_name: "sim_a11y",
         category: "device_io",
-        summary: "Capture semantic accessibility trees, WCAG audits, pure-Rust OCR, and @ref taps",
-        usage: "a11y <snapshot|diff|audit|ocr|tap> [args...]",
+        summary: "Inspect live accessibility, diff, audit, run OCR, tap by label or ref, and wait for text",
+        usage: "a11y <snapshot|diff|audit|ocr|tap|wait> [args...]\n  a11y tap <device> <@eN|x,y|--label text> [--from-snapshot path] [--snapshot [path]|--return-snapshot] [--json]\n  a11y wait <device> --text <substring> [--timeout secs] [--interval-ms ms] [--ocr] [--json]",
         fixed_prefix: &["a11y"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1874,6 +1874,7 @@ mod tests {
                 json!({"action": "audit", "args": ["snap.json", "--strict", "--json"]}),
                 json!({"action": "ocr", "args": ["screen.png", "--json"]}),
                 json!({"action": "tap", "args": ["booted", "@e1"]}),
+                json!({"action": "wait", "args": ["booted", "--text", "Settings"]}),
             ],
             _ => sample_stage_i_dx_param_objects(spec),
         }

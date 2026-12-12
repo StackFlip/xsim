@@ -1,5 +1,6 @@
 //! Headless `serve-sim` AVCC `H.264` / `MJPEG` video, `Opus` audio, `PNG` capture, web hub, HTTP `MCP`, and binary `WebSocket` HID contract (ADR-0003).
 
+pub mod a11y;
 #[forbid(unsafe_code)]
 pub mod audio;
 #[forbid(unsafe_code)]
@@ -807,6 +808,7 @@ mod tests {
             http_listen: Some("127.0.0.1:0".parse().unwrap()),
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             verbosity: LogVerbosity::Quiet,
+            a11y_socket: None,
             audio_socket: None,
             audio_backend: AudioBackendKind::Auto,
             control: None,
@@ -886,6 +888,7 @@ mod tests {
             http_listen: Some("127.0.0.1:0".parse().unwrap()),
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             verbosity: LogVerbosity::Quiet,
+            a11y_socket: None,
             audio_socket: None,
             audio_backend: AudioBackendKind::Auto,
             control: Some(config::SimctlControlConfig {
@@ -944,6 +947,7 @@ mod tests {
             http_listen: Some("127.0.0.1:0".parse().unwrap()),
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             verbosity: LogVerbosity::Quiet,
+            a11y_socket: None,
             audio_socket: Some(audio_sock.clone()),
             audio_backend: AudioBackendKind::Null,
             control: None,
@@ -1018,6 +1022,7 @@ mod tests {
             http_listen: None,
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             verbosity: LogVerbosity::Quiet,
+            a11y_socket: None,
             audio_socket: None,
             audio_backend: AudioBackendKind::Auto,
             control: None,
@@ -1117,6 +1122,7 @@ mod tests {
             http_listen: Some("127.0.0.1:0".parse().unwrap()),
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             verbosity: LogVerbosity::Quiet,
+            a11y_socket: None,
             audio_socket: None,
             audio_backend: AudioBackendKind::Auto,
             control: mock.map(|simctl_bin| config::SimctlControlConfig {

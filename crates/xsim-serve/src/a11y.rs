@@ -1,0 +1,474 @@
+#![forbid(unsafe_code)]
+//! Persistent guest accessibility connections and foreground snapshot composition.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::frame_store::FrameStore;
+
+/// One deadline covers SpringBoard, the foreground process and all web views.
+const CAPTURE_TIMEOUT: Duration = Duration::from_millis(2500);
+const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CLIENTS: usize = 256;
+const TEXT_FIELD_TRAIT: u64 = 1 << 18;
+const STATUS_BAR_BOTTOM_PT: f64 = 60.0;
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    SpringBoard,
+    App,
+    WebContent,
+}
+
+#[derive(Debug, Deserialize)]
+struct Hello {
+    op: String,
+    pid: u32,
+    process: String,
+    bundle_id: Option<String>,
+    kind: Kind,
+}
+
+#[derive(Debug, Deserialize)]
+struct Reply {
+    op: String,
+    req_id: u64,
+    pid: u32,
+    #[serde(default)]
+    screen_w: f64,
+    #[serde(default)]
+    screen_h: f64,
+    #[serde(default)]
+    scale: f64,
+    #[serde(default)]
+    locked: bool,
+    #[serde(default)]
+    cover_sheet: bool,
+    #[serde(default)]
+    front_pid: u32,
+    #[serde(default)]
+    modal_pid: u32,
+    #[serde(default)]
+    webviews: Vec<WebView>,
+    nodes: Vec<Node>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebView {
+    web_pid: u32,
+    #[serde(flatten)]
+    rect: Rect,
+}
+
+#[derive(Debug, Deserialize)]
+struct Node {
+    #[serde(default)]
+    role: String,
+    label: Option<String>,
+    value: Option<String>,
+    identifier: Option<String>,
+    hint: Option<String>,
+    enabled: bool,
+    #[serde(default)]
+    traits: u64,
+    #[serde(flatten)]
+    rect: Rect,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct Rect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl Rect {
+    fn intersection(self, other: Self) -> Option<Self> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let w = (self.x + self.w).min(other.x + other.w) - x;
+        let h = (self.y + self.h).min(other.y + other.h) - y;
+        (w > 0.0 && h > 0.0).then_some(Self { x, y, w, h })
+    }
+}
+
+#[derive(Debug, Default)]
+struct Inbox {
+    closed: bool,
+    pending: BTreeMap<u64, Option<Reply>>,
+}
+
+#[derive(Debug)]
+struct Client {
+    stream: UnixStream,
+    hello: OnceLock<Hello>,
+    inbox: Mutex<Inbox>,
+    ready: Condvar,
+}
+
+fn read_message<T: serde::de::DeserializeOwned>(reader: &mut impl BufRead) -> Option<T> {
+    let mut line = Vec::new();
+    reader
+        .take(MAX_MESSAGE_BYTES)
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    if line.last() != Some(&b'\n') {
+        return None;
+    }
+    serde_json::from_slice(&line).ok()
+}
+
+impl Client {
+    fn read_loop(&self) {
+        let mut reader = BufReader::new(&self.stream);
+        let Some(hello) = read_message::<Hello>(&mut reader) else {
+            return;
+        };
+        if hello.op != "hello" || hello.pid == 0 {
+            return;
+        }
+        let pid = hello.pid;
+        if self.stream.set_read_timeout(None).is_err() || self.hello.set(hello).is_err() {
+            return;
+        }
+        while let Some(reply) = read_message::<Reply>(&mut reader) {
+            if reply.op != "snapshot_reply" || reply.pid != pid {
+                break;
+            }
+            let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(slot) = inbox.pending.get_mut(&reply.req_id) {
+                *slot = Some(reply);
+                self.ready.notify_all();
+            }
+        }
+    }
+
+    fn close(&self) {
+        drop(self.stream.shutdown(Shutdown::Both));
+        self.inbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed = true;
+        self.ready.notify_all();
+    }
+
+    fn request(&self, req_id: u64, candidates: &[u32], deadline: Instant) -> Result<Reply, String> {
+        let msg = json!({"op":"snapshot","req_id":req_id,"candidate_pids":candidates});
+        let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if inbox.closed || remaining.is_zero() {
+            return Err("guest disconnected or capture deadline elapsed".to_owned());
+        }
+        // Serialize complete NDJSON writes. The reader can deliver concurrent
+        // responses in any order and late replies have no pending slot.
+        let mut stream = &self.stream;
+        stream
+            .set_write_timeout(Some(remaining))
+            .and_then(|()| stream.write_all(format!("{msg}\n").as_bytes()))
+            .map_err(|e| format!("write snapshot request: {e}"))?;
+        inbox.pending.insert(req_id, None);
+        let (mut inbox, _) = self
+            .ready
+            .wait_timeout_while(
+                inbox,
+                deadline.saturating_duration_since(Instant::now()),
+                |state| !state.closed && state.pending.get(&req_id).is_some_and(Option::is_none),
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        inbox.pending.remove(&req_id).flatten().ok_or_else(|| {
+            if inbox.closed {
+                "guest disconnected during snapshot".to_owned()
+            } else {
+                "guest snapshot timed out".to_owned()
+            }
+        })
+    }
+}
+
+/// Registry of guest clients in connection order.
+#[derive(Debug, Default)]
+pub struct A11yHub {
+    clients: Mutex<Vec<Arc<Client>>>,
+    sequence: AtomicU64,
+}
+
+impl A11yHub {
+    pub(crate) fn run_accept_loop(
+        self: &Arc<Self>,
+        listener: &UnixListener,
+        shutdown: &AtomicBool,
+    ) {
+        while !shutdown.load(Ordering::Acquire) {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            if stream.set_read_timeout(Some(CAPTURE_TIMEOUT)).is_err() {
+                continue;
+            }
+            let client = Arc::new(Client {
+                stream,
+                hello: OnceLock::new(),
+                inbox: Mutex::default(),
+                ready: Condvar::new(),
+            });
+            {
+                let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+                if clients.len() >= MAX_CLIENTS {
+                    continue;
+                }
+                clients.push(Arc::clone(&client));
+            }
+            let hub = Arc::clone(self);
+            let worker = Arc::clone(&client);
+            if thread::Builder::new()
+                .spawn(move || {
+                    worker.read_loop();
+                    hub.remove(&worker);
+                })
+                .is_err()
+            {
+                self.remove(&client);
+            }
+        }
+        let clients =
+            std::mem::take(&mut *self.clients.lock().unwrap_or_else(PoisonError::into_inner));
+        for client in clients {
+            client.close();
+        }
+    }
+
+    fn remove(&self, client: &Arc<Client>) {
+        client.close();
+        self.clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|other| !Arc::ptr_eq(other, client));
+    }
+
+    /// Number of active guests with a validated hello.
+    #[must_use]
+    pub fn client_count(&self) -> usize {
+        self.clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|c| c.hello.get().is_some())
+            .count()
+    }
+
+    /// Compose the visible guest tree without holding the registry during I/O.
+    ///
+    /// # Errors
+    /// Returns an error when no foreground tree or usable display dimensions are available.
+    pub fn capture_snapshot(
+        &self,
+        frame_store: &FrameStore,
+        device_udid: &str,
+    ) -> Result<Value, String> {
+        let start = Instant::now();
+        let clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let guests = clients
+            .iter()
+            .rev()
+            .filter_map(|c| Some((c.hello.get()?, c.as_ref())))
+            .collect();
+        let capture = Capture {
+            guests,
+            deadline: start + CAPTURE_TIMEOUT,
+            sequence: &self.sequence,
+        };
+        let (hello, mut reply) = capture.foreground()?;
+        capture.append_web_nodes(&mut reply);
+        let (width, height, scale) = dimensions(frame_store, &reply)?;
+        let nodes = reply
+            .nodes
+            .iter()
+            .filter(|n| n.rect.w > 0.0 && n.rect.h > 0.0)
+            .enumerate()
+            .map(|(i, n)| n.to_json(i + 1, scale))
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "schema":"xsim-a11y-snapshot-v1", "source":"live_a11y", "device_udid":device_udid,
+            "screen_width_px":width, "screen_height_px":height, "scale":scale,
+            "nodes":nodes, "capture_ms":start.elapsed().as_millis(),
+            "pid":hello.pid, "bundle_id":hello.bundle_id, "process":hello.process,
+            "locked":reply.locked, "cover_sheet":reply.cover_sheet,
+        }))
+    }
+}
+
+type Guest<'a> = (&'a Hello, &'a Client);
+struct Capture<'a> {
+    guests: Vec<Guest<'a>>,
+    deadline: Instant,
+    sequence: &'a AtomicU64,
+}
+
+impl<'a> Capture<'a> {
+    fn query(&self, guest: Guest<'a>, candidates: &[u32]) -> Result<Reply, String> {
+        let id = self
+            .sequence
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        guest.1.request(id, candidates, self.deadline)
+    }
+
+    fn foreground(&self) -> Result<(&'a Hello, Reply), String> {
+        let latest_app = self
+            .guests
+            .iter()
+            .copied()
+            .find(|(h, _)| h.kind == Kind::App);
+        let Some(board) = self
+            .guests
+            .iter()
+            .copied()
+            .find(|(h, _)| h.kind == Kind::SpringBoard)
+        else {
+            let app = latest_app.ok_or("no connected SpringBoard or app accessibility client")?;
+            return Ok((app.0, self.query(app, &[])?));
+        };
+        let candidates = self
+            .guests
+            .iter()
+            .filter(|(h, _)| h.kind != Kind::SpringBoard)
+            .map(|(h, _)| h.pid)
+            .collect::<Vec<_>>();
+        let mut home = self.query(board, &candidates)?;
+        if home.locked || home.cover_sheet {
+            return Ok((board.0, home));
+        }
+        let by_pid = |pid| self.guests.iter().copied().find(|(h, _)| h.pid == pid);
+        if let Some(modal) = by_pid(home.modal_pid) {
+            if modal.0.pid == board.0.pid {
+                return Ok((board.0, home));
+            }
+            return Ok((modal.0, self.query(modal, &[])?));
+        }
+        if home.front_pid == 0 || home.front_pid == board.0.pid {
+            return Ok((board.0, home));
+        }
+        let Some(app) = by_pid(home.front_pid).or(latest_app) else {
+            return Ok((board.0, home));
+        };
+        let mut reply = self.query(app, &[])?;
+        home.nodes.retain(|n| {
+            n.is_status_bar()
+                && !reply
+                    .nodes
+                    .iter()
+                    .any(|other| n.rect.intersection(other.rect).is_some())
+        });
+        reply.nodes.append(&mut home.nodes);
+        Ok((app.0, reply))
+    }
+
+    fn append_web_nodes(&self, reply: &mut Reply) {
+        for view in &reply.webviews {
+            let Some(web) = self
+                .guests
+                .iter()
+                .copied()
+                .find(|(h, _)| h.kind == Kind::WebContent && h.pid == view.web_pid)
+            else {
+                continue;
+            };
+            if let Ok(content) = self.query(web, &[]) {
+                reply
+                    .nodes
+                    .extend(content.nodes.into_iter().filter_map(|mut node| {
+                        node.rect = node.rect.intersection(view.rect)?;
+                        Some(node)
+                    }));
+            }
+        }
+    }
+}
+
+fn dimensions(store: &FrameStore, reply: &Reply) -> Result<(u32, u32, f64), String> {
+    let scale = if reply.scale > 0.0 { reply.scale } else { 3.0 };
+    let frame = store.health(false);
+    if frame.width > 0 && frame.height > 0 {
+        return Ok((frame.width, frame.height, scale));
+    }
+    let width = pixels(reply.screen_w, scale);
+    let height = pixels(reply.screen_h, scale);
+    if width == 0 || height == 0 {
+        return Err("missing guest screen dimensions".to_owned());
+    }
+    Ok((width, height, scale))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "round points to the unsigned pixel grid, saturating at its edges"
+)]
+fn pixels(points: f64, scale: f64) -> u32 {
+    (points * scale).round() as u32
+}
+
+impl Node {
+    fn is_status_bar(&self) -> bool {
+        self.role.eq_ignore_ascii_case("statusbar")
+            || self.role == "status_bar"
+            || (self.rect.y >= 0.0 && self.rect.y + self.rect.h <= STATUS_BAR_BOTTOM_PT)
+    }
+
+    fn to_json(&self, index: usize, scale: f64) -> Value {
+        let role = if self.traits & TEXT_FIELD_TRAIT != 0 {
+            "textfield"
+        } else if matches!(self.role.as_str(), "" | "unknown" | "element") {
+            match self.traits & 3 {
+                1 | 3 => "button",
+                2 => "link",
+                _ => "element",
+            }
+        } else {
+            &self.role
+        };
+        let interactive = self.traits & (TEXT_FIELD_TRAIT | 3) != 0
+            || matches!(
+                role,
+                "button"
+                    | "link"
+                    | "textfield"
+                    | "securetextfield"
+                    | "searchfield"
+                    | "switch"
+                    | "toggle"
+                    | "slider"
+                    | "stepper"
+                    | "cell"
+                    | "tab"
+                    | "menuitem"
+            );
+        let Rect { x, y, w, h } = self.rect;
+        json!({
+            "ref_id":format!("@e{index}"), "role":role, "label":self.label.as_deref().unwrap_or(""),
+            "value":self.value, "identifier":self.identifier, "hint":self.hint,
+            "enabled":self.enabled, "interactive":interactive, "trait_bits":self.traits,
+            "bounds_pt":{"x":x,"y":y,"width":w,"height":h},
+            "bounds_px":{"x":pixels(x,scale),"y":pixels(y,scale),
+                "width":pixels(w,scale),"height":pixels(h,scale)}
+        })
+    }
+}

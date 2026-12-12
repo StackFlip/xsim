@@ -9,7 +9,7 @@ use crate::auth::ServeOptions;
 use crate::codec_ffi::CodecPreference;
 
 /// CLI usage summary for `xsim serve` and `xsim-serve`.
-pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--http-listen <ADDR:PORT>] [--audio-socket <PATH>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--auth-token <TOKEN>] [--oauth-secret <SECRET>] [--oauth-issuer <ISSUER>] [--oauth-audience <AUD>] [--oauth-client <ID:SECRET>] [--codec auto|nvenc|vaapi|openh264] [--state-dir <PATH>] [--disable-mcp] [--quiet] [--frame-trace]";
+pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--http-listen <ADDR:PORT>] [--a11y-socket <PATH>] [--audio-socket <PATH>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--auth-token <TOKEN>] [--oauth-secret <SECRET>] [--oauth-issuer <ISSUER>] [--oauth-audience <AUD>] [--oauth-client <ID:SECRET>] [--codec auto|nvenc|vaapi|openh264] [--state-dir <PATH>] [--disable-mcp] [--quiet] [--frame-trace]";
 
 /// Selected host audio output backend for guest `audio.sock` PCM streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -91,6 +91,7 @@ pub struct ServeConfig {
     pub http_listen: Option<SocketAddr>,
     pub ffmpeg_bin: PathBuf,
     pub verbosity: LogVerbosity,
+    pub a11y_socket: Option<PathBuf>,
     pub audio_socket: Option<PathBuf>,
     pub audio_backend: AudioBackendKind,
     pub control: Option<SimctlControlConfig>,
@@ -134,6 +135,17 @@ impl ServeConfig {
         if let Some(path) = &self.audio_socket {
             ensure_abs("audio_socket", path)?;
         }
+        if let Some(path) = &self.a11y_socket {
+            ensure_abs("a11y_socket", path)?;
+            if path == &self.display_socket
+                || path == &self.input_socket
+                || path == &self.effective_shm_path()
+                || Some(path) == self.audio_socket.as_ref()
+                || Some(path) == self.serve_socket.as_ref()
+            {
+                return Err("--a11y-socket requires a distinct path".to_owned());
+            }
+        }
         if let Some(ctrl) = &self.control {
             ctrl.validate()?;
         }
@@ -175,6 +187,7 @@ struct ServeParseBuilder {
     http_listen: Option<SocketAddr>,
     ffmpeg_bin: Option<PathBuf>,
     verbosity: LogVerbosity,
+    a11y_socket: Option<PathBuf>,
     audio_socket: Option<PathBuf>,
     audio_backend: AudioBackendKind,
     simctl_bin: Option<PathBuf>,
@@ -205,6 +218,10 @@ impl ServeParseBuilder {
             }
             "--serve-socket" => {
                 self.serve_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
+                return Ok(());
+            }
+            "--a11y-socket" => {
+                self.a11y_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
                 return Ok(());
             }
             "--audio-socket" => {
@@ -379,6 +396,7 @@ fn parse_serve_args_inner(
         http_listen: b.http_listen,
         ffmpeg_bin: b.ffmpeg_bin.unwrap_or_else(|| PathBuf::from("ffmpeg")),
         verbosity: b.verbosity,
+        a11y_socket: b.a11y_socket,
         audio_socket: b.audio_socket,
         audio_backend: b.audio_backend,
         control,
@@ -393,6 +411,30 @@ mod tests {
 
     fn vecs(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn accessibility_socket_requires_an_absolute_distinct_path() {
+        let mut args = vecs(&[
+            "--display-socket",
+            "/tmp/d",
+            "--input-socket",
+            "/tmp/i",
+            "--serve-socket",
+            "/tmp/s",
+            "--a11y-socket",
+        ]);
+        assert!(parse_serve_args(&args).is_err());
+        for invalid in ["", "relative", "/tmp/i", "/tmp/s", "/tmp/frames.shm"] {
+            args.push(invalid.to_owned());
+            assert!(parse_serve_args(&args).is_err());
+            args.pop();
+        }
+        args.push("/tmp/a11y.sock".to_owned());
+        assert_eq!(
+            parse_serve_args(&args).unwrap().a11y_socket,
+            Some(PathBuf::from("/tmp/a11y.sock"))
+        );
     }
 
     #[test]

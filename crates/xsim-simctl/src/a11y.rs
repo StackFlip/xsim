@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,7 +17,7 @@ pub use crate::a11y_ocr::{
 };
 use crate::execute::{SimctlContext, SimctlOutcome, json_outcome, resolve_booted_session};
 use crate::session::{unix_http_get, unix_http_post};
-use crate::store::SessionRecord;
+use crate::store::{SessionRecord, device_layout};
 use crate::{EXIT_INVALID_STATE, EXIT_USAGE, SimctlCommand, SimctlParseError};
 
 const DEFAULT_SCALE_MILLI: u32 = 3000;
@@ -24,6 +26,10 @@ const MIN_CONTRAST_NORMAL: f64 = 4.5;
 const MIN_CONTRAST_LARGE: f64 = 3.0;
 const DEFAULT_SCREEN_W_PX: u32 = 1170;
 const DEFAULT_SCREEN_H_PX: u32 = 2532;
+const TAP_SETTLE: Duration = Duration::from_millis(250);
+const WAIT_DEFAULT: Duration = Duration::from_secs(10);
+const WAIT_LIMIT: Duration = Duration::from_secs(300);
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_BASIS_POINTS: u32 = 10_000;
 
 /// Parsed `simctl a11y` subcommands.
@@ -59,15 +65,37 @@ pub enum A11yAction {
         target: String,
         json: bool,
     },
-    Tap {
+    Tap(TapArgs),
+    Wait {
         device: String,
-        target: String,
-        snapshot_path: Option<PathBuf>,
-        tree_path: Option<PathBuf>,
-        screenshot_path: Option<PathBuf>,
-        scale_milli: u32,
+        text: String,
+        timeout: Duration,
+        interval: Duration,
+        ocr: bool,
         json: bool,
     },
+}
+
+/// Input source and independent post-tap capture options.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TapArgs {
+    device: String,
+    target: String,
+    label: bool,
+    snapshot_path: Option<PathBuf>,
+    tree_path: Option<PathBuf>,
+    screenshot_path: Option<PathBuf>,
+    scale_milli: u32,
+    ocr: bool,
+    output: TapOutput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TapOutput {
+    #[default]
+    Text,
+    Json,
+    Snapshot,
 }
 
 /// Point-space bounding rectangle (`px / scale`).
@@ -139,10 +167,13 @@ pub struct A11yNode {
     pub identifier: Option<String>,
     pub hint: Option<String>,
     pub enabled: bool,
+    #[serde(default)]
     pub interactive: bool,
+    #[serde(default)]
     pub traits: Vec<String>,
     pub bounds_px: BoundsPx,
     pub bounds_pt: BoundsPt,
+    #[serde(default)]
     pub depth: usize,
     pub ocr_text: Option<String>,
     pub wcag_contrast: Option<f64>,
@@ -156,6 +187,7 @@ pub struct A11yNode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct A11ySnapshot {
     pub schema: String,
+    #[serde(default)]
     pub rev: String,
     pub source: String,
     pub device_udid: String,
@@ -163,7 +195,10 @@ pub struct A11ySnapshot {
     pub screen_height_px: u32,
     pub scale: f64,
     pub nodes: Vec<A11yNode>,
+    #[serde(default)]
     pub ocr_regions: Vec<OcrRegion>,
+    #[serde(flatten)]
+    pub metadata: BTreeMap<String, Value>,
 }
 
 /// Node property change reported by [`diff_snapshots`].
@@ -222,7 +257,7 @@ pub struct A11yAuditReport {
     pub issues: Vec<A11yAuditIssue>,
 }
 
-/// Parse `simctl a11y <snapshot|diff|audit|ocr|tap> ...`.
+/// Parse `simctl a11y <snapshot|diff|audit|ocr|tap|wait> ...`.
 ///
 /// # Errors
 /// Returns [`SimctlParseError`] on missing action or invalid flags.
@@ -230,7 +265,7 @@ pub fn parse_a11y(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     let Some((action, rest)) = args.split_first() else {
         return Err(SimctlParseError::MissingArg {
             subcommand: "a11y",
-            arg: "<snapshot|diff|audit|ocr|tap>",
+            arg: "<snapshot|diff|audit|ocr|tap|wait>",
         });
     };
     let parsed = match action.as_str() {
@@ -239,6 +274,7 @@ pub fn parse_a11y(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         "audit" => parse_a11y_audit(rest)?,
         "ocr" => parse_a11y_ocr(rest)?,
         "tap" => parse_a11y_tap(rest)?,
+        "wait" => parse_a11y_wait(rest)?,
         _ => {
             return Err(SimctlParseError::UnknownFlag {
                 subcommand: "a11y",
@@ -429,59 +465,136 @@ fn parse_a11y_ocr(args: &[String]) -> Result<A11yAction, SimctlParseError> {
 }
 
 fn parse_a11y_tap(args: &[String]) -> Result<A11yAction, SimctlParseError> {
-    let mut device: Option<String> = None;
-    let mut target: Option<String> = None;
-    let mut snapshot_path = None;
-    let mut tree_path = None;
-    let mut screenshot_path = None;
-    let mut scale_milli = DEFAULT_SCALE_MILLI;
-    let mut json = false;
-    let mut i = 0_usize;
-    while i < args.len() {
-        let tok = args.get(i).map_or_default(String::as_str);
+    let mut tap = TapArgs {
+        scale_milli: DEFAULT_SCALE_MILLI,
+        ..TapArgs::default()
+    };
+    let mut positional = Vec::new();
+    let mut optional_path = None;
+    let mut tokens = args.iter().map(String::as_str).peekable();
+    while let Some(tok) = tokens.next() {
+        let mut value = |flag| {
+            tokens
+                .next_if(|s| !s.starts_with('-'))
+                .ok_or_else(|| missing_a11y_arg("a11y tap", flag))
+        };
         match tok {
-            "--snapshot" => {
-                i += 1;
-                snapshot_path = Some(PathBuf::from(req_next(args, i, "a11y tap", "--snapshot")?));
+            "--snapshot" if optional_path.is_none() => {
+                // Resolve the optional path after accounting for device and target.
+                optional_path = Some(
+                    tokens
+                        .peek()
+                        .filter(|s| !s.starts_with('-'))
+                        .map(|_| positional.len()),
+                );
             }
-            "--tree" => {
-                i += 1;
-                tree_path = Some(PathBuf::from(req_next(args, i, "a11y tap", "--tree")?));
+            "--from-snapshot" => tap.snapshot_path = Some(value("--from-snapshot")?.into()),
+            "--return-snapshot" => tap.output = TapOutput::Snapshot,
+            "--ocr" => tap.ocr = true,
+            "--label" if !tap.label => {
+                tap.label = true;
+                value("--label")?.clone_into(&mut tap.target);
             }
-            "--screenshot" => {
-                i += 1;
-                screenshot_path = Some(PathBuf::from(req_next(
-                    args,
-                    i,
-                    "a11y tap",
-                    "--screenshot",
-                )?));
+            "--tree" => tap.tree_path = Some(value("--tree")?.into()),
+            "--screenshot" => tap.screenshot_path = Some(value("--screenshot")?.into()),
+            "--scale" => tap.scale_milli = parse_scale_milli_arg(value("--scale")?)?,
+            "-j" | "--json" => {
+                if tap.output == TapOutput::Text {
+                    tap.output = TapOutput::Json;
+                }
             }
-            "--scale" => {
-                i += 1;
-                scale_milli = parse_scale_milli_arg(req_next(args, i, "a11y tap", "--scale")?)?;
-            }
-            "-j" | "--json" => json = true,
             _ if tok.starts_with('-') => return Err(unknown_a11y_flag("a11y tap", tok)),
-            _ if device.is_none() => device = Some(tok.to_owned()),
-            _ if target.is_none() => target = Some(tok.to_owned()),
-            _ => return Err(unknown_a11y_flag("a11y tap", tok)),
+            _ => positional.push(tok),
         }
-        i += 1;
     }
-    let Some(device) = device else {
-        return Err(missing_a11y_arg("a11y tap", "<device>"));
-    };
-    let Some(target) = target else {
-        return Err(missing_a11y_arg("a11y tap", "<@ref|x,y>"));
-    };
-    Ok(A11yAction::Tap {
+    if let Some(index) = optional_path {
+        if let Some(i) = index
+            && positional.len() > (if tap.label { 1 } else { 2 })
+            && tap.snapshot_path.is_none()
+            && i < positional.len()
+        {
+            tap.snapshot_path = Some(positional.remove(i).into());
+        } else {
+            tap.output = TapOutput::Snapshot;
+        }
+    }
+    let mut args = positional.into_iter();
+    args.next()
+        .ok_or_else(|| missing_a11y_arg("a11y tap", "<device>"))?
+        .clone_into(&mut tap.device);
+    if !tap.label {
+        args.next().unwrap_or_default().clone_into(&mut tap.target);
+    }
+    if tap.target.trim().is_empty() {
+        return Err(missing_a11y_arg("a11y tap", "<@ref|x,y|--label text>"));
+    }
+    if let Some(extra) = args.next() {
+        return Err(unknown_a11y_flag("a11y tap", extra));
+    }
+    Ok(A11yAction::Tap(tap))
+}
+
+fn parse_a11y_wait(args: &[String]) -> Result<A11yAction, SimctlParseError> {
+    let mut device = None;
+    let mut text = None;
+    let mut timeout = WAIT_DEFAULT;
+    let mut interval = POLL_INTERVAL;
+    let mut ocr = false;
+    let mut json = false;
+    let mut tokens = args.iter().map(String::as_str);
+    while let Some(tok) = tokens.next() {
+        let mut value = |flag| {
+            tokens
+                .next()
+                .filter(|s| !s.starts_with('-'))
+                .ok_or_else(|| missing_a11y_arg("a11y wait", flag))
+        };
+        match tok {
+            "--text" => text = Some(value("--text")?.to_owned()),
+            "--timeout" => {
+                let raw = value("--timeout")?;
+                timeout = raw
+                    .parse()
+                    .ok()
+                    .and_then(|v| Duration::try_from_secs_f64(v).ok())
+                    .filter(|v| !v.is_zero() && *v <= WAIT_LIMIT)
+                    .ok_or_else(|| {
+                        unknown_a11y_flag(
+                            "a11y wait",
+                            &format!("--timeout {raw} (expected 0 < seconds <= 300)"),
+                        )
+                    })?;
+            }
+            "--interval-ms" => {
+                let raw = value("--interval-ms")?;
+                interval = raw
+                    .parse()
+                    .ok()
+                    .filter(|v| *v > 0)
+                    .map(Duration::from_millis)
+                    .ok_or_else(|| {
+                        unknown_a11y_flag(
+                            "a11y wait",
+                            &format!("--interval-ms {raw} (expected positive milliseconds)"),
+                        )
+                    })?;
+            }
+            "--ocr" => ocr = true,
+            "--json" | "-j" => json = true,
+            _ if !tok.starts_with('-') && device.is_none() => device = Some(tok.to_owned()),
+            _ => return Err(unknown_a11y_flag("a11y wait", tok)),
+        }
+    }
+    let device = device.ok_or_else(|| missing_a11y_arg("a11y wait", "<device>"))?;
+    let text = text
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| missing_a11y_arg("a11y wait", "--text <substring>"))?;
+    Ok(A11yAction::Wait {
         device,
-        target,
-        snapshot_path,
-        tree_path,
-        screenshot_path,
-        scale_milli,
+        text,
+        timeout,
+        interval,
+        ocr,
         json,
     })
 }
@@ -592,24 +705,15 @@ fn exec_a11y_secondary(ctx: &SimctlContext, action: &A11yAction) -> SimctlOutcom
             *json,
         ),
         A11yAction::Ocr { target, json } => exec_ocr(ctx, target, *json),
-        A11yAction::Tap {
+        A11yAction::Tap(tap) => exec_tap(ctx, tap),
+        A11yAction::Wait {
             device,
-            target,
-            snapshot_path,
-            tree_path,
-            screenshot_path,
-            scale_milli,
+            text,
+            timeout,
+            interval,
+            ocr,
             json,
-        } => exec_tap(
-            ctx,
-            device,
-            target,
-            snapshot_path.as_deref(),
-            tree_path.as_deref(),
-            screenshot_path.as_deref(),
-            f64::from(*scale_milli) / 1000.0,
-            *json,
-        ),
+        } => exec_wait(ctx, device, text, *timeout, *interval, *ocr, *json),
         _ => SimctlOutcome::err(1, "unreachable a11y action"),
     }
 }
@@ -765,30 +869,12 @@ fn exec_ocr(ctx: &SimctlContext, target: &str, json: bool) -> SimctlOutcome {
     SimctlOutcome::ok_text(out)
 }
 
-#[expect(clippy::too_many_arguments, reason = "CLI tap resolution arguments")]
-fn exec_tap(
-    ctx: &SimctlContext,
-    device: &str,
-    target: &str,
-    snapshot_path: Option<&Path>,
-    tree_path: Option<&Path>,
-    screenshot_path: Option<&Path>,
-    scale: f64,
-    json: bool,
-) -> SimctlOutcome {
-    let (dev, rec, _rts) = match resolve_booted_session(ctx, device) {
+fn exec_tap(ctx: &SimctlContext, tap: &TapArgs) -> SimctlOutcome {
+    let (dev, rec, _rts) = match resolve_booted_session(ctx, &tap.device) {
         Ok(t) => t,
         Err(out) => return out,
     };
-    let (cx, cy, sw, sh) = match resolve_tap_coords(
-        &dev.udid,
-        &rec,
-        target,
-        snapshot_path,
-        tree_path,
-        screenshot_path,
-        scale,
-    ) {
+    let (cx, cy, sw, sh) = match resolve_tap_coords(&rec, tap) {
         Ok(coords) => coords,
         Err(err) => return SimctlOutcome::err(EXIT_USAGE, err),
     };
@@ -800,59 +886,240 @@ fn exec_tap(
     if let Err(err) = dispatch_serve_tap(&serve_sock, x_bp, y_bp) {
         return SimctlOutcome::err(EXIT_INVALID_STATE, err);
     }
-    if json {
-        let payload = serde_json::json!({
-            "ok": true,
-            "udid": dev.udid,
-            "target": target,
-            "x_px": cx,
-            "y_px": cy,
-            "x_norm_bp": x_bp,
-            "y_norm_bp": y_bp,
-        });
-        return json_outcome(&payload);
+    if tap.output == TapOutput::Text {
+        return SimctlOutcome::ok_text(format!("Tapped {} at ({cx}, {cy}) px\n", tap.target));
     }
-    SimctlOutcome::ok_text(format!("Tapped {target} at ({cx}, {cy}) px\n"))
+    let snapshot = if tap.output == TapOutput::Snapshot {
+        thread::sleep(TAP_SETTLE);
+        match fetch_live_snapshot(&rec) {
+            Ok(snap) => Some(snap),
+            Err(err) => {
+                return SimctlOutcome::err(1, format!("tap sent, post-tap snapshot failed: {err}"));
+            }
+        }
+    } else {
+        None
+    };
+    let mut payload = serde_json::json!({
+        "ok": true, "udid": dev.udid, "target": tap.target, "x_px": cx, "y_px": cy,
+        "x_norm_bp": x_bp, "y_norm_bp": y_bp,
+    });
+    if let (Some(snap), Some(fields)) = (snapshot, payload.as_object_mut()) {
+        fields.insert("snapshot".to_owned(), serde_json::json!(snap));
+    }
+    json_outcome(&payload)
 }
 
-fn resolve_tap_coords(
-    udid: &str,
-    rec: &SessionRecord,
-    target: &str,
-    snapshot_path: Option<&Path>,
-    tree_path: Option<&Path>,
-    screenshot_path: Option<&Path>,
-    scale: f64,
-) -> Result<(u32, u32, u32, u32), String> {
-    if !target.starts_with('@') {
-        let (x, y) = parse_xy_pair(target)?;
-        let (sw, sh) = resolve_screen_dimensions(rec, snapshot_path, screenshot_path)?;
-        if x >= sw || y >= sh {
-            return Err(format!(
-                "tap coordinate ({x},{y}) out of bounds for {sw}x{sh} screen"
-            ));
-        }
+fn resolve_tap_coords(rec: &SessionRecord, tap: &TapArgs) -> Result<(u32, u32, u32, u32), String> {
+    if !tap.label && !tap.target.starts_with('@') {
+        let (x, y) = parse_xy_pair(&tap.target)?;
+        let (sw, sh) = resolve_screen_dimensions(
+            rec,
+            tap.snapshot_path.as_deref(),
+            tap.screenshot_path.as_deref(),
+        )?;
         return Ok((x, y, sw, sh));
     }
-    let snap = if let Some(path) = snapshot_path {
-        load_snapshot_file(path)?
+    let snap = tap_snapshot(rec, tap)?;
+    let node = if tap.label {
+        let needle = tap.target.to_lowercase();
+        let mut matches = snap.nodes.iter().filter(|node| visible(&snap, node));
+        matches
+            .clone()
+            .find(|n| node_text(n).any(|s| s.to_lowercase() == needle))
+            .or_else(|| matches.find(|n| node_text(n).any(|s| s.to_lowercase().contains(&needle))))
+            .ok_or_else(|| format!("no accessibility node matches label {:?}", tap.target))?
     } else {
-        let tree_raw = resolve_tree_raw_from_paths(tree_path, Some(rec))?;
-        let png_bytes = resolve_png_bytes(screenshot_path, Some(rec))?;
-        build_snapshot_from_inputs(udid, tree_raw.as_deref(), png_bytes.as_deref(), scale, true)?
+        snap.nodes
+            .iter()
+            .find(|n| n.ref_id == tap.target)
+            .ok_or_else(|| format!("unknown accessibility ref `{}`", tap.target))?
     };
-    let node = snap
-        .nodes
-        .iter()
-        .find(|n| n.ref_id == target)
-        .ok_or_else(|| format!("unknown accessibility ref `{target}`"))?;
     let (cx, cy) = node.bounds_px.center();
-    Ok((
-        cx,
-        cy,
-        snap.screen_width_px.max(1),
-        snap.screen_height_px.max(1),
+    Ok((cx, cy, snap.screen_width_px, snap.screen_height_px))
+}
+
+fn tap_snapshot(rec: &SessionRecord, tap: &TapArgs) -> Result<A11ySnapshot, String> {
+    if let Some(path) = &tap.snapshot_path {
+        return load_snapshot_file(path);
+    }
+    if tap.tree_path.is_none() && !tap.ocr {
+        let response = unix_http_get(&rec.socket_dir.join("serve.sock"), "/a11y/snapshot");
+        // Legacy screenshot-only servers either close unknown routes or return
+        // 404. Never reinterpret a live server's 503 or invalid tree as OCR.
+        let missing_route = matches!(response, Err(_) | Ok((404, _)));
+        if tap.label || !missing_route || !legacy_ocr_server(rec) {
+            return decode_live_snapshot(rec, response);
+        }
+    }
+    let tree = read_tree(tap.tree_path.as_deref())?;
+    let png = resolve_png_bytes(tap.screenshot_path.as_deref(), Some(rec))?;
+    build_snapshot_from_inputs(
+        &rec.udid,
+        tree.as_deref(),
+        png.as_deref(),
+        f64::from(tap.scale_milli) / 1000.0,
+        true,
+    )
+}
+
+fn legacy_ocr_server(rec: &SessionRecord) -> bool {
+    let Ok((200, body)) = unix_http_get(&rec.socket_dir.join("serve.sock"), "/health") else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&body).is_ok_and(|h| {
+        h.get("ok").and_then(Value::as_bool) == Some(true) && h.get("a11y_clients").is_none()
+    })
+}
+
+fn node_text(node: &A11yNode) -> impl Iterator<Item = &str> {
+    [
+        Some(node.label.as_str()),
+        node.identifier.as_deref(),
+        node.value.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn visible(snapshot: &A11ySnapshot, node: &A11yNode) -> bool {
+    let b = node.bounds_px;
+    let pt = node.bounds_pt;
+    b.width > 0
+        && b.height > 0
+        && pt.x + pt.width > 0.0
+        && pt.y + pt.height > 0.0
+        && b.x < snapshot.screen_width_px
+        && b.y < snapshot.screen_height_px
+}
+
+fn exec_wait(
+    ctx: &SimctlContext,
+    device: &str,
+    text: &str,
+    timeout: Duration,
+    interval: Duration,
+    ocr: bool,
+    json: bool,
+) -> SimctlOutcome {
+    let (_, rec, _) = match resolve_booted_session(ctx, device) {
+        Ok(session) => session,
+        Err(out) => return out,
+    };
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let needle = text.to_lowercase();
+    // The shared HTTP transport can block longer than a short CLI timeout.
+    // Keep at most one capture in flight and reject replies after the deadline.
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    let (poll, requests) = std::sync::mpsc::channel();
+    let worker = thread::Builder::new().spawn(move || {
+        while requests.recv().is_ok() && Instant::now() < deadline {
+            let result = if ocr {
+                fetch_ocr_snapshot(&rec, 3.0)
+            } else {
+                fetch_live_snapshot(&rec)
+            };
+            if tx.send(result).is_err() {
+                break;
+            }
+        }
+    });
+    if let Err(err) = worker {
+        return SimctlOutcome::err(1, format!("start accessibility wait: {err}"));
+    }
+    let mut last_error = None;
+    while Instant::now() < deadline && poll.send(()).is_ok() {
+        let Ok(result) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+            break;
+        };
+        if Instant::now() >= deadline {
+            break;
+        }
+        last_error = match result {
+            Ok(snap) => {
+                if let Some(out) = wait_match(&snap, text, &needle, started, json) {
+                    return out;
+                }
+                None
+            }
+            Err(err) => Some(err),
+        };
+        thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
+    }
+    let mut error = format!("timeout waiting for accessibility text {text:?}");
+    if let Some(detail) = last_error {
+        error.push_str(": ");
+        error.push_str(&detail);
+    }
+    if !json {
+        return SimctlOutcome::err(1, error);
+    }
+    let mut out = json_outcome(&serde_json::json!({"ok":false,"found":false, "text":text,
+        "elapsed_ms":started.elapsed().as_millis(), "error":error}));
+    out.exit_code = 1;
+    out
+}
+
+fn wait_match(
+    snapshot: &A11ySnapshot,
+    text: &str,
+    needle: &str,
+    started: Instant,
+    json: bool,
+) -> Option<SimctlOutcome> {
+    let node = snapshot.nodes.iter().find(|node| {
+        visible(snapshot, node)
+            && node_text(node)
+                .chain(node.hint.as_deref())
+                .any(|s| s.to_lowercase().contains(needle))
+    })?;
+    if !json {
+        return Some(SimctlOutcome::ok_text(format!(
+            "Found {text:?} at {}\n",
+            node.ref_id
+        )));
+    }
+    Some(json_outcome(
+        &serde_json::json!({"ok":true, "found":true, "text":text,
+        "elapsed_ms":started.elapsed().as_millis(), "matched_node":node, "snapshot":snapshot}),
     ))
+}
+
+fn fetch_ocr_snapshot(rec: &SessionRecord, scale: f64) -> Result<A11ySnapshot, String> {
+    let png = fetch_live_screenshot(rec)?.ok_or("live screenshot unavailable from serve.sock")?;
+    build_snapshot_from_inputs(&rec.udid, None, Some(&png), scale, true)
+}
+
+fn fetch_live_snapshot(rec: &SessionRecord) -> Result<A11ySnapshot, String> {
+    let response = unix_http_get(&rec.socket_dir.join("serve.sock"), "/a11y/snapshot");
+    decode_live_snapshot(rec, response)
+}
+
+fn decode_live_snapshot(
+    rec: &SessionRecord,
+    response: Result<(u16, Vec<u8>), String>,
+) -> Result<A11ySnapshot, String> {
+    let (status, body) = response.map_err(|e| format!("live accessibility unavailable: {e}"))?;
+    if status != 200 {
+        return Err(format!(
+            "live accessibility unavailable (HTTP {status}): {}",
+            String::from_utf8_lossy(&body)
+        ));
+    }
+    let mut snap: A11ySnapshot = serde_json::from_slice(&body)
+        .map_err(|e| format!("invalid live accessibility snapshot: {e}"))?;
+    if snap.source != "live_a11y"
+        || snap.screen_width_px == 0
+        || snap.screen_height_px == 0
+        || snap.scale <= 0.0
+        || (!snap.device_udid.is_empty() && snap.device_udid != rec.udid)
+    {
+        return Err("invalid live accessibility source, device or screen geometry".to_owned());
+    }
+    snap.device_udid.clone_from(&rec.udid);
+    snap.rev = compute_snapshot_rev(&snap.nodes);
+    Ok(snap)
 }
 
 fn resolve_screen_dimensions(
@@ -867,6 +1134,9 @@ fn resolve_screen_dimensions(
     if let Some(bytes) = resolve_png_bytes(screenshot_path, Some(rec))? {
         let img = decode_png_rgba(&bytes)?;
         return Ok((img.width.max(1), img.height.max(1)));
+    }
+    if let Ok(snap) = fetch_live_snapshot(rec) {
+        return Ok((snap.screen_width_px, snap.screen_height_px));
     }
     Ok((DEFAULT_SCREEN_W_PX, DEFAULT_SCREEN_H_PX))
 }
@@ -943,14 +1213,13 @@ fn capture_snapshot(
     ocr: bool,
     scale: f64,
 ) -> Result<A11ySnapshot, SimctlOutcome> {
-    if tree_path.is_some() || screenshot_path.is_some() {
+    if tree_path.is_some() || (ocr && screenshot_path.is_some()) {
         let booted = resolve_booted_session(ctx, device).ok();
         let udid = booted
             .as_ref()
             .map_or_else(|| device.to_owned(), |(d, _, _)| d.udid.clone());
         let rec_opt = booted.as_ref().map(|(_, r, _)| r);
-        let tree_raw = resolve_tree_raw_from_paths(tree_path, rec_opt)
-            .map_err(|err| SimctlOutcome::err(1, err))?;
+        let tree_raw = read_tree(tree_path).map_err(|err| SimctlOutcome::err(1, err))?;
         let png_bytes = resolve_png_bytes(screenshot_path, rec_opt)
             .map_err(|err| SimctlOutcome::err(1, err))?;
         return build_snapshot_from_inputs(
@@ -963,43 +1232,32 @@ fn capture_snapshot(
         .map_err(|err| SimctlOutcome::err(1, err));
     }
     let (dev, rec, _rts) = resolve_booted_session(ctx, device)?;
-    let tree_raw =
-        resolve_tree_raw_from_paths(None, Some(&rec)).map_err(|err| SimctlOutcome::err(1, err))?;
-    let png_bytes =
-        resolve_png_bytes(None, Some(&rec)).map_err(|err| SimctlOutcome::err(1, err))?;
-    if tree_raw.is_none() && png_bytes.is_none() {
+    if ocr {
+        return fetch_ocr_snapshot(&rec, scale)
+            .map_err(|err| SimctlOutcome::err(EXIT_INVALID_STATE, err));
+    }
+    let err = match fetch_live_snapshot(&rec) {
+        Ok(snap) => return Ok(snap),
+        Err(err) => err,
+    };
+    let path = device_layout(&ctx.paths, &dev.udid)
+        .data_dir
+        .join("tmp/a11y-tree.json");
+    if !path.is_file() {
         return Err(SimctlOutcome::err(
             EXIT_INVALID_STATE,
-            "neither accessibility bridge tree nor /screenshot.png is available on booted device",
+            format!("{err}. Use --ocr or --tree <path> for an explicit source."),
         ));
     }
-    build_snapshot_from_inputs(
-        &dev.udid,
-        tree_raw.as_deref(),
-        png_bytes.as_deref(),
-        scale,
-        ocr,
-    )
-    .map_err(|err| SimctlOutcome::err(1, err))
+    let raw = read_tree(Some(&path)).map_err(|err| SimctlOutcome::err(1, err))?;
+    build_snapshot_from_inputs(&dev.udid, raw.as_deref(), None, scale, false)
+        .map_err(|err| SimctlOutcome::err(1, err))
 }
 
-fn resolve_tree_raw_from_paths(
-    tree_path: Option<&Path>,
-    rec: Option<&SessionRecord>,
-) -> Result<Option<String>, String> {
-    if let Some(p) = tree_path {
-        let raw = fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?;
-        return Ok(Some(raw));
-    }
-    if let Some(session) = rec {
-        let candidate = session.session_dir.join("a11y-tree.json");
-        if candidate.is_file() {
-            let raw = fs::read_to_string(&candidate)
-                .map_err(|e| format!("read {}: {e}", candidate.display()))?;
-            return Ok(Some(raw));
-        }
-    }
-    Ok(None)
+fn read_tree(tree_path: Option<&Path>) -> Result<Option<String>, String> {
+    tree_path
+        .map(|p| fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display())))
+        .transpose()
 }
 
 fn resolve_png_bytes(
@@ -1098,6 +1356,7 @@ pub fn build_snapshot_from_inputs(
         scale: safe_scale,
         nodes,
         ocr_regions,
+        metadata: BTreeMap::new(),
     })
 }
 
