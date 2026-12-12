@@ -195,12 +195,12 @@ sha256 = "da7ce773200f99fb62ecb6899160d25f2dbac1c9a9d83f17fa521a9e7f1c6808"
 [[files]]
 path = "kernel/bootstrap_host_rendezvous.c"
 group = "kernel"
-sha256 = "bdc79b8b11380824534e3f99e106f7bc571b19013e5559bd15faa02436b821c4"
+sha256 = "933b713d7d45d3c73ccb156fa27a590495c7d6c126f8cbdab5d4b5a0e8bd1775"
 
 [[files]]
 path = "kernel/bootstrap_numeric_exec.c"
 group = "kernel"
-sha256 = "ceddb0b42fc4c52543bd985e16b8038b0d7d6edcf07cd6db5b5e5855bbff4a69"
+sha256 = "dc4eebaf9090ef2842aaf09572c4fb10c0d2ec0ebdde3c2a0b140cc8fe7a2bbb"
 
 [[files]]
 path = "kernel/bootstrap_runtime_launch.c"

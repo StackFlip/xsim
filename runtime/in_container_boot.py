@@ -10,6 +10,7 @@ import json
 import os
 import plistlib
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -290,6 +291,11 @@ def ensure_prefix_accounts(prefix: Path) -> list[str]:
         )
 
     updated: list[str] = []
+    for fname in ("passwd", "master.passwd"):
+        path = etc_dir / fname
+        if path.is_file() and ":/bin/zsh" in (text := path.read_text()):
+            path.write_text(text.replace(":/bin/zsh", ":/bin/sh"))
+            updated.append(f"{fname}:shell->sh")
     for account_name, account_id, entries in SYSTEM_ACCOUNTS:
         for fname, entry in entries.items():
             path = etc_dir / fname
@@ -966,16 +972,19 @@ def build_host_services_spec(
         if prepared_indigo.is_file()
         else f"{display_bin}/indigo-input-bridge"
     )
+    host_base_env = [
+        "XSIM_HOST_BOOTSTRAP_CONTEXT=inherited",
+        "DYLD_FORCE_FLAT_NAMESPACE=1",
+        f"DYLD_FRAMEWORK_PATH={display_bin}",
+        f"DYLD_LIBRARY_PATH={display_bin}",
+    ]
     services = [
         (
             "iosurface-remote-server",
             "org.xsim.display.iosurface-remote-server",
             "IOSurface.Remote ready",
             [
-                "XSIM_HOST_BOOTSTRAP_CONTEXT=inherited",
-                "DYLD_FORCE_FLAT_NAMESPACE=1",
-                f"DYLD_FRAMEWORK_PATH={display_bin}",
-                f"DYLD_LIBRARY_PATH={display_bin}",
+                *host_base_env,
                 "XSIM_HOST_XPC_STRING_WIRE=1",
                 "XSIM_IOSURFACE_QUIET=1",
                 *(["XSIM_IOSURFACE_DIAG=1"] if iosurface_diag else []),
@@ -997,10 +1006,7 @@ def build_host_services_spec(
             "org.xsim.display.sfb-listener",
             "presentation listener ready",
             [
-                "XSIM_HOST_BOOTSTRAP_CONTEXT=inherited",
-                "DYLD_FORCE_FLAT_NAMESPACE=1",
-                f"DYLD_FRAMEWORK_PATH={display_bin}",
-                f"DYLD_LIBRARY_PATH={display_bin}",
+                *host_base_env,
                 "SIMULATOR_FRAMEBUFFER_FRAMEWORK=1",
                 *([] if disable_shm_ring else [f"XSIM_FRAME_SHM_PATH={socket_darwin}/frames.shm"]),
                 *(
@@ -1040,21 +1046,13 @@ def build_host_services_spec(
             "indigo-input-bridge",
             "org.xsim.display.indigo-input-bridge",
             "registration listener ready",
-            [
-                "XSIM_HOST_BOOTSTRAP_CONTEXT=inherited",
-                "DYLD_FORCE_FLAT_NAMESPACE=1",
-                f"DYLD_FRAMEWORK_PATH={display_bin}",
-                f"DYLD_LIBRARY_PATH={display_bin}",
-            ],
+            list(host_base_env),
             [indigo_bin, f"{socket_darwin}/input.sock"],
         ),
     ]
     if metal_socket_container:
         metal_env = [
-            "XSIM_HOST_BOOTSTRAP_CONTEXT=inherited",
-            "DYLD_FORCE_FLAT_NAMESPACE=1",
-            f"DYLD_FRAMEWORK_PATH={display_bin}",
-            f"DYLD_LIBRARY_PATH={display_bin}",
+            *host_base_env,
             "XSIM_HOST_XPC_STRING_WIRE=1",
             "XSIM_HOST_XPC_SHMEM_WIRE=1",
             *trace_env,
@@ -1292,7 +1290,17 @@ def _should_trigger_deferred_jobs(
     return (now_mono - home_seen_at) >= DEFERRED_NO_WALLPAPER_FALLBACK_S
 
 
+def _raise_nofile_soft_limit(min_soft: int = 65536) -> None:
+    """Raise soft RLIMIT_NOFILE up to hard cap."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = min_soft if hard == resource.RLIM_INFINITY else min(hard, min_soft)
+    if soft < target:
+        with contextlib.suppress(OSError, ValueError):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _raise_nofile_soft_limit()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--boot-profile", choices=("fast", "full"), default="full")
     parser.add_argument("--udid", default=None)
@@ -1495,7 +1503,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             check=False,
         )
         if res_imp.returncode != 0:
-            raise RuntimeError(f"register-and-import-ui failed: {res_imp.stdout!r} {res_imp.stderr!r}")
+            raise RuntimeError(
+                f"register-and-import-ui failed: rc={res_imp.returncode} "
+                f"stdout={res_imp.stdout!r} stderr={res_imp.stderr!r}"
+            )
         imp_ms = round((time.monotonic() - t_imp) * 1000.0, 2)
         phases["register_and_import_ui_ms"] = imp_ms
         phases["register_host_ms"] = 0.0

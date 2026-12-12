@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import plistlib
+import resource
 import stat
 import struct
 import sys
@@ -1385,6 +1386,29 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertFalse((prefix_legacy / "private/var/run/mDNSResponder").is_symlink())
             self.assertFalse((prefix_legacy / "private/var/run/mDNSResponder").exists())
 
+            prefix_zsh = Path(tmp) / "prefix-zsh"
+            (prefix_zsh / "private/etc").mkdir(parents=True)
+            (prefix_zsh / "private/etc/passwd").write_text(
+                "root:*:0:0:System Administrator:/var/root:/bin/sh\nxsim:*:1000:1000:xsim:/Users/xsim:/bin/zsh\n",
+                encoding="utf-8",
+            )
+            (prefix_zsh / "private/etc/master.passwd").write_text(
+                "root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
+                "xsim:*:1000:1000::0:0:xsim:/Users/xsim:/bin/zsh\n",
+                encoding="utf-8",
+            )
+            (prefix_zsh / "private/etc/group").write_text("xsim:*:1000:\n", encoding="utf-8")
+            updated_zsh = in_container_boot.ensure_prefix_accounts(prefix_zsh)
+            self.assertIn("passwd:shell->sh", updated_zsh)
+            self.assertIn("master.passwd:shell->sh", updated_zsh)
+            passwd_txt = (prefix_zsh / "private/etc/passwd").read_text(encoding="utf-8")
+            self.assertNotIn(":/bin/zsh", passwd_txt)
+            self.assertIn("xsim:*:1000:1000:xsim:/Users/xsim:/bin/sh", passwd_txt)
+            self.assertEqual(passwd_txt.count(":1000:"), 1)
+            master_txt = (prefix_zsh / "private/etc/master.passwd").read_text(encoding="utf-8")
+            self.assertNotIn(":/bin/zsh", master_txt)
+            self.assertEqual(master_txt.count(":1000:"), 1)
+
     def test_ensure_owned_uid_gid_walks_and_skips_matching(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "owned"
@@ -1714,6 +1738,24 @@ class RuntimeUnitTests(unittest.TestCase):
         self.assertIn(b"\x0c\rdisabled-flag\x01\x01\x00", der_payload)
         self.assertIn(b"\x0c\rnumeric-limit\x02\x01*", der_payload)
         self.assertIn(b"\x0c\x11kTCCServicePhotos", der_payload)
+
+    def test_raise_nofile_soft_limit(self) -> None:
+        cases = (
+            ((1024, 524288), (65536, 524288)),
+            ((1024, 32768), (32768, 32768)),
+            ((1024, resource.RLIM_INFINITY), (65536, resource.RLIM_INFINITY)),
+        )
+        for current, expected in cases:
+            with mock.patch.object(resource, "getrlimit", return_value=current), mock.patch.object(
+                resource, "setrlimit"
+            ) as setrlimit_mock:
+                in_container_boot._raise_nofile_soft_limit()
+                setrlimit_mock.assert_called_once_with(resource.RLIMIT_NOFILE, expected)
+        with mock.patch.object(resource, "getrlimit", return_value=(1048576, 1048576)), mock.patch.object(
+            resource, "setrlimit"
+        ) as setrlimit_mock:
+            in_container_boot._raise_nofile_soft_limit()
+            setrlimit_mock.assert_not_called()
 
 
 if __name__ == "__main__":

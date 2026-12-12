@@ -1683,10 +1683,8 @@ fn build_detached_run_argv(
     if let Some(memory) = container_memory_override(env_vars)? {
         opts.resources = opts.resources.clone().with_memory_limit(memory);
     }
-    if engine == ContainerEngine::Podman {
-        let seccomp_path = write_seccomp_profile(&layout.session_dir)?;
-        opts.isolation.seccomp = ContainerSeccompPosture::CustomProfile(seccomp_path);
-    }
+    let seccomp_path = write_seccomp_profile(&layout.session_dir)?;
+    opts.isolation.seccomp = ContainerSeccompPosture::CustomProfile(seccomp_path);
     launch
         .to_detached_run_argv_with_options(&opts)
         .map_err(|e| format!("container spec error: {e}"))
@@ -3785,6 +3783,49 @@ mod tests {
         assert!(argv.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
         assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_CHROOT"]));
         assert!(!argv.iter().any(|a| a.contains("unconfined")));
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn build_detached_run_argv_attaches_hardened_seccomp_and_caps_for_docker() {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-docker-sec-{}", now_nanos()));
+        let udid = "33333333-4444-4555-8666-777777777778";
+        let (paths, runtime, _device) = make_synthetic_boot_inputs(&root, udid);
+        let layout = device_layout(&paths, udid);
+        let boot_script = layout.session_dir.join("in_container_boot.py");
+        let sock_dir = root.join("sock");
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::write(&boot_script, "#!/usr/bin/env python3\n").unwrap();
+        let env = BTreeMap::new();
+
+        let (prog, argv) = build_detached_run_argv(
+            &layout,
+            &runtime,
+            udid,
+            "sim-test-docker",
+            &sock_dir,
+            &boot_script,
+            ContainerEngine::Docker,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(prog, "docker");
+        let seccomp_path = layout.session_dir.join("xsim-seccomp.json");
+        assert!(seccomp_path.is_file());
+        let expected_opt = format!("seccomp={}", seccomp_path.display());
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--security-opt", expected_opt.as_str()])
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--security-opt", "apparmor=unconfined"])
+        );
+        assert!(argv.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
+        assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_ADMIN"]));
+        assert!(!argv.windows(2).any(|w| w == ["--user", "0:0"]));
+        assert!(!argv.iter().any(|a| a == "seccomp=unconfined"));
         assert!(fs::remove_dir_all(&root).is_ok());
     }
 

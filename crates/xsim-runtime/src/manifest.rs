@@ -28,6 +28,10 @@ pub const DEFAULT_CONTAINER_SHM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_CONTAINER_PIDS_LIMIT: u32 = 8_192;
 /// Default cgroup block-I/O relative weight (`10..=1000`).
 pub const DEFAULT_CONTAINER_BLKIO_WEIGHT: u16 = 500;
+/// Default soft/hard `RLIMIT_NOFILE` passed to Docker (`Darling` `mldr` scales sockets up to `16384`).
+pub const DEFAULT_CONTAINER_NOFILE_LIMIT: u64 = 65_536;
+/// Minimum valid `RLIMIT_NOFILE` override (`Darling` `socket_bitmap` cap).
+pub const MIN_CONTAINER_NOFILE_LIMIT: u64 = 16_384;
 /// Minimum valid memory ceiling (`256 MiB`).
 const MIN_CONTAINER_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -394,10 +398,10 @@ impl ContainerIsolationProfile {
     /// Construct ADR-0002-aligned defaults for `engine` using explicit `identity`.
     ///
     /// Keeps `no_new_privileges: false` so setuid `/usr/bin/darling` (`chmod 4755`) can establish
-    /// Darling namespaces while `--cap-drop ALL` + scoped minimal capabilities (`SYS_CHROOT` for
-    /// `setns(CLONE_NEWNS)`, `SYS_PTRACE`, `SYS_NICE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`,
-    /// `SETGID`, plus `SYS_ADMIN` on `Podman` rootless userns) maintain least privilege without
-    /// disabling seccomp/MAC.
+    /// Darling namespaces while `--cap-drop ALL` + scoped minimal capabilities (`SYS_ADMIN` for
+    /// `unshare(CLONE_NEWUTS)`/`overlay`/`/dev/shm`, `SYS_CHROOT` for `setns(CLONE_NEWNS)`,
+    /// `SYS_PTRACE`, `SYS_NICE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID`) and
+    /// `AppArmorUnconfined` on Docker maintain least privilege without disabling seccomp.
     #[must_use]
     pub fn for_engine_with_uid(engine: ContainerEngine, identity: ContainerUidGid) -> Self {
         match engine {
@@ -426,6 +430,7 @@ impl ContainerIsolationProfile {
                 userns: PodmanUsernsMode::EngineDefault,
                 drop_all_caps: true,
                 added_caps: vec![
+                    "SYS_ADMIN".to_owned(),
                     "SYS_CHROOT".to_owned(),
                     "SYS_PTRACE".to_owned(),
                     "SYS_NICE".to_owned(),
@@ -438,7 +443,7 @@ impl ContainerIsolationProfile {
                 fuse_device: true,
                 no_new_privileges: false,
                 seccomp: ContainerSeccompPosture::EngineDefault,
-                mac: MacPosture::EngineDefault,
+                mac: MacPosture::AppArmorUnconfined,
             },
         }
     }
@@ -523,6 +528,8 @@ pub struct ContainerResourceCaps {
     #[serde(default)]
     pub blkio_weight: Option<u16>,
     #[serde(default)]
+    pub nofile_limit: Option<u64>,
+    #[serde(default)]
     pub cgroup_parent: Option<String>,
     #[serde(default)]
     pub io_limits: Vec<BlockIoDeviceLimit>,
@@ -538,6 +545,7 @@ impl Default for ContainerResourceCaps {
             pids_limit: DEFAULT_CONTAINER_PIDS_LIMIT,
             shm_size_bytes: DEFAULT_CONTAINER_SHM_BYTES,
             blkio_weight: Some(DEFAULT_CONTAINER_BLKIO_WEIGHT),
+            nofile_limit: None,
             cgroup_parent: None,
             io_limits: Vec::new(),
         }
@@ -607,6 +615,13 @@ impl ContainerResourceCaps {
         {
             return Err(format!("blkio_weight {w} must be within 10..=1000"));
         }
+        if let Some(nofile) = self.nofile_limit
+            && nofile < MIN_CONTAINER_NOFILE_LIMIT
+        {
+            return Err(format!(
+                "nofile_limit {nofile} below minimum {MIN_CONTAINER_NOFILE_LIMIT}"
+            ));
+        }
         if let Some(parent) = &self.cgroup_parent
             && (parent.trim().is_empty() || parent.contains(char::is_whitespace))
         {
@@ -656,6 +671,9 @@ impl ContainerLaunchOptions {
         let mut resources = ContainerResourceCaps::default().with_memory(memory, reservation);
         if engine == ContainerEngine::Podman && !io_controller {
             resources.blkio_weight = None;
+        }
+        if engine == ContainerEngine::Docker {
+            resources.nofile_limit = Some(DEFAULT_CONTAINER_NOFILE_LIMIT);
         }
         Self {
             isolation: ContainerIsolationProfile::for_engine(engine),
@@ -1439,6 +1457,10 @@ fn push_resource_cap_flags(argv: &mut Vec<String>, res: &ContainerResourceCaps) 
         argv.push("--blkio-weight".to_owned());
         argv.push(weight.to_string());
     }
+    if let Some(nofile) = res.nofile_limit {
+        argv.push("--ulimit".to_owned());
+        argv.push(format!("nofile={nofile}:{nofile}"));
+    }
     if let Some(parent) = &res.cgroup_parent {
         argv.push("--cgroup-parent".to_owned());
         argv.push(parent.clone());
@@ -1745,15 +1767,44 @@ mod tests {
             current_cgroup_has_io_controller()
         );
         assert!(
-            !docker_argv
+            docker_argv
                 .windows(2)
                 .any(|w| w == ["--cap-add", "SYS_ADMIN"])
+        );
+        assert!(
+            docker_argv
+                .windows(2)
+                .any(|w| w == ["--security-opt", "apparmor=unconfined"])
         );
         assert!(
             podman_argv
                 .windows(2)
                 .any(|w| w == ["--cap-add", "SYS_ADMIN"])
         );
+    }
+
+    #[test]
+    fn sets_docker_nofile_ulimit_and_leaves_podman_unset() {
+        let docker_opts = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
+        assert_eq!(
+            docker_opts.resources.nofile_limit,
+            Some(DEFAULT_CONTAINER_NOFILE_LIMIT)
+        );
+        let (_, docker_argv) = sample_launch(ContainerEngine::Docker)
+            .to_detached_run_argv_with_options(&docker_opts)
+            .unwrap();
+        assert!(
+            docker_argv
+                .windows(2)
+                .any(|w| w == ["--ulimit", "nofile=65536:65536"])
+        );
+
+        let podman_opts = ContainerLaunchOptions::for_engine(ContainerEngine::Podman);
+        assert_eq!(podman_opts.resources.nofile_limit, None);
+        let (_, podman_argv) = sample_launch(ContainerEngine::Podman)
+            .to_detached_run_argv_with_options(&podman_opts)
+            .unwrap();
+        assert!(!podman_argv.iter().any(|a| a == "--ulimit"));
     }
 
     #[test]
@@ -1879,6 +1930,10 @@ mod tests {
             },
             ContainerResourceCaps {
                 blkio_weight: Some(5),
+                ..Default::default()
+            },
+            ContainerResourceCaps {
+                nofile_limit: Some(1024),
                 ..Default::default()
             },
             ContainerResourceCaps {

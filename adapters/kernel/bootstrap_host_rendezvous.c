@@ -41,11 +41,11 @@ static int verify_identity(unsigned euid, const struct registrar_identity *befor
     uint32_t token[8] = {0}, count = 8;
     int audit_error = task_info(mach_task_self_, 15, token, &count);
     int okay = bytes == 64 && value.pid == (unsigned)getpid() &&
-        getuid() == 0 && (unsigned)geteuid() == euid && value.ruid == 0 &&
+        (unsigned)getuid() == before->ruid && (unsigned)geteuid() == euid && value.ruid == before->ruid &&
         value.uid == euid && value.suid == before->suid &&
         value.gid == before->gid && value.rgid == before->rgid && value.sgid == before->sgid &&
         !audit_error && count == 8 && token[1] == euid && token[2] == before->gid &&
-        token[3] == 0 && token[4] == before->rgid && token[5] == (unsigned)getpid() && token[7];
+        token[3] == before->ruid && token[4] == before->rgid && token[5] == (unsigned)getpid() && token[7];
     printf("registrar_identity expected_euid=%u proc_bytes=%d ruid=%u euid=%u suid=%u "
            "rgid=%u egid=%u sgid=%u verified=%d\n", euid, bytes,
            value.ruid, value.uid, value.suid, value.rgid, value.gid, value.sgid, okay);
@@ -66,14 +66,20 @@ int main(int argc, char **argv)
     int unregister = !strcmp(argv[1], "unregister") || !strcmp(argv[1], "unregister-parent");
     int parent_only = !strcmp(argv[1], "register-parent") || !strcmp(argv[1], "unregister-parent");
     if (!unregister && strcmp(argv[1], "register") && strcmp(argv[1], "register-parent")) return 64;
-    if (getuid() || geteuid()) return 77;
     const char *requested_euid = getenv("XSIM_BOOTSTRAP_REGISTRAR_EUID");
     int nonroot_registrar = requested_euid && !strcmp(requested_euid, "1000");
     if (requested_euid && !nonroot_registrar && strcmp(requested_euid, "0")) return 64;
+    int started_root = !getuid() && !geteuid();
+    int started_nonroot = nonroot_registrar && getuid() == 1000 && geteuid() == 1000;
+    if (!started_root && !started_nonroot) return 77;
     struct registrar_identity before = {0};
+    unsigned expected_start = started_nonroot ? 1000u : 0u;
     if (nonroot_registrar &&
         (proc_pidinfo(getpid(), 13, 1, &before, sizeof(before)) != 64 ||
-         before.pid != (unsigned)getpid() || before.ruid || before.uid || before.suid)) return 77;
+         before.pid != (unsigned)getpid() ||
+         before.ruid != expected_start ||
+         before.uid != expected_start ||
+         before.suid != expected_start)) return 77;
     alarm(120);
     int failed = 0, registered[4] = {0};
     int changed_euid = 0;
@@ -128,11 +134,17 @@ int main(int argc, char **argv)
     /* Retain the genuine root host rights before selecting the original
      * child's actual credential for its unchanged endpoint policy. */
     if (nonroot_registrar) {
-        error = seteuid(1000);
-        changed_euid = geteuid() != 0;
-        printf("registrar_credential select_result=%d errno=%d uid=%d euid=%d\n",
-               error, *__error(), getuid(), geteuid());
-        if (error || !verify_identity(1000, &before)) { failed = 1; goto cleanup; }
+        if (started_nonroot) {
+            printf("registrar_credential select_result=0 errno=0 uid=%d euid=%d already_nonroot=1\n",
+                   getuid(), geteuid());
+            if (!verify_identity(1000u, &before)) { failed = 1; goto cleanup; }
+        } else {
+            error = seteuid(1000);
+            changed_euid = geteuid() != 0;
+            printf("registrar_credential select_result=%d errno=%d uid=%d euid=%d\n",
+                   error, *__error(), getuid(), geteuid());
+            if (error || !verify_identity(1000u, &before)) { failed = 1; goto cleanup; }
+        }
     }
     for (unsigned i = 0; i < (parent_only ? 1u : 4u); ++i) {
         uint32_t found = 0;
