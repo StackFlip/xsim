@@ -2201,6 +2201,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "xsim-core",
  "xsim-runtime",
  "xsim-serve",
