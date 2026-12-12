@@ -1281,6 +1281,7 @@ def _shm_has_full_wallpaper(
 
 
 DEFERRED_WALLPAPER_SETTLE_DELAY_S = 0.5
+DEFERRED_NO_WALLPAPER_FALLBACK_S = 25.0
 
 
 def _should_trigger_deferred_jobs(
@@ -1300,7 +1301,7 @@ def _should_trigger_deferred_jobs(
         return True
     if wallpaper_seen_at is not None and (now_mono - wallpaper_seen_at) >= DEFERRED_WALLPAPER_SETTLE_DELAY_S:
         return True
-    return (now_mono - home_seen_at) >= 90.0
+    return (now_mono - home_seen_at) >= DEFERRED_NO_WALLPAPER_FALLBACK_S
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -671,13 +671,22 @@ class RuntimeUnitTests(unittest.TestCase):
                     now_mono=12.0 + in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S,
                 )
             )
+            self.assertFalse(
+                in_container_boot._should_trigger_deferred_jobs(
+                    boot_profile="full",
+                    home_ready_exists=False,
+                    home_seen_at=10.0,
+                    wallpaper_seen_at=None,
+                    now_mono=10.0 + in_container_boot.DEFERRED_NO_WALLPAPER_FALLBACK_S - 1.0,
+                )
+            )
             self.assertTrue(
                 in_container_boot._should_trigger_deferred_jobs(
                     boot_profile="full",
                     home_ready_exists=False,
                     home_seen_at=10.0,
                     wallpaper_seen_at=None,
-                    now_mono=100.0,
+                    now_mono=10.0 + in_container_boot.DEFERRED_NO_WALLPAPER_FALLBACK_S,
                 )
             )
             self.assertTrue(

@@ -8,6 +8,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
+#import <limits.h>
 #import <mach/mach.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -858,6 +859,102 @@ static void print_json_string(const char *s) {
     putchar('"');
 }
 
+static CFStringRef copy_frontmost_via_display_layout(void) {
+    if (!load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices")) {
+        return NULL;
+    }
+    Class cfgCls = objc_getClass("FBSDisplayLayoutMonitorConfiguration");
+    Class monCls = objc_getClass("FBSDisplayLayoutMonitor");
+    SEL cfgSel = sel_registerName("configurationForDefaultMainDisplayMonitor");
+    SEL monSel = sel_registerName("monitorWithConfiguration:");
+    SEL setHandlerSel = sel_registerName("setTransitionHandler:");
+    SEL curLayoutSel = sel_registerName("currentLayout");
+    SEL invSel = sel_registerName("invalidate");
+    if (!cfgCls || !monCls ||
+        ![cfgCls respondsToSelector:cfgSel] ||
+        ![monCls respondsToSelector:monSel]) {
+        return NULL;
+    }
+    id cfg = ((id(*)(Class, SEL))objc_msgSend)(cfgCls, cfgSel);
+    if (!cfg) {
+        return NULL;
+    }
+
+    __block id capturedLayout = nil;
+    NSLock *lock = [[NSLock alloc] init];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    if ([cfg respondsToSelector:setHandlerSel]) {
+        void (^handler)(id, id, id) = ^(id monitorObj, id layoutObj, id ctxObj) {
+            (void)monitorObj;
+            (void)ctxObj;
+            if (layoutObj) {
+                [lock lock];
+                if (!capturedLayout) {
+                    capturedLayout = layoutObj;
+                }
+                [lock unlock];
+                dispatch_semaphore_signal(sem);
+            }
+        };
+        ((void(*)(id, SEL, id))objc_msgSend)(cfg, setHandlerSel, handler);
+    }
+
+    id monitor = ((id(*)(Class, SEL, id))objc_msgSend)(monCls, monSel, cfg);
+    if (!monitor) {
+        return NULL;
+    }
+
+    id layout = [monitor respondsToSelector:curLayoutSel]
+        ? ((id(*)(id, SEL))objc_msgSend)(monitor, curLayoutSel)
+        : nil;
+    if (!layout) {
+        (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
+        [lock lock];
+        layout = capturedLayout;
+        [lock unlock];
+        if (!layout && [monitor respondsToSelector:curLayoutSel]) {
+            layout = ((id(*)(id, SEL))objc_msgSend)(monitor, curLayoutSel);
+        }
+    }
+
+    NSString *best = nil;
+    if (layout) {
+        SEL elemsSel = sel_registerName("elements");
+        SEL isAppSel = sel_registerName("isUIApplicationElement");
+        SEL bidSel = sel_registerName("bundleIdentifier");
+        SEL levelSel = sel_registerName("level");
+        NSArray *elems = [layout respondsToSelector:elemsSel]
+            ? ((id(*)(id, SEL))objc_msgSend)(layout, elemsSel)
+            : nil;
+        long bestLevel = LONG_MIN;
+        for (id el in elems) {
+            if (![el respondsToSelector:isAppSel] ||
+                !((BOOL(*)(id, SEL))objc_msgSend)(el, isAppSel)) {
+                continue;
+            }
+            NSString *elBid = [el respondsToSelector:bidSel]
+                ? ((id(*)(id, SEL))objc_msgSend)(el, bidSel)
+                : nil;
+            if (!elBid || elBid.length == 0 ||
+                [elBid isEqualToString:@"com.apple.springboard"]) {
+                continue;
+            }
+            long lvl = [el respondsToSelector:levelSel]
+                ? ((long(*)(id, SEL))objc_msgSend)(el, levelSel)
+                : 0;
+            if (!best || lvl >= bestLevel) {
+                bestLevel = lvl;
+                best = elBid;
+            }
+        }
+    }
+
+    if ([monitor respondsToSelector:invSel]) {
+        ((void(*)(id, SEL))objc_msgSend)(monitor, invSel);
+    }
+    return best ? (__bridge_retained CFStringRef)best : NULL;
+}
+
 static int cmd_frontmost(void) {
     typedef CFStringRef (*FrontFn)(void);
     typedef Boolean (*PidFn)(CFStringRef, int *);
@@ -877,7 +974,10 @@ static int cmd_frontmost(void) {
         fprintf(stderr, "frontmost: SpringBoard IPC port is unreachable\n");
         return 1;
     }
-    CFStringRef front = frontFn();
+    CFStringRef front = copy_frontmost_via_display_layout();
+    if (!front) {
+        front = frontFn();
+    }
     if (!front || CFStringGetLength(front) == 0) {
         if (front) CFRelease(front);
         printf("{\"bundleId\":null}\n");
@@ -887,6 +987,21 @@ static int cmd_frontmost(void) {
     const char *bid = [(__bridge NSString *)front UTF8String];
     int pid = 0;
     BOOL havePid = pidFn && pidFn(front, &pid) && pid > 0;
+    if (!havePid) {
+        Class sysCls = objc_getClass("FBSSystemService");
+        SEL shSel = sel_registerName("sharedService");
+        SEL pidSel = sel_registerName("pidForApplication:");
+        if (sysCls && [sysCls respondsToSelector:shSel]) {
+            id svc = ((id(*)(Class, SEL))objc_msgSend)(sysCls, shSel);
+            if (svc && [svc respondsToSelector:pidSel]) {
+                int p2 = ((int(*)(id, SEL, id))objc_msgSend)(svc, pidSel, (__bridge NSString *)front);
+                if (p2 > 0) {
+                    pid = p2;
+                    havePid = YES;
+                }
+            }
+        }
+    }
     printf("{\"bundleId\":");
     print_json_string(bid ? bid : "");
     if (havePid) {
@@ -1246,15 +1361,16 @@ static int cmd_privacy_location(const char *action, const char *service, const c
     if (![cls respondsToSelector:readBack]) {
         return 0;
     }
+    int lastNow = -1;
     for (int i = 0; i < 20; ++i) {
-        int now = ((int(*)(Class, SEL, id))objc_msgSend)(cls, readBack, bid);
-        if (now == status) {
+        lastNow = ((int(*)(Class, SEL, id))objc_msgSend)(cls, readBack, bid);
+        if (lastNow == status) {
             return 0;
         }
         usleep(50 * 1000);
     }
-    fprintf(stderr, "privacy: locationd did not apply %s %s for `%s` (unreachable or refused)\n",
-            action, service, bid_or_null);
+    fprintf(stderr, "privacy: locationd did not apply %s %s for `%s` (want=%d got=%d)\n",
+            action, service, bid_or_null, status, lastNow);
     return 1;
 }
 
