@@ -1349,8 +1349,9 @@ static int cmd_privacy_location(const char *action, const char *service, const c
     SEL byType = sel_registerName("setAuthorizationStatusByType:forBundleIdentifier:");
     SEL legacy = sel_registerName("setAuthorizationStatus:forBundleIdentifier:");
     NSString *bid = [NSString stringWithUTF8String:bid_or_null];
+    BOOL setOk = YES;
     if (cls && [cls respondsToSelector:byType]) {
-        ((void(*)(Class, SEL, int, id))objc_msgSend)(cls, byType, status, bid);
+        setOk = ((BOOL(*)(Class, SEL, int, id))objc_msgSend)(cls, byType, status, bid);
     } else if (cls && [cls respondsToSelector:legacy]) {
         ((void(*)(Class, SEL, BOOL, id))objc_msgSend)(cls, legacy, status == 3 || status == 4, bid);
     } else {
@@ -1359,7 +1360,7 @@ static int cmd_privacy_location(const char *action, const char *service, const c
     }
     SEL readBack = sel_registerName("authorizationStatusForBundleIdentifier:");
     if (![cls respondsToSelector:readBack]) {
-        return 0;
+        return setOk ? 0 : 1;
     }
     int lastNow = -1;
     for (int i = 0; i < 20; ++i) {
@@ -1369,8 +1370,8 @@ static int cmd_privacy_location(const char *action, const char *service, const c
         }
         usleep(50 * 1000);
     }
-    fprintf(stderr, "privacy: locationd did not apply %s %s for `%s` (want=%d got=%d)\n",
-            action, service, bid_or_null, status, lastNow);
+    fprintf(stderr, "privacy: locationd did not apply %s %s for `%s` (setOk=%d want=%d got=%d)\n",
+            action, service, bid_or_null, (int)setOk, status, lastNow);
     return 1;
 }
 
