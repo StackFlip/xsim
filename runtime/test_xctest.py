@@ -716,6 +716,22 @@ esac
                 child.wait()
 
             log = root / "host.stderr.log"
+            mldr = root / "mldr"
+            mldr.symlink_to(sys.executable)
+            log.write_text("Test Suite 'All tests' started at 2026.\n", encoding="utf-8")
+            mldr_child = subprocess.Popen([str(mldr), "-c", "import time; time.sleep(0.35)", str(exe)])
+            try:
+                waited = subprocess.run(
+                    [sys.executable, "-I", "-c", xctest_runner._HOSTED_WAIT_SCRIPT, "exit", str(app), "5", str(log)],
+                    capture_output=True,
+                    timeout=5,
+                )
+                self.assertEqual(waited.returncode, 0)
+                self.assertIsNotNone(mldr_child.poll())
+            finally:
+                mldr_child.kill()
+                mldr_child.wait()
+
             log.write_text("Test Suite 'All tests' passed at 2026.\n", encoding="utf-8")
             t0 = time.monotonic()
             fast = subprocess.run(

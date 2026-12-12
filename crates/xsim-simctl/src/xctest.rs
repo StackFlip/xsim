@@ -1079,21 +1079,33 @@ from pathlib import Path
 mode, needle, secs, *logs = sys.argv[1:]
 me, pre = os.getpid(), needle.rstrip("/") + "/"
 alt = needle if needle.startswith("/Volumes/SystemRoot") else "/Volumes/SystemRoot" + needle
+markers = (
+    "Test Suite 'All tests' passed",
+    "Test Suite 'All tests' failed",
+    "Test Suite 'Selected tests' passed",
+    "Test Suite 'Selected tests' failed",
+    "Executed ",
+)
 def alive():
     for p in Path("/proc").iterdir():
-        if p.name.isdigit() and int(p.name) != me:
-            try:
-                argv0 = (p / "cmdline").read_bytes().split(b"\0", 1)[0].decode("utf-8", "replace")
-            except OSError:
+        if not p.name.isdigit() or int(p.name) == me:
+            continue
+        try:
+            args = [a.decode("utf-8", "replace") for a in (p / "cmdline").read_bytes().split(b"\0") if a]
+            if not args or Path(args[0]).name.startswith("python"):
                 continue
-            if pre in argv0 or argv0 in (needle, alt):
+            if any(pre in a or a in (needle, alt) for a in args):
                 return True
+            if pre in (p / "maps").read_text("utf-8", "replace"):
+                return True
+        except OSError:
+            continue
     return False
 def done():
     for lp in logs:
         try:
             txt = Path(lp).read_text("utf-8", "replace")
-            if "Test Suite '" in txt or "Executed " in txt:
+            if any(m in txt for m in markers):
                 return True
         except OSError:
             pass
