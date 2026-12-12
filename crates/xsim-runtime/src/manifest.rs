@@ -58,6 +58,24 @@ pub fn detect_host_total_memory_bytes() -> Option<u64> {
     parse_proc_meminfo_total_bytes(&text)
 }
 
+/// Query the logical CPUs available to this process.
+#[must_use]
+pub fn detect_host_cpu_count() -> Option<u32> {
+    std::thread::available_parallelism()
+        .ok()
+        .and_then(|n| u32::try_from(n.get()).ok())
+}
+
+/// Leave one or two CPUs for host services and cap each device at 12 CPUs.
+#[must_use]
+pub fn adaptive_container_cpu_millicores(host_cpus: Option<u32>) -> u32 {
+    match host_cpus {
+        None | Some(0..=4) => DEFAULT_CONTAINER_CPU_MILLICORES,
+        Some(c @ 5..=7) => (c - 1) * 1_000,
+        Some(c) => (c - 2).clamp(6, 12) * 1_000,
+    }
+}
+
 /// Pick `(memory_limit, memory_reservation)` bytes for one device container from host RAM.
 ///
 /// `>= 16 GiB` gets `(8, 6)` GiB, `12..16 GiB` gets `(6, 4)`, `8..12 GiB` gets `(4, 3)`, and
@@ -553,6 +571,13 @@ impl Default for ContainerResourceCaps {
 }
 
 impl ContainerResourceCaps {
+    /// Return caps with an explicit CPU quota in millicores.
+    #[must_use]
+    pub fn with_cpus_millicores(mut self, cpus_millicores: u32) -> Self {
+        self.cpus_millicores = cpus_millicores;
+        self
+    }
+
     /// Return caps with `memory_bytes`, swap pinned equal (no swap), and `reservation` applied.
     #[must_use]
     pub fn with_memory(mut self, memory_bytes: u64, reservation_bytes: u64) -> Self {
@@ -646,10 +671,11 @@ impl ContainerLaunchOptions {
     /// whether the caller's Linux cgroup delegates the `io`/`blkio` controller.
     #[must_use]
     pub fn for_engine(engine: ContainerEngine) -> Self {
-        Self::for_engine_with_host_specs(
+        Self::for_engine_with_host_resources(
             engine,
             current_cgroup_has_io_controller(),
             detect_host_total_memory_bytes(),
+            detect_host_cpu_count(),
         )
     }
 
@@ -657,7 +683,7 @@ impl ContainerLaunchOptions {
     /// deterministic low-RAM fallback memory caps (`4 GiB` / `3 GiB`).
     #[must_use]
     pub fn for_engine_with_io_controller(engine: ContainerEngine, io_controller: bool) -> Self {
-        Self::for_engine_with_host_specs(engine, io_controller, None)
+        Self::for_engine_with_host_resources(engine, io_controller, None, None)
     }
 
     /// Construct default options from explicit host `io` delegation and total RAM knowledge.
@@ -667,8 +693,21 @@ impl ContainerLaunchOptions {
         io_controller: bool,
         host_total_ram: Option<u64>,
     ) -> Self {
+        Self::for_engine_with_host_resources(engine, io_controller, host_total_ram, None)
+    }
+
+    /// Size the container from explicit host I/O delegation, RAM and CPU availability.
+    #[must_use]
+    pub fn for_engine_with_host_resources(
+        engine: ContainerEngine,
+        io_controller: bool,
+        host_total_ram: Option<u64>,
+        host_cpus: Option<u32>,
+    ) -> Self {
         let (memory, reservation) = adaptive_container_memory_caps(host_total_ram);
-        let mut resources = ContainerResourceCaps::default().with_memory(memory, reservation);
+        let mut resources = ContainerResourceCaps::default()
+            .with_memory(memory, reservation)
+            .with_cpus_millicores(adaptive_container_cpu_millicores(host_cpus));
         if engine == ContainerEngine::Podman && !io_controller {
             resources.blkio_weight = None;
         }
@@ -1700,7 +1739,11 @@ mod tests {
         assert!(argv.windows(2).any(|w| w == ["--device", "/dev/fuse"]));
         assert!(argv.windows(2).any(|w| w == ["--shm-size", "2g"]));
         assert!(argv.windows(2).any(|w| w == ["--pids-limit", "8192"]));
-        assert!(argv.windows(2).any(|w| w == ["--cpus", "4.000"]));
+        let cpus = adaptive_container_cpu_millicores(detect_host_cpu_count()) / 1_000;
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--cpus", &format!("{cpus}.000")])
+        );
         let memory = ContainerLaunchOptions::for_engine(ContainerEngine::Podman)
             .resources
             .memory_bytes;
@@ -2189,6 +2232,49 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_cpu_quota_reserves_host_capacity_and_caps_large_hosts() {
+        for (host, expected) in [
+            (None, 4_000),
+            (Some(0), 4_000),
+            (Some(2), 4_000),
+            (Some(4), 4_000),
+            (Some(5), 4_000),
+            (Some(6), 5_000),
+            (Some(7), 6_000),
+            (Some(8), 6_000),
+            (Some(12), 10_000),
+            (Some(14), 12_000),
+            (Some(32), 12_000),
+            (Some(u32::MAX), 12_000),
+        ] {
+            assert_eq!(
+                adaptive_container_cpu_millicores(host),
+                expected,
+                "{host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn both_engines_apply_host_cpu_and_memory_caps() {
+        for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
+            let opts = ContainerLaunchOptions::for_engine_with_host_resources(
+                engine,
+                false,
+                Some(16 * GIB),
+                Some(12),
+            );
+            assert_eq!(opts.resources.cpus_millicores, 10_000);
+            assert_eq!(opts.resources.memory_bytes, 8 * GIB);
+            assert_eq!(opts.resources.memory_reservation_bytes, Some(6 * GIB));
+            let (_, argv) = sample_launch(engine)
+                .to_detached_run_argv_with_options(&opts)
+                .unwrap();
+            assert!(argv.windows(2).any(|w| w == ["--cpus", "10.000"]));
+        }
+    }
+
+    #[test]
     fn launch_options_apply_host_specs_to_cgroup_flags() {
         let big = ContainerLaunchOptions::for_engine_with_host_specs(
             ContainerEngine::Docker,
@@ -2196,6 +2282,10 @@ mod tests {
             Some(32 * GIB),
         );
         assert_eq!(big.resources.memory_bytes, 8 * GIB);
+        assert_eq!(
+            big.resources.cpus_millicores,
+            DEFAULT_CONTAINER_CPU_MILLICORES
+        );
         assert_eq!(big.resources.memory_swap_bytes, Some(8 * GIB));
         assert_eq!(big.resources.memory_reservation_bytes, Some(6 * GIB));
         let (_, argv) = sample_launch(ContainerEngine::Docker)
@@ -2208,6 +2298,10 @@ mod tests {
         );
         let fallback =
             ContainerLaunchOptions::for_engine_with_io_controller(ContainerEngine::Docker, true);
+        assert_eq!(
+            fallback.resources.cpus_millicores,
+            DEFAULT_CONTAINER_CPU_MILLICORES
+        );
         assert_eq!(
             fallback.resources.memory_bytes,
             DEFAULT_CONTAINER_MEMORY_BYTES

@@ -633,6 +633,30 @@ fn finalize_boot_session(
     Ok(record)
 }
 
+/// Add owner `rwx` (`0o700`) to directories under `root` without following symlinks so
+/// non-root cleanup can unlink read-only (`0o555`) trees such as `PosterKit` staging dirs.
+pub(crate) fn make_dirs_writable_recursive(root: &Path) {
+    let Ok(meta) = fs::symlink_metadata(root) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if (mode & 0o700) != 0o700 {
+        drop(fs::set_permissions(
+            root,
+            fs::Permissions::from_mode(mode | 0o700),
+        ));
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        make_dirs_writable_recursive(&entry.path());
+    }
+}
+
 /// Remove a directory tree, retrying inside Podman's subuid namespace when needed.
 ///
 /// # Errors
@@ -644,6 +668,10 @@ pub fn remove_dir_tree(path: &Path, engine: ContainerEngine) -> Result<(), Strin
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(err) => {
+            make_dirs_writable_recursive(path);
+            if fs::remove_dir_all(path).is_ok() {
+                return Ok(());
+            }
             if engine == ContainerEngine::Podman {
                 run_status_best_effort(
                     Command::new("podman")
@@ -964,6 +992,42 @@ fn container_memory_override(env_vars: &BTreeMap<String, String>) -> Result<Opti
         .and_then(|mb| mb.checked_mul(1024 * 1024))
         .map(Some)
         .ok_or_else(|| format!("invalid XSIM_CONTAINER_MEMORY_MB `{raw}`"))
+}
+
+/// Parse a decimal CPU count at millicore precision without rounding.
+fn container_cpus_override(env_vars: &BTreeMap<String, String>) -> Result<Option<u32>, String> {
+    let Some(raw) = env_vars.get("XSIM_CONTAINER_CPUS") else {
+        return Ok(None);
+    };
+    let invalid = || {
+        format!(
+            "invalid XSIM_CONTAINER_CPUS `{raw}`: expected 0.100 to 256.000 CPUs with up to 3 decimal places"
+        )
+    };
+    let parse_digits = |digits: &str| {
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        digits.parse::<u32>().map_err(|_| invalid())
+    };
+    let value = raw.trim();
+    let (whole, millis) = if let Some((whole, fraction)) = value.split_once('.') {
+        let scale = match fraction.len() {
+            1 => 100,
+            2 => 10,
+            3 => 1,
+            _ => return Err(invalid()),
+        };
+        (whole, parse_digits(fraction)? * scale)
+    } else {
+        (value, 0)
+    };
+    parse_digits(whole)?
+        .checked_mul(1_000)
+        .and_then(|n| n.checked_add(millis))
+        .filter(|n| (100..=256_000).contains(n))
+        .map(Some)
+        .ok_or_else(invalid)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1682,6 +1746,9 @@ fn build_detached_run_argv(
     let mut opts = ContainerLaunchOptions::for_engine(engine);
     if let Some(memory) = container_memory_override(env_vars)? {
         opts.resources = opts.resources.clone().with_memory_limit(memory);
+    }
+    if let Some(millicores) = container_cpus_override(env_vars)? {
+        opts.resources = opts.resources.clone().with_cpus_millicores(millicores);
     }
     let seccomp_path = write_seccomp_profile(&layout.session_dir)?;
     opts.isolation.seccomp = ContainerSeccompPosture::CustomProfile(seccomp_path);
@@ -3885,6 +3952,71 @@ mod tests {
                 .contains("XSIM_CONTAINER_MEMORY_BYTES")
         );
         assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn detached_run_emits_cpu_overrides_in_millicores() {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-cpus-{}", now_nanos()));
+        let udid = "44444444-5555-4666-8777-888888888888";
+        let (paths, runtime, _device) = make_synthetic_boot_inputs(&root, udid);
+        let layout = device_layout(&paths, udid);
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        let build = |raw: &str| {
+            let env = BTreeMap::from([
+                ("XSIM_CONTAINER_CPUS".to_owned(), raw.to_owned()),
+                ("XSIM_HOST_TZ".to_owned(), "UTC".to_owned()),
+            ]);
+            build_detached_run_argv(
+                &layout,
+                &runtime,
+                udid,
+                "sim-test",
+                &root.join("sock"),
+                &layout.session_dir.join("in_container_boot.py"),
+                ContainerEngine::Docker,
+                &env,
+            )
+        };
+        for (raw, expected) in [
+            ("10", "10.000"),
+            ("4.5", "4.500"),
+            ("0.25", "0.250"),
+            ("0.100", "0.100"),
+            (" 1.001 ", "1.001"),
+            ("256", "256.000"),
+        ] {
+            let (_, argv) = build(raw).unwrap();
+            assert!(argv.windows(2).any(|w| w == ["--cpus", expected]), "{raw}");
+        }
+        assert!(build("0.099").unwrap_err().contains("XSIM_CONTAINER_CPUS"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cpu_override_rejects_invalid_or_out_of_range_counts() {
+        assert_eq!(container_cpus_override(&BTreeMap::new()), Ok(None));
+        for raw in [
+            "",
+            " ",
+            "lots",
+            "1e2",
+            "-1",
+            "+2",
+            "4.",
+            "1.2.3",
+            "0.1234",
+            "0",
+            "0.099",
+            "256.001",
+            "257",
+            "4294967.296",
+            "4294968",
+            "4294967296",
+        ] {
+            let env = BTreeMap::from([("XSIM_CONTAINER_CPUS".to_owned(), raw.to_owned())]);
+            let error = container_cpus_override(&env).unwrap_err();
+            assert!(error.contains("XSIM_CONTAINER_CPUS"), "{raw}");
+        }
     }
 
     #[test]

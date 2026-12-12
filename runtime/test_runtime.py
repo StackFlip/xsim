@@ -672,6 +672,16 @@ class RuntimeUnitTests(unittest.TestCase):
                     now_mono=12.0 + in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S - 0.1,
                 )
             )
+            self.assertFalse(
+                in_container_boot._should_trigger_deferred_jobs(
+                    boot_profile="full",
+                    home_ready_exists=False,
+                    home_seen_at=10.0,
+                    wallpaper_seen_at=12.0,
+                    now_mono=12.0 + in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S,
+                    migration_ready=False,
+                )
+            )
             self.assertTrue(
                 in_container_boot._should_trigger_deferred_jobs(
                     boot_profile="full",
@@ -679,6 +689,17 @@ class RuntimeUnitTests(unittest.TestCase):
                     home_seen_at=10.0,
                     wallpaper_seen_at=12.0,
                     now_mono=12.0 + in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S,
+                    migration_ready=True,
+                )
+            )
+            self.assertTrue(
+                in_container_boot._should_trigger_deferred_jobs(
+                    boot_profile="full",
+                    home_ready_exists=False,
+                    home_seen_at=10.0,
+                    wallpaper_seen_at=12.0,
+                    now_mono=10.0 + in_container_boot.DEFERRED_NO_WALLPAPER_FALLBACK_S,
+                    migration_ready=False,
                 )
             )
             self.assertFalse(
@@ -866,7 +887,9 @@ class RuntimeUnitTests(unittest.TestCase):
             sb_audio = plistlib.loads((sess_audio / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
             sb_insert = sb_audio["EnvironmentVariables"]["DYLD_INSERT_LIBRARIES"]
             self.assertTrue(sb_insert.startswith(f"{audio_sim_inject}:"))
-            self.assertTrue(sb_insert.endswith("/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/XsimAudioHostSim.dylib"))
+            self.assertTrue(
+                sb_insert.endswith("/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/XsimAudioHostSim.dylib")
+            )
             spawn_env_audio = json.loads((sess_audio / "spawn-env.json").read_text())
             self.assertTrue(
                 str(spawn_env_audio["audio_dylib_darwin"]).endswith(
@@ -891,9 +914,14 @@ class RuntimeUnitTests(unittest.TestCase):
             os.chmod(nested_dir, 0o700)
             os.chmod(top_icon, 0o600)
             os.chmod(nested_icon, 0o600)
-            with mock.patch("subprocess.run") as run_mock:
+            with (
+                mock.patch("os.geteuid", return_value=0),
+                mock.patch("subprocess.run") as run_mock,
+                mock.patch("os.chown") as chown,
+            ):
                 self.assertTrue(in_container_boot.ensure_icons_cache_ownership(data_dir))
                 run_mock.assert_called_once_with(["chown", "-Rh", "240:1000", str(cache_dir)], check=True)
+                chown.assert_called_once_with(cache_dir.parent / ".xsim-icons-owned", 240, 1000)
             self.assertEqual(stat.S_IMODE(cache_dir.stat().st_mode), 0o775)
             self.assertEqual(stat.S_IMODE(nested_dir.stat().st_mode), 0o775)
             self.assertEqual(stat.S_IMODE(top_icon.stat().st_mode), 0o664)
@@ -1215,18 +1243,14 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertTrue(link.is_symlink())
                 self.assertEqual(os.readlink(link), target)
             self.assertTrue((prefix / "var/db/timezone/zoneinfo").is_symlink())
-            self.assertEqual(
-                os.readlink(prefix / "var/db/timezone/zoneinfo"), "/usr/share/zoneinfo"
-            )
+            self.assertEqual(os.readlink(prefix / "var/db/timezone/zoneinfo"), "/usr/share/zoneinfo")
             copied = prefix / "private/var/db/timezone/zoneinfo/Europe/Paris"
             self.assertEqual(copied.read_bytes(), b"TZif-Europe/Paris")
             self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o644)
             self.assertEqual(stat.S_IMODE((prefix / "private/var/db/timezone").stat().st_mode), 0o755)
             in_container_boot.stage_timezone(prefix, "Asia/Tokyo", zi)
             self.assertFalse((prefix / "private/var/db/timezone/zoneinfo/Europe").exists())
-            self.assertEqual(
-                os.readlink(prefix / "private/etc/localtime"), "/var/db/timezone/zoneinfo/Asia/Tokyo"
-            )
+            self.assertEqual(os.readlink(prefix / "private/etc/localtime"), "/var/db/timezone/zoneinfo/Asia/Tokyo")
 
     def test_host_tz_and_iosurface_diag_reach_guest_env(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1330,7 +1354,60 @@ class RuntimeUnitTests(unittest.TestCase):
         self.assertIn("org.xsim.display.indigo-input-bridge", script)
         self.assertIn("org.xsim.display.metal-sim-server", script)
         self.assertIn("/bin/launchctl load /Volumes/SystemRoot/var/lib/xsim/session/config/parent-job.plist &", script)
-        self.assertIn("for pid in $pids; do wait \"$pid\" || rc=$?; done", script)
+        self.assertIn('for pid in $pids; do wait "$pid" || rc=$?; done', script)
+
+    def test_non_root_icons_cache_skips_chown_and_warm_walk(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch("os.geteuid", return_value=1000),
+            mock.patch("os.getegid", return_value=1001),
+            mock.patch("subprocess.run") as run,
+            mock.patch("os.chown") as chown,
+        ):
+            data_dir = Path(tmp)
+            cache = data_dir / in_container_boot.ICONS_CACHE_REL
+            cache.mkdir(parents=True)
+            self.assertTrue(in_container_boot.ensure_icons_cache_ownership(data_dir))
+            self.assertTrue((cache.parent / ".xsim-icons-owned").is_file())
+            self.assertFalse((cache / ".xsim-icons-owned").exists())
+            self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o775)
+            real_stat = Path.stat
+
+            def container_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+                info = real_stat(path, follow_symlinks=follow_symlinks)
+                if path == cache:
+                    return os.stat_result((*info[:4], 1000, 1001, *info[6:]))
+                return info
+
+            with mock.patch.object(Path, "stat", container_stat), mock.patch("os.walk") as walk:
+                self.assertTrue(in_container_boot.ensure_icons_cache_ownership(data_dir))
+                walk.assert_not_called()
+                cache.chmod(0o700)
+                self.assertTrue(in_container_boot.ensure_icons_cache_ownership(data_dir))
+                walk.assert_called_once_with(cache, followlinks=False)
+            run.assert_not_called()
+            chown.assert_not_called()
+
+    def test_prefix_launchd_overrides_disables_only_iokitd(self) -> None:
+        for euid in (0, 1000):
+            with (
+                self.subTest(euid=euid),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch("os.geteuid", return_value=euid),
+            ):
+                prefix = Path(tmp)
+                (prefix / "private/etc").mkdir(parents=True)
+                (prefix / "private/etc/passwd").touch()
+                path = prefix / "private/var/db/launchd.db/com.apple.launchd/overrides.plist"
+                path.parent.mkdir(parents=True)
+                existing = {"other.job": {"Disabled": False}}
+                path.write_bytes(plistlib.dumps(existing))
+                in_container_boot.ensure_prefix_accounts(prefix)
+                expected = existing | {"org.darlinghq.iokitd": {"Disabled": True}}
+                self.assertEqual(plistlib.loads(path.read_bytes()), expected)
+                with mock.patch.object(Path, "write_bytes") as write:
+                    in_container_boot.ensure_prefix_accounts(prefix)
+                    write.assert_not_called()
 
     def test_ensure_prefix_accounts_keeps_var_real_and_migrates_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1624,9 +1701,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 info2 = prepare_runtime.build_ro_hash_index(rr, tsv, out_bin)
                 self.assertEqual(info2["sha256"], info1["sha256"])
                 raw = out_bin.read_bytes()
-                magic, ver, res, cgen, cino, cnt = struct.unpack_from(
-                    prepare_runtime.RO_HASH_INDEX_HEADER_FMT, raw, 0
-                )
+                magic, ver, res, cgen, cino, cnt = struct.unpack_from(prepare_runtime.RO_HASH_INDEX_HEADER_FMT, raw, 0)
                 self.assertEqual(magic, b"XSIMROH1")
                 self.assertEqual((ver, res, cnt), (1, 0, 1))
                 self.assertEqual(cgen.hex(), gen_hex)
@@ -1746,14 +1821,16 @@ class RuntimeUnitTests(unittest.TestCase):
             ((1024, resource.RLIM_INFINITY), (65536, resource.RLIM_INFINITY)),
         )
         for current, expected in cases:
-            with mock.patch.object(resource, "getrlimit", return_value=current), mock.patch.object(
-                resource, "setrlimit"
-            ) as setrlimit_mock:
+            with (
+                mock.patch.object(resource, "getrlimit", return_value=current),
+                mock.patch.object(resource, "setrlimit") as setrlimit_mock,
+            ):
                 in_container_boot._raise_nofile_soft_limit()
                 setrlimit_mock.assert_called_once_with(resource.RLIMIT_NOFILE, expected)
-        with mock.patch.object(resource, "getrlimit", return_value=(1048576, 1048576)), mock.patch.object(
-            resource, "setrlimit"
-        ) as setrlimit_mock:
+        with (
+            mock.patch.object(resource, "getrlimit", return_value=(1048576, 1048576)),
+            mock.patch.object(resource, "setrlimit") as setrlimit_mock,
+        ):
             in_container_boot._raise_nofile_soft_limit()
             setrlimit_mock.assert_not_called()
 

@@ -419,13 +419,10 @@ fn exec_create(
         Err(err) => return SimctlOutcome::err(1, err),
     };
     let layout = device_layout(&ctx.paths, &udid);
-    let disable_env = ctx
-        .env_vars
-        .get("XSIM_DISABLE_GOLDEN_TEMPLATE")
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
     let cloned_template = if !no_template
-        && !disable_env
-        && let Some(tpl_data) = crate::template::find_matching_template(&ctx.paths, rt)
+        && !crate::template::flag_enabled(&ctx.env_vars, "XSIM_DISABLE_GOLDEN_TEMPLATE")
+        && let Some(tpl_data) =
+            crate::template::find_matching_template_for_engine(&ctx.paths, rt, ctx.engine)
     {
         if let Err(err) = crate::template::clone_data_tree(&tpl_data, &layout.data_dir, ctx.engine)
         {
@@ -955,7 +952,18 @@ fn exec_shutdown(ctx: &SimctlContext, selector: &str, standby: bool) -> SimctlOu
     if let Err(err) = shutdown_device(&ctx.paths, record) {
         return SimctlOutcome::err(1, err);
     }
-    SimctlOutcome::ok_text(String::new())
+    let capture_engine = ContainerEngine::parse_name(&record.engine).unwrap_or(ctx.engine);
+    let mut outcome = SimctlOutcome::ok_text(String::new());
+    if let Err(err) = crate::template::maybe_auto_capture_template(
+        &ctx.paths,
+        capture_engine,
+        &dev,
+        find_device_runtime(&state.runtimes, &dev),
+        &ctx.env_vars,
+    ) {
+        outcome.stderr = format!("warning: golden template capture failed: {err}\n");
+    }
+    outcome
 }
 
 fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) -> SimctlOutcome {
@@ -1882,7 +1890,7 @@ mod tests {
         }
     }
 
-    fn capture_sample_template(ctx: &SimctlContext) {
+    fn create_migrated_device(ctx: &SimctlContext) -> String {
         let src = execute_simctl(
             &SimctlCommand::Create {
                 name: "Src".to_owned(),
@@ -1902,10 +1910,14 @@ mod tests {
             )
             .is_ok()
         );
+        src.stdout.trim().to_owned()
+    }
+
+    fn capture_sample_template(ctx: &SimctlContext) {
         let cap = execute_simctl(
             &SimctlCommand::Template {
                 action: TemplateAction::Capture {
-                    device: src.stdout.trim().to_owned(),
+                    device: create_migrated_device(ctx),
                 },
             },
             ctx,
@@ -1930,16 +1942,19 @@ mod tests {
         assert!(listed.stdout.contains("SimRuntime.iOS-26-5"));
         assert!(listed.stdout.contains("SimDeviceType.iPhone-17e"));
 
-        for (name, no_template, env_off, expect_cloned) in [
-            ("AutoClone", false, false, true),
-            ("NoFlag", true, false, false),
-            ("EnvOff", false, true, false),
+        for (name, no_template, env_off, engine, expect_cloned) in [
+            ("AutoClone", false, None, ContainerEngine::Docker, true),
+            ("NoFlag", true, None, ContainerEngine::Docker, false),
+            ("EnvOff", false, Some("1"), ContainerEngine::Docker, false),
+            ("On", false, Some("ON"), ContainerEngine::Docker, false),
+            ("Other", false, None, ContainerEngine::Podman, false),
         ] {
             let mut run_ctx = ctx.clone();
-            if env_off {
+            run_ctx.engine = engine;
+            if let Some(value) = env_off {
                 run_ctx
                     .env_vars
-                    .insert("XSIM_DISABLE_GOLDEN_TEMPLATE".to_owned(), "1".to_owned());
+                    .insert("XSIM_DISABLE_GOLDEN_TEMPLATE".to_owned(), value.to_owned());
             }
             let out = execute_simctl(
                 &SimctlCommand::Create {
@@ -1967,6 +1982,78 @@ mod tests {
         );
         assert_eq!(del.exit_code, EXIT_OK);
         assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    fn shutdown_migrated_device(ctx: &SimctlContext, root: &Path) -> SimctlOutcome {
+        let udid = create_migrated_device(ctx);
+        let layout = device_layout(&ctx.paths, &udid);
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        fs::write(layout.session_dir.join("home-ready"), b"").unwrap();
+        fs::write(
+            layout.session_dir.join("boot-phases.json"),
+            r#"{"deferred_jobs":[]}"#,
+        )
+        .unwrap();
+        let sock_dir = root.join("sock");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let pid = std::process::id();
+        let record = SessionRecord {
+            udid: udid.clone(),
+            // Exercise shutdown's best-effort stop/remove without calling an OCI engine.
+            engine: "/bin/false".to_owned(),
+            container_name: "mock-shutdown".to_owned(),
+            gpud_pid: None,
+            serve_pid: None,
+            serve_starttime: None,
+            power_pid: None,
+            container_pid: Some(pid),
+            container_starttime: crate::session::read_proc_starttime(pid),
+            cgroup_freeze_path: None,
+            standby: false,
+            socket_dir: sock_dir.clone(),
+            session_dir: layout.session_dir,
+        };
+        crate::store::save_session_record(&ctx.paths, &record).unwrap();
+        let (stop, server) = spawn_mock_serve_health(&sock_dir.join("serve.sock"));
+        let out = execute_simctl(
+            &SimctlCommand::Shutdown {
+                device: udid,
+                standby: false,
+            },
+            ctx,
+        );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        assert!(!layout.session_json.exists());
+        assert_eq!(out.exit_code, EXIT_OK, "{}", out.stderr);
+        assert_eq!(out.stdout, "");
+        assert!(out.raw_stdout.is_none());
+        out
+    }
+
+    #[test]
+    fn shutdown_auto_captures_and_keeps_capture_errors_on_stderr() {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-shutdown-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        let ctx = setup_template_exec_ctx(&root);
+        let templates = crate::template::templates_root(&ctx.paths);
+        fs::create_dir_all(&ctx.paths.state_dir).unwrap();
+        fs::write(&templates, b"blocked").unwrap();
+        let failed = shutdown_migrated_device(&ctx, &root);
+        assert!(
+            failed
+                .stderr
+                .starts_with("warning: golden template capture failed:")
+        );
+        fs::remove_file(templates).unwrap();
+        let captured = shutdown_migrated_device(&ctx, &root);
+        assert_eq!(captured.stderr, "");
+        let entries = crate::template::list_templates(&ctx.paths).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries.first().unwrap().engine.as_deref(), Some("docker"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

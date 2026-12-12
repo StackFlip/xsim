@@ -1,6 +1,8 @@
 //! Golden pre-migrated device data template capture, cloning, listing, and cleanup (`COLD-2`).
 
-use std::fs;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
@@ -12,6 +14,7 @@ use xsim_runtime::{ContainerEngine, DiscoveredRuntime};
 use crate::store::{StoredDevice, device_layout, now_epoch_secs};
 
 const TEMPLATE_SCHEMA_VERSION: u32 = 1;
+const MIGRATION_PLIST: &str = "Library/Preferences/com.apple.migration.plist";
 
 /// On-disk metadata recorded in `<state_dir>/templates/<key>/template.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +22,8 @@ pub struct GoldenTemplateMeta {
     pub schema_version: u32,
     pub runtime_identifier: String,
     pub device_type_identifier: String,
+    #[serde(default)]
+    pub engine: Option<String>,
     #[serde(default)]
     pub launchd_sim_sha256: Option<String>,
     pub source_udid: String,
@@ -31,10 +36,26 @@ pub struct TemplateListEntry {
     pub key: String,
     pub runtime_identifier: String,
     pub device_type_identifier: String,
+    pub engine: Option<String>,
     pub launchd_sim_sha256: Option<String>,
     pub source_udid: String,
     pub created_at_epoch_s: u64,
     pub data_dir: PathBuf,
+}
+
+impl GoldenTemplateMeta {
+    fn into_entry(self, key: String, data_dir: PathBuf) -> TemplateListEntry {
+        TemplateListEntry {
+            key,
+            runtime_identifier: self.runtime_identifier,
+            device_type_identifier: self.device_type_identifier,
+            engine: self.engine,
+            launchd_sim_sha256: self.launchd_sim_sha256,
+            source_udid: self.source_udid,
+            created_at_epoch_s: self.created_at_epoch_s,
+            data_dir,
+        }
+    }
 }
 
 fn sanitize_component(raw: &str) -> String {
@@ -66,6 +87,20 @@ pub fn template_key(runtime_identifier: &str, device_type_identifier: &str) -> S
     )
 }
 
+/// Separate trees with different rootless UID mappings.
+#[must_use]
+pub fn template_key_for_engine(
+    runtime_identifier: &str,
+    device_type_identifier: &str,
+    engine: ContainerEngine,
+) -> String {
+    format!(
+        "{}__{}",
+        template_key(runtime_identifier, device_type_identifier),
+        engine.as_str()
+    )
+}
+
 /// Root directory storing golden pre-migrated device templates under `XSIM_STATE_DIR`.
 #[must_use]
 pub fn templates_root(paths: &XsimPaths) -> PathBuf {
@@ -80,6 +115,21 @@ pub fn template_dir(
     device_type_identifier: &str,
 ) -> PathBuf {
     templates_root(paths).join(template_key(runtime_identifier, device_type_identifier))
+}
+
+/// Directory for a golden template captured with this container engine.
+#[must_use]
+pub fn template_dir_for_engine(
+    paths: &XsimPaths,
+    runtime_identifier: &str,
+    device_type_identifier: &str,
+    engine: ContainerEngine,
+) -> PathBuf {
+    templates_root(paths).join(template_key_for_engine(
+        runtime_identifier,
+        device_type_identifier,
+        engine,
+    ))
 }
 
 fn load_template_meta(dir: &Path) -> Option<GoldenTemplateMeta> {
@@ -156,45 +206,87 @@ pub fn clone_data_tree(src: &Path, dst: &Path, engine: ContainerEngine) -> Resul
     copy_dir_recursive(src, dst)
 }
 
-fn clean_tmp_dir(tmp_dir: &Path, engine: ContainerEngine) {
-    if !tmp_dir.exists() {
-        return;
+fn clean_tmp_dir(tmp_dir: &Path, engine: ContainerEngine) -> Result<(), String> {
+    if tmp_dir.is_symlink() {
+        return Err("refusing to clean symlinked tmp".to_owned());
     }
-    if engine == ContainerEngine::Podman {
-        let arg = tmp_dir.display().to_string();
-        let ok = Command::new("podman")
+    if !tmp_dir
+        .try_exists()
+        .map_err(|e| format!("check tmp failed: {e}"))?
+    {
+        return Ok(());
+    }
+    if engine == ContainerEngine::Podman
+        && Command::new("podman")
             .args([
                 "unshare",
                 "sh",
                 "-c",
-                "rm -rf \"$1\" && mkdir -m 1777 -p \"$1\"",
+                "chmod -R u+rwx -- \"$1\" 2>/dev/null; rm -rf -- \"$1\" && mkdir -m 1777 -- \"$1\"",
                 "_",
-                &arg,
             ])
-            .status()
-            .is_ok_and(|st| st.success());
-        if ok {
-            return;
-        }
+            .arg(tmp_dir)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    {
+        return Ok(());
     }
-    drop(fs::remove_dir_all(tmp_dir));
-    if fs::create_dir_all(tmp_dir).is_ok() {
-        drop(fs::set_permissions(
-            tmp_dir,
-            fs::Permissions::from_mode(0o1777),
-        ));
-    }
+    crate::session::make_dirs_writable_recursive(tmp_dir);
+    fs::remove_dir_all(tmp_dir)
+        .and_then(|()| fs::create_dir(tmp_dir))
+        .and_then(|()| fs::set_permissions(tmp_dir, fs::Permissions::from_mode(0o1777)))
+        .map_err(|e| format!("clean `{}` failed: {e}", tmp_dir.display()))
 }
 
-/// Locate a compatible golden template `data/` directory for `runtime`, if captured.
-#[must_use]
-pub fn find_matching_template(paths: &XsimPaths, runtime: &DiscoveredRuntime) -> Option<PathBuf> {
-    let dir = template_dir(
-        paths,
-        &runtime.runtime_identifier,
-        &runtime.device_type_identifier,
-    );
-    let meta = load_template_meta(&dir)?;
+fn clean_logs(data: &Path, engine: ContainerEngine) -> Result<(), String> {
+    // Never follow a copied Library symlink out of staging. find also leaves directory
+    // ownership and modes (including DiagnosticReports) intact.
+    let library = data.join("Library");
+    if library.is_symlink() {
+        return Err("refusing to clean symlinked Library".to_owned());
+    }
+    let logs = library.join("Logs");
+    if !logs
+        .try_exists()
+        .map_err(|e| format!("check logs failed: {e}"))?
+    {
+        return Ok(());
+    }
+    let args = ["-mindepth", "1", "!", "-type", "d", "-delete"];
+    if engine == ContainerEngine::Podman
+        && Command::new("podman")
+            .args(["unshare", "find"])
+            .arg(&logs)
+            .args(args)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    {
+        return Ok(());
+    }
+    let mut out = Command::new("find")
+        .arg(&logs)
+        .args(args)
+        .output()
+        .map_err(|e| format!("clean logs failed: {e}"))?;
+    if !out.status.success() {
+        crate::session::make_dirs_writable_recursive(&logs);
+        out = Command::new("find")
+            .arg(&logs)
+            .args(args)
+            .output()
+            .map_err(|e| format!("clean logs failed: {e}"))?;
+    }
+    if !out.status.success() {
+        return Err(format!(
+            "clean logs failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn matching_meta(dir: &Path, runtime: &DiscoveredRuntime) -> Option<GoldenTemplateMeta> {
+    let meta = load_template_meta(dir)?;
     if meta.runtime_identifier != runtime.runtime_identifier
         || meta.device_type_identifier != runtime.device_type_identifier
     {
@@ -209,8 +301,161 @@ pub fn find_matching_template(paths: &XsimPaths, runtime: &DiscoveredRuntime) ->
     {
         return None;
     }
-    let data_dir = dir.join("data");
-    data_dir.is_dir().then_some(data_dir)
+    dir.join("data").is_dir().then_some(meta)
+}
+
+fn scoped_data(
+    paths: &XsimPaths,
+    runtime: &DiscoveredRuntime,
+    engine: ContainerEngine,
+) -> Option<PathBuf> {
+    let dir = template_dir_for_engine(
+        paths,
+        &runtime.runtime_identifier,
+        &runtime.device_type_identifier,
+        engine,
+    );
+    let meta = matching_meta(&dir, runtime)?;
+    (meta.engine.as_deref() == Some(engine.as_str())).then(|| dir.join("data"))
+}
+
+/// Prefer the engine's tree. A legacy tree must also be readable by the caller.
+#[must_use]
+pub fn find_matching_template_for_engine(
+    paths: &XsimPaths,
+    runtime: &DiscoveredRuntime,
+    engine: ContainerEngine,
+) -> Option<PathBuf> {
+    scoped_data(paths, runtime, engine).or_else(|| {
+        let dir = template_dir(
+            paths,
+            &runtime.runtime_identifier,
+            &runtime.device_type_identifier,
+        );
+        let meta = matching_meta(&dir, runtime)?;
+        if meta
+            .engine
+            .as_deref()
+            .is_some_and(|name| name != engine.as_str())
+        {
+            return None;
+        }
+        let data = dir.join("data");
+        let plist = data.join(MIGRATION_PLIST);
+        (plist.is_file() && File::open(plist).is_ok()).then_some(data)
+    })
+}
+
+/// Locate a compatible golden template `data/` directory for `runtime`, if captured.
+#[must_use]
+pub fn find_matching_template(paths: &XsimPaths, runtime: &DiscoveredRuntime) -> Option<PathBuf> {
+    let dir = template_dir(
+        paths,
+        &runtime.runtime_identifier,
+        &runtime.device_type_identifier,
+    );
+    matching_meta(&dir, runtime)
+        .map(|_| dir.join("data"))
+        .or_else(|| {
+            [ContainerEngine::Podman, ContainerEngine::Docker]
+                .into_iter()
+                .find_map(|engine| scoped_data(paths, runtime, engine))
+        })
+}
+
+pub(crate) fn flag_enabled(env_vars: &BTreeMap<String, String>, key: &str) -> bool {
+    env_vars.get(key).is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn deferred_jobs_succeeded(session_dir: &Path) -> bool {
+    let Ok(bytes) = fs::read(session_dir.join("boot-phases.json")) else {
+        return false;
+    };
+    let Ok(phases) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    phases
+        .pointer("/phases_ms/deferred_rc")
+        .and_then(serde_json::Value::as_i64)
+        == Some(0)
+        || phases
+            .get("deferred_jobs")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(Vec::is_empty)
+}
+
+fn no_user_apps(data: &Path) -> bool {
+    let apps = data.join("Containers/Bundle/Application");
+    match fs::symlink_metadata(&apps) {
+        Ok(meta) => {
+            meta.is_dir() && fs::read_dir(apps).is_ok_and(|mut entries| entries.next().is_none())
+        }
+        Err(err) => err.kind() == ErrorKind::NotFound,
+    }
+}
+
+/// Capture once per engine and runtime hash after a clean, settled boot.
+///
+/// # Errors
+/// Returns a staging or publication error for an eligible device.
+pub fn maybe_auto_capture_template(
+    paths: &XsimPaths,
+    engine: ContainerEngine,
+    dev: &StoredDevice,
+    runtime: Option<&DiscoveredRuntime>,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<Option<TemplateListEntry>, String> {
+    if flag_enabled(env_vars, "XSIM_DISABLE_GOLDEN_TEMPLATE")
+        || flag_enabled(env_vars, "XSIM_DISABLE_AUTO_TEMPLATE")
+    {
+        return Ok(None);
+    }
+    let launchd_sha = runtime.and_then(|rt| rt.manifest.launchd_sim_sha256.clone());
+    let dir = template_dir_for_engine(
+        paths,
+        &dev.runtime_identifier,
+        &dev.device_type_identifier,
+        engine,
+    );
+    if let Some(meta) = load_template_meta(&dir)
+        && meta.runtime_identifier == dev.runtime_identifier
+        && meta.device_type_identifier == dev.device_type_identifier
+        && meta.engine.as_deref() == Some(engine.as_str())
+        && meta.launchd_sim_sha256 == launchd_sha
+        && dir.join("data").is_dir()
+    {
+        return Ok(None);
+    }
+    let layout = device_layout(paths, &dev.udid);
+    if !layout.data_dir.join(MIGRATION_PLIST).is_file()
+        || !layout.session_dir.join("home-ready").is_file()
+        || !deferred_jobs_succeeded(&layout.session_dir)
+        || !no_user_apps(&layout.data_dir)
+    {
+        return Ok(None);
+    }
+    capture_template(paths, engine, dev, launchd_sha).map(Some)
+}
+
+fn stage_template(
+    staging: &Path,
+    src: &Path,
+    engine: ContainerEngine,
+    meta: &GoldenTemplateMeta,
+) -> Result<(), String> {
+    let data = staging.join("data");
+    clone_data_tree(src, &data, engine)?;
+    clean_tmp_dir(&data.join("tmp"), engine)?;
+    clean_logs(&data, engine)?;
+    let meta_json = serde_json::to_string_pretty(meta)
+        .map_err(|e| format!("serialize template metadata failed: {e}"))?;
+    fs::write(staging.join("template.json"), format!("{meta_json}\n"))
+        .map_err(|e| format!("write template.json failed: {e}"))
 }
 
 /// Capture an atomically versioned golden template from a shut-down migrated device.
@@ -224,9 +469,7 @@ pub fn capture_template(
     launchd_sim_sha256: Option<String>,
 ) -> Result<TemplateListEntry, String> {
     let layout = device_layout(paths, &dev.udid);
-    let migration_plist = layout
-        .data_dir
-        .join("Library/Preferences/com.apple.migration.plist");
+    let migration_plist = layout.data_dir.join(MIGRATION_PLIST);
     if !migration_plist.is_file() {
         return Err(format!(
             "device `{}` has not completed migration (`{}` missing)",
@@ -237,37 +480,32 @@ pub fn capture_template(
     let root = templates_root(paths);
     fs::create_dir_all(&root)
         .map_err(|e| format!("create_dir_all `{}` failed: {e}", root.display()))?;
-    let key = template_key(&dev.runtime_identifier, &dev.device_type_identifier);
+    let key = template_key_for_engine(&dev.runtime_identifier, &dev.device_type_identifier, engine);
+    let lock = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join(format!(".{key}.lock")))
+        .map_err(|e| format!("open template lock failed: {e}"))?;
+    lock.lock()
+        .map_err(|e| format!("flock template `{key}` failed: {e}"))?;
     let staging = root.join(format!(".staging-{key}-{}", process::id()));
     if staging.exists() {
         crate::session::remove_dir_tree(&staging, engine)?;
     }
-    fs::create_dir_all(&staging)
-        .map_err(|e| format!("create_dir_all `{}` failed: {e}", staging.display()))?;
-
-    let staging_data = staging.join("data");
-    if let Err(err) = clone_data_tree(&layout.data_dir, &staging_data, engine) {
-        drop(crate::session::remove_dir_tree(&staging, engine));
-        return Err(err);
-    }
-    clean_tmp_dir(&staging_data.join("tmp"), engine);
-
-    let created_at_epoch_s = now_epoch_secs();
     let meta = GoldenTemplateMeta {
         schema_version: TEMPLATE_SCHEMA_VERSION,
         runtime_identifier: dev.runtime_identifier.clone(),
         device_type_identifier: dev.device_type_identifier.clone(),
-        launchd_sim_sha256: launchd_sim_sha256.clone(),
+        engine: Some(engine.as_str().to_owned()),
+        launchd_sim_sha256,
         source_udid: dev.udid.clone(),
-        created_at_epoch_s,
+        created_at_epoch_s: now_epoch_secs(),
     };
-    let meta_json = serde_json::to_string_pretty(&meta)
-        .map_err(|e| format!("serialize template metadata failed: {e}"))?;
-    if let Err(err) = fs::write(staging.join("template.json"), format!("{meta_json}\n")) {
+    if let Err(err) = stage_template(&staging, &layout.data_dir, engine, &meta) {
         drop(crate::session::remove_dir_tree(&staging, engine));
-        return Err(format!("write template.json failed: {err}"));
+        return Err(err);
     }
-
     let final_dir = root.join(&key);
     if final_dir.exists() {
         crate::session::remove_dir_tree(&final_dir, engine)?;
@@ -275,15 +513,7 @@ pub fn capture_template(
     fs::rename(&staging, &final_dir)
         .map_err(|e| format!("rename `{}` failed: {e}", final_dir.display()))?;
 
-    Ok(TemplateListEntry {
-        key,
-        runtime_identifier: meta.runtime_identifier,
-        device_type_identifier: meta.device_type_identifier,
-        launchd_sim_sha256,
-        source_udid: meta.source_udid,
-        created_at_epoch_s,
-        data_dir: final_dir.join("data"),
-    })
+    Ok(meta.into_entry(key, final_dir.join("data")))
 }
 
 /// List all valid captured golden templates under `<state_dir>/templates/`.
@@ -313,15 +543,7 @@ pub fn list_templates(paths: &XsimPaths) -> Result<Vec<TemplateListEntry>, Strin
         let Some(meta) = load_template_meta(&path) else {
             continue;
         };
-        entries_out.push(TemplateListEntry {
-            key: name.to_owned(),
-            runtime_identifier: meta.runtime_identifier,
-            device_type_identifier: meta.device_type_identifier,
-            launchd_sim_sha256: meta.launchd_sim_sha256,
-            source_udid: meta.source_udid,
-            created_at_epoch_s: meta.created_at_epoch_s,
-            data_dir: path.join("data"),
-        });
+        entries_out.push(meta.into_entry(name.to_owned(), path.join("data")));
     }
     entries_out.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(entries_out)
@@ -345,7 +567,12 @@ pub fn delete_template(
     let mut removed = 0_usize;
     for tpl in existing {
         if needle.eq_ignore_ascii_case("all") || tpl.key == needle {
-            crate::session::remove_dir_tree(&root.join(&tpl.key), engine)?;
+            let owner = tpl
+                .engine
+                .as_deref()
+                .and_then(|e| ContainerEngine::parse_name(e).ok())
+                .unwrap_or(engine);
+            crate::session::remove_dir_tree(&root.join(&tpl.key), owner)?;
             removed += 1;
         }
     }
@@ -397,12 +624,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn captures_matches_lists_clones_and_deletes_golden_template() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let root = PathBuf::from(format!("/tmp/xsim-tpl-{nanos}"));
+    fn migrated_device() -> (PathBuf, XsimPaths, StoredDevice) {
+        let uuid = crate::store::generate_uuid_v4_upper().unwrap();
+        let root = PathBuf::from(format!("/tmp/xsim-tpl-{uuid}"));
         let paths = XsimPaths {
             apple_store: root.join("apple"),
             runtimes_dir: root.join("runtimes"),
@@ -420,14 +644,13 @@ mod tests {
         fs::create_dir_all(layout.data_dir.join("Library/Preferences")).unwrap();
         fs::create_dir_all(layout.data_dir.join("tmp/stale")).unwrap();
         fs::write(layout.data_dir.join("tmp/stale/junk"), b"tmp").unwrap();
-        fs::write(
-            layout
-                .data_dir
-                .join("Library/Preferences/com.apple.migration.plist"),
-            b"migrated",
-        )
-        .unwrap();
+        fs::write(layout.data_dir.join(MIGRATION_PLIST), b"migrated").unwrap();
+        (root, paths, dev)
+    }
 
+    #[test]
+    fn captures_matches_lists_clones_and_deletes_golden_template() {
+        let (root, paths, dev) = migrated_device();
         let entry = capture_template(
             &paths,
             ContainerEngine::Docker,
@@ -437,7 +660,12 @@ mod tests {
         .unwrap();
         assert!(!entry.data_dir.join("tmp/stale").exists());
         assert!(entry.data_dir.join("tmp").is_dir());
-        assert_eq!(list_templates(&paths).unwrap().len(), 1);
+        assert!(entry.key.ends_with("__docker"));
+        assert_eq!(entry.engine.as_deref(), Some("docker"));
+        assert_eq!(
+            list_templates(&paths).unwrap(),
+            std::slice::from_ref(&entry)
+        );
 
         let rt_match = test_runtime(&root, Some("sha-one"));
         assert_eq!(
@@ -461,5 +689,280 @@ mod tests {
         );
         assert_eq!(list_templates(&paths).unwrap(), []);
         assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn concurrent_captures_share_one_lock_and_publish_a_complete_template() {
+        let (root, paths, dev) = migrated_device();
+        let start = std::sync::Barrier::new(2);
+        let capture = |sha: &str| {
+            start.wait();
+            capture_template(&paths, ContainerEngine::Docker, &dev, Some(sha.to_owned())).unwrap()
+        };
+        let (one, two) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| capture("one"));
+            let two = capture("two");
+            (worker.join().unwrap(), two)
+        });
+        assert_eq!(one.key, two.key);
+        assert!(
+            templates_root(&paths)
+                .join(format!(".{}.lock", one.key))
+                .is_file()
+        );
+        assert!(one.data_dir.join(MIGRATION_PLIST).is_file());
+        let entries = list_templates(&paths).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries.contains(&one) || entries.contains(&two));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scoped_lookup_requires_matching_engine_in_key_and_metadata() {
+        use ContainerEngine::{Docker, Podman};
+        let (root, paths, dev) = migrated_device();
+        let rt = test_runtime(&root, None);
+        let lookup = |engine| find_matching_template_for_engine(&paths, &rt, engine);
+        let entry = capture_template(&paths, Docker, &dev, None).unwrap();
+        assert_eq!(lookup(Docker), Some(entry.data_dir.clone()));
+        assert_eq!(lookup(Podman), None);
+
+        // Build a Podman fixture without invoking the engine or requiring subuid mappings.
+        let podman_dir = template_dir_for_engine(
+            &paths,
+            &rt.runtime_identifier,
+            &rt.device_type_identifier,
+            Podman,
+        );
+        fs::rename(templates_root(&paths).join(entry.key), &podman_dir).unwrap();
+        assert_eq!(lookup(Podman), None);
+        let mut meta = load_template_meta(&podman_dir).unwrap();
+        meta.engine = Some("podman".to_owned());
+        fs::write(
+            podman_dir.join("template.json"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lookup(Podman), Some(podman_dir.join("data")));
+        assert_eq!(lookup(Docker), None);
+        assert_eq!(find_matching_template(&paths, &rt), lookup(Podman));
+        capture_template(&paths, Docker, &dev, None).unwrap();
+        assert_ne!(lookup(Docker), lookup(Podman));
+        assert_eq!(delete_template(&paths, Docker, "all").unwrap(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_fallback_requires_readable_plist_and_compatible_metadata() {
+        use ContainerEngine::{Docker, Podman};
+        let (root, paths, dev) = migrated_device();
+        let rt = test_runtime(&root, Some("sha-one"));
+        let entry = capture_template(&paths, Docker, &dev, Some("sha-one".to_owned())).unwrap();
+        let dir = template_dir(&paths, &rt.runtime_identifier, &rt.device_type_identifier);
+        fs::rename(templates_root(&paths).join(entry.key), &dir).unwrap();
+        let data = dir.join("data");
+        let lookup = |engine| find_matching_template_for_engine(&paths, &rt, engine);
+        assert_eq!(lookup(Podman), None);
+        assert_eq!(lookup(Docker), Some(data.clone()));
+        let json = dir.join("template.json");
+        let mut meta = serde_json::to_value(load_template_meta(&dir).unwrap()).unwrap();
+        meta.as_object_mut().unwrap().remove("engine");
+        fs::write(json, serde_json::to_vec(&meta).unwrap()).unwrap();
+        assert_eq!(lookup(Podman), Some(data.clone()));
+        assert_eq!(lookup(Docker), Some(data.clone()));
+        assert_eq!(find_matching_template(&paths, &rt), Some(data.clone()));
+        let changed = test_runtime(&root, Some("sha-two"));
+        assert_eq!(
+            find_matching_template_for_engine(&paths, &changed, Docker),
+            None
+        );
+
+        let plist = data.join(MIGRATION_PLIST);
+        fs::set_permissions(&plist, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(plist.is_file());
+        // A privileged test runner may still be able to read a mode-000 file.
+        if File::open(&plist).is_err() {
+            assert_eq!(lookup(Docker), None);
+        }
+        fs::remove_file(&plist).unwrap();
+        assert_eq!(lookup(Docker), None);
+        fs::write(plist, b"legacy").unwrap();
+        let scoped = capture_template(&paths, Docker, &dev, None).unwrap();
+        assert_eq!(lookup(Docker), Some(scoped.data_dir));
+        assert_eq!(lookup(Podman), Some(data));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_capture_requires_readiness_clean_apps_and_enabled_flags() {
+        let (root, paths, dev) = migrated_device();
+        let layout = device_layout(&paths, &dev.udid);
+        let capture = |env: &BTreeMap<String, String>| {
+            maybe_auto_capture_template(&paths, ContainerEngine::Docker, &dev, None, env).unwrap()
+        };
+        let env = BTreeMap::new();
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        let phases = layout.session_dir.join("boot-phases.json");
+        fs::write(&phases, r#"{"deferred_jobs":[]}"#).unwrap();
+        assert_eq!(capture(&env), None);
+        fs::write(layout.session_dir.join("home-ready"), b"").unwrap();
+        for invalid in [
+            "{",
+            r#"{"phases_ms":{"deferred_rc":1},"deferred_jobs":["pending"]}"#,
+            r#"{"deferred_rc":0}"#,
+            r#"{"deferred_jobs":null}"#,
+        ] {
+            fs::write(&phases, invalid).unwrap();
+            assert_eq!(capture(&env), None, "{invalid}");
+        }
+        fs::write(&phases, r#"{"deferred_jobs":[]}"#).unwrap();
+        let migration = layout.data_dir.join(MIGRATION_PLIST);
+        fs::remove_file(&migration).unwrap();
+        assert_eq!(capture(&env), None);
+        fs::write(migration, b"migrated").unwrap();
+        let apps = layout.data_dir.join("Containers/Bundle/Application");
+        fs::create_dir_all(apps.join("installed")).unwrap();
+        assert_eq!(capture(&env), None);
+        fs::remove_dir_all(&apps).unwrap();
+        fs::write(&apps, b"not a directory").unwrap();
+        assert_eq!(capture(&env), None);
+        fs::remove_file(&apps).unwrap();
+        fs::create_dir(&apps).unwrap();
+        fs::set_permissions(&apps, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&apps).is_err() {
+            assert_eq!(capture(&env), None);
+        }
+        fs::set_permissions(&apps, fs::Permissions::from_mode(0o700)).unwrap();
+        for key in ["XSIM_DISABLE_AUTO_TEMPLATE", "XSIM_DISABLE_GOLDEN_TEMPLATE"] {
+            for value in ["1", "true", " YES ", "On"] {
+                let disabled = BTreeMap::from([(key.to_owned(), value.to_owned())]);
+                assert_eq!(capture(&disabled), None);
+            }
+        }
+        assert_eq!(list_templates(&paths).unwrap(), []);
+        assert!(capture(&env).is_some());
+        assert_eq!(capture(&env), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_capture_scrubs_staging_and_refreshes_when_launchd_changes() {
+        let (root, paths, dev) = migrated_device();
+        let layout = device_layout(&paths, &dev.udid);
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        fs::write(layout.session_dir.join("home-ready"), b"").unwrap();
+        fs::write(
+            layout.session_dir.join("boot-phases.json"),
+            r#"{"phases_ms":{"deferred_rc":0}}"#,
+        )
+        .unwrap();
+        let logs = layout.data_dir.join("Library/Logs");
+        fs::create_dir_all(logs.join("DiagnosticReports")).unwrap();
+        fs::write(logs.join("DiagnosticReports/crash.ips"), b"crash").unwrap();
+        fs::write(logs.join("boot.log"), b"log").unwrap();
+        let capture = |sha| {
+            let rt = test_runtime(&root, Some(sha));
+            maybe_auto_capture_template(
+                &paths,
+                ContainerEngine::Docker,
+                &dev,
+                Some(&rt),
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        };
+        let first = capture("one").unwrap();
+        let data = &first.data_dir;
+        assert!(data.join("tmp").is_dir());
+        assert!(data.join("Library/Logs/DiagnosticReports").is_dir());
+        for path in [
+            "tmp/stale/junk",
+            "Library/Logs/boot.log",
+            "Library/Logs/DiagnosticReports/crash.ips",
+        ] {
+            assert!(!data.join(path).exists());
+            assert!(layout.data_dir.join(path).is_file());
+        }
+        fs::write(layout.data_dir.join("updated"), b"new").unwrap();
+        assert_eq!(capture("one"), None);
+        assert!(!data.join("updated").exists());
+        let second = capture("two").unwrap();
+        assert_eq!(second.key, first.key);
+        assert_eq!(second.launchd_sim_sha256.as_deref(), Some("two"));
+        assert!(data.join("updated").is_file());
+        assert_eq!(list_templates(&paths).unwrap(), [second]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn capture_clone_and_delete_handle_readonly_posterkit_dirs_under_docker() {
+        let (root, paths, dev) = migrated_device();
+        let layout = device_layout(&paths, &dev.udid);
+        let poster_tmp = layout.data_dir.join("tmp/PosterKit/nested/item");
+        let poster_lib = layout.data_dir.join("Library/PosterBoard/ro/snapshot");
+        let external_ro = root.join("external_ro");
+        fs::create_dir_all(&poster_tmp).unwrap();
+        fs::create_dir_all(&poster_lib).unwrap();
+        fs::create_dir_all(&external_ro).unwrap();
+        let tmp_file = poster_tmp.join("stage.plist");
+        let lib_file = poster_lib.join("data.bin");
+        let ext_file = external_ro.join("keep");
+        fs::write(&tmp_file, b"tmp").unwrap();
+        fs::write(&lib_file, b"poster").unwrap();
+        fs::write(&ext_file, b"untouched").unwrap();
+        symlink(&external_ro, layout.data_dir.join("tmp/link_out")).unwrap();
+        for f in [&tmp_file, &lib_file, &ext_file] {
+            fs::set_permissions(f, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        for d in [
+            poster_tmp.as_path(),
+            poster_tmp.parent().unwrap(),
+            layout.data_dir.join("tmp/PosterKit").as_path(),
+            poster_lib.as_path(),
+            poster_lib.parent().unwrap(),
+            external_ro.as_path(),
+        ] {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let tpl = capture_template(&paths, ContainerEngine::Docker, &dev, None).unwrap();
+        let staged_tmp = tpl.data_dir.join("tmp");
+        assert!(staged_tmp.is_dir());
+        assert_eq!(fs::read_dir(&staged_tmp).unwrap().count(), 0);
+        assert_eq!(
+            fs::metadata(&staged_tmp).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+        assert!(ext_file.is_file());
+        assert_eq!(
+            fs::metadata(&external_ro).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        assert!(
+            tpl.data_dir
+                .join("Library/PosterBoard/ro/snapshot/data.bin")
+                .is_file()
+        );
+
+        let dev2_data = root.join("dev2_data");
+        clone_data_tree(&tpl.data_dir, &dev2_data, ContainerEngine::Docker).unwrap();
+        assert!(
+            dev2_data
+                .join("Library/PosterBoard/ro/snapshot/data.bin")
+                .is_file()
+        );
+
+        assert_eq!(
+            delete_template(&paths, ContainerEngine::Docker, &tpl.key).unwrap(),
+            1
+        );
+        assert!(!tpl.data_dir.parent().unwrap().exists());
+        crate::session::remove_dir_tree(&dev2_data, ContainerEngine::Docker).unwrap();
+        assert!(!dev2_data.exists());
+        crate::session::remove_dir_tree(&layout.data_dir, ContainerEngine::Docker).unwrap();
+        assert!(!layout.data_dir.exists());
+
+        crate::session::make_dirs_writable_recursive(&root);
+        fs::remove_dir_all(root).unwrap();
     }
 }

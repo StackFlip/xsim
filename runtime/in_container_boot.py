@@ -279,7 +279,7 @@ def _unlink_stale_run_entries(run_dir: Path) -> None:
 
 
 def ensure_prefix_accounts(prefix: Path) -> list[str]:
-    """Idempotently populate UID 1000, Apple system accounts, resolv.conf, and iokitd override."""
+    """Seed accounts, resolv.conf and Darling launchd overrides."""
     etc_dir = prefix / "private/etc"
     if not (etc_dir / "passwd").is_file():
         subprocess.run(
@@ -338,17 +338,16 @@ def ensure_prefix_accounts(prefix: Path) -> list[str]:
         os.chmod(var_base / "tmp", 0o1777)
         _unlink_stale_run_entries(var_base / "run")
 
-    overrides_path = prefix / "private/var/db/launchd.db/com.apple.launchd/overrides.plist"
-    overrides_path.parent.mkdir(parents=True, exist_ok=True)
-    existing: dict = {}
-    if overrides_path.is_file():
-        loaded = plistlib.loads(overrides_path.read_bytes())
-        if isinstance(loaded, dict):
-            existing = dict(loaded)
-    if existing.get("org.darlinghq.iokitd") != {"Disabled": True}:
-        existing["org.darlinghq.iokitd"] = {"Disabled": True}
-        overrides_path.write_bytes(plistlib.dumps(existing, sort_keys=False))
-        os.chmod(overrides_path, 0o644)
+    path = prefix / "private/var/db/launchd.db/com.apple.launchd/overrides.plist"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = plistlib.loads(path.read_bytes()) if path.is_file() else {}
+    if not isinstance(existing, dict):
+        existing = {}
+    jobs = ["org.darlinghq.iokitd"]
+    overrides = existing | {job: {"Disabled": True} for job in jobs}
+    if overrides != existing:
+        path.write_bytes(plistlib.dumps(overrides, sort_keys=False))
+        os.chmod(path, 0o644)
 
     return updated
 
@@ -418,20 +417,20 @@ def _strip_acl_xattrs(target: Path) -> None:
 
 
 def ensure_icons_cache_ownership(data_dir: Path) -> bool:
-    """Ensure `com.apple.IconsCache` is `240:1000`, `0o775`/`0o664`, with no ACL xattrs."""
+    """Set IconsCache ownership and modes, stripping ACLs."""
     cache_dir = data_dir / ICONS_CACHE_REL
     if not cache_dir.is_dir() or cache_dir.is_symlink():
         return False
-    stamp = cache_dir / ".xsim-icons-owned"
+    euid = os.geteuid()
+    is_root = euid == 0
+    owner = (240, 1000) if is_root else (euid, os.getegid())
+    stamp = cache_dir.parent / ".xsim-icons-owned"
     if stamp.is_file():
         st = cache_dir.stat()
-        if st.st_uid == 240 and st.st_gid == 1000 and stat.S_IMODE(st.st_mode) == 0o775:
+        if (st.st_uid, st.st_gid) == owner and stat.S_IMODE(st.st_mode) == 0o775:
             return True
-    try:
+    if is_root:
         subprocess.run(["chown", "-Rh", "240:1000", str(cache_dir)], check=True)
-    except (subprocess.CalledProcessError, OSError):
-        if os.geteuid() == 0:
-            raise
     _strip_acl_xattrs(cache_dir)
     with contextlib.suppress(PermissionError):
         os.chmod(cache_dir, 0o775)
@@ -450,8 +449,9 @@ def ensure_icons_cache_ownership(data_dir: Path) -> bool:
                 with contextlib.suppress(PermissionError):
                     os.chmod(fpath, 0o664)
     stamp.write_text("1\n", encoding="utf-8")
-    with contextlib.suppress(PermissionError):
-        os.chown(stamp, 240, 1000)
+    if is_root:
+        with contextlib.suppress(PermissionError):
+            os.chown(stamp, 240, 1000)
     with contextlib.suppress(PermissionError):
         os.chmod(stamp, 0o664)
     return True
@@ -1277,6 +1277,7 @@ def _should_trigger_deferred_jobs(
     home_seen_at: float | None,
     wallpaper_seen_at: float | None,
     now_mono: float,
+    migration_ready: bool = True,
 ) -> bool:
     """Return True when deferred daemon bootstrap should start without racing initial Home settle."""
     if home_ready_exists:
@@ -1285,7 +1286,11 @@ def _should_trigger_deferred_jobs(
         return False
     if boot_profile == "fast":
         return True
-    if wallpaper_seen_at is not None and (now_mono - wallpaper_seen_at) >= DEFERRED_WALLPAPER_SETTLE_DELAY_S:
+    if (
+        migration_ready
+        and wallpaper_seen_at is not None
+        and (now_mono - wallpaper_seen_at) >= DEFERRED_WALLPAPER_SETTLE_DELAY_S
+    ):
         return True
     return (now_mono - home_seen_at) >= DEFERRED_NO_WALLPAPER_FALLBACK_S
 
@@ -1367,7 +1372,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             stage_timezone(prefix, host_tz)
         except OSError as exc:
             print(f"[xsim-boot] warning: staging timezone {host_tz!r} failed: {exc}", file=sys.stderr, flush=True)
-        device_unmigrated = not (data_dir / "Library/Preferences/com.apple.migration.plist").is_file()
+        migration_plist = data_dir / "Library/Preferences/com.apple.migration.plist"
+        device_unmigrated = not migration_plist.is_file()
         staged = stage_boot_configurations(
             session_dir=session_dir,
             runtime_root=runtime_root,
@@ -1581,6 +1587,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     home_seen_at=home_seen_at,
                     wallpaper_seen_at=wallpaper_seen_at,
                     now_mono=now_mono,
+                    migration_ready=(not device_unmigrated) or migration_plist.is_file(),
                 )
                 if should_trigger:
                     if not home_ready_written:
@@ -1616,7 +1623,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         phases["deferred_jobs_ms"] = round((time.monotonic() - t_def) * 1000.0, 2)
                         phases["deferred_rc"] = res_def.returncode
                         write_boot_phases()
-            time.sleep(0.5 if (home_ready_written and deferred_loaded) else 0.1)
+            time.sleep(0.5 if (home_ready_written and deferred_loaded) else 0.05)
 
         with contextlib.suppress(subprocess.TimeoutExpired):
             run_darling(
