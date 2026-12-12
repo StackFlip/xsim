@@ -2,7 +2,7 @@
 
 use std::ffi::{c_int, c_uint, c_void};
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, RwLock};
 
 use libloading::Library;
 
@@ -16,6 +16,7 @@ const NV_ENC_MEMORY_HEAP_SYSMEM_CACHED: u32 = 1;
 /// `NV_ENC_BUFFER_FORMAT_ARGB` (8-bit `A8R8G8B8`, little-endian bytes `[B, G, R, A]`).
 const NV_ENC_BUFFER_FORMAT_ARGB: u32 = 0x0100_0000;
 const NV_ENC_PIC_FLAG_FORCEIDR: u32 = 0x2 | 0x4;
+const NV_ENC_PIC_FLAG_EOS: u32 = 0x8;
 const NV_ENC_PIC_STRUCT_FRAME: u32 = 1;
 const NV_ENC_PIC_TYPE_IDR: u32 = 3;
 const NV_ENC_PIC_TYPE_P: u32 = 1;
@@ -72,6 +73,7 @@ const FN_GET_PRESET_CFG_EX: usize = 40;
 type CuInitFn = unsafe extern "C" fn(c_uint) -> c_int;
 type CuDeviceGetFn = unsafe extern "C" fn(*mut c_int, c_int) -> c_int;
 type CuCtxCreateFn = unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> c_int;
+type CuCtxPushCurrentFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type CuCtxPopCurrentFn = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
 type CuCtxDestroyFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type NvMaxVerFn = unsafe extern "C" fn(*mut u32) -> c_int;
@@ -125,18 +127,23 @@ const H264_CODEC_GUID: Guid = Guid {
 struct NvencRuntime {
     _cuda_lib: Library,
     _nvenc_lib: Library,
-    cu_ctx: *mut c_void,
+    cu_dev: c_int,
+    cu_ctx_create: CuCtxCreateFn,
+    cu_ctx_push: CuCtxPushCurrentFn,
+    cu_ctx_pop: CuCtxPopCurrentFn,
+    cu_ctx_destroy: CuCtxDestroyFn,
     api_maj: u32,
     api_min: u32,
     fn_table: Vec<u64>,
-    session_lock: Mutex<()>,
+    session_lock: RwLock<()>,
 }
 
 // SAFETY: `NvencRuntime` lives in `NVENC_RUNTIME` for the process lifetime so `libcuda`/`libnvidia-encode`
-// are never unloaded and `cu_ctx` (popped floating at init) is never destroyed under live sessions.
+// are never unloaded and CUDA device ordinal handles stay immutable across sessions.
 unsafe impl Send for NvencRuntime {}
-// SAFETY: Shared references only read immutable handles and serialize session open/init/destroy
-// through `session_lock`.
+// SAFETY: Shared references only read immutable handles; session open/init/destroy take an exclusive
+// `write()` lock on `session_lock` while steady-state encoding and queries take shared `read()` locks
+// on each encoder's dedicated `CUcontext`.
 unsafe impl Sync for NvencRuntime {}
 
 static NVENC_RUNTIME: OnceLock<Result<NvencRuntime, String>> = OnceLock::new();
@@ -155,28 +162,70 @@ impl NvencRuntime {
             &["libnvidia-encode.so.1", "libnvidia-encode.so"],
             "libnvidia-encode.so.1",
         )?;
-        let (cu_ctx, cu_ctx_destroy) = init_cuda_context(&cuda_lib)?;
-        let (api_maj, api_min, fn_table) = create_nvenc_fn_table(&nvenc_lib).inspect_err(|_| {
-            // SAFETY: Destroy freshly created CUDA context if NVENC function table setup fails.
-            unsafe {
-                let _rc = cu_ctx_destroy(cu_ctx);
-            }
-        })?;
+        let (cu_dev, cu_ctx_create, cu_ctx_push, cu_ctx_pop, cu_ctx_destroy) =
+            init_cuda_device(&cuda_lib)?;
+        let (api_maj, api_min, fn_table) = create_nvenc_fn_table(&nvenc_lib)?;
         Ok(Self {
             _cuda_lib: cuda_lib,
             _nvenc_lib: nvenc_lib,
-            cu_ctx,
+            cu_dev,
+            cu_ctx_create,
+            cu_ctx_push,
+            cu_ctx_pop,
+            cu_ctx_destroy,
             api_maj,
             api_min,
             fn_table,
-            session_lock: Mutex::new(()),
+            session_lock: RwLock::new(()),
         })
+    }
+
+    fn create_floating_ctx(&self) -> Result<*mut c_void, String> {
+        let mut ctx: *mut c_void = ptr::null_mut();
+        // SAFETY: Create a dedicated per-session CUDA context on `self.cu_dev`.
+        let rc_ctx = unsafe { (self.cu_ctx_create)(&raw mut ctx, 0, self.cu_dev) };
+        if rc_ctx != 0 || ctx.is_null() {
+            return Err(format!("cuCtxCreate_v2 failed ({rc_ctx})"));
+        }
+        let mut popped: *mut c_void = ptr::null_mut();
+        // SAFETY: Pop the newly created context so it does not linger bound to the caller thread.
+        let _rc_pop = unsafe { (self.cu_ctx_pop)(&raw mut popped) };
+        Ok(ctx)
+    }
+}
+
+/// RAII guard pushing a `CUcontext` onto the calling thread around NVENC calls.
+struct CudaCtxGuard<'a> {
+    runtime: &'a NvencRuntime,
+    pushed: bool,
+}
+
+impl<'a> CudaCtxGuard<'a> {
+    fn enter(runtime: &'a NvencRuntime, ctx: *mut c_void) -> Self {
+        let pushed = if ctx.is_null() {
+            false
+        } else {
+            // SAFETY: Binds `ctx` as the current thread CUDA context until `Drop`.
+            unsafe { (runtime.cu_ctx_push)(ctx) == 0 }
+        };
+        Self { runtime, pushed }
+    }
+}
+
+impl Drop for CudaCtxGuard<'_> {
+    fn drop(&mut self) {
+        if self.pushed {
+            let mut popped: *mut c_void = ptr::null_mut();
+            // SAFETY: Pops the `CUcontext` pushed by `CudaCtxGuard::enter`.
+            let _rc = unsafe { (self.runtime.cu_ctx_pop)(&raw mut popped) };
+        }
     }
 }
 
 /// Live hardware `NVENC` H.264 encoder loaded dynamically from `libnvidia-encode.so.1`.
 pub struct NvencH264Encoder {
     runtime: &'static NvencRuntime,
+    cu_ctx: *mut c_void,
     encoder: *mut c_void,
     input_buf: *mut c_void,
     bs_buf: *mut c_void,
@@ -185,6 +234,7 @@ pub struct NvencH264Encoder {
     buf_fmt: u32,
     frame_idx: u32,
     fps: u32,
+    initialized: bool,
 }
 
 impl std::fmt::Debug for NvencH264Encoder {
@@ -242,21 +292,10 @@ impl NvencH264Encoder {
             ));
         }
         let runtime = nvenc_runtime()?;
-        let encoder = {
-            let _guard = runtime
-                .session_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            open_nvenc_session(
-                &runtime.fn_table,
-                runtime.cu_ctx,
-                runtime.api_maj,
-                runtime.api_min,
-            )?
-        };
         let mut inst = Self {
             runtime,
-            encoder,
+            cu_ctx: ptr::null_mut(),
+            encoder: ptr::null_mut(),
             input_buf: ptr::null_mut(),
             bs_buf: ptr::null_mut(),
             width,
@@ -264,26 +303,47 @@ impl NvencH264Encoder {
             buf_fmt: NV_ENC_BUFFER_FORMAT_ARGB,
             frame_idx: 0,
             fps,
+            initialized: false,
         };
-        inst.configure_and_allocate()?;
+        inst.open_and_configure()?;
         Ok(inst)
     }
 
-    fn configure_and_allocate(&mut self) -> Result<(), String> {
+    fn open_and_configure(&mut self) -> Result<(), String> {
         let _guard = self
             .runtime
             .session_lock
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (mut preset_cfg, preset_guid) = self.query_preset_config()?;
+        self.cu_ctx = self.runtime.create_floating_ctx()?;
+        let _ctx = CudaCtxGuard::enter(self.runtime, self.cu_ctx);
+        self.encoder = open_nvenc_session(
+            &self.runtime.fn_table,
+            self.cu_ctx,
+            self.runtime.api_maj,
+            self.runtime.api_min,
+        )?;
+        let (mut preset_cfg, preset_guid) = self.query_preset_config_locked()?;
         let plan = RateControlPlan::for_stream(self.width, self.height, self.fps);
         apply_low_latency_config(&mut preset_cfg, &plan)?;
         self.init_encoder(&preset_cfg, preset_guid)?;
+        self.initialized = true;
         self.allocate_io_buffers()
     }
 
     /// Fetch the driver's low-latency `NV_ENC_PRESET_CONFIG` for the selected H.264 preset.
+    #[cfg(test)]
     fn query_preset_config(&self) -> Result<(Vec<u8>, Guid), String> {
+        let _guard = self
+            .runtime
+            .session_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ctx = CudaCtxGuard::enter(self.runtime, self.cu_ctx);
+        self.query_preset_config_locked()
+    }
+
+    fn query_preset_config_locked(&self) -> Result<(Vec<u8>, Guid), String> {
         let preset_guid = select_h264_preset(&self.runtime.fn_table, self.encoder)?;
         let mut preset_cfg = vec![0_u8; 16_384];
         write_u32_le(&mut preset_cfg, 0, self.sv(5))?;
@@ -391,8 +451,14 @@ impl NvencH264Encoder {
                 self.width, self.height, frame.width, frame.height
             ));
         }
-        // No global lock: `&mut self` gives this session exclusive access to its own NVENC
-        // handle, input buffer, and bitstream buffer, so parallel sessions never contend here.
+        // Shared read lock allows parallel streams to encode simultaneously without contending
+        // with each other, while preventing races with session open/init/destroy write locks.
+        let _guard = self
+            .runtime
+            .session_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ctx = CudaCtxGuard::enter(self.runtime, self.cu_ctx);
         let pitch = self.upload_frame_to_input(frame)?;
         let is_idr = force_idr || self.frame_idx == 0;
         let mut pic = AlignedBuf::<4096>::zeroed();
@@ -493,6 +559,24 @@ impl NvencH264Encoder {
     const fn sv(&self, struct_ver: u32) -> u32 {
         self.runtime.api_maj | (self.runtime.api_min << 24) | (struct_ver << 16) | (0x7 << 28)
     }
+
+    fn flush_eos(&self) {
+        if !self.initialized || self.encoder.is_null() {
+            return;
+        }
+        let Ok(enc_fn) = table_fn::<NvEncPtrParamFn>(&self.runtime.fn_table, FN_ENCODE_PICTURE)
+        else {
+            return;
+        };
+        let mut eos = AlignedBuf::<4096>::zeroed();
+        if write_u32_le(&mut eos, 0, self.sv(7)).is_err()
+            || write_u32_le(&mut eos, 16, NV_ENC_PIC_FLAG_EOS).is_err()
+        {
+            return;
+        }
+        // SAFETY: `eos` matches `NV_ENC_PIC_PARAMS` v7 with `NV_ENC_PIC_FLAG_EOS` on live `self.encoder`.
+        let _rc = unsafe { enc_fn(self.encoder, eos.as_mut_ptr()) };
+    }
 }
 
 impl Drop for NvencH264Encoder {
@@ -500,31 +584,43 @@ impl Drop for NvencH264Encoder {
         let _guard = self
             .runtime
             .session_lock
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.input_buf.is_null()
-            && let Ok(f) =
-                table_fn::<NvEncHandleParamFn>(&self.runtime.fn_table, FN_DESTROY_INPUT_BUF)
         {
-            // SAFETY: Destroy NVENC input buffer before encoder teardown.
-            unsafe {
-                let _rc = f(self.encoder, self.input_buf);
+            let _ctx = CudaCtxGuard::enter(self.runtime, self.cu_ctx);
+            self.flush_eos();
+            if !self.input_buf.is_null()
+                && let Ok(f) =
+                    table_fn::<NvEncHandleParamFn>(&self.runtime.fn_table, FN_DESTROY_INPUT_BUF)
+            {
+                // SAFETY: Destroy NVENC input buffer before encoder teardown.
+                unsafe {
+                    let _rc = f(self.encoder, self.input_buf);
+                }
+            }
+            if !self.bs_buf.is_null()
+                && let Ok(f) =
+                    table_fn::<NvEncHandleParamFn>(&self.runtime.fn_table, FN_DESTROY_BS_BUF)
+            {
+                // SAFETY: Destroy NVENC bitstream buffer before encoder teardown.
+                unsafe {
+                    let _rc = f(self.encoder, self.bs_buf);
+                }
+            }
+            if !self.encoder.is_null()
+                && let Ok(f) =
+                    table_fn::<NvEncDestroyFn>(&self.runtime.fn_table, FN_DESTROY_ENCODER)
+            {
+                // SAFETY: Destroy NVENC encoder handle before tearing down its per-session `CUcontext`.
+                unsafe {
+                    let _rc = f(self.encoder);
+                }
             }
         }
-        if !self.bs_buf.is_null()
-            && let Ok(f) = table_fn::<NvEncHandleParamFn>(&self.runtime.fn_table, FN_DESTROY_BS_BUF)
-        {
-            // SAFETY: Destroy NVENC bitstream buffer before encoder teardown.
+        if !self.cu_ctx.is_null() {
+            // SAFETY: `self.cu_ctx` is owned exclusively by this encoder and its session was destroyed above.
             unsafe {
-                let _rc = f(self.encoder, self.bs_buf);
-            }
-        }
-        if !self.encoder.is_null()
-            && let Ok(f) = table_fn::<NvEncDestroyFn>(&self.runtime.fn_table, FN_DESTROY_ENCODER)
-        {
-            // SAFETY: Destroy NVENC encoder handle while shared `NvencRuntime` stays alive.
-            unsafe {
-                let _rc = f(self.encoder);
+                let _rc = (self.runtime.cu_ctx_destroy)(self.cu_ctx);
             }
         }
     }
@@ -625,10 +721,22 @@ fn copy_pixels_into_nvenc(
     Ok(())
 }
 
-fn init_cuda_context(cuda_lib: &Library) -> Result<(*mut c_void, CuCtxDestroyFn), String> {
+fn init_cuda_device(
+    cuda_lib: &Library,
+) -> Result<
+    (
+        c_int,
+        CuCtxCreateFn,
+        CuCtxPushCurrentFn,
+        CuCtxPopCurrentFn,
+        CuCtxDestroyFn,
+    ),
+    String,
+> {
     let cu_init: CuInitFn = load_sym(cuda_lib, b"cuInit\0")?;
     let cu_dev_get: CuDeviceGetFn = load_sym(cuda_lib, b"cuDeviceGet\0")?;
     let cu_ctx_create: CuCtxCreateFn = load_sym(cuda_lib, b"cuCtxCreate_v2\0")?;
+    let cu_ctx_push: CuCtxPushCurrentFn = load_sym(cuda_lib, b"cuCtxPushCurrent_v2\0")?;
     let cu_ctx_pop: CuCtxPopCurrentFn = load_sym(cuda_lib, b"cuCtxPopCurrent_v2\0")?;
     let cu_ctx_destroy: CuCtxDestroyFn = load_sym(cuda_lib, b"cuCtxDestroy_v2\0")?;
 
@@ -643,16 +751,7 @@ fn init_cuda_context(cuda_lib: &Library) -> Result<(*mut c_void, CuCtxDestroyFn)
     if rc_dev != 0 {
         return Err(format!("cuDeviceGet(0) failed ({rc_dev})"));
     }
-    let mut ctx: *mut c_void = ptr::null_mut();
-    // SAFETY: Create CUDA context on device 0; cleaned up in `Drop` or error path.
-    let rc_ctx = unsafe { cu_ctx_create(&raw mut ctx, 0, dev) };
-    if rc_ctx != 0 || ctx.is_null() {
-        return Err(format!("cuCtxCreate_v2 failed ({rc_ctx})"));
-    }
-    let mut popped: *mut c_void = ptr::null_mut();
-    // SAFETY: Pop the newly created context so it floats across threads using `NvencRuntime`.
-    let _rc_pop = unsafe { cu_ctx_pop(&raw mut popped) };
-    Ok((ctx, cu_ctx_destroy))
+    Ok((dev, cu_ctx_create, cu_ctx_push, cu_ctx_pop, cu_ctx_destroy))
 }
 
 fn create_nvenc_fn_table(nvenc_lib: &Library) -> Result<(u32, u32, Vec<u64>), String> {
@@ -818,6 +917,14 @@ fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, String> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_nvenc_guard() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_NVENC_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST_NVENC_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
 mod tests {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -886,6 +993,7 @@ mod tests {
 
     #[test]
     fn solid_colors_round_trip_for_bgra_and_rgba() {
+        let _nvenc_test = test_nvenc_guard();
         let (w, h) = (320_u32, 256_u32);
         let Ok(mut enc) = NvencH264Encoder::try_new(w, h) else {
             return;
@@ -894,24 +1002,29 @@ mod tests {
             return;
         }
         let colors: [[u8; 3]; 4] = [[0, 0, 0], [255, 0, 0], [0, 255, 0], [0, 0, 255]];
+        let mut encoded = Vec::new();
         for fmt in [XSIM_FRAME_BGRA, XSIM_FRAME_RGBA] {
             for want in colors {
                 let frame = solid_frame(w, h, fmt, want);
-                let annexb = enc.encode_frame(&frame, true).unwrap();
-                let got = ffmpeg_center_rgb(&annexb, w as usize, h as usize)
-                    .unwrap_or_else(|| panic!("ffmpeg decode failed fmt={fmt:#x}"));
-                for (g, e) in got.iter().zip(want) {
-                    assert!(
-                        g.abs_diff(e) <= 25,
-                        "fmt={fmt:#x} want={want:?} got={got:?}"
-                    );
-                }
+                encoded.push((fmt, want, enc.encode_frame(&frame, true).unwrap()));
+            }
+        }
+        drop(enc);
+        for (fmt, want, annexb) in encoded {
+            let got = ffmpeg_center_rgb(&annexb, w as usize, h as usize)
+                .unwrap_or_else(|| panic!("ffmpeg decode failed fmt={fmt:#x}"));
+            for (g, e) in got.iter().zip(want) {
+                assert!(
+                    g.abs_diff(e) <= 25,
+                    "fmt={fmt:#x} want={want:?} got={got:?}"
+                );
             }
         }
     }
 
     #[test]
     fn iphone_geometry_at_120_and_60_hz_opens_and_encodes() {
+        let _nvenc_test = test_nvenc_guard();
         for fps in [120_u32, 60] {
             let Ok(mut enc) = NvencH264Encoder::try_new_with_fps(1170, 2532, fps) else {
                 return;
@@ -925,6 +1038,7 @@ mod tests {
 
     #[test]
     fn concurrent_nvenc_sessions_encode_safely_across_threads() {
+        let _nvenc_test = test_nvenc_guard();
         if NvencH264Encoder::try_new(320, 256).is_err() {
             return;
         }
@@ -1023,6 +1137,7 @@ mod tests {
 
     #[test]
     fn live_preset_config_matches_verified_v9_layout() {
+        let _nvenc_test = test_nvenc_guard();
         let Ok(enc) = NvencH264Encoder::try_new(320, 256) else {
             return;
         };
@@ -1041,6 +1156,7 @@ mod tests {
 
     #[test]
     fn periodic_idr_repeats_sps_pps_and_forced_idr_is_honoured() {
+        let _nvenc_test = test_nvenc_guard();
         let (w, h) = (320_u32, 256_u32);
         let Ok(mut enc) = NvencH264Encoder::try_new_with_fps(w, h, 4) else {
             return;
@@ -1081,22 +1197,24 @@ mod tests {
 
     #[test]
     fn two_parallel_sessions_encode_without_global_lock_contention() {
+        let _nvenc_test = test_nvenc_guard();
         let (w, h) = (640_u32, 360_u32);
         if NvencH264Encoder::try_new(w, h).is_err() {
             return;
         }
-        let runtime = nvenc_runtime().unwrap();
         let encoders = [
             NvencH264Encoder::try_new_with_fps(w, h, 30).expect("open a"),
             NvencH264Encoder::try_new_with_fps(w, h, 30).expect("open b"),
         ];
-        // Holding the runtime-wide setup lock must not stall steady-state encoding.
-        let held = runtime.session_lock.lock().unwrap();
+        // Both sessions enter steady-state encoding simultaneously under shared read locks.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
         let handles: Vec<_> = encoders
             .into_iter()
             .enumerate()
             .map(|(idx, mut enc)| {
+                let start = Arc::clone(&barrier);
                 std::thread::spawn(move || {
+                    start.wait();
                     for i in 0..45_u32 {
                         let frame = varied_frame(w, h, i + u32::try_from(idx).unwrap_or(0) * 100);
                         let annexb = enc.encode_frame(&frame, i % 15 == 0).expect("encode");
@@ -1110,7 +1228,6 @@ mod tests {
             .into_iter()
             .map(|h| h.join().expect("parallel nvenc session panicked"))
             .collect();
-        drop(held);
         drop(finished);
     }
 }

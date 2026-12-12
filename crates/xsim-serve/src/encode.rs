@@ -476,6 +476,7 @@ mod tests {
 
     #[test]
     fn openh264_and_nvenc_in_process_encode_multiple_frames_truthfully() {
+        let _nvenc_test = crate::codec_ffi::nvenc::test_nvenc_guard();
         let mut sw = H264StreamEncoder::with_preference(CodecPreference::Openh264);
         let small = sample_frame(64, 64);
         let p0 = sw.encode_frame(&small).unwrap();
@@ -488,8 +489,10 @@ mod tests {
         let auto_pkt = auto.encode_frame(&big).unwrap();
         assert_ne!(auto_pkt, [] as [u8; 0]);
         assert!(auto.backend_kind().is_some());
+        let auto_kind = auto.backend_kind();
+        drop(auto);
         if crate::codec_ffi::nvenc::NvencH264Encoder::try_new(256, 256).is_ok() {
-            assert_eq!(auto.backend_kind(), Some(H264BackendKind::Nvenc));
+            assert_eq!(auto_kind, Some(H264BackendKind::Nvenc));
         }
 
         // VA-API probe either reports an active H.264 encode profile or a truthful error.
