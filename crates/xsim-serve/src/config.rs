@@ -9,7 +9,7 @@ use crate::auth::ServeOptions;
 use crate::codec_ffi::CodecPreference;
 
 /// CLI usage summary for `xsim serve` and `xsim-serve`.
-pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--http-listen <ADDR:PORT>] [--a11y-socket <PATH>] [--audio-socket <PATH>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--auth-token <TOKEN>] [--oauth-secret <SECRET>] [--oauth-issuer <ISSUER>] [--oauth-audience <AUD>] [--oauth-client <ID:SECRET>] [--codec auto|nvenc|vaapi|openh264] [--state-dir <PATH>] [--disable-mcp] [--quiet] [--frame-trace]";
+pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--http-listen <ADDR:PORT>] [--a11y-socket <PATH>] [--audio-socket <PATH>] [--webinspector-socket <PATH>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--auth-token <TOKEN>] [--oauth-secret <SECRET>] [--oauth-issuer <ISSUER>] [--oauth-audience <AUD>] [--oauth-client <ID:SECRET>] [--codec auto|nvenc|vaapi|openh264] [--state-dir <PATH>] [--disable-mcp] [--quiet] [--frame-trace]";
 
 /// Selected host audio output backend for guest `audio.sock` PCM streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -93,6 +93,7 @@ pub struct ServeConfig {
     pub verbosity: LogVerbosity,
     pub a11y_socket: Option<PathBuf>,
     pub audio_socket: Option<PathBuf>,
+    pub webinspector_socket: Option<PathBuf>,
     pub audio_backend: AudioBackendKind,
     pub control: Option<SimctlControlConfig>,
 }
@@ -135,17 +136,12 @@ impl ServeConfig {
         if let Some(path) = &self.audio_socket {
             ensure_abs("audio_socket", path)?;
         }
-        if let Some(path) = &self.a11y_socket {
-            ensure_abs("a11y_socket", path)?;
-            if path == &self.display_socket
-                || path == &self.input_socket
-                || path == &self.effective_shm_path()
-                || Some(path) == self.audio_socket.as_ref()
-                || Some(path) == self.serve_socket.as_ref()
-            {
-                return Err("--a11y-socket requires a distinct path".to_owned());
-            }
-        }
+        self.validate_distinct_opt("--a11y-socket", "a11y_socket", self.a11y_socket.as_ref())?;
+        self.validate_distinct_opt(
+            "--webinspector-socket",
+            "webinspector_socket",
+            self.webinspector_socket.as_ref(),
+        )?;
         if let Some(ctrl) = &self.control {
             ctrl.validate()?;
         }
@@ -154,6 +150,36 @@ impl ServeConfig {
         }
         if self.ffmpeg_bin.as_os_str().is_empty() {
             return Err("--ffmpeg-bin cannot be empty".to_owned());
+        }
+        Ok(())
+    }
+
+    fn validate_distinct_opt(
+        &self,
+        flag: &str,
+        name: &str,
+        target: Option<&PathBuf>,
+    ) -> Result<(), String> {
+        let Some(path) = target else {
+            return Ok(());
+        };
+        ensure_abs(name, path)?;
+        let shm = self.effective_shm_path();
+        let matches = [
+            Some(&self.display_socket),
+            Some(&self.input_socket),
+            Some(&shm),
+            self.serve_socket.as_ref(),
+            self.audio_socket.as_ref(),
+            self.a11y_socket.as_ref(),
+            self.webinspector_socket.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|other| *other == path)
+        .count();
+        if matches > 1 {
+            return Err(format!("{flag} requires a distinct path"));
         }
         Ok(())
     }
@@ -189,6 +215,7 @@ struct ServeParseBuilder {
     verbosity: LogVerbosity,
     a11y_socket: Option<PathBuf>,
     audio_socket: Option<PathBuf>,
+    webinspector_socket: Option<PathBuf>,
     audio_backend: AudioBackendKind,
     simctl_bin: Option<PathBuf>,
     simctl_udid: Option<String>,
@@ -226,6 +253,10 @@ impl ServeParseBuilder {
             }
             "--audio-socket" => {
                 self.audio_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
+                return Ok(());
+            }
+            "--webinspector-socket" => {
+                self.webinspector_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
                 return Ok(());
             }
             "--audio-backend" => {
@@ -398,6 +429,7 @@ fn parse_serve_args_inner(
         verbosity: b.verbosity,
         a11y_socket: b.a11y_socket,
         audio_socket: b.audio_socket,
+        webinspector_socket: b.webinspector_socket,
         audio_backend: b.audio_backend,
         control,
     };
@@ -434,6 +466,39 @@ mod tests {
         assert_eq!(
             parse_serve_args(&args).unwrap().a11y_socket,
             Some(PathBuf::from("/tmp/a11y.sock"))
+        );
+    }
+
+    #[test]
+    fn webinspector_socket_requires_an_absolute_distinct_path() {
+        let mut args = vecs(&[
+            "--display-socket",
+            "/tmp/d",
+            "--input-socket",
+            "/tmp/i",
+            "--serve-socket",
+            "/tmp/s",
+            "--a11y-socket",
+            "/tmp/a11y.sock",
+            "--webinspector-socket",
+        ]);
+        assert!(parse_serve_args(&args).is_err());
+        for invalid in [
+            "",
+            "relative",
+            "/tmp/i",
+            "/tmp/s",
+            "/tmp/frames.shm",
+            "/tmp/a11y.sock",
+        ] {
+            args.push(invalid.to_owned());
+            assert!(parse_serve_args(&args).is_err());
+            args.pop();
+        }
+        args.push("/tmp/webinspector.sock".to_owned());
+        assert_eq!(
+            parse_serve_args(&args).unwrap().webinspector_socket,
+            Some(PathBuf::from("/tmp/webinspector.sock"))
         );
     }
 

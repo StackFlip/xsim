@@ -49,6 +49,7 @@ fn base_cfg(root: &Path, audio: bool) -> ServeConfig {
         verbosity: LogVerbosity::Quiet,
         a11y_socket: None,
         audio_socket: audio.then(|| root.join("audio.sock")),
+        webinspector_socket: None,
         audio_backend: AudioBackendKind::Null,
         control: None,
     }

@@ -501,6 +501,7 @@ fn start_live_serve(root: &Path, ctx: &SimctlContext) -> Result<ServeHandle, Str
         verbosity: LogVerbosity::Quiet,
         a11y_socket: Some(root.join("a11y.sock")),
         audio_socket: None,
+        webinspector_socket: None,
         audio_backend: AudioBackendKind::Null,
         control: None,
     };

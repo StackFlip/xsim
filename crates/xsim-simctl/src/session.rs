@@ -48,11 +48,12 @@ const PNG_MAGIC: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const PINNED_OCI_TOML: &str = include_str!("../../../pins/oci.toml");
 const DEFAULT_LOCAL_OCI_TAG: &str = "localhost/xsim-runtime:wave6.29";
-const SOCK_FILES: [&str; 9] = [
+const SOCK_FILES: [&str; 10] = [
     "display.sock",
     "input.sock",
     "audio.sock",
     "a11y.sock",
+    "webinspector.sock",
     "frames.shm",
     "gpud.sock",
     "power.sock",
@@ -1651,6 +1652,8 @@ fn start_serve_daemon(
         socket_dir.join("a11y.sock").display().to_string(),
         "--audio-socket".to_owned(),
         socket_dir.join("audio.sock").display().to_string(),
+        "--webinspector-socket".to_owned(),
+        socket_dir.join("webinspector.sock").display().to_string(),
         "--shm-path".to_owned(),
         socket_dir.join("frames.shm").display().to_string(),
         "--serve-socket".to_owned(),

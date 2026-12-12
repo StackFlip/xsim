@@ -39,6 +39,8 @@ from runtime.common import (  # noqa: E402
     sha256_bytes,
     sha256_file,
 )
+from runtime.phase_g_webinspector_bridge import compile_webinspector_bridge  # noqa: E402
+from runtime.phase_g_xcuitest_bridge import compile_xcuitest_bridge  # noqa: E402
 
 EXPECTED_TRAMPOLINE_SPECIAL_ADDR = 0x10000169A
 EXPECTED_TRAMPOLINE_SPAWN_ADDR = 0x1000016EA
@@ -1865,6 +1867,15 @@ def prepare_runtime(
         out_dir / "bridges" / "XsimA11yHostSim.dylib",
         runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
     )
+    bridges["webinspector_sim"] = compile_webinspector_bridge(
+        out_dir / "bridges" / "XsimWebInspectorSim.dylib",
+        runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
+    )
+    bridges["xcuitest_bridge"] = compile_xcuitest_bridge(
+        None,
+        out_dir / "bridges" / "XsimXCUITestBridge.dylib",
+        runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
+    )
     bridges["indigo_input_bridge"] = compile_indigo_input_bridge(
         out_dir / "bridges" / "indigo-input-bridge",
         Path(str(toolchain["sysroot"])),
@@ -1981,6 +1992,15 @@ def rebuild_bridges_only(
     )
     bridges["a11y_host_sim"] = compile_a11y_host_bridge(
         out_dir / "bridges" / "XsimA11yHostSim.dylib",
+        runtime_version=runtime_version,
+    )
+    bridges["webinspector_sim"] = compile_webinspector_bridge(
+        out_dir / "bridges" / "XsimWebInspectorSim.dylib",
+        runtime_version=runtime_version,
+    )
+    bridges["xcuitest_bridge"] = compile_xcuitest_bridge(
+        None,
+        out_dir / "bridges" / "XsimXCUITestBridge.dylib",
         runtime_version=runtime_version,
     )
     bridges["indigo_input_bridge"] = compile_indigo_input_bridge(

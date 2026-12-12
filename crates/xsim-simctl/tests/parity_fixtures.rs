@@ -325,6 +325,7 @@ fn captures_live_png_screenshot_from_xsim_serve() {
         verbosity: LogVerbosity::Quiet,
         a11y_socket: None,
         audio_socket: None,
+        webinspector_socket: None,
         audio_backend: AudioBackendKind::Auto,
         control: None,
     };

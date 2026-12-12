@@ -18,6 +18,7 @@ use crate::frame_store::FrameStore;
 use crate::http::{ServeCtx, run_tcp_accept_loop, run_unix_accept_loop};
 use crate::ingest::{bind_unix_listener_blocking, run_ingest_loop};
 use crate::input::InputForwarder;
+use crate::web_inspector::WebInspectorHub;
 
 /// Running `xsim-serve` daemon handle owning socket listeners and background worker threads.
 #[derive(Debug)]
@@ -64,6 +65,12 @@ impl ServeHandle {
             .map(bind_unix_listener_blocking)
             .transpose()
             .map_err(|e| format!("bind a11y_socket failed: {e}"))?;
+        let webinspector_listener = config
+            .webinspector_socket
+            .as_deref()
+            .map(bind_unix_listener_blocking)
+            .transpose()
+            .map_err(|e| format!("bind webinspector_socket failed: {e}"))?;
         let http_addr = tcp_listener
             .as_ref()
             .and_then(|listener| listener.local_addr().ok());
@@ -93,6 +100,8 @@ impl ServeHandle {
             input: Arc::clone(&input),
             a11y: a11y_listener.map(|listener| spawn_a11y(listener, &shutdown, &mut threads)),
             audio: audio.clone(),
+            webinspector: webinspector_listener
+                .map(|listener| spawn_webinspector(listener, &shutdown, &mut threads)),
             shutdown: Arc::clone(&shutdown),
             ffmpeg_bin: Arc::from(config.ffmpeg_bin.as_path()),
             control: config.control.clone(),
@@ -183,6 +192,9 @@ impl ServeHandle {
         if let Some(audio_sock) = &self.config.audio_socket {
             fs::remove_file(audio_sock).ok();
         }
+        if let Some(sock) = &self.config.webinspector_socket {
+            fs::remove_file(sock).ok();
+        }
         if let Some(serve_sock) = &self.config.serve_socket {
             fs::remove_file(serve_sock).ok();
         }
@@ -208,6 +220,20 @@ fn spawn_a11y(
     threads: &mut Vec<JoinHandle<()>>,
 ) -> Arc<A11yHub> {
     let hub = Arc::new(A11yHub::default());
+    let worker = Arc::clone(&hub);
+    let stop = Arc::clone(shutdown);
+    threads.push(thread::spawn(move || {
+        worker.run_accept_loop(&listener, &stop);
+    }));
+    hub
+}
+
+fn spawn_webinspector(
+    listener: UnixListener,
+    shutdown: &Arc<AtomicBool>,
+    threads: &mut Vec<JoinHandle<()>>,
+) -> Arc<WebInspectorHub> {
+    let hub = Arc::new(WebInspectorHub::default());
     let worker = Arc::clone(&hub);
     let stop = Arc::clone(shutdown);
     threads.push(thread::spawn(move || {
@@ -284,6 +310,9 @@ fn wake_accept_loops(config: &ServeConfig, http_addr: Option<SocketAddr>) {
     }
     if let Some(audio_sock) = &config.audio_socket {
         drop(UnixStream::connect(audio_sock));
+    }
+    if let Some(sock) = &config.webinspector_socket {
+        drop(UnixStream::connect(sock));
     }
     if let Some(serve_sock) = &config.serve_socket {
         drop(UnixStream::connect(serve_sock));

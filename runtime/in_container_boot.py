@@ -602,6 +602,9 @@ def stage_boot_configurations(
     if (bridges_dir / "XsimA11yHostSim.dylib").is_file():
         sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimA11yHostSim.dylib")
         base_env["XSIM_A11Y_SOCKET"] = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/a11y.sock"
+    if (bridges_dir / "XsimWebInspectorSim.dylib").is_file():
+        sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimWebInspectorSim.dylib")
+        base_env["XSIM_WEBINSPECTOR_SOCKET"] = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/webinspector.sock"
     sim_inject = ":".join(sim_inject_paths)
     audio_bridge_darwin = None
     if has_bridge("XsimAudioHostSim.dylib", "audio_host_sim"):

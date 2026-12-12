@@ -518,6 +518,27 @@ class RuntimeUnitTests(unittest.TestCase):
             for env in (boot["ChildDefaults"], boot["Self"], spawn):
                 self.assertEqual(env["DYLD_INSERT_LIBRARIES"].split(":").count(path), 1)
 
+    def test_webinspector_bridge_injection_requires_prepared_dylib(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prepared = root / "prepared"
+            bridge = prepared / "bridges/XsimWebInspectorSim.dylib"
+            bridge.parent.mkdir(parents=True)
+            path = in_container_boot.darwin_path(str(bridge))
+            with mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", str(prepared)):
+                missing = self._stage(root, "missing")
+                bridge.touch()
+                ready = self._stage(root, "ready")
+            absent = json.loads((missing / "spawn-env.json").read_text())["env"]
+            self.assertNotIn("XSIM_WEBINSPECTOR_SOCKET", absent)
+            self.assertNotIn(bridge.name, absent["DYLD_INSERT_LIBRARIES"])
+            boot = plistlib.loads((ready / "config/launchd_bootstrap.plist").read_bytes())["Bootstrap"]
+            spawn = json.loads((ready / "spawn-env.json").read_text())["env"]
+            for env in (boot["Child"], boot["Self"], spawn):
+                self.assertEqual(env["XSIM_WEBINSPECTOR_SOCKET"], "/Volumes/SystemRoot/run/xsim/webinspector.sock")
+            for env in (boot["ChildDefaults"], boot["Self"], spawn):
+                self.assertEqual(env["DYLD_INSERT_LIBRARIES"].split(":").count(path), 1)
+
     def test_boot_script_fits_clippy_include_limit(self) -> None:
         self.assertLessEqual((RUNTIME_DIR / "in_container_boot.py").stat().st_size, 65_536)
 

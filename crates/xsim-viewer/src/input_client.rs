@@ -679,6 +679,7 @@ mod tests {
             verbosity: LogVerbosity::Quiet,
             a11y_socket: None,
             audio_socket: None,
+            webinspector_socket: None,
             audio_backend: AudioBackendKind::Auto,
             control: None,
         };

@@ -3,11 +3,14 @@
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+use xsim_serve::config::{AudioBackendKind, LogVerbosity, ServeConfig};
+use xsim_serve::server::ServeHandle;
 use xsim_serve::web_inspector::WebInspectorHub;
 
 #[cfg(test)]
@@ -173,4 +176,67 @@ fn unresponsive_guest_returns_a_bounded_rpc_error() {
     worker.join().unwrap().unwrap();
     reader.join().unwrap().unwrap();
     assert_eq!(hub.client_count(), 0);
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test owns its unique temporary socket directory"
+)]
+fn serve_handle_binds_routes_and_cleans_webinspector_socket() {
+    let dir = std::env::temp_dir().join(format!("xsim-wir-serve-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wi_sock = dir.join("webinspector.sock");
+    let cfg = ServeConfig {
+        display_socket: dir.join("display.sock"),
+        input_socket: dir.join("input.sock"),
+        shm_path: None,
+        serve_socket: Some(dir.join("serve.sock")),
+        http_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        ffmpeg_bin: std::path::PathBuf::from("ffmpeg"),
+        verbosity: LogVerbosity::Quiet,
+        a11y_socket: None,
+        audio_socket: None,
+        webinspector_socket: Some(wi_sock.clone()),
+        audio_backend: AudioBackendKind::Null,
+        control: None,
+    };
+    let handle = ServeHandle::start(&cfg).unwrap();
+    let addr = handle.bound_http_addr().unwrap();
+    let app = guest(&wi_sock, 42);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        let mut http = TcpStream::connect(addr).unwrap();
+        http.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut raw = String::new();
+        http.read_to_string(&mut raw).unwrap();
+        if let Some((_, body)) = raw.split_once("\r\n\r\n")
+            && serde_json::from_str::<Value>(body).is_ok_and(|h| h["webinspector_clients"] == 1)
+        {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        ready,
+        "expected /health to report webinspector_clients == 1"
+    );
+
+    let reply = exchange(
+        UnixStream::connect(&wi_sock).unwrap(),
+        "Runtime.evaluate",
+        &json!({"targetId": "wv-42-0", "expression": "1+1"}),
+    );
+    assert_eq!(reply["result"]["pid"], 42);
+    assert_eq!(reply["result"]["value"], 42);
+
+    handle.shutdown();
+    app.join().unwrap();
+    assert!(!wi_sock.exists());
+    drop(std::fs::remove_dir_all(&dir));
 }

@@ -813,6 +813,7 @@ mod tests {
             verbosity: LogVerbosity::Quiet,
             a11y_socket: None,
             audio_socket: None,
+            webinspector_socket: None,
             audio_backend: AudioBackendKind::Auto,
             control: None,
         };
@@ -893,6 +894,7 @@ mod tests {
             verbosity: LogVerbosity::Quiet,
             a11y_socket: None,
             audio_socket: None,
+            webinspector_socket: None,
             audio_backend: AudioBackendKind::Auto,
             control: Some(config::SimctlControlConfig {
                 simctl_bin: mock_bin,
@@ -952,6 +954,7 @@ mod tests {
             verbosity: LogVerbosity::Quiet,
             a11y_socket: None,
             audio_socket: Some(audio_sock.clone()),
+            webinspector_socket: None,
             audio_backend: AudioBackendKind::Null,
             control: None,
         };
@@ -1027,6 +1030,7 @@ mod tests {
             verbosity: LogVerbosity::Quiet,
             a11y_socket: None,
             audio_socket: None,
+            webinspector_socket: None,
             audio_backend: AudioBackendKind::Auto,
             control: None,
         };
@@ -1127,6 +1131,7 @@ mod tests {
             verbosity: LogVerbosity::Quiet,
             a11y_socket: None,
             audio_socket: None,
+            webinspector_socket: None,
             audio_backend: AudioBackendKind::Auto,
             control: mock.map(|simctl_bin| config::SimctlControlConfig {
                 simctl_bin,

@@ -29,6 +29,7 @@ use crate::hub::{HUB_HTML, SelfHubDescriptor, discover_fleet_devices};
 use crate::input::InputForwarder;
 use crate::mcp::{McpDispatchCtx, handle_mcp_http};
 use crate::opus_ogg::{OggOpusStreamer, opus_available};
+use crate::web_inspector::WebInspectorHub;
 use crate::websocket::{WsOpcode, compute_ws_accept, read_ws_frame, write_ws_frame};
 use crate::{FrameHeader, InputEvent, VideoCodec};
 
@@ -93,6 +94,7 @@ pub struct ServeCtx {
     pub input: Arc<InputForwarder>,
     pub a11y: Option<Arc<A11yHub>>,
     pub audio: Option<Arc<AudioServer>>,
+    pub webinspector: Option<Arc<WebInspectorHub>>,
     pub shutdown: Arc<AtomicBool>,
     pub ffmpeg_bin: Arc<Path>,
     pub control: Option<SimctlControlConfig>,
@@ -497,6 +499,7 @@ struct HealthResponse {
     audio: AudioHealth,
     pub orientation: &'static str,
     a11y_clients: usize,
+    webinspector_clients: usize,
 }
 
 fn handle_health(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx) -> bool {
@@ -528,6 +531,10 @@ fn handle_health(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx
         audio,
         orientation: ctx.store.orientation().as_str(),
         a11y_clients: ctx.a11y.as_ref().map_or(0, |hub| hub.client_count()),
+        webinspector_clients: ctx
+            .webinspector
+            .as_ref()
+            .map_or(0, |hub| hub.client_count()),
     })
 }
 
