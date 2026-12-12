@@ -31,7 +31,7 @@ globe, live MobileSafari `https://stackflip.dev`, and `Step 6g` frame attributio
 
 ## v1.0 Baseline Architecture & Ecosystem Expansion Track (Stages F–I — Required Before Joint v1.0)
 
-Adopted 2026-12-11 following the two-stage Architecture Council ([/home/sal/dev/xsim-linux/docs/v1-baseline-plan.md](/home/sal/dev/xsim-linux/docs/v1-baseline-plan.md)) — promotes all former Post-v1 tracks plus Council 2 clean-room moves into the `v1.0` baseline (strictly zero code copied from `x86sim/*`):
+StackFlip adopted the `v1.0` baseline on 2026-12-11 after the two-stage Architecture Council. The baseline includes all former Post-v1 tracks and the clean-room architecture specifications from the second stage.
 
 | Milestone | Status | Scope | Exit Criteria |
 | --- | --- | --- | --- |

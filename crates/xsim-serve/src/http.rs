@@ -632,7 +632,7 @@ pub(crate) fn run_clipboard_copy(
 }
 
 const SIMCTL_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
-const SIMCTL_FOREGROUND_TIMEOUT: Duration = Duration::from_secs(5);
+const SIMCTL_FOREGROUND_TIMEOUT: Duration = Duration::from_secs(15);
 
 type ControlError = (&'static str, &'static str);
 
@@ -656,7 +656,7 @@ fn run_simctl_control(
     run_child_with_timeout(cmd, stdin_bytes, SIMCTL_CONTROL_TIMEOUT)
 }
 
-/// Run `xsim --engine <engine> internal frontmost <udid>` with a 5 s timeout.
+/// Run `xsim --engine <engine> internal frontmost <udid>` with a 15 s timeout for `GET /foreground`.
 fn run_simctl_frontmost(
     ctrl: &SimctlControlConfig,
     timeout: Duration,
@@ -1366,16 +1366,17 @@ mod tests {
 
     #[test]
     fn frontmost_runs_internal_verb_without_simctl_subcommand_and_maps_failures() {
+        assert_eq!(SIMCTL_FOREGROUND_TIMEOUT, SIMCTL_CONTROL_TIMEOUT);
         let (ctrl, root) = mock_ctrl(
             "fg",
             "printf '%s|%s|%s\\n' \"$XSIM_STATE_DIR\" \"$XSIM_RUNTIMES_DIR\" \"$*\" >&2\necho '{\"bundleId\":\"com.a.b\",\"pid\":9}'",
         );
-        let out = run_simctl_frontmost(&ctrl, Duration::from_secs(5)).unwrap();
+        let out = run_simctl_frontmost(&ctrl, SIMCTL_FOREGROUND_TIMEOUT).unwrap();
         assert_eq!(parse_foreground(&out).unwrap().pid, Some(9));
 
         let (failing, root_f) = mock_ctrl("fg-fail", "exit 3");
         assert_eq!(
-            run_simctl_frontmost(&failing, Duration::from_secs(5)),
+            run_simctl_frontmost(&failing, SIMCTL_FOREGROUND_TIMEOUT),
             Err(("502 Bad Gateway", "simctl_failed"))
         );
         let (slow, root_s) = mock_ctrl("fg-slow", "sleep 5");
