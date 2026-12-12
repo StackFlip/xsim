@@ -27,6 +27,32 @@ const MAX_H264_FPS: u32 = 240;
 const NVENC_MIN_WIDTH: u32 = 160;
 const NVENC_MIN_HEIGHT: u32 = 64;
 
+const NV_ENC_PARAMS_RC_CBR: u32 = 2;
+
+/// Byte offset of `NV_ENC_CONFIG` inside `NV_ENC_PRESET_CONFIG` (`version` word + 4 bytes padding).
+const PRESET_CFG_BASE: usize = 8;
+/// `NV_ENC_CONFIG.gopLength` (verified against `NvEncGetEncodePresetConfigEx`, API 13.0, driver 580).
+const CFG_GOP_LENGTH: usize = PRESET_CFG_BASE + 20;
+/// `NV_ENC_CONFIG.frameIntervalP` (`1` = IPPP).
+const CFG_FRAME_INTERVAL_P: usize = PRESET_CFG_BASE + 24;
+/// `NV_ENC_CONFIG.rcParams` (`NV_ENC_RC_PARAMS`, 128 bytes).
+const CFG_RC_BASE: usize = PRESET_CFG_BASE + 40;
+const RC_MODE: usize = CFG_RC_BASE + 4;
+const RC_AVERAGE_BITRATE: usize = CFG_RC_BASE + 20;
+const RC_MAX_BITRATE: usize = CFG_RC_BASE + 24;
+const RC_VBV_BUFFER_SIZE: usize = CFG_RC_BASE + 28;
+const RC_VBV_INITIAL_DELAY: usize = CFG_RC_BASE + 32;
+/// `NV_ENC_CONFIG.encodeCodecConfig` (`NV_ENC_CONFIG_H264` union arm) follows the 128-byte `rcParams`.
+const CFG_H264_BASE: usize = CFG_RC_BASE + 128;
+/// `NV_ENC_CONFIG_H264` leading bitfield word (`repeatSPSPPS` is bit 12).
+const H264_FLAGS: usize = CFG_H264_BASE;
+const H264_IDR_PERIOD: usize = CFG_H264_BASE + 8;
+const H264_FLAG_REPEAT_SPSPPS: u32 = 1 << 12;
+/// VBV buffer depth in frames of average bitrate (bounds IDR burst latency).
+const VBV_FRAMES: u64 = 2;
+const MIN_BITRATE: u64 = 1_000_000;
+const MAX_BITRATE: u64 = 40_000_000;
+
 const FN_GET_ENCODE_GUIDS: usize = 5;
 const FN_GET_PRESET_GUIDS: usize = 10;
 const FN_INITIALIZE_ENCODER: usize = 12;
@@ -249,10 +275,19 @@ impl NvencH264Encoder {
             .session_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mut preset_cfg, preset_guid) = self.query_preset_config()?;
+        let plan = RateControlPlan::for_stream(self.width, self.height, self.fps);
+        apply_low_latency_config(&mut preset_cfg, &plan)?;
+        self.init_encoder(&preset_cfg, preset_guid)?;
+        self.allocate_io_buffers()
+    }
+
+    /// Fetch the driver's low-latency `NV_ENC_PRESET_CONFIG` for the selected H.264 preset.
+    fn query_preset_config(&self) -> Result<(Vec<u8>, Guid), String> {
         let preset_guid = select_h264_preset(&self.runtime.fn_table, self.encoder)?;
         let mut preset_cfg = vec![0_u8; 16_384];
         write_u32_le(&mut preset_cfg, 0, self.sv(5))?;
-        write_u32_le(&mut preset_cfg, 8, self.sv(9))?;
+        write_u32_le(&mut preset_cfg, PRESET_CFG_BASE, self.sv(9))?;
         let preset_fn: NvGetPresetCfgExFn = table_fn(&self.runtime.fn_table, FN_GET_PRESET_CFG_EX)?;
         // SAFETY: `preset_cfg` matches `NV_ENC_PRESET_CONFIG` v5 / `NV_ENC_CONFIG` v9 ABI.
         let rc = unsafe {
@@ -267,8 +302,7 @@ impl NvencH264Encoder {
         if rc != 0 {
             return Err(format!("NvEncGetEncodePresetConfigEx failed ({rc})"));
         }
-        self.init_encoder(&preset_cfg, preset_guid)?;
-        self.allocate_io_buffers()
+        Ok((preset_cfg, preset_guid))
     }
 
     fn init_encoder(&mut self, preset_cfg: &[u8], preset_guid: Guid) -> Result<(), String> {
@@ -283,7 +317,7 @@ impl NvencH264Encoder {
         write_u32_le(&mut init_buf, 52, self.fps)?;
         write_u32_le(&mut init_buf, 56, 1)?;
         write_u32_le(&mut init_buf, 64, 1)?;
-        let cfg_addr = preset_cfg.as_ptr().wrapping_add(8).addr();
+        let cfg_addr = preset_cfg.as_ptr().wrapping_add(PRESET_CFG_BASE).addr();
         write_u64_le(&mut init_buf, 88, u64::try_from(cfg_addr).unwrap_or(0))?;
         write_u32_le(&mut init_buf, 96, self.width)?;
         write_u32_le(&mut init_buf, 100, self.height)?;
@@ -357,11 +391,8 @@ impl NvencH264Encoder {
                 self.width, self.height, frame.width, frame.height
             ));
         }
-        let _guard = self
-            .runtime
-            .session_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // No global lock: `&mut self` gives this session exclusive access to its own NVENC
+        // handle, input buffer, and bitstream buffer, so parallel sessions never contend here.
         let pitch = self.upload_frame_to_input(frame)?;
         let is_idr = force_idr || self.frame_idx == 0;
         let mut pic = AlignedBuf::<4096>::zeroed();
@@ -497,6 +528,55 @@ impl Drop for NvencH264Encoder {
             }
         }
     }
+}
+
+/// Low-latency GOP / rate-control targets applied on top of the driver preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RateControlPlan {
+    gop_length: u32,
+    bitrate: u32,
+    vbv_size: u32,
+}
+
+impl RateControlPlan {
+    /// Two-second GOP, CBR at ~0.07 bits/pixel/frame (clamped), and a two-frame VBV.
+    fn for_stream(width: u32, height: u32, fps: u32) -> Self {
+        let fps = fps.max(1);
+        let pixel_rate = u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(u64::from(fps));
+        let bitrate = (pixel_rate.saturating_mul(7) / 100).clamp(MIN_BITRATE, MAX_BITRATE);
+        let vbv = (bitrate / u64::from(fps)).saturating_mul(VBV_FRAMES);
+        Self {
+            gop_length: fps.saturating_mul(2).max(1),
+            bitrate: u32::try_from(bitrate).unwrap_or(u32::MAX),
+            vbv_size: u32::try_from(vbv).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// Overwrite GOP, IPPP, CBR/VBV, `idrPeriod`, and `repeatSPSPPS` inside a preset `NV_ENC_CONFIG`.
+///
+/// Refuses to write when the driver preset does not match the verified v9 layout.
+fn apply_low_latency_config(preset_cfg: &mut [u8], plan: &RateControlPlan) -> Result<(), String> {
+    let gop = read_u32_le(preset_cfg, CFG_GOP_LENGTH)?;
+    let idr = read_u32_le(preset_cfg, H264_IDR_PERIOD)?;
+    let interval_p = read_u32_le(preset_cfg, CFG_FRAME_INTERVAL_P)?;
+    if gop != idr || !(1..=4).contains(&interval_p) {
+        return Err(format!(
+            "NV_ENC_CONFIG layout mismatch (gopLength={gop} idrPeriod={idr} frameIntervalP={interval_p})"
+        ));
+    }
+    write_u32_le(preset_cfg, CFG_GOP_LENGTH, plan.gop_length)?;
+    write_u32_le(preset_cfg, CFG_FRAME_INTERVAL_P, 1)?;
+    write_u32_le(preset_cfg, RC_MODE, NV_ENC_PARAMS_RC_CBR)?;
+    write_u32_le(preset_cfg, RC_AVERAGE_BITRATE, plan.bitrate)?;
+    write_u32_le(preset_cfg, RC_MAX_BITRATE, plan.bitrate)?;
+    write_u32_le(preset_cfg, RC_VBV_BUFFER_SIZE, plan.vbv_size)?;
+    write_u32_le(preset_cfg, RC_VBV_INITIAL_DELAY, plan.vbv_size)?;
+    write_u32_le(preset_cfg, H264_IDR_PERIOD, plan.gop_length)?;
+    let flags = read_u32_le(preset_cfg, H264_FLAGS)?;
+    write_u32_le(preset_cfg, H264_FLAGS, flags | H264_FLAG_REPEAT_SPSPPS)
 }
 
 fn copy_pixels_into_nvenc(
@@ -866,5 +946,171 @@ mod tests {
         for handle in handles {
             handle.join().expect("concurrent nvenc thread panicked");
         }
+    }
+
+    fn nal_types(annexb: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 3 < annexb.len() {
+            if annexb[i] == 0 && annexb[i + 1] == 0 && annexb[i + 2] == 1 {
+                out.push(annexb[i + 3] & 0x1f);
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn varied_frame(w: u32, h: u32, idx: u32) -> RawFrame {
+        let shade = u8::try_from(idx.wrapping_mul(37) % 251).unwrap_or(0);
+        solid_frame(w, h, XSIM_FRAME_BGRA, [shade, 255 - shade, shade / 2])
+    }
+
+    #[test]
+    fn rate_control_plan_uses_two_second_gop_and_bounded_cbr() {
+        let plan = RateControlPlan::for_stream(1170, 2532, 60);
+        assert_eq!(plan.gop_length, 120);
+        assert_eq!(u64::from(plan.bitrate), 1170_u64 * 2532 * 60 * 7 / 100);
+        assert_eq!(u64::from(plan.vbv_size), u64::from(plan.bitrate) / 60 * 2);
+        let tiny = RateControlPlan::for_stream(160, 64, 1);
+        assert_eq!(tiny.gop_length, 2);
+        assert_eq!(u64::from(tiny.bitrate), MIN_BITRATE);
+        let huge = RateControlPlan::for_stream(8192, 8192, 240);
+        assert_eq!(u64::from(huge.bitrate), MAX_BITRATE);
+        assert_eq!(RateControlPlan::for_stream(64, 64, 0).gop_length, 2);
+    }
+
+    #[test]
+    fn apply_low_latency_config_writes_verified_offsets_and_rejects_foreign_layout() {
+        let plan = RateControlPlan::for_stream(1920, 1080, 60);
+        let mut cfg = vec![0_u8; 4096];
+        write_u32_le(&mut cfg, CFG_GOP_LENGTH, 30).unwrap();
+        write_u32_le(&mut cfg, H264_IDR_PERIOD, 30).unwrap();
+        write_u32_le(&mut cfg, CFG_FRAME_INTERVAL_P, 3).unwrap();
+        write_u32_le(&mut cfg, H264_FLAGS, 0x1).unwrap();
+        apply_low_latency_config(&mut cfg, &plan).unwrap();
+        assert_eq!(read_u32_le(&cfg, CFG_GOP_LENGTH).unwrap(), 120);
+        assert_eq!(read_u32_le(&cfg, H264_IDR_PERIOD).unwrap(), 120);
+        assert_eq!(read_u32_le(&cfg, CFG_FRAME_INTERVAL_P).unwrap(), 1);
+        assert_eq!(read_u32_le(&cfg, RC_MODE).unwrap(), NV_ENC_PARAMS_RC_CBR);
+        assert_eq!(read_u32_le(&cfg, RC_AVERAGE_BITRATE).unwrap(), plan.bitrate);
+        assert_eq!(read_u32_le(&cfg, RC_MAX_BITRATE).unwrap(), plan.bitrate);
+        assert_eq!(
+            read_u32_le(&cfg, RC_VBV_BUFFER_SIZE).unwrap(),
+            plan.vbv_size
+        );
+        assert_eq!(
+            read_u32_le(&cfg, H264_FLAGS).unwrap(),
+            0x1 | H264_FLAG_REPEAT_SPSPPS
+        );
+        assert_eq!(
+            (
+                CFG_GOP_LENGTH,
+                CFG_FRAME_INTERVAL_P,
+                RC_MODE,
+                RC_AVERAGE_BITRATE
+            ),
+            (28, 32, 52, 68)
+        );
+        assert_eq!((H264_FLAGS, H264_IDR_PERIOD), (176, 184));
+
+        let mut foreign = vec![0_u8; 4096];
+        write_u32_le(&mut foreign, CFG_GOP_LENGTH, 30).unwrap();
+        write_u32_le(&mut foreign, H264_IDR_PERIOD, 7).unwrap();
+        assert!(apply_low_latency_config(&mut foreign, &plan).is_err());
+    }
+
+    #[test]
+    fn live_preset_config_matches_verified_v9_layout() {
+        let Ok(enc) = NvencH264Encoder::try_new(320, 256) else {
+            return;
+        };
+        let (cfg, _guid) = enc.query_preset_config().unwrap();
+        assert_eq!(read_u32_le(&cfg, PRESET_CFG_BASE).unwrap(), enc.sv(9));
+        let gop = read_u32_le(&cfg, CFG_GOP_LENGTH).unwrap();
+        assert!(gop >= 1);
+        assert_eq!(read_u32_le(&cfg, H264_IDR_PERIOD).unwrap(), gop);
+        assert!((1..=4).contains(&read_u32_le(&cfg, CFG_FRAME_INTERVAL_P).unwrap()));
+        assert!(read_u32_le(&cfg, RC_MODE).unwrap() <= NV_ENC_PARAMS_RC_CBR);
+        let mut patched = cfg;
+        let plan = RateControlPlan::for_stream(320, 256, 60);
+        apply_low_latency_config(&mut patched, &plan).unwrap();
+        assert_eq!(read_u32_le(&patched, CFG_GOP_LENGTH).unwrap(), 120);
+    }
+
+    #[test]
+    fn periodic_idr_repeats_sps_pps_and_forced_idr_is_honoured() {
+        let (w, h) = (320_u32, 256_u32);
+        let Ok(mut enc) = NvencH264Encoder::try_new_with_fps(w, h, 4) else {
+            return;
+        };
+        if enc.fps() != 4 {
+            return;
+        }
+        let mut idr_frames = Vec::new();
+        for i in 0..20_u32 {
+            let annexb = enc.encode_frame(&varied_frame(w, h, i), i == 11).unwrap();
+            let types = nal_types(&annexb);
+            if types.contains(&5) {
+                idr_frames.push(i);
+                assert!(
+                    types.contains(&7) && types.contains(&8),
+                    "frame {i}: {types:?}"
+                );
+            } else {
+                assert!(types.contains(&1), "frame {i}: {types:?}");
+                assert!(!types.contains(&7), "frame {i}: {types:?}");
+            }
+        }
+        // gopLength = 2 * fps = 8: first frame, forced frame 11, and periodic IDRs in between.
+        assert_eq!(idr_frames.first(), Some(&0));
+        assert!(
+            idr_frames.contains(&8),
+            "periodic IDR missing: {idr_frames:?}"
+        );
+        assert!(
+            idr_frames.contains(&11),
+            "forced IDR missing: {idr_frames:?}"
+        );
+        assert!(
+            idr_frames.windows(2).all(|p| p[1] - p[0] <= 8),
+            "{idr_frames:?}"
+        );
+    }
+
+    #[test]
+    fn two_parallel_sessions_encode_without_global_lock_contention() {
+        let (w, h) = (640_u32, 360_u32);
+        if NvencH264Encoder::try_new(w, h).is_err() {
+            return;
+        }
+        let runtime = nvenc_runtime().unwrap();
+        let encoders = [
+            NvencH264Encoder::try_new_with_fps(w, h, 30).expect("open a"),
+            NvencH264Encoder::try_new_with_fps(w, h, 30).expect("open b"),
+        ];
+        // Holding the runtime-wide setup lock must not stall steady-state encoding.
+        let held = runtime.session_lock.lock().unwrap();
+        let handles: Vec<_> = encoders
+            .into_iter()
+            .enumerate()
+            .map(|(idx, mut enc)| {
+                std::thread::spawn(move || {
+                    for i in 0..45_u32 {
+                        let frame = varied_frame(w, h, i + u32::try_from(idx).unwrap_or(0) * 100);
+                        let annexb = enc.encode_frame(&frame, i % 15 == 0).expect("encode");
+                        assert!(nal_types(&annexb).iter().any(|t| matches!(t, 1 | 5)));
+                    }
+                    enc
+                })
+            })
+            .collect();
+        let finished: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().expect("parallel nvenc session panicked"))
+            .collect();
+        drop(held);
+        drop(finished);
     }
 }

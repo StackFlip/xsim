@@ -2,10 +2,10 @@
 
 use std::io::{ErrorKind, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::{HardwareButton, InputEvent, MAX_FINGER_INDEX};
 
@@ -22,6 +22,8 @@ const XSIM_INPUT_BUTTON: u32 = 3;
 const XSIM_INPUT_DOWN: u32 = 1;
 const XSIM_INPUT_UP: u32 = 2;
 const XSIM_INPUT_MOVE: u32 = 3;
+/// Delay between a hardware button tap's down and up packets.
+const BUTTON_TAP_HOLD: Duration = Duration::from_millis(80);
 
 #[derive(Debug)]
 struct ForwarderState {
@@ -31,6 +33,8 @@ struct ForwarderState {
     last_x: [f64; 2],
     last_y: [f64; 2],
     buttons_down: [bool; 5],
+    /// Bumped on every button state change so stale delayed releases can be discarded.
+    button_gen: [u64; 5],
     keys_down: [bool; 256],
 }
 
@@ -43,16 +47,36 @@ impl Default for ForwarderState {
             last_x: [0.0; 2],
             last_y: [0.0; 2],
             buttons_down: [false; 5],
+            button_gen: [0; 5],
             keys_down: [false; 256],
         }
     }
 }
 
+/// One scheduled hardware button release.
+#[derive(Debug, Clone, Copy)]
+struct PendingRelease {
+    due: Instant,
+    button: HardwareButton,
+    generation: u64,
+}
+
+/// Delayed-release schedule shared with the worker thread.
+#[derive(Debug, Default)]
+struct ReleaseQueue {
+    pending: Vec<PendingRelease>,
+    stop: bool,
+}
+
+type SharedReleaseQueue = Arc<(Mutex<ReleaseQueue>, Condvar)>;
+
 /// Thread-safe forwarder enforcing `indigo-input-bridge` monotonic state machine invariants.
 #[derive(Debug)]
 pub struct InputForwarder {
-    state: Mutex<ForwarderState>,
-    connected: AtomicBool,
+    state: Arc<Mutex<ForwarderState>>,
+    connected: Arc<AtomicBool>,
+    releases: SharedReleaseQueue,
+    release_worker: Option<JoinHandle<()>>,
 }
 
 impl Default for InputForwarder {
@@ -61,13 +85,48 @@ impl Default for InputForwarder {
     }
 }
 
+impl Drop for InputForwarder {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.releases;
+            let mut queue = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.stop = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.release_worker.take() {
+            handle.join().ok();
+        }
+    }
+}
+
 impl InputForwarder {
     /// Create a new [`InputForwarder`] with no connected Indigo bridge client.
+    ///
+    /// Spawns the single delayed-button-release worker thread (stopped on drop).
     #[must_use]
     pub fn new() -> Self {
+        let state = Arc::new(Mutex::new(ForwarderState::default()));
+        let connected = Arc::new(AtomicBool::new(false));
+        let releases: SharedReleaseQueue =
+            Arc::new((Mutex::new(ReleaseQueue::default()), Condvar::new()));
+        let release_worker = {
+            let (state_c, connected_c, releases_c) = (
+                Arc::clone(&state),
+                Arc::clone(&connected),
+                Arc::clone(&releases),
+            );
+            thread::Builder::new()
+                .name("xsim-input-release".to_owned())
+                .spawn(move || run_release_worker(&releases_c, &state_c, &connected_c))
+                .ok()
+        };
         Self {
-            state: Mutex::new(ForwarderState::default()),
-            connected: AtomicBool::new(false),
+            state,
+            connected,
+            releases,
+            release_worker,
         }
     }
 
@@ -156,25 +215,43 @@ impl InputForwarder {
         res
     }
 
+    /// Send button-down now and schedule the matching up [`BUTTON_TAP_HOLD`] later without blocking.
+    ///
+    /// Returns the immediately written packets plus one scheduled release. A newer event on the
+    /// same button bumps its generation, which cancels the stale scheduled release.
     fn forward_button_tap(&self, button: HardwareButton) -> Result<u64, String> {
-        let down_count = self.with_connected_state(|guard| {
+        let slot = button.slot_index();
+        let (down_count, generation) = self.with_connected_state(|guard| {
             let mut pkts = Vec::with_capacity(2);
-            let slot = button.slot_index();
             if guard.buttons_down.get(slot).copied() == Some(true) {
                 plan_button_state(guard, button, false, &mut pkts);
             }
             plan_button_state(guard, button, true, &mut pkts);
             write_packet_batch(guard, &pkts)?;
-            Ok(u64::try_from(pkts.len()).unwrap_or(0))
+            let generation = guard.button_gen.get(slot).copied().unwrap_or(0);
+            Ok((u64::try_from(pkts.len()).unwrap_or(0), generation))
         })?;
-        thread::sleep(Duration::from_millis(80));
-        let up_count = self.with_connected_state(|guard| {
-            let mut pkts = Vec::with_capacity(1);
-            plan_button_state(guard, button, false, &mut pkts);
-            write_packet_batch(guard, &pkts)?;
-            Ok(u64::try_from(pkts.len()).unwrap_or(0))
-        })?;
-        Ok(down_count.saturating_add(up_count))
+        if self.release_worker.is_none() {
+            // Worker thread unavailable: fall back to a truthful inline release.
+            thread::sleep(BUTTON_TAP_HOLD);
+            release_if_current(&self.state, &self.connected, button, generation);
+        } else {
+            self.schedule_release(button, generation);
+        }
+        Ok(down_count.saturating_add(1))
+    }
+
+    fn schedule_release(&self, button: HardwareButton, generation: u64) {
+        let (lock, cv) = &*self.releases;
+        let mut queue = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.pending.push(PendingRelease {
+            due: Instant::now() + BUTTON_TAP_HOLD,
+            button,
+            generation,
+        });
+        cv.notify_all();
     }
 
     fn forward_scroll_delta(
@@ -432,6 +509,64 @@ fn set_touch_slot(state: &mut ForwarderState, idx: usize, touching: bool, x: f64
     }
 }
 
+/// Release `button` if no newer button event happened since `generation` was observed.
+fn release_if_current(
+    state: &Mutex<ForwarderState>,
+    connected: &AtomicBool,
+    button: HardwareButton,
+    generation: u64,
+) {
+    let mut guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.client.is_none() {
+        connected.store(false, Ordering::Release);
+        return;
+    }
+    if guard.button_gen.get(button.slot_index()).copied() != Some(generation) {
+        return;
+    }
+    let mut pkts = Vec::with_capacity(1);
+    plan_button_state(&mut guard, button, false, &mut pkts);
+    if write_packet_batch(&mut guard, &pkts).is_err() && guard.client.is_none() {
+        connected.store(false, Ordering::Release);
+    }
+}
+
+/// Single worker serving every delayed button release until `stop` is set.
+fn run_release_worker(
+    releases: &SharedReleaseQueue,
+    state: &Mutex<ForwarderState>,
+    connected: &AtomicBool,
+) {
+    let (lock, cv) = &**releases;
+    let mut queue = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while !queue.stop {
+        let now = Instant::now();
+        if let Some(idx) = queue.pending.iter().position(|p| p.due <= now) {
+            let due = queue.pending.swap_remove(idx);
+            drop(queue);
+            release_if_current(state, connected, due.button, due.generation);
+            queue = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            continue;
+        }
+        queue = match queue.pending.iter().map(|p| p.due).min() {
+            Some(next_due) => {
+                cv.wait_timeout(queue, next_due.saturating_duration_since(now))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0
+            }
+            None => cv
+                .wait(queue)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        };
+    }
+}
+
 fn plan_button_state(
     state: &mut ForwarderState,
     button: HardwareButton,
@@ -458,6 +593,9 @@ fn plan_button_state(
     ));
     if let Some(s) = state.buttons_down.get_mut(slot) {
         *s = pressed;
+    }
+    if let Some(generation) = state.button_gen.get_mut(slot) {
+        *generation = generation.saturating_add(1);
     }
 }
 
@@ -551,12 +689,10 @@ fn put_slice(dst: &mut [u8; XSIM_INPUT_SIZE], offset: usize, src: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-
     use super::*;
     use crate::ingest::bind_unix_listener;
+    use std::io::Read;
+    use std::path::PathBuf;
 
     fn assert_sequences(client: &mut UnixStream, count: usize) {
         let mut buf = vec![0_u8; count * XSIM_INPUT_SIZE];
@@ -757,7 +893,7 @@ mod tests {
                 .unwrap()
         });
         thread::sleep(Duration::from_millis(8));
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         assert!(fwd.is_connected());
         let key_count = fwd
             .forward_event(InputEvent::KeyPress {
@@ -778,5 +914,128 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         handle.join().ok();
         std::fs::remove_file(&sock_path).ok();
+    }
+
+    fn read_packet_state(client: &mut UnixStream) -> std::io::Result<(u64, u32)> {
+        let mut buf = [0_u8; XSIM_INPUT_SIZE];
+        client.read_exact(&mut buf)?;
+        let seq = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+        let state = u32::from_le_bytes(buf[44..48].try_into().unwrap());
+        assert_eq!(
+            u32::from_le_bytes(buf[12..16].try_into().unwrap()),
+            XSIM_INPUT_BUTTON
+        );
+        Ok((seq, state))
+    }
+
+    fn connected_forwarder(
+        tag: &str,
+    ) -> (
+        Arc<InputForwarder>,
+        UnixStream,
+        Arc<AtomicBool>,
+        JoinHandle<()>,
+        PathBuf,
+    ) {
+        let sock_path = PathBuf::from(format!(
+            "/tmp/xsim-serve-input-{tag}-{}.sock",
+            std::process::id()
+        ));
+        let listener = bind_unix_listener(&sock_path).unwrap();
+        let fwd = Arc::new(InputForwarder::new());
+        let fwd_c = Arc::clone(&fwd);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let handle = thread::spawn(move || fwd_c.run_accept_loop(&listener, &stop_c));
+        let client = UnixStream::connect(&sock_path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        while !fwd.is_connected() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        (fwd, client, stop, handle, sock_path)
+    }
+
+    #[test]
+    fn home_tap_returns_immediately_and_releases_after_80ms() {
+        let (fwd, mut client, stop, handle, path) = connected_forwarder("tap-async");
+        let t0 = Instant::now();
+        let sent = fwd.forward_event(InputEvent::HomeButton).unwrap();
+        let returned = t0.elapsed();
+        assert_eq!(sent, 2, "one immediate down + one scheduled up");
+        assert!(
+            returned < Duration::from_millis(20),
+            "tap blocked for {returned:?}"
+        );
+
+        assert_eq!(
+            read_packet_state(&mut client).unwrap(),
+            (1, XSIM_INPUT_DOWN)
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(60),
+            "down must be immediate"
+        );
+        assert_eq!(read_packet_state(&mut client).unwrap(), (2, XSIM_INPUT_UP));
+        let up_at = t0.elapsed();
+        assert!(
+            up_at >= Duration::from_millis(70) && up_at < Duration::from_millis(400),
+            "up delivered at {up_at:?}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn rapid_double_tap_cancels_stale_release_and_keeps_button_held_for_second_tap() {
+        let (fwd, mut client, stop, handle, path) = connected_forwarder("tap-double");
+        let t0 = Instant::now();
+        fwd.forward_event(InputEvent::HomeButton).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(fwd.forward_event(InputEvent::HomeButton).unwrap(), 3);
+        assert!(t0.elapsed() < Duration::from_millis(70));
+
+        // down(1) | up(2) down(3) from the second tap | the first tap's release at +80 ms is cancelled.
+        let states: Vec<_> = (0..3)
+            .map(|_| read_packet_state(&mut client).unwrap())
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                (1, XSIM_INPUT_DOWN),
+                (2, XSIM_INPUT_UP),
+                (3, XSIM_INPUT_DOWN)
+            ]
+        );
+        // The only remaining release is the second tap's, due ~80 ms after it (>= 110 ms overall).
+        assert_eq!(read_packet_state(&mut client).unwrap(), (4, XSIM_INPUT_UP));
+        assert!(
+            t0.elapsed() >= Duration::from_millis(100),
+            "{:?}",
+            t0.elapsed()
+        );
+        client
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        assert!(
+            read_packet_state(&mut client).is_err(),
+            "no stray release expected"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn dropping_forwarder_stops_release_worker_promptly() {
+        let fwd = InputForwarder::new();
+        fwd.schedule_release(HardwareButton::Home, 0);
+        let t0 = Instant::now();
+        drop(fwd);
+        assert!(t0.elapsed() < Duration::from_millis(500));
     }
 }

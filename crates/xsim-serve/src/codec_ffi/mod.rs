@@ -4,6 +4,7 @@ pub mod jpeg;
 pub mod nvenc;
 pub mod openh264;
 pub mod opus;
+pub mod shm_mmap;
 pub mod vaapi;
 
 use std::fmt;
@@ -13,6 +14,9 @@ use crate::ingest::{XSIM_FRAME_BGRA, XSIM_FRAME_RGBA};
 
 /// Default `H.264` target frame rate when no display refresh is configured.
 pub const DEFAULT_H264_FPS: u32 = 120;
+
+/// Default `/stream.xsf0` and `/ws?video=h264` frame rate, independent of display refresh.
+pub const DEFAULT_STREAM_H264_FPS: u32 = 60;
 
 /// User/runtime codec selection preference for in-process `H.264` streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

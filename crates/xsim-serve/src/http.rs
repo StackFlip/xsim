@@ -16,10 +16,10 @@ use serde::Serialize;
 use crate::audio::AudioServer;
 use crate::auth::{
     AuthDecision, ServeOptions, authorize_request, handle_oauth_token_request, now_unix_secs,
-    percent_decode,
+    parse_stream_fps, percent_decode,
 };
 use crate::config::SimctlControlConfig;
-use crate::encode::{H264StreamEncoder, encode_bgra_to_jpeg_view, encode_bgra_to_png};
+use crate::encode::{FramePacer, H264StreamEncoder, encode_bgra_to_jpeg_view, encode_bgra_to_png};
 use crate::frame_store::FrameStore;
 use crate::frame_store::{FrameView, ShmFrameReader};
 use crate::hub::{HUB_HTML, SelfHubDescriptor, discover_fleet_devices};
@@ -358,6 +358,11 @@ fn dispatch_non_ws_request(
         ("POST", "/oauth/token") => handle_oauth_token(&mut resp, req, ctx),
         ("POST", "/mcp") => handle_mcp_route(&mut resp, req, ctx),
         ("POST", "/input") => handle_post_input(&mut resp, &req.body, ctx),
+        ("GET", "/foreground") => handle_foreground(&mut resp, ctx),
+        ("POST", "/control/keyframe") => {
+            ctx.store.request_keyframe();
+            resp.json_ok(&OkResp { ok: true })
+        }
         ("POST", "/control/shake") => handle_control_shake(&mut resp, ctx),
         ("POST", "/control/orientation") => handle_control_orientation(&mut resp, &req.body, ctx),
         ("GET", "/clipboard") => handle_get_clipboard(&mut resp, ctx),
@@ -626,20 +631,54 @@ pub(crate) fn run_clipboard_copy(
     Ok(())
 }
 
-fn run_simctl_control(
-    ctrl: &SimctlControlConfig,
-    sub_args: &[&str],
-    stdin_bytes: Option<&[u8]>,
-) -> Result<Vec<u8>, (&'static str, &'static str)> {
+const SIMCTL_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+const SIMCTL_FOREGROUND_TIMEOUT: Duration = Duration::from_secs(5);
+
+type ControlError = (&'static str, &'static str);
+
+fn simctl_command(ctrl: &SimctlControlConfig, args: &[&str]) -> Command {
     let mut cmd = Command::new(&ctrl.simctl_bin);
-    cmd.arg("--engine")
-        .arg(&ctrl.engine)
-        .arg("simctl")
-        .args(sub_args)
+    cmd.args(args)
         .env("XSIM_STATE_DIR", &ctrl.state_dir)
         .env("XSIM_RUNTIMES_DIR", &ctrl.runtimes_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    cmd
+}
+
+fn run_simctl_control(
+    ctrl: &SimctlControlConfig,
+    sub_args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, ControlError> {
+    let mut cmd = simctl_command(ctrl, &["--engine", &ctrl.engine, "simctl"]);
+    cmd.args(sub_args);
+    run_child_with_timeout(cmd, stdin_bytes, SIMCTL_CONTROL_TIMEOUT)
+}
+
+/// Run `xsim --engine <engine> internal frontmost <udid>` with a 5 s timeout.
+fn run_simctl_frontmost(
+    ctrl: &SimctlControlConfig,
+    timeout: Duration,
+) -> Result<Vec<u8>, ControlError> {
+    let cmd = simctl_command(
+        ctrl,
+        &[
+            "--engine",
+            &ctrl.engine,
+            "internal",
+            "frontmost",
+            &ctrl.udid,
+        ],
+    );
+    run_child_with_timeout(cmd, None, timeout)
+}
+
+fn run_child_with_timeout(
+    mut cmd: Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Vec<u8>, ControlError> {
     cmd.stdin(if stdin_bytes.is_some() {
         Stdio::piped()
     } else {
@@ -658,7 +697,7 @@ fn run_simctl_control(
         }
         drop(stdin);
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(_status)) => {
@@ -680,6 +719,60 @@ fn run_simctl_control(
             }
             Err(_) => return Err(("502 Bad Gateway", "simctl_wait_failed")),
         }
+    }
+}
+
+/// Foreground-app payload returned by `GET /foreground` (`bundleId: null` on the home screen).
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct ForegroundResp {
+    #[serde(rename = "bundleId")]
+    bundle_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u64>,
+}
+
+/// Validate simctl's `{"bundleId":..,"pid":..}` / `{"bundleId":null}` / `null` output.
+fn parse_foreground(stdout: &[u8]) -> Option<ForegroundResp> {
+    let value: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+    if value.is_null() {
+        return Some(ForegroundResp {
+            bundle_id: None,
+            pid: None,
+        });
+    }
+    let obj = value.as_object()?;
+    let bundle_id = match obj.get("bundleId")? {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(id) if !id.is_empty() => Some(id.clone()),
+        _ => return None,
+    };
+    let pid = match obj.get("pid") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(raw) => Some(raw.as_u64()?),
+    };
+    Some(ForegroundResp { bundle_id, pid })
+}
+
+fn handle_foreground(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
+    let Some(ctrl) = ctx.control.as_ref() else {
+        return resp.json_status(
+            "501 Not Implemented",
+            &ErrorResp {
+                error: "control_unconfigured",
+            },
+        );
+    };
+    match run_simctl_frontmost(ctrl, SIMCTL_FOREGROUND_TIMEOUT) {
+        Ok(stdout) => match parse_foreground(&stdout) {
+            Some(fg) => resp.json_ok(&fg),
+            None => resp.json_status(
+                "502 Bad Gateway",
+                &ErrorResp {
+                    error: "invalid_foreground_response",
+                },
+            ),
+        },
+        Err(status_and_err) => resp.control_err(status_and_err),
     }
 }
 
@@ -818,6 +911,69 @@ fn handle_mjpeg_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx
     }
 }
 
+/// Per-connection `XSF0` video pump: paced frames, keyframe requests, and `H.264` encoding.
+struct VideoPump {
+    codec: VideoCodec,
+    display_id: u32,
+    h264: Option<H264StreamEncoder>,
+    pacer: FramePacer,
+    last_seq: u64,
+    last_kf_gen: u64,
+    shm_reader: ShmFrameReader,
+}
+
+impl VideoPump {
+    fn new(codec: VideoCodec, display_id: u32, fps: u32, ctx: &ServeCtx) -> Self {
+        Self {
+            codec,
+            display_id,
+            h264: (codec == VideoCodec::AvccH264).then(|| {
+                H264StreamEncoder::with_preference_and_fps(ctx.options.codec_preference, fps)
+            }),
+            pacer: FramePacer::new(fps, Instant::now()),
+            last_seq: 0,
+            last_kf_gen: ctx.store.keyframe_gen(),
+            shm_reader: ShmFrameReader::new(),
+        }
+    }
+
+    /// Wait up to [`WAIT_TICK`] for the next paced packet (`None` = nothing to send yet).
+    ///
+    /// A pending keyframe request always bypasses the frame-interval throttle.
+    fn next_packet(&mut self, ctx: &ServeCtx) -> Option<Vec<u8>> {
+        let (frame, force_idr) = ctx.store.wait_next_or_keyframe_into(
+            self.display_id,
+            self.last_seq,
+            self.last_kf_gen,
+            WAIT_TICK,
+            &mut self.shm_reader,
+        )?;
+        let now = Instant::now();
+        let remaining = self.pacer.remaining(now);
+        if !force_idr && !remaining.is_zero() {
+            // Too early for the target fps: sleep out the interval (waking on a keyframe request),
+            // then re-fetch so the newest frame is encoded instead of a stale one.
+            drop(frame);
+            let _kf = ctx.store.wait_keyframe_after(self.last_kf_gen, remaining);
+            return None;
+        }
+        let view = frame.as_view();
+        self.last_seq = view.seq;
+        if force_idr {
+            self.last_kf_gen = ctx.store.keyframe_gen();
+        }
+        self.pacer.mark_emitted(now);
+        encode_xsf0_packet(
+            view,
+            self.codec,
+            self.h264.as_mut(),
+            &ctx.ffmpeg_bin,
+            force_idr,
+        )
+        .ok()
+    }
+}
+
 fn handle_xsf0_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx) {
     let Ok(display_id) = parse_display_id(&req.query) else {
         write_json_status(
@@ -839,6 +995,16 @@ fn handle_xsf0_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx)
         );
         return;
     };
+    let Ok(fps) = parse_stream_fps(query_param(&req.query, "fps"), ctx.options.target_fps) else {
+        write_json_status(
+            writer,
+            "400 Bad Request",
+            &ErrorResp {
+                error: "invalid_fps",
+            },
+        );
+        return;
+    };
     let hdr = concat!(
         "HTTP/1.1 200 OK\r\n",
         "Content-Type: application/octet-stream\r\n",
@@ -848,24 +1014,9 @@ fn handle_xsf0_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx)
     if writer.write_all(hdr.as_bytes()).is_err() || writer.flush().is_err() {
         return;
     }
-    let mut h264 = (codec == VideoCodec::AvccH264).then(|| {
-        H264StreamEncoder::with_preference_and_fps(
-            ctx.options.codec_preference,
-            ctx.options.target_fps,
-        )
-    });
-    let mut last_seq = 0_u64;
-    let mut shm_reader = ShmFrameReader::new();
+    let mut pump = VideoPump::new(codec, display_id, fps, ctx);
     while !ctx.shutdown.load(Ordering::Relaxed) {
-        let Some(frame) =
-            ctx.store
-                .wait_next_for_display_into(display_id, last_seq, WAIT_TICK, &mut shm_reader)
-        else {
-            continue;
-        };
-        let view = frame.as_view();
-        last_seq = view.seq;
-        let Ok(pkt) = encode_xsf0_packet(view, codec, h264.as_mut(), &ctx.ffmpeg_bin) else {
+        let Some(pkt) = pump.next_packet(ctx) else {
             continue;
         };
         if writer.write_all(&pkt).is_err() || writer.flush().is_err() {
@@ -874,47 +1025,54 @@ fn handle_xsf0_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx)
     }
 }
 
+/// Validated `/ws` upgrade parameters.
+struct WsParams<'a> {
+    display_id: u32,
+    sec_key: &'a str,
+    video_codec: Option<VideoCodec>,
+    fps: u32,
+}
+
+fn parse_ws_params(req: &HttpRequest, default_fps: u32) -> Result<WsParams<'_>, &'static str> {
+    let display_id = parse_display_id(&req.query)?;
+    let sec_key = req
+        .headers
+        .get("sec-websocket-key")
+        .ok_or("missing_ws_key")?;
+    let video_codec = match query_param(&req.query, "video") {
+        None => None,
+        Some("mjpeg") => Some(VideoCodec::Mjpeg),
+        Some("h264") => Some(VideoCodec::AvccH264),
+        Some(_) => return Err("unsupported_codec"),
+    };
+    let fps = parse_stream_fps(query_param(&req.query, "fps"), default_fps)?;
+    Ok(WsParams {
+        display_id,
+        sec_key,
+        video_codec,
+        fps,
+    })
+}
+
 fn handle_websocket(
     mut reader: BufReader<Box<dyn BidirStream>>,
     mut writer: Box<dyn BidirStream>,
     req: &HttpRequest,
     ctx: &ServeCtx,
 ) {
-    let Ok(display_id) = parse_display_id(&req.query) else {
-        write_json_status(
-            &mut writer,
-            "400 Bad Request",
-            &ErrorResp {
-                error: "invalid_display_id",
-            },
-        );
-        return;
-    };
-    let Some(sec_key) = req.headers.get("sec-websocket-key") else {
-        write_json_status(
-            &mut writer,
-            "400 Bad Request",
-            &ErrorResp {
-                error: "missing_ws_key",
-            },
-        );
-        return;
-    };
-    let video_codec = match query_param(&req.query, "video") {
-        None => None,
-        Some("mjpeg") => Some(VideoCodec::Mjpeg),
-        Some("h264") => Some(VideoCodec::AvccH264),
-        Some(_) => {
-            write_json_status(
-                &mut writer,
-                "400 Bad Request",
-                &ErrorResp {
-                    error: "unsupported_codec",
-                },
-            );
+    let params = match parse_ws_params(req, ctx.options.target_fps) {
+        Ok(params) => params,
+        Err(error) => {
+            write_json_status(&mut writer, "400 Bad Request", &ErrorResp { error });
             return;
         }
     };
+    let WsParams {
+        display_id,
+        sec_key,
+        video_codec,
+        fps,
+    } = params;
     let accept = compute_ws_accept(sec_key);
     let resp = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
@@ -939,7 +1097,7 @@ fn handle_websocket(
         let ctx_c = ctx.clone();
         let w_c = Arc::clone(&writer_shared);
         let stop_c = Arc::clone(&ws_stop);
-        thread::spawn(move || ws_video_loop(&w_c, codec, display_id, &ctx_c, &stop_c))
+        thread::spawn(move || ws_video_loop(&w_c, codec, (display_id, fps), &ctx_c, &stop_c))
     });
 
     ws_input_loop(&mut reader, &writer_shared, ctx, &ws_stop);
@@ -952,28 +1110,13 @@ fn handle_websocket(
 fn ws_video_loop(
     writer: &Mutex<Box<dyn BidirStream>>,
     codec: VideoCodec,
-    display_id: u32,
+    (display_id, fps): (u32, u32),
     ctx: &ServeCtx,
     ws_stop: &AtomicBool,
 ) {
-    let mut h264 = (codec == VideoCodec::AvccH264).then(|| {
-        H264StreamEncoder::with_preference_and_fps(
-            ctx.options.codec_preference,
-            ctx.options.target_fps,
-        )
-    });
-    let mut last_seq = 0_u64;
-    let mut shm_reader = ShmFrameReader::new();
+    let mut pump = VideoPump::new(codec, display_id, fps, ctx);
     while !ws_stop.load(Ordering::Relaxed) && !ctx.shutdown.load(Ordering::Relaxed) {
-        let Some(frame) =
-            ctx.store
-                .wait_next_for_display_into(display_id, last_seq, WAIT_TICK, &mut shm_reader)
-        else {
-            continue;
-        };
-        let view = frame.as_view();
-        last_seq = view.seq;
-        let Ok(pkt) = encode_xsf0_packet(view, codec, h264.as_mut(), &ctx.ffmpeg_bin) else {
+        let Some(pkt) = pump.next_packet(ctx) else {
             continue;
         };
         let mut guard = writer
@@ -1029,12 +1172,13 @@ fn encode_xsf0_packet(
     codec: VideoCodec,
     h264: Option<&mut H264StreamEncoder>,
     ffmpeg_bin: &Path,
+    force_idr: bool,
 ) -> Result<Vec<u8>, String> {
     let payload = match codec {
         VideoCodec::Mjpeg => encode_bgra_to_jpeg_view(frame, ffmpeg_bin)?,
         VideoCodec::AvccH264 => {
             let encoder = h264.ok_or_else(|| "missing h264 encoder".to_owned())?;
-            encoder.encode_frame_view(frame)?
+            encoder.encode_frame_with_idr_view(frame, force_idr)?
         }
     };
     let payload_len = u32::try_from(payload.len()).map_err(|_| "payload exceeds u32".to_owned())?;
@@ -1163,4 +1307,94 @@ fn write_http_bytes_mode(
     writer.write_all(hdr.as_bytes()).is_ok()
         && writer.write_all(body).is_ok()
         && writer.flush().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn mock_ctrl(tag: &str, body: &str) -> (SimctlControlConfig, PathBuf) {
+        let root = PathBuf::from(format!("/tmp/xsim-serve-http-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+        let bin = root.join("mock-xsim.sh");
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ctrl = SimctlControlConfig {
+            simctl_bin: bin,
+            udid: "22222222-2222-2222-2222-222222222222".to_owned(),
+            state_dir: root.join("state"),
+            runtimes_dir: root.join("runtimes"),
+            engine: "podman".to_owned(),
+        };
+        (ctrl, root)
+    }
+
+    #[test]
+    fn parse_foreground_accepts_app_home_and_rejects_garbage() {
+        let app = parse_foreground(br#"{"bundleId":"com.apple.mobilesafari","pid":123}"#).unwrap();
+        assert_eq!(app.bundle_id.as_deref(), Some("com.apple.mobilesafari"));
+        assert_eq!(app.pid, Some(123));
+        let no_pid = parse_foreground(br#"{"bundleId":"com.example.app"}"#).unwrap();
+        assert_eq!(
+            (no_pid.bundle_id.as_deref(), no_pid.pid),
+            (Some("com.example.app"), None)
+        );
+        for home in [&b"null\n"[..], br#"{"bundleId":null}"#] {
+            let fg = parse_foreground(home).unwrap();
+            assert_eq!((fg.bundle_id, fg.pid), (None, None));
+        }
+        for bad in [
+            &b""[..],
+            b"not json",
+            b"[]",
+            br#"{"pid":1}"#,
+            br#"{"bundleId":7}"#,
+            br#"{"bundleId":"","pid":1}"#,
+            br#"{"bundleId":"a","pid":"x"}"#,
+        ] {
+            assert!(
+                parse_foreground(bad).is_none(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn frontmost_runs_internal_verb_without_simctl_subcommand_and_maps_failures() {
+        let (ctrl, root) = mock_ctrl(
+            "fg",
+            "printf '%s|%s|%s\\n' \"$XSIM_STATE_DIR\" \"$XSIM_RUNTIMES_DIR\" \"$*\" >&2\necho '{\"bundleId\":\"com.a.b\",\"pid\":9}'",
+        );
+        let out = run_simctl_frontmost(&ctrl, Duration::from_secs(5)).unwrap();
+        assert_eq!(parse_foreground(&out).unwrap().pid, Some(9));
+
+        let (failing, root_f) = mock_ctrl("fg-fail", "exit 3");
+        assert_eq!(
+            run_simctl_frontmost(&failing, Duration::from_secs(5)),
+            Err(("502 Bad Gateway", "simctl_failed"))
+        );
+        let (slow, root_s) = mock_ctrl("fg-slow", "sleep 5");
+        let t0 = Instant::now();
+        assert_eq!(
+            run_simctl_frontmost(&slow, Duration::from_millis(200)),
+            Err(("504 Gateway Timeout", "simctl_timeout"))
+        );
+        assert!(t0.elapsed() < Duration::from_secs(3));
+        let missing = SimctlControlConfig {
+            simctl_bin: root.join("absent"),
+            ..ctrl
+        };
+        assert_eq!(
+            run_simctl_frontmost(&missing, Duration::from_secs(1)),
+            Err(("502 Bad Gateway", "simctl_spawn_failed"))
+        );
+        for dir in [root, root_f, root_s] {
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
 }

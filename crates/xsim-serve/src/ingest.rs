@@ -6,7 +6,7 @@ use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -229,10 +229,25 @@ pub fn run_ingest_loop(
     }
 }
 
+/// Process-wide generation counter bumped whenever an ingest client (re)binds `frames.shm`.
+static SHM_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn next_shm_gen() -> u64 {
+    SHM_GEN.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+}
+
 struct ShmRingHeaderCache {
     slot_count: u32,
     slot_capacity: u64,
     display_id: u32,
+    shm_gen: u64,
+}
+
+/// Resolved `frames.shm` slot location for one published frame.
+struct ResolvedSlot {
+    offset: u64,
+    display_id: u32,
+    shm_gen: u64,
 }
 
 impl ShmRingHeaderCache {
@@ -241,17 +256,18 @@ impl ShmRingHeaderCache {
         shm_path: &Path,
         slot: u32,
         payload_len: usize,
-    ) -> Result<(u64, u32), String> {
+    ) -> Result<ResolvedSlot, String> {
         let payload_u64 =
             u64::try_from(payload_len).map_err(|_| "payload length overflow".to_owned())?;
         if let Some(entry) = cache
             && slot < entry.slot_count
             && payload_u64 <= entry.slot_capacity
         {
-            return Ok((
-                slot_byte_offset(slot, entry.slot_capacity),
-                entry.display_id,
-            ));
+            return Ok(ResolvedSlot {
+                offset: slot_byte_offset(slot, entry.slot_capacity),
+                display_id: entry.display_id,
+                shm_gen: entry.shm_gen,
+            });
         }
         let (slot_count, slot_capacity, display_id) = read_xsfr_ring_geometry(shm_path)?;
         if slot >= slot_count || payload_u64 > slot_capacity {
@@ -259,12 +275,18 @@ impl ShmRingHeaderCache {
                 "XSFR slot bounds failed slot={slot}/{slot_count} bytes={payload_u64}/{slot_capacity}"
             ));
         }
+        let shm_gen = next_shm_gen();
         *cache = Some(Self {
             slot_count,
             slot_capacity,
             display_id,
+            shm_gen,
         });
-        Ok((slot_byte_offset(slot, slot_capacity), display_id))
+        Ok(ResolvedSlot {
+            offset: slot_byte_offset(slot, slot_capacity),
+            display_id,
+            shm_gen,
+        })
     }
 }
 
@@ -379,15 +401,16 @@ fn publish_shm_frame(
     payload_len: usize,
     t0: Instant,
 ) -> Option<(FrameTransport, u64)> {
-    let (offset, xsfr_display) =
+    let resolved =
         ShmRingHeaderCache::resolve_offset(hdr_cache, shm_path, slot, payload_len).ok()?;
-    let display_id = hdr.display_id().unwrap_or(xsfr_display);
+    let display_id = hdr.display_id().unwrap_or(resolved.display_id);
     let ingest_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
     store.publish_shm_slot_display(
         display_id,
         ShmSlotMeta {
             shm_path: shm_path.to_path_buf(),
-            offset,
+            shm_gen: resolved.shm_gen,
+            offset: resolved.offset,
             payload_len,
             seq: hdr.sequence,
             width: hdr.width,

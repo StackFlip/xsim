@@ -2,12 +2,15 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
-use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::PathBuf;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+use crate::codec_ffi::shm_mmap::ShmMmap;
 
 const FPS_WINDOW_SAMPLES: usize = 8;
 
@@ -91,43 +94,42 @@ impl MaterializedFrame<'_> {
     }
 }
 
-/// Reusable `frames.shm` reader caching the open file and a scratch pixel buffer.
+/// Reusable `frames.shm` reader caching one read-only `mmap` and a scratch pixel buffer.
 ///
-/// Reopens automatically when the path or inode changes, or when a read fails (retrying once).
+/// The file is mapped once; steady-state frames are `memcpy`s with zero `stat`/`pread` syscalls.
+/// The mapping is replaced when the slot's path or `shm_gen` changes (ingest rebinds `frames.shm`)
+/// or when a slot lies beyond the mapped bounds (file grew).
 #[derive(Debug, Default)]
 pub struct ShmFrameReader {
     open: Option<OpenShm>,
     scratch: Vec<u8>,
+    maps_opened: u64,
 }
 
 #[derive(Debug)]
 struct OpenShm {
     path: PathBuf,
-    dev: u64,
-    ino: u64,
-    file: File,
+    gen_id: u64,
+    map: ShmMmap,
 }
 
 impl OpenShm {
-    fn open(path: &std::path::Path) -> Option<Self> {
-        let file = File::open(path).ok()?;
-        let md = file.metadata().ok()?;
+    fn open(path: &Path, gen_id: u64) -> Option<Self> {
+        let map = ShmMmap::open(path).ok()?;
         Some(Self {
             path: path.to_path_buf(),
-            dev: md.dev(),
-            ino: md.ino(),
-            file,
+            gen_id,
+            map,
         })
     }
 
-    fn is_current(&self, path: &std::path::Path) -> bool {
-        self.path == path
-            && std::fs::metadata(path).is_ok_and(|md| md.dev() == self.dev && md.ino() == self.ino)
+    fn matches(&self, meta: &ShmSlotMeta) -> bool {
+        self.gen_id == meta.shm_gen && self.path == meta.shm_path
     }
 }
 
 impl ShmFrameReader {
-    /// Create an empty reader with no cached file or scratch capacity.
+    /// Create an empty reader with no cached mapping or scratch capacity.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -139,10 +141,22 @@ impl ShmFrameReader {
         self.scratch.as_ptr()
     }
 
-    /// Inode of the cached file, if any.
+    /// Inode of the currently mapped file, if any.
     #[must_use]
     pub fn cached_ino(&self) -> Option<u64> {
-        self.open.as_ref().map(|o| o.ino)
+        self.open.as_ref().map(|o| o.map.ino())
+    }
+
+    /// `shm_gen` of the currently mapped file, if any.
+    #[must_use]
+    pub fn cached_gen(&self) -> Option<u64> {
+        self.open.as_ref().map(|o| o.gen_id)
+    }
+
+    /// Number of `mmap` calls performed by this reader (diagnostic: stays flat in steady state).
+    #[must_use]
+    pub const fn maps_opened(&self) -> u64 {
+        self.maps_opened
     }
 
     /// Read `meta`'s slot into the scratch buffer and return a borrowed view.
@@ -151,19 +165,20 @@ impl ShmFrameReader {
         Some(self.view(meta))
     }
 
+    fn remap(&mut self, meta: &ShmSlotMeta) {
+        self.open = OpenShm::open(&meta.shm_path, meta.shm_gen);
+        self.maps_opened = self.maps_opened.saturating_add(1);
+    }
+
     fn fill(&mut self, meta: &ShmSlotMeta) -> Option<()> {
-        if !self
-            .open
-            .as_ref()
-            .is_some_and(|o| o.is_current(&meta.shm_path))
-        {
-            self.open = OpenShm::open(&meta.shm_path);
+        if !self.open.as_ref().is_some_and(|o| o.matches(meta)) {
+            self.remap(meta);
         }
         self.scratch.resize(meta.payload_len, 0);
-        let first = self.read_cached(meta.offset);
-        if first.is_none() {
-            self.open = OpenShm::open(&meta.shm_path);
-            self.read_cached(meta.offset)?;
+        if self.read_mapped(meta.offset).is_none() {
+            // Out of bounds or stale mapping: remap once (file may have grown) and retry.
+            self.remap(meta);
+            self.read_mapped(meta.offset)?;
         }
         Some(())
     }
@@ -181,9 +196,9 @@ impl ShmFrameReader {
         }
     }
 
-    fn read_cached(&mut self, offset: u64) -> Option<()> {
+    fn read_mapped(&mut self, offset: u64) -> Option<()> {
         let open = self.open.as_ref()?;
-        open.file.read_exact_at(&mut self.scratch, offset).ok()
+        open.map.read_into(offset, &mut self.scratch)
     }
 }
 
@@ -191,6 +206,8 @@ impl ShmFrameReader {
 #[derive(Debug, Clone)]
 pub struct ShmSlotMeta {
     pub shm_path: PathBuf,
+    /// Generation bumped by ingest whenever `frames.shm` is (re)opened or rebound.
+    pub shm_gen: u64,
     pub offset: u64,
     pub payload_len: usize,
     pub seq: u64,
@@ -320,6 +337,7 @@ struct StoreInner {
 pub struct FrameStore {
     inner: Mutex<StoreInner>,
     cond: Condvar,
+    keyframe_gen: AtomicU64,
 }
 
 impl Default for FrameStore {
@@ -338,6 +356,53 @@ impl FrameStore {
                 shutting_down: false,
             }),
             cond: Condvar::new(),
+            keyframe_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// Request an `IDR` keyframe from every video stream; returns the new keyframe generation.
+    pub fn request_keyframe(&self) -> u64 {
+        // Bump under the store mutex so a waiter cannot check the generation and then miss the wake.
+        let _guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = self
+            .keyframe_gen
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        self.cond.notify_all();
+        generation
+    }
+
+    /// Current keyframe-request generation (monotonic, starts at `0`).
+    #[must_use]
+    pub fn keyframe_gen(&self) -> u64 {
+        self.keyframe_gen.load(Ordering::SeqCst)
+    }
+
+    /// Block up to `timeout` until `keyframe_gen() > last_kf_gen` or shutdown; returns whether a
+    /// keyframe was requested.
+    #[must_use]
+    pub fn wait_keyframe_after(&self, last_kf_gen: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if self.keyframe_gen() > last_kf_gen {
+                return true;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if guard.shutting_down || rem.is_zero() {
+                return false;
+            }
+            let (next_guard, _res) = self
+                .cond
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
         }
     }
 
@@ -458,18 +523,32 @@ impl FrameStore {
         after_seq: u64,
         deadline: Instant,
     ) -> Option<StoredLatest> {
+        self.wait_entry(display_id, after_seq, None, deadline)
+            .map(|(entry, _forced)| entry)
+    }
+
+    /// Wait for a frame newer than `after_seq`, or (when `last_kf_gen` is set) for a keyframe
+    /// request newer than that generation, in which case the current latest frame is returned.
+    fn wait_entry(
+        &self,
+        display_id: u32,
+        after_seq: u64,
+        last_kf_gen: Option<u64>,
+        deadline: Instant,
+    ) -> Option<(StoredLatest, bool)> {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !guard.shutting_down {
+            let forced = last_kf_gen.is_some_and(|last| self.keyframe_gen() > last);
             if let Some(latest) = guard
                 .displays
                 .get(&display_id)
                 .and_then(|b| b.latest.as_ref())
-                && latest.seq() > after_seq
+                && (latest.seq() > after_seq || forced)
             {
-                return Some(latest.clone());
+                return Some((latest.clone(), forced));
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
@@ -482,6 +561,42 @@ impl FrameStore {
             guard = next_guard;
         }
         None
+    }
+
+    /// Like [`Self::wait_next_for_display_into`] but also returns immediately (with the current
+    /// latest frame) when `keyframe_gen() > last_kf_gen`.
+    ///
+    /// The returned flag is `true` when a keyframe request newer than `last_kf_gen` is pending,
+    /// meaning the caller must emit an `IDR` (`force_idr`) and advance its `last_kf_gen`.
+    #[must_use]
+    pub fn wait_next_or_keyframe_into<'r>(
+        &self,
+        display_id: u32,
+        last_seq: u64,
+        last_kf_gen: u64,
+        timeout: Duration,
+        reader: &'r mut ShmFrameReader,
+    ) -> Option<(MaterializedFrame<'r>, bool)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (entry, forced) =
+                self.wait_entry(display_id, last_seq, Some(last_kf_gen), deadline)?;
+            let ok = match &entry {
+                StoredLatest::Inline(_) => true,
+                StoredLatest::Shm(meta) => reader.fill(meta).is_some(),
+            };
+            if ok {
+                let frame = match entry {
+                    StoredLatest::Inline(frame) => MaterializedFrame::Inline(frame),
+                    StoredLatest::Shm(meta) => MaterializedFrame::Borrowed(reader.view(&meta)),
+                };
+                return Some((frame, forced));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// List summaries of all currently active display streams sorted by `display_id`.
@@ -715,6 +830,7 @@ mod tests {
         store.publish_shm_slot(
             ShmSlotMeta {
                 shm_path: shm_path.clone(),
+                shm_gen: 1,
                 offset: 64,
                 payload_len: expected.len(),
                 seq: 7,
@@ -736,9 +852,14 @@ mod tests {
         drop(std::fs::remove_file(&shm_path));
     }
 
-    fn slot_meta(path: &std::path::Path, seq: u64) -> ShmSlotMeta {
+    fn slot_meta(path: &Path, seq: u64) -> ShmSlotMeta {
+        slot_meta_gen(path, seq, 1)
+    }
+
+    fn slot_meta_gen(path: &Path, seq: u64, shm_gen: u64) -> ShmSlotMeta {
         ShmSlotMeta {
             shm_path: path.to_path_buf(),
+            shm_gen,
             offset: 16,
             payload_len: 8 * 8 * 4,
             seq,
@@ -750,7 +871,7 @@ mod tests {
         }
     }
 
-    fn write_backing(path: &std::path::Path, fill: u8) {
+    fn write_backing(path: &Path, fill: u8) {
         let mut backing = vec![0_u8; 16];
         backing.extend(std::iter::repeat_n(fill, 8 * 8 * 4));
         std::fs::write(path, backing).expect("write shm backing");
@@ -787,7 +908,10 @@ mod tests {
         };
         write_backing(&tmp, 0x33);
         std::fs::rename(&tmp, &path).expect("replace shm");
-        let view = reader.read_slot(&slot_meta(&path, 2)).expect("new");
+        // Same generation: the reader keeps its mapping and must NOT stat the path per frame.
+        let stale = reader.read_slot(&slot_meta(&path, 2)).expect("stale map");
+        assert!(stale.pixels.iter().all(|&b| b == 0x22));
+        let view = reader.read_slot(&slot_meta_gen(&path, 3, 2)).expect("new");
         assert!(view.pixels.iter().all(|&b| b == 0x33));
         assert_ne!(reader.cached_ino(), ino_old);
         drop(std::fs::remove_file(&path));
@@ -828,5 +952,141 @@ mod tests {
         assert_eq!(inline.as_view().seq, 2);
         assert!(inline.as_view().pixels.iter().all(|&b| b == 0x55));
         drop(std::fs::remove_file(&path));
+    }
+
+    #[test]
+    fn shm_frame_reader_maps_once_and_remaps_on_gen_path_or_growth() {
+        let dir = PathBuf::from("/tmp");
+        let path = dir.join(format!("xsim-reader-gen-{}.shm", std::process::id()));
+        write_backing(&path, 0x61);
+        let mut reader = ShmFrameReader::new();
+        for seq in 1..=50 {
+            let view = reader.read_slot(&slot_meta(&path, seq)).expect("frame");
+            assert!(view.pixels.iter().all(|&b| b == 0x61));
+        }
+        assert_eq!(reader.maps_opened(), 1, "steady state must not remap");
+        assert_eq!(reader.cached_gen(), Some(1));
+
+        // Delete the path: a mapped reader keeps serving frames without touching the filesystem.
+        std::fs::remove_file(&path).expect("unlink");
+        assert!(reader.read_slot(&slot_meta(&path, 51)).is_some());
+        assert_eq!(reader.maps_opened(), 1);
+
+        // New generation + new content remaps exactly once.
+        write_backing(&path, 0x62);
+        let view = reader
+            .read_slot(&slot_meta_gen(&path, 52, 2))
+            .expect("gen2");
+        assert!(view.pixels.iter().all(|&b| b == 0x62));
+        assert_eq!(reader.maps_opened(), 2);
+        assert_eq!(reader.cached_gen(), Some(2));
+
+        // Path change remaps.
+        let other = dir.join(format!("xsim-reader-gen-b-{}.shm", std::process::id()));
+        write_backing(&other, 0x63);
+        let view = reader
+            .read_slot(&slot_meta_gen(&other, 53, 2))
+            .expect("path");
+        assert!(view.pixels.iter().all(|&b| b == 0x63));
+        assert_eq!(reader.maps_opened(), 3);
+
+        // File growth beyond the mapped bounds remaps automatically even with an unchanged gen.
+        let mut grown = std::fs::read(&other).expect("read");
+        grown.extend(std::iter::repeat_n(0x64_u8, 8 * 8 * 4));
+        std::fs::write(&other, &grown).expect("grow");
+        let mut meta = slot_meta_gen(&other, 54, 2);
+        meta.offset = 16 + 8 * 8 * 4;
+        let view = reader.read_slot(&meta).expect("grown slot");
+        assert!(view.pixels.iter().all(|&b| b == 0x64));
+        assert_eq!(reader.maps_opened(), 4);
+        drop(std::fs::remove_file(&path));
+        drop(std::fs::remove_file(&other));
+    }
+
+    #[test]
+    fn keyframe_request_wakes_waiter_and_reuses_latest_frame() {
+        let store = Arc::new(FrameStore::new());
+        store.publish(
+            RawFrame {
+                seq: 5,
+                width: 8,
+                height: 8,
+                bytes_per_row: 32,
+                pixel_format: 0x4247_5241,
+                transport: FrameTransport::Inline,
+                received_at: Instant::now(),
+                pixels: Arc::from(vec![9_u8; 8 * 8 * 4]),
+            },
+            1,
+        );
+        let mut reader = ShmFrameReader::new();
+        // No new frame and no keyframe request: times out.
+        assert!(
+            store
+                .wait_next_or_keyframe_into(0, 5, 0, Duration::from_millis(20), &mut reader)
+                .is_none()
+        );
+        let gen_after = store.request_keyframe();
+        assert_eq!((gen_after, store.keyframe_gen()), (1, 1));
+        let (frame, forced) = store
+            .wait_next_or_keyframe_into(0, 5, 0, Duration::from_millis(500), &mut reader)
+            .expect("keyframe returns latest");
+        assert!(forced);
+        assert_eq!(frame.as_view().seq, 5);
+        drop(frame);
+        // Caller acknowledged generation 1: now it blocks again.
+        assert!(
+            store
+                .wait_next_or_keyframe_into(0, 5, 1, Duration::from_millis(20), &mut reader)
+                .is_none()
+        );
+
+        // A blocked waiter is woken promptly by a keyframe request from another thread.
+        let store_c = Arc::clone(&store);
+        let waker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            store_c.request_keyframe();
+        });
+        let t0 = Instant::now();
+        let (_frame, forced) = store
+            .wait_next_or_keyframe_into(0, 5, 1, Duration::from_secs(5), &mut reader)
+            .expect("woken");
+        assert!(forced && t0.elapsed() < Duration::from_secs(2));
+        waker.join().expect("waker");
+
+        // New frames are returned unforced.
+        let before = store.keyframe_gen();
+        store.publish(
+            RawFrame {
+                seq: 6,
+                width: 8,
+                height: 8,
+                bytes_per_row: 32,
+                pixel_format: 0x4247_5241,
+                transport: FrameTransport::Inline,
+                received_at: Instant::now(),
+                pixels: Arc::from(vec![7_u8; 8 * 8 * 4]),
+            },
+            1,
+        );
+        let (frame, forced) = store
+            .wait_next_or_keyframe_into(0, 5, before, Duration::from_millis(100), &mut reader)
+            .expect("new frame");
+        assert!(!forced);
+        assert_eq!(frame.as_view().seq, 6);
+    }
+
+    #[test]
+    fn wait_keyframe_after_times_out_or_wakes() {
+        let store = Arc::new(FrameStore::new());
+        assert!(!store.wait_keyframe_after(0, Duration::from_millis(20)));
+        let store_c = Arc::clone(&store);
+        let waker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            store_c.request_keyframe();
+        });
+        assert!(store.wait_keyframe_after(0, Duration::from_secs(5)));
+        waker.join().expect("waker");
+        assert!(!store.wait_keyframe_after(1, Duration::from_millis(10)));
     }
 }

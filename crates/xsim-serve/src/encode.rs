@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crate::codec_ffi::jpeg::encode_with_libjpeg8;
 use crate::codec_ffi::{CodecPreference, DEFAULT_H264_FPS, H264BackendKind, InProcessH264Session};
@@ -191,6 +192,44 @@ pub fn encode_bgra_to_jpeg_pure_view(frame: FrameView<'_>) -> Result<Vec<u8>, St
     encode_baseline_jpeg_view(frame, &tight)
 }
 
+/// Frame-interval throttle capping a stream at `fps` emitted frames per second.
+///
+/// A 120 Hz display streamed at 60 fps emits every other frame. Keyframe (`IDR`) requests bypass
+/// the throttle at the call site and are recorded with [`Self::mark_emitted`] like any frame.
+#[derive(Debug, Clone, Copy)]
+pub struct FramePacer {
+    interval: Duration,
+    next_emit: Instant,
+}
+
+impl FramePacer {
+    /// Create a pacer for `fps` (clamped to at least `1`); the first frame is never delayed.
+    #[must_use]
+    pub fn new(fps: u32, now: Instant) -> Self {
+        Self {
+            interval: Duration::from_secs(1) / fps.max(1),
+            next_emit: now,
+        }
+    }
+
+    /// Time remaining until the next frame may be emitted (zero when due).
+    #[must_use]
+    pub fn remaining(&self, now: Instant) -> Duration {
+        self.next_emit.saturating_duration_since(now)
+    }
+
+    /// Record an emitted frame at `now`, keeping the cadence without accumulating drift or burst debt.
+    pub fn mark_emitted(&mut self, now: Instant) {
+        let base = if now.saturating_duration_since(self.next_emit) > self.interval {
+            now
+        } else {
+            self.next_emit
+                .max(now.checked_sub(self.interval).unwrap_or(now))
+        };
+        self.next_emit = base + self.interval;
+    }
+}
+
 /// Stateful in-process `H.264` encoder (`NVENC -> VA-API -> OpenH264`) emitting `AVCC` packets.
 #[derive(Debug)]
 pub struct H264StreamEncoder {
@@ -354,11 +393,9 @@ fn find_start_code(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::time::Instant;
-
     use super::*;
     use crate::codec_ffi::vaapi::probe_vaapi_status;
+    use std::sync::Arc;
 
     fn sample_frame(w: u32, h: u32) -> RawFrame {
         let bpr = w * 4 + 16;
@@ -382,6 +419,26 @@ mod tests {
             received_at: Instant::now(),
             pixels: Arc::from(pixels),
         }
+    }
+
+    #[test]
+    fn frame_pacer_caps_a_120hz_source_at_60_fps() {
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(60, t0);
+        let mut emitted = 0_u32;
+        for tick in 0..120_u32 {
+            let now = t0 + Duration::from_micros(u64::from(tick) * 8_334);
+            if pacer.remaining(now).is_zero() {
+                pacer.mark_emitted(now);
+                emitted += 1;
+            }
+        }
+        assert!((58..=61).contains(&emitted), "emitted {emitted}");
+        let now = t0 + Duration::from_secs(10);
+        let mut late = FramePacer::new(30, t0);
+        late.mark_emitted(now);
+        assert!(late.remaining(now) <= Duration::from_millis(34));
+        assert!(FramePacer::new(0, t0).remaining(t0).is_zero());
     }
 
     #[test]

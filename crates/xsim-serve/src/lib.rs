@@ -1107,4 +1107,272 @@ mod tests {
         reader.read_exact(&mut body).unwrap();
         String::from_utf8(body).unwrap()
     }
+
+    fn control_cfg(root: &std::path::Path, mock: Option<PathBuf>) -> ServeConfig {
+        ServeConfig {
+            display_socket: root.join("display.sock"),
+            input_socket: root.join("input.sock"),
+            shm_path: Some(root.join("frames.shm")),
+            serve_socket: None,
+            http_listen: Some("127.0.0.1:0".parse().unwrap()),
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            verbosity: LogVerbosity::Quiet,
+            audio_socket: None,
+            audio_backend: AudioBackendKind::Auto,
+            control: mock.map(|simctl_bin| config::SimctlControlConfig {
+                simctl_bin,
+                udid: "33333333-3333-3333-3333-333333333333".to_owned(),
+                state_dir: root.join("state"),
+                runtimes_dir: root.join("runtimes"),
+                engine: "podman".to_owned(),
+            }),
+        }
+    }
+
+    #[test]
+    fn foreground_route_reports_app_home_errors_and_unconfigured() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = PathBuf::from(format!("/tmp/xsim-serve-fg-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+
+        let unconfigured = ServeHandle::start(&control_cfg(&root, None)).unwrap();
+        let (hdr, body) = http_get(unconfigured.bound_http_addr().unwrap(), "/foreground");
+        assert!(hdr.contains("501 Not Implemented"), "{hdr}");
+        assert_eq!(body, br#"{"error":"control_unconfigured"}"#);
+        unconfigured.shutdown();
+
+        let mock = root.join("mock-xsim.sh");
+        let log = root.join("calls.log");
+        let script = format!(
+            "#!/bin/sh\nprintf 'XSIM_STATE_DIR=%s XSIM_RUNTIMES_DIR=%s %s\\n' \"$XSIM_STATE_DIR\" \"$XSIM_RUNTIMES_DIR\" \"$*\" >> {log}\ncat {out} 2>/dev/null\nexit $(cat {rc} 2>/dev/null || echo 0)\n",
+            log = log.display(),
+            out = root.join("fg.out").display(),
+            rc = root.join("fg.rc").display()
+        );
+        fs::write(&mock, script).unwrap();
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+        let handle = ServeHandle::start(&control_cfg(&root, Some(mock))).unwrap();
+        let addr = handle.bound_http_addr().unwrap();
+
+        fs::write(
+            root.join("fg.out"),
+            r#"{"bundleId":"com.apple.mobilesafari","pid":4242}"#,
+        )
+        .unwrap();
+        let (hdr, body) = http_get(addr, "/foreground");
+        assert!(
+            hdr.contains("200 OK") && hdr.contains("application/json"),
+            "{hdr}"
+        );
+        assert_eq!(body, br#"{"bundleId":"com.apple.mobilesafari","pid":4242}"#);
+
+        fs::write(root.join("fg.out"), "null\n").unwrap();
+        let (hdr, body) = http_get(addr, "/foreground");
+        assert!(hdr.contains("200 OK"), "{hdr}");
+        assert_eq!(body, br#"{"bundleId":null}"#);
+
+        fs::write(root.join("fg.out"), "<<garbage>>").unwrap();
+        let (hdr, body) = http_get(addr, "/foreground");
+        assert!(hdr.contains("502 Bad Gateway"), "{hdr}");
+        assert_eq!(body, br#"{"error":"invalid_foreground_response"}"#);
+
+        fs::write(root.join("fg.out"), "").unwrap();
+        fs::write(root.join("fg.rc"), "7").unwrap();
+        let (hdr, body) = http_get(addr, "/foreground");
+        assert!(hdr.contains("502 Bad Gateway"), "{hdr}");
+        assert_eq!(body, br#"{"error":"simctl_failed"}"#);
+
+        let logged = fs::read_to_string(&log).unwrap();
+        let expected = format!(
+            "XSIM_STATE_DIR={} XSIM_RUNTIMES_DIR={} --engine podman internal frontmost 33333333-3333-3333-3333-333333333333",
+            root.join("state").display(),
+            root.join("runtimes").display()
+        );
+        assert!(logged.lines().all(|line| line == expected), "{logged}");
+        handle.shutdown();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    fn http_status_and_body(addr: std::net::SocketAddr, request: &str) -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(request.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (
+            String::from_utf8(raw[..split].to_vec()).unwrap(),
+            raw[split + 4..].to_vec(),
+        )
+    }
+
+    #[test]
+    fn keyframe_route_and_invalid_fps_are_rejected_before_streaming() {
+        let root = PathBuf::from(format!("/tmp/xsim-serve-kf-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        let handle = ServeHandle::start(&control_cfg(&root, None)).unwrap();
+        let addr = handle.bound_http_addr().unwrap();
+
+        let (hdr, body) = http_post_raw(addr, "/control/keyframe", &[]);
+        assert!(hdr.contains("200 OK"), "{hdr}");
+        assert_eq!(body, br#"{"ok":true}"#);
+        assert_eq!(handle.store().keyframe_gen(), 1);
+
+        for bad in ["0", "241", "abc", "-5", ""] {
+            let (hdr, body) = http_get(addr, &format!("/stream.xsf0?codec=h264&fps={bad}"));
+            assert!(hdr.contains("400 Bad Request"), "fps={bad}: {hdr}");
+            assert_eq!(body, br#"{"error":"invalid_fps"}"#);
+            let req = format!(
+                "GET /ws?video=h264&fps={bad} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            let (hdr, body) = http_status_and_body(addr, &req);
+            assert!(hdr.contains("400 Bad Request"), "ws fps={bad}: {hdr}");
+            assert_eq!(body, br#"{"error":"invalid_fps"}"#);
+        }
+        handle.shutdown();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    fn avcc_nal_types(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 4 < payload.len() {
+            let len =
+                usize::try_from(u32::from_be_bytes(payload[i..i + 4].try_into().unwrap())).unwrap();
+            out.push(payload[i + 4] & 0x1f);
+            i += 4 + len;
+        }
+        out
+    }
+
+    fn read_xsf0_packet(br: &mut BufReader<TcpStream>) -> Vec<u8> {
+        let mut fhdr = [0_u8; FRAME_HEADER_LEN];
+        br.read_exact(&mut fhdr).unwrap();
+        let decoded = FrameHeader::decode(&fhdr).unwrap();
+        let mut pay = vec![0_u8; usize::try_from(decoded.payload_len).unwrap()];
+        br.read_exact(&mut pay).unwrap();
+        pay
+    }
+
+    #[test]
+    fn post_keyframe_forces_idr_on_static_screen_h264_stream() {
+        let root = PathBuf::from(format!("/tmp/xsim-serve-kfidr-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        let cfg = control_cfg(&root, None);
+        let handle = ServeHandle::start(&cfg).unwrap();
+        let addr = handle.bound_http_addr().unwrap();
+        let (_sfb, _pixels) =
+            write_test_shm_frame(&root.join("frames.shm"), &root.join("display.sock"));
+        for _ in 0..100 {
+            if handle.store().latest().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "GET /stream.xsf0?codec=h264&fps=30 HTTP/1.1\r\nHost: x\r\n\r\n"
+        )
+        .unwrap();
+        let mut br = BufReader::new(s);
+        let mut line = String::new();
+        while line != "\r\n" {
+            line.clear();
+            br.read_line(&mut line).unwrap();
+        }
+        let first = read_xsf0_packet(&mut br);
+        assert!(
+            avcc_nal_types(&first).contains(&5),
+            "first packet must be IDR"
+        );
+
+        // Static screen: no new frames are published, yet a keyframe request yields a fresh IDR.
+        let (hdr, _) = http_post_raw(addr, "/control/keyframe", &[]);
+        assert!(hdr.contains("200 OK"));
+        let forced = read_xsf0_packet(&mut br);
+        let types = avcc_nal_types(&forced);
+        assert!(types.contains(&5), "forced packet NAL types {types:?}");
+        handle.shutdown();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    fn make_solid_frame(seq: u64) -> frame_store::RawFrame {
+        use frame_store::{FrameTransport, RawFrame};
+
+        RawFrame {
+            seq,
+            width: 32,
+            height: 32,
+            bytes_per_row: 128,
+            pixel_format: XSIM_FRAME_BGRA,
+            transport: FrameTransport::Inline,
+            received_at: std::time::Instant::now(),
+            pixels: std::sync::Arc::from(vec![u8::try_from(seq % 251).unwrap(); 128 * 32]),
+        }
+    }
+
+    #[test]
+    fn stream_fps_query_caps_emitted_frames_below_source_rate() {
+        let root = PathBuf::from(format!("/tmp/xsim-serve-pace-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        let handle = ServeHandle::start(&control_cfg(&root, None)).unwrap();
+        let addr = handle.bound_http_addr().unwrap();
+        let store = handle.store();
+        store.publish(make_solid_frame(1), 1);
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        write!(
+            s,
+            "GET /stream.xsf0?codec=mjpeg&fps=20 HTTP/1.1\r\nHost: x\r\n\r\n"
+        )
+        .unwrap();
+        // ~125 Hz source for 1.5 s.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_c = std::sync::Arc::clone(&stop);
+        let store_c = handle.store();
+        let producer = thread::spawn(move || {
+            let mut seq = 2_u64;
+            while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                store_c.publish(make_solid_frame(seq), 1);
+                seq += 1;
+                thread::sleep(Duration::from_millis(8));
+            }
+        });
+        let started = std::time::Instant::now();
+        let mut raw = Vec::new();
+        let mut buf = vec![0_u8; 65_536];
+        while started.elapsed() < Duration::from_millis(1500) {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(_) => {}
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        producer.join().unwrap();
+        let body_start = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let mut off = body_start;
+        let mut packets = 0_u32;
+        while off + FRAME_HEADER_LEN <= raw.len() {
+            let hdr = FrameHeader::decode(&raw[off..off + FRAME_HEADER_LEN]).unwrap();
+            off += FRAME_HEADER_LEN + usize::try_from(hdr.payload_len).unwrap();
+            if off <= raw.len() {
+                packets += 1;
+            }
+        }
+        // 20 fps over 1.5 s = 30 frames (+ first immediate frame); an unpaced stream would emit ~180.
+        assert!((12..=34).contains(&packets), "emitted {packets} packets");
+        handle.shutdown();
+        fs::remove_dir_all(&root).ok();
+    }
 }
