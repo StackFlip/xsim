@@ -181,6 +181,51 @@ impl StandbyPool {
         })
     }
 
+    /// Quarantine a failed device before its test worker drops the exclusive lease.
+    /// Preserve extra metadata written by external pool managers.
+    ///
+    /// # Errors
+    /// Returns an error if reading or updating a matching pool slot fails.
+    pub fn mark_faulted(&self, udid: &str) -> Result<(), String> {
+        validate_safe_token("udid", udid)?;
+        self.supervisor.with_fleet_lock(|| {
+            let root = self.supervisor.fleet_root().join("pool");
+            for dir in fs::read_dir(root).map_err(|e| e.to_string())? {
+                let dir = dir.map_err(|e| e.to_string())?;
+                if !dir.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    continue;
+                }
+                Self::fault_matching_slots(&dir.path(), udid)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn fault_matching_slots(dir: &Path, udid: &str) -> Result<(), String> {
+        for file in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let path = file.map_err(|e| e.to_string())?.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let mut slot = read_json_file::<serde_json::Map<String, serde_json::Value>>(&path)?;
+            if slot.get("udid").and_then(serde_json::Value::as_str) != Some(udid) {
+                continue;
+            }
+            let failures = slot
+                .get("consecutive_failures")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            slot.insert("state".into(), "faulted".into());
+            slot.insert("lease_id".into(), serde_json::Value::Null);
+            slot.insert(
+                "consecutive_failures".into(),
+                failures.saturating_add(1).into(),
+            );
+            write_json_atomic(&path, &slot)?;
+        }
+        Ok(())
+    }
+
     /// Transition a slot into `Ready` standby state and freeze its cgroup if present.
     ///
     /// # Errors

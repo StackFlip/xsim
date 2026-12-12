@@ -44,6 +44,56 @@ pub enum ResetPolicy {
     Snapshot,
 }
 
+/// Collect a child command's output while periodically checking device liveness.
+/// A failed check terminates the isolated runner process group, including pipe writers.
+///
+/// # Errors
+/// Returns spawn, wait, or watchdog failures with the interrupted runner's output.
+pub fn monitored_output(
+    command: &mut std::process::Command,
+    interval: std::time::Duration,
+    probe: impl Fn() -> Result<(), String> + Send,
+) -> Result<std::process::Output, String> {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
+    let child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn runner: {e}"))?;
+    let pid = Pid::from_child(&child);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let watchdog = scope.spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
+                if let Err(err) = probe()
+                    && matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+                {
+                    kill_process_group(pid, Signal::KILL)
+                        .map_err(|e| format!("{err}: stop runner: {e}"))?;
+                    return Err(err);
+                }
+            }
+            Ok(())
+        });
+        let result = child.wait_with_output();
+        drop(tx);
+        let output = result.map_err(|e| format!("wait for runner: {e}"))?;
+        if let Err(err) = watchdog.join().map_err(|_| "watchdog thread failed")? {
+            return Err(format!(
+                "{err}\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Ok(output)
+    })
+}
+
 /// Fleet-wide host resource admission policy enforced before booting or leasing devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostAdmissionPolicy {
@@ -96,6 +146,18 @@ pub struct DeviceLease {
     pub vulkan_device_uuid: Option<String>,
     #[serde(default)]
     pub external_process_lease: bool,
+    #[serde(default = "default_lease_memory")]
+    pub requested_memory_bytes: u64,
+    #[serde(default = "default_gpu_requirement")]
+    pub requires_gpu: bool,
+}
+
+const fn default_lease_memory() -> u64 {
+    2 * 1024 * 1024 * 1024
+}
+
+const fn default_gpu_requirement() -> bool {
+    true
 }
 
 /// Request payload for [`FleetSupervisor::acquire_lease`].
@@ -123,7 +185,7 @@ impl LeaseRequest {
             owner_kind,
             reset_policy: ResetPolicy::Warm,
             ttl_ms: DEFAULT_LEASE_TTL_MS,
-            requested_memory_bytes: 2 * 1024 * 1024 * 1024,
+            requested_memory_bytes: default_lease_memory(),
             requires_gpu: true,
             pool_slot: None,
             cgroup_slice: None,
@@ -644,6 +706,8 @@ impl FleetSupervisor {
             cgroup_slice: req.cgroup_slice.clone(),
             vulkan_device_uuid: req.vulkan_device_uuid.clone(),
             external_process_lease: false,
+            requested_memory_bytes: req.requested_memory_bytes,
+            requires_gpu: req.requires_gpu,
         };
         write_json_atomic(&self.lease_json_path(&req.udid), &lease)?;
         let updated = self.read_all_leases_locked()?;
@@ -665,13 +729,8 @@ impl FleetSupervisor {
                 self.policy.max_booted_devices
             ));
         }
-        let gpu_count = u32::try_from(
-            active
-                .iter()
-                .filter(|l| l.vulkan_device_uuid.is_some() || l.owner_kind != LeaseOwnerKind::Pool)
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
+        let gpu_count =
+            u32::try_from(active.iter().filter(|l| l.requires_gpu).count()).unwrap_or(u32::MAX);
         if req.requires_gpu && gpu_count >= self.policy.max_gpu_sessions {
             return Err(format!(
                 "gpu admission full: {gpu_count}/{} gpu sessions active",
@@ -692,8 +751,11 @@ impl FleetSupervisor {
                 "insufficient host memory for admission: {avail} avail < {required_avail} required"
             ));
         }
-        let projected_alloc =
-            u64::from(active_count.saturating_add(1)).saturating_mul(req.requested_memory_bytes);
+        let projected_alloc = active
+            .iter()
+            .fold(req.requested_memory_bytes, |total, lease| {
+                total.saturating_add(lease.requested_memory_bytes)
+            });
         if projected_alloc > self.policy.max_host_memory_bytes {
             let max_mem = self.policy.max_host_memory_bytes;
             return Err(format!(
@@ -722,7 +784,7 @@ impl FleetSupervisor {
                 continue;
             };
             let lock_free = self.try_probe_lock_free(&lease.udid);
-            if is_lease_stale(&lease, now_ms, lock_free) {
+            if lock_free && is_lease_stale(&lease, now_ms, true) {
                 drop(fs::remove_file(&path));
                 removed.push(lease.udid);
             }
@@ -1030,6 +1092,8 @@ mod tests {
             cgroup_slice: None,
             vulkan_device_uuid: None,
             external_process_lease: false,
+            requested_memory_bytes: default_lease_memory(),
+            requires_gpu: true,
         };
         assert!(write_json_atomic(&sup.lease_json_path("DEV-STALE"), &dead_lease).is_ok());
         assert_eq!(sup.sweep_stale_leases().unwrap(), vec!["DEV-STALE"]);
@@ -1133,6 +1197,47 @@ mod tests {
         assert!(KsmStatus::read_from_dir(&state.join("no-ksm")).is_err());
         assert!(KsmStatus::apply_to_dir(&state.join("no-ksm"), KsmConfig::default()).is_err());
         assert!(fs::remove_dir_all(&state).is_ok());
+    }
+
+    #[test]
+    fn watchdog_stops_blocked_runner_and_collects_partial_output() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo started; sleep 30"]);
+        let error = monitored_output(&mut cmd, std::time::Duration::from_millis(100), || {
+            Err("device unresponsive".to_owned())
+        })
+        .unwrap_err();
+        assert!(error.contains("device unresponsive"));
+        assert!(error.contains("started"));
+    }
+
+    #[test]
+    fn four_devices_share_budget_without_repricing_existing_leases() {
+        const GIB: u64 = 1 << 30;
+        let state = temp_state_dir("density");
+        let policy = HostAdmissionPolicy {
+            max_host_memory_bytes: 10 * GIB,
+            max_gpu_sessions: 3,
+            ..HostAdmissionPolicy::default()
+        };
+        let sup = FleetSupervisor::new(&state, policy).with_meminfo_override(plentiful_mem());
+        let mut guards = Vec::new();
+        for i in 0..4 {
+            let mut req = LeaseRequest::new(&format!("D{i}"), "ci", LeaseOwnerKind::Simctl);
+            req.requires_gpu = i != 0;
+            req.requested_memory_bytes = if i == 3 { 4 * GIB } else { 2 * GIB };
+            guards.push(sup.acquire_lease(&req).unwrap());
+        }
+        let mut extra = LeaseRequest::new("D4", "ci", LeaseOwnerKind::Simctl);
+        extra.requires_gpu = false;
+        extra.requested_memory_bytes = GIB;
+        assert!(
+            sup.acquire_lease(&extra)
+                .unwrap_err()
+                .contains("fleet memory cap")
+        );
+        drop(guards);
+        fs::remove_dir_all(state).unwrap();
     }
 
     #[test]

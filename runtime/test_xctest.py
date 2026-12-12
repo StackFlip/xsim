@@ -3,15 +3,18 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import plistlib
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import xml.etree.ElementTree as ET
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,6 +24,160 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class XctestRunnerTests(unittest.TestCase):
+    def test_ci_retry_parallel_artifacts_and_escaped_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "plan.xctestrun"
+            plan.write_bytes(
+                plistlib.dumps({"T": {"TestBundlePath": "T.xctest", "OnlyTestIdentifiers": ["S/a", "S/b"]}})
+            )
+            logs = root / "devices/A/session/logs"
+            logs.mkdir(parents=True)
+            (logs / "guest.log").write_text("guest tail")
+            (root / "devices/A/session.json").write_text(json.dumps({"socket_dir": tmp}))
+            barrier = threading.Barrier(2, timeout=10)
+            calls = []
+
+            def invoke(
+                args: object, target: object, ident: str, udid: str, index: int, profiles: object
+            ) -> tuple[int, str]:
+                calls.append((ident, udid))
+                if ident != "S/test<bad>":
+                    barrier.wait()
+                if ident == "S/a":
+                    return (
+                        1,
+                        "Test Case '-[S test<bad>]' failed (0.1 seconds).\nTest Case '-[S good]' passed (0.2 seconds).",
+                    )
+                return 0, f"Test Case '-[S {ident.split('/')[-1]}]' passed (0.1 seconds)."
+
+            out = io.StringIO()
+            with (
+                patch.object(xctest_runner, "_invoke", side_effect=invoke),
+                patch.object(xctest_runner, "unix_get", side_effect=[b"png", b'{"items":[]}']),
+                redirect_stdout(out),
+            ):
+                rc = xctest_runner.main(
+                    [
+                        "--state-dir",
+                        tmp,
+                        "--devices",
+                        "A,B",
+                        "--xctestrun",
+                        str(plan),
+                        "--retries",
+                        "2",
+                        "--artifacts-dir",
+                        str(root / "shots & logs"),
+                        "--html-report",
+                        str(root / "results/report.html"),
+                        "--junit",
+                        str(root / "tests.xml"),
+                        "--result-bundle",
+                        str(root / "out.xcresult"),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls[-1], ("S/test<bad>", "A"))
+            summary = json.loads(out.getvalue())
+            self.assertEqual(summary, json.loads((root / "out.xcresult/summary.json").read_text()))
+            self.assertEqual(summary["flaky_count"], 1)
+            self.assertEqual(summary["total_count"], 3)
+            case = summary["cases"][0]
+            self.assertEqual(case["attempts"], 2)
+            self.assertTrue(case["flaky"])
+            log, snapshot, shot = [root / "shots & logs" / rel for rel in case["artifacts"]]
+            self.assertEqual(log.parent.name, "attempt-1")
+            self.assertIn("guest tail", log.read_text())
+            self.assertEqual(shot.read_bytes(), b"png")
+            self.assertEqual(json.loads(snapshot.read_text()), {"items": []})
+            report = (root / "results/report.html").read_text()
+            self.assertIn("test&lt;bad&gt;", report)
+            self.assertIn("../shots%20%26%20logs/", report)
+            self.assertEqual(
+                [e.get("value") for e in ET.parse(root / "tests.xml").findall(".//property")], ["true", "2"]
+            )
+
+    def test_ci_retry_limit_and_fallback_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "p.xctestrun"
+            plan.write_bytes(plistlib.dumps({"T": {"TestBundlePath": "T.xctest"}}))
+            raw = "a: error: <script>alert(0)</script>\nTest Case '-[S bad]' failed (0.1 seconds)."
+            argv = ["--devices", "A", "--state-dir", tmp, "--xctestrun", str(plan)]
+            with patch.object(xctest_runner, "_invoke", return_value=(1, raw)) as invoke:
+                rc = xctest_runner.main(
+                    [*argv, "--retries", "2", "--artifacts-dir", tmp, "--html-report", str(root / "report.html")]
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(invoke.call_count, 3)
+            snapshots = list(root.glob("*/attempt-*/a11y.json"))
+            self.assertEqual(len(snapshots), 3)
+            self.assertTrue(all("error" in json.loads(p.read_text()) for p in snapshots))
+            self.assertNotIn("<script>", (root / "report.html").read_text())
+            for flag, value in [("--retries", "6"), ("--watchdog-timeout", "0"), ("--watchdog-timeout", "121")]:
+                with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                    xctest_runner.main([*argv, flag, value])
+
+    def test_mid_run_replacement_replays_interrupted_case_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            slots = root / "fleet/pool/ios"
+            slots.mkdir(parents=True)
+            for udid in ("A", "B", "C"):
+                (slots / f"{udid}.json").write_text(json.dumps({"udid": udid, "state": "ready"}))
+            plan = root / "p.xctestrun"
+            plan.write_bytes(
+                plistlib.dumps({"T": {"TestBundlePath": "T.xctest", "OnlyTestIdentifiers": ["S/a", "S/b", "S/c"]}})
+            )
+            calls = []
+
+            def invoke(
+                args: object, target: object, ident: str, udid: str, index: int, profiles: object
+            ) -> tuple[int, str]:
+                calls.append((ident, udid))
+                if (ident, udid) == ("S/b", "A"):
+                    raise RuntimeError("runner died")
+                if udid == "C":
+                    self.assertFalse((root / "fleet/leases/A.json").exists())
+                    self.assertTrue((root / "fleet/leases/C.json").exists())
+                return 0, f"Test Case '-[S {ident}]' passed (0.1 seconds)."
+
+            held = xctest_runner.acquire_fleet_lease(root, "B", "another", 0)
+            out = io.StringIO()
+            try:
+                with (
+                    patch.object(xctest_runner, "probe_device_watchdog"),
+                    patch.object(xctest_runner, "_invoke", side_effect=invoke),
+                    redirect_stdout(out),
+                ):
+                    rc = xctest_runner.main(
+                        [
+                            "--devices",
+                            "pool",
+                            "--shards",
+                            "1",
+                            "--state-dir",
+                            tmp,
+                            "--xctestrun",
+                            str(plan),
+                            "--replace-dead",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(calls, [("S/a", "A"), ("S/b", "A"), ("S/b", "C"), ("S/c", "C")])
+                self.assertEqual(json.loads((slots / "A.json").read_text())["state"], "faulted")
+                self.assertEqual(
+                    json.loads(out.getvalue())["device_replacements"],
+                    [{"failed_udid": "A", "replacement_udid": "C", "reason": "runner died"}],
+                )
+                self.assertFalse((root / "fleet/leases/C.json").exists())
+                self.assertTrue(held.json_path.exists())
+            finally:
+                held.release()
+
     def test_zero_events_and_crashed_runner_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

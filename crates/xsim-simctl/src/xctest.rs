@@ -6,20 +6,47 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plist::Value as Plist;
 use serde::{Deserialize, Serialize};
 use xsim_core::env::XsimPaths;
 use xsim_runtime::ContainerEngine;
+use xsim_runtime::pool::StandbyPool;
+use xsim_runtime::supervisor::{
+    FleetSupervisor, HostAdmissionPolicy, validate_safe_token, write_json_atomic,
+};
 
 use crate::execute::{SimctlContext, SimctlOutcome, json_outcome, load_reconciled_state};
 use crate::store::resolve_device;
 use crate::{EXIT_INVALID_DEVICE, SimctlCommand, SimctlParseError};
+
+/// Failure handling and reporting options for a live run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOptions {
+    pub retries: u8,
+    pub artifacts_dir: Option<PathBuf>,
+    pub html_report: Option<PathBuf>,
+    pub replace_dead: bool,
+    pub watchdog_timeout: Duration,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            retries: 0,
+            artifacts_dir: None,
+            html_report: None,
+            replace_dead: false,
+            watchdog_timeout: Duration::from_secs(10),
+        }
+    }
+}
 
 /// Subcommand action parsed under `simctl xctest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +99,7 @@ pub enum XctestAction {
         dry_run: bool,
         sdk_root: Option<PathBuf>,
         xsim_bin: Option<PathBuf>,
+        options: Box<RunOptions>,
         json: bool,
     },
 }
@@ -140,10 +168,28 @@ pub struct TestCaseOutcome {
     pub status: TestStatus,
     pub duration_ms: u64,
     pub failure_message: Option<String>,
+    #[serde(default)]
+    pub flaky: bool,
+    #[serde(default = "first_attempt")]
+    pub attempts: usize,
+    #[serde(default)]
+    pub artifacts: Vec<PathBuf>,
     pub failure_file: Option<String>,
     pub failure_line: Option<u32>,
     pub device_udid: String,
     pub shard_index: usize,
+}
+
+const fn first_attempt() -> usize {
+    1
+}
+
+/// Successful failover within a shard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceReplacement {
+    pub failed_udid: String,
+    pub replacement_udid: String,
+    pub reason: String,
 }
 
 /// Coverage metrics for one source file in LCOV format.
@@ -178,6 +224,10 @@ pub struct TestRunSummary {
     pub total_count: usize,
     pub passed_count: usize,
     pub failed_count: usize,
+    #[serde(default)]
+    pub flaky_count: usize,
+    #[serde(default)]
+    pub device_replacements: Vec<DeviceReplacement>,
     pub skipped_count: usize,
     pub duration_ms: u64,
     pub cases: Vec<TestCaseOutcome>,
@@ -226,6 +276,32 @@ pub struct ShardLeaseHandle {
     pub json_path: PathBuf,
     pub lock_path: PathBuf,
     lock_file: File,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for ShardLeaseHandle {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl ShardLeaseHandle {
+    fn release(&self) {
+        if self
+            .released
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        if self.lease.owner_kind == "xctest"
+            && let Ok(raw) = fs::read_to_string(&self.json_path)
+            && let Ok(existing) = serde_json::from_str::<FleetDeviceLease>(&raw)
+            && existing.lease_id == self.lease.lease_id
+        {
+            drop(fs::remove_file(&self.json_path));
+        }
+        drop(self.lock_file.unlock());
+    }
 }
 
 /// Parse `simctl xctest ...` arguments.
@@ -524,6 +600,7 @@ fn parse_xctest_report(args: &[String]) -> Result<XctestAction, SimctlParseError
 
 #[derive(Default)]
 struct RunCliBuilder {
+    options: RunOptions,
     dev: Option<String>,
     xctestrun: Option<PathBuf>,
     result_bundle: Option<PathBuf>,
@@ -567,6 +644,7 @@ fn parse_xctest_run(args: &[String]) -> Result<XctestAction, SimctlParseError> {
         dry_run: b.dry_run,
         sdk_root: b.sdk_root,
         xsim_bin: b.xsim_bin,
+        options: Box::new(b.options),
         json: b.json,
     })
 }
@@ -627,6 +705,14 @@ fn step_run_flag(
             b.shards = parse_shard_count(raw)?;
             Ok(2)
         }
+        "--replace-dead" => {
+            b.options.replace_dead = true;
+            Ok(1)
+        }
+        "--retries" | "--watchdog-timeout" | "--artifacts-dir" | "--html-report" => {
+            run_option(&mut b.options, arg, next_val(args, idx, "<value>")?)?;
+            Ok(2)
+        }
         _ if !arg.starts_with('-') && b.dev.is_none() => {
             b.dev = Some(arg.to_owned());
             Ok(1)
@@ -636,6 +722,35 @@ fn step_run_flag(
             flag: arg.to_owned(),
         }),
     }
+}
+
+fn run_option(opts: &mut RunOptions, flag: &str, value: &str) -> Result<(), SimctlParseError> {
+    let invalid = || SimctlParseError::UnknownFlag {
+        subcommand: "xctest",
+        flag: format!("{flag} {value}"),
+    };
+    match flag {
+        "--retries" => {
+            opts.retries = value
+                .parse()
+                .ok()
+                .filter(|n: &u8| *n <= 5)
+                .ok_or_else(invalid)?;
+        }
+        "--watchdog-timeout" => {
+            opts.watchdog_timeout = Duration::from_secs(
+                value
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=120).contains(n))
+                    .ok_or_else(invalid)?,
+            );
+        }
+        "--artifacts-dir" if !value.is_empty() => opts.artifacts_dir = Some(value.into()),
+        "--html-report" if !value.is_empty() => opts.html_report = Some(value.into()),
+        _ => return Err(invalid()),
+    }
+    Ok(())
 }
 
 fn next_val<'a>(
@@ -724,6 +839,7 @@ fn exec_xctest_run_or_report(ctx: &SimctlContext, action: &XctestAction) -> Simc
             dry_run,
             sdk_root,
             xsim_bin,
+            options,
             json,
         } => exec_run(
             ctx,
@@ -739,6 +855,7 @@ fn exec_xctest_run_or_report(ctx: &SimctlContext, action: &XctestAction) -> Simc
             *dry_run,
             sdk_root.as_deref(),
             xsim_bin.as_deref(),
+            options,
             *json,
         ),
         _ => SimctlOutcome::err(1, "unreachable xctest action"),
@@ -964,6 +1081,7 @@ fn exec_run(
     dry_run: bool,
     sdk_root: Option<&Path>,
     xsim_bin: Option<&Path>,
+    options: &RunOptions,
     json: bool,
 ) -> SimctlOutcome {
     let mut plan = match read_plan(xctestrun, !dry_run) {
@@ -974,21 +1092,13 @@ fn exec_run(
         Ok(u) => u,
         Err(outcome) => return outcome,
     };
-    udids.truncate(shards.max(1));
     let cases = expand_plan_cases(&plan, only_testing, skip_testing);
-    let shard_plans = build_test_shards(&cases, &udids, true);
-    let run_id = format!("run-{}", now_unix_ms());
-    let reuse_simctl = device_or_pool != "pool"
-        && udids
-            .iter()
-            .all(|u| holds_active_simctl_lease(&ctx.paths, u));
-    let leases = if reuse_simctl {
-        Vec::new()
-    } else {
-        match acquire_xctest_shard_leases(&ctx.paths, &run_id, &udids, 60_000, "warm") {
-            Ok(l) => l,
-            Err(err) => return SimctlOutcome::err(1, err),
-        }
+    udids.truncate(shards.min(cases.len().max(1)));
+    let shard_plans = build_test_shards(&cases, &udids, false);
+    let run_id = format!("run-{}-{}", std::process::id(), now_unix_ms());
+    let leases = match acquire_xctest_shard_leases(&ctx.paths, &run_id, &udids, 60_000, "warm") {
+        Ok(l) => l,
+        Err(err) => return SimctlOutcome::err(1, err),
     };
     if !dry_run {
         for target in &mut plan.targets {
@@ -996,22 +1106,31 @@ fn exec_run(
         }
         let run = LiveRun {
             ctx,
+            options,
+            recovery: (device_or_pool == "pool" && options.replace_dead)
+                .then(|| Mutex::new(udids.into_iter().collect())),
             plan: &plan,
             stub: xsim_bin,
             sdk: sdk_root,
             profiles: (coverage || lcov_out.is_some())
                 .then(|| ctx.paths.state_dir.join("fleet/profraw").join(&run_id)),
         };
-        let res = live_report(
-            run.execute(&shard_plans, &run_id, lcov_out),
+        return live_report(
+            run.execute(&shard_plans, &run_id, lcov_out, leases),
             result_bundle,
             junit_xml,
+            options,
             json,
         );
-        release_all_leases(&ctx.paths, &leases);
-        return res;
     }
-    let outcome = emit_dry_run_plan(&shard_plans, &leases, result_bundle, junit_xml, json);
+    let outcome = emit_dry_run_plan(
+        &shard_plans,
+        &leases,
+        result_bundle,
+        junit_xml,
+        options,
+        json,
+    );
     release_all_leases(&ctx.paths, &leases);
     outcome
 }
@@ -1021,6 +1140,7 @@ fn emit_dry_run_plan(
     leases: &[ShardLeaseHandle],
     result_bundle: Option<&Path>,
     junit_xml: Option<&Path>,
+    options: &RunOptions,
     json: bool,
 ) -> SimctlOutcome {
     let now = now_unix_ms();
@@ -1036,6 +1156,9 @@ fn emit_dry_run_plan(
                 status: TestStatus::Skipped,
                 duration_ms: 0,
                 failure_message: None,
+                flaky: false,
+                attempts: 1,
+                artifacts: Vec::new(),
                 failure_file: None,
                 failure_line: None,
                 device_udid: sp.device_udid.clone(),
@@ -1053,6 +1176,9 @@ fn emit_dry_run_plan(
         && let Err(err) = write_junit_xml(xml, &summary)
     {
         return SimctlOutcome::err(1, err);
+    }
+    if let Err(e) = write_html(options, &summary) {
+        return SimctlOutcome::err(1, e);
     }
     let payload = serde_json::json!({
         "dry_run": true,
@@ -1452,9 +1578,10 @@ struct Stage {
 
 impl Stage {
     fn new(ctx: &SimctlContext, udid: &str) -> Result<Self, String> {
+        validate_safe_token("udid", udid)?;
         let layout = crate::store::device_layout(&ctx.paths, udid);
         let work = ctx.paths.state_dir.join(format!(
-            "xctest-{}",
+            "xctest-{udid}-{}",
             crate::store::generate_uuid_v4_upper()?
         ));
         fs::create_dir(&work).map_err(|e| format!("create test staging directory: {e}"))?;
@@ -1790,6 +1917,8 @@ fn guest_environment(cmd: &mut Command, target: &XctestTargetPlan, guest_host: &
 
 struct LiveRun<'a> {
     ctx: &'a SimctlContext,
+    options: &'a RunOptions,
+    recovery: Option<Mutex<BTreeSet<String>>>,
     plan: &'a XctestRunPlan,
     stub: Option<&'a Path>,
     sdk: Option<&'a Path>,
@@ -1833,11 +1962,10 @@ fn append_file_text(raw: &mut String, path: &Path) -> Result<(), String> {
 }
 
 fn collect_output(
-    cmd: &mut Command,
+    out: &std::process::Output,
     output: &Path,
     profiles: Option<&Path>,
 ) -> Result<(bool, String), String> {
-    let out = cmd.output().map_err(|e| format!("spawn xsim: {e}"))?;
     let mut raw = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
@@ -1879,6 +2007,20 @@ fn copy_profraw_files(output: &Path, profiles: Option<&Path>) -> Result<(), Stri
 }
 
 impl LiveRun<'_> {
+    fn output(&self, cmd: &mut Command, udid: &str) -> Result<std::process::Output, String> {
+        if self.recovery.is_none() {
+            return cmd.output().map_err(|e| format!("spawn xsim: {e}"));
+        }
+        let timeout = self.options.watchdog_timeout;
+        let start = std::time::Instant::now();
+        xsim_runtime::supervisor::monitored_output(cmd, timeout, || {
+            if start.elapsed() >= self.hosted_timeout() {
+                return Err(format!("runner on {udid} timed out"));
+            }
+            crate::session::probe_device_watchdog(&self.ctx.paths, udid, timeout)
+        })
+    }
+
     fn simctl(&self) -> Result<Command, String> {
         let exe = if let Some(bin) = self.stub {
             bin.to_path_buf()
@@ -1895,10 +2037,7 @@ impl LiveRun<'_> {
 
     fn install_app(&self, app: &Path, udid: &str, label: &str) -> Result<(), String> {
         let out = self
-            .simctl()?
-            .args(["install", udid])
-            .arg(app)
-            .output()
+            .output(self.simctl()?.args(["install", udid]).arg(app), udid)
             .map_err(|e| format!("{label} install: {e}"))?;
         if !out.status.success() {
             return Err(format!(
@@ -1912,9 +2051,11 @@ impl LiveRun<'_> {
 
     fn resolve_installed_darwin_app(&self, udid: &str, bundle_id: &str) -> Result<PathBuf, String> {
         let out = self
-            .simctl()?
-            .args(["get_app_container", udid, bundle_id, "app"])
-            .output()
+            .output(
+                self.simctl()?
+                    .args(["get_app_container", udid, bundle_id, "app"]),
+                udid,
+            )
             .map_err(|e| format!("get_app_container {bundle_id}: {e}"))?;
         if !out.status.success() {
             return Err(format!(
@@ -1964,12 +2105,12 @@ impl LiveRun<'_> {
         installed_app: &Path,
         mode: &str,
         timeout_secs: u64,
-    ) -> bool {
+    ) -> Result<bool, String> {
         let Ok(Some(record)) = crate::store::load_session_record(&self.ctx.paths, udid) else {
-            return false;
+            return Ok(false);
         };
         let Ok(engine) = ContainerEngine::parse_name(&record.engine) else {
-            return false;
+            return Ok(false);
         };
         let needle = Self::container_path(installed_app);
         let out_dir = format!(
@@ -1978,8 +2119,8 @@ impl LiveRun<'_> {
                 .strip_prefix("/Volumes/SystemRoot")
                 .unwrap_or(GUEST_TMP)
         );
-        let Ok(out) = Command::new(engine.binary_name())
-            .args([
+        let out = self.output(
+            Command::new(engine.binary_name()).args([
                 "exec",
                 &record.container_name,
                 "python3",
@@ -1991,18 +2132,16 @@ impl LiveRun<'_> {
                 &timeout_secs.to_string(),
                 &format!("{out_dir}/host.stdout.log"),
                 &format!("{out_dir}/host.stderr.log"),
-            ])
-            .output()
-        else {
-            return false;
-        };
+            ]),
+            udid,
+        )?;
         if mode == "exit" && out.status.code() == Some(124) {
             if let Ok(mut term) = self.simctl() {
-                drop(term.args(["terminate", udid, bundle_id]).output());
+                drop(self.output(term.args(["terminate", udid, bundle_id]), udid));
             }
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     fn launch_and_collect_hosted_app(
@@ -2013,11 +2152,9 @@ impl LiveRun<'_> {
         installed_app: &Path,
         output: &Path,
     ) -> Result<(bool, String), String> {
-        drop(self.simctl()?.args(["terminate", udid, bundle_id]).output());
-        self.wait_hosted_app(udid, bundle_id, installed_app, "gone", 2);
-        let out = cmd
-            .output()
-            .map_err(|e| format!("launch hosted app: {e}"))?;
+        drop(self.output(self.simctl()?.args(["terminate", udid, bundle_id]), udid));
+        self.wait_hosted_app(udid, bundle_id, installed_app, "gone", 2)?;
+        let out = self.output(cmd, udid)?;
         let launch_stdout = String::from_utf8_lossy(&out.stdout);
         let timed_out = out.status.success()
             && self.wait_hosted_app(
@@ -2026,8 +2163,11 @@ impl LiveRun<'_> {
                 installed_app,
                 "exit",
                 self.hosted_timeout().as_secs(),
-            );
-        let mut raw = String::new();
+            )?;
+        let mut raw = format!(
+            "{launch_stdout}\n{}\n",
+            String::from_utf8_lossy(&out.stderr)
+        );
         append_file_text(&mut raw, &output.join("host.stdout.log"))?;
         append_file_text(&mut raw, &output.join("host.stderr.log"))?;
         append_file_text(&mut raw, &output.join("events.jsonl"))?;
@@ -2183,50 +2323,22 @@ impl LiveRun<'_> {
             self.install_app(app, udid, "UI target")?;
         }
         if self.profiles.is_some() {
+            let guest = Path::new(GUEST_TMP).join("xsim-tests/output");
             let dir = if stub {
-                output.clone()
+                output.as_path()
             } else {
-                Path::new(GUEST_TMP).join("xsim-tests/output")
+                guest.as_path()
             };
             cmd.env(
                 "SIMCTL_CHILD_LLVM_PROFILE_FILE",
                 dir.join("test-%p-%m.profraw"),
             );
         }
-        let result = collect_output(&mut cmd, &output, self.profiles.as_deref());
+        let result = self
+            .output(&mut cmd, udid)
+            .and_then(|out| collect_output(&out, &output, self.profiles.as_deref()));
         stage.cleanup()?;
         result
-    }
-
-    fn shard(&self, shard: &TestShardPlan) -> (Vec<TestCaseOutcome>, String) {
-        let mut cases = Vec::new();
-        let mut diagnostics = String::new();
-        for case in &shard.cases {
-            let (success, raw) = match self.invoke(shard, case) {
-                Ok(output) => output,
-                Err(err) => {
-                    cases.push(runner_failure(shard, case, "__runner_error__", &err));
-                    continue;
-                }
-            };
-            let mut parsed = parse_mixed_test_events(&raw, &shard.device_udid, shard.shard_index);
-            for item in &mut parsed {
-                item.target.clone_from(&case.target);
-                if item.framework == TestFramework::Xctest {
-                    item.framework = case.framework;
-                }
-            }
-            if parsed.is_empty() {
-                if !raw.trim().is_empty() {
-                    writeln!(diagnostics, "{}: {}", case.target, raw.trim()).ok();
-                }
-                cases.push(runner_failure(shard, case, "__zero_events__", ZERO_EVENTS));
-            } else if !success && !parsed.iter().any(|item| item.status == TestStatus::Failed) {
-                cases.push(runner_failure(shard, case, "__runner_exit__", raw.trim()));
-            }
-            cases.extend(parsed);
-        }
-        (cases, diagnostics)
     }
 
     fn coverage(&self, lcov: Option<&Path>) -> Result<Option<CoverageSummary>, String> {
@@ -2265,25 +2377,39 @@ impl LiveRun<'_> {
         shards: &[TestShardPlan],
         run_id: &str,
         lcov: Option<&Path>,
+        leases: Vec<ShardLeaseHandle>,
     ) -> Result<(TestRunSummary, String), String> {
         let start = now_unix_ms();
         if let Some(dir) = &self.profiles {
             fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let mut diagnostics = String::new();
+        let mut replacements = Vec::new();
         let mut cases = std::thread::scope(|scope| {
             let jobs: Vec<_> = shards
                 .iter()
-                .filter(|s| !s.cases.is_empty())
-                .map(|s| scope.spawn(move || self.shard(s)))
+                .zip(leases)
+                .map(|(s, lease)| {
+                    scope.spawn(move || {
+                        ShardWorker {
+                            run: self,
+                            shard: s.clone(),
+                            lease: Some(lease),
+                            run_id,
+                            result: ShardResult::default(),
+                        }
+                        .work()
+                    })
+                })
                 .collect();
             let mut results = Vec::new();
             for job in jobs {
-                let (items, log) = job
+                let result = job
                     .join()
-                    .map_err(|_| "test shard worker failed".to_owned())?;
-                results.extend(items);
-                diagnostics.push_str(&log);
+                    .map_err(|_| "test shard worker failed".to_owned())??;
+                results.extend(result.cases);
+                diagnostics.push_str(&result.diagnostics);
+                replacements.extend(result.replacements);
             }
             Ok::<_, String>(results)
         })?;
@@ -2312,11 +2438,411 @@ impl LiveRun<'_> {
                 None
             }
         };
-        Ok((
-            build_run_summary(run_id, start, now_unix_ms(), cases, coverage),
-            diagnostics,
-        ))
+        let mut summary = build_run_summary(run_id, start, now_unix_ms(), cases, coverage);
+        summary.duration_ms = summary.finished_at_epoch_ms.saturating_sub(start);
+        summary.device_replacements = replacements;
+        Ok((summary, diagnostics))
     }
+}
+
+#[derive(Default)]
+struct ShardResult {
+    cases: Vec<TestCaseOutcome>,
+    replacements: Vec<DeviceReplacement>,
+    diagnostics: String,
+}
+
+struct ShardWorker<'a> {
+    run: &'a LiveRun<'a>,
+    shard: TestShardPlan,
+    lease: Option<ShardLeaseHandle>,
+    run_id: &'a str,
+    result: ShardResult,
+}
+
+impl ShardWorker<'_> {
+    fn work(mut self) -> Result<ShardResult, String> {
+        for spec in std::mem::take(&mut self.shard.cases) {
+            if self.lease.is_none() {
+                self.result.cases.push(runner_failure(
+                    &self.shard,
+                    &spec,
+                    "__runner_error__",
+                    "no healthy replacement available",
+                ));
+                continue;
+            }
+            let items = self.attempt(&spec, 1)?;
+            for mut item in items {
+                if item.status == TestStatus::Failed && !item.name.starts_with("__") {
+                    self.retry(&spec, &mut item)?;
+                }
+                self.result.cases.push(item);
+            }
+        }
+        Ok(self.result)
+    }
+
+    fn retry(&mut self, spec: &TestCaseSpec, item: &mut TestCaseOutcome) -> Result<(), String> {
+        let mut retry = spec.clone();
+        retry.identifier.clone_from(&item.identifier);
+        for _ in 0..self.run.options.retries {
+            if self.lease.is_none() {
+                break;
+            }
+            let results = self.attempt(&retry, item.attempts + 1)?;
+            let mut matching = None;
+            for result in results {
+                if result.identifier == item.identifier && matching.is_none() {
+                    matching = Some(result);
+                } else if result.status == TestStatus::Failed {
+                    self.result.cases.push(result);
+                }
+            }
+            let Some(mut next) = matching else {
+                item.attempts += 1;
+                break;
+            };
+            next.artifacts
+                .splice(..0, std::mem::take(&mut item.artifacts));
+            next.duration_ms = next.duration_ms.saturating_add(item.duration_ms);
+            if next.status == TestStatus::Skipped {
+                item.attempts = next.attempts;
+                item.artifacts = next.artifacts;
+                break;
+            }
+            *item = next;
+            if item.status == TestStatus::Passed {
+                item.flaky = true;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare(&self) -> Result<(), String> {
+        let paths = &self.run.ctx.paths;
+        let udid = &self.shard.device_udid;
+        crate::session::thaw_test_device(paths, udid, self.run.options.watchdog_timeout)?;
+        if self.run.recovery.is_some() {
+            crate::session::probe_device_watchdog(paths, udid, self.run.options.watchdog_timeout)?;
+        }
+        Ok(())
+    }
+
+    fn replace(&mut self, reason: &str) -> Result<bool, String> {
+        let Some(used) = &self.run.recovery else {
+            return Ok(false);
+        };
+        let paths = &self.run.ctx.paths;
+        let pool = StandbyPool::new(FleetSupervisor::new(
+            &paths.state_dir,
+            HostAdmissionPolicy::default(),
+        ));
+        let failed_udid = self.shard.device_udid.clone();
+        pool.mark_faulted(&failed_udid)?;
+        self.lease = None;
+        let candidates = pool_candidates(paths, now_unix_ms())?;
+        for udid in candidates {
+            if !used.lock().map_err(|e| e.to_string())?.insert(udid.clone()) {
+                continue;
+            }
+            let lease = acquire_single_lease(
+                &paths.state_dir.join("fleet/leases"),
+                &udid,
+                self.run_id,
+                self.shard.shard_index,
+                60_000,
+                "warm",
+                now_unix_ms(),
+            );
+            let Ok(lease) = lease else {
+                continue;
+            };
+            self.shard.device_udid.clone_from(&udid);
+            self.lease = Some(lease);
+            if let Err(err) = self.prepare() {
+                writeln!(self.result.diagnostics, "standby {udid}: {err}").ok();
+                pool.mark_faulted(&udid)?;
+                self.lease = None;
+                continue;
+            }
+            self.result.replacements.push(DeviceReplacement {
+                failed_udid,
+                replacement_udid: udid,
+                reason: reason.to_owned(),
+            });
+            return Ok(true);
+        }
+        self.shard.device_udid = failed_udid;
+        Ok(false)
+    }
+
+    fn attempt(
+        &mut self,
+        spec: &TestCaseSpec,
+        mut number: usize,
+    ) -> Result<Vec<TestCaseOutcome>, String> {
+        let mut artifacts = Vec::new();
+        loop {
+            let out = self
+                .prepare()
+                .and_then(|()| self.run.invoke(&self.shard, spec));
+            let (success, raw, mut death) = match out {
+                Ok((ok, text)) => (ok, text, None),
+                Err(err) => (false, err.clone(), Some(err)),
+            };
+            let mut parsed =
+                parse_mixed_test_events(&raw, &self.shard.device_udid, self.shard.shard_index);
+            if self.run.recovery.is_some() && death.is_none() && !success && parsed.is_empty() {
+                death = Some(format!("runner exited without events: {}", raw.trim()));
+            }
+            if let Some(reason) = death {
+                let mut failed = runner_failure(&self.shard, spec, "__runner_error__", &reason);
+                self.capture(&mut failed, spec, number, &raw)?;
+                artifacts.extend(failed.artifacts);
+                if self.replace(&reason)? {
+                    number += 1;
+                    continue;
+                }
+                failed.artifacts = artifacts;
+                return Ok(vec![failed]);
+            }
+            if parsed.is_empty() {
+                writeln!(self.result.diagnostics, "{}: {}", spec.target, raw.trim()).ok();
+                parsed.push(runner_failure(
+                    &self.shard,
+                    spec,
+                    "__zero_events__",
+                    ZERO_EVENTS,
+                ));
+            } else if !success && !parsed.iter().any(|item| item.status == TestStatus::Failed) {
+                parsed.push(runner_failure(
+                    &self.shard,
+                    spec,
+                    "__runner_exit__",
+                    raw.trim(),
+                ));
+            }
+            for item in &mut parsed {
+                item.target.clone_from(&spec.target);
+                if item.framework == TestFramework::Xctest {
+                    item.framework = spec.framework;
+                }
+                item.artifacts.clone_from(&artifacts);
+                self.capture(item, spec, number, &raw)?;
+            }
+            return Ok(parsed);
+        }
+    }
+
+    fn capture(
+        &self,
+        item: &mut TestCaseOutcome,
+        spec: &TestCaseSpec,
+        number: usize,
+        raw: &str,
+    ) -> Result<(), String> {
+        item.attempts = number;
+        if item.status == TestStatus::Failed
+            && let Some(root) = &self.run.options.artifacts_dir
+        {
+            let id = if item.name.starts_with("__") {
+                &spec.identifier
+            } else {
+                &item.identifier
+            };
+            let relative = artifact_dir(&item.target, id, item.shard_index, number);
+            let paths =
+                capture_artifacts(&self.run.ctx.paths, &item.device_udid, root, &relative, raw)
+                    .map_err(|e| format!("capture artifacts for {id}: {e}"))?;
+            item.artifacts.extend(paths);
+        }
+        Ok(())
+    }
+}
+
+fn artifact_dir(target: &str, id: &str, shard: usize, attempt: usize) -> PathBuf {
+    use sha2::{Digest as _, Sha256};
+    let slug: String = id
+        .chars()
+        .take(100)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let hash = Sha256::digest(format!("{target}/{id}/{shard}"));
+    PathBuf::from(format!("{slug}-{:.12}", format!("{hash:x}"))).join(format!("attempt-{attempt}"))
+}
+
+fn append_log_tails(dir: &Path, log: &mut File) -> std::io::Result<()> {
+    const TAIL: u64 = 16 * 1024;
+    let Ok(files) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in files.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|s| s != "log") || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Ok(mut file) = File::open(&path) else {
+            continue;
+        };
+        writeln!(log, "\n--- {} ---", path.display())?;
+        file.seek(SeekFrom::Start(file.metadata()?.len().saturating_sub(TAIL)))?;
+        std::io::copy(&mut file.take(TAIL), log)?;
+    }
+    Ok(())
+}
+
+fn capture_artifacts(
+    paths: &XsimPaths,
+    udid: &str,
+    root: &Path,
+    relative: &Path,
+    raw: &str,
+) -> std::io::Result<Vec<PathBuf>> {
+    let dir = root.join(relative);
+    fs::create_dir_all(&dir)?;
+    let layout = crate::store::device_layout(paths, udid);
+    let mut log = File::create(dir.join("runner.log"))?;
+    log.write_all(raw.as_bytes())?;
+    append_log_tails(&layout.logs_dir, &mut log)?;
+    append_log_tails(&layout.host_logs_dir, &mut log)?;
+    let mut files = vec![relative.join("runner.log"), relative.join("a11y.json")];
+    let get = |path| {
+        let record =
+            crate::store::load_session_record(paths, udid)?.ok_or("missing device session")?;
+        crate::session::timed_get(
+            record.socket_dir.join("serve.sock"),
+            path,
+            Duration::from_secs(2),
+        )
+    };
+    if let Ok(png) = get("/screenshot.png") {
+        fs::write(dir.join("screenshot.png"), png)?;
+        files.push(relative.join("screenshot.png"));
+    }
+    let snapshot = get("/a11y/snapshot")
+        .and_then(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| e.to_string())
+        })
+        .unwrap_or_else(|error| serde_json::json!({"error":error}));
+    fs::write(dir.join("a11y.json"), snapshot.to_string())?;
+    Ok(files)
+}
+
+fn artifact_href(parent: &Path, file: &Path) -> std::io::Result<String> {
+    let base = parent.canonicalize()?;
+    let dest = file.canonicalize()?;
+    let common = base
+        .components()
+        .zip(dest.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rel = PathBuf::from(".");
+    for _ in base.components().skip(common) {
+        rel.push("..");
+    }
+    rel.extend(dest.components().skip(common));
+    Ok(file_url(&rel).trim_start_matches("file://").to_owned())
+}
+
+fn write_html(opts: &RunOptions, summary: &TestRunSummary) -> Result<(), String> {
+    let Some(path) = &opts.html_report else {
+        return Ok(());
+    };
+    render_html(path, opts.artifacts_dir.as_deref(), summary)
+        .map_err(|e| format!("write HTML report: {e}"))
+}
+
+fn render_html(path: &Path, root: Option<&Path>, s: &TestRunSummary) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut out = File::create(path)?;
+    writeln!(
+        out,
+        r#"<!doctype html><html lang="en"><meta charset="utf-8"><title>XCTest report</title>
+<style>body{{font:16px system-ui;max-width:68rem;margin:3rem auto;padding:0 1rem;color:#223}}
+article{{border-top:1px solid #ccd;padding:1rem 0}}pre{{white-space:pre-wrap}}mark{{background:#ffe499;padding:.2rem}}
+a{{margin-right:1em}}.failed{{color:#a12}}</style><h1>XCTest report</h1>
+<p>Total {} · Passed {} · Failed {} · Flaky {} · Skipped {} · Duration {} ms · Device replacements {}</p>"#,
+        s.total_count,
+        s.passed_count,
+        s.failed_count,
+        s.flaky_count,
+        s.skipped_count,
+        s.duration_ms,
+        s.device_replacements.len()
+    )?;
+    for r in &s.device_replacements {
+        writeln!(
+            out,
+            "<p>{} → {} ({})</p>",
+            escape_xml(&r.failed_udid),
+            escape_xml(&r.replacement_udid),
+            escape_xml(&r.reason)
+        )?;
+    }
+    let mut groups = BTreeMap::<usize, Vec<&TestCaseOutcome>>::new();
+    for case in &s.cases {
+        groups.entry(case.shard_index).or_default().push(case);
+    }
+    for (idx, cases) in groups {
+        let status = if cases.iter().any(|c| c.status == TestStatus::Failed) {
+            "failed"
+        } else if cases.iter().all(|c| c.status == TestStatus::Skipped) {
+            "skipped"
+        } else {
+            "passed"
+        };
+        writeln!(out, "<h2>Shard {idx} · {status}</h2>")?;
+        for case in cases {
+            write_case_html(&mut out, parent, root, case)?;
+        }
+    }
+    writeln!(out, "</html>")
+}
+
+fn write_case_html(
+    out: &mut File,
+    parent: &Path,
+    root: Option<&Path>,
+    case: &TestCaseOutcome,
+) -> std::io::Result<()> {
+    let badge = if case.flaky { "<mark>Flaky</mark>" } else { "" };
+    writeln!(
+        out,
+        "<article><strong>{}</strong> · {:?} {badge} · {} attempts · {} ms · {}",
+        escape_xml(&case.identifier),
+        case.status,
+        case.attempts,
+        case.duration_ms,
+        escape_xml(&case.device_udid)
+    )?;
+    if let Some(msg) = &case.failure_message {
+        writeln!(out, "<pre class=failed>{}</pre>", escape_xml(msg))?;
+    }
+    if let Some(root) = root {
+        for file in &case.artifacts {
+            let href = artifact_href(parent, &root.join(file))?;
+            writeln!(
+                out,
+                r#"<a href="{}">{}</a>"#,
+                escape_xml(&href),
+                escape_xml(&file.display().to_string())
+            )?;
+        }
+    }
+    writeln!(out, "</article>")?;
+    Ok(())
 }
 
 fn runner_failure(
@@ -2344,6 +2870,9 @@ fn synthetic_failure(
         status: TestStatus::Failed,
         duration_ms: 0,
         failure_message: Some(message.to_owned()),
+        flaky: false,
+        attempts: 1,
+        artifacts: Vec::new(),
         failure_file: None,
         failure_line: None,
         device_udid: shard.device_udid.clone(),
@@ -2355,6 +2884,7 @@ fn live_report(
     result: Result<(TestRunSummary, String), String>,
     bundle: Option<&Path>,
     junit: Option<&Path>,
+    options: &RunOptions,
     json: bool,
 ) -> SimctlOutcome {
     let (summary, diagnostics) = match result {
@@ -2371,11 +2901,14 @@ fn live_report(
     {
         return SimctlOutcome::err(1, err);
     }
+    if let Err(e) = write_html(options, &summary) {
+        return SimctlOutcome::err(1, e);
+    }
     let mut out = if json {
         json_outcome(&summary)
     } else {
         json_outcome(
-            &serde_json::json!({"run_id":summary.run_id,"total":summary.total_count,"failed":summary.failed_count}),
+            &serde_json::json!({"run_id":summary.run_id,"total":summary.total_count,"failed":summary.failed_count,"flaky_count":summary.flaky_count,"device_replacements":summary.device_replacements}),
         )
     };
     out.stderr.push_str(&diagnostics);
@@ -2732,20 +3265,9 @@ fn resolve_shard_devices(
     requested_shards: usize,
 ) -> Result<Vec<String>, SimctlOutcome> {
     if selector == "pool" {
-        let now = now_unix_ms();
-        let ready = discover_ready_pool_udids(&ctx.paths, now);
-        if !ready.is_empty() {
-            return Ok(ready.into_iter().take(requested_shards).collect());
-        }
-        let state = load_reconciled_state(ctx).map_err(|e| SimctlOutcome::err(1, e))?;
-        let all: Vec<String> = state
-            .set
-            .devices
-            .iter()
-            .filter(|d| !is_device_lease_active(&ctx.paths, &d.udid, now))
-            .take(requested_shards)
-            .map(|d| d.udid.clone())
-            .collect();
+        let mut all =
+            pool_candidates(&ctx.paths, now_unix_ms()).map_err(|e| SimctlOutcome::err(1, e))?;
+        all.truncate(requested_shards);
         if all.is_empty() {
             return Err(SimctlOutcome::err(
                 EXIT_INVALID_DEVICE,
@@ -2772,7 +3294,38 @@ fn resolve_shard_devices(
     Ok(udids)
 }
 
-fn discover_ready_pool_udids(paths: &XsimPaths, now_ms: u64) -> Vec<String> {
+fn pool_candidates(paths: &XsimPaths, now_ms: u64) -> Result<Vec<String>, String> {
+    let mut registered = BTreeSet::new();
+    let mut udids = discover_ready_pool_udids(paths, now_ms, &mut registered);
+    let mut offline = Vec::new();
+    let set = crate::store::load_device_set(paths)?;
+    for device in set.devices {
+        let udid = device.udid;
+        if !registered.contains(&udid)
+            && validate_safe_token("udid", &udid).is_ok()
+            && !is_device_lease_active(paths, &udid, now_ms)
+        {
+            if crate::store::device_layout(paths, &udid)
+                .session_json
+                .exists()
+            {
+                udids.push(udid);
+            } else if registered.is_empty() {
+                offline.push(udid);
+            }
+        }
+    }
+    if registered.is_empty() && udids.is_empty() {
+        return Ok(offline);
+    }
+    Ok(udids)
+}
+
+fn discover_ready_pool_udids(
+    paths: &XsimPaths,
+    now_ms: u64,
+    registered: &mut BTreeSet<String>,
+) -> Vec<String> {
     let pool_root = paths.state_dir.join("fleet").join("pool");
     let mut udids = Vec::new();
     let Ok(groups) = fs::read_dir(&pool_root) else {
@@ -2787,6 +3340,8 @@ fn discover_ready_pool_udids(paths: &XsimPaths, now_ms: u64) -> Vec<String> {
                 continue;
             };
             if let Ok(slot) = serde_json::from_str::<StandbyPoolSlot>(&raw)
+                && validate_safe_token("udid", &slot.udid).is_ok()
+                && registered.insert(slot.udid.clone())
                 && slot.state == "ready"
                 && !is_device_lease_active(paths, &slot.udid, now_ms)
                 && !udids.contains(&slot.udid)
@@ -2804,6 +3359,7 @@ fn is_device_lease_active(paths: &XsimPaths, udid: &str, now_ms: u64) -> bool {
     let json_path = leases_dir.join(format!("{udid}.json"));
     if let Ok(raw) = fs::read_to_string(&json_path)
         && let Ok(existing) = serde_json::from_str::<FleetDeviceLease>(&raw)
+        && existing.owner_kind != "simctl"
         && existing.expires_unix_ms > now_ms
         && proc_alive(existing.holder_pid)
     {
@@ -2858,6 +3414,7 @@ fn acquire_single_lease(
     reset_policy: &str,
     now: u64,
 ) -> Result<ShardLeaseHandle, String> {
+    validate_safe_token("udid", udid)?;
     let pid = std::process::id();
     let lock_path = leases_dir.join(format!("{udid}.lock"));
     let json_path = leases_dir.join(format!("{udid}.json"));
@@ -2867,6 +3424,15 @@ fn acquire_single_lease(
         && existing.expires_unix_ms > now
         && proc_alive(existing.holder_pid)
     {
+        if existing.owner_kind == "simctl" {
+            return Ok(ShardLeaseHandle {
+                lease: existing,
+                json_path,
+                lock_path,
+                lock_file,
+                released: false.into(),
+            });
+        }
         drop(lock_file.unlock());
         return Err(format!(
             "device {udid} already leased by {} (pid {})",
@@ -2892,14 +3458,13 @@ fn acquire_single_lease(
         cgroup_slice: None,
         vulkan_device_uuid: None,
     };
-    let encoded = serde_json::to_string_pretty(&lease).map_err(|e| format!("encode lease: {e}"))?;
-    fs::write(&json_path, encoded)
-        .map_err(|e| format!("write lease {}: {e}", json_path.display()))?;
+    write_json_atomic(&json_path, &lease)?;
     Ok(ShardLeaseHandle {
         lease,
         json_path,
         lock_path,
         lock_file,
+        released: false.into(),
     })
 }
 
@@ -2923,35 +3488,12 @@ fn open_and_flock(lock_path: &Path, udid: &str) -> Result<File, String> {
 /// Release acquired shard leases owned by the current holder without unlinking `.lock` inodes.
 pub fn release_all_leases(_paths: &XsimPaths, handles: &[ShardLeaseHandle]) {
     for handle in handles {
-        if let Ok(raw) = fs::read_to_string(&handle.json_path)
-            && let Ok(existing) = serde_json::from_str::<FleetDeviceLease>(&raw)
-            && existing.lease_id == handle.lease.lease_id
-        {
-            drop(fs::remove_file(&handle.json_path));
-        }
-        drop(handle.lock_file.unlock());
+        handle.release();
     }
 }
 
 fn proc_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}/stat")).is_file()
-}
-
-fn holds_active_simctl_lease(paths: &XsimPaths, udid: &str) -> bool {
-    let json_path = paths
-        .state_dir
-        .join("fleet")
-        .join("leases")
-        .join(format!("{udid}.json"));
-    let Ok(raw) = fs::read_to_string(&json_path) else {
-        return false;
-    };
-    let Ok(lease) = serde_json::from_str::<FleetDeviceLease>(&raw) else {
-        return false;
-    };
-    lease.owner_kind == "simctl"
-        && lease.expires_unix_ms > now_unix_ms()
-        && proc_alive(lease.holder_pid)
 }
 
 /// Parse mixed `XCTest` stdout lines (`Test Case '...' passed/failed`) and Swift Testing
@@ -3044,6 +3586,9 @@ impl SwiftEvent {
             status: self.status,
             duration_ms: self.duration_ms,
             failure_message: self.message,
+            flaky: false,
+            attempts: 1,
+            artifacts: Vec::new(),
             failure_file: None,
             failure_line: None,
             device_udid: device_udid.to_owned(),
@@ -3240,6 +3785,9 @@ fn parse_xctest_line(line: &str, device_udid: &str, shard_index: usize) -> Optio
         status,
         duration_ms,
         failure_message: (status == TestStatus::Failed).then(|| rest.to_owned()),
+        flaky: false,
+        attempts: 1,
+        artifacts: Vec::new(),
         failure_file: None,
         failure_line: None,
         device_udid: device_udid.to_owned(),
@@ -3312,6 +3860,8 @@ pub fn build_run_summary(
         total_count: cases.len(),
         passed_count,
         failed_count,
+        flaky_count: cases.iter().filter(|c| c.flaky).count(),
+        device_replacements: Vec::new(),
         skipped_count,
         duration_ms,
         cases,
@@ -3403,6 +3953,9 @@ fn append_junit_case(lines: &mut Vec<String>, c: &TestCaseOutcome) {
         escape_xml(&c.name)
     );
     match c.status {
+        TestStatus::Passed if c.flaky => lines.push(format!(
+            r#"{head}><properties><property name="flaky" value="true"/><property name="attempts" value="{}"/></properties></testcase>"#, c.attempts
+        )),
         TestStatus::Passed => lines.push(format!("{head}/>")),
         TestStatus::Skipped => {
             lines.push(format!("{head}>"));

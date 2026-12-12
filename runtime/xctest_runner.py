@@ -7,22 +7,28 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import hashlib
+import html
 import json
 import math
 import os
 import plistlib
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 XCTEST_CASE_RE = re.compile(r"^Test Case '([^']+)'\s+(passed|failed|skipped)\s+\(([0-9]+(?:\.[0-9]+)?)\s+seconds\)")
 
@@ -57,6 +63,9 @@ class TestOutcome:
     device_udid: str
     shard_index: int
     failure_message: str | None = None
+    attempts: int = 1
+    flaky: bool = False
+    artifacts: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -86,7 +95,7 @@ class FleetLeaseGuard:
             return
         self.released = True
         with contextlib.suppress(OSError):
-            if self.json_path.is_file():
+            if self.payload.get("owner_kind") == "xctest" and self.json_path.is_file():
                 existing = json.loads(self.json_path.read_text(encoding="utf-8"))
                 if existing.get("lease_id") == self.lease_id:
                     self.json_path.unlink(missing_ok=True)
@@ -588,6 +597,8 @@ def acquire_fleet_lease(
     reset_policy: str = "warm",
 ) -> FleetLeaseGuard:
     """Acquire an advisory flock + Stage G `DeviceLease` JSON under `fleet/leases/`."""
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]+", udid) or udid in (".", ".."):
+        raise ValueError("Invalid UDID")
     leases_dir = state_dir / "fleet" / "leases"
     leases_dir.mkdir(parents=True, exist_ok=True)
     lock_path = leases_dir / f"{udid}.lock"
@@ -616,7 +627,19 @@ def acquire_fleet_lease(
         "cgroup_slice": None,
         "vulkan_device_uuid": None,
     }
-    json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    try:
+        if json_path.is_file():
+            existing = json.loads(json_path.read_text())
+            if existing.get("expires_unix_ms", 0) > now_ms and _read_proc_starttime(existing.get("holder_pid", 0)):
+                if existing.get("owner_kind") != "simctl":
+                    raise RuntimeError(f"Simulator device {udid} already leased")
+                return FleetLeaseGuard(udid, lease_id, json_path, lock_path, fd, payload=existing)
+        tmp = json_path.with_suffix(f".{uuid.uuid4()}.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(json_path)
+    except BaseException:
+        os.close(fd)
+        raise
     return FleetLeaseGuard(
         udid=udid,
         lease_id=lease_id,
@@ -872,7 +895,30 @@ def merge_coverage(profraws: list[Path], binaries: list[Path], lcov_out: Path | 
     return summarize_lcov_text(res.stdout)
 
 
-def write_xcresult(bundle_dir: Path, run_id: str, outcomes: list[TestOutcome], coverage: CoverageStats | None) -> None:
+def build_summary(
+    run_id: str, outcomes: list[TestOutcome], coverage: CoverageStats | None, replacements: list[dict[str, str]]
+) -> dict[str, Any]:
+    passed = sum(1 for o in outcomes if o.status == "passed")
+    failed = sum(1 for o in outcomes if o.status == "failed")
+    skipped = sum(1 for o in outcomes if o.status == "skipped")
+    dur_ms = sum(o.duration_ms for o in outcomes)
+    return {
+        "schema": "xsim.xcresult.v1",
+        "run_id": run_id,
+        "status": "failed" if failed else "passed",
+        "total_count": len(outcomes),
+        "passed_count": passed,
+        "failed_count": failed,
+        "skipped_count": skipped,
+        "flaky_count": sum(o.flaky for o in outcomes),
+        "device_replacements": replacements,
+        "duration_ms": dur_ms,
+        "cases": [asdict(o) for o in outcomes],
+        "coverage": asdict(coverage) if coverage is not None else None,
+    }
+
+
+def write_xcresult(bundle_dir: Path, summary: dict[str, Any]) -> None:
     """Write `.xcresult` directory (`Info.plist` + `summary.json`)."""
     (bundle_dir / "Data").mkdir(parents=True, exist_ok=True)
     plist_data = {
@@ -882,22 +928,6 @@ def write_xcresult(bundle_dir: Path, run_id: str, outcomes: list[TestOutcome], c
     }
     with (bundle_dir / "Info.plist").open("wb") as fh:
         plistlib.dump(plist_data, fh, fmt=plistlib.FMT_XML)
-    passed = sum(1 for o in outcomes if o.status == "passed")
-    failed = sum(1 for o in outcomes if o.status == "failed")
-    skipped = sum(1 for o in outcomes if o.status == "skipped")
-    dur_ms = sum(o.duration_ms for o in outcomes)
-    summary = {
-        "schema": "xsim.xcresult.v1",
-        "run_id": run_id,
-        "status": "failed" if failed else "passed",
-        "total_count": len(outcomes),
-        "passed_count": passed,
-        "failed_count": failed,
-        "skipped_count": skipped,
-        "duration_ms": dur_ms,
-        "cases": [asdict(o) for o in outcomes],
-        "coverage": asdict(coverage) if coverage is not None else None,
-    }
     (bundle_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
@@ -935,6 +965,10 @@ def write_junit_xml(path: Path, outcomes: list[TestOutcome]) -> None:
                 "testcase",
                 attrib={"classname": c.suite, "name": c.name, "time": f"{c.duration_ms / 1000.0:.3f}"},
             )
+            if c.flaky:
+                properties = ET.SubElement(tc, "properties")
+                ET.SubElement(properties, "property", name="flaky", value="true")
+                ET.SubElement(properties, "property", name="attempts", value=str(c.attempts))
             if c.status == "skipped":
                 ET.SubElement(tc, "skipped")
             elif c.status == "failed":
@@ -946,25 +980,64 @@ def write_junit_xml(path: Path, outcomes: list[TestOutcome]) -> None:
     tree.write(path, encoding="utf-8", xml_declaration=True)
 
 
-def _install_target_app(binary: str, udid: str, app: Path, env: dict[str, str], label: str) -> None:
-    install = subprocess.run(
+def write_html(path: Path, summary: dict[str, Any], artifacts: Path | None) -> None:
+    esc = html.escape
+    parts = [
+        '<!doctype html><html lang="en"><meta charset="utf-8"><title>XCTest report</title>',
+        "<style>body{font:16px system-ui;max-width:68rem;margin:3rem auto;padding:0 1rem;color:#223}"
+        "article{border-top:1px solid #ccd;padding:1rem 0}pre{white-space:pre-wrap;color:#a12}"
+        "mark{background:#ffe499;padding:.2rem}a{margin-right:1em}</style><h1>XCTest report</h1>",
+        "<p>"
+        + " · ".join(f"{n.title()} {summary[n + '_count']}" for n in ("total", "passed", "failed", "flaky", "skipped")),
+        f" · Duration {summary['duration_ms']} ms · Device replacements {len(summary['device_replacements'])}</p>",
+    ]
+    for event in summary["device_replacements"]:
+        parts.append(f"<p>{esc(event['failed_udid'])} → {esc(event['replacement_udid'])} ({esc(event['reason'])})</p>")
+    groups: dict[int, list[dict[str, Any]]] = {}
+    for case in summary["cases"]:
+        groups.setdefault(case["shard_index"], []).append(case)
+    for index, cases in sorted(groups.items()):
+        statuses = {case["status"] for case in cases}
+        status = "failed" if "failed" in statuses else "passed" if "passed" in statuses else "skipped"
+        parts.append(f"<h2>Shard {index} · {status}</h2>")
+        for case in cases:
+            badge = "<mark>Flaky</mark>" if case["flaky"] else ""
+            parts.append(
+                f"<article><strong>{esc(case['identifier'])}</strong> · {esc(case['status'])} {badge}"
+                f" · {case['attempts']} attempts · {case['duration_ms']} ms · {esc(case['device_udid'])}"
+            )
+            if msg := case["failure_message"]:
+                parts.append(f"<pre>{esc(msg)}</pre>")
+            if artifacts:
+                for file in case["artifacts"]:
+                    link = quote(os.path.relpath(artifacts / file, path.parent))
+                    parts.append(f'<a href="{esc(link)}">{esc(file)}</a>')
+            parts.append("</article>")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join([*parts, "</html>"]), encoding="utf-8")
+
+
+def _install_target_app(
+    args: argparse.Namespace, binary: str, udid: str, app: Path, env: dict[str, str], label: str
+) -> None:
+    install = _run_command(
+        args,
+        udid,
         [binary, "simctl", "install", udid, str(app)],
         env={k: v for k, v in env.items() if not k.startswith("SIMCTL_CHILD_")},
-        capture_output=True,
-        text=True,
-        errors="replace",
     )
     if install.returncode:
         raise RuntimeError(f"{label} install failed ({install.returncode}): {install.stderr.strip()}")
 
 
-def _get_app_container_darwin(binary: str, udid: str, bundle_id: str, data_dir: Path, env: dict[str, str]) -> Path:
-    proc = subprocess.run(
+def _get_app_container_darwin(
+    args: argparse.Namespace, binary: str, udid: str, bundle_id: str, data_dir: Path, env: dict[str, str]
+) -> Path:
+    proc = _run_command(
+        args,
+        udid,
         [binary, "simctl", "get_app_container", udid, bundle_id, "app"],
         env={k: v for k, v in env.items() if not k.startswith("SIMCTL_CHILD_")},
-        capture_output=True,
-        text=True,
-        errors="replace",
     )
     if proc.returncode:
         raise RuntimeError(f"get_app_container {bundle_id} failed ({proc.returncode}): {proc.stderr.strip()}")
@@ -1037,6 +1110,7 @@ while True:
 
 
 def _wait_hosted_app(
+    args: argparse.Namespace,
     binary: str,
     udid: str,
     bundle_id: str,
@@ -1055,7 +1129,9 @@ def _wait_hosted_app(
         timeout_secs = int(raw_timeout) if raw_timeout.isdigit() and 5 <= int(raw_timeout) <= 600 else 120
     needle = str(installed_app).removeprefix("/Volumes/SystemRoot")
     out_dir = str(TESTS).removeprefix("/Volumes/SystemRoot") + "/output"
-    proc = subprocess.run(
+    proc = _run_command(
+        args,
+        udid,
         [
             engine,
             "exec",
@@ -1070,12 +1146,96 @@ def _wait_hosted_app(
             f"{out_dir}/host.stdout.log",
             f"{out_dir}/host.stderr.log",
         ],
-        capture_output=True,
+        env,
     )
     if mode == "exit" and proc.returncode == 124:
-        subprocess.run([binary, "simctl", "terminate", udid, bundle_id], env=env, capture_output=True)
+        _run_command(args, udid, [binary, "simctl", "terminate", udid, bundle_id], env)
         return True
     return False
+
+
+def _run_hosted(
+    args: argparse.Namespace,
+    udid: str,
+    target: XctestTarget,
+    hosted_bundle_id: str,
+    installed_app: Path | None,
+    engine: str,
+    container_name: str | None,
+    env: dict[str, str],
+    output: Path,
+) -> tuple[int, str]:
+    binary = args.xsim_bin or "xsim"
+    env["SIMCTL_CHILD_XSIM_SPAWN_STDOUT_PATH"] = str(TESTS / "output/host.stdout.log")
+    env["SIMCTL_CHILD_XSIM_SPAWN_STDERR_PATH"] = str(TESTS / "output/host.stderr.log")
+    _run_command(args, udid, [binary, "simctl", "terminate", udid, hosted_bundle_id], env)
+    _wait_hosted_app(
+        args,
+        binary,
+        udid,
+        hosted_bundle_id,
+        installed_app,
+        engine,
+        container_name,
+        env,
+        mode="gone",
+        timeout_secs=2,
+    )
+    proc = _run_command(
+        args, udid, [binary, "simctl", "launch", udid, hosted_bundle_id, *target.command_line_args], env
+    )
+    timed_out = False
+    if proc.returncode == 0:
+        timed_out = _wait_hosted_app(
+            args, binary, udid, hosted_bundle_id, installed_app, engine, container_name, env, mode="exit"
+        )
+    stdout_log = output / "host.stdout.log"
+    stderr_log = output / "host.stderr.log"
+    stdout_txt = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.is_file() else ""
+    stderr_txt = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.is_file() else ""
+    combined = "\n".join(part for part in (proc.stdout, proc.stderr, stdout_txt, stderr_txt) if part)
+    if proc.returncode:
+        launch_err = f"{proc.stdout.strip()} {proc.stderr.strip()}"
+        combined += f"\nlaunch {hosted_bundle_id} failed ({proc.returncode}): {launch_err}"
+    if timed_out:
+        combined += f"\nhosted test app {hosted_bundle_id} timed out"
+    rc = 1 if (proc.returncode or timed_out) else 0
+    return rc, combined
+
+
+def _stage_device(
+    args: argparse.Namespace, target: XctestTarget, ident: str, udid: str, work: Path, env: dict[str, str], data: Path
+) -> tuple[list[str], str, str | None, str | None, Path | None]:
+    dev = discover_simulator_devtools(args.sdk_root, standalone=_standalone(target))
+    device = args.state_dir / "devices" / udid
+    engine = os.getenv("XSIM_ENGINE", "podman")
+    binary = args.xsim_bin or "xsim"
+    hosted_bundle_id = None
+    container_name = None
+    record = device / "session.json"
+    if record.is_file():
+        rec_json = json.loads(record.read_text())
+        engine = rec_json["engine"]
+        container_name = rec_json.get("container_name")
+    if engine not in ("podman", "docker"):
+        raise ValueError(f"Invalid container engine {engine}")
+    if not data.is_dir():
+        raise FileNotFoundError(f"Missing booted simulator data at {data}")
+    if (
+        target.test_host_path.suffix == ".app"
+        and target.framework != "xcuitest"
+        and not _standalone(target)
+        and (bid := _optional_info(target.test_host_path, "CFBundleIdentifier"))
+    ):
+        hosted_bundle_id = bid
+    installed_app: Path | None = None
+    if hosted_bundle_id is not None:
+        _install_target_app(args, binary, udid, target.test_host_path, env, "hosted test app")
+        installed_app = _get_app_container_darwin(args, binary, udid, hosted_bundle_id, data, env)
+    bridge = _bridge_path(env, udid) if target.framework == "xcuitest" else None
+    cmd, copies = _guest_command(target, ident, dev, work, env, bridge, installed_host=installed_app)
+    _device_shell(engine, _STAGE, data / "tmp", engine, *copies)
+    return cmd, engine, container_name, hosted_bundle_id, installed_app
 
 
 def _invoke(
@@ -1088,7 +1248,7 @@ def _invoke(
     env["SIMCTL_CHILD_XSIM_SHARD_INDEX"] = str(shard)
     env["SIMCTL_CHILD_XSIM_SHARD_TEST_ID"] = ident
     binary = args.xsim_bin or "xsim"
-    with tempfile.TemporaryDirectory(prefix="xsim-xctest-") as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"xsim-xctest-{udid}-") as tmp:
         work = Path(tmp)
         output = work
         engine = os.getenv("XSIM_ENGINE", "podman")
@@ -1097,6 +1257,7 @@ def _invoke(
         stub = args.xsim_bin is not None and (args.sdk_root is None or not data.is_dir())
         container_name: str | None = None
         hosted_bundle_id: str | None = None
+        installed_app = None
         if stub:
             env.update(
                 {
@@ -1110,83 +1271,22 @@ def _invoke(
             else:
                 cmd.append(f"--only-testing:{ident}")
         else:
-            dev = discover_simulator_devtools(args.sdk_root, standalone=_standalone(target))
-            record = device / "session.json"
-            if record.is_file():
-                rec_json = json.loads(record.read_text())
-                engine = rec_json["engine"]
-                container_name = rec_json.get("container_name")
-            if engine not in ("podman", "docker"):
-                raise ValueError(f"Invalid container engine {engine}")
-            if not data.is_dir():
-                raise FileNotFoundError(f"Missing booted simulator data at {data}")
-            if (
-                target.test_host_path.suffix == ".app"
-                and target.framework != "xcuitest"
-                and not _standalone(target)
-                and (bid := _optional_info(target.test_host_path, "CFBundleIdentifier"))
-            ):
-                hosted_bundle_id = bid
-            installed_app: Path | None = None
-            if hosted_bundle_id is not None:
-                _install_target_app(binary, udid, target.test_host_path, env, "hosted test app")
-                installed_app = _get_app_container_darwin(binary, udid, hosted_bundle_id, data, env)
-            bridge = _bridge_path(env, udid) if target.framework == "xcuitest" else None
-            cmd, copies = _guest_command(target, ident, dev, work, env, bridge, installed_host=installed_app)
-            _device_shell(engine, _STAGE, data / "tmp", engine, *copies)
+            cmd, engine, container_name, hosted_bundle_id, installed_app = _stage_device(
+                args, target, ident, udid, work, env, data
+            )
             output = data / "tmp/xsim-tests/output"
         try:
             if target.framework == "xcuitest" and (app := target.ui_target_app_path) and app.is_dir():
-                _install_target_app(binary, udid, app, env, "UI target")
+                _install_target_app(args, binary, udid, app, env, "UI target")
             if profiles:
                 dest = profiles if stub else TESTS / "output"
                 env["SIMCTL_CHILD_LLVM_PROFILE_FILE"] = str(dest / f"shard{shard}-%p-%m.profraw")
             if hosted_bundle_id is not None:
-                env["SIMCTL_CHILD_XSIM_SPAWN_STDOUT_PATH"] = str(TESTS / "output/host.stdout.log")
-                env["SIMCTL_CHILD_XSIM_SPAWN_STDERR_PATH"] = str(TESTS / "output/host.stderr.log")
-                subprocess.run([binary, "simctl", "terminate", udid, hosted_bundle_id], env=env, capture_output=True)
-                _wait_hosted_app(
-                    binary,
-                    udid,
-                    hosted_bundle_id,
-                    installed_app,
-                    engine,
-                    container_name,
-                    env,
-                    mode="gone",
-                    timeout_secs=2,
+                rc, combined = _run_hosted(
+                    args, udid, target, hosted_bundle_id, installed_app, engine, container_name, env, output
                 )
-                proc = subprocess.run(
-                    [binary, "simctl", "launch", udid, hosted_bundle_id, *target.command_line_args],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                )
-                timed_out = False
-                if proc.returncode == 0:
-                    timed_out = _wait_hosted_app(
-                        binary, udid, hosted_bundle_id, installed_app, engine, container_name, env, mode="exit"
-                    )
-                stdout_log = output / "host.stdout.log"
-                stderr_log = output / "host.stderr.log"
-                stdout_txt = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.is_file() else ""
-                stderr_txt = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.is_file() else ""
-                combined = "\n".join(part for part in (stdout_txt, stderr_txt) if part)
-                if proc.returncode:
-                    launch_err = f"{proc.stdout.strip()} {proc.stderr.strip()}"
-                    combined += f"\nlaunch {hosted_bundle_id} failed ({proc.returncode}): {launch_err}"
-                if timed_out:
-                    combined += f"\nhosted test app {hosted_bundle_id} timed out"
-                rc = 1 if (proc.returncode or timed_out) else 0
             else:
-                proc = subprocess.run(
-                    [binary, "simctl", "spawn", udid, *cmd],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                )
+                proc = _run_command(args, udid, [binary, "simctl", "spawn", udid, *cmd], env)
                 combined = proc.stdout + "\n" + proc.stderr
                 rc = proc.returncode
             events = output / "events.jsonl"
@@ -1204,45 +1304,323 @@ def _invoke(
                 _device_shell(engine, 'rm -rf -- "$1/xsim-devtools" "$1/xsim-tests"', output.parent.parent)
 
 
-def _run_shard_on_device(
-    args: argparse.Namespace,
-    shard_idx: int,
-    udid: str,
-    work_items: list[tuple[XctestTarget, str]],
-    profraw_dir: Path | None,
-) -> list[TestOutcome]:
-    outcomes: list[TestOutcome] = []
-    for target, ident in work_items:
-        if args.dry_run:
-            suite, name = _split_suite_name(ident)
-            outcomes.append(
-                TestOutcome(ident, target.target_name, suite, name, target.framework, "skipped", 0, udid, shard_idx)
-            )
-            continue
-        code, combined = _invoke(args, target, ident, udid, shard_idx, profraw_dir)
-        parsed = parse_test_events(combined, udid, shard_idx)
-        for case in parsed:
-            framework = target.framework if case.framework == "xctest" else case.framework
-            outcomes.append(replace(case, target=target.target_name, framework=framework))
-        if not parsed or (code and not any(c.status == "failed" for c in parsed)):
-            name = "__runner_exit__" if parsed else "__zero_events__"
-            message = f"test runner exited {code}" if parsed else ZERO_EVENTS
-            print(f"{target.target_name}: {message} (exit {code})\n{combined.strip()}", file=sys.stderr)
-            outcomes.append(
-                TestOutcome(
-                    f"{target.target_name}/{name}",
-                    target.target_name,
-                    target.target_name,
-                    name,
-                    target.framework,
-                    "failed",
-                    0,
-                    udid,
-                    shard_idx,
-                    message,
+def unix_get(sock: Path, endpoint: str, timeout: float) -> bytes:
+    """Read a bounded HTTP response over the per-device Unix socket."""
+    deadline = time.monotonic() + timeout
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(timeout)
+        conn.connect(str(sock))
+        conn.sendall(f"GET {endpoint} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode())
+        raw = bytearray()
+        while len(raw) <= 64 * 1024 * 1024:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"GET {endpoint} timed out")
+            conn.settimeout(remaining)
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            raw.extend(chunk)
+        else:
+            raise ValueError(f"GET {endpoint} response too large")
+    head, sep, body = raw.partition(b"\r\n\r\n")
+    if not sep or head.split()[1:2] != [b"200"]:
+        raise OSError(f"GET {endpoint} failed: {head[:128]!r}")
+    return bytes(body)
+
+
+def _session(state: Path, udid: str) -> dict[str, Any]:
+    record = json.loads((state / "devices" / udid / "session.json").read_text())
+    if record.get("udid", udid) != udid:
+        raise ValueError(f"Session mismatch for {udid}")
+    return record
+
+
+def probe_device_watchdog(state: Path, udid: str, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    rec = _session(state, udid)
+    sock = Path(rec["socket_dir"]) / "serve.sock"
+    if not sock.is_socket() or rec.get("standby"):
+        raise RuntimeError(f"{udid} missing serve.sock or in standby")
+    if rec["engine"] not in ("podman", "docker"):
+        raise ValueError("Invalid engine in session")
+    frozen = rec.get("cgroup_freeze_path")
+    if frozen and Path(frozen).read_text().strip() == "1":
+        raise RuntimeError(f"{udid} is frozen")
+    result = subprocess.run(
+        [rec["engine"], "inspect", "-f", "{{.State.Running}}|{{.State.Paused}}", rec["container_name"]],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if result.returncode or result.stdout.strip() != "true|false":
+        raise RuntimeError(f"{udid} stopped or paused: {result.stderr.strip()}")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(f"{udid} watchdog timeout")
+    body = unix_get(sock, "/health", remaining)
+    if body and json.loads(body).get("ok") is not True:
+        raise RuntimeError(f"{udid} unhealthy /health response")
+
+
+def _run_command(
+    args: argparse.Namespace, udid: str, cmd: list[str], env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    if not args.replace_dead:
+        return subprocess.run(cmd, env=env, capture_output=True, text=True, errors="replace")
+    limit = env.get("XSIM_XCTEST_TIMEOUT_SECS", "120")
+    deadline = time.monotonic() + (int(limit) if limit.isdigit() and 5 <= int(limit) <= 600 else 120)
+    with subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    ) as proc:
+        while True:
+            try:
+                out, err = proc.communicate(timeout=args.watchdog_timeout)
+                return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                try:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"runner on {udid} timed out")
+                    probe_device_watchdog(args.state_dir, udid, args.watchdog_timeout)
+                except Exception as exc:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    out, err = proc.communicate()
+                    raise RuntimeError(f"{exc}\n{out}\n{err}") from exc
+
+
+def _artifacts(state: Path, root: Path, case: TestOutcome, ident: str, raw: str) -> list[str]:
+    slug = re.sub(r"[^a-zA-Z0-9_-]", "_", ident[:100])
+    key = hashlib.sha256(f"{case.target}/{ident}/{case.shard_index}".encode()).hexdigest()[:12]
+    folder = root / f"{slug}-{key}" / f"attempt-{case.attempts}"
+    folder.mkdir(parents=True, exist_ok=True)
+    device = state / "devices" / case.device_udid
+    with (folder / "runner.log").open("wb") as log:
+        log.write(raw.encode(errors="replace"))
+        for directory in (device / "session/logs", device / "host-logs"):
+            for path in sorted(directory.glob("*.log")):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                with contextlib.suppress(OSError), path.open("rb") as source:
+                    source.seek(max(0, path.stat().st_size - 16384))
+                    log.write(f"\n--- {path} ---\n".encode() + source.read(16384))
+    names = ["runner.log", "a11y.json"]
+    try:
+        sock = Path(_session(state, case.device_udid)["socket_dir"]) / "serve.sock"
+        try:
+            image = unix_get(sock, "/screenshot.png", 2)
+        except (ValueError, OSError):
+            pass
+        else:
+            (folder / "screenshot.png").write_bytes(image)
+            names.append("screenshot.png")
+        snapshot = json.loads(unix_get(sock, "/a11y/snapshot", 2))
+    except (KeyError, ValueError, OSError) as exc:
+        snapshot = {"error": str(exc)}
+    (folder / "a11y.json").write_text(json.dumps(snapshot))
+    return [str((folder / name).relative_to(root)) for name in names]
+
+
+def _available(state: Path, udid: str) -> bool:
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]+", udid) or udid in (".", ".."):
+        return False
+    base = state / "fleet/leases"
+    path = base / f"{udid}.lock"
+    if path.is_file():
+        try:
+            with path.open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+    path = base / f"{udid}.json"
+    if not path.is_file():
+        return True
+    lease = json.loads(path.read_text())
+    return (
+        lease.get("owner_kind") == "simctl"
+        or lease.get("expires_unix_ms", 0) <= time.time() * 1000
+        or not _read_proc_starttime(lease.get("holder_pid", 0))
+    )
+
+
+def _pool_devices(state: Path) -> list[str]:
+    slots = [json.loads(p.read_text()) for p in sorted((state / "fleet/pool").glob("*/*.json"))]
+    registered = {s["udid"] for s in slots}
+    devices = [s["udid"] for s in slots if s["state"] == "ready"]
+    devices.extend(
+        p.parent.name for p in sorted((state / "devices").glob("*/session.json")) if p.parent.name not in registered
+    )
+    return [d for d in dict.fromkeys(devices) if _available(state, d)]
+
+
+def _mark_faulted(state: Path, udid: str) -> None:
+    with (state / "fleet/fleet.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for path in (state / "fleet/pool").glob("*/*.json"):
+            slot = json.loads(path.read_text())
+            if slot["udid"] == udid:
+                slot.update(
+                    state="faulted", lease_id=None, consecutive_failures=slot.get("consecutive_failures", 0) + 1
                 )
+                tmp = path.with_suffix(f".{uuid.uuid4()}.tmp")
+                tmp.write_text(json.dumps(slot))
+                tmp.replace(path)
+
+
+@dataclass
+class _Shard:
+    args: argparse.Namespace
+    index: int
+    udid: str
+    profiles: Path | None
+    lease: FleetLeaseGuard | None
+    replacements: list[dict[str, str]] = field(default_factory=list)
+    exhausted: bool = False
+
+    def prepare(self) -> None:
+        state = self.args.state_dir
+        if (state / "devices" / self.udid / "session.json").exists() and _session(state, self.udid).get("standby"):
+            env = dict(os.environ, XSIM_STATE_DIR=str(state.absolute()))
+            if self.args.runtimes_dir:
+                env["XSIM_RUNTIMES_DIR"] = str(self.args.runtimes_dir.absolute())
+            subprocess.run(
+                [self.args.xsim_bin or "xsim", "simctl", "boot", self.udid],
+                env=env,
+                capture_output=True,
+                check=True,
+                timeout=self.args.watchdog_timeout,
             )
-    return outcomes
+        if self.args.replace_dead:
+            probe_device_watchdog(state, self.udid, self.args.watchdog_timeout)
+
+    def replace_dead(self, reason: str) -> bool:
+        if not self.args.replace_dead:
+            return False
+        state = self.args.state_dir
+        failed = self.udid
+        _mark_faulted(state, failed)
+        if self.lease:
+            self.lease.release()
+        for udid in _pool_devices(state):
+            with self.args.lock:
+                if udid in self.args.used:
+                    continue
+                self.args.used.add(udid)
+            try:
+                self.lease = acquire_fleet_lease(state, udid, self.args.run_id, self.index)
+            except (RuntimeError, OSError):
+                continue
+            self.udid = udid
+            try:
+                self.prepare()
+            except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+                print(f"Standby {udid}: {exc}", file=sys.stderr)
+                _mark_faulted(state, udid)
+                self.lease.release()
+                continue
+            self.replacements.append({"failed_udid": failed, "replacement_udid": udid, "reason": reason})
+            return True
+        self.exhausted = True
+        self.udid = failed
+        return False
+
+    def failure(self, target: XctestTarget, name: str, message: str) -> TestOutcome:
+        return TestOutcome(
+            f"{target.target_name}/{name}",
+            target.target_name,
+            target.target_name,
+            name,
+            target.framework,
+            "failed",
+            0,
+            self.udid,
+            self.index,
+            message,
+        )
+
+    def attempt(self, target: XctestTarget, ident: str, number: int) -> list[TestOutcome]:
+        artifacts: list[str] = []
+        while True:
+            death = None
+            try:
+                self.prepare()
+                code, raw = _invoke(self.args, target, ident, self.udid, self.index, self.profiles)
+                parsed = parse_test_events(raw, self.udid, self.index)
+                if self.args.replace_dead and code and not parsed:
+                    raise RuntimeError(f"runner exited {code} without events: {raw}")
+                if not parsed or (code and not any(c.status == "failed" for c in parsed)):
+                    name = "__runner_exit__" if parsed else "__zero_events__"
+                    message = f"test runner exited {code}" if parsed else ZERO_EVENTS
+                    print(f"{target.target_name}: {message} (exit {code})\n{raw.strip()}", file=sys.stderr)
+                    parsed.append(self.failure(target, name, message))
+            except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+                death = raw = str(exc)
+                parsed = [self.failure(target, "__runner_error__", raw)]
+            results = []
+            for case in parsed:
+                framework = target.framework if case.framework == "xctest" else case.framework
+                item = replace(
+                    case, target=target.target_name, framework=framework, attempts=number, artifacts=artifacts.copy()
+                )
+                if item.status == "failed" and self.args.artifacts_dir:
+                    key = ident if item.name.startswith("__") else item.identifier
+                    item.artifacts.extend(_artifacts(self.args.state_dir, self.args.artifacts_dir, item, key, raw))
+                results.append(item)
+            if death is None or not self.replace_dead(death):
+                return results
+            artifacts = results[0].artifacts
+            number += 1
+
+    def run(self, items: list[tuple[XctestTarget, str]]) -> list[TestOutcome]:
+        outcomes: list[TestOutcome] = []
+        try:
+            for target, ident in items:
+                if self.args.dry_run:
+                    suite, name = _split_suite_name(ident)
+                    outcomes.append(
+                        TestOutcome(
+                            ident,
+                            target.target_name,
+                            suite,
+                            name,
+                            target.framework,
+                            "skipped",
+                            0,
+                            self.udid,
+                            self.index,
+                        )
+                    )
+                    continue
+                if self.exhausted:
+                    outcomes.append(self.failure(target, "__runner_error__", "no healthy replacement available"))
+                    continue
+                for case in self.attempt(target, ident, 1):
+                    for _ in range(self.args.retries):
+                        if case.status != "failed" or case.name.startswith("__") or self.exhausted:
+                            break
+                        retry = self.attempt(target, case.identifier, case.attempts + 1)
+                        outcomes.extend(c for c in retry if c.identifier != case.identifier and c.status == "failed")
+                        match = next((c for c in retry if c.identifier == case.identifier), None)
+                        if match is None or match.status == "skipped":
+                            case = replace(case, attempts=case.attempts + 1)
+                            break
+                        case = replace(
+                            match,
+                            flaky=match.status == "passed",
+                            artifacts=case.artifacts + match.artifacts,
+                            duration_ms=case.duration_ms + match.duration_ms,
+                        )
+                    outcomes.append(case)
+        finally:
+            if self.lease:
+                self.lease.release()
+        return outcomes
 
 
 def _verify_held_leases(state_dir: Path, shards: list[tuple[int, str, list[tuple[XctestTarget, str]]]]) -> None:
@@ -1253,10 +1631,10 @@ def _verify_held_leases(state_dir: Path, shards: list[tuple[int, str, list[tuple
             raise RuntimeError(f"Expected caller-held fleet lease metadata at {json_path}")
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parse_args(argv: list[str] | None) -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(description="Clean-room xsim XCTest/XCUITest/Swift Testing runner")
     parser.add_argument("--xctestrun", type=Path, required=True)
-    parser.add_argument("--devices", required=True, help="Comma-separated UDIDs")
+    parser.add_argument("--devices", required=True, help="Comma-separated UDIDs or pool")
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--runtimes-dir", type=Path, required=False)
     parser.add_argument("--xsim-bin")
@@ -1271,74 +1649,62 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--only-testing", action="append", default=[])
     parser.add_argument("--skip-testing", action="append", default=[])
+    parser.add_argument("--retries", type=int, choices=range(6), default=0)
+    parser.add_argument("--watchdog-timeout", type=int, choices=range(1, 121), default=10, metavar="SECS")
+    parser.add_argument("--replace-dead", action="store_true")
+    parser.add_argument("--artifacts-dir", type=Path)
+    parser.add_argument("--html-report", type=Path)
+    parser.add_argument("--json", "-j", action="store_true")
     args = parser.parse_args(argv)
+    if args.leases_held and args.replace_dead:
+        parser.error("--replace-dead requires runner-owned leases")
 
     if args.shards is not None and args.shards < 1:
         parser.error("--shards must be >= 1")
 
     args.xctestrun = args.xctestrun.absolute()
-    _fmt, targets = parse_xctestrun(args.xctestrun, guest=not args.dry_run)
-    devices = [d.strip() for d in args.devices.split(",") if d.strip()]
+    devices = (
+        _pool_devices(args.state_dir)
+        if args.devices == "pool"
+        else list(dict.fromkeys(d.strip() for d in args.devices.split(",") if d.strip()))
+    )
+    if not devices or any(not re.fullmatch(r"[a-zA-Z0-9_.-]+", d) or d in (".", "..") for d in devices):
+        parser.error("Expected one or more available devices")
     if args.shards is not None:
         devices = devices[: args.shards]
+    return args, devices
+
+
+def _execute(
+    args: argparse.Namespace, devices: list[str], targets: list[XctestTarget]
+) -> tuple[list[TestOutcome], list[dict[str, str]], Path | None]:
     items = expand_targets_to_cases(targets, args.only_testing, args.skip_testing)
     shards = build_shards(items, devices)
 
-    run_id = args.run_id or f"run-{int(time.time() * 1000)}"
+    run_id = args.run_id or f"run-{uuid.uuid4()}"
+    args.run_id = run_id
+    args.used = {d for _, d, _ in shards}
+    args.lock = threading.Lock()
     profraw_dir = (args.state_dir / "fleet" / "profraw" / run_id) if (args.coverage or args.lcov) else None
     if profraw_dir is not None:
         profraw_dir.mkdir(parents=True, exist_ok=True)
 
     leases: list[FleetLeaseGuard] = []
     outcomes: list[TestOutcome] = []
-    failed_shards: list[tuple[int, str, list[tuple[XctestTarget, str]], Exception]] = []
-    healthy_devices: list[str] = []
+    workers: list[_Shard] = []
     try:
         if args.leases_held:
             _verify_held_leases(args.state_dir, shards)
-        else:
-            for idx, udid, _work in shards:
-                leases.append(acquire_fleet_lease(args.state_dir, udid, run_id, idx))
-        with ThreadPoolExecutor(max_workers=max(1, len(shards))) as pool:
-            futs = {
-                pool.submit(_run_shard_on_device, args, idx, udid, work, profraw_dir): (
-                    idx,
-                    udid,
-                    work,
-                )
-                for idx, udid, work in shards
-            }
-            for fut in as_completed(futs):
-                idx, udid, work = futs[fut]
-                try:
-                    outcomes.extend(fut.result())
-                    healthy_devices.append(udid)
-                except Exception as exc:
-                    failed_shards.append((idx, udid, work, exc))
-        for idx, udid, work, exc in failed_shards:
-            fallback = [d for d in healthy_devices if d != udid]
-            if fallback and not args.dry_run:
-                try:
-                    outcomes.extend(_run_shard_on_device(args, idx, fallback[0], work, profraw_dir))
-                    continue
-                except Exception as rec_exc:
-                    exc = RuntimeError(f"{exc}; recovery on {fallback[0]} failed: {rec_exc}")
-            print(f"Test runner failed on {udid}: {exc}", file=sys.stderr)
-            suite, name = _split_suite_name(work[0][1] if work else "Shard/Crash")
-            outcomes.append(
-                TestOutcome(
-                    identifier=f"{suite}/{name}",
-                    target="ShardRunner",
-                    suite=suite,
-                    name=name,
-                    framework="xctest",
-                    status="failed",
-                    duration_ms=0,
-                    device_udid=udid,
-                    shard_index=idx,
-                    failure_message=str(exc),
-                )
-            )
+        for idx, udid, _work in shards:
+            lease = None
+            if not args.leases_held:
+                lease = acquire_fleet_lease(args.state_dir, udid, run_id, idx)
+                leases.append(lease)
+            workers.append(_Shard(args, idx, udid, profraw_dir, lease))
+        with ThreadPoolExecutor(max_workers=len(shards)) as pool:
+            jobs = [pool.submit(worker.run, shard[2]) for worker, shard in zip(workers, shards, strict=True)]
+            for job in jobs:
+                outcomes.extend(job.result())
     finally:
         for lease in leases:
             lease.release()
@@ -1360,6 +1726,17 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
 
+    replacements = [event for worker in workers for event in worker.replacements]
+    return outcomes, replacements, profraw_dir
+
+
+def _coverage(
+    args: argparse.Namespace,
+    targets: list[XctestTarget],
+    outcomes: list[TestOutcome],
+    profraw_dir: Path | None,
+    udid: str,
+) -> CoverageStats | None:
     cov_stats: CoverageStats | None = None
     if profraw_dir is not None and not args.dry_run:
         profraws = sorted(profraw_dir.glob("*.profraw"))
@@ -1385,19 +1762,45 @@ def main(argv: list[str] | None = None) -> int:
                         "xctest",
                         "failed",
                         0,
-                        devices[0],
+                        udid,
                         0,
                         str(exc),
                     )
                 )
 
+    return cov_stats
+
+
+def main(argv: list[str] | None = None) -> int:
+    args, devices = _parse_args(argv)
+    _fmt, targets = parse_xctestrun(args.xctestrun, guest=not args.dry_run)
+    started = time.monotonic()
+    outcomes, replacements, profraw_dir = _execute(args, devices, targets)
+    cov_stats = _coverage(args, targets, outcomes, profraw_dir, devices[0])
+    summary = build_summary(args.run_id, outcomes, cov_stats, replacements)
+    if not args.dry_run:
+        summary["duration_ms"] = round((time.monotonic() - started) * 1000)
     if args.result_bundle is not None:
-        write_xcresult(args.result_bundle, run_id, outcomes, cov_stats)
+        write_xcresult(args.result_bundle, summary)
     if args.junit is not None:
         write_junit_xml(args.junit, outcomes)
-
-    print(json.dumps({"run_id": run_id, "total": len(outcomes), "failed": sum(o.status == "failed" for o in outcomes)}))
-    return 1 if any(o.status == "failed" for o in outcomes) else 0
+    if args.html_report:
+        write_html(args.html_report, summary, args.artifacts_dir)
+    if args.json:
+        print(json.dumps(summary))
+    else:
+        print(
+            json.dumps(
+                {
+                    "run_id": args.run_id,
+                    "total": len(outcomes),
+                    "failed": summary["failed_count"],
+                    "flaky_count": summary["flaky_count"],
+                    "device_replacements": replacements,
+                }
+            )
+        )
+    return int(summary["failed_count"] > 0)
 
 
 if __name__ == "__main__":

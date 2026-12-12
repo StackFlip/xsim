@@ -16,7 +16,8 @@ use xsim_core::env::XsimPaths;
 use xsim_core::oci_pin::OciImagePin;
 use xsim_runtime::jetsam::read_proc_start_ticks;
 use xsim_runtime::manifest::{
-    ContainerLaunchOptions, ContainerSeccompPosture, GuestDiagnostics, write_seccomp_profile,
+    CiProfile, ContainerLaunchOptions, ContainerSeccompPosture, GuestDiagnostics,
+    write_seccomp_profile,
 };
 use xsim_runtime::supervisor::{
     FleetSupervisor, HostAdmissionPolicy, LeaseOwnerKind, LeaseRequest, ResetPolicy,
@@ -131,6 +132,122 @@ fn unix_http_request(
         .parse()
         .map_err(|_| format!("invalid HTTP status code `{code_tok}`"))?;
     Ok((code, resp_body))
+}
+
+/// Bound even a blocked Unix socket connect or a slow trickle of response bytes.
+pub(crate) fn timed_get(
+    socket: PathBuf,
+    path: &'static str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        drop(tx.send(unix_http_get(&socket, path)));
+    });
+    let (status, body) = rx
+        .recv_timeout(timeout)
+        .map_err(|e| format!("GET {path}: {e}"))??;
+    if status != 200 {
+        return Err(format!("GET {path}: HTTP {status}"));
+    }
+    Ok(body)
+}
+
+/// Verify that the session, container and display server are responsive within one deadline.
+///
+/// # Errors
+/// Returns a diagnostic on missing, stale, frozen, unhealthy or unresponsive sessions.
+pub fn probe_device_watchdog(
+    paths: &XsimPaths,
+    udid: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let start = Instant::now();
+    let record = crate::store::load_session_record(paths, udid)?
+        .ok_or_else(|| format!("missing session for {udid}"))?;
+    let sock = record.socket_dir.join("serve.sock");
+    if record.udid != udid || !sock.exists() || fast_serve_alive(&record) == Some(false) {
+        return Err(format!("{udid}: missing or stale serve.sock session"));
+    }
+    let frozen = record
+        .cgroup_freeze_path
+        .as_deref()
+        .and_then(is_cgroup_frozen);
+    let live = fast_proc_alive(&record);
+    if record.standby || frozen == Some(true) || live == Some(false) {
+        return Err(format!("{udid}: stopped or paused container"));
+    }
+    if live != Some(true) || frozen.is_none() {
+        let engine = ContainerEngine::parse_name(&record.engine).map_err(|e| e.to_string())?;
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err("container watchdog timed out".to_owned());
+        }
+        let out = xsim_runtime::supervisor::monitored_output(
+            Command::new(engine.binary_name()).args([
+                "inspect",
+                "-f",
+                "{{.State.Running}}|{{.State.Paused}}",
+                &record.container_name,
+            ]),
+            remaining,
+            || Err(format!("{udid}: container watchdog timed out")),
+        )?;
+        if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "true|false" {
+            return Err(format!(
+                "{udid}: container stopped, paused or unresponsive ({})",
+                out.status
+            ));
+        }
+    }
+    let body = timed_get(sock, "/health", timeout.saturating_sub(start.elapsed()))?;
+    if !body.is_empty()
+        && !serde_json::from_slice::<serde_json::Value>(&body)
+            .is_ok_and(|v| v.get("ok").and_then(serde_json::Value::as_bool) == Some(true))
+    {
+        return Err(format!("{udid}: unhealthy /health response"));
+    }
+    Ok(())
+}
+
+/// Thaw a leased device without letting an unresponsive engine block a shard.
+pub(crate) fn thaw_test_device(
+    paths: &XsimPaths,
+    udid: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let Some(record) = crate::store::load_session_record(paths, udid)? else {
+        return Ok(());
+    };
+    if record.udid != udid {
+        return Err(format!("session mismatch for {udid}"));
+    }
+    if let Some(path) = record.cgroup_freeze_path.as_deref()
+        && is_cgroup_frozen(path) == Some(true)
+    {
+        resume_device_fast(paths, &record, path)?;
+    } else if record.standby {
+        let engine = ContainerEngine::parse_name(&record.engine).map_err(|e| e.to_string())?;
+        let out = xsim_runtime::supervisor::monitored_output(
+            Command::new(engine.binary_name()).args(["unpause", &record.container_name]),
+            timeout,
+            || Err(format!("{udid}: unpause timed out")),
+        )?;
+        if !out.status.success() {
+            return Err(format!(
+                "unpause {udid}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        save_session_record(
+            paths,
+            &SessionRecord {
+                standby: false,
+                ..record
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Probe `serve.sock` `GET /health`.
@@ -409,12 +526,12 @@ fn run_engine_pause_op(engine: &str, op: &str, container_name: &str) -> Result<(
 }
 
 fn short_udid_slug(udid: &str) -> String {
-    let hex: String = udid
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(12)
-        .collect();
-    format!("sim-{}", hex.to_ascii_lowercase())
+    use sha2::{Digest as _, Sha256};
+    // Preserve a bounded AF_UNIX path while distinguishing devices with a shared prefix.
+    format!(
+        "sim-{:.20}",
+        format!("{:x}", Sha256::digest(udid.as_bytes()))
+    )
 }
 
 fn resolve_socket_dir(
@@ -531,12 +648,12 @@ pub fn boot_device(
     fresh: bool,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<SessionRecord, String> {
-    let backend = gpu_backend_from_env(env_vars);
+    let backend = CiProfile::from_env(env_vars)?.gpu_backend;
     let requested_uuid = requested_gpu_uuid(backend, env_vars)?;
     let policy = admission_policy_from_env(env_vars);
     let supervisor = FleetSupervisor::new(&paths.state_dir, policy);
     let session_id = format!("simctl-{}", short_udid_slug(&device.udid));
-    let lease_req = build_simctl_lease_request(
+    let mut lease_req = build_simctl_lease_request(
         &device.udid,
         &session_id,
         fresh,
@@ -544,6 +661,7 @@ pub fn boot_device(
         requested_uuid,
         env_vars,
     );
+    lease_req.requested_memory_bytes = admission_memory(engine, env_vars)?;
     let lease_guard = supervisor.acquire_lease(&lease_req)?;
 
     let layout = device_layout(paths, &device.udid);
@@ -976,6 +1094,32 @@ fn host_tz_from_env(env_vars: &BTreeMap<String, String>) -> String {
     zone
 }
 
+fn admission_memory(
+    engine: ContainerEngine,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<u64, String> {
+    let options = container_options(engine, env_vars)?;
+    // Reserve the adaptive soft limit by default, or the explicit CI budget in full.
+    Ok(container_memory_override(env_vars)?
+        .or(options.resources.memory_reservation_bytes)
+        .unwrap_or(options.resources.memory_bytes))
+}
+
+fn container_options(
+    engine: ContainerEngine,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<ContainerLaunchOptions, String> {
+    let mut opts = ContainerLaunchOptions::for_engine(engine);
+    if let Some(memory) = container_memory_override(env_vars)? {
+        opts.resources = opts.resources.clone().with_memory_limit(memory);
+    }
+    if let Some(millicores) = container_cpus_override(env_vars)? {
+        opts.resources = opts.resources.clone().with_cpus_millicores(millicores);
+    }
+    opts.display_scale = CiProfile::from_env(env_vars)?.display_scale;
+    Ok(opts)
+}
+
 /// Parse `XSIM_CONTAINER_MEMORY_BYTES` (preferred) or `XSIM_CONTAINER_MEMORY_MB` overrides.
 fn container_memory_override(env_vars: &BTreeMap<String, String>) -> Result<Option<u64>, String> {
     if let Some(raw) = env_vars.get("XSIM_CONTAINER_MEMORY_BYTES") {
@@ -1060,15 +1204,6 @@ struct SessionGpudBinding {
 struct GpudLaunchOutcome {
     dedicated_pid: Option<u32>,
     vulkan_uuid: Option<String>,
-}
-
-fn gpu_backend_from_env(env_vars: &BTreeMap<String, String>) -> &str {
-    env_vars
-        .get("XSIM_GPU_BACKEND")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("auto")
 }
 
 fn normalize_gpu_uuid_hex(raw: &str) -> Result<String, String> {
@@ -1254,12 +1389,8 @@ fn resolve_shared_gpud_control_sock(
     env_vars: &BTreeMap<String, String>,
     key: &str,
 ) -> PathBuf {
-    let short: String = key
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(12)
-        .collect();
-    let filename = format!("gctl-{}.sock", short.to_ascii_lowercase());
+    let slug = short_udid_slug(&format!("{}/{key}", paths.state_dir.display()));
+    let filename = format!("gctl-{slug}.sock");
     if let Some(xdg) = env_vars.get("XDG_RUNTIME_DIR")
         && !xdg.trim().is_empty()
     {
@@ -1302,8 +1433,8 @@ fn find_live_shared_gpud(
     gpud_dir: &Path,
     backend: &str,
     requested_uuid: Option<&str>,
-) -> Option<SharedGpudRegistryEntry> {
-    let entries = fs::read_dir(gpud_dir).ok()?;
+) -> Result<Option<SharedGpudRegistryEntry>, String> {
+    let entries = fs::read_dir(gpud_dir).map_err(|e| format!("read gpud registry: {e}"))?;
     for ent in entries.flatten() {
         let path = ent.path();
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
@@ -1316,16 +1447,23 @@ fn find_live_shared_gpud(
             Some(want) => entry.vulkan_device_uuid.as_deref() == Some(want),
             None => entry.backend == backend,
         };
-        let alive = read_proc_start_ticks(entry.pid) == Some(entry.start_ticks)
-            && gpud_rpc_call(&entry.control_sock, MVH_OP_PING, 0, 0, &[]).is_ok();
-        if uuid_match && alive {
-            return Some(entry);
-        }
-        if !alive {
+        if read_proc_start_ticks(entry.pid) != Some(entry.start_ticks) {
             drop(fs::remove_file(&path));
+            continue;
+        }
+        if uuid_match {
+            // A busy daemon may briefly miss a ping during concurrent boots. Never
+            // unlink a live daemon's socket or orphan its other active scopes.
+            gpud_rpc_call(&entry.control_sock, MVH_OP_PING, 0, 0, &[])
+                .or_else(|_| {
+                    thread::sleep(Duration::from_millis(50));
+                    gpud_rpc_call(&entry.control_sock, MVH_OP_PING, 0, 0, &[])
+                })
+                .map_err(|e| format!("shared gpud pid {} unavailable: {e}", entry.pid))?;
+            return Ok(Some(entry));
         }
     }
-    None
+    Ok(None)
 }
 
 #[expect(
@@ -1441,68 +1579,104 @@ fn acquire_shared_gpud(
 ) -> Result<GpudLaunchOutcome, String> {
     with_gpud_registry_lock(&paths.state_dir, |gpud_dir| {
         let mut newly_spawned_pid = None;
-        let mut entry = if let Some(live) = find_live_shared_gpud(gpud_dir, backend, requested_uuid)
-        {
-            live
-        } else {
-            let key = requested_uuid
-                .map_or_else(|| format!("default-{backend}"), |u| format!("uuid-{u}"));
-            let spawned = spawn_shared_gpud_process(
-                paths,
-                gpud_dir,
-                gpud_bin,
-                &key,
-                backend,
-                requested_uuid,
-                max_clients,
-                env_vars,
-            )?;
-            newly_spawned_pid = Some(spawned.pid);
-            spawned
-        };
+        let mut entry =
+            if let Some(live) = find_live_shared_gpud(gpud_dir, backend, requested_uuid)? {
+                live
+            } else {
+                let key = requested_uuid
+                    .map_or_else(|| format!("default-{backend}"), |u| format!("uuid-{u}"));
+                let spawned = spawn_shared_gpud_process(
+                    paths,
+                    gpud_dir,
+                    gpud_bin,
+                    &key,
+                    backend,
+                    requested_uuid,
+                    max_clients,
+                    env_vars,
+                )?;
+                newly_spawned_pid = Some(spawned.pid);
+                spawned
+            };
 
         let scope_id = entry.active_scopes.get(udid).copied().unwrap_or_else(|| {
             let id = entry.next_scope_id.max(1);
             entry.next_scope_id = id.saturating_add(1);
             id
         });
-        let payload = format!(
-            "{}\n{}\n{}\n",
-            socket_dir.join("gpud.sock").display(),
-            socket_dir.join("frames.shm").display(),
-            socket_dir.join("display.sock").display(),
-        );
-        if let Err(err) = gpud_rpc_call(
-            &entry.control_sock,
-            MVH_OP_BIND_DEVICE_ENDPOINT,
-            scope_id,
-            MVH_FLAG_INLINE_BYTES,
-            payload.as_bytes(),
-        ) {
+        if let Err(err) =
+            bind_device_endpoint(&mut entry, scope_id, udid, layout, socket_dir, gpud_dir)
+        {
             if let Some(pid) = newly_spawned_pid {
                 terminate_pid_if_owned(pid);
                 drop(fs::remove_file(&entry.control_sock));
             }
             return Err(err);
         }
-
-        entry.active_scopes.insert(udid.to_owned(), scope_id);
-        let reg_path = gpud_dir.join(format!("{}.json", entry.key));
-        write_json_atomic(&reg_path, &entry)?;
-        let binding = SessionGpudBinding {
-            shared: true,
-            registry_key: entry.key.clone(),
-            scope_id,
-            control_sock: entry.control_sock.clone(),
-            gpud_pid: entry.pid,
-            vulkan_device_uuid: entry.vulkan_device_uuid.clone(),
-        };
-        write_json_atomic(&layout.session_dir.join("fleet-gpud.json"), &binding)?;
         Ok(GpudLaunchOutcome {
             dedicated_pid: None,
             vulkan_uuid: entry.vulkan_device_uuid,
         })
     })
+}
+
+fn bind_device_endpoint(
+    entry: &mut SharedGpudRegistryEntry,
+    scope_id: u64,
+    udid: &str,
+    layout: &DeviceLayout,
+    socket_dir: &Path,
+    gpud_dir: &Path,
+) -> Result<(), String> {
+    let payload = format!(
+        "{}\n{}\n{}\n",
+        socket_dir.join("gpud.sock").display(),
+        socket_dir.join("frames.shm").display(),
+        socket_dir.join("display.sock").display(),
+    );
+    let bind = || {
+        gpud_rpc_call(
+            &entry.control_sock,
+            MVH_OP_BIND_DEVICE_ENDPOINT,
+            scope_id,
+            MVH_FLAG_INLINE_BYTES,
+            payload.as_bytes(),
+        )
+    };
+    // Retry a connection failure only. A lost reply could mean the bind already ran.
+    bind()
+        .or_else(|err| {
+            if !err.starts_with("connect ") {
+                return Err(err);
+            }
+            thread::sleep(Duration::from_millis(50));
+            bind()
+        })
+        .map_err(|e| format!("bind shared gpud endpoint for {udid}, scope {scope_id}: {e}"))?;
+    entry.active_scopes.insert(udid.to_owned(), scope_id);
+    let reg_path = gpud_dir.join(format!("{}.json", entry.key));
+    let binding = SessionGpudBinding {
+        shared: true,
+        registry_key: entry.key.clone(),
+        scope_id,
+        control_sock: entry.control_sock.clone(),
+        gpud_pid: entry.pid,
+        vulkan_device_uuid: entry.vulkan_device_uuid.clone(),
+    };
+    let path = layout.session_dir.join("fleet-gpud.json");
+    let persisted =
+        write_json_atomic(&path, &binding).and_then(|()| write_json_atomic(&reg_path, entry));
+    if persisted.is_err() {
+        drop(fs::remove_file(&path));
+        drop(gpud_rpc_call(
+            &entry.control_sock,
+            MVH_OP_UNBIND_DEVICE_ENDPOINT,
+            scope_id,
+            0,
+            &[],
+        ));
+    }
+    persisted
 }
 
 fn release_shared_gpud_for_session(state_dir: &Path, session_dir: &Path, udid: &str) {
@@ -1515,15 +1689,19 @@ fn release_shared_gpud_for_session(state_dir: &Path, session_dir: &Path, udid: &
         return;
     }
     drop(with_gpud_registry_lock(state_dir, |gpud_dir| {
-        drop(gpud_rpc_call(
-            &binding.control_sock,
-            MVH_OP_UNBIND_DEVICE_ENDPOINT,
-            binding.scope_id,
-            0,
-            &[],
-        ));
         let reg_path = gpud_dir.join(format!("{}.json", binding.registry_key));
-        if let Ok(mut entry) = read_json_file::<SharedGpudRegistryEntry>(&reg_path) {
+        if let Ok(mut entry) = read_json_file::<SharedGpudRegistryEntry>(&reg_path)
+            && entry.pid == binding.gpud_pid
+            && entry.active_scopes.get(udid) == Some(&binding.scope_id)
+        {
+            drop(gpud_rpc_call(
+                &binding.control_sock,
+                MVH_OP_UNBIND_DEVICE_ENDPOINT,
+                binding.scope_id,
+                0,
+                &[],
+            ));
+
             entry.active_scopes.remove(udid);
             if entry.active_scopes.is_empty() {
                 if read_proc_start_ticks(entry.pid) == Some(entry.start_ticks) {
@@ -1548,7 +1726,7 @@ fn start_gpud_daemon(
     policy: &HostAdmissionPolicy,
 ) -> Result<GpudLaunchOutcome, String> {
     let gpud_bin = resolve_host_bin(env_vars, "XSIM_GPUD_BIN", "xsim-gpud");
-    let backend = gpu_backend_from_env(env_vars);
+    let backend = CiProfile::from_env(env_vars)?.gpu_backend;
     let requested_uuid = requested_gpu_uuid(backend, env_vars)?;
     if should_use_shared_gpud(backend, &gpud_bin, env_vars) {
         return acquire_shared_gpud(
@@ -1749,13 +1927,7 @@ fn build_detached_run_argv(
             capture_ui_daemon_logs: env_flag_is_one(env_vars, "XSIM_CAPTURE_UI_DAEMON_LOGS"),
         },
     };
-    let mut opts = ContainerLaunchOptions::for_engine(engine);
-    if let Some(memory) = container_memory_override(env_vars)? {
-        opts.resources = opts.resources.clone().with_memory_limit(memory);
-    }
-    if let Some(millicores) = container_cpus_override(env_vars)? {
-        opts.resources = opts.resources.clone().with_cpus_millicores(millicores);
-    }
+    let mut opts = container_options(engine, env_vars)?;
     let seccomp_path = write_seccomp_profile(&layout.session_dir)?;
     opts.isolation.seccomp = ContainerSeccompPosture::CustomProfile(seccomp_path);
     launch
@@ -3667,6 +3839,47 @@ mod tests {
         assert!(!sw_req.requires_gpu);
     }
 
+    #[test]
+    fn dense_ci_profiles_are_explicit_and_paths_use_the_whole_udid() {
+        let mut env = BTreeMap::from([
+            ("XSIM_CONTAINER_MEMORY_MB".to_owned(), "2048".to_owned()),
+            ("XSIM_CONTAINER_CPUS".to_owned(), "1.5".to_owned()),
+            ("XSIM_GPU_BACKEND".to_owned(), "auto".to_owned()),
+            ("XSIM_CI_PROFILE".to_owned(), "lavapipe-1x".to_owned()),
+        ]);
+        let opts = container_options(ContainerEngine::Podman, &env).unwrap();
+        assert_eq!(opts.resources.memory_bytes, 2 << 30);
+        assert_eq!(opts.resources.cpus_millicores, 1500);
+        assert_eq!(admission_memory(ContainerEngine::Podman, &env), Ok(2 << 30));
+        assert_eq!(opts.display_scale, Some(1));
+        env.insert("XSIM_DISPLAY_SCALE".into(), "3".into());
+        assert_eq!(
+            CiProfile::from_env(&env).unwrap(),
+            CiProfile {
+                gpu_backend: "lavapipe",
+                display_scale: Some(3)
+            }
+        );
+        env.insert("XSIM_CI_PROFILE".into(), "default".into());
+        assert_eq!(CiProfile::from_env(&env).unwrap().gpu_backend, "auto");
+        env.insert("XSIM_DISPLAY_SCALE".into(), "4".into());
+        assert!(
+            CiProfile::from_env(&env)
+                .unwrap_err()
+                .contains("XSIM_DISPLAY_SCALE")
+        );
+        env.insert("XSIM_CI_PROFILE".into(), "bad".into());
+        assert!(
+            CiProfile::from_env(&env)
+                .unwrap_err()
+                .contains("XSIM_CI_PROFILE")
+        );
+        let names: std::collections::BTreeSet<_> = (0..4)
+            .map(|i| short_udid_slug(&format!("AAAAAAAA-BBBB-CCCC-{i}")))
+            .collect();
+        assert_eq!(names.len(), 4);
+    }
+
     fn make_synthetic_boot_inputs(
         root: &Path,
         udid: &str,
@@ -3878,8 +4091,48 @@ mod tests {
         (layout, out)
     }
 
+    fn exercise_concurrent_scopes(
+        paths: &XsimPaths,
+        uuid: &str,
+        gpud_dir: &Path,
+        key: &str,
+        events: &std::sync::Mutex<Vec<(u32, u64, String)>>,
+    ) {
+        let devices = ["DEV-1", "DEV-2", "DEV-3", "DEV-4"];
+        let launched = thread::scope(|scope| {
+            let jobs = devices.map(|udid| {
+                scope.spawn(move || {
+                    let socket = resolve_socket_dir(paths, &BTreeMap::new(), udid);
+                    acquire_test_shared_gpud(paths, udid, &socket, uuid)
+                })
+            });
+            jobs.into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mid: SharedGpudRegistryEntry =
+            read_json_file(&gpud_dir.join(format!("{key}.json"))).unwrap();
+        assert_eq!(mid.active_scopes.len(), 4);
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.0 == MVH_OP_BIND_DEVICE_ENDPOINT)
+                .map(|e| &e.2)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            4
+        );
+        for (udid, (layout, out)) in devices.iter().zip(launched) {
+            assert_eq!(out.dedicated_pid, None);
+            assert_eq!(out.vulkan_uuid.as_deref(), Some(uuid));
+            release_shared_gpud_for_session(&paths.state_dir, &layout.session_dir, udid);
+        }
+    }
+
     #[test]
-    fn shared_gpud_registry_multiplexes_two_devices_and_retires_per_scope_cleanly() {
+    fn shared_gpud_registry_multiplexes_four_devices_and_retires_per_scope_cleanly() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
         let root = PathBuf::from(format!("/tmp/xsim-simctl-mux-{}", now_nanos()));
@@ -3917,17 +4170,7 @@ mod tests {
         };
         write_json_atomic(&gpud_dir.join(format!("{key}.json")), &reg_entry).unwrap();
 
-        let (l1, out1) = acquire_test_shared_gpud(&paths, "DEV-1", &root.join("s1"), uuid);
-        let (l2, out2) = acquire_test_shared_gpud(&paths, "DEV-2", &root.join("s2"), uuid);
-        assert_eq!((out1.dedicated_pid, out2.dedicated_pid), (None, None));
-        assert_eq!(out1.vulkan_uuid.as_deref(), Some(uuid));
-
-        release_shared_gpud_for_session(&paths.state_dir, &l1.session_dir, "DEV-1");
-        let mid: SharedGpudRegistryEntry =
-            read_json_file(&gpud_dir.join(format!("{key}.json"))).unwrap();
-        assert_eq!(mid.active_scopes.get("DEV-2"), Some(&2));
-
-        release_shared_gpud_for_session(&paths.state_dir, &l2.session_dir, "DEV-2");
+        exercise_concurrent_scopes(&paths, uuid, &gpud_dir, &key, &events);
         assert!(!gpud_dir.join(format!("{key}.json")).exists());
         drop(dummy_daemon.kill());
         drop(dummy_daemon.wait());
@@ -4043,6 +4286,7 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert("XSIM_HOST_TZ".to_owned(), "Asia/Tokyo".to_owned());
         env.insert("XSIM_CONTAINER_MEMORY_MB".to_owned(), "3072".to_owned());
+        env.insert("XSIM_CI_PROFILE".to_owned(), "lavapipe-2x".to_owned());
         env.insert("XSIM_IOSURFACE_DIAG".to_owned(), "1".to_owned());
         env.insert("XSIM_CAPTURE_UI_DAEMON_LOGS".to_owned(), "1".to_owned());
         let build = |env: &BTreeMap<String, String>| {
@@ -4060,6 +4304,7 @@ mod tests {
         let (_, argv) = build(&env).unwrap();
         for kv in [
             "XSIM_HOST_TZ=Asia/Tokyo",
+            "XSIM_DISPLAY_SCALE=2",
             "XSIM_IOSURFACE_DIAG=1",
             "XSIM_CAPTURE_UI_DAEMON_LOGS=1",
         ] {

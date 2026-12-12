@@ -659,11 +659,58 @@ impl ContainerResourceCaps {
     }
 }
 
+/// Resolved host GPU backend and optional guest display density.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CiProfile<'a> {
+    pub gpu_backend: &'a str,
+    pub display_scale: Option<u8>,
+}
+
+impl<'a> CiProfile<'a> {
+    /// Resolve CI presets before allocating any host resources.
+    ///
+    /// # Errors
+    /// Reject unknown profile names and unsupported display scales.
+    pub fn from_env(env: &'a BTreeMap<String, String>) -> Result<Self, String> {
+        let backend = env
+            .get("XSIM_GPU_BACKEND")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto");
+        let (gpu_backend, preset) = match env.get("XSIM_CI_PROFILE").map(String::as_str) {
+            None | Some("default") => (backend, None),
+            Some("lavapipe-1x") => ("lavapipe", Some(1)),
+            Some("lavapipe-2x") => ("lavapipe", Some(2)),
+            Some(raw) => {
+                return Err(format!(
+                    "invalid XSIM_CI_PROFILE {raw:?}, expected default, lavapipe-1x or lavapipe-2x"
+                ));
+            }
+        };
+        let display_scale = match env.get("XSIM_DISPLAY_SCALE").map(String::as_str) {
+            None => preset,
+            Some("1") => Some(1),
+            Some("2") => Some(2),
+            Some("3") => Some(3),
+            Some(raw) => {
+                return Err(format!(
+                    "invalid XSIM_DISPLAY_SCALE {raw:?}, expected 1, 2 or 3"
+                ));
+            }
+        };
+        Ok(Self {
+            gpu_backend,
+            display_scale,
+        })
+    }
+}
+
 /// Complete hardened launch configuration combining isolation posture and cgroup resource limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerLaunchOptions {
     pub isolation: ContainerIsolationProfile,
     pub resources: ContainerResourceCaps,
+    pub display_scale: Option<u8>,
 }
 
 impl ContainerLaunchOptions {
@@ -717,10 +764,17 @@ impl ContainerLaunchOptions {
         Self {
             isolation: ContainerIsolationProfile::for_engine(engine),
             resources,
+            display_scale: None,
         }
     }
 
     fn validate(&self) -> Result<(), String> {
+        if self
+            .display_scale
+            .is_some_and(|scale| !(1..=3).contains(&scale))
+        {
+            return Err("invalid XSIM_DISPLAY_SCALE, expected 1, 2 or 3".to_owned());
+        }
         self.isolation.validate()?;
         self.resources.validate()
     }
@@ -1240,6 +1294,9 @@ impl PreparedSessionLaunch {
         push_resource_cap_flags(&mut argv, &opts.resources);
         self.push_bind_mounts(&mut argv);
         self.push_env_vars(&mut argv);
+        if let Some(scale) = opts.display_scale {
+            argv.extend(["-e".to_owned(), format!("XSIM_DISPLAY_SCALE={scale}")]);
+        }
         argv.push(self.manifest.image.clone());
         self.push_container_cmd(&mut argv);
         (self.engine.binary_name(), argv)
