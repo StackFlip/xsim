@@ -193,6 +193,11 @@ group = "display"
 sha256 = "89a62272bcf8d5f12e696d9c73e1c2fca2390ba5ddef2463426172426ba8e1e9"
 
 [[files]]
+path = "display/xcuitest_bridge_sim.c"
+group = "display"
+sha256 = "b97482fcca0dd137c314efed3feaf64354cea443730b372db17aa07579fa0075"
+
+[[files]]
 path = "display/xpc_abi.h"
 group = "display"
 sha256 = "9a3f149174aebf874fc5ed67b8145e86add8bd71e7e1d32c388b9601bdc15b90"

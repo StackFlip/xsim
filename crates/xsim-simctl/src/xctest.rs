@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -965,7 +966,7 @@ fn exec_run(
     xsim_bin: Option<&Path>,
     json: bool,
 ) -> SimctlOutcome {
-    let mut plan = match read_plan(xctestrun, !dry_run && xsim_bin.is_none()) {
+    let mut plan = match read_plan(xctestrun, !dry_run) {
         Ok(p) => p,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -1074,7 +1075,7 @@ const PLATFORM: &str = "Platforms/iPhoneSimulator.platform/Developer";
 const ZERO_EVENTS: &str = "zero test events emitted; refusing silent pass";
 
 struct SimulatorDevtools {
-    runner: PathBuf,
+    runner: Option<PathBuf>,
     frameworks: Vec<PathBuf>,
     libraries: Vec<PathBuf>,
 }
@@ -1082,7 +1083,9 @@ struct SimulatorDevtools {
 fn discover_simulator_devtools(
     ctx: &SimctlContext,
     sdk: Option<&Path>,
+    standalone: bool,
 ) -> Result<SimulatorDevtools, String> {
+    let required = if standalone { "Testing" } else { "XCTest" };
     let mut roots = Vec::new();
     if let Some(root) = sdk {
         roots.push(root.to_path_buf());
@@ -1114,22 +1117,25 @@ fn discover_simulator_devtools(
             base.join("Xcode.app/Contents/Developer").join(PLATFORM),
             base.join("darwin.artifactbundle/Developer").join(PLATFORM),
         ] {
-            if dev.join("Library/Frameworks/XCTest.framework").is_dir() {
-                return platform_tools(&dev);
+            if dev
+                .join(format!("Library/Frameworks/{required}.framework"))
+                .is_dir()
+            {
+                return platform_tools(&dev, standalone);
             }
         }
     }
     Err(format!(
-        "Missing Apple iPhoneSimulator XCTest.framework under {roots:?}. Specify --sdk-root"
+        "Missing Apple iPhoneSimulator {required}.framework under {roots:?}. Specify --sdk-root"
     ))
 }
 
-fn platform_tools(dev: &Path) -> Result<SimulatorDevtools, String> {
+fn platform_runner(dev: &Path) -> Result<PathBuf, String> {
     let mut platforms = vec![dev.to_path_buf()];
     if let Some(root) = dev.ancestors().nth(4) {
         platforms.push(root.join("Xcode.app/Contents/Developer").join(PLATFORM));
     }
-    let runner = platforms
+    platforms
         .iter()
         .flat_map(|p| {
             [
@@ -1138,13 +1144,15 @@ fn platform_tools(dev: &Path) -> Result<SimulatorDevtools, String> {
             ]
         })
         .find(|p| p.is_file())
-        .ok_or_else(|| format!("Missing Apple xctest runner for {}", dev.display()))?;
+        .ok_or_else(|| format!("Missing Apple xctest runner for {}", dev.display()))
+}
+
+fn platform_tools(dev: &Path, standalone: bool) -> Result<SimulatorDevtools, String> {
+    let runner = (!standalone).then(|| platform_runner(dev)).transpose()?;
     let public = dev.join("Library/Frameworks");
     let private = dev.join("Library/PrivateFrameworks");
-    let mut frameworks = Vec::new();
-    for name in ["XCTest", "XCUIAutomation", "Testing"] {
-        frameworks.push(public.join(format!("{name}.framework")));
-    }
+    let mut frameworks = vec![public.join("Testing.framework")];
+    let mut libraries = vec![dev.join("usr/lib/lib_TestingInterop.dylib")];
     for entry in fs::read_dir(&public).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
         if path
@@ -1155,31 +1163,30 @@ fn platform_tools(dev: &Path) -> Result<SimulatorDevtools, String> {
             frameworks.push(path);
         }
     }
-    for name in [
-        "XCTestCore",
-        "XCTAutomationSupport",
-        "XCTestSupport",
-        "XCUnit",
-        "ResultDataPublisher",
-    ] {
-        frameworks.push(private.join(format!("{name}.framework")));
+    if !standalone {
+        frameworks.push(public.join("XCTest.framework"));
+        frameworks.push(public.join("XCUIAutomation.framework"));
+        libraries.push(dev.join("usr/lib/libXCTestBundleInject.dylib"));
+        libraries.push(dev.join("usr/lib/libXCTestSwiftSupport.dylib"));
+        for name in [
+            "XCTestCore",
+            "XCTAutomationSupport",
+            "XCTestSupport",
+            "XCUnit",
+            "ResultDataPublisher",
+        ] {
+            frameworks.push(private.join(format!("{name}.framework")));
+        }
     }
     for fw in &frameworks {
         if !fw.is_dir() {
             return Err(format!("Missing Apple framework {}", fw.display()));
         }
     }
-    let mut libraries = Vec::new();
-    for name in [
-        "libXCTestBundleInject.dylib",
-        "libXCTestSwiftSupport.dylib",
-        "lib_TestingInterop.dylib",
-    ] {
-        let path = dev.join("usr/lib").join(name);
+    for path in &libraries {
         if !path.is_file() {
             return Err(format!("Missing Apple support library {}", path.display()));
         }
-        libraries.push(path);
     }
     Ok(SimulatorDevtools {
         runner,
@@ -1244,14 +1251,15 @@ fn xctest_configuration(
     bundle: &Path,
     only: &[String],
     skip: &[String],
-    ui: Option<(&Path, String)>,
+    session: &str,
+    ui: Option<&UiTarget>,
 ) -> Result<Plist, String> {
     // UID 0 is nil. Reserve UID 1 for the root configuration.
     let mut objects = Archive(vec!["$null".to_owned().into()]);
     let url_class = objects.class("NSURL");
     let url = objects.add(file_url(bundle).into());
     let uuid_class = objects.class("NSUUID");
-    let uuid = crate::store::generate_uuid_v4_upper()?.replace('-', "");
+    let uuid = session.replace('-', "");
     let bytes = u128::from_str_radix(&uuid, 16)
         .map_err(|e| e.to_string())?
         .to_be_bytes();
@@ -1279,13 +1287,20 @@ fn xctest_configuration(
         ("reportResultsToIDE", false.into()),
         ("disablePerformanceMetrics", false.into()),
     ]);
-    if let (Some((app, id)), Plist::Dictionary(dict)) = (ui, &mut config) {
+    if let (Some(ui), Plist::Dictionary(dict)) = (ui, &mut config) {
         dict.insert("initializeForUITesting".into(), true.into());
-        dict.insert(
-            "targetApplicationPath".into(),
-            objects.add(app.display().to_string().into()),
-        );
-        dict.insert("targetApplicationBundleID".into(), objects.add(id.into()));
+        if let Some(app) = &ui.app {
+            dict.insert(
+                "targetApplicationPath".into(),
+                objects.add(app.display().to_string().into()),
+            );
+        }
+        if let Some(id) = &ui.id {
+            dict.insert(
+                "targetApplicationBundleID".into(),
+                objects.add(id.clone().into()),
+            );
+        }
     }
     objects.0.insert(1, config);
     Ok(plist_dict([
@@ -1330,7 +1345,7 @@ while [ "$#" -gt 0 ]; do
     shift 2
 done
 chmod -R a+rX "$dev" "$tests"
-chmod 755 "$dev/xctest"
+if [ -f "$dev/xctest" ]; then chmod 755 "$dev/xctest"; fi
 chmod 1777 "$tests/output"
 if [ "$engine" = podman ]; then chown -R 1000:1000 "$dev" "$tests"; fi
 trap - EXIT
@@ -1399,7 +1414,9 @@ impl Stage {
                 self.tmp.display()
             ));
         }
-        self.copy(&dev.runner, "xsim-devtools/xctest");
+        if let Some(runner) = &dev.runner {
+            self.copy(runner, "xsim-devtools/xctest");
+        }
         for fw in &dev.frameworks {
             self.copy(fw, format!("xsim-devtools/Frameworks/{}", basename(fw)?));
         }
@@ -1427,12 +1444,76 @@ impl Drop for Stage {
     }
 }
 
+const UI_BRIDGE: &str = "XsimXCUITestBridge.dylib";
+
+struct UiTarget {
+    app: Option<PathBuf>,
+    id: Option<String>,
+}
+
+fn ui_bridge(paths: &XsimPaths, udid: &str) -> Result<Option<PathBuf>, String> {
+    let root = &paths.runtimes_dir;
+    let devices = crate::store::load_device_set(paths)?;
+    let runtimes = xsim_runtime::discover_prepared_runtimes(root)?;
+    let device = devices.devices.iter().find(|d| d.udid == udid);
+    let prepared = device.and_then(|d| crate::execute::find_device_runtime(&runtimes, d));
+    let dir = match (prepared, device, runtimes.as_slice()) {
+        (Some(runtime), _, _) | (None, None, [runtime]) => &runtime.prepared_dir,
+        _ => root,
+    };
+    let path = dir.join("bridges").join(UI_BRIDGE);
+    Ok(path.is_file().then_some(path))
+}
+
+fn stage_ui(
+    cmd: &mut Command,
+    stage: &mut Stage,
+    target: &XctestTargetPlan,
+) -> Result<Option<UiTarget>, String> {
+    if target.framework != TestFramework::Xcuitest {
+        return Ok(None);
+    }
+    let mut ui = UiTarget {
+        app: None,
+        id: target.env_vars.get("XSIM_UI_TARGET_BUNDLE_ID").cloned(),
+    };
+    if let Some(app) = &target.ui_target_app_path {
+        let dest = format!("xsim-tests/{}", basename(app)?);
+        ui.id = Some(bundle_info(app, "CFBundleIdentifier")?);
+        ui.app = Some(Path::new(GUEST_TMP).join(&dest));
+        stage.copy(app, dest);
+    }
+    if let Some(id) = &ui.id {
+        cmd.env("SIMCTL_CHILD_XSIM_UI_TARGET_BUNDLE_ID", id);
+    }
+    cmd.env("SIMCTL_CHILD_XSIM_XCUITEST_BRIDGE", "1").env(
+        "SIMCTL_CHILD_XSIM_SERVE_SOCKET",
+        "/Volumes/SystemRoot/run/xsim/serve.sock",
+    );
+    Ok(Some(ui))
+}
+
+fn inject_ui_bridge(cmd: &mut Command, stage: &mut Stage, bridge: &Path) {
+    let dest = format!("xsim-devtools/usr/lib/{UI_BRIDGE}");
+    stage.copy(bridge, &dest);
+    let key = "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES";
+    let mut libs = format!("{GUEST_TMP}/{dest}");
+    if let Some((_, Some(value))) = cmd.get_envs().find(|(k, _)| *k == key)
+        && !value.is_empty()
+    {
+        libs.push(':');
+        libs.push_str(&value.to_string_lossy());
+    }
+    cmd.env(key, libs);
+}
+
 fn hosted_command(
     cmd: &mut Command,
     stage: &mut Stage,
     target: &XctestTargetPlan,
     only: &[String],
     skip: &[String],
+    ui: Option<&UiTarget>,
 ) -> Result<String, String> {
     let host = &target.test_host_path;
     let bundle = &target.test_bundle_path;
@@ -1446,25 +1527,11 @@ fn hosted_command(
         stage.copy(bundle, &dest);
         Path::new(GUEST_TMP).join(dest)
     };
-    let mut ui = None;
-    if let Some(app) = &target.ui_target_app_path {
-        let dest = format!("xsim-tests/{}", basename(app)?);
-        stage.copy(app, &dest);
-        ui = Some((
-            Path::new(GUEST_TMP).join(dest),
-            bundle_info(app, "CFBundleIdentifier")?,
-        ));
-    }
+    let session = crate::store::generate_uuid_v4_upper()?;
     let config = stage.work.join("session.xctestconfiguration");
-    xctest_configuration(
-        &target.target_name,
-        &guest_bundle,
-        only,
-        skip,
-        ui.as_ref().map(|(path, id)| (path.as_path(), id.clone())),
-    )?
-    .to_file_binary(&config)
-    .map_err(|e| format!("write XCTest configuration: {e}"))?;
+    xctest_configuration(&target.target_name, &guest_bundle, only, skip, &session, ui)?
+        .to_file_binary(&config)
+        .map_err(|e| format!("write XCTest configuration: {e}"))?;
     let dest = "xsim-tests/session.xctestconfiguration";
     stage.copy(&config, dest);
     cmd.arg(&binary)
@@ -1473,6 +1540,8 @@ fn hosted_command(
             "SIMCTL_CHILD_XCTestConfigurationFilePath",
             format!("{GUEST_TMP}/{dest}"),
         )
+        .env("SIMCTL_CHILD_XCTestSessionIdentifier", session)
+        .env("SIMCTL_CHILD_IDEInjectionDisableCheckForMainThread", "YES")
         .env("SIMCTL_CHILD_XCInjectBundleInto", binary)
         .env(
             "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES",
@@ -1481,14 +1550,52 @@ fn hosted_command(
     Ok(guest_host)
 }
 
+fn standalone_swift(target: &XctestTargetPlan) -> Result<bool, String> {
+    let host = &target.test_host_path;
+    if target.framework != TestFramework::SwiftTesting
+        || !host.is_file()
+        || matches!(
+            host.extension().and_then(|v| v.to_str()),
+            Some("app" | "xctest")
+        )
+    {
+        return Ok(false);
+    }
+    let mut header = [0; 16];
+    File::open(host)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .map_err(|e| format!("read Swift test executable {}: {e}", host.display()))?;
+    // Universal binaries are sliced by dyld. A thin 64-bit host must be MH_EXECUTE.
+    Ok(matches!(
+        header,
+        [0xca, 0xfe, 0xba, 0xbe | 0xbf, ..]
+            | [0xcf, 0xfa, 0xed, 0xfe, _, _, _, _, _, _, _, _, 2, 0, 0, 0]
+    ))
+}
+
+fn swift_args(cmd: &mut Command, output: &Path, target: &XctestTargetPlan, ident: &str) {
+    cmd.arg("--event-stream-output-path")
+        .arg(output.join("events.jsonl"))
+        .args(["--event-stream-version", "0"]);
+    let prefix = format!("{}/", target.target_name);
+    if ident != target.target_name && ident != format!("{prefix}AllTests/run") {
+        cmd.args(["--filter", ident.strip_prefix(&prefix).unwrap_or(ident)]);
+    }
+    for skip in &target.skip_identifiers {
+        cmd.args(["--skip", skip.strip_prefix(&prefix).unwrap_or(skip)]);
+    }
+}
+
 fn guest_command(
     cmd: &mut Command,
     stage: &mut Stage,
     target: &XctestTargetPlan,
     ident: &str,
+    standalone: bool,
 ) -> Result<(), String> {
     let bundle = &target.test_bundle_path;
-    if !bundle.is_dir() || bundle.extension().is_none_or(|v| v != "xctest") {
+    let host = &target.test_host_path;
+    if !standalone && (!bundle.is_dir() || bundle.extension().is_none_or(|v| v != "xctest")) {
         return Err(format!("Missing .xctest bundle {}", bundle.display()));
     }
     let prefix = format!("{}/", target.target_name);
@@ -1498,28 +1605,42 @@ fn guest_command(
         only.push(filter(ident));
     }
     let skip: Vec<_> = target.skip_identifiers.iter().map(|s| filter(s)).collect();
-    let hosted = target
-        .test_host_path
-        .extension()
-        .is_some_and(|v| v == "app");
-    let guest_host = if hosted {
-        hosted_command(cmd, stage, target, &only, &skip)?
+    let hosted = host.extension().is_some_and(|v| v == "app");
+    let ui = stage_ui(cmd, stage, target)?;
+    let guest_host = if standalone {
+        let staged = stage.work.join("swift-runner");
+        fs::copy(host, &staged)
+            .and_then(|_| fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)))
+            .map_err(|e| format!("stage Swift executable: {e}"))?;
+        let dest = format!("xsim-tests/{}", basename(host)?);
+        stage.copy(&staged, &dest);
+        let binary = format!("{GUEST_TMP}/{dest}");
+        cmd.arg(&binary).args(&target.command_line_args);
+        binary
+    } else if hosted {
+        hosted_command(cmd, stage, target, &only, &skip, ui.as_ref())?
     } else {
         let runner = format!("{GUEST_TMP}/xsim-devtools/xctest");
         cmd.arg(&runner).args(&target.command_line_args);
-        if let Some(id) = only.first() {
-            cmd.args(["-XCTest", id]);
-        }
-        if !skip.is_empty() {
-            cmd.arg("-XCTestSkip").arg(skip.join(","));
+        if target.framework != TestFramework::SwiftTesting {
+            if let Some(id) = only.first() {
+                cmd.args(["-XCTest", id]);
+            }
+            if !skip.is_empty() {
+                cmd.arg("-XCTestSkip").arg(skip.join(","));
+            }
         }
         runner
     };
     if target.framework == TestFramework::SwiftTesting {
-        cmd.arg("--experimental-event-stream-output")
-            .arg(format!("{GUEST_TMP}/xsim-tests/output/events.jsonl"));
+        swift_args(
+            cmd,
+            &Path::new(GUEST_TMP).join("xsim-tests/output"),
+            target,
+            ident,
+        );
     }
-    if !hosted {
+    if !hosted && !standalone {
         let dest = format!("xsim-tests/{}", basename(bundle)?);
         stage.copy(bundle, &dest);
         cmd.arg(format!("{GUEST_TMP}/{dest}"));
@@ -1549,6 +1670,9 @@ fn guest_environment(cmd: &mut Command, target: &XctestTargetPlan, guest_host: &
         ("DYLD_LIBRARY_PATH", "usr/lib"),
     ] {
         let mut path = format!("{GUEST_TMP}/xsim-devtools/{dir}");
+        if dir == "Frameworks" && target.test_host_path.join("Frameworks").is_dir() {
+            path = format!("{guest_host}/Frameworks:{path}");
+        }
         if let Some(extra) = env.get(key).filter(|v| !v.is_empty()) {
             path.push(':');
             path.push_str(extra);
@@ -1571,16 +1695,23 @@ struct LiveRun<'a> {
     profiles: Option<PathBuf>,
 }
 
-fn stub_command(cmd: &mut Command, target: &XctestTargetPlan, ident: &str, output: &Path) {
+fn stub_command(
+    cmd: &mut Command,
+    target: &XctestTargetPlan,
+    ident: &str,
+    output: &Path,
+    root: &Path,
+) {
     cmd.arg(&target.test_host_path)
         .args(&target.command_line_args);
     for (k, v) in &target.env_vars {
-        cmd.env(format!("SIMCTL_CHILD_{k}"), v);
+        let value = v
+            .replace("__TESTROOT__", &root.to_string_lossy())
+            .replace("__TESTHOST__", &target.test_host_path.to_string_lossy());
+        cmd.env(format!("SIMCTL_CHILD_{k}"), value);
     }
     if target.framework == TestFramework::SwiftTesting {
-        cmd.arg("--experimental-event-stream-output")
-            .arg(output.join("events.jsonl"))
-            .args(["--filter", ident]);
+        swift_args(cmd, output, target, ident);
     } else {
         cmd.arg(format!("--only-testing:{ident}"));
     }
@@ -1599,6 +1730,13 @@ fn collect_output(
     );
     let events = output.join("events.jsonl");
     if events.is_file() && !events.is_symlink() {
+        // Console display names need not equal ABI identifiers. The event file
+        // is authoritative for Swift, while mixed XCTest cases remain visible.
+        raw = raw
+            .lines()
+            .filter(|s| !s.trim_start().starts_with(['✔', '✘', '◇']))
+            .collect::<Vec<_>>()
+            .join("\n");
         raw.push('\n');
         raw.push_str(&fs::read_to_string(&events).map_err(|e| format!("read Swift events: {e}"))?);
     }
@@ -1618,6 +1756,37 @@ fn collect_output(
 }
 
 impl LiveRun<'_> {
+    fn simctl(&self) -> Result<Command, String> {
+        let exe = if let Some(bin) = self.stub {
+            bin.to_path_buf()
+        } else {
+            std::env::current_exe().map_err(|e| format!("resolve xsim binary: {e}"))?
+        };
+        let mut cmd = Command::new(exe);
+        cmd.arg("simctl")
+            .env("XSIM_STATE_DIR", &self.ctx.paths.state_dir)
+            .env("XSIM_RUNTIMES_DIR", &self.ctx.paths.runtimes_dir)
+            .env("XSIM_APPLE_STORE", &self.ctx.paths.apple_store);
+        Ok(cmd)
+    }
+
+    fn install_ui_target(&self, app: &Path, udid: &str) -> Result<(), String> {
+        let out = self
+            .simctl()?
+            .args(["install", udid])
+            .arg(app)
+            .output()
+            .map_err(|e| format!("UI target install: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "UI target install failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(())
+    }
+
     fn invoke(&self, shard: &TestShardPlan, case: &TestCaseSpec) -> Result<(bool, String), String> {
         let target = self
             .plan
@@ -1627,36 +1796,48 @@ impl LiveRun<'_> {
             .ok_or_else(|| format!("missing target {}", case.target))?;
         let udid = &shard.device_udid;
         let mut stage = Stage::new(self.ctx, udid)?;
-        let exe = if let Some(bin) = self.stub {
-            bin.to_path_buf()
-        } else {
-            std::env::current_exe().map_err(|e| format!("resolve xsim binary: {e}"))?
-        };
-        let mut cmd = Command::new(exe);
-        cmd.args(["simctl", "spawn", udid])
-            .env("XSIM_STATE_DIR", &self.ctx.paths.state_dir)
-            .env("XSIM_RUNTIMES_DIR", &self.ctx.paths.runtimes_dir)
-            .env("XSIM_APPLE_STORE", &self.ctx.paths.apple_store)
+        let mut cmd = self.simctl()?;
+        cmd.args(["spawn", udid])
             .env(
                 "SIMCTL_CHILD_XSIM_SHARD_INDEX",
                 shard.shard_index.to_string(),
             )
             .env("SIMCTL_CHILD_XSIM_SHARD_TEST_ID", &case.identifier);
-        let output = if self.stub.is_some() {
-            stub_command(&mut cmd, target, &case.identifier, &stage.work);
+        // A caller-supplied runner can also be used without device state for offline replay.
+        let stub = self.stub.is_some()
+            && (self.sdk.is_none() || !stage.tmp.parent().is_some_and(Path::is_dir));
+        let output = if stub {
+            stub_command(
+                &mut cmd,
+                target,
+                &case.identifier,
+                &stage.work,
+                &self.plan.test_root,
+            );
             stage.work.clone()
         } else {
-            let dev = discover_simulator_devtools(self.ctx, self.sdk)?;
+            let standalone = standalone_swift(target)?;
+            let dev = discover_simulator_devtools(self.ctx, self.sdk, standalone)?;
             if let Some(record) = crate::store::load_session_record(&self.ctx.paths, udid)? {
                 stage.engine =
                     ContainerEngine::parse_name(&record.engine).map_err(|e| e.to_string())?;
             }
-            guest_command(&mut cmd, &mut stage, target, &case.identifier)?;
+            guest_command(&mut cmd, &mut stage, target, &case.identifier, standalone)?;
+            if target.framework == TestFramework::Xcuitest
+                && let Some(path) = ui_bridge(&self.ctx.paths, udid)?
+            {
+                inject_ui_bridge(&mut cmd, &mut stage, &path);
+            }
             stage.install(&dev)?;
             stage.tmp.join("xsim-tests/output")
         };
+        if target.framework == TestFramework::Xcuitest
+            && let Some(app) = target.ui_target_app_path.as_deref().filter(|p| p.is_dir())
+        {
+            self.install_ui_target(app, udid)?;
+        }
         if self.profiles.is_some() {
-            let dir = if self.stub.is_some() {
+            let dir = if stub {
                 output.clone()
             } else {
                 Path::new(GUEST_TMP).join("xsim-tests/output")
@@ -1985,10 +2166,10 @@ fn parse_target_dict(name: &str, td: &plist::Dictionary, test_root: &Path) -> Xc
         .and_then(plist::Value::as_boolean)
         .unwrap_or(false)
         || dict_str(td, "TestingLibrary").as_deref() == Some("swift-testing");
-    let framework = if is_swift_testing {
-        TestFramework::SwiftTesting
-    } else if is_ui {
+    let framework = if is_ui {
         TestFramework::Xcuitest
+    } else if is_swift_testing {
+        TestFramework::SwiftTesting
     } else {
         TestFramework::Xctest
     };
@@ -2004,6 +2185,9 @@ fn parse_target_dict(name: &str, td: &plist::Dictionary, test_root: &Path) -> Xc
         }
     }
 
+    if is_ui && let Some(id) = dict_str(td, "UITargetAppBundleIdentifier") {
+        env_vars.insert("XSIM_UI_TARGET_BUNDLE_ID".to_owned(), id);
+    }
     XctestTargetPlan {
         target_name: dict_str(td, "BlueprintName").unwrap_or_else(|| name.to_owned()),
         framework,
@@ -2434,14 +2618,16 @@ pub fn parse_mixed_test_events(
 ) -> Vec<TestCaseOutcome> {
     let mut out: Vec<TestCaseOutcome> = Vec::new();
     let mut swift: BTreeMap<String, usize> = BTreeMap::new();
-    let mut suites = BTreeSet::new();
+    let mut stream = SwiftStream::default();
     let mut diagnostics = Vec::new();
     for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if line.contains(": error:") || line.contains("recorded an issue") {
+        if !line.starts_with('{')
+            && (line.contains(": error:") || line.contains("recorded an issue"))
+        {
             diagnostics.push(line);
         }
         let event = if line.starts_with('{') {
-            parse_swift_json(line, &mut suites)
+            stream.parse(line)
         } else {
             parse_swift_console(line)
         };
@@ -2452,7 +2638,7 @@ pub fn parse_mixed_test_events(
         } else {
             continue;
         };
-        if case.status == TestStatus::Failed && !diagnostics.is_empty() {
+        if case.status == TestStatus::Failed && !diagnostics.is_empty() && !line.starts_with('{') {
             case.failure_message = Some(diagnostics.join("\n"));
         }
         diagnostics.clear();
@@ -2461,13 +2647,7 @@ pub fn parse_mixed_test_events(
                 .get(&case.identifier)
                 .and_then(|&idx| out.get_mut(idx))
             {
-                let duration = prior.duration_ms.max(case.duration_ms);
-                if prior.status == TestStatus::Passed
-                    || (prior.status == TestStatus::Skipped && case.status == TestStatus::Failed)
-                {
-                    *prior = case;
-                }
-                prior.duration_ms = duration;
+                merge_swift_case(prior, case);
                 continue;
             }
             swift.insert(case.identifier.clone(), out.len());
@@ -2475,6 +2655,22 @@ pub fn parse_mixed_test_events(
         out.push(case);
     }
     out
+}
+
+fn merge_swift_case(prior: &mut TestCaseOutcome, case: TestCaseOutcome) {
+    let duration = prior.duration_ms.max(case.duration_ms);
+    if prior.status == TestStatus::Passed
+        || (prior.status == TestStatus::Skipped && case.status == TestStatus::Failed)
+    {
+        *prior = case;
+    } else if let Some(message) = case.failure_message {
+        let text = prior.failure_message.get_or_insert_with(String::new);
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&message);
+    }
+    prior.duration_ms = duration;
 }
 
 struct SwiftEvent {
@@ -2511,7 +2707,12 @@ impl SwiftEvent {
 }
 
 fn swift_message(payload: &serde_json::Value) -> Option<String> {
-    for path in ["/message", "/issue/message", "/issue/description"] {
+    for path in [
+        "/message",
+        "/failureMessage",
+        "/issue/message",
+        "/issue/description",
+    ] {
         if let Some(s) = payload.pointer(path).and_then(serde_json::Value::as_str) {
             return Some(s.to_owned());
         }
@@ -2525,67 +2726,114 @@ fn swift_message(payload: &serde_json::Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn parse_swift_json(line: &str, suites: &mut BTreeSet<String>) -> Option<SwiftEvent> {
+#[derive(Default)]
+struct SwiftStream {
+    suites: BTreeSet<String>,
+    starts: BTreeMap<String, f64>,
+}
+
+fn swift_identifier(value: &serde_json::Value) -> Option<String> {
+    if let Some(id) = value.as_str() {
+        return Some(id.to_owned());
+    }
+    Some(
+        value
+            .get("nameComponents")?
+            .as_array()?
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+fn swift_status(kind: &str, payload: &serde_json::Value) -> Option<TestStatus> {
     use serde_json::Value;
-    let v: Value = serde_json::from_str(line).ok()?;
-    let payload = v.get("payload")?;
-    let kind = payload.get("kind")?.as_str()?;
-    match v.get("kind").and_then(Value::as_str) {
-        Some("test") if kind == "suite" => {
-            suites.insert(payload.get("id")?.as_str()?.to_owned());
+    if kind == "issueRecorded" {
+        let issue = payload.get("issue").unwrap_or(payload);
+        if issue.get("isKnown").and_then(Value::as_bool) == Some(true)
+            || issue.get("isFailure").and_then(Value::as_bool) == Some(false)
+            || issue.get("severity").and_then(Value::as_str) == Some("warning")
+        {
             return None;
         }
-        Some("event") | None => (),
-        _ => return None,
     }
-    let mut status = match kind {
-        "testCaseEnded" | "caseEnded" | "testEnded" | "passed" | "pass" => TestStatus::Passed,
-        "issueRecorded" | "failed" | "fail" => TestStatus::Failed,
-        "testSkipped" | "skipped" | "skip" => TestStatus::Skipped,
-        _ => return None,
-    };
-    let id = payload
-        .get("testID")
-        .or_else(|| payload.get("identifier"))
-        .or_else(|| payload.get("testId"))
-        .or_else(|| payload.get("testCaseID"))
-        .and_then(|v| {
-            if let Some(s) = v.as_str() {
-                return Some(s.to_owned());
+    match kind {
+        "issueRecorded" | "testFailed" | "failed" | "fail" => Some(TestStatus::Failed),
+        "testSkipped" | "testCancelled" | "testCaseCancelled" | "skipped" | "skip" => {
+            Some(TestStatus::Skipped)
+        }
+        "testCaseEnded" | "caseEnded" | "testEnded" | "testPassed" | "passed" | "pass" => {
+            match payload
+                .get("status")
+                .or_else(|| payload.get("result"))
+                .and_then(Value::as_str)
+            {
+                Some("failed" | "fail") => Some(TestStatus::Failed),
+                Some("skipped" | "skip") => Some(TestStatus::Skipped),
+                _ => Some(TestStatus::Passed),
             }
-            Some(
-                v.get("nameComponents")?
-                    .as_array()?
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join("/"),
-            )
-        })
-        .filter(|id| !id.is_empty())
-        .or_else(|| (kind == "issueRecorded").then(|| "SwiftTesting/Unknown".to_owned()))?;
-    if status == TestStatus::Passed && suites.contains(&id) {
-        return None;
+        }
+        _ => None,
     }
-    if ["status", "result"]
-        .iter()
-        .any(|k| payload.get(k).and_then(Value::as_str) == Some("failed"))
-    {
-        status = TestStatus::Failed;
-    }
-    Some(SwiftEvent {
-        id,
-        status,
-        duration_ms: payload
+}
+
+impl SwiftStream {
+    fn parse(&mut self, line: &str) -> Option<SwiftEvent> {
+        use serde_json::Value;
+        let record: Value = serde_json::from_str(line).ok()?;
+        let payload = record.get("payload").unwrap_or(&record);
+        let kind = payload
+            .get("eventType")
+            .or_else(|| record.get("eventType"))
+            .or_else(|| payload.get("kind"))?
+            .as_str()?;
+        match record.get("kind").and_then(Value::as_str) {
+            Some("test") if kind == "suite" => {
+                self.suites.insert(swift_identifier(payload.get("id")?)?);
+                return None;
+            }
+            Some("event") | None => (),
+            _ => return None,
+        }
+        let id = ["testID", "identifier", "testId", "testCaseID", "testName"]
+            .iter()
+            .find_map(|k| payload.get(k).and_then(swift_identifier))
+            .filter(|id| !id.is_empty())
+            .or_else(|| (kind == "issueRecorded").then(|| "SwiftTesting/Unknown".to_owned()))?;
+        if self.suites.contains(&id) && kind != "issueRecorded" {
+            return None;
+        }
+        let instant = payload.get("instant").and_then(|v| {
+            v.get("absolute")
+                .or_else(|| v.get("since1970"))
+                .unwrap_or(v)
+                .as_f64()
+        });
+        if matches!(kind, "testStarted" | "testCaseStarted") {
+            if let Some(start) = instant {
+                self.starts.entry(id).or_insert(start);
+            }
+            return None;
+        }
+        let status = swift_status(kind, payload)?;
+        let duration_ms = payload
             .get("durationMs")
             .and_then(Value::as_u64)
-            .unwrap_or(0),
-        message: if status == TestStatus::Failed {
-            swift_message(payload)
-        } else {
-            None
-        },
-    })
+            .or_else(|| payload.get("duration")?.as_f64().and_then(duration_millis))
+            .or_else(|| duration_millis(instant? - self.starts.get(&id)?))
+            .unwrap_or(0);
+        Some(SwiftEvent {
+            id,
+            status,
+            duration_ms,
+            message: if status == TestStatus::Failed {
+                swift_message(payload)
+            } else {
+                None
+            },
+        })
+    }
 }
 
 fn parse_swift_console(line: &str) -> Option<SwiftEvent> {
@@ -2661,7 +2909,10 @@ fn extract_paren_seconds_ms(rest: &str) -> Option<u64> {
 }
 
 fn seconds_ms(secs_str: &str) -> Option<u64> {
-    let secs: f64 = secs_str.parse().ok()?;
+    duration_millis(secs_str.parse().ok()?)
+}
+
+fn duration_millis(secs: f64) -> Option<u64> {
     if !secs.is_finite() || secs < 0.0 {
         return None;
     }
@@ -3207,7 +3458,7 @@ mod tests {
             stdin_bytes: None,
         };
         fixture_tools(&ctx.paths.apple_store);
-        let tools = discover_simulator_devtools(&ctx, None).unwrap();
+        let tools = discover_simulator_devtools(&ctx, None, false).unwrap();
         let host = root.join("Host.app");
         let bundle = host.join("PlugIns/My Tests.xctest");
         fs::create_dir_all(&bundle).unwrap();
@@ -3231,7 +3482,7 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         let mut stage = Stage::new(&ctx, "D").unwrap();
         let mut cmd = Command::new("xsim");
-        guest_command(&mut cmd, &mut stage, &target, "T/Suite/test").unwrap();
+        guest_command(&mut cmd, &mut stage, &target, "T/Suite/test", false).unwrap();
         stage.install(&tools).unwrap();
         assert_configuration(&stage.tmp.join("xsim-tests/session.xctestconfiguration"));
         assert!(
@@ -3272,6 +3523,7 @@ mod tests {
             &mut logic,
             &plan.targets[0],
             "My Tests/AllTests/run",
+            false,
         )
         .unwrap();
         assert_eq!(

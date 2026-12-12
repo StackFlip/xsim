@@ -8,6 +8,7 @@ import os
 import plistlib
 import tempfile
 import unittest
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
@@ -150,6 +151,10 @@ class XctestRunnerTests(unittest.TestCase):
             (host / "PlugIns/UI.xctest").mkdir(parents=True)
             (host / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "RealRunner"}))
             (host / "RealRunner").touch()
+            (host / "Frameworks").mkdir()
+            bridges = root / "prepared/bridges"
+            bridges.mkdir(parents=True)
+            (bridges / "XsimXCUITestBridge.dylib").write_text("bridge")
             (root / "App.app").mkdir()
             (root / "App.app/Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "test.app"}))
             plan = root / "t.xctestrun"
@@ -175,19 +180,36 @@ class XctestRunnerTests(unittest.TestCase):
             tool.write_text("""#!/bin/sh
 set -eu
 base=$XSIM_STATE_DIR/devices/D/session/device/data/tmp
+if test "$2" = install; then
+    test "$3" = D
+    test "$4" = "$XSIM_STATE_DIR/App.app"
+    touch "$XSIM_STATE_DIR/installed"
+    exit 0
+fi
+test "$2" = spawn
 test -x "$base/xsim-devtools/xctest"
 test -d "$base/xsim-devtools/Frameworks/_Testing_Optional.framework"
-test "$SIMCTL_CHILD_DYLD_LIBRARY_PATH" = "$(dirname "$SIMCTL_CHILD_DYLD_FRAMEWORK_PATH")/usr/lib"
+lib=$SIMCTL_CHILD_DYLD_LIBRARY_PATH
 case "$4" in
  */xsim-devtools/xctest)
-    test "$5 $6 $7" = '-XCTest S/t --experimental-event-stream-output'
-    test "$9" = "$(dirname "$(dirname "$8")")/Swift.xctest"
+    test "$lib" = "$(dirname "$SIMCTL_CHILD_DYLD_FRAMEWORK_PATH")/usr/lib"
+    test "$5" = --event-stream-output-path
+    test "$7 $8 $9 ${10}" = '--event-stream-version 0 --filter S/t'
+    test "${11}" = "$(dirname "$(dirname "$6")")/Swift.xctest"
     echo '{"kind":"event","payload":{"kind":"testEnded","testID":"S/t"}}' > "$base/xsim-tests/output/events.jsonl"
     ;;
  */Runner.app/RealRunner)
     test "$SIMCTL_CHILD_XCInjectBundleInto" = "$4"
     test "$SIMCTL_CHILD_B" = "$SIMCTL_CHILD_A/Runner.app"
-    test "$SIMCTL_CHILD_DYLD_INSERT_LIBRARIES" = "$SIMCTL_CHILD_DYLD_LIBRARY_PATH/libXCTestBundleInject.dylib"
+    test -f "$XSIM_STATE_DIR/installed"
+    rm "$XSIM_STATE_DIR/installed"
+    test "$SIMCTL_CHILD_XSIM_XCUITEST_BRIDGE" = 1
+    test "$SIMCTL_CHILD_XSIM_UI_TARGET_BUNDLE_ID" = test.app
+    test "$SIMCTL_CHILD_XSIM_SERVE_SOCKET" = /Volumes/SystemRoot/run/xsim/serve.sock
+    test "$SIMCTL_CHILD_DYLD_FRAMEWORK_PATH" = "$SIMCTL_CHILD_B/Frameworks:${lib%/usr/lib}/Frameworks"
+    test "$SIMCTL_CHILD_DYLD_INSERT_LIBRARIES" = "$lib/XsimXCUITestBridge.dylib:$lib/libXCTestBundleInject.dylib"
+    test "$(cat "$base/xsim-devtools/usr/lib/XsimXCUITestBridge.dylib")" = bridge
+    echo "$SIMCTL_CHILD_XCTestSessionIdentifier" > "$XSIM_STATE_DIR/uuid"
     cp "$base/xsim-tests/$(basename "$SIMCTL_CHILD_XCTestConfigurationFilePath")" "$XSIM_STATE_DIR/archive"
     echo "Test Case '-[UI launch]' passed (0.01 seconds)."
     ;;
@@ -207,6 +229,7 @@ esac
                     "XSIM_ENGINE": engine,
                     "HOME": tmp,
                     "XSIM_IOS_SDK_ROOT": str(sdk),
+                    "XSIM_RUNTIMES_DIR": str(root / "prepared"),
                 }
                 with patch.dict(os.environ, env, clear=True):
                     rc = xctest_runner.main(["--xctestrun", str(plan), "--state-dir", tmp, "--devices", "D"])
@@ -215,6 +238,148 @@ esac
             obj = plistlib.loads((root / "archive").read_bytes())["$objects"]
             self.assertEqual(obj[obj[1]["targetApplicationBundleID"].data], "test.app")
             self.assertTrue(obj[1]["initializeForUITesting"])
+            self.assertEqual(obj[obj[1]["targetApplicationPath"].data], str(xctest_runner.TESTS / "App.app"))
+            session = obj[obj[1]["sessionIdentifier"].data]
+            self.assertEqual(session["NS.uuidbytes"], uuid.UUID((root / "uuid").read_text().strip()).bytes)
+            url = obj[obj[1]["testBundleURL"].data]
+            self.assertEqual(
+                obj[url["NS.relative"].data], (xctest_runner.TESTS / "Runner.app/PlugIns/UI.xctest").as_uri()
+            )
+            self.assertEqual(list((data / "tmp").iterdir()), [])
+
+    def test_external_hosted_bundle_and_ui_install_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = self._fixture_sdk(root)
+            host = root / "Host.app"
+            host.mkdir()
+            (host / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "Main"}))
+            (host / "Main").touch()
+            bundle = root / "External Tests.xctest"
+            bundle.mkdir()
+            plan = root / "test.xctestrun"
+            target = {"TestHostPath": host.name, "TestBundlePath": bundle.name}
+            plan.write_bytes(plistlib.dumps({"Unit": target}))
+            _, targets = xctest_runner.parse_xctestrun(plan, guest=True)
+            env: dict[str, str] = {}
+            dev = xctest_runner.discover_simulator_devtools(sdk)
+            cmd, copies = xctest_runner._guest_command(targets[0], "Unit/S/test", dev, root, env)
+            self.assertIn(bundle, copies)
+            self.assertEqual(cmd, [str(xctest_runner.TESTS / "Host.app/Main")])
+            self.assertEqual(env["SIMCTL_CHILD_XCInjectBundleInto"], cmd[0])
+            self.assertEqual(env["SIMCTL_CHILD_IDEInjectionDisableCheckForMainThread"], "YES")
+            self.assertEqual(
+                env["SIMCTL_CHILD_DYLD_INSERT_LIBRARIES"],
+                str(xctest_runner.TOOLS / "usr/lib/libXCTestBundleInject.dylib"),
+            )
+            obj = plistlib.loads((root / "session.xctestconfiguration").read_bytes())["$objects"]
+            url = obj[obj[1]["testBundleURL"].data]
+            self.assertEqual(obj[url["NS.relative"].data], (xctest_runner.TESTS / bundle.name).as_uri())
+            self.assertNotIn("initializeForUITesting", obj[1])
+            data = root / "devices/D/session/device/data"
+            data.mkdir(parents=True)
+            app = root / "Target.app"
+            app.mkdir()
+            (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "id"}))
+            target["UITargetAppPath"] = app.name
+            plan.write_bytes(plistlib.dumps({"UI": target}))
+            tool = root / "xsim"
+            tool.write_text('#!/bin/sh\necho "$2" >> "$XSIM_STATE_DIR/log"\nexit 7\n')
+            tool.chmod(0o755)
+            with patch.dict(os.environ, {"XSIM_ENGINE": "docker"}, clear=True):
+                rc = xctest_runner.main(
+                    [
+                        "--xctestrun",
+                        str(plan),
+                        "--state-dir",
+                        tmp,
+                        "--devices",
+                        "D",
+                        "--sdk-root",
+                        str(sdk),
+                        "--xsim-bin",
+                        str(tool),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual((root / "log").read_text().splitlines(), ["install"])
+            self.assertEqual(list((data / "tmp").iterdir()), [])
+
+    def test_standalone_swift_stream_and_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = self._fixture_sdk(root)
+            data = root / "devices/D/session/device/data"
+            data.mkdir(parents=True)
+            (sdk.parent.parent / "Library/Frameworks/XCTest.framework").rmdir()
+            host = root / "Suite"
+            host.write_bytes(bytes.fromhex("cffaedfe 07000001 03000000 02000000"))
+            host.chmod(0o644)
+            plan = root / "test.xctestrun"
+            plan.write_bytes(plistlib.dumps({"T": {"TestHostPath": "Suite", "TestingLibrary": "swift-testing"}}))
+            tool = root / "xsim"
+            tool.write_text("""#!/bin/sh
+set -eu
+base=$XSIM_STATE_DIR/devices/D/session/device/data/tmp
+test "$4" = /Volumes/SystemRoot/var/lib/xsim/session/device/data/tmp/xsim-tests/Suite
+test "$(stat -c %a "$base/xsim-tests/Suite")" = 755
+test -d "$base/xsim-devtools/Frameworks/Testing.framework"
+test -f "$base/xsim-devtools/usr/lib/lib_TestingInterop.dylib"
+test "$5 $6" = "--event-stream-output-path $(dirname "$4")/output/events.jsonl"
+test "$7 $8 $9 ${10} ${11} ${12}" = "--event-stream-version 0 --filter Math --skip Math/slow"
+test "$#" = 12
+echo "✔ Test unrelated display name passed after 0.3 seconds."
+cp "$XSIM_STATE_DIR/events" "$base/xsim-tests/output/events.jsonl"
+""")
+            tool.chmod(0o755)
+            events = [
+                {"kind": "testStarted", "testID": "Math/bad", "instant": {"absolute": 4.0}},
+                {"kind": "testStarted", "testID": "Math/good", "instant": {"since1970": 1000.0}},
+                {"kind": "issueRecorded", "testID": "Math/bad", "messages": [{"text": "a < b"}]},
+                {"kind": "issueRecorded", "testID": "Math/good", "issue": {"isKnown": True}},
+                {"kind": "testEnded", "testID": "Math/good", "instant": {"since1970": 1000.125}},
+                {"kind": "issueRecorded", "testID": "Math/bad", "issue": {"description": "second"}},
+                {"kind": "testCaseEnded", "testID": "Math/bad", "instant": {"absolute": 4.25}},
+                {"kind": "testEnded", "testID": "Math/bad", "instant": {"absolute": 4.5}},
+            ]
+            stream = [json.dumps({"version": 0, "kind": "event", "payload": pl}) for pl in events]
+            stream.append(json.dumps({"eventType": "testSkipped", "testID": "Math/disabled"}))
+            result = root / "result.xcresult"
+            junit = root / "result.xml"
+            args = [
+                "--xctestrun",
+                str(plan),
+                "--state-dir",
+                tmp,
+                "--devices",
+                "D",
+                "--sdk-root",
+                str(sdk),
+                "--xsim-bin",
+                str(tool),
+                "--only-testing",
+                "T/Math",
+                "--skip-testing",
+                "T/Math/slow",
+                "--result-bundle",
+                str(result),
+                "--junit",
+                str(junit),
+            ]
+            with patch.dict(os.environ, {"XSIM_ENGINE": "docker"}, clear=True):
+                (root / "events").write_text("\n".join(stream))
+                self.assertEqual(xctest_runner.main(args), 1)
+                cases = json.loads((result / "summary.json").read_text())["cases"]
+                self.assertEqual(
+                    [(c["status"], c["duration_ms"]) for c in cases], [("failed", 500), ("passed", 125), ("skipped", 0)]
+                )
+                self.assertEqual(ET.parse(junit).findtext(".//failure"), "a < b\nsecond")
+                (root / "events").write_text(stream[4])
+                self.assertEqual(xctest_runner.main(args), 0)
+                (root / "events").write_text(stream[0])
+                self.assertEqual(xctest_runner.main(args), 1)
+                self.assertIn("__zero_events__", junit.read_text())
+            self.assertEqual(host.stat().st_mode & 0o777, 0o644)
             self.assertEqual(list((data / "tmp").iterdir()), [])
 
     def test_parses_v1_and_v2_xctestrun_and_filters(self) -> None:

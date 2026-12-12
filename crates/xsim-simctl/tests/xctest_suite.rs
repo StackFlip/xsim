@@ -726,7 +726,8 @@ fn xctest_live_swift_stream_without_coverage_and_failed_exit() {
     for code in [0, 7] {
         let script = r#"#!/bin/sh
 set -eu
-test "$5" = "--experimental-event-stream-output"
+test "$5" = "--event-stream-output-path"
+test "$7 $8 $9 ${10}" = "--event-stream-version 0 --filter Suite/test"
 echo '{"kind":"event","payload":{"kind":"testCaseEnded","testID":"Suite/test"}}' > "$6"
 "#;
         fs::write(&stub, format!("{script}exit {code}\n")).unwrap();
@@ -845,4 +846,262 @@ fn xctest_explicit_booted_device_reuses_active_simctl_lease_and_blocks_xctest_le
     );
     assert_ne!(blocked.exit_code, EXIT_OK);
     assert!(fs::remove_dir_all(root).is_ok());
+}
+
+fn staged_context(root: &Path) -> std::io::Result<SimctlContext> {
+    let mut ctx = make_ctx(root);
+    ctx.engine = ContainerEngine::Docker;
+    seed_pool_devices(&ctx, "D", "E");
+    fs::create_dir_all(ctx.paths.state_dir.join("devices/D/session/device/data"))?;
+    let dev = &ctx.paths.apple_store;
+    for name in ["XCTest", "XCUIAutomation", "Testing"] {
+        fs::create_dir_all(dev.join(format!("Library/Frameworks/{name}.framework")))?;
+    }
+    for name in [
+        "XCTestCore",
+        "XCTAutomationSupport",
+        "XCTestSupport",
+        "XCUnit",
+        "ResultDataPublisher",
+    ] {
+        fs::create_dir_all(dev.join(format!("Library/PrivateFrameworks/{name}.framework")))?;
+    }
+    for name in [
+        "libXCTestBundleInject",
+        "libXCTestSwiftSupport",
+        "lib_TestingInterop",
+    ] {
+        fs::create_dir_all(dev.join("usr/lib"))?;
+        fs::write(dev.join(format!("usr/lib/{name}.dylib")), [])?;
+    }
+    fs::create_dir_all(dev.join("usr/bin"))?;
+    fs::write(dev.join("usr/bin/xctest"), [])?;
+    Ok(ctx)
+}
+
+fn staged_run(
+    ctx: &SimctlContext,
+    root: &Path,
+    script: &str,
+    extra: &[&str],
+) -> std::io::Result<SimctlOutcome> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = root.join("xsim");
+    fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nset -eu\ncd \"$XSIM_STATE_DIR\"\nbase=devices/D/session/device/data/tmp\n{script}\n"
+        ),
+    )?;
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+    let plan = root.join("plan.xctestrun");
+    let result = root.join("result.xcresult");
+    let junit = root.join("result.xml");
+    let mut args = vec![
+        "xctest",
+        "run",
+        "D",
+        "--xctestrun",
+        plan.to_str().unwrap_or_default(),
+        "--xsim-bin",
+        bin.to_str().unwrap_or_default(),
+        "--sdk-root",
+        ctx.paths.apple_store.to_str().unwrap_or_default(),
+        "--result-bundle",
+        result.to_str().unwrap_or_default(),
+        "--junit",
+        junit.to_str().unwrap_or_default(),
+        "--json",
+    ];
+    args.extend_from_slice(extra);
+    let run = run_cmd(ctx, &args);
+    let tmp = ctx
+        .paths
+        .state_dir
+        .join("devices/D/session/device/data/tmp");
+    assert_eq!(tmp.read_dir()?.count(), 0, "{}", run.stderr);
+    Ok(run)
+}
+
+const UI_SCRIPT: &str = r#"
+test "$1" = simctl && test "$3" = D
+if test "$2" = install; then
+    test "$4" = "$(dirname "$XSIM_STATE_DIR")/Target.app"
+    touch installed
+    exit 0
+fi
+test -f installed
+test "$2" = spawn
+test "$4" = "$SIMCTL_CHILD_XCInjectBundleInto"
+test "$SIMCTL_CHILD_XSIM_XCUITEST_BRIDGE" = 1
+test "$SIMCTL_CHILD_XSIM_UI_TARGET_BUNDLE_ID" = org.target
+test "$SIMCTL_CHILD_XSIM_SERVE_SOCKET" = /Volumes/SystemRoot/run/xsim/serve.sock
+test "$SIMCTL_CHILD_IDEInjectionDisableCheckForMainThread" = YES
+lib=$SIMCTL_CHILD_DYLD_LIBRARY_PATH
+test "$SIMCTL_CHILD_DYLD_INSERT_LIBRARIES" = "$lib/XsimXCUITestBridge.dylib:$lib/libXCTestBundleInject.dylib"
+test "$SIMCTL_CHILD_DYLD_FRAMEWORK_PATH" = "$(dirname "$4")/Frameworks:${lib%/usr/lib}/Frameworks"
+test -d "$base/xsim-tests/External.xctest"
+test "$(cat "$base/xsim-devtools/usr/lib/XsimXCUITestBridge.dylib")" = bridge
+cp "$base/xsim-tests/session.xctestconfiguration" archive
+echo "$SIMCTL_CHILD_XCTestSessionIdentifier" > uuid
+echo "Test Case '-[UI launch]' passed (0.1 seconds)."
+"#;
+
+#[test]
+fn staged_ui_installs_before_injecting_host_with_external_bundle() {
+    let root = fresh_temp_dir("ui-host");
+    let ctx = staged_context(&root).unwrap();
+    fs::create_dir_all(root.join("Runner.app/Frameworks")).unwrap();
+    fs::create_dir_all(root.join("Target.app")).unwrap();
+    fs::create_dir_all(root.join("External.xctest")).unwrap();
+    fs::write(root.join("Runner.app/Run"), []).unwrap();
+    fs::write(
+        root.join("Runner.app/Info.plist"),
+        "<plist><dict><key>CFBundleExecutable</key><string>Run</string></dict></plist>",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Target.app/Info.plist"),
+        "<plist><dict><key>CFBundleIdentifier</key><string>org.target</string></dict></plist>",
+    )
+    .unwrap();
+    let bridges = ctx.paths.runtimes_dir.join("bridges");
+    fs::create_dir(&bridges).unwrap();
+    fs::write(bridges.join("XsimXCUITestBridge.dylib"), "bridge").unwrap();
+    fs::write(
+        root.join("plan.xctestrun"),
+        r"<plist><dict><key>UI</key><dict>
+    <key>TestHostPath</key><string>Runner.app</string>
+    <key>TestBundlePath</key><string>External.xctest</string>
+    <key>UITargetAppPath</key><string>Target.app</string></dict></dict></plist>",
+    )
+    .unwrap();
+    let run = staged_run(&ctx, &root, UI_SCRIPT, &[]).unwrap();
+    assert_eq!(run.exit_code, 0, "{}", run.stderr);
+    check_ui_archive(&ctx.paths.state_dir);
+    let failed = staged_run(
+        &ctx,
+        &root,
+        "test \"$2\" = install; echo refused >&2; exit 7",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(failed.exit_code, 1);
+    assert!(
+        failed.stdout.contains("UI target install failed") && failed.stdout.contains("refused")
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "assert the exact shape of the keyed archive fixture"
+)]
+fn check_ui_archive(dir: &Path) {
+    let archive = plist::Value::from_file(dir.join("archive")).unwrap();
+    let objects = archive.as_dictionary().unwrap()["$objects"]
+        .as_array()
+        .unwrap();
+    let deref = |value: &plist::Value| {
+        objects
+            .get(usize::try_from(value.as_uid().unwrap().get()).unwrap())
+            .unwrap()
+    };
+    let cfg = objects.get(1).unwrap().as_dictionary().unwrap();
+    assert_eq!(cfg["initializeForUITesting"].as_boolean(), Some(true));
+    assert_eq!(
+        deref(&cfg["targetApplicationBundleID"]).as_string(),
+        Some("org.target")
+    );
+    assert!(
+        deref(&cfg["targetApplicationPath"])
+            .as_string()
+            .unwrap()
+            .ends_with("/xsim-tests/Target.app")
+    );
+    let url = deref(&cfg["testBundleURL"]).as_dictionary().unwrap();
+    assert!(
+        deref(&url["NS.relative"])
+            .as_string()
+            .unwrap()
+            .ends_with("/xsim-tests/External.xctest")
+    );
+    let session = deref(&cfg["sessionIdentifier"]).as_dictionary().unwrap();
+    let hex = fs::read_to_string(dir.join("uuid"))
+        .unwrap()
+        .replace('-', "");
+    assert_eq!(
+        session["NS.uuidbytes"].as_data().unwrap(),
+        u128::from_str_radix(hex.trim(), 16).unwrap().to_be_bytes()
+    );
+}
+
+#[test]
+fn standalone_swift_stages_filters_coalesces_and_fails_closed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = fresh_temp_dir("swift-bin");
+    let ctx = staged_context(&root).unwrap();
+    fs::remove_file(ctx.paths.apple_store.join("usr/bin/xctest")).unwrap();
+    let host = root.join("SwiftTests");
+    fs::write(
+        &host,
+        [0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1, 3, 0, 0, 0, 2, 0, 0, 0],
+    )
+    .unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(
+        root.join("plan.xctestrun"),
+        r"<plist><dict><key>Swift</key><dict>
+        <key>TestHostPath</key><string>SwiftTests</string>
+        <key>IsSwiftTesting</key><true/></dict></dict></plist>",
+    )
+    .unwrap();
+    let args = [
+        "--only-testing",
+        "Swift/Math",
+        "--skip-testing",
+        "Swift/Math/slow",
+    ];
+    let script = r#"
+test "$#" = 12
+test "$4" = /Volumes/SystemRoot/var/lib/xsim/session/device/data/tmp/xsim-tests/SwiftTests
+test "$(stat -c %a "$base/xsim-tests/SwiftTests")" = 755
+test -f "$base/xsim-devtools/usr/lib/lib_TestingInterop.dylib"
+test -d "$base/xsim-devtools/Frameworks/Testing.framework"
+test "$5 $6" = "--event-stream-output-path $(dirname "$4")/output/events.jsonl"
+test "$7 $8 $9 ${10} ${11} ${12}" = "--event-stream-version 0 --filter Math --skip Math/slow"
+echo "✔ Test friendly passed after 0.02 seconds."
+cat > "$base/xsim-tests/output/events.jsonl" <<'EOF'
+{"kind":"event","payload":{"kind":"testStarted","instant":{"absolute":1.4},"testID":"Math/bad"}}
+{"eventType":"testPassed","testID":"Math/good","durationMs":20}
+{"kind":"event","payload":{"kind":"issueRecorded","testID":"Math/bad","messages":[{"text":"a < b"}]}}
+{"kind":"event","payload":{"kind":"issueRecorded","testID":"Math/bad","issue":{"description":"second"}}}
+{"kind":"event","payload":{"kind":"testCaseEnded","instant":{"absolute":1.425},"testID":"Math/bad"}}
+{"kind":"event","payload":{"kind":"testEnded","instant":{"absolute":1.45},"testID":"Math/bad"}}
+{"kind":"event","payload":{"kind":"testSkipped","testID":"Math/off"}}
+EOF"#;
+    let run = staged_run(&ctx, &root, script, &args).unwrap();
+    assert_eq!(run.exit_code, 1);
+    let summary: Value =
+        serde_json::from_slice(&fs::read(root.join("result.xcresult/summary.json")).unwrap())
+            .unwrap();
+    assert_eq!(summary["total_count"], 3, "{}", run.stderr);
+    assert_eq!(summary["cases"][1]["duration_ms"], 50);
+    assert_eq!(summary["cases"][1]["failure_message"], "a < b\nsecond");
+    assert!(
+        fs::read_to_string(root.join("result.xml"))
+            .unwrap()
+            .contains("a &lt; b")
+    );
+    assert_eq!(host.metadata().unwrap().permissions().mode() & 0o777, 0o644);
+    let zero = staged_run(
+        &ctx,
+        &root,
+        r#"echo '{"kind":"event","payload":{"kind":"runEnded"}}'"#,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(zero.exit_code, 1);
+    assert!(zero.stdout.contains("__zero_events__"));
+    fs::remove_dir_all(root).unwrap();
 }
