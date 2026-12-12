@@ -1438,6 +1438,18 @@ fn exec_openurl(ctx: &SimctlContext, selector: &str, url: &str) -> SimctlOutcome
     let args = ["openurl".to_owned(), url.trim().to_owned()];
     match spawn_in_device_with_env(&record, &appctl, &args, &BTreeMap::new()) {
         Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
+        Ok((_code, _stdout, stderr))
+            if stderr.contains("FBSOpenApplicationServiceErrorDomain Code=3") =>
+        {
+            thread::sleep(Duration::from_secs(3));
+            match spawn_in_device_with_env(&record, &appctl, &args, &BTreeMap::new()) {
+                Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
+                Ok((code, stdout, stderr)) => {
+                    appctl_failure_outcome(code, &format!("openurl {url}"), &stdout, &stderr)
+                }
+                Err(err) => SimctlOutcome::err(1, err),
+            }
+        }
         Ok((code, stdout, stderr)) => {
             appctl_failure_outcome(code, &format!("openurl {url}"), &stdout, &stderr)
         }

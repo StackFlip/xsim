@@ -48,9 +48,9 @@ extern int pthread_cond_timedwait(void *, void *, const Timespec *);
 #define BIT(n) (UINT64_C(1) << (n))
 
 enum {
-    MaxDepth = 48, MaxVisited = 4096, MaxNodes = 1024, MaxCandidates = 256,
-    MaxLine = 16384, MaxText = 4096, MaxReply = 16 * 1024 * 1024,
-    MaxEdges = 16384, MainTimeout = 2, ConnectAttempts = 5,
+    MaxDepth = 64, MaxVisited = 4096, MaxNodes = 2048, MaxCandidates = 256,
+    MaxPages = 64, MaxLine = 16384, MaxText = 4096, MaxReply = 16 * 1024 * 1024,
+    MaxEdges = 16384, MainTimeout = 3, ConnectAttempts = 5,
     DarwinEintr = 4, DarwinSocketLevel = 0xffff, DarwinNoSigpipe = 0x1022
 };
 
@@ -459,6 +459,25 @@ static void walk_list(Tree *tree, Id list, unsigned depth)
     for (Size i = 0; i < n && !full(tree); i++) walk(tree, at(list, i), depth);
 }
 
+static bool ui_noise_token(const char *s)
+{
+    if (!s || !*s) return false;
+    if (strstr(s, "WebContent")) return false;
+    static const char *const noise[] = {
+        "Widget", "Poster", "IntentsExtension", "WebKit.GPU", "WebKit.Networking",
+        "SearchHelper", "SafeBrowsing", "Safari.History", "ThumbnailsAgent",
+        "QuickLook", "Spotlight", "Chrono", "InputUI", "AppPrediction"
+    };
+    for (Size i = 0; i < sizeof(noise) / sizeof(noise[0]); i++)
+        if (strstr(s, noise[i])) return true;
+    return false;
+}
+
+static bool status_view(Id obj)
+{
+    return isa(obj, "STUIStatusBarStringView") || isa(obj, "_UIStatusBarStringView");
+}
+
 static void walk(Tree *tree, Id obj, unsigned depth)
 {
     if (depth > MaxDepth || full(tree)) return;
@@ -467,23 +486,36 @@ static void walk(Tree *tree, Id obj, unsigned depth)
     bool web = tree->kind == App && isa(obj, "WKWebView");
     CGRect frame = screen_frame(obj, tree->space, web);
     if (!valid(frame) && tree->kind == WebContent) frame = rectangle(obj, "bounds");
-    if (valid(frame)) {
-        if (web) {
-            Id view = geometry(frame);
-            put(view, "web_pid", number(pid_field(obj, "_webProcessIdentifier")));
-            append(tree->webviews, view);
-        }
-        collect_node(obj, tree->nodes, frame);
+    if (web && valid(frame)) {
+        Id view = geometry(frame);
+        put(view, "web_pid", number(pid_field(obj, "_webProcessIdentifier")));
+        append(tree->webviews, view);
+    }
+    bool leaf = flag(obj, "isAccessibilityElement");
+    if (leaf || status_view(obj)) {
+        if (valid(frame)) collect_node(obj, tree->nodes, frame);
+        if (leaf) return;
     }
     if (depth == MaxDepth || full(tree)) return;
-    walk_list(tree, get(obj, "accessibilityElements"), depth + 1);
+    Id elems = get(obj, "accessibilityElements");
+    if (count(elems) > 0) {
+        walk_list(tree, elems, depth + 1);
+        return;
+    }
     Size n = size_of(obj, "accessibilityElementCount");
-    if (n != INT64_MAX && n != UINT64_MAX && has(obj, "accessibilityElementAtIndex:")) {
+    if (n != INT64_MAX && n != UINT64_MAX && n > 0 && has(obj, "accessibilityElementAtIndex:")) {
         for (Size i = 0; i < n && !full(tree); i++)
             walk(tree, indexed(obj, "accessibilityElementAtIndex:", i), depth + 1);
+        return;
     }
-    walk_list(tree, get(obj, "accessibilityChildren"), depth + 1);
-    walk_list(tree, get(obj, "subviews"), depth + 1);
+    if (tree->kind == WebContent || !isa(obj, "UIView")) {
+        Id children = get(obj, "accessibilityChildren");
+        if (count(children) > 0) {
+            walk_list(tree, children, depth + 1);
+            return;
+        }
+    }
+    if (isa(obj, "UIView")) walk_list(tree, get(obj, "subviews"), depth + 1);
 }
 
 static bool cover_sheet(Id windows)
@@ -506,13 +538,13 @@ static unsigned task_state(Id state)
     return has(state, "taskState") ? SEND(unsigned char)(state, sel("taskState")) : 0;
 }
 
-static int foreground(Id app, bool preferred, Id *bundle)
+static int foreground(Id app, Id *bundle)
 {
     Id state = get(app, "processState");
     Id bid = text(app, "bundleIdentifier");
-    if (!bid || strstr(utf8(bid), "InputUI") || task_state(state) == 3) return 0;
-    if (!preferred && !flag(state, "isForeground") && !flag(get(app, "mainScene"), "isVisible"))
-        return 0;
+    const char *name = utf8(bid);
+    if (!state || !bid || !*name || ui_noise_token(name)) return 0;
+    if (!flag(state, "isForeground") || task_state(state) == 3) return 0;
     int pid = pid_field(state, "pid");
     if (!pid) pid = pid_field(app, "pid");
     if (pid > 0 && pid != getpid()) {
@@ -527,12 +559,12 @@ static int frontmost(Id app, Id *bundle)
     Id controller = get(cls("SBApplicationController"), "sharedInstanceIfExists");
     Id front = get(app, "_accessibilityFrontMostApplication");
     if (!front) front = get(controller, "_accessibilityFrontMostApplication");
-    int pid = foreground(front, true, bundle);
+    int pid = foreground(front, bundle);
     if (pid) return pid;
     Id apps = objects(get(controller, "runningApplications"));
     Size n = count(apps);
     for (Size i = 0; i < n; i++) {
-        pid = foreground(at(apps, i), false, bundle);
+        pid = foreground(at(apps, i), bundle);
         if (pid) break;
     }
     return pid;
@@ -550,47 +582,40 @@ static Id process_handle(int pid)
     return handle;
 }
 
-/* Prefer an explicit hosting relationship to a generic visibility grant. */
+/* Require an explicit UISceneHosting visibility endowment to host app. */
 static int visibility(Id state, int host)
 {
     const char *space = "com.apple.frontboard.visibility";
     Id infos = objects(get(state, "endowmentInfos"));
     Size n = count(infos);
-    char owner[48];
-    int len = snprintf(owner, sizeof(owner), "UIScene:%d", host);
-    bool hosted = false;
+    char pfx_p[48], pfx_s[48];
+    int lp = snprintf(pfx_p, sizeof(pfx_p), "UIScene:%d(", host);
+    int ls = snprintf(pfx_s, sizeof(pfx_s), "UIScene:%d/", host);
     for (Size i = 0; i < n; i++) {
         Id info = at(infos, i);
         if (strcmp(utf8(get(info, "endowmentNamespace")), space)) continue;
         const char *env = utf8(get(info, "environment"));
-        if (!strstr(env, "UISceneHosting")) continue;
-        hosted = true;
-        const char *match = strstr(env, owner);
-        if (match && len > 0 && (match[len] == '(' || match[len] == '/') && !strstr(env, "InputUI"))
-            return 2;
+        if (!strstr(env, "UISceneHosting") || ui_noise_token(env)) continue;
+        const char *m_p = lp > 0 ? strstr(env, pfx_p) : NULL;
+        const char *m_s = ls > 0 ? strstr(env, pfx_s) : NULL;
+        if (m_p || m_s) return 2;
     }
-    if (hosted) return 0;
-    Id spaces = get(state, "endowmentNamespaces");
-    return has(spaces, "containsObject:") &&
-        SEND(unsigned char, Id)(spaces, sel("containsObject:"), string(space));
+    return 0;
 }
 
 static int modal_pid(const Request *request, int host)
 {
-    int visible = 0;
     for (Size i = 0; i < request->count; i++) {
         int pid = request->candidates[i];
         if (pid == host || pid == getpid()) continue;
         Id handle = process_handle(pid);
         const char *name = utf8(get(handle, "name"));
-        if (strstr(name, "InputUI") || strstr(name, "WebContent")) continue;
+        if (strstr(name, "WebContent") || strstr(name, "WebKit") || ui_noise_token(name)) continue;
         Id state = get(handle, "currentState");
         if (task_state(state) != 4) continue;
-        int rank = visibility(state, host);
-        if (rank == 2) return pid;
-        if (rank && !visible) visible = pid;
+        if (visibility(state, host) == 2) return pid;
     }
-    return visible;
+    return 0;
 }
 
 static void metadata(Id dict, Kind kind, Id app, Id windows, const Request *request)
@@ -616,7 +641,7 @@ static void metadata(Id dict, Kind kind, Id app, Id windows, const Request *requ
 typedef struct { uint64_t storage[8]; } Mutex;
 typedef struct { uint64_t storage[6]; } Condition;
 static Mutex page_lock;
-static Id page, page_identity;
+static Id pages[MaxPages], page_identities[MaxPages], warm_pages[MaxPages];
 static Id (*store_weak)(Id *, Id);
 static Id (*load_retained)(Id *);
 static void (*release)(Id);
@@ -628,7 +653,12 @@ static Id page_init(Id self, Sel cmd)
     Id result = original_init(self, cmd);
     if (result) {
         pthread_mutex_lock(&page_lock);
-        page_identity = store_weak(&page, result);
+        for (int i = 0; i < MaxPages; i++) {
+            if (!page_identities[i]) {
+                page_identities[i] = store_weak(&pages[i], result);
+                break;
+            }
+        }
         pthread_mutex_unlock(&page_lock);
     }
     return result;
@@ -637,9 +667,12 @@ static Id page_init(Id self, Sel cmd)
 static void page_dealloc(Id self, Sel cmd)
 {
     pthread_mutex_lock(&page_lock);
-    if (page_identity == self) {
-        store_weak(&page, NULL);
-        page_identity = NULL;
+    for (int i = 0; i < MaxPages; i++) {
+        if (page_identities[i] == self) {
+            store_weak(&pages[i], NULL);
+            page_identities[i] = NULL;
+        }
+        if (warm_pages[i] == self) warm_pages[i] = NULL;
     }
     pthread_mutex_unlock(&page_lock);
     original_dealloc(self, cmd);
@@ -684,21 +717,60 @@ static bool install_page_hooks(void)
 
 static bool tracking;
 
+static bool warm_cold_pages(Tree *tree)
+{
+    if (!tracking) tracking = install_page_hooks();
+    if (!tracking) return false;
+    bool warmed = false;
+    for (int i = 0; i < MaxPages; i++) {
+        pthread_mutex_lock(&page_lock);
+        Id raw_id = page_identities[i];
+        Id root_page = raw_id ? load_retained(&pages[i]) : NULL;
+        bool known = false;
+        if (root_page) {
+            for (int k = 0; k < MaxPages; k++)
+                if (warm_pages[k] == raw_id) known = true;
+            if (!known) {
+                for (int k = 0; k < MaxPages; k++) {
+                    if (!warm_pages[k]) {
+                        warm_pages[k] = raw_id;
+                        break;
+                    }
+                }
+            }
+        }
+        pthread_mutex_unlock(&page_lock);
+        if (!root_page) continue;
+        if (!known) {
+            Id ax_root = get(root_page, "accessibilityRootObjectWrapper");
+            if (!ax_root) ax_root = root_page;
+            get(ax_root, "accessibilityChildren");
+            walk(tree, ax_root, 0);
+            warmed = true;
+        }
+        release(root_page);
+    }
+    return warmed;
+}
+
 static void walk_page(Tree *tree)
 {
     if (!tracking) tracking = install_page_hooks();
     if (!tracking) return;
-    pthread_mutex_lock(&page_lock);
-    Id root = load_retained(&page);
-    pthread_mutex_unlock(&page_lock);
-    if (!root) return;
-    /* Query children now so WebKit can initialize its lazy AX tree. */
-    get(root, "accessibilityChildren");
-    walk(tree, root, 0);
-    release(root);
+    for (int i = 0; i < MaxPages; i++) {
+        pthread_mutex_lock(&page_lock);
+        Id root_page = page_identities[i] ? load_retained(&pages[i]) : NULL;
+        pthread_mutex_unlock(&page_lock);
+        if (!root_page) continue;
+        Id ax_root = get(root_page, "accessibilityRootObjectWrapper");
+        if (!ax_root) ax_root = root_page;
+        get(ax_root, "accessibilityChildren");
+        walk(tree, ax_root, 0);
+        release(root_page);
+    }
 }
 
-static Packet snapshot(const Request *request)
+static Packet snapshot(const Request *request, bool can_defer, bool *deferred)
 {
     Id reply = dictionary();
     Kind kind = identify(reply);
@@ -718,6 +790,11 @@ static Packet snapshot(const Request *request)
     tree->kind = kind;
     Id app = NULL, windows = NULL;
     if (kind == WebContent) {
+        if (can_defer && deferred && warm_cold_pages(tree)) {
+            free(tree);
+            *deferred = true;
+            return (Packet){0};
+        }
         walk_page(tree);
     } else {
         app = get(cls("UIApplication"), "sharedApplication");
@@ -742,34 +819,6 @@ static struct {
     bool pending, complete;
 } slot;
 
-static void perform(void *context)
-{
-    (void)context;
-    pthread_mutex_lock(&slot.lock);
-    if (!slot.pending) {
-        pthread_mutex_unlock(&slot.lock);
-        return;
-    }
-    slot.pending = false;
-    uint64_t generation = slot.generation;
-    Request request = slot.request;
-    pthread_mutex_unlock(&slot.lock);
-
-    void *pool = pool_push();
-    Packet result = snapshot(&request);
-    pool_pop(pool);
-
-    pthread_mutex_lock(&slot.lock);
-    if (slot.generation == generation) {
-        slot.reply = result;
-        slot.complete = true;
-        pthread_cond_signal(&slot.changed);
-    } else {
-        free(result.bytes);
-    }
-    pthread_mutex_unlock(&slot.lock);
-}
-
 typedef struct {
     long version;
     void *info, *retain, *release, *description, *equal, *hash, *schedule, *cancel;
@@ -783,14 +832,74 @@ static struct {
     void *(*current_mode)(void *);
     void (*release)(void *);
     void (*async)(void *, void *, Callback);
+    void (*after)(uint64_t, void *, void *, Callback);
+    uint64_t (*dispatch_time_fn)(uint64_t, int64_t);
     void (*remove)(void *, void *, void *);
     void *modes;
 } main_thread;
+
+static void publish_reply(uint64_t generation, Packet result)
+{
+    pthread_mutex_lock(&slot.lock);
+    if (slot.generation == generation) {
+        slot.reply = result;
+        slot.complete = true;
+        pthread_cond_signal(&slot.changed);
+    } else {
+        free(result.bytes);
+    }
+    pthread_mutex_unlock(&slot.lock);
+}
+
+static void perform_deferred_web(void *context)
+{
+    uint64_t generation = (uint64_t)(uintptr_t)context;
+    pthread_mutex_lock(&slot.lock);
+    if (slot.generation != generation) {
+        pthread_mutex_unlock(&slot.lock);
+        return;
+    }
+    Request request = slot.request;
+    pthread_mutex_unlock(&slot.lock);
+    void *pool = pool_push();
+    Packet result = snapshot(&request, false, NULL);
+    pool_pop(pool);
+    publish_reply(generation, result);
+}
+
+static void perform(void *context)
+{
+    (void)context;
+    pthread_mutex_lock(&slot.lock);
+    if (!slot.pending) {
+        pthread_mutex_unlock(&slot.lock);
+        return;
+    }
+    slot.pending = false;
+    uint64_t generation = slot.generation;
+    Request request = slot.request;
+    pthread_mutex_unlock(&slot.lock);
+
+    bool can_defer = main_thread.after && main_thread.dispatch_time_fn && main_thread.queue;
+    bool deferred = false;
+    void *pool = pool_push();
+    Packet result = snapshot(&request, can_defer, &deferred);
+    pool_pop(pool);
+
+    if (deferred) {
+        uint64_t when = main_thread.dispatch_time_fn(0, 450000000LL);
+        main_thread.after(when, main_thread.queue, (void *)(uintptr_t)generation, perform_deferred_web);
+        return;
+    }
+    publish_reply(generation, result);
+}
 
 static void setup_main_thread(void)
 {
     main_thread.queue = SYMBOL("_dispatch_main_q");
     main_thread.async = SYMBOL("dispatch_async_f");
+    main_thread.after = SYMBOL("dispatch_after_f");
+    main_thread.dispatch_time_fn = SYMBOL("dispatch_time");
     void *(*main_loop)(void) = SYMBOL("CFRunLoopGetMain");
     void *(*create)(void *, long, SourceContext *) = SYMBOL("CFRunLoopSourceCreate");
     void (*add)(void *, void *, void *) = SYMBOL("CFRunLoopAddSource");
@@ -954,6 +1063,7 @@ static void *worker(void *arg)
 
 static bool excluded(const char *name)
 {
+    if (strstr(name, "WebContent")) return false;
     static const char *const skip[] = {
         "launchd_sim", "xpcproxy", "backboardd", "containermanagerd", "lsd",
         "installd", "mobileassetd", "nsurlsessiond", "securityd", "mediaplaybackd",
@@ -962,7 +1072,14 @@ static bool excluded(const char *name)
     };
     for (Size i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
         if (!strcmp(skip[i], name)) return true;
-    return false;
+    return ui_noise_token(name);
+}
+
+static void on_image_added(const void *mh, long slide)
+{
+    (void)mh;
+    (void)slide;
+    if (!tracking) tracking = install_page_hooks();
 }
 
 __attribute__((constructor))
@@ -979,7 +1096,13 @@ static void start_accessibility(void)
         !cls("UIApplication")) return;
     if (pthread_mutex_init(&slot.lock, NULL) || pthread_cond_init(&slot.changed, NULL) ||
         pthread_mutex_init(&page_lock, NULL)) return;
-    if (web) tracking = install_page_hooks();
+    if (web) {
+        tracking = install_page_hooks();
+        if (!tracking) {
+            void (*reg)(void (*)(const void *, long)) = SYMBOL("_dyld_register_func_for_add_image");
+            if (reg) reg(on_image_added);
+        }
+    }
     address.family = 1;
     address.length = (unsigned char)(n + 3);
     memcpy(address.path, path, n + 1);

@@ -639,3 +639,42 @@ fn simultaneous_captures_match_out_of_order_replies() -> Result<(), Box<dyn Erro
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn springboard_does_not_fall_back_to_unrelated_app() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("ax-unrelated")?;
+    let path = root.join("a11y.sock");
+    let mut cfg = base_cfg(&root, false);
+    cfg.a11y_socket = Some(path.clone());
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
+    let mut board_stream = guest_connection(&path, 1, "springboard")?;
+    let board_reader = BufReader::new(board_stream.try_clone()?);
+    let board = thread::spawn(move || -> std::io::Result<usize> {
+        let mut count = 0;
+        for line in board_reader.lines() {
+            let req: serde_json::Value = serde_json::from_str(&line?)?;
+            assert_eq!(req["candidate_pids"], serde_json::json!([99]));
+            count += 1;
+            let reply = serde_json::json!({
+                "op":"snapshot_reply","req_id":req.get("req_id"),"pid":1,
+                "screen_w":390.0,"screen_h":844.0,"scale":3.0,
+                "nodes":guest_nodes(1),"front_pid":2,"front_bundle":"test.missing"
+            });
+            writeln!(board_stream, "{reply}")?;
+        }
+        Ok(count)
+    });
+    let unrelated = mock_guest(&path, 99, "app")?;
+    wait_for_guests(addr, 2)?;
+    let (status, body) = http_req(addr, "GET", "/a11y/snapshot", &[], &[])?;
+    assert_eq!(status, 200);
+    let snap: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(snap["pid"], 1);
+    assert_eq!(snap["process"], "springboard");
+    handle.shutdown();
+    assert_eq!(board.join().map_err(|_| "board failed")??, 1);
+    assert_eq!(unrelated.join().map_err(|_| "unrelated failed")??, 0);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

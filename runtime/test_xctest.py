@@ -399,6 +399,49 @@ esac
             self.assertIn("--only-testing:S/t1", logged)
             self.assertIn("--only-testing:S/t2", logged)
 
+    def test_guest_command_preserves_class_when_target_matches_class(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="xsim-xct-sel-") as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            fw = dev_root / "Frameworks"
+            lib = dev_root / "usr/lib"
+            fw.mkdir(parents=True)
+            lib.mkdir(parents=True)
+            (dev_root / "xctest").write_text("", encoding="utf-8")
+            bundle = root / "SameNameTests.xctest"
+            bundle.mkdir()
+            dev = xctest_runner.SimulatorDevtools(runner=dev_root / "xctest", frameworks=[], libraries=[])
+            target = xctest_runner.XctestTarget(
+                target_name="SameNameTests",
+                framework="xctest",
+                test_host_path=Path("xctest"),
+                test_host_bundle_id=None,
+                test_bundle_path=bundle,
+                ui_target_app_path=None,
+                command_line_args=[],
+                env_vars={},
+                only_identifiers=["SameNameTests/testOne"],
+                skip_identifiers=["SameNameTests/testTwo"],
+            )
+            cmd, _copies = xctest_runner._guest_command(target, "SameNameTests/testOne", dev, root, {})
+            self.assertEqual(cmd[cmd.index("-XCTest") + 1], "SameNameTests/testOne")
+            self.assertEqual(cmd[cmd.index("-XCTestSkip") + 1], "SameNameTests/testTwo")
+            target_three = xctest_runner.XctestTarget(
+                target_name="AppTests",
+                framework="xctest",
+                test_host_path=Path("xctest"),
+                test_host_bundle_id=None,
+                test_bundle_path=bundle,
+                ui_target_app_path=None,
+                command_line_args=[],
+                env_vars={},
+                only_identifiers=["AppTests/SuiteA/testOne"],
+                skip_identifiers=["AppTests/SuiteB/testTwo"],
+            )
+            cmd3, _ = xctest_runner._guest_command(target_three, "AppTests/SuiteA/testOne", dev, root, {})
+            self.assertEqual(cmd3[cmd3.index("-XCTest") + 1], "SuiteA/testOne")
+            self.assertEqual(cmd3[cmd3.index("-XCTestSkip") + 1], "SuiteB/testTwo")
+
 
 if __name__ == "__main__":
     unittest.main()

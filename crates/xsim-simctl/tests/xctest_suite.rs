@@ -753,3 +753,96 @@ echo '{"kind":"event","payload":{"kind":"testCaseEnded","testID":"Suite/test"}}'
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+fn seed_fleet_lease(ctx: &SimctlContext, udid: &str, owner_kind: &str) -> PathBuf {
+    let leases_dir = ctx.paths.state_dir.join("fleet/leases");
+    assert!(fs::create_dir_all(&leases_dir).is_ok());
+    let lease_file = leases_dir.join(format!("{udid}.json"));
+    let pid = std::process::id();
+    let lease = serde_json::json!({
+        "version": 1,
+        "lease_id": "boot-lease-1",
+        "udid": udid,
+        "holder_id": format!("{owner_kind}-1111"),
+        "holder_pid": pid,
+        "holder_start_ticks": 1,
+        "owner_kind": owner_kind,
+        "reset_policy": "warm",
+        "acquired_unix_ms": 1,
+        "expires_unix_ms": u64::MAX / 2
+    });
+    assert!(fs::write(&lease_file, lease.to_string()).is_ok());
+    lease_file
+}
+
+#[test]
+fn xctest_explicit_booted_device_reuses_active_simctl_lease_and_blocks_xctest_lease() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = fresh_temp_dir("simctl-lease");
+    let ctx = make_ctx(&root);
+    let d1 = "11111111-1111-4111-8111-111111111111";
+    seed_pool_devices(&ctx, d1, "22222222-2222-4222-8222-222222222222");
+    let lease_file = seed_fleet_lease(&ctx, d1, "simctl");
+
+    let xcr = root.join("same.xctestrun");
+    let xml = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<plist version=\"1.0\"><dict>",
+        "<key>SameTests</key><dict><key>BlueprintName</key><string>SameTests</string>",
+        "<key>TestHostPath</key><string>xctest</string>",
+        "<key>TestBundlePath</key><string>__TESTROOT__/SameTests.xctest</string>",
+        "<key>OnlyTestIdentifiers</key><array><string>SameTests/testAlpha</string></array>",
+        "</dict></dict></plist>"
+    );
+    assert!(fs::write(&xcr, xml).is_ok());
+    let stub = root.join("stub");
+    let log = root.join("argv.log");
+    assert!(
+        fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\necho \"Test Case '-[SameTests testAlpha]' passed (0.01 seconds).\"\n",
+                log.display()
+            ),
+        )
+        .is_ok()
+    );
+    assert!(fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).is_ok());
+
+    let run = run_cmd(
+        &ctx,
+        &[
+            "xctest",
+            "run",
+            d1,
+            "--xctestrun",
+            &xcr.display().to_string(),
+            "--xsim-bin",
+            &stub.display().to_string(),
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, EXIT_OK, "{}", run.stderr);
+    assert!(lease_file.is_file(), "simctl lease must remain intact");
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("--only-testing:SameTests/testAlpha")
+    );
+
+    seed_fleet_lease(&ctx, d1, "xctest");
+    let blocked = run_cmd(
+        &ctx,
+        &[
+            "xctest",
+            "run",
+            d1,
+            "--xctestrun",
+            &xcr.display().to_string(),
+            "--xsim-bin",
+            &stub.display().to_string(),
+        ],
+    );
+    assert_ne!(blocked.exit_code, EXIT_OK);
+    assert!(fs::remove_dir_all(root).is_ok());
+}

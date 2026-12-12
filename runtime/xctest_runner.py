@@ -254,12 +254,19 @@ def _guest_command(
     copies.extend((fw, TOOLS / "Frameworks" / fw.name) for fw in dev.frameworks)
     copies.extend((lib, TOOLS / "usr/lib" / lib.name) for lib in dev.libraries)
     guest_bundle = TESTS / bundle.name
+    def _strip_target_prefix(raw_id: str) -> str:
+        prefix = f"{target.target_name}/"
+        if not raw_id.startswith(prefix):
+            return raw_id
+        rest = raw_id[len(prefix) :]
+        return rest if ("/" in rest or not rest.startswith("test")) else raw_id
+
     only = (
         []
         if ident in (target.target_name, f"{target.target_name}/AllTests/run")
-        else [ident.removeprefix(f"{target.target_name}/")]
+        else [_strip_target_prefix(ident)]
     )
-    skip = [s.removeprefix(f"{target.target_name}/") for s in target.skip_identifiers]
+    skip = [_strip_target_prefix(s) for s in target.skip_identifiers]
     hosted = host.suffix == ".app"
     guest_host = TESTS / host.name if hosted else TOOLS / "xctest"
     args = list(target.command_line_args)

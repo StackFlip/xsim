@@ -977,9 +977,17 @@ fn exec_run(
     let cases = expand_plan_cases(&plan, only_testing, skip_testing);
     let shard_plans = build_test_shards(&cases, &udids, true);
     let run_id = format!("run-{}", now_unix_ms());
-    let leases = match acquire_xctest_shard_leases(&ctx.paths, &run_id, &udids, 60_000, "warm") {
-        Ok(l) => l,
-        Err(err) => return SimctlOutcome::err(1, err),
+    let reuse_simctl = device_or_pool != "pool"
+        && udids
+            .iter()
+            .all(|u| holds_active_simctl_lease(&ctx.paths, u));
+    let leases = if reuse_simctl {
+        Vec::new()
+    } else {
+        match acquire_xctest_shard_leases(&ctx.paths, &run_id, &udids, 60_000, "warm") {
+            Ok(l) => l,
+            Err(err) => return SimctlOutcome::err(1, err),
+        }
     };
     if !dry_run {
         for target in &mut plan.targets {
@@ -1484,7 +1492,7 @@ fn guest_command(
         return Err(format!("Missing .xctest bundle {}", bundle.display()));
     }
     let prefix = format!("{}/", target.target_name);
-    let filter = |id: &str| id.strip_prefix(&prefix).unwrap_or(id).to_owned();
+    let filter = |id: &str| xctest_selector(&prefix, id);
     let mut only = Vec::new();
     if ident != target.target_name && ident != format!("{prefix}AllTests/run") {
         only.push(filter(ident));
@@ -1518,6 +1526,15 @@ fn guest_command(
     }
     guest_environment(cmd, target, &guest_host);
     Ok(())
+}
+
+fn xctest_selector(prefix: &str, ident: &str) -> String {
+    if let Some(rest) = ident.strip_prefix(prefix)
+        && (rest.contains('/') || !rest.starts_with("test"))
+    {
+        return rest.to_owned();
+    }
+    ident.to_owned()
 }
 
 fn guest_environment(cmd: &mut Command, target: &XctestTargetPlan, guest_host: &str) {
@@ -2390,6 +2407,23 @@ fn proc_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}/stat")).is_file()
 }
 
+fn holds_active_simctl_lease(paths: &XsimPaths, udid: &str) -> bool {
+    let json_path = paths
+        .state_dir
+        .join("fleet")
+        .join("leases")
+        .join(format!("{udid}.json"));
+    let Ok(raw) = fs::read_to_string(&json_path) else {
+        return false;
+    };
+    let Ok(lease) = serde_json::from_str::<FleetDeviceLease>(&raw) else {
+        return false;
+    };
+    lease.owner_kind == "simctl"
+        && lease.expires_unix_ms > now_unix_ms()
+        && proc_alive(lease.holder_pid)
+}
+
 /// Parse mixed `XCTest` stdout lines (`Test Case '...' passed/failed`) and Swift Testing
 /// JSON event lines into [`TestCaseOutcome`] records.
 #[must_use]
@@ -3249,5 +3283,14 @@ mod tests {
                 format!("{GUEST_TMP}/xsim-tests/My Tests.xctest")
             ]
         );
+        assert_eq!(
+            xctest_selector("SameTests/", "SameTests/testPassMath"),
+            "SameTests/testPassMath"
+        );
+        assert_eq!(
+            xctest_selector("AppTests/", "AppTests/SuiteA/testPass"),
+            "SuiteA/testPass"
+        );
+        assert_eq!(xctest_selector("AppTests/", "AppTests/SuiteA"), "SuiteA");
     }
 }

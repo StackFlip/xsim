@@ -57,6 +57,8 @@ struct Reply {
     #[serde(default)]
     front_pid: u32,
     #[serde(default)]
+    front_bundle: Option<String>,
+    #[serde(default)]
     modal_pid: u32,
     #[serde(default)]
     webviews: Vec<WebView>,
@@ -366,7 +368,14 @@ impl<'a> Capture<'a> {
         if home.front_pid == 0 || home.front_pid == board.0.pid {
             return Ok((board.0, home));
         }
-        let Some(app) = by_pid(home.front_pid).or(latest_app) else {
+        let app = by_pid(home.front_pid).or_else(|| {
+            let bundle = home.front_bundle.as_deref()?;
+            self.guests
+                .iter()
+                .copied()
+                .find(|(h, _)| h.kind == Kind::App && h.bundle_id.as_deref() == Some(bundle))
+        });
+        let Some(app) = app else {
             return Ok((board.0, home));
         };
         let mut reply = self.query(app, &[])?;
@@ -382,22 +391,40 @@ impl<'a> Capture<'a> {
     }
 
     fn append_web_nodes(&self, reply: &mut Reply) {
+        let mut extra = Vec::new();
         for view in &reply.webviews {
-            let Some(web) = self
+            self.append_view_web_nodes(view, &mut extra);
+        }
+        reply.nodes.extend(extra);
+    }
+
+    fn append_view_web_nodes(&self, view: &WebView, out: &mut Vec<Node>) {
+        let exact = self
+            .guests
+            .iter()
+            .copied()
+            .find(|(h, _)| h.kind == Kind::WebContent && h.pid == view.web_pid);
+        let fallback;
+        let web_clients: &[Guest<'a>] = if let Some(ref guest) = exact {
+            std::slice::from_ref(guest)
+        } else {
+            fallback = self
                 .guests
                 .iter()
                 .copied()
-                .find(|(h, _)| h.kind == Kind::WebContent && h.pid == view.web_pid)
-            else {
+                .filter(|(h, _)| h.kind == Kind::WebContent)
+                .collect::<Vec<_>>();
+            &fallback
+        };
+        for &web in web_clients {
+            let Ok(content) = self.query(web, &[]) else {
                 continue;
             };
-            if let Ok(content) = self.query(web, &[]) {
-                reply
-                    .nodes
-                    .extend(content.nodes.into_iter().filter_map(|mut node| {
-                        node.rect = node.rect.intersection(view.rect)?;
-                        Some(node)
-                    }));
+            for mut node in content.nodes {
+                if let Some(clipped) = node.rect.intersection(view.rect) {
+                    node.rect = clipped;
+                    out.push(node);
+                }
             }
         }
     }

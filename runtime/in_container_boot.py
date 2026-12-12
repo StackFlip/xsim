@@ -399,6 +399,10 @@ def ensure_device_data(data_dir: Path) -> None:
             "com.apple.assistant.backedup.plist",
             {"Session Language": "en-US"},
         ),
+        (
+            "com.apple.Accessibility.plist",
+            {"ApplicationAccessibilityEnabled": True, "AccessibilityEnabled": True},
+        ),
     )
     for filename, payload in assistant_plists:
         plist_path = prefs_dir / filename

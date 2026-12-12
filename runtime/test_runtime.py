@@ -1831,6 +1831,11 @@ class RuntimeUnitTests(unittest.TestCase):
             in_container_boot.ensure_device_data(data)
             self.assertEqual(stat.S_IMODE(lsd.stat().st_mode), 0o755)
             self.assertEqual(stat.S_IMODE((data / "var/db").stat().st_mode) & 0o755, 0o755)
+            ax_plist = data / "Library/Preferences/com.apple.Accessibility.plist"
+            self.assertTrue(ax_plist.is_file())
+            ax = plistlib.loads(ax_plist.read_bytes())
+            self.assertIs(ax["ApplicationAccessibilityEnabled"], True)
+            self.assertIs(ax["AccessibilityEnabled"], True)
 
     def test_adhoc_codesign_emits_slot7_der_entitlements_and_hashes(self) -> None:
         # Minimal thin x86_64 Mach-O with __TEXT + __LINKEDIT and header room for LC_CODE_SIGNATURE
