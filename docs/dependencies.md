@@ -17,7 +17,7 @@ Keep the transitive tree minimal and respect crate-level license boundaries
 | `libc` `=0.2.191` | `xsim-viewer`, `xsim-gpud`, `xsim-serve` (Stage G) | `MIT OR Apache-2.0` | Linux POSIX FD / `dma-buf` / `dlopen` ABI types (`#[forbid(unsafe_code)]` preserved outside isolated FFI modules). |
 | `serde` `=1.0.229` (`derive`) | `xsim-core`, `xsim-simctl`, `xsim-runtime`, `xsim-serve`, `xsim-viewer`, `xsim-gpud`, `xsim-cli` | `MIT OR Apache-2.0` | Structured serialization for `pins/*.toml`, `adapters/MANIFEST.toml`, `simctl --json`, refusal ledger, and config structs. |
 | `serde_json` `=1.0.154` | `xsim-simctl`, `xsim-runtime`, `xsim-serve`, `xsim-viewer`, `xsim-cli` | `MIT OR Apache-2.0` | Deterministic JSON parsing and output matching macOS `xcrun simctl` schemas and HTTP/MCP APIs. |
-| `sha2` `=0.10.9` (`std`) | `xsim-core`, `xsim-serve` (Stage G) | `MIT OR Apache-2.0` | Pure-Rust streaming SHA-256 verification for `adapters/MANIFEST.toml`, staged container artifacts, and RFC 6455 / OAuth2 tokens. |
+| `sha2` `=0.10.9` (`std`) | `xsim-core`, `xsim-serve`, `xsim-simctl` | `MIT OR Apache-2.0` | Pure-Rust SHA-256 for ad-hoc Mach-O signatures, `adapters/MANIFEST.toml`, staged container artifacts, and RFC 6455 / OAuth2 tokens. |
 | `toml` `=1.1.2` | `xsim-core` | `MIT OR Apache-2.0` | Reading and validating [`pins/forks.toml`](../pins/forks.toml), [`pins/oci.toml`](../pins/oci.toml), and [`adapters/MANIFEST.toml`](../adapters/MANIFEST.toml). |
 | `rustix` `=1.1.6` | `xsim-runtime` (Stage G) | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | Safe Linux cgroup/flock/process supervision without `unsafe` in `xsim-runtime`. |
 | `libloading` `=0.8.9` | `xsim-serve` (Stage G) | `ISC` | Runtime `dlopen` of optional system video/audio codecs (`NVENC`/`VA-API`/`OpenH264`, `libjpeg.so.8`, `libopus.so.0`) isolated inside `codec_ffi/`. |
@@ -29,13 +29,15 @@ Keep the transitive tree minimal and respect crate-level license boundaries
 | `metal2vulkan` + `metal2vulkan-runtime` | git rev `d8735b75f08b42544c610bf86999dafd00c3c54d` | Metal-on-Vulkan translation inside isolated `xsim-gpud` process over Unix domain socket + `dma-buf`/`memfd` FD IPC (`ADR-0001`). |
 | `ash` | `0.38` (`std`) | Vulkan 1.3 command buffer submission & `dma-buf` memory export inside `xsim-gpud`. |
 
-## Accessibility Technical Reference
+## Technical References
 
 StackFlip consulted [Developing-Gamer/agent-sim](https://github.com/Developing-Gamer/agent-sim)
-(`Apache-2.0`) solely for design notes on iOS accessibility tree edge cases in
+(`Apache-2.0`) for design notes on iOS accessibility tree edge cases in
 UIKit, SpringBoard and WebKit. The xsim accessibility implementation is original
 StackFlip code under `MIT OR Apache-2.0`. No code, CLI conventions or file
 conventions were copied.
+
+StackFlip also consulted `agent-sim` (`Apache-2.0`) for `.ipa` Mach-O simulator platform retagging concepts.
 
 ## Adapter & Container Source Provenance Rule (Stage H)
 

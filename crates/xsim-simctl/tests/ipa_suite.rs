@@ -1,0 +1,484 @@
+//! Unencrypted install fixtures use synthetic headers and payloads only.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use plist::Value;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use xsim_core::env::XsimPaths;
+use xsim_runtime::ContainerEngine;
+use xsim_simctl::execute::{SimctlContext, execute_simctl};
+use xsim_simctl::ipa::{TargetArch, prepare_install_app, target_arch};
+use xsim_simctl::parse_simctl_args;
+use xsim_simctl::store::{
+    DeviceSet, StoredDevice, device_layout, generate_uuid_v4_upper, save_device_set,
+};
+
+const X86: u32 = 0x0100_0007;
+const ARM: u32 = 0x0100_000c;
+const BUILD: usize = 32 + 72 + 72;
+const CRYPT: usize = BUILD + 24;
+const SIGN: usize = CRYPT + 24;
+const TEXT_SIZE: usize = 4096;
+const CODE_SIZE: usize = TEXT_SIZE + 128;
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    #[expect(clippy::disallowed_methods, reason = "isolated offline fixture root")]
+    fn new() -> Self {
+        let path =
+            std::env::temp_dir().join(format!("xsim-ipa-{}", generate_uuid_v4_upper().unwrap()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn app(&self, image: &[u8], platform: &str) -> PathBuf {
+        let app = self.0.join("Payload/Sample.app");
+        fs::create_dir_all(&app).unwrap();
+        let info = format!(
+            r"<plist version='1.0'><dict>
+        <key>CFBundleIdentifier</key><string>dev.test.Sample</string>
+        <key>CFBundleExecutable</key><string>Sample</string>
+        <key>CFBundleSupportedPlatforms</key><array><string>{platform}</string></array>
+        <key>DTPlatformName</key><string>{}</string></dict></plist>",
+            platform.to_ascii_lowercase()
+        );
+        fs::write(app.join("Info.plist"), info).unwrap();
+        let exe = app.join("Sample");
+        fs::write(&exe, image).unwrap();
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+        app
+    }
+
+    fn archive(&self, kind: &str, extra: &str) -> PathBuf {
+        let path = self.0.join(format!("sample.{kind}"));
+        let script = r"
+import pathlib, stat, sys, tarfile, zipfile
+name, kind, extra = sys.argv[1:]
+source = pathlib.Path('Payload')
+if kind in ('ipa', 'zip'):
+    with zipfile.ZipFile(name, 'w') as z:
+        for path in source.rglob('*'):
+            z.write(path)
+        z.writestr('__MACOSX/Other.app/resource', b'')
+        if extra == 'link':
+            item = zipfile.ZipInfo('Payload/Sample.app/link')
+            item.external_attr = (stat.S_IFLNK | 0o777) << 16
+            z.writestr(item, b'../../outside')
+        elif extra:
+            z.writestr(extra, b'')
+else:
+    with tarfile.open(name, 'w' if kind == 'tar' else 'w:gz') as t:
+        t.add(source)
+        if extra == 'link':
+            item = tarfile.TarInfo('Payload/Sample.app/link')
+            item.type, item.linkname = tarfile.SYMTYPE, '../../outside'
+            t.addfile(item)
+        elif extra:
+            t.addfile(tarfile.TarInfo(extra))
+";
+        let output = Command::new("python3")
+            .args(["-I", "-c", script])
+            .arg(&path)
+            .args([kind, extra])
+            .current_dir(&self.0)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        path
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn write32(bytes: &mut [u8], offset: usize, word: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+}
+
+fn le(bytes: &[u8], pos: usize) -> u32 {
+    u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap())
+}
+
+fn be(bytes: &[u8], pos: usize) -> u32 {
+    u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap())
+}
+
+fn macho(cpu: u32, platform: u32, signed: bool) -> Vec<u8> {
+    let mut bytes = vec![0; CODE_SIZE];
+    let commands = if signed { 5 } else { 4 };
+    let size = if signed { SIGN + 16 } else { SIGN };
+    for (pos, value) in [
+        (0, 0xfeed_facf),
+        (4, cpu),
+        (12, 2),
+        (16, commands),
+        (20, u32::try_from(size - 32).unwrap()),
+        (32, 0x19),
+        (36, 72),
+        (32 + 48, 4096),
+        (104, 0x19),
+        (108, 72),
+        (104 + 40, 4096),
+        (104 + 48, 128),
+        (BUILD, 0x32),
+        (BUILD + 4, 24),
+        (BUILD + 8, platform),
+        (CRYPT, 0x2c),
+        (CRYPT + 4, 24),
+    ] {
+        write32(&mut bytes, pos, value);
+    }
+    bytes[40..46].copy_from_slice(b"__TEXT");
+    bytes[112..122].copy_from_slice(b"__LINKEDIT");
+    bytes[1024..CODE_SIZE].fill(0x5a);
+    if signed {
+        write32(&mut bytes, SIGN, 0x1d);
+        write32(&mut bytes, SIGN + 4, 16);
+        write32(&mut bytes, SIGN + 8, u32::try_from(CODE_SIZE).unwrap());
+        write32(&mut bytes, SIGN + 12, 256);
+        bytes.extend_from_slice(&[0xaa; 256]);
+    }
+    bytes
+}
+
+fn fat(wide: bool, cpus: &[u32]) -> Vec<u8> {
+    let magic: u32 = if wide { 0xcafe_babf } else { 0xcafe_babe };
+    let mut bytes = magic.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&u32::try_from(cpus.len()).unwrap().to_be_bytes());
+    for (i, cpu) in cpus.iter().enumerate() {
+        bytes.extend_from_slice(&cpu.to_be_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        for value in [4096 + i * CODE_SIZE, CODE_SIZE] {
+            if wide {
+                bytes.extend_from_slice(&u64::try_from(value).unwrap().to_be_bytes());
+            } else {
+                bytes.extend_from_slice(&u32::try_from(value).unwrap().to_be_bytes());
+            }
+        }
+        bytes.extend_from_slice(&[0; 4]);
+        if wide {
+            bytes.extend_from_slice(&[0; 4]);
+        }
+    }
+    bytes.resize(4096, 0);
+    for cpu in cpus {
+        bytes.extend(macho(*cpu, 7, false));
+    }
+    bytes
+}
+
+fn verify_signature(bytes: &[u8], cpu: u32) {
+    assert_eq!(le(bytes, 0), 0xfeed_facf);
+    assert_eq!(le(bytes, 4), cpu);
+    assert_eq!(le(bytes, BUILD + 8), 7);
+    assert_eq!(le(bytes, 16), 5);
+    assert_eq!(le(bytes, 20) as usize, SIGN + 16 - 32);
+    assert_eq!(le(bytes, SIGN), 0x1d);
+    assert_eq!(le(bytes, SIGN + 4), 16);
+    let limit = le(bytes, SIGN + 8) as usize;
+    assert_eq!(limit, CODE_SIZE);
+    let blob = &bytes[limit..];
+    assert_eq!(le(bytes, SIGN + 12) as usize, blob.len());
+    assert_eq!(le(bytes, 104 + 48) as usize, bytes.len() - TEXT_SIZE);
+    assert_eq!(le(bytes, 104 + 32), if cpu == ARM { 16_384 } else { 4096 });
+    assert_eq!(be(blob, 0), 0xfade_0cc0);
+    assert_eq!((be(blob, 8), be(blob, 12), be(blob, 16)), (1, 0, 20));
+    let cd = &blob[20..be(blob, 4) as usize];
+    assert_eq!(be(cd, 0), 0xfade_0c02);
+    assert_eq!(be(cd, 4) as usize, cd.len());
+    assert_eq!(be(cd, 8), 0x20400);
+    assert_eq!(be(cd, 12), 0x20002);
+    assert_eq!(be(cd, 20), 112);
+    assert_eq!(be(cd, 28), 2);
+    assert_eq!(be(cd, 32) as usize, limit);
+    assert_eq!(&cd[36..40], &[32, 2, 0, 12]);
+    assert_eq!(be(cd, 60) as usize, limit);
+    assert_eq!(be(cd, 76), 4096);
+    assert_eq!(be(cd, 84), 1);
+    let hashes = &cd[be(cd, 16) as usize..];
+    assert_eq!(hashes.len(), 64);
+    for (slot, page) in bytes[..limit].chunks(4096).enumerate() {
+        assert_eq!(
+            &hashes[slot * 32..slot * 32 + 32],
+            &Sha256::digest(page)[..]
+        );
+    }
+}
+
+fn verify_plist(path: &Path) {
+    let info = Value::from_file(path.join("Info.plist")).unwrap();
+    let dict = info.as_dictionary().unwrap();
+    assert_eq!(
+        dict["CFBundleSupportedPlatforms"].as_array().unwrap()[0].as_string(),
+        Some("iPhoneSimulator")
+    );
+    assert_eq!(dict["DTPlatformName"].as_string(), Some("iphonesimulator"));
+    assert_eq!(
+        dict["CFBundleIdentifier"].as_string(),
+        Some("dev.test.Sample")
+    );
+}
+
+#[test]
+fn retags_ipa_and_refreshes_signed_and_unsigned_images_on_both_cpus() {
+    for (arch, cpu) in [(TargetArch::Arm64, ARM), (TargetArch::X86_64, X86)] {
+        let fixture = Fixture::new();
+        let app = fixture.app(&macho(cpu, 2, true), "iPhoneOS");
+        let plugin = app.join("PlugIns/Small.appex");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::copy(app.join("Info.plist"), plugin.join("Info.plist")).unwrap();
+        fs::write(plugin.join("Small"), macho(cpu, 2, false)).unwrap();
+        let archive = fixture.archive("ipa", "");
+        let original = fs::read(&archive).unwrap();
+        let prepared = prepare_install_app(&archive, arch).unwrap();
+        let staged = prepared.app_path().to_owned();
+        let nested = staged.join("PlugIns/Small.appex");
+        verify_signature(&fs::read(staged.join("Sample")).unwrap(), cpu);
+        verify_signature(&fs::read(nested.join("Small")).unwrap(), cpu);
+        verify_plist(&staged);
+        verify_plist(&nested);
+        assert_ne!(
+            staged
+                .join("Sample")
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+        drop(prepared);
+        assert!(!staged.exists());
+        assert_eq!(fs::read(archive).unwrap(), original);
+    }
+}
+
+#[test]
+fn raw_device_app_changes_only_in_private_staging() {
+    let fixture = Fixture::new();
+    let image = macho(ARM, 2, false);
+    let app = fixture.app(&image, "iPhoneOS");
+    let original_info = fs::read(app.join("Info.plist")).unwrap();
+    let prepared = prepare_install_app(&app, TargetArch::Arm64).unwrap();
+    let staged = prepared.app_path().to_path_buf();
+    assert_ne!(staged, app);
+    verify_signature(&fs::read(staged.join("Sample")).unwrap(), ARM);
+    verify_plist(&staged);
+    drop(prepared);
+    assert!(!staged.exists());
+    assert_eq!(fs::read(app.join("Info.plist")).unwrap(), original_info);
+    assert_eq!(fs::read(app.join("Sample")).unwrap(), image);
+}
+
+#[test]
+fn simulator_and_java_resources_pass_through_without_copy() {
+    let fixture = Fixture::new();
+    let image = macho(X86, 7, true);
+    let app = fixture.app(&image, "iPhoneSimulator");
+    fs::write(app.join("A.class"), b"\xca\xfe\xba\xbe\0\0\0=java").unwrap();
+    let prepared = prepare_install_app(&app, TargetArch::X86_64).unwrap();
+    assert_eq!(prepared.app_path(), app);
+    assert_eq!(fs::read(app.join("Sample")).unwrap(), image);
+    for kind in ["zip", "tar", "tgz", "tar.gz"] {
+        let archive = fixture.archive(kind, "");
+        let staged = prepare_install_app(&archive, TargetArch::X86_64).unwrap();
+        assert_eq!(fs::read(staged.app_path().join("Sample")).unwrap(), image);
+    }
+}
+
+#[test]
+fn thins_both_universal_formats_and_signs_simulator_slices() {
+    for wide in [false, true] {
+        let fixture = Fixture::new();
+        let original = fat(wide, &[X86, ARM]);
+        let app = fixture.app(&original, "iPhoneSimulator");
+        for (arch, cpu) in [(TargetArch::Arm64, ARM), (TargetArch::X86_64, X86)] {
+            let prepared = prepare_install_app(&app, arch).unwrap();
+            verify_signature(&fs::read(prepared.app_path().join("Sample")).unwrap(), cpu);
+            assert_eq!(fs::read(app.join("Sample")).unwrap(), original);
+        }
+    }
+}
+
+#[test]
+fn reports_missing_architecture_for_thin_and_fat_binaries() {
+    for image in [macho(ARM, 2, false), fat(false, &[ARM]), fat(true, &[ARM])] {
+        let fixture = Fixture::new();
+        let app = fixture.app(&image, "iPhoneOS");
+        let err = prepare_install_app(&app, TargetArch::X86_64)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("found arm64, expected x86_64"), "{err}");
+    }
+}
+
+#[test]
+fn refuses_fairplay_for_both_commands_without_mutation() {
+    for command in [0x21, 0x2c] {
+        let fixture = Fixture::new();
+        let mut image = macho(X86, 2, false);
+        write32(&mut image, CRYPT, command);
+        write32(&mut image, CRYPT + 16, 1);
+        let app = fixture.app(&image, "iPhoneOS");
+        let err = prepare_install_app(&app, TargetArch::X86_64)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("FairPlay") && err.contains("unencrypted"),
+            "{err}"
+        );
+        assert_eq!(fs::read(app.join("Sample")).unwrap(), image);
+    }
+}
+
+#[test]
+fn refuses_legacy_foreign_and_malformed_images() {
+    let fixture = Fixture::new();
+    for (offset, value, message) in [
+        (BUILD, 0x25, "predates LC_BUILD_VERSION"),
+        (BUILD + 8, 1, "platform 1"),
+        (BUILD + 4, 8, "LC_BUILD_VERSION"),
+        (CRYPT + 4, 8, "truncated"),
+        (CRYPT + 4, u32::MAX, "load command"),
+        (20, u32::MAX, "truncated"),
+        (SIGN, 0x5555, "header padding"),
+    ] {
+        let mut image = macho(X86, 2, false);
+        write32(&mut image, offset, value);
+        let app = fixture.app(&image, "iPhoneOS");
+        let err = prepare_install_app(&app, TargetArch::X86_64)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(message), "{err}");
+    }
+    let mut image = fat(true, &[ARM]);
+    image[16..24].fill(0xff);
+    let app = fixture.app(&image, "iPhoneOS");
+    assert!(prepare_install_app(&app, TargetArch::Arm64).is_err());
+}
+
+#[test]
+fn rejects_unsafe_members_before_extraction_and_requires_one_app() {
+    let fixture = Fixture::new();
+    let app = fixture.app(&macho(X86, 7, false), "iPhoneSimulator");
+    for kind in ["zip", "tar"] {
+        for entry in ["../outside", "folder/../../outside", "/outside", "link"] {
+            let archive = fixture.archive(kind, entry);
+            let err = prepare_install_app(&archive, TargetArch::X86_64)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("unsafe archive entry"), "{err}");
+        }
+        let archive = fixture.archive(kind, "Extra.app/file");
+        let err = prepare_install_app(&archive, TargetArch::X86_64)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("multiple .app"), "{err}");
+    }
+    fs::remove_dir_all(app).unwrap();
+    let archive = fixture.archive("zip", "file");
+    let err = prepare_install_app(&archive, TargetArch::X86_64)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no .app"), "{err}");
+}
+
+fn offline_device(fixture: &Fixture, cpu: u32) -> (SimctlContext, String) {
+    let paths = XsimPaths {
+        apple_store: fixture.0.join("apple"),
+        runtimes_dir: fixture.0.join("runtimes"),
+        state_dir: fixture.0.join("state"),
+    };
+    let runtime = paths.runtimes_dir.join("RuntimeRoot");
+    fs::create_dir_all(runtime.join("sbin")).unwrap();
+    fs::write(runtime.join("sbin/launchd_sim"), macho(cpu, 7, false)).unwrap();
+    let manifest = json!({
+        "schema":"xsim-prepared-runtime-v1","engine":"podman","image":"fixture",
+        "runtime_root": runtime, "runtime_version":"26.5","runtime_build":"23F77",
+        "coresim":{"coresim_root":runtime,"device_type_name":"iPhone 17e"},
+        "catalog":{"catalog_sha256":"","entitlements_sha256":""},
+        "overlay":{"overlay_dir":runtime}
+    });
+    fs::write(
+        paths.runtimes_dir.join("prepared-manifest.json"),
+        manifest.to_string(),
+    )
+    .unwrap();
+    let udid = generate_uuid_v4_upper().unwrap();
+    let dev = StoredDevice {
+        udid: udid.clone(),
+        name: "Phone".into(),
+        device_type_identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17e".into(),
+        runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".into(),
+        created_at_epoch_s: 1,
+        last_booted_at: None,
+    };
+    save_device_set(
+        &paths,
+        &DeviceSet {
+            devices: vec![dev],
+            ..DeviceSet::default()
+        },
+    )
+    .unwrap();
+    let ctx = SimctlContext {
+        paths,
+        engine: ContainerEngine::Docker,
+        env_vars: BTreeMap::new(),
+        stdin_bytes: None,
+    };
+    (ctx, udid)
+}
+
+#[test]
+fn offline_install_uses_discovered_runtime_and_copies_prepared_ipa() {
+    let fixture = Fixture::new();
+    let cpu = match target_arch(None) {
+        TargetArch::Arm64 => X86,
+        TargetArch::X86_64 => ARM,
+    };
+    fixture.app(&macho(cpu, 2, true), "iPhoneOS");
+    let archive = fixture.archive("ipa", "");
+    let (ctx, udid) = offline_device(&fixture, cpu);
+    let data = device_layout(&ctx.paths, &udid).data_dir;
+    let cmd = parse_simctl_args(&["install".into(), udid, archive.display().to_string()]).unwrap();
+    let result = execute_simctl(&cmd, &ctx);
+    assert_eq!(result.exit_code, 0, "{}", result.stderr);
+    assert_eq!(result.stdout, "");
+    let mut containers = fs::read_dir(data.join("Containers/Bundle/Application")).unwrap();
+    let app = containers
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("Sample.app");
+    assert!(containers.next().is_none());
+    verify_plist(&app);
+    verify_signature(&fs::read(app.join("Sample")).unwrap(), cpu);
+
+    // A refusal must leave the previous installation intact and stdout clean.
+    let mut encrypted = macho(cpu, 2, true);
+    write32(&mut encrypted, CRYPT + 16, 1);
+    fixture.app(&encrypted, "iPhoneOS");
+    fixture.archive("ipa", "");
+    let result = execute_simctl(&cmd, &ctx);
+    assert_eq!(result.exit_code, 1);
+    assert_eq!(result.stdout, "");
+    assert!(result.stderr.contains("FairPlay"));
+    verify_signature(&fs::read(app.join("Sample")).unwrap(), cpu);
+}

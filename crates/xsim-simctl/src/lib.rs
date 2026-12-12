@@ -8,6 +8,7 @@ pub(crate) mod dev_ops;
 pub mod execute;
 pub mod extra_cmds;
 pub mod gdb_stub;
+pub mod ipa;
 pub mod net_mock;
 pub mod parse_dev;
 pub mod profiler;
