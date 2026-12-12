@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import json
+import os
 import plistlib
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
 from runtime import xctest_runner
 
@@ -15,6 +18,205 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class XctestRunnerTests(unittest.TestCase):
+    def test_zero_events_and_crashed_runner_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "t.xctestrun"
+            plan.write_bytes(plistlib.dumps({"T": {"TestBundlePath": "T.xctest"}}))
+            stub = root / "stub"
+            for script, name in [
+                ("exit 0", "__zero_events__"),
+                ("echo 'Executed 0 tests'; exit 7", "__zero_events__"),
+                ("echo \"Test Case '-[A b]' passed (0.2 seconds).\"; exit 7", "__runner_exit__"),
+            ]:
+                stub.write_text("#!/bin/sh\n" + script + "\n")
+                stub.chmod(0o755)
+                result = root / "out.xcresult"
+                junit = root / "junit.xml"
+                rc = xctest_runner.main(
+                    [
+                        "--xctestrun",
+                        str(plan),
+                        "--state-dir",
+                        str(root),
+                        "--devices",
+                        "D",
+                        "--xsim-bin",
+                        str(stub),
+                        "--result-bundle",
+                        str(result),
+                        "--junit",
+                        str(junit),
+                    ]
+                )
+                self.assertEqual(rc, 1)
+                summary = json.loads((result / "summary.json").read_text())
+                self.assertEqual((summary["status"], summary["failed_count"]), ("failed", 1))
+                failure = summary["cases"][-1]
+                self.assertEqual(failure["identifier"], f"T/{name}")
+                if name == "__zero_events__":
+                    self.assertEqual(failure["failure_message"], "zero test events emitted; refusing silent pass")
+                self.assertEqual(ET.parse(junit).findtext(".//failure"), failure["failure_message"])
+
+    def test_swift_abi_and_console_failures(self) -> None:
+        events = [
+            {"kind": "test", "payload": {"kind": "suite", "id": "M/Suite"}},
+            *(
+                {"version": 0, "kind": "event", "payload": p}
+                for p in [
+                    {"kind": "issueRecorded", "testID": "M/Suite/bad", "messages": [{"text": "a < b"}]},
+                    {"kind": "testCaseEnded", "testID": "M/Suite/bad", "durationMs": 14},
+                    {"kind": "testEnded", "testID": "M/Suite/bad"},
+                    {"kind": "testEnded", "testID": "M/Suite"},
+                    {"kind": "caseEnded", "testID": "M/Suite/good"},
+                    {"kind": "testSkipped", "testID": "M/Suite/disabled"},
+                ]
+            ),
+        ]
+        raw = "\n".join(
+            [
+                *(json.dumps(e) for e in events),
+                "✔ Test add() passed after 0.002 seconds.",
+                "✘ Test subtract() failed after 0.003 seconds with 1 issue.",
+                "◇ Test wait() skipped.",
+                "Test.swift:10: error: expected 4",
+                "Test Case 'Module.MathTests.testBad' failed (0.004 seconds).",
+            ]
+        )
+        outcomes = xctest_runner.parse_test_events(raw, "DEV", 0)
+        self.assertEqual(
+            [o.status for o in outcomes], ["failed", "passed", "skipped", "passed", "failed", "skipped", "failed"]
+        )
+        self.assertEqual((outcomes[0].failure_message, outcomes[0].duration_ms), ("a < b", 14))
+        self.assertEqual(outcomes[3].duration_ms, 2)
+        self.assertEqual(outcomes[-1].suite, "Module.MathTests")
+        self.assertIn("expected 4", outcomes[-1].failure_message or "")
+
+    def test_configuration_round_trip(self) -> None:
+        for only, skip in [([], []), (["Suite/one"], ["Suite/two"])]:
+            bundle = Path("/tmp/Two Words.xctest")
+            raw = xctest_runner.xctest_configuration("T", bundle, only, skip)
+            self.assertTrue(raw.startswith(b"bplist00"))
+            archive = plistlib.loads(raw)
+            self.assertEqual(archive["$archiver"], "NSKeyedArchiver")
+            self.assertEqual(archive["$version"], 100000)
+            self.assertEqual(archive["$top"], {"root": plistlib.UID(1)})
+            objects = archive["$objects"]
+            config = objects[1]
+            self.assertEqual(objects[config["$class"].data]["$classname"], "XCTestConfiguration")
+            self.assertEqual(objects[config["productModuleName"].data], "T")
+            for key in ("treatMissingBaselinesAsFailures", "reportResultsToIDE", "disablePerformanceMetrics"):
+                self.assertIs(config[key], False)
+            url = objects[config["testBundleURL"].data]
+            self.assertEqual(objects[url["$class"].data]["$classname"], "NSURL")
+            self.assertEqual(objects[url["NS.relative"].data], bundle.as_uri())
+            session = objects[config["sessionIdentifier"].data]
+            self.assertEqual(objects[session["$class"].data]["$classname"], "NSUUID")
+            self.assertEqual(len(session["NS.uuidbytes"]), 16)
+            for key, ids in (("testsToRun", only), ("testsToSkip", skip)):
+                value = objects[config[key].data]
+                if ids:
+                    self.assertEqual(objects[value["$class"].data]["$classname"], "NSSet")
+                    self.assertEqual([objects[ref.data] for ref in value["NS.objects"]], ids)
+                else:
+                    self.assertEqual(value, "$null")
+
+    def _fixture_sdk(self, root: Path) -> Path:
+        dev = root / "Developer" / xctest_runner.PLATFORM
+        sdk = dev / "SDKs/iPhoneSimulator.sdk"
+        sdk.mkdir(parents=True)
+        for name in ("XCTest", "Testing", "XCUIAutomation", "_Testing_Optional"):
+            (dev / "Library/Frameworks" / f"{name}.framework").mkdir(parents=True)
+        for name in ("XCTestCore", "XCTAutomationSupport", "XCTestSupport", "XCUnit", "ResultDataPublisher"):
+            (dev / "Library/PrivateFrameworks" / f"{name}.framework").mkdir(parents=True)
+        (dev / "usr/lib").mkdir(parents=True)
+        for lib in ("libXCTestSwiftSupport", "libXCTestBundleInject", "lib_TestingInterop"):
+            (dev / "usr/lib" / f"{lib}.dylib").touch()
+        runner = root / "Xcode.app/Contents/Developer" / xctest_runner.PLATFORM / "Library/Xcode/Agents/xctest"
+        runner.parent.mkdir(parents=True)
+        runner.touch()
+        return sdk
+
+    def test_staged_logic_and_ui_spawn_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(FileNotFoundError, "XCTest.framework"):
+                xctest_runner.discover_simulator_devtools(root)
+            sdk = self._fixture_sdk(root)
+            data = root / "devices/D/session/device/data"
+            data.mkdir(parents=True)
+            (root / "Swift.xctest").mkdir()
+            host = root / "Runner.app"
+            (host / "PlugIns/UI.xctest").mkdir(parents=True)
+            (host / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "RealRunner"}))
+            (host / "RealRunner").touch()
+            (root / "App.app").mkdir()
+            (root / "App.app/Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "test.app"}))
+            plan = root / "t.xctestrun"
+            plan.write_bytes(
+                plistlib.dumps(
+                    {
+                        "Swift": {
+                            "TestBundlePath": "Swift.xctest",
+                            "IsSwiftTesting": True,
+                            "OnlyTestIdentifiers": ["Swift/S/t"],
+                        },
+                        "UI": {
+                            "TestHostPath": "Runner.app",
+                            "UITargetAppPath": "App.app",
+                            "TestBundlePath": "__TESTHOST__/PlugIns/UI.xctest",
+                            "EnvironmentVariables": {"A": "__TESTROOT__", "B": "old"},
+                            "TestingEnvironmentVariables": {"B": "__TESTHOST__"},
+                        },
+                    }
+                )
+            )
+            tool = root / "xsim"
+            tool.write_text("""#!/bin/sh
+set -eu
+base=$XSIM_STATE_DIR/devices/D/session/device/data/tmp
+test -x "$base/xsim-devtools/xctest"
+test -d "$base/xsim-devtools/Frameworks/_Testing_Optional.framework"
+test "$SIMCTL_CHILD_DYLD_LIBRARY_PATH" = "$(dirname "$SIMCTL_CHILD_DYLD_FRAMEWORK_PATH")/usr/lib"
+case "$4" in
+ */xsim-devtools/xctest)
+    test "$5 $6 $7" = '-XCTest S/t --experimental-event-stream-output'
+    test "$9" = "$(dirname "$(dirname "$8")")/Swift.xctest"
+    echo '{"kind":"event","payload":{"kind":"testEnded","testID":"S/t"}}' > "$base/xsim-tests/output/events.jsonl"
+    ;;
+ */Runner.app/RealRunner)
+    test "$SIMCTL_CHILD_XCInjectBundleInto" = "$4"
+    test "$SIMCTL_CHILD_B" = "$SIMCTL_CHILD_A/Runner.app"
+    test "$SIMCTL_CHILD_DYLD_INSERT_LIBRARIES" = "$SIMCTL_CHILD_DYLD_LIBRARY_PATH/libXCTestBundleInject.dylib"
+    cp "$base/xsim-tests/$(basename "$SIMCTL_CHILD_XCTestConfigurationFilePath")" "$XSIM_STATE_DIR/archive"
+    echo "Test Case '-[UI launch]' passed (0.01 seconds)."
+    ;;
+ *) exit 2 ;;
+esac
+""")
+            tool.chmod(0o755)
+            podman = root / "podman"
+            podman.write_text('#!/bin/sh\nset -eu\ntest "$1" = unshare\nshift\nexport UNSHARED=1\nexec "$@"\n')
+            podman.chmod(0o755)
+            chown = root / "chown"
+            chown.write_text('#!/bin/sh\nset -eu\ntest "$UNSHARED $1 $2" = "1 -R 1000:1000"\necho ok >> "$HOME/log"\n')
+            chown.chmod(0o755)
+            for engine in ("docker", "podman"):
+                env = {
+                    "PATH": f"{root}:/usr/bin:/bin",
+                    "XSIM_ENGINE": engine,
+                    "HOME": tmp,
+                    "XSIM_IOS_SDK_ROOT": str(sdk),
+                }
+                with patch.dict(os.environ, env, clear=True):
+                    rc = xctest_runner.main(["--xctestrun", str(plan), "--state-dir", tmp, "--devices", "D"])
+                self.assertEqual(rc, 0)
+            self.assertEqual((root / "log").read_text().splitlines(), ["ok", "ok"])
+            obj = plistlib.loads((root / "archive").read_bytes())["$objects"]
+            self.assertEqual(obj[obj[1]["targetApplicationBundleID"].data], "test.app")
+            self.assertTrue(obj[1]["initializeForUITesting"])
+            self.assertEqual(list((data / "tmp").iterdir()), [])
+
     def test_parses_v1_and_v2_xctestrun_and_filters(self) -> None:
         with tempfile.TemporaryDirectory(prefix="xsim-xct-") as tmp:
             root = Path(tmp)

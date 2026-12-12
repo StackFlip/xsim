@@ -14,14 +14,16 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-XCTEST_CASE_RE = re.compile(r"^Test Case '([^']+)'\s+(passed|failed|skipped)\s+\(([0-9.]+)\s+seconds\)")
+XCTEST_CASE_RE = re.compile(r"^Test Case '([^']+)'\s+(passed|failed|skipped)\s+\(([0-9]+(?:\.[0-9]+)?)\s+seconds\)")
 
 
 @dataclass(frozen=True)
@@ -93,6 +95,214 @@ class FleetLeaseGuard:
             os.close(self.lock_fd)
 
 
+GUEST_TMP = Path("/Volumes/SystemRoot/var/lib/xsim/session/device/data/tmp")
+TOOLS = GUEST_TMP / "xsim-devtools"
+TESTS = GUEST_TMP / "xsim-tests"
+PLATFORM = Path("Platforms/iPhoneSimulator.platform/Developer")
+ZERO_EVENTS = "zero test events emitted; refusing silent pass"
+
+
+@dataclass(frozen=True)
+class SimulatorDevtools:
+    runner: Path
+    frameworks: list[Path]
+    libraries: list[Path]
+
+
+def _developer_paths(root: Path) -> list[Path]:
+    if root.suffix == ".sdk":
+        root = root.parent.parent
+    return [
+        root,
+        root / "Developer",
+        root / PLATFORM,
+        root / "Developer" / PLATFORM,
+        root / "Contents/Developer" / PLATFORM,
+        root / "Xcode.app/Contents/Developer" / PLATFORM,
+        root / "darwin.artifactbundle/Developer" / PLATFORM,
+    ]
+
+
+def discover_simulator_devtools(sdk_root: Path | None = None) -> SimulatorDevtools:
+    """Select a single simulator platform, allowing the sibling Xcode runner in Swift SDK bundles."""
+    roots = [Path(os.environ[key]) for key in ("XSIM_IOS_SDK_ROOT", "XSIM_APPLE_STORE") if os.getenv(key)]
+    roots.append(Path.home() / ".swiftpm/swift-sdks/darwin.artifactbundle")
+    if sdk_root is not None:
+        roots = [sdk_root]
+    for root in roots:
+        for dev in _developer_paths(root.absolute()):
+            public = dev / "Library/Frameworks"
+            if not (public / "XCTest.framework").is_dir():
+                continue
+            private = dev / "Library/PrivateFrameworks"
+            frameworks = [public / f"{name}.framework" for name in ("XCTest", "XCUIAutomation", "Testing")]
+            frameworks.extend(sorted(public.glob("_Testing_*.framework")))
+            frameworks.extend(
+                private / f"{name}.framework"
+                for name in ("XCTestCore", "XCTAutomationSupport", "XCTestSupport", "XCUnit", "ResultDataPublisher")
+            )
+            libs = [
+                dev / "usr/lib" / name
+                for name in ("libXCTestBundleInject.dylib", "libXCTestSwiftSupport.dylib", "lib_TestingInterop.dylib")
+            ]
+            for framework in frameworks:
+                if not framework.is_dir():
+                    raise FileNotFoundError(f"Missing Apple framework {framework}")
+            for lib in libs:
+                if not lib.is_file():
+                    raise FileNotFoundError(f"Missing Apple support library {lib}")
+            platforms = [dev]
+            if len(dev.parents) >= 4:
+                platforms.append(dev.parents[3] / "Xcode.app/Contents/Developer" / PLATFORM)
+            for platform in platforms:
+                for rel in ("Library/Xcode/Agents/xctest", "usr/bin/xctest"):
+                    if (platform / rel).is_file():
+                        return SimulatorDevtools(platform / rel, frameworks, libs)
+            raise FileNotFoundError(f"Missing Apple xctest runner for {dev}")
+    raise FileNotFoundError(f"Missing Apple iPhoneSimulator XCTest.framework under {roots}. Specify --sdk-root")
+
+
+def xctest_configuration(
+    module: str, bundle: Path, only: list[str], skip: list[str], ui_app: Path | None = None, ui_id: str | None = None
+) -> bytes:
+    """Encode the Foundation keyed object graph used by the injected XCTest bundle."""
+    config: dict[str, Any] = {}
+    objects: list[Any] = ["$null", config]
+
+    def add(value: Any) -> plistlib.UID:
+        objects.append(value)
+        return plistlib.UID(len(objects) - 1)
+
+    def instance(name: str, fields: dict[str, Any]) -> plistlib.UID:
+        cls = add({"$classname": name, "$classes": [name, "NSObject"]})
+        return add({"$class": cls, **fields})
+
+    def identifiers(values: list[str]) -> plistlib.UID:
+        return instance("NSSet", {"NS.objects": [add(v) for v in values]}) if values else plistlib.UID(0)
+
+    config.update(
+        {
+            "$class": add({"$classname": "XCTestConfiguration", "$classes": ["XCTestConfiguration", "NSObject"]}),
+            "productModuleName": add(module),
+            "testBundleURL": instance("NSURL", {"NS.base": plistlib.UID(0), "NS.relative": add(bundle.as_uri())}),
+            "testsToRun": identifiers(only),
+            "testsToSkip": identifiers(skip),
+            "sessionIdentifier": instance("NSUUID", {"NS.uuidbytes": uuid.uuid4().bytes}),
+            "treatMissingBaselinesAsFailures": False,
+            "reportResultsToIDE": False,
+            "disablePerformanceMetrics": False,
+        }
+    )
+    if ui_app:
+        config["initializeForUITesting"] = True
+        config["targetApplicationPath"] = add(str(ui_app))
+        if ui_id:
+            config["targetApplicationBundleID"] = add(ui_id)
+    return plistlib.dumps(
+        {"$archiver": "NSKeyedArchiver", "$version": 100000, "$top": {"root": plistlib.UID(1)}, "$objects": objects},
+        fmt=plistlib.FMT_BINARY,
+    )
+
+
+# Only remove directories created by this invocation. Pass paths as positional arguments.
+_STAGE = """
+set -eu
+tmp=$1; engine=$2; shift 2
+test ! -L "$tmp" || exit 1
+mkdir -p -- "$tmp"
+dev=$tmp/xsim-devtools
+tests=$tmp/xsim-tests
+mkdir -- "$dev"
+trap 'rm -rf -- "$dev"' EXIT
+mkdir -- "$tests"
+trap 'rm -rf -- "$dev" "$tests"' EXIT
+mkdir -p "$dev/Frameworks" "$dev/usr/lib" "$tests/output"
+while [ "$#" -gt 0 ]; do
+    cp -aH -- "$1" "$tmp/$2"
+    shift 2
+done
+chmod -R a+rX "$dev" "$tests"
+chmod 755 "$dev/xctest"
+chmod 1777 "$tests/output"
+if [ "$engine" = podman ]; then chown -R 1000:1000 "$dev" "$tests"; fi
+trap - EXIT
+"""
+
+
+def _device_shell(engine: str, script: str, *args: str | Path) -> None:
+    prefix = ["podman", "unshare"] if engine == "podman" else []
+    proc = subprocess.run([*prefix, "sh", "-c", script, "_", *args], capture_output=True, text=True)
+    if proc.returncode:
+        raise RuntimeError(f"{engine} test staging failed ({proc.returncode}): {proc.stderr.strip()}")
+
+
+def _info(bundle: Path, key: str) -> str:
+    with (bundle / "Info.plist").open("rb") as fh:
+        value = plistlib.load(fh).get(key)
+    if not isinstance(value, str) or not value or "/" in value or value in (".", ".."):
+        raise ValueError(f"Missing or invalid {key} in {bundle}/Info.plist")
+    return value
+
+
+def _guest_command(
+    target: XctestTarget, ident: str, dev: SimulatorDevtools, work: Path, env: dict[str, str]
+) -> tuple[list[str], list[str | Path]]:
+    bundle, host = target.test_bundle_path, target.test_host_path
+    if bundle.suffix != ".xctest" or not bundle.is_dir():
+        raise FileNotFoundError(f"Missing .xctest bundle {bundle}")
+    copies: list[tuple[Path, Path]] = [(dev.runner, TOOLS / "xctest")]
+    copies.extend((fw, TOOLS / "Frameworks" / fw.name) for fw in dev.frameworks)
+    copies.extend((lib, TOOLS / "usr/lib" / lib.name) for lib in dev.libraries)
+    guest_bundle = TESTS / bundle.name
+    only = (
+        []
+        if ident in (target.target_name, f"{target.target_name}/AllTests/run")
+        else [ident.removeprefix(f"{target.target_name}/")]
+    )
+    skip = [s.removeprefix(f"{target.target_name}/") for s in target.skip_identifiers]
+    hosted = host.suffix == ".app"
+    guest_host = TESTS / host.name if hosted else TOOLS / "xctest"
+    args = list(target.command_line_args)
+    if hosted:
+        binary = guest_host / _info(host, "CFBundleExecutable")
+        copies.append((host, guest_host))
+        if bundle.is_relative_to(host):
+            guest_bundle = guest_host / bundle.relative_to(host)
+        else:
+            copies.append((bundle, guest_bundle))
+        ui_app = target.ui_target_app_path
+        ui_guest, ui_id = None, None
+        if ui_app:
+            ui_guest, ui_id = TESTS / ui_app.name, _info(ui_app, "CFBundleIdentifier")
+            copies.append((ui_app, ui_guest))
+        config = work / "session.xctestconfiguration"
+        config.write_bytes(xctest_configuration(target.target_name, guest_bundle, only, skip, ui_guest, ui_id))
+        copies.append((config, TESTS / config.name))
+        env.update(
+            SIMCTL_CHILD_XCTestConfigurationFilePath=str(TESTS / config.name),
+            SIMCTL_CHILD_XCInjectBundleInto=str(binary),
+            SIMCTL_CHILD_DYLD_INSERT_LIBRARIES=str(TOOLS / "usr/lib/libXCTestBundleInject.dylib"),
+        )
+    else:
+        binary = guest_host
+        copies.append((bundle, guest_bundle))
+        if only:
+            args.extend(["-XCTest", only[0]])
+        if skip:
+            args.extend(["-XCTestSkip", ",".join(skip)])
+    if target.framework == "swift-testing":
+        args.extend(["--experimental-event-stream-output", str(TESTS / "output/events.jsonl")])
+    if not hosted:
+        args.append(str(guest_bundle))
+    for key, value in target.env_vars.items():
+        if not hosted or key not in ("XCTestConfigurationFilePath", "XCInjectBundleInto", "DYLD_INSERT_LIBRARIES"):
+            env[f"SIMCTL_CHILD_{key}"] = _expand_macros(value, TESTS, guest_host)
+    for key, path in (("DYLD_FRAMEWORK_PATH", TOOLS / "Frameworks"), ("DYLD_LIBRARY_PATH", TOOLS / "usr/lib")):
+        child = f"SIMCTL_CHILD_{key}"
+        env[child] = os.pathsep.join(filter(None, [str(path), env.get(child)]))
+    return [str(binary), *args], [item for src, dst in copies for item in (src, dst.relative_to(GUEST_TMP))]
+
+
 def _expand_macros(raw: str, test_root: Path, test_host: Path | None) -> str:
     out = raw.replace("__TESTROOT__", str(test_root))
     if test_host is not None:
@@ -124,7 +334,7 @@ def _parse_target_dict(name: str, td: dict[str, Any], test_root: Path) -> Xctest
         if isinstance(raw_dict, dict):
             for k, v in raw_dict.items():
                 if isinstance(v, str):
-                    env_vars[str(k)] = _expand_macros(v, test_root, host_path)
+                    env_vars[str(k)] = v
 
     return XctestTarget(
         target_name=str(td.get("BlueprintName", name)),
@@ -140,13 +350,15 @@ def _parse_target_dict(name: str, td: dict[str, Any], test_root: Path) -> Xctest
     )
 
 
-def parse_xctestrun(path: Path) -> tuple[int, list[XctestTarget]]:
+def parse_xctestrun(path: Path, *, guest: bool = False) -> tuple[int, list[XctestTarget]]:
     """Parse an Apple `.xctestrun` XML or binary plist into `(format_version, targets)`."""
+    if path.is_dir() and path.suffix == ".xctest":
+        return 1, [_parse_target_dict(path.stem, {"TestBundlePath": str(path.absolute())}, path.absolute().parent)]
     with path.open("rb") as fh:
         data = plistlib.load(fh)
     if not isinstance(data, dict):
         raise ValueError(f"Expected plist dict in {path}")
-    test_root = path.parent
+    test_root = path.absolute().parent
     meta = data.get("__xctestrun_metadata__", {})
     fmt_ver = int(meta.get("FormatVersion", 1)) if isinstance(meta, dict) else 1
 
@@ -168,6 +380,10 @@ def parse_xctestrun(path: Path) -> tuple[int, list[XctestTarget]]:
 
     if not targets:
         raise ValueError(f"No test targets found in {path}")
+    if not guest:
+        for target in targets:
+            for key, value in target.env_vars.items():
+                target.env_vars[key] = _expand_macros(value, test_root, target.test_host_path)
     return fmt_ver, targets
 
 
@@ -194,12 +410,11 @@ def expand_targets_to_cases(
     for target in targets:
         only = cli_only if cli_only else target.only_identifiers
         skip = [*target.skip_identifiers, *cli_skip]
-        candidates = (
-            [f"{target.target_name}/AllTests/run"]
-            if not only
-            else [ident if "/" in ident else f"{target.target_name}/{ident}" for ident in only]
-        )
+        candidates = only or [f"{target.target_name}/AllTests/run"]
+        target = replace(target, skip_identifiers=skip)
         for ident in candidates:
+            if cli_only and any(ident.split("/")[0] == t.target_name != target.target_name for t in targets):
+                continue
             if should_run_identifier(ident, only, skip):
                 items.append((target, ident))
     return items
@@ -287,71 +502,122 @@ def _split_suite_name(ident: str) -> tuple[str, str]:
     return "DefaultSuite", "run"
 
 
+SWIFT_LINE = re.compile(
+    r"^[✔✘◇]\s+Test (.+?) (passed|failed|skipped)(?: after ([0-9]+(?:\.[0-9]+)?) seconds?)?(?:[ .:]|$)"
+)
+SWIFT_STATUS = {
+    "testCaseEnded": "passed",
+    "caseEnded": "passed",
+    "testEnded": "passed",
+    "passed": "passed",
+    "pass": "passed",
+    "issueRecorded": "failed",
+    "failed": "failed",
+    "fail": "failed",
+    "testSkipped": "skipped",
+    "skipped": "skipped",
+    "skip": "skipped",
+}
+
+
+def _swift_event(line: str, suites: set[str]) -> tuple[str, str, int, str | None] | None:
+    if match := SWIFT_LINE.match(line):
+        return match[1], match[2], round(float(match[3] or 0) * 1000), line if match[2] == "failed" else None
+    if not line.startswith("{"):
+        return None
+    try:
+        obj = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict) or not isinstance(pl := obj.get("payload"), dict):
+        return None
+    if obj.get("kind") == "test" and pl.get("kind") == "suite":
+        suites.add(str(pl.get("id")))
+    if obj.get("kind", "event") != "event":
+        return None
+    kind = str(pl.get("kind"))
+    status = SWIFT_STATUS.get(kind)
+    ident = pl.get("testID") or pl.get("identifier") or pl.get("testId") or pl.get("testCaseID")
+    if isinstance(ident, dict):
+        parts = ident.get("nameComponents")
+        ident = "/".join(str(x) for x in parts) if isinstance(parts, list) else None
+    if not status or ((not isinstance(ident, str) or not ident) and kind != "issueRecorded"):
+        return None
+    ident = str(ident or "SwiftTesting/Unknown")
+    if ident in suites and status == "passed":
+        return None
+    if status == "passed" and (pl.get("status") == "failed" or pl.get("result") == "failed"):
+        status = "failed"
+    issue = pl.get("issue")
+    msg = pl.get("message")
+    if isinstance(issue, dict):
+        msg = msg or issue.get("message") or issue.get("description")
+    if not msg and isinstance(pl.get("messages"), list):
+        msg = "\n".join(str(m.get("text", "")) for m in pl["messages"] if isinstance(m, dict))
+    duration = pl.get("durationMs")
+    return ident, status, duration if isinstance(duration, int) and duration >= 0 else 0, str(msg) if msg else None
+
+
 def parse_test_events(raw_text: str, device_udid: str, shard_index: int) -> list[TestOutcome]:
-    """Parse XCTest console lines and Swift Testing JSON event lines into `TestOutcome` records."""
+    """Coalesce Swift issue/case/end records without allowing a later end to erase a failure."""
     outcomes: list[TestOutcome] = []
+    swift: dict[str, int] = {}
+    suites: set[str] = set()
+    diagnostics: list[str] = []
     for raw_line in raw_text.splitlines():
         line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith("{"):
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                obj = None
-            if isinstance(obj, dict) and isinstance(obj.get("payload"), dict):
-                pl = obj["payload"]
-                kind = str(pl.get("kind", ""))
-                status_map = {
-                    "testEnded": "passed",
-                    "passed": "passed",
-                    "pass": "passed",
-                    "issueRecorded": "failed",
-                    "failed": "failed",
-                    "fail": "failed",
-                    "testSkipped": "skipped",
-                    "skipped": "skipped",
-                    "skip": "skipped",
-                }
-                if kind in status_map:
-                    ident = str(pl.get("testID") or pl.get("identifier") or "SwiftTesting/Unknown")
-                    suite, name = _split_suite_name(ident)
-                    outcomes.append(
-                        TestOutcome(
-                            identifier=ident,
-                            target="SwiftTesting",
-                            suite=suite,
-                            name=name,
-                            framework="swift-testing",
-                            status=status_map[kind],
-                            duration_ms=int(pl.get("durationMs", 1)),
-                            device_udid=device_udid,
-                            shard_index=shard_index,
-                            failure_message=pl.get("message"),
-                        )
-                    )
-                    continue
-        m = XCTEST_CASE_RE.match(line)
-        if m:
+        if ": error:" in line or "recorded an issue" in line:
+            diagnostics.append(line)
+        if m := XCTEST_CASE_RE.match(line):
             raw_name, status, secs = m.group(1), m.group(2), float(m.group(3))
-            cleaned = raw_name.lstrip("-[").rstrip("]")
-            suite, _, method = cleaned.partition(" ")
-            if not method:
-                suite, method = "DefaultSuite", cleaned
+            cleaned = raw_name.removeprefix("-[").removesuffix("]")
+            suite, _, name = cleaned.partition(" ")
+            if not name:
+                suite, _, name = cleaned.rpartition(".")
+            suite = suite or "DefaultSuite"
+            msg = ("\n".join(diagnostics) or line) if status == "failed" else None
+            diagnostics.clear()
             outcomes.append(
                 TestOutcome(
-                    identifier=f"{suite}/{method}",
-                    target=suite,
-                    suite=suite,
-                    name=method,
-                    framework="xctest",
-                    status=status,
-                    duration_ms=max(1, round(secs * 1000)),
-                    device_udid=device_udid,
-                    shard_index=shard_index,
-                    failure_message=line if status == "failed" else None,
+                    f"{suite}/{name}",
+                    suite,
+                    suite,
+                    name,
+                    "xctest",
+                    status,
+                    round(secs * 1000),
+                    device_udid,
+                    shard_index,
+                    msg,
                 )
             )
+        elif event := _swift_event(line, suites):
+            ident, status, ms, msg = event
+            suite, name = _split_suite_name(ident) if "/" in ident else ("SwiftTesting", ident)
+            if status == "failed" and diagnostics:
+                msg = "\n".join(diagnostics)
+            diagnostics.clear()
+            case = TestOutcome(
+                ident,
+                "SwiftTesting",
+                suite,
+                name,
+                "swift-testing",
+                status,
+                ms,
+                device_udid,
+                shard_index,
+                msg if status == "failed" else None,
+            )
+            if ident in swift:
+                idx = swift[ident]
+                prior = outcomes[idx]
+                if prior.status == "failed" or (prior.status == "skipped" and status == "passed"):
+                    case = prior
+                outcomes[idx] = replace(case, duration_ms=max(prior.duration_ms, ms))
+            else:
+                swift[ident] = len(outcomes)
+                outcomes.append(case)
     return outcomes
 
 
@@ -456,6 +722,7 @@ def write_xcresult(bundle_dir: Path, run_id: str, outcomes: list[TestOutcome], c
     summary = {
         "schema": "xsim.xcresult.v1",
         "run_id": run_id,
+        "status": "failed" if failed else "passed",
         "total_count": len(outcomes),
         "passed_count": passed,
         "failed_count": failed,
@@ -512,72 +779,101 @@ def write_junit_xml(path: Path, outcomes: list[TestOutcome]) -> None:
     tree.write(path, encoding="utf-8", xml_declaration=True)
 
 
+def _invoke(
+    args: argparse.Namespace, target: XctestTarget, ident: str, udid: str, shard: int, profiles: Path | None
+) -> tuple[int, str]:
+    env = os.environ.copy()
+    env["XSIM_STATE_DIR"] = str(args.state_dir.absolute())
+    if args.runtimes_dir:
+        env["XSIM_RUNTIMES_DIR"] = str(args.runtimes_dir.absolute())
+    env["SIMCTL_CHILD_XSIM_SHARD_INDEX"] = str(shard)
+    env["SIMCTL_CHILD_XSIM_SHARD_TEST_ID"] = ident
+    with tempfile.TemporaryDirectory(prefix="xsim-xctest-") as tmp:
+        work = Path(tmp)
+        output = work
+        engine = os.getenv("XSIM_ENGINE", "podman")
+        if args.xsim_bin is not None:
+            env.update({f"SIMCTL_CHILD_{k}": v for k, v in target.env_vars.items()})
+            cmd = [str(target.test_host_path), *target.command_line_args]
+            if target.framework == "swift-testing":
+                cmd.extend(["--experimental-event-stream-output", str(output / "events.jsonl"), "--filter", ident])
+            else:
+                cmd.append(f"--only-testing:{ident}")
+        else:
+            dev = discover_simulator_devtools(args.sdk_root)
+            device = args.state_dir / "devices" / udid
+            record = device / "session.json"
+            if record.is_file():
+                engine = json.loads(record.read_text())["engine"]
+            if engine not in ("podman", "docker"):
+                raise ValueError(f"Invalid container engine {engine}")
+            data = device / "session/device/data"
+            if not data.is_dir():
+                raise FileNotFoundError(f"Missing booted simulator data at {data}")
+            cmd, copies = _guest_command(target, ident, dev, work, env)
+            _device_shell(engine, _STAGE, data / "tmp", engine, *copies)
+            output = data / "tmp/xsim-tests/output"
+        try:
+            if profiles:
+                dest = profiles if args.xsim_bin else TESTS / "output"
+                env["SIMCTL_CHILD_LLVM_PROFILE_FILE"] = str(dest / f"shard{shard}-%p-%m.profraw")
+            proc = subprocess.run(
+                [args.xsim_bin or "xsim", "simctl", "spawn", udid, *cmd],
+                env=env,
+                capture_output=True,
+                text=True,
+                errors="replace",
+            )
+            combined = proc.stdout + "\n" + proc.stderr
+            events = output / "events.jsonl"
+            if events.is_file() and not events.is_symlink():
+                combined += "\n" + events.read_text(encoding="utf-8", errors="replace")
+            if profiles and not args.xsim_bin:
+                for profile in output.glob("*.profraw"):
+                    if not profile.is_symlink():
+                        shutil.copyfile(profile, profiles / f"{uuid.uuid4()}-{profile.name}")
+            return proc.returncode, combined
+        finally:
+            if args.xsim_bin is None:
+                _device_shell(engine, 'rm -rf -- "$1/xsim-devtools" "$1/xsim-tests"', output.parent.parent)
+
+
 def _run_shard_on_device(
-    xsim_bin: str,
+    args: argparse.Namespace,
     shard_idx: int,
     udid: str,
     work_items: list[tuple[XctestTarget, str]],
     profraw_dir: Path | None,
-    dry_run: bool,
 ) -> list[TestOutcome]:
     outcomes: list[TestOutcome] = []
-    if dry_run:
-        for target, ident in work_items:
-            suite, name = _split_suite_name(ident)
-            outcomes.append(
-                TestOutcome(
-                    identifier=ident,
-                    target=target.target_name,
-                    suite=suite,
-                    name=name,
-                    framework=target.framework,
-                    status="skipped",
-                    duration_ms=0,
-                    device_udid=udid,
-                    shard_index=shard_idx,
-                )
-            )
-        return outcomes
-
     for target, ident in work_items:
-        env = os.environ.copy()
-        for k, v in target.env_vars.items():
-            env[f"SIMCTL_CHILD_{k}"] = v
-        env["SIMCTL_CHILD_XSIM_SHARD_INDEX"] = str(shard_idx)
-        env["SIMCTL_CHILD_XSIM_SHARD_TEST_ID"] = ident
-        if profraw_dir is not None:
-            env["SIMCTL_CHILD_LLVM_PROFILE_FILE"] = str(profraw_dir / f"shard{shard_idx}-%p-%m.profraw")
-        extra_args: list[str] = list(target.command_line_args)
-        event_path: Path | None = None
-        if target.framework == "swift-testing":
-            if profraw_dir is not None:
-                event_path = profraw_dir / f"events-{shard_idx}.jsonl"
-                extra_args.extend(["--experimental-event-stream-output-path", str(event_path)])
-            extra_args.extend(["--filter", ident])
-        else:
-            extra_args.append(f"--only-testing:{ident}")
-        cmd = [xsim_bin, "simctl", "spawn", udid, str(target.test_host_path), *extra_args]
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
-        combined = proc.stdout + "\n" + proc.stderr
-        if event_path is not None and event_path.is_file():
-            combined += "\n" + event_path.read_text(encoding="utf-8", errors="replace")
-        parsed = parse_test_events(combined, udid, shard_idx)
-        if parsed:
-            outcomes.extend(parsed)
-        else:
+        if args.dry_run:
             suite, name = _split_suite_name(ident)
             outcomes.append(
+                TestOutcome(ident, target.target_name, suite, name, target.framework, "skipped", 0, udid, shard_idx)
+            )
+            continue
+        code, combined = _invoke(args, target, ident, udid, shard_idx, profraw_dir)
+        parsed = parse_test_events(combined, udid, shard_idx)
+        for case in parsed:
+            framework = target.framework if case.framework == "xctest" else case.framework
+            outcomes.append(replace(case, target=target.target_name, framework=framework))
+        if not parsed or (code and not any(c.status == "failed" for c in parsed)):
+            name = "__runner_exit__" if parsed else "__zero_events__"
+            message = f"test runner exited {code}" if parsed else ZERO_EVENTS
+            print(f"{target.target_name}: {message} (exit {code})\n{combined.strip()}", file=sys.stderr)
+            outcomes.append(
                 TestOutcome(
-                    identifier=ident,
-                    target=target.target_name,
-                    suite=suite,
-                    name=name,
-                    framework=target.framework,
-                    status="passed" if proc.returncode == 0 else "failed",
-                    duration_ms=1,
-                    device_udid=udid,
-                    shard_index=shard_idx,
-                    failure_message=None if proc.returncode == 0 else (combined.strip() or f"exit {proc.returncode}"),
+                    f"{target.target_name}/{name}",
+                    target.target_name,
+                    target.target_name,
+                    name,
+                    target.framework,
+                    "failed",
+                    0,
+                    udid,
+                    shard_idx,
+                    message,
                 )
             )
     return outcomes
@@ -597,7 +893,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--devices", required=True, help="Comma-separated UDIDs")
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--runtimes-dir", type=Path, required=False)
-    parser.add_argument("--xsim-bin", default="xsim")
+    parser.add_argument("--xsim-bin")
+    parser.add_argument("--sdk-root", type=Path)
     parser.add_argument("--run-id")
     parser.add_argument("--leases-held", action="store_true", help="Caller already holds fleet/leases/<udid>")
     parser.add_argument("--shards", type=int, help="Expected shard count (>= 1)")
@@ -613,7 +910,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.shards is not None and args.shards < 1:
         parser.error("--shards must be >= 1")
 
-    _fmt, targets = parse_xctestrun(args.xctestrun)
+    args.xctestrun = args.xctestrun.absolute()
+    _fmt, targets = parse_xctestrun(args.xctestrun, guest=not args.dry_run and args.xsim_bin is None)
     devices = [d.strip() for d in args.devices.split(",") if d.strip()]
     if args.shards is not None:
         devices = devices[: args.shards]
@@ -637,7 +935,7 @@ def main(argv: list[str] | None = None) -> int:
                 leases.append(acquire_fleet_lease(args.state_dir, udid, run_id, idx))
         with ThreadPoolExecutor(max_workers=max(1, len(shards))) as pool:
             futs = {
-                pool.submit(_run_shard_on_device, args.xsim_bin, idx, udid, work, profraw_dir, args.dry_run): (
+                pool.submit(_run_shard_on_device, args, idx, udid, work, profraw_dir): (
                     idx,
                     udid,
                     work,
@@ -655,10 +953,11 @@ def main(argv: list[str] | None = None) -> int:
             fallback = [d for d in healthy_devices if d != udid]
             if fallback and not args.dry_run:
                 try:
-                    outcomes.extend(_run_shard_on_device(args.xsim_bin, idx, fallback[0], work, profraw_dir, False))
+                    outcomes.extend(_run_shard_on_device(args, idx, fallback[0], work, profraw_dir))
                     continue
                 except Exception as rec_exc:
                     exc = RuntimeError(f"{exc}; recovery on {fallback[0]} failed: {rec_exc}")
+            print(f"Test runner failed on {udid}: {exc}", file=sys.stderr)
             suite, name = _split_suite_name(work[0][1] if work else "Shard/Crash")
             outcomes.append(
                 TestOutcome(
@@ -678,12 +977,53 @@ def main(argv: list[str] | None = None) -> int:
         for lease in leases:
             lease.release()
 
+    if not args.dry_run and not outcomes:
+        target = targets[0]
+        outcomes.append(
+            TestOutcome(
+                f"{target.target_name}/__zero_events__",
+                target.target_name,
+                target.target_name,
+                "__zero_events__",
+                target.framework,
+                "failed",
+                0,
+                devices[0],
+                0,
+                ZERO_EVENTS,
+            )
+        )
+
     cov_stats: CoverageStats | None = None
     if profraw_dir is not None and not args.dry_run:
         profraws = sorted(profraw_dir.glob("*.profraw"))
         bins = [t.test_host_path for t in targets if t.test_host_path.is_file()]
-        if profraws and bins:
-            cov_stats = merge_coverage(profraws, bins, args.lcov)
+        if profraws:
+            for t in targets:
+                for path in (t.test_host_path, t.test_bundle_path):
+                    if (path / "Info.plist").is_file():
+                        with contextlib.suppress(OSError, ValueError, plistlib.InvalidFileException):
+                            bins.append(path / _info(path, "CFBundleExecutable"))
+            try:
+                if not bins:
+                    raise ValueError("No test binaries found for coverage export")
+                cov_stats = merge_coverage(profraws, bins, args.lcov)
+            except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+                print(f"Coverage failed: {exc}", file=sys.stderr)
+                outcomes.append(
+                    TestOutcome(
+                        "Coverage/__coverage_error__",
+                        "Coverage",
+                        "Coverage",
+                        "__coverage_error__",
+                        "xctest",
+                        "failed",
+                        0,
+                        devices[0],
+                        0,
+                        str(exc),
+                    )
+                )
 
     if args.result_bundle is not None:
         write_xcresult(args.result_bundle, run_id, outcomes, cov_stats)

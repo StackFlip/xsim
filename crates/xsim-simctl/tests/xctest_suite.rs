@@ -524,26 +524,9 @@ fn write_stub_xsim_script(path: &Path, log_path: &Path, leases_dir: &Path) {
     assert!(fs::set_permissions(path, fs::Permissions::from_mode(0o755)).is_ok());
 }
 
-#[test]
-fn pool_skips_leased_device_and_live_run_forwards_bin_and_filters() {
-    let root = fresh_temp_dir("liverun");
-    let ctx = make_ctx(&root);
-    let d1 = "11111111-1111-4111-8111-111111111111";
-    let d2 = "22222222-2222-4222-8222-222222222222";
-    seed_pool_devices(&ctx, d1, d2);
-    let xcr = root.join("two.xctestrun");
-    write_two_case_xctestrun(&xcr);
-
-    let held = acquire_xctest_shard_leases(&ctx.paths, "ext", &[d1.to_owned()], 60_000, "warm");
-    assert!(held.is_ok());
-    let lock_f = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(ctx.paths.state_dir.join(format!("fleet/leases/{d1}.lock")));
-    assert!(lock_f.is_ok_and(|f| f.try_lock().is_err()));
-
+fn assert_single_pool_device(ctx: &SimctlContext, xcr: &Path, expected: &str) {
     let pool_plan = run_cmd(
-        &ctx,
+        ctx,
         &[
             "xctest",
             "shard",
@@ -563,7 +546,28 @@ fn pool_skips_leased_device_and_live_run_forwards_bin_and_filters() {
         .flatten()
         .filter_map(|s| s.get("device_udid").and_then(Value::as_str))
         .collect();
-    assert_eq!(udids, vec![d2]);
+    assert_eq!(udids, vec![expected]);
+}
+
+#[test]
+fn pool_skips_leased_device_and_live_run_forwards_bin_and_filters() {
+    let root = fresh_temp_dir("liverun");
+    let ctx = make_ctx(&root);
+    let d1 = "11111111-1111-4111-8111-111111111111";
+    let d2 = "22222222-2222-4222-8222-222222222222";
+    seed_pool_devices(&ctx, d1, d2);
+    let xcr = root.join("two.xctestrun");
+    write_two_case_xctestrun(&xcr);
+
+    let held = acquire_xctest_shard_leases(&ctx.paths, "ext", &[d1.to_owned()], 60_000, "warm");
+    assert!(held.is_ok());
+    let lock_f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(ctx.paths.state_dir.join(format!("fleet/leases/{d1}.lock")));
+    assert!(lock_f.is_ok_and(|f| f.try_lock().is_err()));
+
+    assert_single_pool_device(&ctx, &xcr, d2);
     if let Ok(h) = held {
         release_all_leases(&ctx.paths, &h);
     }
@@ -598,4 +602,154 @@ fn pool_skips_leased_device_and_live_run_forwards_bin_and_filters() {
             .exists()
     );
     assert!(fs::remove_dir_all(&root).is_ok());
+}
+
+#[test]
+fn xctest_zero_events_fail_even_when_spawn_exits_zero() {
+    let root = fresh_temp_dir("zero-events");
+    let ctx = make_ctx(&root);
+    seed_pool_devices(&ctx, "D1", "D2");
+    let plan = root.join("plan.xctestrun");
+    write_two_case_xctestrun(&plan);
+    let result = root.join("out.xcresult");
+    let junit = root.join("junit.xml");
+    let run = run_cmd(
+        &ctx,
+        &[
+            "xctest",
+            "run",
+            "pool",
+            "--xctestrun",
+            plan.to_str().unwrap(),
+            "--sdk-root",
+            root.to_str().unwrap(),
+            "--xsim-bin",
+            "/bin/true",
+            "--result-bundle",
+            result.to_str().unwrap(),
+            "--junit",
+            junit.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(run.exit_code, 1, "{}", run.stderr);
+    let failure = "zero test events emitted; refusing silent pass";
+    assert!(run.stderr.contains(failure));
+    let summary: Value =
+        serde_json::from_slice(&fs::read(result.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["status"], "failed");
+    assert_eq!(summary["failed_count"], 2);
+    assert_eq!(
+        summary["cases"][0]["identifier"],
+        "AppTests/__zero_events__"
+    );
+    assert_eq!(summary["cases"][0]["failure_message"], failure);
+    assert!(result.join("Info.plist").is_file());
+    let xml = fs::read_to_string(junit).unwrap();
+    assert!(xml.contains("failures=\"2\""));
+    assert!(xml.contains(&format!(
+        "<failure message=\"{failure}\">{failure}</failure>"
+    )));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn xctest_missing_sdk_is_an_explicit_error() {
+    let root = fresh_temp_dir("missing-sdk");
+    let ctx = make_ctx(&root);
+    seed_pool_devices(&ctx, "D1", "D2");
+    let plan = root.join("plan.xctestrun");
+    write_two_case_xctestrun(&plan);
+    let run = run_cmd(
+        &ctx,
+        &[
+            "xctest",
+            "run",
+            "pool",
+            "--xctestrun",
+            plan.to_str().unwrap(),
+            "--sdk-root",
+            root.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.exit_code, 1);
+    assert!(
+        run.stderr
+            .contains("Missing Apple iPhoneSimulator XCTest.framework"),
+        "{}",
+        run.stderr
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn xctest_swift_abi_and_console_outcomes_preserve_failures() {
+    use xsim_simctl::xctest::TestStatus::{Failed, Passed, Skipped};
+    let events = r#"
+{"kind":"test","payload":{"kind":"suite","id":"M/Suite"}}
+{"version":0,"kind":"event","payload":{"kind":"issueRecorded","testID":"M/Suite/bad","messages":[{"text":"a < b"}]}}
+{"version":0,"kind":"event","payload":{"kind":"testCaseEnded","testID":"M/Suite/bad","durationMs":14}}
+{"version":0,"kind":"event","payload":{"kind":"testEnded","testID":"M/Suite/bad"}}
+{"version":0,"kind":"event","payload":{"kind":"testEnded","testID":"M/Suite"}}
+{"version":0,"kind":"event","payload":{"kind":"caseEnded","testID":"M/Suite/good"}}
+{"version":0,"kind":"event","payload":{"kind":"testSkipped","testID":"M/Suite/disabled"}}
+✔ Test add() passed after 0.002 seconds.
+✘ Test subtract() failed after 0.003 seconds with 1 issue.
+◇ Test wait() skipped.
+Test.swift:10: error: expected 4
+Test Case 'Module.MathTests.testBad' failed (0.004 seconds).
+"#;
+    let cases = parse_mixed_test_events(events, "device", 0);
+    assert_eq!(
+        cases.iter().map(|c| c.status).collect::<Vec<_>>(),
+        [Failed, Passed, Skipped, Passed, Failed, Skipped, Failed]
+    );
+    assert_eq!(cases[0].failure_message.as_deref(), Some("a < b"));
+    assert_eq!(cases[0].duration_ms, 14);
+    assert_eq!(cases[3].duration_ms, 2);
+    assert_eq!(cases[6].suite, "Module.MathTests");
+    assert_eq!(
+        cases[6].failure_message.as_deref(),
+        Some("Test.swift:10: error: expected 4")
+    );
+}
+
+#[test]
+fn xctest_live_swift_stream_without_coverage_and_failed_exit() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = fresh_temp_dir("swift-stream");
+    let ctx = make_ctx(&root);
+    seed_pool_devices(&ctx, "D1", "D2");
+    let plan = root.join("plan.xctestrun");
+    write_sample_xctestrun_v1(&plan);
+    let stub = root.join("stub");
+    for code in [0, 7] {
+        let script = r#"#!/bin/sh
+set -eu
+test "$5" = "--experimental-event-stream-output"
+echo '{"kind":"event","payload":{"kind":"testCaseEnded","testID":"Suite/test"}}' > "$6"
+"#;
+        fs::write(&stub, format!("{script}exit {code}\n")).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let run = run_cmd(
+            &ctx,
+            &[
+                "xctest",
+                "run",
+                "pool",
+                "--xctestrun",
+                plan.to_str().unwrap(),
+                "--only-testing",
+                "SwiftTests/Suite/test",
+                "--xsim-bin",
+                stub.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert_eq!(run.exit_code, i32::from(code != 0), "{}", run.stderr);
+        let summary: Value = serde_json::from_str(&run.stdout).unwrap();
+        assert_eq!(summary["passed_count"], 1);
+        assert_eq!(summary["failed_count"], i32::from(code != 0));
+    }
+    fs::remove_dir_all(root).unwrap();
 }
