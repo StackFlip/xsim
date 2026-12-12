@@ -1104,7 +1104,7 @@ if mode == "gone":
     while alive() and time.monotonic() < deadline:
         time.sleep(0.05)
     sys.exit(0)
-appear = start + min(3.0, float(secs))
+appear = start + min(15.0, float(secs))
 seen = False
 while True:
     if alive():

@@ -425,7 +425,9 @@ static void tap(Id self, Sel cmd)
 
 static void type_text(Id self, Sel cmd, Id text)
 {
-    if (!isa(text, "NSString") || !exists(self, cmd)) failure("XCUI text target unavailable");
+    (void)cmd;
+    if (!isa(text, "NSString")) failure("XCUI text input requires an NSString");
+    (void)resolve(self, IOTimeout);
     Id event = get(cls("NSMutableDictionary"), "dictionary");
     put(event, "type", string("text"));
     put(event, "text", text);

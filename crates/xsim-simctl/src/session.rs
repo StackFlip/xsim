@@ -2542,18 +2542,35 @@ pub fn spawn_in_device_with_env(
     let output = res?;
     let exit_code = output.status.code().unwrap_or(1);
     let diag = String::from_utf8_lossy(&output.stdout).into_owned();
+    let exec_stderr = String::from_utf8_lossy(&output.stderr);
     let child_stderr = merge_launcher_diag(exit_code, &diag, &child_stderr);
-    record_spawn_fault_if_any(&logs_host, binary, exit_code, &diag, &child_stderr);
+    record_spawn_fault_if_any(
+        &logs_host,
+        binary,
+        exit_code,
+        &diag,
+        &exec_stderr,
+        &child_stderr,
+    );
     Ok((exit_code, child_stdout, child_stderr))
 }
 
-fn is_signal_fault(exit_code: i32, diag: &str, child_stderr: &str) -> bool {
+fn is_signal_fault(exit_code: i32, diag: &str, exec_stderr: &str, child_stderr: &str) -> bool {
     if exit_code >= 128 {
         return true;
     }
-    ["signal=", "SIGABRT", "SIGSEGV", "SIGBUS", "SIGILL"]
-        .iter()
-        .any(|needle| diag.contains(needle) || child_stderr.contains(needle))
+    [
+        "signal=",
+        "SIGABRT",
+        "SIGSEGV",
+        "SIGBUS",
+        "SIGILL",
+        "XSIM_SIGEXC_FAULT",
+    ]
+    .iter()
+    .any(|needle| {
+        diag.contains(needle) || exec_stderr.contains(needle) || child_stderr.contains(needle)
+    })
 }
 
 fn record_spawn_fault_if_any(
@@ -2561,9 +2578,10 @@ fn record_spawn_fault_if_any(
     binary: &str,
     exit_code: i32,
     diag: &str,
+    exec_stderr: &str,
     child_stderr: &str,
 ) {
-    if !is_signal_fault(exit_code, diag, child_stderr) {
+    if !is_signal_fault(exit_code, diag, exec_stderr, child_stderr) {
         return;
     }
     let Ok(mut file) = OpenOptions::new()
@@ -2575,9 +2593,10 @@ fn record_spawn_fault_if_any(
     };
     let tail_err: String = child_stderr.trim().chars().take(512).collect();
     let tail_diag: String = diag.trim().chars().take(256).collect();
+    let tail_exec: String = exec_stderr.trim().chars().take(256).collect();
     drop(writeln!(
         file,
-        "binary={binary} exit={exit_code} diag={tail_diag:?} stderr={tail_err:?}"
+        "binary={binary} exit={exit_code} diag={tail_diag:?} exec_stderr={tail_exec:?} stderr={tail_err:?}"
     ));
 }
 
@@ -4213,10 +4232,19 @@ mod tests {
             0o755
         );
 
-        record_spawn_fault_if_any(&logs_dir, "/tmp/test", 134, "signal=6", "aborted");
+        record_spawn_fault_if_any(&logs_dir, "/tmp/test", 134, "signal=6", "", "aborted");
+        record_spawn_fault_if_any(
+            &logs_dir,
+            "/tmp/sigexc",
+            0,
+            "",
+            "XSIM_SIGEXC_FAULT pid=21324 sig=6",
+            "",
+        );
         let fault = fs::read_to_string(logs_dir.join("spawn-faults.log")).unwrap();
         assert!(fault.contains("exit=134"));
         assert!(fault.contains("signal=6"));
+        assert!(fault.contains("XSIM_SIGEXC_FAULT pid=21324 sig=6"));
 
         fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(&root).unwrap();
