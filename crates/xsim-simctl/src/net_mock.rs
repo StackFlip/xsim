@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,7 +14,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::execute::{SimctlContext, SimctlOutcome, json_outcome, load_reconciled_state};
-use crate::store::{device_layout, resolve_device};
+use crate::session::{is_session_live, unix_http_post};
+use crate::store::{
+    SessionRecord, device_layout, generate_uuid_v4_upper, load_device_set, load_session_record,
+    resolve_device,
+};
 use crate::{SimctlCommand, SimctlParseError};
 
 /// Rule action for declarative zero-proxy HTTP/TLS interception.
@@ -23,6 +28,7 @@ pub enum NetRuleAction {
     Mock,
     Delay,
     Drop,
+    Offline,
     Reset,
     Pass,
 }
@@ -119,6 +125,8 @@ pub enum NetAction {
     Capture {
         device: String,
         entry: Option<NetCaptureEntry>,
+        enabled: Option<bool>,
+        clear: bool,
         json: bool,
     },
     ExportHar {
@@ -173,6 +181,7 @@ struct RuleBuilder {
     action: Option<NetRuleAction>,
     status: u16,
     body: Option<String>,
+    headers: BTreeMap<String, String>,
     delay_ms: u64,
     fault_rate: u8,
     json: bool,
@@ -188,13 +197,16 @@ fn parse_rule_add(args: &[String]) -> Result<NetAction, SimctlParseError> {
     while idx < args.len() {
         idx += step_rule_flag(args, idx, &mut b)?;
     }
+    if !(100..=599).contains(&b.status) || b.id.as_deref() == Some("") {
+        return Err(bad_net("invalid rule status or id".into()));
+    }
     let rule = NetMockRule {
         id: b.id.unwrap_or_else(|| format!("rule-{}", now_unix_ms())),
         url_pattern: b.url.ok_or(missing_net("<--url pattern>"))?,
         method: b.method,
         action: b.action.unwrap_or(NetRuleAction::Mock),
         status: b.status,
-        headers: BTreeMap::new(),
+        headers: b.headers,
         body: b.body,
         delay_ms: b.delay_ms,
         fault_rate_pct: b.fault_rate,
@@ -230,12 +242,18 @@ fn step_rule_flag(
             Ok(2)
         }
         "--action" => {
-            let raw = req_net(args, idx + 1, "<mock|delay|drop|reset|pass>")?;
+            let raw = req_net(args, idx + 1, "<mock|delay|drop|offline|reset|pass>")?;
             b.action = Some(parse_rule_action(raw)?);
             Ok(2)
         }
         "--status" => {
             b.status = parse_u16_net(req_net(args, idx + 1, "<status>")?)?;
+            Ok(2)
+        }
+        "--header" => {
+            let raw = req_net(args, idx + 1, "<Key:Value>")?;
+            let (name, value) = parse_header(raw)?;
+            b.headers.insert(name.to_owned(), value.to_owned());
             Ok(2)
         }
         "--body" => {
@@ -261,6 +279,19 @@ fn step_rule_flag(
         }
         _ => Err(bad_net(tok.to_owned())),
     }
+}
+
+fn parse_header(raw: &str) -> Result<(&str, &str), SimctlParseError> {
+    if let Some((name, value)) = raw.split_once(':')
+        && !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        && !value.chars().any(|c| c.is_control() && c != '\t')
+    {
+        return Ok((name, value.trim()));
+    }
+    Err(bad_net("--header <Key:Value>".to_owned()))
 }
 
 fn parse_rule_list(args: &[String]) -> Result<NetAction, SimctlParseError> {
@@ -311,6 +342,8 @@ fn parse_capture(args: &[String]) -> Result<NetAction, SimctlParseError> {
     let mut url = None;
     let mut status = 200_u16;
     let mut latency_ms = 0_u64;
+    let mut enabled = None;
+    let mut clear = false;
     let mut json = false;
     let mut i = 0_usize;
     while let Some(tok) = args.get(i).map(String::as_str) {
@@ -328,6 +361,8 @@ fn parse_capture(args: &[String]) -> Result<NetAction, SimctlParseError> {
                 i += 1;
                 status = parse_u16_net(req_net(args, i, "<status>")?)?;
             }
+            "--start" | "--stop" if enabled.is_none() => enabled = Some(tok == "--start"),
+            "--clear" => clear = true,
             "--latency-ms" => {
                 i += 1;
                 latency_ms = parse_u64_net(req_net(args, i, "<latency_ms>")?, "--latency-ms")?;
@@ -337,6 +372,9 @@ fn parse_capture(args: &[String]) -> Result<NetAction, SimctlParseError> {
             _ => return Err(bad_net(tok.to_owned())),
         }
         i += 1;
+    }
+    if (enabled.is_some() || clear) && url.is_some() {
+        return Err(bad_net("capture controls cannot append --url".into()));
     }
     let entry = url.map(|u| NetCaptureEntry {
         timestamp_ms: now_unix_ms(),
@@ -352,6 +390,8 @@ fn parse_capture(args: &[String]) -> Result<NetAction, SimctlParseError> {
     Ok(NetAction::Capture {
         device: device.ok_or(missing_net("<device>"))?,
         entry,
+        enabled,
+        clear,
         json,
     })
 }
@@ -429,6 +469,7 @@ fn parse_rule_action(raw: &str) -> Result<NetRuleAction, SimctlParseError> {
         "mock" => Ok(NetRuleAction::Mock),
         "delay" => Ok(NetRuleAction::Delay),
         "drop" => Ok(NetRuleAction::Drop),
+        "offline" => Ok(NetRuleAction::Offline),
         "reset" => Ok(NetRuleAction::Reset),
         "pass" => Ok(NetRuleAction::Pass),
         _ => Err(bad_net(format!("--action {raw}"))),
@@ -483,8 +524,10 @@ pub fn exec_net(ctx: &SimctlContext, action: &NetAction) -> SimctlOutcome {
         NetAction::Capture {
             device,
             entry,
+            enabled,
+            clear,
             json,
-        } => exec_capture(ctx, device, entry.as_ref(), *json),
+        } => exec_capture(ctx, device, entry.as_ref(), *enabled, *clear, *json),
         NetAction::ExportHar {
             device,
             output,
@@ -501,22 +544,97 @@ pub fn exec_net(ctx: &SimctlContext, action: &NetAction) -> SimctlOutcome {
     }
 }
 
-fn resolve_device_net_paths(
-    ctx: &SimctlContext,
-    device: &str,
-) -> Result<(PathBuf, PathBuf), SimctlOutcome> {
-    let state = load_reconciled_state(ctx).map_err(|e| SimctlOutcome::err(1, e))?;
-    let dev = resolve_device(&state.set.devices, &state.booted_flags, device)
+struct NetPaths {
+    rules: PathBuf,
+    ledger: PathBuf,
+    enabled: PathBuf,
+    booted: bool,
+    session: Option<SessionRecord>,
+}
+
+fn resolve_device_net_paths(ctx: &SimctlContext, device: &str) -> Result<NetPaths, SimctlOutcome> {
+    // Reconciliation deletes unreachable sessions. Keep the recorded socket
+    // directory available for explicit devices even while serve-sim is down.
+    let (set, flags) = if device == "booted" {
+        let state = load_reconciled_state(ctx).map_err(|e| SimctlOutcome::err(1, e))?;
+        (state.set, state.booted_flags)
+    } else {
+        (
+            load_device_set(&ctx.paths).map_err(|e| SimctlOutcome::err(1, e))?,
+            Vec::new(),
+        )
+    };
+    let dev = resolve_device(&set.devices, &flags, device)
         .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
-    let layout = device_layout(&ctx.paths, &dev.udid);
-    Ok((
-        layout
-            .data_dir
-            .join("Library/Preferences/xsim-net-rules.json"),
-        layout
-            .data_dir
-            .join("Library/Caches/xsim-net-capture.jsonl"),
-    ))
+    let data = device_layout(&ctx.paths, &dev.udid).data_dir;
+    Ok(NetPaths {
+        rules: data.join("Library/Preferences/xsim-net-rules.json"),
+        ledger: data.join("Library/Caches/xsim-net-capture.jsonl"),
+        enabled: data.join("Library/Preferences/xsim-net-capture-enabled"),
+        booted: device == "booted",
+        session: load_session_record(&ctx.paths, &dev.udid)
+            .map_err(|e| SimctlOutcome::err(1, e))?,
+    })
+}
+
+fn remove_if_present(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {}: {e}", path.display())),
+    }
+}
+
+fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("missing network state directory")?;
+    fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    let tmp = parent.join(format!(".net-{}", generate_uuid_v4_upper()?));
+    let mut file =
+        fs::File::create_new(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    if let Err(e) = file
+        .write_all(bytes)
+        .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o644)))
+        .and_then(|()| fs::rename(&tmp, path))
+    {
+        drop(fs::remove_file(tmp));
+        return Err(format!("publish {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+impl NetPaths {
+    fn sync(&self) -> Result<(), String> {
+        let Some(session) = &self.session else {
+            return Ok(());
+        };
+        let sock = session.socket_dir.join("serve.sock");
+        if sock.exists() && (self.booted || is_session_live(session)) {
+            // Older daemons may reject this route. Always publish directly too.
+            drop(unix_http_post(&sock, "/net/sync", b"{}"));
+        }
+        let flag = session.socket_dir.join("net-active");
+        if self.enabled.try_exists().map_err(|e| e.to_string())?
+            || !load_rules(&self.rules)?.rules.is_empty()
+        {
+            publish(&flag, b"")
+        } else {
+            remove_if_present(&flag)
+        }
+    }
+
+    fn control_capture(&self, enabled: Option<bool>, clear: bool) -> Result<(), String> {
+        if let Some(start) = enabled {
+            if start {
+                publish(&self.enabled, b"")?;
+            } else {
+                remove_if_present(&self.enabled)?;
+            }
+        }
+        if clear {
+            remove_if_present(&self.ledger)?;
+        }
+        self.sync()
+    }
 }
 
 fn load_rules(path: &Path) -> Result<NetRuleSet, String> {
@@ -527,12 +645,10 @@ fn load_rules(path: &Path) -> Result<NetRuleSet, String> {
     serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
-fn save_rules(path: &Path, rules: &NetRuleSet) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let json = serde_json::to_string_pretty(rules).map_err(|e| format!("encode rules: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))
+fn save_rules(paths: &NetPaths, rules: &NetRuleSet) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(rules).map_err(|e| format!("encode rules: {e}"))?;
+    publish(&paths.rules, &bytes)?;
+    paths.sync()
 }
 
 fn exec_rule_add(
@@ -541,17 +657,17 @@ fn exec_rule_add(
     rule: &NetMockRule,
     json: bool,
 ) -> SimctlOutcome {
-    let (rules_path, _cap) = match resolve_device_net_paths(ctx, device) {
+    let paths = match resolve_device_net_paths(ctx, device) {
         Ok(p) => p,
         Err(out) => return out,
     };
-    let mut set = match load_rules(&rules_path) {
+    let mut set = match load_rules(&paths.rules) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
     set.rules.retain(|r| r.id != rule.id);
     set.rules.push(rule.clone());
-    if let Err(err) = save_rules(&rules_path, &set) {
+    if let Err(err) = save_rules(&paths, &set) {
         return SimctlOutcome::err(1, err);
     }
     if json {
@@ -565,11 +681,11 @@ fn exec_rule_add(
 }
 
 fn exec_rule_list(ctx: &SimctlContext, device: &str, json: bool) -> SimctlOutcome {
-    let (rules_path, _cap) = match resolve_device_net_paths(ctx, device) {
+    let paths = match resolve_device_net_paths(ctx, device) {
         Ok(p) => p,
         Err(out) => return out,
     };
-    let set = match load_rules(&rules_path) {
+    let set = match load_rules(&paths.rules) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -595,11 +711,11 @@ fn exec_rule_clear(
     rule_id: Option<&str>,
     json: bool,
 ) -> SimctlOutcome {
-    let (rules_path, _cap) = match resolve_device_net_paths(ctx, device) {
+    let paths = match resolve_device_net_paths(ctx, device) {
         Ok(p) => p,
         Err(out) => return out,
     };
-    let mut set = match load_rules(&rules_path) {
+    let mut set = match load_rules(&paths.rules) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -607,7 +723,7 @@ fn exec_rule_clear(
         Some(id) => set.rules.retain(|r| r.id != id),
         None => set.rules.clear(),
     }
-    if let Err(err) = save_rules(&rules_path, &set) {
+    if let Err(err) = save_rules(&paths, &set) {
         return SimctlOutcome::err(1, err);
     }
     if json {
@@ -625,8 +741,11 @@ fn append_capture_entry(path: &Path, entry: &NetCaptureEntry) -> Result<(), Stri
         .append(true)
         .open(path)
         .map_err(|e| format!("open {}: {e}", path.display()))?;
-    let line = serde_json::to_string(entry).map_err(|e| format!("encode capture: {e}"))?;
-    writeln!(fh, "{line}").map_err(|e| format!("write capture: {e}"))
+    let mut line = serde_json::to_vec(entry).map_err(|e| format!("encode capture: {e}"))?;
+    line.push(b'\n');
+    fh.lock()
+        .and_then(|()| fh.write_all(&line))
+        .map_err(|e| format!("write capture: {e}"))
 }
 
 /// Read all capture entries from a device JSONL ledger.
@@ -651,18 +770,25 @@ fn exec_capture(
     ctx: &SimctlContext,
     device: &str,
     entry: Option<&NetCaptureEntry>,
+    enabled: Option<bool>,
+    clear: bool,
     json: bool,
 ) -> SimctlOutcome {
-    let (_rules_path, cap_path) = match resolve_device_net_paths(ctx, device) {
+    let paths = match resolve_device_net_paths(ctx, device) {
         Ok(p) => p,
         Err(out) => return out,
     };
-    if let Some(ev) = entry
-        && let Err(err) = append_capture_entry(&cap_path, ev)
+    if (enabled.is_some() || clear)
+        && let Err(err) = paths.control_capture(enabled, clear)
     {
         return SimctlOutcome::err(1, err);
     }
-    let list = match load_capture_entries(&cap_path) {
+    if let Some(ev) = entry
+        && let Err(err) = append_capture_entry(&paths.ledger, ev)
+    {
+        return SimctlOutcome::err(1, err);
+    }
+    let list = match load_capture_entries(&paths.ledger) {
         Ok(v) => v,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -679,11 +805,11 @@ fn exec_export_har(
     input: Option<&Path>,
     json: bool,
 ) -> SimctlOutcome {
-    let (_rules_path, default_cap) = match resolve_device_net_paths(ctx, device) {
+    let paths = match resolve_device_net_paths(ctx, device) {
         Ok(p) => p,
         Err(out) => return out,
     };
-    let cap_path = input.unwrap_or(&default_cap);
+    let cap_path = input.unwrap_or(&paths.ledger);
     let entries = match load_capture_entries(cap_path) {
         Ok(v) => v,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -713,11 +839,11 @@ fn exec_simulate(
     seq: u64,
     json: bool,
 ) -> SimctlOutcome {
-    let (rules_path, cap_path) = match resolve_device_net_paths(ctx, device) {
+    let paths = match resolve_device_net_paths(ctx, device) {
         Ok(p) => p,
         Err(out) => return out,
     };
-    let set = match load_rules(&rules_path) {
+    let set = match load_rules(&paths.rules) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -735,7 +861,7 @@ fn exec_simulate(
             .fault_triggered
             .then(|| format!("{:?}", decision.action).to_ascii_lowercase()),
     };
-    if let Err(err) = append_capture_entry(&cap_path, &entry) {
+    if let Err(err) = append_capture_entry(&paths.ledger, &entry) {
         return SimctlOutcome::err(1, err);
     }
     if json {
@@ -760,7 +886,9 @@ pub fn evaluate_request(rules: &[NetMockRule], method: &str, url: &str, seq: u64
             continue;
         }
         let triggered = match rule.action {
-            NetRuleAction::Drop | NetRuleAction::Reset => should_trigger_fault(rule, url, seq),
+            NetRuleAction::Drop | NetRuleAction::Offline | NetRuleAction::Reset => {
+                should_trigger_fault(rule, url, seq)
+            }
             NetRuleAction::Mock | NetRuleAction::Delay | NetRuleAction::Pass => false,
         };
         let eff_status = if triggered { 0 } else { rule.status };
@@ -809,7 +937,7 @@ pub fn matches_url_glob(pattern: &str, text: &str) -> bool {
     while t_idx < haystack.len() {
         let p_ch = pat.get(p_idx).copied();
         let t_ch = haystack.get(t_idx).copied();
-        if p_ch == Some(b'?') || p_ch.is_some() && p_ch == t_ch {
+        if p_ch == Some(b'?') || p_ch != Some(b'*') && p_ch == t_ch {
             p_idx += 1;
             t_idx += 1;
         } else if p_ch == Some(b'*') {
@@ -830,6 +958,27 @@ pub fn matches_url_glob(pattern: &str, text: &str) -> bool {
     p_idx == pat.len()
 }
 
+// Split Unix days into Gregorian 400-year eras starting in March, keeping
+// leap days at the end of the year. 719468 days separate that epoch and 1970.
+fn utc_timestamp(ms: u64) -> String {
+    let days = ms / 86_400_000 + 719_468;
+    let era = days / 146_097;
+    let day = days % 146_097;
+    let year = (day - day / 1460 + day / 36524 - day / 146_096) / 365;
+    let ordinal = day - (365 * year + year / 4 - year / 100);
+    let march_month = (5 * ordinal + 2) / 153;
+    let date = ordinal - (153 * march_month + 2) / 5 + 1;
+    let month = (march_month + 2) % 12 + 1;
+    let year = era * 400 + year + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{date:02}T{:02}:{:02}:{:02}.{:03}Z",
+        ms / 3_600_000 % 24,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
+}
+
 /// Build a HAR 1.2 archive JSON object from captured transactions.
 #[must_use]
 pub fn build_har_json(entries: &[NetCaptureEntry]) -> serde_json::Value {
@@ -837,18 +986,23 @@ pub fn build_har_json(entries: &[NetCaptureEntry]) -> serde_json::Value {
         .iter()
         .map(|ev| {
             json!({
-                "startedDateTime": format!("{}ms", ev.timestamp_ms),
+                "startedDateTime": utc_timestamp(ev.timestamp_ms),
                 "time": ev.latency_ms,
+                "cache": {},
+                "timings": {"send": 0, "wait": ev.latency_ms, "receive": 0},
                 "request": {
                     "method": ev.method,
                     "url": ev.url,
                     "httpVersion": "HTTP/1.1",
+                    "headers": [], "cookies": [], "queryString": [], "headersSize": -1,
                     "bodySize": ev.req_bytes,
                 },
                 "response": {
                     "status": ev.status,
                     "statusText": if ev.fault.is_some() { "FaultInjected" } else { "OK" },
                     "httpVersion": "HTTP/1.1",
+                    "headers": [], "cookies": [], "headersSize": -1, "redirectURL": "",
+                    "content": {"size": ev.resp_bytes, "mimeType": ""},
                     "bodySize": ev.resp_bytes,
                 },
                 "_xsimRuleId": ev.matched_rule_id,
@@ -901,7 +1055,7 @@ fn handle_loopback_http(
     if decision.delay_ms > 0 {
         thread::sleep(Duration::from_millis(decision.delay_ms.min(2_000)));
     }
-    if decision.fault_triggered && decision.action == NetRuleAction::Reset {
+    if decision.fault_triggered {
         drop(stream.shutdown(std::net::Shutdown::Both));
         return Ok(());
     }

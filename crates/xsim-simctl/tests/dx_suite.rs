@@ -702,3 +702,174 @@ fn rsp_tcp_unescapes_braces_and_allows_partial_memory_reads()
     assert_eq!(worker.join().ok().and_then(Result::ok), Some(4));
     Ok(())
 }
+
+fn net_session(root: &Path, udid: &str) -> Result<SimctlContext, String> {
+    let ctx = make_ctx(root);
+    seed_device(&ctx, udid);
+    let pid = std::process::id();
+    save_session_record(
+        &ctx.paths,
+        &SessionRecord {
+            udid: udid.to_owned(),
+            engine: "podman".into(),
+            container_name: "net".into(),
+            gpud_pid: None,
+            serve_pid: Some(pid),
+            serve_starttime: read_proc_starttime(pid),
+            power_pid: None,
+            container_pid: Some(pid),
+            container_starttime: read_proc_starttime(pid),
+            cgroup_freeze_path: None,
+            standby: false,
+            socket_dir: root.join("sock"),
+            session_dir: device_layout(&ctx.paths, udid).session_dir,
+        },
+    )?;
+    Ok(ctx)
+}
+
+#[test]
+fn net_capture_controls_keep_session_flag_in_sync_without_server() {
+    let root = fresh_temp_dir("controls");
+    let id = "EEEEEEEE-4444-4444-8444-444444444444";
+    let ctx = net_session(&root, id).unwrap();
+    let flag = root.join("sock/net-active");
+    let data = device_layout(&ctx.paths, id).data_dir;
+    let marker = data.join("Library/Preferences/xsim-net-capture-enabled");
+    let capture = |arg| run_cmd(&ctx, &["net", "capture", id, arg, "--json"]);
+    let add = run_cmd(
+        &ctx,
+        &[
+            "net", "rule-add", id, "--action", "offline", "--url", "*", "--id", "offline",
+        ],
+    );
+    assert_eq!(add.exit_code, EXIT_OK, "{}", add.stderr);
+    assert!(flag.exists());
+    let sim = run_cmd(
+        &ctx,
+        &[
+            "net",
+            "simulate",
+            id,
+            "--url",
+            "https://example.invalid",
+            "--json",
+        ],
+    );
+    let decision: Value = serde_json::from_str(&sim.stdout).unwrap();
+    assert_eq!(decision["fault_triggered"], true);
+    assert_eq!(decision["status"], 0);
+    assert_eq!(capture("--start").exit_code, EXIT_OK);
+    assert!(marker.exists());
+    assert_eq!(capture("--stop").exit_code, EXIT_OK);
+    assert!(!marker.exists());
+    assert!(flag.exists());
+    assert_eq!(capture("--start").exit_code, EXIT_OK);
+    assert_eq!(run_cmd(&ctx, &["net", "rule-clear", id]).exit_code, EXIT_OK);
+    assert!(flag.exists());
+    assert_eq!(capture("--clear").stdout.trim(), "[]");
+    assert!(!data.join("Library/Caches/xsim-net-capture.jsonl").exists());
+    assert!(flag.exists());
+    assert_eq!(capture("--stop").exit_code, EXIT_OK);
+    assert!(!flag.exists());
+    assert_eq!(
+        run_cmd(&ctx, &["net", "capture", id, "--start", "--stop"]).exit_code,
+        EXIT_USAGE
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn net_repeated_headers_and_live_sync() {
+    use std::io::{BufRead as _, BufReader};
+    let root = fresh_temp_dir("sync");
+    let id = "FFFFFFFF-4444-4444-8444-444444444444";
+    let ctx = net_session(&root, id).unwrap();
+    fs::create_dir(root.join("sock")).unwrap();
+    let sock = UnixListener::bind(root.join("sock/serve.sock")).unwrap();
+    let server = thread::spawn(move || {
+        for path in ["GET /health", "POST /net/sync"] {
+            let (mut stream, _) = sock.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with(path));
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            }
+            if path.starts_with("POST") {
+                let mut body = [0; 2];
+                reader.read_exact(&mut body).unwrap();
+                assert_eq!(&body, b"{}");
+            }
+            let body = r#"{"ok":true,"frames_received":1,"input_connected":true}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let add = run_cmd(
+        &ctx,
+        &[
+            "net",
+            "rule-add",
+            id,
+            "--url",
+            "*",
+            "--header",
+            "X-Test: a:b",
+            "--header",
+            "Content-Type:application/json",
+            "--json",
+        ],
+    );
+    assert_eq!(add.exit_code, EXIT_OK, "{}", add.stderr);
+    server.join().unwrap();
+    let rules: Value = serde_json::from_str(&add.stdout).unwrap();
+    assert_eq!(
+        rules["rules"][0]["headers"],
+        json!({"X-Test":"a:b","Content-Type":"application/json"})
+    );
+    assert!(root.join("sock/net-active").exists());
+    for bad in ["missing", ":empty", "bad name:x", "X-Test:a\r\nExtra:bad"] {
+        assert_eq!(
+            run_cmd(
+                &ctx,
+                &["net", "rule-add", id, "--url", "*", "--header", bad]
+            )
+            .exit_code,
+            EXIT_USAGE
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn net_har_formats_utc_milliseconds_across_leap_days() {
+    use xsim_simctl::net_mock::{NetCaptureEntry, build_har_json};
+    for (timestamp_ms, expected) in [
+        (0, "1970-01-01T00:00:00.000Z"),
+        (951_827_696_789, "2000-02-29T12:34:56.789Z"),
+        (4_107_542_400_001, "2100-03-01T00:00:00.001Z"),
+    ] {
+        let har = build_har_json(&[NetCaptureEntry {
+            timestamp_ms,
+            method: "GET".into(),
+            url: "https://test.invalid".into(),
+            status: 200,
+            latency_ms: 1,
+            req_bytes: 0,
+            resp_bytes: 4,
+            matched_rule_id: None,
+            fault: None,
+        }]);
+        let entry = &har["log"]["entries"][0];
+        assert_eq!(entry["startedDateTime"], expected);
+        assert_eq!(entry["response"]["content"]["size"], 4);
+        assert_eq!(entry["timings"]["wait"], 1);
+    }
+}
