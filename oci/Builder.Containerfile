@@ -31,6 +31,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxml2-dev \
     libbsd-dev \
     libxrandr-dev \
+    libxi-dev \
     libxcursor-dev \
     libxkbfile-dev \
     libgif-dev \
@@ -38,6 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libavcodec-dev \
     libavformat-dev \
     libswresample-dev \
+    libswscale-dev \
     libpulse-dev \
     libdbus-1-dev \
     libcap-dev \

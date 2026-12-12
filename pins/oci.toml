@@ -1,4 +1,4 @@
-# Pinned StackFlip XSim OCI runtime image digest (Phase A Wave 6.29 linux/amd64 rebuild).
+# Pinned StackFlip XSim OCI runtime image digest (Phase B Darling upstream sync linux/amd64 rebuild).
 # Stage H multi-arch (`--arch x86_64|arm64`) M2-folded Containerfile & build_adapters
 # recipes target the updated pins in `pins/forks.toml`; this digest is pinned to the
 # live-verified M2-folded `-O2` `linux/amd64` container image (`localhost/xsim-runtime:wave6.29`).
@@ -7,6 +7,6 @@ milestone = "xsim-wave6.29"
 repository = "ghcr.io/stackflip/xsim-runtime"
 local_tag = "localhost/xsim-runtime:wave6.29"
 tag = "wave6.29"
-digest = "sha256:f8291151a5ec78af502cc94a30b7b07d37c265a40a50223c56bd8e81db6ff156"
-image_id = "3d8706c90918359513a2935b5a7637cf615777e9f6d5be4918a08f7755bb5dd1"
+digest = "sha256:4cde6d099e811fccfaf6dbeae74b9e9edd9fbdb35d6c2b2b31bbe258fd27bd1f"
+image_id = "ddb4e3caefe327dbafd2602e7dd18b88c45938c467c6ab98bbf4b8b7b9aaf273"
 platform = "linux/amd64"

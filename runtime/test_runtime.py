@@ -522,6 +522,10 @@ class RuntimeUnitTests(unittest.TestCase):
             diag_fast = plistlib.loads((sess_fast / "config/jobs/com.apple.diagnosticd.plist").read_bytes())
             self.assertIs(diag_fast["RunAtLoad"], False)
             bp = plistlib.loads((sess_fast / "config/launchd_bootstrap.plist").read_bytes())
+            self.assertEqual(
+                bp["Bootstrap"]["BinaryOrderPreference"],
+                "arm64" if os.uname().machine.lower() in ("aarch64", "arm64") else "x86_64",
+            )
             self.assertEqual(bp["Bootstrap"]["Self"]["XSIM_RUNTIME_HOST_INIT"], "0")
             self.assertNotIn("XSIM_RUNTIME_HOST_INIT", bp["Bootstrap"]["Child"])
             self.assertNotIn("DYLD_INSERT_LIBRARIES", bp["Bootstrap"]["Self"])
@@ -1202,9 +1206,17 @@ class RuntimeUnitTests(unittest.TestCase):
             prefix = root / "prefix"
             in_container_boot.stage_timezone(prefix, "Europe/Paris", zi)
             target = "/var/db/timezone/zoneinfo/Europe/Paris"
-            for link in (prefix / "private/var/db/timezone/localtime", prefix / "private/etc/localtime"):
+            for link in (
+                prefix / "private/var/db/timezone/localtime",
+                prefix / "var/db/timezone/localtime",
+                prefix / "private/etc/localtime",
+            ):
                 self.assertTrue(link.is_symlink())
                 self.assertEqual(os.readlink(link), target)
+            self.assertTrue((prefix / "var/db/timezone/zoneinfo").is_symlink())
+            self.assertEqual(
+                os.readlink(prefix / "var/db/timezone/zoneinfo"), "/usr/share/zoneinfo"
+            )
             copied = prefix / "private/var/db/timezone/zoneinfo/Europe/Paris"
             self.assertEqual(copied.read_bytes(), b"TZif-Europe/Paris")
             self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o644)
@@ -1319,7 +1331,7 @@ class RuntimeUnitTests(unittest.TestCase):
         self.assertIn("/bin/launchctl load /Volumes/SystemRoot/var/lib/xsim/session/config/parent-job.plist &", script)
         self.assertIn("for pid in $pids; do wait \"$pid\" || rc=$?; done", script)
 
-    def test_ensure_prefix_accounts_keeps_var_unshadowed(self) -> None:
+    def test_ensure_prefix_accounts_keeps_var_real_and_migrates_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             prefix = Path(tmp) / "prefix"
             etc_dir = prefix / "private/etc"
@@ -1333,32 +1345,45 @@ class RuntimeUnitTests(unittest.TestCase):
             stale_var_run.mkdir(parents=True)
             (stale_var_run / "mDNSResponder").symlink_to("/stale/mdns.sock")
             (stale_var_run / "shellspawn.sock").write_text("", encoding="utf-8")
+            stale_priv_run = prefix / "private/var/run"
+            stale_priv_run.mkdir(parents=True)
+            (stale_priv_run / "mDNSResponder").symlink_to("/stale/mdns.sock")
+            (stale_priv_run / "shellspawn.sock").write_text("", encoding="utf-8")
 
             in_container_boot.ensure_prefix_accounts(prefix)
-            self.assertTrue((prefix / "var").is_symlink())
-            self.assertEqual(os.readlink(prefix / "var"), "private/var")
-            self.assertTrue((prefix / "private/var/run").is_dir())
-            self.assertTrue((prefix / "private/var/log").is_dir())
+            for base_rel in ("var", "private/var"):
+                base = prefix / base_rel
+                self.assertTrue(base.is_dir())
+                self.assertFalse(base.is_symlink())
+                for sub in ("run", "log", "tmp"):
+                    sub_dir = base / sub
+                    self.assertTrue(sub_dir.is_dir())
+                    self.assertFalse(sub_dir.is_symlink())
+                self.assertFalse((base / "run/mDNSResponder").is_symlink())
+                self.assertFalse((base / "run/mDNSResponder").exists())
+                self.assertFalse((base / "run/shellspawn.sock").exists())
             self.assertEqual(
-                (prefix / "private/var/tmp/launchd/state").read_text(encoding="utf-8"),
+                (prefix / "var/tmp/launchd/state").read_text(encoding="utf-8"),
                 "ok",
             )
-            self.assertFalse((prefix / "private/var/run/mDNSResponder").is_symlink())
-            self.assertFalse((prefix / "private/var/run/mDNSResponder").exists())
-            self.assertFalse((prefix / "private/var/run/shellspawn.sock").exists())
 
-            # Idempotent re-run cleans stale private/var/run entries and keeps symlink.
-            (prefix / "private/var/run/mDNSResponder").symlink_to("/stale/mdns.sock")
-            (prefix / "private/var/run/shellspawn.sock").write_text("", encoding="utf-8")
-            in_container_boot.ensure_prefix_accounts(prefix)
-            self.assertTrue((prefix / "var").is_symlink())
-            self.assertEqual(os.readlink(prefix / "var"), "private/var")
-            self.assertFalse((prefix / "private/var/run/mDNSResponder").is_symlink())
-            self.assertFalse((prefix / "private/var/run/shellspawn.sock").exists())
-            self.assertEqual(
-                (prefix / "private/var/tmp/launchd/state").read_text(encoding="utf-8"),
-                "ok",
-            )
+            # Legacy var -> private/var symlink migrates cleanly back to real var/{run,log,tmp}.
+            prefix_legacy = Path(tmp) / "prefix-legacy"
+            (prefix_legacy / "private/etc").mkdir(parents=True)
+            for fname in ("passwd", "master.passwd", "group"):
+                (prefix_legacy / "private/etc" / fname).write_text("", encoding="utf-8")
+            (prefix_legacy / "private/var/run").mkdir(parents=True)
+            (prefix_legacy / "private/var/run/mDNSResponder").symlink_to("/stale/mdns.sock")
+            (prefix_legacy / "var").symlink_to("private/var")
+
+            in_container_boot.ensure_prefix_accounts(prefix_legacy)
+            self.assertTrue((prefix_legacy / "var").is_dir())
+            self.assertFalse((prefix_legacy / "var").is_symlink())
+            for sub in ("run", "log", "tmp"):
+                self.assertTrue((prefix_legacy / "var" / sub).is_dir())
+                self.assertFalse((prefix_legacy / "var" / sub).is_symlink())
+            self.assertFalse((prefix_legacy / "private/var/run/mDNSResponder").is_symlink())
+            self.assertFalse((prefix_legacy / "private/var/run/mDNSResponder").exists())
 
     def test_ensure_owned_uid_gid_walks_and_skips_matching(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

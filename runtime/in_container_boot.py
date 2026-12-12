@@ -79,13 +79,27 @@ def stage_timezone(prefix: Path, zone: str, zoneinfo_dir: Path = ZONEINFO_CONTAI
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(zoneinfo_dir / zone, dst)
             os.chmod(dst, 0o644)
-    for link in (tz_root / "localtime", prefix / "private/etc/localtime"):
+    var_tz_root = prefix / "var/db/timezone"
+    var_tz_zoneinfo = var_tz_root / "zoneinfo"
+    var_tz_root.mkdir(parents=True, exist_ok=True)
+    if var_tz_zoneinfo.is_symlink():
+        if os.readlink(var_tz_zoneinfo) != "/usr/share/zoneinfo":
+            var_tz_zoneinfo.unlink()
+    elif var_tz_zoneinfo.is_dir():
+        shutil.rmtree(var_tz_zoneinfo)
+    elif var_tz_zoneinfo.exists():
+        var_tz_zoneinfo.unlink()
+    if not var_tz_zoneinfo.is_symlink():
+        var_tz_zoneinfo.symlink_to("/usr/share/zoneinfo")
+    for link in (tz_root / "localtime", var_tz_root / "localtime", prefix / "private/etc/localtime"):
         link.parent.mkdir(parents=True, exist_ok=True)
         link.unlink(missing_ok=True)
         link.symlink_to(f"/var/db/timezone/zoneinfo/{zone}")
-    _ensure_owned_uid_gid(tz_root, os.geteuid() or 1000, os.getegid() or 1000)
-    for d, _, _ in os.walk(tz_root):
-        os.chmod(d, 0o755)
+    uid, gid = os.geteuid() or 1000, os.getegid() or 1000
+    for root_p in (tz_root, var_tz_root):
+        _ensure_owned_uid_gid(root_p, uid, gid)
+        for d, _, _ in os.walk(root_p):
+            os.chmod(d, 0o755)
 
 
 def read_cgroup_memory_limit_bytes() -> int | None:
@@ -263,26 +277,6 @@ def _unlink_stale_run_entries(run_dir: Path) -> None:
                 target.unlink()
 
 
-def _merge_tree_into(src: Path, dst: Path) -> None:
-    """Merge any prefix/var subtree into prefix/private/var without overwriting existing files."""
-    if src.is_dir() and not src.is_symlink():
-        if dst.is_dir() and not dst.is_symlink():
-            for child in list(src.iterdir()):
-                _merge_tree_into(child, dst / child.name)
-            src.rmdir()
-            return
-        if not dst.is_symlink() and not dst.exists():
-            shutil.move(str(src), str(dst))
-            return
-        shutil.rmtree(src)
-        return
-    if not dst.is_symlink() and not dst.exists():
-        shutil.move(str(src), str(dst))
-        return
-    with contextlib.suppress(OSError):
-        src.unlink()
-
-
 def ensure_prefix_accounts(prefix: Path) -> list[str]:
     """Idempotently populate UID 1000, Apple system accounts, resolv.conf, and iokitd override."""
     etc_dir = prefix / "private/etc"
@@ -323,32 +317,20 @@ def ensure_prefix_accounts(prefix: Path) -> list[str]:
             resolv_dst.write_bytes(src_bytes)
             os.chmod(resolv_dst, 0o644)
 
-    priv_var = prefix / "private/var"
-    priv_run = priv_var / "run"
-    for subdir in ("run", "log", "tmp"):
-        (priv_var / subdir).mkdir(parents=True, exist_ok=True)
-    os.chmod(priv_run, 0o777)
-    _unlink_stale_run_entries(priv_run)
-
-    # Fresh darling --help (setupPrefix) creates real prefix/var/{run,log,tmp} dirs.
-    # Leave any real directory at prefix/var and it shadows lowerdir's /var -> private/var
-    # symlink in overlayfs, hiding private/var/run and breaking shellspawn.sock.
-    var_dir = prefix / "var"
-    if var_dir.is_dir() and not var_dir.is_symlink():
-        var_run = var_dir / "run"
-        if var_run.is_dir() and not var_run.is_symlink():
-            _unlink_stale_run_entries(var_run)
-        for child in list(var_dir.iterdir()):
-            _merge_tree_into(child, priv_var / child.name)
-        var_dir.rmdir()
-    elif var_dir.is_symlink():
-        if os.readlink(var_dir) != "private/var":
-            var_dir.unlink()
-    elif var_dir.exists():
-        var_dir.unlink()
-
-    if not var_dir.is_symlink():
-        var_dir.symlink_to("private/var")
+    # Keep both prefix/private/var and prefix/var as real directories (matching upstream
+    # darlingClassifyPrefix lstat() marker checks) and clean stale daemon sockets in both.
+    for base_rel in ("private/var", "var"):
+        var_base = prefix / base_rel
+        if var_base.is_symlink() or (var_base.exists() and not var_base.is_dir()):
+            var_base.unlink()
+        for subdir in ("run", "log", "tmp"):
+            sub_dir = var_base / subdir
+            if sub_dir.is_symlink() or (sub_dir.exists() and not sub_dir.is_dir()):
+                sub_dir.unlink()
+            sub_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(var_base / "run", 0o777)
+        os.chmod(var_base / "tmp", 0o1777)
+        _unlink_stale_run_entries(var_base / "run")
 
     overrides_path = prefix / "private/var/db/launchd.db/com.apple.launchd/overrides.plist"
     overrides_path.parent.mkdir(parents=True, exist_ok=True)
@@ -815,12 +797,14 @@ def stage_boot_configurations(
         write_rewritten_job(ui_jobs, label, ui_extra)
 
     sim_label = f"org.xsim.device.{udid}.launchd_sim"
+    binary_order = "arm64" if os.uname().machine.lower() in ("aarch64", "arm64") else "x86_64"
     bootstrap_plist = {
         "Bootstrap": {
             "Self": self_env,
             "Child": child_env,
             "ChildDefaults": child_defaults_env,
             "Paths": [f"{session_darwin}/config/jobs"],
+            "BinaryOrderPreference": binary_order,
             "SimulatorRuntimeRoot": overlay_darwin,
         },
         "LogAllBootstrapErrors": bool(debug_logs),

@@ -28,6 +28,7 @@ ARCH_PLATFORMS = {
 }
 DEFAULT_INSTALL_COMPONENTS = (
     "core",
+    "core_native",
     "system",
     "cli",
     "cli_gui_common",
@@ -218,7 +219,7 @@ cmake -G Ninja -S /src/apfs-fuse -B /work/build-apfs \
 cmake --build /work/build-apfs --target apfs-fuse -j "${{JOBS}}"
 install -m 0755 /work/build-apfs/apfs-fuse /out/apfs-fuse
 
-echo "[2/3] Building Darling core + cli;gui + darlingserver + mldr (native Release -O2, {arch})..."
+echo "[2/3] Building Darling core + cli;gui;gui_stubs + darlingserver + mldr (native Release -O2, {arch})..."
 env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
     cmake -G "Unix Makefiles" -S /src/darling -B /work/build-darling \
     -DCMAKE_BUILD_TYPE=Release \
@@ -227,7 +228,7 @@ env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DDEBIAN_PACKAGING=ON \
     -DJSC_UNIFIED_BUILD=ON \
-    "-DCOMPONENTS=cli;gui" \
+    "-DCOMPONENTS=cli;gui;gui_stubs" \
     -DTARGET_i386=OFF \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
