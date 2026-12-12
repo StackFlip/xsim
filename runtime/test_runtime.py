@@ -20,7 +20,7 @@ REPO_ROOT = RUNTIME_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from runtime import boot_session, common, frame_receiver, in_container_boot, prepare_runtime  # noqa: E402
+from runtime import adhoc_codesign, boot_session, common, frame_receiver, in_container_boot, prepare_runtime  # noqa: E402
 
 BANNED_HOST_TOKENS = (
     "/home/" + "sal",
@@ -600,8 +600,8 @@ class RuntimeUnitTests(unittest.TestCase):
             for deferred_label in ("com.apple.locationd", "com.apple.navd"):
                 self.assertTrue((sess_full / f"deferred-config/jobs/{deferred_label}.plist").is_symlink())
                 self.assertFalse((sess_full / f"config/jobs/{deferred_label}.plist").exists())
-            self.assertFalse((sess_full / "config/jobs/com.apple.chronod.plist").exists())
-            self.assertTrue((sess_full / "deferred-config/jobs/com.apple.chronod.plist").is_file())
+            self.assertTrue((sess_full / "config/jobs/com.apple.chronod.plist").is_file())
+            self.assertFalse((sess_full / "deferred-config/jobs/com.apple.chronod.plist").exists())
             self.assertFalse((sess_full / "deferred-config/jobs/com.apple.fontservicesd.plist").exists())
             self.assertTrue((sess_full / "deferred-config/jobs/com.apple.dmd.plist").is_symlink())
             deferred_full = staged_full["deferred_jobs"]
@@ -611,8 +611,6 @@ class RuntimeUnitTests(unittest.TestCase):
                 len(in_container_boot.DEFERRED_SYMLINK_JOBS) + len(in_container_boot.FULL_DEFERRED_SYMLINK_JOBS),
             )
             for deferred_entry in (sess_full / "deferred-config/jobs").iterdir():
-                if deferred_entry.name == "com.apple.chronod.plist":
-                    continue  # debug_logs=True rewrites chronod with log capture paths
                 self.assertTrue(deferred_entry.is_symlink(), deferred_entry.name)
             self.assertTrue((sess_full / "deferred-config/jobs/com.apple.tccd.plist").is_symlink())
             self.assertFalse((sess_full / "config/jobs/com.apple.tccd.plist").exists())
@@ -1134,14 +1132,19 @@ class RuntimeUnitTests(unittest.TestCase):
         )
         return sess
 
-    def test_chronod_locationd_navd_start_deferred_not_on_demand_eager(self) -> None:
+    def test_locationd_navd_deferred_and_chronod_ondemand_eager(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("XSIM_CAPTURE_UI_DAEMON_LOGS", None)
             sess = self._stage(Path(tmp), "full")
-            for label in ("com.apple.chronod", "com.apple.locationd", "com.apple.navd"):
+            for label in ("com.apple.locationd", "com.apple.navd"):
                 self.assertTrue((sess / f"deferred-config/jobs/{label}.plist").is_symlink(), label)
                 self.assertFalse((sess / f"config/jobs/{label}.plist").exists(), label)
-            self.assertEqual(in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S, 0.5)
+            chronod_path = sess / "config/jobs/com.apple.chronod.plist"
+            self.assertTrue(chronod_path.is_file() and not chronod_path.is_symlink())
+            self.assertFalse((sess / "deferred-config/jobs/com.apple.chronod.plist").exists())
+            chronod_plist = plistlib.loads(chronod_path.read_bytes())
+            self.assertFalse(chronod_plist["RunAtLoad"])
+            self.assertEqual(in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S, 1.0)
 
     def test_capture_ui_daemon_logs_rewrites_three_daemons(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1149,10 +1152,10 @@ class RuntimeUnitTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "1"}):
                 sess = self._stage(root, "capture")
             logs = "/Volumes/SystemRoot/var/lib/xsim/session/logs"
-            for label, jobs in (
-                ("com.apple.iconservices.iconservicesagent", "config/jobs"),
-                ("com.apple.PosterBoard", "config/jobs"),
-                ("com.apple.chronod", "deferred-config/jobs"),
+            for label, jobs, expect_ondemand in (
+                ("com.apple.iconservices.iconservicesagent", "config/jobs", False),
+                ("com.apple.PosterBoard", "config/jobs", False),
+                ("com.apple.chronod", "config/jobs", True),
             ):
                 path = sess / jobs / f"{label}.plist"
                 self.assertTrue(path.is_file() and not path.is_symlink(), label)
@@ -1161,6 +1164,9 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertEqual(job["StandardErrorPath"], f"{logs}/{label}.stderr.log")
                 self.assertNotIn("OS_ACTIVITY_MODE", job["EnvironmentVariables"])
                 self.assertEqual(job["EnvironmentVariables"]["ACTIVITY_LOG_STDERR"], "1")
+                self.assertNotIn("OBJC_PRINT_EXCEPTION_THROW", job["EnvironmentVariables"])
+                if expect_ondemand:
+                    self.assertFalse(job["RunAtLoad"])
             self.assertTrue((sess / "config/jobs/com.apple.systemstatusd.plist").is_symlink())
             with mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "0"}):
                 quiet = self._stage(root, "quiet")
@@ -1606,6 +1612,79 @@ class RuntimeUnitTests(unittest.TestCase):
             in_container_boot.ensure_device_data(data)
             self.assertEqual(stat.S_IMODE(lsd.stat().st_mode), 0o755)
             self.assertEqual(stat.S_IMODE((data / "var/db").stat().st_mode) & 0o755, 0o755)
+
+    def test_adhoc_codesign_emits_slot7_der_entitlements_and_hashes(self) -> None:
+        # Minimal thin x86_64 Mach-O with __TEXT + __LINKEDIT and header room for LC_CODE_SIGNATURE
+        text_seg = struct.pack(
+            "<II16sQQQQiiii",
+            adhoc_codesign.LC_SEGMENT_64,
+            72,
+            b"__TEXT".ljust(16, b"\x00"),
+            0x100000000,
+            4096,
+            0,
+            4096,
+            5,
+            5,
+            0,
+            0,
+        )
+        linkedit_seg = struct.pack(
+            "<II16sQQQQiiii",
+            adhoc_codesign.LC_SEGMENT_64,
+            72,
+            b"__LINKEDIT".ljust(16, b"\x00"),
+            0x100001000,
+            4096,
+            4096,
+            0,
+            1,
+            1,
+            0,
+            0,
+        )
+        cmds = text_seg + linkedit_seg
+        hdr = struct.pack("<IIIIIIII", adhoc_codesign.MH_MAGIC_64, 0x01000007, 3, 2, 2, len(cmds), 0, 0)
+        raw = hdr + cmds + b"\x00" * (4096 - len(hdr) - len(cmds))
+        ents = {
+            "application-identifier": "dev.stackflip.test",
+            "com.apple.locationd.authorizeapplications": True,
+            "disabled-flag": False,
+            "numeric-limit": 42,
+            "com.apple.private.tcc.allow": ["kTCCServicePhotos", "kTCCServiceCamera"],
+        }
+        signed = adhoc_codesign.sign_macho_adhoc_bytes(raw, identifier="dev.stackflip.test", entitlements=ents)
+        sizeofcmds = struct.unpack_from("<I", signed, 20)[0]
+        cmd_id, _, sig_off, _ = struct.unpack_from(
+            "<IIII", signed, 32 + sizeofcmds - adhoc_codesign._LINKEDIT_DATA_SIZE
+        )
+        self.assertEqual(cmd_id, adhoc_codesign.LC_CODE_SIGNATURE)
+        sb_magic, _, sb_count = struct.unpack_from(">III", signed, sig_off)
+        self.assertEqual((sb_magic, sb_count), (adhoc_codesign.CSMAGIC_EMBEDDED_SIGNATURE, 3))
+        slots: dict[int, bytes] = {}
+        for i in range(sb_count):
+            stype, soff = struct.unpack_from(">II", signed, sig_off + 12 + i * 8)
+            smagic, slen = struct.unpack_from(">II", signed, sig_off + soff)
+            slots[stype] = signed[sig_off + soff : sig_off + soff + slen]
+            if stype == 0:
+                self.assertEqual(smagic, adhoc_codesign.CSMAGIC_CODEDIRECTORY)
+            elif stype == 5:
+                self.assertEqual(smagic, adhoc_codesign.CSMAGIC_EMBEDDED_ENTITLEMENTS)
+            elif stype == 7:
+                self.assertEqual(smagic, adhoc_codesign.CSMAGIC_EMBEDDED_DER_ENTITLEMENTS)
+        self.assertEqual(set(slots.keys()), {0, 5, 7})
+        cd = slots[0]
+        hash_off, _ident_off, n_special, _n_code = struct.unpack_from(">IIII", cd, 16)
+        self.assertEqual(n_special, 7)
+        self.assertEqual(cd[hash_off - 5 * 32 : hash_off - 4 * 32], hashlib.sha256(slots[5]).digest())
+        self.assertEqual(cd[hash_off - 7 * 32 : hash_off - 6 * 32], hashlib.sha256(slots[7]).digest())
+        # Verify slot 7 DER payload structure and encoded values
+        der_payload = slots[7][8:]
+        self.assertEqual(der_payload[0], 0x70)
+        self.assertIn(b"\x0c)com.apple.locationd.authorizeapplications\x01\x01\xff", der_payload)
+        self.assertIn(b"\x0c\rdisabled-flag\x01\x01\x00", der_payload)
+        self.assertIn(b"\x0c\rnumeric-limit\x02\x01*", der_payload)
+        self.assertIn(b"\x0c\x11kTCCServicePhotos", der_payload)
 
 
 if __name__ == "__main__":

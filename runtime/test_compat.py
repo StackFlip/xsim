@@ -366,11 +366,12 @@ void* __bsd_syscall_table[600] = {
         self.assertEqual(in_container_boot.FULL_EAGER_SYMLINK_JOBS, ())
         self.assertEqual(
             in_container_boot.FULL_ONDEMAND_EAGER_JOBS,
-            ("com.apple.fontservicesd", "com.apple.sleepd"),
+            ("com.apple.chronod", "com.apple.fontservicesd", "com.apple.sleepd"),
         )
-        for label in ("com.apple.chronod", "com.apple.locationd", "com.apple.navd"):
+        for label in ("com.apple.locationd", "com.apple.navd"):
             self.assertIn(label, in_container_boot.FULL_DEFERRED_SYMLINK_JOBS)
             self.assertNotIn(label, in_container_boot.FULL_ONDEMAND_EAGER_JOBS)
+        self.assertNotIn("com.apple.chronod", in_container_boot.FULL_DEFERRED_SYMLINK_JOBS)
         self.assertEqual(
             in_container_boot.FULL_OPTIONAL_ONDEMAND_JOBS,
             ("com.apple.usernotificationsd", "com.apple.logd"),
@@ -481,7 +482,7 @@ void* __bsd_syscall_table[600] = {
         self.assertGreater(data_size, 112)
         sb_magic, _sb_len, sb_count = struct.unpack_from(">III", signed, data_off)
         self.assertEqual(sb_magic, adhoc_codesign.CSMAGIC_EMBEDDED_SIGNATURE)
-        self.assertEqual(sb_count, 2)
+        self.assertEqual(sb_count, 3)
         resigned = adhoc_codesign.sign_macho_adhoc_bytes(
             signed,
             identifier="dev.stackflip.unit-test",

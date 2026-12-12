@@ -45,18 +45,22 @@ NETWORKING_L2_SYMLINK_JOBS = (
 
 ZONEINFO_CONTAINER_DIR = Path("/usr/share/zoneinfo")
 FALLBACK_TZ = "UTC"
-_TZ_SEGMENT_RE = re.compile(r"[A-Za-z0-9_+-]+")
+_TZ_SEG = re.compile(r"[A-Za-z0-9_+-]+")
 
 
 def is_valid_tz_name(zone: str) -> bool:
-    """Return True for safe IANA names: <=64 ASCII bytes, no `..`, `/`-separated `[A-Za-z0-9_+-]+`."""
-    if not zone or len(zone) > 64 or not zone.isascii() or ".." in zone:
-        return False
-    return all(_TZ_SEGMENT_RE.fullmatch(seg) for seg in zone.split("/"))
+    """Return True for safe IANA timezone names."""
+    return (
+        bool(zone)
+        and len(zone) <= 64
+        and zone.isascii()
+        and ".." not in zone
+        and all(_TZ_SEG.fullmatch(s) for s in zone.split("/"))
+    )
 
 
 def resolve_host_tz(raw: str | None, zoneinfo_dir: Path = ZONEINFO_CONTAINER_DIR) -> tuple[str, str | None]:
-    """Validate `XSIM_HOST_TZ`; return `(zone, warning)`, falling back to `UTC` when invalid."""
+    """Validate `XSIM_HOST_TZ` or fall back to `UTC` with warning."""
     zone = (raw or "").strip()
     if not zone:
         return FALLBACK_TZ, None
@@ -68,9 +72,9 @@ def resolve_host_tz(raw: str | None, zoneinfo_dir: Path = ZONEINFO_CONTAINER_DIR
 
 
 def stage_timezone(prefix: Path, zone: str, zoneinfo_dir: Path = ZONEINFO_CONTAINER_DIR) -> None:
-    """Copy `zone` into the prefix; link `/var/db/timezone/localtime` and `/etc/localtime` to it."""
+    """Copy `zone` into prefix and link `localtime` to it."""
     tz_root = prefix / "private/var/db/timezone"
-    shutil.rmtree(tz_root / "zoneinfo", ignore_errors=True)
+    shutil.rmtree(tz_root / "zoneinfo", True)
     for dst in (tz_root / "zoneinfo" / zone, prefix / "usr/share/zoneinfo" / zone):
         if not dst.exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -80,14 +84,13 @@ def stage_timezone(prefix: Path, zone: str, zoneinfo_dir: Path = ZONEINFO_CONTAI
         link.parent.mkdir(parents=True, exist_ok=True)
         link.unlink(missing_ok=True)
         link.symlink_to(f"/var/db/timezone/zoneinfo/{zone}")
-    uid, gid = os.geteuid(), os.getegid()
-    _ensure_owned_uid_gid(tz_root, uid or 1000, gid or 1000)
-    for dirpath, _dirs, _files in os.walk(tz_root):
-        os.chmod(dirpath, 0o755)
+    _ensure_owned_uid_gid(tz_root, os.geteuid() or 1000, os.getegid() or 1000)
+    for d, _, _ in os.walk(tz_root):
+        os.chmod(d, 0o755)
 
 
 def read_cgroup_memory_limit_bytes() -> int | None:
-    """Return the cgroup v2 memory ceiling in bytes, or `None` when unlimited/unknown."""
+    """Return cgroup v2 memory.max in bytes, or `None`."""
     with contextlib.suppress(OSError):
         raw = Path("/sys/fs/cgroup/memory.max").read_text().strip()
         if raw.isdigit():
@@ -177,6 +180,7 @@ FULL_ONLY_SYMLINK_JOBS = (
 FULL_EAGER_SYMLINK_JOBS = ()
 
 FULL_ONDEMAND_EAGER_JOBS = (
+    "com.apple.chronod",
     "com.apple.fontservicesd",
     "com.apple.sleepd",
 )
@@ -686,8 +690,9 @@ def stage_boot_configurations(
         if verbose:
             merged.pop("OS_ACTIVITY_MODE", None)
             merged["ACTIVITY_LOG_STDERR"] = "1"
-            merged["OBJC_PRINT_EXCEPTIONS"] = "YES"
-            merged["OBJC_PRINT_EXCEPTION_THROW"] = "YES"
+            if debug_logs:
+                merged["OBJC_PRINT_EXCEPTIONS"] = "YES"
+                merged["OBJC_PRINT_EXCEPTION_THROW"] = "YES"
         else:
             merged["OS_ACTIVITY_MODE"] = "off"
         job["EnvironmentVariables"] = merged
@@ -1280,7 +1285,7 @@ def _shm_has_full_wallpaper(
     return non_black_frac >= 0.85 and colorful_frac >= 0.30
 
 
-DEFERRED_WALLPAPER_SETTLE_DELAY_S = 0.5
+DEFERRED_WALLPAPER_SETTLE_DELAY_S = 1.0
 DEFERRED_NO_WALLPAPER_FALLBACK_S = 25.0
 
 

@@ -16,9 +16,11 @@ LC_CODE_SIGNATURE = 0x1D
 CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
 CSMAGIC_CODEDIRECTORY = 0xFADE0C02
 CSMAGIC_EMBEDDED_ENTITLEMENTS = 0xFADE7171
+CSMAGIC_EMBEDDED_DER_ENTITLEMENTS = 0xFADE7172
 
 CSSLOT_CODEDIRECTORY = 0
 CSSLOT_ENTITLEMENTS = 5
+CSSLOT_DER_ENTITLEMENTS = 7
 
 CS_VALID = 0x00000001
 CS_ADHOC = 0x00000002
@@ -52,9 +54,14 @@ def _build_codedirectory(
     exec_seg_limit: int,
     exec_seg_flags: int,
     entitlements_blob: bytes | None,
+    der_entitlements_blob: bytes | None = None,
 ) -> bytes:
     ident_bytes = identifier.encode("utf-8") + b"\x00"
-    n_special = CSSLOT_ENTITLEMENTS if entitlements_blob is not None else 0
+    n_special = (
+        CSSLOT_DER_ENTITLEMENTS
+        if der_entitlements_blob is not None
+        else (CSSLOT_ENTITLEMENTS if entitlements_blob is not None else 0)
+    )
     n_code_slots = (code_limit + CS_PAGE_SIZE - 1) // CS_PAGE_SIZE
 
     # Pad CodeDirectory fixed header area to 112 bytes before strings so both XNU and codesign.c accept it.
@@ -90,6 +97,10 @@ def _build_codedirectory(
         ent_hash = hashlib.sha256(entitlements_blob).digest()
         slot5_off = hash_offset - CSSLOT_ENTITLEMENTS * CS_SHA256_LEN
         cd[slot5_off : slot5_off + CS_SHA256_LEN] = ent_hash
+    if der_entitlements_blob is not None:
+        der_hash = hashlib.sha256(der_entitlements_blob).digest()
+        slot7_off = hash_offset - CSSLOT_DER_ENTITLEMENTS * CS_SHA256_LEN
+        cd[slot7_off : slot7_off + CS_SHA256_LEN] = der_hash
 
     for slot in range(n_code_slots):
         start = slot * CS_PAGE_SIZE
@@ -101,10 +112,16 @@ def _build_codedirectory(
     return bytes(cd)
 
 
-def _assemble_superblob(codedirectory: bytes, entitlements_blob: bytes | None) -> bytes:
+def _assemble_superblob(
+    codedirectory: bytes,
+    entitlements_blob: bytes | None,
+    der_entitlements_blob: bytes | None = None,
+) -> bytes:
     blobs: list[tuple[int, bytes]] = [(CSSLOT_CODEDIRECTORY, codedirectory)]
     if entitlements_blob is not None:
         blobs.append((CSSLOT_ENTITLEMENTS, entitlements_blob))
+    if der_entitlements_blob is not None:
+        blobs.append((CSSLOT_DER_ENTITLEMENTS, der_entitlements_blob))
     header_size = 12 + len(blobs) * 8
     total_len = header_size + sum(len(b) for _, b in blobs)
     out = bytearray(total_len)
@@ -115,6 +132,59 @@ def _assemble_superblob(codedirectory: bytes, entitlements_blob: bytes | None) -
         out[cursor : cursor + len(payload)] = payload
         cursor += len(payload)
     return bytes(out)
+
+
+def _der_len(n: int) -> bytes:
+    if n < 0x80:
+        return bytes((n,))
+    encoded = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes((0x80 | len(encoded),)) + encoded
+
+
+def _der_tlv(tag: int, body: bytes) -> bytes:
+    return bytes((tag,)) + _der_len(len(body)) + body
+
+
+def _der_encode_int(value: int) -> bytes:
+    if value == 0:
+        return _der_tlv(0x02, b"\x00")
+    if value > 0:
+        raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
+        if raw[0] & 0x80:
+            raw = b"\x00" + raw
+        return _der_tlv(0x02, raw)
+    nbytes = max(1, ((-value - 1).bit_length() + 8) // 8)
+    raw = value.to_bytes(nbytes, "big", signed=True)
+    return _der_tlv(0x02, raw)
+
+
+def _der_encode_value(value: Any) -> bytes:
+    if isinstance(value, bool):
+        return b"\x01\x01\xff" if value else b"\x01\x01\x00"
+    if isinstance(value, int):
+        return _der_encode_int(value)
+    if isinstance(value, str):
+        return _der_tlv(0x0C, value.encode("utf-8"))
+    if isinstance(value, (list, tuple)):
+        return _der_tlv(0x30, b"".join(_der_encode_value(item) for item in value))
+    if isinstance(value, dict):
+        pairs = []
+        for k, v in sorted(value.items(), key=lambda kv: str(kv[0]).encode("utf-8")):
+            pairs.append(_der_tlv(0x30, _der_tlv(0x0C, str(k).encode("utf-8")) + _der_encode_value(v)))
+        return _der_tlv(0x30, b"".join(pairs))
+    raise TypeError(f"unsupported entitlement value type for DER encoding: {type(value).__name__}")
+
+
+def _make_der_entitlements_blob(entitlements: dict[str, Any] | None) -> bytes | None:
+    if not entitlements:
+        return None
+    entries = b"".join(
+        _der_tlv(0x30, _der_tlv(0x0C, str(k).encode("utf-8")) + _der_encode_value(v))
+        for k, v in sorted(entitlements.items(), key=lambda kv: str(kv[0]).encode("utf-8"))
+    )
+    payload = _der_tlv(0x70, _der_encode_int(1) + _der_tlv(0xB0, entries))
+    total_len = 8 + len(payload)
+    return struct.pack(">II", CSMAGIC_EMBEDDED_DER_ENTITLEMENTS, total_len) + payload
 
 
 def _make_entitlements_blob(entitlements: dict[str, Any] | None) -> bytes | None:
@@ -209,6 +279,7 @@ def sign_macho_adhoc_bytes(
         buf.extend(b"\x00" * (code_limit - len(buf)))
 
     ent_blob = _make_entitlements_blob(entitlements)
+    der_ent_blob = _make_der_entitlements_blob(entitlements)
     exec_flags = CS_EXECSEG_MAIN_BINARY if filetype == MH_EXECUTE else 0
 
     # Reserve exact signature size first with dummy hashes so __LINKEDIT & header updates stabilize before hashing.
@@ -220,8 +291,9 @@ def sign_macho_adhoc_bytes(
         exec_seg_limit,
         exec_flags,
         ent_blob,
+        der_entitlements_blob=der_ent_blob,
     )
-    dummy_sig = _assemble_superblob(dummy_cd, ent_blob)
+    dummy_sig = _assemble_superblob(dummy_cd, ent_blob, der_entitlements_blob=der_ent_blob)
     sig_size = _align_up(len(dummy_sig), 16)
 
     struct.pack_into(
@@ -277,8 +349,9 @@ def sign_macho_adhoc_bytes(
         exec_seg_limit,
         exec_flags,
         ent_blob,
+        der_entitlements_blob=der_ent_blob,
     )
-    final_sig = _assemble_superblob(final_cd, ent_blob)
+    final_sig = _assemble_superblob(final_cd, ent_blob, der_entitlements_blob=der_ent_blob)
     if len(final_sig) > sig_size:
         raise RuntimeError("internal adhoc signature size mismatch")
     padded_sig = final_sig + b"\x00" * (sig_size - len(final_sig))
