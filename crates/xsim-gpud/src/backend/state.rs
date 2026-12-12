@@ -885,7 +885,7 @@ impl ProcessState {
     }
 }
 
-const MAX_ORPHAN_DIRTY_SURFACES: usize = 64;
+const MAX_ORPHAN_DIRTY_SURFACES: usize = 1024;
 
 /// Shared GPU texture entry keyed by `iosurface_id` across processes.
 pub(crate) struct SharedSurfaceEntry {
@@ -1086,9 +1086,14 @@ impl PresentedSurfaceRegistry {
                 .get(&evict_id)
                 .is_some_and(|e| e.holders.is_empty())
                 && let Some(evicted) = self.surfaces.remove(&evict_id)
-                && let Some(idx) = evicted.index
             {
-                released.push(idx);
+                crate::server::log_line(&format!(
+                    "xsim-gpud warn orphan_dirty_evict scope={} iosurface_id={}",
+                    evict_id.0, evict_id.1
+                ));
+                if let Some(idx) = evicted.index {
+                    released.push(idx);
+                }
             }
         }
     }

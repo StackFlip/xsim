@@ -309,6 +309,39 @@ static void sync_gpu_surface_to_cpu_if_dirty(struct Allocation *a)
     xsim_iosurface_set_gpu_dirty(a->surface, 0u);
 }
 
+static void release_gpu_surface_if_dirty(struct Allocation *a)
+{
+    if (!a || !a->surface || !g_vulkan_socket || !xsim_iosurface_get_gpu_dirty(a->surface)) {
+        return;
+    }
+    struct XsimMvhReq req;
+    memset(&req, 0, sizeof(req));
+    req.magic = XSIM_MVH_MAGIC;
+    req.op = XSIM_MVH_OP_RELEASE_IOSURFACE;
+    req.arg0 = (uint64_t)a->id;
+
+    struct XsimMvhResp resp;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (g_gpud_fd < 0) {
+            g_gpud_fd = gpud_connect(g_vulkan_socket);
+            if (g_gpud_fd < 0) {
+                continue;
+            }
+        }
+        memset(&resp, 0, sizeof(resp));
+        if (gpud_write_all(g_gpud_fd, &req, sizeof(req)) != 0 ||
+            gpud_read_all(g_gpud_fd, &resp, sizeof(resp)) != 0 ||
+            resp.magic != XSIM_MVH_MAGIC ||
+            resp.payload_len != 0u) {
+            close(g_gpud_fd);
+            g_gpud_fd = -1;
+            continue;
+        }
+        break;
+    }
+    xsim_iosurface_set_gpu_dirty(a->surface, 0u);
+}
+
 static struct Allocation *find(uint32_t id)
 {
     for (struct Allocation *a = alloc_id_buckets[id & (ALLOC_HASH_BUCKETS - 1u)]; a; a = a->id_next) {
@@ -411,6 +444,7 @@ static void release_reference(struct Peer *peer, struct Reference *r)
     }
     if (--a->references == 0) {
         unlink_allocation(a);
+        release_gpu_surface_if_dirty(a);
         if (a->values) CFRelease(a->values);
         if (a->attachments) xpc_release(a->attachments);
         CFRelease(a->surface); free(a);
@@ -698,7 +732,10 @@ static uint32_t create_or_lookup(struct Peer *peer, xpc_object_t request, xpc_ob
         }
     } else {
         uint32_t port = xpc_dictionary_copy_mach_send(request, "MachPort");
-        if (!port) return BAD_ARGUMENT;
+        if (!port) {
+            diag_keys("lookup_invalid_machport", peer, request, 2);
+            return BAD_ARGUMENT;
+        }
         a = find_by_mach_port(port);
         if (a) {
             mach_port_deallocate(mach_task_self_, port);

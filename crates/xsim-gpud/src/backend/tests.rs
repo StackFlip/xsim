@@ -2398,3 +2398,73 @@ fn live_lavapipe_multi_display_present_and_dmabuf_routing() {
     assert!(tmp_dir.join("frames.scope-77.2.shm").exists());
     drop(std::fs::remove_dir_all(&tmp_dir));
 }
+
+#[test]
+fn live_lavapipe_retains_more_than_64_orphan_dirty_surfaces_and_releases_explicitly() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 2, None, None).expect("open lavapipe");
+    let pref = host.new_process_with_scope(88).expect("scope 88");
+    let q = host.new_command_queue(pref, 32).expect("queue");
+    let tex_raw = make_raw_texture_desc(2, 0x17, 80, 4, 4, 1, 0);
+
+    // Create >64 GPU-dirty shared IOSurfaces and drop each MTLTexture holder without readback.
+    for idx in 1u32..=80u32 {
+        let iosurf_id = 5000 + idx;
+        let (tref, _, _, _) = host
+            .new_texture(pref, &tex_raw, true, iosurf_id)
+            .expect("new_texture");
+        let seg = build_test_segment_block(
+            0,
+            0,
+            0,
+            &build_test_render_pass_clear_cmd(tref, 4, 4, [0.25, 0.5, 0.75, 1.0]),
+        );
+        host.submit_command_buffer(pref, q, idx, 1, &pack_test_segments(&[seg]))
+            .expect("submit clear");
+        assert!(
+            host.delete_object(pref, 1001, u64::from(tref))
+                .expect("delete tex")
+        );
+    }
+
+    // All 80 orphaned GPU-dirty surfaces remain available (no FIFO eviction at 64).
+    for idx in 1u32..=80u32 {
+        let iosurf_id = 5000 + idx;
+        let readback = host
+            .prepare_readback_iosurface_scoped(88, iosurf_id, 64, 16)
+            .expect("prepare readback");
+        assert!(
+            readback.is_some(),
+            "surface {iosurf_id} unexpectedly evicted"
+        );
+    }
+
+    // Releasing an orphaned GPU-dirty surface removes it immediately without draining errors.
+    let (orphan_ref, _, _, _) = host
+        .new_texture(pref, &tex_raw, true, 6100)
+        .expect("new orphan texture");
+    let seg = build_test_segment_block(
+        0,
+        0,
+        0,
+        &build_test_render_pass_clear_cmd(orphan_ref, 4, 4, [1.0, 0.0, 0.0, 1.0]),
+    );
+    host.submit_command_buffer(pref, q, 81, 1, &pack_test_segments(&[seg]))
+        .expect("submit orphan");
+    assert!(
+        host.delete_object(pref, 1001, u64::from(orphan_ref))
+            .expect("delete orphan")
+    );
+    host.release_iosurface(88, 6100);
+    assert!(
+        host.prepare_readback_iosurface_scoped(88, 6100, 64, 16)
+            .expect("post-release prepare")
+            .is_none()
+    );
+
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}

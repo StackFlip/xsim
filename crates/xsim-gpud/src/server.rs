@@ -29,9 +29,10 @@ use crate::protocol::{
     OP_GET_PRESENTED_DMABUF, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE, OP_NEW_COMPUTE_PIPELINE,
     OP_NEW_DEPTH_STENCIL, OP_NEW_FENCE, OP_NEW_FUNCTION, OP_NEW_PROCESS, OP_NEW_RENDER_PIPELINE,
     OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW, OP_NEW_TEXTURE_VIEW_EX, OP_PING,
-    OP_PRESENT_IOSURFACE, OP_READBACK_IOSURFACE, OP_RELEASE_PROCESS, OP_REPLACE_REGION,
-    OP_SET_CLIENT_SCOPE, OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER, OP_SYNC_BUFFERS_BATCH,
-    OP_TEXTURE_ALIGNMENT, OP_UNBIND_DEVICE_ENDPOINT, recv_req_into, send_resp, send_resp_with_fd,
+    OP_PRESENT_IOSURFACE, OP_READBACK_IOSURFACE, OP_RELEASE_IOSURFACE, OP_RELEASE_PROCESS,
+    OP_REPLACE_REGION, OP_SET_CLIENT_SCOPE, OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER,
+    OP_SYNC_BUFFERS_BATCH, OP_TEXTURE_ALIGNMENT, OP_UNBIND_DEVICE_ENDPOINT, recv_req_into,
+    send_resp, send_resp_with_fd,
 };
 use crate::wire::{slice_checked, u16_le, u32_le, u64_le, u64_to_u32, usize_to_u32};
 
@@ -74,7 +75,7 @@ fn install_signal_handlers() -> Result<(), String> {
     Ok(())
 }
 
-fn log_line(msg: &str) {
+pub(crate) fn log_line(msg: &str) {
     let mut out = io::stdout().lock();
     #[expect(
         clippy::let_underscore_must_use,
@@ -417,6 +418,10 @@ fn dispatch_request(
                 req,
                 t_req,
             ),
+        ),
+        OP_RELEASE_IOSURFACE => ok_or_err(
+            req,
+            dispatch_release_iosurface(&handles.host, session.conn_scope, req),
         ),
         OP_NEW_BUFFER => ok_or_err(req, dispatch_new_buffer(&handles.host, req, fd, payload)),
         OP_NEW_TEXTURE => ok_or_err(req, dispatch_new_texture(&handles.host, req, payload)),
@@ -890,6 +895,22 @@ fn dispatch_readback_iosurface(
         ));
     }
     Ok((MvhResp::ok_payload(u64::from(buf_len), 0, buf_len), buf))
+}
+
+fn dispatch_release_iosurface(
+    host: &Arc<Mutex<VulkanHost>>,
+    default_scope: u64,
+    req: &MvhReq,
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let iosurface_id = u64_to_u32(req.arg0, "iosurface_id")?;
+    let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+    let client_scope = if req.process_ref != 0 {
+        guard.process_scope(req.process_ref)?
+    } else {
+        default_scope
+    };
+    guard.release_iosurface(client_scope, iosurface_id);
+    Ok((MvhResp::ok(0, 0), Vec::new()))
 }
 
 fn dispatch_sync_buffers_batch(

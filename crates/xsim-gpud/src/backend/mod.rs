@@ -3049,6 +3049,18 @@ impl VulkanHost {
         Ok(buf)
     }
 
+    /// Clear dirty tracking for a retired `IOSurface` and immediately reclaim any orphaned slot.
+    pub(crate) fn release_iosurface(&mut self, client_scope: u64, iosurface_id: u32) {
+        let released_idx = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear_gpu_dirty_scoped(client_scope, iosurface_id);
+        if let Some(idx) = released_idx {
+            self.texture_indices.release(idx);
+        }
+    }
+
     /// Wait for previously detached GPU command buffers outside [`VulkanHost`].
     ///
     /// # Errors
