@@ -10,7 +10,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use plist::Value as Plist;
 use serde::{Deserialize, Serialize};
@@ -1311,6 +1311,10 @@ fn xctest_configuration(
     ]))
 }
 
+fn optional_bundle_info(path: &Path, key: &str) -> Option<String> {
+    bundle_info(path, key).ok()
+}
+
 fn bundle_info(path: &Path, key: &str) -> Result<String, String> {
     let info = path.join("Info.plist");
     Plist::from_file(&info)
@@ -1340,6 +1344,7 @@ trap 'rm -rf -- "$dev"' EXIT
 mkdir -- "$tests"
 trap 'rm -rf -- "$dev" "$tests"' EXIT
 mkdir -p "$dev/Frameworks" "$dev/usr/lib" "$tests/output"
+touch "$tests/output/host.stdout.log" "$tests/output/host.stderr.log"
 while [ "$#" -gt 0 ]; do
     cp -aH -- "$1" "$tmp/$2"
     shift 2
@@ -1347,6 +1352,7 @@ done
 chmod -R a+rX "$dev" "$tests"
 if [ -f "$dev/xctest" ]; then chmod 755 "$dev/xctest"; fi
 chmod 1777 "$tests/output"
+chmod 666 "$tests/output/host.stdout.log" "$tests/output/host.stderr.log"
 if [ "$engine" = podman ]; then chown -R 1000:1000 "$dev" "$tests"; fi
 trap - EXIT
 "#;
@@ -1514,12 +1520,18 @@ fn hosted_command(
     only: &[String],
     skip: &[String],
     ui: Option<&UiTarget>,
+    installed_host: Option<&Path>,
 ) -> Result<String, String> {
     let host = &target.test_host_path;
     let bundle = &target.test_bundle_path;
-    let guest_host = format!("{GUEST_TMP}/xsim-tests/{}", basename(host)?);
+    let guest_host = if let Some(path) = installed_host {
+        path.display().to_string()
+    } else {
+        let dest = format!("xsim-tests/{}", basename(host)?);
+        stage.copy(host, &dest);
+        format!("{GUEST_TMP}/{dest}")
+    };
     let binary = format!("{guest_host}/{}", bundle_info(host, "CFBundleExecutable")?);
-    stage.copy(host, format!("xsim-tests/{}", basename(host)?));
     let guest_bundle = if let Ok(relative) = bundle.strip_prefix(host) {
         Path::new(&guest_host).join(relative)
     } else {
@@ -1534,8 +1546,10 @@ fn hosted_command(
         .map_err(|e| format!("write XCTest configuration: {e}"))?;
     let dest = "xsim-tests/session.xctestconfiguration";
     stage.copy(&config, dest);
-    cmd.arg(&binary)
-        .args(&target.command_line_args)
+    if installed_host.is_none() {
+        cmd.arg(&binary);
+    }
+    cmd.args(&target.command_line_args)
         .env(
             "SIMCTL_CHILD_XCTestConfigurationFilePath",
             format!("{GUEST_TMP}/{dest}"),
@@ -1618,7 +1632,7 @@ fn guest_command(
         cmd.arg(&binary).args(&target.command_line_args);
         binary
     } else if hosted {
-        hosted_command(cmd, stage, target, &only, &skip, ui.as_ref())?
+        hosted_command(cmd, stage, target, &only, &skip, ui.as_ref(), None)?
     } else {
         let runner = format!("{GUEST_TMP}/xsim-devtools/xctest");
         cmd.arg(&runner).args(&target.command_line_args);
@@ -1717,6 +1731,20 @@ fn stub_command(
     }
 }
 
+fn append_file_text(raw: &mut String, path: &Path) -> Result<(), String> {
+    if path.is_file() && !path.is_symlink() {
+        let text =
+            fs::read_to_string(path).map_err(|e| format!("read `{}`: {e}", path.display()))?;
+        if !text.is_empty() {
+            if !raw.is_empty() && !raw.ends_with('\n') {
+                raw.push('\n');
+            }
+            raw.push_str(&text);
+        }
+    }
+    Ok(())
+}
+
 fn collect_output(
     cmd: &mut Command,
     output: &Path,
@@ -1728,6 +1756,8 @@ fn collect_output(
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    append_file_text(&mut raw, &output.join("host.stdout.log"))?;
+    append_file_text(&mut raw, &output.join("host.stderr.log"))?;
     let events = output.join("events.jsonl");
     if events.is_file() && !events.is_symlink() {
         // Console display names need not equal ABI identifiers. The event file
@@ -1740,19 +1770,25 @@ fn collect_output(
         raw.push('\n');
         raw.push_str(&fs::read_to_string(&events).map_err(|e| format!("read Swift events: {e}"))?);
     }
-    if let Some(dest) = profiles {
-        for item in fs::read_dir(output).map_err(|e| e.to_string())? {
-            let path = item.map_err(|e| e.to_string())?.path();
-            if path.extension().is_some_and(|e| e == "profraw") && !path.is_symlink() {
-                let name = format!("{}.profraw", crate::store::generate_uuid_v4_upper()?);
-                fs::copy(path, dest.join(name)).map_err(|e| format!("copy profile: {e}"))?;
-            }
-        }
-    }
+    copy_profraw_files(output, profiles)?;
     if !out.status.success() {
         write!(raw, "\ntest runner {}", out.status).ok();
     }
     Ok((out.status.success(), raw))
+}
+
+fn copy_profraw_files(output: &Path, profiles: Option<&Path>) -> Result<(), String> {
+    let Some(dest) = profiles else {
+        return Ok(());
+    };
+    for item in fs::read_dir(output).map_err(|e| e.to_string())? {
+        let path = item.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|e| e == "profraw") && !path.is_symlink() {
+            let name = format!("{}.profraw", crate::store::generate_uuid_v4_upper()?);
+            fs::copy(path, dest.join(name)).map_err(|e| format!("copy profile: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 impl LiveRun<'_> {
@@ -1770,21 +1806,217 @@ impl LiveRun<'_> {
         Ok(cmd)
     }
 
-    fn install_ui_target(&self, app: &Path, udid: &str) -> Result<(), String> {
+    fn install_app(&self, app: &Path, udid: &str, label: &str) -> Result<(), String> {
         let out = self
             .simctl()?
             .args(["install", udid])
             .arg(app)
             .output()
-            .map_err(|e| format!("UI target install: {e}"))?;
+            .map_err(|e| format!("{label} install: {e}"))?;
         if !out.status.success() {
             return Err(format!(
-                "UI target install failed ({}): {}",
+                "{label} install failed ({}): {}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
         Ok(())
+    }
+
+    fn resolve_installed_darwin_app(&self, udid: &str, bundle_id: &str) -> Result<PathBuf, String> {
+        let out = self
+            .simctl()?
+            .args(["get_app_container", udid, bundle_id, "app"])
+            .output()
+            .map_err(|e| format!("get_app_container {bundle_id}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "get_app_container {bundle_id} failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if raw.starts_with("/Volumes/SystemRoot/") {
+            return Ok(PathBuf::from(raw));
+        }
+        let data_dir = crate::store::device_layout(&self.ctx.paths, udid).data_dir;
+        let path = PathBuf::from(&raw);
+        let rel = path
+            .strip_prefix(&data_dir)
+            .or_else(|_| {
+                let canon_data = fs::canonicalize(&data_dir).unwrap_or(data_dir);
+                path.strip_prefix(&canon_data)
+            })
+            .map_err(|_| format!("app container `{raw}` outside device data dir"))?;
+        Ok(PathBuf::from("/Volumes/SystemRoot/var/lib/xsim/session/device/data").join(rel))
+    }
+
+    fn hosted_timeout(&self) -> Duration {
+        let secs = self
+            .ctx
+            .env_vars
+            .get("XSIM_XCTEST_TIMEOUT_SECS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| (5..=600).contains(&n))
+            .unwrap_or(120);
+        Duration::from_secs(secs)
+    }
+
+    fn wait_hosted_pid(&self, udid: &str, bundle_id: &str, pid: u32) -> bool {
+        let Ok(Some(record)) = crate::store::load_session_record(&self.ctx.paths, udid) else {
+            return false;
+        };
+        let Ok(engine) = ContainerEngine::parse_name(&record.engine) else {
+            return false;
+        };
+        let proc_dir = format!("/proc/{pid}");
+        let deadline = Instant::now() + self.hosted_timeout();
+        while Instant::now() < deadline {
+            let alive = Command::new(engine.binary_name())
+                .args(["exec", &record.container_name, "test", "-d", &proc_dir])
+                .output()
+                .is_ok_and(|out| out.status.success());
+            if !alive {
+                std::thread::sleep(Duration::from_millis(150));
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if let Ok(mut term) = self.simctl() {
+            drop(term.args(["terminate", udid, bundle_id]).output());
+        }
+        true
+    }
+
+    fn parse_hosted_launch_pid(stdout: &str, bundle_id: &str) -> Option<u32> {
+        for line in stdout.lines() {
+            if let Some(rest) = line.trim().strip_prefix(bundle_id)
+                && let Some(pid_str) = rest.strip_prefix(':')
+                && let Ok(pid) = pid_str.trim().parse::<u32>()
+                && pid > 0
+            {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    fn launch_and_collect_hosted_app(
+        &self,
+        cmd: &mut Command,
+        udid: &str,
+        bundle_id: &str,
+        output: &Path,
+    ) -> Result<(bool, String), String> {
+        drop(self.simctl()?.args(["terminate", udid, bundle_id]).output());
+        let out = cmd
+            .output()
+            .map_err(|e| format!("launch hosted app: {e}"))?;
+        let launch_stdout = String::from_utf8_lossy(&out.stdout);
+        let timed_out = out.status.success()
+            && Self::parse_hosted_launch_pid(&launch_stdout, bundle_id)
+                .is_some_and(|pid| self.wait_hosted_pid(udid, bundle_id, pid));
+        let mut raw = String::new();
+        append_file_text(&mut raw, &output.join("host.stdout.log"))?;
+        append_file_text(&mut raw, &output.join("host.stderr.log"))?;
+        append_file_text(&mut raw, &output.join("events.jsonl"))?;
+        copy_profraw_files(output, self.profiles.as_deref())?;
+        if timed_out {
+            writeln!(raw, "hosted test app `{bundle_id}` timed out").ok();
+        }
+        if !out.status.success() {
+            writeln!(
+                raw,
+                "launch `{bundle_id}` failed ({}): {} {}",
+                out.status,
+                launch_stdout.trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+            .ok();
+        }
+        Ok((out.status.success() && !timed_out, raw))
+    }
+
+    fn invoke_hosted_app(
+        &self,
+        shard: &TestShardPlan,
+        case: &TestCaseSpec,
+        target: &XctestTargetPlan,
+        bundle_id: &str,
+        stage: &mut Stage,
+    ) -> Result<(bool, String), String> {
+        let udid = &shard.device_udid;
+        self.install_app(&target.test_host_path, udid, "hosted test app")?;
+        let installed_app = self.resolve_installed_darwin_app(udid, bundle_id)?;
+        if let Some(record) = crate::store::load_session_record(&self.ctx.paths, udid)? {
+            stage.engine =
+                ContainerEngine::parse_name(&record.engine).map_err(|e| e.to_string())?;
+        }
+        let dev = discover_simulator_devtools(self.ctx, self.sdk, false)?;
+        let mut cmd = self.simctl()?;
+        cmd.args(["launch", udid, bundle_id])
+            .env(
+                "SIMCTL_CHILD_XSIM_SHARD_INDEX",
+                shard.shard_index.to_string(),
+            )
+            .env("SIMCTL_CHILD_XSIM_SHARD_TEST_ID", &case.identifier);
+        let prefix = format!("{}/", target.target_name);
+        let only = if case.identifier != target.target_name
+            && case.identifier != format!("{prefix}AllTests/run")
+        {
+            vec![xctest_selector(&prefix, &case.identifier)]
+        } else {
+            Vec::new()
+        };
+        let skip: Vec<_> = target
+            .skip_identifiers
+            .iter()
+            .map(|s| xctest_selector(&prefix, s))
+            .collect();
+        let guest_host = hosted_command(
+            &mut cmd,
+            stage,
+            target,
+            &only,
+            &skip,
+            None,
+            Some(&installed_app),
+        )?;
+        cmd.env(
+            "SIMCTL_CHILD_XSIM_SPAWN_STDOUT_PATH",
+            format!("{GUEST_TMP}/xsim-tests/output/host.stdout.log"),
+        )
+        .env(
+            "SIMCTL_CHILD_XSIM_SPAWN_STDERR_PATH",
+            format!("{GUEST_TMP}/xsim-tests/output/host.stderr.log"),
+        );
+        if self.profiles.is_some() {
+            cmd.env(
+                "SIMCTL_CHILD_LLVM_PROFILE_FILE",
+                format!("{GUEST_TMP}/xsim-tests/output/test-%p-%m.profraw"),
+            );
+        }
+        guest_environment(&mut cmd, target, &guest_host);
+        stage.install(&dev)?;
+        let output = stage.tmp.join("xsim-tests/output");
+        let result = self.launch_and_collect_hosted_app(&mut cmd, udid, bundle_id, &output);
+        stage.cleanup()?;
+        result
+    }
+
+    fn hosted_bundle_id(stub: bool, target: &XctestTargetPlan) -> Result<Option<String>, String> {
+        if stub
+            || target.framework == TestFramework::Xcuitest
+            || standalone_swift(target)?
+            || target.test_host_path.extension().is_none_or(|v| v != "app")
+        {
+            return Ok(None);
+        }
+        Ok(optional_bundle_info(
+            &target.test_host_path,
+            "CFBundleIdentifier",
+        ))
     }
 
     fn invoke(&self, shard: &TestShardPlan, case: &TestCaseSpec) -> Result<(bool, String), String> {
@@ -1796,6 +2028,11 @@ impl LiveRun<'_> {
             .ok_or_else(|| format!("missing target {}", case.target))?;
         let udid = &shard.device_udid;
         let mut stage = Stage::new(self.ctx, udid)?;
+        let stub = self.stub.is_some()
+            && (self.sdk.is_none() || !stage.tmp.parent().is_some_and(Path::is_dir));
+        if let Some(bundle_id) = Self::hosted_bundle_id(stub, target)? {
+            return self.invoke_hosted_app(shard, case, target, &bundle_id, &mut stage);
+        }
         let mut cmd = self.simctl()?;
         cmd.args(["spawn", udid])
             .env(
@@ -1804,8 +2041,6 @@ impl LiveRun<'_> {
             )
             .env("SIMCTL_CHILD_XSIM_SHARD_TEST_ID", &case.identifier);
         // A caller-supplied runner can also be used without device state for offline replay.
-        let stub = self.stub.is_some()
-            && (self.sdk.is_none() || !stage.tmp.parent().is_some_and(Path::is_dir));
         let output = if stub {
             stub_command(
                 &mut cmd,
@@ -1834,7 +2069,7 @@ impl LiveRun<'_> {
         if target.framework == TestFramework::Xcuitest
             && let Some(app) = target.ui_target_app_path.as_deref().filter(|p| p.is_dir())
         {
-            self.install_ui_target(app, udid)?;
+            self.install_app(app, udid, "UI target")?;
         }
         if self.profiles.is_some() {
             let dir = if stub {

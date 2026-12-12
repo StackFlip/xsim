@@ -1151,7 +1151,8 @@ fn exec_launch(
     };
     let rt = find_device_runtime(&runtimes, &dev);
     if let Some(appctl) = appctl_darwin_path(rt) {
-        return exec_launch_via_appctl(&record, &appctl, bundle_id, args);
+        let child_env = collect_simctl_child_env(&ctx.env_vars);
+        return exec_launch_via_appctl(&record, &appctl, bundle_id, args, &child_env);
     }
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
     let bundle = match find_app_bundle(rt, &data_dir, bundle_id) {
@@ -1165,17 +1166,26 @@ fn exec_launch(
     }
 }
 
+fn collect_simctl_child_env(env_vars: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env_vars
+        .iter()
+        .filter(|(k, _)| k.starts_with("SIMCTL_CHILD_"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 fn exec_launch_via_appctl(
     record: &SessionRecord,
     appctl: &str,
     bundle_id: &str,
     args: &[String],
+    child_env: &BTreeMap<String, String>,
 ) -> SimctlOutcome {
     let mut spawn_args = Vec::with_capacity(2 + args.len());
     spawn_args.push("open".to_owned());
     spawn_args.push(bundle_id.to_owned());
     spawn_args.extend(args.iter().cloned());
-    match spawn_in_device_with_env(record, appctl, &spawn_args, &BTreeMap::new()) {
+    match spawn_in_device_with_env(record, appctl, &spawn_args, child_env) {
         Ok((0, stdout, stderr)) => match parse_appctl_pid(&stdout) {
             Some(pid) => SimctlOutcome::ok_text(format!("{bundle_id}: {pid}\n")),
             None => SimctlOutcome::err(
@@ -2246,6 +2256,31 @@ mod prewarm_settle_tests {
         ));
         assert!(deferred_jobs_settled("{\"deferred_jobs\": []}"));
         assert!(!deferred_jobs_settled("{\"deferred_jobs\": [\"a\"]}"));
+    }
+
+    #[test]
+    fn collect_simctl_child_env_preserves_prefixed_keys_only() {
+        let env = BTreeMap::from([
+            ("HOME".to_owned(), "/tmp/home".to_owned()),
+            (
+                "SIMCTL_CHILD_XCTestSessionIdentifier".to_owned(),
+                "UUID-1".to_owned(),
+            ),
+            (
+                "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES".to_owned(),
+                "/tmp/lib.dylib".to_owned(),
+            ),
+        ]);
+        let collected = collect_simctl_child_env(&env);
+        assert_eq!(collected.len(), 2);
+        assert_eq!(
+            collected.get("SIMCTL_CHILD_XCTestSessionIdentifier"),
+            Some(&"UUID-1".to_owned())
+        );
+        assert_eq!(
+            collected.get("SIMCTL_CHILD_DYLD_INSERT_LIBRARIES"),
+            Some(&"/tmp/lib.dylib".to_owned())
+        );
     }
 
     #[test]

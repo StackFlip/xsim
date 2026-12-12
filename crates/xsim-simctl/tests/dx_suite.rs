@@ -644,3 +644,61 @@ fn unlimited_session_checksums_binary_escaping_and_detach() -> Result<(), Box<dy
     assert_eq!(worker.join().ok().and_then(Result::ok), Some(3));
     Ok(())
 }
+
+#[test]
+fn process_info_uses_hex_cputype_and_dynamic_libraries_include_macho_metadata() {
+    let mut target = RspTargetState::new(0x2a, DebugArch::X86_64);
+    assert!(
+        target
+            .handle_command("qHostInfo")
+            .contains("os_version:18.0.0;")
+    );
+    assert_eq!(
+        target.handle_command("jGetLoadedDynamicLibrariesInfos:"),
+        "OK"
+    );
+    let pinfo = target.handle_command("qProcessInfo");
+    assert!(pinfo.contains("pid:2a;"));
+    assert!(pinfo.contains("cputype:1000007;cpusubtype:3;"));
+    assert!(!pinfo.contains("cputype:16777223"));
+
+    target.images[0].uuid = Some("00112233-4455-6677-8899-AABBCCDDEEFF".to_owned());
+    let all = target.handle_command("jGetLoadedDynamicLibrariesInfos:{\"fetch_all_solibs\":true}");
+    let parsed: Value = serde_json::from_str(&all).unwrap();
+    assert_eq!(parsed["images"][0]["load_address"], 0x1_8000_0000_u64);
+    assert_eq!(
+        parsed["images"][0]["uuid"],
+        "00112233-4455-6677-8899-AABBCCDDEEFF"
+    );
+    let filtered =
+        target.handle_command("jGetLoadedDynamicLibrariesInfos:{\"solib_addresses\":[1]}");
+    let parsed_filtered: Value = serde_json::from_str(&filtered).unwrap();
+    assert_eq!(parsed_filtered["images"].as_array().map(Vec::len), Some(0));
+}
+
+#[test]
+fn rsp_tcp_unescapes_braces_and_allows_partial_memory_reads()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    let worker = thread::spawn(move || {
+        let mut target = RspTargetState::new(42, DebugArch::X86_64);
+        target.write_memory_slice(0x5000, &[0xcf, 0xfa, 0xed, 0xfe]);
+        accept_and_serve_rsp(&listener, &mut target, 0)
+    });
+    for cmd in [
+        "QStartNoAckMode",
+        "x5000,100",
+        "jGetLoadedDynamicLibrariesInfos:{\"solib_addresses\":[1]}]",
+        "D",
+    ] {
+        client.write_all(&encode_rsp_packet(cmd))?;
+    }
+    let mut raw = Vec::new();
+    client.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    assert!(raw.windows(4).any(|w| w == [0xcf, 0xfa, 0xed, 0xfe]));
+    assert!(text.contains(r#"{"images":[]}"#));
+    assert_eq!(worker.join().ok().and_then(Result::ok), Some(4));
+    Ok(())
+}

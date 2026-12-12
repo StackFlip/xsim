@@ -1105,3 +1105,63 @@ EOF"#;
     assert!(zero.stdout.contains("__zero_events__"));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn hosted_app_with_bundle_id_launches_via_frontboard_and_collects_logs() {
+    let root = fresh_temp_dir("hosted-fb");
+    let ctx = staged_context(&root).unwrap();
+    fs::create_dir_all(root.join("Host.app/PlugIns/HostTests.xctest")).unwrap();
+    fs::write(root.join("Host.app/Host"), []).unwrap();
+    fs::write(
+        root.join("Host.app/Info.plist"),
+        "<plist><dict><key>CFBundleIdentifier</key><string>dev.test.Host</string><key>CFBundleExecutable</key><string>Host</string></dict></plist>",
+    )
+    .unwrap();
+    fs::write(
+        root.join("plan.xctestrun"),
+        r"<plist><dict><key>HostTests</key><dict>
+    <key>TestHostPath</key><string>Host.app</string>
+    <key>TestBundlePath</key><string>__TESTHOST__/PlugIns/HostTests.xctest</string></dict></dict></plist>",
+    )
+    .unwrap();
+    let script = r#"
+test "$1" = simctl && test "$3" = D
+case "$2" in
+  install)
+    test "$4" = "$(dirname "$XSIM_STATE_DIR")/Host.app"
+    mkdir -p devices/D/session/device/data/Containers/Bundle/Application/UUID-1/Host.app
+    exit 0
+    ;;
+  get_app_container)
+    test "$4" = dev.test.Host
+    echo "$XSIM_STATE_DIR/devices/D/session/device/data/Containers/Bundle/Application/UUID-1/Host.app"
+    exit 0
+    ;;
+  terminate)
+    test "$4" = dev.test.Host
+    exit 0
+    ;;
+  launch)
+    test "$4" = dev.test.Host
+    test -f "$base/xsim-tests/output/host.stdout.log"
+    test -f "$base/xsim-tests/output/host.stderr.log"
+    test "$(stat -c %a "$base/xsim-tests/output/host.stdout.log")" = "666"
+    test "$SIMCTL_CHILD_XCInjectBundleInto" = "/Volumes/SystemRoot/var/lib/xsim/session/device/data/Containers/Bundle/Application/UUID-1/Host.app/Host"
+    test "$SIMCTL_CHILD_DYLD_INSERT_LIBRARIES" = "/Volumes/SystemRoot/var/lib/xsim/session/device/data/tmp/xsim-devtools/usr/lib/libXCTestBundleInject.dylib"
+    echo "Test Case '-[HostSuite testAppHost]' passed (0.04 seconds)." > "$base/xsim-tests/output/host.stderr.log"
+    exit 0
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#;
+    let run = staged_run(&ctx, &root, script, &[]).unwrap();
+    assert_eq!(run.exit_code, 0, "stderr: {}", run.stderr);
+    let summary: Value =
+        serde_json::from_slice(&fs::read(root.join("result.xcresult/summary.json")).unwrap())
+            .unwrap();
+    assert_eq!(summary["total_count"], 1);
+    assert_eq!(summary["failed_count"], 0);
+    fs::remove_dir_all(root).unwrap();
+}

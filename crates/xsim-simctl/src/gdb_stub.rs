@@ -43,12 +43,39 @@ impl DebugArch {
     }
 }
 
-/// Loaded Mach-O image record reported via `qXfer:libraries-svr4:read`.
+/// Mach-O header metadata carried with a loaded image for LLDB.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachHeaderInfo {
+    pub magic: u32,
+    pub cputype: u32,
+    pub cpusubtype: u32,
+    pub filetype: u32,
+}
+
+/// Mach-O `LC_SEGMENT_64` descriptor reported to LLDB.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachSegmentInfo {
+    pub name: String,
+    pub vmaddr: u64,
+    pub vmsize: u64,
+    pub fileoff: u64,
+    pub filesize: u64,
+    pub maxprot: u32,
+    pub initprot: u32,
+}
+
+/// Loaded Mach-O image record reported via `qXfer:libraries-svr4:read` and `jGetLoadedDynamicLibrariesInfos`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadedImage {
     pub name: String,
     pub base_addr: u64,
     pub slide: u64,
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub mach_header: Option<MachHeaderInfo>,
+    #[serde(default)]
+    pub segments: Vec<MachSegmentInfo>,
 }
 
 /// Parsed `simctl debugserver` subcommands.
@@ -562,6 +589,9 @@ impl RspTargetState {
                 name: "/System/Library/Frameworks/UIKit.framework/UIKit".to_owned(),
                 base_addr: 0x1_8000_0000,
                 slide: 0x0010_0000,
+                uuid: None,
+                mach_header: None,
+                segments: Vec::new(),
             }],
             stop_signal: 5,
             killed: false,
@@ -789,6 +819,42 @@ fn libraries_xml(images: &[LoadedImage]) -> String {
     format!(r#"<library-list-svr4 version="1.0">{entries}</library-list-svr4>"#)
 }
 
+fn dynamic_libraries_json(images: &[LoadedImage], cmd: &str) -> String {
+    let requested: Option<BTreeSet<u64>> = cmd
+        .strip_prefix("jGetLoadedDynamicLibrariesInfos:")
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|val| {
+            val.get("solib_addresses")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+        });
+    let entries: Vec<Value> = images
+        .iter()
+        .filter(|img| {
+            requested
+                .as_ref()
+                .is_none_or(|addrs| addrs.contains(&img.base_addr))
+        })
+        .map(|img| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("load_address".to_owned(), json!(img.base_addr));
+            obj.insert("mod_date".to_owned(), json!(0));
+            obj.insert("pathname".to_owned(), json!(img.name));
+            if let Some(uuid) = &img.uuid {
+                obj.insert("uuid".to_owned(), json!(uuid));
+            }
+            if let Some(hdr) = &img.mach_header {
+                obj.insert("mach_header".to_owned(), json!(hdr));
+            }
+            if !img.segments.is_empty() {
+                obj.insert("segments".to_owned(), json!(img.segments));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    json!({"images": entries}).to_string()
+}
+
 fn range(spec: &str) -> Result<(u64, usize), String> {
     let (addr, len) = spec.split_once(',').ok_or("missing length")?;
     let addr = u64::from_str_radix(addr, 16).map_err(|e| e.to_string())?;
@@ -888,15 +954,23 @@ impl<'a> RspSession<'a> {
         let arch = self.state.arch;
         let host = match arch {
             DebugArch::X86_64 => {
-                "triple:7838365f36342d6170706c652d696f73;ostype:iossimulator;vendor:apple;endian:little;ptrsize:8;cputype:16777223;cpusubtype:3;"
+                "triple:7838365f36342d6170706c652d696f73;ostype:iossimulator;vendor:apple;endian:little;ptrsize:8;cputype:16777223;cpusubtype:3;os_version:18.0.0;"
             }
             DebugArch::Arm64 => {
-                "arch:arm64;ostype:iossimulator;vendor:apple;endian:little;ptrsize:8;"
+                "arch:arm64;ostype:iossimulator;vendor:apple;endian:little;ptrsize:8;os_version:18.0.0;"
+            }
+        };
+        let proc_info = match arch {
+            DebugArch::X86_64 => {
+                "parent-pid:1;real-uid:0;real-gid:0;effective-uid:0;effective-gid:0;cputype:1000007;cpusubtype:3;triple:7838365f36342d6170706c652d696f73;ostype:iossimulator;vendor:apple;endian:little;ptrsize:8;"
+            }
+            DebugArch::Arm64 => {
+                "parent-pid:1;real-uid:0;real-gid:0;effective-uid:0;effective-gid:0;cputype:100000c;cpusubtype:0;arch:arm64;ostype:iossimulator;vendor:apple;endian:little;ptrsize:8;"
             }
         };
         match cmd {
             "qHostInfo" => return Ok(host.into()),
-            "qProcessInfo" => return Ok(format!("pid:{:x};{host}", self.state.pid)),
+            "qProcessInfo" => return Ok(format!("pid:{:x};{proc_info}", self.state.pid)),
             "qC" => return Ok(format!("QC{:x}", self.selected)),
             "qfThreadInfo" => {
                 return Ok(format!(
@@ -910,6 +984,7 @@ impl<'a> RspSession<'a> {
             }
             "qsThreadInfo" => return Ok("l".into()),
             "qOffsets" if self.backend.is_none() => return Ok("Text=0;Data=0;Bss=0".into()),
+            "jGetLoadedDynamicLibrariesInfos:" => return Ok("OK".into()),
             _ => {}
         }
         if cmd.starts_with("qSupported") {
@@ -938,13 +1013,7 @@ impl<'a> RspSession<'a> {
         }
         if cmd.starts_with("jGetLoadedDynamicLibrariesInfos") {
             self.refresh_images()?;
-            let images = self
-                .state
-                .images
-                .iter()
-                .map(|img| json!({"pathname":img.name,"load_address":img.base_addr}))
-                .collect::<Vec<_>>();
-            return Ok(json!({"images":images}).to_string());
+            return Ok(dynamic_libraries_json(&self.state.images, cmd));
         }
         Ok(String::new())
     }
@@ -1021,16 +1090,18 @@ impl<'a> RspSession<'a> {
             let hex: String = backend.call(&json!({"op":"read","addr":addr,"length":len}))?;
             return decode_hex(&hex);
         }
-        (0..len)
-            .map(|i| {
-                let key = addr.checked_add(i as u64).ok_or("address overflow")?;
-                self.state
-                    .memory
-                    .get(&key)
-                    .copied()
-                    .ok_or_else(|| "unmapped".into())
-            })
-            .collect()
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let key = addr.checked_add(i as u64).ok_or("address overflow")?;
+            let Some(&byte) = self.state.memory.get(&key) else {
+                break;
+            };
+            out.push(byte);
+        }
+        if len > 0 && out.is_empty() {
+            return Err("unmapped".into());
+        }
+        Ok(out)
     }
 
     fn write_memory(&mut self, spec: &str) -> Result<String, String> {
@@ -1251,6 +1322,21 @@ fn serve_session(
     Ok(served)
 }
 
+fn unescape_rsp_payload(raw: &str) -> String {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut bytes = raw.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'}'
+            && let Some(escaped) = bytes.next()
+        {
+            out.push(escaped ^ 0x20);
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn binary_frame(payload: &[u8]) -> Vec<u8> {
     let mut frame = vec![b'$'];
     for &b in payload {
@@ -1302,7 +1388,8 @@ fn serve_rsp_stream(
                 if !session.state.no_ack_mode {
                     stream.write_all(b"+")?;
                 }
-                let result = session.reply(cmd, Some(stream));
+                let unescaped = unescape_rsp_payload(cmd);
+                let result = session.reply(&unescaped, Some(stream));
                 last = binary_frame(&result.unwrap_or_else(|_| b"E14".to_vec()));
                 stream.write_all(&last)?;
                 served += 1;

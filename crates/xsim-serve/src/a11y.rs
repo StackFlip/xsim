@@ -53,6 +53,8 @@ struct Reply {
     #[serde(default)]
     scale: f64,
     #[serde(default)]
+    native_scale: f64,
+    #[serde(default)]
     locked: bool,
     #[serde(default)]
     cover_sheet: bool,
@@ -316,6 +318,16 @@ impl A11yHub {
         let nodes = reply
             .nodes
             .iter()
+            .map(|n| Node {
+                role: n.role.clone(),
+                label: n.label.clone(),
+                value: n.value.clone(),
+                identifier: n.identifier.clone(),
+                hint: n.hint.clone(),
+                enabled: n.enabled,
+                traits: n.traits,
+                rect: remap_letterbox(n.rect, &reply, width, height, scale),
+            })
             .filter(|n| n.rect.w > 0.0 && n.rect.h > 0.0)
             .enumerate()
             .map(|(i, n)| n.to_json(i + 1, scale))
@@ -443,8 +455,40 @@ impl<'a> Capture<'a> {
     }
 }
 
+fn remap_letterbox(
+    rect: Rect,
+    reply: &Reply,
+    width_px: u32,
+    height_px: u32,
+    phys_scale: f64,
+) -> Rect {
+    if reply.screen_w <= 0.0 || reply.screen_h <= 0.0 || phys_scale <= 0.0 {
+        return rect;
+    }
+    let phys_w = f64::from(width_px) / phys_scale;
+    let phys_h = f64::from(height_px) / phys_scale;
+    if reply.screen_w >= phys_w - 2.0 && reply.screen_h >= phys_h - 2.0 {
+        return rect;
+    }
+    let zoom = (phys_w / reply.screen_w).min(phys_h / reply.screen_h);
+    let ox = (phys_w - reply.screen_w * zoom) * 0.5;
+    let oy = (phys_h - reply.screen_h * zoom) * 0.5;
+    Rect {
+        x: ox + rect.x * zoom,
+        y: oy + rect.y * zoom,
+        w: rect.w * zoom,
+        h: rect.h * zoom,
+    }
+}
+
 fn dimensions(store: &FrameStore, reply: &Reply) -> Result<(u32, u32, f64), String> {
-    let scale = if reply.scale > 0.0 { reply.scale } else { 3.0 };
+    let scale = if reply.native_scale > 0.0 {
+        reply.native_scale
+    } else if reply.scale > 0.0 {
+        reply.scale
+    } else {
+        3.0
+    };
     let frame = store.health(false);
     if frame.width > 0 && frame.height > 0 {
         return Ok((frame.width, frame.height, scale));
@@ -510,5 +554,53 @@ impl Node {
             "bounds_px":{"x":pixels(x,scale),"y":pixels(y,scale),
                 "width":pixels(w,scale),"height":pixels(h,scale)}
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_reply(screen_w: f64, screen_h: f64, scale: f64, native_scale: f64) -> Reply {
+        Reply {
+            op: "snapshot_reply".to_owned(),
+            req_id: 1,
+            pid: 1,
+            error: None,
+            screen_w,
+            screen_h,
+            scale,
+            native_scale,
+            locked: false,
+            cover_sheet: false,
+            front_pid: 0,
+            front_bundle: None,
+            modal_pid: 0,
+            webviews: Vec::new(),
+            nodes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn remap_letterbox_preserves_native_and_scales_centered_compat_app() {
+        let btn = Rect {
+            x: 60.0,
+            y: 120.0,
+            w: 200.0,
+            h: 44.0,
+        };
+        let native = sample_reply(390.0, 844.0, 3.0, 3.0);
+        let unchanged = remap_letterbox(btn, &native, 1170, 2532, 3.0);
+        assert!((unchanged.x - 60.0).abs() < 1e-6);
+        assert!((unchanged.y - 120.0).abs() < 1e-6);
+
+        let compat = sample_reply(320.0, 480.0, 2.0, 3.0);
+        let mapped = remap_letterbox(btn, &compat, 1170, 2532, 3.0);
+        let zoom = 390.0 / 320.0;
+        let expected_y = (844.0 - 480.0 * zoom) * 0.5 + 120.0 * zoom;
+        assert!((mapped.x - 60.0 * zoom).abs() < 1e-6);
+        assert!((mapped.y - expected_y).abs() < 1e-6);
+        assert!((mapped.w - 200.0 * zoom).abs() < 1e-6);
+        assert!((mapped.h - 44.0 * zoom).abs() < 1e-6);
     }
 }

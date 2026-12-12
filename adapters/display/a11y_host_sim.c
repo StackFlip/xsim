@@ -128,6 +128,7 @@ static void (*pool_pop)(void *);
     X(mainBundle, "mainBundle") \
     X(mainScreen, "mainScreen") \
     X(name, "name") \
+    X(nativeScale, "nativeScale") \
     X(objCType, "objCType") \
     X(objectAtIndex, "objectAtIndex:") \
     X(objectForKey, "objectForKey:") \
@@ -1061,12 +1062,15 @@ static Packet snapshot(const Request *request, bool can_defer, bool *deferred)
     Id screen = get(classes.UIScreen, selectors.mainScreen);
     CGRect bounds = rectangle(screen, selectors.bounds);
     double scale = has(screen, selectors.scale) ? SEND(double)(screen, selectors.scale) : 0;
+    double native_scale = has(screen, selectors.nativeScale) ? SEND(double)(screen, selectors.nativeScale) : scale;
     LITERAL(out, ",\"screen_w\":");
     json_real(out, valid(bounds) ? bounds.w : 0);
     LITERAL(out, ",\"screen_h\":");
     json_real(out, valid(bounds) ? bounds.h : 0);
     LITERAL(out, ",\"scale\":");
     json_real(out, scale > 0 ? scale : 0);
+    LITERAL(out, ",\"native_scale\":");
+    json_real(out, native_scale > 0 ? native_scale : 0);
     LITERAL(out, ",\"nodes\":[");
     tree->space = get(screen, selectors.coordinateSpace);
     tree->kind = kind;

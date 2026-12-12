@@ -229,6 +229,7 @@ trap 'rm -rf -- "$dev"' EXIT
 mkdir -- "$tests"
 trap 'rm -rf -- "$dev" "$tests"' EXIT
 mkdir -p "$dev/Frameworks" "$dev/usr/lib" "$tests/output"
+touch "$tests/output/host.stdout.log" "$tests/output/host.stderr.log"
 while [ "$#" -gt 0 ]; do
     cp -aH -- "$1" "$tmp/$2"
     shift 2
@@ -236,6 +237,7 @@ done
 chmod -R a+rX "$dev" "$tests"
 if [ -f "$dev/xctest" ]; then chmod 755 "$dev/xctest"; fi
 chmod 1777 "$tests/output"
+chmod 666 "$tests/output/host.stdout.log" "$tests/output/host.stderr.log"
 if [ "$engine" = podman ]; then chown -R 1000:1000 "$dev" "$tests"; fi
 trap - EXIT
 """
@@ -246,6 +248,13 @@ def _device_shell(engine: str, script: str, *args: str | Path) -> None:
     proc = subprocess.run([*prefix, "sh", "-c", script, "_", *args], capture_output=True, text=True)
     if proc.returncode:
         raise RuntimeError(f"{engine} test staging failed ({proc.returncode}): {proc.stderr.strip()}")
+
+
+def _optional_info(bundle: Path, key: str) -> str | None:
+    try:
+        return _info(bundle, key)
+    except (FileNotFoundError, ValueError, plistlib.InvalidFileException, OSError):
+        return None
 
 
 def _info(bundle: Path, key: str) -> str:
@@ -340,6 +349,8 @@ def _guest_command(
     work: Path,
     env: dict[str, str],
     bridge: Path | None = None,
+    *,
+    installed_host: Path | None = None,
 ) -> tuple[list[str], list[str | Path]]:
     bundle, host = target.test_bundle_path, target.test_host_path
     standalone = _standalone(target)
@@ -350,7 +361,8 @@ def _guest_command(
     copies.extend((lib, TOOLS / "usr/lib" / lib.name) for lib in dev.libraries)
     only, skip = _selectors(target, ident)
     hosted = host.suffix == ".app"
-    guest_host = TESTS / host.name if hosted or standalone else TOOLS / "xctest"
+    default_host = TESTS / host.name if hosted or standalone else TOOLS / "xctest"
+    guest_host = installed_host if installed_host is not None else default_host
     binary = guest_host
     args = list(target.command_line_args)
     env.update({f"SIMCTL_CHILD_{k}": _expand_macros(v, TESTS, guest_host) for k, v in target.env_vars.items()})
@@ -370,7 +382,8 @@ def _guest_command(
     ui_guest, ui_id = _ui_environment(target, env, copies, bridge)
     if hosted:
         binary = guest_host / _info(host, "CFBundleExecutable")
-        copies.append((host, guest_host))
+        if installed_host is None:
+            copies.append((host, guest_host))
         session = uuid.uuid4()
         config = work / "session.xctestconfiguration"
         config.write_bytes(
@@ -912,7 +925,7 @@ def write_junit_xml(path: Path, outcomes: list[TestOutcome]) -> None:
     tree.write(path, encoding="utf-8", xml_declaration=True)
 
 
-def _install_ui_target(binary: str, udid: str, app: Path, env: dict[str, str]) -> None:
+def _install_target_app(binary: str, udid: str, app: Path, env: dict[str, str], label: str) -> None:
     install = subprocess.run(
         [binary, "simctl", "install", udid, str(app)],
         env={k: v for k, v in env.items() if not k.startswith("SIMCTL_CHILD_")},
@@ -921,7 +934,46 @@ def _install_ui_target(binary: str, udid: str, app: Path, env: dict[str, str]) -
         errors="replace",
     )
     if install.returncode:
-        raise RuntimeError(f"UI target install failed ({install.returncode}): {install.stderr.strip()}")
+        raise RuntimeError(f"{label} install failed ({install.returncode}): {install.stderr.strip()}")
+
+
+def _get_app_container_darwin(binary: str, udid: str, bundle_id: str, data_dir: Path, env: dict[str, str]) -> Path:
+    proc = subprocess.run(
+        [binary, "simctl", "get_app_container", udid, bundle_id, "app"],
+        env={k: v for k, v in env.items() if not k.startswith("SIMCTL_CHILD_")},
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    if proc.returncode:
+        raise RuntimeError(f"get_app_container {bundle_id} failed ({proc.returncode}): {proc.stderr.strip()}")
+    raw = proc.stdout.strip()
+    if raw.startswith("/Volumes/SystemRoot/"):
+        return Path(raw)
+    path = Path(raw)
+    try:
+        rel = path.relative_to(data_dir)
+    except ValueError:
+        rel = path.relative_to(data_dir.resolve())
+    return Path("/Volumes/SystemRoot/var/lib/xsim/session/device/data") / rel
+
+
+def _wait_hosted_pid(
+    binary: str, udid: str, bundle_id: str, pid: int, engine: str, container_name: str | None, env: dict[str, str]
+) -> bool:
+    if pid <= 0 or not container_name:
+        return False
+    raw_timeout = os.getenv("XSIM_XCTEST_TIMEOUT_SECS", "120").strip()
+    timeout_secs = int(raw_timeout) if raw_timeout.isdigit() and 5 <= int(raw_timeout) <= 600 else 120
+    deadline = time.monotonic() + timeout_secs
+    while time.monotonic() < deadline:
+        check = subprocess.run([engine, "exec", container_name, "test", "-d", f"/proc/{pid}"], capture_output=True)
+        if check.returncode != 0:
+            time.sleep(0.15)
+            return False
+        time.sleep(0.1)
+    subprocess.run([binary, "simctl", "terminate", udid, bundle_id], env=env, capture_output=True)
+    return True
 
 
 def _invoke(
@@ -933,6 +985,7 @@ def _invoke(
         env["XSIM_RUNTIMES_DIR"] = str(args.runtimes_dir.absolute())
     env["SIMCTL_CHILD_XSIM_SHARD_INDEX"] = str(shard)
     env["SIMCTL_CHILD_XSIM_SHARD_TEST_ID"] = ident
+    binary = args.xsim_bin or "xsim"
     with tempfile.TemporaryDirectory(prefix="xsim-xctest-") as tmp:
         work = Path(tmp)
         output = work
@@ -940,6 +993,8 @@ def _invoke(
         device = args.state_dir / "devices" / udid
         data = device / "session/device/data"
         stub = args.xsim_bin is not None and (args.sdk_root is None or not data.is_dir())
+        container_name: str | None = None
+        hosted_bundle_id: str | None = None
         if stub:
             env.update(
                 {
@@ -956,29 +1011,72 @@ def _invoke(
             dev = discover_simulator_devtools(args.sdk_root, standalone=_standalone(target))
             record = device / "session.json"
             if record.is_file():
-                engine = json.loads(record.read_text())["engine"]
+                rec_json = json.loads(record.read_text())
+                engine = rec_json["engine"]
+                container_name = rec_json.get("container_name")
             if engine not in ("podman", "docker"):
                 raise ValueError(f"Invalid container engine {engine}")
             if not data.is_dir():
                 raise FileNotFoundError(f"Missing booted simulator data at {data}")
+            if (
+                target.test_host_path.suffix == ".app"
+                and target.framework != "xcuitest"
+                and not _standalone(target)
+                and (bid := _optional_info(target.test_host_path, "CFBundleIdentifier"))
+            ):
+                hosted_bundle_id = bid
+            installed_app: Path | None = None
+            if hosted_bundle_id is not None:
+                _install_target_app(binary, udid, target.test_host_path, env, "hosted test app")
+                installed_app = _get_app_container_darwin(binary, udid, hosted_bundle_id, data, env)
             bridge = _bridge_path(env, udid) if target.framework == "xcuitest" else None
-            cmd, copies = _guest_command(target, ident, dev, work, env, bridge)
+            cmd, copies = _guest_command(target, ident, dev, work, env, bridge, installed_host=installed_app)
             _device_shell(engine, _STAGE, data / "tmp", engine, *copies)
             output = data / "tmp/xsim-tests/output"
         try:
             if target.framework == "xcuitest" and (app := target.ui_target_app_path) and app.is_dir():
-                _install_ui_target(args.xsim_bin or "xsim", udid, app, env)
+                _install_target_app(binary, udid, app, env, "UI target")
             if profiles:
                 dest = profiles if stub else TESTS / "output"
                 env["SIMCTL_CHILD_LLVM_PROFILE_FILE"] = str(dest / f"shard{shard}-%p-%m.profraw")
-            proc = subprocess.run(
-                [args.xsim_bin or "xsim", "simctl", "spawn", udid, *cmd],
-                env=env,
-                capture_output=True,
-                text=True,
-                errors="replace",
-            )
-            combined = proc.stdout + "\n" + proc.stderr
+            if hosted_bundle_id is not None:
+                env["SIMCTL_CHILD_XSIM_SPAWN_STDOUT_PATH"] = str(TESTS / "output/host.stdout.log")
+                env["SIMCTL_CHILD_XSIM_SPAWN_STDERR_PATH"] = str(TESTS / "output/host.stderr.log")
+                subprocess.run([binary, "simctl", "terminate", udid, hosted_bundle_id], env=env, capture_output=True)
+                proc = subprocess.run(
+                    [binary, "simctl", "launch", udid, hosted_bundle_id, *target.command_line_args],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                )
+                timed_out = False
+                pid_pat = rf"^{re.escape(hosted_bundle_id)}:\s*(\d+)\b"
+                if proc.returncode == 0 and (m := re.search(pid_pat, proc.stdout, re.M)):
+                    timed_out = _wait_hosted_pid(
+                        binary, udid, hosted_bundle_id, int(m.group(1)), engine, container_name, env
+                    )
+                stdout_log = output / "host.stdout.log"
+                stderr_log = output / "host.stderr.log"
+                stdout_txt = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.is_file() else ""
+                stderr_txt = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.is_file() else ""
+                combined = "\n".join(part for part in (stdout_txt, stderr_txt) if part)
+                if proc.returncode:
+                    launch_err = f"{proc.stdout.strip()} {proc.stderr.strip()}"
+                    combined += f"\nlaunch {hosted_bundle_id} failed ({proc.returncode}): {launch_err}"
+                if timed_out:
+                    combined += f"\nhosted test app {hosted_bundle_id} timed out"
+                rc = 1 if (proc.returncode or timed_out) else 0
+            else:
+                proc = subprocess.run(
+                    [binary, "simctl", "spawn", udid, *cmd],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                )
+                combined = proc.stdout + "\n" + proc.stderr
+                rc = proc.returncode
             events = output / "events.jsonl"
             if events.is_file() and not events.is_symlink():
                 # Swift console display names may differ from the ABI test IDs.
@@ -988,7 +1086,7 @@ def _invoke(
                 for profile in output.glob("*.profraw"):
                     if not profile.is_symlink():
                         shutil.copyfile(profile, profiles / f"{uuid.uuid4()}-{profile.name}")
-            return proc.returncode, combined
+            return rc, combined
         finally:
             if not stub:
                 _device_shell(engine, 'rm -rf -- "$1/xsim-devtools" "$1/xsim-tests"', output.parent.parent)

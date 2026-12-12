@@ -5,13 +5,15 @@ import json
 import os
 import platform
 import signal
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from runtime.ptrace_target import PtraceTarget, resolve_pid
+from runtime.ptrace_target import PtraceTarget, image_info, matches, resolve_pid
 
 CHILD = """
 import ctypes as c, mmap, sys, threading, struct
@@ -67,7 +69,19 @@ class DebuggerTest(unittest.TestCase):
                     target.set_registers(child.pid, regs)
                     self.assertEqual(target.memory(addr, 5), b"hello")
                     target.write(addr, b"world")
-                    self.assertIn({"name": "/demo.dylib", "base_addr": image, "slide": 0}, target.images())
+                    partial = target.memory(image, 8192)
+                    self.assertGreaterEqual(len(partial), 4096)
+                    self.assertTrue(partial.startswith(struct.pack("<I", 0xFEEDFACF)))
+                    imgs = target.images()
+                    self.assertTrue(
+                        any(
+                            img.get("name") == "/demo.dylib"
+                            and img.get("base_addr") == image
+                            and img.get("slide") == 0
+                            and isinstance(img.get("mach_header"), dict)
+                            for img in imgs
+                        )
+                    )
                     target.insert_bp(pc)
                     self.assertEqual(target.memory(pc, 1), b"\xcc")
                     child.stdin.write("go\ngo\n")
@@ -122,3 +136,38 @@ class DebuggerTest(unittest.TestCase):
         self.assertIn("unavailable process", json.loads(reply.stdout)["error"])
         with self.assertRaises(ValueError):
             resolve_pid(1, "ambiguous")
+
+    def test_matches_volumes_systemroot_and_extracts_macho_metadata(self):
+        import plistlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            app = proc / "root/var/lib/xsim/session/device/data/Containers/Bundle/Application/U1/Target.app"
+            app.mkdir(parents=True)
+            (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "dev.phaseg.Target"}))
+            (proc / "comm").write_text("Target\n")
+            (proc / "cmdline").write_bytes(
+                b"/Volumes/SystemRoot/var/lib/xsim/session/device/data/Containers/Bundle/Application/U1/Target.app/Target\0"
+            )
+            self.assertTrue(matches(proc, "dev.phaseg.Target"))
+            self.assertFalse(matches(proc, "dev.phaseg.Other"))
+
+        raw_hdr = struct.pack("<8I", 0xFEEDFACF, 0x01000007, 3, 2, 2, 96, 0, 0)
+        lc_uuid = struct.pack("<2I16s", 0x1B, 24, bytes(range(16)))
+        lc_seg = struct.pack(
+            "<2I16s4Q4I", 0x19, 72, b"__TEXT".ljust(16, b"\0"), 0x100000000, 0x4000, 0, 0x4000, 5, 5, 0, 0
+        )
+        info = image_info(0x100004000, "/app/Target", lc_uuid + lc_seg, header_raw=raw_hdr)
+        assert info is not None
+        self.assertEqual(info["slide"], 0x4000)
+        self.assertEqual(info["uuid"], "00010203-0405-0607-0809-0A0B0C0D0E0F")
+        self.assertEqual(info["mach_header"]["filetype"], 2)
+        self.assertEqual(info["segments"][0]["name"], "__TEXT")
+        stripped = image_info(
+            0x100000000,
+            "/Volumes/SystemRoot/var/lib/xsim/Target.app/Target",
+            lc_uuid + lc_seg,
+            header_raw=raw_hdr,
+        )
+        assert stripped is not None
+        self.assertEqual(stripped["name"], "/var/lib/xsim/Target.app/Target")

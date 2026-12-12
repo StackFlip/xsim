@@ -25,6 +25,52 @@
 #import <sys/time.h>
 #import <unistd.h>
 
+extern char **environ;
+
+static NSMutableDictionary<NSString *, NSString *> *collect_simctl_child_env(void) {
+    NSMutableDictionary<NSString *, NSString *> *env = [NSMutableDictionary dictionary];
+    const char *prefix = "SIMCTL_CHILD_";
+    const size_t prefixLen = strlen(prefix);
+    if (!environ) {
+        return env;
+    }
+    for (char **p = environ; *p != NULL; ++p) {
+        const char *entry = *p;
+        if (strncmp(entry, prefix, prefixLen) != 0) {
+            continue;
+        }
+        const char *eq = strchr(entry + prefixLen, '=');
+        if (!eq || eq == entry + prefixLen) {
+            continue;
+        }
+        NSString *key = [[NSString alloc] initWithBytes:(entry + prefixLen)
+                                                 length:(NSUInteger)(eq - (entry + prefixLen))
+                                               encoding:NSUTF8StringEncoding];
+        NSString *val = [NSString stringWithUTF8String:(eq + 1)];
+        if (key && val) {
+            env[key] = val;
+        }
+    }
+    NSString *extraDyld = env[@"DYLD_INSERT_LIBRARIES"];
+    const char *baseDyldRaw = getenv("DYLD_INSERT_LIBRARIES");
+    if (extraDyld && extraDyld.length > 0 && baseDyldRaw && baseDyldRaw[0] != '\0') {
+        NSMutableArray<NSString *> *merged = [NSMutableArray array];
+        NSString *baseDyld = [NSString stringWithUTF8String:baseDyldRaw];
+        for (NSString *part in [baseDyld componentsSeparatedByString:@":"]) {
+            if (part.length > 0 && ![merged containsObject:part]) {
+                [merged addObject:part];
+            }
+        }
+        for (NSString *part in [extraDyld componentsSeparatedByString:@":"]) {
+            if (part.length > 0 && ![merged containsObject:part]) {
+                [merged addObject:part];
+            }
+        }
+        env[@"DYLD_INSERT_LIBRARIES"] = [merged componentsJoinedByString:@":"];
+    }
+    return env;
+}
+
 static BOOL load_fw(const char *path) {
     void *h = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
     if (!h) {
@@ -326,14 +372,21 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
     Class sysCls = objc_getClass("FBSSystemService");
     id sysSvc = sysCls ? ((id(*)(Class, SEL))objc_msgSend)(sysCls, sel_registerName("sharedService")) : nil;
 
-    NSDictionary *openOptsDict = nil;
+    NSMutableDictionary<NSString *, NSString *> *childEnv = collect_simctl_child_env();
+    NSMutableDictionary *openOptsDict = nil;
     id openOpts = nil;
-    if (argc > arg_start) {
-        NSMutableArray<NSString *> *argsArray = [NSMutableArray arrayWithCapacity:(NSUInteger)(argc - arg_start)];
-        for (int i = arg_start; i < argc; ++i) {
-            [argsArray addObject:[NSString stringWithUTF8String:argv[i]]];
+    if (argc > arg_start || [childEnv count] > 0) {
+        openOptsDict = [NSMutableDictionary dictionary];
+        if (argc > arg_start) {
+            NSMutableArray<NSString *> *argsArray = [NSMutableArray arrayWithCapacity:(NSUInteger)(argc - arg_start)];
+            for (int i = arg_start; i < argc; ++i) {
+                [argsArray addObject:[NSString stringWithUTF8String:argv[i]]];
+            }
+            openOptsDict[@"__Arguments"] = argsArray;
         }
-        openOptsDict = @{ @"__Arguments": argsArray };
+        if ([childEnv count] > 0) {
+            openOptsDict[@"__Environment"] = childEnv;
+        }
         Class optsCls = objc_getClass("FBSOpenApplicationOptions");
         SEL optsSel = sel_registerName("optionsWithDictionary:");
         if (optsCls && [optsCls respondsToSelector:optsSel]) {

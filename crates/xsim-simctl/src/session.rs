@@ -2543,7 +2543,42 @@ pub fn spawn_in_device_with_env(
     let exit_code = output.status.code().unwrap_or(1);
     let diag = String::from_utf8_lossy(&output.stdout).into_owned();
     let child_stderr = merge_launcher_diag(exit_code, &diag, &child_stderr);
+    record_spawn_fault_if_any(&logs_host, binary, exit_code, &diag, &child_stderr);
     Ok((exit_code, child_stdout, child_stderr))
+}
+
+fn is_signal_fault(exit_code: i32, diag: &str, child_stderr: &str) -> bool {
+    if exit_code >= 128 {
+        return true;
+    }
+    ["signal=", "SIGABRT", "SIGSEGV", "SIGBUS", "SIGILL"]
+        .iter()
+        .any(|needle| diag.contains(needle) || child_stderr.contains(needle))
+}
+
+fn record_spawn_fault_if_any(
+    logs_host: &Path,
+    binary: &str,
+    exit_code: i32,
+    diag: &str,
+    child_stderr: &str,
+) {
+    if !is_signal_fault(exit_code, diag, child_stderr) {
+        return;
+    }
+    let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(logs_host.join("spawn-faults.log"))
+    else {
+        return;
+    };
+    let tail_err: String = child_stderr.trim().chars().take(512).collect();
+    let tail_diag: String = diag.trim().chars().take(256).collect();
+    drop(writeln!(
+        file,
+        "binary={binary} exit={exit_code} diag={tail_diag:?} stderr={tail_err:?}"
+    ));
 }
 
 /// Combine the launcher's own diagnostic with the child's stderr.
@@ -2885,14 +2920,53 @@ pub fn stage_bundle_for_appctl(
         } else {
             return Err(err);
         }
-    } else if engine == ContainerEngine::Podman {
-        podman_chown_staged_for_container_root(&stage_dir);
+    } else {
+        normalize_stage_permissions(&stage_dir);
+        if engine == ContainerEngine::Podman {
+            podman_chown_staged_for_container_root(&stage_dir);
+        }
     }
     let darwin_path = format!(
         "/Volumes/SystemRoot/var/lib/xsim/session/device/data/tmp/{nonce}/{}",
         app_name.to_string_lossy()
     );
     Ok((stage_dir, darwin_path))
+}
+
+fn normalize_stage_permissions(stage_dir: &Path) {
+    drop(fs::set_permissions(
+        stage_dir,
+        fs::Permissions::from_mode(0o777),
+    ));
+    let mut stack = vec![stage_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                drop(fs::set_permissions(
+                    &path,
+                    fs::Permissions::from_mode(0o777),
+                ));
+                stack.push(path);
+            } else {
+                let mode = if meta.permissions().mode() & 0o111 != 0 {
+                    0o755
+                } else {
+                    0o644
+                };
+                drop(fs::set_permissions(&path, fs::Permissions::from_mode(mode)));
+            }
+        }
+    }
 }
 
 /// Best-effort transfer of a disposable Podman staged bundle to container uid `0:0`
@@ -4093,6 +4167,58 @@ mod tests {
 
         uninstall_app(None, &data_dir, &bid, ContainerEngine::Podman).unwrap();
         assert!(!pending.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stage_bundle_normalizes_restrictive_permissions_and_records_spawn_faults() {
+        let root = PathBuf::from(format!("/tmp/xsim-stage-perm-{}", now_nanos()));
+        let data_dir = root.join("data");
+        let app_dir = root.join("Locked.app");
+        let logs_dir = root.join("logs");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::write(app_dir.join("Info.plist"), b"<plist/>").unwrap();
+        fs::write(app_dir.join("Locked"), b"bin").unwrap();
+        fs::set_permissions(
+            app_dir.join("Info.plist"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        fs::set_permissions(app_dir.join("Locked"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (stage_dir, _) =
+            stage_bundle_for_appctl(&data_dir, &app_dir, ContainerEngine::Docker).unwrap();
+        let staged_app = stage_dir.join("Locked.app");
+        assert_eq!(
+            fs::metadata(&stage_dir).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+        assert_eq!(
+            fs::metadata(staged_app.join("Info.plist"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::metadata(staged_app.join("Locked"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        record_spawn_fault_if_any(&logs_dir, "/tmp/test", 134, "signal=6", "aborted");
+        let fault = fs::read_to_string(logs_dir.join("spawn-faults.log")).unwrap();
+        assert!(fault.contains("exit=134"));
+        assert!(fault.contains("signal=6"));
+
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(&root).unwrap();
     }
 }

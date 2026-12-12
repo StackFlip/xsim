@@ -87,19 +87,30 @@ def trace(op: int, tid: int, addr: int = 0, data: int = 0) -> int:
     return result
 
 
+def _bundle_matches_path(proc: Path, raw: str, bundle: str) -> bool:
+    clean = raw.removeprefix("/Volumes/SystemRoot")
+    if ".app/" not in clean or not clean.startswith("/"):
+        return False
+    app = Path(clean.split(".app/")[0] + ".app")
+    if app.stem == bundle:
+        return True
+    with suppress(OSError, plistlib.InvalidFileException, ValueError):
+        info = plistlib.loads((proc / "root" / app.relative_to("/") / "Info.plist").read_bytes())
+        return info.get("CFBundleIdentifier") == bundle
+    return False
+
+
 def matches(proc: Path, bundle: str) -> bool:
     args = proc.joinpath("cmdline").read_bytes().decode(errors="replace").split("\0")
     if bundle == proc.joinpath("comm").read_text(errors="replace").strip() or bundle in args:
         return True
     for arg in args:
-        if ".app/" not in arg or not arg.startswith("/"):
-            continue
-        app = Path(arg.split(".app/")[0] + ".app")
-        if app.stem == bundle:
+        if _bundle_matches_path(proc, arg, bundle):
             return True
-        with suppress(OSError, plistlib.InvalidFileException, ValueError):
-            info = plistlib.loads((proc / "root" / app.relative_to("/") / "Info.plist").read_bytes())
-            if info.get("CFBundleIdentifier") == bundle:
+    with suppress(OSError), (proc / "maps").open(errors="replace") as maps:
+        for line in maps:
+            parts = line.rstrip().split(maxsplit=5)
+            if len(parts) == 6 and _bundle_matches_path(proc, parts[5], bundle):
                 return True
     return False
 
@@ -121,9 +132,17 @@ def resolve_pid(pid: int | None, bundle_id: str | None) -> int:
     return pid
 
 
-def image_info(base: int, path: str, commands: bytes) -> dict | None:
+def _format_uuid(raw: bytes) -> str:
+    h = raw.hex().upper()
+    return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+
+def image_info(base: int, path: str, commands: bytes, *, header_raw: bytes = b"") -> dict | None:
     slide = 0
-    name = path if path.startswith("/") else ""
+    clean_path = path.removeprefix("/Volumes/SystemRoot")
+    name = clean_path if clean_path.startswith("/") else ""
+    img_uuid: str | None = None
+    segments: list[dict[str, object]] = []
     offset = 0
     while offset + 8 <= len(commands):
         kind, size = struct.unpack_from("<II", commands, offset)
@@ -133,12 +152,39 @@ def image_info(base: int, path: str, commands: bytes) -> dict | None:
         if kind == 0xD and size >= 24:  # LC_ID_DYLIB
             start = struct.unpack_from("<I", command, 8)[0]
             name = command[start:].split(b"\0", 1)[0].decode(errors="replace") or name
-        if kind == 0x19 and size >= 72:  # LC_SEGMENT_64
-            vmaddr, _, fileoff, filesize = struct.unpack_from("<4Q", command, 24)
+        elif kind == 0x1B and size >= 24:  # LC_UUID
+            img_uuid = _format_uuid(command[8:24])
+        elif kind == 0x19 and size >= 72:  # LC_SEGMENT_64
+            segname = command[8:24].split(b"\0", 1)[0].decode(errors="replace")
+            vmaddr, vmsize, fileoff, filesize, maxprot, initprot = struct.unpack_from("<4Q2I", command, 24)
             if fileoff == 0 and filesize:
                 slide = (base - vmaddr) % (1 << 64)
+            segments.append(
+                {
+                    "name": segname,
+                    "vmaddr": vmaddr,
+                    "vmsize": vmsize,
+                    "fileoff": fileoff,
+                    "filesize": filesize,
+                    "maxprot": maxprot,
+                    "initprot": initprot,
+                }
+            )
         offset += size
-    return {"name": name, "base_addr": base, "slide": slide} if name else None
+    if not name:
+        return None
+    out: dict[str, object] = {"name": name, "base_addr": base, "slide": slide, "segments": segments}
+    if img_uuid is not None:
+        out["uuid"] = img_uuid
+    if len(header_raw) >= 28:
+        magic, cputype, cpusubtype, filetype = struct.unpack_from("<4I", header_raw, 0)
+        out["mach_header"] = {
+            "magic": magic,
+            "cputype": cputype,
+            "cpusubtype": cpusubtype,
+            "filetype": filetype,
+        }
+    return out
 
 
 class PtraceTarget:
@@ -198,11 +244,13 @@ class PtraceTarget:
     def memory(self, addr: int, length: int, write: bytes | None = None) -> bytes:
         if not 0 <= length <= MAX_MEMORY or addr < 0 or addr + length > 1 << 63:
             raise ValueError("invalid memory range")
+        if length == 0:
+            return b""
         try:
             with (self.proc / "mem").open("r+b" if write is not None else "rb", buffering=0) as mem:
                 if write is None:
                     data = os.pread(mem.fileno(), length, addr)
-                    if len(data) == length:
+                    if data:
                         return data
                 elif os.pwrite(mem.fileno(), write, addr) == length:
                     return write
@@ -211,7 +259,13 @@ class PtraceTarget:
         data = bytearray()
         tid = next(iter(self.threads))
         for pos in range(addr & ~7, addr + length, 8):
-            word = bytearray(struct.pack("<q", trace(PEEKDATA, tid, pos)))
+            try:
+                raw_word = trace(PEEKDATA, tid, pos)
+            except OSError:
+                if write is None and data:
+                    break
+                raise
+            word = bytearray(struct.pack("<q", raw_word))
             start, end = max(0, addr - pos), min(8, addr + length - pos)
             if write is not None:
                 word[start:end] = write[len(data) : len(data) + end - start]
@@ -245,7 +299,7 @@ class PtraceTarget:
                     commands = b"".join(
                         self.memory(base + 32 + pos, min(size - pos, MAX_MEMORY)) for pos in range(0, size, MAX_MEMORY)
                     )
-                    if image := image_info(base, "".join(path), commands):
+                    if image := image_info(base, "".join(path), commands, header_raw=header):
                         result.append(image)
         return result
 

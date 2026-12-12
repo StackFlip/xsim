@@ -5,7 +5,7 @@ milestone = "xsim-wave6.29"
 [[files]]
 path = "display/a11y_host_sim.c"
 group = "display"
-sha256 = "c50b17c0de4cafacb8eb330e806c517a15c0ec9ed47a587c4c8d7be8d13a57f3"
+sha256 = "e0df74e2e7b8ef7fe10e63a4e6126f563e59c4b25c4a4ed1f26fecbc5de5bab0"
 
 [[files]]
 path = "display/apple_image.h"
@@ -195,7 +195,7 @@ sha256 = "89a62272bcf8d5f12e696d9c73e1c2fca2390ba5ddef2463426172426ba8e1e9"
 [[files]]
 path = "display/xcuitest_bridge_sim.c"
 group = "display"
-sha256 = "b97482fcca0dd137c314efed3feaf64354cea443730b372db17aa07579fa0075"
+sha256 = "af55686056bd06dc934f71a278d7529209d37647b52a7bbb01272a707f461388"
 
 [[files]]
 path = "display/xpc_abi.h"

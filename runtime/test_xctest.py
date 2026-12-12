@@ -607,6 +607,77 @@ cp "$XSIM_STATE_DIR/events" "$base/xsim-tests/output/events.jsonl"
             self.assertEqual(cmd3[cmd3.index("-XCTest") + 1], "SuiteA/testOne")
             self.assertEqual(cmd3[cmd3.index("-XCTestSkip") + 1], "SuiteB/testTwo")
 
+    def test_hosted_app_with_bundle_id_uses_frontboard_launch_and_logs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="xsim-xct-fb-") as tmp:
+            root = Path(tmp)
+            sdk = self._fixture_sdk(root)
+            data = root / "devices/D/session/device/data"
+            data.mkdir(parents=True)
+            host = root / "Host.app"
+            (host / "PlugIns/HostTests.xctest").mkdir(parents=True)
+            (host / "Host").touch()
+            (host / "Info.plist").write_bytes(
+                plistlib.dumps({"CFBundleIdentifier": "dev.test.Host", "CFBundleExecutable": "Host"})
+            )
+            plan = root / "app.xctestrun"
+            plan.write_bytes(
+                plistlib.dumps(
+                    {
+                        "HostTests": {
+                            "TestHostPath": "Host.app",
+                            "TestBundlePath": "__TESTHOST__/PlugIns/HostTests.xctest",
+                        }
+                    }
+                )
+            )
+            tool = root / "xsim"
+            tool.write_text("""#!/bin/sh
+set -eu
+base=$XSIM_STATE_DIR/devices/D/session/device/data/tmp
+case "$2" in
+  install)
+    mkdir -p "$XSIM_STATE_DIR/devices/D/session/device/data/Containers/Bundle/Application/U1/Host.app"
+    ;;
+  get_app_container)
+    echo "$XSIM_STATE_DIR/devices/D/session/device/data/Containers/Bundle/Application/U1/Host.app"
+    ;;
+  terminate)
+    ;;
+  launch)
+    test "$4" = dev.test.Host
+    test -f "$base/xsim-tests/output/host.stdout.log"
+    expected="/Volumes/SystemRoot/var/lib/xsim/session/device/data/Containers"
+    test "$SIMCTL_CHILD_XCInjectBundleInto" = "$expected/Bundle/Application/U1/Host.app/Host"
+    echo "Test Case '-[HostSuite testAppHost]' passed (0.04 seconds)." > "$base/xsim-tests/output/host.stderr.log"
+    ;;
+  *) exit 2 ;;
+esac
+""")
+            tool.chmod(0o755)
+            rb = root / "out.xcresult"
+            with patch.dict(os.environ, {"XSIM_ENGINE": "docker"}, clear=True):
+                rc = xctest_runner.main(
+                    [
+                        "--xctestrun",
+                        str(plan),
+                        "--state-dir",
+                        tmp,
+                        "--devices",
+                        "D",
+                        "--sdk-root",
+                        str(sdk),
+                        "--xsim-bin",
+                        str(tool),
+                        "--result-bundle",
+                        str(rb),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            summary = json.loads((rb / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["total_count"], 1)
+            self.assertEqual(summary["failed_count"], 0)
+            self.assertEqual(list((data / "tmp").iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

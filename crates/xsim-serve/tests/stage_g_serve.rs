@@ -1137,3 +1137,128 @@ fn mic_clients_receive_the_same_one_shot_after_idle_silence() -> Result<(), Box<
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn app_control_endpoints_manage_apps() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("app-ctrl")?;
+    let log = root.join("simctl.log");
+    let script = root.join("mock-simctl.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$4\" = \"terminate\" ]; then echo 'not running' >&2; exit 1; fi\nexit 0\n",
+            log.display()
+        ),
+    )?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    let mut cfg = base_cfg(&root, false);
+    cfg.control = Some(SimctlControlConfig {
+        simctl_bin: script,
+        udid: "11111111-1111-1111-1111-111111111111".to_owned(),
+        state_dir: root.join("state"),
+        runtimes_dir: root.join("runtimes"),
+        engine: "podman".to_owned(),
+    });
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing HTTP address")?;
+
+    let (st_term, b_term) = http_req(
+        addr,
+        "POST",
+        "/control/app/terminate",
+        &[("Content-Type", "application/json")],
+        br#"{"bundle_id":"dev.test.App"}"#,
+    )?;
+    assert_eq!(st_term, 200, "{}", String::from_utf8_lossy(&b_term));
+    let (st_bad, _) = http_req(
+        addr,
+        "POST",
+        "/control/app/launch",
+        &[("Content-Type", "application/json")],
+        br#"{"bundle_id":"--bad"}"#,
+    )?;
+    assert_eq!(st_bad, 400);
+    let (st_launch, b_launch) = http_req(
+        addr,
+        "POST",
+        "/control/app/launch",
+        &[("Content-Type", "application/json")],
+        br#"{"bundle_id":"dev.test.App","terminate_running":true}"#,
+    )?;
+    assert_eq!(st_launch, 200, "{}", String::from_utf8_lossy(&b_launch));
+    let logged = fs::read_to_string(&log)?;
+    assert!(logged.contains("terminate 11111111-1111-1111-1111-111111111111 dev.test.App"));
+    assert!(logged.contains("launch 11111111-1111-1111-1111-111111111111 dev.test.App"));
+
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn read_indigo_tuples(
+    indigo: &mut UnixStream,
+    count: usize,
+) -> Result<Vec<[u32; 3]>, Box<dyn Error>> {
+    let mut pkts = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut buf = [0_u8; 48];
+        indigo.read_exact(&mut buf)?;
+        pkts.push([
+            u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            u32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]),
+            u32::from_le_bytes([buf[44], buf[45], buf[46], buf[47]]),
+        ]);
+    }
+    Ok(pkts)
+}
+
+#[test]
+fn json_tap_and_text_input_deliver_indigo_events() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("json-input")?;
+    let handle = ServeHandle::start_with_options(&base_cfg(&root, false), ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing HTTP address")?;
+    handle.store().publish(
+        RawFrame {
+            seq: 1,
+            width: 1170,
+            height: 2532,
+            bytes_per_row: 1170 * 4,
+            pixel_format: XSIM_FRAME_BGRA,
+            transport: FrameTransport::Inline,
+            received_at: Instant::now(),
+            pixels: vec![0; 1170 * 2532 * 4].into(),
+        },
+        0,
+    );
+    let mut indigo = UnixStream::connect(root.join("input.sock"))?;
+    indigo.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !handle.input().is_connected() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(handle.input().is_connected());
+
+    let hdrs = &[("Content-Type", "application/json")];
+    let tap = br#"{"type":"tap","x":195.0,"y":422.0,"scale":3.0}"#;
+    let txt = br#"{"type":"text","text":"Ab"}"#;
+    assert_eq!(http_req(addr, "POST", "/input", hdrs, tap)?.0, 200);
+    assert_eq!(http_req(addr, "POST", "/input", hdrs, txt)?.0, 200);
+
+    let pkts = read_indigo_tuples(&mut indigo, 8)?;
+    assert_eq!((pkts[0][0], pkts[1][0]), (1, 1));
+    assert_eq!(
+        &pkts[2..8],
+        &[
+            [2, 0xE1, 1],
+            [2, 0x04, 1],
+            [2, 0x04, 2],
+            [2, 0xE1, 2],
+            [2, 0x05, 1],
+            [2, 0x05, 2],
+        ]
+    );
+
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

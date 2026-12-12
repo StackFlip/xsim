@@ -16,7 +16,6 @@ typedef struct { unsigned char length, family; char path[104]; } Address;
 
 extern const char *getenv(const char *);
 extern void *dlsym(void *, const char *);
-extern void *dlopen(const char *, int);
 extern Size strlen(const char *);
 extern int strcmp(const char *, const char *);
 extern char *strstr(const char *, const char *);
@@ -416,9 +415,12 @@ static void tap(Id self, Sel cmd)
     put(event, "type", string("tap"));
     put(event, "x", number(x));
     put(event, "y", number(y));
+    put(event, "scale", field(match.snapshot, "scale"));
     Response reply = input(event);
     if (!(reply.binary_only ? binary_tap(match.snapshot, x, y) : delivered(reply)))
         failure("XCUI tap delivery failed");
+    Timespec pause = {0, 150000000};
+    nanosleep(&pause, NULL);
 }
 
 static void type_text(Id self, Sel cmd, Id text)
@@ -430,93 +432,82 @@ static void type_text(Id self, Sel cmd, Id text)
     Response reply = input(event);
     if (!(reply.binary_only ? binary_text(text) : delivered(reply)))
         failure("XCUI text delivery failed");
+    Timespec pause = {0, 80000000};
+    nanosleep(&pause, NULL);
 }
 
-static Id system_service(void)
+static const char *utf8(Id value)
 {
-    if (!cls("FBSSystemService"))
-        dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", 2);
-    return get(cls("FBSSystemService"), "sharedService");
-}
-
-static int pid_for(Id service, Id bundle)
-{
-    if (!has(service, "pidForApplication:")) return -1;
-    return SEND(int, Id)(service, sel("pidForApplication:"), bundle);
+    return isa(value, "NSString") ? SEND(const char *)(value, sel("UTF8String")) : NULL;
 }
 
 static Size state(Id self, Sel cmd)
 {
     (void)cmd;
     Id bundle = field(query(self), "bundle");
-    int pid = pid_for(system_service(), bundle);
-    if (pid <= 0) return pid == 0 ? 1 : 0;
-    Id (*frontmost)(void) = SYMBOL("SBSCopyFrontmostApplicationDisplayIdentifier");
-    if (!frontmost) {
-        dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", 2);
-        frontmost = SYMBOL("SBSCopyFrontmostApplicationDisplayIdentifier");
+    Response reply = request("GET /foreground", "application/json", NULL, 0, IOTimeout);
+    if (reply.ok) {
+        Id current = field(reply.body, "bundleId");
+        if (!current) current = field(reply.body, "bundle_id");
+        return equal(current, bundle) ? 4 : 1;
     }
-    Id front = frontmost ? frontmost() : NULL;
-    if (!front) return resolve(self, IOTimeout).node ? 4 : 0;
-    bool foreground = equal(front, bundle);
-    SEND(void)(front, sel("release"));
-    return foreground ? 4 : 3;
+    return resolve(self, IOTimeout).node ? 4 : 0;
 }
 
-/* Pump the calling thread's run loop for main-queue completions. Blocks
- * retain the byref result even if a delayed reply arrives after timeout. */
-static void await_result(int *result)
+static Response control_post(const char *route, Id body)
 {
-    double deadline = now() + FrontBoardTimeout;
-    while (!__atomic_load_n(result, __ATOMIC_ACQUIRE) && now() < deadline) {
-        void *pool = pool_push();
-        Id date = SEND(Id, double)(cls("NSDate"), sel("dateWithTimeIntervalSinceNow:"), 0.01);
-        SEND(void, Id)(get(cls("NSRunLoop"), "currentRunLoop"), sel("runUntilDate:"), date);
-        pool_pop(pool);
-    }
-    int status = __atomic_load_n(result, __ATOMIC_ACQUIRE);
-    if (status <= 0) failure(status ? "XCUI FrontBoard request failed" : "XCUI FrontBoard request timed out");
+    Id data = SEND(Id, Id, Size, Id *)(cls("NSJSONSerialization"),
+                                        sel("dataWithJSONObject:options:error:"), body, 0, NULL);
+    if (!data) return (Response){0};
+    return request(route, "application/json", SEND(const void *)(data, sel("bytes")),
+                   SEND(Size)(data, sel("length")), FrontBoardTimeout);
+}
+
+static void fail_control(const char *prefix, Response reply)
+{
+    char message[512];
+    const char *detail = utf8(field(reply.body, "error"));
+    if (detail && *detail) snprintf(message, sizeof(message), "%s: %s", prefix, detail);
+    else snprintf(message, sizeof(message), "%s", prefix);
+    failure(message);
 }
 
 static void terminate(Id self, Sel cmd)
 {
     (void)cmd;
     Id bundle = field(query(self), "bundle");
-    Id service = system_service();
-    const char *name = "terminateApplication:forReason:andReport:withDescription:completion:";
-    if (!has(service, name)) failure("XCUI FrontBoard termination unavailable");
-    __block int result = 0;
-    void (^completion)(bool, Id) = ^(bool ok, Id error) {
-        __atomic_store_n(&result, ok && !error ? 1 : -1, __ATOMIC_RELEASE);
-    };
-    SEND(void, Id, long, bool, Id, Id)(service, sel(name), bundle, 1, false,
-                                       string("XCUITest terminate"), completion);
-    await_result(&result);
+    Id body = get(cls("NSMutableDictionary"), "dictionary");
+    put(body, "bundle_id", bundle);
+    Response reply = control_post("POST /control/app/terminate", body);
+    if (!reply.ok || !equal(field(reply.body, "ok"), number(1)))
+        fail_control("XCUI terminate request failed", reply);
+}
+
+static void wait_foreground_a11y(Id bundle)
+{
+    double deadline = now() + 5.0;
+    while (now() < deadline) {
+        void *pool = pool_push();
+        Response snap = request("GET /a11y/snapshot", "application/json", NULL, 0, 1.0);
+        bool ready = snap.ok && equal(field(snap.body, "bundle_id"), bundle);
+        pool_pop(pool);
+        if (ready) return;
+        Timespec pause = {0, 100000000};
+        nanosleep(&pause, NULL);
+    }
 }
 
 static void open_app(Id self, Sel cmd)
 {
     Id bundle = field(query(self), "bundle");
-    Id system = system_service();
-    if (cmd == sel("launch") && pid_for(system, bundle) > 0) terminate(self, cmd);
-    Id service = get(cls("FBSOpenApplicationService"), "serviceWithDefaultShellEndpoint");
-    const char *name = "openApplication:withOptions:completion:";
-    __block int result = 0;
-    if (has(service, name)) {
-        void (^completion)(Id, Id) = ^(Id handle, Id error) {
-            (void)handle;
-            __atomic_store_n(&result, error ? -1 : 1, __ATOMIC_RELEASE);
-        };
-        SEND(void, Id, Id, Id)(service, sel(name), bundle, NULL, completion);
-    } else {
-        name = "openApplication:options:withResult:";
-        if (!has(system, name)) failure("XCUI FrontBoard launch unavailable");
-        void (^completion)(Id) = ^(Id error) {
-            __atomic_store_n(&result, error ? -1 : 1, __ATOMIC_RELEASE);
-        };
-        SEND(void, Id, Id, Id)(system, sel(name), bundle, NULL, completion);
-    }
-    await_result(&result);
+    Id body = get(cls("NSMutableDictionary"), "dictionary");
+    put(body, "bundle_id", bundle);
+    Id flag = SEND(Id, bool)(cls("NSNumber"), sel("numberWithBool:"), cmd == sel("launch"));
+    put(body, "terminate_running", flag);
+    Response reply = control_post("POST /control/app/launch", body);
+    if (!reply.ok || !equal(field(reply.body, "ok"), number(1)))
+        fail_control("XCUI launch request failed", reply);
+    wait_foreground_a11y(bundle);
 }
 
 static void install_queries(Id type)

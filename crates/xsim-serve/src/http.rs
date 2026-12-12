@@ -403,6 +403,10 @@ fn dispatch_non_ws_request(
         ("POST", "/control/shake") => handle_control_shake(&mut resp, ctx),
         ("POST", "/control/orientation") => handle_control_orientation(&mut resp, req, ctx),
         ("POST", "/control/keyboard") => handle_control_keyboard(&mut resp, &req.body, ctx),
+        ("POST", "/control/app/launch") => handle_control_app_launch(&mut resp, &req.body, ctx),
+        ("POST", "/control/app/terminate") => {
+            handle_control_app_terminate(&mut resp, &req.body, ctx)
+        }
         ("GET", "/clipboard") => handle_get_clipboard(&mut resp, ctx),
         ("POST", "/clipboard") => handle_post_clipboard(&mut resp, &req.body, ctx),
         ("POST", "/shutdown") => handle_shutdown(&mut resp, ctx),
@@ -643,6 +647,9 @@ fn handle_screenshot(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &Serv
 }
 
 fn handle_post_input(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) -> bool {
+    if body.first() == Some(&b'{') {
+        return handle_json_input(resp, body, ctx);
+    }
     let Ok(ev) = InputEvent::decode(body) else {
         return resp.json_status(
             "400 Bad Request",
@@ -659,6 +666,162 @@ fn handle_post_input(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) 
                 error: "input_unavailable",
             },
         ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum JsonInputPayload {
+    Tap { x: f64, y: f64, scale: Option<f64> },
+    Text { text: String },
+}
+
+fn handle_json_input(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) -> bool {
+    let Ok(payload) = serde_json::from_slice::<JsonInputPayload>(body) else {
+        return resp.control_err(("400 Bad Request", "invalid_input_event"));
+    };
+    match payload {
+        JsonInputPayload::Tap { x, y, scale } => handle_json_tap(resp, x, y, scale, ctx),
+        JsonInputPayload::Text { text } => handle_json_text(resp, &text, ctx),
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped strictly to 0.0..=10000.0 after finite validation"
+)]
+fn to_norm_bp(points: f64, scale: f64, dim_px: u32) -> Option<u16> {
+    if !points.is_finite() || dim_px == 0 {
+        return None;
+    }
+    let ratio = (points * scale) / f64::from(dim_px);
+    if !ratio.is_finite() || ratio < -0.05 || ratio > 1.05 {
+        return None;
+    }
+    Some((ratio * 10_000.0).round().clamp(0.0, 10_000.0) as u16)
+}
+
+fn handle_json_tap(
+    resp: &mut HttpResponder<'_>,
+    x: f64,
+    y: f64,
+    scale: Option<f64>,
+    ctx: &ServeCtx,
+) -> bool {
+    let health = ctx.store.health(false);
+    if health.width == 0 || health.height == 0 {
+        return resp.control_err(("503 Service Unavailable", "display_unavailable"));
+    }
+    let eff_scale = scale.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(3.0);
+    let (Some(x_norm_bp), Some(y_norm_bp)) = (
+        to_norm_bp(x, eff_scale, health.width),
+        to_norm_bp(y, eff_scale, health.height),
+    ) else {
+        return resp.control_err(("400 Bad Request", "invalid_input_event"));
+    };
+    let down = ctx.input.forward_event(InputEvent::TouchDown {
+        x_norm_bp,
+        y_norm_bp,
+    });
+    if down.is_err() {
+        return resp.control_err(("503 Service Unavailable", "input_unavailable"));
+    }
+    thread::sleep(Duration::from_millis(25));
+    let Ok(up) = ctx.input.forward_event(InputEvent::TouchUp {
+        x_norm_bp,
+        y_norm_bp,
+    }) else {
+        return resp.control_err(("503 Service Unavailable", "input_unavailable"));
+    };
+    let total = down.unwrap_or(0).saturating_add(up);
+    resp.json_ok(&serde_json::json!({"ok": true, "forwarded": total}))
+}
+
+fn handle_json_text(resp: &mut HttpResponder<'_>, text: &str, ctx: &ServeCtx) -> bool {
+    if text.is_empty() {
+        return resp.control_err(("400 Bad Request", "empty_text"));
+    }
+    let mut seq = Vec::with_capacity(text.len());
+    for ch in text.bytes() {
+        let Some(pair) = ascii_to_hid(ch) else {
+            return resp.control_err(("400 Bad Request", "unsupported_non_ascii_text"));
+        };
+        seq.push(pair);
+    }
+    let mut total = 0_u64;
+    for (usage, shift) in seq {
+        if shift && !forward_key(ctx, 0xE1, true, 6, &mut total) {
+            return resp.control_err(("503 Service Unavailable", "input_unavailable"));
+        }
+        if !forward_key(ctx, usage, true, 8, &mut total)
+            || !forward_key(ctx, usage, false, 6, &mut total)
+        {
+            return resp.control_err(("503 Service Unavailable", "input_unavailable"));
+        }
+        if shift && !forward_key(ctx, 0xE1, false, 6, &mut total) {
+            return resp.control_err(("503 Service Unavailable", "input_unavailable"));
+        }
+    }
+    resp.json_ok(&serde_json::json!({"ok": true, "forwarded": total}))
+}
+
+fn forward_key(
+    ctx: &ServeCtx,
+    hid_usage: u16,
+    pressed: bool,
+    delay_ms: u64,
+    total: &mut u64,
+) -> bool {
+    let Ok(n) = ctx
+        .input
+        .forward_event(InputEvent::KeyPress { hid_usage, pressed })
+    else {
+        return false;
+    };
+    *total = total.saturating_add(n);
+    thread::sleep(Duration::from_millis(delay_ms));
+    true
+}
+
+const fn ascii_to_hid(byte: u8) -> Option<(u16, bool)> {
+    match byte {
+        b'a'..=b'z' => Some((4 + (byte - b'a') as u16, false)),
+        b'A'..=b'Z' => Some((4 + (byte - b'A') as u16, true)),
+        b'1'..=b'9' => Some((0x1E + (byte - b'1') as u16, false)),
+        b'0' => Some((0x27, false)),
+        b'\n' | b'\r' => Some((0x28, false)),
+        b'\x08' | b'\x7f' => Some((0x2A, false)),
+        b'\t' => Some((0x2B, false)),
+        b' ' => Some((0x2C, false)),
+        _ => ascii_punct_to_hid(byte),
+    }
+}
+
+const fn ascii_punct_to_hid(byte: u8) -> Option<(u16, bool)> {
+    match byte {
+        b'!' => Some((0x1E, true)),
+        b'@' => Some((0x1F, true)),
+        b'#' => Some((0x20, true)),
+        b'$' => Some((0x21, true)),
+        b'%' => Some((0x22, true)),
+        b'^' => Some((0x23, true)),
+        b'&' => Some((0x24, true)),
+        b'*' => Some((0x25, true)),
+        b'(' => Some((0x26, true)),
+        b')' => Some((0x27, true)),
+        b'-' | b'_' => Some((0x2D, byte == b'_')),
+        b'=' | b'+' => Some((0x2E, byte == b'+')),
+        b'[' | b'{' => Some((0x2F, byte == b'{')),
+        b']' | b'}' => Some((0x30, byte == b'}')),
+        b'\\' | b'|' => Some((0x31, byte == b'|')),
+        b';' | b':' => Some((0x33, byte == b':')),
+        b'\'' | b'"' => Some((0x34, byte == b'"')),
+        b'`' | b'~' => Some((0x35, byte == b'~')),
+        b',' | b'<' => Some((0x36, byte == b'<')),
+        b'.' | b'>' => Some((0x37, byte == b'>')),
+        b'/' | b'?' => Some((0x38, byte == b'?')),
+        _ => None,
     }
 }
 
@@ -745,6 +908,121 @@ fn keyboard_state(stdout: &[u8]) -> Option<&'static str> {
         "shown" => Some("shown"),
         "hidden" => Some("hidden"),
         _ => None,
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct AppControlReq {
+    bundle_id: String,
+    #[serde(default)]
+    terminate_running: bool,
+}
+
+fn parse_valid_bundle_id(body: &[u8]) -> Result<AppControlReq, &'static str> {
+    let req: AppControlReq =
+        serde_json::from_slice(body).map_err(|_| "invalid_app_control_json")?;
+    let id = req.bundle_id.as_str();
+    if id.is_empty()
+        || id.len() > 256
+        || id.starts_with('-')
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("invalid_bundle_id");
+    }
+    Ok(req)
+}
+
+fn app_not_running(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("not running")
+        || lower.contains("nothing to terminate")
+        || lower.contains("no matching")
+        || lower.contains("not active")
+        || lower.contains("err=nil")
+}
+
+fn run_simctl_app_op(
+    ctrl: &SimctlControlConfig,
+    sub_args: &[&str],
+) -> Result<Vec<u8>, (&'static str, String)> {
+    let mut cmd = simctl_command(ctrl, &["--engine", &ctrl.engine, "simctl"]);
+    cmd.args(sub_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ("502 Bad Gateway", format!("simctl spawn failed: {e}")))?;
+    let deadline = Instant::now() + SIMCTL_CONTROL_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let output = child
+                    .wait_with_output()
+                    .map_err(|e| ("502 Bad Gateway", format!("simctl wait failed: {e}")))?;
+                if output.status.success() {
+                    return Ok(output.stdout);
+                }
+                let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                let out = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                let msg = if err.is_empty() { out } else { err };
+                return Err((
+                    "502 Bad Gateway",
+                    if msg.is_empty() {
+                        format!("simctl exited {}", output.status)
+                    } else {
+                        msg
+                    },
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(("504 Gateway Timeout", "simctl_timeout".to_owned()));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(("502 Bad Gateway", format!("simctl wait failed: {e}"))),
+        }
+    }
+}
+
+fn handle_control_app_terminate(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) -> bool {
+    let req = match parse_valid_bundle_id(body) {
+        Ok(v) => v,
+        Err(err) => return resp.control_err(("400 Bad Request", err)),
+    };
+    let Some(ctrl) = ctx.control.as_ref() else {
+        return resp.control_err(("501 Not Implemented", "control_unconfigured"));
+    };
+    let udid = ctrl.udid.clone();
+    match run_simctl_app_op(ctrl, &["terminate", &udid, &req.bundle_id]) {
+        Ok(_) => resp.json_ok(&OkResp { ok: true }),
+        Err((_, ref detail)) if app_not_running(detail) => resp.json_ok(&OkResp { ok: true }),
+        Err((status, detail)) => resp.json_status(status, &serde_json::json!({"error": detail})),
+    }
+}
+
+fn handle_control_app_launch(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) -> bool {
+    let req = match parse_valid_bundle_id(body) {
+        Ok(v) => v,
+        Err(err) => return resp.control_err(("400 Bad Request", err)),
+    };
+    let Some(ctrl) = ctx.control.as_ref() else {
+        return resp.control_err(("501 Not Implemented", "control_unconfigured"));
+    };
+    let udid = ctrl.udid.clone();
+    if req.terminate_running
+        && run_simctl_app_op(ctrl, &["terminate", &udid, &req.bundle_id]).is_ok()
+    {
+        thread::sleep(Duration::from_millis(250));
+    }
+    match run_simctl_app_op(ctrl, &["launch", &udid, &req.bundle_id]) {
+        Ok(_) => resp.json_ok(&OkResp { ok: true }),
+        Err((status, detail)) => resp.json_status(status, &serde_json::json!({"error": detail})),
     }
 }
 

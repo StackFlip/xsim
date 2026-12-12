@@ -2184,6 +2184,7 @@ int main(void) {
                 screen_w=0,
                 screen_h=0,
                 scale=0,
+                native_scale=0,
                 locked=False,
                 cover_sheet=False,
                 front_pid=0,
