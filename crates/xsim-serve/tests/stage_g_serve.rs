@@ -463,7 +463,7 @@ fn mock_guest(
                 let mut candidates: Vec<u32> =
                     serde_json::from_value(req.get("candidate_pids").cloned().unwrap_or_default())?;
                 candidates.sort_unstable();
-                assert_eq!(candidates, [2, 3, 4]);
+                assert_eq!(candidates, [2, 4]);
             }
             let reply = serde_json::json!({
                 "op":"snapshot_reply","req_id":req.get("req_id"),"pid":pid,
@@ -675,6 +675,51 @@ fn springboard_does_not_fall_back_to_unrelated_app() -> Result<(), Box<dyn Error
     handle.shutdown();
     assert_eq!(board.join().map_err(|_| "board failed")??, 1);
     assert_eq!(unrelated.join().map_err(|_| "unrelated failed")??, 0);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn error_reply_keeps_springboard_connected_for_subsequent_capture() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("ax-err-keep")?;
+    let path = root.join("a11y.sock");
+    let mut cfg = base_cfg(&root, false);
+    cfg.a11y_socket = Some(path.clone());
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
+    let mut board_stream = guest_connection(&path, 1, "springboard")?;
+    let board_reader = BufReader::new(board_stream.try_clone()?);
+    let board = thread::spawn(move || -> std::io::Result<usize> {
+        let mut count = 0;
+        for line in board_reader.lines() {
+            let req: serde_json::Value = serde_json::from_str(&line?)?;
+            count += 1;
+            let reply = if count == 1 {
+                serde_json::json!({
+                    "op":"snapshot_reply","req_id":req.get("req_id"),"pid":1,
+                    "error":"main_thread_timeout"
+                })
+            } else {
+                serde_json::json!({
+                    "op":"snapshot_reply","req_id":req.get("req_id"),"pid":1,
+                    "screen_w":390.0,"screen_h":844.0,"scale":3.0,"nodes":guest_nodes(1)
+                })
+            };
+            writeln!(board_stream, "{reply}")?;
+        }
+        Ok(count)
+    });
+    wait_for_guests(addr, 1)?;
+    let (s1, b1) = http_req(addr, "GET", "/a11y/snapshot", &[], &[])?;
+    assert_eq!(s1, 503);
+    assert!(String::from_utf8(b1)?.contains("main_thread_timeout"));
+    let (s2, b2) = http_req(addr, "GET", "/a11y/snapshot", &[], &[])?;
+    assert_eq!(s2, 200);
+    let snap: serde_json::Value = serde_json::from_slice(&b2)?;
+    assert_eq!(snap["pid"], 1);
+    assert_eq!(snap["nodes"][0]["label"], "Clock");
+    handle.shutdown();
+    assert_eq!(board.join().map_err(|_| "board failed")??, 2);
     fs::remove_dir_all(root)?;
     Ok(())
 }

@@ -45,6 +45,8 @@ struct Reply {
     req_id: u64,
     pid: u32,
     #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
     screen_w: f64,
     #[serde(default)]
     screen_h: f64,
@@ -62,6 +64,7 @@ struct Reply {
     modal_pid: u32,
     #[serde(default)]
     webviews: Vec<WebView>,
+    #[serde(default)]
     nodes: Vec<Node>,
 }
 
@@ -119,22 +122,25 @@ struct Client {
     ready: Condvar,
 }
 
-fn read_message<T: serde::de::DeserializeOwned>(reader: &mut impl BufRead) -> Option<T> {
+fn read_line_bytes(reader: &mut impl BufRead) -> Option<Vec<u8>> {
     let mut line = Vec::new();
-    reader
+    let n = reader
         .take(MAX_MESSAGE_BYTES)
         .read_until(b'\n', &mut line)
         .ok()?;
-    if line.last() != Some(&b'\n') {
+    if n == 0 || line.last() != Some(&b'\n') {
         return None;
     }
-    serde_json::from_slice(&line).ok()
+    Some(line)
 }
 
 impl Client {
     fn read_loop(&self) {
         let mut reader = BufReader::new(&self.stream);
-        let Some(hello) = read_message::<Hello>(&mut reader) else {
+        let Some(hello_bytes) = read_line_bytes(&mut reader) else {
+            return;
+        };
+        let Ok(hello) = serde_json::from_slice::<Hello>(&hello_bytes) else {
             return;
         };
         if hello.op != "hello" || hello.pid == 0 {
@@ -144,9 +150,12 @@ impl Client {
         if self.stream.set_read_timeout(None).is_err() || self.hello.set(hello).is_err() {
             return;
         }
-        while let Some(reply) = read_message::<Reply>(&mut reader) {
+        while let Some(line) = read_line_bytes(&mut reader) {
+            let Ok(reply) = serde_json::from_slice::<Reply>(&line) else {
+                continue;
+            };
             if reply.op != "snapshot_reply" || reply.pid != pid {
-                break;
+                continue;
             }
             let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(slot) = inbox.pending.get_mut(&reply.req_id) {
@@ -188,13 +197,17 @@ impl Client {
                 |state| !state.closed && state.pending.get(&req_id).is_some_and(Option::is_none),
             )
             .unwrap_or_else(PoisonError::into_inner);
-        inbox.pending.remove(&req_id).flatten().ok_or_else(|| {
+        let reply = inbox.pending.remove(&req_id).flatten().ok_or_else(|| {
             if inbox.closed {
                 "guest disconnected during snapshot".to_owned()
             } else {
                 "guest snapshot timed out".to_owned()
             }
-        })
+        })?;
+        if let Some(err) = reply.error {
+            return Err(err);
+        }
+        Ok(reply)
     }
 }
 
@@ -351,7 +364,7 @@ impl<'a> Capture<'a> {
         let candidates = self
             .guests
             .iter()
-            .filter(|(h, _)| h.kind != Kind::SpringBoard)
+            .filter(|(h, _)| h.kind == Kind::App)
             .map(|(h, _)| h.pid)
             .collect::<Vec<_>>();
         let mut home = self.query(board, &candidates)?;

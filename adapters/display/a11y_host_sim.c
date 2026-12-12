@@ -1075,6 +1075,24 @@ static bool excluded(const char *name)
     return ui_noise_token(name);
 }
 
+static bool should_attach_process(const char *name)
+{
+    if (!name || !*name) return false;
+    if (!strcmp(name, "SpringBoard") || strstr(name, "WebContent")) return true;
+    if (excluded(name)) return false;
+    int (*exec_path_fn)(char *, uint32_t *) = SYMBOL("_NSGetExecutablePath");
+    if (!exec_path_fn) return true;
+    char exec_path[1024];
+    uint32_t size = (uint32_t)sizeof(exec_path);
+    if (exec_path_fn(exec_path, &size) != 0) return false;
+    if (strstr(exec_path, ".app/") && !strstr(exec_path, ".appex/")) return true;
+    if (strstr(exec_path, ".appex/") &&
+        (strstr(name, "Picker") || strstr(name, "Sheet")) &&
+        !ui_noise_token(name))
+        return true;
+    return false;
+}
+
 static void on_image_added(const void *mh, long slide)
 {
     (void)mh;
@@ -1088,7 +1106,7 @@ static void start_accessibility(void)
     const char *path = getenv("XSIM_A11Y_SOCKET");
     if (!path || !*path) return;
     program = getprogname();
-    if (!program || excluded(program)) return;
+    if (!should_attach_process(program)) return;
     Size n = strlen(path);
     if (n >= sizeof(address.path) || !load_runtime()) return;
     bool web = strstr(program, "WebContent") != NULL;
