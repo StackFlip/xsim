@@ -231,11 +231,10 @@ pub(crate) fn exec_biometric(
     selector: &str,
     action: BiometricAction,
 ) -> SimctlOutcome {
-    let args = [
-        "biometric".to_owned(),
-        action.op.as_str().to_owned(),
-        action.kind.as_str().to_owned(),
-    ];
+    let mut args = vec!["biometric".to_owned(), action.op.as_str().to_owned()];
+    if matches!(action.op, BiometricOp::Match | BiometricOp::NonMatch) {
+        args.push(action.kind.as_str().to_owned());
+    }
     let (stdout, _) = match run_appctl(ctx, selector, "biometric", &args) {
         Ok(result) => result,
         Err(out) => return out,

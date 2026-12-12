@@ -358,10 +358,15 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
                 }
                 fprintf(stderr, "FBSOpenApplicationService err=%s\n",
                         openErr ? [[openErr description] UTF8String] : "timeout");
-                if (attempt == 0 && query_fbs_pid(sysSvc, bid) > 0) {
-                    fprintf(stderr, "relaunch: terminating existing %s before retry\n", bundle_id);
-                    (void)cmd_terminate(bundle_id);
-                    usleep(300000);
+                if (attempt == 0) {
+                    if (query_fbs_pid(sysSvc, bid) > 0) {
+                        fprintf(stderr, "relaunch: terminating existing %s before retry\n", bundle_id);
+                        (void)cmd_terminate(bundle_id);
+                        usleep(300000);
+                    } else {
+                        fprintf(stderr, "launch: waiting before retrying %s\n", bundle_id);
+                        usleep(1500000);
+                    }
                     continue;
                 }
                 break;
@@ -562,6 +567,75 @@ static OpenResult open_url_with_frontboard(NSURL *url, NSString *bundleId) {
     return failure;
 }
 
+static NSString *map_settings_section(NSString *root) {
+    NSString *lower = root.lowercaseString;
+    if ([lower isEqualToString:@"general"]) return @"General";
+    if ([lower isEqualToString:@"wifi"]) return @"WiFi";
+    if ([lower isEqualToString:@"bluetooth"]) return @"Bluetooth";
+    if ([lower isEqualToString:@"privacy"]) return @"PrivacyAndSecurity";
+    if ([lower isEqualToString:@"accessibility"]) return @"Accessibility";
+    if ([lower isEqualToString:@"developer"]) return @"Developer";
+    if ([lower isEqualToString:@"notifications"] || [lower isEqualToString:@"notifications_id"]) {
+        return @"Notifications";
+    }
+    if ([lower isEqualToString:@"battery"] || [lower isEqualToString:@"battery_usage"]) {
+        return @"Battery";
+    }
+    if ([lower isEqualToString:@"display"]) return @"Display";
+    if ([lower isEqualToString:@"sounds"]) return @"Sounds";
+    if ([lower isEqualToString:@"passcode"]) return @"Passcode";
+    if ([lower isEqualToString:@"wallpaper"]) return @"Wallpaper";
+    if ([lower isEqualToString:@"wallet"]) return @"Wallet";
+    if ([lower isEqualToString:@"apps"]) return @"Apps";
+    return root;
+}
+
+static NSURL *canonicalize_settings_url(NSURL *url) {
+    NSString *scheme = url.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"settings-navigation"]) {
+        return url;
+    }
+    if ([scheme isEqualToString:@"app-settings"]) {
+        NSString *spec = url.resourceSpecifier ?: @"";
+        while ([spec hasPrefix:@"/"]) {
+            spec = [spec substringFromIndex:1];
+        }
+        NSString *target = spec.length > 0
+            ? [NSString stringWithFormat:@"settings-navigation://com.apple.Settings.Apps/%@", spec]
+            : @"settings-navigation://com.apple.Settings.Apps";
+        return [NSURL URLWithString:target] ?: url;
+    }
+    if (![scheme isEqualToString:@"app-prefs"] && ![scheme isEqualToString:@"prefs"]) {
+        return url;
+    }
+    NSString *spec = url.resourceSpecifier ?: @"";
+    while ([spec hasPrefix:@"/"]) {
+        spec = [spec substringFromIndex:1];
+    }
+    NSString *rootVal = nil;
+    NSString *pathVal = nil;
+    for (NSString *part in [spec componentsSeparatedByString:@"&"]) {
+        NSRange eq = [part rangeOfString:@"="];
+        if (eq.location == NSNotFound) {
+            continue;
+        }
+        NSString *k = [[part substringToIndex:eq.location] lowercaseString];
+        NSString *v = [[part substringFromIndex:eq.location + 1] stringByRemovingPercentEncoding];
+        if ([k isEqualToString:@"root"] && v.length > 0) {
+            rootVal = map_settings_section(v);
+        } else if ([k isEqualToString:@"path"] && v.length > 0) {
+            pathVal = v;
+        }
+    }
+    if (!rootVal.length) {
+        return [NSURL URLWithString:@"settings-navigation://com.apple.Settings.General"] ?: url;
+    }
+    NSString *nav = pathVal.length > 0
+        ? [NSString stringWithFormat:@"settings-navigation://com.apple.Settings.%@/%@", rootVal, pathVal]
+        : [NSString stringWithFormat:@"settings-navigation://com.apple.Settings.%@", rootVal];
+    return [NSURL URLWithString:nav] ?: url;
+}
+
 static int cmd_openurl(const char *raw_url) {
     if (!raw_url || raw_url[0] == '\0') {
         fprintf(stderr, "openurl requires a non-empty URL\n");
@@ -574,16 +648,17 @@ static int cmd_openurl(const char *raw_url) {
         return 64;
     }
     NSString *scheme = url.scheme.lowercaseString;
-    if ([scheme isEqualToString:@"app-settings"]) {
-        NSString *suffix = [urlStr substringFromIndex:scheme.length + 1];
-        url = [NSURL URLWithString:[@"App-prefs:" stringByAppendingString:suffix]];
-        if (!url) {
-            return 64;
-        }
-        scheme = url.scheme.lowercaseString;
-    }
-    BOOL settings = [scheme isEqualToString:@"app-prefs"] || [scheme isEqualToString:@"prefs"];
+    BOOL settings = [scheme isEqualToString:@"app-prefs"]
+        || [scheme isEqualToString:@"prefs"]
+        || [scheme isEqualToString:@"app-settings"]
+        || [scheme isEqualToString:@"settings-navigation"];
     BOOL web = [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
+    NSURL *primaryUrl = settings ? canonicalize_settings_url(url) : url;
+    NSURL *fallbackUrl = (settings && ![primaryUrl.absoluteString isEqualToString:url.absoluteString])
+        ? ([scheme isEqualToString:@"app-settings"]
+            ? [NSURL URLWithString:@"App-prefs:root=Apps"]
+            : url)
+        : nil;
     if (!load_fw("/System/Library/Frameworks/CoreServices.framework/CoreServices")) {
         return 2;
     }
@@ -595,13 +670,21 @@ static int cmd_openurl(const char *raw_url) {
     const int maxAttempts = 3;
     const NSTimeInterval retryDelay = 1.5;
     for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
-        OpenResult workspace = open_url_via_workspace(url, settings);
+        OpenResult workspace = open_url_via_workspace(primaryUrl, settings);
         if (workspace == OpenSucceeded) {
             return 0;
         }
-        OpenResult frontBoard = hasFrontBoard ? open_url_with_frontboard(url, bundleId) : OpenFailed;
+        OpenResult frontBoard = hasFrontBoard ? open_url_with_frontboard(primaryUrl, bundleId) : OpenFailed;
         if (frontBoard == OpenSucceeded) {
             return 0;
+        }
+        if (fallbackUrl) {
+            if (open_url_via_workspace(fallbackUrl, settings) == OpenSucceeded) {
+                return 0;
+            }
+            if (hasFrontBoard && open_url_with_frontboard(fallbackUrl, bundleId) == OpenSucceeded) {
+                return 0;
+            }
         }
         if (attempt == maxAttempts || (workspace != OpenRetry && frontBoard != OpenRetry)) {
             break;
@@ -966,6 +1049,7 @@ static int cmd_ui_locale(const char *arg) {
         fprintf(stderr, "ui-locale: expected a locale identifier of 2 to 32 letters, digits, '_' or '-'\n");
         return 64;
     }
+    NSString *previousLocale = current_locale();
     NSString *input = [NSString stringWithUTF8String:arg];
     NSString *localeVal = [input stringByReplacingOccurrencesOfString:@"-" withString:@"_"];
     NSString *langTag = [input stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
@@ -979,7 +1063,9 @@ static int cmd_ui_locale(const char *arg) {
         return 1;
     }
     int failed = post_notification("AppleLanguagePreferencesChangedNotification");
-    failed |= post_notification("com.apple.language.changed");
+    if (!previousLocale || ![previousLocale isEqualToString:localeVal]) {
+        failed |= post_notification("com.apple.language.changed");
+    }
     failed |= post_notification("CFLocaleCurrentLocaleDidChangeNotification");
     if (failed) {
         return 1;
@@ -1352,6 +1438,12 @@ static int cmd_status_bar_override(int argc, const char *argv[], int start_idx) 
             sel_registerName("entryWithType:status:lowDataMode:rawValue:displayValue:displayRawValue:"),
             0, wifiStatus, NO, wifiBars, wifiBars, wifiBars);
         ((void(*)(id, SEL, id))objc_msgSend)(sb, sel_registerName("setWifiEntry:"), e);
+    } else if (setCell && dataNet != 1 && dataNet != 0 && wifiEntryCls) {
+        SEL disSel = sel_registerName("disabledEntry");
+        if ([wifiEntryCls respondsToSelector:disSel]) {
+            id e = ((id(*)(Class, SEL))objc_msgSend)(wifiEntryCls, disSel);
+            ((void(*)(id, SEL, id))objc_msgSend)(sb, sel_registerName("setWifiEntry:"), e);
+        }
     }
     if (setCell && cellEntryCls) {
         NSString *badge = opName ?: @"";
@@ -1793,7 +1885,7 @@ static int cmd_keychain(const char *derPath) {
         fprintf(stderr, "keychain: Security trust store SPI is unavailable\n");
         return 2;
     }
-    const int userDomain = 1; // kSecTrustStoreDomainUser
+    const int userDomain = 2; // 1=system (read-only), 2=user, 3=admin
     CFTypeRef store = storeForDomain(userDomain);
     if (!store) {
         fprintf(stderr, "SecTrustStoreForDomain: user trust store unavailable\n");
@@ -1860,7 +1952,11 @@ static int biometric_enrollment(const char *action) {
 
 static int cmd_biometric(const char *action, const char *kind) {
     if (strcmp(action, "enroll") == 0 || strcmp(action, "unenroll") == 0 || strcmp(action, "status") == 0) {
-        return kind ? 64 : biometric_enrollment(action);
+        if (kind && strcmp(kind, "auto") != 0 && strcmp(kind, "face") != 0 && strcmp(kind, "touch") != 0) {
+            fprintf(stderr, "biometric: expected enroll|unenroll|status or match|nonmatch [face|touch|auto]\n");
+            return 64;
+        }
+        return biometric_enrollment(action);
     }
     BOOL match = strcmp(action, "match") == 0;
     if (!kind) {

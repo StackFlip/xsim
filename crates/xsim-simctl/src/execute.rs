@@ -730,7 +730,76 @@ fn exec_boot(ctx: &SimctlContext, selector: &str, fresh: bool) -> SimctlOutcome 
     if let Err(err) = boot_device(&ctx.paths, rt, &dev, ctx.engine, fresh, &ctx.env_vars) {
         return SimctlOutcome::err(1, err);
     }
+    if let Err(err) = flush_pending_offline_apps(ctx, &dev, rt) {
+        return SimctlOutcome::err(1, err);
+    }
     touch_last_booted_at(ctx, &mut state.set, &dev.udid)
+}
+
+fn flush_pending_offline_apps(
+    ctx: &SimctlContext,
+    dev: &StoredDevice,
+    rt: &DiscoveredRuntime,
+) -> Result<(), String> {
+    let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
+    let pending_root = data_dir.join(crate::session::PENDING_OFFLINE_INSTALLS_REL);
+    let pending = collect_pending_app_bundles(&pending_root);
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let Some(appctl) = appctl_darwin_path(Some(rt)) else {
+        return Err(
+            "simctl boot: offline-installed apps queued, but in-guest xsim-appctl is unavailable"
+                .to_owned(),
+        );
+    };
+    let record = load_session_record(&ctx.paths, &dev.udid)?
+        .ok_or_else(|| "simctl boot: missing live session record for offline install".to_owned())?;
+    for (bundle_dir, app_path) in pending {
+        let out = exec_install_booted(&record, &data_dir, &appctl, &app_path, ctx.engine);
+        if out.exit_code != 0 {
+            let detail = if out.stderr.trim().is_empty() {
+                format!("exit code {}", out.exit_code)
+            } else {
+                out.stderr.trim().to_owned()
+            };
+            return Err(format!(
+                "register offline-installed app `{}` failed: {detail}",
+                app_path.display()
+            ));
+        }
+        crate::session::remove_dir_tree(&bundle_dir, ctx.engine)?;
+    }
+    if pending_root.is_dir()
+        && fs::read_dir(&pending_root).is_ok_and(|mut entries| entries.next().is_none())
+    {
+        drop(crate::session::remove_dir_tree(&pending_root, ctx.engine));
+    }
+    Ok(())
+}
+
+fn collect_pending_app_bundles(pending_root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(pending_root) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let bundle_dir = entry.path();
+        if !bundle_dir.is_dir() {
+            continue;
+        }
+        if let Ok(inner) = fs::read_dir(&bundle_dir) {
+            for item in inner.flatten() {
+                let p = item.path();
+                if p.is_dir() && p.extension().is_some_and(|ext| ext == "app") {
+                    found.push((bundle_dir, p));
+                    break;
+                }
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 fn exec_standby(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {

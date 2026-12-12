@@ -519,15 +519,22 @@ pub(crate) fn exec_keychain(
     };
     match action {
         KeychainAction::Reset => {
-            let out = reset_keychain_dir(&dir, ctx.engine);
-            if out.exit_code == 0
-                && let Some((rec, bridge)) = live
-                && let Err(err) =
+            if let Some((rec, bridge)) = live {
+                if let Err(err) =
                     invoke_appctl(rec, bridge, "keychain", &["keychain-reset".to_owned()])
-            {
-                return err;
+                {
+                    return err;
+                }
+                let certs_dir = dir.join("xsim-certs");
+                if certs_dir.exists()
+                    && let Err(err) = remove_dir_tree(&certs_dir, ctx.engine)
+                {
+                    return SimctlOutcome::err(1, err);
+                }
+                SimctlOutcome::ok_text(String::new())
+            } else {
+                reset_keychain_dir(&dir, ctx.engine)
             }
-            out
         }
         KeychainAction::AddRootCert { path } => install_certs(ctx, &dir, path, "root", live),
         KeychainAction::AddCert { path } => install_certs(ctx, &dir, path, "cert", live),
@@ -793,7 +800,10 @@ fn install_certs(
     let rows: Result<Vec<_>, _> = ders.iter().map(|der| trust_row(der)).collect();
     let result = rows.and_then(|rows| {
         write_cert_artifacts(keychains_dir, &ders, kind, ctx.engine)?;
-        write_trust_store(keychains_dir, &rows)
+        if live.is_none() || kind != "root" {
+            write_trust_store(keychains_dir, &rows)?;
+        }
+        Ok(())
     });
     if let Err(err) = result {
         return SimctlOutcome::err(1, err);
@@ -844,7 +854,7 @@ with sqlite3.connect(sys.argv[1]) as db:
     db.execute('CREATE INDEX IF NOT EXISTS isubj ON tsettings(subj)')
     db.executemany('INSERT OR REPLACE INTO tsettings(sha256,subj,tset,data,uuid) VALUES(?,?,?,?,?)',
         ((bytes(r['sha256']),bytes(r['subj']),settings,bytes(r['data']),b'') for r in rows))
-os.chmod(sys.argv[1], 0o644)
+os.chmod(sys.argv[1], 0o666)
 "#;
 
 fn write_trust_store(dir: &Path, rows: &[TrustRow<'_>]) -> Result<(), String> {

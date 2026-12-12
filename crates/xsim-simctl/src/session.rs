@@ -2698,6 +2698,9 @@ fn map_app_exec_to_darwin(
     Ok(format!("{}/{}", spawn_env.data_darwin, rel.display()))
 }
 
+/// Relative path inside device data staging offline `simctl install` bundles for boot registration.
+pub const PENDING_OFFLINE_INSTALLS_REL: &str = "Library/Caches/xsim-pending-installs";
+
 /// Install a `.app` bundle directory into `<device_data>/Containers/Bundle/Application/<UUID>/`.
 ///
 /// # Errors
@@ -2733,7 +2736,32 @@ pub fn install_app(
             return Err(err);
         }
     }
+    stage_pending_offline_install(device_data_dir, &bundle_id, app_path, app_name, engine)?;
     Ok(bundle_id)
+}
+
+fn stage_pending_offline_install(
+    device_data_dir: &Path,
+    bundle_id: &str,
+    app_path: &Path,
+    app_name: &std::ffi::OsStr,
+    engine: ContainerEngine,
+) -> Result<(), String> {
+    let pending_dir = device_data_dir
+        .join(PENDING_OFFLINE_INSTALLS_REL)
+        .join(bundle_id);
+    if pending_dir.exists() {
+        remove_dir_tree(&pending_dir, engine)?;
+    }
+    let pending_dest = pending_dir.join(app_name);
+    if let Err(err) = install_bundle_on_host(&pending_dir, app_path, &pending_dest) {
+        if engine == ContainerEngine::Podman {
+            podman_install_bundle(device_data_dir, app_path, &pending_dir)?;
+        } else {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 fn install_bundle_on_host(bundle_root: &Path, app_path: &Path, dest: &Path) -> Result<(), String> {
@@ -2922,6 +2950,12 @@ pub fn uninstall_app(
             .join(bundle_id);
         if app_data.exists() {
             drop(remove_dir_tree(&app_data, engine));
+        }
+        let pending_dir = device_data_dir
+            .join(PENDING_OFFLINE_INSTALLS_REL)
+            .join(bundle_id);
+        if pending_dir.exists() {
+            drop(remove_dir_tree(&pending_dir, engine));
         }
         return Ok(());
     }
@@ -4029,5 +4063,33 @@ mod tests {
         let zone = host_tz_from_env(&env);
         assert!(is_valid_timezone_name(&zone));
         assert_ne!(zone, "../../etc/passwd");
+    }
+
+    #[test]
+    fn offline_install_stages_and_uninstall_clears_pending_boot_bundle() {
+        let root = PathBuf::from(format!("/tmp/xsim-offline-pending-{}", now_nanos()));
+        let data_dir = root.join("data");
+        let app_dir = root.join("Sample.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let plist_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.stackflip.offline.sample</string>
+<key>CFBundleExecutable</key><string>Sample</string>
+</dict></plist>"#;
+        fs::write(app_dir.join("Info.plist"), plist_xml).unwrap();
+        fs::write(app_dir.join("Sample"), b"bin").unwrap();
+
+        let bid = install_app(&data_dir, &app_dir, ContainerEngine::Podman).unwrap();
+        assert_eq!(bid, "dev.stackflip.offline.sample");
+        let pending = data_dir
+            .join(PENDING_OFFLINE_INSTALLS_REL)
+            .join(&bid)
+            .join("Sample.app");
+        assert!(pending.join("Info.plist").is_file());
+
+        uninstall_app(None, &data_dir, &bid, ContainerEngine::Podman).unwrap();
+        assert!(!pending.exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 }

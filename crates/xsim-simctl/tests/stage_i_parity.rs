@@ -470,7 +470,7 @@ fn assert_trust_store(db: &Path, der: &Path) -> std::io::Result<()> {
     let script = r"
 import hashlib, pathlib, plistlib, sqlite3, sys
 db, cert = map(pathlib.Path, sys.argv[1:])
-assert db.stat().st_mode & 0o777 == 0o644
+assert db.stat().st_mode & 0o777 == 0o666
 con = sqlite3.connect(db)
 assert con.execute('PRAGMA index_info(isubj)').fetchone()[2] == 'subj'
 (row,) = con.execute('SELECT sha256, subj, tset, data, uuid FROM tsettings').fetchall()

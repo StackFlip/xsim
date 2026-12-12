@@ -668,8 +668,8 @@ elif cmd.startswith('keychain-add-root '):
     assert (out.parent.parent / 'staging' / pathlib.Path(args[1]).name).read_bytes().startswith(b'0')
 out.write_text({
     'ui-keyboard get':'shown', 'ui-keyboard toggle':'hidden',
-    'ui-locale get':'it_IT', 'biometric status auto':'unenrolled',
-    'biometric status face':'enrolled'
+    'ui-locale get':'it_IT', 'biometric status':'unenrolled',
+    'biometric enroll':'enrolled'
 }.get(cmd,'ignored') + '\n')
 ";
 
@@ -763,6 +763,9 @@ fn check_guest_calls(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
         "ui-locale get",
         "rotate landscape-left",
         "keychain-reset",
+        "biometric status",
+        "biometric enroll",
+        "biometric unenroll",
         "biometric match touch",
         "biometric nonmatch auto",
         "location-start --interval 0.25 --speed 1.5 --distance 10 -1 2 3 4",
@@ -803,8 +806,10 @@ fn check_ui_and_sensors(
     check(&["biometric", "booted", "status"], "unenrolled\n");
     check(
         &["biometric", "booted", "status", "-j", "--type", "face"],
-        "{\"enrolled\":true}\n",
+        "{\"enrolled\":false}\n",
     );
+    check(&["biometric", "booted", "enroll"], "");
+    check(&["biometric", "booted", "unenroll"], "");
     check(
         &["biometric", "booted", "match", "--type", "touch", "--json"],
         "{\"ok\":true}\n",
