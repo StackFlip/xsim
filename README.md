@@ -13,6 +13,49 @@ the zero-copy `winit + ash` desktop viewport run natively on the Linux host.
 > GPL-3.0 source bundle, and live `btrfs`/`ext4`/`xfs` + `Podman`/`Docker` portability)
 > is verified green. Next: Stage 5 (joint v1.0 wiring into `xtoolbox`).
 
+## Host Requirements
+
+| Resource | Requirement |
+| --- | --- |
+| Linux kernel and OS | x86_64 or arm64 Linux with rootless container support. The verified iOS 26.5 host is x86_64. Live arm64 qualification is pending. |
+| Disk space | Plan for at least 40 GB free. Allow roughly 8 GB for the DMG, 24 GB for one prepared runtime and 8 GB for the build cache. Preparation checks for 20 GiB free before unpacking. |
+| Memory | At least 8 GB RAM. Use 16 GB or more for multiple devices, SwiftUI or WebKit. |
+| Container engine | Rootless Podman (default) or Docker accessible as a non-root user. |
+| GPU and display | A hardware Vulkan 1.3 ICD is recommended. Mesa Lavapipe provides CPU rendering for headless use and CI. |
+
+## Quick Start
+
+Run from the repository root with Python 3, LLVM 19 and the
+[OCI runtime image](oci/build_runtime_image.py) available. Set
+`XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR` and `XSIM_STATE_DIR` to absolute paths.
+Adjust the example paths for your unmodified iOS 26.5 Simulator DMG, matching
+CoreSimulator tree, V2 catalog (`server.v2.tsv` and `entitlements.bin`) and test plan.
+
+This checkout uses [the preparation script](runtime/prepare_runtime.py) for
+the DMG step. The CLI does not yet expose `xsim runtime prepare`.
+
+```bash
+cargo build --release --workspace
+export PATH="$PWD/target/release:$PATH"
+
+python3 runtime/prepare_runtime.py \
+  --dmg "$XSIM_APPLE_STORE/iOS_26.5.dmg" --unpack-runtime-root \
+  --coresim-root "$XSIM_APPLE_STORE/CoreSimulator" \
+  --catalog-dir "$XSIM_APPLE_STORE/catalog" \
+  --out-dir "$XSIM_RUNTIMES_DIR/ios26.5"
+
+udid=$(xsim simctl create "Demo" "iPhone 17e" com.apple.CoreSimulator.SimRuntime.iOS-26-5)
+xsim simctl boot "$udid"
+xsim simctl bootstatus "$udid"
+xsim simctl io "$udid" screenshot home.png
+xsim simctl a11y snapshot "$udid" --json
+xsim simctl xctest run "$udid" --xctestrun ./Tests.xctestrun
+```
+
+Check the live snapshot's `source` field. A value of `ocr` means xsim inferred
+nodes from the screenshot. See [Apple Simulator parity on Linux](docs/PARITY.md)
+for accessibility coverage, XCTest limitations and repeatable probes.
+
 ## Workspace Crates
 
 | Crate | License | Role |

@@ -422,15 +422,6 @@ const ADDITIONAL_CATALOG_RULES: &[CatalogRule] = &[
         expected_errno: DARWIN_ENOTSUP,
         rationale: "Hardware LiDAR / IMU / optical flow sensors absent (ADR-0004 Tier 3)",
     },
-    CatalogRule {
-        kind: RefusalKind::XpcSelector,
-        code: None,
-        symbol: "simctl:openurl|terminate|recordVideo",
-        tier: CompatTier::Tier3IntentionalUnsupported,
-        status: CompatStatus::IntentionalUnsupported,
-        expected_errno: 2,
-        rationale: "Unwired optional simctl verbs exit 2 honestly (ADR-0001)",
-    },
 ];
 
 const fn rule_bsd(nr: u32, symbol: &'static str, rationale: &'static str) -> CatalogRule {
@@ -585,34 +576,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tracks_tier3_truthful_refusals_without_blocking_release() {
+    fn tracks_tier3_truthful_refusals_without_blocking_release() -> Result<(), LedgerError> {
         let mut ledger = RefusalLedger::default();
-        ledger
-            .record(RefusalRecord {
-                process_name: "Camera".to_owned(),
-                kind: RefusalKind::MachTrap,
-                symbol: "IOConnectCallMethod(CameraSensor)".to_owned(),
-                errno_or_kern_ret: DARWIN_ENOTSUP,
-                tier: CompatTier::Tier3IntentionalUnsupported,
-            })
-            .unwrap();
+        ledger.record(RefusalRecord {
+            process_name: "Camera".to_owned(),
+            kind: RefusalKind::MachTrap,
+            symbol: "IOConnectCallMethod(CameraSensor)".to_owned(),
+            errno_or_kern_ret: DARWIN_ENOTSUP,
+            tier: CompatTier::Tier3IntentionalUnsupported,
+        })?;
         assert!(!ledger.has_blocking_refusals());
         assert_eq!(ledger.entries().len(), 1);
+        Ok(())
     }
 
     #[test]
-    fn flags_tier1_refusals_and_enforces_capacity_cap() {
+    fn flags_tier1_refusals_and_enforces_capacity_cap() -> Result<(), LedgerError> {
         let mut ledger = RefusalLedger::default();
         for idx in 0..MAX_LEDGER_RECORDS {
-            ledger
-                .record(RefusalRecord {
-                    process_name: "proc".to_owned(),
-                    kind: RefusalKind::Syscall,
-                    symbol: format!("sys_{idx}"),
-                    errno_or_kern_ret: DARWIN_ENOSYS,
-                    tier: CompatTier::Tier3IntentionalUnsupported,
-                })
-                .unwrap();
+            ledger.record(RefusalRecord {
+                process_name: "proc".to_owned(),
+                kind: RefusalKind::Syscall,
+                symbol: format!("sys_{idx}"),
+                errno_or_kern_ret: DARWIN_ENOSYS,
+                tier: CompatTier::Tier3IntentionalUnsupported,
+            })?;
         }
         assert_eq!(
             ledger.record(RefusalRecord {
@@ -628,16 +616,15 @@ mod tests {
         );
 
         let mut blocked = RefusalLedger::default();
-        blocked
-            .record(RefusalRecord {
-                process_name: "SpringBoard".to_owned(),
-                kind: RefusalKind::MetalOp,
-                symbol: "op=99".to_owned(),
-                errno_or_kern_ret: DARWIN_ENOTSUP,
-                tier: CompatTier::Tier1ReleaseBlocking,
-            })
-            .unwrap();
+        blocked.record(RefusalRecord {
+            process_name: "SpringBoard".to_owned(),
+            kind: RefusalKind::MetalOp,
+            symbol: "op=99".to_owned(),
+            errno_or_kern_ret: DARWIN_ENOTSUP,
+            tier: CompatTier::Tier1ReleaseBlocking,
+        })?;
         assert!(blocked.has_blocking_refusals());
+        Ok(())
     }
 
     #[test]

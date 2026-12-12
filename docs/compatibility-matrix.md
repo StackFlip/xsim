@@ -1,7 +1,7 @@
 # xsim Compatibility Matrix (iOS 26.5)
 
-- **Generated:** `1970-01-01T00:00:00Z` (Stage 4.3 scan snapshot; continuously verified via [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) & [`.github/workflows/oci-multiarch-smoke.yml`](../.github/workflows/oci-multiarch-smoke.yml))
-- **Milestone:** `Stage 4.3 (Complete) — Reconciled with Stage H (M2 Folding, -O2 & Source Provenance)`
+- **Generated:** `2026-12-12T00:00:00Z` (Stage 4.3 scan snapshot; continuously verified via [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) & [`.github/workflows/oci-multiarch-smoke.yml`](../.github/workflows/oci-multiarch-smoke.yml))
+- **Milestone:** `Stage 4.3 (Complete), reconciled with Stage H (M2 Folding, -O2 & Source Provenance)`
 - **Contract:** [ADR-0004](adr/0004-two-tier-boot-and-three-tier-compatibility-contract.md) & [ADR-0001](adr/0001-product-scope-simctl-parity-and-licensing.md)
 
 ## 5-Part Guarantee Status
@@ -236,5 +236,4 @@ Metrics: `2827` Mach-O binaries scanned, `53` Mach traps (`64` referenced), `18`
 | `XpcSelector` | `-` | `AVCaptureDevice/CameraSensor` | `45` | Physical camera capture hardware absent in Simulator (ADR-0004 Tier 3) |
 | `XpcSelector` | `-` | `BiometricKit/FaceIDSecureEnclave` | `45` | Hardware Secure Enclave / FaceID sensor absent (ADR-0004 Tier 3) |
 | `XpcSelector` | `-` | `CoreBluetooth/RadioController` | `45` | Physical Bluetooth LE radio hardware absent (ADR-0004 Tier 3) |
-| `XpcSelector` | `-` | `simctl:openurl|terminate|recordVideo` | `2` | Unwired optional simctl verbs exit 2 honestly (ADR-0001) |
 

@@ -3,6 +3,7 @@
 use std::fmt::{Arguments, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use xsim_core::compat::compat_catalog_entries;
@@ -315,10 +316,10 @@ fn execute_matrix(args: &MatrixArgs) -> Result<String, String> {
         });
     }
     let matrix_input = CompatibilityMatrixInput {
-        generated_at: args
-            .generated_at
-            .clone()
-            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned()),
+        generated_at: match &args.generated_at {
+            Some(timestamp) => timestamp.clone(),
+            None => matrix_timestamp(SystemTime::now())?,
+        },
         milestone: args
             .milestone
             .clone()
@@ -339,6 +340,43 @@ fn execute_matrix(args: &MatrixArgs) -> Result<String, String> {
         "wrote compatibility matrix `{}`\n",
         out_md.display()
     ))
+}
+
+fn matrix_timestamp(now: SystemTime) -> Result<String, String> {
+    let seconds = now
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| format!("system clock predates the Unix epoch: {err}"))?
+        .as_secs();
+    if seconds == 0 {
+        return Err("system clock is at the Unix epoch".to_owned());
+    }
+    let mut days = seconds / 86_400;
+    let hour = seconds / 3_600 % 24;
+    let minute = seconds / 60 % 60;
+    let second = seconds % 60;
+
+    // Bound the calendar walk to four-digit Gregorian years.
+    for year in 1970_u64..=9999 {
+        let leap =
+            year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+        let year_days = 365 + u64::from(leap);
+        if days >= year_days {
+            days -= year_days;
+            continue;
+        }
+        let february = 28 + u64::from(leap);
+        let months = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        for (month, length) in (1..=12).zip(months) {
+            if days < length {
+                let day = days + 1;
+                return Ok(format!(
+                    "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+                ));
+            }
+            days -= length;
+        }
+    }
+    Err("system clock exceeds year 9999".to_owned())
 }
 
 fn read_json_file<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
@@ -364,4 +402,33 @@ fn write_parent_and_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
 )]
 fn push_fmt(out: &mut String, args: Arguments<'_>) {
     let _ = out.write_fmt(args);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{UNIX_EPOCH, matrix_timestamp};
+
+    #[test]
+    fn formats_matrix_time_in_utc_across_calendar_boundaries() {
+        for (seconds, expected) in [
+            (1, "1970-01-01T00:00:01Z"),
+            (951_868_799, "2000-02-29T23:59:59Z"),
+            (1_797_078_896, "2026-12-12T12:34:56Z"),
+            (4_107_542_400, "2100-03-01T00:00:00Z"),
+            (253_402_300_799, "9999-12-31T23:59:59Z"),
+        ] {
+            let time = UNIX_EPOCH + Duration::from_secs(seconds);
+            assert_eq!(matrix_timestamp(time).as_deref(), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn rejects_unset_or_out_of_range_matrix_clocks() {
+        assert!(matrix_timestamp(UNIX_EPOCH - Duration::from_secs(1)).is_err());
+        for seconds in [0, 253_402_300_800] {
+            assert!(matrix_timestamp(UNIX_EPOCH + Duration::from_secs(seconds)).is_err());
+        }
+    }
 }
