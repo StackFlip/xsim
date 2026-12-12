@@ -519,9 +519,9 @@ static void diag_lock_conflict(IOSurface *s, uint32_t options, const char *outco
 /* One non-blocking attempt. 0 = locked, 1 = contended, -1 = invalid. */
 - (int)tryLockWithOptions:(uint32_t)options seed:(uint32_t *)seed
 {
-    if (options & ~3u) return -1;
+    uint32_t eff = options & 3u;
     spin_guard_acquire(&_lockGuard);
-    int rc = xsim_rw_try_lock(&_storage->locked, &_readLockCount, &_writeLockCount, options);
+    int rc = xsim_rw_try_lock(&_storage->locked, &_readLockCount, &_writeLockCount, eff);
     spin_guard_release(&_lockGuard);
     if (!rc && seed) *seed = __atomic_load_n(&_storage->seed, __ATOMIC_RELAXED);
     return rc;
@@ -542,11 +542,11 @@ static void diag_lock_conflict(IOSurface *s, uint32_t options, const char *outco
 }
 - (int)unlockWithOptions:(uint32_t)options seed:(uint32_t *)seed
 {
-    if (options & ~3u) return XSIM_IOR_BAD_ARGUMENT;
+    uint32_t eff = options & 3u;
     spin_guard_acquire(&_lockGuard);
-    int rc = xsim_rw_unlock(&_storage->locked, &_readLockCount, &_writeLockCount, options);
+    int rc = xsim_rw_unlock(&_storage->locked, &_readLockCount, &_writeLockCount, eff);
     /* The seed advances when a write lock is released. */
-    if (!rc && !(options & 1)) __atomic_add_fetch(&_storage->seed, 1, __ATOMIC_RELAXED);
+    if (!rc && !(eff & 1u)) __atomic_add_fetch(&_storage->seed, 1, __ATOMIC_RELAXED);
     spin_guard_release(&_lockGuard);
     if (rc) return XSIM_IOR_BAD_ARGUMENT;
     if (seed) *seed = __atomic_load_n(&_storage->seed, __ATOMIC_RELAXED);

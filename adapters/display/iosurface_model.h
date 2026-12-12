@@ -482,6 +482,23 @@ static inline int xsim_ledger_check_unlock(const struct xsim_peer_locks *r, uint
     return held ? XSIM_LEDGER_OK : XSIM_LEDGER_INVALID;
 }
 
+/* Resolves the effective unlock options for this peer's ledger. When the caller
+ * asks to unlock read/write without matching its held mode, falls back to the
+ * opposite held mode rather than rejecting with 0xe00002c2 and leaking locks. */
+static inline int xsim_ledger_resolve_unlock(const struct xsim_peer_locks *r, uint32_t options,
+                                             uint32_t *resolved_options)
+{
+    uint32_t opts = options & 3u;
+    if (opts & XSIM_LOCK_READ_ONLY) {
+        if (r->read_count > 0u) { *resolved_options = opts; return XSIM_LEDGER_OK; }
+        if (r->write_count > 0u) { *resolved_options = opts & ~XSIM_LOCK_READ_ONLY; return XSIM_LEDGER_OK; }
+        return XSIM_LEDGER_INVALID;
+    }
+    if (r->write_count > 0u) { *resolved_options = opts; return XSIM_LEDGER_OK; }
+    if (r->read_count > 0u) { *resolved_options = opts | XSIM_LOCK_READ_ONLY; return XSIM_LEDGER_OK; }
+    return XSIM_LEDGER_INVALID;
+}
+
 static inline void xsim_ledger_commit_unlock(struct xsim_alloc_locks *a, struct xsim_peer_locks *r, uint32_t options)
 {
     if (options & XSIM_LOCK_READ_ONLY) { --r->read_count; --a->total_reads; return; }

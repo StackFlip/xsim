@@ -85,7 +85,7 @@ sha256 = "1da5d778ecb691a9774afc8687ffafd09c85783658edc332ccfd3e3f6d1a0fd4"
 [[files]]
 path = "display/iosurface_cpu.m"
 group = "display"
-sha256 = "9a298e60c3ef264e7cff7ff73d5ed93791e3f9f3dbfef09cc08e0a4dc49e3c2b"
+sha256 = "08beb46d6298adbff9fe9f28fe8ac0f941c28cb5836543fed1fd907c1ca6a541"
 
 [[files]]
 path = "display/iosurface_export.c"
@@ -110,17 +110,22 @@ sha256 = "8b3e52dfbd8cdc77a6b73eb1cfee733532ef8814e81ab4df9fd962e52a77ea59"
 [[files]]
 path = "display/iosurface_model.h"
 group = "display"
-sha256 = "d35d6b50befe50a24de20013cfe1139bf03ccf1d2396ea31287b066f274c89c8"
+sha256 = "4ef447db9048acfbbdcbbbfdaef91a7e52077e0b29c5efacc8dc78e041d02e4d"
 
 [[files]]
 path = "display/iosurface_model_test.c"
 group = "display"
-sha256 = "ec07896683e8ba452e24852e140936d206f2d8e705e4573f1b0f1fe9b8288093"
+sha256 = "9d3c6c38b3e5c38aabe2c50322f83cfdb8d47c35becc924ab671ed1cbd922697"
+
+[[files]]
+path = "display/iosurface_osserialize.h"
+group = "display"
+sha256 = "76179a69f8ae1de996d4d0164d409954628b54a8c303c459e052bd25feaefc84"
 
 [[files]]
 path = "display/iosurface_remote_server.c"
 group = "display"
-sha256 = "d2584c6dacebe04991ac21acdb539503999067107bc9a9225155fb7662ffcd27"
+sha256 = "60bb9006317703b995eeec11f3aa4ee87561489ad182e55ab0953089bec2df49"
 
 [[files]]
 path = "display/metal_host_compat.c"

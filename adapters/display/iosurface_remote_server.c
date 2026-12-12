@@ -2,6 +2,7 @@
  * requests. XPC and Mach transport are real; MemoryObject uses the explicitly
  * tagged POSIX compatibility contract, rather than Apple's shmem wire type. */
 #include "iosurface_cpu.h"
+#include "iosurface_osserialize.h"
 #include "metal_vulkan_ipc.h"
 #include "protocol.h"
 #include "xpc_abi.h"
@@ -476,9 +477,12 @@ static uint32_t set_value(struct Allocation *a, xpc_object_t request)
     size_t length = 0;
     const char *data = xpc_dictionary_get_data(request, "PropertiesDictionary", &length);
     if (!data || !length || length > 65536) return BAD_ARGUMENT;
-    const void *error = 0;
-    const void *update = IOCFUnserializeBinary(data, length, 0, 0, &error);
-    if (error) CFRelease(error);
+    const void *update = xsim_osserialize_unserialize_cf(data, length);
+    if (!update && !xsim_osser_has_binary_sig(data, length)) {
+        const void *error = 0;
+        update = IOCFUnserializeBinary(data, length, 0, 0, &error);
+        if (error) CFRelease(error);
+    }
     if (!update) return BAD_ARGUMENT;
     uint32_t result = BAD_ARGUMENT;
     if (CFGetTypeID(update) == CFDictionaryGetTypeID()) {
@@ -501,7 +505,8 @@ static uint32_t set_value(struct Allocation *a, xpc_object_t request)
 static uint32_t copy_values(struct Allocation *a, xpc_object_t reply)
 {
     if (!a->values || !reply) return 0;
-    const void *data = IOCFSerialize(a->values, 1);
+    const void *data = xsim_osserialize_serialize_cf(a->values);
+    if (!data) data = IOCFSerialize(a->values, 1);
     if (!data) return NO_MEMORY;
     xpc_dictionary_set_data(reply, "PropertiesDictionary", CFDataGetBytePtr(data),
                             (size_t)CFDataGetLength(data));
@@ -686,7 +691,10 @@ static uint32_t create_or_lookup(struct Peer *peer, xpc_object_t request, xpc_ob
             return BAD_ARGUMENT;
         }
         const void *error = 0;
-        const void *properties = IOCFUnserializeBinary(data, length, 0, 0, &error);
+        const void *properties = xsim_osserialize_unserialize_cf(data, length);
+        if (!properties && !xsim_osser_has_binary_sig(data, length)) {
+            properties = IOCFUnserializeBinary(data, length, 0, 0, &error);
+        }
 #ifdef XSIM_REMOTE_PROPERTIES_DIAGNOSTIC
         printf("IOSurface.Remote allocation decode properties=%p error=%p\n", properties, error); fflush(0);
         if (properties) CFShow(properties);
@@ -895,21 +903,44 @@ static uint32_t handle(struct Peer *peer, xpc_object_t request, xpc_object_t rep
         return 0;
     }
     uint64_t options = xpc_dictionary_get_uint64(request, "Options");
-    if (options > 3) return BAD_ARGUMENT;
+    uint32_t eff_opts = (uint32_t)(options & 3u);
+    if (options & ~3ull) {
+        diag_keys("lock_unlock_extra_options", peer, request, method);
+    }
     uint32_t seed = 0, result;
     if (method == 4) {
-        int check = xsim_ledger_check_lock(&a->locks, &r->locks, peer, (uint32_t)options);
-        if (check == XSIM_LEDGER_BUSY) return BUSY;
-        if (check != XSIM_LEDGER_OK) return BAD_ARGUMENT;
-        result = (uint32_t)xsim_iosurface_try_lock(a->surface, (uint32_t)options, &seed);
-        if (!result) {
-            if (!(options & 2u)) sync_gpu_surface_to_cpu_if_dirty(a);
-            xsim_ledger_commit_lock(&a->locks, &r->locks, peer, (uint32_t)options);
+        int check = xsim_ledger_check_lock(&a->locks, &r->locks, peer, eff_opts);
+        if (check == XSIM_LEDGER_BUSY) {
+            result = BUSY;
+        } else if (check != XSIM_LEDGER_OK) {
+            result = BAD_ARGUMENT;
+        } else {
+            result = (uint32_t)xsim_iosurface_try_lock(a->surface, eff_opts, &seed);
+            if (!result) {
+                if (!(eff_opts & 2u)) sync_gpu_surface_to_cpu_if_dirty(a);
+                xsim_ledger_commit_lock(&a->locks, &r->locks, peer, eff_opts);
+            }
         }
     } else {
-        if (xsim_ledger_check_unlock(&r->locks, (uint32_t)options) != XSIM_LEDGER_OK) return BAD_ARGUMENT;
-        result = (uint32_t)IOSurfaceUnlock(a->surface, (uint32_t)options, &seed);
-        if (!result) xsim_ledger_commit_unlock(&a->locks, &r->locks, (uint32_t)options);
+        uint32_t unlock_opts = eff_opts;
+        if (xsim_ledger_resolve_unlock(&r->locks, eff_opts, &unlock_opts) != XSIM_LEDGER_OK) {
+            result = BAD_ARGUMENT;
+        } else {
+            if (iosurface_diag && (unlock_opts & 1u) != (eff_opts & 1u)) {
+                printf("IOSurface.Remote diag unlock_mode_fallback id=%u peer=%p req=0x%x eff=0x%x\n",
+                       a->id, (void *)peer, eff_opts, unlock_opts);
+                fflush(0);
+            }
+            result = (uint32_t)IOSurfaceUnlock(a->surface, unlock_opts, &seed);
+            if (!result) xsim_ledger_commit_unlock(&a->locks, &r->locks, unlock_opts);
+        }
+    }
+    if (result && iosurface_diag) {
+        printf("IOSurface.Remote diag method=%llu id=%u peer=%p opts=0x%llx r_rw=%u/%u a_rw=%u/%u res=0x%x\n",
+               (unsigned long long)method, a->id, (void *)peer, (unsigned long long)options,
+               r->locks.read_count, r->locks.write_count,
+               a->locks.total_reads, a->locks.write_count, result);
+        fflush(0);
     }
     if (!result && reply) state(reply, a);
     return result;

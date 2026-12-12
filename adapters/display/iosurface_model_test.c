@@ -1,9 +1,12 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#define XSIM_OSSERIALIZE_NO_CF
 #include "iosurface_model.h"
+#include "iosurface_osserialize.h"
 
 static void test_plane_state_fill_and_packed(void)
 {
@@ -301,6 +304,53 @@ static void test_compressed_aux_header_planar_surfaces(void)
     assert(xsim_layout_valid(&bad_single, 64, 64, 256, 16384u) == 0);
 }
 
+static void test_unlock_resolution_and_osserialize(void)
+{
+    uint32_t eff = 99u;
+    struct xsim_peer_locks empty = {0, 0};
+    assert(xsim_ledger_resolve_unlock(&empty, 0u, &eff) == XSIM_LEDGER_INVALID);
+    assert(xsim_ledger_resolve_unlock(&empty, XSIM_LOCK_READ_ONLY, &eff) == XSIM_LEDGER_INVALID);
+
+    struct xsim_peer_locks ro = {1u, 0u};
+    assert(xsim_ledger_resolve_unlock(&ro, XSIM_LOCK_READ_ONLY, &eff) == XSIM_LEDGER_OK && eff == 1u);
+    assert(xsim_ledger_resolve_unlock(&ro, 0u, &eff) == XSIM_LEDGER_OK && eff == XSIM_LOCK_READ_ONLY);
+    assert(xsim_ledger_resolve_unlock(&ro, 2u | 8u, &eff) == XSIM_LEDGER_OK && eff == (2u | XSIM_LOCK_READ_ONLY));
+
+    struct xsim_peer_locks wr = {0u, 1u};
+    assert(xsim_ledger_resolve_unlock(&wr, 0u, &eff) == XSIM_LEDGER_OK && eff == 0u);
+    assert(xsim_ledger_resolve_unlock(&wr, XSIM_LOCK_READ_ONLY, &eff) == XSIM_LEDGER_OK && eff == 0u);
+    assert(xsim_ledger_resolve_unlock(&wr, 3u | 16u, &eff) == XSIM_LEDGER_OK && eff == 2u);
+
+    /* Apple IOKit OSSerializeBinary float tokens (len 63 -> Float64, len 31 -> Float32). */
+    assert(xsim_osser_number_kind(63u) == XSIM_OSSER_NUM_FLOAT64);
+    assert(xsim_osser_number_kind(31u) == XSIM_OSSER_NUM_FLOAT32);
+    assert(xsim_osser_number_kind(32u) == XSIM_OSSER_NUM_SINT32);
+    assert(xsim_osser_number_kind(64u) == XSIM_OSSER_NUM_SINT64);
+
+    assert(xsim_osser_encode_number_word(XSIM_OSSER_NUM_FLOAT64, 0u) == 0x0400003fu);
+    assert(xsim_osser_encode_number_word(XSIM_OSSER_NUM_FLOAT32, 0u) == 0x0400001fu);
+    assert(xsim_osser_encode_number_word(XSIM_OSSER_NUM_SINT32, 32u) == 0x04000020u);
+    assert(xsim_osser_encode_number_word(XSIM_OSSER_NUM_SINT64, 64u) == 0x04000040u);
+
+    struct xsim_osser_buf b = {0, 0, 0, 0};
+    xsim_osser_buf_word(&b, XSIM_OSSER_SIG, malloc, realloc);
+    xsim_osser_buf_word(&b, xsim_osser_encode_number_word(XSIM_OSSER_NUM_FLOAT64, 0u) | XSIM_OSSER_END_COLLECTION,
+                        malloc, realloc);
+    xsim_osser_buf_f64(&b, 3.0, malloc, realloc);
+    xsim_osser_buf_word(&b, xsim_osser_encode_number_word(XSIM_OSSER_NUM_FLOAT32, 0u), malloc, realloc);
+    xsim_osser_buf_f64(&b, (double)1.5f, malloc, realloc);
+    xsim_osser_buf_word(&b, XSIM_OSSER_STRING | 3u, malloc, realloc);
+    xsim_osser_buf_bytes_padded(&b, "abc", 3u, malloc, realloc);
+    assert(!b.err && b.len == 36u);
+    assert(xsim_osser_has_binary_sig(b.data, b.len) == 1);
+    assert(xsim_osser_read_u32(b.data + 4) == 0x8400003fu);
+    assert(xsim_osser_read_f64(b.data + 8) == 3.0);
+    assert(xsim_osser_read_u32(b.data + 16) == 0x0400001fu);
+    assert((float)xsim_osser_read_f64(b.data + 20) == 1.5f);
+    assert(b.data[28 + 4] == 'a' && b.data[28 + 5] == 'b' && b.data[28 + 6] == 'c' && b.data[28 + 7] == 0);
+    free(b.data);
+}
+
 int main(void)
 {
     test_plane_state_fill_and_packed();
@@ -309,6 +359,7 @@ int main(void)
     test_cross_process_rwlock();
     test_remote_lock_ledger_and_unwind();
     test_compressed_aux_header_planar_surfaces();
+    test_unlock_resolution_and_osserialize();
     puts("iosurface_model_test: OK");
     return 0;
 }
