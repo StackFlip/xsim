@@ -188,16 +188,36 @@ def xctest_configuration(
         cls = add({"$classname": name, "$classes": [name, "NSObject"]})
         return add({"$class": cls, **fields})
 
+    def split_id(raw: str) -> tuple[str, str | None]:
+        parts = [p for p in raw.strip().strip("/").split("/") if p]
+        if len(parts) >= 2:
+            return parts[-2], parts[-1].removesuffix("()") or None
+        return (parts[0] if parts else ""), None
+
     def identifiers(values: list[str]) -> plistlib.UID:
-        return instance("NSSet", {"NS.objects": [add(v) for v in values]}) if values else plistlib.UID(0)
+        if not values:
+            return plistlib.UID(0)
+        encoded = []
+        for raw in values:
+            cls, method = split_id(raw)
+            encoded.append(
+                instance(
+                    "XCTTestIdentifier",
+                    {
+                        "className": add(cls),
+                        "methodName": add(method) if method is not None else plistlib.UID(0),
+                    },
+                )
+            )
+        return instance("XCTTestIdentifierSet", {"identifiers": instance("NSArray", {"NS.objects": encoded})})
 
     config.update(
         {
             "$class": add({"$classname": "XCTestConfiguration", "$classes": ["XCTestConfiguration", "NSObject"]}),
             "productModuleName": add(module),
             "testBundleURL": instance("NSURL", {"NS.base": plistlib.UID(0), "NS.relative": add(bundle.as_uri())}),
-            "testsToRun": identifiers(only),
-            "testsToSkip": identifiers(skip),
+            "testIdentifiersToRun": identifiers(only),
+            "testIdentifiersToSkip": identifiers(skip),
             "sessionIdentifier": instance("NSUUID", {"NS.uuidbytes": (session or uuid.uuid4()).bytes}),
             "treatMissingBaselinesAsFailures": False,
             "reportResultsToIDE": False,

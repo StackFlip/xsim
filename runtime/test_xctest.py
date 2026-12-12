@@ -96,7 +96,8 @@ class XctestRunnerTests(unittest.TestCase):
         self.assertIn("expected 4", outcomes[-1].failure_message or "")
 
     def test_configuration_round_trip(self) -> None:
-        for only, skip in [([], []), (["Suite/one"], ["Suite/two"])]:
+        cases = [([], []), (["Suite/one"], ["Suite/two()"]), (["SuiteOnly"], [])]
+        for only, skip in cases:
             bundle = Path("/tmp/Two Words.xctest")
             raw = xctest_runner.xctest_configuration("T", bundle, only, skip)
             self.assertTrue(raw.startswith(b"bplist00"))
@@ -116,11 +117,18 @@ class XctestRunnerTests(unittest.TestCase):
             session = objects[config["sessionIdentifier"].data]
             self.assertEqual(objects[session["$class"].data]["$classname"], "NSUUID")
             self.assertEqual(len(session["NS.uuidbytes"]), 16)
-            for key, ids in (("testsToRun", only), ("testsToSkip", skip)):
+            for key, ids in (("testIdentifiersToRun", only), ("testIdentifiersToSkip", skip)):
                 value = objects[config[key].data]
                 if ids:
-                    self.assertEqual(objects[value["$class"].data]["$classname"], "NSSet")
-                    self.assertEqual([objects[ref.data] for ref in value["NS.objects"]], ids)
+                    self.assertEqual(objects[value["$class"].data]["$classname"], "XCTTestIdentifierSet")
+                    arr = objects[value["identifiers"].data]
+                    self.assertEqual(objects[arr["$class"].data]["$classname"], "NSArray")
+                    encoded_id = objects[arr["NS.objects"][0].data]
+                    self.assertEqual(objects[encoded_id["$class"].data]["$classname"], "XCTTestIdentifier")
+                    parts = ids[0].split("/")
+                    self.assertEqual(objects[encoded_id["className"].data], parts[0])
+                    expected_method = parts[1].removesuffix("()") if len(parts) > 1 else "$null"
+                    self.assertEqual(objects[encoded_id["methodName"].data], expected_method)
                 else:
                     self.assertEqual(value, "$null")
 

@@ -1268,12 +1268,42 @@ impl Archive {
         if ids.is_empty() {
             return uid(0);
         }
-        let values = ids.iter().map(|s| self.add(s.clone().into())).collect();
-        let class = self.class("NSSet");
-        self.add(plist_dict([
-            ("$class", class),
+        let ident_class = self.class("XCTTestIdentifier");
+        let mut values = Vec::with_capacity(ids.len());
+        for raw in ids {
+            let (cls, method) = split_test_identifier(raw);
+            let cls_uid = self.add(cls.to_owned().into());
+            let method_uid = method.map_or_else(|| uid(0), |m| self.add(m.to_owned().into()));
+            values.push(self.add(plist_dict([
+                ("$class", ident_class.clone()),
+                ("className", cls_uid),
+                ("methodName", method_uid),
+            ])));
+        }
+        let arr_class = self.class("NSArray");
+        let arr = self.add(plist_dict([
+            ("$class", arr_class),
             ("NS.objects", Plist::Array(values)),
-        ]))
+        ]));
+        let set_class = self.class("XCTTestIdentifierSet");
+        self.add(plist_dict([("$class", set_class), ("identifiers", arr)]))
+    }
+}
+
+fn split_test_identifier(raw: &str) -> (&str, Option<&str>) {
+    let mut rev = raw
+        .trim()
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .rev();
+    match (rev.next(), rev.next()) {
+        (Some(method_raw), Some(cls)) => {
+            let method = method_raw.trim_end_matches("()");
+            (cls, (!method.is_empty()).then_some(method))
+        }
+        (Some(cls), None) => (cls, None),
+        (None, _) => ("", None),
     }
 }
 
@@ -1317,8 +1347,8 @@ fn xctest_configuration(
                 ("NS.relative", url),
             ])),
         ),
-        ("testsToRun", objects.identifiers(only)),
-        ("testsToSkip", objects.identifiers(skip)),
+        ("testIdentifiersToRun", objects.identifiers(only)),
+        ("testIdentifiersToSkip", objects.identifiers(skip)),
         (
             "sessionIdentifier",
             objects.add(plist_dict([
@@ -3738,12 +3768,31 @@ mod tests {
                 .unwrap()
                 .ends_with("/Host.app/PlugIns/My%20Tests.xctest")
         );
-        let tests = deref(&root["testsToRun"]).as_dictionary().unwrap();
+        let id_set = deref(&root["testIdentifiersToRun"])
+            .as_dictionary()
+            .unwrap();
         assert_eq!(
-            deref(&tests["NS.objects"].as_array().unwrap()[0]).as_string(),
-            Some("Suite/test")
+            deref(&id_set["$class"]).as_dictionary().unwrap()["$classname"].as_string(),
+            Some("XCTTestIdentifierSet")
         );
-        assert_eq!(deref(&root["testsToSkip"]).as_string(), Some("$null"));
+        let id_arr = deref(&id_set["identifiers"]).as_dictionary().unwrap();
+        assert_eq!(
+            deref(&id_arr["$class"]).as_dictionary().unwrap()["$classname"].as_string(),
+            Some("NSArray")
+        );
+        let first_id = deref(&id_arr["NS.objects"].as_array().unwrap()[0])
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(
+            deref(&first_id["$class"]).as_dictionary().unwrap()["$classname"].as_string(),
+            Some("XCTTestIdentifier")
+        );
+        assert_eq!(deref(&first_id["className"]).as_string(), Some("Suite"));
+        assert_eq!(deref(&first_id["methodName"]).as_string(), Some("test"));
+        assert_eq!(
+            deref(&root["testIdentifiersToSkip"]).as_string(),
+            Some("$null")
+        );
         let session = deref(&root["sessionIdentifier"]).as_dictionary().unwrap();
         assert_eq!(session["NS.uuidbytes"].as_data().unwrap().len(), 16);
     }
