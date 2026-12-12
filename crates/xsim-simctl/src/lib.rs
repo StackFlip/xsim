@@ -89,12 +89,13 @@ pub enum SimctlCommand {
         available_only: bool,
         json: bool,
     },
-    /// `simctl create [--no-template] <name> <device-type> [<runtime>]`
+    /// `simctl create [--no-template] [--locale <id>] <name> <device-type> [<runtime>]`
     Create {
         name: String,
         device_type: String,
         runtime: Option<String>,
         no_template: bool,
+        locale: Option<String>,
     },
     /// `simctl delete <device|unavailable|all>`
     Delete { target: DeleteTarget },
@@ -147,8 +148,13 @@ pub enum SimctlCommand {
     PbCopy { device: String },
     /// `simctl pbpaste <device>`
     PbPaste { device: String },
-    /// `simctl ui <device> appearance|orientation|content_size|increase_contrast|shake`
+    /// `simctl ui <device> appearance|orientation|content_size|increase_contrast|keyboard|locale|memory_warning|shake`
     Ui { device: String, action: UiAction },
+    /// Simulate biometric enrollment, status and authentication events.
+    Biometric {
+        device: String,
+        action: BiometricAction,
+    },
     /// `simctl status_bar <device> override|clear ...`
     StatusBar {
         device: String,
@@ -407,6 +413,7 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "pbcopy" => parse_pbcopy(rest),
         "pbpaste" => parse_pbpaste(rest),
         "ui" => parse_ui(rest),
+        "biometric" => parse_biometric(rest),
         "status_bar" => parse_status_bar(rest),
         "location" => parse_location(rest),
         "push" => parse_push(rest),
@@ -463,8 +470,22 @@ fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
 fn parse_create(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     let mut no_template = false;
     let mut pos: Vec<&str> = Vec::with_capacity(3);
-    for tok in args {
-        if tok == "--no-template" {
+    let mut locale = None;
+    let mut iter = args.iter();
+    while let Some(tok) = iter.next() {
+        if tok == "--locale" && pos.is_empty() && locale.is_none() {
+            let id = iter.next().ok_or(SimctlParseError::MissingArg {
+                subcommand: "create",
+                arg: "locale",
+            })?;
+            if !valid_locale(id) {
+                return Err(SimctlParseError::UnknownFlag {
+                    subcommand: "create",
+                    flag: id.clone(),
+                });
+            }
+            locale = Some(id.clone());
+        } else if tok == "--no-template" {
             no_template = true;
         } else if tok.starts_with('-') || pos.len() >= 3 {
             return Err(SimctlParseError::UnknownFlag {
@@ -492,6 +513,7 @@ fn parse_create(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         device_type: device_type.to_owned(),
         runtime: pos.get(2).map(|s| (*s).to_owned()),
         no_template,
+        locale,
     })
 }
 
@@ -905,6 +927,7 @@ mod tests {
                 device_type: "iPhone 17e".to_owned(),
                 runtime: None,
                 no_template: false,
+                locale: None,
             }
         );
         assert_eq!(
@@ -957,6 +980,7 @@ mod tests {
                 device_type: "iPhone 17e".to_owned(),
                 runtime: None,
                 no_template: true,
+                locale: None,
             }
         );
         assert_eq!(

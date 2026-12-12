@@ -5,17 +5,20 @@ use std::collections::{BTreeMap, hash_map::DefaultHasher};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use xsim_runtime::manifest::SpawnEnv;
 
+use crate::dev_ops::{invoke_appctl, nonce_tag, stage_log_file};
 use crate::execute::{
-    LoadedState, SimctlContext, SimctlOutcome, active_state_label, find_device_runtime,
-    json_outcome, load_reconciled_state, resolve_device_and_session,
+    LoadedState, SimctlContext, SimctlOutcome, active_state_label, appctl_darwin_path,
+    find_device_runtime, json_outcome, load_reconciled_state, resolve_device_and_session,
 };
 use crate::session::{SessionState, ensure_device_dir, remove_dir_tree};
 use crate::store::{
-    DeviceSet, StoredDevice, StoredPair, device_layout, find_data_container_dir,
+    DeviceSet, SessionRecord, StoredDevice, StoredPair, device_layout, find_data_container_dir,
     generate_uuid_v4_upper, load_device_set, now_epoch_secs, resolve_device, resolve_pair,
     save_device_set,
 };
@@ -493,20 +496,41 @@ pub(crate) fn exec_keychain(
     device_sel: &str,
     action: &KeychainAction,
 ) -> SimctlOutcome {
-    let state = match load_reconciled_state(ctx) {
-        Ok(s) => s,
-        Err(err) => return SimctlOutcome::err(1, err),
-    };
-    let device = match resolve_device(&state.set.devices, &state.booted_flags, device_sel) {
-        Ok(d) => d.clone(),
+    let (device, record, state, runtimes) = match resolve_device_and_session(ctx, device_sel) {
+        Ok(tuple) => tuple,
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
-    let layout = device_layout(&ctx.paths, &device.udid);
-    let keychains_dir = layout.data_dir.join("Library").join("Keychains");
+    let dir = device_layout(&ctx.paths, &device.udid)
+        .data_dir
+        .join("Library/Keychains");
+    let appctl = appctl_darwin_path(find_device_runtime(&runtimes, &device));
+    let live = match (state, record.as_ref(), appctl.as_deref()) {
+        (SessionState::Booted, Some(rec), Some(bridge)) => Some((rec, bridge)),
+        (SessionState::Booted, _, _) => {
+            return SimctlOutcome::err(
+                crate::EXIT_UNSUPPORTED,
+                "simctl keychain: in-guest appctl bridge is unavailable",
+            );
+        }
+        (SessionState::Standby, _, _) => {
+            return SimctlOutcome::err(EXIT_INVALID_STATE, "simctl keychain: device is in standby");
+        }
+        (SessionState::Dead, _, _) => None,
+    };
     match action {
-        KeychainAction::Reset => reset_keychain_dir(&keychains_dir, ctx.engine),
-        KeychainAction::AddRootCert { path } => install_certs(ctx, &keychains_dir, path, "root"),
-        KeychainAction::AddCert { path } => install_certs(ctx, &keychains_dir, path, "cert"),
+        KeychainAction::Reset => {
+            let out = reset_keychain_dir(&dir, ctx.engine);
+            if out.exit_code == 0
+                && let Some((rec, bridge)) = live
+                && let Err(err) =
+                    invoke_appctl(rec, bridge, "keychain", &["keychain-reset".to_owned()])
+            {
+                return err;
+            }
+            out
+        }
+        KeychainAction::AddRootCert { path } => install_certs(ctx, &dir, path, "root", live),
+        KeychainAction::AddCert { path } => install_certs(ctx, &dir, path, "cert", live),
     }
 }
 
@@ -715,7 +739,10 @@ fn reset_keychain_dir(
     {
         return SimctlOutcome::err(1, err);
     }
-    for name in ["TrustStore.sqlite3", "keychain-2.db"] {
+    for name in ["TrustStore.sqlite3", "keychain-2.db"]
+        .into_iter()
+        .flat_map(|base| ["", "-wal", "-shm", "-journal"].map(|suffix| format!("{base}{suffix}")))
+    {
         let candidate = keychains_dir.join(name);
         if candidate.exists()
             && let Err(err) = fs::remove_file(&candidate)
@@ -734,6 +761,7 @@ fn install_certs(
     keychains_dir: &Path,
     path: &Path,
     kind: &str,
+    live: Option<(&SessionRecord, &str)>,
 ) -> SimctlOutcome {
     let raw = if path == Path::new("-") {
         let Some(stdin_bytes) = ctx.stdin_bytes.as_deref() else {
@@ -746,14 +774,105 @@ fn install_certs(
             Err(err) => return SimctlOutcome::err(1, format!("read {}: {err}", path.display())),
         }
     };
+    // Preserve offline staging of opaque DER sequences accepted by the original
+    // keychain importer. Only X.509 certificates can enter trustd or the live bridge.
+    if live.is_none() && is_opaque_der_sequence(&raw) {
+        if let Err(err) = write_cert_artifacts(keychains_dir, &[raw], kind, ctx.engine) {
+            return SimctlOutcome::err(1, err);
+        }
+        let mut outcome = SimctlOutcome::ok_text(String::new());
+        outcome
+            .stderr
+            .push_str("simctl keychain: staged non-X.509 DER only, trust store unchanged\n");
+        return outcome;
+    }
     let ders = match parse_certificates(&raw) {
         Ok(list) => list,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    if let Err(err) = write_cert_artifacts(keychains_dir, &ders, kind, ctx.engine) {
+    let rows: Result<Vec<_>, _> = ders.iter().map(|der| trust_row(der)).collect();
+    let result = rows.and_then(|rows| {
+        write_cert_artifacts(keychains_dir, &ders, kind, ctx.engine)?;
+        write_trust_store(keychains_dir, &rows)
+    });
+    if let Err(err) = result {
         return SimctlOutcome::err(1, err);
     }
+    if let Some((record, bridge)) = live {
+        for der in ders {
+            let name = format!("stage-cert-{}.der", nonce_tag());
+            let (host, guest) = match stage_log_file(record, &name, &der) {
+                Ok(paths) => paths,
+                Err(err) => return SimctlOutcome::err(1, err),
+            };
+            let args = ["keychain-add-root".to_owned(), guest];
+            let reply = invoke_appctl(record, bridge, "keychain", &args);
+            drop(fs::remove_file(host));
+            if let Err(err) = reply {
+                return err;
+            }
+        }
+    }
     SimctlOutcome::ok_text(String::new())
+}
+
+#[derive(Serialize)]
+struct TrustRow<'a> {
+    sha256: [u8; 32],
+    subj: Vec<u8>,
+    data: &'a [u8],
+}
+
+fn trust_row(der: &[u8]) -> Result<TrustRow<'_>, String> {
+    let subj = normalized_subject(der)
+        .ok_or_else(|| "invalid X.509 certificate: malformed DER or subject".to_owned())?;
+    Ok(TrustRow {
+        sha256: Sha256::digest(der).into(),
+        subj,
+        data: der,
+    })
+}
+
+const WRITE_TRUST_STORE: &str = r#"
+import json, os, plistlib, sqlite3, sys
+rows = json.load(sys.stdin.buffer)
+settings = plistlib.dumps([], fmt=plistlib.FMT_XML)
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("""CREATE TABLE IF NOT EXISTS tsettings(
+        sha256 BLOB NOT NULL DEFAULT '', subj BLOB NOT NULL DEFAULT '',
+        tset BLOB, data BLOB, uuid BLOB NOT NULL DEFAULT '', UNIQUE(sha256,uuid))""")
+    db.execute('CREATE INDEX IF NOT EXISTS isubj ON tsettings(subj)')
+    db.executemany('INSERT OR REPLACE INTO tsettings(sha256,subj,tset,data,uuid) VALUES(?,?,?,?,?)',
+        ((bytes(r['sha256']),bytes(r['subj']),settings,bytes(r['data']),b'') for r in rows))
+os.chmod(sys.argv[1], 0o644)
+"#;
+
+fn write_trust_store(dir: &Path, rows: &[TrustRow<'_>]) -> Result<(), String> {
+    let mut child = Command::new("python3")
+        .args(["-I", "-c", WRITE_TRUST_STORE])
+        .arg(dir.join("TrustStore.sqlite3"))
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("start TrustStore.sqlite3 writer: {e}"))?;
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| "missing TrustStore writer stdin".to_owned())
+        .and_then(|input| {
+            serde_json::to_writer(std::io::BufWriter::new(input), rows)
+                .map_err(|e| format!("send TrustStore rows: {e}"))
+        });
+    let result = child
+        .wait_with_output()
+        .map_err(|e| format!("wait for TrustStore writer: {e}"))?;
+    if !result.status.success() {
+        return Err(format!(
+            "write TrustStore.sqlite3: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    written
 }
 
 fn write_cert_artifacts(
@@ -814,7 +933,6 @@ fn parse_certificates(raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     {
         return parse_pem_certificates(text);
     }
-    validate_der_cert(raw)?;
     Ok(vec![raw.to_vec()])
 }
 
@@ -832,7 +950,6 @@ fn parse_pem_certificates(text: &str) -> Result<Vec<Vec<u8>>, String> {
             .get(..end)
             .ok_or_else(|| "invalid PEM slice".to_owned())?;
         let der = decode_base64(b64)?;
-        validate_der_cert(&der)?;
         out.push(der);
         rest = after_begin
             .get(end + PEM_END_CERT.len()..)
@@ -844,29 +961,121 @@ fn parse_pem_certificates(text: &str) -> Result<Vec<Vec<u8>>, String> {
     Ok(out)
 }
 
-fn validate_der_cert(der: &[u8]) -> Result<(), String> {
-    if der.len() < 8 || der.first().copied() != Some(0x30) {
-        return Err("invalid X.509 certificate: expected ASN.1 DER SEQUENCE".to_owned());
-    }
-    let len_byte = der.get(1).copied().unwrap_or(0);
-    let (hdr_len, content_len) = if len_byte < 0x80 {
-        (2usize, usize::from(len_byte))
-    } else {
-        let num_octets = usize::from(len_byte & 0x7f);
-        if num_octets == 0 || num_octets > 4 || der.len() < 2 + num_octets {
-            return Err("invalid X.509 certificate: bad DER length encoding".to_owned());
-        }
-        let mut len_val = 0usize;
-        for idx in 0..num_octets {
-            let b = der.get(2 + idx).copied().unwrap_or(0);
-            len_val = (len_val << 8) | usize::from(b);
-        }
-        (2 + num_octets, len_val)
+// Reject indefinite lengths, non-minimal long lengths and truncated fields.
+fn take_der<'a>(input: &mut &'a [u8], tag: u8) -> Option<&'a [u8]> {
+    let [actual, first, rest @ ..] = *input else {
+        return None;
     };
-    if hdr_len.saturating_add(content_len) != der.len() {
-        return Err("invalid X.509 certificate: DER length mismatch".to_owned());
+    if *actual != tag {
+        return None;
     }
-    Ok(())
+    let (len, body) = if *first < 128 {
+        (usize::from(*first), rest)
+    } else {
+        let count = usize::from(first & 0x7f);
+        if count == 0 || count > size_of::<usize>() || rest.first() == Some(&0) {
+            return None;
+        }
+        let (bytes, body) = rest.split_at_checked(count)?;
+        let len = bytes.iter().fold(0usize, |n, b| (n << 8) | usize::from(*b));
+        if len < 128 {
+            return None;
+        }
+        (len, body)
+    };
+    let (content, tail) = body.split_at_checked(len)?;
+    *input = tail;
+    Some(content)
+}
+
+fn append_der(out: &mut Vec<u8>, tag: u8, body: &[u8]) -> Option<()> {
+    out.push(tag);
+    if body.len() < 128 {
+        out.push(u8::try_from(body.len()).ok()?);
+    } else {
+        let bytes = body.len().to_be_bytes();
+        let start = bytes.iter().position(|b| *b != 0)?;
+        let len = bytes.get(start..)?;
+        out.push(0x80 | u8::try_from(len.len()).ok()?);
+        out.extend_from_slice(len);
+    }
+    out.extend_from_slice(body);
+    Some(())
+}
+
+fn is_opaque_der_sequence(mut der: &[u8]) -> bool {
+    const MIN_STAGED_DER_BYTES: usize = 8;
+    if der.len() < MIN_STAGED_DER_BYTES {
+        return false;
+    }
+    let Some(mut fields) = take_der(&mut der, 0x30) else {
+        return false;
+    };
+    // X.509 begins with a TBSCertificate SEQUENCE. Never downgrade malformed certificates.
+    if !der.is_empty() || fields.is_empty() || fields.first() == Some(&0x30) {
+        return false;
+    }
+    while let Some(&tag) = fields.first() {
+        if tag == 0 || take_der(&mut fields, tag).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+// trustd indexes normalized Name contents, excluding the outer SEQUENCE header.
+fn normalized_subject(mut der: &[u8]) -> Option<Vec<u8>> {
+    let mut cert = take_der(&mut der, 0x30)?;
+    let mut tbs = take_der(&mut cert, 0x30)?;
+    take_der(&mut cert, 0x30)?; // signature algorithm
+    take_der(&mut cert, 0x03)?; // signature
+    if !der.is_empty() || !cert.is_empty() {
+        return None;
+    }
+    if tbs.first() == Some(&0xa0) {
+        take_der(&mut tbs, 0xa0)?; // explicit version
+    }
+    for tag in [0x02, 0x30, 0x30, 0x30] {
+        // serial, algorithm, issuer, validity
+        take_der(&mut tbs, tag)?;
+    }
+    let mut subject = take_der(&mut tbs, 0x30)?;
+    take_der(&mut tbs, 0x30)?; // subjectPublicKeyInfo
+    let mut normalized = Vec::new();
+    while !subject.is_empty() {
+        let mut set = take_der(&mut subject, 0x31)?;
+        let mut attributes = Vec::new();
+        while !set.is_empty() {
+            let attr = take_der(&mut set, 0x30)?;
+            append_der(&mut attributes, 0x30, &normalize_attribute(attr)?)?;
+        }
+        append_der(&mut normalized, 0x31, &attributes)?;
+    }
+    Some(normalized)
+}
+
+fn normalize_attribute(mut attr: &[u8]) -> Option<Vec<u8>> {
+    let oid = take_der(&mut attr, 0x06)?;
+    let tag = *attr.first()?;
+    let value = take_der(&mut attr, tag)?;
+    if !attr.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    append_der(&mut out, 0x06, oid)?;
+    if tag == 0x13 {
+        // PrintableString folds case and runs of whitespace.
+        let text = std::str::from_utf8(value).ok()?;
+        let words: Vec<_> = text.split_ascii_whitespace().collect();
+        append_der(
+            &mut out,
+            tag,
+            words.join(" ").to_ascii_uppercase().as_bytes(),
+        )?;
+    } else {
+        append_der(&mut out, tag, value)?;
+    }
+    Some(out)
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {

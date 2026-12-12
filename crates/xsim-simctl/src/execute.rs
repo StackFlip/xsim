@@ -142,7 +142,15 @@ pub fn execute_simctl(cmd: &SimctlCommand, ctx: &SimctlContext) -> SimctlOutcome
             device_type,
             runtime,
             no_template,
-        } => exec_create(ctx, name, device_type, runtime.as_deref(), *no_template),
+            locale,
+        } => exec_create(
+            ctx,
+            name,
+            device_type,
+            runtime.as_deref(),
+            *no_template,
+            locale.as_deref(),
+        ),
         SimctlCommand::Delete { target } => exec_delete(ctx, target),
         SimctlCommand::Erase { target } => exec_erase(ctx, target),
         SimctlCommand::Boot { device, fresh } => exec_boot(ctx, device, *fresh),
@@ -174,9 +182,18 @@ pub fn execute_simctl(cmd: &SimctlCommand, ctx: &SimctlContext) -> SimctlOutcome
         } => exec_get_app_container(ctx, device, bundle_id, *kind),
         SimctlCommand::Io { device, action } => exec_io(ctx, device, action),
         SimctlCommand::OpenUrl { device, url } => exec_openurl(ctx, device, url),
+        other => execute_developer_command(ctx, other),
+    }
+}
+
+fn execute_developer_command(ctx: &SimctlContext, cmd: &SimctlCommand) -> SimctlOutcome {
+    match cmd {
         SimctlCommand::PbCopy { device } => crate::dev_ops::exec_pbcopy(ctx, device),
         SimctlCommand::PbPaste { device } => crate::dev_ops::exec_pbpaste(ctx, device),
-        SimctlCommand::Ui { device, action } => crate::dev_ops::exec_ui(ctx, device, *action),
+        SimctlCommand::Ui { device, action } => crate::dev_ops::exec_ui(ctx, device, action),
+        SimctlCommand::Biometric { device, action } => {
+            crate::dev_ops::exec_biometric(ctx, device, *action)
+        }
         SimctlCommand::StatusBar { device, action } => {
             crate::dev_ops::exec_status_bar(ctx, device, action)
         }
@@ -389,6 +406,7 @@ fn exec_create(
     device_type: &str,
     runtime: Option<&str>,
     no_template: bool,
+    locale: Option<&str>,
 ) -> SimctlOutcome {
     if name.trim().is_empty() {
         return SimctlOutcome::err(1, "device name cannot be empty");
@@ -434,6 +452,15 @@ fn exec_create(
     };
     if !cloned_template && let Err(err) = fs::create_dir_all(&layout.data_dir) {
         return SimctlOutcome::err(1, format!("create device dir failed: {err}"));
+    }
+    if let Some(id) = locale
+        && let Err(err) = crate::dev_ops::write_locale(&layout.data_dir, id)
+    {
+        drop(crate::session::remove_dir_tree(
+            &layout.device_dir,
+            ctx.engine,
+        ));
+        return err;
     }
     let mut set = state.set;
     set.devices.push(StoredDevice {
@@ -1424,6 +1451,8 @@ fn is_valid_openurl_scheme(url: &str) -> bool {
 }
 
 fn exec_openurl(ctx: &SimctlContext, selector: &str, url: &str) -> SimctlOutcome {
+    const MAX_ATTEMPTS: usize = 3;
+    const RETRY_DELAY: Duration = Duration::from_secs(2);
     if !is_valid_openurl_scheme(url) {
         return SimctlOutcome::err(
             EXIT_USAGE,
@@ -1442,25 +1471,31 @@ fn exec_openurl(ctx: &SimctlContext, selector: &str, url: &str) -> SimctlOutcome
         );
     };
     let args = ["openurl".to_owned(), url.trim().to_owned()];
-    match spawn_in_device_with_env(&record, &appctl, &args, &BTreeMap::new()) {
-        Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
-        Ok((_code, _stdout, stderr))
-            if stderr.contains("FBSOpenApplicationServiceErrorDomain Code=3") =>
-        {
-            thread::sleep(Duration::from_secs(3));
-            match spawn_in_device_with_env(&record, &appctl, &args, &BTreeMap::new()) {
-                Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
-                Ok((code, stdout, stderr)) => {
-                    appctl_failure_outcome(code, &format!("openurl {url}"), &stdout, &stderr)
-                }
-                Err(err) => SimctlOutcome::err(1, err),
-            }
+    let spawn = || spawn_in_device_with_env(&record, &appctl, &args, &BTreeMap::new());
+    let mut result = spawn();
+    for _ in 1..MAX_ATTEMPTS {
+        let Ok((code, stdout, stderr)) = &result else {
+            break;
+        };
+        if *code == 0 || !(transient_openurl_failure(stderr) || transient_openurl_failure(stdout)) {
+            break;
         }
+        thread::sleep(RETRY_DELAY);
+        result = spawn();
+    }
+    match result {
+        Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
         Ok((code, stdout, stderr)) => {
             appctl_failure_outcome(code, &format!("openurl {url}"), &stdout, &stderr)
         }
         Err(err) => SimctlOutcome::err(1, err),
     }
+}
+
+fn transient_openurl_failure(message: &str) -> bool {
+    message
+        .split_once("FBSOpenApplicationServiceErrorDomain Code=3")
+        .is_some_and(|(_, suffix)| !suffix.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 type DeviceSessionTuple = (
@@ -1915,6 +1950,7 @@ mod tests {
                 device_type: "iPhone 17e".to_owned(),
                 runtime: None,
                 no_template: true,
+                locale: None,
             },
             ctx,
         );
@@ -1980,6 +2016,7 @@ mod tests {
                     device_type: "iPhone 17e".to_owned(),
                     runtime: None,
                     no_template,
+                    locale: Some("fr-CA".to_owned()),
                 },
                 &run_ctx,
             );
@@ -1988,6 +2025,12 @@ mod tests {
                 .data_dir
                 .join("Library/Preferences/com.apple.migration.plist");
             assert_eq!(plist.is_file(), expect_cloned);
+            let prefs = plist.with_file_name(".GlobalPreferences.plist");
+            let dict = plist::Value::from_file(prefs).unwrap();
+            assert_eq!(
+                dict.as_dictionary().unwrap()["AppleLocale"].as_string(),
+                Some("fr_CA")
+            );
         }
 
         let del = execute_simctl(

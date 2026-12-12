@@ -171,6 +171,22 @@ const PARAMS_DEVICES: &[ParamSpec] = &[ParamSpec {
 
 const PARAMS_CREATE: &[ParamSpec] = &[
     ParamSpec {
+        name: "no_template",
+        description: "Skip cloning any pre-captured golden standby template (--no-template)",
+        kind: ParamKind::Boolean,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::BoolFlag("--no-template"),
+    },
+    ParamSpec {
+        name: "locale",
+        description: "Initial locale identifier, such as fr-CA",
+        kind: ParamKind::String,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::ValueFlag("--locale"),
+    },
+    ParamSpec {
         name: "name",
         description: "Display name for the new simulator device",
         kind: ParamKind::String,
@@ -193,14 +209,6 @@ const PARAMS_CREATE: &[ParamSpec] = &[
         required: false,
         enum_values: &[],
         binding: CliBinding::Positional,
-    },
-    ParamSpec {
-        name: "no_template",
-        description: "Skip cloning any pre-captured golden standby template (--no-template)",
-        kind: ParamKind::Boolean,
-        required: false,
-        enum_values: &[],
-        binding: CliBinding::BoolFlag("--no-template"),
     },
 ];
 
@@ -446,7 +454,7 @@ const PARAMS_UI: &[ParamSpec] = &[
     P_DEVICE_REQ,
     ParamSpec {
         name: "operation",
-        description: "UI action (appearance, orientation, content_size, increase_contrast, or shake)",
+        description: "UI setting to query or change, or event to send",
         kind: ParamKind::String,
         required: true,
         enum_values: &[
@@ -454,11 +462,34 @@ const PARAMS_UI: &[ParamSpec] = &[
             "orientation",
             "content_size",
             "increase_contrast",
+            "keyboard",
+            "locale",
+            "memory_warning",
             "shake",
         ],
         binding: CliBinding::Positional,
     },
     P_ARGS_OPT,
+];
+
+const PARAMS_BIOMETRIC: &[ParamSpec] = &[
+    P_DEVICE_REQ,
+    ParamSpec {
+        name: "operation",
+        description: "Biometric enrollment, status, or authentication event",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &["enroll", "unenroll", "status", "match", "nonmatch"],
+        binding: CliBinding::Positional,
+    },
+    ParamSpec {
+        name: "type",
+        description: "Biometric sensor (defaults to auto)",
+        kind: ParamKind::String,
+        required: false,
+        enum_values: &["face", "touch", "auto"],
+        binding: CliBinding::ValueFlag("--type"),
+    },
 ];
 
 const PARAMS_STATUS_BAR: &[ParamSpec] = &[
@@ -716,7 +747,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_create",
         category: "lifecycle",
         summary: "Create a new simulator device",
-        usage: "create <name> <device type id> [<runtime id>] [--no-template]",
+        usage: "create [--no-template] [--locale <id>] <name> <device type id> [<runtime id>]",
         fixed_prefix: &["create"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1105,15 +1136,30 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.ui",
         mcp_name: "sim_ui",
         category: "device_io",
-        summary: "Query/set appearance, content size, or contrast; change orientation; trigger shake",
-        usage: "ui <device> <appearance [light|dark]|orientation <val>|content_size [<val>]|increase_contrast [enabled|disabled]|shake>",
+        summary: "Manage UI settings, keyboard visibility and locale, or send a shake or memory warning",
+        usage: "ui <device> <appearance [light|dark]|orientation <val>|content_size [<val>]|increase_contrast [enabled|disabled]|keyboard [get|show|hide|toggle]|locale [<id>]|memory_warning|shake>",
         fixed_prefix: &["ui"],
         fixed_suffix: &[],
         is_primary_cli: true,
         reads_stdin: false,
-        safety: IDEMPOTENT_MUT,
+        safety: MUTATING,
         params: PARAMS_UI,
         result_key: Some("value"),
+    },
+    CommandSpec {
+        cli_verb: "biometric",
+        rpc_method: "sim.biometric",
+        mcp_name: "sim_biometric",
+        category: "device_io",
+        summary: "Manage biometric enrollment and simulate authentication on a booted device",
+        usage: "biometric <device> <enroll|unenroll|status|match|nonmatch> [--type <face|touch|auto>] [--json|-j]",
+        fixed_prefix: &["biometric"],
+        fixed_suffix: &["--json"],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: MUTATING,
+        params: PARAMS_BIOMETRIC,
+        result_key: None,
     },
     CommandSpec {
         cli_verb: "status_bar",
@@ -1136,7 +1182,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_location",
         category: "device_io",
         summary: "Clear, set, or replay simulated GPS coordinates",
-        usage: "location <device> <clear|set <lat,lon>|start <waypoints...>>",
+        usage: "location <device> <clear|set <lat,lon>|start [--rate <hz>|--interval <secs>] [--speed <mps>] [--distance <m>] <lat,lon>...>",
         fixed_prefix: &["location"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1798,7 +1844,7 @@ mod tests {
             ],
             "sim.devices" => vec![json!({}), json!({"available": true})],
             "sim.create" => vec![
-                json!({"name": "P", "device_type": "iPhone-16", "runtime": "iOS-26-5", "no_template": true}),
+                json!({"name": "P", "device_type": "iPhone-16", "runtime": "iOS-26-5", "no_template": true, "locale": "fr-CA"}),
             ],
             "sim.template" => vec![
                 json!({"action": "capture", "args": ["booted"]}),
@@ -1849,6 +1895,10 @@ mod tests {
 
     fn sample_extra_param_objects(spec: &CommandSpec) -> Vec<Value> {
         match spec.rpc_method {
+            "sim.biometric" => vec![
+                json!({"device":"booted","operation":"status"}),
+                json!({"device":"booted","operation":"match","type":"face"}),
+            ],
             "sim.privacy" => vec![
                 json!({"device": "booted", "action": "grant", "args": ["photos", "com.x.app"]}),
                 json!({"device": "booted", "action": "revoke", "args": ["camera", "com.x.app"]}),

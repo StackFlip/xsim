@@ -15,12 +15,12 @@ use crate::execute::{
     resolve_booted_session, resolve_device_and_session,
 };
 use crate::parse_dev::{
-    LocationAction, LogAction, PrivacyAction, StatusBarAction, StatusBarOverrides, UiAction,
-    UiContentSize,
+    BiometricAction, BiometricOp, LocationAction, LogAction, Predicate, PrivacyAction,
+    StatusBarAction, StatusBarOverrides, UiAction, UiContentSize, UiKeyboardMode, valid_locale,
 };
-use crate::session::spawn_in_device_with_env;
+use crate::session::{SessionState, spawn_in_device_with_env, unix_http_post};
 use crate::store::{SessionRecord, device_layout};
-use crate::{EXIT_OK, EXIT_UNSUPPORTED, EXIT_USAGE};
+use crate::{EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE};
 
 const LOG_STREAM_DEFAULT_SECS: u64 = 5;
 
@@ -63,11 +63,17 @@ pub(crate) fn exec_pbpaste(ctx: &SimctlContext, selector: &str) -> SimctlOutcome
     }
 }
 
-fn ui_appctl_args(action: UiAction) -> Vec<String> {
+fn ui_appctl_args(action: &UiAction) -> Vec<String> {
     match action {
         UiAction::Appearance(None) => vec!["ui-appearance".to_owned(), "get".to_owned()],
         UiAction::Appearance(Some(a)) => vec!["ui-appearance".to_owned(), a.as_str().to_owned()],
         UiAction::Orientation(o) => vec!["rotate".to_owned(), o.as_str().to_owned()],
+        UiAction::Keyboard(mode) => vec!["ui-keyboard".to_owned(), mode.as_str().to_owned()],
+        UiAction::MemoryWarning => vec!["ui-memory-warning".to_owned()],
+        UiAction::Locale(id) => vec![
+            "ui-locale".to_owned(),
+            id.as_deref().unwrap_or("get").to_owned(),
+        ],
         UiAction::Shake => vec!["shake".to_owned()],
         UiAction::ContentSize(val) => vec![
             "ui-content-size".to_owned(),
@@ -85,17 +91,172 @@ fn ui_appctl_args(action: UiAction) -> Vec<String> {
     }
 }
 
-pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: UiAction) -> SimctlOutcome {
+pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: &UiAction) -> SimctlOutcome {
     let args = ui_appctl_args(action);
-    let is_query = matches!(
-        action,
-        UiAction::Appearance(None) | UiAction::ContentSize(None) | UiAction::IncreaseContrast(None)
-    );
-    match run_appctl(ctx, selector, "ui", &args) {
-        Ok((stdout, _)) if is_query => SimctlOutcome::ok_text(stdout),
-        Ok(_) => SimctlOutcome::ok_text(String::new()),
-        Err(out) => out,
+    if let UiAction::Locale(id) = action {
+        return exec_locale(ctx, selector, id.as_deref(), &args)
+            .map_or_else(|err| err, SimctlOutcome::ok_text);
     }
+    let (stdout, record) = match run_appctl(ctx, selector, "ui", &args) {
+        Ok(result) => result,
+        Err(out) => return out,
+    };
+    match action {
+        UiAction::Appearance(None)
+        | UiAction::ContentSize(None)
+        | UiAction::IncreaseContrast(None)
+        | UiAction::Keyboard(UiKeyboardMode::Get | UiKeyboardMode::Toggle) => {
+            SimctlOutcome::ok_text(stdout)
+        }
+        UiAction::Orientation(orientation) => {
+            drop(unix_http_post(
+                &record.socket_dir.join("serve.sock"),
+                "/control/orientation?state_only=1",
+                orientation.as_str().as_bytes(),
+            ));
+            SimctlOutcome::ok_text(String::new())
+        }
+        _ => SimctlOutcome::ok_text(String::new()),
+    }
+}
+
+const GLOBAL_PREFS: &str = "Library/Preferences/.GlobalPreferences.plist";
+
+fn read_preferences(path: &Path) -> Result<plist::Dictionary, SimctlOutcome> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(plist::Dictionary::new()),
+        Err(e) => {
+            return Err(SimctlOutcome::err(
+                1,
+                format!("read {}: {e}", path.display()),
+            ));
+        }
+    };
+    plist::from_reader(file)
+        .map_err(|e| SimctlOutcome::err(1, format!("parse {}: {e}", path.display())))
+}
+
+fn saved_locale(data: &Path) -> Result<String, SimctlOutcome> {
+    let prefs = read_preferences(&data.join(GLOBAL_PREFS))?;
+    let locale = prefs
+        .get("AppleLocale")
+        .and_then(plist::Value::as_string)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            prefs
+                .get("AppleLanguages")?
+                .as_array()?
+                .first()?
+                .as_string()
+        })
+        .unwrap_or("en_US");
+    Ok(format!("{}\n", locale.replace('-', "_")))
+}
+
+pub(crate) fn write_locale(data: &Path, id: &str) -> Result<(), SimctlOutcome> {
+    if !valid_locale(id) {
+        return Err(SimctlOutcome::err(EXIT_USAGE, "invalid locale identifier"));
+    }
+    let path = data.join(GLOBAL_PREFS);
+    let mut prefs = read_preferences(&path)?;
+    let lang = id.replace('_', "-");
+    let add_english = !lang.eq_ignore_ascii_case("en-US");
+    let mut languages = vec![plist::Value::String(lang)];
+    if add_english {
+        languages.push(plist::Value::String("en-US".to_owned()));
+    }
+    prefs.insert(
+        "AppleLocale".to_owned(),
+        plist::Value::String(id.replace('-', "_")),
+    );
+    prefs.insert("AppleLanguages".to_owned(), plist::Value::Array(languages));
+    let failure = |e| SimctlOutcome::err(1, format!("write {}: {e}", path.display()));
+    fs::create_dir_all(data.join("Library/Preferences")).map_err(failure)?;
+    let temp = path.with_extension(format!("{}.tmp", nonce_tag()));
+    let mut bytes = Vec::new();
+    plist::Value::Dictionary(prefs)
+        .to_writer_binary(&mut bytes)
+        .map_err(|e| SimctlOutcome::err(1, format!("encode global preferences: {e}")))?;
+    if let Err(e) = fs::write(&temp, bytes).and_then(|()| fs::rename(&temp, &path)) {
+        drop(fs::remove_file(temp));
+        return Err(failure(e));
+    }
+    Ok(())
+}
+
+fn exec_locale(
+    ctx: &SimctlContext,
+    selector: &str,
+    id: Option<&str>,
+    args: &[String],
+) -> Result<String, SimctlOutcome> {
+    let (dev, record, state, runtimes) =
+        resolve_device_and_session(ctx, selector).map_err(|(c, m)| SimctlOutcome::err(c, m))?;
+    let data = device_layout(&ctx.paths, &dev.udid).data_dir;
+    let live = match (state, record) {
+        (SessionState::Dead, _) => None,
+        (SessionState::Booted, Some(rec)) => Some((
+            rec,
+            appctl_darwin_path(find_device_runtime(&runtimes, &dev)).ok_or_else(|| {
+                SimctlOutcome::err(
+                    EXIT_UNSUPPORTED,
+                    "simctl ui: in-guest appctl bridge is unavailable",
+                )
+            })?,
+        )),
+        _ => {
+            return Err(SimctlOutcome::err(
+                EXIT_INVALID_STATE,
+                "simctl ui locale: session unavailable",
+            ));
+        }
+    };
+    if let Some(locale) = id {
+        write_locale(&data, locale)?;
+    } else if live.is_none() {
+        return saved_locale(&data);
+    }
+    if let Some((rec, appctl)) = live {
+        let stdout = invoke_appctl(&rec, &appctl, "ui", args)?;
+        if id.is_none() {
+            return Ok(stdout);
+        }
+    }
+    Ok(String::new())
+}
+
+pub(crate) fn exec_biometric(
+    ctx: &SimctlContext,
+    selector: &str,
+    action: BiometricAction,
+) -> SimctlOutcome {
+    let args = [
+        "biometric".to_owned(),
+        action.op.as_str().to_owned(),
+        action.kind.as_str().to_owned(),
+    ];
+    let (stdout, _) = match run_appctl(ctx, selector, "biometric", &args) {
+        Ok(result) => result,
+        Err(out) => return out,
+    };
+    let text = if action.op == BiometricOp::Status {
+        let enrolled = match stdout.trim() {
+            "enrolled" => true,
+            "unenrolled" => false,
+            _ => return SimctlOutcome::err(1, "simctl biometric: malformed status"),
+        };
+        if action.json {
+            format!("{{\"enrolled\":{enrolled}}}\n")
+        } else {
+            stdout
+        }
+    } else if action.json {
+        "{\"ok\":true}\n".to_owned()
+    } else {
+        String::new()
+    };
+    SimctlOutcome::ok_text(text)
 }
 
 /// Query the foreground app on a booted device via `xsim-appctl frontmost`.
@@ -134,7 +295,7 @@ fn run_appctl(
     selector: &str,
     op_label: &str,
     args: &[String],
-) -> Result<(String, String), SimctlOutcome> {
+) -> Result<(String, SessionRecord), SimctlOutcome> {
     let (dev, record, runtimes) = resolve_booted_session(ctx, selector)?;
     let rt = find_device_runtime(&runtimes, &dev);
     let Some(appctl) = appctl_darwin_path(rt) else {
@@ -143,14 +304,24 @@ fn run_appctl(
             format!("simctl {op_label}: in-guest appctl bridge is unavailable"),
         ));
     };
-    match spawn_in_device_with_env(&record, &appctl, args, &BTreeMap::new()) {
-        Ok((0, stdout, stderr)) => Ok((stdout, stderr)),
+    let stdout = invoke_appctl(&record, &appctl, op_label, args)?;
+    Ok((stdout, record))
+}
+
+pub(crate) fn invoke_appctl(
+    record: &SessionRecord,
+    appctl: &str,
+    op_label: &str,
+    args: &[String],
+) -> Result<String, SimctlOutcome> {
+    match spawn_in_device_with_env(record, appctl, args, &BTreeMap::new()) {
+        Ok((0, stdout, _)) => Ok(stdout),
         Ok((code, stdout, stderr)) => Err(appctl_failure_outcome(code, op_label, &stdout, &stderr)),
         Err(err) => Err(SimctlOutcome::err(1, err)),
     }
 }
 
-fn stage_log_file(
+pub(crate) fn stage_log_file(
     record: &SessionRecord,
     filename: &str,
     bytes: &[u8],
@@ -169,7 +340,7 @@ fn stage_log_file(
     Ok((host_path, darwin_path))
 }
 
-fn nonce_tag() -> String {
+pub(crate) fn nonce_tag() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -215,9 +386,23 @@ pub(crate) fn exec_location(
         LocationAction::Set { lat, lon } => {
             vec!["location-set".to_owned(), lat.clone(), lon.clone()]
         }
-        LocationAction::Start { waypoints } => {
+        LocationAction::Start {
+            waypoints,
+            interval_secs,
+            speed_mps,
+            distance_m,
+        } => {
             let mut v = Vec::with_capacity(1 + waypoints.len() * 2);
             v.push("location-start".to_owned());
+            for (flag, value) in [
+                ("--interval", interval_secs),
+                ("--speed", speed_mps),
+                ("--distance", distance_m),
+            ] {
+                if let Some(value) = value {
+                    v.extend([flag.to_owned(), value.clone()]);
+                }
+            }
             for (lat, lon) in waypoints {
                 v.push(lat.clone());
                 v.push(lon.clone());
@@ -372,43 +557,33 @@ pub(crate) fn exec_log(ctx: &SimctlContext, selector: &str, action: &LogAction) 
     };
     let layout = device_layout(&ctx.paths, &dev.udid);
     let dirs = [
-        layout.session_dir.join("logs"),
-        layout.host_logs_dir,
-        layout.logs_dir,
+        (layout.host_logs_dir, 0),
+        (layout.logs_dir, 0),
+        (
+            layout.data_dir.join("Library/Logs/DiagnosticReports"),
+            MAX_REPORT_DEPTH,
+        ),
     ];
-    match action {
-        LogAction::Show {
-            predicate,
-            last,
-            style: _,
-        } => {
-            let max_lines = parse_last_line_cap(last.as_deref());
-            let needle = extract_predicate_needle(predicate.as_deref());
-            let out = collect_matching_log_lines(&dirs, needle.as_deref(), max_lines);
-            SimctlOutcome {
-                exit_code: EXIT_OK,
-                stdout: out,
-                stderr: String::new(),
-                raw_stdout: None,
-            }
+    let raw = match action {
+        LogAction::Show { predicate, .. } | LogAction::Stream { predicate, .. } => predicate,
+    };
+    let filter = match Predicate::parse(raw.as_deref()) {
+        Ok(expr) => expr,
+        Err(err) => return SimctlOutcome::err(EXIT_USAGE, err.to_string()),
+    };
+    let text = match action {
+        LogAction::Show { last, .. } => {
+            collect_matching_log_lines(&dirs, &filter, parse_last_line_cap(last.as_deref()))
         }
-        LogAction::Stream {
-            predicate,
-            style: _,
-            timeout_secs,
-        } => {
-            let needle = extract_predicate_needle(predicate.as_deref());
+        LogAction::Stream { timeout_secs, .. } => {
             let dur = Duration::from_secs(timeout_secs.unwrap_or(LOG_STREAM_DEFAULT_SECS));
-            let out = tail_matching_log_lines(&dirs, needle.as_deref(), dur);
-            SimctlOutcome {
-                exit_code: EXIT_OK,
-                stdout: out,
-                stderr: String::new(),
-                raw_stdout: None,
-            }
+            tail_matching_log_lines(&dirs, &filter, dur)
         }
-    }
+    };
+    SimctlOutcome::ok_text(text)
 }
+
+const MAX_REPORT_DEPTH: usize = 8;
 
 fn parse_last_line_cap(last: Option<&str>) -> usize {
     let Some(raw) = last else { return 200 };
@@ -418,33 +593,160 @@ fn parse_last_line_cap(last: Option<&str>) -> usize {
     200
 }
 
-fn extract_predicate_needle(predicate: Option<&str>) -> Option<String> {
-    let raw = predicate?.trim();
-    if raw.is_empty() {
-        return None;
+impl Predicate {
+    fn matches(&self, line: &str) -> bool {
+        if let Self::Plain(text) = self {
+            return text.is_empty() || line.to_lowercase().contains(text);
+        }
+        let record = serde_json::from_str::<serde_json::Value>(line).ok();
+        self.evaluate(line, record.as_ref())
     }
-    if let Some((_, after_q)) = raw.split_once('"')
-        && let Some((inner, _)) = after_q.split_once('"')
-        && !inner.is_empty()
-    {
-        return Some(inner.to_ascii_lowercase());
+
+    fn evaluate(&self, line: &str, record: Option<&serde_json::Value>) -> bool {
+        match self {
+            Self::Plain(text) => line.to_lowercase().contains(text),
+            Self::Any(items) => items.iter().any(|p| p.evaluate(line, record)),
+            Self::All(items) => items.iter().all(|p| p.evaluate(line, record)),
+            Self::Not(inner) => !inner.evaluate(line, record),
+            Self::Compare {
+                field,
+                contains,
+                options,
+                value,
+            } => {
+                let Some(actual) = log_field(line, record, field) else {
+                    return false;
+                };
+                let actual = fold_text(actual, options);
+                let expected = fold_text(value, options);
+                if *contains {
+                    actual.contains(&expected)
+                } else {
+                    actual == expected
+                }
+            }
+        }
     }
-    Some(raw.to_ascii_lowercase())
 }
 
-fn gather_log_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    for dir in dirs {
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file()
-                    && !p
-                        .file_name()
-                        .is_some_and(|n| n.to_string_lossy().starts_with("stage-"))
-                {
-                    files.push(p);
+fn log_field<'a>(
+    line: &'a str,
+    record: Option<&'a serde_json::Value>,
+    field: &str,
+) -> Option<&'a str> {
+    if let Some(json) = record {
+        let get = |key: &str| json.get(key)?.as_str();
+        return get(field).or_else(|| match field {
+            "process" => get("procName")
+                .or_else(|| get("app_name"))
+                .or_else(|| get("processImagePath")?.rsplit('/').next()),
+            "eventMessage" | "composedMessage" => get("message"),
+            _ => None,
+        });
+    }
+    if let Some(value) = text_log_value(line, field) {
+        return Some(value);
+    }
+    match field {
+        "process" => {
+            let mut words = line.split_whitespace();
+            let name = words
+                .find_map(|word| {
+                    let (name, pid) = word.split_once('[')?;
+                    (!name.is_empty() && pid.starts_with(|c: char| c.is_ascii_digit()))
+                        .then_some(name)
+                })
+                .or_else(|| line.split_whitespace().next())?;
+            Some(name.trim_matches(['[', ']', ':']))
+        }
+        "subsystem" | "category" => {
+            let (system, category) = line.split('[').skip(1).find_map(|tail| {
+                let (system, category) = tail.split_once(']')?.0.split_once(':')?;
+                (!system.starts_with(|c: char| c.is_ascii_digit())).then_some((system, category))
+            })?;
+            Some(if field == "subsystem" {
+                system
+            } else {
+                category
+            })
+        }
+        "eventMessage" | "composedMessage" => Some(line),
+        _ => None,
+    }
+}
+
+fn text_log_value<'a>(line: &'a str, field: &str) -> Option<&'a str> {
+    for (offset, _) in line.match_indices(field) {
+        if !line.get(..offset)?.ends_with(char::is_whitespace) && offset != 0 {
+            continue;
+        }
+        let Some(value) = line.get(offset..)?.strip_prefix(field)?.strip_prefix('=') else {
+            continue;
+        };
+        if let Some(tail) = value.strip_prefix('"') {
+            return tail.split_once('"').map(|(text, _)| text);
+        }
+        if matches!(field, "eventMessage" | "composedMessage") {
+            return Some(value);
+        }
+        return value.split_whitespace().next();
+    }
+    None
+}
+
+fn fold_text(text: &str, options: &str) -> String {
+    let text = if options.contains('c') {
+        text.to_lowercase()
+    } else {
+        text.to_owned()
+    };
+    if !options.contains('d') || text.is_ascii() {
+        return text;
+    }
+    // Fold combining marks and common precomposed Latin characters.
+    text.chars()
+        .filter(|c| !matches!(c, '\u{300}'..='\u{36f}'))
+        .map(|c| {
+            let base = match c {
+                'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => {
+                    'a'
                 }
+                'ç' | 'Ç' => 'c',
+                'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+                'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+                'ñ' | 'Ñ' => 'n',
+                'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' => 'o',
+                'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+                'ý' | 'ÿ' | 'Ý' | 'Ÿ' => 'y',
+                _ => return c,
+            };
+            if c.is_uppercase() {
+                base.to_ascii_uppercase()
+            } else {
+                base
+            }
+        })
+        .collect()
+}
+
+fn gather_log_files(dirs: &[(PathBuf, usize)]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = dirs.to_vec();
+    while let Some((dir, depth)) = pending.pop() {
+        if dir.ancestors().any(Path::is_symlink) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && depth > 0 {
+                pending.push((entry.path(), depth - 1));
+            } else if kind.is_file() && !entry.file_name().to_string_lossy().starts_with("stage-") {
+                files.push(entry.path());
             }
         }
     }
@@ -452,13 +754,17 @@ fn gather_log_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
     files
 }
 
-fn collect_matching_log_lines(dirs: &[PathBuf], needle: Option<&str>, max_lines: usize) -> String {
+fn collect_matching_log_lines(
+    dirs: &[(PathBuf, usize)],
+    filter: &Predicate,
+    max_lines: usize,
+) -> String {
     let mut matched = Vec::new();
     for path in gather_log_files(dirs) {
         let label = path.file_name().and_then(|s| s.to_str()).unwrap_or("log");
         if let Ok(text) = fs::read_to_string(&path) {
             for line in text.lines() {
-                if needle.is_none_or(|n| line.to_ascii_lowercase().contains(n)) {
+                if filter.matches(line) {
                     matched.push(format!("[{label}] {line}"));
                 }
             }
@@ -473,23 +779,30 @@ fn collect_matching_log_lines(dirs: &[PathBuf], needle: Option<&str>, max_lines:
     out
 }
 
-fn tail_matching_log_lines(dirs: &[PathBuf], needle: Option<&str>, duration: Duration) -> String {
-    let deadline = Instant::now() + duration;
+fn tail_matching_log_lines(
+    dirs: &[(PathBuf, usize)],
+    filter: &Predicate,
+    duration: Duration,
+) -> String {
+    let started = Instant::now();
     let mut offsets: BTreeMap<PathBuf, usize> = BTreeMap::new();
     let mut out = String::new();
     for path in gather_log_files(dirs) {
-        if let Ok(bytes) = fs::read(&path) {
-            offsets.insert(path, bytes.len());
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.is_file()
+            && let Ok(size) = usize::try_from(meta.len())
+        {
+            offsets.insert(path, size);
         }
     }
-    while Instant::now() < deadline {
+    while started.elapsed() < duration {
         for path in gather_log_files(dirs) {
-            append_matching_tail(&path, &mut offsets, needle, &mut out);
+            append_matching_tail(&path, &mut offsets, filter, &mut out);
         }
         thread::sleep(Duration::from_millis(100));
     }
     if out.is_empty() {
-        out = collect_matching_log_lines(dirs, needle, 50);
+        out = collect_matching_log_lines(dirs, filter, 50);
     }
     out
 }
@@ -497,20 +810,17 @@ fn tail_matching_log_lines(dirs: &[PathBuf], needle: Option<&str>, duration: Dur
 fn append_matching_tail(
     path: &Path,
     offsets: &mut BTreeMap<PathBuf, usize>,
-    needle: Option<&str>,
+    filter: &Predicate,
     out: &mut String,
 ) {
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };
     let prev = offsets.get(path).copied().unwrap_or(0);
-    if text.len() <= prev {
-        return;
-    }
-    let slice = text.get(prev..).unwrap_or_default();
+    let slice = text.get(prev..).unwrap_or(&text);
     let label = path.file_name().and_then(|s| s.to_str()).unwrap_or("log");
     for line in slice.lines() {
-        if needle.is_none_or(|n| line.to_ascii_lowercase().contains(n)) {
+        if filter.matches(line) {
             out.push('[');
             out.push_str(label);
             out.push_str("] ");

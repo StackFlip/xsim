@@ -110,9 +110,76 @@ impl UiContentSize {
     }
 }
 
-/// Sub-operation accepted by `simctl ui <device> ...`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiKeyboardMode {
+    Get,
+    Show,
+    Hide,
+    Toggle,
+}
+
+impl UiKeyboardMode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "get",
+            Self::Show => "show",
+            Self::Hide => "hide",
+            Self::Toggle => "toggle",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BiometricType {
+    Auto,
+    Face,
+    Touch,
+}
+
+impl BiometricType {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Face => "face",
+            Self::Touch => "touch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BiometricOp {
+    Enroll,
+    Unenroll,
+    Status,
+    Match,
+    NonMatch,
+}
+
+impl BiometricOp {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enroll => "enroll",
+            Self::Unenroll => "unenroll",
+            Self::Status => "status",
+            Self::Match => "match",
+            Self::NonMatch => "nonmatch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BiometricAction {
+    pub op: BiometricOp,
+    pub kind: BiometricType,
+    pub json: bool,
+}
+
+/// Sub-operation accepted by simctl ui.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
+    Keyboard(UiKeyboardMode),
+    Locale(Option<String>),
+    MemoryWarning,
     Appearance(Option<UiAppearance>),
     Orientation(UiOrientation),
     Shake,
@@ -146,9 +213,17 @@ pub enum StatusBarAction {
 /// Sub-operation accepted by `simctl location <device> ...`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocationAction {
-    Set { lat: String, lon: String },
+    Set {
+        lat: String,
+        lon: String,
+    },
     Clear,
-    Start { waypoints: Vec<(String, String)> },
+    Start {
+        waypoints: Vec<(String, String)>,
+        interval_secs: Option<String>,
+        speed_mps: Option<String>,
+        distance_m: Option<String>,
+    },
 }
 
 /// Action accepted by `simctl privacy <device> grant|revoke|reset <service> [<bundle-id>]`.
@@ -196,6 +271,61 @@ pub(crate) fn parse_pbpaste(args: &[String]) -> Result<SimctlCommand, SimctlPars
     Ok(SimctlCommand::PbPaste { device })
 }
 
+pub(crate) fn parse_biometric(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let (device, rest) = take_device("biometric", args)?;
+    let mut iter = rest.iter();
+    let missing = |arg| SimctlParseError::MissingArg {
+        subcommand: "biometric",
+        arg,
+    };
+    let invalid = |flag: &String| SimctlParseError::UnknownFlag {
+        subcommand: "biometric",
+        flag: flag.clone(),
+    };
+    let token = iter.next().ok_or_else(|| missing("operation"))?;
+    let op = [
+        BiometricOp::Enroll,
+        BiometricOp::Unenroll,
+        BiometricOp::Status,
+        BiometricOp::Match,
+        BiometricOp::NonMatch,
+    ]
+    .into_iter()
+    .find(|op| op.as_str() == token)
+    .ok_or_else(|| invalid(token))?;
+    let mut kind = None;
+    let mut json = false;
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "-j" | "--json" if !json => json = true,
+            "--type" if kind.is_none() => {
+                let value = iter.next().ok_or_else(|| missing("type"))?;
+                kind = Some(match value.as_str() {
+                    "auto" => BiometricType::Auto,
+                    "face" => BiometricType::Face,
+                    "touch" => BiometricType::Touch,
+                    _ => return Err(invalid(value)),
+                });
+            }
+            _ => return Err(invalid(flag)),
+        }
+    }
+    let action = BiometricAction {
+        op,
+        kind: kind.unwrap_or(BiometricType::Auto),
+        json,
+    };
+    Ok(SimctlCommand::Biometric { device, action })
+}
+
+pub(crate) fn valid_locale(id: &str) -> bool {
+    !id.starts_with("--")
+        && (2..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 pub(crate) fn parse_ui(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     let (device, rest) = take_device("ui", args)?;
     let Some((verb, tail)) = rest.split_first() else {
@@ -209,15 +339,25 @@ pub(crate) fn parse_ui(args: &[String]) -> Result<SimctlCommand, SimctlParseErro
         "orientation" => parse_ui_orientation(tail)?,
         "content_size" => parse_ui_content_size(tail)?,
         "increase_contrast" => parse_ui_increase_contrast(tail)?,
-        "shake" => {
-            if let Some(extra) = tail.first() {
-                return Err(SimctlParseError::UnknownFlag {
-                    subcommand: "ui",
-                    flag: extra.clone(),
-                });
-            }
-            UiAction::Shake
+        "keyboard" if tail.len() <= 1 => {
+            UiAction::Keyboard(match tail.first().map(String::as_str) {
+                None | Some("get") => UiKeyboardMode::Get,
+                Some("show") => UiKeyboardMode::Show,
+                Some("hide") => UiKeyboardMode::Hide,
+                Some("toggle") => UiKeyboardMode::Toggle,
+                Some(bad) => {
+                    return Err(SimctlParseError::UnknownFlag {
+                        subcommand: "ui",
+                        flag: bad.to_owned(),
+                    });
+                }
+            })
         }
+        "locale" if tail.len() <= 1 && tail.first().is_none_or(|s| valid_locale(s)) => {
+            UiAction::Locale(tail.first().cloned())
+        }
+        "memory_warning" if tail.is_empty() => UiAction::MemoryWarning,
+        "shake" if tail.is_empty() => UiAction::Shake,
         _ => {
             return Err(SimctlParseError::UnknownFlag {
                 subcommand: "ui",
@@ -463,22 +603,46 @@ fn parse_location_set(args: &[String]) -> Result<LocationAction, SimctlParseErro
 
 fn parse_location_start(args: &[String]) -> Result<LocationAction, SimctlParseError> {
     let mut waypoints = Vec::new();
+    let mut interval_secs = None;
+    let mut speed_mps = None;
+    let mut distance_m = None;
     let mut iter = args.iter();
     while let Some(tok) = iter.next() {
-        if tok == "--rate" || tok == "--speed" || tok == "--interval" {
-            let _val = iter.next().ok_or(SimctlParseError::MissingArg {
-                subcommand: "location",
-                arg: "option-value",
-            })?;
+        if let Some(point) = split_coord_pair(tok) {
+            waypoints.push(point);
             continue;
         }
-        let Some((lat, lon)) = split_coord_pair(tok) else {
-            return Err(SimctlParseError::UnknownFlag {
-                subcommand: "location",
-                flag: tok.clone(),
-            });
+        let invalid = || SimctlParseError::UnknownFlag {
+            subcommand: "location",
+            flag: tok.clone(),
         };
-        waypoints.push((lat, lon));
+        let slot = match tok.as_str() {
+            "--rate" | "--interval" => &mut interval_secs,
+            "--speed" => &mut speed_mps,
+            "--distance" => &mut distance_m,
+            _ => return Err(invalid()),
+        };
+        if slot.is_some() || !waypoints.is_empty() {
+            return Err(invalid());
+        }
+        let raw = iter.next().ok_or(SimctlParseError::MissingArg {
+            subcommand: "location",
+            arg: "option-value",
+        })?;
+        let number = raw
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .ok_or_else(invalid)?;
+        *slot = Some(if tok == "--rate" {
+            let interval = number.recip();
+            if !interval.is_finite() {
+                return Err(invalid());
+            }
+            interval.to_string()
+        } else {
+            raw.clone()
+        });
     }
     if waypoints.is_empty() {
         return Err(SimctlParseError::MissingArg {
@@ -486,7 +650,12 @@ fn parse_location_start(args: &[String]) -> Result<LocationAction, SimctlParseEr
             arg: "waypoints",
         });
     }
-    Ok(LocationAction::Start { waypoints })
+    Ok(LocationAction::Start {
+        waypoints,
+        interval_secs,
+        speed_mps,
+        distance_m,
+    })
 }
 
 fn split_coord_pair(raw: &str) -> Option<(String, String)> {
@@ -730,4 +899,129 @@ fn require_single_arg(
         });
     }
     Ok(first.clone())
+}
+
+/// Parse once per invocation. Group depth bounds both parsing and evaluation.
+const MAX_PREDICATE_DEPTH: usize = 32;
+
+pub(crate) enum Predicate {
+    Plain(String),
+    Any(Vec<Self>),
+    All(Vec<Self>),
+    Not(Box<Self>),
+    Compare {
+        field: &'static str,
+        contains: bool,
+        options: String,
+        value: String,
+    },
+}
+
+impl Predicate {
+    pub(crate) fn parse(raw: Option<&str>) -> Result<Self, SimctlParseError> {
+        let raw = raw.unwrap_or_default().trim();
+        if !raw.contains("==") && !raw.to_ascii_lowercase().contains("contains") {
+            return Ok(Self::Plain(raw.to_lowercase()));
+        }
+        let mut parser = PredicateParser(raw);
+        if let Some(expr) = parser.expression(0)
+            && parser.0.trim().is_empty()
+        {
+            return Ok(expr);
+        }
+        if !raw.contains("==") && !raw.contains(['"', '\'']) {
+            return Ok(Self::Plain(raw.to_lowercase()));
+        }
+        Err(SimctlParseError::UnknownFlag {
+            subcommand: "log",
+            flag: format!("--predicate {raw}"),
+        })
+    }
+}
+
+struct PredicateParser<'a>(&'a str);
+
+impl PredicateParser<'_> {
+    fn consume(&mut self, token: &str) -> bool {
+        let input = self.0.trim_start();
+        let Some((word, rest)) = input.split_at_checked(token.len()) else {
+            return false;
+        };
+        if !word.eq_ignore_ascii_case(token) {
+            return false;
+        }
+        self.0 = rest;
+        true
+    }
+
+    fn expression(&mut self, depth: usize) -> Option<Predicate> {
+        let mut alternatives = Vec::new();
+        loop {
+            let mut group = vec![self.primary(depth)?];
+            while self.consume("AND") {
+                group.push(self.primary(depth)?);
+            }
+            alternatives.push(Predicate::All(group));
+            if !self.consume("OR") {
+                break;
+            }
+        }
+        Some(Predicate::Any(alternatives))
+    }
+
+    fn primary(&mut self, depth: usize) -> Option<Predicate> {
+        if depth >= MAX_PREDICATE_DEPTH {
+            return None;
+        }
+        if self.consume("NOT") {
+            return Some(Predicate::Not(Box::new(self.primary(depth + 1)?)));
+        }
+        if self.consume("(") {
+            let expr = self.expression(depth + 1)?;
+            return self.consume(")").then_some(expr);
+        }
+        let field = [
+            "process",
+            "eventMessage",
+            "composedMessage",
+            "subsystem",
+            "category",
+        ]
+        .into_iter()
+        .find(|key| self.consume(key))?;
+        let contains = self.consume("CONTAINS");
+        if !contains && !self.consume("==") {
+            return None;
+        }
+        let mut options = String::new();
+        if self.consume("[") {
+            let (flags, tail) = self.0.split_once(']')?;
+            options = flags.to_ascii_lowercase();
+            if !matches!(options.as_str(), "c" | "d" | "cd" | "dc") {
+                return None;
+            }
+            self.0 = tail;
+        }
+        let value = self.quoted()?;
+        Some(Predicate::Compare {
+            field,
+            contains,
+            options,
+            value,
+        })
+    }
+
+    fn quoted(&mut self) -> Option<String> {
+        let mut chars = self.0.trim_start().chars();
+        let quote = chars.next().filter(|c| matches!(c, '"' | '\''))?;
+        let mut value = String::new();
+        while let Some(ch) = chars.next() {
+            if ch == quote {
+                self.0 = chars.as_str();
+                return Some(value);
+            }
+            value.push(if ch == '\\' { chars.next()? } else { ch });
+        }
+        None
+    }
 }

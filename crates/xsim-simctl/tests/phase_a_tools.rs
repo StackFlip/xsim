@@ -170,7 +170,14 @@ fn command_table_exposes_new_ui_operations_and_round_trips() {
         .iter()
         .find(|p| p.name == "operation")
         .map_or_default(|p| p.enum_values.to_vec());
-    for op in ["content_size", "increase_contrast"] {
+    for op in [
+        "content_size",
+        "increase_contrast",
+        "locale",
+        "keyboard",
+        "memory_warning",
+        "orientation",
+    ] {
         assert!(ops.contains(&op), "{op} missing from table enum");
         assert!(spec.usage.contains(op));
     }
@@ -230,4 +237,85 @@ fn appctl_source_uses_verified_spis_and_drops_liverpool() {
     for token in SIZE_TOKENS {
         assert!(src.contains(&format!("\"{token}\"")), "missing `{token}`");
     }
+}
+
+#[test]
+fn phase_f_parser_rejects_invalid_options() {
+    for args in [
+        &["ui", "booted", "keyboard", "visible"][..],
+        &["ui", "booted", "keyboard", "hide", "extra"],
+        &["ui", "booted", "memory_warning", "now"],
+        &["ui", "booted", "locale", "x"],
+        &["ui", "booted", "locale", "bad/id"],
+        &[
+            "ui",
+            "booted",
+            "locale",
+            "abcdefghijklmnopqrstuvwxyz1234567",
+        ],
+        &["create", "--locale", "bad/id", "Phone", "iPhone 17e"],
+        &["create", "--locale", "--no-template", "Phone", "iPhone 17e"],
+        &["create", "--locale"],
+        &["biometric", "booted", "bad"],
+        &["biometric", "booted", "status", "--type", "iris"],
+        &["biometric", "booted", "match", "--type"],
+        &[
+            "location",
+            "booted",
+            "start",
+            "--rate",
+            "2",
+            "--interval",
+            "1",
+            "1,2",
+        ],
+        &["location", "booted", "start", "--speed"],
+        &["location", "booted", "start", "--distance", "1"],
+        &["location", "booted", "start", "--rate", "1e-320", "1,2"],
+    ] {
+        assert!(parse_simctl_args(&argv(args)).is_err(), "{args:?}");
+    }
+    for option in ["--rate", "--interval", "--speed", "--distance"] {
+        for value in ["0", "-1", "NaN", "inf", "bad"] {
+            let args = argv(&["location", "booted", "start", option, value, "1,2"]);
+            assert!(parse_simctl_args(&args).is_err(), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn biometric_and_create_have_typed_bindings() {
+    use xsim_simctl::command_table::{COMMAND_TABLE, find_by_mcp};
+    assert_eq!(COMMAND_TABLE.len(), 45);
+    let spec = find_by_rpc("sim.biometric").unwrap();
+    assert_eq!(find_by_mcp("sim_biometric"), Some(spec));
+    for op in ["enroll", "unenroll", "status", "match", "nonmatch"] {
+        let (args, _) = params_to_simctl_argv(
+            spec,
+            &json!({"device":"booted","operation":op,"type":"touch"}),
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            argv(&["biometric", "booted", op, "--type", "touch", "--json"])
+        );
+        assert!(parse_simctl_args(&args).is_ok());
+    }
+    let (args, _) = params_to_simctl_argv(
+        find_by_cli("create").unwrap(),
+        &json!({"name":"Phone","device_type":"iPhone 17e","locale":"de_DE","no_template":true}),
+    )
+    .unwrap();
+    assert_eq!(
+        args,
+        argv(&[
+            "create",
+            "--no-template",
+            "--locale",
+            "de_DE",
+            "Phone",
+            "iPhone 17e"
+        ])
+    );
+    assert!(parse_simctl_args(&args).is_ok());
 }

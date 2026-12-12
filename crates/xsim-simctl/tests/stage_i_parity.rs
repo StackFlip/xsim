@@ -395,6 +395,103 @@ fn pair_unpair_pair_activate_and_list_pairs_fixtures_parity() {
     assert!(fs::remove_dir_all(&root).is_ok());
 }
 
+// Self-signed P-256 certificate with PrintableString C=us and UTF8String CN=Xsim Test.
+const TEST_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBgzCCASqgAwIBAgIBATAKBggqhkjOPQQDAjAhMQswCQYDVQQGEwJ1czESMBAG
+A1UEAwwJWHNpbSBUZXN0MB4XDTI2MTIxMjE4MDYwNloXDTM2MTIwOTE4MDYwNlow
+ITELMAkGA1UEBhMCdXMxEjAQBgNVBAMMCVhzaW0gVGVzdDBZMBMGByqGSM49AgEG
+CCqGSM49AwEHA0IABNmwTGX4680vQxSWLo+wqzaVyR6G+rDDfcwSz+LaOLObpiKc
+Wn3g22PwqC3H0g+l2gqFbXg7JoV4wYR0nrTT2B2jUzBRMB0GA1UdDgQWBBTvk9OU
+wxc6y3z0l5hXHfz/EhSdVTAfBgNVHSMEGDAWgBTvk9OUwxc6y3z0l5hXHfz/EhSd
+VTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIBv6atpfOyidd0n5
+UbUYkf3iK3uMUSVk9m6BRBCqRqZFAiBzVDbVnT372IzNAN54/cnEt+KHSXopG52g
+q0V6085OQA==
+-----END CERTIFICATE-----
+";
+
+fn prepare_test_der(root: &Path, udid: &str) -> std::io::Result<PathBuf> {
+    let der_file = root.join("root.der");
+    let decoded = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import ssl,sys; sys.stdout.buffer.write(ssl.PEM_cert_to_DER_cert(sys.argv[1]))",
+            TEST_PEM,
+        ])
+        .output()?;
+    assert!(decoded.status.success());
+    fs::write(&der_file, decoded.stdout)?;
+    let der_arg = der_file.display().to_string();
+    assert!(!simctl_command_reads_stdin(&[
+        "keychain".to_owned(),
+        udid.to_owned(),
+        "add-root-cert".to_owned(),
+        der_arg,
+    ]));
+    assert!(simctl_command_reads_stdin(&[
+        "keychain".to_owned(),
+        udid.to_owned(),
+        "add-cert".to_owned(),
+        "-".to_owned(),
+    ]));
+
+    Ok(der_file)
+}
+
+fn check_legacy_der_staging(ctx: &SimctlContext, udid: &str) {
+    let mut input = ctx.clone();
+    let dir = device_layout(&ctx.paths, udid)
+        .data_dir
+        .join("Library/Keychains");
+    input.stdin_bytes = Some(b"\x30\x08\x02\x01\x01\x04\x03abc".to_vec());
+    let staged = run_cmd(&input, &["keychain", udid, "add-root-cert", "-"]);
+    assert_eq!(staged.exit_code, EXIT_OK);
+    assert!(staged.stderr.contains("trust store unchanged"));
+    assert!(dir.join("xsim-certs/index.json").is_file());
+    assert!(!dir.join("TrustStore.sqlite3").exists());
+    for malformed in [
+        b"\x30\x08\x30\x06\x02\x01\x01\x04\x01a".as_slice(),
+        b"\x30\x82\x01\x00\x01",
+        b"\x30\x80\x00\x00",
+    ] {
+        input.stdin_bytes = Some(malformed.to_vec());
+        assert_ne!(
+            run_cmd(&input, &["keychain", udid, "add-root-cert", "-"]).exit_code,
+            EXIT_OK
+        );
+    }
+    assert_eq!(
+        run_cmd(ctx, &["keychain", udid, "reset"]).exit_code,
+        EXIT_OK
+    );
+}
+
+fn assert_trust_store(db: &Path, der: &Path) -> std::io::Result<()> {
+    let script = r"
+import hashlib, pathlib, plistlib, sqlite3, sys
+db, cert = map(pathlib.Path, sys.argv[1:])
+assert db.stat().st_mode & 0o777 == 0o644
+con = sqlite3.connect(db)
+assert con.execute('PRAGMA index_info(isubj)').fetchone()[2] == 'subj'
+(row,) = con.execute('SELECT sha256, subj, tset, data, uuid FROM tsettings').fetchall()
+digest, subject, settings, data, uuid = row
+assert data == cert.read_bytes() and digest == hashlib.sha256(data).digest()
+assert subject.hex() == '310b30090603550406130255533112301006035504030c095873696d2054657374'
+assert settings.startswith(b'<?xml') and plistlib.loads(settings) == [] and uuid == b''
+";
+    let out = std::process::Command::new("python3")
+        .args(["-I", "-c", script])
+        .arg(db)
+        .arg(der)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
 #[test]
 fn keychain_adds_pem_der_certs_and_resets_cleanly() {
     let root = fresh_temp_dir("keychain");
@@ -417,23 +514,9 @@ fn keychain_adds_pem_der_certs_and_resets_cleanly() {
         .is_ok()
     );
 
-    let der_bytes: [u8; 10] = [0x30, 0x08, 0x02, 0x01, 0x01, 0x04, 0x03, b'a', b'b', b'c'];
-    let der_file = root.join("root.der");
-    assert!(fs::write(&der_file, der_bytes).is_ok());
+    check_legacy_der_staging(&ctx, udid);
+    let der_file = prepare_test_der(&root, udid).unwrap();
     let der_arg = der_file.display().to_string();
-    assert!(!simctl_command_reads_stdin(&[
-        "keychain".to_owned(),
-        udid.to_owned(),
-        "add-root-cert".to_owned(),
-        der_arg.clone(),
-    ]));
-    assert!(simctl_command_reads_stdin(&[
-        "keychain".to_owned(),
-        udid.to_owned(),
-        "add-cert".to_owned(),
-        "-".to_owned(),
-    ]));
-
     let add_root = run_cmd(&ctx, &["keychain", udid, "add-root-cert", &der_arg]);
     assert_eq!(add_root.exit_code, EXIT_OK, "stderr: {}", add_root.stderr);
 
@@ -457,8 +540,7 @@ fn keychain_adds_pem_der_certs_and_resets_cleanly() {
         EXIT_OK
     );
 
-    let pem_payload = "-----BEGIN CERTIFICATE-----\nMAgCAQEEAWFiYw==\n-----END CERTIFICATE-----\n";
-    ctx.stdin_bytes = Some(pem_payload.as_bytes().to_vec());
+    ctx.stdin_bytes = Some(TEST_PEM.as_bytes().to_vec());
     let add_stdin = run_cmd(&ctx, &["keychain", udid, "add-cert", "-"]);
     assert_eq!(add_stdin.exit_code, EXIT_OK, "stderr: {}", add_stdin.stderr);
 
@@ -467,6 +549,11 @@ fn keychain_adds_pem_der_certs_and_resets_cleanly() {
         .join("Library/Keychains/xsim-certs");
     assert!(certs_dir.join("extra-roots.pem").is_file());
     assert!(certs_dir.join("extra-certs.pem").is_file());
+    assert!(certs_dir.join("index.json").is_file());
+    let db = certs_dir.with_file_name("TrustStore.sqlite3");
+    assert_trust_store(&db, &der_file).unwrap();
+    let keychain = certs_dir.with_file_name("keychain-2.db");
+    fs::write(&keychain, b"fixture").unwrap();
 
     ctx.stdin_bytes = None;
     assert_eq!(
@@ -474,6 +561,8 @@ fn keychain_adds_pem_der_certs_and_resets_cleanly() {
         EXIT_OK
     );
     assert!(!certs_dir.exists());
+    assert!(!db.exists());
+    assert!(!keychain.exists());
     assert!(fs::remove_dir_all(&root).is_ok());
 }
 

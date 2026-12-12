@@ -60,6 +60,22 @@ fn seed_device(root: &Path, udid: &str, name: &str) {
     assert!(save_device_set(&paths, &set).is_ok());
 }
 
+fn assert_discovered(schema: &Value, key: &str, name: &str) {
+    let entries = schema
+        .get(key)
+        .and_then(Value::as_array)
+        .map_or_default(Vec::as_slice);
+    assert_eq!(
+        entries.len(),
+        xsim_simctl::command_table::COMMAND_TABLE.len()
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|item| item.get("name").and_then(Value::as_str) == Some(name))
+    );
+}
+
 fn parse_lines(raw: &str) -> Vec<Value> {
     raw.lines()
         .filter(|l| !l.trim().is_empty())
@@ -79,11 +95,7 @@ fn rpc_schema_list_and_xtoolbox_v1_plus_jsonrpc2_stdio_roundtrip() {
     assert_eq!(list_out.stderr, "");
     let disc: Value = serde_json::from_str(&list_out.stdout).unwrap_or(Value::Null);
     assert_eq!(disc.get("protocol").and_then(Value::as_i64), Some(1));
-    assert!(
-        disc.get("methods")
-            .and_then(Value::as_array)
-            .is_some_and(|m| m.len() >= 25)
-    );
+    assert_discovered(&disc, "methods", "sim.biometric");
 
     let reqs = build_sample_rpc_requests(udid);
     let mut stdin_text = String::new();
@@ -100,7 +112,18 @@ fn rpc_schema_list_and_xtoolbox_v1_plus_jsonrpc2_stdio_roundtrip() {
 }
 
 fn build_sample_rpc_requests(udid: &str) -> Vec<Value> {
-    let pem = "-----BEGIN CERTIFICATE-----\nMAgCAQEEAWFiYw==\n-----END CERTIFICATE-----\n";
+    let pem = "-----BEGIN CERTIFICATE-----
+MIIBgzCCASqgAwIBAgIBATAKBggqhkjOPQQDAjAhMQswCQYDVQQGEwJ1czESMBAG
+A1UEAwwJWHNpbSBUZXN0MB4XDTI2MTIxMjE4MDYwNloXDTM2MTIwOTE4MDYwNlow
+ITELMAkGA1UEBhMCdXMxEjAQBgNVBAMMCVhzaW0gVGVzdDBZMBMGByqGSM49AgEG
+CCqGSM49AwEHA0IABNmwTGX4680vQxSWLo+wqzaVyR6G+rDDfcwSz+LaOLObpiKc
+Wn3g22PwqC3H0g+l2gqFbXg7JoV4wYR0nrTT2B2jUzBRMB0GA1UdDgQWBBTvk9OU
+wxc6y3z0l5hXHfz/EhSdVTAfBgNVHSMEGDAWgBTvk9OUwxc6y3z0l5hXHfz/EhSd
+VTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIBv6atpfOyidd0n5
+UbUYkf3iK3uMUSVk9m6BRBCqRqZFAiBzVDbVnT372IzNAN54/cnEt+KHSXopG52g
+q0V6085OQA==
+-----END CERTIFICATE-----
+";
     vec![
         json!({"protocol": 1, "id": 1, "method": "rpc.ping"}),
         json!({"protocol": 1, "id": 2, "method": "sim.devices", "params": {}}),
@@ -235,12 +258,7 @@ fn mcp_stdio_protocol_tools_list_and_call_roundtrip() {
     let tools_out = run_cli(&["mcp".to_owned(), "--tools".to_owned()], &env);
     assert_eq!(tools_out.exit_code, 0);
     let tools_json: Value = serde_json::from_str(&tools_out.stdout).unwrap_or(Value::Null);
-    assert!(
-        tools_json
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|t| t.len() >= 25)
-    );
+    assert_discovered(&tools_json, "tools", "sim_biometric");
 
     let msgs = [
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),

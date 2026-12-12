@@ -20,7 +20,7 @@ use xsim_serve::ingest::{
 use xsim_serve::server::ServeHandle;
 use xsim_simctl::execute::{SimctlContext, execute_simctl};
 use xsim_simctl::session::screenshot_device;
-use xsim_simctl::store::DeviceSet;
+use xsim_simctl::store::{DeviceSet, device_layout};
 use xsim_simctl::{
     EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_OK, SimctlCommand, parse_simctl_args,
 };
@@ -240,6 +240,7 @@ fn full_offline_device_and_app_lifecycle_enforces_apple_exit_codes() {
             device_type: "iPhone 17e".to_owned(),
             runtime: None,
             no_template: false,
+            locale: None,
         },
         &ctx,
     );
@@ -364,6 +365,28 @@ fn captures_live_png_screenshot_from_xsim_serve() {
     assert!(fs::remove_dir_all(root).is_ok());
 }
 
+fn read_mock_request(conn: &mut UnixStream, path: &Path) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Read};
+    conn.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut reader = BufReader::new(conn);
+    let mut header = String::new();
+    while !header.ends_with("\r\n\r\n") {
+        if reader.read_line(&mut header)? == 0 {
+            return Ok(());
+        }
+    }
+    if header.starts_with("POST ") {
+        let len = header
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: ")?.parse::<usize>().ok())
+            .unwrap_or_default();
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body)?;
+        fs::write(path, [header.as_bytes(), &body].concat())?;
+    }
+    Ok(())
+}
+
 fn spawn_mock_serve_listener(
     serve_sock: &Path,
 ) -> Option<(
@@ -377,12 +400,12 @@ fn spawn_mock_serve_listener(
     listener.set_nonblocking(true).ok()?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
+    let request = serve_sock.with_file_name("orientation.request");
     let handle = thread::spawn(move || {
         while !stop_bg.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut conn, _)) => {
-                    let mut buf = [0_u8; 256];
-                    drop(std::io::Read::read(&mut conn, &mut buf));
+                    assert!(read_mock_request(&mut conn, &request).is_ok());
                     let body = r#"{"ok":true,"frames_received":3,"input_connected":true}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -485,4 +508,350 @@ fn standby_and_fast_resume_work_without_runtimes_dir() {
     stop.store(true, Ordering::Relaxed);
     assert!(srv_thread.join().is_ok());
     assert!(fs::remove_dir_all(root).is_ok());
+}
+
+fn run(ctx: &SimctlContext, args: &[&str]) -> xsim_simctl::execute::SimctlOutcome {
+    let tokens = args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+    match parse_simctl_args(&tokens) {
+        Ok(cmd) => execute_simctl(&cmd, ctx),
+        Err(err) => xsim_simctl::execute::SimctlOutcome {
+            exit_code: -1,
+            stderr: err.to_string(),
+            stdout: String::new(),
+            raw_stdout: None,
+        },
+    }
+}
+
+#[test]
+fn create_and_shutdown_locale_preserve_other_preferences() {
+    let root = unique_root("locale");
+    let ctx = setup_fake_runtime(&root);
+    let created = run(
+        &ctx,
+        &[
+            "create",
+            "--locale",
+            "fr-CA",
+            "--no-template",
+            "Phone",
+            "iPhone 17e",
+        ],
+    );
+    assert_eq!(created.exit_code, 0, "{}", created.stderr);
+    let id = created.stdout.trim();
+    let path = device_layout(&ctx.paths, id)
+        .data_dir
+        .join("Library/Preferences/.GlobalPreferences.plist");
+    let query = || run(&ctx, &["ui", id, "locale"]);
+    assert_eq!(query().stdout, "fr_CA\n");
+    let mut prefs: plist::Dictionary = plist::from_file(&path).unwrap();
+    assert_eq!(
+        prefs["AppleLanguages"].as_array().unwrap(),
+        &[plist::Value::from("fr-CA"), plist::Value::from("en-US")]
+    );
+    prefs.remove("AppleLocale");
+    prefs.insert("Keep".to_owned(), true.into());
+    plist::to_file_xml(&path, &prefs).unwrap();
+    assert_eq!(query().stdout, "fr_CA\n");
+    assert_eq!(run(&ctx, &["ui", id, "locale", "en_US"]).exit_code, 0);
+    let saved: plist::Dictionary = plist::from_file(&path).unwrap();
+    assert_eq!(saved["Keep"].as_boolean(), Some(true));
+    assert_eq!(
+        saved["AppleLanguages"].as_array().unwrap(),
+        &[plist::Value::from("en-US")]
+    );
+    assert_eq!(query().stdout, "en_US\n");
+    fs::write(&path, b"broken").unwrap();
+    assert_ne!(run(&ctx, &["ui", id, "locale", "fr_FR"]).exit_code, 0);
+    assert_eq!(fs::read(&path).unwrap(), b"broken");
+    fs::remove_file(path).unwrap();
+    assert_eq!(query().stdout, "en_US\n");
+    for args in [
+        ["ui", id, "keyboard"],
+        ["ui", id, "memory_warning"],
+        ["biometric", id, "status"],
+    ] {
+        assert_eq!(run(&ctx, &args).exit_code, EXIT_INVALID_STATE);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn predicates_match_fields_in_nested_reports_and_skip_symlinks() {
+    let root = unique_root("logs");
+    let ctx = setup_fake_runtime(&root);
+    seed_fixed_udid_device(&ctx);
+    let layout = device_layout(&ctx.paths, SAMPLE_UDID);
+    let reports = layout.data_dir.join("Library/Logs/DiagnosticReports");
+    let deep = reports.join("a/b/c/d/e/f/g/h");
+    fs::create_dir_all(deep.join("too-deep")).unwrap();
+    fs::create_dir_all(&layout.logs_dir).unwrap();
+    let line = r#"{"process":"Health","eventMessage":"Café ready","subsystem":"com.demo","category":"app"}"#;
+    fs::write(deep.join("nested.ips"), line).unwrap();
+    fs::write(deep.join("too-deep/skip.ips"), line).unwrap();
+    fs::write(root.join("skip.log"), line).unwrap();
+    std::os::unix::fs::symlink(root.join("skip.log"), reports.join("link")).unwrap();
+    std::os::unix::fs::symlink(&root, reports.join("loop")).unwrap();
+    fs::write(
+        layout.logs_dir.join("session.log"),
+        concat!(
+            "{\"process\":\"Other\",\"eventMessage\":\"Health\",\"category\":\"excluded\"}\n",
+            "{\"process\":\"Demo\",\"composedMessage\":\"started\"}\n",
+            "2026-01-01 SpringBoard[12:34] [com.example:ui] changed\n"
+        ),
+    )
+    .unwrap();
+    let show = |pred| run(&ctx, &["log", SAMPLE_UDID, "show", "--predicate", pred]);
+    let expected = format!("[nested.ips] {line}\n");
+    for pred in [
+        r#"process == "Health""#,
+        r#"process CONTAINS[cd] "eAL" AND eventMessage CONTAINS[cd] "CAFE""#,
+        r#"(subsystem == "com.demo" OR category == "excluded") AND NOT (process == "Other")"#,
+        r#"category == "app" OR process == "Other" AND category == "app""#,
+        "ReAdY",
+    ] {
+        assert_eq!(show(pred).stdout, expected, "{pred}");
+    }
+    assert_eq!(
+        show(r#"process == "SpringBoard" AND category == "ui""#)
+            .stdout
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(
+        show(r#"composedMessage CONTAINS[cd] "START""#)
+            .stdout
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(
+        show(r#"process == "Health" AND ("#).exit_code,
+        xsim_simctl::EXIT_USAGE
+    );
+    let streamed = run(
+        &ctx,
+        &[
+            "log",
+            SAMPLE_UDID,
+            "stream",
+            "--timeout",
+            "1",
+            "--predicate",
+            r#"eventMessage CONTAINS[cd] "ready""#,
+        ],
+    );
+    assert_eq!(streamed.stdout, expected);
+    fs::remove_dir_all(root).unwrap();
+}
+
+const MOCK_ENGINE: &str = r"#!/usr/bin/python3
+import pathlib, sys
+out, err, binary = map(pathlib.Path,sys.argv[15:18])
+args = sys.argv[18:sys.argv.index('--')]
+assert binary.name == 'xsim-appctl'
+cmd = ' '.join(args)
+calls = out.parent / 'calls'
+with calls.open('a') as log:
+    print(cmd,file=log)
+if cmd == 'openurl App-prefs:':
+    if calls.read_text().count(cmd) < 3:
+        err.write_text('FBSOpenApplicationServiceErrorDomain Code=3 ProcessExited')
+        sys.exit(1)
+elif cmd == 'openurl bad:test':
+    err.write_text('FBSOpenApplicationServiceErrorDomain Code=30')
+    sys.exit(7)
+elif cmd.startswith('keychain-add-root '):
+    assert args[1].startswith('/Volumes/SystemRoot/') and '/staging/' in args[1]
+    assert (out.parent.parent / 'staging' / pathlib.Path(args[1]).name).read_bytes().startswith(b'0')
+out.write_text({
+    'ui-keyboard get':'shown', 'ui-keyboard toggle':'hidden',
+    'ui-locale get':'it_IT', 'biometric status auto':'unenrolled',
+    'biometric status face':'enrolled'
+}.get(cmd,'ignored') + '\n')
+";
+
+fn prepare_mock_session(ctx: &SimctlContext, root: &Path) -> std::io::Result<PathBuf> {
+    seed_fixed_udid_device(ctx);
+    let bridge = ctx.paths.runtimes_dir.join("ios-26.5/bridges");
+    fs::create_dir_all(&bridge)?;
+    fs::write(bridge.join("xsim-appctl"), b"mock")?;
+    let freeze = root.join("freeze");
+    fs::write(&freeze, "0\n")?;
+    seed_fastpath_session(ctx, root, &freeze);
+    let layout = device_layout(&ctx.paths, SAMPLE_UDID);
+    fs::create_dir_all(&layout.logs_dir)?;
+    let spawn = serde_json::json!({
+        "sim_label":"test","overlay_darwin":"/overlay","helpers_darwin":"/helpers",
+        "liblaunch_sim":"/liblaunch","data_darwin":"/data","logs_darwin":layout.logs_dir,"env":{}
+    });
+    fs::write(layout.session_dir.join("spawn-env.json"), spawn.to_string())?;
+    Ok(layout.logs_dir.join("calls"))
+}
+
+// Isolate the mock engine PATH from parallel tests and the user's container engine.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Read the private child test marker at the process boundary"
+)]
+fn booted_guest_commands_and_url_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(root) = std::env::var_os("XSIM_PHASE_F_MOCK_CHILD") {
+        check_guest_calls(Path::new(&root)).unwrap();
+        return;
+    }
+    let root = unique_root("mock");
+    fs::create_dir_all(&root).unwrap();
+    let engine = root.join("podman");
+    fs::write(&engine, MOCK_ENGINE).unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "booted_guest_commands_and_url_retry",
+            "--nocapture",
+        ])
+        .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+        .env("XSIM_PHASE_F_MOCK_CHILD", &root)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+fn check_guest_calls(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let ctx = setup_fake_runtime(root);
+    let calls = prepare_mock_session(&ctx, root)?;
+    let (stop, server) =
+        spawn_mock_serve_listener(&root.join("serve.sock")).ok_or("mock listener")?;
+    let check = |args: &[&str], stdout: &str| {
+        let outcome = run(&ctx, args);
+        assert_eq!(outcome.exit_code, 0, "{args:?} {}", outcome.stderr);
+        assert_eq!(outcome.stdout, stdout, "{args:?}");
+    };
+    check_ui_and_sensors(&ctx, root, check)?;
+    for url in [
+        "App-prefs:",
+        "prefs:",
+        "app-settings:",
+        "http://example.org",
+        "https://example.org",
+    ] {
+        check(&["openurl", "booted", url], "");
+    }
+    assert_eq!(run(&ctx, &["openurl", "booted", "bad:test"]).exit_code, 7);
+    check_live_certs(&ctx);
+    check(&["keychain", "booted", "reset"], "");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(server.join().is_ok());
+    let log = fs::read_to_string(calls)?;
+    assert_eq!(log.matches("keychain-add-root ").count(), 2);
+    assert_eq!(log.matches("openurl App-prefs:").count(), 3);
+    assert_eq!(log.matches("openurl bad:test").count(), 1);
+    for expected in [
+        "ui-memory-warning",
+        "ui-keyboard show",
+        "ui-keyboard hide",
+        "ui-locale it-IT",
+        "ui-locale get",
+        "rotate landscape-left",
+        "keychain-reset",
+        "biometric match touch",
+        "biometric nonmatch auto",
+        "location-start --interval 0.25 --speed 1.5 --distance 10 -1 2 3 4",
+        "location-start --interval 2 1 2",
+    ] {
+        assert!(
+            log.lines().any(|cmd| cmd == expected),
+            "{expected} absent from {log}"
+        );
+    }
+    Ok(())
+}
+
+fn check_ui_and_sensors(
+    ctx: &SimctlContext,
+    root: &Path,
+    check: impl Fn(&[&str], &str),
+) -> Result<(), Box<dyn std::error::Error>> {
+    check(&["ui", "booted", "keyboard"], "shown\n");
+    check(&["ui", "booted", "keyboard", "toggle"], "hidden\n");
+    check(&["ui", "booted", "keyboard", "show"], "");
+    check(&["ui", "booted", "keyboard", "hide"], "");
+    check(&["ui", "booted", "memory_warning"], "");
+    check(&["ui", "booted", "orientation", "landscape-left"], "");
+    let request = fs::read_to_string(root.join("orientation.request"))?;
+    assert!(request.starts_with("POST /control/orientation?state_only=1 HTTP/1.1"));
+    assert!(request.ends_with("\r\n\r\nlandscape-left"));
+    check(&["ui", "booted", "locale", "it-IT"], "");
+    let path = device_layout(&ctx.paths, SAMPLE_UDID)
+        .data_dir
+        .join("Library/Preferences/.GlobalPreferences.plist");
+    let prefs: plist::Dictionary = plist::from_file(path)?;
+    assert_eq!(
+        prefs.get("AppleLocale").and_then(plist::Value::as_string),
+        Some("it_IT")
+    );
+    check(&["ui", "booted", "locale"], "it_IT\n");
+    check(&["biometric", "booted", "status"], "unenrolled\n");
+    check(
+        &["biometric", "booted", "status", "-j", "--type", "face"],
+        "{\"enrolled\":true}\n",
+    );
+    check(
+        &["biometric", "booted", "match", "--type", "touch", "--json"],
+        "{\"ok\":true}\n",
+    );
+    check(&["biometric", "booted", "nonmatch"], "");
+    check(
+        &[
+            "location",
+            "booted",
+            "start",
+            "--rate",
+            "4",
+            "--distance",
+            "10",
+            "--speed",
+            "1.5",
+            "-1,2",
+            "3,4",
+        ],
+        "",
+    );
+    check(
+        &["location", "booted", "start", "--interval", "2", "1,2"],
+        "",
+    );
+    Ok(())
+}
+
+fn check_live_certs(ctx: &SimctlContext) {
+    const PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBgzCCASqgAwIBAgIBATAKBggqhkjOPQQDAjAhMQswCQYDVQQGEwJ1czESMBAG
+A1UEAwwJWHNpbSBUZXN0MB4XDTI2MTIxMjE4MDYwNloXDTM2MTIwOTE4MDYwNlow
+ITELMAkGA1UEBhMCdXMxEjAQBgNVBAMMCVhzaW0gVGVzdDBZMBMGByqGSM49AgEG
+CCqGSM49AwEHA0IABNmwTGX4680vQxSWLo+wqzaVyR6G+rDDfcwSz+LaOLObpiKc
+Wn3g22PwqC3H0g+l2gqFbXg7JoV4wYR0nrTT2B2jUzBRMB0GA1UdDgQWBBTvk9OU
+wxc6y3z0l5hXHfz/EhSdVTAfBgNVHSMEGDAWgBTvk9OUwxc6y3z0l5hXHfz/EhSd
+VTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIBv6atpfOyidd0n5
+UbUYkf3iK3uMUSVk9m6BRBCqRqZFAiBzVDbVnT372IzNAN54/cnEt+KHSXopG52g
+q0V6085OQA==
+-----END CERTIFICATE-----
+";
+    let mut live = ctx.clone();
+    live.stdin_bytes = Some(PEM.repeat(2).into_bytes());
+    let out = run(&live, &["keychain", "booted", "add-root-cert", "-"]);
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let stage = device_layout(&ctx.paths, SAMPLE_UDID)
+        .session_dir
+        .join("staging");
+    assert!(fs::read_dir(stage).is_ok_and(|mut entries| entries.next().is_none()));
 }
