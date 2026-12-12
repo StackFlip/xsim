@@ -11,7 +11,6 @@ import sys
 import tempfile
 import time
 import unittest
-import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
@@ -212,7 +211,7 @@ case "$4" in
     test "$SIMCTL_CHILD_DYLD_FRAMEWORK_PATH" = "$SIMCTL_CHILD_B/Frameworks:${lib%/usr/lib}/Frameworks"
     test "$SIMCTL_CHILD_DYLD_INSERT_LIBRARIES" = "$lib/XsimXCUITestBridge.dylib:$lib/libXCTestBundleInject.dylib"
     test "$(cat "$base/xsim-devtools/usr/lib/XsimXCUITestBridge.dylib")" = bridge
-    echo "$SIMCTL_CHILD_XCTestSessionIdentifier" > "$XSIM_STATE_DIR/uuid"
+    test -z "${SIMCTL_CHILD_XCTestSessionIdentifier:-}"
     cp "$base/xsim-tests/$(basename "$SIMCTL_CHILD_XCTestConfigurationFilePath")" "$XSIM_STATE_DIR/archive"
     echo "Test Case '-[UI launch]' passed (0.01 seconds)."
     ;;
@@ -243,7 +242,7 @@ esac
             self.assertTrue(obj[1]["initializeForUITesting"])
             self.assertEqual(obj[obj[1]["targetApplicationPath"].data], str(xctest_runner.TESTS / "App.app"))
             session = obj[obj[1]["sessionIdentifier"].data]
-            self.assertEqual(session["NS.uuidbytes"], uuid.UUID((root / "uuid").read_text().strip()).bytes)
+            self.assertEqual(len(session["NS.uuidbytes"]), 16)
             url = obj[obj[1]["testBundleURL"].data]
             self.assertEqual(
                 obj[url["NS.relative"].data], (xctest_runner.TESTS / "Runner.app/PlugIns/UI.xctest").as_uri()
@@ -651,6 +650,7 @@ case "$2" in
     test -f "$base/xsim-tests/output/host.stdout.log"
     expected="/Volumes/SystemRoot/var/lib/xsim/session/device/data/Containers"
     test "$SIMCTL_CHILD_XCInjectBundleInto" = "$expected/Bundle/Application/U1/Host.app/Host"
+    test -z "${SIMCTL_CHILD_XCTestSessionIdentifier:-}"
     echo "Test Case '-[HostSuite testAppHost]' passed (0.04 seconds)." > "$base/xsim-tests/output/host.stderr.log"
     ;;
   *) exit 2 ;;

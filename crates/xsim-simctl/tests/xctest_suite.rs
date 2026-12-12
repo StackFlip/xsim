@@ -943,7 +943,7 @@ test "$SIMCTL_CHILD_DYLD_FRAMEWORK_PATH" = "$(dirname "$4")/Frameworks:${lib%/us
 test -d "$base/xsim-tests/External.xctest"
 test "$(cat "$base/xsim-devtools/usr/lib/XsimXCUITestBridge.dylib")" = bridge
 cp "$base/xsim-tests/session.xctestconfiguration" archive
-echo "$SIMCTL_CHILD_XCTestSessionIdentifier" > uuid
+test -z "${SIMCTL_CHILD_XCTestSessionIdentifier:-}"
 echo "Test Case '-[UI launch]' passed (0.1 seconds)."
 "#;
 
@@ -1027,13 +1027,7 @@ fn check_ui_archive(dir: &Path) {
             .ends_with("/xsim-tests/External.xctest")
     );
     let session = deref(&cfg["sessionIdentifier"]).as_dictionary().unwrap();
-    let hex = fs::read_to_string(dir.join("uuid"))
-        .unwrap()
-        .replace('-', "");
-    assert_eq!(
-        session["NS.uuidbytes"].as_data().unwrap(),
-        u128::from_str_radix(hex.trim(), 16).unwrap().to_be_bytes()
-    );
+    assert_eq!(session["NS.uuidbytes"].as_data().map(<[u8]>::len), Some(16));
 }
 
 #[test]
@@ -1148,6 +1142,7 @@ case "$2" in
     test "$(stat -c %a "$base/xsim-tests/output/host.stdout.log")" = "666"
     test "$SIMCTL_CHILD_XCInjectBundleInto" = "/Volumes/SystemRoot/var/lib/xsim/session/device/data/Containers/Bundle/Application/UUID-1/Host.app/Host"
     test "$SIMCTL_CHILD_DYLD_INSERT_LIBRARIES" = "/Volumes/SystemRoot/var/lib/xsim/session/device/data/tmp/xsim-devtools/usr/lib/libXCTestBundleInject.dylib"
+    test -z "${SIMCTL_CHILD_XCTestSessionIdentifier:-}"
     echo "Test Case '-[HostSuite testAppHost]' passed (0.04 seconds)." > "$base/xsim-tests/output/host.stderr.log"
     exit 0
     ;;

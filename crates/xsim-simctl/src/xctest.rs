@@ -1592,12 +1592,14 @@ fn hosted_command(
     if installed_host.is_none() {
         cmd.arg(&binary);
     }
+    // Leave XCTestSessionIdentifier unset in env so XCTestDriver loads
+    // XCTestConfigurationFilePath directly with reportResultsToIDE = false instead
+    // of requiring an IDE testmanagerd XPC session.
     cmd.args(&target.command_line_args)
         .env(
             "SIMCTL_CHILD_XCTestConfigurationFilePath",
             format!("{GUEST_TMP}/{dest}"),
         )
-        .env("SIMCTL_CHILD_XCTestSessionIdentifier", session)
         .env("SIMCTL_CHILD_IDEInjectionDisableCheckForMainThread", "YES")
         .env("SIMCTL_CHILD_XCInjectBundleInto", binary)
         .env(

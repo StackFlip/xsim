@@ -390,9 +390,10 @@ def _guest_command(
             xctest_configuration(target.target_name, guest_bundle, only, skip, ui_guest, ui_id, session, ui=ui)
         )
         copies.append((config, TESTS / config.name))
+        # Leave XCTestSessionIdentifier unset in env so XCTestDriver loads
+        # XCTestConfigurationFilePath directly with reportResultsToIDE = False.
         env.update(
             SIMCTL_CHILD_XCTestConfigurationFilePath=str(TESTS / config.name),
-            SIMCTL_CHILD_XCTestSessionIdentifier=str(session).upper(),
             SIMCTL_CHILD_IDEInjectionDisableCheckForMainThread="YES",
             SIMCTL_CHILD_XCInjectBundleInto=str(binary),
         )
