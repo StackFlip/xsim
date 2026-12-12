@@ -1593,7 +1593,7 @@ mod tests {
         PreparedRuntimeManifest {
             schema: "xsim-prepared-runtime-v1".to_owned(),
             engine: "podman".to_owned(),
-            image: "localhost/xsim-runtime:wave6.28".to_owned(),
+            image: "localhost/xsim-runtime:wave6.29".to_owned(),
             runtime_root: PathBuf::from("/tmp/rt"),
             runtime_version: "26.5".to_owned(),
             runtime_build: "23F77".to_owned(),

@@ -1,7 +1,7 @@
 # Exact pinned StackFlip upstream forks (synced through Wave 6.28 + Stage H M2 folding, arm64-support & -O2).
 # Never reference private lab clones or local cache paths from xsim code.
 schema_version = 1
-milestone = "xsim-wave6.28"
+milestone = "xsim-wave6.29"
 
 [[forks]]
 name = "darling"

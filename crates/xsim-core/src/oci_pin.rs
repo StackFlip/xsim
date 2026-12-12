@@ -114,7 +114,7 @@ mod tests {
         let forks = ForkManifest::parse_toml(CHECKED_IN_FORKS).unwrap();
         assert_eq!(oci.schema_version, 1);
         assert_eq!(oci.milestone, forks.milestone);
-        assert_eq!(oci.local_tag, "localhost/xsim-runtime:wave6.28");
+        assert_eq!(oci.local_tag, "localhost/xsim-runtime:wave6.29");
         assert!(
             oci.pinned_ref()
                 .starts_with("ghcr.io/stackflip/xsim-runtime@sha256:")

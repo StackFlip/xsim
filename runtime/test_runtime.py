@@ -1439,7 +1439,7 @@ class RuntimeUnitTests(unittest.TestCase):
             (src / "toolchain-cache/toolchain-receipt.json").write_text(
                 json.dumps(
                     {
-                        "image": "localhost/xsim-runtime:wave6.28",
+                        "image": "localhost/xsim-runtime:wave6.29",
                         "sysroot": str(src / "toolchain-cache/darling-sysroot"),
                         "sim_system": str(src / "toolchain-cache/sim-system"),
                     }
@@ -1448,7 +1448,7 @@ class RuntimeUnitTests(unittest.TestCase):
             src_manifest = {
                 "schema": "xsim-prepared-runtime-v1",
                 "engine": "podman",
-                "image": "localhost/xsim-runtime:wave6.28",
+                "image": "localhost/xsim-runtime:wave6.29",
                 "runtime_root": str(rr),
                 "runtime_version": "26.5",
                 "runtime_build": "23F77",

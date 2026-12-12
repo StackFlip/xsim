@@ -2,7 +2,7 @@
 
 - **Milestone:** `Stage H (M2 Folding, Multi-Arch OCI & Portability Sync) atop Stage 4.4`
 - **Tested Live Binary:** Extracted `xsim` from release host tarball `xsim-0.1.0-dev-linux-x86_64.tar.gz` (`version = 0.1.0-dev`, `milestone = xsim-wave6.27e`)
-- **Pinned OCI Runtime Digest:** [`pins/oci.toml`](../pins/oci.toml) (`localhost/xsim-runtime:wave6.28`, `ghcr.io/stackflip/xsim-runtime@sha256:808d1b87ec39de270dcfad42aea316e578e1c530ef7fae209fa2c12f1aa44d97`, `image_id = 5d1ec48ce81457f197170a52658b51b32fa54b0ad564885d99c200fdce756225`; Stage 4.4 4-cell FS receipts below ran on `localhost/xsim-runtime:wave6.27e` `48b4b90b2b6642ea0f4fe5d5195bdc1c2ace95c168096d276d22bc89ad6487a6`)
+- **Pinned OCI Runtime Digest:** [`pins/oci.toml`](../pins/oci.toml) (`localhost/xsim-runtime:wave6.29`, `ghcr.io/stackflip/xsim-runtime@sha256:80901351051844444651529a8cc537a21f4d3a426baa430bb36741d698b03898`, `image_id = d9b32b943b8f2266feea5c6f163a6c95f7a87f971d00b63c899bc594bade83d5`; Stage 4.4 4-cell FS receipts below ran on `localhost/xsim-runtime:wave6.27e` `48b4b90b2b6642ea0f4fe5d5195bdc1c2ace95c168096d276d22bc89ad6487a6`)
 - **Runner:** [`runtime/run_multifs_matrix.py`](../runtime/run_multifs_matrix.py) (`schema = xsim-multifs-portability-v1`, GPU backend `hardware`, sample app `kingfisher` / `dev.stackflip.corpus.kingfisher`)
 
 ## Live 4-Cell Verification Matrix (`all_passed: true`)

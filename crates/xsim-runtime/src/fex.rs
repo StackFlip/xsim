@@ -339,7 +339,7 @@ mod tests {
         let mut spec = FexLauncherSpec {
             fex_interpreter_path: PathBuf::from("/usr/bin/FEXInterpreter"),
             guest_rootfs_dir: PathBuf::from("/var/lib/xsim/fex-rootfs"),
-            oci_image: "localhost/xsim-runtime:wave6.28".to_owned(),
+            oci_image: "localhost/xsim-runtime:wave6.29".to_owned(),
             container_engine: "podman".to_owned(),
             half_barrier_tso: true,
             pre_reserve_commpage: false,
@@ -385,7 +385,7 @@ mod tests {
         let base = FexLauncherSpec {
             fex_interpreter_path: PathBuf::from("/usr/bin/FEXInterpreter"),
             guest_rootfs_dir: PathBuf::from("/var/lib/xsim/fex-rootfs"),
-            oci_image: "localhost/xsim-runtime:wave6.28".to_owned(),
+            oci_image: "localhost/xsim-runtime:wave6.29".to_owned(),
             container_engine: "podman".to_owned(),
             half_barrier_tso: true,
             pre_reserve_commpage: true,

@@ -156,7 +156,7 @@ def _remove_dir_with_engine(path: Path, engine: str) -> None:
                     "0:0",
                     "-v",
                     f"{path}:/xsim-clean:rw",
-                    "localhost/xsim-runtime:wave6.28",
+                    "localhost/xsim-runtime:wave6.29",
                     "find",
                     "/xsim-clean",
                     "-mindepth",
