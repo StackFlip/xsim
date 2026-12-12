@@ -430,8 +430,8 @@ def cmd_package_gpl_source(args: argparse.Namespace) -> int:
     return 0
 
 
-def _read_oci_archive_config_digest_and_layers(archive_path: Path) -> tuple[str, list[str]]:
-    """Inspect config blob JSON from a Podman `oci-archive` tar to verify rootfs layer diff_ids."""
+def _read_oci_archive_metadata(archive_path: Path) -> tuple[str, list[str], list[str]]:
+    """Read the config digest, uncompressed diff IDs, and ordered layer media types in one pass."""
     with tarfile.open(archive_path, "r") as tf:
         index_member = tf.extractfile("index.json")
         if index_member is None:
@@ -443,14 +443,21 @@ def _read_oci_archive_config_digest_and_layers(archive_path: Path) -> tuple[str,
         if manifest_member is None:
             raise RuntimeError(f"OCI archive {archive_path} missing manifest blob {manifest_blob_name}")
         manifest_doc = json.loads(manifest_member.read().decode("utf-8"))
+        layer_media_types = [str(layer["mediaType"]) for layer in manifest_doc.get("layers", [])]
         config_digest = str(manifest_doc["config"]["digest"])
         config_blob_name = "blobs/" + config_digest.replace(":", "/", 1)
         config_member = tf.extractfile(config_blob_name)
         if config_member is None:
             raise RuntimeError(f"OCI archive {archive_path} missing config blob {config_blob_name}")
         config_doc = json.loads(config_member.read().decode("utf-8"))
-        layers = [str(x) for x in config_doc.get("rootfs", {}).get("diff_ids", [])]
-        return config_digest, layers
+        diff_ids = [str(x) for x in config_doc.get("rootfs", {}).get("diff_ids", [])]
+        return config_digest, diff_ids, layer_media_types
+
+
+def _read_oci_archive_config_digest_and_layers(archive_path: Path) -> tuple[str, list[str]]:
+    """Return the image identity and rootfs diff IDs independent of layer compression."""
+    config_digest, diff_ids, _ = _read_oci_archive_metadata(archive_path)
+    return config_digest, diff_ids
 
 
 def _load_podman_image_into_docker(local_tag: str, archive_diff_ids: list[str]) -> str:
@@ -522,9 +529,14 @@ def cmd_export_oci(args: argparse.Namespace) -> int:
     archive_path = out_dir / archive_name
     if archive_path.exists():
         archive_path.unlink()
-    run_checked(["podman", "save", "--format", "oci-archive", "-o", str(archive_path), local_tag])
+    compression = args.compression
+    if compression == "zstd":
+        destination = f"oci-archive:{archive_path}:{local_tag}"
+        run_checked(["podman", "push", "--compression-format", "zstd", "--force-compression", local_tag, destination])
+    else:
+        run_checked(["podman", "save", "--format", "oci-archive", "-o", str(archive_path), local_tag])
 
-    config_digest, archive_diff_ids = _read_oci_archive_config_digest_and_layers(archive_path)
+    config_digest, archive_diff_ids, layer_media_types = _read_oci_archive_metadata(archive_path)
     docker_loaded_id = _load_podman_image_into_docker(local_tag, archive_diff_ids) if args.load_docker else None
 
     receipt = {
@@ -536,6 +548,8 @@ def cmd_export_oci(args: argparse.Namespace) -> int:
         "image_id": pinned_id,
         "config_digest": config_digest,
         "rootfs_diff_ids": archive_diff_ids,
+        "compression": compression,
+        "layer_media_types": layer_media_types,
         "archive_filename": archive_name,
         "sha256": sha256_file(archive_path),
         "bytes": archive_path.stat().st_size,
@@ -800,6 +814,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_oci = sub.add_parser("export-oci")
     p_oci.add_argument("--out-dir", type=Path, required=True)
+    p_oci.add_argument("--compression", choices=("gzip", "zstd"), default="gzip")
     p_oci.add_argument("--load-docker", action="store_true")
 
     p_bm = sub.add_parser("build-manifest")

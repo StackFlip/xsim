@@ -3,7 +3,9 @@ FROM ubuntu:24.04
 ARG DEBIAN_FRONTEND=noninteractive
 ARG TARGETARCH
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN { [ -z "${TARGETARCH:-}" ] || [ "${TARGETARCH}" = "$(dpkg --print-architecture)" ]; } \
+    && arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && apt-get update && apt-get install -y --no-install-recommends \
     cmake \
     make \
     ninja-build \
@@ -61,7 +63,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     bzip2 \
     patch \
     perl \
-    && if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
+    && if [ "${arch}" = "amd64" ]; then \
         apt-get install -y --no-install-recommends libc6-dev-i386 gcc-multilib; \
     fi \
     && rm -rf /var/lib/apt/lists/* \

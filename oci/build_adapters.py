@@ -497,10 +497,10 @@ def build_section_a_kernel(
     for dylib in sorted(stage_out.glob("libxsim_*.dylib")):
         dst = sys_lib_dir / dylib.name
         shutil.copy2(dylib, dst)
-        dst.chmod(0o444)
+        dst.chmod(0o555)
         built[f"host-system/{dylib.name}"] = dst
     for dylib in sorted(sim_out.glob("libxsim_*.dylib")):
-        dylib.chmod(0o444)
+        dylib.chmod(0o555)
         built[f"sim-system/{dylib.name}"] = dylib
     return built
 
@@ -1237,21 +1237,30 @@ def build_section_d_dyld_cache_tools(
     return built
 
 
+def validate_elf_header(path: Path, header: bytes, arch_name: str, expected_machine: int) -> int:
+    """Check ELF magic, class, byte order and target machine before staging."""
+    if len(header) < 20 or header[:6] != b"\x7fELF\x02\x01":
+        raise RuntimeError(f"expected 64-bit little-endian ELF: {path}")
+    e_machine = struct.unpack_from("<H", header, 18)[0]
+    if e_machine != expected_machine:
+        raise RuntimeError(f"ELF {path} built for e_machine={e_machine}, expected {expected_machine} ({arch_name})")
+    return e_machine
+
+
 def inspect_built_artifact(path: Path, arch: ArchSpec) -> dict[str, object]:
     """Verify binary provenance metadata and target architecture of a compiled output."""
-    header = path.read_bytes()[:24]
-    if len(header) < 20:
+    with path.open("rb") as handle:
+        header = handle.read(24)
+    if header[:4] == b"\x7fELF":
+        e_machine = validate_elf_header(path, header, arch.name, arch.elf_machine)
+        fmt = "elf_x86_64" if e_machine == 62 else "elf_aarch64"
+    elif len(header) < 20:
         raise ValueError(f"built artifact too short: {path}")
-    magic = struct.unpack_from("<I", header, 0)[0]
-    if magic == 0xFEEDFACF:
+    elif struct.unpack_from("<I", header, 0)[0] == 0xFEEDFACF:
         cpu = struct.unpack_from("<I", header, 4)[0]
         if cpu != arch.cpu_type:
             raise RuntimeError(f"Mach-O {path} built for CPU {cpu:#x}, expected {arch.cpu_type:#x} ({arch.name})")
         fmt = f"macho_{arch.name}"
-    elif header[:4] == b"\x7fELF":
-        e_machine = struct.unpack_from("<H", header, 18)[0]
-        elf_name = {62: "x86_64", 183: "aarch64"}.get(e_machine, f"machine_{e_machine}")
-        fmt = f"elf_{elf_name}"
     else:
         raise RuntimeError(f"built artifact has unexpected binary magic {header[:4].hex()}: {path}")
     return {

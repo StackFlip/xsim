@@ -2,23 +2,98 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
 import re
+import subprocess
 import tarfile
 import tempfile
+import tomllib
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
-import build_release
+if __package__:
+    from . import build_release
+else:
+    import build_release
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKAGING_DIR = REPO_ROOT / "packaging"
 
 
+def _write_oci_archive(path: Path, config_digest: str, diff_ids: list[str], media_types: list[str]) -> None:
+    manifest_digest = "sha256:" + "a" * 64
+    documents = {
+        "index.json": {"manifests": [{"digest": manifest_digest}]},
+        "blobs/" + manifest_digest.replace(":", "/"): {
+            "config": {"digest": config_digest},
+            "layers": [{"mediaType": media_type} for media_type in media_types],
+        },
+        "blobs/" + config_digest.replace(":", "/"): {"rootfs": {"diff_ids": diff_ids}},
+    }
+    with tarfile.open(path, "w") as archive:
+        for name, document in documents.items():
+            data = json.dumps(document).encode("utf-8")
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+
+
 class PackagingTests(unittest.TestCase):
+    def test_oci_export_defaults_to_gzip(self) -> None:
+        self._check_oci_export("gzip", [])
+
+    def test_oci_export_zstd(self) -> None:
+        self._check_oci_export("zstd", ["--compression", "zstd"])
+
+    def _check_oci_export(self, compression: str, flags: list[str]) -> None:
+        pin = tomllib.loads(build_release.OCI_TOML_PATH.read_text(encoding="utf-8"))
+        tag = pin["local_tag"]
+        config_digest = "sha256:" + pin["image_id"]
+        diff_ids = ["sha256:" + char * 64 for char in "bc"]
+        inspected = json.dumps([{"Id": config_digest, "Digest": pin["digest"]}])
+        parser = build_release._build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            args = parser.parse_args(["export-oci", "--out-dir", tmp, "--load-docker", *flags])
+            self.assertEqual(args.compression, compression)
+            archive = Path(tmp).resolve() / f"xsim-runtime-{pin['tag']}-oci.tar"
+            media_types = [f"application/vnd.oci.image.layer.v1.tar+{compression}"] * len(diff_ids)
+            inspect = ["podman", "image", "inspect", tag]
+            export = ["podman", "save", "--format", "oci-archive", "-o", str(archive), tag]
+            if compression == "zstd":
+                dest = f"oci-archive:{archive}:{tag}"
+                export = ["podman", "push", "--compression-format", "zstd", "--force-compression", tag, dest]
+
+            def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+                if cmd == inspect:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=inspected)
+                self.assertEqual(cmd, export)
+                _write_oci_archive(archive, config_digest, diff_ids, media_types)
+                return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+            with (
+                patch.object(build_release, "run_checked", side_effect=run),
+                patch.object(build_release, "_load_podman_image_into_docker", return_value=config_digest) as load,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(build_release.cmd_export_oci(args), 0)
+            load.assert_called_once_with(tag, diff_ids)
+            identity = build_release._read_oci_archive_config_digest_and_layers(archive)
+            self.assertEqual(identity, (config_digest, diff_ids))
+            receipt = json.loads((Path(tmp) / "oci-export.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["compression"], compression)
+            self.assertEqual(receipt["layer_media_types"], media_types)
+            self.assertEqual(receipt["rootfs_diff_ids"], diff_ids)
+
+    def test_oci_export_rejects_unknown_compression(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            build_release._build_parser().parse_args(["export-oci", "--out-dir", ".", "--compression", "xz"])
+        self.assertEqual(exc.exception.code, 2)
+
     def test_deterministic_tarball_and_unsafe_member_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

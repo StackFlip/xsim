@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -16,12 +17,15 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypedDict
 
 import build_adapters
 
 DEFAULT_MIN_FREE_GIB = 20
 DEFAULT_BUILDER_TAG = "xsim-builder:24.04"
 DEFAULT_RUNTIME_TAG = "localhost/xsim-runtime:wave6.29"
+ARCH_TARGETARCH = {"x86_64": "amd64", "arm64": "arm64"}
+ARCH_ELF_MACHINE = {"x86_64": 62, "arm64": 183}
 ARCH_PLATFORMS = {
     "x86_64": "linux/amd64",
     "arm64": "linux/arm64",
@@ -43,6 +47,64 @@ DEFAULT_PINS_PATH = REPO_ROOT / "pins" / "forks.toml"
 ADAPTERS_DIR = REPO_ROOT / "adapters"
 BUILD_ADAPTERS_SCRIPT = OCI_DIR / "build_adapters.py"
 CONFIGD_SOURCE = ADAPTERS_DIR / "networking" / "xsim_configd_host.c"
+
+
+class PruneDenylist(TypedDict):
+    schema_version: int
+    directories: tuple[str, ...]
+    files: tuple[str, ...]
+    suffixes: tuple[str, ...]
+
+
+DARLING_ROOTFS_PRUNE_DENYLIST: PruneDenylist = {
+    "schema_version": 1,
+    "directories": (
+        "usr/share/man",
+        "usr/share/doc",
+        "usr/share/info",
+        "Library/Documentation",
+        "usr/share/dict",
+        "usr/share/file",
+        "usr/share/groff",
+        "usr/share/zsh",
+        "Applications",
+    ),
+    "files": (
+        "usr/bin/dig",
+        "usr/bin/delv",
+        "usr/bin/nslookup",
+        "usr/bin/host",
+        "usr/bin/nsupdate",
+        "usr/sbin/ddns-confgen",
+        "usr/sbin/tsig-keygen",
+        "bin/zsh",
+        "usr/bin/groff",
+        "usr/bin/troff",
+        "usr/bin/nroff",
+        "usr/bin/groffer",
+        "usr/bin/eqn",
+        "usr/bin/neqn",
+        "usr/bin/pic",
+        "usr/bin/tbl",
+        "usr/bin/refer",
+        "usr/bin/soelim",
+        "usr/bin/grodvi",
+        "usr/bin/grolbp",
+        "usr/bin/grolj4",
+        "usr/bin/grops",
+        "usr/bin/grotty",
+        "usr/bin/pre-grohtml",
+        "usr/bin/post-grohtml",
+        "usr/bin/afmtodit",
+        "usr/bin/hpftodit",
+        "usr/bin/tfmtodit",
+        "usr/bin/indxbib",
+        "usr/bin/lkbib",
+        "usr/bin/lookbib",
+        "usr/bin/pfbtops",
+    ),
+    "suffixes": (".a", ".h"),
+}
 
 
 @dataclass(frozen=True)
@@ -163,6 +225,7 @@ def ensure_builder_image(
     builder_file: Path,
     *,
     platform_name: str | None = None,
+    arch: str = "x86_64",
 ) -> None:
     """Ensure the Ubuntu 24.04 Darling + LLVM-19 builder image is present."""
     probe = subprocess.run(
@@ -178,6 +241,8 @@ def ensure_builder_image(
         engine,
         "build",
         "--network=host",
+        "--build-arg",
+        f"TARGETARCH={ARCH_TARGETARCH[arch]}",
     ]
     if platform_name is not None:
         cmd.extend(["--platform", platform_name])
@@ -207,12 +272,10 @@ def render_in_container_build_script(
 set -euo pipefail
 
 JOBS={jobs}
-rm -rf /out/apfs-fuse /out/xsim_configd_host /out/darling-rootfs
+rm -rf /out/apfs-fuse /out/xsim_configd_host /out/xsim-adapters /out/darling-rootfs /out/darling
 mkdir -p /out/darling-rootfs /work/build-apfs /work/build-darling /work/build-adapters
 
 echo "[1/3] Building apfs-fuse (-O2)..."
-mkdir -p /work/build-darling /work/build-adapters
-rm -rf /out/apfs-fuse /out/xsim_configd_host /out/xsim-adapters /out/darling-rootfs
 cmake -G Ninja -S /src/apfs-fuse -B /work/build-apfs \
     -DCMAKE_BUILD_TYPE=Release \
     -DUSE_FUSE3=ON
@@ -252,7 +315,6 @@ fi
 
 cmake --build /work/build-darling -j "${{JOBS}}"
 
-mkdir -p /out/darling-rootfs
 for comp in {comp_list}; do
     echo "Installing Darling component: ${{comp}}"
     DESTDIR=/out/darling-rootfs cmake --install /work/build-darling --component "${{comp}}"
@@ -356,6 +418,155 @@ def build_staged_artifacts(
     run_checked(cmd)
 
 
+def validate_elf_e_machine(path: Path, arch: str) -> int:
+    """Read just the ELF identification and machine fields of a staged executable."""
+    with path.open("rb") as handle:
+        return build_adapters.validate_elf_header(path, handle.read(20), arch, ARCH_ELF_MACHINE[arch])
+
+
+def validate_staged_elf_arches(context_dir: Path, arch: str) -> dict[str, int]:
+    """Check every Linux executable before modifying the builder output."""
+    darling = "darling-rootfs/usr/bin/darling"
+    if not (context_dir / darling).exists():
+        darling = "darling"
+    paths = (
+        "apfs-fuse",
+        darling,
+        "darling-rootfs/usr/bin/darlingserver",
+        "darling-rootfs/usr/libexec/darling/bin/mldr",
+        "darling-rootfs/usr/libexec/darling/usr/libexec/darling/mldr",
+        "xsim-adapters/networking/xsim_mdns_bridge",
+    )
+    return {path: validate_elf_e_machine(context_dir / path, arch) for path in paths}
+
+
+def _protected_darling_path(relative: Path) -> bool:
+    return (
+        relative.name.endswith(".dylib")
+        or any(part.endswith(".framework") for part in relative.parts)
+        or relative.is_relative_to("usr/lib")
+        or relative.is_relative_to("usr/share/icu")
+        or relative.as_posix() in {"bin/sh", "bin/launchctl", "usr/bin/env"}
+    )
+
+
+def _remove_entry(path: Path, *, directory: bool) -> None:
+    """Only the parent needs write permission to unlink even a read-only entry."""
+    remove = path.rmdir if directory else path.unlink
+    try:
+        remove()
+    except PermissionError:
+        original = stat.S_IMODE(path.parent.stat().st_mode)
+        path.parent.chmod(original | stat.S_IWUSR | stat.S_IXUSR)
+        try:
+            remove()
+        finally:
+            path.parent.chmod(original)
+
+
+def _staging_path(base: Path, relative: str) -> Path:
+    """Reject symlinks in paths the host will modify in the build context."""
+    path = base
+    for part in Path(relative).parts:
+        path /= part
+        if path.is_symlink():
+            raise RuntimeError(f"refusing to modify a staging path through a symlink: {path}")
+    return path
+
+
+def prune_darling_rootfs(darling_rootfs: Path) -> dict[str, object]:
+    """After adapter linking, plan and validate the entire removal before unlinking anything."""
+    if darling_rootfs.is_symlink():
+        raise RuntimeError(f"refusing to prune through a symlink: {darling_rootfs}")
+    root = _staging_path(darling_rootfs, "usr/libexec/darling")
+    policy = DARLING_ROOTFS_PRUNE_DENYLIST
+    targets: list[str] = []
+    files: list[Path] = []
+    directories: list[Path] = []
+    removed_bytes = 0
+    pending = [(root, False)]
+    while pending:
+        parent, remove_tree = pending.pop()
+        for path in parent.iterdir():
+            relative = path.relative_to(root)
+            name = relative.as_posix()
+            entry = path.lstat()  # Never descend into a symlink, even a denylisted one.
+            directory = stat.S_ISDIR(entry.st_mode)
+            selected = remove_tree or name in policy["directories"]
+            if not directory:
+                selected |= name in policy["files"] or (
+                    name.endswith(policy["suffixes"]) and not _protected_darling_path(relative)
+                )
+            if directory:
+                pending.append((path, selected))
+            if not selected:
+                continue
+            if not remove_tree:
+                targets.append(name)
+            if directory:
+                directories.append(path)
+            else:
+                files.append(path)
+                removed_bytes += entry.st_size
+
+    for path in files + directories:
+        if _protected_darling_path(path.relative_to(root)):
+            raise RuntimeError(f"refusing to prune protected Darling path: {path}")
+    for path in files:
+        _remove_entry(path, directory=False)
+    for path in reversed(directories):
+        _remove_entry(path, directory=True)
+    return {
+        "schema_version": policy["schema_version"],
+        "removed_files": len(files),
+        "removed_dirs": len(directories),
+        "removed_bytes": removed_bytes,
+        "protected_checks_passed": True,
+        "removed_targets": sorted(targets),
+    }
+
+
+def _normalize_adapter_modes(adapters: Path) -> None:
+    for executable in (
+        "networking/xsim_configd_host",
+        "networking/xsim_mdns_bridge",
+        "display/iosurface-remote-server",
+        "display/sfb-listener",
+        "display/indigo-input-bridge",
+        "display/launchctl-context",
+        "display/metal-sim-server",
+    ):
+        _staging_path(adapters, executable).chmod(0o755)
+    for helper in _staging_path(adapters, "helpers").glob("*"):
+        if not helper.is_symlink() and helper.is_file():
+            helper.chmod(0o755)
+    for folder in ("display", "sim-bridge", "sim-system", "dyld-cache-tools", "dyld-cache-tools/stub-host-libs"):
+        for dylib in _staging_path(adapters, folder).glob("*.dylib"):
+            if not dylib.is_symlink() and dylib.is_file():
+                dylib.chmod(0o555)
+
+
+def stage_runtime_context(context_dir: Path, arch: str) -> dict[str, object]:
+    """Finalize the COPY sources after build_adapters.py has consumed the full rootfs."""
+    machines = validate_staged_elf_arches(context_dir, arch)
+    rootfs = context_dir / "darling-rootfs"
+    prune = prune_darling_rootfs(rootfs)
+    _staging_path(context_dir, "apfs-fuse").chmod(0o755)
+    _normalize_adapter_modes(_staging_path(context_dir, "xsim-adapters"))
+    tmp = _staging_path(rootfs, "usr/libexec/darling/private/var/tmp")
+    tmp.mkdir(parents=True, exist_ok=True)
+    tmp.chmod(0o1777)
+
+    source = _staging_path(rootfs, "usr/bin/darling")
+    destination = _staging_path(context_dir, "darling")
+    if source.exists():
+        shutil.move(source, destination)
+    elif not destination.is_file():
+        raise FileNotFoundError(f"missing staged Darling launcher: {destination}")
+    destination.chmod(0o755)
+    return {"elf_machines": machines, "darling_rootfs_prune": prune}
+
+
 def build_runtime_image(
     *,
     engine: str,
@@ -363,12 +574,15 @@ def build_runtime_image(
     runtime_tag: str,
     context_dir: Path,
     platform_name: str | None = None,
+    arch: str = "x86_64",
 ) -> str:
     """Build the lean runtime OCI image and return its image ID."""
     cmd = [
         engine,
         "build",
         "--network=host",
+        "--build-arg",
+        f"TARGETARCH={ARCH_TARGETARCH[arch]}",
     ]
     if platform_name is not None:
         cmd.extend(["--platform", platform_name])
@@ -389,12 +603,88 @@ def build_runtime_image(
     return id_proc.stdout.strip()
 
 
-def export_oci_archive(engine: str, runtime_tag: str, archive_path: Path) -> str:
+RUNTIME_IMAGE_PROBE = r"""
+set -eu
+export LC_ALL=C
+fail() { echo "Runtime image check failed: $*" >&2; exit 1; }
+check_stat() {
+    actual="$(stat -c "$1" "$2")"
+    [ "$actual" = "$3" ] || fail "$2 has $actual, expected $3"
+}
+
+for tool in python3 bash /bin/sh /usr/local/bin/apfs-fuse fusermount3 /usr/bin/darling \
+    /usr/bin/darlingserver cp find head dirname mkdir rm chmod chown sleep true getent stat; do
+    command -v "$tool" >/dev/null || fail "missing tool $tool"
+done
+check_stat '%a %u:%g' /usr/bin/darling '4755 0:0'
+check_stat '%a' /usr/libexec/darling/private/var/tmp 1777
+for path in /run/xsim /ios-mount /var/lib/xsim/prefix; do
+    check_stat '%a %u:%g' "$path" '755 1000:1000'
+done
+for database in passwd group; do
+    case "$(getent "$database" 1000)" in
+        xsim:*) ;;
+        *) fail "expected xsim in $database for 1000" ;;
+    esac
+done
+for path in /usr/share/zoneinfo/UTC /usr/share/zoneinfo/Asia/Beirut \
+    /usr/libexec/darling/usr/share/icu/icudt78l.dat /usr/libexec/darling/usr/lib/libSystem.B.dylib \
+    /usr/libexec/darling/usr/lib/system/libsystem_kernel.dylib /usr/libexec/darling/bin/sh \
+    /usr/libexec/darling/bin/launchctl /usr/libexec/darling/usr/bin/env \
+    /usr/libexec/darling/System/Library/Frameworks/Foundation.framework; do
+    [ -e "$path" ] || fail "missing $path"
+done
+python3 - <<'PY'
+import argparse, collections, concurrent.futures, contextlib, ctypes, glob, json, os, pathlib
+import plistlib, re, shlex, shutil, signal, stat, struct, subprocess, sys, time, uuid, zlib
+PY
+for binary in /usr/bin/darling /usr/bin/darlingserver /usr/local/bin/apfs-fuse \
+    /usr/local/libexec/xsim/networking/xsim_mdns_bridge /usr/bin/fusermount3 /usr/bin/python3; do
+    deps="$(ldd "$binary" 2>&1)" || fail "ldd $binary: $deps"
+    case "$deps" in *"not found"*) fail "unresolved dependencies for $binary: $deps" ;; esac
+done
+for pkg in python3 fuse3 libfuse3-3 libbz2-1.0 libstdc++6 libxml2 ca-certificates libssl3t64 tzdata; do
+    [ "$(dpkg-query -W -f='${db:Status-Status}' "$pkg")" = installed ] || fail "missing $pkg"
+done
+# Note: libudev1 (required by util-linux/libapt-pkg6.0t64) and procps ship in base ubuntu:24.04.
+for pkg in libavcodec60 libavformat60 libavutil58 libswresample4 libpulse0 libfontconfig1 libfreetype6 \
+    libglib2.0-0t64 libfuse2t64 libc6-i386; do
+    status="$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null)" || status=absent
+    [ "$status" != installed ] || fail "unexpected package $pkg"
+done
+check_stat '%a' /usr/local/bin/apfs-fuse 755
+check_stat '%a' /usr/local/libexec/xsim/display/metal-sim-server 755
+for dylib in /usr/local/libexec/xsim/sim-system/*.dylib; do
+    check_stat '%a' "$dylib" 555
+done
+"""
+
+
+def verify_runtime_image_contract(engine: str, image_tag: str, arch: str = "x86_64") -> dict[str, object]:
+    """Probe the final image once as its configured runtime user."""
+    probe = RUNTIME_IMAGE_PROBE + f'[ "$(dpkg --print-architecture)" = "{ARCH_TARGETARCH[arch]}" ] || fail "wrong arch"'
+    run_checked([engine, "run", "--rm", "--entrypoint", "/bin/sh", image_tag, "-c", probe])
+    return {"image_tag": image_tag, "arch": arch, "verified": True}
+
+
+def export_oci_archive(engine: str, runtime_tag: str, archive_path: Path, compression: str = "gzip") -> str:
     """Save the built runtime image to a portable tarball archive and return its SHA-256."""
+    if compression not in ("gzip", "zstd") or (compression == "zstd" and engine != "podman"):
+        raise ValueError(f"unsupported archive compression {compression!r} for {engine}")
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     if archive_path.exists():
         archive_path.unlink()
-    if engine == "podman":
+    if compression == "zstd":
+        cmd = [
+            "podman",
+            "push",
+            "--compression-format",
+            "zstd",
+            "--force-compression",
+            runtime_tag,
+            f"oci-archive:{archive_path}:{runtime_tag}",
+        ]
+    elif engine == "podman":
         cmd = [
             "podman",
             "save",
@@ -450,6 +740,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional output tarball path to save the built image.",
     )
     parser.add_argument(
+        "--compression",
+        choices=("gzip", "zstd"),
+        default="gzip",
+        help="OCI archive compression (zstd requires Podman).",
+    )
+    parser.add_argument(
+        "--verify-image",
+        action="store_true",
+        help="Check the built runtime image contract before exporting.",
+    )
+    parser.add_argument(
         "--jobs",
         type=int,
         default=max(1, min(os.cpu_count() or 4, 16)),
@@ -503,6 +804,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     if args.jobs < 1:
         raise ValueError(f"--jobs must be >= 1, got {args.jobs}")
+    if args.export_oci_archive and args.compression == "zstd" and args.engine != "podman":
+        raise ValueError("zstd archive export requires Podman")
     if not CONFIGD_SOURCE.is_file():
         raise FileNotFoundError(f"missing migrated adapter source {CONFIGD_SOURCE}")
     build_adapters.verify_adapter_sources(ADAPTERS_DIR)
@@ -526,6 +829,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.builder_tag,
         builder_file,
         platform_name=platform_name,
+        arch=args.arch,
     )
     build_staged_artifacts(
         engine=args.engine,
@@ -539,13 +843,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         platform_name=platform_name,
     )
 
+    staged = stage_runtime_context(context_dir, args.arch)
     image_id = build_runtime_image(
         engine=args.engine,
         runtime_file=runtime_file,
         runtime_tag=args.tag,
         context_dir=context_dir,
         platform_name=platform_name,
+        arch=args.arch,
     )
+    if args.verify_image:
+        verify_runtime_image_contract(args.engine, args.tag, args.arch)
 
     archive_sha256: str | None = None
     if args.export_oci_archive is not None:
@@ -553,6 +861,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.engine,
             args.tag,
             args.export_oci_archive,
+            compression=args.compression,
         )
 
     adapters_manifest_path = context_dir / "xsim-adapters" / "adapters-manifest.json"
@@ -569,7 +878,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "builder_tag": args.builder_tag,
         "runtime_tag": args.tag,
         "runtime_image_id": image_id,
+        "darling_rootfs_prune": staged["darling_rootfs_prune"],
+        "staged_elf_machines": staged["elf_machines"],
         "export_oci_archive": str(args.export_oci_archive) if args.export_oci_archive else None,
+        "export_oci_compression": args.compression if args.export_oci_archive else None,
         "export_oci_archive_sha256": archive_sha256,
         "forks": resolved_forks,
         "artifacts": {
