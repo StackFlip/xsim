@@ -63,8 +63,14 @@ pub(crate) fn exec_pbpaste(ctx: &SimctlContext, selector: &str) -> SimctlOutcome
     }
 }
 
-fn ui_appctl_args(action: &UiAction) -> Vec<String> {
-    match action {
+enum UiRequest<'a> {
+    Appctl(Vec<String>),
+    Input(&'a serde_json::Value),
+}
+
+fn ui_request(action: &UiAction) -> UiRequest<'_> {
+    UiRequest::Appctl(match action {
+        UiAction::Input(payload) => return UiRequest::Input(payload),
         UiAction::Appearance(None) => vec!["ui-appearance".to_owned(), "get".to_owned()],
         UiAction::Appearance(Some(a)) => vec!["ui-appearance".to_owned(), a.as_str().to_owned()],
         UiAction::Orientation(o) => vec!["rotate".to_owned(), o.as_str().to_owned()],
@@ -88,11 +94,60 @@ fn ui_appctl_args(action: &UiAction) -> Vec<String> {
             }
             .to_owned(),
         ],
+    })
+}
+
+// A drag and hold may take eight seconds. Paste can also wait for the
+// fifteen-second simctl control timeout before returning its status.
+fn post_input(path: &Path, payload: &serde_json::Value) -> Result<(), String> {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::os::unix::net::UnixStream;
+    const BASE_TIMEOUT: Duration = Duration::from_secs(20);
+    const MAX_RESPONSE: u64 = 8192;
+    let text_len = payload
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .map_or(0, str::len);
+    let timeout = BASE_TIMEOUT + Duration::from_millis(60 * text_len as u64);
+    let body = payload.to_string();
+    let mut sock = UnixStream::connect(path).map_err(|e| format!("connect serve.sock: {e}"))?;
+    sock.set_read_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    sock.set_write_timeout(Some(BASE_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    write!(sock, "POST /input HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        .map_err(|e| e.to_string())?;
+    let mut response = BufReader::new(sock.take(MAX_RESPONSE));
+    let mut status = String::new();
+    response.read_line(&mut status).map_err(|e| e.to_string())?;
+    if status.split_whitespace().nth(1) == Some("200") {
+        return Ok(());
     }
+    let mut detail = String::new();
+    response
+        .read_to_string(&mut detail)
+        .map_err(|e| e.to_string())?;
+    let body = detail.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    Err(format!(
+        "serve.sock /input failed: {} {body}",
+        status.trim()
+    ))
 }
 
 pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: &UiAction) -> SimctlOutcome {
-    let args = ui_appctl_args(action);
+    let args = match ui_request(action) {
+        UiRequest::Appctl(args) => args,
+        UiRequest::Input(payload) => {
+            let (_, record, _) = match resolve_booted_session(ctx, selector) {
+                Ok(session) => session,
+                Err(err) => return err,
+            };
+            return match post_input(&record.socket_dir.join("serve.sock"), payload) {
+                Ok(()) => SimctlOutcome::ok_text(String::new()),
+                Err(err) => SimctlOutcome::err(1, err),
+            };
+        }
+    };
     if let UiAction::Locale(id) = action {
         return exec_locale(ctx, selector, id.as_deref(), &args)
             .map_or_else(|err| err, SimctlOutcome::ok_text);

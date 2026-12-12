@@ -11,8 +11,10 @@ pub mod gdb_stub;
 pub mod ipa;
 pub mod net_mock;
 pub mod parse_dev;
+pub mod preset;
 pub mod profiler;
 pub mod session;
+pub mod snapshot;
 pub mod store;
 pub mod template;
 pub mod web_inspector;
@@ -111,6 +113,16 @@ pub enum SimctlCommand {
     Shutdown { device: String, standby: bool },
     /// `simctl template <capture|list|delete> ...`
     Template { action: TemplateAction },
+    /// Apply a deterministic environment to a booted device.
+    Preset {
+        device: String,
+        preset: preset::Preset,
+    },
+    /// Manage named copies of user data on shutdown devices.
+    Snapshot {
+        action: snapshot::SnapshotAction,
+        json: bool,
+    },
     /// `simctl bootstatus <device> [-b]`
     BootStatus {
         device: String,
@@ -148,7 +160,7 @@ pub enum SimctlCommand {
     PbCopy { device: String },
     /// `simctl pbpaste <device>`
     PbPaste { device: String },
-    /// `simctl ui <device> appearance|orientation|content_size|increase_contrast|keyboard|locale|memory_warning|shake`
+    /// `simctl ui <device> appearance|orientation|content_size|increase_contrast|keyboard|locale|memory_warning|shake|button|gesture|text`
     Ui { device: String, action: UiAction },
     /// Simulate biometric enrollment, status and authentication events.
     Biometric {
@@ -396,6 +408,8 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "shutdown" => parse_device_with_flag("shutdown", "--standby", rest)
             .map(|(device, standby)| SimctlCommand::Shutdown { device, standby }),
         "template" => parse_template(rest),
+        "preset" => preset::parse(rest),
+        "snapshot" => snapshot::parse(rest),
         "bootstatus" => parse_bootstatus(rest),
         "spawn" => parse_spawn(rest),
         "launch" => parse_launch(rest),

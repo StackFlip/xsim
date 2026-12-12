@@ -672,116 +672,294 @@ fn handle_post_input(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) 
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum JsonInputPayload {
-    Tap { x: f64, y: f64, scale: Option<f64> },
-    Text { text: String },
+    Tap {
+        x: f64,
+        y: f64,
+        scale: Option<f64>,
+    },
+    Button {
+        button: String,
+        hold_ms: Option<u64>,
+    },
+    Swipe(Swipe),
+    Gesture {
+        gesture: String,
+    },
+    Text {
+        text: String,
+        #[serde(default)]
+        mode: TextMode,
+    },
 }
+
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TextMode {
+    #[default]
+    Auto,
+    Hid,
+    Paste,
+}
+
+#[derive(serde::Deserialize)]
+struct Swipe {
+    from_x: f64,
+    from_y: f64,
+    to_x: f64,
+    to_y: f64,
+    duration_ms: Option<u64>,
+    hold_ms: Option<u64>,
+    steps: Option<u16>,
+    #[serde(default)]
+    normalized: bool,
+    scale: Option<f64>,
+}
+
+const INVALID_INPUT: ControlError = ("400 Bad Request", "invalid_input_event");
+const INPUT_UNAVAILABLE: ControlError = ("503 Service Unavailable", "input_unavailable");
+const MAX_PRESS_MS: u64 = 5000;
+const MAX_SWIPE_HOLD_MS: u64 = 3000;
+const MAX_SWIPE_STEPS: u16 = 60;
+const HID_INTERVAL: Duration = Duration::from_millis(14);
+const AUTO_HID_LIMIT: usize = 64;
 
 fn handle_json_input(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) -> bool {
     let Ok(payload) = serde_json::from_slice::<JsonInputPayload>(body) else {
-        return resp.control_err(("400 Bad Request", "invalid_input_event"));
+        return resp.control_err(INVALID_INPUT);
     };
-    match payload {
-        JsonInputPayload::Tap { x, y, scale } => handle_json_tap(resp, x, y, scale, ctx),
-        JsonInputPayload::Text { text } => handle_json_text(resp, &text, ctx),
+    let result = match payload {
+        JsonInputPayload::Tap { x, y, scale } => tap(ctx, x, y, scale),
+        JsonInputPayload::Button { button, hold_ms } => press_button(ctx, &button, hold_ms),
+        JsonInputPayload::Swipe(swipe) => swipe.send(ctx),
+        JsonInputPayload::Gesture { gesture } => Swipe::named(&gesture).and_then(|s| s.send(ctx)),
+        JsonInputPayload::Text { text, mode } => send_text(ctx, &text, mode),
+    };
+    match result {
+        Ok(forwarded) => resp.json_ok(&serde_json::json!({"ok":true,"forwarded":forwarded})),
+        Err(err) => resp.control_err(err),
     }
+}
+
+fn forward(ctx: &ServeCtx, event: InputEvent) -> Result<u64, ControlError> {
+    ctx.input
+        .forward_event(event)
+        .map_err(|_| INPUT_UNAVAILABLE)
+}
+
+fn press_button(ctx: &ServeCtx, name: &str, hold: Option<u64>) -> Result<u64, ControlError> {
+    use crate::HardwareButton;
+    let button = match name {
+        "home" => HardwareButton::Home,
+        "lock" => HardwareButton::Lock,
+        "volume-up" => HardwareButton::VolumeUp,
+        "volume-down" => HardwareButton::VolumeDown,
+        "ringer" => HardwareButton::Ringer,
+        _ => return Err(INVALID_INPUT),
+    };
+    let Some(ms) = hold else {
+        return forward(ctx, InputEvent::HardwareButtonTap { button });
+    };
+    let down = forward(
+        ctx,
+        InputEvent::HardwareButton {
+            button,
+            pressed: true,
+        },
+    )?;
+    thread::sleep(Duration::from_millis(ms.clamp(10, MAX_PRESS_MS)));
+    Ok(down
+        + forward(
+            ctx,
+            InputEvent::HardwareButton {
+                button,
+                pressed: false,
+            },
+        )?)
 }
 
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "clamped strictly to 0.0..=10000.0 after finite validation"
+    reason = "rounded basis points are finite and clamped to 0..=10000"
 )]
-fn to_norm_bp(points: f64, scale: f64, dim_px: u32) -> Option<u16> {
-    if !points.is_finite() || dim_px == 0 {
-        return None;
+fn basis_points(ratio: f64, normalized: bool) -> Result<u16, ControlError> {
+    let bounds = if normalized { 0.0..=1.0 } else { -0.05..=1.05 };
+    if !bounds.contains(&ratio) {
+        return Err(INVALID_INPUT);
     }
-    let ratio = (points * scale) / f64::from(dim_px);
-    if !ratio.is_finite() || ratio < -0.05 || ratio > 1.05 {
-        return None;
-    }
-    Some((ratio * 10_000.0).round().clamp(0.0, 10_000.0) as u16)
+    Ok((ratio * 10_000.0).round().clamp(0.0, 10_000.0) as u16)
 }
 
-fn handle_json_tap(
-    resp: &mut HttpResponder<'_>,
-    x: f64,
-    y: f64,
+type InputPoint = Result<(u16, u16), ControlError>;
+
+fn coordinates(
+    ctx: &ServeCtx,
+    normalized: bool,
     scale: Option<f64>,
-    ctx: &ServeCtx,
-) -> bool {
+) -> Result<impl Fn(f64, f64) -> InputPoint, ControlError> {
     let health = ctx.store.health(false);
-    if health.width == 0 || health.height == 0 {
-        return resp.control_err(("503 Service Unavailable", "display_unavailable"));
+    if !normalized && (health.width == 0 || health.height == 0) {
+        return Err(("503 Service Unavailable", "display_unavailable"));
     }
-    let eff_scale = scale.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(3.0);
-    let (Some(x_norm_bp), Some(y_norm_bp)) = (
-        to_norm_bp(x, eff_scale, health.width),
-        to_norm_bp(y, eff_scale, health.height),
-    ) else {
-        return resp.control_err(("400 Bad Request", "invalid_input_event"));
-    };
-    let down = ctx.input.forward_event(InputEvent::TouchDown {
-        x_norm_bp,
-        y_norm_bp,
+    let scale = scale.unwrap_or(match health.width {
+        ..=450 => 1.0,
+        451..=900 => 2.0,
+        _ => 3.0,
     });
-    if down.is_err() {
-        return resp.control_err(("503 Service Unavailable", "input_unavailable"));
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(INVALID_INPUT);
     }
+    let convert = move |n, dim| {
+        basis_points(
+            if normalized {
+                n
+            } else {
+                n * scale / f64::from(dim)
+            },
+            normalized,
+        )
+    };
+    Ok(move |x, y| Ok((convert(x, health.width)?, convert(y, health.height)?)))
+}
+
+fn tap(ctx: &ServeCtx, x: f64, y: f64, scale: Option<f64>) -> Result<u64, ControlError> {
+    let (x_norm_bp, y_norm_bp) = coordinates(ctx, false, scale)?(x, y)?;
+    let down = forward(
+        ctx,
+        InputEvent::TouchDown {
+            x_norm_bp,
+            y_norm_bp,
+        },
+    )?;
     thread::sleep(Duration::from_millis(25));
-    let Ok(up) = ctx.input.forward_event(InputEvent::TouchUp {
-        x_norm_bp,
-        y_norm_bp,
-    }) else {
-        return resp.control_err(("503 Service Unavailable", "input_unavailable"));
-    };
-    let total = down.unwrap_or(0).saturating_add(up);
-    resp.json_ok(&serde_json::json!({"ok": true, "forwarded": total}))
+    Ok(down
+        + forward(
+            ctx,
+            InputEvent::TouchUp {
+                x_norm_bp,
+                y_norm_bp,
+            },
+        )?)
 }
 
-fn handle_json_text(resp: &mut HttpResponder<'_>, text: &str, ctx: &ServeCtx) -> bool {
-    if text.is_empty() {
-        return resp.control_err(("400 Bad Request", "empty_text"));
-    }
-    let mut seq = Vec::with_capacity(text.len());
-    for ch in text.bytes() {
-        let Some(pair) = ascii_to_hid(ch) else {
-            return resp.control_err(("400 Bad Request", "unsupported_non_ascii_text"));
+impl Swipe {
+    fn named(name: &str) -> Result<Self, ControlError> {
+        let (from_x, from_y, to_x, to_y, duration_ms, hold_ms, steps) = match name {
+            "home" => (0.50, 0.985, 0.50, 0.55, 220, 0, 12),
+            "app-switcher" => (0.50, 0.985, 0.50, 0.62, 260, 500, 16),
+            "control-center" => (0.88, 0.025, 0.88, 0.35, 240, 0, 12),
+            "notification-center" => (0.35, 0.02, 0.35, 0.45, 240, 0, 12),
+            "back" => (0.015, 0.50, 0.45, 0.50, 220, 0, 12),
+            _ => return Err(INVALID_INPUT),
         };
-        seq.push(pair);
+        Ok(Self {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            duration_ms: Some(duration_ms),
+            hold_ms: Some(hold_ms),
+            steps: Some(steps),
+            normalized: true,
+            scale: None,
+        })
     }
-    let mut total = 0_u64;
-    for (usage, shift) in seq {
-        if shift && !forward_key(ctx, 0xE1, true, 6, &mut total) {
-            return resp.control_err(("503 Service Unavailable", "input_unavailable"));
+
+    fn send(&self, ctx: &ServeCtx) -> Result<u64, ControlError> {
+        let point = coordinates(ctx, self.normalized, self.scale)?;
+        let (x, y) = point(self.from_x, self.from_y)?;
+        let (end_x, end_y) = point(self.to_x, self.to_y)?;
+        let steps = u32::from(self.steps.unwrap_or(12).clamp(2, MAX_SWIPE_STEPS));
+        let duration =
+            Duration::from_millis(self.duration_ms.unwrap_or(220).clamp(20, MAX_PRESS_MS));
+        let mut total = forward(
+            ctx,
+            InputEvent::TouchDown {
+                x_norm_bp: x,
+                y_norm_bp: y,
+            },
+        )?;
+        let start = Instant::now();
+        for step in 1..=steps {
+            let interpolate = |a: u16, b: u16| {
+                let weighted = u32::from(a) * (steps - step) + u32::from(b) * step;
+                u16::try_from((weighted + steps / 2) / steps).map_err(|_| INVALID_INPUT)
+            };
+            thread::sleep((duration * step / steps).saturating_sub(start.elapsed()));
+            total += forward(
+                ctx,
+                InputEvent::TouchMove {
+                    x_norm_bp: interpolate(x, end_x)?,
+                    y_norm_bp: interpolate(y, end_y)?,
+                },
+            )?;
         }
-        if !forward_key(ctx, usage, true, 8, &mut total)
-            || !forward_key(ctx, usage, false, 6, &mut total)
-        {
-            return resp.control_err(("503 Service Unavailable", "input_unavailable"));
-        }
-        if shift && !forward_key(ctx, 0xE1, false, 6, &mut total) {
-            return resp.control_err(("503 Service Unavailable", "input_unavailable"));
-        }
+        thread::sleep(Duration::from_millis(
+            self.hold_ms.unwrap_or(0).min(MAX_SWIPE_HOLD_MS),
+        ));
+        Ok(total
+            + forward(
+                ctx,
+                InputEvent::TouchUp {
+                    x_norm_bp: end_x,
+                    y_norm_bp: end_y,
+                },
+            )?)
     }
-    resp.json_ok(&serde_json::json!({"ok": true, "forwarded": total}))
 }
 
-fn forward_key(
-    ctx: &ServeCtx,
-    hid_usage: u16,
-    pressed: bool,
-    delay_ms: u64,
-    total: &mut u64,
-) -> bool {
-    let Ok(n) = ctx
-        .input
-        .forward_event(InputEvent::KeyPress { hid_usage, pressed })
-    else {
-        return false;
+fn send_text(ctx: &ServeCtx, text: &str, mode: TextMode) -> Result<u64, ControlError> {
+    if text.is_empty() {
+        return Err(("400 Bad Request", "empty_text"));
+    }
+    // Enter and Tab can submit the form or move focus before typing finishes.
+    let paste = match mode {
+        TextMode::Auto => {
+            ctx.control.is_some()
+                && (!text.is_ascii()
+                    || text.len() > AUTO_HID_LIMIT
+                    || text.contains(['\r', '\n', '\t']))
+        }
+        TextMode::Hid => false,
+        TextMode::Paste => true,
     };
-    *total = total.saturating_add(n);
-    thread::sleep(Duration::from_millis(delay_ms));
-    true
+    if paste {
+        let ctrl = ctx
+            .control
+            .as_ref()
+            .ok_or(("501 Not Implemented", "control_unconfigured"))?;
+        run_simctl_control_with_stdin(ctrl, &["pbcopy", &ctrl.udid], text.as_bytes())?;
+        thread::sleep(Duration::from_millis(40));
+        return key_chord(ctx, 0x19, Some(0xE3));
+    }
+    let keys = text
+        .bytes()
+        .map(ascii_to_hid)
+        .collect::<Option<Vec<_>>>()
+        .ok_or(("400 Bad Request", "unsupported_non_ascii_text"))?;
+    let mut total = 0;
+    for (usage, shift) in keys {
+        total += key_chord(ctx, usage, shift.then_some(0xE1))?;
+    }
+    Ok(total)
+}
+
+fn key_chord(ctx: &ServeCtx, usage: u16, modifier: Option<u16>) -> Result<u64, ControlError> {
+    let key = |hid_usage, pressed| {
+        let count = forward(ctx, InputEvent::KeyPress { hid_usage, pressed })?;
+        thread::sleep(HID_INTERVAL);
+        Ok::<_, ControlError>(count)
+    };
+    let mut total = 0;
+    if let Some(m) = modifier {
+        total += key(m, true)?;
+    }
+    total += key(usage, true)?;
+    total += key(usage, false)?;
+    if let Some(m) = modifier {
+        total += key(m, false)?;
+    }
+    Ok(total)
 }
 
 const fn ascii_to_hid(byte: u8) -> Option<(u16, bool)> {
@@ -1060,7 +1238,7 @@ fn handle_post_clipboard(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeC
         );
     };
     let udid = ctrl.udid.clone();
-    match run_simctl_control(ctrl, &["pbcopy", &udid], Some(body)) {
+    match run_simctl_control_with_stdin(ctrl, &["pbcopy", &udid], body) {
         Ok(_) => resp.json_ok(&OkResp { ok: true }),
         Err(status_and_err) => resp.control_err(status_and_err),
     }
@@ -1078,7 +1256,7 @@ pub(crate) fn run_clipboard_copy(
     text: &str,
 ) -> Result<(), String> {
     let ctrl = control.ok_or_else(|| "simctl control unconfigured".to_owned())?;
-    let _out = run_simctl_control(ctrl, &["pbcopy", &ctrl.udid], Some(text.as_bytes()))
+    let _out = run_simctl_control_with_stdin(ctrl, &["pbcopy", &ctrl.udid], text.as_bytes())
         .map_err(|(_, msg)| msg.to_owned())?;
     Ok(())
 }
@@ -1096,6 +1274,14 @@ fn simctl_command(ctrl: &SimctlControlConfig, args: &[&str]) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
+}
+
+fn run_simctl_control_with_stdin(
+    ctrl: &SimctlControlConfig,
+    sub_args: &[&str],
+    bytes: &[u8],
+) -> Result<Vec<u8>, ControlError> {
+    run_simctl_control(ctrl, sub_args, Some(bytes))
 }
 
 fn run_simctl_control(

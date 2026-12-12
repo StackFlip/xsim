@@ -1,0 +1,477 @@
+#![cfg(test)]
+#![forbid(unsafe_code)]
+//! Offline device state, guest command and input socket coverage.
+
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use xsim_core::env::XsimPaths;
+use xsim_runtime::ContainerEngine;
+use xsim_simctl::execute::{SimctlContext, SimctlOutcome, execute_simctl};
+use xsim_simctl::store::{
+    DeviceSet, SessionRecord, StoredDevice, device_layout, save_device_set, save_session_record,
+};
+use xsim_simctl::{EXIT_INVALID_STATE, parse_simctl_args};
+
+const ID: &str = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+const APP: &str = "Containers/Bundle/Application/UUID/Sample.app";
+const DOC: &str = "Containers/Data/Application/dev.test.Sample/Documents/item";
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+fn temp() -> PathBuf {
+    let root = PathBuf::from(format!(
+        "/tmp/xs-h2-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&root).unwrap();
+    root
+}
+
+fn fixture(root: &Path) -> SimctlContext {
+    let paths = XsimPaths {
+        state_dir: root.join("state"),
+        apple_store: root.join("apple"),
+        runtimes_dir: root.join("runtimes"),
+    };
+    let mut set = DeviceSet::default();
+    set.devices.push(StoredDevice {
+        udid: ID.to_owned(),
+        name: "Phone".to_owned(),
+        device_type_identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17e".to_owned(),
+        runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned(),
+        created_at_epoch_s: 1,
+        last_booted_at: None,
+    });
+    save_device_set(&paths, &set).unwrap();
+    fs::create_dir_all(device_layout(&paths, ID).data_dir).unwrap();
+    fs::create_dir_all(&paths.runtimes_dir).unwrap();
+    SimctlContext {
+        paths,
+        engine: ContainerEngine::Docker,
+        env_vars: std::collections::BTreeMap::new(),
+        stdin_bytes: None,
+    }
+}
+
+fn argv(line: &str) -> Vec<String> {
+    line.split_whitespace().map(str::to_owned).collect()
+}
+
+fn run(ctx: &SimctlContext, line: &str) -> SimctlOutcome {
+    execute_simctl(&parse_simctl_args(&argv(line)).unwrap(), ctx)
+}
+
+fn ok(ctx: &SimctlContext, line: &str) -> String {
+    let out = run(ctx, line);
+    assert_eq!(out.exit_code, 0, "{line}: {}", out.stderr);
+    assert_eq!(out.stderr, "");
+    out.stdout
+}
+
+fn json_ok(ctx: &SimctlContext, line: &str) -> Value {
+    serde_json::from_str(&ok(ctx, line)).unwrap()
+}
+
+#[test]
+fn invalid_names_flags_and_settings_are_rejected() {
+    for name in ["", ".", "..", "a/b", "a b", "ç", &"a".repeat(65)] {
+        let mut args = argv("snapshot delete");
+        args.push(name.to_owned());
+        assert!(parse_simctl_args(&args).is_err());
+    }
+    for name in ["abc-DEF_012.3", ".hidden", &"a".repeat(64)] {
+        assert!(parse_simctl_args(&argv(&format!("snapshot delete {name}"))).is_ok());
+    }
+    for line in [
+        "snapshot save d",
+        "snapshot list --force",
+        "snapshot restore d n --force",
+        "snapshot delete a b",
+        "snapshot save d n --bad",
+        "preset d unknown",
+        "preset d --appearance gray",
+        "preset d --timezone ../tmp",
+        "preset d --timezone --json",
+        "preset d --locale /",
+        "preset d --status-bar-time 25:30",
+        "preset d --status-bar-time 9:60",
+        "preset d --content-size increment",
+        "preset d --grant camera",
+        "preset d --grant :a",
+        "preset d --reset-privacy --json",
+        "preset d --location NaN,1",
+        "preset d --location 1,181",
+        "ui d button off",
+        "ui d button home --hold-ms -1",
+        "ui d gesture swipe --from 1,1",
+        "ui d gesture swipe --from 0,0 --to 2,2 --normalized",
+        "ui d text abc --mode quick",
+        "ui d gesture back --normalized",
+        "ui d gesture swipe --from 1,1 --to 0,NaN",
+    ] {
+        assert!(parse_simctl_args(&argv(line)).is_err(), "{line}");
+    }
+}
+
+fn seed_data(data: &Path) {
+    fs::create_dir_all(data.join(APP)).unwrap();
+    let mut dict = plist::Dictionary::new();
+    dict.insert("CFBundleIdentifier".into(), "dev.test.Sample".into());
+    plist::Value::Dictionary(dict)
+        .to_file_binary(data.join(APP).join("Info.plist"))
+        .unwrap();
+    for file in [
+        DOC,
+        "Library/MobileInstallation/db",
+        "Library/Keychains/key",
+        "Library/Preferences/prefs",
+        "Media/DCIM/photo",
+        "tmp/junk",
+        "Library/Logs/log",
+        "Library/PosterKit/readonly/item",
+        "Containers/Data/Application/dev.test.Sample/tmp/keep",
+    ] {
+        let path = data.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"original").unwrap();
+    }
+    fs::set_permissions(
+        data.join("Library/PosterKit/readonly"),
+        fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+}
+
+#[test]
+fn snapshot_keeps_apps_and_independent_user_data_after_repeated_uninstalls() {
+    let root = temp();
+    let ctx = fixture(&root);
+    let data = device_layout(&ctx.paths, ID).data_dir;
+    seed_data(&data);
+    assert_eq!(run(&ctx, "preset Phone").exit_code, EXIT_INVALID_STATE);
+    let meta = json_ok(&ctx, "snapshot save Phone clean -j");
+    assert_eq!(meta["schema_version"], 1);
+    assert_eq!(meta["source_udid"], ID);
+    assert_eq!(meta["installed_apps"], json!(["dev.test.Sample"]));
+    assert_eq!(json_ok(&ctx, "snapshot list --json"), json!([meta]));
+    assert_ne!(run(&ctx, "snapshot save Phone clean").exit_code, 0);
+    ok(&ctx, "snapshot save Phone clean --force");
+    let copy = ctx.paths.state_dir.join("snapshots/clean/data");
+    for junk in ["tmp/junk", "Library/Logs/log"] {
+        assert!(data.join(junk).is_file());
+        assert!(!copy.join(junk).exists());
+    }
+    for _ in 0..2 {
+        fs::write(data.join(DOC), "changed").unwrap();
+        assert_eq!(fs::read(copy.join(DOC)).unwrap(), b"original");
+        ok(&ctx, "uninstall Phone dev.test.Sample");
+        assert!(!data.join(APP).exists());
+        assert!(!data.join(DOC).exists());
+        fs::write(data.join("stale"), "stale").unwrap();
+        ok(&ctx, "snapshot restore Phone clean --json");
+        assert!(!data.join("stale").exists());
+        assert!(data.join(APP).join("Info.plist").is_file());
+        for file in [
+            DOC,
+            "Library/MobileInstallation/db",
+            "Library/Keychains/key",
+            "Library/Preferences/prefs",
+            "Media/DCIM/photo",
+            "Library/PosterKit/readonly/item",
+            "Containers/Data/Application/dev.test.Sample/tmp/keep",
+        ] {
+            assert_eq!(fs::read(data.join(file)).unwrap(), b"original");
+        }
+    }
+    ok(&ctx, "snapshot delete clean -j");
+    assert_eq!(json_ok(&ctx, "snapshot list --json"), json!([]));
+    xsim_simctl::session::remove_dir_tree(&root, ctx.engine).unwrap();
+}
+
+#[test]
+fn failed_force_and_incompatible_restore_keep_previous_trees() {
+    let root = temp();
+    let ctx = fixture(&root);
+    let data = device_layout(&ctx.paths, ID).data_dir;
+    fs::write(data.join("file"), "saved").unwrap();
+    let meta = json_ok(&ctx, "snapshot save Phone s -j");
+    let snapshot = ctx.paths.state_dir.join("snapshots/s");
+    fs::write(data.join("file"), "live").unwrap();
+    symlink(&data, data.join("tmp")).unwrap();
+    assert_ne!(run(&ctx, "snapshot save Phone s --force").exit_code, 0);
+    assert_eq!(fs::read(snapshot.join("data/file")).unwrap(), b"saved");
+    for (field, bad) in [
+        ("engine", json!("podman")),
+        ("runtime_identifier", json!("other")),
+        ("device_type_identifier", json!("other")),
+        ("name", json!("other")),
+        ("schema_version", json!(2)),
+    ] {
+        let mut changed = meta.clone();
+        changed[field] = bad;
+        fs::write(snapshot.join("snapshot.json"), changed.to_string()).unwrap();
+        assert_ne!(run(&ctx, "snapshot restore Phone s").exit_code, 0);
+        assert_eq!(fs::read(data.join("file")).unwrap(), b"live");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn mock_serve(root: &Path) -> thread::JoinHandle<()> {
+    let listener = UnixListener::bind(root.join("serve.sock")).unwrap();
+    let file = root.join("input");
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut socket = stream.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let input = line.starts_with("POST /input ");
+            let mut len = 0;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(raw) = line.strip_prefix("Content-Length: ") {
+                    len = raw.trim().parse().unwrap();
+                }
+            }
+            if input {
+                let mut bytes = vec![0; len];
+                reader.read_exact(&mut bytes).unwrap();
+                fs::write(&file, bytes).unwrap();
+            }
+            let body = r#"{"ok":true,"frames_received":1,"input_connected":true}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    })
+}
+
+fn live_fixture(root: &Path, ctx: &SimctlContext) {
+    let prep = ctx.paths.runtimes_dir.join("ios");
+    fs::create_dir_all(prep.join("bridges")).unwrap();
+    fs::write(prep.join("bridges/xsim-appctl"), "").unwrap();
+    let manifest = json!({"schema":"xsim-prepared-runtime-v1","engine":"docker","image":"mock",
+        "runtime_root":root,"runtime_version":"26.5","runtime_build":"23F77",
+        "coresim":{"coresim_root":root,"device_type_name":"iPhone 17e"},
+        "catalog":{"catalog_sha256":"hash","entitlements_sha256":"hash"},"overlay":{"overlay_dir":root}});
+    fs::write(prep.join("prepared-manifest.json"), manifest.to_string()).unwrap();
+    let layout = device_layout(&ctx.paths, ID);
+    let env = json!({"sim_label":"mock","overlay_darwin":"/overlay","helpers_darwin":"/helpers",
+        "liblaunch_sim":"lib","data_darwin":"/data","logs_darwin":"/logs","env":{}});
+    fs::write(layout.session_dir.join("spawn-env.json"), env.to_string()).unwrap();
+    let rec = SessionRecord {
+        udid: ID.to_owned(),
+        engine: "docker".to_owned(),
+        container_name: "mock".to_owned(),
+        gpud_pid: None,
+        serve_pid: None,
+        serve_starttime: None,
+        power_pid: None,
+        container_pid: None,
+        container_starttime: None,
+        cgroup_freeze_path: None,
+        standby: false,
+        socket_dir: root.to_owned(),
+        session_dir: layout.session_dir,
+    };
+    save_session_record(&ctx.paths, &rec).unwrap();
+}
+
+fn check_presets(ctx: &SimctlContext, root: &Path) {
+    let log = root.join("calls");
+    let default = json_ok(ctx, "preset booted --json");
+    assert_eq!(default["appearance"], "light");
+    assert_eq!(default["status_bar_time"], "9:41");
+    let calls = fs::read_to_string(&log).unwrap();
+    let mut tail = calls.as_str();
+    for expected in [
+        "keychain-reset",
+        "ui-locale en_US",
+        "/private/var/db/timezone/localtime",
+        "/var/db/timezone/localtime",
+        "/private/etc/localtime",
+        "ui-appearance light",
+        "ui-content-size large",
+        "status-bar-override --time 9:41",
+        "--wifiMode active",
+        "--cellularMode active",
+        "--batteryState charged",
+        "--wifiBars 3",
+        "--cellularBars 4",
+        "--batteryLevel 100",
+        "location-clear",
+    ] {
+        tail = tail
+            .split_once(expected)
+            .unwrap_or_else(|| panic!("missing {expected}: {calls}"))
+            .1;
+    }
+    fs::write(&log, "").unwrap();
+    let dark = json_ok(
+        ctx,
+        "preset Phone dark-ci --no-reset-keychain --no-status-bar --locale fr_CA --timezone Asia/Tokyo --content-size small --location 12,-45 --grant camera:dev.test.Sample --reset-privacy all -j",
+    );
+    assert_eq!(dark["appearance"], "dark");
+    let cfg = device_layout(&ctx.paths, ID)
+        .device_dir
+        .join("xsim-preset.json");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(cfg).unwrap()).unwrap(),
+        json!({"timezone":"Asia/Tokyo"})
+    );
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(!calls.contains("keychain-reset") && !calls.contains("status-bar"));
+    assert!(calls.contains("ui-locale fr_CA") && calls.contains("ui-content-size small"));
+    assert!(calls.contains("location-set 12 -45"));
+    assert!(
+        calls
+            .split_once("privacy reset all")
+            .unwrap()
+            .1
+            .contains("privacy grant camera dev.test.Sample")
+    );
+    fs::write(&log, "").unwrap();
+    fs::write(root.join("fail"), "").unwrap();
+    let failed = run(ctx, "preset Phone --json");
+    assert_eq!(failed.exit_code, 17);
+    assert_eq!(failed.stdout, "");
+    assert!(!fs::read_to_string(log).unwrap().contains("location-clear"));
+}
+
+fn check_inputs(ctx: &SimctlContext, root: &Path) {
+    for (line, expected) in [
+        (
+            "ui Phone button volume-down --hold-ms 750",
+            json!({"type":"button","button":"volume-down","hold_ms":750}),
+        ),
+        (
+            "ui Phone gesture app-switcher",
+            json!({"type":"gesture","gesture":"app-switcher"}),
+        ),
+        (
+            "ui Phone gesture swipe --from 0.1,1 --to 0.1,0.2 --normalized --duration-ms 90 --hold-ms 55",
+            json!({"type":"swipe","from_x":0.1,"from_y":1.0,"to_x":0.1,"to_y":0.2,"normalized":true,"duration_ms":90,"hold_ms":55}),
+        ),
+        (
+            "ui Phone text été --mode paste",
+            json!({"type":"text","text":"été","mode":"paste"}),
+        ),
+    ] {
+        assert_eq!(ok(ctx, line), "");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(root.join("input")).unwrap()).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "read the isolated child test's mock engine directory"
+)]
+fn mock_engine_and_input() {
+    let Some(dir) = std::env::var_os("XSIM_H2_MOCK_DIR") else {
+        let root = temp();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mock_engine_and_input", "--nocapture"])
+            .env("XSIM_H2_MOCK_DIR", &root)
+            .env("PATH", &root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        fs::remove_dir_all(root).unwrap();
+        return;
+    };
+    let root = Path::new(&dir);
+    let ctx = fixture(root);
+    let script = root.join("docker");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+cd "$XSIM_H2_MOCK_DIR"
+case "$1" in
+    inspect) if test -f paused; then echo 'true|true'; else echo 'true|false'; fi ;;
+    exec) echo "$*" >> calls
+          case "$*" in *ui-appearance*) if test -f fail; then exit 17; fi ;; esac ;;
+    unshare) echo "$*" >> clones
+             shift; test "$1 $2 $3" = "cp -a --reflink=auto"
+             exec /bin/cp -a --reflink=auto "$4" "$5" ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&script, root.join("podman")).unwrap();
+    let mut podman = ctx.clone();
+    podman.engine = ContainerEngine::Podman;
+    fs::write(
+        device_layout(&ctx.paths, ID).data_dir.join("file"),
+        "original",
+    )
+    .unwrap();
+    ok(&podman, "snapshot save Phone pod");
+    ok(&podman, "snapshot restore Phone pod");
+    let clones = fs::read_to_string(root.join("clones")).unwrap();
+    assert_eq!(clones.matches("unshare cp -a --reflink=auto").count(), 2);
+    live_fixture(root, &ctx);
+    let server = mock_serve(root);
+    check_inputs(&ctx, root);
+    check_presets(&ctx, root);
+    for paused in [false, true] {
+        if paused {
+            fs::write(root.join("paused"), "").unwrap();
+            assert_eq!(run(&ctx, "preset Phone").exit_code, EXIT_INVALID_STATE);
+        }
+        for action in ["save", "restore"] {
+            assert_eq!(
+                run(&ctx, &format!("snapshot {action} Phone name")).exit_code,
+                EXIT_INVALID_STATE
+            );
+        }
+    }
+    drop(std::os::unix::net::UnixStream::connect(root.join("serve.sock")).unwrap());
+    server.join().unwrap();
+}
+
+#[test]
+fn concurrent_saves_publish_one_complete_snapshot() {
+    let root = temp();
+    let ctx = fixture(&root);
+    let data = device_layout(&ctx.paths, ID).data_dir;
+    fs::write(data.join("file"), "retained").unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let mut results = thread::scope(|scope| {
+        let save = || {
+            barrier.wait();
+            run(&ctx, "snapshot save Phone same").exit_code
+        };
+        let one = scope.spawn(save);
+        let two = scope.spawn(save);
+        [one.join().unwrap(), two.join().unwrap()]
+    });
+    results.sort_unstable();
+    assert_eq!(results, [0, 1]);
+    assert_eq!(ok(&ctx, "snapshot list"), "same\n");
+    fs::remove_file(data.join("file")).unwrap();
+    ok(&ctx, "snapshot restore Phone same");
+    assert_eq!(fs::read(data.join("file")).unwrap(), b"retained");
+    fs::remove_dir_all(root).unwrap();
+}

@@ -1262,3 +1262,212 @@ fn json_tap_and_text_input_deliver_indigo_events() -> Result<(), Box<dyn Error>>
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+fn input_client(root: &Path, handle: &ServeHandle) -> Result<UnixStream, Box<dyn Error>> {
+    let socket = UnixStream::connect(root.join("input.sock"))?;
+    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !handle.input().is_connected() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(handle.input().is_connected());
+    Ok(socket)
+}
+
+fn input_request(addr: SocketAddr, body: &serde_json::Value) -> Result<u16, Box<dyn Error>> {
+    Ok(http_req(
+        addr,
+        "POST",
+        "/input",
+        &[("Content-Type", "application/json")],
+        &serde_json::to_vec(body)?,
+    )?
+    .0)
+}
+
+fn expect_touch(
+    socket: &mut UnixStream,
+    phase: u32,
+    point: (f64, f64),
+) -> Result<(), Box<dyn Error>> {
+    let mut packet = [0_u8; 48];
+    socket.read_exact(&mut packet)?;
+    assert_eq!(u32::from_le_bytes(packet[12..16].try_into()?), 1);
+    assert_eq!(u32::from_le_bytes(packet[44..48].try_into()?), phase);
+    let x = f64::from_le_bytes(packet[24..32].try_into()?);
+    let y = f64::from_le_bytes(packet[32..40].try_into()?);
+    assert!(
+        (x - point.0).abs() < 0.0001 && (y - point.1).abs() < 0.0001,
+        "{x},{y}"
+    );
+    Ok(())
+}
+
+#[test]
+fn inferred_tap_scale_and_interpolated_swipes() -> Result<(), Box<dyn Error>> {
+    use serde_json::json;
+    let root = temp_dir("scale")?;
+    let handle = ServeHandle::start_with_options(&base_cfg(&root, false), ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("address")?;
+    let mut socket = input_client(&root, &handle)?;
+    for scale in 1_u32..=3 {
+        let width = 390 * scale;
+        let height = 844 * scale;
+        handle.store().publish(
+            RawFrame {
+                seq: u64::from(scale),
+                width,
+                height,
+                bytes_per_row: width * 4,
+                pixel_format: XSIM_FRAME_BGRA,
+                transport: FrameTransport::Inline,
+                received_at: Instant::now(),
+                pixels: vec![0; usize::try_from(width * height * 4)?].into(),
+            },
+            0,
+        );
+        assert_eq!(
+            input_request(addr, &json!({"type":"tap","x":195,"y":422}))?,
+            200
+        );
+        expect_touch(&mut socket, 1, (0.5, 0.5))?;
+        expect_touch(&mut socket, 2, (0.5, 0.5))?;
+        let swipe = json!({"type":"swipe","from_x":0,"from_y":844,"to_x":390,"to_y":0,
+            "steps":1,"duration_ms":1,"hold_ms":35});
+        let start = Instant::now();
+        assert_eq!(input_request(addr, &swipe)?, 200);
+        assert!(start.elapsed() >= Duration::from_millis(55));
+        expect_touch(&mut socket, 1, (0.0, 1.0))?;
+        expect_touch(&mut socket, 3, (0.5, 0.5))?;
+        expect_touch(&mut socket, 3, (1.0, 0.0))?;
+        expect_touch(&mut socket, 2, (1.0, 0.0))?;
+    }
+    let bad = json!({"type":"swipe","normalized":true,"from_x":0,"from_y":0,"to_x":1.1,"to_y":1});
+    assert_eq!(input_request(addr, &bad)?, 400);
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn hardware_button_taps_holds_and_face_id_gestures() -> Result<(), Box<dyn Error>> {
+    use serde_json::json;
+    let root = temp_dir("gestures")?;
+    let handle = ServeHandle::start_with_options(&base_cfg(&root, false), ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("address")?;
+    let mut socket = input_client(&root, &handle)?;
+    for (name, code) in [
+        ("home", 0),
+        ("lock", 1),
+        ("volume-up", 405),
+        ("volume-down", 406),
+        ("ringer", 401),
+    ] {
+        let mut body = json!({"type":"button","button":name});
+        if code != 0 {
+            body["hold_ms"] = json!(1);
+        }
+        assert_eq!(input_request(addr, &body)?, 200);
+        assert_eq!(
+            read_indigo_tuples(&mut socket, 2)?,
+            [[3, code, 1], [3, code, 2]]
+        );
+    }
+    assert_eq!(
+        input_request(addr, &json!({"type":"button","button":"invalid"}))?,
+        400
+    );
+    assert_eq!(
+        input_request(addr, &json!({"type":"gesture","gesture":"invalid"}))?,
+        400
+    );
+    for (gesture, from, to, steps) in [
+        ("home", (0.5, 0.985), (0.5, 0.55), 12),
+        ("app-switcher", (0.5, 0.985), (0.5, 0.62), 16),
+        ("control-center", (0.88, 0.025), (0.88, 0.35), 12),
+        ("notification-center", (0.35, 0.02), (0.35, 0.45), 12),
+        ("back", (0.015, 0.5), (0.45, 0.5), 12),
+    ] {
+        let start = Instant::now();
+        assert_eq!(
+            input_request(addr, &json!({"type":"gesture","gesture":gesture}))?,
+            200
+        );
+        if gesture == "app-switcher" {
+            assert!(start.elapsed() >= Duration::from_millis(760));
+        }
+        expect_touch(&mut socket, 1, from)?;
+        assert_eq!(
+            read_indigo_tuples(&mut socket, steps - 1)?,
+            vec![[1, 0, 3]; steps - 1]
+        );
+        expect_touch(&mut socket, 3, to)?;
+        expect_touch(&mut socket, 2, to)?;
+    }
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn text_modes_choose_hid_or_exact_utf8_paste_and_propagate_failure() -> Result<(), Box<dyn Error>> {
+    use serde_json::json;
+    let root = temp_dir("paste")?;
+    let mut cfg = base_cfg(&root, false);
+    let simctl_bin = root.join("mock-xsim");
+    fs::write(
+        &simctl_bin,
+        r#"#!/bin/sh
+set -eu
+test "$*" = "--engine docker simctl pbcopy device"
+cat > "$XSIM_STATE_DIR/clipboard"
+test ! -f "$XSIM_STATE_DIR/fail"
+"#,
+    )?;
+    fs::set_permissions(&simctl_bin, fs::Permissions::from_mode(0o700))?;
+    cfg.control = Some(SimctlControlConfig {
+        simctl_bin,
+        udid: "device".to_owned(),
+        state_dir: root.clone(),
+        runtimes_dir: root.clone(),
+        engine: "docker".to_owned(),
+    });
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("address")?;
+    let mut socket = input_client(&root, &handle)?;
+    let clipboard = root.join("clipboard");
+    for (mode, text) in [
+        ("auto", "é العربية"),
+        ("auto", &"x".repeat(65)),
+        ("auto", "a\tb"),
+        ("paste", "short"),
+    ] {
+        let body = json!({"type":"text","text":text,"mode":mode});
+        assert_eq!(input_request(addr, &body)?, 200);
+        assert_eq!(fs::read_to_string(&clipboard)?, text);
+        assert_eq!(
+            read_indigo_tuples(&mut socket, 4)?,
+            [[2, 0xE3, 1], [2, 0x19, 1], [2, 0x19, 2], [2, 0xE3, 2]]
+        );
+    }
+    fs::write(root.join("fail"), "")?;
+    for (mode, status) in [("auto", 502), ("hid", 400), ("invalid", 400)] {
+        assert_eq!(
+            input_request(addr, &json!({"type":"text","mode":mode,"text":"aé"}))?,
+            status
+        );
+    }
+    let start = Instant::now();
+    assert_eq!(
+        input_request(addr, &json!({"type":"text","mode":"hid","text":"A"}))?,
+        200
+    );
+    assert!(start.elapsed() >= Duration::from_millis(56));
+    assert_eq!(
+        read_indigo_tuples(&mut socket, 4)?,
+        [[2, 0xE1, 1], [2, 4, 1], [2, 4, 2], [2, 0xE1, 2]]
+    );
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

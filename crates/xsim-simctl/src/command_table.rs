@@ -248,6 +248,31 @@ const PARAMS_SHUTDOWN: &[ParamSpec] = &[
     },
 ];
 
+const PARAMS_PRESET: &[ParamSpec] = &[
+    P_DEVICE_REQ,
+    ParamSpec {
+        name: "preset",
+        description: "Environment preset (defaults to ci-default)",
+        kind: ParamKind::String,
+        required: false,
+        enum_values: &["ci-default", "dark-ci"],
+        binding: CliBinding::Positional,
+    },
+    P_ARGS_OPT,
+];
+
+const PARAMS_SNAPSHOT: &[ParamSpec] = &[
+    ParamSpec {
+        name: "action",
+        description: "Snapshot subcommand",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &["save", "restore", "list", "delete"],
+        binding: CliBinding::Positional,
+    },
+    P_ARGS_OPT,
+];
+
 const PARAMS_TEMPLATE: &[ParamSpec] = &[
     ParamSpec {
         name: "action",
@@ -466,6 +491,9 @@ const PARAMS_UI: &[ParamSpec] = &[
             "locale",
             "memory_warning",
             "shake",
+            "button",
+            "gesture",
+            "text",
         ],
         binding: CliBinding::Positional,
     },
@@ -847,6 +875,36 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         result_key: None,
     },
     CommandSpec {
+        cli_verb: "preset",
+        rpc_method: "sim.preset",
+        mcp_name: "sim_preset",
+        category: "device_io",
+        summary: "Apply deterministic settings and optionally reset keychain and privacy",
+        usage: "preset <device> [ci-default|dark-ci] [--locale <id>] [--timezone <iana>] [--appearance light|dark] [--content-size <category>] [--status-bar-time <HH:MM>] [--no-status-bar] [--location <lat,lon>|clear] [--grant <service:bundle_id>] [--reset-privacy <service>] [--reset-keychain|--no-reset-keychain] [--json|-j]",
+        fixed_prefix: &["preset"],
+        fixed_suffix: &["--json"],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: DESTRUCTIVE,
+        params: PARAMS_PRESET,
+        result_key: None,
+    },
+    CommandSpec {
+        cli_verb: "snapshot",
+        rpc_method: "sim.snapshot",
+        mcp_name: "sim_snapshot",
+        category: "lifecycle",
+        summary: "Save or restore shutdown device data including installed apps",
+        usage: "snapshot <save <device> <name> [--force]|restore <device> <name>|list|delete <name>> [--json|-j]",
+        fixed_prefix: &["snapshot"],
+        fixed_suffix: &["--json"],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: DESTRUCTIVE,
+        params: PARAMS_SNAPSHOT,
+        result_key: None,
+    },
+    CommandSpec {
         cli_verb: "template",
         rpc_method: "sim.template",
         mcp_name: "sim_template",
@@ -1136,8 +1194,8 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.ui",
         mcp_name: "sim_ui",
         category: "device_io",
-        summary: "Manage UI settings, keyboard visibility and locale, or send a shake or memory warning",
-        usage: "ui <device> <appearance [light|dark]|orientation <val>|content_size [<val>]|increase_contrast [enabled|disabled]|keyboard [get|show|hide|toggle]|locale [<id>]|memory_warning|shake>",
+        summary: "Manage UI settings or send hardware buttons, gestures, text, shakes and memory warnings",
+        usage: "ui <device> <appearance [light|dark]|orientation <val>|content_size [<val>]|increase_contrast [enabled|disabled]|keyboard [get|show|hide|toggle]|locale [<id>]|memory_warning|shake|button <home|lock|volume-up|volume-down|ringer> [--hold-ms <ms>]|gesture <home|app-switcher|control-center|notification-center|back|swipe> [--from <x,y> --to <x,y> --duration-ms <ms> --hold-ms <ms> --normalized]|text <text> [--mode auto|hid|paste]>",
         fixed_prefix: &["ui"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1845,6 +1903,13 @@ mod tests {
             "sim.devices" => vec![json!({}), json!({"available": true})],
             "sim.create" => vec![
                 json!({"name": "P", "device_type": "iPhone-16", "runtime": "iOS-26-5", "no_template": true, "locale": "fr-CA"}),
+            ],
+            "sim.preset" => {
+                vec![json!({"device":"booted","preset":"dark-ci","args":["--locale","fr_CA"]})]
+            }
+            "sim.snapshot" => vec![
+                json!({"action":"save","args":["Phone","clean","--force"]}),
+                json!({"action":"list"}),
             ],
             "sim.template" => vec![
                 json!({"action": "capture", "args": ["booted"]}),

@@ -177,6 +177,8 @@ pub struct BiometricAction {
 /// Sub-operation accepted by simctl ui.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
+    /// Validated JSON for the serve-sim input endpoint.
+    Input(serde_json::Value),
     Keyboard(UiKeyboardMode),
     Locale(Option<String>),
     MemoryWarning,
@@ -335,6 +337,7 @@ pub(crate) fn parse_ui(args: &[String]) -> Result<SimctlCommand, SimctlParseErro
         });
     };
     let action = match verb.as_str() {
+        "button" | "gesture" | "text" => parse_input(verb, tail)?,
         "appearance" => parse_ui_appearance(tail)?,
         "orientation" => parse_ui_orientation(tail)?,
         "content_size" => parse_ui_content_size(tail)?,
@@ -366,6 +369,106 @@ pub(crate) fn parse_ui(args: &[String]) -> Result<SimctlCommand, SimctlParseErro
         }
     };
     Ok(SimctlCommand::Ui { device, action })
+}
+
+fn invalid_ui(value: &str) -> SimctlParseError {
+    SimctlParseError::UnknownFlag {
+        subcommand: "ui",
+        flag: value.to_owned(),
+    }
+}
+
+fn parse_input(verb: &str, tail: &[String]) -> Result<UiAction, SimctlParseError> {
+    use serde_json::json;
+    let Some((value, options)) = tail.split_first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "ui",
+            arg: "input",
+        });
+    };
+    let payload = match verb {
+        "button"
+            if matches!(
+                value.as_str(),
+                "home" | "lock" | "volume-up" | "volume-down" | "ringer"
+            ) =>
+        {
+            match options {
+                [] => json!({"type":"button","button":value}),
+                [flag, ms] if flag == "--hold-ms" => {
+                    let ms = ms.parse::<u64>().map_err(|_| invalid_ui(ms))?;
+                    json!({"type":"button","button":value,"hold_ms":ms})
+                }
+                _ => return Err(invalid_ui(&options.join(" "))),
+            }
+        }
+        "text" if !value.is_empty() => {
+            let mode = match options {
+                [] => "auto",
+                [flag, mode]
+                    if flag == "--mode" && matches!(mode.as_str(), "auto" | "hid" | "paste") =>
+                {
+                    mode
+                }
+                _ => return Err(invalid_ui("--mode")),
+            };
+            json!({"type":"text","text":value,"mode":mode})
+        }
+        "gesture" if value == "swipe" => parse_swipe(options)?,
+        "gesture"
+            if options.is_empty()
+                && matches!(
+                    value.as_str(),
+                    "home" | "app-switcher" | "control-center" | "notification-center" | "back"
+                ) =>
+        {
+            json!({"type":"gesture","gesture":value})
+        }
+        _ => return Err(invalid_ui(value)),
+    };
+    Ok(UiAction::Input(payload))
+}
+
+fn parse_swipe(options: &[String]) -> Result<serde_json::Value, SimctlParseError> {
+    let mut args = options.iter();
+    let (mut from, mut to, mut duration, mut hold) = (None, None, None, None);
+    let mut normalized = false;
+    while let Some(flag) = args.next() {
+        if flag == "--normalized" && !normalized {
+            normalized = true;
+            continue;
+        }
+        let val = args.next().ok_or_else(|| invalid_ui(flag))?;
+        let ms = || val.parse::<u64>().map_err(|_| invalid_ui(val));
+        match flag.as_str() {
+            "--from" if from.is_none() => from = Some(val),
+            "--to" if to.is_none() => to = Some(val),
+            "--duration-ms" if duration.is_none() => duration = Some(ms()?),
+            "--hold-ms" if hold.is_none() => hold = Some(ms()?),
+            _ => return Err(invalid_ui(flag)),
+        }
+    }
+    let pair = |raw: Option<&String>, arg| {
+        let val = raw.ok_or(SimctlParseError::MissingArg {
+            subcommand: "ui",
+            arg,
+        })?;
+        let (x, y) = val.split_once(',').ok_or_else(|| invalid_ui(val))?;
+        let num = |s: &str| {
+            s.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n >= 0.0 && (!normalized || *n <= 1.0))
+                .ok_or_else(|| invalid_ui(val))
+        };
+        Ok::<_, SimctlParseError>((num(x)?, num(y)?))
+    };
+    let (x, y) = pair(from, "--from")?;
+    let (end_x, end_y) = pair(to, "--to")?;
+    Ok(
+        serde_json::json!({"type":"swipe","from_x":x,"from_y":y,"to_x":end_x,"to_y":end_y,
+        "duration_ms":duration,"hold_ms":hold,"normalized":normalized}),
+    )
 }
 
 fn parse_ui_appearance(args: &[String]) -> Result<UiAction, SimctlParseError> {
@@ -859,7 +962,7 @@ fn next_log_val(
     })
 }
 
-fn take_device<'a>(
+pub(crate) fn take_device<'a>(
     subcommand: &'static str,
     args: &'a [String],
 ) -> Result<(String, &'a [String]), SimctlParseError> {

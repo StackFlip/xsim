@@ -12,10 +12,10 @@ use xsim_core::env::XsimPaths;
 use xsim_runtime::{ContainerEngine, DiscoveredRuntime, discover_prepared_runtimes};
 
 use crate::session::{
-    SessionState, boot_device, extract_simctl_child_env, inspect_session_state,
-    inspect_standby_fast, launch_app_in_device, probe_serve_health, record_video_device,
-    resume_device, resume_device_fast, screenshot_device, shutdown_device,
-    spawn_in_device_with_env, standby_device, wait_for_boot_ready,
+    SessionState, extract_simctl_child_env, inspect_session_state, inspect_standby_fast,
+    launch_app_in_device, probe_serve_health, record_video_device, resume_device,
+    resume_device_fast, screenshot_device, shutdown_device, spawn_in_device_with_env,
+    standby_device, wait_for_boot_ready,
 };
 use crate::store::{
     DeviceSet, SessionRecord, StoredDevice, device_layout, find_app_bundle, generate_uuid_v4_upper,
@@ -188,6 +188,8 @@ pub fn execute_simctl(cmd: &SimctlCommand, ctx: &SimctlContext) -> SimctlOutcome
 
 fn execute_developer_command(ctx: &SimctlContext, cmd: &SimctlCommand) -> SimctlOutcome {
     match cmd {
+        SimctlCommand::Preset { device, preset } => preset.execute(ctx, device),
+        SimctlCommand::Snapshot { action, json } => crate::snapshot::execute(ctx, action, *json),
         SimctlCommand::PbCopy { device } => crate::dev_ops::exec_pbcopy(ctx, device),
         SimctlCommand::PbPaste { device } => crate::dev_ops::exec_pbpaste(ctx, device),
         SimctlCommand::Ui { device, action } => crate::dev_ops::exec_ui(ctx, device, action),
@@ -573,9 +575,18 @@ fn exec_erase(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
                 );
             }
             erased_any = true;
+            let _guard = match crate::snapshot::device_guard(ctx, dev) {
+                Ok(lock) => lock,
+                Err(err) => return SimctlOutcome::err(1, err),
+            };
             let layout = device_layout(&ctx.paths, &dev.udid);
             if let Err(err) = crate::session::remove_dir_tree(&layout.session_dir, ctx.engine) {
                 return SimctlOutcome::err(1, err);
+            }
+            if let Err(err) = fs::remove_file(layout.device_dir.join(crate::preset::CONFIG))
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return SimctlOutcome::err(1, format!("remove device preset failed: {err}"));
             }
             if let Err(err) = fs::create_dir_all(&layout.data_dir) {
                 return SimctlOutcome::err(1, format!("recreate device data dir failed: {err}"));
@@ -727,7 +738,7 @@ fn exec_boot(ctx: &SimctlContext, selector: &str, fresh: bool) -> SimctlOutcome 
         Ok(r) => r,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    if let Err(err) = boot_device(&ctx.paths, rt, &dev, ctx.engine, fresh, &ctx.env_vars) {
+    if let Err(err) = crate::preset::boot(ctx, rt, &dev, fresh) {
         return SimctlOutcome::err(1, err);
     }
     if let Err(err) = flush_pending_offline_apps(ctx, &dev, rt) {
@@ -945,7 +956,7 @@ fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
         Ok(r) => r,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    if let Err(err) = boot_device(&ctx.paths, rt, &dev, ctx.engine, false, &ctx.env_vars) {
+    if let Err(err) = crate::preset::boot(ctx, rt, &dev, false) {
         return SimctlOutcome::err(1, err);
     }
     let record = match load_session_record(&ctx.paths, &dev.udid) {
@@ -1099,7 +1110,7 @@ fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) ->
                 Ok(r) => r,
                 Err(err) => return SimctlOutcome::err(1, err),
             };
-            match boot_device(&ctx.paths, rt, &dev, ctx.engine, false, &ctx.env_vars) {
+            match crate::preset::boot(ctx, rt, &dev, false) {
                 Ok(rec) => rec,
                 Err(err) => return SimctlOutcome::err(1, err),
             }
@@ -1237,6 +1248,10 @@ fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlO
             format!("Unable to install in current state: Standby ({})", dev.udid),
         );
     }
+    let _guard = match crate::snapshot::device_guard(ctx, &dev) {
+        Ok(lock) => lock,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
     let rt = find_device_runtime(&runtimes, &dev);
     let target_arch = crate::ipa::target_arch(rt);
@@ -1297,6 +1312,10 @@ fn exec_uninstall(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> Simct
             ),
         );
     }
+    let _guard = match crate::snapshot::device_guard(ctx, &dev) {
+        Ok(lock) => lock,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
     let rt = find_device_runtime(&runtimes, &dev);
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
     if let Some(rt_ref) = rt
