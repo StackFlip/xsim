@@ -705,31 +705,22 @@ import ctypes
 import glob
 import os
 import signal
-import subprocess
 import time
 
-ps = subprocess.run(
-    ["ps", "-eo", "pid,ppid,stat,wchan:24,cmd"],
-    capture_output=True,
-    text=True,
-    check=False,
-)
-print("=== PS ===")
-print((ps.stdout or "") + (ps.stderr or ""), end="")
-
-def read_text(path: str) -> str:
+def read_text(path: str, fallback: str | None = None) -> str:
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             return fh.read()
     except OSError as exc:
-        return f"<err:{exc}>"
+        return fallback if fallback is not None else f"<err:{exc}>"
+
+def stat_fields(path: str) -> tuple[str, list[str]]:
+    # The parenthesized comm can itself contain spaces and closing parentheses.
+    prefix, _, rest = read_text(path, "").rpartition(")")
+    return prefix.partition("(")[2], rest.split()
 
 def parse_stat(path: str) -> tuple[str, int] | None:
-    raw = read_text(path)
-    _, sep, rest = raw.rpartition(")")
-    if not sep:
-        return None
-    fields = rest.split()
+    _, fields = stat_fields(path)
     if len(fields) <= 12:
         return None
     try:
@@ -737,10 +728,18 @@ def parse_stat(path: str) -> tuple[str, int] | None:
     except ValueError:
         return None
 
+print("=== PS ===")
+print("PID PPID STAT WCHAN CMD")
 dpids: list[str] = []
-for cmdline_path in sorted(glob.glob("/proc/[0-9]*/cmdline")):
-    pid = cmdline_path.split("/")[2]
-    cmdline = read_text(cmdline_path).replace("\x00", " ")
+for pid in sorted(filter(str.isdigit, os.listdir("/proc")), key=int):
+    comm, fields = stat_fields(f"/proc/{pid}/stat")
+    if len(fields) < 2:
+        continue
+    state, ppid = fields[:2]
+    wchan = read_text(f"/proc/{pid}/wchan", "?").strip() or "-"
+    cmdline = read_text(f"/proc/{pid}/cmdline", "").rstrip("\x00").replace("\x00", " ")
+    command = (cmdline or f"[{comm}]").replace("\n", "\\n").replace("\r", "\\r")
+    print(f"{pid} {ppid} {state} {wchan:<24.24} {command}")
     if "darlingserver" in cmdline:
         dpids.append(pid)
 

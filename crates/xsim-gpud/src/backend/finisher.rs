@@ -7,14 +7,12 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use metal2vulkan_runtime::{ComputePipelineState, RenderPipelineState};
+use metal2vulkan_runtime::ComputePipelineState;
 
 use super::state::AsyncRenderPipeline;
 use super::{PreparedRenderPipeline, VulkanHost};
 
 enum FinishJob {
-    #[expect(dead_code, reason = "retained sync-compile render finish variant")]
-    Render(RenderPipelineState),
     Compute(ComputePipelineState),
     CompileAndFinishRender {
         prep: Box<PreparedRenderPipeline>,
@@ -68,11 +66,6 @@ impl PipelineFinisher {
             queue,
             workers: Mutex::new(workers),
         }
-    }
-
-    #[expect(dead_code, reason = "retained sync-compile enqueue helper")]
-    pub(crate) fn enqueue_render(&self, state: RenderPipelineState) {
-        self.enqueue(FinishJob::Render(state));
     }
 
     pub(crate) fn enqueue_compute(&self, state: ComputePipelineState) {
@@ -158,9 +151,6 @@ fn worker_loop(queue: &Arc<(Mutex<FinisherQueue>, Condvar)>, trace_enabled: bool
 
 fn run_finish_job(job: FinishJob, trace_enabled: bool) {
     match job {
-        FinishJob::Render(state) => {
-            finish_precompiled("render", || state.finish_pipeline(), trace_enabled);
-        }
         FinishJob::Compute(state) => {
             finish_precompiled("compute", || state.finish_pipeline(), trace_enabled);
         }

@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import math
 import mmap
+import os
 import plistlib
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -221,6 +223,29 @@ void* __bsd_syscall_table[600] = {
             content = (REPO_ROOT / rel).read_text(encoding="utf-8")
             for token in BANNED_HOST_TOKENS:
                 self.assertNotIn(token, content)
+
+    @unittest.skipUnless(Path("/proc/self/stat").is_file(), "requires Linux procfs")
+    def test_freeze_probe_lists_processes_without_ps(self) -> None:
+        probe = run_compat_suite._FREEZE_DIAG_PROBE_PY
+        self.assertNotIn("subprocess", probe)
+        # Never signal a host process during the probe's spin diagnostics.
+        setup = (
+            "from unittest.mock import patch\n"
+            "patch('ctypes.CDLL', side_effect=OSError).start()\n"
+            "patch('time.sleep').start()\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", setup + probe],
+            env={**os.environ, "PATH": ""},
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=25,
+        )
+        table, _, _ = result.stdout.partition("\n=== DARLINGSERVER MAPS")
+        self.assertTrue(table.startswith("=== PS ===\nPID PPID STAT WCHAN CMD\n"))
+        row = re.compile(rf"^{os.getpid()} {os.getppid()} \S+ \S+\s+\S")
+        self.assertTrue(any(row.match(line) for line in table.splitlines()))
 
     def test_parses_contract_probe_output_with_mixed_syscall_logs(self) -> None:
         sample = (
