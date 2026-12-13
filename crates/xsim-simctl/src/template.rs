@@ -389,6 +389,26 @@ fn deferred_jobs_succeeded(session_dir: &Path) -> bool {
             .is_some_and(Vec::is_empty)
 }
 
+fn wallpaper_settled_for_template(session_dir: &Path) -> bool {
+    let Ok(bytes) = fs::read(session_dir.join("boot-phases.json")) else {
+        return true;
+    };
+    let Ok(phases) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let is_full = phases
+        .get("boot_profile")
+        .and_then(serde_json::Value::as_str)
+        == Some("full");
+    let saw_home_ui = phases.pointer("/phases_ms/home_ui_seen_ms").is_some();
+    if is_full && saw_home_ui {
+        return phases
+            .pointer("/phases_ms/wallpaper_seen_ms")
+            .is_some_and(serde_json::Value::is_number);
+    }
+    true
+}
+
 fn no_user_apps(data: &Path) -> bool {
     let apps = data.join("Containers/Bundle/Application");
     match fs::symlink_metadata(&apps) {
@@ -435,6 +455,7 @@ pub fn maybe_auto_capture_template(
     if !layout.data_dir.join(MIGRATION_PLIST).is_file()
         || !layout.session_dir.join("home-ready").is_file()
         || !deferred_jobs_succeeded(&layout.session_dir)
+        || !wallpaper_settled_for_template(&layout.session_dir)
         || !no_user_apps(&layout.data_dir)
     {
         return Ok(None);
@@ -963,6 +984,48 @@ mod tests {
         assert!(!layout.data_dir.exists());
 
         crate::session::make_dirs_writable_recursive(&root);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_capture_skips_full_profile_without_wallpaper_and_captures_when_settled() {
+        let (root, paths, dev) = migrated_device();
+        let layout = device_layout(&paths, &dev.udid);
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        fs::write(layout.session_dir.join("home-ready"), b"").unwrap();
+        let phases = layout.session_dir.join("boot-phases.json");
+        fs::write(
+            &phases,
+            r#"{"boot_profile":"full","phases_ms":{"home_ui_seen_ms":16000,"home_ready_ms":41000,"deferred_rc":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            maybe_auto_capture_template(
+                &paths,
+                ContainerEngine::Docker,
+                &dev,
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap(),
+            None
+        );
+        fs::write(
+            &phases,
+            r#"{"boot_profile":"full","phases_ms":{"home_ui_seen_ms":16000,"wallpaper_seen_ms":17000,"home_ready_ms":17250,"deferred_rc":0}}"#,
+        )
+        .unwrap();
+        assert!(
+            maybe_auto_capture_template(
+                &paths,
+                ContainerEngine::Docker,
+                &dev,
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+            .is_some()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

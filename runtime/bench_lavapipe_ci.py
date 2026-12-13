@@ -8,9 +8,11 @@ import json
 import math
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,112 @@ def health(sock: Path) -> tuple[int, int, int]:
     if width <= 0 or height <= 0 or count < 0:
         raise ValueError("Invalid framebuffer dimensions or frame counter")
     return width, height, count
+
+
+def unix_post_json(sock: Path, endpoint: str, payload: dict[str, Any], timeout: float = 5.0) -> bytes:
+    """Send a bounded HTTP JSON POST request over the per-device Unix socket."""
+    body_bytes = json.dumps(payload).encode("utf-8")
+    deadline = time.monotonic() + timeout
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(timeout)
+        conn.connect(str(sock))
+        header = (
+            f"POST {endpoint} HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body_bytes)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        conn.sendall(header + body_bytes)
+        raw = bytearray()
+        while len(raw) <= 1024 * 1024:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"POST {endpoint} timed out")
+            conn.settimeout(remaining)
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            raw.extend(chunk)
+        else:
+            raise ValueError(f"POST {endpoint} response too large")
+    head, sep, body = raw.partition(b"\r\n\r\n")
+    if not sep or head.split()[1:2] != [b"200"]:
+        raise OSError(f"POST {endpoint} failed: {head[:128]!r}")
+    return bytes(body)
+
+
+def _boot_phases_home_ready(phases_path: Path) -> bool:
+    if not phases_path.is_file():
+        return False
+    with suppress(OSError, ValueError):
+        data = json.loads(phases_path.read_text(encoding="utf-8"))
+        phases = data.get("phases_ms") if isinstance(data, dict) else None
+        if isinstance(phases, dict) and isinstance(phases.get("home_ready_ms"), (int, float)):
+            return True
+    return False
+
+
+def wait_for_home_settled(record: dict[str, Any], timeout: float = 90.0) -> float:
+    """Wait until SpringBoard Home is visible and initial boot settling completes."""
+    sock = Path(record["socket_dir"]) / "serve.sock"
+    session_raw = record.get("session_dir")
+    session_dir = Path(session_raw) if isinstance(session_raw, str) and session_raw else None
+    home_ready_marker = session_dir / "home-ready" if session_dir else None
+    phases_file = session_dir / "boot-phases.json" if session_dir else None
+    start = time.monotonic()
+    deadline = start + timeout
+    first_home_at: float | None = None
+    while True:
+        with suppress(OSError, ValueError, TimeoutError):
+            snap = json.loads(unix_get(sock, "/a11y/snapshot", 5))
+            if (
+                isinstance(snap, dict)
+                and snap.get("bundle_id") == "com.apple.springboard"
+                and len(snap.get("nodes", [])) >= 10
+            ):
+                now = time.monotonic()
+                if first_home_at is None:
+                    first_home_at = now
+                settled = (
+                    (home_ready_marker is not None and home_ready_marker.is_file())
+                    or (phases_file is not None and _boot_phases_home_ready(phases_file))
+                    or (now - first_home_at) >= 25.0
+                )
+                if settled:
+                    return round(now - start, 3)
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timed out after {timeout}s waiting for settled Home screen")
+        time.sleep(0.5)
+
+
+def active_swipes(sock: Path) -> tuple[int, float]:
+    """Perform two horizontal Home swipes and return `(active_frames, active_fps)`."""
+    _, _, before = health(sock)
+    start = time.monotonic()
+    for from_x, to_x in ((0.85, 0.15), (0.15, 0.85)):
+        unix_post_json(
+            sock,
+            "/input",
+            {
+                "type": "swipe",
+                "normalized": True,
+                "from_x": from_x,
+                "from_y": 0.5,
+                "to_x": to_x,
+                "to_y": 0.5,
+                "duration_ms": 220,
+                "steps": 10,
+            },
+            timeout=5.0,
+        )
+        time.sleep(0.75)
+    _, _, after = health(sock)
+    elapsed = time.monotonic() - start
+    if after < before or elapsed <= 0:
+        return 0, 0.0
+    frames = after - before
+    return frames, round(frames / elapsed, 3)
 
 
 def memory(record: dict[str, Any]) -> dict[str, Any]:
@@ -64,6 +172,10 @@ def sample(record: dict[str, Any], profile: str, dest: Path, seconds: float) -> 
         raise ValueError("Screenshot dimensions differ from /health")
     metrics["nonwhite_frac"] = round(sum(min(pixel) < 235 for pixel in grid) / len(grid), 4)
     metrics["color_frac"] = round(sum(max(pixel) - min(pixel) >= 20 for pixel in grid) / len(grid), 4)
+    active_frames, active_fps = 0, 0.0
+    if sock.exists():
+        with suppress(OSError, ValueError, TimeoutError):
+            active_frames, active_fps = active_swipes(sock)
     return {
         "profile": profile,
         "width": width,
@@ -71,6 +183,8 @@ def sample(record: dict[str, Any], profile: str, dest: Path, seconds: float) -> 
         "frames": after - before,
         "seconds": round(elapsed, 4),
         "fps": round((after - before) / elapsed, 3),
+        "active_frames": active_frames,
+        "active_fps": active_fps,
         "screenshot": str(shot),
         "visual": metrics,
         **memory(record),
@@ -92,7 +206,9 @@ def measure(binary: str, state: Path, udid: str, profile: str, dest: Path, secon
     simctl("boot")
     try:
         simctl("bootstatus")
-        return sample(json.loads(session.read_text()), profile, dest, seconds)
+        record = json.loads(session.read_text())
+        settle_s = wait_for_home_settled(record)
+        return {**sample(record, profile, dest, seconds), "home_settle_s": settle_s}
     finally:
         simctl("shutdown")
 
@@ -125,9 +241,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         for r in results:
             print(
-                f"{r['profile']} {r['width']}x{r['height']} {r['fps']} fps, nonblack {r['visual']['nonblack_frac']}, "
-                f"color {r['visual']['color_frac']}, cgroup bytes {r['cgroup_memory_bytes']}, "
-                f"RSS MiB {r['process_rss_mib']}"
+                f"{r['profile']} {r['width']}x{r['height']} {r['fps']} fps (active {r.get('active_fps', 0.0)} fps), "
+                f"nonblack {r['visual']['nonblack_frac']}, color {r['visual']['color_frac']}, "
+                f"cgroup bytes {r['cgroup_memory_bytes']}, RSS MiB {r['process_rss_mib']}"
             )
     return 0
 

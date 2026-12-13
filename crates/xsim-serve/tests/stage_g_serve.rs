@@ -1381,12 +1381,12 @@ fn hardware_button_taps_holds_and_face_id_gestures() -> Result<(), Box<dyn Error
         input_request(addr, &json!({"type":"gesture","gesture":"invalid"}))?,
         400
     );
-    for (gesture, from, to, steps) in [
-        ("home", (0.5, 0.985), (0.5, 0.55), 12),
-        ("app-switcher", (0.5, 0.985), (0.5, 0.62), 16),
-        ("control-center", (0.88, 0.025), (0.88, 0.35), 12),
-        ("notification-center", (0.35, 0.02), (0.35, 0.45), 12),
-        ("back", (0.015, 0.5), (0.45, 0.5), 12),
+    for (gesture, from, to, steps, hold_ticks) in [
+        ("home", (0.5, 0.985), (0.5, 0.55), 12, 0),
+        ("app-switcher", (0.5, 0.994), (0.5, 0.68), 16, 13),
+        ("control-center", (0.88, 0.025), (0.88, 0.35), 12, 0),
+        ("notification-center", (0.35, 0.02), (0.35, 0.45), 12, 0),
+        ("back", (0.008, 0.5), (0.72, 0.5), 14, 0),
     ] {
         let start = Instant::now();
         assert_eq!(
@@ -1402,6 +1402,9 @@ fn hardware_button_taps_holds_and_face_id_gestures() -> Result<(), Box<dyn Error
             vec![[1, 0, 3]; steps - 1]
         );
         expect_touch(&mut socket, 3, to)?;
+        for _ in 0..hold_ticks {
+            expect_touch(&mut socket, 3, to)?;
+        }
         expect_touch(&mut socket, 2, to)?;
     }
     handle.shutdown();

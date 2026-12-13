@@ -756,6 +756,7 @@ const INVALID_INPUT: ControlError = ("400 Bad Request", "invalid_input_event");
 const INPUT_UNAVAILABLE: ControlError = ("503 Service Unavailable", "input_unavailable");
 const MAX_PRESS_MS: u64 = 5000;
 const MAX_SWIPE_HOLD_MS: u64 = 3000;
+const SWIPE_HOLD_STEP_MS: u64 = 40;
 const MAX_SWIPE_STEPS: u16 = 60;
 const HID_INTERVAL: Duration = Duration::from_millis(14);
 const AUTO_HID_LIMIT: usize = 64;
@@ -883,10 +884,10 @@ impl Swipe {
     fn named(name: &str) -> Result<Self, ControlError> {
         let (from_x, from_y, to_x, to_y, duration_ms, hold_ms, steps) = match name {
             "home" => (0.50, 0.985, 0.50, 0.55, 220, 0, 12),
-            "app-switcher" => (0.50, 0.985, 0.50, 0.62, 260, 500, 16),
+            "app-switcher" => (0.50, 0.994, 0.50, 0.68, 300, 550, 16),
             "control-center" => (0.88, 0.025, 0.88, 0.35, 240, 0, 12),
             "notification-center" => (0.35, 0.02, 0.35, 0.45, 240, 0, 12),
-            "back" => (0.015, 0.50, 0.45, 0.50, 220, 0, 12),
+            "back" => (0.008, 0.50, 0.72, 0.50, 240, 0, 14),
             _ => return Err(INVALID_INPUT),
         };
         Ok(Self {
@@ -931,9 +932,7 @@ impl Swipe {
                 },
             )?;
         }
-        thread::sleep(Duration::from_millis(
-            self.hold_ms.unwrap_or(0).min(MAX_SWIPE_HOLD_MS),
-        ));
+        total += hold_stationary_touch(ctx, end_x, end_y, self.hold_ms.unwrap_or(0))?;
         Ok(total
             + forward(
                 ctx,
@@ -943,6 +942,36 @@ impl Swipe {
                 },
             )?)
     }
+}
+
+fn hold_stationary_touch(
+    ctx: &ServeCtx,
+    x_norm_bp: u16,
+    y_norm_bp: u16,
+    hold_ms: u64,
+) -> Result<u64, ControlError> {
+    let clamped = hold_ms.min(MAX_SWIPE_HOLD_MS);
+    let hold_ticks = clamped / SWIPE_HOLD_STEP_MS;
+    if hold_ticks == 0 {
+        thread::sleep(Duration::from_millis(clamped));
+        return Ok(0);
+    }
+    let total_hold = Duration::from_millis(clamped);
+    let count_u32 = u32::try_from(hold_ticks).unwrap_or(u32::MAX);
+    let start = Instant::now();
+    let mut sent = 0_u64;
+    for tick in 1..=hold_ticks {
+        let tick_u32 = u32::try_from(tick).unwrap_or(count_u32);
+        thread::sleep((total_hold * tick_u32 / count_u32).saturating_sub(start.elapsed()));
+        sent += forward(
+            ctx,
+            InputEvent::TouchMove {
+                x_norm_bp,
+                y_norm_bp,
+            },
+        )?;
+    }
+    Ok(sent)
 }
 
 fn send_text(ctx: &ServeCtx, text: &str, mode: TextMode) -> Result<u64, ControlError> {
@@ -2077,5 +2106,20 @@ mod tests {
         for dir in [root, root_f, root_s] {
             std::fs::remove_dir_all(dir).ok();
         }
+    }
+
+    #[test]
+    fn named_gestures_cover_app_switcher_and_back_edge_thresholds() {
+        let switcher = Swipe::named("app-switcher").unwrap();
+        assert!(switcher.from_y >= 0.99);
+        assert_eq!(switcher.hold_ms, Some(550));
+        assert!(switcher.hold_ms.unwrap_or(0) / SWIPE_HOLD_STEP_MS >= 10);
+
+        let back = Swipe::named("back").unwrap();
+        assert!(back.from_x <= 0.01);
+        assert!(back.to_x >= 0.70);
+        assert_eq!(back.hold_ms, Some(0));
+
+        assert!(Swipe::named("unknown").is_err());
     }
 }

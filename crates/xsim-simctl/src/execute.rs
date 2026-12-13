@@ -1038,14 +1038,50 @@ fn exec_template(ctx: &SimctlContext, action: &TemplateAction) -> SimctlOutcome 
     }
 }
 
-fn exec_shutdown(ctx: &SimctlContext, selector: &str, standby: bool) -> SimctlOutcome {
-    if standby {
-        return exec_standby(ctx, selector);
+fn shutdown_all_devices(ctx: &SimctlContext, state: &LoadedState, standby: bool) -> SimctlOutcome {
+    let mut warnings = String::new();
+    for (idx, dev) in state.set.devices.iter().enumerate() {
+        let Some(Some(record)) = state.live_sessions.get(idx) else {
+            continue;
+        };
+        if standby {
+            if state.session_states.get(idx).copied() == Some(SessionState::Booted)
+                && let Err(err) = standby_device(&ctx.paths, record)
+            {
+                return SimctlOutcome::err(1, err);
+            }
+            continue;
+        }
+        if let Err(err) = shutdown_device(&ctx.paths, record) {
+            return SimctlOutcome::err(1, err);
+        }
+        let capture_engine = ContainerEngine::parse_name(&record.engine).unwrap_or(ctx.engine);
+        if let Err(err) = crate::template::maybe_auto_capture_template(
+            &ctx.paths,
+            capture_engine,
+            dev,
+            find_device_runtime(&state.runtimes, dev),
+            &ctx.env_vars,
+        ) {
+            writeln!(warnings, "warning: golden template capture failed: {err}").ok();
+        }
     }
+    let mut outcome = SimctlOutcome::ok_text(String::new());
+    outcome.stderr = warnings;
+    outcome
+}
+
+fn exec_shutdown(ctx: &SimctlContext, selector: &str, standby: bool) -> SimctlOutcome {
     let state = match load_reconciled_state(ctx) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
+    if selector.eq_ignore_ascii_case("all") {
+        return shutdown_all_devices(ctx, &state, standby);
+    }
+    if standby {
+        return exec_standby(ctx, selector);
+    }
     let dev = match resolve_device(&state.set.devices, &state.booted_flags, selector) {
         Ok(d) => d.clone(),
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
@@ -2218,6 +2254,70 @@ mod tests {
         let entries = crate::template::list_templates(&ctx.paths).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries.first().unwrap().engine.as_deref(), Some("docker"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shutdown_all_succeeds_for_zero_and_multiple_booted_devices() {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-shutdown-all-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        let ctx = setup_template_exec_ctx(&root);
+        let empty = execute_simctl(
+            &SimctlCommand::Shutdown {
+                device: "all".to_owned(),
+                standby: false,
+            },
+            &ctx,
+        );
+        assert_eq!(empty.exit_code, EXIT_OK, "{}", empty.stderr);
+        assert_eq!(empty.stdout, "");
+
+        let mut servers = Vec::new();
+        let mut udids = Vec::new();
+        for idx in 0..2 {
+            let udid = create_migrated_device(&ctx);
+            let layout = device_layout(&ctx.paths, &udid);
+            fs::create_dir_all(&layout.session_dir).unwrap();
+            let sock_dir = root.join(format!("sock-{idx}"));
+            fs::create_dir_all(&sock_dir).unwrap();
+            let pid = std::process::id();
+            let record = SessionRecord {
+                udid: udid.clone(),
+                engine: "/bin/false".to_owned(),
+                container_name: format!("mock-all-{idx}"),
+                gpud_pid: None,
+                serve_pid: None,
+                serve_starttime: None,
+                power_pid: None,
+                container_pid: Some(pid),
+                container_starttime: crate::session::read_proc_starttime(pid),
+                cgroup_freeze_path: None,
+                standby: false,
+                socket_dir: sock_dir.clone(),
+                session_dir: layout.session_dir,
+            };
+            crate::store::save_session_record(&ctx.paths, &record).unwrap();
+            servers.push(spawn_mock_serve_health(&sock_dir.join("serve.sock")));
+            udids.push(udid);
+        }
+
+        let all = execute_simctl(
+            &SimctlCommand::Shutdown {
+                device: "all".to_owned(),
+                standby: false,
+            },
+            &ctx,
+        );
+        for (stop, server) in servers {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            server.join().unwrap();
+        }
+        assert_eq!(all.exit_code, EXIT_OK, "{}", all.stderr);
+        for udid in udids {
+            assert!(!device_layout(&ctx.paths, &udid).session_json.exists());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

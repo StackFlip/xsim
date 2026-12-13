@@ -1350,6 +1350,86 @@ echo "Test Case '-[Test $SIMCTL_CHILD_XSIM_SHARD_TEST_ID]' passed (0.1 seconds).
     fs::remove_dir_all(root).unwrap();
 }
 
+fn seed_session_with_pid(ctx: &SimctlContext, root: &Path, udid: &str, pid: u32) {
+    let starttime = xsim_simctl::session::read_proc_starttime(pid);
+    assert!(
+        fs::write(
+            ctx.paths
+                .state_dir
+                .join(format!("devices/{udid}/session.json")),
+            serde_json::json!({
+                "udid": udid, "engine": "/bin/false", "container_name": "offline",
+                "session_dir": root.join(udid), "socket_dir": root.join(udid),
+                "cgroup_freeze_path": root.join(udid).join("cgroup.freeze"),
+                "container_pid": pid, "container_starttime": starttime
+            })
+            .to_string(),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn pool_replace_cleans_dead_session_and_simctl_lease() {
+    use std::io::{Read as _, Write as _};
+    use xsim_runtime::supervisor::{
+        FleetSupervisor, HostAdmissionPolicy, LeaseOwnerKind, LeaseRequest,
+    };
+    let root = fresh_temp_dir("replace-clean");
+    let ctx = make_ctx(&root);
+    let pool = ctx.paths.state_dir.join("fleet/pool/ios");
+    fs::create_dir_all(&pool).unwrap();
+    for udid in ["A", "B"] {
+        let slot = serde_json::json!({"slot_id":udid,"udid":udid,"state":"ready"});
+        fs::write(pool.join(format!("{udid}.json")), slot.to_string()).unwrap();
+    }
+    let _dead_sock = mock_watchdog(&ctx, &root, "A").unwrap();
+    seed_session_with_pid(&ctx, &root, "A", 999_999_999);
+    let sup = FleetSupervisor::new(&ctx.paths.state_dir, HostAdmissionPolicy::default());
+    let mut lease_req = LeaseRequest::new("A", "simctl-A", LeaseOwnerKind::Simctl);
+    lease_req.requires_gpu = false;
+    let guard = sup.acquire_lease(&lease_req).unwrap();
+    let pid = std::process::id();
+    let ticks = xsim_runtime::jetsam::read_proc_start_ticks(pid).unwrap();
+    sup.handoff_lease_to_process(guard, pid, ticks, None)
+        .unwrap();
+
+    let listener = mock_watchdog(&ctx, &root, "B").unwrap();
+    seed_session_with_pid(&ctx, &root, "B", pid);
+    fs::write(root.join("B/cgroup.freeze"), "1\n").unwrap();
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let start = std::time::Instant::now();
+        let mut requests = 0;
+        while start.elapsed().as_secs() < 10 && requests < 3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let mut buf = [0; 1024];
+            let n = stream.read(&mut buf).unwrap();
+            assert!(buf[..n].starts_with(b"GET /health "));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                .unwrap();
+            requests += 1;
+        }
+    });
+    let outcome = run_ci_fixture(
+        &ctx,
+        &root,
+        "test \"$3\" = B\necho \"Test Case '-[Test $SIMCTL_CHILD_XSIM_SHARD_TEST_ID]' passed (0.1 seconds).\"",
+        &["--replace-dead", "--watchdog-timeout", "2"],
+    )
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(outcome.exit_code, 0, "{}", outcome.stderr);
+    assert!(!ctx.paths.state_dir.join("devices/A/session.json").exists());
+    assert!(!ctx.paths.state_dir.join("fleet/leases/A.json").exists());
+    assert!(!root.join("A/serve.sock").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn rejects_out_of_range_ci_flags_and_unresponsive_serve() {
     use std::time::Duration;

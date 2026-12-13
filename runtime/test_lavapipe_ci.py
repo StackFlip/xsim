@@ -56,15 +56,71 @@ class LavapipeTests(unittest.TestCase):
             argv = ["--udid", "D", "--state-dir", folder, "--output-dir", folder, "--json"]
             out = io.StringIO()
             results = [{"width": 4, "height": 2}, {"width": 8, "height": 4}]
+            expected = [{**item, "home_settle_s": 0.25} for item in results]
             with (
                 patch.object(bench.subprocess, "run", side_effect=simctl),
+                patch.object(bench, "wait_for_home_settled", return_value=0.25) as wait_mock,
                 patch.object(bench, "sample", side_effect=[*results, ValueError("bad PNG")]),
                 redirect_stdout(out),
             ):
                 self.assertEqual(bench.main(argv), 0)
-                self.assertEqual(json.loads(out.getvalue())["results"], results)
+                self.assertEqual(json.loads(out.getvalue())["results"], expected)
+                self.assertEqual(wait_mock.call_count, 2)
                 self.assertEqual(bench.main(argv), 1)
             self.assertEqual(verbs, ["boot", "bootstatus", "shutdown"] * 3)
+
+    def test_wait_for_home_settled_and_active_swipes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sess = root / "session"
+            sess.mkdir()
+            sock = root / "serve.sock"
+            sock.write_text("")
+            record = {"socket_dir": str(root), "session_dir": str(sess)}
+
+            def fake_a11y(_sock: Path, endpoint: str, _timeout: float) -> bytes:
+                self.assertEqual(endpoint, "/a11y/snapshot")
+                if not (sess / "home-ready").exists():
+                    (sess / "home-ready").write_text("1\n")
+                    return json.dumps({"bundle_id": "com.apple.springboard", "nodes": []}).encode()
+                return json.dumps(
+                    {"bundle_id": "com.apple.springboard", "nodes": [{"id": i} for i in range(12)]}
+                ).encode()
+
+            with (
+                patch.object(bench, "unix_get", side_effect=fake_a11y),
+                patch.object(bench.time, "sleep"),
+                patch.object(bench.time, "monotonic", side_effect=[10.0, 10.5, 11.2, 11.5]),
+            ):
+                settle_s = bench.wait_for_home_settled(record, timeout=10.0)
+            self.assertGreaterEqual(settle_s, 0.0)
+
+            with (
+                patch.object(bench, "unix_get", return_value=b'{"bundle_id":"com.apple.springboard","nodes":[]}'),
+                patch.object(bench.time, "sleep"),
+                patch.object(bench.time, "monotonic", side_effect=[0.0, 0.1, 2.0]),
+                self.assertRaises(TimeoutError),
+            ):
+                bench.wait_for_home_settled(record, timeout=1.0)
+
+            frame = encode_png(bytes([255, 0, 0, 255]) * 8, 4, 2, 16, XSIM_FRAME_RGBA)
+            health_seq = [
+                json.dumps(dict(ok=True, width=4, height=2, frames_received=n)).encode()
+                for n in (10, 40, 40, 56)
+            ]
+            health_gets = [health_seq[0], health_seq[1], frame, health_seq[2], health_seq[3]]
+            with (
+                patch.object(bench, "unix_get", side_effect=health_gets),
+                patch.object(bench, "unix_post_json", return_value=b'{"ok":true}') as post_mock,
+                patch.object(bench.time, "sleep"),
+                patch.object(bench.time, "monotonic", side_effect=[1.0, 3.0, 4.0, 6.0]),
+                patch.object(bench, "_read_proc_rss_mib", return_value=12),
+            ):
+                sampled = bench.sample(record, "lavapipe-1x", root, 2)
+            self.assertEqual(sampled["fps"], 15.0)
+            self.assertEqual(sampled["active_frames"], 16)
+            self.assertEqual(sampled["active_fps"], 8.0)
+            self.assertEqual(post_mock.call_count, 2)
 
     def test_rejects_unhealthy_or_empty_framebuffer(self) -> None:
         for ok, width in ((False, 1), (True, 0)):

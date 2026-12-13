@@ -384,6 +384,16 @@ pub enum MacPosture {
     AppArmorUnconfined,
 }
 
+/// Container networking namespace mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ContainerNetworkMode {
+    /// Share the host network namespace (`--network=host`) so guest `127.0.0.1` matches host loopback.
+    #[default]
+    Host,
+    /// Use the OCI engine's default isolated network (`slirp4netns` / Docker bridge).
+    EngineDefault,
+}
+
 /// Container isolation, capability drop/add, and namespace posture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerIsolationProfile {
@@ -395,6 +405,7 @@ pub struct ContainerIsolationProfile {
     pub no_new_privileges: bool,
     pub seccomp: ContainerSeccompPosture,
     pub mac: MacPosture,
+    pub network: ContainerNetworkMode,
 }
 
 impl ContainerIsolationProfile {
@@ -442,6 +453,7 @@ impl ContainerIsolationProfile {
                 no_new_privileges: false,
                 seccomp: ContainerSeccompPosture::EngineDefault,
                 mac: MacPosture::EngineDefault,
+                network: ContainerNetworkMode::Host,
             },
             ContainerEngine::Docker => Self {
                 identity,
@@ -462,6 +474,7 @@ impl ContainerIsolationProfile {
                 no_new_privileges: false,
                 seccomp: ContainerSeccompPosture::EngineDefault,
                 mac: MacPosture::AppArmorUnconfined,
+                network: ContainerNetworkMode::Host,
             },
         }
     }
@@ -711,6 +724,7 @@ pub struct ContainerLaunchOptions {
     pub isolation: ContainerIsolationProfile,
     pub resources: ContainerResourceCaps,
     pub display_scale: Option<u8>,
+    pub etc_overlay_dir: Option<PathBuf>,
 }
 
 impl ContainerLaunchOptions {
@@ -765,6 +779,7 @@ impl ContainerLaunchOptions {
             isolation: ContainerIsolationProfile::for_engine(engine),
             resources,
             display_scale: None,
+            etc_overlay_dir: None,
         }
     }
 
@@ -774,6 +789,14 @@ impl ContainerLaunchOptions {
             .is_some_and(|scale| !(1..=3).contains(&scale))
         {
             return Err("invalid XSIM_DISPLAY_SCALE, expected 1, 2 or 3".to_owned());
+        }
+        if let Some(dir) = &self.etc_overlay_dir
+            && !dir.is_absolute()
+        {
+            return Err(format!(
+                "etc_overlay_dir must be absolute, got {}",
+                dir.display()
+            ));
         }
         self.isolation.validate()?;
         self.resources.validate()
@@ -1292,7 +1315,7 @@ impl PreparedSessionLaunch {
         ];
         self.push_isolation_flags(&mut argv, &opts.isolation);
         push_resource_cap_flags(&mut argv, &opts.resources);
-        self.push_bind_mounts(&mut argv);
+        self.push_bind_mounts(&mut argv, opts.etc_overlay_dir.as_deref());
         self.push_env_vars(&mut argv);
         if let Some(scale) = opts.display_scale {
             argv.extend(["-e".to_owned(), format!("XSIM_DISPLAY_SCALE={scale}")]);
@@ -1303,6 +1326,9 @@ impl PreparedSessionLaunch {
     }
 
     fn push_isolation_flags(&self, argv: &mut Vec<String>, iso: &ContainerIsolationProfile) {
+        if iso.network == ContainerNetworkMode::Host {
+            argv.push("--network=host".to_owned());
+        }
         if self.engine == ContainerEngine::Podman && iso.userns == PodmanUsernsMode::KeepId {
             argv.push("--userns=keep-id".to_owned());
         }
@@ -1377,7 +1403,13 @@ impl PreparedSessionLaunch {
         Ok(())
     }
 
-    fn push_bind_mounts(&self, argv: &mut Vec<String>) {
+    fn push_bind_mounts(&self, argv: &mut Vec<String>, etc_overlay_dir: Option<&Path>) {
+        if let Some(etc_dir) = etc_overlay_dir {
+            for name in ["hostname", "hosts", "resolv.conf"] {
+                argv.push("-v".to_owned());
+                argv.push(format!("{}:/etc/{name}:ro", etc_dir.join(name).display()));
+            }
+        }
         let sock_opts = match self.engine {
             ContainerEngine::Podman => "rw,Z",
             ContainerEngine::Docker => "rw",
@@ -2390,5 +2422,33 @@ mod tests {
         launch.host_tz = Some("../../etc/passwd".to_owned());
         let (_, argv) = launch.to_detached_run_argv().unwrap();
         assert!(!argv.iter().any(|a| a.starts_with("XSIM_HOST_TZ=")));
+    }
+
+    #[test]
+    fn emits_host_network_by_default_and_supports_etc_overlay() {
+        for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
+            let (_, argv) = sample_launch(engine).to_detached_run_argv().unwrap();
+            assert!(argv.contains(&"--network=host".to_owned()));
+
+            let mut isolated = ContainerLaunchOptions::for_engine(engine);
+            isolated.isolation.network = ContainerNetworkMode::EngineDefault;
+            let (_, iso_argv) = sample_launch(engine)
+                .to_detached_run_argv_with_options(&isolated)
+                .unwrap();
+            assert!(!iso_argv.iter().any(|arg| arg == "--network=host"));
+        }
+
+        let mut bad_etc = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
+        bad_etc.etc_overlay_dir = Some(PathBuf::from("rel/etc"));
+        assert!(bad_etc.validate().is_err());
+
+        let mut with_etc = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
+        with_etc.etc_overlay_dir = Some(PathBuf::from("/run/user/1000/xs/dev/etc"));
+        let (_, argv) = sample_launch(ContainerEngine::Docker)
+            .to_detached_run_argv_with_options(&with_etc)
+            .unwrap();
+        for name in ["hostname", "hosts", "resolv.conf"] {
+            assert!(argv.contains(&format!("/run/user/1000/xs/dev/etc/{name}:/etc/{name}:ro")));
+        }
     }
 }

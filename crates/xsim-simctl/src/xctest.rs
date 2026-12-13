@@ -19,7 +19,7 @@ use xsim_core::env::XsimPaths;
 use xsim_runtime::ContainerEngine;
 use xsim_runtime::pool::StandbyPool;
 use xsim_runtime::supervisor::{
-    FleetSupervisor, HostAdmissionPolicy, validate_safe_token, write_json_atomic,
+    FleetSupervisor, HostAdmissionPolicy, LeaseOwnerKind, validate_safe_token, write_json_atomic,
 };
 
 use crate::execute::{SimctlContext, SimctlOutcome, json_outcome, load_reconciled_state};
@@ -2460,6 +2460,14 @@ struct ShardWorker<'a> {
     result: ShardResult,
 }
 
+fn cleanup_faulted_device(paths: &XsimPaths, udid: &str) {
+    if let Ok(Some(record)) = crate::store::load_session_record(paths, udid) {
+        drop(crate::session::shutdown_device(paths, &record));
+    }
+    let supervisor = FleetSupervisor::new(&paths.state_dir, HostAdmissionPolicy::default());
+    drop(supervisor.release_session_lease(udid, LeaseOwnerKind::Simctl));
+}
+
 impl ShardWorker<'_> {
     fn work(mut self) -> Result<ShardResult, String> {
         for spec in std::mem::take(&mut self.shard.cases) {
@@ -2540,6 +2548,7 @@ impl ShardWorker<'_> {
             HostAdmissionPolicy::default(),
         ));
         let failed_udid = self.shard.device_udid.clone();
+        cleanup_faulted_device(paths, &failed_udid);
         pool.mark_faulted(&failed_udid)?;
         self.lease = None;
         let candidates = pool_candidates(paths, now_unix_ms())?;
@@ -2563,6 +2572,7 @@ impl ShardWorker<'_> {
             self.lease = Some(lease);
             if let Err(err) = self.prepare() {
                 writeln!(self.result.diagnostics, "standby {udid}: {err}").ok();
+                cleanup_faulted_device(paths, &udid);
                 pool.mark_faulted(&udid)?;
                 self.lease = None;
                 continue;

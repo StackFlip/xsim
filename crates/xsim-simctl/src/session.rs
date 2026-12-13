@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -16,8 +16,8 @@ use xsim_core::env::XsimPaths;
 use xsim_core::oci_pin::OciImagePin;
 use xsim_runtime::jetsam::read_proc_start_ticks;
 use xsim_runtime::manifest::{
-    CiProfile, ContainerLaunchOptions, ContainerSeccompPosture, GuestDiagnostics,
-    write_seccomp_profile,
+    CiProfile, ContainerLaunchOptions, ContainerNetworkMode, ContainerSeccompPosture,
+    GuestDiagnostics, write_seccomp_profile,
 };
 use xsim_runtime::supervisor::{
     FleetSupervisor, HostAdmissionPolicy, LeaseOwnerKind, LeaseRequest, ResetPolicy,
@@ -631,6 +631,8 @@ impl SpawnedDaemons {
         for sock_name in SOCK_FILES {
             drop(fs::remove_file(self.socket_dir.join(sock_name)));
         }
+        drop(fs::remove_dir_all(self.socket_dir.join("etc")));
+        drop(fs::remove_dir_all(docker_etc_fallback_dir(&self.udid)));
     }
 }
 
@@ -1111,6 +1113,7 @@ fn container_options(
     env_vars: &BTreeMap<String, String>,
 ) -> Result<ContainerLaunchOptions, String> {
     let mut opts = ContainerLaunchOptions::for_engine(engine);
+    opts.isolation.network = container_network_mode(env_vars)?;
     if let Some(memory) = container_memory_override(env_vars)? {
         opts.resources = opts.resources.clone().with_memory_limit(memory);
     }
@@ -1119,6 +1122,95 @@ fn container_options(
     }
     opts.display_scale = CiProfile::from_env(env_vars)?.display_scale;
     Ok(opts)
+}
+
+fn container_network_mode(
+    env_vars: &BTreeMap<String, String>,
+) -> Result<ContainerNetworkMode, String> {
+    match env_vars.get("XSIM_CONTAINER_NETWORK").map(String::as_str) {
+        None => Ok(ContainerNetworkMode::Host),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "host" => Ok(ContainerNetworkMode::Host),
+            "isolated" | "default" => Ok(ContainerNetworkMode::EngineDefault),
+            _ => Err(format!(
+                "invalid XSIM_CONTAINER_NETWORK `{raw}`: expected `host` or `isolated`"
+            )),
+        },
+    }
+}
+
+fn docker_etc_fallback_dir(udid: &str) -> PathBuf {
+    PathBuf::from("/dev/shm").join(format!("xsim-etc-{}", short_udid_slug(udid)))
+}
+
+fn write_etc_overlay_file(
+    etc_dir: &Path,
+    name: &str,
+    host_path: &Path,
+    fallback: &str,
+) -> Result<(), String> {
+    let contents = fs::read_to_string(host_path).ok().map_or_else(
+        || fallback.to_owned(),
+        |raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                fallback.to_owned()
+            } else if name == "hostname" {
+                format!("{trimmed}\n")
+            } else {
+                raw
+            }
+        },
+    );
+    let dst = etc_dir.join(name);
+    fs::write(&dst, contents).map_err(|e| format!("write `{}` failed: {e}", dst.display()))?;
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o644))
+        .map_err(|e| format!("chmod `{}` failed: {e}", dst.display()))
+}
+
+/// Stage read-only `/etc/{hostname,hosts,resolv.conf}` off `session_dir`'s filesystem
+/// so Docker's single-file bind mounts do not share ext4 `st_dev` with guest app bundles.
+fn prepare_docker_etc_overlay(
+    socket_dir: &Path,
+    session_dir: &Path,
+    udid: &str,
+) -> Result<Option<PathBuf>, String> {
+    let session_dev = fs::metadata(session_dir)
+        .ok()
+        .or_else(|| session_dir.parent().and_then(|p| fs::metadata(p).ok()))
+        .map(|m| m.dev());
+    let sock_dev = fs::metadata(socket_dir)
+        .ok()
+        .or_else(|| socket_dir.parent().and_then(|p| fs::metadata(p).ok()))
+        .map(|m| m.dev());
+    let shm = Path::new("/dev/shm");
+    let etc_dir = if sock_dev.is_some() && sock_dev != session_dev {
+        socket_dir.join("etc")
+    } else if fs::metadata(shm).ok().map(|m| m.dev()) != session_dev && shm.is_dir() {
+        docker_etc_fallback_dir(udid)
+    } else {
+        return Ok(None);
+    };
+    fs::create_dir_all(&etc_dir)
+        .map_err(|e| format!("create `{}` failed: {e}", etc_dir.display()))?;
+    fs::set_permissions(&etc_dir, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod `{}` failed: {e}", etc_dir.display()))?;
+    for (name, src, default) in [
+        ("hostname", Path::new("/etc/hostname"), "xsim\n"),
+        (
+            "hosts",
+            Path::new("/etc/hosts"),
+            "127.0.0.1 localhost\n::1 localhost\n",
+        ),
+        (
+            "resolv.conf",
+            Path::new("/etc/resolv.conf"),
+            "nameserver 1.1.1.1\n",
+        ),
+    ] {
+        write_etc_overlay_file(&etc_dir, name, src, default)?;
+    }
+    Ok(Some(etc_dir))
 }
 
 /// Parse `XSIM_CONTAINER_MEMORY_BYTES` (preferred) or `XSIM_CONTAINER_MEMORY_MB` overrides.
@@ -1931,6 +2023,9 @@ fn build_detached_run_argv(
     let mut opts = container_options(engine, env_vars)?;
     let seccomp_path = write_seccomp_profile(&layout.session_dir)?;
     opts.isolation.seccomp = ContainerSeccompPosture::CustomProfile(seccomp_path);
+    if engine == ContainerEngine::Docker {
+        opts.etc_overlay_dir = prepare_docker_etc_overlay(socket_dir, &layout.session_dir, udid)?;
+    }
     launch
         .to_detached_run_argv_with_options(&opts)
         .map_err(|e| format!("container spec error: {e}"))
@@ -2182,6 +2277,8 @@ pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), 
     for sock_name in SOCK_FILES {
         drop(fs::remove_file(record.socket_dir.join(sock_name)));
     }
+    drop(fs::remove_dir_all(record.socket_dir.join("etc")));
+    drop(fs::remove_dir_all(docker_etc_fallback_dir(&record.udid)));
     drop(fs::remove_dir(&record.socket_dir));
     drop(fs::remove_file(record.session_dir.join("spawn-env.json")));
     let session_json = device_layout(paths, &record.udid).session_json;
@@ -4270,6 +4367,20 @@ mod tests {
         assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_ADMIN"]));
         assert!(!argv.windows(2).any(|w| w == ["--user", "0:0"]));
         assert!(!argv.iter().any(|a| a == "seccomp=unconfined"));
+        assert!(argv.contains(&"--network=host".to_owned()));
+        if fs::metadata("/dev/shm").ok().map(|m| m.dev())
+            != fs::metadata(&layout.session_dir).ok().map(|m| m.dev())
+        {
+            let expected_etc = docker_etc_fallback_dir(udid);
+            assert!(expected_etc.join("hostname").is_file());
+            for name in ["hostname", "hosts", "resolv.conf"] {
+                assert!(argv.contains(&format!(
+                    "{}:/etc/{name}:ro",
+                    expected_etc.join(name).display()
+                )));
+            }
+            drop(fs::remove_dir_all(expected_etc));
+        }
         assert!(fs::remove_dir_all(&root).is_ok());
     }
 
@@ -4330,13 +4441,14 @@ mod tests {
                 .unwrap_err()
                 .contains("XSIM_CONTAINER_MEMORY_BYTES")
         );
+        drop(fs::remove_dir_all(docker_etc_fallback_dir(udid)));
         assert!(fs::remove_dir_all(&root).is_ok());
     }
 
     #[test]
     fn detached_run_emits_cpu_overrides_in_millicores() {
         let root = PathBuf::from(format!("/tmp/xsim-simctl-cpus-{}", now_nanos()));
-        let udid = "44444444-5555-4666-8777-888888888888";
+        let udid = "44444444-5555-4666-8777-888888888889";
         let (paths, runtime, _device) = make_synthetic_boot_inputs(&root, udid);
         let layout = device_layout(&paths, udid);
         fs::create_dir_all(&layout.session_dir).unwrap();
@@ -4368,6 +4480,79 @@ mod tests {
             assert!(argv.windows(2).any(|w| w == ["--cpus", expected]), "{raw}");
         }
         assert!(build("0.099").unwrap_err().contains("XSIM_CONTAINER_CPUS"));
+        drop(fs::remove_dir_all(docker_etc_fallback_dir(udid)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn container_network_mode_parses_default_isolated_and_rejects_bad_values() {
+        assert_eq!(
+            container_network_mode(&BTreeMap::new()),
+            Ok(ContainerNetworkMode::Host)
+        );
+        for (raw, expected) in [
+            ("", ContainerNetworkMode::Host),
+            ("host", ContainerNetworkMode::Host),
+            (" HOST ", ContainerNetworkMode::Host),
+            ("isolated", ContainerNetworkMode::EngineDefault),
+            ("default", ContainerNetworkMode::EngineDefault),
+        ] {
+            let env = BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), raw.to_owned())]);
+            assert_eq!(container_network_mode(&env), Ok(expected), "{raw}");
+        }
+        let bad = BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), "bridge".to_owned())]);
+        assert!(
+            container_network_mode(&bad)
+                .unwrap_err()
+                .contains("XSIM_CONTAINER_NETWORK")
+        );
+    }
+
+    #[test]
+    fn prepare_docker_etc_overlay_writes_ro_bind_files_and_leaves_podman_alone() {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-etc-{}", now_nanos()));
+        let udid = "55555555-6666-4777-8888-999999999999";
+        let (paths, runtime, _device) = make_synthetic_boot_inputs(&root, udid);
+        let layout = device_layout(&paths, udid);
+        let boot_script = layout.session_dir.join("in_container_boot.py");
+        let sock_dir = root.join("sock");
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::write(&boot_script, "#!/usr/bin/env python3\n").unwrap();
+
+        let isolated_env =
+            BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), "isolated".to_owned())]);
+        let (_, podman_argv) = build_detached_run_argv(
+            &layout,
+            &runtime,
+            udid,
+            "sim-pod-etc",
+            &sock_dir,
+            &boot_script,
+            ContainerEngine::Podman,
+            &isolated_env,
+        )
+        .unwrap();
+        assert!(!podman_argv.iter().any(|arg| arg == "--network=host"));
+        assert!(
+            !podman_argv
+                .iter()
+                .any(|arg| arg.contains(":/etc/hostname:ro"))
+        );
+
+        if let Some(etc_dir) =
+            prepare_docker_etc_overlay(&sock_dir, &layout.session_dir, udid).unwrap()
+        {
+            for name in ["hostname", "hosts", "resolv.conf"] {
+                let path = etc_dir.join(name);
+                assert!(path.is_file(), "{}", path.display());
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o644
+                );
+            }
+            drop(fs::remove_dir_all(&etc_dir));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -2483,6 +2483,40 @@ class BootTimelineTests(unittest.TestCase):
                 self.assertIsNone(second["unix_ms"])
                 self.assertFalse(report["largest_phases"])
 
+    def test_positional_session_dir_and_unreadable_nested_dserver_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            other = root / "other"
+            other.mkdir()
+            sess = root / "session"
+            nested = sess / "prefix/private/var/log/dserver.log"
+            nested.parent.mkdir(parents=True)
+            nested.write_text("[999ms] launch nested_ignored\n")
+            fallback = sess / "dserver.log"
+            fallback.write_text("[25ms] launch com.apple.lsd\n")
+            (sess / "boot-phases.json").write_text('{"phases_ms":{"first_frame_ms":90}}')
+            try:
+                os.chmod(nested, 0o000)
+                if not os.access(nested, os.R_OK):
+                    report = profile_boot_timeline.profile_session(sess)
+                    self.assertEqual(report["warnings"], [])
+                    names = [item["name"] for item in report["milestones"]]
+                    self.assertIn("launch com.apple.lsd", names)
+                    self.assertNotIn("launch nested_ignored", names)
+            finally:
+                os.chmod(nested, 0o644)
+
+            script = str(RUNTIME_DIR / "profile_boot_timeline.py")
+            pos_cmd = [sys.executable, script, str(sess), "--json"]
+            opt_cmd = [sys.executable, script, "--session-dir", str(sess), "--json"]
+            self.assertEqual(json.loads(subprocess.check_output(pos_cmd)), json.loads(subprocess.check_output(opt_cmd)))
+            self.assertEqual(subprocess.run([sys.executable, script], capture_output=True).returncode, 2)
+            self.assertEqual(
+                subprocess.run([sys.executable, script, str(sess), "--session-dir", str(other)], capture_output=True)
+                .returncode,
+                2,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1296,6 +1296,14 @@ def _raise_nofile_soft_limit(min_soft: int = 65536) -> None:
             resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
 
 
+def _sync_dserver_log(prefix: Path, session_dir: Path) -> None:
+    src, dst = prefix / "private/var/log/dserver.log", session_dir / "dserver.log"
+    with contextlib.suppress(OSError):
+        if src.is_file():
+            shutil.copyfile(src, dst)
+            os.chmod(dst, 0o644)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _raise_nofile_soft_limit()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1460,6 +1468,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         batch_ms = elapsed(t_srv)
         phases["darlingserver_ready_ms"] = batch_ms
+        _sync_dserver_log(prefix, session_dir)
         phases["load_parent_ms"] = batch_ms
         phases["service_wait_start_ms"] = elapsed()
         host_svc_timings = wait_for_host_services_ready(
@@ -1613,6 +1622,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         phases["deferred_done_ms"] = elapsed()
                         phases["deferred_rc"] = res_def.returncode
                         write_boot_phases()
+                        _sync_dserver_log(prefix, session_dir)
             time.sleep(0.5 if (home_ready_written and deferred_loaded) else 0.05)
 
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -1625,6 +1635,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         return 0
     finally:
+        _sync_dserver_log(prefix, session_dir)
         if mdns_proc is not None and mdns_proc.poll() is None:
             mdns_proc.terminate()
             try:

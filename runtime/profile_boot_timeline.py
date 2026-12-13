@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import struct
 import sys
@@ -254,7 +255,7 @@ def profile_session(session_dir: Path, *, boot_cli_ms: float | None = None) -> d
     dserver = session_dir / "prefix/private/var/log/dserver.log"
     # Rootless containers can restrict traversal of prefix/. Let log_events report the failure.
     try:
-        nested_log = dserver.is_file()
+        nested_log = dserver.is_file() and os.access(dserver, os.R_OK)
     except PermissionError:
         nested_log = False
     if not nested_log and (session_dir / "dserver.log").is_file():
@@ -299,14 +300,24 @@ def format_table(report: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--session-dir", required=True, type=Path)
+    parser.add_argument("session_dir_pos", nargs="?", type=Path, help="Session directory path")
+    parser.add_argument("--session-dir", dest="session_dir_opt", type=Path, help="Session directory path")
     parser.add_argument("--boot-cli-ms", type=float, help="Separately measured host boot command duration in ms")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    if (
+        args.session_dir_pos is not None
+        and args.session_dir_opt is not None
+        and args.session_dir_pos.resolve() != args.session_dir_opt.resolve()
+    ):
+        parser.error("Conflicting session directories supplied")
+    session_dir = args.session_dir_opt or args.session_dir_pos
+    if session_dir is None:
+        parser.error("Supply a session directory or --session-dir")
     try:
         if args.boot_cli_ms is not None and number(args.boot_cli_ms) is None:
             parser.error("Invalid host boot duration")
-        report = profile_session(args.session_dir, boot_cli_ms=args.boot_cli_ms)
+        report = profile_session(session_dir, boot_cli_ms=args.boot_cli_ms)
     except (ValueError, OSError) as exc:
         print(exc, file=sys.stderr)
         return 1
