@@ -1527,6 +1527,7 @@ APPCTL_ENTITLEMENTS: dict[str, object] = {
     "com.apple.application-identifier": "dev.stackflip.xsim-appctl",
     "com.apple.backboardd.debugapplications": True,
     "com.apple.backboardd.launchapplications": True,
+    "com.apple.backboardd.setDeviceOrientation": True,
     "com.apple.frontboard.debugapplications": True,
     "com.apple.frontboard.launchapplications": True,
     "com.apple.frontboard.open": True,

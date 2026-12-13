@@ -41,7 +41,13 @@ fn invalid(value: &str) -> SimctlParseError {
     }
 }
 
-pub(crate) fn parse(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+pub(crate) fn parse(mut args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    if let Some((first, rest)) = args.split_first()
+        && first == "apply"
+        && !rest.is_empty()
+    {
+        args = rest;
+    }
     let (device, tail) = crate::parse_dev::take_device("preset", args)?;
     let mut iter = tail.iter().peekable();
     let name = iter
@@ -52,7 +58,7 @@ pub(crate) fn parse(args: &[String]) -> Result<SimctlCommand, SimctlParseError> 
         locale: "en_US".to_owned(),
         timezone: "UTC".to_owned(),
         appearance: match name {
-            "ci-default" => UiAppearance::Light,
+            "ci-default" | "ci-clean" => UiAppearance::Light,
             "dark-ci" => UiAppearance::Dark,
             _ => return Err(invalid(name)),
         },

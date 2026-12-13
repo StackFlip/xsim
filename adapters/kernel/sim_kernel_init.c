@@ -1,6 +1,8 @@
 /* Apple's simulator kernel initializer has only a macOS-version assertion.
- * This Linux port validates actual task-port IPC and repairs /proc/self/environ
- * and /proc/self/cmdline if x86_64 ASLR collided with dyld_sim_shared_cache.
+ * This Linux port validates actual task-port IPC, seals unmapped holes inside
+ * the dyld_sim shared cache region so later mmap/dlopen calls cannot collide
+ * with DyldSharedCache::mappedSize(), and repairs /proc/self/environ +
+ * /proc/self/cmdline when x86_64 ASLR lands near the shared cache range.
  * All of Apple's interposition/resolver/entitlement functions are reexported unchanged.
  */
 #include <stddef.h>
@@ -34,13 +36,16 @@
 
 #define XSIM_AT_FDCWD (-100L)
 #define XSIM_O_CLOEXEC 0x80000L
+#define XSIM_PROT_NONE 0L
 #define XSIM_PROT_READ 1L
 #define XSIM_PROT_RW 3L
 #define XSIM_MAP_PRIV_ANON 0x22L
+#define XSIM_MAP_GUARD 0x104022L
 #define XSIM_PR_SET_MM 35L
 #define XSIM_PR_SET_MM_MAP 14L
 #define XSIM_ENV_CAP 131072U
 #define XSIM_ENTRY_CAP 512U
+#define XSIM_MAX_CACHE_GAPS 64U
 
 struct xsim_prctl_mm_map {
     uint64_t start_code;
@@ -389,6 +394,8 @@ static void xsim_repair_proc_env_if_needed(const char *const envp[], const char 
     }
 }
 
+static void xsim_seal_shared_cache_gaps(void);
+
 void __init_libsystem_sim_kernel(const void *functions, const char *const envp[],
                                const char *const apple[], const void *vars)
 {
@@ -402,6 +409,7 @@ void __init_libsystem_sim_kernel(const void *functions, const char *const envp[]
         (void)__linux_syscall(XSIM_LINUX_SYS_EXIT_GROUP, 1, 0, 0, 0, 0, 0);
         __builtin_trap();
     }
+    xsim_seal_shared_cache_gaps();
     xsim_repair_proc_env_if_needed(envp, apple);
 }
 
@@ -438,6 +446,236 @@ static int32_t xsim_normalize_kevent_qos(int32_t raw_qos, int16_t filter,
         pri = 0xffU;
     }
     return (int32_t)(kept_flags | qos_bits | pri);
+}
+
+struct xsim_va_gap {
+    uint64_t start;
+    uint64_t len;
+};
+
+static int xsim_contains(const char *haystack, const char *needle)
+{
+    size_t nlen = xsim_str_len(needle);
+    if (nlen == 0U) {
+        return 1;
+    }
+    for (size_t i = 0; haystack[i]; i++) {
+        if (xsim_starts_with(haystack + i, needle)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t xsim_read_u32_le(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static uint64_t xsim_read_u64_le(const unsigned char *p)
+{
+    return (uint64_t)xsim_read_u32_le(p) | ((uint64_t)xsim_read_u32_le(p + 4) << 32);
+}
+
+static int xsim_parse_hex_u64(const char *s, size_t *pos, uint64_t *out)
+{
+    size_t i = *pos;
+    uint64_t val = 0;
+    size_t digits = 0;
+    while (s[i]) {
+        unsigned char c = (unsigned char)s[i];
+        uint64_t nibble;
+        if (c >= '0' && c <= '9') {
+            nibble = (uint64_t)(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            nibble = (uint64_t)(c - 'a' + 10U);
+        } else if (c >= 'A' && c <= 'F') {
+            nibble = (uint64_t)(c - 'A' + 10U);
+        } else {
+            break;
+        }
+        val = (val << 4) | nibble;
+        digits++;
+        i++;
+    }
+    if (digits == 0U) {
+        return -1;
+    }
+    *pos = i;
+    *out = val;
+    return 0;
+}
+
+static int xsim_parse_maps_line(const char *line, uint64_t *start, uint64_t *end, char *perm0)
+{
+    size_t pos = 0;
+    if (xsim_parse_hex_u64(line, &pos, start) != 0 || line[pos] != '-') {
+        return -1;
+    }
+    pos++;
+    if (xsim_parse_hex_u64(line, &pos, end) != 0 || line[pos] != ' ' || *end <= *start) {
+        return -1;
+    }
+    pos++;
+    if (perm0) {
+        *perm0 = line[pos];
+    }
+    return line[pos] != '\0' ? 0 : -1;
+}
+
+static int xsim_read_maps_line(int fd, char *rbuf, size_t *rpos, size_t *rlen, char *line,
+                               size_t line_cap)
+{
+    size_t len = 0;
+    int got_any = 0;
+    for (;;) {
+        if (*rpos >= *rlen) {
+            long n = __linux_syscall(XSIM_LINUX_SYS_READ, fd, (long)rbuf, 1024L, 0, 0, 0);
+            if (n == -4) {
+                continue;
+            }
+            if (n <= 0) {
+                if (!got_any) {
+                    return 0;
+                }
+                line[len] = '\0';
+                return 1;
+            }
+            *rpos = 0;
+            *rlen = (size_t)n;
+        }
+        char c = rbuf[(*rpos)++];
+        got_any = 1;
+        if (c == '\n') {
+            line[len] = '\0';
+            return 1;
+        }
+        if (len + 1U < line_cap) {
+            line[len++] = c;
+        }
+    }
+}
+
+static int xsim_find_shared_cache_region(uint64_t *out_start, uint64_t *out_end)
+{
+    int fd = (int)__linux_syscall(
+        XSIM_LINUX_SYS_OPENAT, XSIM_AT_FDCWD, (long)"/proc/self/maps", XSIM_O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) {
+        return 0;
+    }
+    char rbuf[1024];
+    char line[1024];
+    size_t rpos = 0;
+    size_t rlen = 0;
+    uint64_t min_start = UINT64_MAX;
+    uint64_t max_end = 0;
+    int found = 0;
+    int min_readable = 0;
+
+    while (xsim_read_maps_line(fd, rbuf, &rpos, &rlen, line, sizeof(line)) > 0) {
+        if (!xsim_contains(line, "dyld_sim_shared_cache")) {
+            continue;
+        }
+        uint64_t s = 0, e = 0;
+        char p0 = '\0';
+        if (xsim_parse_maps_line(line, &s, &e, &p0) != 0) {
+            continue;
+        }
+        if (!found || s < min_start) {
+            min_start = s;
+            min_readable = (p0 == 'r');
+        }
+        if (!found || e > max_end) {
+            max_end = e;
+        }
+        found = 1;
+    }
+    (void)__linux_syscall(XSIM_LINUX_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+
+    if (!found || !min_readable || max_end <= min_start || (max_end - min_start) < 0x200ULL) {
+        return 0;
+    }
+
+    uint64_t region_end = max_end;
+    const unsigned char *hdr = (const unsigned char *)(uintptr_t)min_start;
+    if (xsim_starts_with((const char *)hdr, "dyld_v1 ")) {
+        uint32_t mapping_offset = xsim_read_u32_le(hdr + 0x10);
+        if (mapping_offset >= 0x18cU) {
+            uint64_t shared_size = xsim_read_u64_le(hdr + 0xe8);
+            if (shared_size > 0ULL && shared_size <= 0x1000000000ULL &&
+                shared_size <= (UINT64_MAX - min_start)) {
+                uint64_t hdr_end = (min_start + shared_size) & ~4095ULL;
+                if (hdr_end >= max_end) {
+                    region_end = hdr_end;
+                }
+            }
+        }
+    }
+
+    *out_start = min_start;
+    *out_end = region_end;
+    return region_end > min_start;
+}
+
+static void xsim_seal_shared_cache_gaps(void)
+{
+    uint64_t region_start = 0;
+    uint64_t region_end = 0;
+    if (!xsim_find_shared_cache_region(&region_start, &region_end)) {
+        return;
+    }
+
+    int fd = (int)__linux_syscall(
+        XSIM_LINUX_SYS_OPENAT, XSIM_AT_FDCWD, (long)"/proc/self/maps", XSIM_O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) {
+        return;
+    }
+
+    struct xsim_va_gap gaps[XSIM_MAX_CACHE_GAPS];
+    size_t gap_count = 0;
+    uint64_t cursor = region_start;
+    char rbuf[1024];
+    char line[1024];
+    size_t rpos = 0;
+    size_t rlen = 0;
+
+    while (xsim_read_maps_line(fd, rbuf, &rpos, &rlen, line, sizeof(line)) > 0) {
+        uint64_t s = 0, e = 0;
+        if (xsim_parse_maps_line(line, &s, &e, NULL) != 0) {
+            continue;
+        }
+        if (e <= cursor) {
+            continue;
+        }
+        if (s >= region_end) {
+            break;
+        }
+        if (s > cursor && gap_count < XSIM_MAX_CACHE_GAPS) {
+            uint64_t len = (s - cursor) & ~4095ULL;
+            if (len > 0ULL) {
+                gaps[gap_count].start = cursor;
+                gaps[gap_count].len = len;
+                gap_count++;
+            }
+        }
+        cursor = e > region_end ? region_end : e;
+    }
+    (void)__linux_syscall(XSIM_LINUX_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+
+    if (cursor < region_end && gap_count < XSIM_MAX_CACHE_GAPS) {
+        uint64_t len = (region_end - cursor) & ~4095ULL;
+        if (len > 0ULL) {
+            gaps[gap_count].start = cursor;
+            gaps[gap_count].len = len;
+            gap_count++;
+        }
+    }
+
+    for (size_t i = 0; i < gap_count; i++) {
+        (void)__linux_syscall(XSIM_LINUX_SYS_MMAP, (long)gaps[i].start, (long)gaps[i].len,
+                              XSIM_PROT_NONE, XSIM_MAP_GUARD, -1, 0);
+    }
 }
 
 static __attribute__((noinline)) int xsim_kevent_id_normalized(

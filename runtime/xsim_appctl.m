@@ -1381,13 +1381,29 @@ static int cmd_rotate(const char *orient) {
         code = 1;
     } else if (strcmp(orient, "portrait-upside-down") == 0) {
         code = 2;
-    } else if (strcmp(orient, "landscape-right") == 0) {
-        code = 3;
     } else if (strcmp(orient, "landscape-left") == 0) {
+        code = 3;
+    } else if (strcmp(orient, "landscape-right") == 0) {
         code = 4;
     } else {
         fprintf(stderr, "rotate: invalid orientation `%s`\n", orient);
         return 64;
+    }
+    void *bbs = dlopen(
+        "/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",
+        RTLD_NOW | RTLD_LOCAL);
+    if (bbs) {
+        void (*unlock_fn)(void) =
+            (void (*)(void))dlsym(bbs, "BKSHIDServicesUnlockOrientation");
+        if (unlock_fn) {
+            unlock_fn();
+        }
+        void (*set_orient_fn)(uint8_t) =
+            (void (*)(uint8_t))dlsym(bbs, "BKSHIDServicesSetDeviceOrientationForAutomation");
+        if (set_orient_fn) {
+            set_orient_fn((uint8_t)code);
+            return 0;
+        }
     }
     const char *keys[3] = {
         "com.apple.backboardd.rawOrientation",

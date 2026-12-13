@@ -294,6 +294,16 @@ fn live_fixture(root: &Path, ctx: &SimctlContext) {
 
 fn check_presets(ctx: &SimctlContext, root: &Path) {
     let log = root.join("calls");
+    let clean = json_ok(ctx, "preset apply Phone ci-clean --json");
+    assert_eq!(clean["ok"], true);
+    assert_eq!(clean["preset"], "ci-clean");
+    assert_eq!(clean["appearance"], "light");
+    assert_eq!(clean["status_bar_time"], "9:41");
+    fs::write(&log, "").unwrap();
+    let direct_clean = json_ok(ctx, "preset Phone ci-clean --json");
+    assert_eq!(direct_clean["preset"], "ci-clean");
+    assert_eq!(direct_clean["appearance"], "light");
+    fs::write(&log, "").unwrap();
     let default = json_ok(ctx, "preset booted --json");
     assert_eq!(default["appearance"], "light");
     assert_eq!(default["status_bar_time"], "9:41");

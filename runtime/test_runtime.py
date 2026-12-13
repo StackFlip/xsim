@@ -623,10 +623,12 @@ class RuntimeUnitTests(unittest.TestCase):
         self.assertIs(prepare_runtime.APPCTL_ENTITLEMENTS["modify-anchor-certificates"], True)
         for key in (
             "com.apple.backboardd.debugapplications",
+            "com.apple.backboardd.setDeviceOrientation",
             "com.apple.frontboard.debugapplications",
             "com.apple.springboard.debugapplications",
         ):
             self.assertIs(prepare_runtime.APPCTL_ENTITLEMENTS[key], True)
+        self.assertIn("BKSHIDServicesSetDeviceOrientationForAutomation", (RUNTIME_DIR / "xsim_appctl.m").read_text())
 
     def test_appctl_phase_f_subcommands(self) -> None:
         source = (RUNTIME_DIR / "xsim_appctl.m").read_text()
