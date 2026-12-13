@@ -169,6 +169,23 @@ impl InputForwarder {
         self.connected.load(Ordering::Acquire)
     }
 
+    /// Press and immediately release `hid_usage` in a single atomic socket write.
+    ///
+    /// Avoids host/container scheduling gaps between key-down and key-up that can trigger
+    /// guest hardware-keyboard auto-repeat while typing text strings.
+    ///
+    /// # Errors
+    /// Returns an error when no client is connected or socket write fails.
+    pub fn forward_key_tap(&self, hid_usage: u16) -> Result<u64, String> {
+        self.with_connected_state(|guard| {
+            let mut pkts = Vec::with_capacity(2);
+            plan_key_event(guard, hid_usage, true, &mut pkts);
+            plan_key_event(guard, hid_usage, false, &mut pkts);
+            write_packet_batch(guard, &pkts)?;
+            Ok(u64::try_from(pkts.len()).unwrap_or(0))
+        })
+    }
+
     /// Normalize and forward an [`InputEvent`] to the connected `indigo-input-bridge`.
     /// Returns the number of 48-byte packets transmitted.
     ///
@@ -348,10 +365,17 @@ fn write_packet_batch(
     state: &mut ForwarderState,
     packets: &[[u8; XSIM_INPUT_SIZE]],
 ) -> Result<(), String> {
-    for pkt in packets {
-        write_packet(state, pkt)?;
+    if packets.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    if let [pkt] = packets {
+        return write_bytes(state, pkt);
+    }
+    let mut buf = Vec::with_capacity(packets.len().saturating_mul(XSIM_INPUT_SIZE));
+    for pkt in packets {
+        buf.extend_from_slice(pkt);
+    }
+    write_bytes(state, &buf)
 }
 
 #[derive(Clone, Copy)]
@@ -627,15 +651,19 @@ fn plan_key_event(
     }
 }
 
-fn write_packet(state: &mut ForwarderState, pkt: &[u8; XSIM_INPUT_SIZE]) -> Result<(), String> {
+fn write_bytes(state: &mut ForwarderState, bytes: &[u8]) -> Result<(), String> {
     let Some(stream) = state.client.as_mut() else {
         return Err("indigo-input-bridge client disconnected".to_owned());
     };
-    if let Err(err) = stream.write_all(pkt).and_then(|()| stream.flush()) {
+    if let Err(err) = stream.write_all(bytes).and_then(|()| stream.flush()) {
         state.client = None;
         return Err(format!("indigo-input-bridge write failed: {err}"));
     }
     Ok(())
+}
+
+fn write_packet(state: &mut ForwarderState, pkt: &[u8; XSIM_INPUT_SIZE]) -> Result<(), String> {
+    write_bytes(state, pkt)
 }
 
 fn next_seq(state: &mut ForwarderState) -> u64 {
@@ -1037,5 +1065,41 @@ mod tests {
         let t0 = Instant::now();
         drop(fwd);
         assert!(t0.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn forward_key_tap_writes_atomic_down_up_and_releases_key() {
+        let (fwd, mut client, stop, handle, path) = connected_forwarder("key-tap");
+        assert_eq!(fwd.forward_key_tap(0x2D).unwrap(), 2);
+        assert_eq!(fwd.forward_key_tap(0x2D).unwrap(), 2);
+
+        let mut buf = vec![0_u8; 4 * XSIM_INPUT_SIZE];
+        client.read_exact(&mut buf).unwrap();
+        let decoded: Vec<_> = buf
+            .as_chunks::<XSIM_INPUT_SIZE>()
+            .0
+            .iter()
+            .map(|pkt| {
+                (
+                    u32::from_le_bytes(pkt[12..16].try_into().unwrap()),
+                    u64::from_le_bytes(pkt[16..24].try_into().unwrap()),
+                    u32::from_le_bytes(pkt[40..44].try_into().unwrap()),
+                    u32::from_le_bytes(pkt[44..48].try_into().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            decoded,
+            vec![
+                (XSIM_INPUT_KEYBOARD, 1, 0x2D, XSIM_INPUT_DOWN),
+                (XSIM_INPUT_KEYBOARD, 2, 0x2D, XSIM_INPUT_UP),
+                (XSIM_INPUT_KEYBOARD, 3, 0x2D, XSIM_INPUT_DOWN),
+                (XSIM_INPUT_KEYBOARD, 4, 0x2D, XSIM_INPUT_UP),
+            ]
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().ok();
+        std::fs::remove_file(&path).ok();
     }
 }

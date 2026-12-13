@@ -1643,7 +1643,7 @@ def _parse_args(argv: list[str] | None) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--leases-held", action="store_true", help="Caller already holds fleet/leases/<udid>")
     parser.add_argument("--shards", type=int, help="Expected shard count (>= 1)")
     parser.add_argument("--result-bundle", type=Path)
-    parser.add_argument("--junit", type=Path)
+    parser.add_argument("--junit", "--junit-xml", dest="junit", type=Path)
     parser.add_argument("--lcov", type=Path)
     parser.add_argument("--coverage", action="store_true")
     parser.add_argument("--dry-run", action="store_true")

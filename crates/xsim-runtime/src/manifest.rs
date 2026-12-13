@@ -390,6 +390,9 @@ pub enum ContainerNetworkMode {
     /// Share the host network namespace (`--network=host`) so guest `127.0.0.1` matches host loopback.
     #[default]
     Host,
+    /// Use Podman's isolated netns with `pasta` forwarding host TCP loopback ports into `127.0.0.1`
+    /// (`--network=pasta:-T,auto,-t,none,-u,none`) without sharing host `/sys` mounts.
+    PastaLoopback,
     /// Use the OCI engine's default isolated network (`slirp4netns` / Docker bridge).
     EngineDefault,
 }
@@ -453,7 +456,7 @@ impl ContainerIsolationProfile {
                 no_new_privileges: false,
                 seccomp: ContainerSeccompPosture::EngineDefault,
                 mac: MacPosture::EngineDefault,
-                network: ContainerNetworkMode::Host,
+                network: ContainerNetworkMode::PastaLoopback,
             },
             ContainerEngine::Docker => Self {
                 identity,
@@ -1326,8 +1329,12 @@ impl PreparedSessionLaunch {
     }
 
     fn push_isolation_flags(&self, argv: &mut Vec<String>, iso: &ContainerIsolationProfile) {
-        if iso.network == ContainerNetworkMode::Host {
-            argv.push("--network=host".to_owned());
+        match iso.network {
+            ContainerNetworkMode::Host => argv.push("--network=host".to_owned()),
+            ContainerNetworkMode::PastaLoopback if self.engine == ContainerEngine::Podman => {
+                argv.push("--network=pasta:-T,auto,-t,none,-u,none".to_owned());
+            }
+            ContainerNetworkMode::PastaLoopback | ContainerNetworkMode::EngineDefault => {}
         }
         if self.engine == ContainerEngine::Podman && iso.userns == PodmanUsernsMode::KeepId {
             argv.push("--userns=keep-id".to_owned());
@@ -1403,6 +1410,21 @@ impl PreparedSessionLaunch {
         Ok(())
     }
 
+    fn in_session_boot_script_rel(&self) -> Option<&Path> {
+        self.boot_script_host_path
+            .strip_prefix(&self.session_dir)
+            .ok()
+            .filter(|rel| !rel.as_os_str().is_empty())
+    }
+
+    fn container_boot_script_path(&self) -> String {
+        if let Some(rel) = self.in_session_boot_script_rel() {
+            format!("{CONTAINER_SESSION_MOUNT}/{}", rel.display())
+        } else {
+            CONTAINER_BOOT_SCRIPT_MOUNT.to_owned()
+        }
+    }
+
     fn push_bind_mounts(&self, argv: &mut Vec<String>, etc_overlay_dir: Option<&Path>) {
         if let Some(etc_dir) = etc_overlay_dir {
             for name in ["hostname", "hosts", "resolv.conf"] {
@@ -1440,12 +1462,14 @@ impl PreparedSessionLaunch {
                 "ro",
             ),
             (path_str(&self.session_dir), CONTAINER_SESSION_MOUNT, "rw"),
-            (
+        ];
+        if self.in_session_boot_script_rel().is_none() {
+            mounts.push((
                 path_str(&self.boot_script_host_path),
                 CONTAINER_BOOT_SCRIPT_MOUNT,
                 "ro",
-            ),
-        ];
+            ));
+        }
         if let Some(dyld) = &self.manifest.dyld_cache {
             mounts.push((path_str(&dyld.path), CONTAINER_DYLD_CACHE_MOUNT, "ro"));
         }
@@ -1530,7 +1554,7 @@ impl PreparedSessionLaunch {
     fn push_container_cmd(&self, argv: &mut Vec<String>) {
         argv.extend([
             "python3".to_owned(),
-            CONTAINER_BOOT_SCRIPT_MOUNT.to_owned(),
+            self.container_boot_script_path(),
             "--boot-profile".to_owned(),
             self.boot_profile.clone(),
             "--refresh-centihz".to_owned(),
@@ -2425,17 +2449,30 @@ mod tests {
     }
 
     #[test]
-    fn emits_host_network_by_default_and_supports_etc_overlay() {
-        for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
-            let (_, argv) = sample_launch(engine).to_detached_run_argv().unwrap();
-            assert!(argv.contains(&"--network=host".to_owned()));
+    fn emits_host_or_pasta_network_by_default_and_supports_etc_overlay() {
+        let (_, podman_argv) = sample_launch(ContainerEngine::Podman)
+            .to_detached_run_argv()
+            .unwrap();
+        assert!(podman_argv.contains(&"--network=pasta:-T,auto,-t,none,-u,none".to_owned()));
+        assert!(!podman_argv.contains(&"--network=host".to_owned()));
 
+        let (_, docker_argv) = sample_launch(ContainerEngine::Docker)
+            .to_detached_run_argv()
+            .unwrap();
+        assert!(docker_argv.contains(&"--network=host".to_owned()));
+
+        for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
             let mut isolated = ContainerLaunchOptions::for_engine(engine);
             isolated.isolation.network = ContainerNetworkMode::EngineDefault;
             let (_, iso_argv) = sample_launch(engine)
                 .to_detached_run_argv_with_options(&isolated)
                 .unwrap();
             assert!(!iso_argv.iter().any(|arg| arg == "--network=host"));
+            assert!(
+                !iso_argv
+                    .iter()
+                    .any(|arg| arg.starts_with("--network=pasta:"))
+            );
         }
 
         let mut bad_etc = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
@@ -2450,5 +2487,32 @@ mod tests {
         for name in ["hostname", "hosts", "resolv.conf"] {
             assert!(argv.contains(&format!("/run/user/1000/xs/dev/etc/{name}:/etc/{name}:ro")));
         }
+    }
+
+    #[test]
+    fn skips_single_file_bind_mount_when_boot_script_is_inside_session_dir() {
+        let mut in_session = sample_launch(ContainerEngine::Podman);
+        in_session.boot_script_host_path = in_session.session_dir.join("in_container_boot.py");
+        let (_, argv) = in_session.to_detached_run_argv().unwrap();
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg.contains(CONTAINER_BOOT_SCRIPT_MOUNT))
+        );
+        assert!(argv.windows(2).any(|w| {
+            w == [
+                "python3",
+                &format!("{CONTAINER_SESSION_MOUNT}/in_container_boot.py"),
+            ]
+        }));
+
+        let external = sample_launch(ContainerEngine::Podman);
+        let (_, ext_argv) = external.to_detached_run_argv().unwrap();
+        assert!(ext_argv.contains(&format!("/tmp/boot.py:{CONTAINER_BOOT_SCRIPT_MOUNT}:ro")));
+        assert!(
+            ext_argv
+                .windows(2)
+                .any(|w| w == ["python3", CONTAINER_BOOT_SCRIPT_MOUNT])
+        );
     }
 }

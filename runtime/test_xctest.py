@@ -620,6 +620,7 @@ cp "$XSIM_STATE_DIR/events" "$base/xsim-tests/output/events.jsonl"
 
             rb = root / "out.xcresult"
             junit = root / "junit.xml"
+            junit_alias = root / "junit-alias.xml"
             rc = xctest_runner.main(
                 [
                     "--xctestrun",
@@ -636,9 +637,24 @@ cp "$XSIM_STATE_DIR/events" "$base/xsim-tests/output/events.jsonl"
                 ]
             )
             self.assertEqual(rc, 0)
+            rc_alias = xctest_runner.main(
+                [
+                    "--xctestrun",
+                    str(xcr),
+                    "--devices",
+                    "DEV-A,DEV-B",
+                    "--state-dir",
+                    str(root / "state"),
+                    "--junit-xml",
+                    str(junit_alias),
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc_alias, 0)
             summary = json.loads((rb / "summary.json").read_text(encoding="utf-8"))
             self.assertEqual(summary["total_count"], 1)
             self.assertTrue(junit.is_file())
+            self.assertEqual(junit_alias.read_text(encoding="utf-8"), junit.read_text(encoding="utf-8"))
 
     def test_parses_mixed_xctest_swift_testing_and_lcov(self) -> None:
         raw = "\n".join(

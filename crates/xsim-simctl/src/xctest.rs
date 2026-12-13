@@ -569,7 +569,7 @@ fn parse_xctest_report(args: &[String]) -> Result<XctestAction, SimctlParseError
                 xcresult_dir = Some(PathBuf::from(next_val(args, idx, "<xcresult>")?));
                 idx += 1;
             }
-            "--junit" => {
+            "--junit" | "--junit-xml" => {
                 junit_xml = Some(PathBuf::from(next_val(args, idx, "<junit>")?));
                 idx += 1;
             }
@@ -676,7 +676,7 @@ fn step_run_flag(
             b.result_bundle = Some(PathBuf::from(next_val(args, idx, "<dir>")?));
             Ok(2)
         }
-        "--junit" => {
+        "--junit" | "--junit-xml" => {
             b.junit_xml = Some(PathBuf::from(next_val(args, idx, "<xml>")?));
             Ok(2)
         }
@@ -2028,7 +2028,11 @@ impl LiveRun<'_> {
             std::env::current_exe().map_err(|e| format!("resolve xsim binary: {e}"))?
         };
         let mut cmd = Command::new(exe);
+        if self.stub.is_none() {
+            cmd.args(["--engine", self.ctx.engine.as_str()]);
+        }
         cmd.arg("simctl")
+            .env("XSIM_ENGINE", self.ctx.engine.as_str())
             .env("XSIM_STATE_DIR", &self.ctx.paths.state_dir)
             .env("XSIM_RUNTIMES_DIR", &self.ctx.paths.runtimes_dir)
             .env("XSIM_APPLE_STORE", &self.ctx.paths.apple_store);

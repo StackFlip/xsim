@@ -684,7 +684,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 *in_container_boot.FULL_ONLY_SYMLINK_JOBS,
                 "com.apple.logd",
             )
-            deferred_ondemand = ("com.apple.locationd", "com.apple.navd")
+            deferred_ondemand = ("com.apple.locationd",)
             for label in base_symlinks:
                 payload: dict[str, object] = {"Label": label, "Program": f"/usr/libexec/{label}"}
                 if label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS + deferred_ondemand:
@@ -780,7 +780,10 @@ class RuntimeUnitTests(unittest.TestCase):
             expected_walk_roots = (
                 f"{in_container_boot.CONTAINER_SESSION_MOUNT}:"
                 f"{in_container_boot.CONTAINER_OVERLAY_MOUNT}:"
-                f"{in_container_boot.CONTAINER_CORESIM_MOUNT}"
+                f"{in_container_boot.CONTAINER_CORESIM_MOUNT}:"
+                f"{in_container_boot.CONTAINER_PREPARED_MOUNT}:"
+                f"{in_container_boot.CONTAINER_DYLD_CACHE_MOUNT}:"
+                f"{in_container_boot.CONTAINER_SOCKET_MOUNT}"
             )
             expected_ino_index = f"{in_container_boot.CONTAINER_PREPARED_MOUNT}/ino-index.bin"
             self.assertEqual(bp["Bootstrap"]["Self"]["XSIM_PATH_FROM_ID_WALK_ROOTS"], expected_walk_roots)
@@ -1414,15 +1417,15 @@ class RuntimeUnitTests(unittest.TestCase):
         )
         return sess
 
-    def test_locationd_navd_deferred_and_chronod_ondemand_eager(self) -> None:
+    def test_locationd_deferred_and_chronod_navd_ondemand_eager(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("XSIM_CAPTURE_UI_DAEMON_LOGS", None)
             sess = self._stage(Path(tmp), "full")
-            for label in ("com.apple.locationd", "com.apple.navd"):
-                self._assert_ondemand_job(sess / f"deferred-config/jobs/{label}.plist")
-                self.assertFalse((sess / f"config/jobs/{label}.plist").exists(), label)
-            self._assert_ondemand_job(sess / "config/jobs/com.apple.chronod.plist")
-            self.assertFalse((sess / "deferred-config/jobs/com.apple.chronod.plist").exists())
+            self._assert_ondemand_job(sess / "deferred-config/jobs/com.apple.locationd.plist")
+            self.assertFalse((sess / "config/jobs/com.apple.locationd.plist").exists())
+            for label in ("com.apple.chronod", "com.apple.navd"):
+                self._assert_ondemand_job(sess / f"config/jobs/{label}.plist")
+                self.assertFalse((sess / f"deferred-config/jobs/{label}.plist").exists(), label)
             self.assertEqual(in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S, 0.25)
 
     def test_host_readiness_poll(self) -> None:
@@ -1672,7 +1675,7 @@ class RuntimeUnitTests(unittest.TestCase):
             run.assert_not_called()
             chown.assert_not_called()
 
-    def test_prefix_launchd_overrides_disables_only_iokitd(self) -> None:
+    def test_prefix_launchd_overrides_disables_expected_daemons(self) -> None:
         for euid in (0, 1000):
             with (
                 self.subTest(euid=euid),
@@ -1688,6 +1691,8 @@ class RuntimeUnitTests(unittest.TestCase):
                 path.write_bytes(plistlib.dumps(existing))
                 in_container_boot.ensure_prefix_accounts(prefix)
                 expected = existing | {"org.darlinghq.iokitd": {"Disabled": True}}
+                if euid != 0:
+                    expected["com.apple.securityd"] = {"Disabled": True}
                 self.assertEqual(plistlib.loads(path.read_bytes()), expected)
                 with mock.patch.object(Path, "write_bytes") as write:
                     in_container_boot.ensure_prefix_accounts(prefix)

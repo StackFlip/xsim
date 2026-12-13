@@ -261,6 +261,7 @@ fn assert_mixed_report_outputs(ctx: &SimctlContext, root: &Path, merged_path: &P
     let ev_path = root.join("events.log");
     let xcr_dir = root.join("out.xcresult");
     let junit_path = root.join("junit.xml");
+    let junit_alias_path = root.join("junit-alias.xml");
     assert!(fs::write(&ev_path, events_raw).is_ok());
 
     let rep = run_cmd(
@@ -280,11 +281,28 @@ fn assert_mixed_report_outputs(ctx: &SimctlContext, root: &Path, merged_path: &P
         ],
     );
     assert_eq!(rep.exit_code, EXIT_OK, "stderr: {}", rep.stderr);
+    let rep_alias = run_cmd(
+        ctx,
+        &[
+            "xctest",
+            "report",
+            "--events",
+            &ev_path.display().to_string(),
+            "--junit-xml",
+            &junit_alias_path.display().to_string(),
+            "--json",
+        ],
+    );
+    assert_eq!(rep_alias.exit_code, EXIT_OK, "stderr: {}", rep_alias.stderr);
     assert!(xcr_dir.join("Info.plist").is_file());
     assert!(xcr_dir.join("summary.json").is_file());
     let xml = fs::read_to_string(&junit_path).unwrap_or_default();
+    let alias_xml = fs::read_to_string(&junit_alias_path).unwrap_or_default();
     assert!(xml.contains("&lt;Xml&gt;"));
     assert!(xml.contains("<failure "));
+    assert!(alias_xml.contains("&lt;Xml&gt;"));
+    assert!(alias_xml.contains("<failure "));
+    assert!(alias_xml.contains("name=\"fastMath\""));
     assert!(parse_lcov("SF:/x.swift\nDA:bad,1\nend_of_record\n").is_err());
 }
 
@@ -369,6 +387,28 @@ fn seed_pool_devices(ctx: &SimctlContext, d1: &str, d2: &str) {
     assert!(save_device_set(&ctx.paths, &set).is_ok());
 }
 
+fn assert_dry_run_junit_xml_alias(ctx: &SimctlContext, root: &Path, xcr: &Path) {
+    let out_junit_alias = root.join("dry-junit-alias.xml");
+    let res_alias = run_cmd(
+        ctx,
+        &[
+            "xctest",
+            "run",
+            "pool",
+            "--xctestrun",
+            &xcr.display().to_string(),
+            "--shards",
+            "2",
+            "--junit-xml",
+            &out_junit_alias.display().to_string(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(res_alias.exit_code, EXIT_OK, "stderr: {}", res_alias.stderr);
+    assert!(out_junit_alias.is_file());
+}
+
 #[test]
 fn dry_run_xctest_leases_and_releases_pool_devices_and_rejects_bad_flags() {
     let root = fresh_temp_dir("dryrun");
@@ -416,6 +456,7 @@ fn dry_run_xctest_leases_and_releases_pool_devices_and_rejects_bad_flags() {
     );
     assert!(out_xcresult.join("summary.json").is_file());
     assert!(out_junit.is_file());
+    assert_dry_run_junit_xml_alias(&ctx, &root, &xcr);
 
     // Negative space: missing llvm binary for profdata export fails truthfully.
     let bad_cov = run_cmd(

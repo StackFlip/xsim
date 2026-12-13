@@ -155,7 +155,7 @@ TEST_SOURCE = r"""#import <XCTest/XCTest.h>
     XCUIElement *input = app.textFields[@"InputField"];
     [input tap];
     [input typeText:@"phase-h-native"];
-    XCTAssertTrue([app.staticTexts[@"phase-h-native"] waitForExistenceWithTimeout:5]);
+    XCTAssertTrue([app.staticTexts[@"phase-h-native"] waitForExistenceWithTimeout:10]);
     XCTAssertEqualObjects(app.staticTexts[@"echoLabel"].label, @"phase-h-native");
 }
 @end

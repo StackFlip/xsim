@@ -70,7 +70,7 @@ sha256 = "544dca33bbe07a9f1e7c6ca6e4a12c5e119b5334c60c3f7bb50417e8561d178e"
 [[files]]
 path = "display/indigo_input_bridge.c"
 group = "display"
-sha256 = "ddb21c944fe16b22b5b0d17a3d8f1b8336bba02a994abb225226990c066e4b92"
+sha256 = "f336a7b818f9ba63d97fe447fbca7ac59980a3fa9af6e8f2688c2ba38aeb079f"
 
 [[files]]
 path = "display/indigo_wire.h"
@@ -200,7 +200,7 @@ sha256 = "89a62272bcf8d5f12e696d9c73e1c2fca2390ba5ddef2463426172426ba8e1e9"
 [[files]]
 path = "display/xcuitest_bridge_sim.c"
 group = "display"
-sha256 = "dac069fa851b9bcf54584c626fd0cbe5bf9bd9fe026afe2536cf23cd679977da"
+sha256 = "a45bf23038a566aac7709721c3a3f6933764ca71e09428d7ede57b42bcec4e69"
 
 [[files]]
 path = "display/xpc_abi.h"
@@ -285,7 +285,7 @@ sha256 = "ed41f053a7970c2156788b3eb30bd18a4b8e970dc45c8d15af2746cc72b055ce"
 [[files]]
 path = "kernel/sim_kernel_init.c"
 group = "kernel"
-sha256 = "3933c588bec92971cfa263c4cfcea1e6bda3e7591dee8e1b094f628fe59c6db6"
+sha256 = "82c30f159bac19e9315490a0016e6c3fbaca744217ca687939900a4121e5bd8f"
 
 [[files]]
 path = "kernel/xpc_shmem.c"

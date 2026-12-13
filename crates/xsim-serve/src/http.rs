@@ -769,13 +769,27 @@ fn handle_json_input(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) 
         JsonInputPayload::Tap { x, y, scale } => tap(ctx, x, y, scale),
         JsonInputPayload::Button { button, hold_ms } => press_button(ctx, &button, hold_ms),
         JsonInputPayload::Swipe(swipe) => swipe.send(ctx),
-        JsonInputPayload::Gesture { gesture } => Swipe::named(&gesture).and_then(|s| s.send(ctx)),
+        JsonInputPayload::Gesture { gesture } => send_gesture(ctx, &gesture),
         JsonInputPayload::Text { text, mode } => send_text(ctx, &text, mode),
     };
     match result {
         Ok(forwarded) => resp.json_ok(&serde_json::json!({"ok":true,"forwarded":forwarded})),
         Err(err) => resp.control_err(err),
     }
+}
+
+fn send_gesture(ctx: &ServeCtx, gesture: &str) -> Result<u64, ControlError> {
+    match gesture {
+        "home" => press_button(ctx, "home", None),
+        "app-switcher" => double_press_home(ctx),
+        _ => Swipe::named(gesture).and_then(|s| s.send(ctx)),
+    }
+}
+
+fn double_press_home(ctx: &ServeCtx) -> Result<u64, ControlError> {
+    let first = press_button(ctx, "home", Some(40))?;
+    thread::sleep(Duration::from_millis(80));
+    Ok(first + press_button(ctx, "home", Some(40))?)
 }
 
 fn forward(ctx: &ServeCtx, event: InputEvent) -> Result<u64, ControlError> {
@@ -883,8 +897,6 @@ fn tap(ctx: &ServeCtx, x: f64, y: f64, scale: Option<f64>) -> Result<u64, Contro
 impl Swipe {
     fn named(name: &str) -> Result<Self, ControlError> {
         let (from_x, from_y, to_x, to_y, duration_ms, hold_ms, steps) = match name {
-            "home" => (0.50, 0.985, 0.50, 0.55, 220, 0, 12),
-            "app-switcher" => (0.50, 0.994, 0.50, 0.68, 300, 550, 16),
             "control-center" => (0.88, 0.025, 0.88, 0.35, 240, 0, 12),
             "notification-center" => (0.35, 0.02, 0.35, 0.45, 240, 0, 12),
             "back" => (0.008, 0.50, 0.72, 0.50, 240, 0, 14),
@@ -1020,8 +1032,11 @@ fn key_chord(ctx: &ServeCtx, usage: u16, modifier: Option<u16>) -> Result<u64, C
     if let Some(m) = modifier {
         total += key(m, true)?;
     }
-    total += key(usage, true)?;
-    total += key(usage, false)?;
+    total += ctx
+        .input
+        .forward_key_tap(usage)
+        .map_err(|_| INPUT_UNAVAILABLE)?;
+    thread::sleep(HID_INTERVAL * 2);
     if let Some(m) = modifier {
         total += key(m, false)?;
     }
@@ -2109,17 +2124,23 @@ mod tests {
     }
 
     #[test]
-    fn named_gestures_cover_app_switcher_and_back_edge_thresholds() {
-        let switcher = Swipe::named("app-switcher").unwrap();
-        assert!(switcher.from_y >= 0.99);
-        assert_eq!(switcher.hold_ms, Some(550));
-        assert!(switcher.hold_ms.unwrap_or(0) / SWIPE_HOLD_STEP_MS >= 10);
+    fn named_gestures_cover_control_center_and_back_edge_thresholds() {
+        let cc = Swipe::named("control-center").unwrap();
+        assert!(cc.from_x >= 0.85 && cc.from_y <= 0.05);
+        assert!(cc.to_y >= 0.30);
+        assert_eq!(cc.hold_ms, Some(0));
+
+        let nc = Swipe::named("notification-center").unwrap();
+        assert!(nc.from_y <= 0.05 && nc.to_y >= 0.40);
+        assert_eq!(nc.hold_ms, Some(0));
 
         let back = Swipe::named("back").unwrap();
         assert!(back.from_x <= 0.01);
         assert!(back.to_x >= 0.70);
         assert_eq!(back.hold_ms, Some(0));
 
+        assert!(Swipe::named("home").is_err());
+        assert!(Swipe::named("app-switcher").is_err());
         assert!(Swipe::named("unknown").is_err());
     }
 }

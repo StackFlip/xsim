@@ -38,7 +38,7 @@ extern void abort(void) __attribute__((noreturn));
 #define SYMBOL(name) dlsym(RTLD_DEFAULT, name)
 #define SEND(type, ...) ((type (*)(Id, Sel, ##__VA_ARGS__))message)
 enum {
-    MaxReply = 16 * 1024 * 1024, IOTimeout = 5, FrontBoardTimeout = 15,
+    MaxReply = 16 * 1024 * 1024, IOTimeout = 5, ActionTimeout = 8, FrontBoardTimeout = 15,
     DarwinEintr = 4, DarwinMonotonic = 6, SocketLevel = 0xffff,
     NoSigpipe = 0x1022, SendTimeout = 0x1005, RecvTimeout = 0x1006,
     Any = 0, Other = 1, Button = 9, StaticText = 48, TextField = 49
@@ -331,21 +331,24 @@ static bool matches(Id node, Size role, Id key)
            equal(key, field(node, "value"));
 }
 
-typedef struct { Id snapshot, node; Size count; } Match;
+typedef struct { Id snapshot, node; Size count; const char *reason; } Match;
 
 static Match resolve(Id self, double timeout)
 {
     Id spec = query(self);
     Response reply = request("GET /a11y/snapshot", "application/json", NULL, 0, timeout);
-    if (!reply.ok || !equal(field(reply.body, "source"), string("live_a11y")) ||
-        !equal(field(reply.body, "bundle_id"), field(spec, "bundle"))) return (Match){0};
+    if (!reply.ok) return (Match){NULL, NULL, 0, "snapshot request failed"};
+    if (!equal(field(reply.body, "source"), string("live_a11y")))
+        return (Match){NULL, NULL, 0, "non-live a11y source"};
+    if (!equal(field(reply.body, "bundle_id"), field(spec, "bundle")))
+        return (Match){NULL, NULL, 0, "foreground bundle mismatch"};
     Id nodes = field(reply.body, "nodes");
-    if (!isa(nodes, "NSArray")) return (Match){0};
-    if (isa(self, "XCUIApplication")) return (Match){reply.body, reply.body, 1};
+    if (!isa(nodes, "NSArray")) return (Match){NULL, NULL, 0, "missing nodes array"};
+    if (isa(self, "XCUIApplication")) return (Match){reply.body, reply.body, 1, NULL};
     Size role = SEND(Size)(field(spec, "role"), sel("unsignedIntegerValue"));
     Size index = SEND(Size)(field(spec, "index"), sel("unsignedIntegerValue"));
     Id key = field(spec, "key");
-    Match result = {reply.body, NULL, 0};
+    Match result = {reply.body, NULL, 0, NULL};
     Size count = SEND(Size)(nodes, sel("count"));
     for (Size i = 0; i < count; ++i) {
         Id node = SEND(Id, Size)(nodes, sel("objectAtIndex:"), i);
@@ -353,14 +356,59 @@ static Match resolve(Id self, double timeout)
         if (result.count == index) result.node = node;
         result.count++;
     }
+    result.reason = result.node ? NULL : "element not found";
     return result;
+}
+
+static bool has_live_bounds(Id node, double *out_x, double *out_y)
+{
+    Id bounds = field(node, "bounds_pt");
+    double w = decimal(bounds, "width"), h = decimal(bounds, "height");
+    double x = decimal(bounds, "x") + w / 2, y = decimal(bounds, "y") + h / 2;
+    if (!(w > 0 && h > 0 && __builtin_isfinite(x) && __builtin_isfinite(y))) return false;
+    if (out_x) *out_x = x;
+    if (out_y) *out_y = y;
+    return true;
+}
+
+static Match resolve_wait(Id self, double timeout, bool require_node, bool require_bounds)
+{
+    double deadline = now() + timeout;
+    const char *last_reason = "element not found";
+    for (double left = timeout; left > 0; left = deadline - now()) {
+        void *pool = pool_push();
+        Match match = resolve(self, left < IOTimeout ? left : IOTimeout);
+        bool ready = match.snapshot != NULL && (!require_node || match.node != NULL) &&
+                     (!require_bounds || has_live_bounds(match.node, NULL, NULL));
+        if (ready) {
+            (void)SEND(Id)(match.snapshot, sel("retain"));
+            if (match.node && match.node != match.snapshot) (void)SEND(Id)(match.node, sel("retain"));
+            pool_pop(pool);
+            (void)SEND(Id)(match.snapshot, sel("autorelease"));
+            if (match.node && match.node != match.snapshot) (void)SEND(Id)(match.node, sel("autorelease"));
+            return match;
+        }
+        last_reason = match.reason ? match.reason
+                                   : (require_bounds ? "zero or non-finite bounds" : "element not found");
+        pool_pop(pool);
+        left = deadline - now();
+        if (left <= 0) break;
+        Timespec pause = {0, left > 0.1 ? 100000000L : (long)(left * 1e9)};
+        nanosleep(&pause, NULL);
+    }
+    return (Match){NULL, NULL, 0, last_reason};
 }
 
 static Size count(Id self, Sel cmd)
 {
     (void)cmd;
-    Match match = resolve(self, IOTimeout);
-    if (!match.snapshot) failure("XCUI target snapshot unavailable for count");
+    Match match = resolve_wait(self, ActionTimeout, false, false);
+    if (!match.snapshot) {
+        char message[256];
+        snprintf(message, sizeof(message), "XCUI target snapshot unavailable for count (%s)",
+                 match.reason ? match.reason : "unknown");
+        failure(message);
+    }
     return match.count;
 }
 
@@ -390,8 +438,13 @@ static bool wait_exists(Id self, Sel cmd, double timeout)
 
 static Id attribute(Id self, Sel cmd)
 {
-    Match match = resolve(self, IOTimeout);
-    if (!match.node) failure("XCUI element unavailable for attribute read");
+    Match match = resolve_wait(self, ActionTimeout, true, false);
+    if (!match.node) {
+        char message[256];
+        snprintf(message, sizeof(message), "XCUI element unavailable for attribute read (%s)",
+                 match.reason ? match.reason : "unknown");
+        failure(message);
+    }
     return field(match.node, cmd == sel("label") ? "label" : "value");
 }
 
@@ -405,12 +458,14 @@ static bool delivered(Response response)
 static void tap(Id self, Sel cmd)
 {
     (void)cmd;
-    Match match = resolve(self, IOTimeout);
-    Id bounds = field(match.node, "bounds_pt");
-    double w = decimal(bounds, "width"), h = decimal(bounds, "height");
-    double x = decimal(bounds, "x") + w / 2, y = decimal(bounds, "y") + h / 2;
-    if (!(w > 0 && h > 0 && __builtin_isfinite(x) && __builtin_isfinite(y)))
-        failure("XCUI tap requires a live element with bounds");
+    Match match = resolve_wait(self, ActionTimeout, true, true);
+    double x = 0, y = 0;
+    if (!match.node || !has_live_bounds(match.node, &x, &y)) {
+        char message[256];
+        snprintf(message, sizeof(message), "XCUI tap requires a live element with bounds (%s)",
+                 match.reason ? match.reason : "unknown");
+        failure(message);
+    }
     Id event = get(cls("NSMutableDictionary"), "dictionary");
     put(event, "type", string("tap"));
     put(event, "x", number(x));
@@ -419,7 +474,10 @@ static void tap(Id self, Sel cmd)
     Response reply = input(event);
     if (!(reply.binary_only ? binary_tap(match.snapshot, x, y) : delivered(reply)))
         failure("XCUI tap delivery failed");
-    Timespec pause = {0, 150000000};
+    Id role = field(match.node, "role");
+    bool editable = equal(role, string("text-field")) || equal(role, string("textfield")) ||
+                    equal(role, string("search-field"));
+    Timespec pause = {0, editable ? 450000000L : 150000000L};
     nanosleep(&pause, NULL);
 }
 
@@ -427,14 +485,14 @@ static void type_text(Id self, Sel cmd, Id text)
 {
     (void)cmd;
     if (!isa(text, "NSString")) failure("XCUI text input requires an NSString");
-    (void)resolve(self, IOTimeout);
+    (void)resolve_wait(self, ActionTimeout, true, false);
     Id event = get(cls("NSMutableDictionary"), "dictionary");
     put(event, "type", string("text"));
     put(event, "text", text);
     Response reply = input(event);
     if (!(reply.binary_only ? binary_text(text) : delivered(reply)))
         failure("XCUI text delivery failed");
-    Timespec pause = {0, 80000000};
+    Timespec pause = {0, 150000000L};
     nanosleep(&pause, NULL);
 }
 

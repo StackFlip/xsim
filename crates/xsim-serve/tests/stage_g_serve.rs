@@ -1381,21 +1381,30 @@ fn hardware_button_taps_holds_and_face_id_gestures() -> Result<(), Box<dyn Error
         input_request(addr, &json!({"type":"gesture","gesture":"invalid"}))?,
         400
     );
+    assert_eq!(
+        input_request(addr, &json!({"type":"gesture","gesture":"home"}))?,
+        200
+    );
+    assert_eq!(read_indigo_tuples(&mut socket, 2)?, [[3, 0, 1], [3, 0, 2]]);
+    let switcher_start = Instant::now();
+    assert_eq!(
+        input_request(addr, &json!({"type":"gesture","gesture":"app-switcher"}))?,
+        200
+    );
+    assert!(switcher_start.elapsed() >= Duration::from_millis(140));
+    assert_eq!(
+        read_indigo_tuples(&mut socket, 4)?,
+        [[3, 0, 1], [3, 0, 2], [3, 0, 1], [3, 0, 2]]
+    );
     for (gesture, from, to, steps, hold_ticks) in [
-        ("home", (0.5, 0.985), (0.5, 0.55), 12, 0),
-        ("app-switcher", (0.5, 0.994), (0.5, 0.68), 16, 13),
         ("control-center", (0.88, 0.025), (0.88, 0.35), 12, 0),
         ("notification-center", (0.35, 0.02), (0.35, 0.45), 12, 0),
         ("back", (0.008, 0.5), (0.72, 0.5), 14, 0),
     ] {
-        let start = Instant::now();
         assert_eq!(
             input_request(addr, &json!({"type":"gesture","gesture":gesture}))?,
             200
         );
-        if gesture == "app-switcher" {
-            assert!(start.elapsed() >= Duration::from_millis(760));
-        }
         expect_touch(&mut socket, 1, from)?;
         assert_eq!(
             read_indigo_tuples(&mut socket, steps - 1)?,

@@ -166,12 +166,13 @@ DEFERRED_SYMLINK_JOBS = (
     "com.apple.searchd",
 )
 
-DEFERRED_ONDEMAND_JOBS = ("com.apple.locationd", "com.apple.navd")
+DEFERRED_ONDEMAND_JOBS = ("com.apple.locationd",)
 
 FULL_ONLY_SYMLINK_JOBS = (
     "com.apple.geod",
     "com.apple.chronod",
     *DEFERRED_ONDEMAND_JOBS,
+    "com.apple.navd",
     "com.apple.nanoregistryd",
     "com.apple.swcd",
     "com.apple.dmd",
@@ -192,6 +193,7 @@ FULL_EAGER_SYMLINK_JOBS = ()
 FULL_ONDEMAND_EAGER_JOBS = (
     "com.apple.geod",
     "com.apple.chronod",
+    "com.apple.navd",
     "com.apple.fontservicesd",
     "com.apple.sleepd",
 )
@@ -336,7 +338,10 @@ def ensure_prefix_accounts(prefix: Path) -> list[str]:
     existing = plistlib.loads(path.read_bytes()) if path.is_file() else {}
     if not isinstance(existing, dict):
         existing = {}
-    overrides = existing | {"org.darlinghq.iokitd": {"Disabled": True}}
+    desired = {"org.darlinghq.iokitd": {"Disabled": True}}
+    if os.geteuid() != 0:
+        desired["com.apple.securityd"] = {"Disabled": True}
+    overrides = existing | desired
     if overrides != existing:
         path.write_bytes(plistlib.dumps(overrides, sort_keys=False))
         os.chmod(path, 0o644)
@@ -517,7 +522,8 @@ def build_base_environment(
         env["DYLD_SHARED_CACHE_DIR"] = dyld_cache_darwin
         env["DYLD_SHARED_REGION"] = "use"
     env["XSIM_PATH_FROM_ID_WALK_ROOTS"] = (
-        f"{CONTAINER_SESSION_MOUNT}:{CONTAINER_OVERLAY_MOUNT}:{CONTAINER_CORESIM_MOUNT}"
+        f"{CONTAINER_SESSION_MOUNT}:{CONTAINER_OVERLAY_MOUNT}:{CONTAINER_CORESIM_MOUNT}:"
+        f"{CONTAINER_PREPARED_MOUNT}:{CONTAINER_DYLD_CACHE_MOUNT}:{CONTAINER_SOCKET_MOUNT}"
     )
     if (Path(CONTAINER_PREPARED_MOUNT) / "ino-index.bin").is_file() or manifest.get("ino_index"):
         env["XSIM_RUNTIME_INO_INDEX"] = f"{CONTAINER_PREPARED_MOUNT}/ino-index.bin"

@@ -1113,7 +1113,7 @@ fn container_options(
     env_vars: &BTreeMap<String, String>,
 ) -> Result<ContainerLaunchOptions, String> {
     let mut opts = ContainerLaunchOptions::for_engine(engine);
-    opts.isolation.network = container_network_mode(env_vars)?;
+    opts.isolation.network = container_network_mode(engine, env_vars)?;
     if let Some(memory) = container_memory_override(env_vars)? {
         opts.resources = opts.resources.clone().with_memory_limit(memory);
     }
@@ -1124,19 +1124,68 @@ fn container_options(
     Ok(opts)
 }
 
-fn container_network_mode(
+fn pasta_available(env_vars: &BTreeMap<String, String>) -> bool {
+    if Path::new("/usr/bin/pasta").is_file()
+        || Path::new("/usr/libexec/podman/pasta").is_file()
+        || Path::new("/usr/local/bin/pasta").is_file()
+    {
+        return true;
+    }
+    let path_var = env_vars.get("PATH").map_or("", String::as_str);
+    std::env::split_paths(path_var).any(|dir| dir.join("pasta").is_file())
+}
+
+fn resolve_container_network_mode(
+    engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
-) -> Result<ContainerNetworkMode, String> {
-    match env_vars.get("XSIM_CONTAINER_NETWORK").map(String::as_str) {
-        None => Ok(ContainerNetworkMode::Host),
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "host" => Ok(ContainerNetworkMode::Host),
-            "isolated" | "default" => Ok(ContainerNetworkMode::EngineDefault),
+    has_pasta: bool,
+) -> Result<(ContainerNetworkMode, Option<&'static str>), String> {
+    let raw = env_vars
+        .get("XSIM_CONTAINER_NETWORK")
+        .map_or("", String::as_str);
+    let normalized = raw.trim().to_ascii_lowercase();
+    match engine {
+        ContainerEngine::Podman => match normalized.as_str() {
+            "" | "host" | "pasta" => {
+                if has_pasta {
+                    Ok((ContainerNetworkMode::PastaLoopback, None))
+                } else {
+                    Ok((
+                        ContainerNetworkMode::EngineDefault,
+                        Some("pasta binary not found; falling back to isolated Podman network"),
+                    ))
+                }
+            }
+            "isolated" | "default" => Ok((ContainerNetworkMode::EngineDefault, None)),
+            "host-raw" => Ok((ContainerNetworkMode::Host, None)),
+            _ => Err(format!(
+                "invalid XSIM_CONTAINER_NETWORK `{raw}`: expected `host`, `pasta`, `isolated`, or `host-raw`"
+            )),
+        },
+        ContainerEngine::Docker => match normalized.as_str() {
+            "" | "host" | "host-raw" => Ok((ContainerNetworkMode::Host, None)),
+            "isolated" | "default" => Ok((ContainerNetworkMode::EngineDefault, None)),
+            "pasta" => Err(
+                "invalid XSIM_CONTAINER_NETWORK `pasta`: pasta loopback is only supported with Podman"
+                    .to_owned(),
+            ),
             _ => Err(format!(
                 "invalid XSIM_CONTAINER_NETWORK `{raw}`: expected `host` or `isolated`"
             )),
         },
     }
+}
+
+fn container_network_mode(
+    engine: ContainerEngine,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<ContainerNetworkMode, String> {
+    let (mode, warning) =
+        resolve_container_network_mode(engine, env_vars, pasta_available(env_vars))?;
+    if let Some(msg) = warning {
+        warn_stderr(msg);
+    }
+    Ok(mode)
 }
 
 fn docker_etc_fallback_dir(udid: &str) -> PathBuf {
@@ -4487,25 +4536,66 @@ mod tests {
     #[test]
     fn container_network_mode_parses_default_isolated_and_rejects_bad_values() {
         assert_eq!(
-            container_network_mode(&BTreeMap::new()),
-            Ok(ContainerNetworkMode::Host)
+            resolve_container_network_mode(ContainerEngine::Podman, &BTreeMap::new(), true),
+            Ok((ContainerNetworkMode::PastaLoopback, None))
+        );
+        let fallback =
+            resolve_container_network_mode(ContainerEngine::Podman, &BTreeMap::new(), false)
+                .unwrap();
+        assert_eq!(fallback.0, ContainerNetworkMode::EngineDefault);
+        assert!(fallback.1.is_some());
+        for (raw, expected) in [
+            ("", ContainerNetworkMode::PastaLoopback),
+            ("host", ContainerNetworkMode::PastaLoopback),
+            (" HOST ", ContainerNetworkMode::PastaLoopback),
+            ("pasta", ContainerNetworkMode::PastaLoopback),
+            ("isolated", ContainerNetworkMode::EngineDefault),
+            ("default", ContainerNetworkMode::EngineDefault),
+            ("host-raw", ContainerNetworkMode::Host),
+        ] {
+            let env = BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), raw.to_owned())]);
+            assert_eq!(
+                resolve_container_network_mode(ContainerEngine::Podman, &env, true),
+                Ok((expected, None)),
+                "{raw}"
+            );
+        }
+        let bad_podman =
+            BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), "bridge".to_owned())]);
+        assert!(
+            resolve_container_network_mode(ContainerEngine::Podman, &bad_podman, true)
+                .unwrap_err()
+                .contains("XSIM_CONTAINER_NETWORK")
+        );
+
+        assert_eq!(
+            resolve_container_network_mode(ContainerEngine::Docker, &BTreeMap::new(), true),
+            Ok((ContainerNetworkMode::Host, None))
         );
         for (raw, expected) in [
             ("", ContainerNetworkMode::Host),
             ("host", ContainerNetworkMode::Host),
             (" HOST ", ContainerNetworkMode::Host),
+            ("host-raw", ContainerNetworkMode::Host),
             ("isolated", ContainerNetworkMode::EngineDefault),
             ("default", ContainerNetworkMode::EngineDefault),
         ] {
             let env = BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), raw.to_owned())]);
-            assert_eq!(container_network_mode(&env), Ok(expected), "{raw}");
+            assert_eq!(
+                resolve_container_network_mode(ContainerEngine::Docker, &env, true),
+                Ok((expected, None)),
+                "docker {raw}"
+            );
         }
-        let bad = BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), "bridge".to_owned())]);
-        assert!(
-            container_network_mode(&bad)
-                .unwrap_err()
-                .contains("XSIM_CONTAINER_NETWORK")
-        );
+        for bad in ["pasta", "bridge"] {
+            let env = BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), bad.to_owned())]);
+            assert!(
+                resolve_container_network_mode(ContainerEngine::Docker, &env, true)
+                    .unwrap_err()
+                    .contains("XSIM_CONTAINER_NETWORK"),
+                "docker {bad}"
+            );
+        }
     }
 
     #[test]
@@ -4534,6 +4624,11 @@ mod tests {
         )
         .unwrap();
         assert!(!podman_argv.iter().any(|arg| arg == "--network=host"));
+        assert!(
+            !podman_argv
+                .iter()
+                .any(|arg| arg.starts_with("--network=pasta:"))
+        );
         assert!(
             !podman_argv
                 .iter()
