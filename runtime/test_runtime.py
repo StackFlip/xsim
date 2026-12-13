@@ -664,6 +664,24 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertIn(f'strcasecmp(s, "{token}") == 0', source)
                 self.assertIn(f"return {enum_val};", source)
 
+    def test_post_respawn_orientation_and_web_openurl_hardening(self) -> None:
+        a11y_src = (REPO_ROOT / "adapters" / "display" / "a11y_host_sim.c").read_text()
+        for sym in (
+            "SBTraitsEmbeddedDisplayPipelineManager",
+            "setupDefaultPipelineForArbiter:",
+            "_updateOrientationEventsEnabledState",
+            "_updateOrientationInputsDeferralAnimated:",
+            "_isBacklightOn",
+        ):
+            self.assertIn(sym, a11y_src)
+        appctl_src = (RUNTIME_DIR / "xsim_appctl.m").read_text()
+        for token in (
+            "FBSOrientationObserver",
+            "SBSTestAutomationService",
+            "((settings || web) && runningPid > 0)",
+        ):
+            self.assertIn(token, appctl_src)
+
     def _assert_ondemand_job(self, path: Path) -> dict:
         self.assertTrue(path.is_file(), path)
         self.assertFalse(path.is_symlink(), path)

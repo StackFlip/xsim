@@ -16,6 +16,7 @@
 #import <notify.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <signal.h>
 #import <stdint.h>
 #import <stdio.h>
 #import <stdlib.h>
@@ -522,10 +523,19 @@ static OpenResult url_failure(NSError *error) {
     // LaunchServices can wrap a FrontBoard failure in an underlying error.
     const int maxErrorDepth = 8;
     for (int depth = 0; error && depth < maxErrorDepth; ++depth) {
-        if ([error.domain isEqualToString:@"FBSOpenApplicationServiceErrorDomain"] && error.code == 3) {
+        if ([error.domain isEqualToString:@"FBSOpenApplicationServiceErrorDomain"] &&
+            (error.code == 3 || error.code == 4 || error.code == 5)) {
             return OpenRetry;
         }
-        if ([error.domain isEqualToString:NSPOSIXErrorDomain] && (error.code == EBUSY || error.code == EAGAIN)) {
+        if ([error.domain isEqualToString:NSPOSIXErrorDomain] &&
+            (error.code == EBUSY || error.code == EAGAIN || error.code == ETIMEDOUT)) {
+            return OpenRetry;
+        }
+        if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorTimedOut) {
+            return OpenRetry;
+        }
+        NSString *desc = error.localizedDescription;
+        if (desc && [desc rangeOfString:@"timed out" options:NSCaseInsensitiveSearch].location != NSNotFound) {
             return OpenRetry;
         }
         error = error.userInfo[NSUnderlyingErrorKey];
@@ -561,9 +571,9 @@ static OpenResult open_workspace_configured(id ws, NSURL *url) {
         dispatch_semaphore_signal(sem);
     };
     ((void(*)(id, SEL, id, id, id))objc_msgSend)(ws, sel, url, cfg, cb);
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) != 0) {
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC)) != 0) {
         fprintf(stderr, "openURL:configuration:completionHandler: timed out\n");
-        return OpenFailed;
+        return OpenRetry;
     }
     fprintf(stderr, "openURL:configuration:completionHandler: -> raw=0x%lx err=%s\n",
             (unsigned long)result, err ? err.description.UTF8String : "nil");
@@ -622,7 +632,7 @@ static OpenResult open_url_with_frontboard(NSURL *url, NSString *bundleId) {
             dispatch_semaphore_signal(sem);
         };
         ((void(*)(id, SEL, id, id, id))objc_msgSend)(svc, openSel, bundleId, openOpts, cb);
-        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) == 0) {
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0) {
             if (!openErr) {
                 return OpenSucceeded;
             }
@@ -630,6 +640,7 @@ static OpenResult open_url_with_frontboard(NSURL *url, NSString *bundleId) {
             failure = url_failure(openErr);
         } else {
             fprintf(stderr, "FBS openURL %s timed out\n", bundleId.UTF8String);
+            failure = OpenRetry;
         }
     }
 
@@ -644,7 +655,7 @@ static OpenResult open_url_with_frontboard(NSURL *url, NSString *bundleId) {
             dispatch_semaphore_signal(sem);
         };
         ((void(*)(id, SEL, id, id, id))objc_msgSend)(sysSvc, openSys, bundleId, optsDict, cb);
-        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) == 0) {
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0) {
             if (!sysErr) {
                 return OpenSucceeded;
             }
@@ -652,6 +663,7 @@ static OpenResult open_url_with_frontboard(NSURL *url, NSString *bundleId) {
             return failure == OpenRetry ? failure : url_failure(sysErr);
         }
         fprintf(stderr, "FBSSystemService openURL %s timed out\n", bundleId.UTF8String);
+        return OpenRetry;
     }
     return failure;
 }
@@ -770,12 +782,14 @@ static int cmd_openurl(const char *raw_url) {
             return 0;
         }
         int runningPid = query_fbs_pid(sysSvc, bundleId);
-        BOOL shouldRetryPrimary = (workspace == OpenRetry || frontBoard == OpenRetry || (settings && runningPid > 0));
+        BOOL shouldRetryPrimary = (workspace == OpenRetry || frontBoard == OpenRetry || ((settings || web) && runningPid > 0));
         if (attempt < maxAttempts && shouldRetryPrimary) {
             if (runningPid > 0) {
                 fprintf(stderr, "openurl: terminating running %s (pid=%d) before retry\n",
                         bundleId.UTF8String, runningPid);
-                (void)cmd_terminate(bundleId.UTF8String);
+                if (cmd_terminate(bundleId.UTF8String) != 0) {
+                    (void)kill(runningPid, SIGKILL);
+                }
                 usleep(350000);
             } else {
                 [NSThread sleepForTimeInterval:retryDelay];
@@ -1401,6 +1415,16 @@ static int cmd_rotate(const char *orient) {
         fprintf(stderr, "rotate: invalid orientation `%s`\n", orient);
         return 64;
     }
+    if (load_fw("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices")) {
+        Class sbsCls = objc_getClass("SBSTestAutomationService");
+        SEL unlockSel = sel_registerName("setOrientationLockEnabled:");
+        if (sbsCls && [sbsCls instancesRespondToSelector:unlockSel]) {
+            id svc = [[sbsCls alloc] init];
+            if (svc) {
+                ((void(*)(id, SEL, BOOL))objc_msgSend)(svc, unlockSel, NO);
+            }
+        }
+    }
     void *bbs = dlopen(
         "/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",
         RTLD_NOW | RTLD_LOCAL);
@@ -1413,7 +1437,41 @@ static int cmd_rotate(const char *orient) {
         void (*set_orient_fn)(uint8_t) =
             (void (*)(uint8_t))dlsym(bbs, "BKSHIDServicesSetDeviceOrientationForAutomation");
         if (set_orient_fn) {
+            long initial = 0;
+            id observer = nil;
+            SEL activeSel = sel_registerName("activeInterfaceOrientation");
+            SEL invSel = sel_registerName("invalidate");
+            if (load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices")) {
+                Class obsCls = objc_getClass("FBSOrientationObserver");
+                if (obsCls && [obsCls instancesRespondToSelector:activeSel]) {
+                    observer = [[obsCls alloc] init];
+                    if (observer) {
+                        initial = ((long(*)(id, SEL))objc_msgSend)(observer, activeSel);
+                    }
+                }
+            }
             set_orient_fn((uint8_t)code);
+            if (observer) {
+                long current = initial;
+                if (initial != (long)code) {
+                    NSRunLoop *rl = [NSRunLoop currentRunLoop];
+                    for (int i = 0; i < 24; ++i) {
+                        [rl runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+                        current = ((long(*)(id, SEL))objc_msgSend)(observer, activeSel);
+                        if (current == (long)code) {
+                            break;
+                        }
+                    }
+                }
+                if (initial == (long)code) {
+                    usleep(50000);
+                } else if (current == (long)code) {
+                    usleep(250000);
+                }
+                if ([observer respondsToSelector:invSel]) {
+                    ((void(*)(id, SEL))objc_msgSend)(observer, invSel);
+                }
+            }
             return 0;
         }
     }

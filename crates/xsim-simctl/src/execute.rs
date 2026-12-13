@@ -1591,6 +1591,70 @@ fn is_valid_openurl_scheme(url: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
+fn parse_loopback_http_port(url: &str) -> Option<u16> {
+    let trimmed = url.trim();
+    let (scheme, after_scheme) = trimmed.split_once("://")?;
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        return None;
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, rest)| rest);
+    let port = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let (host, tail) = after_bracket.split_once(']')?;
+        if host != "::1" {
+            return None;
+        }
+        if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')?.parse::<u16>().ok()?
+        }
+    } else if let Some((host, port_str)) = host_port.split_once(':') {
+        if !(host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
+            || port_str.contains(':')
+        {
+            return None;
+        }
+        port_str.parse::<u16>().ok()?
+    } else if host_port == "127.0.0.1" || host_port.eq_ignore_ascii_case("localhost") {
+        default_port
+    } else {
+        return None;
+    };
+    (port != 0).then_some(port)
+}
+
+fn wait_podman_loopback_port_ready(container_name: &str, port: u16) {
+    // `podman --network=pasta:-T,auto` polls host loopback listeners periodically;
+    // waiting briefly for the container-side listening socket avoids a cold ECONNREFUSED.
+    const SCRIPT: &str = "want=\":$1:0A\"; i=0; \
+        while [ \"$i\" -lt 30 ]; do \
+            for f in /proc/net/tcp /proc/net/tcp6; do \
+                [ -r \"$f\" ] || continue; \
+                while read -r _ local _ st _; do \
+                    case \"$local:$st\" in *\"$want\") exit 0 ;; esac; \
+                done < \"$f\"; \
+            done; \
+            i=$((i + 1)); \
+            sleep 0.05; \
+        done";
+    let hex_port = format!("{port:04X}");
+    drop(
+        std::process::Command::new("podman")
+            .args(["exec", container_name, "sh", "-c", SCRIPT, "_", &hex_port])
+            .output(),
+    );
+}
+
 fn exec_openurl(ctx: &SimctlContext, selector: &str, url: &str) -> SimctlOutcome {
     const MAX_ATTEMPTS: usize = 3;
     const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -1611,6 +1675,11 @@ fn exec_openurl(ctx: &SimctlContext, selector: &str, url: &str) -> SimctlOutcome
             format!("simctl openurl {url}: in-guest appctl bridge is unavailable"),
         );
     };
+    if ContainerEngine::parse_name(&record.engine).unwrap_or(ctx.engine) == ContainerEngine::Podman
+        && let Some(port) = parse_loopback_http_port(url)
+    {
+        wait_podman_loopback_port_ready(&record.container_name, port);
+    }
     let args = ["openurl".to_owned(), url.trim().to_owned()];
     let spawn = || spawn_in_device_with_env(&record, &appctl, &args, &BTreeMap::new());
     let mut result = spawn();
@@ -1634,9 +1703,10 @@ fn exec_openurl(ctx: &SimctlContext, selector: &str, url: &str) -> SimctlOutcome
 }
 
 fn transient_openurl_failure(message: &str) -> bool {
-    message
+    let cold_fbs = message
         .split_once("FBSOpenApplicationServiceErrorDomain Code=3")
-        .is_some_and(|(_, suffix)| !suffix.starts_with(|c: char| c.is_ascii_digit()))
+        .is_some_and(|(_, suffix)| !suffix.starts_with(|c: char| c.is_ascii_digit()));
+    cold_fbs || message.to_ascii_lowercase().contains("timed out")
 }
 
 type DeviceSessionTuple = (
@@ -2478,5 +2548,46 @@ mod prewarm_settle_tests {
         let remaining = load_device_set(&paths).unwrap();
         assert!(remaining.devices.is_empty(), "{remaining:?}");
         drop(fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn parse_loopback_http_port_accepts_loopback_and_rejects_non_loopback() {
+        assert_eq!(
+            parse_loopback_http_port("http://127.0.0.1:8080/path"),
+            Some(8080)
+        );
+        assert_eq!(
+            parse_loopback_http_port("https://localhost:8443?q=1"),
+            Some(8443)
+        );
+        assert_eq!(
+            parse_loopback_http_port("http://[::1]:9000/test"),
+            Some(9000)
+        );
+        assert_eq!(parse_loopback_http_port("http://127.0.0.1/a"), Some(80));
+        assert_eq!(parse_loopback_http_port("https://LOCALHOST"), Some(443));
+        assert_eq!(
+            parse_loopback_http_port("http://user@127.0.0.1:4321/"),
+            Some(4321)
+        );
+        assert_eq!(parse_loopback_http_port("http://example.com:8080"), None);
+        assert_eq!(parse_loopback_http_port("App-prefs:root=General"), None);
+        assert_eq!(parse_loopback_http_port("http://127.0.0.1:0"), None);
+        assert_eq!(parse_loopback_http_port("http://127.0.0.1:abc"), None);
+    }
+
+    #[test]
+    fn transient_openurl_failure_matches_cold_fbs_and_timeouts() {
+        assert!(transient_openurl_failure(
+            "Error Domain=FBSOpenApplicationServiceErrorDomain Code=3 \"busy\""
+        ));
+        assert!(!transient_openurl_failure(
+            "Error Domain=FBSOpenApplicationServiceErrorDomain Code=30 \"other\""
+        ));
+        assert!(transient_openurl_failure("Operation timed out"));
+        assert!(transient_openurl_failure(
+            "FBS openURL com.apple.mobilesafari timed out"
+        ));
+        assert!(!transient_openurl_failure("invalid URL scheme"));
     }
 }

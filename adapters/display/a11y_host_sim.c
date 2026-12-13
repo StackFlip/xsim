@@ -76,6 +76,9 @@ static void (*pool_pop)(void *);
     X(JSONObjectWithData_options_error, "JSONObjectWithData:options:error:") \
     X(UTF8String, "UTF8String") \
     X(_accessibilityFrontMostApplication, "_accessibilityFrontMostApplication") \
+    X(_isBacklightOn, "_isBacklightOn") \
+    X(_updateOrientationEventsEnabledState, "_updateOrientationEventsEnabledState") \
+    X(_updateOrientationInputsDeferralAnimated, "_updateOrientationInputsDeferralAnimated:") \
     X(_webProcessIdentifier, "_webProcessIdentifier") \
     X(accessibilityChildren, "accessibilityChildren") \
     X(accessibilityElementAtIndex, "accessibilityElementAtIndex:") \
@@ -141,6 +144,7 @@ static void (*pool_pop)(void *);
     X(rootViewController, "rootViewController") \
     X(runningApplications, "runningApplications") \
     X(scale, "scale") \
+    X(setupDefaultPipelineForArbiter, "setupDefaultPipelineForArbiter:") \
     X(sharedApplication, "sharedApplication") \
     X(sharedInstanceIfExists, "sharedInstanceIfExists") \
     X(stringWithUTF8String, "stringWithUTF8String:") \
@@ -151,7 +155,8 @@ static void (*pool_pop)(void *);
     X(unsignedLongLongValue, "unsignedLongLongValue") \
     X(windows, "windows") \
     X(xsim_a11y_dealloc, "xsim_a11y_dealloc") \
-    X(xsim_a11y_init, "xsim_a11y_init")
+    X(xsim_a11y_init, "xsim_a11y_init") \
+    X(xsim_setupDefaultPipelineForArbiter, "xsim_setupDefaultPipelineForArbiter:")
 
 #define FOUNDATION_CLASSES(X) \
     X(NSArray) \
@@ -999,6 +1004,57 @@ static bool track_pages(void)
     return ready;
 }
 
+static void (*original_setup_pipeline)(Id, Sel, Id);
+
+/* SpringBoard checks orientation-event readiness before reading screenIsOn when setting up
+ * the embedded display pipeline; re-sync once backlight state is populated after respawns. */
+static void hooked_setup_pipeline(Id self, Sel cmd, Id arbiter)
+{
+    original_setup_pipeline(self, cmd, arbiter);
+    if (!self || !flag(self, selectors._isBacklightOn)) return;
+    if (has(self, selectors._updateOrientationEventsEnabledState))
+        SEND(void)(self, selectors._updateOrientationEventsEnabledState);
+    if (has(self, selectors._updateOrientationInputsDeferralAnimated))
+        SEND(void, unsigned char)(self, selectors._updateOrientationInputsDeferralAnimated, 0);
+}
+
+static bool install_springboard_orientation_hook(void)
+{
+    Id type = cls("SBTraitsEmbeddedDisplayPipelineManager");
+    if (!type) return false;
+    void *(*method)(Id, Sel) = SYMBOL("class_getInstanceMethod");
+    Id (*superclass)(Id) = SYMBOL("class_getSuperclass");
+    void *(*imp)(void *) = SYMBOL("method_getImplementation");
+    const char *(*encoding)(void *) = SYMBOL("method_getTypeEncoding");
+    unsigned char (*add)(Id, Sel, void *, const char *) = SYMBOL("class_addMethod");
+    void (*exchange)(void *, void *) = SYMBOL("method_exchangeImplementations");
+    if (!method || !superclass || !imp || !encoding || !add || !exchange) return false;
+    Sel orig = selectors.setupDefaultPipelineForArbiter;
+    Sel hook = selectors.xsim_setupDefaultPipelineForArbiter;
+    void *m = method(type, orig);
+    if (!m || method(type, hook) || !encoding(m)) return false;
+    original_setup_pipeline = imp(m);
+    if (!original_setup_pipeline) return false;
+    add(type, orig, original_setup_pipeline, encoding(m));
+    Id parent = superclass(type);
+    if (parent && method(type, orig) == method(parent, orig)) return false;
+    if (!add(type, hook, hooked_setup_pipeline, encoding(m))) return false;
+    exchange(method(type, orig), method(type, hook));
+    return true;
+}
+
+static bool track_springboard_orientation(void)
+{
+    enum { Missing, Installing, Installed };
+    static int state;
+    int expected = Missing;
+    if (!__atomic_compare_exchange_n(&state, &expected, Installing, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE))
+        return expected == Installed;
+    bool ready = install_springboard_orientation_hook();
+    __atomic_store_n(&state, ready ? Installed : Missing, __ATOMIC_RELEASE);
+    return ready;
+}
+
 static bool warm_cold_pages(Tree *tree)
 {
     if (!track_pages()) return false;
@@ -1402,15 +1458,31 @@ static void on_image_added(const void *mh, long slide)
     track_pages();
 }
 
+static void on_springboard_image_added(const void *mh, long slide)
+{
+    (void)mh;
+    (void)slide;
+    track_springboard_orientation();
+}
+
 __attribute__((constructor))
 static void start_accessibility(void)
 {
+    program = getprogname();
+    bool runtime_loaded = false;
+    if (program && !strcmp(program, "SpringBoard")) {
+        runtime_loaded = load_runtime();
+        if (runtime_loaded && !track_springboard_orientation()) {
+            void (*reg)(void (*)(const void *, long)) = SYMBOL("_dyld_register_func_for_add_image");
+            if (reg) reg(on_springboard_image_added);
+        }
+    }
     const char *path = getenv("XSIM_A11Y_SOCKET");
     if (!path || !*path) return;
-    program = getprogname();
     if (!should_attach_process(program)) return;
     Size n = strlen(path);
-    if (n >= sizeof(address.path) || !load_runtime()) return;
+    if (n >= sizeof(address.path)) return;
+    if (!runtime_loaded && !load_runtime()) return;
     bool web = strstr(program, "WebContent") != NULL;
     classes.UIApplication = cls("UIApplication");
     if (!web && !SYMBOL("UIApplicationMain") && !SYMBOL("WKAccessibilityWebPageObject") &&
