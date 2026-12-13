@@ -734,8 +734,8 @@ fn net_capture_controls_keep_session_flag_in_sync_without_server() {
     let id = "EEEEEEEE-4444-4444-8444-444444444444";
     let ctx = net_session(&root, id).unwrap();
     let flag = root.join("sock/net-active");
-    let data = device_layout(&ctx.paths, id).data_dir;
-    let marker = data.join("Library/Preferences/xsim-net-capture-enabled");
+    let net_dir = device_layout(&ctx.paths, id).device_dir.join("net");
+    let marker = net_dir.join("xsim-net-capture-enabled");
     let capture = |arg| run_cmd(&ctx, &["net", "capture", id, arg, "--json"]);
     let add = run_cmd(
         &ctx,
@@ -768,7 +768,7 @@ fn net_capture_controls_keep_session_flag_in_sync_without_server() {
     assert_eq!(run_cmd(&ctx, &["net", "rule-clear", id]).exit_code, EXIT_OK);
     assert!(flag.exists());
     assert_eq!(capture("--clear").stdout.trim(), "[]");
-    assert!(!data.join("Library/Caches/xsim-net-capture.jsonl").exists());
+    assert!(!net_dir.join("xsim-net-capture.jsonl").exists());
     assert!(flag.exists());
     assert_eq!(capture("--stop").exit_code, EXIT_OK);
     assert!(!flag.exists());

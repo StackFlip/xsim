@@ -49,7 +49,7 @@ const PNG_MAGIC: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const PINNED_OCI_TOML: &str = include_str!("../../../pins/oci.toml");
 const DEFAULT_LOCAL_OCI_TAG: &str = "localhost/xsim-runtime:wave6.29";
-const SOCK_FILES: [&str; 10] = [
+const SOCK_FILES: [&str; 11] = [
     "display.sock",
     "input.sock",
     "audio.sock",
@@ -60,6 +60,7 @@ const SOCK_FILES: [&str; 10] = [
     "power.sock",
     "serve.sock",
     "mdns.sock",
+    "net-active",
 ];
 
 /// Health JSON subset returned by `GET /health` on `serve.sock`.

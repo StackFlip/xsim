@@ -588,6 +588,12 @@ fn exec_erase(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
             {
                 return SimctlOutcome::err(1, format!("remove device preset failed: {err}"));
             }
+            let net_dir = layout.device_dir.join("net");
+            if net_dir.exists()
+                && let Err(err) = fs::remove_dir_all(&net_dir)
+            {
+                return SimctlOutcome::err(1, format!("remove device net dir failed: {err}"));
+            }
             if let Err(err) = fs::create_dir_all(&layout.data_dir) {
                 return SimctlOutcome::err(1, format!("recreate device data dir failed: {err}"));
             }

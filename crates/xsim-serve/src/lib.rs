@@ -29,6 +29,8 @@ pub mod jpeg;
 #[forbid(unsafe_code)]
 pub mod mcp;
 #[forbid(unsafe_code)]
+pub mod net_proxy;
+#[forbid(unsafe_code)]
 pub mod opus_ogg;
 #[forbid(unsafe_code)]
 pub mod server;

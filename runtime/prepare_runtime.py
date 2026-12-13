@@ -41,6 +41,7 @@ from runtime.common import (  # noqa: E402
 )
 from runtime.phase_g_webinspector_bridge import compile_webinspector_bridge  # noqa: E402
 from runtime.phase_g_xcuitest_bridge import compile_xcuitest_bridge  # noqa: E402
+from runtime.phase_h_net_bridge import compile_net_proxy_bridge  # noqa: E402
 
 EXPECTED_TRAMPOLINE_SPECIAL_ADDR = 0x10000169A
 EXPECTED_TRAMPOLINE_SPAWN_ADDR = 0x1000016EA
@@ -1879,6 +1880,10 @@ def prepare_runtime(
         out_dir / "bridges" / "XsimXCUITestBridge.dylib",
         runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
     )
+    bridges["net_proxy_sim"] = compile_net_proxy_bridge(
+        out_dir / "bridges" / "XsimNetProxySim.dylib",
+        runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
+    )
     bridges["indigo_input_bridge"] = compile_indigo_input_bridge(
         out_dir / "bridges" / "indigo-input-bridge",
         Path(str(toolchain["sysroot"])),
@@ -2004,6 +2009,10 @@ def rebuild_bridges_only(
     bridges["xcuitest_bridge"] = compile_xcuitest_bridge(
         None,
         out_dir / "bridges" / "XsimXCUITestBridge.dylib",
+        runtime_version=runtime_version,
+    )
+    bridges["net_proxy_sim"] = compile_net_proxy_bridge(
+        out_dir / "bridges" / "XsimNetProxySim.dylib",
         runtime_version=runtime_version,
     )
     bridges["indigo_input_bridge"] = compile_indigo_input_bridge(

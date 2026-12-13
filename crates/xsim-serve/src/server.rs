@@ -18,6 +18,7 @@ use crate::frame_store::FrameStore;
 use crate::http::{ServeCtx, run_tcp_accept_loop, run_unix_accept_loop};
 use crate::ingest::{bind_unix_listener_blocking, run_ingest_loop};
 use crate::input::InputForwarder;
+use crate::net_proxy::NetProxyHub;
 use crate::web_inspector::WebInspectorHub;
 
 /// Running `xsim-serve` daemon handle owning socket listeners and background worker threads.
@@ -102,6 +103,7 @@ impl ServeHandle {
             audio: audio.clone(),
             webinspector: webinspector_listener
                 .map(|listener| spawn_webinspector(listener, &shutdown, &mut threads)),
+            net_proxy: init_net_proxy(config),
             shutdown: Arc::clone(&shutdown),
             ffmpeg_bin: Arc::from(config.ffmpeg_bin.as_path()),
             control: config.control.clone(),
@@ -212,6 +214,19 @@ fn mic_source() -> AudioBackendKind {
         Ok("pulse") => AudioBackendKind::Pulse,
         _ => AudioBackendKind::Null,
     }
+}
+
+fn init_net_proxy(config: &ServeConfig) -> Option<Arc<NetProxyHub>> {
+    let ctrl = config.control.as_ref()?;
+    let sock_parent = config
+        .serve_socket
+        .as_deref()
+        .or(Some(config.display_socket.as_path()))
+        .and_then(Path::parent)?;
+    let net_dir = ctrl.state_dir.join("devices").join(&ctrl.udid).join("net");
+    let hub = NetProxyHub::new(net_dir, sock_parent.join("net-active"));
+    drop(hub.sync_active_flag());
+    Some(Arc::new(hub))
 }
 
 fn spawn_a11y(

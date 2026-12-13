@@ -525,9 +525,12 @@ def build_base_environment(
     coresim_meta = manifest["coresim"]
     profile_path = coresim_root / coresim_meta["device_profile_rel"]
     profile = plistlib.loads(profile_path.read_bytes())
-    env["SIMULATOR_MAINSCREEN_WIDTH"] = str(profile["mainScreenWidth"])
-    env["SIMULATOR_MAINSCREEN_HEIGHT"] = str(profile["mainScreenHeight"])
-    env["SIMULATOR_MAINSCREEN_SCALE"] = str(profile["mainScreenScale"])
+    native_scale = max(1, int(float(profile["mainScreenScale"])))
+    scale_env = os.environ.get("XSIM_DISPLAY_SCALE", "").strip()
+    scale = int(scale_env) if scale_env in ("1", "2", "3") else native_scale
+    env["SIMULATOR_MAINSCREEN_WIDTH"] = str(max(2, round(int(profile["mainScreenWidth"]) * scale / native_scale)))
+    env["SIMULATOR_MAINSCREEN_HEIGHT"] = str(max(2, round(int(profile["mainScreenHeight"]) * scale / native_scale)))
+    env["SIMULATOR_MAINSCREEN_SCALE"] = str(scale)
     env["SIMULATOR_MODEL_IDENTIFIER"] = str(profile["modelIdentifier"])
     if "productClass" in profile:
         env["SIMULATOR_PRODUCT_CLASS"] = str(profile["productClass"])
@@ -607,6 +610,11 @@ def stage_boot_configurations(
     if (bridges_dir / "XsimWebInspectorSim.dylib").is_file():
         sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimWebInspectorSim.dylib")
         base_env["XSIM_WEBINSPECTOR_SOCKET"] = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/webinspector.sock"
+    if (bridges_dir / "XsimNetProxySim.dylib").is_file():
+        sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimNetProxySim.dylib")
+        sock_root = darwin_path(CONTAINER_SOCKET_MOUNT)
+        base_env["XSIM_NET_ACTIVE_FLAG"] = f"{sock_root}/net-active"
+        base_env["XSIM_SERVE_SOCKET"] = f"{sock_root}/serve.sock"
     sim_inject = ":".join(sim_inject_paths)
     audio_bridge_darwin = None
     if has_bridge("XsimAudioHostSim.dylib", "audio_host_sim"):

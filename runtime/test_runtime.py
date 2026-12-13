@@ -539,6 +539,50 @@ class RuntimeUnitTests(unittest.TestCase):
             for env in (boot["ChildDefaults"], boot["Self"], spawn):
                 self.assertEqual(env["DYLD_INSERT_LIBRARIES"].split(":").count(path), 1)
 
+    def test_net_proxy_bridge_injection_requires_prepared_dylib(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prepared = root / "prepared"
+            bridge = prepared / "bridges/XsimNetProxySim.dylib"
+            bridge.parent.mkdir(parents=True)
+            path = in_container_boot.darwin_path(str(bridge))
+            with mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", str(prepared)):
+                missing = self._stage(root, "missing")
+                bridge.touch()
+                ready = self._stage(root, "ready")
+            absent = json.loads((missing / "spawn-env.json").read_text())["env"]
+            self.assertNotIn("XSIM_NET_ACTIVE_FLAG", absent)
+            self.assertNotIn("XSIM_SERVE_SOCKET", absent)
+            self.assertNotIn(bridge.name, absent["DYLD_INSERT_LIBRARIES"])
+            boot = plistlib.loads((ready / "config/launchd_bootstrap.plist").read_bytes())["Bootstrap"]
+            spawn = json.loads((ready / "spawn-env.json").read_text())["env"]
+            for env in (boot["Child"], boot["Self"], spawn):
+                self.assertEqual(env["XSIM_NET_ACTIVE_FLAG"], "/Volumes/SystemRoot/run/xsim/net-active")
+                self.assertEqual(env["XSIM_SERVE_SOCKET"], "/Volumes/SystemRoot/run/xsim/serve.sock")
+            for env in (boot["ChildDefaults"], boot["Self"], spawn):
+                self.assertEqual(env["DYLD_INSERT_LIBRARIES"].split(":").count(path), 1)
+
+    def test_display_scale_overrides_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for tag, scale_env, expected in (
+                ("native", "", ("1170", "2532", "3")),
+                ("scale-1x", "1", ("390", "844", "1")),
+                ("scale-2x", "2", ("780", "1688", "2")),
+            ):
+                patch = {"XSIM_DISPLAY_SCALE": scale_env} if scale_env else {"XSIM_DISPLAY_SCALE": ""}
+                with mock.patch.dict(os.environ, patch, clear=False):
+                    staged = self._stage(root, tag)
+                env = json.loads((staged / "spawn-env.json").read_text())["env"]
+                self.assertEqual(
+                    (
+                        env["SIMULATOR_MAINSCREEN_WIDTH"],
+                        env["SIMULATOR_MAINSCREEN_HEIGHT"],
+                        env["SIMULATOR_MAINSCREEN_SCALE"],
+                    ),
+                    expected,
+                )
+
     def test_boot_script_fits_clippy_include_limit(self) -> None:
         self.assertLessEqual((RUNTIME_DIR / "in_container_boot.py").stat().st_size, 65_536)
 

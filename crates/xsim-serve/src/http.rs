@@ -28,6 +28,7 @@ use crate::frame_store::{DisplayOrientation, FrameStore, FrameView, ShmFrameRead
 use crate::hub::{HUB_HTML, SelfHubDescriptor, discover_fleet_devices};
 use crate::input::InputForwarder;
 use crate::mcp::{McpDispatchCtx, handle_mcp_http};
+use crate::net_proxy::NetProxyHub;
 use crate::opus_ogg::{OggOpusStreamer, opus_available};
 use crate::web_inspector::WebInspectorHub;
 use crate::websocket::{WsOpcode, compute_ws_accept, read_ws_frame, write_ws_frame};
@@ -95,6 +96,7 @@ pub struct ServeCtx {
     pub a11y: Option<Arc<A11yHub>>,
     pub audio: Option<Arc<AudioServer>>,
     pub webinspector: Option<Arc<WebInspectorHub>>,
+    pub net_proxy: Option<Arc<NetProxyHub>>,
     pub shutdown: Arc<AtomicBool>,
     pub ffmpeg_bin: Arc<Path>,
     pub control: Option<SimctlControlConfig>,
@@ -261,9 +263,11 @@ fn check_request_auth(
     keep_alive: bool,
 ) -> bool {
     let qtok = query_param(&req.query, "token").map(percent_decode);
-    // Mic injection changes device state and requires the control scope.
+    // Mic injection and network active-flag syncing mutate device state under the control scope.
     let auth_path = if req.method == "POST" && req.path.starts_with("/audio/mic/") {
         "/control/mic"
+    } else if req.method == "POST" && req.path == "/net/sync" {
+        "/control/net"
     } else {
         &req.path
     };
@@ -375,6 +379,9 @@ fn dispatch_non_ws_request(
         ("POST", "/audio/mic/pcm" | "/audio/mic/tone" | "/audio/mic/clear") => {
             handle_mic(&mut resp, req, ctx)
         }
+        ("POST", "/net/evaluate") => handle_net_evaluate(&mut resp, &req.body, ctx),
+        ("POST", "/net/record") => handle_net_record(&mut resp, &req.body, ctx),
+        ("POST", "/net/sync") => handle_net_sync(&mut resp, ctx),
         ("GET", "/audio.pcm") => {
             handle_audio_pcm_stream(resp.writer, ctx);
             false
@@ -474,6 +481,36 @@ fn handle_mic(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx) -
             "ok": true, "frames_queued": frames, "looping": looping
         })),
         Err(error) => resp.control_err(("400 Bad Request", error)),
+    }
+}
+
+fn handle_net_evaluate(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) -> bool {
+    let Some(hub) = ctx.net_proxy.as_deref() else {
+        return resp.control_err(("503 Service Unavailable", "net_proxy_unconfigured"));
+    };
+    match hub.evaluate_json(body) {
+        Ok(decision) => resp.json_ok(&decision),
+        Err(_) => resp.control_err(("400 Bad Request", "invalid_net_request")),
+    }
+}
+
+fn handle_net_record(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) -> bool {
+    let Some(hub) = ctx.net_proxy.as_deref() else {
+        return resp.control_err(("503 Service Unavailable", "net_proxy_unconfigured"));
+    };
+    match hub.record_json(body) {
+        Ok(receipt) => resp.json_ok(&receipt),
+        Err(_) => resp.control_err(("400 Bad Request", "invalid_net_record")),
+    }
+}
+
+fn handle_net_sync(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
+    let Some(hub) = ctx.net_proxy.as_deref() else {
+        return resp.control_err(("503 Service Unavailable", "net_proxy_unconfigured"));
+    };
+    match hub.sync_active_flag() {
+        Ok(active) => resp.json_ok(&serde_json::json!({"ok": true, "active": active})),
+        Err(_) => resp.control_err(("500 Internal Server Error", "net_sync_failed")),
     }
 }
 

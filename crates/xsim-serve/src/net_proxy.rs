@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#![forbid(unsafe_code)]
 //! Per-device network decisions and capture for the simulator URL protocol.
 
 use std::collections::BTreeMap;
@@ -16,7 +15,7 @@ use serde_json::{Value, json};
 /// Paths supplied by the device session, never by a guest request.
 #[derive(Clone, Debug)]
 pub struct NetProxyHub {
-    pub data_dir: PathBuf,
+    pub net_dir: PathBuf,
     pub active_flag: PathBuf,
 }
 
@@ -167,24 +166,22 @@ impl Rule {
 
 impl NetProxyHub {
     #[must_use]
-    pub const fn new(data_dir: PathBuf, active_flag: PathBuf) -> Self {
+    pub const fn new(net_dir: PathBuf, active_flag: PathBuf) -> Self {
         Self {
-            data_dir,
+            net_dir,
             active_flag,
         }
     }
 
     fn capture_enabled(&self) -> Result<bool, String> {
-        self.data_dir
-            .join("Library/Preferences/xsim-net-capture-enabled")
+        self.net_dir
+            .join("xsim-net-capture-enabled")
             .try_exists()
             .map_err(|e| format!("check capture state: {e}"))
     }
 
     fn rules(&self) -> Result<Vec<Rule>, String> {
-        let path = self
-            .data_dir
-            .join("Library/Preferences/xsim-net-rules.json");
+        let path = self.net_dir.join("xsim-net-rules.json");
         let raw = match fs::read(&path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -248,14 +245,13 @@ impl NetProxyHub {
         }
         let mut line = serde_json::to_vec(&entry).map_err(|e| e.to_string())?;
         line.push(b'\n');
-        let dir = self.data_dir.join("Library/Caches");
-        fs::create_dir_all(&dir).map_err(|e| format!("create capture directory: {e}"))?;
+        fs::create_dir_all(&self.net_dir).map_err(|e| format!("create capture directory: {e}"))?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join("xsim-net-capture.jsonl"))
+            .open(self.net_dir.join("xsim-net-capture.jsonl"))
             .map_err(|e| format!("open capture: {e}"))?;
         file.lock()
             .and_then(|()| file.write_all(&line))

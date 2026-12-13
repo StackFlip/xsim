@@ -153,6 +153,11 @@ group = "display"
 sha256 = "d1f799584ec33603a740824aa4988537e101b2f3811eabf8ebde52b9be34d513"
 
 [[files]]
+path = "display/net_proxy_sim.c"
+group = "display"
+sha256 = "2167703fb421a15138587d2a40f6d0f3f80266f06e11bd497e7ce1f7959b6abf"
+
+[[files]]
 path = "display/protocol.h"
 group = "display"
 sha256 = "99e0f07d672b2cf7ff27067eaf3c709ed5843598babdc1b10290ee857660f5ed"

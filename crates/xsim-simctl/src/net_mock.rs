@@ -61,7 +61,7 @@ const fn default_fault_rate() -> u8 {
     100
 }
 
-/// Persisted rule list (`Library/Preferences/xsim-net-rules.json`).
+/// Persisted rule list (`<device_dir>/net/xsim-net-rules.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetRuleSet {
     pub schema: String,
@@ -77,7 +77,7 @@ impl Default for NetRuleSet {
     }
 }
 
-/// Captured network transaction record (`Library/Caches/xsim-net-capture.jsonl`).
+/// Captured network transaction record (`<device_dir>/net/xsim-net-capture.jsonl`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetCaptureEntry {
     pub timestamp_ms: u64,
@@ -566,11 +566,11 @@ fn resolve_device_net_paths(ctx: &SimctlContext, device: &str) -> Result<NetPath
     };
     let dev = resolve_device(&set.devices, &flags, device)
         .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
-    let data = device_layout(&ctx.paths, &dev.udid).data_dir;
+    let net_dir = device_layout(&ctx.paths, &dev.udid).device_dir.join("net");
     Ok(NetPaths {
-        rules: data.join("Library/Preferences/xsim-net-rules.json"),
-        ledger: data.join("Library/Caches/xsim-net-capture.jsonl"),
-        enabled: data.join("Library/Preferences/xsim-net-capture-enabled"),
+        rules: net_dir.join("xsim-net-rules.json"),
+        ledger: net_dir.join("xsim-net-capture.jsonl"),
+        enabled: net_dir.join("xsim-net-capture-enabled"),
         booted: device == "booted",
         session: load_session_record(&ctx.paths, &dev.udid)
             .map_err(|e| SimctlOutcome::err(1, e))?,
