@@ -12,7 +12,7 @@ use crate::dev_ops::nonce_tag;
 use crate::execute::{SimctlContext, SimctlOutcome, json_outcome, resolve_device_and_session};
 use crate::session::{SessionState, ensure_device_dir, remove_dir_tree};
 use crate::store::{StoredDevice, device_layout, now_epoch_secs, read_bundle_plist};
-use crate::template::clone_data_tree;
+use crate::template::{clean_logs, clone_data_tree};
 use crate::{EXIT_INVALID_STATE, SimctlCommand, SimctlParseError};
 
 const SCHEMA: u32 = 1;
@@ -325,33 +325,32 @@ fn scrub(data: &Path, engine: ContainerEngine) -> Result<(), String> {
     if data.join("Library").is_symlink() {
         return Err("refusing to scrub symlinked Library".to_owned());
     }
-    for relative in ["tmp", "Library/Logs"] {
-        let path = data.join(relative);
-        if path.is_symlink() {
-            return Err(format!("refusing to scrub symlinked {relative}"));
-        }
-        if !path.try_exists().map_err(|e| e.to_string())? {
-            continue;
-        }
-        // Keep namespace-owned parent directories and their original permissions.
-        if engine == ContainerEngine::Podman
-            && Command::new("podman")
-                .args(["unshare", "find"])
-                .arg(&path)
-                .args(["-mindepth", "1", "-delete"])
-                .output()
-                .is_ok_and(|out| out.status.success())
-        {
-            continue;
-        }
-        let mode = fs::metadata(&path)
-            .map_err(|e| e.to_string())?
-            .permissions()
-            .mode();
-        remove_dir_tree(&path, engine)?;
-        ensure_device_dir(&path, engine)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).map_err(|e| e.to_string())?;
+    clean_logs(data, engine)?;
+    let path = data.join("tmp");
+    if path.is_symlink() {
+        return Err("refusing to scrub symlinked tmp".to_owned());
     }
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    // Keep namespace-owned parent directories and their original permissions.
+    if engine == ContainerEngine::Podman
+        && Command::new("podman")
+            .args(["unshare", "find"])
+            .arg(&path)
+            .args(["-mindepth", "1", "-delete"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    {
+        return Ok(());
+    }
+    let mode = fs::metadata(&path)
+        .map_err(|e| e.to_string())?
+        .permissions()
+        .mode();
+    remove_dir_tree(&path, engine)?;
+    ensure_device_dir(&path, engine)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).map_err(|e| e.to_string())?;
     Ok(())
 }
 

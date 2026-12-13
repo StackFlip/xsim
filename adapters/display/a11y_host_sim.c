@@ -50,7 +50,7 @@ extern int pthread_cond_timedwait(void *, void *, const Timespec *);
 enum {
     MaxDepth = 64, MaxVisited = 4096, MaxNodes = 2048, MaxCandidates = 256,
     MaxPages = 64, MaxLine = 16384, MaxText = 4096, MaxReply = 8 * 1024 * 1024,
-    MaxEdges = 16384, MainTimeout = 3, ConnectAttempts = 5,
+    MaxEdges = 16384, MainTimeout = 2, ConnectAttempts = 5,
     DarwinEintr = 4, DarwinSocketLevel = 0xffff, DarwinNoSigpipe = 0x1022
 };
 
@@ -1108,7 +1108,7 @@ static struct {
     uint64_t generation;
     Request request;
     Packet reply;
-    bool pending, complete;
+    bool pending, running, complete;
 } slot;
 
 typedef struct {
@@ -1168,6 +1168,7 @@ static void perform(void *context)
         return;
     }
     slot.pending = false;
+    slot.running = true;
     uint64_t generation = slot.generation;
     Request request = slot.request;
     pthread_mutex_unlock(&slot.lock);
@@ -1177,6 +1178,10 @@ static void perform(void *context)
     void *pool = pool_push();
     Packet result = snapshot(&request, can_defer, &deferred);
     pool_pop(pool);
+
+    pthread_mutex_lock(&slot.lock);
+    slot.running = false;
+    pthread_mutex_unlock(&slot.lock);
 
     if (deferred) {
         uint64_t when = main_thread.dispatch_time_fn(0, 450000000LL);
@@ -1263,6 +1268,10 @@ static bool serve_request(int fd, const Request *request)
     if (clock_gettime(0, &deadline)) return send_error(fd, request->req_id, "clock_unavailable");
     deadline.sec += MainTimeout;
     pthread_mutex_lock(&slot.lock);
+    if (slot.running) {
+        pthread_mutex_unlock(&slot.lock);
+        return send_error(fd, request->req_id, "main_thread_busy");
+    }
     slot.request = *request;
     slot.pending = true;
     slot.complete = false;

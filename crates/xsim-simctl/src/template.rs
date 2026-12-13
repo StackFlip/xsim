@@ -238,7 +238,7 @@ fn clean_tmp_dir(tmp_dir: &Path, engine: ContainerEngine) -> Result<(), String> 
         .map_err(|e| format!("clean `{}` failed: {e}", tmp_dir.display()))
 }
 
-fn clean_logs(data: &Path, engine: ContainerEngine) -> Result<(), String> {
+pub(crate) fn clean_logs(data: &Path, engine: ContainerEngine) -> Result<(), String> {
     // Never follow a copied Library symlink out of staging. find also leaves directory
     // ownership and modes (including DiagnosticReports) intact.
     let library = data.join("Library");
@@ -246,6 +246,9 @@ fn clean_logs(data: &Path, engine: ContainerEngine) -> Result<(), String> {
         return Err("refusing to clean symlinked Library".to_owned());
     }
     let logs = library.join("Logs");
+    if logs.is_symlink() {
+        return Err("refusing to clean symlinked Library/Logs".to_owned());
+    }
     if !logs
         .try_exists()
         .map_err(|e| format!("check logs failed: {e}"))?

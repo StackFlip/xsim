@@ -185,6 +185,14 @@ pub fn audit_log_dir(dir: &Path) -> Result<AuditReport, String> {
     if nested_logs.is_dir() {
         files.extend(collect_log_files(&nested_logs)?);
     }
+    if dir.file_name().and_then(|n| n.to_str()) == Some("logs")
+        && let Some(parent) = dir.parent()
+    {
+        let sibling = parent.join("dserver.log");
+        if sibling.is_file() {
+            files.push(sibling);
+        }
+    }
     files.sort();
     files.dedup();
 
@@ -235,6 +243,7 @@ fn ingest_log_line(process_name: &str, line: &str, acc: &mut AuditAccumulator) {
         || line.contains("XSIM_REGION_BACKING_FAIL")
         || line.contains("XSIM_DSERVER_FATAL")
         || line.contains("XSIM_DSERVER_TERMINATE")
+        || line.contains("BAD SEND STATUS: -111")
     {
         acc.push_fatal_fault(process_name, line);
         acc.push_refusal(
@@ -410,5 +419,53 @@ mod tests {
         assert_eq!(report.tier3_expected_count, 1);
         assert_eq!(report.buckets[0].process_name, "com.apple.backboardd");
         assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn audit_log_dir_includes_sibling_dserver_log_when_given_logs_dir() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-compat-audit-sibling-{}-{stamp}",
+            std::process::id()
+        ));
+        let logs = root.join("logs");
+        assert!(fs::create_dir_all(&logs).is_ok());
+        assert!(
+            fs::write(
+                logs.join("com.apple.SpringBoard.stdout.log"),
+                "Unimplemented syscall (440)\n",
+            )
+            .is_ok()
+        );
+        assert!(
+            fs::write(
+                root.join("dserver.log"),
+                "XSIM_DSERVER_FATAL sig=11 rip=0x0\n",
+            )
+            .is_ok()
+        );
+
+        let report = audit_log_dir(&logs).unwrap();
+        assert!(!report.passed);
+        assert_eq!(report.logs_scanned, 2);
+        assert_eq!(report.fatal_fault_count, 1);
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn flags_dead_dserver_bad_send_status_111_as_fatal() {
+        let mut acc = AuditAccumulator::new();
+        ingest_log_text(
+            "com.apple.SpringBoard",
+            "*** 138:1151: xsim_dserver_rpc_mach_msg_overwrite_inline: BAD SEND STATUS: -111 ***\n",
+            &mut acc,
+        );
+        let report = acc.finish();
+        assert!(!report.passed);
+        assert_eq!(report.fatal_fault_count, 1);
+        assert_eq!(report.tier1_blocking_count, 1);
+        assert_eq!(report.fatal_faults.len(), 1);
     }
 }

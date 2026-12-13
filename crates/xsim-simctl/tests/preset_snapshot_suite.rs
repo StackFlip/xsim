@@ -135,6 +135,7 @@ fn seed_data(data: &Path) {
         "Media/DCIM/photo",
         "tmp/junk",
         "Library/Logs/log",
+        "Library/Logs/DiagnosticReports/old.ips",
         "Library/PosterKit/readonly/item",
         "Containers/Data/Application/dev.test.Sample/tmp/keep",
     ] {
@@ -164,10 +165,15 @@ fn snapshot_keeps_apps_and_independent_user_data_after_repeated_uninstalls() {
     assert_ne!(run(&ctx, "snapshot save Phone clean").exit_code, 0);
     ok(&ctx, "snapshot save Phone clean --force");
     let copy = ctx.paths.state_dir.join("snapshots/clean/data");
-    for junk in ["tmp/junk", "Library/Logs/log"] {
+    for junk in [
+        "tmp/junk",
+        "Library/Logs/log",
+        "Library/Logs/DiagnosticReports/old.ips",
+    ] {
         assert!(data.join(junk).is_file());
         assert!(!copy.join(junk).exists());
     }
+    assert!(copy.join("Library/Logs/DiagnosticReports").is_dir());
     for _ in 0..2 {
         fs::write(data.join(DOC), "changed").unwrap();
         assert_eq!(fs::read(copy.join(DOC)).unwrap(), b"original");
@@ -178,6 +184,9 @@ fn snapshot_keeps_apps_and_independent_user_data_after_repeated_uninstalls() {
         ok(&ctx, "snapshot restore Phone clean --json");
         assert!(!data.join("stale").exists());
         assert!(data.join(APP).join("Info.plist").is_file());
+        assert!(data.join("Library/Logs/DiagnosticReports").is_dir());
+        assert!(!data.join("Library/Logs/DiagnosticReports/old.ips").exists());
+        assert!(!data.join("Library/Logs/log").exists());
         for file in [
             DOC,
             "Library/MobileInstallation/db",
