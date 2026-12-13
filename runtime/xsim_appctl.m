@@ -1083,17 +1083,25 @@ static int cmd_ui_keyboard(const char *arg) {
     if (!load_fw("/System/Library/PrivateFrameworks/GraphicsServices.framework/GraphicsServices")) {
         return 2;
     }
-    typedef Boolean (*GetFn)(void);
-    typedef void (*SetFn)(Boolean);
-    GetFn isAttached = (GetFn)dlsym(RTLD_DEFAULT, "GSEventIsHardwareKeyboardAttached");
-    SetFn setAttached = (SetFn)dlsym(RTLD_DEFAULT, "GSEventSetHardwareKeyboardAttached");
-    if (!isAttached || !setAttached) {
+    typedef Boolean (*GetBoolFn)(void);
+    typedef uint8_t (*GetByteFn)(void);
+    typedef void (*SetFullFn)(Boolean, uint8_t, uint8_t);
+    typedef void (*SetCompatFn)(Boolean, uint8_t);
+    GetBoolFn isAttached = (GetBoolFn)dlsym(RTLD_DEFAULT, "GSEventIsHardwareKeyboardAttached");
+    GetByteFn getCountry = (GetByteFn)dlsym(RTLD_DEFAULT, "GSEventGetHardwareKeyboardCountry");
+    GetByteFn getType = (GetByteFn)dlsym(RTLD_DEFAULT, "GSEventGetHardwareKeyboardType");
+    SetFullFn setFull = (SetFullFn)dlsym(
+        RTLD_DEFAULT, "GSEventSetHardwareKeyboardAttachedWithCountryCodeAndType");
+    SetCompatFn setCompat = (SetCompatFn)dlsym(RTLD_DEFAULT, "GSEventSetHardwareKeyboardAttached");
+    if (!isAttached || (!setFull && !setCompat)) {
         fprintf(stderr, "ui-keyboard: GraphicsServices keyboard SPI is unavailable\n");
         return 2;
     }
     Boolean attached = isAttached();
     if (!get) {
         attached = toggle ? !attached : hide;
+        uint8_t country = getCountry ? getCountry() : 0;
+        uint8_t kbType = getType ? getType() : 0;
         if (!attached) {
             for (NSString *domain in @[@"com.apple.Preferences", @"com.apple.keyboard.preferences"]) {
                 CFStringRef app = (__bridge CFStringRef)domain;
@@ -1104,7 +1112,11 @@ static int cmd_ui_keyboard(const char *arg) {
                 }
             }
         }
-        setAttached(attached);
+        if (setFull) {
+            setFull(attached, country, kbType);
+        } else {
+            setCompat(attached, country);
+        }
     }
     puts(attached ? "hidden" : "shown");
     fflush(stdout);

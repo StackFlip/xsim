@@ -1214,7 +1214,7 @@ fn run_simctl_app_op(
     let mut child = cmd
         .spawn()
         .map_err(|e| ("502 Bad Gateway", format!("simctl spawn failed: {e}")))?;
-    let deadline = Instant::now() + SIMCTL_CONTROL_TIMEOUT;
+    let deadline = Instant::now() + SIMCTL_APP_OP_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
@@ -1342,6 +1342,7 @@ pub(crate) fn run_clipboard_copy(
     Ok(())
 }
 
+const SIMCTL_APP_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const SIMCTL_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const SIMCTL_FOREGROUND_TIMEOUT: Duration = Duration::from_secs(15);
 

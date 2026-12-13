@@ -38,8 +38,8 @@ extern void abort(void) __attribute__((noreturn));
 #define SYMBOL(name) dlsym(RTLD_DEFAULT, name)
 #define SEND(type, ...) ((type (*)(Id, Sel, ##__VA_ARGS__))message)
 enum {
-    MaxReply = 16 * 1024 * 1024, IOTimeout = 5, ActionTimeout = 8, FrontBoardTimeout = 15,
-    DarwinEintr = 4, DarwinMonotonic = 6, SocketLevel = 0xffff,
+    MaxReply = 16 * 1024 * 1024, IOTimeout = 5, ActionTimeout = 15, FrontBoardTimeout = 35,
+    LaunchA11yTimeout = 30, DarwinEintr = 4, DarwinMonotonic = 6, SocketLevel = 0xffff,
     NoSigpipe = 0x1022, SendTimeout = 0x1005, RecvTimeout = 0x1006,
     Any = 0, Other = 1, Button = 9, StaticText = 48, TextField = 49
 };
@@ -545,11 +545,21 @@ static void terminate(Id self, Sel cmd)
 
 static void wait_foreground_a11y(Id bundle)
 {
-    double deadline = now() + 5.0;
+    double started = now();
+    double deadline = started + LaunchA11yTimeout;
+    bool nudged = false;
     while (now() < deadline) {
         void *pool = pool_push();
         Response snap = request("GET /a11y/snapshot", "application/json", NULL, 0, 1.0);
         bool ready = snap.ok && equal(field(snap.body, "bundle_id"), bundle);
+        if (!ready && !nudged && (now() - started) >= 12.0) {
+            nudged = true;
+            Id body = get(cls("NSMutableDictionary"), "dictionary");
+            put(body, "bundle_id", bundle);
+            Id flag = SEND(Id, bool)(cls("NSNumber"), sel("numberWithBool:"), false);
+            put(body, "terminate_running", flag);
+            (void)control_post("POST /control/app/launch", body);
+        }
         pool_pop(pool);
         if (ready) return;
         Timespec pause = {0, 100000000};

@@ -19,8 +19,8 @@ use crate::execute::{
 use crate::session::{SessionState, ensure_device_dir, remove_dir_tree};
 use crate::store::{
     DeviceSet, SessionRecord, StoredDevice, StoredPair, device_layout, find_data_container_dir,
-    generate_uuid_v4_upper, load_device_set, now_epoch_secs, resolve_device, resolve_pair,
-    save_device_set,
+    generate_uuid_v4_upper, load_device_set, lock_device_set, now_epoch_secs, resolve_device,
+    resolve_pair, save_device_set, update_device_set,
 };
 use crate::template::clone_data_tree;
 use crate::{EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_USAGE, SimctlCommand, SimctlParseError};
@@ -366,7 +366,7 @@ fn exec_help(subcommand: Option<&str>) -> SimctlOutcome {
 
 /// Execute `simctl clone <device> <new name>`.
 pub(crate) fn exec_clone(ctx: &SimctlContext, device_sel: &str, new_name: &str) -> SimctlOutcome {
-    let mut state = match load_reconciled_state(ctx) {
+    let state = match load_reconciled_state(ctx) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -402,15 +402,18 @@ pub(crate) fn exec_clone(ctx: &SimctlContext, device_sel: &str, new_name: &str) 
         drop(remove_dir_tree(&dst_layout.device_dir, ctx.engine));
         return SimctlOutcome::err(1, err);
     }
-    state.set.devices.push(StoredDevice {
+    let stored = StoredDevice {
         udid: new_udid.clone(),
         name: new_name.to_owned(),
         device_type_identifier: source.device_type_identifier,
         runtime_identifier: source.runtime_identifier,
         created_at_epoch_s: now_epoch_secs(),
         last_booted_at: None,
-    });
-    if let Err(err) = save_device_set(&ctx.paths, &state.set) {
+    };
+    if let Err(err) = update_device_set(&ctx.paths, |set| {
+        set.devices.push(stored);
+        Ok(())
+    }) {
         drop(remove_dir_tree(&dst_layout.device_dir, ctx.engine));
         return SimctlOutcome::err(1, err);
     }
@@ -419,7 +422,7 @@ pub(crate) fn exec_clone(ctx: &SimctlContext, device_sel: &str, new_name: &str) 
 
 /// Execute `simctl pair <watch device> <phone device>`.
 pub(crate) fn exec_pair(ctx: &SimctlContext, watch_sel: &str, phone_sel: &str) -> SimctlOutcome {
-    let mut state = match load_reconciled_state(ctx) {
+    let state = match load_reconciled_state(ctx) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -438,14 +441,17 @@ pub(crate) fn exec_pair(ctx: &SimctlContext, watch_sel: &str, phone_sel: &str) -
         Ok(u) => u,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    deactivate_related_pairs(&mut state.set.pairs, &watch.udid, &phone.udid);
-    state.set.pairs.push(StoredPair {
+    let pair = StoredPair {
         pair_udid: pair_udid.clone(),
-        watch_udid: watch.udid,
-        phone_udid: phone.udid,
+        watch_udid: watch.udid.clone(),
+        phone_udid: phone.udid.clone(),
         active: true,
-    });
-    if let Err(err) = save_device_set(&ctx.paths, &state.set) {
+    };
+    if let Err(err) = update_device_set(&ctx.paths, |set| {
+        deactivate_related_pairs(&mut set.pairs, &watch.udid, &phone.udid);
+        set.pairs.push(pair);
+        Ok(())
+    }) {
         return SimctlOutcome::err(1, err);
     }
     SimctlOutcome::ok_text(format!("{pair_udid}\n"))
@@ -453,6 +459,10 @@ pub(crate) fn exec_pair(ctx: &SimctlContext, watch_sel: &str, phone_sel: &str) -
 
 /// Execute `simctl unpair <pair>`.
 pub(crate) fn exec_unpair(ctx: &SimctlContext, pair_sel: &str) -> SimctlOutcome {
+    let _guard = match lock_device_set(&ctx.paths) {
+        Ok(g) => g,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
     let mut set = match load_device_set(&ctx.paths) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -470,6 +480,10 @@ pub(crate) fn exec_unpair(ctx: &SimctlContext, pair_sel: &str) -> SimctlOutcome 
 
 /// Execute `simctl pair_activate <pair>`.
 pub(crate) fn exec_pair_activate(ctx: &SimctlContext, pair_sel: &str) -> SimctlOutcome {
+    let _guard = match lock_device_set(&ctx.paths) {
+        Ok(g) => g,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
     let mut set = match load_device_set(&ctx.paths) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),

@@ -20,7 +20,7 @@ use crate::session::{
 use crate::store::{
     DeviceSet, SessionRecord, StoredDevice, device_layout, find_app_bundle, generate_uuid_v4_upper,
     load_device_set, load_session_record, now_epoch_secs, resolve_device, resolve_runtime,
-    save_device_set,
+    update_device_set,
 };
 use crate::{
     AppContainerKind, DeleteTarget, DeviceEntry, DeviceListJson, DeviceTypeEntry,
@@ -464,16 +464,18 @@ fn exec_create(
         ));
         return err;
     }
-    let mut set = state.set;
-    set.devices.push(StoredDevice {
+    let stored = StoredDevice {
         udid: udid.clone(),
         name: name.to_owned(),
         device_type_identifier: rt.device_type_identifier.clone(),
         runtime_identifier: rt.runtime_identifier.clone(),
         created_at_epoch_s: now_epoch_secs(),
         last_booted_at: None,
-    });
-    if let Err(err) = save_device_set(&ctx.paths, &set) {
+    };
+    if let Err(err) = update_device_set(&ctx.paths, |set| {
+        set.devices.push(stored);
+        Ok(())
+    }) {
         return SimctlOutcome::err(1, err);
     }
     SimctlOutcome::ok_text(format!("{udid}\n"))
@@ -484,8 +486,7 @@ fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let mut keep = Vec::new();
-    let mut removed_any = false;
+    let mut deleted_udids = Vec::new();
     for (idx, dev) in state.set.devices.iter().enumerate() {
         let sess_state = state
             .session_states
@@ -511,41 +512,39 @@ fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
                     ),
                 );
             }
-            removed_any = true;
             if let Err(err) = crate::session::remove_dir_tree(
                 &device_layout(&ctx.paths, &dev.udid).device_dir,
                 ctx.engine,
             ) {
                 return SimctlOutcome::err(1, err);
             }
-        } else {
-            keep.push(dev.clone());
+            deleted_udids.push(dev.udid.clone());
         }
     }
     if let DeleteTarget::Device(sel) = target
-        && !removed_any
+        && deleted_udids.is_empty()
     {
         return SimctlOutcome::err(EXIT_INVALID_DEVICE, format!("Invalid device: {sel}"));
     }
-    let kept_pairs: Vec<_> = state
-        .set
-        .pairs
-        .iter()
-        .filter(|pair| {
-            keep.iter().any(|d| d.udid == pair.watch_udid)
-                && keep.iter().any(|d| d.udid == pair.phone_udid)
-        })
-        .cloned()
-        .collect();
-    let set = DeviceSet {
-        devices: keep,
-        pairs: kept_pairs,
-        ..state.set
-    };
-    if let Err(err) = save_device_set(&ctx.paths, &set) {
+    if let Err(err) = remove_deleted_devices_from_set(&ctx.paths, &deleted_udids) {
         return SimctlOutcome::err(1, err);
     }
     SimctlOutcome::ok_text(String::new())
+}
+
+fn remove_deleted_devices_from_set(
+    paths: &XsimPaths,
+    deleted_udids: &[String],
+) -> Result<(), String> {
+    update_device_set(paths, |set| {
+        set.devices
+            .retain(|dev| !deleted_udids.iter().any(|u| u == &dev.udid));
+        set.pairs.retain(|pair| {
+            set.devices.iter().any(|d| d.udid == pair.watch_udid)
+                && set.devices.iter().any(|d| d.udid == pair.phone_udid)
+        });
+        Ok(())
+    })
 }
 
 fn exec_erase(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
@@ -615,11 +614,13 @@ pub(crate) fn active_state_label(state: SessionState) -> Option<&'static str> {
     }
 }
 
-fn touch_last_booted_at(ctx: &SimctlContext, set: &mut DeviceSet, udid: &str) -> SimctlOutcome {
-    if let Some(stored) = set.devices.iter_mut().find(|d| d.udid == udid) {
-        stored.last_booted_at = Some(now_epoch_secs().to_string());
-    }
-    if let Err(err) = save_device_set(&ctx.paths, set) {
+fn touch_last_booted_at(ctx: &SimctlContext, udid: &str) -> SimctlOutcome {
+    if let Err(err) = update_device_set(&ctx.paths, |set| {
+        if let Some(stored) = set.devices.iter_mut().find(|d| d.udid == udid) {
+            stored.last_booted_at = Some(now_epoch_secs().to_string());
+        }
+        Ok(())
+    }) {
         return SimctlOutcome::err(1, err);
     }
     SimctlOutcome::ok_text(String::new())
@@ -654,7 +655,7 @@ fn try_fast_boot_from_standby(ctx: &SimctlContext, selector: &str) -> Option<Sim
     if selector.eq_ignore_ascii_case("booted") {
         return None;
     }
-    let mut set = match load_device_set(&ctx.paths) {
+    let set = match load_device_set(&ctx.paths) {
         Ok(s) => s,
         Err(err) => return Some(SimctlOutcome::err(1, err)),
     };
@@ -682,7 +683,7 @@ fn try_fast_boot_from_standby(ctx: &SimctlContext, selector: &str) -> Option<Sim
             if let Err(err) = res {
                 return Some(SimctlOutcome::err(1, err));
             }
-            Some(touch_last_booted_at(ctx, &mut set, &udid))
+            Some(touch_last_booted_at(ctx, &udid))
         }
         SessionState::Booted => Some(SimctlOutcome::err(
             EXIT_INVALID_STATE,
@@ -701,7 +702,7 @@ fn exec_boot(ctx: &SimctlContext, selector: &str, fresh: bool) -> SimctlOutcome 
     if !fresh && let Some(out) = try_fast_boot_from_standby(ctx, selector) {
         return out;
     }
-    let mut state = match load_reconciled_state(ctx) {
+    let state = match load_reconciled_state(ctx) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -732,7 +733,7 @@ fn exec_boot(ctx: &SimctlContext, selector: &str, fresh: bool) -> SimctlOutcome 
                 if let Err(err) = resume_device(&ctx.paths, rec) {
                     return SimctlOutcome::err(1, err);
                 }
-                return touch_last_booted_at(ctx, &mut state.set, &dev.udid);
+                return touch_last_booted_at(ctx, &dev.udid);
             }
             if let Err(err) = shutdown_device(&ctx.paths, rec) {
                 return SimctlOutcome::err(1, err);
@@ -750,7 +751,7 @@ fn exec_boot(ctx: &SimctlContext, selector: &str, fresh: bool) -> SimctlOutcome 
     if let Err(err) = flush_pending_offline_apps(ctx, &dev, rt) {
         return SimctlOutcome::err(1, err);
     }
-    touch_last_booted_at(ctx, &mut state.set, &dev.udid)
+    touch_last_booted_at(ctx, &dev.udid)
 }
 
 fn flush_pending_offline_apps(
@@ -933,7 +934,7 @@ fn bounded_prewarm_final_check(boot_phases: &Path, serve_sock: &Path) {
 }
 
 fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
-    let mut state = match load_reconciled_state(ctx) {
+    let state = match load_reconciled_state(ctx) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -977,7 +978,7 @@ fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
     if let Err(err) = standby_device(&ctx.paths, &record) {
         return SimctlOutcome::err(1, err);
     }
-    touch_last_booted_at(ctx, &mut state.set, &dev.udid)
+    touch_last_booted_at(ctx, &dev.udid)
 }
 
 fn exec_template(ctx: &SimctlContext, action: &TemplateAction) -> SimctlOutcome {
@@ -1894,7 +1895,7 @@ mod tests {
             }],
             ..DeviceSet::default()
         };
-        assert!(save_device_set(&ctx.paths, &set).is_ok());
+        assert!(crate::store::save_device_set(&ctx.paths, &set).is_ok());
         ctx
     }
 
@@ -2416,5 +2417,66 @@ mod prewarm_settle_tests {
             Path::new("/nonexistent/serve.sock"),
         );
         assert!(start.elapsed() < Duration::from_millis(900));
+    }
+
+    #[test]
+    fn concurrent_delete_serializes_device_set_without_stale_records() {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-concurrent-delete-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        let paths = XsimPaths {
+            state_dir: root.join("state"),
+            runtimes_dir: root.join("runtimes"),
+            apple_store: root.join("store"),
+        };
+        let mut udids = Vec::with_capacity(8);
+        let mut initial = DeviceSet::default();
+        for idx in 0..8 {
+            let udid = generate_uuid_v4_upper().unwrap();
+            let dev_dir = device_layout(&paths, &udid).device_dir;
+            assert!(fs::create_dir_all(&dev_dir).is_ok());
+            initial.devices.push(StoredDevice {
+                udid: udid.clone(),
+                name: format!("Concurrent-{idx}"),
+                device_type_identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17e"
+                    .to_owned(),
+                runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned(),
+                created_at_epoch_s: 1,
+                last_booted_at: None,
+            });
+            udids.push(udid);
+        }
+        assert!(crate::store::save_device_set(&paths, &initial).is_ok());
+        let ctx = SimctlContext {
+            paths: paths.clone(),
+            engine: ContainerEngine::Podman,
+            env_vars: BTreeMap::new(),
+            stdin_bytes: None,
+        };
+        thread::scope(|scope| {
+            let handles: Vec<_> = udids
+                .iter()
+                .map(|udid| {
+                    let ctx_ref = &ctx;
+                    let selector = udid.clone();
+                    scope.spawn(move || {
+                        execute_simctl(
+                            &SimctlCommand::Delete {
+                                target: DeleteTarget::Device(selector),
+                            },
+                            ctx_ref,
+                        )
+                    })
+                })
+                .collect();
+            for handle in handles {
+                let out = handle.join().unwrap();
+                assert_eq!(out.exit_code, EXIT_OK, "{}", out.stderr);
+            }
+        });
+        let remaining = load_device_set(&paths).unwrap();
+        assert!(remaining.devices.is_empty(), "{remaining:?}");
+        drop(fs::remove_dir_all(&root));
     }
 }

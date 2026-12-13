@@ -628,7 +628,10 @@ class RuntimeUnitTests(unittest.TestCase):
             "com.apple.springboard.debugapplications",
         ):
             self.assertIs(prepare_runtime.APPCTL_ENTITLEMENTS[key], True)
-        self.assertIn("BKSHIDServicesSetDeviceOrientationForAutomation", (RUNTIME_DIR / "xsim_appctl.m").read_text())
+        appctl_src = (RUNTIME_DIR / "xsim_appctl.m").read_text()
+        self.assertIn("BKSHIDServicesSetDeviceOrientationForAutomation", appctl_src)
+        self.assertIn("GSEventSetHardwareKeyboardAttachedWithCountryCodeAndType", appctl_src)
+        self.assertIn("GSEventGetHardwareKeyboardCountry", appctl_src)
 
     def test_appctl_phase_f_subcommands(self) -> None:
         source = (RUNTIME_DIR / "xsim_appctl.m").read_text()

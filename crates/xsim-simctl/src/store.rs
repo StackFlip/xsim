@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use xsim_core::env::XsimPaths;
 use xsim_runtime::DiscoveredRuntime;
 
 const DEVICE_SET_SCHEMA: &str = "xsim-device-set-v1";
+static DEVICE_SET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persistent record for one created simulator device under `<state_dir>/devices/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +156,42 @@ pub fn load_device_set(paths: &XsimPaths) -> Result<DeviceSet, String> {
     serde_json::from_str(&text).map_err(|e| format!("parse `{}` failed: {e}", path.display()))
 }
 
+/// Acquire an exclusive advisory lock guarding `device_set.json` mutations.
+///
+/// # Errors
+/// Returns an error string when directory creation, lock file open, or `flock` fails.
+pub fn lock_device_set(paths: &XsimPaths) -> Result<File, String> {
+    let dir = paths.state_dir.join("devices");
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("create_dir_all `{}` failed: {e}", dir.display()))?;
+    let lock_path = dir.join(".device_set.lock");
+    let file = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open `{}` failed: {e}", lock_path.display()))?;
+    file.lock()
+        .map_err(|e| format!("lock `{}` failed: {e}", lock_path.display()))?;
+    Ok(file)
+}
+
+/// Atomically reload, mutate, and persist `device_set.json` under [`lock_device_set`].
+///
+/// # Errors
+/// Returns an error string when locking, loading, mutating, or saving fails.
+pub fn update_device_set<T>(
+    paths: &XsimPaths,
+    mutate: impl FnOnce(&mut DeviceSet) -> Result<T, String>,
+) -> Result<T, String> {
+    let _guard = lock_device_set(paths)?;
+    let mut set = load_device_set(paths)?;
+    let out = mutate(&mut set)?;
+    save_device_set(paths, &set)?;
+    Ok(out)
+}
+
 /// Persist `device_set.json` atomically via temp file + rename.
 ///
 /// # Errors
@@ -167,7 +205,8 @@ pub fn save_device_set(paths: &XsimPaths, set: &DeviceSet) -> Result<(), String>
         .map_err(|e| format!("create_dir_all `{}` failed: {e}", parent.display()))?;
     let json = serde_json::to_string_pretty(set)
         .map_err(|e| format!("serialize device set failed: {e}"))?;
-    let tmp = parent.join(format!(".device_set.json.tmp.{}", process::id()));
+    let seq = DEVICE_SET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".device_set.json.tmp.{}.{seq}", process::id()));
     fs::write(&tmp, format!("{json}\n"))
         .map_err(|e| format!("write `{}` failed: {e}", tmp.display()))?;
     fs::rename(&tmp, &path).map_err(|e| format!("rename `{}` failed: {e}", path.display()))
