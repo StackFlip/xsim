@@ -1498,3 +1498,60 @@ fn rejects_out_of_range_ci_flags_and_unresponsive_serve() {
     assert!(start.elapsed() < Duration::from_secs(2));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn stage_clears_stale_dirs_and_rejects_symlinks() {
+    use std::os::unix::fs::symlink;
+    let root = fresh_temp_dir("stage-recover");
+    let ctx = staged_context(&root).unwrap();
+    fs::create_dir_all(root.join("Tests.xctest")).unwrap();
+    fs::write(
+        root.join("plan.xctestrun"),
+        "<plist><dict><key>Unit</key><dict><key>TestBundlePath</key><string>Tests.xctest</string></dict></dict></plist>",
+    )
+    .unwrap();
+    let tmp = ctx
+        .paths
+        .state_dir
+        .join("devices/D/session/device/data/tmp");
+    fs::create_dir_all(tmp.join("xsim-devtools/stale")).unwrap();
+    fs::write(tmp.join("xsim-devtools/stale/leftover"), b"old").unwrap();
+    fs::create_dir_all(tmp.join("xsim-tests/output")).unwrap();
+    fs::write(tmp.join("xsim-tests/output/old.log"), b"old").unwrap();
+
+    let recovered = staged_run(
+        &ctx,
+        &root,
+        "test ! -e \"$base/xsim-devtools/stale\"\n\
+         test ! -e \"$base/xsim-tests/output/old.log\"\n\
+         echo \"Test Case '-[Unit testRecover]' passed (0.01 seconds).\"",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(recovered.exit_code, 0, "{}", recovered.stderr);
+
+    let keep = root.join("do-not-delete");
+    fs::create_dir_all(&keep).unwrap();
+    fs::write(keep.join("sentinel"), b"safe").unwrap();
+    fs::create_dir_all(&tmp).unwrap();
+    symlink(&keep, tmp.join("xsim-devtools")).unwrap();
+    let mut symlink_args = Vec::new();
+    let bin = root.join("xsim");
+    let plan = root.join("plan.xctestrun");
+    symlink_args.extend([
+        "xctest",
+        "run",
+        "D",
+        "--xctestrun",
+        plan.to_str().unwrap_or_default(),
+        "--xsim-bin",
+        bin.to_str().unwrap_or_default(),
+        "--sdk-root",
+        ctx.paths.apple_store.to_str().unwrap_or_default(),
+        "--json",
+    ]);
+    let failed = run_cmd(&ctx, &symlink_args);
+    assert_eq!(failed.exit_code, 1);
+    assert!(keep.join("sentinel").is_file());
+    fs::remove_dir_all(root).unwrap();
+}

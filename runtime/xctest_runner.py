@@ -24,6 +24,7 @@ import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -245,7 +246,7 @@ def xctest_configuration(
     )
 
 
-# Only remove directories created by this invocation. Pass paths as positional arguments.
+# Clear stale directories from interrupted runs while refusing symlinks. Pass paths as positional arguments.
 _STAGE = """
 set -eu
 tmp=$1; engine=$2; shift 2
@@ -253,6 +254,9 @@ test ! -L "$tmp" || exit 1
 mkdir -p -- "$tmp"
 dev=$tmp/xsim-devtools
 tests=$tmp/xsim-tests
+test ! -L "$dev" || exit 1
+test ! -L "$tests" || exit 1
+rm -rf -- "$dev" "$tests"
 mkdir -- "$dev"
 trap 'rm -rf -- "$dev"' EXIT
 mkdir -- "$tests"
@@ -1238,6 +1242,18 @@ def _stage_device(
     return cmd, engine, container_name, hosted_bundle_id, installed_app
 
 
+@contextlib.contextmanager
+def _device_stage_lock(state_dir: Path, udid: str) -> Generator[None]:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / f".xctest-{udid}.lock"
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def _invoke(
     args: argparse.Namespace, target: XctestTarget, ident: str, udid: str, shard: int, profiles: Path | None
 ) -> tuple[int, str]:
@@ -1248,7 +1264,7 @@ def _invoke(
     env["SIMCTL_CHILD_XSIM_SHARD_INDEX"] = str(shard)
     env["SIMCTL_CHILD_XSIM_SHARD_TEST_ID"] = ident
     binary = args.xsim_bin or "xsim"
-    with tempfile.TemporaryDirectory(prefix=f"xsim-xctest-{udid}-") as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"xsim-xctest-{udid}-") as tmp, contextlib.ExitStack() as stack:
         work = Path(tmp)
         output = work
         engine = os.getenv("XSIM_ENGINE", "podman")
@@ -1271,6 +1287,7 @@ def _invoke(
             else:
                 cmd.append(f"--only-testing:{ident}")
         else:
+            stack.enter_context(_device_stage_lock(args.state_dir.absolute(), udid))
             cmd, engine, container_name, hosted_bundle_id, installed_app = _stage_device(
                 args, target, ident, udid, work, env, data
             )

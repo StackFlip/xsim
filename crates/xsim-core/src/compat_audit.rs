@@ -239,11 +239,15 @@ fn infer_process_name(path: &Path) -> String {
 }
 
 fn ingest_log_line(process_name: &str, line: &str, acc: &mut AuditAccumulator) {
+    let is_device_lost = line.contains("XSIM_GPUD_DEVICE_LOST")
+        || (line.contains("metal-sim-server submit_error")
+            && (line.contains("DeviceLost") || line.contains("ERROR_DEVICE_LOST")));
     if line.contains("XSIM_FATAL_SIGNAL")
         || line.contains("XSIM_REGION_BACKING_FAIL")
         || line.contains("XSIM_DSERVER_FATAL")
         || line.contains("XSIM_DSERVER_TERMINATE")
         || line.contains("BAD SEND STATUS: -111")
+        || is_device_lost
     {
         acc.push_fatal_fault(process_name, line);
         acc.push_refusal(
@@ -467,5 +471,25 @@ mod tests {
         assert_eq!(report.fatal_fault_count, 1);
         assert_eq!(report.tier1_blocking_count, 1);
         assert_eq!(report.fatal_faults.len(), 1);
+    }
+
+    #[test]
+    fn flags_vulkan_device_lost_errors_as_fatal() {
+        let mut acc = AuditAccumulator::new();
+        ingest_log_text(
+            "gpud",
+            "xsim-gpud XSIM_GPUD_DEVICE_LOST op=12 process_ref=1 msg=\"wait_until_completed failed: ERROR_DEVICE_LOST\"\n",
+            &mut acc,
+        );
+        ingest_log_text(
+            "metal-sim-server",
+            "metal-sim-server submit_error seq=7 commandBufferRef=2 pack_ok=1 rc=0 rpc_status=1 msg=command buffer finished with status Error: Some(DeviceLost)\n",
+            &mut acc,
+        );
+        let report = acc.finish();
+        assert!(!report.passed);
+        assert_eq!(report.fatal_fault_count, 2);
+        assert_eq!(report.tier1_blocking_count, 2);
+        assert_eq!(report.fatal_faults.len(), 2);
     }
 }

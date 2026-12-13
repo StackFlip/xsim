@@ -1542,7 +1542,7 @@ fn basename(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("Invalid path {}", path.display()))
 }
 
-// Only clean up directories created by this invocation. All paths are positional arguments.
+// Clear stale directories from interrupted runs while refusing symlinks. All paths are positional arguments.
 const STAGE: &str = r#"
 set -eu
 tmp=$1; engine=$2; shift 2
@@ -1550,6 +1550,9 @@ test ! -L "$tmp" || exit 1
 mkdir -p -- "$tmp"
 dev=$tmp/xsim-devtools
 tests=$tmp/xsim-tests
+test ! -L "$dev" || exit 1
+test ! -L "$tests" || exit 1
+rm -rf -- "$dev" "$tests"
 mkdir -- "$dev"
 trap 'rm -rf -- "$dev"' EXIT
 mkdir -- "$tests"
@@ -1574,11 +1577,22 @@ struct Stage {
     copies: Vec<PathBuf>,
     work: PathBuf,
     staged: bool,
+    device_lock: Option<File>,
 }
 
 impl Stage {
     fn new(ctx: &SimctlContext, udid: &str) -> Result<Self, String> {
         validate_safe_token("udid", udid)?;
+        let lock_path = ctx.paths.state_dir.join(format!(".xctest-{udid}.lock"));
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("open test device lock `{}`: {e}", lock_path.display()))?;
+        lock.lock()
+            .map_err(|e| format!("lock test device `{udid}`: {e}"))?;
         let layout = crate::store::device_layout(&ctx.paths, udid);
         let work = ctx.paths.state_dir.join(format!(
             "xctest-{udid}-{}",
@@ -1591,6 +1605,7 @@ impl Stage {
             copies: Vec::new(),
             work,
             staged: false,
+            device_lock: Some(lock),
         })
     }
 
@@ -1651,6 +1666,7 @@ impl Stage {
             self.shell(r#"rm -rf -- "$1/xsim-devtools" "$1/xsim-tests""#, &[])?;
             self.staged = false;
         }
+        self.device_lock = None;
         Ok(())
     }
 }

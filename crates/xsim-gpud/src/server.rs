@@ -189,6 +189,7 @@ struct ServerHandles {
     surfaces: Arc<Mutex<PresentedSurfaceRegistry>>,
     finisher: Arc<PipelineFinisher>,
     endpoints: Arc<Mutex<BTreeMap<u64, BoundEndpoint>>>,
+    device_lost: Arc<AtomicBool>,
 }
 
 impl ServerHandles {
@@ -207,6 +208,7 @@ impl ServerHandles {
             surfaces,
             finisher,
             endpoints: Arc::new(Mutex::new(BTreeMap::new())),
+            device_lost: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -364,6 +366,28 @@ impl DeferredTrace {
     }
 }
 
+fn is_device_lost_error(payload: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(payload);
+    text.contains("DeviceLost") || text.contains("ERROR_DEVICE_LOST")
+}
+
+fn note_device_lost_if_needed(
+    handles: &ServerHandles,
+    req: &MvhReq,
+    resp: &MvhResp,
+    payload: &[u8],
+) {
+    if resp.status != 0 && is_device_lost_error(payload) {
+        handles.device_lost.store(true, Ordering::Release);
+        log_line(&format!(
+            "xsim-gpud XSIM_GPUD_DEVICE_LOST op={} process_ref={} msg=\"{}\"",
+            req.op,
+            req.process_ref,
+            String::from_utf8_lossy(payload),
+        ));
+    }
+}
+
 fn dispatch_request(
     handles: &ServerHandles,
     session: &mut ConnectionSession,
@@ -436,6 +460,7 @@ fn dispatch_request(
         }
         _ => dispatch_locked_request(&handles.host, session, req, payload),
     };
+    note_device_lost_if_needed(handles, req, &resp, &resp_payload);
     (resp, resp_payload, out_fd, trace)
 }
 
@@ -1525,6 +1550,9 @@ fn dispatch_bind_device_endpoint(
     let client_scope = req.arg0;
     if client_scope == 0 {
         return Err("bind_device_endpoint requires non-zero client_scope in arg0".to_owned());
+    }
+    if handles.device_lost.load(Ordering::Acquire) {
+        return Err("xsim-gpud vulkan device lost; restart required".to_owned());
     }
     let (gpud_sock, shm_path, disp_sock) = parse_bind_endpoint_payload(payload)?;
     let prev = {
@@ -2714,5 +2742,51 @@ mod tests {
                 .shutdown()
         );
         drop(fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn ipc_bind_device_endpoint_rejects_after_device_lost() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let host = Arc::new(Mutex::new(
+            VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None)
+                .expect("VulkanHost::open"),
+        ));
+        let handles = ServerHandles::from_host(Arc::clone(&host));
+        let req = MvhReq {
+            magic: MVH_MAGIC,
+            op: OP_SUBMIT_COMMAND_BUFFER,
+            process_ref: 1,
+            arg0: 0,
+            arg1: 0,
+            arg2: 0,
+            flags: 0,
+            payload_len: 0,
+        };
+        let err_payload = b"command buffer finished with status Error: Some(DeviceLost)";
+        note_device_lost_if_needed(&handles, &req, &MvhResp::err(1, "lost").0, err_payload);
+        assert!(handles.device_lost.load(Ordering::Acquire));
+
+        let bind_req = MvhReq {
+            magic: MVH_MAGIC,
+            op: OP_BIND_DEVICE_ENDPOINT,
+            process_ref: 0,
+            arg0: 7,
+            arg1: 0,
+            arg2: 0,
+            flags: FLAG_INLINE_BYTES,
+            payload_len: 0,
+        };
+        let err = dispatch_bind_device_endpoint(&handles, &bind_req, b"/tmp/a.sock\n").unwrap_err();
+        assert!(err.contains("vulkan device lost"), "unexpected err: {err}");
+        drop(handles);
+        assert!(
+            Arc::try_unwrap(host)
+                .unwrap()
+                .into_inner()
+                .unwrap()
+                .shutdown()
+        );
     }
 }

@@ -1752,14 +1752,80 @@ fn acquire_shared_gpud(
             if let Some(pid) = newly_spawned_pid {
                 terminate_pid_if_owned(pid);
                 drop(fs::remove_file(&entry.control_sock));
+                return Err(err);
             }
-            return Err(err);
+            if !err.to_ascii_lowercase().contains("device lost") {
+                return Err(err);
+            }
+            entry = replace_poisoned_shared_gpud(
+                paths,
+                layout,
+                udid,
+                socket_dir,
+                gpud_dir,
+                gpud_bin,
+                backend,
+                requested_uuid,
+                max_clients,
+                env_vars,
+                &entry,
+            )?;
         }
         Ok(GpudLaunchOutcome {
             dedicated_pid: None,
             vulkan_uuid: entry.vulkan_device_uuid,
         })
     })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "replaces a shared xsim-gpud poisoned by Vulkan DeviceLost under gpud.lock"
+)]
+fn replace_poisoned_shared_gpud(
+    paths: &XsimPaths,
+    layout: &DeviceLayout,
+    udid: &str,
+    socket_dir: &Path,
+    gpud_dir: &Path,
+    gpud_bin: &Path,
+    backend: &str,
+    requested_uuid: Option<&str>,
+    max_clients: u32,
+    env_vars: &BTreeMap<String, String>,
+    poisoned: &SharedGpudRegistryEntry,
+) -> Result<SharedGpudRegistryEntry, String> {
+    terminate_pid_if_owned(poisoned.pid);
+    drop(fs::remove_file(&poisoned.control_sock));
+    drop(fs::remove_file(
+        gpud_dir.join(format!("{}.json", poisoned.key)),
+    ));
+    let key = requested_uuid.map_or_else(|| format!("default-{backend}"), |u| format!("uuid-{u}"));
+    let mut replacement = spawn_shared_gpud_process(
+        paths,
+        gpud_dir,
+        gpud_bin,
+        &key,
+        backend,
+        requested_uuid,
+        max_clients,
+        env_vars,
+    )?;
+    let next_scope = replacement.next_scope_id.max(1);
+    replacement.next_scope_id = next_scope.saturating_add(1);
+    if let Err(err) = bind_device_endpoint(
+        &mut replacement,
+        next_scope,
+        udid,
+        layout,
+        socket_dir,
+        gpud_dir,
+    ) {
+        terminate_pid_if_owned(replacement.pid);
+        drop(fs::remove_file(&replacement.control_sock));
+        return Err(err);
+    }
+    Ok(replacement)
 }
 
 fn bind_device_endpoint(

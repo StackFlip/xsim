@@ -915,6 +915,77 @@ esac
             self.assertEqual(fast.returncode, 0)
             self.assertLess(time.monotonic() - t0, 1.5)
 
+    def test_stage_clears_stale_dirs_and_rejects_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = self._fixture_sdk(root)
+            data = root / "devices/D/session/device/data"
+            data.mkdir(parents=True)
+            (root / "Unit.xctest").mkdir()
+            plan = root / "plan.xctestrun"
+            plan.write_text(
+                plistlib.dumps({"Unit": {"TestBundlePath": "Unit.xctest"}}).decode("utf-8"),
+                encoding="utf-8",
+            )
+            tool = root / "xsim"
+            tool.write_text(
+                """#!/bin/sh
+set -eu
+base=$XSIM_STATE_DIR/devices/D/session/device/data/tmp
+test ! -e "$base/xsim-devtools/stale"
+test ! -e "$base/xsim-tests/output/old.log"
+echo "Test Case '-[Unit testRecover]' passed (0.01 seconds)."
+""",
+                encoding="utf-8",
+            )
+            tool.chmod(0o755)
+
+            tmp_dir = data / "tmp"
+            (tmp_dir / "xsim-devtools/stale").mkdir(parents=True)
+            (tmp_dir / "xsim-devtools/stale/leftover").write_text("old", encoding="utf-8")
+            (tmp_dir / "xsim-tests/output").mkdir(parents=True)
+            (tmp_dir / "xsim-tests/output/old.log").write_text("old", encoding="utf-8")
+
+            with patch.dict(os.environ, {"XSIM_ENGINE": "docker"}, clear=True):
+                rc = xctest_runner.main(
+                    [
+                        "--xctestrun",
+                        str(plan),
+                        "--state-dir",
+                        tmp,
+                        "--devices",
+                        "D",
+                        "--sdk-root",
+                        str(sdk),
+                        "--xsim-bin",
+                        str(tool),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(list(tmp_dir.iterdir()), [])
+
+            keep = root / "do-not-delete"
+            keep.mkdir()
+            (keep / "sentinel").write_text("safe", encoding="utf-8")
+            (tmp_dir / "xsim-devtools").symlink_to(keep)
+            with patch.dict(os.environ, {"XSIM_ENGINE": "docker"}, clear=True):
+                rc_sym = xctest_runner.main(
+                    [
+                        "--xctestrun",
+                        str(plan),
+                        "--state-dir",
+                        tmp,
+                        "--devices",
+                        "D",
+                        "--sdk-root",
+                        str(sdk),
+                        "--xsim-bin",
+                        str(tool),
+                    ]
+                )
+            self.assertEqual(rc_sym, 1)
+            self.assertTrue((keep / "sentinel").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
