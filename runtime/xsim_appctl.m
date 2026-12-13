@@ -1440,33 +1440,59 @@ static int cmd_rotate(const char *orient) {
             long initial = 0;
             id observer = nil;
             SEL activeSel = sel_registerName("activeInterfaceOrientation");
+            SEL setHandlerSel = sel_registerName("setHandler:");
+            SEL orientSel = sel_registerName("orientation");
+            SEL durSel = sel_registerName("duration");
             SEL invSel = sel_registerName("invalidate");
+            dispatch_semaphore_t sem = NULL;
+            __block double animDuration = 0.0;
+            __block BOOL sent = NO;
             if (load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices")) {
                 Class obsCls = objc_getClass("FBSOrientationObserver");
                 if (obsCls && [obsCls instancesRespondToSelector:activeSel]) {
                     observer = [[obsCls alloc] init];
                     if (observer) {
                         initial = ((long(*)(id, SEL))objc_msgSend)(observer, activeSel);
+                        if ([observer respondsToSelector:setHandlerSel]) {
+                            sem = dispatch_semaphore_create(0);
+                            dispatch_semaphore_t targetSem = sem;
+                            void (^handler)(id) = ^(id update) {
+                                if (!update || sent) {
+                                    return;
+                                }
+                                long o = [update respondsToSelector:orientSel]
+                                    ? ((long(*)(id, SEL))objc_msgSend)(update, orientSel)
+                                    : 0;
+                                if (o == (long)code) {
+                                    sent = YES;
+                                    animDuration = [update respondsToSelector:durSel]
+                                        ? ((double(*)(id, SEL))objc_msgSend)(update, durSel)
+                                        : 0.0;
+                                    dispatch_semaphore_signal(targetSem);
+                                }
+                            };
+                            ((void(*)(id, SEL, id))objc_msgSend)(observer, setHandlerSel, handler);
+                        }
                     }
                 }
             }
             set_orient_fn((uint8_t)code);
             if (observer) {
-                long current = initial;
-                if (initial != (long)code) {
-                    NSRunLoop *rl = [NSRunLoop currentRunLoop];
-                    for (int i = 0; i < 24; ++i) {
-                        [rl runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-                        current = ((long(*)(id, SEL))objc_msgSend)(observer, activeSel);
-                        if (current == (long)code) {
-                            break;
+                if (initial == (long)code) {
+                    usleep(100000);
+                } else if (sem != NULL) {
+                    long waited = dispatch_semaphore_wait(
+                        sem, dispatch_time(DISPATCH_TIME_NOW, 2500 * NSEC_PER_MSEC));
+                    if (waited == 0) {
+                        double settle = (animDuration > 0.0) ? (animDuration + 0.45) : 0.25;
+                        if (settle > 1.5) {
+                            settle = 1.5;
                         }
+                        usleep((useconds_t)(settle * 1000000.0));
                     }
                 }
-                if (initial == (long)code) {
-                    usleep(50000);
-                } else if (current == (long)code) {
-                    usleep(250000);
+                if ([observer respondsToSelector:setHandlerSel]) {
+                    ((void(*)(id, SEL, id))objc_msgSend)(observer, setHandlerSel, nil);
                 }
                 if ([observer respondsToSelector:invSel]) {
                     ((void(*)(id, SEL))objc_msgSend)(observer, invSel);

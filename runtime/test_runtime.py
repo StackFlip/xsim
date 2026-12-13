@@ -677,6 +677,7 @@ class RuntimeUnitTests(unittest.TestCase):
         appctl_src = (RUNTIME_DIR / "xsim_appctl.m").read_text()
         for token in (
             "FBSOrientationObserver",
+            "setHandler:",
             "SBSTestAutomationService",
             "((settings || web) && runningPid > 0)",
         ):
