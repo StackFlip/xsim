@@ -2846,6 +2846,53 @@ class BootTimelineTests(unittest.TestCase):
                 ],
             )
 
+    def test_repeated_markers_keep_first_timestamp_and_count_per_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "boot-phases.json").write_text("{}")
+            (root / "dserver.log").write_text(
+                "[20ms] launch daemon com.apple.lsd\n"
+                "[30ms] XSIM_SB_DYING\n"
+                "[40ms] launch daemon com.apple.lsd\n"
+                "[50ms] XSIM_SB_DYING\n"
+                "[60ms] launch daemon com.apple.lsd\n"
+            )
+            (root / "logs").mkdir()
+            (root / "logs/ui.log").write_text(
+                "[10ms] launch daemon com.apple.lsd\n[70ms] launching SpringBoard\n[80ms] launch daemon com.apple.lsd\n"
+            )
+            report = profile_boot_timeline.profile_session(root)
+            self.assertEqual(
+                [(e["name"], e["source"], e["elapsed_ms"], e["occurrences"]) for e in report["milestones"]],
+                [
+                    ("launch com.apple.lsd", "ui.log", 10, 2),
+                    ("launch com.apple.lsd", "dserver.log", 20, 3),
+                    ("SpringBoard exited", "dserver.log", 30, 2),
+                    ("launch SpringBoard", "ui.log", 70, 1),
+                ],
+            )
+            self.assertEqual(
+                report["repeated_markers"],
+                [
+                    {"name": "launch com.apple.lsd", "source": "dserver.log", "count": 3},
+                    {"name": "SpringBoard exited", "source": "dserver.log", "count": 2},
+                    {"name": "launch com.apple.lsd", "source": "ui.log", "count": 2},
+                ],
+            )
+            text = profile_boot_timeline.format_table(report)
+            self.assertIn("Repeated markers", text)
+            self.assertIn("3x  dserver.log  launch com.apple.lsd", text)
+
+    def test_marker_limit_still_counts_existing_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "dserver.log"
+            log.write_text("launch a\nlaunch b\nlaunch c\nlaunch a\n")
+            warnings: list[str] = []
+            with mock.patch.object(profile_boot_timeline, "MAX_EVENTS_PER_LOG", 2):
+                events = profile_boot_timeline.log_events(log, {}, warnings)
+            self.assertEqual([(e.name, e.occurrences) for e in events], [("launch a", 2), ("launch b", 1)])
+            self.assertEqual(warnings, ["dserver.log reached the event limit"])
+
     def test_inaccessible_server_log_preserves_readable_timings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2861,6 +2908,8 @@ class BootTimelineTests(unittest.TestCase):
             with mock.patch.object(Path, "is_file", restricted):
                 report = profile_boot_timeline.profile_session(root)
             self.assertEqual(report["first_frame_ms"], 100)
+            self.assertEqual(report["repeated_markers"], [])
+            self.assertNotIn("Repeated markers", profile_boot_timeline.format_table(report))
             self.assertEqual(report["milestones"][0]["name"], "launch com.apple.lsd")
 
     def test_session_clocks_and_phase_durations(self) -> None:

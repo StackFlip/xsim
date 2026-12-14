@@ -286,7 +286,7 @@ through `XsimXCUITestBridge.dylib` without Apple's `testmanagerd` daemon, and
 the verified UIKit test fixtures rendered at `375x667 @3x` and `320x480 @3x`
 rather than full native `390x844`; opt-in live PipeWire/PulseAudio hardware
 microphone capture (`XSIM_SERVE_MIC_SOURCE=pipewire|pulse`) was verified with
-offline mocks only; `debugserver` `ptrace` attachment is verified on on `x86_64` Linux only; and while `simctl boot` CLI returns in `4.1-4.7 s`,
+offline mocks only; `debugserver` `ptrace` attachment is verified on `x86_64` Linux only; and while `simctl boot` CLI returns in `4.1-4.7 s`,
 settled templated Home readiness still takes `37-38 s` (`88-116 s` cold, with
 Podman cold using the `25 s` wallpaper settlement fallback).
 

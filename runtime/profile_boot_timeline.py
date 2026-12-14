@@ -41,6 +41,7 @@ class Milestone:
     elapsed_ms: float | None = None
     unix_ms: float | None = None
     duration_ms: float | None = None
+    occurrences: int = 1
 
 
 def number(value: object) -> float | None:
@@ -195,12 +196,14 @@ def log_events(path: Path, data: dict[str, Any], warnings: list[str]) -> list[Mi
                     continue
                 line = chunk.decode(errors="replace")
                 name = marker(line, path)
-                if not name or name in seen:
+                if not name:
                     continue
-                seen[name] = Milestone(name, path.name, *timestamp(line, data))
-                if len(seen) == MAX_EVENTS_PER_LOG:
-                    warnings.append(f"{path.name} reached the event limit")
-                    break
+                if name in seen:
+                    seen[name].occurrences += 1
+                elif len(seen) < MAX_EVENTS_PER_LOG:
+                    seen[name] = Milestone(name, path.name, *timestamp(line, data))
+                    if len(seen) == MAX_EVENTS_PER_LOG:
+                        warnings.append(f"{path.name} reached the event limit")
     except OSError as exc:
         warnings.append(f"{path.name} unavailable ({exc})")
     return list(seen.values())
@@ -265,6 +268,10 @@ def profile_session(session_dir: Path, *, boot_cli_ms: float | None = None) -> d
     if frame := frame_event(session_dir, data, warnings):
         events.append(frame)
     events.sort(key=lambda e: (e.elapsed_ms if e.elapsed_ms is not None else math.inf, e.unix_ms or math.inf))
+    repeated = sorted(
+        (e for e in events if e.occurrences > 1),
+        key=lambda e: (-e.occurrences, e.name, e.source),
+    )
     phases = [e for e in events if e.duration_ms is not None]
     largest = sorted(phases, key=lambda e: e.duration_ms or 0, reverse=True)[:3]
     profile = data.get("boot_profile")
@@ -275,6 +282,7 @@ def profile_session(session_dir: Path, *, boot_cli_ms: float | None = None) -> d
         "boot_cli_ms": number(boot_cli_ms),
         **{name + "_ms": elapsed.get(name) for name in HOME_MILESTONES},
         "milestones": [asdict(e) for e in events],
+        "repeated_markers": [{"name": e.name, "source": e.source, "count": e.occurrences} for e in repeated],
         "largest_phases": [{"name": e.name, "duration_ms": e.duration_ms} for e in largest],
         "warnings": warnings,
     }
@@ -294,6 +302,9 @@ def format_table(report: dict[str, Any]) -> str:
     if report["largest_phases"]:
         parts = [f"{p['name']} {p['duration_ms']:.2f} ms" for p in report["largest_phases"]]
         lines.append("Largest phases  " + ", ".join(parts))
+    if repeated := report.get("repeated_markers"):
+        lines.append("Repeated markers")
+        lines.extend(f"  {e['count']}x  {e['source']}  {e['name']}" for e in repeated)
     lines.extend(f"Warning  {warning}" for warning in report["warnings"])
     return "\n".join(lines)
 

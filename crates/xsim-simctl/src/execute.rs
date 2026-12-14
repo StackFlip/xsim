@@ -864,72 +864,163 @@ fn exec_standby(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
     }
 }
 
+/// A fresh device must finish migration before the home screen can settle.
+const PREWARM_FRESH_SECS: u64 = 120;
+const PREWARM_MIGRATED_SECS: u64 = 60;
+const PREWARM_DEFERRED_MAX: Duration = Duration::from_secs(12);
+const PREWARM_LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
+const PREWARM_HOME_POLL: Duration = Duration::from_millis(200);
+const PREWARM_DEFERRED_POLL: Duration = Duration::from_millis(100);
+const PREWARM_FRAME_POLL: Duration = Duration::from_millis(20);
+/// Upper bound for the post-deferred-jobs readiness confirmation.
+const PREWARM_FINAL_CHECK_MAX: Duration = Duration::from_millis(200);
+
+fn default_prewarm_settle_secs(data_dir: &Path) -> u64 {
+    if data_dir.join(crate::template::MIGRATION_PLIST).is_file() {
+        PREWARM_MIGRATED_SECS
+    } else {
+        PREWARM_FRESH_SECS
+    }
+}
+
+fn prewarm_settle_secs(data_dir: &Path, env_vars: &BTreeMap<String, String>) -> u64 {
+    env_vars
+        .get("XSIM_PREWARM_SETTLE_SECS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| default_prewarm_settle_secs(data_dir))
+}
+
 fn wait_for_prewarm_settle(
     paths: &XsimPaths,
     record: &SessionRecord,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     let layout = device_layout(paths, &record.udid);
-    let timeout_secs = env_vars
-        .get("XSIM_PREWARM_SETTLE_SECS")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(45);
+    let timeout_secs = prewarm_settle_secs(&layout.data_dir, env_vars);
+    let timeout = Duration::from_secs(timeout_secs);
     let home_ready = layout.session_dir.join("home-ready");
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let mut last_alive_check = Instant::now();
+    let start = Instant::now();
+    let mut last_alive_check = start;
     while !home_ready.is_file() {
-        let now = Instant::now();
-        if now.duration_since(last_alive_check) >= Duration::from_secs(1) {
-            last_alive_check = now;
-            if inspect_session_state(record) == SessionState::Dead {
-                return Err(format!(
-                    "container `{}` exited during prewarm before home-ready",
-                    record.container_name
-                ));
-            }
-        }
-        if now >= deadline {
+        if start.elapsed() >= timeout {
             return Err(format!(
-                "timed out after {timeout_secs}s waiting for `{}`",
+                "timed out after {timeout_secs}s waiting for `{}`. Increase XSIM_PREWARM_SETTLE_SECS and retry",
                 home_ready.display()
             ));
         }
-        thread::sleep(Duration::from_millis(200));
+        if last_alive_check.elapsed() >= PREWARM_LIVENESS_INTERVAL {
+            last_alive_check = Instant::now();
+            check_prewarm_session(record, timeout.saturating_sub(start.elapsed()))?;
+        }
+        thread::sleep(PREWARM_HOME_POLL.min(timeout.saturating_sub(start.elapsed())));
     }
     let boot_phases = layout.session_dir.join("boot-phases.json");
-    let def_deadline = Instant::now() + Duration::from_secs(12);
-    while Instant::now() < def_deadline {
-        if fs::read_to_string(&boot_phases).is_ok_and(|s| deferred_jobs_settled(&s)) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    bounded_prewarm_final_check(&boot_phases, &record.socket_dir.join("serve.sock"));
+    wait_for_deferred_jobs(&boot_phases, record, PREWARM_DEFERRED_MAX)?;
+    bounded_prewarm_final_check(&record.socket_dir.join("serve.sock"));
     Ok(())
 }
 
-/// Upper bound for the post-deferred-jobs readiness confirmation.
-const PREWARM_FINAL_CHECK_MAX: Duration = Duration::from_millis(200);
-
-/// `boot-phases.json` reports deferred daemons loaded (`deferred_rc`) or none were staged.
-fn deferred_jobs_settled(boot_phases_json: &str) -> bool {
-    boot_phases_json.contains("\"deferred_rc\"")
-        || boot_phases_json.contains("\"deferred_jobs_ms\"")
-        || boot_phases_json.contains("\"deferred_jobs\": []")
+/// Bound the health and engine probes by the time left in the current phase.
+fn check_prewarm_session(record: &SessionRecord, remaining: Duration) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let session = record.clone();
+    thread::spawn(move || {
+        let _sent = tx.send(inspect_session_state(&session));
+    });
+    let state = rx
+        .recv_timeout(remaining)
+        .map_err(|err| format!("prewarm session check failed: {err}"))?;
+    if state == SessionState::Dead {
+        return Err(format!(
+            "container `{}` exited during prewarm",
+            record.container_name
+        ));
+    }
+    Ok(())
 }
 
-/// Wait at most [`PREWARM_FINAL_CHECK_MAX`] for `deferred_rc` plus at least one streamed frame.
-fn bounded_prewarm_final_check(boot_phases: &Path, serve_sock: &Path) {
-    let deadline = Instant::now() + PREWARM_FINAL_CHECK_MAX;
-    loop {
-        let deferred_done =
-            fs::read_to_string(boot_phases).is_ok_and(|s| deferred_jobs_settled(&s));
-        let frames_seen = probe_serve_health(serve_sock).is_some_and(|h| h.frames_received >= 1);
-        if (deferred_done && frames_seen) || Instant::now() >= deadline {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeferredJobsStatus {
+    Pending,
+    Settled,
+    Failed(i64),
+}
+
+impl DeferredJobsStatus {
+    /// An explicit exit code takes precedence over the staged job list.
+    pub(crate) fn from_phases(phases: &serde_json::Value) -> Self {
+        match phases
+            .pointer("/phases_ms/deferred_rc")
+            .and_then(serde_json::Value::as_i64)
+        {
+            Some(0) => Self::Settled,
+            Some(rc) => Self::Failed(rc),
+            None if phases
+                .get("deferred_jobs")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(Vec::is_empty) =>
+            {
+                Self::Settled
+            }
+            None => Self::Pending,
+        }
+    }
+}
+
+fn deferred_jobs_status(boot_phases_json: &str) -> DeferredJobsStatus {
+    serde_json::from_str::<serde_json::Value>(boot_phases_json)
+        .map_or(DeferredJobsStatus::Pending, |phases| {
+            DeferredJobsStatus::from_phases(&phases)
+        })
+}
+
+fn wait_for_deferred_jobs(
+    boot_phases: &Path,
+    record: &SessionRecord,
+    timeout: Duration,
+) -> Result<(), String> {
+    let start = Instant::now();
+    let mut next_alive_check = start;
+    while start.elapsed() < timeout {
+        let status = fs::read_to_string(boot_phases).map_or(DeferredJobsStatus::Pending, |json| {
+            deferred_jobs_status(&json)
+        });
+        if let DeferredJobsStatus::Failed(rc) = status {
+            return Err(format!(
+                "prewarm deferred jobs failed with deferred_rc={rc}"
+            ));
+        }
+        if Instant::now() >= next_alive_check {
+            check_prewarm_session(record, timeout.saturating_sub(start.elapsed()))?;
+            next_alive_check = Instant::now() + PREWARM_LIVENESS_INTERVAL;
+        }
+        if status == DeferredJobsStatus::Settled {
+            return Ok(());
+        }
+        thread::sleep(PREWARM_DEFERRED_POLL.min(timeout.saturating_sub(start.elapsed())));
+    }
+    Err(format!(
+        "timed out after {}s waiting for deferred jobs in `{}`",
+        timeout.as_secs(),
+        boot_phases.display()
+    ))
+}
+
+/// After deferred jobs settle, give the display a bounded chance to publish its first frame.
+fn bounded_prewarm_final_check(serve_sock: &Path) {
+    let start = Instant::now();
+    let remaining = || PREWARM_FINAL_CHECK_MAX.saturating_sub(start.elapsed());
+    while !remaining().is_zero() {
+        if crate::session::timed_get(serve_sock.to_owned(), "/health", remaining()).is_ok_and(
+            |body| {
+                serde_json::from_slice::<crate::session::ServeHealth>(&body)
+                    .is_ok_and(|health| health.frames_received >= 1)
+            },
+        ) {
             return;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(PREWARM_FRAME_POLL.min(remaining()));
     }
 }
 
@@ -2446,12 +2537,74 @@ mod prewarm_settle_tests {
     use super::*;
 
     #[test]
-    fn deferred_settled_detects_rc_and_empty_job_lists() {
-        assert!(deferred_jobs_settled(
-            "{\"phases_ms\": {\"deferred_rc\": 0}}"
+    fn prewarm_timeout_tracks_migration_and_positive_overrides() {
+        let data = PathBuf::from(format!(
+            "/tmp/xsim-settle-{}",
+            generate_uuid_v4_upper().unwrap()
         ));
-        assert!(deferred_jobs_settled("{\"deferred_jobs\": []}"));
-        assert!(!deferred_jobs_settled("{\"deferred_jobs\": [\"a\"]}"));
+        let plist = data.join("Library/Preferences/com.apple.migration.plist");
+        let timeout = |value: &str| {
+            let env = BTreeMap::from([("XSIM_PREWARM_SETTLE_SECS".to_owned(), value.to_owned())]);
+            prewarm_settle_secs(&data, &env)
+        };
+        assert_eq!(default_prewarm_settle_secs(&data), 120);
+        assert_eq!(timeout(" 150 "), 150);
+        assert_eq!(timeout("0"), 120);
+        fs::create_dir_all(&plist).unwrap();
+        assert_eq!(default_prewarm_settle_secs(&data), 120);
+        fs::remove_dir(&plist).unwrap();
+        fs::write(&plist, b"migrated").unwrap();
+        assert_eq!(default_prewarm_settle_secs(&data), 60);
+        assert_eq!(timeout("5"), 5);
+        assert_eq!(timeout("-1"), 60);
+        assert_eq!(timeout("invalid"), 60);
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn deferred_status_requires_a_result_or_an_empty_job_list() {
+        use DeferredJobsStatus::{Failed, Pending, Settled};
+        for (json, expected) in [
+            (r#"{"phases_ms":{"deferred_rc":0}}"#, Settled),
+            (r#"{"deferred_jobs":[]}"#, Settled),
+            (r#"{"phases_ms":{"deferred_rc":1}}"#, Failed(1)),
+            (
+                r#"{"phases_ms":{"deferred_rc":-9},"deferred_jobs":[]}"#,
+                Failed(-9),
+            ),
+            (r#"{"deferred_jobs":["a"]}"#, Pending),
+            (r#"{"phases_ms":{"deferred_jobs_ms":50}}"#, Pending),
+            (r#"{"phases_ms":{"deferred_rc":"0"}}"#, Pending),
+            (r#"{"message":"deferred_rc"}"#, Pending),
+            (r#"{"deferred_rc":0}"#, Pending),
+            (r#"{"deferred_jobs":"[]"}"#, Pending),
+            (r#"{"phases_ms":{"deferred_rc":0}"#, Pending),
+            ("{}", Pending),
+        ] {
+            assert_eq!(deferred_jobs_status(json), expected, "{json}");
+        }
+    }
+
+    #[test]
+    fn deferred_wait_reports_failure_timeout_and_dead_session() {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-deferred-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let phases = root.join("boot-phases.json");
+        let record: SessionRecord = serde_json::from_value(serde_json::json!({
+            "udid": "test", "engine": "mock", "container_name": "test",
+            "session_dir": root, "socket_dir": root
+        }))
+        .unwrap();
+        let wait = |timeout| wait_for_deferred_jobs(&phases, &record, timeout).unwrap_err();
+        fs::write(&phases, r#"{"phases_ms":{"deferred_rc":7}}"#).unwrap();
+        assert!(wait(Duration::from_secs(1)).contains("deferred_rc=7"));
+        fs::write(&phases, r#"{"deferred_jobs":["pending"]}"#).unwrap();
+        assert!(wait(Duration::ZERO).contains("timed out"));
+        assert!(wait(Duration::from_secs(2)).contains("exited"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2481,12 +2634,18 @@ mod prewarm_settle_tests {
 
     #[test]
     fn final_check_is_bounded_when_nothing_is_ready() {
+        let sock = PathBuf::from(format!(
+            "/tmp/xsim-stalled-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         let start = Instant::now();
-        bounded_prewarm_final_check(
-            Path::new("/nonexistent/boot-phases.json"),
-            Path::new("/nonexistent/serve.sock"),
-        );
-        assert!(start.elapsed() < Duration::from_millis(900));
+        bounded_prewarm_final_check(&sock);
+        let elapsed = start.elapsed();
+        drop(listener);
+        fs::remove_file(sock).unwrap();
+        assert!(elapsed >= PREWARM_FINAL_CHECK_MAX);
+        assert!(elapsed < Duration::from_millis(900));
     }
 
     #[test]

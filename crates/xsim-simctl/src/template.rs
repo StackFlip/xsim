@@ -11,10 +11,11 @@ use serde::{Deserialize, Serialize};
 use xsim_core::env::XsimPaths;
 use xsim_runtime::{ContainerEngine, DiscoveredRuntime};
 
+use crate::execute::DeferredJobsStatus;
 use crate::store::{StoredDevice, device_layout, now_epoch_secs};
 
 const TEMPLATE_SCHEMA_VERSION: u32 = 1;
-const MIGRATION_PLIST: &str = "Library/Preferences/com.apple.migration.plist";
+pub(crate) const MIGRATION_PLIST: &str = "Library/Preferences/com.apple.migration.plist";
 
 /// On-disk metadata recorded in `<state_dir>/templates/<key>/template.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,41 +376,29 @@ pub(crate) fn flag_enabled(env_vars: &BTreeMap<String, String>, key: &str) -> bo
     })
 }
 
-fn deferred_jobs_succeeded(session_dir: &Path) -> bool {
-    let Ok(bytes) = fs::read(session_dir.join("boot-phases.json")) else {
+fn wallpaper_settled_for_template(phases: &serde_json::Value) -> bool {
+    if phases
+        .get("boot_profile")
+        .is_some_and(|profile| profile.as_str() != Some("full"))
+    {
         return false;
-    };
-    let Ok(phases) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
-    };
-    phases
-        .pointer("/phases_ms/deferred_rc")
-        .and_then(serde_json::Value::as_i64)
-        == Some(0)
+    }
+    phases.pointer("/phases_ms/home_ui_seen_ms").is_none()
         || phases
-            .get("deferred_jobs")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(Vec::is_empty)
+            .pointer("/phases_ms/wallpaper_seen_ms")
+            .is_some_and(serde_json::Value::is_number)
 }
 
-fn wallpaper_settled_for_template(session_dir: &Path) -> bool {
+/// Evaluate both capture gates against the same boot report.
+fn boot_settled_for_template(session_dir: &Path) -> bool {
     let Ok(bytes) = fs::read(session_dir.join("boot-phases.json")) else {
-        return true;
+        return false;
     };
     let Ok(phases) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return false;
     };
-    let is_full = phases
-        .get("boot_profile")
-        .and_then(serde_json::Value::as_str)
-        == Some("full");
-    let saw_home_ui = phases.pointer("/phases_ms/home_ui_seen_ms").is_some();
-    if is_full && saw_home_ui {
-        return phases
-            .pointer("/phases_ms/wallpaper_seen_ms")
-            .is_some_and(serde_json::Value::is_number);
-    }
-    true
+    DeferredJobsStatus::from_phases(&phases) == DeferredJobsStatus::Settled
+        && wallpaper_settled_for_template(&phases)
 }
 
 fn no_user_apps(data: &Path) -> bool {
@@ -457,8 +446,7 @@ pub fn maybe_auto_capture_template(
     let layout = device_layout(paths, &dev.udid);
     if !layout.data_dir.join(MIGRATION_PLIST).is_file()
         || !layout.session_dir.join("home-ready").is_file()
-        || !deferred_jobs_succeeded(&layout.session_dir)
-        || !wallpaper_settled_for_template(&layout.session_dir)
+        || !boot_settled_for_template(&layout.session_dir)
         || !no_user_apps(&layout.data_dir)
     {
         return Ok(None);
@@ -987,6 +975,38 @@ mod tests {
         assert!(!layout.data_dir.exists());
 
         crate::session::make_dirs_writable_recursive(&root);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_capture_rejects_non_full_profiles_even_with_wallpaper() {
+        let (root, paths, dev) = migrated_device();
+        let layout = device_layout(&paths, &dev.udid);
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        fs::write(layout.session_dir.join("home-ready"), b"").unwrap();
+        let capture = |json: &str| {
+            fs::write(layout.session_dir.join("boot-phases.json"), json).unwrap();
+            maybe_auto_capture_template(
+                &paths,
+                ContainerEngine::Docker,
+                &dev,
+                None,
+                &BTreeMap::new(),
+            )
+        };
+        for rejected in [
+            r#"{"boot_profile":"fast","phases_ms":{"deferred_rc":0}}"#,
+            r#"{"boot_profile":"fast","phases_ms":{"deferred_rc":0,"home_ui_seen_ms":1,"wallpaper_seen_ms":2}}"#,
+            r#"{"boot_profile":"other","deferred_jobs":[]}"#,
+            r#"{"boot_profile":null,"deferred_jobs":[]}"#,
+            r#"{"phases_ms":{"deferred_rc":0,"home_ui_seen_ms":1}}"#,
+            r#"{"phases_ms":{"deferred_rc":0,"home_ui_seen_ms":1,"wallpaper_seen_ms":"2"}}"#,
+            r#"{"phases_ms":{"deferred_rc":1},"deferred_jobs":[]}"#,
+        ] {
+            assert_eq!(capture(rejected), Ok(None), "{rejected}");
+        }
+        let full = r#"{"boot_profile":"full","phases_ms":{"deferred_rc":0,"home_ui_seen_ms":1,"wallpaper_seen_ms":2}}"#;
+        assert!(capture(full).unwrap().is_some());
         fs::remove_dir_all(root).unwrap();
     }
 
