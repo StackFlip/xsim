@@ -75,6 +75,10 @@ pub struct ServeHealth {
     pub frame_black_top_pct: Option<u8>,
     #[serde(default)]
     pub frame_black_bottom_pct: Option<u8>,
+    #[serde(default)]
+    pub frame_black_corners_pct: Option<u8>,
+    #[serde(default)]
+    pub frame_black_edge_max_pct: Option<u8>,
 }
 
 /// Send HTTP `GET` over an `AF_UNIX` socket and return `(status_code, body)`.

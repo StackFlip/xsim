@@ -703,6 +703,8 @@ mod tests {
         let stats_val: serde_json::Value = serde_json::from_slice(&stats_body).unwrap();
         assert_eq!(stats_val["frame_black_top_pct"], 0);
         assert_eq!(stats_val["frame_black_bottom_pct"], 0);
+        assert_eq!(stats_val["frame_black_corners_pct"], 0);
+        assert_eq!(stats_val["frame_black_edge_max_pct"], 0);
 
         let (p_head, p_body) = http_get(addr, "/screenshot.png");
         assert!(p_head.starts_with("HTTP/1.1 200 OK"));

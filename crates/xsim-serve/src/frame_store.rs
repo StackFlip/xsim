@@ -825,9 +825,25 @@ fn compute_fps_x100(samples: &VecDeque<Instant>) -> u64 {
     intervals.saturating_mul(100_000_000) / span_us
 }
 
+/// Pure-black pixel percentages (`0..=100`) across halves, outer corners, and edge strips of a `BGRA` frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameBlackStats {
+    pub top: u8,
+    pub bottom: u8,
+    pub corners: u8,
+    pub edge_max: u8,
+}
+
 /// Sample pure-black pixel percentages (`0..=100`) for top and bottom halves of a `BGRA` frame.
 #[must_use]
 pub fn sample_frame_black_halves(frame: &RawFrame) -> Option<(u8, u8)> {
+    let stats = sample_frame_black_stats(frame)?;
+    Some((stats.top, stats.bottom))
+}
+
+/// Sample pure-black pixel percentages (`0..=100`) for halves, rounded bezel corners, and edge strips.
+#[must_use]
+pub fn sample_frame_black_stats(frame: &RawFrame) -> Option<FrameBlackStats> {
     let w = usize::try_from(frame.width).ok()?;
     let h = usize::try_from(frame.height).ok()?;
     let stride = usize::try_from(frame.bytes_per_row).ok()?;
@@ -837,31 +853,79 @@ pub fn sample_frame_black_halves(frame: &RawFrame) -> Option<(u8, u8)> {
     if frame.pixels.len() < stride.checked_mul(h)? {
         return None;
     }
-    let half = h / 2;
-    let top = sample_region_black_pct(&frame.pixels, w, stride, 0, half)?;
-    let bottom = sample_region_black_pct(&frame.pixels, w, stride, half, h)?;
-    Some((top, bottom))
+    let half_h = h / 2;
+    let top = sample_box_black_pct(&frame.pixels, stride, (0, w), (0, half_h), 16)?;
+    let bottom = sample_box_black_pct(&frame.pixels, stride, (0, w), (half_h, h), 16)?;
+    let corners = sample_corners_black_pct(&frame.pixels, stride, w, h)?;
+    let edge_max = sample_edge_max_black_pct(&frame.pixels, stride, w, h)?;
+    Some(FrameBlackStats {
+        top,
+        bottom,
+        corners,
+        edge_max,
+    })
 }
 
-fn sample_region_black_pct(
+fn sample_corners_black_pct(pixels: &[u8], stride: usize, w: usize, h: usize) -> Option<u8> {
+    let corner = (w.min(h) / 64).clamp(4, 24);
+    let x_right = w.checked_sub(corner)?;
+    let y_bot = h.checked_sub(corner)?;
+    let mut scores = [
+        sample_box_black_pct(pixels, stride, (0, corner), (0, corner), 8)?,
+        sample_box_black_pct(pixels, stride, (x_right, w), (0, corner), 8)?,
+        sample_box_black_pct(pixels, stride, (0, corner), (y_bot, h), 8)?,
+        sample_box_black_pct(pixels, stride, (x_right, w), (y_bot, h), 8)?,
+    ];
+    scores.sort_unstable();
+    // Require at least two black corners (rounded bezel artifact) so one corner badge reads 0%.
+    scores.get(2).copied()
+}
+
+fn sample_edge_max_black_pct(pixels: &[u8], stride: usize, w: usize, h: usize) -> Option<u8> {
+    let band_h = (h / 20).clamp(2, h / 4);
+    let band_w = (w / 16).clamp(2, w / 4);
+    let half_w = w / 2;
+    let half_h = h / 2;
+    let y_bot = h.checked_sub(band_h)?;
+    let x_right = w.checked_sub(band_w)?;
+    let strips = [
+        ((0, half_w), (0, band_h)),
+        ((half_w, w), (0, band_h)),
+        ((0, half_w), (y_bot, h)),
+        ((half_w, w), (y_bot, h)),
+        ((0, band_w), (0, half_h)),
+        ((0, band_w), (half_h, h)),
+        ((x_right, w), (0, half_h)),
+        ((x_right, w), (half_h, h)),
+    ];
+    let mut max_pct = 0_u8;
+    for (x_range, y_range) in strips {
+        max_pct = max_pct.max(sample_box_black_pct(pixels, stride, x_range, y_range, 12)?);
+    }
+    Some(max_pct)
+}
+
+fn sample_box_black_pct(
     pixels: &[u8],
-    width: usize,
     stride: usize,
-    y_start: usize,
-    y_end: usize,
+    x_range: (usize, usize),
+    y_range: (usize, usize),
+    grid: usize,
 ) -> Option<u8> {
+    let (x_start, x_end) = x_range;
+    let (y_start, y_end) = y_range;
+    let x_span = x_end.checked_sub(x_start)?;
     let y_span = y_end.checked_sub(y_start)?;
-    if y_span == 0 {
+    if x_span == 0 || y_span == 0 || grid == 0 {
         return None;
     }
-    let grid = 16_usize;
     let mut total = 0_u64;
     let mut black = 0_u64;
     for gy in 0..grid {
         let y = y_start.checked_add(y_span.checked_mul(gy)? / grid)?;
         let row = y.checked_mul(stride)?;
         for gx in 0..grid {
-            let x = width.checked_mul(gx)? / grid;
+            let x = x_start.checked_add(x_span.checked_mul(gx)? / grid)?;
             let off = row.checked_add(x.checked_mul(4)?)?;
             let px = pixels.get(off..off.checked_add(4)?)?;
             total = total.saturating_add(1);
@@ -1231,5 +1295,52 @@ mod tests {
             sample_frame_black_halves(&make([3, 3, 3, 255], [0, 0, 0, 255])),
             Some((100, 100))
         );
+    }
+
+    #[test]
+    fn sample_frame_black_stats_detects_rounded_corners_and_status_bar_rect() {
+        let (w, h) = (128_usize, 128_usize);
+        let stride = w * 4;
+        let make = |paint: &dyn Fn(usize, usize) -> bool| {
+            let mut pixels = vec![255_u8; h * stride];
+            for (idx, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if paint(idx % w, idx / w) {
+                    px.copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+            RawFrame {
+                seq: 1,
+                width: 128,
+                height: 128,
+                bytes_per_row: u32::try_from(stride).unwrap(),
+                pixel_format: 0x4247_5241,
+                transport: FrameTransport::Inline,
+                received_at: Instant::now(),
+                pixels: Arc::from(pixels),
+            }
+        };
+
+        assert_eq!(
+            sample_frame_black_stats(&make(&|_, _| false)),
+            Some(FrameBlackStats {
+                top: 0,
+                bottom: 0,
+                corners: 0,
+                edge_max: 0,
+            })
+        );
+        let one_corner = sample_frame_black_stats(&make(&|x, y| x < 8 && y < 8)).unwrap();
+        assert_eq!(one_corner.corners, 0);
+
+        let four_corners = sample_frame_black_stats(&make(&|x, y| {
+            (x < 8 || x >= w - 8) && (y < 8 || y >= h - 8)
+        }))
+        .unwrap();
+        assert_eq!(four_corners.corners, 100);
+
+        let status_rect =
+            sample_frame_black_stats(&make(&|x, y| (64..w).contains(&x) && y < 8)).unwrap();
+        assert!(status_rect.edge_max >= 90);
+        assert!(status_rect.top < 15);
     }
 }

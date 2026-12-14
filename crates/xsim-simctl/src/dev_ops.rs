@@ -40,8 +40,8 @@ struct OrientationSettleConfig {
 
 const DEFAULT_ORIENTATION_SETTLE: OrientationSettleConfig = OrientationSettleConfig {
     poll_interval: Duration::from_millis(120),
-    stable_polls: 13,
-    min_wait_no_frames: Duration::from_millis(1560),
+    stable_polls: 17,
+    min_wait_no_frames: Duration::from_millis(2040),
     max_wait: Duration::from_millis(10_500),
     blackout_max_wait: Duration::from_secs(18),
     blackout_stall_polls: 50,
@@ -49,8 +49,8 @@ const DEFAULT_ORIENTATION_SETTLE: OrientationSettleConfig = OrientationSettleCon
 
 const RECOVERY_ORIENTATION_SETTLE: OrientationSettleConfig = OrientationSettleConfig {
     poll_interval: Duration::from_millis(120),
-    stable_polls: 10,
-    min_wait_no_frames: Duration::from_millis(1200),
+    stable_polls: 13,
+    min_wait_no_frames: Duration::from_millis(1560),
     max_wait: Duration::from_secs(8),
     blackout_max_wait: Duration::from_secs(10),
     blackout_stall_polls: 35,
@@ -252,6 +252,12 @@ fn refresh_baseline_preserving_black(
             if orig.frame_black_bottom_pct.is_some() {
                 cur.frame_black_bottom_pct = orig.frame_black_bottom_pct;
             }
+            if orig.frame_black_corners_pct.is_some() {
+                cur.frame_black_corners_pct = orig.frame_black_corners_pct;
+            }
+            if orig.frame_black_edge_max_pct.is_some() {
+                cur.frame_black_edge_max_pct = orig.frame_black_edge_max_pct;
+            }
             Some(cur)
         }
         (Some(cur), None) => Some(cur),
@@ -298,16 +304,33 @@ fn settle_or_recover_orientation(
     }
 }
 
-fn is_half_blackout(before_pct: Option<u8>, cur_pct: Option<u8>) -> bool {
-    matches!((before_pct, cur_pct), (Some(b), Some(c)) if b < 85 && c >= 95)
+fn is_black_jump(before_pct: Option<u8>, cur_pct: Option<u8>, max_before: u8, min_cur: u8) -> bool {
+    matches!((before_pct, cur_pct), (Some(b), Some(c)) if b < max_before && c >= min_cur)
 }
 
 fn is_transition_blackout(before: Option<&ServeHealth>, cur: &ServeHealth) -> bool {
     let Some(prev) = before else {
         return false;
     };
-    is_half_blackout(prev.frame_black_top_pct, cur.frame_black_top_pct)
-        || is_half_blackout(prev.frame_black_bottom_pct, cur.frame_black_bottom_pct)
+    is_black_jump(prev.frame_black_top_pct, cur.frame_black_top_pct, 85, 95)
+        || is_black_jump(
+            prev.frame_black_bottom_pct,
+            cur.frame_black_bottom_pct,
+            85,
+            95,
+        )
+        || is_black_jump(
+            prev.frame_black_corners_pct,
+            cur.frame_black_corners_pct,
+            30,
+            50,
+        )
+        || is_black_jump(
+            prev.frame_black_edge_max_pct,
+            cur.frame_black_edge_max_pct,
+            25,
+            45,
+        )
 }
 
 /// Wait until `CoreAnimation` rotation frames settle on `serve.sock` before flipping state.
@@ -1134,6 +1157,25 @@ mod tests {
             orientation: Some(orientation.to_owned()),
             frame_black_top_pct,
             frame_black_bottom_pct,
+            frame_black_corners_pct: Some(0),
+            frame_black_edge_max_pct: Some(0),
+        }
+    }
+
+    fn health_sample_frame_stats(
+        frames: u64,
+        orientation: &str,
+        stats: (u8, u8, u8, u8),
+    ) -> ServeHealth {
+        ServeHealth {
+            ok: true,
+            frames_received: frames,
+            input_connected: true,
+            orientation: Some(orientation.to_owned()),
+            frame_black_top_pct: Some(stats.0),
+            frame_black_bottom_pct: Some(stats.1),
+            frame_black_corners_pct: Some(stats.2),
+            frame_black_edge_max_pct: Some(stats.3),
         }
     }
 
@@ -1156,7 +1198,7 @@ mod tests {
     fn orientation_settle_waits_for_burst_then_quiescence() {
         let before = health_sample(100, "portrait");
         // Initial burst (120->146), a 720ms mid-rotation pause (6 flat reads),
-        // a second relayout burst (170->204), and 13 stable quiescence polls at 204.
+        // a second relayout burst (170->204), and 17 stable quiescence polls at 204.
         let sequence = [120_u64, 146, 146, 146, 146, 146, 146, 146, 170, 204];
         let mut idx = 0usize;
         let mut sleeps = 0usize;
@@ -1175,7 +1217,7 @@ mod tests {
         );
         assert_eq!(outcome, OrientationSettleOutcome::Settled);
         assert_eq!(last_seen, 204);
-        assert_eq!(sleeps, 22);
+        assert_eq!(sleeps, 26);
     }
 
     #[test]
@@ -1190,8 +1232,8 @@ mod tests {
             |_| sleeps = sleeps.saturating_add(1),
         );
         assert_eq!(outcome, OrientationSettleOutcome::Settled);
-        // 120ms * 13 = 1560ms >= min_wait_no_frames (1560ms) and stable_polls=13 >= 13.
-        assert_eq!(sleeps, 13);
+        // 120ms * 17 = 2040ms >= min_wait_no_frames (2040ms) and stable_polls=17 >= 17.
+        assert_eq!(sleeps, 17);
     }
 
     #[test]
@@ -1220,7 +1262,7 @@ mod tests {
         );
         assert_eq!(outcome, OrientationSettleOutcome::Settled);
         assert_eq!(last_seen, 204);
-        assert_eq!(sleeps, 34);
+        assert_eq!(sleeps, 38);
     }
 
     #[test]
@@ -1235,7 +1277,7 @@ mod tests {
             |_| sleeps = sleeps.saturating_add(1),
         );
         assert_eq!(outcome, OrientationSettleOutcome::Settled);
-        assert_eq!(sleeps, 13);
+        assert_eq!(sleeps, 17);
     }
 
     #[test]
@@ -1333,5 +1375,95 @@ mod tests {
             let detour = recovery_detour_orientation(orient);
             assert_ne!(detour, orient.as_str());
         }
+    }
+
+    #[test]
+    fn orientation_settle_holds_through_rounded_corner_transition() {
+        let before = health_sample_frame_stats(100, "portrait", (0, 0, 0, 0));
+        let mut idx = 0usize;
+        let mut last_seen = 0_u64;
+        let outcome = wait_for_orientation_quiescence_with(
+            Some(&before),
+            "landscape-left",
+            DEFAULT_ORIENTATION_SETTLE,
+            || {
+                let sample = if idx <= 25 {
+                    health_sample_frame_stats(146, "portrait", (0, 0, 100, 10))
+                } else {
+                    health_sample_frame_stats(204, "portrait", (0, 0, 0, 0))
+                };
+                idx = idx.saturating_add(1);
+                last_seen = sample.frames_received;
+                Some(sample)
+            },
+            |_| {},
+        );
+        assert_eq!(outcome, OrientationSettleOutcome::Settled);
+        assert_eq!(last_seen, 204);
+    }
+
+    #[test]
+    fn orientation_settle_holds_through_status_bar_black_rect() {
+        let before = health_sample_frame_stats(100, "landscape-right", (0, 0, 0, 1));
+        let mut idx = 0usize;
+        let mut last_seen = 0_u64;
+        let outcome = wait_for_orientation_quiescence_with(
+            Some(&before),
+            "portrait",
+            DEFAULT_ORIENTATION_SETTLE,
+            || {
+                let sample = if idx <= 25 {
+                    health_sample_frame_stats(146, "landscape-right", (7, 0, 0, 98))
+                } else {
+                    health_sample_frame_stats(204, "landscape-right", (0, 0, 0, 1))
+                };
+                idx = idx.saturating_add(1);
+                last_seen = sample.frames_received;
+                Some(sample)
+            },
+            |_| {},
+        );
+        assert_eq!(outcome, OrientationSettleOutcome::Settled);
+        assert_eq!(last_seen, 204);
+    }
+
+    #[test]
+    fn orientation_settle_stalled_edge_rect_triggers_recovery_and_dark_mode_skips() {
+        let before_light = health_sample_frame_stats(100, "landscape-right", (0, 0, 0, 1));
+        let mut elapsed = Duration::ZERO;
+        let outcome = wait_for_orientation_quiescence_with(
+            Some(&before_light),
+            "portrait",
+            DEFAULT_ORIENTATION_SETTLE,
+            || {
+                Some(health_sample_frame_stats(
+                    146,
+                    "landscape-right",
+                    (7, 0, 0, 98),
+                ))
+            },
+            |d| elapsed = elapsed.saturating_add(d),
+        );
+        assert_eq!(outcome, OrientationSettleOutcome::BlackoutPersisted);
+        assert!(elapsed >= DEFAULT_ORIENTATION_SETTLE.max_wait);
+        assert!(elapsed < DEFAULT_ORIENTATION_SETTLE.blackout_max_wait);
+
+        let before_dark = health_sample_frame_stats(200, "landscape-right", (95, 95, 100, 96));
+        let mut sleeps = 0usize;
+        let dark_outcome = wait_for_orientation_quiescence_with(
+            Some(&before_dark),
+            "portrait",
+            DEFAULT_ORIENTATION_SETTLE,
+            || {
+                Some(health_sample_frame_stats(
+                    200,
+                    "landscape-right",
+                    (95, 95, 100, 98),
+                ))
+            },
+            |_| sleeps = sleeps.saturating_add(1),
+        );
+        assert_eq!(dark_outcome, OrientationSettleOutcome::Settled);
+        assert_eq!(sleeps, 17);
     }
 }
