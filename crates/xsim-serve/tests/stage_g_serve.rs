@@ -1484,3 +1484,168 @@ test ! -f "$XSIM_STATE_DIR/fail"
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn hub_binary_fallback_delivers_button_taps_and_pointer_events() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("hub-input")?;
+    let handle = ServeHandle::start_with_options(&base_cfg(&root, false), ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("address")?;
+    let mut socket = input_client(&root, &handle)?;
+    let (status, html) = http_req(addr, "GET", "/hub", &[], &[])?;
+    assert_eq!(status, 200);
+    let html = String::from_utf8(html)?;
+    let headers = &[("Content-Type", "application/octet-stream")];
+    for (label, code) in [("Home", 0_u8), ("Lock", 1)] {
+        assert!(html.contains(&format!(r#"onclick="sendBtn({code})">{label}"#)));
+        let body = [10, 0, 0, code, 0, 0];
+        assert_eq!(http_req(addr, "POST", "/input", headers, &body)?.0, 200);
+        let button = u32::from(code);
+        assert_eq!(
+            read_indigo_tuples(&mut socket, 2)?,
+            [[3, button, 1], [3, button, 2]]
+        );
+    }
+    for (tag, phase) in [(1, 1), (2, 3), (3, 2)] {
+        let [xh, xl] = (u16::from(tag) * 2500).to_be_bytes();
+        let [yh, yl] = 7500_u16.to_be_bytes();
+        let body = [tag, 0_u8, xh, xl, yh, yl];
+        assert_eq!(http_req(addr, "POST", "/input", headers, &body)?.0, 200);
+        expect_touch(&mut socket, phase, (f64::from(tag) * 0.25, 0.75))?;
+    }
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn hub_control_config(root: &Path) -> Result<ServeConfig, Box<dyn Error>> {
+    let mut cfg = base_cfg(root, false);
+    let simctl_bin = root.join("mock-xsim");
+    fs::write(
+        &simctl_bin,
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+    "--engine podman simctl ui device orientation portrait"|"--engine podman simctl ui device orientation landscape-left") ;;
+    "--engine podman simctl pbcopy device") cat > "$XSIM_STATE_DIR/clipboard" ;;
+    "--engine podman simctl pbpaste device") cat "$XSIM_STATE_DIR/clipboard" ;;
+    *) exit 1 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&simctl_bin, fs::Permissions::from_mode(0o700))?;
+    cfg.control = Some(SimctlControlConfig {
+        simctl_bin,
+        udid: "device".to_owned(),
+        state_dir: root.to_path_buf(),
+        runtimes_dir: root.to_path_buf(),
+        engine: "podman".to_owned(),
+    });
+    Ok(cfg)
+}
+
+#[test]
+fn hub_orientation_clipboard_and_text_round_trip() -> Result<(), Box<dyn Error>> {
+    use serde_json::json;
+    let root = temp_dir("hub-text")?;
+    let cfg = hub_control_config(&root)?;
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("address")?;
+    let mut socket = input_client(&root, &handle)?;
+    let headers = &[("Content-Type", "text/plain; charset=utf-8")];
+    for name in ["landscape-left", "portrait"] {
+        let path = "/control/orientation";
+        assert_eq!(
+            http_req(addr, "POST", path, headers, name.as_bytes())?.0,
+            200
+        );
+        assert_health_orientation(addr, name)?;
+    }
+    let clip = "  {raw} \u{2603}  ";
+    assert_eq!(
+        http_req(addr, "POST", "/clipboard", headers, clip.as_bytes())?.0,
+        200
+    );
+    let (status, body) = http_req(addr, "GET", "/clipboard", &[], &[])?;
+    assert_eq!(status, 200);
+    assert_eq!(body, clip.as_bytes());
+
+    let text = json!({"type":"text","text":"Az!"});
+    assert_eq!(input_request(addr, &text)?, 200);
+    assert_eq!(
+        read_indigo_tuples(&mut socket, 10)?,
+        [
+            [2, 0xE1, 1],
+            [2, 4, 1],
+            [2, 4, 2],
+            [2, 0xE1, 2],
+            [2, 29, 1],
+            [2, 29, 2],
+            [2, 0xE1, 1],
+            [2, 0x1E, 1],
+            [2, 0x1E, 2],
+            [2, 0xE1, 2],
+        ]
+    );
+    let typed = "Unicode: \u{1f680}";
+    assert_eq!(
+        input_request(addr, &json!({"type":"text","text":typed}))?,
+        200
+    );
+    assert_eq!(fs::read_to_string(root.join("clipboard"))?, typed);
+    assert_eq!(
+        read_indigo_tuples(&mut socket, 4)?,
+        [[2, 0xE3, 1], [2, 0x19, 1], [2, 0x19, 2], [2, 0xE3, 2]]
+    );
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn mcp_swipe_paces_each_move_and_holds_before_lifting() -> Result<(), Box<dyn Error>> {
+    use serde_json::json;
+    let root = temp_dir("mcp-swipe")?;
+    let handle = ServeHandle::start_with_options(&base_cfg(&root, false), ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("address")?;
+    let mut socket = input_client(&root, &handle)?;
+    for (duration, expected_ms, hold) in [(None, 220, 0), (Some(1), 20, 0), (Some(120), 120, 80)] {
+        let mut args = json!({"x1_norm":0, "y1_norm":1, "x2_norm":1, "y2_norm":0, "steps":2});
+        if let Some(ms) = duration {
+            args["duration_ms"] = json!(ms);
+            args["hold_ms"] = json!(hold);
+        }
+        let body = serde_json::to_vec(&json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"xsim.swipe","arguments":args}
+        }))?;
+        let start = Instant::now();
+        let request = thread::spawn(move || {
+            http_req(
+                addr,
+                "POST",
+                "/mcp",
+                &[("Content-Type", "application/json")],
+                &body,
+            )
+            .map_err(|e| e.to_string())
+        });
+        expect_touch(&mut socket, 1, (0.0, 1.0))?;
+        expect_touch(&mut socket, 3, (0.5, 0.5))?;
+        assert!(start.elapsed() >= Duration::from_millis(expected_ms / 2));
+        expect_touch(&mut socket, 3, (1.0, 0.0))?;
+        assert!(start.elapsed() >= Duration::from_millis(expected_ms));
+        for tick in 1..=hold / 40 {
+            expect_touch(&mut socket, 3, (1.0, 0.0))?;
+            assert!(start.elapsed() >= Duration::from_millis(expected_ms + tick * 40));
+        }
+        expect_touch(&mut socket, 2, (1.0, 0.0))?;
+        assert!(start.elapsed() >= Duration::from_millis(expected_ms + hold));
+        let (status, response) = request.join().map_err(|_| "MCP client panicked")??;
+        assert_eq!(status, 200);
+        let reply: serde_json::Value = serde_json::from_slice(&response)?;
+        assert_eq!(reply["result"]["isError"], false);
+    }
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

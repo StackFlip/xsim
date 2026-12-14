@@ -9,6 +9,7 @@ use crate::audio::AudioServer;
 use crate::config::SimctlControlConfig;
 use crate::encode::encode_bgra_to_png;
 use crate::frame_store::FrameStore;
+use crate::http::SwipeTiming;
 use crate::hub::{SelfHubDescriptor, discover_fleet_devices};
 use crate::input::InputForwarder;
 use crate::opus_ogg::opus_available;
@@ -185,28 +186,20 @@ fn tool_tap(input: &InputForwarder, args: &Value) -> Result<Value, String> {
 }
 
 fn tool_swipe(input: &InputForwarder, args: &Value) -> Result<Value, String> {
-    let x1 = req_f64(args, "x1_norm")?;
-    let y1 = req_f64(args, "y1_norm")?;
-    let x2 = req_f64(args, "x2_norm")?;
-    let y2 = req_f64(args, "y2_norm")?;
+    let from = (
+        norm_bp(req_f64(args, "x1_norm")?)?,
+        norm_bp(req_f64(args, "y1_norm")?)?,
+    );
+    let to = (
+        norm_bp(req_f64(args, "x2_norm")?)?,
+        norm_bp(req_f64(args, "y2_norm")?)?,
+    );
     let steps = parse_opt_u32(args, "steps")?.unwrap_or(6).clamp(1, 40);
-    let _down = input.forward_event(InputEvent::TouchDown {
-        x_norm_bp: norm_bp(x1)?,
-        y_norm_bp: norm_bp(y1)?,
-    })?;
-    for step in 1..steps {
-        let t = f64::from(step) / f64::from(steps);
-        let x = x1 + (x2 - x1) * t;
-        let y = y1 + (y2 - y1) * t;
-        let _mv = input.forward_event(InputEvent::TouchMove {
-            x_norm_bp: norm_bp(x)?,
-            y_norm_bp: norm_bp(y)?,
-        })?;
-    }
-    let _up = input.forward_event(InputEvent::TouchUp {
-        x_norm_bp: norm_bp(x2)?,
-        y_norm_bp: norm_bp(y2)?,
-    })?;
+    let timing = SwipeTiming::new(
+        parse_opt_u64(args, "duration_ms")?,
+        parse_opt_u64(args, "hold_ms")?,
+    );
+    timing.send(input, from, to, steps)?;
     Ok(json!([{ "type": "text", "text": r#"{"ok":true,"action":"swipe"}"# }]))
 }
 
@@ -266,7 +259,18 @@ fn mcp_tool_catalog() -> Value {
         { "name": "xsim.list_devices", "description": "List fleet simulator devices discovered by the hub", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "xsim.screenshot", "description": "Capture PNG screenshot for display_id", "inputSchema": { "type": "object", "properties": { "display_id": { "type": "integer", "minimum": 0 } } } },
         { "name": "xsim.tap", "description": "Send normalized touch tap", "inputSchema": { "type": "object", "required": ["x_norm", "y_norm"], "properties": { "x_norm": { "type": "number" }, "y_norm": { "type": "number" } } } },
-        { "name": "xsim.swipe", "description": "Send normalized touch swipe gesture", "inputSchema": { "type": "object", "required": ["x1_norm", "y1_norm", "x2_norm", "y2_norm"], "properties": { "x1_norm": { "type": "number" }, "y1_norm": { "type": "number" }, "x2_norm": { "type": "number" }, "y2_norm": { "type": "number" }, "steps": { "type": "integer" } } } },
+        { "name": "xsim.swipe", "description": "Send normalized touch swipe gesture", "inputSchema": {
+            "type": "object", "required": ["x1_norm", "y1_norm", "x2_norm", "y2_norm"],
+            "properties": {
+                "x1_norm": { "type": "number" }, "y1_norm": { "type": "number" },
+                "x2_norm": { "type": "number" }, "y2_norm": { "type": "number" },
+                "steps": { "type": "integer" },
+                "duration_ms": { "type": "integer", "default": SwipeTiming::DEFAULT_MS,
+                    "minimum": SwipeTiming::MIN_MS, "maximum": SwipeTiming::MAX_MS },
+                "hold_ms": { "type": "integer", "default": 0,
+                    "minimum": 0, "maximum": SwipeTiming::MAX_HOLD_MS }
+            }
+        } },
         { "name": "xsim.key_press", "description": "Send USB HID keyboard press/release", "inputSchema": { "type": "object", "required": ["hid_usage"], "properties": { "hid_usage": { "type": "integer" }, "pressed": { "type": "boolean" } } } },
         { "name": "xsim.button", "description": "Tap or press a hardware button", "inputSchema": { "type": "object", "required": ["button"], "properties": { "button": { "type": "string" }, "pressed": { "type": "boolean" } } } },
         { "name": "xsim.clipboard_get", "description": "Read device pasteboard", "inputSchema": { "type": "object", "properties": {} } },
@@ -281,19 +285,19 @@ fn req_f64(args: &Value, key: &str) -> Result<f64, String> {
         .ok_or_else(|| format!("missing finite number `{key}`"))
 }
 
-fn parse_opt_u32(args: &Value, key: &str) -> Result<Option<u32>, String> {
-    let Some(val) = args.get(key) else {
+fn parse_opt_u64(args: &Value, key: &str) -> Result<Option<u64>, String> {
+    let Some(val) = args.get(key).filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    if val.is_null() {
-        return Ok(None);
-    }
-    let raw = val
-        .as_u64()
-        .ok_or_else(|| format!("field `{key}` must be a non-negative integer"))?;
-    u32::try_from(raw)
+    val.as_u64()
         .map(Some)
-        .map_err(|_| format!("field `{key}` exceeds u32"))
+        .ok_or_else(|| format!("field `{key}` must be a non-negative integer"))
+}
+
+fn parse_opt_u32(args: &Value, key: &str) -> Result<Option<u32>, String> {
+    parse_opt_u64(args, key)?
+        .map(|raw| u32::try_from(raw).map_err(|_| format!("field `{key}` exceeds u32")))
+        .transpose()
 }
 
 #[expect(
@@ -347,6 +351,50 @@ mod tests {
 
     use crate::frame_store::{FrameTransport, RawFrame};
     use crate::ingest::XSIM_FRAME_BGRA;
+
+    #[test]
+    fn swipe_schema_advertises_optional_timing_bounds() {
+        let catalog = mcp_tool_catalog();
+        let swipe = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "xsim.swipe")
+            .unwrap();
+        let schema = &swipe["inputSchema"];
+        assert_eq!(
+            schema["required"],
+            json!(["x1_norm", "y1_norm", "x2_norm", "y2_norm"])
+        );
+        for (key, default, minimum, maximum) in
+            [("duration_ms", 220, 20, 5000), ("hold_ms", 0, 0, 3000)]
+        {
+            let prop = &schema["properties"][key];
+            assert_eq!(prop["type"], "integer");
+            assert_eq!(prop["default"], default);
+            assert_eq!(prop["minimum"], minimum);
+            assert_eq!(prop["maximum"], maximum);
+        }
+    }
+
+    #[test]
+    fn swipe_rejects_invalid_timing_before_attempting_touch_down() {
+        let input = InputForwarder::new();
+        let mut args = json!({"x1_norm":0, "y1_norm":0, "x2_norm":1, "y2_norm":1});
+        for key in ["duration_ms", "hold_ms"] {
+            for bad in [json!(-1), json!(1.5), json!("220"), json!(true)] {
+                args[key] = bad;
+                assert_eq!(
+                    tool_swipe(&input, &args).unwrap_err(),
+                    format!("field `{key}` must be a non-negative integer")
+                );
+            }
+            args[key] = json!(u64::MAX);
+            assert_eq!(parse_opt_u64(&args, key).unwrap(), Some(u64::MAX));
+        }
+        args["x2_norm"] = json!(1.1);
+        assert!(tool_swipe(&input, &args).unwrap_err().contains("out of"));
+    }
 
     #[test]
     fn mcp_http_endpoint_initializes_lists_tools_and_takes_display_screenshot() {

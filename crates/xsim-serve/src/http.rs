@@ -788,7 +788,6 @@ struct Swipe {
 const INVALID_INPUT: ControlError = ("400 Bad Request", "invalid_input_event");
 const INPUT_UNAVAILABLE: ControlError = ("503 Service Unavailable", "input_unavailable");
 const MAX_PRESS_MS: u64 = 5000;
-const MAX_SWIPE_HOLD_MS: u64 = 3000;
 const SWIPE_HOLD_STEP_MS: u64 = 40;
 const MAX_SWIPE_STEPS: u16 = 60;
 const HID_INTERVAL: Duration = Duration::from_millis(14);
@@ -950,71 +949,86 @@ impl Swipe {
 
     fn send(&self, ctx: &ServeCtx) -> Result<u64, ControlError> {
         let point = coordinates(ctx, self.normalized, self.scale)?;
-        let (x, y) = point(self.from_x, self.from_y)?;
-        let (end_x, end_y) = point(self.to_x, self.to_y)?;
+        let from = point(self.from_x, self.from_y)?;
+        let to = point(self.to_x, self.to_y)?;
         let steps = u32::from(self.steps.unwrap_or(12).clamp(2, MAX_SWIPE_STEPS));
-        let duration =
-            Duration::from_millis(self.duration_ms.unwrap_or(220).clamp(20, MAX_PRESS_MS));
-        let mut total = forward(
-            ctx,
-            InputEvent::TouchDown {
-                x_norm_bp: x,
-                y_norm_bp: y,
-            },
-        )?;
-        let start = Instant::now();
-        for step in 1..=steps {
-            let interpolate = |a: u16, b: u16| {
-                let weighted = u32::from(a) * (steps - step) + u32::from(b) * step;
-                u16::try_from((weighted + steps / 2) / steps).map_err(|_| INVALID_INPUT)
-            };
-            thread::sleep((duration * step / steps).saturating_sub(start.elapsed()));
-            total += forward(
-                ctx,
-                InputEvent::TouchMove {
-                    x_norm_bp: interpolate(x, end_x)?,
-                    y_norm_bp: interpolate(y, end_y)?,
-                },
-            )?;
-        }
-        total += hold_stationary_touch(ctx, end_x, end_y, self.hold_ms.unwrap_or(0))?;
-        Ok(total
-            + forward(
-                ctx,
-                InputEvent::TouchUp {
-                    x_norm_bp: end_x,
-                    y_norm_bp: end_y,
-                },
-            )?)
+        SwipeTiming::new(self.duration_ms, self.hold_ms)
+            .send(&ctx.input, from, to, steps)
+            .map_err(|_| INPUT_UNAVAILABLE)
     }
 }
 
-fn hold_stationary_touch(
-    ctx: &ServeCtx,
-    x_norm_bp: u16,
-    y_norm_bp: u16,
-    hold_ms: u64,
-) -> Result<u64, ControlError> {
-    let clamped = hold_ms.min(MAX_SWIPE_HOLD_MS);
-    let hold_ticks = clamped / SWIPE_HOLD_STEP_MS;
-    if hold_ticks == 0 {
-        thread::sleep(Duration::from_millis(clamped));
-        return Ok(0);
+/// Movement and stationary hold durations shared by HTTP and MCP swipes.
+#[derive(Debug)]
+pub(crate) struct SwipeTiming {
+    duration: Duration,
+    hold: Duration,
+}
+
+impl SwipeTiming {
+    pub(crate) const DEFAULT_MS: u64 = 220;
+    pub(crate) const MIN_MS: u64 = 20;
+    pub(crate) const MAX_MS: u64 = MAX_PRESS_MS;
+    pub(crate) const MAX_HOLD_MS: u64 = 3000;
+
+    pub(crate) fn new(duration_ms: Option<u64>, hold_ms: Option<u64>) -> Self {
+        let ms = duration_ms
+            .unwrap_or(Self::DEFAULT_MS)
+            .clamp(Self::MIN_MS, Self::MAX_MS);
+        Self {
+            duration: Duration::from_millis(ms),
+            hold: Duration::from_millis(hold_ms.unwrap_or(0).min(Self::MAX_HOLD_MS)),
+        }
     }
-    let total_hold = Duration::from_millis(clamped);
-    let count_u32 = u32::try_from(hold_ticks).unwrap_or(u32::MAX);
+
+    pub(crate) fn send(
+        &self,
+        input: &InputForwarder,
+        from: (u16, u16),
+        to: (u16, u16),
+        steps: u32,
+    ) -> Result<u64, String> {
+        let hold_ticks = u32::try_from(self.hold.as_millis() / u128::from(SWIPE_HOLD_STEP_MS))
+            .map_err(|_| "swipe hold overflow".to_owned())?;
+        let mut total = input.forward_event(InputEvent::TouchDown {
+            x_norm_bp: from.0,
+            y_norm_bp: from.1,
+        })?;
+        total += paced_moves(input, from, to, steps, self.duration)?;
+        // Long holds keep the touch active with stationary moves at the endpoint.
+        if hold_ticks > 0 {
+            total += paced_moves(input, to, to, hold_ticks, self.hold)?;
+        } else if !self.hold.is_zero() {
+            thread::sleep(self.hold);
+        }
+        total += input.forward_event(InputEvent::TouchUp {
+            x_norm_bp: to.0,
+            y_norm_bp: to.1,
+        })?;
+        Ok(total)
+    }
+}
+
+fn paced_moves(
+    input: &InputForwarder,
+    (x, y): (u16, u16),
+    (end_x, end_y): (u16, u16),
+    steps: u32,
+    duration: Duration,
+) -> Result<u64, String> {
     let start = Instant::now();
-    let mut sent = 0_u64;
-    for tick in 1..=hold_ticks {
-        let tick_u32 = u32::try_from(tick).unwrap_or(count_u32);
-        thread::sleep((total_hold * tick_u32 / count_u32).saturating_sub(start.elapsed()));
-        sent += forward(
-            ctx,
-            InputEvent::TouchMove {
-                x_norm_bp,
-                y_norm_bp,
-            },
-        )?;
+    let mut sent = 0;
+    for step in 1..=steps {
+        let interpolate = |a: u16, b: u16| {
+            let weighted = u32::from(a) * (steps - step) + u32::from(b) * step;
+            u16::try_from((weighted + steps / 2) / steps)
+                .map_err(|_| "swipe coordinate overflow".to_owned())
+        };
+        thread::sleep((duration * step / steps).saturating_sub(start.elapsed()));
+        sent += input.forward_event(InputEvent::TouchMove {
+            x_norm_bp: interpolate(x, end_x)?,
+            y_norm_bp: interpolate(y, end_y)?,
+        })?;
     }
     Ok(sent)
 }
@@ -1694,6 +1708,15 @@ impl VideoPump {
     ///
     /// A pending keyframe request always bypasses the frame-interval throttle.
     fn next_packet(&mut self, ctx: &ServeCtx) -> Option<Vec<u8>> {
+        // Wait before materializing a SHM slot so throttled frames never copy pixels.
+        let remaining = self.pacer.remaining(Instant::now());
+        if !remaining.is_zero()
+            && !ctx
+                .store
+                .wait_keyframe_after(self.last_kf_gen, remaining.min(WAIT_TICK))
+        {
+            return None;
+        }
         let (frame, force_idr) = ctx.store.wait_next_or_keyframe_into(
             self.display_id,
             self.last_seq,
@@ -1701,21 +1724,12 @@ impl VideoPump {
             WAIT_TICK,
             &mut self.shm_reader,
         )?;
-        let now = Instant::now();
-        let remaining = self.pacer.remaining(now);
-        if !force_idr && !remaining.is_zero() {
-            // Too early for the target fps: sleep out the interval (waking on a keyframe request),
-            // then re-fetch so the newest frame is encoded instead of a stale one.
-            drop(frame);
-            let _kf = ctx.store.wait_keyframe_after(self.last_kf_gen, remaining);
-            return None;
-        }
         let view = frame.as_view();
         self.last_seq = view.seq;
         if force_idr {
             self.last_kf_gen = ctx.store.keyframe_gen();
         }
-        self.pacer.mark_emitted(now);
+        self.pacer.mark_emitted(Instant::now());
         encode_xsf0_packet(
             view,
             self.codec,
@@ -2073,6 +2087,98 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    fn video_ctx(tag: &str) -> io::Result<(ServeCtx, PathBuf)> {
+        let ctx = ServeCtx {
+            store: Arc::default(),
+            input: Arc::default(),
+            a11y: None,
+            audio: None,
+            webinspector: None,
+            net_proxy: None,
+            shutdown: Arc::default(),
+            ffmpeg_bin: Arc::from(Path::new("unused")),
+            control: None,
+            options: ServeOptions::default(),
+            http_addr: None,
+        };
+        let path = PathBuf::from(format!("/tmp/xsim-pump-{tag}-{}.shm", std::process::id()));
+        std::fs::File::create_new(&path)?.write_all(&[0x7f; 64 * 64 * 4])?;
+        ctx.store.publish_shm_slot(
+            crate::frame_store::ShmSlotMeta {
+                shm_path: path.clone(),
+                shm_gen: 1,
+                offset: 0,
+                payload_len: 64 * 64 * 4,
+                seq: 7,
+                width: 64,
+                height: 64,
+                bytes_per_row: 256,
+                pixel_format: crate::ingest::XSIM_FRAME_BGRA,
+                received_at: Instant::now(),
+            },
+            0,
+        );
+        Ok((ctx, path))
+    }
+
+    #[test]
+    fn paced_video_skips_shm_until_due_and_bounds_the_wait() -> io::Result<()> {
+        let (ctx, path) = video_ctx("paced")?;
+        let mut pump = VideoPump::new(VideoCodec::Mjpeg, 0, 1, &ctx);
+        let empty = pump.shm_reader.scratch_ptr();
+        pump.pacer.mark_emitted(Instant::now());
+        assert!(pump.next_packet(&ctx).is_none());
+        assert!(!pump.pacer.remaining(Instant::now()).is_zero());
+        assert_eq!(pump.shm_reader.maps_opened(), 0);
+        assert_eq!(pump.shm_reader.scratch_ptr(), empty);
+        assert_eq!(pump.last_seq, 0);
+
+        pump.pacer = FramePacer::new(1, Instant::now());
+        assert!(pump.next_packet(&ctx).is_some());
+        assert_eq!(pump.shm_reader.maps_opened(), 1);
+        assert_ne!(pump.shm_reader.scratch_ptr(), empty);
+        assert_eq!(pump.last_seq, 7);
+        std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn idr_wakes_paced_video_in_the_same_call_and_can_reuse_a_static_frame() -> io::Result<()> {
+        let (ctx, path) = video_ctx("idr")?;
+        let mut pump = VideoPump::new(VideoCodec::AvccH264, 0, 1, &ctx);
+        pump.pacer.mark_emitted(Instant::now());
+        let store = Arc::clone(&ctx.store);
+        let request = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            store.request_keyframe()
+        });
+        let start = Instant::now();
+        assert!(pump.next_packet(&ctx).is_some());
+        assert!(start.elapsed() < WAIT_TICK);
+        assert_eq!(pump.last_kf_gen, request.join().unwrap());
+        assert_eq!(pump.last_seq, 7);
+        assert_eq!(pump.shm_reader.maps_opened(), 1);
+
+        let generation = ctx.store.request_keyframe();
+        assert!(pump.next_packet(&ctx).is_some());
+        assert_eq!(pump.last_kf_gen, generation);
+        assert_eq!(pump.last_seq, 7);
+        std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn swipe_timing_defaults_and_clamps_before_scheduling() {
+        for (duration, hold, expected_ms, expected_hold) in [
+            (None, None, 220, 0),
+            (Some(0), Some(0), 20, 0),
+            (Some(250), Some(41), 250, 41),
+            (Some(u64::MAX), Some(u64::MAX), 5000, 3000),
+        ] {
+            let timing = SwipeTiming::new(duration, hold);
+            assert_eq!(timing.duration, Duration::from_millis(expected_ms));
+            assert_eq!(timing.hold, Duration::from_millis(expected_hold));
+        }
+    }
 
     fn mock_ctrl(tag: &str, body: &str) -> (SimctlControlConfig, PathBuf) {
         let root = PathBuf::from(format!("/tmp/xsim-serve-http-{tag}-{}", std::process::id()));

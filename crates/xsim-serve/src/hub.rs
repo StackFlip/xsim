@@ -208,10 +208,10 @@ button{cursor:pointer}button.pri{background:var(--acc);border-color:var(--acc);c
 <div><div style="font-size:12px;color:var(--muted);margin-bottom:6px">Devices</div><div id="devs" style="display:flex;flex-direction:column;gap:6px"></div></div>
 <div><div style="font-size:12px;color:var(--muted);margin-bottom:6px">Display</div><select id="disp" style="width:100%"><option value="0">Display 0 (Primary)</option></select></div>
 <div class="row">
-<button onclick="sendBtn(1)">Home</button><button onclick="sendBtn(2)">Lock</button>
-<button onclick="sendCtrl('/control/orientation',{orientation:'portrait'})">Portrait</button>
-<button onclick="sendCtrl('/control/orientation',{orientation:'landscape_left'})">Landscape</button>
-<button onclick="sendCtrl('/control/shake',{})">Shake</button>
+<button onclick="sendBtn(0)">Home</button><button onclick="sendBtn(1)">Lock</button>
+<button onclick="post('/control/orientation', 'portrait')">Portrait</button>
+<button onclick="post('/control/orientation', 'landscape-left')">Landscape</button>
+<button onclick="post('/control/shake', '')">Shake</button>
 <button onclick="snap()">Screenshot</button>
 </div>
 <div class="row"><audio id="aud" controls style="width:100%"></audio></div>
@@ -287,14 +287,16 @@ async function refreshDisplays() {
     sel.onchange = () => { displayId = Number(sel.value || 0); reconnectStream(); };
   } catch(_) {}
 }
+function post(path, body, contentType = 'text/plain; charset=utf-8') {
+  return fetch(qUrl(path), {method:'POST', headers:{'Content-Type':contentType, ...authHeaders()}, body});
+}
 function packInput(tag, meta, a, b) {
   const buf = new Uint8Array(6);
   buf[0] = tag; buf[1] = meta;
   buf[2] = (a >> 8) & 255; buf[3] = a & 255;
   buf[4] = (b >> 8) & 255; buf[5] = b & 255;
   if (ws && ws.readyState === 1) { ws.send(buf); return; }
-  const kind = tag === 1 ? 'touch_down' : tag === 2 ? 'touch_move' : tag === 3 ? 'touch_up' : 'home';
-  fetch(qUrl('/input'), {method:'POST',headers:{'Content-Type':'application/json',...authHeaders()},body:JSON.stringify({kind,x_norm:a/10000,y_norm:b/10000})});
+  return post('/input', buf, 'application/octet-stream');
 }
 const img = document.getElementById('mjpeg');
 let down = false;
@@ -307,15 +309,19 @@ function normCoords(e) {
 img.onpointerdown = e => { down = true; img.setPointerCapture(e.pointerId); const [x,y] = normCoords(e); packInput(1,0,x,y); };
 img.onpointermove = e => { if (!down) return; const [x,y] = normCoords(e); packInput(2,0,x,y); };
 img.onpointerup = e => { if (!down) return; down = false; const [x,y] = normCoords(e); packInput(3,0,x,y); };
-function sendBtn(code) { packInput(10, 0, code, 0); }
-function sendCtrl(p, body) { fetch(qUrl(p), {method:'POST',headers:{'Content-Type':'application/json',...authHeaders()},body:JSON.stringify(body)}); }
+function sendBtn(code) { return packInput(10, 0, code, 0); }
 function snap() { window.open(qUrl('/screenshot.png?display_id=' + displayId), '_blank'); }
-async function pushClip() { await sendCtrl('/clipboard', {text: document.getElementById('clip').value}); }
-async function pullClip() { const r = await fetch(qUrl('/clipboard'), {headers:authHeaders()}); if(r.ok){ const j = await r.json(); document.getElementById('clip').value = j.text || ''; } }
-function sendText() {
-  const s = document.getElementById('txt').value;
-  for (const ch of s) { const u = ch.toUpperCase().charCodeAt(0); if (u >= 65 && u <= 90) { const hid = 4 + (u - 65); packInput(5,1,hid,0); packInput(5,0,hid,0); } }
-  document.getElementById('txt').value = '';
+function pushClip() { return post('/clipboard', document.getElementById('clip').value); }
+async function pullClip() {
+  const r = await fetch(qUrl('/clipboard'), {headers:authHeaders()});
+  if (r.ok) document.getElementById('clip').value = await r.text();
+}
+async function sendText() {
+  const field = document.getElementById('txt');
+  const s = field.value;
+  if (!s) return;
+  const r = await post('/input', JSON.stringify({type:'text', text:s}), 'application/json');
+  if (r.ok && field.value === s) field.value = '';
 }
 refreshAll();
 </script></body></html>
@@ -325,6 +331,39 @@ refreshAll();
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn hub_buttons_and_pointer_fallback_use_binary_input_frames() {
+        for (label, button) in [
+            ("Home", crate::HardwareButton::Home),
+            ("Lock", crate::HardwareButton::Lock),
+        ] {
+            assert!(HUB_HTML.contains(&format!(r#"onclick="sendBtn({})">{label}"#, button.code())));
+        }
+        for fragment in [
+            "packInput(10, 0, code, 0)",
+            "new Uint8Array(6)",
+            "ws.send(buf)",
+            "post('/input', buf, 'application/octet-stream')",
+        ] {
+            assert!(HUB_HTML.contains(fragment), "{fragment}");
+        }
+    }
+
+    #[test]
+    fn hub_posts_plain_text_controls_and_delegates_typing_to_json_input() {
+        for fragment in [
+            "contentType = 'text/plain; charset=utf-8'",
+            "post('/control/orientation', 'portrait')",
+            "post('/control/orientation', 'landscape-left')",
+            "post('/clipboard', document.getElementById('clip').value)",
+            "document.getElementById('clip').value = await r.text()",
+            "post('/input', JSON.stringify({type:'text', text:s}), 'application/json')",
+        ] {
+            assert!(HUB_HTML.contains(fragment), "{fragment}");
+        }
+        assert!(!HUB_HTML.contains("packInput(5,"));
+    }
 
     #[test]
     fn discovers_fleet_devices_and_merges_self_entry() {
