@@ -35,10 +35,10 @@ struct OrientationSettleConfig {
 }
 
 const DEFAULT_ORIENTATION_SETTLE: OrientationSettleConfig = OrientationSettleConfig {
-    poll_interval: Duration::from_millis(80),
-    stable_polls: 4,
-    min_wait_no_frames: Duration::from_millis(500),
-    max_wait: Duration::from_millis(3500),
+    poll_interval: Duration::from_millis(100),
+    stable_polls: 10,
+    min_wait_no_frames: Duration::from_millis(1200),
+    max_wait: Duration::from_millis(6000),
 };
 
 pub(crate) fn exec_pbcopy(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
@@ -1000,22 +1000,26 @@ mod tests {
     #[test]
     fn orientation_settle_waits_for_burst_then_quiescence() {
         let before = health_sample(100, "portrait");
-        let sequence = [120_u64, 150, 180, 180, 180, 180, 180];
+        // Covers an initial burst (120->146), a 600ms mid-rotation pause (6 flat reads),
+        // a second relayout burst (170->204), and 10 stable quiescence polls at 204.
+        let sequence = [120_u64, 146, 146, 146, 146, 146, 146, 146, 170, 204];
         let mut idx = 0usize;
         let mut sleeps = 0usize;
+        let mut last_seen = 0_u64;
         wait_for_orientation_quiescence_with(
             Some(&before),
             "landscape-left",
             DEFAULT_ORIENTATION_SETTLE,
             || {
-                let frames = sequence.get(idx).copied().unwrap_or(180);
+                let frames = sequence.get(idx).copied().unwrap_or(204);
                 idx = idx.saturating_add(1);
+                last_seen = frames;
                 Some(health_sample(frames, "portrait"))
             },
             |_| sleeps = sleeps.saturating_add(1),
         );
-        // Polls: first=120, then 150(s1), 180(s2), 180(s3), 180(s4), 180(s5), 180(s6, stable=4).
-        assert_eq!(sleeps, 6);
+        assert_eq!(last_seen, 204);
+        assert_eq!(sleeps, 19);
     }
 
     #[test]
@@ -1029,8 +1033,8 @@ mod tests {
             || Some(health_sample(200, "portrait")),
             |_| sleeps = sleeps.saturating_add(1),
         );
-        // 80ms * 7 = 560ms >= 500ms and stable_polls=7 >= 4.
-        assert_eq!(sleeps, 7);
+        // 100ms * 12 = 1200ms >= min_wait_no_frames (1200ms) and stable_polls=12 >= 10.
+        assert_eq!(sleeps, 12);
     }
 
     #[test]
