@@ -13,8 +13,12 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import zlib
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from io import BytesIO
 from pathlib import Path
 from unittest import mock
 
@@ -106,6 +110,338 @@ def _make_test_catalog(src_dir: Path) -> tuple[str, str]:
     (src_dir / "entitlements.bin").write_bytes(ent_bytes)
     (src_dir / "server.v2.tsv").write_text(tsv)
     return hashlib.sha256(tsv.encode()).hexdigest(), ent_sha
+
+
+class RuntimeIndexTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.rr = self.base / "RuntimeRoot"
+        self.rr.mkdir()
+        self.tsv = self.base / "server.v2.tsv"
+        self.tsv.write_text(f"XSIM_CATALOG_V2\t{'a' * 64}\t{'b' * 64}\n")
+        self.ino = self.base / "ino-index.bin"
+        self.ro = self.base / "ro-hash-index.bin"
+
+    def add_row(self, data: bytes, offset: int, size: int, *, wrong_slice: bool = False) -> None:
+        img = hashlib.sha256(data).hexdigest()
+        digest = "0" * 64 if wrong_slice else hashlib.sha256(data[offset : offset + size]).hexdigest()
+        with self.tsv.open("a") as fh:
+            fh.write(f"{img}\t{digest}\t{len(data)}\t{offset}\t{size}\t0\n")
+
+    def test_single_pass_overlapping_and_empty_slices(self) -> None:
+        data = bytes(range(256)) * 2400
+        chunk = 256 * 1024
+        spans = [(0, len(data)), (chunk - 5, 22), (10, 2 * chunk), (0, 1), (len(data), 0), (10, 2 * chunk)]
+        path = self.rr / "fat"
+        stream = BytesIO(data)
+        with (
+            mock.patch.object(Path, "open", return_value=stream) as opened,
+            mock.patch.object(stream, "seek", side_effect=AssertionError("second pass")),
+            mock.patch.object(stream, "read", wraps=stream.read) as read,
+        ):
+            image, slices = prepare_runtime._hash_file_full_and_slices(path, spans, file_size=len(data))
+        opened.assert_called_once_with("rb")
+        self.assertTrue(read.called)
+        for call in read.call_args_list:
+            self.assertEqual(call.args, (chunk,))
+        self.assertEqual(image, hashlib.sha256(data).digest())
+        self.assertEqual(slices, {(o, n): hashlib.sha256(data[o : o + n]).digest() for o, n in spans})
+        path.write_bytes(b"")
+        empty = hashlib.sha256(b"").digest()
+        self.assertEqual(prepare_runtime._hash_file_full_and_slice(path, 0, 0, file_size=0), (empty, empty))
+
+    def test_slice_bounds_and_truncation(self) -> None:
+        path = self.rr / "fat"
+        path.write_bytes(b"abcd")
+        for off, size in ((-1, 1), (2, -1), (5, 0), (2, 3)):
+            with self.subTest(off=off, size=size), self.assertRaises((ValueError, OSError)):
+                prepare_runtime._hash_file_full_and_slice(path, off, size, file_size=4)
+        for off, size in ((0, 5), (1, 1), (2, 3)):
+            with self.subTest(off=off, size=size), self.assertRaisesRegex(OSError, "Unexpected EOF"):
+                prepare_runtime._hash_file_full_and_slice(path, off, size, file_size=5)
+
+    def test_fused_matches_standalone_and_reads_each_candidate_once(self) -> None:
+        folder = self.rr / "usr/bin"
+        folder.mkdir(parents=True)
+        thin = _make_trampoline_macho(b"a" * 16)
+        fat = struct.pack(">7I", 0xCAFEBABE, 1, 0x01000007, 3, 4096, len(thin), 12).ljust(4096, b"\0") + thin
+        other = b"x" * len(fat)
+        (folder / "thin").write_bytes(thin)
+        (folder / "fat").write_bytes(fat)
+        (folder / "other").write_bytes(other)
+        (folder / "ignored").write_bytes(b"short")
+        (self.rr / "alias").symlink_to("usr/bin")
+        (self.rr / "link").symlink_to("usr/bin/fat")
+        (self.rr / "hard").hardlink_to(folder / "fat")
+        self.add_row(thin, 0, len(thin))
+        self.add_row(fat, 0, 8)
+        self.add_row(other, 7, 200)
+        self.add_row(fat, 4096, len(thin))
+        expected_ino = prepare_runtime.build_runtime_ino_index(self.rr, self.ino)
+        expected_ro = prepare_runtime.build_ro_hash_index(self.rr, self.tsv, self.ro)
+        expected = self.ino.read_bytes(), self.ro.read_bytes()
+        self.assertEqual(expected_ino["entry_count"], 10)
+        self.assertEqual(expected_ro["record_count"], 4)
+        rows = list(struct.iter_unpack("<QqqqqqQQ32s32s", expected[1][64:]))
+        self.assertCountEqual([r[6:8] for r in rows], [(0, len(thin)), (7, 200), (4096, len(thin)), (4096, len(thin))])
+        with (
+            mock.patch.object(os, "scandir", wraps=os.scandir) as scan,
+            mock.patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened,
+        ):
+            info = prepare_runtime.build_runtime_indexes(
+                self.rr, self.tsv, self.ino, self.ro, force=True, max_workers=2
+            )
+        self.assertEqual(scan.call_count, 3)
+        candidates = [c.args[0] for c in opened.call_args_list if c.args[0].is_relative_to(self.rr)]
+        self.assertCountEqual([p.stat().st_ino for p in candidates], list({r[0] for r in rows}))
+        self.assertEqual(info, (expected_ino, expected_ro))
+        self.assertEqual((self.ino.read_bytes(), self.ro.read_bytes()), expected)
+        for path in (self.ino, self.ro):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o444)
+
+    def test_mismatches_and_unrelated_invalid_slice(self) -> None:
+        (self.rr / "exe").write_bytes(b"test")
+        self.add_row(b"xxxx", 1, 2)
+        self.add_row(b"yyyy", 0, 5)
+        self.assertEqual(prepare_runtime.build_ro_hash_index(self.rr, self.tsv, self.ro)["record_count"], 0)
+        self.add_row(b"test", 0, 4)
+        self.add_row(b"test", 1, 2, wrong_slice=True)
+        info = prepare_runtime.build_ro_hash_index(self.rr, self.tsv, self.ro, force=True)
+        self.assertEqual(info["record_count"], 0)
+        self.add_row(b"test", 2, 3)
+        with self.assertRaises(OSError):
+            prepare_runtime.build_runtime_indexes(self.rr, self.tsv, self.ino, self.ro, force=True)
+        self.assertFalse(self.ino.exists())
+        self.assertEqual(common.sha256_file(self.ro), info["sha256"])
+
+    def test_parallel_hashes_are_bounded_and_deterministic(self) -> None:
+        args = self.rr, self.tsv, self.ino, self.ro
+        for i in range(40):
+            data = bytes([i]) * 16
+            (self.rr / str(i)).write_bytes(data)
+            self.add_row(data, i % 8, 8)
+        expected = prepare_runtime.build_runtime_indexes(*args, max_workers=1)
+        original = self.ro.read_bytes()
+        rendezvous = threading.Barrier(2, timeout=5)
+        hash_file = prepare_runtime._hash_file_full_and_slices
+
+        def hash_together(path: Path, spans: set[tuple[int, int]], *, file_size: int):
+            rendezvous.wait()
+            return hash_file(path, spans, file_size=file_size)
+
+        with mock.patch.object(prepare_runtime, "_hash_file_full_and_slices", side_effect=hash_together):
+            self.assertEqual(prepare_runtime.build_runtime_indexes(*args, max_workers=2, force=True), expected)
+        self.assertEqual(self.ro.read_bytes(), original)
+        with mock.patch.object(prepare_runtime, "ThreadPoolExecutor", wraps=ThreadPoolExecutor) as executor:
+            self.assertEqual(prepare_runtime.build_runtime_indexes(*args, max_workers=32, force=True), expected)
+        executor.assert_called_once_with(max_workers=8)
+
+    def test_read_only_catalog_mode_restored_on_publish_error(self) -> None:
+        catalog = self.base / "catalog"
+        catalog.mkdir()
+        catalog.chmod(0o555)
+        self.addCleanup(catalog.chmod, 0o755)
+        with (
+            mock.patch.object(os, "replace", side_effect=OSError("publish failed")),
+            self.assertRaisesRegex(OSError, "publish failed"),
+        ):
+            prepare_runtime.build_runtime_indexes(self.rr, self.tsv, self.ino, catalog / self.ro.name)
+        self.assertEqual(stat.S_IMODE(catalog.stat().st_mode), 0o555)
+        self.assertFalse((catalog / self.ro.name).exists())
+
+    def test_cache_combinations_and_force(self) -> None:
+        (self.rr / "exe").write_bytes(b"abcd")
+        self.add_row(b"abcd", 0, 4)
+        args = self.rr, self.tsv, self.ino, self.ro
+        expected = prepare_runtime.build_runtime_indexes(*args)
+        for ino_hit, ro_hit, force in (
+            (True, True, False),
+            (False, True, False),
+            (True, False, False),
+            (False, False, False),
+            (True, True, True),
+        ):
+            if not ino_hit:
+                self.ino.unlink()
+            if not ro_hit:
+                self.ro.unlink()
+            with (
+                self.subTest(ino_hit=ino_hit, ro_hit=ro_hit, force=force),
+                mock.patch.object(os, "scandir", wraps=os.scandir) as scan,
+                mock.patch.object(os, "replace", wraps=os.replace) as replace,
+                mock.patch.object(
+                    prepare_runtime, "_hash_file_full_and_slices", wraps=prepare_runtime._hash_file_full_and_slices
+                ) as hash_file,
+            ):
+                self.assertEqual(prepare_runtime.build_runtime_indexes(*args, force=force), expected)
+                self.assertEqual(scan.call_count, int(force or not (ino_hit and ro_hit)))
+                self.assertEqual(hash_file.call_count, int(force or not ro_hit))
+                writes = [path for path, hit in ((self.ino, ino_hit), (self.ro, ro_hit)) if force or not hit]
+                self.assertCountEqual([call.args[1] for call in replace.call_args_list], writes)
+
+    def test_cache_header_validation(self) -> None:
+        args = self.rr, self.tsv, self.ino, self.ro
+        prepare_runtime.build_runtime_indexes(*args)
+        self.ino.chmod(0o644)
+        self.ino.write_bytes(b"short")
+        self.tsv.write_text(f"XSIM_CATALOG_V1\t{'c' * 64}\n")
+        prepare_runtime.build_runtime_indexes(*args)
+        self.assertEqual(self.ino.read_bytes()[:8], b"XSIMINO1")
+        self.assertEqual(self.ro.read_bytes()[16:48], bytes.fromhex("c" * 64))
+        self.tsv.write_text("bad header\n")
+        with self.assertRaisesRegex(ValueError, "Invalid catalog"):
+            prepare_runtime.build_runtime_indexes(*args)
+
+
+class ParallelPreparationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.rr = self.base / "RuntimeRoot"
+        self.bridges = self.base / "bridges"
+
+    def build_bridges(self) -> dict[str, object]:
+        return prepare_runtime._build_bridges(
+            runtime_root=self.rr,
+            sysroot_dir=self.base,
+            sim_system_dir=self.base,
+            bridges_dir=self.bridges,
+            runtime_version="26.4",
+        )
+
+    def test_bridge_order_overlap_and_failure(self) -> None:
+        self.bridges.mkdir()
+        (self.bridges / "stale").touch()
+        ready = threading.Event()
+
+        def runtime_pair(**kwargs: object) -> dict[str, object]:
+            self.assertFalse(kwargs["clean_dir"])
+            self.assertFalse((self.bridges / "stale").exists())
+            self.assertTrue(ready.wait(timeout=5))
+            return {"libsystem_sim_kernel": {}, "XsimBootstrapSpawn": {}}
+
+        def power(path: Path) -> dict[str, str]:
+            self.assertEqual(path, self.bridges / "iokit-power-bridge")
+            ready.set()
+            return {"path": str(path)}
+
+        self.enterContext(mock.patch.object(prepare_runtime, "build_per_runtime_bridges", side_effect=runtime_pair))
+        self.enterContext(mock.patch.object(prepare_runtime, "compile_iokit_power_bridge", side_effect=power))
+        for name in ("spawn_stdio", "audio_host", "a11y_host", "webinspector", "xcuitest", "net_proxy", "indigo_input"):
+            self.enterContext(mock.patch.object(prepare_runtime, f"compile_{name}_bridge", return_value={}))
+        appctl = self.enterContext(mock.patch.object(prepare_runtime, "compile_appctl_bridge", return_value=None))
+        keys = [
+            "libsystem_sim_kernel",
+            "XsimBootstrapSpawn",
+            "iokit_power_bridge",
+            "spawn_stdio_sim",
+            "audio_host_sim",
+            "a11y_host_sim",
+            "webinspector_sim",
+            "xcuitest_bridge",
+            "net_proxy_sim",
+            "indigo_input_bridge",
+        ]
+        self.assertEqual(list(self.build_bridges()), keys)
+        appctl.assert_called_once_with(self.bridges / "xsim-appctl", runtime_version="26.4")
+        appctl.return_value = {"sha256": "ok"}
+        self.assertEqual(list(self.build_bridges()), [*keys, "appctl"])
+        appctl.side_effect = RuntimeError("compile failed")
+        with self.assertRaisesRegex(RuntimeError, "compile failed"):
+            self.build_bridges()
+
+    def test_concurrent_compilers_stage_isolated_outputs_and_preserve_previous_file(self) -> None:
+        self.bridges.mkdir()
+        outputs = [self.bridges / "same.one", self.bridges / "same.two"]
+        for path in outputs:
+            path.write_bytes(b"previous")
+        staged: set[Path] = set()
+        both = threading.Barrier(2, timeout=5)
+
+        def compile_cmd(argv: list[str], *, check: bool) -> None:
+            out = Path(argv[argv.index("-o") + 1])
+            out.write_bytes(b"compiled")
+            if "-c" in argv:
+                return
+            staged.add(out.parent)
+            both.wait()
+            self.assertEqual((self.bridges / out.name).read_bytes(), b"previous")
+            if out.name == "same.two":
+                raise RuntimeError("link failed")
+
+        with (
+            mock.patch.object(prepare_runtime, "find_llvm_tool", return_value="fake"),
+            mock.patch.object(subprocess, "run", side_effect=compile_cmd),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            first, second = [pool.submit(prepare_runtime.compile_spawn_stdio_bridge, path) for path in outputs]
+            self.assertEqual(first.result()["path"], str(outputs[0]))
+            with self.assertRaisesRegex(RuntimeError, "link failed"):
+                second.result()
+        self.assertEqual(len(staged), 2)
+        self.assertCountEqual(self.bridges.iterdir(), outputs)
+        self.assertEqual(outputs[0].read_bytes(), b"compiled")
+        self.assertEqual(stat.S_IMODE(outputs[0].stat().st_mode), 0o555)
+        self.assertEqual(outputs[1].read_bytes(), b"previous")
+
+    def test_dyld_build_overlaps_host_after_extraction_and_joins_before_manifest(self) -> None:
+        version = self.rr / "System/Library/CoreServices/SystemVersion.plist"
+        version.parent.mkdir(parents=True)
+        version.write_bytes(plistlib.dumps({"ProductVersion": "26.4"}))
+        (self.rr / "sbin").mkdir()
+        (self.rr / "sbin/launchd_sim").touch()
+        for name in prepare_runtime.DYLD_SIM_RESOURCES_FILES:
+            (self.base / name).touch()
+        out = self.base / "out"
+        manifest = out / "prepared-manifest.json"
+        extracted = threading.Event()
+        started = threading.Event()
+        host_done = threading.Event()
+
+        def extract(*args: object) -> dict[str, str]:
+            self.assertFalse(started.is_set())
+            extracted.set()
+            return {"sysroot": "sys", "sim_system": "sim", "image_id": "id"}
+
+        def cache(**kwargs: object) -> dict[str, str]:
+            self.assertTrue(extracted.is_set())
+            started.set()
+            self.assertTrue(host_done.wait(timeout=5))
+            self.assertFalse(manifest.exists())
+            if kwargs["force"]:
+                raise RuntimeError("dyld failed")
+            return {"path": "cache"}
+
+        def overlay(**kwargs: object) -> dict[str, object]:
+            self.assertTrue(started.wait(timeout=5))
+            host_done.set()
+            return {}
+
+        with (
+            mock.patch.object(subprocess, "run", side_effect=AssertionError("unexpected command")),
+            mock.patch.object(prepare_runtime, "check_disk_floor"),
+            mock.patch.object(prepare_runtime, "verify_coresim_root", return_value={}),
+            mock.patch.object(prepare_runtime, "extract_toolchain_from_image", side_effect=extract),
+            mock.patch.object(prepare_runtime, "build_dyld_sim_shared_cache", side_effect=cache),
+            mock.patch.object(prepare_runtime, "_build_bridges", return_value={}),
+            mock.patch.object(prepare_runtime, "verify_and_install_catalog_v2", return_value={"catalog_path": "tsv"}),
+            mock.patch.object(prepare_runtime, "build_runtime_indexes", return_value=({}, {"sha256": "sha"})),
+            mock.patch.object(prepare_runtime, "build_overlay", side_effect=overlay),
+        ):
+            prepare = partial(
+                prepare_runtime.prepare_runtime,
+                out_dir=out,
+                runtime_root=self.rr,
+                coresim_root=self.base,
+                catalog_dir=self.base,
+            )
+            prepare(build_dyld_cache=True)
+            self.assertEqual(json.loads(manifest.read_text())["dyld_cache"], {"path": "cache"})
+            manifest.unlink()
+            for event in (started, extracted, host_done):
+                event.clear()
+            with self.assertRaisesRegex(RuntimeError, "dyld failed"):
+                prepare(rebuild_dyld_cache=True)
+            self.assertFalse(manifest.exists())
 
 
 class RuntimeUnitTests(unittest.TestCase):

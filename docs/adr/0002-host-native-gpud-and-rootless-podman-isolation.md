@@ -45,7 +45,7 @@ passthrough — and without maintaining a bespoke `userns`/`bwrap` sandbox runti
    DNS, passing shared-memory handles via `memfd` and `SCM_RIGHTS`.
 6. **8-fork upstream model:** StackFlip maintains all 7 modified Darling forks
    (`darling`, `darlingserver`, `darling-xnu`, `darling-dyld`, `darling-libkqueue`,
-   `darling-libplatform`, `darling-libpthread`) plus `apfs-fuse` under `/home/sal/dev/stackflip/`.
+   `darling-libplatform`, `darling-libpthread`) plus `apfs-fuse` in sibling StackFlip fork repositories.
    `darling/.gitmodules` uses relative URLs for those 6 modified submodules and points
    the ~143 unmodified submodules to `https://github.com/darlinghq/<repo>.git`.
 

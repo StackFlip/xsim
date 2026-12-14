@@ -15,9 +15,10 @@ import struct
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 RUNTIME_DIR = Path(__file__).resolve().parent
 REPO_ROOT = RUNTIME_DIR.parent
@@ -261,54 +262,69 @@ def verify_and_install_catalog_v2(catalog_dir: Path, out_catalog_dir: Path) -> d
     }
 
 
-def build_runtime_ino_index(
-    runtime_root: Path,
-    out_path: Path,
-    *,
-    force: bool = False,
-) -> dict[str, object]:
-    """Build or reuse sorted binary inode->relative-path index (`XSIMINO1`) for `RuntimeRoot`."""
-    runtime_root = Path(runtime_root).resolve()
-    out_path = Path(out_path)
-    root_ino = runtime_root.stat().st_ino
+_MAX_WORKERS = 8
+_HASH_WORKERS = min(_MAX_WORKERS, os.cpu_count() or 4)
+_HASH_CHUNK_BYTES = 256 * 1024
+_PENDING_PER_WORKER = 2
+_Slice = tuple[int, int]
+_ImageRecords = dict[bytes, tuple[bytes, int, int]]
+_InoEntries = list[tuple[int, bytes]]
+_HashRow = tuple[int, int, int, int, int, int, int, int, bytes, bytes]
+
+
+class _Candidates(NamedTuple):
+    by_image: _ImageRecords
+    spans: set[_Slice]
+
+
+def _cached_ino_index(out_path: Path, root_ino: int) -> dict[str, object] | None:
+    if not out_path.is_file():
+        return None
+    header = struct.Struct(INO_INDEX_HEADER_FMT)
+    try:
+        with out_path.open("rb") as fh:
+            magic, version, reserved, cached_root, count, strings = header.unpack(fh.read(header.size))
+        expected = header.size + count * struct.calcsize(INO_INDEX_RECORD_FMT) + strings
+        if (
+            (magic, version, reserved) == (INO_INDEX_MAGIC, 1, 0)
+            and cached_root == root_ino
+            and out_path.stat().st_size == expected
+        ):
+            return {"path": str(out_path), "root_ino": root_ino, "entry_count": count, "size_bytes": expected}
+    except (OSError, struct.error):
+        pass
+    return None
+
+
+def _cached_ro_index(out_path: Path, root_ino: int, generation: bytes) -> dict[str, object] | None:
+    if not out_path.is_file():
+        return None
+    header = struct.Struct(RO_HASH_INDEX_HEADER_FMT)
+    try:
+        with out_path.open("rb") as fh:
+            magic, version, reserved, cached_gen, cached_root, count = header.unpack(fh.read(header.size))
+        expected = header.size + count * struct.calcsize(RO_HASH_INDEX_RECORD_FMT)
+        if (
+            (magic, version, reserved) == (RO_HASH_INDEX_MAGIC, 1, 0)
+            and cached_gen == generation
+            and cached_root == root_ino
+            and out_path.stat().st_size == expected
+        ):
+            return {
+                "path": str(out_path),
+                "sha256": sha256_file(out_path),
+                "record_count": count,
+                "size_bytes": expected,
+            }
+    except (OSError, struct.error):
+        pass
+    return None
+
+
+def _write_ino_index(out_path: Path, root_ino: int, entries: _InoEntries) -> dict[str, object]:
     header_struct = struct.Struct(INO_INDEX_HEADER_FMT)
     rec_struct = struct.Struct(INO_INDEX_RECORD_FMT)
-
-    if not force and out_path.is_file():
-        try:
-            with out_path.open("rb") as fh:
-                hdr_bytes = fh.read(header_struct.size)
-            if len(hdr_bytes) == header_struct.size:
-                magic, version, reserved, cached_root_ino, count, strings_bytes = header_struct.unpack(hdr_bytes)
-                expected_bytes = header_struct.size + count * rec_struct.size + strings_bytes
-                if (
-                    magic == INO_INDEX_MAGIC
-                    and version == 1
-                    and reserved == 0
-                    and cached_root_ino == root_ino
-                    and out_path.stat().st_size == expected_bytes
-                ):
-                    return {
-                        "path": str(out_path),
-                        "root_ino": root_ino,
-                        "entry_count": count,
-                        "size_bytes": expected_bytes,
-                    }
-        except OSError:
-            pass
-
-    entries: list[tuple[int, bytes]] = [(root_ino, b"")]
-    stack: list[tuple[bytes, bytes]] = [(os.fsencode(runtime_root), b"")]
-    while stack:
-        dir_path, rel_prefix = stack.pop()
-        with os.scandir(dir_path) as it:
-            for item in it:
-                rel = item.name if not rel_prefix else rel_prefix + b"/" + item.name
-                entries.append((item.inode(), rel))
-                if item.is_dir(follow_symlinks=False):
-                    stack.append((item.path, rel))
-
-    entries.sort(key=lambda pair: (pair[0], pair[1]))
+    entries.sort()
     count = len(entries)
     rec_buf = bytearray(count * rec_struct.size)
     str_parts: list[bytes] = []
@@ -340,147 +356,9 @@ def build_runtime_ino_index(
     }
 
 
-def _hash_file_full_and_slice(
-    path: Path,
-    slice_offset: int,
-    slice_size: int,
-    *,
-    file_size: int,
-) -> tuple[bytes, bytes]:
-    img_hasher = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(262144):
-            img_hasher.update(chunk)
-        img_digest = img_hasher.digest()
-        if slice_offset == 0 and slice_size == file_size:
-            return img_digest, img_digest
-        slice_hasher = hashlib.sha256()
-        fh.seek(slice_offset)
-        remaining = slice_size
-        while remaining > 0:
-            block = fh.read(min(262144, remaining))
-            if not block:
-                raise OSError(f"Unexpected EOF hashing slice of {path}")
-            slice_hasher.update(block)
-            remaining -= len(block)
-        return img_digest, slice_hasher.digest()
-
-
-def build_ro_hash_index(
-    runtime_root: Path,
-    catalog_tsv: Path,
-    out_path: Path,
-    *,
-    force: bool = False,
-) -> dict[str, object]:
-    """Build or reuse pinned binary RO executable SHA-256 index (`XSIMROH1`) for `SignatureCatalog`."""
-    runtime_root = Path(runtime_root).resolve()
-    catalog_tsv = Path(catalog_tsv)
-    out_path = Path(out_path)
-    tsv_lines = catalog_tsv.read_text(encoding="utf-8").splitlines()
-    if not tsv_lines:
-        raise ValueError(f"Empty catalog TSV: {catalog_tsv}")
-    hdr_fields = tsv_lines[0].split("\t")
-    if len(hdr_fields) < 2 or hdr_fields[0] not in {"XSIM_CATALOG_V1", "XSIM_CATALOG_V2"}:
-        raise ValueError(f"Invalid catalog TSV header in {catalog_tsv}: {tsv_lines[0]!r}")
-    gen_hex = hdr_fields[1]
-    if not _is_hex(gen_hex, 64):
-        raise ValueError(f"Malformed catalog generation SHA-256 in {catalog_tsv}")
-    gen_bytes = bytes.fromhex(gen_hex)
-
-    root_ino = runtime_root.stat().st_ino
+def _write_ro_index(out_path: Path, root_ino: int, gen_bytes: bytes, rows: list[_HashRow]) -> dict[str, object]:
     header_struct = struct.Struct(RO_HASH_INDEX_HEADER_FMT)
     rec_struct = struct.Struct(RO_HASH_INDEX_RECORD_FMT)
-
-    if not force and out_path.is_file():
-        try:
-            with out_path.open("rb") as fh:
-                hdr_bytes = fh.read(header_struct.size)
-            if len(hdr_bytes) == header_struct.size:
-                magic, version, reserved, cached_gen, cached_root_ino, count = header_struct.unpack(hdr_bytes)
-                expected_bytes = header_struct.size + count * rec_struct.size
-                if (
-                    magic == RO_HASH_INDEX_MAGIC
-                    and version == 1
-                    and reserved == 0
-                    and cached_gen == gen_bytes
-                    and cached_root_ino == root_ino
-                    and out_path.stat().st_size == expected_bytes
-                ):
-                    return {
-                        "path": str(out_path),
-                        "sha256": sha256_file(out_path),
-                        "record_count": count,
-                        "size_bytes": expected_bytes,
-                    }
-        except OSError:
-            pass
-
-    records_by_size: dict[int, dict[bytes, tuple[bytes, int, int]]] = {}
-    for raw_line in tsv_lines[1:]:
-        if not raw_line:
-            continue
-        fields = raw_line.split("\t")
-        if len(fields) < 6:
-            continue
-        img_hex, slc_hex = fields[0], fields[1]
-        if not _is_hex(img_hex, 64) or not _is_hex(slc_hex, 64):
-            continue
-        fsize = int(fields[2])
-        soff = int(fields[3])
-        ssize = int(fields[4])
-        records_by_size.setdefault(fsize, {})[bytes.fromhex(img_hex)] = (bytes.fromhex(slc_hex), soff, ssize)
-
-    rows: list[tuple[int, int, int, int, int, int, int, int, bytes, bytes]] = []
-    stack: list[Path] = [runtime_root]
-    while stack:
-        dir_path = stack.pop()
-        with os.scandir(dir_path) as it:
-            for item in it:
-                if item.is_symlink():
-                    continue
-                if item.is_dir(follow_symlinks=False):
-                    stack.append(Path(item.path))
-                    continue
-                if not item.is_file(follow_symlinks=False):
-                    continue
-                st = item.stat(follow_symlinks=False)
-                candidates = records_by_size.get(st.st_size)
-                if not candidates:
-                    continue
-                fpath = Path(item.path)
-                img_sha = hashlib.sha256()
-                with fpath.open("rb") as fh:
-                    while chunk := fh.read(262144):
-                        img_sha.update(chunk)
-                img_digest = img_sha.digest()
-                matched = candidates.get(img_digest)
-                if matched is None:
-                    continue
-                exp_slc_digest, soff, ssize = matched
-                if soff == 0 and ssize == st.st_size:
-                    slc_digest = img_digest
-                else:
-                    _, slc_digest = _hash_file_full_and_slice(fpath, soff, ssize, file_size=st.st_size)
-                if slc_digest != exp_slc_digest:
-                    continue
-                mtim_sec, mtim_nsec = divmod(st.st_mtime_ns, 1_000_000_000)
-                ctim_sec, ctim_nsec = divmod(st.st_ctime_ns, 1_000_000_000)
-                rows.append(
-                    (
-                        st.st_ino,
-                        st.st_size,
-                        mtim_sec,
-                        mtim_nsec,
-                        ctim_sec,
-                        ctim_nsec,
-                        soff,
-                        ssize,
-                        img_digest,
-                        slc_digest,
-                    )
-                )
-
     rows.sort(key=lambda r: (r[0], r[6], r[7]))
     header_bytes = header_struct.pack(RO_HASH_INDEX_MAGIC, 1, 0, gen_bytes, root_ino, len(rows))
     rec_buf = bytearray(len(rows) * rec_struct.size)
@@ -510,6 +388,224 @@ def build_ro_hash_index(
         "record_count": len(rows),
         "size_bytes": len(payload),
     }
+
+
+def _hash_file_full_and_slices(
+    path: Path, slices: Iterable[_Slice], *, file_size: int
+) -> tuple[bytes, dict[_Slice, bytes]]:
+    """Hash every distinct requested extent in the same forward pass as the image."""
+    spans = set(slices)
+    full = (0, file_size)
+    partial = spans - {full}
+    for offset, size in spans:
+        if offset < 0 or size < 0 or offset + size > file_size:
+            raise OSError(f"Slice ({offset}, {size}) out of range for {path} ({file_size} bytes)")
+    image = hashlib.sha256()
+    hashers = {span: hashlib.sha256() for span in partial}
+    pos = 0
+    with path.open("rb") as fh:
+        while chunk := fh.read(_HASH_CHUNK_BYTES):
+            image.update(chunk)
+            end = pos + len(chunk)
+            for (offset, size), hasher in hashers.items():
+                lo, hi = max(pos, offset), min(end, offset + size)
+                if lo < hi:
+                    hasher.update(memoryview(chunk)[lo - pos : hi - pos])
+            pos = end
+    if pos < file_size:
+        raise OSError(f"Unexpected EOF hashing {path}")
+    digest = image.digest()
+    results = {span: hasher.digest() for span, hasher in hashers.items()}
+    if full in spans:
+        results[full] = digest
+    return digest, results
+
+
+def _hash_file_full_and_slice(
+    path: Path,
+    slice_offset: int,
+    slice_size: int,
+    *,
+    file_size: int,
+) -> tuple[bytes, bytes]:
+    span = slice_offset, slice_size
+    image, digests = _hash_file_full_and_slices(path, (span,), file_size=file_size)
+    return image, digests[span]
+
+
+def _read_catalog(catalog_tsv: Path) -> tuple[bytes, list[str]]:
+    tsv_lines = catalog_tsv.read_text(encoding="utf-8").splitlines()
+    if not tsv_lines:
+        raise ValueError(f"Empty catalog TSV: {catalog_tsv}")
+    hdr_fields = tsv_lines[0].split("\t")
+    if len(hdr_fields) < 2 or hdr_fields[0] not in {"XSIM_CATALOG_V1", "XSIM_CATALOG_V2"}:
+        raise ValueError(f"Invalid catalog TSV header in {catalog_tsv}: {tsv_lines[0]!r}")
+    gen_hex = hdr_fields[1]
+    if not _is_hex(gen_hex, 64):
+        raise ValueError(f"Malformed catalog generation SHA-256 in {catalog_tsv}")
+    return bytes.fromhex(gen_hex), tsv_lines[1:]
+
+
+def _catalog_candidates(lines: list[str]) -> dict[int, _Candidates]:
+    # Multiple rows can share an image. The last row for each (size, image) wins.
+    records_by_size: dict[int, _ImageRecords] = {}
+    for raw_line in lines:
+        if not raw_line:
+            continue
+        fields = raw_line.split("\t")
+        if len(fields) < 6:
+            continue
+        img_hex, slc_hex = fields[0], fields[1]
+        if not _is_hex(img_hex, 64) or not _is_hex(slc_hex, 64):
+            continue
+        fsize = int(fields[2])
+        soff = int(fields[3])
+        ssize = int(fields[4])
+        records_by_size.setdefault(fsize, {})[bytes.fromhex(img_hex)] = (bytes.fromhex(slc_hex), soff, ssize)
+    # Defer bad ranges until the image matches. Unrelated files can have the same size.
+    return {
+        size: _Candidates(images, {(off, n) for _, off, n in images.values() if 0 <= off <= off + n <= size})
+        for size, images in records_by_size.items()
+    }
+
+
+def _hash_candidate(path: Path, st: os.stat_result, candidates: _Candidates) -> _HashRow | None:
+    image, digests = _hash_file_full_and_slices(path, candidates.spans, file_size=st.st_size)
+    matched = candidates.by_image.get(image)
+    if matched is None:
+        return None
+    expected, off, size = matched
+    digest = digests.get((off, size))
+    if digest is None:
+        raise OSError(f"Slice ({off}, {size}) out of range for {path} ({st.st_size} bytes)")
+    if digest != expected:
+        return None
+    mt_sec, mt_ns = divmod(st.st_mtime_ns, 1_000_000_000)
+    ct_sec, ct_ns = divmod(st.st_ctime_ns, 1_000_000_000)
+    return (st.st_ino, st.st_size, mt_sec, mt_ns, ct_sec, ct_ns, off, size, image, digest)
+
+
+def _walk_runtime(
+    runtime_root: Path, entries: _InoEntries | None, records_by_size: dict[int, _Candidates]
+) -> Iterator[tuple[Path, os.stat_result, _Candidates]]:
+    """Collect raw relative paths if needed and yield only files worth hashing."""
+    stack = [(os.fsencode(runtime_root), b"")]
+    while stack:
+        dir_path, prefix = stack.pop()
+        with os.scandir(dir_path) as it:
+            for item in it:
+                rel = prefix + item.name if entries is not None else b""
+                if entries is not None:
+                    entries.append((item.inode(), rel))
+                if item.is_dir(follow_symlinks=False):
+                    stack.append((item.path, rel + b"/"))
+                elif records_by_size and item.is_file(follow_symlinks=False):
+                    st = item.stat(follow_symlinks=False)
+                    if candidates := records_by_size.get(st.st_size):
+                        yield Path(os.fsdecode(item.path)), st, candidates
+
+
+def _scan_runtime(
+    runtime_root: Path, entries: _InoEntries | None, records_by_size: dict[int, _Candidates], max_workers: int
+) -> list[_HashRow]:
+    """Bound both the worker count and queued files, even on very large trees."""
+    workers = min(_MAX_WORKERS, max_workers)
+    # Keep traversal order for ties in the stable (ino, offset, size) sort.
+    results: list[_HashRow | None] = []
+    pending: dict[Future[_HashRow | None], int] = {}
+    links: dict[tuple[int, int], int] = {}
+    aliases: list[tuple[int, int]] = []
+
+    def collect(done: Iterable[Future[_HashRow | None]]) -> None:
+        for job in done:
+            results[pending.pop(job)] = job.result()
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        for path, st, candidates in _walk_runtime(runtime_root, entries, records_by_size):
+            slot = len(results)
+            results.append(None)
+            if st.st_nlink > 1:
+                # One record per directory entry, one read per underlying file.
+                original = links.setdefault((st.st_dev, st.st_ino), slot)
+                if original != slot:
+                    aliases.append((slot, original))
+                    continue
+            pending[pool.submit(_hash_candidate, path, st, candidates)] = slot
+            if len(pending) >= workers * _PENDING_PER_WORKER:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                collect(done)
+        collect(as_completed(pending))
+    finally:
+        pool.shutdown(cancel_futures=True)
+    for slot, original in aliases:
+        results[slot] = results[original]
+    return [row for row in results if row is not None]
+
+
+def build_runtime_ino_index(
+    runtime_root: Path,
+    out_path: Path,
+    *,
+    force: bool = False,
+) -> dict[str, object]:
+    """Build or reuse sorted binary inode->relative-path index (`XSIMINO1`) for `RuntimeRoot`."""
+    runtime_root = Path(runtime_root).resolve()
+    out_path = Path(out_path)
+    root_ino = runtime_root.stat().st_ino
+    if not force and (cached := _cached_ino_index(out_path, root_ino)) is not None:
+        return cached
+    entries = [(root_ino, b"")]
+    _scan_runtime(runtime_root, entries, {}, _HASH_WORKERS)
+    return _write_ino_index(out_path, root_ino, entries)
+
+
+def build_ro_hash_index(
+    runtime_root: Path,
+    catalog_tsv: Path,
+    out_path: Path,
+    *,
+    force: bool = False,
+) -> dict[str, object]:
+    """Build or reuse pinned binary RO executable SHA-256 index (`XSIMROH1`) for `SignatureCatalog`."""
+    runtime_root = Path(runtime_root).resolve()
+    out_path = Path(out_path)
+    generation, lines = _read_catalog(Path(catalog_tsv))
+    root_ino = runtime_root.stat().st_ino
+    if not force and (cached := _cached_ro_index(out_path, root_ino, generation)) is not None:
+        return cached
+    rows = _scan_runtime(runtime_root, None, _catalog_candidates(lines), _HASH_WORKERS)
+    return _write_ro_index(out_path, root_ino, generation, rows)
+
+
+def build_runtime_indexes(
+    runtime_root: Path,
+    catalog_tsv: Path,
+    ino_out_path: Path,
+    ro_out_path: Path,
+    *,
+    force: bool = False,
+    max_workers: int = _HASH_WORKERS,
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Reuse valid indexes independently and build missing ones in a single walk."""
+    runtime_root = Path(runtime_root).resolve()
+    ino_out_path, ro_out_path = Path(ino_out_path), Path(ro_out_path)
+    generation, lines = _read_catalog(Path(catalog_tsv))
+    root_ino = runtime_root.stat().st_ino
+    ino = None if force else _cached_ino_index(ino_out_path, root_ino)
+    ro = None if force else _cached_ro_index(ro_out_path, root_ino, generation)
+    if ino is not None and ro is not None:
+        return ino, ro
+
+    entries = [(root_ino, b"")] if ino is None else None
+    records = _catalog_candidates(lines) if ro is None else {}
+    rows = _scan_runtime(runtime_root, entries, records, max_workers)
+    if ro is None:
+        ro = _write_ro_index(ro_out_path, root_ino, generation, rows)
+    if entries is not None:
+        ino = _write_ino_index(ino_out_path, root_ino, entries)
+    assert ino is not None
+    return ino, ro
 
 
 def verify_coresim_root(coresim_root: Path, device_profile: Path | None) -> dict[str, object]:
@@ -915,25 +1011,39 @@ cp -dR --preserve=mode,timestamps "$rr"/. /var/lib/xsim/unpack/
     return out_runtime_root
 
 
+def _reset_bridges_dir(bridges_dir: Path) -> None:
+    make_tree_writable_for_replace(bridges_dir)
+    if bridges_dir.exists():
+        shutil.rmtree(bridges_dir)
+    bridges_dir.mkdir(parents=True)
+
+
 def build_per_runtime_bridges(
     *,
     runtime_root: Path,
     sysroot_dir: Path,
     sim_system_dir: Path,
     bridges_dir: Path,
+    clean_dir: bool = True,
 ) -> dict[str, object]:
     """Compile the two runtime-bound Mach-O adapters (`libsystem_sim_kernel.dylib` & `XsimBootstrapSpawn.dylib`)."""
     clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
     lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
     objdump = find_llvm_tool(("llvm-objdump-19",), ("/usr/lib/llvm-19/bin/llvm-objdump-19",))
 
-    make_tree_writable_for_replace(bridges_dir)
-    if bridges_dir.exists():
-        shutil.rmtree(bridges_dir)
-    work = bridges_dir / "work"
+    if clean_dir:
+        _reset_bridges_dir(bridges_dir)
+    else:
+        bridges_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=bridges_dir) as tmp:
+        return _compile_runtime_pair(runtime_root, sysroot_dir, bridges_dir, Path(tmp), clang, lld, objdump)
+
+
+def _compile_runtime_pair(
+    runtime_root: Path, sysroot_dir: Path, bridges_dir: Path, work: Path, clang: str, lld: str, objdump: str
+) -> dict[str, object]:
     link_dir = work / "sim-link"
-    work.mkdir(parents=True, exist_ok=True)
-    link_dir.mkdir(parents=True, exist_ok=True)
+    link_dir.mkdir()
 
     # 1. libsystem_sim_kernel.dylib (Mach-O platform 7, re-exporting user RuntimeRoot binary)
     orig_sim_kernel = runtime_root / "usr/lib/system/libsystem_sim_kernel.dylib"
@@ -974,7 +1084,7 @@ def build_per_runtime_bridges(
     for lib_name in ("libxsim_kernel.dylib", "libxsim_kernel_base.dylib"):
         shutil.copyfile(sysroot_dir / "usr/lib/system" / lib_name, link_dir / lib_name)
 
-    sim_kernel_out = bridges_dir / "libsystem_sim_kernel.dylib"
+    sim_kernel_out = work / "libsystem_sim_kernel.dylib"
     subprocess.run(
         [
             lld,
@@ -1037,7 +1147,7 @@ def build_per_runtime_bridges(
         )
         spawn_objs.append(obj)
 
-    bootstrap_spawn_out = bridges_dir / "XsimBootstrapSpawn.dylib"
+    bootstrap_spawn_out = work / "XsimBootstrapSpawn.dylib"
     install_name_spawn = darwin_path(f"{CONTAINER_PREPARED_MOUNT}/bridges/XsimBootstrapSpawn.dylib")
     subprocess.run(
         [
@@ -1065,7 +1175,8 @@ def build_per_runtime_bridges(
     )
     os.chmod(sim_kernel_out, 0o444)
     os.chmod(bootstrap_spawn_out, 0o555)
-    shutil.rmtree(work)
+    sim_kernel_out = sim_kernel_out.replace(bridges_dir / sim_kernel_out.name)
+    bootstrap_spawn_out = bootstrap_spawn_out.replace(bridges_dir / bootstrap_spawn_out.name)
 
     return {
         "libsystem_sim_kernel": {
@@ -1107,22 +1218,22 @@ def compile_iokit_power_bridge(output_path: Path) -> dict[str, object]:
     if not src.is_file():
         raise FileNotFoundError(f"Missing iokit_power_bridge source: {src}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if output_path.exists():
-        os.chmod(output_path, 0o755)
-        output_path.unlink()
-    cmd = [
-        cc,
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        f"-I{kernel_dir}",
-        str(src),
-        *pkg_config_flags("libsystemd"),
-        "-o",
-        str(output_path),
-    ]
-    subprocess.run(cmd, check=True)
-    os.chmod(output_path, 0o755)
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        staged = Path(tmp) / output_path.name
+        cmd = [
+            cc,
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            f"-I{kernel_dir}",
+            str(src),
+            *pkg_config_flags("libsystemd"),
+            "-o",
+            str(staged),
+        ]
+        subprocess.run(cmd, check=True)
+        os.chmod(staged, 0o755)
+        staged.replace(output_path)
     return {
         "path": str(output_path),
         "sha256": sha256_file(output_path),
@@ -1140,14 +1251,9 @@ def compile_spawn_stdio_bridge(
     if not src.is_file():
         raise FileNotFoundError(f"Missing spawn_stdio_sim source: {src}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if output_path.exists():
-        os.chmod(output_path, 0o755)
-        output_path.unlink()
-    work = output_path.parent / f".work-{output_path.stem}"
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True, exist_ok=True)
-    try:
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        work = Path(tmp)
+        staged = work / output_path.name
         obj = work / "spawn_stdio_sim.o"
         tbd = work / "libSystem.tbd"
         subprocess.run(
@@ -1195,15 +1301,14 @@ def compile_spawn_stdio_bridge(
                 "-install_name",
                 install_name,
                 "-o",
-                str(output_path),
+                str(staged),
                 str(obj),
                 str(tbd),
             ],
             check=True,
         )
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-    os.chmod(output_path, 0o555)
+        staged.chmod(0o555)
+        staged.replace(output_path)
     return {
         "path": str(output_path),
         "sha256": sha256_file(output_path),
@@ -1228,14 +1333,9 @@ def compile_indigo_input_bridge(
         if not src.is_file():
             raise FileNotFoundError(f"Missing indigo-input-bridge source: {src}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if output_path.exists():
-        os.chmod(output_path, 0o755)
-        output_path.unlink()
-    work = output_path.parent / f".work-{output_path.stem}"
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True, exist_ok=True)
-    try:
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        work = Path(tmp)
+        staged = work / output_path.name
         objs: list[str] = []
         for idx, (src, extra) in enumerate(sources):
             obj = work / f"obj-{idx}-{src.stem}.o"
@@ -1273,14 +1373,13 @@ def compile_indigo_input_bridge(
                 f"-L{sysroot_dir / 'usr/lib'}",
                 "-lSystem",
                 "-o",
-                str(output_path),
+                str(staged),
                 *objs,
             ],
             check=True,
         )
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-    os.chmod(output_path, 0o555)
+        staged.chmod(0o555)
+        staged.replace(output_path)
     return {
         "path": str(output_path),
         "sha256": sha256_file(output_path),
@@ -1403,14 +1502,9 @@ def compile_audio_host_bridge(
     if not src.is_file():
         raise FileNotFoundError(f"Missing audio_host_sim source: {src}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if output_path.exists():
-        os.chmod(output_path, 0o755)
-        output_path.unlink()
-    work = output_path.parent / f".work-{output_path.stem}"
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True, exist_ok=True)
-    try:
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        work = Path(tmp)
+        staged = work / output_path.name
         obj = work / "audio_host_sim.o"
         sys_tbd = work / "libSystem.tbd"
         ca_tbd = work / "CoreAudio.tbd"
@@ -1503,16 +1597,15 @@ def compile_audio_host_bridge(
                 "-install_name",
                 install_name,
                 "-o",
-                str(output_path),
+                str(staged),
                 str(obj),
                 str(sys_tbd),
                 str(ca_tbd),
             ],
             check=True,
         )
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-    os.chmod(output_path, 0o555)
+        staged.chmod(0o555)
+        staged.replace(output_path)
     return {
         "path": str(output_path),
         "sha256": sha256_file(output_path),
@@ -1617,14 +1710,9 @@ def compile_appctl_bridge(
     if not src.is_file():
         raise FileNotFoundError(f"Missing xsim_appctl source: {src}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if output_path.exists():
-        os.chmod(output_path, 0o755)
-        output_path.unlink()
-    work = output_path.parent / f".work-{output_path.stem}"
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True, exist_ok=True)
-    try:
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        work = Path(tmp)
+        staged = work / output_path.name
         obj = work / "xsim_appctl.o"
         info_plist = work / "Info.plist"
         info_plist.write_bytes(
@@ -1679,19 +1767,69 @@ def compile_appctl_bridge(
                 "-lobjc",
                 "-lSystem",
                 "-o",
-                str(output_path),
+                str(staged),
                 str(obj),
             ],
             check=True,
         )
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-    sign_macho_adhoc(output_path, identifier="dev.stackflip.xsim-appctl", entitlements=APPCTL_ENTITLEMENTS)
-    os.chmod(output_path, 0o555)
+        sign_macho_adhoc(staged, identifier="dev.stackflip.xsim-appctl", entitlements=APPCTL_ENTITLEMENTS)
+        staged.chmod(0o555)
+        staged.replace(output_path)
     return {
         "path": str(output_path),
         "sha256": sha256_file(output_path),
     }
+
+
+def _build_bridges(
+    *, runtime_root: Path, sysroot_dir: Path, sim_system_dir: Path, bridges_dir: Path, runtime_version: str
+) -> dict[str, object]:
+    """Clean once, compile independently, then assemble receipts in manifest order."""
+    _reset_bridges_dir(bridges_dir)
+    pool = ThreadPoolExecutor(max_workers=_MAX_WORKERS)
+    try:
+        pair = pool.submit(
+            build_per_runtime_bridges,
+            runtime_root=runtime_root,
+            sysroot_dir=sysroot_dir,
+            sim_system_dir=sim_system_dir,
+            bridges_dir=bridges_dir,
+            clean_dir=False,
+        )
+        jobs = {
+            "iokit_power_bridge": pool.submit(compile_iokit_power_bridge, bridges_dir / "iokit-power-bridge"),
+            "spawn_stdio_sim": pool.submit(
+                compile_spawn_stdio_bridge, bridges_dir / "XsimSpawnStdioSim.dylib", runtime_version=runtime_version
+            ),
+            "audio_host_sim": pool.submit(
+                compile_audio_host_bridge, bridges_dir / "XsimAudioHostSim.dylib", runtime_version=runtime_version
+            ),
+            "a11y_host_sim": pool.submit(
+                compile_a11y_host_bridge, bridges_dir / "XsimA11yHostSim.dylib", runtime_version=runtime_version
+            ),
+            "webinspector_sim": pool.submit(
+                compile_webinspector_bridge, bridges_dir / "XsimWebInspectorSim.dylib", runtime_version=runtime_version
+            ),
+            "xcuitest_bridge": pool.submit(
+                compile_xcuitest_bridge, None, bridges_dir / "XsimXCUITestBridge.dylib", runtime_version=runtime_version
+            ),
+            "net_proxy_sim": pool.submit(
+                compile_net_proxy_bridge, bridges_dir / "XsimNetProxySim.dylib", runtime_version=runtime_version
+            ),
+            "indigo_input_bridge": pool.submit(
+                compile_indigo_input_bridge, bridges_dir / "indigo-input-bridge", sysroot_dir
+            ),
+            "appctl": pool.submit(compile_appctl_bridge, bridges_dir / "xsim-appctl", runtime_version=runtime_version),
+        }
+        for job in as_completed([pair, *jobs.values()]):
+            job.result()
+        bridges = pair.result()
+        for name, job in jobs.items():
+            if (info := job.result()) is not None:
+                bridges[name] = info
+        return bridges
+    finally:
+        pool.shutdown(cancel_futures=True)
 
 
 def build_overlay(
@@ -1853,79 +1991,48 @@ def prepare_runtime(
     sys_ver = plistlib.loads(sys_ver_path.read_bytes())
 
     toolchain = extract_toolchain_from_image(image, engine, out_dir / "toolchain-cache")
-    bridges = build_per_runtime_bridges(
-        runtime_root=resolved_rr,
-        sysroot_dir=Path(str(toolchain["sysroot"])),
-        sim_system_dir=Path(str(toolchain["sim_system"])),
-        bridges_dir=out_dir / "bridges",
-    )
-    bridges["iokit_power_bridge"] = compile_iokit_power_bridge(out_dir / "bridges" / "iokit-power-bridge")
-    bridges["spawn_stdio_sim"] = compile_spawn_stdio_bridge(
-        out_dir / "bridges" / "XsimSpawnStdioSim.dylib",
-        runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
-    )
-    bridges["audio_host_sim"] = compile_audio_host_bridge(
-        out_dir / "bridges" / "XsimAudioHostSim.dylib",
-        runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
-    )
-    bridges["a11y_host_sim"] = compile_a11y_host_bridge(
-        out_dir / "bridges" / "XsimA11yHostSim.dylib",
-        runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
-    )
-    bridges["webinspector_sim"] = compile_webinspector_bridge(
-        out_dir / "bridges" / "XsimWebInspectorSim.dylib",
-        runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
-    )
-    bridges["xcuitest_bridge"] = compile_xcuitest_bridge(
-        None,
-        out_dir / "bridges" / "XsimXCUITestBridge.dylib",
-        runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
-    )
-    bridges["net_proxy_sim"] = compile_net_proxy_bridge(
-        out_dir / "bridges" / "XsimNetProxySim.dylib",
-        runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
-    )
-    bridges["indigo_input_bridge"] = compile_indigo_input_bridge(
-        out_dir / "bridges" / "indigo-input-bridge",
-        Path(str(toolchain["sysroot"])),
-    )
-    appctl_info = compile_appctl_bridge(
-        out_dir / "bridges" / "xsim-appctl",
-        runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
-    )
-    if appctl_info is not None:
-        bridges["appctl"] = appctl_info
-    catalog_info = verify_and_install_catalog_v2(catalog_dir, out_dir / "catalog")
-    ro_hash_info = build_ro_hash_index(
-        resolved_rr,
-        Path(str(catalog_info["catalog_path"])),
-        out_dir / "catalog" / "ro-hash-index.bin",
-        force=reunpack,
-    )
-    overlay_info = build_overlay(
-        runtime_root=resolved_rr,
-        sim_system_dir=Path(str(toolchain["sim_system"])),
-        bridges_dir=out_dir / "bridges",
-        overlay_dir=out_dir / "overlay",
-    )
-    ino_index_info = build_runtime_ino_index(resolved_rr, out_dir / "ino-index.bin", force=reunpack)
-
-    if dyld_cache_info is not None and dyld_cache_dir is not None:
-        dyld_cache_info["verified_against_runtime"] = verify_dyld_cache_matches_runtime(
-            Path(dyld_cache_dir).resolve(),
-            resolved_rr,
-        )
-    elif want_build_cache:
-        assert resolved_sim_res is not None
-        dyld_cache_info = build_dyld_sim_shared_cache(
+    with ThreadPoolExecutor(max_workers=1) as cache_pool:
+        cache_job = None
+        if want_build_cache:
+            assert resolved_sim_res is not None
+            cache_job = cache_pool.submit(
+                build_dyld_sim_shared_cache,
+                runtime_root=resolved_rr,
+                sim_resources_dir=resolved_sim_res,
+                out_cache_dir=out_dir / "dyld-cache",
+                image=image,
+                engine=engine,
+                force=rebuild_dyld_cache,
+                min_free_gib=min_free_gib,
+            )
+        bridges = _build_bridges(
             runtime_root=resolved_rr,
-            sim_resources_dir=resolved_sim_res,
-            out_cache_dir=out_dir / "dyld-cache",
-            image=image,
-            engine=engine,
-            force=rebuild_dyld_cache,
-            min_free_gib=min_free_gib,
+            sysroot_dir=Path(str(toolchain["sysroot"])),
+            sim_system_dir=Path(str(toolchain["sim_system"])),
+            bridges_dir=out_dir / "bridges",
+            runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
         )
+        catalog_info = verify_and_install_catalog_v2(catalog_dir, out_dir / "catalog")
+        ino_index_info, ro_hash_info = build_runtime_indexes(
+            resolved_rr,
+            Path(str(catalog_info["catalog_path"])),
+            out_dir / "ino-index.bin",
+            out_dir / "catalog" / "ro-hash-index.bin",
+            force=reunpack,
+        )
+        overlay_info = build_overlay(
+            runtime_root=resolved_rr,
+            sim_system_dir=Path(str(toolchain["sim_system"])),
+            bridges_dir=out_dir / "bridges",
+            overlay_dir=out_dir / "overlay",
+        )
+        if cache_job is not None:
+            dyld_cache_info = cache_job.result()
+        elif dyld_cache_info is not None and dyld_cache_dir is not None:
+            dyld_cache_info["verified_against_runtime"] = verify_dyld_cache_matches_runtime(
+                Path(dyld_cache_dir).resolve(),
+                resolved_rr,
+            )
 
     manifest = {
         "schema": "xsim-prepared-runtime-v1",
@@ -1984,48 +2091,13 @@ def rebuild_bridges_only(
     sysroot_dir = Path(str(toolchain["sysroot"]))
     sim_system_dir = Path(str(toolchain["sim_system"]))
 
-    bridges = build_per_runtime_bridges(
+    bridges = _build_bridges(
         runtime_root=resolved_rr,
         sysroot_dir=sysroot_dir,
         sim_system_dir=sim_system_dir,
         bridges_dir=out_dir / "bridges",
-    )
-    bridges["iokit_power_bridge"] = compile_iokit_power_bridge(out_dir / "bridges" / "iokit-power-bridge")
-    bridges["spawn_stdio_sim"] = compile_spawn_stdio_bridge(
-        out_dir / "bridges" / "XsimSpawnStdioSim.dylib",
         runtime_version=runtime_version,
     )
-    bridges["audio_host_sim"] = compile_audio_host_bridge(
-        out_dir / "bridges" / "XsimAudioHostSim.dylib",
-        runtime_version=runtime_version,
-    )
-    bridges["a11y_host_sim"] = compile_a11y_host_bridge(
-        out_dir / "bridges" / "XsimA11yHostSim.dylib",
-        runtime_version=runtime_version,
-    )
-    bridges["webinspector_sim"] = compile_webinspector_bridge(
-        out_dir / "bridges" / "XsimWebInspectorSim.dylib",
-        runtime_version=runtime_version,
-    )
-    bridges["xcuitest_bridge"] = compile_xcuitest_bridge(
-        None,
-        out_dir / "bridges" / "XsimXCUITestBridge.dylib",
-        runtime_version=runtime_version,
-    )
-    bridges["net_proxy_sim"] = compile_net_proxy_bridge(
-        out_dir / "bridges" / "XsimNetProxySim.dylib",
-        runtime_version=runtime_version,
-    )
-    bridges["indigo_input_bridge"] = compile_indigo_input_bridge(
-        out_dir / "bridges" / "indigo-input-bridge",
-        sysroot_dir,
-    )
-    appctl_info = compile_appctl_bridge(
-        out_dir / "bridges" / "xsim-appctl",
-        runtime_version=runtime_version,
-    )
-    if appctl_info is not None:
-        bridges["appctl"] = appctl_info
     overlay_info = build_overlay(
         runtime_root=resolved_rr,
         sim_system_dir=sim_system_dir,
