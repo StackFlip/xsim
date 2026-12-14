@@ -825,6 +825,54 @@ fn compute_fps_x100(samples: &VecDeque<Instant>) -> u64 {
     intervals.saturating_mul(100_000_000) / span_us
 }
 
+/// Sample pure-black pixel percentages (`0..=100`) for top and bottom halves of a `BGRA` frame.
+#[must_use]
+pub fn sample_frame_black_halves(frame: &RawFrame) -> Option<(u8, u8)> {
+    let w = usize::try_from(frame.width).ok()?;
+    let h = usize::try_from(frame.height).ok()?;
+    let stride = usize::try_from(frame.bytes_per_row).ok()?;
+    if w < 16 || h < 32 || stride < w.checked_mul(4)? {
+        return None;
+    }
+    if frame.pixels.len() < stride.checked_mul(h)? {
+        return None;
+    }
+    let half = h / 2;
+    let top = sample_region_black_pct(&frame.pixels, w, stride, 0, half)?;
+    let bottom = sample_region_black_pct(&frame.pixels, w, stride, half, h)?;
+    Some((top, bottom))
+}
+
+fn sample_region_black_pct(
+    pixels: &[u8],
+    width: usize,
+    stride: usize,
+    y_start: usize,
+    y_end: usize,
+) -> Option<u8> {
+    let y_span = y_end.checked_sub(y_start)?;
+    if y_span == 0 {
+        return None;
+    }
+    let grid = 16_usize;
+    let mut total = 0_u64;
+    let mut black = 0_u64;
+    for gy in 0..grid {
+        let y = y_start.checked_add(y_span.checked_mul(gy)? / grid)?;
+        let row = y.checked_mul(stride)?;
+        for gx in 0..grid {
+            let x = width.checked_mul(gx)? / grid;
+            let off = row.checked_add(x.checked_mul(4)?)?;
+            let px = pixels.get(off..off.checked_add(4)?)?;
+            total = total.saturating_add(1);
+            if *px.first()? < 8 && *px.get(1)? < 8 && *px.get(2)? < 8 {
+                black = black.saturating_add(1);
+            }
+        }
+    }
+    u8::try_from(black.saturating_mul(100) / total.max(1)).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1143,5 +1191,45 @@ mod tests {
         assert!(store.wait_keyframe_after(0, Duration::from_secs(5)));
         waker.join().expect("waker");
         assert!(!store.wait_keyframe_after(1, Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn sample_frame_black_halves_distinguishes_full_half_and_black() {
+        let (w, h) = (32_u32, 32_u32);
+        let row_bytes = 128_usize;
+        let half_bytes = 16 * row_bytes;
+        let make = |top_rgb: [u8; 4], bot_rgb: [u8; 4]| {
+            let mut pixels = vec![0_u8; 32 * row_bytes];
+            for (idx, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let src = if idx * 4 < half_bytes {
+                    top_rgb
+                } else {
+                    bot_rgb
+                };
+                px.copy_from_slice(&src);
+            }
+            RawFrame {
+                seq: 1,
+                width: w,
+                height: h,
+                bytes_per_row: 128,
+                pixel_format: 0x4247_5241,
+                transport: FrameTransport::Inline,
+                received_at: Instant::now(),
+                pixels: Arc::from(pixels),
+            }
+        };
+        assert_eq!(
+            sample_frame_black_halves(&make([255, 255, 255, 255], [255, 255, 255, 255])),
+            Some((0, 0))
+        );
+        assert_eq!(
+            sample_frame_black_halves(&make([200, 200, 200, 255], [0, 0, 0, 255])),
+            Some((0, 100))
+        );
+        assert_eq!(
+            sample_frame_black_halves(&make([3, 3, 3, 255], [0, 0, 0, 255])),
+            Some((100, 100))
+        );
     }
 }

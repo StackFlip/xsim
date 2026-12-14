@@ -541,6 +541,10 @@ struct HealthResponse {
     pub orientation: &'static str,
     a11y_clients: usize,
     webinspector_clients: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_black_top_pct: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_black_bottom_pct: Option<u8>,
 }
 
 fn handle_health(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx) -> bool {
@@ -567,6 +571,16 @@ fn handle_health(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx
         ctx.audio.as_ref().map(|_| audio.backend.to_owned()),
         opus_available(),
     );
+    let (frame_black_top_pct, frame_black_bottom_pct) =
+        if query_param(&req.query, "frame_stats") == Some("1") {
+            ctx.store
+                .latest_for_display(display_id)
+                .as_deref()
+                .and_then(crate::frame_store::sample_frame_black_halves)
+                .map_or((None, None), |(top, bot)| (Some(top), Some(bot)))
+        } else {
+            (None, None)
+        };
     resp.json_ok(&HealthResponse {
         health,
         audio,
@@ -576,6 +590,8 @@ fn handle_health(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx
             .webinspector
             .as_ref()
             .map_or(0, |hub| hub.client_count()),
+        frame_black_top_pct,
+        frame_black_bottom_pct,
     })
 }
 

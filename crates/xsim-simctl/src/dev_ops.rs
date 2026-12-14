@@ -19,7 +19,8 @@ use crate::parse_dev::{
     StatusBarAction, StatusBarOverrides, UiAction, UiContentSize, UiKeyboardMode, valid_locale,
 };
 use crate::session::{
-    ServeHealth, SessionState, probe_serve_health, spawn_in_device_with_env, unix_http_post,
+    ServeHealth, SessionState, probe_serve_health_with_frame_stats, spawn_in_device_with_env,
+    unix_http_post,
 };
 use crate::store::{SessionRecord, device_layout};
 use crate::{EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE};
@@ -35,10 +36,10 @@ struct OrientationSettleConfig {
 }
 
 const DEFAULT_ORIENTATION_SETTLE: OrientationSettleConfig = OrientationSettleConfig {
-    poll_interval: Duration::from_millis(100),
-    stable_polls: 10,
-    min_wait_no_frames: Duration::from_millis(1200),
-    max_wait: Duration::from_millis(6000),
+    poll_interval: Duration::from_millis(120),
+    stable_polls: 13,
+    min_wait_no_frames: Duration::from_millis(1560),
+    max_wait: Duration::from_millis(10_500),
 };
 
 pub(crate) fn exec_pbcopy(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
@@ -172,7 +173,9 @@ pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: &UiAction) ->
     let before_health = if matches!(action, UiAction::Orientation(_)) {
         resolve_booted_session(ctx, selector)
             .ok()
-            .and_then(|(_, record, _)| probe_serve_health(&record.socket_dir.join("serve.sock")))
+            .and_then(|(_, record, _)| {
+                probe_serve_health_with_frame_stats(&record.socket_dir.join("serve.sock"))
+            })
     } else {
         None
     };
@@ -201,6 +204,18 @@ pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: &UiAction) ->
     }
 }
 
+fn is_half_blackout(before_pct: Option<u8>, cur_pct: Option<u8>) -> bool {
+    matches!((before_pct, cur_pct), (Some(b), Some(c)) if b < 85 && c >= 95)
+}
+
+fn is_transition_blackout(before: Option<&ServeHealth>, cur: &ServeHealth) -> bool {
+    let Some(prev) = before else {
+        return false;
+    };
+    is_half_blackout(prev.frame_black_top_pct, cur.frame_black_top_pct)
+        || is_half_blackout(prev.frame_black_bottom_pct, cur.frame_black_bottom_pct)
+}
+
 /// Wait until `CoreAnimation` rotation frames settle on `serve.sock` before flipping state.
 fn wait_for_orientation_settle(
     serve_sock: &Path,
@@ -211,7 +226,7 @@ fn wait_for_orientation_settle(
         before,
         target_orientation,
         DEFAULT_ORIENTATION_SETTLE,
-        || probe_serve_health(serve_sock),
+        || probe_serve_health_with_frame_stats(serve_sock),
         thread::sleep,
     );
 }
@@ -233,18 +248,32 @@ fn wait_for_orientation_quiescence_with<P, S>(
     let unchanged_orientation =
         before.and_then(|h| h.orientation.as_deref()) == Some(target_orientation);
     let mut saw_new_frame = first.frames_received > before_frames;
-    if unchanged_orientation && !saw_new_frame {
+    if unchanged_orientation && !saw_new_frame && !is_transition_blackout(before, &first) {
         return;
     }
     let mut last_frames = first.frames_received;
     let mut stable_polls: u8 = 0;
+    let mut missing_probes: u8 = 0;
     let mut elapsed = Duration::ZERO;
     while elapsed < cfg.max_wait {
         sleep(cfg.poll_interval);
         elapsed = elapsed.saturating_add(cfg.poll_interval);
         let Some(cur) = probe() else {
-            return;
+            missing_probes = missing_probes.saturating_add(1);
+            if missing_probes >= 3 {
+                return;
+            }
+            continue;
         };
+        missing_probes = 0;
+        if is_transition_blackout(before, &cur) {
+            if cur.frames_received != last_frames {
+                saw_new_frame = true;
+                last_frames = cur.frames_received;
+            }
+            stable_polls = 0;
+            continue;
+        }
         if cur.frames_received == last_frames {
             stable_polls = stable_polls.saturating_add(1);
             if stable_polls >= cfg.stable_polls
@@ -975,11 +1004,22 @@ mod tests {
     use super::*;
 
     fn health_sample(frames: u64, orientation: &str) -> ServeHealth {
+        health_sample_black(frames, orientation, Some(0), Some(0))
+    }
+
+    fn health_sample_black(
+        frames: u64,
+        orientation: &str,
+        frame_black_top_pct: Option<u8>,
+        frame_black_bottom_pct: Option<u8>,
+    ) -> ServeHealth {
         ServeHealth {
             ok: true,
             frames_received: frames,
             input_connected: true,
             orientation: Some(orientation.to_owned()),
+            frame_black_top_pct,
+            frame_black_bottom_pct,
         }
     }
 
@@ -1000,8 +1040,8 @@ mod tests {
     #[test]
     fn orientation_settle_waits_for_burst_then_quiescence() {
         let before = health_sample(100, "portrait");
-        // Covers an initial burst (120->146), a 600ms mid-rotation pause (6 flat reads),
-        // a second relayout burst (170->204), and 10 stable quiescence polls at 204.
+        // Initial burst (120->146), a 720ms mid-rotation pause (6 flat reads),
+        // a second relayout burst (170->204), and 13 stable quiescence polls at 204.
         let sequence = [120_u64, 146, 146, 146, 146, 146, 146, 146, 170, 204];
         let mut idx = 0usize;
         let mut sleeps = 0usize;
@@ -1019,7 +1059,7 @@ mod tests {
             |_| sleeps = sleeps.saturating_add(1),
         );
         assert_eq!(last_seen, 204);
-        assert_eq!(sleeps, 19);
+        assert_eq!(sleeps, 22);
     }
 
     #[test]
@@ -1033,8 +1073,50 @@ mod tests {
             || Some(health_sample(200, "portrait")),
             |_| sleeps = sleeps.saturating_add(1),
         );
-        // 100ms * 12 = 1200ms >= min_wait_no_frames (1200ms) and stable_polls=12 >= 10.
-        assert_eq!(sleeps, 12);
+        // 120ms * 13 = 1560ms >= min_wait_no_frames (1560ms) and stable_polls=13 >= 13.
+        assert_eq!(sleeps, 13);
+    }
+
+    #[test]
+    fn orientation_settle_holds_through_half_black_relayout_pause() {
+        let before = health_sample_black(100, "portrait", Some(0), Some(0));
+        let mut idx = 0usize;
+        let mut sleeps = 0usize;
+        let mut last_seen = 0_u64;
+        wait_for_orientation_quiescence_with(
+            Some(&before),
+            "landscape-left",
+            DEFAULT_ORIENTATION_SETTLE,
+            || {
+                let sample = if idx == 0 {
+                    health_sample_black(120, "portrait", Some(0), Some(100))
+                } else if idx <= 20 {
+                    health_sample_black(146, "portrait", Some(7), Some(100))
+                } else {
+                    health_sample_black(204, "portrait", Some(0), Some(0))
+                };
+                idx = idx.saturating_add(1);
+                last_seen = sample.frames_received;
+                Some(sample)
+            },
+            |_| sleeps = sleeps.saturating_add(1),
+        );
+        assert_eq!(last_seen, 204);
+        assert_eq!(sleeps, 34);
+    }
+
+    #[test]
+    fn orientation_settle_does_not_stall_on_native_dark_screen() {
+        let before = health_sample_black(200, "portrait", Some(98), Some(98));
+        let mut sleeps = 0usize;
+        wait_for_orientation_quiescence_with(
+            Some(&before),
+            "landscape-right",
+            DEFAULT_ORIENTATION_SETTLE,
+            || Some(health_sample_black(200, "portrait", Some(98), Some(100))),
+            |_| sleeps = sleeps.saturating_add(1),
+        );
+        assert_eq!(sleeps, 13);
     }
 
     #[test]

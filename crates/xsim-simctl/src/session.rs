@@ -71,6 +71,10 @@ pub struct ServeHealth {
     pub input_connected: bool,
     #[serde(default)]
     pub orientation: Option<String>,
+    #[serde(default)]
+    pub frame_black_top_pct: Option<u8>,
+    #[serde(default)]
+    pub frame_black_bottom_pct: Option<u8>,
 }
 
 /// Send HTTP `GET` over an `AF_UNIX` socket and return `(status_code, body)`.
@@ -257,6 +261,16 @@ pub(crate) fn thaw_test_device(
 #[must_use]
 pub fn probe_serve_health(sock_path: &Path) -> Option<ServeHealth> {
     let (code, body) = unix_http_get(sock_path, "/health").ok()?;
+    if code != 200 {
+        return None;
+    }
+    serde_json::from_slice::<ServeHealth>(&body).ok()
+}
+
+/// Probe `serve.sock` `GET /health?frame_stats=1` for frame-quiescence and blackout telemetry.
+#[must_use]
+pub fn probe_serve_health_with_frame_stats(sock_path: &Path) -> Option<ServeHealth> {
+    let (code, body) = unix_http_get(sock_path, "/health?frame_stats=1").ok()?;
     if code != 200 {
         return None;
     }

@@ -691,10 +691,18 @@ mod tests {
     fn verify_stream_endpoints(addr: std::net::SocketAddr) {
         let (h_head, h_body) = http_get(addr, "/health");
         assert!(h_head.starts_with("HTTP/1.1 200 OK"));
+        let h_text = String::from_utf8_lossy(&h_body);
+        assert!(!h_text.contains("frame_black_"));
         let report: HealthReport = serde_json::from_slice(&h_body).unwrap();
         assert_eq!(report.transport.as_deref(), Some("shm_ring"));
         assert_eq!(report.shm_frames, 1);
         assert!(report.input_connected);
+
+        let (stats_head, stats_body) = http_get(addr, "/health?frame_stats=1");
+        assert!(stats_head.starts_with("HTTP/1.1 200 OK"));
+        let stats_val: serde_json::Value = serde_json::from_slice(&stats_body).unwrap();
+        assert_eq!(stats_val["frame_black_top_pct"], 0);
+        assert_eq!(stats_val["frame_black_bottom_pct"], 0);
 
         let (p_head, p_body) = http_get(addr, "/screenshot.png");
         assert!(p_head.starts_with("HTTP/1.1 200 OK"));
