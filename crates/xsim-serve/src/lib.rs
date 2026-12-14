@@ -33,6 +33,8 @@ pub mod net_proxy;
 #[forbid(unsafe_code)]
 pub mod opus_ogg;
 #[forbid(unsafe_code)]
+mod prefetch;
+#[forbid(unsafe_code)]
 pub mod server;
 pub mod web_inspector;
 #[forbid(unsafe_code)]
@@ -820,6 +822,7 @@ mod tests {
             input_socket: in_sock.clone(),
             shm_path: Some(shm_path.clone()),
             serve_socket: Some(root.join("serve.sock")),
+            prefetch_dyld_dir: None,
             http_listen: Some("127.0.0.1:0".parse().unwrap()),
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             verbosity: LogVerbosity::Quiet,
@@ -901,6 +904,7 @@ mod tests {
             input_socket: root.join("input.sock"),
             shm_path: Some(root.join("frames.shm")),
             serve_socket: None,
+            prefetch_dyld_dir: None,
             http_listen: Some("127.0.0.1:0".parse().unwrap()),
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             verbosity: LogVerbosity::Quiet,
@@ -961,6 +965,7 @@ mod tests {
             input_socket: root.join("input.sock"),
             shm_path: Some(root.join("frames.shm")),
             serve_socket: None,
+            prefetch_dyld_dir: None,
             http_listen: Some("127.0.0.1:0".parse().unwrap()),
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             verbosity: LogVerbosity::Quiet,
@@ -1037,6 +1042,7 @@ mod tests {
             input_socket: in_sock.clone(),
             shm_path: Some(root.join("frames.shm")),
             serve_socket: Some(serve_sock.clone()),
+            prefetch_dyld_dir: None,
             http_listen: None,
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             verbosity: LogVerbosity::Quiet,
@@ -1138,6 +1144,7 @@ mod tests {
             input_socket: root.join("input.sock"),
             shm_path: Some(root.join("frames.shm")),
             serve_socket: None,
+            prefetch_dyld_dir: None,
             http_listen: Some("127.0.0.1:0".parse().unwrap()),
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             verbosity: LogVerbosity::Quiet,

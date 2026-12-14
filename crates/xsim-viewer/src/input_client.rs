@@ -674,6 +674,7 @@ mod tests {
             input_socket: input_sock.clone(),
             shm_path: None,
             serve_socket: Some(serve_sock.clone()),
+            prefetch_dyld_dir: None,
             http_listen: None,
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             verbosity: LogVerbosity::Quiet,

@@ -320,6 +320,7 @@ fn captures_live_png_screenshot_from_xsim_serve() {
         input_socket: inp,
         shm_path: None,
         serve_socket: Some(serve.clone()),
+        prefetch_dyld_dir: None,
         http_listen: None,
         ffmpeg_bin: PathBuf::from("ffmpeg"),
         verbosity: LogVerbosity::Quiet,

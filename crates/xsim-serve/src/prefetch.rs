@@ -1,0 +1,371 @@
+//! Warm the host page cache outside the guest memory cgroup, off the boot path.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+
+use crate::config::ServeConfig;
+
+/// Require 10 GiB of available host memory before reading a multi-GiB cache.
+const MIN_MEM_AVAILABLE_KIB: u64 = 10 * 1024 * 1024;
+/// Reuse one 256 KiB allocation and check for shutdown between reads.
+const PREFETCH_CHUNK_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum PrefetchSummary {
+    Completed { files: usize, bytes: u64 },
+    SkippedLowMemory,
+    SkippedAlreadyWarm,
+    Aborted,
+    IoError,
+}
+
+fn parse_mem_available_kib(meminfo: &str) -> Option<u64> {
+    let value = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let mut fields = value.split_ascii_whitespace();
+    let kib = fields.next()?.parse().ok()?;
+    (fields.next() == Some("kB") && fields.next().is_none()).then_some(kib)
+}
+
+/// Session sockets live one directory below the shared per-user socket root.
+fn marker_root(socket: &Path) -> Option<&Path> {
+    let dir = socket.parent()?;
+    if dir
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"sim-"))
+    {
+        return dir.parent().or(Some(dir));
+    }
+    Some(dir)
+}
+
+fn marker_path_for(marker_root: &Path, cache_dir: &Path) -> PathBuf {
+    // FNV-1a over native path bytes is stable across processes and Rust versions.
+    let canonical = cache_dir.canonicalize().ok();
+    let path = canonical.as_deref().unwrap_or(cache_dir);
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    marker_root.join(format!(".dyld-prefetched-{hash:016x}"))
+}
+
+fn run_dyld_prefetch(
+    cache_dir: &Path,
+    marker_root: Option<&Path>,
+    shutdown: &AtomicBool,
+    min_mem_available_kib: u64,
+    meminfo_override: Option<&str>,
+) -> PrefetchSummary {
+    if shutdown.load(Ordering::Relaxed) {
+        return PrefetchSummary::Aborted;
+    }
+    let available = match meminfo_override {
+        Some(text) => parse_mem_available_kib(text),
+        None => fs::read_to_string("/proc/meminfo")
+            .ok()
+            .as_deref()
+            .and_then(parse_mem_available_kib),
+    };
+    if available.is_none_or(|kib| kib < min_mem_available_kib) {
+        return PrefetchSummary::SkippedLowMemory;
+    }
+    let marker = marker_root.map(|root| marker_path_for(root, cache_dir));
+    with_marker(marker.as_deref(), || read_cache(cache_dir, shutdown))
+}
+
+/// Only the worker that claimed the marker may release it for a retry.
+fn with_marker(
+    marker: Option<&Path>,
+    warm: impl FnOnce() -> io::Result<PrefetchSummary>,
+) -> PrefetchSummary {
+    if let Some(path) = marker
+        && let Err(err) = OpenOptions::new().write(true).create_new(true).open(path)
+    {
+        return if err.kind() == io::ErrorKind::AlreadyExists {
+            PrefetchSummary::SkippedAlreadyWarm
+        } else {
+            PrefetchSummary::IoError
+        };
+    }
+    let summary = warm().unwrap_or(PrefetchSummary::IoError);
+    if let Some(path) = marker
+        && !matches!(summary, PrefetchSummary::Completed { files: 1.., .. })
+    {
+        drop(fs::remove_file(path));
+    }
+    summary
+}
+
+fn cache_files(cache_dir: &Path, shutdown: &AtomicBool) -> io::Result<Vec<PathBuf>> {
+    if !cache_dir.symlink_metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(cache_dir)? {
+        if shutdown.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes.starts_with(b"dyld_sim_shared_cache")
+            && !bytes.ends_with(b".map")
+            && entry.path().symlink_metadata()?.is_file()
+        {
+            files.push(entry.path());
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+fn read_cache(cache_dir: &Path, shutdown: &AtomicBool) -> io::Result<PrefetchSummary> {
+    let files = cache_files(cache_dir, shutdown)?;
+    if shutdown.load(Ordering::Relaxed) {
+        return Ok(PrefetchSummary::Aborted);
+    }
+    let mut buffer = vec![0_u8; PREFETCH_CHUNK_BYTES];
+    let mut bytes = 0_u64;
+    for path in &files {
+        if shutdown.load(Ordering::Relaxed) {
+            return Ok(PrefetchSummary::Aborted);
+        }
+        // A path can change after enumeration. Never follow a replacement link or block on a FIFO.
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Ok(PrefetchSummary::IoError);
+        }
+        loop {
+            if shutdown.load(Ordering::Relaxed) {
+                return Ok(PrefetchSummary::Aborted);
+            }
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            bytes = bytes.saturating_add(count as u64);
+        }
+    }
+    Ok(PrefetchSummary::Completed {
+        files: files.len(),
+        bytes,
+    })
+}
+
+fn prefetch_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "daemon startup reads the host XSIM_DYLD_PREFETCH opt-out once"
+)]
+pub(crate) fn spawn_prefetch_thread(
+    config: &ServeConfig,
+    shutdown: &Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    let dir = config.prefetch_dyld_dir.as_ref()?;
+    if !prefetch_enabled(std::env::var("XSIM_DYLD_PREFETCH").ok().as_deref()) {
+        return None;
+    }
+    let dir = dir.clone();
+    let root = config
+        .serve_socket
+        .as_deref()
+        .and_then(marker_root)
+        .map(Path::to_owned);
+    let shutdown = Arc::clone(shutdown);
+    thread::Builder::new()
+        .name("dyld-prefetch".to_owned())
+        .spawn(move || {
+            run_dyld_prefetch(
+                &dir,
+                root.as_deref(),
+                &shutdown,
+                MIN_MEM_AVAILABLE_KIB,
+                None,
+            );
+        })
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    const ENOUGH: &str = "MemAvailable: 10485760 kB\n";
+    const CACHE: &str = "dyld_sim_shared_cache_x86_64";
+
+    fn fixture(name: &str) -> PathBuf {
+        let root = PathBuf::from(format!("/tmp/xsim-prefetch-{name}-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        root
+    }
+
+    fn run(dir: &Path, root: &Path, shutdown: &AtomicBool) -> PrefetchSummary {
+        run_dyld_prefetch(
+            dir,
+            Some(root),
+            shutdown,
+            MIN_MEM_AVAILABLE_KIB,
+            Some(ENOUGH),
+        )
+    }
+
+    #[test]
+    fn mem_available_requires_a_kib_value() {
+        assert_eq!(parse_mem_available_kib(ENOUGH), Some(MIN_MEM_AVAILABLE_KIB));
+        assert_eq!(
+            parse_mem_available_kib("MemFree: 99 kB\nMemAvailable:\t 1 kB"),
+            Some(1)
+        );
+        for bad in [
+            "MemFree: 3 kB",
+            "MemAvailable: kB",
+            "MemAvailable: -1 kB",
+            "MemAvailable: 42 MB",
+            "MemAvailable: foo kB",
+            "MemAvailable: 42 kB extra",
+        ] {
+            assert_eq!(parse_mem_available_kib(bad), None);
+        }
+    }
+
+    #[test]
+    fn insufficient_or_unknown_memory_leaves_no_marker() {
+        let root = fixture("memory");
+        for meminfo in ["MemAvailable: 10485759 kB", "MemTotal: 99999999 kB"] {
+            assert_eq!(
+                run_dyld_prefetch(
+                    &root,
+                    Some(&root),
+                    &AtomicBool::new(false),
+                    MIN_MEM_AVAILABLE_KIB,
+                    Some(meminfo)
+                ),
+                PrefetchSummary::SkippedLowMemory
+            );
+        }
+        assert!(root.read_dir().unwrap().next().is_none());
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn markers_are_shared_across_session_sockets_and_keyed_by_canonical_path() {
+        let root = Path::new("/run/xs");
+        for sock in ["sim-a/serve.sock", "sim-b/serve.sock", "serve.sock"] {
+            assert_eq!(marker_root(&root.join(sock)), Some(root));
+        }
+        let marker = root.join(".dyld-prefetched-af63a24c860189fe");
+        assert_eq!(marker_path_for(root, Path::new("/")), marker);
+        assert_eq!(marker_path_for(root, Path::new("/./")), marker);
+    }
+
+    #[test]
+    fn reads_only_regular_cache_files_in_order_and_deduplicates() {
+        let root = fixture("filter");
+        let dir = root.join("cache");
+        fs::create_dir(&dir).unwrap();
+        let main = dir.join(CACHE);
+        let split = dir.join(format!("{CACHE}.01"));
+        fs::write(&split, b"split").unwrap();
+        fs::write(&main, vec![1; PREFETCH_CHUNK_BYTES + 1]).unwrap();
+        fs::write(dir.join(format!("{CACHE}.map")), b"map").unwrap();
+        fs::write(dir.join("other"), b"unrelated").unwrap();
+        fs::create_dir(dir.join(format!("{CACHE}.dir"))).unwrap();
+        symlink(&main, dir.join(format!("{CACHE}.link"))).unwrap();
+        let stop = AtomicBool::new(false);
+        assert_eq!(cache_files(&dir, &stop).unwrap(), [main, split]);
+        assert_eq!(
+            run(&dir, &root, &stop),
+            PrefetchSummary::Completed {
+                files: 2,
+                bytes: PREFETCH_CHUNK_BYTES as u64 + 6
+            }
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(run(&dir, &root, &stop), PrefetchSummary::SkippedAlreadyWarm);
+        assert_eq!(
+            run(&dir, &root, &AtomicBool::new(true)),
+            PrefetchSummary::Aborted
+        );
+        assert!(marker_path_for(&root, &dir).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_symlink_to_a_cache_directory_is_not_read() {
+        let root = fixture("symlink");
+        let dir = root.join("cache");
+        let link = root.join("link");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(CACHE), b"data").unwrap();
+        symlink(&dir, &link).unwrap();
+        assert_eq!(marker_path_for(&root, &link), marker_path_for(&root, &dir));
+        assert_eq!(
+            run(&link, &root, &AtomicBool::new(false)),
+            PrefetchSummary::IoError
+        );
+        assert!(!marker_path_for(&root, &dir).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shutdown_after_claim_releases_marker_for_retry() {
+        let root = fixture("shutdown");
+        fs::write(root.join(CACHE), b"data").unwrap();
+        let marker = marker_path_for(&root, &root);
+        let stop = AtomicBool::new(false);
+        let summary = with_marker(Some(&marker), || {
+            assert!(marker.exists());
+            stop.store(true, Ordering::Relaxed);
+            read_cache(&root, &stop)
+        });
+        assert_eq!(summary, PrefetchSummary::Aborted);
+        assert!(!marker.exists());
+        stop.store(false, Ordering::Relaxed);
+        assert_eq!(
+            run(&root, &root, &stop),
+            PrefetchSummary::Completed { files: 1, bytes: 4 }
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_cache_does_not_poison_marker() {
+        let root = fixture("missing");
+        let dir = root.join("missing");
+        assert_eq!(
+            run(&dir, &root, &AtomicBool::new(false)),
+            PrefetchSummary::IoError
+        );
+        assert!(!marker_path_for(&root, &dir).exists());
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn prefetch_is_enabled_unless_explicitly_disabled() {
+        for value in ["0", " FALSE ", "off", "No"] {
+            assert!(!prefetch_enabled(Some(value)));
+        }
+        for value in [None, Some("1"), Some("true"), Some("unknown")] {
+            assert!(prefetch_enabled(value));
+        }
+    }
+}

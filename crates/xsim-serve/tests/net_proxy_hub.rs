@@ -237,6 +237,7 @@ fn http_routes_evaluate_record_and_sync_flag() {
         input_socket: sock_dir.join("input.sock"),
         shm_path: None,
         serve_socket: Some(sock_dir.join("serve.sock")),
+        prefetch_dyld_dir: None,
         http_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
         ffmpeg_bin: PathBuf::from("/nonexistent-ffmpeg"),
         verbosity: LogVerbosity::Quiet,

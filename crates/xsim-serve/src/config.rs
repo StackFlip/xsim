@@ -9,7 +9,7 @@ use crate::auth::ServeOptions;
 use crate::codec_ffi::CodecPreference;
 
 /// CLI usage summary for `xsim serve` and `xsim-serve`.
-pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--http-listen <ADDR:PORT>] [--a11y-socket <PATH>] [--audio-socket <PATH>] [--webinspector-socket <PATH>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--auth-token <TOKEN>] [--oauth-secret <SECRET>] [--oauth-issuer <ISSUER>] [--oauth-audience <AUD>] [--oauth-client <ID:SECRET>] [--codec auto|nvenc|vaapi|openh264] [--state-dir <PATH>] [--disable-mcp] [--quiet] [--frame-trace]";
+pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--prefetch-dyld-dir <PATH>] [--http-listen <ADDR:PORT>] [--a11y-socket <PATH>] [--audio-socket <PATH>] [--webinspector-socket <PATH>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--auth-token <TOKEN>] [--oauth-secret <SECRET>] [--oauth-issuer <ISSUER>] [--oauth-audience <AUD>] [--oauth-client <ID:SECRET>] [--codec auto|nvenc|vaapi|openh264] [--state-dir <PATH>] [--disable-mcp] [--quiet] [--frame-trace]";
 
 /// Selected host audio output backend for guest `audio.sock` PCM streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -88,6 +88,8 @@ pub struct ServeConfig {
     pub input_socket: PathBuf,
     pub shm_path: Option<PathBuf>,
     pub serve_socket: Option<PathBuf>,
+    /// Prepared host dyld cache directory for optional background warmup.
+    pub prefetch_dyld_dir: Option<PathBuf>,
     pub http_listen: Option<SocketAddr>,
     pub ffmpeg_bin: PathBuf,
     pub verbosity: LogVerbosity,
@@ -132,6 +134,9 @@ impl ServeConfig {
         }
         if let Some(path) = &self.serve_socket {
             ensure_abs("serve_socket", path)?;
+        }
+        if let Some(path) = &self.prefetch_dyld_dir {
+            ensure_abs("--prefetch-dyld-dir", path)?;
         }
         if let Some(path) = &self.audio_socket {
             ensure_abs("audio_socket", path)?;
@@ -210,6 +215,7 @@ struct ServeParseBuilder {
     input_socket: Option<PathBuf>,
     shm_path: Option<PathBuf>,
     serve_socket: Option<PathBuf>,
+    prefetch_dyld_dir: Option<PathBuf>,
     http_listen: Option<SocketAddr>,
     ffmpeg_bin: Option<PathBuf>,
     verbosity: LogVerbosity,
@@ -245,6 +251,10 @@ impl ServeParseBuilder {
             }
             "--serve-socket" => {
                 self.serve_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
+                return Ok(());
+            }
+            "--prefetch-dyld-dir" => {
+                self.prefetch_dyld_dir = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
                 return Ok(());
             }
             "--a11y-socket" => {
@@ -424,6 +434,7 @@ fn parse_serve_args_inner(
             .ok_or_else(|| format!("missing --input-socket\n{SERVE_USAGE}"))?,
         shm_path: b.shm_path,
         serve_socket: b.serve_socket,
+        prefetch_dyld_dir: b.prefetch_dyld_dir,
         http_listen: b.http_listen,
         ffmpeg_bin: b.ffmpeg_bin.unwrap_or_else(|| PathBuf::from("ffmpeg")),
         verbosity: b.verbosity,
@@ -443,6 +454,29 @@ mod tests {
 
     fn vecs(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn prefetch_dyld_dir_is_optional_and_must_be_absolute() {
+        let mut args = vecs(&[
+            "--display-socket",
+            "/tmp/d",
+            "--input-socket",
+            "/tmp/i",
+            "--serve-socket",
+            "/tmp/s",
+        ]);
+        assert_eq!(parse_serve_args(&args).unwrap().prefetch_dyld_dir, None);
+        args.push("--prefetch-dyld-dir".to_owned());
+        assert!(parse_serve_args(&args).is_err());
+        args.push("relative".to_owned());
+        assert!(parse_serve_args(&args).unwrap_err().contains("absolute"));
+        args.pop();
+        args.push("/runtime/dyld".to_owned());
+        assert_eq!(
+            parse_serve_args(&args).unwrap().prefetch_dyld_dir,
+            Some(PathBuf::from("/runtime/dyld"))
+        );
     }
 
     #[test]

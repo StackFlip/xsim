@@ -496,6 +496,7 @@ fn start_live_serve(root: &Path, ctx: &SimctlContext) -> Result<ServeHandle, Str
         input_socket: root.join("input.sock"),
         shm_path: None,
         serve_socket: Some(root.join("serve.sock")),
+        prefetch_dyld_dir: None,
         http_listen: None,
         ffmpeg_bin: PathBuf::from("ffmpeg"),
         verbosity: LogVerbosity::Quiet,

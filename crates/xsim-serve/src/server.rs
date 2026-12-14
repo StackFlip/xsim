@@ -19,6 +19,7 @@ use crate::http::{ServeCtx, run_tcp_accept_loop, run_unix_accept_loop};
 use crate::ingest::{bind_unix_listener_blocking, run_ingest_loop};
 use crate::input::InputForwarder;
 use crate::net_proxy::NetProxyHub;
+use crate::prefetch::spawn_prefetch_thread;
 use crate::web_inspector::WebInspectorHub;
 
 /// Running `xsim-serve` daemon handle owning socket listeners and background worker threads.
@@ -111,6 +112,7 @@ impl ServeHandle {
             http_addr,
         };
         spawn_http_threads(tcp_listener, unix_http_listener, ctx, &mut threads);
+        threads.extend(spawn_prefetch_thread(config, &shutdown));
 
         Ok(Self {
             config: config.clone(),

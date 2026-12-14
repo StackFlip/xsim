@@ -996,7 +996,16 @@ fn start_daemons_and_launch_container(
         let p =
             s.spawn(|| start_power_daemon(layout, runtime, socket_dir, container_name, env_vars));
         let g = s.spawn(|| start_gpud_daemon(paths, layout, udid, socket_dir, env_vars, policy));
-        let sv = s.spawn(|| start_serve_daemon(paths, layout, udid, engine, socket_dir, env_vars));
+        let sv = s.spawn(|| {
+            let dyld_cache = runtime
+                .manifest
+                .dyld_cache
+                .as_ref()
+                .map(|cache| cache.path.as_path());
+            start_serve_daemon(
+                paths, layout, udid, engine, socket_dir, env_vars, dyld_cache,
+            )
+        });
         let p_res = p
             .join()
             .unwrap_or_else(|_| Err("power daemon spawn panicked".to_owned()));
@@ -2031,6 +2040,25 @@ fn resolve_simctl_control_bin() -> PathBuf {
     PathBuf::from("xsim")
 }
 
+fn append_serve_options(
+    args: &mut Vec<String>,
+    dyld_cache: Option<&Path>,
+    env_vars: &BTreeMap<String, String>,
+) {
+    if !debug_logs_enabled(env_vars) {
+        args.push("--quiet".to_owned());
+    }
+    if frame_trace_enabled(env_vars) {
+        args.push("--frame-trace".to_owned());
+    }
+    if let Some(dir) = dyld_cache
+        && !env_flag_is_falsy(env_vars, "XSIM_DYLD_PREFETCH")
+    {
+        args.push("--prefetch-dyld-dir".to_owned());
+        args.push(dir.display().to_string());
+    }
+}
+
 fn start_serve_daemon(
     paths: &XsimPaths,
     layout: &DeviceLayout,
@@ -2038,6 +2066,7 @@ fn start_serve_daemon(
     engine: ContainerEngine,
     socket_dir: &Path,
     env_vars: &BTreeMap<String, String>,
+    dyld_cache: Option<&Path>,
 ) -> Result<u32, String> {
     let serve_bin = resolve_host_bin(env_vars, "XSIM_SERVE_BIN", "xsim-serve");
     let serve_log_path = layout.host_logs_dir.join("serve.log");
@@ -2075,12 +2104,7 @@ fn start_serve_daemon(
         "--simctl-engine".to_owned(),
         engine.as_str().to_owned(),
     ];
-    if !debug_logs_enabled(env_vars) {
-        args.push("--quiet".to_owned());
-    }
-    if frame_trace_enabled(env_vars) {
-        args.push("--frame-trace".to_owned());
-    }
+    append_serve_options(&mut args, dyld_cache, env_vars);
     let mut child = spawn_isolated_daemon(
         Command::new(&serve_bin)
             .args(&args)
@@ -3678,6 +3702,26 @@ fn now_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_options_forward_dyld_cache_unless_disabled() {
+        let dir = Path::new("/runtime/dyld cache");
+        let mut env = BTreeMap::new();
+        let mut args = Vec::new();
+        append_serve_options(&mut args, Some(dir), &env);
+        assert!(args.ends_with(&["--prefetch-dyld-dir".to_owned(), dir.display().to_string()]));
+
+        args.clear();
+        append_serve_options(&mut args, None, &env);
+        assert!(!args.iter().any(|arg| arg == "--prefetch-dyld-dir"));
+        let without_cache = args;
+        for raw in ["0", "false", "OFF", " no "] {
+            env.insert("XSIM_DYLD_PREFETCH".to_owned(), raw.to_owned());
+            let mut disabled = Vec::new();
+            append_serve_options(&mut disabled, Some(dir), &env);
+            assert_eq!(disabled, without_cache);
+        }
+    }
 
     #[test]
     fn merge_launcher_diag_cases() {
