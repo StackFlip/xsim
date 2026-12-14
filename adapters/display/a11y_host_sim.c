@@ -1055,6 +1055,131 @@ static bool track_springboard_orientation(void)
     return ready;
 }
 
+typedef struct {
+    void *message;
+    void (*lock)(uint32_t *);
+    void (*unlock)(uint32_t *);
+    Id (*retain)(Id);
+    void (*release)(Id);
+    Sel setup_if_needed;
+    Sel remote_object_proxy;
+    ptrdiff_t lock_offset;
+    ptrdiff_t conn_offset;
+} WbSyncHook;
+
+static WbSyncHook wb_sync;
+
+/* WebBookmarks reads self->_connection without locking or retaining after
+ * _setUpConnectionIfNeeded, racing its XPC invalidationHandler on a missing daemon. */
+static Id hooked_wb_remote_object_proxy(Id self, Sel cmd)
+{
+    (void)cmd;
+    if (!self) return NULL;
+    ((void (*)(Id, Sel))wb_sync.message)(self, wb_sync.setup_if_needed);
+    char *base = (char *)self;
+    uint32_t *lock_ptr = (uint32_t *)(void *)(base + wb_sync.lock_offset);
+    Id *conn_slot = (Id *)(void *)(base + wb_sync.conn_offset);
+    wb_sync.lock(lock_ptr);
+    Id conn = *conn_slot;
+    if (conn) conn = wb_sync.retain(conn);
+    wb_sync.unlock(lock_ptr);
+    if (!conn) return NULL;
+    Id proxy = ((Id (*)(Id, Sel))wb_sync.message)(conn, wb_sync.remote_object_proxy);
+    wb_sync.release(conn);
+    return proxy;
+}
+
+static bool wb_hook_excluded(const char *name)
+{
+    if (!name || !*name) return true;
+    static const char *const skip[] = {
+        "launchd_sim", "xpcproxy", "SpringBoard", "backboardd", "runningboardd",
+        "lsd", "installd", "containermanagerd", "cfprefsd", "notifyd",
+        "syslogd", "aslmanager", "trustd", "securityd", "PosterBoard",
+        "iconservicesagent", "xsim-appctl", "simctl"
+    };
+    for (Size i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
+        if (!strcmp(skip[i], name)) return true;
+    return false;
+}
+
+static bool install_wb_sync_proxy_hook(void)
+{
+    static Id (*wb_look_up)(const char *);
+    if (!wb_look_up) wb_look_up = SYMBOL("objc_lookUpClass");
+    if (!wb_look_up) return false;
+    Id type = wb_look_up("WBTabGroupSyncAgentProxy");
+    if (!type) return false;
+    void *msg = SYMBOL("objc_msgSend");
+    Sel (*reg_sel)(const char *) = SYMBOL("sel_registerName");
+    void *(*get_ivar)(Id, const char *) = SYMBOL("class_getInstanceVariable");
+    ptrdiff_t (*ivar_offset)(void *) = SYMBOL("ivar_getOffset");
+    const char *(*ivar_enc)(void *) = SYMBOL("ivar_getTypeEncoding");
+    void *(*get_method)(Id, Sel) = SYMBOL("class_getInstanceMethod");
+    Id (*superclass)(Id) = SYMBOL("class_getSuperclass");
+    const char *(*method_enc)(void *) = SYMBOL("method_getTypeEncoding");
+    void *(*set_imp)(void *, void *) = SYMBOL("method_setImplementation");
+    void (*ulock_lock)(uint32_t *) = SYMBOL("os_unfair_lock_lock");
+    void (*ulock_unlock)(uint32_t *) = SYMBOL("os_unfair_lock_unlock");
+    Id (*retain_fn)(Id) = SYMBOL("objc_retain");
+    void (*release_fn)(Id) = SYMBOL("objc_release");
+    if (!msg || !reg_sel || !get_ivar || !ivar_offset || !ivar_enc ||
+        !get_method || !superclass || !method_enc || !set_imp ||
+        !ulock_lock || !ulock_unlock || !retain_fn || !release_fn) return false;
+
+    void *lock_ivar = get_ivar(type, "_lock");
+    void *conn_ivar = get_ivar(type, "_connection");
+    if (!lock_ivar || !conn_ivar) return false;
+    const char *lock_enc = ivar_enc(lock_ivar);
+    const char *conn_enc = ivar_enc(conn_ivar);
+    if (!lock_enc || !strstr(lock_enc, "os_unfair_lock_s")) return false;
+    if (!conn_enc || conn_enc[0] != '@') return false;
+    ptrdiff_t lock_offset = ivar_offset(lock_ivar);
+    ptrdiff_t conn_offset = ivar_offset(conn_ivar);
+    if (lock_offset < (ptrdiff_t)sizeof(void *) || (lock_offset % 4) != 0) return false;
+    if (conn_offset < (ptrdiff_t)sizeof(void *) ||
+        (conn_offset % (ptrdiff_t)sizeof(void *)) != 0 ||
+        lock_offset == conn_offset) return false;
+
+    Sel sel_setup = reg_sel("_setUpConnectionIfNeeded");
+    Sel sel_target = reg_sel("_remoteObjectProxy");
+    Sel sel_proxy = reg_sel("remoteObjectProxy");
+    if (!sel_setup || !sel_target || !sel_proxy) return false;
+    if (!get_method(type, sel_setup)) return false;
+    void *m = get_method(type, sel_target);
+    if (!m) return false;
+    Id parent = superclass(type);
+    if (parent && get_method(parent, sel_target) == m) return false;
+    const char *m_enc = method_enc(m);
+    if (!m_enc || m_enc[0] != '@') return false;
+
+    wb_sync.message = msg;
+    wb_sync.lock = ulock_lock;
+    wb_sync.unlock = ulock_unlock;
+    wb_sync.retain = retain_fn;
+    wb_sync.release = release_fn;
+    wb_sync.setup_if_needed = sel_setup;
+    wb_sync.remote_object_proxy = sel_proxy;
+    wb_sync.lock_offset = lock_offset;
+    wb_sync.conn_offset = conn_offset;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    set_imp(m, (void *)hooked_wb_remote_object_proxy);
+    return true;
+}
+
+static bool track_wb_sync_proxy(void)
+{
+    enum { Missing, Installing, Installed };
+    static int state;
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == Installed) return true;
+    int expected = Missing;
+    if (!__atomic_compare_exchange_n(&state, &expected, Installing, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE))
+        return expected == Installed;
+    bool ready = install_wb_sync_proxy_hook();
+    __atomic_store_n(&state, ready ? Installed : Missing, __ATOMIC_RELEASE);
+    return ready;
+}
+
 static bool warm_cold_pages(Tree *tree)
 {
     if (!track_pages()) return false;
@@ -1465,6 +1590,13 @@ static void on_springboard_image_added(const void *mh, long slide)
     track_springboard_orientation();
 }
 
+static void on_wb_image_added(const void *mh, long slide)
+{
+    (void)mh;
+    (void)slide;
+    track_wb_sync_proxy();
+}
+
 __attribute__((constructor))
 static void start_accessibility(void)
 {
@@ -1476,6 +1608,10 @@ static void start_accessibility(void)
             void (*reg)(void (*)(const void *, long)) = SYMBOL("_dyld_register_func_for_add_image");
             if (reg) reg(on_springboard_image_added);
         }
+    }
+    if (!wb_hook_excluded(program) && !track_wb_sync_proxy()) {
+        void (*reg)(void (*)(const void *, long)) = SYMBOL("_dyld_register_func_for_add_image");
+        if (reg) reg(on_wb_image_added);
     }
     const char *path = getenv("XSIM_A11Y_SOCKET");
     if (!path || !*path) return;

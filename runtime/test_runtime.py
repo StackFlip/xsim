@@ -2324,6 +2324,151 @@ int main(void) {
             ),
         )
 
+    @unittest.skipUnless(shutil.which("cc"), "native C compiler required")
+    def test_wb_sync_proxy_hook_locks_and_retains_connection(self) -> None:
+        harness = r"""
+#include "a11y_host_sim.c"
+const char *getprogname(void) { return ""; }
+int *__error(void) { static int err; return &err; }
+
+typedef struct {
+    void *isa;
+    uint32_t lock;
+    uint32_t pad;
+    Id conn;
+} FakeSyncProxy;
+
+typedef struct {
+    int refcount;
+    bool invalidated;
+} FakeConnection;
+
+static FakeSyncProxy g_proxy;
+static FakeConnection g_conn;
+static int g_distant_proxy;
+static int g_sel_setup, g_sel_target, g_sel_proxy;
+static int g_lock_calls, g_unlock_calls, g_retain_calls, g_release_calls;
+static int g_setup_calls, g_proxy_calls;
+static bool g_fail_setup;
+
+static void mock_lock(uint32_t *lock_ptr)
+{
+    if (lock_ptr != &g_proxy.lock || *lock_ptr != 0) __builtin_abort();
+    *lock_ptr = 1;
+    g_lock_calls++;
+}
+
+static void mock_unlock(uint32_t *lock_ptr)
+{
+    if (lock_ptr != &g_proxy.lock || *lock_ptr != 1) __builtin_abort();
+    *lock_ptr = 0;
+    g_unlock_calls++;
+}
+
+static Id mock_retain(Id obj)
+{
+    if (obj != &g_conn || g_proxy.lock != 1 || g_conn.refcount <= 0) __builtin_abort();
+    g_conn.refcount++;
+    g_retain_calls++;
+    return obj;
+}
+
+static void mock_release(Id obj)
+{
+    if (obj != &g_conn || g_proxy.lock != 0 || g_conn.refcount <= 0) __builtin_abort();
+    g_conn.refcount--;
+    g_release_calls++;
+}
+
+static Id mock_msg_send(Id receiver, Sel cmd)
+{
+    if (cmd == &g_sel_setup) {
+        if (receiver != &g_proxy || g_proxy.lock != 0) __builtin_abort();
+        g_setup_calls++;
+        if (g_fail_setup) g_proxy.conn = NULL;
+        return NULL;
+    }
+    if (cmd == &g_sel_proxy) {
+        if (receiver != &g_conn || g_proxy.lock != 0 || g_conn.refcount < 1) __builtin_abort();
+        g_proxy_calls++;
+        /* Simulate concurrent invalidationHandler clearing _connection while _remoteObjectProxy runs. */
+        mock_lock(&g_proxy.lock);
+        g_proxy.conn = NULL;
+        g_conn.invalidated = true;
+        g_conn.refcount--;
+        mock_unlock(&g_proxy.lock);
+        if (g_conn.refcount < 1) __builtin_abort();
+        return &g_distant_proxy;
+    }
+    __builtin_abort();
+}
+
+int main(void)
+{
+    if (!wb_hook_excluded(NULL) || !wb_hook_excluded("") ||
+        !wb_hook_excluded("SpringBoard") || !wb_hook_excluded("launchd_sim") ||
+        !wb_hook_excluded("xsim-appctl") ||
+        wb_hook_excluded("MobileSafari") || wb_hook_excluded("Preferences")) {
+        return 1;
+    }
+
+    wb_sync.message = (void *)mock_msg_send;
+    wb_sync.lock = mock_lock;
+    wb_sync.unlock = mock_unlock;
+    wb_sync.retain = mock_retain;
+    wb_sync.release = mock_release;
+    wb_sync.setup_if_needed = &g_sel_setup;
+    wb_sync.remote_object_proxy = &g_sel_proxy;
+    wb_sync.lock_offset = (ptrdiff_t)offsetof(FakeSyncProxy, lock);
+    wb_sync.conn_offset = (ptrdiff_t)offsetof(FakeSyncProxy, conn);
+
+    /* Case 1: Active connection survives concurrent invalidation during remoteObjectProxy. */
+    g_conn = (FakeConnection){.refcount = 1, .invalidated = false};
+    g_proxy = (FakeSyncProxy){.isa = (void *)1, .lock = 0, .conn = &g_conn};
+    Id result = hooked_wb_remote_object_proxy(&g_proxy, &g_sel_target);
+    if (result != &g_distant_proxy) return 2;
+    if (!g_conn.invalidated || g_conn.refcount != 0) return 3;
+    if (g_setup_calls != 1 || g_lock_calls != 2 || g_unlock_calls != 2 ||
+        g_retain_calls != 1 || g_proxy_calls != 1 || g_release_calls != 1) return 4;
+
+    /* Case 2: _connection is NULL when _lock is acquired; returns NULL without retain/proxy/release. */
+    g_fail_setup = true;
+    g_proxy.conn = &g_conn;
+    Id nil_result = hooked_wb_remote_object_proxy(&g_proxy, &g_sel_target);
+    if (nil_result != NULL) return 5;
+    if (g_setup_calls != 2 || g_lock_calls != 3 || g_unlock_calls != 3 ||
+        g_retain_calls != 1 || g_proxy_calls != 1 || g_release_calls != 1) return 6;
+
+    /* Case 3: Nil self returns NULL immediately. */
+    if (hooked_wb_remote_object_proxy(NULL, &g_sel_target) != NULL) return 7;
+    if (g_setup_calls != 2) return 8;
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "wb_sync_hook"
+            subprocess.run(
+                [
+                    "cc",
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-O2",
+                    "-I",
+                    REPO_ROOT / "adapters/display",
+                    "-x",
+                    "c",
+                    "-",
+                    "-ldl",
+                    "-o",
+                    binary,
+                ],
+                input=harness.encode(),
+                check=True,
+            )
+            subprocess.run([binary], env={}, check=True)
+
 
 class BootTimelineTests(unittest.TestCase):
     def test_guest_exec_and_migration_markers(self) -> None:
