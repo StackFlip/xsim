@@ -8,6 +8,7 @@ import os
 import plistlib
 import resource
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -922,6 +923,23 @@ class RuntimeUnitTests(unittest.TestCase):
     def test_boot_script_fits_clippy_include_limit(self) -> None:
         self.assertLessEqual((RUNTIME_DIR / "in_container_boot.py").stat().st_size, 65_536)
 
+    def test_shutdown_signals_interrupt_settled_wait(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        stop_event = in_container_boot._install_stop_handlers()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig):
+                stop_event.clear()
+                sender = threading.Timer(0.01, signal.pthread_kill, args=(threading.get_ident(), sig))
+                sender.start()
+                try:
+                    # A timeout returns False even if the handler sets the event later.
+                    self.assertTrue(stop_event.wait(0.5))
+                    self.assertTrue(stop_event.is_set())
+                finally:
+                    sender.cancel()
+                    sender.join()
+
     def test_core_authentication_is_optional_and_on_demand(self) -> None:
         label = "com.apple.CoreAuthentication.daemon"
         self.assertIn(label, in_container_boot.FULL_OPTIONAL_ONDEMAND_JOBS)
@@ -999,6 +1017,71 @@ class RuntimeUnitTests(unittest.TestCase):
             with self.subTest(data_network=token):
                 self.assertIn(f'strcasecmp(s, "{token}") == 0', source)
                 self.assertIn(f"return {enum_val};", source)
+
+    @unittest.skipUnless(shutil.which("clang"), "Clang with blocks support required")
+    def test_bridge_constructors_skip_symbol_lookups_for_ineligible_processes(self) -> None:
+        # Count symbol requests made by the real constructors before main.
+        harness = r"""
+#define dlsym lookup
+#include BRIDGE
+static int calls;
+const char *getprogname(void) { return getenv("PROG"); }
+static int executable(char *path, uint32_t *size) {
+    const char *src = getenv("EXE");
+    return !src || snprintf(path, *size, "%s", src) >= (int)*size;
+}
+static Id no_class(const char *name) { (void)name; return NULL; }
+void *lookup(void *handle, const char *name) {
+    (void)handle;
+    calls++;
+    if (!strcmp(name, "_NSGetExecutablePath")) return executable;
+    if (!strcmp(name, "objc_lookUpClass")) return no_class;
+    return NULL;
+}
+int main(void) { return calls; }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "probe"
+
+            def build(source: str) -> None:
+                subprocess.run(
+                    [
+                        "clang",
+                        "-O2",
+                        "-fblocks",
+                        "-I",
+                        REPO_ROOT / "adapters/display",
+                        f'-DBRIDGE="{source}"',
+                        "-x",
+                        "c",
+                        "-",
+                        "-o",
+                        binary,
+                    ],
+                    input=harness.encode(),
+                    check=True,
+                )
+
+            def calls(name: str, path: str = "") -> int:
+                env = {"PROG": name, "EXE": path, "XSIM_WEBINSPECTOR_SOCKET": "mock"}
+                return subprocess.run([binary], env=env, check=False).returncode
+
+            build("net_proxy_sim.c")
+            self.assertEqual(calls("xpcproxy_sim"), 0)
+            self.assertGreater(calls("Demo"), 0)
+            build("web_inspector_sim.c")
+            self.assertEqual(calls("SpringBoard"), 0)
+            self.assertEqual(calls("com.apple.WebContent"), 0)
+            # Only _NSGetExecutablePath is needed to reject these candidates.
+            for path in (
+                "/usr/bin/Demo",
+                "/Widget.appex/Demo.app/Demo",
+                "/Helper.xpc/Demo.app/Demo",
+                "/Demo.app/Other",
+            ):
+                self.assertEqual(calls("Demo", path), 1, path)
+            # A matching app without UIKit stops after objc_lookUpClass and UIApplicationMain.
+            self.assertEqual(calls("Demo", "/Demo.app/Demo"), 3)
 
     def test_post_respawn_orientation_and_web_openurl_hardening(self) -> None:
         a11y_src = (REPO_ROOT / "adapters" / "display" / "a11y_host_sim.c").read_text()
@@ -2743,7 +2826,8 @@ int main(void)
 {
     if (!wb_hook_excluded(NULL) || !wb_hook_excluded("") ||
         !wb_hook_excluded("SpringBoard") || !wb_hook_excluded("launchd_sim") ||
-        !wb_hook_excluded("xsim-appctl") ||
+        !wb_hook_excluded("xpcproxy") || !wb_hook_excluded("xpcproxy_sim") ||
+        !wb_hook_excluded("xsim-appctl") || wb_hook_excluded("ShareExtension") ||
         wb_hook_excluded("MobileSafari") || wb_hook_excluded("Preferences")) {
         return 1;
     }

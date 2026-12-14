@@ -5,7 +5,7 @@ milestone = "xsim-wave6.29"
 [[files]]
 path = "display/a11y_host_sim.c"
 group = "display"
-sha256 = "2eca32139620fdb732784e0c2c60ef4467feebd9603fec1fef16ded071d4541e"
+sha256 = "101fc18ed2d1229c89b25b38dad179847bf0d993b8d314f64d8f8930146e5474"
 
 [[files]]
 path = "display/apple_image.h"
@@ -155,7 +155,7 @@ sha256 = "d1f799584ec33603a740824aa4988537e101b2f3811eabf8ebde52b9be34d513"
 [[files]]
 path = "display/net_proxy_sim.c"
 group = "display"
-sha256 = "2167703fb421a15138587d2a40f6d0f3f80266f06e11bd497e7ce1f7959b6abf"
+sha256 = "34ac077ecb2dbf5f84b5885d977034c2aae1fb7dee70d9f3b8d0ed3998ed494f"
 
 [[files]]
 path = "display/protocol.h"
@@ -195,7 +195,7 @@ sha256 = "3282cf4032e5bfc9c6a10aa7c24828e6e147d8dc6b2183c3b63c6eede6c4e9c3"
 [[files]]
 path = "display/web_inspector_sim.c"
 group = "display"
-sha256 = "89a62272bcf8d5f12e696d9c73e1c2fca2390ba5ddef2463426172426ba8e1e9"
+sha256 = "322cddbb2699de70fe4918ba812df20832087d70457d0dd977509da22453b2f1"
 
 [[files]]
 path = "display/xcuitest_bridge_sim.c"

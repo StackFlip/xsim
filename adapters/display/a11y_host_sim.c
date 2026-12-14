@@ -1093,7 +1093,7 @@ static bool wb_hook_excluded(const char *name)
 {
     if (!name || !*name) return true;
     static const char *const skip[] = {
-        "launchd_sim", "xpcproxy", "SpringBoard", "backboardd", "runningboardd",
+        "launchd_sim", "xpcproxy", "xpcproxy_sim", "SpringBoard", "backboardd", "runningboardd",
         "lsd", "installd", "containermanagerd", "cfprefsd", "notifyd",
         "syslogd", "aslmanager", "trustd", "securityd", "PosterBoard",
         "iconservicesagent", "xsim-appctl", "simctl"

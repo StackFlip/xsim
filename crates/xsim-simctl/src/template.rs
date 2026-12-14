@@ -330,24 +330,80 @@ pub fn find_matching_template_for_engine(
     runtime: &DiscoveredRuntime,
     engine: ContainerEngine,
 ) -> Option<PathBuf> {
-    scoped_data(paths, runtime, engine).or_else(|| {
-        let dir = template_dir(
-            paths,
-            &runtime.runtime_identifier,
-            &runtime.device_type_identifier,
-        );
-        let meta = matching_meta(&dir, runtime)?;
-        if meta
-            .engine
-            .as_deref()
-            .is_some_and(|name| name != engine.as_str())
-        {
-            return None;
-        }
-        let data = dir.join("data");
-        let plist = data.join(MIGRATION_PLIST);
-        (plist.is_file() && File::open(plist).is_ok()).then_some(data)
-    })
+    scoped_data(paths, runtime, engine).or_else(|| legacy_data(paths, runtime, engine))
+}
+
+fn legacy_data(
+    paths: &XsimPaths,
+    runtime: &DiscoveredRuntime,
+    engine: ContainerEngine,
+) -> Option<PathBuf> {
+    let dir = template_dir(
+        paths,
+        &runtime.runtime_identifier,
+        &runtime.device_type_identifier,
+    );
+    let meta = matching_meta(&dir, runtime)?;
+    if meta
+        .engine
+        .as_deref()
+        .is_some_and(|name| name != engine.as_str())
+    {
+        return None;
+    }
+    let data = dir.join("data");
+    let plist = data.join(MIGRATION_PLIST);
+    (plist.is_file() && File::open(plist).is_ok()).then_some(data)
+}
+
+#[derive(Clone, Copy)]
+enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+fn lock_template(root: &Path, key: &str, mode: LockMode) -> Result<File, String> {
+    fs::create_dir_all(root)
+        .map_err(|e| format!("create_dir_all `{}` failed: {e}", root.display()))?;
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join(format!(".{key}.lock")))
+        .map_err(|e| format!("open template lock failed: {e}"))?;
+    match mode {
+        LockMode::Shared => lock.lock_shared(),
+        LockMode::Exclusive => lock.lock(),
+    }
+    .map_err(|e| format!("flock template `{key}` failed: {e}"))?;
+    Ok(lock)
+}
+
+/// Lock before validating metadata so a publisher cannot replace the selected tree.
+pub(crate) fn lock_matching_template(
+    paths: &XsimPaths,
+    runtime: &DiscoveredRuntime,
+    engine: ContainerEngine,
+) -> Result<Option<(PathBuf, File)>, String> {
+    let root = templates_root(paths);
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let rt = &runtime.runtime_identifier;
+    let device = &runtime.device_type_identifier;
+    let key = template_key_for_engine(rt, device, engine);
+    let guard = lock_template(&root, &key, LockMode::Shared)?;
+    if let Some(data) = scoped_data(paths, runtime, engine) {
+        return Ok(Some((data, guard)));
+    }
+    drop(guard);
+    let legacy = template_key(rt, device);
+    if !root.join(&legacy).is_dir() {
+        return Ok(None);
+    }
+    let guard = lock_template(&root, &legacy, LockMode::Shared)?;
+    Ok(legacy_data(paths, runtime, engine).map(|data| (data, guard)))
 }
 
 /// Locate a compatible golden template `data/` directory for `runtime`, if captured.
@@ -428,19 +484,19 @@ pub fn maybe_auto_capture_template(
         return Ok(None);
     }
     let launchd_sha = runtime.and_then(|rt| rt.manifest.launchd_sim_sha256.clone());
-    let dir = template_dir_for_engine(
-        paths,
-        &dev.runtime_identifier,
-        &dev.device_type_identifier,
-        engine,
-    );
-    if let Some(meta) = load_template_meta(&dir)
-        && meta.runtime_identifier == dev.runtime_identifier
-        && meta.device_type_identifier == dev.device_type_identifier
-        && meta.engine.as_deref() == Some(engine.as_str())
-        && meta.launchd_sim_sha256 == launchd_sha
-        && dir.join("data").is_dir()
-    {
+    let root = templates_root(paths);
+    let key = template_key_for_engine(&dev.runtime_identifier, &dev.device_type_identifier, engine);
+    let dir = root.join(&key);
+    let current = || {
+        load_template_meta(&dir).is_some_and(|meta| {
+            meta.runtime_identifier == dev.runtime_identifier
+                && meta.device_type_identifier == dev.device_type_identifier
+                && meta.engine.as_deref() == Some(engine.as_str())
+                && meta.launchd_sim_sha256 == launchd_sha
+                && dir.join("data").is_dir()
+        })
+    };
+    if current() {
         return Ok(None);
     }
     let layout = device_layout(paths, &dev.udid);
@@ -451,7 +507,11 @@ pub fn maybe_auto_capture_template(
     {
         return Ok(None);
     }
-    capture_template(paths, engine, dev, launchd_sha).map(Some)
+    let _guard = lock_template(&root, &key, LockMode::Exclusive)?;
+    if current() {
+        return Ok(None);
+    }
+    capture_locked(&root, key, &layout.data_dir, engine, dev, launchd_sha).map(Some)
 }
 
 fn stage_template(
@@ -490,17 +550,26 @@ pub fn capture_template(
         ));
     }
     let root = templates_root(paths);
-    fs::create_dir_all(&root)
-        .map_err(|e| format!("create_dir_all `{}` failed: {e}", root.display()))?;
     let key = template_key_for_engine(&dev.runtime_identifier, &dev.device_type_identifier, engine);
-    let lock = File::options()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(root.join(format!(".{key}.lock")))
-        .map_err(|e| format!("open template lock failed: {e}"))?;
-    lock.lock()
-        .map_err(|e| format!("flock template `{key}` failed: {e}"))?;
+    let _guard = lock_template(&root, &key, LockMode::Exclusive)?;
+    capture_locked(
+        &root,
+        key,
+        &layout.data_dir,
+        engine,
+        dev,
+        launchd_sim_sha256,
+    )
+}
+
+fn capture_locked(
+    root: &Path,
+    key: String,
+    src: &Path,
+    engine: ContainerEngine,
+    dev: &StoredDevice,
+    launchd_sim_sha256: Option<String>,
+) -> Result<TemplateListEntry, String> {
     let staging = root.join(format!(".staging-{key}-{}", process::id()));
     if staging.exists() {
         crate::session::remove_dir_tree(&staging, engine)?;
@@ -514,7 +583,7 @@ pub fn capture_template(
         source_udid: dev.udid.clone(),
         created_at_epoch_s: now_epoch_secs(),
     };
-    if let Err(err) = stage_template(&staging, &layout.data_dir, engine, &meta) {
+    if let Err(err) = stage_template(&staging, src, engine, &meta) {
         drop(crate::session::remove_dir_tree(&staging, engine));
         return Err(err);
     }
@@ -579,6 +648,7 @@ pub fn delete_template(
     let mut removed = 0_usize;
     for tpl in existing {
         if needle.eq_ignore_ascii_case("all") || tpl.key == needle {
+            let _guard = lock_template(&root, &tpl.key, LockMode::Exclusive)?;
             let owner = tpl
                 .engine
                 .as_deref()
@@ -726,6 +796,73 @@ mod tests {
         let entries = list_templates(&paths).unwrap();
         assert_eq!(entries.len(), 1);
         assert!(entries.contains(&one) || entries.contains(&two));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn matched_template_readers_exclude_writers_until_both_clones_finish() {
+        use std::fs::TryLockError;
+        let (root, paths, dev) = migrated_device();
+        let rt = test_runtime(&root, None);
+        let engine = ContainerEngine::Docker;
+        let entry = capture_template(&paths, engine, &dev, None).unwrap();
+        let templates = templates_root(&paths);
+        let legacy = template_key(&rt.runtime_identifier, &rt.device_type_identifier);
+        let read = || {
+            lock_matching_template(&paths, &rt, engine)
+                .unwrap()
+                .unwrap()
+        };
+        for key in [&entry.key, &legacy] {
+            if key == &legacy {
+                fs::rename(templates.join(&entry.key), templates.join(key)).unwrap();
+            }
+            let (data, first) = read();
+            assert_eq!(data, templates.join(key).join("data"));
+            let writer = File::open(templates.join(format!(".{key}.lock"))).unwrap();
+            writer.try_lock_shared().unwrap();
+            writer.unlock().unwrap();
+            let (_, second) = read();
+            assert!(matches!(writer.try_lock(), Err(TryLockError::WouldBlock)));
+            drop(first);
+            assert!(matches!(writer.try_lock(), Err(TryLockError::WouldBlock)));
+            drop(second);
+            writer.lock().unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_auto_captures_publish_once() {
+        let (root, paths, dev) = migrated_device();
+        let layout = device_layout(&paths, &dev.udid);
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        fs::write(layout.session_dir.join("home-ready"), b"").unwrap();
+        fs::write(
+            layout.session_dir.join("boot-phases.json"),
+            r#"{"deferred_jobs":[]}"#,
+        )
+        .unwrap();
+
+        let start = std::sync::Barrier::new(2);
+        let capture = || {
+            start.wait();
+            maybe_auto_capture_template(
+                &paths,
+                ContainerEngine::Docker,
+                &dev,
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        };
+        let results = std::thread::scope(|scope| {
+            let worker = scope.spawn(capture);
+            [capture(), worker.join().unwrap()]
+        });
+        let published: Vec<_> = results.into_iter().flatten().collect();
+        assert_eq!(published.len(), 1);
+        assert_eq!(list_templates(&paths).unwrap(), published);
         fs::remove_dir_all(root).unwrap();
     }
 

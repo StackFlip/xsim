@@ -86,24 +86,30 @@ pub(crate) struct LoadedState {
     pub(crate) booted_flags: Vec<bool>,
 }
 
-fn load_device_sessions(ctx: &SimctlContext) -> Result<DeviceSessionSet, String> {
-    let set = load_device_set(&ctx.paths)?;
+fn reconcile_session(
+    paths: &XsimPaths,
+    udid: &str,
+) -> Result<(Option<SessionRecord>, SessionState), String> {
+    let Some(record) = load_session_record(paths, udid)? else {
+        return Ok((None, SessionState::Dead));
+    };
+    match inspect_session_state(&record) {
+        state @ (SessionState::Booted | SessionState::Standby) => Ok((Some(record), state)),
+        SessionState::Dead => {
+            drop(fs::remove_file(
+                device_layout(paths, &record.udid).session_json,
+            ));
+            Ok((None, SessionState::Dead))
+        }
+    }
+}
+
+fn reconcile_sessions(paths: &XsimPaths, set: DeviceSet) -> Result<DeviceSessionSet, String> {
     let mut live_sessions = Vec::with_capacity(set.devices.len());
     let mut session_states = Vec::with_capacity(set.devices.len());
     let mut booted_flags = Vec::with_capacity(set.devices.len());
     for dev in &set.devices {
-        let maybe_rec = load_session_record(&ctx.paths, &dev.udid)?;
-        let (active, sess_state) = match maybe_rec {
-            Some(rec) => match inspect_session_state(&rec) {
-                state @ (SessionState::Booted | SessionState::Standby) => (Some(rec), state),
-                SessionState::Dead => {
-                    let path = device_layout(&ctx.paths, &rec.udid).session_json;
-                    drop(fs::remove_file(path));
-                    (None, SessionState::Dead)
-                }
-            },
-            None => (None, SessionState::Dead),
-        };
+        let (active, sess_state) = reconcile_session(paths, &dev.udid)?;
         booted_flags.push(sess_state == SessionState::Booted);
         session_states.push(sess_state);
         live_sessions.push(active);
@@ -116,9 +122,14 @@ fn load_device_sessions(ctx: &SimctlContext) -> Result<DeviceSessionSet, String>
     })
 }
 
+fn load_inventory(paths: &XsimPaths) -> Result<(Vec<DiscoveredRuntime>, DeviceSet), String> {
+    let runtimes = discover_prepared_runtimes(&paths.runtimes_dir)?;
+    Ok((runtimes, load_device_set(paths)?))
+}
+
 pub(crate) fn load_reconciled_state(ctx: &SimctlContext) -> Result<LoadedState, String> {
-    let runtimes = discover_prepared_runtimes(&ctx.paths.runtimes_dir)?;
-    let sessions = load_device_sessions(ctx)?;
+    let (runtimes, set) = load_inventory(&ctx.paths)?;
+    let sessions = reconcile_sessions(&ctx.paths, set)?;
     Ok(LoadedState {
         runtimes,
         set: sessions.set,
@@ -402,6 +413,22 @@ fn push_fmt(out: &mut String, args: std::fmt::Arguments<'_>) {
     let _ = out.write_fmt(args);
 }
 
+fn create_device_data(
+    ctx: &SimctlContext,
+    runtime: &DiscoveredRuntime,
+    data_dir: &Path,
+    no_template: bool,
+) -> Result<(), String> {
+    if !no_template
+        && !crate::template::flag_enabled(&ctx.env_vars, "XSIM_DISABLE_GOLDEN_TEMPLATE")
+        && let Some((src, _guard)) =
+            crate::template::lock_matching_template(&ctx.paths, runtime, ctx.engine)?
+    {
+        return crate::template::clone_data_tree(&src, data_dir, ctx.engine);
+    }
+    fs::create_dir_all(data_dir).map_err(|err| format!("create device dir failed: {err}"))
+}
+
 fn exec_create(
     ctx: &SimctlContext,
     name: &str,
@@ -439,21 +466,8 @@ fn exec_create(
         Err(err) => return SimctlOutcome::err(1, err),
     };
     let layout = device_layout(&ctx.paths, &udid);
-    let cloned_template = if !no_template
-        && !crate::template::flag_enabled(&ctx.env_vars, "XSIM_DISABLE_GOLDEN_TEMPLATE")
-        && let Some(tpl_data) =
-            crate::template::find_matching_template_for_engine(&ctx.paths, rt, ctx.engine)
-    {
-        if let Err(err) = crate::template::clone_data_tree(&tpl_data, &layout.data_dir, ctx.engine)
-        {
-            return SimctlOutcome::err(1, err);
-        }
-        true
-    } else {
-        false
-    };
-    if !cloned_template && let Err(err) = fs::create_dir_all(&layout.data_dir) {
-        return SimctlOutcome::err(1, format!("create device dir failed: {err}"));
+    if let Err(err) = create_device_data(ctx, rt, &layout.data_dir, no_template) {
+        return SimctlOutcome::err(1, err);
     }
     if let Some(id) = locale
         && let Err(err) = crate::dev_ops::write_locale(&layout.data_dir, id)
@@ -821,10 +835,11 @@ fn collect_pending_app_bundles(pending_root: &Path) -> Vec<(PathBuf, PathBuf)> {
 }
 
 fn exec_standby(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
-    let sessions = match load_device_sessions(ctx) {
-        Ok(s) => s,
-        Err(err) => return SimctlOutcome::err(1, err),
-    };
+    let sessions =
+        match load_device_set(&ctx.paths).and_then(|set| reconcile_sessions(&ctx.paths, set)) {
+            Ok(s) => s,
+            Err(err) => return SimctlOutcome::err(1, err),
+        };
     let dev = match resolve_device(&sessions.set.devices, &sessions.booted_flags, selector) {
         Ok(d) => d.clone(),
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
@@ -865,7 +880,7 @@ fn exec_standby(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
 }
 
 /// A fresh device must finish migration before the home screen can settle.
-const PREWARM_FRESH_SECS: u64 = 120;
+const PREWARM_FRESH_SECS: u64 = 180;
 const PREWARM_MIGRATED_SECS: u64 = 60;
 const PREWARM_DEFERRED_MAX: Duration = Duration::from_secs(12);
 const PREWARM_LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
@@ -1814,14 +1829,25 @@ pub(crate) fn resolve_device_and_session(
     ctx: &SimctlContext,
     selector: &str,
 ) -> Result<DeviceSessionTuple, (i32, String)> {
-    let state = load_reconciled_state(ctx).map_err(|e| (1, e))?;
+    let (runtimes, set) = load_inventory(&ctx.paths).map_err(|e| (1, e))?;
+    if selector != "booted"
+        && let Some(dev) = set
+            .devices
+            .iter()
+            .find(|d| d.udid.eq_ignore_ascii_case(selector))
+    {
+        let (rec, state) = reconcile_session(&ctx.paths, &dev.udid).map_err(|e| (1, e))?;
+        return Ok((dev.clone(), rec, state, runtimes));
+    }
+
+    let state = reconcile_sessions(&ctx.paths, set).map_err(|e| (1, e))?;
     let dev = resolve_device(&state.set.devices, &state.booted_flags, selector)?.clone();
     let idx = state.set.devices.iter().position(|d| d.udid == dev.udid);
     let rec = idx.and_then(|i| state.live_sessions.get(i).and_then(Option::clone));
     let sess_state = idx
         .and_then(|i| state.session_states.get(i).copied())
         .unwrap_or(SessionState::Dead);
-    Ok((dev, rec, sess_state, state.runtimes))
+    Ok((dev, rec, sess_state, runtimes))
 }
 
 pub(crate) fn resolve_booted_session(
@@ -2061,6 +2087,102 @@ mod tests {
         };
         assert!(crate::store::save_device_set(&ctx.paths, &set).is_ok());
         ctx
+    }
+
+    fn selector_fixture() -> (PathBuf, SimctlContext, SessionRecord) {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-select-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        let udid = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
+        let ctx = setup_mock_standby_ctx(&root, udid);
+        update_device_set(&ctx.paths, |set| {
+            let mut other = set.devices[0].clone();
+            for id in ["second", "third"] {
+                other.udid = id.to_owned();
+                other.name = "Twin".to_owned();
+                set.devices.push(other.clone());
+            }
+            Ok(())
+        })
+        .unwrap();
+        let pid = std::process::id();
+        let rec = SessionRecord {
+            udid: udid.to_owned(),
+            engine: "mock".to_owned(),
+            container_name: "mock-selector".to_owned(),
+            gpud_pid: None,
+            serve_pid: None,
+            serve_starttime: None,
+            power_pid: None,
+            container_pid: Some(pid),
+            container_starttime: crate::session::read_proc_starttime(pid),
+            cgroup_freeze_path: None,
+            standby: false,
+            socket_dir: root.clone(),
+            session_dir: device_layout(&ctx.paths, udid).session_dir,
+        };
+        crate::store::save_session_record(&ctx.paths, &rec).unwrap();
+        (root, ctx, rec)
+    }
+
+    #[test]
+    fn explicit_udid_reconciles_only_the_selected_session() {
+        let (root, ctx, rec) = selector_fixture();
+        let unrelated = device_layout(&ctx.paths, "second");
+        fs::create_dir_all(&unrelated.device_dir).unwrap();
+        fs::write(&unrelated.session_json, b"invalid").unwrap();
+        let (stop, server) = spawn_mock_serve_health(&root.join("serve.sock"));
+        let live = resolve_device_and_session(&ctx, &rec.udid.to_ascii_lowercase());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        let (dev, active, state, _) = live.unwrap();
+        assert_eq!(dev.udid, rec.udid);
+        assert_eq!(active.as_ref(), Some(&rec));
+        assert_eq!(state, SessionState::Booted);
+
+        let (_, active, state, _) = resolve_device_and_session(&ctx, &rec.udid).unwrap();
+        assert_eq!((active, state), (None, SessionState::Dead));
+        assert!(!device_layout(&ctx.paths, &rec.udid).session_json.exists());
+        assert_eq!(fs::read(&unrelated.session_json).unwrap(), b"invalid");
+        let error = load_session_record(&ctx.paths, "second").unwrap_err();
+        for selector in ["second", "booted", "StandbyPhone", "Twin", "unknown"] {
+            assert_eq!(
+                resolve_device_and_session(&ctx, selector).unwrap_err(),
+                (1, error.clone())
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fleet_selectors_preserve_booted_name_and_error_semantics() {
+        let (root, ctx, rec) = selector_fixture();
+        let (stop, server) = spawn_mock_serve_health(&root.join("serve.sock"));
+        let booted = resolve_device_and_session(&ctx, "booted");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        let (dev, active, state, _) = booted.unwrap();
+        assert_eq!(dev.udid, rec.udid);
+        assert_eq!((active, state), (Some(rec), SessionState::Booted));
+        let (named, active, state, _) = resolve_device_and_session(&ctx, "StandbyPhone").unwrap();
+        assert_eq!(named, dev);
+        assert_eq!((active, state), (None, SessionState::Dead));
+        for (selector, message) in [
+            ("booted", "No devices are booted."),
+            (
+                "Twin",
+                "Multiple devices matched `Twin`; specify UDID instead.",
+            ),
+            ("standbyphone", "Invalid device: standbyphone"),
+            ("unknown", "Invalid device: unknown"),
+        ] {
+            assert_eq!(
+                resolve_device_and_session(&ctx, selector).unwrap_err(),
+                (EXIT_INVALID_DEVICE, message.to_owned())
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn assert_device_list_state(ctx: &SimctlContext, expected_state: &str) {
@@ -2550,11 +2672,11 @@ mod prewarm_settle_tests {
             let env = BTreeMap::from([("XSIM_PREWARM_SETTLE_SECS".to_owned(), value.to_owned())]);
             prewarm_settle_secs(&data, &env)
         };
-        assert_eq!(default_prewarm_settle_secs(&data), 120);
+        assert_eq!(default_prewarm_settle_secs(&data), 180);
         assert_eq!(timeout(" 150 "), 150);
-        assert_eq!(timeout("0"), 120);
+        assert_eq!(timeout("0"), 180);
         fs::create_dir_all(&plist).unwrap();
-        assert_eq!(default_prewarm_settle_secs(&data), 120);
+        assert_eq!(default_prewarm_settle_secs(&data), 180);
         fs::remove_dir(&plist).unwrap();
         fs::write(&plist, b"migrated").unwrap();
         assert_eq!(default_prewarm_settle_secs(&data), 60);

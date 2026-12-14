@@ -424,7 +424,7 @@ static void *worker(void *context)
     return NULL;
 }
 
-static bool is_ui_app(void)
+static bool is_app_executable(void)
 {
     const char *name = getprogname();
     if (!name || !strcmp(name, "SpringBoard") || strstr(name, "WebContent")) return false;
@@ -433,7 +433,7 @@ static bool is_ui_app(void)
     uint32_t size = sizeof(path);
     if (!executable || executable(path, &size) || strstr(path, ".appex/") || strstr(path, ".xpc/")) return false;
     const char *app = strstr(path, ".app/");
-    return app && !strcmp(app + 5, name) && (SYMBOL("UIApplicationMain") || cls("UIApplication"));
+    return app && !strcmp(app + 5, name);
 }
 
 __attribute__((constructor))
@@ -441,7 +441,9 @@ static void start_inspector(void)
 {
     const char *path = getenv("XSIM_WEBINSPECTOR_SOCKET");
     if (!path || !*path || strlen(path) >= sizeof(address.path)) return;
+    if (!is_app_executable()) return;
     cls = SYMBOL("objc_lookUpClass");
+    if (!cls || (!SYMBOL("UIApplicationMain") && !cls("UIApplication"))) return;
     sel = SYMBOL("sel_registerName");
     message = SYMBOL("objc_msgSend");
     push_pool = SYMBOL("objc_autoreleasePoolPush");
@@ -449,8 +451,7 @@ static void start_inspector(void)
     associated = SYMBOL("objc_getAssociatedObject");
     associate = SYMBOL("objc_setAssociatedObject");
     main_queue = SYMBOL("_dispatch_main_q");
-    if (!cls || !sel || !message || !push_pool || !pop_pool || !associated ||
-        !associate || !main_queue || !is_ui_app()) return;
+    if (!sel || !message || !push_pool || !pop_pool || !associated || !associate || !main_queue) return;
     writer_queue = dispatch_queue_create("dev.stackflip.xsim.webinspector", NULL);
     if (!writer_queue) return;
     void (*reg)(void (*)(const void *, long)) = SYMBOL("_dyld_register_func_for_add_image");

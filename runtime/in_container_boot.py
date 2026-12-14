@@ -18,6 +18,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Sequence
@@ -1310,6 +1311,17 @@ def _sync_dserver_log(prefix: Path, session_dir: Path) -> None:
             os.chmod(dst, 0o644)
 
 
+def _install_stop_handlers() -> threading.Event:
+    stop_event = threading.Event()
+
+    def stop(_signum: int, _frame: object) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    return stop_event
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _raise_nofile_soft_limit()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1563,15 +1575,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         print("XSIM_BOOT_DISPATCHED", json.dumps(phases), flush=True)
 
-        stopping = False
-
-        def _on_signal(_signum: int, _frame: object) -> None:
-            nonlocal stopping
-            stopping = True
-
-        signal.signal(signal.SIGTERM, _on_signal)
-        signal.signal(signal.SIGINT, _on_signal)
-
+        stop_event = _install_stop_handlers()
         home_ready_marker = session_dir / "home-ready"
         home_ready_written = home_ready_marker.is_file()
         deferred_loaded = not staged["deferred_jobs"]
@@ -1579,7 +1583,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         wallpaper_seen_at: float | None = None
         shm_path = socket_dir / "frames.shm"
         shm_ratio_cache: dict[str, tuple[int, tuple[float, float, int]]] = {}
-        while not stopping:
+        while not stop_event.is_set():
             if not home_ready_written or not deferred_loaded:
                 home_ready_exists = home_ready_marker.is_file()
                 if "first_frame_ms" not in phases and _sample_shm_ratios(shm_path, cache=shm_ratio_cache) is not None:
@@ -1629,7 +1633,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         phases["deferred_rc"] = res_def.returncode
                         write_boot_phases()
                         _sync_dserver_log(prefix, session_dir)
-            time.sleep(0.5 if (home_ready_written and deferred_loaded) else 0.05)
+            stop_event.wait(0.5 if home_ready_written and deferred_loaded else 0.05)
 
         with contextlib.suppress(subprocess.TimeoutExpired):
             run_darling(
