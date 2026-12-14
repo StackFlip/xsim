@@ -1160,11 +1160,21 @@ impl PresentedSurfaceRegistry {
         released_indices
     }
 
-    pub(crate) fn resolve_present_source_scoped(
+    pub(crate) fn holders_scoped(&self, client_scope: u64, iosurface_id: u32) -> Vec<(u64, u32)> {
+        if iosurface_id == 0 {
+            return Vec::new();
+        }
+        let Some(entry) = self.surfaces.get(&(client_scope, iosurface_id)) else {
+            return Vec::new();
+        };
+        collect_entry_holders(entry)
+    }
+
+    pub(crate) fn resolve_present_source_with_holders_scoped(
         &mut self,
         client_scope: u64,
         iosurface_id: u32,
-    ) -> Option<Texture> {
+    ) -> Option<(Texture, Vec<(u64, u32)>)> {
         if iosurface_id == 0 {
             return None;
         }
@@ -1172,9 +1182,20 @@ impl PresentedSurfaceRegistry {
         self.presented_ids.insert(key);
         self.orphan_dirty_order.retain(|&id| id != key);
         let entry = self.surfaces.get_mut(&key)?;
+        let holders = collect_entry_holders(entry);
         entry.gpu_dirty = false;
         entry.gpu_dirty_writer = None;
-        Some(entry.texture.clone())
+        Some((entry.texture.clone(), holders))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_present_source_scoped(
+        &mut self,
+        client_scope: u64,
+        iosurface_id: u32,
+    ) -> Option<Texture> {
+        self.resolve_present_source_with_holders_scoped(client_scope, iosurface_id)
+            .map(|(tex, _)| tex)
     }
 
     #[cfg(test)]
@@ -1218,6 +1239,16 @@ impl PresentedSurfaceRegistry {
             .retain(|&(scope, _)| scope != client_scope);
         indices
     }
+}
+
+fn collect_entry_holders(entry: &SharedSurfaceEntry) -> Vec<(u64, u32)> {
+    let mut holders: Vec<(u64, u32)> = entry.holders.iter().copied().collect();
+    if let Some(writer) = entry.gpu_dirty_writer
+        && !holders.iter().any(|&(proc_ref, _)| proc_ref == writer)
+    {
+        holders.push((writer, 0));
+    }
+    holders
 }
 
 /// Wait for all command buffers in `pending` to finish without errors.

@@ -17,8 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{
     ClientQuotaDelta, DeferredReleases, PipelineFinisher, PreparedComputePipeline,
-    PreparedGetBytes, PreparedReplaceRegion, PresentedSurfaceRegistry, SubmitResult,
-    SubmitStepOutcome, VulkanHost, decode_texture_view_ex_req,
+    PreparedGetBytes, PreparedReplaceRegion, PreparedSubmit, PresentedSurfaceRegistry,
+    SubmitResult, SubmitStepOutcome, VulkanHost, decode_texture_view_ex_req,
 };
 use crate::config::DaemonArgs;
 use crate::display::{DisplayRouter, export_presented_dmabuf_since};
@@ -404,7 +404,6 @@ fn dispatch_request(
         }
         OP_PRESENT_IOSURFACE => match dispatch_present_iosurface(
             &handles.host,
-            &handles.surfaces,
             &handles.displays,
             session.conn_scope,
             req,
@@ -938,20 +937,54 @@ fn dispatch_release_iosurface(
     Ok((MvhResp::ok(0, 0), Vec::new()))
 }
 
+const MAX_LOCKED_OP_RETRIES: usize = 8;
+
+fn sync_buffers_batch_locked(
+    host: &Arc<Mutex<VulkanHost>>,
+    process_ref: u64,
+    payload: &[u8],
+    t_req: Option<Instant>,
+) -> Result<(u64, u32, u64, Option<Instant>), String> {
+    let mut lock_wait_us = 0_u64;
+    let mut attempt = 0_usize;
+    loop {
+        let t_lock = t_req.map(|_| Instant::now());
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        lock_wait_us = lock_wait_us.saturating_add(t_lock.map_or(0, elapsed_us));
+        let (pending_cbs, entries, deferred) =
+            guard.prepare_sync_buffers_batch(process_ref, payload)?;
+        if !pending_cbs.is_empty() && attempt < MAX_LOCKED_OP_RETRIES {
+            drop(guard);
+            VulkanHost::drain_cbs(&pending_cbs)?;
+            finish_deferred_after_wait(host, deferred);
+            attempt = attempt.saturating_add(1);
+            continue;
+        }
+        let mut t_guard = if pending_cbs.is_empty() {
+            guard
+        } else {
+            drop(guard);
+            VulkanHost::drain_cbs(&pending_cbs)?;
+            host.lock().unwrap_or_else(PoisonError::into_inner)
+        };
+        let pool = t_guard.sampler_indices_handle();
+        let pending_pipes = t_guard.apply_deferred_releases_locked(deferred);
+        let t_op = t_req.map(|_| Instant::now());
+        let (total_bytes, count) = VulkanHost::finish_sync_buffers_batch(&[], &entries)?;
+        drop(t_guard);
+        VulkanHost::drain_deferred_pipelines_unlocked(&pool, pending_pipes);
+        return Ok((total_bytes, count, lock_wait_us, t_op));
+    }
+}
+
 fn dispatch_sync_buffers_batch(
     host: &Arc<Mutex<VulkanHost>>,
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
 ) -> Result<(MvhResp, Vec<u8>), String> {
-    let (pending_cbs, entries, deferred) = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_sync_buffers_batch(req.process_ref, payload)?
-    };
-    let lock_wait_us = t_req.map_or(0, elapsed_us);
-    let t_op = t_req.map(|_| Instant::now());
-    let (total_bytes, count) = VulkanHost::finish_sync_buffers_batch(&pending_cbs, &entries)?;
-    finish_deferred_after_wait(host, deferred);
+    let (total_bytes, count, lock_wait_us, t_op) =
+        sync_buffers_batch_locked(host, req.process_ref, payload, t_req)?;
     if let (Some(t0), Some(t1)) = (t_req, t_op) {
         log_line(&format!(
             "FRAME_TRACE vulkan_sync_buffers_batch ts_wall_us={} process_ref={} count={count} lock_wait_us={lock_wait_us} sync_us={} total_us={} bytes={total_bytes}",
@@ -1013,32 +1046,53 @@ fn parse_replace_region_shmem_meta(
     })
 }
 
-fn finish_replace_region_post_lock(
+fn upload_replace_region_locked(
     host: &Arc<Mutex<VulkanHost>>,
     process_ref: u64,
-    tex_ref: u32,
+    prep: &mut PreparedReplaceRegion,
     shmem_meta: Option<&ReplaceRegionShmemMeta>,
-    newly_mapped: Option<Arc<MmapReadOnly>>,
-    deferred: DeferredReleases,
-) {
-    if deferred.is_empty() && newly_mapped.is_none() {
-        return;
-    }
-    let (sampler_pool, pending_pipes) = {
+    mut newly_mapped: Option<Arc<MmapReadOnly>>,
+    pixels: &[u8],
+    t_req: Option<Instant>,
+) -> Result<(u32, usize, Option<Instant>), String> {
+    let mut pending_cbs = prep.take_pending_cbs();
+    let mut attempt = 0_usize;
+    loop {
+        if !pending_cbs.is_empty() {
+            VulkanHost::drain_cbs(&pending_cbs)?;
+        }
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        if let (Some(meta), Some(new_map)) = (shmem_meta, newly_mapped) {
-            guard.cache_replace_region_shm(process_ref, tex_ref, meta.dev, meta.ino, new_map);
+        let more_cbs = guard.drain_replace_region_conflicts(process_ref, prep);
+        if !more_cbs.is_empty() && attempt < MAX_LOCKED_OP_RETRIES {
+            drop(guard);
+            pending_cbs = more_cbs;
+            attempt = attempt.saturating_add(1);
+            continue;
         }
-        if deferred.is_empty() {
-            (None, Vec::new())
+        let mut u_guard = if more_cbs.is_empty() {
+            guard
         } else {
-            let pool = guard.sampler_indices_handle();
-            let pending = guard.apply_deferred_releases_locked(deferred);
-            (Some(pool), pending)
+            drop(guard);
+            VulkanHost::drain_cbs(&more_cbs)?;
+            host.lock().unwrap_or_else(PoisonError::into_inner)
+        };
+        if let (Some(meta), Some(new_map)) = (shmem_meta, newly_mapped.take()) {
+            u_guard.cache_replace_region_shm(
+                process_ref,
+                prep.tex_ref(),
+                meta.dev,
+                meta.ino,
+                new_map,
+            );
         }
-    };
-    if let Some(pool) = sampler_pool {
+        let pool = u_guard.sampler_indices_handle();
+        let pending_pipes =
+            u_guard.apply_deferred_releases_locked(std::mem::take(&mut prep.deferred));
+        let t_op = t_req.map(|_| Instant::now());
+        let (tex_ref, written) = VulkanHost::upload_replace_region(prep, pixels)?;
+        drop(u_guard);
         VulkanHost::drain_deferred_pipelines_unlocked(&pool, pending_pipes);
+        return Ok((tex_ref, written, t_op));
     }
 }
 
@@ -1082,17 +1136,16 @@ fn dispatch_replace_region(
         )?,
         _ => slice_checked(payload, 92, payload.len(), "replace_region pixels")?,
     };
-    let t_op = t_req.map(|_| Instant::now());
-    let (tex_ref, written) = VulkanHost::finish_replace_region(&prep, pixels)?;
-    drop(map_guard);
-    finish_replace_region_post_lock(
+    let (tex_ref, written, t_op) = upload_replace_region_locked(
         host,
         req.process_ref,
-        tex_ref,
+        &mut prep,
         shmem_meta.as_ref(),
         newly_mapped,
-        std::mem::take(&mut prep.deferred),
-    );
+        pixels,
+        t_req,
+    )?;
+    drop(map_guard);
     if let (Some(t0), Some(t1)) = (t_req, t_op) {
         log_line(&format!(
             "FRAME_TRACE vulkan_replace_region ts_wall_us={} process_ref={} tex_ref={tex_ref} lock_wait_us={lock_wait_us} replace_us={} total_us={} bytes={written}",
@@ -1167,6 +1220,46 @@ fn dispatch_sync_buffer_to_shmem(
     Ok((MvhResp::ok(copied as u64, 0), Vec::new()))
 }
 
+fn sync_buffer_in_locked(
+    host: &Arc<Mutex<VulkanHost>>,
+    process_ref: u64,
+    buf_ref: u32,
+    offset: u64,
+    payload: &[u8],
+    t_req: Option<Instant>,
+) -> Result<(usize, u64, Option<Instant>), String> {
+    let mut lock_wait_us = 0_u64;
+    let mut attempt = 0_usize;
+    loop {
+        let t_lock = t_req.map(|_| Instant::now());
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        lock_wait_us = lock_wait_us.saturating_add(t_lock.map_or(0, elapsed_us));
+        let (pending_cbs, buffer, deferred) =
+            guard.prepare_sync_buffer(process_ref, buf_ref, true)?;
+        if !pending_cbs.is_empty() && attempt < MAX_LOCKED_OP_RETRIES {
+            drop(guard);
+            VulkanHost::drain_cbs(&pending_cbs)?;
+            finish_deferred_after_wait(host, deferred);
+            attempt = attempt.saturating_add(1);
+            continue;
+        }
+        let mut w_guard = if pending_cbs.is_empty() {
+            guard
+        } else {
+            drop(guard);
+            VulkanHost::drain_cbs(&pending_cbs)?;
+            host.lock().unwrap_or_else(PoisonError::into_inner)
+        };
+        let pool = w_guard.sampler_indices_handle();
+        let pending_pipes = w_guard.apply_deferred_releases_locked(deferred);
+        let t_op = t_req.map(|_| Instant::now());
+        let written = VulkanHost::finish_sync_buffer_in(&[], &buffer, buf_ref, offset, payload)?;
+        drop(w_guard);
+        VulkanHost::drain_deferred_pipelines_unlocked(&pool, pending_pipes);
+        return Ok((written, lock_wait_us, t_op));
+    }
+}
+
 fn dispatch_sync_buffer(
     host: &Arc<Mutex<VulkanHost>>,
     req: &MvhReq,
@@ -1183,16 +1276,9 @@ fn dispatch_sync_buffer(
     if req.arg1 == 1 && (req.flags & FLAG_SYNC_TO_SHMEM) != 0 {
         return dispatch_sync_buffer_to_shmem(host, req, buf_ref, t_req);
     }
-    let (pending_cbs, buffer, deferred) = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_sync_buffer(req.process_ref, buf_ref, req.arg1 == 0)?
-    };
-    let lock_wait_us = t_req.map_or(0, elapsed_us);
-    let t_op = t_req.map(|_| Instant::now());
     if req.arg1 == 0 {
-        let written =
-            VulkanHost::finish_sync_buffer_in(&pending_cbs, &buffer, buf_ref, req.arg2, payload)?;
-        finish_deferred_after_wait(host, deferred);
+        let (written, lock_wait_us, t_op) =
+            sync_buffer_in_locked(host, req.process_ref, buf_ref, req.arg2, payload, t_req)?;
         if let (Some(t0), Some(t1)) = (t_req, t_op) {
             log_line(&format!(
                 "FRAME_TRACE vulkan_sync_buffer ts_wall_us={} process_ref={} buf_ref={buf_ref} dir=in lock_wait_us={lock_wait_us} sync_us={} total_us={} bytes={written}",
@@ -1204,6 +1290,12 @@ fn dispatch_sync_buffer(
         }
         return Ok((MvhResp::ok(written as u64, 0), Vec::new()));
     }
+    let (pending_cbs, buffer, deferred) = {
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.prepare_sync_buffer(req.process_ref, buf_ref, false)?
+    };
+    let lock_wait_us = t_req.map_or(0, elapsed_us);
+    let t_op = t_req.map(|_| Instant::now());
     let bytes = VulkanHost::finish_sync_buffer_out(&pending_cbs, &buffer, buf_ref, req.arg2)?;
     finish_deferred_after_wait(host, deferred);
     let bytes_len = usize_to_u32(bytes.len(), "sync_buffer_out")?;
@@ -1243,6 +1335,55 @@ fn encode_submit_written_resources(
     Ok(out)
 }
 
+struct SubmitWaitAccum {
+    pipe: u64,
+    prior: u64,
+    lock: u64,
+}
+
+fn drain_submit_waits(
+    prep: &PreparedSubmit,
+    t_req: Option<Instant>,
+    acc: &mut SubmitWaitAccum,
+) -> Result<(), String> {
+    let t_pipe = t_req.map(|_| Instant::now());
+    for slot in &prep.pending_pipelines {
+        if let Err(_err) = slot.wait_ready() {}
+    }
+    acc.pipe = acc.pipe.saturating_add(t_pipe.map_or(0, elapsed_us));
+    let t_wait = Instant::now();
+    VulkanHost::drain_cbs(&prep.pending_cbs)?;
+    acc.prior = acc
+        .prior
+        .saturating_add(u64::try_from(t_wait.elapsed().as_micros()).unwrap_or(u64::MAX));
+    Ok(())
+}
+
+fn finish_sync_writeback_step(
+    host: &Arc<Mutex<VulkanHost>>,
+    process_ref: u64,
+    async_wb: bool,
+    wb: crate::backend::PendingSyncWriteback,
+    acc: &SubmitWaitAccum,
+) -> Result<(SubmitResult, Vec<u32>, u64, u64), String> {
+    let sync_res = VulkanHost::wait_sync_writeback(&wb)?;
+    let mut guard3 = host.lock().unwrap_or_else(PoisonError::into_inner);
+    let sampler_pool = guard3.sampler_indices_handle();
+    let pending_pipes = guard3.apply_deferred_releases_locked(wb.prior_deferred);
+    let res = guard3.finish_sync_writeback_deferred(process_ref, sync_res)?;
+    let tags: Vec<u32> = if async_wb {
+        res.gpu_written_buffers
+            .iter()
+            .map(|&r| guard3.written_buffer_tag(process_ref, r))
+            .collect()
+    } else {
+        vec![0; res.gpu_written_buffers.len()]
+    };
+    drop(guard3);
+    VulkanHost::drain_deferred_pipelines_unlocked(&sampler_pool, pending_pipes);
+    Ok((res, tags, acc.pipe, acc.lock))
+}
+
 fn execute_submit_phases(
     host: &Arc<Mutex<VulkanHost>>,
     process_ref: u64,
@@ -1253,71 +1394,61 @@ fn execute_submit_phases(
     t_req: Option<Instant>,
 ) -> Result<(SubmitResult, Vec<u32>, u64, u64), String> {
     let ref_bufs = crate::command_buffer::collect_referenced_buffer_refs(seg_count, payload);
-    let t_lock = t_req.map(|_| Instant::now());
-    let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut lock_wait_us = t_lock.map_or(0, elapsed_us);
-    let prep = guard.prepare_submit(process_ref, ref_bufs.as_deref(), seg_count, payload)?;
-    let (outcome, pipe_wait_us) = if prep.needs_unlocked_wait() {
-        drop(guard);
-        let t_pipe = t_req.map(|_| Instant::now());
-        for slot in &prep.pending_pipelines {
-            if let Err(_err) = slot.wait_ready() {}
+    let mut acc = SubmitWaitAccum {
+        pipe: 0,
+        prior: 0,
+        lock: 0,
+    };
+    let mut attempt = 0_usize;
+    let outcome = loop {
+        let t_lock = t_req.map(|_| Instant::now());
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        acc.lock = acc.lock.saturating_add(t_lock.map_or(0, elapsed_us));
+        let prep = guard.prepare_submit(process_ref, ref_bufs.as_deref(), seg_count, payload)?;
+        if !prep.needs_unlocked_wait() {
+            let out = guard.encode_and_commit_submit(
+                process_ref,
+                queue_ref,
+                seg_count,
+                payload,
+                async_wb,
+                &prep.dirty_shmem,
+                acc.prior,
+                prep.prep_us,
+            )?;
+            drop(guard);
+            break out;
         }
-        let pipe_wait_us = t_pipe.map_or(0, elapsed_us);
-        let t_wait = Instant::now();
-        VulkanHost::drain_cbs(&prep.pending_cbs)?;
-        let prior_wait_us = u64::try_from(t_wait.elapsed().as_micros()).unwrap_or(u64::MAX);
+        drop(guard);
+        drain_submit_waits(&prep, t_req, &mut acc)?;
+        attempt = attempt.saturating_add(1);
+        if attempt < MAX_LOCKED_OP_RETRIES {
+            finish_deferred_after_wait(host, prep.deferred);
+            continue;
+        }
         let t_lock2 = t_req.map(|_| Instant::now());
         let mut guard2 = host.lock().unwrap_or_else(PoisonError::into_inner);
-        lock_wait_us = lock_wait_us.saturating_add(t_lock2.map_or(0, elapsed_us));
+        acc.lock = acc.lock.saturating_add(t_lock2.map_or(0, elapsed_us));
         let sampler_pool = guard2.sampler_indices_handle();
         let pending_pipes = guard2.apply_deferred_releases_locked(prep.deferred);
-        let outcome = guard2.encode_and_commit_submit(
+        let out = guard2.encode_and_commit_submit(
             process_ref,
             queue_ref,
             seg_count,
             payload,
             async_wb,
             &prep.dirty_shmem,
-            prior_wait_us,
+            acc.prior,
             prep.prep_us,
         )?;
         drop(guard2);
         VulkanHost::drain_deferred_pipelines_unlocked(&sampler_pool, pending_pipes);
-        (outcome, pipe_wait_us)
-    } else {
-        let outcome = guard.encode_and_commit_submit(
-            process_ref,
-            queue_ref,
-            seg_count,
-            payload,
-            async_wb,
-            &prep.dirty_shmem,
-            0,
-            prep.prep_us,
-        )?;
-        drop(guard);
-        (outcome, 0)
+        break out;
     };
     match outcome {
-        SubmitStepOutcome::Done(res, mask) => Ok((res, mask, pipe_wait_us, lock_wait_us)),
+        SubmitStepOutcome::Done(res, mask) => Ok((res, mask, acc.pipe, acc.lock)),
         SubmitStepOutcome::NeedSyncWriteback(wb) => {
-            let sync_res = VulkanHost::wait_sync_writeback(&wb)?;
-            let mut guard3 = host.lock().unwrap_or_else(PoisonError::into_inner);
-            let sampler_pool = guard3.sampler_indices_handle();
-            let pending_pipes = guard3.apply_deferred_releases_locked(wb.prior_deferred);
-            let res = guard3.finish_sync_writeback_deferred(process_ref, sync_res)?;
-            let tags: Vec<u32> = if async_wb {
-                res.gpu_written_buffers
-                    .iter()
-                    .map(|&r| guard3.written_buffer_tag(process_ref, r))
-                    .collect()
-            } else {
-                vec![0; res.gpu_written_buffers.len()]
-            };
-            drop(guard3);
-            VulkanHost::drain_deferred_pipelines_unlocked(&sampler_pool, pending_pipes);
-            Ok((res, tags, pipe_wait_us, lock_wait_us))
+            finish_sync_writeback_step(host, process_ref, async_wb, wb, &acc)
         }
     }
 }
@@ -1407,7 +1538,6 @@ fn dispatch_get_presented_dmabuf(
 
 fn dispatch_present_iosurface(
     host: &Arc<Mutex<VulkanHost>>,
-    surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     displays: &Arc<DisplayRouter>,
     default_scope: u64,
     req: &MvhReq,
@@ -1417,25 +1547,26 @@ fn dispatch_present_iosurface(
     let iosurface_id = u64_to_u32(req.arg0, "iosurface_id")?;
     let present_req =
         crate::display::DisplayPresenter::decode_present_req(req.arg1, req.arg2, payload)?;
-    let client_scope = if req.process_ref != 0 {
-        host.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .process_scope(req.process_ref)?
-    } else {
-        default_scope
-    };
-    let src_tex = {
-        let mut guard = surfaces.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.resolve_present_source_scoped(client_scope, iosurface_id)
+    let (client_scope, prep_opt) = {
+        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+        let client_scope = if req.process_ref != 0 {
+            guard.process_scope(req.process_ref)?
+        } else {
+            default_scope
+        };
+        let prep = guard.prepare_present_iosurface(client_scope, iosurface_id);
+        (client_scope, prep)
     };
     let lock_wait_us = t_req.map_or(0, elapsed_us);
     let t_op = t_req.map(|_| Instant::now());
-    let (gpu_direct, stats) = if let Some(src_tex) = src_tex {
+    let (gpu_direct, stats) = if let Some(prep) = prep_opt {
+        VulkanHost::drain_cbs(&prep.pending_cbs)?;
+        finish_deferred_after_wait(host, prep.deferred);
         let disp = displays.presenter_for(client_scope, present_req.display_id)?;
         let s = disp
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .present_iosurface(&src_tex, &present_req)?;
+            .present_iosurface(&prep.src_tex, &present_req)?;
         (1u32, Some(s))
     } else {
         (0u32, None)

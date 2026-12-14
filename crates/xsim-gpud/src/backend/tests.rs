@@ -2468,3 +2468,182 @@ fn live_lavapipe_retains_more_than_64_orphan_dirty_surfaces_and_releases_explici
     assert!(host.release_process(pref));
     assert!(host.shutdown());
 }
+
+#[test]
+fn live_hardware_host_imported_submit_drains_synchronously_and_delete_drains_readers() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Ok(mut host) = VulkanHost::open(None, BackendPreference::Hardware, 4, None, None) else {
+        return;
+    };
+    let pref = host.new_process();
+    let queue_ref = host.new_command_queue(pref, 32).expect("queue");
+    let fd = crate::protocol::create_memfd_with_bytes("hw-sync-ro", &vec![0x42u8; 32768], 32768);
+    let (buf_ref, mode) = host
+        .new_buffer(pref, 32768, 0, 32768, Some(fd), &[])
+        .expect("buf");
+    if mode != "host_import" {
+        assert!(host.release_process(pref));
+        assert!(host.shutdown());
+        return;
+    }
+
+    let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
+    let (tex_ref, _, _, _) = host.new_texture(pref, &tex_raw, false, 0).expect("tex");
+    let mut blit_pay = [0u8; 88];
+    blit_pay[0..4].copy_from_slice(&buf_ref.to_le_bytes());
+    blit_pay[4..8].copy_from_slice(&tex_ref.to_le_bytes());
+    blit_pay[16..24].copy_from_slice(&16_u64.to_le_bytes());
+    blit_pay[24..32].copy_from_slice(&64_u64.to_le_bytes());
+    blit_pay[32..40].copy_from_slice(&4_u64.to_le_bytes());
+    blit_pay[40..48].copy_from_slice(&4_u64.to_le_bytes());
+    blit_pay[48..56].copy_from_slice(&1_u64.to_le_bytes());
+    let seg = build_test_segment_block(2, 0, 0, &make_cmd_packet(300, &blit_pay));
+    let payload = pack_test_segments(&[seg]);
+    let prepared = host
+        .prepare_submit(pref, Some(&[buf_ref]), 1, &payload)
+        .expect("prepare submit");
+    let outcome = host
+        .encode_and_commit_submit(
+            pref,
+            queue_ref,
+            1,
+            &payload,
+            true,
+            &prepared.dirty_shmem,
+            0,
+            0,
+        )
+        .expect("encode submit");
+    let SubmitStepOutcome::NeedSyncWriteback(wb) = outcome else {
+        panic!("expected synchronous drain for CB reading host_imported buffer");
+    };
+    let sync_res = VulkanHost::wait_sync_writeback(&wb).expect("wait sync");
+    host.apply_deferred_releases_sync(wb.prior_deferred);
+    host.finish_sync_writeback_deferred(pref, sync_res)
+        .expect("finish deferred");
+
+    {
+        let proc = host.processes.get_mut(&pref).expect("proc");
+        push_test_in_flight_buffers(proc, queue_ref, vec![buf_ref], vec![], true);
+    }
+    let del_plan = host
+        .prepare_delete_object(pref, 1000, u64::from(buf_ref))
+        .expect("prepare delete");
+    assert_eq!(del_plan.cbs_to_drain.len(), 1);
+    VulkanHost::drain_cbs(&del_plan.cbs_to_drain).expect("drain reader cbs");
+    host.apply_deferred_releases_sync(del_plan.deferred);
+    assert!(del_plan.removed);
+
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}
+
+#[test]
+fn live_lavapipe_replace_region_drains_cross_process_iosurface_holders() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let proc_a = host.new_process_with_scope(0x51).expect("proc_a");
+    let proc_b = host.new_process_with_scope(0x51).expect("proc_b");
+    let q_b = host.new_command_queue(proc_b, 32).expect("q_b");
+    let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
+    let (tex_a, _, _, _) = host
+        .new_texture(proc_a, &tex_raw, true, 7701)
+        .expect("tex_a");
+    let (tex_b, _, _, share_b) = host
+        .new_texture(proc_b, &tex_raw, true, 7701)
+        .expect("tex_b");
+    assert!(share_b.reused_existing);
+    {
+        let proc = host.processes.get_mut(&proc_b).expect("proc_b");
+        let cb = proc
+            .queues
+            .get(&q_b)
+            .expect("q_b")
+            .command_buffer()
+            .expect("cb");
+        cb.commit().expect("commit");
+        proc.in_flight.push_back(InFlightSubmission {
+            cb,
+            touched_buffers: vec![],
+            written_buffers: vec![],
+            touched_textures: vec![tex_b],
+            deferred_texture_indices: vec![],
+            deferred_sampler_indices: vec![],
+            deferred_pending_pipelines: vec![],
+            deferred_buffers: vec![],
+        });
+    }
+    let pixels = vec![0x7f_u8; 64];
+    let rep_cmd = build_texture_region_cmd(2, tex_a, [0; 3], [4, 4, 1], (0, 0), (16, 0), &pixels);
+    let mut prep = host
+        .prepare_replace_region(proc_a, &rep_cmd, None)
+        .expect("prepare replace");
+    let pending = prep.take_pending_cbs();
+    assert_eq!(pending.len(), 1);
+    assert!(
+        host.processes
+            .get(&proc_b)
+            .expect("proc_b")
+            .in_flight
+            .is_empty()
+    );
+    VulkanHost::drain_cbs(&pending).expect("drain holder cb");
+    VulkanHost::upload_replace_region(&prep, &pixels).expect("upload");
+    host.apply_deferred_releases_sync(prep.deferred);
+    assert!(host.release_process(proc_a));
+    assert!(host.release_process(proc_b));
+    assert!(host.shutdown());
+}
+
+#[test]
+fn live_lavapipe_present_iosurface_drains_holder_in_flight_cbs() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host =
+        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process_with_scope(0x52).expect("pref");
+    let queue_ref = host.new_command_queue(pref, 32).expect("q");
+    let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
+    let (tex_ref, _, _, _) = host.new_texture(pref, &tex_raw, true, 8801).expect("tex");
+    {
+        let proc = host.processes.get_mut(&pref).expect("proc");
+        let cb = proc
+            .queues
+            .get(&queue_ref)
+            .expect("q")
+            .command_buffer()
+            .expect("cb");
+        cb.commit().expect("commit");
+        proc.in_flight.push_back(InFlightSubmission {
+            cb,
+            touched_buffers: vec![],
+            written_buffers: vec![],
+            touched_textures: vec![tex_ref],
+            deferred_texture_indices: vec![],
+            deferred_sampler_indices: vec![],
+            deferred_pending_pipelines: vec![],
+            deferred_buffers: vec![],
+        });
+    }
+    let prepared = host
+        .prepare_present_iosurface(0x52, 8801)
+        .expect("prepare present");
+    assert_eq!(prepared.pending_cbs.len(), 1);
+    assert!(
+        host.processes
+            .get(&pref)
+            .expect("proc")
+            .in_flight
+            .is_empty()
+    );
+    VulkanHost::drain_cbs(&prepared.pending_cbs).expect("drain holder cb");
+    host.apply_deferred_releases_sync(prepared.deferred);
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}

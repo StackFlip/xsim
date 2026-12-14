@@ -191,8 +191,26 @@ pub(crate) struct CompiledComputePipeline {
 pub(crate) struct PreparedReplaceRegion {
     cmd: decode::TextureRegionCmd,
     texture: Texture,
+    client_scope: u64,
+    iosurface_id: u32,
     pending_cbs: Vec<CommandBuffer>,
     pub(crate) cached_shm: Option<Arc<MmapReadOnly>>,
+    pub(crate) deferred: DeferredReleases,
+}
+
+impl PreparedReplaceRegion {
+    pub(crate) fn take_pending_cbs(&mut self) -> Vec<CommandBuffer> {
+        std::mem::take(&mut self.pending_cbs)
+    }
+
+    pub(crate) const fn tex_ref(&self) -> u32 {
+        self.cmd.tex_ref
+    }
+}
+
+pub(crate) struct PreparedPresentIosurface {
+    pub(crate) src_tex: Texture,
+    pub(crate) pending_cbs: Vec<CommandBuffer>,
     pub(crate) deferred: DeferredReleases,
 }
 
@@ -2092,7 +2110,9 @@ impl VulkanHost {
                 buffer: std::mem::replace(&mut hosted.buffer, rep.buffer),
                 block: std::mem::replace(&mut hosted.block, rep.block),
             };
-            if proc.detach_in_flight_buffer_read(buf_ref, old).is_some() {
+            if hosted.sync_from_guest_shmem().is_err()
+                || proc.detach_in_flight_buffer_read(buf_ref, old).is_some()
+            {
                 stall_refs.push(buf_ref);
             }
         }
@@ -2219,7 +2239,10 @@ impl VulkanHost {
             &report.gpu_written_textures,
         );
         let counts = [report.passes, report.draws, report.blits, report.dispatches];
-        if !async_shmem_writeback && any_buffer_needs_gpu_write_drain(proc, &dedup_bufs) {
+        let sync_host_import = any_buffer_is_host_imported(proc, &dedup_touched);
+        if sync_host_import
+            || (!async_shmem_writeback && any_buffer_needs_gpu_write_drain(proc, &dedup_bufs))
+        {
             let (prior_cbs, prior_deferred) = proc.take_in_flight();
             return Ok(SubmitStepOutcome::NeedSyncWriteback(PendingSyncWriteback {
                 cb,
@@ -2690,7 +2713,7 @@ impl VulkanHost {
     ) -> Result<PreparedReplaceRegion, String> {
         let cmd = decode::decode_texture_region_cmd(cmd_bytes, 2)?;
         let mut deferred = DeferredReleases::default();
-        let (client_scope, texture, iosurface_id, cached_shm, pending_cbs) = {
+        let (client_scope, texture, iosurface_id, cached_shm, mut pending_cbs) = {
             let proc = self
                 .processes
                 .get_mut(&process_ref)
@@ -2714,11 +2737,19 @@ impl VulkanHost {
             (client_scope, texture, iosurface_id, cached_shm, cbs)
         };
         if iosurface_id != 0 {
-            let released_idx = self
-                .surfaces
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear_gpu_dirty_scoped(client_scope, iosurface_id);
+            let (holders, released_idx) = {
+                let mut surfaces = self.surfaces.lock().unwrap_or_else(PoisonError::into_inner);
+                let holders = surfaces.holders_scoped(client_scope, iosurface_id);
+                let released_idx = surfaces.clear_gpu_dirty_scoped(client_scope, iosurface_id);
+                (holders, released_idx)
+            };
+            drain_iosurface_holders(
+                &mut self.processes,
+                &holders,
+                Some(process_ref),
+                &mut pending_cbs,
+                &mut deferred,
+            );
             if let Some(idx) = released_idx {
                 deferred.texture_indices.push(idx);
             }
@@ -2730,10 +2761,41 @@ impl VulkanHost {
         Ok(PreparedReplaceRegion {
             cmd,
             texture,
+            client_scope,
+            iosurface_id,
             pending_cbs,
             cached_shm,
             deferred,
         })
+    }
+
+    pub(crate) fn drain_replace_region_conflicts(
+        &mut self,
+        process_ref: u64,
+        prep: &mut PreparedReplaceRegion,
+    ) -> Vec<CommandBuffer> {
+        let mut cbs = Vec::new();
+        if let Some(proc) = self.processes.get_mut(&process_ref) {
+            let refs = texture_family_refs(proc, prep.cmd.tex_ref);
+            let (proc_cbs, d) = proc.take_in_flight_for_texture(&refs);
+            cbs.extend(proc_cbs);
+            prep.deferred.merge(d);
+        }
+        if prep.iosurface_id != 0 {
+            let holders = self
+                .surfaces
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .holders_scoped(prep.client_scope, prep.iosurface_id);
+            drain_iosurface_holders(
+                &mut self.processes,
+                &holders,
+                Some(process_ref),
+                &mut cbs,
+                &mut prep.deferred,
+            );
+        }
+        cbs
     }
 
     pub(crate) fn cache_replace_region_shm(
@@ -2751,15 +2813,14 @@ impl VulkanHost {
         }
     }
 
-    /// Drain pending GPU work and upload pixels into the prepared texture (no [`VulkanHost`] lock).
+    /// Upload pixels into the prepared texture without draining CBs (caller already drained them).
     ///
     /// # Errors
-    /// Returns an error on GPU failure or `Texture::replace_region` error.
-    pub(crate) fn finish_replace_region(
+    /// Returns an error on `Texture::replace_region` failure.
+    pub(crate) fn upload_replace_region(
         prep: &PreparedReplaceRegion,
         pixels: &[u8],
     ) -> Result<(u32, usize), String> {
-        wait_all_cbs(&prep.pending_cbs)?;
         prep.texture
             .replace_region(
                 prep.cmd.region,
@@ -2771,6 +2832,19 @@ impl VulkanHost {
             )
             .map_err(|e| format!("Texture::replace_region failed: {e}"))?;
         Ok((prep.cmd.tex_ref, pixels.len()))
+    }
+
+    /// Drain pending GPU work and upload pixels into the prepared texture (no [`VulkanHost`] lock).
+    ///
+    /// # Errors
+    /// Returns an error on GPU failure or `Texture::replace_region` error.
+    #[cfg(test)]
+    pub(crate) fn finish_replace_region(
+        prep: &PreparedReplaceRegion,
+        pixels: &[u8],
+    ) -> Result<(u32, usize), String> {
+        wait_all_cbs(&prep.pending_cbs)?;
+        Self::upload_replace_region(prep, pixels)
     }
 
     /// Upload CPU pixel bytes into a Shared texture region (drains in-flight GPU work first).
@@ -3202,6 +3276,34 @@ impl VulkanHost {
 
     /// Present one `IOSurface` directly from its owning GPU texture to scoped `GpuCanvas` + async `frames.shm`.
     ///
+    pub(crate) fn prepare_present_iosurface(
+        &mut self,
+        client_scope: u64,
+        iosurface_id: u32,
+    ) -> Option<PreparedPresentIosurface> {
+        let (src_tex, holders) = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resolve_present_source_with_holders_scoped(client_scope, iosurface_id)?;
+        let mut pending_cbs = Vec::new();
+        let mut deferred = DeferredReleases::default();
+        drain_iosurface_holders(
+            &mut self.processes,
+            &holders,
+            None,
+            &mut pending_cbs,
+            &mut deferred,
+        );
+        Some(PreparedPresentIosurface {
+            src_tex,
+            pending_cbs,
+            deferred,
+        })
+    }
+
+    /// Snapshots and presents `iosurface_id` from a caller-owned `DisplayPresenter` in unit tests.
+    ///
     /// # Errors
     /// Returns an error if request geometry is invalid or GPU encoding fails.
     #[cfg(test)]
@@ -3333,6 +3435,37 @@ fn any_buffer_needs_gpu_write_drain(proc: &ProcessState, buf_refs: &[u32]) -> bo
             .get(r)
             .is_some_and(HostedBuffer::needs_gpu_write_drain)
     })
+}
+
+fn any_buffer_is_host_imported(proc: &ProcessState, buf_refs: &[u32]) -> bool {
+    buf_refs
+        .iter()
+        .any(|r| proc.buffers.get(r).is_some_and(|h| h.host_imported))
+}
+
+fn drain_iosurface_holders(
+    processes: &mut BTreeMap<u64, ProcessState>,
+    holders: &[(u64, u32)],
+    skip_proc: Option<u64>,
+    pending_cbs: &mut Vec<CommandBuffer>,
+    deferred: &mut DeferredReleases,
+) {
+    for &(holder_proc, holder_tex_ref) in holders {
+        if Some(holder_proc) == skip_proc {
+            continue;
+        }
+        let Some(proc) = processes.get_mut(&holder_proc) else {
+            continue;
+        };
+        let (cbs, d) = if holder_tex_ref != 0 {
+            let refs = texture_family_refs(proc, holder_tex_ref);
+            proc.take_in_flight_for_texture(&refs)
+        } else {
+            proc.take_in_flight()
+        };
+        pending_cbs.extend(cbs);
+        deferred.merge(d);
+    }
 }
 
 fn collect_written_buf_tags(
@@ -3560,7 +3693,8 @@ fn delete_buffer_deferred(
         host_imported: hosted.host_imported,
     };
     if hosted.needs_gpu_write_drain() {
-        let (cbs, d) = proc.take_in_flight_for_buffers(&[id], true);
+        let writes_only = !hosted.host_imported;
+        let (cbs, d) = proc.take_in_flight_for_buffers(&[id], writes_only);
         cbs_to_drain.extend(cbs);
         deferred.merge(d);
     }
