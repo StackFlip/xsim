@@ -69,6 +69,8 @@ pub struct ServeHealth {
     pub ok: bool,
     pub frames_received: u64,
     pub input_connected: bool,
+    #[serde(default)]
+    pub orientation: Option<String>,
 }
 
 /// Send HTTP `GET` over an `AF_UNIX` socket and return `(status_code, body)`.

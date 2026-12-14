@@ -18,11 +18,28 @@ use crate::parse_dev::{
     BiometricAction, BiometricOp, LocationAction, LogAction, Predicate, PrivacyAction,
     StatusBarAction, StatusBarOverrides, UiAction, UiContentSize, UiKeyboardMode, valid_locale,
 };
-use crate::session::{SessionState, spawn_in_device_with_env, unix_http_post};
+use crate::session::{
+    ServeHealth, SessionState, probe_serve_health, spawn_in_device_with_env, unix_http_post,
+};
 use crate::store::{SessionRecord, device_layout};
 use crate::{EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE};
 
 const LOG_STREAM_DEFAULT_SECS: u64 = 5;
+
+#[derive(Clone, Copy)]
+struct OrientationSettleConfig {
+    poll_interval: Duration,
+    stable_polls: u8,
+    min_wait_no_frames: Duration,
+    max_wait: Duration,
+}
+
+const DEFAULT_ORIENTATION_SETTLE: OrientationSettleConfig = OrientationSettleConfig {
+    poll_interval: Duration::from_millis(80),
+    stable_polls: 4,
+    min_wait_no_frames: Duration::from_millis(500),
+    max_wait: Duration::from_millis(3500),
+};
 
 pub(crate) fn exec_pbcopy(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
     let bytes = ctx.stdin_bytes.as_deref().unwrap_or_default();
@@ -152,6 +169,13 @@ pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: &UiAction) ->
         return exec_locale(ctx, selector, id.as_deref(), &args)
             .map_or_else(|err| err, SimctlOutcome::ok_text);
     }
+    let before_health = if matches!(action, UiAction::Orientation(_)) {
+        resolve_booted_session(ctx, selector)
+            .ok()
+            .and_then(|(_, record, _)| probe_serve_health(&record.socket_dir.join("serve.sock")))
+    } else {
+        None
+    };
     let (stdout, record) = match run_appctl(ctx, selector, "ui", &args) {
         Ok(result) => result,
         Err(out) => return out,
@@ -164,14 +188,75 @@ pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: &UiAction) ->
             SimctlOutcome::ok_text(stdout)
         }
         UiAction::Orientation(orientation) => {
+            let serve_sock = record.socket_dir.join("serve.sock");
+            wait_for_orientation_settle(&serve_sock, before_health.as_ref(), orientation.as_str());
             drop(unix_http_post(
-                &record.socket_dir.join("serve.sock"),
+                &serve_sock,
                 "/control/orientation?state_only=1",
                 orientation.as_str().as_bytes(),
             ));
             SimctlOutcome::ok_text(String::new())
         }
         _ => SimctlOutcome::ok_text(String::new()),
+    }
+}
+
+/// Wait until `CoreAnimation` rotation frames settle on `serve.sock` before flipping state.
+fn wait_for_orientation_settle(
+    serve_sock: &Path,
+    before: Option<&ServeHealth>,
+    target_orientation: &str,
+) {
+    wait_for_orientation_quiescence_with(
+        before,
+        target_orientation,
+        DEFAULT_ORIENTATION_SETTLE,
+        || probe_serve_health(serve_sock),
+        thread::sleep,
+    );
+}
+
+fn wait_for_orientation_quiescence_with<P, S>(
+    before: Option<&ServeHealth>,
+    target_orientation: &str,
+    cfg: OrientationSettleConfig,
+    mut probe: P,
+    mut sleep: S,
+) where
+    P: FnMut() -> Option<ServeHealth>,
+    S: FnMut(Duration),
+{
+    let Some(first) = probe() else {
+        return;
+    };
+    let before_frames = before.map_or(first.frames_received, |h| h.frames_received);
+    let unchanged_orientation =
+        before.and_then(|h| h.orientation.as_deref()) == Some(target_orientation);
+    let mut saw_new_frame = first.frames_received > before_frames;
+    if unchanged_orientation && !saw_new_frame {
+        return;
+    }
+    let mut last_frames = first.frames_received;
+    let mut stable_polls: u8 = 0;
+    let mut elapsed = Duration::ZERO;
+    while elapsed < cfg.max_wait {
+        sleep(cfg.poll_interval);
+        elapsed = elapsed.saturating_add(cfg.poll_interval);
+        let Some(cur) = probe() else {
+            return;
+        };
+        if cur.frames_received == last_frames {
+            stable_polls = stable_polls.saturating_add(1);
+            if stable_polls >= cfg.stable_polls
+                && (saw_new_frame || elapsed >= cfg.min_wait_no_frames)
+            {
+                return;
+            }
+        } else {
+            saw_new_frame = true;
+            last_frames = cur.frames_received;
+            stable_polls = 0;
+        }
     }
 }
 
@@ -883,4 +968,104 @@ fn append_matching_tail(
         }
     }
     offsets.insert(path.to_path_buf(), text.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn health_sample(frames: u64, orientation: &str) -> ServeHealth {
+        ServeHealth {
+            ok: true,
+            frames_received: frames,
+            input_connected: true,
+            orientation: Some(orientation.to_owned()),
+        }
+    }
+
+    #[test]
+    fn orientation_settle_skips_true_noop() {
+        let before = health_sample(100, "landscape-left");
+        let mut sleeps = 0usize;
+        wait_for_orientation_quiescence_with(
+            Some(&before),
+            "landscape-left",
+            DEFAULT_ORIENTATION_SETTLE,
+            || Some(health_sample(100, "landscape-left")),
+            |_| sleeps = sleeps.saturating_add(1),
+        );
+        assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn orientation_settle_waits_for_burst_then_quiescence() {
+        let before = health_sample(100, "portrait");
+        let sequence = [120_u64, 150, 180, 180, 180, 180, 180];
+        let mut idx = 0usize;
+        let mut sleeps = 0usize;
+        wait_for_orientation_quiescence_with(
+            Some(&before),
+            "landscape-left",
+            DEFAULT_ORIENTATION_SETTLE,
+            || {
+                let frames = sequence.get(idx).copied().unwrap_or(180);
+                idx = idx.saturating_add(1);
+                Some(health_sample(frames, "portrait"))
+            },
+            |_| sleeps = sleeps.saturating_add(1),
+        );
+        // Polls: first=120, then 150(s1), 180(s2), 180(s3), 180(s4), 180(s5), 180(s6, stable=4).
+        assert_eq!(sleeps, 6);
+    }
+
+    #[test]
+    fn orientation_settle_waits_min_duration_when_no_frames_arrive() {
+        let before = health_sample(200, "portrait");
+        let mut sleeps = 0usize;
+        wait_for_orientation_quiescence_with(
+            Some(&before),
+            "landscape-right",
+            DEFAULT_ORIENTATION_SETTLE,
+            || Some(health_sample(200, "portrait")),
+            |_| sleeps = sleeps.saturating_add(1),
+        );
+        // 80ms * 7 = 560ms >= 500ms and stable_polls=7 >= 4.
+        assert_eq!(sleeps, 7);
+    }
+
+    #[test]
+    fn orientation_settle_honors_max_wait_on_continuous_frames() {
+        let before = health_sample(10, "portrait");
+        let mut frames = 10_u64;
+        let mut elapsed = Duration::ZERO;
+        wait_for_orientation_quiescence_with(
+            Some(&before),
+            "landscape-left",
+            DEFAULT_ORIENTATION_SETTLE,
+            || {
+                frames = frames.saturating_add(1);
+                Some(health_sample(frames, "portrait"))
+            },
+            |d| elapsed = elapsed.saturating_add(d),
+        );
+        assert!(elapsed >= DEFAULT_ORIENTATION_SETTLE.max_wait);
+        assert!(
+            elapsed
+                < DEFAULT_ORIENTATION_SETTLE.max_wait + DEFAULT_ORIENTATION_SETTLE.poll_interval
+        );
+    }
+
+    #[test]
+    fn orientation_settle_returns_immediately_when_probe_unavailable() {
+        let before = health_sample(50, "portrait");
+        let mut sleeps = 0usize;
+        wait_for_orientation_quiescence_with(
+            Some(&before),
+            "landscape-left",
+            DEFAULT_ORIENTATION_SETTLE,
+            || None,
+            |_| sleeps = sleeps.saturating_add(1),
+        );
+        assert_eq!(sleeps, 0);
+    }
 }
