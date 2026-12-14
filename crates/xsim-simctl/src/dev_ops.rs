@@ -16,7 +16,8 @@ use crate::execute::{
 };
 use crate::parse_dev::{
     BiometricAction, BiometricOp, LocationAction, LogAction, Predicate, PrivacyAction,
-    StatusBarAction, StatusBarOverrides, UiAction, UiContentSize, UiKeyboardMode, valid_locale,
+    StatusBarAction, StatusBarOverrides, UiAction, UiContentSize, UiKeyboardMode, UiOrientation,
+    valid_locale,
 };
 use crate::session::{
     ServeHealth, SessionState, probe_serve_health_with_frame_stats, spawn_in_device_with_env,
@@ -33,6 +34,8 @@ struct OrientationSettleConfig {
     stable_polls: u8,
     min_wait_no_frames: Duration,
     max_wait: Duration,
+    blackout_max_wait: Duration,
+    blackout_stall_polls: u8,
 }
 
 const DEFAULT_ORIENTATION_SETTLE: OrientationSettleConfig = OrientationSettleConfig {
@@ -40,7 +43,24 @@ const DEFAULT_ORIENTATION_SETTLE: OrientationSettleConfig = OrientationSettleCon
     stable_polls: 13,
     min_wait_no_frames: Duration::from_millis(1560),
     max_wait: Duration::from_millis(10_500),
+    blackout_max_wait: Duration::from_secs(18),
+    blackout_stall_polls: 50,
 };
+
+const RECOVERY_ORIENTATION_SETTLE: OrientationSettleConfig = OrientationSettleConfig {
+    poll_interval: Duration::from_millis(120),
+    stable_polls: 10,
+    min_wait_no_frames: Duration::from_millis(1200),
+    max_wait: Duration::from_secs(8),
+    blackout_max_wait: Duration::from_secs(10),
+    blackout_stall_polls: 35,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrientationSettleOutcome {
+    Settled,
+    BlackoutPersisted,
+}
 
 pub(crate) fn exec_pbcopy(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
     let bytes = ctx.stdin_bytes.as_deref().unwrap_or_default();
@@ -192,7 +212,14 @@ pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: &UiAction) ->
         }
         UiAction::Orientation(orientation) => {
             let serve_sock = record.socket_dir.join("serve.sock");
-            wait_for_orientation_settle(&serve_sock, before_health.as_ref(), orientation.as_str());
+            settle_or_recover_orientation(
+                ctx,
+                selector,
+                &serve_sock,
+                before_health.as_ref(),
+                *orientation,
+                &args,
+            );
             drop(unix_http_post(
                 &serve_sock,
                 "/control/orientation?state_only=1",
@@ -201,6 +228,73 @@ pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: &UiAction) ->
             SimctlOutcome::ok_text(String::new())
         }
         _ => SimctlOutcome::ok_text(String::new()),
+    }
+}
+
+const fn recovery_detour_orientation(orientation: UiOrientation) -> &'static str {
+    match orientation {
+        UiOrientation::LandscapeLeft => "landscape-right",
+        UiOrientation::LandscapeRight | UiOrientation::Portrait => "landscape-left",
+        UiOrientation::PortraitUpsideDown => "portrait",
+    }
+}
+
+fn refresh_baseline_preserving_black(
+    serve_sock: &Path,
+    original: Option<&ServeHealth>,
+) -> Option<ServeHealth> {
+    let fresh = probe_serve_health_with_frame_stats(serve_sock);
+    match (fresh, original) {
+        (Some(mut cur), Some(orig)) => {
+            if orig.frame_black_top_pct.is_some() {
+                cur.frame_black_top_pct = orig.frame_black_top_pct;
+            }
+            if orig.frame_black_bottom_pct.is_some() {
+                cur.frame_black_bottom_pct = orig.frame_black_bottom_pct;
+            }
+            Some(cur)
+        }
+        (Some(cur), None) => Some(cur),
+        (None, orig) => orig.cloned(),
+    }
+}
+
+fn settle_or_recover_orientation(
+    ctx: &SimctlContext,
+    selector: &str,
+    serve_sock: &Path,
+    before: Option<&ServeHealth>,
+    orientation: UiOrientation,
+    target_args: &[String],
+) {
+    if wait_for_orientation_settle(
+        serve_sock,
+        before,
+        orientation.as_str(),
+        DEFAULT_ORIENTATION_SETTLE,
+    ) == OrientationSettleOutcome::Settled
+    {
+        return;
+    }
+    let detour = recovery_detour_orientation(orientation);
+    let detour_args = ["rotate".to_owned(), detour.to_owned()];
+    let detour_before = refresh_baseline_preserving_black(serve_sock, before);
+    if run_appctl(ctx, selector, "ui", &detour_args).is_ok() {
+        let _ = wait_for_orientation_settle(
+            serve_sock,
+            detour_before.as_ref(),
+            detour,
+            RECOVERY_ORIENTATION_SETTLE,
+        );
+    }
+    let retry_before = refresh_baseline_preserving_black(serve_sock, before);
+    if run_appctl(ctx, selector, "ui", target_args).is_ok() {
+        let _ = wait_for_orientation_settle(
+            serve_sock,
+            retry_before.as_ref(),
+            orientation.as_str(),
+            RECOVERY_ORIENTATION_SETTLE,
+        );
     }
 }
 
@@ -221,14 +315,15 @@ fn wait_for_orientation_settle(
     serve_sock: &Path,
     before: Option<&ServeHealth>,
     target_orientation: &str,
-) {
+    cfg: OrientationSettleConfig,
+) -> OrientationSettleOutcome {
     wait_for_orientation_quiescence_with(
         before,
         target_orientation,
-        DEFAULT_ORIENTATION_SETTLE,
+        cfg,
         || probe_serve_health_with_frame_stats(serve_sock),
         thread::sleep,
-    );
+    )
 }
 
 fn wait_for_orientation_quiescence_with<P, S>(
@@ -237,55 +332,74 @@ fn wait_for_orientation_quiescence_with<P, S>(
     cfg: OrientationSettleConfig,
     mut probe: P,
     mut sleep: S,
-) where
+) -> OrientationSettleOutcome
+where
     P: FnMut() -> Option<ServeHealth>,
     S: FnMut(Duration),
 {
     let Some(first) = probe() else {
-        return;
+        return OrientationSettleOutcome::Settled;
     };
     let before_frames = before.map_or(first.frames_received, |h| h.frames_received);
     let unchanged_orientation =
         before.and_then(|h| h.orientation.as_deref()) == Some(target_orientation);
     let mut saw_new_frame = first.frames_received > before_frames;
-    if unchanged_orientation && !saw_new_frame && !is_transition_blackout(before, &first) {
-        return;
+    let mut in_blackout = is_transition_blackout(before, &first);
+    if unchanged_orientation && !saw_new_frame && !in_blackout {
+        return OrientationSettleOutcome::Settled;
     }
     let mut last_frames = first.frames_received;
     let mut stable_polls: u8 = 0;
+    let mut blackout_flat_polls: u8 = 0;
     let mut missing_probes: u8 = 0;
     let mut elapsed = Duration::ZERO;
-    while elapsed < cfg.max_wait {
+    loop {
+        let limit = if in_blackout {
+            cfg.blackout_max_wait
+        } else {
+            cfg.max_wait
+        };
+        if elapsed >= limit {
+            break;
+        }
         sleep(cfg.poll_interval);
         elapsed = elapsed.saturating_add(cfg.poll_interval);
         let Some(cur) = probe() else {
             missing_probes = missing_probes.saturating_add(1);
             if missing_probes >= 3 {
-                return;
+                return OrientationSettleOutcome::Settled;
             }
             continue;
         };
         missing_probes = 0;
-        if is_transition_blackout(before, &cur) {
-            if cur.frames_received != last_frames {
-                saw_new_frame = true;
-                last_frames = cur.frames_received;
-            }
-            stable_polls = 0;
-            continue;
-        }
+        in_blackout = is_transition_blackout(before, &cur);
         if cur.frames_received == last_frames {
-            stable_polls = stable_polls.saturating_add(1);
-            if stable_polls >= cfg.stable_polls
-                && (saw_new_frame || elapsed >= cfg.min_wait_no_frames)
-            {
-                return;
+            if in_blackout {
+                stable_polls = 0;
+                blackout_flat_polls = blackout_flat_polls.saturating_add(1);
+                if elapsed >= cfg.max_wait && blackout_flat_polls >= cfg.blackout_stall_polls {
+                    return OrientationSettleOutcome::BlackoutPersisted;
+                }
+            } else {
+                blackout_flat_polls = 0;
+                stable_polls = stable_polls.saturating_add(1);
+                if stable_polls >= cfg.stable_polls
+                    && (saw_new_frame || elapsed >= cfg.min_wait_no_frames)
+                {
+                    return OrientationSettleOutcome::Settled;
+                }
             }
         } else {
             saw_new_frame = true;
             last_frames = cur.frames_received;
             stable_polls = 0;
+            blackout_flat_polls = 0;
         }
+    }
+    if in_blackout {
+        OrientationSettleOutcome::BlackoutPersisted
+    } else {
+        OrientationSettleOutcome::Settled
     }
 }
 
@@ -1027,13 +1141,14 @@ mod tests {
     fn orientation_settle_skips_true_noop() {
         let before = health_sample(100, "landscape-left");
         let mut sleeps = 0usize;
-        wait_for_orientation_quiescence_with(
+        let outcome = wait_for_orientation_quiescence_with(
             Some(&before),
             "landscape-left",
             DEFAULT_ORIENTATION_SETTLE,
             || Some(health_sample(100, "landscape-left")),
             |_| sleeps = sleeps.saturating_add(1),
         );
+        assert_eq!(outcome, OrientationSettleOutcome::Settled);
         assert_eq!(sleeps, 0);
     }
 
@@ -1046,7 +1161,7 @@ mod tests {
         let mut idx = 0usize;
         let mut sleeps = 0usize;
         let mut last_seen = 0_u64;
-        wait_for_orientation_quiescence_with(
+        let outcome = wait_for_orientation_quiescence_with(
             Some(&before),
             "landscape-left",
             DEFAULT_ORIENTATION_SETTLE,
@@ -1058,6 +1173,7 @@ mod tests {
             },
             |_| sleeps = sleeps.saturating_add(1),
         );
+        assert_eq!(outcome, OrientationSettleOutcome::Settled);
         assert_eq!(last_seen, 204);
         assert_eq!(sleeps, 22);
     }
@@ -1066,13 +1182,14 @@ mod tests {
     fn orientation_settle_waits_min_duration_when_no_frames_arrive() {
         let before = health_sample(200, "portrait");
         let mut sleeps = 0usize;
-        wait_for_orientation_quiescence_with(
+        let outcome = wait_for_orientation_quiescence_with(
             Some(&before),
             "landscape-right",
             DEFAULT_ORIENTATION_SETTLE,
             || Some(health_sample(200, "portrait")),
             |_| sleeps = sleeps.saturating_add(1),
         );
+        assert_eq!(outcome, OrientationSettleOutcome::Settled);
         // 120ms * 13 = 1560ms >= min_wait_no_frames (1560ms) and stable_polls=13 >= 13.
         assert_eq!(sleeps, 13);
     }
@@ -1083,7 +1200,7 @@ mod tests {
         let mut idx = 0usize;
         let mut sleeps = 0usize;
         let mut last_seen = 0_u64;
-        wait_for_orientation_quiescence_with(
+        let outcome = wait_for_orientation_quiescence_with(
             Some(&before),
             "landscape-left",
             DEFAULT_ORIENTATION_SETTLE,
@@ -1101,6 +1218,7 @@ mod tests {
             },
             |_| sleeps = sleeps.saturating_add(1),
         );
+        assert_eq!(outcome, OrientationSettleOutcome::Settled);
         assert_eq!(last_seen, 204);
         assert_eq!(sleeps, 34);
     }
@@ -1109,13 +1227,14 @@ mod tests {
     fn orientation_settle_does_not_stall_on_native_dark_screen() {
         let before = health_sample_black(200, "portrait", Some(98), Some(98));
         let mut sleeps = 0usize;
-        wait_for_orientation_quiescence_with(
+        let outcome = wait_for_orientation_quiescence_with(
             Some(&before),
             "landscape-right",
             DEFAULT_ORIENTATION_SETTLE,
             || Some(health_sample_black(200, "portrait", Some(98), Some(100))),
             |_| sleeps = sleeps.saturating_add(1),
         );
+        assert_eq!(outcome, OrientationSettleOutcome::Settled);
         assert_eq!(sleeps, 13);
     }
 
@@ -1124,7 +1243,7 @@ mod tests {
         let before = health_sample(10, "portrait");
         let mut frames = 10_u64;
         let mut elapsed = Duration::ZERO;
-        wait_for_orientation_quiescence_with(
+        let outcome = wait_for_orientation_quiescence_with(
             Some(&before),
             "landscape-left",
             DEFAULT_ORIENTATION_SETTLE,
@@ -1134,6 +1253,7 @@ mod tests {
             },
             |d| elapsed = elapsed.saturating_add(d),
         );
+        assert_eq!(outcome, OrientationSettleOutcome::Settled);
         assert!(elapsed >= DEFAULT_ORIENTATION_SETTLE.max_wait);
         assert!(
             elapsed
@@ -1145,13 +1265,73 @@ mod tests {
     fn orientation_settle_returns_immediately_when_probe_unavailable() {
         let before = health_sample(50, "portrait");
         let mut sleeps = 0usize;
-        wait_for_orientation_quiescence_with(
+        let outcome = wait_for_orientation_quiescence_with(
             Some(&before),
             "landscape-left",
             DEFAULT_ORIENTATION_SETTLE,
             || None,
             |_| sleeps = sleeps.saturating_add(1),
         );
+        assert_eq!(outcome, OrientationSettleOutcome::Settled);
         assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn orientation_settle_extends_past_max_wait_and_clears_slow_blackout() {
+        let before = health_sample_black(100, "portrait", Some(0), Some(0));
+        let mut idx = 0usize;
+        let mut elapsed = Duration::ZERO;
+        let mut last_seen = 0_u64;
+        let outcome = wait_for_orientation_quiescence_with(
+            Some(&before),
+            "landscape-left",
+            DEFAULT_ORIENTATION_SETTLE,
+            || {
+                let sample = if idx <= 110 {
+                    // Slow frames trickle (+1 every 4 polls) past 10.5s max_wait at (6, 99).
+                    let frames = 120_u64.saturating_add(u64::try_from(idx / 4).unwrap_or(0));
+                    health_sample_black(frames, "portrait", Some(6), Some(99))
+                } else {
+                    health_sample_black(204, "portrait", Some(0), Some(0))
+                };
+                idx = idx.saturating_add(1);
+                last_seen = sample.frames_received;
+                Some(sample)
+            },
+            |d| elapsed = elapsed.saturating_add(d),
+        );
+        assert_eq!(outcome, OrientationSettleOutcome::Settled);
+        assert_eq!(last_seen, 204);
+        assert!(elapsed > DEFAULT_ORIENTATION_SETTLE.max_wait);
+        assert!(elapsed < DEFAULT_ORIENTATION_SETTLE.blackout_max_wait);
+    }
+
+    #[test]
+    fn orientation_settle_reports_persisted_blackout_on_stall() {
+        let before = health_sample_black(100, "portrait", Some(0), Some(0));
+        let mut elapsed = Duration::ZERO;
+        let outcome = wait_for_orientation_quiescence_with(
+            Some(&before),
+            "landscape-left",
+            DEFAULT_ORIENTATION_SETTLE,
+            || Some(health_sample_black(146, "portrait", Some(6), Some(99))),
+            |d| elapsed = elapsed.saturating_add(d),
+        );
+        assert_eq!(outcome, OrientationSettleOutcome::BlackoutPersisted);
+        assert!(elapsed >= DEFAULT_ORIENTATION_SETTLE.max_wait);
+        assert!(elapsed < DEFAULT_ORIENTATION_SETTLE.blackout_max_wait);
+    }
+
+    #[test]
+    fn recovery_detour_picks_distinct_orientation() {
+        for orient in [
+            UiOrientation::Portrait,
+            UiOrientation::PortraitUpsideDown,
+            UiOrientation::LandscapeLeft,
+            UiOrientation::LandscapeRight,
+        ] {
+            let detour = recovery_detour_orientation(orient);
+            assert_ne!(detour, orient.as_str());
+        }
     }
 }
