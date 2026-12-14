@@ -894,10 +894,9 @@ fn prewarm_settle_secs(data_dir: &Path, env_vars: &BTreeMap<String, String>) -> 
 fn wait_for_prewarm_settle(
     paths: &XsimPaths,
     record: &SessionRecord,
-    env_vars: &BTreeMap<String, String>,
+    timeout_secs: u64,
 ) -> Result<(), String> {
     let layout = device_layout(paths, &record.udid);
-    let timeout_secs = prewarm_settle_secs(&layout.data_dir, env_vars);
     let timeout = Duration::from_secs(timeout_secs);
     let home_ready = layout.session_dir.join("home-ready");
     let start = Instant::now();
@@ -1054,6 +1053,10 @@ fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
         Ok(r) => r,
         Err(err) => return SimctlOutcome::err(1, err),
     };
+    let settle_timeout_secs = prewarm_settle_secs(
+        &device_layout(&ctx.paths, &dev.udid).data_dir,
+        &ctx.env_vars,
+    );
     if let Err(err) = crate::preset::boot(ctx, rt, &dev, false) {
         return SimctlOutcome::err(1, err);
     }
@@ -1062,7 +1065,7 @@ fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
         Ok(None) => return SimctlOutcome::err(1, "missing session record after prewarm boot"),
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    if let Err(err) = wait_for_prewarm_settle(&ctx.paths, &record, &ctx.env_vars) {
+    if let Err(err) = wait_for_prewarm_settle(&ctx.paths, &record, settle_timeout_secs) {
         drop(shutdown_device(&ctx.paths, &record));
         return SimctlOutcome::err(1, err);
     }
@@ -2559,6 +2562,47 @@ mod prewarm_settle_tests {
         assert_eq!(timeout("-1"), 60);
         assert_eq!(timeout("invalid"), 60);
         fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn wait_for_prewarm_settle_honors_pre_boot_budget_when_migration_plist_appears() {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-prewarm-budget-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        let paths = XsimPaths {
+            state_dir: root.join("state"),
+            runtimes_dir: root.join("runtimes"),
+            apple_store: root.join("store"),
+        };
+        let udid = "PREWARM-BUDGET-1";
+        let layout = device_layout(&paths, udid);
+        let pre_boot_secs = prewarm_settle_secs(&layout.data_dir, &BTreeMap::new());
+        assert_eq!(pre_boot_secs, PREWARM_FRESH_SECS);
+
+        fs::create_dir_all(layout.data_dir.join("Library/Preferences")).unwrap();
+        fs::write(
+            layout.data_dir.join(crate::template::MIGRATION_PLIST),
+            b"early",
+        )
+        .unwrap();
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        assert_eq!(
+            prewarm_settle_secs(&layout.data_dir, &BTreeMap::new()),
+            PREWARM_MIGRATED_SECS
+        );
+
+        let record: SessionRecord = serde_json::from_value(serde_json::json!({
+            "udid": udid,
+            "engine": "mock",
+            "container_name": "xsim-mock-budget",
+            "session_dir": layout.session_dir,
+            "socket_dir": root.join("sock")
+        }))
+        .unwrap();
+        let err = wait_for_prewarm_settle(&paths, &record, 0).unwrap_err();
+        assert!(err.contains("timed out after 0s"), "{err}");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
