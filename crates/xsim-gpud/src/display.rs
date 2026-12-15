@@ -35,12 +35,21 @@ pub const XSIM_FRAME_SHM_SLOTS: usize = 3;
 pub const XSIM_FRAME_SHM_SLOT_ALIGN: usize = 4096;
 pub const XSIM_FRAME_MAX_DIMENSION: u32 = 16_384;
 pub const XSIM_FRAME_MAX_BYTES: u64 = 128 * 1024 * 1024;
-pub const DMABUF_DESC_LEN: usize = 56;
+/// The original 56-byte descriptor followed by a little-endian canvas identity.
+pub const DMABUF_DESC_LEN: usize = 64;
+
 const READBACK_SLOT_COUNT: usize = 3;
 const PRESENT_REQ_PAYLOAD_LEN: usize = 48;
 const PRESENT_REQ_EXTENDED_PAYLOAD_LEN: usize = 52;
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 const DRM_FORMAT_MOD_INVALID: u64 = u64::MAX;
+
+fn next_canvas_id() -> Result<u64, String> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| "display canvas IDs exhausted".to_owned())
+}
 
 /// Decoded `OP_PRESENT_IOSURFACE` geometry and dirty-rect parameters.
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +83,7 @@ pub struct LatestDmaBufState {
 pub type DmaBufSignal = Arc<(Mutex<LatestDmaBufState>, Condvar)>;
 
 struct PresentedDmaBuf {
+    canvas_id: u64,
     seq: u64,
     width: u32,
     height: u32,
@@ -84,6 +94,63 @@ struct PresentedDmaBuf {
     drm_modifier: u64,
     memory_type: u32,
     export_fd: Option<Arc<OwnedFd>>,
+}
+
+impl PresentedDmaBuf {
+    fn publish_on_completion(
+        self,
+        cb: &CommandBuffer,
+        signal: &DmaBufSignal,
+    ) -> Result<(), String> {
+        // Capture this allocation before commit. The presenter can flip or resize
+        // either slot before completion, even when no SHM readback was claimed.
+        let frame = self;
+        let signal = Arc::clone(signal);
+        cb.add_completed_handler(move |completed| {
+            if completed.status() == metal2vulkan_runtime::CommandBufferStatus::Completed {
+                publish_latest_dmabuf(&signal, frame);
+            } else {
+                drop(writeln!(
+                    std::io::stderr(),
+                    "display blit {} failed: {:?}",
+                    frame.seq,
+                    completed.error()
+                ));
+            }
+        })
+        .map_err(|e| format!("display completion handler failed: {e}"))
+    }
+
+    fn snapshot(canvas: &GpuCanvas, req: &PresentIosurfaceReq) -> Self {
+        Self {
+            canvas_id: canvas.canvas_id,
+            seq: req.seq,
+            width: canvas.width,
+            height: canvas.height,
+            stride: u32::try_from(canvas.export_row_pitch).unwrap_or(req.stride),
+            pixel_format: canvas.wire_pixel_format,
+            offset: canvas.export_offset,
+            size: canvas.export_size,
+            drm_modifier: canvas.drm_modifier,
+            memory_type: canvas.export_memory_type,
+            export_fd: canvas.export_fd.as_ref().map(Arc::clone),
+        }
+    }
+}
+
+fn publish_latest_dmabuf(signal: &DmaBufSignal, frame: PresentedDmaBuf) {
+    let (lock, cvar) = &**signal;
+    let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if state.shutdown
+        || state
+            .latest
+            .as_ref()
+            .is_some_and(|latest| latest.seq >= frame.seq)
+    {
+        return;
+    }
+    state.latest = Some(frame);
+    cvar.notify_all();
 }
 
 impl std::fmt::Debug for PresentedDmaBuf {
@@ -98,6 +165,7 @@ impl std::fmt::Debug for PresentedDmaBuf {
 }
 
 struct GpuCanvas {
+    canvas_id: u64,
     width: u32,
     height: u32,
     pixel_format: PixelFormat,
@@ -190,6 +258,7 @@ pub struct DisplayPresenter {
     shm_path: Option<PathBuf>,
     canvases: [Option<GpuCanvas>; 2],
     active_canvas: usize,
+    last_submitted: Option<u64>,
     readback_slots: Vec<Arc<ReadbackSlot>>,
     shm_dirty_full: bool,
     latest_dmabuf: DmaBufSignal,
@@ -267,6 +336,7 @@ impl DisplayPresenter {
             shm_path,
             canvases: [None, None],
             active_canvas: 0,
+            last_submitted: None,
             readback_slots: Vec::new(),
             shm_dirty_full: false,
             latest_dmabuf,
@@ -341,6 +411,9 @@ impl DisplayPresenter {
         src_tex: &Texture,
         req: &PresentIosurfaceReq,
     ) -> Result<PresentStats, String> {
+        if self.last_submitted.is_some_and(|seq| req.seq <= seq) {
+            return Err(format!("non-increasing display sequence {}", req.seq));
+        }
         let src_desc = src_tex.descriptor();
         validate_source_extent(src_desc, req)?;
         let is_full = req.rect0[0] == 0
@@ -367,7 +440,7 @@ impl DisplayPresenter {
             claimed_slot.as_ref(),
         )?;
 
-        self.publish_latest_dmabuf(req);
+        self.last_submitted = Some(req.seq);
         let copy_rect = if shm_copy_full {
             [0, 0, req.width, req.height]
         } else {
@@ -517,6 +590,7 @@ impl DisplayPresenter {
             canvas.released_to_external = true;
         }
         blit.end_encoding();
+        PresentedDmaBuf::snapshot(canvas, req).publish_on_completion(&cb, &self.latest_dmabuf)?;
         cb.commit()
             .map_err(|e| format!("display cb.commit failed: {e}"))?;
         canvas.seeded = true;
@@ -612,6 +686,7 @@ impl DisplayPresenter {
             .new_texture(desc, None)
             .map_err(|e| format!("display canvas new_texture failed: {e}"))?;
         Ok(GpuCanvas {
+            canvas_id: next_canvas_id()?,
             width: req.width,
             height: req.height,
             pixel_format: desc.pixel_format,
@@ -656,27 +731,6 @@ impl DisplayPresenter {
             return Ok(Some(slot));
         }
         Ok(None)
-    }
-
-    fn publish_latest_dmabuf(&self, req: &PresentIosurfaceReq) {
-        let Some(canvas) = self.active_canvas_ref() else {
-            return;
-        };
-        let (lock, cvar) = &*self.latest_dmabuf;
-        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.latest = Some(PresentedDmaBuf {
-            seq: req.seq,
-            width: canvas.width,
-            height: canvas.height,
-            stride: u32::try_from(canvas.export_row_pitch).unwrap_or(req.stride),
-            pixel_format: canvas.wire_pixel_format,
-            offset: canvas.export_offset,
-            size: canvas.export_size,
-            drm_modifier: canvas.drm_modifier,
-            memory_type: canvas.export_memory_type,
-            export_fd: canvas.export_fd.as_ref().map(Arc::clone),
-        });
-        cvar.notify_all();
     }
 
     fn enqueue_publish_job(
@@ -1010,6 +1064,7 @@ fn encode_dmabuf_desc(info: &PresentedDmaBuf, has_fd: bool) -> [u8; DMABUF_DESC_
     out[40..48].copy_from_slice(&info.drm_modifier.to_le_bytes());
     out[48..52].copy_from_slice(&info.memory_type.to_le_bytes());
     out[52..56].copy_from_slice(&u32::from(has_fd).to_le_bytes());
+    out[56..64].copy_from_slice(&info.canvas_id.to_le_bytes());
     out
 }
 
@@ -1036,6 +1091,7 @@ fn build_exported_canvas(
     let width = tex.descriptor().width;
     let height = tex.descriptor().height;
     Ok(GpuCanvas {
+        canvas_id: next_canvas_id()?,
         width,
         height,
         pixel_format,
@@ -1590,6 +1646,7 @@ mod tests {
         let (r_fd, _w_fd) = UnixStream::pair().expect("pair");
         let export_fd = Arc::new(OwnedFd::from(r_fd));
         let make_frame = |seq: u64, fd: &Arc<OwnedFd>| PresentedDmaBuf {
+            canvas_id: 1,
             seq,
             width: 4,
             height: 4,
@@ -1687,7 +1744,11 @@ mod tests {
                 .expect("present");
             assert_eq!(stats.is_full, want_full);
             assert_eq!(p.active_canvas, want_slot);
-            let (_, dmabuf) = p.export_presented_dmabuf().expect("export");
+            let (_, dmabuf) =
+                export_presented_dmabuf_since(&p.dmabuf_signal(), seq - 1, 200).expect("export");
+            let id = p.active_canvas_ref().unwrap().canvas_id;
+            assert_ne!(id, 0);
+            assert_eq!(dmabuf.get(56..64), Some(id.to_le_bytes().as_slice()));
             assert_eq!(dmabuf.get(..8), Some(seq.to_le_bytes().as_slice()));
         };
         assert_step(&mut presenter, 1, [0, 0, 4, 4], true, 0);
@@ -1699,6 +1760,67 @@ mod tests {
         assert_step(&mut presenter, 4, [0, 0, 4, 4], true, 0);
 
         presenter.shutdown();
+        assert!(host.shutdown());
+    }
+
+    #[test]
+    fn dmabuf_publication_follows_gpu_completion_with_and_without_shm() {
+        let _guard = crate::backend::LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut host = crate::backend::VulkanHost::open(
+            None,
+            crate::config::BackendPreference::Lavapipe,
+            4,
+            None,
+            None,
+        )
+        .unwrap();
+        let src = create_test_tex(&mut host);
+        let dir = PathBuf::from(format!(
+            "/tmp/xsim-display-completion-{}",
+            std::process::id()
+        ));
+        let path = dir.join("frames.shm");
+        for shm in [None, Some(path.clone())] {
+            let mut presenter =
+                DisplayPresenter::new(host.test_device().clone(), shm, None).unwrap();
+            let req = PresentIosurfaceReq {
+                seq: 7,
+                flags: 0,
+                pixel_format: XSIM_FRAME_BGRA,
+                width: 4,
+                height: 4,
+                stride: 16,
+                rect0: [0, 0, 4, 4],
+                display_id: 0,
+            };
+            // An enqueued, uncommitted predecessor holds both copies off the GPU.
+            let gate = presenter.queue.command_buffer().unwrap();
+            gate.enqueue().unwrap();
+            let first = presenter.present_iosurface(&src, &req).unwrap();
+            assert_eq!(first.shm_queued, presenter.shm_path.is_some());
+            let first_id = presenter.active_canvas_ref().unwrap().canvas_id;
+            let next = PresentIosurfaceReq { seq: 8, ..req };
+            presenter.present_iosurface(&src, &next).unwrap();
+            let next_id = presenter.active_canvas_ref().unwrap().canvas_id;
+            let (_, before) = presenter.export_presented_dmabuf().unwrap();
+            gate.commit().unwrap();
+            assert_eq!(before, [0; DMABUF_DESC_LEN]);
+            assert!(next_id > first_id && first_id > 0);
+            let (_, after) =
+                export_presented_dmabuf_since(&presenter.dmabuf_signal(), 7, 200).unwrap();
+            assert_eq!(&after[..8], &8_u64.to_le_bytes());
+            assert_eq!(&after[56..], &next_id.to_le_bytes());
+            assert!(presenter.present_iosurface(&src, &req).is_err());
+            assert!(presenter.present_iosurface(&src, &next).is_err());
+            let stale = PresentedDmaBuf::snapshot(presenter.active_canvas_ref().unwrap(), &req);
+            publish_latest_dmabuf(&presenter.dmabuf_signal(), stale);
+            assert_eq!(presenter.export_presented_dmabuf().unwrap().1, after);
+            presenter.shutdown();
+        }
+        assert!(path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
         assert!(host.shutdown());
     }
 

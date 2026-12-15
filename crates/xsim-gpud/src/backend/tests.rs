@@ -1235,7 +1235,9 @@ fn live_hardware_dmabuf_export_returns_fd_when_available() {
         stats.expect("stats").has_dmabuf,
         "hardware Vulkan must export dma-buf fd"
     );
-    let (fd, desc) = host.export_presented_dmabuf().expect("export dmabuf");
+    let signal = host.displays.signal_for(0, 0);
+    let (fd, desc) =
+        crate::display::export_presented_dmabuf_since(&signal, 0, 200).expect("export dmabuf");
     assert!(fd.is_some(), "hardware dma-buf fd should duplicate cleanly");
     assert_eq!(u32_le(&desc, 52), Ok(1));
     assert!(host.release_process(pref));
@@ -2389,8 +2391,12 @@ fn live_lavapipe_multi_display_present_and_dmabuf_routing() {
         1
     );
 
-    let (_, d0) = host.export_presented_dmabuf_for(77, 0).expect("export d0");
-    let (_, d2) = host.export_presented_dmabuf_for(77, 2).expect("export d2");
+    let wait_display = |id| {
+        let signal = host.displays.signal_for(77, id);
+        crate::display::export_presented_dmabuf_since(&signal, 0, 200).expect("export display")
+    };
+    let (_, d0) = wait_display(0);
+    let (_, d2) = wait_display(2);
     assert_eq!(u64::from_le_bytes(d0[0..8].try_into().unwrap()), 1);
     assert_eq!(u64::from_le_bytes(d2[0..8].try_into().unwrap()), 2);
     assert!(host.release_process(pref));

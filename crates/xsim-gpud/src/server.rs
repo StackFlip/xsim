@@ -2763,7 +2763,14 @@ mod tests {
             &p52,
         );
         assert_eq!(present_reply.0.value1, 1);
-        let (g3, _) = rpc_call(&mut stream, OP_GET_PRESENTED_DMABUF, 55, [0, 0, 3], 0, &[]);
+        let (g3, _) = rpc_call(
+            &mut stream,
+            OP_GET_PRESENTED_DMABUF,
+            55,
+            [0, 200, 3],
+            0,
+            &[],
+        );
         let (g0, _) = rpc_call(&mut stream, OP_GET_PRESENTED_DMABUF, 55, [0, 0, 0], 0, &[]);
         assert_eq!((g3.status, g3.value0, g0.status, g0.value0), (0, 1, 0, 0));
         drop(stream);

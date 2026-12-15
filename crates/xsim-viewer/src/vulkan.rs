@@ -103,6 +103,7 @@ struct DeviceExtCaps {
     external_memory_fd: bool,
     external_memory_dma_buf: bool,
     image_drm_format_modifier: bool,
+    foreign_transfer_family: Option<u32>,
 }
 
 impl DeviceExtCaps {
@@ -117,6 +118,8 @@ impl DeviceExtCaps {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DmaBufCacheKey {
+    stream_id: u64,
+    canvas_id: u64,
     dev: u64,
     ino: u64,
     width: u32,
@@ -128,9 +131,21 @@ struct DmaBufCacheKey {
     drm_modifier: u64,
 }
 
+#[forbid(unsafe_code)]
 impl DmaBufCacheKey {
+    const fn compatible(self, other: Self) -> bool {
+        self.stream_id == other.stream_id
+            && self.width == other.width
+            && self.height == other.height
+            && self.stride == other.stride
+            && self.pixel_format == other.pixel_format
+            && self.drm_modifier == other.drm_modifier
+    }
+
     const fn from_handle(handle: &DmaBufHandle) -> Self {
         Self {
+            stream_id: handle.stream_id,
+            canvas_id: handle.desc.canvas_id,
             dev: handle.dev,
             ino: handle.ino,
             width: handle.desc.width,
@@ -159,6 +174,145 @@ enum ImportedDmaBufResource {
 struct ImportedDmaBuf {
     key: DmaBufCacheKey,
     resource: ImportedDmaBufResource,
+    initialized: bool,
+    graphics_family: Option<u32>,
+}
+
+#[forbid(unsafe_code)]
+impl ImportedDmaBuf {
+    fn families(&self, acquire: bool) -> (u32, u32) {
+        match (self.graphics_family, acquire) {
+            (Some(local), true) => (vk::QUEUE_FAMILY_FOREIGN_EXT, local),
+            (Some(local), false) => (local, vk::QUEUE_FAMILY_FOREIGN_EXT),
+            (None, _) => (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED),
+        }
+    }
+
+    fn old_layout(&self, acquire: bool) -> vk::ImageLayout {
+        if acquire && !self.initialized {
+            vk::ImageLayout::UNDEFINED
+        } else {
+            vk::ImageLayout::GENERAL
+        }
+    }
+
+    // Keep exported images in GENERAL for the transfer and hand them back
+    // in the same layout expected by the producer on its next write.
+    fn barrier(&self, device: &Device, cmd: vk::CommandBuffer, acquire: bool) {
+        use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
+        let (src, dst) = self.families(acquire);
+        let (from, to, src_access, dst_access) = if acquire {
+            (
+                Stage::TOP_OF_PIPE,
+                Stage::TRANSFER,
+                Access::empty(),
+                Access::TRANSFER_READ,
+            )
+        } else {
+            (
+                Stage::TRANSFER,
+                Stage::BOTTOM_OF_PIPE,
+                Access::TRANSFER_READ,
+                Access::empty(),
+            )
+        };
+        match self.resource {
+            ImportedDmaBufResource::Image { image, .. } => {
+                let range = vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1);
+                let barrier = vk::ImageMemoryBarrier::default()
+                    .src_queue_family_index(src)
+                    .dst_queue_family_index(dst)
+                    .src_access_mask(src_access)
+                    .dst_access_mask(dst_access)
+                    .old_layout(self.old_layout(acquire))
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .image(image)
+                    .subresource_range(range);
+                record_barriers(device, cmd, from, to, &[], &[barrier]);
+            }
+            ImportedDmaBufResource::Buffer { buffer, .. } => {
+                let barrier = vk::BufferMemoryBarrier::default()
+                    .src_queue_family_index(src)
+                    .dst_queue_family_index(dst)
+                    .src_access_mask(src_access)
+                    .dst_access_mask(dst_access)
+                    .buffer(buffer)
+                    .size(vk::WHOLE_SIZE);
+                record_barriers(device, cmd, from, to, &[barrier], &[]);
+            }
+        }
+    }
+}
+
+/// Always compact, most recently used first. Both slots share one stream and geometry.
+#[derive(Default)]
+struct DmaBufCache {
+    recent: Option<ImportedDmaBuf>,
+    older: Option<ImportedDmaBuf>,
+}
+
+#[forbid(unsafe_code)]
+impl DmaBufCache {
+    fn promote(&mut self, key: DmaBufCacheKey) -> bool {
+        if self.older.as_ref().is_some_and(|entry| entry.key == key) {
+            std::mem::swap(&mut self.recent, &mut self.older);
+        }
+        self.recent.as_ref().is_some_and(|entry| entry.key == key)
+    }
+
+    fn ensure(
+        &mut self,
+        device: &Device,
+        key: DmaBufCacheKey,
+        graphics_family: Option<u32>,
+        import: impl FnOnce() -> Result<ImportedDmaBufResource, String>,
+    ) -> Result<(), String> {
+        if self.promote(key) {
+            return Ok(());
+        }
+        // Either in-flight submission can reference either slot. Wait once before
+        // destroying anything, leaving the cache intact if the wait fails.
+        if self
+            .recent
+            .as_ref()
+            .is_some_and(|entry| !entry.key.compatible(key))
+        {
+            self.clear(device)?;
+        } else if self.older.is_some() {
+            device_wait_idle(device)?;
+            if let Some(old) = self.older.take() {
+                destroy_imported_dmabuf(device, &old);
+            }
+        }
+        let resource = import()?;
+        self.older = self.recent.replace(ImportedDmaBuf {
+            key,
+            resource,
+            initialized: false,
+            graphics_family,
+        });
+        Ok(())
+    }
+
+    fn clear(&mut self, device: &Device) -> Result<(), String> {
+        if self.recent.is_some() {
+            device_wait_idle(device)?;
+            self.destroy_idle(device);
+        }
+        Ok(())
+    }
+
+    fn destroy_idle(&mut self, device: &Device) {
+        for entry in [self.recent.take(), self.older.take()]
+            .into_iter()
+            .flatten()
+        {
+            destroy_imported_dmabuf(device, &entry);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -212,7 +366,7 @@ pub struct VulkanWindowPresenter {
     toolbar_buf: Option<StagingBuffer>,
     toolbar_img: Option<StagingImage>,
     toolbar_uploaded_gen: Option<u64>,
-    imported_dmabuf: Option<ImportedDmaBuf>,
+    imports: DmaBufCache,
     rotate_pass: VulkanRotatePass,
     frame_slot: usize,
     _window: Arc<Window>,
@@ -366,7 +520,7 @@ impl VulkanWindowPresenter {
             toolbar_buf: None,
             toolbar_img: None,
             toolbar_uploaded_gen: None,
-            imported_dmabuf: None,
+            imports: DmaBufCache::default(),
             rotate_pass,
             frame_slot: 0,
             _window: window,
@@ -468,6 +622,7 @@ impl VulkanWindowPresenter {
         requested: SwapchainPresentMode,
         opts: PresentOptions<'_>,
     ) -> Result<Option<ViewportRect>, String> {
+        self.imports.clear(&self.device)?;
         if self.swapchain.is_none() {
             return Ok(None);
         }
@@ -664,6 +819,9 @@ impl VulkanWindowPresenter {
             requested,
             target.suboptimal,
         )?;
+        if let Some(entry) = self.imports.recent.as_mut() {
+            entry.initialized = true;
+        }
         Ok(Some(rect))
     }
 
@@ -681,11 +839,11 @@ impl VulkanWindowPresenter {
         has_toolbar: bool,
         upload_toolbar: bool,
     ) -> Result<(), String> {
-        let imported_res = self
-            .imported_dmabuf
+        let imported = self
+            .imports
+            .recent
             .as_ref()
-            .ok_or_else(|| "imported dma-buf missing after ensure".to_owned())?
-            .resource;
+            .ok_or_else(|| "imported dma-buf missing after ensure".to_owned())?;
         let tb_refs = toolbar_refs(
             has_toolbar,
             upload_toolbar,
@@ -699,12 +857,11 @@ impl VulkanWindowPresenter {
             return record_dmabuf_swapchain_blit(
                 &self.device,
                 target.cmd,
-                imported_res,
+                imported,
                 self.staging_img.as_mut(),
                 target.target_img,
                 spec,
                 rect,
-                false,
                 tb_refs,
             );
         }
@@ -728,7 +885,7 @@ impl VulkanWindowPresenter {
             idx,
         )?;
         begin_one_time_cmd(&self.device, target.cmd)?;
-        stage_dmabuf_for_sampling_cmds(&self.device, target.cmd, imported_res, simg, spec);
+        stage_dmabuf_for_sampling_cmds(&self.device, target.cmd, imported, simg, spec);
         self.rotate_pass.record_rotated_draw(
             &self.device,
             target.cmd,
@@ -846,6 +1003,7 @@ impl VulkanWindowPresenter {
         toolbar: Option<&ToolbarStrip>,
         toolbar_gen: u64,
     ) -> Result<(), String> {
+        self.imports.clear(&self.device)?;
         if self.swapchain.is_none() {
             return Ok(());
         }
@@ -1019,39 +1177,20 @@ impl VulkanWindowPresenter {
 
     fn ensure_imported_dmabuf(&mut self, handle: DmaBufHandle) -> Result<(), String> {
         let key = DmaBufCacheKey::from_handle(&handle);
-        if self
-            .imported_dmabuf
-            .as_ref()
-            .is_some_and(|cached| cached.key == key)
-        {
-            return Ok(());
-        }
-        let ext_fd = self
-            .ext_fd
-            .as_ref()
-            .ok_or_else(|| "VK_KHR_external_memory_fd not enabled".to_owned())?;
-        device_wait_idle(&self.device)?;
-        if let Some(old) = self.imported_dmabuf.take() {
-            destroy_imported_dmabuf(&self.device, &old);
-        }
-        let resource = import_dmabuf_resource(
-            &self.instance,
-            &self.device,
-            ext_fd,
-            self.physical,
-            self.ext_caps,
-            handle,
-        )?;
-        self.imported_dmabuf = Some(ImportedDmaBuf { key, resource });
-        Ok(())
+        let family = self.ext_caps.foreign_transfer_family;
+        self.imports.ensure(&self.device, key, family, || {
+            let ext_fd = self
+                .ext_fd
+                .as_ref()
+                .ok_or_else(|| "VK_KHR_external_memory_fd not enabled".to_owned())?;
+            import_dmabuf_resource(&self.device, ext_fd, self.ext_caps, handle)
+        })
     }
 
     fn cleanup(&mut self) {
         wait_idle_best_effort(&self.device);
         self.rotate_pass.destroy(&self.device);
-        if let Some(dmabuf) = self.imported_dmabuf.take() {
-            destroy_imported_dmabuf(&self.device, &dmabuf);
-        }
+        self.imports.destroy_idle(&self.device);
         for slot_buf in &mut self.staging_bufs {
             if let Some(buf) = slot_buf.take() {
                 destroy_staging_buffer(&self.device, &buf);
@@ -1562,7 +1701,7 @@ fn create_device_and_queue(
     ),
     String,
 > {
-    let (_, caps) = enumerate_device_exts(instance, physical)?;
+    let (names, mut caps) = enumerate_device_exts(instance, physical)?;
     let mut enabled_exts: Vec<*const c_char> = Vec::new();
     if enable_swapchain {
         enabled_exts.push(swapchain::NAME.as_ptr());
@@ -1575,6 +1714,11 @@ fn create_device_and_queue(
     }
     if caps.image_drm_format_modifier {
         enabled_exts.push(vk::EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME.as_ptr());
+    }
+    let foreign = vk::EXT_QUEUE_FAMILY_FOREIGN_NAME.to_string_lossy();
+    if names.iter().any(|name| name == foreign.as_ref()) {
+        caps.foreign_transfer_family = Some(queue_family);
+        enabled_exts.push(vk::EXT_QUEUE_FAMILY_FOREIGN_NAME.as_ptr());
     }
     let priorities = [1.0_f32];
     let queue_info = vk::DeviceQueueCreateInfo::default()
@@ -2069,25 +2213,15 @@ fn record_swapchain_blit(
 fn record_dmabuf_swapchain_blit(
     device: &Device,
     cmd: vk::CommandBuffer,
-    resource: ImportedDmaBufResource,
+    imported: &ImportedDmaBuf,
     staging_img: Option<&mut StagingImage>,
     target_img: vk::Image,
     spec: CopyFrameSpec,
     rect: ViewportRect,
-    flip_180: bool,
     toolbar: Option<ToolbarDraw<'_>>,
 ) -> Result<(), String> {
     begin_one_time_cmd(device, cmd)?;
-    match resource {
-        ImportedDmaBufResource::Image { image, .. } => {
-            blit_external_image_cmds(device, cmd, image, target_img, spec, rect, flip_180);
-        }
-        ImportedDmaBufResource::Buffer { buffer, .. } => {
-            let simg =
-                staging_img.ok_or_else(|| "missing staging image for copy dma-buf".to_owned())?;
-            upload_and_blit_cmds(device, cmd, buffer, simg, target_img, spec, rect, flip_180);
-        }
-    }
+    blit_imported_cmds(device, cmd, imported, staging_img, target_img, spec, rect)?;
     if let Some(mut tb) = toolbar {
         blit_toolbar_overlay(device, cmd, &mut tb, target_img);
     }
@@ -2105,6 +2239,30 @@ fn record_dmabuf_swapchain_blit(
     end_cmd(device, cmd)
 }
 
+fn blit_imported_cmds(
+    device: &Device,
+    cmd: vk::CommandBuffer,
+    imported: &ImportedDmaBuf,
+    staging_img: Option<&mut StagingImage>,
+    target_img: vk::Image,
+    spec: CopyFrameSpec,
+    rect: ViewportRect,
+) -> Result<(), String> {
+    imported.barrier(device, cmd, true);
+    match imported.resource {
+        ImportedDmaBufResource::Image { image, .. } => {
+            blit_external_image_cmds(device, cmd, image, target_img, spec, rect, false);
+        }
+        ImportedDmaBufResource::Buffer { buffer, .. } => {
+            let simg =
+                staging_img.ok_or_else(|| "missing staging image for copy dma-buf".to_owned())?;
+            upload_and_blit_cmds(device, cmd, buffer, simg, target_img, spec, rect, false);
+        }
+    }
+    imported.barrier(device, cmd, false);
+    Ok(())
+}
+
 fn blit_external_image_cmds(
     device: &Device,
     cmd: vk::CommandBuffer,
@@ -2114,17 +2272,6 @@ fn blit_external_image_cmds(
     rect: ViewportRect,
     flip_180: bool,
 ) {
-    cmd_barrier(
-        device,
-        cmd,
-        src_img,
-        vk::ImageLayout::GENERAL,
-        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-        vk::AccessFlags::MEMORY_WRITE,
-        vk::AccessFlags::TRANSFER_READ,
-        vk::PipelineStageFlags::TOP_OF_PIPE,
-        vk::PipelineStageFlags::TRANSFER,
-    );
     cmd_barrier(
         device,
         cmd,
@@ -2138,19 +2285,16 @@ fn blit_external_image_cmds(
     );
     cmd_clear_black(device, cmd, target_img);
     if rect.width > 0 && rect.height > 0 {
-        cmd_blit_rect(device, cmd, src_img, target_img, spec, rect, flip_180);
+        cmd_blit_rect(
+            device,
+            cmd,
+            (src_img, vk::ImageLayout::GENERAL),
+            target_img,
+            spec,
+            rect,
+            flip_180,
+        );
     }
-    cmd_barrier(
-        device,
-        cmd,
-        src_img,
-        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-        vk::ImageLayout::GENERAL,
-        vk::AccessFlags::TRANSFER_READ,
-        vk::AccessFlags::empty(),
-        vk::PipelineStageFlags::TRANSFER,
-        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-    );
 }
 
 fn record_clear_only(
@@ -2234,7 +2378,15 @@ fn blit_toolbar_overlay(
         height: tb.img.height.min(tb.target_h),
     };
     if rect.width > 0 && rect.height > 0 {
-        cmd_blit_rect(device, cmd, tb.img.image, target_img, spec, rect, false);
+        cmd_blit_rect(
+            device,
+            cmd,
+            (tb.img.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+            target_img,
+            spec,
+            rect,
+            false,
+        );
     }
 }
 
@@ -2335,12 +2487,12 @@ fn cmd_copy_image_2d(
             height,
             depth: 1,
         });
-    // SAFETY: `src_img` (`TRANSFER_SRC_OPTIMAL`) and `dst_img` (`TRANSFER_DST_OPTIMAL`) match extent.
+    // SAFETY: `src_img` (`GENERAL`) and `dst_img` (`TRANSFER_DST_OPTIMAL`) match extent.
     unsafe {
         device.cmd_copy_image(
             cmd,
             src_img,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::ImageLayout::GENERAL,
             dst_img,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             &[region],
@@ -2351,26 +2503,16 @@ fn cmd_copy_image_2d(
 fn stage_dmabuf_for_sampling_cmds(
     device: &Device,
     cmd: vk::CommandBuffer,
-    resource: ImportedDmaBufResource,
+    imported: &ImportedDmaBuf,
     staging_img: &mut StagingImage,
     spec: CopyFrameSpec,
 ) {
-    match resource {
+    imported.barrier(device, cmd, true);
+    match imported.resource {
         ImportedDmaBufResource::Buffer { buffer, .. } => {
             upload_for_sampling_cmds(device, cmd, buffer, staging_img, spec);
         }
         ImportedDmaBufResource::Image { image, .. } => {
-            cmd_barrier(
-                device,
-                cmd,
-                image,
-                vk::ImageLayout::GENERAL,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::AccessFlags::MEMORY_WRITE,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER,
-            );
             cmd_barrier(
                 device,
                 cmd,
@@ -2393,17 +2535,6 @@ fn stage_dmabuf_for_sampling_cmds(
             cmd_barrier(
                 device,
                 cmd,
-                image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::ImageLayout::GENERAL,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::AccessFlags::empty(),
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-            );
-            cmd_barrier(
-                device,
-                cmd,
                 staging_img.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -2415,6 +2546,7 @@ fn stage_dmabuf_for_sampling_cmds(
             staging_img.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         }
     }
+    imported.barrier(device, cmd, false);
 }
 
 fn finish_rotated_color_att(
@@ -2517,7 +2649,7 @@ fn upload_and_blit_cmds(
         cmd_blit_rect(
             device,
             cmd,
-            staging_img.image,
+            (staging_img.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
             target_img,
             spec,
             rect,
@@ -2572,7 +2704,18 @@ fn cmd_barrier(
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .image(image)
         .subresource_range(range);
-    // SAFETY: `cmd` is recording and `image` is alive on `device`.
+    record_barriers(device, cmd, src_stage, dst_stage, &[], &[barrier]);
+}
+
+fn record_barriers(
+    device: &Device,
+    cmd: vk::CommandBuffer,
+    src_stage: vk::PipelineStageFlags,
+    dst_stage: vk::PipelineStageFlags,
+    buffers: &[vk::BufferMemoryBarrier<'_>],
+    images: &[vk::ImageMemoryBarrier<'_>],
+) {
+    // SAFETY: `cmd` is recording and all referenced resources are live on `device`.
     unsafe {
         device.cmd_pipeline_barrier(
             cmd,
@@ -2580,8 +2723,8 @@ fn cmd_barrier(
             dst_stage,
             vk::DependencyFlags::empty(),
             &[],
-            &[],
-            &[barrier],
+            buffers,
+            images,
         );
     }
 }
@@ -2683,7 +2826,7 @@ fn cmd_clear_black(device: &Device, cmd: vk::CommandBuffer, img: vk::Image) {
 fn cmd_blit_rect(
     device: &Device,
     cmd: vk::CommandBuffer,
-    src_img: vk::Image,
+    (src_img, src_layout): (vk::Image, vk::ImageLayout),
     dst_img: vk::Image,
     spec: CopyFrameSpec,
     rect: ViewportRect,
@@ -2741,12 +2884,12 @@ fn cmd_blit_rect(
         ])
         .dst_subresource(sub)
         .dst_offsets(dst_offsets);
-    // SAFETY: `src_img` is `TRANSFER_SRC_OPTIMAL` and `dst_img` is `TRANSFER_DST_OPTIMAL`.
+    // SAFETY: `src_img` is readable in `src_layout` and `dst_img` is `TRANSFER_DST_OPTIMAL`.
     unsafe {
         device.cmd_blit_image(
             cmd,
             src_img,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            src_layout,
             dst_img,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             &[blit],
@@ -2949,10 +3092,8 @@ fn destroy_imported_dmabuf(device: &Device, dmabuf: &ImportedDmaBuf) {
 }
 
 fn import_dmabuf_resource(
-    _instance: &Instance,
     device: &Device,
     ext_fd: &external_memory_fd::Device,
-    _physical: vk::PhysicalDevice,
     caps: DeviceExtCaps,
     handle: DmaBufHandle,
 ) -> Result<ImportedDmaBufResource, String> {
@@ -3423,40 +3564,53 @@ mod tests {
     use super::*;
     use std::os::fd::{FromRawFd, OwnedFd};
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "test helper bundling Vulkan export handles and descriptor parameters"
-    )]
+    fn release_export(ctx: &TestDevice<'_>, cmd: vk::CommandBuffer, buffer: vk::Buffer) {
+        let Some(family) = ctx.caps.foreign_transfer_family else {
+            return;
+        };
+        let barrier = vk::BufferMemoryBarrier::default()
+            .src_queue_family_index(family)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .buffer(buffer)
+            .size(vk::WHOLE_SIZE);
+        record_barriers(
+            ctx.device,
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            &[barrier],
+            &[],
+        );
+    }
+
     fn fill_and_export_dmabuf_fd(
-        instance: &Instance,
-        physical: vk::PhysicalDevice,
-        device: &Device,
-        queue: vk::Queue,
-        queue_family: u32,
+        ctx: &TestDevice<'_>,
         dst_buf: vk::Buffer,
-        ext_fd: &external_memory_fd::Device,
         mem: vk::DeviceMemory,
         size: u64,
         mem_type: u32,
         pixel: [u8; 4],
     ) -> Result<DmaBufHandle, String> {
+        let device = ctx.device;
         let pixels = build_padded_test_frame(16, 16, 64, pixel);
         let staging = create_staging_buffer(
-            instance,
+            ctx.instance,
             device,
-            physical,
+            ctx.selected.physical,
             pixels.len(),
             vk::BufferUsageFlags::TRANSFER_SRC,
         )?;
         copy_slice_to_mapped(&staging, &pixels)?;
-        let sync = create_sync_and_pool(device, queue_family)?;
+        let sync = create_sync_and_pool(device, ctx.selected.queue_family)?;
         begin_one_time_cmd(device, sync.cmds[0])?;
         let copy = vk::BufferCopy::default().size(u64::try_from(pixels.len()).unwrap_or(4096));
         // SAFETY: `staging.buffer` and `dst_buf` are valid buffers >= `copy.size`.
         unsafe { device.cmd_copy_buffer(sync.cmds[0], staging.buffer, dst_buf, &[copy]) };
+        release_export(ctx, sync.cmds[0], dst_buf);
         end_cmd(device, sync.cmds[0])?;
         wait_and_reset_fence(device, sync.fences[0])?;
-        submit_fence_only(device, queue, sync.cmds[0], sync.fences[0])?;
+        submit_fence_only(device, ctx.queue, sync.cmds[0], sync.fences[0])?;
         wait_for_fence(device, sync.fences[0])?;
         destroy_staging_buffer(device, &staging);
         for &f in &sync.fences {
@@ -3471,13 +3625,14 @@ mod tests {
             .memory(mem)
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
         // SAFETY: `mem` was allocated with `ExportMemoryAllocateInfo(DMA_BUF_EXT)`.
-        let raw_fd = unsafe { ext_fd.get_memory_fd(&get_info) }
+        let raw_fd = unsafe { ctx.ext.get_memory_fd(&get_info) }
             .map_err(|e| format!("get_memory_fd: {e}"))?;
         // SAFETY: `raw_fd` was returned by `vkGetMemoryFdKHR`.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let (dev, ino) = crate::dmabuf::stat_fd_dev_ino(&fd)?;
         let desc = DmaBufFrameDesc {
             seq: 1,
+            canvas_id: 1,
             width: 16,
             height: 16,
             stride: 64,
@@ -3488,18 +3643,20 @@ mod tests {
             memory_type: mem_type,
             has_fd: 1,
         };
-        Ok(DmaBufHandle { desc, fd, dev, ino })
+        Ok(DmaBufHandle {
+            stream_id: 1,
+            desc,
+            fd,
+            dev,
+            ino,
+        })
     }
 
     fn export_test_dmabuf_buffer(
-        instance: &Instance,
-        physical: vk::PhysicalDevice,
-        device: &Device,
-        queue: vk::Queue,
-        queue_family: u32,
-        ext_fd: &external_memory_fd::Device,
+        ctx: &TestDevice<'_>,
         pixel: [u8; 4],
-    ) -> Result<(vk::Buffer, vk::DeviceMemory, DmaBufHandle), String> {
+    ) -> Result<TestExport, String> {
+        let device = ctx.device;
         let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
         let size = 65_536_u64;
@@ -3514,8 +3671,8 @@ mod tests {
         // SAFETY: `buf` belongs to `device`.
         let req = unsafe { device.get_buffer_memory_requirements(buf) };
         let mem_type = find_memory_type(
-            instance,
-            physical,
+            ctx.instance,
+            ctx.selected.physical,
             req.memory_type_bits,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
@@ -3533,37 +3690,34 @@ mod tests {
         // SAFETY: `buf` and `mem` are unbound and compatible.
         unsafe { device.bind_buffer_memory(buf, mem, 0) }
             .map_err(|e| format!("bind export buffer: {e}"))?;
-        let handle = fill_and_export_dmabuf_fd(
-            instance,
-            physical,
-            device,
-            queue,
-            queue_family,
-            buf,
-            ext_fd,
-            mem,
-            req.size.max(size),
-            mem_type,
-            pixel,
-        )?;
+        let handle = fill_and_export_dmabuf_fd(ctx, buf, mem, req.size.max(size), mem_type, pixel)?;
         Ok((buf, mem, handle))
     }
 
+    struct TestDevice<'a> {
+        instance: &'a Instance,
+        selected: &'a SelectedDevice,
+        device: &'a Device,
+        queue: vk::Queue,
+        ext: &'a external_memory_fd::Device,
+        caps: DeviceExtCaps,
+    }
+
     fn verify_imported_dmabuf_blit(
-        instance: &Instance,
-        physical: vk::PhysicalDevice,
-        imp_dev: &Device,
-        imp_q: vk::Queue,
-        queue_family: u32,
-        imp_buf: vk::Buffer,
-        res: ImportedDmaBufResource,
+        ctx: &TestDevice<'_>,
+        entry: &mut ImportedDmaBuf,
+        desc: DmaBufFrameDesc,
+        expected: [u8; 4],
     ) {
+        let (instance, physical) = (ctx.instance, ctx.selected.physical);
+        let (imp_dev, imp_q) = (ctx.device, ctx.queue);
+        let queue_family = ctx.selected.queue_family;
         let mut simg = create_staging_image(
             instance,
             imp_dev,
             physical,
-            16,
-            16,
+            desc.width,
+            desc.height,
             vk::Format::B8G8R8A8_UNORM,
         )
         .unwrap();
@@ -3571,8 +3725,8 @@ mod tests {
             instance,
             imp_dev,
             physical,
-            16,
-            16,
+            desc.width,
+            desc.height,
             vk::Format::B8G8R8A8_UNORM,
         )
         .unwrap();
@@ -3585,29 +3739,37 @@ mod tests {
         )
         .unwrap();
         let sync = create_sync_and_pool(imp_dev, queue_family).unwrap();
-        let spec = CopyFrameSpec {
-            width: 16,
-            height: 16,
-            bytes_per_row: 64,
-            buffer_offset: 0,
-        };
+        let spec = CopyFrameSpec::from_dmabuf(desc);
         let rect = ViewportRect {
             x: 0,
             y: 0,
-            width: 16,
-            height: 16,
+            width: desc.width,
+            height: desc.height,
         };
         begin_one_time_cmd(imp_dev, sync.cmds[0]).unwrap();
-        upload_and_blit_cmds(
+        blit_imported_cmds(
             imp_dev,
             sync.cmds[0],
-            imp_buf,
-            &mut simg,
+            entry,
+            Some(&mut simg),
             target.image,
             spec,
             rect,
-            false,
-        );
+        )
+        .unwrap();
+        submit_pixel_readback(imp_dev, imp_q, &sync, &target, &rb);
+        entry.initialized = true;
+        assert_eq!(read_first_pixel(&rb).unwrap(), expected);
+        cleanup_test_dmabuf_resources(imp_dev, &rb, &target, &simg, &sync);
+    }
+
+    fn submit_pixel_readback(
+        imp_dev: &Device,
+        imp_q: vk::Queue,
+        sync: &SyncAndPool,
+        target: &OffscreenTarget,
+        rb: &StagingBuffer,
+    ) {
         cmd_barrier(
             imp_dev,
             sync.cmds[0],
@@ -3624,36 +3786,15 @@ mod tests {
         wait_and_reset_fence(imp_dev, sync.fences[0]).unwrap();
         submit_fence_only(imp_dev, imp_q, sync.cmds[0], sync.fences[0]).unwrap();
         wait_for_fence(imp_dev, sync.fences[0]).unwrap();
-        assert_eq!(read_first_pixel(&rb).unwrap(), BENCH_PIXEL_BGRA);
-        cleanup_test_dmabuf_resources(imp_dev, res, &rb, &target, &simg, &sync);
     }
 
     fn cleanup_test_dmabuf_resources(
         imp_dev: &Device,
-        res: ImportedDmaBufResource,
         rb: &StagingBuffer,
         target: &OffscreenTarget,
         simg: &StagingImage,
         sync: &SyncAndPool,
     ) {
-        wait_idle_best_effort(imp_dev);
-        destroy_imported_dmabuf(
-            imp_dev,
-            &ImportedDmaBuf {
-                key: DmaBufCacheKey {
-                    dev: 0,
-                    ino: 0,
-                    width: 16,
-                    height: 16,
-                    stride: 64,
-                    pixel_format: 0x4247_5241,
-                    offset: 0,
-                    size: 4096,
-                    drm_modifier: DRM_FORMAT_MOD_INVALID,
-                },
-                resource: res,
-            },
-        );
         destroy_staging_buffer(imp_dev, rb);
         destroy_offscreen_target(imp_dev, target);
         destroy_staging_image(imp_dev, simg);
@@ -3666,75 +3807,180 @@ mod tests {
         destroy_command_pool(imp_dev, sync.pool);
     }
 
+    type TestExport = (vk::Buffer, vk::DeviceMemory, DmaBufHandle);
+
+    const COLORS: [[u8; 4]; 3] = [BENCH_PIXEL_BGRA, [3, 128, 94, 255], [172, 68, 5, 255]];
+
+    fn exercise_import_cache(ctx: &TestDevice<'_>, exports: &[TestExport; 3]) {
+        let mut cache = DmaBufCache::default();
+        let mut imports = 0;
+        // Touch A last so C must evict B. Cropping to 12 columns invalidates both.
+        let frames = [
+            (0, 16, 1),
+            (1, 16, 2),
+            (0, 16, 2),
+            (1, 16, 2),
+            (0, 16, 2),
+            (1, 16, 2),
+            (0, 16, 2),
+            (2, 16, 3),
+            (0, 16, 3),
+            (1, 16, 4),
+            (1, 12, 5),
+            (0, 12, 6),
+            (1, 12, 6),
+            (1, 12, 7),
+            (0, 12, 8),
+        ];
+        for (index, (slot, width, expected)) in frames.into_iter().enumerate() {
+            let source = &exports[slot].2;
+            let desc = DmaBufFrameDesc {
+                seq: u64::try_from(index + 1).unwrap(),
+                canvas_id: u64::try_from(slot + 1).unwrap(),
+                width,
+                ..source.desc
+            };
+            let handle = DmaBufHandle {
+                // Reconnect after both cropped canvases are cached.
+                stream_id: if index < 13 { 1 } else { 2 },
+                desc,
+                fd: source.fd.try_clone().unwrap(),
+                dev: source.dev,
+                ino: source.ino,
+            };
+            let key = DmaBufCacheKey::from_handle(&handle);
+            cache
+                .ensure(ctx.device, key, ctx.caps.foreign_transfer_family, || {
+                    imports += 1;
+                    import_dmabuf_resource(ctx.device, ctx.ext, ctx.caps, handle)
+                })
+                .unwrap();
+            assert_eq!(imports, expected);
+            let entry = cache.recent.as_mut().unwrap();
+            assert_eq!(entry.key, key);
+            verify_imported_dmabuf_blit(ctx, entry, desc, COLORS[slot]);
+            if matches!(index, 10 | 13) {
+                assert!(cache.older.is_none());
+            }
+        }
+        cache.clear(ctx.device).unwrap();
+        assert!(cache.recent.is_none() && cache.older.is_none());
+    }
+
     #[test]
-    fn imports_exported_dmabuf_and_blits_pixel_on_hardware_gpu() {
-        let Ok(entry) = load_entry() else {
-            return;
-        };
-        let Ok(instance) = create_instance(&entry, &[]) else {
-            return;
-        };
+    fn hardware_dmabuf_alternation_lru_and_resize_preserve_pixels() {
+        let Ok(entry) = load_entry() else { return };
+        let instance = create_instance(&entry, &[]).unwrap();
         let Ok(sel) = select_physical_device(&instance, None, ViewerBackend::Hardware) else {
             destroy_instance(&instance);
             return;
         };
-        let Ok((exp_dev, exp_q, Some(exp_ext), exp_caps)) =
-            create_device_and_queue(&instance, sel.physical, sel.queue_family, false)
-        else {
+        let (_, caps) = enumerate_device_exts(&instance, sel.physical).unwrap();
+        if !caps.can_import_copy_buffer() {
             destroy_instance(&instance);
             return;
+        }
+        let create =
+            || create_device_and_queue(&instance, sel.physical, sel.queue_family, false).unwrap();
+        let (exp_dev, exp_q, exp_ext, exp_caps) = create();
+        let producer = TestDevice {
+            instance: &instance,
+            selected: &sel,
+            device: &exp_dev,
+            queue: exp_q,
+            ext: &exp_ext.unwrap(),
+            caps: exp_caps,
         };
-        let Ok((imp_dev, imp_q, Some(imp_ext), imp_caps)) =
-            create_device_and_queue(&instance, sel.physical, sel.queue_family, false)
-        else {
-            destroy_device(&exp_dev);
-            destroy_instance(&instance);
-            return;
+        let (imp_dev, imp_q, imp_ext, imp_caps) = create();
+        let ctx = TestDevice {
+            instance: &instance,
+            selected: &sel,
+            device: &imp_dev,
+            queue: imp_q,
+            ext: &imp_ext.unwrap(),
+            caps: imp_caps,
         };
-        if exp_caps.can_import_copy_buffer()
-            && imp_caps.can_import_copy_buffer()
-            && let Ok((exp_buf, exp_mem, handle)) = export_test_dmabuf_buffer(
-                &instance,
-                sel.physical,
-                &exp_dev,
-                exp_q,
-                sel.queue_family,
-                &exp_ext,
-                BENCH_PIXEL_BGRA,
-            )
-        {
-            let res = import_dmabuf_resource(
-                &instance,
-                &imp_dev,
-                &imp_ext,
-                sel.physical,
-                imp_caps,
-                handle,
-            )
-            .unwrap();
-            let ImportedDmaBufResource::Buffer {
-                buffer: imp_buf, ..
-            } = res
-            else {
-                panic!("expected Buffer import");
-            };
-            verify_imported_dmabuf_blit(
-                &instance,
-                sel.physical,
-                &imp_dev,
-                imp_q,
-                sel.queue_family,
-                imp_buf,
-                res,
-            );
-            // SAFETY: `exp_buf` is idle on `exp_dev`.
+        eprintln!(
+            "Testing dma-buf cache on {} with {imp_caps:?}",
+            sel.summary.name
+        );
+        let exports = COLORS.map(|color| export_test_dmabuf_buffer(&producer, color).unwrap());
+        exercise_import_cache(&ctx, &exports);
+        for (exp_buf, exp_mem, _) in exports {
+            // SAFETY: the export copy and all imports finished before cleanup.
             unsafe { exp_dev.destroy_buffer(exp_buf, None) };
-            // SAFETY: `exp_mem` is unbound on `exp_dev`.
+            // SAFETY: the export buffer was destroyed above.
             unsafe { exp_dev.free_memory(exp_mem, None) };
         }
         destroy_device(&imp_dev);
         destroy_device(&exp_dev);
         destroy_instance(&instance);
+    }
+
+    #[test]
+    fn cache_distinguishes_reused_inodes_and_tracks_layout_per_canvas() {
+        let key = DmaBufCacheKey {
+            stream_id: 1,
+            canvas_id: 1,
+            dev: 4,
+            ino: 5,
+            width: 16,
+            height: 16,
+            stride: 64,
+            pixel_format: 0x4247_5241,
+            offset: 0,
+            size: 4096,
+            drm_modifier: DRM_FORMAT_MOD_LINEAR,
+        };
+        let other = DmaBufCacheKey {
+            canvas_id: 2,
+            ..key
+        };
+        let entry = |key, initialized, graphics_family| ImportedDmaBuf {
+            key,
+            resource: ImportedDmaBufResource::Image {
+                image: vk::Image::null(),
+                memory: vk::DeviceMemory::null(),
+            },
+            initialized,
+            graphics_family,
+        };
+        let mut cache = DmaBufCache {
+            recent: Some(entry(other, true, None)),
+            older: Some(entry(key, false, Some(3))),
+        };
+        assert!(cache.promote(key));
+        let a = cache.recent.as_ref().unwrap();
+        assert_eq!(a.families(true), (vk::QUEUE_FAMILY_FOREIGN_EXT, 3));
+        assert_eq!(a.families(false), (3, vk::QUEUE_FAMILY_FOREIGN_EXT));
+        assert!(a.old_layout(true) == vk::ImageLayout::UNDEFINED);
+        assert!(a.old_layout(false) == vk::ImageLayout::GENERAL);
+        assert!(cache.promote(other));
+        let b = cache.recent.as_ref().unwrap();
+        assert!(b.old_layout(true) == vk::ImageLayout::GENERAL);
+        assert_eq!(
+            b.families(true),
+            (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
+        );
+        for changed in [
+            DmaBufCacheKey {
+                stream_id: 2,
+                ..key
+            },
+            DmaBufCacheKey {
+                drm_modifier: DRM_FORMAT_MOD_INVALID,
+                ..key
+            },
+            DmaBufCacheKey {
+                pixel_format: 0x5247_4241,
+                ..key
+            },
+            DmaBufCacheKey { stride: 128, ..key },
+            DmaBufCacheKey { height: 12, ..key },
+        ] {
+            assert!(!key.compatible(changed));
+            assert!(!cache.promote(changed));
+        }
     }
 
     #[test]

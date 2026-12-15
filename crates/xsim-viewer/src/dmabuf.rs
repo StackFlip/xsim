@@ -6,6 +6,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const XSIM_MVH_MAGIC: u32 = 0x3156_4D58;
@@ -14,16 +15,17 @@ const FLAG_HAS_DMABUF_FD: u32 = 4;
 const REQ_SIZE: usize = 48;
 const RESP_SIZE: usize = 32;
 /// Fixed wire size of `OP_GET_PRESENTED_DMABUF` response payload (`xsim-gpud/src/display.rs`).
-pub const DMABUF_DESC_LEN: usize = 56;
+pub const DMABUF_DESC_LEN: usize = 64;
 const MAX_PAYLOAD_LEN: usize = 4096;
 const CONNECT_RETRY_COOLDOWN: Duration = Duration::from_millis(250);
 const IO_TIMEOUT: Duration = Duration::from_millis(400);
 const CMSG_STACK_CAP: usize = 64;
 
-/// Decoded 56-byte descriptor returned by `xsim-gpud` `OP_GET_PRESENTED_DMABUF`.
+/// Decoded 64-byte descriptor returned by `xsim-gpud` `OP_GET_PRESENTED_DMABUF`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DmaBufFrameDesc {
     pub seq: u64,
+    pub canvas_id: u64,
     pub width: u32,
     pub height: u32,
     pub stride: u32,
@@ -35,11 +37,12 @@ pub struct DmaBufFrameDesc {
     pub has_fd: u32,
 }
 
+#[forbid(unsafe_code)]
 impl DmaBufFrameDesc {
-    /// Decode 56-byte little-endian `dma-buf` metadata returned by `xsim-gpud`.
+    /// Decode 64-byte little-endian `dma-buf` metadata returned by `xsim-gpud`.
     ///
     /// # Errors
-    /// Returns an error string when slice length != 56 bytes.
+    /// Returns an error string when the length is wrong or an exported canvas has no identity.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         let raw: &[u8; DMABUF_DESC_LEN] = bytes.try_into().map_err(|_| {
             format!(
@@ -47,8 +50,14 @@ impl DmaBufFrameDesc {
                 bytes.len()
             )
         })?;
+        let canvas_id = le_u64(raw, 56)?;
+        let has_fd = le_u32(raw, 52)?;
+        if has_fd != 0 && canvas_id == 0 {
+            return Err("exported dma-buf has zero canvas ID".to_owned());
+        }
         Ok(Self {
             seq: le_u64(raw, 0)?,
+            canvas_id,
             width: le_u32(raw, 8)?,
             height: le_u32(raw, 12)?,
             stride: le_u32(raw, 16)?,
@@ -57,7 +66,7 @@ impl DmaBufFrameDesc {
             size: le_u64(raw, 32)?,
             drm_modifier: le_u64(raw, 40)?,
             memory_type: le_u32(raw, 48)?,
-            has_fd: le_u32(raw, 52)?,
+            has_fd,
         })
     }
 }
@@ -65,6 +74,8 @@ impl DmaBufFrameDesc {
 /// Exported `dma-buf` file descriptor, kernel identity, and frame geometry.
 #[derive(Debug)]
 pub struct DmaBufHandle {
+    /// Viewer-local generation, renewed on reconnect and display change.
+    pub stream_id: u64,
     pub desc: DmaBufFrameDesc,
     pub fd: OwnedFd,
     pub dev: u64,
@@ -77,9 +88,11 @@ pub struct DmaBufClient {
     socket_path: PathBuf,
     client_scope: u64,
     stream: Option<UnixStream>,
+    route: Option<(u32, u64)>,
     last_connect_attempt: Option<Instant>,
 }
 
+#[forbid(unsafe_code)]
 impl DmaBufClient {
     /// Create a lazily connecting client bound to `socket_path` (`gpud.sock`).
     #[must_use]
@@ -94,6 +107,7 @@ impl DmaBufClient {
             socket_path,
             client_scope,
             stream: None,
+            route: None,
             last_connect_attempt: None,
         }
     }
@@ -153,6 +167,7 @@ impl DmaBufClient {
         display_id: u32,
     ) -> Result<Option<DmaBufHandle>, String> {
         let client_scope = self.client_scope;
+        let stream_id = self.stream_id(display_id)?;
         let Some(stream) = self.ensure_connected() else {
             return Ok(None);
         };
@@ -165,14 +180,30 @@ impl DmaBufClient {
         req[32..40].copy_from_slice(&u64::from(display_id).to_le_bytes());
         if stream.write_all(&req).is_err() {
             self.stream = None;
+            self.route = None;
             return Ok(None);
         }
         let Ok((resp_hdr, opt_fd, payload_buf, payload_len)) = recv_mvh_resp(stream) else {
             self.stream = None;
+            self.route = None;
             return Ok(None);
         };
         let payload = payload_buf.get(..payload_len).unwrap_or_default();
-        handle_dmabuf_resp(&resp_hdr, opt_fd, payload, min_after_seq)
+        handle_dmabuf_resp(&resp_hdr, opt_fd, payload, min_after_seq, stream_id)
+    }
+
+    fn stream_id(&mut self, display_id: u32) -> Result<u64, String> {
+        static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
+        if let Some((current, id)) = self.route
+            && current == display_id
+        {
+            return Ok(id);
+        }
+        let id = NEXT_STREAM
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| "dma-buf stream IDs exhausted".to_owned())?;
+        self.route = Some((display_id, id));
+        Ok(id)
     }
 
     fn ensure_connected(&mut self) -> Option<&mut UnixStream> {
@@ -198,6 +229,7 @@ fn handle_dmabuf_resp(
     opt_fd: Option<OwnedFd>,
     payload: &[u8],
     min_after_seq: u64,
+    stream_id: u64,
 ) -> Result<Option<DmaBufHandle>, String> {
     let magic = le_u32(resp_hdr, 0)?;
     if magic != XSIM_MVH_MAGIC {
@@ -216,7 +248,13 @@ fn handle_dmabuf_resp(
         return Ok(None);
     };
     let (dev, ino) = stat_fd_dev_ino(&fd)?;
-    Ok(Some(DmaBufHandle { desc, fd, dev, ino }))
+    Ok(Some(DmaBufHandle {
+        stream_id,
+        desc,
+        fd,
+        dev,
+        ino,
+    }))
 }
 
 type RawMvhResp = (
@@ -462,6 +500,7 @@ mod tests {
         payload[40..48].copy_from_slice(&0_u64.to_le_bytes());
         payload[48..52].copy_from_slice(&3_u32.to_le_bytes());
         payload[52..56].copy_from_slice(&1_u32.to_le_bytes());
+        payload[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
 
         send_resp_with_fd_test(&server, &hdr, backing_owned.as_raw_fd(), &payload);
         let (got_hdr, got_fd, got_payload, got_len) = recv_mvh_resp(&mut client).unwrap();
@@ -470,15 +509,42 @@ mod tests {
             got_fd,
             got_payload.get(..got_len).unwrap_or_default(),
             5,
+            42,
         )
         .unwrap()
         .unwrap();
+        assert_eq!(parsed.stream_id, 42);
+        assert_eq!(parsed.desc.canvas_id, u64::MAX);
         assert_eq!(parsed.desc.seq, 9);
         assert_eq!(parsed.desc.width, 1170);
         assert_eq!(parsed.desc.height, 2532);
         assert_eq!(parsed.desc.stride, 4864);
         assert_eq!(parsed.desc.drm_modifier, 0);
         assert_eq!((parsed.dev, parsed.ino), (exp_dev, exp_ino));
+    }
+
+    #[test]
+    fn descriptor_requires_canvas_id_only_for_exported_frames() {
+        let mut payload = [0; DMABUF_DESC_LEN];
+        assert!(DmaBufFrameDesc::decode(&payload).is_ok());
+        assert!(DmaBufFrameDesc::decode(&payload[..56]).is_err());
+        payload[52] = 1;
+        assert!(DmaBufFrameDesc::decode(&payload).is_err());
+    }
+
+    #[test]
+    fn stream_generation_changes_on_display_switch_and_disconnect() {
+        let mut client = DmaBufClient::new(PathBuf::from("/unused"));
+        let first = client.stream_id(0).unwrap();
+        assert_eq!(first, client.stream_id(0).unwrap());
+        assert_ne!(first, client.stream_id(1).unwrap());
+        let second = client.stream_id(0).unwrap();
+        assert_ne!(first, second);
+        let (server, socket) = UnixStream::pair().unwrap();
+        client.stream = Some(socket);
+        drop(server);
+        assert!(client.poll_latest(0).unwrap().is_none());
+        assert_ne!(second, client.stream_id(0).unwrap());
     }
 
     #[test]
@@ -500,6 +566,7 @@ mod tests {
             socket_path: PathBuf::from("/unused"),
             client_scope: 77,
             stream: Some(client_stream),
+            route: None,
             last_connect_attempt: None,
         };
         assert!(client.wait_next_display(42, 350, 3).unwrap().is_none());
