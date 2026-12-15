@@ -679,7 +679,6 @@ mod tests {
         ring[12..16].copy_from_slice(&3_u32.to_le_bytes());
         ring[16..24].copy_from_slice(&16_384_u64.to_le_bytes());
         ring[64 + 16_384..64 + 16_384 + payload_len].copy_from_slice(&pixels);
-        fs::write(shm_path, &ring).unwrap();
 
         let mut db = [0_u8; XSIM_FRAME_HEADER_SIZE];
         db[0..4].copy_from_slice(&XSIM_FRAME_MAGIC.to_le_bytes());
@@ -692,6 +691,11 @@ mod tests {
         db[32..36].copy_from_slice(&bpr.to_le_bytes());
         db[36..40].copy_from_slice(&XSIM_FRAME_BGRA.to_le_bytes());
         db[40..48].copy_from_slice(&u64::try_from(payload_len).unwrap().to_le_bytes());
+        // Publish the matching XSFR sequence, slot and geometry before the doorbell.
+        ring[24..32].copy_from_slice(&db[16..24]);
+        ring[32..36].copy_from_slice(&1_u32.to_le_bytes());
+        ring[36..60].copy_from_slice(&db[24..48]);
+        fs::write(shm_path, &ring).unwrap();
         mock_sfb.write_all(&db).unwrap();
         mock_sfb.flush().unwrap();
         (mock_sfb, pixels)

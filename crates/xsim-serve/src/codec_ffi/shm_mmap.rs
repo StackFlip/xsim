@@ -7,7 +7,8 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{Ordering, fence};
 
 /// Read-only `MAP_SHARED` mapping of a whole `frames.shm` file.
 #[derive(Debug)]
@@ -44,7 +45,7 @@ impl ShmMmap {
         // outlives `file` by design (POSIX keeps it valid after the descriptor is closed).
         let raw = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                ptr::null_mut(),
                 len,
                 libc::PROT_READ,
                 libc::MAP_SHARED,
@@ -92,11 +93,15 @@ impl ShmMmap {
         if end > self.len {
             return None;
         }
-        // SAFETY: `base..base+len` is a live read-only mapping owned by `self`, and the checked
-        // `start..end` range lies entirely inside it, so the slice is valid for the call.
-        let mapped =
-            unsafe { std::slice::from_raw_parts(self.base.as_ptr().cast_const(), self.len) };
-        dst.copy_from_slice(mapped.get(start..end)?);
+        // The producer can update the mapping during a copy. Keep loads between
+        // header checks without creating a shared Rust reference to mutable SHM.
+        let src = self.base.as_ptr().wrapping_add(start);
+        fence(Ordering::Acquire);
+        // SAFETY: self keeps the mapping live, start..end is in bounds, and
+        // caller-owned dst is writable and disjoint from this private address
+        // range. The caller validates the sequence before using the bytes.
+        unsafe { ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len()) };
+        fence(Ordering::AcqRel);
         Some(())
     }
 }

@@ -266,8 +266,7 @@ impl ShmSlotMeta {
         let mut after = [0; XSIM_FRAME_SHM_HEADER_SIZE];
         read(0, &mut after)?;
         let end = self.checked_sequence(&after)?;
-        // A zero sequence denotes a geometry-only ring driven by XSSF doorbells.
-        // Never mix that format with a published sequence or a different layout.
+        // Only a zero doorbell may use an unchanged geometry-only header.
         (before == after
             || (start != 0
                 && end > start
@@ -304,7 +303,7 @@ impl ShmSlotMeta {
         }
         let seq = long(24)?;
         if seq == 0 {
-            return header.get(24..60)?.iter().all(|&b| b == 0).then_some(0);
+            return (self.seq == 0 && header.get(24..60)?.iter().all(|&b| b == 0)).then_some(0);
         }
         // Reserve the unpublished slot too: N+2 already permits writing N+3
         // over N in a three-slot ring. Measure from the doorbell, not the first read.
@@ -454,6 +453,14 @@ struct StoreInner {
 }
 
 const SHM_RETRY: Duration = Duration::from_millis(20);
+const SCREENSHOT_ATTEMPTS: u32 = 4;
+
+#[derive(Debug)]
+pub(crate) enum ScreenshotError {
+    NoFrame,
+    Retryable,
+    Encode(String),
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct PngKey {
@@ -641,58 +648,91 @@ impl FrameStore {
         (current.shm_gen == read.shm_gen && current.shm_path == read.shm_path).then_some(())
     }
 
-    /// Serialize screenshot misses independently of publication. The per-display
-    /// publication count changes even if a producer reuses a sequence after rebind.
     pub(crate) fn screenshot_png(
         &self,
         display_id: u32,
         raw: bool,
-    ) -> Option<Result<Arc<Screenshot>, String>> {
-        let mut cache = self
-            .png
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (key, entry) = {
-            let state = self
-                .inner
+    ) -> Result<Arc<Screenshot>, ScreenshotError> {
+        let deadline = Instant::now() + SHM_RETRY * SCREENSHOT_ATTEMPTS;
+        self.screenshot_with_retry(display_id, raw, |failed| {
+            self.wait_retry(display_id, failed, deadline)
+        })
+    }
+
+    fn screenshot_with_retry(
+        &self,
+        display_id: u32,
+        raw: bool,
+        mut retry: impl FnMut(&StoredLatest) -> Option<()>,
+    ) -> Result<Arc<Screenshot>, ScreenshotError> {
+        let mut scratch = Vec::new();
+        for attempt in 1..=SCREENSHOT_ATTEMPTS {
+            // Serialize cache misses, but never hold the cache while waiting for ingest.
+            let mut cache = self
+                .png
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let bucket = state.displays.get(&display_id)?;
-            let latest = bucket.latest.as_ref()?;
-            let key = PngKey {
-                display_id,
-                generation: bucket.frames_received,
-                seq: latest.seq(),
-                orientation: self.orientation(),
-                raw,
-            };
+            let (key, entry) = self
+                .screenshot_source(display_id, raw)
+                .ok_or(ScreenshotError::NoFrame)?;
             if let Some(cached) = &*cache
                 && cached.key == key
             {
-                return Some(Ok(Arc::clone(cached)));
+                return Ok(Arc::clone(cached));
             }
-            (key, latest.clone())
-        };
-        let mut scratch = Vec::new();
-        let view = match &entry {
-            StoredLatest::Inline(frame) => frame.as_view(),
-            StoredLatest::Shm(meta) => {
-                meta.read_pixels(&mut scratch)?;
-                self.check_generation(display_id, &entry)?;
-                meta.view(&scratch)
-            }
-        };
-        let orientation = if raw {
-            DisplayOrientation::Portrait
-        } else {
-            key.orientation
-        };
-        let result = crate::encode::encode_oriented_png(view, orientation)
-            .map(|bytes| Arc::new(Screenshot { key, bytes }));
-        if let Ok(shot) = &result {
-            *cache = Some(Arc::clone(shot));
+            let Some(view) = self.screenshot_view(display_id, &entry, &mut scratch) else {
+                drop(cache);
+                if attempt == SCREENSHOT_ATTEMPTS || retry(&entry).is_none() {
+                    break;
+                }
+                continue;
+            };
+            let orientation = if raw {
+                DisplayOrientation::Portrait
+            } else {
+                key.orientation
+            };
+            let bytes = crate::encode::encode_oriented_png(view, orientation)
+                .map_err(ScreenshotError::Encode)?;
+            let shot = Arc::new(Screenshot { key, bytes });
+            *cache = Some(Arc::clone(&shot));
+            return Ok(shot);
         }
-        Some(result)
+        Err(ScreenshotError::Retryable)
+    }
+
+    fn screenshot_view<'a>(
+        &self,
+        display_id: u32,
+        entry: &'a StoredLatest,
+        scratch: &'a mut Vec<u8>,
+    ) -> Option<FrameView<'a>> {
+        match entry {
+            StoredLatest::Inline(frame) => Some(frame.as_view()),
+            StoredLatest::Shm(meta) => {
+                meta.read_pixels(scratch)?;
+                self.check_generation(display_id, entry)?;
+                Some(meta.view(scratch))
+            }
+        }
+    }
+
+    // The publication count changes even when a rebind reuses the sequence.
+    fn screenshot_source(&self, display_id: u32, raw: bool) -> Option<(PngKey, StoredLatest)> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bucket = state.displays.get(&display_id)?;
+        let latest = bucket.latest.as_ref()?;
+        let key = PngKey {
+            display_id,
+            generation: bucket.frames_received,
+            seq: latest.seq(),
+            orientation: self.orientation(),
+            raw,
+        };
+        Some((key, latest.clone()))
     }
 
     /// Wait up to `timeout` for a published frame on primary display `0` with `seq > after_seq`.
@@ -1120,13 +1160,22 @@ fn sample_box_black_pct(
 }
 
 #[cfg(test)]
-pub(crate) fn test_ring_header(capacity: u64) -> RingHeader {
+pub(crate) fn test_ring_header(capacity: u64, seq: u64, slot: u32, side: u32) -> RingHeader {
     let mut header = [0; XSIM_FRAME_SHM_HEADER_SIZE];
     header[0..4].copy_from_slice(&XSIM_FRAME_SHM_MAGIC.to_le_bytes());
     header[4..8].copy_from_slice(&XSIM_FRAME_SHM_VERSION.to_le_bytes());
     header[8..12].copy_from_slice(&64_u32.to_le_bytes());
     header[12..16].copy_from_slice(&3_u32.to_le_bytes());
     header[16..24].copy_from_slice(&capacity.to_le_bytes());
+    if seq != 0 {
+        header[24..32].copy_from_slice(&seq.to_le_bytes());
+        header[32..36].copy_from_slice(&slot.to_le_bytes());
+        header[36..40].copy_from_slice(&side.to_le_bytes());
+        header[40..44].copy_from_slice(&side.to_le_bytes());
+        header[44..48].copy_from_slice(&(side * 4).to_le_bytes());
+        header[48..52].copy_from_slice(&crate::ingest::XSIM_FRAME_BGRA.to_le_bytes());
+        header[52..60].copy_from_slice(&(u64::from(side).pow(2) * 4).to_le_bytes());
+    }
     header
 }
 
@@ -1183,7 +1232,7 @@ mod tests {
         let shm_path = PathBuf::from(format!("/tmp/xsim-serve-lazy-{pid}.shm"));
         let expected = vec![0x5c_u8; 8 * 8 * 4];
         let mut backing = vec![0_u8; 64 + 4096];
-        backing[..64].copy_from_slice(&test_ring_header(4096));
+        backing[..64].copy_from_slice(&test_ring_header(4096, 7, 0, 8));
         backing[64..64 + expected.len()].copy_from_slice(&expected);
         std::fs::write(&shm_path, &backing).expect("write shm backing");
 
@@ -1232,22 +1281,15 @@ mod tests {
         }
     }
 
-    fn write_backing(path: &Path, fill: u8) {
-        let mut backing = test_ring_header(256).to_vec();
+    fn write_backing(path: &Path, seq: u64, fill: u8) {
+        let mut backing = test_ring_header(256, seq, 0, 8).to_vec();
         backing.extend(std::iter::repeat_n(fill, 8 * 8 * 4));
         std::fs::write(path, backing).expect("write shm backing");
     }
 
     fn publish_test_slot(file: &File, seq: u64, value: u8) {
         let slot = u32::try_from(seq % 3).unwrap();
-        let mut header = test_ring_header(256);
-        header[24..32].copy_from_slice(&seq.to_le_bytes());
-        header[32..36].copy_from_slice(&slot.to_le_bytes());
-        header[36..40].copy_from_slice(&8_u32.to_le_bytes());
-        header[40..44].copy_from_slice(&8_u32.to_le_bytes());
-        header[44..48].copy_from_slice(&32_u32.to_le_bytes());
-        header[48..52].copy_from_slice(&crate::ingest::XSIM_FRAME_BGRA.to_le_bytes());
-        header[52..60].copy_from_slice(&256_u64.to_le_bytes());
+        let header = test_ring_header(256, seq, slot, 8);
         file.write_all_at(&[value; 256], 64 + u64::from(slot) * 256)
             .unwrap();
         file.write_all_at(&header, 0).unwrap();
@@ -1294,14 +1336,87 @@ mod tests {
         store.publish_shm_slot(old.clone(), 0);
         assert!(reader.read_slot(&old).is_none());
         assert!(store.latest().is_none());
-        assert!(store.screenshot_png(0, false).is_none());
+        assert!(matches!(
+            store.screenshot_png(0, false),
+            Err(ScreenshotError::Retryable)
+        ));
         let mut fresh = slot_meta(&path, 8);
         fresh.offset += 2 * 256;
         store.publish_shm_slot(fresh.clone(), 0);
         assert_eq!(reader.read_slot(&fresh).unwrap().pixels, &[8; 256]);
         assert_eq!(store.latest().unwrap().pixels.as_ref(), &[8; 256]);
-        assert!(store.screenshot_png(0, false).unwrap().is_ok());
+        assert!(store.screenshot_png(0, false).is_ok());
         assert_eq!(reader.maps_opened(), 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn skipped_sequence_invalidates_the_old_slot_before_overwrite() {
+        let path = PathBuf::from(format!("/tmp/xsim-shm-skip-{}.shm", std::process::id()));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(64 + 3 * 256).unwrap();
+        let map = ShmMmap::open(&path).unwrap();
+        let old = slot_meta(&path, 6);
+        let mut pixels = Vec::new();
+        for mapped in [false, true] {
+            publish_test_slot(&file, 6, 6);
+            let read = |offset, dst: &mut [u8]| {
+                if mapped {
+                    map.read_into(offset, dst)
+                } else {
+                    file.read_exact_at(dst, offset).ok()
+                }
+            };
+            let result = old.copy_checked(&mut pixels, |offset, dst| {
+                if offset == 0 {
+                    return read(offset, dst);
+                }
+                read(offset, &mut dst[..128])?;
+                publish_test_slot(&file, 7, 7);
+                // Skip 8, invalidate 7, then start overwriting 6 with 9.
+                file.write_all_at(&0_u64.to_le_bytes(), 24).unwrap();
+                file.write_all_at(&[9; 128], offset + 128).unwrap();
+                read(offset + 128, &mut dst[128..])
+            });
+            assert!(result.is_none());
+            assert_eq!(&pixels[..128], &[6; 128]);
+            assert_eq!(&pixels[128..], &[9; 128]);
+            assert!(old.read_pixels(&mut pixels).is_none());
+        }
+        let geometry = test_ring_header(256, 0, 0, 8);
+        assert_eq!(old.checked_sequence(&geometry), None);
+        assert_eq!(slot_meta(&path, 0).checked_sequence(&geometry), Some(0));
+        publish_test_slot(&file, 9, 9);
+        slot_meta(&path, 9).read_pixels(&mut pixels).unwrap();
+        assert_eq!(pixels, [9; 256]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn screenshot_retries_a_rejected_slot_with_the_new_publication_key() {
+        let path = PathBuf::from(format!("/tmp/xsim-png-retry-{}.shm", std::process::id()));
+        let store = FrameStore::new();
+        assert!(matches!(
+            store.screenshot_png(2, false),
+            Err(ScreenshotError::NoFrame)
+        ));
+        write_backing(&path, 9, 9);
+        store.publish_shm_slot_display(2, slot_meta(&path, 6), 0);
+        let shot = store
+            .screenshot_with_retry(2, false, |failed| {
+                assert_eq!(failed.seq(), 6);
+                assert!(store.png.try_lock().is_ok());
+                store.publish_shm_slot_display(2, slot_meta(&path, 9), 0);
+                store.wait_retry(2, failed, Instant::now() + SHM_RETRY)
+            })
+            .unwrap();
+        assert_eq!((shot.key.seq, shot.key.generation), (9, 2));
+        assert!(Arc::ptr_eq(&shot, &store.screenshot_png(2, false).unwrap()));
         std::fs::remove_file(path).unwrap();
     }
 
@@ -1339,11 +1454,14 @@ mod tests {
     fn shm_frame_reader_reuses_scratch_and_fd_across_frames() {
         let path =
             PathBuf::from("/tmp").join(format!("xsim-reader-reuse-{}.shm", std::process::id()));
-        write_backing(&path, 0x11);
+        write_backing(&path, 1, 0x11);
         let mut reader = ShmFrameReader::new();
         let first = reader.read_slot(&slot_meta(&path, 1)).expect("first");
         assert!(first.pixels.iter().all(|&b| b == 0x11));
         let (ptr1, ino1) = (reader.scratch_ptr(), reader.cached_ino());
+        let file = File::options().write(true).open(&path).unwrap();
+        file.write_all_at(&test_ring_header(256, 2, 0, 8), 0)
+            .unwrap();
         let second = reader.read_slot(&slot_meta(&path, 2)).expect("second");
         assert_eq!(second.seq, 2);
         assert_eq!(reader.scratch_ptr(), ptr1);
@@ -1357,17 +1475,17 @@ mod tests {
         let path =
             PathBuf::from("/tmp").join(format!("xsim-reader-swap-{}.shm", std::process::id()));
         let tmp = path.with_extension("new");
-        write_backing(&path, 0x22);
+        write_backing(&path, 1, 0x22);
         let mut reader = ShmFrameReader::new();
         let ino_old = {
             let view = reader.read_slot(&slot_meta(&path, 1)).expect("old");
             assert!(view.pixels.iter().all(|&b| b == 0x22));
             reader.cached_ino()
         };
-        write_backing(&tmp, 0x33);
+        write_backing(&tmp, 3, 0x33);
         std::fs::rename(&tmp, &path).expect("replace shm");
         // Same generation: the reader keeps its mapping and must NOT stat the path per frame.
-        let stale = reader.read_slot(&slot_meta(&path, 2)).expect("stale map");
+        let stale = reader.read_slot(&slot_meta(&path, 1)).expect("stale map");
         assert!(stale.pixels.iter().all(|&b| b == 0x22));
         let view = reader.read_slot(&slot_meta_gen(&path, 3, 2)).expect("new");
         assert!(view.pixels.iter().all(|&b| b == 0x33));
@@ -1379,7 +1497,7 @@ mod tests {
     fn wait_next_into_returns_borrowed_shm_and_inline_frames() {
         let path =
             PathBuf::from("/tmp").join(format!("xsim-reader-wait-{}.shm", std::process::id()));
-        write_backing(&path, 0x44);
+        write_backing(&path, 1, 0x44);
         let store = FrameStore::new();
         store.publish_shm_slot(slot_meta(&path, 1), 1);
         let mut reader = ShmFrameReader::new();
@@ -1416,9 +1534,13 @@ mod tests {
     fn shm_frame_reader_maps_once_and_remaps_on_gen_path_or_growth() {
         let dir = PathBuf::from("/tmp");
         let path = dir.join(format!("xsim-reader-gen-{}.shm", std::process::id()));
-        write_backing(&path, 0x61);
+        write_backing(&path, 1, 0x61);
         let mut reader = ShmFrameReader::new();
+        let writer = File::options().write(true).open(&path).unwrap();
         for seq in 1..=50 {
+            writer
+                .write_all_at(&test_ring_header(256, seq, 0, 8), 0)
+                .unwrap();
             let view = reader.read_slot(&slot_meta(&path, seq)).expect("frame");
             assert!(view.pixels.iter().all(|&b| b == 0x61));
         }
@@ -1427,11 +1549,11 @@ mod tests {
 
         // Delete the path: a mapped reader keeps serving frames without touching the filesystem.
         std::fs::remove_file(&path).expect("unlink");
-        assert!(reader.read_slot(&slot_meta(&path, 51)).is_some());
+        assert!(reader.read_slot(&slot_meta(&path, 50)).is_some());
         assert_eq!(reader.maps_opened(), 1);
 
         // New generation + new content remaps exactly once.
-        write_backing(&path, 0x62);
+        write_backing(&path, 52, 0x62);
         let view = reader
             .read_slot(&slot_meta_gen(&path, 52, 2))
             .expect("gen2");
@@ -1441,7 +1563,7 @@ mod tests {
 
         // Path change remaps.
         let other = dir.join(format!("xsim-reader-gen-b-{}.shm", std::process::id()));
-        write_backing(&other, 0x63);
+        write_backing(&other, 53, 0x63);
         let view = reader
             .read_slot(&slot_meta_gen(&other, 53, 2))
             .expect("path");
@@ -1450,8 +1572,10 @@ mod tests {
 
         // File growth beyond the mapped bounds remaps automatically even with an unchanged gen.
         let mut grown = std::fs::read(&other).expect("read");
+        grown[..64].copy_from_slice(&test_ring_header(256, 54, 1, 8));
         grown.extend(std::iter::repeat_n(0x64_u8, 8 * 8 * 4));
-        std::fs::write(&other, &grown).expect("grow");
+        let writer = File::options().write(true).open(&other).unwrap();
+        writer.write_all_at(&grown, 0).expect("grow");
         let mut meta = slot_meta_gen(&other, 54, 2);
         meta.offset = 64 + 8 * 8 * 4;
         let view = reader.read_slot(&meta).expect("grown slot");
@@ -1658,7 +1782,7 @@ mod tests {
                 .is_none()
         );
         assert!((1..=3).contains(&ordinary.maps_opened()));
-        write_backing(&path, 42);
+        write_backing(&path, 7, 42);
         store.publish_shm_slot(slot_meta_gen(&path, 7, 2), 0);
         let (frame, forced) = store
             .wait_next_or_keyframe_into(0, 7, 0, timeout, &mut reader)
@@ -1691,17 +1815,20 @@ mod tests {
     fn completed_png_is_shared_until_any_key_component_changes() {
         let store = FrameStore::new();
         let path = PathBuf::from(format!("/tmp/xsim-png-key-{}.shm", std::process::id()));
-        let capture = |id, raw| store.screenshot_png(id, raw).unwrap().unwrap();
+        let capture = |id, raw| store.screenshot_png(id, raw).unwrap();
         let publish = |id, seq, generation| {
             store.publish_shm_slot_display(id, slot_meta_gen(&path, seq, generation), 0);
         };
         publish(0, 1, 1);
-        assert!(store.screenshot_png(0, false).is_none());
-        write_backing(&path, 12);
+        assert!(matches!(
+            store.screenshot_png(0, false),
+            Err(ScreenshotError::Retryable)
+        ));
+        write_backing(&path, 1, 12);
         let first = capture(0, false);
         std::fs::remove_file(&path).unwrap();
         assert!(Arc::ptr_eq(&first, &capture(0, false)));
-        write_backing(&path, 34);
+        write_backing(&path, 1, 34);
         let raw = capture(0, true);
         assert_ne!(raw.bytes, first.bytes);
         store.set_orientation(DisplayOrientation::LandscapeRight);
@@ -1710,10 +1837,11 @@ mod tests {
         publish(1, 1, 1);
         let other = capture(1, true);
         assert!(!Arc::ptr_eq(&rotated, &other));
+        write_backing(&path, 2, 34);
         publish(1, 2, 1);
         let next = capture(1, true);
         assert!(!Arc::ptr_eq(&other, &next));
-        write_backing(&path, 56);
+        write_backing(&path, 2, 56);
         publish(1, 2, 2);
         assert_ne!(capture(1, true).bytes, next.bytes);
         std::fs::remove_file(path).unwrap();

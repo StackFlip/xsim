@@ -18,10 +18,17 @@ const VTABLE_INITIALIZE: usize = 0;
 const VTABLE_UNINITIALIZE: usize = 3;
 const VTABLE_ENCODE_FRAME: usize = 4;
 const VTABLE_FORCE_INTRA: usize = 6;
+// Verified on x86_64 libopenh264.so.2.4.1. The live vtable's slot 7
+// resolves to SetOption, whose case 25 calls SetTraceLevel(int) before
+// Initialize. Level 1 retained validation errors and suppressed warnings.
+const VTABLE_SET_OPTION: usize = 7;
+const ENCODER_OPTION_TRACE_LEVEL: c_int = 25;
+const WELS_LOG_ERROR: c_int = 1;
 
 type WelsCreateFn = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
 type WelsDestroyFn = unsafe extern "C" fn(*mut c_void);
 type InitBaseFn = unsafe extern "C" fn(*mut c_void, *const SEncParamBase) -> c_int;
+type SetOptionFn = unsafe extern "C" fn(*mut c_void, c_int, *mut c_void) -> c_int;
 type UninitFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type EncodeFrameFn =
     unsafe extern "C" fn(*mut c_void, *const SSourcePicture, *mut SFrameBSInfo) -> c_int;
@@ -153,8 +160,27 @@ impl OpenH264Encoder {
             planes: I420Frame::default(),
             bs_info: zeroed_bs_info(),
         };
+        inst.set_error_logging()?;
         inst.initialize(enc_w, enc_h)?;
         Ok(inst)
+    }
+
+    fn set_error_logging(&mut self) -> Result<(), String> {
+        // SAFETY: Slot 7 is ISVCEncoder::SetOption(ENCODER_OPTION, void*).
+        let set: SetOptionFn = unsafe { self.vtable_fn(VTABLE_SET_OPTION) }?;
+        let mut level = WELS_LOG_ERROR;
+        // SAFETY: The live encoder reads one c_int synchronously for this option.
+        let rc = unsafe {
+            set(
+                self.encoder,
+                ENCODER_OPTION_TRACE_LEVEL,
+                (&raw mut level).cast(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("OpenH264 SetOption(TRACE_LEVEL) failed ({rc})"));
+        }
+        Ok(())
     }
 
     fn initialize(&mut self, enc_w: u32, enc_h: u32) -> Result<(), String> {
@@ -365,6 +391,42 @@ fn advance_timestamp(ms: &mut i64, remainder: &mut u32, fps: u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn encoder_starts_and_encodes_without_native_warnings() {
+        // Capture native stderr in isolation from other parallel codec tests.
+        const CHILD: &str = "XSIM_TEST_OPENH264_CHILD";
+        #[expect(clippy::disallowed_methods, reason = "subprocess test boundary")]
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "codec_ffi::openh264::tests::encoder_starts_and_encodes_without_native_warnings"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!stderr.contains("[OpenH264]"), "{stderr}");
+            return;
+        }
+        let frame = super::RawFrame {
+            seq: 1,
+            width: 64,
+            height: 64,
+            bytes_per_row: 256,
+            pixel_format: crate::ingest::XSIM_FRAME_BGRA,
+            transport: crate::frame_store::FrameTransport::Inline,
+            received_at: std::time::Instant::now(),
+            pixels: vec![127; 64 * 64 * 4].into(),
+        };
+        let mut encoder = super::OpenH264Encoder::try_new(64, 64).unwrap();
+        assert!(
+            encoder
+                .encode_frame(&frame, true)
+                .unwrap()
+                .starts_with(&[0, 0, 0, 1])
+        );
+    }
+
     #[test]
     fn fractional_frame_intervals_do_not_drift() {
         for fps in [24, 30, 59, 60, 120, 240] {

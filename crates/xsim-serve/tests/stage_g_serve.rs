@@ -2060,3 +2060,103 @@ fn saturated_http_listener_returns_json_and_closes() -> Result<(), Box<dyn Error
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+fn send_secondary_shm(
+    cfg: &ServeConfig,
+    server: &ServeHandle,
+    seq: u64,
+    invalidated: bool,
+) -> Result<(), Box<dyn Error>> {
+    use xsim_serve::ingest::{
+        XSIM_FRAME_FLAG_SHM_RING, XSIM_FRAME_SHM_MAGIC, XSIM_FRAME_SHM_VERSION,
+        XSIM_FRAME_VERSION_SHM,
+    };
+    // Both test publications use slot 0. The producer can invalidate the
+    // header after sending a doorbell but before the lazy reader runs.
+    let mut ring = [0_u8; 64 + 3 * 256];
+    ring[0..4].copy_from_slice(&XSIM_FRAME_SHM_MAGIC.to_le_bytes());
+    ring[4..8].copy_from_slice(&XSIM_FRAME_SHM_VERSION.to_le_bytes());
+    ring[8..12].copy_from_slice(&64_u32.to_le_bytes());
+    ring[12..16].copy_from_slice(&3_u32.to_le_bytes());
+    ring[16..24].copy_from_slice(&256_u64.to_le_bytes());
+    ring[60..64].copy_from_slice(&2_u32.to_le_bytes());
+    let mut header = [0; XSIM_FRAME_HEADER_SIZE];
+    header[0..4].copy_from_slice(&XSIM_FRAME_MAGIC.to_le_bytes());
+    header[4..8].copy_from_slice(&XSIM_FRAME_VERSION_SHM.to_le_bytes());
+    header[8..12].copy_from_slice(&48_u32.to_le_bytes());
+    header[12..16].copy_from_slice(&XSIM_FRAME_FLAG_SHM_RING.to_le_bytes());
+    header[16..24].copy_from_slice(&seq.to_le_bytes());
+    header[24..28].copy_from_slice(&8_u32.to_le_bytes());
+    header[28..32].copy_from_slice(&8_u32.to_le_bytes());
+    header[32..36].copy_from_slice(&32_u32.to_le_bytes());
+    header[36..40].copy_from_slice(&XSIM_FRAME_BGRA.to_le_bytes());
+    header[40..48].copy_from_slice(&256_u64.to_le_bytes());
+    if !invalidated {
+        ring[24..32].copy_from_slice(&header[16..24]);
+        ring[36..60].copy_from_slice(&header[24..48]);
+        ring[64..320].fill(127);
+    }
+    fs::write(cfg.effective_shm_path(), ring)?;
+    UnixStream::connect(&cfg.display_socket)?.write_all(&header)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !server
+        .store()
+        .displays()
+        .iter()
+        .any(|d| d.display_id == 2 && d.seq == seq)
+    {
+        assert!(Instant::now() < deadline, "missing SHM doorbell {seq}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_secondary_screenshot_is_retryable_over_http_and_mcp() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("stale-screenshot")?;
+    let cfg = base_cfg(&root, false);
+    let server = ServeHandle::start(&cfg)?;
+    let addr = server.bound_http_addr().ok_or("missing endpoint")?;
+    let path = "/screenshot.png?display_id=2";
+    assert_eq!(http_req(addr, "GET", path, &[], &[])?.0, 404);
+    send_secondary_shm(&cfg, &server, 6, true)?;
+    let (status, body) = http_req(addr, "GET", path, &[], &[])?;
+    assert_eq!(status, 503);
+    let error: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(error["error"], "frame_unavailable");
+    assert_eq!(error["retryable"], true);
+    let request = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":"xsim.screenshot", "arguments":{"display_id":2}}
+    }))?;
+    let (status, body) = http_req(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Content-Type", "application/json")],
+        &request,
+    )?;
+    assert_eq!(status, 200);
+    let response: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(response["result"]["isError"], true);
+    let message = response["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing message")?;
+    assert!(
+        message.contains("retry") && message.contains("display_id 2"),
+        "{message}"
+    );
+    send_secondary_shm(&cfg, &server, 9, false)?;
+    let (status, png) = http_req(addr, "GET", path, &[], &[])?;
+    assert_eq!(status, 200);
+    assert!(png.starts_with(b"\x89PNG"));
+    let image = mcp_tool(
+        addr,
+        "xsim.screenshot",
+        &serde_json::json!({"display_id":2}),
+    )?;
+    assert_eq!(image["data"], xsim_serve::websocket::base64_encode(&png));
+    server.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

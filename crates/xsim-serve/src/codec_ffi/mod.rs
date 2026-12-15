@@ -19,6 +19,9 @@ use crate::ingest::{XSIM_FRAME_BGRA, XSIM_FRAME_RGBA};
 /// including its exact ABI, parameters and return type. Keep the library
 /// loaded until all copies of the pointer and dependent objects are unused.
 unsafe fn load_sym<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Result<T, String> {
+    const {
+        assert!(size_of::<T>() == size_of::<*mut std::ffi::c_void>());
+    }
     // SAFETY: The caller guarantees symbol type validity and library lifetime.
     let symbol = unsafe { lib.get::<T>(name) }.map_err(|e| {
         format!(

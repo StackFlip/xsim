@@ -418,6 +418,34 @@ mod tests {
     }
 
     #[test]
+    fn skipped_sequence_invalidates_an_in_progress_read_before_slot_reuse() {
+        let path = temp_shm_path("skip");
+        let mut reader = ShmRingReader::new(path.clone());
+        write_test_ring(&path, 6, 0, 2, 2, 8, [6; 4]);
+        let meta = reader.peek_latest().unwrap().unwrap();
+        let writer = File::options().write(true).open(&path).unwrap();
+        let mut dst = vec![0; 16];
+        let accepted = reader.read_with(meta, &mut dst, |file, _, pixels| {
+            file.read_exact_at(&mut pixels[..8], 64).unwrap();
+            // Publish 7, skip 8, then invalidate before reusing slot 0 for 9.
+            writer.write_all_at(&1_u32.to_le_bytes(), 32).unwrap();
+            writer.write_all_at(&7_u64.to_le_bytes(), 24).unwrap();
+            writer.write_all_at(&0_u64.to_le_bytes(), 24).unwrap();
+            writer.write_all_at(&[9; 8], 72).unwrap();
+            file.read_exact_at(&mut pixels[8..], 72).unwrap();
+            Ok(true)
+        });
+        assert_eq!(accepted, Ok(false));
+        assert_eq!(&dst[..8], &[6; 8]);
+        assert_eq!(&dst[8..], &[9; 8]);
+        assert_eq!(reader.poll_latest(&mut dst), Ok(None));
+        write_test_ring(&path, 9, 0, 2, 2, 8, [9; 4]);
+        assert_eq!(reader.poll_latest(&mut dst).unwrap().unwrap().sequence, 9);
+        assert_eq!(dst, [9; 16]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn rejects_corrupt_header_and_out_of_bounds_slot() {
         let mut hdr = [0_u8; XSIM_FRAME_SHM_HEADER_SIZE];
         hdr[0..4].copy_from_slice(b"BAD!");

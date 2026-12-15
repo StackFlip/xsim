@@ -22,7 +22,9 @@ use crate::auth::{
 };
 use crate::config::SimctlControlConfig;
 use crate::encode::{FramePacer, H264StreamEncoder, encode_bgra_to_jpeg_view};
-use crate::frame_store::{DisplayOrientation, FrameStore, FrameView, ShmFrameReader};
+use crate::frame_store::{
+    DisplayOrientation, FrameStore, FrameView, ScreenshotError, ShmFrameReader,
+};
 use crate::hub::{HUB_HTML, SelfHubDescriptor, discover_fleet_devices};
 use crate::input::InputForwarder;
 use crate::mcp::{McpDispatchCtx, handle_mcp_http};
@@ -551,11 +553,11 @@ fn dispatch_non_ws_request(
         ("POST", "/net/record") => handle_net_record(&mut resp, &req.body, ctx),
         ("POST", "/net/sync") => handle_net_sync(&mut resp, ctx),
         ("GET", "/audio.pcm") => {
-            handle_audio_pcm_stream(resp.writer, ctx);
+            handle_audio_pcm_stream(writer, ctx);
             false
         }
         ("GET", "/audio.opus") => {
-            handle_audio_opus_stream(resp.writer, ctx);
+            handle_audio_opus_stream(writer, ctx);
             false
         }
         ("GET", "/screenshot.png") => handle_screenshot(&mut resp, req, ctx),
@@ -861,23 +863,27 @@ fn handle_screenshot(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &Serv
         );
     };
     let raw = query_param(&req.query, "raw") == Some("1");
-    let Some(png) = ctx.store.screenshot_png(display_id, raw) else {
-        let (status, err) = if display_id == 0 {
-            ("503 Service Unavailable", "no_frame_yet")
-        } else {
-            ("404 Not Found", "display_not_found")
-        };
-        return resp.json_status(status, &ErrorResp { error: err });
-    };
-    let Ok(screenshot) = png else {
-        return resp.json_status(
+    match ctx.store.screenshot_png(display_id, raw) {
+        Ok(shot) => resp.bytes("200 OK", "image/png", &shot.bytes),
+        Err(ScreenshotError::NoFrame) => {
+            let (status, error) = if display_id == 0 {
+                ("503 Service Unavailable", "no_frame_yet")
+            } else {
+                ("404 Not Found", "display_not_found")
+            };
+            resp.json_status(status, &ErrorResp { error })
+        }
+        Err(ScreenshotError::Retryable) => resp.json_status(
+            "503 Service Unavailable",
+            &serde_json::json!({"error":"frame_unavailable", "retryable":true}),
+        ),
+        Err(ScreenshotError::Encode(_)) => resp.json_status(
             "500 Internal Server Error",
             &ErrorResp {
                 error: "png_encode_failed",
             },
-        );
-    };
-    resp.bytes("200 OK", "image/png", &screenshot.bytes)
+        ),
+    }
 }
 
 fn handle_post_input(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) -> bool {
@@ -1861,7 +1867,7 @@ fn handle_foreground(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
     }
 }
 
-fn handle_audio_pcm_stream(writer: &mut dyn Write, ctx: &ServeCtx) {
+fn handle_audio_pcm_stream(writer: &mut dyn BidirStream, ctx: &ServeCtx) {
     let Some(audio) = ctx.audio.as_ref() else {
         write_json_status(
             writer,
@@ -1889,13 +1895,17 @@ fn handle_audio_pcm_stream(writer: &mut dyn Write, ctx: &ServeCtx) {
                     break;
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if idle_stream_closed(writer) {
+                    break;
+                }
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }
 
-fn handle_audio_opus_stream(writer: &mut dyn Write, ctx: &ServeCtx) {
+fn handle_audio_opus_stream(writer: &mut dyn BidirStream, ctx: &ServeCtx) {
     let Some(audio) = ctx.audio.as_ref() else {
         write_json_status(
             writer,
@@ -1942,15 +1952,19 @@ fn handle_audio_opus_stream(writer: &mut dyn Write, ctx: &ServeCtx) {
                     break;
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if idle_stream_closed(writer) {
+                    break;
+                }
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }
 
-// HTTP video is the last response on the connection. When the display is
-// static there may be no writes to reveal a disconnected viewer.
-fn idle_video_closed(stream: &mut dyn BidirStream) -> bool {
+// Streaming is the last response on the connection. A static display or
+// silent device may produce no writes to reveal a disconnected peer.
+fn idle_stream_closed(stream: &mut dyn BidirStream) -> bool {
     const PROBE_TIMEOUT: Duration = Duration::from_millis(1);
     if stream.set_read_timeout_opt(Some(PROBE_TIMEOUT)).is_err() {
         return true;
@@ -1991,7 +2005,7 @@ fn handle_mjpeg_stream(writer: &mut dyn BidirStream, req: &HttpRequest, ctx: &Se
             ctx.store
                 .wait_next_for_display_into(display_id, last_seq, WAIT_TICK, &mut shm_reader)
         else {
-            if idle_video_closed(writer) {
+            if idle_stream_closed(writer) {
                 break;
             }
             continue;
@@ -2128,7 +2142,7 @@ fn handle_xsf0_stream(writer: &mut dyn BidirStream, req: &HttpRequest, ctx: &Ser
     while !ctx.shutdown.load(Ordering::Relaxed) {
         let start = Instant::now();
         let Some(pkt) = pump.next_packet(ctx) else {
-            if start.elapsed() >= WAIT_TICK && idle_video_closed(writer) {
+            if start.elapsed() >= WAIT_TICK && idle_stream_closed(writer) {
                 break;
             }
             continue;
@@ -2489,7 +2503,7 @@ mod tests {
         let path = PathBuf::from(format!("/tmp/xsim-pump-{tag}-{}.shm", std::process::id()));
         let mut file = std::fs::File::create_new(&path)?;
         let guard = PumpFile(path);
-        file.write_all(&crate::frame_store::test_ring_header(64 * 64 * 4))?;
+        file.write_all(&crate::frame_store::test_ring_header(64 * 64 * 4, 7, 0, 64))?;
         file.write_all(&[0x7f; 64 * 64 * 4])?;
         ctx.store.publish_shm_slot(
             crate::frame_store::ShmSlotMeta {
@@ -2507,6 +2521,28 @@ mod tests {
             0,
         );
         Ok((ctx, guard))
+    }
+
+    #[test]
+    fn silent_audio_disconnect_releases_the_http_session() -> io::Result<()> {
+        let (mut ctx, _file) = video_ctx("silent-audio")?;
+        ctx.audio = Some(Arc::new(AudioServer::new(
+            crate::config::AudioBackendKind::Null,
+        )));
+        for path in ["/audio.pcm", "/audio.opus"] {
+            let (mut client, server) = UnixStream::pair()?;
+            client.set_read_timeout(Some(Duration::from_secs(2)))?;
+            spawn_connection(Box::new(server), &ctx);
+            write!(client, "GET {path} HTTP/1.1\r\n\r\n")?;
+            let mut status = String::new();
+            BufReader::new(&client).read_line(&mut status)?;
+            assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+            assert_eq!(ctx.sessions.sockets.lock().unwrap().len(), 1);
+            drop(client);
+            ctx.sessions.wait_drained_for(WAIT_TICK * 6);
+            assert!(ctx.sessions.sockets.lock().unwrap().is_empty(), "{path}");
+        }
+        Ok(())
     }
 
     #[test]

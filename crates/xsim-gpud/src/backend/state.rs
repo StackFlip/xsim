@@ -1275,26 +1275,76 @@ fn collect_entry_holders(entry: &SharedSurfaceEntry) -> Vec<(u64, u32)> {
     holders
 }
 
-/// Wait for all command buffers in `pending` to finish without errors.
+/// Only a terminal GPU error proves that the command buffer is done.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DrainFailure {
+    Wait(String),
+    Finished(String),
+}
+
+impl DrainFailure {
+    pub(crate) const fn incomplete(&self) -> bool {
+        matches!(self, Self::Wait(_))
+    }
+}
+
+impl From<DrainFailure> for String {
+    fn from(error: DrainFailure) -> Self {
+        match error {
+            DrainFailure::Wait(message) | DrainFailure::Finished(message) => message,
+        }
+    }
+}
+
 pub(crate) fn wait_all_cbs(pending: &[CommandBuffer]) -> Result<(), String> {
-    // Releases cover the whole batch, including work after the first failed CB.
+    DeferredReleases::wait_for(pending).map_err(String::from)
+}
+
+impl DeferredReleases {
+    pub(crate) fn wait_for(pending: &[CommandBuffer]) -> Result<(), DrainFailure> {
+        batch_result(pending.iter().map(wait_verify_cb))
+    }
+}
+
+// Always wait the entire batch. A later wait failure overrides an earlier
+// terminal error because the releases cover all submitted work.
+pub(super) fn batch_result(
+    waits: impl Iterator<Item = Result<(), DrainFailure>>,
+) -> Result<(), DrainFailure> {
     let mut result = Ok(());
-    for cb in pending {
-        let waited = wait_verify_cb(cb);
-        result = result.and(waited);
+    for error in waits.filter_map(Result::err) {
+        if result.is_ok() || error.incomplete() && !matches!(result, Err(DrainFailure::Wait(_))) {
+            result = Err(error);
+        }
     }
     result
 }
 
-pub(crate) fn wait_verify_cb(cb: &CommandBuffer) -> Result<(), String> {
+pub(crate) fn wait_verify_cb(cb: &CommandBuffer) -> Result<(), DrainFailure> {
     cb.wait_until_completed()
-        .map_err(|e| format!("wait_until_completed failed: {e}"))?;
+        .map_err(|e| DrainFailure::Wait(format!("wait_until_completed failed: {e}")))?;
     match cb.status() {
         CommandBufferStatus::Completed => Ok(()),
-        other => Err(format!(
-            "command buffer finished with status {other:?}: {:?}",
+        CommandBufferStatus::Error => Err(DrainFailure::Finished(format!(
+            "command buffer finished with status Error: {:?}",
             cb.error()
-        )),
+        ))),
+        other => Err(DrainFailure::Wait(format!(
+            "command buffer still in flight: {other:?}"
+        ))),
+    }
+}
+
+// Let the server drain with typed errors before the readback helpers run.
+impl super::PreparedGetBytes {
+    pub(crate) fn take_pending_cbs(&mut self) -> Vec<CommandBuffer> {
+        std::mem::take(&mut self.pending_cbs)
+    }
+}
+
+impl super::PreparedReadbackIosurface {
+    pub(crate) fn take_pending_cbs(&mut self) -> Vec<CommandBuffer> {
+        std::mem::take(&mut self.pending_cbs)
     }
 }
 

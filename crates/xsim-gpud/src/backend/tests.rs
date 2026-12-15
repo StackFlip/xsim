@@ -2003,7 +2003,24 @@ fn live_lavapipe_selective_in_flight_drains_only_matching_texture() {
 }
 
 #[test]
-fn failed_drain_returns_deferred_indices_once_and_preserves_the_error() {
+fn failed_wait_takes_priority_over_a_finished_command_error_in_either_order() {
+    use super::state::{DrainFailure, batch_result};
+    let finished = || Err(DrainFailure::Finished("command failed".to_owned()));
+    let wait = || Err(DrainFailure::Wait("wait refused".to_owned()));
+    let terminal = batch_result([finished(), Ok(())].into_iter());
+    assert_eq!(terminal, finished());
+    assert!(!terminal.unwrap_err().incomplete());
+    for batch in [[finished(), wait(), Ok(())], [wait(), finished(), Ok(())]] {
+        let mut waited = 0;
+        let result = batch_result(batch.into_iter().inspect(|_| waited += 1));
+        assert_eq!(waited, 3);
+        assert_eq!(result, wait());
+        assert!(result.unwrap_err().incomplete());
+    }
+}
+
+#[test]
+fn refused_wait_holds_deferred_resources_until_a_successful_retry() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -2019,22 +2036,50 @@ fn failed_drain_returns_deferred_indices_once_and_preserves_the_error() {
         buffers: vec![RetiredBuffer { buffer, block }],
         ..DeferredReleases::default()
     };
+    let queue = device.new_command_queue(4).unwrap();
+    let cb = queue.command_buffer().unwrap();
     let host = Arc::new(Mutex::new(host));
     // A successful intermediate wait leaves ownership with the next locked step.
-    crate::server::check_drain(&host, &mut deferred, VulkanHost::drain_cbs(&[])).unwrap();
+    crate::server::check_drain(&host, &mut deferred, &[]).unwrap();
     assert_eq!(deferred.texture_indices, [texture]);
     assert_eq!(deferred.sampler_indices, [sampler]);
     assert_eq!(deferred.buffers.len(), 1);
-    // Inject a terminal drain error without losing the live Vulkan device.
-    let failed = Err("command buffer failed".to_owned());
-    assert_eq!(
-        crate::server::check_drain(&host, &mut deferred, failed.clone()),
-        failed
-    );
-    assert!(deferred.is_empty());
+    // The submit thread refuses waits from a scheduled handler. Hold it
+    // there until the test observes that neither index has been recycled.
+    let callback_host = Arc::clone(&host);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (resume, gate) = std::sync::mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    cb.add_scheduled_handler(move |scheduled| {
+        let result = crate::server::check_drain(
+            &callback_host,
+            &mut deferred,
+            std::slice::from_ref(scheduled),
+        );
+        drop(tx.send((result, deferred.is_empty())));
+        let _resume = gate.recv_timeout(timeout);
+    })
+    .unwrap();
+    cb.commit().unwrap();
+    let (result, transferred) = rx.recv_timeout(timeout).unwrap();
+    assert!(result.unwrap_err().contains("wait_until_completed failed"));
+    assert!(transferred);
+    {
+        let guard = host.lock().unwrap();
+        assert!(guard.texture_indices.free.is_empty());
+        assert!(guard.sampler_indices.lock().unwrap().free.is_empty());
+    }
+    resume.send(()).unwrap();
+    cb.wait_until_completed().unwrap();
+    let deadline = Instant::now() + timeout;
+    while Arc::strong_count(&host) != 1 {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
     let host = Arc::into_inner(host).unwrap().into_inner().unwrap();
     assert_eq!(host.texture_indices.free, [texture]);
     assert_eq!(host.sampler_indices.lock().unwrap().free, [sampler]);
+    drop((cb, queue));
     assert!(host.shutdown());
 }
 

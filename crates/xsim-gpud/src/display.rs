@@ -213,6 +213,7 @@ struct PublisherQueue {
 }
 
 struct ShmRingMap {
+    last_published_seq: u64,
     ptr: *mut u8,
     map_len: usize,
     slot_capacity: usize,
@@ -1404,6 +1405,12 @@ fn publish_job_bytes(
     frame_size: usize,
 ) -> Option<(usize, usize)> {
     let ring = state.ring.as_ref()?;
+    // A skipped readback can reuse the previous reader's slot sooner than
+    // its three-slot safety window predicts. Invalidate before any pixel write.
+    if ring.last_published_seq.checked_add(1) != Some(job.seq) {
+        ring.sequence().store(0, Ordering::Release);
+        fence(Ordering::Release);
+    }
     let ring_ptr = ring.ptr;
     let slot_capacity = ring.slot_capacity;
     let slot_idx = usize::try_from(job.seq).unwrap_or(0) % XSIM_FRAME_SHM_SLOTS;
@@ -1434,7 +1441,7 @@ fn publish_job_bytes(
         copy_dirty_rows_to_slot(src_ptr, ring_ptr, slot_off, job);
         sync_copied.saturating_add(job.rect_bytes)
     };
-    if let Some(ring_ref) = state.ring.as_ref() {
+    if let Some(ring_ref) = state.ring.as_mut() {
         publish_ring_header(
             ring_ref,
             slot_idx,
@@ -1551,6 +1558,7 @@ fn ensure_publisher_ring(state: &mut PublisherState, payload_bytes: usize) -> Re
     let ptr = raw_ptr.cast::<u8>();
     init_xsfr_header(ptr, needed_cap);
     state.ring = Some(ShmRingMap {
+        last_published_seq: 0,
         ptr,
         map_len: total_len,
         slot_capacity: needed_cap,
@@ -1590,7 +1598,7 @@ fn init_xsfr_header(ptr: *mut u8, slot_capacity: usize) {
     fence(Ordering::Release);
 }
 
-fn publish_ring_header(ring: &ShmRingMap, slot_idx: usize, job: &PublishJob, frame_size: u64) {
+fn publish_ring_header(ring: &mut ShmRingMap, slot_idx: usize, job: &PublishJob, frame_size: u64) {
     let mut meta = [0u8; 32];
     meta[0..4].copy_from_slice(&(usize_to_u32(slot_idx, "slot").unwrap_or(0)).to_le_bytes());
     meta[4..8].copy_from_slice(&job.width.to_le_bytes());
@@ -1603,14 +1611,21 @@ fn publish_ring_header(ring: &ShmRingMap, slot_idx: usize, job: &PublishJob, fra
     let meta_dst = ring_offset_ptr(ring.ptr, 32);
     // SAFETY: `meta_dst` points to `32..64` inside the mapped 64-byte header.
     unsafe { copy_ptr_bytes(meta.as_ptr(), meta_dst, 32) };
-    #[expect(
-        clippy::cast_ptr_alignment,
-        reason = "mmap base is page-aligned so byte offset 24 is 8-byte aligned"
-    )]
-    let seq_ptr = ring_offset_ptr(ring.ptr, 24).cast::<u64>();
-    // SAFETY: `seq_ptr` points to the aligned 8-byte sequence word in the mapped SHM header.
-    let seq_atomic = unsafe { AtomicU64::from_ptr(seq_ptr) };
-    seq_atomic.store(job.seq, Ordering::Release);
+    ring.sequence().store(job.seq, Ordering::Release);
+    ring.last_published_seq = job.seq;
+}
+
+impl ShmRingMap {
+    fn sequence(&self) -> &AtomicU64 {
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "mmap base is page-aligned so byte offset 24 is 8-byte aligned"
+        )]
+        let seq_ptr = ring_offset_ptr(self.ptr, 24).cast::<u64>();
+        // SAFETY: The aligned word at 24..32 is live for self's lifetime and
+        // the publisher uses only atomic accesses after header initialization.
+        unsafe { AtomicU64::from_ptr(seq_ptr) }
+    }
 }
 
 // A blocking connect can also stall indefinitely when the listener backlog fills.
@@ -2168,6 +2183,8 @@ mod tests {
         let (slot_idx, copied) =
             publish_job_bytes(state, &job, staging.as_ptr(), frame_size).expect("publish");
         let ring = state.ring.as_ref().expect("ring");
+        assert_eq!(ring.sequence().load(Ordering::Acquire), seq);
+        assert_eq!(ring.last_published_seq, seq);
         let slot_off = XSIM_FRAME_SHM_HEADER_SIZE + slot_idx * ring.slot_capacity;
         // SAFETY: `ring.ptr.add(slot_off)` maps a readable `frame_size`-byte slot in SHM.
         let got =
@@ -2226,6 +2243,7 @@ mod tests {
             (4, false, [2, 2, 3, 2], 0x44),
             (5, true, [0, 0, 16, 16], 0x55),
             (6, false, [0, 12, 5, 4], 0x66),
+            (8, true, [0, 0, 16, 16], 0x88),
         ];
         let bytes_copied: Vec<usize> = steps
             .iter()

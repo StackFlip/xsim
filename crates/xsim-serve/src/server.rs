@@ -405,15 +405,6 @@ impl Drop for ServeHandle {
     }
 }
 
-/// Start `xsim-serve` with default options, write the ready line, and wait for `POST /shutdown`.
-/// Use [`run_foreground_with_options`] to supply authentication or other runtime settings.
-///
-/// # Errors
-/// Returns an error string if binding sockets fails.
-pub fn run_foreground(config: &ServeConfig, ready_out: &mut dyn Write) -> Result<(), String> {
-    run_foreground_with_options(config, ServeOptions::default(), ready_out)
-}
-
 /// Start `xsim-serve` with explicit [`ServeOptions`], emit ready line, and wait for shutdown.
 ///
 /// # Errors

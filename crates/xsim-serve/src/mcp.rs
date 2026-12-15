@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::audio::AudioServer;
 use crate::config::SimctlControlConfig;
-use crate::frame_store::{DisplayOrientation, FrameStore};
+use crate::frame_store::{DisplayOrientation, FrameStore, ScreenshotError};
 use crate::http::SwipeTiming;
 use crate::hub::{SelfHubDescriptor, discover_fleet_devices};
 use crate::input::InputForwarder;
@@ -160,7 +160,13 @@ fn tool_screenshot(ctx: &McpDispatchCtx<'_>, args: &Value) -> Result<Value, Stri
     let screenshot = ctx
         .store
         .screenshot_png(display_id, false)
-        .ok_or_else(|| format!("no frame ingested for display_id {display_id}"))??;
+        .map_err(|err| match err {
+            ScreenshotError::NoFrame => format!("no frame ingested for display_id {display_id}"),
+            ScreenshotError::Retryable => format!(
+                "frame temporarily unavailable for display_id {display_id}, retry the screenshot"
+            ),
+            ScreenshotError::Encode(detail) => detail,
+        })?;
     let b64 = base64_encode(&screenshot.bytes);
     Ok(json!([{
         "type": "image",

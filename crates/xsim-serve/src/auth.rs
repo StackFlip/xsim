@@ -46,12 +46,6 @@ impl Default for ServeOptions {
 }
 
 impl ServeOptions {
-    // The argument-only parser calls this initializer. Process settings are supplied
-    // exclusively by the entry points through from_args_and_lookup.
-    pub(crate) fn from_env() -> Self {
-        Self::default()
-    }
-
     /// Parse daemon arguments with defaults supplied by an explicit variable lookup.
     ///
     /// # Errors

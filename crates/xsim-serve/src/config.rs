@@ -404,7 +404,7 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
 pub fn parse_serve_args_with_options(
     args: &[String],
 ) -> Result<(ServeConfig, ServeOptions), String> {
-    parse_serve_args_inner(args, Some(ServeOptions::from_env()))
+    parse_serve_args_inner(args, Some(ServeOptions::default()))
 }
 
 fn parse_serve_args_inner(
