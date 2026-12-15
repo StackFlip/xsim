@@ -10,7 +10,7 @@ owner-approved: true
 ## Context
 
 `xsim` graduated from the `xsim-linux` incubation labs after proving real iOS 26.5
-boot, Metal-on-Vulkan rendering, `17/17` bundled apps, Layer 0–2 networking, Apple
+boot, Metal-on-Vulkan rendering, `17/17` bundled apps, Layer 0-2 networking, Apple
 Maps textured 3D globe, and live MobileSafari web rendering (`stackflip.dev`).
 Shipping `xsim` as part of StackFlip's joint v1.0 release alongside MIT-licensed
 `xtoolbox` requires a clean Rust product architecture with explicit CLI and license

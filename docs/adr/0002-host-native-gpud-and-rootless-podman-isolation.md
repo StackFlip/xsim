@@ -12,7 +12,7 @@ In `xsim-linux` labs, Metal rendering, IOSurface/SFB daemons, Xvfb, and Qt all
 co-existed inside container setups, complicating GPU driver passthrough and desktop
 integration. For product v1.0, users run unprivileged Linux desktops across NVIDIA,
 AMD/Intel Mesa, and CPU `lavapipe` setups without requiring privileged container GPU
-passthrough — and without maintaining a bespoke `userns`/`bwrap` sandbox runtime.
+passthrough and without maintaining a bespoke `userns`/`bwrap` sandbox runtime.
 
 ## Decisions
 

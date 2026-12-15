@@ -12,7 +12,7 @@ streaming, and the desktop viewport run natively on the Linux host.
 1. [README.md](README.md): architecture overview, workspace crates, and build gates.
 2. [GLOSSARY.md](GLOSSARY.md): canonical terms and banned synonyms.
 3. [docs/STYLE.md](docs/STYLE.md): TigerStyle rules enforced by Clippy and review.
-4. [docs/adr/README.md](docs/adr/README.md): Architecture Decision Records (`0001`–`0004`).
+4. [docs/adr/README.md](docs/adr/README.md): Architecture Decision Records (`0001`-`0004`).
 5. [docs/dependencies.md](docs/dependencies.md): dependency allowlist and license split.
 6. [pins/forks.toml](pins/forks.toml): pinned commits of all 8 StackFlip upstream forks.
 

@@ -345,7 +345,7 @@ fn interactive_mcp_subprocess_streams_response_before_stdin_eof() {
     };
     let mut reader = BufReader::new(child_stdout);
 
-    // Send one request while keeping stdin OPEN — proves no read_to_end EOF deadlock.
+    // Send one request while keeping stdin OPEN - proves no read_to_end EOF deadlock.
     let init_line = b"{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"initialize\",\"params\":{}}\n";
     assert!(child_stdin.write_all(init_line).is_ok());
     assert!(child_stdin.flush().is_ok());

@@ -9,17 +9,17 @@ owner-approved: true
 ## Context
 
 `xsim-linux` reached a `56.299 s` warm boot (`M10-warm3`), meeting the `<= 60 s`
-labs threshold, while a responsive local developer loop expects `10–20 s` startup
+labs threshold, while a responsive local developer loop expects `10-20 s` startup
 and predictable, truthful runtime coverage across third-party apps.
 
 ## Decisions
 
 1. **Two-tier boot targets:**
-   - **Tier A — Real boot (`<= 20 s` target):** Slim down launchd service graphs,
+   - **Tier A - Real boot (`<= 20 s` target):** Slim down launchd service graphs,
      batch/async early XPC/Mach startup sequences, keep APFS LRU & uncompressed
      shared cache warm, and prune non-essential boot blocking so fresh cold/warm
-     `launchd_sim` boots finish within `10–20 s`.
-   - **Tier B — Optional standby/snapshot resume (`<= 5 s` target):** Provide an
+     `launchd_sim` boots finish within `10-20 s`.
+   - **Tier B - Optional standby/snapshot resume (`<= 5 s` target):** Provide an
      optional fast resume path from a warm standby prefix/state snapshot for rapid
      re-launch workflows, with `--fresh` / erase always running a clean Tier A boot.
 2. **3-Tier compatibility contract:**
@@ -34,7 +34,7 @@ and predictable, truthful runtime coverage across third-party apps.
    1. Unified Refusal Ledger (zero unexpected Tier 1/2 silent refusals).
    2. Static iOS 26.5 binary scan covering invoked syscalls/ioctls/IOKit/Metal ops.
    3. Per-op XNU contract unit tests.
-   4. `30–50` third-party open-source apps + XCTest corpus passing on GPU Vulkan
+   4. `30-50` third-party open-source apps + XCTest corpus passing on GPU Vulkan
       and CPU `lavapipe`.
    5. Published auto-generated compatibility matrix.
 

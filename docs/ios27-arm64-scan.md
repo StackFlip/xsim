@@ -37,8 +37,8 @@ Every one of those three fat binaries ships a clean `arm64` `ARM64_ALL` (`ptraut
   - `lse`: `16` (e.g., `ldset xzr, x8, [x8]`, `ldadd x8, x8, [x9]`)
   - `rcpc`: `3` (e.g., `ldapr x9, [x8]`)
   - `sha512`: `40` (`sha512h.2d`, `sha512h2.2d`, `sha512su0.2d`, `sha512su1.2d`)
-  - `mte`: `10` (`irg x22, x22, x8` — guarded dynamically by `tbz w9, #0x0` capability check)
-  - `sysreg_mrs`: `2` — both `TPIDRRO_EL0` in `_os_unfair_lock_assert_owner` (`mrs x8, TPIDRRO_EL0; and x8, x8, #0xfffffffffff8; ldr w8, [x8, #0x18]`), confirming zero-patch Cell 3 `SIGSEGV` and Cell 4 JIT `TPIDRRO_EL0` contracts directly against real iOS 27.2.
+  - `mte`: `10` (`irg x22, x22, x8`, guarded dynamically by `tbz w9, #0x0` capability check)
+  - `sysreg_mrs`: `2`, both `TPIDRRO_EL0` in `_os_unfair_lock_assert_owner` (`mrs x8, TPIDRRO_EL0; and x8, x8, #0xfffffffffff8; ldr w8, [x8, #0x18]`), confirming zero-patch Cell 3 `SIGSEGV` and Cell 4 JIT `TPIDRRO_EL0` contracts directly against real iOS 27.2.
   - `pauth`: `0`, `bti`: `0`
 - **`sbin/launchd_sim`** (`66,637` instructions, `ARM64_ALL`, `ptrauth_abi = 0`, `minos/sdk = 27.2.0`):
   - `lse`: `4`, `rcpc`: `3`, `pauth`: `0`, `bti`: `0`
@@ -74,7 +74,7 @@ and `eor3` (`Foundation`, `UIKitCore`).
 
 1. **No `arm64e`, PAuth, or BTI blocker on iOS 27.2 guest execution:** Core userland (`dyld_sim`, `launchd_sim`, and all `1,789` shared-cache dylibs) targets baseline `arm64` (`ARM64_ALL`, `ptrauth_abi = 0`) with `0` `PAuth` and `0` `BTI` instructions observed.
 2. **Strict `16 KiB` Mach-O segment alignment everywhere:** `0` non-`16 KiB`-aligned ARM64 Mach-O segments exist across `2,064` scanned files, matching `mldr_get_macho_page_size()` (`16 KiB` floor) and `xsim-core` `PageSizePolicy`.
-3. **ARMv8.1–v8.4 ISA requirements confirmed live:**
+3. **ARMv8.1-v8.4 ISA requirements confirmed live:**
    - `LSE` atomics (`LDSET`, `LDADD`, `CAS`, `SWP`), `RCpc` (`LDAPR*`), `FJCVTZS`, scalar+vector `FP16` (`FCVT h,d`, `FNEG.4h`, `UCVTF.8h`), `DotProd` (`UDOT`/`SDOT`), `SHA512`, and `SHA3` (`EOR3`) are all exercised in iOS 27.2 system code and verified differentially in `guest/arm64-jit` against `QEMU v11.1.0` (`run_diff_against_qemu.py`).
    - `MTE` instructions (`IRG`, `LDG`) appear in `dyld_sim` (`10`) and `libsystem_malloc.dylib` (`143`) behind runtime CPU capability guards (`tbz` / commpage checks), so exposing `MTE = 0` keeps them safely off-path; if encountered unguarded, `mldr-arm64-jit` halts truthfully via `RefusalRecord`.
    - `JavaScriptCore` also contains `150` implementation-defined `MRS` words (`S3_6_C15_C1_5`, `S3_4_C15_C2_7`) probed alongside `CNTVCT_EL0` / `CNTFRQ_EL0`.

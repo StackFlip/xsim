@@ -56,6 +56,31 @@ Check the live snapshot's `source` field. A value of `ocr` means xsim inferred
 nodes from the screenshot. See [Apple Simulator parity on Linux](docs/PARITY.md)
 for accessibility coverage, XCTest limitations and repeatable probes.
 
+## Installation and remote control
+
+`simctl install` accepts unencrypted `.ipa`, `.zip`, device `.app` and
+`.xcarchive` inputs with a matching architecture. An `.xcarchive` must contain
+exactly one app under `Products/Applications`.
+
+The [command table](crates/xsim-simctl/src/command_table.rs) defines 47
+`xsim rpc` methods and 47 `xsim mcp` tools over stdio. In `serve-sim`, JSON
+`POST /input` and HTTP MCP taps and swipes use the oriented screenshot's
+coordinates. Binary HTTP and WebSocket input use raw framebuffer coordinates.
+To insert text through WebInspector, send
+`{"type":"text","mode":"web","text":"Hello"}` to `POST /input` with an editable
+field focused in the default web target.
+Fleet Hub offers Home, Lock, Volume Up, Volume Down, Ringer and App Switcher.
+
+## Runtime checks
+
+`xsim-gpud` publishes frames after successful GPU completion. `xsim-viewer`
+keeps a two-entry LRU cache of imported `dma-buf` buffers per stream.
+`serve-sim` caches completed PNG screenshots for repeat requests.
+
+In [Waves 3 and 4](docs/portability-matrix.md#waves-3-and-4), three concurrent
+`lavapipe-1x` devices shared one `xsim-gpud`. Strict compatibility audits returned
+`0/0/0` for each device and for all five NVIDIA warm-boot and snapshot cycles.
+
 ## Workspace Crates
 
 | Crate | License | Role |
