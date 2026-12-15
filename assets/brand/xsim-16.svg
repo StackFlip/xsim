@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 1024 1024" role="img">
+  <title>xsim · Daybreak · 0°</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#1a1d20"/><stop offset="1" stop-color="#111315"/></linearGradient>
+    <radialGradient id="glow" cx="512" cy="600" r="420" gradientUnits="userSpaceOnUse"><stop stop-color="#a77eff" stop-opacity=".22"/><stop offset="1" stop-color="#a77eff" stop-opacity="0"/></radialGradient>
+    <linearGradient id="frame" x1=".2" x2=".8" y1="0" y2="1"><stop offset="0.000" stop-color="#f6deff"/><stop offset="0.500" stop-color="#bc92ff"/><stop offset="1.000" stop-color="#9259ff"/></linearGradient>
+  </defs>
+  <g id="tile">
+    <rect width="1024" height="1024" rx="230" fill="url(#bg)"/>
+    <rect width="1024" height="1024" rx="230" fill="url(#glow)"/>
+    <rect x="2" y="2" width="1020" height="1020" rx="228" fill="none" stroke="#fff" stroke-opacity=".07" stroke-width="4"/>
+  </g>
+  <g id="mini" transform="translate(512 512) scale(3.84) rotate(0) translate(-128 -128)" fill="none" stroke-linecap="round">
+    <rect x="78" y="28" width="100" height="200" rx="24" fill="url(#frame)"/>
+    <rect x="94" y="77" width="68" height="122" rx="13" fill="#452191"/>
+    <circle cx="108" cy="52" r="10" fill="#211536"/>
+    <circle cx="148" cy="52" r="10" fill="#211536"/>
+    <circle cx="128" cy="139" r="26" fill="#ff995a"/>
+    <path d="M102 154Q134 153 154 124" stroke="#fffbce" stroke-width="14"/>
+  </g>
+</svg>

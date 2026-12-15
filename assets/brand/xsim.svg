@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img">
+  <title>xsim · Daybreak · 0°</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#1a1d20"/><stop offset="1" stop-color="#111315"/></linearGradient>
+    <radialGradient id="glow" cx="512" cy="600" r="420" gradientUnits="userSpaceOnUse"><stop stop-color="#a77eff" stop-opacity=".22"/><stop offset="1" stop-color="#a77eff" stop-opacity="0"/></radialGradient>
+    <linearGradient id="frame" x1=".2" x2=".8" y1="0" y2="1"><stop offset="0.000" stop-color="#f6deff"/><stop offset="0.500" stop-color="#bc92ff"/><stop offset="1.000" stop-color="#9259ff"/></linearGradient>
+    <linearGradient id="sky" x1="0" x2="0" y1="0" y2="1"><stop offset="0.000" stop-color="#1d104d"/><stop offset="0.333" stop-color="#48209b"/><stop offset="0.61" stop-color="#9958e1"/><stop offset="0.83" stop-color="#ffaf5f"/></linearGradient>
+    <linearGradient id="planet" x1=".2" x2=".8" y1="0" y2="1"><stop offset="0.000" stop-color="#fff0ac"/><stop offset="0.500" stop-color="#ffac65"/><stop offset="1.000" stop-color="#ff6558"/></linearGradient>
+    <linearGradient id="ring" x1=".2" x2=".8" y1="0" y2="1"><stop offset="0.000" stop-color="#ffc486"/><stop offset="0.500" stop-color="#fff9cd"/><stop offset="1.000" stop-color="#ffa49d"/></linearGradient>
+    <clipPath id="glass"><rect x="90" y="71" width="76" height="133" rx="12"/></clipPath>
+  </defs>
+  <g id="tile">
+    <rect width="1024" height="1024" rx="230" fill="url(#bg)"/>
+    <rect width="1024" height="1024" rx="230" fill="url(#glow)"/>
+    <rect x="2" y="2" width="1020" height="1020" rx="228" fill="none" stroke="#fff" stroke-opacity=".07" stroke-width="4"/>
+  </g>
+  <style>
+    @media (max-width:40px) {
+      #mark {display:none}
+      #dock {display:inline}
+    }
+    @media (max-width:21px) {
+      #dock {display:none}
+      #mini {display:inline}
+    }
+  </style>
+  <g id="mark" transform="translate(512 491) scale(3.59) rotate(0) translate(-128 -128)" fill="none" stroke-linejoin="round" stroke-linecap="round">
+    <rect id="chassis" x="79" y="28" width="98" height="200" rx="23" fill="url(#frame)"/>
+    <g clip-path="url(#glass)">
+      <rect x="79" y="28" width="98" height="200" fill="url(#sky)"/>
+      <g class="fine" fill="#fff4da">
+        <path transform="translate(102 89)" d="M0 -6Q1 -1 6 0Q1 1 0 6Q-1 1 -6 0Q-1 -1 0 -6Z"/>
+        <circle cx="157" cy="140" r="1.8"/>
+      </g>
+      <g class="scene">
+        <g id="orbit" transform="translate(128 119) scale(.935)">
+          <g transform="rotate(-24)">
+            <ellipse class="loop" rx="38" ry="17" stroke="url(#ring)" stroke-width="5"/>
+            <circle cx="33" cy="-8.43" r="5.5" fill="#fff3b3"/>
+          </g>
+          <g transform="translate(0 -4) scale(0.52)">
+            <path d="M0 -44Q-1 -59 4 -66" fill="none" stroke="#fff0bf" stroke-width="6"/>
+            <path d="M7 -55Q16 -77 40 -72Q32 -50 7 -55Z" fill="#fff0bf"/>
+            <path d="M0 -47C14 -47 22 -38 23 -24C24 -11 29 -5 37 3C43 9 47 19 47 29C47 55 26 74 0 74C-26 74 -47 55 -47 29C-47 19 -43 9 -37 3C-29 -5 -24 -11 -23 -24C-22 -38 -14 -47 0 -47Z" fill="url(#planet)"/>
+          </g>
+          <g transform="rotate(-24)">
+            <path d="M-21 14.165A38 17 0 0 0 16 15.42" stroke="#bc563e" stroke-width="7" opacity=".33" transform="translate(0 2)"/>
+            <path class="loop" d="M-38 0A38 17 0 0 0 38 0" stroke="#fff5c9" stroke-width="5"/>
+            <circle cx="-30" cy="10.43" r="4.6" fill="#a0f2ff"/>
+          </g>
+        </g>
+        <path d="M76 169L98 146L130 173L158 149L184 165V237H76Z" fill="#532953"/>
+        <path d="M76 174Q129 198 182 174V232H76Z" fill="#17152f"/>
+        <g transform="translate(96 183) scale(0.68)">
+          <path d="M0 -41L11 -18H6L16 -5H11L20 5H4V9H-4V5H-20L-11 -5H-16L-6 -18H-11Z" fill="#17152f"/>
+        </g>
+        <g transform="translate(162 181) scale(0.77)">
+          <path d="M0 -41L11 -18H6L16 -5H11L20 5H4V9H-4V5H-20L-11 -5H-16L-6 -18H-11Z" fill="#17152f"/>
+        </g>
+        <g class="fine" transform="translate(143 169) scale(0.21)">
+          <path d="M0 -21Q3 -3 21 0Q3 3 0 21Q-3 3 -21 0Q-3 -3 0 -21Z" fill="#fff0bf"/>
+        </g>
+        <g transform="translate(128 191) scale(1.04)">
+          <path d="M-11 4L11 0M-11 0L11 4" fill="none" stroke="#ed8844" stroke-width="4"/>
+          <path d="M0 0C-13 0 -12 -13 -7 -20L-4 -14Q1 -18 0 -28C15 -14 12 0 0 0Z" fill="#ff6327"/>
+          <path d="M0 0Q-7 -2 0 -15Q8 -4 0 0Z" fill="#fff8ad"/>
+        </g>
+      </g>
+    </g>
+    <g id="cat-face" color="#22173d" transform="translate(128 50) scale(1.07)">
+      <circle cx="-18" cy="-3" r="5.7" fill="#22173d"/>
+      <circle cx="18" cy="-3" r="5.7" fill="#22173d"/>
+      <path d="M-9 3C-9 9.5 0 9.5 0 3.5C0 9.5 9 9.5 9 3" stroke="#22173d" stroke-width="4.1"/>
+      <path class="fine" d="M-32 3L-24 4.5M-31 10L-24 8.5M32 3L24 4.5M31 10L24 8.5" stroke="#553784" stroke-width="3.2"/>
+    </g>
+    <rect x="111" y="213" width="34" height="5" rx="2.5" fill="#342058"/>
+    <path d="M83 51Q83 32 103 32H114" stroke="#fff" stroke-opacity=".5" stroke-width="2.8"/>
+  </g>
+  <g id="dock" display="none" transform="translate(512 480) scale(3.84) rotate(0) translate(-128 -128)" fill="none" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="78" y="28" width="100" height="200" rx="24" fill="url(#frame)"/>
+    <g clip-path="url(#glass)">
+      <rect x="90" y="71" width="76" height="133" fill="url(#sky)"/>
+      <g transform="translate(128 120) rotate(-24)">
+        <ellipse rx="33" ry="15" stroke="#ffdca0" stroke-width="7"/>
+      </g>
+      <path d="M128 94Q131 80 144 80Q143 93 128 94Z" fill="#fff9be"/>
+      <path d="M128 96C139 96 136 107 145 115C160 131 148 149 128 149S96 131 111 115C120 107 117 96 128 96Z" fill="url(#planet)"/>
+      <g transform="translate(128 120) rotate(-24)">
+        <path d="M-17 14Q-4 20 11 17" stroke="#b53d44" stroke-width="9"/>
+        <path d="M-33 0A33 15 0 0 0 33 0" stroke="#fffadd" stroke-width="8"/>
+      </g>
+      <path d="M90 151L127 180L166 150V204H90Z" fill="#251647"/>
+      <path d="M128 154C132 168 145 170 136 182C130 190 110 185 117 166L121 172Q128 167 128 154Z" fill="#ffbc57"/>
+    </g>
+    <g fill="#211536">
+      <circle cx="107" cy="47" r="8"/>
+      <circle cx="149" cy="47" r="8"/>
+      <path d="M118 54Q122 64 128 56Q134 64 138 54" fill="none" stroke="#211536" stroke-width="6"/>
+      <rect x="112" y="211" width="32" height="8" rx="4"/>
+    </g>
+  </g>
+  <g id="mini" display="none" transform="translate(512 512) scale(3.84) rotate(0) translate(-128 -128)" fill="none" stroke-linecap="round">
+    <rect x="78" y="28" width="100" height="200" rx="24" fill="url(#frame)"/>
+    <rect x="94" y="77" width="68" height="122" rx="13" fill="#452191"/>
+    <circle cx="108" cy="52" r="10" fill="#211536"/>
+    <circle cx="148" cy="52" r="10" fill="#211536"/>
+    <circle cx="128" cy="139" r="26" fill="#ff995a"/>
+    <path d="M102 154Q134 153 154 124" stroke="#fffbce" stroke-width="14"/>
+  </g>
+</svg>

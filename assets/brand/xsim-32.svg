@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 1024 1024" role="img">
+  <title>xsim · Daybreak · 0°</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#1a1d20"/><stop offset="1" stop-color="#111315"/></linearGradient>
+    <radialGradient id="glow" cx="512" cy="600" r="420" gradientUnits="userSpaceOnUse"><stop stop-color="#a77eff" stop-opacity=".22"/><stop offset="1" stop-color="#a77eff" stop-opacity="0"/></radialGradient>
+    <linearGradient id="frame" x1=".2" x2=".8" y1="0" y2="1"><stop offset="0.000" stop-color="#f6deff"/><stop offset="0.500" stop-color="#bc92ff"/><stop offset="1.000" stop-color="#9259ff"/></linearGradient>
+    <linearGradient id="sky" x1="0" x2="0" y1="0" y2="1"><stop offset="0.000" stop-color="#1d104d"/><stop offset="0.333" stop-color="#48209b"/><stop offset="0.61" stop-color="#9958e1"/><stop offset="0.83" stop-color="#ffaf5f"/></linearGradient>
+    <linearGradient id="planet" x1=".2" x2=".8" y1="0" y2="1"><stop offset="0.000" stop-color="#fff0ac"/><stop offset="0.500" stop-color="#ffac65"/><stop offset="1.000" stop-color="#ff6558"/></linearGradient>
+    <clipPath id="glass"><rect x="90" y="71" width="76" height="133" rx="12"/></clipPath>
+  </defs>
+  <g id="tile">
+    <rect width="1024" height="1024" rx="230" fill="url(#bg)"/>
+    <rect width="1024" height="1024" rx="230" fill="url(#glow)"/>
+    <rect x="2" y="2" width="1020" height="1020" rx="228" fill="none" stroke="#fff" stroke-opacity=".07" stroke-width="4"/>
+  </g>
+  <g id="dock" transform="translate(512 480) scale(3.84) rotate(0) translate(-128 -128)" fill="none" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="78" y="28" width="100" height="200" rx="24" fill="url(#frame)"/>
+    <g clip-path="url(#glass)">
+      <rect x="90" y="71" width="76" height="133" fill="url(#sky)"/>
+      <g transform="translate(128 120) rotate(-24)">
+        <ellipse rx="33" ry="15" stroke="#ffdca0" stroke-width="7"/>
+      </g>
+      <path d="M128 94Q131 80 144 80Q143 93 128 94Z" fill="#fff9be"/>
+      <path d="M128 96C139 96 136 107 145 115C160 131 148 149 128 149S96 131 111 115C120 107 117 96 128 96Z" fill="url(#planet)"/>
+      <g transform="translate(128 120) rotate(-24)">
+        <path d="M-17 14Q-4 20 11 17" stroke="#b53d44" stroke-width="9"/>
+        <path d="M-33 0A33 15 0 0 0 33 0" stroke="#fffadd" stroke-width="8"/>
+      </g>
+      <path d="M90 151L127 180L166 150V204H90Z" fill="#251647"/>
+      <path d="M128 154C132 168 145 170 136 182C130 190 110 185 117 166L121 172Q128 167 128 154Z" fill="#ffbc57"/>
+    </g>
+    <g fill="#211536">
+      <circle cx="107" cy="47" r="8"/>
+      <circle cx="149" cy="47" r="8"/>
+      <path d="M118 54Q122 64 128 56Q134 64 138 54" fill="none" stroke="#211536" stroke-width="6"/>
+      <rect x="112" y="211" width="32" height="8" rx="4"/>
+    </g>
+  </g>
+</svg>
