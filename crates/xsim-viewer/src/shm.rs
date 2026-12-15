@@ -186,39 +186,60 @@ impl ShmRingReader {
     /// # Errors
     /// Returns an error string when an existing `frames.shm` has a corrupt header or unreadable slot.
     pub fn poll_latest(&mut self, scratch: &mut Vec<u8>) -> Result<Option<ShmFrameMeta>, String> {
+        for _attempt in 0..2 {
+            let Some(meta) = self.peek_latest()? else {
+                return Ok(None);
+            };
+            scratch.resize(meta.payload_bytes, 0);
+            if self.read_into(meta, scratch)? {
+                self.last_sequence = meta.sequence;
+                return Ok(Some(meta));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.file = None;
+        self.last_sequence = 0;
+    }
+
+    /// Peek without consuming a sequence before the staging fence is signaled.
+    pub(crate) fn peek_latest(&mut self) -> Result<Option<ShmFrameMeta>, String> {
         if self.file.is_none() {
             match File::open(&self.path) {
                 Ok(opened) => self.file = Some(opened),
                 Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-                Err(err) => {
-                    return Err(format!("open `{}` failed: {err}", self.path.display()));
-                }
+                Err(err) => return Err(format!("open `{}` failed: {err}", self.path.display())),
             }
         }
-        for _attempt in 0..2 {
-            let Some(file) = self.file.as_ref() else {
-                return Ok(None);
-            };
-            let Some(meta1) = read_meta(file, &self.path)? else {
-                return Ok(None);
-            };
-            if meta1.sequence <= self.last_sequence {
-                return Ok(None);
-            }
-            if !read_slot_into(file, meta1, scratch)? {
-                continue;
-            }
-            let Some(meta2) = read_meta(file, &self.path)? else {
-                return Ok(None);
-            };
-            let advanced = meta2.sequence.saturating_sub(meta1.sequence);
-            let slot_safe = advanced < u64::from(meta1.slot_count) && meta2.slot != meta1.slot;
-            if meta2.sequence == meta1.sequence || slot_safe {
-                self.last_sequence = meta1.sequence;
-                return Ok(Some(meta1));
-            }
+        let Some(file) = &self.file else {
+            return Ok(None);
+        };
+        Ok(read_meta(file, &self.path)?.filter(|meta| meta.sequence > self.last_sequence))
+    }
+
+    /// Reject stale geometry or a slot the writer could have reused during the read.
+    pub(crate) fn read_into(&self, meta: ShmFrameMeta, dst: &mut [u8]) -> Result<bool, String> {
+        let Some(file) = &self.file else {
+            return Ok(false);
+        };
+        if dst.len() != meta.payload_bytes {
+            return Err("SHM staging size mismatch".to_owned());
         }
-        Ok(None)
+        if read_meta(file, &self.path)? != Some(meta) || !read_slot_into(file, meta, dst)? {
+            return Ok(false);
+        }
+        let Some(after) = read_meta(file, &self.path)? else {
+            return Ok(false);
+        };
+        Ok(after == meta
+            || (after.sequence > meta.sequence
+                && after.sequence - meta.sequence < u64::from(meta.slot_count)
+                && after.slot != meta.slot
+                && after.slot_count == meta.slot_count
+                && after.slot_capacity == meta.slot_capacity
+                && after.display_id == meta.display_id))
     }
 }
 
@@ -234,11 +255,10 @@ fn read_meta(file: &File, path: &Path) -> Result<Option<ShmFrameMeta>, String> {
     }
 }
 
-fn read_slot_into(file: &File, meta: ShmFrameMeta, scratch: &mut Vec<u8>) -> Result<bool, String> {
+fn read_slot_into(file: &File, meta: ShmFrameMeta, scratch: &mut [u8]) -> Result<bool, String> {
     let offset = u64::try_from(XSIM_FRAME_SHM_HEADER_SIZE)
         .unwrap_or(64)
         .saturating_add(u64::from(meta.slot).saturating_mul(meta.slot_capacity));
-    scratch.resize(meta.payload_bytes, 0);
     match file.read_exact_at(scratch, offset) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(false),
@@ -341,6 +361,24 @@ mod tests {
         );
         assert_eq!(reader.poll_latest(&mut scratch), Ok(None));
         assert!(std::fs::remove_file(path).is_ok());
+    }
+
+    #[test]
+    fn direct_staging_rejects_stale_headers_and_short_destinations() {
+        let path = temp_shm_path("direct");
+        let mut reader = ShmRingReader::new(path.clone());
+        write_test_ring(&path, 7, 1, 2, 2, 8, [7; 4]);
+        let meta = reader.peek_latest().unwrap().unwrap();
+        let mut dst = [0; 16];
+        assert!(reader.read_into(meta, &mut dst[..8]).is_err());
+        assert!(reader.read_into(meta, &mut dst).unwrap());
+        assert_eq!(dst, [7; 16]);
+        write_test_ring(&path, 10, 1, 2, 2, 8, [10; 4]);
+        assert!(!reader.read_into(meta, &mut dst).unwrap());
+        let next = reader.peek_latest().unwrap().unwrap();
+        assert!(reader.read_into(next, &mut dst).unwrap());
+        assert_eq!(dst, [10; 16]);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

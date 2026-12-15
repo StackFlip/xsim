@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use xsim_serve::{HardwareButton, InputEvent};
 use crate::TargetFpsTier;
 use crate::clipboard::ClipboardTool;
 use crate::config::{SwapchainPresentMode, ViewerBackend, ViewerCliConfig, ViewportRect};
-use crate::dmabuf::{DmaBufClient, DmaBufHandle};
+use crate::dmabuf::{DmaBufClient, DmaBufHandle, WaitNext};
 use crate::input_client::{
     ServeEndpoint, ServeInputClient, map_winit_key, request_control_keyboard,
     request_control_orientation, request_control_shake, request_get_clipboard,
@@ -153,11 +153,31 @@ fn write_atomic_report(path: &Path, json: &str) -> Result<(), String> {
 }
 
 #[derive(Debug)]
-enum ViewerUserEvent {
-    DmaBufFrame {
-        display_id: u32,
-        handle: DmaBufHandle,
-    },
+struct ViewerUserEvent;
+
+struct StreamUpdate {
+    display_id: u32,
+    stream_id: Option<u64>,
+    handle: Option<DmaBufHandle>,
+}
+
+#[derive(Default)]
+struct FrameMailbox(Mutex<Option<StreamUpdate>>);
+
+impl FrameMailbox {
+    // Only the empty-to-full transition needs a wake. Replacing closes the
+    // superseded FD immediately, even if winit is blocked in a redraw.
+    fn replace(&self, update: StreamUpdate) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(update)
+            .is_none()
+    }
+
+    fn take(&self) -> Option<StreamUpdate> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,7 +197,8 @@ struct ViewerApp {
     dmabuf_stop: Option<Arc<AtomicBool>>,
     dmabuf_watcher: Option<JoinHandle<()>>,
     dmabuf_stream_active: bool,
-    scratch: Vec<u8>,
+    mailbox: Arc<FrameMailbox>,
+    stream_id: Option<u64>,
     pending_meta: Option<ShmFrameMeta>,
     pending_dmabuf: Option<DmaBufHandle>,
     present_transport: String,
@@ -240,7 +261,8 @@ impl ViewerApp {
             dmabuf_stop: None,
             dmabuf_watcher: None,
             dmabuf_stream_active: false,
-            scratch: Vec::new(),
+            mailbox: Arc::default(),
+            stream_id: None,
             pending_meta: None,
             pending_dmabuf: None,
             present_transport: "shm_ring".to_owned(),
@@ -289,11 +311,11 @@ impl ViewerApp {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop);
         let proxy = self.proxy.clone();
-        let init_seq = self.last_sequence;
+        let mailbox = Arc::clone(&self.mailbox);
         let display_id = Arc::clone(&self.active_display_id);
         let builder = thread::Builder::new().name("xsim-dmabuf-watch".to_owned());
         if let Ok(handle) = builder.spawn(move || {
-            dmabuf_watcher_loop(gpud_path, init_seq, &display_id, &stop_c, &proxy);
+            dmabuf_watcher_loop(gpud_path, &mailbox, &display_id, &stop_c, &proxy);
         }) {
             self.dmabuf_stop = Some(stop);
             self.dmabuf_watcher = Some(handle);
@@ -307,6 +329,7 @@ impl ViewerApp {
         if let Some(handle) = self.dmabuf_watcher.take() {
             drop(handle.join());
         }
+        drop(self.mailbox.take());
         self.dmabuf_stream_active = false;
     }
 
@@ -332,13 +355,10 @@ impl ViewerApp {
         if self.dmabuf_stream_active {
             return Ok(false);
         }
-        let Some(meta) = self.shm.poll_latest(&mut self.scratch)? else {
+        let Some(meta) = self.shm.peek_latest()? else {
             return Ok(false);
         };
-        if meta.sequence <= self.last_sequence && self.pending_meta.is_some() {
-            return Ok(false);
-        }
-        if meta.sequence <= self.last_sequence && self.last_sequence != 0 {
+        if meta.sequence <= self.last_sequence {
             return Ok(false);
         }
         self.frame_size = (meta.width, meta.height);
@@ -433,7 +453,7 @@ impl ViewerApp {
             Err(_) => {
                 self.stop_dmabuf_watcher();
                 self.gpud_path = None;
-                if let Some(meta) = self.shm.poll_latest(&mut self.scratch)?
+                if let Some(meta) = self.shm.peek_latest()?
                     && meta.sequence > self.last_sequence
                 {
                     self.frame_size = (meta.width, meta.height);
@@ -463,7 +483,7 @@ impl ViewerApp {
             };
             let blitted_rect = vk_presenter.present_frame_with_options(
                 meta,
-                &self.scratch,
+                &self.shm,
                 win_w,
                 win_h,
                 self.cfg.present_mode,
@@ -732,6 +752,7 @@ impl ViewerApp {
         self.pending_meta = None;
         self.pending_dmabuf = None;
         self.dmabuf_stream_active = false;
+        self.stream_id = None;
         self.last_sequence = 0;
         if let Some(win) = &self.window {
             win.request_redraw();
@@ -889,21 +910,28 @@ impl ApplicationHandler<ViewerUserEvent> for ViewerApp {
         self.window = Some(win);
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ViewerUserEvent) {
-        match event {
-            ViewerUserEvent::DmaBufFrame { display_id, handle } => {
-                if display_id == self.active_display_id.load(Ordering::Acquire)
-                    && handle.desc.seq > self.last_sequence
-                {
-                    self.frame_size = (handle.desc.width, handle.desc.height);
-                    self.pending_dmabuf = Some(handle);
-                    self.pending_meta = None;
-                    self.dmabuf_stream_active = true;
-                    if let Some(win) = &self.window {
-                        win.request_redraw();
-                    }
-                }
-            }
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _: ViewerUserEvent) {
+        let Some(update) = self.mailbox.take() else {
+            return;
+        };
+        if update.display_id != self.active_display_id.load(Ordering::Acquire) {
+            return;
+        }
+        if self.stream_id != update.stream_id {
+            self.stream_id = update.stream_id;
+            self.shm.reset();
+            self.last_sequence = 0;
+        }
+        self.pending_meta = None;
+        self.dmabuf_stream_active = update.handle.is_some();
+        self.pending_dmabuf = update
+            .handle
+            .filter(|frame| frame.desc.seq > self.last_sequence);
+        if let Some(handle) = &self.pending_dmabuf {
+            self.frame_size = (handle.desc.width, handle.desc.height);
+        }
+        if let Some(win) = &self.window {
+            win.request_redraw();
         }
     }
 
@@ -993,41 +1021,54 @@ impl ApplicationHandler<ViewerUserEvent> for ViewerApp {
 
 fn dmabuf_watcher_loop(
     gpud_path: PathBuf,
-    init_seq: u64,
+    mailbox: &FrameMailbox,
     active_display: &AtomicU32,
     stop: &AtomicBool,
     proxy: &EventLoopProxy<ViewerUserEvent>,
 ) {
+    const RETRY: Duration = Duration::from_millis(25);
+    const WAIT_MS: u64 = 100;
     let mut client = DmaBufClient::new(gpud_path);
-    let mut last_seq = init_seq;
-    let mut cur_display = active_display.load(Ordering::Acquire);
+    let mut last_seq = 0;
+    let mut display_id = active_display.load(Ordering::Acquire);
+    let mut fallback = None;
     while !stop.load(Ordering::Acquire) {
         let next_display = active_display.load(Ordering::Acquire);
-        if next_display != cur_display {
-            cur_display = next_display;
+        if next_display != display_id {
+            display_id = next_display;
             last_seq = 0;
+            fallback = None;
         }
-        match client.wait_next_display(last_seq, 100, cur_display) {
-            Ok(Some(handle)) => {
+        let (stream_id, handle) = match client.wait_outcome(last_seq, WAIT_MS, display_id) {
+            Ok(WaitNext::Frame(handle)) => {
                 last_seq = handle.desc.seq;
-                if proxy
-                    .send_event(ViewerUserEvent::DmaBufFrame {
-                        display_id: cur_display,
-                        handle,
-                    })
-                    .is_err()
-                {
-                    break;
+                fallback = None;
+                (Some(handle.stream_id), Some(handle))
+            }
+            Ok(WaitNext::Timeout) => continue,
+            Ok(WaitNext::NoExport { seq, stream_id }) => {
+                last_seq = seq;
+                if fallback.replace(Some(stream_id)) == Some(Some(stream_id)) {
+                    continue;
                 }
+                (Some(stream_id), None)
             }
-            Ok(None) => {
-                if !client.is_connected() {
-                    thread::sleep(Duration::from_millis(25));
+            Ok(WaitNext::Disconnected) | Err(_) => {
+                last_seq = 0;
+                if fallback.replace(None) == Some(None) {
+                    thread::sleep(RETRY);
+                    continue;
                 }
+                (None, None)
             }
-            Err(_) => {
-                thread::sleep(Duration::from_millis(25));
-            }
+        };
+        if mailbox.replace(StreamUpdate {
+            display_id,
+            stream_id,
+            handle,
+        }) && proxy.send_event(ViewerUserEvent).is_err()
+        {
+            break;
         }
     }
 }
@@ -1073,6 +1114,37 @@ const fn hotkey_action(code: KeyCode, shift: bool) -> Option<ToolbarAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailbox_coalesces_owned_frames_and_wakes_for_disconnect() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        let mailbox = FrameMailbox::default();
+        let (fd, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let handle = DmaBufHandle {
+            stream_id: 1,
+            desc: crate::DmaBufFrameDesc::decode(&[0; crate::dmabuf::DMABUF_DESC_LEN]).unwrap(),
+            fd: fd.into(),
+            dev: 0,
+            ino: 0,
+        };
+        let update = |handle| StreamUpdate {
+            display_id: 0,
+            stream_id: Some(1),
+            handle,
+        };
+        assert!(mailbox.replace(update(Some(handle))));
+        assert!(!mailbox.replace(update(None)));
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert!(mailbox.take().unwrap().handle.is_none());
+        assert!(mailbox.replace(StreamUpdate {
+            display_id: 0,
+            stream_id: None,
+            handle: None
+        }));
+        assert!(mailbox.take().unwrap().stream_id.is_none());
+    }
 
     #[test]
     fn keyboard_toggle_requires_unshifted_command_or_control_k() {

@@ -2064,6 +2064,39 @@ fn live_lavapipe_deferred_delete_texture_reclaims_index_only_after_drain() {
 }
 
 #[test]
+fn air_cache_evicts_by_bytes_and_count_and_verifies_collisions() {
+    let (function, name, stage) = VulkanHost::parse_function_ir(TEST_SOLID_VERTEX_AIR).unwrap();
+    let entry = |len| {
+        Arc::new(CachedAirFunction {
+            ir: vec![1; len],
+            function: function.clone(),
+            name: name.clone(),
+            stage,
+        })
+    };
+    let mut cache = AirFunctionCache::default();
+    cache.insert((0, 1), entry(3), 8);
+    cache.insert((0, 2), entry(4), 8);
+    cache.insert((0, 3), entry(6), 8);
+    assert_eq!(cache.entries.len(), 1);
+    assert_eq!(cache.ir_bytes, 6);
+    cache.insert((0, 3), entry(2), 8);
+    assert_eq!(cache.ir_bytes, 2);
+    cache.insert((0, 4), entry(9), 8);
+    assert_eq!(cache.ir_bytes, 2);
+    for i in 0..=MAX_AIR_ENTRIES {
+        cache.insert((1, i as u64), entry(1), MAX_AIR_IR_BYTES);
+    }
+    assert_eq!(cache.entries.len(), MAX_AIR_ENTRIES);
+    assert_eq!(cache.ir_bytes, MAX_AIR_ENTRIES);
+    assert!(!cache.entries.contains_key(&(1, 0)));
+    let key = hash_shmem_128(TEST_SOLID_VERTEX_AIR);
+    let mut conflicting = TEST_SOLID_VERTEX_AIR.to_vec();
+    conflicting[0] ^= 1;
+    assert!(lookup_cached_function(key, &conflicting).is_none());
+}
+
+#[test]
 fn parse_function_ir_caches_and_reuses_entries() {
     let ir_hash = hash_shmem_128(TEST_SOLID_VERTEX_AIR);
     let (_, name_a, stage_a) = VulkanHost::parse_function_ir(TEST_SOLID_VERTEX_AIR).expect("first");
@@ -2520,6 +2553,7 @@ fn live_hardware_host_imported_submit_drains_synchronously_and_delete_drains_rea
             &prepared.dirty_shmem,
             0,
             0,
+            &mut DeferredReleases::default(),
         )
         .expect("encode submit");
     let SubmitStepOutcome::NeedSyncWriteback(wb) = outcome else {

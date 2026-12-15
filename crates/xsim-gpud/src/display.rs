@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -73,7 +74,7 @@ pub struct PresentStats {
     pub rect_bytes: usize,
 }
 
-#[derive(Debug)]
+#[derive(Default, Debug)]
 pub struct LatestDmaBufState {
     latest: Option<PresentedDmaBuf>,
     shutdown: bool,
@@ -192,7 +193,7 @@ struct ReadbackSlot {
 
 struct PublishJob {
     cb: CommandBuffer,
-    slot: Arc<ReadbackSlot>,
+    slot: SlotBusyGuard,
     seq: u64,
     width: u32,
     height: u32,
@@ -243,6 +244,14 @@ struct PublisherState {
     slot_dirty: [Option<[u32; 4]>; XSIM_FRAME_SHM_SLOTS],
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PresentFault {
+    Grow,
+    Encode,
+    Commit,
+}
+
 struct SlotBusyGuard(Arc<ReadbackSlot>);
 
 impl Drop for SlotBusyGuard {
@@ -260,7 +269,9 @@ pub struct DisplayPresenter {
     active_canvas: usize,
     last_submitted: Option<u64>,
     readback_slots: Vec<Arc<ReadbackSlot>>,
-    shm_dirty_full: bool,
+    shm_dirty_full: Arc<AtomicBool>,
+    #[cfg(test)]
+    fault: Option<PresentFault>,
     latest_dmabuf: DmaBufSignal,
     publisher_sync: Option<Arc<(Mutex<PublisherQueue>, Condvar)>>,
     publisher_thread: Option<JoinHandle<()>>,
@@ -295,20 +306,7 @@ impl DisplayPresenter {
             }),
             Condvar::new(),
         ));
-        Self::new_with_signal(device, shm_path, display_socket, latest_dmabuf)
-    }
-
-    /// Construct a presenter wired to a pre-shared [`DmaBufSignal`] so multi-display waiters can
-    /// register before the first frame lands.
-    ///
-    /// # Errors
-    /// Returns an error if command queue or background publisher creation fails.
-    pub fn new_with_signal(
-        device: Device,
-        shm_path: Option<PathBuf>,
-        display_socket: Option<PathBuf>,
-        latest_dmabuf: DmaBufSignal,
-    ) -> Result<Self, String> {
+        let shm_dirty_full = Arc::new(AtomicBool::new(true));
         let queue = device
             .new_command_queue(16)
             .map_err(|e| format!("display queue creation failed: {e}"))?;
@@ -322,9 +320,10 @@ impl DisplayPresenter {
                     Condvar::new(),
                 ));
                 let sync_worker = Arc::clone(&sync);
+                let dirty = Arc::clone(&shm_dirty_full);
                 let handle = thread::Builder::new()
                     .name("xsim-gpud-display".to_owned())
-                    .spawn(move || run_publisher_loop(&shm, display_socket, &sync_worker))
+                    .spawn(move || run_publisher_loop(&shm, display_socket, &sync_worker, &dirty))
                     .map_err(|e| format!("spawn display publisher failed: {e}"))?;
                 (Some(sync), Some(handle))
             }
@@ -338,7 +337,9 @@ impl DisplayPresenter {
             active_canvas: 0,
             last_submitted: None,
             readback_slots: Vec::new(),
-            shm_dirty_full: false,
+            shm_dirty_full,
+            #[cfg(test)]
+            fault: None,
             latest_dmabuf,
             publisher_sync,
             publisher_thread,
@@ -416,30 +417,42 @@ impl DisplayPresenter {
         }
         let src_desc = src_tex.descriptor();
         validate_source_extent(src_desc, req)?;
-        let is_full = req.rect0[0] == 0
-            && req.rect0[1] == 0
-            && req.rect0[2] == req.width
-            && req.rect0[3] == req.height;
-        let active_seeded = self.active_canvas_ref().is_some_and(|c| c.seeded);
-        if is_full && active_seeded {
-            self.active_canvas = usize::from(self.active_canvas == 0);
+        let is_full = req.rect0 == [0, 0, req.width, req.height];
+        let target = if is_full && self.active_canvas_ref().is_some_and(|c| c.seeded) {
+            usize::from(self.active_canvas == 0)
+        } else {
+            self.active_canvas
+        };
+        // Consume only the damage known before encoding. A concurrent publisher
+        // failure must remain visible to the next submission.
+        let shm_copy_full = self.shm_dirty_full.swap(false, Ordering::AcqRel) || is_full;
+        let result = self.submit_frame(src_tex, req, target, is_full, shm_copy_full);
+        if self.shm_path.is_some() && !result.as_ref().is_ok_and(|stats| stats.shm_queued) {
+            self.shm_dirty_full.store(true, Ordering::Release);
         }
-        self.ensure_canvas(req, src_desc.pixel_format)?;
-        if !self.active_canvas_ref().is_some_and(|c| c.seeded) && !is_full {
-            return Err("partial SFB presentation before initial full-frame seed".to_owned());
-        }
+        result
+    }
 
-        let shm_copy_full = is_full || self.shm_dirty_full;
+    fn submit_frame(
+        &mut self,
+        src_tex: &Texture,
+        req: &PresentIosurfaceReq,
+        target: usize,
+        is_full: bool,
+        shm_copy_full: bool,
+    ) -> Result<PresentStats, String> {
+        self.ensure_canvas(target, req, src_tex.descriptor().pixel_format, is_full)?;
         let (copy_bpr, copy_bytes) = shm_copy_layout(req, shm_copy_full)?;
         let claimed_slot = self.try_claim_shm_slot(copy_bytes)?;
         let cb = self.encode_and_commit_blit(
+            target,
             src_tex,
             req,
             shm_copy_full,
             (copy_bpr, copy_bytes),
-            claimed_slot.as_ref(),
+            claimed_slot.as_ref().map(|guard| guard.0.as_ref()),
         )?;
-
+        self.active_canvas = target;
         self.last_submitted = Some(req.seq);
         let copy_rect = if shm_copy_full {
             [0, 0, req.width, req.height]
@@ -511,39 +524,22 @@ impl DisplayPresenter {
             .and_then(Option::as_ref)
     }
 
-    fn active_canvas_slot_mut(&mut self) -> Result<&mut Option<GpuCanvas>, String> {
-        self.canvases
-            .get_mut(self.active_canvas)
-            .ok_or_else(|| "active display canvas index out of bounds".to_owned())
-    }
-
-    fn try_claim_shm_slot(
-        &mut self,
-        copy_bytes: usize,
-    ) -> Result<Option<Arc<ReadbackSlot>>, String> {
-        if self.shm_path.is_none() {
-            return Ok(None);
-        }
-        let slot = self.claim_readback_slot(copy_bytes)?;
-        self.shm_dirty_full = slot.is_none();
-        Ok(slot)
-    }
-
     fn encode_and_commit_blit(
         &mut self,
+        target: usize,
         src_tex: &Texture,
         req: &PresentIosurfaceReq,
         shm_copy_full: bool,
         copy_layout: (u32, usize),
-        claimed_slot: Option<&Arc<ReadbackSlot>>,
+        claimed_slot: Option<&ReadbackSlot>,
     ) -> Result<CommandBuffer, String> {
-        let Some(canvas) = self
-            .canvases
-            .get_mut(self.active_canvas)
-            .and_then(Option::as_mut)
-        else {
+        let Some(canvas) = self.canvases.get_mut(target).and_then(Option::as_mut) else {
             return Err("display canvas unexpectedly missing".to_owned());
         };
+        #[cfg(test)]
+        if self.fault == Some(PresentFault::Encode) {
+            return Err("injected blit encoding failure".to_owned());
+        }
         if canvas.released_to_external
             && let Some(surface) = &canvas.surface
         {
@@ -559,21 +555,7 @@ impl DisplayPresenter {
         let mut blit = cb
             .blit_command_encoder()
             .map_err(|e| format!("display blit_command_encoder failed: {e}"))?;
-        let dirty_place = TexturePlace {
-            slice: 0,
-            level: 0,
-            origin: [req.rect0[0], req.rect0[1], 0],
-        };
-        let dirty_size = [req.rect0[2], req.rect0[3], 1];
-        blit.copy_from_texture(
-            src_tex,
-            dirty_place,
-            dirty_size,
-            &canvas.texture,
-            dirty_place,
-        )
-        .map_err(|e| format!("display copy_from_texture failed: {e}"))?;
-
+        encode_dirty_rect(&mut blit, src_tex, &canvas.texture, req)?;
         if let Some(slot) = claimed_slot {
             copy_canvas_to_shm(
                 &mut blit,
@@ -587,44 +569,57 @@ impl DisplayPresenter {
         if let Some(surface) = &canvas.surface {
             blit.release_surface_to_external(surface)
                 .map_err(|e| format!("display release_surface_to_external failed: {e}"))?;
-            canvas.released_to_external = true;
         }
         blit.end_encoding();
         PresentedDmaBuf::snapshot(canvas, req).publish_on_completion(&cb, &self.latest_dmabuf)?;
+        #[cfg(test)]
+        if self.fault == Some(PresentFault::Commit) {
+            return Err("injected blit commit failure".to_owned());
+        }
         cb.commit()
             .map_err(|e| format!("display cb.commit failed: {e}"))?;
+        canvas.released_to_external = canvas.surface.is_some();
         canvas.seeded = true;
         Ok(cb)
     }
 
     fn ensure_canvas(
         &mut self,
+        target: usize,
         req: &PresentIosurfaceReq,
         pixel_format: PixelFormat,
+        is_full: bool,
     ) -> Result<(), String> {
-        let same = self.active_canvas_ref().is_some_and(|c| {
-            c.width == req.width
-                && c.height == req.height
-                && c.pixel_format == pixel_format
-                && c.wire_pixel_format == req.pixel_format
-        });
+        let same = self
+            .canvases
+            .get(target)
+            .and_then(Option::as_ref)
+            .is_some_and(|c| {
+                (is_full || c.seeded)
+                    && c.width == req.width
+                    && c.height == req.height
+                    && c.pixel_format == pixel_format
+                    && c.wire_pixel_format == req.pixel_format
+            });
         if same {
             return Ok(());
+        }
+        if !is_full {
+            return Err("partial SFB presentation before initial full-frame seed".to_owned());
         }
         let mut desc =
             TextureDescriptor::new(TextureType::Type2D, pixel_format, req.width, req.height);
         desc.storage_mode = StorageMode::Private;
         desc.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
         let canvas = self.allocate_gpu_canvas(req, &desc)?;
-        *self.active_canvas_slot_mut()? = Some(canvas);
         if self.shm_path.is_some() {
-            let full_bytes =
-                usize::try_from(u64::from(req.stride).saturating_mul(u64::from(req.height)))
-                    .unwrap_or(0);
-            if full_bytes > 0 {
-                self.prewarm_readback_slots(full_bytes)?;
-            }
+            self.prewarm_readback_slots(shm_copy_layout(req, true)?.1)?;
         }
+        let slot = self
+            .canvases
+            .get_mut(target)
+            .ok_or_else(|| "display canvas index out of bounds".to_owned())?;
+        *slot = Some(canvas);
         Ok(())
     }
 
@@ -632,18 +627,7 @@ impl DisplayPresenter {
         let len_u64 = u64::try_from(needed_bytes)
             .map_err(|_| "readback slot size overflow".to_owned())?
             .max(4096);
-        for slot in &mut self.readback_slots {
-            if slot.capacity < needed_bytes
-                && slot
-                    .busy
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                let grown = alloc_readback_slot(&self.device, len_u64, needed_bytes)?;
-                grown.busy.store(false, Ordering::Release);
-                *slot = grown;
-            }
-        }
+        // Existing allocations grow lazily at claim time under a busy guard.
         while self.readback_slots.len() < READBACK_SLOT_COUNT {
             let slot = alloc_readback_slot(&self.device, len_u64, needed_bytes)?;
             slot.busy.store(false, Ordering::Release);
@@ -677,7 +661,7 @@ impl DisplayPresenter {
                 reason = "best-effort diagnostic notice when dma-buf export falls back"
             )]
             let _ = writeln!(
-                std::io::stdout(),
+                std::io::stderr(),
                 "xsim-gpud display dma-buf export unavailable; using private GPU canvas"
             );
         }
@@ -704,31 +688,33 @@ impl DisplayPresenter {
         })
     }
 
-    fn claim_readback_slot(
-        &mut self,
-        needed_bytes: usize,
-    ) -> Result<Option<Arc<ReadbackSlot>>, String> {
-        let len_u64 = u64::try_from(needed_bytes)
-            .map_err(|_| "readback slot size overflow".to_owned())?
-            .max(4096);
+    fn try_claim_shm_slot(&mut self, needed_bytes: usize) -> Result<Option<SlotBusyGuard>, String> {
+        if self.shm_path.is_none() {
+            return Ok(None);
+        }
         for slot in &mut self.readback_slots {
             if slot
                 .busy
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
+                .is_err()
             {
-                if slot.capacity >= needed_bytes {
-                    return Ok(Some(Arc::clone(slot)));
-                }
-                let grown = alloc_readback_slot(&self.device, len_u64, needed_bytes)?;
-                *slot = grown;
-                return Ok(Some(Arc::clone(slot)));
+                continue;
             }
-        }
-        if self.readback_slots.len() < READBACK_SLOT_COUNT {
-            let slot = alloc_readback_slot(&self.device, len_u64, needed_bytes)?;
-            self.readback_slots.push(Arc::clone(&slot));
-            return Ok(Some(slot));
+            let guard = SlotBusyGuard(Arc::clone(slot));
+            if slot.capacity >= needed_bytes {
+                return Ok(Some(guard));
+            }
+            #[cfg(test)]
+            if self.fault == Some(PresentFault::Grow) {
+                return Err("injected readback growth failure".to_owned());
+            }
+            let len = u64::try_from(needed_bytes)
+                .map_err(|_| "readback slot size overflow".to_owned())?
+                .max(4096);
+            // Replace only after successful allocation. Dropping guard frees the old slot.
+            let grown = SlotBusyGuard(alloc_readback_slot(&self.device, len, needed_bytes)?);
+            *slot = Arc::clone(&grown.0);
+            return Ok(Some(grown));
         }
         Ok(None)
     }
@@ -736,7 +722,7 @@ impl DisplayPresenter {
     fn enqueue_publish_job(
         &self,
         cb: CommandBuffer,
-        claimed_slot: Option<Arc<ReadbackSlot>>,
+        claimed_slot: Option<SlotBusyGuard>,
         req: &PresentIosurfaceReq,
         copy_rect: [u32; 4],
         shm_copy_full: bool,
@@ -748,7 +734,6 @@ impl DisplayPresenter {
         let (lock, cond) = &**sync;
         let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if q.shutdown {
-            slot.busy.store(false, Ordering::Release);
             return false;
         }
         q.jobs.push_back(PublishJob {
@@ -780,7 +765,10 @@ impl Drop for DisplayPresenter {
 /// Namespace key `(client_scope, display_id)` isolating displays across devices and screens.
 pub type DisplayRouteKey = (u64, u32);
 
+#[derive(Default)]
 struct DisplayRouteSlot {
+    // The reservation identity also identifies this generation of the route.
+    init: Arc<Mutex<()>>,
     signal: DmaBufSignal,
     presenter: Option<Arc<Mutex<DisplayPresenter>>>,
 }
@@ -836,6 +824,7 @@ impl DisplayRouter {
         routes.insert(
             (0, 0),
             DisplayRouteSlot {
+                init: Arc::default(),
                 signal: primary_sig,
                 presenter: Some(primary_presenter),
             },
@@ -892,18 +881,7 @@ impl DisplayRouter {
     #[must_use]
     pub fn signal_for(&self, client_scope: u64, display_id: u32) -> DmaBufSignal {
         let mut guard = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = guard
-            .entry((client_scope, display_id))
-            .or_insert_with(|| DisplayRouteSlot {
-                signal: Arc::new((
-                    Mutex::new(LatestDmaBufState {
-                        latest: None,
-                        shutdown: false,
-                    }),
-                    Condvar::new(),
-                )),
-                presenter: None,
-            });
+        let slot = guard.entry((client_scope, display_id)).or_default();
         Arc::clone(&slot.signal)
     }
 
@@ -916,16 +894,45 @@ impl DisplayRouter {
         client_scope: u64,
         display_id: u32,
     ) -> Result<Arc<Mutex<DisplayPresenter>>, String> {
-        let sig = self.signal_for(client_scope, display_id);
+        let key = (client_scope, display_id);
+        let init = {
+            let mut routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+            let slot = routes.entry(key).or_default();
+            if let Some(existing) = &slot.presenter {
+                return Ok(Arc::clone(existing));
+            }
+            Arc::clone(&slot.init)
+        };
+        let _reservation = init.lock().unwrap_or_else(PoisonError::into_inner);
         {
-            let guard = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(existing) = guard
-                .get(&(client_scope, display_id))
-                .and_then(|s| s.presenter.as_ref())
-            {
+            let routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+            let slot = routes
+                .get(&key)
+                .filter(|slot| Arc::ptr_eq(&slot.init, &init))
+                .ok_or_else(|| "display route retired before initialization".to_owned())?;
+            if let Some(existing) = &slot.presenter {
                 return Ok(Arc::clone(existing));
             }
         }
+        // Build against a private signal. Only the installed presenter can
+        // shut down the signal that belongs to this generation's waiters.
+        let mut presenter = self.create_presenter(client_scope, display_id)?;
+        let mut routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = routes
+            .get_mut(&key)
+            .filter(|slot| Arc::ptr_eq(&slot.init, &init))
+            .ok_or_else(|| "display route retired during initialization".to_owned())?;
+        presenter.latest_dmabuf = Arc::clone(&slot.signal);
+        let installed = Arc::new(Mutex::new(presenter));
+        slot.presenter = Some(Arc::clone(&installed));
+        Ok(installed)
+    }
+
+    fn create_presenter(
+        &self,
+        client_scope: u64,
+        display_id: u32,
+    ) -> Result<DisplayPresenter, String> {
         let custom_target = self
             .scope_targets
             .lock()
@@ -943,27 +950,7 @@ impl DisplayRouter {
                 display_id,
             ),
         };
-        let created = Arc::new(Mutex::new(DisplayPresenter::new_with_signal(
-            self.device.clone(),
-            shm,
-            sock,
-            sig,
-        )?));
-        let mut guard = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = guard
-            .entry((client_scope, display_id))
-            .or_insert_with(|| DisplayRouteSlot {
-                signal: created
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .dmabuf_signal(),
-                presenter: None,
-            });
-        if let Some(winner) = slot.presenter.as_ref() {
-            return Ok(Arc::clone(winner));
-        }
-        slot.presenter = Some(Arc::clone(&created));
-        Ok(created)
+        DisplayPresenter::new(self.device.clone(), shm, sock)
     }
 
     /// Shut down all routed display presenters cleanly.
@@ -974,6 +961,7 @@ impl DisplayRouter {
             for slot in guard.values_mut() {
                 retire_route_slot(slot, &mut list);
             }
+            guard.clear();
             list
         };
         for p in presenters {
@@ -1038,6 +1026,9 @@ pub fn export_presented_dmabuf_since(
                 .unwrap_or_else(PoisonError::into_inner);
             guard = next_guard;
         }
+    }
+    if guard.shutdown {
+        return Err("display route retired".to_owned());
     }
     let Some(info) = guard.latest.as_ref() else {
         return Ok((None, [0u8; DMABUF_DESC_LEN]));
@@ -1158,6 +1149,22 @@ fn validate_identity_rect(
     Ok(())
 }
 
+fn encode_dirty_rect(
+    blit: &mut BlitCommandEncoder,
+    src_tex: &Texture,
+    dst: &Texture,
+    req: &PresentIosurfaceReq,
+) -> Result<(), String> {
+    let dirty_place = TexturePlace {
+        slice: 0,
+        level: 0,
+        origin: [req.rect0[0], req.rect0[1], 0],
+    };
+    let dirty_size = [req.rect0[2], req.rect0[3], 1];
+    blit.copy_from_texture(src_tex, dirty_place, dirty_size, dst, dirty_place)
+        .map_err(|e| format!("display copy_from_texture failed: {e}"))
+}
+
 fn copy_canvas_to_shm(
     blit: &mut BlitCommandEncoder,
     canvas_tex: &Texture,
@@ -1245,7 +1252,9 @@ fn run_publisher_loop(
     shm_path: &Path,
     display_socket: Option<PathBuf>,
     sync: &Arc<(Mutex<PublisherQueue>, Condvar)>,
+    dirty: &AtomicBool,
 ) {
+    let mut diagnostics = 0_u32;
     let mut state = PublisherState {
         shm_path: shm_path.to_path_buf(),
         display_socket,
@@ -1271,7 +1280,12 @@ fn run_publisher_loop(
             };
             next
         };
-        process_publish_job(&mut state, &job);
+        if let Err(err) = process_publish_job(&mut state, &job, &mut diagnostics) {
+            // Already queued partials must never build on a frame with missing damage.
+            state.last_slot = None;
+            dirty.store(true, Ordering::Release);
+            log_publisher_error(&mut diagnostics, job.seq, &err);
+        }
     }
 }
 
@@ -1433,24 +1447,40 @@ fn publish_job_bytes(
     Some((slot_idx, copied))
 }
 
-fn process_publish_job(state: &mut PublisherState, job: &PublishJob) {
-    let _busy_guard = SlotBusyGuard(Arc::clone(&job.slot));
-    if wait_verify_cb(&job.cb).is_err() {
-        return;
+fn log_publisher_error(count: &mut u32, seq: u64, err: &str) {
+    const MAX_DIAGNOSTICS: u32 = 8;
+    if *count < MAX_DIAGNOSTICS {
+        *count += 1;
+        drop(writeln!(
+            std::io::stderr(),
+            "display publication {seq}: {err:.512}"
+        ));
     }
-    let Some(src_ptr) = job.slot.buffer.contents() else {
-        return;
-    };
-    let frame_size_u64 = u64::from(job.stride).saturating_mul(u64::from(job.height));
-    let Ok(frame_size) = usize::try_from(frame_size_u64) else {
-        return;
-    };
-    if ensure_publisher_ring(state, frame_size).is_err() {
-        return;
+}
+
+fn process_publish_job(
+    state: &mut PublisherState,
+    job: &PublishJob,
+    diagnostics: &mut u32,
+) -> Result<(), String> {
+    wait_verify_cb(&job.cb)?;
+    let src_ptr = job
+        .slot
+        .0
+        .buffer
+        .contents()
+        .ok_or_else(|| "missing readback buffer mapping".to_owned())?;
+    let frame_size_u64 = u64::from(job.stride) * u64::from(job.height);
+    let frame_size =
+        usize::try_from(frame_size_u64).map_err(|_| "frame size overflow".to_owned())?;
+    ensure_publisher_ring(state, frame_size)?;
+    let (slot_idx, _) = publish_job_bytes(state, job, src_ptr.as_ptr(), frame_size)
+        .ok_or_else(|| "missing SHM seed for partial frame".to_owned())?;
+    // Doorbell failure does not invalidate an already published ring header.
+    if let Err(err) = send_xssf_v2_doorbell(state, job, slot_idx, frame_size_u64) {
+        log_publisher_error(diagnostics, job.seq, &format!("doorbell failed: {err}"));
     }
-    if let Some((slot_idx, _copied)) = publish_job_bytes(state, job, src_ptr.as_ptr(), frame_size) {
-        send_xssf_v2_doorbell(state, job, slot_idx, frame_size_u64);
-    }
+    Ok(())
 }
 
 fn copy_dirty_rows_to_slot(
@@ -1583,14 +1613,45 @@ fn publish_ring_header(ring: &ShmRingMap, slot_idx: usize, job: &PublishJob, fra
     seq_atomic.store(job.seq, Ordering::Release);
 }
 
+// A blocking connect can also stall indefinitely when the listener backlog fills.
+fn connect_doorbell(path: &Path) -> std::io::Result<UnixStream> {
+    let bytes = path.as_os_str().as_bytes();
+    let mut addr = libc::sockaddr_un {
+        sun_family: libc::sa_family_t::try_from(libc::AF_UNIX)
+            .map_err(|_| std::io::ErrorKind::InvalidInput)?,
+        sun_path: [0; 108],
+    };
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= addr.sun_path.len() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    for (dst, byte) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = libc::c_char::from_le_bytes([*byte]);
+    }
+    let flags = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+    // SAFETY: AF_UNIX stream socket with valid Linux flags and default protocol.
+    let raw = unsafe { libc::socket(libc::AF_UNIX, flags, 0) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: socket just returned a uniquely owned nonnegative descriptor.
+    let stream = unsafe { UnixStream::from_raw_fd(raw) };
+    let len = libc::socklen_t::try_from(size_of_val(&addr))
+        .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    // SAFETY: addr is an initialized sockaddr_un with a terminated path and valid length.
+    if unsafe { libc::connect(raw, (&raw const addr).cast(), len) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(stream)
+}
+
 fn send_xssf_v2_doorbell(
     state: &mut PublisherState,
     job: &PublishJob,
     slot_idx: usize,
     frame_size: u64,
-) {
+) -> std::io::Result<()> {
     let Some(sock_path) = &state.display_socket else {
-        return;
+        return Ok(());
     };
     let slot_u32 = u32::try_from(slot_idx).unwrap_or(0) & 0xff;
     let disp_u16 = job.display_id & 0xffff;
@@ -1612,23 +1673,58 @@ fn send_xssf_v2_doorbell(
     hdr[36..40].copy_from_slice(&job.pixel_format.to_le_bytes());
     hdr[40..48].copy_from_slice(&frame_size.to_le_bytes());
 
-    for _attempt in 0..2 {
-        if state.display_stream.is_none() {
-            state.display_stream = UnixStream::connect(sock_path).ok();
-        }
-        let Some(stream) = state.display_stream.as_mut() else {
-            return;
-        };
-        if stream.write_all(&hdr).is_ok() {
-            return;
-        }
-        state.display_stream = None;
+    write_doorbell(&mut state.display_stream, sock_path, &hdr)
+}
+
+fn write_doorbell(
+    connected: &mut Option<UnixStream>,
+    path: &Path,
+    hdr: &[u8; XSIM_FRAME_HEADER_SIZE],
+) -> std::io::Result<()> {
+    if let Some(stream) = connected.as_mut()
+        && stream.write_all(hdr).is_ok()
+    {
+        return Ok(());
     }
+    // Never resume a partial header on a new connection.
+    *connected = None;
+    let mut stream = connect_doorbell(path)?;
+    stream.write_all(hdr)?;
+    *connected = Some(stream);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_doorbell_socket_reconnects_with_a_complete_header() {
+        use std::io::Read;
+        let path = PathBuf::from(format!("/tmp/xsim-doorbell-{}.sock", std::process::id()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut blocked = connect_doorbell(&path).unwrap();
+        let (_stalled, _) = listener.accept().unwrap();
+        let data = [0; XSIM_FRAME_HEADER_SIZE];
+        let mut full = false;
+        for _ in 0..65536 {
+            if let Err(err) = blocked.write_all(&data) {
+                assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+                full = true;
+                break;
+            }
+        }
+        assert!(full);
+        let mut connected = Some(blocked);
+        let hdr = [7; XSIM_FRAME_HEADER_SIZE];
+        write_doorbell(&mut connected, &path, &hdr).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (mut receiver, _) = listener.accept().unwrap();
+        let mut buf = [0; XSIM_FRAME_HEADER_SIZE];
+        receiver.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, hdr);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn dmabuf_signal_skips_duplicate_seq_and_wakes_on_publish() {
@@ -1707,6 +1803,207 @@ mod tests {
         tex
     }
 
+    fn frame(seq: u64) -> PresentIosurfaceReq {
+        PresentIosurfaceReq {
+            seq,
+            flags: 0,
+            pixel_format: XSIM_FRAME_BGRA,
+            width: 4,
+            height: 4,
+            stride: 16,
+            rect0: [0, 0, 4, 4],
+            display_id: 0,
+        }
+    }
+
+    // The wire timeout bounds a single poll, not the GPU's completion latency.
+    fn wait_for_publication(signal: &DmaBufSignal, seq: u64) -> [u8; DMABUF_DESC_LEN] {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, desc) = export_presented_dmabuf_since(signal, seq - 1, 200).unwrap();
+            let observed = u64::from_le_bytes(desc[..8].try_into().unwrap());
+            if observed >= seq {
+                return desc;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "frame {seq} missing after {observed}"
+            );
+        }
+    }
+
+    fn wait_for_slots(p: &DisplayPresenter) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(p.readback_slots.len(), READBACK_SLOT_COUNT);
+        while p
+            .readback_slots
+            .iter()
+            .any(|s| s.busy.load(Ordering::Acquire))
+        {
+            assert!(Instant::now() < deadline, "readback slot was not released");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn verify_pixels(path: &Path, seq: u64, first: u8) {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[24..32], &seq.to_le_bytes());
+        let idx = usize::try_from(seq).unwrap() % XSIM_FRAME_SHM_SLOTS;
+        let offset = XSIM_FRAME_SHM_HEADER_SIZE + idx * XSIM_FRAME_SHM_SLOT_ALIGN;
+        assert_eq!(&bytes[offset..offset + 4], &[first; 4]);
+        assert_eq!(&bytes[offset + 4..offset + 64], &[0xaa; 60]);
+    }
+
+    fn check_submit_failure(
+        p: &mut DisplayPresenter,
+        src: &Texture,
+        overlay: &Texture,
+        fault: PresentFault,
+        seq: u64,
+    ) {
+        let path = p.shm_path.clone().unwrap();
+        let active = p.active_canvas;
+        let id = p.active_canvas_ref().unwrap().canvas_id;
+        let original = Arc::clone(&p.readback_slots[0]);
+        p.fault = Some(fault);
+        let mut req = frame(seq);
+        if fault == PresentFault::Grow {
+            req.stride *= 2;
+        }
+        for _ in 0..3 {
+            let err = p.present_iosurface(src, &req).unwrap_err();
+            assert!(err.contains("injected"), "{err}");
+            assert!(p.shm_dirty_full.load(Ordering::Acquire));
+            assert_eq!(active, p.active_canvas);
+            assert_eq!(id, p.active_canvas_ref().unwrap().canvas_id);
+            assert!(Arc::ptr_eq(&original, &p.readback_slots[0]));
+            wait_for_slots(p);
+        }
+        p.fault = None;
+        assert!(p.present_iosurface(src, &frame(seq)).unwrap().shm_queued);
+        assert_ne!(active, p.active_canvas);
+        wait_for_slots(p);
+        verify_pixels(&path, seq, 0xaa);
+        let partial = PresentIosurfaceReq {
+            rect0: [0, 0, 1, 1],
+            ..frame(seq + 1)
+        };
+        let stats = p.present_iosurface(overlay, &partial).unwrap();
+        assert!(stats.shm_queued);
+        assert_eq!(stats.rect_bytes, 4);
+        wait_for_slots(p);
+        verify_pixels(&path, seq + 1, 0xbb);
+    }
+
+    #[test]
+    fn repeated_failures_preserve_slots_and_restore_full_then_partial_pixels() {
+        let _guard = crate::backend::LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut host = crate::backend::VulkanHost::open(
+            None,
+            crate::config::BackendPreference::Lavapipe,
+            4,
+            None,
+            None,
+        )
+        .unwrap();
+        let src = create_test_tex(&mut host);
+        let overlay = create_test_tex(&mut host);
+        overlay
+            .replace_region(
+                metal2vulkan_runtime::Region {
+                    origin: [0, 0, 0],
+                    size: [4, 4, 1],
+                },
+                0,
+                0,
+                metal2vulkan_runtime::HostBytes::from([0xbb; 64].as_slice()),
+                16,
+                64,
+            )
+            .unwrap();
+        let dir = PathBuf::from(format!("/tmp/xsim-present-failure-{}", std::process::id()));
+        let path = dir.join("frames.shm");
+        let mut p =
+            DisplayPresenter::new(host.test_device().clone(), Some(path.clone()), None).unwrap();
+        assert!(p.present_iosurface(&src, &frame(1)).unwrap().shm_queued);
+        wait_for_slots(&p);
+        check_submit_failure(&mut p, &src, &overlay, PresentFault::Grow, 2);
+        check_submit_failure(&mut p, &src, &overlay, PresentFault::Encode, 4);
+        check_submit_failure(&mut p, &src, &overlay, PresentFault::Commit, 6);
+
+        // Force the real publisher's open to fail three times, then recover
+        // with a partial request that must read the full persistent canvas.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        for seq in 8..=10 {
+            assert!(p.present_iosurface(&src, &frame(seq)).unwrap().shm_queued);
+            wait_for_slots(&p);
+            assert!(p.shm_dirty_full.load(Ordering::Acquire));
+        }
+        std::fs::remove_dir(&path).unwrap();
+        let partial = |seq| PresentIosurfaceReq {
+            rect0: [0, 0, 1, 1],
+            ..frame(seq)
+        };
+        let stats = p.present_iosurface(&overlay, &partial(11)).unwrap();
+        assert_eq!(stats.rect_bytes, 64);
+        wait_for_slots(&p);
+        verify_pixels(&path, 11, 0xbb);
+        let stats = p.present_iosurface(&src, &partial(12)).unwrap();
+        assert_eq!(stats.rect_bytes, 4);
+        wait_for_slots(&p);
+        verify_pixels(&path, 12, 0xaa);
+        p.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(host.shutdown());
+    }
+
+    #[test]
+    fn simultaneous_route_initializers_share_a_live_signal() {
+        let _guard = crate::backend::LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut host = crate::backend::VulkanHost::open(
+            None,
+            crate::config::BackendPreference::Lavapipe,
+            4,
+            None,
+            None,
+        )
+        .unwrap();
+        let device = host.test_device().clone();
+        let primary = DisplayPresenter::new(device.clone(), None, None).unwrap();
+        let routes = DisplayRouter::new(device, None, None, Arc::new(Mutex::new(primary)));
+        let signal = routes.signal_for(5, 1);
+        let start = std::sync::Barrier::new(2);
+        let init = || {
+            start.wait();
+            routes.presenter_for(5, 1).unwrap()
+        };
+        let (a, b) = thread::scope(|scope| {
+            let first = scope.spawn(init);
+            let second = init();
+            (first.join().unwrap(), second)
+        });
+        assert!(Arc::ptr_eq(&a, &b));
+        let src = create_test_tex(&mut host);
+        a.lock()
+            .unwrap()
+            .present_iosurface(&src, &frame(1))
+            .unwrap();
+        let desc = wait_for_publication(&signal, 1);
+        assert_eq!(&desc[..8], &1_u64.to_le_bytes());
+        routes.unregister_scope_target(5);
+        assert!(export_presented_dmabuf_since(&signal, 0, 0).is_err());
+        let next = routes.signal_for(5, 1);
+        assert!(!Arc::ptr_eq(&signal, &next));
+        assert!(!next.0.lock().unwrap().shutdown);
+        routes.shutdown_all();
+        assert!(host.shutdown());
+    }
+
     #[test]
     fn double_buffered_canvas_flips_on_full_and_keeps_slot_on_partial() {
         let _guard = crate::backend::LIVE_VULKAN_LOCK
@@ -1744,8 +2041,7 @@ mod tests {
                 .expect("present");
             assert_eq!(stats.is_full, want_full);
             assert_eq!(p.active_canvas, want_slot);
-            let (_, dmabuf) =
-                export_presented_dmabuf_since(&p.dmabuf_signal(), seq - 1, 200).expect("export");
+            let dmabuf = wait_for_publication(&p.dmabuf_signal(), seq);
             let id = p.active_canvas_ref().unwrap().canvas_id;
             assert_ne!(id, 0);
             assert_eq!(dmabuf.get(56..64), Some(id.to_le_bytes().as_slice()));
@@ -1808,8 +2104,7 @@ mod tests {
             gate.commit().unwrap();
             assert_eq!(before, [0; DMABUF_DESC_LEN]);
             assert!(next_id > first_id && first_id > 0);
-            let (_, after) =
-                export_presented_dmabuf_since(&presenter.dmabuf_signal(), 7, 200).unwrap();
+            let after = wait_for_publication(&presenter.dmabuf_signal(), 8);
             assert_eq!(&after[..8], &8_u64.to_le_bytes());
             assert_eq!(&after[56..], &next_id.to_le_bytes());
             assert!(presenter.present_iosurface(&src, &req).is_err());
@@ -1844,7 +2139,7 @@ mod tests {
         let cb = queue.command_buffer().expect("cb");
         let job = PublishJob {
             cb,
-            slot: Arc::clone(slot),
+            slot: SlotBusyGuard(Arc::clone(slot)),
             seq,
             width: w,
             height: h,

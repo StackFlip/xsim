@@ -82,6 +82,15 @@ pub struct DmaBufHandle {
     pub ino: u64,
 }
 
+/// A newer frame can be observable even when the producer uses a private canvas.
+#[derive(Debug)]
+pub(crate) enum WaitNext {
+    Timeout,
+    NoExport { seq: u64, stream_id: u64 },
+    Disconnected,
+    Frame(DmaBufHandle),
+}
+
 /// Persistent lazy `gpud.sock` client polling presented `dma-buf` FDs via `SCM_RIGHTS`.
 #[derive(Debug)]
 pub struct DmaBufClient {
@@ -132,7 +141,7 @@ impl DmaBufClient {
     /// # Errors
     /// Returns an error string on protocol corruption or `fstat` failure on a live descriptor.
     pub fn poll_latest(&mut self, min_after_seq: u64) -> Result<Option<DmaBufHandle>, String> {
-        self.request_dmabuf(min_after_seq, 0, 0)
+        self.wait_next_display(min_after_seq, 0, 0)
     }
 
     /// Wait up to `wait_ms` (clamped at 200 ms) for display `0` frame newer than `min_after_seq`.
@@ -157,19 +166,23 @@ impl DmaBufClient {
         wait_ms: u64,
         display_id: u32,
     ) -> Result<Option<DmaBufHandle>, String> {
-        self.request_dmabuf(min_after_seq, wait_ms.min(200), display_id)
+        match self.wait_outcome(min_after_seq, wait_ms, display_id)? {
+            WaitNext::Frame(handle) => Ok(Some(handle)),
+            _ => Ok(None),
+        }
     }
 
-    fn request_dmabuf(
+    pub(crate) fn wait_outcome(
         &mut self,
         min_after_seq: u64,
         wait_ms: u64,
         display_id: u32,
-    ) -> Result<Option<DmaBufHandle>, String> {
+    ) -> Result<WaitNext, String> {
+        let wait_ms = wait_ms.min(200);
         let client_scope = self.client_scope;
         let stream_id = self.stream_id(display_id)?;
         let Some(stream) = self.ensure_connected() else {
-            return Ok(None);
+            return Ok(WaitNext::Disconnected);
         };
         let mut req = [0_u8; REQ_SIZE];
         req[0..4].copy_from_slice(&XSIM_MVH_MAGIC.to_le_bytes());
@@ -181,15 +194,20 @@ impl DmaBufClient {
         if stream.write_all(&req).is_err() {
             self.stream = None;
             self.route = None;
-            return Ok(None);
+            return Ok(WaitNext::Disconnected);
         }
         let Ok((resp_hdr, opt_fd, payload_buf, payload_len)) = recv_mvh_resp(stream) else {
             self.stream = None;
             self.route = None;
-            return Ok(None);
+            return Ok(WaitNext::Disconnected);
         };
         let payload = payload_buf.get(..payload_len).unwrap_or_default();
-        handle_dmabuf_resp(&resp_hdr, opt_fd, payload, min_after_seq, stream_id)
+        let outcome = handle_dmabuf_resp(&resp_hdr, opt_fd, payload, min_after_seq, stream_id);
+        if matches!(outcome, Err(_) | Ok(WaitNext::Disconnected)) {
+            self.stream = None;
+            self.route = None;
+        }
+        outcome
     }
 
     fn stream_id(&mut self, display_id: u32) -> Result<u64, String> {
@@ -230,25 +248,41 @@ fn handle_dmabuf_resp(
     payload: &[u8],
     min_after_seq: u64,
     stream_id: u64,
-) -> Result<Option<DmaBufHandle>, String> {
+) -> Result<WaitNext, String> {
     let magic = le_u32(resp_hdr, 0)?;
     if magic != XSIM_MVH_MAGIC {
         return Err(format!("invalid gpud response magic 0x{magic:08x}"));
     }
     let status = le_u32(resp_hdr, 4)?;
     let flags = le_u32(resp_hdr, 24)?;
-    if status != 0 || payload.is_empty() {
-        return Ok(None);
+    if status != 0 {
+        return Ok(WaitNext::Disconnected);
+    }
+    if payload.is_empty() {
+        return Ok(WaitNext::Timeout);
     }
     let desc = DmaBufFrameDesc::decode(payload)?;
-    if desc.has_fd == 0 || (flags & FLAG_HAS_DMABUF_FD) == 0 || desc.seq <= min_after_seq {
-        return Ok(None);
+    if desc.seq < min_after_seq {
+        // A replacement route on the same socket restarted its sequence.
+        return Ok(WaitNext::Disconnected);
+    }
+    if desc.seq == min_after_seq {
+        return Ok(WaitNext::Timeout);
+    }
+    if desc.has_fd == 0 || (flags & FLAG_HAS_DMABUF_FD) == 0 {
+        return Ok(WaitNext::NoExport {
+            seq: desc.seq,
+            stream_id,
+        });
     }
     let Some(fd) = opt_fd else {
-        return Ok(None);
+        return Ok(WaitNext::NoExport {
+            seq: desc.seq,
+            stream_id,
+        });
     };
     let (dev, ino) = stat_fd_dev_ino(&fd)?;
-    Ok(Some(DmaBufHandle {
+    Ok(WaitNext::Frame(DmaBufHandle {
         stream_id,
         desc,
         fd,
@@ -504,15 +538,16 @@ mod tests {
 
         send_resp_with_fd_test(&server, &hdr, backing_owned.as_raw_fd(), &payload);
         let (got_hdr, got_fd, got_payload, got_len) = recv_mvh_resp(&mut client).unwrap();
-        let parsed = handle_dmabuf_resp(
+        let WaitNext::Frame(parsed) = handle_dmabuf_resp(
             &got_hdr,
             got_fd,
             got_payload.get(..got_len).unwrap_or_default(),
             5,
             42,
         )
-        .unwrap()
-        .unwrap();
+        .unwrap() else {
+            panic!("expected exported frame")
+        };
         assert_eq!(parsed.stream_id, 42);
         assert_eq!(parsed.desc.canvas_id, u64::MAX);
         assert_eq!(parsed.desc.seq, 9);
@@ -545,6 +580,24 @@ mod tests {
         drop(server);
         assert!(client.poll_latest(0).unwrap().is_none());
         assert_ne!(second, client.stream_id(0).unwrap());
+    }
+
+    #[test]
+    fn private_canvas_advances_wait_cursor_and_restart_disconnects() {
+        let mut hdr = [0; RESP_SIZE];
+        hdr[..4].copy_from_slice(&XSIM_MVH_MAGIC.to_le_bytes());
+        let mut payload = [0; DMABUF_DESC_LEN];
+        payload[..8].copy_from_slice(&9_u64.to_le_bytes());
+        let next = |cursor| handle_dmabuf_resp(&hdr, None, &payload, cursor, 7).unwrap();
+        assert!(matches!(
+            next(8),
+            WaitNext::NoExport {
+                seq: 9,
+                stream_id: 7
+            }
+        ));
+        assert!(matches!(next(9), WaitNext::Timeout));
+        assert!(matches!(next(10), WaitNext::Disconnected));
     }
 
     #[test]

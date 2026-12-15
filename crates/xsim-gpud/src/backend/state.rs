@@ -253,7 +253,9 @@ pub(crate) struct HostedFunction {
 }
 
 enum RenderPipelineSlotState {
-    Pending,
+    Pending {
+        retire_to: Option<Arc<Mutex<IndexPool>>>,
+    },
     Ready {
         state: RenderPipelineState,
         constexpr_sampler_indices: Vec<u32>,
@@ -275,7 +277,7 @@ impl AsyncRenderPipeline {
             counter.fetch_add(1, Ordering::Release);
         }
         Arc::new(Self {
-            inner: Mutex::new(RenderPipelineSlotState::Pending),
+            inner: Mutex::new(RenderPipelineSlotState::Pending { retire_to: None }),
             ready_state: OnceLock::new(),
             ready: Condvar::new(),
             pending_count,
@@ -294,7 +296,13 @@ impl AsyncRenderPipeline {
     pub(crate) fn resolve(&self, result: Result<(RenderPipelineState, Vec<u32>), String>) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = match result {
-            Ok((state, constexpr_sampler_indices)) => {
+            Ok((state, mut constexpr_sampler_indices)) => {
+                if let RenderPipelineSlotState::Pending {
+                    retire_to: Some(pool),
+                } = &*guard
+                {
+                    release_sampler_indices(pool, std::mem::take(&mut constexpr_sampler_indices));
+                }
                 self.ready_state.get_or_init(|| state.clone());
                 RenderPipelineSlotState::Ready {
                     state,
@@ -313,7 +321,7 @@ impl AsyncRenderPipeline {
             return false;
         }
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        matches!(*guard, RenderPipelineSlotState::Pending)
+        matches!(*guard, RenderPipelineSlotState::Pending { .. })
     }
 
     pub(crate) fn wait_ready(&self) -> Result<(), String> {
@@ -323,7 +331,7 @@ impl AsyncRenderPipeline {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             match &*guard {
-                RenderPipelineSlotState::Pending => {
+                RenderPipelineSlotState::Pending { .. } => {
                     guard = self
                         .ready
                         .wait(guard)
@@ -342,7 +350,7 @@ impl AsyncRenderPipeline {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             match &*guard {
-                RenderPipelineSlotState::Pending => {
+                RenderPipelineSlotState::Pending { .. } => {
                     guard = self
                         .ready
                         .wait(guard)
@@ -354,11 +362,27 @@ impl AsyncRenderPipeline {
         }
     }
 
+    /// Index pressure can reap a deleted pipeline while holding the host lock.
+    /// Hand unresolved indices to the compiler instead of waiting under that lock.
+    pub(crate) fn retire_without_wait(&self, pool: &Arc<Mutex<IndexPool>>) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *guard {
+            RenderPipelineSlotState::Pending { retire_to } => *retire_to = Some(Arc::clone(pool)),
+            RenderPipelineSlotState::Ready {
+                constexpr_sampler_indices,
+                ..
+            } => {
+                release_sampler_indices(pool, std::mem::take(constexpr_sampler_indices));
+            }
+            RenderPipelineSlotState::Failed(_) => {}
+        }
+    }
+
     pub(crate) fn wait_and_take_sampler_indices(&self) -> Vec<u32> {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             match &mut *guard {
-                RenderPipelineSlotState::Pending => {
+                RenderPipelineSlotState::Pending { .. } => {
                     guard = self
                         .ready
                         .wait(guard)
@@ -1253,10 +1277,13 @@ fn collect_entry_holders(entry: &SharedSurfaceEntry) -> Vec<(u64, u32)> {
 
 /// Wait for all command buffers in `pending` to finish without errors.
 pub(crate) fn wait_all_cbs(pending: &[CommandBuffer]) -> Result<(), String> {
+    // Releases cover the whole batch, including work after the first failed CB.
+    let mut result = Ok(());
     for cb in pending {
-        wait_verify_cb(cb)?;
+        let waited = wait_verify_cb(cb);
+        result = result.and(waited);
     }
-    Ok(())
+    result
 }
 
 pub(crate) fn wait_verify_cb(cb: &CommandBuffer) -> Result<(), String> {

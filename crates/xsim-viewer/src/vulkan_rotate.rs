@@ -1,4 +1,4 @@
-//! Pure `ash` Vulkan graphics pipeline and SPIR-V shaders for GPU-side 0°/90°/180°/270° rotation.
+//! Pure `ash` Vulkan graphics pipeline and SPIR-V shaders for GPU-side 0 deg/90 deg/180 deg/270 deg rotation.
 
 use ash::{Device, vk};
 
@@ -390,7 +390,7 @@ struct TargetFbSet {
     framebuffers: Vec<vk::Framebuffer>,
 }
 
-/// Persistent Vulkan graphics pipeline + descriptor pool rendering 0°/90°/180°/270° rotated quads.
+/// Persistent Vulkan graphics pipeline + descriptor pool rendering 0 deg/90 deg/180 deg/270 deg rotated quads.
 pub(crate) struct VulkanRotatePass {
     sampler: vk::Sampler,
     desc_set_layout: vk::DescriptorSetLayout,
@@ -483,8 +483,23 @@ impl VulkanRotatePass {
         Ok(())
     }
 
+    /// Format changes invalidate both caches, so resolve the framebuffer first.
+    pub(crate) fn prepare_views(
+        &mut self,
+        device: &Device,
+        target_format: vk::Format,
+        extent: vk::Extent2D,
+        images: &[vk::Image],
+        img_idx: usize,
+        source: (vk::Image, vk::Format),
+    ) -> Result<(vk::Framebuffer, vk::ImageView), String> {
+        let fb = self.ensure_framebuffer(device, target_format, extent, images, img_idx)?;
+        let view = self.ensure_source_view(device, source.0, source.1)?;
+        Ok((fb, view))
+    }
+
     /// Ensure cached `ImageView` for source `staging_img` matches `(src_img, src_fmt)`.
-    pub(crate) fn ensure_source_view(
+    fn ensure_source_view(
         &mut self,
         device: &Device,
         src_img: vk::Image,
@@ -505,7 +520,7 @@ impl VulkanRotatePass {
     }
 
     /// Ensure cached `Framebuffer` for `(target_format, extent, images[img_idx])`.
-    pub(crate) fn ensure_framebuffer(
+    fn ensure_framebuffer(
         &mut self,
         device: &Device,
         target_format: vk::Format,
@@ -1068,15 +1083,12 @@ mod tests {
         );
         let stage = create_test_buffer(&ctx, 256, vk::BufferUsageFlags::TRANSFER_SRC, &src_pixels);
         let mut pass = VulkanRotatePass::new(&ctx.device, fmt).expect("rotate pass");
-        let src_view = pass
-            .ensure_source_view(&ctx.device, src.image, fmt)
-            .expect("view");
         let extent = vk::Extent2D {
             width: dst_w,
             height: dst_h,
         };
-        let fb = pass
-            .ensure_framebuffer(&ctx.device, fmt, extent, &[dst.image], 0)
+        let (fb, src_view) = pass
+            .prepare_views(&ctx.device, fmt, extent, &[dst.image], 0, (src.image, fmt))
             .expect("fb");
         let rect = ViewportRect {
             x: 0,

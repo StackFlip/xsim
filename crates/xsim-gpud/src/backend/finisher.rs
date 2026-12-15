@@ -12,7 +12,12 @@ use metal2vulkan_runtime::ComputePipelineState;
 use super::state::AsyncRenderPipeline;
 use super::{PreparedRenderPipeline, VulkanHost};
 
+/// At most this many compiled states or render descriptors wait behind workers.
+const MAX_FINISH_JOBS: usize = 64;
+
 enum FinishJob {
+    #[cfg(test)]
+    Probe(Box<dyn FnOnce() + Send>),
     Compute(ComputePipelineState),
     CompileAndFinishRender {
         prep: Box<PreparedRenderPipeline>,
@@ -31,6 +36,7 @@ struct FinisherQueue {
 pub(crate) struct PipelineFinisher {
     queue: Arc<(Mutex<FinisherQueue>, Condvar)>,
     workers: Mutex<Vec<JoinHandle<()>>>,
+    trace_enabled: bool,
 }
 
 impl fmt::Debug for PipelineFinisher {
@@ -41,10 +47,18 @@ impl fmt::Debug for PipelineFinisher {
 
 impl PipelineFinisher {
     /// Spawn `4..=6` worker threads draining queued pipeline compile and finish jobs.
-    pub(crate) fn new(trace_enabled: bool) -> Self {
+    pub(crate) fn new(trace_enabled: bool) -> Result<Self, String> {
         let count = thread::available_parallelism()
             .map_or(4, usize::from)
             .clamp(4, 6);
+        Self::spawn_workers(trace_enabled, count, thread::Builder::spawn)
+    }
+
+    fn spawn_workers(
+        trace_enabled: bool,
+        count: usize,
+        mut spawn: impl FnMut(thread::Builder, Box<dyn FnOnce() + Send>) -> io::Result<JoinHandle<()>>,
+    ) -> Result<Self, String> {
         let queue = Arc::new((
             Mutex::new(FinisherQueue {
                 jobs: VecDeque::new(),
@@ -53,19 +67,26 @@ impl PipelineFinisher {
             Condvar::new(),
         ));
         let mut workers = Vec::with_capacity(count);
+        let mut last_error = None;
         for idx in 0..count {
             let worker_queue = Arc::clone(&queue);
-            if let Ok(handle) = thread::Builder::new()
-                .name(format!("xsim-gpud-pipe-{idx}"))
-                .spawn(move || worker_loop(&worker_queue, trace_enabled))
-            {
-                workers.push(handle);
+            let builder = thread::Builder::new().name(format!("xsim-gpud-pipe-{idx}"));
+            let work = Box::new(move || worker_loop(&worker_queue, trace_enabled));
+            match spawn(builder, work) {
+                Ok(handle) => workers.push(handle),
+                Err(err) => last_error = Some(err),
             }
         }
-        Self {
+        if workers.is_empty() {
+            return Err(format!(
+                "no pipeline finisher workers started: {last_error:?}"
+            ));
+        }
+        Ok(Self {
             queue,
             workers: Mutex::new(workers),
-        }
+            trace_enabled,
+        })
     }
 
     pub(crate) fn enqueue_compute(&self, state: ComputePipelineState) {
@@ -79,26 +100,28 @@ impl PipelineFinisher {
         process_ref: u64,
         ref_id: u32,
     ) {
-        let (lock, cvar) = &*self.queue;
-        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.shutdown {
-            drop(state);
-            slot.resolve(Err("pipeline finisher shutting down".to_owned()));
-            return;
-        }
-        state.jobs.push_back(FinishJob::CompileAndFinishRender {
+        self.enqueue(FinishJob::CompileAndFinishRender {
             prep: Box::new(prep),
             slot,
             process_ref,
             ref_id,
         });
-        cvar.notify_one();
     }
 
+    /// Called after releasing the host mutex. Saturation puts backpressure
+    /// on the requesting thread without blocking the other RPC clients.
     fn enqueue(&self, job: FinishJob) {
         let (lock, cvar) = &*self.queue;
         let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if !state.shutdown {
+        if state.shutdown {
+            drop(state);
+            if let FinishJob::CompileAndFinishRender { slot, .. } = job {
+                slot.resolve(Err("pipeline finisher shutting down".to_owned()));
+            }
+        } else if state.jobs.len() >= MAX_FINISH_JOBS {
+            drop(state);
+            run_finish_job(job, self.trace_enabled);
+        } else {
             state.jobs.push_back(job);
             cvar.notify_one();
         }
@@ -151,6 +174,8 @@ fn worker_loop(queue: &Arc<(Mutex<FinisherQueue>, Condvar)>, trace_enabled: bool
 
 fn run_finish_job(job: FinishJob, trace_enabled: bool) {
     match job {
+        #[cfg(test)]
+        FinishJob::Probe(run) => run(),
         FinishJob::Compute(state) => {
             finish_precompiled("compute", || state.finish_pipeline(), trace_enabled);
         }
@@ -262,5 +287,35 @@ fn write_log_line(is_stderr: bool, msg: &str) {
         let mut out = io::stdout().lock();
         let _ = writeln!(out, "{msg}");
         let _ = out.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflow_executes_immediately_with_queue_unlocked() {
+        let finisher =
+            PipelineFinisher::spawn_workers(false, 1, |builder, _| builder.spawn(|| {})).unwrap();
+        for _ in 0..MAX_FINISH_JOBS {
+            finisher.enqueue(FinishJob::Probe(Box::new(|| {})));
+        }
+        let queue = Arc::clone(&finisher.queue);
+        let (send, recv) = std::sync::mpsc::channel();
+        finisher.enqueue(FinishJob::Probe(Box::new(move || {
+            let guard = queue.0.try_lock().unwrap();
+            assert_eq!(guard.jobs.len(), MAX_FINISH_JOBS);
+            send.send(thread::current().id()).unwrap();
+        })));
+        assert_eq!(recv.try_recv().unwrap(), thread::current().id());
+    }
+
+    #[test]
+    fn all_failed_spawns_reject_initialization() {
+        let result = PipelineFinisher::spawn_workers(false, 4, |_, _| {
+            Err(io::Error::other("injected spawn failure"))
+        });
+        assert!(result.unwrap_err().contains("injected spawn failure"));
     }
 }

@@ -162,6 +162,13 @@ pub(crate) struct PendingSyncWriteback {
     pub(crate) prep_us: u64,
 }
 
+type EncodedSubmit = (
+    CommandBuffer,
+    crate::command_buffer::ExecutionReport,
+    u64,
+    u64,
+);
+
 pub(crate) enum SubmitStepOutcome {
     Done(SubmitResult, Vec<u32>),
     NeedSyncWriteback(PendingSyncWriteback),
@@ -548,7 +555,7 @@ impl VulkanHost {
             client_quotas: ClientQuotaLedger::new(quota),
             surfaces: Arc::new(Mutex::new(PresentedSurfaceRegistry::new())),
             displays,
-            finisher: Arc::new(PipelineFinisher::new(trace_enabled)),
+            finisher: Arc::new(PipelineFinisher::new(trace_enabled)?),
             device,
             instance,
             _texture_grant: texture_grant,
@@ -786,6 +793,13 @@ impl VulkanHost {
         }
     }
 
+    fn retire_for_index_pressure(&mut self, released: DeferredReleases) {
+        for pipeline in self.apply_deferred_releases_locked(released) {
+            pipeline.retire_without_wait(&self.sampler_indices);
+        }
+    }
+
+    #[cfg(test)]
     fn apply_deferred_releases_sync(&mut self, released: DeferredReleases) {
         let pending = self.apply_deferred_releases_locked(released);
         Self::drain_deferred_pipelines_unlocked(&self.sampler_indices, pending);
@@ -798,7 +812,7 @@ impl VulkanHost {
                 // Keep any already-completed indices collected before the failed CB.
             }
         }
-        self.apply_deferred_releases_sync(released);
+        self.retire_for_index_pressure(released);
     }
 
     fn drain_one_deferred_bucket(&mut self) -> bool {
@@ -812,11 +826,8 @@ impl VulkanHost {
         let Some((cbs, released)) = popped else {
             return false;
         };
-        if wait_all_cbs(&cbs).is_err() {
-            self.apply_deferred_releases_sync(released);
-            return true;
-        }
-        self.apply_deferred_releases_sync(released);
+        drop(wait_all_cbs(&cbs));
+        self.retire_for_index_pressure(released);
         true
     }
 
@@ -1861,10 +1872,6 @@ impl VulkanHost {
             released.merge(d);
             (buffer, cbs)
         };
-        if pending_cbs.is_empty() && !released.is_empty() {
-            self.apply_deferred_releases_sync(released);
-            released = DeferredReleases::default();
-        }
         Ok((pending_cbs, buffer, released))
     }
 
@@ -2044,7 +2051,8 @@ impl VulkanHost {
             u64::try_from(t_wait.elapsed().as_micros()).unwrap_or(u64::MAX)
         };
         self.apply_deferred_releases_sync(prep.deferred);
-        match self.encode_and_commit_submit(
+        let mut completed = DeferredReleases::default();
+        let outcome = self.encode_and_commit_submit(
             process_ref,
             queue_ref,
             segment_count,
@@ -2053,7 +2061,10 @@ impl VulkanHost {
             &prep.dirty_shmem,
             wait_us,
             prep.prep_us,
-        )? {
+            &mut completed,
+        );
+        self.apply_deferred_releases_sync(completed);
+        match outcome? {
             SubmitStepOutcome::Done(res, _) => Ok(res),
             SubmitStepOutcome::NeedSyncWriteback(wb) => {
                 let res = Self::wait_sync_writeback(&wb)?;
@@ -2190,39 +2201,34 @@ impl VulkanHost {
         dirty_shmem: &[DirtyShmemEntry],
         prior_wait_us: u64,
         prep_us: u64,
+        completed: &mut DeferredReleases,
     ) -> Result<SubmitStepOutcome, String> {
-        let mut reaped = DeferredReleases::default();
         let sync_res = {
             let proc = self
                 .processes
                 .get_mut(&process_ref)
                 .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-            proc.reap_completed_into(&mut reaped)?;
+            proc.reap_completed_into(completed)?;
             apply_dirty_shmem_and_encode(proc, queue_ref, segment_count, payload, dirty_shmem)?
         };
-        let leftover = self.apply_deferred_releases_locked(reaped);
-        Self::drain_deferred_pipelines_unlocked(&self.sampler_indices, leftover);
         self.commit_encoded_submit(
             process_ref,
             sync_res,
             async_shmem_writeback,
             prior_wait_us,
             prep_us,
+            completed,
         )
     }
 
     fn commit_encoded_submit(
         &mut self,
         process_ref: u64,
-        sync_res: (
-            CommandBuffer,
-            crate::command_buffer::ExecutionReport,
-            u64,
-            u64,
-        ),
+        sync_res: EncodedSubmit,
         async_shmem_writeback: bool,
         prior_wait_us: u64,
         prep_us: u64,
+        completed: &mut DeferredReleases,
     ) -> Result<SubmitStepOutcome, String> {
         let (cb, report, sync_in_us, encode_us) = sync_res;
         let proc = self
@@ -2268,7 +2274,7 @@ impl VulkanHost {
             deferred_pending_pipelines: Vec::new(),
             deferred_buffers: Vec::new(),
         };
-        let (mut res, overflow_deferred) = submit_pipelined(
+        let mut res = submit_pipelined(
             proc,
             self.max_in_flight
                 .min(self.client_quotas.config.in_flight_per_client)
@@ -2277,12 +2283,9 @@ impl VulkanHost {
             counts,
             dedup_tex,
             (sync_in_us, encode_us, prep_us),
+            completed,
         )?;
         res.wait_us = res.wait_us.saturating_add(prior_wait_us);
-        if !overflow_deferred.is_empty() {
-            let extra = self.apply_deferred_releases_locked(overflow_deferred);
-            Self::drain_deferred_pipelines_unlocked(&self.sampler_indices, extra);
-        }
         Ok(SubmitStepOutcome::Done(res, written_buf_tags))
     }
 
@@ -2754,10 +2757,6 @@ impl VulkanHost {
                 deferred.texture_indices.push(idx);
             }
         }
-        if pending_cbs.is_empty() && !deferred.is_empty() {
-            self.apply_deferred_releases_sync(deferred);
-            deferred = DeferredReleases::default();
-        }
         Ok(PreparedReplaceRegion {
             cmd,
             texture,
@@ -2859,7 +2858,9 @@ impl VulkanHost {
     ) -> Result<(u32, usize), String> {
         let pixels = slice_checked(cmd_bytes, 92, cmd_bytes.len(), "replace_region pixels")?;
         let prep = self.prepare_replace_region(process_ref, cmd_bytes, None)?;
-        Self::finish_replace_region(&prep, pixels)
+        let result = Self::finish_replace_region(&prep, pixels);
+        self.apply_deferred_releases_sync(prep.deferred);
+        result
     }
 
     /// Snapshot texture handle, read span, and pending work so readback can run lock-free.
@@ -2891,10 +2892,6 @@ impl VulkanHost {
             deferred.merge(d);
             (tex, read_len, cbs)
         };
-        if pending_cbs.is_empty() && !deferred.is_empty() {
-            self.apply_deferred_releases_sync(deferred);
-            deferred = DeferredReleases::default();
-        }
         Ok(PreparedGetBytes {
             cmd,
             texture,
@@ -2936,7 +2933,9 @@ impl VulkanHost {
         max_bytes: u64,
     ) -> Result<(u32, Vec<u8>), String> {
         let prep = self.prepare_get_bytes(process_ref, cmd_bytes, max_bytes)?;
-        Self::finish_get_bytes(&prep)
+        let result = Self::finish_get_bytes(&prep);
+        self.apply_deferred_releases_sync(prep.deferred);
+        result
     }
 
     /// Parse batched `OP_SYNC_BUFFERS_BATCH` entries and snapshot `in_flight` + `Buffer` handles.
@@ -3008,10 +3007,6 @@ impl VulkanHost {
             deferred.merge(d);
             (cbs, entries)
         };
-        if pending_cbs.is_empty() && !deferred.is_empty() {
-            self.apply_deferred_releases_sync(deferred);
-            deferred = DeferredReleases::default();
-        }
         Ok((pending_cbs, entries, deferred))
     }
 
@@ -3583,18 +3578,57 @@ fn try_alloc_sampler(sampler_indices: &Arc<Mutex<IndexPool>>) -> Result<u32, Str
         .alloc()
 }
 
+const MAX_AIR_ENTRIES: usize = 512;
+const MAX_AIR_IR_BYTES: usize = 64 * 1024 * 1024;
+
 struct CachedAirFunction {
     ir: Vec<u8>,
     function: Function,
     name: String,
     stage: FunctionStage,
+}
+
+struct AirEntry {
+    data: Arc<CachedAirFunction>,
     last_used: u64,
 }
 
 #[derive(Default)]
 struct AirFunctionCache {
     clock: u64,
-    entries: BTreeMap<(u64, u64), CachedAirFunction>,
+    entries: BTreeMap<(u64, u64), AirEntry>,
+    ir_bytes: usize,
+}
+
+impl AirFunctionCache {
+    fn remove(&mut self, key: (u64, u64)) {
+        if let Some(entry) = self.entries.remove(&key) {
+            self.ir_bytes -= entry.data.ir.len();
+        }
+    }
+
+    fn insert(&mut self, key: (u64, u64), data: Arc<CachedAirFunction>, budget: usize) {
+        let len = data.ir.len();
+        if len > budget {
+            return;
+        }
+        self.remove(key);
+        while self.entries.len() >= MAX_AIR_ENTRIES || self.ir_bytes > budget - len {
+            let Some((&oldest, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_used) else {
+                return;
+            };
+            self.remove(oldest);
+        }
+        self.ir_bytes += len;
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(
+            key,
+            AirEntry {
+                data,
+                last_used: self.clock,
+            },
+        );
+    }
 }
 
 fn air_function_cache() -> &'static Mutex<AirFunctionCache> {
@@ -3612,11 +3646,13 @@ fn lookup_cached_function(
     cache.clock = cache.clock.wrapping_add(1);
     let tick = cache.clock;
     let entry = cache.entries.get_mut(&ir_hash)?;
-    if entry.ir.len() != ir_bytes.len() || entry.ir.as_slice() != ir_bytes {
+    entry.last_used = tick;
+    let data = Arc::clone(&entry.data);
+    drop(cache);
+    if data.ir.as_slice() != ir_bytes {
         return None;
     }
-    entry.last_used = tick;
-    Some((entry.function.clone(), entry.name.clone(), entry.stage))
+    Some((data.function.clone(), data.name.clone(), data.stage))
 }
 
 fn insert_cached_function(
@@ -3626,28 +3662,16 @@ fn insert_cached_function(
     name: &str,
     stage: FunctionStage,
 ) {
-    const MAX_ENTRIES: usize = 512;
-    let mut cache = air_function_cache()
+    let data = Arc::new(CachedAirFunction {
+        ir: ir_bytes.to_vec(),
+        function: function.clone(),
+        name: name.to_owned(),
+        stage,
+    });
+    air_function_cache()
         .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if !cache.entries.contains_key(&ir_hash)
-        && cache.entries.len() >= MAX_ENTRIES
-        && let Some((&oldest_key, _)) = cache.entries.iter().min_by_key(|(_, e)| e.last_used)
-    {
-        cache.entries.remove(&oldest_key);
-    }
-    cache.clock = cache.clock.wrapping_add(1);
-    let tick = cache.clock;
-    cache.entries.insert(
-        ir_hash,
-        CachedAirFunction {
-            ir: ir_bytes.to_vec(),
-            function: function.clone(),
-            name: name.to_owned(),
-            stage,
-            last_used: tick,
-        },
-    );
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(ir_hash, data, MAX_AIR_IR_BYTES);
 }
 
 fn collect_proc_pending_pipelines(
@@ -3946,15 +3970,7 @@ fn apply_dirty_shmem_and_encode(
     segment_count: usize,
     payload: &[u8],
     dirty_shmem: &[DirtyShmemEntry],
-) -> Result<
-    (
-        CommandBuffer,
-        crate::command_buffer::ExecutionReport,
-        u64,
-        u64,
-    ),
-    String,
-> {
+) -> Result<EncodedSubmit, String> {
     let t_sync_in = Instant::now();
     for &(buf_ref, new_hash) in dirty_shmem {
         if let Some(hosted) = proc.buffers.get_mut(&buf_ref) {
@@ -3987,40 +4003,37 @@ fn submit_pipelined(
     counts: [usize; 4],
     gpu_written_textures: Vec<u32>,
     timings_us: (u64, u64, u64),
-) -> Result<(SubmitResult, DeferredReleases), String> {
+    completed: &mut DeferredReleases,
+) -> Result<SubmitResult, String> {
     let (sync_in_us, encode_us, prep_us) = timings_us;
     let gpu_written_buffers = submission.written_buffers.clone();
     proc.in_flight.push_back(submission);
     let mut wait_us = 0u64;
-    let mut overflow_deferred = DeferredReleases::default();
     if proc.in_flight.len() > max_in_flight {
         let t_wait = Instant::now();
         while proc.in_flight.len() > max_in_flight {
             if let Some(mut front) = proc.in_flight.pop_front() {
-                overflow_deferred.append_from(&mut front);
+                completed.append_from(&mut front);
                 wait_verify_cb(&front.cb)?;
             }
         }
         wait_us = u64::try_from(t_wait.elapsed().as_micros()).unwrap_or(u64::MAX);
     }
-    Ok((
-        SubmitResult {
-            status: 4,
-            error: 0,
-            passes: counts[0],
-            draws: counts[1],
-            blits: counts[2],
-            dispatches: counts[3],
-            gpu_written_buffers,
-            gpu_written_textures,
-            sync_in_us,
-            encode_us,
-            wait_us,
-            sync_out_us: 0,
-            prep_us,
-        },
-        overflow_deferred,
-    ))
+    Ok(SubmitResult {
+        status: 4,
+        error: 0,
+        passes: counts[0],
+        draws: counts[1],
+        blits: counts[2],
+        dispatches: counts[3],
+        gpu_written_buffers,
+        gpu_written_textures,
+        sync_in_us,
+        encode_us,
+        wait_us,
+        sync_out_us: 0,
+        prep_us,
+    })
 }
 
 fn dedup_refs(mut refs: Vec<u32>) -> Vec<u32> {

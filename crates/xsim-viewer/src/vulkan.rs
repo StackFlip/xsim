@@ -12,13 +12,13 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use serde::{Deserialize, Serialize};
 use winit::window::Window;
 
-use crate::ShmFrameMeta;
 use crate::config::{SwapchainPresentMode, ViewerBackend, ViewportRect};
 use crate::dmabuf::{DmaBufFrameDesc, DmaBufHandle};
 use crate::rotate::Rotation;
 use crate::shm::PixelFormat;
 use crate::toolbar::ToolbarStrip;
 use crate::vulkan_rotate::VulkanRotatePass;
+use crate::{ShmFrameMeta, ShmRingReader};
 
 const MAX_IN_FLIGHT: usize = 2;
 const BENCH_FRAME_W: u32 = 1170;
@@ -89,6 +89,26 @@ struct SwapchainBundle {
     present_mode: vk::PresentModeKHR,
     images: Vec<vk::Image>,
     render_finished: Vec<vk::Semaphore>,
+}
+
+impl SwapchainBundle {
+    fn rotation_views(
+        &self,
+        pass: &mut VulkanRotatePass,
+        device: &Device,
+        index: u32,
+        source: &StagingImage,
+    ) -> Result<(vk::Framebuffer, vk::ImageView), String> {
+        let idx = usize::try_from(index).map_err(|_| "swapchain index overflow".to_owned())?;
+        pass.prepare_views(
+            device,
+            self.format,
+            self.extent,
+            &self.images,
+            idx,
+            (source.image, source.format),
+        )
+    }
 }
 
 struct SyncAndPool {
@@ -585,38 +605,14 @@ impl VulkanWindowPresenter {
         Ok(())
     }
 
-    /// Upload shared-memory pixels with row stride preserved and blit into the swapchain.
-    ///
-    /// Returns `Ok(Some(rect))` on presentation, or `Ok(None)` if resized/minimized cleanly.
-    ///
-    /// # Errors
-    /// Returns an error string on Vulkan submission or staging allocation failures.
-    pub fn present_frame(
-        &mut self,
-        meta: ShmFrameMeta,
-        pixels: &[u8],
-        win_w: u32,
-        win_h: u32,
-        requested: SwapchainPresentMode,
-    ) -> Result<Option<ViewportRect>, String> {
-        self.present_frame_with_options(
-            meta,
-            pixels,
-            win_w,
-            win_h,
-            requested,
-            PresentOptions::default(),
-        )
-    }
-
     /// Upload a CPU/SHM frame, composite an optional top toolbar, and blit with rotation options.
     ///
     /// # Errors
     /// Returns an error string on Vulkan submission or staging allocation failures.
-    pub fn present_frame_with_options(
+    pub(crate) fn present_frame_with_options(
         &mut self,
         meta: ShmFrameMeta,
-        pixels: &[u8],
+        reader: &ShmRingReader,
         win_w: u32,
         win_h: u32,
         requested: SwapchainPresentMode,
@@ -629,7 +625,9 @@ impl VulkanWindowPresenter {
         let slot = self.frame_slot % MAX_IN_FLIGHT;
         let fence = slice_get(&self.in_flight, slot, "in_flight")?;
         wait_for_fence(&self.device, fence)?;
-        self.ensure_staging_for_slot(slot, meta, pixels)?;
+        if !self.ensure_staging_for_slot(slot, meta, reader)? {
+            return Ok(None);
+        }
         let (has_toolbar, upload_toolbar) = self.ensure_toolbar(opts.toolbar, opts.toolbar_gen)?;
         let Some(target) = self.acquire_swapchain_target(slot, fence, win_w, win_h, requested)?
         else {
@@ -689,8 +687,8 @@ impl VulkanWindowPresenter {
             target.target_w,
             target.target_h,
         );
+        let staging_buf = self.staging_bufs.get(slot).and_then(Option::as_ref);
         if rotation == Rotation::Portrait0 {
-            let staging_buf = self.staging_bufs.get(slot).and_then(Option::as_ref);
             return record_swapchain_blit(
                 &self.device,
                 target.cmd,
@@ -703,11 +701,7 @@ impl VulkanWindowPresenter {
                 tb_refs,
             );
         }
-        let sbuf = self
-            .staging_bufs
-            .get(slot)
-            .and_then(Option::as_ref)
-            .ok_or_else(|| "missing staging buffer".to_owned())?;
+        let sbuf = staging_buf.ok_or_else(|| "missing staging buffer".to_owned())?;
         let simg = self
             .staging_img
             .as_mut()
@@ -716,17 +710,8 @@ impl VulkanWindowPresenter {
             .swapchain
             .as_ref()
             .ok_or_else(|| "missing swapchain during rotated present".to_owned())?;
-        let src_view =
-            self.rotate_pass
-                .ensure_source_view(&self.device, simg.image, simg.format)?;
-        let idx = usize::try_from(target.img_index).unwrap_or(0);
-        let fb = self.rotate_pass.ensure_framebuffer(
-            &self.device,
-            bundle.format,
-            bundle.extent,
-            &bundle.images,
-            idx,
-        )?;
+        let (fb, src_view) =
+            bundle.rotation_views(&mut self.rotate_pass, &self.device, target.img_index, simg)?;
         begin_one_time_cmd(&self.device, target.cmd)?;
         upload_for_sampling_cmds(
             &self.device,
@@ -747,22 +732,6 @@ impl VulkanWindowPresenter {
         )?;
         finish_rotated_color_att(&self.device, target.cmd, target.target_img, tb_refs);
         end_cmd(&self.device, target.cmd)
-    }
-
-    /// Zero-copy import (or GPU buffer copy) of an exported `dma-buf` frame and swapchain blit.
-    ///
-    /// Returns `Ok(Some(rect))` on presentation, or `Ok(None)` if resized/minimized cleanly.
-    ///
-    /// # Errors
-    /// Returns an error string on unsupported geometry, `dma-buf` import failure, or Vulkan errors.
-    pub fn present_dmabuf(
-        &mut self,
-        handle: DmaBufHandle,
-        win_w: u32,
-        win_h: u32,
-        requested: SwapchainPresentMode,
-    ) -> Result<Option<ViewportRect>, String> {
-        self.present_dmabuf_with_options(handle, win_w, win_h, requested, PresentOptions::default())
     }
 
     /// Zero-copy `dma-buf` swapchain blit or GPU rotation shader pass and optional top toolbar composite.
@@ -873,17 +842,8 @@ impl VulkanWindowPresenter {
             .swapchain
             .as_ref()
             .ok_or_else(|| "missing swapchain during rotated present".to_owned())?;
-        let src_view =
-            self.rotate_pass
-                .ensure_source_view(&self.device, simg.image, simg.format)?;
-        let idx = usize::try_from(target.img_index).unwrap_or(0);
-        let fb = self.rotate_pass.ensure_framebuffer(
-            &self.device,
-            bundle.format,
-            bundle.extent,
-            &bundle.images,
-            idx,
-        )?;
+        let (fb, src_view) =
+            bundle.rotation_views(&mut self.rotate_pass, &self.device, target.img_index, simg)?;
         begin_one_time_cmd(&self.device, target.cmd)?;
         stage_dmabuf_for_sampling_cmds(&self.device, target.cmd, imported, simg, spec);
         self.rotate_pass.record_rotated_draw(
@@ -1039,19 +999,6 @@ impl VulkanWindowPresenter {
         Ok(())
     }
 
-    /// Present an empty black frame so newly mapped windows display before frame 1 arrives.
-    ///
-    /// # Errors
-    /// Returns an error string on Vulkan submission failures.
-    pub fn present_clear_black(
-        &mut self,
-        win_w: u32,
-        win_h: u32,
-        requested: SwapchainPresentMode,
-    ) -> Result<(), String> {
-        self.present_clear_with_options(win_w, win_h, requested, None, 0)
-    }
-
     fn ensure_toolbar(
         &mut self,
         toolbar: Option<&ToolbarStrip>,
@@ -1090,7 +1037,7 @@ impl VulkanWindowPresenter {
                 vk::BufferUsageFlags::TRANSFER_SRC,
             )?);
         }
-        if let Some(buf) = &self.toolbar_buf {
+        if let Some(buf) = &mut self.toolbar_buf {
             copy_slice_to_mapped(buf, &strip.pixels)?;
         }
         let need_img = self
@@ -1118,8 +1065,8 @@ impl VulkanWindowPresenter {
         &mut self,
         slot: usize,
         meta: ShmFrameMeta,
-        pixels: &[u8],
-    ) -> Result<(), String> {
+        reader: &ShmRingReader,
+    ) -> Result<bool, String> {
         let slot_buf = self
             .staging_bufs
             .get_mut(slot)
@@ -1139,13 +1086,17 @@ impl VulkanWindowPresenter {
                 vk::BufferUsageFlags::TRANSFER_SRC,
             )?);
         }
-        if let Some(buf) = slot_buf {
-            copy_slice_to_mapped(buf, pixels)?;
+        let buf = slot_buf
+            .as_mut()
+            .ok_or_else(|| "missing staging buffer".to_owned())?;
+        // The caller waited for this slot's fence. No image is acquired or
+        // fence reset until both SHM headers confirm the staged payload.
+        if !reader.read_into(meta, mapped_bytes_mut(buf, meta.payload_bytes)?)? {
+            return Ok(false);
         }
-
         let src_fmt = pixel_format_to_vk(meta.pixel_format);
         self.ensure_staging_image_only(meta.width, meta.height, src_fmt)?;
-        Ok(())
+        Ok(true)
     }
 
     fn ensure_staging_image_only(
@@ -1160,6 +1111,7 @@ impl VulkanWindowPresenter {
             .is_none_or(|img| img.width != width || img.height != height || img.format != format);
         if need_img {
             device_wait_idle(&self.device)?;
+            self.rotate_pass.invalidate_targets(&self.device);
             if let Some(old) = self.staging_img.take() {
                 destroy_staging_image(&self.device, &old);
             }
@@ -1304,7 +1256,7 @@ fn execute_bench_loop(
     frames: u32,
 ) -> Result<HeadlessBenchReport, String> {
     let (meta, src_pixels) = bench_inputs();
-    let staging_buf = create_staging_buffer(
+    let mut staging_buf = create_staging_buffer(
         instance,
         device,
         physical,
@@ -1340,7 +1292,7 @@ fn execute_bench_loop(
         queue,
         sync.cmds[0],
         sync.fences[0],
-        &staging_buf,
+        &mut staging_buf,
         &readback_buf,
         &mut staging_img,
         &target,
@@ -1383,7 +1335,7 @@ fn drive_bench_frames(
     queue: vk::Queue,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
-    staging_buf: &StagingBuffer,
+    staging_buf: &mut StagingBuffer,
     readback_buf: &StagingBuffer,
     staging_img: &mut StagingImage,
     target: &OffscreenTarget,
@@ -2091,18 +2043,18 @@ fn slice_get<T: Copy>(items: &[T], idx: usize, label: &str) -> Result<T, String>
         .ok_or_else(|| format!("{label} index {idx} out of bounds ({})", items.len()))
 }
 
-fn copy_slice_to_mapped(buf: &StagingBuffer, src: &[u8]) -> Result<(), String> {
-    if src.len() > buf.capacity {
-        return Err(format!(
-            "staging buffer overflow: {} > {}",
-            src.len(),
-            buf.capacity
-        ));
-    }
-    // SAFETY: `buf.mapped` points to persistently mapped host-coherent memory of at least `src.len()` bytes.
-    let dst = unsafe { std::slice::from_raw_parts_mut(buf.mapped.as_ptr(), src.len()) };
-    dst.copy_from_slice(src);
+fn copy_slice_to_mapped(buf: &mut StagingBuffer, src: &[u8]) -> Result<(), String> {
+    mapped_bytes_mut(buf, src.len())?.copy_from_slice(src);
     Ok(())
+}
+
+fn mapped_bytes_mut(buf: &mut StagingBuffer, len: usize) -> Result<&mut [u8], String> {
+    if len > buf.capacity {
+        return Err(format!("staging buffer overflow: {len} > {}", buf.capacity));
+    }
+    // SAFETY: The slot is idle, exclusively borrowed and persistently mapped
+    // for capacity bytes of host-coherent memory.
+    Ok(unsafe { std::slice::from_raw_parts_mut(buf.mapped.as_ptr(), len) })
 }
 
 fn read_first_pixel(buf: &StagingBuffer) -> Result<[u8; 4], String> {
@@ -3422,10 +3374,10 @@ pub(crate) mod test_helpers {
         usage: vk::BufferUsageFlags,
         init: &[u8],
     ) -> TestBuffer {
-        let sb = create_staging_buffer(&ctx.instance, &ctx.device, ctx.physical, size, usage)
+        let mut sb = create_staging_buffer(&ctx.instance, &ctx.device, ctx.physical, size, usage)
             .expect("create_staging_buffer");
         if !init.is_empty() {
-            copy_slice_to_mapped(&sb, init).expect("copy_slice_to_mapped");
+            copy_slice_to_mapped(&mut sb, init).expect("copy_slice_to_mapped");
         }
         TestBuffer {
             buffer: sb.buffer,
@@ -3594,14 +3546,14 @@ mod tests {
     ) -> Result<DmaBufHandle, String> {
         let device = ctx.device;
         let pixels = build_padded_test_frame(16, 16, 64, pixel);
-        let staging = create_staging_buffer(
+        let mut staging = create_staging_buffer(
             ctx.instance,
             device,
             ctx.selected.physical,
             pixels.len(),
             vk::BufferUsageFlags::TRANSFER_SRC,
         )?;
-        copy_slice_to_mapped(&staging, &pixels)?;
+        copy_slice_to_mapped(&mut staging, &pixels)?;
         let sync = create_sync_and_pool(device, ctx.selected.queue_family)?;
         begin_one_time_cmd(device, sync.cmds[0])?;
         let copy = vk::BufferCopy::default().size(u64::try_from(pixels.len()).unwrap_or(4096));
