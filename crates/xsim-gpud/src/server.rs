@@ -1302,20 +1302,24 @@ fn with_ready_transfer<T, R>(
     finish: impl FnOnce(&mut ProcessState, T) -> Result<R, String>,
 ) -> Result<(R, u64, Option<Instant>), String> {
     let mut lock_wait_us = 0;
-    for attempt in 0..=MAX_LOCKED_OP_RETRIES {
+    let mut attempt = 0_usize;
+    loop {
         let mut proc = lock_process(handle, t_req, &mut lock_wait_us)?;
         let (pending, snapshot) = prepare(&mut proc)?;
-        if pending.is_empty() {
-            let t_op = t_req.map(|_| Instant::now());
-            return Ok((finish(&mut proc, snapshot)?, lock_wait_us, t_op));
+        if !pending.is_empty() && attempt < MAX_LOCKED_OP_RETRIES {
+            drop(proc);
+            let _phase = phase("wait");
+            VulkanHost::drain_cbs(&pending)?;
+            attempt = attempt.saturating_add(1);
+            continue;
         }
-        drop(proc);
-        if attempt == MAX_LOCKED_OP_RETRIES {
-            break;
+        if !pending.is_empty() {
+            let _phase = phase("wait");
+            VulkanHost::drain_cbs(&pending)?;
         }
-        VulkanHost::drain_cbs(&pending)?;
+        let t_op = t_req.map(|_| Instant::now());
+        return Ok((finish(&mut proc, snapshot)?, lock_wait_us, t_op));
     }
-    Err("GPU transfer retry limit exceeded".to_owned())
 }
 
 fn sync_buffers_batch_locked(
@@ -1706,16 +1710,18 @@ fn execute_submit_phases(
         lock: 0,
     };
     let handle = host.process(process_ref)?;
-    for attempt in 0..=MAX_LOCKED_OP_RETRIES {
+    let mut attempt = 0_usize;
+    loop {
         let mut proc = lock_process(&handle, t_req, &mut acc.lock)?;
         let prep = host.prepare_submit(&mut proc, ref_bufs.as_deref(), seg_count, payload)?;
         if prep.needs_wait() {
-            drop(proc);
-            if attempt == MAX_LOCKED_OP_RETRIES {
-                break;
+            if attempt < MAX_LOCKED_OP_RETRIES {
+                drop(proc);
+                drain_submit_waits(&prep, t_req, &mut acc)?;
+                attempt = attempt.saturating_add(1);
+                continue;
             }
             drain_submit_waits(&prep, t_req, &mut acc)?;
-            continue;
         }
         let mut completed = DeferredReleases::default();
         let outcome = host.encode_and_commit_submit(
@@ -1743,7 +1749,6 @@ fn execute_submit_phases(
             }
         };
     }
-    Err("GPU submit retry limit exceeded".to_owned())
 }
 
 fn dispatch_submit_command_buffer(
@@ -3753,6 +3758,42 @@ mod tests {
         let err = dispatch_bind_device_endpoint(&handles, &bind_req, b"/tmp/a.sock\n").unwrap_err();
         assert!(err.contains("vulkan device lost"), "unexpected err: {err}");
         drop(handles);
+        assert!(Arc::try_unwrap(host).unwrap().shutdown());
+    }
+
+    #[test]
+    fn with_ready_transfer_drains_in_place_after_retry_limit() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let host = Arc::new(
+            VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None)
+                .expect("VulkanHost::open"),
+        );
+        let pref = host.new_process_with_scope(0).unwrap();
+        let handle = host.process(pref).unwrap();
+        let queue = host.test_device().new_command_queue(1).unwrap();
+        let cb = queue.command_buffer().unwrap();
+        cb.commit().unwrap();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let finish_calls = std::sync::atomic::AtomicUsize::new(0);
+        let res = with_ready_transfer(
+            &handle,
+            None,
+            |_| {
+                let count = attempts.fetch_add(1, Ordering::Relaxed) + 1;
+                Ok((vec![cb.clone()], count))
+            },
+            |_, snapshot| {
+                finish_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(snapshot)
+            },
+        );
+        assert_eq!(res.unwrap().0, MAX_LOCKED_OP_RETRIES + 1);
+        assert_eq!(attempts.load(Ordering::Relaxed), MAX_LOCKED_OP_RETRIES + 1);
+        assert_eq!(finish_calls.load(Ordering::Relaxed), 1);
+        assert!(host.release_process(pref));
+        drop((cb, queue, handle));
         assert!(Arc::try_unwrap(host).unwrap().shutdown());
     }
 }
