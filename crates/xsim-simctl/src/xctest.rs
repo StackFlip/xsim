@@ -89,7 +89,7 @@ pub enum XctestAction {
     Shard {
         devices_csv: String,
         xctestrun: PathBuf,
-        shards: usize,
+        shards: Option<usize>,
         suite_granularity: bool,
         json: bool,
     },
@@ -126,7 +126,7 @@ pub enum XctestAction {
         lcov_out: Option<PathBuf>,
         only_testing: Vec<String>,
         skip_testing: Vec<String>,
-        shards: usize,
+        shards: Option<usize>,
         coverage: bool,
         dry_run: bool,
         sdk_root: Option<PathBuf>,
@@ -410,7 +410,7 @@ fn parse_shard_count(raw: &str) -> Result<usize, SimctlParseError> {
 fn parse_xctest_shard(args: &[String]) -> Result<XctestAction, SimctlParseError> {
     let mut devices_csv: Option<String> = None;
     let mut xctestrun: Option<PathBuf> = None;
-    let mut shards = 2usize;
+    let mut shards = None;
     let mut suite_granularity = true;
     let mut json = false;
     let mut idx = 0usize;
@@ -423,7 +423,7 @@ fn parse_xctest_shard(args: &[String]) -> Result<XctestAction, SimctlParseError>
             }
             "--shards" => {
                 let raw = next_val(args, idx, "<shards>")?;
-                shards = parse_shard_count(raw)?;
+                shards = Some(parse_shard_count(raw)?);
                 idx += 1;
             }
             "--granularity" => {
@@ -642,7 +642,7 @@ struct RunCliBuilder {
     lcov_out: Option<PathBuf>,
     only_testing: Vec<String>,
     skip_testing: Vec<String>,
-    shards: usize,
+    shards: Option<usize>,
     coverage: bool,
     dry_run: bool,
     sdk_root: Option<PathBuf>,
@@ -651,10 +651,7 @@ struct RunCliBuilder {
 }
 
 fn parse_xctest_run(args: &[String]) -> Result<XctestAction, SimctlParseError> {
-    let mut b = RunCliBuilder {
-        shards: 1,
-        ..RunCliBuilder::default()
-    };
+    let mut b = RunCliBuilder::default();
     let mut idx = 0usize;
     while let Some(arg) = args.get(idx) {
         idx += step_run_flag(args, idx, arg, &mut b)?;
@@ -736,7 +733,7 @@ fn step_run_flag(
         }
         "--shards" => {
             let raw = next_val(args, idx, "<shards>")?;
-            b.shards = parse_shard_count(raw)?;
+            b.shards = Some(parse_shard_count(raw)?);
             Ok(2)
         }
         "--replace-dead" => {
@@ -925,7 +922,7 @@ fn exec_shard(
     ctx: &SimctlContext,
     devices_csv: &str,
     xctestrun: &Path,
-    shards: usize,
+    shards: Option<usize>,
     suite_granularity: bool,
     json: bool,
 ) -> SimctlOutcome {
@@ -1110,7 +1107,7 @@ fn exec_run(
     lcov_out: Option<&Path>,
     only_testing: &[String],
     skip_testing: &[String],
-    shards: usize,
+    shards: Option<usize>,
     coverage: bool,
     dry_run: bool,
     sdk_root: Option<&Path>,
@@ -1127,7 +1124,7 @@ fn exec_run(
         Err(outcome) => return outcome,
     };
     let cases = expand_plan_cases(&plan, only_testing, skip_testing);
-    udids.truncate(shards.min(cases.len().max(1)));
+    udids.truncate(shards.unwrap_or(udids.len()).min(cases.len().max(1)));
     let shard_plans = build_test_shards(&cases, &udids, false);
     let run_id = format!("run-{}-{}", std::process::id(), now_unix_ms());
     let leases = match acquire_xctest_shard_leases(&ctx.paths, &run_id, &udids, 60_000, "warm") {
@@ -3504,12 +3501,14 @@ pub fn plan_recovery_shards(
 fn resolve_shard_devices(
     ctx: &SimctlContext,
     selector: &str,
-    requested_shards: usize,
+    requested_shards: Option<usize>,
 ) -> Result<Vec<String>, SimctlOutcome> {
     if selector == "pool" {
         let mut all =
             pool_candidates(&ctx.paths, now_unix_ms()).map_err(|e| SimctlOutcome::err(1, e))?;
-        all.truncate(requested_shards);
+        if let Some(limit) = requested_shards {
+            all.truncate(limit);
+        }
         if all.is_empty() {
             return Err(SimctlOutcome::err(
                 EXIT_INVALID_DEVICE,
@@ -3526,6 +3525,9 @@ fn resolve_shard_devices(
         if !udids.contains(&dev.udid) {
             udids.push(dev.udid.clone());
         }
+    }
+    if let Some(limit) = requested_shards {
+        udids.truncate(limit);
     }
     if udids.is_empty() {
         return Err(SimctlOutcome::err(

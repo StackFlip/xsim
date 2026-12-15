@@ -361,27 +361,24 @@ fn lcov_merge_threshold_and_mixed_report_xcresult_junit_outputs() {
 }
 
 fn seed_pool_devices(ctx: &SimctlContext, d1: &str, d2: &str) {
-    let runtime = "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned();
-    let dtype = "com.apple.CoreSimulator.SimDeviceType.iPhone-16".to_owned();
+    seed_devices(ctx, &[d1, d2]);
+}
+
+fn seed_devices(ctx: &SimctlContext, ids: &[&str]) {
     let set = DeviceSet {
-        devices: vec![
-            StoredDevice {
-                udid: d1.to_owned(),
-                name: "PoolPhone1".to_owned(),
-                device_type_identifier: dtype.clone(),
-                runtime_identifier: runtime.clone(),
-                created_at_epoch_s: 1,
+        devices: ids
+            .iter()
+            .zip(1_u64..)
+            .map(|(&udid, number)| StoredDevice {
+                udid: udid.to_owned(),
+                name: format!("PoolPhone{number}"),
+                device_type_identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-16"
+                    .to_owned(),
+                runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned(),
+                created_at_epoch_s: number,
                 last_booted_at: None,
-            },
-            StoredDevice {
-                udid: d2.to_owned(),
-                name: "PoolPhone2".to_owned(),
-                device_type_identifier: dtype,
-                runtime_identifier: runtime,
-                created_at_epoch_s: 2,
-                last_booted_at: None,
-            },
-        ],
+            })
+            .collect(),
         ..DeviceSet::default()
     };
     assert!(save_device_set(&ctx.paths, &set).is_ok());
@@ -552,6 +549,80 @@ fn write_two_case_xctestrun(path: &Path) {
 </dict>
 </plist>"#;
     assert!(fs::write(path, xml).is_ok());
+}
+
+#[test]
+fn omitted_run_shards_use_available_devices_up_to_case_count() {
+    let root = fresh_temp_dir("default-shards");
+    let ctx = make_ctx(&root);
+    seed_devices(&ctx, &["D1", "D2", "D3"]);
+    let plan = root.join("plan.xctestrun");
+    write_two_case_xctestrun(&plan);
+    let run = |selector| {
+        let result = run_cmd(
+            &ctx,
+            &[
+                "xctest",
+                "run",
+                selector,
+                "--xctestrun",
+                plan.to_str().unwrap(),
+                "--dry-run",
+                "--json",
+            ],
+        );
+        assert_eq!(result.exit_code, EXIT_OK, "{}", result.stderr);
+        let data: Value = serde_json::from_str(&result.stdout).unwrap();
+        data["shards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|shard| shard["device_udid"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run("pool"), ["D1", "D2"]);
+    assert_eq!(run("D3,D3,D2,D1"), ["D3", "D2"]);
+    let leases =
+        acquire_xctest_shard_leases(&ctx.paths, "busy", &["D1".to_owned()], 60_000, "warm")
+            .unwrap();
+    assert_eq!(run("pool"), ["D2", "D3"]);
+    release_all_leases(&ctx.paths, &leases);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn shard_caps_deduplicated_devices_only_when_requested() {
+    let root = fresh_temp_dir("shard-cap");
+    let ctx = make_ctx(&root);
+    seed_devices(&ctx, &["D1", "D2", "D3"]);
+    let plan = root.join("plan.xctestrun");
+    write_two_case_xctestrun(&plan);
+    for (selector, flags, expected) in [
+        ("D1,D2,D3", vec!["--shards", "2"], vec!["D1", "D2"]),
+        ("D1,D1,D2,D3", vec!["--shards", "2"], vec!["D1", "D2"]),
+        ("D1,D2,D3", vec![], vec!["D1", "D2", "D3"]),
+        ("pool", vec![], vec!["D1", "D2", "D3"]),
+    ] {
+        let mut args = vec![
+            "xctest",
+            "shard",
+            selector,
+            "--xctestrun",
+            plan.to_str().unwrap(),
+            "--json",
+        ];
+        args.extend(flags);
+        let result = run_cmd(&ctx, &args);
+        assert_eq!(result.exit_code, EXIT_OK, "{}", result.stderr);
+        let shards: Vec<Value> = serde_json::from_str(&result.stdout).unwrap();
+        let devices: Vec<_> = shards
+            .iter()
+            .map(|s| s["device_udid"].as_str().unwrap())
+            .collect();
+        assert_eq!(devices, expected);
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn write_stub_xsim_script(path: &Path, log_path: &Path, leases_dir: &Path) {
@@ -1481,7 +1552,7 @@ echo "Test Case '-[Test $SIMCTL_CHILD_XSIM_SHARD_TEST_ID]' passed (0.1 seconds).
         &ctx,
         &root,
         script,
-        &["--replace-dead", "--watchdog-timeout", "2"],
+        &["--shards", "1", "--replace-dead", "--watchdog-timeout", "2"],
     )
     .unwrap();
     server.join().unwrap();
@@ -1554,7 +1625,7 @@ fn pool_replace_cleans_dead_session_and_simctl_lease() {
         &ctx,
         &root,
         "test \"$3\" = B\necho \"Test Case '-[Test $SIMCTL_CHILD_XSIM_SHARD_TEST_ID]' passed (0.1 seconds).\"",
-        &["--replace-dead", "--watchdog-timeout", "2"],
+        &["--shards", "1", "--replace-dead", "--watchdog-timeout", "2"],
     )
     .unwrap();
     server.join().unwrap();
@@ -1870,6 +1941,8 @@ echo "Test Case '-[Suite $SIMCTL_CHILD_XSIM_SHARD_TEST_ID]' passed (0.1 seconds)
         &root,
         script,
         &[
+            "--shards",
+            "1",
             "--replace-dead",
             "--artifacts-dir",
             blocker.to_str().unwrap(),

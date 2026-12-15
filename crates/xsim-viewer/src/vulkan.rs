@@ -968,15 +968,12 @@ impl VulkanWindowPresenter {
             self.toolbar_uploaded_gen = Some(generation);
         }
         let result = queue_present(&self.swapchain_fn, self.queue, target);
-        let (presented, rebuild) = match result {
-            Ok(suboptimal) => (true, suboptimal || target.suboptimal),
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => (false, true),
-            Err(err) => return Err(format!("queue_present failed: {err}")),
-        };
+        let (presented, rebuild) =
+            self.cycle
+                .finish_present(target.slot, target.suboptimal, result)?;
         if rebuild {
             self.recreate_swapchain(win_w, win_h, requested)?;
         }
-        self.cycle.submitted(target.slot);
         Ok(presented)
     }
 
@@ -2136,6 +2133,22 @@ impl FrameCycle {
             Self::Ready(slot) => Ok(slot),
             Self::Acquired => Err("previous swapchain acquisition did not complete".to_owned()),
         }
+    }
+
+    fn finish_present(
+        &mut self,
+        slot: usize,
+        acquired_suboptimal: bool,
+        result: Result<bool, vk::Result>,
+    ) -> Result<(bool, bool), String> {
+        let (presented, rebuild) = match result {
+            Ok(suboptimal) => (true, suboptimal || acquired_suboptimal),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => (false, true),
+            Err(err) => return Err(format!("queue_present failed: {err}")),
+        };
+        // Submission succeeded even if the subsequent swapchain rebuild fails.
+        self.submitted(slot);
+        Ok((presented, rebuild))
     }
 
     fn submitted(&mut self, slot: usize) {
@@ -3638,6 +3651,28 @@ mod tests {
             assert!(cycle.slot().is_err());
             cycle.submitted(slot);
         }
+    }
+
+    #[test]
+    fn recoverable_present_advances_before_swapchain_rebuild() {
+        for (outcome, presented) in [
+            (Ok(true), true),
+            (Err(vk::Result::ERROR_OUT_OF_DATE_KHR), false),
+        ] {
+            let mut cycle = FrameCycle::Acquired;
+            assert_eq!(
+                cycle.finish_present(0, false, outcome),
+                Ok((presented, true))
+            );
+            assert_eq!(cycle.slot(), Ok(1));
+        }
+        let mut cycle = FrameCycle::Acquired;
+        assert!(
+            cycle
+                .finish_present(0, false, Err(vk::Result::ERROR_DEVICE_LOST))
+                .is_err()
+        );
+        assert!(cycle.slot().is_err());
     }
 
     #[test]

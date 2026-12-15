@@ -18,6 +18,7 @@ use xsim_simctl::store::{
     DeviceSet, SessionRecord, StoredDevice, device_layout, load_device_set, save_device_set,
     save_session_record,
 };
+use xsim_simctl::template::{capture_template, list_templates, templates_root};
 use xsim_simctl::{EXIT_INVALID_STATE, EXIT_UNSUPPORTED, parse_simctl_args};
 
 const ID: &str = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
@@ -626,6 +627,78 @@ fn wait_for_lock_waiter(dir: &Path) -> bool {
         thread::sleep(std::time::Duration::from_millis(1));
     }
     false
+}
+
+fn migrated_device(ctx: &SimctlContext) -> StoredDevice {
+    let data = device_layout(&ctx.paths, ID).data_dir;
+    fs::create_dir_all(data.join("Library/Preferences")).unwrap();
+    fs::write(
+        data.join("Library/Preferences/com.apple.migration.plist"),
+        "done",
+    )
+    .unwrap();
+    load_device_set(&ctx.paths).unwrap().devices.remove(0)
+}
+
+#[test]
+fn template_replacement_preserves_previous_data_until_publication() {
+    let root = temp();
+    let ctx = fixture(&root);
+    let dev = migrated_device(&ctx);
+    let data = device_layout(&ctx.paths, ID).data_dir;
+    let capture = |sha: &str| capture_template(&ctx.paths, ctx.engine, &dev, Some(sha.to_owned()));
+    fs::write(data.join("value"), "original").unwrap();
+    let original = capture("old").unwrap();
+    let templates = templates_root(&ctx.paths);
+    let backup = templates.join(format!(".previous-{}-{}", original.key, std::process::id()));
+    let stage = templates.join(format!(".staging-{}-{}", original.key, std::process::id()));
+    fs::write(data.join("value"), "updated").unwrap();
+
+    // A previous recovery tree must never be overwritten or discarded.
+    fs::create_dir(&backup).unwrap();
+    fs::write(backup.join("keep"), "recovery").unwrap();
+    assert!(capture("new").is_err());
+    assert_eq!(
+        fs::read(original.data_dir.join("value")).unwrap(),
+        b"original"
+    );
+    assert_eq!(fs::read(backup.join("keep")).unwrap(), b"recovery");
+    assert_eq!(list_templates(&ctx.paths).unwrap(), [original]);
+    assert!(!stage.exists());
+
+    fs::remove_dir_all(&backup).unwrap();
+    let replacement = capture("new").unwrap();
+    assert_eq!(
+        fs::read(replacement.data_dir.join("value")).unwrap(),
+        b"updated"
+    );
+    assert_eq!(list_templates(&ctx.paths).unwrap(), [replacement]);
+    assert!(!backup.exists() && !stage.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn template_listing_waits_for_publication_even_between_renames() {
+    let root = temp();
+    let ctx = fixture(&root);
+    let dev = migrated_device(&ctx);
+    let entry = capture_template(&ctx.paths, ctx.engine, &dev, None).unwrap();
+    let templates = templates_root(&ctx.paths);
+    let lock = templates.join(format!(".{}.lock", entry.key));
+    let guard = fs::File::open(&lock).unwrap();
+    guard.lock().unwrap();
+    let path = templates.join(&entry.key);
+    let previous = templates.join(format!(".previous-{}-{}", entry.key, std::process::id()));
+    fs::rename(&path, &previous).unwrap();
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| list_templates(&ctx.paths));
+        let waiting = wait_for_lock_waiter(&lock);
+        fs::rename(&previous, &path).unwrap();
+        drop(guard);
+        assert!(waiting);
+        assert_eq!(reader.join().unwrap().unwrap(), [entry]);
+    });
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn mark_live(ctx: &SimctlContext, root: &Path) {

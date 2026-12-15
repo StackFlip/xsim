@@ -888,6 +888,8 @@ pub(crate) fn parse_log(args: &[String]) -> Result<SimctlCommand, SimctlParseErr
     Ok(SimctlCommand::Log { device, action })
 }
 
+const MAX_LOG_STREAM_TIMEOUT_SECS: u64 = 86_400;
+
 fn parse_log_stream(args: &[String]) -> Result<LogAction, SimctlParseError> {
     let mut predicate = None;
     let mut style = None;
@@ -903,7 +905,7 @@ fn parse_log_stream(args: &[String]) -> Result<LogAction, SimctlParseError> {
                     .trim_end_matches('s')
                     .parse::<u64>()
                     .ok()
-                    .filter(|&v| v > 0)
+                    .filter(|v| (1..=MAX_LOG_STREAM_TIMEOUT_SECS).contains(v))
                     .ok_or_else(|| SimctlParseError::UnknownFlag {
                         subcommand: "log",
                         flag: format!("--timeout={raw}"),

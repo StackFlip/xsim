@@ -151,6 +151,27 @@ fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn ocr_rejects_oversized_png_headers_before_decoding_pixels() {
+    for (width, height, reason) in [
+        (1_000_000, 1_000_000, "dimensions"),
+        (8193, 1, "dimensions"),
+        (1, 8193, "dimensions"),
+        (8192, 4097, "RGBA byte limit"),
+    ] {
+        // Grayscale fits the raw frame cap in the last case but expands past it.
+        let mut image = Vec::new();
+        {
+            let mut writer = png::Encoder::new(&mut image, width, height)
+                .write_header()
+                .unwrap();
+            writer.write_chunk(png::chunk::IDAT, &[]).unwrap();
+        }
+        let err = decode_png_rgba(&image).unwrap_err();
+        assert!(err.contains(reason), "{err}");
+    }
+}
+
+#[test]
 fn pure_rust_ocr_extracts_light_and_dark_text_without_external_tools() {
     let root = fresh_temp_dir("ocr");
     let ctx = make_ctx(&root);

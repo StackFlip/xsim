@@ -1,6 +1,6 @@
 //! Golden pre-migrated device data template capture, cloning, listing, and cleanup (`COLD-2`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -183,31 +183,42 @@ pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 /// Clone a device `data/` tree, preserving rootless Podman subuid ownership when available.
 ///
 /// # Errors
-/// Returns an error string when directory creation or copying fails.
+/// Returns an error for a symlinked or populated destination, or when copying fails.
 pub fn clone_data_tree(src: &Path, dst: &Path, engine: ContainerEngine) -> Result<(), String> {
     fs::create_dir_all(dst)
         .map_err(|e| format!("create_dir_all `{}` failed: {e}", dst.display()))?;
+    if dst.is_symlink() || dir_is_nonempty(dst)? {
+        return Err("clone destination must be an empty directory".to_owned());
+    }
     if !dir_is_nonempty(src)? {
         return Ok(());
     }
     let src_dot = format!("{}/.", src.display());
     let dst_arg = dst.display().to_string();
+    let args = ["-a", "--reflink=auto", &src_dot, &dst_arg];
     if engine == ContainerEngine::Podman
-        && let Ok(out) = Command::new("podman")
-            .args(["unshare", "cp", "-a", "--reflink=auto", &src_dot, &dst_arg])
-            .output()
-        && out.status.success()
+        && try_clone(
+            Command::new("podman").args(["unshare", "cp"]).args(args),
+            dst,
+            engine,
+        )?
     {
         return Ok(());
     }
-    if let Ok(out) = Command::new("cp")
-        .args(["-a", "--reflink=auto", &src_dot, &dst_arg])
-        .output()
-        && out.status.success()
-    {
+    if try_clone(Command::new("cp").args(args), dst, engine)? {
         return Ok(());
     }
     copy_dir_recursive(src, dst)
+}
+
+// Never merge a partial copy (possibly owned by mapped UIDs) with its fallback.
+fn try_clone(command: &mut Command, dst: &Path, engine: ContainerEngine) -> Result<bool, String> {
+    if command.output().is_ok_and(|out| out.status.success()) {
+        return Ok(true);
+    }
+    crate::session::remove_dir_tree(dst, engine)?;
+    fs::create_dir(dst).map_err(|e| format!("recreate clone destination: {e}"))?;
+    Ok(false)
 }
 
 fn clean_tmp_dir(tmp_dir: &Path, engine: ContainerEngine) -> Result<(), String> {
@@ -655,18 +666,52 @@ fn capture_locked(
         source_udid: dev.udid.clone(),
         created_at_epoch_s: now_epoch_secs(),
     };
-    if let Err(err) = stage_template(&staging, src, engine, &meta) {
-        drop(crate::session::remove_dir_tree(&staging, engine));
+    let final_dir = root.join(&key);
+    let backup = root.join(format!(".previous-{key}-{}", process::id()));
+    let result = stage_template(&staging, src, engine, &meta)
+        .and_then(|()| publish_template(&staging, &final_dir, &backup, engine));
+    if let Err(err) = result {
+        crate::session::remove_dir_tree(&staging, engine)
+            .map_err(|cleanup| format!("{err}, clean staging: {cleanup}"))?;
         return Err(err);
     }
-    let final_dir = root.join(&key);
-    if final_dir.exists() {
-        crate::session::remove_dir_tree(&final_dir, engine)?;
-    }
-    fs::rename(&staging, &final_dir)
-        .map_err(|e| format!("rename `{}` failed: {e}", final_dir.display()))?;
-
     Ok(meta.into_entry(key, final_dir.join("data")))
+}
+
+fn publish_template(
+    staging: &Path,
+    final_dir: &Path,
+    backup: &Path,
+    engine: ContainerEngine,
+) -> Result<(), String> {
+    if final_dir.is_symlink() {
+        return Err("refusing to replace a symlinked template".to_owned());
+    }
+    let replace = final_dir.try_exists().map_err(|e| e.to_string())?;
+    if replace {
+        if !final_dir.is_dir()
+            || backup.is_symlink()
+            || backup.try_exists().map_err(|e| e.to_string())?
+        {
+            return Err("cannot safely back up previous template".to_owned());
+        }
+        fs::rename(final_dir, backup).map_err(|e| format!("stage previous template: {e}"))?;
+    }
+    if let Err(err) = fs::rename(staging, final_dir) {
+        if replace {
+            fs::rename(backup, final_dir).map_err(|e| {
+                format!(
+                    "publish template failed: {err}, recover {}: {e}",
+                    backup.display()
+                )
+            })?;
+        }
+        return Err(format!("publish template failed: {err}"));
+    }
+    if replace {
+        crate::session::remove_dir_tree(backup, engine)?;
+    }
+    Ok(())
 }
 
 /// List all valid captured golden templates under `<state_dir>/templates/`.
@@ -678,27 +723,36 @@ pub fn list_templates(paths: &XsimPaths) -> Result<Vec<TemplateListEntry>, Strin
     if !root.is_dir() {
         return Ok(Vec::new());
     }
-    let mut entries_out = Vec::new();
-    let dir_iter =
-        fs::read_dir(&root).map_err(|e| format!("read_dir `{}` failed: {e}", root.display()))?;
-    for entry_res in dir_iter {
-        let entry = entry_res.map_err(|e| format!("read_dir entry failed: {e}"))?;
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    // The persistent key lock remains visible between the two publication renames.
+    // Include legacy directories that have never had a lock file, too.
+    let mut keys = BTreeSet::new();
+    for entry in fs::read_dir(&root).map_err(|e| format!("read templates: {e}"))? {
+        let entry = entry.map_err(|e| format!("read template entry: {e}"))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
             continue;
         };
-        if name.starts_with('.') {
-            continue;
+        if let Some(key) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".lock")) {
+            if !key.is_empty()
+                && !key.starts_with('.')
+                && entry.file_type().is_ok_and(|t| t.is_file())
+            {
+                keys.insert(key.to_owned());
+            }
+        } else if !name.starts_with('.') && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            keys.insert(name.to_owned());
         }
-        let Some(meta) = load_template_meta(&path) else {
-            continue;
-        };
-        entries_out.push(meta.into_entry(name.to_owned(), path.join("data")));
     }
-    entries_out.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut entries_out = Vec::new();
+    for key in keys {
+        let _guard = lock_template(&root, &key, LockMode::Shared)?;
+        let path = root.join(&key);
+        if !path.is_symlink()
+            && let Some(meta) = load_template_meta(&path)
+        {
+            entries_out.push(meta.into_entry(key, path.join("data")));
+        }
+    }
     Ok(entries_out)
 }
 
@@ -739,6 +793,37 @@ pub fn delete_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_publication_restores_previous_template() {
+        let (root, paths, dev) = migrated_device();
+        let engine = ContainerEngine::Docker;
+        let entry = capture_template(&paths, engine, &dev, None).unwrap();
+        let final_dir = templates_root(&paths).join(&entry.key);
+        let backup = root.join("previous");
+        let err = publish_template(&root.join("missing"), &final_dir, &backup, engine).unwrap_err();
+        assert!(err.contains("publish template failed"), "{err}");
+        assert!(!backup.exists());
+        assert!(entry.data_dir.join(MIGRATION_PLIST).is_file());
+        assert_eq!(list_templates(&paths).unwrap(), [entry]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_copy_leaves_an_empty_destination_for_fallback() {
+        let (root, _, _) = migrated_device();
+        let dst = root.join("copy");
+        fs::create_dir(&dst).unwrap();
+        let mut copy = Command::new("sh");
+        copy.args(["-c", r#"mkdir "$1/partial"; exit 1"#, "_"])
+            .arg(&dst);
+        assert!(!try_clone(&mut copy, &dst, ContainerEngine::Podman).unwrap());
+        assert!(!dir_is_nonempty(&dst).unwrap());
+        fs::write(dst.join("keep"), "original").unwrap();
+        assert!(clone_data_tree(&root, &dst, ContainerEngine::Docker).is_err());
+        assert_eq!(fs::read(dst.join("keep")).unwrap(), b"original");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn test_runtime(root: &Path, launchd_sha: Option<&str>) -> DiscoveredRuntime {
         DiscoveredRuntime {

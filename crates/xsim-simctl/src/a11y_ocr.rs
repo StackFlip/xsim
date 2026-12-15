@@ -336,6 +336,20 @@ pub fn glyph_bitmap_5x7(ch: char) -> Option<[u8; 7]> {
     GLYPHS.iter().find(|g| g.ch == ch).map(|g| g.rows)
 }
 
+const MAX_OCR_PNG_DIM: u32 = 8192;
+const MAX_OCR_PNG_BYTES: usize = 128 * 1024 * 1024;
+
+fn check_ocr_dimensions(width: u32, height: u32) -> Result<(), String> {
+    if !(1..=MAX_OCR_PNG_DIM).contains(&width) || !(1..=MAX_OCR_PNG_DIM).contains(&height) {
+        return Err(format!("invalid OCR PNG dimensions: {width}x{height}"));
+    }
+    // Grayscale and RGB frames also need room for the expanded RGBA pixels.
+    if u64::from(width) * u64::from(height) * 4 > MAX_OCR_PNG_BYTES as u64 {
+        return Err("OCR PNG exceeds RGBA byte limit".to_owned());
+    }
+    Ok(())
+}
+
 /// Decode a PNG payload into tight `RGBA8` pixels using pure-Rust `png`.
 ///
 /// # Errors
@@ -346,9 +360,11 @@ pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<RgbaImage, String> {
     let mut reader = decoder
         .read_info()
         .map_err(|err| format!("decode PNG header: {err}"))?;
+    check_ocr_dimensions(reader.info().width, reader.info().height)?;
     let buf_len = reader
         .output_buffer_size()
-        .ok_or_else(|| "PNG frame size overflow".to_owned())?;
+        .filter(|&len| len <= MAX_OCR_PNG_BYTES)
+        .ok_or_else(|| "OCR PNG exceeds frame byte limit".to_owned())?;
     let mut raw = vec![0_u8; buf_len];
     let info = reader
         .next_frame(&mut raw)
@@ -356,6 +372,7 @@ pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<RgbaImage, String> {
     let bytes = raw
         .get(..info.buffer_size())
         .ok_or_else(|| "truncated PNG frame output".to_owned())?;
+    check_ocr_dimensions(info.width, info.height)?;
     let pixels = convert_to_rgba8(bytes, info.color_type, info.width, info.height)?;
     Ok(RgbaImage {
         width: info.width,

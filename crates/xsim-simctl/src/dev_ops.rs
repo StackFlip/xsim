@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
@@ -27,6 +28,8 @@ use crate::store::{SessionRecord, StoredDevice, device_layout};
 use crate::{EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE};
 
 const LOG_STREAM_DEFAULT_SECS: u64 = 5;
+const MAX_LOG_READ_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LOG_STREAM_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct OrientationSettleConfig {
@@ -142,7 +145,7 @@ fn ui_request(action: &UiAction) -> UiRequest<'_> {
 // A drag and hold may take eight seconds. Paste can also wait for the
 // fifteen-second simctl control timeout before returning its status.
 fn post_input(path: &Path, payload: &serde_json::Value) -> Result<(), String> {
-    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::io::{BufRead as _, BufReader, Write as _};
     use std::os::unix::net::UnixStream;
     const BASE_TIMEOUT: Duration = Duration::from_secs(20);
     const MAX_RESPONSE: u64 = 8192;
@@ -1103,7 +1106,7 @@ fn gather_log_files(dirs: &[(PathBuf, usize)]) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = dirs.to_vec();
     while let Some((dir, depth)) = pending.pop() {
-        if dir.ancestors().any(Path::is_symlink) {
+        if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
         let Ok(entries) = fs::read_dir(dir) else {
@@ -1124,29 +1127,55 @@ fn gather_log_files(dirs: &[(PathBuf, usize)]) -> Vec<PathBuf> {
     files
 }
 
+fn read_log_slice(mut file: fs::File, start: u64) -> std::io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LOG_READ_BYTES).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn log_label(path: &Path) -> &str {
+    path.file_name().and_then(|s| s.to_str()).unwrap_or("log")
+}
+
 fn collect_matching_log_lines(
     dirs: &[(PathBuf, usize)],
     filter: &Predicate,
     max_lines: usize,
 ) -> String {
+    // Walk backwards to bound both retained history and the idle stream fallback.
     let mut matched = Vec::new();
-    for path in gather_log_files(dirs) {
-        let label = path.file_name().and_then(|s| s.to_str()).unwrap_or("log");
-        if let Ok(text) = fs::read_to_string(&path) {
-            for line in text.lines() {
-                if filter.matches(line) {
-                    matched.push(format!("[{label}] {line}"));
-                }
+    let mut remaining = MAX_LOG_STREAM_OUTPUT_BYTES;
+    'files: for path in gather_log_files(dirs).into_iter().rev() {
+        let label = log_label(&path);
+        let Ok(bytes) = fs::File::open(&path).and_then(|file| {
+            let start = file.metadata()?.len().saturating_sub(MAX_LOG_READ_BYTES);
+            read_log_slice(file, start)
+        }) else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&bytes).lines().rev() {
+            if !filter.matches(line) {
+                continue;
+            }
+            let size = label.len() + line.len() + 4;
+            if size > remaining {
+                break 'files;
+            }
+            matched.push(format!("[{label}] {line}\n"));
+            remaining -= size;
+            if matched.len() == max_lines {
+                break 'files;
             }
         }
     }
-    let start = matched.len().saturating_sub(max_lines);
-    let mut out = String::new();
-    for line in matched.get(start..).unwrap_or_default() {
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
+    matched.reverse();
+    matched.concat()
+}
+
+struct LogOffset {
+    inode: u64,
+    position: u64,
 }
 
 fn tail_matching_log_lines(
@@ -1155,42 +1184,75 @@ fn tail_matching_log_lines(
     duration: Duration,
 ) -> String {
     let started = Instant::now();
-    let mut offsets: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    let mut offsets = BTreeMap::new();
     let mut out = String::new();
+    let mut changed = false;
     for path in gather_log_files(dirs) {
         if let Ok(meta) = fs::symlink_metadata(&path)
             && meta.is_file()
-            && let Ok(size) = usize::try_from(meta.len())
         {
-            offsets.insert(path, size);
+            offsets.insert(
+                path,
+                LogOffset {
+                    inode: meta.ino(),
+                    position: meta.len(),
+                },
+            );
         }
     }
     while started.elapsed() < duration {
         for path in gather_log_files(dirs) {
-            append_matching_tail(&path, &mut offsets, filter, &mut out);
+            match append_matching_tail(&path, &mut offsets, filter, &mut out) {
+                TailUpdate::Idle => {}
+                TailUpdate::Changed => changed = true,
+                TailUpdate::Full => return out,
+            }
         }
         thread::sleep(Duration::from_millis(100));
     }
-    if out.is_empty() {
-        out = collect_matching_log_lines(dirs, filter, 50);
+    if !changed {
+        return collect_matching_log_lines(dirs, filter, 50);
     }
     out
 }
 
+enum TailUpdate {
+    Idle,
+    Changed,
+    Full,
+}
+
 fn append_matching_tail(
     path: &Path,
-    offsets: &mut BTreeMap<PathBuf, usize>,
+    offsets: &mut BTreeMap<PathBuf, LogOffset>,
     filter: &Predicate,
     out: &mut String,
-) {
-    let Ok(text) = fs::read_to_string(path) else {
-        return;
+) -> TailUpdate {
+    let Ok(file) = fs::File::open(path) else {
+        return TailUpdate::Idle;
     };
-    let prev = offsets.get(path).copied().unwrap_or(0);
-    let slice = text.get(prev..).unwrap_or(&text);
-    let label = path.file_name().and_then(|s| s.to_str()).unwrap_or("log");
-    for line in slice.lines() {
+    let Ok(meta) = file.metadata() else {
+        return TailUpdate::Idle;
+    };
+    let inode = meta.ino();
+    let old = offsets.get(path);
+    if old.is_some_and(|old| old.inode == inode && old.position == meta.len()) {
+        return TailUpdate::Idle;
+    }
+    let prev = old
+        .filter(|old| old.inode == inode && old.position <= meta.len())
+        .map_or(0, |old| old.position);
+    let Ok(bytes) = read_log_slice(file, prev) else {
+        return TailUpdate::Idle;
+    };
+    let position = prev + bytes.len() as u64;
+    offsets.insert(path.to_path_buf(), LogOffset { inode, position });
+    let label = log_label(path);
+    for line in String::from_utf8_lossy(&bytes).lines() {
         if filter.matches(line) {
+            if label.len() + line.len() + 4 > MAX_LOG_STREAM_OUTPUT_BYTES - out.len() {
+                return TailUpdate::Full;
+            }
             out.push('[');
             out.push_str(label);
             out.push_str("] ");
@@ -1198,12 +1260,34 @@ fn append_matching_tail(
             out.push('\n');
         }
     }
-    offsets.insert(path.to_path_buf(), text.len());
+    TailUpdate::Changed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tail_limits_file_reads_and_includes_labels_in_output_budget() {
+        let uuid = crate::store::generate_uuid_v4_upper().unwrap();
+        let root = PathBuf::from(format!("/tmp/xsim-log-{uuid}"));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("a");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_LOG_READ_BYTES + 1).unwrap();
+        let bytes = read_log_slice(fs::File::open(&path).unwrap(), 0).unwrap();
+        assert_eq!(bytes.len() as u64, MAX_LOG_READ_BYTES);
+
+        let mut offsets = BTreeMap::new();
+        let mut out = "x".repeat(MAX_LOG_STREAM_OUTPUT_BYTES - "[a] ok\n".len());
+        fs::write(&path, b"ok\nextra\n").unwrap();
+        let filter = Predicate::Plain(String::new());
+        let update = append_matching_tail(&path, &mut offsets, &filter, &mut out);
+        assert!(matches!(update, TailUpdate::Full));
+        assert_eq!(out.len(), MAX_LOG_STREAM_OUTPUT_BYTES);
+        assert!(out.ends_with("[a] ok\n"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn health_sample(frames: u64, orientation: &str) -> ServeHealth {
         health_sample_black(frames, orientation, Some(0), Some(0))

@@ -15,6 +15,7 @@ const MH_MAGIC_64: u32 = 0xfeed_facf;
 const FAT_MAGIC: u32 = 0xcafe_babe;
 const FAT_MAGIC_64: u32 = 0xcafe_babf;
 const MAX_SLICES: u32 = 32;
+const MAX_MACHO_SLICE_BYTES: u64 = 512 * 1024 * 1024;
 const CPU_X86_64: u32 = 0x0100_0007;
 const CPU_ARM64: u32 = 0x0100_000c;
 const LC_SEGMENT_64: u32 = 0x19;
@@ -294,7 +295,18 @@ fn copy_bundle(root: &Path, dest: &Path, entries: &[PathBuf]) -> io::Result<()> 
 // Validate the complete member list before writing. Use the same open archive and
 // member objects for both passes, never restoring links, device nodes or ownership.
 const EXTRACT: &str = r"
-import os, pathlib, shutil, stat, sys, tarfile, zipfile
+import os, pathlib, stat, sys, tarfile, zipfile
+MAX_ENTRIES = 65_536
+MAX_ENTRY_BYTES = 2 * 1024 * 1024 * 1024
+MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
+CHUNK_BYTES = 64 * 1024
+
+def check_sizes(size, total):
+    if size > MAX_ENTRY_BYTES:
+        sys.exit('archive entry exceeds byte limit')
+    if total > MAX_TOTAL_BYTES:
+        sys.exit('archive exceeds total byte limit')
+
 source, root = sys.argv[1:]
 with open(source, 'rb') as f:
     header = f.read(262)
@@ -304,7 +316,14 @@ with open(source, 'rb') as f:
         sys.exit('expected an .app directory, .ipa, zip, tar or gzip archive')
     with (zipfile.ZipFile(f) if zipped else tarfile.open(fileobj=f, mode='r:*')) as archive:
         entries = []
-        for member in (archive.infolist() if zipped else archive):
+        declared = 0
+        members = archive.infolist() if zipped else archive
+        for count, member in enumerate(members, 1):
+            if count > MAX_ENTRIES:
+                sys.exit('archive exceeds entry count limit')
+            size = member.file_size if zipped else member.size
+            declared += size
+            check_sizes(size, declared)
             if zipped:
                 name, mode, directory = member.orig_filename, member.external_attr >> 16, member.is_dir()
                 regular = stat.S_IFMT(mode) in (0, stat.S_IFREG, stat.S_IFDIR)
@@ -316,6 +335,7 @@ with open(source, 'rb') as f:
                 sys.exit('unsafe archive entry: ' + repr(name))
             if '__MACOSX' not in path.parts:
                 entries.append((member, pathlib.Path(root) / path, directory, mode))
+        total = 0
         for member, target, directory, mode in entries:
             if directory:
                 target.mkdir(parents=True, exist_ok=True)
@@ -323,7 +343,12 @@ with open(source, 'rb') as f:
             target.parent.mkdir(parents=True, exist_ok=True)
             with (archive.open(member) if zipped else archive.extractfile(member)) as src:
                 with target.open('xb') as dst:
-                    shutil.copyfileobj(src, dst)
+                    written = 0
+                    while chunk := src.read(CHUNK_BYTES):
+                        written += len(chunk)
+                        total += len(chunk)
+                        check_sizes(written, total)
+                        dst.write(chunk)
             os.chmod(target, 0o755 if mode & 0o111 else 0o644)
 ";
 
@@ -465,6 +490,9 @@ fn prepare_file(path: &Path, arch: TargetArch) -> io::Result<Option<Vec<u8>>> {
     } else {
         (0, file.metadata()?.len())
     };
+    if len > MAX_MACHO_SLICE_BYTES {
+        return Err(invalid("Mach-O slice exceeds size limit"));
+    }
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     file.take(len).read_to_end(&mut bytes)?;

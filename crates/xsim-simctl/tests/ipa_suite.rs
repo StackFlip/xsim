@@ -68,7 +68,10 @@ if kind in ('ipa', 'zip'):
         for path in source.rglob('*'):
             z.write(path)
         z.writestr('__MACOSX/Other.app/resource', b'')
-        if extra == 'link':
+        if extra == 'too-many':
+            for i in range(65_537):
+                z.writestr(f'__MACOSX/{i}', b'')
+        elif extra == 'link':
             item = zipfile.ZipInfo('Payload/Sample.app/link')
             item.external_attr = (stat.S_IFLNK | 0o777) << 16
             z.writestr(item, b'../../outside')
@@ -454,6 +457,38 @@ fn refuses_legacy_foreign_and_malformed_images() {
     image[16..24].fill(0xff);
     let app = fixture.app(&image, "iPhoneOS");
     assert!(prepare_install_app(&app, TargetArch::Arm64, &fixture.0).is_err());
+}
+
+#[test]
+fn oversized_universal_slice_is_rejected_before_reading_the_sparse_file() {
+    let fixture = Fixture::new();
+    let mut image = fat(true, &[ARM]);
+    let len = 512 * 1024 * 1024 + 1_u64;
+    image[24..32].copy_from_slice(&len.to_be_bytes());
+    let app = fixture.app(&image, "iPhoneSimulator");
+    fs::File::options()
+        .write(true)
+        .open(app.join("Sample"))
+        .unwrap()
+        .set_len(4096 + len)
+        .unwrap();
+    let err = prepare_install_app(&app, TargetArch::Arm64, &fixture.0).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string().contains("Mach-O slice exceeds size limit"),
+        "{err}"
+    );
+}
+
+#[test]
+fn archive_entry_limit_counts_even_skipped_members_and_cleans_staging() {
+    let fixture = Fixture::new();
+    fixture.app(&macho(X86, 7, false), "iPhoneSimulator");
+    let archive = fixture.archive("ipa", "too-many");
+    let scratch = fixture.0.join("scratch");
+    let err = prepare_install_app(&archive, TargetArch::X86_64, &scratch).unwrap_err();
+    assert!(err.to_string().contains("entry count limit"), "{err}");
+    assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
 }
 
 #[test]

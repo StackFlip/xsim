@@ -580,6 +580,77 @@ fn create_and_shutdown_locale_preserve_other_preferences() {
 }
 
 #[test]
+fn logs_accept_symlinked_ancestors_and_lossy_text_but_reject_linked_roots() {
+    use std::os::unix::fs::symlink;
+    let root = unique_root("log-links");
+    let mut ctx = setup_fake_runtime(&root);
+    symlink(&root, root.join("parent")).unwrap();
+    ctx.paths.state_dir = root.join("parent/state");
+    seed_fixed_udid_device(&ctx);
+    let layout = device_layout(&ctx.paths, SAMPLE_UDID);
+    fs::create_dir_all(&layout.logs_dir).unwrap();
+    fs::write(
+        layout.logs_dir.join("mixed.log"),
+        b"\xff\nready\nready \xfe\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("outside")).unwrap();
+    fs::write(root.join("outside/other.log"), "ready outside").unwrap();
+    symlink(root.join("outside"), &layout.host_logs_dir).unwrap();
+    let out = run(&ctx, &["log", SAMPLE_UDID, "show", "--predicate", "ready"]);
+    assert_eq!(out.exit_code, EXIT_OK, "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        "[mixed.log] ready\n[mixed.log] ready \u{fffd}\n"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stream_restarts_after_truncation_and_tracks_appends_by_byte_offset() {
+    let root = unique_root("truncate");
+    let ctx = setup_fake_runtime(&root);
+    seed_fixed_udid_device(&ctx);
+    let logs = device_layout(&ctx.paths, SAMPLE_UDID).logs_dir;
+    fs::create_dir_all(&logs).unwrap();
+    let file = logs.join("current.log");
+    fs::write(&file, "old history that is longer than the new log\n").unwrap();
+    fs::write(logs.join("unchanged.log"), "do not replay\n").unwrap();
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(250));
+        fs::write(&file, b"after \xff\n").unwrap();
+        thread::sleep(Duration::from_millis(250));
+        let mut append = fs::OpenOptions::new().append(true).open(file).unwrap();
+        append.write_all(b"next\n").unwrap();
+    });
+    let out = run(&ctx, &["log", SAMPLE_UDID, "stream", "--timeout", "1"]);
+    writer.join().unwrap();
+    assert_eq!(out.exit_code, EXIT_OK, "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        "[current.log] after \u{fffd}\n[current.log] next\n"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn log_stream_timeout_is_limited_to_one_day() {
+    let parse = |seconds| {
+        parse_simctl_args(&["log", SAMPLE_UDID, "stream", "--timeout", seconds].map(str::to_owned))
+    };
+    assert!(parse("86400s").is_ok());
+    for value in ["0", "86401", "999999999"] {
+        assert!(matches!(
+            parse(value),
+            Err(xsim_simctl::SimctlParseError::UnknownFlag {
+                subcommand: "log",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
 fn predicates_match_fields_in_nested_reports_and_skip_symlinks() {
     let root = unique_root("logs");
     let ctx = setup_fake_runtime(&root);
