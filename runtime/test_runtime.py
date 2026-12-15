@@ -21,7 +21,7 @@ import unittest
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from unittest import mock
 
@@ -3308,6 +3308,48 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
             with mock.patch.object(runner, "_run_command") as run:
                 runner._wait_hosted_app(args, "xsim", "D", "app", Path("Host.app"), "podman", "device", env)
                 self.assertEqual(run.call_args.args[2][-3], expected)
+                self.assertEqual(run.call_args.kwargs["limit"], None if expected == "inf" else int(expected) + 15)
+
+    def test_xctest_invalid_hosted_limit_warns_and_uses_legacy_limit(self) -> None:
+        key = "XSIM_XCTEST_HOSTED_TIMEOUT_SECS"
+        legacy = "XSIM_XCTEST_TIMEOUT_SECS"
+        for raw in ("", "0", "-1", "bad", str(2**64)):
+            with mock.patch("sys.stderr", new_callable=StringIO) as err:
+                self.assertEqual(xctest_runner._hosted_timeout(True, {key: raw, legacy: "7"}), 7)
+                self.assertIn(f"warning: invalid {key}", err.getvalue())
+                self.assertIn(legacy, err.getvalue())
+
+    def test_xctest_hosted_exit_124_terminates_and_collects_before_cleanup(self) -> None:
+        runner = xctest_runner
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "devices/D/session/device/data/tmp/xsim-tests/output"
+            output.mkdir(parents=True)
+            for name in ("host.stdout.log", "host.stderr.log", "events.jsonl", "sample.profraw"):
+                (output / name).write_text(name)
+            args = argparse.Namespace(
+                state_dir=root, runtimes_dir=None, replace_dead=False, watchdog_timeout=60, xsim_bin=None
+            )
+            target = mock.Mock(framework="xctest", command_line_args=[])
+            stage = ([], "podman", "device", "dev.test.Host", Path("Host.app"))
+            with (
+                mock.patch.dict(os.environ, {"XSIM_XCTEST_HOSTED_TIMEOUT_SECS": "1"}),
+                mock.patch.object(runner, "_stage_device", return_value=stage),
+                mock.patch.object(runner, "_device_shell") as cleanup,
+                mock.patch.object(time, "monotonic", return_value=0),
+                mock.patch.object(subprocess, "Popen") as popen,
+            ):
+                proc = popen.return_value.__enter__.return_value
+                proc.communicate.return_value = ("", "")
+                type(proc).returncode = mock.PropertyMock(side_effect=[0, 0, 0, 124, 0])
+                code, raw = runner._invoke(args, target, "test", "D", 0, root)
+                self.assertEqual(code, 124)
+                self.assertEqual([c.kwargs["timeout"] for c in proc.communicate.call_args_list], [1, 17, 1, 16, 1])
+                self.assertEqual(popen.call_args.args[0], ["xsim", "simctl", "terminate", "D", "dev.test.Host"])
+                cleanup.assert_called_once()
+            for marker in ("host.stdout.log", "host.stderr.log", "events.jsonl", "timed out"):
+                self.assertIn(marker, raw)
+            self.assertEqual([p.read_text() for p in root.glob("*.profraw")], ["sample.profraw"])
 
     def test_xctest_recovery_and_explicit_command_deadlines(self) -> None:
         runner = xctest_runner
@@ -3411,20 +3453,31 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
         proc.kill.assert_called_once()
         self.assertLess(sum(call.kwargs["timeout"] for call in proc.wait.call_args_list), 1.0)
 
-    def test_lavapipe_idle_gaps_and_inclusive_hitch_threshold(self) -> None:
-        stats = bench_lavapipe_ci.frame_timing([1, 1.0333, 1.0453, 1.5453, 1.6453, 1.67859])
-        self.assertEqual(stats["raw_intervals_ms"], [33.3, 12, 500, 100, 33.29])
-        self.assertEqual(stats["inter_frame_ms_p95"], 500)
+    def test_lavapipe_gesture_windows_keep_long_stalls_and_exclude_settling(self) -> None:
+        bench = bench_lavapipe_ci
+        with (
+            mock.patch.object(bench, "health", side_effect=[(1, 1, 10), (1, 1, 16)]),
+            mock.patch.object(bench, "unix_post_json"),
+            mock.patch.object(time, "sleep"),
+            mock.patch.object(time, "monotonic", side_effect=[1, 3]),
+            mock.patch.object(
+                time, "monotonic_ns", side_effect=[1_000_000_000, 1_220_000_000, 2_000_000_000, 2_220_000_000]
+            ),
+        ):
+            _, _, windows = bench.active_swipes(Path("serve.sock"))
+        stats = bench.frame_timing([1, 1.0333, 1.0453, 2, 2.15, 2.18329], windows)
+        self.assertEqual(stats["raw_intervals_ms"], [33.3, 12, 954.7, 150, 33.29])
+        self.assertEqual(stats["inter_frame_ms_p95"], 954.7)
         self.assertEqual(stats["in_run_inter_frame_ms_p50"], 33.29)
-        self.assertEqual(stats["in_run_inter_frame_ms_p95"], 100)
+        self.assertEqual(stats["in_run_inter_frame_ms_p95"], 150)
         self.assertEqual(stats["hitches_2vsync_count"], 2)
-        idle = bench_lavapipe_ci.frame_timing([0, 0.100001])
+        idle = bench.frame_timing([1.3, 1.31], windows)
         self.assertIsNone(idle["in_run_inter_frame_ms_p95"])
         self.assertEqual(idle["hitches_2vsync_count"], 0)
 
     def test_lavapipe_repeats_discard_warmup_and_count_only_observed_sequence_gaps(self) -> None:
         bench = bench_lavapipe_ci
-        pairs = [(999, 999.0), (40, 20.0), (20, 10.0), (80, 40.0)]
+        pairs = [(999, 999.0, []), (40, 20.0, [(1, 1.2)]), (20, 10.0, [(2, 2.2)]), (80, 40.0, [(4, 4.1)])]
         with (
             mock.patch.object(bench, "ShmFrameSampler") as sampler,
             mock.patch.object(bench, "active_swipes", side_effect=pairs) as swipe,
@@ -3447,11 +3500,12 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
 
     def test_lavapipe_span_intervals_and_optional_memory_counters(self) -> None:
         bench = bench_lavapipe_ci
-        empty = bench.frame_timing([1])
+        empty = bench.frame_timing([1], [])
         self.assertEqual(empty.pop("raw_intervals_ms"), [])
+        self.assertEqual(empty.pop("in_run_intervals_ms"), [])
         self.assertEqual(empty.pop("hitches_2vsync_count"), 0)
         self.assertTrue(all(v is None for v in empty.values()))
-        stats = bench.frame_timing([1, 1.010, 1.030, 1.060])
+        stats = bench.frame_timing([1, 1.010, 1.030, 1.060], [])
         self.assertEqual(stats["active_span_fps"], 50.0)
         self.assertEqual(stats["inter_frame_ms_p50"], 20.0)
         self.assertEqual(stats["inter_frame_ms_p95"], 30.0)

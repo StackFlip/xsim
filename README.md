@@ -79,7 +79,8 @@ keeps a two-entry LRU cache of imported `dma-buf` buffers per stream.
 
 In [Waves 3 and 4](docs/portability-matrix.md#waves-3-and-4), three concurrent
 `lavapipe-1x` devices shared one `xsim-gpud`. Strict compatibility audits returned
-`0/0/0` for each device and for all five NVIDIA warm-boot and snapshot cycles.
+`0/0/0` for each device and for all five NVIDIA warm-boot cycles. Cycle 1 also
+verified snapshot save, list, restore and delete.
 
 ## Workspace Crates
 

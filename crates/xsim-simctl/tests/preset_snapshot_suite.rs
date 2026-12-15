@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -261,12 +261,21 @@ fn mock_serve(root: &Path) -> thread::JoinHandle<()> {
                 fs::write(&file, bytes).unwrap();
             }
             let body = r#"{"ok":true,"frames_received":1,"input_connected":true}"#;
-            write!(
-                socket,
+            let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
-            )
-            .unwrap();
+            );
+            if let Err(err) = socket.write_all(response.as_bytes()) {
+                assert!(
+                    matches!(
+                        err.kind(),
+                        ErrorKind::BrokenPipe
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::UnexpectedEof
+                    ),
+                    "mock response failed: {err}"
+                );
+            }
         }
     })
 }

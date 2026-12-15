@@ -96,6 +96,14 @@ The 17 Home launches in Stage A are a separate workload.
 | LLDB attach | Read and change live task memory and thread registers. | `debugserver` implements `probe`, `lldb-config` and `serve --bundle-id/--pid`, attaching on `x86_64` Linux via [gdb_stub.rs](../crates/xsim-simctl/src/gdb_stub.rs) and [ptrace_target.py](../runtime/ptrace_target.py). Phase G Round 2 live-verified host LLDB attachment (`42` threads, `76` Mach-O images via `image list` with UUIDs and load addresses, register/memory reads, `0xCC` breakpoint hit at `0x1000009e0` and clean `process detach`) on Podman and Docker; ARM64 `ptrace` attachment and hardware watchpoints remain unverified. | `close` | `debugserver booted serve --bundle-id <bundle-id>`, [dx_suite.rs][dx], [test_ptrace_target.py](../runtime/test_ptrace_target.py), [Phase G receipts][phaseC] |
 | WebKit Remote Inspector | Inspect Safari and web views. | [XsimWebInspectorSim.dylib](../adapters/display/web_inspector_sim.c) streams `WKWebView` inspection over `webinspector.sock` to [WebInspectorHub](../crates/xsim-serve/src/web_inspector.rs) and `simctl web_inspector booted` (`targets`, `navigate`, `eval`, `dom`, `console`). Phase G Round 2 live-verified all five operations against both an embedded `WKWebView` app (`3.59-18.95 ms`) and interactive `MobileSafari` (`16.21-1,654.51 ms`) on Podman and Docker. | `same` | `web_inspector booted targets`, [web_inspector_hub.rs](../crates/xsim-serve/tests/web_inspector_hub.rs), [dx_suite.rs][dx], [Phase G receipts][phaseC] |
 
+Both XCTest runners accept a positive whole number of seconds in
+`XSIM_XCTEST_HOSTED_TIMEOUT_SECS`. If it is unset, they check the legacy
+`XSIM_XCTEST_TIMEOUT_SECS`. An invalid hosted value triggers a warning on
+stderr and the same fallback. Without a valid limit, commands run without a
+deadline unless `--replace-dead` sets the 120-second default. The outer
+container command allows 15 extra seconds for the guest to report a timeout
+so the runner can terminate the app and collect logs, events and profiles.
+
 ## 3. Simulated hardware and system features
 
 | Feature | macOS Simulator | xsim | Status | Repeatable Probe |
@@ -339,10 +347,11 @@ LRU cache in `xsim-viewer` retains both `dma-buf` imports per stream.
 raw capture setting match.
 
 Three concurrent `lavapipe-1x` devices shared one `xsim-gpud`. Each passed the
-strict compatibility audit (`0/0/0`) in both runs. The [memory measurements](portability-matrix.md#waves-3-and-4)
-were 6.08 GiB in Wave 3 and 6.40 GiB in Wave 4, including 3.90 GiB of anonymous
-container memory in Wave 4. Separately, all five NVIDIA warm-boot cycles
-completed snapshot save, list, restore and delete with `0/0/0` strict audits.
+strict compatibility audit (`0/0/0`) in both runs. The [combined host and container footprint](portability-matrix.md#waves-3-and-4)
+was 5.94 GiB in Wave 3 and 6.25 GiB in Wave 4. The containers alone used
+4.99 GiB and 5.30 GiB, respectively. Wave 4 included 3.81 GiB of anonymous
+container memory. All five NVIDIA warm-boot cycles passed strict audits
+(`0/0/0`). Cycle 1 also verified snapshot save, list, restore and delete.
 
 ### Standby and frame pacing
 

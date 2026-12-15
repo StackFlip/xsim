@@ -1116,6 +1116,8 @@ def _get_app_container_darwin(
     return Path("/Volumes/SystemRoot/var/lib/xsim/session/device/data") / rel
 
 
+HOSTED_WAIT_OUTER_GRACE = 15
+
 _HOSTED_WAIT_SCRIPT = """
 import os, sys, time
 from pathlib import Path
@@ -1217,6 +1219,7 @@ def _wait_hosted_app(
             f"{out_dir}/host.stderr.log",
         ],
         env,
+        limit=timeout_secs + HOSTED_WAIT_OUTER_GRACE if timeout_secs is not None else None,
     )
     if mode == "exit" and proc.returncode == 124:
         _run_command(args, udid, [binary, "simctl", "terminate", udid, bundle_id], env)
@@ -1269,7 +1272,8 @@ def _run_hosted(
         combined += f"\nlaunch {hosted_bundle_id} failed ({proc.returncode}): {launch_err}"
     if timed_out:
         combined += f"\nhosted test app {hosted_bundle_id} timed out"
-        raise RunFailure(Failure.RUNNER_TIMEOUT, combined)
+        # Let _invoke collect events and profiles before the shard reports the timeout.
+        return 124, combined
     return proc.returncode, combined
 
 
@@ -1478,17 +1482,24 @@ def probe_device_watchdog(state: Path, udid: str, timeout: float) -> None:
 
 def _hosted_timeout(replace_dead: bool, env: dict[str, str]) -> int | None:
     """Match RunOptions.hosted_timeout, including the legacy variable and u64 range."""
-    raw = env.get("XSIM_XCTEST_HOSTED_TIMEOUT_SECS", env.get("XSIM_XCTEST_TIMEOUT_SECS", "")).strip()
-    digits = raw.lstrip("0")
-    if digits.isascii() and digits.isdigit() and len(digits) <= 20 and (seconds := int(digits)) < 2**64:
-        return seconds
+    hosted = "XSIM_XCTEST_HOSTED_TIMEOUT_SECS"
+    legacy = "XSIM_XCTEST_TIMEOUT_SECS"
+    for key in (hosted, legacy):
+        if key not in env:
+            continue
+        digits = env[key].strip().lstrip("0")
+        if digits.isascii() and digits.isdigit() and len(digits) <= 20 and (seconds := int(digits)) < 2**64:
+            return seconds
+        if key == hosted:
+            print(f"xsim: warning: invalid {hosted} (expected positive seconds), trying {legacy}", file=sys.stderr)
     return 120 if replace_dead else None
 
 
 def _run_command(
-    args: argparse.Namespace, udid: str, cmd: list[str], env: dict[str, str]
+    args: argparse.Namespace, udid: str, cmd: list[str], env: dict[str, str], *, limit: int | None = None
 ) -> subprocess.CompletedProcess[str]:
-    limit = _hosted_timeout(args.replace_dead, env)
+    if limit is None:
+        limit = _hosted_timeout(args.replace_dead, env)
     deadline = time.monotonic() + limit if limit is not None else None
     with subprocess.Popen(
         cmd,

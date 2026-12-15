@@ -119,18 +119,23 @@ fn terminate_group(
         Err(rustix::io::Errno::SRCH) => return Ok(()),
         result => result?,
     }
-    // The sender closes after wait_with_output reaps the leader and drains
-    // both pipes, including writers inherited by descendants.
+    // A descendant can close both pipes and outlive the leader. Give any
+    // survivors the balance of the grace period before KILL.
+    let start = std::time::Instant::now();
     if matches!(
         done.recv_timeout(TERMINATION_GRACE),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
     ) {
-        match kill_process_group(pid, Signal::KILL) {
+        match rustix::process::test_kill_process_group(pid) {
             Err(rustix::io::Errno::SRCH) => return Ok(()),
             result => result?,
         }
+        std::thread::sleep(TERMINATION_GRACE.saturating_sub(start.elapsed()));
     }
-    Ok(())
+    match kill_process_group(pid, Signal::KILL) {
+        Err(rustix::io::Errno::SRCH) => Ok(()),
+        result => result,
+    }
 }
 
 /// Fleet-wide host resource admission policy enforced before booting or leasing devices.
@@ -1278,6 +1283,43 @@ mod tests {
             assert!(!Path::new("/proc").join(pid.trim()).exists());
             fs::remove_file(ready).unwrap();
         }
+    }
+
+    #[test]
+    fn watchdog_kills_silent_descendant_after_leader_exits() {
+        use std::time::{Duration, Instant};
+
+        let ready = temp_state_dir("silent");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"sh -c 'trap "" TERM; echo $$ > "$1"; exec sleep 10' child "$1" >/dev/null 2>&1 & wait"#,
+            "runner",
+        ])
+        .arg(&ready);
+        let start = Instant::now();
+        let err = monitored_output(&mut cmd, Duration::from_millis(10), || {
+            if ready.is_file() || start.elapsed() >= Duration::from_secs(5) {
+                Err("deadline".to_owned())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(err.contains("deadline"));
+        let pid = fs::read_to_string(&ready).unwrap();
+        fs::remove_file(ready).unwrap();
+        let proc_stat = Path::new("/proc").join(pid.trim()).join("stat");
+        // The orphan may remain a zombie until the system reaper runs.
+        let stopped = Instant::now();
+        while let Ok(line) = fs::read_to_string(&proc_stat) {
+            if line.contains(") Z ") {
+                break;
+            }
+            assert!(stopped.elapsed() < Duration::from_secs(2), "{line}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(start.elapsed() >= TERMINATION_GRACE);
     }
 
     #[test]

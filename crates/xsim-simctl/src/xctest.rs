@@ -53,16 +53,25 @@ impl RunOptions {
     /// the caller supplies a positive timeout in seconds.
     #[must_use]
     pub fn hosted_timeout(&self, env: &BTreeMap<String, String>) -> Option<Duration> {
-        let configured = env
-            .get("XSIM_XCTEST_HOSTED_TIMEOUT_SECS")
-            .or_else(|| env.get("XSIM_XCTEST_TIMEOUT_SECS"))
-            .map(|raw| raw.trim())
-            .filter(|raw| raw.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|raw| raw.parse::<u64>().ok())
-            .filter(|&secs| secs > 0);
-        configured
-            .or_else(|| self.replace_dead.then_some(120))
-            .map(Duration::from_secs)
+        const HOSTED: &str = "XSIM_XCTEST_HOSTED_TIMEOUT_SECS";
+        const LEGACY: &str = "XSIM_XCTEST_TIMEOUT_SECS";
+        for key in [HOSTED, LEGACY] {
+            let Some(raw) = env.get(key) else { continue };
+            let raw = raw.trim();
+            if raw.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(secs) = raw.parse::<u64>()
+                && secs > 0
+            {
+                return Some(Duration::from_secs(secs));
+            }
+            if key == HOSTED {
+                drop(writeln!(
+                    std::io::stderr(),
+                    "xsim: warning: invalid {HOSTED} (expected positive seconds), trying {LEGACY}"
+                ));
+            }
+        }
+        self.replace_dead.then_some(Duration::from_secs(120))
     }
 }
 
@@ -1127,6 +1136,7 @@ fn exec_run(
         let run = LiveRun {
             ctx,
             options,
+            command_timeout: options.hosted_timeout(&ctx.env_vars),
             recovery: (device_or_pool == "pool" && options.replace_dead)
                 .then(|| Mutex::new(udids.into_iter().collect())),
             plan: &plan,
@@ -1219,6 +1229,9 @@ fn emit_dry_run_plan(
 const GUEST_TMP: &str = "/Volumes/SystemRoot/var/lib/xsim/session/device/data/tmp";
 const PLATFORM: &str = "Platforms/iPhoneSimulator.platform/Developer";
 const ZERO_EVENTS: &str = "zero test events emitted; refusing silent pass";
+// Allow engine startup and delivery of the guest's exit 124 before the watchdog fires.
+const HOSTED_WAIT_OUTER_GRACE: Duration = Duration::from_secs(15);
+
 const HOSTED_WAIT_SCRIPT: &str = r#"
 import os, sys, time
 from pathlib import Path
@@ -1978,6 +1991,7 @@ fn guest_environment(cmd: &mut Command, target: &XctestTargetPlan, guest_host: &
 struct LiveRun<'a> {
     ctx: &'a SimctlContext,
     options: &'a RunOptions,
+    command_timeout: Option<Duration>,
     recovery: Option<Mutex<BTreeSet<String>>>,
     plan: &'a XctestRunPlan,
     stub: Option<&'a Path>,
@@ -2104,7 +2118,16 @@ fn staging(message: String) -> RunFailure {
 
 impl LiveRun<'_> {
     fn output(&self, cmd: &mut Command, udid: &str) -> Result<std::process::Output, RunFailure> {
-        let Some(limit) = self.options.hosted_timeout(&self.ctx.env_vars) else {
+        self.output_with_timeout(cmd, udid, self.command_timeout)
+    }
+
+    fn output_with_timeout(
+        &self,
+        cmd: &mut Command,
+        udid: &str,
+        limit: Option<Duration>,
+    ) -> Result<std::process::Output, RunFailure> {
+        let Some(limit) = limit else {
             return cmd.output().map_err(|e| format!("run command: {e}").into());
         };
         let start = std::time::Instant::now();
@@ -2224,7 +2247,7 @@ impl LiveRun<'_> {
                 .strip_prefix("/Volumes/SystemRoot")
                 .unwrap_or(GUEST_TMP)
         );
-        let out = self.output(
+        let out = self.output_with_timeout(
             Command::new(engine.binary_name()).args([
                 "exec",
                 &record.container_name,
@@ -2239,6 +2262,7 @@ impl LiveRun<'_> {
                 &format!("{out_dir}/host.stderr.log"),
             ]),
             udid,
+            timeout.map(|limit| limit.saturating_add(HOSTED_WAIT_OUTER_GRACE)),
         )?;
         if mode == "exit" && out.status.code() == Some(124) {
             if let Ok(mut term) = self.simctl() {
@@ -2273,7 +2297,7 @@ impl LiveRun<'_> {
                 bundle_id,
                 installed_app,
                 "exit",
-                self.options.hosted_timeout(&self.ctx.env_vars),
+                self.command_timeout,
             )?;
         let mut raw = format!(
             "{launch_stdout}\n{}\n",

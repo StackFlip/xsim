@@ -529,7 +529,38 @@ fn lock_selection<'a>(
     Ok(locked)
 }
 
+// Directory locks follow the inode across detach_devices' rename. Only claim
+// abandoned trees here, then release the registry before recursive cleanup.
+fn reap_delete_tombstones(ctx: &SimctlContext) -> Result<(), String> {
+    let registry = crate::store::lock_device_set(&ctx.paths)?;
+    let mut claimed = Vec::new();
+    let entries = fs::read_dir(ctx.paths.state_dir.join("devices"))
+        .map_err(|e| format!("read devices: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read device entry: {e}"))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| name.starts_with(".deleted-")) else {
+            continue;
+        };
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let layout = device_layout(&ctx.paths, name);
+            if let Some(guard) = crate::template::try_device_lock(&layout)? {
+                claimed.push((layout.device_dir, guard));
+            }
+        }
+    }
+    drop(registry.unlock());
+    drop(registry);
+    for (path, _guard) in claimed {
+        crate::session::remove_dir_tree(&path, ctx.engine)?;
+    }
+    Ok(())
+}
+
 fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
+    if let Err(err) = reap_delete_tombstones(ctx) {
+        return SimctlOutcome::err(1, err);
+    }
     let (runtimes, set) = match load_inventory(&ctx.paths) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -612,6 +643,9 @@ fn detach_devices(
 }
 
 fn exec_erase(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
+    if let Err(err) = reap_delete_tombstones(ctx) {
+        return SimctlOutcome::err(1, err);
+    }
     let set = match load_device_set(&ctx.paths) {
         Ok(set) => set,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -1487,11 +1521,11 @@ fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlO
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
     let rt = find_device_runtime(&runtimes, &dev);
     let target_arch = crate::ipa::target_arch(rt);
-    let prepared = match crate::ipa::prepare_install_app(
-        app_path,
-        target_arch,
-        &ctx.paths.state_dir.join("tmp"),
-    ) {
+    let scratch = ctx.paths.state_dir.join("tmp");
+    if let Err(err) = crate::ipa::reap_install_staging(&scratch) {
+        return SimctlOutcome::err(1, format!("simctl install: clean staging: {err}"));
+    }
+    let prepared = match crate::ipa::prepare_install_app(app_path, target_arch, &scratch) {
         Ok(prepared) => prepared,
         Err(err) => return SimctlOutcome::err(1, format!("simctl install: {err}")),
     };
@@ -2263,6 +2297,30 @@ mod tests {
         drop(guard);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn erase_and_delete_reap_only_abandoned_tombstones() {
+        let (root, ctx, _) = selector_fixture();
+        let devices = ctx.paths.state_dir.join("devices");
+        let orphan = devices.join(".deleted-orphan");
+        let active = devices.join(".deleted-active");
+        let link = devices.join(".deleted-link");
+        fs::create_dir_all(orphan.join("session/data")).unwrap();
+        fs::create_dir(&active).unwrap();
+        std::os::unix::fs::symlink(&active, &link).unwrap();
+        let guard = fs::File::open(&active).unwrap();
+        guard.lock().unwrap();
+        let erase = exec_erase(&ctx, &EraseTarget::Device("second".to_owned()));
+        assert_eq!(erase.exit_code, 0, "{}", erase.stderr);
+        assert!(!orphan.exists());
+        assert!(active.exists());
+        guard.unlock().unwrap();
+        let delete = exec_delete(&ctx, &DeleteTarget::Device("third".to_owned()));
+        assert_eq!(delete.exit_code, 0, "{}", delete.stderr);
+        assert!(!active.exists());
+        assert!(link.is_symlink());
         fs::remove_dir_all(root).unwrap();
     }
 

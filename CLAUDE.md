@@ -63,8 +63,9 @@ user state under `~/.local/share/xtoolbox` or `~/.local/share/xsim`.
 ## Commits
 
 - Keep commits small, logical, and cleanly scoped on `main`. Never push.
-- End every AI-created commit message with one `Co-Authored-By:` trailer:
+- End every AI-created commit message with one trailer identifying the provider
+  and exact model that made the commit. Use that provider's attribution email.
 
 ```text
-Co-Authored-By: Google gemini-pro-orchestrator-neon <noreply@google.com>
+Co-Authored-By: <Provider> <Exact Model> <attribution-email>
 ```

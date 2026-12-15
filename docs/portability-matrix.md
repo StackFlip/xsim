@@ -89,16 +89,16 @@ Both runs used three concurrent `lavapipe-1x` devices sharing one `xsim-gpud`.
 The [Lavapipe benchmark](../runtime/bench_lavapipe_ci.py) reports container
 memory separately from process RSS.
 
-| Run | Total container memory | Anonymous container memory | Strict compatibility audit |
-| --- | --- | --- | --- |
-| Wave 3 | 6.08 GiB | Not recorded here | `0/0/0` on all three devices |
-| Wave 4 | 6.40 GiB | 3.90 GiB | `0/0/0` on all three devices |
+| Run | Host and containers combined | Containers only | Anonymous container memory | Strict compatibility audit |
+| --- | --- | --- | --- | --- |
+| Wave 3 | 5.94 GiB | 4.99 GiB | Not recorded here | `0/0/0` on all three devices |
+| Wave 4 | 6.25 GiB | 5.30 GiB | 3.81 GiB | `0/0/0` on all three devices |
 
 Wave 4 also collected kernel same-page merging (KSM) counters. The totals
 alone do not establish how much memory KSM saved.
 
-On NVIDIA, all five warm-boot cycles completed snapshot save, list, restore
-and delete. Each cycle passed the strict compatibility audit (`0/0/0`).
+On NVIDIA, all five warm-boot cycles passed the strict compatibility audit
+(`0/0/0`). Cycle 1 also verified snapshot save, list, restore and delete.
 
 ## Current interfaces and display behavior (`b97a0b3`)
 

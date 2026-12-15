@@ -105,6 +105,9 @@ const MIN_CONTAINER_SHM_BYTES: u64 = 64 * 1024 * 1024;
 /// Embedded `in_container_boot.py` entrypoint staged cleanly alongside device sessions.
 pub const EMBEDDED_IN_CONTAINER_BOOT_PY: &str =
     include_str!("../../../runtime/in_container_boot.py");
+// Keep the inline OCI boot script within its 64 KiB budget.
+const _: () = assert!(EMBEDDED_IN_CONTAINER_BOOT_PY.len() <= 65_536);
+
 /// In-container read-only mount point for staged `dyld_sim_shared_cache` files.
 pub const CONTAINER_DYLD_CACHE_MOUNT: &str = "/var/lib/xsim/dyld-cache";
 /// In-container path where `in_container_boot.py` is bind-mounted read-only.

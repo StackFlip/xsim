@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Measure both software profiles on a shutdown device using the real serve.sock."""
+"""Measure both software profiles on a shutdown device using the real serve.sock.
+
+shm_drop_count counts frame sequences skipped by the sampler. A sequence gap
+can reflect sampler scheduling and does not establish a renderer drop.
+"""
 
 from __future__ import annotations
 
@@ -26,7 +30,7 @@ from runtime.run_compat_suite import analyze_png_metrics
 from runtime.xctest_runner import unix_get
 
 PROFILES = ("lavapipe-1x", "lavapipe-2x")
-IDLE_GAP_MS = 100.0
+type SwipeWindow = tuple[float, float]
 TWO_VSYNC_MS = 33.3
 
 
@@ -118,11 +122,13 @@ def wait_for_home_settled(record: dict[str, Any], timeout: float = 90.0) -> floa
         time.sleep(0.5)
 
 
-def active_swipes(sock: Path) -> tuple[int, float]:
-    """Perform two horizontal Home swipes and return `(active_frames, active_fps)`."""
+def active_swipes(sock: Path) -> tuple[int, float, list[SwipeWindow]]:
+    """Time each synchronous input request separately from the settling pauses."""
+    windows = []
     _, _, before = health(sock)
     start = time.monotonic()
     for from_x, to_x in ((0.85, 0.15), (0.15, 0.85)):
+        begin = time.monotonic_ns()
         unix_post_json(
             sock,
             "/input",
@@ -138,24 +144,26 @@ def active_swipes(sock: Path) -> tuple[int, float]:
             },
             timeout=5.0,
         )
+        windows.append((begin / 1e9, time.monotonic_ns() / 1e9))
         time.sleep(0.75)
     _, _, after = health(sock)
     elapsed = time.monotonic() - start
     if after < before or elapsed <= 0:
-        return 0, 0.0
+        return 0, 0.0, windows
     frames = after - before
-    return frames, round(frames / elapsed, 3)
+    return frames, round(frames / elapsed, 3), windows
 
 
 def _percentile(ordered: list[float], quantile: float) -> float | None:
     return round(ordered[math.ceil(len(ordered) * quantile) - 1], 3) if ordered else None
 
 
-def _interval_stats(raw: list[float]) -> dict[str, Any]:
+def _interval_stats(raw: list[float], within: list[float]) -> dict[str, Any]:
     intervals = sorted(raw)
-    active = [ms for ms in intervals if ms <= IDLE_GAP_MS]
+    active = sorted(within)
     return {
         "raw_intervals_ms": raw,
+        "in_run_intervals_ms": within,
         "inter_frame_ms_p50": _percentile(intervals, 0.5),
         "inter_frame_ms_p95": _percentile(intervals, 0.95),
         "in_run_inter_frame_ms_p50": _percentile(active, 0.5),
@@ -164,13 +172,21 @@ def _interval_stats(raw: list[float]) -> dict[str, Any]:
     }
 
 
-def frame_timing(times: list[float]) -> dict[str, Any]:
-    """Keep chronological gaps, rounding to nanoseconds before testing cadence boundaries."""
-    raw = [round((b - a) * 1000, 6) for a, b in zip(times, times[1:], strict=False) if b > a]
+def frame_timing(times: list[float], windows: list[SwipeWindow]) -> dict[str, Any]:
+    """Count a gap as active only when both arrivals fall inside the same swipe."""
+    raw = []
+    within = []
+    for a, b in zip(times, times[1:], strict=False):
+        if b <= a:
+            continue
+        ms = round((b - a) * 1000, 6)
+        raw.append(ms)
+        if any(start <= a and b <= end for start, end in windows):
+            within.append(ms)
     span = times[-1] - times[0] if times else 0
     return {
         "active_span_fps": round((len(times) - 1) / span, 3) if span > 0 else None,
-        **_interval_stats(raw),
+        **_interval_stats(raw, within),
     }
 
 
@@ -181,7 +197,7 @@ def _swipe_sample(sock: Path) -> dict[str, Any]:
     # Read a consistent baseline even if a frame arrives during setup.
     first_seq = sampler.last_seq
     try:
-        frames, fps = active_swipes(sock)
+        frames, fps, windows = active_swipes(sock)
     finally:
         sampler.stop()
     # Only the stopped sampler's paired observations expose individual sequence
@@ -195,7 +211,7 @@ def _swipe_sample(sock: Path) -> dict[str, Any]:
             if previous:
                 skipped += seq - previous - 1
             previous = seq
-    return {"active_frames": frames, "active_fps": fps, "shm_drop_count": skipped, **frame_timing(times)}
+    return {"active_frames": frames, "active_fps": fps, "shm_drop_count": skipped, **frame_timing(times, windows)}
 
 
 def _swipe_metrics(sock: Path, repeats: int) -> dict[str, Any]:
@@ -205,18 +221,19 @@ def _swipe_metrics(sock: Path, repeats: int) -> dict[str, Any]:
                 return _swipe_sample(sock)
             except (OSError, ValueError) as exc:
                 print(f"Active swipes unavailable: {exc}", file=sys.stderr)
-        return {"active_frames": 0, "active_fps": 0.0, "shm_drop_count": 0, **frame_timing([])}
+        return {"active_frames": 0, "active_fps": 0.0, "shm_drop_count": 0, **frame_timing([], [])}
 
     active_swipes(sock)  # Discard the warm-up before starting any sampler.
     runs = [_swipe_sample(sock) for _ in range(repeats)]
     summary = {}
     for key in runs[0]:
-        if key == "raw_intervals_ms":
+        if key in ("raw_intervals_ms", "in_run_intervals_ms"):
             continue
         values = [run[key] for run in runs if run[key] is not None]
         summary[key] = {"min": min(values), "median": statistics.median(values), "max": max(values)} if values else None
     # Pool only within-pair intervals. Restarting the sampler is not a frame gap.
     raw = [ms for run in runs for ms in run["raw_intervals_ms"]]
+    within = [ms for run in runs for ms in run["in_run_intervals_ms"]]
     span_ms = sum(raw)
     return {
         "repeats": repeats,
@@ -225,7 +242,7 @@ def _swipe_metrics(sock: Path, repeats: int) -> dict[str, Any]:
         "active_fps": statistics.median(run["active_fps"] for run in runs),
         "active_span_fps": round(len(raw) * 1000 / span_ms, 3) if span_ms else None,
         "shm_drop_count": sum(run["shm_drop_count"] for run in runs),
-        **_interval_stats(raw),
+        **_interval_stats(raw, within),
     }
 
 
@@ -296,6 +313,7 @@ def sample(record: dict[str, Any], profile: str, dest: Path, seconds: float, rep
     metrics["color_frac"] = round(sum(max(pixel) - min(pixel) >= 20 for pixel in grid) / len(grid), 4)
     return {
         "profile": profile,
+        "host_loadavg": [round(x, 2) for x in os.getloadavg()],
         "width": width,
         "height": height,
         "frames": after - before,

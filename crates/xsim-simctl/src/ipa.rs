@@ -82,11 +82,51 @@ pub fn target_arch(runtime: Option<&DiscoveredRuntime>) -> TargetArch {
     }
 }
 
+const INSTALL_PREFIX: &str = "xsim-install-";
+
+// Only scan simctl's private tmp directory. Library callers can supply a
+// scratch parent that also contains their source bundles.
+pub(crate) fn reap_install_staging(parent: &Path) -> io::Result<()> {
+    let registry = match File::open(parent) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    registry.lock()?;
+    let mut claimed = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(INSTALL_PREFIX.as_bytes())
+            || !entry.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let guard = match File::open(entry.path()) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        match guard.try_lock() {
+            Ok(()) => claimed.push((entry.path(), guard)),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(err)) => return Err(err),
+        }
+    }
+    registry.unlock()?;
+    for (path, _guard) in claimed {
+        fs::remove_dir_all(path)?;
+    }
+    Ok(())
+}
+
 /// Keeps private staging files alive for both the offline and booted installers.
 #[derive(Debug)]
 pub struct PreparedInstallApp {
     app: PathBuf,
-    scratch: Option<PathBuf>,
+    scratch: Option<(PathBuf, File)>,
 }
 
 impl PreparedInstallApp {
@@ -101,15 +141,23 @@ impl PreparedInstallApp {
             .mode(0o700)
             .create(scratch_parent)?;
         let id = crate::store::generate_uuid_v4_upper().map_err(io::Error::other)?;
-        let root = scratch_parent.join(format!("xsim-install-{id}"));
+        // Serialize mkdir and lock acquisition with the reaper. The PID is
+        // diagnostic only, since the kernel releases the lock even on SIGKILL.
+        let registry = File::open(scratch_parent)?;
+        registry.lock()?;
+        let root = scratch_parent.join(format!("{INSTALL_PREFIX}{id}"));
         fs::DirBuilder::new().mode(0o700).create(&root)?;
-        Ok(self.scratch.insert(root))
+        let guard = File::open(&root)?;
+        guard.lock()?;
+        let (path, _) = self.scratch.insert((root, guard));
+        fs::write(path.join(".owner-pid"), std::process::id().to_string())?;
+        Ok(path)
     }
 }
 
 impl Drop for PreparedInstallApp {
     fn drop(&mut self) {
-        if let Some(root) = &self.scratch {
+        if let Some((root, _guard)) = &self.scratch {
             drop(fs::remove_dir_all(root));
         }
     }
@@ -730,4 +778,33 @@ fn signature_header(image: &Image, name: &str, limit: usize, main: bool) -> io::
     blob.extend_from_slice(name.as_bytes());
     blob.push(0);
     Ok(blob)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reaping_install_staging_preserves_active_installs_and_unrelated_entries() {
+        let parent = Path::new("/tmp").join(crate::store::generate_uuid_v4_upper().unwrap());
+        let mut prepared = PreparedInstallApp {
+            app: PathBuf::new(),
+            scratch: None,
+        };
+        let live = prepared.create_scratch(&parent).unwrap().to_owned();
+        let stale = parent.join("xsim-install-abandoned");
+        fs::create_dir_all(stale.join("Payload/Example.app")).unwrap();
+        let other = parent.join("unrelated");
+        fs::create_dir(&other).unwrap();
+        let link = parent.join("xsim-install-link");
+        symlink(&other, &link).unwrap();
+        reap_install_staging(&parent).unwrap();
+        assert!(!stale.exists());
+        assert!(live.join(".owner-pid").is_file());
+        assert!(link.is_symlink());
+        assert!(other.is_dir());
+        drop(prepared);
+        assert!(!live.exists());
+        fs::remove_dir_all(parent).unwrap();
+    }
 }

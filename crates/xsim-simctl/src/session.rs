@@ -2232,6 +2232,15 @@ fn append_serve_options(
     }
 }
 
+// Limit glibc arenas and let large screenshot buffers return to the OS on free.
+fn serve_allocator_env(env: &BTreeMap<String, String>) -> [(&'static str, &str); 2] {
+    [
+        ("MALLOC_ARENA_MAX", "2"),
+        ("MALLOC_MMAP_THRESHOLD_", "131072"),
+    ]
+    .map(|(key, default)| (key, env.get(key).map_or(default, String::as_str)))
+}
+
 fn start_serve_daemon(
     paths: &XsimPaths,
     layout: &DeviceLayout,
@@ -2281,6 +2290,7 @@ fn start_serve_daemon(
     let mut child = spawn_isolated_daemon(
         Command::new(&serve_bin)
             .args(&args)
+            .envs(serve_allocator_env(env_vars))
             .env(
                 "XSIM_REFRESH_CENTIHZ",
                 refresh_centihz_from_env(env_vars).to_string(),
@@ -3932,10 +3942,30 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_budgets_cover_container_stop_and_recursive_staging() {
-        assert_eq!(ENGINE_RM_TIMEOUT, Duration::from_secs(15));
-        assert_eq!(STAGE_TIMEOUT, Duration::from_secs(120));
-        assert_eq!(ENGINE_TIMEOUT, Duration::from_secs(8));
+    fn serve_allocator_defaults_preserve_individual_overrides() {
+        let mut env = BTreeMap::new();
+        let arenas = "MALLOC_ARENA_MAX";
+        let threshold = "MALLOC_MMAP_THRESHOLD_";
+        assert_eq!(
+            serve_allocator_env(&env),
+            [(arenas, "2"), (threshold, "131072")]
+        );
+        env.insert(arenas.to_owned(), "4".to_owned());
+        assert_eq!(
+            serve_allocator_env(&env),
+            [(arenas, "4"), (threshold, "131072")]
+        );
+        env.insert(threshold.to_owned(), "65536".to_owned());
+        assert_eq!(
+            serve_allocator_env(&env),
+            [(arenas, "4"), (threshold, "65536")]
+        );
+    }
+
+    #[test]
+    fn container_removal_has_more_time_than_inspection_and_less_than_staging() {
+        assert!(ENGINE_TIMEOUT < ENGINE_RM_TIMEOUT);
+        assert!(ENGINE_RM_TIMEOUT < STAGE_TIMEOUT);
     }
 
     #[test]

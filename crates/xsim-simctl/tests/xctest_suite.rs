@@ -1142,24 +1142,27 @@ EOF"#;
     fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn hosted_app_with_bundle_id_launches_via_frontboard_and_collects_logs() {
-    let root = fresh_temp_dir("hosted-fb");
-    let ctx = staged_context(&root).unwrap();
-    fs::create_dir_all(root.join("Host.app/PlugIns/HostTests.xctest")).unwrap();
-    fs::write(root.join("Host.app/Host"), []).unwrap();
+fn hosted_fixture(root: &Path) -> std::io::Result<SimctlContext> {
+    let ctx = staged_context(root)?;
+    fs::create_dir_all(root.join("Host.app/PlugIns/HostTests.xctest"))?;
+    fs::write(root.join("Host.app/Host"), [])?;
     fs::write(
         root.join("Host.app/Info.plist"),
         "<plist><dict><key>CFBundleIdentifier</key><string>dev.test.Host</string><key>CFBundleExecutable</key><string>Host</string></dict></plist>",
-    )
-    .unwrap();
+    )?;
     fs::write(
         root.join("plan.xctestrun"),
         r"<plist><dict><key>HostTests</key><dict>
     <key>TestHostPath</key><string>Host.app</string>
     <key>TestBundlePath</key><string>__TESTHOST__/PlugIns/HostTests.xctest</string></dict></dict></plist>",
-    )
-    .unwrap();
+    )?;
+    Ok(ctx)
+}
+
+#[test]
+fn hosted_app_with_bundle_id_launches_via_frontboard_and_collects_logs() {
+    let root = fresh_temp_dir("hosted-fb");
+    let ctx = hosted_fixture(&root).unwrap();
     let script = r#"
 test "$1" = simctl && test "$3" = D
 case "$2" in
@@ -1201,6 +1204,106 @@ esac
     assert_eq!(summary["total_count"], 1);
     assert_eq!(summary["failed_count"], 0);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "isolate the fake engine PATH and capture stderr in a child test"
+)]
+fn hosted_timeout_allows_guest_teardown_and_collects_partial_artifacts() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const ROOT: &str = "XSIM_TEST_HOSTED_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        run_hosted_timeout_fixture(Path::new(&root)).unwrap();
+        return;
+    }
+    let root = fresh_temp_dir("hosted-timeout");
+    let engine = root.join("docker");
+    fs::write(
+        &engine,
+        r#"#!/bin/sh
+set -eu
+test "$1" = exec
+test "$7" = exit || exit 0
+test "$9" = 1
+sleep 1.1
+exit 124
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "hosted_timeout_allows_guest_teardown_and_collects_partial_artifacts",
+            "--nocapture",
+        ])
+        .env(ROOT, &root)
+        .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("warning: invalid XSIM_XCTEST_HOSTED_TIMEOUT_SECS"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("XSIM_XCTEST_TIMEOUT_SECS"), "{stderr}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn run_hosted_timeout_fixture(root: &Path) -> std::io::Result<()> {
+    let mut ctx = hosted_fixture(root)?;
+    ctx.env_vars
+        .insert("XSIM_XCTEST_HOSTED_TIMEOUT_SECS".into(), "bad".into());
+    ctx.env_vars
+        .insert("XSIM_XCTEST_TIMEOUT_SECS".into(), "1".into());
+    let script = r#"
+case "$2" in
+  install) exit 0 ;;
+  get_app_container) echo /Volumes/SystemRoot/Host.app ;;
+  terminate) echo "$4" >> terminated ;;
+  launch)
+    echo '{"udid":"D","engine":"docker","container_name":"stub","socket_dir":".","session_dir":"."}' > devices/D/session.json
+    echo partial-stdout > "$base/xsim-tests/output/host.stdout.log"
+    echo partial-stderr > "$base/xsim-tests/output/host.stderr.log"
+    echo partial-event > "$base/xsim-tests/output/events.jsonl"
+    echo profile > "$base/xsim-tests/output/test.profraw"
+    ;;
+  *) exit 2 ;;
+esac
+"#;
+    let run = staged_run(&ctx, root, script, &["--coverage"])?;
+    assert_eq!(run.exit_code, 1, "{run:?}");
+    for marker in [
+        "hosted test app `dev.test.Host` timed out",
+        "partial-stdout",
+        "partial-stderr",
+        "partial-event",
+    ] {
+        assert!(run.stderr.contains(marker), "{run:?}");
+    }
+    let state = &ctx.paths.state_dir;
+    assert_eq!(
+        fs::read_to_string(state.join("terminated"))?,
+        "dev.test.Host\ndev.test.Host\n"
+    );
+    let summary: Value = serde_json::from_str(&run.stdout)?;
+    let run_id = summary
+        .get("run_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| std::io::Error::other("missing run id"))?;
+    let profiles = state.join("fleet/profraw").join(run_id);
+    let mut copied = Vec::new();
+    for entry in profiles.read_dir()? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "profraw") {
+            copied.push(fs::read(path)?);
+        }
+    }
+    assert_eq!(copied, [b"profile\n"]);
+    Ok(())
 }
 
 fn run_ci_fixture(
