@@ -50,9 +50,17 @@ impl OpusEncoder {
     /// Returns an error if `libopus.so.0` is absent or creation fails.
     pub fn try_new() -> Result<Self, String> {
         let lib = load_opus_lib()?;
-        let create_fn = load_sym::<OpusEncoderCreateFn>(&lib, b"opus_encoder_create\0")?;
-        let encode_float = load_sym::<OpusEncodeFloatFn>(&lib, b"opus_encode_float\0")?;
-        let destroy_fn = load_sym::<OpusEncoderDestroyFn>(&lib, b"opus_encoder_destroy\0")?;
+        // SAFETY: The C constructor takes rate, channels, mode and error output, returning
+        // an encoder pointer. The local library stays loaded through creation and moves into Self.
+        let create_fn: OpusEncoderCreateFn =
+            unsafe { super::load_sym(&lib, b"opus_encoder_create\0")? };
+        // SAFETY: The float ABI takes interleaved f32 PCM and a byte output buffer.
+        // Self owns the library for every encode call.
+        let encode_float: OpusEncodeFloatFn =
+            unsafe { super::load_sym(&lib, b"opus_encode_float\0")? };
+        // SAFETY: The C destructor takes just the encoder pointer. Drop runs before _lib unloads.
+        let destroy_fn: OpusEncoderDestroyFn =
+            unsafe { super::load_sym(&lib, b"opus_encoder_destroy\0")? };
 
         let mut err: c_int = 0;
         // SAFETY: `opus_encoder_create` writes error status into `err` and returns owned pointer.
@@ -128,15 +136,4 @@ fn load_opus_lib() -> Result<Library, String> {
         }
     }
     Err("libopus.so.0 not found".to_owned())
-}
-
-fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
-    // SAFETY: Caller supplies null-terminated `libopus` C API symbol name and matching type.
-    let sym: libloading::Symbol<'_, T> = unsafe { lib.get(name) }.map_err(|e| {
-        format!(
-            "missing opus symbol {:?}: {e}",
-            String::from_utf8_lossy(name)
-        )
-    })?;
-    Ok(*sym)
 }

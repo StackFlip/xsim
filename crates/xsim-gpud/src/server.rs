@@ -55,13 +55,7 @@ fn enable_memory_merge() -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn configure_ksm(value: Option<&str>, enable: impl FnOnce() -> io::Result<()>) {
-    let requested = value.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    });
+fn configure_ksm(requested: bool, enable: impl FnOnce() -> io::Result<()>) {
     if requested && let Err(err) = enable() {
         let reason = match err.raw_os_error() {
             Some(libc::EINVAL | libc::ENOSYS) => "unsupported",
@@ -69,18 +63,6 @@ fn configure_ksm(value: Option<&str>, enable: impl FnOnce() -> io::Result<()>) {
         };
         log_line(&format!("xsim-gpud PR_SET_MEMORY_MERGE {reason}: {err}"));
     }
-}
-
-#[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "daemon startup reads process-local KSM opt-in"
-)]
-fn configure_ksm_from_env() {
-    configure_ksm(
-        std::env::var("XSIM_GPUD_KSM").ok().as_deref(),
-        enable_memory_merge,
-    );
 }
 
 extern "C" fn handle_signal(_sig: libc::c_int) {
@@ -1971,7 +1953,7 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
     FRAME_TRACE.store(args.frame_trace, Ordering::Relaxed);
     install_signal_handlers()?;
     #[cfg(target_os = "linux")]
-    configure_ksm_from_env();
+    configure_ksm(args.enable_ksm, enable_memory_merge);
 
     let host = VulkanHost::open_for_uuid(
         args.cache_dir.clone(),
@@ -2057,29 +2039,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn ksm_only_invokes_memory_merge_for_explicit_opt_in() {
-        for value in [
-            None,
-            Some(""),
-            Some("0"),
-            Some("false"),
-            Some("no"),
-            Some("off"),
-            Some("2"),
-        ] {
+        for requested in [false, true] {
             let mut called = false;
-            configure_ksm(value, || {
+            configure_ksm(requested, || {
                 called = true;
                 Ok(())
             });
-            assert!(!called, "{value:?}");
-        }
-        for value in ["1", " True ", "YES", "on"] {
-            let mut called = false;
-            configure_ksm(Some(value), || {
-                called = true;
-                Ok(())
-            });
-            assert!(called);
+            assert_eq!(called, requested);
         }
     }
 
@@ -2087,7 +2053,7 @@ mod tests {
     #[test]
     fn ksm_unavailable_or_denied_does_not_fail_startup() {
         for errno in [libc::EINVAL, libc::ENOSYS, libc::EPERM] {
-            configure_ksm(Some("1"), || Err(io::Error::from_raw_os_error(errno)));
+            configure_ksm(true, || Err(io::Error::from_raw_os_error(errno)));
         }
     }
 

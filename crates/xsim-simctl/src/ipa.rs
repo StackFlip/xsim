@@ -95,13 +95,13 @@ impl PreparedInstallApp {
         &self.app
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "private install staging at the host I/O boundary"
-    )]
-    fn create_scratch(&mut self) -> io::Result<&Path> {
+    fn create_scratch(&mut self, scratch_parent: &Path) -> io::Result<&Path> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(scratch_parent)?;
         let id = crate::store::generate_uuid_v4_upper().map_err(io::Error::other)?;
-        let root = std::env::temp_dir().join(format!("xsim-install-{id}"));
+        let root = scratch_parent.join(format!("xsim-install-{id}"));
         fs::DirBuilder::new().mode(0o700).create(&root)?;
         Ok(self.scratch.insert(root))
     }
@@ -116,16 +116,21 @@ impl Drop for PreparedInstallApp {
 }
 
 /// Inspect a raw bundle, Xcode archive or compressed archive, staging only necessary changes.
+/// Create private staging under `scratch_parent` on demand and remove it on drop.
 ///
 /// # Errors
 /// Rejects unsafe archives, incompatible binaries and malformed signing inputs.
-pub fn prepare_install_app(path: &Path, arch: TargetArch) -> io::Result<PreparedInstallApp> {
+pub fn prepare_install_app(
+    path: &Path,
+    arch: TargetArch,
+    scratch_parent: &Path,
+) -> io::Result<PreparedInstallApp> {
     let mut prepared = PreparedInstallApp {
         app: path.to_owned(),
         scratch: None,
     };
     if path.is_file() {
-        let root = prepared.create_scratch()?;
+        let root = prepared.create_scratch(scratch_parent)?;
         extract_archive(path, root)?;
         prepared.app = find_app(root)?;
     } else if path.extension().is_some_and(|ext| ext == "xcarchive") {
@@ -152,7 +157,7 @@ pub fn prepare_install_app(path: &Path, arch: TargetArch) -> io::Result<Prepared
             let name = source
                 .file_name()
                 .ok_or_else(|| invalid("missing app name"))?;
-            let dest = prepared.create_scratch()?.join(name);
+            let dest = prepared.create_scratch(scratch_parent)?.join(name);
             copy_bundle(&source, &dest, &entries)?;
             prepared.app = dest;
         }

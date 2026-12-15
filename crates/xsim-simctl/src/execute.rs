@@ -1453,7 +1453,11 @@ fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlO
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
     let rt = find_device_runtime(&runtimes, &dev);
     let target_arch = crate::ipa::target_arch(rt);
-    let prepared = match crate::ipa::prepare_install_app(app_path, target_arch) {
+    let prepared = match crate::ipa::prepare_install_app(
+        app_path,
+        target_arch,
+        &ctx.paths.state_dir.join("tmp"),
+    ) {
         Ok(prepared) => prepared,
         Err(err) => return SimctlOutcome::err(1, format!("simctl install: {err}")),
     };

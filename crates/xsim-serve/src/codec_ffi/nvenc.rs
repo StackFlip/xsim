@@ -733,12 +733,21 @@ fn init_cuda_device(
     ),
     String,
 > {
-    let cu_init: CuInitFn = load_sym(cuda_lib, b"cuInit\0")?;
-    let cu_dev_get: CuDeviceGetFn = load_sym(cuda_lib, b"cuDeviceGet\0")?;
-    let cu_ctx_create: CuCtxCreateFn = load_sym(cuda_lib, b"cuCtxCreate_v2\0")?;
-    let cu_ctx_push: CuCtxPushCurrentFn = load_sym(cuda_lib, b"cuCtxPushCurrent_v2\0")?;
-    let cu_ctx_pop: CuCtxPopCurrentFn = load_sym(cuda_lib, b"cuCtxPopCurrent_v2\0")?;
-    let cu_ctx_destroy: CuCtxDestroyFn = load_sym(cuda_lib, b"cuCtxDestroy_v2\0")?;
+    // SAFETY: CuInitFn matches cuInit(unsigned int). The driver is borrowed through this call.
+    let cu_init: CuInitFn = unsafe { super::load_sym(cuda_lib, b"cuInit\0")? };
+    // SAFETY: CuDeviceGetFn takes a device output and ordinal while cuda_lib is borrowed.
+    let cu_dev_get: CuDeviceGetFn = unsafe { super::load_sym(cuda_lib, b"cuDeviceGet\0")? };
+    // SAFETY: The v2 create ABI takes a context output, flags and device. NvencRuntime owns cuda_lib.
+    let cu_ctx_create: CuCtxCreateFn = unsafe { super::load_sym(cuda_lib, b"cuCtxCreate_v2\0")? };
+    // SAFETY: The v2 push ABI takes a context handle. NvencRuntime retains the driver for all calls.
+    let cu_ctx_push: CuCtxPushCurrentFn =
+        unsafe { super::load_sym(cuda_lib, b"cuCtxPushCurrent_v2\0")? };
+    // SAFETY: The v2 pop ABI takes a context output. NvencRuntime retains the driver for all calls.
+    let cu_ctx_pop: CuCtxPopCurrentFn =
+        unsafe { super::load_sym(cuda_lib, b"cuCtxPopCurrent_v2\0")? };
+    // SAFETY: The v2 destroy ABI takes a context handle. NvencRuntime outlives all contexts.
+    let cu_ctx_destroy: CuCtxDestroyFn =
+        unsafe { super::load_sym(cuda_lib, b"cuCtxDestroy_v2\0")? };
 
     // SAFETY: `cuInit(0)` initializes CUDA driver API idempotently.
     let rc_init = unsafe { cu_init(0) };
@@ -755,8 +764,13 @@ fn init_cuda_device(
 }
 
 fn create_nvenc_fn_table(nvenc_lib: &Library) -> Result<(u32, u32, Vec<u64>), String> {
-    let max_ver_fn: NvMaxVerFn = load_sym(nvenc_lib, b"NvEncodeAPIGetMaxSupportedVersion\0")?;
-    let create_inst: NvCreateInstFn = load_sym(nvenc_lib, b"NvEncodeAPICreateInstance\0")?;
+    // SAFETY: The C API writes a u32 version and returns status while nvenc_lib is borrowed.
+    let max_ver_fn: NvMaxVerFn =
+        unsafe { super::load_sym(nvenc_lib, b"NvEncodeAPIGetMaxSupportedVersion\0")? };
+    // SAFETY: The C API fills a function table and returns status. NvencRuntime owns both
+    // the table and nvenc_lib so the driver remains loaded for every table call.
+    let create_inst: NvCreateInstFn =
+        unsafe { super::load_sym(nvenc_lib, b"NvEncodeAPICreateInstance\0")? };
     let mut max_v: u32 = 0;
     // SAFETY: Writes packed NVENC max `(major << 4) | minor` version into `max_v`.
     let rc_ver = unsafe { max_ver_fn(&raw mut max_v) };
@@ -847,13 +861,6 @@ fn load_lib(candidates: &[&str], err_label: &str) -> Result<Library, String> {
         }
     }
     Err(format!("{err_label} not found"))
-}
-
-fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
-    // SAFETY: Caller supplies null-terminated C API symbol name and matching ABI signature.
-    let sym: libloading::Symbol<'_, T> = unsafe { lib.get(name) }
-        .map_err(|e| format!("missing symbol {:?}: {e}", String::from_utf8_lossy(name)))?;
-    Ok(*sym)
 }
 
 fn table_fn<F: Copy>(table: &[u64], slot: usize) -> Result<F, String> {

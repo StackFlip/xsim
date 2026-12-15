@@ -26,8 +26,6 @@ use xsim_simctl::execute::{SimctlContext, execute_simctl};
 use xsim_simctl::parse_simctl_args;
 use xsim_viewer::{PresentMode, TargetFpsTier, VIEWER_USAGE, ViewerConfig};
 
-/// Exit code returned when a valid Stage 4.2+ command is not yet wired to a live runtime.
-pub const EXIT_UNIMPLEMENTED: i32 = 2;
 /// Standard BSD `EX_USAGE` exit code for malformed CLI arguments or flags.
 pub const EXIT_USAGE: i32 = 64;
 const DEFAULT_GPUD_ASYNC_QUEUE_DEPTH: u8 = 4;
@@ -155,7 +153,7 @@ fn dispatch_subcommand(
                 handle_internal(r, e, eng)
             })
         }
-        "serve" => handle_serve(rest),
+        "serve" => handle_serve(rest, env_vars),
         "viewer" => handle_viewer(rest),
         "gpud" => handle_gpud(rest, env_vars),
         _ => CliOutcome {
@@ -550,9 +548,17 @@ fn handle_internal(
     }
 }
 
-fn handle_serve(args: &[String]) -> CliOutcome {
-    match xsim_serve::config::parse_serve_args(args) {
-        Ok(cfg) => match xsim_serve::server::run_foreground(&cfg, &mut io::stdout().lock()) {
+fn handle_serve(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutcome {
+    let parsed =
+        xsim_serve::auth::ServeOptions::from_args_and_lookup(args.iter().cloned(), |key| {
+            env_vars.get(key).cloned()
+        });
+    match parsed {
+        Ok((cfg, opts)) => match xsim_serve::server::run_foreground_with_options(
+            &cfg,
+            opts,
+            &mut io::stdout().lock(),
+        ) {
             Ok(()) => CliOutcome {
                 exit_code: 0,
                 stdout: String::new(),

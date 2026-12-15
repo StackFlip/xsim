@@ -459,6 +459,43 @@ fn verify_multi_display_queries(addr: SocketAddr, jwt: &str) -> Result<(), Box<d
 }
 
 #[test]
+fn dyld_prefetch_options_allow_clean_shutdown_and_restart() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("prefetch")?;
+    let cache = root.join("dyld");
+    fs::create_dir(&cache)?;
+    fs::write(cache.join("dyld_sim_shared_cache_arm64"), b"fixture")?;
+    let mut cfg = base_cfg(&root, false);
+    cfg.prefetch_dyld_dir = Some(cache);
+    for dyld_prefetch_enabled in [false, true] {
+        let options = ServeOptions {
+            dyld_prefetch_enabled,
+            ..ServeOptions::default()
+        };
+        let handle = ServeHandle::start_with_options(&cfg, options)?;
+        let addr = handle.bound_http_addr().ok_or("missing HTTP address")?;
+        assert_eq!(http_req(addr, "GET", "/health", &[], &[])?.0, 200);
+        handle.shutdown();
+        assert!(!cfg.display_socket.exists());
+        assert!(!cfg.input_socket.exists());
+        assert!(!root.join("serve.sock").exists());
+        assert!(!cfg.effective_shm_path().exists());
+        // Enabled workers may skip warming on low-memory hosts or stop at shutdown.
+        if !dyld_prefetch_enabled {
+            for entry in fs::read_dir(&root)? {
+                assert!(
+                    !entry?
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(b".dyld-prefetched-")
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn multi_display_routing_hub_oauth_mcp_and_in_process_ws_h264_e2e() -> Result<(), Box<dyn Error>> {
     let root = temp_dir("e2e")?;
     let leases = root.join("fleet").join("leases");
@@ -478,6 +515,7 @@ fn multi_display_routing_hub_oauth_mcp_and_in_process_ws_h264_e2e() -> Result<()
     let opts = ServeOptions {
         auth,
         state_dir: Some(root.clone()),
+        mic_source: None,
         ..ServeOptions::default()
     };
     let cfg = base_cfg(&root, true);

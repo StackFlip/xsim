@@ -37,12 +37,13 @@ pub struct ServeHandle {
 }
 
 impl ServeHandle {
-    /// Start `xsim-serve` display ingest, Indigo input forwarder, and HTTP/WebSocket endpoints.
+    /// Start `xsim-serve` with default options, including disabled authentication.
+    /// Use [`Self::start_with_options`] to supply authentication or other runtime settings.
     ///
     /// # Errors
     /// Returns an error string if configuration is invalid or any socket listener fails to bind.
     pub fn start(config: &ServeConfig) -> Result<Self, String> {
-        Self::start_with_options(config, ServeOptions::from_env())
+        Self::start_with_options(config, ServeOptions::default())
     }
 
     /// Start `xsim-serve` with explicit [`ServeOptions`] for auth, hub discovery, and codec preference.
@@ -62,18 +63,9 @@ impl ServeHandle {
 
         let (display_listener, input_listener, audio_listener, tcp_listener, unix_http_listener) =
             bind_endpoints(config)?;
-        let a11y_listener = config
-            .a11y_socket
-            .as_deref()
-            .map(bind_unix_listener_blocking)
-            .transpose()
-            .map_err(|e| format!("bind a11y_socket failed: {e}"))?;
-        let webinspector_listener = config
-            .webinspector_socket
-            .as_deref()
-            .map(bind_unix_listener_blocking)
-            .transpose()
-            .map_err(|e| format!("bind webinspector_socket failed: {e}"))?;
+        let a11y_listener = bind_optional_listener(config.a11y_socket.as_deref(), "a11y_socket")?;
+        let webinspector_listener =
+            bind_optional_listener(config.webinspector_socket.as_deref(), "webinspector_socket")?;
         let http_addr = tcp_listener
             .as_ref()
             .and_then(|listener| listener.local_addr().ok());
@@ -81,7 +73,8 @@ impl ServeHandle {
         let store = Arc::new(FrameStore::new());
         let input = Arc::new(InputForwarder::new());
         let audio = config.audio_socket.as_ref().map(|_| {
-            Arc::new(AudioServer::new(config.audio_backend).with_live_source(mic_source()))
+            let source = mic_source(options.mic_source.as_deref());
+            Arc::new(AudioServer::new(config.audio_backend).with_live_source(source))
         });
         let shutdown = Arc::new(AtomicBool::new(false));
         let trace = config.verbosity == LogVerbosity::FrameTrace;
@@ -98,6 +91,7 @@ impl ServeHandle {
             trace,
         );
 
+        let prefetch = options.dyld_prefetch_enabled;
         let sessions = Arc::new(Sessions::default());
         let ctx = ServeCtx {
             sessions: Arc::clone(&sessions),
@@ -115,7 +109,7 @@ impl ServeHandle {
             http_addr,
         };
         spawn_http_threads(tcp_listener, unix_http_listener, ctx, &mut threads);
-        threads.extend(spawn_prefetch_thread(config, &shutdown));
+        threads.extend(spawn_prefetch_thread(config, prefetch, &shutdown));
 
         Ok(Self {
             config: config.clone(),
@@ -214,15 +208,17 @@ impl ServeHandle {
     }
 }
 
+fn bind_optional_listener(path: Option<&Path>, name: &str) -> Result<Option<UnixListener>, String> {
+    path.map(bind_unix_listener_blocking)
+        .transpose()
+        .map_err(|e| format!("bind {name} failed: {e}"))
+}
+
 /// Only explicit backend names enable hardware microphone access.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "serve-sim process configuration boundary"
-)]
-fn mic_source() -> AudioBackendKind {
-    match std::env::var("XSIM_SERVE_MIC_SOURCE").as_deref() {
-        Ok("pipewire") => AudioBackendKind::PipeWire,
-        Ok("pulse") => AudioBackendKind::Pulse,
+fn mic_source(source: Option<&str>) -> AudioBackendKind {
+    match source {
+        Some("pipewire") => AudioBackendKind::PipeWire,
+        Some("pulse") => AudioBackendKind::Pulse,
         _ => AudioBackendKind::Null,
     }
 }
@@ -409,12 +405,13 @@ impl Drop for ServeHandle {
     }
 }
 
-/// Start `xsim-serve`, write the ready line to `ready_out`, and block until `POST /shutdown`.
+/// Start `xsim-serve` with default options, write the ready line, and wait for `POST /shutdown`.
+/// Use [`run_foreground_with_options`] to supply authentication or other runtime settings.
 ///
 /// # Errors
 /// Returns an error string if binding sockets fails.
 pub fn run_foreground(config: &ServeConfig, ready_out: &mut dyn Write) -> Result<(), String> {
-    run_foreground_with_options(config, ServeOptions::from_env(), ready_out)
+    run_foreground_with_options(config, ServeOptions::default(), ready_out)
 }
 
 /// Start `xsim-serve` with explicit [`ServeOptions`], emit ready line, and wait for shutdown.
@@ -434,4 +431,18 @@ pub fn run_foreground_with_options(
     while !handle.is_shutting_down() && !handle.store().wait_shutdown(Duration::from_millis(250)) {}
     handle.shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_live_sources_enable_microphone_capture() {
+        for source in [None, Some(""), Some("auto"), Some("unknown")] {
+            assert_eq!(mic_source(source), AudioBackendKind::Null);
+        }
+        assert_eq!(mic_source(Some("pipewire")), AudioBackendKind::PipeWire);
+        assert_eq!(mic_source(Some("pulse")), AudioBackendKind::Pulse);
+    }
 }

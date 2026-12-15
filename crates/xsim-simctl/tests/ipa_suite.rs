@@ -245,8 +245,9 @@ fn retags_ipa_and_refreshes_signed_and_unsigned_images_on_both_cpus() {
         fs::write(plugin.join("Small"), macho(cpu, 2, false)).unwrap();
         let archive = fixture.archive("ipa", "");
         let original = fs::read(&archive).unwrap();
-        let prepared = prepare_install_app(&archive, arch).unwrap();
+        let prepared = prepare_install_app(&archive, arch, &fixture.0).unwrap();
         let staged = prepared.app_path().to_owned();
+        assert!(staged.starts_with(&fixture.0));
         let nested = staged.join("PlugIns/Small.appex");
         verify_signature(&fs::read(staged.join("Sample")).unwrap(), cpu);
         verify_signature(&fs::read(nested.join("Small")).unwrap(), cpu);
@@ -279,7 +280,7 @@ fn xcarchive_stages_only_the_top_level_app_on_both_cpus() {
         let image = macho(cpu, 2, true);
         let app = apps.join("Sample.app");
         fs::rename(fixture.app(&image, "iPhoneOS"), &app).unwrap();
-        let prepared = prepare_install_app(&archive, arch).unwrap();
+        let prepared = prepare_install_app(&archive, arch, &fixture.0).unwrap();
         verify_plist(prepared.app_path());
         verify_signature(&fs::read(prepared.app_path().join("Sample")).unwrap(), cpu);
         assert_eq!(fs::read(app.join("Sample")).unwrap(), image);
@@ -287,13 +288,13 @@ fn xcarchive_stages_only_the_top_level_app_on_both_cpus() {
         let simulator = fixture.app(&macho(cpu, 7, true), "iPhoneSimulator");
         fs::remove_dir_all(&app).unwrap();
         fs::rename(simulator, &app).unwrap();
-        let prepared = prepare_install_app(&archive, arch).unwrap();
+        let prepared = prepare_install_app(&archive, arch, &fixture.0).unwrap();
         assert_eq!(prepared.app_path(), app.canonicalize().unwrap());
     }
 }
 
-fn reject_xcarchive(archive: &Path, message: &str) {
-    let err = prepare_install_app(archive, TargetArch::Arm64)
+fn reject_xcarchive(fixture: &Fixture, archive: &Path, message: &str) {
+    let err = prepare_install_app(archive, TargetArch::Arm64, &fixture.0)
         .unwrap_err()
         .to_string();
     assert!(err.contains(message), "{err}");
@@ -305,15 +306,15 @@ fn xcarchive_requires_applications_and_exactly_one_app_directory() {
     let archive = fixture.0.join("Sample.xcarchive");
     let apps = archive.join("Products/Applications");
     fs::create_dir(&archive).unwrap();
-    reject_xcarchive(&archive, "Products");
+    reject_xcarchive(&fixture, &archive, "Products");
     fs::create_dir(archive.join("Products")).unwrap();
-    reject_xcarchive(&archive, "Products/Applications");
+    reject_xcarchive(&fixture, &archive, "Products/Applications");
     fs::create_dir_all(apps.join("Support/Nested.app")).unwrap();
     fs::write(apps.join("File.app"), "").unwrap();
-    reject_xcarchive(&archive, "no .app");
+    reject_xcarchive(&fixture, &archive, "no .app");
     fs::create_dir(apps.join("First.app")).unwrap();
     fs::create_dir(apps.join("Second.app")).unwrap();
-    reject_xcarchive(&archive, "multiple .app");
+    reject_xcarchive(&fixture, &archive, "multiple .app");
 }
 
 #[test]
@@ -341,7 +342,7 @@ fn xcarchive_rejects_escaping_symlinks_at_every_level() {
         let outside = fixture.0.join("Sample.xcarchive-outside");
         fs::rename(&link, &outside).unwrap();
         symlink(outside, link).unwrap();
-        reject_xcarchive(&archive.join(""), "symlink");
+        reject_xcarchive(&fixture, &archive.join(""), "symlink");
     }
 }
 
@@ -351,13 +352,19 @@ fn raw_device_app_changes_only_in_private_staging() {
     let image = macho(ARM, 2, false);
     let app = fixture.app(&image, "iPhoneOS");
     let original_info = fs::read(app.join("Info.plist")).unwrap();
-    let prepared = prepare_install_app(&app, TargetArch::Arm64).unwrap();
+    let prepared = prepare_install_app(&app, TargetArch::Arm64, &fixture.0).unwrap();
     let staged = prepared.app_path().to_path_buf();
     assert_ne!(staged, app);
+    let scratch = staged.parent().unwrap();
+    assert_eq!(scratch.parent(), Some(fixture.0.as_path()));
+    assert_eq!(
+        scratch.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
     verify_signature(&fs::read(staged.join("Sample")).unwrap(), ARM);
     verify_plist(&staged);
     drop(prepared);
-    assert!(!staged.exists());
+    assert!(!scratch.exists());
     assert_eq!(fs::read(app.join("Info.plist")).unwrap(), original_info);
     assert_eq!(fs::read(app.join("Sample")).unwrap(), image);
 }
@@ -368,12 +375,12 @@ fn simulator_and_java_resources_pass_through_without_copy() {
     let image = macho(X86, 7, true);
     let app = fixture.app(&image, "iPhoneSimulator");
     fs::write(app.join("A.class"), b"\xca\xfe\xba\xbe\0\0\0=java").unwrap();
-    let prepared = prepare_install_app(&app, TargetArch::X86_64).unwrap();
+    let prepared = prepare_install_app(&app, TargetArch::X86_64, &fixture.0).unwrap();
     assert_eq!(prepared.app_path(), app);
     assert_eq!(fs::read(app.join("Sample")).unwrap(), image);
     for kind in ["zip", "tar", "tgz", "tar.gz"] {
         let archive = fixture.archive(kind, "");
-        let staged = prepare_install_app(&archive, TargetArch::X86_64).unwrap();
+        let staged = prepare_install_app(&archive, TargetArch::X86_64, &fixture.0).unwrap();
         assert_eq!(fs::read(staged.app_path().join("Sample")).unwrap(), image);
     }
 }
@@ -385,7 +392,7 @@ fn thins_both_universal_formats_and_signs_simulator_slices() {
         let original = fat(wide, &[X86, ARM]);
         let app = fixture.app(&original, "iPhoneSimulator");
         for (arch, cpu) in [(TargetArch::Arm64, ARM), (TargetArch::X86_64, X86)] {
-            let prepared = prepare_install_app(&app, arch).unwrap();
+            let prepared = prepare_install_app(&app, arch, &fixture.0).unwrap();
             verify_signature(&fs::read(prepared.app_path().join("Sample")).unwrap(), cpu);
             assert_eq!(fs::read(app.join("Sample")).unwrap(), original);
         }
@@ -397,7 +404,7 @@ fn reports_missing_architecture_for_thin_and_fat_binaries() {
     for image in [macho(ARM, 2, false), fat(false, &[ARM]), fat(true, &[ARM])] {
         let fixture = Fixture::new();
         let app = fixture.app(&image, "iPhoneOS");
-        let err = prepare_install_app(&app, TargetArch::X86_64)
+        let err = prepare_install_app(&app, TargetArch::X86_64, &fixture.0)
             .unwrap_err()
             .to_string();
         assert!(err.contains("found arm64, expected x86_64"), "{err}");
@@ -412,7 +419,7 @@ fn refuses_fairplay_for_both_commands_without_mutation() {
         write32(&mut image, CRYPT, command);
         write32(&mut image, CRYPT + 16, 1);
         let app = fixture.app(&image, "iPhoneOS");
-        let err = prepare_install_app(&app, TargetArch::X86_64)
+        let err = prepare_install_app(&app, TargetArch::X86_64, &fixture.0)
             .unwrap_err()
             .to_string();
         assert!(
@@ -438,7 +445,7 @@ fn refuses_legacy_foreign_and_malformed_images() {
         let mut image = macho(X86, 2, false);
         write32(&mut image, offset, value);
         let app = fixture.app(&image, "iPhoneOS");
-        let err = prepare_install_app(&app, TargetArch::X86_64)
+        let err = prepare_install_app(&app, TargetArch::X86_64, &fixture.0)
             .unwrap_err()
             .to_string();
         assert!(err.contains(message), "{err}");
@@ -446,7 +453,7 @@ fn refuses_legacy_foreign_and_malformed_images() {
     let mut image = fat(true, &[ARM]);
     image[16..24].fill(0xff);
     let app = fixture.app(&image, "iPhoneOS");
-    assert!(prepare_install_app(&app, TargetArch::Arm64).is_err());
+    assert!(prepare_install_app(&app, TargetArch::Arm64, &fixture.0).is_err());
 }
 
 #[test]
@@ -456,20 +463,20 @@ fn rejects_unsafe_members_before_extraction_and_requires_one_app() {
     for kind in ["zip", "tar"] {
         for entry in ["../outside", "folder/../../outside", "/outside", "link"] {
             let archive = fixture.archive(kind, entry);
-            let err = prepare_install_app(&archive, TargetArch::X86_64)
+            let err = prepare_install_app(&archive, TargetArch::X86_64, &fixture.0)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("unsafe archive entry"), "{err}");
         }
         let archive = fixture.archive(kind, "Extra.app/file");
-        let err = prepare_install_app(&archive, TargetArch::X86_64)
+        let err = prepare_install_app(&archive, TargetArch::X86_64, &fixture.0)
             .unwrap_err()
             .to_string();
         assert!(err.contains("multiple .app"), "{err}");
     }
     fs::remove_dir_all(app).unwrap();
     let archive = fixture.archive("zip", "file");
-    let err = prepare_install_app(&archive, TargetArch::X86_64)
+    let err = prepare_install_app(&archive, TargetArch::X86_64, &fixture.0)
         .unwrap_err()
         .to_string();
     assert!(err.contains("no .app"), "{err}");
@@ -537,6 +544,8 @@ fn offline_install_uses_discovered_runtime_and_copies_prepared_ipa() {
     let result = execute_simctl(&cmd, &ctx);
     assert_eq!(result.exit_code, 0, "{}", result.stderr);
     assert_eq!(result.stdout, "");
+    let scratch_parent = ctx.paths.state_dir.join("tmp");
+    assert!(fs::read_dir(&scratch_parent).unwrap().next().is_none());
     let mut containers = fs::read_dir(data.join("Containers/Bundle/Application")).unwrap();
     let app = containers
         .next()
@@ -557,5 +566,6 @@ fn offline_install_uses_discovered_runtime_and_copies_prepared_ipa() {
     assert_eq!(result.exit_code, 1);
     assert_eq!(result.stdout, "");
     assert!(result.stderr.contains("FairPlay"));
+    assert!(fs::read_dir(scratch_parent).unwrap().next().is_none());
     verify_signature(&fs::read(app.join("Sample")).unwrap(), cpu);
 }

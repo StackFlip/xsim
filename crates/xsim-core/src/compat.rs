@@ -526,13 +526,6 @@ pub fn classify_metal_op(detail: &str) -> CompatTier {
     CompatTier::Tier1ReleaseBlocking
 }
 
-/// Return true if a static BSD syscall number is classified as Tier 2 or Tier 3.
-#[must_use]
-pub fn is_classified_bsd_tier2_or_tier3(nr: u32) -> bool {
-    TIER3_BSD_RULES.iter().any(|r| r.code == Some(nr))
-        || TIER2_BSD_RULES.iter().any(|r| r.code == Some(nr))
-}
-
 /// Build the full sorted static compatibility catalog for `xsim compat catalog`.
 #[must_use]
 pub fn compat_catalog_entries() -> Vec<CatalogEntry> {

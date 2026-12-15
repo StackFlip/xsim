@@ -162,7 +162,7 @@ fn read_cache(cache_dir: &Path, shutdown: &AtomicBool) -> io::Result<PrefetchSum
     })
 }
 
-fn prefetch_enabled(value: Option<&str>) -> bool {
+pub(crate) fn prefetch_enabled(value: Option<&str>) -> bool {
     !value.is_some_and(|raw| {
         matches!(
             raw.trim().to_ascii_lowercase().as_str(),
@@ -171,19 +171,15 @@ fn prefetch_enabled(value: Option<&str>) -> bool {
     })
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "daemon startup reads the host XSIM_DYLD_PREFETCH opt-out once"
-)]
 pub(crate) fn spawn_prefetch_thread(
     config: &ServeConfig,
+    enabled: bool,
     shutdown: &Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
-    let dir = config.prefetch_dyld_dir.as_ref()?;
-    if !prefetch_enabled(std::env::var("XSIM_DYLD_PREFETCH").ok().as_deref()) {
+    if !enabled {
         return None;
     }
-    let dir = dir.clone();
+    let dir = config.prefetch_dyld_dir.clone()?;
     let root = config
         .serve_socket
         .as_deref()
@@ -357,6 +353,26 @@ mod tests {
         );
         assert!(!marker_path_for(&root, &dir).exists());
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn worker_requires_both_a_cache_directory_and_enabled_prefetch() {
+        let args = [
+            "--display-socket",
+            "/display",
+            "--input-socket",
+            "/input",
+            "--serve-socket",
+            "/serve",
+        ];
+        let mut config = crate::config::parse_serve_args(&args.map(str::to_owned)).unwrap();
+        // Abort before any host memory or filesystem checks.
+        let shutdown = Arc::new(AtomicBool::new(true));
+        assert!(spawn_prefetch_thread(&config, true, &shutdown).is_none());
+        config.prefetch_dyld_dir = Some(PathBuf::from("/cache"));
+        assert!(spawn_prefetch_thread(&config, false, &shutdown).is_none());
+        let worker = spawn_prefetch_thread(&config, true, &shutdown).unwrap();
+        worker.join().unwrap();
     }
 
     #[test]

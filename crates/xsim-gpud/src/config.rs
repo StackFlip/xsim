@@ -163,6 +163,7 @@ pub struct DaemonArgs {
     pub quota: ClientQuotaConfig,
     pub quiet: bool,
     pub frame_trace: bool,
+    pub enable_ksm: bool,
 }
 
 /// Unified configuration for the host `xsim-gpud` daemon process.
@@ -173,6 +174,9 @@ pub struct GpudConfig {
     pub max_in_flight_submits: u8,
     pub use_timeline_semaphores: bool,
     pub sync_wait_in_hot_path: bool,
+    /// Opt in to Linux kernel same-page merging for the daemon.
+    #[serde(default)]
+    pub enable_ksm: bool,
 }
 
 /// Errors validating `xsim-gpud` pipeline settings.
@@ -221,6 +225,7 @@ impl GpudConfig {
             max_in_flight_submits: DEFAULT_MAX_IN_FLIGHT_SUBMITS,
             use_timeline_semaphores: true,
             sync_wait_in_hot_path: false,
+            enable_ksm: false,
         }
     }
 
@@ -369,6 +374,7 @@ where
         quota: ClientQuotaConfig::default(),
         quiet: env_quiet,
         frame_trace: env_frame_trace,
+        enable_ksm: false,
     };
     let mut quiet = env_quiet;
     let mut frame_trace = env_frame_trace;
@@ -397,6 +403,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ksm_defaults_off_and_can_be_enabled_explicitly() {
+        let mut cfg = GpudConfig::product_defaults(
+            PathBuf::from("/tmp/xsim/sock"),
+            VulkanBackend::LavapipeMemfd,
+        );
+        let args = parse_daemon_args(["--socket", "/tmp/gpud.sock"], false, false).unwrap();
+        assert!(!args.enable_ksm);
+        assert!(!cfg.enable_ksm);
+        cfg.enable_ksm = true;
+        assert!(cfg.enable_ksm);
+        assert_eq!(cfg.validate(), Ok(()));
+    }
+
+    #[test]
     fn validates_async_gpud_defaults_and_rejects_blocking_hot_path() {
         let cfg = GpudConfig::product_defaults(
             PathBuf::from("/tmp/xsim/sock"),
@@ -406,6 +426,7 @@ mod tests {
 
         let blocking = GpudConfig {
             sync_wait_in_hot_path: true,
+            enable_ksm: true,
             ..cfg.clone()
         };
         assert_eq!(
@@ -415,6 +436,7 @@ mod tests {
 
         let bad_depth = GpudConfig {
             max_in_flight_submits: 0,
+            enable_ksm: true,
             ..cfg
         };
         assert_eq!(

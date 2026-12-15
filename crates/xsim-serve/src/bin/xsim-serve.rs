@@ -15,11 +15,11 @@ fn write_line(mut stream: impl Write, text: &str) {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "serve daemon binary entry point reads process argv"
+    reason = "serve daemon binary entry point reads process argv and environment"
 )]
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    match xsim_serve::config::parse_serve_args_with_options(&args) {
+    let args = env::args().skip(1);
+    match xsim_serve::auth::ServeOptions::from_args_and_lookup(args, |key| env::var(key).ok()) {
         Ok((cfg, opts)) => {
             match xsim_serve::server::run_foreground_with_options(
                 &cfg,

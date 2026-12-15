@@ -1271,38 +1271,6 @@ pub fn write_seccomp_profile(dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Resolve the `/dev/...` block device backing `path` by inspecting `/proc/self/mountinfo`.
-#[must_use]
-pub fn resolve_backing_block_device(path: &Path) -> Option<PathBuf> {
-    let text = fs::read_to_string("/proc/self/mountinfo").ok()?;
-    parse_mountinfo_block_device(&text, path)
-}
-
-fn parse_mountinfo_block_device(mountinfo: &str, path: &Path) -> Option<PathBuf> {
-    let mut best: Option<(usize, String)> = None;
-    for line in mountinfo.lines() {
-        let Some((left, right)) = line.split_once(" - ") else {
-            continue;
-        };
-        let mut lfields = left.split_whitespace();
-        let mount_point = lfields.nth(4)?;
-        let mut rfields = right.split_whitespace();
-        let _fs_type = rfields.next()?;
-        let source = rfields.next()?;
-        if !source.starts_with("/dev/") {
-            continue;
-        }
-        let mp_path = Path::new(mount_point);
-        if path.starts_with(mp_path) {
-            let depth = mount_point.len();
-            if best.as_ref().is_none_or(|(d, _)| depth > *d) {
-                best = Some((depth, source.to_owned()));
-            }
-        }
-    }
-    best.map(|(_, dev)| PathBuf::from(dev))
-}
-
 /// Complete launch specification for detached OCI boot of a prepared simulator session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedSessionLaunch {
@@ -2174,20 +2142,6 @@ mod tests {
             bad_opts.resources = res;
             assert!(bad_opts.validate().is_err());
         }
-    }
-
-    #[test]
-    fn parses_mountinfo_block_device_by_longest_prefix() {
-        let sample = "36 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n\
-                      98 36 259:5 / /var/lib/data rw,relatime shared:2 - ext4 /dev/nvme1n1p1 rw\n";
-        assert_eq!(
-            parse_mountinfo_block_device(sample, Path::new("/tmp/foo")),
-            Some(PathBuf::from("/dev/nvme0n1p2"))
-        );
-        assert_eq!(
-            parse_mountinfo_block_device(sample, Path::new("/var/lib/data/xsim")),
-            Some(PathBuf::from("/dev/nvme1n1p1"))
-        );
     }
 
     #[test]

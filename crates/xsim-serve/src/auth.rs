@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::codec_ffi::CodecPreference;
 pub use crate::codec_ffi::{DEFAULT_H264_FPS, DEFAULT_STREAM_H264_FPS};
+use crate::config::{ServeConfig, parse_serve_args_with_options};
+use crate::prefetch::prefetch_enabled;
 use crate::websocket::base64_encode;
 
 /// Runtime options extending `ServeConfig` without breaking literal struct initializers.
@@ -23,6 +25,10 @@ pub struct ServeOptions {
     pub target_fps: u32,
     pub state_dir: Option<PathBuf>,
     pub mcp_enabled: bool,
+    /// Only an explicit `pipewire` or `pulse` source enables live microphone input.
+    pub mic_source: Option<String>,
+    /// Warm the configured dyld cache in the background unless opted out.
+    pub dyld_prefetch_enabled: bool,
 }
 
 impl Default for ServeOptions {
@@ -33,62 +39,61 @@ impl Default for ServeOptions {
             target_fps: DEFAULT_STREAM_H264_FPS,
             state_dir: None,
             mcp_enabled: true,
+            mic_source: None,
+            dyld_prefetch_enabled: true,
         }
     }
 }
 
 impl ServeOptions {
-    /// Load opt-in `xsim-serve` runtime options from process environment variables.
-    #[must_use]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boundary adapter reading XSIM_SERVE_* / XSIM_STATE_DIR config"
-    )]
-    pub fn from_env() -> Self {
-        let mut opts = Self::default();
-        if let Ok(raw) = std::env::var("XSIM_SERVE_AUTH_TOKEN") {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                opts.auth.add_static_token(trimmed);
+    // The argument-only parser calls this initializer. Process settings are supplied
+    // exclusively by the entry points through from_args_and_lookup.
+    pub(crate) fn from_env() -> Self {
+        Self::default()
+    }
+
+    /// Parse daemon arguments with defaults supplied by an explicit variable lookup.
+    ///
+    /// # Errors
+    /// Returns the usage text or validation error from the command-line parser.
+    pub fn from_args_and_lookup(
+        args: impl IntoIterator<Item = String>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<(ServeConfig, Self), String> {
+        // Apply defaults through the existing parser so repeated tokens accumulate,
+        // explicit flags win (even --codec auto), and control paths remain fallbacks.
+        let mut combined = Vec::new();
+        for (key, flag) in [
+            ("XSIM_SERVE_AUTH_TOKEN", "--auth-token"),
+            ("XSIM_SERVE_OAUTH_SECRET", "--oauth-secret"),
+            ("XSIM_SERVE_OAUTH_ISSUER", "--oauth-issuer"),
+            ("XSIM_SERVE_OAUTH_AUDIENCE", "--oauth-audience"),
+            ("XSIM_STATE_DIR", "--state-dir"),
+        ] {
+            if let Some(raw) = lookup(key)
+                && !raw.trim().is_empty()
+            {
+                combined.extend([flag.to_owned(), raw.trim().to_owned()]);
             }
         }
-        if let Ok(raw) = std::env::var("XSIM_SERVE_OAUTH_SECRET") {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                opts.auth.oauth_hs256_secret = Some(trimmed.as_bytes().to_vec());
-            }
-        }
-        if let Ok(raw) = std::env::var("XSIM_SERVE_OAUTH_ISSUER")
-            && !raw.trim().is_empty()
+        if let Some(raw) = lookup("XSIM_SERVE_CODEC")
+            && CodecPreference::parse(&raw).is_ok()
         {
-            opts.auth.oauth_issuer = Some(raw.trim().to_owned());
+            combined.extend(["--codec".to_owned(), raw]);
         }
-        if let Ok(raw) = std::env::var("XSIM_SERVE_OAUTH_AUDIENCE")
-            && !raw.trim().is_empty()
+        if lookup("XSIM_SERVE_DISABLE_MCP")
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
         {
-            opts.auth.oauth_audience = Some(raw.trim().to_owned());
+            combined.push("--disable-mcp".to_owned());
         }
-        if let Ok(raw) = std::env::var("XSIM_SERVE_CODEC")
-            && let Ok(pref) = CodecPreference::parse(&raw)
-        {
-            opts.codec_preference = pref;
-        }
-        if let Some(fps) =
-            target_fps_from_vars(std::env::var("XSIM_SERVE_H264_FPS").ok().as_deref())
-        {
+        combined.extend(args);
+        let (config, mut opts) = parse_serve_args_with_options(&combined)?;
+        if let Some(fps) = target_fps_from_vars(lookup("XSIM_SERVE_H264_FPS").as_deref()) {
             opts.target_fps = fps;
         }
-        if let Ok(raw) = std::env::var("XSIM_STATE_DIR")
-            && !raw.trim().is_empty()
-        {
-            opts.state_dir = Some(PathBuf::from(raw.trim()));
-        }
-        if let Ok(raw) = std::env::var("XSIM_SERVE_DISABLE_MCP")
-            && matches!(raw.trim(), "1" | "true" | "yes")
-        {
-            opts.mcp_enabled = false;
-        }
-        opts
+        opts.mic_source = lookup("XSIM_SERVE_MIC_SOURCE");
+        opts.dyld_prefetch_enabled = prefetch_enabled(lookup("XSIM_DYLD_PREFETCH").as_deref());
+        Ok((config, opts))
     }
 }
 
@@ -633,6 +638,76 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_lookup_preserves_cli_precedence_and_additive_tokens() {
+        let vars = BTreeMap::from([
+            ("XSIM_SERVE_AUTH_TOKEN", " env-token "),
+            ("XSIM_SERVE_OAUTH_SECRET", " env-secret "),
+            ("XSIM_SERVE_OAUTH_ISSUER", " issuer "),
+            ("XSIM_SERVE_OAUTH_AUDIENCE", " audience "),
+            ("XSIM_SERVE_CODEC", "vaapi"),
+            ("XSIM_SERVE_H264_FPS", "999"),
+            ("XSIM_STATE_DIR", " /state "),
+            ("XSIM_SERVE_DISABLE_MCP", "yes"),
+            ("XSIM_SERVE_MIC_SOURCE", "pulse"),
+            ("XSIM_DYLD_PREFETCH", " OFF "),
+        ]);
+        let args = [
+            "--display-socket",
+            "/display",
+            "--input-socket",
+            "/input",
+            "--serve-socket",
+            "/serve",
+            "--auth-token",
+            "cli-token",
+            "--oauth-secret",
+            "cli-secret",
+            "--codec",
+            "auto",
+            "--state-dir",
+            "/cli",
+        ];
+        let (_, opts) = ServeOptions::from_args_and_lookup(args.map(str::to_owned), |key| {
+            vars.get(key).map(|s| (*s).to_owned())
+        })
+        .unwrap();
+        for token in ["env-token", "cli-token"] {
+            assert!(verify_token(&opts.auth, token, 0).is_ok());
+        }
+        assert_eq!(opts.auth.oauth_hs256_secret, Some(b"cli-secret".to_vec()));
+        assert_eq!(opts.auth.oauth_issuer.as_deref(), Some("issuer"));
+        assert_eq!(opts.auth.oauth_audience.as_deref(), Some("audience"));
+        assert_eq!(opts.codec_preference, CodecPreference::Auto);
+        assert_eq!(opts.target_fps, 240);
+        assert_eq!(opts.state_dir, Some(PathBuf::from("/cli")));
+        assert!(!opts.mcp_enabled);
+        assert_eq!(opts.mic_source.as_deref(), Some("pulse"));
+        assert!(!opts.dyld_prefetch_enabled);
+    }
+
+    #[test]
+    fn absent_or_invalid_settings_keep_defaults() {
+        let args = [
+            "--display-socket",
+            "/display",
+            "--input-socket",
+            "/input",
+            "--serve-socket",
+            "/serve",
+        ];
+        let (_, opts) =
+            ServeOptions::from_args_and_lookup(args.map(str::to_owned), |key| match key {
+                "XSIM_SERVE_CODEC" | "XSIM_SERVE_H264_FPS" => Some("invalid".into()),
+                "XSIM_SERVE_AUTH_TOKEN" | "XSIM_SERVE_OAUTH_SECRET" => Some(" ".into()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(opts, ServeOptions::default());
+        assert!(opts.dyld_prefetch_enabled);
+        assert_eq!(opts.mic_source, None);
+    }
 
     #[test]
     fn target_fps_uses_only_explicit_env_and_defaults_to_60() {

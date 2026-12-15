@@ -1,7 +1,6 @@
 //! Environment seam contract (`XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, `XSIM_STATE_DIR`).
 
 use std::collections::BTreeMap;
-use std::env;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -56,33 +55,6 @@ impl fmt::Display for PathError {
 impl std::error::Error for PathError {}
 
 impl XsimPaths {
-    /// Resolve `XsimPaths` from the current process environment.
-    ///
-    /// # Errors
-    /// Returns [`PathError`] if an override is empty/relative or no XDG/HOME base exists.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "explicit process-env boundary seam for XsimPaths"
-    )]
-    pub fn from_process_env() -> Result<Self, PathError> {
-        let mut map = BTreeMap::new();
-        for key in [
-            ENV_APPLE_STORE,
-            ENV_RUNTIMES_DIR,
-            ENV_STATE_DIR,
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-            "HOME",
-        ] {
-            if let Some(val) = env::var_os(key)
-                && let Some(text) = val.to_str()
-            {
-                map.insert(key.to_owned(), text.to_owned());
-            }
-        }
-        Self::from_env_map(&map)
-    }
-
     /// Resolve `XsimPaths` deterministically from an explicit environment key/value map.
     ///
     /// # Errors
