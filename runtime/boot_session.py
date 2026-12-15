@@ -224,12 +224,15 @@ class ContainerWatch:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
-        insp = subprocess.run(
-            [self.engine, "inspect", self.name, "--format", "{{.State.Running}}|{{.State.Paused}}|{{.State.Pid}}"],
-            capture_output=True,
-            text=True,
-            timeout=min(remaining, 5.0),
-        )
+        try:
+            insp = subprocess.run(
+                [self.engine, "inspect", self.name, "--format", "{{.State.Running}}|{{.State.Paused}}|{{.State.Pid}}"],
+                capture_output=True,
+                text=True,
+                timeout=min(remaining, 5.0),
+            )
+        except subprocess.TimeoutExpired:
+            return False
         fields = insp.stdout.strip().split("|")
         if insp.returncode or fields[:2] != ["true", "false"]:
             return False
@@ -239,6 +242,30 @@ class ContainerWatch:
             self.freeze = _freeze_path(pid)
             return self.ticks != 0 and frozen_state(self.freeze) is not True
         return True
+
+
+def _container_logs(engine: str, name: str, out_dir: Path) -> str:
+    """Collect diagnostics without replacing the boot failure with a log error."""
+    try:
+        result = subprocess.run(
+            [engine, "logs", name],
+            timeout=8,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+        logs = result.stdout or ""
+        if result.returncode:
+            logs += f"\nContainer logs exited with status {result.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logs = f"Container logs unavailable: {exc}"
+    try:
+        (out_dir / "container.log").write_text(logs)
+    except OSError as exc:
+        return f"{logs}\nCannot write container.log: {exc}"
+    return logs
 
 
 def remove_container_force(engine: str, container_name: str) -> None:
@@ -464,16 +491,7 @@ def run_boot_session(
                 break
 
         if home_frame is None:
-            log_proc = subprocess.run(
-                [engine, "logs", container_name],
-                timeout=8,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                check=False,
-            )
-            container_logs = log_proc.stdout or ""
-            (out_dir / "container.log").write_text(container_logs)
+            container_logs = _container_logs(engine, container_name, out_dir)
             raise RuntimeError(
                 f"Did not reach Home Screen frame within {boot_timeout}s; "
                 f"frames={receiver.current_frame_count()} logs={container_logs[-2000:]}"
@@ -527,16 +545,7 @@ def run_boot_session(
                 "post_resume_png": str(post_resume_png) if post_resume_png.is_file() else None,
             }
 
-        log_proc = subprocess.run(
-            [engine, "logs", container_name],
-            timeout=8,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            check=False,
-        )
-        container_logs = log_proc.stdout or ""
-        (out_dir / "container.log").write_text(container_logs)
+        container_logs = _container_logs(engine, container_name, out_dir)
     finally:
         # Ask in-container supervisor to `darling shutdown`, then force-remove container.
         with contextlib.suppress(subprocess.TimeoutExpired):

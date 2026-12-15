@@ -19,6 +19,9 @@ pub const PR_SET_MEMORY_MERGE: i32 = 67;
 /// Default lease TTL (`5 minutes`).
 pub const DEFAULT_LEASE_TTL_MS: u64 = 5 * 60 * 1000;
 
+// Give interrupted commands a chance to finish cleanup and flush diagnostics.
+const TERMINATION_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 static NEXT_LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Subsystem owning an exclusive simulator device lease.
@@ -54,7 +57,19 @@ pub fn monitored_output(
     interval: std::time::Duration,
     probe: impl Fn() -> Result<(), String> + Send,
 ) -> Result<std::process::Output, String> {
-    use rustix::process::{Pid, Signal, kill_process_group};
+    monitored_output_with_interval(command, || interval, probe)
+}
+
+/// Like [`monitored_output`], recomputing the wait before every probe so a
+/// command deadline can expire between regular device checks.
+///
+/// # Errors
+/// Returns spawn, wait, or watchdog failures with the interrupted runner's output.
+pub fn monitored_output_with_interval(
+    command: &mut std::process::Command,
+    interval: impl Fn() -> std::time::Duration + Send,
+    probe: impl Fn() -> Result<(), String> + Send,
+) -> Result<std::process::Output, String> {
     use std::os::unix::process::CommandExt as _;
     use std::process::Stdio;
 
@@ -65,16 +80,16 @@ pub fn monitored_output(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn runner: {e}"))?;
-    let pid = Pid::from_child(&child);
+    let pid = rustix::process::Pid::from_child(&child);
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
         let watchdog = scope.spawn(move || {
-            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval())
+            {
                 if let Err(err) = probe()
                     && matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
                 {
-                    kill_process_group(pid, Signal::KILL)
-                        .map_err(|e| format!("{err}: stop runner: {e}"))?;
+                    terminate_group(pid, &rx).map_err(|e| format!("{err}: stop runner: {e}"))?;
                     return Err(err);
                 }
             }
@@ -92,6 +107,30 @@ pub fn monitored_output(
         }
         Ok(output)
     })
+}
+
+fn terminate_group(
+    pid: rustix::process::Pid,
+    done: &std::sync::mpsc::Receiver<()>,
+) -> rustix::io::Result<()> {
+    use rustix::process::{Signal, kill_process_group};
+
+    match kill_process_group(pid, Signal::TERM) {
+        Err(rustix::io::Errno::SRCH) => return Ok(()),
+        result => result?,
+    }
+    // The sender closes after wait_with_output reaps the leader and drains
+    // both pipes, including writers inherited by descendants.
+    if matches!(
+        done.recv_timeout(TERMINATION_GRACE),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ) {
+        match kill_process_group(pid, Signal::KILL) {
+            Err(rustix::io::Errno::SRCH) => return Ok(()),
+            result => result?,
+        }
+    }
+    Ok(())
 }
 
 /// Fleet-wide host resource admission policy enforced before booting or leasing devices.
@@ -1204,6 +1243,41 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("device unresponsive"));
         assert!(error.contains("started"));
+    }
+
+    #[test]
+    fn watchdog_allows_term_cleanup_and_escalates_for_ignored_term() {
+        use std::time::{Duration, Instant};
+
+        for (handler, graceful) in [("echo cleaned; exit 0", true), ("", false)] {
+            let ready = temp_state_dir("ready");
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"trap "$1" TERM; echo $$ > "$2"; sleep 5; echo survived"#,
+                "runner",
+                handler,
+            ])
+            .arg(&ready);
+            let start = Instant::now();
+            let err = monitored_output(&mut cmd, Duration::from_millis(10), || {
+                if ready.is_file() || start.elapsed() >= Duration::from_secs(5) {
+                    Err("deadline".to_owned())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert!(err.contains("deadline"));
+            assert_eq!(err.contains("cleaned"), graceful);
+            assert!(!err.contains("survived"));
+            if !graceful {
+                assert!(start.elapsed() >= TERMINATION_GRACE);
+            }
+            let pid = fs::read_to_string(&ready).unwrap();
+            assert!(!Path::new("/proc").join(pid.trim()).exists());
+            fs::remove_file(ready).unwrap();
+        }
     }
 
     #[test]

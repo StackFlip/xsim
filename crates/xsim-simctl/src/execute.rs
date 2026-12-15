@@ -495,10 +495,18 @@ fn exec_create(
     SimctlOutcome::ok_text(format!("{udid}\n"))
 }
 
+fn invalid_device_state(operation: &str, label: &str, udid: &str) -> SimctlOutcome {
+    SimctlOutcome::err(
+        EXIT_INVALID_STATE,
+        format!("Unable to {operation} in current state: {label} ({udid})"),
+    )
+}
+
 // Keep the entire selection locked through the mutation and registry update.
 fn lock_selection<'a>(
     ctx: &SimctlContext,
     devices: impl Iterator<Item = &'a StoredDevice>,
+    operation: &str,
 ) -> Result<Vec<(String, fs::File)>, SimctlOutcome> {
     let mut locked = Vec::new();
     for dev in devices {
@@ -507,19 +515,14 @@ fn lock_selection<'a>(
             .map_err(|e| SimctlOutcome::err(1, e))?;
         let guard = crate::template::try_device_lock(&layout)
             .map_err(|e| SimctlOutcome::err(1, e))?
-            .ok_or_else(|| {
-                SimctlOutcome::err(EXIT_INVALID_STATE, format!("Device is busy ({})", dev.udid))
-            })?;
+            .ok_or_else(|| invalid_device_state(operation, "Busy", &dev.udid))?;
         let record =
             load_session_record(&ctx.paths, &dev.udid).map_err(|e| SimctlOutcome::err(1, e))?;
         let state = record
             .as_ref()
             .map_or(SessionState::Dead, inspect_session_state);
         if let Some(label) = active_state_label(state) {
-            return Err(SimctlOutcome::err(
-                EXIT_INVALID_STATE,
-                format!("Device is {label} ({})", dev.udid),
-            ));
+            return Err(invalid_device_state(operation, label, &dev.udid));
         }
         locked.push((dev.udid.clone(), guard));
     }
@@ -538,7 +541,7 @@ fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
             .any(|r| r.runtime_identifier == dev.runtime_identifier),
         DeleteTarget::Device(sel) => dev.udid.eq_ignore_ascii_case(sel) || dev.name == *sel,
     });
-    let locked = match lock_selection(ctx, selected) {
+    let locked = match lock_selection(ctx, selected, "delete device") {
         Ok(locked) => locked,
         Err(err) => return err,
     };
@@ -547,31 +550,65 @@ fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
     {
         return SimctlOutcome::err(EXIT_INVALID_DEVICE, format!("Invalid device: {sel}"));
     }
-    // Keep lazy directory creation out until the registry reflects every removal.
-    // Persist the successful prefix even when a later filesystem operation fails.
-    let mut removal_error = None;
-    let result = update_device_set(&ctx.paths, |set| {
-        for (udid, _) in &locked {
-            let layout = device_layout(&ctx.paths, udid);
-            if let Err(err) = crate::session::remove_dir_tree(&layout.device_dir, ctx.engine) {
-                removal_error = Some(err);
-                break;
-            }
+    let tombstones = match detach_devices(&ctx.paths, &locked) {
+        Ok(paths) => paths,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    // Keep the device locks until the old directory inodes have been unlinked.
+    let mut errors = Vec::new();
+    for path in tombstones {
+        if let Err(err) = crate::session::remove_dir_tree(&path, ctx.engine) {
+            errors.push(err);
+        }
+    }
+    if errors.is_empty() {
+        SimctlOutcome::ok_text(String::new())
+    } else {
+        SimctlOutcome::err(1, errors.join("\n"))
+    }
+}
+
+// Hold the registry lock across renames and publication so lazy initialization
+// cannot recreate a detached directory. Restore all names if publication fails.
+fn detach_devices(
+    paths: &XsimPaths,
+    locked: &[(String, fs::File)],
+) -> Result<Vec<PathBuf>, String> {
+    let registry = crate::store::lock_device_set(paths)?;
+    let mut set = load_device_set(paths)?;
+    let mut moved = Vec::new();
+    let result = (|| {
+        for (udid, _) in locked {
+            let from = device_layout(paths, udid).device_dir;
+            let to = from.with_file_name(format!(".deleted-{}", generate_uuid_v4_upper()?));
+            fs::rename(&from, &to).map_err(|e| format!("detach {}: {e}", from.display()))?;
+            moved.push((from, to));
             set.devices.retain(|dev| dev.udid != *udid);
         }
         set.pairs.retain(|pair| {
             set.devices.iter().any(|d| d.udid == pair.watch_udid)
                 && set.devices.iter().any(|d| d.udid == pair.phone_udid)
         });
-        Ok(())
-    });
-    match (result, removal_error) {
-        (Err(update), Some(err)) => {
-            SimctlOutcome::err(1, format!("{err}; update device set: {update}"))
+        crate::store::save_device_set(paths, &set)
+    })();
+    if let Err(mut err) = result {
+        for (from, to) in moved.into_iter().rev() {
+            if let Err(e) = fs::rename(&to, &from) {
+                write!(
+                    err,
+                    "; restore {} from {}: {e}",
+                    from.display(),
+                    to.display()
+                )
+                .ok();
+            }
         }
-        (Err(err), None) | (Ok(()), Some(err)) => SimctlOutcome::err(1, err),
-        (Ok(()), None) => SimctlOutcome::ok_text(String::new()),
+        return Err(err);
     }
+    // A concurrent fork can retain the descriptor until exec. Explicitly
+    // unlock first, with descriptor close as the fallback.
+    drop(registry.unlock());
+    Ok(moved.into_iter().map(|(_, to)| to).collect())
 }
 
 fn exec_erase(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
@@ -583,7 +620,7 @@ fn exec_erase(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
         EraseTarget::All => true,
         EraseTarget::Device(sel) => dev.udid.eq_ignore_ascii_case(sel) || dev.name == *sel,
     });
-    let locked = match lock_selection(ctx, selected) {
+    let locked = match lock_selection(ctx, selected, "erase contents and settings") {
         Ok(locked) => locked,
         Err(err) => return err,
     };
@@ -1415,10 +1452,7 @@ pub(crate) fn offline_guard(
     let (_, _, state, _) = resolve_device_and_session(ctx, &dev.udid)
         .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
     if let Some(label) = active_state_label(state) {
-        return Err(SimctlOutcome::err(
-            EXIT_INVALID_STATE,
-            format!("Device is {label} ({})", dev.udid),
-        ));
+        return Err(invalid_device_state("perform operation", label, &dev.udid));
     }
     Ok(guard)
 }
@@ -2191,6 +2225,67 @@ mod tests {
         };
         crate::store::save_session_record(&ctx.paths, &rec).unwrap();
         (root, ctx, rec)
+    }
+
+    #[test]
+    fn locked_mutations_report_the_operation_and_state() {
+        let (root, ctx, mut rec) = selector_fixture();
+        let (stop, server) = spawn_mock_serve_health(&root.join("serve.sock"));
+        // Use distinct devices so a concurrent fork cannot inherit a previous
+        // operation's device lock and turn a Booted result into Busy.
+        let erase = exec_erase(&ctx, &EraseTarget::Device(rec.udid.clone()));
+        assert_eq!(erase.exit_code, EXIT_INVALID_STATE);
+        assert_eq!(
+            erase.stderr,
+            format!(
+                "Unable to erase contents and settings in current state: Booted ({})\n",
+                rec.udid
+            )
+        );
+        rec.udid = "second".to_owned();
+        rec.session_dir = device_layout(&ctx.paths, &rec.udid).session_dir;
+        crate::store::save_session_record(&ctx.paths, &rec).unwrap();
+        let delete = exec_delete(&ctx, &DeleteTarget::Device(rec.udid));
+        assert_eq!(delete.exit_code, EXIT_INVALID_STATE);
+        assert_eq!(
+            delete.stderr,
+            "Unable to delete device in current state: Booted (second)\n"
+        );
+        let third = device_layout(&ctx.paths, "third");
+        fs::create_dir_all(&third.device_dir).unwrap();
+        let guard = crate::template::try_device_lock(&third).unwrap().unwrap();
+        let busy = exec_delete(&ctx, &DeleteTarget::Device("third".to_owned()));
+        assert_eq!(busy.exit_code, EXIT_INVALID_STATE);
+        assert_eq!(
+            busy.stderr,
+            "Unable to delete device in current state: Busy (third)\n"
+        );
+        drop(guard);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn delete_releases_registry_before_cleaning_tombstones_and_rolls_back_failed_renames() {
+        let (root, ctx, _) = selector_fixture();
+        let set = load_device_set(&ctx.paths).unwrap();
+        let locked = lock_selection(&ctx, set.devices.iter().skip(1), "delete device").unwrap();
+        let second = device_layout(&ctx.paths, "second").device_dir;
+        let third = device_layout(&ctx.paths, "third").device_dir;
+        fs::write(second.join("data"), b"keep").unwrap();
+        fs::remove_dir(&third).unwrap();
+        assert!(detach_devices(&ctx.paths, &locked).is_err());
+        assert_eq!(fs::read(second.join("data")).unwrap(), b"keep");
+        assert_eq!(load_device_set(&ctx.paths).unwrap().devices.len(), 3);
+
+        let tombstones = detach_devices(&ctx.paths, &locked[..1]).unwrap();
+        assert!(!second.exists());
+        assert_eq!(fs::read(tombstones[0].join("data")).unwrap(), b"keep");
+        let lock = fs::File::open(ctx.paths.state_dir.join("devices/.device_set.lock")).unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(load_device_set(&ctx.paths).unwrap().devices.len(), 2);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

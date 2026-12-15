@@ -1130,6 +1130,8 @@ markers = (
     "Executed ",
 )
 def alive():
+    # Check all command lines before slower maps reads can hide short-lived apps.
+    candidates = []
     for p in Path("/proc").iterdir():
         if not p.name.isdigit() or int(p.name) == me:
             continue
@@ -1139,7 +1141,12 @@ def alive():
                 continue
             if any(pre in a or a in (needle, alt) for a in args):
                 return True
-            if pre in (p / "maps").read_text("utf-8", "replace"):
+            candidates.append(p)
+        except OSError:
+            continue
+    for p in candidates:
+        try:
+            if pre.encode() in (p / "maps").read_bytes():
                 return True
         except OSError:
             continue
@@ -1189,8 +1196,7 @@ def _wait_hosted_app(
     if installed_app is None or not container_name:
         return False
     if timeout_secs is None:
-        raw_timeout = os.getenv("XSIM_XCTEST_TIMEOUT_SECS", "120").strip()
-        timeout_secs = int(raw_timeout) if raw_timeout.isdigit() and 5 <= int(raw_timeout) <= 600 else 120
+        timeout_secs = _hosted_timeout(args.replace_dead, env)
     needle = str(installed_app).removeprefix("/Volumes/SystemRoot")
     out_dir = str(TESTS).removeprefix("/Volumes/SystemRoot") + "/output"
     proc = _run_command(
@@ -1206,7 +1212,7 @@ def _wait_hosted_app(
             _HOSTED_WAIT_SCRIPT,
             mode,
             needle,
-            str(timeout_secs),
+            str(timeout_secs) if timeout_secs is not None else "inf",
             f"{out_dir}/host.stdout.log",
             f"{out_dir}/host.stderr.log",
         ],
@@ -1470,11 +1476,20 @@ def probe_device_watchdog(state: Path, udid: str, timeout: float) -> None:
         raise RunFailure(Failure.GUEST_UNRESPONSIVE, f"{udid} unhealthy /health response: {exc}") from exc
 
 
+def _hosted_timeout(replace_dead: bool, env: dict[str, str]) -> int | None:
+    """Match RunOptions.hosted_timeout, including the legacy variable and u64 range."""
+    raw = env.get("XSIM_XCTEST_HOSTED_TIMEOUT_SECS", env.get("XSIM_XCTEST_TIMEOUT_SECS", "")).strip()
+    digits = raw.lstrip("0")
+    if digits.isascii() and digits.isdigit() and len(digits) <= 20 and (seconds := int(digits)) < 2**64:
+        return seconds
+    return 120 if replace_dead else None
+
+
 def _run_command(
     args: argparse.Namespace, udid: str, cmd: list[str], env: dict[str, str]
 ) -> subprocess.CompletedProcess[str]:
-    limit = env.get("XSIM_XCTEST_TIMEOUT_SECS", "120")
-    deadline = time.monotonic() + (int(limit) if limit.isdigit() and 5 <= int(limit) <= 600 else 120)
+    limit = _hosted_timeout(args.replace_dead, env)
+    deadline = time.monotonic() + limit if limit is not None else None
     with subprocess.Popen(
         cmd,
         env=env,
@@ -1486,20 +1501,27 @@ def _run_command(
     ) as proc:
         while True:
             try:
-                out, err = proc.communicate(timeout=max(0, min(args.watchdog_timeout, deadline - time.monotonic())))
+                timeout = None if deadline is None else max(0, min(args.watchdog_timeout, deadline - time.monotonic()))
+                out, err = proc.communicate(timeout=timeout)
                 return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
             except subprocess.TimeoutExpired:
+                if deadline is None:
+                    raise
                 try:
-                    if time.monotonic() >= deadline:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         raise TimeoutError(f"runner on {udid} timed out")
                     if args.replace_dead:
-                        probe_device_watchdog(
-                            args.state_dir, udid, min(args.watchdog_timeout, deadline - time.monotonic())
-                        )
+                        probe_device_watchdog(args.state_dir, udid, min(args.watchdog_timeout, remaining))
                 except Exception as exc:
                     with contextlib.suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    out, err = proc.communicate()
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    try:
+                        out, err = proc.communicate(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        out, err = proc.communicate()
                     raise RunFailure(failure_kind(exc), f"{exc}\n{out}\n{err}") from exc
 
 

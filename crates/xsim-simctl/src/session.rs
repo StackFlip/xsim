@@ -37,6 +37,8 @@ use crate::store::{
 // Allow ten seconds beyond the maximum guest launch watchdog.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(910);
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(8);
+// Podman can spend ten seconds stopping the container before removal.
+const ENGINE_RM_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_BOOT_TIMEOUT_SECS: u64 = 180;
@@ -688,7 +690,7 @@ impl SpawnedDaemons {
     fn teardown_all(&self) {
         // Stop/remove the container before tearing down xsim-serve so backboardd
         // never sees frame.sock close while still alive ("Framebuffer Server Died").
-        run_status_best_effort(Command::new(&self.engine).args(["rm", "-f", &self.container_name]));
+        remove_container_best_effort(&self.engine, &self.container_name);
         shutdown_http_best_effort(&self.socket_dir.join("serve.sock"));
         terminate_pid_if_owned(self.serve_pid);
         if let Some(pid) = self.gpud_pid {
@@ -852,29 +854,33 @@ pub fn remove_dir_tree(path: &Path, engine: ContainerEngine) -> Result<(), Strin
                 return Ok(());
             }
             if engine == ContainerEngine::Podman {
-                run_status_best_effort(
+                drop(bounded_output(
                     Command::new("podman")
                         .args(["unshare", "rm", "-rf"])
                         .arg(path),
-                );
+                    STAGE_TIMEOUT,
+                ));
             } else if engine == ContainerEngine::Docker {
                 let local_tag = OciImagePin::parse_toml(PINNED_OCI_TOML)
                     .map_or_else(|_| DEFAULT_LOCAL_OCI_TAG.to_owned(), |pin| pin.local_tag);
                 let clean_bind = format!("{}:/xsim-clean:rw", path.display());
-                run_status_best_effort(Command::new("docker").args([
-                    "run",
-                    "--rm",
-                    "--user",
-                    "0:0",
-                    "-v",
-                    &clean_bind,
-                    &local_tag,
-                    "find",
-                    "/xsim-clean",
-                    "-mindepth",
-                    "1",
-                    "-delete",
-                ]));
+                drop(bounded_output(
+                    Command::new("docker").args([
+                        "run",
+                        "--rm",
+                        "--user",
+                        "0:0",
+                        "-v",
+                        &clean_bind,
+                        &local_tag,
+                        "find",
+                        "/xsim-clean",
+                        "-mindepth",
+                        "1",
+                        "-delete",
+                    ]),
+                    STAGE_TIMEOUT,
+                ));
                 drop(fs::remove_dir_all(path));
             }
             if !path.exists() {
@@ -1002,7 +1008,7 @@ fn cleanup_partial_daemons(
     if let Ok(pid) = *power_res {
         terminate_pid_if_owned(pid);
     }
-    run_status_best_effort(Command::new(engine.binary_name()).args(["rm", "-f", container_name]));
+    remove_container_best_effort(engine.binary_name(), container_name);
 }
 
 fn is_container_name_conflict_stderr(stderr: &str) -> bool {
@@ -1026,7 +1032,7 @@ fn launch_detached_container_with_stale_retry(
     if !is_container_name_conflict_stderr(&stderr) {
         return Ok(out);
     }
-    run_status_best_effort(Command::new(prog).args(["rm", "-f", container_name]));
+    remove_container_best_effort(prog, container_name);
     Command::new(prog)
         .args(argv)
         .output()
@@ -2587,7 +2593,7 @@ pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), 
         "3",
         &record.container_name,
     ]));
-    run_status_best_effort(Command::new(&record.engine).args(["rm", "-f", &record.container_name]));
+    remove_container_best_effort(&record.engine, &record.container_name);
 
     let serve_sock = record.socket_dir.join("serve.sock");
     shutdown_http_best_effort(&serve_sock);
@@ -3825,6 +3831,13 @@ pub(crate) fn bounded_output(
     })
 }
 
+fn remove_container_best_effort(engine: &str, name: &str) {
+    drop(bounded_output(
+        Command::new(engine).args(["rm", "-f", name]),
+        ENGINE_RM_TIMEOUT,
+    ));
+}
+
 fn run_status_best_effort(cmd: &mut Command) {
     drop(bounded_output(cmd, ENGINE_TIMEOUT));
 }
@@ -3916,6 +3929,13 @@ mod tests {
         let res = stage_bundle_for_appctl(&root, &root.join("NotAnApp"), ContainerEngine::Docker);
         assert!(res.is_err());
         drop(fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn cleanup_budgets_cover_container_stop_and_recursive_staging() {
+        assert_eq!(ENGINE_RM_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(STAGE_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(ENGINE_TIMEOUT, Duration::from_secs(8));
     }
 
     #[test]

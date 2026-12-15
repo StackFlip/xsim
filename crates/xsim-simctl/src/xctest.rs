@@ -48,6 +48,24 @@ impl Default for RunOptions {
     }
 }
 
+impl RunOptions {
+    /// Ordinary runs have no deadline. Recovery bounds each command unless
+    /// the caller supplies a positive timeout in seconds.
+    #[must_use]
+    pub fn hosted_timeout(&self, env: &BTreeMap<String, String>) -> Option<Duration> {
+        let configured = env
+            .get("XSIM_XCTEST_HOSTED_TIMEOUT_SECS")
+            .or_else(|| env.get("XSIM_XCTEST_TIMEOUT_SECS"))
+            .map(|raw| raw.trim())
+            .filter(|raw| raw.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .filter(|&secs| secs > 0);
+        configured
+            .or_else(|| self.replace_dead.then_some(120))
+            .map(Duration::from_secs)
+    }
+}
+
 /// Subcommand action parsed under `simctl xctest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XctestAction {
@@ -1215,6 +1233,8 @@ markers = (
     "Executed ",
 )
 def alive():
+    # Check all command lines before slower maps reads can hide short-lived apps.
+    candidates = []
     for p in Path("/proc").iterdir():
         if not p.name.isdigit() or int(p.name) == me:
             continue
@@ -1224,7 +1244,12 @@ def alive():
                 continue
             if any(pre in a or a in (needle, alt) for a in args):
                 return True
-            if pre in (p / "maps").read_text("utf-8", "replace"):
+            candidates.append(p)
+        except OSError:
+            continue
+    for p in candidates:
+        try:
+            if pre.encode() in (p / "maps").read_bytes():
                 return True
         except OSError:
             continue
@@ -2079,20 +2104,23 @@ fn staging(message: String) -> RunFailure {
 
 impl LiveRun<'_> {
     fn output(&self, cmd: &mut Command, udid: &str) -> Result<std::process::Output, RunFailure> {
-        let limit = self.hosted_timeout();
-        let interval = self.options.watchdog_timeout.min(limit);
+        let Some(limit) = self.options.hosted_timeout(&self.ctx.env_vars) else {
+            return cmd.output().map_err(|e| format!("run command: {e}").into());
+        };
         let start = std::time::Instant::now();
+        let remaining = || limit.saturating_sub(start.elapsed());
+        let interval = || self.options.watchdog_timeout.min(remaining());
         // Only the watchdog can report device loss. Never classify runner-supplied text.
         let kind = Mutex::new(FailureKind::Config);
-        xsim_runtime::supervisor::monitored_output(cmd, interval, || {
-            let remaining = limit.saturating_sub(start.elapsed());
-            let failure = if remaining.is_zero() {
+        xsim_runtime::supervisor::monitored_output_with_interval(cmd, interval, || {
+            let budget = interval();
+            let failure = if budget.is_zero() {
                 RunFailure(
                     FailureKind::RunnerTimeout,
                     format!("runner on {udid} timed out"),
                 )
-            } else if self.recovery.is_some() {
-                match crate::session::watchdog(&self.ctx.paths, udid, interval.min(remaining)) {
+            } else if self.options.replace_dead {
+                match crate::session::watchdog(&self.ctx.paths, udid, budget) {
                     Ok(()) => return Ok(()),
                     Err(e) => e.into(),
                 }
@@ -2168,17 +2196,6 @@ impl LiveRun<'_> {
         Ok(PathBuf::from("/Volumes/SystemRoot/var/lib/xsim/session/device/data").join(rel))
     }
 
-    fn hosted_timeout(&self) -> Duration {
-        let secs = self
-            .ctx
-            .env_vars
-            .get("XSIM_XCTEST_TIMEOUT_SECS")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&n| (5..=600).contains(&n))
-            .unwrap_or(120);
-        Duration::from_secs(secs)
-    }
-
     fn container_path(darwin_path: &Path) -> String {
         let s = darwin_path.to_string_lossy();
         s.strip_prefix("/Volumes/SystemRoot")
@@ -2192,7 +2209,7 @@ impl LiveRun<'_> {
         bundle_id: &str,
         installed_app: &Path,
         mode: &str,
-        timeout_secs: u64,
+        timeout: Option<Duration>,
     ) -> Result<bool, RunFailure> {
         let Ok(Some(record)) = crate::store::load_session_record(&self.ctx.paths, udid) else {
             return Ok(false);
@@ -2217,7 +2234,7 @@ impl LiveRun<'_> {
                 HOSTED_WAIT_SCRIPT,
                 mode,
                 &needle,
-                &timeout_secs.to_string(),
+                &timeout.map_or_else(|| "inf".to_owned(), |d| d.as_secs().to_string()),
                 &format!("{out_dir}/host.stdout.log"),
                 &format!("{out_dir}/host.stderr.log"),
             ]),
@@ -2241,7 +2258,13 @@ impl LiveRun<'_> {
         output: &Path,
     ) -> Result<(bool, String), RunFailure> {
         drop(self.output(self.simctl()?.args(["terminate", udid, bundle_id]), udid));
-        self.wait_hosted_app(udid, bundle_id, installed_app, "gone", 2)?;
+        self.wait_hosted_app(
+            udid,
+            bundle_id,
+            installed_app,
+            "gone",
+            Some(Duration::from_secs(2)),
+        )?;
         let out = self.output(cmd, udid)?;
         let launch_stdout = String::from_utf8_lossy(&out.stdout);
         let timed_out = out.status.success()
@@ -2250,7 +2273,7 @@ impl LiveRun<'_> {
                 bundle_id,
                 installed_app,
                 "exit",
-                self.hosted_timeout().as_secs(),
+                self.options.hosted_timeout(&self.ctx.env_vars),
             )?;
         let mut raw = format!(
             "{launch_stdout}\n{}\n",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -1891,9 +1892,7 @@ int main(void) { return calls; }
         )
         return rr, cs, manifest
 
-    def _stage(
-        self, root: Path, name: str, host_tz: str | None = None, *, device_unmigrated: bool = False
-    ) -> Path:
+    def _stage(self, root: Path, name: str, host_tz: str | None = None, *, device_unmigrated: bool = False) -> Path:
         rr, cs, manifest = self._stage_fixture(root)
         sess = root / name
         sess.mkdir()
@@ -3206,8 +3205,9 @@ class BootTimelineTests(unittest.TestCase):
             self.assertEqual(json.loads(subprocess.check_output(pos_cmd)), json.loads(subprocess.check_output(opt_cmd)))
             self.assertEqual(subprocess.run([sys.executable, script], capture_output=True).returncode, 2)
             self.assertEqual(
-                subprocess.run([sys.executable, script, str(sess), "--session-dir", str(other)], capture_output=True)
-                .returncode,
+                subprocess.run(
+                    [sys.executable, script, str(sess), "--session-dir", str(other)], capture_output=True
+                ).returncode,
                 2,
             )
 
@@ -3266,6 +3266,66 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
                     self.assertEqual(boot_session.proc_starttime(9), expected)
             with mock.patch.object(Path, "read_bytes", return_value=b"malformed"):
                 self.assertIsNone(boot_session.proc_starttime(9))
+
+    def test_container_watch_timeout_and_log_failures_are_bounded(self) -> None:
+        watch = boot_session.ContainerWatch("docker", "fixture")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("docker", 5)) as command,
+        ):
+            self.assertFalse(watch.running(time.monotonic() + 2))
+            self.assertLessEqual(command.call_args.kwargs["timeout"], 2)
+            logs = boot_session._container_logs("docker", "fixture", Path(tmp))
+            self.assertIn("timed out", logs)
+            self.assertEqual(command.call_args.kwargs["timeout"], 8)
+            self.assertEqual((Path(tmp) / "container.log").read_text(), logs)
+            command.side_effect = PermissionError("denied")
+            logs = boot_session._container_logs("docker", "fixture", Path(tmp) / "missing")
+            self.assertIn("denied", logs)
+            self.assertIn("Cannot write", logs)
+
+    def test_xctest_command_and_guest_wait_share_optional_deadline(self) -> None:
+        runner = xctest_runner
+        key = "XSIM_XCTEST_HOSTED_TIMEOUT_SECS"
+        args = argparse.Namespace(replace_dead=False, watchdog_timeout=10)
+        with mock.patch.object(subprocess, "Popen") as popen:
+            proc = popen.return_value.__enter__.return_value
+            proc.returncode = 0
+            proc.communicate.return_value = ("finished", "")
+            result = runner._run_command(args, "D", ["runner"], {})
+            proc.communicate.assert_called_once_with(timeout=None)
+            self.assertEqual(result.stdout, "finished")
+        for recovery, env, expected in [
+            (False, {}, "inf"),
+            (False, {key: "0"}, "inf"),
+            (True, {}, "120"),
+            (True, {key: "bad"}, "120"),
+            (False, {"XSIM_XCTEST_TIMEOUT_SECS": "900"}, "900"),
+            (False, {key: " 3600 ", "XSIM_XCTEST_TIMEOUT_SECS": "900"}, "3600"),
+            (True, {key: "601"}, "601"),
+        ]:
+            args.replace_dead = recovery
+            with mock.patch.object(runner, "_run_command") as run:
+                runner._wait_hosted_app(args, "xsim", "D", "app", Path("Host.app"), "podman", "device", env)
+                self.assertEqual(run.call_args.args[2][-3], expected)
+
+    def test_xctest_recovery_and_explicit_command_deadlines(self) -> None:
+        runner = xctest_runner
+        for recovery, limit in [(True, 120), (False, 1), (True, 601)]:
+            args = argparse.Namespace(replace_dead=recovery, watchdog_timeout=10)
+            env = {} if limit == 120 else {"XSIM_XCTEST_HOSTED_TIMEOUT_SECS": str(limit)}
+            with (
+                mock.patch.object(subprocess, "Popen") as popen,
+                mock.patch.object(time, "monotonic", side_effect=[0, 0, limit]),
+                mock.patch.object(os, "killpg") as kill,
+            ):
+                proc = popen.return_value.__enter__.return_value
+                proc.communicate.side_effect = [subprocess.TimeoutExpired("runner", limit), ("partial", "")]
+                with self.assertRaisesRegex(runner.RunFailure, "timed out") as failure:
+                    runner._run_command(args, "D", ["runner"], env)
+                self.assertEqual(failure.exception.kind, runner.Failure.RUNNER_TIMEOUT)
+                self.assertIn("partial", str(failure.exception))
+                kill.assert_called_once_with(proc.pid, signal.SIGTERM)
 
     def test_watchdog_no_inspect_on_valid_pid_and_rejects_stale_or_invalid_health(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3351,11 +3411,50 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
         proc.kill.assert_called_once()
         self.assertLess(sum(call.kwargs["timeout"] for call in proc.wait.call_args_list), 1.0)
 
+    def test_lavapipe_idle_gaps_and_inclusive_hitch_threshold(self) -> None:
+        stats = bench_lavapipe_ci.frame_timing([1, 1.0333, 1.0453, 1.5453, 1.6453, 1.67859])
+        self.assertEqual(stats["raw_intervals_ms"], [33.3, 12, 500, 100, 33.29])
+        self.assertEqual(stats["inter_frame_ms_p95"], 500)
+        self.assertEqual(stats["in_run_inter_frame_ms_p50"], 33.29)
+        self.assertEqual(stats["in_run_inter_frame_ms_p95"], 100)
+        self.assertEqual(stats["hitches_2vsync_count"], 2)
+        idle = bench_lavapipe_ci.frame_timing([0, 0.100001])
+        self.assertIsNone(idle["in_run_inter_frame_ms_p95"])
+        self.assertEqual(idle["hitches_2vsync_count"], 0)
+
+    def test_lavapipe_repeats_discard_warmup_and_count_only_observed_sequence_gaps(self) -> None:
+        bench = bench_lavapipe_ci
+        pairs = [(999, 999.0), (40, 20.0), (20, 10.0), (80, 40.0)]
+        with (
+            mock.patch.object(bench, "ShmFrameSampler") as sampler,
+            mock.patch.object(bench, "active_swipes", side_effect=pairs) as swipe,
+        ):
+            sampler.side_effect = [
+                mock.Mock(last_seq=100, _samples=[(1, 101), (1.04, 104)]),
+                mock.Mock(last_seq=200, _samples=[(2, 201), (2.01, 202)]),
+                mock.Mock(last_seq=0, _samples=[(4, 301), (4.2, 305)]),
+            ]
+            stats = bench._swipe_metrics(Path("serve.sock"), 3)
+            self.assertEqual(swipe.call_count, 4)
+            self.assertEqual(sampler.call_count, 3)
+            self.assertEqual(stats["repeat_summary"]["active_fps"], {"min": 10, "median": 20, "max": 40})
+            self.assertEqual(stats["active_fps"], 20)
+            self.assertEqual(stats["active_frames"], 140)
+            self.assertEqual(stats["shm_drop_count"], 5)
+            self.assertEqual(stats["raw_intervals_ms"], [40, 10, 200])
+            self.assertEqual(stats["hitches_2vsync_count"], 1)
+            self.assertEqual(stats["in_run_inter_frame_ms_p95"], 40)
+
     def test_lavapipe_span_intervals_and_optional_memory_counters(self) -> None:
         bench = bench_lavapipe_ci
-        self.assertTrue(all(v is None for v in bench.frame_timing([1]).values()))
+        empty = bench.frame_timing([1])
+        self.assertEqual(empty.pop("raw_intervals_ms"), [])
+        self.assertEqual(empty.pop("hitches_2vsync_count"), 0)
+        self.assertTrue(all(v is None for v in empty.values()))
         stats = bench.frame_timing([1, 1.010, 1.030, 1.060])
-        self.assertEqual(stats, {"active_span_fps": 50.0, "inter_frame_ms_p50": 20.0, "inter_frame_ms_p95": 30.0})
+        self.assertEqual(stats["active_span_fps"], 50.0)
+        self.assertEqual(stats["inter_frame_ms_p50"], 20.0)
+        self.assertEqual(stats["inter_frame_ms_p95"], 30.0)
         files = {
             "memory.current": "1234",
             "memory.stat": "anon 100\nfile 200\nshmem 33\nbad value",
@@ -3363,6 +3462,7 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
             "ksm_stat": "ksm_merging_pages 9",
             "pages_shared": "12",
             "pages_sharing": "13",
+            "full_scans": "42",
         }
 
         def read(path: Path) -> str:
@@ -3383,6 +3483,7 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
                     "gpud_pss_mib": 1.5,
                     "ksm_pages_shared": 12,
                     "ksm_pages_sharing": 13,
+                    "ksm_full_scans": 42,
                     "gpud_pages_shared": 9,
                 },
             )

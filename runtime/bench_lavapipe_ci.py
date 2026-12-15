@@ -9,6 +9,7 @@ import math
 import os
 import re
 import socket
+import statistics
 import subprocess
 import sys
 import time
@@ -25,6 +26,8 @@ from runtime.run_compat_suite import analyze_png_metrics
 from runtime.xctest_runner import unix_get
 
 PROFILES = ("lavapipe-1x", "lavapipe-2x")
+IDLE_GAP_MS = 100.0
+TWO_VSYNC_MS = 33.3
 
 
 def health(sock: Path) -> tuple[int, int, int]:
@@ -144,14 +147,85 @@ def active_swipes(sock: Path) -> tuple[int, float]:
     return frames, round(frames / elapsed, 3)
 
 
-def frame_timing(times: list[float]) -> dict[str, float | None]:
-    """Use actual observed arrivals, excluding idle time before and after the swipes."""
-    intervals = sorted((b - a) * 1000 for a, b in zip(times, times[1:], strict=False) if b > a)
+def _percentile(ordered: list[float], quantile: float) -> float | None:
+    return round(ordered[math.ceil(len(ordered) * quantile) - 1], 3) if ordered else None
+
+
+def _interval_stats(raw: list[float]) -> dict[str, Any]:
+    intervals = sorted(raw)
+    active = [ms for ms in intervals if ms <= IDLE_GAP_MS]
+    return {
+        "raw_intervals_ms": raw,
+        "inter_frame_ms_p50": _percentile(intervals, 0.5),
+        "inter_frame_ms_p95": _percentile(intervals, 0.95),
+        "in_run_inter_frame_ms_p50": _percentile(active, 0.5),
+        "in_run_inter_frame_ms_p95": _percentile(active, 0.95),
+        "hitches_2vsync_count": sum(ms >= TWO_VSYNC_MS for ms in active),
+    }
+
+
+def frame_timing(times: list[float]) -> dict[str, Any]:
+    """Keep chronological gaps, rounding to nanoseconds before testing cadence boundaries."""
+    raw = [round((b - a) * 1000, 6) for a, b in zip(times, times[1:], strict=False) if b > a]
     span = times[-1] - times[0] if times else 0
     return {
         "active_span_fps": round((len(times) - 1) / span, 3) if span > 0 else None,
-        "inter_frame_ms_p50": round(intervals[math.ceil(len(intervals) * 0.5) - 1], 3) if intervals else None,
-        "inter_frame_ms_p95": round(intervals[math.ceil(len(intervals) * 0.95) - 1], 3) if intervals else None,
+        **_interval_stats(raw),
+    }
+
+
+def _swipe_sample(sock: Path) -> dict[str, Any]:
+    sampler = ShmFrameSampler(sock.with_name("frames.shm"))
+    if sampler.shm_path.is_file():
+        sampler.start()
+    # Read a consistent baseline even if a frame arrives during setup.
+    first_seq = sampler.last_seq
+    try:
+        frames, fps = active_swipes(sock)
+    finally:
+        sampler.stop()
+    # Only the stopped sampler's paired observations expose individual sequence
+    # jumps. With no initial header, start counting at the first observed frame.
+    times = []
+    skipped = 0
+    previous = first_seq
+    for timestamp, seq in sampler._samples:
+        if seq > first_seq:
+            times.append(timestamp)
+            if previous:
+                skipped += seq - previous - 1
+            previous = seq
+    return {"active_frames": frames, "active_fps": fps, "shm_drop_count": skipped, **frame_timing(times)}
+
+
+def _swipe_metrics(sock: Path, repeats: int) -> dict[str, Any]:
+    if repeats == 1:
+        if sock.exists():
+            try:
+                return _swipe_sample(sock)
+            except (OSError, ValueError) as exc:
+                print(f"Active swipes unavailable: {exc}", file=sys.stderr)
+        return {"active_frames": 0, "active_fps": 0.0, "shm_drop_count": 0, **frame_timing([])}
+
+    active_swipes(sock)  # Discard the warm-up before starting any sampler.
+    runs = [_swipe_sample(sock) for _ in range(repeats)]
+    summary = {}
+    for key in runs[0]:
+        if key == "raw_intervals_ms":
+            continue
+        values = [run[key] for run in runs if run[key] is not None]
+        summary[key] = {"min": min(values), "median": statistics.median(values), "max": max(values)} if values else None
+    # Pool only within-pair intervals. Restarting the sampler is not a frame gap.
+    raw = [ms for run in runs for ms in run["raw_intervals_ms"]]
+    span_ms = sum(raw)
+    return {
+        "repeats": repeats,
+        "repeat_summary": summary,
+        "active_frames": sum(run["active_frames"] for run in runs),
+        "active_fps": statistics.median(run["active_fps"] for run in runs),
+        "active_span_fps": round(len(raw) * 1000 / span_ms, 3) if span_ms else None,
+        "shm_drop_count": sum(run["shm_drop_count"] for run in runs),
+        **_interval_stats(raw),
     }
 
 
@@ -196,13 +270,14 @@ def memory(record: dict[str, Any]) -> dict[str, Any]:
         "cgroup_file_bytes": stats.get("file"),
         "cgroup_shmem_bytes": stats.get("shmem"),
         "gpud_pss_mib": round(pss / 1024, 3) if pss is not None else None,
+        "ksm_full_scans": _counter(ksm / "full_scans"),
         "ksm_pages_shared": _counter(ksm / "pages_shared"),
         "ksm_pages_sharing": _counter(ksm / "pages_sharing"),
         "gpud_pages_shared": shared,
     }
 
 
-def sample(record: dict[str, Any], profile: str, dest: Path, seconds: float) -> dict[str, Any]:
+def sample(record: dict[str, Any], profile: str, dest: Path, seconds: float, repeats: int = 1) -> dict[str, Any]:
     sock = Path(record["socket_dir"]) / "serve.sock"
     width, height, before = health(sock)
     start = time.monotonic()
@@ -219,16 +294,6 @@ def sample(record: dict[str, Any], profile: str, dest: Path, seconds: float) -> 
         raise ValueError("Screenshot dimensions differ from /health")
     metrics["nonwhite_frac"] = round(sum(min(pixel) < 235 for pixel in grid) / len(grid), 4)
     metrics["color_frac"] = round(sum(max(pixel) - min(pixel) >= 20 for pixel in grid) / len(grid), 4)
-    active_frames, active_fps = 0, 0.0
-    sampler = ShmFrameSampler(sock.with_name("frames.shm"))
-    if sock.exists():
-        if sampler.shm_path.is_file():
-            sampler.start()
-        try:
-            with suppress(OSError, ValueError, TimeoutError):
-                active_frames, active_fps = active_swipes(sock)
-        finally:
-            sampler.stop()
     return {
         "profile": profile,
         "width": width,
@@ -236,16 +301,16 @@ def sample(record: dict[str, Any], profile: str, dest: Path, seconds: float) -> 
         "frames": after - before,
         "seconds": round(elapsed, 4),
         "fps": round((after - before) / elapsed, 3),
-        "active_frames": active_frames,
-        "active_fps": active_fps,
-        **frame_timing(sampler.slice_timestamps(0, sampler.mark())),
+        **_swipe_metrics(sock, repeats),
         "screenshot": str(shot),
         "visual": metrics,
         **memory(record),
     }
 
 
-def measure(binary: str, state: Path, udid: str, profile: str, dest: Path, seconds: float) -> dict[str, Any]:
+def measure(
+    binary: str, state: Path, udid: str, profile: str, dest: Path, seconds: float, repeats: int = 1
+) -> dict[str, Any]:
     session = state / "devices" / udid / "session.json"
     if session.exists():
         raise RuntimeError(f"Benchmark requires a shutdown device, found {session}")
@@ -262,7 +327,7 @@ def measure(binary: str, state: Path, udid: str, profile: str, dest: Path, secon
         simctl("bootstatus")
         record = json.loads(session.read_text())
         settle_s = wait_for_home_settled(record)
-        return {**sample(record, profile, dest, seconds), "home_settle_s": settle_s}
+        return {**sample(record, profile, dest, seconds, repeats), "home_settle_s": settle_s}
     finally:
         simctl("shutdown")
 
@@ -274,15 +339,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-dir", type=Path, default=os.getenv("XSIM_STATE_DIR"))
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--seconds", type=float, default=5)
+    parser.add_argument(
+        "--repeats", type=int, default=1, help="Measured swipe pairs, with one warm-up if greater than 1"
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if not args.state_dir or not re.fullmatch(r"[a-zA-Z0-9_-]+", args.udid):
         parser.error("Set XSIM_STATE_DIR or --state-dir and supply a device UDID")
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
     if not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error("--seconds must be positive and finite")
     try:
         results = [
-            measure(args.xsim_bin, args.state_dir, args.udid, p, args.output_dir, args.seconds) for p in PROFILES
+            measure(args.xsim_bin, args.state_dir, args.udid, p, args.output_dir, args.seconds, args.repeats)
+            for p in PROFILES
         ]
         low, high = results
         if any(high[key] != 2 * low[key] for key in ("width", "height")):
@@ -299,6 +370,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"nonblack {r['visual']['nonblack_frac']}, color {r['visual']['color_frac']}, "
                 f"cgroup bytes {r['cgroup_memory_bytes']}, RSS MiB {r['process_rss_mib']}"
             )
+            if "repeat_summary" in r:
+                print(f"  {r['repeats']} swipe pairs: {json.dumps(r['repeat_summary'], sort_keys=True)}")
     return 0
 
 

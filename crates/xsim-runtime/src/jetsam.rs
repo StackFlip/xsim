@@ -408,8 +408,16 @@ pub fn read_proc_start_ticks(pid: u32) -> Option<u64> {
 fn parse_proc_stat_start_ticks(stat_line: &str) -> Option<u64> {
     let rparen = stat_line.rfind(')')?;
     let tail = stat_line.get(rparen + 1..)?;
-    // Field 3 is right after `(comm)`, so field 22 is index 19 (0-based) in tail.
-    tail.split_whitespace().nth(19)?.parse::<u64>().ok()
+    let mut fields = tail.split_whitespace();
+    if matches!(fields.next()?, "Z" | "X") {
+        return None;
+    }
+    // State was field 3. Skip fields 4 through 21.
+    fields
+        .nth(18)?
+        .parse::<u64>()
+        .ok()
+        .filter(|&ticks| ticks > 0)
 }
 
 fn compute_deficit_bytes(
@@ -664,6 +672,10 @@ mod tests {
     fn refuses_signal_on_pid_reuse_and_parses_proc_stat_with_parens() {
         let stat = "1234 (weird ) comm) S 1 1234 1234 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 50";
         assert_eq!(parse_proc_stat_start_ticks(stat), Some(987_654));
+        for state in ["Z", "X"] {
+            let dead = stat.replace(") S ", &format!(") {state} "));
+            assert_eq!(parse_proc_stat_start_ticks(&dead), None);
+        }
         let self_pid = std::process::id();
         let actual_ticks = read_proc_start_ticks(self_pid).unwrap();
         let mismatch = JetsamAction {

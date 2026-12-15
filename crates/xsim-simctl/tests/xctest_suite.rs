@@ -12,7 +12,7 @@ use xsim_runtime::ContainerEngine;
 use xsim_simctl::execute::{SimctlContext, SimctlOutcome, execute_simctl};
 use xsim_simctl::store::{DeviceSet, StoredDevice, save_device_set};
 use xsim_simctl::xctest::{
-    TestCaseSpec, TestFramework, acquire_xctest_shard_leases, build_test_shards,
+    RunOptions, TestCaseSpec, TestFramework, acquire_xctest_shard_leases, build_test_shards,
     merge_lcov_reports, parse_lcov, parse_mixed_test_events, parse_xctestrun_plist,
     plan_recovery_shards, release_all_leases, render_lcov, should_run_identifier,
     summarize_coverage,
@@ -1433,6 +1433,56 @@ fn pool_replace_cleans_dead_session_and_simctl_lease() {
     assert!(!ctx.paths.state_dir.join("devices/A/session.json").exists());
     assert!(!ctx.paths.state_dir.join("fleet/leases/A.json").exists());
     assert!(!root.join("A/serve.sock").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn hosted_commands_are_unbounded_without_recovery_or_explicit_timeout() {
+    use std::time::Duration;
+    let mut env = BTreeMap::new();
+    let ordinary = RunOptions::default();
+    let recovery = RunOptions {
+        replace_dead: true,
+        ..RunOptions::default()
+    };
+    let key = "XSIM_XCTEST_HOSTED_TIMEOUT_SECS";
+    assert_eq!(ordinary.hosted_timeout(&env), None);
+    assert_eq!(
+        recovery.hosted_timeout(&env),
+        Some(Duration::from_secs(120))
+    );
+    for raw in ["", "0", "-1", "bad"] {
+        env.insert(key.to_owned(), raw.to_owned());
+        assert_eq!(ordinary.hosted_timeout(&env), None);
+        assert_eq!(
+            recovery.hosted_timeout(&env),
+            Some(Duration::from_secs(120))
+        );
+    }
+    env.insert("XSIM_XCTEST_TIMEOUT_SECS".to_owned(), "900".to_owned());
+    env.remove(key);
+    assert_eq!(ordinary.hosted_timeout(&env), Some(Duration::from_mins(15)));
+    for seconds in [1, 601, 3600] {
+        env.insert(key.to_owned(), format!(" {seconds} "));
+        for options in [&ordinary, &recovery] {
+            assert_eq!(
+                options.hosted_timeout(&env),
+                Some(Duration::from_secs(seconds))
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_timeout_interrupts_an_ordinary_runner() {
+    let root = fresh_temp_dir("command-limit");
+    let mut ctx = make_ctx(&root);
+    seed_pool_devices(&ctx, "A", "B");
+    ctx.env_vars
+        .insert("XSIM_XCTEST_HOSTED_TIMEOUT_SECS".to_owned(), "1".to_owned());
+    let outcome = run_ci_fixture(&ctx, &root, "exec sleep 5", &[]).unwrap();
+    assert_ne!(outcome.exit_code, EXIT_OK);
+    assert!(outcome.stdout.contains("timed out"), "{outcome:?}");
     fs::remove_dir_all(root).unwrap();
 }
 
