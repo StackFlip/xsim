@@ -958,9 +958,9 @@ mod tests {
         let file = staging("4294967293");
         fs::write(&file, b"keep").unwrap();
 
-        // A concurrent boot holds this directory lock until session.json is published.
+        // A concurrent boot holds a shared directory lock until session.json is published.
         let boot = File::open(&layout.device_dir).unwrap();
-        boot.lock().unwrap();
+        boot.lock_shared().unwrap();
         let capture = || maybe_auto_capture_template(&paths, engine, &dev, None, &BTreeMap::new());
         assert_eq!(capture(), Ok(None));
         assert!(!dead.exists());

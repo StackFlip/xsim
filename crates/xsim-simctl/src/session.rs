@@ -870,11 +870,13 @@ fn refresh_centihz_from_env(env_vars: &BTreeMap<String, String>) -> u32 {
         })
 }
 
-// Serialize the first data mutation through session publication with template copies.
+// Share device_dir with preset::boot so exclusive template/snapshot locks wait or back off.
 fn lock_boot_data(layout: &DeviceLayout) -> Result<File, String> {
     fs::create_dir_all(&layout.device_dir).map_err(|e| format!("create device dir: {e}"))?;
     let guard = File::open(&layout.device_dir).map_err(|e| format!("open device dir: {e}"))?;
-    guard.lock().map_err(|e| format!("lock device dir: {e}"))?;
+    guard
+        .lock_shared()
+        .map_err(|e| format!("lock device dir: {e}"))?;
     Ok(guard)
 }
 
@@ -5257,6 +5259,33 @@ mod tests {
         assert!(fault.contains("XSIM_SIGEXC_FAULT pid=21324 sig=6"));
 
         fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn preset_boot_and_lock_boot_data_share_device_lock_without_deadlock() {
+        let root = PathBuf::from(format!("/tmp/xsim-boot-lock-{}", now_nanos()));
+        let udid = "22222222-3333-4444-8555-777777777777";
+        let (paths, runtime, device) = make_synthetic_boot_inputs(&root, udid);
+        let ctx = crate::execute::SimctlContext {
+            paths: paths.clone(),
+            engine: ContainerEngine::Podman,
+            env_vars: BTreeMap::from([("XSIM_GPU_BACKEND".to_owned(), "lavapipe".to_owned())]),
+            stdin_bytes: None,
+        };
+        let layout = device_layout(&paths, udid);
+        let preset_guard = crate::snapshot::device_guard(&ctx, &device).unwrap();
+        let boot_guard = lock_boot_data(&layout).unwrap();
+        let exclusive = File::open(&layout.device_dir).unwrap();
+        assert!(matches!(
+            exclusive.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(boot_guard);
+        drop(preset_guard);
+
+        let err = crate::preset::boot(&ctx, &runtime, &device, false).unwrap_err();
+        assert!(err.contains("iokit-power-bridge"), "{err}");
         fs::remove_dir_all(&root).unwrap();
     }
 }
