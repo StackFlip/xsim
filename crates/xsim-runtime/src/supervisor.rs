@@ -113,9 +113,24 @@ fn terminate_group(
     pid: rustix::process::Pid,
     done: &std::sync::mpsc::Receiver<()>,
 ) -> rustix::io::Result<()> {
-    use rustix::process::{Signal, kill_process_group};
+    terminate_group_with(
+        done,
+        |signal| rustix::process::kill_process_group(pid, signal),
+        || match rustix::process::test_kill_process_group(pid) {
+            Err(rustix::io::Errno::SRCH) => Ok(false),
+            result => result.map(|()| true),
+        },
+    )
+}
 
-    match kill_process_group(pid, Signal::TERM) {
+fn terminate_group_with(
+    done: &std::sync::mpsc::Receiver<()>,
+    mut signal: impl FnMut(rustix::process::Signal) -> rustix::io::Result<()>,
+    mut group_exists: impl FnMut() -> rustix::io::Result<bool>,
+) -> rustix::io::Result<()> {
+    use rustix::process::Signal;
+
+    match signal(Signal::TERM) {
         Err(rustix::io::Errno::SRCH) => return Ok(()),
         result => result?,
     }
@@ -126,13 +141,16 @@ fn terminate_group(
         done.recv_timeout(TERMINATION_GRACE),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
     ) {
-        match rustix::process::test_kill_process_group(pid) {
-            Err(rustix::io::Errno::SRCH) => return Ok(()),
-            result => result?,
+        if !group_exists()? {
+            return Ok(());
         }
         std::thread::sleep(TERMINATION_GRACE.saturating_sub(start.elapsed()));
     }
-    match kill_process_group(pid, Signal::KILL) {
+    // The last descendant may have exited during the remaining grace period.
+    if !group_exists()? {
+        return Ok(());
+    }
+    match signal(Signal::KILL) {
         Err(rustix::io::Errno::SRCH) => Ok(()),
         result => result,
     }
@@ -1283,6 +1301,32 @@ mod tests {
             assert!(!Path::new("/proc").join(pid.trim()).exists());
             fs::remove_file(ready).unwrap();
         }
+    }
+
+    #[test]
+    fn watchdog_skips_kill_when_last_descendant_exits_during_grace() {
+        use rustix::process::Signal;
+
+        let (leader, done) = std::sync::mpsc::channel();
+        drop(leader);
+        let mut signals = Vec::new();
+        let start = std::time::Instant::now();
+        let mut probes = Vec::new();
+        terminate_group_with(
+            &done,
+            |signal| {
+                signals.push(signal);
+                Ok(())
+            },
+            || {
+                probes.push(start.elapsed());
+                Ok(probes.len() == 1)
+            },
+        )
+        .unwrap();
+        assert_eq!(probes.len(), 2);
+        assert!(probes[1] >= TERMINATION_GRACE);
+        assert_eq!(signals, [Signal::TERM]);
     }
 
     #[test]

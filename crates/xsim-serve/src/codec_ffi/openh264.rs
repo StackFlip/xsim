@@ -169,17 +169,15 @@ impl OpenH264Encoder {
         // SAFETY: Slot 7 is ISVCEncoder::SetOption(ENCODER_OPTION, void*).
         let set: SetOptionFn = unsafe { self.vtable_fn(VTABLE_SET_OPTION) }?;
         let mut level = WELS_LOG_ERROR;
+        // Some builds reject trace configuration before Initialize. Keep their default.
         // SAFETY: The live encoder reads one c_int synchronously for this option.
-        let rc = unsafe {
+        let _rc = unsafe {
             set(
                 self.encoder,
                 ENCODER_OPTION_TRACE_LEVEL,
                 (&raw mut level).cast(),
             )
         };
-        if rc != 0 {
-            return Err(format!("OpenH264 SetOption(TRACE_LEVEL) failed ({rc})"));
-        }
         Ok(())
     }
 
@@ -392,11 +390,35 @@ fn advance_timestamp(ms: &mut i64, remainder: &mut u32, fps: u32) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn rejected_trace_level_is_non_fatal() {
+        use std::ffi::{c_int, c_void};
+
+        extern "C" fn reject(_: *mut c_void, _: c_int, _: *mut c_void) -> c_int {
+            -1
+        }
+
+        if super::load_openh264_library().is_err() {
+            return;
+        }
+        // Substitute only the SetOption call and restore the native table before Drop.
+        let mut table = [std::ptr::null(); 9];
+        table[super::VTABLE_SET_OPTION] = reject as *const c_void;
+        let mut encoder = super::OpenH264Encoder::try_new(64, 64).unwrap();
+        let original = std::mem::replace(&mut encoder.vtbl, table.as_ptr());
+        let result = encoder.set_error_logging();
+        encoder.vtbl = original;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
     fn encoder_starts_and_encodes_without_native_warnings() {
         // Capture native stderr in isolation from other parallel codec tests.
         const CHILD: &str = "XSIM_TEST_OPENH264_CHILD";
         #[expect(clippy::disallowed_methods, reason = "subprocess test boundary")]
         if std::env::var_os(CHILD).is_none() {
+            if super::load_openh264_library().is_err() {
+                return;
+            }
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "codec_ffi::openh264::tests::encoder_starts_and_encodes_without_native_warnings"])
                 .env(CHILD, "1")

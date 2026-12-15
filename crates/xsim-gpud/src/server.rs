@@ -541,7 +541,11 @@ pub(crate) fn check_drain(
     DeferredReleases::wait_for(pending).map_err(|error| {
         let releases = std::mem::take(deferred);
         if error.incomplete() {
-            retry_deferred_wait(Arc::clone(host), releases, pending.to_vec());
+            if let Err(error) = retry_deferred_wait(host, releases, pending.to_vec()) {
+                log_line(&format!(
+                    "GPU resources retained after spawn failure: {error}"
+                ));
+            }
         } else {
             finish_deferred_after_wait(host, releases);
         }
@@ -553,25 +557,24 @@ pub(crate) fn check_drain(
 // off-thread. If spawning or waiting fails again, keep GPU resources alive
 // for the process lifetime instead of dropping potentially live buffers.
 fn retry_deferred_wait(
-    host: Arc<Mutex<VulkanHost>>,
+    host: &Arc<Mutex<VulkanHost>>,
     releases: DeferredReleases,
     pending: Vec<metal2vulkan_runtime::CommandBuffer>,
-) {
+) -> io::Result<JoinHandle<()>> {
+    let weak_host = Arc::downgrade(host);
     let retained = std::mem::ManuallyDrop::new(releases);
-    let worker = thread::Builder::new().spawn(move || {
+    thread::Builder::new().spawn(move || {
         if let Err(error) = DeferredReleases::wait_for(&pending)
             && error.incomplete()
         {
             log_line(&format!("GPU resources retained after retry: {error:?}"));
             return;
         }
-        finish_deferred_after_wait(&host, std::mem::ManuallyDrop::into_inner(retained));
-    });
-    if let Err(error) = worker {
-        log_line(&format!(
-            "GPU resources retained after spawn failure: {error}"
-        ));
-    }
+        let releases = std::mem::ManuallyDrop::into_inner(retained);
+        if let Some(host) = weak_host.upgrade() {
+            finish_deferred_after_wait(&host, releases);
+        }
+    })
 }
 
 fn dispatch_delete_object(
@@ -2089,6 +2092,67 @@ mod tests {
     use crate::config::BackendPreference;
     use crate::protocol::{MVH_MAGIC, RESP_SIZE, create_memfd_with_bytes, send_req_with_fds};
     use std::io::Read;
+
+    #[test]
+    fn pending_deferred_retry_does_not_keep_host_alive() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let host = open_single_client_quota_host();
+        let queue = host
+            .lock()
+            .unwrap()
+            .test_device()
+            .new_command_queue(4)
+            .unwrap();
+        let cb = queue.command_buffer().unwrap();
+        let (resume, gate) = std::sync::mpsc::channel();
+        cb.add_scheduled_handler(move |_| {
+            let _resume = gate.recv_timeout(Duration::from_secs(5));
+        })
+        .unwrap();
+        cb.commit().unwrap();
+        let pool = host.lock().unwrap().sampler_indices_handle();
+        let sampler = pool.lock().unwrap().alloc().unwrap();
+        let releases = DeferredReleases {
+            sampler_indices: vec![sampler],
+            ..DeferredReleases::default()
+        };
+        let worker = retry_deferred_wait(&host, releases, vec![cb]).unwrap();
+        assert_eq!(Arc::strong_count(&host), 1);
+        assert_eq!(Arc::weak_count(&host), 1);
+        let host = Arc::try_unwrap(host).unwrap();
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(pool.lock().unwrap().free.is_empty());
+        drop((pool, queue));
+        assert!(host.into_inner().unwrap().shutdown());
+    }
+
+    #[test]
+    fn completed_deferred_retry_returns_sampler_to_live_host() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let host = open_single_client_quota_host();
+        let pool = host.lock().unwrap().sampler_indices_handle();
+        let sampler = pool.lock().unwrap().alloc().unwrap();
+        let releases = DeferredReleases {
+            sampler_indices: vec![sampler],
+            ..DeferredReleases::default()
+        };
+        let worker = retry_deferred_wait(&host, releases, Vec::new()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(pool.lock().unwrap().free, [sampler]);
+        drop(pool);
+        assert!(
+            Arc::try_unwrap(host)
+                .unwrap()
+                .into_inner()
+                .unwrap()
+                .shutdown()
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

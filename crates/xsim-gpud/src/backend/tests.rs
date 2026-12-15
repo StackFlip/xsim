@@ -2072,7 +2072,13 @@ fn refused_wait_holds_deferred_resources_until_a_successful_retry() {
     resume.send(()).unwrap();
     cb.wait_until_completed().unwrap();
     let deadline = Instant::now() + timeout;
-    while Arc::strong_count(&host) != 1 {
+    // The retry holds only a weak reference until its wait completes.
+    let released = || {
+        let guard = host.lock().unwrap();
+        guard.texture_indices.free == [texture]
+            && guard.sampler_indices.lock().unwrap().free == [sampler]
+    };
+    while !released() || Arc::strong_count(&host) != 1 {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
