@@ -362,8 +362,7 @@ impl AsyncRenderPipeline {
         }
     }
 
-    /// Index pressure can reap a deleted pipeline while holding the host lock.
-    /// Hand unresolved indices to the compiler instead of waiting under that lock.
+    /// Hand unresolved indices to the compiler so reaping never waits for compilation.
     pub(crate) fn retire_without_wait(&self, pool: &Arc<Mutex<IndexPool>>) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         match &mut *guard {
@@ -590,7 +589,11 @@ impl ClientQuotaLedger {
             if is_host_import {
                 entry.host_imports = entry.host_imports.saturating_sub(1);
             }
-            if entry.active_processes == 0 && entry.textures == 0 && entry.buffers == 0 {
+            if entry.active_processes == 0
+                && entry.textures == 0
+                && entry.buffers == 0
+                && entry.vram_bytes == 0
+            {
                 self.usage.remove(&scope);
             }
         }
@@ -630,7 +633,11 @@ impl ClientQuotaLedger {
         if let Some(entry) = self.usage.get_mut(&scope) {
             entry.textures = entry.textures.saturating_sub(1);
             entry.vram_bytes = entry.vram_bytes.saturating_sub(bytes);
-            if entry.active_processes == 0 && entry.textures == 0 && entry.buffers == 0 {
+            if entry.active_processes == 0
+                && entry.textures == 0
+                && entry.buffers == 0
+                && entry.vram_bytes == 0
+            {
                 self.usage.remove(&scope);
             }
         }
@@ -653,7 +660,11 @@ impl ClientQuotaLedger {
             if process_retired {
                 entry.active_processes = entry.active_processes.saturating_sub(1);
             }
-            if entry.active_processes == 0 && entry.textures == 0 && entry.buffers == 0 {
+            if entry.active_processes == 0
+                && entry.textures == 0
+                && entry.buffers == 0
+                && entry.vram_bytes == 0
+            {
                 self.usage.remove(&scope);
             }
         }
@@ -661,6 +672,8 @@ impl ClientQuotaLedger {
 }
 
 pub(crate) struct ProcessState {
+    pub(super) retired: bool,
+    pub(super) pref: u64,
     pub(crate) client_scope: u64,
     next_ref: u32,
     pub(crate) buffers: BTreeMap<u32, HostedBuffer>,
@@ -679,8 +692,10 @@ pub(crate) struct ProcessState {
 }
 
 impl ProcessState {
-    pub(crate) fn new_with_scope(client_scope: u64) -> Self {
+    pub(crate) fn new_with_scope(pref: u64, client_scope: u64) -> Self {
         Self {
+            retired: false,
+            pref,
             client_scope,
             next_ref: 1,
             buffers: BTreeMap::new(),
@@ -1136,6 +1151,11 @@ impl PresentedSurfaceRegistry {
         let (is_empty, is_dirty) = {
             let entry = self.surfaces.get_mut(&key)?;
             entry.holders.remove(&(process_ref, tex_ref));
+            // The caller has drained this holder. Other holders still appear
+            // in the set and are checked independently before readback.
+            if entry.gpu_dirty_writer == Some(process_ref) {
+                entry.gpu_dirty_writer = None;
+            }
             (entry.holders.is_empty(), entry.gpu_dirty)
         };
         if !is_empty {
@@ -1149,39 +1169,6 @@ impl PresentedSurfaceRegistry {
         self.track_orphan_dirty_into(key, &mut evicted);
         debug_assert!(evicted.len() <= 1);
         evicted.into_iter().next()
-    }
-
-    pub(crate) fn remove_process(&mut self, process_ref: u64) -> Vec<u32> {
-        let mut empty_clean_ids = Vec::new();
-        let mut empty_dirty_ids = Vec::new();
-        for (&key, entry) in &mut self.surfaces {
-            entry
-                .holders
-                .retain(|&(owner_proc, _)| owner_proc != process_ref);
-            if entry.gpu_dirty_writer == Some(process_ref) {
-                entry.gpu_dirty_writer = None;
-            }
-            if entry.holders.is_empty() {
-                if entry.gpu_dirty && !self.presented_ids.contains(&key) {
-                    empty_dirty_ids.push(key);
-                } else {
-                    empty_clean_ids.push(key);
-                }
-            }
-        }
-        let mut released_indices = Vec::new();
-        for id in empty_clean_ids {
-            self.orphan_dirty_order.retain(|&oid| oid != id);
-            if let Some(entry) = self.surfaces.remove(&id)
-                && let Some(idx) = entry.index
-            {
-                released_indices.push(idx);
-            }
-        }
-        for id in empty_dirty_ids {
-            self.track_orphan_dirty_into(id, &mut released_indices);
-        }
-        released_indices
     }
 
     pub(crate) fn holders_scoped(&self, client_scope: u64, iosurface_id: u32) -> Vec<(u64, u32)> {
@@ -1321,6 +1308,7 @@ pub(super) fn batch_result(
 }
 
 pub(crate) fn wait_verify_cb(cb: &CommandBuffer) -> Result<(), DrainFailure> {
+    let _phase = crate::server::phase("wait");
     cb.wait_until_completed()
         .map_err(|e| DrainFailure::Wait(format!("wait_until_completed failed: {e}")))?;
     match cb.status() {

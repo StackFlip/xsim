@@ -49,6 +49,7 @@ use crate::display::{DMABUF_DESC_LEN, PresentStats};
 use crate::display::{DisplayPresenter, DisplayRouter};
 use crate::protocol::MmapReadOnly;
 use crate::protocol::{MAX_RESP_PAYLOAD, MmapShared, WRITTEN_LAZY_GPU_BIT};
+use crate::server::{LockTarget, TrackedGuard, phase, tracked_lock};
 use crate::udmabuf::{
     ExternalImportMetrics, ExternalImportSnapshot, UDMABUF_DEV_PATH, VendorGpuClass,
     VendorImportProfile, create_udmabuf_from_memfd, host_page_size,
@@ -142,7 +143,7 @@ pub(crate) struct PreparedSubmit {
 }
 
 impl PreparedSubmit {
-    pub(crate) fn needs_unlocked_wait(&self) -> bool {
+    pub(crate) fn needs_wait(&self) -> bool {
         !self.pending_pipelines.is_empty()
             || !self.pending_cbs.is_empty()
             || !self.deferred.is_empty()
@@ -178,7 +179,6 @@ pub(crate) struct DeleteObjectPlan {
     pub(crate) removed: bool,
     pub(crate) cbs_to_drain: Vec<CommandBuffer>,
     pub(crate) deferred: DeferredReleases,
-    pub(crate) sampler_indices: Arc<Mutex<IndexPool>>,
 }
 
 pub(crate) struct PreparedComputePipeline {
@@ -297,10 +297,53 @@ pub(crate) struct AllocatedDeviceTexture {
     pub(crate) unused_idx: Option<u32>,
 }
 
-/// Host `metal2vulkan-runtime` state backed by Vulkan (`NVIDIA`, `AMD RADV`, `Intel ANV`, or Mesa `lavapipe`).
-pub struct VulkanHost {
-    processes: BTreeMap<u64, ProcessState>,
+// Lock hierarchy:
+// 1. host protects only the process directory, handle counter and quota ledger.
+//    Clone a handle and unlock host before locking any process, calling Vulkan,
+//    copying memory, encoding commands or waiting.
+// 2. One process at a time. Shared surface operations snapshot holders first,
+//    then visit them individually. Never acquire host while holding a process.
+// 3. Surface registry, index pools and watchdog state are leaf locks. Release
+//    them before locking a process or waiting for GPU work or a pipeline.
+//
+// metal2vulkan-runtime d8735b7 serializes all CommandQueue commits and staged
+// texture/buffer transfers on its submit thread. submit.rs holds the device's
+// queues.runtime mutex around queue_submit2. No app-side queue lock is needed.
+struct HostState {
+    processes: BTreeMap<u64, ProcessHandle>,
+    next_process_ref: u64,
     client_quotas: ClientQuotaLedger,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProcessHandle {
+    pref: u64,
+    scope: u64,
+    state: Arc<Mutex<ProcessState>>,
+}
+
+impl ProcessHandle {
+    pub(crate) fn lock(&self) -> Result<TrackedGuard<'_, ProcessState>, String> {
+        let state = tracked_lock(&self.state, LockTarget::Process(self.pref));
+        if state.retired {
+            return Err(format!("unknown process_ref {}", self.pref));
+        }
+        Ok(state)
+    }
+
+    // A queued lookup may still own a clone. Leave a tombstone so it cannot
+    // install resources into a process after its quota has been returned.
+    fn take(self) -> ProcessState {
+        let mut retired = ProcessState::new_with_scope(self.pref, self.scope);
+        retired.retired = true;
+        let mut state = tracked_lock(&self.state, LockTarget::Process(self.pref));
+        std::mem::replace(&mut *state, retired)
+    }
+}
+
+/// Host `metal2vulkan-runtime` state backed by Vulkan.
+pub struct VulkanHost {
+    host: Mutex<HostState>,
     surfaces: Arc<Mutex<PresentedSurfaceRegistry>>,
     displays: Arc<DisplayRouter>,
     finisher: Arc<PipelineFinisher>,
@@ -308,13 +351,13 @@ pub struct VulkanHost {
     instance: Instance,
     _texture_grant: metal2vulkan_runtime::IndexGrant,
     _sampler_grant: metal2vulkan_runtime::IndexGrant,
-    texture_indices: IndexPool,
+    texture_indices: Arc<Mutex<IndexPool>>,
     sampler_indices: Arc<Mutex<IndexPool>>,
     max_compute_workgroup_size: [u32; 3],
     summary: DeviceSummary,
     vendor_profile: VendorImportProfile,
     max_in_flight: usize,
-    next_process_ref: u64,
+    submit_limit: usize,
     host_import_enabled: Arc<AtomicBool>,
     host_dmabuf_enabled: Arc<AtomicBool>,
     live_host_imports: Arc<AtomicUsize>,
@@ -323,11 +366,12 @@ pub struct VulkanHost {
 
 impl std::fmt::Debug for VulkanHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let host = self.lock_host();
         f.debug_struct("VulkanHost")
             .field("summary", &self.summary)
             .field("max_in_flight", &self.max_in_flight)
-            .field("process_count", &self.processes.len())
-            .field("active_clients", &self.client_quotas.active_client_count())
+            .field("process_count", &host.processes.len())
+            .field("active_clients", &host.client_quotas.active_client_count())
             .finish_non_exhaustive()
     }
 }
@@ -551,8 +595,11 @@ impl VulkanHost {
             VendorGpuClass::from_vendor_id(props.vendor_id, is_cpu).import_profile(!is_cpu);
 
         Ok(Self {
-            processes: BTreeMap::new(),
-            client_quotas: ClientQuotaLedger::new(quota),
+            host: Mutex::new(HostState {
+                processes: BTreeMap::new(),
+                next_process_ref: 1,
+                client_quotas: ClientQuotaLedger::new(quota),
+            }),
             surfaces: Arc::new(Mutex::new(PresentedSurfaceRegistry::new())),
             displays,
             finisher: Arc::new(PipelineFinisher::new(trace_enabled)?),
@@ -560,13 +607,15 @@ impl VulkanHost {
             instance,
             _texture_grant: texture_grant,
             _sampler_grant: sampler_grant,
-            texture_indices: IndexPool::new(texture_grant),
+            texture_indices: Arc::new(Mutex::new(IndexPool::new(texture_grant))),
             sampler_indices: Arc::new(Mutex::new(IndexPool::new(sampler_grant))),
             max_compute_workgroup_size: props.limits.max_compute_work_group_size,
             summary,
             vendor_profile,
             max_in_flight: usize::from(max_in_flight),
-            next_process_ref: 1,
+            submit_limit: usize::from(max_in_flight)
+                .min(quota.in_flight_per_client)
+                .max(1),
             host_import_enabled: Arc::new(AtomicBool::new(true)),
             host_dmabuf_enabled: Arc::new(AtomicBool::new(
                 vendor_profile.prefers_udmabuf_for_memfd(),
@@ -592,20 +641,30 @@ impl VulkanHost {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn client_usage(&self, client_scope: u64) -> ClientScopeUsage {
-        self.client_quotas.snapshot(client_scope)
+        self.lock_host().client_quotas.snapshot(client_scope)
+    }
+
+    fn lock_host(&self) -> TrackedGuard<'_, HostState> {
+        tracked_lock(&self.host, LockTarget::Host)
+    }
+
+    pub(crate) fn process(&self, pref: u64) -> Result<ProcessHandle, String> {
+        self.lock_host()
+            .processes
+            .get(&pref)
+            .cloned()
+            .ok_or_else(|| format!("unknown process_ref {pref}"))
     }
 
     pub(crate) fn process_scope(&self, process_ref: u64) -> Result<u64, String> {
-        self.processes
-            .get(&process_ref)
-            .map(|p| p.client_scope)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))
+        Ok(self.process(process_ref)?.scope)
     }
 
     pub(crate) fn processes_in_scope(&self, client_scope: u64) -> Vec<u64> {
-        self.processes
-            .iter()
-            .filter_map(|(&pref, proc)| (proc.client_scope == client_scope).then_some(pref))
+        self.lock_host()
+            .processes
+            .values()
+            .filter_map(|proc| (proc.scope == client_scope).then_some(proc.pref))
             .collect()
     }
 
@@ -651,6 +710,7 @@ impl VulkanHost {
         Arc::clone(&self.finisher)
     }
 
+    #[cfg(test)]
     pub(crate) fn sampler_indices_handle(&self) -> Arc<Mutex<IndexPool>> {
         Arc::clone(&self.sampler_indices)
     }
@@ -661,7 +721,7 @@ impl VulkanHost {
     }
 
     #[cfg(test)]
-    pub fn new_process(&mut self) -> u64 {
+    pub fn new_process(&self) -> u64 {
         self.new_process_with_scope(0).unwrap_or(0)
     }
 
@@ -669,25 +729,28 @@ impl VulkanHost {
     ///
     /// # Errors
     /// Returns an error if adding `client_scope` exceeds `max_clients`.
-    pub(crate) fn new_process_with_scope(&mut self, client_scope: u64) -> Result<u64, String> {
-        self.client_quotas.reserve_process(client_scope)?;
+    pub(crate) fn new_process_with_scope(&self, client_scope: u64) -> Result<u64, String> {
+        let mut host = self.lock_host();
+        host.client_quotas.reserve_process(client_scope)?;
         loop {
-            let pref = self.next_process_ref;
-            self.next_process_ref = self.next_process_ref.wrapping_add(1);
-            if self.next_process_ref == 0 {
-                self.next_process_ref = 1;
-            }
-            if pref != 0 && !self.processes.contains_key(&pref) {
-                self.processes
-                    .insert(pref, ProcessState::new_with_scope(client_scope));
+            let pref = host.next_process_ref;
+            host.next_process_ref = pref.wrapping_add(1).max(1);
+            if let std::collections::btree_map::Entry::Vacant(entry) = host.processes.entry(pref) {
+                let state = Arc::new(Mutex::new(ProcessState::new_with_scope(pref, client_scope)));
+                entry.insert(ProcessHandle {
+                    pref,
+                    scope: client_scope,
+                    state,
+                });
                 return Ok(pref);
             }
         }
     }
 
-    /// Detach `pref` from host map so draining and shared-surface release run lock-free.
-    pub(crate) fn detach_process(&mut self, pref: u64) -> Option<(ProcessState, ClientQuotaDelta)> {
-        let proc = self.processes.remove(&pref)?;
+    /// Unlink first, then wait for any current operation without the directory lock.
+    pub(crate) fn detach_process(&self, pref: u64) -> Option<(ProcessState, ClientQuotaDelta)> {
+        let handle = self.lock_host().processes.remove(&pref)?;
+        let proc = handle.take();
         let buf_bytes: u64 = proc.buffers.values().map(|b| b.buffer.length()).sum();
         let buf_imports = proc.buffers.values().filter(|b| b.host_imported).count();
         let tex_bytes: u64 = proc.textures.values().map(|t| t.vram_bytes).sum();
@@ -708,6 +771,7 @@ impl VulkanHost {
         pref: u64,
         surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     ) -> (Vec<u32>, Vec<u32>) {
+        let _wait = phase("wait");
         let deferred = drain_best_effort(&mut proc);
         let mut tex_indices: Vec<u32> = proc
             .textures
@@ -738,27 +802,33 @@ impl VulkanHost {
                     .flat_map(|p| p.wait_and_take_sampler_indices()),
             )
             .collect();
+        // Visit just this process's holders. Keep the textures alive until
+        // after the registry lock drops, including the last shared owner.
+        for (&id, tex) in &proc.textures {
+            if tex.shared_iosurface {
+                let released = surfaces
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove_holder_scoped(proc.client_scope, tex.iosurface_id, pref, id);
+                tex_indices.extend(released);
+            }
+        }
         drop(proc);
-        let shared_released = surfaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove_process(pref);
-        tex_indices.extend(shared_released);
         (tex_indices, sampler_indices)
     }
 
     /// Return collected texture, sampler, and client-quota usage after lock-free process teardown.
     pub(crate) fn finish_release_process(
-        &mut self,
+        &self,
         tex_indices: Vec<u32>,
         sampler_indices: Vec<u32>,
         delta: ClientQuotaDelta,
     ) {
         for idx in tex_indices {
-            self.texture_indices.release(idx);
+            self.release_unused_texture_index(idx);
         }
         release_sampler_indices(&self.sampler_indices, sampler_indices);
-        self.client_quotas.release_delta(
+        self.lock_host().client_quotas.release_delta(
             delta.client_scope,
             delta.buffers,
             delta.textures,
@@ -768,12 +838,12 @@ impl VulkanHost {
         );
     }
 
-    pub(crate) fn apply_deferred_releases_locked(
-        &mut self,
+    pub(crate) fn release_completed_resources(
+        &self,
         mut released: DeferredReleases,
     ) -> Vec<Arc<AsyncRenderPipeline>> {
         for idx in released.texture_indices.drain(..) {
-            self.texture_indices.release(idx);
+            self.release_unused_texture_index(idx);
         }
         release_sampler_indices(
             &self.sampler_indices,
@@ -788,83 +858,73 @@ impl VulkanHost {
         pending: Vec<Arc<AsyncRenderPipeline>>,
     ) {
         for slot in pending {
+            let _wait = phase("wait");
             let indices = slot.wait_and_take_sampler_indices();
             release_sampler_indices(sampler_pool, indices);
         }
     }
 
-    fn retire_for_index_pressure(&mut self, released: DeferredReleases) {
-        for pipeline in self.apply_deferred_releases_locked(released) {
+    // Return reaped resources even if later validation of the request fails.
+    fn reap_completed(&self, proc: &mut ProcessState) -> Result<(), String> {
+        let mut releases = DeferredReleases::default();
+        let result = proc.reap_completed_into(&mut releases);
+        self.retire_completed(releases);
+        result
+    }
+
+    fn retire_completed(&self, released: DeferredReleases) {
+        for pipeline in self.release_completed_resources(released) {
             pipeline.retire_without_wait(&self.sampler_indices);
         }
     }
 
-    #[cfg(test)]
-    fn apply_deferred_releases_sync(&mut self, released: DeferredReleases) {
-        let pending = self.apply_deferred_releases_locked(released);
+    pub(crate) fn apply_deferred_releases_sync(&self, released: DeferredReleases) {
+        let pending = self.release_completed_resources(released);
         Self::drain_deferred_pipelines_unlocked(&self.sampler_indices, pending);
     }
 
-    fn reap_all_completed_into(&mut self) {
-        let mut released = DeferredReleases::default();
-        for proc in self.processes.values_mut() {
-            if proc.reap_completed_into(&mut released).is_err() {
-                // Keep any already-completed indices collected before the failed CB.
-            }
-        }
-        self.retire_for_index_pressure(released);
-    }
-
-    fn drain_one_deferred_bucket(&mut self) -> bool {
-        let mut popped: Option<(Vec<CommandBuffer>, DeferredReleases)> = None;
-        for proc in self.processes.values_mut() {
-            if let Some(found) = proc.take_until_deferred_indices() {
-                popped = Some(found);
-                break;
-            }
-        }
-        let Some((cbs, released)) = popped else {
-            return false;
-        };
-        drop(wait_all_cbs(&cbs));
-        self.retire_for_index_pressure(released);
-        true
-    }
-
-    fn alloc_texture_index(&mut self) -> Result<u32, String> {
-        if let Ok(idx) = self.texture_indices.alloc() {
+    // Index exhaustion is exceptional. Skip busy processes instead of making
+    // allocation depend on an unrelated encode. Never nest process locks.
+    fn alloc_index(&self, pool: &Mutex<IndexPool>) -> Result<u32, String> {
+        let alloc = || pool.lock().unwrap_or_else(PoisonError::into_inner).alloc();
+        if let Ok(idx) = alloc() {
             return Ok(idx);
         }
-        self.reap_all_completed_into();
-        if let Ok(idx) = self.texture_indices.alloc() {
-            return Ok(idx);
-        }
-        while self.drain_one_deferred_bucket() {
-            if let Ok(idx) = self.texture_indices.alloc() {
+        let handles: Vec<_> = self.lock_host().processes.values().cloned().collect();
+        for handle in &handles {
+            let Ok(mut proc) = handle.state.try_lock() else {
+                continue;
+            };
+            let mut released = DeferredReleases::default();
+            drop(proc.reap_completed_into(&mut released));
+            drop(proc);
+            self.retire_completed(released);
+            if let Ok(idx) = alloc() {
                 return Ok(idx);
             }
         }
-        self.texture_indices.alloc()
-    }
-
-    fn alloc_single_sampler_index(&mut self) -> Result<u32, String> {
-        if let Ok(idx) = try_alloc_sampler(&self.sampler_indices) {
-            return Ok(idx);
-        }
-        self.reap_all_completed_into();
-        if let Ok(idx) = try_alloc_sampler(&self.sampler_indices) {
-            return Ok(idx);
-        }
-        while self.drain_one_deferred_bucket() {
-            if let Ok(idx) = try_alloc_sampler(&self.sampler_indices) {
-                return Ok(idx);
+        for handle in &handles {
+            while let Ok(mut proc) = handle.state.try_lock() {
+                let Some((cbs, released)) = proc.take_until_deferred_indices() else {
+                    break;
+                };
+                drop(proc);
+                drop(wait_all_cbs(&cbs));
+                self.retire_completed(released);
+                if let Ok(idx) = alloc() {
+                    return Ok(idx);
+                }
             }
         }
-        try_alloc_sampler(&self.sampler_indices)
+        alloc()
+    }
+
+    fn alloc_texture_index(&self) -> Result<u32, String> {
+        self.alloc_index(&self.texture_indices)
     }
 
     #[cfg(test)]
-    pub fn release_process(&mut self, pref: u64) -> bool {
+    pub fn release_process(&self, pref: u64) -> bool {
         let Some((proc, delta)) = self.detach_process(pref) else {
             return false;
         };
@@ -880,7 +940,7 @@ impl VulkanHost {
     /// Returns an error for zero/oversized length, invalid storage mode, or allocation failure.
     #[cfg(test)]
     pub fn new_buffer(
-        &mut self,
+        &self,
         process_ref: u64,
         length: u64,
         options: u64,
@@ -940,10 +1000,7 @@ impl VulkanHost {
                 "new_buffer: length {length} outside 1..={MAX_BUFFER_LENGTH}"
             ));
         }
-        let proc = self
-            .processes
-            .get(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        let scope = self.process_scope(process_ref)?;
         let storage_mode = (options >> 4) & 0xf;
         match storage_mode {
             0 => {
@@ -963,8 +1020,9 @@ impl VulkanHost {
             }
             _ => return Err(format!("Unsupported storageMode {storage_mode}")),
         }
-        self.client_quotas
-            .check_buffer(proc.client_scope, length, is_dmabuf_fd)?;
+        self.lock_host()
+            .client_quotas
+            .check_buffer(scope, length, is_dmabuf_fd)?;
         Ok(PreparedBufferAlloc {
             device: self.device.clone(),
             host_import_enabled: Arc::clone(&self.host_import_enabled),
@@ -1026,28 +1084,74 @@ impl VulkanHost {
     }
 
     pub(crate) fn commit_new_buffer(
-        &mut self,
+        &self,
         process_ref: u64,
         hosted: HostedBuffer,
     ) -> Result<u32, String> {
-        let scope = self.process_scope(process_ref)?;
-        let bytes = hosted.buffer.length();
-        let host_imported = hosted.host_imported;
-        let ref_id = {
-            let proc = self
-                .processes
-                .get_mut(&process_ref)
-                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-            proc.alloc_ref()?
+        let quota = ResourceQuota::Buffer {
+            bytes: hosted.buffer.length(),
+            host_imported: hosted.host_imported,
         };
-        self.client_quotas
-            .reserve_buffer(scope, bytes, host_imported)?;
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        proc.buffers.insert(ref_id, hosted);
-        Ok(ref_id)
+        self.insert_resource(process_ref, quota, |proc, id| {
+            proc.buffers.insert(id, hosted);
+            Ok(id)
+        })
+    }
+
+    // Reservations count toward the scope limit even while waiting for the
+    // process. The ledger keeps that scope until its last reservation leaves.
+    fn insert_resource<T>(
+        &self,
+        pref: u64,
+        quota: ResourceQuota,
+        insert: impl FnOnce(&mut ProcessState, u32) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let handle = {
+            let mut host = self.lock_host();
+            let handle = host
+                .processes
+                .get(&pref)
+                .cloned()
+                .ok_or_else(|| format!("unknown process_ref {pref}"))?;
+            match quota {
+                ResourceQuota::Buffer {
+                    bytes,
+                    host_imported,
+                } => host
+                    .client_quotas
+                    .reserve_buffer(handle.scope, bytes, host_imported)?,
+                ResourceQuota::Texture { vram_bytes } => host
+                    .client_quotas
+                    .reserve_texture(handle.scope, vram_bytes)?,
+                ResourceQuota::None => {}
+            }
+            handle
+        };
+        let result = handle.lock().and_then(|mut proc| {
+            let id = proc.alloc_ref()?;
+            insert(&mut proc, id)
+        });
+        if result.is_err() {
+            self.release_quota(handle.scope, quota);
+        }
+        result
+    }
+
+    fn release_quota(&self, scope: u64, quota: ResourceQuota) {
+        match quota {
+            ResourceQuota::Buffer {
+                bytes,
+                host_imported,
+            } => self
+                .lock_host()
+                .client_quotas
+                .release_buffer(scope, bytes, host_imported),
+            ResourceQuota::Texture { vram_bytes } => self
+                .lock_host()
+                .client_quotas
+                .release_texture(scope, vram_bytes),
+            ResourceQuota::None => {}
+        }
     }
 
     fn reserve_host_import_slot(
@@ -1367,13 +1471,12 @@ impl VulkanHost {
     /// # Errors
     /// Returns an error if `process_ref` is unknown or queue creation fails.
     pub fn new_command_queue(
-        &mut self,
+        &self,
         process_ref: u64,
         max_command_buffer_count: u64,
     ) -> Result<u32, String> {
-        if !self.processes.contains_key(&process_ref) {
-            return Err(format!("unknown process_ref {process_ref}"));
-        }
+        let handle = self.process(process_ref)?;
+        let mut proc = handle.lock()?;
         let count = if max_command_buffer_count == 0 {
             64
         } else {
@@ -1387,36 +1490,23 @@ impl VulkanHost {
             .device
             .new_command_queue(count)
             .map_err(|e| format!("new_command_queue({count}) failed: {e}"))?;
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
         let ref_id = proc.alloc_ref()?;
         proc.queues.insert(ref_id, queue);
         Ok(ref_id)
     }
 
     fn insert_hosted_texture(
-        &mut self,
+        &self,
         process_ref: u64,
         hosted: HostedTexture,
     ) -> Result<u32, String> {
-        let scope = self.process_scope(process_ref)?;
-        let vram_bytes = hosted.vram_bytes;
-        let ref_id = {
-            let proc = self
-                .processes
-                .get_mut(&process_ref)
-                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-            proc.alloc_ref()?
+        let quota = ResourceQuota::Texture {
+            vram_bytes: hosted.vram_bytes,
         };
-        self.client_quotas.reserve_texture(scope, vram_bytes)?;
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-        proc.textures.insert(ref_id, hosted);
-        Ok(ref_id)
+        self.insert_resource(process_ref, quota, |proc, id| {
+            proc.textures.insert(id, hosted);
+            Ok(id)
+        })
     }
 
     fn alloc_raw_device_texture_unlocked(
@@ -1475,12 +1565,8 @@ impl VulkanHost {
         }
     }
 
-    pub(crate) fn decode_texture_desc(raw_desc: &[u8]) -> Result<TextureDescriptor, String> {
-        decode_texture_descriptor(raw_desc)
-    }
-
     pub(crate) fn prepare_new_texture(
-        &mut self,
+        &self,
         process_ref: u64,
         mut desc: TextureDescriptor,
         is_iosurface: bool,
@@ -1490,7 +1576,7 @@ impl VulkanHost {
         if is_iosurface && desc.storage_mode != StorageMode::Shared {
             desc.storage_mode = StorageMode::Shared;
         }
-        self.client_quotas.check_texture(scope, 0)?;
+        self.lock_host().client_quotas.check_texture(scope, 0)?;
         let track_iosurface = is_iosurface && iosurface_id != 0;
         if track_iosurface
             && let Some(reused) =
@@ -1498,7 +1584,8 @@ impl VulkanHost {
         {
             return Ok(PreparedNewTexture::Reused(reused));
         }
-        self.client_quotas
+        self.lock_host()
+            .client_quotas
             .check_texture(scope, estimate_texture_vram_bytes(&desc))?;
         let widen_shared = track_iosurface
             && !self
@@ -1515,12 +1602,15 @@ impl VulkanHost {
         }))
     }
 
-    pub(crate) fn release_unused_texture_index(&mut self, idx: u32) {
-        self.texture_indices.release(idx);
+    pub(crate) fn release_unused_texture_index(&self, idx: u32) {
+        self.texture_indices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release(idx);
     }
 
     pub(crate) fn commit_new_texture(
-        &mut self,
+        &self,
         process_ref: u64,
         orig_desc: TextureDescriptor,
         is_iosurface: bool,
@@ -1528,74 +1618,81 @@ impl VulkanHost {
         alloc: AllocatedDeviceTexture,
     ) -> Result<CreatedTexture, String> {
         if let Some(unused) = alloc.unused_idx {
-            self.texture_indices.release(unused);
+            self.release_unused_texture_index(unused);
         }
-        let scope = self.process_scope(process_ref)?;
-        let track_iosurface = is_iosurface && iosurface_id != 0;
-        if track_iosurface
-            && let Some(reused) =
-                self.try_reuse_shared_iosurface(process_ref, iosurface_id, orig_desc)?
-        {
-            if let Some(i) = alloc.assigned_idx {
-                self.texture_indices.release(i);
-            }
-            return Ok(reused);
-        }
-        let register_new_shared = track_iosurface
-            && !self
-                .surfaces
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .has_entry_scoped(scope, iosurface_id);
-        let reg_tex = register_new_shared.then(|| alloc.texture.clone());
-        let hosted = HostedTexture {
-            texture: alloc.texture,
-            index: alloc.assigned_idx,
-            descriptor: alloc.actual_desc,
-            parent_ref: None,
-            iosurface_id: if is_iosurface { iosurface_id } else { 0 },
-            shared_iosurface: register_new_shared,
-            vram_bytes: estimate_texture_vram_bytes(&alloc.actual_desc),
-            shm_cache: None,
-        };
-        let ref_id = match self.insert_hosted_texture(process_ref, hosted) {
-            Ok(id) => id,
-            Err(e) => {
-                if let Some(i) = alloc.assigned_idx {
-                    self.texture_indices.release(i);
+        let assigned = alloc.assigned_idx;
+        let vram_bytes = estimate_texture_vram_bytes(&alloc.actual_desc);
+        let surface = if is_iosurface { iosurface_id } else { 0 };
+        let result = self.insert_resource(
+            process_ref,
+            ResourceQuota::Texture { vram_bytes },
+            |proc, id| {
+                let scope = proc.client_scope;
+                let mut hosted = HostedTexture {
+                    texture: alloc.texture,
+                    index: assigned,
+                    descriptor: alloc.actual_desc,
+                    parent_ref: None,
+                    iosurface_id: surface,
+                    shared_iosurface: false,
+                    vram_bytes,
+                    shm_cache: None,
+                };
+                // Another process may have installed the surface during allocation.
+                // Lookup and holder registration must be one registry transaction.
+                let mut reused = false;
+                if surface != 0 {
+                    let mut registry = self.surfaces.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some((tex, idx, desc, true)) =
+                        registry.lookup_shared_scoped(scope, surface, &orig_desc)
+                    {
+                        registry.attach_holder_scoped(scope, surface, process_ref, id);
+                        drop(registry);
+                        hosted.texture = tex;
+                        hosted.descriptor = desc;
+                        hosted.index = idx;
+                        hosted.vram_bytes = 0;
+                        hosted.shared_iosurface = true;
+                        reused = true;
+                    } else if !registry.has_entry_scoped(scope, surface) {
+                        registry.register_shared_scoped(
+                            (scope, surface),
+                            process_ref,
+                            id,
+                            hosted.texture.clone(),
+                            assigned,
+                            hosted.descriptor,
+                        );
+                        hosted.shared_iosurface = true;
+                    }
                 }
-                return Err(e);
-            }
-        };
-        if let Some(tex) = reg_tex
-            && let Some(old_idx) = self
-                .surfaces
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .register_shared_scoped(
-                    (scope, iosurface_id),
-                    process_ref,
-                    ref_id,
-                    tex,
-                    alloc.assigned_idx,
-                    alloc.actual_desc,
-                )
-        {
-            self.texture_indices.release(old_idx);
-        }
-        Ok((
-            ref_id,
-            alloc.actual_desc,
-            alloc.assigned_idx,
-            TextureShareFlags {
-                in_shared_pool: register_new_shared,
-                reused_existing: false,
+                let flags = TextureShareFlags {
+                    in_shared_pool: hosted.shared_iosurface,
+                    reused_existing: reused,
+                };
+                let created = (id, hosted.descriptor, hosted.index, flags);
+                proc.textures.insert(id, hosted);
+                Ok((scope, created))
             },
-        ))
+        );
+        if !result
+            .as_ref()
+            .is_ok_and(|(_, created)| !created.3.reused_existing)
+            && let Some(idx) = assigned
+        {
+            self.release_unused_texture_index(idx);
+        }
+        let (scope, created) = result?;
+        if created.3.reused_existing {
+            self.lock_host()
+                .client_quotas
+                .release_delta(scope, 0, 0, vram_bytes, 0, false);
+        }
+        Ok(created)
     }
 
     fn try_create_shared_view(
-        &mut self,
+        &self,
         process_ref: u64,
         iosurface_id: u32,
         base_tex: &Texture,
@@ -1623,7 +1720,7 @@ impl VulkanHost {
             view_idx,
         ) else {
             if let Some(i) = view_idx {
-                self.texture_indices.release(i);
+                self.release_unused_texture_index(i);
             }
             return Ok(None);
         };
@@ -1651,7 +1748,7 @@ impl VulkanHost {
             ))),
             Err(e) => {
                 if let Some(i) = view_idx {
-                    self.texture_indices.release(i);
+                    self.release_unused_texture_index(i);
                 }
                 Err(e)
             }
@@ -1659,7 +1756,7 @@ impl VulkanHost {
     }
 
     fn try_reuse_shared_iosurface(
-        &mut self,
+        &self,
         process_ref: u64,
         iosurface_id: u32,
         desc: TextureDescriptor,
@@ -1670,7 +1767,7 @@ impl VulkanHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .lookup_shared_scoped(scope, iosurface_id, &desc);
-        let Some((base_tex, base_idx, base_desc, exact_format)) = hit else {
+        let Some((base_tex, _, base_desc, exact_format)) = hit else {
             return Ok(None);
         };
         if !exact_format {
@@ -1682,47 +1779,57 @@ impl VulkanHost {
                 desc,
             );
         }
-        let ref_id = self.insert_hosted_texture(
-            process_ref,
-            HostedTexture {
-                texture: base_tex,
-                index: base_idx,
-                descriptor: base_desc,
-                parent_ref: None,
-                iosurface_id,
-                shared_iosurface: true,
-                vram_bytes: 0,
-                shm_cache: None,
-            },
-        )?;
-        self.surfaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .attach_holder_scoped(scope, iosurface_id, process_ref, ref_id);
-        Ok(Some((
-            ref_id,
-            base_desc,
-            base_idx,
-            TextureShareFlags {
-                in_shared_pool: true,
-                reused_existing: true,
-            },
-        )))
+        let quota = ResourceQuota::Texture { vram_bytes: 0 };
+        let created = self.insert_resource(process_ref, quota, |proc, id| {
+            let mut registry = self.surfaces.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some((texture, index, descriptor, true)) =
+                registry.lookup_shared_scoped(scope, iosurface_id, &desc)
+            else {
+                return Ok(None);
+            };
+            registry.attach_holder_scoped(scope, iosurface_id, process_ref, id);
+            drop(registry);
+            proc.textures.insert(
+                id,
+                HostedTexture {
+                    texture,
+                    index,
+                    descriptor,
+                    parent_ref: None,
+                    iosurface_id,
+                    shared_iosurface: true,
+                    vram_bytes: 0,
+                    shm_cache: None,
+                },
+            );
+            Ok(Some((
+                id,
+                descriptor,
+                index,
+                TextureShareFlags {
+                    in_shared_pool: true,
+                    reused_existing: true,
+                },
+            )))
+        })?;
+        if created.is_none() {
+            self.release_quota(scope, quota);
+        }
+        Ok(created)
     }
 
     /// Create or attach to a Metal texture (sharing `IOSurface` GPU backing across processes).
     ///
     /// # Errors
     /// Returns an error for invalid descriptors or device allocation failures.
-    #[cfg(test)]
     pub fn new_texture(
-        &mut self,
+        &self,
         process_ref: u64,
         raw_desc: &[u8],
         is_iosurface: bool,
         iosurface_id: u32,
     ) -> Result<(u32, TextureDescriptor, Option<u32>, TextureShareFlags), String> {
-        let desc = Self::decode_texture_desc(raw_desc)?;
+        let desc = decode_texture_descriptor(raw_desc)?;
         match self.prepare_new_texture(process_ref, desc, is_iosurface, iosurface_id)? {
             PreparedNewTexture::Reused(reused) => Ok(reused),
             PreparedNewTexture::Allocate(prep) => {
@@ -1741,7 +1848,7 @@ impl VulkanHost {
     }
 
     fn create_texture_view_inner(
-        &mut self,
+        &self,
         process_ref: u64,
         base_tex_ref: u32,
         raw_pixel_format: u32,
@@ -1755,10 +1862,8 @@ impl VulkanHost {
         let pixel_format = PixelFormat::try_from(raw_pixel_format)
             .map_err(|e| format!("{ctx}: invalid pixelFormat {raw_pixel_format}: {e}"))?;
         let (base_texture, base_desc) = {
-            let proc = self
-                .processes
-                .get(&process_ref)
-                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            let handle = self.process(process_ref)?;
+            let proc = &mut *handle.lock()?;
             let base = proc
                 .textures
                 .get(&base_tex_ref)
@@ -1779,7 +1884,7 @@ impl VulkanHost {
             Ok(view) => view,
             Err(e) => {
                 if let Some(i) = idx {
-                    self.texture_indices.release(i);
+                    self.release_unused_texture_index(i);
                 }
                 return Err(format!("{ctx} failed: {e}"));
             }
@@ -1799,7 +1904,7 @@ impl VulkanHost {
             Ok(id) => id,
             Err(e) => {
                 if let Some(i) = idx {
-                    self.texture_indices.release(i);
+                    self.release_unused_texture_index(i);
                 }
                 return Err(e);
             }
@@ -1812,7 +1917,7 @@ impl VulkanHost {
     /// # Errors
     /// Returns an error if base texture or pixel format is invalid.
     pub fn new_texture_view(
-        &mut self,
+        &self,
         process_ref: u64,
         base_tex_ref: u32,
         raw_pixel_format: u32,
@@ -1827,7 +1932,7 @@ impl VulkanHost {
     /// # Errors
     /// Returns an error if ranges exceed base texture bounds or enums are invalid.
     pub fn new_texture_view_ex(
-        &mut self,
+        &self,
         process_ref: u64,
         req: &TextureViewExReq,
     ) -> Result<(u32, Option<u32>, TextureDescriptor), String> {
@@ -1845,34 +1950,25 @@ impl VulkanHost {
         )
     }
 
-    /// Snapshot conflicting in-flight CBs + `Buffer` handle so waiting/transfer can run outside host lock.
+    /// Snapshot conflicting in-flight CBs and the buffer under the process lock.
     ///
     /// # Errors
     /// Returns an error if `process_ref` or `buffer_ref` is unknown, or an async CB failed.
     pub(crate) fn prepare_sync_buffer(
-        &mut self,
-        process_ref: u64,
+        &self,
+        proc: &mut ProcessState,
         buffer_ref: u32,
         write_from_host: bool,
     ) -> Result<(Vec<CommandBuffer>, Buffer, DeferredReleases), String> {
-        let mut released = DeferredReleases::default();
-        let (buffer, pending_cbs) = {
-            let proc = self
-                .processes
-                .get_mut(&process_ref)
-                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-            proc.reap_completed_into(&mut released)?;
-            let buffer = proc
-                .buffers
-                .get(&buffer_ref)
-                .ok_or_else(|| format!("unknown buffer ref {buffer_ref}"))?
-                .buffer
-                .clone();
-            let (cbs, d) = proc.take_in_flight_for_buffers(&[buffer_ref], !write_from_host);
-            released.merge(d);
-            (buffer, cbs)
-        };
-        Ok((pending_cbs, buffer, released))
+        self.reap_completed(proc)?;
+        let buffer = proc
+            .buffers
+            .get(&buffer_ref)
+            .ok_or_else(|| format!("unknown buffer ref {buffer_ref}"))?
+            .buffer
+            .clone();
+        let (pending, released) = proc.take_in_flight_for_buffers(&[buffer_ref], !write_from_host);
+        Ok((pending, buffer, released))
     }
 
     /// Wait for pending GPU work and copy `bytes` into `buffer` at `offset` (no `VulkanHost` lock).
@@ -1945,13 +2041,13 @@ impl VulkanHost {
     /// Returns an error if buffer is private or `buf_len` exceeds `max_bytes` / `MAX_RESP_PAYLOAD`.
     #[cfg(test)]
     pub fn sync_buffer_out(
-        &mut self,
+        &self,
         process_ref: u64,
         buffer_ref: u32,
         max_bytes: u64,
     ) -> Result<Vec<u8>, String> {
         let (pending, buffer, deferred) =
-            self.prepare_sync_buffer(process_ref, buffer_ref, false)?;
+            self.prepare_sync_buffer(&mut *self.process(process_ref)?.lock()?, buffer_ref, false)?;
         let res = Self::finish_sync_buffer_out(&pending, &buffer, buffer_ref, max_bytes);
         self.apply_deferred_releases_sync(deferred);
         res
@@ -1961,35 +2057,31 @@ impl VulkanHost {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn is_guest_shmem_buffer(&self, process_ref: u64, buffer_ref: u32) -> bool {
-        self.processes
-            .get(&process_ref)
-            .and_then(|proc| proc.buffers.get(&buffer_ref))
-            .is_some_and(HostedBuffer::needs_gpu_write_drain)
+        self.process(process_ref).is_ok_and(|handle| {
+            handle.lock().is_ok_and(|proc| {
+                proc.buffers
+                    .get(&buffer_ref)
+                    .is_some_and(HostedBuffer::needs_gpu_write_drain)
+            })
+        })
     }
 
-    /// Return the async writeback protocol bit for `(process_ref, buffer_ref)`.
-    #[must_use]
-    pub(crate) fn written_buffer_tag(&self, process_ref: u64, buffer_ref: u32) -> u32 {
-        self.processes
-            .get(&process_ref)
-            .and_then(|proc| proc.buffers.get(&buffer_ref))
+    pub(crate) fn written_buffer_tag(proc: &ProcessState, buffer_ref: u32) -> u32 {
+        proc.buffers
+            .get(&buffer_ref)
             .map_or(0, HostedBuffer::async_writeback_tag)
     }
 
     /// Copy GPU buffer contents into its guest `MmapShared` mapping and refresh `last_shmem_hash`.
     ///
-    /// Returns `Ok(0)` if the process or buffer has already been released.
+    /// Returns `Ok(0)` if the buffer has already been released.
     ///
     /// # Errors
     /// Returns an error if the shared buffer has no host mapping or mapping bounds fail.
     pub(crate) fn finish_sync_buffer_to_shmem(
-        &mut self,
-        process_ref: u64,
+        proc: &mut ProcessState,
         buffer_ref: u32,
     ) -> Result<usize, String> {
-        let Some(proc) = self.processes.get_mut(&process_ref) else {
-            return Ok(0);
-        };
         let Some(hosted) = proc.buffers.get_mut(&buffer_ref) else {
             return Ok(0);
         };
@@ -2002,7 +2094,7 @@ impl VulkanHost {
     /// Returns an error on malformed segments, unknown refs, or queue/device failure.
     #[cfg(test)]
     pub fn submit_command_buffer(
-        &mut self,
+        &self,
         process_ref: u64,
         queue_ref: u32,
         cmd_buf_ref: u32,
@@ -2025,7 +2117,7 @@ impl VulkanHost {
     /// Returns an error on malformed segments, unknown refs, or queue/device failure.
     #[cfg(test)]
     pub(crate) fn submit_command_buffer_with_options(
-        &mut self,
+        &self,
         process_ref: u64,
         queue_ref: u32,
         _cmd_buf_ref: u32,
@@ -2035,7 +2127,12 @@ impl VulkanHost {
     ) -> Result<SubmitResult, String> {
         let ref_bufs =
             crate::command_buffer::collect_referenced_buffer_refs(segment_count, payload);
-        let prep = self.prepare_submit(process_ref, ref_bufs.as_deref(), segment_count, payload)?;
+        let prep = self.prepare_submit(
+            &mut *self.process(process_ref)?.lock()?,
+            ref_bufs.as_deref(),
+            segment_count,
+            payload,
+        )?;
         for slot in &prep.pending_pipelines {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -2053,7 +2150,7 @@ impl VulkanHost {
         self.apply_deferred_releases_sync(prep.deferred);
         let mut completed = DeferredReleases::default();
         let outcome = self.encode_and_commit_submit(
-            process_ref,
+            &mut *self.process(process_ref)?.lock()?,
             queue_ref,
             segment_count,
             payload,
@@ -2069,7 +2166,7 @@ impl VulkanHost {
             SubmitStepOutcome::NeedSyncWriteback(wb) => {
                 let res = Self::wait_sync_writeback(&wb)?;
                 self.apply_deferred_releases_sync(wb.prior_deferred);
-                self.finish_sync_writeback_deferred(process_ref, res)
+                Self::finish_sync_writeback_deferred(&mut *self.process(process_ref)?.lock()?, res)
             }
         }
     }
@@ -2131,25 +2228,17 @@ impl VulkanHost {
     }
 
     pub(crate) fn prepare_submit(
-        &mut self,
-        process_ref: u64,
+        &self,
+        proc: &mut ProcessState,
         ref_bufs: Option<&[u32]>,
         segment_count: usize,
         payload: &[u8],
     ) -> Result<PreparedSubmit, String> {
         let t_prep = Instant::now();
-        let mut reaped = DeferredReleases::default();
-        let max_in_flight = self
-            .max_in_flight
-            .min(self.client_quotas.config.in_flight_per_client)
-            .max(1);
+        let max_in_flight = self.submit_limit;
         let device = &self.device;
         let mut prep = {
-            let proc = self
-                .processes
-                .get_mut(&process_ref)
-                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-            proc.reap_completed_into(&mut reaped)?;
+            self.reap_completed(proc)?;
             let pending_pipelines = collect_proc_pending_pipelines(proc, segment_count, payload);
             let dirty_shmem = collect_dirty_shmem_bufs(proc, ref_bufs)?;
             let mut deferred = DeferredReleases::default();
@@ -2179,10 +2268,6 @@ impl VulkanHost {
                 prep_us: 0,
             }
         };
-        let leftover = self.apply_deferred_releases_locked(reaped);
-        if !leftover.is_empty() {
-            prep.deferred.pending_pipelines.extend(leftover);
-        }
         prep.prep_us = u64::try_from(t_prep.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok(prep)
     }
@@ -2192,8 +2277,8 @@ impl VulkanHost {
         reason = "GPU submission encoding merges prepared shmem syncs, pipeline waits, and writeback classification"
     )]
     pub(crate) fn encode_and_commit_submit(
-        &mut self,
-        process_ref: u64,
+        &self,
+        proc: &mut ProcessState,
         queue_ref: u32,
         segment_count: usize,
         payload: &[u8],
@@ -2204,15 +2289,11 @@ impl VulkanHost {
         completed: &mut DeferredReleases,
     ) -> Result<SubmitStepOutcome, String> {
         let sync_res = {
-            let proc = self
-                .processes
-                .get_mut(&process_ref)
-                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
             proc.reap_completed_into(completed)?;
             apply_dirty_shmem_and_encode(proc, queue_ref, segment_count, payload, dirty_shmem)?
         };
         self.commit_encoded_submit(
-            process_ref,
+            proc,
             sync_res,
             async_shmem_writeback,
             prior_wait_us,
@@ -2222,8 +2303,8 @@ impl VulkanHost {
     }
 
     fn commit_encoded_submit(
-        &mut self,
-        process_ref: u64,
+        &self,
+        proc: &mut ProcessState,
         sync_res: EncodedSubmit,
         async_shmem_writeback: bool,
         prior_wait_us: u64,
@@ -2231,16 +2312,13 @@ impl VulkanHost {
         completed: &mut DeferredReleases,
     ) -> Result<SubmitStepOutcome, String> {
         let (cb, report, sync_in_us, encode_us) = sync_res;
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+
         let dedup_bufs = dedup_refs(report.gpu_written_buffers);
         let dedup_touched = dedup_refs(report.gpu_touched_buffers);
         let (touched_tex, dedup_tex) = collect_submit_texture_sets(
             proc,
             &self.surfaces,
-            process_ref,
+            proc.pref,
             &report.gpu_touched_textures,
             &report.gpu_written_textures,
         );
@@ -2276,9 +2354,7 @@ impl VulkanHost {
         };
         let mut res = submit_pipelined(
             proc,
-            self.max_in_flight
-                .min(self.client_quotas.config.in_flight_per_client)
-                .max(1),
+            self.submit_limit,
             submission,
             counts,
             dedup_tex,
@@ -2326,16 +2402,13 @@ impl VulkanHost {
     }
 
     pub(crate) fn finish_sync_writeback_deferred(
-        &mut self,
-        process_ref: u64,
+        proc: &mut ProcessState,
         mut res: SubmitResult,
     ) -> Result<SubmitResult, String> {
         if res.status != 4 {
             return Ok(res);
         }
-        let Some(proc) = self.processes.get_mut(&process_ref) else {
-            return Ok(res);
-        };
+
         let t_sync_out = Instant::now();
         for &buf_ref in &res.gpu_written_buffers {
             if let Some(hosted) = proc.buffers.get_mut(&buf_ref) {
@@ -2352,56 +2425,40 @@ impl VulkanHost {
     ///
     /// # Errors
     /// Returns an error for invalid descriptor or sampler heap exhaustion.
-    pub fn new_sampler(&mut self, process_ref: u64, raw_desc: &[u8]) -> Result<(u32, u32), String> {
-        if !self.processes.contains_key(&process_ref) {
-            return Err(format!("unknown process_ref {process_ref}"));
-        }
+    pub fn new_sampler(&self, process_ref: u64, raw_desc: &[u8]) -> Result<(u32, u32), String> {
+        let handle = self.process(process_ref)?;
         let desc = decode_sampler_descriptor(raw_desc)?;
-        let idx = self.alloc_single_sampler_index()?;
-        let sampler = match self.device.new_sampler_state(&desc, idx) {
-            Ok(sampler) => sampler,
-            Err(e) => {
-                release_sampler_indices(&self.sampler_indices, vec![idx]);
-                return Err(format!("new_sampler_state failed: {e}"));
-            }
-        };
-        let Some(proc) = self.processes.get_mut(&process_ref) else {
-            drop(sampler);
+        let idx = self.alloc_index(&self.sampler_indices)?;
+        let result = handle.lock().and_then(|mut proc| {
+            let ref_id = proc.alloc_ref()?;
+            let sampler = self
+                .device
+                .new_sampler_state(&desc, idx)
+                .map_err(|e| format!("new_sampler_state failed: {e}"))?;
+            proc.samplers.insert(
+                ref_id,
+                HostedSampler {
+                    sampler,
+                    index: idx,
+                },
+            );
+            Ok((ref_id, idx))
+        });
+        if result.is_err() {
             release_sampler_indices(&self.sampler_indices, vec![idx]);
-            return Err(format!("unknown process_ref {process_ref}"));
-        };
-        let ref_id = match proc.alloc_ref() {
-            Ok(id) => id,
-            Err(e) => {
-                drop(sampler);
-                release_sampler_indices(&self.sampler_indices, vec![idx]);
-                return Err(e);
-            }
-        };
-        proc.samplers.insert(
-            ref_id,
-            HostedSampler {
-                sampler,
-                index: idx,
-            },
-        );
-        Ok((ref_id, idx))
+        }
+        result
     }
 
     /// Create a Metal depth/stencil state.
     ///
     /// # Errors
     /// Returns an error for unknown process or malformed descriptor.
-    pub fn new_depth_stencil(&mut self, process_ref: u64, raw_desc: &[u8]) -> Result<u32, String> {
-        if !self.processes.contains_key(&process_ref) {
-            return Err(format!("unknown process_ref {process_ref}"));
-        }
+    pub fn new_depth_stencil(&self, process_ref: u64, raw_desc: &[u8]) -> Result<u32, String> {
+        let handle = self.process(process_ref)?;
         let desc = decode_depth_stencil_descriptor(raw_desc)?;
+        let mut proc = handle.lock()?;
         let ds = self.device.new_depth_stencil_state(&desc);
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
         let ref_id = proc.alloc_ref()?;
         proc.depth_stencils.insert(ref_id, ds);
         Ok(ref_id)
@@ -2411,12 +2468,10 @@ impl VulkanHost {
     ///
     /// # Errors
     /// Returns an error if `process_ref` is unknown.
-    pub fn new_fence(&mut self, process_ref: u64) -> Result<u32, String> {
+    pub fn new_fence(&self, process_ref: u64) -> Result<u32, String> {
+        let handle = self.process(process_ref)?;
+        let mut proc = handle.lock()?;
         let fence = self.device.new_fence();
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
         let ref_id = proc.alloc_ref()?;
         proc.fences.insert(ref_id, fence);
         Ok(ref_id)
@@ -2465,15 +2520,13 @@ impl VulkanHost {
     /// # Errors
     /// Returns an error if `process_ref` is unknown or ref allocation fails.
     pub(crate) fn insert_parsed_function(
-        &mut self,
+        &self,
         process_ref: u64,
         parsed: (Function, String, FunctionStage),
     ) -> Result<(u32, String, FunctionStage), String> {
         let (function, name, stage) = parsed;
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        let handle = self.process(process_ref)?;
+        let proc = &mut *handle.lock()?;
         let ref_id = proc.alloc_ref()?;
         proc.functions.insert(
             ref_id,
@@ -2492,30 +2545,24 @@ impl VulkanHost {
     /// Returns an error if metallib parsing fails or does not hold exactly one function.
     #[cfg(test)]
     pub fn new_function(
-        &mut self,
+        &self,
         process_ref: u64,
         ir_bytes: &[u8],
     ) -> Result<(u32, String, FunctionStage), String> {
-        if !self.processes.contains_key(&process_ref) {
-            return Err(format!("unknown process_ref {process_ref}"));
-        }
+        self.process_scope(process_ref)?;
         let parsed = Self::parse_function_ir(ir_bytes)?;
         self.insert_parsed_function(process_ref, parsed)
     }
 
-    /// Decode a render pipeline descriptor under short host lock so Vulkan compile can run lock-free.
+    /// Decode a render pipeline descriptor under the process lock so Vulkan compile can run lock-free.
     ///
     /// # Errors
     /// Returns an error if `process_ref` is unknown or descriptor decoding fails.
     pub(crate) fn prepare_render_pipeline(
         &self,
-        process_ref: u64,
+        proc: &mut ProcessState,
         raw_cpl: &[u8],
     ) -> Result<PreparedRenderPipeline, String> {
-        let proc = self
-            .processes
-            .get(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
         let (desc, label) = decode::decode_render_pipeline_descriptor(raw_cpl, &proc.functions)?;
         Ok(PreparedRenderPipeline {
             device: self.device.clone(),
@@ -2553,7 +2600,7 @@ impl VulkanHost {
     /// # Errors
     /// Returns an error if `process_ref` is unknown, descriptor decoding fails, or ref allocation fails.
     pub(crate) fn prepare_and_reserve_render_pipeline(
-        &mut self,
+        &self,
         process_ref: u64,
         raw_cpl: &[u8],
     ) -> Result<
@@ -2565,12 +2612,10 @@ impl VulkanHost {
         ),
         String,
     > {
-        let prep = self.prepare_render_pipeline(process_ref, raw_cpl)?;
-        let proc = self
-            .processes
-            .get_mut(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        let handle = self.process(process_ref)?;
+        let proc = &mut *handle.lock()?;
         let ref_id = proc.alloc_ref()?;
+        let prep = self.prepare_render_pipeline(proc, raw_cpl)?;
         let slot =
             AsyncRenderPipeline::new_pending(Some(Arc::clone(&proc.pending_render_pipelines)));
         let label = prep.label.clone();
@@ -2584,7 +2629,7 @@ impl VulkanHost {
         Ok((ref_id, label, prep, slot))
     }
 
-    /// Decode a compute pipeline descriptor under short host lock so Vulkan compile can run lock-free.
+    /// Decode a compute pipeline descriptor under the process lock so Vulkan compile can run lock-free.
     ///
     /// # Errors
     /// Returns an error if `process_ref` is unknown or descriptor decoding fails.
@@ -2593,10 +2638,8 @@ impl VulkanHost {
         process_ref: u64,
         raw_cpl: &[u8],
     ) -> Result<PreparedComputePipeline, String> {
-        let proc = self
-            .processes
-            .get(&process_ref)
-            .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+        let handle = self.process(process_ref)?;
+        let proc = &mut *handle.lock()?;
         let (desc, label) = decode::decode_compute_pipeline_descriptor(raw_cpl, &proc.functions)?;
         Ok(PreparedComputePipeline {
             device: self.device.clone(),
@@ -2639,7 +2682,7 @@ impl VulkanHost {
     /// # Errors
     /// Returns an error if `process_ref` was released while compiling or ref allocation fails.
     pub(crate) fn commit_compute_pipeline(
-        &mut self,
+        &self,
         process_ref: u64,
         compiled: CompiledComputePipeline,
     ) -> Result<(u32, String, [u8; 24], ComputePipelineState), String> {
@@ -2649,41 +2692,35 @@ impl VulkanHost {
             label,
             sampler_indices,
         } = compiled;
-        let Some(proc) = self.processes.get_mut(&process_ref) else {
-            drop(state);
-            release_sampler_indices(&sampler_indices, allocated);
-            return Err(format!("unknown process_ref {process_ref}"));
-        };
-        let ref_id = match proc.alloc_ref() {
-            Ok(id) => id,
-            Err(e) => {
-                drop(state);
-                release_sampler_indices(&sampler_indices, allocated);
-                return Err(e);
-            }
-        };
-        let max_threads = u16::try_from(
-            state
-                .max_total_threads_per_threadgroup()
-                .min(u32::from(u16::MAX)),
-        )
-        .unwrap_or(u16::MAX);
-        let reply24 = pack_compute_reply24(
-            ref_id,
-            max_threads,
-            state.thread_execution_width(),
-            u64::from(state.static_threadgroup_memory_length()),
-        );
-        let finish_state = state.clone();
-        proc.compute_pipelines.insert(
-            ref_id,
-            HostedComputePipeline {
-                state,
-                constexpr_sampler_indices: allocated,
-                _label: label.clone(),
-            },
-        );
-        Ok((ref_id, label, reply24, finish_state))
+        let mut indices = allocated;
+        let result = self.insert_resource(process_ref, ResourceQuota::None, |proc, ref_id| {
+            let max_threads = u16::try_from(
+                state
+                    .max_total_threads_per_threadgroup()
+                    .min(u32::from(u16::MAX)),
+            )
+            .unwrap_or(u16::MAX);
+            let reply24 = pack_compute_reply24(
+                ref_id,
+                max_threads,
+                state.thread_execution_width(),
+                u64::from(state.static_threadgroup_memory_length()),
+            );
+            let finish_state = state.clone();
+            proc.compute_pipelines.insert(
+                ref_id,
+                HostedComputePipeline {
+                    state,
+                    constexpr_sampler_indices: std::mem::take(&mut indices),
+                    _label: label.clone(),
+                },
+            );
+            Ok((ref_id, label, reply24, finish_state))
+        });
+        if result.is_err() {
+            release_sampler_indices(&sampler_indices, indices);
+        }
+        result
     }
 
     /// Compile and register a compute pipeline state, returning a 24-byte metrics header.
@@ -2692,7 +2729,7 @@ impl VulkanHost {
     /// Returns an error if decoding or shader/pipeline compilation fails.
     #[cfg(test)]
     pub fn new_compute_pipeline(
-        &mut self,
+        &self,
         process_ref: u64,
         raw_cpl: &[u8],
     ) -> Result<(u32, String, [u8; 24]), String> {
@@ -2709,7 +2746,7 @@ impl VulkanHost {
     /// # Errors
     /// Returns an error if command payload or `process_ref`/texture lookup fails.
     pub(crate) fn prepare_replace_region(
-        &mut self,
+        &self,
         process_ref: u64,
         cmd_bytes: &[u8],
         shm_lookup: Option<(u64, u64, usize)>,
@@ -2717,12 +2754,10 @@ impl VulkanHost {
         let cmd = decode::decode_texture_region_cmd(cmd_bytes, 2)?;
         let mut deferred = DeferredReleases::default();
         let (client_scope, texture, iosurface_id, cached_shm, mut pending_cbs) = {
-            let proc = self
-                .processes
-                .get_mut(&process_ref)
-                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            let handle = self.process(process_ref)?;
+            let proc = &mut *handle.lock()?;
             let client_scope = proc.client_scope;
-            proc.reap_completed_into(&mut deferred)?;
+            self.reap_completed(proc)?;
             let target_refs = texture_family_refs(proc, cmd.tex_ref);
             let hosted = proc
                 .textures
@@ -2747,7 +2782,7 @@ impl VulkanHost {
                 (holders, released_idx)
             };
             drain_iosurface_holders(
-                &mut self.processes,
+                self,
                 &holders,
                 Some(process_ref),
                 &mut pending_cbs,
@@ -2769,17 +2804,11 @@ impl VulkanHost {
     }
 
     pub(crate) fn drain_replace_region_conflicts(
-        &mut self,
+        &self,
         process_ref: u64,
         prep: &mut PreparedReplaceRegion,
     ) -> Vec<CommandBuffer> {
         let mut cbs = Vec::new();
-        if let Some(proc) = self.processes.get_mut(&process_ref) {
-            let refs = texture_family_refs(proc, prep.cmd.tex_ref);
-            let (proc_cbs, d) = proc.take_in_flight_for_texture(&refs);
-            cbs.extend(proc_cbs);
-            prep.deferred.merge(d);
-        }
         if prep.iosurface_id != 0 {
             let holders = self
                 .surfaces
@@ -2787,7 +2816,7 @@ impl VulkanHost {
                 .unwrap_or_else(PoisonError::into_inner)
                 .holders_scoped(prep.client_scope, prep.iosurface_id);
             drain_iosurface_holders(
-                &mut self.processes,
+                self,
                 &holders,
                 Some(process_ref),
                 &mut cbs,
@@ -2797,19 +2826,21 @@ impl VulkanHost {
         cbs
     }
 
-    pub(crate) fn cache_replace_region_shm(
-        &mut self,
-        process_ref: u64,
-        tex_ref: u32,
-        dev: u64,
-        ino: u64,
-        map: Arc<MmapReadOnly>,
-    ) {
-        if let Some(proc) = self.processes.get_mut(&process_ref)
-            && let Some(hosted) = proc.textures.get_mut(&tex_ref)
-        {
-            hosted.shm_cache = Some((dev, ino, map));
+    pub(crate) fn upload_prepared_region(
+        proc: &mut ProcessState,
+        prep: &mut PreparedReplaceRegion,
+        mapping: Option<(u64, u64, Arc<MmapReadOnly>)>,
+        pixels: &[u8],
+    ) -> Result<(u32, usize), String> {
+        wait_for_texture(proc, prep.tex_ref())?;
+        let hosted = proc
+            .textures
+            .get_mut(&prep.tex_ref())
+            .ok_or_else(|| format!("unknown texture ref {}", prep.tex_ref()))?;
+        if mapping.is_some() {
+            hosted.shm_cache = mapping;
         }
+        Self::upload_replace_region(prep, pixels)
     }
 
     /// Upload pixels into the prepared texture without draining CBs (caller already drained them).
@@ -2852,7 +2883,7 @@ impl VulkanHost {
     /// Returns an error if texture is unknown or `replace_region` fails.
     #[cfg(test)]
     pub fn replace_region(
-        &mut self,
+        &self,
         process_ref: u64,
         cmd_bytes: &[u8],
     ) -> Result<(u32, usize), String> {
@@ -2863,24 +2894,20 @@ impl VulkanHost {
         result
     }
 
-    /// Snapshot texture handle, read span, and pending work so readback can run lock-free.
+    /// Snapshot the texture handle, read span and pending work under the process lock.
     ///
     /// # Errors
     /// Returns an error if read span exceeds limits or texture lookup fails.
     pub(crate) fn prepare_get_bytes(
-        &mut self,
-        process_ref: u64,
+        &self,
+        proc: &mut ProcessState,
         cmd_bytes: &[u8],
         max_bytes: u64,
     ) -> Result<PreparedGetBytes, String> {
         let cmd = decode::decode_texture_region_cmd(cmd_bytes, 5)?;
         let mut deferred = DeferredReleases::default();
         let (texture, read_len, pending_cbs) = {
-            let proc = self
-                .processes
-                .get_mut(&process_ref)
-                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-            proc.reap_completed_into(&mut deferred)?;
+            self.reap_completed(proc)?;
             let target_refs = texture_family_refs(proc, cmd.tex_ref);
             let hosted = proc
                 .textures
@@ -2927,12 +2954,16 @@ impl VulkanHost {
     /// Returns an error if texture is non-shared, read span exceeds limits, or `get_bytes` fails.
     #[cfg(test)]
     pub fn get_bytes(
-        &mut self,
+        &self,
         process_ref: u64,
         cmd_bytes: &[u8],
         max_bytes: u64,
     ) -> Result<(u32, Vec<u8>), String> {
-        let prep = self.prepare_get_bytes(process_ref, cmd_bytes, max_bytes)?;
+        let prep = self.prepare_get_bytes(
+            &mut *self.process(process_ref)?.lock()?,
+            cmd_bytes,
+            max_bytes,
+        )?;
         let result = Self::finish_get_bytes(&prep);
         self.apply_deferred_releases_sync(prep.deferred);
         result
@@ -2943,8 +2974,8 @@ impl VulkanHost {
     /// # Errors
     /// Returns an error if `process_ref` is unknown, payload is malformed, or any buffer fails checks.
     pub(crate) fn prepare_sync_buffers_batch<'a>(
-        &mut self,
-        process_ref: u64,
+        &self,
+        proc: &mut ProcessState,
         payload: &'a [u8],
     ) -> Result<
         (
@@ -2957,11 +2988,7 @@ impl VulkanHost {
         let count = u32_le(payload, 0)? as usize;
         let mut deferred = DeferredReleases::default();
         let (pending_cbs, entries) = {
-            let proc = self
-                .processes
-                .get_mut(&process_ref)
-                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-            proc.reap_completed_into(&mut deferred)?;
+            self.reap_completed(proc)?;
             let mut entries = Vec::with_capacity(count);
             let mut batch_refs = Vec::with_capacity(count);
             let mut off = 4usize;
@@ -3035,7 +3062,7 @@ impl VulkanHost {
     /// # Errors
     /// Returns an error if dimensions or stride exceed bounds.
     pub(crate) fn prepare_readback_iosurface_scoped(
-        &mut self,
+        &self,
         client_scope: u64,
         iosurface_id: u32,
         max_bytes: u64,
@@ -3054,7 +3081,9 @@ impl VulkanHost {
         let mut pending_cbs = Vec::new();
         let mut deferred = DeferredReleases::default();
         for pref in holder_procs {
-            if let Some(proc) = self.processes.get_mut(&pref) {
+            if let Ok(handle) = self.process(pref)
+                && let Ok(mut proc) = handle.lock()
+            {
                 let (cbs, d) = proc.take_in_flight();
                 pending_cbs.extend(cbs);
                 deferred.merge(d);
@@ -3075,7 +3104,7 @@ impl VulkanHost {
 
     #[cfg(test)]
     pub(crate) fn prepare_readback_iosurface(
-        &mut self,
+        &self,
         iosurface_id: u32,
         max_bytes: u64,
         explicit_bpr: u64,
@@ -3119,14 +3148,14 @@ impl VulkanHost {
     }
 
     /// Clear dirty tracking for a retired `IOSurface` and immediately reclaim any orphaned slot.
-    pub(crate) fn release_iosurface(&mut self, client_scope: u64, iosurface_id: u32) {
+    pub(crate) fn release_iosurface(&self, client_scope: u64, iosurface_id: u32) {
         let released_idx = self
             .surfaces
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear_gpu_dirty_scoped(client_scope, iosurface_id);
         if let Some(idx) = released_idx {
-            self.texture_indices.release(idx);
+            self.release_unused_texture_index(idx);
         }
     }
 
@@ -3144,7 +3173,7 @@ impl VulkanHost {
     /// # Errors
     /// Returns an error if `process_ref` is unknown or `delete_op` is invalid.
     pub(crate) fn prepare_delete_object(
-        &mut self,
+        &self,
         process_ref: u64,
         delete_op: u64,
         object_ref: u64,
@@ -3152,13 +3181,19 @@ impl VulkanHost {
         let mut cbs_to_drain = Vec::new();
         let mut deferred = DeferredReleases::default();
         let obj_id = u32::try_from(object_ref).ok();
-        let scope = self.process_scope(process_ref)?;
+        let handle = self.process(process_ref)?;
+        let scope = handle.scope;
         let (removed, shared_released, quota_rel) = {
-            let proc = self
-                .processes
-                .get_mut(&process_ref)
-                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
-            proc.reap_completed_into(&mut deferred)?;
+            let proc = &mut *handle.lock()?;
+            self.reap_completed(proc)?;
+            // A shared holder must retire its own uses before detaching. The
+            // last holder can then return the index without a global drain.
+            if delete_op == 1001
+                && let Some(id) = obj_id
+                && proc.textures.get(&id).is_some_and(|t| t.shared_iosurface)
+            {
+                wait_for_texture(proc, id)?;
+            }
             dispatch_delete_op(
                 proc,
                 process_ref,
@@ -3169,24 +3204,8 @@ impl VulkanHost {
                 &mut deferred,
             )?
         };
-        match quota_rel {
-            DeletedQuota::Buffer {
-                bytes,
-                host_imported,
-            } => self
-                .client_quotas
-                .release_buffer(scope, bytes, host_imported),
-            DeletedQuota::Texture { vram_bytes } => {
-                self.client_quotas.release_texture(scope, vram_bytes);
-            }
-            DeletedQuota::None => {}
-        }
+        self.release_quota(scope, quota_rel);
         if let Some(shared_idx) = shared_released {
-            for p in self.processes.values_mut() {
-                let (cbs, d) = p.take_in_flight();
-                cbs_to_drain.extend(cbs);
-                deferred.merge(d);
-            }
             deferred.texture_indices.push(shared_idx);
         }
         if !cbs_to_drain.is_empty() || !deferred.pending_pipelines.is_empty() {
@@ -3194,17 +3213,15 @@ impl VulkanHost {
                 removed,
                 cbs_to_drain,
                 deferred,
-                sampler_indices: Arc::clone(&self.sampler_indices),
             });
         }
-        let leftover = self.apply_deferred_releases_locked(deferred);
+        let leftover = self.release_completed_resources(deferred);
         debug_assert!(leftover.is_empty());
         drop(leftover);
         Ok(DeleteObjectPlan {
             removed,
             cbs_to_drain: Vec::new(),
             deferred: DeferredReleases::default(),
-            sampler_indices: Arc::clone(&self.sampler_indices),
         })
     }
 
@@ -3214,15 +3231,14 @@ impl VulkanHost {
     /// Returns an error if `process_ref` is unknown or `delete_op` is invalid.
     #[cfg(test)]
     pub fn delete_object(
-        &mut self,
+        &self,
         process_ref: u64,
         delete_op: u64,
         object_ref: u64,
     ) -> Result<bool, String> {
         let plan = self.prepare_delete_object(process_ref, delete_op, object_ref)?;
         Self::drain_cbs(&plan.cbs_to_drain)?;
-        let pending = self.apply_deferred_releases_locked(plan.deferred);
-        Self::drain_deferred_pipelines_unlocked(&plan.sampler_indices, pending);
+        self.apply_deferred_releases_sync(plan.deferred);
         Ok(plan.removed)
     }
 
@@ -3250,9 +3266,7 @@ impl VulkanHost {
         kind: u32,
         raw_pixel_format: u32,
     ) -> Result<u64, String> {
-        if !self.processes.contains_key(&process_ref) {
-            return Err(format!("unknown process_ref {process_ref}"));
-        }
+        self.process_scope(process_ref)?;
         let pf = PixelFormat::try_from(raw_pixel_format).map_err(|_| {
             format!("texture_alignment: unsupported pixelFormat {raw_pixel_format}")
         })?;
@@ -3272,7 +3286,7 @@ impl VulkanHost {
     /// Present one `IOSurface` directly from its owning GPU texture to scoped `GpuCanvas` + async `frames.shm`.
     ///
     pub(crate) fn prepare_present_iosurface(
-        &mut self,
+        &self,
         client_scope: u64,
         iosurface_id: u32,
     ) -> Option<PreparedPresentIosurface> {
@@ -3283,13 +3297,7 @@ impl VulkanHost {
             .resolve_present_source_with_holders_scoped(client_scope, iosurface_id)?;
         let mut pending_cbs = Vec::new();
         let mut deferred = DeferredReleases::default();
-        drain_iosurface_holders(
-            &mut self.processes,
-            &holders,
-            None,
-            &mut pending_cbs,
-            &mut deferred,
-        );
+        drain_iosurface_holders(self, &holders, None, &mut pending_cbs, &mut deferred);
         Some(PreparedPresentIosurface {
             src_tex,
             pending_cbs,
@@ -3303,7 +3311,7 @@ impl VulkanHost {
     /// Returns an error if request geometry is invalid or GPU encoding fails.
     #[cfg(test)]
     pub fn present_iosurface(
-        &mut self,
+        &self,
         iosurface_id: u32,
         seq: u64,
         arg2: u64,
@@ -3314,7 +3322,7 @@ impl VulkanHost {
 
     #[cfg(test)]
     pub(crate) fn present_iosurface_scoped(
-        &mut self,
+        &self,
         client_scope: u64,
         iosurface_id: u32,
         seq: u64,
@@ -3367,29 +3375,29 @@ impl VulkanHost {
 
     /// Allocate a test texture using the host's bindless texture index pool.
     #[cfg(test)]
-    pub(crate) fn test_new_texture(&mut self, desc: &TextureDescriptor) -> Result<Texture, String> {
+    pub(crate) fn test_new_texture(&self, desc: &TextureDescriptor) -> Result<Texture, String> {
         let reserved_idx = self.alloc_texture_index()?;
         match Self::alloc_raw_device_texture_unlocked(&self.device, desc, reserved_idx) {
             Ok((tex, _assigned_idx, unused_idx)) => {
                 if let Some(i) = unused_idx {
-                    self.texture_indices.release(i);
+                    self.release_unused_texture_index(i);
                 }
                 Ok(tex)
             }
             Err(e) => {
-                self.texture_indices.release(reserved_idx);
+                self.release_unused_texture_index(reserved_idx);
                 Err(e)
             }
         }
     }
 
     /// Drain pending GPU work, join pipeline finisher workers, quiesce Vulkan, and tear down cleanly.
-    pub fn shutdown(mut self) -> bool {
+    pub fn shutdown(self) -> bool {
         self.finisher.drain_and_join();
-        for proc in self.processes.values_mut() {
-            drain_best_effort(proc);
+        let processes = std::mem::take(&mut self.lock_host().processes);
+        for handle in processes.into_values() {
+            drain_best_effort(&mut handle.take());
         }
-        self.processes.clear();
         self.surfaces
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -3405,7 +3413,7 @@ impl VulkanHost {
             return false;
         }
         let Self {
-            processes,
+            host,
             surfaces,
             displays,
             finisher,
@@ -3414,7 +3422,7 @@ impl VulkanHost {
             ..
         } = self;
         drop(finisher);
-        drop(processes);
+        drop(host);
         drop(surfaces);
         drop(displays);
         drop(device);
@@ -3439,7 +3447,7 @@ fn any_buffer_is_host_imported(proc: &ProcessState, buf_refs: &[u32]) -> bool {
 }
 
 fn drain_iosurface_holders(
-    processes: &mut BTreeMap<u64, ProcessState>,
+    host: &VulkanHost,
     holders: &[(u64, u32)],
     skip_proc: Option<u64>,
     pending_cbs: &mut Vec<CommandBuffer>,
@@ -3449,9 +3457,13 @@ fn drain_iosurface_holders(
         if Some(holder_proc) == skip_proc {
             continue;
         }
-        let Some(proc) = processes.get_mut(&holder_proc) else {
+        let Ok(handle) = host.process(holder_proc) else {
             continue;
         };
+        let Ok(mut guard) = handle.lock() else {
+            continue;
+        };
+        let proc = &mut *guard;
         let (cbs, d) = if holder_tex_ref != 0 {
             let refs = texture_family_refs(proc, holder_tex_ref);
             proc.take_in_flight_for_texture(&refs)
@@ -3495,14 +3507,12 @@ fn collect_submit_texture_sets(
             touched_tex.push(*t);
         }
     }
-    let dedup_tex = {
-        let mut guard = surfaces.lock().unwrap_or_else(PoisonError::into_inner);
-        classify_written_textures(proc, process_ref, &mut guard, written_parents)
-    };
+    let dedup_tex = classify_written_textures(proc, process_ref, surfaces, written_parents);
     (touched_tex, dedup_tex)
 }
 
-enum DeletedQuota {
+#[derive(Clone, Copy)]
+enum ResourceQuota {
     None,
     Buffer { bytes: u64, host_imported: bool },
     Texture { vram_bytes: u64 },
@@ -3516,7 +3526,7 @@ fn dispatch_delete_op(
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     cbs_to_drain: &mut Vec<CommandBuffer>,
     deferred: &mut DeferredReleases,
-) -> Result<(bool, Option<u32>, DeletedQuota), String> {
+) -> Result<(bool, Option<u32>, ResourceQuota), String> {
     match delete_op {
         1000 => {
             let (removed, quota) = delete_buffer_deferred(proc, obj_id, cbs_to_drain, deferred);
@@ -3530,52 +3540,45 @@ fn dispatch_delete_op(
         1002 => Ok((
             obj_id.is_some_and(|id| proc.depth_stencils.remove(&id).is_some()),
             None,
-            DeletedQuota::None,
+            ResourceQuota::None,
         )),
         1003 => Ok((
             delete_sampler_deferred(proc, obj_id, deferred),
             None,
-            DeletedQuota::None,
+            ResourceQuota::None,
         )),
         1005 => Ok((
             obj_id.is_some_and(|id| proc.functions.remove(&id).is_some()),
             None,
-            DeletedQuota::None,
+            ResourceQuota::None,
         )),
         1006 => Ok((
             delete_compute_pipe_deferred(proc, obj_id, deferred),
             None,
-            DeletedQuota::None,
+            ResourceQuota::None,
         )),
         1007 => Ok((
             delete_render_pipe_deferred(proc, obj_id, deferred),
             None,
-            DeletedQuota::None,
+            ResourceQuota::None,
         )),
         1008 => Ok((
             obj_id.is_some_and(|id| proc.queues.remove(&id).is_some()),
             None,
-            DeletedQuota::None,
+            ResourceQuota::None,
         )),
         1009 => Ok((
             obj_id.is_some_and(|id| proc.fences.remove(&id).is_some()),
             None,
-            DeletedQuota::None,
+            ResourceQuota::None,
         )),
-        1010..=1013 => Ok((false, None, DeletedQuota::None)),
+        1010..=1013 => Ok((false, None, ResourceQuota::None)),
         _ => Err(format!("invalid delete_op {delete_op}")),
     }
 }
 
 fn drain_best_effort(proc: &mut ProcessState) -> DeferredReleases {
     proc.drain_in_flight().unwrap_or_default()
-}
-
-fn try_alloc_sampler(sampler_indices: &Arc<Mutex<IndexPool>>) -> Result<u32, String> {
-    sampler_indices
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .alloc()
 }
 
 const MAX_AIR_ENTRIES: usize = 512;
@@ -3690,6 +3693,18 @@ fn collect_proc_pending_pipelines(
         .collect()
 }
 
+// Check late conflicts in place. Their deferred releases remain attached
+// until normal reaping, even if a wait fails.
+fn wait_for_texture(proc: &ProcessState, tex_ref: u32) -> Result<(), String> {
+    let refs = texture_family_refs(proc, tex_ref);
+    for sub in &proc.in_flight {
+        if sub.touched_textures.iter().any(|id| refs.contains(id)) {
+            wait_verify_cb(&sub.cb)?;
+        }
+    }
+    Ok(())
+}
+
 fn texture_family_refs(proc: &ProcessState, tex_ref: u32) -> Vec<u32> {
     let mut refs = dedup_textures_with_parents(proc, &[tex_ref]);
     for (&candidate, hosted) in &proc.textures {
@@ -3705,14 +3720,14 @@ fn delete_buffer_deferred(
     obj_id: Option<u32>,
     cbs_to_drain: &mut Vec<CommandBuffer>,
     deferred: &mut DeferredReleases,
-) -> (bool, DeletedQuota) {
+) -> (bool, ResourceQuota) {
     let Some(id) = obj_id else {
-        return (false, DeletedQuota::None);
+        return (false, ResourceQuota::None);
     };
     let Some(hosted) = proc.buffers.remove(&id) else {
-        return (false, DeletedQuota::None);
+        return (false, ResourceQuota::None);
     };
-    let quota = DeletedQuota::Buffer {
+    let quota = ResourceQuota::Buffer {
         bytes: hosted.buffer.length(),
         host_imported: hosted.host_imported,
     };
@@ -3732,12 +3747,12 @@ fn delete_texture_deferred(
     obj_id: Option<u32>,
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     deferred: &mut DeferredReleases,
-) -> (bool, Option<u32>, DeletedQuota) {
+) -> (bool, Option<u32>, ResourceQuota) {
     let Some(id) = obj_id else {
-        return (false, None, DeletedQuota::None);
+        return (false, None, ResourceQuota::None);
     };
     let Some(hosted) = proc.textures.remove(&id) else {
-        return (false, None, DeletedQuota::None);
+        return (false, None, ResourceQuota::None);
     };
     let (idx, surface_id, shared, vram_bytes) = (
         hosted.index,
@@ -3751,12 +3766,12 @@ fn delete_texture_deferred(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove_holder_scoped(proc.client_scope, surface_id, process_ref, id);
-        return (true, released, DeletedQuota::Texture { vram_bytes });
+        return (true, released, ResourceQuota::Texture { vram_bytes });
     }
     if let Some(i) = idx {
         defer_or_collect_tex_index(proc, i, deferred);
     }
-    (true, None, DeletedQuota::Texture { vram_bytes })
+    (true, None, ResourceQuota::Texture { vram_bytes })
 }
 
 fn defer_or_collect_tex_index(proc: &mut ProcessState, idx: u32, deferred: &mut DeferredReleases) {
@@ -4045,7 +4060,7 @@ fn dedup_refs(mut refs: Vec<u32>) -> Vec<u32> {
 fn classify_written_textures(
     proc: &ProcessState,
     process_ref: u64,
-    surfaces: &mut PresentedSurfaceRegistry,
+    surfaces: &Mutex<PresentedSurfaceRegistry>,
     tex_refs: Vec<u32>,
 ) -> Vec<u32> {
     let scope = proc.client_scope;
@@ -4055,10 +4070,14 @@ fn classify_written_textures(
             let Some(hosted) = proc.textures.get(&tex_ref) else {
                 return Some(tex_ref);
             };
+            if hosted.iosurface_id == 0 {
+                return Some(tex_ref);
+            }
+            let mut surfaces = surfaces.lock().unwrap_or_else(PoisonError::into_inner);
             if surfaces.is_presented_scoped(scope, hosted.iosurface_id) {
                 return None;
             }
-            if hosted.iosurface_id != 0 && surfaces.has_entry_scoped(scope, hosted.iosurface_id) {
+            if surfaces.has_entry_scoped(scope, hosted.iosurface_id) {
                 surfaces.mark_gpu_dirty_scoped(scope, hosted.iosurface_id, process_ref);
                 return Some(tex_ref | WRITTEN_LAZY_GPU_BIT);
             }

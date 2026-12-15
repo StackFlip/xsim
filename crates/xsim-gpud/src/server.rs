@@ -1,9 +1,11 @@
 //! Unix-domain socket daemon loop and `XMV1` RPC dispatcher for `xsim-gpud`.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
+use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -11,7 +13,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -245,6 +247,7 @@ enum WatchKey {
     DisplayPublish(u64),
 }
 
+#[derive(Clone, Copy)]
 enum WatchOp {
     Rpc(u32),
     DisplayPublish,
@@ -261,7 +264,98 @@ impl std::fmt::Display for WatchOp {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum LockTarget {
+    Host,
+    Process(u64),
+}
+
+#[derive(Clone, Copy)]
+struct OpContext {
+    phase: &'static str,
+    waiting: Option<LockTarget>,
+    holding: Option<LockTarget>,
+}
+
+// A socket worker executes one synchronous dispatch at a time. Only the
+// watchdog reads this worker's context. Never hold its mutex across work.
+thread_local! {
+    static CURRENT_OP: RefCell<Option<Arc<Mutex<OpContext>>>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct PhaseGuard(Option<OpContext>);
+
+fn update_context(f: impl FnOnce(&mut OpContext)) -> PhaseGuard {
+    PhaseGuard(CURRENT_OP.with_borrow(|current| {
+        let mut context = current
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let previous = *context;
+        f(&mut context);
+        Some(previous)
+    }))
+}
+
+impl Drop for PhaseGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0 {
+            CURRENT_OP.with_borrow(|current| {
+                if let Some(context) = current {
+                    *context.lock().unwrap_or_else(PoisonError::into_inner) = previous;
+                }
+            });
+        }
+    }
+}
+
+pub(crate) fn phase(name: &'static str) -> PhaseGuard {
+    update_context(|context| context.phase = name)
+}
+
+pub(crate) struct TrackedGuard<'a, T> {
+    guard: MutexGuard<'a, T>,
+    _holding: PhaseGuard,
+}
+
+impl<T> Deref for TrackedGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for TrackedGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+pub(crate) fn tracked_lock<T>(mutex: &Mutex<T>, target: LockTarget) -> TrackedGuard<'_, T> {
+    let waiting = update_context(|context| {
+        context.phase = match target {
+            LockTarget::Host => "host_lock",
+            LockTarget::Process(_) => "proc_lock",
+        };
+        context.waiting = Some(target);
+    });
+    let guard = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    drop(waiting);
+    let holding = update_context(|context| {
+        context.phase = match target {
+            LockTarget::Host => "host_metadata",
+            LockTarget::Process(_) => "vulkan_op",
+        };
+        context.holding = Some(target);
+    });
+    TrackedGuard {
+        guard,
+        _holding: holding,
+    }
+}
+
 struct InFlightOp {
+    context: Arc<Mutex<OpContext>>,
     op: WatchOp,
     client_scope: u64,
     process_ref: u64,
@@ -282,7 +376,13 @@ impl WatchdogState {
         let Some(&last) = milestones_ms.last() else {
             return lines;
         };
+        let mut holders = BTreeMap::new();
+        let mut stalled = Vec::new();
         for call in self.active.values_mut() {
+            let context = *call.context.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(target) = context.holding {
+                holders.insert(target, (call.op, call.process_ref, context.phase));
+            }
             let elapsed = now.saturating_duration_since(call.started_at);
             if elapsed < threshold {
                 continue;
@@ -297,9 +397,22 @@ impl WatchdogState {
                 continue;
             }
             call.next_log_stage = stage;
+            stalled.push((call, context, ms));
+        }
+        for (call, context, ms) in stalled {
+            let target = context.waiting.or(context.holding);
+            let lock = match target {
+                Some(LockTarget::Host) => "host".to_owned(),
+                Some(LockTarget::Process(pref)) => format!("process({pref})"),
+                None => "none".to_owned(),
+            };
+            let holder = target.and_then(|key| holders.get(&key)).map_or_else(
+                || "none".to_owned(),
+                |(op, pref, phase)| format!("{op} process_ref={pref} phase={phase}"),
+            );
             lines.push(format!(
-                "xsim-gpud watchdog slow op={} scope={} process_ref={} elapsed_ms={ms}",
-                call.op, call.client_scope, call.process_ref
+                "xsim-gpud watchdog slow op={} scope={} process_ref={} elapsed_ms={ms} phase={} lock={lock} holder={holder}",
+                call.op, call.client_scope, call.process_ref, context.phase
             ));
         }
         lines
@@ -307,7 +420,7 @@ impl WatchdogState {
 }
 
 /// The state mutex is a leaf lock. Release it before dispatch, GPU waits,
-/// callbacks, I/O (including logging), or acquiring another lock.
+/// callbacks, I/O (including logging), or acquiring host or process locks.
 #[derive(Default)]
 pub(crate) struct InFlightOps {
     next_publish_id: AtomicU64,
@@ -318,6 +431,20 @@ pub(crate) struct InFlightOps {
 pub(crate) struct InFlightGuard<'a> {
     ops: &'a InFlightOps,
     key: WatchKey,
+    context: Arc<Mutex<OpContext>>,
+}
+
+impl InFlightGuard<'_> {
+    fn dispatch<T>(&self, f: impl FnOnce() -> T) -> T {
+        let previous = CURRENT_OP.replace(Some(Arc::clone(&self.context)));
+        let result = f();
+        CURRENT_OP.set(previous);
+        self.context
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .phase = "response";
+        result
+    }
 }
 
 impl Drop for InFlightGuard<'_> {
@@ -340,7 +467,17 @@ impl InFlightOps {
         process_ref: u64,
         started_at: Instant,
     ) -> InFlightGuard<'_> {
+        let context = Arc::new(Mutex::new(OpContext {
+            phase: if matches!(op, WatchOp::DisplayPublish) {
+                "publish"
+            } else {
+                "dispatch"
+            },
+            waiting: None,
+            holding: None,
+        }));
         let call = InFlightOp {
+            context: Arc::clone(&context),
             op,
             client_scope,
             process_ref,
@@ -349,7 +486,11 @@ impl InFlightOps {
         };
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.active.insert(key, call);
-        InFlightGuard { ops: self, key }
+        InFlightGuard {
+            ops: self,
+            key,
+            context,
+        }
     }
 
     pub(crate) fn track_publish(&self, client_scope: u64, seq: u64) -> InFlightGuard<'_> {
@@ -405,7 +546,7 @@ impl InFlightOps {
 #[derive(Clone)]
 struct ServerHandles {
     in_flight: Arc<InFlightOps>,
-    host: Arc<Mutex<VulkanHost>>,
+    host: Arc<VulkanHost>,
     displays: Arc<DisplayRouter>,
     surfaces: Arc<Mutex<PresentedSurfaceRegistry>>,
     finisher: Arc<PipelineFinisher>,
@@ -414,15 +555,10 @@ struct ServerHandles {
 }
 
 impl ServerHandles {
-    fn from_host(host: Arc<Mutex<VulkanHost>>) -> Self {
-        let (displays, surfaces, finisher) = {
-            let guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-            (
-                guard.displays_handle(),
-                guard.surfaces_handle(),
-                guard.finisher_handle_live(),
-            )
-        };
+    fn from_host(host: Arc<VulkanHost>) -> Self {
+        let displays = host.displays_handle();
+        let surfaces = host.surfaces_handle();
+        let finisher = host.finisher_handle_live();
         Self {
             in_flight: displays.watchdog(),
             host,
@@ -462,7 +598,7 @@ impl ConnectionSession {
 }
 
 fn retire_detached_process(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     pref: u64,
     proc_state: crate::backend::ProcessState,
@@ -470,22 +606,14 @@ fn retire_detached_process(
 ) {
     let (tex_indices, sampler_indices) =
         VulkanHost::drain_and_drop_process(proc_state, pref, surfaces);
-    let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.finish_release_process(tex_indices, sampler_indices, delta);
+    host.finish_release_process(tex_indices, sampler_indices, delta);
 }
 
 impl Drop for ConnectionSession {
     fn drop(&mut self) {
         let remaining = std::mem::take(&mut self.owned_processes);
         for pref in remaining {
-            let detached = {
-                let mut guard = self
-                    .handles
-                    .host
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                guard.detach_process(pref)
-            };
+            let detached = self.handles.host.detach_process(pref);
             if let Some((proc_state, delta)) = detached {
                 retire_detached_process(
                     &self.handles.host,
@@ -617,6 +745,7 @@ fn dispatch_request(
     fd: Option<OwnedFd>,
     payload: &[u8],
 ) -> (MvhResp, Vec<u8>, Option<OwnedFd>, Option<DeferredTrace>) {
+    let _phase = phase("vulkan_op");
     let t_req = FRAME_TRACE.load(Ordering::Relaxed).then(Instant::now);
     let mut out_fd: Option<OwnedFd> = None;
     let mut trace: Option<DeferredTrace> = None;
@@ -679,22 +808,19 @@ fn dispatch_request(
                 Err(msg) => err_resp(req, &msg),
             }
         }
-        _ => dispatch_locked_request(&handles.host, session, req, payload),
+        _ => dispatch_simple_request(&handles.host, session, req, payload),
     };
     note_device_lost_if_needed(handles, req, &resp, &resp_payload);
     (resp, resp_payload, out_fd, trace)
 }
 
 fn dispatch_release_process(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     session: &mut ConnectionSession,
     req: &MvhReq,
 ) -> (MvhResp, Vec<u8>) {
-    let detached = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.detach_process(req.process_ref)
-    };
+    let detached = host.detach_process(req.process_ref);
     let ok = if let Some((proc_state, delta)) = detached {
         session.untrack_process(req.process_ref);
         retire_detached_process(host, surfaces, req.process_ref, proc_state, delta);
@@ -713,25 +839,20 @@ fn dispatch_release_process(
     }
 }
 
-fn finish_deferred_after_wait(host: &Arc<Mutex<VulkanHost>>, deferred: DeferredReleases) {
+fn finish_deferred_after_wait(host: &Arc<VulkanHost>, deferred: DeferredReleases) {
     if deferred.is_empty() {
         return;
     }
-    let (sampler_pool, pending_pipes) = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        let pool = guard.sampler_indices_handle();
-        let pending = guard.apply_deferred_releases_locked(deferred);
-        (pool, pending)
-    };
-    VulkanHost::drain_deferred_pipelines_unlocked(&sampler_pool, pending_pipes);
+    host.apply_deferred_releases_sync(deferred);
 }
 
 // Success leaves the releases with the caller for its next locked step.
 pub(crate) fn check_drain(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     deferred: &mut DeferredReleases,
     pending: &[metal2vulkan_runtime::CommandBuffer],
 ) -> Result<(), String> {
+    let _phase = phase("wait");
     if deferred.is_empty() {
         return VulkanHost::drain_cbs(pending);
     }
@@ -754,7 +875,7 @@ pub(crate) fn check_drain(
 // off-thread. If spawning or waiting fails again, keep GPU resources alive
 // for the process lifetime instead of dropping potentially live buffers.
 fn retry_deferred_wait(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     releases: DeferredReleases,
     pending: Vec<metal2vulkan_runtime::CommandBuffer>,
 ) -> io::Result<JoinHandle<()>> {
@@ -775,26 +896,19 @@ fn retry_deferred_wait(
 }
 
 fn dispatch_delete_object(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     req: &MvhReq,
 ) -> Result<(MvhResp, Vec<u8>), String> {
-    let mut plan = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_delete_object(req.process_ref, req.arg0, req.arg1)?
-    };
+    let mut plan = host.prepare_delete_object(req.process_ref, req.arg0, req.arg1)?;
     if !plan.cbs_to_drain.is_empty() || !plan.deferred.is_empty() {
         check_drain(host, &mut plan.deferred, &plan.cbs_to_drain)?;
-        let pending_pipes = {
-            let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.apply_deferred_releases_locked(plan.deferred)
-        };
-        VulkanHost::drain_deferred_pipelines_unlocked(&plan.sampler_indices, pending_pipes);
+        host.apply_deferred_releases_sync(plan.deferred);
     }
     Ok((MvhResp::ok(u64::from(plan.removed), 0), Vec::new()))
 }
 
-fn dispatch_locked_request(
-    host: &Arc<Mutex<VulkanHost>>,
+fn dispatch_simple_request(
+    host: &Arc<VulkanHost>,
     session: &mut ConnectionSession,
     req: &MvhReq,
     payload: &[u8],
@@ -804,7 +918,6 @@ fn dispatch_locked_request(
         log_op(&format!("xsim-gpud set_client_scope scope={}", req.arg0));
         return (MvhResp::ok(req.arg0, 0), Vec::new());
     }
-    let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
     match req.op {
         OP_PING => {
             log_op(&format!("xsim-gpud ping arg0={}", req.arg0));
@@ -816,10 +929,10 @@ fn dispatch_locked_request(
             } else {
                 session.conn_scope
             };
-            match guard.new_process_with_scope(scope) {
+            match host.new_process_with_scope(scope) {
                 Ok(pref) => {
                     session.track_process(pref);
-                    let reg_id = guard.registry_id();
+                    let reg_id = host.registry_id();
                     log_op(&format!(
                         "xsim-gpud new_process process_ref={pref} scope={scope} registry_id=0x{reg_id:x}"
                     ));
@@ -829,7 +942,7 @@ fn dispatch_locked_request(
             }
         }
         OP_COMPUTE_INFO => {
-            let info = guard.compute_info();
+            let info = host.compute_info();
             ok_or_err(
                 req,
                 usize_to_u32(info.len(), "compute_info")
@@ -837,17 +950,17 @@ fn dispatch_locked_request(
             )
         }
         OP_NEW_COMMAND_QUEUE | OP_NEW_SAMPLER | OP_NEW_DEPTH_STENCIL | OP_NEW_FENCE => {
-            ok_or_err(req, dispatch_resource_op(&mut guard, req, payload))
+            ok_or_err(req, dispatch_resource_op(host, req, payload))
         }
         OP_NEW_TEXTURE_VIEW | OP_NEW_TEXTURE_VIEW_EX | OP_TEXTURE_ALIGNMENT => {
-            ok_or_err(req, dispatch_view_or_alignment_op(&mut guard, req, payload))
+            ok_or_err(req, dispatch_view_or_alignment_op(host, req, payload))
         }
         other => err_resp(req, &format!("unsupported op {other}")),
     }
 }
 
 fn dispatch_new_buffer(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     req: &MvhReq,
     fd: Option<OwnedFd>,
     payload: &[u8],
@@ -871,23 +984,17 @@ fn dispatch_new_buffer(
         return Err("FLAG_INLINE_BYTES set with empty payload".to_owned());
     }
     let has_shmem_fd = fd.is_some() && !is_dmabuf_fd;
-    let prep = {
-        let guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_new_buffer_with_dmabuf(
-            req.process_ref,
-            req.arg0,
-            req.arg1,
-            has_shmem_fd,
-            !payload.is_empty(),
-            is_dmabuf_fd,
-        )?
-    };
+    let prep = host.prepare_new_buffer_with_dmabuf(
+        req.process_ref,
+        req.arg0,
+        req.arg1,
+        has_shmem_fd,
+        !payload.is_empty(),
+        is_dmabuf_fd,
+    )?;
     let (hosted, mode) =
         VulkanHost::alloc_buffer_unlocked(&prep, req.arg0, req.arg1, req.arg2, fd, payload)?;
-    let ref_id = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.commit_new_buffer(req.process_ref, hosted)?
-    };
+    let ref_id = host.commit_new_buffer(req.process_ref, hosted)?;
     log_op(&format!(
         "xsim-gpud new_buffer process_ref={} ref={ref_id} len={} mode={mode}",
         req.process_ref, req.arg0
@@ -896,40 +1003,14 @@ fn dispatch_new_buffer(
 }
 
 fn dispatch_new_texture(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     req: &MvhReq,
     payload: &[u8],
 ) -> Result<(MvhResp, Vec<u8>), String> {
     let iosurface_id = u32::try_from(req.arg2).unwrap_or(0);
     let is_iosurface = req.arg1 != 0;
-    let desc_in = VulkanHost::decode_texture_desc(payload)?;
-    let prep_outcome = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_new_texture(req.process_ref, desc_in, is_iosurface, iosurface_id)?
-    };
-    let (ref_id, desc, assigned_idx, share) = match prep_outcome {
-        crate::backend::PreparedNewTexture::Reused(reused) => reused,
-        crate::backend::PreparedNewTexture::Allocate(prep) => {
-            let orig_desc = prep.orig_desc;
-            let reserved_idx = prep.reserved_idx;
-            let alloc = match VulkanHost::alloc_device_texture_unlocked(&prep) {
-                Ok(a) => a,
-                Err(e) => {
-                    let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-                    guard.release_unused_texture_index(reserved_idx);
-                    return Err(e);
-                }
-            };
-            let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.commit_new_texture(
-                req.process_ref,
-                orig_desc,
-                is_iosurface,
-                iosurface_id,
-                alloc,
-            )?
-        }
-    };
+    let (ref_id, desc, assigned_idx, share) =
+        host.new_texture(req.process_ref, payload, is_iosurface, iosurface_id)?;
     log_op(&format!(
         "xsim-gpud new_texture process_ref={} ref={ref_id} idx={assigned_idx:?} pf={:?} {}x{} iosurface={iosurface_id} shared={} reused={}",
         req.process_ref,
@@ -946,25 +1027,25 @@ fn dispatch_new_texture(
 }
 
 fn dispatch_resource_op(
-    guard: &mut VulkanHost,
+    host: &VulkanHost,
     req: &MvhReq,
     payload: &[u8],
 ) -> Result<(MvhResp, Vec<u8>), String> {
     match req.op {
         OP_NEW_COMMAND_QUEUE => {
-            let ref_id = guard.new_command_queue(req.process_ref, req.arg0)?;
+            let ref_id = host.new_command_queue(req.process_ref, req.arg0)?;
             Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()))
         }
         OP_NEW_SAMPLER => {
-            let (ref_id, idx) = guard.new_sampler(req.process_ref, payload)?;
+            let (ref_id, idx) = host.new_sampler(req.process_ref, payload)?;
             Ok((MvhResp::ok(u64::from(ref_id), u64::from(idx)), Vec::new()))
         }
         OP_NEW_DEPTH_STENCIL => {
-            let ref_id = guard.new_depth_stencil(req.process_ref, payload)?;
+            let ref_id = host.new_depth_stencil(req.process_ref, payload)?;
             Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()))
         }
         OP_NEW_FENCE => {
-            let ref_id = guard.new_fence(req.process_ref)?;
+            let ref_id = host.new_fence(req.process_ref)?;
             Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()))
         }
         other => Err(format!("unexpected resource op {other}")),
@@ -972,7 +1053,7 @@ fn dispatch_resource_op(
 }
 
 fn dispatch_view_or_alignment_op(
-    guard: &mut VulkanHost,
+    host: &VulkanHost,
     req: &MvhReq,
     payload: &[u8],
 ) -> Result<(MvhResp, Vec<u8>), String> {
@@ -980,7 +1061,7 @@ fn dispatch_view_or_alignment_op(
         OP_NEW_TEXTURE_VIEW => {
             let base_ref = u64_to_u32(req.arg0, "base_tex_ref")?;
             let raw_pf = u64_to_u32(req.arg1, "pixel_format")?;
-            let (new_ref, idx, _) = guard.new_texture_view(req.process_ref, base_ref, raw_pf)?;
+            let (new_ref, idx, _) = host.new_texture_view(req.process_ref, base_ref, raw_pf)?;
             Ok((
                 MvhResp::ok(u64::from(new_ref), idx.map_or(u64::MAX, u64::from)),
                 Vec::new(),
@@ -988,11 +1069,11 @@ fn dispatch_view_or_alignment_op(
         }
         OP_NEW_TEXTURE_VIEW_EX => {
             let view_req = decode_texture_view_ex_req(payload)?;
-            let (new_ref, _, _) = guard.new_texture_view_ex(req.process_ref, &view_req)?;
+            let (new_ref, _, _) = host.new_texture_view_ex(req.process_ref, &view_req)?;
             Ok((MvhResp::ok(u64::from(new_ref), 0), Vec::new()))
         }
         OP_TEXTURE_ALIGNMENT => {
-            let align = guard.texture_alignment(
+            let align = host.texture_alignment(
                 req.process_ref,
                 u64_to_u32(req.arg0, "alignment kind")?,
                 u64_to_u32(req.arg1, "pixel_format")?,
@@ -1004,7 +1085,7 @@ fn dispatch_view_or_alignment_op(
 }
 
 fn dispatch_pipeline_op(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     finisher: &Arc<PipelineFinisher>,
     req: &MvhReq,
     payload: &[u8],
@@ -1038,7 +1119,7 @@ fn log_pipeline_trace(
 }
 
 fn dispatch_new_function(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
@@ -1046,10 +1127,8 @@ fn dispatch_new_function(
     let parsed = VulkanHost::parse_function_ir(payload)?;
     let compile_us = t_req.map_or(0, elapsed_us);
     let t_lock = t_req.map(|_| Instant::now());
-    let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+    let (ref_id, name, stage) = host.insert_parsed_function(req.process_ref, parsed)?;
     let lock_wait_us = t_lock.map_or(0, elapsed_us);
-    let (ref_id, name, stage) = guard.insert_parsed_function(req.process_ref, parsed)?;
-    drop(guard);
     log_op(&format!(
         "xsim-gpud new_function process_ref={} ref={ref_id} name=\"{name}\" stage={stage:?}",
         req.process_ref
@@ -1066,17 +1145,15 @@ fn dispatch_new_function(
 }
 
 fn dispatch_new_render_pipeline(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     finisher: &Arc<PipelineFinisher>,
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
 ) -> Result<(MvhResp, Vec<u8>), String> {
     let t_lock = t_req.map(|_| Instant::now());
-    let (ref_id, label, prep, slot) = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_and_reserve_render_pipeline(req.process_ref, payload)?
-    };
+    let (ref_id, label, prep, slot) =
+        host.prepare_and_reserve_render_pipeline(req.process_ref, payload)?;
     let lock_wait_us = t_lock.map_or(0, elapsed_us);
     finisher.enqueue_compile_render(prep, slot, req.process_ref, ref_id);
     log_op(&format!(
@@ -1095,26 +1172,21 @@ fn dispatch_new_render_pipeline(
 }
 
 fn dispatch_new_compute_pipeline(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     finisher: &Arc<PipelineFinisher>,
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
 ) -> Result<(MvhResp, Vec<u8>), String> {
     let t_lock1 = t_req.map(|_| Instant::now());
-    let prep: PreparedComputePipeline = {
-        let guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_compute_pipeline(req.process_ref, payload)?
-    };
+    let prep: PreparedComputePipeline = host.prepare_compute_pipeline(req.process_ref, payload)?;
     let lock_wait1 = t_lock1.map_or(0, elapsed_us);
     let t_compile = t_req.map(|_| Instant::now());
     let compiled = VulkanHost::compile_compute_pipeline(prep)?;
     let compile_us = t_compile.map_or(0, elapsed_us);
     let t_lock2 = t_req.map(|_| Instant::now());
-    let (ref_id, label, reply24, finish_state) = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.commit_compute_pipeline(req.process_ref, compiled)?
-    };
+    let (ref_id, label, reply24, finish_state) =
+        host.commit_compute_pipeline(req.process_ref, compiled)?;
     let lock_wait_us = lock_wait1.saturating_add(t_lock2.map_or(0, elapsed_us));
     finisher.enqueue_compute(finish_state);
     let max_threads = u16_le(&reply24, 8)?;
@@ -1140,7 +1212,7 @@ fn dispatch_new_compute_pipeline(
 }
 
 fn dispatch_transfer_op(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     req: &MvhReq,
     fd: Option<OwnedFd>,
     payload: &[u8],
@@ -1156,7 +1228,7 @@ fn dispatch_transfer_op(
 }
 
 fn dispatch_readback_iosurface(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     default_scope: u64,
     req: &MvhReq,
@@ -1164,13 +1236,12 @@ fn dispatch_readback_iosurface(
 ) -> Result<(MvhResp, Vec<u8>), String> {
     let iosurface_id = u64_to_u32(req.arg0, "iosurface_id")?;
     let mut prep = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
         let client_scope = if req.process_ref != 0 {
-            guard.process_scope(req.process_ref)?
+            host.process_scope(req.process_ref)?
         } else {
             default_scope
         };
-        guard.prepare_readback_iosurface_scoped(client_scope, iosurface_id, req.arg1, req.arg2)?
+        host.prepare_readback_iosurface_scoped(client_scope, iosurface_id, req.arg1, req.arg2)?
     };
     let lock_wait_us = t_req.map_or(0, elapsed_us);
     let Some(ref mut prep) = prep else {
@@ -1195,64 +1266,41 @@ fn dispatch_readback_iosurface(
 }
 
 fn dispatch_release_iosurface(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     default_scope: u64,
     req: &MvhReq,
 ) -> Result<(MvhResp, Vec<u8>), String> {
     let iosurface_id = u64_to_u32(req.arg0, "iosurface_id")?;
-    let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
     let client_scope = if req.process_ref != 0 {
-        guard.process_scope(req.process_ref)?
+        host.process_scope(req.process_ref)?
     } else {
         default_scope
     };
-    guard.release_iosurface(client_scope, iosurface_id);
+    host.release_iosurface(client_scope, iosurface_id);
     Ok((MvhResp::ok(0, 0), Vec::new()))
 }
 
-const MAX_LOCKED_OP_RETRIES: usize = 8;
-
 fn sync_buffers_batch_locked(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     process_ref: u64,
     payload: &[u8],
     t_req: Option<Instant>,
 ) -> Result<(u64, u32, u64, Option<Instant>), String> {
-    let mut lock_wait_us = 0_u64;
-    let mut attempt = 0_usize;
-    loop {
-        let t_lock = t_req.map(|_| Instant::now());
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        lock_wait_us = lock_wait_us.saturating_add(t_lock.map_or(0, elapsed_us));
-        let (pending_cbs, entries, mut deferred) =
-            guard.prepare_sync_buffers_batch(process_ref, payload)?;
-        if !pending_cbs.is_empty() && attempt < MAX_LOCKED_OP_RETRIES {
-            drop(guard);
-            check_drain(host, &mut deferred, &pending_cbs)?;
-            finish_deferred_after_wait(host, deferred);
-            attempt = attempt.saturating_add(1);
-            continue;
-        }
-        let mut t_guard = if pending_cbs.is_empty() {
-            guard
-        } else {
-            drop(guard);
-            check_drain(host, &mut deferred, &pending_cbs)?;
-            host.lock().unwrap_or_else(PoisonError::into_inner)
-        };
-        let pool = t_guard.sampler_indices_handle();
-        let pending_pipes = t_guard.apply_deferred_releases_locked(deferred);
-        let t_op = t_req.map(|_| Instant::now());
-        let result = VulkanHost::finish_sync_buffers_batch(&[], &entries);
-        drop(t_guard);
-        VulkanHost::drain_deferred_pipelines_unlocked(&pool, pending_pipes);
-        let (total_bytes, count) = result?;
-        return Ok((total_bytes, count, lock_wait_us, t_op));
-    }
+    let handle = host.process(process_ref)?;
+    let mut proc = handle.lock()?;
+    let lock_wait_us = t_req.map_or(0, elapsed_us);
+    let (pending, entries, mut deferred) = host.prepare_sync_buffers_batch(&mut proc, payload)?;
+    check_drain(host, &mut deferred, &pending)?;
+    let t_op = t_req.map(|_| Instant::now());
+    let result = VulkanHost::finish_sync_buffers_batch(&[], &entries);
+    drop(proc);
+    finish_deferred_after_wait(host, deferred);
+    let (bytes, count) = result?;
+    Ok((bytes, count, lock_wait_us, t_op))
 }
 
 fn dispatch_sync_buffers_batch(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
@@ -1321,58 +1369,30 @@ fn parse_replace_region_shmem_meta(
 }
 
 fn upload_replace_region_locked(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     process_ref: u64,
     prep: &mut PreparedReplaceRegion,
     shmem_meta: Option<&ReplaceRegionShmemMeta>,
-    mut newly_mapped: Option<Arc<MmapReadOnly>>,
+    newly_mapped: Option<Arc<MmapReadOnly>>,
     pixels: &[u8],
     t_req: Option<Instant>,
 ) -> Result<(u32, usize, Option<Instant>), String> {
-    let mut pending_cbs = prep.take_pending_cbs();
-    let mut attempt = 0_usize;
-    loop {
-        if !pending_cbs.is_empty() {
-            check_drain(host, &mut prep.deferred, &pending_cbs)?;
-        }
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        let more_cbs = guard.drain_replace_region_conflicts(process_ref, prep);
-        if !more_cbs.is_empty() && attempt < MAX_LOCKED_OP_RETRIES {
-            drop(guard);
-            pending_cbs = more_cbs;
-            attempt = attempt.saturating_add(1);
-            continue;
-        }
-        let mut u_guard = if more_cbs.is_empty() {
-            guard
-        } else {
-            drop(guard);
-            check_drain(host, &mut prep.deferred, &more_cbs)?;
-            host.lock().unwrap_or_else(PoisonError::into_inner)
-        };
-        if let (Some(meta), Some(new_map)) = (shmem_meta, newly_mapped.take()) {
-            u_guard.cache_replace_region_shm(
-                process_ref,
-                prep.tex_ref(),
-                meta.dev,
-                meta.ino,
-                new_map,
-            );
-        }
-        let pool = u_guard.sampler_indices_handle();
-        let pending_pipes =
-            u_guard.apply_deferred_releases_locked(std::mem::take(&mut prep.deferred));
-        let t_op = t_req.map(|_| Instant::now());
-        let result = VulkanHost::upload_replace_region(prep, pixels);
-        drop(u_guard);
-        VulkanHost::drain_deferred_pipelines_unlocked(&pool, pending_pipes);
-        let (tex_ref, written) = result?;
-        return Ok((tex_ref, written, t_op));
-    }
+    let pending = host.drain_replace_region_conflicts(process_ref, prep);
+    check_drain(host, &mut prep.deferred, &pending)?;
+    let mapping = shmem_meta
+        .zip(newly_mapped)
+        .map(|(meta, map)| (meta.dev, meta.ino, map));
+    let t_op = t_req.map(|_| Instant::now());
+    let result = host.process(process_ref).and_then(|handle| {
+        VulkanHost::upload_prepared_region(&mut *handle.lock()?, prep, mapping, pixels)
+    });
+    finish_deferred_after_wait(host, std::mem::take(&mut prep.deferred));
+    let (tex_ref, written) = result?;
+    Ok((tex_ref, written, t_op))
 }
 
 fn dispatch_replace_region(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     req: &MvhReq,
     fd: Option<OwnedFd>,
     payload: &[u8],
@@ -1384,11 +1404,13 @@ fn dispatch_replace_region(
         None
     };
     let shm_lookup = shmem_meta.as_ref().map(|m| (m.dev, m.ino, m.end_usize));
-    let mut prep: PreparedReplaceRegion = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_replace_region(req.process_ref, payload, shm_lookup)?
-    };
+    let mut prep: PreparedReplaceRegion =
+        host.prepare_replace_region(req.process_ref, payload, shm_lookup)?;
     let lock_wait_us = t_req.map_or(0, elapsed_us);
+    // Retire the snapshot before any fallible mmap or range validation.
+    let pending = prep.take_pending_cbs();
+    check_drain(host, &mut prep.deferred, &pending)?;
+    finish_deferred_after_wait(host, std::mem::take(&mut prep.deferred));
     let mut newly_mapped: Option<Arc<MmapReadOnly>> = None;
     let map_guard: Option<Arc<MmapReadOnly>> = match &shmem_meta {
         Some(meta) => {
@@ -1434,20 +1456,20 @@ fn dispatch_replace_region(
 }
 
 fn dispatch_get_bytes(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
 ) -> Result<(MvhResp, Vec<u8>), String> {
-    let mut prep: PreparedGetBytes = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_get_bytes(req.process_ref, payload, req.arg0)?
-    };
+    let handle = host.process(req.process_ref)?;
+    let mut proc = handle.lock()?;
+    let mut prep: PreparedGetBytes = host.prepare_get_bytes(&mut proc, payload, req.arg0)?;
     let lock_wait_us = t_req.map_or(0, elapsed_us);
     let t_op = t_req.map(|_| Instant::now());
     let pending = prep.take_pending_cbs();
     check_drain(host, &mut prep.deferred, &pending)?;
     let result = VulkanHost::finish_get_bytes(&prep);
+    drop(proc);
     finish_deferred_after_wait(host, std::mem::take(&mut prep.deferred));
     let (tex_ref, buf) = result?;
     let buf_len = usize_to_u32(buf.len(), "get_bytes")?;
@@ -1464,28 +1486,21 @@ fn dispatch_get_bytes(
 }
 
 fn dispatch_sync_buffer_to_shmem(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     req: &MvhReq,
     buf_ref: u32,
     t_req: Option<Instant>,
 ) -> Result<(MvhResp, Vec<u8>), String> {
-    let (pending_cbs, mut deferred) = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        let (cbs, _buf, def) = guard.prepare_sync_buffer(req.process_ref, buf_ref, false)?;
-        (cbs, def)
-    };
+    let handle = host.process(req.process_ref)?;
+    let mut proc = handle.lock()?;
+    let (pending, _buffer, mut deferred) = host.prepare_sync_buffer(&mut proc, buf_ref, false)?;
     let lock_wait_us = t_req.map_or(0, elapsed_us);
     let t_op = t_req.map(|_| Instant::now());
-    check_drain(host, &mut deferred, &pending_cbs)?;
-    let copied = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        let pool = guard.sampler_indices_handle();
-        let pending_pipes = guard.apply_deferred_releases_locked(deferred);
-        let result = guard.finish_sync_buffer_to_shmem(req.process_ref, buf_ref);
-        drop(guard);
-        VulkanHost::drain_deferred_pipelines_unlocked(&pool, pending_pipes);
-        result?
-    };
+    check_drain(host, &mut deferred, &pending)?;
+    let copied = VulkanHost::finish_sync_buffer_to_shmem(&mut proc, buf_ref);
+    drop(proc);
+    finish_deferred_after_wait(host, deferred);
+    let copied = copied?;
     if let (Some(t0), Some(t1)) = (t_req, t_op) {
         log_line(&format!(
             "FRAME_TRACE vulkan_sync_buffer ts_wall_us={} process_ref={} buf_ref={buf_ref} dir=out_shmem lock_wait_us={lock_wait_us} sync_us={} total_us={} bytes={copied}",
@@ -1499,47 +1514,27 @@ fn dispatch_sync_buffer_to_shmem(
 }
 
 fn sync_buffer_in_locked(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     process_ref: u64,
     buf_ref: u32,
     offset: u64,
     payload: &[u8],
     t_req: Option<Instant>,
 ) -> Result<(usize, u64, Option<Instant>), String> {
-    let mut lock_wait_us = 0_u64;
-    let mut attempt = 0_usize;
-    loop {
-        let t_lock = t_req.map(|_| Instant::now());
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        lock_wait_us = lock_wait_us.saturating_add(t_lock.map_or(0, elapsed_us));
-        let (pending_cbs, buffer, mut deferred) =
-            guard.prepare_sync_buffer(process_ref, buf_ref, true)?;
-        if !pending_cbs.is_empty() && attempt < MAX_LOCKED_OP_RETRIES {
-            drop(guard);
-            check_drain(host, &mut deferred, &pending_cbs)?;
-            finish_deferred_after_wait(host, deferred);
-            attempt = attempt.saturating_add(1);
-            continue;
-        }
-        let mut w_guard = if pending_cbs.is_empty() {
-            guard
-        } else {
-            drop(guard);
-            check_drain(host, &mut deferred, &pending_cbs)?;
-            host.lock().unwrap_or_else(PoisonError::into_inner)
-        };
-        let pool = w_guard.sampler_indices_handle();
-        let pending_pipes = w_guard.apply_deferred_releases_locked(deferred);
-        let t_op = t_req.map(|_| Instant::now());
-        let result = VulkanHost::finish_sync_buffer_in(&[], &buffer, buf_ref, offset, payload);
-        drop(w_guard);
-        VulkanHost::drain_deferred_pipelines_unlocked(&pool, pending_pipes);
-        return Ok((result?, lock_wait_us, t_op));
-    }
+    let handle = host.process(process_ref)?;
+    let mut proc = handle.lock()?;
+    let lock_wait_us = t_req.map_or(0, elapsed_us);
+    let (pending, buffer, mut deferred) = host.prepare_sync_buffer(&mut proc, buf_ref, true)?;
+    check_drain(host, &mut deferred, &pending)?;
+    let t_op = t_req.map(|_| Instant::now());
+    let result = VulkanHost::finish_sync_buffer_in(&[], &buffer, buf_ref, offset, payload);
+    drop(proc);
+    finish_deferred_after_wait(host, deferred);
+    Ok((result?, lock_wait_us, t_op))
 }
 
 fn dispatch_sync_buffer(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
@@ -1568,14 +1563,15 @@ fn dispatch_sync_buffer(
         }
         return Ok((MvhResp::ok(written as u64, 0), Vec::new()));
     }
-    let (pending_cbs, buffer, mut deferred) = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prepare_sync_buffer(req.process_ref, buf_ref, false)?
-    };
+    let handle = host.process(req.process_ref)?;
+    let mut proc = handle.lock()?;
+    let (pending_cbs, buffer, mut deferred) =
+        host.prepare_sync_buffer(&mut proc, buf_ref, false)?;
     let lock_wait_us = t_req.map_or(0, elapsed_us);
     let t_op = t_req.map(|_| Instant::now());
     check_drain(host, &mut deferred, &pending_cbs)?;
     let result = VulkanHost::finish_sync_buffer_out(&[], &buffer, buf_ref, req.arg2);
+    drop(proc);
     finish_deferred_after_wait(host, deferred);
     let bytes = result?;
     let bytes_len = usize_to_u32(bytes.len(), "sync_buffer_out")?;
@@ -1622,11 +1618,12 @@ struct SubmitWaitAccum {
 }
 
 fn drain_submit_waits(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     prep: &mut PreparedSubmit,
     t_req: Option<Instant>,
     acc: &mut SubmitWaitAccum,
 ) -> Result<(), String> {
+    let _phase = phase("wait");
     let t_pipe = t_req.map(|_| Instant::now());
     for slot in &prep.pending_pipelines {
         if let Err(_err) = slot.wait_ready() {}
@@ -1641,8 +1638,9 @@ fn drain_submit_waits(
 }
 
 fn finish_sync_writeback_step(
-    host: &Arc<Mutex<VulkanHost>>,
-    process_ref: u64,
+    host: &Arc<VulkanHost>,
+    proc: &mut crate::backend::ProcessState,
+    completed: &mut DeferredReleases,
     async_wb: bool,
     mut wb: crate::backend::PendingSyncWriteback,
     acc: &SubmitWaitAccum,
@@ -1651,29 +1649,25 @@ fn finish_sync_writeback_step(
     check_drain(host, &mut wb.prior_deferred, &wb.prior_cbs)?;
     wb.prior_cbs.clear();
     wb.prior_wait_us = wb.prior_wait_us.saturating_add(elapsed_us(start));
-    let sync_res = VulkanHost::wait_sync_writeback(&wb);
-    let mut guard3 = host.lock().unwrap_or_else(PoisonError::into_inner);
-    let sampler_pool = guard3.sampler_indices_handle();
-    let pending_pipes = guard3.apply_deferred_releases_locked(wb.prior_deferred);
-    let result = sync_res.and_then(|sync| {
-        let res = guard3.finish_sync_writeback_deferred(process_ref, sync)?;
-        let tags = if async_wb {
-            res.gpu_written_buffers
-                .iter()
-                .map(|&r| guard3.written_buffer_tag(process_ref, r))
-                .collect()
-        } else {
-            vec![0; res.gpu_written_buffers.len()]
-        };
-        Ok((res, tags, acc.pipe, acc.lock))
-    });
-    drop(guard3);
-    VulkanHost::drain_deferred_pipelines_unlocked(&sampler_pool, pending_pipes);
-    result
+    let sync_res = {
+        let _phase = phase("wait");
+        VulkanHost::wait_sync_writeback(&wb)
+    };
+    completed.merge(wb.prior_deferred);
+    let res = VulkanHost::finish_sync_writeback_deferred(proc, sync_res?)?;
+    let tags = if async_wb {
+        res.gpu_written_buffers
+            .iter()
+            .map(|&r| VulkanHost::written_buffer_tag(proc, r))
+            .collect()
+    } else {
+        vec![0; res.gpu_written_buffers.len()]
+    };
+    Ok((res, tags, acc.pipe, acc.lock))
 }
 
 fn execute_submit_phases(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     process_ref: u64,
     queue_ref: u32,
     seg_count: usize,
@@ -1687,53 +1681,42 @@ fn execute_submit_phases(
         prior: 0,
         lock: 0,
     };
-    let mut attempt = 0_usize;
-    let outcome = loop {
-        let t_lock = t_req.map(|_| Instant::now());
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-        acc.lock = acc.lock.saturating_add(t_lock.map_or(0, elapsed_us));
-        let mut prep =
-            guard.prepare_submit(process_ref, ref_bufs.as_deref(), seg_count, payload)?;
-        if prep.needs_unlocked_wait() {
-            drop(guard);
-            drain_submit_waits(host, &mut prep, t_req, &mut acc)?;
-            attempt = attempt.saturating_add(1);
-            if attempt < MAX_LOCKED_OP_RETRIES {
-                finish_deferred_after_wait(host, prep.deferred);
-                continue;
-            }
-            let t_lock2 = t_req.map(|_| Instant::now());
-            guard = host.lock().unwrap_or_else(PoisonError::into_inner);
-            acc.lock = acc.lock.saturating_add(t_lock2.map_or(0, elapsed_us));
-        }
-        let mut completed = prep.deferred;
-        let out = guard.encode_and_commit_submit(
-            process_ref,
-            queue_ref,
-            seg_count,
-            payload,
-            async_wb,
-            &prep.dirty_shmem,
-            acc.prior,
-            prep.prep_us,
-            &mut completed,
-        );
-        let sampler_pool = guard.sampler_indices_handle();
-        let pending_pipes = guard.apply_deferred_releases_locked(completed);
-        drop(guard);
-        VulkanHost::drain_deferred_pipelines_unlocked(&sampler_pool, pending_pipes);
-        break out?;
-    };
-    match outcome {
-        SubmitStepOutcome::Done(res, mask) => Ok((res, mask, acc.pipe, acc.lock)),
-        SubmitStepOutcome::NeedSyncWriteback(wb) => {
-            finish_sync_writeback_step(host, process_ref, async_wb, wb, &acc)
-        }
+    let handle = host.process(process_ref)?;
+    let t_lock = t_req.map(|_| Instant::now());
+    let mut proc = handle.lock()?;
+    acc.lock = t_lock.map_or(0, elapsed_us);
+    let mut prep = host.prepare_submit(&mut proc, ref_bufs.as_deref(), seg_count, payload)?;
+    if prep.needs_wait() {
+        drain_submit_waits(host, &mut prep, t_req, &mut acc)?;
     }
+    let mut completed = prep.deferred;
+    let outcome = host.encode_and_commit_submit(
+        &mut proc,
+        queue_ref,
+        seg_count,
+        payload,
+        async_wb,
+        &prep.dirty_shmem,
+        acc.prior,
+        prep.prep_us,
+        &mut completed,
+    );
+    // Keep synchronous host-visible writes serialized through completion.
+    // Teardown and another same-process transfer must not overtake this CB.
+    let result = match outcome {
+        Ok(SubmitStepOutcome::Done(res, mask)) => Ok((res, mask, acc.pipe, acc.lock)),
+        Ok(SubmitStepOutcome::NeedSyncWriteback(wb)) => {
+            finish_sync_writeback_step(host, &mut proc, &mut completed, async_wb, wb, &acc)
+        }
+        Err(error) => Err(error),
+    };
+    drop(proc);
+    finish_deferred_after_wait(host, completed);
+    result
 }
 
 fn dispatch_submit_command_buffer(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     req: &MvhReq,
     payload: &[u8],
     t_req: Option<Instant>,
@@ -1816,7 +1799,7 @@ fn dispatch_get_presented_dmabuf(
 }
 
 fn dispatch_present_iosurface(
-    host: &Arc<Mutex<VulkanHost>>,
+    host: &Arc<VulkanHost>,
     displays: &Arc<DisplayRouter>,
     default_scope: u64,
     req: &MvhReq,
@@ -1827,13 +1810,12 @@ fn dispatch_present_iosurface(
     let present_req =
         crate::display::DisplayPresenter::decode_present_req(req.arg1, req.arg2, payload)?;
     let (client_scope, prep_opt) = {
-        let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
         let client_scope = if req.process_ref != 0 {
-            guard.process_scope(req.process_ref)?
+            host.process_scope(req.process_ref)?
         } else {
             default_scope
         };
-        let prep = guard.prepare_present_iosurface(client_scope, iosurface_id);
+        let prep = host.prepare_present_iosurface(client_scope, iosurface_id);
         (client_scope, prep)
     };
     let lock_wait_us = t_req.map_or(0, elapsed_us);
@@ -1903,21 +1885,8 @@ fn parse_bind_endpoint_payload(
 
 fn retire_scope_resources(handles: &ServerHandles, client_scope: u64) {
     handles.displays.unregister_scope_target(client_scope);
-    let prefs = {
-        handles
-            .host
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .processes_in_scope(client_scope)
-    };
-    for pref in prefs {
-        let detached = {
-            handles
-                .host
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .detach_process(pref)
-        };
+    for pref in handles.host.processes_in_scope(client_scope) {
+        let detached = handles.host.detach_process(pref);
         if let Some((proc_state, delta)) = detached {
             retire_detached_process(&handles.host, &handles.surfaces, pref, proc_state, delta);
         }
@@ -1927,20 +1896,8 @@ fn retire_scope_resources(handles: &ServerHandles, client_scope: u64) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .purge_scope(client_scope);
-    if !extra_indices.is_empty() {
-        let mut guard = handles.host.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.finish_release_process(
-            extra_indices,
-            Vec::new(),
-            ClientQuotaDelta {
-                client_scope,
-                buffers: 0,
-                textures: 0,
-                vram_bytes: 0,
-                host_imports: 0,
-                process_retired: false,
-            },
-        );
+    for index in extra_indices {
+        handles.host.release_unused_texture_index(index);
     }
 }
 
@@ -2008,11 +1965,7 @@ fn dispatch_bind_device_endpoint(
                 handle: Some(accept_handle),
             },
         );
-    let reg_id = handles
-        .host
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .registry_id();
+    let reg_id = handles.host.registry_id();
     Ok((MvhResp::ok(client_scope, reg_id), Vec::new()))
 }
 
@@ -2085,8 +2038,8 @@ fn handle_client_scoped(
                     req.process_ref,
                     Instant::now(),
                 );
-                let (resp, resp_payload, resp_fd, deferred_trace) =
-                    dispatch_request(handles, &mut session, &req, fd, &req_payload);
+                let (resp, resp_payload, resp_fd, deferred_trace) = guard
+                    .dispatch(|| dispatch_request(handles, &mut session, &req, fd, &req_payload));
                 if req_payload.capacity() > 4 * 1024 * 1024 && req_payload.len() < 64 * 1024 {
                     req_payload.clear();
                     req_payload.shrink_to(64 * 1024);
@@ -2261,7 +2214,7 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
     let max_tg_mem = host.max_threadgroup_memory_length();
     let wg = host.max_compute_workgroup_size();
     let listener = bind_socket(&args.socket_path)?;
-    let host = Arc::new(Mutex::new(host));
+    let host = Arc::new(host);
     let handles = ServerHandles::from_host(Arc::clone(&host));
     let watchdog = handles
         .in_flight
@@ -2293,11 +2246,8 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
     handles.displays.shutdown_all();
     let watchdog_result = handles.in_flight.stop_watchdog(watchdog);
     drop((listener, handles));
-    let host_mutex = Arc::try_unwrap(host)
+    let host_val = Arc::try_unwrap(host)
         .map_err(|_| "internal error: client threads still hold VulkanHost".to_owned())?;
-    let host_val = host_mutex
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner);
     if FRAME_TRACE.load(Ordering::Relaxed) {
         log_shutdown_metrics(&host_val);
     }
@@ -2377,7 +2327,7 @@ mod tests {
             assert_eq!(
                 scan(ms),
                 [format!(
-                    "xsim-gpud watchdog slow op=OP_PRESENT_IOSURFACE(21) scope=42 process_ref=17 elapsed_ms={ms}"
+                    "xsim-gpud watchdog slow op=OP_PRESENT_IOSURFACE(21) scope=42 process_ref=17 elapsed_ms={ms} phase=dispatch lock=none holder=none"
                 )]
             );
             assert_eq!(scan(ms), Vec::<String>::new());
@@ -2423,17 +2373,70 @@ mod tests {
         );
         assert_eq!(
             scan(4),
-            ["xsim-gpud watchdog slow op=OP_PING(0) scope=9 process_ref=17 elapsed_ms=2"]
+            [
+                "xsim-gpud watchdog slow op=OP_PING(0) scope=9 process_ref=17 elapsed_ms=2 phase=dispatch lock=none holder=none"
+            ]
         );
         drop(reused);
         assert_eq!(
             scan(5),
             [
-                "xsim-gpud watchdog slow op=OP_SUBMIT_COMMAND_BUFFER(16) scope=7 process_ref=17 elapsed_ms=5"
+                "xsim-gpud watchdog slow op=OP_SUBMIT_COMMAND_BUFFER(16) scope=7 process_ref=17 elapsed_ms=5 phase=dispatch lock=none holder=none"
             ]
         );
         drop(second);
         assert_eq!(scan(60_005), Vec::<String>::new());
+    }
+
+    #[test]
+    fn watchdog_attributes_a_waiter_to_the_process_lock_holder() {
+        let ops = InFlightOps::default();
+        let start = Instant::now();
+        let owner = ops.track(
+            WatchKey::Socket(4),
+            WatchOp::Rpc(OP_SUBMIT_COMMAND_BUFFER),
+            7,
+            17,
+            start,
+        );
+        let waiter = ops.track(
+            WatchKey::Socket(5),
+            WatchOp::Rpc(OP_DELETE_OBJECT),
+            7,
+            17,
+            start,
+        );
+        let lock = Mutex::new(());
+        let target = LockTarget::Process(17);
+        thread::scope(|scope| {
+            owner.dispatch(|| {
+                let _held = tracked_lock(&lock, target);
+                let _phase = phase("wait");
+                scope.spawn(|| waiter.dispatch(|| drop(tracked_lock(&lock, target))));
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while waiter.context.lock().unwrap().waiting != Some(target) {
+                    assert!(Instant::now() < deadline);
+                    thread::yield_now();
+                }
+                let lines = ops.state.lock().unwrap().scan(
+                    WATCHDOG_THRESHOLD,
+                    WATCHDOG_MILESTONES_MS,
+                    start + WATCHDOG_THRESHOLD,
+                );
+                let line = lines
+                    .iter()
+                    .find(|line| line.contains("op=OP_DELETE_OBJECT"))
+                    .unwrap();
+                assert!(
+                    line.contains(
+                        "process_ref=17 elapsed_ms=2000 phase=proc_lock lock=process(17)"
+                    )
+                );
+                assert!(
+                    line.contains("holder=OP_SUBMIT_COMMAND_BUFFER(16) process_ref=17 phase=wait")
+                );
+            });
+        });
     }
 
     #[test]
@@ -2450,7 +2453,7 @@ mod tests {
             assert_eq!(
                 state.scan(WATCHDOG_THRESHOLD, WATCHDOG_MILESTONES_MS, now),
                 [
-                    "xsim-gpud watchdog slow op=DISPLAY_PUBLISH(21) scope=8 process_ref=123 elapsed_ms=2000"
+                    "xsim-gpud watchdog slow op=DISPLAY_PUBLISH(21) scope=8 process_ref=123 elapsed_ms=2000 phase=publish lock=none holder=none"
                 ]
             );
         }
@@ -2465,7 +2468,7 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let (host, mut client, worker) = spawn_test_server();
-        let ops = host.lock().unwrap().displays_handle().watchdog();
+        let ops = host.displays_handle().watchdog();
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -2499,7 +2502,7 @@ mod tests {
             assert_eq!(
                 state.scan(WATCHDOG_THRESHOLD, WATCHDOG_MILESTONES_MS, now),
                 [format!(
-                    "xsim-gpud watchdog slow op=OP_SYNC_BUFFER(15) scope=0 process_ref={pref} elapsed_ms=2000"
+                    "xsim-gpud watchdog slow op=OP_SYNC_BUFFER(15) scope=0 process_ref={pref} elapsed_ms=2000 phase=response lock=none holder=none"
                 )]
             );
         }
@@ -2509,13 +2512,7 @@ mod tests {
         );
         worker.join().unwrap();
         assert!(ops.state.lock().unwrap().active.is_empty());
-        assert!(
-            Arc::try_unwrap(host)
-                .unwrap()
-                .into_inner()
-                .unwrap()
-                .shutdown()
-        );
+        assert!(Arc::try_unwrap(host).unwrap().shutdown());
     }
 
     #[test]
@@ -2536,12 +2533,7 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let host = open_single_client_quota_host();
-        let queue = host
-            .lock()
-            .unwrap()
-            .test_device()
-            .new_command_queue(4)
-            .unwrap();
+        let queue = host.test_device().new_command_queue(4).unwrap();
         let cb = queue.command_buffer().unwrap();
         let (resume, gate) = std::sync::mpsc::channel();
         cb.add_scheduled_handler(move |_| {
@@ -2549,7 +2541,7 @@ mod tests {
         })
         .unwrap();
         cb.commit().unwrap();
-        let pool = host.lock().unwrap().sampler_indices_handle();
+        let pool = host.sampler_indices_handle();
         let sampler = pool.lock().unwrap().alloc().unwrap();
         let releases = DeferredReleases {
             sampler_indices: vec![sampler],
@@ -2563,7 +2555,7 @@ mod tests {
         worker.join().unwrap();
         assert!(pool.lock().unwrap().free.is_empty());
         drop((pool, queue));
-        assert!(host.into_inner().unwrap().shutdown());
+        assert!(host.shutdown());
     }
 
     #[test]
@@ -2572,7 +2564,7 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let host = open_single_client_quota_host();
-        let pool = host.lock().unwrap().sampler_indices_handle();
+        let pool = host.sampler_indices_handle();
         let sampler = pool.lock().unwrap().alloc().unwrap();
         let releases = DeferredReleases {
             sampler_indices: vec![sampler],
@@ -2582,13 +2574,7 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(pool.lock().unwrap().free, [sampler]);
         drop(pool);
-        assert!(
-            Arc::try_unwrap(host)
-                .unwrap()
-                .into_inner()
-                .unwrap()
-                .shutdown()
-        );
+        assert!(Arc::try_unwrap(host).unwrap().shutdown());
     }
 
     #[cfg(target_os = "linux")]
@@ -2625,11 +2611,11 @@ mod tests {
         (resp, payload)
     }
 
-    fn spawn_test_server() -> (Arc<Mutex<VulkanHost>>, UnixStream, JoinHandle<()>) {
-        let host = Arc::new(Mutex::new(
+    fn spawn_test_server() -> (Arc<VulkanHost>, UnixStream, JoinHandle<()>) {
+        let host = Arc::new(
             VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None)
                 .expect("VulkanHost::open"),
-        ));
+        );
         let handles = ServerHandles::from_host(Arc::clone(&host));
         let shutdown = Arc::new(AtomicBool::new(false));
         let (mut server_stream, client_stream) = UnixStream::pair().expect("pair");
@@ -2703,10 +2689,10 @@ mod tests {
         assert_eq!(rel.status, 0);
         drop(client_stream);
         worker.join().expect("join");
-        let Ok(host_mutex) = Arc::try_unwrap(host) else {
+        let Ok(host_val) = Arc::try_unwrap(host) else {
             panic!("arc still referenced");
         };
-        assert!(host_mutex.into_inner().unwrap().shutdown());
+        assert!(host_val.shutdown());
     }
 
     fn make_bgra_tex_desc() -> [u8; 32] {
@@ -2745,6 +2731,79 @@ mod tests {
             &build_test_blit_copy_tex_to_buf_cmd(tex_ref, buf_ref, [4, 4, 1], 0, 16, 64),
         );
         pack_test_segments(&[seg0, seg1])
+    }
+
+    #[test]
+    fn ipc_process_lock_does_not_block_another_clients_render_and_delete() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (host, mut stream, worker) = spawn_test_server();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let a = host.new_process_with_scope(11).unwrap();
+        let handle = host.process(a).unwrap();
+        let held = handle.lock().unwrap();
+        // This client runs on the socket worker. A stays locked for every RPC,
+        // including deletion of the last holder of a shared texture.
+        let b = u64::from(rpc_u32(&mut stream, OP_NEW_PROCESS, 0, [12, 0, 0], 0, &[]));
+        let queue = rpc_u32(&mut stream, OP_NEW_COMMAND_QUEUE, b, [64, 0, 0], 0, &[]);
+        let buffer = rpc_u32(&mut stream, OP_NEW_BUFFER, b, [64, 0, 0], 0, &[]);
+        let new_texture = |stream: &mut UnixStream, surface| {
+            rpc_u32(
+                stream,
+                OP_NEW_TEXTURE,
+                b,
+                [0, 1, surface],
+                FLAG_INLINE_BYTES,
+                &make_bgra_tex_desc(),
+            )
+        };
+        let texture = new_texture(&mut stream, 42);
+        let payload = build_clear_and_blit_payload(texture, buffer);
+        let result = rpc_u32(
+            &mut stream,
+            OP_SUBMIT_COMMAND_BUFFER,
+            b,
+            [u64::from(queue), 1, 2],
+            FLAG_INLINE_BYTES,
+            &payload,
+        );
+        assert_eq!(result, 4);
+        let (response, pixels) = rpc_call(
+            &mut stream,
+            OP_SYNC_BUFFER,
+            b,
+            [u64::from(buffer), 1, 64],
+            0,
+            &[],
+        );
+        assert_eq!(response.status, 0);
+        assert_eq!(&pixels[..4], &[0x33, 0x22, 0x11, 0xff]);
+        let clean = new_texture(&mut stream, 43);
+        for (kind, id) in [(1000, buffer), (1001, texture), (1001, clean)] {
+            assert_eq!(
+                rpc_u32(
+                    &mut stream,
+                    OP_DELETE_OBJECT,
+                    b,
+                    [kind, u64::from(id), 0],
+                    0,
+                    &[]
+                ),
+                1
+            );
+        }
+        assert_eq!(
+            rpc_u32(&mut stream, OP_RELEASE_PROCESS, b, [0; 3], 0, &[]),
+            1
+        );
+        drop(held);
+        assert!(host.release_process(a));
+        drop(stream);
+        worker.join().unwrap();
+        assert!(Arc::try_unwrap(host).unwrap().shutdown());
     }
 
     #[test]
@@ -2808,10 +2867,10 @@ mod tests {
         assert_eq!(rel.status, 0);
         drop(client_stream);
         worker.join().expect("join");
-        let Ok(host_mutex) = Arc::try_unwrap(host) else {
+        let Ok(host_val) = Arc::try_unwrap(host) else {
             panic!("arc still referenced");
         };
-        assert!(host_mutex.into_inner().unwrap().shutdown());
+        assert!(host_val.shutdown());
     }
 
     #[test]
@@ -2880,10 +2939,10 @@ mod tests {
         );
         drop(stream);
         worker.join().expect("join");
-        let Ok(host_mutex) = Arc::try_unwrap(host) else {
+        let Ok(host_val) = Arc::try_unwrap(host) else {
             panic!("arc still referenced");
         };
-        assert!(host_mutex.into_inner().unwrap().shutdown());
+        assert!(host_val.shutdown());
     }
 
     fn build_test_render_pipeline_cpl(vert_ref: u32, frag_ref: u32) -> Vec<u8> {
@@ -3021,10 +3080,10 @@ mod tests {
         );
         drop(stream);
         worker.join().expect("join");
-        let Ok(host_mutex) = Arc::try_unwrap(host) else {
+        let Ok(host_val) = Arc::try_unwrap(host) else {
             panic!("arc still referenced")
         };
-        assert!(host_mutex.into_inner().unwrap().shutdown());
+        assert!(host_val.shutdown());
     }
 
     fn build_test_tex_region_cmd(op: u32, tex_ref: u32, bpi: u64) -> Vec<u8> {
@@ -3117,14 +3176,14 @@ mod tests {
         );
         drop(stream);
         worker.join().expect("join");
-        let Ok(host_mutex) = Arc::try_unwrap(host) else {
+        let Ok(host_val) = Arc::try_unwrap(host) else {
             panic!("arc still referenced")
         };
-        assert!(host_mutex.into_inner().unwrap().shutdown());
+        assert!(host_val.shutdown());
     }
 
     fn connect_client(
-        host: &Arc<Mutex<VulkanHost>>,
+        host: &Arc<VulkanHost>,
         shutdown: &Arc<AtomicBool>,
     ) -> (UnixStream, JoinHandle<()>) {
         let handles = ServerHandles::from_host(Arc::clone(host));
@@ -3137,13 +3196,13 @@ mod tests {
         (client_stream, worker)
     }
 
-    fn open_single_client_quota_host() -> Arc<Mutex<VulkanHost>> {
+    fn open_single_client_quota_host() -> Arc<VulkanHost> {
         let quota = crate::config::ClientQuotaConfig {
             clients: 1,
             buffers_per_client: 1,
             ..crate::config::ClientQuotaConfig::default()
         };
-        Arc::new(Mutex::new(
+        Arc::new(
             VulkanHost::open_for_uuid(
                 None,
                 BackendPreference::Lavapipe,
@@ -3155,7 +3214,7 @@ mod tests {
                 false,
             )
             .expect("open_for_uuid"),
-        ))
+        )
     }
 
     #[test]
@@ -3218,7 +3277,7 @@ mod tests {
         let Ok(hm) = Arc::try_unwrap(host) else {
             panic!("arc held")
         };
-        assert!(hm.into_inner().unwrap().shutdown());
+        assert!(hm.shutdown());
     }
 
     fn build_present_payload52(display_id: u32) -> Vec<u8> {
@@ -3310,13 +3369,7 @@ mod tests {
         assert_eq!((g3.status, g3.value0, g0.status, g0.value0), (0, 1, 0, 0));
         drop(stream);
         worker.join().expect("join");
-        assert!(
-            Arc::try_unwrap(host)
-                .unwrap()
-                .into_inner()
-                .unwrap()
-                .shutdown()
-        );
+        assert!(Arc::try_unwrap(host).unwrap().shutdown());
     }
 
     fn bind_test_device_endpoint(ctrl: &mut UnixStream, scope: u64, dir: &Path) {
@@ -3399,7 +3452,7 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let (host, mut ctrl_stream, ctrl_worker) = spawn_test_server();
-        let ops = host.lock().unwrap().displays_handle().watchdog();
+        let ops = host.displays_handle().watchdog();
         let watchdog = ops.spawn_watchdog(WATCHDOG_TICK).unwrap();
         let root = PathBuf::from(format!("/tmp/xsim-gpud-ep-{}", now_wall_us()));
         let (dir1, dir2) = (root.join("dev1"), root.join("dev2"));
@@ -3444,13 +3497,7 @@ mod tests {
         ops.stop_watchdog(watchdog).unwrap();
         assert_eq!(ops.next_publish_id.load(Ordering::Relaxed), 3);
         assert!(ops.state.lock().unwrap().active.is_empty());
-        assert!(
-            Arc::try_unwrap(host)
-                .unwrap()
-                .into_inner()
-                .unwrap()
-                .shutdown()
-        );
+        assert!(Arc::try_unwrap(host).unwrap().shutdown());
         drop(fs::remove_dir_all(&root));
     }
 
@@ -3517,13 +3564,7 @@ mod tests {
 
         drop(ctrl_stream);
         ctrl_worker.join().expect("join ctrl");
-        assert!(
-            Arc::try_unwrap(host)
-                .unwrap()
-                .into_inner()
-                .unwrap()
-                .shutdown()
-        );
+        assert!(Arc::try_unwrap(host).unwrap().shutdown());
         drop(fs::remove_dir_all(&root));
     }
 
@@ -3532,10 +3573,10 @@ mod tests {
         let _guard = LIVE_VULKAN_LOCK
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let host = Arc::new(Mutex::new(
+        let host = Arc::new(
             VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None)
                 .expect("VulkanHost::open"),
-        ));
+        );
         let handles = ServerHandles::from_host(Arc::clone(&host));
         let req = MvhReq {
             magic: MVH_MAGIC,
@@ -3564,12 +3605,6 @@ mod tests {
         let err = dispatch_bind_device_endpoint(&handles, &bind_req, b"/tmp/a.sock\n").unwrap_err();
         assert!(err.contains("vulkan device lost"), "unexpected err: {err}");
         drop(handles);
-        assert!(
-            Arc::try_unwrap(host)
-                .unwrap()
-                .into_inner()
-                .unwrap()
-                .shutdown()
-        );
+        assert!(Arc::try_unwrap(host).unwrap().shutdown());
     }
 }

@@ -230,7 +230,9 @@ fn make_raw_texture_desc(
 }
 
 fn buffer_bytes(host: &VulkanHost, pref: u64, buf_ref: u32) -> Option<Vec<u8>> {
-    let hosted = host.processes.get(&pref)?.buffers.get(&buf_ref)?;
+    let handle = host.process(pref).ok()?;
+    let proc = handle.lock().ok()?;
+    let hosted = proc.buffers.get(&buf_ref)?;
     let ptr = hosted.buffer.contents()?;
     let len = usize::try_from(hosted.buffer.length()).ok()?;
     // SAFETY: `ptr` points to `len` host-mapped bytes of the Shared buffer.
@@ -289,7 +291,7 @@ fn live_lavapipe_full_lifecycle() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None)
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None)
         .expect("VulkanHost::open lavapipe");
     assert_eq!(host.device_summary().backend, VulkanBackend::LavapipeMemfd);
 
@@ -347,7 +349,7 @@ fn live_lavapipe_pipelined_async_submit_bounds_and_get_bytes_drain() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host = VulkanHost::open(None, BackendPreference::Lavapipe, 2, None, None)
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 2, None, None)
         .expect("VulkanHost::open");
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
@@ -374,14 +376,17 @@ fn live_lavapipe_pipelined_async_submit_bounds_and_get_bytes_drain() {
             .expect("pipelined submit");
         assert_eq!(res.status, 4);
         assert_eq!(res.sync_out_us, 0);
-        assert!(host.processes[&pref].in_flight.len() <= 2);
+        assert!(host.process(pref).unwrap().lock().unwrap().in_flight.len() <= 2);
     }
 
     let get_cmd = build_texture_region_cmd(5, tex_ref, [0; 3], [4, 4, 1], (0, 0), (16, 0), &[]);
     let (_, pixels) = host
         .get_bytes(pref, &get_cmd, 64)
         .expect("get_bytes drains queue");
-    assert_eq!(host.processes[&pref].in_flight.len(), 0);
+    assert_eq!(
+        host.process(pref).unwrap().lock().unwrap().in_flight.len(),
+        0
+    );
     // BGRA8Unorm: byte[2] = red = 50 (step 5)
     assert_eq!(&pixels[0..4], &[128, 64, 50, 255]);
     assert!(host.release_process(pref));
@@ -406,8 +411,7 @@ fn live_lavapipe_render_view_ex_and_fences() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
 
@@ -458,8 +462,7 @@ fn live_lavapipe_view_ex_and_fences() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
 
@@ -1012,8 +1015,7 @@ fn live_lavapipe_compute_air_shader_dispatch() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
     let (fn_ref, fn_name, fn_stage) = host
@@ -1138,7 +1140,7 @@ fn live_lavapipe_present_iosurface_suppresses_readback_and_publishes_shm_ring() 
     let display_sock = tmp_dir.join("display.sock");
     let listener = UnixListener::bind(&display_sock).expect("bind display.sock");
 
-    let mut host = VulkanHost::open(
+    let host = VulkanHost::open(
         None,
         BackendPreference::Lavapipe,
         4,
@@ -1210,7 +1212,7 @@ fn live_hardware_dmabuf_export_returns_fd_when_available() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let Ok(mut host) = VulkanHost::open(None, BackendPreference::Hardware, 4, None, None) else {
+    let Ok(host) = VulkanHost::open(None, BackendPreference::Hardware, 4, None, None) else {
         return;
     };
     let pref = host.new_process();
@@ -1249,8 +1251,7 @@ fn live_lavapipe_lock_split_pipeline_and_present() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let display = host.display_handle();
     let surfaces = host.surfaces_handle();
     let pref = host.new_process();
@@ -1315,8 +1316,7 @@ fn live_lavapipe_lock_free_surface_delete_and_detach() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let surfaces = host.surfaces_handle();
     let pref = host.new_process();
     let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
@@ -1348,8 +1348,7 @@ fn live_lavapipe_lock_free_surface_delete_and_detach() {
         .prepare_delete_object(pref, 1001, u64::from(tex_ref))
         .expect("prepare delete tex");
     VulkanHost::drain_cbs(&plan.cbs_to_drain).expect("drain cbs");
-    let pending = host.apply_deferred_releases_locked(plan.deferred);
-    VulkanHost::drain_deferred_pipelines_unlocked(&plan.sampler_indices, pending);
+    host.apply_deferred_releases_sync(plan.deferred);
     assert!(plan.removed);
     assert!(
         surfaces
@@ -1373,8 +1372,7 @@ fn live_lavapipe_lock_split_transfers() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
     let (tex_ref, _, _, _) = host.new_texture(pref, &tex_raw, true, 0).expect("tex");
@@ -1385,7 +1383,11 @@ fn live_lavapipe_lock_split_transfers() {
         .expect("buf");
 
     let (cbs_in, sync_buf, def_in) = host
-        .prepare_sync_buffer(pref, buf_ref, true)
+        .prepare_sync_buffer(
+            &mut host.process(pref).unwrap().lock().unwrap(),
+            buf_ref,
+            true,
+        )
         .expect("prep sync");
     host.apply_deferred_releases_sync(def_in);
     assert_eq!(
@@ -1394,7 +1396,11 @@ fn live_lavapipe_lock_split_transfers() {
         4
     );
     let (cbs_out, sync_buf_out, def_out) = host
-        .prepare_sync_buffer(pref, buf_ref, false)
+        .prepare_sync_buffer(
+            &mut host.process(pref).unwrap().lock().unwrap(),
+            buf_ref,
+            false,
+        )
         .expect("prep out");
     host.apply_deferred_releases_sync(def_out);
     let out_bytes =
@@ -1411,7 +1417,11 @@ fn live_lavapipe_lock_split_transfers() {
         .expect("submit");
     let get_cmd = build_texture_region_cmd(5, tex_ref, [0; 3], [4, 4, 1], (0, 0), (16, 0), &[]);
     let prep_get = host
-        .prepare_get_bytes(pref, &get_cmd, 64)
+        .prepare_get_bytes(
+            &mut host.process(pref).unwrap().lock().unwrap(),
+            &get_cmd,
+            64,
+        )
         .expect("prep get_bytes");
     let (_, pixels) = VulkanHost::finish_get_bytes(&prep_get).expect("finish get_bytes");
     assert_eq!(&pixels[0..4], &[255, 128, 0, 255]);
@@ -1424,8 +1434,7 @@ fn live_lavapipe_shared_iosurface_cross_process_visibility_and_refcount() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let proc_a = host.new_process();
     let proc_b = host.new_process();
     let tex_raw = make_raw_texture_desc(2, 0x07, 80, 2, 2, 1, 0);
@@ -1475,9 +1484,8 @@ fn live_lavapipe_async_pipeline_finisher_draws_without_error() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open_with_trace(None, BackendPreference::Lavapipe, 4, None, None, true)
-            .expect("open");
+    let host = VulkanHost::open_with_trace(None, BackendPreference::Lavapipe, 4, None, None, true)
+        .expect("open");
     let finisher = host.finisher_handle();
     let proc_ref = host.new_process();
     let parsed = VulkanHost::parse_function_ir(TEST_COMPUTE_WRITE_TAG_AIR).expect("parse IR");
@@ -1504,8 +1512,7 @@ fn live_lavapipe_shared_iosurface_lazy_readback() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let surfaces = host.surfaces_handle();
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
@@ -1563,8 +1570,7 @@ fn live_lavapipe_shared_iosurface_lazy_readback_after_texture_delete() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let surfaces = host.surfaces_handle();
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
@@ -1597,7 +1603,7 @@ fn live_lavapipe_shared_iosurface_lazy_readback_after_texture_delete() {
         assert!(reg.has_entry(5151));
         assert!(reg.is_gpu_dirty(5151));
     }
-    assert!(!host.texture_indices.free.contains(&idx));
+    assert!(!host.texture_indices.lock().unwrap().free.contains(&idx));
 
     let mut prep_rb = host
         .prepare_readback_iosurface(5151, 64, 16)
@@ -1613,9 +1619,9 @@ fn live_lavapipe_shared_iosurface_lazy_readback_after_texture_delete() {
         assert!(!reg.is_gpu_dirty(5151));
     }
 
-    let pending = host.apply_deferred_releases_locked(std::mem::take(&mut prep_rb.deferred));
+    let pending = host.release_completed_resources(std::mem::take(&mut prep_rb.deferred));
     VulkanHost::drain_deferred_pipelines_unlocked(&host.sampler_indices_handle(), pending);
-    assert!(host.texture_indices.free.contains(&idx));
+    assert!(host.texture_indices.lock().unwrap().free.contains(&idx));
 
     drop(surfaces);
     assert!(host.release_process(pref));
@@ -1627,8 +1633,7 @@ fn live_lavapipe_shared_iosurface_lazy_readback_after_process_release() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let surfaces = host.surfaces_handle();
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
@@ -1658,7 +1663,7 @@ fn live_lavapipe_shared_iosurface_lazy_readback_after_process_release() {
         assert!(reg.has_entry(5152));
         assert!(reg.is_gpu_dirty(5152));
     }
-    assert!(!host.texture_indices.free.contains(&idx));
+    assert!(!host.texture_indices.lock().unwrap().free.contains(&idx));
 
     let mut prep_rb = host
         .prepare_readback_iosurface(5152, 64, 16)
@@ -1674,9 +1679,9 @@ fn live_lavapipe_shared_iosurface_lazy_readback_after_process_release() {
         assert!(!reg.is_gpu_dirty(5152));
     }
 
-    let pending = host.apply_deferred_releases_locked(std::mem::take(&mut prep_rb.deferred));
+    let pending = host.release_completed_resources(std::mem::take(&mut prep_rb.deferred));
     VulkanHost::drain_deferred_pipelines_unlocked(&host.sampler_indices_handle(), pending);
-    assert!(host.texture_indices.free.contains(&idx));
+    assert!(host.texture_indices.lock().unwrap().free.contains(&idx));
 
     drop(surfaces);
     assert!(host.shutdown());
@@ -1687,8 +1692,7 @@ fn live_lavapipe_batch_buffer_sync() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
 
     let (b1, _) = host.new_buffer(pref, 16, 0, 0, None, &[]).expect("b1");
@@ -1702,7 +1706,7 @@ fn live_lavapipe_batch_buffer_sync() {
     batch_pay.extend_from_slice(&3u32.to_le_bytes());
     batch_pay.extend_from_slice(&[9, 8, 7]);
     let (cbs, entries, def_batch) = host
-        .prepare_sync_buffers_batch(pref, &batch_pay)
+        .prepare_sync_buffers_batch(&mut host.process(pref).unwrap().lock().unwrap(), &batch_pay)
         .expect("prepare batch");
     host.apply_deferred_releases_sync(def_batch);
     let (total_bytes, count) =
@@ -1717,17 +1721,21 @@ fn live_lavapipe_batch_buffer_sync() {
         &[9, 8, 7]
     );
     assert!(
-        host.prepare_sync_buffers_batch(pref, &[1, 0, 0, 0, 99, 0, 0, 0])
-            .is_err()
+        host.prepare_sync_buffers_batch(
+            &mut host.process(pref).unwrap().lock().unwrap(),
+            &[1, 0, 0, 0, 99, 0, 0, 0]
+        )
+        .is_err()
     );
 
     assert!(host.release_process(pref));
     assert!(host.shutdown());
 }
 
-fn verify_selective_buffer_drain(host: &mut VulkanHost, pref: u64, queue_ref: u32, bufs: [u32; 4]) {
+fn verify_selective_buffer_drain(host: &VulkanHost, pref: u64, queue_ref: u32, bufs: [u32; 4]) {
     let [b_read, b_write, b_disjoint, b_unused] = bufs;
-    let proc = host.processes.get_mut(&pref).expect("proc");
+    let handle = host.process(pref).unwrap();
+    let proc = &mut *handle.lock().unwrap();
     let queue = proc.queues.get(&queue_ref).expect("queue");
     for (touched, written) in [
         (vec![b_read], vec![]),
@@ -1772,8 +1780,7 @@ fn live_lavapipe_selective_in_flight_drains_only_conflicting_buffers() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
     let (b_read, _) = host.new_buffer(pref, 64, 0, 0, None, &[]).expect("b_read");
@@ -1785,14 +1792,18 @@ fn live_lavapipe_selective_in_flight_drains_only_conflicting_buffers() {
         .new_buffer(pref, 64, 0, 0, None, &[])
         .expect("b_unused");
     verify_selective_buffer_drain(
-        &mut host,
+        &host,
         pref,
         queue_ref,
         [b_read, b_write, b_disjoint, b_unused],
     );
 
     let (cbs_in, buf_in, _) = host
-        .prepare_sync_buffer(pref, b_read, true)
+        .prepare_sync_buffer(
+            &mut host.process(pref).unwrap().lock().unwrap(),
+            b_read,
+            true,
+        )
         .expect("sync in");
     VulkanHost::finish_sync_buffer_in(&cbs_in, &buf_in, b_read, 0, &[1, 2, 3, 4])
         .expect("finish in");
@@ -1804,7 +1815,7 @@ fn live_lavapipe_selective_in_flight_drains_only_conflicting_buffers() {
     ]
     .concat();
     let (cbs_batch, entries, _) = host
-        .prepare_sync_buffers_batch(pref, &batch)
+        .prepare_sync_buffers_batch(&mut host.process(pref).unwrap().lock().unwrap(), &batch)
         .expect("batch");
     let (total_bytes, count) =
         VulkanHost::finish_sync_buffers_batch(&cbs_batch, &entries).expect("finish batch");
@@ -1838,7 +1849,7 @@ fn build_test_solid_render_pipeline_cpl(vert_ref: u32, frag_ref: u32) -> Vec<u8>
     cpl
 }
 
-fn setup_test_solid_render_pipeline(host: &mut VulkanHost, pref: u64) -> u32 {
+fn setup_test_solid_render_pipeline(host: &VulkanHost, pref: u64) -> u32 {
     let vs = VulkanHost::parse_function_ir(TEST_SOLID_VERTEX_AIR).expect("parse vs");
     let fs = VulkanHost::parse_function_ir(TEST_SOLID_FRAGMENT_AIR).expect("parse fs");
     let (vref, _, _) = host.insert_parsed_function(pref, vs).expect("insert vs");
@@ -1856,11 +1867,10 @@ fn live_lavapipe_visibility_buffer_written_only_when_enabled_with_draw() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
-    let pipe_ref = setup_test_solid_render_pipeline(&mut host, pref);
+    let pipe_ref = setup_test_solid_render_pipeline(&host, pref);
     let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
     let (tex_ref, _, _, _) = host.new_texture(pref, &tex_raw, false, 0).expect("tex");
     let (vis_ref, _) = host
@@ -1913,8 +1923,7 @@ fn live_lavapipe_shmem_dirty_hash_skip_and_async_writeback() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
     let (fn_ref, _, _) = host
@@ -1943,13 +1952,20 @@ fn live_lavapipe_shmem_dirty_hash_skip_and_async_writeback() {
     assert_eq!(res.gpu_written_buffers, vec![out_ref]);
 
     let (pending, _, def_out) = host
-        .prepare_sync_buffer(pref, out_ref, false)
+        .prepare_sync_buffer(
+            &mut host.process(pref).unwrap().lock().unwrap(),
+            out_ref,
+            false,
+        )
         .expect("prep out");
     host.apply_deferred_releases_sync(def_out);
     VulkanHost::drain_cbs(&pending).expect("drain");
     assert_eq!(
-        host.finish_sync_buffer_to_shmem(pref, out_ref)
-            .expect("sync to shmem"),
+        VulkanHost::finish_sync_buffer_to_shmem(
+            &mut host.process(pref).unwrap().lock().unwrap(),
+            out_ref
+        )
+        .expect("sync to shmem"),
         64
     );
 
@@ -1966,15 +1982,15 @@ fn live_lavapipe_selective_in_flight_drains_only_matching_texture() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
     let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
     let (t_a, _, _, _) = host.new_texture(pref, &tex_raw, false, 0).expect("t_a");
     let (t_b, _, _, _) = host.new_texture(pref, &tex_raw, false, 0).expect("t_b");
     {
-        let proc = host.processes.get_mut(&pref).expect("proc");
+        let handle = host.process(pref).unwrap();
+        let proc = &mut *handle.lock().unwrap();
         let queue = proc.queues.get(&queue_ref).expect("queue");
         for touched_tex in [vec![t_a], vec![t_b]] {
             let cb = queue.command_buffer().expect("cb");
@@ -2024,8 +2040,8 @@ fn refused_wait_holds_deferred_resources_until_a_successful_retry() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).unwrap();
-    let texture = host.texture_indices.alloc().unwrap();
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).unwrap();
+    let texture = host.texture_indices.lock().unwrap().alloc().unwrap();
     let sampler = host.sampler_indices.lock().unwrap().alloc().unwrap();
     let device = host.test_device();
     let block = device.take_block(MemoryClass::Shared, 4096).unwrap();
@@ -2038,7 +2054,7 @@ fn refused_wait_holds_deferred_resources_until_a_successful_retry() {
     };
     let queue = device.new_command_queue(4).unwrap();
     let cb = queue.command_buffer().unwrap();
-    let host = Arc::new(Mutex::new(host));
+    let host = Arc::new(host);
     // A successful intermediate wait leaves ownership with the next locked step.
     crate::server::check_drain(&host, &mut deferred, &[]).unwrap();
     assert_eq!(deferred.texture_indices, [texture]);
@@ -2065,8 +2081,8 @@ fn refused_wait_holds_deferred_resources_until_a_successful_retry() {
     assert!(result.unwrap_err().contains("wait_until_completed failed"));
     assert!(transferred);
     {
-        let guard = host.lock().unwrap();
-        assert!(guard.texture_indices.free.is_empty());
+        let guard = &host;
+        assert!(guard.texture_indices.lock().unwrap().free.is_empty());
         assert!(guard.sampler_indices.lock().unwrap().free.is_empty());
     }
     resume.send(()).unwrap();
@@ -2074,16 +2090,16 @@ fn refused_wait_holds_deferred_resources_until_a_successful_retry() {
     let deadline = Instant::now() + timeout;
     // The retry holds only a weak reference until its wait completes.
     let released = || {
-        let guard = host.lock().unwrap();
-        guard.texture_indices.free == [texture]
+        let guard = &host;
+        guard.texture_indices.lock().unwrap().free == [texture]
             && guard.sampler_indices.lock().unwrap().free == [sampler]
     };
     while !released() || Arc::strong_count(&host) != 1 {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
-    let host = Arc::into_inner(host).unwrap().into_inner().unwrap();
-    assert_eq!(host.texture_indices.free, [texture]);
+    let host = Arc::into_inner(host).unwrap();
+    assert_eq!(host.texture_indices.lock().unwrap().free, [texture]);
     assert_eq!(host.sampler_indices.lock().unwrap().free, [sampler]);
     drop((cb, queue));
     assert!(host.shutdown());
@@ -2094,14 +2110,14 @@ fn live_lavapipe_deferred_delete_texture_reclaims_index_only_after_drain() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
     let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
     let (tex_ref, _, _, _) = host.new_texture(pref, &tex_raw, false, 0).expect("tex");
     let idx = {
-        let proc = host.processes.get_mut(&pref).expect("proc");
+        let handle = host.process(pref).unwrap();
+        let proc = &mut *handle.lock().unwrap();
         let idx = proc
             .textures
             .get(&tex_ref)
@@ -2132,20 +2148,16 @@ fn live_lavapipe_deferred_delete_texture_reclaims_index_only_after_drain() {
     assert!(plan.removed);
     assert!(plan.cbs_to_drain.is_empty());
     assert!(plan.deferred.is_empty());
-    assert!(!host.texture_indices.free.contains(&idx));
-    let (cbs, def) = host
-        .processes
-        .get_mut(&pref)
-        .expect("proc")
-        .take_in_flight();
+    assert!(!host.texture_indices.lock().unwrap().free.contains(&idx));
+    let (cbs, def) = host.process(pref).unwrap().lock().unwrap().take_in_flight();
     assert_eq!(cbs.len(), 1);
     assert_eq!(def.texture_indices, vec![idx]);
     for cb in &cbs {
         cb.commit().expect("commit");
     }
     VulkanHost::drain_cbs(&cbs).expect("drain cbs");
-    assert!(host.apply_deferred_releases_locked(def).is_empty());
-    assert!(host.texture_indices.free.contains(&idx));
+    assert!(host.release_completed_resources(def).is_empty());
+    assert!(host.texture_indices.lock().unwrap().free.contains(&idx));
     assert!(host.release_process(pref));
     assert!(host.shutdown());
 }
@@ -2240,9 +2252,9 @@ fn live_lavapipe_renames_read_only_dirty_buffer_and_stalls_written_buffer() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
+    let handle = host.process(pref).unwrap();
     let queue_ref = host.new_command_queue(pref, 64).expect("queue");
     let source_fd = crate::protocol::create_memfd_with_bytes("shm-ro", &[1u8; 64], 4096);
     let target_fd = crate::protocol::create_memfd_with_bytes("shm-rw", &[2u8; 64], 4096);
@@ -2253,7 +2265,7 @@ fn live_lavapipe_renames_read_only_dirty_buffer_and_stalls_written_buffer() {
         .new_buffer(pref, 64, 0, 4096, Some(target_fd), &[])
         .expect("rw");
     {
-        let proc = host.processes.get_mut(&pref).expect("proc");
+        let proc = &mut *handle.lock().unwrap();
         push_test_in_flight_buffers(
             proc,
             queue_ref,
@@ -2269,12 +2281,12 @@ fn live_lavapipe_renames_read_only_dirty_buffer_and_stalls_written_buffer() {
         shmem.as_mut_slice()[0] = 99;
     }
     let prep_ro = host
-        .prepare_submit(pref, Some(&[readonly_buf]), 0, &[])
+        .prepare_submit(&mut handle.lock().unwrap(), Some(&[readonly_buf]), 0, &[])
         .expect("prepare ro");
     assert!(prep_ro.pending_cbs.is_empty());
     assert_eq!(prep_ro.dirty_shmem.len(), 1);
     {
-        let proc = host.processes.get_mut(&pref).expect("proc");
+        let proc = &mut *handle.lock().unwrap();
         let front = proc.in_flight.front().expect("front");
         assert_eq!(front.deferred_buffers.len(), 1);
         assert!(!front.touched_buffers.contains(&readonly_buf));
@@ -2291,7 +2303,7 @@ fn live_lavapipe_renames_read_only_dirty_buffer_and_stalls_written_buffer() {
         push_test_in_flight_buffers(proc, queue_ref, vec![written_buf], vec![written_buf], false);
     }
     let prep_wt = host
-        .prepare_submit(pref, Some(&[written_buf]), 0, &[])
+        .prepare_submit(&mut handle.lock().unwrap(), Some(&[written_buf]), 0, &[])
         .expect("prepare wt");
     assert_eq!(prep_wt.pending_cbs.len(), 1);
     host.apply_deferred_releases_sync(prep_wt.deferred);
@@ -2304,8 +2316,7 @@ fn live_lavapipe_handles_large_and_small_memfd_shared_buffers() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process();
     let small_fd = crate::protocol::create_memfd_with_bytes("shm-small", &[0x5au8; 64], 4096);
     let mid_fd = crate::protocol::create_memfd_with_bytes("shm-12k", &[0x33u8; 12288], 12288);
@@ -2330,7 +2341,8 @@ fn live_lavapipe_handles_large_and_small_memfd_shared_buffers() {
     assert!(host.is_guest_shmem_buffer(pref, mid_ref));
     assert!(host.is_guest_shmem_buffer(pref, large_ref));
     {
-        let proc = host.processes.get(&pref).expect("proc");
+        let handle = host.process(pref).unwrap();
+        let proc = &mut *handle.lock().unwrap();
         let small = proc.buffers.get(&small_ref).expect("small");
         let mid = proc.buffers.get(&mid_ref).expect("mid");
         let large = proc.buffers.get(&large_ref).expect("large");
@@ -2347,7 +2359,12 @@ fn live_lavapipe_handles_large_and_small_memfd_shared_buffers() {
         }
     }
     let _ = host
-        .prepare_submit(pref, Some(&[small_ref, mid_ref, large_ref]), 0, &[])
+        .prepare_submit(
+            &mut host.process(pref).unwrap().lock().unwrap(),
+            Some(&[small_ref, mid_ref, large_ref]),
+            0,
+            &[],
+        )
         .expect("prepare");
     assert!(host.release_process(pref));
     assert!(host.shutdown());
@@ -2358,7 +2375,7 @@ fn live_hardware_host_import_memfd_when_available() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let Ok(mut host) = VulkanHost::open(None, BackendPreference::Hardware, 4, None, None) else {
+    let Ok(host) = VulkanHost::open(None, BackendPreference::Hardware, 4, None, None) else {
         return;
     };
     let pref = host.new_process();
@@ -2373,7 +2390,12 @@ fn live_hardware_host_import_memfd_when_available() {
         "unexpected mode {mode}"
     );
     let _ = host
-        .prepare_submit(pref, Some(&[buf_ref]), 0, &[])
+        .prepare_submit(
+            &mut host.process(pref).unwrap().lock().unwrap(),
+            Some(&[buf_ref]),
+            0,
+            &[],
+        )
         .expect("prepare");
     assert!(host.release_process(pref));
     assert!(host.shutdown());
@@ -2415,6 +2437,147 @@ fn open_quota_lavapipe_host(
 }
 
 #[test]
+fn live_lavapipe_detach_does_not_block_a_peer_or_lose_quota_and_indices() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host =
+        Arc::new(VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).unwrap());
+    let a = host.new_process_with_scope(77).unwrap();
+    let b = host.new_process_with_scope(77).unwrap();
+    let desc = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
+    host.new_buffer(a, 128, 0, 0, None, &[]).unwrap();
+    let tex = host.new_texture(a, &desc, false, 0).unwrap().2.unwrap();
+    let sampler = host.new_sampler(a, &[0; 24]).unwrap().1;
+    let handle = host.process(a).unwrap();
+    let (ready, locked) = std::sync::mpsc::channel();
+    let (resume, gate) = std::sync::mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let holder = std::thread::spawn(move || {
+        let _held = handle.lock().unwrap();
+        ready.send(()).unwrap();
+        gate.recv_timeout(timeout).unwrap();
+    });
+    locked.recv_timeout(timeout).unwrap();
+    let stale = host.process(a).unwrap();
+    let retiring = Arc::clone(&host);
+    let worker = std::thread::spawn(move || retiring.release_process(a));
+    let deadline = Instant::now() + timeout;
+    while host.process(a).is_ok() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(!host.release_process(a));
+    host.new_buffer(b, 256, 0, 0, None, &[]).unwrap();
+    let peer_tex = host.new_texture(b, &desc, false, 0).unwrap().2.unwrap();
+    assert_ne!(tex, peer_tex);
+    let usage = host.client_usage(77);
+    assert_eq!(
+        (
+            usage.active_processes,
+            usage.buffers,
+            usage.textures,
+            usage.vram_bytes
+        ),
+        (2, 2, 2, 512)
+    );
+    assert!(host.texture_indices.lock().unwrap().free.is_empty());
+    assert!(host.sampler_indices.lock().unwrap().free.is_empty());
+    resume.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(worker.join().unwrap());
+    assert!(stale.lock().is_err());
+    let usage = host.client_usage(77);
+    assert_eq!(
+        (
+            usage.active_processes,
+            usage.buffers,
+            usage.textures,
+            usage.vram_bytes
+        ),
+        (1, 1, 1, 320)
+    );
+    assert_eq!(host.texture_indices.lock().unwrap().free, [tex]);
+    assert_eq!(host.sampler_indices.lock().unwrap().free, [sampler]);
+    assert!(host.release_process(b));
+    assert_eq!(host.lock_host().client_quotas.active_client_count(), 0);
+    assert_eq!(host.texture_indices.lock().unwrap().free, [tex, peer_tex]);
+    assert_eq!(host.sampler_indices.lock().unwrap().free, [sampler]);
+    assert!(Arc::try_unwrap(host).unwrap().shutdown());
+}
+
+#[test]
+fn concurrent_texture_commits_share_one_quota_and_return_rejected_indices() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let quota = ClientQuotaConfig {
+        textures_per_client: 1,
+        ..ClientQuotaConfig::default()
+    };
+    let host = VulkanHost::open_for_uuid(
+        None,
+        BackendPreference::Lavapipe,
+        None,
+        4,
+        quota,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let desc = decode_texture_descriptor(&make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0)).unwrap();
+    let prepare = |pref| {
+        let PreparedNewTexture::Allocate(prep) =
+            host.prepare_new_texture(pref, desc, false, 0).unwrap()
+        else {
+            panic!("expected a private allocation")
+        };
+        VulkanHost::alloc_device_texture_unlocked(&prep).unwrap()
+    };
+    let a = host.new_process_with_scope(9).unwrap();
+    let b = host.new_process_with_scope(9).unwrap();
+    let late = prepare(a);
+    let late_index = late.assigned_idx.unwrap();
+    let gate = std::sync::Barrier::new(2);
+    let commit = |pref, texture| {
+        gate.wait();
+        host.commit_new_texture(pref, desc, false, 0, texture)
+    };
+    let first = prepare(a);
+    let second = prepare(b);
+    let results = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| commit(a, first));
+        let other = commit(b, second);
+        [worker.join().unwrap(), other]
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, Err(e) if e.contains("texture quota")))
+    );
+    let usage = host.client_usage(9);
+    assert_eq!((usage.textures, usage.vram_bytes), (1, 64));
+    assert_eq!(host.texture_indices.lock().unwrap().free.len(), 1);
+    assert!(host.release_process(a));
+    assert!(host.commit_new_texture(a, desc, false, 0, late).is_err());
+    assert!(host.release_process(b));
+    let indices = host.texture_indices.lock().unwrap().free.clone();
+    assert_eq!(indices.len(), 3);
+    assert!(indices.contains(&late_index));
+    assert_eq!(
+        indices
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
+    );
+    assert_eq!(host.lock_host().client_quotas.active_client_count(), 0);
+    assert!(host.shutdown());
+}
+
+#[test]
 fn live_lavapipe_uuid_filtering_and_client_scope_quotas() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
@@ -2427,7 +2590,7 @@ fn live_lavapipe_uuid_filtering_and_client_scope_quotas() {
         host_imports_per_client: 1,
         in_flight_per_client: 2,
     };
-    let mut host = open_quota_lavapipe_host(None, None, quota);
+    let host = open_quota_lavapipe_host(None, None, quota);
     let pref1 = host.new_process_with_scope(0xAA01).expect("scope1");
     let pref2 = host.new_process_with_scope(0xAA02).expect("scope2");
     assert!(host.new_process_with_scope(0xAA03).is_err());
@@ -2478,7 +2641,7 @@ fn live_lavapipe_multi_display_present_and_dmabuf_routing() {
     drop(std::fs::remove_dir_all(&tmp_dir));
     std::fs::create_dir_all(&tmp_dir).expect("mkdir");
     let shm_path = tmp_dir.join("frames.shm");
-    let mut host = open_quota_lavapipe_host(Some(shm_path), None, ClientQuotaConfig::default());
+    let host = open_quota_lavapipe_host(Some(shm_path), None, ClientQuotaConfig::default());
     let pref = host.new_process_with_scope(77).expect("scope 77");
     let q = host.new_command_queue(pref, 32).expect("queue");
     let tex_raw = make_raw_texture_desc(2, 0x17, 80, 4, 4, 1, 0);
@@ -2530,7 +2693,7 @@ fn live_lavapipe_retains_more_than_64_orphan_dirty_surfaces_and_releases_explici
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
+    let host =
         VulkanHost::open(None, BackendPreference::Lavapipe, 2, None, None).expect("open lavapipe");
     let pref = host.new_process_with_scope(88).expect("scope 88");
     let q = host.new_command_queue(pref, 32).expect("queue");
@@ -2600,10 +2763,11 @@ fn live_hardware_host_imported_submit_drains_synchronously_and_delete_drains_rea
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let Ok(mut host) = VulkanHost::open(None, BackendPreference::Hardware, 4, None, None) else {
+    let Ok(host) = VulkanHost::open(None, BackendPreference::Hardware, 4, None, None) else {
         return;
     };
     let pref = host.new_process();
+    let handle = host.process(pref).unwrap();
     let queue_ref = host.new_command_queue(pref, 32).expect("queue");
     let fd = crate::protocol::create_memfd_with_bytes("hw-sync-ro", &vec![0x42u8; 32768], 32768);
     let (buf_ref, mode) = host
@@ -2628,11 +2792,11 @@ fn live_hardware_host_imported_submit_drains_synchronously_and_delete_drains_rea
     let seg = build_test_segment_block(2, 0, 0, &make_cmd_packet(300, &blit_pay));
     let payload = pack_test_segments(&[seg]);
     let prepared = host
-        .prepare_submit(pref, Some(&[buf_ref]), 1, &payload)
+        .prepare_submit(&mut handle.lock().unwrap(), Some(&[buf_ref]), 1, &payload)
         .expect("prepare submit");
     let outcome = host
         .encode_and_commit_submit(
-            pref,
+            &mut handle.lock().unwrap(),
             queue_ref,
             1,
             &payload,
@@ -2648,11 +2812,11 @@ fn live_hardware_host_imported_submit_drains_synchronously_and_delete_drains_rea
     };
     let sync_res = VulkanHost::wait_sync_writeback(&wb).expect("wait sync");
     host.apply_deferred_releases_sync(wb.prior_deferred);
-    host.finish_sync_writeback_deferred(pref, sync_res)
+    VulkanHost::finish_sync_writeback_deferred(&mut handle.lock().unwrap(), sync_res)
         .expect("finish deferred");
 
     {
-        let proc = host.processes.get_mut(&pref).expect("proc");
+        let proc = &mut *handle.lock().unwrap();
         push_test_in_flight_buffers(proc, queue_ref, vec![buf_ref], vec![], true);
     }
     let del_plan = host
@@ -2672,8 +2836,7 @@ fn live_lavapipe_replace_region_drains_cross_process_iosurface_holders() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let proc_a = host.new_process_with_scope(0x51).expect("proc_a");
     let proc_b = host.new_process_with_scope(0x51).expect("proc_b");
     let q_b = host.new_command_queue(proc_b, 32).expect("q_b");
@@ -2686,7 +2849,8 @@ fn live_lavapipe_replace_region_drains_cross_process_iosurface_holders() {
         .expect("tex_b");
     assert!(share_b.reused_existing);
     {
-        let proc = host.processes.get_mut(&proc_b).expect("proc_b");
+        let handle = host.process(proc_b).unwrap();
+        let proc = &mut *handle.lock().unwrap();
         let cb = proc
             .queues
             .get(&q_b)
@@ -2713,9 +2877,10 @@ fn live_lavapipe_replace_region_drains_cross_process_iosurface_holders() {
     let pending = prep.take_pending_cbs();
     assert_eq!(pending.len(), 1);
     assert!(
-        host.processes
-            .get(&proc_b)
-            .expect("proc_b")
+        host.process(proc_b)
+            .unwrap()
+            .lock()
+            .unwrap()
             .in_flight
             .is_empty()
     );
@@ -2732,14 +2897,14 @@ fn live_lavapipe_present_iosurface_drains_holder_in_flight_cbs() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut host =
-        VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
     let pref = host.new_process_with_scope(0x52).expect("pref");
     let queue_ref = host.new_command_queue(pref, 32).expect("q");
     let tex_raw = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
     let (tex_ref, _, _, _) = host.new_texture(pref, &tex_raw, true, 8801).expect("tex");
     {
-        let proc = host.processes.get_mut(&pref).expect("proc");
+        let handle = host.process(pref).unwrap();
+        let proc = &mut *handle.lock().unwrap();
         let cb = proc
             .queues
             .get(&queue_ref)
@@ -2763,9 +2928,10 @@ fn live_lavapipe_present_iosurface_drains_holder_in_flight_cbs() {
         .expect("prepare present");
     assert_eq!(prepared.pending_cbs.len(), 1);
     assert!(
-        host.processes
-            .get(&pref)
-            .expect("proc")
+        host.process(pref)
+            .unwrap()
+            .lock()
+            .unwrap()
             .in_flight
             .is_empty()
     );
