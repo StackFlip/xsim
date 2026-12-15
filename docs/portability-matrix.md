@@ -136,9 +136,10 @@ and check scan progress before attributing memory changes to merging.
 ## Wave 11 memory diagnostics
 
 Gate G1 observed `memory.peak = 3,221,241,856` bytes and `oom_kill = 2`
-on an untemplated cold 1x boot. The [CI profile table](configuration.md#ci-profiles-and-memory)
-describes the increase from 3 to 4 GiB and how to check the build's actual
-limit. Benchmark JSON reports `cgroup_memory_limit_bytes`,
+on an untemplated cold 1x boot under the earlier 3 GiB limit, so Wave 11
+raised `lavapipe-1x` to 4 GiB (`4 * GIB`, 2 GiB reservation, 8 vCPUs max).
+See the [CI profile table](configuration.md#ci-profiles-and-memory).
+Benchmark JSON reports `cgroup_memory_limit_bytes`,
 `cgroup_memory_peak_bytes` and `cgroup_memory_events`. An unlimited or
 unreadable limit and an unreadable peak appear as `null`. Empty or unavailable
 event data appears as `{}`. Use `gpud_shared` and the session binding to

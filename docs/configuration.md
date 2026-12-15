@@ -40,18 +40,18 @@ and `lavapipe-2x`. Both software profiles force Lavapipe. The
 [resource policy](../crates/xsim-runtime/src/manifest.rs) keeps tighter
 adaptive limits. Explicit CPU and memory overrides apply last.
 
-| Profile | Display scale | Wave 11 target cap | Reservation | Maximum vCPUs |
+| Profile | Display scale | Memory limit | Reservation | Maximum vCPUs |
 | --- | --- | ---: | ---: | ---: |
 | `lavapipe-1x` | 1 | 4 GiB | 2 GiB | 8 |
 | `lavapipe-2x` | 2 | 4 GiB | 2560 MiB (2.5 GiB) | 8 |
 
-**Check the 1x cap on your build.** Wave 11 raises the target from 3 GiB
-to 4 GiB (`4 * GIB`). Gate G1 recorded `memory.peak = 3,221,241,856` bytes
-and `oom_kill = 2` on a cold, untemplated 1x boot. The preset in revision
-`9de5d31` still specifies 3 GiB. Check `cgroup_memory_limit_bytes` in the
-[benchmark](../runtime/bench_lavapipe_ci.py) for the effective limit.
-On that revision, `XSIM_CONTAINER_MEMORY_MB=4096` selects a 4 GiB limit
-with a 3 GiB reservation because the explicit override recalculates it.
+Wave 11 raised the `lavapipe-1x` cap from 3 GiB to 4 GiB (`4 * GIB`,
+keeping the 2 GiB reservation and 8 vCPU maximum) after Gate G1 recorded
+`memory.peak = 3,221,241,856` bytes and `oom_kill = 2` on a cold,
+untemplated 1x boot. Check `cgroup_memory_limit_bytes` in the
+[benchmark](../runtime/bench_lavapipe_ci.py) for the effective limit on any
+build (`XSIM_CONTAINER_MEMORY_MB=4096` also raises earlier 3 GiB builds
+with a recalculated 3 GiB reservation).
 
 For `default`, hosts with at least 16, 12 or 8 GiB of RAM get a cap and
 reservation of 8/6, 6/4 or 4/3 GiB respectively. Smaller hosts get half
