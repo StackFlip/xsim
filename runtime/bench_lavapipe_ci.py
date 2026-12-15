@@ -365,16 +365,18 @@ def measure(
     start = time.monotonic()
     simctl("boot")
     try:
-        boot_cli_ms = round((time.monotonic() - start) * 1000, 3)
+        boot_returned = time.monotonic()
         simctl("bootstatus")
+        bootstatus_ms = round((time.monotonic() - boot_returned) * 1000, 3)
         record = json.loads(session.read_text())
-        settle_s = wait_for_home_settled(record)
+        wait_for_home_settled(record)
+        settle_s = round(time.monotonic() - boot_returned, 3)
         result = sample(record, profile, dest, seconds, repeats)
         session_dir = Path(record.get("session_dir") or session.with_suffix(""))
         if record.get("session_dir") or session_dir.is_dir():
-            result["boot_cli_ms"] = boot_cli_ms
+            result["boot_cli_ms"] = round((boot_returned - start) * 1000, 3)
             result.update(_boot_timings(session_dir / "boot-phases.json"))
-        return {**result, "home_settle_s": settle_s}
+        return {**result, "home_settle_s": settle_s, "bootstatus_ms": bootstatus_ms}
     finally:
         simctl("shutdown")
 

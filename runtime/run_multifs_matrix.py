@@ -238,7 +238,7 @@ def run_portability_cell(
             raise RuntimeError(f"[{cell_id}] cold boot failed: {boot_cold.stderr}")
         cold_boot_ms = round((time.monotonic() - t_cold_0) * 1000.0, 2)
 
-        bs1 = _run_xsim(xsim_bin, env, ["simctl", "bootstatus", udid], timeout=60)
+        bs1 = _run_xsim(xsim_bin, env, ["simctl", "bootstatus", udid], timeout=boot_timeout_secs + 60)
         if bs1.returncode != 0:
             raise RuntimeError(f"[{cell_id}] cold bootstatus failed: {bs1.stderr}")
 
@@ -315,7 +315,7 @@ def run_portability_cell(
             raise RuntimeError(f"[{cell_id}] warm boot failed: {boot_warm.stderr}")
         warm_boot_ms = round((time.monotonic() - t_warm_0) * 1000.0, 2)
 
-        bs2 = _run_xsim(xsim_bin, env, ["simctl", "bootstatus", udid], timeout=60)
+        bs2 = _run_xsim(xsim_bin, env, ["simctl", "bootstatus", udid], timeout=boot_timeout_secs + 60)
         if bs2.returncode != 0:
             raise RuntimeError(f"[{cell_id}] warm bootstatus failed: {bs2.stderr}")
 

@@ -557,7 +557,7 @@ def run_third_party_backend(
         boot_ms = round((time.monotonic() - t_boot_0) * 1000.0, 2)
         print(f"[{backend}] booted {udid} in {boot_ms}ms", flush=True)
 
-        bs = _run_xsim(xsim_bin, env, ["simctl", "bootstatus", udid], timeout=60)
+        bs = _run_xsim(xsim_bin, env, ["simctl", "bootstatus", udid], timeout=boot_timeout_secs + 60)
         if bs.returncode != 0:
             raise RuntimeError(f"simctl bootstatus failed: {bs.stderr}")
 

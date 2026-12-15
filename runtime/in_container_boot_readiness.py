@@ -15,6 +15,46 @@ from typing import BinaryIO
 Ratios = tuple[float, float, int]
 ShmCache = dict[str, tuple[int, Ratios]]
 Sampler = Callable[[Path, ShmCache | None], Ratios | None]
+PR_SET_MEMORY_MERGE = 67
+
+
+def _ksm_merge_any(process: Path) -> bool | None:
+    try:
+        stats = (process / "ksm_stat").read_text()
+    except OSError:
+        return None
+    return any(line.split() == ["ksm_merge_any:", "yes"] for line in stats.splitlines())
+
+
+def enable_guest_ksm_if_requested() -> dict[str, int | bool] | None:
+    """Opt the supervisor and its future children into kernel same-page merging."""
+    if os.getenv("XSIM_GUEST_KSM") != "1":
+        return None
+
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    libc.prctl.restype = ctypes.c_int
+    rc = libc.prctl(PR_SET_MEMORY_MERGE, 1, 0, 0, 0)
+    err = ctypes.get_errno()
+    return {
+        "requested": True,
+        "rc": rc,
+        "errno": err if rc != 0 else 0,
+        "pid1_merge_any": bool(_ksm_merge_any(Path("/proc/self"))),
+    }
+
+
+def sample_guest_ksm_inheritance(proc_root: Path = Path("/proc")) -> dict[str, int]:
+    """Count readable guest processes and those reporting process-wide merging."""
+    readable = enabled = 0
+    with contextlib.suppress(OSError):
+        for process in proc_root.iterdir():
+            if process.name.isdecimal() and (merge_any := _ksm_merge_any(process)) is not None:
+                readable += 1
+                enabled += int(merge_any)
+    return {"guest_procs_readable": readable, "guest_procs_merge_any": enabled}
 
 
 def _sample_shm_ratios(

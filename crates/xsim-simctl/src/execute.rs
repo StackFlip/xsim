@@ -15,7 +15,7 @@ use crate::session::{
     SessionState, extract_simctl_child_env, inspect_session_state, inspect_standby_fast,
     launch_app_in_device, record_video_device, resume_device, resume_device_fast,
     screenshot_device, shutdown_device, spawn_in_device_with_env, standby_device,
-    wait_for_boot_ready,
+    wait_for_boot_ready_since,
 };
 use crate::store::{
     DeviceSet, SessionRecord, StoredDevice, device_layout, find_app_bundle, generate_uuid_v4_upper,
@@ -1315,13 +1315,16 @@ const DEFAULT_BOOTSTATUS_TIMEOUT_SECS: u64 = 120;
 const BOOTSTATUS_HOME_POLL: Duration = Duration::from_millis(50);
 const BOOTSTATUS_FRAME_PROBE: Duration = Duration::from_millis(200);
 
+fn positive_seconds(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|&n| n > 0)
+}
+
 fn bootstatus_timeout(env: &BTreeMap<String, String>, warnings: &mut String) -> Duration {
-    let positive = |raw: &str| raw.trim().parse::<u64>().ok().filter(|&n| n > 0);
     if let Some(raw) = env
         .get("XSIM_BOOTSTATUS_TIMEOUT_SECS")
         .filter(|s| !s.trim().is_empty())
     {
-        if let Some(secs) = positive(raw) {
+        if let Some(secs) = positive_seconds(raw) {
             return Duration::from_secs(secs);
         }
         warnings.push_str(
@@ -1330,7 +1333,7 @@ fn bootstatus_timeout(env: &BTreeMap<String, String>, warnings: &mut String) -> 
     }
     let secs = env
         .get("XSIM_BOOT_TIMEOUT_SECS")
-        .and_then(|raw| positive(raw))
+        .and_then(|raw| positive_seconds(raw))
         .unwrap_or(DEFAULT_BOOTSTATUS_TIMEOUT_SECS);
     Duration::from_secs(secs)
 }
@@ -1408,11 +1411,25 @@ fn wait_for_bootstatus_home(
     }
 }
 
+fn bootstatus_launch_context(ctx: &SimctlContext) -> SimctlContext {
+    // Only an explicit, valid status budget overrides standalone boot's initial frame wait.
+    let mut launch = ctx.clone();
+    if let Some(secs) = ctx
+        .env_vars
+        .get("XSIM_BOOTSTATUS_TIMEOUT_SECS")
+        .and_then(|raw| positive_seconds(raw))
+    {
+        launch
+            .env_vars
+            .insert("XSIM_BOOT_TIMEOUT_SECS".into(), secs.to_string());
+    }
+    launch
+}
+
 fn bootstatus_session(
     ctx: &SimctlContext,
     selector: &str,
     boot_if_needed: bool,
-    timeout: Duration,
 ) -> Result<(StoredDevice, SessionRecord), SimctlOutcome> {
     let failure = |err: String| SimctlOutcome::err(1, err);
     let state = load_reconciled_state(ctx).map_err(failure)?;
@@ -1441,12 +1458,7 @@ fn bootstatus_session(
         SessionState::Dead if boot_if_needed => {
             let rt =
                 resolve_runtime(&state.runtimes, Some(&dev.runtime_identifier)).map_err(failure)?;
-            // Bound the initial frame wait for -b without changing standalone boot.
-            let mut launch = ctx.clone();
-            launch.env_vars.insert(
-                "XSIM_BOOT_TIMEOUT_SECS".into(),
-                timeout.as_secs().to_string(),
-            );
+            let launch = bootstatus_launch_context(ctx);
             boot_and_flush(&launch, rt, dev, false).map_err(failure)?
         }
         SessionState::Dead => {
@@ -1459,25 +1471,37 @@ fn bootstatus_session(
     Ok((dev.clone(), record))
 }
 
+fn wait_for_bootstatus_ready(
+    record: &SessionRecord,
+    session_dir: &Path,
+    start: Instant,
+    timeout: Duration,
+    warnings: &mut String,
+) -> Result<(), String> {
+    let display = wait_for_boot_ready_since(record, start, timeout);
+    if display.is_err() && start.elapsed() < timeout {
+        return display;
+    }
+    // At the deadline, probe Home once even if transport readiness failed.
+    let home = wait_for_bootstatus_home(record, session_dir, start, timeout, warnings);
+    match (display, home) {
+        (Err(display), Err(home)) => Err(format!("{display}; {home}")),
+        (display, home) => display.and(home),
+    }
+}
+
 fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) -> SimctlOutcome {
     let start = Instant::now();
     let mut warnings = String::new();
     let timeout = bootstatus_timeout(&ctx.env_vars, &mut warnings);
-    let (dev, record) = match bootstatus_session(ctx, selector, boot_if_needed, timeout) {
+    let (dev, record) = match bootstatus_session(ctx, selector, boot_if_needed) {
         Ok(session) => session,
         Err(outcome) => return outcome.with_warnings(&warnings),
     };
     let layout = device_layout(&ctx.paths, &record.udid);
-    let remaining = timeout.saturating_sub(start.elapsed());
-    let display = wait_for_boot_ready(&record, remaining);
-    // Even when the first gate consumes the budget, report a missing Home marker.
-    if (display.is_ok() || start.elapsed() >= timeout)
-        && let Err(err) =
-            wait_for_bootstatus_home(&record, &layout.session_dir, start, timeout, &mut warnings)
+    if let Err(err) =
+        wait_for_bootstatus_ready(&record, &layout.session_dir, start, timeout, &mut warnings)
     {
-        return SimctlOutcome::err(1, err).with_warnings(&warnings);
-    }
-    if let Err(err) = display {
         return SimctlOutcome::err(1, err).with_warnings(&warnings);
     }
     let frames = bootstatus_frames(&record);
@@ -2405,7 +2429,7 @@ mod tests {
             r#"{"ok":true,"frames_received":4,"input_connected":true,"frame_black_top_pct":100}"#,
         );
         // Standalone boot still accepts this transport state without a Home marker.
-        wait_for_boot_ready(&rec, Duration::ZERO).unwrap();
+        crate::session::wait_for_boot_ready(&rec, Duration::ZERO).unwrap();
         let result = exec_bootstatus(&ctx, &rec.udid, false);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         server.join().unwrap();
@@ -2422,6 +2446,57 @@ mod tests {
         ] {
             assert!(result.stderr.contains(detail), "{}", result.stderr);
         }
+    }
+
+    #[test]
+    fn bootstatus_reports_both_failed_gates_with_the_full_timeout() {
+        let (root, _, rec) = selector_fixture();
+        let timeout = Duration::from_secs(180);
+        let start = Instant::now().checked_sub(timeout).unwrap();
+        let err =
+            wait_for_bootstatus_ready(&rec, &rec.session_dir, start, timeout, &mut String::new())
+                .unwrap_err();
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            err.contains("timed out after 180s waiting for simulator readiness"),
+            "{err}"
+        );
+        assert!(err.contains("home-ready not reached within 180s"), "{err}");
+        assert!(err.contains("frames=unavailable"), "{err}");
+        assert!(!err.contains("timed out after 1s"), "{err}");
+    }
+
+    #[test]
+    fn bootstatus_launch_preserves_boot_budget_unless_explicitly_overridden() {
+        let (root, mut ctx, _) = selector_fixture();
+        for (status, boot, expected) in [
+            (None, None, None), // Let standalone boot apply its 180s default.
+            (None, Some("360"), Some("360")),
+            (Some(""), Some("180"), Some("180")),
+            (Some("bad"), None, None),
+            (Some("0"), Some("180"), Some("180")),
+            (Some(" 45 "), Some("360"), Some("45")),
+            (Some("240"), None, Some("240")),
+        ] {
+            ctx.env_vars.clear();
+            if let Some(value) = status {
+                ctx.env_vars
+                    .insert("XSIM_BOOTSTATUS_TIMEOUT_SECS".into(), value.into());
+            }
+            if let Some(value) = boot {
+                ctx.env_vars
+                    .insert("XSIM_BOOT_TIMEOUT_SECS".into(), value.into());
+            }
+            let launch = bootstatus_launch_context(&ctx);
+            assert_eq!(
+                launch
+                    .env_vars
+                    .get("XSIM_BOOT_TIMEOUT_SECS")
+                    .map(String::as_str),
+                expected
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

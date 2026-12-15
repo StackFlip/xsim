@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -37,6 +40,7 @@ from runtime import (  # noqa: E402
     common,
     frame_receiver,
     in_container_boot,
+    in_container_boot_readiness,
     prepare_runtime,
     profile_boot_timeline,
     xctest_runner,
@@ -947,10 +951,79 @@ class RuntimeUnitTests(unittest.TestCase):
                     expected,
                 )
 
+    def test_harness_bootstatus_allows_boot_budget_plus_grace(self) -> None:
+        for name, count in (("run_compat_suite.py", 1), ("run_multifs_matrix.py", 2), ("run_third_party_corpus.py", 1)):
+            with self.subTest(script=name):
+                tree = ast.parse((RUNTIME_DIR / name).read_text())
+                calls = [
+                    node
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "_run_xsim"
+                    and any(isinstance(arg, ast.Constant) and arg.value == "bootstatus" for arg in ast.walk(node))
+                ]
+                self.assertEqual(len(calls), count)
+                for call in calls:
+                    keywords = {arg.arg: ast.unparse(arg.value) for arg in call.keywords}
+                    self.assertEqual(keywords.get("timeout"), "boot_timeout_secs + 60")
+
     def test_boot_script_fits_clippy_include_limit(self) -> None:
-        for name in ("in_container_boot.py", "in_container_boot_readiness.py"):
-            self.assertLessEqual((RUNTIME_DIR / name).stat().st_size, 65_536, name)
         self.assertLessEqual((RUNTIME_DIR / "in_container_boot.py").stat().st_size, 60_000)
+        self.assertLessEqual((RUNTIME_DIR / "in_container_boot_readiness.py").stat().st_size, 65_536)
+
+    def test_guest_ksm_disabled_skips_libc_and_proc(self) -> None:
+        for raw in (None, "0", "true"):
+            env = {} if raw is None else {"XSIM_GUEST_KSM": raw}
+            with (
+                self.subTest(raw=raw),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(ctypes, "CDLL") as load,
+                mock.patch.object(Path, "read_text") as read,
+            ):
+                self.assertIsNone(in_container_boot_readiness.enable_guest_ksm_if_requested())
+                load.assert_not_called()
+                read.assert_not_called()
+
+    def test_guest_ksm_reports_prctl_and_pid1_state(self) -> None:
+        ready = in_container_boot_readiness
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rc in (-1, 0):
+                if rc == 0:
+                    (root / "ksm_stat").write_text("ksm_rmap_items: 4\nksm_merge_any: yes\n")
+                with (
+                    self.subTest(rc=rc),
+                    mock.patch.dict(os.environ, {"XSIM_GUEST_KSM": "1"}),
+                    mock.patch.object(ctypes, "CDLL") as load,
+                    mock.patch.object(ctypes, "get_errno", return_value=errno.EINVAL),
+                    mock.patch.object(ready, "Path", return_value=root) as path,
+                ):
+                    prctl = load.return_value.prctl
+                    prctl.return_value = rc
+                    result = ready.enable_guest_ksm_if_requested()
+                    load.assert_called_once_with(None, use_errno=True)
+                    self.assertEqual(prctl.argtypes, [ctypes.c_int] + [ctypes.c_ulong] * 4)
+                    self.assertEqual(prctl.restype, ctypes.c_int)
+                    prctl.assert_called_once_with(67, 1, 0, 0, 0)
+                    path.assert_called_once_with("/proc/self")
+                    self.assertEqual(
+                        result,
+                        {"requested": True, "rc": rc, "errno": errno.EINVAL if rc else 0, "pid1_merge_any": rc == 0},
+                    )
+
+    def test_guest_ksm_inheritance_ignores_vanished_and_unreadable_pids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            for pid, value in (("1", "yes"), ("2", "no"), ("3", "yes"), ("self", "yes")):
+                (proc / pid).mkdir()
+                (proc / pid / "ksm_stat").write_text(f"ksm_merge_any: {value}\n")
+            (proc / "4").mkdir()
+            (proc / "5/ksm_stat").mkdir(parents=True)
+            self.assertEqual(
+                in_container_boot_readiness.sample_guest_ksm_inheritance(proc),
+                {"guest_procs_readable": 3, "guest_procs_merge_any": 2},
+            )
 
     def test_readiness_imports_standalone_and_beside_staged_entrypoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1015,8 +1088,21 @@ class RuntimeUnitTests(unittest.TestCase):
             (root / "device/data/.xsim-owned").touch()
             mounts = {key: tmp for key in vars(boot) if key.startswith("CONTAINER_") and key.endswith("_MOUNT")}
             ok = subprocess.CompletedProcess([], 0)
+            initial = {"requested": True, "rc": 0, "errno": 0, "pid1_merge_any": True}
+            counts = {"guest_procs_readable": 3, "guest_procs_merge_any": 2}
+
+            def sample_ksm() -> dict[str, int]:
+                payload = json.loads((root / "boot-phases.json").read_text())
+                self.assertEqual(payload["guest_ksm"], initial)
+                self.assertIn("home_ready_ms", payload["phases_ms"])
+                return counts
+
             with (
                 mock.patch.dict(vars(boot), mounts),
+                mock.patch.object(
+                    in_container_boot_readiness, "enable_guest_ksm_if_requested", return_value=initial.copy()
+                ),
+                mock.patch.object(in_container_boot_readiness, "sample_guest_ksm_inheritance", side_effect=sample_ksm),
                 mock.patch.object(boot, "_raise_nofile_soft_limit"),
                 mock.patch.object(boot, "start_mdns_bridge", return_value=None),
                 mock.patch.object(boot, "ensure_prefix_accounts", return_value=[]),
@@ -1043,7 +1129,9 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertEqual(run.call_args.args[1], "shutdown")
                 self.assertIn("deferred bootstrap timed out", err.getvalue())
                 self.assertEqual(sync.call_count, 3)
-            phases = json.loads((root / "boot-phases.json").read_text())["phases_ms"]
+            payload = json.loads((root / "boot-phases.json").read_text())
+            self.assertEqual(payload["guest_ksm"], {**initial, **counts})
+            phases = payload["phases_ms"]
             self.assertLessEqual(phases["first_frame_ms"], phases["home_ready_ms"])
             self.assertEqual(phases["deferred_rc"], 124)
             self.assertGreaterEqual(phases["deferred_jobs_ms"], 0)
@@ -3684,12 +3772,14 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
                 mock.patch.object(bench, "memory", return_value={}),
                 mock.patch.object(os, "cpu_count", return_value=12),
                 mock.patch.object(time, "sleep"),
-                mock.patch.object(time, "monotonic", side_effect=[1, 1.125, 2, 3]),
+                mock.patch.object(time, "monotonic", side_effect=[1, 1.125, 1.5, 1.7, 2, 3]),
             ):
                 result = bench.measure("xsim", root, "D", "lavapipe-1x", root, 1)
             self.assertEqual(result["schema_version"], 2)
             self.assertEqual(result["host_nproc"], 12)
             self.assertEqual(result["boot_cli_ms"], 125)
+            self.assertEqual(result["bootstatus_ms"], 375)
+            self.assertEqual(result["home_settle_s"], 0.575)
             self.assertEqual(result["first_frame_ms"], 310)
             self.assertEqual(result["home_ready_ms"], 501.5)
             for malformed in ("{", "[]", '{"phases_ms":{"first_frame_ms":true,"home_ready_ms":NaN}}'):

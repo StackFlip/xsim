@@ -2483,6 +2483,9 @@ fn build_detached_run_argv(
     if let Some(value) = env_vars.get("XSIM_DEFERRED_TIMEOUT_SECS") {
         insert_run_env_arg(&mut argv, "XSIM_DEFERRED_TIMEOUT_SECS", value)?;
     }
+    if env_flag_is_one(env_vars, "XSIM_GUEST_KSM") {
+        insert_run_env_arg(&mut argv, "XSIM_GUEST_KSM", "1")?;
+    }
     Ok((binary, argv))
 }
 
@@ -2528,8 +2531,16 @@ fn wait_launched_container_and_record(
 /// # Errors
 /// Returns an error string if the container exits before ready or timeout expires.
 pub fn wait_for_boot_ready(record: &SessionRecord, timeout: Duration) -> Result<(), String> {
+    wait_for_boot_ready_since(record, Instant::now(), timeout)
+}
+
+/// Share the caller's start time so readiness errors report the full command budget.
+pub(crate) fn wait_for_boot_ready_since(
+    record: &SessionRecord,
+    start: Instant,
+    timeout: Duration,
+) -> Result<(), String> {
     // An arbitrary positive seconds override can exceed the range of Instant.
-    let start = Instant::now();
     let serve_sock = record.socket_dir.join("serve.sock");
     let mut last_liveness_check = Instant::now();
     loop {
@@ -5249,6 +5260,38 @@ mod tests {
         );
         drop(fs::remove_dir_all(docker_etc_fallback_dir(udid)));
         assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn detached_run_forwards_guest_ksm_only_when_requested() {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-ksm-{}", now_nanos()));
+        let udid = "44444444-5555-4666-8777-888888888890";
+        let (paths, runtime, _) = make_synthetic_boot_inputs(&root, udid);
+        let layout = device_layout(&paths, udid);
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        for raw in [None, Some("0"), Some("1")] {
+            let mut env = BTreeMap::from([("XSIM_HOST_TZ".to_owned(), "UTC".to_owned())]);
+            if let Some(value) = raw {
+                env.insert("XSIM_GUEST_KSM".into(), value.into());
+            }
+            let (_, argv) = build_detached_run_argv(
+                &layout,
+                &runtime,
+                udid,
+                "sim-test",
+                &root.join("sock"),
+                &layout.session_dir.join("in_container_boot.py"),
+                ContainerEngine::Podman,
+                &env,
+            )
+            .unwrap();
+            if raw == Some("1") {
+                assert!(argv.windows(2).any(|w| w == ["-e", "XSIM_GUEST_KSM=1"]));
+            } else {
+                assert!(!argv.iter().any(|arg| arg.starts_with("XSIM_GUEST_KSM=")));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

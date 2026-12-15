@@ -1276,6 +1276,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if tz_warning:
         print(f"[xsim-boot] warning: {tz_warning}", file=sys.stderr, flush=True)
 
+    guest_ksm = _readiness.enable_guest_ksm_if_requested()
     mdns_proc: subprocess.Popen[bytes] | None = None
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as mdns_pool:
         mdns_fut = mdns_pool.submit(start_mdns_bridge, socket_dir, logs_dir)
@@ -1456,6 +1457,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "host_services_ms": host_svc_timings,
                 "deferred_jobs": staged["deferred_jobs"],
             }
+            if guest_ksm is not None:
+                payload["guest_ksm"] = guest_ksm
             phases_file.write_text(json.dumps(payload, indent=2) + "\n")
             os.chmod(phases_file, 0o644)
 
@@ -1473,6 +1476,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.boot_profile,
                 migration_plist if device_unmigrated else None,
             ):
+                if guest_ksm is not None:
+                    guest_ksm.update(_readiness.sample_guest_ksm_inheritance())
+                    write_boot_phases()
                 if staged["deferred_jobs"]:
                     t_def = time.monotonic()
                     phases["deferred_rc"] = _run_deferred(prefix, bootstrap_args("deferred", "deferred"))

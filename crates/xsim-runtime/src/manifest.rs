@@ -1325,11 +1325,11 @@ impl PreparedSessionLaunch {
     /// capabilities + engine-confined seccomp on `Docker`, and default per-device OCI cgroup caps.
     ///
     /// # Errors
-    /// Returns [`RuntimeSpecError`] on relative host paths or invalid `session_id` / empty `image`.
+    /// Returns [`RuntimeSpecError`] for invalid launch fields or a missing boot script companion.
     pub fn to_detached_run_argv(&self) -> Result<(&'static str, Vec<String>), RuntimeSpecError> {
         self.validate()?;
         let opts = ContainerLaunchOptions::for_engine(self.engine);
-        Ok(self.build_argv_unchecked(&opts))
+        self.build_argv(&opts)
     }
 
     /// Build hardened detached `(program, argv)` with explicit [`ContainerLaunchOptions`].
@@ -1342,10 +1342,13 @@ impl PreparedSessionLaunch {
     ) -> Result<(&'static str, Vec<String>), String> {
         self.validate().map_err(|e| e.to_string())?;
         opts.validate()?;
-        Ok(self.build_argv_unchecked(opts))
+        self.build_argv(opts).map_err(|e| e.to_string())
     }
 
-    fn build_argv_unchecked(&self, opts: &ContainerLaunchOptions) -> (&'static str, Vec<String>) {
+    fn build_argv(
+        &self,
+        opts: &ContainerLaunchOptions,
+    ) -> Result<(&'static str, Vec<String>), RuntimeSpecError> {
         let mut argv = vec![
             "run".to_owned(),
             "-d".to_owned(),
@@ -1354,14 +1357,14 @@ impl PreparedSessionLaunch {
         ];
         self.push_isolation_flags(&mut argv, &opts.isolation);
         push_resource_cap_flags(&mut argv, &opts.resources);
-        self.push_bind_mounts(&mut argv, opts.etc_overlay_dir.as_deref());
+        self.push_bind_mounts(&mut argv, opts.etc_overlay_dir.as_deref())?;
         self.push_env_vars(&mut argv);
         if let Some(scale) = opts.display_scale {
             argv.extend(["-e".to_owned(), format!("XSIM_DISPLAY_SCALE={scale}")]);
         }
         argv.push(self.manifest.image.clone());
         self.push_container_cmd(&mut argv);
-        (self.engine.binary_name(), argv)
+        Ok((self.engine.binary_name(), argv))
     }
 
     fn push_isolation_flags(&self, argv: &mut Vec<String>, iso: &ContainerIsolationProfile) {
@@ -1461,7 +1464,11 @@ impl PreparedSessionLaunch {
         }
     }
 
-    fn push_bind_mounts(&self, argv: &mut Vec<String>, etc_overlay_dir: Option<&Path>) {
+    fn push_bind_mounts(
+        &self,
+        argv: &mut Vec<String>,
+        etc_overlay_dir: Option<&Path>,
+    ) -> Result<(), RuntimeSpecError> {
         if let Some(etc_dir) = etc_overlay_dir {
             for name in ["hostname", "hosts", "resolv.conf"] {
                 argv.push("-v".to_owned());
@@ -1510,6 +1517,13 @@ impl PreparedSessionLaunch {
                 .with_file_name("in_container_boot_readiness.py");
             if readiness.is_file() {
                 mounts.push((path_str(&readiness), CONTAINER_BOOT_READINESS_MOUNT, "ro"));
+            } else if self.boot_script_host_path.file_name()
+                == Some(std::ffi::OsStr::new("in_container_boot.py"))
+                && self.boot_script_host_path.is_file()
+            {
+                return Err(RuntimeSpecError::EmptyField {
+                    field: "boot companion mount (missing in_container_boot_readiness.py beside in_container_boot.py)",
+                });
             }
         }
         if let Some(dyld) = &self.manifest.dyld_cache {
@@ -1519,6 +1533,7 @@ impl PreparedSessionLaunch {
             argv.push("-v".to_owned());
             argv.push(format!("{host}:{target}:{mode}"));
         }
+        Ok(())
     }
 
     fn push_env_vars(&self, argv: &mut Vec<String>) {
@@ -2615,6 +2630,35 @@ mod tests {
     }
 
     #[test]
+    fn external_boot_script_requires_a_readiness_file() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = PathBuf::from(format!("/tmp/xsim-missing-boot-companion-{nanos}"));
+        fs::create_dir(&root).unwrap();
+        let mut launch = sample_launch(ContainerEngine::Podman);
+        launch.boot_script_host_path = root.join("in_container_boot.py");
+        fs::write(&launch.boot_script_host_path, EMBEDDED_IN_CONTAINER_BOOT_PY).unwrap();
+        let error = launch.to_detached_run_argv().unwrap_err();
+        assert!(matches!(error, RuntimeSpecError::EmptyField { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("missing in_container_boot_readiness.py")
+        );
+        fs::create_dir(root.join("in_container_boot_readiness.py")).unwrap();
+        let opts = ContainerLaunchOptions::for_engine(launch.engine);
+        assert_eq!(
+            launch.to_detached_run_argv_with_options(&opts).unwrap_err(),
+            error.to_string()
+        );
+        launch.session_dir = root.clone();
+        assert!(launch.to_detached_run_argv().is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn mounts_external_readiness_companion_read_only_when_present() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2632,8 +2676,14 @@ mod tests {
                 .iter()
                 .any(|arg| arg.contains(CONTAINER_BOOT_READINESS_MOUNT))
         );
+        fs::write(&launch.boot_script_host_path, EMBEDDED_IN_CONTAINER_BOOT_PY).unwrap();
         fs::write(&sibling, EMBEDDED_IN_CONTAINER_BOOT_READINESS_PY).unwrap();
         let (_, external) = launch.to_detached_run_argv().unwrap();
+        let script_mount = format!(
+            "{}:{CONTAINER_BOOT_SCRIPT_MOUNT}:ro",
+            launch.boot_script_host_path.display()
+        );
+        assert!(external.windows(2).any(|w| w == ["-v", &script_mount]));
         assert!(external.windows(2).any(|w| w == ["-v", &mount]));
         launch.session_dir = root.clone();
         let (_, staged) = launch.to_detached_run_argv().unwrap();

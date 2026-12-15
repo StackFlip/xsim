@@ -72,8 +72,10 @@ class LavapipeTests(unittest.TestCase):
             argv = ["--udid", "D", "--state-dir", folder, "--output-dir", folder, "--json"]
             out = io.StringIO()
             results = [{"width": 4, "height": 2}, {"width": 8, "height": 4}]
-            expected = [{**item, "home_settle_s": 0.25} for item in results]
+            # Boot takes 1s, bootstatus takes 2s, then Home settles 0.25s later.
+            expected = [{**item, "home_settle_s": 2.25, "bootstatus_ms": 2000} for item in results]
             with (
+                patch.object(bench.time, "monotonic", side_effect=[0, 1, 3, 3.25] * 3),
                 patch.object(bench.subprocess, "run", side_effect=simctl),
                 patch.object(bench, "wait_for_home_settled", return_value=0.25) as wait_mock,
                 patch.object(bench, "sample", side_effect=[*results, ValueError("bad PNG")]),
