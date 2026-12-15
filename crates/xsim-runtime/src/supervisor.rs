@@ -571,7 +571,7 @@ impl FleetSupervisor {
         if json_path.exists() {
             let current: DeviceLease = read_json_file(&json_path)?;
             if current.lease_id == lease_id {
-                drop(fs::remove_file(&json_path));
+                fs::remove_file(&json_path).map_err(|e| format!("release lease {udid}: {e}"))?;
             }
         }
         let remaining = self.read_all_leases_locked()?;
@@ -849,10 +849,7 @@ impl FleetSupervisor {
 }
 
 fn is_lease_stale(lease: &DeviceLease, now_ms: u64, lock_free: bool) -> bool {
-    if now_ms >= lease.expires_unix_ms {
-        return true;
-    }
-    if !lease.external_process_lease && lock_free {
+    if !lease.external_process_lease && (lock_free || now_ms >= lease.expires_unix_ms) {
         return true;
     }
     let Some(ticks) = read_proc_start_ticks(lease.holder_pid) else {
@@ -1313,6 +1310,15 @@ mod tests {
             .handoff_lease_to_process(guard, pid, ticks, Some("01230123012301230123012301230123"))
             .unwrap();
         assert!(lease.external_process_lease);
+        let mut expired = lease.clone();
+        expired.expires_unix_ms = 0;
+        write_json_atomic(&sup.lease_json_path(&lease.udid), &expired).unwrap();
+        assert!(!is_lease_stale(&expired, u64::MAX, true));
+        expired.holder_start_ticks += 1;
+        assert!(is_lease_stale(&expired, u64::MAX, true));
+        expired.holder_start_ticks = ticks;
+        expired.external_process_lease = false;
+        assert!(is_lease_stale(&expired, u64::MAX, false));
         assert_eq!(
             lease.vulkan_device_uuid.as_deref(),
             Some("01230123012301230123012301230123")

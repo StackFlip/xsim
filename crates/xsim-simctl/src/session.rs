@@ -34,6 +34,10 @@ use crate::store::{
     generate_uuid_v4_upper, read_bundle_plist, save_session_record,
 };
 
+// Allow ten seconds beyond the maximum guest launch watchdog.
+const EXEC_TIMEOUT: Duration = Duration::from_secs(910);
+const ENGINE_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_BOOT_TIMEOUT_SECS: u64 = 180;
 const DEFAULT_SIMCTL_LEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -173,26 +177,70 @@ pub fn probe_device_watchdog(
     udid: &str,
     timeout: Duration,
 ) -> Result<(), String> {
+    watchdog(paths, udid, timeout).map_err(|error| error.message)
+}
+
+#[derive(Debug)]
+pub(crate) struct WatchdogFailure {
+    pub message: String,
+    pub kind: WatchdogKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WatchdogKind {
+    Lost,
+    Unresponsive,
+    Configuration,
+}
+
+impl From<String> for WatchdogFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            kind: WatchdogKind::Configuration,
+        }
+    }
+}
+
+pub(crate) fn watchdog(
+    paths: &XsimPaths,
+    udid: &str,
+    timeout: Duration,
+) -> Result<(), WatchdogFailure> {
     let start = Instant::now();
+    let lost = |message| WatchdogFailure {
+        message,
+        kind: WatchdogKind::Lost,
+    };
+    let unresponsive = |message| WatchdogFailure {
+        message,
+        kind: WatchdogKind::Unresponsive,
+    };
     let record = crate::store::load_session_record(paths, udid)?
-        .ok_or_else(|| format!("missing session for {udid}"))?;
+        .ok_or_else(|| lost(format!("missing session for {udid}")))?;
+    if record.udid != udid {
+        return Err(format!("session mismatch for {udid}").into());
+    }
     let sock = record.socket_dir.join("serve.sock");
-    if record.udid != udid || !sock.exists() || fast_serve_alive(&record) == Some(false) {
-        return Err(format!("{udid}: missing or stale serve.sock session"));
+    if !sock.try_exists().map_err(|e| e.to_string())? || fast_serve_alive(&record) == Some(false) {
+        return Err(lost(format!("{udid}: missing or stale serve.sock session")));
     }
     let frozen = record
         .cgroup_freeze_path
         .as_deref()
         .and_then(is_cgroup_frozen);
     let live = fast_proc_alive(&record);
-    if record.standby || frozen == Some(true) || live == Some(false) {
-        return Err(format!("{udid}: stopped or paused container"));
+    if live == Some(false) {
+        return Err(lost(format!("{udid}: stopped container")));
+    }
+    if record.standby || frozen == Some(true) {
+        return Err(format!("{udid}: paused container").into());
     }
     if live != Some(true) || frozen.is_none() {
         let engine = ContainerEngine::parse_name(&record.engine).map_err(|e| e.to_string())?;
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
-            return Err("container watchdog timed out".to_owned());
+            return Err(unresponsive("container watchdog timed out".to_owned()));
         }
         let out = xsim_runtime::supervisor::monitored_output(
             Command::new(engine.binary_name()).args([
@@ -204,19 +252,19 @@ pub fn probe_device_watchdog(
             remaining,
             || Err(format!("{udid}: container watchdog timed out")),
         )?;
-        if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "true|false" {
-            return Err(format!(
-                "{udid}: container stopped, paused or unresponsive ({})",
-                out.status
-            ));
+        if !out.status.success() {
+            return Err(format!("{udid}: inspect failed ({})", out.status).into());
+        }
+        match String::from_utf8_lossy(&out.stdout).trim() {
+            "true|false" => {}
+            "false|false" => return Err(lost(format!("{udid}: stopped container"))),
+            _ => return Err(format!("{udid}: paused or invalid inspect response").into()),
         }
     }
-    let body = timed_get(sock, "/health", timeout.saturating_sub(start.elapsed()))?;
-    if !body.is_empty()
-        && !serde_json::from_slice::<serde_json::Value>(&body)
-            .is_ok_and(|v| v.get("ok").and_then(serde_json::Value::as_bool) == Some(true))
-    {
-        return Err(format!("{udid}: unhealthy /health response"));
+    let body = timed_get(sock, "/health", timeout.saturating_sub(start.elapsed()))
+        .map_err(unresponsive)?;
+    if !serde_json::from_slice::<ServeHealth>(&body).is_ok_and(|health| health.ok) {
+        return Err(unresponsive(format!("{udid}: unhealthy /health response")));
     }
     Ok(())
 }
@@ -264,10 +312,7 @@ pub(crate) fn thaw_test_device(
 /// Probe `serve.sock` `GET /health`.
 #[must_use]
 pub fn probe_serve_health(sock_path: &Path) -> Option<ServeHealth> {
-    let (code, body) = unix_http_get(sock_path, "/health").ok()?;
-    if code != 200 {
-        return None;
-    }
+    let body = timed_get(sock_path.to_owned(), "/health", HTTP_TIMEOUT).ok()?;
     serde_json::from_slice::<ServeHealth>(&body).ok()
 }
 
@@ -391,15 +436,16 @@ pub fn container_is_running(engine: &str, container_name: &str) -> bool {
 }
 
 fn inspect_container_running_paused(engine: &str, container_name: &str) -> Option<(bool, bool)> {
-    let out = Command::new(engine)
-        .args([
+    let out = bounded_output(
+        Command::new(engine).args([
             "inspect",
             "-f",
             "{{.State.Running}}|{{.State.Paused}}",
             container_name,
-        ])
-        .output()
-        .ok()?;
+        ]),
+        ENGINE_TIMEOUT,
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -517,10 +563,11 @@ pub(crate) fn write_cgroup_freeze(freeze_path: &Path, freeze: bool) -> Result<()
 }
 
 fn inspect_container_init_pid(engine: &str, container_name: &str) -> Option<u32> {
-    let out = Command::new(engine)
-        .args(["inspect", "-f", "{{.State.Pid}}", container_name])
-        .output()
-        .ok()?;
+    let out = bounded_output(
+        Command::new(engine).args(["inspect", "-f", "{{.State.Pid}}", container_name]),
+        ENGINE_TIMEOUT,
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -532,10 +579,11 @@ fn inspect_container_init_pid(engine: &str, container_name: &str) -> Option<u32>
 }
 
 fn run_engine_pause_op(engine: &str, op: &str, container_name: &str) -> Result<(), String> {
-    let out = Command::new(engine)
-        .args([op, container_name])
-        .output()
-        .map_err(|e| format!("`{engine} {op}` failed: {e}"))?;
+    let out = bounded_output(
+        Command::new(engine).args([op, container_name]),
+        ENGINE_TIMEOUT,
+    )
+    .map_err(|e| format!("`{engine} {op}` failed: {e}"))?;
     if out.status.success() {
         return Ok(());
     }
@@ -663,13 +711,14 @@ impl SpawnedDaemons {
 ///
 /// # Errors
 /// Returns an error string on admission denial, binary resolution failure, container startup error, or timeout.
-pub fn boot_device(
+pub(crate) fn boot_device(
     paths: &XsimPaths,
     runtime: &DiscoveredRuntime,
     device: &StoredDevice,
     engine: ContainerEngine,
     fresh: bool,
     env_vars: &BTreeMap<String, String>,
+    _device_guard: File,
 ) -> Result<SessionRecord, String> {
     let udid = &device.udid;
     let backend = CiProfile::from_env(env_vars)?.gpu_backend;
@@ -683,7 +732,6 @@ pub fn boot_device(
     let lease_guard = supervisor.acquire_lease(&lease_req)?;
 
     let layout = device_layout(paths, udid);
-    let _data_guard = lock_boot_data(&layout)?;
     let boot_script = prepare_boot_script(&layout, fresh, engine)?;
     let socket_dir = resolve_socket_dir(paths, env_vars, udid);
     prepare_socket_dir(&socket_dir)?;
@@ -868,16 +916,6 @@ fn refresh_centihz_from_env(env_vars: &BTreeMap<String, String>) -> u32 {
                 DEFAULT_REFRESH_CENTIHZ
             }
         })
-}
-
-// Share device_dir with preset::boot so exclusive template/snapshot locks wait or back off.
-fn lock_boot_data(layout: &DeviceLayout) -> Result<File, String> {
-    fs::create_dir_all(&layout.device_dir).map_err(|e| format!("create device dir: {e}"))?;
-    let guard = File::open(&layout.device_dir).map_err(|e| format!("open device dir: {e}"))?;
-    guard
-        .lock_shared()
-        .map_err(|e| format!("lock device dir: {e}"))?;
-    Ok(guard)
 }
 
 fn prepare_boot_script(
@@ -2521,10 +2559,10 @@ fn thaw_before_shutdown(record: &SessionRecord) {
 }
 
 fn read_container_logs_tail(engine: &str, container_name: &str) -> String {
-    let Ok(out) = Command::new(engine)
-        .args(["logs", "--tail", "30", container_name])
-        .output()
-    else {
+    let Ok(out) = bounded_output(
+        Command::new(engine).args(["logs", "--tail", "30", container_name]),
+        ENGINE_TIMEOUT,
+    ) else {
         return "<unavailable>".to_owned();
     };
     let text = format!(
@@ -3003,18 +3041,6 @@ pub fn extract_simctl_child_env(env_vars: &BTreeMap<String, String>) -> BTreeMap
     out
 }
 
-/// Spawn `binary [args...]` inside the booted `launchd_sim` domain via `exec` + `bootstrap-runtime-launch`.
-///
-/// # Errors
-/// Returns an error string when `spawn-env.json` is missing or OCI `exec` cannot run.
-pub fn spawn_in_device(
-    record: &SessionRecord,
-    binary: &str,
-    args: &[String],
-) -> Result<(i32, String, String), String> {
-    spawn_in_device_with_env(record, binary, args, &BTreeMap::new())
-}
-
 /// Exit code of `bootstrap-runtime-launch` when its `SIGALRM` watchdog fires.
 pub const BOOTSTRAP_LAUNCH_TIMEOUT_EXIT: i32 = 124;
 
@@ -3088,9 +3114,7 @@ pub fn spawn_in_device_with_env(
         args,
         &effective_env,
     );
-    let res = Command::new(prog)
-        .args(&cmd_tokens)
-        .output()
+    let res = bounded_output(Command::new(prog).args(&cmd_tokens), EXEC_TIMEOUT)
         .map_err(|e| format!("`{prog} exec` failed: {e}"));
     let child_stdout = fs::read_to_string(&out_host).unwrap_or_default();
     let child_stderr = fs::read_to_string(&err_host).unwrap_or_default();
@@ -3236,9 +3260,7 @@ pub fn launch_app_in_device(
     ];
     detached_argv.extend_from_slice(after_exec);
 
-    let out = Command::new(prog)
-        .args(&detached_argv)
-        .output()
+    let out = bounded_output(Command::new(prog).args(&detached_argv), ENGINE_TIMEOUT)
         .map_err(|e| format!("`{prog} exec -d` failed: {e}"))?;
     if !out.status.success() {
         return Err(format!(
@@ -3390,19 +3412,21 @@ fn install_bundle_on_host(bundle_root: &Path, app_path: &Path, dest: &Path) -> R
     }
     // Partial reflink output must not leak into the plain-copy fallback.
     drop(fs::remove_dir_all(dest));
-    copy_dir_recursive(app_path, dest)
+    crate::template::copy_dir_recursive(app_path, dest)
 }
 
 /// Copy-on-write clone `app_path` into `dest_parent` (`cp --reflink=auto` degrades to a
 /// normal copy when the filesystem lacks reflink support; never hardlinks, so the guest
 /// installer cannot mutate the user's source bundle).
 fn reflink_copy_bundle(app_path: &Path, dest_parent: &Path) -> bool {
-    Command::new("cp")
-        .args(["-R", "--reflink=auto", "--preserve=mode,timestamps"])
-        .arg(app_path)
-        .arg(dest_parent)
-        .output()
-        .is_ok_and(|out| out.status.success())
+    bounded_output(
+        Command::new("cp")
+            .args(["-R", "--reflink=auto", "--preserve=mode,timestamps"])
+            .arg(app_path)
+            .arg(dest_parent),
+        STAGE_TIMEOUT,
+    )
+    .is_ok_and(|out| out.status.success())
 }
 
 fn podman_install_bundle(
@@ -3411,19 +3435,21 @@ fn podman_install_bundle(
     uuid_dir: &Path,
 ) -> Result<(), String> {
     let containers_dir = device_data_dir.join("Containers");
-    let out = Command::new("podman")
-        .args([
-            "unshare",
-            "sh",
-            "-c",
-            "mkdir -p \"$2\" && cp -a \"$1\" \"$2/\" && chown -R 1000:1000 \"$3\"",
-            "_",
-        ])
-        .arg(app_path)
-        .arg(uuid_dir)
-        .arg(&containers_dir)
-        .output()
-        .map_err(|e| format!("podman unshare install failed: {e}"))?;
+    let out = bounded_output(
+        Command::new("podman")
+            .args([
+                "unshare",
+                "sh",
+                "-c",
+                "mkdir -p \"$2\" && cp -a \"$1\" \"$2/\" && chown -R 1000:1000 \"$3\"",
+                "_",
+            ])
+            .arg(app_path)
+            .arg(uuid_dir)
+            .arg(&containers_dir),
+        STAGE_TIMEOUT,
+    )
+    .map_err(|e| format!("podman unshare install failed: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
@@ -3442,17 +3468,19 @@ pub fn ensure_device_dir(dir: &Path, engine: ContainerEngine) -> Result<(), Stri
     match fs::create_dir_all(dir) {
         Ok(()) => Ok(()),
         Err(err) if engine == ContainerEngine::Podman => {
-            let out = Command::new("podman")
-                .args([
-                    "unshare",
-                    "sh",
-                    "-c",
-                    "mkdir -p \"$1\" && chown 1000:1000 \"$1\"",
-                    "_",
-                ])
-                .arg(dir)
-                .output()
-                .map_err(|e| format!("podman unshare mkdir `{}` failed: {e}", dir.display()))?;
+            let out = bounded_output(
+                Command::new("podman")
+                    .args([
+                        "unshare",
+                        "sh",
+                        "-c",
+                        "mkdir -p \"$1\" && chown 1000:1000 \"$1\"",
+                        "_",
+                    ])
+                    .arg(dir),
+                STAGE_TIMEOUT,
+            )
+            .map_err(|e| format!("podman unshare mkdir `{}` failed: {e}", dir.display()))?;
             if out.status.success() {
                 Ok(())
             } else {
@@ -3551,16 +3579,16 @@ fn normalize_stage_permissions(stage_dir: &Path) {
 /// `MobileInstallationHelperService` (`uid 0`, without `CAP_LEASE`) passes
 /// `ffsctl(FSIOC_FD_ONLY_OPEN_ONCE)` via `F_SETLEASE` without copying the bundle.
 fn podman_chown_staged_for_container_root(stage_dir: &Path) {
-    drop(
+    drop(bounded_output(
         Command::new("podman")
             .args(["unshare", "chown", "-Rh", "1:1"])
-            .arg(stage_dir)
-            .output(),
-    );
+            .arg(stage_dir),
+        STAGE_TIMEOUT,
+    ));
 }
 
 fn podman_stage_tmp_bundle(app_path: &Path, stage_dir: &Path) -> Result<(), String> {
-    let out = Command::new("podman")
+    let out = bounded_output(Command::new("podman")
         .args([
             "unshare",
             "sh",
@@ -3569,8 +3597,7 @@ fn podman_stage_tmp_bundle(app_path: &Path, stage_dir: &Path) -> Result<(), Stri
             "_",
         ])
         .arg(app_path)
-        .arg(stage_dir)
-        .output()
+        .arg(stage_dir), STAGE_TIMEOUT)
         .map_err(|e| format!("podman unshare stage `{}` failed: {e}", app_path.display()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -3665,29 +3692,6 @@ fn dir_contains_bundle(uuid_dir: &Path, target_bundle_id: &str) -> bool {
         }
     }
     false
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst)
-        .map_err(|e| format!("create_dir_all `{}` failed: {e}", dst.display()))?;
-    let entries =
-        fs::read_dir(src).map_err(|e| format!("read_dir `{}` failed: {e}", src.display()))?;
-    for entry in entries.flatten() {
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if from.is_dir() {
-            copy_dir_recursive(&from, &to)?;
-        } else {
-            fs::copy(&from, &to).map_err(|e| {
-                format!(
-                    "copy `{}` -> `{}` failed: {e}",
-                    from.display(),
-                    to.display()
-                )
-            })?;
-        }
-    }
-    Ok(())
 }
 
 fn wait_for_daemon_file(
@@ -3802,24 +3806,27 @@ fn terminate_pid_if_owned(pid: u32) {
     }
 }
 
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "best-effort HTTP /shutdown notification during teardown"
-)]
 fn shutdown_http_best_effort(serve_sock: &Path) {
-    let _ = unix_http_post(serve_sock, "/shutdown", &[]);
+    let socket = serve_sock.to_owned();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        drop(tx.send(unix_http_post(&socket, "/shutdown", &[])));
+    });
+    drop(rx.recv_timeout(Duration::from_secs(1)));
 }
 
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "best-effort teardown command during rollback or shutdown"
-)]
+pub(crate) fn bounded_output(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<process::Output, String> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    xsim_runtime::supervisor::monitored_output(cmd, timeout, || {
+        Err(format!("{program} timed out after {timeout:?}"))
+    })
+}
+
 fn run_status_best_effort(cmd: &mut Command) {
-    let _ = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    drop(bounded_output(cmd, ENGINE_TIMEOUT));
 }
 
 fn now_nanos() -> u128 {
@@ -4572,6 +4579,11 @@ mod tests {
             created_at_epoch_s: 1_700_000_000,
             last_booted_at: None,
         };
+        crate::store::update_device_set(&paths, |set| {
+            set.devices.push(device.clone());
+            Ok(())
+        })
+        .unwrap();
         (paths, runtime, device)
     }
 
@@ -4589,15 +4601,13 @@ mod tests {
             ))
             .unwrap();
         let env = BTreeMap::from([("XSIM_GPU_BACKEND".to_owned(), "lavapipe".to_owned())]);
-        let denied = boot_device(
-            &paths,
-            &runtime,
-            &device,
-            ContainerEngine::Podman,
-            false,
-            &env,
-        )
-        .unwrap_err();
+        let ctx = crate::execute::SimctlContext {
+            paths: paths.clone(),
+            engine: ContainerEngine::Podman,
+            env_vars: env,
+            stdin_bytes: None,
+        };
+        let denied = crate::preset::boot(&ctx, &runtime, &device, false).unwrap_err();
         assert!(
             denied.contains("already") || denied.contains("leased"),
             "{denied}"
@@ -4605,15 +4615,7 @@ mod tests {
         drop(held);
 
         // Missing power bridge triggers daemon failure: lease must roll back cleanly.
-        let fail_err = boot_device(
-            &paths,
-            &runtime,
-            &device,
-            ContainerEngine::Podman,
-            false,
-            &env,
-        )
-        .unwrap_err();
+        let fail_err = crate::preset::boot(&ctx, &runtime, &device, false).unwrap_err();
         assert!(fail_err.contains("iokit-power-bridge"), "{fail_err}");
         assert_eq!(sup.list_leases().unwrap().len(), 0);
 
@@ -5263,29 +5265,84 @@ mod tests {
     }
 
     #[test]
-    fn preset_boot_and_lock_boot_data_share_device_lock_without_deadlock() {
+    fn deleted_device_cannot_be_recreated_by_a_stale_boot_selection() {
+        let root = PathBuf::from(format!("/tmp/xsim-boot-delete-{}", now_nanos()));
+        let (paths, rt, dev) = make_synthetic_boot_inputs(&root, "DELETED");
+        let ctx = crate::execute::SimctlContext {
+            paths,
+            engine: ContainerEngine::Docker,
+            env_vars: BTreeMap::new(),
+            stdin_bytes: None,
+        };
+        let cmd = crate::SimctlCommand::Delete {
+            target: crate::DeleteTarget::All,
+        };
+        assert_eq!(crate::execute::execute_simctl(&cmd, &ctx).exit_code, 0);
+        let err = crate::preset::boot(&ctx, &rt, &dev, false).unwrap_err();
+        assert!(err.contains("deleted"), "{err}");
+        assert!(!device_layout(&ctx.paths, &dev.udid).device_dir.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preset_boot_validates_timezone_and_releases_guard_on_error() {
         let root = PathBuf::from(format!("/tmp/xsim-boot-lock-{}", now_nanos()));
         let udid = "22222222-3333-4444-8555-777777777777";
         let (paths, runtime, device) = make_synthetic_boot_inputs(&root, udid);
-        let ctx = crate::execute::SimctlContext {
+        let mut ctx = crate::execute::SimctlContext {
             paths: paths.clone(),
             engine: ContainerEngine::Podman,
             env_vars: BTreeMap::from([("XSIM_GPU_BACKEND".to_owned(), "lavapipe".to_owned())]),
             stdin_bytes: None,
         };
         let layout = device_layout(&paths, udid);
-        let preset_guard = crate::snapshot::device_guard(&ctx, &device).unwrap();
-        let boot_guard = lock_boot_data(&layout).unwrap();
-        let exclusive = File::open(&layout.device_dir).unwrap();
-        assert!(matches!(
-            exclusive.try_lock(),
-            Err(fs::TryLockError::WouldBlock)
-        ));
-        drop(boot_guard);
-        drop(preset_guard);
-
+        fs::create_dir_all(&layout.device_dir).unwrap();
+        let path = layout.device_dir.join(crate::preset::CONFIG);
+        for (cfg, expected) in [
+            ("{", "parse preset"),
+            (r#"{"timezone":"../etc/passwd"}"#, "invalid preset timezone"),
+        ] {
+            fs::write(&path, cfg).unwrap();
+            let err = crate::preset::boot(&ctx, &runtime, &device, false).unwrap_err();
+            assert!(err.contains(expected), "{err}");
+            File::open(&layout.device_dir).unwrap().lock().unwrap();
+        }
+        ctx.env_vars.insert("XSIM_HOST_TZ".into(), "UTC".into());
         let err = crate::preset::boot(&ctx, &runtime, &device, false).unwrap_err();
         assert!(err.contains("iokit-power-bridge"), "{err}");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn bounded_commands_reap_hung_subprocesses_and_keep_output() {
+        let start = Instant::now();
+        let err = bounded_output(
+            Command::new("sh").args(["-c", "echo marker; sleep 30 & wait"]),
+            Duration::from_millis(250),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out") && err.contains("marker"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn fallback_copy_keeps_relative_and_dangling_symlinks() {
+        let root = PathBuf::from(format!("/tmp/xsim-copy-{}", now_nanos()));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("Versions/A")).unwrap();
+        for (name, target) in [("Current", "Versions/A"), ("Missing", "Versions/B")] {
+            std::os::unix::fs::symlink(target, src.join(name)).unwrap();
+        }
+        crate::template::copy_dir_recursive(&src, &dst).unwrap();
+        assert_eq!(
+            fs::read_link(dst.join("Current")).unwrap(),
+            Path::new("Versions/A")
+        );
+        assert_eq!(
+            fs::read_link(dst.join("Missing")).unwrap(),
+            Path::new("Versions/B")
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

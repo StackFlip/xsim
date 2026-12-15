@@ -303,7 +303,7 @@ pub(crate) fn boot(
     dev: &StoredDevice,
     fresh: bool,
 ) -> Result<SessionRecord, String> {
-    let _guard = crate::snapshot::device_guard(ctx, dev)?;
+    let guard = crate::snapshot::device_guard(ctx, dev, crate::snapshot::DeviceAccess::Shared)?;
     let path = device_layout(&ctx.paths, &dev.udid).device_dir.join(CONFIG);
     let mut env = ctx.env_vars.clone();
     if !env.contains_key("XSIM_HOST_TZ") && path.try_exists().map_err(|e| e.to_string())? {
@@ -317,5 +317,5 @@ pub(crate) fn boot(
             .ok_or("invalid preset timezone")?;
         env.insert("XSIM_HOST_TZ".to_owned(), zone.to_owned());
     }
-    boot_device(&ctx.paths, rt, dev, ctx.engine, fresh, &env)
+    boot_device(&ctx.paths, rt, dev, ctx.engine, fresh, &env, guard)
 }

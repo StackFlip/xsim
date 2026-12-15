@@ -495,125 +495,125 @@ fn exec_create(
     SimctlOutcome::ok_text(format!("{udid}\n"))
 }
 
+// Keep the entire selection locked through the mutation and registry update.
+fn lock_selection<'a>(
+    ctx: &SimctlContext,
+    devices: impl Iterator<Item = &'a StoredDevice>,
+) -> Result<Vec<(String, fs::File)>, SimctlOutcome> {
+    let mut locked = Vec::new();
+    for dev in devices {
+        let layout = device_layout(&ctx.paths, &dev.udid);
+        crate::snapshot::ensure_device_directory(ctx, dev, &layout.device_dir)
+            .map_err(|e| SimctlOutcome::err(1, e))?;
+        let guard = crate::template::try_device_lock(&layout)
+            .map_err(|e| SimctlOutcome::err(1, e))?
+            .ok_or_else(|| {
+                SimctlOutcome::err(EXIT_INVALID_STATE, format!("Device is busy ({})", dev.udid))
+            })?;
+        let record =
+            load_session_record(&ctx.paths, &dev.udid).map_err(|e| SimctlOutcome::err(1, e))?;
+        let state = record
+            .as_ref()
+            .map_or(SessionState::Dead, inspect_session_state);
+        if let Some(label) = active_state_label(state) {
+            return Err(SimctlOutcome::err(
+                EXIT_INVALID_STATE,
+                format!("Device is {label} ({})", dev.udid),
+            ));
+        }
+        locked.push((dev.udid.clone(), guard));
+    }
+    Ok(locked)
+}
+
 fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
-    let state = match load_reconciled_state(ctx) {
+    let (runtimes, set) = match load_inventory(&ctx.paths) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let mut deleted_udids = Vec::new();
-    for (idx, dev) in state.set.devices.iter().enumerate() {
-        let sess_state = state
-            .session_states
-            .get(idx)
-            .copied()
-            .unwrap_or(SessionState::Dead);
-        let is_available = state
-            .runtimes
+    let selected = set.devices.iter().filter(|dev| match target {
+        DeleteTarget::All => true,
+        DeleteTarget::Unavailable => !runtimes
             .iter()
-            .any(|r| r.runtime_identifier == dev.runtime_identifier);
-        let should_delete = match target {
-            DeleteTarget::All => true,
-            DeleteTarget::Unavailable => !is_available,
-            DeleteTarget::Device(sel) => dev.udid.eq_ignore_ascii_case(sel) || dev.name == *sel,
-        };
-        if should_delete {
-            if let Some(state_name) = active_state_label(sess_state) {
-                return SimctlOutcome::err(
-                    EXIT_INVALID_STATE,
-                    format!(
-                        "Unable to delete device in current state: {state_name} ({})",
-                        dev.udid
-                    ),
-                );
-            }
-            if let Err(err) = crate::session::remove_dir_tree(
-                &device_layout(&ctx.paths, &dev.udid).device_dir,
-                ctx.engine,
-            ) {
-                return SimctlOutcome::err(1, err);
-            }
-            deleted_udids.push(dev.udid.clone());
-        }
-    }
+            .any(|r| r.runtime_identifier == dev.runtime_identifier),
+        DeleteTarget::Device(sel) => dev.udid.eq_ignore_ascii_case(sel) || dev.name == *sel,
+    });
+    let locked = match lock_selection(ctx, selected) {
+        Ok(locked) => locked,
+        Err(err) => return err,
+    };
     if let DeleteTarget::Device(sel) = target
-        && deleted_udids.is_empty()
+        && locked.is_empty()
     {
         return SimctlOutcome::err(EXIT_INVALID_DEVICE, format!("Invalid device: {sel}"));
     }
-    if let Err(err) = remove_deleted_devices_from_set(&ctx.paths, &deleted_udids) {
-        return SimctlOutcome::err(1, err);
-    }
-    SimctlOutcome::ok_text(String::new())
-}
-
-fn remove_deleted_devices_from_set(
-    paths: &XsimPaths,
-    deleted_udids: &[String],
-) -> Result<(), String> {
-    update_device_set(paths, |set| {
-        set.devices
-            .retain(|dev| !deleted_udids.iter().any(|u| u == &dev.udid));
+    // Keep lazy directory creation out until the registry reflects every removal.
+    // Persist the successful prefix even when a later filesystem operation fails.
+    let mut removal_error = None;
+    let result = update_device_set(&ctx.paths, |set| {
+        for (udid, _) in &locked {
+            let layout = device_layout(&ctx.paths, udid);
+            if let Err(err) = crate::session::remove_dir_tree(&layout.device_dir, ctx.engine) {
+                removal_error = Some(err);
+                break;
+            }
+            set.devices.retain(|dev| dev.udid != *udid);
+        }
         set.pairs.retain(|pair| {
             set.devices.iter().any(|d| d.udid == pair.watch_udid)
                 && set.devices.iter().any(|d| d.udid == pair.phone_udid)
         });
         Ok(())
-    })
+    });
+    match (result, removal_error) {
+        (Err(update), Some(err)) => {
+            SimctlOutcome::err(1, format!("{err}; update device set: {update}"))
+        }
+        (Err(err), None) | (Ok(()), Some(err)) => SimctlOutcome::err(1, err),
+        (Ok(()), None) => SimctlOutcome::ok_text(String::new()),
+    }
 }
 
 fn exec_erase(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
-    let state = match load_reconciled_state(ctx) {
-        Ok(s) => s,
+    let set = match load_device_set(&ctx.paths) {
+        Ok(set) => set,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let mut erased_any = false;
-    for (idx, dev) in state.set.devices.iter().enumerate() {
-        let sess_state = state
-            .session_states
-            .get(idx)
-            .copied()
-            .unwrap_or(SessionState::Dead);
-        let matches_target = match target {
-            EraseTarget::All => true,
-            EraseTarget::Device(sel) => dev.udid.eq_ignore_ascii_case(sel) || dev.name == *sel,
-        };
-        if matches_target {
-            if let Some(state_name) = active_state_label(sess_state) {
-                return SimctlOutcome::err(
-                    EXIT_INVALID_STATE,
-                    format!(
-                        "Unable to erase contents and settings in current state: {state_name} ({})",
-                        dev.udid
-                    ),
-                );
-            }
-            erased_any = true;
-            let _guard = match crate::snapshot::device_guard(ctx, dev) {
-                Ok(lock) => lock,
-                Err(err) => return SimctlOutcome::err(1, err),
-            };
-            let layout = device_layout(&ctx.paths, &dev.udid);
-            if let Err(err) = crate::session::remove_dir_tree(&layout.session_dir, ctx.engine) {
-                return SimctlOutcome::err(1, err);
-            }
-            if let Err(err) = fs::remove_file(layout.device_dir.join(crate::preset::CONFIG))
+    let selected = set.devices.iter().filter(|dev| match target {
+        EraseTarget::All => true,
+        EraseTarget::Device(sel) => dev.udid.eq_ignore_ascii_case(sel) || dev.name == *sel,
+    });
+    let locked = match lock_selection(ctx, selected) {
+        Ok(locked) => locked,
+        Err(err) => return err,
+    };
+    for (udid, _) in &locked {
+        let layout = device_layout(&ctx.paths, udid);
+        if let Err(err) = crate::session::remove_dir_tree(&layout.session_dir, ctx.engine) {
+            return SimctlOutcome::err(1, err);
+        }
+        for file in [
+            layout.session_json,
+            layout.device_dir.join(crate::preset::CONFIG),
+        ] {
+            if let Err(err) = fs::remove_file(&file)
                 && err.kind() != std::io::ErrorKind::NotFound
             {
-                return SimctlOutcome::err(1, format!("remove device preset failed: {err}"));
+                return SimctlOutcome::err(1, format!("remove {} failed: {err}", file.display()));
             }
-            let net_dir = layout.device_dir.join("net");
-            if net_dir.exists()
-                && let Err(err) = fs::remove_dir_all(&net_dir)
-            {
-                return SimctlOutcome::err(1, format!("remove device net dir failed: {err}"));
-            }
-            if let Err(err) = fs::create_dir_all(&layout.data_dir) {
-                return SimctlOutcome::err(1, format!("recreate device data dir failed: {err}"));
-            }
+        }
+        let net_dir = layout.device_dir.join("net");
+        if net_dir.exists()
+            && let Err(err) = fs::remove_dir_all(&net_dir)
+        {
+            return SimctlOutcome::err(1, format!("remove device net dir failed: {err}"));
+        }
+        if let Err(err) = fs::create_dir_all(&layout.data_dir) {
+            return SimctlOutcome::err(1, format!("recreate device data dir failed: {err}"));
         }
     }
     if let EraseTarget::Device(sel) = target
-        && !erased_any
+        && locked.is_empty()
     {
         return SimctlOutcome::err(EXIT_INVALID_DEVICE, format!("Invalid device: {sel}"));
     }
@@ -759,21 +759,38 @@ fn exec_boot(ctx: &SimctlContext, selector: &str, fresh: bool) -> SimctlOutcome 
         Ok(r) => r,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    if let Err(err) = crate::preset::boot(ctx, rt, &dev, fresh) {
-        return SimctlOutcome::err(1, err);
-    }
-    if let Err(err) = flush_pending_offline_apps(ctx, &dev, rt) {
+    if let Err(err) = boot_and_flush(ctx, rt, &dev, fresh) {
         return SimctlOutcome::err(1, err);
     }
     touch_last_booted_at(ctx, &dev.udid)
 }
 
+fn boot_and_flush(
+    ctx: &SimctlContext,
+    rt: &DiscoveredRuntime,
+    dev: &StoredDevice,
+    fresh: bool,
+) -> Result<SessionRecord, String> {
+    let record = crate::preset::boot(ctx, rt, dev, fresh)?;
+    if let Err(err) = flush_pending_offline_apps(ctx, &record, rt) {
+        return Err(rollback_boot(ctx, &record, err));
+    }
+    Ok(record)
+}
+
+fn rollback_boot(ctx: &SimctlContext, record: &SessionRecord, err: String) -> String {
+    match shutdown_device(&ctx.paths, record) {
+        Ok(()) => err,
+        Err(cleanup) => format!("{err}; shutdown failed: {cleanup}"),
+    }
+}
+
 fn flush_pending_offline_apps(
     ctx: &SimctlContext,
-    dev: &StoredDevice,
+    record: &SessionRecord,
     rt: &DiscoveredRuntime,
 ) -> Result<(), String> {
-    let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
+    let data_dir = device_layout(&ctx.paths, &record.udid).data_dir;
     let pending_root = data_dir.join(crate::session::PENDING_OFFLINE_INSTALLS_REL);
     let pending = collect_pending_app_bundles(&pending_root);
     if pending.is_empty() {
@@ -785,10 +802,8 @@ fn flush_pending_offline_apps(
                 .to_owned(),
         );
     };
-    let record = load_session_record(&ctx.paths, &dev.udid)?
-        .ok_or_else(|| "simctl boot: missing live session record for offline install".to_owned())?;
     for (bundle_dir, app_path) in pending {
-        let out = exec_install_booted(&record, &data_dir, &appctl, &app_path, ctx.engine);
+        let out = exec_install_booted(record, &data_dir, &appctl, &app_path, ctx.engine);
         if out.exit_code != 0 {
             let detail = if out.stderr.trim().is_empty() {
                 format!("exit code {}", out.exit_code)
@@ -1072,22 +1087,24 @@ fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
         &device_layout(&ctx.paths, &dev.udid).data_dir,
         &ctx.env_vars,
     );
-    if let Err(err) = crate::preset::boot(ctx, rt, &dev, false) {
-        return SimctlOutcome::err(1, err);
-    }
-    let record = match load_session_record(&ctx.paths, &dev.udid) {
-        Ok(Some(r)) => r,
-        Ok(None) => return SimctlOutcome::err(1, "missing session record after prewarm boot"),
+    let record = match boot_and_flush(ctx, rt, &dev, false) {
+        Ok(record) => record,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    if let Err(err) = wait_for_prewarm_settle(&ctx.paths, &record, settle_timeout_secs) {
-        drop(shutdown_device(&ctx.paths, &record));
-        return SimctlOutcome::err(1, err);
+    finish_prewarm(ctx, &record, settle_timeout_secs)
+}
+
+fn finish_prewarm(
+    ctx: &SimctlContext,
+    record: &SessionRecord,
+    settle_timeout_secs: u64,
+) -> SimctlOutcome {
+    if let Err(err) = wait_for_prewarm_settle(&ctx.paths, record, settle_timeout_secs)
+        .and_then(|()| standby_device(&ctx.paths, record))
+    {
+        return SimctlOutcome::err(1, rollback_boot(ctx, record, err));
     }
-    if let Err(err) = standby_device(&ctx.paths, &record) {
-        return SimctlOutcome::err(1, err);
-    }
-    touch_last_booted_at(ctx, &dev.udid)
+    touch_last_booted_at(ctx, &record.udid)
 }
 
 fn exec_template(ctx: &SimctlContext, action: &TemplateAction) -> SimctlOutcome {
@@ -1262,7 +1279,7 @@ fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) ->
                 Ok(r) => r,
                 Err(err) => return SimctlOutcome::err(1, err),
             };
-            match crate::preset::boot(ctx, rt, &dev, false) {
+            match boot_and_flush(ctx, rt, &dev, false) {
                 Ok(rec) => rec,
                 Err(err) => return SimctlOutcome::err(1, err),
             }
@@ -1389,6 +1406,35 @@ fn exec_terminate(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> Simct
     }
 }
 
+pub(crate) fn offline_guard(
+    ctx: &SimctlContext,
+    dev: &StoredDevice,
+) -> Result<fs::File, SimctlOutcome> {
+    let guard = crate::snapshot::device_guard(ctx, dev, crate::snapshot::DeviceAccess::Offline)
+        .map_err(|e| SimctlOutcome::err(1, e))?;
+    let (_, _, state, _) = resolve_device_and_session(ctx, &dev.udid)
+        .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
+    if let Some(label) = active_state_label(state) {
+        return Err(SimctlOutcome::err(
+            EXIT_INVALID_STATE,
+            format!("Device is {label} ({})", dev.udid),
+        ));
+    }
+    Ok(guard)
+}
+
+fn app_mutation_guard(
+    ctx: &SimctlContext,
+    dev: &StoredDevice,
+    state: SessionState,
+) -> Result<fs::File, SimctlOutcome> {
+    if state == SessionState::Dead {
+        return offline_guard(ctx, dev);
+    }
+    crate::snapshot::device_guard(ctx, dev, crate::snapshot::DeviceAccess::Shared)
+        .map_err(|e| SimctlOutcome::err(1, e))
+}
+
 fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlOutcome {
     let (dev, maybe_rec, sess_state, runtimes) = match resolve_device_and_session(ctx, selector) {
         Ok(tuple) => tuple,
@@ -1400,9 +1446,9 @@ fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlO
             format!("Unable to install in current state: Standby ({})", dev.udid),
         );
     }
-    let _guard = match crate::snapshot::device_guard(ctx, &dev) {
+    let _guard = match app_mutation_guard(ctx, &dev, sess_state) {
         Ok(lock) => lock,
-        Err(err) => return SimctlOutcome::err(1, err),
+        Err(err) => return err,
     };
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
     let rt = find_device_runtime(&runtimes, &dev);
@@ -1414,6 +1460,9 @@ fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlO
     let app_path = prepared.app_path();
     if let (Some(record), Some(appctl)) = (maybe_rec, appctl_darwin_path(rt)) {
         return exec_install_booted(&record, &data_dir, &appctl, app_path, ctx.engine);
+    }
+    if sess_state != SessionState::Dead {
+        return SimctlOutcome::err(EXIT_UNSUPPORTED, "in-guest appctl bridge is unavailable");
     }
     if let Err(err) = crate::session::install_app(&data_dir, app_path, ctx.engine) {
         return SimctlOutcome::err(1, err);
@@ -1464,9 +1513,9 @@ fn exec_uninstall(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> Simct
             ),
         );
     }
-    let _guard = match crate::snapshot::device_guard(ctx, &dev) {
+    let _guard = match app_mutation_guard(ctx, &dev, sess_state) {
         Ok(lock) => lock,
-        Err(err) => return SimctlOutcome::err(1, err),
+        Err(err) => return err,
     };
     let rt = find_device_runtime(&runtimes, &dev);
     let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
@@ -1488,6 +1537,9 @@ fn exec_uninstall(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> Simct
             }
             Err(err) => SimctlOutcome::err(1, err),
         };
+    }
+    if sess_state != SessionState::Dead {
+        return SimctlOutcome::err(EXIT_UNSUPPORTED, "in-guest appctl bridge is unavailable");
     }
     if let Err(err) = crate::session::uninstall_app(rt, &data_dir, bundle_id, ctx.engine) {
         return SimctlOutcome::err(1, err);
@@ -1956,6 +2008,17 @@ mod tests {
             },
         };
         assert_eq!(appctl_darwin_path(Some(&rt)), None);
+        let (root, ctx, record) = selector_fixture();
+        let pending = device_layout(&ctx.paths, &record.udid)
+            .data_dir
+            .join(crate::session::PENDING_OFFLINE_INSTALLS_REL)
+            .join("id/Pending.app");
+        flush_pending_offline_apps(&ctx, &record, &rt).unwrap();
+        fs::create_dir_all(&pending).unwrap();
+        let err = flush_pending_offline_apps(&ctx, &record, &rt).unwrap_err();
+        assert!(err.contains("offline-installed apps queued"));
+        assert!(pending.exists());
+        fs::remove_dir_all(root).unwrap();
         assert!(fs::write(bridges.join("xsim-appctl"), b"").is_ok());
         assert_eq!(
             appctl_darwin_path(Some(&rt)),
@@ -2702,6 +2765,35 @@ mod tests {
         for udid in udids {
             assert!(!device_layout(&ctx.paths, &udid).session_json.exists());
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prewarm_standby_failure_removes_the_new_session() {
+        let (root, ctx, mut rec) = selector_fixture();
+        rec.engine = "/bin/false".to_owned();
+        rec.cgroup_freeze_path = Some(root.join("missing/cgroup.freeze"));
+        rec.socket_dir = root.join("sock");
+        fs::create_dir_all(&rec.socket_dir).unwrap();
+        fs::create_dir_all(&rec.session_dir).unwrap();
+        fs::write(rec.session_dir.join("home-ready"), "1").unwrap();
+        fs::write(
+            rec.session_dir.join("boot-phases.json"),
+            r#"{"deferred_jobs":[]}"#,
+        )
+        .unwrap();
+        crate::store::save_session_record(&ctx.paths, &rec).unwrap();
+        let (stop, server) = spawn_mock_serve_health(&rec.socket_dir.join("serve.sock"));
+        let result = finish_prewarm(&ctx, &rec, 1);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        assert_eq!(result.exit_code, 1);
+        assert!(result.stderr.contains("pause"), "{}", result.stderr);
+        assert!(
+            load_session_record(&ctx.paths, &rec.udid)
+                .unwrap()
+                .is_none()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -151,7 +151,7 @@ fn dir_is_nonempty(dir: &Path) -> Result<bool, String> {
     Ok(entries.next().is_some())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst)
         .map_err(|e| format!("create_dir_all `{}` failed: {e}", dst.display()))?;
     let entries =
@@ -477,12 +477,24 @@ fn ready_for_auto_capture(layout: &DeviceLayout) -> bool {
         && no_user_apps(&layout.data_dir)
 }
 
-// Pair with lock_boot_data so a boot cannot start between inspection and publication.
+// Pair with preset::boot so a boot cannot start between inspection and publication.
 fn lock_idle_device(
     paths: &XsimPaths,
     dev: &StoredDevice,
     layout: &DeviceLayout,
 ) -> Result<Option<File>, String> {
+    let Some(guard) = try_device_lock(layout)? else {
+        return Ok(None);
+    };
+    if let Some(record) = load_session_record(paths, &dev.udid)?
+        && inspect_session_state(&record) != SessionState::Dead
+    {
+        return Ok(None);
+    }
+    Ok(Some(guard))
+}
+
+pub(crate) fn try_device_lock(layout: &DeviceLayout) -> Result<Option<File>, String> {
     let guard = match File::open(&layout.device_dir) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -492,11 +504,6 @@ fn lock_idle_device(
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => return Ok(None),
         Err(e) => return Err(format!("lock device dir: {e}")),
-    }
-    if let Some(record) = load_session_record(paths, &dev.udid)?
-        && inspect_session_state(&record) != SessionState::Dead
-    {
-        return Ok(None);
     }
     Ok(Some(guard))
 }

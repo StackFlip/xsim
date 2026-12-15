@@ -20,6 +20,7 @@ if __package__ is None:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from runtime.bench_fleet_matrix import _read_proc_rss_mib
+from runtime.bench_stage_b_fps import ShmFrameSampler
 from runtime.run_compat_suite import analyze_png_metrics
 from runtime.xctest_runner import unix_get
 
@@ -143,16 +144,62 @@ def active_swipes(sock: Path) -> tuple[int, float]:
     return frames, round(frames / elapsed, 3)
 
 
-def memory(record: dict[str, Any]) -> dict[str, Any]:
-    rss = {
-        key: _read_proc_rss_mib(record[key]) for key in ("gpud_pid", "serve_pid", "container_pid") if record.get(key)
+def frame_timing(times: list[float]) -> dict[str, float | None]:
+    """Use actual observed arrivals, excluding idle time before and after the swipes."""
+    intervals = sorted((b - a) * 1000 for a, b in zip(times, times[1:], strict=False) if b > a)
+    span = times[-1] - times[0] if times else 0
+    return {
+        "active_span_fps": round((len(times) - 1) / span, 3) if span > 0 else None,
+        "inter_frame_ms_p50": round(intervals[math.ceil(len(intervals) * 0.5) - 1], 3) if intervals else None,
+        "inter_frame_ms_p95": round(intervals[math.ceil(len(intervals) * 0.95) - 1], 3) if intervals else None,
     }
+
+
+def _counters(path: Path) -> dict[str, int]:
+    with suppress(OSError, ValueError):
+        fields = (line.split() for line in path.read_text().splitlines())
+        return {f[0].rstrip(":"): int(f[1]) for f in fields if len(f) >= 2 and f[1].isdigit()}
+    return {}
+
+
+def _counter(path: Path) -> int | None:
+    with suppress(OSError, ValueError):
+        return int(path.read_text())
+    return None
+
+
+def memory(record: dict[str, Any]) -> dict[str, Any]:
+    rss = {}
+    for key in ("gpud_pid", "serve_pid", "container_pid"):
+        if record.get(key):
+            rss[key] = None
+            with suppress(OSError, ValueError):
+                rss[key] = _read_proc_rss_mib(record[key])
     cgroup = None
+    stats = {}
     if freeze := record.get("cgroup_freeze_path"):
-        path = Path(freeze).with_name("memory.current")
-        if path.is_file():
-            cgroup = int(path.read_text())
-    return {"cgroup_memory_bytes": cgroup, "process_rss_mib": rss}
+        base = Path(freeze).parent
+        cgroup = _counter(base / "memory.current")
+        stats = _counters(base / "memory.stat")
+    ksm = Path("/sys/kernel/mm/ksm")
+    pss = shared = None
+    if pid := record.get("gpud_pid"):
+        proc = Path(f"/proc/{pid}")
+        pss = _counters(proc / "smaps_rollup").get("Pss")
+        shared = _counter(proc / "ksm_merging_pages")
+        if shared is None:
+            shared = _counters(proc / "ksm_stat").get("ksm_merging_pages")
+    return {
+        "cgroup_memory_bytes": cgroup,
+        "process_rss_mib": rss,
+        "cgroup_anon_bytes": stats.get("anon"),
+        "cgroup_file_bytes": stats.get("file"),
+        "cgroup_shmem_bytes": stats.get("shmem"),
+        "gpud_pss_mib": round(pss / 1024, 3) if pss is not None else None,
+        "ksm_pages_shared": _counter(ksm / "pages_shared"),
+        "ksm_pages_sharing": _counter(ksm / "pages_sharing"),
+        "gpud_pages_shared": shared,
+    }
 
 
 def sample(record: dict[str, Any], profile: str, dest: Path, seconds: float) -> dict[str, Any]:
@@ -173,9 +220,15 @@ def sample(record: dict[str, Any], profile: str, dest: Path, seconds: float) -> 
     metrics["nonwhite_frac"] = round(sum(min(pixel) < 235 for pixel in grid) / len(grid), 4)
     metrics["color_frac"] = round(sum(max(pixel) - min(pixel) >= 20 for pixel in grid) / len(grid), 4)
     active_frames, active_fps = 0, 0.0
+    sampler = ShmFrameSampler(sock.with_name("frames.shm"))
     if sock.exists():
-        with suppress(OSError, ValueError, TimeoutError):
-            active_frames, active_fps = active_swipes(sock)
+        if sampler.shm_path.is_file():
+            sampler.start()
+        try:
+            with suppress(OSError, ValueError, TimeoutError):
+                active_frames, active_fps = active_swipes(sock)
+        finally:
+            sampler.stop()
     return {
         "profile": profile,
         "width": width,
@@ -185,6 +238,7 @@ def sample(record: dict[str, Any], profile: str, dest: Path, seconds: float) -> 
         "fps": round((after - before) / elapsed, 3),
         "active_frames": active_frames,
         "active_fps": active_fps,
+        **frame_timing(sampler.slice_timestamps(0, sampler.mark())),
         "screenshot": str(shot),
         "visual": metrics,
         **memory(record),

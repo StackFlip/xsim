@@ -1,7 +1,7 @@
 //! Named offline snapshots. Unlike golden templates these retain every user app.
 
 use std::fs::{self, File};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::process::Command;
 
@@ -106,20 +106,50 @@ pub(crate) fn parse(args: &[String]) -> Result<SimctlCommand, SimctlParseError> 
     Ok(SimctlCommand::Snapshot { action, json })
 }
 
-// Shared during boot and offline mutations, exclusive during snapshot I/O.
-// Lock the device directory itself because restore replaces the data inode.
-pub(crate) fn device_guard(ctx: &SimctlContext, dev: &StoredDevice) -> Result<File, String> {
-    let lock = open_device_dir(&device_layout(&ctx.paths, &dev.udid).device_dir)?;
-    lock.lock_shared()
-        .map_err(|e| format!("device lock: {e}"))?;
+// Restore replaces the data inode. Always lock the stable device directory first.
+// Boot readers may coexist, but an offline write must exclude even an in-flight boot.
+#[derive(Clone, Copy)]
+pub(crate) enum DeviceAccess {
+    Shared,
+    Offline,
+}
+
+pub(crate) fn device_guard(
+    ctx: &SimctlContext,
+    dev: &StoredDevice,
+    access: DeviceAccess,
+) -> Result<File, String> {
+    let path = device_layout(&ctx.paths, &dev.udid).device_dir;
+    ensure_device_directory(ctx, dev, &path)?;
+    let lock = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    match access {
+        DeviceAccess::Shared => lock.lock_shared(),
+        DeviceAccess::Offline => lock.lock(),
+    }
+    .map_err(|e| format!("device lock: {e}"))?;
+    // A concurrent delete can unlink the directory while we wait for its lock.
+    if lock.metadata().map_err(|e| e.to_string())?.nlink() == 0 {
+        return Err(format!("device {} was deleted", dev.udid));
+    }
     Ok(lock)
 }
 
-fn open_device_dir(path: &Path) -> Result<File, String> {
-    // An offline device can be registered before its first install creates data/.
-    fs::create_dir_all(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    require_dir(path)?;
-    File::open(path).map_err(|e| format!("open {}: {e}", path.display()))
+// Creating an uninitialized device must not recreate a directory just removed by delete.
+// Release the registry lock before taking the device lock.
+pub(crate) fn ensure_device_directory(
+    ctx: &SimctlContext,
+    dev: &StoredDevice,
+    path: &Path,
+) -> Result<(), String> {
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        let _registry = crate::store::lock_device_set(&ctx.paths)?;
+        let set = crate::store::load_device_set(&ctx.paths)?;
+        if !set.devices.iter().any(|d| d.udid == dev.udid) {
+            return Err(format!("device {} was deleted", dev.udid));
+        }
+        fs::create_dir_all(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    }
+    require_dir(path)
 }
 
 fn failure(e: impl std::fmt::Display) -> SimctlOutcome {
@@ -139,9 +169,11 @@ fn run(
     fs::create_dir_all(&root).map_err(failure)?;
     require_dir(&root).map_err(failure)?;
     let lock = File::open(&root).map_err(failure)?;
-    lock.lock().map_err(failure)?;
     let (name, selector) = match action {
-        SnapshotAction::List => return list(&root, json).map_err(failure),
+        SnapshotAction::List => {
+            lock.lock_shared().map_err(failure)?;
+            return list(&root, json).map_err(failure);
+        }
         SnapshotAction::Delete { name } => (name, None),
         SnapshotAction::Save { device, name, .. } | SnapshotAction::Restore { device, name } => {
             (name, Some(device))
@@ -152,6 +184,7 @@ fn run(
     }
     let path = root.join(name);
     let Some(selector) = selector else {
+        lock.lock().map_err(failure)?;
         let meta = read_metadata(&path, name).map_err(failure)?;
         let tomb = root.join(format!(".delete:{}", nonce_tag()));
         fs::rename(&path, &tomb).map_err(failure)?;
@@ -161,8 +194,7 @@ fn run(
     let (selected, _, _, _) =
         resolve_device_and_session(ctx, selector).map_err(|(c, m)| SimctlOutcome::err(c, m))?;
     let layout = device_layout(&ctx.paths, &selected.udid);
-    let device_lock = open_device_dir(&layout.device_dir).map_err(failure)?;
-    device_lock.lock().map_err(failure)?;
+    let _device_lock = device_guard(ctx, &selected, DeviceAccess::Offline).map_err(failure)?;
     // A boot may have finished while we waited for the device lock.
     let (dev, _, state, _) = resolve_device_and_session(ctx, &selected.udid)
         .map_err(|(c, m)| SimctlOutcome::err(c, m))?;
@@ -175,6 +207,8 @@ fn run(
             ),
         ));
     }
+    // List and delete never take a device lock. Only save/restore nest these locks.
+    lock.lock().map_err(failure)?;
     let data = layout.data_dir;
     if let SnapshotAction::Save { force, .. } = action {
         let meta = save(ctx.engine, &dev, &data, &path, name, *force).map_err(failure)?;

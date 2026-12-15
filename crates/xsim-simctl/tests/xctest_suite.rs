@@ -807,11 +807,12 @@ fn seed_fleet_lease(ctx: &SimctlContext, udid: &str, owner_kind: &str) -> PathBu
         "udid": udid,
         "holder_id": format!("{owner_kind}-1111"),
         "holder_pid": pid,
-        "holder_start_ticks": 1,
+        "holder_start_ticks": xsim_simctl::session::read_proc_starttime(pid),
+        "external_process_lease": owner_kind=="simctl",
         "owner_kind": owner_kind,
         "reset_policy": "warm",
         "acquired_unix_ms": 1,
-        "expires_unix_ms": u64::MAX / 2
+        "expires_unix_ms": if owner_kind=="simctl" {0} else {u64::MAX/2}
     });
     assert!(fs::write(&lease_file, lease.to_string()).is_ok());
     lease_file
@@ -1331,7 +1332,6 @@ fn mock_watchdog(
 
 #[test]
 fn pool_replaces_failed_device_releases_lease_and_keeps_work_on_replacement() {
-    use std::io::{Read as _, Write as _};
     let root = fresh_temp_dir("watchdog");
     let ctx = make_ctx(&root);
     let pool = ctx.paths.state_dir.join("fleet/pool/ios");
@@ -1342,24 +1342,7 @@ fn pool_replaces_failed_device_releases_lease_and_keeps_work_on_replacement() {
     }
     let listener = mock_watchdog(&ctx, &root, "B").unwrap();
     fs::write(root.join("B/cgroup.freeze"), "1\n").unwrap();
-    let server = std::thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
-        let start = std::time::Instant::now();
-        let mut requests = 0;
-        while start.elapsed().as_secs() < 10 && requests < 3 {
-            let Ok((mut stream, _)) = listener.accept() else {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                continue;
-            };
-            let mut buf = [0; 1024];
-            let n = stream.read(&mut buf).unwrap();
-            assert!(buf[..n].starts_with(b"GET /health "));
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"ok\":true}")
-                .unwrap();
-            requests += 1;
-        }
-    });
+    let server = serve_health_replies(listener, vec![HEALTHY; 2]);
     let script = r#"
 test "$3" = B
 test ! -f "$XSIM_STATE_DIR/fleet/leases/A.json"
@@ -1392,7 +1375,7 @@ echo "Test Case '-[Test $SIMCTL_CHILD_XSIM_SHARD_TEST_ID]' passed (0.1 seconds).
 }
 
 fn seed_session_with_pid(ctx: &SimctlContext, root: &Path, udid: &str, pid: u32) {
-    let starttime = xsim_simctl::session::read_proc_starttime(pid);
+    let starttime = xsim_simctl::session::read_proc_starttime(pid).unwrap_or(1);
     assert!(
         fs::write(
             ctx.paths
@@ -1412,7 +1395,6 @@ fn seed_session_with_pid(ctx: &SimctlContext, root: &Path, udid: &str, pid: u32)
 
 #[test]
 fn pool_replace_cleans_dead_session_and_simctl_lease() {
-    use std::io::{Read as _, Write as _};
     use xsim_runtime::supervisor::{
         FleetSupervisor, HostAdmissionPolicy, LeaseOwnerKind, LeaseRequest,
     };
@@ -1438,24 +1420,7 @@ fn pool_replace_cleans_dead_session_and_simctl_lease() {
     let listener = mock_watchdog(&ctx, &root, "B").unwrap();
     seed_session_with_pid(&ctx, &root, "B", pid);
     fs::write(root.join("B/cgroup.freeze"), "1\n").unwrap();
-    let server = std::thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
-        let start = std::time::Instant::now();
-        let mut requests = 0;
-        while start.elapsed().as_secs() < 10 && requests < 3 {
-            let Ok((mut stream, _)) = listener.accept() else {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                continue;
-            };
-            let mut buf = [0; 1024];
-            let n = stream.read(&mut buf).unwrap();
-            assert!(buf[..n].starts_with(b"GET /health "));
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"ok\":true}")
-                .unwrap();
-            requests += 1;
-        }
-    });
+    let server = serve_health_replies(listener, vec![HEALTHY; 2]);
     let outcome = run_ci_fixture(
         &ctx,
         &root,
@@ -1553,5 +1518,197 @@ fn stage_clears_stale_dirs_and_rejects_symlinks() {
     let failed = run_cmd(&ctx, &symlink_args);
     assert_eq!(failed.exit_code, 1);
     assert!(keep.join("sentinel").is_file());
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn serve_health_replies(
+    listener: std::os::unix::net::UnixListener,
+    replies: Vec<&'static str>,
+) -> std::thread::JoinHandle<()> {
+    use std::io::{Read as _, Write as _};
+    std::thread::spawn(move || {
+        assert!(listener.set_nonblocking(true).is_ok());
+        let start = std::time::Instant::now();
+        for body in replies {
+            let mut stream = loop {
+                if let Ok((stream, _)) = listener.accept() {
+                    break stream;
+                }
+                assert!(start.elapsed().as_secs() < 10, "missing health request");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            let mut buf = [0; 1024];
+            assert!(stream.read(&mut buf).is_ok_and(|n| n > 0));
+            assert!(buf.starts_with(b"GET /health "));
+            assert!(write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").is_ok());
+        }
+    })
+}
+
+const HEALTHY: &str = r#"{"ok":true,"frames_received":2,"input_connected":true}"#;
+
+#[test]
+fn watchdog_requires_health_and_does_not_fault_on_transient_probe_failure() {
+    use xsim_simctl::session::{probe_device_watchdog, probe_serve_health};
+    let root = fresh_temp_dir("health");
+    let ctx = make_ctx(&root);
+    let listener = mock_watchdog(&ctx, &root, "A").unwrap();
+    let server = serve_health_replies(
+        listener,
+        vec!["", "{", "", r#"{"ok":false}"#, "{}", "", HEALTHY, HEALTHY],
+    );
+    for _ in 0..2 {
+        assert!(probe_serve_health(&root.join("A/serve.sock")).is_none());
+    }
+    for _ in 0..3 {
+        assert!(probe_device_watchdog(&ctx.paths, "A", std::time::Duration::from_secs(1)).is_err());
+    }
+    let pool = ctx.paths.state_dir.join("fleet/pool/ios");
+    fs::create_dir_all(&pool).unwrap();
+    fs::write(
+        pool.join("A.json"),
+        r#"{"udid":"A","slot_id":"A","state":"ready"}"#,
+    )
+    .unwrap();
+    let out = run_ci_fixture(
+        &ctx,
+        &root,
+        "echo \"Test Case '-[S b]' passed (0.1 seconds).\"",
+        &["--replace-dead"],
+    )
+    .unwrap();
+    assert_eq!(out.exit_code, 1);
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(report["passed_count"], 1);
+    assert_eq!(report["failed_count"], 1);
+    assert_eq!(report["device_replacements"], serde_json::json!([]));
+    assert!(ctx.paths.state_dir.join("devices/A/session.json").exists());
+    assert!(
+        fs::read_to_string(pool.join("A.json"))
+            .unwrap()
+            .contains("ready")
+    );
+    server.join().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sdk_staging_runner_and_artifact_failures_preserve_healthy_pool_session() {
+    let root = fresh_temp_dir("healthy");
+    let ctx = make_ctx(&root);
+    let listener = mock_watchdog(&ctx, &root, "A").unwrap();
+    let server = serve_health_replies(listener, vec![HEALTHY; 8]);
+    let pool = ctx.paths.state_dir.join("fleet/pool/ios");
+    fs::create_dir_all(&pool).unwrap();
+    fs::write(
+        pool.join("A.json"),
+        r#"{"udid":"A","slot_id":"A","state":"ready"}"#,
+    )
+    .unwrap();
+    let dir = ctx.paths.state_dir.join("devices/A");
+    fs::create_dir_all(dir.join("session/device/data")).unwrap();
+    let blocker = root.join("file");
+    fs::write(&blocker, "not a directory").unwrap();
+    let sdk = run_ci_fixture(
+        &ctx,
+        &root,
+        "exit 0",
+        &["--replace-dead", "--sdk-root", root.to_str().unwrap()],
+    )
+    .unwrap();
+    assert!(sdk.stderr.contains("Missing Apple"), "{}", sdk.stderr);
+    let lock = ctx.paths.state_dir.join(".xctest-A.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    let stage = run_ci_fixture(&ctx, &root, "exit 0", &["--replace-dead"]).unwrap();
+    assert!(stage.stderr.contains("Staging"), "{}", stage.stderr);
+    fs::remove_dir(lock).unwrap();
+    for script in [
+        "echo 'runner timed out'; exit 7",
+        "echo \"Test Case '-[S bad]' failed (0.1 seconds).\"; exit 1",
+    ] {
+        let out = run_ci_fixture(
+            &ctx,
+            &root,
+            script,
+            &[
+                "--replace-dead",
+                "--artifacts-dir",
+                blocker.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 1);
+        assert!(
+            out.stderr.contains("Artifact capture failed"),
+            "{}",
+            out.stderr
+        );
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(report["failed_count"], 2);
+        assert_eq!(report["device_replacements"], serde_json::json!([]));
+    }
+    assert!(dir.join("session.json").exists());
+    assert!(
+        fs::read_to_string(pool.join("A.json"))
+            .unwrap()
+            .contains("ready")
+    );
+    server.join().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn interrupted_case_replays_once_after_loss_even_if_artifacts_are_unwritable() {
+    let root = fresh_temp_dir("interrupted");
+    let ctx = make_ctx(&root);
+    let pool = ctx.paths.state_dir.join("fleet/pool/ios");
+    fs::create_dir_all(&pool).unwrap();
+    let mut servers = Vec::new();
+    for udid in ["A", "B"] {
+        let slot = serde_json::json!({"slot_id":udid,"udid":udid,"state":"ready"});
+        fs::write(pool.join(format!("{udid}.json")), slot.to_string()).unwrap();
+        let listener = mock_watchdog(&ctx, &root, udid).unwrap();
+        servers.push(serve_health_replies(
+            listener,
+            vec![HEALTHY; if udid == "A" { 2 } else { 1 }],
+        ));
+    }
+    let script = r#"
+cd "$XSIM_STATE_DIR"
+echo "$3 $SIMCTL_CHILD_XSIM_SHARD_TEST_ID" >> calls
+if test "$3" = A && test "$(wc -l < calls)" -eq 2; then
+    rm devices/A/session.json
+    echo "Test Case '-[Suite extra]' passed (0.1 seconds)."
+    kill -TERM $$
+fi
+echo "Test Case '-[Suite $SIMCTL_CHILD_XSIM_SHARD_TEST_ID]' passed (0.1 seconds)."
+"#;
+    let blocker = root.join("blocked");
+    fs::write(&blocker, "blocked").unwrap();
+    let out = run_ci_fixture(
+        &ctx,
+        &root,
+        script,
+        &[
+            "--replace-dead",
+            "--artifacts-dir",
+            blocker.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert!(out.stderr.contains("Artifact capture failed"));
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(report["passed_count"], 3);
+    assert_eq!(report["device_replacements"][0]["replacement_udid"], "B");
+    let calls = fs::read_to_string(ctx.paths.state_dir.join("calls")).unwrap();
+    let lines: Vec<_> = calls.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[1].strip_prefix("A "), lines[2].strip_prefix("B "));
+    assert_ne!(lines[0], lines[1]);
+    for server in servers {
+        server.join().unwrap();
+    }
     fs::remove_dir_all(root).unwrap();
 }

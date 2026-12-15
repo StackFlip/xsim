@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -11,7 +12,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import IO
 
@@ -165,13 +166,84 @@ def build_session_container_argv(
     )
 
 
+def proc_starttime(pid: int) -> int | None:
+    """Return start ticks, zero for an exited process, or None if identity is unavailable."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return None
+    fields = raw.rpartition(b")")[2].split()
+    if b")" not in raw or len(fields) <= 19 or not fields[19].isdigit():
+        return None
+    return 0 if fields[0] in (b"Z", b"X") else int(fields[19]) or None
+
+
+def proc_alive(pid: int | None, start: int | None) -> bool | None:
+    if type(pid) is not int or type(start) is not int or start <= 0:
+        return None
+    current = proc_starttime(pid)
+    return None if current is None else current == start
+
+
+def frozen_state(path: Path | None) -> bool | None:
+    if path:
+        with contextlib.suppress(OSError, ValueError):
+            return {"0": False, "1": True}.get(path.read_text().strip())
+    return None
+
+
+def _freeze_path(pid: int) -> Path | None:
+    with contextlib.suppress(OSError, ValueError):
+        for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+            if line.startswith("0::/"):
+                rel = Path(line[4:])
+                if rel.parts and ".." not in rel.parts and not rel.is_absolute():
+                    return Path("/sys/fs/cgroup") / rel / "cgroup.freeze"
+    return None
+
+
+@dataclass
+class ContainerWatch:
+    engine: str
+    name: str
+    pid: int | None = None
+    ticks: int | None = None
+    freeze: Path | None = None
+
+    def running(self, deadline: float) -> bool:
+        alive = proc_alive(self.pid, self.ticks)
+        frozen = frozen_state(self.freeze)
+        if alive is False or frozen is True:
+            return False
+        if alive and frozen is False:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        insp = subprocess.run(
+            [self.engine, "inspect", self.name, "--format", "{{.State.Running}}|{{.State.Paused}}|{{.State.Pid}}"],
+            capture_output=True,
+            text=True,
+            timeout=min(remaining, 5.0),
+        )
+        fields = insp.stdout.strip().split("|")
+        if insp.returncode or fields[:2] != ["true", "false"]:
+            return False
+        if len(fields) == 3 and fields[2].isdigit() and (pid := int(fields[2])) > 0:
+            self.pid = pid
+            self.ticks = proc_starttime(pid)
+            self.freeze = _freeze_path(pid)
+            return self.ticks != 0 and frozen_state(self.freeze) is not True
+        return True
+
+
 def remove_container_force(engine: str, container_name: str) -> None:
-    subprocess.run(
-        [engine, "rm", "-f", container_name],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        subprocess.run([engine, "rm", "-f", container_name], capture_output=True, timeout=8)
 
 
 def _start_gpud_daemon(
@@ -378,7 +450,8 @@ def run_boot_session(
         )
         t_boot0 = time.monotonic()
         receiver.reset_boot_clock()
-        subprocess.run(run_argv, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(run_argv, check=True, stdout=subprocess.DEVNULL, timeout=boot_timeout)
+        watch = ContainerWatch(engine, container_name)
 
         # Wait for Home Screen frame while also watching for early container exit.
         deadline = t_boot0 + boot_timeout
@@ -387,18 +460,13 @@ def run_boot_session(
             if home_frame is not None:
                 boot_elapsed_ms = round((time.monotonic() - t_boot0) * 1000.0, 2)
                 break
-            insp = subprocess.run(
-                [engine, "inspect", container_name, "--format", "{{.State.Running}}"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if insp.returncode != 0 or insp.stdout.strip() != "true":
+            if not watch.running(deadline):
                 break
 
         if home_frame is None:
             log_proc = subprocess.run(
                 [engine, "logs", container_name],
+                timeout=8,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -418,13 +486,7 @@ def run_boot_session(
                 if rem <= 0:
                     break
                 time.sleep(min(rem, 0.5))
-                insp = subprocess.run(
-                    [engine, "inspect", container_name, "--format", "{{.State.Running}}"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if insp.returncode != 0 or insp.stdout.strip() != "true":
+                if not watch.running(settle_deadline):
                     break
             receiver.flush_pngs()
             latest_png = out_dir / "frames/latest.png"
@@ -436,12 +498,12 @@ def run_boot_session(
         if test_standby:
             receiver.wait_for_input_client(timeout=15.0)
             time.sleep(0.5)
-            subprocess.run([engine, "pause", container_name], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run([engine, "pause", container_name], check=True, stdout=subprocess.DEVNULL, timeout=8)
             time.sleep(2.0)
 
             before_count = receiver.current_frame_count()
             t_res0 = time.monotonic()
-            subprocess.run([engine, "unpause", container_name], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run([engine, "unpause", container_name], check=True, stdout=subprocess.DEVNULL, timeout=8)
             budget_s = standby_timeout_ms / 1000.0
             first_wait_s = min(2.5, budget_s)
             receiver.send_touch_tap(0.50, 0.832, hold_seconds=0.05)
@@ -467,6 +529,7 @@ def run_boot_session(
 
         log_proc = subprocess.run(
             [engine, "logs", container_name],
+            timeout=8,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -476,13 +539,8 @@ def run_boot_session(
         (out_dir / "container.log").write_text(container_logs)
     finally:
         # Ask in-container supervisor to `darling shutdown`, then force-remove container.
-        subprocess.run(
-            [engine, "kill", "-s", "TERM", container_name],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        time.sleep(1.0)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run([engine, "stop", "-t", "3", container_name], capture_output=True, timeout=8)
         remove_container_force(engine, container_name)
         receiver.stop()
         if gpud_proc is not None and gpud_proc.poll() is None:

@@ -31,12 +31,14 @@ if str(REPO_ROOT) not in sys.path:
 
 from runtime import (  # noqa: E402
     adhoc_codesign,
+    bench_lavapipe_ci,
     boot_session,
     common,
     frame_receiver,
     in_container_boot,
     prepare_runtime,
     profile_boot_timeline,
+    xctest_runner,
 )
 
 BANNED_HOST_TOKENS = (
@@ -1487,7 +1489,6 @@ int main(void) { return calls; }
                 res_sd = in_container_boot.run_darling(
                     Path("/tmp/prefix"),
                     "shutdown",
-                    env_extra={"XSIM_FAST_SHUTDOWN": "1"},
                     check=False,
                     timeout=2.0,
                 )
@@ -3209,6 +3210,186 @@ class BootTimelineTests(unittest.TestCase):
                 .returncode,
                 2,
             )
+
+
+class WatchdogAndTelemetryTests(unittest.TestCase):
+    def test_xctest_reuses_expired_live_handoff_and_rejects_pid_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "fleet/leases/A.json"
+            path.parent.mkdir(parents=True)
+            lease = dict(
+                owner_kind="simctl",
+                holder_pid=os.getpid(),
+                holder_start_ticks=boot_session.proc_starttime(os.getpid()),
+                external_process_lease=True,
+                expires_unix_ms=0,
+            )
+            path.write_text(json.dumps(lease))
+            guard = xctest_runner.acquire_fleet_lease(root, "A", "run", 0)
+            guard.release()
+            self.assertEqual(json.loads(path.read_text()), lease)
+            lease["holder_start_ticks"] = 0
+            path.write_text(json.dumps(lease))
+            guard = xctest_runner.acquire_fleet_lease(root, "A", "run", 0)
+            self.assertEqual(guard.payload["owner_kind"], "xctest")
+            guard.release()
+            self.assertFalse(path.exists())
+
+    def test_container_watch_checks_process_identity_and_freeze_before_inspect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            freeze = Path(tmp) / "cgroup.freeze"
+            freeze.write_text("0")
+            watch = boot_session.ContainerWatch("docker", "fixture")
+            deadline = time.monotonic() + 5
+            with (
+                mock.patch.object(boot_session, "_freeze_path", return_value=freeze),
+                mock.patch.object(boot_session, "proc_starttime", return_value=42) as ticks,
+                mock.patch.object(
+                    subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "true|false|9")
+                ) as inspect,
+            ):
+                self.assertTrue(watch.running(deadline))
+                self.assertTrue(watch.running(deadline))
+                freeze.write_text("1")
+                self.assertFalse(watch.running(deadline))
+                freeze.write_text("0")
+                ticks.return_value = 43
+                self.assertFalse(watch.running(deadline))
+                inspect.assert_called_once()
+                ticks.return_value = None
+                self.assertTrue(watch.running(deadline))
+                self.assertEqual(inspect.call_count, 2)
+            for status, expected in [("S", 42), ("Z", 0), ("X", 0)]:
+                raw = f"9 (name) with spaces) {status} " + "0 " * 18 + "42 0"
+                with mock.patch.object(Path, "read_bytes", return_value=raw.encode()):
+                    self.assertEqual(boot_session.proc_starttime(9), expected)
+            with mock.patch.object(Path, "read_bytes", return_value=b"malformed"):
+                self.assertIsNone(boot_session.proc_starttime(9))
+
+    def test_watchdog_no_inspect_on_valid_pid_and_rejects_stale_or_invalid_health(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            freeze = state / "cgroup.freeze"
+            freeze.write_text("0")
+            rec = dict(
+                socket_dir=tmp,
+                engine="docker",
+                container_name="fixture",
+                container_pid=9,
+                container_starttime=42,
+                serve_pid=10,
+                serve_starttime=42,
+                cgroup_freeze_path=str(freeze),
+            )
+            with (
+                mock.patch.object(xctest_runner, "_session", return_value=rec),
+                mock.patch.object(Path, "is_socket", return_value=True),
+                mock.patch.object(boot_session, "proc_starttime", return_value=42),
+                mock.patch.object(
+                    subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "true|false")
+                ) as inspect,
+                mock.patch.object(xctest_runner, "unix_get", return_value=b'{"ok":true}') as get,
+            ):
+                xctest_runner.probe_device_watchdog(state, "A", 1)
+                for field in ("serve_starttime", "container_starttime"):
+                    with mock.patch.dict(rec, {field: 43}), self.assertRaises(xctest_runner.RunFailure):
+                        xctest_runner.probe_device_watchdog(state, "A", 1)
+                for body in (b"", b"invalid", b"[]", b'{"ok":false}'):
+                    get.return_value = body
+                    with self.assertRaises(xctest_runner.RunFailure):
+                        xctest_runner.probe_device_watchdog(state, "A", 1)
+                inspect.assert_not_called()
+                freeze.unlink()
+                get.return_value = b'{"ok":true}'
+                xctest_runner.probe_device_watchdog(state, "A", 1)
+                inspect.assert_called_once()
+
+    def test_recovery_classification_and_failed_artifacts_do_not_destroy_results(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            args = mock.Mock(
+                state_dir=state, devices="pool", replace_dead=True, watchdog_timeout=1, artifacts_dir=state
+            )
+            worker = xctest_runner._Shard(args, 0, "A", None, None)
+            target = xctest_runner.XctestTarget("T", "xctest", state, None, state, None, [], {}, [], [])
+            failure = xctest_runner.Failure
+            with (
+                mock.patch.object(worker, "prepare"),
+                mock.patch.object(worker, "replace_dead") as replace_dead,
+                mock.patch.object(xctest_runner, "_session", return_value={}),
+                mock.patch.object(xctest_runner, "probe_device_watchdog") as probe,
+                mock.patch.object(xctest_runner, "_artifacts", side_effect=PermissionError("readonly")),
+                mock.patch.object(xctest_runner, "_invoke") as invoke,
+                mock.patch("sys.stderr") as err,
+            ):
+                for kind in (failure.CONFIG, failure.STAGING, failure.ARTIFACT):
+                    invoke.side_effect = xctest_runner.RunFailure(kind, "runner died")
+                    self.assertEqual(worker.attempt(target, "S/a", 1)[0].status, "failed")
+                probe.assert_not_called()
+                invoke.side_effect = TimeoutError("deadline")
+                self.assertEqual(worker.attempt(target, "S/a", 1)[0].status, "failed")
+                probe.assert_called_once()
+                replace_dead.assert_not_called()
+                self.assertIn("ARTIFACT capture failed", str(err.write.call_args_list))
+                probe.side_effect = xctest_runner.RunFailure(failure.DEVICE_LOSS, "lost")
+                invoke.side_effect = [
+                    TimeoutError("Test Case '-[S early]' passed (0.1 seconds)."),
+                    (0, "Test Case '-[S a]' passed (0.1 seconds)."),
+                ]
+                replace_dead.return_value = True
+                cases = worker.attempt(target, "S/a", 1)
+                self.assertEqual([(c.name, c.attempts) for c in cases], [("early", 1), ("a", 2)])
+                replace_dead.assert_called_once()
+
+    def test_mdns_teardown_is_bounded_even_when_kill_does_not_reap(self) -> None:
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = subprocess.TimeoutExpired("mdns", 1)
+        in_container_boot._stop_mdns(proc)
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+        self.assertLess(sum(call.kwargs["timeout"] for call in proc.wait.call_args_list), 1.0)
+
+    def test_lavapipe_span_intervals_and_optional_memory_counters(self) -> None:
+        bench = bench_lavapipe_ci
+        self.assertTrue(all(v is None for v in bench.frame_timing([1]).values()))
+        stats = bench.frame_timing([1, 1.010, 1.030, 1.060])
+        self.assertEqual(stats, {"active_span_fps": 50.0, "inter_frame_ms_p50": 20.0, "inter_frame_ms_p95": 30.0})
+        files = {
+            "memory.current": "1234",
+            "memory.stat": "anon 100\nfile 200\nshmem 33\nbad value",
+            "smaps_rollup": "Pss: 1536 kB\nPss_Anon: 7 kB",
+            "ksm_stat": "ksm_merging_pages 9",
+            "pages_shared": "12",
+            "pages_sharing": "13",
+        }
+
+        def read(path: Path) -> str:
+            if path.name not in files:
+                raise PermissionError
+            return files[path.name]
+
+        with mock.patch.object(Path, "read_text", read), mock.patch.object(bench, "_read_proc_rss_mib", return_value=2):
+            counters = bench.memory({"gpud_pid": 1, "cgroup_freeze_path": "cg/cgroup.freeze"})
+            self.assertEqual(
+                counters,
+                {
+                    "cgroup_memory_bytes": 1234,
+                    "process_rss_mib": {"gpud_pid": 2},
+                    "cgroup_anon_bytes": 100,
+                    "cgroup_file_bytes": 200,
+                    "cgroup_shmem_bytes": 33,
+                    "gpud_pss_mib": 1.5,
+                    "ksm_pages_shared": 12,
+                    "ksm_pages_sharing": 13,
+                    "gpud_pages_shared": 9,
+                },
+            )
+            files.clear()
+            missing = bench.memory({})
+            self.assertEqual(missing["process_rss_mib"], {})
+            self.assertTrue(all(v is None for k, v in missing.items() if k != "process_rss_mib"))
 
 
 if __name__ == "__main__":

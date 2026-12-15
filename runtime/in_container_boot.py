@@ -351,7 +351,7 @@ def ensure_prefix_accounts(prefix: Path) -> list[str]:
 
 
 def ensure_networking_writable_dirs(data_dir: Path) -> None:
-    """Ensure L2 networking/trustd/locationd directories stay traversable and writable across daemon UIDs."""
+    """Keep service directories writable across UIDs."""
     specs: tuple[tuple[str, int], ...] = (
         ("private/var/protected/trustd/private", 2),
         ("Library/Keychains/Analytics", 2),
@@ -940,9 +940,7 @@ def start_mdns_bridge(
         ):
             return proc
         time.sleep(0.01)
-    proc.terminate()
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=2.0)
+    _stop_mdns(proc)
     tail = log_path.read_text(errors="replace")[-1000:] if log_path.is_file() else ""
     raise TimeoutError(f"Timed out waiting for xsim_mdns_bridge ready; tail={tail!r}")
 
@@ -962,7 +960,7 @@ def build_host_services_spec(
     disable_shm_ring: bool = False,
     iosurface_diag: bool = False,
 ) -> list[HostService]:
-    """Build `(name, label, ready_marker, env_list, argv)` tuples for display/Metal host services."""
+    """Build display and Metal service specs."""
     display_bin = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
     socket_darwin = darwin_path(CONTAINER_SOCKET_MOUNT)
     coresim_darwin = darwin_path(CONTAINER_CORESIM_MOUNT)
@@ -1664,23 +1662,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 delay = 0.5
 
             with contextlib.suppress(subprocess.TimeoutExpired):
-                run_darling(
-                    prefix,
-                    "shutdown",
-                    env_extra={"XSIM_FAST_SHUTDOWN": "1"},
-                    check=False,
-                    timeout=2.0,
-                )
+                run_darling(prefix, "shutdown", check=False, timeout=1.8)
         return 0
     finally:
+        _stop_mdns(mdns_proc)
         _sync_dserver_log(prefix, session_dir)
-        if mdns_proc is not None and mdns_proc.poll() is None:
-            mdns_proc.terminate()
-            try:
-                mdns_proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                mdns_proc.kill()
-                mdns_proc.wait(timeout=2.0)
+
+
+def _stop_mdns(proc: subprocess.Popen[bytes] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=0.4)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=0.2)
 
 
 if __name__ == "__main__":

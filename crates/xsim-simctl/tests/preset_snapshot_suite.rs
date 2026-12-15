@@ -15,7 +15,8 @@ use xsim_core::env::XsimPaths;
 use xsim_runtime::ContainerEngine;
 use xsim_simctl::execute::{SimctlContext, SimctlOutcome, execute_simctl};
 use xsim_simctl::store::{
-    DeviceSet, SessionRecord, StoredDevice, device_layout, save_device_set, save_session_record,
+    DeviceSet, SessionRecord, StoredDevice, device_layout, load_device_set, save_device_set,
+    save_session_record,
 };
 use xsim_simctl::{EXIT_INVALID_STATE, EXIT_UNSUPPORTED, parse_simctl_args};
 
@@ -597,5 +598,153 @@ fn concurrent_saves_publish_one_complete_snapshot() {
     fs::remove_file(data.join("file")).unwrap();
     ok(&ctx, "snapshot restore Phone same");
     assert_eq!(fs::read(data.join("file")).unwrap(), b"retained");
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn wait_for_lock_waiter(dir: &Path) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed().as_secs() < 3 {
+        if fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .filter(|path| path == dir)
+            .count()
+            >= 2
+        {
+            return true;
+        }
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
+}
+
+fn mark_live(ctx: &SimctlContext, root: &Path) {
+    let pid = std::process::id();
+    let freeze = root.join("cgroup.freeze");
+    fs::write(&freeze, "0").unwrap();
+    let rec: SessionRecord = serde_json::from_value(json!({
+        "udid": ID, "engine":"docker", "container_name":"mock",
+        "session_dir":device_layout(&ctx.paths,ID).session_dir, "socket_dir": root,
+        "container_pid":pid, "container_starttime":xsim_simctl::session::read_proc_starttime(pid),
+        "cgroup_freeze_path":freeze,
+    }))
+    .unwrap();
+    save_session_record(&ctx.paths, &rec).unwrap();
+}
+
+#[test]
+fn bulk_preflight_leaves_first_device_intact_on_busy_or_live_second_device() {
+    let root = temp();
+    let ctx = fixture(&root);
+    let second = device_layout(&ctx.paths, ID);
+    let first_id = ok(&ctx, "clone Phone First");
+    let first = device_layout(&ctx.paths, first_id.trim());
+    let marker = first.data_dir.join("keep");
+    fs::write(&marker, "untouched").unwrap();
+    let mut set = load_device_set(&ctx.paths).unwrap();
+    set.devices.reverse();
+    save_device_set(&ctx.paths, &set).unwrap();
+    let server = mock_serve(&root);
+    for busy in [true, false] {
+        let guard = fs::File::open(&second.device_dir).unwrap();
+        if busy {
+            guard.lock_shared().unwrap();
+        } else {
+            mark_live(&ctx, &root);
+        }
+        for line in [
+            "erase all",
+            "delete all",
+            "delete unavailable",
+            "erase Phone",
+            "delete Phone",
+        ] {
+            let out = run(&ctx, line);
+            assert_eq!(out.exit_code, EXIT_INVALID_STATE, "{line}: {}", out.stderr);
+            assert!(marker.is_file());
+            assert_eq!(load_device_set(&ctx.paths).unwrap(), set);
+            fs::File::open(&first.device_dir).unwrap().lock().unwrap();
+        }
+    }
+    drop(std::os::unix::net::UnixStream::connect(root.join("serve.sock")).unwrap());
+    server.join().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn offline_mutations_recheck_state_after_waiting_for_boot() {
+    let root = temp();
+    let ctx = fixture(&root);
+    let layout = device_layout(&ctx.paths, ID);
+    let server = mock_serve(&root);
+    for line in [
+        "clone Phone Other",
+        "install Phone missing.app",
+        "uninstall Phone dev.test.Sample",
+        "keychain Phone reset",
+    ] {
+        let guard = fs::File::open(&layout.device_dir).unwrap();
+        guard.lock_shared().unwrap();
+        let result = thread::scope(|scope| {
+            let job = scope.spawn(|| run(&ctx, line));
+            let waiting = wait_for_lock_waiter(&layout.device_dir);
+            mark_live(&ctx, &root);
+            drop(guard);
+            assert!(waiting);
+            job.join().unwrap()
+        });
+        assert_eq!(
+            result.exit_code, EXIT_INVALID_STATE,
+            "{line}: {}",
+            result.stderr
+        );
+        fs::remove_file(&layout.session_json).unwrap();
+    }
+    assert_eq!(load_device_set(&ctx.paths).unwrap().devices.len(), 1);
+    drop(std::os::unix::net::UnixStream::connect(root.join("serve.sock")).unwrap());
+    server.join().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn waiting_save_and_restore_do_not_block_listing_or_another_device() {
+    let root = temp();
+    let ctx = fixture(&root);
+    ok(&ctx, "clone Phone Other");
+    ok(&ctx, "snapshot save Phone clean");
+    let dir = device_layout(&ctx.paths, ID).device_dir;
+    for action in ["save", "restore"] {
+        let guard = fs::File::open(&dir).unwrap();
+        guard.lock_shared().unwrap();
+        thread::scope(|scope| {
+            let job = scope.spawn(|| run(&ctx, &format!("snapshot {action} Phone clean")));
+            let waiting = wait_for_lock_waiter(&dir);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = &ctx;
+            scope.spawn(move || {
+                let list = run(ctx, "snapshot list");
+                let save = run(ctx, "snapshot save Other independent --force");
+                tx.send((list, save)).unwrap();
+            });
+            let other = rx.recv_timeout(std::time::Duration::from_secs(3));
+            drop(guard);
+            assert!(waiting);
+            let (list, save) = other.unwrap();
+            assert_eq!(list.exit_code, 0);
+            assert_eq!(save.exit_code, 0);
+            assert_eq!(job.join().unwrap().exit_code, i32::from(action == "save"));
+        });
+    }
+    let reader = fs::File::open(ctx.paths.state_dir.join("snapshots")).unwrap();
+    reader.lock_shared().unwrap();
+    thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = &ctx;
+        scope.spawn(move || tx.send(run(ctx, "snapshot list")).unwrap());
+        let list = rx.recv_timeout(std::time::Duration::from_secs(3));
+        drop(reader);
+        assert_eq!(list.unwrap().exit_code, 0);
+    });
     fs::remove_dir_all(root).unwrap();
 }

@@ -27,9 +27,56 @@ import xml.etree.ElementTree as ET
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+
+if __package__ is None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from runtime.boot_session import frozen_state, proc_alive, proc_starttime
+
+
+class Failure(Enum):
+    DEVICE_LOSS = auto()
+    GUEST_UNRESPONSIVE = auto()
+    RUNNER_TIMEOUT = auto()
+    CONFIG = auto()
+    STAGING = auto()
+    TEST = auto()
+    ARTIFACT = auto()
+
+
+class RunFailure(RuntimeError):
+    def __init__(self, kind: Failure, message: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+RUN_ERRORS = (
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    RuntimeError,
+    subprocess.SubprocessError,
+    plistlib.InvalidFileException,
+)
+
+
+def failure_kind(exc: Exception) -> Failure:
+    if isinstance(exc, RunFailure):
+        return exc.kind
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return Failure.RUNNER_TIMEOUT
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+        return Failure.GUEST_UNRESPONSIVE
+    # External runner adapters can report an interrupted process via RuntimeError.
+    if isinstance(exc, RuntimeError) and re.match(r"^(runner|guest|device) (died|disconnected|exited)\b", str(exc)):
+        return Failure.GUEST_UNRESPONSIVE
+    return Failure.CONFIG
+
 
 XCTEST_CASE_RE = re.compile(r"^Test Case '([^']+)'\s+(passed|failed|skipped)\s+\(([0-9]+(?:\.[0-9]+)?)\s+seconds\)")
 
@@ -278,9 +325,22 @@ trap - EXIT
 
 def _device_shell(engine: str, script: str, *args: str | Path) -> None:
     prefix = ["podman", "unshare"] if engine == "podman" else []
-    proc = subprocess.run([*prefix, "sh", "-c", script, "_", *args], capture_output=True, text=True)
+    with subprocess.Popen(
+        [*prefix, "sh", "-c", script, "_", *args],
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            _, stderr = proc.communicate(timeout=120)
+        except subprocess.TimeoutExpired as exc:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            _, stderr = proc.communicate()
+            raise RunFailure(Failure.STAGING, f"{engine} test staging timed out: {stderr}") from exc
     if proc.returncode:
-        raise RuntimeError(f"{engine} test staging failed ({proc.returncode}): {proc.stderr.strip()}")
+        raise RunFailure(Failure.STAGING, f"{engine} test staging failed ({proc.returncode}): {stderr.strip()}")
 
 
 def _optional_info(bundle: Path, key: str) -> str | None:
@@ -581,15 +641,13 @@ def build_shards(
 
 
 def _read_proc_starttime(pid: int) -> int:
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except OSError:
-        return 0
-    rparen = raw.rfind(")")
-    if rparen < 0:
-        return 0
-    rest = raw[rparen + 1 :].split()
-    return int(rest[19]) if len(rest) > 19 and rest[19].isdigit() else 0
+    return proc_starttime(pid) or 0
+
+
+def _lease_active(lease: dict[str, Any], now_ms: float) -> bool:
+    if lease.get("external_process_lease"):
+        return proc_alive(lease.get("holder_pid"), lease.get("holder_start_ticks")) is True
+    return lease.get("expires_unix_ms", 0) > now_ms and bool(_read_proc_starttime(lease.get("holder_pid", 0)))
 
 
 def acquire_fleet_lease(
@@ -634,7 +692,7 @@ def acquire_fleet_lease(
     try:
         if json_path.is_file():
             existing = json.loads(json_path.read_text())
-            if existing.get("expires_unix_ms", 0) > now_ms and _read_proc_starttime(existing.get("holder_pid", 0)):
+            if _lease_active(existing, now_ms):
                 if existing.get("owner_kind") != "simctl":
                     raise RuntimeError(f"Simulator device {udid} already leased")
                 return FleetLeaseGuard(udid, lease_id, json_path, lock_path, fd, payload=existing)
@@ -1031,7 +1089,7 @@ def _install_target_app(
         env={k: v for k, v in env.items() if not k.startswith("SIMCTL_CHILD_")},
     )
     if install.returncode:
-        raise RuntimeError(f"{label} install failed ({install.returncode}): {install.stderr.strip()}")
+        raise RunFailure(Failure.STAGING, f"{label} install failed ({install.returncode}): {install.stderr.strip()}")
 
 
 def _get_app_container_darwin(
@@ -1044,7 +1102,9 @@ def _get_app_container_darwin(
         env={k: v for k, v in env.items() if not k.startswith("SIMCTL_CHILD_")},
     )
     if proc.returncode:
-        raise RuntimeError(f"get_app_container {bundle_id} failed ({proc.returncode}): {proc.stderr.strip()}")
+        raise RunFailure(
+            Failure.STAGING, f"get_app_container {bundle_id} failed ({proc.returncode}): {proc.stderr.strip()}"
+        )
     raw = proc.stdout.strip()
     if raw.startswith("/Volumes/SystemRoot/"):
         return Path(raw)
@@ -1203,14 +1263,17 @@ def _run_hosted(
         combined += f"\nlaunch {hosted_bundle_id} failed ({proc.returncode}): {launch_err}"
     if timed_out:
         combined += f"\nhosted test app {hosted_bundle_id} timed out"
-    rc = 1 if (proc.returncode or timed_out) else 0
-    return rc, combined
+        raise RunFailure(Failure.RUNNER_TIMEOUT, combined)
+    return proc.returncode, combined
 
 
 def _stage_device(
     args: argparse.Namespace, target: XctestTarget, ident: str, udid: str, work: Path, env: dict[str, str], data: Path
 ) -> tuple[list[str], str, str | None, str | None, Path | None]:
-    dev = discover_simulator_devtools(args.sdk_root, standalone=_standalone(target))
+    try:
+        dev = discover_simulator_devtools(args.sdk_root, standalone=_standalone(target))
+    except RUN_ERRORS as exc:
+        raise RunFailure(Failure.CONFIG, str(exc)) from exc
     device = args.state_dir / "devices" / udid
     engine = os.getenv("XSIM_ENGINE", "podman")
     binary = args.xsim_bin or "xsim"
@@ -1288,9 +1351,14 @@ def _invoke(
                 cmd.append(f"--only-testing:{ident}")
         else:
             stack.enter_context(_device_stage_lock(args.state_dir.absolute(), udid))
-            cmd, engine, container_name, hosted_bundle_id, installed_app = _stage_device(
-                args, target, ident, udid, work, env, data
-            )
+            try:
+                cmd, engine, container_name, hosted_bundle_id, installed_app = _stage_device(
+                    args, target, ident, udid, work, env, data
+                )
+            except RunFailure:
+                raise
+            except RUN_ERRORS as exc:
+                raise RunFailure(Failure.STAGING, str(exc)) from exc
             output = data / "tmp/xsim-tests/output"
         try:
             if target.framework == "xcuitest" and (app := target.ui_target_app_path) and app.is_dir():
@@ -1306,19 +1374,28 @@ def _invoke(
                 proc = _run_command(args, udid, [binary, "simctl", "spawn", udid, *cmd], env)
                 combined = proc.stdout + "\n" + proc.stderr
                 rc = proc.returncode
-            events = output / "events.jsonl"
-            if events.is_file() and not events.is_symlink():
-                # Swift console display names may differ from the ABI test IDs.
-                combined = "\n".join(s for s in combined.splitlines() if not s.lstrip().startswith(("✔", "✘", "◇")))
-                combined += "\n" + events.read_text(encoding="utf-8", errors="replace")
-            if profiles and not stub:
-                for profile in output.glob("*.profraw"):
-                    if not profile.is_symlink():
-                        shutil.copyfile(profile, profiles / f"{uuid.uuid4()}-{profile.name}")
+            try:
+                events = output / "events.jsonl"
+                if events.is_file() and not events.is_symlink():
+                    # Swift console display names may differ from the ABI test IDs.
+                    combined = "\n".join(s for s in combined.splitlines() if not s.lstrip().startswith(("✔", "✘", "◇")))
+                    combined += "\n" + events.read_text(encoding="utf-8", errors="replace")
+                if profiles and not stub:
+                    for profile in output.glob("*.profraw"):
+                        if not profile.is_symlink():
+                            shutil.copyfile(profile, profiles / f"{uuid.uuid4()}-{profile.name}")
+            except OSError as exc:
+                raise RunFailure(Failure.ARTIFACT, f"{exc}\n{combined}") from exc
             return rc, combined
         finally:
             if not stub:
-                _device_shell(engine, 'rm -rf -- "$1/xsim-devtools" "$1/xsim-tests"', output.parent.parent)
+                interrupted = sys.exception() is not None
+                try:
+                    _device_shell(engine, 'rm -rf -- "$1/xsim-devtools" "$1/xsim-tests"', output.parent.parent)
+                except RUN_ERRORS as exc:
+                    if not interrupted:
+                        raise RunFailure(Failure.STAGING, str(exc)) from exc
+                    print(f"Staging cleanup failed for {udid}: {exc}", file=sys.stderr)
 
 
 def unix_get(sock: Path, endpoint: str, timeout: float) -> bytes:
@@ -1348,43 +1425,54 @@ def unix_get(sock: Path, endpoint: str, timeout: float) -> bytes:
 
 def _session(state: Path, udid: str) -> dict[str, Any]:
     record = json.loads((state / "devices" / udid / "session.json").read_text())
-    if record.get("udid", udid) != udid:
+    if not isinstance(record, dict) or record.get("udid", udid) != udid:
         raise ValueError(f"Session mismatch for {udid}")
     return record
 
 
 def probe_device_watchdog(state: Path, udid: str, timeout: float) -> None:
     deadline = time.monotonic() + timeout
-    rec = _session(state, udid)
+    try:
+        rec = _session(state, udid)
+    except FileNotFoundError as exc:
+        raise RunFailure(Failure.DEVICE_LOSS, f"{udid} missing session") from exc
     sock = Path(rec["socket_dir"]) / "serve.sock"
-    if not sock.is_socket() or rec.get("standby"):
-        raise RuntimeError(f"{udid} missing serve.sock or in standby")
     if rec["engine"] not in ("podman", "docker"):
         raise ValueError("Invalid engine in session")
-    frozen = rec.get("cgroup_freeze_path")
-    if frozen and Path(frozen).read_text().strip() == "1":
-        raise RuntimeError(f"{udid} is frozen")
-    result = subprocess.run(
-        [rec["engine"], "inspect", "-f", "{{.State.Running}}|{{.State.Paused}}", rec["container_name"]],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-    if result.returncode or result.stdout.strip() != "true|false":
-        raise RuntimeError(f"{udid} stopped or paused: {result.stderr.strip()}")
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError(f"{udid} watchdog timeout")
-    body = unix_get(sock, "/health", remaining)
-    if body and json.loads(body).get("ok") is not True:
-        raise RuntimeError(f"{udid} unhealthy /health response")
+    if not sock.is_socket() or proc_alive(rec.get("serve_pid"), rec.get("serve_starttime")) is False:
+        raise RunFailure(Failure.DEVICE_LOSS, f"{udid} missing or stale serve.sock")
+    alive = proc_alive(rec.get("container_pid"), rec.get("container_starttime"))
+    freeze = rec.get("cgroup_freeze_path")
+    frozen = frozen_state(Path(freeze) if freeze else None)
+    if alive is False:
+        raise RunFailure(Failure.DEVICE_LOSS, f"{udid} container exited")
+    if rec.get("standby") or frozen:
+        raise RunFailure(Failure.CONFIG, f"{udid} in standby")
+    if alive is not True or frozen is None:
+        result = subprocess.run(
+            [rec["engine"], "inspect", "-f", "{{.State.Running}}|{{.State.Paused}}", rec["container_name"]],
+            capture_output=True,
+            text=True,
+            timeout=max(0, deadline - time.monotonic()),
+        )
+        if not result.returncode and result.stdout.strip() == "false|false":
+            raise RunFailure(Failure.DEVICE_LOSS, f"{udid} container stopped")
+        if result.returncode or result.stdout.strip() != "true|false":
+            raise RunFailure(Failure.CONFIG, f"{udid} paused or inspect failed: {result.stderr.strip()}")
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"{udid} watchdog timeout")
+        health = json.loads(unix_get(sock, "/health", remaining))
+        if not isinstance(health, dict) or health.get("ok") is not True:
+            raise ValueError("invalid health JSON")
+    except (OSError, ValueError) as exc:
+        raise RunFailure(Failure.GUEST_UNRESPONSIVE, f"{udid} unhealthy /health response: {exc}") from exc
 
 
 def _run_command(
     args: argparse.Namespace, udid: str, cmd: list[str], env: dict[str, str]
 ) -> subprocess.CompletedProcess[str]:
-    if not args.replace_dead:
-        return subprocess.run(cmd, env=env, capture_output=True, text=True, errors="replace")
     limit = env.get("XSIM_XCTEST_TIMEOUT_SECS", "120")
     deadline = time.monotonic() + (int(limit) if limit.isdigit() and 5 <= int(limit) <= 600 else 120)
     with subprocess.Popen(
@@ -1398,18 +1486,21 @@ def _run_command(
     ) as proc:
         while True:
             try:
-                out, err = proc.communicate(timeout=args.watchdog_timeout)
+                out, err = proc.communicate(timeout=max(0, min(args.watchdog_timeout, deadline - time.monotonic())))
                 return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
             except subprocess.TimeoutExpired:
                 try:
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"runner on {udid} timed out")
-                    probe_device_watchdog(args.state_dir, udid, args.watchdog_timeout)
+                    if args.replace_dead:
+                        probe_device_watchdog(
+                            args.state_dir, udid, min(args.watchdog_timeout, deadline - time.monotonic())
+                        )
                 except Exception as exc:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
                     out, err = proc.communicate()
-                    raise RuntimeError(f"{exc}\n{out}\n{err}") from exc
+                    raise RunFailure(failure_kind(exc), f"{exc}\n{out}\n{err}") from exc
 
 
 def _artifacts(state: Path, root: Path, case: TestOutcome, ident: str, raw: str) -> list[str]:
@@ -1432,8 +1523,9 @@ def _artifacts(state: Path, root: Path, case: TestOutcome, ident: str, raw: str)
         sock = Path(_session(state, case.device_udid)["socket_dir"]) / "serve.sock"
         try:
             image = unix_get(sock, "/screenshot.png", 2)
-        except (ValueError, OSError):
-            pass
+        except (ValueError, OSError) as exc:
+            with (folder / "runner.log").open("a") as log:
+                print(f"\nscreenshot unavailable: {exc}", file=log)
         else:
             (folder / "screenshot.png").write_bytes(image)
             names.append("screenshot.png")
@@ -1459,11 +1551,7 @@ def _available(state: Path, udid: str) -> bool:
     if not path.is_file():
         return True
     lease = json.loads(path.read_text())
-    return (
-        lease.get("owner_kind") == "simctl"
-        or lease.get("expires_unix_ms", 0) <= time.time() * 1000
-        or not _read_proc_starttime(lease.get("holder_pid", 0))
-    )
+    return lease.get("owner_kind") == "simctl" or not _lease_active(lease, time.time() * 1000)
 
 
 def _pool_devices(state: Path) -> list[str]:
@@ -1516,9 +1604,25 @@ class _Shard:
         if self.args.replace_dead:
             probe_device_watchdog(state, self.udid, self.args.watchdog_timeout)
 
-    def replace_dead(self, reason: str) -> bool:
-        if not self.args.replace_dead:
+    def confirmed_loss(self, kind: Failure) -> bool:
+        if (
+            not self.args.replace_dead
+            or self.args.devices != "pool"
+            or kind not in (Failure.DEVICE_LOSS, Failure.GUEST_UNRESPONSIVE, Failure.RUNNER_TIMEOUT)
+        ):
             return False
+        try:
+            _session(self.args.state_dir, self.udid)
+            probe_device_watchdog(self.args.state_dir, self.udid, self.args.watchdog_timeout)
+        except FileNotFoundError as exc:
+            return exc.filename == str(self.args.state_dir / "devices" / self.udid / "session.json")
+        except RunFailure as exc:
+            return exc.kind in (Failure.DEVICE_LOSS, Failure.GUEST_UNRESPONSIVE)
+        except RUN_ERRORS:
+            return False
+        return False
+
+    def replace_dead(self, reason: str) -> bool:
         state = self.args.state_dir
         failed = self.udid
         _mark_faulted(state, failed)
@@ -1536,9 +1640,10 @@ class _Shard:
             self.udid = udid
             try:
                 self.prepare()
-            except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+            except RUN_ERRORS as exc:
                 print(f"Standby {udid}: {exc}", file=sys.stderr)
-                _mark_faulted(state, udid)
+                if self.confirmed_loss(failure_kind(exc)):
+                    _mark_faulted(state, udid)
                 self.lease.release()
                 continue
             self.replacements.append({"failed_udid": failed, "replacement_udid": udid, "reason": reason})
@@ -1563,22 +1668,30 @@ class _Shard:
 
     def attempt(self, target: XctestTarget, ident: str, number: int) -> list[TestOutcome]:
         artifacts: list[str] = []
+        completed: dict[str, TestOutcome] = {}
+        prepared = False
         while True:
-            death = None
+            kind = Failure.TEST
             try:
-                self.prepare()
+                if not prepared:
+                    self.prepare()
                 code, raw = _invoke(self.args, target, ident, self.udid, self.index, self.profiles)
+                if code < 0 or code == 124:
+                    interrupted = Failure.RUNNER_TIMEOUT if code == 124 else Failure.GUEST_UNRESPONSIVE
+                    raise RunFailure(interrupted, f"runner exited {code}\n{raw}")
                 parsed = parse_test_events(raw, self.udid, self.index)
-                if self.args.replace_dead and code and not parsed:
-                    raise RuntimeError(f"runner exited {code} without events: {raw}")
                 if not parsed or (code and not any(c.status == "failed" for c in parsed)):
                     name = "__runner_exit__" if parsed else "__zero_events__"
                     message = f"test runner exited {code}" if parsed else ZERO_EVENTS
                     print(f"{target.target_name}: {message} (exit {code})\n{raw.strip()}", file=sys.stderr)
                     parsed.append(self.failure(target, name, message))
-            except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
-                death = raw = str(exc)
+            except RUN_ERRORS as exc:
+                kind = failure_kind(exc)
+                raw = str(exc)
+                print(f"{target.target_name}: {kind.name}: {raw}", file=sys.stderr)
                 parsed = [self.failure(target, "__runner_error__", raw)]
+                if kind in (Failure.RUNNER_TIMEOUT, Failure.DEVICE_LOSS, Failure.GUEST_UNRESPONSIVE, Failure.ARTIFACT):
+                    parsed.extend(parse_test_events(raw, self.udid, self.index))
             results = []
             for case in parsed:
                 framework = target.framework if case.framework == "xctest" else case.framework
@@ -1587,10 +1700,17 @@ class _Shard:
                 )
                 if item.status == "failed" and self.args.artifacts_dir:
                     key = ident if item.name.startswith("__") else item.identifier
-                    item.artifacts.extend(_artifacts(self.args.state_dir, self.args.artifacts_dir, item, key, raw))
+                    try:
+                        item.artifacts.extend(_artifacts(self.args.state_dir, self.args.artifacts_dir, item, key, raw))
+                    except RUN_ERRORS as exc:
+                        print(f"{Failure.ARTIFACT.name} capture failed for {key}: {exc}", file=sys.stderr)
                 results.append(item)
-            if death is None or not self.replace_dead(death):
-                return results
+            if not self.confirmed_loss(kind) or not self.replace_dead(raw):
+                for item in results:
+                    completed.pop(item.identifier, None)
+                return [*completed.values(), *results]
+            completed.update((item.identifier, item) for item in results if item.status == "passed")
+            prepared = True
             artifacts = results[0].artifacts
             number += 1
 

@@ -371,7 +371,11 @@ fn exec_probe(
         "arch": arch.as_str(),
         "ostype": "iossimulator",
         "protocol": "gdb-rsp-v1",
-        "swift_demangle": find_swift_demangle_bin().is_some(),
+        "swift_demangle": ctx.env_vars.get("PATH").into_iter()
+            .flat_map(std::env::split_paths)
+            .chain(ctx.env_vars.get("HOME").map(|home| PathBuf::from(home).join(".local/share/mise/shims")))
+            .any(|dir| dir.join("swift-demangle").metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)),
     });
     if json_out {
         return json_outcome(&payload);
@@ -614,39 +618,6 @@ impl RspTargetState {
             .and_then(|b| String::from_utf8(b).map_err(|e| e.to_string()))
             .unwrap_or_else(|_| "E01".to_owned())
     }
-}
-
-/// Demangle a Swift `$s...` / `_$s...` symbol using `swift demangle` when present,
-/// or fall back to extracting clean identifier tokens cleanly.
-#[must_use]
-pub fn demangle_swift_symbol(mangled: &str) -> String {
-    if let Some(bin) = find_swift_demangle_bin()
-        && let Ok(out) = Command::new(bin).args(["-compact", mangled]).output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if !text.is_empty() {
-            return text;
-        }
-    }
-    mangled.to_owned()
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Discover the optional Swift tool at the host process boundary"
-)]
-fn find_swift_demangle_bin() -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH").unwrap_or_default();
-    let shim =
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/mise/shims"));
-    std::env::split_paths(&paths)
-        .chain(shim)
-        .map(|dir| dir.join("swift-demangle"))
-        .find(|bin| {
-            bin.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
 }
 
 const HELPER: &str = include_str!("../../../runtime/ptrace_target.py");

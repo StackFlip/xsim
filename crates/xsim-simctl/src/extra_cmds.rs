@@ -374,16 +374,10 @@ pub(crate) fn exec_clone(ctx: &SimctlContext, device_sel: &str, new_name: &str) 
         Ok(d) => d.clone(),
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
-    let idx = state.set.devices.iter().position(|d| d.udid == source.udid);
-    let sess_state = idx
-        .and_then(|i| state.session_states.get(i).copied())
-        .unwrap_or(SessionState::Dead);
-    if let Some(state_label) = active_state_label(sess_state) {
-        return SimctlOutcome::err(
-            EXIT_INVALID_STATE,
-            format!("Unable to clone device in current state: {state_label}"),
-        );
-    }
+    let _guard = match crate::execute::offline_guard(ctx, &source) {
+        Ok(guard) => guard,
+        Err(err) => return err,
+    };
     let new_udid = match generate_uuid_v4_upper() {
         Ok(u) => u,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -525,7 +519,10 @@ pub(crate) fn exec_keychain(
         (SessionState::Standby, _) => {
             SimctlOutcome::err(EXIT_INVALID_STATE, "simctl keychain: device is in standby")
         }
-        (SessionState::Dead, _) => apply_keychain(ctx, &device, action, None),
+        (SessionState::Dead, _) => match crate::execute::offline_guard(ctx, &device) {
+            Ok(_guard) => apply_keychain(ctx, &device, action, None),
+            Err(err) => err,
+        },
     }
 }
 

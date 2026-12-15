@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""xsim-native ADR-0004 Part 3 + Part 4 compatibility harness (NVIDIA Vulkan & Mesa Lavapipe)."""
+"""xsim ADR-0004 Part 3 + Part 4 compatibility harness (NVIDIA Vulkan & Mesa Lavapipe)."""
 
 from __future__ import annotations
 

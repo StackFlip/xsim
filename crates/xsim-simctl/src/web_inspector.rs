@@ -7,7 +7,6 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::execute::{SimctlContext, SimctlOutcome, json_outcome, resolve_booted_session};
@@ -56,24 +55,6 @@ pub enum WebInspectorAction {
         addr: Option<String>,
         json: bool,
     },
-}
-
-/// Discovered inspectable `WKWebView` / Safari Web Inspector target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebInspectorTarget {
-    pub target_id: String,
-    #[serde(default)]
-    pub app_id: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default = "default_page_kind")]
-    pub kind: String,
-}
-
-fn default_page_kind() -> String {
-    "page".to_owned()
 }
 
 /// Encode one `WebKit` Remote Inspector (WIR) length-prefixed packet (`u32 BE len + payload`).

@@ -330,13 +330,22 @@ impl StandbyPool {
             policy,
             &data_dir,
             checkout.slot.template_data_dir.as_deref(),
-        )?;
+        );
 
         let mut slot = checkout.slot;
-        self.supervisor.with_fleet_lock(|| {
-            self.supervisor.release_lease_locked(&mut checkout.guard)?;
-            finalize_returned_slot(&mut slot, policy, healthy)?;
-            write_json_atomic(&self.slot_path(&slot.pool_key, &slot.slot_id), &slot)
+        let reset = self.supervisor.with_fleet_lock(|| {
+            // Always release, even if the reset failed. Publish failures before returning.
+            let release = self.supervisor.release_lease_locked(&mut checkout.guard);
+            let result = reset.and_then(|outcome| {
+                release?;
+                finalize_returned_slot(&mut slot, policy, healthy)?;
+                Ok(outcome)
+            });
+            if result.is_err() {
+                fault_returned_slot(&mut slot);
+            }
+            write_json_atomic(&self.slot_path(&slot.pool_key, &slot.slot_id), &slot)?;
+            result
         })?;
         Ok(ReturnSlotOutcome { slot, reset })
     }
@@ -450,6 +459,13 @@ impl StandbyPool {
     }
 }
 
+fn fault_returned_slot(slot: &mut StandbySlot) {
+    slot.lease_id = None;
+    slot.last_used_unix_ms = now_unix_ms();
+    slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
+    slot.state = StandbySlotState::Faulted;
+}
+
 fn finalize_returned_slot(
     slot: &mut StandbySlot,
     policy: ResetPolicy,
@@ -459,12 +475,11 @@ fn finalize_returned_slot(
     slot.reset_count = slot.reset_count.saturating_add(1);
     slot.last_used_unix_ms = now_unix_ms();
     if !healthy {
-        slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
-        slot.state = StandbySlotState::Faulted;
+        fault_returned_slot(slot);
         return Ok(());
     }
-    slot.consecutive_failures = 0;
     if matches!(policy, ResetPolicy::Cold | ResetPolicy::Erase) {
+        slot.consecutive_failures = 0;
         slot.state = StandbySlotState::Warming;
         return Ok(());
     }
@@ -472,6 +487,7 @@ fn finalize_returned_slot(
         set_cgroup_freeze(cg, true)?;
         slot.frozen = true;
     }
+    slot.consecutive_failures = 0;
     slot.state = StandbySlotState::Ready;
     Ok(())
 }
@@ -723,5 +739,42 @@ mod tests {
             .unwrap();
         assert_eq!(ret_cold.slot.state, StandbySlotState::Warming);
         assert!(fs::remove_dir_all(&state).is_ok());
+    }
+
+    #[test]
+    fn return_errors_persist_faulted_slots_and_clear_checkout() {
+        for failure in ["reset", "release", "freeze"] {
+            let state = temp_dir(failure);
+            let pool = StandbyPool::new(pool_supervisor(&state));
+            let key = canonical_pool_key("ios", "iphone");
+            let cg = state.join("cg");
+            fs::create_dir_all(&cg).unwrap();
+            fs::write(cg.join("cgroup.freeze"), "1").unwrap();
+            pool.register_slot(&make_test_slot("s", "U", &key, Some(cg.clone())))
+                .unwrap();
+            let req = CheckoutRequest::new("ios", "iphone", "worker", LeaseOwnerKind::Xctest);
+            let checkout = pool.checkout(&req).unwrap();
+            let lease = pool.supervisor.fleet_root().join("leases/U.json");
+            let policy = match failure {
+                "release" => {
+                    fs::write(&lease, "{").unwrap();
+                    ResetPolicy::Warm
+                }
+                "freeze" => {
+                    fs::remove_dir_all(&cg).unwrap();
+                    ResetPolicy::Warm
+                }
+                _ => ResetPolicy::Snapshot,
+            };
+            assert!(pool.return_slot(checkout, Some(policy), true).is_err());
+            let slot: StandbySlot = read_json_file(&pool.slot_path(&key, "s")).unwrap();
+            assert_eq!(slot.state, StandbySlotState::Faulted);
+            assert_eq!(slot.consecutive_failures, 1);
+            assert!(slot.lease_id.is_none());
+            if failure != "release" {
+                assert!(!lease.exists());
+            }
+            fs::remove_dir_all(state).unwrap();
+        }
     }
 }

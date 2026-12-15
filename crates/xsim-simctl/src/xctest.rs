@@ -252,6 +252,8 @@ pub struct FleetDeviceLease {
     pub holder_id: String,
     pub holder_pid: u32,
     pub holder_start_ticks: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_process_lease: bool,
     pub owner_kind: String,
     pub reset_policy: String,
     pub acquired_unix_ms: u64,
@@ -1623,13 +1625,14 @@ impl Stage {
             }
             ContainerEngine::Docker => Command::new("sh"),
         };
-        let out = cmd
-            .args(["-c", script, "_"])
-            .arg(&self.tmp)
-            .arg(self.engine.as_str())
-            .args(args)
-            .output()
-            .map_err(|e| format!("run test staging: {e}"))?;
+        let out = crate::session::bounded_output(
+            cmd.args(["-c", script, "_"])
+                .arg(&self.tmp)
+                .arg(self.engine.as_str())
+                .args(args),
+            crate::session::STAGE_TIMEOUT,
+        )
+        .map_err(|e| format!("run test staging: {e}"))?;
         if !out.status.success() {
             return Err(format!(
                 "test staging {}: {}",
@@ -1661,10 +1664,26 @@ impl Stage {
         Ok(())
     }
 
+    fn finish(
+        &mut self,
+        result: Result<(bool, String), RunFailure>,
+    ) -> Result<(bool, String), RunFailure> {
+        // Preserve the primary diagnosis and partial output even if cleanup also failed.
+        match (result, self.cleanup()) {
+            (result, Ok(())) => result,
+            (Err(RunFailure(kind, raw)), Err(err)) => {
+                Err(RunFailure(kind, format!("{raw}\ncleanup: {err}")))
+            }
+            (Ok((_, raw)), Err(err)) => Err(RunFailure(
+                FailureKind::Artifact,
+                format!("{raw}\ncleanup: {err}"),
+            )),
+        }
+    }
+
     fn cleanup(&mut self) -> Result<(), String> {
-        if self.staged {
+        if std::mem::take(&mut self.staged) {
             self.shell(r#"rm -rf -- "$1/xsim-devtools" "$1/xsim-tests""#, &[])?;
-            self.staged = false;
         }
         self.device_lock = None;
         Ok(())
@@ -2001,7 +2020,7 @@ fn collect_output(
         raw.push('\n');
         raw.push_str(&fs::read_to_string(&events).map_err(|e| format!("read Swift events: {e}"))?);
     }
-    copy_profraw_files(output, profiles)?;
+    copy_profraw_files(output, profiles).map_err(|err| format!("{raw}\n{err}"))?;
     if !out.status.success() {
         write!(raw, "\ntest runner {}", out.status).ok();
     }
@@ -2022,19 +2041,68 @@ fn copy_profraw_files(output: &Path, profiles: Option<&Path>) -> Result<(), Stri
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureKind {
+    DeviceLoss,
+    GuestUnresponsive,
+    RunnerTimeout,
+    Config,
+    Staging,
+    Test,
+    Artifact,
+}
+
+#[derive(Debug)]
+struct RunFailure(FailureKind, String);
+
+impl From<String> for RunFailure {
+    fn from(message: String) -> Self {
+        Self(FailureKind::Config, message)
+    }
+}
+
+impl From<crate::session::WatchdogFailure> for RunFailure {
+    fn from(error: crate::session::WatchdogFailure) -> Self {
+        use crate::session::WatchdogKind;
+        let kind = match error.kind {
+            WatchdogKind::Configuration => FailureKind::Config,
+            WatchdogKind::Lost => FailureKind::DeviceLoss,
+            WatchdogKind::Unresponsive => FailureKind::GuestUnresponsive,
+        };
+        Self(kind, error.message)
+    }
+}
+
+fn staging(message: String) -> RunFailure {
+    RunFailure(FailureKind::Staging, message)
+}
+
 impl LiveRun<'_> {
-    fn output(&self, cmd: &mut Command, udid: &str) -> Result<std::process::Output, String> {
-        if self.recovery.is_none() {
-            return cmd.output().map_err(|e| format!("spawn xsim: {e}"));
-        }
-        let timeout = self.options.watchdog_timeout;
+    fn output(&self, cmd: &mut Command, udid: &str) -> Result<std::process::Output, RunFailure> {
+        let limit = self.hosted_timeout();
+        let interval = self.options.watchdog_timeout.min(limit);
         let start = std::time::Instant::now();
-        xsim_runtime::supervisor::monitored_output(cmd, timeout, || {
-            if start.elapsed() >= self.hosted_timeout() {
-                return Err(format!("runner on {udid} timed out"));
-            }
-            crate::session::probe_device_watchdog(&self.ctx.paths, udid, timeout)
+        // Only the watchdog can report device loss. Never classify runner-supplied text.
+        let kind = Mutex::new(FailureKind::Config);
+        xsim_runtime::supervisor::monitored_output(cmd, interval, || {
+            let remaining = limit.saturating_sub(start.elapsed());
+            let failure = if remaining.is_zero() {
+                RunFailure(
+                    FailureKind::RunnerTimeout,
+                    format!("runner on {udid} timed out"),
+                )
+            } else if self.recovery.is_some() {
+                match crate::session::watchdog(&self.ctx.paths, udid, interval.min(remaining)) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => e.into(),
+                }
+            } else {
+                return Ok(());
+            };
+            *kind.lock().map_err(|e| e.to_string())? = failure.0;
+            Err(failure.1)
         })
+        .map_err(|msg| RunFailure(kind.into_inner().unwrap_or(FailureKind::Config), msg))
     }
 
     fn simctl(&self) -> Result<Command, String> {
@@ -2055,34 +2123,34 @@ impl LiveRun<'_> {
         Ok(cmd)
     }
 
-    fn install_app(&self, app: &Path, udid: &str, label: &str) -> Result<(), String> {
-        let out = self
-            .output(self.simctl()?.args(["install", udid]).arg(app), udid)
-            .map_err(|e| format!("{label} install: {e}"))?;
+    fn install_app(&self, app: &Path, udid: &str, label: &str) -> Result<(), RunFailure> {
+        let out = self.output(self.simctl()?.args(["install", udid]).arg(app), udid)?;
         if !out.status.success() {
-            return Err(format!(
+            return Err(staging(format!(
                 "{label} install failed ({}): {}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr)
-            ));
+            )));
         }
         Ok(())
     }
 
-    fn resolve_installed_darwin_app(&self, udid: &str, bundle_id: &str) -> Result<PathBuf, String> {
-        let out = self
-            .output(
-                self.simctl()?
-                    .args(["get_app_container", udid, bundle_id, "app"]),
-                udid,
-            )
-            .map_err(|e| format!("get_app_container {bundle_id}: {e}"))?;
+    fn resolve_installed_darwin_app(
+        &self,
+        udid: &str,
+        bundle_id: &str,
+    ) -> Result<PathBuf, RunFailure> {
+        let out = self.output(
+            self.simctl()?
+                .args(["get_app_container", udid, bundle_id, "app"]),
+            udid,
+        )?;
         if !out.status.success() {
-            return Err(format!(
+            return Err(staging(format!(
                 "get_app_container {bundle_id} failed ({}): {}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            )));
         }
         let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         if raw.starts_with("/Volumes/SystemRoot/") {
@@ -2125,7 +2193,7 @@ impl LiveRun<'_> {
         installed_app: &Path,
         mode: &str,
         timeout_secs: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, RunFailure> {
         let Ok(Some(record)) = crate::store::load_session_record(&self.ctx.paths, udid) else {
             return Ok(false);
         };
@@ -2171,7 +2239,7 @@ impl LiveRun<'_> {
         bundle_id: &str,
         installed_app: &Path,
         output: &Path,
-    ) -> Result<(bool, String), String> {
+    ) -> Result<(bool, String), RunFailure> {
         drop(self.output(self.simctl()?.args(["terminate", udid, bundle_id]), udid));
         self.wait_hosted_app(udid, bundle_id, installed_app, "gone", 2)?;
         let out = self.output(cmd, udid)?;
@@ -2191,7 +2259,8 @@ impl LiveRun<'_> {
         append_file_text(&mut raw, &output.join("host.stdout.log"))?;
         append_file_text(&mut raw, &output.join("host.stderr.log"))?;
         append_file_text(&mut raw, &output.join("events.jsonl"))?;
-        copy_profraw_files(output, self.profiles.as_deref())?;
+        copy_profraw_files(output, self.profiles.as_deref())
+            .map_err(|e| RunFailure(FailureKind::Artifact, format!("{raw}\n{e}")))?;
         if timed_out {
             writeln!(raw, "hosted test app `{bundle_id}` timed out").ok();
         }
@@ -2205,7 +2274,10 @@ impl LiveRun<'_> {
             )
             .ok();
         }
-        Ok((out.status.success() && !timed_out, raw))
+        if timed_out {
+            return Err(RunFailure(FailureKind::RunnerTimeout, raw));
+        }
+        Ok((out.status.success(), raw))
     }
 
     fn invoke_hosted_app(
@@ -2215,7 +2287,7 @@ impl LiveRun<'_> {
         target: &XctestTargetPlan,
         bundle_id: &str,
         stage: &mut Stage,
-    ) -> Result<(bool, String), String> {
+    ) -> Result<(bool, String), RunFailure> {
         let udid = &shard.device_udid;
         self.install_app(&target.test_host_path, udid, "hosted test app")?;
         let installed_app = self.resolve_installed_darwin_app(udid, bundle_id)?;
@@ -2268,12 +2340,11 @@ impl LiveRun<'_> {
             );
         }
         guest_environment(&mut cmd, target, &guest_host);
-        stage.install(&dev)?;
+        stage.install(&dev).map_err(staging)?;
         let output = stage.tmp.join("xsim-tests/output");
         let result =
             self.launch_and_collect_hosted_app(&mut cmd, udid, bundle_id, &installed_app, &output);
-        stage.cleanup()?;
-        result
+        stage.finish(result)
     }
 
     fn hosted_bundle_id(stub: bool, target: &XctestTargetPlan) -> Result<Option<String>, String> {
@@ -2290,7 +2361,11 @@ impl LiveRun<'_> {
         ))
     }
 
-    fn invoke(&self, shard: &TestShardPlan, case: &TestCaseSpec) -> Result<(bool, String), String> {
+    fn invoke(
+        &self,
+        shard: &TestShardPlan,
+        case: &TestCaseSpec,
+    ) -> Result<(bool, String), RunFailure> {
         let target = self
             .plan
             .targets
@@ -2298,7 +2373,7 @@ impl LiveRun<'_> {
             .find(|t| t.target_name == case.target)
             .ok_or_else(|| format!("missing target {}", case.target))?;
         let udid = &shard.device_udid;
-        let mut stage = Stage::new(self.ctx, udid)?;
+        let mut stage = Stage::new(self.ctx, udid).map_err(staging)?;
         let stub = self.stub.is_some()
             && (self.sdk.is_none() || !stage.tmp.parent().is_some_and(Path::is_dir));
         if let Some(bundle_id) = Self::hosted_bundle_id(stub, target)? {
@@ -2334,7 +2409,7 @@ impl LiveRun<'_> {
             {
                 inject_ui_bridge(&mut cmd, &mut stage, &path);
             }
-            stage.install(&dev)?;
+            stage.install(&dev).map_err(staging)?;
             stage.tmp.join("xsim-tests/output")
         };
         if target.framework == TestFramework::Xcuitest
@@ -2354,11 +2429,23 @@ impl LiveRun<'_> {
                 dir.join("test-%p-%m.profraw"),
             );
         }
-        let result = self
-            .output(&mut cmd, udid)
-            .and_then(|out| collect_output(&out, &output, self.profiles.as_deref()));
-        stage.cleanup()?;
-        result
+        stage.finish(self.run_and_collect(&mut cmd, udid, &output))
+    }
+
+    fn run_and_collect(
+        &self,
+        cmd: &mut Command,
+        udid: &str,
+        output: &Path,
+    ) -> Result<(bool, String), RunFailure> {
+        let out = self.output(cmd, udid)?;
+        let result = collect_output(&out, output, self.profiles.as_deref())
+            .map_err(|e| RunFailure(FailureKind::Artifact, e))?;
+        match out.status.code() {
+            None => Err(RunFailure(FailureKind::GuestUnresponsive, result.1)),
+            Some(124) => Err(RunFailure(FailureKind::RunnerTimeout, result.1)),
+            Some(_) => Ok(result),
+        }
     }
 
     fn coverage(&self, lcov: Option<&Path>) -> Result<Option<CoverageSummary>, String> {
@@ -2481,7 +2568,9 @@ struct ShardWorker<'a> {
 }
 
 fn cleanup_faulted_device(paths: &XsimPaths, udid: &str) {
-    if let Ok(Some(record)) = crate::store::load_session_record(paths, udid) {
+    if let Ok(Some(record)) = crate::store::load_session_record(paths, udid)
+        && record.udid == udid
+    {
         drop(crate::session::shutdown_device(paths, &record));
     }
     let supervisor = FleetSupervisor::new(&paths.state_dir, HostAdmissionPolicy::default());
@@ -2548,14 +2637,30 @@ impl ShardWorker<'_> {
         Ok(())
     }
 
-    fn prepare(&self) -> Result<(), String> {
+    fn prepare(&self) -> Result<(), RunFailure> {
         let paths = &self.run.ctx.paths;
         let udid = &self.shard.device_udid;
         crate::session::thaw_test_device(paths, udid, self.run.options.watchdog_timeout)?;
         if self.run.recovery.is_some() {
-            crate::session::probe_device_watchdog(paths, udid, self.run.options.watchdog_timeout)?;
+            crate::session::watchdog(paths, udid, self.run.options.watchdog_timeout)?;
         }
         Ok(())
+    }
+
+    fn confirmed_loss(&self, kind: FailureKind) -> bool {
+        self.run.recovery.is_some()
+            && matches!(
+                kind,
+                FailureKind::DeviceLoss
+                    | FailureKind::GuestUnresponsive
+                    | FailureKind::RunnerTimeout
+            )
+            && crate::session::watchdog(
+                &self.run.ctx.paths,
+                &self.shard.device_udid,
+                self.run.options.watchdog_timeout,
+            )
+            .is_err_and(|e| e.kind != crate::session::WatchdogKind::Configuration)
     }
 
     fn replace(&mut self, reason: &str) -> Result<bool, String> {
@@ -2591,9 +2696,11 @@ impl ShardWorker<'_> {
             self.shard.device_udid.clone_from(&udid);
             self.lease = Some(lease);
             if let Err(err) = self.prepare() {
-                writeln!(self.result.diagnostics, "standby {udid}: {err}").ok();
-                cleanup_faulted_device(paths, &udid);
-                pool.mark_faulted(&udid)?;
+                writeln!(self.result.diagnostics, "standby {udid}: {}", err.1).ok();
+                if self.confirmed_loss(err.0) {
+                    cleanup_faulted_device(paths, &udid);
+                    pool.mark_faulted(&udid)?;
+                }
                 self.lease = None;
                 continue;
             }
@@ -2614,31 +2721,38 @@ impl ShardWorker<'_> {
         mut number: usize,
     ) -> Result<Vec<TestCaseOutcome>, String> {
         let mut artifacts = Vec::new();
+        let mut prepared = self.prepare();
+        let mut completed = Vec::new();
         loop {
-            let out = self
-                .prepare()
-                .and_then(|()| self.run.invoke(&self.shard, spec));
-            let (success, raw, mut death) = match out {
-                Ok((ok, text)) => (ok, text, None),
-                Err(err) => (false, err.clone(), Some(err)),
+            let out = prepared.and_then(|()| self.run.invoke(&self.shard, spec));
+            let (success, raw, kind) = match out {
+                Ok((ok, text)) => (ok, text, FailureKind::Test),
+                Err(RunFailure(kind, text)) => (false, text, kind),
             };
-            let mut parsed =
-                parse_mixed_test_events(&raw, &self.shard.device_udid, self.shard.shard_index);
-            if self.run.recovery.is_some() && death.is_none() && !success && parsed.is_empty() {
-                death = Some(format!("runner exited without events: {}", raw.trim()));
-            }
-            if let Some(reason) = death {
-                let mut failed = runner_failure(&self.shard, spec, "__runner_error__", &reason);
-                self.capture(&mut failed, spec, number, &raw)?;
-                artifacts.extend(failed.artifacts);
-                if self.replace(&reason)? {
+            let mut parsed = if matches!(kind, FailureKind::Config | FailureKind::Staging) {
+                Vec::new()
+            } else {
+                parse_mixed_test_events(&raw, &self.shard.device_udid, self.shard.shard_index)
+            };
+            if kind != FailureKind::Test {
+                let mut failed = runner_failure(&self.shard, spec, "__runner_error__", &raw);
+                self.capture(&mut failed, spec, number, &raw);
+                artifacts.append(&mut failed.artifacts);
+                writeln!(self.result.diagnostics, "{}: {kind:?}: {raw}", spec.target).ok();
+                if self.confirmed_loss(kind) && self.replace(&raw)? {
+                    completed.extend(
+                        parsed
+                            .into_iter()
+                            .filter(|item| item.status == TestStatus::Passed),
+                    );
                     number += 1;
+                    // replace already thawed and checked the new session.
+                    prepared = Ok(());
                     continue;
                 }
-                failed.artifacts = artifacts;
-                return Ok(vec![failed]);
-            }
-            if parsed.is_empty() {
+                failed.artifacts.clone_from(&artifacts);
+                completed.push(failed);
+            } else if parsed.is_empty() {
                 writeln!(self.result.diagnostics, "{}: {}", spec.target, raw.trim()).ok();
                 parsed.push(runner_failure(
                     &self.shard,
@@ -2660,19 +2774,25 @@ impl ShardWorker<'_> {
                     item.framework = spec.framework;
                 }
                 item.artifacts.clone_from(&artifacts);
-                self.capture(item, spec, number, &raw)?;
+                self.capture(item, spec, number, &raw);
             }
-            return Ok(parsed);
+            completed.retain(|prior| {
+                !parsed
+                    .iter()
+                    .any(|item| prior.identifier == item.identifier)
+            });
+            completed.extend(parsed);
+            return Ok(completed);
         }
     }
 
     fn capture(
-        &self,
+        &mut self,
         item: &mut TestCaseOutcome,
         spec: &TestCaseSpec,
         number: usize,
         raw: &str,
-    ) -> Result<(), String> {
+    ) {
         item.attempts = number;
         if item.status == TestStatus::Failed
             && let Some(root) = &self.run.options.artifacts_dir
@@ -2683,12 +2803,17 @@ impl ShardWorker<'_> {
                 &item.identifier
             };
             let relative = artifact_dir(&item.target, id, item.shard_index, number);
-            let paths =
-                capture_artifacts(&self.run.ctx.paths, &item.device_udid, root, &relative, raw)
-                    .map_err(|e| format!("capture artifacts for {id}: {e}"))?;
-            item.artifacts.extend(paths);
+            match capture_artifacts(&self.run.ctx.paths, &item.device_udid, root, &relative, raw) {
+                Ok(paths) => item.artifacts.extend(paths),
+                Err(error) => {
+                    writeln!(
+                        self.result.diagnostics,
+                        "Artifact capture failed for {id}: {error}"
+                    )
+                    .ok();
+                }
+            }
         }
-        Ok(())
     }
 }
 
@@ -2753,9 +2878,12 @@ fn capture_artifacts(
             Duration::from_secs(2),
         )
     };
-    if let Ok(png) = get("/screenshot.png") {
-        fs::write(dir.join("screenshot.png"), png)?;
-        files.push(relative.join("screenshot.png"));
+    match get("/screenshot.png") {
+        Ok(png) => {
+            fs::write(dir.join("screenshot.png"), png)?;
+            files.push(relative.join("screenshot.png"));
+        }
+        Err(err) => writeln!(log, "\nscreenshot unavailable: {err}")?,
     }
     let snapshot = get("/a11y/snapshot")
         .and_then(|bytes| {
@@ -3384,14 +3512,21 @@ fn discover_ready_pool_udids(
     udids
 }
 
+fn lease_holder_active(lease: &FleetDeviceLease, now: u64) -> bool {
+    if lease.external_process_lease {
+        return crate::session::read_proc_starttime(lease.holder_pid)
+            == Some(lease.holder_start_ticks);
+    }
+    lease.expires_unix_ms > now && proc_alive(lease.holder_pid)
+}
+
 fn is_device_lease_active(paths: &XsimPaths, udid: &str, now_ms: u64) -> bool {
     let leases_dir = paths.state_dir.join("fleet").join("leases");
     let json_path = leases_dir.join(format!("{udid}.json"));
     if let Ok(raw) = fs::read_to_string(&json_path)
         && let Ok(existing) = serde_json::from_str::<FleetDeviceLease>(&raw)
         && existing.owner_kind != "simctl"
-        && existing.expires_unix_ms > now_ms
-        && proc_alive(existing.holder_pid)
+        && lease_holder_active(&existing, now_ms)
     {
         return true;
     }
@@ -3451,8 +3586,7 @@ fn acquire_single_lease(
     let mut lock_file = open_and_flock(&lock_path, udid)?;
     if let Ok(raw) = fs::read_to_string(&json_path)
         && let Ok(existing) = serde_json::from_str::<FleetDeviceLease>(&raw)
-        && existing.expires_unix_ms > now
-        && proc_alive(existing.holder_pid)
+        && lease_holder_active(&existing, now)
     {
         if existing.owner_kind == "simctl" {
             return Ok(ShardLeaseHandle {
@@ -3480,6 +3614,7 @@ fn acquire_single_lease(
         holder_id: format!("xctest-{run_id}-shard-{idx}"),
         holder_pid: pid,
         holder_start_ticks: crate::session::read_proc_starttime(pid).unwrap_or(0),
+        external_process_lease: false,
         owner_kind: "xctest".to_owned(),
         reset_policy: reset_policy.to_owned(),
         acquired_unix_ms: now,
