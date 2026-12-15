@@ -948,7 +948,33 @@ class RuntimeUnitTests(unittest.TestCase):
                 )
 
     def test_boot_script_fits_clippy_include_limit(self) -> None:
-        self.assertLessEqual((RUNTIME_DIR / "in_container_boot.py").stat().st_size, 65_536)
+        for name in ("in_container_boot.py", "in_container_boot_readiness.py"):
+            self.assertLessEqual((RUNTIME_DIR / name).stat().st_size, 65_536, name)
+        self.assertLessEqual((RUNTIME_DIR / "in_container_boot.py").stat().st_size, 60_000)
+
+    def test_readiness_imports_standalone_and_beside_staged_entrypoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copy(RUNTIME_DIR / "in_container_boot_readiness.py", root)
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-E",
+                    "-c",
+                    "import in_container_boot_readiness as ready\n"
+                    "from unittest.mock import patch\n"
+                    "from pathlib import Path\n"
+                    "assert ready._sample_shm_ratios(Path('missing')) is None\n"
+                    "with patch('subprocess.run') as run:\n"
+                    "    run.return_value.returncode = 7\n"
+                    "    assert ready._run_deferred(Path('prefix'), ['job']) == 7\n",
+                ],
+                cwd=root,
+                check=True,
+            )
+            script = shutil.copy(RUNTIME_DIR / "in_container_boot.py", root)
+            result = subprocess.run([sys.executable, "-E", script, "--help"], check=True, capture_output=True)
+            self.assertIn(b"--boot-profile", result.stdout)
 
     def test_home_wait_diagnoses_once_and_continues_until_home(self) -> None:
         boot = in_container_boot
@@ -3686,14 +3712,14 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
             self.assertEqual(stats["shm_drop_count"], 5)
             self.assertEqual(stats["raw_intervals_ms"], [40, 135, 10, 200])
             self.assertEqual(stats["request_intervals_ms"], [40, 10])
-            self.assertEqual(stats["decel_intervals_ms"], [135])
-            self.assertEqual(stats["in_run_intervals_ms"], [40, 135, 10])
-            self.assertEqual(stats["hitches_2vsync_count"], 2)
-            self.assertEqual(stats["in_run_inter_frame_ms_p95"], 135)
+            self.assertEqual(stats["decel_intervals_ms"], [135, 200])
+            self.assertEqual(stats["in_run_intervals_ms"], [40, 135, 10, 200])
+            self.assertEqual(stats["hitches_2vsync_count"], 3)
+            self.assertEqual(stats["in_run_inter_frame_ms_p95"], 200)
             summary = stats["repeat_summary"]
             self.assertFalse(any(key.endswith("_intervals_ms") for key in summary))
             self.assertEqual(summary["request_inter_frame_ms_p95"]["max"], 40)
-            self.assertEqual(summary["decel_inter_frame_ms_p95"]["median"], 135)
+            self.assertEqual(summary["decel_inter_frame_ms_p95"]["median"], 167.5)
             self.assertEqual(summary["hitches_2vsync_count"]["max"], 2)
 
     def test_lavapipe_span_intervals_and_optional_memory_counters(self) -> None:

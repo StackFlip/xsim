@@ -191,8 +191,11 @@ def frame_timing(times: list[float], windows: list[SwipeWindow]) -> dict[str, An
                 break
             # Use the POST end only to detect initial silence, never as a frame.
             gap = round((arrival - (previous if previous is not None else end)) * 1000, 6)
-            if arrival > end and (round((arrival - end) * 1000, 6) > DECEL_LIMIT_MS or gap > IDLE_GAP_MS):
-                break
+            if arrival > end:
+                after_end_ms = round((arrival - end) * 1000, 6)
+                idle_ms = gap if previous is not None and previous > end else after_end_ms
+                if after_end_ms > DECEL_LIMIT_MS or idle_ms > IDLE_GAP_MS:
+                    break
             if previous is not None and gap > 0:
                 (request if arrival <= end else decel).append(gap)
                 active.append(gap)

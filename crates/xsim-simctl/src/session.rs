@@ -17,7 +17,8 @@ use xsim_core::oci_pin::OciImagePin;
 use xsim_runtime::jetsam::read_proc_start_ticks;
 use xsim_runtime::manifest::{
     CiProfile, ContainerLaunchOptions, ContainerNetworkMode, ContainerSeccompPosture,
-    GuestDiagnostics, detect_host_cpu_count, detect_host_total_memory_bytes, write_seccomp_profile,
+    EMBEDDED_IN_CONTAINER_BOOT_READINESS_PY, GuestDiagnostics, detect_host_cpu_count,
+    detect_host_total_memory_bytes, write_seccomp_profile,
 };
 use xsim_runtime::supervisor::{
     FleetSupervisor, HostAdmissionPolicy, LeaseOwnerKind, LeaseRequest, ResetPolicy,
@@ -1011,12 +1012,21 @@ fn prepare_boot_script(
             return Err(format!("remove stale `{}`: {err}", path.display()));
         }
     }
-    let boot_script = layout.session_dir.join("in_container_boot.py");
-    fs::write(&boot_script, EMBEDDED_IN_CONTAINER_BOOT_PY)
-        .map_err(|e| format!("write `{}` failed: {e}", boot_script.display()))?;
-    fs::set_permissions(&boot_script, fs::Permissions::from_mode(0o644))
-        .map_err(|e| format!("chmod `{}` failed: {e}", boot_script.display()))?;
-    Ok(boot_script)
+    stage_boot_module(
+        layout.session_dir.join("in_container_boot_readiness.py"),
+        EMBEDDED_IN_CONTAINER_BOOT_READINESS_PY,
+    )?;
+    stage_boot_module(
+        layout.session_dir.join("in_container_boot.py"),
+        EMBEDDED_IN_CONTAINER_BOOT_PY,
+    )
+}
+
+fn stage_boot_module(path: PathBuf, source: &str) -> Result<PathBuf, String> {
+    fs::write(&path, source).map_err(|e| format!("write `{}` failed: {e}", path.display()))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+        .map_err(|e| format!("chmod `{}` failed: {e}", path.display()))?;
+    Ok(path)
 }
 
 fn prepare_boot_dirs(
@@ -2302,6 +2312,14 @@ fn append_serve_options(
     if frame_trace_enabled(env_vars) {
         args.push("--frame-trace".to_owned());
     }
+    if let Some(codec) = env_vars
+        .get("XSIM_H264_CODEC")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        args.push("--codec".to_owned());
+        args.push(codec.to_owned());
+    }
     if let Some(dir) = dyld_cache
         && !env_flag_is_falsy(env_vars, "XSIM_DYLD_PREFETCH")
     {
@@ -2392,6 +2410,19 @@ fn start_serve_daemon(
     Ok(pid)
 }
 
+fn insert_run_env_arg(argv: &mut Vec<String>, key: &str, value: &str) -> Result<(), String> {
+    let run = argv
+        .iter()
+        .position(|arg| arg == "run")
+        .ok_or_else(|| "container launch argv missing `run` verb".to_owned())?;
+    let value = value.trim();
+    if !value.is_empty() {
+        let at = run + 1;
+        argv.splice(at..at, ["-e".to_owned(), format!("{key}={value}")]);
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "detached OCI boot command construction"
@@ -2450,14 +2481,7 @@ fn build_detached_run_argv(
         .to_detached_run_argv_with_options(&opts)
         .map_err(|e| format!("container spec error: {e}"))?;
     if let Some(value) = env_vars.get("XSIM_DEFERRED_TIMEOUT_SECS") {
-        // Place the override after the engine's run verb, before the image.
-        argv.splice(
-            1..1,
-            [
-                "-e".to_owned(),
-                format!("XSIM_DEFERRED_TIMEOUT_SECS={value}"),
-            ],
-        );
+        insert_run_env_arg(&mut argv, "XSIM_DEFERRED_TIMEOUT_SECS", value)?;
     }
     Ok((binary, argv))
 }
@@ -2504,7 +2528,8 @@ fn wait_launched_container_and_record(
 /// # Errors
 /// Returns an error string if the container exits before ready or timeout expires.
 pub fn wait_for_boot_ready(record: &SessionRecord, timeout: Duration) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
+    // An arbitrary positive seconds override can exceed the range of Instant.
+    let start = Instant::now();
     let serve_sock = record.socket_dir.join("serve.sock");
     let mut last_liveness_check = Instant::now();
     loop {
@@ -2528,14 +2553,16 @@ pub fn wait_for_boot_ready(record: &SessionRecord, timeout: Duration) -> Result<
                 ));
             }
         }
-        if now >= deadline {
+        if now.duration_since(start) >= timeout {
             break;
         }
         thread::sleep(Duration::from_millis(5));
     }
     Err(format!(
         "timed out after {}s waiting for simulator readiness",
-        timeout.as_secs()
+        timeout
+            .as_secs()
+            .saturating_add(u64::from(timeout.subsec_nanos() != 0))
     ))
 }
 
@@ -3952,6 +3979,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn serve_options_forward_only_nonempty_codec_overrides() {
+        for raw in [None, Some("  "), Some(" openh264 ")] {
+            let mut env = BTreeMap::new();
+            if let Some(value) = raw {
+                env.insert("XSIM_H264_CODEC".into(), value.to_owned());
+            }
+            let mut args = Vec::new();
+            append_serve_options(&mut args, None, &env);
+            if raw == Some(" openh264 ") {
+                assert!(args.windows(2).any(|w| w == ["--codec", "openh264"]));
+            } else {
+                assert!(!args.iter().any(|arg| arg == "--codec"));
+            }
+        }
+    }
+
+    #[test]
+    fn run_env_follows_the_verb_and_rejects_missing_run() {
+        let key = "XSIM_DEFERRED_TIMEOUT_SECS";
+        let mut argv = ["--debug", "run", "--detach", "image"]
+            .map(String::from)
+            .to_vec();
+        insert_run_env_arg(&mut argv, key, "  ").unwrap();
+        assert_eq!(argv, ["--debug", "run", "--detach", "image"]);
+        insert_run_env_arg(&mut argv, key, " 45.5 ").unwrap();
+        assert_eq!(
+            argv,
+            [
+                "--debug",
+                "run",
+                "-e",
+                "XSIM_DEFERRED_TIMEOUT_SECS=45.5",
+                "--detach",
+                "image"
+            ]
+        );
+        let mut invalid = vec!["--debug".to_owned(), "inspect".to_owned()];
+        assert_eq!(
+            insert_run_env_arg(&mut invalid, key, "3").unwrap_err(),
+            "container launch argv missing `run` verb"
+        );
+        assert_eq!(invalid, ["--debug", "inspect"]);
+    }
+
+    #[test]
     fn serve_options_forward_dyld_cache_unless_disabled() {
         let dir = Path::new("/runtime/dyld cache");
         let mut env = BTreeMap::new();
@@ -5072,6 +5144,29 @@ mod tests {
             drop(fs::remove_dir_all(expected_etc));
         }
         assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn boot_preparation_stages_both_embedded_python_files() {
+        let root = PathBuf::from(format!("/tmp/xsim-boot-scripts-{}", now_nanos()));
+        let (paths, _, _) = make_synthetic_boot_inputs(&root, "D");
+        let layout = device_layout(&paths, "D");
+        let script = prepare_boot_script(&layout, false, ContainerEngine::Docker).unwrap();
+        assert_eq!(script, layout.session_dir.join("in_container_boot.py"));
+        for (path, contents) in [
+            (script, EMBEDDED_IN_CONTAINER_BOOT_PY),
+            (
+                layout.session_dir.join("in_container_boot_readiness.py"),
+                EMBEDDED_IN_CONTAINER_BOOT_READINESS_PY,
+            ),
+        ] {
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

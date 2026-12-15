@@ -13,9 +13,9 @@ use xsim_runtime::{ContainerEngine, DiscoveredRuntime, discover_prepared_runtime
 
 use crate::session::{
     SessionState, extract_simctl_child_env, inspect_session_state, inspect_standby_fast,
-    launch_app_in_device, probe_serve_health, record_video_device, resume_device,
-    resume_device_fast, screenshot_device, shutdown_device, spawn_in_device_with_env,
-    standby_device, wait_for_boot_ready,
+    launch_app_in_device, record_video_device, resume_device, resume_device_fast,
+    screenshot_device, shutdown_device, spawn_in_device_with_env, standby_device,
+    wait_for_boot_ready,
 };
 use crate::store::{
     DeviceSet, SessionRecord, StoredDevice, device_layout, find_app_bundle, generate_uuid_v4_upper,
@@ -963,7 +963,7 @@ fn exec_standby(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
 const PREWARM_FRESH_SECS: u64 = 180;
 const PREWARM_MIGRATED_SECS: u64 = 60;
 const PREWARM_DEFERRED_MAX: Duration = Duration::from_secs(12);
-const PREWARM_LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
+const SESSION_LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
 const PREWARM_HOME_POLL: Duration = Duration::from_millis(200);
 const PREWARM_DEFERRED_POLL: Duration = Duration::from_millis(100);
 const PREWARM_FRAME_POLL: Duration = Duration::from_millis(20);
@@ -1003,9 +1003,9 @@ fn wait_for_prewarm_settle(
                 home_ready.display()
             ));
         }
-        if last_alive_check.elapsed() >= PREWARM_LIVENESS_INTERVAL {
+        if last_alive_check.elapsed() >= SESSION_LIVENESS_INTERVAL {
             last_alive_check = Instant::now();
-            check_prewarm_session(record, timeout.saturating_sub(start.elapsed()))?;
+            check_waiting_session(record, timeout.saturating_sub(start.elapsed()), "prewarm")?;
         }
         thread::sleep(PREWARM_HOME_POLL.min(timeout.saturating_sub(start.elapsed())));
     }
@@ -1016,7 +1016,11 @@ fn wait_for_prewarm_settle(
 }
 
 /// Bound the health and engine probes by the time left in the current phase.
-fn check_prewarm_session(record: &SessionRecord, remaining: Duration) -> Result<(), String> {
+fn check_waiting_session(
+    record: &SessionRecord,
+    remaining: Duration,
+    operation: &str,
+) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let session = record.clone();
     thread::spawn(move || {
@@ -1024,10 +1028,10 @@ fn check_prewarm_session(record: &SessionRecord, remaining: Duration) -> Result<
     });
     let state = rx
         .recv_timeout(remaining)
-        .map_err(|err| format!("prewarm session check failed: {err}"))?;
+        .map_err(|err| format!("{operation} session check failed: {err}"))?;
     if state == SessionState::Dead {
         return Err(format!(
-            "container `{}` exited during prewarm",
+            "container `{}` exited during {operation}",
             record.container_name
         ));
     }
@@ -1086,8 +1090,8 @@ fn wait_for_deferred_jobs(
             ));
         }
         if Instant::now() >= next_alive_check {
-            check_prewarm_session(record, timeout.saturating_sub(start.elapsed()))?;
-            next_alive_check = Instant::now() + PREWARM_LIVENESS_INTERVAL;
+            check_waiting_session(record, timeout.saturating_sub(start.elapsed()), "prewarm")?;
+            next_alive_check = Instant::now() + SESSION_LIVENESS_INTERVAL;
         }
         if status == DeferredJobsStatus::Settled {
             return Ok(());
@@ -1307,64 +1311,181 @@ fn exec_shutdown(ctx: &SimctlContext, selector: &str, standby: bool) -> SimctlOu
     outcome
 }
 
-fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) -> SimctlOutcome {
-    let state = match load_reconciled_state(ctx) {
-        Ok(s) => s,
-        Err(err) => return SimctlOutcome::err(1, err),
-    };
-    let dev = match resolve_device(&state.set.devices, &state.booted_flags, selector) {
-        Ok(d) => d.clone(),
-        Err((code, msg)) => return SimctlOutcome::err(code, msg),
-    };
+const DEFAULT_BOOTSTATUS_TIMEOUT_SECS: u64 = 120;
+const BOOTSTATUS_HOME_POLL: Duration = Duration::from_millis(50);
+const BOOTSTATUS_FRAME_PROBE: Duration = Duration::from_millis(200);
+
+fn bootstatus_timeout(env: &BTreeMap<String, String>, warnings: &mut String) -> Duration {
+    let positive = |raw: &str| raw.trim().parse::<u64>().ok().filter(|&n| n > 0);
+    if let Some(raw) = env
+        .get("XSIM_BOOTSTATUS_TIMEOUT_SECS")
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Some(secs) = positive(raw) {
+            return Duration::from_secs(secs);
+        }
+        warnings.push_str(
+            "xsim: warning: invalid XSIM_BOOTSTATUS_TIMEOUT_SECS (expected positive seconds)\n",
+        );
+    }
+    let secs = env
+        .get("XSIM_BOOT_TIMEOUT_SECS")
+        .and_then(|raw| positive(raw))
+        .unwrap_or(DEFAULT_BOOTSTATUS_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+fn bootstatus_frames(record: &SessionRecord) -> String {
+    let socket = record.socket_dir.join("serve.sock");
+    crate::session::timed_get(socket, "/health", BOOTSTATUS_FRAME_PROBE)
+        .ok()
+        .and_then(|body| serde_json::from_slice::<crate::session::ServeHealth>(&body).ok())
+        .map_or_else(
+            || "unavailable".to_owned(),
+            |h| h.frames_received.to_string(),
+        )
+}
+
+fn wait_for_bootstatus_home(
+    record: &SessionRecord,
+    session_dir: &Path,
+    start: Instant,
+    timeout: Duration,
+    warnings: &mut String,
+) -> Result<(), String> {
+    let marker = session_dir.join("home-ready");
+    let phases_path = session_dir.join("boot-phases.json");
+    let mut home_timeout = None;
+    let mut last_check = start;
+    loop {
+        let ready = marker.is_file();
+        if (ready || home_timeout.is_none())
+            && let Ok(bytes) = fs::read(&phases_path)
+            && let Ok(phases) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        {
+            if home_timeout.is_none()
+                && let Some(ms) = phases
+                    .pointer("/phases_ms/home_wait_timeout_ms")
+                    .and_then(serde_json::Value::as_number)
+            {
+                home_timeout = Some(ms.clone());
+                push_fmt(
+                    warnings,
+                    format_args!("xsim: warning: Home UI unseen after {ms}ms (boot-phases.json)\n"),
+                );
+            }
+            if ready
+                && let DeferredJobsStatus::Failed(rc) = DeferredJobsStatus::from_phases(&phases)
+            {
+                push_fmt(
+                    warnings,
+                    format_args!("xsim: warning: deferred bootstrap exited with code {rc}\n"),
+                );
+            }
+        }
+        if ready {
+            return Ok(());
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            let detail =
+                home_timeout.map_or_else(String::new, |ms| format!(", home_wait_timeout_ms={ms}"));
+            return Err(format!(
+                "home-ready not reached within {}s (frames={}, home_ready_exists=false{detail})",
+                timeout.as_secs(),
+                bootstatus_frames(record)
+            ));
+        }
+        if last_check.elapsed() >= SESSION_LIVENESS_INTERVAL {
+            last_check = Instant::now();
+            if let Err(err) = check_waiting_session(record, remaining, "bootstatus")
+                && start.elapsed() < timeout
+            {
+                return Err(err);
+            }
+        }
+        thread::sleep(BOOTSTATUS_HOME_POLL.min(timeout.saturating_sub(start.elapsed())));
+    }
+}
+
+fn bootstatus_session(
+    ctx: &SimctlContext,
+    selector: &str,
+    boot_if_needed: bool,
+    timeout: Duration,
+) -> Result<(StoredDevice, SessionRecord), SimctlOutcome> {
+    let failure = |err: String| SimctlOutcome::err(1, err);
+    let state = load_reconciled_state(ctx).map_err(failure)?;
+    let dev = resolve_device(&state.set.devices, &state.booted_flags, selector)
+        .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
     let idx = state.set.devices.iter().position(|d| d.udid == dev.udid);
     let sess_state = idx
         .and_then(|i| state.session_states.get(i).copied())
         .unwrap_or(SessionState::Dead);
     let active = idx.and_then(|i| state.live_sessions.get(i).and_then(Option::as_ref));
     let record = match sess_state {
-        SessionState::Booted => match active {
-            Some(rec) => rec.clone(),
-            None => return SimctlOutcome::err(1, "missing booted session record"),
-        },
-        SessionState::Standby if boot_if_needed => match active {
-            Some(rec) => match resume_device(&ctx.paths, rec) {
-                Ok(updated) => updated,
-                Err(err) => return SimctlOutcome::err(1, err),
-            },
-            None => return SimctlOutcome::err(1, "missing standby session record"),
-        },
+        SessionState::Booted => active
+            .cloned()
+            .ok_or_else(|| SimctlOutcome::err(1, "missing booted session record"))?,
+        SessionState::Standby if boot_if_needed => {
+            let rec =
+                active.ok_or_else(|| SimctlOutcome::err(1, "missing standby session record"))?;
+            resume_device(&ctx.paths, rec).map_err(failure)?
+        }
         SessionState::Standby => {
-            return SimctlOutcome::err(
+            return Err(SimctlOutcome::err(
                 EXIT_INVALID_STATE,
                 format!("Device {} is in standby (pass -b to resume).", dev.udid),
-            );
+            ));
         }
         SessionState::Dead if boot_if_needed => {
-            let rt = match resolve_runtime(&state.runtimes, Some(&dev.runtime_identifier)) {
-                Ok(r) => r,
-                Err(err) => return SimctlOutcome::err(1, err),
-            };
-            match boot_and_flush(ctx, rt, &dev, false) {
-                Ok(rec) => rec,
-                Err(err) => return SimctlOutcome::err(1, err),
-            }
+            let rt =
+                resolve_runtime(&state.runtimes, Some(&dev.runtime_identifier)).map_err(failure)?;
+            // Bound the initial frame wait for -b without changing standalone boot.
+            let mut launch = ctx.clone();
+            launch.env_vars.insert(
+                "XSIM_BOOT_TIMEOUT_SECS".into(),
+                timeout.as_secs().to_string(),
+            );
+            boot_and_flush(&launch, rt, dev, false).map_err(failure)?
         }
         SessionState::Dead => {
-            return SimctlOutcome::err(
+            return Err(SimctlOutcome::err(
                 EXIT_INVALID_STATE,
                 format!("Device {} is not booted (pass -b to boot).", dev.udid),
-            );
+            ));
         }
     };
-    if let Err(err) = wait_for_boot_ready(&record, Duration::from_secs(30)) {
-        return SimctlOutcome::err(1, err);
+    Ok((dev.clone(), record))
+}
+
+fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) -> SimctlOutcome {
+    let start = Instant::now();
+    let mut warnings = String::new();
+    let timeout = bootstatus_timeout(&ctx.env_vars, &mut warnings);
+    let (dev, record) = match bootstatus_session(ctx, selector, boot_if_needed, timeout) {
+        Ok(session) => session,
+        Err(outcome) => return outcome.with_warnings(&warnings),
+    };
+    let layout = device_layout(&ctx.paths, &record.udid);
+    let remaining = timeout.saturating_sub(start.elapsed());
+    let display = wait_for_boot_ready(&record, remaining);
+    // Even when the first gate consumes the budget, report a missing Home marker.
+    if (display.is_ok() || start.elapsed() >= timeout)
+        && let Err(err) =
+            wait_for_bootstatus_home(&record, &layout.session_dir, start, timeout, &mut warnings)
+    {
+        return SimctlOutcome::err(1, err).with_warnings(&warnings);
     }
-    let frames =
-        probe_serve_health(&record.socket_dir.join("serve.sock")).map_or(0, |h| h.frames_received);
+    if let Err(err) = display {
+        return SimctlOutcome::err(1, err).with_warnings(&warnings);
+    }
+    let frames = bootstatus_frames(&record);
     SimctlOutcome::ok_text(format!(
         "Monitoring Device: {} ({})\nDevice appears ready (frames={frames}).\n",
         dev.name, dev.udid
     ))
+    .with_warnings(&warnings)
 }
 
 fn exec_spawn(ctx: &SimctlContext, selector: &str, binary: &str, args: &[String]) -> SimctlOutcome {
@@ -2160,6 +2281,19 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         thread::JoinHandle<()>,
     ) {
+        spawn_mock_health_response(
+            serve_sock,
+            r#"{"ok":true,"frames_received":5,"input_connected":true}"#,
+        )
+    }
+
+    fn spawn_mock_health_response(
+        serve_sock: &Path,
+        body: &'static str,
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
         use std::sync::Arc;
@@ -2175,7 +2309,6 @@ mod tests {
                     Ok((mut conn, _)) => {
                         let mut buf = [0_u8; 256];
                         drop(conn.read(&mut buf));
-                        let body = r#"{"ok":true,"frames_received":5,"input_connected":true}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -2254,6 +2387,145 @@ mod tests {
         };
         crate::store::save_session_record(&ctx.paths, &rec).unwrap();
         (root, ctx, rec)
+    }
+
+    #[test]
+    fn bootstatus_rejects_stalled_frames_and_reports_home_timeout_once() {
+        let (root, mut ctx, rec) = selector_fixture();
+        ctx.env_vars
+            .insert("XSIM_BOOTSTATUS_TIMEOUT_SECS".into(), "1".into());
+        fs::create_dir_all(&rec.session_dir).unwrap();
+        fs::write(
+            rec.session_dir.join("boot-phases.json"),
+            r#"{"phases_ms":{"home_wait_timeout_ms":90001.25}}"#,
+        )
+        .unwrap();
+        let (stop, server) = spawn_mock_health_response(
+            &root.join("serve.sock"),
+            r#"{"ok":true,"frames_received":4,"input_connected":true,"frame_black_top_pct":100}"#,
+        );
+        // Standalone boot still accepts this transport state without a Home marker.
+        wait_for_boot_ready(&rec, Duration::ZERO).unwrap();
+        let result = exec_bootstatus(&ctx, &rec.udid, false);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.stdout, "");
+        assert_eq!(result.stderr.matches("Home UI unseen").count(), 1);
+        for detail in [
+            "xsim: warning: Home UI unseen after 90001.25ms (boot-phases.json)",
+            "home-ready not reached within 1s",
+            "frames=4",
+            "home_ready_exists=false",
+            "home_wait_timeout_ms=90001.25",
+        ] {
+            assert!(result.stderr.contains(detail), "{}", result.stderr);
+        }
+    }
+
+    #[test]
+    fn bootstatus_home_wait_stops_on_exit_or_exhausted_budget() {
+        let (root, _, rec) = selector_fixture();
+        let start = Instant::now()
+            .checked_sub(SESSION_LIVENESS_INTERVAL)
+            .unwrap();
+        let wait = |timeout| {
+            wait_for_bootstatus_home(&rec, &rec.session_dir, start, timeout, &mut String::new())
+                .unwrap_err()
+        };
+        assert!(wait(Duration::from_secs(10)).contains("exited during bootstatus"));
+        let expired = wait(SESSION_LIVENESS_INTERVAL);
+        assert!(expired.contains("home-ready not reached within 1s"));
+        assert!(expired.contains("frames=unavailable"));
+        assert!(!expired.contains("home_wait_timeout_ms"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bootstatus_requires_input_even_with_a_home_marker() {
+        let (root, mut ctx, rec) = selector_fixture();
+        ctx.env_vars
+            .insert("XSIM_BOOTSTATUS_TIMEOUT_SECS".into(), "1".into());
+        fs::create_dir_all(&rec.session_dir).unwrap();
+        fs::write(rec.session_dir.join("home-ready"), "1").unwrap();
+        let (stop, server) = spawn_mock_health_response(
+            &root.join("serve.sock"),
+            r#"{"ok":true,"frames_received":4,"input_connected":false}"#,
+        );
+        let result = exec_bootstatus(&ctx, &rec.udid, false);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(result.exit_code, 1);
+        assert!(result.stderr.contains("1s waiting for simulator readiness"));
+        assert_eq!(result.stdout, "");
+    }
+
+    #[test]
+    fn bootstatus_reports_ready_and_warns_only_for_failed_deferred_jobs() {
+        let (root, mut ctx, rec) = selector_fixture();
+        ctx.env_vars
+            .insert("XSIM_BOOTSTATUS_TIMEOUT_SECS".into(), u64::MAX.to_string());
+        fs::create_dir_all(&rec.session_dir).unwrap();
+        fs::write(rec.session_dir.join("home-ready"), "1").unwrap();
+        let (stop, server) = spawn_mock_serve_health(&root.join("serve.sock"));
+        for (json, warning) in [
+            ("{", ""),
+            (r#"{"phases_ms":{}}"#, ""),
+            (r#"{"phases_ms":{"deferred_rc":0}}"#, ""),
+            (
+                r#"{"phases_ms":{"deferred_rc":124}}"#,
+                "xsim: warning: deferred bootstrap exited with code 124\n",
+            ),
+        ] {
+            fs::write(rec.session_dir.join("boot-phases.json"), json).unwrap();
+            let result = exec_bootstatus(&ctx, &rec.udid, false);
+            assert_eq!(result.exit_code, 0, "{}", result.stderr);
+            assert_eq!(result.stderr, warning);
+            assert_eq!(
+                result.stdout,
+                format!(
+                    "Monitoring Device: StandbyPhone ({})\nDevice appears ready (frames=5).\n",
+                    rec.udid
+                )
+            );
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bootstatus_timeout_prefers_status_then_boot_then_default() {
+        for (status, boot, secs, warn) in [
+            (None, None, 120, false),
+            (None, Some(" 60 "), 60, false),
+            (Some(" 25 "), Some("60"), 25, false),
+            (Some(""), Some("0"), 120, false),
+            (Some("0"), Some("17"), 17, true),
+            (Some("-1"), Some("bad"), 120, true),
+            (Some("bad"), None, 120, true),
+        ] {
+            let mut env = BTreeMap::new();
+            if let Some(raw) = status {
+                env.insert("XSIM_BOOTSTATUS_TIMEOUT_SECS".to_owned(), raw.to_owned());
+            }
+            if let Some(raw) = boot {
+                env.insert("XSIM_BOOT_TIMEOUT_SECS".to_owned(), raw.to_owned());
+            }
+            let mut warnings = String::new();
+            assert_eq!(
+                bootstatus_timeout(&env, &mut warnings),
+                Duration::from_secs(secs)
+            );
+            assert_eq!(
+                warnings.starts_with("xsim: warning: invalid XSIM_BOOTSTATUS_TIMEOUT_SECS"),
+                warn
+            );
+            assert_eq!(warnings.is_empty(), !warn);
+            assert_eq!(warnings.ends_with('\n'), warn);
+        }
     }
 
     #[test]

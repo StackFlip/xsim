@@ -1,0 +1,273 @@
+"""Frame sampling, Home UI readiness and deferred bootstrap for the boot supervisor."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import struct
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import BinaryIO
+
+Ratios = tuple[float, float, int]
+ShmCache = dict[str, tuple[int, Ratios]]
+Sampler = Callable[[Path, ShmCache | None], Ratios | None]
+
+
+def _sample_shm_ratios(
+    shm_path: Path,
+    cache: ShmCache | None = None,
+) -> Ratios | None:
+    """Return nonblack fraction, colorful fraction and color count."""
+    if not shm_path.is_file():
+        return None
+    with contextlib.suppress(OSError, ValueError, struct.error):
+        file_size = shm_path.stat().st_size
+        if file_size < 64:
+            return None
+        with shm_path.open("rb") as fh:
+            hdr = fh.read(64)
+            if len(hdr) != 64:
+                return None
+            magic, ver, hdr_sz, slot_cnt, slot_cap, seq, slot, w, h, bpr, pix_fmt, payload_len, _ = struct.unpack(
+                "<IIIIQQIIIIIQI", hdr
+            )
+            if (
+                magic != 0x52465358
+                or ver != 1
+                or hdr_sz != 64
+                or seq < 1
+                or slot >= slot_cnt
+                or w == 0
+                or h == 0
+                or bpr < w * 4
+                or payload_len != bpr * h
+                or payload_len > slot_cap
+                or pix_fmt not in (0x42475241, 0x52474241)
+            ):
+                return None
+            cache_key = str(shm_path)
+            if cache is not None:
+                cached = cache.get(cache_key)
+                if cached is not None and cached[0] == seq:
+                    return cached[1]
+            slot_off = 64 + slot * slot_cap
+            if slot_off + payload_len > file_size:
+                return None
+            result = _sample_rows(fh, slot_off, w, h, bpr, pix_fmt == 0x42475241)
+            if result is None:
+                return None
+        if cache is not None:
+            cache[cache_key] = (seq, result)
+        return result
+    return None
+
+
+def _sample_rows(fh: BinaryIO, slot_off: int, w: int, h: int, bpr: int, bgra: bool) -> Ratios | None:
+    step_y = max(1, min(32, h // 16))
+    step_x = max(1, min(32, w // 16))
+    row_bytes = w * 4
+    total = 0
+    non_black = 0
+    colorful = 0
+    buckets: set[int] = set()
+    for y in range(0, h, step_y):
+        fh.seek(slot_off + y * bpr)
+        row = fh.read(row_bytes)
+        if len(row) != row_bytes:
+            return None
+        for x in range(0, w, step_x):
+            off = x * 4
+            if bgra:
+                b, g, r = row[off], row[off + 1], row[off + 2]
+            else:
+                r, g, b = row[off], row[off + 1], row[off + 2]
+            total += 1
+            hi = max(r, g, b)
+            lo = min(r, g, b)
+            if hi > 12:
+                non_black += 1
+            if hi - lo > 18:
+                colorful += 1
+            buckets.add(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4))
+    if total <= 0:
+        return None
+    return non_black / total, colorful / total, len(buckets)
+
+
+def _shm_has_home_ui(
+    shm_path: Path,
+    cache: ShmCache | None = None,
+    sample_ratios: Sampler = _sample_shm_ratios,
+) -> bool:
+    sampled = sample_ratios(shm_path, cache)
+    if sampled is None:
+        return False
+    non_black_frac, colorful_frac, bucket_count = sampled
+    return non_black_frac >= 0.002 and (colorful_frac >= 0.005 or bucket_count >= 16)
+
+
+def _shm_has_full_wallpaper(
+    shm_path: Path,
+    cache: ShmCache | None = None,
+    sample_ratios: Sampler = _sample_shm_ratios,
+) -> bool:
+    sampled = sample_ratios(shm_path, cache)
+    if sampled is None:
+        return False
+    non_black, colorful, _ = sampled
+    return non_black >= 0.85 and colorful >= 0.30
+
+
+DEFAULT_DEFERRED_TIMEOUT_S = 120.0
+MAX_POLL_TIMEOUT_S = (2**31 - 1) // 1000
+HOME_WAIT_DIAG_S = 90.0
+DEFERRED_WALLPAPER_SETTLE_DELAY_S = 0.25
+DEFERRED_NO_WALLPAPER_FALLBACK_S = 25.0
+
+
+def _should_trigger_deferred_jobs(
+    *,
+    boot_profile: str,
+    home_ready_exists: bool,
+    home_seen_at: float | None,
+    wallpaper_seen_at: float | None,
+    now_mono: float,
+    migration_ready: bool = True,
+) -> bool:
+    if home_ready_exists:
+        return True
+    if home_seen_at is None:
+        return False
+    if boot_profile == "fast":
+        return True
+    if (
+        migration_ready
+        and wallpaper_seen_at is not None
+        and (now_mono - wallpaper_seen_at) >= DEFERRED_WALLPAPER_SETTLE_DELAY_S
+    ):
+        return True
+    return (now_mono - home_seen_at) >= DEFERRED_NO_WALLPAPER_FALLBACK_S
+
+
+def _wait_for_home(
+    wait: Callable[[float], bool],
+    phases: dict[str, float],
+    write: Callable[[], None],
+    start: float,
+    marker: Path,
+    shm: Path,
+    profile: str,
+    migration: Path | None,
+    *,
+    sample_ratios: Sampler | None = None,
+    has_home_ui: Callable[[Path, ShmCache, Sampler], bool] = _shm_has_home_ui,
+    has_full_wallpaper: Callable[[Path, ShmCache, Sampler], bool] = _shm_has_full_wallpaper,
+) -> bool:
+    if sample_ratios is None:
+        sample_ratios = _sample_shm_ratios
+
+    def mark_phase(key: str) -> None:
+        phases[key] = round((time.monotonic() - start) * 1000, 2)
+        write()
+
+    if marker.is_file():
+        if sample_ratios(shm, None) is not None:
+            mark_phase("first_frame_ms")
+        mark_phase("home_ui_seen_ms")
+        mark_phase("home_ready_ms")
+        return not wait(0)
+    home = wallpaper = None
+    cache: ShmCache = {}
+    deadline = time.monotonic() + HOME_WAIT_DIAG_S
+    delay = 0.0
+    while not wait(delay):
+        delay = 0.05
+        exists = marker.is_file()
+        if "first_frame_ms" not in phases and sample_ratios(shm, cache) is not None:
+            mark_phase("first_frame_ms")
+        now = time.monotonic()
+        if home is None:
+            if exists or has_home_ui(shm, cache, sample_ratios):
+                home = now
+                mark_phase("home_ui_seen_ms")
+            elif now >= deadline and "home_wait_timeout_ms" not in phases:
+                mark_phase("home_wait_timeout_ms")
+                print(f"[xsim-boot] Home UI unseen after {HOME_WAIT_DIAG_S}s, still polling", file=sys.stderr)
+        if (
+            not exists
+            and home is not None
+            and profile != "fast"
+            and wallpaper is None
+            and has_full_wallpaper(shm, cache, sample_ratios)
+        ):
+            wallpaper = now
+            mark_phase("wallpaper_seen_ms")
+        if _should_trigger_deferred_jobs(
+            boot_profile=profile,
+            home_ready_exists=exists,
+            home_seen_at=home,
+            wallpaper_seen_at=wallpaper,
+            now_mono=now,
+            migration_ready=migration is None or migration.is_file(),
+        ):
+            if not exists:
+                with contextlib.suppress(OSError):
+                    marker.write_text("1\n")
+            mark_phase("home_ready_ms")
+            return True
+    return False
+
+
+def run_darling(
+    prefix: Path,
+    *args: str,
+    env_extra: dict[str, str] | None = None,
+    check: bool = True,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["DPREFIX"] = str(prefix)
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(
+        ["darling", *args],
+        env=env,
+        check=check,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _run_deferred(
+    prefix: Path,
+    args: list[str],
+    run_darling_fn: Callable[..., subprocess.CompletedProcess] = run_darling,
+) -> int:
+    timeout = DEFAULT_DEFERRED_TIMEOUT_S
+    if (raw := os.getenv("XSIM_DEFERRED_TIMEOUT_SECS")) is not None:
+        try:
+            value = float(raw)
+            if not 0 < value <= MAX_POLL_TIMEOUT_S:
+                raise ValueError
+            timeout = value
+        except ValueError:
+            print(f"[xsim-boot] invalid XSIM_DEFERRED_TIMEOUT_SECS, using {timeout}s", file=sys.stderr)
+    try:
+        return run_darling_fn(
+            prefix,
+            "shell",
+            "/usr/bin/env",
+            "-i",
+            "XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1",
+            *args,
+            check=False,
+            timeout=timeout,
+        ).returncode
+    except subprocess.TimeoutExpired:
+        print(f"[xsim-boot] deferred bootstrap timed out after {timeout}s", file=sys.stderr)
+        return 124

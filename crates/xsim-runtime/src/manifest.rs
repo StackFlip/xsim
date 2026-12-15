@@ -108,6 +108,19 @@ pub const EMBEDDED_IN_CONTAINER_BOOT_PY: &str =
 // Keep the inline OCI boot script within its 64 KiB budget.
 const _: () = assert!(EMBEDDED_IN_CONTAINER_BOOT_PY.len() <= 65_536);
 
+/// Embedded readiness and SHM sampling companion imported by `in_container_boot.py`.
+pub const EMBEDDED_IN_CONTAINER_BOOT_READINESS_PY: &str =
+    include_str!("../../../runtime/in_container_boot_readiness.py");
+
+const _: () = assert!(
+    EMBEDDED_IN_CONTAINER_BOOT_READINESS_PY.len() <= 65_536,
+    "in_container_boot_readiness.py exceeds clippy::large_include_file threshold"
+);
+
+/// In-container path where `in_container_boot_readiness.py` is bind-mounted read-only when external.
+pub const CONTAINER_BOOT_READINESS_MOUNT: &str =
+    "/usr/local/libexec/xsim/in_container_boot_readiness.py";
+
 /// In-container read-only mount point for staged `dyld_sim_shared_cache` files.
 pub const CONTAINER_DYLD_CACHE_MOUNT: &str = "/var/lib/xsim/dyld-cache";
 /// In-container path where `in_container_boot.py` is bind-mounted read-only.
@@ -1492,6 +1505,12 @@ impl PreparedSessionLaunch {
                 CONTAINER_BOOT_SCRIPT_MOUNT,
                 "ro",
             ));
+            let readiness = self
+                .boot_script_host_path
+                .with_file_name("in_container_boot_readiness.py");
+            if readiness.is_file() {
+                mounts.push((path_str(&readiness), CONTAINER_BOOT_READINESS_MOUNT, "ro"));
+            }
         }
         if let Some(dyld) = &self.manifest.dyld_cache {
             mounts.push((path_str(&dyld.path), CONTAINER_DYLD_CACHE_MOUNT, "ro"));
@@ -2593,6 +2612,38 @@ mod tests {
         for name in ["hostname", "hosts", "resolv.conf"] {
             assert!(argv.contains(&format!("/run/user/1000/xs/dev/etc/{name}:/etc/{name}:ro")));
         }
+    }
+
+    #[test]
+    fn mounts_external_readiness_companion_read_only_when_present() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = PathBuf::from(format!("/tmp/xsim-boot-mounts-{nanos}"));
+        fs::create_dir(&root).unwrap();
+        let mut launch = sample_launch(ContainerEngine::Podman);
+        launch.boot_script_host_path = root.join("in_container_boot.py");
+        let sibling = root.join("in_container_boot_readiness.py");
+        let mount = format!("{}:{CONTAINER_BOOT_READINESS_MOUNT}:ro", sibling.display());
+        let (_, without) = launch.to_detached_run_argv().unwrap();
+        assert!(
+            !without
+                .iter()
+                .any(|arg| arg.contains(CONTAINER_BOOT_READINESS_MOUNT))
+        );
+        fs::write(&sibling, EMBEDDED_IN_CONTAINER_BOOT_READINESS_PY).unwrap();
+        let (_, external) = launch.to_detached_run_argv().unwrap();
+        assert!(external.windows(2).any(|w| w == ["-v", &mount]));
+        launch.session_dir = root.clone();
+        let (_, staged) = launch.to_detached_run_argv().unwrap();
+        assert!(staged.contains(&format!("{}:{CONTAINER_SESSION_MOUNT}:rw", root.display())));
+        assert!(
+            !staged
+                .iter()
+                .any(|arg| arg.contains(CONTAINER_BOOT_READINESS_MOUNT))
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

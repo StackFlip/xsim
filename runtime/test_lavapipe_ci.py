@@ -14,6 +14,22 @@ from runtime.frame_receiver import XSIM_FRAME_RGBA, encode_png
 
 
 class LavapipeTests(unittest.TestCase):
+    def test_hitch_spanning_post_end_keeps_deceleration_frames(self) -> None:
+        end = 1.0
+        stats = bench.frame_timing([end - 0.15, end + 0.05, end + 0.07], [(0.8, end)])
+        self.assertEqual(stats["request_intervals_ms"], [])
+        self.assertEqual(stats["decel_intervals_ms"], [200, 20])
+        self.assertEqual(stats["in_run_intervals_ms"], [200, 20])
+        self.assertEqual(stats["decel_hitches_2vsync_count"], 1)
+        self.assertEqual(stats["hitches_2vsync_count"], 1)
+
+    def test_silence_after_post_end_excludes_late_frames(self) -> None:
+        end = 1.0
+        stats = bench.frame_timing([end - 0.02, end + 0.20, end + 0.22], [(0.8, end)])
+        self.assertEqual(stats["raw_intervals_ms"], [220, 20])
+        self.assertEqual(stats["decel_intervals_ms"], [])
+        self.assertEqual(stats["in_run_intervals_ms"], [])
+
     def test_sample_uses_counter_delta_and_checks_screen(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -105,8 +121,7 @@ class LavapipeTests(unittest.TestCase):
 
             frame = encode_png(bytes([255, 0, 0, 255]) * 8, 4, 2, 16, XSIM_FRAME_RGBA)
             health_seq = [
-                json.dumps(dict(ok=True, width=4, height=2, frames_received=n)).encode()
-                for n in (10, 40, 40, 56)
+                json.dumps(dict(ok=True, width=4, height=2, frames_received=n)).encode() for n in (10, 40, 40, 56)
             ]
             health_gets = [health_seq[0], health_seq[1], frame, health_seq[2], health_seq[3]]
             with (
