@@ -675,6 +675,15 @@ impl ContainerResourceCaps {
     }
 }
 
+/// Dense CI budgets are tied to the named preset, even with a display scale override.
+#[derive(Clone, Copy)]
+struct LavapipePreset {
+    scale: u8,
+    memory: u64,
+    reservation: u64,
+    millicores: u32,
+}
+
 /// Resolved host GPU backend and optional guest display density.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CiProfile<'a> {
@@ -688,15 +697,31 @@ impl<'a> CiProfile<'a> {
     /// # Errors
     /// Reject unknown profile names and unsupported display scales.
     pub fn from_env(env: &'a BTreeMap<String, String>) -> Result<Self, String> {
+        Self::resolve(env).map(|(profile, _)| profile)
+    }
+
+    fn resolve(
+        env: &'a BTreeMap<String, String>,
+    ) -> Result<(Self, Option<LavapipePreset>), String> {
         let backend = env
             .get("XSIM_GPU_BACKEND")
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .unwrap_or("auto");
-        let (gpu_backend, preset) = match env.get("XSIM_CI_PROFILE").map(String::as_str) {
-            None | Some("default") => (backend, None),
-            Some("lavapipe-1x") => ("lavapipe", Some(1)),
-            Some("lavapipe-2x") => ("lavapipe", Some(2)),
+        let preset = match env.get("XSIM_CI_PROFILE").map(String::as_str) {
+            None | Some("default") => None,
+            Some("lavapipe-1x") => Some(LavapipePreset {
+                scale: 1,
+                memory: 3 * GIB,
+                reservation: 2 * GIB,
+                millicores: 3_000,
+            }),
+            Some("lavapipe-2x") => Some(LavapipePreset {
+                scale: 2,
+                memory: 4 * GIB,
+                reservation: 2560 * MIB,
+                millicores: 4_000,
+            }),
             Some(raw) => {
                 return Err(format!(
                     "invalid XSIM_CI_PROFILE {raw:?}, expected default, lavapipe-1x or lavapipe-2x"
@@ -704,7 +729,7 @@ impl<'a> CiProfile<'a> {
             }
         };
         let display_scale = match env.get("XSIM_DISPLAY_SCALE").map(String::as_str) {
-            None => preset,
+            None => preset.map(|p| p.scale),
             Some("1") => Some(1),
             Some("2") => Some(2),
             Some("3") => Some(3),
@@ -714,10 +739,15 @@ impl<'a> CiProfile<'a> {
                 ));
             }
         };
-        Ok(Self {
-            gpu_backend,
+        let profile = Self {
+            gpu_backend: if preset.is_some() {
+                "lavapipe"
+            } else {
+                backend
+            },
             display_scale,
-        })
+        };
+        Ok((profile, preset))
     }
 }
 
@@ -731,6 +761,28 @@ pub struct ContainerLaunchOptions {
 }
 
 impl ContainerLaunchOptions {
+    /// Apply CI defaults before explicit CPU and memory overrides. Keep tighter host caps.
+    ///
+    /// # Errors
+    /// Reject invalid CI profile names and display scales.
+    pub fn with_ci_profile(mut self, env: &BTreeMap<String, String>) -> Result<Self, String> {
+        let (profile, preset) = CiProfile::resolve(env)?;
+        self.display_scale = profile.display_scale;
+        if let Some(preset) = preset {
+            let limit = self.resources.memory_bytes.min(preset.memory);
+            let reservation = self
+                .resources
+                .memory_reservation_bytes
+                .map_or(preset.reservation, |bytes| bytes.min(preset.reservation));
+            let cpus = self.resources.cpus_millicores.min(preset.millicores);
+            self.resources = self
+                .resources
+                .with_memory(limit, reservation)
+                .with_cpus_millicores(cpus);
+        }
+        Ok(self)
+    }
+
     /// Build default hardened options for `engine`, gating Podman `--blkio-weight` on
     /// whether the caller's Linux cgroup delegates the `io`/`blkio` controller.
     #[must_use]
@@ -2385,6 +2437,74 @@ mod tests {
                 .unwrap();
             assert!(argv.windows(2).any(|w| w == ["--cpus", "10.000"]));
         }
+    }
+
+    #[test]
+    fn dense_ci_presets_set_limit_reservation_swap_and_cpu_on_both_engines() {
+        for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
+            let base = ContainerLaunchOptions::for_engine_with_host_resources(
+                engine,
+                false,
+                Some(24 * GIB),
+                Some(12),
+            );
+            for (name, scale, limit, reservation, cpu) in [
+                ("lavapipe-1x", 1, 3 * GIB, 2 * GIB, "3.000"),
+                ("lavapipe-2x", 2, 4 * GIB, 2560 * MIB, "4.000"),
+            ] {
+                let mut env = BTreeMap::from([("XSIM_CI_PROFILE".into(), name.into())]);
+                let opts = base.clone().with_ci_profile(&env).unwrap();
+                assert_eq!(opts.display_scale, Some(scale));
+                let (_, argv) = sample_launch(engine)
+                    .to_detached_run_argv_with_options(&opts)
+                    .unwrap();
+                for (flag, bytes) in [
+                    ("--memory", limit),
+                    ("--memory-swap", limit),
+                    ("--memory-reservation", reservation),
+                ] {
+                    assert!(argv.windows(2).any(|w| w == [flag, &format!("{bytes}b")]));
+                }
+                assert!(argv.windows(2).any(|w| w == ["--cpus", cpu]));
+                env.insert("XSIM_DISPLAY_SCALE".into(), "3".into());
+                let scaled = base.clone().with_ci_profile(&env).unwrap();
+                assert_eq!(scaled.display_scale, Some(3));
+                assert_eq!(scaled.resources, opts.resources);
+            }
+        }
+    }
+
+    #[test]
+    fn dense_caps_require_a_named_profile_and_never_raise_small_host_limits() {
+        let base = ContainerLaunchOptions::for_engine_with_host_resources(
+            ContainerEngine::Docker,
+            true,
+            Some(32 * GIB),
+            Some(12),
+        );
+        let mut env = BTreeMap::from([
+            ("XSIM_GPU_BACKEND".into(), "lavapipe".into()),
+            ("XSIM_DISPLAY_SCALE".into(), "1".into()),
+        ]);
+        for name in [None, Some("default")] {
+            if let Some(value) = name {
+                env.insert("XSIM_CI_PROFILE".into(), value.into());
+            }
+            assert_eq!(
+                base.clone().with_ci_profile(&env).unwrap().resources,
+                base.resources
+            );
+        }
+        let small = ContainerLaunchOptions::for_engine_with_host_specs(
+            ContainerEngine::Podman,
+            false,
+            Some(4 * GIB),
+        );
+        env.insert("XSIM_CI_PROFILE".into(), "lavapipe-2x".into());
+        let caps = small.with_ci_profile(&env).unwrap().resources;
+        assert_eq!(caps.memory_bytes, 2 * GIB);
+        assert_eq!(caps.memory_reservation_bytes, Some(1536 * MIB));
+        assert_eq!(caps.memory_swap_bytes, Some(2 * GIB));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use xsim_core::oci_pin::OciImagePin;
 use xsim_runtime::jetsam::read_proc_start_ticks;
 use xsim_runtime::manifest::{
     CiProfile, ContainerLaunchOptions, ContainerNetworkMode, ContainerSeccompPosture,
-    GuestDiagnostics, write_seccomp_profile,
+    GuestDiagnostics, detect_host_cpu_count, detect_host_total_memory_bytes, write_seccomp_profile,
 };
 use xsim_runtime::supervisor::{
     FleetSupervisor, HostAdmissionPolicy, LeaseOwnerKind, LeaseRequest, ResetPolicy,
@@ -673,7 +673,7 @@ pub fn boot_device(
 ) -> Result<SessionRecord, String> {
     let backend = CiProfile::from_env(env_vars)?.gpu_backend;
     let requested_uuid = requested_gpu_uuid(backend, env_vars)?;
-    let policy = admission_policy_from_env(env_vars);
+    let policy = admission_policy_from_env(env_vars, backend, detect_host_total_memory_bytes());
     let supervisor = FleetSupervisor::new(&paths.state_dir, policy);
     let session_id = format!("simctl-{}", short_udid_slug(&device.udid));
     let mut lease_req = build_simctl_lease_request(
@@ -862,13 +862,24 @@ fn spawn_isolated_daemon(cmd: &mut Command) -> std::io::Result<Child> {
 /// Default display refresh (120 Hz) in hundredths of Hz.
 const DEFAULT_REFRESH_CENTIHZ: u32 = 12000;
 
-/// Resolve display refresh rate in hundredths of Hz (`3000..=12000`), defaulting to `12000`.
+/// Software rendering defaults to 60 Hz to reduce CPU load.
+const LAVAPIPE_REFRESH_CENTIHZ: u32 = 6000;
+
+/// Resolve display refresh rate in hundredths of Hz (`3000..=12000`).
 fn refresh_centihz_from_env(env_vars: &BTreeMap<String, String>) -> u32 {
     env_vars
         .get("XSIM_REFRESH_CENTIHZ")
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&hz| (3000..=12000).contains(&hz))
-        .unwrap_or(DEFAULT_REFRESH_CENTIHZ)
+        .unwrap_or_else(|| {
+            if CiProfile::from_env(env_vars)
+                .is_ok_and(|p| p.gpu_backend.eq_ignore_ascii_case("lavapipe"))
+            {
+                LAVAPIPE_REFRESH_CENTIHZ
+            } else {
+                DEFAULT_REFRESH_CENTIHZ
+            }
+        })
 }
 
 fn prepare_boot_dirs(
@@ -894,12 +905,7 @@ fn prepare_boot_dirs(
             }
         }
     }
-    for dir in [
-        &layout.data_dir,
-        &layout.logs_dir,
-        &layout.host_logs_dir,
-        &layout.gpud_cache_dir,
-    ] {
+    for dir in [&layout.data_dir, &layout.logs_dir, &layout.host_logs_dir] {
         fs::create_dir_all(dir)
             .map_err(|e| format!("create_dir_all `{}` failed: {e}", dir.display()))?;
     }
@@ -1126,11 +1132,26 @@ fn host_tz_from_env(env_vars: &BTreeMap<String, String>) -> String {
     zone
 }
 
+/// Estimated host RSS outside the container cgroup for each dedicated Lavapipe daemon.
+const LAVAPIPE_GPUD_RSS_BYTES: u64 = 768 * 1024 * 1024;
+
 fn admission_memory(
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<u64, String> {
     let options = container_options(engine, env_vars)?;
+    let backend = CiProfile::from_env(env_vars)?.gpu_backend;
+    if backend.eq_ignore_ascii_case("lavapipe") {
+        // Charge the full container ceiling so simultaneous boots cannot spend the same RAM.
+        let gpud_bin = resolve_host_bin(env_vars, "XSIM_GPUD_BIN", "xsim-gpud");
+        let limit = options.resources.memory_bytes;
+        if should_use_shared_gpud(backend, &gpud_bin, env_vars) {
+            return Ok(limit);
+        }
+        return limit
+            .checked_add(LAVAPIPE_GPUD_RSS_BYTES)
+            .ok_or_else(|| "Lavapipe admission memory overflow".to_owned());
+    }
     // Reserve the adaptive soft limit by default, or the explicit CI budget in full.
     Ok(container_memory_override(env_vars)?
         .or(options.resources.memory_reservation_bytes)
@@ -1141,15 +1162,14 @@ fn container_options(
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<ContainerLaunchOptions, String> {
-    let mut opts = ContainerLaunchOptions::for_engine(engine);
+    let mut opts = ContainerLaunchOptions::for_engine(engine).with_ci_profile(env_vars)?;
     opts.isolation.network = container_network_mode(engine, env_vars)?;
     if let Some(memory) = container_memory_override(env_vars)? {
-        opts.resources = opts.resources.clone().with_memory_limit(memory);
+        opts.resources = opts.resources.with_memory_limit(memory);
     }
     if let Some(millicores) = container_cpus_override(env_vars)? {
-        opts.resources = opts.resources.clone().with_cpus_millicores(millicores);
+        opts.resources = opts.resources.with_cpus_millicores(millicores);
     }
-    opts.display_scale = CiProfile::from_env(env_vars)?.display_scale;
     Ok(opts)
 }
 
@@ -1291,24 +1311,25 @@ fn prepare_docker_etc_overlay(
     Ok(Some(etc_dir))
 }
 
-/// Parse `XSIM_CONTAINER_MEMORY_BYTES` (preferred) or `XSIM_CONTAINER_MEMORY_MB` overrides.
+/// Prefer the existing explicit units over the unitless byte-count alias.
 fn container_memory_override(env_vars: &BTreeMap<String, String>) -> Result<Option<u64>, String> {
-    if let Some(raw) = env_vars.get("XSIM_CONTAINER_MEMORY_BYTES") {
+    for (key, multiplier) in [
+        ("XSIM_CONTAINER_MEMORY_BYTES", 1),
+        ("XSIM_CONTAINER_MEMORY_MB", 1024 * 1024),
+        ("XSIM_CONTAINER_MEMORY", 1),
+    ] {
+        let Some(raw) = env_vars.get(key) else {
+            continue;
+        };
         return raw
             .trim()
             .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_mul(multiplier))
             .map(Some)
-            .map_err(|_| format!("invalid XSIM_CONTAINER_MEMORY_BYTES `{raw}`"));
+            .ok_or_else(|| format!("invalid {key} `{raw}`"));
     }
-    let Some(raw) = env_vars.get("XSIM_CONTAINER_MEMORY_MB") else {
-        return Ok(None);
-    };
-    raw.trim()
-        .parse::<u64>()
-        .ok()
-        .and_then(|mb| mb.checked_mul(1024 * 1024))
-        .map(Some)
-        .ok_or_else(|| format!("invalid XSIM_CONTAINER_MEMORY_MB `{raw}`"))
+    Ok(None)
 }
 
 /// Parse a decimal CPU count at millicore precision without rounding.
@@ -1417,7 +1438,11 @@ fn parse_env_u64(env_vars: &BTreeMap<String, String>, key: &str) -> Option<u64> 
         .filter(|&n| n > 0)
 }
 
-fn admission_policy_from_env(env_vars: &BTreeMap<String, String>) -> HostAdmissionPolicy {
+fn admission_policy_from_env(
+    env_vars: &BTreeMap<String, String>,
+    backend: &str,
+    host_ram: Option<u64>,
+) -> HostAdmissionPolicy {
     let mut policy = HostAdmissionPolicy::default();
     if let Some(v) = parse_env_u32(env_vars, "XSIM_MAX_BOOTED_DEVICES") {
         policy.max_booted_devices = v;
@@ -1430,6 +1455,12 @@ fn admission_policy_from_env(env_vars: &BTreeMap<String, String>) -> HostAdmissi
     }
     if let Some(v) = parse_env_u32(env_vars, "XSIM_MAX_GPU_SESSIONS") {
         policy.max_gpu_sessions = v;
+    }
+    if backend.eq_ignore_ascii_case("lavapipe")
+        && let Some(total) = host_ram
+    {
+        let usable = total.saturating_sub(policy.min_free_host_memory_bytes);
+        policy.max_host_memory_bytes = policy.max_host_memory_bytes.min(usable);
     }
     policy
 }
@@ -1478,14 +1509,16 @@ fn should_use_shared_gpud(
     gpud_bin: &Path,
     env_vars: &BTreeMap<String, String>,
 ) -> bool {
-    if backend.eq_ignore_ascii_case("lavapipe")
-        || env_flag_is_falsy(env_vars, "XSIM_GPUD_SHARED")
+    if env_flag_is_falsy(env_vars, "XSIM_GPUD_SHARED")
         || env_flag_is_truthy(env_vars, "XSIM_TEST_ISOLATION")
     {
         return false;
     }
     if env_flag_is_truthy(env_vars, "XSIM_GPUD_SHARED") {
         return true;
+    }
+    if backend.eq_ignore_ascii_case("lavapipe") {
+        return false;
     }
     gpud_bin
         .file_name()
@@ -1664,9 +1697,6 @@ fn spawn_shared_gpud_process(
     drop(fs::remove_file(&log_path));
     let log_file = File::create(&log_path)
         .map_err(|e| format!("create `{}` failed: {e}", log_path.display()))?;
-    let err_file = log_file
-        .try_clone()
-        .map_err(|e| format!("clone log fd failed: {e}"))?;
     let mut args = vec![
         "--socket".to_owned(),
         control_sock.display().to_string(),
@@ -1684,7 +1714,14 @@ fn spawn_shared_gpud_process(
     if !debug_logs_enabled(env_vars) {
         args.push("--quiet".to_owned());
     }
-    let mut child = spawn_gpud_child(gpud_bin, &args, log_file, err_file, env_vars)?;
+    let mut child = spawn_gpud_child(
+        gpud_bin,
+        &args,
+        log_file,
+        backend,
+        GpudMode::Shared,
+        env_vars,
+    )?;
     let pid = child.id();
     if let Err(err) = wait_for_gpud_ready(
         &mut child,
@@ -1712,23 +1749,74 @@ fn spawn_shared_gpud_process(
     })
 }
 
-fn spawn_gpud_child(
-    gpud_bin: &Path,
-    args: &[String],
-    stdout_file: File,
-    stderr_file: File,
+#[derive(Clone, Copy)]
+enum GpudMode {
+    Dedicated { max_devices: u32 },
+    Shared,
+}
+
+impl GpudMode {
+    fn lavapipe_threads(self, host_cpus: u32) -> u32 {
+        match self {
+            Self::Dedicated { max_devices } => (host_cpus / max_devices.max(1)).clamp(2, 4),
+            Self::Shared => (host_cpus / 2).clamp(2, 6),
+        }
+    }
+}
+
+fn configure_gpud_env(
+    cmd: &mut Command,
+    backend: &str,
+    mode: GpudMode,
+    host_cpus: u32,
     env_vars: &BTreeMap<String, String>,
-) -> Result<Child, String> {
-    let mut cmd = Command::new(gpud_bin);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(stdout_file)
-        .stderr(stderr_file);
+) {
+    if let Some(value) = env_vars
+        .get("LP_NUM_THREADS")
+        .filter(|v| !v.trim().is_empty())
+    {
+        cmd.env("LP_NUM_THREADS", value);
+    } else if backend.eq_ignore_ascii_case("lavapipe") {
+        cmd.env(
+            "LP_NUM_THREADS",
+            mode.lavapipe_threads(host_cpus).to_string(),
+        );
+    }
+    if let Some(value) = env_vars.get("XSIM_GPUD_KSM") {
+        cmd.env("XSIM_GPUD_KSM", value);
+    } else {
+        cmd.env_remove("XSIM_GPUD_KSM");
+    }
     if frame_trace_enabled(env_vars) {
         cmd.env("XSIM_FRAME_TRACE", "1");
     } else {
         cmd.env_remove("XSIM_FRAME_TRACE");
     }
+}
+
+fn spawn_gpud_child(
+    gpud_bin: &Path,
+    args: &[String],
+    stdout_file: File,
+    backend: &str,
+    mode: GpudMode,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<Child, String> {
+    let stderr_file = stdout_file
+        .try_clone()
+        .map_err(|e| format!("clone gpud log fd failed: {e}"))?;
+    let mut cmd = Command::new(gpud_bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(stdout_file)
+        .stderr(stderr_file);
+    configure_gpud_env(
+        &mut cmd,
+        backend,
+        mode,
+        detect_host_cpu_count().unwrap_or(1),
+        env_vars,
+    );
     spawn_isolated_daemon(&mut cmd)
         .map_err(|e| format!("spawn `{}` failed: {e}", gpud_bin.display()))
 }
@@ -1954,6 +2042,24 @@ fn release_shared_gpud_for_session(state_dir: &Path, session_dir: &Path, udid: &
     }));
 }
 
+fn dedicated_gpud_cache_dir(
+    paths: &XsimPaths,
+    layout: &DeviceLayout,
+    backend: &str,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<PathBuf, String> {
+    // The runtime locks cache updates and atomically publishes checksummed entries.
+    let dir = if backend.eq_ignore_ascii_case("lavapipe")
+        && !env_flag_is_truthy(env_vars, "XSIM_TEST_ISOLATION")
+    {
+        paths.state_dir.join("fleet/gpud-cache/lavapipe")
+    } else {
+        layout.gpud_cache_dir.clone()
+    };
+    fs::create_dir_all(&dir).map_err(|e| format!("create `{}` failed: {e}", dir.display()))?;
+    Ok(dir)
+}
+
 fn start_gpud_daemon(
     paths: &XsimPaths,
     layout: &DeviceLayout,
@@ -1979,25 +2085,17 @@ fn start_gpud_daemon(
         );
     }
 
-    fs::create_dir_all(&layout.gpud_cache_dir).map_err(|e| {
-        format!(
-            "create_dir_all `{}` failed: {e}",
-            layout.gpud_cache_dir.display()
-        )
-    })?;
+    let cache_dir = dedicated_gpud_cache_dir(paths, layout, backend, env_vars)?;
     let gpud_log_path = layout.host_logs_dir.join("gpud.log");
     drop(fs::remove_file(&gpud_log_path));
     let gpud_log =
         File::create(&gpud_log_path).map_err(|e| format!("create gpud.log failed: {e}"))?;
-    let gpud_err = gpud_log
-        .try_clone()
-        .map_err(|e| format!("clone gpud.log fd failed: {e}"))?;
     let gpud_sock = socket_dir.join("gpud.sock");
     let mut args = vec![
         "--socket".to_owned(),
         gpud_sock.display().to_string(),
         "--cache-dir".to_owned(),
-        layout.gpud_cache_dir.display().to_string(),
+        cache_dir.display().to_string(),
         "--shm-path".to_owned(),
         socket_dir.join("frames.shm").display().to_string(),
         "--display-socket".to_owned(),
@@ -2012,7 +2110,10 @@ fn start_gpud_daemon(
     if !debug_logs_enabled(env_vars) {
         args.push("--quiet".to_owned());
     }
-    let mut child = spawn_gpud_child(&gpud_bin, &args, gpud_log, gpud_err, env_vars)?;
+    let mode = GpudMode::Dedicated {
+        max_devices: policy.max_booted_devices,
+    };
+    let mut child = spawn_gpud_child(&gpud_bin, &args, gpud_log, backend, mode, env_vars)?;
     let pid = child.id();
     if let Err(err) = wait_for_gpud_ready(
         &mut child,
@@ -4076,6 +4177,117 @@ mod tests {
     }
 
     #[test]
+    fn lavapipe_defaults_to_60_hz_and_preserves_bounded_refresh_overrides() {
+        for (key, value) in [
+            ("XSIM_GPU_BACKEND", "lavapipe"),
+            ("XSIM_CI_PROFILE", "lavapipe-1x"),
+            ("XSIM_CI_PROFILE", "lavapipe-2x"),
+        ] {
+            let mut env = BTreeMap::from([("XSIM_GPU_BACKEND".into(), "hardware".into())]);
+            assert_eq!(refresh_centihz_from_env(&env), 12000);
+            env.insert(key.into(), value.into());
+            assert_eq!(refresh_centihz_from_env(&env), 6000);
+            for (raw, expected) in [
+                ("3000", 3000),
+                (" 7500 ", 7500),
+                ("12000", 12000),
+                ("2999", 6000),
+                ("12001", 6000),
+                ("bad", 6000),
+            ] {
+                env.insert("XSIM_REFRESH_CENTIHZ".into(), raw.into());
+                assert_eq!(refresh_centihz_from_env(&env), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn lavapipe_thread_budget_reserves_cpu_for_other_devices() {
+        for (cpus, devices, expected) in [(1, 8, 2), (12, 4, 3), (64, 8, 4), (8, 0, 4)] {
+            let mode = GpudMode::Dedicated {
+                max_devices: devices,
+            };
+            assert_eq!(mode.lavapipe_threads(cpus), expected);
+        }
+        for (cpus, expected) in [(1, 2), (9, 4), (12, 6), (64, 6)] {
+            assert_eq!(GpudMode::Shared.lavapipe_threads(cpus), expected);
+        }
+    }
+
+    #[test]
+    fn gpud_environment_forwards_ksm_and_preserves_explicit_thread_counts() {
+        let settings = |backend, mode, env: &BTreeMap<String, String>| {
+            let mut cmd = Command::new("xsim-gpud");
+            configure_gpud_env(&mut cmd, backend, mode, 12, env);
+            cmd.get_envs()
+                .filter_map(|(key, value)| {
+                    Some((key.to_str()?.to_owned(), value?.to_str()?.to_owned()))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        for (mode, threads) in [
+            (GpudMode::Dedicated { max_devices: 4 }, "3"),
+            (GpudMode::Shared, "6"),
+        ] {
+            let mut env = BTreeMap::new();
+            let hw = settings("hardware", mode, &env);
+            assert!(!hw.contains_key("LP_NUM_THREADS"));
+            assert!(!hw.contains_key("XSIM_GPUD_KSM"));
+            assert_eq!(settings("lavapipe", mode, &env)["LP_NUM_THREADS"], threads);
+            env.insert("XSIM_GPUD_KSM".into(), "yes".into());
+            for (raw, expected) in [("", threads), ("  ", threads), ("13", "13"), ("0", "0")] {
+                env.insert("LP_NUM_THREADS".into(), raw.into());
+                let actual = settings("lavapipe", mode, &env);
+                assert_eq!(actual["LP_NUM_THREADS"], expected);
+                assert_eq!(actual["XSIM_GPUD_KSM"], "yes");
+            }
+            env.insert("XSIM_GPUD_KSM".into(), "off".into());
+            assert_eq!(settings("hardware", mode, &env)["XSIM_GPUD_KSM"], "off");
+        }
+    }
+
+    #[test]
+    fn dedicated_lavapipe_reuses_fleet_cache_unless_isolated() {
+        let root = PathBuf::from(format!("/tmp/xsim-gpud-cache-{}", now_nanos()));
+        let (paths, _, _) = make_synthetic_boot_inputs(&root, "D1");
+        let shared = paths.state_dir.join("fleet/gpud-cache/lavapipe");
+        let env = BTreeMap::new();
+        let isolated = BTreeMap::from([("XSIM_TEST_ISOLATION".into(), "on".into())]);
+        for udid in ["D1", "D2"] {
+            let layout = device_layout(&paths, udid);
+            let cache =
+                |backend, env| dedicated_gpud_cache_dir(&paths, &layout, backend, env).unwrap();
+            assert_eq!(cache("lavapipe", &env), shared);
+            assert!(shared.is_dir());
+            assert!(!layout.gpud_cache_dir.exists());
+            assert_eq!(cache("hardware", &env), layout.gpud_cache_dir);
+            assert!(layout.gpud_cache_dir.is_dir());
+            assert_eq!(cache("lavapipe", &isolated), layout.gpud_cache_dir);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lavapipe_sharing_requires_opt_in_and_respects_test_isolation() {
+        let gpud = Path::new("xsim-gpud");
+        for (value, enabled) in [
+            ("1", true),
+            ("YES", true),
+            (" true ", true),
+            ("on", true),
+            ("0", false),
+            ("off", false),
+            ("unknown", false),
+            ("", false),
+        ] {
+            let mut env = BTreeMap::from([("XSIM_GPUD_SHARED".into(), value.into())]);
+            assert_eq!(should_use_shared_gpud("lavapipe", gpud, &env), enabled);
+            env.insert("XSIM_TEST_ISOLATION".into(), "1".into());
+            assert!(!should_use_shared_gpud("lavapipe", gpud, &env));
+        }
+    }
+
+    #[test]
     fn gpud_multiplex_selection_uuid_validation_and_admission_policy() {
         let gpud = Path::new("/usr/local/bin/xsim-gpud");
         let stub = Path::new("/bin/true");
@@ -4110,7 +4322,7 @@ mod tests {
             ("XSIM_MAX_BOOTED_DEVICES".to_owned(), "4".to_owned()),
             ("XSIM_MAX_GPU_SESSIONS".to_owned(), "2".to_owned()),
         ]);
-        let policy = admission_policy_from_env(&policy_env);
+        let policy = admission_policy_from_env(&policy_env, "hardware", None);
         assert_eq!((policy.max_booted_devices, policy.max_gpu_sessions), (4, 2));
         let sw_req = build_simctl_lease_request("D1", "s1", false, "lavapipe", None, &empty);
         assert!(!sw_req.requires_gpu);
@@ -4127,7 +4339,10 @@ mod tests {
         let opts = container_options(ContainerEngine::Podman, &env).unwrap();
         assert_eq!(opts.resources.memory_bytes, 2 << 30);
         assert_eq!(opts.resources.cpus_millicores, 1500);
-        assert_eq!(admission_memory(ContainerEngine::Podman, &env), Ok(2 << 30));
+        assert_eq!(
+            admission_memory(ContainerEngine::Podman, &env),
+            Ok((2 << 30) + LAVAPIPE_GPUD_RSS_BYTES)
+        );
         assert_eq!(opts.display_scale, Some(1));
         env.insert("XSIM_DISPLAY_SCALE".into(), "3".into());
         assert_eq!(
@@ -4155,6 +4370,89 @@ mod tests {
             .map(|i| short_udid_slug(&format!("AAAAAAAA-BBBB-CCCC-{i}")))
             .collect();
         assert_eq!(names.len(), 4);
+    }
+
+    #[test]
+    fn dense_container_overrides_are_independent_and_admission_includes_dedicated_rss() {
+        const GIB: u64 = 1 << 30;
+        let engine = ContainerEngine::Docker;
+        let mut env = BTreeMap::from([("XSIM_CI_PROFILE".into(), "lavapipe-2x".into())]);
+        let base = ContainerLaunchOptions::for_engine(engine).resources;
+        let limit = base.memory_bytes.min(4 * GIB);
+        let opts = container_options(engine, &env).unwrap();
+        assert_eq!(opts.resources.memory_bytes, limit);
+        assert_eq!(opts.resources.cpus_millicores, 4000);
+        assert_eq!(admission_memory(engine, &env), Ok(limit + (768 << 20)));
+        env.insert("XSIM_CONTAINER_CPUS".into(), "5.5".into());
+        let cpu = container_options(engine, &env).unwrap().resources;
+        assert_eq!(cpu.cpus_millicores, 5500);
+        assert_eq!(cpu.memory_bytes, limit);
+        env.remove("XSIM_CONTAINER_CPUS");
+        env.insert("XSIM_CONTAINER_MEMORY".into(), (5 * GIB).to_string());
+        let memory = container_options(engine, &env).unwrap().resources;
+        assert_eq!(memory.cpus_millicores, 4000);
+        assert_eq!(memory.memory_bytes, 5 * GIB);
+        assert_eq!(memory.memory_reservation_bytes, Some(5 * GIB / 4 * 3));
+        assert_eq!(memory.memory_swap_bytes, Some(5 * GIB));
+        env.insert("XSIM_GPUD_SHARED".into(), "1".into());
+        assert_eq!(admission_memory(engine, &env), Ok(5 * GIB));
+        env.insert("XSIM_TEST_ISOLATION".into(), "yes".into());
+        assert_eq!(admission_memory(engine, &env), Ok(5 * GIB + (768 << 20)));
+        env.insert("XSIM_CONTAINER_MEMORY_MB".into(), "1024".into());
+        assert_eq!(container_memory_override(&env), Ok(Some(GIB)));
+        env.insert("XSIM_CONTAINER_MEMORY_BYTES".into(), u64::MAX.to_string());
+        assert!(
+            admission_memory(engine, &env)
+                .unwrap_err()
+                .contains("overflow")
+        );
+        env.clear();
+        env.insert("XSIM_GPU_BACKEND".into(), "hardware".into());
+        assert_eq!(
+            admission_memory(engine, &env).unwrap(),
+            base.memory_reservation_bytes.unwrap()
+        );
+    }
+
+    #[test]
+    fn lavapipe_fleet_on_24_gib_preserves_headroom_during_concurrent_admission() {
+        const RAM: u64 = 24 << 30;
+        let root = PathBuf::from(format!("/tmp/xsim-lavapipe-fleet-{}", now_nanos()));
+        let env = BTreeMap::from([
+            ("XSIM_CI_PROFILE".into(), "lavapipe-1x".into()),
+            (
+                "XSIM_MAX_HOST_MEMORY_BYTES".into(),
+                (32_u64 << 30).to_string(),
+            ),
+            // Pin the 1x ceiling even when the test runner has less RAM than this synthetic host.
+            ("XSIM_CONTAINER_MEMORY_MB".into(), "3072".into()),
+        ]);
+        let policy = admission_policy_from_env(&env, "lavapipe", Some(RAM));
+        assert_eq!(policy.max_host_memory_bytes, 22 << 30);
+        let supervisor = FleetSupervisor::new(&root, policy).with_meminfo_override(
+            xsim_runtime::jetsam::MemInfoSnapshot {
+                total_bytes: RAM,
+                available_bytes: RAM,
+                swap_total_bytes: 0,
+                swap_free_bytes: 0,
+            },
+        );
+        let charge = admission_memory(ContainerEngine::Podman, &env).unwrap();
+        assert_eq!(charge, 3840 << 20);
+        let mut held = Vec::new();
+        for i in 0..6 {
+            let mut request =
+                build_simctl_lease_request(&format!("D{i}"), "ci", false, "lavapipe", None, &env);
+            request.requested_memory_bytes = charge;
+            let lease = supervisor.acquire_lease(&request);
+            if i == 5 {
+                assert!(lease.unwrap_err().contains("fleet memory cap"));
+            } else {
+                held.push(lease.unwrap());
+            }
+        }
+        drop(held);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn make_synthetic_boot_inputs(

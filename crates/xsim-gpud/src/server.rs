@@ -40,6 +40,49 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static QUIET_MODE: AtomicBool = AtomicBool::new(false);
 static FRAME_TRACE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "linux")]
+fn enable_memory_merge() -> io::Result<()> {
+    const ENABLE: libc::c_ulong = 1;
+    const UNUSED: libc::c_ulong = 0;
+    // SAFETY: PR_SET_MEMORY_MERGE takes a scalar flag and three unused zero words.
+    // All variadic arguments have the native unsigned long width and contain no pointers.
+    let result = unsafe { libc::prctl(libc::PR_SET_MEMORY_MERGE, ENABLE, UNUSED, UNUSED, UNUSED) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn configure_ksm(value: Option<&str>, enable: impl FnOnce() -> io::Result<()>) {
+    let requested = value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if requested && let Err(err) = enable() {
+        let reason = match err.raw_os_error() {
+            Some(libc::EINVAL | libc::ENOSYS) => "unsupported",
+            _ => "failed",
+        };
+        log_line(&format!("xsim-gpud PR_SET_MEMORY_MERGE {reason}: {err}"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "daemon startup reads process-local KSM opt-in"
+)]
+fn configure_ksm_from_env() {
+    configure_ksm(
+        std::env::var("XSIM_GPUD_KSM").ok().as_deref(),
+        enable_memory_merge,
+    );
+}
+
 extern "C" fn handle_signal(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
 }
@@ -1927,6 +1970,8 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
     QUIET_MODE.store(args.quiet, Ordering::Relaxed);
     FRAME_TRACE.store(args.frame_trace, Ordering::Relaxed);
     install_signal_handlers()?;
+    #[cfg(target_os = "linux")]
+    configure_ksm_from_env();
 
     let host = VulkanHost::open_for_uuid(
         args.cache_dir.clone(),
@@ -2008,6 +2053,43 @@ mod tests {
     use crate::config::BackendPreference;
     use crate::protocol::{MVH_MAGIC, RESP_SIZE, create_memfd_with_bytes, send_req_with_fds};
     use std::io::Read;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ksm_only_invokes_memory_merge_for_explicit_opt_in() {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("2"),
+        ] {
+            let mut called = false;
+            configure_ksm(value, || {
+                called = true;
+                Ok(())
+            });
+            assert!(!called, "{value:?}");
+        }
+        for value in ["1", " True ", "YES", "on"] {
+            let mut called = false;
+            configure_ksm(Some(value), || {
+                called = true;
+                Ok(())
+            });
+            assert!(called);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ksm_unavailable_or_denied_does_not_fail_startup() {
+        for errno in [libc::EINVAL, libc::ENOSYS, libc::EPERM] {
+            configure_ksm(Some("1"), || Err(io::Error::from_raw_os_error(errno)));
+        }
+    }
 
     fn read_resp(stream: &mut UnixStream) -> (MvhResp, Vec<u8>) {
         let mut hdr = [0u8; RESP_SIZE];
