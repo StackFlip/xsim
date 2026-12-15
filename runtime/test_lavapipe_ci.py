@@ -5,7 +5,7 @@ import json
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,7 +13,96 @@ from runtime import bench_lavapipe_ci as bench
 from runtime.frame_receiver import XSIM_FRAME_RGBA, encode_png
 
 
+class FakeClock:
+    """Time advances only when a simulated operation takes time."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def monotonic_ns(self) -> int:
+        return round(self.now * 1e9)
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
 class LavapipeTests(unittest.TestCase):
+    def test_shared_gpud_binding_and_pid_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            binding = Path(folder) / "fleet-gpud.json"
+            record = {"session_dir": folder, "gpud_pid": True}
+            self.assertEqual(bench._resolve_gpud_pid(record), (None, False))
+            for raw in ("{", "[]", '{"gpud_pid":false}', '{"gpud_pid":-1}', '{"gpud_pid":"42"}'):
+                binding.write_text(raw)
+                self.assertEqual(bench._resolve_gpud_pid(record), (None, False))
+            binding.write_text('{"gpud_pid":42,"shared":true}')
+            self.assertEqual(bench._resolve_gpud_pid({**record, "gpud_pid": 12}), (12, False))
+            with (
+                patch.object(bench, "_read_proc_rss_mib", return_value=32) as rss,
+                patch.object(bench, "_counters", return_value={"Pss": 2048}) as counters,
+                patch.object(bench, "_counter", return_value=11) as counter,
+            ):
+                result = bench.memory(record)
+            rss.assert_called_once_with(42)
+            counters.assert_called_once_with(Path("/proc/42/smaps_rollup"))
+            counter.assert_any_call(Path("/proc/42/ksm_merging_pages"))
+            self.assertIs(result["gpud_shared"], True)
+            self.assertEqual(result["process_rss_mib"], {"gpud_pid": 32})
+            self.assertEqual(result["gpud_pss_mib"], 2)
+            self.assertEqual(result["gpud_pages_shared"], 11)
+
+    def test_cgroup_limit_peak_and_events(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            record = {"cgroup_freeze_path": str(root / "cgroup.freeze")}
+            (root / "memory.max").write_text("max\n")
+            (root / "memory.events").write_text("")
+            empty = bench.memory(record)
+            self.assertIsNone(empty["cgroup_memory_limit_bytes"])
+            self.assertIsNone(empty["cgroup_memory_peak_bytes"])
+            self.assertEqual(empty["cgroup_memory_events"], {})
+            (root / "memory.max").write_text("4294967296\n")
+            (root / "memory.peak").write_text("3221241856\n")
+            (root / "memory.events").write_text("low 0\noom 3\noom_kill 2\nbad value\n")
+            result = bench.memory(record)
+            self.assertEqual(result["cgroup_memory_limit_bytes"], 4294967296)
+            self.assertEqual(result["cgroup_memory_peak_bytes"], 3221241856)
+            self.assertEqual(result["cgroup_memory_events"], {"low": 0, "oom": 3, "oom_kill": 2})
+
+    def test_bootstatus_budget_and_implicit_session_dir(self) -> None:
+        key = "XSIM_BOOTSTATUS_TIMEOUT_SECS"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            session = root / "devices/D/session"
+            session.mkdir(parents=True)
+            cases = ((None, 240), ("420", 420), ("15", 15), ("0", 240), ("-1", 240), ("bad", 240), (str(2**64), 240))
+
+            def simctl(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                if cmd[2] == "boot":
+                    session.with_suffix(".json").write_text("{}")
+                elif cmd[2] == "shutdown":
+                    session.with_suffix(".json").unlink()
+                return subprocess.CompletedProcess(cmd, 0)
+
+            for raw, budget in cases:
+                with (
+                    self.subTest(raw=raw),
+                    patch.dict(bench.os.environ, {key: raw} if raw else {}, clear=True),
+                    patch.object(bench.subprocess, "run", side_effect=simctl) as run,
+                    patch.object(bench, "wait_for_home_settled"),
+                    patch.object(bench, "sample", return_value={}) as sample,
+                ):
+                    bench.measure("xsim", root, "D", "lavapipe-1x", root, 1)
+                    boot, status, shutdown = run.call_args_list
+                    self.assertEqual(status.args[0][2], "bootstatus")
+                    self.assertEqual(status.kwargs["env"][key], str(budget))
+                    self.assertEqual(status.kwargs["timeout"], budget + 60)
+                    self.assertEqual((boot.kwargs["timeout"], shutdown.kwargs["timeout"]), (240, 240))
+                    self.assertEqual(sample.call_args.args[0]["session_dir"], str(session))
+
     def test_hitch_spanning_post_end_keeps_deceleration_frames(self) -> None:
         end = 1.0
         stats = bench.frame_timing([end - 0.15, end + 0.05, end + 0.07], [(0.8, end)])
@@ -39,8 +128,7 @@ class LavapipeTests(unittest.TestCase):
             data = [json.dumps(dict(ok=True, width=4, height=2, frames_received=n)).encode() for n in (10, 40)]
             with (
                 patch.object(bench, "unix_get", side_effect=[*data, frame]),
-                patch.object(bench.time, "sleep"),
-                patch.object(bench.time, "monotonic", side_effect=[1, 3]),
+                patch.object(bench, "time", FakeClock()),
                 patch.object(bench, "_read_proc_rss_mib", return_value=42),
             ):
                 result = bench.sample(record, "lavapipe-1x", root, 2)
@@ -56,6 +144,7 @@ class LavapipeTests(unittest.TestCase):
             session = root / "devices/D/session.json"
             session.parent.mkdir(parents=True)
             verbs = []
+            clock = FakeClock()
 
             def simctl(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 verbs.append(cmd[2])
@@ -64,7 +153,10 @@ class LavapipeTests(unittest.TestCase):
                 self.assertNotIn("XSIM_DISPLAY_SCALE", env)
                 self.assertIn(env["XSIM_CI_PROFILE"], bench.PROFILES)
                 if cmd[2] == "boot":
+                    clock.sleep(1)
                     session.write_text("{}")
+                if cmd[2] == "bootstatus":
+                    clock.sleep(2)
                 if cmd[2] == "shutdown":
                     session.unlink()
                 return subprocess.CompletedProcess(cmd, 0)
@@ -75,16 +167,18 @@ class LavapipeTests(unittest.TestCase):
             # Boot takes 1s, bootstatus takes 2s, then Home settles 0.25s later.
             expected = [{**item, "home_settle_s": 2.25, "bootstatus_ms": 2000} for item in results]
             with (
-                patch.object(bench.time, "monotonic", side_effect=[0, 1, 3, 3.25] * 3),
+                patch.object(bench, "time", clock),
                 patch.object(bench.subprocess, "run", side_effect=simctl),
-                patch.object(bench, "wait_for_home_settled", return_value=0.25) as wait_mock,
+                patch.object(bench, "wait_for_home_settled", side_effect=lambda _: clock.sleep(0.25)) as wait_mock,
                 patch.object(bench, "sample", side_effect=[*results, ValueError("bad PNG")]),
                 redirect_stdout(out),
             ):
                 self.assertEqual(bench.main(argv), 0)
                 self.assertEqual(json.loads(out.getvalue())["results"], expected)
                 self.assertEqual(wait_mock.call_count, 2)
-                self.assertEqual(bench.main(argv), 1)
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(bench.main(argv), 1)
+                self.assertIn("bad PNG", err.getvalue())
             self.assertEqual(verbs, ["boot", "bootstatus", "shutdown"] * 3)
 
     def test_wait_for_home_settled_and_active_swipes(self) -> None:
@@ -107,16 +201,14 @@ class LavapipeTests(unittest.TestCase):
 
             with (
                 patch.object(bench, "unix_get", side_effect=fake_a11y),
-                patch.object(bench.time, "sleep"),
-                patch.object(bench.time, "monotonic", side_effect=[10.0, 10.5, 11.2, 11.5]),
+                patch.object(bench, "time", FakeClock()),
             ):
                 settle_s = bench.wait_for_home_settled(record, timeout=10.0)
-            self.assertGreaterEqual(settle_s, 0.0)
+            self.assertEqual(settle_s, 0.5)
 
             with (
                 patch.object(bench, "unix_get", return_value=b'{"bundle_id":"com.apple.springboard","nodes":[]}'),
-                patch.object(bench.time, "sleep"),
-                patch.object(bench.time, "monotonic", side_effect=[0.0, 0.1, 2.0]),
+                patch.object(bench, "time", FakeClock()),
                 self.assertRaises(TimeoutError),
             ):
                 bench.wait_for_home_settled(record, timeout=1.0)
@@ -126,11 +218,11 @@ class LavapipeTests(unittest.TestCase):
                 json.dumps(dict(ok=True, width=4, height=2, frames_received=n)).encode() for n in (10, 40, 40, 56)
             ]
             health_gets = [health_seq[0], health_seq[1], frame, health_seq[2], health_seq[3]]
+            clock = FakeClock()
             with (
                 patch.object(bench, "unix_get", side_effect=health_gets),
-                patch.object(bench, "unix_post_json", return_value=b'{"ok":true}') as post_mock,
-                patch.object(bench.time, "sleep"),
-                patch.object(bench.time, "monotonic", side_effect=[1.0, 3.0, 4.0, 6.0]),
+                patch.object(bench, "unix_post_json", side_effect=lambda *a, **kw: clock.sleep(0.25)) as post_mock,
+                patch.object(bench, "time", clock),
                 patch.object(bench, "_read_proc_rss_mib", return_value=12),
             ):
                 sampled = bench.sample(record, "lavapipe-1x", root, 2)

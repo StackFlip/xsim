@@ -7,11 +7,10 @@ via StackFlip's Darling forks, while Metal-on-Vulkan,
 IOSurface ownership (`dma-buf`/`memfd`), headless streaming (`serve-sim`), and
 the zero-copy `winit + ash` desktop viewport run natively on the Linux host.
 
-> Status: **Stage 4.4 Complete (2026-12-09)**. Stage 4 (real iOS 26.5 runtime self-boot,
-> `xsim-gpud` Metal-on-Vulkan, `xsim-serve`, `winit + ash` `xsim-viewer`, `xsim-simctl`,
-> 3-Tier compatibility & 5-Part guarantee, release packaging with Ed25519 signing +
-> GPL-3.0 source bundle, and live `btrfs`/`ext4`/`xfs` + `Podman`/`Docker` portability)
-> is verified green. Next: Stage 5 (joint v1.0 wiring into `xtoolbox`).
+The [portability matrix](docs/portability-matrix.md) covers iOS 26.5 on
+x86_64 Linux with Podman and Docker. Live ARM64 qualification remains open.
+See [configuration](docs/configuration.md) for CI profiles, memory limits,
+GPU sharing, readiness timeouts and streaming options.
 
 ## Host Requirements
 
@@ -77,10 +76,16 @@ Fleet Hub offers Home, Lock, Volume Up, Volume Down, Ringer and App Switcher.
 keeps a two-entry LRU cache of imported `dma-buf` buffers per stream.
 `serve-sim` caches completed PNG screenshots for repeat requests.
 
-In [Waves 3 and 4](docs/portability-matrix.md#waves-3-and-4), three concurrent
-`lavapipe-1x` devices shared one `xsim-gpud`. Strict compatibility audits returned
-`0/0/0` for each device and for all five NVIDIA warm-boot cycles. Cycle 1 also
-verified snapshot save, list, restore and delete.
+`simctl boot` returns after the first frame and Indigo input are ready.
+Wait for `simctl bootstatus` before driving SpringBoard Home. See
+[boot and readiness](docs/configuration.md#boot-and-readiness) for the
+separate timeouts and post-Home jobs.
+
+[Waves 5-10](docs/portability-matrix.md#waves-5-10) separated Lavapipe
+daemons by default, added swipe timing and stream health counters, and
+tested opt-in guest memory merging. The reported single-host smoke run
+measured 50.96 active FPS on a cold `lavapipe-1x` boot and 30.39 on a warm
+`lavapipe-2x` boot. Repeat with matched boot state before comparing scales.
 
 ## Workspace Crates
 

@@ -1,0 +1,224 @@
+# xsim configuration
+
+Set host variables before starting a device. The session launcher reads them
+when it builds the container command and starts host daemons. Reusing a
+running daemon keeps its startup settings. For the setup sequence, see the
+[quick start](../README.md#quick-start).
+
+## Paths and runtime selection
+
+The [path resolver](../crates/xsim-core/src/env.rs) and
+[configuration loader](../crates/xsim-core/src/config.rs) require nonempty
+absolute directory overrides. The defaults below use shell notation.
+
+| Variable | Default | Contents |
+| --- | --- | --- |
+| `XSIM_APPLE_STORE` | `${XDG_DATA_HOME:-$HOME/.local/share}/xsim/apple` | User-supplied Apple artifacts. Mount original DMGs read-only. |
+| `XSIM_RUNTIMES_DIR` | `${XDG_DATA_HOME:-$HOME/.local/share}/xsim/runtimes` | Prepared runtimes and manifests |
+| `XSIM_STATE_DIR` | `${XDG_STATE_HOME:-$HOME/.local/state}/xsim` | Devices, sessions, fleet registry, caches and leases |
+| `XSIM_CONFIG_DIR` | `${XDG_CONFIG_HOME:-$HOME/.config}/xsim` | Host preferences in `config.toml` |
+
+- Select `podman` or `docker` with `xsim --engine NAME`. The flag takes
+  precedence over `XSIM_ENGINE`, then the persisted preference, then Podman.
+  `XSIM_OCI_IMAGE` overrides the prepared manifest's image for the session.
+  See the [image pin](../pins/oci.toml) for the build reference.
+- `XSIM_CONTAINER_NETWORK` defaults to `host`. On Podman, `host` and `pasta`
+  request pasta loopback and fall back to isolated networking with a warning
+  if pasta is unavailable. Docker uses host networking and rejects `pasta`.
+  Both engines accept `host-raw` for host networking or `isolated` and
+  `default` for the engine default network.
+- `XSIM_GPUD_BIN` and `XSIM_SERVE_BIN` override executable paths. The
+  [launcher](../crates/xsim-simctl/src/session.rs) looks for `xsim-gpud` and
+  `xsim-serve` beside the current executable, then on `PATH`.
+  `XSIM_POWER_BRIDGE_BIN` overrides the manifest entry and the prepared
+  runtime's `bridges/iokit-power-bridge` fallback.
+
+## CI profiles and memory
+
+`XSIM_CI_PROFILE` accepts `default` (also used when unset), `lavapipe-1x`
+and `lavapipe-2x`. Both software profiles force Lavapipe. The
+[resource policy](../crates/xsim-runtime/src/manifest.rs) keeps tighter
+adaptive limits. Explicit CPU and memory overrides apply last.
+
+| Profile | Display scale | Wave 11 target cap | Reservation | Maximum vCPUs |
+| --- | --- | ---: | ---: | ---: |
+| `lavapipe-1x` | 1 | 4 GiB | 2 GiB | 8 |
+| `lavapipe-2x` | 2 | 4 GiB | 2560 MiB (2.5 GiB) | 8 |
+
+**Check the 1x cap on your build.** Wave 11 raises the target from 3 GiB
+to 4 GiB (`4 * GIB`). Gate G1 recorded `memory.peak = 3,221,241,856` bytes
+and `oom_kill = 2` on a cold, untemplated 1x boot. The preset in revision
+`9de5d31` still specifies 3 GiB. Check `cgroup_memory_limit_bytes` in the
+[benchmark](../runtime/bench_lavapipe_ci.py) for the effective limit.
+On that revision, `XSIM_CONTAINER_MEMORY_MB=4096` selects a 4 GiB limit
+with a 3 GiB reservation because the explicit override recalculates it.
+
+For `default`, hosts with at least 16, 12 or 8 GiB of RAM get a cap and
+reservation of 8/6, 6/4 or 4/3 GiB respectively. Smaller hosts get half
+of RAM with a 2 GiB floor and a 75% reservation with a 1536 MiB floor.
+Unknown RAM uses 4/3 GiB. The default CPU budget is 4 vCPUs for up to
+4 available CPUs or an unknown count, one fewer than available for 5-7,
+and two fewer for 8 or more, capped at 12.
+
+| Variable | Syntax and behavior |
+| --- | --- |
+| `XSIM_CONTAINER_MEMORY_BYTES`, `XSIM_CONTAINER_MEMORY_MB`, `XSIM_CONTAINER_MEMORY` | First set wins. Unsigned integers in bytes, MiB and bytes respectively. Minimum 256 MiB. Sets the reservation to about 75% of the limit. |
+| `XSIM_CONTAINER_CPUS` | Decimal vCPUs from `0.100` to `256.000`, up to three decimal places |
+| `XSIM_MAX_BOOTED_DEVICES`, `XSIM_MAX_GPU_SESSIONS` | Positive device and hardware GPU session counts, both default to 8 |
+| `XSIM_MAX_HOST_MEMORY_BYTES`, `XSIM_MIN_FREE_HOST_MEMORY_BYTES` | Positive byte counts. Fleet budget defaults to 24 GiB with 2 GiB kept free. Lavapipe also limits the budget to known RAM minus that headroom. |
+| `XSIM_SIMCTL_LEASE_TTL_MS` | Positive milliseconds, default 86400000 (24 hours) |
+
+[Fleet admission](../crates/xsim-runtime/src/supervisor.rs) accounts for the
+full Lavapipe container cap and adds an estimated 768 MiB for each dedicated
+host GPU daemon. Container cgroup counters exclude host processes. Count a
+shared daemon only once when totaling process RSS across devices.
+
+## Rendering, sharing and KSM
+
+- `XSIM_GPU_BACKEND` takes `auto` (default), `hardware` or `lavapipe`.
+  `XSIM_GPU_DEVICE_UUID` selects a hardware Vulkan device by 32 hex digits,
+  with optional hyphens. Lavapipe ignores this setting.
+- `XSIM_DISPLAY_SCALE` accepts `1`, `2` or `3`. It overrides the CI scale.
+  With neither override, the device profile supplies the native scale.
+  Width and height scale proportionally.
+- `XSIM_REFRESH_CENTIHZ` sets display refresh in hundredths of a hertz,
+  from 3000 to 12000. Invalid or absent values use 12000 (120 Hz) for
+  hardware or 6000 (60 Hz, `LAVAPIPE_REFRESH_CENTIHZ`) for Lavapipe.
+- Hardware sessions using the standard `xsim-gpud` share a daemon by
+  default. Since Wave 5, Lavapipe starts a dedicated daemon per device.
+  Set `XSIM_GPUD_SHARED=1` to share or `0` to force a dedicated daemon.
+  The launcher also accepts `true/false`, `yes/no` and `on/off`, ignoring
+  case. Both Lavapipe modes reuse `fleet/gpud-cache/lavapipe` under the
+  state directory. `XSIM_TEST_ISOLATION=1` disables both kinds of sharing.
+- For a shared session, `<session_dir>/fleet-gpud.json` identifies the PID,
+  scope and registry key. Its log is `fleet/gpud/<registry_key>.log` under
+  the state directory. Shutdown removes the binding. A dedicated session
+  records `gpud_pid` in `session.json` and writes `host-logs/gpud.log`
+  under the device directory.
+
+Kernel same-page merging (KSM) is opt-in on both sides. `XSIM_GPUD_KSM=1`
+requests merging in the host `xsim-gpud` process (`true`, `yes` and `on`
+also work). Only `XSIM_GUEST_KSM=1` requests `PR_SET_MEMORY_MERGE` in the
+[guest supervisor](../runtime/in_container_boot_readiness.py) before it
+starts children. The value `true` leaves guest merging off. Check
+`guest_ksm` in `boot-phases.json` for the kernel result and inheritance.
+
+Wave 10 Experiment 4 reported 100% inheritance (57/57, 56/56 and 57/57)
+with no observed regressions. At 100 pages per 200 ms, the host's stock
+`ksmd` did not finish a scan during the 30 s CI dwell. Inheritance alone
+does not establish memory savings. Guest KSM remains experimental.
+
+## Boot and readiness
+
+Use `xsim simctl boot "$udid"` to reach the first frame with Indigo input
+connected. Use `xsim simctl bootstatus "$udid"` before work that requires
+SpringBoard Home. [Bootstatus](../crates/xsim-simctl/src/execute.rs) checks
+display and input readiness and waits for the session's `home-ready` marker.
+Deferred jobs can still be running when it returns.
+
+| Variable | Default and accepted values |
+| --- | --- |
+| `XSIM_BOOT_PROFILE` | `full` unless set to `fast`, which stages a reduced job set |
+| `XSIM_BOOT_TIMEOUT_SECS` | Positive integer seconds for the initial boot wait, default 180 |
+| `XSIM_BOOTSTATUS_TIMEOUT_SECS` | Positive integer seconds for the status checks. Falls back to `XSIM_BOOT_TIMEOUT_SECS`, then 120 (`DEFAULT_BOOTSTATUS_TIMEOUT_SECS`). Invalid nonempty values produce a warning. |
+| `XSIM_PREWARM_SETTLE_SECS` | Positive integer seconds to wait for Home. Fresh devices get 180 (`PREWARM_FRESH_SECS`), migrated devices 60 (`PREWARM_MIGRATED_SECS`). Prewarm then allows up to 12 s (`PREWARM_DEFERRED_MAX`) for deferred jobs. |
+| `XSIM_DEFERRED_TIMEOUT_SECS` | Guest bootstrap timeout in seconds, default 120. Accepts positive fractional or whole seconds up to 2147483. A timeout records exit code 124. |
+| `XSIM_DISABLE_AUTO_TEMPLATE` | Set to `1` to skip automatic golden template capture. |
+| `XSIM_DISABLE_GOLDEN_TEMPLATE` | Set to `1` to skip automatic seeding and capture. Both template switches also accept `true`, `yes` or `on` and default to off. |
+| `XSIM_HOST_TZ` | IANA name such as `Europe/Paris`. A device preset can supply the zone if unset. Otherwise detection tries `TZ`, `/etc/localtime` and `/etc/timezone`, then UTC. |
+
+With `bootstatus <device> -b`, the status clock starts before launch. The initial
+boot keeps its standalone budget (180 s by default) unless a valid explicit
+`XSIM_BOOTSTATUS_TIMEOUT_SECS` overrides it. The Lavapipe benchmark sets
+the status budget to 240 s if unset or invalid and allows the subprocess
+another 60 s for diagnostics and exit.
+
+In benchmark JSON, `boot_cli_ms` measures the boot command. Both
+`bootstatus_ms` and `home_settle_s` start at boot return. The latter includes
+the former and the subsequent Home accessibility check. Do not add them
+together. Guest `first_frame_ms`, `home_ready_ms` and `deferred_done_ms`
+are offsets from guest boot start. `deferred_rc` records the bootstrap exit
+code when available. On unmigrated full boots, the
+[staging code](../runtime/in_container_boot.py) registers `locationd` on
+demand in the initial configuration with `RunAtLoad=false`. With no
+deferred list, the guest skips the extra bootstrap and its timing fields.
+
+## Video, audio and remote access
+
+A managed session uses `serve.sock`. Use absolute socket paths.
+Standalone `xsim serve` and
+`xsim-serve` take `--display-socket PATH` and `--input-socket PATH`.
+Use `--serve-socket PATH` for HTTP over Unix sockets or
+`--http-listen ADDR:PORT` for TCP. See the
+[argument parser](../crates/xsim-serve/src/config.rs) and
+[environment lookup](../crates/xsim-serve/src/auth.rs).
+
+### H.264 selection and pacing
+
+The first applicable selection wins.
+
+1. `--codec NAME` or `--codec=NAME` wins even when the value is `auto`.
+2. A nonempty `XSIM_H264_CODEC` selects the encoder. Invalid values fail startup.
+3. Legacy `XSIM_SERVE_CODEC` silently ignores an invalid value.
+4. `auto` tries NVENC, VA-API and OpenH264 in that order.
+
+Names are case-insensitive. Explicit `nvenc`, `vaapi` (also `va-api`) or
+`openh264` restricts the in-process encoder to that backend.
+`XSIM_SERVE_H264_FPS` defaults to 60 FPS, independently of display refresh.
+Unsigned integer values clamp to 1-240. Invalid values retain the default.
+`XSIM_H264_FPS` has no effect. A request's `fps` must be an integer from
+1 to 240 or the server rejects it.
+
+- `GET /stream.xsf0?codec=h264&fps=60` requests AVCC H.264. XSF0 defaults
+  to MJPEG. `GET /stream.mjpeg` also serves MJPEG.
+- Upgrade `GET /ws` for binary input. Add `?video=h264&fps=60` or
+  `?video=mjpeg` for video. `display_id` is an unsigned index, default 0.
+  WebSocket touches use raw framebuffer coordinates. JSON `POST /input`
+  uses the oriented screenshot.
+- [HTTP limits](../crates/xsim-serve/src/http.rs) are 64 sessions
+  (`MAX_HTTP_SESSIONS`) and 8 concurrent video streams (`MAX_VIDEO_SESSIONS`).
+  `GET /health` exposes `active_video_streams`. After a successful H.264
+  encode it also reports `last_h264_backend`, which persists after the
+  stream closes. This is the most recent encoder across HTTP and WebSocket.
+
+### Access and audio
+
+Authentication defaults to disabled. Configure credentials before exposing
+a listener. Clients can supply `Authorization: Bearer TOKEN`,
+`X-Xsim-Token` or `?token=`. Prefer headers to keep tokens out of URLs.
+`GET /health`, `GET /`, `GET /hub` and `POST /oauth/token` remain public.
+
+| Setting | Behavior |
+| --- | --- |
+| `XSIM_SERVE_AUTH_TOKEN` | Static bearer token. Additional `--auth-token TOKEN` flags accumulate. |
+| `XSIM_SERVE_OAUTH_SECRET` | HS256 signing secret (`--oauth-secret`). Register client credentials with `--oauth-client ID:SECRET`. Issued tokens default to 3600 s. |
+| `XSIM_SERVE_OAUTH_ISSUER`, `XSIM_SERVE_OAUTH_AUDIENCE` | Optional issuer and audience checks (`--oauth-issuer` and `--oauth-audience`). |
+| `XSIM_SERVE_DISABLE_MCP` | HTTP MCP is enabled by default. Set to `1`, `true` or `yes` (lowercase), or pass `--disable-mcp`, to disable it. |
+| `XSIM_SERVE_MIC_SOURCE` | Live microphone capture defaults to off. Select `pipewire` or `pulse` explicitly. Hardware capture still needs live qualification. |
+| `XSIM_DYLD_PREFETCH` | Background prefetch is enabled when a dyld cache directory is supplied. Disable with `0`, `false`, `off` or `no`. Standalone servers accept `--prefetch-dyld-dir PATH`. |
+
+With `--audio-socket PATH`, `--audio-backend` selects playback
+(`auto` by default, or `pipewire`, `pulse`, `null`). The launcher sets the
+guest bridge's `XSIM_AUDIO_HOST_BRIDGE=1` and `XSIM_AUDIO_SOCKET` when the
+bridge is available. Read 48 kHz stereo float32 little-endian PCM at
+`/audio.pcm` or Opus at `/audio.opus`. Microphone injection uses
+`POST /audio/mic/pcm`, `/audio/mic/tone` and `/audio/mic/clear`.
+
+## Diagnostics and tooling
+
+| Variable | Scope and default |
+| --- | --- |
+| `XSIM_DEBUG_LOGS`, `XSIM_CAPTURE_UI_DAEMON_LOGS` | Set to `1` for verbose boot logs or targeted UI daemon logs. Debug mode also captures UI logs. Both default to off. |
+| `XSIM_FRAME_TRACE`, `XSIM_IOSURFACE_DIAG` | Set to `1` for frame attribution or IOSurface diagnostics. Both default to off. Frame tracing also sets the guest's `XSIM_DSERVER_CALL_STATS` log path. |
+| `XSIM_METAL_QUIET` | `1` requests quiet mode when starting `xsim-gpud` directly. |
+| `XSIM_DISABLE_SHM_RING` | Guest boot script only. `1` disables the default shared memory ring. |
+| `XSIM_WEBINSPECTOR_ADDR` | Optional TCP address in the session's spawn environment when no WebInspector Unix socket exists. |
+| `XSIM_BOOTSTRAP_LAUNCH_TIMEOUT_SECS`, `XSIM_APPCTL_INSTALL_TIMEOUT_SECS` | Guest child settings, 10-900 whole seconds. Launch defaults to 120 and the installer wait to 300. `simctl install` sets these to 600 and 300 respectively. |
+| `XSIM_XCTEST_HOSTED_TIMEOUT_SECS`, `XSIM_XCTEST_TIMEOUT_SECS` | [Hosted tests](../runtime/xctest_runner.py) use the first valid positive integer seconds in this order. Without either, `--replace-dead` uses 120 s and ordinary runs have no overall command deadline. |
+| `XSIM_IOS_SDK`, `XSIM_SWIFTC` | Paths to `iPhoneSimulator.sdk` and `swiftc` for preparation and corpus builds. Explicit tool arguments win. Fallbacks include the Swift SDK bundle and `PATH` respectively. |
+| `XSIM_IOS_SDK_ROOT` | XCTest developer tools search root before the Apple Artifact Store and Swift SDK bundle. Explicit SDK root overrides discovery. |
+| `XSIM_APFS_FUSE`, `XSIM_LZFSE_LIB` | Optional executable and decompression library paths for the iOS 27 scan and download tools. Explicit `--apfs-fuse` and `--lzfse-lib` take precedence. |
+| `XSIM_COORDINATOR_MULTI_OS_APPROVED` | Unset by default. The download tool requires both `1` and `--coordinator-approved-multi-os` for non-iOS assets. |
+| `XSIM_DYNARMIC_SRC_DIR` | ARM64 JIT source dependency path when no CMake cache path is supplied. |
+| `XSIM_QEMU_AARCH64`, `XSIM_MLDR_ARM64_JIT`, `XSIM_MLDR_ARM64_JIT_TESTS` | Optional executable paths for [cross-architecture checks](../runtime/test_cross_arch.py). |
+| `XSIM_VERIFY_OCI_IMAGE` | Image reference for the optional live image contract test. Leave unset for offline checks. |

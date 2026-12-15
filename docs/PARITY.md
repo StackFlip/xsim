@@ -23,8 +23,10 @@ Darling also pins `libxpc` as a submodule.
 
 On Linux, [xsim-viewer](../crates/xsim-viewer/src/) uses `winit` and `ash` for the
 desktop viewport. [xsim-serve](../crates/xsim-serve/src/http.rs) offers H.264
-and MJPEG. A 120 Hz display and a 120 FPS stream are separate settings. The
-default stream target is 60 FPS. Section 4 shows how to request 120 FPS.
+and MJPEG. The display defaults to 120 Hz on hardware and 60 Hz on Lavapipe.
+The stream target defaults to 60 FPS independently. See the
+[video settings](configuration.md#h264-selection-and-pacing) for encoder
+selection and per-stream rate controls.
 
 **ARM64 evidence.** The [iOS 27.2 scan](ios27-arm64-scan.md) found no `x86_64`
 slices. The clean-room [ARM64 JIT and AOT cache](../guest/arm64-jit/) passed
@@ -135,6 +137,12 @@ so the runner can terminate the app and collect logs, events and profiles.
 
 ### Device lifecycle
 
+`simctl boot` waits for the first frame and Indigo input. `simctl bootstatus`
+also requires the `home-ready` marker. Pass `-b` to boot a stopped device.
+A successful Home check can precede deferred daemon completion. See
+[readiness budgets](configuration.md#boot-and-readiness) and the
+[bootstatus tests](../crates/xsim-simctl/src/execute.rs).
+
 | Feature | macOS Simulator | xsim | Status | Repeatable Probe |
 | --- | --- | --- | --- | --- |
 | Erase | Reset a shutdown device. | Resets a shutdown device's data directory including staged offline pending installs. Phase F Run 2 live-verified `install` -> `erase` -> reinstall -> boot persistence on Podman and Docker alongside the offline lifecycle fixture. | `same` | [parity_fixtures.rs][fixtures] · `full_offline_device_and_app_lifecycle_enforces_apple_exit_codes`, [Phase F receipts][phaseC] |
@@ -159,7 +167,7 @@ so the runner can terminate the app and collect logs, events and profiles.
 | Fleet Hub hardware buttons | Use Simulator hardware controls. | Home, Lock, Volume Up, Volume Down, Ringer and App Switcher are available in Fleet Hub. | `same` | [stage_g_serve.rs](../crates/xsim-serve/tests/stage_g_serve.rs), `hub_binary_fallback_delivers_button_taps_and_pointer_events` |
 | Agent APIs | Use local CLI and automation tools. | HTTP `POST /mcp` exposes 10 tools. The standalone [command table][commands] exposes 47 `xsim rpc` methods and 47 `xsim mcp` tools over stdio. Counts describe discoverable operations, including incomplete bridges. | `better` | `xsim rpc --list`, `tools/list` via `xsim mcp` and `POST /mcp`, [rpc_mcp.rs](../crates/xsim-cli/tests/rpc_mcp.rs), `mcp_http_endpoint_initializes_lists_tools_and_takes_display_screenshot` |
 | Fleet admission and warm pool | Manage multiple devices. | `FleetSupervisor` uses `flock` leases. Pool checkout thaws a slot and return can freeze it. Host jetsam policy uses cgroup memory statistics. The policy tests use synthetic cgroup files. | `better` | `enforces_exclusive_flock_leases_and_admission_bounds`, `checks_out_thaws_and_returns_frozen_slot_with_template_restore`, `reads_cgroup_stats_and_executes_reclaim_on_synthetic_dir` |
-| Shared GPU | Multiple simulated devices share host graphics. | One `deviceUUID`-scoped `xsim-gpud` multiplexes clients. [Stage G][roadmap] booted two concurrent NVIDIA Podman devices on one daemon. [Waves 3 and 4](#waves-3-and-4) ran three concurrent `lavapipe-1x` devices. The eight-client benchmark measures handshakes only. | `better` | [bench_fleet_matrix.py][benchFleet] with `--run-host-bench`, `ipc_bind_device_endpoint_routes_scoped_present_and_retires_scope_cleanly`, compare the daemon PID after `boot <udid>` on two devices |
+| Shared GPU | Multiple simulated devices share host graphics. | Hardware sessions normally share `xsim-gpud` by Vulkan device UUID. Lavapipe sharing requires `XSIM_GPUD_SHARED=1`. [Stage G][roadmap] booted two concurrent NVIDIA Podman devices on one daemon. [Waves 3 and 4](#waves-3-and-4) ran three concurrent `lavapipe-1x` devices. The eight-client benchmark measures handshakes only. | `better` | [bench_fleet_matrix.py][benchFleet] with `--run-host-bench`, `ipc_bind_device_endpoint_routes_scoped_present_and_retires_scope_cleanly`, compare the daemon PID after `boot <udid>` on two devices |
 | Standby CPU and resume | Keep devices available between jobs. | Both tested engines showed 0 us of cgroup CPU time over two seconds in standby and millisecond-scale resume commands. | `better` | `standby <udid>` then `boot <udid>`, [bench_stage_c_boot.py][stageC], [Phase C][phaseC] |
 | Network faults and HAR | Use external inspection or app test hooks. | `net` supports `rule-add`, `rule-list`, `rule-clear`, `simulate`, `capture` and `export-har`. [XsimNetProxySim.dylib](../adapters/display/net_proxy_sim.c) transparently intercepts guest `NSURLSession` HTTP/HTTPS requests over `serve.sock` (`net-active` flag), and Phase H Round 3l live-verified live `NSURLSession` HTTP `203` mocking (`mock-203-podman` / `mock-203-docker`) inside a native app on both Podman and Docker alongside HAR 1.2 export; raw POSIX sockets outside `NSURLSession` remain unintercepted. | `close` | [net_proxy_sim.c](../adapters/display/net_proxy_sim.c), [dx_suite.rs][dx] · `net_mock_rules_har_export_glob_and_loopback_http_faults`, [Phase H receipts][phaseC] |
 | CPU profiling | Profile with Instruments. | `profile` supports `record`, `fold`, `flamegraph` and `inspect`. The [recorder](../crates/xsim-simctl/src/profiler.rs) needs host `perf` and sufficient permissions under `perf_event_paranoid`. Tests cover folding and SVG output. | `close` | [dx_suite.rs][dx] · `cpu_profiler_parses_perf_data_folds_stacks_and_generates_svg_flamegraph`, `profile record booted --duration 1` |
@@ -352,6 +360,22 @@ was 5.94 GiB in Wave 3 and 6.25 GiB in Wave 4. The containers alone used
 4.99 GiB and 5.30 GiB, respectively. Wave 4 included 3.81 GiB of anonymous
 container memory. All five NVIDIA warm-boot cycles passed strict audits
 (`0/0/0`). Cycle 1 also verified snapshot save, list, restore and delete.
+
+### Waves 5-10
+
+Since Wave 5 each Lavapipe device gets its own daemon by default while
+retaining a shared cache. The [Lavapipe benchmark](../runtime/bench_lavapipe_ci.py)
+separates swipe request intervals from deceleration and counts gaps of
+at least 33.3 ms within a gesture. A gap in sampled frame sequence numbers
+can reflect sampler scheduling. Use `/health` to check active streams and
+the most recent successful H.264 backend separately.
+
+The [single-host smoke results](portability-matrix.md#waves-5-10) show why
+first-frame and Home readiness need separate checks. On cold `lavapipe-1x`,
+boot returned in 4.80 s, then status took 80.54 s and Home settled at 80.90 s
+after boot return (50.96 active FPS). On warm `lavapipe-2x` the corresponding
+times were 4.09 s, 20.07 s and 20.19 s (30.39 active FPS). The different
+migration states prevent isolating the performance cost of scale alone.
 
 ### Standby and frame pacing
 

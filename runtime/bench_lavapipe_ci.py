@@ -35,6 +35,8 @@ TWO_VSYNC_MS = 33.3
 DECEL_LIMIT_MS = 550
 IDLE_GAP_MS = 160
 SCHEMA_VERSION = 2
+SIMCTL_TIMEOUT_SECS = 240
+BOOTSTATUS_GRACE_SECS = 60
 
 
 def health(sock: Path) -> tuple[int, int, int]:
@@ -84,13 +86,17 @@ def unix_post_json(sock: Path, endpoint: str, payload: dict[str, Any], timeout: 
 def _boot_timings(phases_path: Path) -> dict[str, float]:
     with suppress(OSError, ValueError):
         data = json.loads(phases_path.read_text(encoding="utf-8"))
-        phases = data.get("phases_ms") if isinstance(data, dict) else None
+        phases = data.get("phases_ms", {}) if isinstance(data, dict) else None
         if isinstance(phases, dict):
-            return {
+            timings = {
                 key: value
-                for key in ("first_frame_ms", "home_ready_ms")
+                for key in ("first_frame_ms", "home_ready_ms", "deferred_done_ms")
                 if type(value := phases.get(key)) in (int, float) and 0 <= value < math.inf
             }
+            rc = data.get("deferred_rc", phases.get("deferred_rc"))
+            if type(rc) is int:
+                timings["deferred_rc"] = rc
+            return timings
     return {}
 
 
@@ -279,33 +285,57 @@ def _counter(path: Path) -> int | None:
     return None
 
 
+def _resolve_gpud_pid(record: dict[str, Any]) -> tuple[int | None, bool]:
+    pid = record.get("gpud_pid")
+    if type(pid) is int and pid > 0:
+        return pid, False
+    if session_dir := record.get("session_dir"):
+        with suppress(OSError, ValueError, TypeError):
+            binding = json.loads((Path(session_dir) / "fleet-gpud.json").read_text(encoding="utf-8"))
+            if isinstance(binding, dict):
+                pid = binding.get("gpud_pid")
+                if type(pid) is int and pid > 0:
+                    return pid, bool(binding.get("shared"))
+    return None, False
+
+
 def memory(record: dict[str, Any]) -> dict[str, Any]:
+    gpud_pid, gpud_shared = _resolve_gpud_pid(record)
     rss = {}
     for key in ("gpud_pid", "serve_pid", "container_pid"):
-        if record.get(key):
+        pid = gpud_pid if key == "gpud_pid" else record.get(key)
+        if pid:
             rss[key] = None
             with suppress(OSError, ValueError):
-                rss[key] = _read_proc_rss_mib(record[key])
-    cgroup = None
+                rss[key] = _read_proc_rss_mib(pid)
+    cgroup = limit = peak = None
+    events = {}
     stats = {}
     if freeze := record.get("cgroup_freeze_path"):
         base = Path(freeze).parent
         cgroup = _counter(base / "memory.current")
+        limit = _counter(base / "memory.max")
+        peak = _counter(base / "memory.peak")
+        events = _counters(base / "memory.events")
         stats = _counters(base / "memory.stat")
     ksm = Path("/sys/kernel/mm/ksm")
     pss = shared = None
-    if pid := record.get("gpud_pid"):
-        proc = Path(f"/proc/{pid}")
+    if gpud_pid:
+        proc = Path(f"/proc/{gpud_pid}")
         pss = _counters(proc / "smaps_rollup").get("Pss")
         shared = _counter(proc / "ksm_merging_pages")
         if shared is None:
             shared = _counters(proc / "ksm_stat").get("ksm_merging_pages")
     return {
         "cgroup_memory_bytes": cgroup,
+        "cgroup_memory_limit_bytes": limit,
+        "cgroup_memory_peak_bytes": peak,
+        "cgroup_memory_events": events,
         "process_rss_mib": rss,
         "cgroup_anon_bytes": stats.get("anon"),
         "cgroup_file_bytes": stats.get("file"),
         "cgroup_shmem_bytes": stats.get("shmem"),
+        "gpud_shared": gpud_shared,
         "gpud_pss_mib": round(pss / 1024, 3) if pss is not None else None,
         "ksm_full_scans": _counter(ksm / "full_scans"),
         "ksm_pages_shared": _counter(ksm / "pages_shared"),
@@ -348,6 +378,18 @@ def sample(record: dict[str, Any], profile: str, dest: Path, seconds: float, rep
     }
 
 
+def _bootstatus_budget(env: dict[str, str]) -> int:
+    key = "XSIM_BOOTSTATUS_TIMEOUT_SECS"
+    raw = env.setdefault(key, str(SIMCTL_TIMEOUT_SECS)).strip()
+    if re.fullmatch(r"[+]?[0-9]+", raw):
+        with suppress(ValueError):
+            seconds = int(raw)
+            if 0 < seconds < 2**64:
+                return seconds
+    env[key] = str(SIMCTL_TIMEOUT_SECS)
+    return SIMCTL_TIMEOUT_SECS
+
+
 def measure(
     binary: str, state: Path, udid: str, profile: str, dest: Path, seconds: float, repeats: int = 1
 ) -> dict[str, Any]:
@@ -356,9 +398,12 @@ def measure(
         raise RuntimeError(f"Benchmark requires a shutdown device, found {session}")
     env = dict(os.environ, XSIM_STATE_DIR=str(state.absolute()), XSIM_CI_PROFILE=profile)
     env.pop("XSIM_DISPLAY_SCALE", None)
+    bootstatus_budget = _bootstatus_budget(env)
 
-    def simctl(verb: str) -> None:
-        result = subprocess.run([binary, "simctl", verb, udid], capture_output=True, env=env, text=True, timeout=240)
+    def simctl(verb: str, timeout: int = SIMCTL_TIMEOUT_SECS) -> None:
+        result = subprocess.run(
+            [binary, "simctl", verb, udid], capture_output=True, env=env, text=True, timeout=timeout
+        )
         if result.returncode:
             raise RuntimeError(f"{verb} failed ({result.returncode}): {result.stderr.strip()}")
 
@@ -366,14 +411,16 @@ def measure(
     simctl("boot")
     try:
         boot_returned = time.monotonic()
-        simctl("bootstatus")
+        simctl("bootstatus", bootstatus_budget + BOOTSTATUS_GRACE_SECS)
         bootstatus_ms = round((time.monotonic() - boot_returned) * 1000, 3)
         record = json.loads(session.read_text())
+        session_dir = Path(record.get("session_dir") or session.with_suffix(""))
+        if not record.get("session_dir") and session_dir.is_dir():
+            record = {**record, "session_dir": str(session_dir)}
         wait_for_home_settled(record)
         settle_s = round(time.monotonic() - boot_returned, 3)
         result = sample(record, profile, dest, seconds, repeats)
-        session_dir = Path(record.get("session_dir") or session.with_suffix(""))
-        if record.get("session_dir") or session_dir.is_dir():
+        if record.get("session_dir"):
             result["boot_cli_ms"] = round((boot_returned - start) * 1000, 3)
             result.update(_boot_timings(session_dir / "boot-phases.json"))
         return {**result, "home_settle_s": settle_s, "bootstatus_ms": bootstatus_ms}

@@ -36,6 +36,7 @@ if str(REPO_ROOT) not in sys.path:
 from runtime import (  # noqa: E402
     adhoc_codesign,
     bench_lavapipe_ci,
+    bench_stage_b_fps,
     boot_session,
     common,
     frame_receiver,
@@ -1573,15 +1574,14 @@ int main(void) { return calls; }
                 debug_logs=False,
                 device_unmigrated=True,
             )
-            deferred_cold = staged_cold["deferred_jobs"]
-            assert isinstance(deferred_cold, list)
-            self.assertCountEqual(deferred_cold, deferred_ondemand)
-            for session, expected in ((sess_full, deferred_full), (sess_cold, deferred_ondemand)):
-                jobs = session / "deferred-config/jobs"
-                self.assertCountEqual((path.stem for path in jobs.iterdir()), expected)
-                for label in deferred_ondemand:
-                    self.assertFalse((session / f"config/jobs/{label}.plist").exists())
-                    job = self._assert_ondemand_job(jobs / f"{label}.plist")
+            self.assertEqual(staged_cold["deferred_jobs"], [])
+            self.assertEqual(list((sess_cold / "deferred-config/jobs").iterdir()), [])
+            jobs = sess_full / "deferred-config/jobs"
+            self.assertCountEqual((path.stem for path in jobs.iterdir()), deferred_full)
+            for label in deferred_ondemand:
+                self.assertFalse((sess_full / f"config/jobs/{label}.plist").exists())
+                for directory in (jobs, sess_cold / "config/jobs"):
+                    job = self._assert_ondemand_job(directory / f"{label}.plist")
                     self.assertEqual(job["MachServices"], {f"{label}.service": True})
             cold_diag = plistlib.loads((sess_cold / "config/jobs/com.apple.diagnosticd.plist").read_bytes())
             self.assertIs(cold_diag["RunAtLoad"], False)
@@ -2115,6 +2115,12 @@ int main(void) { return calls; }
             device_unmigrated=device_unmigrated,
         )
         return sess
+
+    def test_unmigrated_locationd_is_on_demand_in_initial_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sess = self._stage(Path(tmp), "cold", device_unmigrated=True)
+            self._assert_ondemand_job(sess / "config/jobs/com.apple.locationd.plist")
+            self.assertFalse((sess / "deferred-config/jobs/com.apple.locationd.plist").exists())
 
     def test_locationd_deferred_and_chronod_navd_ondemand_eager(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=False):
@@ -3511,7 +3517,9 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
             (True, {key: "601"}, "601"),
         ]:
             args.replace_dead = recovery
-            args.command_timeout = runner._hosted_timeout(recovery, env)
+            with mock.patch("sys.stderr", new_callable=StringIO) as err:
+                args.command_timeout = runner._hosted_timeout(recovery, env)
+            self.assertEqual(f"warning: invalid {key}" in err.getvalue(), env.get(key) in ("0", "bad"))
             with mock.patch.object(runner, "_run_command") as run:
                 runner._wait_hosted_app(args, "xsim", "D", "app", Path("Host.app"), "podman", "device", env)
                 self.assertEqual(run.call_args.args[2][-3], expected)
@@ -3747,6 +3755,36 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
         # Even a brief burst after an idle gap inside the cap is excluded.
         self.assertEqual(bench.frame_timing([0.2, 0.21, 0.38, 0.4], [(0, 0.2)])["decel_intervals_ms"], [10])
 
+    def test_stage_b_gpud_log_prefers_device_then_fleet_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            device = state / "devices/D"
+            binding = device / "session/fleet-gpud.json"
+            binding.parent.mkdir(parents=True)
+            dedicated = device / "host-logs/gpud.log"
+            shared = state / "fleet/gpud/default-lavapipe.log"
+            shared.parent.mkdir(parents=True)
+            shared.touch()
+            for raw in ("{", "[]", "{}", '{"registry_key":"../outside"}'):
+                binding.write_text(raw)
+                self.assertEqual(bench_stage_b_fps._gpud_log_path(state, device), dedicated)
+            binding.write_text('{"registry_key":"default-lavapipe"}')
+            self.assertEqual(bench_stage_b_fps._gpud_log_path(state, device), shared)
+            dedicated.parent.mkdir()
+            dedicated.touch()
+            self.assertEqual(bench_stage_b_fps._gpud_log_path(state, device), dedicated)
+
+    def test_lavapipe_deferred_timings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "boot-phases.json"
+            phases = {"deferred_done_ms": 643.5, "deferred_rc": 124}
+            path.write_text(json.dumps({"phases_ms": phases}))
+            self.assertEqual(bench_lavapipe_ci._boot_timings(path), phases)
+            path.write_text(json.dumps({"phases_ms": phases, "deferred_rc": 0}))
+            self.assertEqual(bench_lavapipe_ci._boot_timings(path), {**phases, "deferred_rc": 0})
+            path.write_text('{"phases_ms":{"deferred_done_ms":-1,"deferred_rc":false}}')
+            self.assertEqual(bench_lavapipe_ci._boot_timings(path), {})
+
     def test_lavapipe_single_device_boot_and_host_baseline(self) -> None:
         bench = bench_lavapipe_ci
         with tempfile.TemporaryDirectory() as tmp:
@@ -3852,11 +3890,15 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
                 counters,
                 {
                     "cgroup_memory_bytes": 1234,
+                    "cgroup_memory_limit_bytes": None,
+                    "cgroup_memory_peak_bytes": None,
+                    "cgroup_memory_events": {},
                     "process_rss_mib": {"gpud_pid": 2},
                     "cgroup_anon_bytes": 100,
                     "cgroup_file_bytes": 200,
                     "cgroup_shmem_bytes": 33,
                     "gpud_pss_mib": 1.5,
+                    "gpud_shared": False,
                     "ksm_pages_shared": 12,
                     "ksm_pages_sharing": 13,
                     "ksm_full_scans": 42,
@@ -3865,8 +3907,10 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
             )
             files.clear()
             missing = bench.memory({})
-            self.assertEqual(missing["process_rss_mib"], {})
-            self.assertTrue(all(v is None for k, v in missing.items() if k != "process_rss_mib"))
+            self.assertEqual(missing.pop("process_rss_mib"), {})
+            self.assertEqual(missing.pop("cgroup_memory_events"), {})
+            self.assertIs(missing.pop("gpud_shared"), False)
+            self.assertTrue(all(v is None for v in missing.values()))
 
 
 if __name__ == "__main__":

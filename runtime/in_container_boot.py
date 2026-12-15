@@ -762,6 +762,8 @@ def stage_boot_configurations(
                 ondemand=True,
             )
     if device_unmigrated:
+        if boot_profile == "full":
+            deferred_list.extend(DEFERRED_ONDEMAND_JOBS)
         for label in deferred_list:
             write_ondemand_job(config_jobs, label)
         print(
@@ -773,10 +775,10 @@ def stage_boot_configurations(
     else:
         for label in deferred_list:
             write_symlink_job(deferred_jobs, label)
-    if boot_profile == "full":
-        for label in DEFERRED_ONDEMAND_JOBS:
-            write_ondemand_job(deferred_jobs, label)
-        deferred_list.extend(DEFERRED_ONDEMAND_JOBS)
+        if boot_profile == "full":
+            for label in DEFERRED_ONDEMAND_JOBS:
+                write_ondemand_job(deferred_jobs, label)
+            deferred_list.extend(DEFERRED_ONDEMAND_JOBS)
     for label in base_symlinks:
         write_symlink_job(config_jobs, label)
     if capture_ui_logs:

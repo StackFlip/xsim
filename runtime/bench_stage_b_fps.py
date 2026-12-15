@@ -937,6 +937,17 @@ def _run_maps_pan_zoom(
     compat._wait_return_home(shm_path, serve_sock, home_grid)
 
 
+def _gpud_log_path(state_dir: Path, dev_dir: Path) -> Path:
+    dedicated = dev_dir / "host-logs" / "gpud.log"
+    if not dedicated.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            binding = json.loads((dev_dir / "session" / "fleet-gpud.json").read_text(encoding="utf-8"))
+            key = binding.get("registry_key") if isinstance(binding, dict) else None
+            if isinstance(key, str) and key and Path(key).name == key and "\0" not in key:
+                return state_dir / "fleet" / "gpud" / f"{key}.log"
+    return dedicated
+
+
 def run_stage_b_bench(
     *,
     xsim_bin: Path,
@@ -1174,13 +1185,14 @@ def run_stage_b_bench(
             logs_dir=logs_dir,
             audit_path=out_dir / "audit-traced.json",
         )
+        # Shutdown removes the fleet binding. Resolve it now and copy the flushed log afterwards.
+        dev_dir = state_dir / "devices" / udid
+        gpud_post = _gpud_log_path(state_dir, dev_dir)
         shut = compat._run_xsim(xsim_bin, traced_env, ["simctl", "shutdown", udid], timeout=60)
         if shut.returncode != 0:
             raise RuntimeError(f"traced simctl shutdown failed: {shut.stderr}")
         active_container = None
 
-        dev_dir = state_dir / "devices" / udid
-        gpud_post = dev_dir / "host-logs" / "gpud.log"
         if gpud_post.is_file():
             compat._copy_session_artifact(gpud_post, logs_dir / "gpud.log", engine)
         call_stats_src = dev_dir / "session" / "logs" / "dserver-call-stats.txt"

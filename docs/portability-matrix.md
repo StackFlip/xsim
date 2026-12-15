@@ -1,8 +1,13 @@
-# xsim Multi-Filesystem & Dual-Engine Portability Matrix (Stage 4.4)
+# xsim filesystem, engine and CI portability
 
-- **Milestone:** `Stage H (M2 Folding, Multi-Arch OCI & Portability Sync) atop Stage 4.4`
+See [Waves 5-10](#waves-5-10) for the Lavapipe smoke results and guest
+memory experiment. The [configuration guide](configuration.md) covers
+current defaults and the Wave 11 memory change. The [OCI pin](../pins/oci.toml)
+identifies the current image. Historical results below retain the image
+and host context of each run.
+
 - **Tested Live Binary:** Extracted `xsim` from release host tarball `xsim-0.1.0-dev-linux-x86_64.tar.gz` (`version = 0.1.0-dev`, `milestone = xsim-wave6.27e`)
-- **Pinned OCI Runtime Digest:** [`pins/oci.toml`](../pins/oci.toml) (`localhost/xsim-runtime:wave6.29`, `ghcr.io/stackflip/xsim-runtime@sha256:f8f72070f0ab739092f8229beccbe7bdcbfe2a74adf8055ba13036a558ad909d`, `image_id = 52f631b7d84d7247d38a89a820c8e03c0a7359da083ab3cc2568f09c91def86b`; Stage 4.4 4-cell FS receipts below ran on `localhost/xsim-runtime:wave6.27e` `48b4b90b2b6642ea0f4fe5d5195bdc1c2ace95c168096d276d22bc89ad6487a6`)
+- The four filesystem runs used `localhost/xsim-runtime:wave6.27e` with image ID `48b4b90b2b6642ea0f4fe5d5195bdc1c2ace95c168096d276d22bc89ad6487a6`.
 - **Runner:** [`runtime/run_multifs_matrix.py`](../runtime/run_multifs_matrix.py) (`schema = xsim-multifs-portability-v1`, GPU backend `hardware`, sample app `kingfisher` / `dev.stackflip.corpus.kingfisher`)
 
 ## Live 4-Cell Verification Matrix (`all_passed: true`)
@@ -100,7 +105,46 @@ alone do not establish how much memory KSM saved.
 On NVIDIA, all five warm-boot cycles passed the strict compatibility audit
 (`0/0/0`). Cycle 1 also verified snapshot save, list, restore and delete.
 
-## Current interfaces and display behavior (`b97a0b3`)
+## Waves 5-10
+
+Wave 5 changed Lavapipe to one `xsim-gpud` per device by default. To repeat
+the earlier shared-daemon setup, set `XSIM_GPUD_SHARED=1`. The shader cache
+is shared in either mode. Hardware GPUs continue to share a daemon by
+default. The [benchmark](../runtime/bench_lavapipe_ci.py) records host CPU
+count and load, Home readiness, swipe intervals and memory separately.
+
+The reported `lavapipe-ci-smoke.json` results below come from one host.
+The raw artifact is outside this repository. The first run used a cold
+device and the second reused it warm. These measurements cannot isolate
+the effect of framebuffer scale or predict performance on another host.
+
+| Profile | Boot state | Boot CLI | Bootstatus | Home settled | Active swipe FPS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `lavapipe-1x` | Cold | 4.80 s | 80.54 s | 80.90 s | 50.96 |
+| `lavapipe-2x` | Warm | 4.09 s | 20.07 s | 20.19 s | 30.39 |
+
+Boot CLI ends at first-frame and input readiness. Bootstatus and Home
+settlement both start at CLI return. Home settlement includes the status
+wait and a SpringBoard accessibility check. Active FPS measures the frame
+counter delta over the swipe pair, including pauses between requests.
+
+Wave 10 Experiment 4 reported guest KSM inheritance in 57/57, 56/56 and
+57/57 sampled processes with no observed regressions. The 30 s dwell ended
+before a full host scan at 100 pages per 200 ms. Leave guest KSM opt-in
+and check scan progress before attributing memory changes to merging.
+
+## Wave 11 memory diagnostics
+
+Gate G1 observed `memory.peak = 3,221,241,856` bytes and `oom_kill = 2`
+on an untemplated cold 1x boot. The [CI profile table](configuration.md#ci-profiles-and-memory)
+describes the increase from 3 to 4 GiB and how to check the build's actual
+limit. Benchmark JSON reports `cgroup_memory_limit_bytes`,
+`cgroup_memory_peak_bytes` and `cgroup_memory_events`. An unlimited or
+unreadable limit and an unreadable peak appear as `null`. Empty or unavailable
+event data appears as `{}`. Use `gpud_shared` and the session binding to
+avoid counting the same host process for multiple devices.
+
+## Current interfaces and display behavior
 
 - The [command table](../crates/xsim-simctl/src/command_table.rs) defines 47
   command specifications shared by `xsim rpc` and `xsim mcp` over stdio.
