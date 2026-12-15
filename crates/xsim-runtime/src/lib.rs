@@ -368,7 +368,7 @@ mod tests {
     fn sample_spec(engine: ContainerEngine) -> OciContainerSpec {
         OciContainerSpec {
             engine,
-            image: "ghcr.io/stackflip/xsim-runtime:wave6.29".to_owned(),
+            image: "ghcr.io/stackflip/xsim-runtime:v1-dev".to_owned(),
             session_id: "ios26-01".to_owned(),
             host_uid: 1000,
             host_gid: 1000,

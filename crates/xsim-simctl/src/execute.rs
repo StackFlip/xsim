@@ -2196,7 +2196,7 @@ mod tests {
             manifest: PreparedRuntimeManifest {
                 schema: "xsim-prepared-runtime-v1".to_owned(),
                 engine: "podman".to_owned(),
-                image: "localhost/xsim-runtime:wave6.29".to_owned(),
+                image: "localhost/xsim-runtime:v1-dev".to_owned(),
                 runtime_root: prep.join("RuntimeRoot"),
                 runtime_version: "26.5".to_owned(),
                 runtime_build: "23F77".to_owned(),
@@ -2965,7 +2965,7 @@ mod tests {
         let manifest_json = format!(
             concat!(
                 "{{\"schema\":\"xsim-prepared-runtime-v1\",\"engine\":\"docker\",",
-                "\"image\":\"localhost/xsim-runtime:wave6.29\",\"runtime_root\":\"{}\",",
+                "\"image\":\"localhost/xsim-runtime:v1-dev\",\"runtime_root\":\"{}\",",
                 "\"runtime_version\":\"26.5\",\"runtime_build\":\"23F77\",",
                 "\"coresim\":{{\"coresim_root\":\"{}\",\"device_type_name\":\"iPhone 17e\"}},",
                 "\"catalog\":{{\"catalog_sha256\":\"aa\",\"entitlements_sha256\":\"bb\"}},",

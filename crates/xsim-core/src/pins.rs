@@ -153,7 +153,7 @@ mod tests {
     fn checked_in_forks_manifest_is_valid() {
         let manifest = ForkManifest::parse_toml(CHECKED_IN_FORKS).unwrap();
         assert_eq!(manifest.schema_version, 1);
-        assert_eq!(manifest.milestone, "xsim-wave6.29");
+        assert_eq!(manifest.milestone, "v1-dev");
         assert_eq!(manifest.forks.len(), REQUIRED_FORKS.len());
     }
 

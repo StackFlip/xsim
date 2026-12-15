@@ -391,7 +391,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
 
     def test_load_fork_pins_matches_eight_wave_forks(self) -> None:
         milestone, pins = oci_build.load_fork_pins()
-        self.assertEqual(milestone, "xsim-wave6.29")
+        self.assertEqual(milestone, "v1-dev")
         self.assertEqual(len(pins), 8)
         names = {pin.name for pin in pins}
         self.assertIn("darling", names)
@@ -486,7 +486,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
             digest = hashlib.sha256(sample.read_bytes()).hexdigest()
             manifest = root / "MANIFEST.toml"
             manifest.write_text(
-                'schema_version = 1\nmilestone = "xsim-wave6.29"\n'
+                'schema_version = 1\nmilestone = "v1-dev"\n'
                 f'[[files]]\npath = "kernel/sample.c"\ngroup = "kernel"\nsha256 = "{digest}"\n',
                 encoding="utf-8",
             )

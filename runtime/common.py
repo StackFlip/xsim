@@ -21,7 +21,7 @@ CONTAINER_DYLD_CACHE_MOUNT = "/var/lib/xsim/dyld-cache"
 CONTAINER_BOOT_SCRIPT_MOUNT = "/usr/local/libexec/xsim/in_container_boot.py"
 CONTAINER_BOOT_READINESS_MOUNT = "/usr/local/libexec/xsim/in_container_boot_readiness.py"
 
-DEFAULT_IMAGE = "localhost/xsim-runtime:wave6.29"
+DEFAULT_IMAGE = "localhost/xsim-runtime:v1-dev"
 DEFAULT_MIN_FREE_GIB = 20
 MAX_DARLING_PREFIX_BYTES = 65
 

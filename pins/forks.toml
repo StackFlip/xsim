@@ -1,9 +1,10 @@
 # Exact pinned StackFlip upstream forks (Phase B upstream sync + Stage H M2 folding, arm64-support & -O2).
 # Never reference private lab clones or local cache paths from xsim code.
 schema_version = 1
-# tag = "xsim-wave6.28" retains the last annotated fork tag. For xsim-wave6.29,
-# darling (3032ebd28) and darlingserver (d1ce5eab9) pin exact post-6.28 commits.
-milestone = "xsim-wave6.29"
+# Each fork retains its last annotated upstream Git tag (tag = "xsim-wave6.28").
+# The milestone tracks the v1-dev release line. Darling and darlingserver pin
+# commits after that tag.
+milestone = "v1-dev"
 
 [[forks]]
 name = "darling"

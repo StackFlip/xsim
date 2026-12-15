@@ -247,7 +247,7 @@ def _seed_prepared_runtime(root: Path) -> tuple[Path, Path, Path, dict[str, str]
     manifest = {
         "schema": "xsim-prepared-runtime-v1",
         "engine": "podman",
-        "image": "localhost/xsim-runtime:wave6.29",
+        "image": "localhost/xsim-runtime:v1-dev",
         "runtime_root": str(rt_root),
         "runtime_version": "26.5",
         "runtime_build": "23F77",

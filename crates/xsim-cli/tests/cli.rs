@@ -13,7 +13,7 @@ fn version_and_doctor_and_simctl_list_emit_clean_json() {
     assert_eq!(ver.status.code(), Some(0));
     assert_eq!(ver.stderr, [] as [u8; 0]);
     let ver_json: serde_json::Value = serde_json::from_slice(&ver.stdout).unwrap();
-    assert_eq!(ver_json["milestone"], "xsim-wave6.29");
+    assert_eq!(ver_json["milestone"], "v1-dev");
     assert_eq!(ver_json["fork_count"], 8);
 
     let doc = Command::new(bin)
@@ -172,7 +172,7 @@ fn simctl_end_to_end_cli_lifecycle_matches_apple_state_transitions() {
     let manifest = serde_json::json!({
         "schema": "xsim-prepared-runtime-v1",
         "engine": "podman",
-        "image": "localhost/xsim-runtime:wave6.29",
+        "image": "localhost/xsim-runtime:v1-dev",
         "runtime_root": root.join("rt"),
         "runtime_version": "26.5",
         "runtime_build": "23F77",

@@ -1,6 +1,6 @@
-# Pinned SHA-256 inventory of active Wave 6.29 C/ObjC/H adapters in xsim (M2 kernel adapters folded into Darling).
+# Pinned SHA-256 inventory of active v1-dev C/ObjC/H adapters in xsim (M2 kernel adapters folded into Darling).
 schema_version = 1
-milestone = "xsim-wave6.29"
+milestone = "v1-dev"
 
 [[files]]
 path = "display/a11y_host_sim.c"

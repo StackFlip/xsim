@@ -23,7 +23,7 @@ import build_adapters
 
 DEFAULT_MIN_FREE_GIB = 20
 DEFAULT_BUILDER_TAG = "xsim-builder:24.04"
-DEFAULT_RUNTIME_TAG = "localhost/xsim-runtime:wave6.29"
+DEFAULT_RUNTIME_TAG = "localhost/xsim-runtime:v1-dev"
 ARCH_TARGETARCH = {"x86_64": "amd64", "arm64": "arm64"}
 ARCH_ELF_MACHINE = {"x86_64": 62, "arm64": 183}
 ARCH_PLATFORMS = {

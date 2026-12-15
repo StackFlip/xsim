@@ -2578,7 +2578,7 @@ int main(void) { return calls; }
             (src / "toolchain-cache/toolchain-receipt.json").write_text(
                 json.dumps(
                     {
-                        "image": "localhost/xsim-runtime:wave6.29",
+                        "image": "localhost/xsim-runtime:v1-dev",
                         "sysroot": str(src / "toolchain-cache/darling-sysroot"),
                         "sim_system": str(src / "toolchain-cache/sim-system"),
                     }
@@ -2587,7 +2587,7 @@ int main(void) { return calls; }
             src_manifest = {
                 "schema": "xsim-prepared-runtime-v1",
                 "engine": "podman",
-                "image": "localhost/xsim-runtime:wave6.29",
+                "image": "localhost/xsim-runtime:v1-dev",
                 "runtime_root": str(rr),
                 "runtime_version": "26.5",
                 "runtime_build": "23F77",
