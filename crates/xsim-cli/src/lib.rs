@@ -28,6 +28,8 @@ use xsim_viewer::{PresentMode, TargetFpsTier, VIEWER_USAGE, ViewerConfig};
 
 /// Standard BSD `EX_USAGE` exit code for malformed CLI arguments or flags.
 pub const EXIT_USAGE: i32 = 64;
+/// Maximum simctl stdin payload, before the one-byte overflow probe.
+pub const MAX_STDIN_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_GPUD_ASYNC_QUEUE_DEPTH: u8 = 4;
 
 const PINNED_FORKS_TOML: &str = include_str!("../../../pins/forks.toml");
@@ -87,35 +89,80 @@ pub fn run_cli_with_stdin(
     env_vars: &BTreeMap<String, String>,
     stdin_bytes: Option<&[u8]>,
 ) -> CliOutcome {
-    let (cli_override, cleaned_args) = match extract_engine_flag(args) {
-        Ok(parsed) => parsed,
-        Err(msg) => {
-            return CliOutcome {
-                exit_code: EXIT_USAGE,
-                stdout: String::new(),
-                stderr: format!("{msg}\n"),
-            };
-        }
-    };
-    let explicit_override = match resolve_env_engine_override(cli_override, env_vars) {
-        Ok(eng) => eng,
-        Err(msg) => {
-            return CliOutcome {
-                exit_code: EXIT_USAGE,
-                stdout: String::new(),
-                stderr: format!("{msg}\n"),
-            };
-        }
-    };
-    let Some((cmd, rest)) = cleaned_args.split_first() else {
-        return CliOutcome {
-            exit_code: 1,
+    match CliInvocation::parse(args, env_vars) {
+        Ok(invocation) => invocation.run(stdin_bytes),
+        Err(outcome) => outcome,
+    }
+}
+
+/// A command with global flags resolved before selecting its input source.
+#[derive(Debug)]
+pub struct CliInvocation<'a> {
+    cmd: String,
+    rest: Vec<String>,
+    env_vars: &'a BTreeMap<String, String>,
+    engine: Option<ContainerEngine>,
+}
+
+impl<'a> CliInvocation<'a> {
+    /// Resolve global arguments and engine overrides without reading stdin.
+    ///
+    /// # Errors
+    /// Returns a diagnostic outcome for invalid flags or a missing command.
+    pub fn parse(
+        args: &[String],
+        env_vars: &'a BTreeMap<String, String>,
+    ) -> Result<Self, CliOutcome> {
+        let usage = |msg: String| CliOutcome {
+            exit_code: EXIT_USAGE,
             stdout: String::new(),
-            stderr: "usage: xsim [--engine podman|docker] <version|doctor|setup|compat|simctl|rpc|mcp|gpud|serve|viewer> [args]\n"
-                .to_owned(),
+            stderr: format!("{msg}\n"),
         };
-    };
-    dispatch_subcommand(cmd, rest, env_vars, explicit_override, stdin_bytes)
+        let (cli_override, args) = extract_engine_flag(args).map_err(usage)?;
+        let engine = resolve_env_engine_override(cli_override, env_vars).map_err(usage)?;
+        let mut args = args.into_iter();
+        let Some(cmd) = args.next() else {
+            return Err(CliOutcome {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "usage: xsim [--engine podman|docker] <version|doctor|setup|compat|simctl|rpc|mcp|gpud|serve|viewer> [args]\n"
+                    .to_owned(),
+            });
+        };
+        Ok(Self {
+            cmd,
+            rest: args.collect(),
+            env_vars,
+            engine,
+        })
+    }
+
+    /// Whether the resolved simctl command consumes a payload on stdin.
+    #[must_use]
+    pub fn reads_simctl_stdin(&self) -> bool {
+        self.cmd == "simctl" && xsim_simctl::simctl_command_reads_stdin(&self.rest)
+    }
+
+    /// Dispatch with an optional captured payload.
+    #[must_use]
+    pub fn run(&self, stdin_bytes: Option<&[u8]>) -> CliOutcome {
+        if self.cmd == "simctl"
+            && stdin_bytes.is_some_and(|data| data.len() as u64 > MAX_STDIN_BYTES)
+        {
+            return CliOutcome {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "simctl stdin error: input exceeds 4 MiB limit\n".to_owned(),
+            };
+        }
+        dispatch_subcommand(
+            &self.cmd,
+            &self.rest,
+            self.env_vars,
+            self.engine,
+            stdin_bytes,
+        )
+    }
 }
 
 fn dispatch_subcommand(
@@ -242,49 +289,65 @@ pub fn try_run_streaming_stdio(
     args: &[String],
     env_vars: &BTreeMap<String, String>,
 ) -> Option<i32> {
-    let (cli_override, cleaned) = extract_engine_flag(args).ok()?;
-    let explicit_override = resolve_env_engine_override(cli_override, env_vars).ok()?;
-    let (cmd, rest) = cleaned.split_first()?;
-    if !matches!(cmd.as_str(), "rpc" | "mcp") {
-        return None;
-    }
-    let engine = match explicit_override {
-        Some(eng) => eng,
-        None => resolve_active_engine(None, env_vars).ok()?.active_engine,
-    };
-    let res = if cmd == "rpc" {
-        rpc::run_rpc_stdio_interactive(rest, env_vars, engine)
-    } else {
-        mcp::run_mcp_stdio_interactive(rest, env_vars, engine)
-    };
-    Some(match res {
-        Ok(code) => code,
-        Err(err) => {
-            drop(io::stderr().write_all(format!("{err}\n").as_bytes()));
-            1
+    CliInvocation::parse(args, env_vars)
+        .ok()?
+        .try_run_streaming_stdio()
+}
+
+impl CliInvocation<'_> {
+    /// Serve RPC or MCP interactively, returning the exit code when handled.
+    #[must_use]
+    pub fn try_run_streaming_stdio(&self) -> Option<i32> {
+        if !matches!(self.cmd.as_str(), "rpc" | "mcp") {
+            return None;
         }
-    })
+        let engine = match self.engine {
+            Some(eng) => eng,
+            None => {
+                resolve_active_engine(None, self.env_vars)
+                    .ok()?
+                    .active_engine
+            }
+        };
+        let res = if self.cmd == "rpc" {
+            rpc::run_rpc_stdio_interactive(&self.rest, self.env_vars, engine)
+        } else {
+            mcp::run_mcp_stdio_interactive(&self.rest, self.env_vars, engine)
+        };
+        Some(match res {
+            Ok(code) => code,
+            Err(err) => {
+                drop(io::stderr().write_all(format!("{err}\n").as_bytes()));
+                1
+            }
+        })
+    }
 }
 
 fn extract_engine_flag(args: &[String]) -> Result<(Option<ContainerEngine>, Vec<String>), String> {
     let mut engine = None;
     let mut rest = Vec::with_capacity(args.len());
-    let mut idx = 0_usize;
-    while let Some(arg) = args.get(idx) {
-        if let Some(raw) = arg.strip_prefix("--engine=") {
-            engine = Some(ContainerEngine::parse_name(raw).map_err(|err| err.to_string())?);
-            idx = idx.saturating_add(1);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let raw = if let Some(raw) = arg.strip_prefix("--engine=") {
+            raw
         } else if arg == "--engine" {
-            let next_idx = idx.saturating_add(1);
-            let Some(val) = args.get(next_idx) else {
-                return Err("missing value after --engine (expected podman or docker)".to_owned());
-            };
-            engine = Some(ContainerEngine::parse_name(val).map_err(|err| err.to_string())?);
-            idx = next_idx.saturating_add(1);
+            args.next().ok_or_else(|| {
+                "missing value after --engine (expected podman or docker)".to_owned()
+            })?
         } else {
+            if rest.is_empty() && arg.starts_with('-') {
+                return Err(format!("unknown xsim flag: {arg}"));
+            }
             rest.push(arg.clone());
-            idx = idx.saturating_add(1);
-        }
+            // After the simctl verb, every argument belongs to simctl or its guest.
+            if matches!(rest.as_slice(), [cmd, _] if cmd == "simctl") {
+                rest.extend_from_slice(args.as_slice());
+                break;
+            }
+            continue;
+        };
+        engine = Some(ContainerEngine::parse_name(raw).map_err(|err| err.to_string())?);
     }
     Ok((engine, rest))
 }
@@ -589,11 +652,18 @@ fn handle_serve(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutc
 }
 
 fn handle_viewer(args: &[String]) -> CliOutcome {
-    match xsim_viewer::parse_viewer_args(args) {
-        Ok(cfg) => match xsim_viewer::run_viewer(&cfg, &mut io::stdout().lock()) {
+    // The viewer already emits JSON by default. Accept an explicit output flag here.
+    let args: Vec<_> = args
+        .iter()
+        .filter(|arg| *arg != "--json")
+        .cloned()
+        .collect();
+    let mut output = Vec::new();
+    match xsim_viewer::parse_viewer_args(&args) {
+        Ok(cfg) => match xsim_viewer::run_viewer(&cfg, &mut output) {
             Ok(_) => CliOutcome {
                 exit_code: 0,
-                stdout: String::new(),
+                stdout: String::from_utf8_lossy(&output).into_owned(),
                 stderr: String::new(),
             },
             Err(err) => CliOutcome {
@@ -666,5 +736,68 @@ fn json_ok<T: Serialize>(value: &T) -> CliOutcome {
             stdout: String::new(),
             stderr: format!("failed to serialize JSON output: {err}\n"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BTreeMap, ContainerEngine, SimctlContext, XsimPaths, extract_engine_flag, run_cli,
+    };
+
+    pub(crate) fn stream_context() -> SimctlContext {
+        SimctlContext {
+            paths: XsimPaths {
+                apple_store: "/tmp/unused-apple".into(),
+                runtimes_dir: "/tmp/unused-runtimes".into(),
+                state_dir: "/tmp/unused-state".into(),
+            },
+            engine: ContainerEngine::default(),
+            env_vars: BTreeMap::new(),
+            stdin_bytes: None,
+        }
+    }
+
+    #[test]
+    fn engine_flags_after_guest_commands_are_opaque() -> Result<(), String> {
+        for verb in ["spawn", "launch"] {
+            let args = [
+                "simctl",
+                verb,
+                "booted",
+                "tool",
+                "--engine=custom",
+                "--engine",
+                "docker",
+            ]
+            .map(str::to_owned);
+            let (engine, cleaned) = extract_engine_flag(&args)?;
+            assert_eq!(engine, None);
+            assert_eq!(cleaned, args);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn buffered_simctl_rejects_oversized_input_before_dispatch() {
+        let args = ["simctl", "pbcopy", "booted"].map(str::to_owned);
+        let payload = vec![0; 4 * 1024 * 1024 + 1];
+        let outcome = super::run_cli_with_stdin(&args, &BTreeMap::new(), Some(&payload));
+        assert_eq!(outcome.exit_code, 1);
+        assert_eq!(outcome.stdout, "");
+        assert!(outcome.stderr.contains("exceeds 4 MiB"));
+    }
+
+    #[test]
+    fn viewer_returns_json_to_the_caller() -> serde_json::Result<()> {
+        let args = ["viewer", "--headless-bench", "1", "--json"].map(str::to_owned);
+        let outcome = run_cli(&args, &BTreeMap::new());
+        assert_eq!(outcome.exit_code, 0, "{}", outcome.stderr);
+        let report: serde_json::Value = serde_json::from_str(&outcome.stdout)?;
+        assert_eq!(
+            report.get("mode").and_then(serde_json::Value::as_str),
+            Some("headless-bench")
+        );
+        Ok(())
     }
 }

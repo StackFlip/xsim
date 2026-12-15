@@ -236,8 +236,11 @@ fn parse_matrix_args(args: &[String]) -> Result<MatrixArgs, String> {
             Some((k, v)) => (k, Some(v)),
             None => (arg.as_str(), None),
         };
-        let val_res = take_flag_value(flag, inline_val, args, &mut idx)?;
-        apply_matrix_flag(flag, val_res, &mut parsed)?;
+        apply_matrix_flag(
+            flag,
+            || take_flag_value(flag, inline_val, args, &mut idx),
+            &mut parsed,
+        )?;
         idx = idx.saturating_add(1);
     }
     if parsed.scan_path.is_none() || parsed.out_md.is_none() {
@@ -263,12 +266,17 @@ fn take_flag_value(
     Ok(val.clone())
 }
 
-fn apply_matrix_flag(flag: &str, val: String, out: &mut MatrixArgs) -> Result<(), String> {
+fn apply_matrix_flag(
+    flag: &str,
+    value: impl FnOnce() -> Result<String, String>,
+    out: &mut MatrixArgs,
+) -> Result<(), String> {
     match flag {
-        "--scan" => out.scan_path = Some(PathBuf::from(val)),
-        "--contracts" => out.contract_paths.push(PathBuf::from(val)),
-        "--corpus" => out.corpus_path = Some(PathBuf::from(val)),
+        "--scan" => out.scan_path = Some(PathBuf::from(value()?)),
+        "--contracts" => out.contract_paths.push(PathBuf::from(value()?)),
+        "--corpus" => out.corpus_path = Some(PathBuf::from(value()?)),
         "--audit" => {
+            let val = value()?;
             let Some((label, path)) = val.split_once('=') else {
                 return Err(format!(
                     "expected <label>=<path> after --audit, got `{val}`"
@@ -280,10 +288,10 @@ fn apply_matrix_flag(flag: &str, val: String, out: &mut MatrixArgs) -> Result<()
             out.audit_specs
                 .push((label.trim().to_owned(), PathBuf::from(path.trim())));
         }
-        "--generated-at" => out.generated_at = Some(val),
-        "--milestone" => out.milestone = Some(val),
-        "--out-md" => out.out_md = Some(PathBuf::from(val)),
-        "--out-json" => out.out_json = Some(PathBuf::from(val)),
+        "--generated-at" => out.generated_at = Some(value()?),
+        "--milestone" => out.milestone = Some(value()?),
+        "--out-md" => out.out_md = Some(PathBuf::from(value()?)),
+        "--out-json" => out.out_json = Some(PathBuf::from(value()?)),
         other => return Err(format!("unknown compat matrix flag `{other}`")),
     }
     Ok(())
@@ -408,7 +416,21 @@ fn push_fmt(out: &mut String, args: Arguments<'_>) {
 mod tests {
     use std::time::Duration;
 
-    use super::{UNIX_EPOCH, matrix_timestamp};
+    use super::{UNIX_EPOCH, matrix_timestamp, parse_matrix_args};
+
+    #[test]
+    fn matrix_distinguishes_unknown_flags_from_missing_values() {
+        for arg in ["--unknown", "--unknown=value"] {
+            assert_eq!(
+                parse_matrix_args(&[arg.to_owned()]).err().as_deref(),
+                Some("unknown compat matrix flag `--unknown`")
+            );
+        }
+        assert_eq!(
+            parse_matrix_args(&["--scan".to_owned()]).err().as_deref(),
+            Some("missing value after `--scan`")
+        );
+    }
 
     #[test]
     fn formats_matrix_time_in_utc_across_calendar_boundaries() {

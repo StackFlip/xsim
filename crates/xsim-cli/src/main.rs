@@ -3,10 +3,10 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::io::{self, Read as _, Write};
+use std::io::{self, Read, Write};
 use std::process;
 
-const MAX_STDIN_BYTES: u64 = 4 * 1024 * 1024;
+use xsim_cli::{CliInvocation, CliOutcome, MAX_STDIN_BYTES};
 
 #[expect(
     clippy::disallowed_methods,
@@ -20,53 +20,115 @@ fn main() -> process::ExitCode {
             env_vars.insert(key.to_owned(), val.to_owned());
         }
     }
-    if let Some(code) = xsim_cli::try_run_streaming_stdio(&args, &env_vars) {
-        return process::ExitCode::from(u8::try_from(code).unwrap_or(1));
-    }
-    let stdin_buf = read_optional_simctl_stdin(&args);
-    let outcome = xsim_cli::run_cli_with_stdin(&args, &env_vars, stdin_buf.as_deref());
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "best-effort CLI output write before exit"
-    )]
+    let outcome = run(&args, &env_vars, io::stdin());
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    if let Err(err) = stdout
+        .write_all(outcome.stdout.as_bytes())
+        .and_then(|()| stdout.flush())
     {
-        let _ = io::stdout().write_all(outcome.stdout.as_bytes());
+        drop(writeln!(stderr, "xsim stdout error: {err}"));
+        return process::ExitCode::FAILURE;
     }
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "best-effort CLI output write before exit"
-    )]
+    if stderr
+        .write_all(outcome.stderr.as_bytes())
+        .and_then(|()| stderr.flush())
+        .is_err()
     {
-        let _ = io::stderr().write_all(outcome.stderr.as_bytes());
+        return process::ExitCode::FAILURE;
     }
     process::ExitCode::from(u8::try_from(outcome.exit_code).unwrap_or(1))
 }
 
-fn read_optional_simctl_stdin(args: &[String]) -> Option<Vec<u8>> {
-    let mut i = 0_usize;
-    while i < args.len() {
-        let tok = args.get(i)?;
-        if tok == "--engine" {
-            i = i.saturating_add(2);
-            continue;
-        }
-        if tok.starts_with("--engine=") || tok.starts_with("--") {
-            i = i.saturating_add(1);
-            continue;
-        }
-        if tok != "simctl" {
-            return None;
-        }
-        let rest = args.get(i + 1..).unwrap_or_default();
-        if !xsim_simctl::simctl_command_reads_stdin(rest) {
-            return None;
-        }
-        let mut buf = Vec::new();
-        let mut handle = io::stdin().take(MAX_STDIN_BYTES);
-        if handle.read_to_end(&mut buf).is_ok() {
-            return Some(buf);
-        }
-        return None;
+fn run(args: &[String], env_vars: &BTreeMap<String, String>, stdin: impl Read) -> CliOutcome {
+    let invocation = match CliInvocation::parse(args, env_vars) {
+        Ok(invocation) => invocation,
+        Err(outcome) => return outcome,
+    };
+    if let Some(exit_code) = invocation.try_run_streaming_stdio() {
+        return CliOutcome {
+            exit_code,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
     }
-    None
+    match read_optional_simctl_stdin(&invocation, stdin) {
+        Ok(bytes) => invocation.run(bytes.as_deref()),
+        Err(err) => CliOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("simctl stdin error: {err}\n"),
+        },
+    }
+}
+
+fn read_optional_simctl_stdin(
+    invocation: &CliInvocation<'_>,
+    stdin: impl Read,
+) -> io::Result<Option<Vec<u8>>> {
+    if !invocation.reads_simctl_stdin() {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
+    let n = stdin.take(MAX_STDIN_BYTES + 1).read_to_end(&mut buf)?;
+    if n as u64 > MAX_STDIN_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "input exceeds 4 MiB limit",
+        ));
+    }
+    Ok(Some(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BTreeMap, MAX_STDIN_BYTES, Read, io, read_optional_simctl_stdin, run};
+    use xsim_cli::{CliInvocation, EXIT_USAGE};
+
+    #[test]
+    fn pbcopy_reads_stdin_with_either_engine_prefix() -> io::Result<()> {
+        let env = BTreeMap::new();
+        for args in [
+            ["simctl", "--engine", "podman", "pbcopy", "booted"],
+            ["--engine", "docker", "simctl", "pbcopy", "booted"],
+        ] {
+            let args = args.map(str::to_owned);
+            let invocation =
+                CliInvocation::parse(&args, &env).map_err(|err| io::Error::other(err.stderr))?;
+            let payload = read_optional_simctl_stdin(&invocation, b"hello".as_slice())?;
+            assert_eq!(payload.as_deref(), Some(b"hello".as_slice()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_globals_do_not_consume_stdin() {
+        for flag in ["--bogus", "--engine=invalid"] {
+            let args = [flag, "simctl", "pbcopy", "booted"].map(str::to_owned);
+            let mut input = io::Cursor::new(b"unread");
+            let outcome = run(&args, &BTreeMap::new(), &mut input);
+            assert_eq!(outcome.exit_code, EXIT_USAGE);
+            assert_eq!(outcome.stdout, "");
+            assert_eq!(input.position(), 0);
+        }
+    }
+
+    #[test]
+    fn simctl_accepts_exact_limit_and_rejects_overflow_before_dispatch() -> io::Result<()> {
+        let args = ["simctl", "pbcopy", "booted"].map(str::to_owned);
+        let env = BTreeMap::new();
+        let invocation =
+            CliInvocation::parse(&args, &env).map_err(|err| io::Error::other(err.stderr))?;
+        let exact = io::repeat(0).take(MAX_STDIN_BYTES);
+        let payload = read_optional_simctl_stdin(&invocation, exact)?;
+        assert_eq!(payload.map(|v| v.len() as u64), Some(MAX_STDIN_BYTES));
+
+        let mut oversized = io::repeat(0).take(MAX_STDIN_BYTES + 2);
+        let outcome = run(&args, &env, &mut oversized);
+        assert_eq!(oversized.limit(), 1);
+        assert_eq!(outcome.exit_code, 1);
+        assert_eq!(outcome.stdout, "");
+        assert!(outcome.stderr.contains("exceeds 4 MiB"));
+        Ok(())
+    }
 }

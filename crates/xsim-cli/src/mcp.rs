@@ -12,6 +12,7 @@ use xsim_simctl::command_table::{
 use xsim_simctl::execute::SimctlContext;
 
 use crate::CliOutcome;
+use crate::rpc::{MAX_REQUEST_BYTES, REQUEST_TOO_LARGE, RequestLine, read_request_line};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
@@ -117,32 +118,42 @@ pub fn serve_mcp_stream<R: BufRead, W: Write>(
     mut writer: W,
     ctx: &SimctlContext,
 ) -> Result<(), String> {
-    let mut line = String::new();
+    let mut buf = Vec::with_capacity(MAX_REQUEST_BYTES + 1);
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("mcp read failed: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(resp) = process_mcp_line(trimmed, ctx) {
-            let mut bytes =
-                serde_json::to_vec(&resp).map_err(|e| format!("encode mcp response: {e}"))?;
-            bytes.push(b'\n');
-            writer
-                .write_all(&bytes)
-                .map_err(|e| format!("write mcp response: {e}"))?;
-            writer
-                .flush()
-                .map_err(|e| format!("flush mcp response: {e}"))?;
+        let response = match read_request_line(&mut reader, &mut buf)
+            .map_err(|e| format!("mcp read failed: {e}"))?
+        {
+            RequestLine::Eof => return Ok(()),
+            RequestLine::TooLong => {
+                let error = jsonrpc_err(&Value::Null, -32600, REQUEST_TOO_LARGE);
+                return write_response(&mut writer, &error);
+            }
+            RequestLine::Data(bytes) => match std::str::from_utf8(bytes) {
+                Ok(line) if line.trim().is_empty() => continue,
+                Ok(line) => process_mcp_line(line.trim(), ctx),
+                Err(_) => Some(jsonrpc_err(
+                    &Value::Null,
+                    -32700,
+                    "Parse error: invalid UTF-8",
+                )),
+            },
+        };
+        if let Some(resp) = response {
+            write_response(&mut writer, &resp)?;
         }
     }
-    Ok(())
+}
+
+fn write_response(writer: &mut impl Write, response: &Value) -> Result<(), String> {
+    let mut bytes =
+        serde_json::to_vec(response).map_err(|e| format!("encode mcp response: {e}"))?;
+    bytes.push(b'\n');
+    writer
+        .write_all(&bytes)
+        .map_err(|e| format!("write mcp response: {e}"))?;
+    writer
+        .flush()
+        .map_err(|e| format!("flush mcp response: {e}"))
 }
 
 fn process_mcp_line(trimmed: &str, ctx: &SimctlContext) -> Option<Value> {
@@ -265,4 +276,43 @@ fn jsonrpc_err(id: &Value, code: i32, message: &str) -> Value {
             "message": message
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_REQUEST_BYTES, Value, io, json, serve_mcp_stream};
+    use crate::tests::stream_context;
+    use std::io::{BufReader, Read};
+
+    #[test]
+    fn oversized_mcp_request_stops_at_first_excess_byte() -> Result<(), String> {
+        let size = 100 * 1024 * 1024;
+        let mut input = BufReader::new(io::repeat(b'x')).take(size);
+        let mut output = Vec::new();
+        serve_mcp_stream(&mut input, &mut output, &stream_context())?;
+        assert_eq!(size - input.limit(), MAX_REQUEST_BYTES as u64 + 1);
+        let error: Value = serde_json::from_slice(&output).map_err(|e| e.to_string())?;
+        assert_eq!(error.get("jsonrpc"), Some(&json!("2.0")));
+        assert_eq!(error.pointer("/error/code"), Some(&json!(-32600)));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_utf8_is_a_parse_error_and_next_request_succeeds() -> Result<(), String> {
+        let input = b"\xff\n{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}\n";
+        let mut output = Vec::new();
+        serve_mcp_stream(input.as_slice(), &mut output, &stream_context())?;
+        let replies = serde_json::Deserializer::from_slice(&output)
+            .into_iter::<Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let [error, ping] = replies.as_slice() else {
+            return Err(format!("expected two replies, got {replies:?}"));
+        };
+        assert_eq!(error.get("jsonrpc"), Some(&json!("2.0")));
+        assert_eq!(error.get("id"), Some(&Value::Null));
+        assert_eq!(error.pointer("/error/code"), Some(&json!(-32700)));
+        assert_eq!(*ping, json!({"jsonrpc":"2.0","id":42,"result":{}}));
+        Ok(())
+    }
 }

@@ -1,7 +1,7 @@
 //! Host onboarding and persisted engine setup (`xsim setup [--json] [--persist] [--mode cli|pkexec] [--apply]`).
 
 use std::collections::BTreeMap;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::Serialize;
 use xsim_core::config::{XsimConfig, resolve_config_path};
@@ -230,8 +230,12 @@ fn maybe_apply_install(
                 .to_owned(),
         );
     };
-    let status = Command::new(prog)
-        .args(rest)
+    let mut command = Command::new(prog);
+    command.args(rest);
+    if opts.json {
+        command.stdin(Stdio::null()).stdout(Stdio::null());
+    }
+    let status = command
         .status()
         .map_err(|err| format!("spawn `{prog}` failed: {err}"))?;
     if !status.success() {
@@ -296,5 +300,26 @@ fn runtime_err(msg: &str) -> CliOutcome {
         exit_code: 1,
         stdout: String::new(),
         stderr: format!("xsim setup error: {msg}\n"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EngineSelection, install_plan_for_distro, maybe_apply_install, parse_setup_args};
+    use xsim_runtime::DistroFamily;
+
+    #[test]
+    fn json_apply_isolates_installer_stdin_and_stdout() -> Result<(), String> {
+        let opts = parse_setup_args(&["--json".to_owned(), "--apply".to_owned()])?;
+        let mut plan = install_plan_for_distro(DistroFamily::Unknown);
+        // Check the actual child descriptors without invoking a package manager.
+        plan.cli_sudo_argv = [
+            "/bin/sh",
+            "-c",
+            "test /proc/self/fd/0 -ef /dev/null && test /proc/self/fd/1 -ef /dev/null && echo progress",
+        ].map(str::to_owned).to_vec();
+        let (applied, _) = maybe_apply_install(&opts, EngineSelection::PromptInstallPodman, &plan)?;
+        assert!(applied);
+        Ok(())
     }
 }

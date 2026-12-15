@@ -3,11 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::Shutdown;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use xsim_core::env::XsimPaths;
@@ -19,7 +19,11 @@ use xsim_simctl::execute::SimctlContext;
 
 use crate::CliOutcome;
 
-const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// Maximum request payload, excluding the newline delimiter.
+pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024;
+pub(crate) const REQUEST_TOO_LARGE: &str = "request line exceeds 64 KiB limit";
+/// Maximum time spent waiting for progress on a client socket.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +173,30 @@ pub fn run_rpc_stdio_interactive(
     }
 }
 
+pub(crate) enum RequestLine<'a> {
+    Eof,
+    TooLong,
+    Data(&'a [u8]),
+}
+
+/// Read at most one byte past the limit. On overflow the caller must end the
+/// stream so an unterminated request cannot block draining or become two calls.
+pub(crate) fn read_request_line<'a>(
+    reader: &mut impl BufRead,
+    buf: &'a mut Vec<u8>,
+) -> io::Result<RequestLine<'a>> {
+    buf.clear();
+    let mut bounded = reader.take(MAX_REQUEST_BYTES as u64 + 1);
+    if bounded.read_until(b'\n', buf)? == 0 {
+        return Ok(RequestLine::Eof);
+    }
+    let line = buf.strip_suffix(b"\n").unwrap_or(buf);
+    if line.len() > MAX_REQUEST_BYTES {
+        return Ok(RequestLine::TooLong);
+    }
+    Ok(RequestLine::Data(line))
+}
+
 /// Serve line-delimited JSON RPC (`protocol: 1` and `jsonrpc: "2.0"`) over `reader`/`writer`.
 ///
 /// # Errors
@@ -178,33 +206,24 @@ pub fn serve_rpc_stream<R: BufRead, W: Write>(
     mut writer: W,
     ctx: &SimctlContext,
 ) -> Result<(), String> {
-    let mut raw_buf = Vec::new();
+    let mut buf = Vec::with_capacity(MAX_REQUEST_BYTES + 1);
     loop {
-        raw_buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut raw_buf)
-            .map_err(|e| format!("rpc read failed: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = trim_ascii_bytes(&raw_buf);
-        if trimmed.is_empty() {
-            continue;
-        }
-        let resp_opt = if trimmed.len() > MAX_REQUEST_BYTES {
-            Some(v1_error(
-                &Value::Null,
-                -32600,
-                "request line exceeds 64 KiB limit",
-            ))
-        } else {
-            process_rpc_line(trimmed, ctx)
+        let line = match read_request_line(&mut reader, &mut buf)
+            .map_err(|e| format!("rpc read failed: {e}"))?
+        {
+            RequestLine::Eof => return Ok(()),
+            RequestLine::TooLong => {
+                let error = v1_error(&Value::Null, -32600, REQUEST_TOO_LARGE);
+                return write_capped_line(&mut writer, &error);
+            }
+            RequestLine::Data(line) => line.trim_ascii(),
         };
-        if let Some(resp) = resp_opt {
+        if !line.is_empty()
+            && let Some(resp) = process_rpc_line(line, ctx)
+        {
             write_capped_line(&mut writer, &resp)?;
         }
     }
-    Ok(())
 }
 
 /// Bind a `0600` Unix domain socket and serve line-delimited RPC requests.
@@ -215,25 +234,52 @@ pub fn serve_rpc_socket(path: &Path, once: bool, ctx: &SimctlContext) -> Result<
     prepare_socket_path(path)?;
     let listener =
         UnixListener::bind(path).map_err(|e| format!("bind rpc socket {}: {e}", path.display()))?;
+    let bound = socket_metadata(path).map_err(|e| format!("stat rpc socket: {e}"))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("chmod rpc socket {}: {e}", path.display()))?;
     for stream_res in listener.incoming() {
         let stream = stream_res.map_err(|e| format!("accept rpc socket: {e}"))?;
-        let reader_stream = stream
-            .try_clone()
-            .map_err(|e| format!("clone rpc socket: {e}"))?;
-        drop(serve_rpc_stream(
-            BufReader::new(reader_stream),
-            &stream,
-            ctx,
-        ));
-        drop(stream.shutdown(Shutdown::Both));
+        if let Err(err) = serve_client(&stream, ctx) {
+            writeln!(io::stderr().lock(), "rpc socket {}: {err}", path.display())
+                .map_err(|e| format!("write rpc diagnostic: {e}"))?;
+        }
         if once {
             break;
         }
     }
-    drop(fs::remove_file(path));
-    Ok(())
+    remove_socket(path, &bound)
+}
+
+fn serve_client(stream: &UnixStream, ctx: &SimctlContext) -> Result<(), String> {
+    stream
+        .set_read_timeout(Some(CLIENT_TIMEOUT))
+        .map_err(|e| format!("set read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(CLIENT_TIMEOUT))
+        .map_err(|e| format!("set write timeout: {e}"))?;
+    serve_rpc_stream(BufReader::new(stream), stream, ctx)
+}
+
+fn socket_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket() {
+        return Err(io::Error::other(format!(
+            "refusing to remove non-socket: {}",
+            path.display()
+        )));
+    }
+    Ok(meta)
+}
+
+fn remove_socket(path: &Path, expected: &fs::Metadata) -> Result<(), String> {
+    let current = socket_metadata(path).map_err(|e| format!("stat rpc socket: {e}"))?;
+    if (current.dev(), current.ino()) != (expected.dev(), expected.ino()) {
+        return Err(format!(
+            "refusing to remove replaced socket: {}",
+            path.display()
+        ));
+    }
+    fs::remove_file(path).map_err(|e| format!("remove rpc socket {}: {e}", path.display()))
 }
 
 fn prepare_socket_path(path: &Path) -> Result<(), String> {
@@ -243,14 +289,16 @@ fn prepare_socket_path(path: &Path) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|e| format!("create socket parent {}: {e}", parent.display()))?;
     }
-    if path.exists() {
-        if UnixStream::connect(path).is_ok() {
-            return Err(format!("rpc socket already active: {}", path.display()));
-        }
-        fs::remove_file(path)
-            .map_err(|e| format!("remove stale socket {}: {e}", path.display()))?;
+    let meta = match socket_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("check rpc socket {}: {err}", path.display())),
+    };
+    match UnixStream::connect(path) {
+        Ok(_) => Err(format!("rpc socket already active: {}", path.display())),
+        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => remove_socket(path, &meta),
+        Err(err) => Err(format!("connect rpc socket {}: {err}", path.display())),
     }
-    Ok(())
 }
 
 fn process_rpc_line(line: &[u8], ctx: &SimctlContext) -> Option<Value> {
@@ -271,14 +319,19 @@ fn process_rpc_line(line: &[u8], ctx: &SimctlContext) -> Option<Value> {
             "request must be a JSON object",
         ));
     };
-    let is_jsonrpc2 = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
     let has_id = obj.contains_key("id");
     let id = obj.get("id").cloned().unwrap_or(Value::Null);
-    if !is_jsonrpc2
-        && let Some(proto) = obj.get("protocol").and_then(Value::as_i64)
-        && proto != 1
+    let is_jsonrpc2 = obj.contains_key("jsonrpc");
+    if let Some(version) = obj.get("jsonrpc")
+        && version != "2.0"
     {
-        return Some(v1_error(
+        return Some(proto_error(true, &id, -32600, "jsonrpc must be '2.0'"));
+    }
+    if let Some(proto) = obj.get("protocol")
+        && proto.as_i64() != Some(1)
+    {
+        return Some(proto_error(
+            is_jsonrpc2,
             &id,
             -32600,
             &format!("unsupported rpc protocol: {proto}"),
@@ -367,45 +420,28 @@ fn write_capped_line<W: Write>(writer: &mut W, resp: &Value) -> Result<(), Strin
 
 fn parse_rpc_args(args: &[String]) -> Result<RpcMode, String> {
     let usage = "usage: xsim rpc [--stdio | --socket <path> [--once] | --list | --schema [method]]";
-    let mut idx = 0usize;
-    let mut socket_path: Option<PathBuf> = None;
-    let mut once = false;
-    while idx < args.len() {
-        let arg = args.get(idx).map_or_default(String::as_str);
-        match arg {
-            "--stdio" => {
-                idx += 1;
-            }
-            "--once" => {
-                once = true;
-                idx += 1;
-            }
-            "--list" if args.len() == 1 => return Ok(RpcMode::List),
-            "--schema" => {
-                if idx + 1 == args.len() {
-                    return Ok(RpcMode::Schema(None));
-                }
-                if idx + 2 == args.len()
-                    && let Some(method) = args.get(idx + 1)
-                {
-                    return Ok(RpcMode::Schema(Some(method.clone())));
-                }
-                return Err(usage.to_owned());
-            }
-            "--socket" => {
-                let Some(path) = args.get(idx + 1) else {
-                    return Err(usage.to_owned());
-                };
-                socket_path = Some(PathBuf::from(path));
-                idx += 2;
-            }
-            _ => return Err(usage.to_owned()),
+    let valid_value = |value: &str| !value.is_empty() && !value.starts_with('-');
+    let socket = |path: &str, once| {
+        if !valid_value(path) {
+            return Err(usage.to_owned());
         }
-    }
-    match socket_path {
-        Some(path) => Ok(RpcMode::Socket { path, once }),
-        None if !once => Ok(RpcMode::Stdio),
-        None => Err(usage.to_owned()),
+        Ok(RpcMode::Socket {
+            path: path.into(),
+            once,
+        })
+    };
+    match args {
+        [] => Ok(RpcMode::Stdio),
+        [flag] if flag == "--stdio" => Ok(RpcMode::Stdio),
+        [flag] if flag == "--list" => Ok(RpcMode::List),
+        [flag] if flag == "--schema" => Ok(RpcMode::Schema(None)),
+        [flag, method] if flag == "--schema" && valid_value(method) => {
+            Ok(RpcMode::Schema(Some(method.clone())))
+        }
+        [flag, path] if flag == "--socket" => socket(path, false),
+        [flag, path, once] if flag == "--socket" && once == "--once" => socket(path, true),
+        [once, flag, path] if flag == "--socket" && once == "--once" => socket(path, true),
+        _ => Err(usage.to_owned()),
     }
 }
 
@@ -419,15 +455,121 @@ fn ok_json(val: &Value) -> CliOutcome {
     }
 }
 
-fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
-    let start = bytes
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(bytes.len());
-    let rest = bytes.get(start..).unwrap_or_default();
-    let end = rest
-        .iter()
-        .rposition(|b| !b.is_ascii_whitespace())
-        .map_or(0, |i| i + 1);
-    rest.get(..end).unwrap_or_default()
+#[cfg(test)]
+mod tests {
+    use super::{
+        BufReader, CLIENT_TIMEOUT, MAX_REQUEST_BYTES, PathBuf, Read, RequestLine, RpcMode,
+        UnixListener, UnixStream, Value, fs, io, json, parse_rpc_args, prepare_socket_path,
+        process_rpc_line, read_request_line, serve_client, serve_rpc_stream,
+    };
+    use crate::tests::stream_context;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn oversized_rpc_request_stops_at_first_excess_byte() -> Result<(), String> {
+        let size = 100 * 1024 * 1024;
+        let mut input = BufReader::new(io::repeat(b' ')).take(size);
+        let mut output = Vec::new();
+        serve_rpc_stream(&mut input, &mut output, &stream_context())?;
+        assert_eq!(size - input.limit(), MAX_REQUEST_BYTES as u64 + 1);
+        let error: Value = serde_json::from_slice(&output).map_err(|e| e.to_string())?;
+        assert_eq!(error.pointer("/error/code"), Some(&json!(-32600)));
+        Ok(())
+    }
+
+    #[test]
+    fn exact_limit_allows_delimiter_or_eof() -> io::Result<()> {
+        let mut bytes = vec![b'x'; MAX_REQUEST_BYTES];
+        let mut buf = Vec::new();
+        for _ in 0..2 {
+            let mut input = bytes.as_slice();
+            assert!(matches!(read_request_line(&mut input, &mut buf)?,
+                RequestLine::Data(data) if data.len() == MAX_REQUEST_BYTES));
+            assert!(matches!(
+                read_request_line(&mut input, &mut buf)?,
+                RequestLine::Eof
+            ));
+            bytes.push(b'\n');
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rpc_modes_are_exclusive_and_socket_paths_are_required() {
+        for args in [
+            &["--stdio", "--socket", "rpc.sock"][..],
+            &["--socket", "rpc.sock", "--stdio"],
+            &["--stdio", "--schema"],
+            &["--schema", "--stdio"],
+            &["--once", "--schema"],
+            &["--socket", "--once"],
+            &["--socket", "-h"],
+            &["--socket", ""],
+            &["--socket"],
+            &["--once"],
+        ] {
+            let args: Vec<_> = args.iter().copied().map(str::to_owned).collect();
+            assert!(parse_rpc_args(&args).is_err(), "{args:?}");
+        }
+        for args in [
+            ["--socket", "rpc.sock", "--once"],
+            ["--once", "--socket", "rpc.sock"],
+        ] {
+            assert_eq!(
+                parse_rpc_args(&args.map(str::to_owned)),
+                Ok(RpcMode::Socket {
+                    path: "rpc.sock".into(),
+                    once: true,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_version_fields_do_not_fall_back_to_rpc_v1() {
+        for line in [
+            r#"{"jsonrpc":"1.0","id":7,"method":"rpc.ping"}"#,
+            r#"{"jsonrpc":null,"id":7,"method":"rpc.ping"}"#,
+            r#"{"protocol":"1","id":7,"method":"rpc.ping"}"#,
+            r#"{"jsonrpc":"2.0","protocol":false,"id":7,"method":"rpc.ping"}"#,
+        ] {
+            let response =
+                process_rpc_line(line.as_bytes(), &stream_context()).unwrap_or(Value::Null);
+            assert_eq!(response.pointer("/error/code"), Some(&json!(-32600)));
+            assert_eq!(response.get("id"), Some(&json!(7)));
+        }
+    }
+
+    #[test]
+    fn socket_preparation_preserves_non_sockets_and_active_listeners() -> io::Result<()> {
+        let root = PathBuf::from(format!("/tmp/xsim-rpc-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let file = root.join("file");
+        let link = root.join("link");
+        fs::write(&file, "keep")?;
+        symlink("missing", &link)?;
+        for path in [&root, &file, &link] {
+            assert!(prepare_socket_path(path).is_err_and(|err| err.contains("non-socket")));
+        }
+        assert_eq!(fs::read_to_string(&file)?, "keep");
+        assert_eq!(fs::read_link(&link)?, PathBuf::from("missing"));
+
+        let socket = root.join("rpc.sock");
+        let listener = UnixListener::bind(&socket)?;
+        assert!(prepare_socket_path(&socket).is_err_and(|err| err.contains("active")));
+        drop(listener);
+        prepare_socket_path(&socket).map_err(io::Error::other)?;
+        assert!(!socket.try_exists()?);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn socket_client_sets_both_timeouts() -> io::Result<()> {
+        let (client, server) = UnixStream::pair()?;
+        drop(client);
+        serve_client(&server, &stream_context()).map_err(io::Error::other)?;
+        assert_eq!(server.read_timeout()?, Some(CLIENT_TIMEOUT));
+        assert_eq!(server.write_timeout()?, Some(CLIENT_TIMEOUT));
+        Ok(())
+    }
 }
