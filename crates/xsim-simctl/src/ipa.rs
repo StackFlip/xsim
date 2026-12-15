@@ -115,7 +115,7 @@ impl Drop for PreparedInstallApp {
     }
 }
 
-/// Inspect a raw bundle or extract one archive, staging only necessary changes.
+/// Inspect a raw bundle, Xcode archive or compressed archive, staging only necessary changes.
 ///
 /// # Errors
 /// Rejects unsafe archives, incompatible binaries and malformed signing inputs.
@@ -128,6 +128,8 @@ pub fn prepare_install_app(path: &Path, arch: TargetArch) -> io::Result<Prepared
         let root = prepared.create_scratch()?;
         extract_archive(path, root)?;
         prepared.app = find_app(root)?;
+    } else if path.extension().is_some_and(|ext| ext == "xcarchive") {
+        prepared.app = xcarchive_app(path)?;
     } else if !path.is_dir() || path.extension().is_none_or(|ext| ext != "app") {
         return Err(invalid(format!(
             "invalid .app or archive path: {}",
@@ -161,6 +163,53 @@ pub fn prepare_install_app(path: &Path, arch: TargetArch) -> io::Result<Prepared
         fs::set_permissions(dest, fs::Permissions::from_mode(mode))?;
     }
     Ok(prepared)
+}
+
+fn archive_member(root: &Path, path: &Path) -> io::Result<PathBuf> {
+    let resolved = path.canonicalize().map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("resolve .xcarchive path {}: {err}", path.display()),
+        )
+    })?;
+    if !resolved.starts_with(root) {
+        return Err(invalid(format!(
+            "symlink escapes .xcarchive: {}",
+            path.display()
+        )));
+    }
+    Ok(resolved)
+}
+
+fn xcarchive_app(path: &Path) -> io::Result<PathBuf> {
+    // Strip trailing separators so a symlink cannot define its own containment root.
+    let path = path.components().as_path();
+    if path.symlink_metadata()?.is_symlink() {
+        return Err(invalid(".xcarchive root must not be a symlink"));
+    }
+    let root = path.canonicalize()?;
+    let products = archive_member(&root, &root.join("Products"))?;
+    let applications = archive_member(&root, &products.join("Applications"))?;
+    let entries = fs::read_dir(applications).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("read .xcarchive Products/Applications: {err}"),
+        )
+    })?;
+    let mut app = None;
+    for entry in entries {
+        let candidate = entry?.path();
+        if candidate.extension().is_none_or(|ext| ext != "app") {
+            continue;
+        }
+        let resolved = archive_member(&root, &candidate)?;
+        if resolved.metadata()?.is_dir() && app.replace(resolved).is_some() {
+            return Err(invalid(
+                ".xcarchive Products/Applications contains multiple .app bundles",
+            ));
+        }
+    }
+    app.ok_or_else(|| invalid(".xcarchive Products/Applications contains no .app bundle"))
 }
 
 fn bundle_entries(root: &Path) -> io::Result<Vec<PathBuf>> {

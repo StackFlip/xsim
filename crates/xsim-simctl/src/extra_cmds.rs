@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use xsim_runtime::manifest::SpawnEnv;
 
-use crate::dev_ops::{invoke_appctl, nonce_tag, stage_log_file};
+use crate::dev_ops::{BootedSession, invoke_appctl, nonce_tag, stage_log_file};
 use crate::execute::{
-    LoadedState, SimctlContext, SimctlOutcome, active_state_label, appctl_darwin_path,
-    find_device_runtime, json_outcome, load_reconciled_state, resolve_device_and_session,
+    LoadedState, SimctlContext, SimctlOutcome, active_state_label, find_device_runtime,
+    json_outcome, load_reconciled_state, resolve_device_and_session,
 };
 use crate::session::{SessionState, ensure_device_dir, remove_dir_tree};
 use crate::store::{
@@ -514,23 +514,41 @@ pub(crate) fn exec_keychain(
         Ok(tuple) => tuple,
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
+    match (state, record) {
+        (SessionState::Booted, Some(rec)) => {
+            exec_keychain_resolved(ctx, &BootedSession::new(&device, &rec, &runtimes), action)
+        }
+        (SessionState::Booted, None) => SimctlOutcome::err(
+            crate::EXIT_UNSUPPORTED,
+            "simctl keychain: in-guest appctl bridge is unavailable",
+        ),
+        (SessionState::Standby, _) => {
+            SimctlOutcome::err(EXIT_INVALID_STATE, "simctl keychain: device is in standby")
+        }
+        (SessionState::Dead, _) => apply_keychain(ctx, &device, action, None),
+    }
+}
+
+pub(crate) fn exec_keychain_resolved(
+    ctx: &SimctlContext,
+    session: &BootedSession<'_>,
+    action: &KeychainAction,
+) -> SimctlOutcome {
+    match session.appctl("keychain") {
+        Ok(bridge) => apply_keychain(ctx, session.device, action, Some((session.record, &bridge))),
+        Err(err) => err,
+    }
+}
+
+fn apply_keychain(
+    ctx: &SimctlContext,
+    device: &StoredDevice,
+    action: &KeychainAction,
+    live: Option<(&SessionRecord, &str)>,
+) -> SimctlOutcome {
     let dir = device_layout(&ctx.paths, &device.udid)
         .data_dir
         .join("Library/Keychains");
-    let appctl = appctl_darwin_path(find_device_runtime(&runtimes, &device));
-    let live = match (state, record.as_ref(), appctl.as_deref()) {
-        (SessionState::Booted, Some(rec), Some(bridge)) => Some((rec, bridge)),
-        (SessionState::Booted, _, _) => {
-            return SimctlOutcome::err(
-                crate::EXIT_UNSUPPORTED,
-                "simctl keychain: in-guest appctl bridge is unavailable",
-            );
-        }
-        (SessionState::Standby, _, _) => {
-            return SimctlOutcome::err(EXIT_INVALID_STATE, "simctl keychain: device is in standby");
-        }
-        (SessionState::Dead, _, _) => None,
-    };
     match action {
         KeychainAction::Reset => {
             if let Some((rec, bridge)) = live {

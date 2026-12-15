@@ -331,9 +331,9 @@ impl LeaseGuard {
         Ok((self.lease.clone(), cloned))
     }
 
-    pub(crate) fn disarm(&mut self) -> DeviceLease {
-        self.disarmed = true;
-        self.lease.clone()
+    #[cfg(test)]
+    pub(crate) fn duplicate_lock(&self) -> io::Result<File> {
+        self.lock_file.try_clone()
     }
 }
 
@@ -347,10 +347,10 @@ impl Drop for LeaseGuard {
             policy: self.policy,
             synthetic_meminfo: None,
         };
-        drop(sup.release_lease_by_id(&self.lease.udid, &self.lease.lease_id));
-        // Explicitly release advisory flock so a concurrent fork()->execve() in another
-        // thread cannot briefly retain the open file description lock after Drop closes the FD.
-        unlock_best_effort(&self.lock_file);
+        drop(sup.with_fleet_lock(|| sup.release_lease_locked(self)));
+        if !self.disarmed {
+            unlock_best_effort(&self.lock_file);
+        }
     }
 }
 
@@ -466,13 +466,8 @@ impl FleetSupervisor {
     /// # Errors
     /// Returns an error string if releasing or updating `admission.json` fails.
     pub fn release_lease(&self, mut guard: LeaseGuard) -> Result<DeviceLease, String> {
-        let lease = guard.lease.clone();
-        guard.disarmed = true;
-        let res = self
-            .with_fleet_lock(|| self.release_lease_by_id_unlocked(&lease.udid, &lease.lease_id));
-        unlock_best_effort(&guard.lock_file);
-        res?;
-        Ok(lease)
+        self.with_fleet_lock(|| self.release_lease_locked(&mut guard))?;
+        Ok(guard.lease.clone())
     }
 
     /// Transfer an acquired device lease to a long-lived detached daemon PID (`xsim-serve`)
@@ -560,11 +555,18 @@ impl FleetSupervisor {
         self.acquire_locked(req, now_ms)
     }
 
-    pub(crate) fn release_lease_by_id_unlocked(
-        &self,
-        udid: &str,
-        lease_id: &str,
-    ) -> Result<(), String> {
+    // Release the device before publishing availability by unlocking fleet.lock.
+    // Closing the guard alone can leave a forked child holding the flock until exec.
+    pub(crate) fn release_lease_locked(&self, guard: &mut LeaseGuard) -> Result<(), String> {
+        guard.disarmed = true;
+        let lease = &guard.lease;
+        let cleanup = self.release_lease_by_id_unlocked(&lease.udid, &lease.lease_id);
+        let unlock = flock(&guard.lock_file, FlockOperation::Unlock)
+            .map_err(|e| format!("unlock lease for {} failed: {e}", lease.udid));
+        cleanup.and(unlock)
+    }
+
+    fn release_lease_by_id_unlocked(&self, udid: &str, lease_id: &str) -> Result<(), String> {
         let json_path = self.lease_json_path(udid);
         if json_path.exists() {
             let current: DeviceLease = read_json_file(&json_path)?;
@@ -763,10 +765,6 @@ impl FleetSupervisor {
             ));
         }
         Ok(())
-    }
-
-    fn release_lease_by_id(&self, udid: &str, lease_id: &str) -> Result<(), String> {
-        self.with_fleet_lock(|| self.release_lease_by_id_unlocked(udid, lease_id))
     }
 
     fn sweep_locked(&self, now_ms: u64) -> Result<Vec<String>, String> {

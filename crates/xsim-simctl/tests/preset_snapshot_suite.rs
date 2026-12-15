@@ -17,7 +17,7 @@ use xsim_simctl::execute::{SimctlContext, SimctlOutcome, execute_simctl};
 use xsim_simctl::store::{
     DeviceSet, SessionRecord, StoredDevice, device_layout, save_device_set, save_session_record,
 };
-use xsim_simctl::{EXIT_INVALID_STATE, parse_simctl_args};
+use xsim_simctl::{EXIT_INVALID_STATE, EXIT_UNSUPPORTED, parse_simctl_args};
 
 const ID: &str = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
 const APP: &str = "Containers/Bundle/Application/UUID/Sample.app";
@@ -301,6 +301,83 @@ fn live_fixture(root: &Path, ctx: &SimctlContext) {
     save_session_record(&ctx.paths, &rec).unwrap();
 }
 
+fn appctl_calls(log: &Path) -> Vec<String> {
+    fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once("/xsim-appctl "))
+        .map(|(_, args)| args.split_once(" -- ").unwrap().0.to_owned())
+        .collect()
+}
+
+fn check_missing_bridge(ctx: &SimctlContext) {
+    let bridge = ctx.paths.runtimes_dir.join("ios/bridges/xsim-appctl");
+    fs::remove_file(&bridge).unwrap();
+    for (preset, standalone, label) in [
+        ("preset Phone --json", "keychain Phone reset", "keychain"),
+        (
+            "preset Phone --no-reset-keychain",
+            "ui Phone locale en_US",
+            "ui",
+        ),
+    ] {
+        let failed = run(ctx, preset);
+        assert_eq!(failed, run(ctx, standalone));
+        assert_eq!(failed.exit_code, EXIT_UNSUPPORTED);
+        assert_eq!(failed.stdout, "");
+        assert_eq!(
+            failed.stderr,
+            format!("simctl {label}: in-guest appctl bridge is unavailable\n")
+        );
+    }
+    let data = device_layout(&ctx.paths, ID).data_dir;
+    assert!(
+        !data
+            .join("Library/Preferences/.GlobalPreferences.plist")
+            .exists()
+    );
+    fs::write(bridge, "").unwrap();
+}
+
+fn check_preset_parity(ctx: &SimctlContext, root: &Path) {
+    let calls = root.join("calls");
+    let inspections = root.join("inspections");
+    fs::write(&calls, "").unwrap();
+    fs::write(&inspections, "").unwrap();
+    let text = ok(
+        ctx,
+        "preset Phone --reset-privacy all --reset-privacy camera \
+        --grant camera:dev.test.Sample --grant camera:dev.test.Sample",
+    );
+    assert_eq!(
+        text,
+        format!("Applied ci-default to {ID} (en_US, UTC, light, large)\n")
+    );
+    // One inspection to resolve the session and one for the timezone command.
+    assert_eq!(fs::read_to_string(inspections).unwrap().lines().count(), 2);
+    let preset = appctl_calls(&calls);
+    fs::write(&calls, "").unwrap();
+    let standalone = [
+        "keychain Phone reset",
+        "ui Phone locale en_US",
+        "ui Phone appearance light",
+        "ui Phone content_size large",
+        "status_bar Phone override --time 9:41 --wifiMode active --cellularMode active \
+         --batteryState charged --wifiBars 3 --cellularBars 4 --batteryLevel 100",
+        "location Phone clear",
+        "privacy Phone reset all",
+        "privacy Phone reset camera",
+        "privacy Phone grant camera dev.test.Sample",
+        "privacy Phone grant camera dev.test.Sample",
+    ];
+    for line in standalone {
+        assert_eq!(ok(ctx, line), "");
+    }
+    assert_eq!(preset.len(), standalone.len());
+    assert_eq!(preset, appctl_calls(&calls));
+    fs::write(calls, "").unwrap();
+}
+
 fn check_presets(ctx: &SimctlContext, root: &Path) {
     let log = root.join("calls");
     let clean = json_ok(ctx, "preset apply Phone ci-clean --json");
@@ -314,8 +391,15 @@ fn check_presets(ctx: &SimctlContext, root: &Path) {
     assert_eq!(direct_clean["appearance"], "light");
     fs::write(&log, "").unwrap();
     let default = json_ok(ctx, "preset booted --json");
-    assert_eq!(default["appearance"], "light");
-    assert_eq!(default["status_bar_time"], "9:41");
+    assert_eq!(
+        default,
+        json!({
+            "ok":true, "udid":ID, "preset":"ci-default", "locale":"en_US",
+            "timezone":"UTC", "appearance":"light", "content_size":"large",
+            "status_bar_time":"9:41", "location":"clear", "reset_keychain":true,
+            "reset_privacy":[], "grants":[]
+        })
+    );
     let calls = fs::read_to_string(&log).unwrap();
     let mut tail = calls.as_str();
     for expected in [
@@ -340,6 +424,11 @@ fn check_presets(ctx: &SimctlContext, root: &Path) {
             .unwrap_or_else(|| panic!("missing {expected}: {calls}"))
             .1;
     }
+    check_dark_and_failed_presets(ctx, root);
+}
+
+fn check_dark_and_failed_presets(ctx: &SimctlContext, root: &Path) {
+    let log = root.join("calls");
     fs::write(&log, "").unwrap();
     let dark = json_ok(
         ctx,
@@ -367,6 +456,7 @@ fn check_presets(ctx: &SimctlContext, root: &Path) {
     fs::write(&log, "").unwrap();
     fs::write(root.join("fail"), "").unwrap();
     let failed = run(ctx, "preset Phone --json");
+    assert_eq!(failed, run(ctx, "ui Phone appearance light"));
     assert_eq!(failed.exit_code, 17);
     assert_eq!(failed.stdout, "");
     assert!(!fs::read_to_string(log).unwrap().contains("location-clear"));
@@ -426,7 +516,8 @@ fn mock_engine_and_input() {
 set -eu
 cd "$XSIM_H2_MOCK_DIR"
 case "$1" in
-    inspect) if test -f paused; then echo 'true|true'; else echo 'true|false'; fi ;;
+    inspect) echo inspect >> inspections
+             if test -f paused; then echo 'true|true'; else echo 'true|false'; fi ;;
     exec) echo "$*" >> calls
           case "$*" in *ui-appearance*) if test -f fail; then exit 17; fi ;; esac ;;
     unshare) echo "$*" >> clones
@@ -453,21 +544,35 @@ esac
     live_fixture(root, &ctx);
     let server = mock_serve(root);
     check_inputs(&ctx, root);
+    check_missing_bridge(&ctx);
+    check_preset_parity(&ctx, root);
     check_presets(&ctx, root);
+    check_active_state_errors(&ctx, root);
+    drop(std::os::unix::net::UnixStream::connect(root.join("serve.sock")).unwrap());
+    server.join().unwrap();
+}
+
+fn check_active_state_errors(ctx: &SimctlContext, root: &Path) {
     for paused in [false, true] {
         if paused {
             fs::write(root.join("paused"), "").unwrap();
-            assert_eq!(run(&ctx, "preset Phone").exit_code, EXIT_INVALID_STATE);
+            assert_eq!(run(ctx, "preset Phone").exit_code, EXIT_INVALID_STATE);
+            assert_eq!(
+                run(ctx, "ui Phone locale").stderr,
+                "simctl ui locale: session unavailable\n"
+            );
+            assert_eq!(
+                run(ctx, "keychain Phone reset").stderr,
+                "simctl keychain: device is in standby\n"
+            );
         }
         for action in ["save", "restore"] {
             assert_eq!(
-                run(&ctx, &format!("snapshot {action} Phone name")).exit_code,
+                run(ctx, &format!("snapshot {action} Phone name")).exit_code,
                 EXIT_INVALID_STATE
             );
         }
     }
-    drop(std::os::unix::net::UnixStream::connect(root.join("serve.sock")).unwrap());
-    server.join().unwrap();
 }
 
 #[test]

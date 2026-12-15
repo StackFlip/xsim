@@ -287,11 +287,7 @@ impl StandbyPool {
                 .acquire_lease_unlocked(&lease_req, now_unix_ms())?;
             if let Some(cg) = &candidate.cgroup_dir {
                 if let Err(err) = set_cgroup_freeze(cg, false) {
-                    let detached = guard.disarm();
-                    drop(
-                        self.supervisor
-                            .release_lease_by_id_unlocked(&detached.udid, &detached.lease_id),
-                    );
+                    drop(self.supervisor.release_lease_locked(&mut guard));
                     return Err(err);
                 }
                 candidate.frozen = false;
@@ -302,11 +298,7 @@ impl StandbyPool {
             if let Err(err) =
                 write_json_atomic(&self.slot_path(&key, &candidate.slot_id), &candidate)
             {
-                let detached = guard.disarm();
-                drop(
-                    self.supervisor
-                        .release_lease_by_id_unlocked(&detached.udid, &detached.lease_id),
-                );
+                drop(self.supervisor.release_lease_locked(&mut guard));
                 return Err(err);
             }
             Ok(PoolCheckout {
@@ -340,11 +332,9 @@ impl StandbyPool {
             checkout.slot.template_data_dir.as_deref(),
         )?;
 
-        let lease_detached = checkout.guard.disarm();
         let mut slot = checkout.slot;
         self.supervisor.with_fleet_lock(|| {
-            self.supervisor
-                .release_lease_by_id_unlocked(&lease_detached.udid, &lease_detached.lease_id)?;
+            self.supervisor.release_lease_locked(&mut checkout.guard)?;
             finalize_returned_slot(&mut slot, policy, healthy)?;
             write_json_atomic(&self.slot_path(&slot.pool_key, &slot.slot_id), &slot)
         })?;
@@ -516,6 +506,7 @@ fn set_cgroup_freeze(cgroup_dir: &Path, freeze: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::jetsam::MemInfoSnapshot;
@@ -524,10 +515,13 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        PathBuf::from(format!("/tmp/xsim-pool-{tag}-{nanos}"))
+        PathBuf::from(format!("/tmp/xsim-pool-{tag}-{pid}-{seq}-{nanos}"))
     }
 
     fn pool_supervisor(state: &Path) -> FleetSupervisor {
@@ -708,6 +702,8 @@ mod tests {
         let mut req1 = CheckoutRequest::new("ios", "iphone", "h1", LeaseOwnerKind::Xctest);
         req1.reset_policy = ResetPolicy::Warm;
         let co1 = pool.checkout(&req1).unwrap();
+        // Model the open file description inherited between fork and exec.
+        let inherited = co1.guard.duplicate_lock().unwrap();
         let ret_fail = pool.return_slot(co1, None, false).unwrap();
         assert_eq!(ret_fail.slot.state, StandbySlotState::Faulted);
         assert_eq!(ret_fail.slot.consecutive_failures, 1);
@@ -721,6 +717,7 @@ mod tests {
                 LeaseOwnerKind::Xctest,
             ))
             .unwrap();
+        drop(inherited);
         let ret_cold = pool
             .return_slot(co2, Some(ResetPolicy::Cold), true)
             .unwrap();

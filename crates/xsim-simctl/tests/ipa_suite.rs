@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -265,6 +265,83 @@ fn retags_ipa_and_refreshes_signed_and_unsigned_images_on_both_cpus() {
         drop(prepared);
         assert!(!staged.exists());
         assert_eq!(fs::read(archive).unwrap(), original);
+    }
+}
+
+#[test]
+fn xcarchive_stages_only_the_top_level_app_on_both_cpus() {
+    for (arch, cpu) in [(TargetArch::Arm64, ARM), (TargetArch::X86_64, X86)] {
+        let fixture = Fixture::new();
+        let archive = fixture.0.join("Sample.xcarchive");
+        let apps = archive.join("Products/Applications");
+        fs::create_dir_all(apps.join("Support/Other.app")).unwrap();
+        fs::create_dir_all(archive.join("Other.app")).unwrap();
+        let image = macho(cpu, 2, true);
+        let app = apps.join("Sample.app");
+        fs::rename(fixture.app(&image, "iPhoneOS"), &app).unwrap();
+        let prepared = prepare_install_app(&archive, arch).unwrap();
+        verify_plist(prepared.app_path());
+        verify_signature(&fs::read(prepared.app_path().join("Sample")).unwrap(), cpu);
+        assert_eq!(fs::read(app.join("Sample")).unwrap(), image);
+        drop(prepared);
+        let simulator = fixture.app(&macho(cpu, 7, true), "iPhoneSimulator");
+        fs::remove_dir_all(&app).unwrap();
+        fs::rename(simulator, &app).unwrap();
+        let prepared = prepare_install_app(&archive, arch).unwrap();
+        assert_eq!(prepared.app_path(), app.canonicalize().unwrap());
+    }
+}
+
+fn reject_xcarchive(archive: &Path, message: &str) {
+    let err = prepare_install_app(archive, TargetArch::Arm64)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(message), "{err}");
+}
+
+#[test]
+fn xcarchive_requires_applications_and_exactly_one_app_directory() {
+    let fixture = Fixture::new();
+    let archive = fixture.0.join("Sample.xcarchive");
+    let apps = archive.join("Products/Applications");
+    fs::create_dir(&archive).unwrap();
+    reject_xcarchive(&archive, "Products");
+    fs::create_dir(archive.join("Products")).unwrap();
+    reject_xcarchive(&archive, "Products/Applications");
+    fs::create_dir_all(apps.join("Support/Nested.app")).unwrap();
+    fs::write(apps.join("File.app"), "").unwrap();
+    reject_xcarchive(&archive, "no .app");
+    fs::create_dir(apps.join("First.app")).unwrap();
+    fs::create_dir(apps.join("Second.app")).unwrap();
+    reject_xcarchive(&archive, "multiple .app");
+}
+
+#[test]
+fn xcarchive_rejects_escaping_symlinks_at_every_level() {
+    for component in [
+        "",
+        "Products",
+        "Products/Applications",
+        "Products/Applications/Sample.app",
+    ] {
+        let fixture = Fixture::new();
+        let archive = fixture.0.join("Sample.xcarchive");
+        let apps = archive.join("Products/Applications");
+        fs::create_dir_all(&apps).unwrap();
+        fs::rename(
+            fixture.app(&macho(ARM, 7, true), "iPhoneSimulator"),
+            apps.join("Sample.app"),
+        )
+        .unwrap();
+        let link = if component.is_empty() {
+            archive.clone()
+        } else {
+            archive.join(component)
+        };
+        let outside = fixture.0.join("Sample.xcarchive-outside");
+        fs::rename(&link, &outside).unwrap();
+        symlink(outside, link).unwrap();
+        reject_xcarchive(&archive.join(""), "symlink");
     }
 }
 

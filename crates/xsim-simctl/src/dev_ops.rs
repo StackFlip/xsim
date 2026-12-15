@@ -8,7 +8,7 @@ use std::process;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use xsim_runtime::CONTAINER_SESSION_MOUNT;
+use xsim_runtime::{CONTAINER_SESSION_MOUNT, DiscoveredRuntime};
 
 use crate::execute::{
     SimctlContext, SimctlOutcome, appctl_darwin_path, appctl_failure_outcome, find_device_runtime,
@@ -23,7 +23,7 @@ use crate::session::{
     ServeHealth, SessionState, probe_serve_health_with_frame_stats, spawn_in_device_with_env,
     unix_http_post,
 };
-use crate::store::{SessionRecord, device_layout};
+use crate::store::{SessionRecord, StoredDevice, device_layout};
 use crate::{EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE};
 
 const LOG_STREAM_DEFAULT_SECS: u64 = 5;
@@ -106,12 +106,16 @@ enum UiRequest<'a> {
     Input(&'a serde_json::Value),
 }
 
+fn rotation_args(orientation: UiOrientation) -> Vec<String> {
+    vec!["rotate".to_owned(), orientation.as_str().to_owned()]
+}
+
 fn ui_request(action: &UiAction) -> UiRequest<'_> {
     UiRequest::Appctl(match action {
         UiAction::Input(payload) => return UiRequest::Input(payload),
         UiAction::Appearance(None) => vec!["ui-appearance".to_owned(), "get".to_owned()],
         UiAction::Appearance(Some(a)) => vec!["ui-appearance".to_owned(), a.as_str().to_owned()],
-        UiAction::Orientation(o) => vec!["rotate".to_owned(), o.as_str().to_owned()],
+        UiAction::Orientation(o) => rotation_args(*o),
         UiAction::Keyboard(mode) => vec!["ui-keyboard".to_owned(), mode.as_str().to_owned()],
         UiAction::MemoryWarning => vec!["ui-memory-warning".to_owned()],
         UiAction::Locale(id) => vec![
@@ -172,23 +176,70 @@ fn post_input(path: &Path, payload: &serde_json::Value) -> Result<(), String> {
     ))
 }
 
-pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: &UiAction) -> SimctlOutcome {
-    let args = match ui_request(action) {
-        UiRequest::Appctl(args) => args,
-        UiRequest::Input(payload) => {
-            let (_, record, _) = match resolve_booted_session(ctx, selector) {
-                Ok(session) => session,
-                Err(err) => return err,
-            };
-            return match post_input(&record.socket_dir.join("serve.sock"), payload) {
-                Ok(()) => SimctlOutcome::ok_text(String::new()),
-                Err(err) => SimctlOutcome::err(1, err),
-            };
+pub(crate) struct BootedSession<'a> {
+    pub(crate) device: &'a StoredDevice,
+    pub(crate) record: &'a SessionRecord,
+    runtime: Option<&'a DiscoveredRuntime>,
+}
+
+impl<'a> BootedSession<'a> {
+    pub(crate) fn new(
+        device: &'a StoredDevice,
+        record: &'a SessionRecord,
+        runtimes: &'a [DiscoveredRuntime],
+    ) -> Self {
+        Self {
+            device,
+            record,
+            runtime: find_device_runtime(runtimes, device),
         }
-    };
+    }
+
+    pub(crate) fn appctl(&self, label: &str) -> Result<String, SimctlOutcome> {
+        appctl_darwin_path(self.runtime).ok_or_else(|| {
+            SimctlOutcome::err(
+                EXIT_UNSUPPORTED,
+                format!("simctl {label}: in-guest appctl bridge is unavailable"),
+            )
+        })
+    }
+
+    fn run(&self, label: &str, args: &[String]) -> Result<String, SimctlOutcome> {
+        invoke_appctl(self.record, &self.appctl(label)?, label, args)
+    }
+}
+
+fn with_booted_session(
+    ctx: &SimctlContext,
+    selector: &str,
+    op: impl FnOnce(&BootedSession<'_>) -> SimctlOutcome,
+) -> SimctlOutcome {
+    match resolve_booted_session(ctx, selector) {
+        Ok((dev, record, runtimes)) => op(&BootedSession::new(&dev, &record, &runtimes)),
+        Err(err) => err,
+    }
+}
+
+pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: &UiAction) -> SimctlOutcome {
     if let UiAction::Locale(id) = action {
-        return exec_locale(ctx, selector, id.as_deref(), &args)
-            .map_or_else(|err| err, SimctlOutcome::ok_text);
+        let (dev, record, state, runtimes) = match resolve_device_and_session(ctx, selector) {
+            Ok(session) => session,
+            Err((code, msg)) => return SimctlOutcome::err(code, msg),
+        };
+        return match (state, record) {
+            (SessionState::Dead, _) => {
+                let data = device_layout(&ctx.paths, &dev.udid).data_dir;
+                let result = match id {
+                    Some(locale) => write_locale(&data, locale).map(|()| String::new()),
+                    None => saved_locale(&data),
+                };
+                result.map_or_else(|err| err, SimctlOutcome::ok_text)
+            }
+            (SessionState::Booted, Some(rec)) => {
+                exec_ui_resolved(ctx, &BootedSession::new(&dev, &rec, &runtimes), action)
+            }
+            _ => SimctlOutcome::err(EXIT_INVALID_STATE, "simctl ui locale: session unavailable"),
+        };
     }
     let before_health = if matches!(action, UiAction::Orientation(_)) {
         resolve_booted_session(ctx, selector)
@@ -199,33 +250,66 @@ pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: &UiAction) ->
     } else {
         None
     };
-    let (stdout, record) = match run_appctl(ctx, selector, "ui", &args) {
-        Ok(result) => result,
-        Err(out) => return out,
-    };
-    match action {
-        UiAction::Appearance(None)
-        | UiAction::ContentSize(None)
-        | UiAction::IncreaseContrast(None)
-        | UiAction::Keyboard(UiKeyboardMode::Get | UiKeyboardMode::Toggle) => {
-            SimctlOutcome::ok_text(stdout)
-        }
-        UiAction::Orientation(orientation) => {
-            let serve_sock = record.socket_dir.join("serve.sock");
+    with_booted_session(ctx, selector, |session| {
+        let out = exec_ui_resolved(ctx, session, action);
+        if let UiAction::Orientation(orientation) = action
+            && out.exit_code == 0
+        {
+            let serve_sock = session.record.socket_dir.join("serve.sock");
             settle_or_recover_orientation(
                 ctx,
                 selector,
                 &serve_sock,
                 before_health.as_ref(),
                 *orientation,
-                &args,
+                &rotation_args(*orientation),
             );
             drop(unix_http_post(
                 &serve_sock,
                 "/control/orientation?state_only=1",
                 orientation.as_str().as_bytes(),
             ));
-            SimctlOutcome::ok_text(String::new())
+        }
+        out
+    })
+}
+
+pub(crate) fn exec_ui_resolved(
+    ctx: &SimctlContext,
+    session: &BootedSession<'_>,
+    action: &UiAction,
+) -> SimctlOutcome {
+    let record = session.record;
+    let args = match ui_request(action) {
+        UiRequest::Appctl(args) => args,
+        UiRequest::Input(payload) => {
+            return match post_input(&record.socket_dir.join("serve.sock"), payload) {
+                Ok(()) => SimctlOutcome::ok_text(String::new()),
+                Err(err) => SimctlOutcome::err(1, err),
+            };
+        }
+    };
+    let appctl = match session.appctl("ui") {
+        Ok(path) => path,
+        Err(err) => return err,
+    };
+    if let UiAction::Locale(Some(id)) = action {
+        let data = device_layout(&ctx.paths, &session.device.udid).data_dir;
+        if let Err(err) = write_locale(&data, id) {
+            return err;
+        }
+    }
+    let stdout = match invoke_appctl(record, &appctl, "ui", &args) {
+        Ok(stdout) => stdout,
+        Err(out) => return out,
+    };
+    match action {
+        UiAction::Appearance(None)
+        | UiAction::Locale(None)
+        | UiAction::ContentSize(None)
+        | UiAction::IncreaseContrast(None)
+        | UiAction::Keyboard(UiKeyboardMode::Get | UiKeyboardMode::Toggle) => {
+            SimctlOutcome::ok_text(stdout)
         }
         _ => SimctlOutcome::ok_text(String::new()),
     }
@@ -491,47 +575,6 @@ pub(crate) fn write_locale(data: &Path, id: &str) -> Result<(), SimctlOutcome> {
     Ok(())
 }
 
-fn exec_locale(
-    ctx: &SimctlContext,
-    selector: &str,
-    id: Option<&str>,
-    args: &[String],
-) -> Result<String, SimctlOutcome> {
-    let (dev, record, state, runtimes) =
-        resolve_device_and_session(ctx, selector).map_err(|(c, m)| SimctlOutcome::err(c, m))?;
-    let data = device_layout(&ctx.paths, &dev.udid).data_dir;
-    let live = match (state, record) {
-        (SessionState::Dead, _) => None,
-        (SessionState::Booted, Some(rec)) => Some((
-            rec,
-            appctl_darwin_path(find_device_runtime(&runtimes, &dev)).ok_or_else(|| {
-                SimctlOutcome::err(
-                    EXIT_UNSUPPORTED,
-                    "simctl ui: in-guest appctl bridge is unavailable",
-                )
-            })?,
-        )),
-        _ => {
-            return Err(SimctlOutcome::err(
-                EXIT_INVALID_STATE,
-                "simctl ui locale: session unavailable",
-            ));
-        }
-    };
-    if let Some(locale) = id {
-        write_locale(&data, locale)?;
-    } else if live.is_none() {
-        return saved_locale(&data);
-    }
-    if let Some((rec, appctl)) = live {
-        let stdout = invoke_appctl(&rec, &appctl, "ui", args)?;
-        if id.is_none() {
-            return Ok(stdout);
-        }
-    }
-    Ok(String::new())
-}
-
 pub(crate) fn exec_biometric(
     ctx: &SimctlContext,
     selector: &str,
@@ -585,11 +628,20 @@ pub(crate) fn exec_status_bar(
     selector: &str,
     action: &StatusBarAction,
 ) -> SimctlOutcome {
+    with_booted_session(ctx, selector, |session| {
+        exec_status_bar_resolved(session, action)
+    })
+}
+
+pub(crate) fn exec_status_bar_resolved(
+    session: &BootedSession<'_>,
+    action: &StatusBarAction,
+) -> SimctlOutcome {
     let args = match action {
         StatusBarAction::Clear => vec!["status-bar-clear".to_owned()],
         StatusBarAction::Override(ov) => build_status_bar_args(ov),
     };
-    match run_appctl(ctx, selector, "status_bar", &args) {
+    match session.run("status_bar", &args) {
         Ok(_) => SimctlOutcome::ok_text(String::new()),
         Err(out) => out,
     }
@@ -602,14 +654,7 @@ fn run_appctl(
     args: &[String],
 ) -> Result<(String, SessionRecord), SimctlOutcome> {
     let (dev, record, runtimes) = resolve_booted_session(ctx, selector)?;
-    let rt = find_device_runtime(&runtimes, &dev);
-    let Some(appctl) = appctl_darwin_path(rt) else {
-        return Err(SimctlOutcome::err(
-            EXIT_UNSUPPORTED,
-            format!("simctl {op_label}: in-guest appctl bridge is unavailable"),
-        ));
-    };
-    let stdout = invoke_appctl(&record, &appctl, op_label, args)?;
+    let stdout = BootedSession::new(&dev, &record, &runtimes).run(op_label, args)?;
     Ok((stdout, record))
 }
 
@@ -686,6 +731,15 @@ pub(crate) fn exec_location(
     selector: &str,
     action: &LocationAction,
 ) -> SimctlOutcome {
+    with_booted_session(ctx, selector, |session| {
+        exec_location_resolved(session, action)
+    })
+}
+
+pub(crate) fn exec_location_resolved(
+    session: &BootedSession<'_>,
+    action: &LocationAction,
+) -> SimctlOutcome {
     let args = match action {
         LocationAction::Clear => vec!["location-clear".to_owned()],
         LocationAction::Set { lat, lon } => {
@@ -715,7 +769,7 @@ pub(crate) fn exec_location(
             v
         }
     };
-    match run_appctl(ctx, selector, "location", &args) {
+    match session.run("location", &args) {
         Ok(_) => SimctlOutcome::ok_text(String::new()),
         Err(out) => out,
     }
@@ -782,6 +836,17 @@ pub(crate) fn exec_privacy(
     service: &str,
     bundle_id: Option<&str>,
 ) -> SimctlOutcome {
+    with_booted_session(ctx, selector, |session| {
+        exec_privacy_resolved(session, action, service, bundle_id)
+    })
+}
+
+pub(crate) fn exec_privacy_resolved(
+    session: &BootedSession<'_>,
+    action: PrivacyAction,
+    service: &str,
+    bundle_id: Option<&str>,
+) -> SimctlOutcome {
     let mut args = vec![
         "privacy".to_owned(),
         action.as_str().to_owned(),
@@ -790,7 +855,7 @@ pub(crate) fn exec_privacy(
     if let Some(bid) = bundle_id {
         args.push(bid.to_owned());
     }
-    match run_appctl(ctx, selector, "privacy", &args) {
+    match session.run("privacy", &args) {
         Ok(_) => SimctlOutcome::ok_text(String::new()),
         Err(out) => out,
     }

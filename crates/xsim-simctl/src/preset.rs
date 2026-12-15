@@ -6,9 +6,12 @@ use std::process::Command;
 use serde_json::json;
 use xsim_runtime::{CONTAINER_PREFIX_MOUNT, DiscoveredRuntime, tz::is_valid_timezone_name};
 
-use crate::dev_ops::{exec_location, exec_privacy, exec_status_bar, exec_ui, nonce_tag};
+use crate::dev_ops::{
+    BootedSession, exec_location_resolved, exec_privacy_resolved, exec_status_bar_resolved,
+    exec_ui_resolved, nonce_tag,
+};
 use crate::execute::{SimctlContext, SimctlOutcome, json_outcome, resolve_booted_session};
-use crate::extra_cmds::{KeychainAction, exec_keychain};
+use crate::extra_cmds::{KeychainAction, exec_keychain_resolved};
 use crate::session::{boot_device, container_is_running};
 use crate::store::{SessionRecord, StoredDevice, device_layout};
 use crate::{
@@ -166,11 +169,11 @@ impl Preset {
     }
 
     pub(crate) fn execute(&self, ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
-        let (dev, record, _) = match resolve_booted_session(ctx, selector) {
+        let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
             Ok(session) => session,
             Err(err) => return err,
         };
-        if let Err(err) = self.apply(ctx, &dev.udid, &record) {
+        if let Err(err) = self.apply(ctx, &BootedSession::new(&dev, &record, &runtimes)) {
             return err;
         }
         if !self.json {
@@ -197,43 +200,44 @@ impl Preset {
         }))
     }
 
-    fn apply(
-        &self,
-        ctx: &SimctlContext,
-        id: &str,
-        record: &SessionRecord,
-    ) -> Result<(), SimctlOutcome> {
+    fn apply(&self, ctx: &SimctlContext, session: &BootedSession<'_>) -> Result<(), SimctlOutcome> {
+        let id = &session.device.udid;
         let check = |out: SimctlOutcome| if out.exit_code == 0 { Ok(()) } else { Err(out) };
         if self.reset_keychain {
-            check(exec_keychain(ctx, id, &KeychainAction::Reset))?;
+            check(exec_keychain_resolved(ctx, session, &KeychainAction::Reset))?;
         }
-        check(exec_ui(
+        check(exec_ui_resolved(
             ctx,
-            id,
+            session,
             &UiAction::Locale(Some(self.locale.clone())),
         ))?;
-        timezone(ctx, id, record, &self.timezone).map_err(|err| SimctlOutcome::err(1, err))?;
-        check(exec_ui(
+        timezone(ctx, id, session.record, &self.timezone)
+            .map_err(|err| SimctlOutcome::err(1, err))?;
+        check(exec_ui_resolved(
             ctx,
-            id,
+            session,
             &UiAction::Appearance(Some(self.appearance)),
         ))?;
-        check(exec_ui(
+        check(exec_ui_resolved(
             ctx,
-            id,
+            session,
             &UiAction::ContentSize(Some(self.content_size)),
         ))?;
         if self.status_bar {
-            check(exec_status_bar(ctx, id, &self.status()))?;
+            check(exec_status_bar_resolved(session, &self.status()))?;
         }
-        check(exec_location(ctx, id, &self.location))?;
+        check(exec_location_resolved(session, &self.location))?;
         for service in &self.resets {
-            check(exec_privacy(ctx, id, PrivacyAction::Reset, service, None))?;
+            check(exec_privacy_resolved(
+                session,
+                PrivacyAction::Reset,
+                service,
+                None,
+            ))?;
         }
         for (service, bundle) in &self.grants {
-            check(exec_privacy(
-                ctx,
-                id,
+            check(exec_privacy_resolved(
+                session,
                 PrivacyAction::Grant,
                 service,
                 Some(bundle),
