@@ -675,13 +675,15 @@ impl ContainerResourceCaps {
     }
 }
 
+/// Maximum CPU quota for either Lavapipe CI density.
+const LAVAPIPE_MAX_MILLICORES: u32 = 8_000;
+
 /// Dense CI budgets are tied to the named preset, even with a display scale override.
 #[derive(Clone, Copy)]
 struct LavapipePreset {
     scale: u8,
     memory: u64,
     reservation: u64,
-    millicores: u32,
 }
 
 /// Resolved host GPU backend and optional guest display density.
@@ -714,13 +716,11 @@ impl<'a> CiProfile<'a> {
                 scale: 1,
                 memory: 3 * GIB,
                 reservation: 2 * GIB,
-                millicores: 3_000,
             }),
             Some("lavapipe-2x") => Some(LavapipePreset {
                 scale: 2,
                 memory: 4 * GIB,
                 reservation: 2560 * MIB,
-                millicores: 4_000,
             }),
             Some(raw) => {
                 return Err(format!(
@@ -774,7 +774,7 @@ impl ContainerLaunchOptions {
                 .resources
                 .memory_reservation_bytes
                 .map_or(preset.reservation, |bytes| bytes.min(preset.reservation));
-            let cpus = self.resources.cpus_millicores.min(preset.millicores);
+            let cpus = self.resources.cpus_millicores.min(LAVAPIPE_MAX_MILLICORES);
             self.resources = self
                 .resources
                 .with_memory(limit, reservation)
@@ -2448,9 +2448,9 @@ mod tests {
                 Some(24 * GIB),
                 Some(12),
             );
-            for (name, scale, limit, reservation, cpu) in [
-                ("lavapipe-1x", 1, 3 * GIB, 2 * GIB, "3.000"),
-                ("lavapipe-2x", 2, 4 * GIB, 2560 * MIB, "4.000"),
+            for (name, scale, limit, reservation) in [
+                ("lavapipe-1x", 1, 3 * GIB, 2 * GIB),
+                ("lavapipe-2x", 2, 4 * GIB, 2560 * MIB),
             ] {
                 let mut env = BTreeMap::from([("XSIM_CI_PROFILE".into(), name.into())]);
                 let opts = base.clone().with_ci_profile(&env).unwrap();
@@ -2465,11 +2465,40 @@ mod tests {
                 ] {
                     assert!(argv.windows(2).any(|w| w == [flag, &format!("{bytes}b")]));
                 }
-                assert!(argv.windows(2).any(|w| w == ["--cpus", cpu]));
+                assert!(argv.windows(2).any(|w| w == ["--cpus", "8.000"]));
                 env.insert("XSIM_DISPLAY_SCALE".into(), "3".into());
                 let scaled = base.clone().with_ci_profile(&env).unwrap();
                 assert_eq!(scaled.display_scale, Some(3));
                 assert_eq!(scaled.resources, opts.resources);
+            }
+        }
+    }
+
+    #[test]
+    fn lavapipe_cpu_quota_tracks_host_capacity_up_to_eight_cores() {
+        for name in ["lavapipe-1x", "lavapipe-2x"] {
+            let env = BTreeMap::from([("XSIM_CI_PROFILE".into(), name.into())]);
+            for cpus in [
+                None,
+                Some(2),
+                Some(7),
+                Some(9),
+                Some(10),
+                Some(12),
+                Some(32),
+            ] {
+                let opts = ContainerLaunchOptions::for_engine_with_host_resources(
+                    ContainerEngine::Docker,
+                    true,
+                    Some(24 * GIB),
+                    cpus,
+                )
+                .with_ci_profile(&env)
+                .unwrap();
+                assert_eq!(
+                    opts.resources.cpus_millicores,
+                    adaptive_container_cpu_millicores(cpus).min(8_000)
+                );
             }
         }
     }

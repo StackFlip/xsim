@@ -12,7 +12,10 @@ use xsim_core::env::XsimPaths;
 use xsim_runtime::{ContainerEngine, DiscoveredRuntime};
 
 use crate::execute::DeferredJobsStatus;
-use crate::store::{StoredDevice, device_layout, now_epoch_secs};
+use crate::session::{SessionState, inspect_session_state};
+use crate::store::{
+    DeviceLayout, StoredDevice, device_layout, load_session_record, now_epoch_secs,
+};
 
 const TEMPLATE_SCHEMA_VERSION: u32 = 1;
 pub(crate) const MIGRATION_PLIST: &str = "Library/Preferences/com.apple.migration.plist";
@@ -467,6 +470,64 @@ fn no_user_apps(data: &Path) -> bool {
     }
 }
 
+fn ready_for_auto_capture(layout: &DeviceLayout) -> bool {
+    layout.data_dir.join(MIGRATION_PLIST).is_file()
+        && layout.session_dir.join("home-ready").is_file()
+        && boot_settled_for_template(&layout.session_dir)
+        && no_user_apps(&layout.data_dir)
+}
+
+// Pair with lock_boot_data so a boot cannot start between inspection and publication.
+fn lock_idle_device(
+    paths: &XsimPaths,
+    dev: &StoredDevice,
+    layout: &DeviceLayout,
+) -> Result<Option<File>, String> {
+    let guard = match File::open(&layout.device_dir) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("open device dir: {e}")),
+    };
+    match guard.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(e) => return Err(format!("lock device dir: {e}")),
+    }
+    if let Some(record) = load_session_record(paths, &dev.udid)?
+        && inspect_session_state(&record) != SessionState::Dead
+    {
+        return Ok(None);
+    }
+    Ok(Some(guard))
+}
+
+// Only the exclusive holder of this engine's key may reap its abandoned staging trees.
+fn reap_staging_dirs(root: &Path, key: &str, engine: ContainerEngine) -> Result<(), String> {
+    if !Path::new("/proc/self").is_dir() {
+        return Ok(());
+    }
+    let prefix = format!(".staging-{key}-");
+    let entries = fs::read_dir(root).map_err(|e| format!("read templates: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read template entry: {e}"))?;
+        let name = entry.file_name();
+        let Some(raw) = name.to_str().and_then(|s| s.strip_prefix(&prefix)) else {
+            continue;
+        };
+        let Ok(pid) = raw.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || raw != pid.to_string() || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        // An inaccessible process is not evidence of a dead one.
+        if matches!(Path::new("/proc").join(raw).try_exists(), Ok(false)) {
+            crate::session::remove_dir_tree(&entry.path(), engine)?;
+        }
+    }
+    Ok(())
+}
+
 /// Capture once per engine and runtime hash after a clean, settled boot.
 ///
 /// # Errors
@@ -486,29 +547,26 @@ pub fn maybe_auto_capture_template(
     let launchd_sha = runtime.and_then(|rt| rt.manifest.launchd_sim_sha256.clone());
     let root = templates_root(paths);
     let key = template_key_for_engine(&dev.runtime_identifier, &dev.device_type_identifier, engine);
-    let dir = root.join(&key);
-    let current = || {
-        load_template_meta(&dir).is_some_and(|meta| {
-            meta.runtime_identifier == dev.runtime_identifier
-                && meta.device_type_identifier == dev.device_type_identifier
-                && meta.engine.as_deref() == Some(engine.as_str())
-                && meta.launchd_sim_sha256 == launchd_sha
-                && dir.join("data").is_dir()
-        })
-    };
-    if current() {
-        return Ok(None);
-    }
     let layout = device_layout(paths, &dev.udid);
-    if !layout.data_dir.join(MIGRATION_PLIST).is_file()
-        || !layout.session_dir.join("home-ready").is_file()
-        || !boot_settled_for_template(&layout.session_dir)
-        || !no_user_apps(&layout.data_dir)
-    {
+    if !ready_for_auto_capture(&layout) {
         return Ok(None);
     }
     let _guard = lock_template(&root, &key, LockMode::Exclusive)?;
-    if current() {
+    reap_staging_dirs(&root, &key, engine)?;
+    let dir = root.join(&key);
+    if load_template_meta(&dir).is_some_and(|meta| {
+        meta.runtime_identifier == dev.runtime_identifier
+            && meta.device_type_identifier == dev.device_type_identifier
+            && meta.engine.as_deref() == Some(engine.as_str())
+            && meta.launchd_sim_sha256 == launchd_sha
+            && dir.join("data").is_dir()
+    }) {
+        return Ok(None);
+    }
+    let Some(_device_guard) = lock_idle_device(paths, dev, &layout)? else {
+        return Ok(None);
+    };
+    if !ready_for_auto_capture(&layout) {
         return Ok(None);
     }
     capture_locked(&root, key, &layout.data_dir, engine, dev, launchd_sha).map(Some)
@@ -541,6 +599,12 @@ pub fn capture_template(
     launchd_sim_sha256: Option<String>,
 ) -> Result<TemplateListEntry, String> {
     let layout = device_layout(paths, &dev.udid);
+    let root = templates_root(paths);
+    let key = template_key_for_engine(&dev.runtime_identifier, &dev.device_type_identifier, engine);
+    let _guard = lock_template(&root, &key, LockMode::Exclusive)?;
+    reap_staging_dirs(&root, &key, engine)?;
+    let _device_guard = lock_idle_device(paths, dev, &layout)?
+        .ok_or_else(|| format!("device `{}` is unavailable for capture", dev.udid))?;
     let migration_plist = layout.data_dir.join(MIGRATION_PLIST);
     if !migration_plist.is_file() {
         return Err(format!(
@@ -549,9 +613,6 @@ pub fn capture_template(
             migration_plist.display()
         ));
     }
-    let root = templates_root(paths);
-    let key = template_key_for_engine(&dev.runtime_identifier, &dev.device_type_identifier, engine);
-    let _guard = lock_template(&root, &key, LockMode::Exclusive)?;
     capture_locked(
         &root,
         key,
@@ -571,9 +632,13 @@ fn capture_locked(
     launchd_sim_sha256: Option<String>,
 ) -> Result<TemplateListEntry, String> {
     let staging = root.join(format!(".staging-{key}-{}", process::id()));
+    if staging.is_symlink() {
+        return Err("refusing to stage through a symlink".to_owned());
+    }
     if staging.exists() {
         crate::session::remove_dir_tree(&staging, engine)?;
     }
+    fs::create_dir(&staging).map_err(|e| format!("create staging dir: {e}"))?;
     let meta = GoldenTemplateMeta {
         schema_version: TEMPLATE_SCHEMA_VERSION,
         runtime_identifier: dev.runtime_identifier.clone(),
@@ -863,6 +928,53 @@ mod tests {
         let published: Vec<_> = results.into_iter().flatten().collect();
         assert_eq!(published.len(), 1);
         assert_eq!(list_templates(&paths).unwrap(), published);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_capture_reaps_only_dead_staging_directories_for_the_locked_key() {
+        let (root, paths, dev) = migrated_device();
+        let layout = device_layout(&paths, &dev.udid);
+        fs::write(layout.session_dir.join("home-ready"), b"").unwrap();
+        fs::write(
+            layout.session_dir.join("boot-phases.json"),
+            r#"{"deferred_jobs":[]}"#,
+        )
+        .unwrap();
+        let engine = ContainerEngine::Docker;
+        let key =
+            template_key_for_engine(&dev.runtime_identifier, &dev.device_type_identifier, engine);
+        let templates = templates_root(&paths);
+        let staging = |suffix: &str| templates.join(format!(".staging-{key}-{suffix}"));
+        let dead = staging("4294967295");
+        let live = staging("1");
+        let other = templates.join(".staging-other-4294967295");
+        let invalid = staging("1-junk");
+        for dir in [&dead, &live, &other, &invalid] {
+            fs::create_dir_all(dir.join("data")).unwrap();
+        }
+        let link = staging("4294967294");
+        symlink(&other, &link).unwrap();
+        let file = staging("4294967293");
+        fs::write(&file, b"keep").unwrap();
+
+        // A concurrent boot holds this directory lock until session.json is published.
+        let boot = File::open(&layout.device_dir).unwrap();
+        boot.lock().unwrap();
+        let capture = || maybe_auto_capture_template(&paths, engine, &dev, None, &BTreeMap::new());
+        assert_eq!(capture(), Ok(None));
+        assert!(!dead.exists());
+        for dir in [&live, &other, &invalid] {
+            assert!(dir.join("data").is_dir());
+        }
+        assert!(link.is_symlink());
+        assert!(file.is_file());
+        drop(boot);
+        fs::write(&layout.session_json, "{").unwrap();
+        assert!(capture().is_err());
+        fs::remove_file(&layout.session_json).unwrap();
+        assert!(capture().unwrap().is_some());
+        assert!(live.join("data").is_dir());
         fs::remove_dir_all(root).unwrap();
     }
 

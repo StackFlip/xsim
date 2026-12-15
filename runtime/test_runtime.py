@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -443,6 +444,29 @@ class ParallelPreparationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "dyld failed"):
                 prepare(rebuild_dyld_cache=True)
             self.assertFalse(manifest.exists())
+
+
+def _stress_stop_wait() -> None:
+    main = threading.get_ident()
+
+    def burst() -> None:
+        for _ in range(64):
+            signal.pthread_kill(main, signal.SIGTERM)
+            signal.pthread_kill(main, signal.SIGINT)
+
+    before = set(os.listdir("/proc/self/fd"))
+    for _ in range(32):
+        with in_container_boot._install_stop_handlers() as wait:
+            sender = threading.Timer(0.001, burst)
+            sender.start()
+            try:
+                start = time.monotonic()
+                if not wait(5) or time.monotonic() - start >= 1:
+                    raise AssertionError("shutdown wait did not wake promptly")
+            finally:
+                sender.join()
+    if set(os.listdir("/proc/self/fd")) != before:
+        raise AssertionError("shutdown wait leaked descriptors")
 
 
 class RuntimeUnitTests(unittest.TestCase):
@@ -925,20 +949,46 @@ class RuntimeUnitTests(unittest.TestCase):
 
     def test_shutdown_signals_interrupt_settled_wait(self) -> None:
         for sig in (signal.SIGTERM, signal.SIGINT):
-            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
-        stop_event = in_container_boot._install_stop_handlers()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            with self.subTest(sig=sig):
-                stop_event.clear()
+            with self.subTest(sig=sig), in_container_boot._install_stop_handlers() as wait:
+                self.assertFalse(wait(0))
                 sender = threading.Timer(0.01, signal.pthread_kill, args=(threading.get_ident(), sig))
                 sender.start()
                 try:
-                    # A timeout returns False even if the handler sets the event later.
-                    self.assertTrue(stop_event.wait(0.5))
-                    self.assertTrue(stop_event.is_set())
+                    start = time.monotonic()
+                    self.assertTrue(wait(5))
+                    self.assertLess(time.monotonic() - start, 1)
+                    self.assertTrue(wait(0))
                 finally:
-                    sender.cancel()
                     sender.join()
+
+    def test_shutdown_signal_bursts_cannot_deadlock(self) -> None:
+        # Bound a regression even if the signal handler wedges the interpreter.
+        subprocess.run(
+            [sys.executable, "-c", "from runtime.test_runtime import _stress_stop_wait; _stress_stop_wait()"],
+            cwd=REPO_ROOT,
+            check=True,
+            timeout=10,
+        )
+
+    def test_stop_wait_drains_unrelated_signals_and_restores_state_on_error(self) -> None:
+        handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        self.addCleanup(signal.signal, signal.SIGUSR1, signal.signal(signal.SIGUSR1, lambda *_: None))
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        os.set_blocking(w, False)
+        self.addCleanup(signal.set_wakeup_fd, signal.set_wakeup_fd(w))
+        with self.assertRaisesRegex(RuntimeError, "cleanup"), in_container_boot._install_stop_handlers() as wait:
+            with mock.patch.object(in_container_boot.select, "select", side_effect=InterruptedError):
+                self.assertFalse(wait(0))
+            signal.raise_signal(signal.SIGUSR1)
+            self.assertFalse(wait(0))
+            with mock.patch.object(os, "read", side_effect=AssertionError("pipe still readable")):
+                self.assertFalse(wait(0))
+            raise RuntimeError("cleanup")
+        self.assertEqual(signal.set_wakeup_fd(-1), w)
+        for sig, handler in handlers.items():
+            self.assertEqual(signal.getsignal(sig), handler)
 
     def test_core_authentication_is_optional_and_on_demand(self) -> None:
         label = "com.apple.CoreAuthentication.daemon"

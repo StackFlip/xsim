@@ -671,40 +671,28 @@ pub fn boot_device(
     fresh: bool,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<SessionRecord, String> {
+    let udid = &device.udid;
     let backend = CiProfile::from_env(env_vars)?.gpu_backend;
     let requested_uuid = requested_gpu_uuid(backend, env_vars)?;
     let policy = admission_policy_from_env(env_vars, backend, detect_host_total_memory_bytes());
     let supervisor = FleetSupervisor::new(&paths.state_dir, policy);
-    let session_id = format!("simctl-{}", short_udid_slug(&device.udid));
-    let mut lease_req = build_simctl_lease_request(
-        &device.udid,
-        &session_id,
-        fresh,
-        backend,
-        requested_uuid,
-        env_vars,
-    );
+    let session_id = format!("simctl-{}", short_udid_slug(udid));
+    let mut lease_req =
+        build_simctl_lease_request(udid, &session_id, fresh, backend, requested_uuid, env_vars);
     lease_req.requested_memory_bytes = admission_memory(engine, env_vars)?;
     let lease_guard = supervisor.acquire_lease(&lease_req)?;
 
-    let layout = device_layout(paths, &device.udid);
-    prepare_boot_dirs(&layout, fresh, engine)?;
-    drop(fs::remove_file(layout.session_dir.join("home-ready")));
-    drop(fs::remove_file(layout.session_dir.join("fleet-gpud.json")));
-    let boot_script = layout.session_dir.join("in_container_boot.py");
-    fs::write(&boot_script, EMBEDDED_IN_CONTAINER_BOOT_PY)
-        .map_err(|e| format!("write `{}` failed: {e}", boot_script.display()))?;
-    fs::set_permissions(&boot_script, fs::Permissions::from_mode(0o644))
-        .map_err(|e| format!("chmod `{}` failed: {e}", boot_script.display()))?;
-
-    let socket_dir = resolve_socket_dir(paths, env_vars, &device.udid);
+    let layout = device_layout(paths, udid);
+    let _data_guard = lock_boot_data(&layout)?;
+    let boot_script = prepare_boot_script(&layout, fresh, engine)?;
+    let socket_dir = resolve_socket_dir(paths, env_vars, udid);
     prepare_socket_dir(&socket_dir)?;
 
     let container_name = format!("xsim-{session_id}");
     let (prog, argv) = build_detached_run_argv(
         &layout,
         runtime,
-        &device.udid,
+        udid,
         &session_id,
         &socket_dir,
         &boot_script,
@@ -716,7 +704,7 @@ pub fn boot_device(
         paths,
         &layout,
         runtime,
-        &device.udid,
+        udid,
         &socket_dir,
         &container_name,
         engine,
@@ -739,7 +727,7 @@ pub fn boot_device(
         Err(err) => {
             daemons.teardown_all();
             drop(fs::remove_file(&layout.session_json));
-            drop(supervisor.release_session_lease(&device.udid, LeaseOwnerKind::Simctl));
+            drop(supervisor.release_session_lease(udid, LeaseOwnerKind::Simctl));
             Err(err)
         }
     }
@@ -880,6 +868,30 @@ fn refresh_centihz_from_env(env_vars: &BTreeMap<String, String>) -> u32 {
                 DEFAULT_REFRESH_CENTIHZ
             }
         })
+}
+
+// Serialize the first data mutation through session publication with template copies.
+fn lock_boot_data(layout: &DeviceLayout) -> Result<File, String> {
+    fs::create_dir_all(&layout.device_dir).map_err(|e| format!("create device dir: {e}"))?;
+    let guard = File::open(&layout.device_dir).map_err(|e| format!("open device dir: {e}"))?;
+    guard.lock().map_err(|e| format!("lock device dir: {e}"))?;
+    Ok(guard)
+}
+
+fn prepare_boot_script(
+    layout: &DeviceLayout,
+    fresh: bool,
+    engine: ContainerEngine,
+) -> Result<PathBuf, String> {
+    prepare_boot_dirs(layout, fresh, engine)?;
+    drop(fs::remove_file(layout.session_dir.join("home-ready")));
+    drop(fs::remove_file(layout.session_dir.join("fleet-gpud.json")));
+    let boot_script = layout.session_dir.join("in_container_boot.py");
+    fs::write(&boot_script, EMBEDDED_IN_CONTAINER_BOOT_PY)
+        .map_err(|e| format!("write `{}` failed: {e}", boot_script.display()))?;
+    fs::set_permissions(&boot_script, fs::Permissions::from_mode(0o644))
+        .map_err(|e| format!("chmod `{}` failed: {e}", boot_script.display()))?;
+    Ok(boot_script)
 }
 
 fn prepare_boot_dirs(
@@ -1684,9 +1696,8 @@ fn spawn_shared_gpud_process(
     max_clients: u32,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<SharedGpudRegistryEntry, String> {
-    let cache_dir = paths.state_dir.join("fleet").join("gpud-cache").join(key);
-    fs::create_dir_all(&cache_dir)
-        .map_err(|e| format!("create `{}` failed: {e}", cache_dir.display()))?;
+    let default_cache = paths.state_dir.join("fleet/gpud-cache").join(key);
+    let cache_dir = gpud_cache_dir(paths, backend, env_vars, default_cache)?;
     let control_sock = resolve_shared_gpud_control_sock(paths, env_vars, key);
     if let Some(parent) = control_sock.parent() {
         fs::create_dir_all(parent)
@@ -1714,7 +1725,7 @@ fn spawn_shared_gpud_process(
     if !debug_logs_enabled(env_vars) {
         args.push("--quiet".to_owned());
     }
-    let mut child = spawn_gpud_child(
+    let child = spawn_gpud_child(
         gpud_bin,
         &args,
         log_file,
@@ -1722,17 +1733,7 @@ fn spawn_shared_gpud_process(
         GpudMode::Shared,
         env_vars,
     )?;
-    let pid = child.id();
-    if let Err(err) = wait_for_gpud_ready(
-        &mut child,
-        &control_sock,
-        &log_path,
-        Duration::from_secs(15),
-    ) {
-        terminate_pid_if_owned(pid);
-        drop(child.wait());
-        return Err(err);
-    }
+    let pid = ready_gpud_pid(child, &control_sock, &log_path)?;
     let start_ticks = read_proc_start_ticks(pid).unwrap_or(0);
     let vulkan_device_uuid = requested_uuid
         .map(str::to_owned)
@@ -1751,17 +1752,45 @@ fn spawn_shared_gpud_process(
 
 #[derive(Clone, Copy)]
 enum GpudMode {
-    Dedicated { max_devices: u32 },
+    Dedicated { active: u32 },
     Shared,
 }
 
 impl GpudMode {
     fn lavapipe_threads(self, host_cpus: u32) -> u32 {
         match self {
-            Self::Dedicated { max_devices } => (host_cpus / max_devices.max(1)).clamp(2, 4),
-            Self::Shared => (host_cpus / 2).clamp(2, 6),
+            Self::Dedicated { active: 0 | 1 } => host_cpus.clamp(4, 8),
+            Self::Dedicated { active } => (host_cpus / active).clamp(2, 4),
+            Self::Shared => (host_cpus.saturating_mul(3) / 4).clamp(4, 8),
         }
     }
+}
+
+fn explicit_lp_threads(env_vars: &BTreeMap<String, String>) -> Option<&str> {
+    env_vars
+        .get("LP_NUM_THREADS")
+        .map(String::as_str)
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn dedicated_gpud_mode(
+    supervisor: &FleetSupervisor,
+    backend: &str,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<GpudMode, String> {
+    let active =
+        if backend.eq_ignore_ascii_case("lavapipe") && explicit_lp_threads(env_vars).is_none() {
+            // Admission already holds this boot's lease. Handoff keeps it live through standby.
+            let count = supervisor
+                .list_leases()?
+                .iter()
+                .filter(|lease| lease.owner_kind == LeaseOwnerKind::Simctl)
+                .count();
+            u32::try_from(count).map_err(|e| format!("active device count: {e}"))?
+        } else {
+            0
+        };
+    Ok(GpudMode::Dedicated { active })
 }
 
 fn configure_gpud_env(
@@ -1771,10 +1800,7 @@ fn configure_gpud_env(
     host_cpus: u32,
     env_vars: &BTreeMap<String, String>,
 ) {
-    if let Some(value) = env_vars
-        .get("LP_NUM_THREADS")
-        .filter(|v| !v.trim().is_empty())
-    {
+    if let Some(value) = explicit_lp_threads(env_vars) {
         cmd.env("LP_NUM_THREADS", value);
     } else if backend.eq_ignore_ascii_case("lavapipe") {
         cmd.env(
@@ -1792,6 +1818,17 @@ fn configure_gpud_env(
     } else {
         cmd.env_remove("XSIM_FRAME_TRACE");
     }
+}
+
+fn ready_gpud_pid(mut child: Child, socket: &Path, log: &Path) -> Result<u32, String> {
+    const START_TIMEOUT: Duration = Duration::from_secs(15);
+    let pid = child.id();
+    if let Err(err) = wait_for_gpud_ready(&mut child, socket, log, START_TIMEOUT) {
+        terminate_pid_if_owned(pid);
+        drop(child.wait());
+        return Err(err);
+    }
+    Ok(pid)
 }
 
 fn spawn_gpud_child(
@@ -2042,11 +2079,11 @@ fn release_shared_gpud_for_session(state_dir: &Path, session_dir: &Path, udid: &
     }));
 }
 
-fn dedicated_gpud_cache_dir(
+fn gpud_cache_dir(
     paths: &XsimPaths,
-    layout: &DeviceLayout,
     backend: &str,
     env_vars: &BTreeMap<String, String>,
+    default_cache: PathBuf,
 ) -> Result<PathBuf, String> {
     // The runtime locks cache updates and atomically publishes checksummed entries.
     let dir = if backend.eq_ignore_ascii_case("lavapipe")
@@ -2054,7 +2091,7 @@ fn dedicated_gpud_cache_dir(
     {
         paths.state_dir.join("fleet/gpud-cache/lavapipe")
     } else {
-        layout.gpud_cache_dir.clone()
+        default_cache
     };
     fs::create_dir_all(&dir).map_err(|e| format!("create `{}` failed: {e}", dir.display()))?;
     Ok(dir)
@@ -2085,7 +2122,7 @@ fn start_gpud_daemon(
         );
     }
 
-    let cache_dir = dedicated_gpud_cache_dir(paths, layout, backend, env_vars)?;
+    let cache_dir = gpud_cache_dir(paths, backend, env_vars, layout.gpud_cache_dir.clone())?;
     let gpud_log_path = layout.host_logs_dir.join("gpud.log");
     drop(fs::remove_file(&gpud_log_path));
     let gpud_log =
@@ -2110,21 +2147,10 @@ fn start_gpud_daemon(
     if !debug_logs_enabled(env_vars) {
         args.push("--quiet".to_owned());
     }
-    let mode = GpudMode::Dedicated {
-        max_devices: policy.max_booted_devices,
-    };
-    let mut child = spawn_gpud_child(&gpud_bin, &args, gpud_log, backend, mode, env_vars)?;
-    let pid = child.id();
-    if let Err(err) = wait_for_gpud_ready(
-        &mut child,
-        &gpud_sock,
-        &gpud_log_path,
-        Duration::from_secs(15),
-    ) {
-        terminate_pid_if_owned(pid);
-        drop(child.wait());
-        return Err(err);
-    }
+    let supervisor = FleetSupervisor::new(&paths.state_dir, *policy);
+    let mode = dedicated_gpud_mode(&supervisor, backend, env_vars)?;
+    let child = spawn_gpud_child(&gpud_bin, &args, gpud_log, backend, mode, env_vars)?;
+    let pid = ready_gpud_pid(child, &gpud_sock, &gpud_log_path)?;
     let vulkan_uuid = requested_uuid.or_else(|| parse_gpud_ready_uuid(&gpud_log_path));
     Ok(GpudLaunchOutcome {
         dedicated_pid: Some(pid),
@@ -4203,13 +4229,21 @@ mod tests {
 
     #[test]
     fn lavapipe_thread_budget_reserves_cpu_for_other_devices() {
-        for (cpus, devices, expected) in [(1, 8, 2), (12, 4, 3), (64, 8, 4), (8, 0, 4)] {
-            let mode = GpudMode::Dedicated {
-                max_devices: devices,
-            };
+        for (cpus, active, expected) in [
+            (1, 0, 4),
+            (8, 0, 8),
+            (2, 1, 4),
+            (6, 1, 6),
+            (12, 1, 8),
+            (12, 2, 4),
+            (1, 8, 2),
+            (12, 4, 3),
+            (64, 8, 4),
+        ] {
+            let mode = GpudMode::Dedicated { active };
             assert_eq!(mode.lavapipe_threads(cpus), expected);
         }
-        for (cpus, expected) in [(1, 2), (9, 4), (12, 6), (64, 6)] {
+        for (cpus, expected) in [(1, 4), (7, 5), (9, 6), (12, 8), (64, 8)] {
             assert_eq!(GpudMode::Shared.lavapipe_threads(cpus), expected);
         }
     }
@@ -4226,8 +4260,9 @@ mod tests {
                 .collect::<BTreeMap<_, _>>()
         };
         for (mode, threads) in [
-            (GpudMode::Dedicated { max_devices: 4 }, "3"),
-            (GpudMode::Shared, "6"),
+            (GpudMode::Dedicated { active: 4 }, "3"),
+            (GpudMode::Dedicated { active: 1 }, "8"),
+            (GpudMode::Shared, "8"),
         ] {
             let mut env = BTreeMap::new();
             let hw = settings("hardware", mode, &env);
@@ -4247,16 +4282,26 @@ mod tests {
     }
 
     #[test]
-    fn dedicated_lavapipe_reuses_fleet_cache_unless_isolated() {
+    fn dedicated_and_shared_lavapipe_reuse_fleet_cache_unless_isolated() {
         let root = PathBuf::from(format!("/tmp/xsim-gpud-cache-{}", now_nanos()));
         let (paths, _, _) = make_synthetic_boot_inputs(&root, "D1");
-        let shared = paths.state_dir.join("fleet/gpud-cache/lavapipe");
+        let env = BTreeMap::from([("XSIM_GPUD_SHARED".into(), "1".into())]);
+        let fleet = paths.state_dir.join("fleet/gpud-cache");
+        let shared =
+            gpud_cache_dir(&paths, "lavapipe", &env, fleet.join("default-lavapipe")).unwrap();
+        assert_eq!(shared, fleet.join("lavapipe"));
+        assert!(!fleet.join("default-lavapipe").exists());
+        assert_eq!(
+            gpud_cache_dir(&paths, "hardware", &env, fleet.join("uuid-abc")).unwrap(),
+            fleet.join("uuid-abc")
+        );
         let env = BTreeMap::new();
         let isolated = BTreeMap::from([("XSIM_TEST_ISOLATION".into(), "on".into())]);
         for udid in ["D1", "D2"] {
             let layout = device_layout(&paths, udid);
-            let cache =
-                |backend, env| dedicated_gpud_cache_dir(&paths, &layout, backend, env).unwrap();
+            let cache = |backend, env| {
+                gpud_cache_dir(&paths, backend, env, layout.gpud_cache_dir.clone()).unwrap()
+            };
             assert_eq!(cache("lavapipe", &env), shared);
             assert!(shared.is_dir());
             assert!(!layout.gpud_cache_dir.exists());
@@ -4381,16 +4426,19 @@ mod tests {
         let limit = base.memory_bytes.min(4 * GIB);
         let opts = container_options(engine, &env).unwrap();
         assert_eq!(opts.resources.memory_bytes, limit);
-        assert_eq!(opts.resources.cpus_millicores, 4000);
+        assert_eq!(
+            opts.resources.cpus_millicores,
+            base.cpus_millicores.min(8_000)
+        );
         assert_eq!(admission_memory(engine, &env), Ok(limit + (768 << 20)));
-        env.insert("XSIM_CONTAINER_CPUS".into(), "5.5".into());
+        env.insert("XSIM_CONTAINER_CPUS".into(), "9.5".into());
         let cpu = container_options(engine, &env).unwrap().resources;
-        assert_eq!(cpu.cpus_millicores, 5500);
+        assert_eq!(cpu.cpus_millicores, 9500);
         assert_eq!(cpu.memory_bytes, limit);
         env.remove("XSIM_CONTAINER_CPUS");
         env.insert("XSIM_CONTAINER_MEMORY".into(), (5 * GIB).to_string());
         let memory = container_options(engine, &env).unwrap().resources;
-        assert_eq!(memory.cpus_millicores, 4000);
+        assert_eq!(memory.cpus_millicores, base.cpus_millicores.min(8_000));
         assert_eq!(memory.memory_bytes, 5 * GIB);
         assert_eq!(memory.memory_reservation_bytes, Some(5 * GIB / 4 * 3));
         assert_eq!(memory.memory_swap_bytes, Some(5 * GIB));
@@ -4449,6 +4497,14 @@ mod tests {
                 assert!(lease.unwrap_err().contains("fleet memory cap"));
             } else {
                 held.push(lease.unwrap());
+                let mode = dedicated_gpud_mode(&supervisor, "lavapipe", &env).unwrap();
+                let expected = match i {
+                    0 => 8,
+                    1 | 2 => 4,
+                    3 => 3,
+                    _ => 2,
+                };
+                assert_eq!(mode.lavapipe_threads(12), expected);
             }
         }
         drop(held);

@@ -2472,7 +2472,7 @@ mod tests {
         assert!(fs::remove_dir_all(&root).is_ok());
     }
 
-    fn shutdown_migrated_device(ctx: &SimctlContext, root: &Path) -> SimctlOutcome {
+    fn migrated_session(ctx: &SimctlContext, root: &Path) -> SessionRecord {
         let udid = create_migrated_device(ctx);
         let layout = device_layout(&ctx.paths, &udid);
         fs::create_dir_all(&layout.session_dir).unwrap();
@@ -2485,8 +2485,8 @@ mod tests {
         let sock_dir = root.join("sock");
         fs::create_dir_all(&sock_dir).unwrap();
         let pid = std::process::id();
-        let record = SessionRecord {
-            udid: udid.clone(),
+        SessionRecord {
+            udid,
             // Exercise shutdown's best-effort stop/remove without calling an OCI engine.
             engine: "/bin/false".to_owned(),
             container_name: "mock-shutdown".to_owned(),
@@ -2498,9 +2498,16 @@ mod tests {
             container_starttime: crate::session::read_proc_starttime(pid),
             cgroup_freeze_path: None,
             standby: false,
-            socket_dir: sock_dir.clone(),
+            socket_dir: sock_dir,
             session_dir: layout.session_dir,
-        };
+        }
+    }
+
+    fn shutdown_migrated_device(ctx: &SimctlContext, root: &Path) -> SimctlOutcome {
+        let record = migrated_session(ctx, root);
+        let udid = record.udid.clone();
+        let layout = device_layout(&ctx.paths, &udid);
+        let sock_dir = &record.socket_dir;
         crate::store::save_session_record(&ctx.paths, &record).unwrap();
         let (stop, server) = spawn_mock_serve_health(&sock_dir.join("serve.sock"));
         let out = execute_simctl(
@@ -2517,6 +2524,96 @@ mod tests {
         assert_eq!(out.stdout, "");
         assert!(out.raw_stdout.is_none());
         out
+    }
+
+    fn invalidate_waiting_capture(
+        ctx: &SimctlContext,
+        dev: &StoredDevice,
+        invalidate: impl FnOnce(),
+    ) {
+        let templates = crate::template::templates_root(&ctx.paths);
+        let key = crate::template::template_key_for_engine(
+            &dev.runtime_identifier,
+            &dev.device_type_identifier,
+            ctx.engine,
+        );
+        fs::create_dir_all(&templates).unwrap();
+        let lock = templates.join(format!(".{key}.lock"));
+        thread::scope(|scope| {
+            let guard = fs::File::create(&lock).unwrap();
+            guard.lock().unwrap();
+            let worker = scope.spawn(|| {
+                crate::template::maybe_auto_capture_template(
+                    &ctx.paths,
+                    ctx.engine,
+                    dev,
+                    None,
+                    &ctx.env_vars,
+                )
+            });
+            // Both descriptors must be open: the worker passed its optimistic checks.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|entry| fs::read_link(entry.path()).ok())
+                .filter(|path| path == &lock)
+                .count()
+                < 2
+            {
+                assert!(!worker.is_finished() && Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            invalidate();
+            drop(guard);
+            assert_eq!(worker.join().unwrap(), Ok(None));
+        });
+        assert!(!templates.join(key).exists());
+    }
+
+    #[test]
+    fn auto_capture_rechecks_device_after_waiting_for_exclusive_lock() {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-reboot-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        let ctx = setup_template_exec_ctx(&root);
+        let mut record = migrated_session(&ctx, &root);
+        let set = load_device_set(&ctx.paths).unwrap();
+        let dev = set.devices.first().unwrap();
+        let layout = device_layout(&ctx.paths, &dev.udid);
+        let freeze = root.join("cgroup.freeze");
+        record.cgroup_freeze_path = Some(freeze.clone());
+        let (stop, server) = spawn_mock_serve_health(&record.socket_dir.join("serve.sock"));
+        for standby in [false, true] {
+            record.standby = standby;
+            fs::write(&freeze, if standby { "1" } else { "0" }).unwrap();
+            invalidate_waiting_capture(&ctx, dev, || {
+                crate::store::save_session_record(&ctx.paths, &record).unwrap();
+            });
+            fs::remove_file(&layout.session_json).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+
+        for path in [
+            layout.data_dir.join(crate::template::MIGRATION_PLIST),
+            layout.session_dir.join("home-ready"),
+            layout.session_dir.join("boot-phases.json"),
+        ] {
+            let contents = fs::read(&path).unwrap();
+            invalidate_waiting_capture(&ctx, dev, || fs::remove_file(&path).unwrap());
+            fs::write(path, contents).unwrap();
+        }
+        invalidate_waiting_capture(&ctx, dev, || {
+            fs::create_dir_all(
+                layout
+                    .data_dir
+                    .join("Containers/Bundle/Application/installed"),
+            )
+            .unwrap();
+        });
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

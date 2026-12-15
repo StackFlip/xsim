@@ -11,6 +11,7 @@ import os
 import plistlib
 import re
 import resource
+import select
 import shlex
 import shutil
 import signal
@@ -18,7 +19,6 @@ import stat
 import struct
 import subprocess
 import sys
-import threading
 import time
 import uuid
 from collections.abc import Sequence
@@ -947,6 +947,9 @@ def start_mdns_bridge(
     raise TimeoutError(f"Timed out waiting for xsim_mdns_bridge ready; tail={tail!r}")
 
 
+HostService = tuple[str, str, str, list[str], list[str]]
+
+
 def build_host_services_spec(
     *,
     width: int,
@@ -958,7 +961,7 @@ def build_host_services_spec(
     frame_trace: bool = False,
     disable_shm_ring: bool = False,
     iosurface_diag: bool = False,
-) -> list[tuple[str, str, str, list[str], list[str]]]:
+) -> list[HostService]:
     """Build `(name, label, ready_marker, env_list, argv)` tuples for display/Metal host services."""
     display_bin = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
     socket_darwin = darwin_path(CONTAINER_SOCKET_MOUNT)
@@ -1091,7 +1094,7 @@ def build_host_services_spec(
 
 def build_host_and_parent_batch_script(
     *,
-    services: Sequence[tuple[str, str, str, list[str], list[str]]],
+    services: Sequence[HostService],
     logs_darwin: str,
     launchctl_ctx_darwin: str,
     parent_plist_darwin: str,
@@ -1132,7 +1135,7 @@ def build_host_and_parent_batch_script(
 def wait_for_host_services_ready(
     *,
     logs_dir: Path,
-    services: Sequence[tuple[str, str, str, list[str], list[str]]],
+    services: Sequence[HostService],
     timeout: float = 20.0,
 ) -> dict[str, float]:
     t0 = time.monotonic()
@@ -1149,11 +1152,14 @@ def wait_for_host_services_ready(
     return timings
 
 
+ShmCache = dict[str, tuple[int, tuple[float, float, int]]]
+
+
 def _sample_shm_ratios(
     shm_path: Path,
-    cache: dict[str, tuple[int, tuple[float, float, int]]] | None = None,
+    cache: ShmCache | None = None,
 ) -> tuple[float, float, int] | None:
-    """Sample latest `frames.shm` (`XSFR` v1) ring slot returning `(nonblack_frac, colorful_frac, bucket_count)`."""
+    """Sample nonblack fraction, colorful fraction and color count from XSFR."""
     if not shm_path.is_file():
         return None
     with contextlib.suppress(OSError, ValueError, struct.error):
@@ -1227,7 +1233,7 @@ def _sample_shm_ratios(
 
 def _shm_has_home_ui(
     shm_path: Path,
-    cache: dict[str, tuple[int, tuple[float, float, int]]] | None = None,
+    cache: ShmCache | None = None,
 ) -> bool:
     sampled = _sample_shm_ratios(shm_path, cache=cache)
     if sampled is None:
@@ -1237,7 +1243,7 @@ def _shm_has_home_ui(
 
 
 def _ensure_owned_uid_gid(root: Path, uid: int = 1000, gid: int = 1000) -> None:
-    """Recursively ensure `root` and its descendants belong to `uid:gid` without subprocess overhead."""
+    """Recursively chown without following symlinks."""
     stack: list[Path] = [root]
     while stack:
         cur = stack.pop()
@@ -1256,14 +1262,13 @@ def _ensure_owned_uid_gid(root: Path, uid: int = 1000, gid: int = 1000) -> None:
 
 def _shm_has_full_wallpaper(
     shm_path: Path,
-    cache: dict[str, tuple[int, tuple[float, float, int]]] | None = None,
+    cache: ShmCache | None = None,
 ) -> bool:
-    """Return True when the latest `frames.shm` slot shows settled full-screen wallpaper colors."""
     sampled = _sample_shm_ratios(shm_path, cache=cache)
     if sampled is None:
         return False
-    non_black_frac, colorful_frac, _ = sampled
-    return non_black_frac >= 0.85 and colorful_frac >= 0.30
+    non_black, colorful, _ = sampled
+    return non_black >= 0.85 and colorful >= 0.30
 
 
 DEFERRED_WALLPAPER_SETTLE_DELAY_S = 0.25
@@ -1279,7 +1284,6 @@ def _should_trigger_deferred_jobs(
     now_mono: float,
     migration_ready: bool = True,
 ) -> bool:
-    """Return True when deferred daemon bootstrap should start without racing initial Home settle."""
     if home_ready_exists:
         return True
     if home_seen_at is None:
@@ -1311,15 +1315,36 @@ def _sync_dserver_log(prefix: Path, session_dir: Path) -> None:
             os.chmod(dst, 0o644)
 
 
-def _install_stop_handlers() -> threading.Event:
-    stop_event = threading.Event()
+@contextlib.contextmanager
+def _install_stop_handlers():
+    # A signal can interrupt a wait while its lock is held. Never lock here.
+    stop_requested = False
 
     def stop(_signum: int, _frame: object) -> None:
-        stop_event.set()
+        nonlocal stop_requested
+        stop_requested = True
 
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-    return stop_event
+    def wait(timeout: float) -> bool:
+        if not stop_requested:
+            with contextlib.suppress(InterruptedError, BlockingIOError):
+                if select.select([r], [], [], timeout)[0]:
+                    while os.read(r, 4096):
+                        pass
+        return stop_requested
+
+    with contextlib.ExitStack() as cleanup:
+        r, w = os.pipe()
+        cleanup.callback(os.close, r)
+        cleanup.callback(os.close, w)
+        os.set_blocking(r, False)
+        os.set_blocking(w, False)
+        previous = signal.set_wakeup_fd(w, warn_on_full_buffer=False)
+        try:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                cleanup.callback(signal.signal, sig, signal.signal(sig, stop))
+            yield wait
+        finally:
+            signal.set_wakeup_fd(previous)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1575,74 +1600,77 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         print("XSIM_BOOT_DISPATCHED", json.dumps(phases), flush=True)
 
-        stop_event = _install_stop_handlers()
-        home_ready_marker = session_dir / "home-ready"
-        home_ready_written = home_ready_marker.is_file()
-        deferred_loaded = not staged["deferred_jobs"]
+        marker = session_dir / "home-ready"
+        ready = marker.is_file()
+        loaded = not staged["deferred_jobs"]
         home_seen_at: float | None = None
         wallpaper_seen_at: float | None = None
         shm_path = socket_dir / "frames.shm"
-        shm_ratio_cache: dict[str, tuple[int, tuple[float, float, int]]] = {}
-        while not stop_event.is_set():
-            if not home_ready_written or not deferred_loaded:
-                home_ready_exists = home_ready_marker.is_file()
-                if "first_frame_ms" not in phases and _sample_shm_ratios(shm_path, cache=shm_ratio_cache) is not None:
+        cache: ShmCache = {}
+        with _install_stop_handlers() as wait:
+            delay = 0.0
+            while not wait(delay):
+                if ready and loaded:
+                    delay = 0.5
+                    continue
+                delay = 0.05
+                exists = marker.is_file()
+                if "first_frame_ms" not in phases and _sample_shm_ratios(shm_path, cache=cache) is not None:
                     mark_phase("first_frame_ms")
-                if home_seen_at is None and (home_ready_exists or _shm_has_home_ui(shm_path, cache=shm_ratio_cache)):
+                if home_seen_at is None and (exists or _shm_has_home_ui(shm_path, cache=cache)):
                     home_seen_at = time.monotonic()
                     mark_phase("home_ui_seen_ms")
                 if (
-                    not home_ready_exists
+                    not exists
                     and home_seen_at is not None
                     and args.boot_profile != "fast"
                     and wallpaper_seen_at is None
-                    and _shm_has_full_wallpaper(shm_path, cache=shm_ratio_cache)
+                    and _shm_has_full_wallpaper(shm_path, cache=cache)
                 ):
                     wallpaper_seen_at = time.monotonic()
                     mark_phase("wallpaper_seen_ms")
-                now_mono = time.monotonic()
-                should_trigger = _should_trigger_deferred_jobs(
+                if not _should_trigger_deferred_jobs(
                     boot_profile=str(args.boot_profile),
-                    home_ready_exists=home_ready_exists,
+                    home_ready_exists=exists,
                     home_seen_at=home_seen_at,
                     wallpaper_seen_at=wallpaper_seen_at,
-                    now_mono=now_mono,
+                    now_mono=time.monotonic(),
                     migration_ready=(not device_unmigrated) or migration_plist.is_file(),
-                )
-                if should_trigger:
-                    if not home_ready_written:
-                        home_ready_written = True
-                        if not home_ready_exists:
-                            with contextlib.suppress(OSError):
-                                home_ready_marker.write_text("1\n")
-                        mark_phase("home_ready_ms")
-                    if not deferred_loaded:
-                        deferred_loaded = True
-                        t_def = time.monotonic()
-                        res_def = run_darling(
-                            prefix,
-                            "shell",
-                            "/usr/bin/env",
-                            "-i",
-                            "XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1",
-                            *bootstrap_args("deferred", "deferred"),
-                            check=False,
-                        )
-                        phases["deferred_jobs_ms"] = elapsed(t_def)
-                        phases["deferred_done_ms"] = elapsed()
-                        phases["deferred_rc"] = res_def.returncode
-                        write_boot_phases()
-                        _sync_dserver_log(prefix, session_dir)
-            stop_event.wait(0.5 if home_ready_written and deferred_loaded else 0.05)
+                ):
+                    continue
+                if not ready:
+                    ready = True
+                    if not exists:
+                        with contextlib.suppress(OSError):
+                            marker.write_text("1\n")
+                    mark_phase("home_ready_ms")
+                if not loaded:
+                    loaded = True
+                    t_def = time.monotonic()
+                    res_def = run_darling(
+                        prefix,
+                        "shell",
+                        "/usr/bin/env",
+                        "-i",
+                        "XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1",
+                        *bootstrap_args("deferred", "deferred"),
+                        check=False,
+                    )
+                    phases["deferred_jobs_ms"] = elapsed(t_def)
+                    phases["deferred_done_ms"] = elapsed()
+                    phases["deferred_rc"] = res_def.returncode
+                    write_boot_phases()
+                    _sync_dserver_log(prefix, session_dir)
+                delay = 0.5
 
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            run_darling(
-                prefix,
-                "shutdown",
-                env_extra={"XSIM_FAST_SHUTDOWN": "1"},
-                check=False,
-                timeout=2.0,
-            )
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                run_darling(
+                    prefix,
+                    "shutdown",
+                    env_extra={"XSIM_FAST_SHUTDOWN": "1"},
+                    check=False,
+                    timeout=2.0,
+                )
         return 0
     finally:
         _sync_dserver_log(prefix, session_dir)

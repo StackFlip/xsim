@@ -155,7 +155,7 @@ sha256 = "d1f799584ec33603a740824aa4988537e101b2f3811eabf8ebde52b9be34d513"
 [[files]]
 path = "display/net_proxy_sim.c"
 group = "display"
-sha256 = "b84e0540354fcb731ca62203a3b447602482632514cdaa5ba15b00ae7f3d437b"
+sha256 = "759d3e11ae465e737b6dc3003a81040c45d621a3dadfceb088766ca6f8d3f236"
 
 [[files]]
 path = "display/protocol.h"
