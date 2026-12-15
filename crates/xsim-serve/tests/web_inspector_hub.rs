@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -14,7 +15,7 @@ use xsim_serve::server::ServeHandle;
 use xsim_serve::web_inspector::WebInspectorHub;
 
 #[cfg(test)]
-fn guest(path: &std::path::Path, pid: u32) -> thread::JoinHandle<()> {
+fn guest(path: &Path, pid: u32) -> thread::JoinHandle<()> {
     let mut socket = UnixStream::connect(path).unwrap();
     writeln!(socket, "{}", json!({"op":"hello","pid":pid})).unwrap();
     thread::spawn(move || {
@@ -178,13 +179,13 @@ fn unresponsive_guest_returns_a_bounded_rpc_error() {
     assert_eq!(hub.client_count(), 0);
 }
 
-#[test]
+#[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
     reason = "test owns its unique temporary socket directory"
 )]
-fn serve_handle_binds_routes_and_cleans_webinspector_socket() {
-    let dir = std::env::temp_dir().join(format!("xsim-wir-serve-{}", std::process::id()));
+fn start_inspector(tag: &str) -> (ServeHandle, SocketAddr, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("xsim-wir-{tag}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).unwrap();
     let wi_sock = dir.join("webinspector.sock");
@@ -195,18 +196,21 @@ fn serve_handle_binds_routes_and_cleans_webinspector_socket() {
         serve_socket: Some(dir.join("serve.sock")),
         prefetch_dyld_dir: None,
         http_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-        ffmpeg_bin: std::path::PathBuf::from("ffmpeg"),
+        ffmpeg_bin: PathBuf::from("ffmpeg"),
         verbosity: LogVerbosity::Quiet,
         a11y_socket: None,
         audio_socket: None,
-        webinspector_socket: Some(wi_sock.clone()),
+        webinspector_socket: Some(wi_sock),
         audio_backend: AudioBackendKind::Null,
         control: None,
     };
     let handle = ServeHandle::start(&cfg).unwrap();
     let addr = handle.bound_http_addr().unwrap();
-    let app = guest(&wi_sock, 42);
+    (handle, addr, dir)
+}
 
+#[cfg(test)]
+fn wait_for_app(addr: SocketAddr) {
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut ready = false;
     while Instant::now() < deadline {
@@ -227,7 +231,14 @@ fn serve_handle_binds_routes_and_cleans_webinspector_socket() {
         ready,
         "expected /health to report webinspector_clients == 1"
     );
+}
 
+#[test]
+fn serve_handle_binds_routes_and_cleans_webinspector_socket() {
+    let (handle, addr, dir) = start_inspector("serve");
+    let wi_sock = dir.join("webinspector.sock");
+    let app = guest(&wi_sock, 42);
+    wait_for_app(addr);
     let reply = exchange(
         UnixStream::connect(&wi_sock).unwrap(),
         "Runtime.evaluate",
@@ -240,4 +251,97 @@ fn serve_handle_binds_routes_and_cleans_webinspector_socket() {
     app.join().unwrap();
     assert!(!wi_sock.exists());
     drop(std::fs::remove_dir_all(&dir));
+}
+
+const WEB_TEXT: &str = "\"'); throw 1; // \\ ` ${bad} \n\t\u{2028}\u{1f680}\u{627}";
+
+#[cfg(test)]
+fn post_web_text(addr: SocketAddr, text: &str, status: u16) -> Value {
+    let body = json!({"type":"text","mode":"web","text":text}).to_string();
+    let mut http = TcpStream::connect(addr).unwrap();
+    http.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    write!(http, "POST /input HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut response = String::new();
+    http.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(
+        head.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{response}"
+    );
+    serde_json::from_str(body).unwrap()
+}
+
+#[cfg(test)]
+fn verify_web_expression(script: &str) {
+    for fragment in [
+        "document.activeElement",
+        "HTMLInputElement",
+        "HTMLTextAreaElement",
+        "field.readOnly",
+        "field.setRangeText(",
+        "field.isContentEditable",
+        "window.getSelection()",
+        "range.deleteContents()",
+        "document.createTextNode(text)",
+        "new Event('input', {bubbles: true})",
+        "new Event('change', {bubbles: true})",
+    ] {
+        assert!(script.contains(fragment), "{fragment}");
+    }
+    assert!(!script.contains("innerHTML"));
+    let (_, argument) = script.rsplit_once("})(").unwrap();
+    let literal = argument.strip_suffix(')').unwrap();
+    assert_eq!(literal, serde_json::to_string(WEB_TEXT).unwrap());
+    assert_eq!(serde_json::from_str::<String>(literal).unwrap(), WEB_TEXT);
+}
+
+#[cfg(test)]
+fn web_text_guest(path: &Path) -> thread::JoinHandle<()> {
+    let mut app = UnixStream::connect(path).unwrap();
+    writeln!(app, "{}", json!({"op":"hello","pid":73})).unwrap();
+    thread::spawn(move || {
+        let mut requests = BufReader::new(app.try_clone().unwrap()).lines();
+        for result in [None, Some(json!(true)), Some(json!(false)), Some(json!(42))] {
+            let req: Value = serde_json::from_str(&requests.next().unwrap().unwrap()).unwrap();
+            assert_eq!(req["op"], "targets");
+            let pages = if result.is_none() {
+                json!([])
+            } else {
+                json!([{"target_id":"wv-73-0"}])
+            };
+            writeln!(app, "{}", json!({"req_id":req["req_id"],"result":pages})).unwrap();
+            let Some(result) = result else { continue };
+            let eval: Value = serde_json::from_str(&requests.next().unwrap().unwrap()).unwrap();
+            assert_eq!(eval["op"], "eval");
+            assert_eq!(eval["target_id"], "wv-73-0");
+            verify_web_expression(eval["expression"].as_str().unwrap());
+            writeln!(app, "{}", json!({"req_id":eval["req_id"],"result":result})).unwrap();
+        }
+    })
+}
+
+#[test]
+fn web_text_requires_an_editable_target_and_positive_confirmation() {
+    let (handle, addr, dir) = start_inspector("text");
+    let unavailable = json!({"error":"web_target_unavailable"});
+    assert_eq!(post_web_text(addr, WEB_TEXT, 503), unavailable);
+    let app = web_text_guest(&dir.join("webinspector.sock"));
+    wait_for_app(addr);
+    assert_eq!(post_web_text(addr, "", 400), json!({"error":"empty_text"}));
+    assert_eq!(post_web_text(addr, WEB_TEXT, 503), unavailable);
+    assert_eq!(
+        post_web_text(addr, WEB_TEXT, 200),
+        json!({"ok":true,"forwarded":0})
+    );
+    assert_eq!(
+        post_web_text(addr, WEB_TEXT, 409),
+        json!({"error":"web_field_not_editable"})
+    );
+    assert_eq!(
+        post_web_text(addr, WEB_TEXT, 502),
+        json!({"error":"web_evaluation_failed"})
+    );
+    handle.shutdown();
+    app.join().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

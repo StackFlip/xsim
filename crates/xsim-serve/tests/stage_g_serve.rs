@@ -1,5 +1,7 @@
 //! End-to-end Stage G tests for `xsim-serve`: zero-subprocess codecs, Ogg/Opus, multi-display, OAuth2/JWT, Hub, and HTTP MCP.
 
+#![forbid(unsafe_code)]
+
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -157,6 +159,16 @@ fn assert_screenshot(
 ) -> Result<(), Box<dyn Error>> {
     let (status, png) = http_req(addr, "GET", path, &[], &[])?;
     assert_eq!(status, 200);
+    if path == "/screenshot.png" {
+        let image = mcp_tool(addr, "xsim.screenshot", &serde_json::json!({}))?;
+        assert_eq!(
+            image
+                .get("data")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("missing image")?,
+            xsim_serve::websocket::base64_encode(&png)
+        );
+    }
     let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info()?;
     let mut pixels = [0; 24];
     let info = reader.next_frame(&mut pixels)?;
@@ -1304,6 +1316,124 @@ fn expect_touch(
     Ok(())
 }
 
+fn mcp_tool(
+    addr: SocketAddr,
+    name: &str,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":name,"arguments":args}
+    }))?;
+    let (status, raw) = http_req(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Content-Type", "application/json")],
+        &body,
+    )?;
+    assert_eq!(status, 200);
+    let mut response: serde_json::Value = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        response.pointer("/result/isError"),
+        Some(&serde_json::Value::Bool(false)),
+        "{response}"
+    );
+    Ok(response
+        .pointer_mut("/result/content/0")
+        .ok_or("missing content")?
+        .take())
+}
+
+fn check_oriented_input(
+    addr: SocketAddr,
+    socket: &mut UnixStream,
+    (w, h): (f64, f64),
+    from: (f64, f64),
+    to: (f64, f64),
+) -> Result<(), Box<dyn Error>> {
+    use serde_json::json;
+    // Raw width 400 implies 1x even when the displayed width is 800.
+    for tap in [
+        json!({"type":"tap","x":0.2*w,"y":0.3*h}),
+        json!({"type":"tap","x":0.1*w,"y":0.15*h,"scale":2}),
+        json!({"type":"tap","x":0.2,"y":0.3,"normalized":true}),
+    ] {
+        assert_eq!(input_request(addr, &tap)?, 200);
+        expect_touch(socket, 1, from)?;
+        expect_touch(socket, 2, from)?;
+    }
+    mcp_tool(addr, "xsim.tap", &json!({"x_norm":0.2,"y_norm":0.3}))?;
+    expect_touch(socket, 1, from)?;
+    expect_touch(socket, 2, from)?;
+
+    for (normalized, width, height) in [(true, 1.0, 1.0), (false, w, h)] {
+        let swipe = json!({"type":"swipe","normalized":normalized,"steps":2,"duration_ms":20,
+            "from_x":0.2*width,"from_y":0.3*height,"to_x":0.8*width,"to_y":0.7*height});
+        assert_eq!(input_request(addr, &swipe)?, 200);
+        expect_touch(socket, 1, from)?;
+        expect_touch(socket, 3, (0.5, 0.5))?;
+        expect_touch(socket, 3, to)?;
+        expect_touch(socket, 2, to)?;
+    }
+    mcp_tool(
+        addr,
+        "xsim.swipe",
+        &json!({"steps":1,"duration_ms":20,
+        "x1_norm":0.2,"y1_norm":0.3,"x2_norm":0.8,"y2_norm":0.7}),
+    )?;
+    expect_touch(socket, 1, from)?;
+    expect_touch(socket, 3, to)?;
+    expect_touch(socket, 2, to)?;
+
+    // The viewer already sent the inverted coordinates over binary HTTP.
+    for (tag, phase) in [(1, 1), (3, 2)] {
+        let body = [tag, 0, 0x07, 0xd0, 0x0b, 0xb8];
+        assert_eq!(http_req(addr, "POST", "/input", &[], &body)?.0, 200);
+        expect_touch(socket, phase, (0.2, 0.3))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn oriented_json_and_mcp_match_screenshots_while_binary_stays_raw() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("oriented-input")?;
+    let handle = ServeHandle::start(&base_cfg(&root, false))?;
+    let addr = handle.bound_http_addr().ok_or("address")?;
+    let mut socket = input_client(&root, &handle)?;
+    handle.store().publish(
+        RawFrame {
+            seq: 1,
+            width: 400,
+            height: 800,
+            bytes_per_row: 1600,
+            pixel_format: XSIM_FRAME_BGRA,
+            transport: FrameTransport::Inline,
+            received_at: Instant::now(),
+            pixels: vec![0; 400 * 800 * 4].into(),
+        },
+        0,
+    );
+    let path = "/control/orientation?state_only=1";
+    for (name, dims, from, to) in [
+        ("portrait", (400.0, 800.0), (0.2, 0.3), (0.8, 0.7)),
+        ("landscape-left", (800.0, 400.0), (0.7, 0.2), (0.3, 0.8)),
+        ("landscape-right", (800.0, 400.0), (0.3, 0.8), (0.7, 0.2)),
+        (
+            "portrait-upside-down",
+            (400.0, 800.0),
+            (0.8, 0.7),
+            (0.2, 0.3),
+        ),
+    ] {
+        assert_eq!(http_req(addr, "POST", path, &[], name.as_bytes())?.0, 200);
+        check_oriented_input(addr, &mut socket, dims, from, to)?;
+    }
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[test]
 fn inferred_tap_scale_and_interpolated_swipes() -> Result<(), Box<dyn Error>> {
     use serde_json::json;
@@ -1397,25 +1527,66 @@ fn hardware_button_taps_holds_and_face_id_gestures() -> Result<(), Box<dyn Error
         read_indigo_tuples(&mut socket, 4)?,
         [[3, 0, 1], [3, 0, 2], [3, 0, 1], [3, 0, 2]]
     );
-    for (gesture, from, to, steps, hold_ticks) in [
-        ("control-center", (0.88, 0.025), (0.88, 0.35), 12, 0),
-        ("notification-center", (0.35, 0.02), (0.35, 0.45), 12, 0),
-        ("back", (0.008, 0.5), (0.72, 0.5), 14, 0),
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn named_gestures_follow_all_display_edges_without_a_frame() -> Result<(), Box<dyn Error>> {
+    use serde_json::json;
+    let root = temp_dir("edges")?;
+    let handle = ServeHandle::start(&base_cfg(&root, false))?;
+    let addr = handle.bound_http_addr().ok_or("address")?;
+    let mut socket = input_client(&root, &handle)?;
+    let path = "/control/orientation?state_only=1";
+    for (orientation, control, notification, back) in [
+        (
+            "portrait",
+            ((0.88, 0.025), (0.88, 0.35)),
+            ((0.35, 0.02), (0.35, 0.45)),
+            ((0.008, 0.5), (0.72, 0.5)),
+        ),
+        (
+            "landscape-left",
+            ((0.975, 0.88), (0.65, 0.88)),
+            ((0.98, 0.35), (0.55, 0.35)),
+            ((0.5, 0.008), (0.5, 0.72)),
+        ),
+        (
+            "landscape-right",
+            ((0.025, 0.12), (0.35, 0.12)),
+            ((0.02, 0.65), (0.45, 0.65)),
+            ((0.5, 0.992), (0.5, 0.28)),
+        ),
+        (
+            "portrait-upside-down",
+            ((0.12, 0.975), (0.12, 0.65)),
+            ((0.65, 0.98), (0.65, 0.55)),
+            ((0.992, 0.5), (0.28, 0.5)),
+        ),
     ] {
         assert_eq!(
-            input_request(addr, &json!({"type":"gesture","gesture":gesture}))?,
+            http_req(addr, "POST", path, &[], orientation.as_bytes())?.0,
             200
         );
-        expect_touch(&mut socket, 1, from)?;
-        assert_eq!(
-            read_indigo_tuples(&mut socket, steps - 1)?,
-            vec![[1, 0, 3]; steps - 1]
-        );
-        expect_touch(&mut socket, 3, to)?;
-        for _ in 0..hold_ticks {
+        for (gesture, (from, to), steps) in [
+            ("control-center", control, 12),
+            ("notification-center", notification, 12),
+            ("back", back, 14),
+        ] {
+            assert_eq!(
+                input_request(addr, &json!({"type":"gesture","gesture":gesture}))?,
+                200
+            );
+            expect_touch(&mut socket, 1, from)?;
+            assert_eq!(
+                read_indigo_tuples(&mut socket, steps - 1)?,
+                vec![[1, 0, 3]; steps - 1]
+            );
             expect_touch(&mut socket, 3, to)?;
+            expect_touch(&mut socket, 2, to)?;
         }
-        expect_touch(&mut socket, 2, to)?;
     }
     handle.shutdown();
     fs::remove_dir_all(root)?;
@@ -1432,9 +1603,13 @@ fn text_modes_choose_hid_or_exact_utf8_paste_and_propagate_failure() -> Result<(
         &simctl_bin,
         r#"#!/bin/sh
 set -eu
-test "$*" = "--engine docker simctl pbcopy device"
-cat > "$XSIM_STATE_DIR/clipboard"
-test ! -f "$XSIM_STATE_DIR/fail"
+case "$*" in
+    "--engine docker simctl pbcopy device")
+        cat > "$XSIM_STATE_DIR/clipboard"
+        test ! -f "$XSIM_STATE_DIR/fail" ;;
+    "--engine docker simctl pbpaste device") cat "$XSIM_STATE_DIR/clipboard" ;;
+    *) exit 1 ;;
+esac
 "#,
     )?;
     fs::set_permissions(&simctl_bin, fs::Permissions::from_mode(0o700))?;
@@ -1450,10 +1625,14 @@ test ! -f "$XSIM_STATE_DIR/fail"
     let mut socket = input_client(&root, &handle)?;
     let clipboard = root.join("clipboard");
     for (mode, text) in [
-        ("auto", "é العربية"),
+        (
+            "auto",
+            "\u{e9} \u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629}",
+        ),
         ("auto", &"x".repeat(65)),
         ("auto", "a\tb"),
         ("paste", "short"),
+        ("paste", &"x".repeat(128 * 1024)),
     ] {
         let body = json!({"type":"text","text":text,"mode":mode});
         assert_eq!(input_request(addr, &body)?, 200);
@@ -1466,7 +1645,7 @@ test ! -f "$XSIM_STATE_DIR/fail"
     fs::write(root.join("fail"), "")?;
     for (mode, status) in [("auto", 502), ("hid", 400), ("invalid", 400)] {
         assert_eq!(
-            input_request(addr, &json!({"type":"text","mode":mode,"text":"aé"}))?,
+            input_request(addr, &json!({"type":"text","mode":mode,"text":"a\u{e9}"}))?,
             status
         );
     }
@@ -1495,9 +1674,21 @@ fn hub_binary_fallback_delivers_button_taps_and_pointer_events() -> Result<(), B
     assert_eq!(status, 200);
     let html = String::from_utf8(html)?;
     let headers = &[("Content-Type", "application/octet-stream")];
-    for (label, code) in [("Home", 0_u8), ("Lock", 1)] {
+    assert!(!html.contains("innerHTML"));
+    assert!(html.contains("name.textContent = d.name;"));
+    assert!(html.contains("state.textContent = d.state;"));
+    assert!(html.contains(r#"onclick="appSwitcher()">App Switcher"#));
+    assert!(html.contains("JSON.stringify({type:'gesture', gesture:'app-switcher'})"));
+    for (label, code) in [
+        ("Home", 0_u16),
+        ("Lock", 1),
+        ("Volume Up", 405),
+        ("Volume Down", 406),
+        ("Ringer", 401),
+    ] {
         assert!(html.contains(&format!(r#"onclick="sendBtn({code})">{label}"#)));
-        let body = [10, 0, 0, code, 0, 0];
+        let [high, low] = code.to_be_bytes();
+        let body = [10, 0, high, low, 0, 0];
         assert_eq!(http_req(addr, "POST", "/input", headers, &body)?.0, 200);
         let button = u32::from(code);
         assert_eq!(
@@ -1527,7 +1718,11 @@ set -eu
 case "$*" in
     "--engine podman simctl ui device orientation portrait"|"--engine podman simctl ui device orientation landscape-left") ;;
     "--engine podman simctl pbcopy device") cat > "$XSIM_STATE_DIR/clipboard" ;;
-    "--engine podman simctl pbpaste device") cat "$XSIM_STATE_DIR/clipboard" ;;
+    "--engine podman simctl pbpaste device")
+        cd "$XSIM_STATE_DIR"
+        if test -f stale; then printf 'stale'; exit 0; fi
+        if test -f delayed; then rm delayed; printf 'stale'; exit 0; fi
+        cat clipboard ;;
     *) exit 1 ;;
 esac
 "#,
@@ -1541,6 +1736,50 @@ esac
         engine: "podman".to_owned(),
     });
     Ok(cfg)
+}
+
+#[test]
+fn stale_pasteboard_and_missing_web_inspector_never_type_into_native_fields()
+-> Result<(), Box<dyn Error>> {
+    use serde_json::json;
+    let root = temp_dir("confirm")?;
+    let handle = ServeHandle::start(&hub_control_config(&root)?)?;
+    let addr = handle.bound_http_addr().ok_or("address")?;
+    let mut socket = input_client(&root, &handle)?;
+    let web = json!({"type":"text","mode":"web","text":"secret"});
+    let (status, body) = http_req(addr, "POST", "/input", &[], &serde_json::to_vec(&web)?)?;
+    assert_eq!(status, 503);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body)?,
+        json!({"error":"web_target_unavailable"})
+    );
+    assert!(!root.join("clipboard").exists());
+
+    let paste = json!({"type":"text","mode":"paste","text":"  exact\n"});
+    fs::write(root.join("stale"), "")?;
+    let (status, body) = http_req(addr, "POST", "/input", &[], &serde_json::to_vec(&paste)?)?;
+    assert_eq!(status, 504);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body)?,
+        json!({"error":"clipboard_unconfirmed"})
+    );
+    // A subsequent explicit native key is the first input received.
+    assert_eq!(
+        input_request(addr, &json!({"type":"text","text":"a"}))?,
+        200
+    );
+    assert_eq!(read_indigo_tuples(&mut socket, 2)?, [[2, 4, 1], [2, 4, 2]]);
+
+    fs::rename(root.join("stale"), root.join("delayed"))?;
+    assert_eq!(input_request(addr, &paste)?, 200);
+    assert!(!root.join("delayed").exists());
+    assert_eq!(
+        read_indigo_tuples(&mut socket, 4)?,
+        [[2, 0xE3, 1], [2, 0x19, 1], [2, 0x19, 2], [2, 0xE3, 2]]
+    );
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]

@@ -1,4 +1,11 @@
 //! Headless `serve-sim` AVCC `H.264` / `MJPEG` video, `Opus` audio, `PNG` capture, web hub, HTTP `MCP`, and binary `WebSocket` HID contract (ADR-0003).
+//!
+//! JSON `POST /input` taps and swipes use the oriented screenshot, as do MCP
+//! tools. Binary HTTP and WebSocket touches use the raw framebuffer.
+//! For text, `mode: "web"` edits the active field of the default `WebInspector`
+//! target. Missing targets and non-editable fields return errors without
+//! issuing HID or paste events. Clients can explicitly retry with `"auto"`
+//! for native fields. Auto chooses between HID and verified clipboard paste.
 
 pub mod a11y;
 #[forbid(unsafe_code)]
@@ -929,11 +936,11 @@ mod tests {
         assert!(bad_rot_hdr.contains("400 Bad Request"));
         let (rot_hdr, _) = http_post_raw(addr, "/control/orientation", b"landscape-left");
         assert!(rot_hdr.contains("200 OK"));
-        let (cp_post_hdr, _) = http_post_raw(addr, "/clipboard", "hello ios\n✓".as_bytes());
+        let (cp_post_hdr, _) = http_post_raw(addr, "/clipboard", "hello ios\n\u{2713}".as_bytes());
         assert!(cp_post_hdr.contains("200 OK"));
         let (cp_get_hdr, cp_body) = http_get(addr, "/clipboard");
         assert!(cp_get_hdr.contains("200 OK"));
-        assert_eq!(String::from_utf8(cp_body).unwrap(), "hello ios\n✓");
+        assert_eq!(String::from_utf8(cp_body).unwrap(), "hello ios\n\u{2713}");
 
         let logged = fs::read_to_string(&log_file).unwrap();
         let expected_env = format!(

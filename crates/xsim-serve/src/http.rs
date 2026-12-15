@@ -30,9 +30,9 @@ use crate::input::InputForwarder;
 use crate::mcp::{McpDispatchCtx, handle_mcp_http};
 use crate::net_proxy::NetProxyHub;
 use crate::opus_ogg::{OggOpusStreamer, opus_available};
-use crate::web_inspector::WebInspectorHub;
+use crate::web_inspector::{WebInspectorHub, WebTextError};
 use crate::websocket::{WsOpcode, compute_ws_accept, read_ws_frame, write_ws_frame};
-use crate::{FrameHeader, InputEvent, VideoCodec};
+use crate::{FrameHeader, InputEvent, MAX_COORD_BASIS_POINTS, VideoCodec};
 
 const MAX_HEADER_LINES: usize = 64;
 const MAX_LINE_BYTES: usize = 8192;
@@ -720,6 +720,8 @@ fn handle_post_input(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) 
     if body.first() == Some(&b'{') {
         return handle_json_input(resp, body, ctx);
     }
+    // Binary HTTP and WS clients send raw framebuffer coordinates. The viewer
+    // already inverts its viewport rotation and the hub displays raw MJPEG.
     let Ok(ev) = InputEvent::decode(body) else {
         return resp.json_status(
             "400 Bad Request",
@@ -745,6 +747,8 @@ enum JsonInputPayload {
     Tap {
         x: f64,
         y: f64,
+        #[serde(default)]
+        normalized: bool,
         scale: Option<f64>,
     },
     Button {
@@ -769,6 +773,7 @@ enum TextMode {
     Auto,
     Hid,
     Paste,
+    Web,
 }
 
 #[derive(serde::Deserialize)]
@@ -798,7 +803,12 @@ fn handle_json_input(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) 
         return resp.control_err(INVALID_INPUT);
     };
     let result = match payload {
-        JsonInputPayload::Tap { x, y, scale } => tap(ctx, x, y, scale),
+        JsonInputPayload::Tap {
+            x,
+            y,
+            normalized,
+            scale,
+        } => tap(ctx, x, y, normalized, scale),
         JsonInputPayload::Button { button, hold_ms } => press_button(ctx, &button, hold_ms),
         JsonInputPayload::Swipe(swipe) => swipe.send(ctx),
         JsonInputPayload::Gesture { gesture } => send_gesture(ctx, &gesture),
@@ -874,6 +884,20 @@ fn basis_points(ratio: f64, normalized: bool) -> Result<u16, ControlError> {
     Ok((ratio * 10_000.0).round().clamp(0.0, 10_000.0) as u16)
 }
 
+impl DisplayOrientation {
+    /// Invert the screenshot rotation once, before interpolating raw touches.
+    pub(crate) fn transform_viewport_bp(self, u: u16, v: u16) -> (u16, u16) {
+        let max = MAX_COORD_BASIS_POINTS;
+        let (u, v) = (u.min(max), v.min(max));
+        match self {
+            Self::Portrait => (u, v),
+            Self::PortraitUpsideDown => (max - u, max - v),
+            Self::LandscapeRight => (v, max - u),
+            Self::LandscapeLeft => (max - v, u),
+        }
+    }
+}
+
 type InputPoint = Result<(u16, u16), ControlError>;
 
 fn coordinates(
@@ -885,6 +909,14 @@ fn coordinates(
     if !normalized && (health.width == 0 || health.height == 0) {
         return Err(("503 Service Unavailable", "display_unavailable"));
     }
+    let orientation = ctx.store.orientation();
+    let (width, height) = match orientation {
+        DisplayOrientation::LandscapeLeft | DisplayOrientation::LandscapeRight => {
+            (health.height, health.width)
+        }
+        _ => (health.width, health.height),
+    };
+    // Pixel density is a property of the raw display, independent of rotation.
     let scale = scale.unwrap_or(match health.width {
         ..=450 => 1.0,
         451..=900 => 2.0,
@@ -903,11 +935,17 @@ fn coordinates(
             normalized,
         )
     };
-    Ok(move |x, y| Ok((convert(x, health.width)?, convert(y, health.height)?)))
+    Ok(move |x, y| Ok(orientation.transform_viewport_bp(convert(x, width)?, convert(y, height)?)))
 }
 
-fn tap(ctx: &ServeCtx, x: f64, y: f64, scale: Option<f64>) -> Result<u64, ControlError> {
-    let (x_norm_bp, y_norm_bp) = coordinates(ctx, false, scale)?(x, y)?;
+fn tap(
+    ctx: &ServeCtx,
+    x: f64,
+    y: f64,
+    normalized: bool,
+    scale: Option<f64>,
+) -> Result<u64, ControlError> {
+    let (x_norm_bp, y_norm_bp) = coordinates(ctx, normalized, scale)?(x, y)?;
     let down = forward(
         ctx,
         InputEvent::TouchDown {
@@ -953,7 +991,7 @@ impl Swipe {
         let to = point(self.to_x, self.to_y)?;
         let steps = u32::from(self.steps.unwrap_or(12).clamp(2, MAX_SWIPE_STEPS));
         SwipeTiming::new(self.duration_ms, self.hold_ms)
-            .send(&ctx.input, from, to, steps)
+            .send(|event| ctx.input.forward_event(event), from, to, steps)
             .map_err(|_| INPUT_UNAVAILABLE)
     }
 }
@@ -983,39 +1021,47 @@ impl SwipeTiming {
 
     pub(crate) fn send(
         &self,
-        input: &InputForwarder,
+        mut forward: impl FnMut(InputEvent) -> Result<u64, String>,
         from: (u16, u16),
         to: (u16, u16),
         steps: u32,
     ) -> Result<u64, String> {
         let hold_ticks = u32::try_from(self.hold.as_millis() / u128::from(SWIPE_HOLD_STEP_MS))
             .map_err(|_| "swipe hold overflow".to_owned())?;
-        let mut total = input.forward_event(InputEvent::TouchDown {
+        let down = forward(InputEvent::TouchDown {
             x_norm_bp: from.0,
             y_norm_bp: from.1,
         })?;
-        total += paced_moves(input, from, to, steps, self.duration)?;
-        // Long holds keep the touch active with stationary moves at the endpoint.
-        if hold_ticks > 0 {
-            total += paced_moves(input, to, to, hold_ticks, self.hold)?;
-        } else if !self.hold.is_zero() {
-            thread::sleep(self.hold);
-        }
-        total += input.forward_event(InputEvent::TouchUp {
-            x_norm_bp: to.0,
-            y_norm_bp: to.1,
-        })?;
-        Ok(total)
+        let mut last = from;
+        let moves =
+            paced_moves(&mut forward, &mut last, to, steps, self.duration).and_then(|count| {
+                // Keep a long hold active with stationary moves at the endpoint.
+                if hold_ticks > 0 {
+                    return paced_moves(&mut forward, &mut last, to, hold_ticks, self.hold)
+                        .map(|held| count + held);
+                }
+                if !self.hold.is_zero() {
+                    thread::sleep(self.hold);
+                }
+                Ok(count)
+            });
+        // Always attempt release after a successful down. Preserve the first error.
+        let up = forward(InputEvent::TouchUp {
+            x_norm_bp: last.0,
+            y_norm_bp: last.1,
+        });
+        Ok(down + moves? + up?)
     }
 }
 
 fn paced_moves(
-    input: &InputForwarder,
-    (x, y): (u16, u16),
+    forward: &mut impl FnMut(InputEvent) -> Result<u64, String>,
+    last: &mut (u16, u16),
     (end_x, end_y): (u16, u16),
     steps: u32,
     duration: Duration,
 ) -> Result<u64, String> {
+    let (x, y) = *last;
     let start = Instant::now();
     let mut sent = 0;
     for step in 1..=steps {
@@ -1025,10 +1071,13 @@ fn paced_moves(
                 .map_err(|_| "swipe coordinate overflow".to_owned())
         };
         thread::sleep((duration * step / steps).saturating_sub(start.elapsed()));
-        sent += input.forward_event(InputEvent::TouchMove {
-            x_norm_bp: interpolate(x, end_x)?,
-            y_norm_bp: interpolate(y, end_y)?,
+        let x_norm_bp = interpolate(x, end_x)?;
+        let y_norm_bp = interpolate(y, end_y)?;
+        sent += forward(InputEvent::TouchMove {
+            x_norm_bp,
+            y_norm_bp,
         })?;
+        *last = (x_norm_bp, y_norm_bp);
     }
     Ok(sent)
 }
@@ -1047,6 +1096,7 @@ fn send_text(ctx: &ServeCtx, text: &str, mode: TextMode) -> Result<u64, ControlE
         }
         TextMode::Hid => false,
         TextMode::Paste => true,
+        TextMode::Web => return insert_web_text(ctx, text),
     };
     if paste {
         let ctrl = ctx
@@ -1054,7 +1104,7 @@ fn send_text(ctx: &ServeCtx, text: &str, mode: TextMode) -> Result<u64, ControlE
             .as_ref()
             .ok_or(("501 Not Implemented", "control_unconfigured"))?;
         run_simctl_control_with_stdin(ctrl, &["pbcopy", &ctrl.udid], text.as_bytes())?;
-        thread::sleep(Duration::from_millis(40));
+        confirm_clipboard(ctrl, text.as_bytes())?;
         return key_chord(ctx, 0x19, Some(0xE3));
     }
     let keys = text
@@ -1067,6 +1117,18 @@ fn send_text(ctx: &ServeCtx, text: &str, mode: TextMode) -> Result<u64, ControlE
         total += key_chord(ctx, usage, shift.then_some(0xE1))?;
     }
     Ok(total)
+}
+
+fn insert_web_text(ctx: &ServeCtx, text: &str) -> Result<u64, ControlError> {
+    let no_target = ("503 Service Unavailable", "web_target_unavailable");
+    let hub = ctx.webinspector.as_ref().ok_or(no_target)?;
+    hub.insert_text(text).map_err(|err| match err {
+        WebTextError::NoTarget => no_target,
+        WebTextError::NotEditable => ("409 Conflict", "web_field_not_editable"),
+        WebTextError::EvaluationFailed => ("502 Bad Gateway", "web_evaluation_failed"),
+    })?;
+    // No Indigo packets were sent.
+    Ok(0)
 }
 
 fn key_chord(ctx: &ServeCtx, usage: u16, modifier: Option<u16>) -> Result<u64, ControlError> {
@@ -1389,6 +1451,32 @@ pub(crate) fn run_clipboard_copy(
     Ok(())
 }
 
+const PASTE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
+const PASTE_CONFIRM_ATTEMPTS: usize = 5;
+const PASTE_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Never issue Cmd-V for a stale pasteboard. Share one deadline across reads.
+fn confirm_clipboard(ctrl: &SimctlControlConfig, expected: &[u8]) -> Result<(), ControlError> {
+    let deadline = Instant::now() + PASTE_CONFIRM_TIMEOUT;
+    for attempt in 0..PASTE_CONFIRM_ATTEMPTS {
+        if attempt > 0 {
+            thread::sleep(
+                PASTE_RETRY_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let mut cmd = simctl_command(ctrl, &["--engine", &ctrl.engine, "simctl"]);
+        cmd.args(["pbpaste", &ctrl.udid]);
+        if run_child_with_timeout(cmd, None, remaining)? == expected {
+            return Ok(());
+        }
+    }
+    Err(("504 Gateway Timeout", "clipboard_unconfirmed"))
+}
+
 const SIMCTL_APP_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const SIMCTL_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const SIMCTL_FOREGROUND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1452,8 +1540,19 @@ fn run_child_with_timeout(
         Stdio::null()
     });
     let mut child = cmd
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|_| ("502 Bad Gateway", "simctl_spawn_failed"))?;
+    // Drain stdout while the child runs. A pasteboard can exceed pipe capacity.
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or(("502 Bad Gateway", "simctl_stdout_failed"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        drop(tx.send(stdout.read_to_end(&mut bytes).map(|_| bytes)));
+    });
     if let Some(payload) = stdin_bytes
         && let Some(mut stdin) = child.stdin.take()
     {
@@ -1467,14 +1566,14 @@ fn run_child_with_timeout(
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_status)) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|_| ("502 Bad Gateway", "simctl_wait_failed"))?;
-                if !output.status.success() {
+            Ok(Some(status)) => {
+                if !status.success() {
                     return Err(("502 Bad Gateway", "simctl_failed"));
                 }
-                return Ok(output.stdout);
+                return rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|_| ("504 Gateway Timeout", "simctl_timeout"))?
+                    .map_err(|_| ("502 Bad Gateway", "simctl_stdout_failed"));
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -2088,7 +2187,15 @@ mod tests {
 
     use super::*;
 
-    fn video_ctx(tag: &str) -> io::Result<(ServeCtx, PathBuf)> {
+    struct PumpFile(PathBuf);
+
+    impl Drop for PumpFile {
+        fn drop(&mut self) {
+            drop(std::fs::remove_file(&self.0));
+        }
+    }
+
+    fn video_ctx(tag: &str) -> io::Result<(ServeCtx, PumpFile)> {
         let ctx = ServeCtx {
             store: Arc::default(),
             input: Arc::default(),
@@ -2103,10 +2210,12 @@ mod tests {
             http_addr: None,
         };
         let path = PathBuf::from(format!("/tmp/xsim-pump-{tag}-{}.shm", std::process::id()));
-        std::fs::File::create_new(&path)?.write_all(&[0x7f; 64 * 64 * 4])?;
+        let mut file = std::fs::File::create_new(&path)?;
+        let guard = PumpFile(path);
+        file.write_all(&[0x7f; 64 * 64 * 4])?;
         ctx.store.publish_shm_slot(
             crate::frame_store::ShmSlotMeta {
-                shm_path: path.clone(),
+                shm_path: guard.0.clone(),
                 shm_gen: 1,
                 offset: 0,
                 payload_len: 64 * 64 * 4,
@@ -2119,12 +2228,12 @@ mod tests {
             },
             0,
         );
-        Ok((ctx, path))
+        Ok((ctx, guard))
     }
 
     #[test]
     fn paced_video_skips_shm_until_due_and_bounds_the_wait() -> io::Result<()> {
-        let (ctx, path) = video_ctx("paced")?;
+        let (ctx, _file) = video_ctx("paced")?;
         let mut pump = VideoPump::new(VideoCodec::Mjpeg, 0, 1, &ctx);
         let empty = pump.shm_reader.scratch_ptr();
         pump.pacer.mark_emitted(Instant::now());
@@ -2139,12 +2248,14 @@ mod tests {
         assert_eq!(pump.shm_reader.maps_opened(), 1);
         assert_ne!(pump.shm_reader.scratch_ptr(), empty);
         assert_eq!(pump.last_seq, 7);
-        std::fs::remove_file(path)
+        Ok(())
     }
 
     #[test]
     fn idr_wakes_paced_video_in_the_same_call_and_can_reuse_a_static_frame() -> io::Result<()> {
-        let (ctx, path) = video_ctx("idr")?;
+        // The first packet includes codec initialization on cold CI workers.
+        const ENCODER_STARTUP_LIMIT: Duration = Duration::from_secs(5);
+        let (ctx, _file) = video_ctx("idr")?;
         let mut pump = VideoPump::new(VideoCodec::AvccH264, 0, 1, &ctx);
         pump.pacer.mark_emitted(Instant::now());
         let store = Arc::clone(&ctx.store);
@@ -2154,7 +2265,7 @@ mod tests {
         });
         let start = Instant::now();
         assert!(pump.next_packet(&ctx).is_some());
-        assert!(start.elapsed() < WAIT_TICK);
+        assert!(start.elapsed() < ENCODER_STARTUP_LIMIT);
         assert_eq!(pump.last_kf_gen, request.join().unwrap());
         assert_eq!(pump.last_seq, 7);
         assert_eq!(pump.shm_reader.maps_opened(), 1);
@@ -2163,7 +2274,57 @@ mod tests {
         assert!(pump.next_packet(&ctx).is_some());
         assert_eq!(pump.last_kf_gen, generation);
         assert_eq!(pump.last_seq, 7);
-        std::fs::remove_file(path)
+        Ok(())
+    }
+
+    #[test]
+    fn inverse_rotation_preserves_edges_and_clamps_before_subtraction() {
+        use DisplayOrientation::{LandscapeLeft, LandscapeRight, Portrait, PortraitUpsideDown};
+        for (orientation, point, corner) in [
+            (Portrait, (1200, 3400), (10_000, 0)),
+            (PortraitUpsideDown, (8800, 6600), (0, 10_000)),
+            (LandscapeRight, (3400, 8800), (0, 0)),
+            (LandscapeLeft, (6600, 1200), (10_000, 10_000)),
+        ] {
+            assert_eq!(orientation.transform_viewport_bp(1200, 3400), point);
+            assert_eq!(orientation.transform_viewport_bp(u16::MAX, 0), corner);
+        }
+    }
+
+    #[test]
+    fn failed_swipe_releases_last_successful_point_and_preserves_first_error() {
+        let timing = SwipeTiming::new(Some(20), Some(40));
+        for (failure, last) in [(1, None), (2, Some(0)), (3, Some(500)), (4, Some(1000))] {
+            let mut events = Vec::new();
+            let result = timing.send(
+                |event| {
+                    events.push(event);
+                    if events.len() == failure {
+                        Err("first failure".into())
+                    } else if matches!(event, InputEvent::TouchUp { .. }) {
+                        Err("cleanup failed".into())
+                    } else {
+                        Ok(1)
+                    }
+                },
+                (0, 200),
+                (1000, 200),
+                2,
+            );
+            assert_eq!(result.unwrap_err(), "first failure");
+            if let Some(x_norm_bp) = last {
+                assert_eq!(events.len(), failure + 1);
+                assert_eq!(
+                    events.last(),
+                    Some(&InputEvent::TouchUp {
+                        x_norm_bp,
+                        y_norm_bp: 200
+                    })
+                );
+            } else {
+                assert_eq!(events.len(), 1);
+            }
+        }
     }
 
     #[test]

@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 
 use crate::audio::AudioServer;
 use crate::config::SimctlControlConfig;
-use crate::encode::encode_bgra_to_png;
-use crate::frame_store::FrameStore;
+use crate::encode::encode_bgra_to_png_oriented;
+use crate::frame_store::{DisplayOrientation, FrameStore};
 use crate::http::SwipeTiming;
 use crate::hub::{SelfHubDescriptor, discover_fleet_devices};
 use crate::input::InputForwarder;
@@ -129,8 +129,8 @@ fn execute_tool(ctx: &McpDispatchCtx<'_>, name: &str, args: &Value) -> Result<Va
             }]))
         }
         "xsim.screenshot" => tool_screenshot(ctx, args),
-        "xsim.tap" => tool_tap(ctx.input, args),
-        "xsim.swipe" => tool_swipe(ctx.input, args),
+        "xsim.tap" => tool_tap(ctx.input, ctx.store.orientation(), args),
+        "xsim.swipe" => tool_swipe(ctx.input, ctx.store.orientation(), args),
         "xsim.key_press" => tool_key_press(ctx.input, args),
         "xsim.button" => tool_button(ctx.input, args),
         "xsim.clipboard_get" => tool_clipboard_get(ctx.control),
@@ -162,7 +162,7 @@ fn tool_screenshot(ctx: &McpDispatchCtx<'_>, args: &Value) -> Result<Value, Stri
         .store
         .latest_for_display(display_id)
         .ok_or_else(|| format!("no frame ingested for display_id {display_id}"))?;
-    let png_bytes = encode_bgra_to_png(&frame)?;
+    let png_bytes = encode_bgra_to_png_oriented(&frame, ctx.store.orientation())?;
     let b64 = base64_encode(&png_bytes);
     Ok(json!([{
         "type": "image",
@@ -171,9 +171,14 @@ fn tool_screenshot(ctx: &McpDispatchCtx<'_>, args: &Value) -> Result<Value, Stri
     }]))
 }
 
-fn tool_tap(input: &InputForwarder, args: &Value) -> Result<Value, String> {
+fn tool_tap(
+    input: &InputForwarder,
+    orientation: DisplayOrientation,
+    args: &Value,
+) -> Result<Value, String> {
     let x = norm_bp(req_f64(args, "x_norm")?)?;
     let y = norm_bp(req_f64(args, "y_norm")?)?;
+    let (x, y) = orientation.transform_viewport_bp(x, y);
     let _seq1 = input.forward_event(InputEvent::TouchDown {
         x_norm_bp: x,
         y_norm_bp: y,
@@ -185,12 +190,16 @@ fn tool_tap(input: &InputForwarder, args: &Value) -> Result<Value, String> {
     Ok(json!([{ "type": "text", "text": r#"{"ok":true,"action":"tap"}"# }]))
 }
 
-fn tool_swipe(input: &InputForwarder, args: &Value) -> Result<Value, String> {
-    let from = (
+fn tool_swipe(
+    input: &InputForwarder,
+    orientation: DisplayOrientation,
+    args: &Value,
+) -> Result<Value, String> {
+    let from = orientation.transform_viewport_bp(
         norm_bp(req_f64(args, "x1_norm")?)?,
         norm_bp(req_f64(args, "y1_norm")?)?,
     );
-    let to = (
+    let to = orientation.transform_viewport_bp(
         norm_bp(req_f64(args, "x2_norm")?)?,
         norm_bp(req_f64(args, "y2_norm")?)?,
     );
@@ -199,7 +208,7 @@ fn tool_swipe(input: &InputForwarder, args: &Value) -> Result<Value, String> {
         parse_opt_u64(args, "duration_ms")?,
         parse_opt_u64(args, "hold_ms")?,
     );
-    timing.send(input, from, to, steps)?;
+    timing.send(|event| input.forward_event(event), from, to, steps)?;
     Ok(json!([{ "type": "text", "text": r#"{"ok":true,"action":"swipe"}"# }]))
 }
 
@@ -385,7 +394,7 @@ mod tests {
             for bad in [json!(-1), json!(1.5), json!("220"), json!(true)] {
                 args[key] = bad;
                 assert_eq!(
-                    tool_swipe(&input, &args).unwrap_err(),
+                    tool_swipe(&input, DisplayOrientation::Portrait, &args).unwrap_err(),
                     format!("field `{key}` must be a non-negative integer")
                 );
             }
@@ -393,7 +402,11 @@ mod tests {
             assert_eq!(parse_opt_u64(&args, key).unwrap(), Some(u64::MAX));
         }
         args["x2_norm"] = json!(1.1);
-        assert!(tool_swipe(&input, &args).unwrap_err().contains("out of"));
+        assert!(
+            tool_swipe(&input, DisplayOrientation::Portrait, &args)
+                .unwrap_err()
+                .contains("out of")
+        );
     }
 
     #[test]

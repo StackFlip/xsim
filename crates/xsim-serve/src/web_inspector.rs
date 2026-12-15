@@ -105,6 +105,54 @@ impl Guest {
     }
 }
 
+/// The guest returns the JavaScript result directly. Only a true result confirms
+/// insertion. Keep the argument outside the function body as a JSON literal.
+const INSERT_TEXT: &str = r"(text => {
+    const field = document.activeElement;
+    if (!field) return false;
+    if (field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement) {
+        if (field.readOnly || field.matches(':disabled')) return false;
+        if (field.selectionStart !== null) {
+            field.setRangeText(text, field.selectionStart, field.selectionEnd, 'end');
+        } else if (field.type === 'email') {
+            field.value += text;
+        } else {
+            return false;
+        }
+    } else if (field.isContentEditable) {
+        const selection = window.getSelection();
+        if (!selection) return false;
+        let range;
+        if (selection.rangeCount) {
+            range = selection.getRangeAt(0);
+            if (!field.contains(range.commonAncestorContainer)) return false;
+            range.deleteContents();
+        } else {
+            range = document.createRange();
+            range.selectNodeContents(field);
+            range.collapse(false);
+        }
+        const node = document.createTextNode(text);
+        range.insertNode(node);
+        range.setStartAfter(node);
+        range.collapse(true);
+        selection.removeAllRanges();
+        selection.addRange(range);
+    } else {
+        return false;
+    }
+    field.dispatchEvent(new Event('input', {bubbles: true}));
+    field.dispatchEvent(new Event('change', {bubbles: true}));
+    return true;
+})";
+
+#[derive(Debug)]
+pub(crate) enum WebTextError {
+    NoTarget,
+    NotEditable,
+    EvaluationFailed,
+}
+
 /// Guest registry for a single booted simulator.
 #[derive(Debug, Default)]
 pub struct WebInspectorHub {
@@ -114,6 +162,19 @@ pub struct WebInspectorHub {
 }
 
 impl WebInspectorHub {
+    /// Use the same first target and deadline as an untargeted `Runtime.evaluate`.
+    /// Do not retry another page after an ambiguous response to a mutating call.
+    pub(crate) fn insert_text(&self, text: &str) -> Result<(), WebTextError> {
+        let literal = serde_json::to_string(text).map_err(|_| WebTextError::EvaluationFailed)?;
+        let params = json!({"expression": format!("{INSERT_TEXT}({literal})")});
+        match self.route("eval", &params, Instant::now() + TIMEOUT) {
+            Ok(Some(Value::Bool(true))) => Ok(()),
+            Ok(Some(Value::Bool(false))) => Err(WebTextError::NotEditable),
+            Ok(None) => Err(WebTextError::NoTarget),
+            _ => Err(WebTextError::EvaluationFailed),
+        }
+    }
+
     /// Count registered app processes, including apps with no current web view.
     #[must_use]
     pub fn client_count(&self) -> usize {
@@ -266,12 +327,13 @@ impl WebInspectorHub {
             return failure(id, -32602, "invalid inspector parameters");
         }
         match self.route(op, params, deadline) {
-            Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+            Ok(Some(result)) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+            Ok(None) => failure(id, -32000, "no matching WebKit target"),
             Err(err) => failure(id, -32000, &err),
         }
     }
 
-    fn route(&self, op: &str, params: &Value, deadline: Instant) -> Result<Value, String> {
+    fn route(&self, op: &str, params: &Value, deadline: Instant) -> Result<Option<Value>, String> {
         let guests = lock(&self.guests).clone();
         let requested = params.get("targetId").and_then(Value::as_str);
         let mut targets = Vec::new();
@@ -297,14 +359,14 @@ impl WebInspectorHub {
                 } else if requested.is_none_or(|s| s == id) {
                     let request = json!({"op":op,"target_id":id,"expression":params.get("expression"),
                         "url":params.get("url"),"depth":params.get("depth").and_then(Value::as_u64).unwrap_or(4)});
-                    return guest.call(self.next_id(), request, deadline);
+                    return guest.call(self.next_id(), request, deadline).map(Some);
                 }
             }
         }
         if op == "targets" {
-            Ok(Value::Array(targets))
+            Ok(Some(Value::Array(targets)))
         } else {
-            Err("no matching WebKit target".into())
+            Ok(None)
         }
     }
 

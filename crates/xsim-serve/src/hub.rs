@@ -209,6 +209,12 @@ button{cursor:pointer}button.pri{background:var(--acc);border-color:var(--acc);c
 <div><div style="font-size:12px;color:var(--muted);margin-bottom:6px">Display</div><select id="disp" style="width:100%"><option value="0">Display 0 (Primary)</option></select></div>
 <div class="row">
 <button onclick="sendBtn(0)">Home</button><button onclick="sendBtn(1)">Lock</button>
+<button onclick="sendBtn(405)">Volume Up</button>
+<button onclick="sendBtn(406)">Volume Down</button>
+<button onclick="sendBtn(401)">Ringer</button>
+<button onclick="appSwitcher()">App Switcher</button>
+</div>
+<div class="row">
 <button onclick="post('/control/orientation', 'portrait')">Portrait</button>
 <button onclick="post('/control/orientation', 'landscape-left')">Landscape</button>
 <button onclick="post('/control/shake', '')">Shake</button>
@@ -258,11 +264,19 @@ async function refreshAll() {
     if (r.status === 401) { document.getElementById('status').textContent = 'auth required'; return; }
     const devs = await r.json();
     const box = document.getElementById('devs');
-    box.innerHTML = '';
+    box.replaceChildren();
     for (const d of devs) {
       const el = document.createElement('div');
       el.className = 'dev' + (((d.is_self && !baseUrl) || d.http_url === baseUrl) ? ' act' : '');
-      el.innerHTML = `<span><span class="dot"></span> ${d.name}</span><span class="pill">${d.state}</span>`;
+      const name = document.createElement('span');
+      name.textContent = d.name;
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      name.prepend(dot, ' ');
+      const state = document.createElement('span');
+      state.className = 'pill';
+      state.textContent = d.state;
+      el.append(name, state);
       el.onclick = () => { baseUrl = d.is_self ? '' : (d.http_url || ''); refreshDisplays(); reconnectStream(); refreshAll(); };
       box.appendChild(el);
     }
@@ -276,7 +290,7 @@ async function refreshDisplays() {
     if (!r.ok) return;
     const list = await r.json();
     const sel = document.getElementById('disp');
-    sel.innerHTML = '';
+    sel.replaceChildren();
     for (const d of (list.length ? list : [{display_id:0,width:0,height:0}])) {
       const opt = document.createElement('option');
       opt.value = d.display_id;
@@ -310,6 +324,9 @@ img.onpointerdown = e => { down = true; img.setPointerCapture(e.pointerId); cons
 img.onpointermove = e => { if (!down) return; const [x,y] = normCoords(e); packInput(2,0,x,y); };
 img.onpointerup = e => { if (!down) return; down = false; const [x,y] = normCoords(e); packInput(3,0,x,y); };
 function sendBtn(code) { return packInput(10, 0, code, 0); }
+function appSwitcher() {
+  return post('/input', JSON.stringify({type:'gesture', gesture:'app-switcher'}), 'application/json');
+}
 function snap() { window.open(qUrl('/screenshot.png?display_id=' + displayId), '_blank'); }
 function pushClip() { return post('/clipboard', document.getElementById('clip').value); }
 async function pullClip() {
@@ -337,6 +354,9 @@ mod tests {
         for (label, button) in [
             ("Home", crate::HardwareButton::Home),
             ("Lock", crate::HardwareButton::Lock),
+            ("Volume Up", crate::HardwareButton::VolumeUp),
+            ("Volume Down", crate::HardwareButton::VolumeDown),
+            ("Ringer", crate::HardwareButton::Ringer),
         ] {
             assert!(HUB_HTML.contains(&format!(r#"onclick="sendBtn({})">{label}"#, button.code())));
         }
@@ -353,6 +373,8 @@ mod tests {
     #[test]
     fn hub_posts_plain_text_controls_and_delegates_typing_to_json_input() {
         for fragment in [
+            r#"onclick="appSwitcher()">App Switcher"#,
+            "post('/input', JSON.stringify({type:'gesture', gesture:'app-switcher'}), 'application/json')",
             "contentType = 'text/plain; charset=utf-8'",
             "post('/control/orientation', 'portrait')",
             "post('/control/orientation', 'landscape-left')",
@@ -363,6 +385,14 @@ mod tests {
             assert!(HUB_HTML.contains(fragment), "{fragment}");
         }
         assert!(!HUB_HTML.contains("packInput(5,"));
+    }
+
+    #[test]
+    fn hub_renders_device_metadata_as_text_only() {
+        assert!(!HUB_HTML.contains("innerHTML"));
+        assert!(HUB_HTML.contains("name.textContent = d.name;"));
+        assert!(HUB_HTML.contains("state.textContent = d.state;"));
+        assert!(HUB_HTML.contains("el.append(name, state);"));
     }
 
     #[test]
