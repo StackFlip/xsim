@@ -20,7 +20,7 @@ import tomllib
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -63,6 +63,18 @@ def run_checked(cmd: Sequence[str], *, cwd: Path | None = None) -> subprocess.Co
             f"command {' '.join(cmd)} failed (rc={res.returncode}):\n{res.stderr.strip() or res.stdout.strip()}"
         )
     return res
+
+
+def _workspace_version() -> str:
+    with (REPO_ROOT / "Cargo.toml").open("rb") as cargo:
+        return tomllib.load(cargo)["workspace"]["package"]["version"]
+
+
+def _release_version(version: str) -> str:
+    expected = _workspace_version()
+    if version != expected:
+        raise ValueError(f"release version {version!r} != workspace version {expected!r}")
+    return expected
 
 
 def debian_version(version: str) -> str:
@@ -240,7 +252,7 @@ def _collect_host_payload_entries(target_dir: Path) -> list[tuple[str, Path, int
 
 def cmd_package_host(args: argparse.Namespace) -> int:
     """Build deterministic `xsim-<version>-linux-x86_64.tar.gz` host tarball."""
-    version = str(args.version).strip()
+    version = _release_version(args.version)
     entries = _collect_host_payload_entries(args.target_dir.resolve())
     tar_name = f"xsim-{version}-linux-x86_64.tar.gz"
     tar_path = args.out_dir.resolve() / tar_name
@@ -259,7 +271,7 @@ def cmd_package_host(args: argparse.Namespace) -> int:
 
 def cmd_package_deb(args: argparse.Namespace) -> int:
     """Build `xsim_<deb-ver>_amd64.deb` with `podman | docker.io` dependency metadata."""
-    version = str(args.version).strip()
+    version = _release_version(args.version)
     deb_ver = debian_version(version)
     target_dir = args.target_dir.resolve()
     out_dir = args.out_dir.resolve()
@@ -325,12 +337,69 @@ def cmd_package_deb(args: argparse.Namespace) -> int:
     return 0
 
 
-def _append_dir_tree_deterministic(tf: tarfile.TarFile, base_dir: Path, tar_prefix: str) -> None:
-    files = sorted(p for p in base_dir.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
-    for src in files:
-        rel = src.relative_to(base_dir).as_posix()
-        mode = 0o755 if os.access(src, os.X_OK) else 0o644
-        _add_deterministic_file(tf, f"{tar_prefix}/{rel}", src, mode)
+def _append_git_archive(output: tarfile.TarFile, repo: Path, prefix: str, scratch: Path, *paths: str) -> None:
+    archive = scratch / "snapshot.tar"
+    run_checked(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "archive",
+            "--format=tar",
+            f"--prefix={prefix}",
+            "-o",
+            str(archive),
+            "HEAD",
+            "--",
+            *paths,
+        ]
+    )
+    with tarfile.open(archive, "r") as snapshot:
+        for member in snapshot:
+            # Git emits empty directories for gitlinks, including the lzfse mount point.
+            if member.isdir():
+                continue
+            member.mtime = member.uid = member.gid = 0
+            member.uname = member.gname = "root"
+            output.addfile(member, snapshot.extractfile(member) if member.isfile() else None)
+
+
+def _require_clean(repo: Path, *paths: str) -> None:
+    dirty = run_checked(["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all", "--", *paths])
+    if dirty.stdout:
+        raise RuntimeError(f"{repo} has dirty working tree:\n{dirty.stdout.strip()}")
+
+
+def _archive_fork(
+    output: tarfile.TarFile, repo: Path, pin: dict[str, str], root_prefix: str, scratch: Path
+) -> dict[str, Any]:
+    if not repo.is_dir():
+        raise FileNotFoundError(f"missing fork checkout: {repo}")
+    name, expected = pin["name"], pin["commit"]
+    head = run_checked(["git", "-C", str(repo), "rev-parse", "HEAD"]).stdout.strip()
+    if head != expected:
+        raise RuntimeError(f"fork {name} HEAD {head} != pinned {expected}")
+    _require_clean(repo)
+    prefix = f"{root_prefix}/forks/{name}-{expected[:12]}"
+    _append_git_archive(output, repo, f"{prefix}/", scratch)
+    entry: dict[str, Any] = {
+        key: pin[key] for key in ("name", "repo", "upstream", "branch", "tag", "commit", "license")
+    }
+    entry["archive_prefix"] = prefix
+    if name == "darling":
+        tree = run_checked(["git", "-C", str(repo), "ls-tree", "-r", "HEAD"])
+        submodules = {}
+        for line in tree.stdout.splitlines():
+            if line.startswith("160000 commit "):
+                info, path = line.split("\t", 1)
+                submodules[path] = info.split()[-1]
+        entry["submodules"] = submodules
+    if name == "apfs-fuse":
+        lzfse = repo / "3rdparty/lzfse"
+        if (lzfse / ".git").exists():
+            _require_clean(lzfse)
+            _append_git_archive(output, lzfse, f"{prefix}/3rdparty/lzfse/", scratch)
+    return entry
 
 
 def cmd_package_gpl_source(args: argparse.Namespace) -> int:
@@ -345,61 +414,25 @@ def cmd_package_gpl_source(args: argparse.Namespace) -> int:
     root_prefix = f"xsim-gpl-source-{milestone}"
     tar_path = out_dir / f"{root_prefix}.tar"
     zst_path = out_dir / f"{root_prefix}.tar.zst"
-    manifest_entries: list[dict[str, str]] = []
+    _require_clean(REPO_ROOT, "adapters", "oci")
 
     with tempfile.TemporaryDirectory(prefix="xsim-gpl-src-") as tmp:
         tmp_dir = Path(tmp)
         with tarfile.open(tar_path, "w") as out_tf:
-            for pin in forks:
-                name = str(pin["name"])
-                expected_sha = str(pin["commit"])
-                repo_dir = forks_dir / name
-                if not repo_dir.is_dir():
-                    raise FileNotFoundError(f"missing fork checkout: {repo_dir}")
-                head = run_checked(["git", "-C", str(repo_dir), "rev-parse", "HEAD"]).stdout.strip()
-                if head != expected_sha:
-                    raise RuntimeError(f"fork {name} HEAD {head} != pinned {expected_sha}")
-                dirty = run_checked(["git", "-C", str(repo_dir), "status", "--porcelain"]).stdout.strip()
-                if dirty:
-                    raise RuntimeError(f"fork {name} has dirty working tree:\n{dirty}")
-
-                sub_tar = tmp_dir / f"{name}.tar"
-                archive_prefix = f"{root_prefix}/forks/{name}-{expected_sha[:12]}/"
-                run_checked(
-                    [
-                        "git",
-                        "-C",
-                        str(repo_dir),
-                        "archive",
-                        "--format=tar",
-                        f"--prefix={archive_prefix}",
-                        "-o",
-                        str(sub_tar),
-                        "HEAD",
-                    ]
-                )
-                with tarfile.open(sub_tar, "r") as sub_tf:
-                    for member in sub_tf.getmembers():
-                        member.mtime = 0
-                        member.uid = 0
-                        member.gid = 0
-                        member.uname = "root"
-                        member.gname = "root"
-                        extracted = sub_tf.extractfile(member) if member.isfile() else None
-                        out_tf.addfile(member, extracted)
-                manifest_entries.append(
-                    {
-                        "name": name,
-                        "repo": str(pin["repo"]),
-                        "upstream": str(pin["upstream"]),
-                        "branch": str(pin["branch"]),
-                        "tag": str(pin["tag"]),
-                        "commit": expected_sha,
-                        "license": str(pin["license"]),
-                        "archive_prefix": archive_prefix.rstrip("/"),
-                    }
-                )
-
+            manifest_entries = [
+                _archive_fork(out_tf, forks_dir / pin["name"], pin, root_prefix, tmp_dir) for pin in forks
+            ]
+            _append_git_archive(
+                out_tf,
+                REPO_ROOT,
+                f"{root_prefix}/",
+                tmp_dir,
+                "adapters",
+                "oci",
+                "crates/xsim-gpud",
+                "Cargo.toml",
+                "Cargo.lock",
+            )
             _add_deterministic_file(out_tf, f"{root_prefix}/pins/forks.toml", FORKS_TOML_PATH, 0o644)
             _add_deterministic_file(out_tf, f"{root_prefix}/pins/oci.toml", OCI_TOML_PATH, 0o644)
             _add_deterministic_file(
@@ -408,8 +441,6 @@ def cmd_package_gpl_source(args: argparse.Namespace) -> int:
                 PACKAGING_DIR / "LICENSE-GPL-3.0-NOTICE.txt",
                 0o644,
             )
-            _append_dir_tree_deterministic(out_tf, REPO_ROOT / "adapters", f"{root_prefix}/adapters")
-            _append_dir_tree_deterministic(out_tf, REPO_ROOT / "oci", f"{root_prefix}/oci")
 
     if zst_path.exists():
         zst_path.unlink()
@@ -585,7 +616,7 @@ def _sign_ed25519(file_path: Path, secret_key: Path, sig_out: Path) -> None:
 
 
 def _verify_ed25519(file_path: Path, public_key: Path, sig_path: Path) -> None:
-    raw_sig = base64.b64decode(sig_path.read_text(encoding="utf-8").strip())
+    raw_sig = base64.b64decode(sig_path.read_text(encoding="utf-8").strip(), validate=True)
     with tempfile.NamedTemporaryFile(delete=False) as raw_sig_file:
         raw_sig_file.write(raw_sig)
         raw_sig_tmp = Path(raw_sig_file.name)
@@ -609,10 +640,32 @@ def _verify_ed25519(file_path: Path, public_key: Path, sig_path: Path) -> None:
         raw_sig_tmp.unlink(missing_ok=True)
 
 
+class _ReleaseFiles(NamedTuple):
+    host: Path
+    deb: Path
+    gpl: Path
+    gpl_manifest: Path
+    oci: Path
+
+
+def _release_files(dist: Path, version: str, milestone: str, oci_tag: str) -> _ReleaseFiles:
+    return _ReleaseFiles(
+        dist / f"xsim-{version}-linux-x86_64.tar.gz",
+        dist / f"xsim_{debian_version(version)}_amd64.deb",
+        dist / f"xsim-gpl-source-{milestone}.tar.zst",
+        dist / "gpl-source-manifest.json",
+        dist / f"xsim-runtime-{oci_tag}-oci.tar",
+    )
+
+
+def _oci_identity(pin: dict[str, Any]) -> dict[str, str]:
+    fields = ("repository", "tag", "local_tag", "digest", "image_id", "platform")
+    return {**{key: pin[key] for key in fields}, "pinned_ref": f"{pin['repository']}@{pin['digest']}"}
+
+
 def cmd_build_manifest(args: argparse.Namespace) -> int:
     """Build signed `xsim-release-manifest.json` and `SHA256SUMS` aligned with `xtoolbox` Stage 3.1."""
-    version = str(args.version).strip()
-    deb_ver = debian_version(version)
+    version = _release_version(args.version)
     base_url = str(args.release_base_url).strip().rstrip("/")
     validate_url_not_apple(base_url)
 
@@ -621,15 +674,8 @@ def cmd_build_manifest(args: argparse.Namespace) -> int:
     forks_data = tomllib.loads(FORKS_TOML_PATH.read_text(encoding="utf-8"))
     oci_pin = tomllib.loads(OCI_TOML_PATH.read_text(encoding="utf-8"))
     milestone = str(forks_data["milestone"])
-    oci_tag = str(oci_pin["tag"])
-
-    host_tar = dist_dir / f"xsim-{version}-linux-x86_64.tar.gz"
-    deb_file = dist_dir / f"xsim_{deb_ver}_amd64.deb"
-    gpl_zst = dist_dir / f"xsim-gpl-source-{milestone}.tar.zst"
-    gpl_manifest_path = dist_dir / "gpl-source-manifest.json"
-    oci_tar = dist_dir / f"xsim-runtime-{oci_tag}-oci.tar"
-
-    for req in (host_tar, deb_file, gpl_zst, gpl_manifest_path, oci_tar):
+    files = _release_files(dist_dir, version, milestone, oci_pin["tag"])
+    for req in files:
         if not req.is_file():
             raise FileNotFoundError(f"missing required release artifact in {dist_dir}: {req.name}")
 
@@ -641,7 +687,7 @@ def cmd_build_manifest(args: argparse.Namespace) -> int:
         validate_digest_and_size(digest, size, path.name)
         return {"filename": path.name, "url": url, "sha256": digest, "bytes": size}
 
-    gpl_manifest = json.loads(gpl_manifest_path.read_text(encoding="utf-8"))
+    gpl_manifest = json.loads(files.gpl_manifest.read_text(encoding="utf-8"))
     manifest = {
         "schema_version": 1,
         "version": version,
@@ -654,21 +700,12 @@ def cmd_build_manifest(args: argparse.Namespace) -> int:
             "arch_optdepends": ["podman", "docker"],
             "polkit_action": "dev.stackflip.xsim.install-engine",
         },
-        "assets": {"linux-x86_64": _asset_obj(host_tar)},
-        "deb": {**_asset_obj(deb_file), "depends": "libc6, podman | docker.io"},
-        "oci": {
-            "repository": str(oci_pin["repository"]),
-            "tag": oci_tag,
-            "local_tag": str(oci_pin["local_tag"]),
-            "digest": str(oci_pin["digest"]),
-            "image_id": str(oci_pin["image_id"]),
-            "platform": str(oci_pin["platform"]),
-            "pinned_ref": f"{oci_pin['repository']}@{oci_pin['digest']}",
-            "archive": _asset_obj(oci_tar),
-        },
+        "assets": {"linux-x86_64": _asset_obj(files.host)},
+        "deb": {**_asset_obj(files.deb), "depends": "libc6, podman | docker.io"},
+        "oci": {**_oci_identity(oci_pin), "archive": _asset_obj(files.oci)},
         "gpl_source": {
-            **_asset_obj(gpl_zst),
-            "manifest": _asset_obj(gpl_manifest_path),
+            **_asset_obj(files.gpl),
+            "manifest": _asset_obj(files.gpl_manifest),
             "fork_count": int(gpl_manifest["fork_count"]),
             "forks": gpl_manifest["forks"],
         },
@@ -677,28 +714,22 @@ def cmd_build_manifest(args: argparse.Namespace) -> int:
     manifest_path = dist_dir / "xsim-release-manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    sum_targets = sorted(
-        [host_tar, deb_file, gpl_zst, gpl_manifest_path, oci_tar, manifest_path],
-        key=lambda p: p.name,
-    )
+    sum_targets = sorted([*files, manifest_path], key=lambda p: p.name)
     sums_path = dist_dir / "SHA256SUMS"
     sums_lines = [f"{sha256_file(p)}  {p.name}\n" for p in sum_targets]
     sums_path.write_text("".join(sums_lines), encoding="utf-8")
 
-    _sign_ed25519(manifest_path, secret_key, dist_dir / "xsim-release-manifest.json.sig")
-    _sign_ed25519(sums_path, secret_key, dist_dir / "SHA256SUMS.sig")
-
-    print(
-        json.dumps(
-            {
-                "manifest": str(manifest_path),
-                "manifest_sig": str(dist_dir / "xsim-release-manifest.json.sig"),
-                "sha256sums": str(sums_path),
-                "sha256sums_sig": str(dist_dir / "SHA256SUMS.sig"),
-            },
-            indent=2,
-        )
-    )
+    manifest_sig = dist_dir / "xsim-release-manifest.json.sig"
+    sums_sig = dist_dir / "SHA256SUMS.sig"
+    _sign_ed25519(manifest_path, secret_key, manifest_sig)
+    _sign_ed25519(sums_path, secret_key, sums_sig)
+    receipt = {
+        "manifest": str(manifest_path),
+        "manifest_sig": str(manifest_sig),
+        "sha256sums": str(sums_path),
+        "sha256sums_sig": str(sums_sig),
+    }
+    print(json.dumps(receipt, indent=2))
     return 0
 
 
@@ -716,75 +747,130 @@ def _collect_manifest_urls(node: Any) -> list[str]:
     return urls
 
 
-def cmd_verify_release(args: argparse.Namespace) -> int:
-    """Verify Ed25519 signatures, checksums, safety, pins parity, ELF/ldd, and deb metadata."""
-    dist_dir: Path = args.dist_dir.resolve()
-    public_key: Path = args.public_key.resolve()
-    manifest_path = dist_dir / "xsim-release-manifest.json"
-    manifest_sig = dist_dir / "xsim-release-manifest.json.sig"
-    sums_path = dist_dir / "SHA256SUMS"
-    sums_sig = dist_dir / "SHA256SUMS.sig"
-
-    _verify_ed25519(manifest_path, public_key, manifest_sig)
-    _verify_ed25519(sums_path, public_key, sums_sig)
-
+def _verify_sums(sums_path: Path, required: Sequence[Path]) -> dict[str, str]:
+    dist = sums_path.parent
+    sums: dict[str, str] = {}
     for line in sums_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
-        expected_sha, filename = line.split("  ", 1)
-        target = dist_dir / filename
-        if not target.is_file():
-            raise FileNotFoundError(f"SHA256SUMS references missing file: {filename}")
-        actual_sha = sha256_file(target)
-        if actual_sha != expected_sha:
-            raise RuntimeError(f"SHA256SUMS mismatch for {filename}: {actual_sha} != {expected_sha}")
+        digest, _, name = line.partition("  ")
+        if not LOWER_HEX64_RE.fullmatch(digest) or not name or name in sums:
+            raise ValueError(f"invalid or duplicate SHA256SUMS entry: {line!r}")
+        path = dist / name
+        if "/" in name or "\\" in name or ".." in name or path.is_symlink() or path.resolve().parent != dist:
+            raise ValueError(f"unsafe SHA256SUMS filename: {name!r}")
+        sums[name] = digest
+    missing = {path.name for path in required} - sums.keys()
+    if missing:
+        raise RuntimeError(f"SHA256SUMS missing required files: {sorted(missing)}")
+    for name, digest in sums.items():
+        path = dist / name
+        if not path.is_file() or sha256_file(path) != digest:
+            raise RuntimeError(f"SHA256SUMS mismatch or missing file: {name}")
+    return sums
+
+
+def _verify_asset(path: Path, asset: dict[str, Any], sums: dict[str, str]) -> None:
+    digest, size = sums[path.name], path.stat().st_size
+    validate_digest_and_size(digest, size, path.name)
+    if (
+        asset["filename"] != path.name
+        or asset["sha256"] != digest
+        or type(asset["bytes"]) is not int
+        or asset["bytes"] != size
+    ):
+        raise RuntimeError(f"{path.name} filename/digest/size mismatch")
+
+
+def _verify_source(files: _ReleaseFiles, source: dict[str, Any], pins: dict[str, Any]) -> None:
+    document = json.loads(files.gpl_manifest.read_text(encoding="utf-8"))
+    if document["milestone"] != pins["milestone"] or document["archive_filename"] != files.gpl.name:
+        raise RuntimeError("gpl-source-manifest.json milestone/archive mismatch")
+    if (
+        document["sha256"] != source["sha256"]
+        or type(document["bytes"]) is not int
+        or document["bytes"] != source["bytes"]
+    ):
+        raise RuntimeError("gpl-source-manifest.json archive digest/size mismatch")
+    expected = {pin["name"]: pin for pin in pins["forks"]}
+    for record in (document, source):
+        forks = record["forks"]
+        count = record["fork_count"]
+        if type(count) is not int or count != len(expected) or not isinstance(forks, list) or len(forks) != count:
+            raise RuntimeError("GPL source fork_count mismatch")
+        remaining = expected.copy()
+        for fork in forks:
+            pin = remaining.pop(fork["name"], None)
+            if pin is None or any(fork[key] != pin[key] for key in ("repo", "commit", "license")):
+                raise RuntimeError(f"GPL source fork pin mismatch: {fork['name']}")
+
+
+def _verify_host_packages(files: _ReleaseFiles) -> None:
+    inspect_tarball_safety(files.host)
+    depends = run_checked(["dpkg-deb", "--field", str(files.deb), "Depends"]).stdout
+    if "podman | docker.io" not in (group.strip() for group in depends.split(",")):
+        raise RuntimeError(".deb missing 'podman | docker.io' Depends")
+    with tempfile.TemporaryDirectory(prefix="xsim-verify-") as tmp:
+        host, deb = Path(tmp) / "host", Path(tmp) / "deb"
+        with tarfile.open(files.host, "r:gz") as tf:
+            tf.extractall(host, filter="data")
+        run_checked(["dpkg-deb", "-x", str(files.deb), str(deb)])
+        for directory in (host / "bin", deb / "usr/bin"):
+            for binary in HOST_BINARIES:
+                path = directory / binary
+                if not path.is_file() or path.resolve() != path:
+                    raise RuntimeError(f"missing or linked release binary: {path}")
+                verify_ldd_allowlist(path)
+
+
+def _git_commit() -> str | None:
+    try:
+        return run_checked(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"]).stdout.strip()
+    except (OSError, RuntimeError):
+        return None
+
+
+def cmd_verify_release(args: argparse.Namespace) -> int:
+    """Verify signatures, all signed artifacts and pins, and both host packages."""
+    dist: Path = args.dist_dir.resolve()
+    public_key: Path = args.public_key.resolve()
+    manifest_path = dist / "xsim-release-manifest.json"
+    sums_path = dist / "SHA256SUMS"
+    _verify_ed25519(manifest_path, public_key, dist / "xsim-release-manifest.json.sig")
+    _verify_ed25519(sums_path, public_key, dist / "SHA256SUMS.sig")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    version = _release_version(manifest["version"])
     for url in _collect_manifest_urls(manifest):
         validate_url_not_apple(url)
-
     forks_pin = tomllib.loads(FORKS_TOML_PATH.read_text(encoding="utf-8"))
     oci_pin = tomllib.loads(OCI_TOML_PATH.read_text(encoding="utf-8"))
-    if manifest["milestone"] != forks_pin["milestone"] or manifest["oci"]["digest"] != oci_pin["digest"]:
-        raise RuntimeError("release manifest milestone/OCI digest does not match pins/*.toml")
-    if manifest["oci"]["image_id"] != oci_pin["image_id"]:
-        raise RuntimeError("release manifest OCI image_id does not match pins/oci.toml")
+    if manifest["milestone"] != forks_pin["milestone"]:
+        raise RuntimeError("release milestone does not match pins/forks.toml")
+    for field, value in _oci_identity(oci_pin).items():
+        if manifest["oci"].get(field) != value:
+            raise RuntimeError(f"release OCI {field} does not match pins/oci.toml")
 
-    gpl_manifest = json.loads((dist_dir / "gpl-source-manifest.json").read_text(encoding="utf-8"))
-    if int(gpl_manifest["fork_count"]) != len(forks_pin["forks"]):
-        raise RuntimeError("gpl-source-manifest.json fork_count mismatch")
-
-    host_asset = manifest["assets"]["linux-x86_64"]
-    host_tar = dist_dir / host_asset["filename"]
-    validate_digest_and_size(host_asset["sha256"], int(host_asset["bytes"]), host_tar.name)
-    if sha256_file(host_tar) != host_asset["sha256"] or host_tar.stat().st_size != int(host_asset["bytes"]):
-        raise RuntimeError("host tarball digest/size mismatch")
-
-    inspect_tarball_safety(host_tar)
-    with tempfile.TemporaryDirectory(prefix="xsim-verify-") as tmp:
-        with tarfile.open(host_tar, "r:gz") as tf:
-            tf.extractall(tmp, filter="data")
-        for binary in HOST_BINARIES:
-            extracted_bin = Path(tmp) / "bin" / binary
-            if not extracted_bin.is_file():
-                raise FileNotFoundError(f"missing {binary} inside host tarball")
-            verify_ldd_allowlist(extracted_bin)
-
-    deb_asset = manifest["deb"]
-    deb_path = dist_dir / deb_asset["filename"]
-    validate_digest_and_size(deb_asset["sha256"], int(deb_asset["bytes"]), deb_path.name)
-    deb_info = run_checked(["dpkg-deb", "--info", str(deb_path)]).stdout
-    if "podman | docker.io" not in deb_info:
-        raise RuntimeError(".deb missing 'podman | docker.io' Depends")
+    files = _release_files(dist, version, forks_pin["milestone"], oci_pin["tag"])
+    sums = _verify_sums(sums_path, [*files, manifest_path])
+    source = manifest["gpl_source"]
+    _verify_asset(files.host, manifest["assets"]["linux-x86_64"], sums)
+    _verify_asset(files.deb, manifest["deb"], sums)
+    _verify_asset(files.oci, manifest["oci"]["archive"], sums)
+    _verify_asset(files.gpl, source, sums)
+    _verify_asset(files.gpl_manifest, source["manifest"], sums)
+    _verify_source(files, source, forks_pin)
+    _verify_host_packages(files)
 
     receipt = {
         "verified": True,
-        "version": manifest["version"],
+        "version": version,
+        "git_commit": _git_commit(),
         "milestone": manifest["milestone"],
         "pinned_oci_ref": manifest["oci"]["pinned_ref"],
-        "host_tarball": host_tar.name,
-        "deb_package": deb_path.name,
-        "gpl_source_archive": manifest["gpl_source"]["filename"],
+        "host_tarball": files.host.name,
+        "deb_package": files.deb.name,
+        "gpl_source_archive": files.gpl.name,
     }
     print(json.dumps(receipt, indent=2))
     return 0

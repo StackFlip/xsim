@@ -18,7 +18,12 @@ StackFlip xsim License Isolation & Corresponding Source Notice (ADR-0001)
      StackFlip ships modified Darling and apfs-fuse components licensed under
      GPL-3.0 (plus APSL-2.0 / BSD-2-Clause library subcomponents), pinned to
      exact commits in pins/forks.toml.
-   - Complete corresponding source for every release is published alongside the
-     release artifacts as xsim-gpl-source-<milestone>.tar.zst (with
-     gpl-source-manifest.json and adapters/ + oci/ build recipes).
+   - Each release includes xsim-gpl-source-<milestone>.tar.zst and its
+     gpl-source-manifest.json. The archive contains the 8 pinned forks,
+     adapters/ and oci/ build recipes, crates/xsim-gpud/, Cargo.toml,
+     Cargo.lock and the initialized apfs-fuse/3rdparty/lzfse checkout.
+   - Darling's .gitmodules lists the unmodified upstream submodules. The
+     superproject's gitlinks pin their exact commits, also recorded in
+     gpl-source-manifest.json. Cargo.lock pins metal2vulkan by commit.
+     These upstream trees are fetched separately.
    - Written source requests may also be directed to releases@stackflip.dev.

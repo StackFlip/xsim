@@ -2,7 +2,7 @@ Name:           xsim
 Version:        @VERSION@
 Release:        1%{?dist}
 Summary:        StackFlip iOS Simulator runtime and simctl platform for Linux
-License:        MIT OR Apache-2.0
+License:        MIT OR Apache-2.0 AND (LGPL-3.0-or-later OR GPL-2.0-or-later)
 URL:            https://stackflip.dev
 Requires:       (podman or docker-ce or moby-engine)
 Suggests:       podman
@@ -13,13 +13,15 @@ OCI container runtime alongside host-native Vulkan Metal translation (xsim-gpud)
 headless streaming (xsim-serve), and a zero-copy Vulkan viewer (xsim-viewer).
 
 %install
-install -Dm755 xsim %{buildroot}/usr/bin/xsim
-install -Dm755 xsim-serve %{buildroot}/usr/bin/xsim-serve
-install -Dm755 xsim-viewer %{buildroot}/usr/bin/xsim-viewer
-install -Dm755 xsim-gpud %{buildroot}/usr/bin/xsim-gpud
-install -Dm644 dev.stackflip.xsim.policy %{buildroot}/usr/share/polkit-1/actions/dev.stackflip.xsim.policy
+install -Dm755 bin/xsim %{buildroot}/usr/bin/xsim
+install -Dm755 bin/xsim-serve %{buildroot}/usr/bin/xsim-serve
+install -Dm755 bin/xsim-viewer %{buildroot}/usr/bin/xsim-viewer
+install -Dm755 bin/xsim-gpud %{buildroot}/usr/bin/xsim-gpud
+install -Dm644 share/xsim/packaging/polkit/dev.stackflip.xsim.policy %{buildroot}/usr/share/polkit-1/actions/dev.stackflip.xsim.policy
+install -Dm644 -t %{buildroot}/usr/share/licenses/%{name}/ share/xsim/licenses/*
 
 %files
+%license /usr/share/licenses/%{name}/*
 /usr/bin/xsim
 /usr/bin/xsim-serve
 /usr/bin/xsim-viewer

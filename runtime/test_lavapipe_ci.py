@@ -72,6 +72,29 @@ class LavapipeTests(unittest.TestCase):
             self.assertEqual(result["cgroup_memory_peak_bytes"], 3221241856)
             self.assertEqual(result["cgroup_memory_events"], {"low": 0, "oom": 3, "oom_kill": 2})
 
+    def test_oom_kill_fails_either_profile(self) -> None:
+        argv = ["--udid", "D", "--state-dir", ".", "--output-dir", ".", "--json"]
+        for low, high in ((0, 0), (2, 0), (0, 1)):
+            samples = [
+                {"width": scale, "height": scale, "cgroup_memory_events": {"oom": 3, "oom_kill": kills}}
+                for scale, kills in enumerate((low, high), start=1)
+            ]
+            with (
+                self.subTest(low=low, high=high),
+                patch.object(bench, "measure", side_effect=samples) as measure,
+                redirect_stderr(io.StringIO()) as err,
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(bench.main(argv), int(bool(low or high)))
+                self.assertEqual(measure.call_count, 1 if low else 2)
+                if low or high:
+                    self.assertIn(
+                        f"lavapipe-{1 if low else 2}x memory.events reported oom_kill={low or high}", err.getvalue()
+                    )
+                    self.assertEqual(out.getvalue(), "")
+                else:
+                    self.assertEqual(json.loads(out.getvalue())["results"], samples)
+
     def test_bootstatus_budget_and_implicit_session_dir(self) -> None:
         key = "XSIM_BOOTSTATUS_TIMEOUT_SECS"
         with tempfile.TemporaryDirectory() as folder:

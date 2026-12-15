@@ -53,6 +53,12 @@ untemplated 1x boot. Check `cgroup_memory_limit_bytes` in the
 build (`XSIM_CONTAINER_MEMORY_MB=4096` also raises earlier 3 GiB builds
 with a recalculated 3 GiB reservation).
 
+Without an explicit memory override, the full 4 GiB `lavapipe-1x` cap
+requires host `MemTotal >= 8 GiB`. Smaller hosts clamp the limit to
+`max(2 GiB, RAM/2)`. Check `oom_kill` in the container cgroup's
+`memory.events` alongside `memory.peak`. The benchmark exits nonzero if
+either profile reports `cgroup_memory_events.oom_kill > 0`.
+
 For `default`, hosts with at least 16, 12 or 8 GiB of RAM get a cap and
 reservation of 8/6, 6/4 or 4/3 GiB respectively. Smaller hosts get half
 of RAM with a 2 GiB floor and a 75% reservation with a 1536 MiB floor.
@@ -126,6 +132,10 @@ Deferred jobs can still be running when it returns.
 | `XSIM_DISABLE_AUTO_TEMPLATE` | Set to `1` to skip automatic golden template capture. |
 | `XSIM_DISABLE_GOLDEN_TEMPLATE` | Set to `1` to skip automatic seeding and capture. Both template switches also accept `true`, `yes` or `on` and default to off. |
 | `XSIM_HOST_TZ` | IANA name such as `Europe/Paris`. A device preset can supply the zone if unset. Otherwise detection tries `TZ`, `/etc/localtime` and `/etc/timezone`, then UTC. |
+
+Cold `lavapipe-1x` boots take about 90-120 s to reach Home. Set
+`XSIM_BOOTSTATUS_TIMEOUT_SECS=240` for cold CI runs, or prewarm a device
+and clone it for each job. Warm boots reached Home in 24-56 s.
 
 With `bootstatus <device> -b`, the status clock starts before launch. The initial
 boot keeps its standalone budget (180 s by default) unless a valid explicit

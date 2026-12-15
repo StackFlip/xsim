@@ -20,7 +20,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -35,12 +34,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             podman dpkg zstd openssl vulkan-tools mesa-vulkan-drivers
+      - run: cargo fetch --locked
       - name: Build release binaries
         run: |
           cargo build --release --offline --locked \
             --bin xsim --bin xsim-serve --bin xsim-viewer --bin xsim-gpud
       - name: Package host tarball and deb
         env:
+          BASE_URL: ${{ github.event.inputs.release_base_url || 'https://releases.stackflip.dev/xsim' }}
           REL_VER: ${{ github.event.inputs.version || github.ref_name }}
         run: |
           mkdir -p dist
@@ -52,27 +53,21 @@ jobs:
             --version "${REL_VER#v}" \
             --target-dir target/release \
             --out-dir dist
+          printf 'Release base URL for the local manifest: %s/%s\n' \
+            "${BASE_URL%/}" "${REL_VER#v}" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xsim-linux-x86_64
+          path: dist/
+          if-no-files-found: error
       - name: Sign pinned OCI digest with cosign
-        if: env.COSIGN_PRIVATE_KEY != ''
-        run: |
-          OCI_REF=$(python3 -c "import tomllib; d = tomllib.load(open('pins/oci.toml', 'rb')); print(d['repository'] + '@' + d['digest'])")
-          cosign sign --yes "${OCI_REF}"
-      - name: Sign and verify release manifest (if release key configured)
-        if: env.XSIM_RELEASE_KEY != '' && env.XSIM_RELEASE_PUB != ''
         env:
-          REL_VER: ${{ github.event.inputs.version || github.ref_name }}
-          BASE_URL: ${{ github.event.inputs.release_base_url }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          KEY_DIR=$(mktemp -d)
-          trap 'rm -rf "${KEY_DIR}"' EXIT
-          printf '%s\n' "${XSIM_RELEASE_KEY}" > "${KEY_DIR}/release.key"
-          chmod 600 "${KEY_DIR}/release.key"
-          printf '%s\n' "${XSIM_RELEASE_PUB}" > "${KEY_DIR}/release.pub.pem"
-          python3 packaging/build_release.py build-manifest \
-            --version "${REL_VER#v}" \
-            --release-base-url "${BASE_URL}/${REL_VER#v}" \
-            --dist-dir dist \
-            --secret-key "${KEY_DIR}/release.key"
-          python3 packaging/build_release.py verify-release \
-            --dist-dir dist \
-            --public-key "${KEY_DIR}/release.pub.pem"
+          if [ -n "${COSIGN_PRIVATE_KEY:-}" ]; then
+            OCI_REF=$(python3 -c "import tomllib; d = tomllib.load(open('pins/oci.toml', 'rb')); print(d['repository'] + '@' + d['digest'])")
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+            cosign sign --yes --key env://COSIGN_PRIVATE_KEY "$OCI_REF"
+          fi

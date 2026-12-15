@@ -51,6 +51,7 @@ jobs:
             --adapters-dir adapters \
             --work-dir "${WORK_DIR}" \
             --arch "${{ matrix.arch }}"
+      - run: cargo fetch --locked
       - name: Run offline OCI unit tests and Rust core pin verification
         run: |
           python3 -m unittest discover -s oci -p 'test_*.py' -v

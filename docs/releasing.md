@@ -1,6 +1,6 @@
 # Release Packaging, Signing, and Host Onboarding
 
-`xsim` ships standalone Linux x86_64 host binaries alongside distro package metadata, PolicyKit onboarding rules, a digest-pinned OCI runtime image, a complete GPL-3.0 upstream-fork corresponding source archive, and Ed25519-signed release manifests ([ADR-0001](adr/0001-product-scope-simctl-parity-and-licensing.md), [ADR-0002](adr/0002-host-native-gpud-and-rootless-podman-isolation.md)).
+`xsim` ships standalone Linux x86_64 host binaries alongside distro package metadata, PolicyKit onboarding rules, a digest-pinned OCI runtime image, a GPL-3.0 upstream-fork source archive, and Ed25519-signed release manifests ([ADR-0001](adr/0001-product-scope-simctl-parity-and-licensing.md), [ADR-0002](adr/0002-host-native-gpud-and-rootless-podman-isolation.md)).
 
 ## Release Artifacts
 
@@ -14,8 +14,13 @@ Every release is assembled and verified by [`packaging/build_release.py`](../pac
 | [`packaging/arch/PKGBUILD.in`](../packaging/arch/PKGBUILD.in) | Arch Linux `PKGBUILD` template | `depends=('glibc')`, `optdepends=('podman', 'docker', 'vulkan-icd-loader')`. |
 | [`packaging/polkit/dev.stackflip.xsim.policy`](../packaging/polkit/dev.stackflip.xsim.policy) | PolicyKit action `dev.stackflip.xsim.install-engine` | `allow_active: auth_admin_keep` for non-interactive GUI (`pkexec`) engine installation. |
 | `ghcr.io/stackflip/xsim-runtime` + `xsim-runtime-<tag>-oci.tar` | Upstream OCI runtime image (`oci-archive`) | Exact digest pinned in [`pins/oci.toml`](../pins/oci.toml); Docker loading supported via `export-oci --load-docker`. |
-| `xsim-gpl-source-<milestone>.tar.zst` + `gpl-source-manifest.json` | Complete corresponding GPL-3.0 / APSL-2.0 / BSD-2-Clause source archive | Exports clean archives of all 8 forks pinned in [`pins/forks.toml`](../pins/forks.toml), plus `adapters/`, `oci/`, and [`packaging/LICENSE-GPL-3.0-NOTICE.txt`](../packaging/LICENSE-GPL-3.0-NOTICE.txt). |
+| `xsim-gpl-source-<milestone>.tar.zst` + `gpl-source-manifest.json` | Fork and GPU daemon sources | Exports clean archives of all 8 forks pinned in [`pins/forks.toml`](../pins/forks.toml), plus initialized `apfs-fuse/3rdparty/lzfse`, `adapters/`, `oci/`, `crates/xsim-gpud/`, `Cargo.toml`, `Cargo.lock` and [`packaging/LICENSE-GPL-3.0-NOTICE.txt`](../packaging/LICENSE-GPL-3.0-NOTICE.txt). |
 | `xsim-release-manifest.json`, `SHA256SUMS`, `.sig` | Reproducible metadata & Ed25519 signatures | Signed via OpenSSL Ed25519 (`openssl pkeyutl`) and verified end-to-end by `verify-release`. |
+
+The standalone tarball and `.deb` do not yet expose `xsim runtime prepare`.
+Prepare the user-supplied DMG from a matching checkout with
+[`runtime/prepare_runtime.py`](../runtime/prepare_runtime.py) as shown in the
+[quick start](../README.md#quick-start).
 
 ## License Isolation & GPL-3.0 Compliance ([ADR-0001](adr/0001-product-scope-simctl-parity-and-licensing.md))
 
@@ -44,8 +49,19 @@ xsim setup --json [--persist] [--apply --mode cli|pkexec] [--engine podman|docke
 
 ## Reproducible Local Packaging & Signing
 
+Use the version in `[workspace.package]` in [Cargo.toml](../Cargo.toml) for
+all packaging and signing commands. Run from the release commit with each
+fork checked out at its pinned commit. Initialize `3rdparty/lzfse` in
+`apfs-fuse` for offline builds. The source packager includes that checkout
+when present. It records Darling's submodule commits in
+`gpl-source-manifest.json` and includes `.gitmodules` for their URLs.
+Fetch those upstream sources separately, along with the `metal2vulkan`
+revision in `Cargo.lock`. The workspace sources come from Git HEAD.
+Tracked changes and untracked files under `adapters/` or `oci/` block the cut.
+
 ```bash
-# 1. Build standalone release binaries offline with locked Cargo dependencies
+# 1. Populate the Cargo cache once, then build with the locked dependencies offline
+cargo fetch --locked
 cargo build --release --offline --locked \
   --bin xsim --bin xsim-serve --bin xsim-viewer --bin xsim-gpud
 
@@ -70,9 +86,34 @@ python3 packaging/build_release.py verify-release \
   --public-key /path/to/keys/release.pub.pem
 ```
 
-`verify-release` fails closed on invalid Ed25519 signatures, checksum mismatches, `.dmg`/`.xip` URLs, placeholder digests, path traversal or symlink members in archives, unexpected `ldd` shared libraries, missing `podman | docker.io` package metadata, or `pins/*.toml` drift.
+Run `verify-release` offline from the same checkout. It validates both
+Ed25519 signatures and requires `SHA256SUMS` to cover the four packages
+and both JSON manifests. It rejects unsafe checksum paths, mismatched
+filenames, digests or sizes, placeholder values and Apple archive URLs.
+It checks the workspace version, OCI identity, source manifest and all
+fork pins. It rejects traversal and links in the host tarball, checks
+the Debian engine dependency and runs ELF and `ldd` checks on all four
+binaries in both packages. The receipt's `git_commit` identifies the
+verifying checkout when Git is available.
 
 ## GitHub Actions CI & Release Workflows
 
-- [`.github/workflows/ci.yml`](../.github/workflows/ci.yml): runs `just check` on pushes and PRs to `main` using pinned Rust toolchain `1.100.1` and `uv sync --locked`.
-- [`.github/workflows/release.yml`](../.github/workflows/release.yml): builds release binaries and `.tar.gz`/`.deb` assets on `v*` tags or `workflow_dispatch`, optionally signs the pinned `ghcr.io/stackflip/xsim-runtime` digest with `cosign` when `COSIGN_PRIVATE_KEY` is configured, and runs `build-manifest` + `verify-release` when `XSIM_RELEASE_KEY` and `XSIM_RELEASE_PUB` secrets are present.
+All three workflows fetch locked Cargo dependencies before offline Rust steps.
+
+- [CI](../.github/workflows/ci.yml) runs `just check` on pushes and pull
+  requests to `main` with Rust 1.100.1 and `uv sync --locked`.
+- [Multi-arch smoke](../.github/workflows/oci-multiarch-smoke.yml) checks
+  adapter provenance, compiles adapters and runs OCI and Rust core tests on
+  x86_64 and arm64 for relevant pull requests, weekly runs and manual runs.
+  Scheduled and manual runs also build the builder image.
+- [Release](../.github/workflows/release.yml) builds the host tarball and
+  `.deb` on `v*` tags or manual dispatch and uploads `dist/` as the
+  `xsim-linux-x86_64` workflow artifact. The version after removing a leading
+  `v` must match the workspace. The job summary gives the versioned base URL
+  for local signing. Tag pushes use `https://releases.stackflip.dev/xsim`.
+  If `COSIGN_PRIVATE_KEY` is configured, the signing step logs in to GHCR
+  and signs the pinned image digest. Set `COSIGN_PASSWORD` for an encrypted key.
+
+For a full release, follow the local procedure above to assemble the GPL and
+OCI archives alongside the host packages, sign the release manifest and
+checksums with Ed25519, and verify the complete set before publishing.

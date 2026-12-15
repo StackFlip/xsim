@@ -447,10 +447,15 @@ def main(argv: list[str] | None = None) -> int:
     if not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error("--seconds must be positive and finite")
     try:
-        results = [
-            measure(args.xsim_bin, args.state_dir, args.udid, p, args.output_dir, args.seconds, args.repeats)
-            for p in PROFILES
-        ]
+        results = []
+        for profile in PROFILES:
+            result = measure(
+                args.xsim_bin, args.state_dir, args.udid, profile, args.output_dir, args.seconds, args.repeats
+            )
+            kills = result.get("cgroup_memory_events", {}).get("oom_kill", 0)
+            if kills > 0:
+                raise RuntimeError(f"{profile} memory.events reported oom_kill={kills}")
+            results.append(result)
         low, high = results
         if any(high[key] != 2 * low[key] for key in ("width", "height")):
             raise ValueError("2x framebuffer dimensions must be double the 1x dimensions")
