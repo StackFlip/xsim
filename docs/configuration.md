@@ -59,6 +59,13 @@ requires host `MemTotal >= 8 GiB`. Smaller hosts clamp the limit to
 `memory.events` alongside `memory.peak`. The benchmark exits nonzero if
 either profile reports `cgroup_memory_events.oom_kill > 0`.
 
+On a cold `lavapipe-1x` device, Settings plus Safari passed at 4 GiB with
+`oom_kill=0`. The working-set floor was about 3590 MiB, leaving 506 MiB
+of headroom. Cold WebKit launches can briefly raise memory pressure
+(`full` PSI and `sock_throttled`). Warm or templated devices used about
+1492 MiB, leaving 2604 MiB of headroom. For cold multi-app WebKit suites,
+set `XSIM_CONTAINER_MEMORY_MB=5120` or higher for extra headroom.
+
 For `default`, hosts with at least 16, 12 or 8 GiB of RAM get a cap and
 reservation of 8/6, 6/4 or 4/3 GiB respectively. Smaller hosts get half
 of RAM with a 2 GiB floor and a 75% reservation with a 1536 MiB floor.

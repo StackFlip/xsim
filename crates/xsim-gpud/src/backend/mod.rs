@@ -138,22 +138,18 @@ pub(crate) struct PreparedSubmit {
     pub(crate) pending_pipelines: Vec<Arc<AsyncRenderPipeline>>,
     pub(crate) pending_cbs: Vec<CommandBuffer>,
     pub(crate) dirty_shmem: Vec<DirtyShmemEntry>,
-    pub(crate) deferred: DeferredReleases,
     pub(crate) prep_us: u64,
 }
 
 impl PreparedSubmit {
     pub(crate) fn needs_wait(&self) -> bool {
-        !self.pending_pipelines.is_empty()
-            || !self.pending_cbs.is_empty()
-            || !self.deferred.is_empty()
+        !self.pending_pipelines.is_empty() || !self.pending_cbs.is_empty()
     }
 }
 
 pub(crate) struct PendingSyncWriteback {
     pub(crate) cb: CommandBuffer,
     pub(crate) prior_cbs: Vec<CommandBuffer>,
-    pub(crate) prior_deferred: DeferredReleases,
     pub(crate) counts: [usize; 4],
     pub(crate) gpu_written_buffers: Vec<u32>,
     pub(crate) gpu_written_textures: Vec<u32>,
@@ -171,7 +167,7 @@ type EncodedSubmit = (
 );
 
 pub(crate) enum SubmitStepOutcome {
-    Done(SubmitResult, Vec<u32>),
+    Done(SubmitResult, Vec<u32>, Vec<CommandBuffer>),
     NeedSyncWriteback(PendingSyncWriteback),
 }
 
@@ -226,7 +222,6 @@ pub(crate) struct PreparedGetBytes {
     texture: Texture,
     read_len: usize,
     pending_cbs: Vec<CommandBuffer>,
-    pub(crate) deferred: DeferredReleases,
 }
 
 pub(crate) struct PreparedReadbackIosurface {
@@ -1959,7 +1954,7 @@ impl VulkanHost {
         proc: &mut ProcessState,
         buffer_ref: u32,
         write_from_host: bool,
-    ) -> Result<(Vec<CommandBuffer>, Buffer, DeferredReleases), String> {
+    ) -> Result<(Vec<CommandBuffer>, Buffer), String> {
         self.reap_completed(proc)?;
         let buffer = proc
             .buffers
@@ -1967,8 +1962,8 @@ impl VulkanHost {
             .ok_or_else(|| format!("unknown buffer ref {buffer_ref}"))?
             .buffer
             .clone();
-        let (pending, released) = proc.take_in_flight_for_buffers(&[buffer_ref], !write_from_host);
-        Ok((pending, buffer, released))
+        let pending = pending_for_buffers(proc, &[buffer_ref], !write_from_host, 0);
+        Ok((pending, buffer))
     }
 
     /// Wait for pending GPU work and copy `bytes` into `buffer` at `offset` (no `VulkanHost` lock).
@@ -2046,11 +2041,9 @@ impl VulkanHost {
         buffer_ref: u32,
         max_bytes: u64,
     ) -> Result<Vec<u8>, String> {
-        let (pending, buffer, deferred) =
+        let (pending, buffer) =
             self.prepare_sync_buffer(&mut *self.process(process_ref)?.lock()?, buffer_ref, false)?;
-        let res = Self::finish_sync_buffer_out(&pending, &buffer, buffer_ref, max_bytes);
-        self.apply_deferred_releases_sync(deferred);
-        res
+        Self::finish_sync_buffer_out(&pending, &buffer, buffer_ref, max_bytes)
     }
 
     /// Report whether `(process_ref, buffer_ref)` requires GPU completion drain before guest shmem reads.
@@ -2147,7 +2140,6 @@ impl VulkanHost {
         } else {
             u64::try_from(t_wait.elapsed().as_micros()).unwrap_or(u64::MAX)
         };
-        self.apply_deferred_releases_sync(prep.deferred);
         let mut completed = DeferredReleases::default();
         let outcome = self.encode_and_commit_submit(
             &mut *self.process(process_ref)?.lock()?,
@@ -2160,12 +2152,14 @@ impl VulkanHost {
             prep.prep_us,
             &mut completed,
         );
+        if let Ok(SubmitStepOutcome::Done(_, _, pending)) = &outcome {
+            wait_all_cbs(pending)?;
+        }
         self.apply_deferred_releases_sync(completed);
         match outcome? {
-            SubmitStepOutcome::Done(res, _) => Ok(res),
+            SubmitStepOutcome::Done(res, _, _) => Ok(res),
             SubmitStepOutcome::NeedSyncWriteback(wb) => {
                 let res = Self::wait_sync_writeback(&wb)?;
-                self.apply_deferred_releases_sync(wb.prior_deferred);
                 Self::finish_sync_writeback_deferred(&mut *self.process(process_ref)?.lock()?, res)
             }
         }
@@ -2241,30 +2235,13 @@ impl VulkanHost {
             self.reap_completed(proc)?;
             let pending_pipelines = collect_proc_pending_pipelines(proc, segment_count, payload);
             let dirty_shmem = collect_dirty_shmem_bufs(proc, ref_bufs)?;
-            let mut deferred = DeferredReleases::default();
-            let mut pending_cbs = if dirty_shmem.is_empty() {
-                Vec::new()
-            } else {
-                let stall_refs = Self::try_rename_dirty_buffers(device, proc, &dirty_shmem);
-                if stall_refs.is_empty() {
-                    Vec::new()
-                } else {
-                    let (cbs, d) = proc.take_in_flight_for_buffers(&stall_refs, false);
-                    deferred.merge(d);
-                    cbs
-                }
-            };
+            let stall_refs = Self::try_rename_dirty_buffers(device, proc, &dirty_shmem);
             let excess = (proc.in_flight.len() + 1).saturating_sub(max_in_flight);
-            if excess > 0 {
-                let (cbs, d) = proc.pop_oldest_in_flight(excess);
-                pending_cbs.extend(cbs);
-                deferred.merge(d);
-            }
+            let pending_cbs = pending_for_buffers(proc, &stall_refs, false, excess);
             PreparedSubmit {
                 pending_pipelines,
                 pending_cbs,
                 dirty_shmem,
-                deferred,
                 prep_us: 0,
             }
         };
@@ -2292,14 +2269,14 @@ impl VulkanHost {
             proc.reap_completed_into(completed)?;
             apply_dirty_shmem_and_encode(proc, queue_ref, segment_count, payload, dirty_shmem)?
         };
-        self.commit_encoded_submit(
+        Ok(self.commit_encoded_submit(
             proc,
             sync_res,
             async_shmem_writeback,
             prior_wait_us,
             prep_us,
             completed,
-        )
+        ))
     }
 
     fn commit_encoded_submit(
@@ -2310,7 +2287,7 @@ impl VulkanHost {
         prior_wait_us: u64,
         prep_us: u64,
         completed: &mut DeferredReleases,
-    ) -> Result<SubmitStepOutcome, String> {
+    ) -> SubmitStepOutcome {
         let (cb, report, sync_in_us, encode_us) = sync_res;
 
         let dedup_bufs = dedup_refs(report.gpu_written_buffers);
@@ -2324,24 +2301,8 @@ impl VulkanHost {
         );
         let counts = [report.passes, report.draws, report.blits, report.dispatches];
         let sync_host_import = any_buffer_is_host_imported(proc, &dedup_touched);
-        if sync_host_import
-            || (!async_shmem_writeback && any_buffer_needs_gpu_write_drain(proc, &dedup_bufs))
-        {
-            let (prior_cbs, prior_deferred) = proc.take_in_flight();
-            return Ok(SubmitStepOutcome::NeedSyncWriteback(PendingSyncWriteback {
-                cb,
-                prior_cbs,
-                prior_deferred,
-                counts,
-                gpu_written_buffers: dedup_bufs,
-                gpu_written_textures: dedup_tex,
-                sync_in_us,
-                encode_us,
-                prior_wait_us,
-                prep_us,
-            }));
-        }
-        let written_buf_tags = collect_written_buf_tags(proc, &dedup_bufs, async_shmem_writeback);
+        let sync = sync_host_import
+            || (!async_shmem_writeback && any_buffer_needs_gpu_write_drain(proc, &dedup_bufs));
         let submission = InFlightSubmission {
             cb,
             touched_buffers: dedup_touched,
@@ -2352,7 +2313,25 @@ impl VulkanHost {
             deferred_pending_pipelines: Vec::new(),
             deferred_buffers: Vec::new(),
         };
-        let mut res = submit_pipelined(
+        if sync {
+            let wb = PendingSyncWriteback {
+                cb: submission.cb.clone(),
+                prior_cbs: pending_prefix(proc, proc.in_flight.len()),
+                counts,
+                gpu_written_buffers: submission.written_buffers.clone(),
+                gpu_written_textures: dedup_tex,
+                sync_in_us,
+                encode_us,
+                prior_wait_us,
+                prep_us,
+            };
+            // Teardown and conflicting transfers must also see synchronous work.
+            proc.in_flight.push_back(submission);
+            return SubmitStepOutcome::NeedSyncWriteback(wb);
+        }
+        let tags =
+            collect_written_buf_tags(proc, &submission.written_buffers, async_shmem_writeback);
+        let (mut res, pending) = submit_pipelined(
             proc,
             self.submit_limit,
             submission,
@@ -2360,9 +2339,9 @@ impl VulkanHost {
             dedup_tex,
             (sync_in_us, encode_us, prep_us),
             completed,
-        )?;
+        );
         res.wait_us = res.wait_us.saturating_add(prior_wait_us);
-        Ok(SubmitStepOutcome::Done(res, written_buf_tags))
+        SubmitStepOutcome::Done(res, tags, pending)
     }
 
     pub(crate) fn wait_sync_writeback(wb: &PendingSyncWriteback) -> Result<SubmitResult, String> {
@@ -2399,6 +2378,15 @@ impl VulkanHost {
             sync_out_us: 0,
             prep_us: wb.prep_us,
         })
+    }
+
+    pub(crate) fn prepare_writeback(
+        &self,
+        proc: &mut ProcessState,
+        written: &[u32],
+    ) -> Result<(Vec<CommandBuffer>, ()), String> {
+        self.reap_completed(proc)?;
+        Ok((pending_for_buffers(proc, written, true, 0), ()))
     }
 
     pub(crate) fn finish_sync_writeback_deferred(
@@ -2905,26 +2893,29 @@ impl VulkanHost {
         max_bytes: u64,
     ) -> Result<PreparedGetBytes, String> {
         let cmd = decode::decode_texture_region_cmd(cmd_bytes, 5)?;
-        let mut deferred = DeferredReleases::default();
-        let (texture, read_len, pending_cbs) = {
-            self.reap_completed(proc)?;
-            let target_refs = texture_family_refs(proc, cmd.tex_ref);
-            let hosted = proc
-                .textures
-                .get(&cmd.tex_ref)
-                .ok_or_else(|| format!("unknown texture ref {}", cmd.tex_ref))?;
-            let read_len = compute_get_bytes_len(&self.device, hosted, &cmd, max_bytes)?;
-            let tex = hosted.texture.clone();
-            let (cbs, d) = proc.take_in_flight_for_texture(&target_refs);
-            deferred.merge(d);
-            (tex, read_len, cbs)
-        };
+        self.reap_completed(proc)?;
+        let target_refs = texture_family_refs(proc, cmd.tex_ref);
+        let hosted = proc
+            .textures
+            .get(&cmd.tex_ref)
+            .ok_or_else(|| format!("unknown texture ref {}", cmd.tex_ref))?;
+        let read_len = compute_get_bytes_len(&self.device, hosted, &cmd, max_bytes)?;
+        let texture = hosted.texture.clone();
+        let count = proc
+            .in_flight
+            .iter()
+            .rposition(|entry| {
+                target_refs
+                    .iter()
+                    .any(|id| entry.touched_textures.contains(id))
+            })
+            .map_or(0, |idx| idx + 1);
+        let pending_cbs = pending_prefix(proc, count);
         Ok(PreparedGetBytes {
             cmd,
             texture,
             read_len,
             pending_cbs,
-            deferred,
         })
     }
 
@@ -2965,7 +2956,7 @@ impl VulkanHost {
             max_bytes,
         )?;
         let result = Self::finish_get_bytes(&prep);
-        self.apply_deferred_releases_sync(prep.deferred);
+        self.reap_completed(&mut *self.process(process_ref)?.lock()?)?;
         result
     }
 
@@ -2977,16 +2968,8 @@ impl VulkanHost {
         &self,
         proc: &mut ProcessState,
         payload: &'a [u8],
-    ) -> Result<
-        (
-            Vec<CommandBuffer>,
-            Vec<PreparedBatchBuffer<'a>>,
-            DeferredReleases,
-        ),
-        String,
-    > {
+    ) -> Result<(Vec<CommandBuffer>, Vec<PreparedBatchBuffer<'a>>), String> {
         let count = u32_le(payload, 0)? as usize;
-        let mut deferred = DeferredReleases::default();
         let (pending_cbs, entries) = {
             self.reap_completed(proc)?;
             let mut entries = Vec::with_capacity(count);
@@ -3030,11 +3013,9 @@ impl VulkanHost {
                     payload.len() - off
                 ));
             }
-            let (cbs, d) = proc.take_in_flight_for_buffers(&batch_refs, false);
-            deferred.merge(d);
-            (cbs, entries)
+            (pending_for_buffers(proc, &batch_refs, false, 0), entries)
         };
-        Ok((pending_cbs, entries, deferred))
+        Ok((pending_cbs, entries))
     }
 
     /// Wait for pending GPU work once and copy every batch buffer entry into Shared Vulkan memory.
@@ -3430,6 +3411,36 @@ impl VulkanHost {
         drop(instance);
         true
     }
+}
+
+// Wait on cloned handles. Keep ownership and deferred releases in the queue
+// so another request or process retirement can still find the same GPU work.
+fn pending_prefix(proc: &ProcessState, count: usize) -> Vec<CommandBuffer> {
+    proc.in_flight
+        .iter()
+        .take(count)
+        .map(|entry| entry.cb.clone())
+        .collect()
+}
+
+fn pending_for_buffers(
+    proc: &ProcessState,
+    refs: &[u32],
+    writes_only: bool,
+    minimum: usize,
+) -> Vec<CommandBuffer> {
+    if refs.is_empty() {
+        return pending_prefix(proc, minimum);
+    }
+    let last = proc.in_flight.iter().rposition(|entry| {
+        let ids = if writes_only {
+            &entry.written_buffers
+        } else {
+            &entry.touched_buffers
+        };
+        refs.iter().any(|id| ids.contains(id))
+    });
+    pending_prefix(proc, minimum.max(last.map_or(0, |idx| idx + 1)))
 }
 
 fn any_buffer_needs_gpu_write_drain(proc: &ProcessState, buf_refs: &[u32]) -> bool {
@@ -4019,36 +4030,37 @@ fn submit_pipelined(
     gpu_written_textures: Vec<u32>,
     timings_us: (u64, u64, u64),
     completed: &mut DeferredReleases,
-) -> Result<SubmitResult, String> {
+) -> (SubmitResult, Vec<CommandBuffer>) {
     let (sync_in_us, encode_us, prep_us) = timings_us;
     let gpu_written_buffers = submission.written_buffers.clone();
     proc.in_flight.push_back(submission);
-    let mut wait_us = 0u64;
-    if proc.in_flight.len() > max_in_flight {
-        let t_wait = Instant::now();
-        while proc.in_flight.len() > max_in_flight {
-            if let Some(mut front) = proc.in_flight.pop_front() {
-                completed.append_from(&mut front);
-                wait_verify_cb(&front.cb)?;
-            }
-        }
-        wait_us = u64::try_from(t_wait.elapsed().as_micros()).unwrap_or(u64::MAX);
-    }
-    Ok(SubmitResult {
-        status: 4,
-        error: 0,
-        passes: counts[0],
-        draws: counts[1],
-        blits: counts[2],
-        dispatches: counts[3],
-        gpu_written_buffers,
-        gpu_written_textures,
-        sync_in_us,
-        encode_us,
-        wait_us,
-        sync_out_us: 0,
-        prep_us,
-    })
+    // A concurrent submit can consume the last slot during an unlocked wait.
+    let excess = proc.in_flight.len().saturating_sub(max_in_flight);
+    let pending = if excess == 0 {
+        Vec::new()
+    } else {
+        let (pending, released) = proc.pop_oldest_in_flight(excess);
+        completed.merge(released);
+        pending
+    };
+    (
+        SubmitResult {
+            status: 4,
+            error: 0,
+            passes: counts[0],
+            draws: counts[1],
+            blits: counts[2],
+            dispatches: counts[3],
+            gpu_written_buffers,
+            gpu_written_textures,
+            sync_in_us,
+            encode_us,
+            wait_us: 0,
+            sync_out_us: 0,
+            prep_us,
+        },
+        pending,
+    )
 }
 
 fn dedup_refs(mut refs: Vec<u32>) -> Vec<u32> {

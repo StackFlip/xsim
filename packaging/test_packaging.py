@@ -214,7 +214,7 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("(podman or docker-ce or moby-engine)", rpm_spec)
         pkgbuild = (PACKAGING_DIR / "arch/PKGBUILD.in").read_text(encoding="utf-8")
         self.assertIn("podman:", pkgbuild)
-        self.assertIn("MIT OR Apache-2.0 AND (LGPL-3.0-or-later OR GPL-2.0-or-later)", rpm_spec)
+        self.assertIn("(MIT OR Apache-2.0) AND (LGPL-3.0-or-later OR GPL-2.0-or-later)", rpm_spec)
         self.assertIn("%license /usr/share/licenses/%{name}/*", rpm_spec)
         self.assertIn("'LGPL-3.0-or-later' 'GPL-2.0-or-later'", pkgbuild)
         for template in (pkgbuild, rpm_spec):

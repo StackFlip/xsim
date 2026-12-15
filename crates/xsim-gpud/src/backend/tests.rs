@@ -1382,27 +1382,25 @@ fn live_lavapipe_lock_split_transfers() {
         .new_buffer(pref, 64, 0, 4096, Some(buf_fd), &[])
         .expect("buf");
 
-    let (cbs_in, sync_buf, def_in) = host
+    let (cbs_in, sync_buf) = host
         .prepare_sync_buffer(
             &mut host.process(pref).unwrap().lock().unwrap(),
             buf_ref,
             true,
         )
         .expect("prep sync");
-    host.apply_deferred_releases_sync(def_in);
     assert_eq!(
         VulkanHost::finish_sync_buffer_in(&cbs_in, &sync_buf, buf_ref, 0, &[9, 8, 7, 6])
             .expect("sync_in"),
         4
     );
-    let (cbs_out, sync_buf_out, def_out) = host
+    let (cbs_out, sync_buf_out) = host
         .prepare_sync_buffer(
             &mut host.process(pref).unwrap().lock().unwrap(),
             buf_ref,
             false,
         )
         .expect("prep out");
-    host.apply_deferred_releases_sync(def_out);
     let out_bytes =
         VulkanHost::finish_sync_buffer_out(&cbs_out, &sync_buf_out, buf_ref, 64).expect("sync_out");
     assert_eq!(&out_bytes[0..4], &[9, 8, 7, 6]);
@@ -1705,10 +1703,9 @@ fn live_lavapipe_batch_buffer_sync() {
     batch_pay.extend_from_slice(&b2.to_le_bytes());
     batch_pay.extend_from_slice(&3u32.to_le_bytes());
     batch_pay.extend_from_slice(&[9, 8, 7]);
-    let (cbs, entries, def_batch) = host
+    let (cbs, entries) = host
         .prepare_sync_buffers_batch(&mut host.process(pref).unwrap().lock().unwrap(), &batch_pay)
         .expect("prepare batch");
-    host.apply_deferred_releases_sync(def_batch);
     let (total_bytes, count) =
         VulkanHost::finish_sync_buffers_batch(&cbs, &entries).expect("finish batch");
     assert_eq!((total_bytes, count), (7, 2));
@@ -1798,7 +1795,7 @@ fn live_lavapipe_selective_in_flight_drains_only_conflicting_buffers() {
         [b_read, b_write, b_disjoint, b_unused],
     );
 
-    let (cbs_in, buf_in, _) = host
+    let (cbs_in, buf_in) = host
         .prepare_sync_buffer(
             &mut host.process(pref).unwrap().lock().unwrap(),
             b_read,
@@ -1814,7 +1811,7 @@ fn live_lavapipe_selective_in_flight_drains_only_conflicting_buffers() {
         &[5, 6, 7, 8],
     ]
     .concat();
-    let (cbs_batch, entries, _) = host
+    let (cbs_batch, entries) = host
         .prepare_sync_buffers_batch(&mut host.process(pref).unwrap().lock().unwrap(), &batch)
         .expect("batch");
     let (total_bytes, count) =
@@ -1951,14 +1948,13 @@ fn live_lavapipe_shmem_dirty_hash_skip_and_async_writeback() {
     assert_eq!(res.sync_out_us, 0);
     assert_eq!(res.gpu_written_buffers, vec![out_ref]);
 
-    let (pending, _, def_out) = host
+    let (pending, _) = host
         .prepare_sync_buffer(
             &mut host.process(pref).unwrap().lock().unwrap(),
             out_ref,
             false,
         )
         .expect("prep out");
-    host.apply_deferred_releases_sync(def_out);
     VulkanHost::drain_cbs(&pending).expect("drain");
     assert_eq!(
         VulkanHost::finish_sync_buffer_to_shmem(
@@ -2219,7 +2215,7 @@ fn parse_function_ir_caches_and_reuses_entries() {
     assert!(tick_b > tick_a);
 }
 
-fn push_test_in_flight_buffers(
+pub(crate) fn push_test_in_flight_buffers(
     proc: &mut ProcessState,
     queue_ref: u32,
     touched_buffers: Vec<u32>,
@@ -2306,7 +2302,9 @@ fn live_lavapipe_renames_read_only_dirty_buffer_and_stalls_written_buffer() {
         .prepare_submit(&mut handle.lock().unwrap(), Some(&[written_buf]), 0, &[])
         .expect("prepare wt");
     assert_eq!(prep_wt.pending_cbs.len(), 1);
-    host.apply_deferred_releases_sync(prep_wt.deferred);
+    // The wait snapshot must leave the submission visible to retirement.
+    assert_eq!(handle.lock().unwrap().in_flight.len(), 1);
+    prep_wt.pending_cbs.first().unwrap().commit().unwrap();
     assert!(host.release_process(pref));
     assert!(host.shutdown());
 }
@@ -2811,7 +2809,6 @@ fn live_hardware_host_imported_submit_drains_synchronously_and_delete_drains_rea
         panic!("expected synchronous drain for CB reading host_imported buffer");
     };
     let sync_res = VulkanHost::wait_sync_writeback(&wb).expect("wait sync");
-    host.apply_deferred_releases_sync(wb.prior_deferred);
     VulkanHost::finish_sync_writeback_deferred(&mut handle.lock().unwrap(), sync_res)
         .expect("finish deferred");
 

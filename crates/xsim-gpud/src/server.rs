@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{
     ClientQuotaDelta, DeferredReleases, PipelineFinisher, PreparedComputePipeline,
-    PreparedGetBytes, PreparedReplaceRegion, PreparedSubmit, PresentedSurfaceRegistry,
+    PreparedReplaceRegion, PreparedSubmit, PresentedSurfaceRegistry, ProcessHandle, ProcessState,
     SubmitResult, SubmitStepOutcome, VulkanHost, decode_texture_view_ex_req,
 };
 use crate::config::DaemonArgs;
@@ -601,7 +601,7 @@ fn retire_detached_process(
     host: &Arc<VulkanHost>,
     surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     pref: u64,
-    proc_state: crate::backend::ProcessState,
+    proc_state: ProcessState,
     delta: ClientQuotaDelta,
 ) {
     let (tex_indices, sampler_indices) =
@@ -1280,6 +1280,44 @@ fn dispatch_release_iosurface(
     Ok((MvhResp::ok(0, 0), Vec::new()))
 }
 
+const MAX_LOCKED_OP_RETRIES: usize = 8;
+
+fn lock_process<'a>(
+    handle: &'a ProcessHandle,
+    t_req: Option<Instant>,
+    lock_wait_us: &mut u64,
+) -> Result<TrackedGuard<'a, ProcessState>, String> {
+    let start = t_req.map(|_| Instant::now());
+    let proc = handle.lock()?;
+    *lock_wait_us = lock_wait_us.saturating_add(start.map_or(0, elapsed_us));
+    Ok(proc)
+}
+
+// Rebuild the snapshot after every wait. The process can retire, a buffer
+// can be renamed, or a new submit can introduce another conflict.
+fn with_ready_transfer<T, R>(
+    handle: &ProcessHandle,
+    t_req: Option<Instant>,
+    prepare: impl Fn(&mut ProcessState) -> Result<(Vec<metal2vulkan_runtime::CommandBuffer>, T), String>,
+    finish: impl FnOnce(&mut ProcessState, T) -> Result<R, String>,
+) -> Result<(R, u64, Option<Instant>), String> {
+    let mut lock_wait_us = 0;
+    for attempt in 0..=MAX_LOCKED_OP_RETRIES {
+        let mut proc = lock_process(handle, t_req, &mut lock_wait_us)?;
+        let (pending, snapshot) = prepare(&mut proc)?;
+        if pending.is_empty() {
+            let t_op = t_req.map(|_| Instant::now());
+            return Ok((finish(&mut proc, snapshot)?, lock_wait_us, t_op));
+        }
+        drop(proc);
+        if attempt == MAX_LOCKED_OP_RETRIES {
+            break;
+        }
+        VulkanHost::drain_cbs(&pending)?;
+    }
+    Err("GPU transfer retry limit exceeded".to_owned())
+}
+
 fn sync_buffers_batch_locked(
     host: &Arc<VulkanHost>,
     process_ref: u64,
@@ -1287,15 +1325,12 @@ fn sync_buffers_batch_locked(
     t_req: Option<Instant>,
 ) -> Result<(u64, u32, u64, Option<Instant>), String> {
     let handle = host.process(process_ref)?;
-    let mut proc = handle.lock()?;
-    let lock_wait_us = t_req.map_or(0, elapsed_us);
-    let (pending, entries, mut deferred) = host.prepare_sync_buffers_batch(&mut proc, payload)?;
-    check_drain(host, &mut deferred, &pending)?;
-    let t_op = t_req.map(|_| Instant::now());
-    let result = VulkanHost::finish_sync_buffers_batch(&[], &entries);
-    drop(proc);
-    finish_deferred_after_wait(host, deferred);
-    let (bytes, count) = result?;
+    let ((bytes, count), lock_wait_us, t_op) = with_ready_transfer(
+        &handle,
+        t_req,
+        |proc| host.prepare_sync_buffers_batch(proc, payload),
+        |_, entries| VulkanHost::finish_sync_buffers_batch(&[], &entries),
+    )?;
     Ok((bytes, count, lock_wait_us, t_op))
 }
 
@@ -1462,16 +1497,15 @@ fn dispatch_get_bytes(
     t_req: Option<Instant>,
 ) -> Result<(MvhResp, Vec<u8>), String> {
     let handle = host.process(req.process_ref)?;
-    let mut proc = handle.lock()?;
-    let mut prep: PreparedGetBytes = host.prepare_get_bytes(&mut proc, payload, req.arg0)?;
-    let lock_wait_us = t_req.map_or(0, elapsed_us);
-    let t_op = t_req.map(|_| Instant::now());
-    let pending = prep.take_pending_cbs();
-    check_drain(host, &mut prep.deferred, &pending)?;
-    let result = VulkanHost::finish_get_bytes(&prep);
-    drop(proc);
-    finish_deferred_after_wait(host, std::mem::take(&mut prep.deferred));
-    let (tex_ref, buf) = result?;
+    let ((tex_ref, buf), lock_wait_us, t_op) = with_ready_transfer(
+        &handle,
+        t_req,
+        |proc| {
+            let mut prep = host.prepare_get_bytes(proc, payload, req.arg0)?;
+            Ok((prep.take_pending_cbs(), prep))
+        },
+        |_, prep| VulkanHost::finish_get_bytes(&prep),
+    )?;
     let buf_len = usize_to_u32(buf.len(), "get_bytes")?;
     if let (Some(t0), Some(t1)) = (t_req, t_op) {
         log_line(&format!(
@@ -1492,15 +1526,12 @@ fn dispatch_sync_buffer_to_shmem(
     t_req: Option<Instant>,
 ) -> Result<(MvhResp, Vec<u8>), String> {
     let handle = host.process(req.process_ref)?;
-    let mut proc = handle.lock()?;
-    let (pending, _buffer, mut deferred) = host.prepare_sync_buffer(&mut proc, buf_ref, false)?;
-    let lock_wait_us = t_req.map_or(0, elapsed_us);
-    let t_op = t_req.map(|_| Instant::now());
-    check_drain(host, &mut deferred, &pending)?;
-    let copied = VulkanHost::finish_sync_buffer_to_shmem(&mut proc, buf_ref);
-    drop(proc);
-    finish_deferred_after_wait(host, deferred);
-    let copied = copied?;
+    let (copied, lock_wait_us, t_op) = with_ready_transfer(
+        &handle,
+        t_req,
+        |proc| host.prepare_sync_buffer(proc, buf_ref, false),
+        |proc, _| VulkanHost::finish_sync_buffer_to_shmem(proc, buf_ref),
+    )?;
     if let (Some(t0), Some(t1)) = (t_req, t_op) {
         log_line(&format!(
             "FRAME_TRACE vulkan_sync_buffer ts_wall_us={} process_ref={} buf_ref={buf_ref} dir=out_shmem lock_wait_us={lock_wait_us} sync_us={} total_us={} bytes={copied}",
@@ -1522,15 +1553,12 @@ fn sync_buffer_in_locked(
     t_req: Option<Instant>,
 ) -> Result<(usize, u64, Option<Instant>), String> {
     let handle = host.process(process_ref)?;
-    let mut proc = handle.lock()?;
-    let lock_wait_us = t_req.map_or(0, elapsed_us);
-    let (pending, buffer, mut deferred) = host.prepare_sync_buffer(&mut proc, buf_ref, true)?;
-    check_drain(host, &mut deferred, &pending)?;
-    let t_op = t_req.map(|_| Instant::now());
-    let result = VulkanHost::finish_sync_buffer_in(&[], &buffer, buf_ref, offset, payload);
-    drop(proc);
-    finish_deferred_after_wait(host, deferred);
-    Ok((result?, lock_wait_us, t_op))
+    with_ready_transfer(
+        &handle,
+        t_req,
+        |proc| host.prepare_sync_buffer(proc, buf_ref, true),
+        |_, buffer| VulkanHost::finish_sync_buffer_in(&[], &buffer, buf_ref, offset, payload),
+    )
 }
 
 fn dispatch_sync_buffer(
@@ -1564,16 +1592,12 @@ fn dispatch_sync_buffer(
         return Ok((MvhResp::ok(written as u64, 0), Vec::new()));
     }
     let handle = host.process(req.process_ref)?;
-    let mut proc = handle.lock()?;
-    let (pending_cbs, buffer, mut deferred) =
-        host.prepare_sync_buffer(&mut proc, buf_ref, false)?;
-    let lock_wait_us = t_req.map_or(0, elapsed_us);
-    let t_op = t_req.map(|_| Instant::now());
-    check_drain(host, &mut deferred, &pending_cbs)?;
-    let result = VulkanHost::finish_sync_buffer_out(&[], &buffer, buf_ref, req.arg2);
-    drop(proc);
-    finish_deferred_after_wait(host, deferred);
-    let bytes = result?;
+    let (bytes, lock_wait_us, t_op) = with_ready_transfer(
+        &handle,
+        t_req,
+        |proc| host.prepare_sync_buffer(proc, buf_ref, false),
+        |_, buffer| VulkanHost::finish_sync_buffer_out(&[], &buffer, buf_ref, req.arg2),
+    )?;
     let bytes_len = usize_to_u32(bytes.len(), "sync_buffer_out")?;
     if let (Some(t0), Some(t1)) = (t_req, t_op) {
         log_line(&format!(
@@ -1618,8 +1642,7 @@ struct SubmitWaitAccum {
 }
 
 fn drain_submit_waits(
-    host: &Arc<VulkanHost>,
-    prep: &mut PreparedSubmit,
+    prep: &PreparedSubmit,
     t_req: Option<Instant>,
     acc: &mut SubmitWaitAccum,
 ) -> Result<(), String> {
@@ -1630,40 +1653,41 @@ fn drain_submit_waits(
     }
     acc.pipe = acc.pipe.saturating_add(t_pipe.map_or(0, elapsed_us));
     let t_wait = Instant::now();
-    check_drain(host, &mut prep.deferred, &prep.pending_cbs)?;
-    acc.prior = acc
-        .prior
-        .saturating_add(u64::try_from(t_wait.elapsed().as_micros()).unwrap_or(u64::MAX));
+    VulkanHost::drain_cbs(&prep.pending_cbs)?;
+    acc.prior = acc.prior.saturating_add(elapsed_us(t_wait));
     Ok(())
 }
 
 fn finish_sync_writeback_step(
     host: &Arc<VulkanHost>,
-    proc: &mut crate::backend::ProcessState,
-    completed: &mut DeferredReleases,
+    handle: &ProcessHandle,
+    t_req: Option<Instant>,
     async_wb: bool,
-    mut wb: crate::backend::PendingSyncWriteback,
+    wb: &crate::backend::PendingSyncWriteback,
     acc: &SubmitWaitAccum,
 ) -> Result<(SubmitResult, Vec<u32>, u64, u64), String> {
-    let start = Instant::now();
-    check_drain(host, &mut wb.prior_deferred, &wb.prior_cbs)?;
-    wb.prior_cbs.clear();
-    wb.prior_wait_us = wb.prior_wait_us.saturating_add(elapsed_us(start));
-    let sync_res = {
+    let sync = {
         let _phase = phase("wait");
-        VulkanHost::wait_sync_writeback(&wb)
+        VulkanHost::wait_sync_writeback(wb)?
     };
-    completed.merge(wb.prior_deferred);
-    let res = VulkanHost::finish_sync_writeback_deferred(proc, sync_res?)?;
-    let tags = if async_wb {
-        res.gpu_written_buffers
-            .iter()
-            .map(|&r| VulkanHost::written_buffer_tag(proc, r))
-            .collect()
-    } else {
-        vec![0; res.gpu_written_buffers.len()]
-    };
-    Ok((res, tags, acc.pipe, acc.lock))
+    let ((res, tags), lock_wait_us, _) = with_ready_transfer(
+        handle,
+        t_req,
+        |proc| host.prepare_writeback(proc, &wb.gpu_written_buffers),
+        |proc, ()| {
+            let res = VulkanHost::finish_sync_writeback_deferred(proc, sync)?;
+            let tags = if async_wb {
+                res.gpu_written_buffers
+                    .iter()
+                    .map(|&r| VulkanHost::written_buffer_tag(proc, r))
+                    .collect()
+            } else {
+                vec![0; res.gpu_written_buffers.len()]
+            };
+            Ok((res, tags))
+        },
+    )?;
+    Ok((res, tags, acc.pipe, acc.lock.saturating_add(lock_wait_us)))
 }
 
 fn execute_submit_phases(
@@ -1682,37 +1706,44 @@ fn execute_submit_phases(
         lock: 0,
     };
     let handle = host.process(process_ref)?;
-    let t_lock = t_req.map(|_| Instant::now());
-    let mut proc = handle.lock()?;
-    acc.lock = t_lock.map_or(0, elapsed_us);
-    let mut prep = host.prepare_submit(&mut proc, ref_bufs.as_deref(), seg_count, payload)?;
-    if prep.needs_wait() {
-        drain_submit_waits(host, &mut prep, t_req, &mut acc)?;
-    }
-    let mut completed = prep.deferred;
-    let outcome = host.encode_and_commit_submit(
-        &mut proc,
-        queue_ref,
-        seg_count,
-        payload,
-        async_wb,
-        &prep.dirty_shmem,
-        acc.prior,
-        prep.prep_us,
-        &mut completed,
-    );
-    // Keep synchronous host-visible writes serialized through completion.
-    // Teardown and another same-process transfer must not overtake this CB.
-    let result = match outcome {
-        Ok(SubmitStepOutcome::Done(res, mask)) => Ok((res, mask, acc.pipe, acc.lock)),
-        Ok(SubmitStepOutcome::NeedSyncWriteback(wb)) => {
-            finish_sync_writeback_step(host, &mut proc, &mut completed, async_wb, wb, &acc)
+    for attempt in 0..=MAX_LOCKED_OP_RETRIES {
+        let mut proc = lock_process(&handle, t_req, &mut acc.lock)?;
+        let prep = host.prepare_submit(&mut proc, ref_bufs.as_deref(), seg_count, payload)?;
+        if prep.needs_wait() {
+            drop(proc);
+            if attempt == MAX_LOCKED_OP_RETRIES {
+                break;
+            }
+            drain_submit_waits(&prep, t_req, &mut acc)?;
+            continue;
         }
-        Err(error) => Err(error),
-    };
-    drop(proc);
-    finish_deferred_after_wait(host, completed);
-    result
+        let mut completed = DeferredReleases::default();
+        let outcome = host.encode_and_commit_submit(
+            &mut proc,
+            queue_ref,
+            seg_count,
+            payload,
+            async_wb,
+            &prep.dirty_shmem,
+            acc.prior,
+            prep.prep_us,
+            &mut completed,
+        );
+        drop(proc);
+        if let Ok(SubmitStepOutcome::Done(_, _, pending)) = &outcome
+            && !pending.is_empty()
+        {
+            check_drain(host, &mut completed, pending)?;
+        }
+        finish_deferred_after_wait(host, completed);
+        return match outcome? {
+            SubmitStepOutcome::Done(res, mask, _) => Ok((res, mask, acc.pipe, acc.lock)),
+            SubmitStepOutcome::NeedSyncWriteback(wb) => {
+                finish_sync_writeback_step(host, &handle, t_req, async_wb, &wb, &acc)
+            }
+        };
+    }
+    Err("GPU submit retry limit exceeded".to_owned())
 }
 
 fn dispatch_submit_command_buffer(
@@ -3008,6 +3039,123 @@ mod tests {
             FLAG_INLINE_BYTES,
             &rp_cpl,
         )
+    }
+
+    fn observe_wait(op: &InFlightGuard<'_>, timeout: Duration) -> OpContext {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let context = *op.context.lock().unwrap();
+            if context.phase == "wait" || Instant::now() >= deadline {
+                return context;
+            }
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn retiring_process_keeps_gpu_work_and_rejects_waiting_transfer() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let host = open_single_client_quota_host();
+        let pref = host.new_process();
+        let queue = host.new_command_queue(pref, 64).unwrap();
+        let (buffer, _) = host.new_buffer(pref, 64, 0, 0, None, &[]).unwrap();
+        let (resume, gate) = std::sync::mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        {
+            let handle = host.process(pref).unwrap();
+            let mut proc = handle.lock().unwrap();
+            crate::backend::tests::push_test_in_flight_buffers(
+                &mut proc,
+                queue,
+                vec![buffer],
+                vec![],
+                false,
+            );
+            let cb = &proc.in_flight.back().unwrap().cb;
+            cb.add_scheduled_handler(move |_| {
+                let _resume = gate.recv_timeout(timeout);
+            })
+            .unwrap();
+            cb.commit().unwrap();
+        }
+        let ops = InFlightOps::default();
+        let transfer = ops.track(
+            WatchKey::Socket(4),
+            WatchOp::Rpc(OP_SYNC_BUFFER),
+            0,
+            pref,
+            Instant::now(),
+        );
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                transfer.dispatch(|| sync_buffer_in_locked(&host, pref, buffer, 0, &[1], None))
+            });
+            let context = observe_wait(&transfer, timeout);
+            let (proc, delta) = host.detach_process(pref).unwrap();
+            resume.send(()).unwrap();
+            assert_eq!(context.phase, "wait");
+            assert_eq!(context.holding, None);
+            assert_eq!(proc.in_flight.len(), 1);
+            let error = waiting.join().unwrap().unwrap_err();
+            assert_eq!(error, format!("unknown process_ref {pref}"));
+            retire_detached_process(&host, &host.surfaces_handle(), pref, proc, delta);
+        });
+        assert!(Arc::try_unwrap(host).unwrap().shutdown());
+    }
+
+    #[test]
+    fn ipc_same_process_can_delete_queue_during_submit_pipeline_wait() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (host, mut stream, worker) = spawn_test_server();
+        let pref = host.new_process();
+        let queue = host.new_command_queue(pref, 64).unwrap();
+        let vert = host.new_function(pref, TEST_SOLID_VERTEX_AIR).unwrap().0;
+        let frag = host.new_function(pref, TEST_SOLID_FRAGMENT_AIR).unwrap().0;
+        let cpl = build_test_render_pipeline_cpl(vert, frag);
+        let (pipe, _, prepared, slot) = host
+            .prepare_and_reserve_render_pipeline(pref, &cpl)
+            .unwrap();
+        let cmd = make_cmd_packet(116, &pipe.to_le_bytes());
+        let payload = pack_test_segments(&[build_test_segment_block(0, 0, 0, &cmd)]);
+        let ops = InFlightOps::default();
+        let submit = ops.track(
+            WatchKey::Socket(4),
+            WatchOp::Rpc(OP_SUBMIT_COMMAND_BUFFER),
+            0,
+            pref,
+            Instant::now(),
+        );
+        let timeout = Duration::from_secs(5);
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                submit.dispatch(|| {
+                    execute_submit_phases(&host, pref, queue, 1, &payload, false, None)
+                })
+            });
+            let context = observe_wait(&submit, timeout);
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let args = [1008, u64::from(queue), 0];
+                let response = rpc_u32(&mut stream, OP_DELETE_OBJECT, pref, args, 0, &[]);
+                tx.send(response).unwrap();
+            });
+            let deleted = rx.recv_timeout(timeout);
+            // Always unblock the submit before asserting, even on a lock regression.
+            slot.resolve(Err("test pipeline cancelled".to_owned()));
+            assert_eq!(context.phase, "wait");
+            assert_eq!(context.holding, None);
+            assert_eq!(deleted, Ok(1));
+            let error = waiting.join().unwrap().unwrap_err();
+            assert_eq!(error, format!("unknown commandQueue ref {queue}"));
+        });
+        drop((prepared, slot));
+        worker.join().unwrap();
+        assert!(host.release_process(pref));
+        assert!(Arc::try_unwrap(host).unwrap().shutdown());
     }
 
     #[test]
