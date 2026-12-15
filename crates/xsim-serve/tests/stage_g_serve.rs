@@ -339,6 +339,74 @@ fn verify_ws_h264_display1(addr: SocketAddr, jwt: &str) -> Result<(), Box<dyn Er
     assert_eq!(fh.codec, VideoCodec::AvccH264);
     assert_eq!((fh.width, fh.height), (64, 64));
     assert!(fh.payload_len > 8);
+    let health = video_health(addr)?;
+    assert_eq!(
+        health
+            .get("active_video_streams")
+            .and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+    assert!(matches!(
+        health
+            .get("last_h264_backend")
+            .and_then(serde_json::Value::as_str),
+        Some("nvenc" | "vaapi" | "openh264" | "ffmpeg")
+    ));
+    Ok(())
+}
+
+fn video_health(addr: SocketAddr) -> Result<serde_json::Value, Box<dyn Error>> {
+    let (status, body) = http_req(addr, "GET", "/health", &[], &[])?;
+    assert_eq!(status, 200);
+    Ok(serde_json::from_slice(&body)?)
+}
+
+#[test]
+fn health_tracks_open_stream_and_remembers_successful_h264_backend() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("video-health")?;
+    let cfg = base_cfg(&root, false);
+    let opts = ServeOptions {
+        codec_preference: xsim_serve::codec_ffi::CodecPreference::Openh264,
+        ..ServeOptions::default()
+    };
+    let server = ServeHandle::start_with_options(&cfg, opts)?;
+    let addr = server.bound_http_addr().ok_or("missing endpoint")?;
+    let before = video_health(addr)?;
+    assert_eq!(before["active_video_streams"], 0);
+    assert!(before.get("last_h264_backend").is_none());
+
+    let mut socket = TcpStream::connect(addr)?;
+    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+    socket.write_all(b"GET /stream.xsf0?codec=h264 HTTP/1.1\r\n\r\n")?;
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    assert!(line.starts_with("HTTP/1.1 200"));
+    while line != "\r\n" {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line)?, 0);
+    }
+    let waiting = video_health(addr)?;
+    assert_eq!(waiting["active_video_streams"], 1);
+    assert!(waiting.get("last_h264_backend").is_none());
+    send_inline_frame(&cfg.display_socket, 0, 1, 64, 64, [10, 200, 10, 255])?;
+    let mut header = [0; FRAME_HEADER_LEN];
+    reader.read_exact(&mut header)?;
+    let frame = FrameHeader::decode(&header)?;
+    assert_eq!(frame.codec, VideoCodec::AvccH264);
+    assert!(frame.payload_len > 8);
+    reader.read_exact(&mut vec![0; usize::try_from(frame.payload_len)?])?;
+    assert_eq!(video_health(addr)?["last_h264_backend"], "openh264");
+    drop(reader);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while video_health(addr)?["active_video_streams"] != 0 {
+        assert!(Instant::now() < deadline, "video permit was not released");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(video_health(addr)?["last_h264_backend"], "openh264");
+    server.shutdown();
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 

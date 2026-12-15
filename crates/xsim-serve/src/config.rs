@@ -394,34 +394,55 @@ impl ServeParseBuilder {
 /// # Errors
 /// Returns [`SERVE_USAGE`] when `--help`/`-h` is requested, or a descriptive error for invalid flags/values.
 pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
-    parse_serve_args_inner(args, None).map(|(cfg, _)| cfg)
+    parse_serve_args_inner(args, None, None).map(|(cfg, _)| cfg)
 }
 
 /// Parse command-line arguments together with extended auth/hub/codec [`ServeOptions`].
 ///
 /// # Errors
 /// Returns [`SERVE_USAGE`] when `--help`/`-h` is requested, or a descriptive error for invalid flags/values.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "serve CLI boundary supplies the codec environment fallback to the pure parser"
+)]
 pub fn parse_serve_args_with_options(
     args: &[String],
 ) -> Result<(ServeConfig, ServeOptions), String> {
-    parse_serve_args_inner(args, Some(ServeOptions::default()))
+    parse_serve_args_with_options_and_env(args, std::env::var("XSIM_H264_CODEC").ok().as_deref())
+}
+
+/// Parse extended options with an explicit `XSIM_H264_CODEC` fallback for an omitted `--codec`.
+///
+/// # Errors
+/// Returns the usage text, a CLI validation error, or an invalid codec fallback error.
+pub fn parse_serve_args_with_options_and_env(
+    args: &[String],
+    h264_codec_env: Option<&str>,
+) -> Result<(ServeConfig, ServeOptions), String> {
+    parse_serve_args_inner(args, Some(ServeOptions::default()), h264_codec_env)
 }
 
 fn parse_serve_args_inner(
     args: &[String],
     initial_opts: Option<ServeOptions>,
+    h264_codec_env: Option<&str>,
 ) -> Result<(ServeConfig, ServeOptions), String> {
     let mut b = ServeParseBuilder {
         options: initial_opts,
         ..ServeParseBuilder::default()
     };
     let mut idx = 0_usize;
+    let mut saw_codec_flag = false;
     while let Some(arg) = args.get(idx).cloned() {
         b.apply(args, &mut idx, &arg)?;
+        saw_codec_flag |= arg == "--codec";
     }
 
     let control = b.finish_control()?;
     let mut options = b.options.unwrap_or_default();
+    if !saw_codec_flag && let Some(raw) = h264_codec_env.filter(|s| !s.trim().is_empty()) {
+        options.codec_preference = CodecPreference::parse(raw)?;
+    }
     if options.state_dir.is_none() {
         options.state_dir = control.as_ref().map(|c| c.state_dir.clone());
     }
@@ -454,6 +475,53 @@ mod tests {
 
     fn vecs(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn codec_args() -> Vec<String> {
+        vecs(&[
+            "--display-socket",
+            "/tmp/d",
+            "--input-socket",
+            "/tmp/i",
+            "--serve-socket",
+            "/tmp/s",
+        ])
+    }
+
+    #[test]
+    fn codec_env_defaults_and_valid_preferences() {
+        for (raw, expected) in [
+            (None, CodecPreference::Auto),
+            (Some("  \t"), CodecPreference::Auto),
+            (Some("auto"), CodecPreference::Auto),
+            (Some("openh264"), CodecPreference::Openh264),
+            (Some("nvenc"), CodecPreference::Nvenc),
+            (Some("vaapi"), CodecPreference::Vaapi),
+        ] {
+            let (_, opts) = parse_serve_args_with_options_and_env(&codec_args(), raw).unwrap();
+            assert_eq!(opts.codec_preference, expected);
+        }
+    }
+
+    #[test]
+    fn explicit_codec_even_auto_overrides_invalid_or_conflicting_env() {
+        let mut args = codec_args();
+        args.extend(vecs(&["--codec", "auto"]));
+        for raw in ["bad", "nvenc"] {
+            let (_, opts) = parse_serve_args_with_options_and_env(&args, Some(raw)).unwrap();
+            assert_eq!(opts.codec_preference, CodecPreference::Auto);
+        }
+        args.extend(vecs(&["--codec", "vaapi"]));
+        let (_, opts) = parse_serve_args_with_options_and_env(&args, Some("openh264")).unwrap();
+        assert_eq!(opts.codec_preference, CodecPreference::Vaapi);
+    }
+
+    #[test]
+    fn invalid_codec_env_is_rejected_even_when_another_flag_has_codec_as_its_value() {
+        let mut args = codec_args();
+        assert!(parse_serve_args_with_options_and_env(&args, Some("bad")).is_err());
+        args.extend(vecs(&["--auth-token", "--codec"]));
+        assert!(parse_serve_args_with_options_and_env(&args, Some("bad")).is_err());
     }
 
     #[test]

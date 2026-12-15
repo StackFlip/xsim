@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -101,15 +101,7 @@ fn install_signal_handlers() -> Result<(), String> {
 }
 
 pub(crate) fn log_line(msg: &str) {
-    let mut out = io::stdout().lock();
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "best-effort daemon log output to stdout"
-    )]
-    {
-        let _ = writeln!(out, "{msg}");
-        let _ = out.flush();
-    }
+    drop(writeln!(io::stderr(), "{msg}"));
 }
 
 #[expect(
@@ -207,8 +199,176 @@ struct BoundEndpoint {
     handle: Option<JoinHandle<()>>,
 }
 
+const WATCHDOG_TICK: Duration = Duration::from_secs(1);
+const WATCHDOG_THRESHOLD: Duration = Duration::from_millis(2_000);
+const WATCHDOG_MILESTONES_MS: &[u64] = &[2_000, 5_000, 10_000, 30_000, 60_000];
+const WATCHDOG_REPEAT_MS: u64 = 60_000;
+
+fn op_name(op: u32) -> &'static str {
+    match op {
+        OP_PING => "OP_PING",
+        OP_NEW_PROCESS => "OP_NEW_PROCESS",
+        OP_RELEASE_PROCESS => "OP_RELEASE_PROCESS",
+        OP_NEW_BUFFER => "OP_NEW_BUFFER",
+        OP_NEW_COMMAND_QUEUE => "OP_NEW_COMMAND_QUEUE",
+        OP_DELETE_OBJECT => "OP_DELETE_OBJECT",
+        OP_COMPUTE_INFO => "OP_COMPUTE_INFO",
+        OP_NEW_TEXTURE => "OP_NEW_TEXTURE",
+        OP_NEW_SAMPLER => "OP_NEW_SAMPLER",
+        OP_NEW_DEPTH_STENCIL => "OP_NEW_DEPTH_STENCIL",
+        OP_NEW_FUNCTION => "OP_NEW_FUNCTION",
+        OP_REPLACE_REGION => "OP_REPLACE_REGION",
+        OP_GET_BYTES => "OP_GET_BYTES",
+        OP_NEW_RENDER_PIPELINE => "OP_NEW_RENDER_PIPELINE",
+        OP_NEW_TEXTURE_VIEW => "OP_NEW_TEXTURE_VIEW",
+        OP_SYNC_BUFFER => "OP_SYNC_BUFFER",
+        OP_SUBMIT_COMMAND_BUFFER => "OP_SUBMIT_COMMAND_BUFFER",
+        OP_TEXTURE_ALIGNMENT => "OP_TEXTURE_ALIGNMENT",
+        OP_NEW_COMPUTE_PIPELINE => "OP_NEW_COMPUTE_PIPELINE",
+        OP_NEW_TEXTURE_VIEW_EX => "OP_NEW_TEXTURE_VIEW_EX",
+        OP_NEW_FENCE => "OP_NEW_FENCE",
+        OP_PRESENT_IOSURFACE => "OP_PRESENT_IOSURFACE",
+        OP_GET_PRESENTED_DMABUF => "OP_GET_PRESENTED_DMABUF",
+        OP_READBACK_IOSURFACE => "OP_READBACK_IOSURFACE",
+        OP_SYNC_BUFFERS_BATCH => "OP_SYNC_BUFFERS_BATCH",
+        OP_SET_CLIENT_SCOPE => "OP_SET_CLIENT_SCOPE",
+        OP_BIND_DEVICE_ENDPOINT => "OP_BIND_DEVICE_ENDPOINT",
+        OP_UNBIND_DEVICE_ENDPOINT => "OP_UNBIND_DEVICE_ENDPOINT",
+        OP_RELEASE_IOSURFACE => "OP_RELEASE_IOSURFACE",
+        _ => "UNKNOWN",
+    }
+}
+
+struct InFlightOp {
+    op: u32,
+    op_name: &'static str,
+    client_scope: u64,
+    started_at: Instant,
+    next_log_stage: usize,
+}
+
+#[derive(Default)]
+struct WatchdogState {
+    // Each socket has at most one dispatch and stays open until its guard drops.
+    active: BTreeMap<RawFd, InFlightOp>,
+    shutdown: bool,
+}
+
+impl WatchdogState {
+    fn scan(&mut self, threshold: Duration, milestones_ms: &[u64], now: Instant) -> Vec<String> {
+        let mut lines = Vec::new();
+        let Some(&last) = milestones_ms.last() else {
+            return lines;
+        };
+        for call in self.active.values_mut() {
+            let elapsed = now.saturating_duration_since(call.started_at);
+            if elapsed < threshold {
+                continue;
+            }
+            let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            // A delayed scan coalesces missed milestones into one current warning.
+            let repeats = ms.saturating_sub(last) / WATCHDOG_REPEAT_MS;
+            let stage = milestones_ms
+                .partition_point(|&at| at <= ms)
+                .saturating_add(usize::try_from(repeats).unwrap_or(usize::MAX));
+            if stage <= call.next_log_stage {
+                continue;
+            }
+            call.next_log_stage = stage;
+            lines.push(format!(
+                "xsim-gpud watchdog slow op={}({}) scope={} elapsed_ms={ms}",
+                call.op_name, call.op, call.client_scope
+            ));
+        }
+        lines
+    }
+}
+
+/// Only the dispatch boundary and watchdog take this lock. Never nest it
+/// with a host or presenter lock, or hold it during logging.
+#[derive(Default)]
+struct InFlightOps {
+    state: Mutex<WatchdogState>,
+    wake: Condvar,
+}
+
+struct DispatchGuard<'a> {
+    ops: &'a InFlightOps,
+    socket: RawFd,
+}
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .ops
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.active.remove(&self.socket);
+    }
+}
+
+impl InFlightOps {
+    fn track(
+        &self,
+        socket: RawFd,
+        op: u32,
+        client_scope: u64,
+        started_at: Instant,
+    ) -> DispatchGuard<'_> {
+        let call = InFlightOp {
+            op,
+            op_name: op_name(op),
+            client_scope,
+            started_at,
+            next_log_stage: 0,
+        };
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.active.insert(socket, call);
+        DispatchGuard { ops: self, socket }
+    }
+
+    fn spawn_watchdog(self: &Arc<Self>, tick: Duration) -> Result<JoinHandle<()>, String> {
+        let ops = Arc::clone(self);
+        thread::Builder::new()
+            .name("xsim-gpud-watchdog".to_owned())
+            .spawn(move || ops.watch(tick))
+            .map_err(|e| format!("spawn xsim-gpud watchdog failed: {e}"))
+    }
+
+    fn watch(&self, tick: Duration) {
+        loop {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let (mut state, _) = self
+                .wake
+                .wait_timeout_while(state, tick, |s| !s.shutdown)
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.shutdown {
+                break;
+            }
+            let lines = state.scan(WATCHDOG_THRESHOLD, WATCHDOG_MILESTONES_MS, Instant::now());
+            drop(state);
+            for line in lines {
+                log_line(&line);
+            }
+        }
+    }
+
+    fn stop_watchdog(&self, worker: JoinHandle<()>) -> Result<(), String> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shutdown = true;
+        self.wake.notify_one();
+        worker
+            .join()
+            .map_err(|_| "xsim-gpud watchdog panicked".to_owned())
+    }
+}
+
 #[derive(Clone)]
 struct ServerHandles {
+    in_flight: Arc<InFlightOps>,
     host: Arc<Mutex<VulkanHost>>,
     displays: Arc<DisplayRouter>,
     surfaces: Arc<Mutex<PresentedSurfaceRegistry>>,
@@ -228,6 +388,7 @@ impl ServerHandles {
             )
         };
         Self {
+            in_flight: Arc::default(),
             host,
             displays,
             surfaces,
@@ -1854,6 +2015,17 @@ fn shutdown_all_bound_endpoints(handles: &ServerHandles) {
     }
 }
 
+// Use the request's explicit scope where available. Resolving a process
+// reference here would block on the very host lock we need to observe.
+fn dispatch_scope(req: &MvhReq, conn_scope: u64) -> u64 {
+    match req.op {
+        OP_SET_CLIENT_SCOPE | OP_BIND_DEVICE_ENDPOINT | OP_UNBIND_DEVICE_ENDPOINT => req.arg0,
+        OP_NEW_PROCESS if req.arg0 != 0 => req.arg0,
+        OP_GET_PRESENTED_DMABUF if req.process_ref != 0 => req.process_ref,
+        _ => conn_scope,
+    }
+}
+
 fn handle_client_scoped(
     stream: &mut UnixStream,
     handles: &ServerHandles,
@@ -1870,8 +2042,14 @@ fn handle_client_scoped(
     while !shutdown.load(Ordering::Acquire) && !endpoint_stop.load(Ordering::Acquire) {
         match recv_req_into(stream, &mut req_payload) {
             Ok(Some((req, fd))) => {
-                let (resp, resp_payload, resp_fd, deferred_trace) =
-                    dispatch_request(handles, &mut session, &req, fd, &req_payload);
+                let (resp, resp_payload, resp_fd, deferred_trace) = {
+                    let scope = dispatch_scope(&req, session.conn_scope);
+                    let _guard =
+                        handles
+                            .in_flight
+                            .track(stream.as_raw_fd(), req.op, scope, Instant::now());
+                    dispatch_request(handles, &mut session, &req, fd, &req_payload)
+                };
                 if req_payload.capacity() > 4 * 1024 * 1024 && req_payload.len() < 64 * 1024 {
                     req_payload.clear();
                     req_payload.shrink_to(64 * 1024);
@@ -2001,6 +2179,19 @@ fn log_cache_metrics(metrics: &metal2vulkan_runtime::Metrics) {
     ));
 }
 
+fn log_shutdown_metrics(host: &VulkanHost) {
+    let import_snap = host.import_metrics();
+    log_cache_metrics(&host.device_metrics());
+    log_line(&format!(
+        "FRAME_TRACE gpud_import_metrics dmabuf_direct={} udmabuf={} host_ptr={} coherence_fallback={} shared_copy={}",
+        import_snap.dmabuf_direct_imports,
+        import_snap.udmabuf_promoted_imports,
+        import_snap.host_pointer_imports,
+        import_snap.coherence_fallbacks,
+        import_snap.shared_copy_fallbacks,
+    ));
+}
+
 /// Run the host `xsim-gpud` Unix-domain daemon until `SIGINT` or `SIGTERM`.
 ///
 /// # Errors
@@ -2029,6 +2220,10 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
     let listener = bind_socket(&args.socket_path)?;
     let host = Arc::new(Mutex::new(host));
     let handles = ServerHandles::from_host(Arc::clone(&host));
+    let watchdog = handles
+        .in_flight
+        .spawn_watchdog(WATCHDOG_TICK)
+        .inspect_err(|_| cleanup_socket(&args.socket_path))?;
 
     log_line(&format!(
         "xsim-gpud ready socket={} device=\"{}\" type={} backend={} uuid={} registry_id=0x{:x} vendor={:?} dmabuf_support={:?} max_in_flight={} max_tg_mem={max_tg_mem} workgroup=[{},{},{}]",
@@ -2051,23 +2246,15 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
         join_worker(handle);
     }
     shutdown_all_bound_endpoints(&handles);
+    let watchdog_result = handles.in_flight.stop_watchdog(watchdog);
     drop((listener, handles));
     let host_mutex = Arc::try_unwrap(host)
         .map_err(|_| "internal error: client threads still hold VulkanHost".to_owned())?;
     let host_val = host_mutex
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
-    let import_snap = host_val.import_metrics();
     if FRAME_TRACE.load(Ordering::Relaxed) {
-        log_cache_metrics(&host_val.device_metrics());
-        log_line(&format!(
-            "FRAME_TRACE gpud_import_metrics dmabuf_direct={} udmabuf={} host_ptr={} coherence_fallback={} shared_copy={}",
-            import_snap.dmabuf_direct_imports,
-            import_snap.udmabuf_promoted_imports,
-            import_snap.host_pointer_imports,
-            import_snap.coherence_fallbacks,
-            import_snap.shared_copy_fallbacks,
-        ));
+        log_shutdown_metrics(&host_val);
     }
     let idle = host_val.shutdown();
     cleanup_socket(&args.socket_path);
@@ -2077,7 +2264,7 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
         // SAFETY: `Device::quiesce` returned false; `_exit` avoids dropping an unquiesced Vulkan device.
         unsafe { libc::_exit(0) }
     }
-    Ok(ExitCode::SUCCESS)
+    watchdog_result.map(|()| ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
@@ -2092,6 +2279,97 @@ mod tests {
     use crate::config::BackendPreference;
     use crate::protocol::{MVH_MAGIC, RESP_SIZE, create_memfd_with_bytes, send_req_with_fds};
     use std::io::Read;
+
+    #[test]
+    fn watchdog_ignores_fast_and_finished_dispatches() {
+        let ops = InFlightOps::default();
+        let start = Instant::now();
+        let threshold = Duration::from_millis(3);
+        let scan = |ms| {
+            ops.state
+                .lock()
+                .unwrap()
+                .scan(threshold, &[1, 5], start + Duration::from_millis(ms))
+        };
+        let guard = ops.track(3, OP_PING, 1, start);
+        assert_eq!(scan(2), Vec::<String>::new());
+        drop(guard);
+        assert_eq!(scan(10), Vec::<String>::new());
+        let fail = || -> Result<(), ()> {
+            let _guard = ops.track(3, OP_NEW_BUFFER, 2, start);
+            Err(())
+        };
+        assert!(fail().is_err());
+        assert_eq!(scan(20), Vec::<String>::new());
+    }
+
+    #[test]
+    fn watchdog_reports_stalled_rpc_once_per_milestone() {
+        let ops = InFlightOps::default();
+        let start = Instant::now();
+        let _guard = ops.track(3, OP_PRESENT_IOSURFACE, 42, start);
+        let scan = |ms| {
+            ops.state.lock().unwrap().scan(
+                WATCHDOG_THRESHOLD,
+                WATCHDOG_MILESTONES_MS,
+                start + Duration::from_millis(ms),
+            )
+        };
+        for ms in [2_000, 5_000, 10_000, 30_000, 60_000, 120_000, 180_000] {
+            assert_eq!(scan(ms - 1), Vec::<String>::new());
+            assert_eq!(
+                scan(ms),
+                [format!(
+                    "xsim-gpud watchdog slow op=OP_PRESENT_IOSURFACE(21) scope=42 elapsed_ms={ms}"
+                )]
+            );
+            assert_eq!(scan(ms), Vec::<String>::new());
+            assert_eq!(scan(ms + 1), Vec::<String>::new());
+        }
+        assert_eq!(scan(360_100).len(), 1);
+        assert_eq!(scan(361_100), Vec::<String>::new());
+    }
+
+    #[test]
+    fn watchdog_keeps_same_scope_dispatches_independent_across_connections() {
+        let ops = InFlightOps::default();
+        let start = Instant::now();
+        let scan = |ms| {
+            ops.state.lock().unwrap().scan(
+                Duration::from_millis(2),
+                &[2, 5],
+                start + Duration::from_millis(ms),
+            )
+        };
+        let first = ops.track(3, OP_SUBMIT_COMMAND_BUFFER, 7, start);
+        let second = ops.track(4, OP_SUBMIT_COMMAND_BUFFER, 7, start);
+        assert_eq!(scan(2).len(), 2);
+        drop(first);
+        let reused = ops.track(3, OP_PING, 9, start + Duration::from_millis(2));
+        assert_eq!(
+            scan(4),
+            ["xsim-gpud watchdog slow op=OP_PING(0) scope=9 elapsed_ms=2"]
+        );
+        drop(reused);
+        assert_eq!(
+            scan(5),
+            ["xsim-gpud watchdog slow op=OP_SUBMIT_COMMAND_BUFFER(16) scope=7 elapsed_ms=5"]
+        );
+        drop(second);
+        assert_eq!(scan(60_005), Vec::<String>::new());
+    }
+
+    #[test]
+    fn watchdog_shutdown_wakes_and_joins_before_next_tick() {
+        let ops = Arc::new(InFlightOps::default());
+        let worker = ops.spawn_watchdog(Duration::from_secs(10)).unwrap();
+        assert_eq!(worker.thread().name(), Some("xsim-gpud-watchdog"));
+        thread::sleep(Duration::from_millis(20));
+        let start = Instant::now();
+        ops.stop_watchdog(worker).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(Arc::strong_count(&ops), 1);
+    }
 
     #[test]
     fn pending_deferred_retry_does_not_keep_host_alive() {

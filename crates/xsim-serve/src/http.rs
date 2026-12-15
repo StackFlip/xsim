@@ -7,7 +7,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ use crate::auth::{
     AuthDecision, ServeOptions, authorize_request, handle_oauth_token_request, now_unix_secs,
     parse_stream_fps, percent_decode,
 };
+use crate::codec_ffi::H264BackendKind;
 use crate::config::SimctlControlConfig;
 use crate::encode::{FramePacer, H264StreamEncoder, encode_bgra_to_jpeg_view};
 use crate::frame_store::{
@@ -116,6 +117,7 @@ pub(crate) struct Sessions {
     sockets: Mutex<BTreeMap<RawFd, Box<dyn BidirStream>>>,
     drained: Condvar,
     videos: AtomicUsize,
+    last_h264_backend: AtomicU8,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -152,6 +154,40 @@ impl Drop for VideoPermit<'_> {
 }
 
 impl Sessions {
+    // Zero is reserved for servers that have not encoded an H.264 packet yet.
+    const NVENC: u8 = 1;
+    const VAAPI: u8 = 2;
+    const OPENH264: u8 = 3;
+    const FFMPEG: u8 = 4;
+
+    pub(crate) fn active_video_streams(&self) -> usize {
+        self.videos.load(Ordering::Relaxed)
+    }
+
+    fn record_h264_backend(&self, kind: H264BackendKind) {
+        let tag = match kind {
+            H264BackendKind::Nvenc => Self::NVENC,
+            H264BackendKind::Vaapi => Self::VAAPI,
+            H264BackendKind::Openh264 => Self::OPENH264,
+        };
+        self.last_h264_backend.store(tag, Ordering::Relaxed);
+    }
+
+    fn record_ffmpeg_h264_backend(&self) {
+        self.last_h264_backend
+            .store(Self::FFMPEG, Ordering::Relaxed);
+    }
+
+    fn last_h264_backend(&self) -> Option<&'static str> {
+        match self.last_h264_backend.load(Ordering::Relaxed) {
+            Self::NVENC => Some(H264BackendKind::Nvenc.as_str()),
+            Self::VAAPI => Some(H264BackendKind::Vaapi.as_str()),
+            Self::OPENH264 => Some(H264BackendKind::Openh264.as_str()),
+            Self::FFMPEG => Some("ffmpeg"),
+            _ => None,
+        }
+    }
+
     fn register(
         self: &Arc<Self>,
         stream: &dyn BidirStream,
@@ -202,7 +238,7 @@ impl Sessions {
             .wait_timeout_while(sockets, timeout, |s| !s.is_empty())
             .unwrap_or_else(PoisonError::into_inner);
         let count = sockets.len();
-        let videos = self.videos.load(Ordering::Relaxed);
+        let videos = self.active_video_streams();
         drop(sockets);
         if count > 0 {
             drop(writeln!(
@@ -711,6 +747,9 @@ struct HealthResponse {
     pub orientation: &'static str,
     a11y_clients: usize,
     webinspector_clients: usize,
+    active_video_streams: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_h264_backend: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     frame_black_top_pct: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -775,6 +814,8 @@ fn handle_health(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx
             .webinspector
             .as_ref()
             .map_or(0, |hub| hub.client_count()),
+        active_video_streams: ctx.sessions.active_video_streams(),
+        last_h264_backend: ctx.sessions.last_h264_backend(),
         frame_black_top_pct,
         frame_black_bottom_pct,
         frame_black_corners_pct,
@@ -2090,6 +2131,12 @@ impl VideoPump {
             let _shutdown = ctx.store.wait_shutdown(WAIT_TICK);
             return None;
         };
+        if let Some(h264) = &self.h264 {
+            match h264.active_backend() {
+                Some(kind) => ctx.sessions.record_h264_backend(kind),
+                None => ctx.sessions.record_ffmpeg_h264_backend(),
+            }
+        }
         if force_idr {
             self.last_kf_gen = generation;
         }
@@ -2562,6 +2609,7 @@ mod tests {
         assert_eq!(pump.shm_reader.maps_opened(), 1);
         assert_ne!(pump.shm_reader.scratch_ptr(), empty);
         assert_eq!(pump.last_seq, 7);
+        assert_eq!(ctx.sessions.last_h264_backend(), None);
         Ok(())
     }
 
@@ -2787,12 +2835,35 @@ mod tests {
         frame.bytes_per_row = 1;
         ctx.store.publish(frame.clone(), 0);
         assert!(pump.next_packet(&ctx).is_none());
+        assert_eq!(ctx.sessions.last_h264_backend(), None);
         assert_eq!(pump.last_kf_gen, 0);
         frame.bytes_per_row = stride;
         ctx.store.publish(frame, 0);
         assert!(pump.next_packet(&ctx).is_some());
+        assert_eq!(ctx.sessions.last_h264_backend(), Some("openh264"));
         assert_eq!(pump.last_kf_gen, generation);
         Ok(())
+    }
+
+    #[test]
+    fn video_permits_and_last_backend_have_independent_lifetimes() {
+        let sessions = Sessions::default();
+        assert_eq!(sessions.active_video_streams(), 0);
+        assert_eq!(sessions.last_h264_backend(), None);
+        let video = sessions.video().unwrap();
+        assert_eq!(sessions.active_video_streams(), 1);
+        for kind in [
+            H264BackendKind::Nvenc,
+            H264BackendKind::Vaapi,
+            H264BackendKind::Openh264,
+        ] {
+            sessions.record_h264_backend(kind);
+            assert_eq!(sessions.last_h264_backend(), Some(kind.as_str()));
+        }
+        sessions.record_ffmpeg_h264_backend();
+        drop(video);
+        assert_eq!(sessions.active_video_streams(), 0);
+        assert_eq!(sessions.last_h264_backend(), Some("ffmpeg"));
     }
 
     #[test]

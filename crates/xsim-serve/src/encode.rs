@@ -304,10 +304,16 @@ impl H264StreamEncoder {
         }
     }
 
-    /// Return the active backend name (`nvenc`, `vaapi`, `openh264`) once initialized.
+    /// Return the in-process backend selected for the current frame dimensions.
+    #[must_use]
+    pub fn active_backend(&self) -> Option<H264BackendKind> {
+        self.session.as_ref().map(|s| s.codec.kind())
+    }
+
+    /// Alias for [`Self::active_backend`].
     #[must_use]
     pub fn backend_kind(&self) -> Option<H264BackendKind> {
-        self.session.as_ref().map(|s| s.codec.kind())
+        self.active_backend()
     }
 
     /// Encode one frame and return an `AVCC` 4-byte length-prefixed `H.264` payload.
@@ -521,8 +527,10 @@ mod tests {
     fn openh264_and_nvenc_in_process_encode_multiple_frames_truthfully() {
         let _nvenc_test = crate::codec_ffi::nvenc::test_nvenc_guard();
         let mut sw = H264StreamEncoder::with_preference(CodecPreference::Openh264);
+        assert_eq!(sw.active_backend(), None);
         let small = sample_frame(64, 64);
         let p0 = sw.encode_frame(&small).unwrap();
+        assert_eq!(sw.active_backend(), Some(H264BackendKind::Openh264));
         assert_eq!(sw.backend_kind(), Some(H264BackendKind::Openh264));
         let p1 = sw.encode_frame(&small).unwrap();
         assert!(!p0.is_empty() && !p1.is_empty());

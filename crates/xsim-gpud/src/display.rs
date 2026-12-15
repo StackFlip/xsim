@@ -270,6 +270,7 @@ pub struct DisplayPresenter {
     active_canvas: usize,
     last_submitted: Option<u64>,
     readback_slots: Vec<Arc<ReadbackSlot>>,
+    skipped_slot_count: u64,
     shm_dirty_full: Arc<AtomicBool>,
     #[cfg(test)]
     fault: Option<PresentFault>,
@@ -338,6 +339,7 @@ impl DisplayPresenter {
             active_canvas: 0,
             last_submitted: None,
             readback_slots: Vec::new(),
+            skipped_slot_count: 0,
             shm_dirty_full,
             #[cfg(test)]
             fault: None,
@@ -444,7 +446,7 @@ impl DisplayPresenter {
     ) -> Result<PresentStats, String> {
         self.ensure_canvas(target, req, src_tex.descriptor().pixel_format, is_full)?;
         let (copy_bpr, copy_bytes) = shm_copy_layout(req, shm_copy_full)?;
-        let claimed_slot = self.try_claim_shm_slot(copy_bytes)?;
+        let claimed_slot = self.try_claim_shm_slot(copy_bytes, req.seq)?;
         let cb = self.encode_and_commit_blit(
             target,
             src_tex,
@@ -689,7 +691,11 @@ impl DisplayPresenter {
         })
     }
 
-    fn try_claim_shm_slot(&mut self, needed_bytes: usize) -> Result<Option<SlotBusyGuard>, String> {
+    fn try_claim_shm_slot(
+        &mut self,
+        needed_bytes: usize,
+        seq: u64,
+    ) -> Result<Option<SlotBusyGuard>, String> {
         if self.shm_path.is_none() {
             return Ok(None);
         }
@@ -716,6 +722,9 @@ impl DisplayPresenter {
             let grown = SlotBusyGuard(alloc_readback_slot(&self.device, len, needed_bytes)?);
             *slot = Arc::clone(&grown.0);
             return Ok(Some(grown));
+        }
+        if let Some(line) = note_skipped_slot(&mut self.skipped_slot_count, seq) {
+            drop(writeln!(std::io::stderr(), "{line}"));
         }
         Ok(None)
     }
@@ -1255,7 +1264,7 @@ fn run_publisher_loop(
     sync: &Arc<(Mutex<PublisherQueue>, Condvar)>,
     dirty: &AtomicBool,
 ) {
-    let mut diagnostics = 0_u32;
+    let mut diagnostics = 0_u64;
     let mut state = PublisherState {
         shm_path: shm_path.to_path_buf(),
         display_socket,
@@ -1285,7 +1294,7 @@ fn run_publisher_loop(
             // Already queued partials must never build on a frame with missing damage.
             state.last_slot = None;
             dirty.store(true, Ordering::Release);
-            log_publisher_error(&mut diagnostics, job.seq, &err);
+            log_publisher_error(&mut std::io::stderr(), &mut diagnostics, job.seq, &err);
         }
     }
 }
@@ -1458,13 +1467,21 @@ fn publish_job_bytes(
     Some((slot_idx, copied))
 }
 
-fn log_publisher_error(count: &mut u32, seq: u64, err: &str) {
-    const MAX_DIAGNOSTICS: u32 = 8;
-    if *count < MAX_DIAGNOSTICS {
-        *count += 1;
+fn note_skipped_slot(count: &mut u64, seq: u64) -> Option<String> {
+    *count = count.saturating_add(1);
+    (*count == 10_u64.pow(count.ilog10()))
+        .then(|| format!("display readback slots busy seq={seq} skipped_slot_count={count}"))
+}
+
+fn log_publisher_error(out: &mut impl Write, count: &mut u64, seq: u64, err: &str) {
+    const MAX_DIAGNOSTICS: u64 = 8;
+    *count = count.saturating_add(1);
+    if *count <= MAX_DIAGNOSTICS {
+        drop(writeln!(out, "display publication {seq}: {err:.512}"));
+    } else if *count == MAX_DIAGNOSTICS + 1 || *count == 4_u64.pow(count.ilog(4)) {
         drop(writeln!(
-            std::io::stderr(),
-            "display publication {seq}: {err:.512}"
+            out,
+            "display publication {seq}: further errors suppressed (count={count}); last={err:.512}"
         ));
     }
 }
@@ -1472,7 +1489,7 @@ fn log_publisher_error(count: &mut u32, seq: u64, err: &str) {
 fn process_publish_job(
     state: &mut PublisherState,
     job: &PublishJob,
-    diagnostics: &mut u32,
+    diagnostics: &mut u64,
 ) -> Result<(), String> {
     wait_verify_cb(&job.cb)?;
     let src_ptr = job
@@ -1489,7 +1506,12 @@ fn process_publish_job(
         .ok_or_else(|| "missing SHM seed for partial frame".to_owned())?;
     // Doorbell failure does not invalidate an already published ring header.
     if let Err(err) = send_xssf_v2_doorbell(state, job, slot_idx, frame_size_u64) {
-        log_publisher_error(diagnostics, job.seq, &format!("doorbell failed: {err}"));
+        log_publisher_error(
+            &mut std::io::stderr(),
+            diagnostics,
+            job.seq,
+            &format!("doorbell failed: {err}"),
+        );
     }
     Ok(())
 }
@@ -1716,6 +1738,49 @@ fn write_doorbell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipped_slots_report_only_powers_of_ten() {
+        let mut count = 0;
+        let mut notices = Vec::new();
+        for seq in 10..=1010 {
+            if let Some(line) = note_skipped_slot(&mut count, seq) {
+                notices.push(line);
+            }
+        }
+        assert_eq!(count, 1001);
+        assert_eq!(
+            notices,
+            [
+                "display readback slots busy seq=10 skipped_slot_count=1",
+                "display readback slots busy seq=19 skipped_slot_count=10",
+                "display readback slots busy seq=109 skipped_slot_count=100",
+                "display readback slots busy seq=1009 skipped_slot_count=1000",
+            ]
+        );
+        count = u64::MAX;
+        assert!(note_skipped_slot(&mut count, 0).is_none());
+    }
+
+    #[test]
+    fn publisher_logs_first_eight_then_suppression_and_powers_of_four() {
+        let mut count = 0;
+        let mut output = Vec::new();
+        for n in 1..=1025 {
+            output.clear();
+            log_publisher_error(&mut output, &mut count, n + 10, &format!("error {n}"));
+            let seq = n + 10;
+            let expected = match n {
+                1..=8 => format!("display publication {seq}: error {n}\n"),
+                9 | 16 | 64 | 256 | 1024 => format!(
+                    "display publication {seq}: further errors suppressed (count={n}); last=error {n}\n"
+                ),
+                _ => String::new(),
+            };
+            assert_eq!(output, expected.as_bytes());
+        }
+        assert_eq!(count, 1025);
+    }
 
     struct TestDir(PathBuf);
 
@@ -1966,6 +2031,13 @@ mod tests {
             DisplayPresenter::new(host.test_device().clone(), Some(path.clone()), None).unwrap();
         assert!(p.present_iosurface(&src, &frame(1)).unwrap().shm_queued);
         wait_for_slots(&p);
+        let held: Vec<_> = (0..READBACK_SLOT_COUNT)
+            .map(|_| p.try_claim_shm_slot(64, 1).unwrap().unwrap())
+            .collect();
+        assert_eq!(p.skipped_slot_count, 0);
+        assert!(p.try_claim_shm_slot(64, 2).unwrap().is_none());
+        assert_eq!(p.skipped_slot_count, 1);
+        drop(held);
         check_submit_failure(&mut p, &src, &overlay, PresentFault::Grow, 2);
         check_submit_failure(&mut p, &src, &overlay, PresentFault::Encode, 4);
         check_submit_failure(&mut p, &src, &overlay, PresentFault::Commit, 6);
