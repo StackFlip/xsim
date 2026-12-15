@@ -2032,6 +2032,86 @@ fn failed_wait_takes_priority_over_a_finished_command_error_in_either_order() {
 }
 
 #[test]
+fn repeated_texture_conflicts_finish_with_a_locked_drain() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).unwrap();
+    let pref = host.new_process();
+    let handle = host.process(pref).unwrap();
+    let queue = host.test_device().new_command_queue(1).unwrap();
+    let snapshots = std::cell::Cell::new(0);
+    let mut unlocked = 0;
+    let held = handle
+        .lock_after_drain(
+            |_| {
+                // A new submission appeared during every unlocked wait.
+                snapshots.set(snapshots.get() + 1);
+                let cb = queue.command_buffer().unwrap();
+                cb.commit().unwrap();
+                Ok(vec![cb])
+            },
+            |pending| {
+                assert!(handle.try_lock().is_some());
+                unlocked += 1;
+                assert!(unlocked <= MAX_LOCKED_OP_RETRIES);
+                wait_all_cbs(pending)
+            },
+        )
+        .unwrap();
+    assert_eq!(unlocked, MAX_LOCKED_OP_RETRIES);
+    assert_eq!(snapshots.get(), MAX_LOCKED_OP_RETRIES + 1);
+    drop((held, queue));
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}
+
+#[test]
+fn refused_prior_wait_returns_command_error_without_writeback() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).unwrap();
+    let queue = host.test_device().new_command_queue(2).unwrap();
+    let prior = queue.command_buffer().unwrap();
+    let cb = queue.command_buffer().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // The completion thread can wait on the completed CB itself, but it
+    // refuses a wait on the still-uncommitted prior CB.
+    cb.add_completed_handler(move |completed| {
+        let wb = PendingSyncWriteback {
+            cb: completed.clone(),
+            prior_cbs: vec![prior],
+            counts: [1, 2, 3, 4],
+            gpu_written_buffers: vec![5],
+            gpu_written_textures: vec![6],
+            sync_in_us: 7,
+            encode_us: 8,
+            prior_wait_us: 9,
+            prep_us: 10,
+        };
+        drop(tx.send(VulkanHost::wait_sync_writeback(&wb)));
+    })
+    .unwrap();
+    cb.commit().unwrap();
+    let res = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!((res.status, res.error), (5, 1));
+    assert!(res.gpu_written_buffers.is_empty() && res.gpu_written_textures.is_empty());
+    assert_eq!(
+        [res.passes, res.draws, res.blits, res.dispatches],
+        [1, 2, 3, 4]
+    );
+    assert!(res.wait_us >= 9);
+    assert_eq!(
+        (res.sync_in_us, res.encode_us, res.prep_us, res.sync_out_us),
+        (7, 8, 10, 0)
+    );
+    cb.wait_until_completed().unwrap();
+    drop((cb, queue));
+    assert!(host.shutdown());
+}
+
+#[test]
 fn refused_wait_holds_deferred_resources_until_a_successful_retry() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()

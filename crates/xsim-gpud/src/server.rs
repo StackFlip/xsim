@@ -18,9 +18,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{
-    ClientQuotaDelta, DeferredReleases, PipelineFinisher, PreparedComputePipeline,
-    PreparedReplaceRegion, PreparedSubmit, PresentedSurfaceRegistry, ProcessHandle, ProcessState,
-    SubmitResult, SubmitStepOutcome, VulkanHost, decode_texture_view_ex_req,
+    ClientQuotaDelta, DeferredReleases, MAX_LOCKED_OP_RETRIES, PipelineFinisher,
+    PreparedComputePipeline, PreparedReplaceRegion, PreparedSubmit, PresentedSurfaceRegistry,
+    ProcessHandle, ProcessState, SubmitResult, SubmitStepOutcome, VulkanHost,
+    decode_texture_view_ex_req, pending_for_texture,
 };
 use crate::config::DaemonArgs;
 use crate::display::{DisplayRouter, export_presented_dmabuf_since};
@@ -244,12 +245,14 @@ fn op_name(op: u32) -> &'static str {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum WatchKey {
     Socket(RawFd),
+    Disconnect(u64),
     DisplayPublish(u64),
 }
 
 #[derive(Clone, Copy)]
 enum WatchOp {
     Rpc(u32),
+    DisconnectReclaim,
     DisplayPublish,
     InvalidFrame,
 }
@@ -258,6 +261,7 @@ impl std::fmt::Display for WatchOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Rpc(op) => write!(f, "{}({op})", op_name(*op)),
+            Self::DisconnectReclaim => f.write_str("DISCONNECT_RECLAIM"),
             Self::DisplayPublish => write!(f, "DISPLAY_PUBLISH({OP_PRESENT_IOSURFACE})"),
             Self::InvalidFrame => f.write_str("INVALID_FRAME(unknown)"),
         }
@@ -341,6 +345,13 @@ pub(crate) fn tracked_lock<T>(mutex: &Mutex<T>, target: LockTarget) -> TrackedGu
     });
     let guard = mutex.lock().unwrap_or_else(PoisonError::into_inner);
     drop(waiting);
+    track_acquired(guard, target)
+}
+
+pub(crate) fn track_acquired<T>(
+    guard: MutexGuard<'_, T>,
+    target: LockTarget,
+) -> TrackedGuard<'_, T> {
     let holding = update_context(|context| {
         context.phase = match target {
             LockTarget::Host => "host_metadata",
@@ -613,20 +624,32 @@ impl Drop for ConnectionSession {
     fn drop(&mut self) {
         let remaining = std::mem::take(&mut self.owned_processes);
         for pref in remaining {
-            let detached = self.handles.host.detach_process(pref);
-            if let Some((proc_state, delta)) = detached {
-                retire_detached_process(
-                    &self.handles.host,
-                    &self.handles.surfaces,
-                    pref,
-                    proc_state,
-                    delta,
-                );
-                log_op(&format!(
-                    "xsim-gpud disconnect_reclaim process_ref={pref} scope={}",
-                    delta.client_scope
-                ));
-            }
+            // The socket dispatch has ended. Give detach and retirement their
+            // own context so other workers can still identify the lock holder.
+            let start = Instant::now();
+            let reclaim = self.handles.in_flight.track(
+                WatchKey::Disconnect(pref),
+                WatchOp::DisconnectReclaim,
+                self.conn_scope,
+                pref,
+                start,
+            );
+            reclaim.dispatch(|| {
+                if let Some((proc_state, delta)) = self.handles.host.detach_process(pref) {
+                    retire_detached_process(
+                        &self.handles.host,
+                        &self.handles.surfaces,
+                        pref,
+                        proc_state,
+                        delta,
+                    );
+                    log_op(&format!(
+                        "xsim-gpud disconnect_reclaim process_ref={pref} scope={} elapsed_ms={}",
+                        delta.client_scope,
+                        start.elapsed().as_millis()
+                    ));
+                }
+            });
         }
     }
 }
@@ -1280,8 +1303,6 @@ fn dispatch_release_iosurface(
     Ok((MvhResp::ok(0, 0), Vec::new()))
 }
 
-const MAX_LOCKED_OP_RETRIES: usize = 8;
-
 fn lock_process<'a>(
     handle: &'a ProcessHandle,
     t_req: Option<Instant>,
@@ -1423,7 +1444,12 @@ fn upload_replace_region_locked(
         .map(|(meta, map)| (meta.dev, meta.ino, map));
     let t_op = t_req.map(|_| Instant::now());
     let result = host.process(process_ref).and_then(|handle| {
-        VulkanHost::upload_prepared_region(&mut *handle.lock()?, prep, mapping, pixels)
+        let tex_ref = prep.tex_ref();
+        let mut proc = handle.lock_after_drain(
+            |proc| Ok(pending_for_texture(proc, tex_ref)),
+            |pending| check_drain(host, &mut prep.deferred, pending),
+        )?;
+        VulkanHost::upload_prepared_region(&mut proc, prep, mapping, pixels)
     });
     finish_deferred_after_wait(host, std::mem::take(&mut prep.deferred));
     let (tex_ref, written) = result?;
@@ -1674,6 +1700,10 @@ fn finish_sync_writeback_step(
         let _phase = phase("wait");
         VulkanHost::wait_sync_writeback(wb)?
     };
+    // Reaping a failed submission here would turn its Metal status into an RPC error.
+    if sync.status != 4 {
+        return Ok((sync, Vec::new(), acc.pipe, acc.lock));
+    }
     let ((res, tags), lock_wait_us, _) = with_ready_transfer(
         handle,
         t_req,
@@ -2476,6 +2506,103 @@ mod tests {
     }
 
     #[test]
+    fn watchdog_attributes_process_try_lock_only_while_held() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let host = open_single_client_quota_host();
+        let pref = host.new_process();
+        let handle = host.process(pref).unwrap();
+        let ops = InFlightOps::default();
+        let start = Instant::now();
+        let owner = ops.track(
+            WatchKey::Socket(3),
+            WatchOp::Rpc(OP_NEW_TEXTURE),
+            0,
+            pref,
+            start,
+        );
+        let contender = ops.track(
+            WatchKey::Socket(4),
+            WatchOp::Rpc(OP_NEW_SAMPLER),
+            0,
+            pref,
+            start,
+        );
+        owner.dispatch(|| {
+            let held = handle.try_lock().unwrap();
+            thread::scope(|scope| {
+                scope.spawn(|| contender.dispatch(|| assert!(handle.try_lock().is_none())));
+            });
+            assert_eq!(contender.context.lock().unwrap().holding, None);
+            let lines = ops.state.lock().unwrap().scan(
+                WATCHDOG_THRESHOLD,
+                WATCHDOG_MILESTONES_MS,
+                start + WATCHDOG_THRESHOLD,
+            );
+            assert!(lines.iter().any(|line| line.contains(&format!(
+                "phase=vulkan_op lock=process({pref}) holder=OP_NEW_TEXTURE("
+            ))));
+            drop(held);
+            assert_eq!(owner.context.lock().unwrap().holding, None);
+        });
+        assert!(host.release_process(pref));
+        assert!(handle.try_lock().is_none());
+        assert!(Arc::try_unwrap(host).unwrap().shutdown());
+    }
+
+    #[test]
+    fn watchdog_tracks_disconnect_while_detaching_a_busy_process() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let host = open_single_client_quota_host();
+        let pref = host.new_process();
+        let handle = host.process(pref).unwrap();
+        let mut session =
+            ConnectionSession::new_with_scope(ServerHandles::from_host(Arc::clone(&host)), 0);
+        session.track_process(pref);
+        let ops = Arc::clone(&session.handles.in_flight);
+        let held = handle.lock().unwrap();
+        let lines = thread::scope(|scope| {
+            scope.spawn(move || drop(session));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while host.process(pref).is_ok() {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let lines = loop {
+                let mut state = ops.state.lock().unwrap();
+                if state.active.is_empty()
+                    || state.active.values().any(|call| {
+                        call.context.lock().unwrap().waiting == Some(LockTarget::Process(pref))
+                    })
+                {
+                    break state.scan(
+                        WATCHDOG_THRESHOLD,
+                        WATCHDOG_MILESTONES_MS,
+                        Instant::now() + WATCHDOG_THRESHOLD,
+                    );
+                }
+                drop(state);
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            };
+            drop(held);
+            lines
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("op=DISCONNECT_RECLAIM")
+                    && line.contains(&format!("phase=proc_lock lock=process({pref})")))
+        );
+        assert!(ops.state.lock().unwrap().active.is_empty());
+        assert_eq!(host.client_usage(0).active_processes, 0);
+        assert!(Arc::try_unwrap(host).unwrap().shutdown());
+    }
+
+    #[test]
     fn watchdog_tracks_concurrent_display_publishes_with_the_same_sequence() {
         let ops = InFlightOps::default();
         let first = ops.track_publish(8, 123);
@@ -3055,6 +3182,112 @@ mod tests {
             }
             thread::yield_now();
         }
+    }
+
+    // Hold a real submission at scheduling until the worker reaches its GPU wait.
+    fn assert_texture_wait_unlocked(
+        host: &VulkanHost,
+        pref: u64,
+        tex: u32,
+        op: u32,
+        work: impl FnOnce() + Send,
+    ) {
+        let timeout = Duration::from_secs(5);
+        let (resume, gate) = std::sync::mpsc::channel();
+        let queue = host.new_command_queue(pref, 4).unwrap();
+        let handle = host.process(pref).unwrap();
+        let mut proc = handle.lock().unwrap();
+        crate::backend::tests::push_test_in_flight_buffers(&mut proc, queue, vec![], vec![], false);
+        let sub = proc.in_flight.back_mut().unwrap();
+        sub.touched_textures.push(tex);
+        sub.cb
+            .add_scheduled_handler(move |_| {
+                let _resume = gate.recv_timeout(timeout);
+            })
+            .unwrap();
+        sub.cb.commit().unwrap();
+        let ops = InFlightOps::default();
+        let call = ops.track(
+            WatchKey::Socket(4),
+            WatchOp::Rpc(op),
+            0,
+            pref,
+            Instant::now(),
+        );
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| call.dispatch(work));
+            // Skip any earlier wait for other IOSurface holders.
+            let deadline = Instant::now() + timeout;
+            while call.context.lock().unwrap().waiting != Some(LockTarget::Process(pref)) {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            drop(proc);
+            let context = observe_wait(&call, timeout);
+            let still_queued = handle
+                .try_lock()
+                .is_some_and(|proc| proc.in_flight.len() == 1);
+            resume.send(()).unwrap();
+            worker.join().unwrap();
+            assert_eq!(context.phase, "wait");
+            assert_eq!(context.holding, None);
+            assert!(still_queued);
+        });
+    }
+
+    #[test]
+    fn shared_texture_delete_waits_unlocked_then_releases_quota() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let host = open_single_client_quota_host();
+        let pref = host.new_process();
+        let (tex, _, _, flags) = host
+            .new_texture(pref, &make_bgra_tex_desc(), true, 41)
+            .unwrap();
+        assert!(flags.in_shared_pool);
+        assert_eq!(host.client_usage(0).textures, 1);
+        assert_texture_wait_unlocked(&host, pref, tex, OP_DELETE_OBJECT, || {
+            assert!(host.delete_object(pref, 1001, u64::from(tex)).unwrap());
+        });
+        assert_eq!(host.client_usage(0).textures, 0);
+        assert!(host.release_process(pref));
+        assert!(Arc::try_unwrap(host).unwrap().shutdown());
+    }
+
+    #[test]
+    fn upload_waits_unlocked_for_texture_use_after_preparation() {
+        let _guard = LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let host = open_single_client_quota_host();
+        let process_ref = host.new_process();
+        let (tex, _, _, _) = host
+            .new_texture(process_ref, &make_bgra_tex_desc(), false, 0)
+            .unwrap();
+        let cmd = build_test_tex_region_cmd(2, tex, 64);
+        let mut prep = host
+            .prepare_replace_region(process_ref, &cmd, None)
+            .unwrap();
+        assert!(prep.take_pending_cbs().is_empty());
+        let pixels = [17; 64];
+        assert_texture_wait_unlocked(&host, process_ref, tex, OP_REPLACE_REGION, || {
+            let uploaded = upload_replace_region_locked(
+                &host,
+                process_ref,
+                &mut prep,
+                None,
+                None,
+                &pixels,
+                None,
+            );
+            assert_eq!(uploaded.unwrap(), (tex, 64, None));
+        });
+        drop(prep);
+        let get = build_test_tex_region_cmd(5, tex, 0);
+        assert_eq!(host.get_bytes(process_ref, &get, 64).unwrap().1, pixels);
+        assert!(host.release_process(process_ref));
+        assert!(Arc::try_unwrap(host).unwrap().shutdown());
     }
 
     #[test]

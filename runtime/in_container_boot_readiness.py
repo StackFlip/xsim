@@ -165,6 +165,7 @@ def _shm_has_full_wallpaper(
 DEFAULT_DEFERRED_TIMEOUT_S = 120.0
 MAX_POLL_TIMEOUT_S = (2**31 - 1) // 1000
 HOME_WAIT_DIAG_S = 90.0
+HOME_WAIT_DIAG_COLD_S = 180.0
 DEFERRED_WALLPAPER_SETTLE_DELAY_S = 0.25
 DEFERRED_NO_WALLPAPER_FALLBACK_S = 25.0
 
@@ -222,7 +223,8 @@ def _wait_for_home(
         return not wait(0)
     home = wallpaper = None
     cache: ShmCache = {}
-    deadline = time.monotonic() + HOME_WAIT_DIAG_S
+    diag_s = HOME_WAIT_DIAG_COLD_S if migration is not None else HOME_WAIT_DIAG_S
+    deadline = time.monotonic() + diag_s
     delay = 0.0
     while not wait(delay):
         delay = 0.05
@@ -236,7 +238,7 @@ def _wait_for_home(
                 mark_phase("home_ui_seen_ms")
             elif now >= deadline and "home_wait_timeout_ms" not in phases:
                 mark_phase("home_wait_timeout_ms")
-                print(f"[xsim-boot] Home UI unseen after {HOME_WAIT_DIAG_S}s, still polling", file=sys.stderr)
+                print(f"[xsim-boot] Home UI unseen after {diag_s}s, still polling", file=sys.stderr)
         if (
             not exists
             and home is not None

@@ -49,7 +49,7 @@ use crate::display::{DMABUF_DESC_LEN, PresentStats};
 use crate::display::{DisplayPresenter, DisplayRouter};
 use crate::protocol::MmapReadOnly;
 use crate::protocol::{MAX_RESP_PAYLOAD, MmapShared, WRITTEN_LAZY_GPU_BIT};
-use crate::server::{LockTarget, TrackedGuard, phase, tracked_lock};
+use crate::server::{LockTarget, TrackedGuard, phase, track_acquired, tracked_lock};
 use crate::udmabuf::{
     ExternalImportMetrics, ExternalImportSnapshot, UDMABUF_DEV_PATH, VendorGpuClass,
     VendorImportProfile, create_udmabuf_from_memfd, host_page_size,
@@ -76,6 +76,10 @@ pub struct SubmitResult {
     pub sync_out_us: u64,
     pub prep_us: u64,
 }
+
+// Give concurrent submissions a bounded number of unlocked waits before
+// draining the last snapshot in place to guarantee forward progress.
+pub(crate) const MAX_LOCKED_OP_RETRIES: usize = 8;
 
 const MIN_HOST_IMPORT_BYTES: u64 = 16 * 1024;
 const MAX_LIVE_HOST_IMPORTS: usize = 4096;
@@ -324,6 +328,31 @@ impl ProcessHandle {
             return Err(format!("unknown process_ref {}", self.pref));
         }
         Ok(state)
+    }
+
+    pub(crate) fn try_lock(&self) -> Option<TrackedGuard<'_, ProcessState>> {
+        let state = track_acquired(self.state.try_lock().ok()?, LockTarget::Process(self.pref));
+        (!state.retired).then_some(state)
+    }
+
+    pub(crate) fn lock_after_drain(
+        &self,
+        snapshot: impl Fn(&mut ProcessState) -> Result<Vec<CommandBuffer>, String>,
+        mut drain: impl FnMut(&[CommandBuffer]) -> Result<(), String>,
+    ) -> Result<TrackedGuard<'_, ProcessState>, String> {
+        let mut proc = self.lock()?;
+        for _ in 0..MAX_LOCKED_OP_RETRIES {
+            let pending = snapshot(&mut proc)?;
+            if pending.is_empty() {
+                return Ok(proc);
+            }
+            drop(proc);
+            drain(&pending)?;
+            proc = self.lock()?;
+        }
+        // Keep deferred releases with their owner until the caller unlocks.
+        wait_all_cbs(&snapshot(&mut proc)?)?;
+        Ok(proc)
     }
 
     // A queued lookup may still own a clone. Leave a tombstone so it cannot
@@ -887,7 +916,7 @@ impl VulkanHost {
         }
         let handles: Vec<_> = self.lock_host().processes.values().cloned().collect();
         for handle in &handles {
-            let Ok(mut proc) = handle.state.try_lock() else {
+            let Some(mut proc) = handle.try_lock() else {
                 continue;
             };
             let mut released = DeferredReleases::default();
@@ -899,7 +928,7 @@ impl VulkanHost {
             }
         }
         for handle in &handles {
-            while let Ok(mut proc) = handle.state.try_lock() {
+            while let Some(mut proc) = handle.try_lock() {
                 let Some((cbs, released)) = proc.take_until_deferred_indices() else {
                     break;
                 };
@@ -2346,32 +2375,35 @@ impl VulkanHost {
 
     pub(crate) fn wait_sync_writeback(wb: &PendingSyncWriteback) -> Result<SubmitResult, String> {
         let t_wait = Instant::now();
-        wait_all_cbs(&wb.prior_cbs)?;
+        let prior = wait_all_cbs(&wb.prior_cbs);
         let wait_res = wb.cb.wait_until_completed();
         let wait_us = u64::try_from(t_wait.elapsed().as_micros())
             .unwrap_or(u64::MAX)
             .saturating_add(wb.prior_wait_us);
-        let (status, error) = match (wait_res, wb.cb.status(), wb.cb.error()) {
-            (Ok(()), CommandBufferStatus::Completed, _) => (4u32, 0u32),
+        let (status, error) = match (prior, wait_res, wb.cb.status()) {
+            (Ok(()), Ok(()), CommandBufferStatus::Completed) => (4u32, 0u32),
             _ => (5u32, 1u32),
         };
-        let (gpu_written_buffers, gpu_written_textures) = if status == 4 {
-            (
-                wb.gpu_written_buffers.clone(),
-                wb.gpu_written_textures.clone(),
-            )
-        } else {
-            (Vec::new(), Vec::new())
+        let copy_written = |refs: &[u32]| -> Result<Vec<u32>, String> {
+            let mut written = Vec::new();
+            if status == 4 {
+                written
+                    .try_reserve_exact(refs.len())
+                    .map_err(|err| format!("allocate sync writeback refs: {err}"))?;
+                written.extend_from_slice(refs);
+            }
+            Ok(written)
         };
+        let [passes, draws, blits, dispatches] = wb.counts;
         Ok(SubmitResult {
             status,
             error,
-            passes: wb.counts[0],
-            draws: wb.counts[1],
-            blits: wb.counts[2],
-            dispatches: wb.counts[3],
-            gpu_written_buffers,
-            gpu_written_textures,
+            passes,
+            draws,
+            blits,
+            dispatches,
+            gpu_written_buffers: copy_written(&wb.gpu_written_buffers)?,
+            gpu_written_textures: copy_written(&wb.gpu_written_textures)?,
             sync_in_us: wb.sync_in_us,
             encode_us: wb.encode_us,
             wait_us,
@@ -2820,7 +2852,6 @@ impl VulkanHost {
         mapping: Option<(u64, u64, Arc<MmapReadOnly>)>,
         pixels: &[u8],
     ) -> Result<(u32, usize), String> {
-        wait_for_texture(proc, prep.tex_ref())?;
         let hosted = proc
             .textures
             .get_mut(&prep.tex_ref())
@@ -3165,18 +3196,22 @@ impl VulkanHost {
         let handle = self.process(process_ref)?;
         let scope = handle.scope;
         let (removed, shared_released, quota_rel) = {
-            let proc = &mut *handle.lock()?;
-            self.reap_completed(proc)?;
-            // A shared holder must retire its own uses before detaching. The
-            // last holder can then return the index without a global drain.
-            if delete_op == 1001
-                && let Some(id) = obj_id
-                && proc.textures.get(&id).is_some_and(|t| t.shared_iosurface)
-            {
-                wait_for_texture(proc, id)?;
-            }
+            // Only a shared holder must wait for its own uses before detaching.
+            let mut proc = handle.lock_after_drain(
+                |proc| {
+                    self.reap_completed(proc)?;
+                    if delete_op == 1001
+                        && let Some(id) = obj_id
+                        && proc.textures.get(&id).is_some_and(|t| t.shared_iosurface)
+                    {
+                        return Ok(pending_for_texture(proc, id));
+                    }
+                    Ok(Vec::new())
+                },
+                wait_all_cbs,
+            )?;
             dispatch_delete_op(
-                proc,
+                &mut proc,
                 process_ref,
                 delete_op,
                 obj_id,
@@ -3704,16 +3739,16 @@ fn collect_proc_pending_pipelines(
         .collect()
 }
 
-// Check late conflicts in place. Their deferred releases remain attached
-// until normal reaping, even if a wait fails.
-fn wait_for_texture(proc: &ProcessState, tex_ref: u32) -> Result<(), String> {
+// Clone only conflicting work. Leave deferred releases attached for normal
+// reaping, even if a wait fails or the process retires while unlocked.
+pub(crate) fn pending_for_texture(proc: &ProcessState, tex_ref: u32) -> Vec<CommandBuffer> {
     let refs = texture_family_refs(proc, tex_ref);
-    for sub in &proc.in_flight {
-        if sub.touched_textures.iter().any(|id| refs.contains(id)) {
-            wait_verify_cb(&sub.cb)?;
-        }
-    }
-    Ok(())
+    proc.in_flight
+        .iter()
+        .filter(|sub| sub.touched_textures.iter().any(|id| refs.contains(id)))
+        .filter(|sub| sub.cb.status() != CommandBufferStatus::Completed)
+        .map(|sub| sub.cb.clone())
+        .collect()
 }
 
 fn texture_family_refs(proc: &ProcessState, tex_ref: u32) -> Vec<u32> {
