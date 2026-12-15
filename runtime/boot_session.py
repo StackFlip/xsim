@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from runtime.common import (  # noqa: E402
+    CONTAINER_BOOT_READINESS_MOUNT,
     CONTAINER_BOOT_SCRIPT_MOUNT,
     CONTAINER_CORESIM_MOUNT,
     CONTAINER_DYLD_CACHE_MOUNT,
@@ -122,6 +123,7 @@ def build_session_container_argv(
         (coresim_root, CONTAINER_CORESIM_MOUNT, "ro"),
         (session_dir, CONTAINER_SESSION_MOUNT, "rw"),
         (RUNTIME_DIR / "in_container_boot.py", CONTAINER_BOOT_SCRIPT_MOUNT, "ro"),
+        (RUNTIME_DIR / "in_container_boot_readiness.py", CONTAINER_BOOT_READINESS_MOUNT, "ro"),
     ]
     if dyld_info and dyld_info.get("path"):
         mounts.append((Path(dyld_info["path"]), CONTAINER_DYLD_CACHE_MOUNT, "ro"))

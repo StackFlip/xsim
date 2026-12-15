@@ -19,6 +19,7 @@ CONTAINER_PREPARED_MOUNT = "/var/lib/xsim/prepared"
 CONTAINER_OVERLAY_MOUNT = "/var/lib/xsim/overlay"
 CONTAINER_DYLD_CACHE_MOUNT = "/var/lib/xsim/dyld-cache"
 CONTAINER_BOOT_SCRIPT_MOUNT = "/usr/local/libexec/xsim/in_container_boot.py"
+CONTAINER_BOOT_READINESS_MOUNT = "/usr/local/libexec/xsim/in_container_boot_readiness.py"
 
 DEFAULT_IMAGE = "localhost/xsim-runtime:wave6.29"
 DEFAULT_MIN_FREE_GIB = 20
