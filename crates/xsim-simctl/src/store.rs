@@ -1,7 +1,8 @@
 //! Persistent `simctl` device registry (`device_set.json`), runtime resolution, and app bundle lookup.
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write as _};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +14,7 @@ use xsim_runtime::DiscoveredRuntime;
 
 const DEVICE_SET_SCHEMA: &str = "xsim-device-set-v1";
 static DEVICE_SET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persistent record for one created simulator device under `<state_dir>/devices/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,13 +166,17 @@ pub fn lock_device_set(paths: &XsimPaths) -> Result<File, String> {
     let dir = paths.state_dir.join("devices");
     fs::create_dir_all(&dir)
         .map_err(|e| format!("create_dir_all `{}` failed: {e}", dir.display()))?;
-    let lock_path = dir.join(".device_set.lock");
+    lock_file(&dir.join(".device_set.lock"))
+}
+
+/// Hold an exclusive advisory lock on a stable file across data file replacements.
+pub(crate) fn lock_file(lock_path: &Path) -> Result<File, String> {
     let file = File::options()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
-        .open(&lock_path)
+        .open(lock_path)
         .map_err(|e| format!("open `{}` failed: {e}", lock_path.display()))?;
     file.lock()
         .map_err(|e| format!("lock `{}` failed: {e}", lock_path.display()))?;
@@ -242,13 +248,37 @@ pub fn save_session_record(paths: &XsimPaths, record: &SessionRecord) -> Result<
     })?;
     let json = serde_json::to_string_pretty(record)
         .map_err(|e| format!("serialize session record failed: {e}"))?;
+    let seq = SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = layout
         .device_dir
-        .join(format!(".session.json.tmp.{}", process::id()));
-    fs::write(&tmp, format!("{json}\n"))
-        .map_err(|e| format!("write `{}` failed: {e}", tmp.display()))?;
-    fs::rename(&tmp, &layout.session_json)
-        .map_err(|e| format!("rename `{}` failed: {e}", layout.session_json.display()))
+        .join(format!(".session.json.tmp.{}.{seq}", process::id()));
+    write_via_temp(&layout.session_json, &tmp, format!("{json}\n").as_bytes())
+}
+
+/// Publish a complete file in an existing directory without truncating the previous version.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_file_name(format!(".xsim-{}.tmp", generate_uuid_v4_upper()?));
+    write_via_temp(path, &tmp, bytes)
+}
+
+fn write_via_temp(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), String> {
+    // Respect the umask and do not widen permissions on an existing private export.
+    let mode = match fs::metadata(path) {
+        Ok(meta) => meta.permissions().mode() & 0o666,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0o666,
+        Err(err) => return Err(format!("stat `{}` failed: {err}", path.display())),
+    };
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(tmp)
+        .map_err(|e| format!("create `{}` failed: {e}", tmp.display()))?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| fs::rename(tmp, path)) {
+        drop(fs::remove_file(tmp));
+        return Err(format!("publish `{}` failed: {err}", path.display()));
+    }
+    Ok(())
 }
 
 /// Generate an uppercase RFC 4122 `UUIDv4` from `/dev/urandom`.

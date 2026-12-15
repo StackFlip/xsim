@@ -142,15 +142,17 @@ class FleetLeaseGuard:
         if self.released:
             return
         self.released = True
-        with contextlib.suppress(OSError):
-            if self.payload.get("owner_kind") == "xctest" and self.json_path.is_file():
-                existing = json.loads(self.json_path.read_text(encoding="utf-8"))
-                if existing.get("lease_id") == self.lease_id:
-                    self.json_path.unlink(missing_ok=True)
-        with contextlib.suppress(OSError):
-            fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(self.lock_fd)
+        try:
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                if self.payload.get("owner_kind") == "xctest":
+                    existing = _fleet_record(self.json_path)
+                    if existing.get("lease_id") == self.lease_id:
+                        self.json_path.unlink(missing_ok=True)
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(self.lock_fd)
 
 
 GUEST_TMP = Path("/Volumes/SystemRoot/var/lib/xsim/session/device/data/tmp")
@@ -523,6 +525,13 @@ def _expand_path(raw: str, test_root: Path, test_host: Path | None) -> Path:
     return candidate
 
 
+def _plist_list(data: dict[str, Any], key: str) -> list[Any]:
+    value = data.get(key, [])
+    if not isinstance(value, list):
+        raise ValueError(f"Expected a list for {key}")
+    return value
+
+
 def _parse_target_dict(name: str, td: dict[str, Any], test_root: Path) -> XctestTarget:
     host_path = _expand_path(str(td.get("TestHostPath", "")), test_root, None)
     bundle_path = _expand_path(str(td.get("TestBundlePath", "")), test_root, host_path)
@@ -550,10 +559,10 @@ def _parse_target_dict(name: str, td: dict[str, Any], test_root: Path) -> Xctest
         test_host_bundle_id=td.get("TestHostBundleIdentifier"),
         test_bundle_path=bundle_path,
         ui_target_app_path=ui_path,
-        command_line_args=[str(a) for a in td.get("CommandLineArguments", [])],
+        command_line_args=[str(a) for a in _plist_list(td, "CommandLineArguments")],
         env_vars=env_vars,
-        only_identifiers=[str(x) for x in td.get("OnlyTestIdentifiers", [])],
-        skip_identifiers=[str(x) for x in td.get("SkipTestIdentifiers", [])],
+        only_identifiers=[str(x) for x in _plist_list(td, "OnlyTestIdentifiers")],
+        skip_identifiers=[str(x) for x in _plist_list(td, "SkipTestIdentifiers")],
     )
 
 
@@ -574,7 +583,7 @@ def parse_xctestrun(path: Path, *, guest: bool = False) -> tuple[int, list[Xctes
         for cfg in data["TestConfigurations"]:
             if not isinstance(cfg, dict):
                 continue
-            for idx, td in enumerate(cfg.get("TestTargets", [])):
+            for idx, td in enumerate(_plist_list(cfg, "TestTargets")):
                 if isinstance(td, dict):
                     tname = str(td.get("BlueprintName") or td.get("TargetName") or f"Target{idx + 1}")
                     targets.append(_parse_target_dict(tname, td, test_root))
@@ -644,6 +653,17 @@ def _read_proc_starttime(pid: int) -> int:
     return proc_starttime(pid) or 0
 
 
+def _valid_id(value: str) -> bool:
+    return value not in (".", "..") and re.fullmatch(r"[A-Za-z0-9_.-]+", value) is not None
+
+
+def _fleet_record(path: Path) -> dict[str, Any]:
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(record, dict):
+        raise ValueError(f"Expected fleet record in {path}")
+    return record
+
+
 def _lease_active(lease: dict[str, Any], now_ms: float) -> bool:
     if lease.get("external_process_lease"):
         return proc_alive(lease.get("holder_pid"), lease.get("holder_start_ticks")) is True
@@ -659,7 +679,7 @@ def acquire_fleet_lease(
     reset_policy: str = "warm",
 ) -> FleetLeaseGuard:
     """Acquire an advisory flock + Stage G `DeviceLease` JSON under `fleet/leases/`."""
-    if not re.fullmatch(r"[a-zA-Z0-9_.-]+", udid) or udid in (".", ".."):
+    if not _valid_id(udid):
         raise ValueError("Invalid UDID")
     leases_dir = state_dir / "fleet" / "leases"
     leases_dir.mkdir(parents=True, exist_ok=True)
@@ -691,7 +711,7 @@ def acquire_fleet_lease(
     }
     try:
         if json_path.is_file():
-            existing = json.loads(json_path.read_text())
+            existing = _fleet_record(json_path)
             if _lease_active(existing, now_ms):
                 if existing.get("owner_kind") != "simctl":
                     raise RuntimeError(f"Simulator device {udid} already leased")
@@ -722,7 +742,7 @@ def _split_suite_name(ident: str) -> tuple[str, str]:
 
 
 SWIFT_LINE = re.compile(
-    r"^[✔✘◇]\s+Test (.+?) (passed|failed|skipped)(?: after ([0-9]+(?:\.[0-9]+)?) seconds?)?(?:[ .:]|$)"
+    r"^[\u2714\u2718\u25c7]\s+Test (.+?) (passed|failed|skipped)(?: after ([0-9]+(?:\.[0-9]+)?) seconds?)?(?:[ .:]|$)"
 )
 SWIFT_STATUS = {
     "testCaseEnded": "passed",
@@ -1050,23 +1070,28 @@ def write_html(path: Path, summary: dict[str, Any], artifacts: Path | None) -> N
         "article{border-top:1px solid #ccd;padding:1rem 0}pre{white-space:pre-wrap;color:#a12}"
         "mark{background:#ffe499;padding:.2rem}a{margin-right:1em}</style><h1>XCTest report</h1>",
         "<p>"
-        + " · ".join(f"{n.title()} {summary[n + '_count']}" for n in ("total", "passed", "failed", "flaky", "skipped")),
-        f" · Duration {summary['duration_ms']} ms · Device replacements {len(summary['device_replacements'])}</p>",
+        + " \xb7 ".join(
+            f"{n.title()} {summary[n + '_count']}" for n in ("total", "passed", "failed", "flaky", "skipped")
+        ),
+        f" \xb7 Duration {summary['duration_ms']} ms"
+        f" \xb7 Device replacements {len(summary['device_replacements'])}</p>",
     ]
     for event in summary["device_replacements"]:
-        parts.append(f"<p>{esc(event['failed_udid'])} → {esc(event['replacement_udid'])} ({esc(event['reason'])})</p>")
+        parts.append(
+            f"<p>{esc(event['failed_udid'])} \u2192 {esc(event['replacement_udid'])} ({esc(event['reason'])})</p>"
+        )
     groups: dict[int, list[dict[str, Any]]] = {}
     for case in summary["cases"]:
         groups.setdefault(case["shard_index"], []).append(case)
     for index, cases in sorted(groups.items()):
         statuses = {case["status"] for case in cases}
         status = "failed" if "failed" in statuses else "passed" if "passed" in statuses else "skipped"
-        parts.append(f"<h2>Shard {index} · {status}</h2>")
+        parts.append(f"<h2>Shard {index} \xb7 {status}</h2>")
         for case in cases:
             badge = "<mark>Flaky</mark>" if case["flaky"] else ""
             parts.append(
-                f"<article><strong>{esc(case['identifier'])}</strong> · {esc(case['status'])} {badge}"
-                f" · {case['attempts']} attempts · {case['duration_ms']} ms · {esc(case['device_udid'])}"
+                f"<article><strong>{esc(case['identifier'])}</strong> \xb7 {esc(case['status'])} {badge}"
+                f" \xb7 {case['attempts']} attempts \xb7 {case['duration_ms']} ms \xb7 {esc(case['device_udid'])}"
             )
             if msg := case["failure_message"]:
                 parts.append(f"<pre>{esc(msg)}</pre>")
@@ -1412,7 +1437,9 @@ def _invoke(
                 events = output / "events.jsonl"
                 if events.is_file() and not events.is_symlink():
                     # Swift console display names may differ from the ABI test IDs.
-                    combined = "\n".join(s for s in combined.splitlines() if not s.lstrip().startswith(("✔", "✘", "◇")))
+                    combined = "\n".join(
+                        s for s in combined.splitlines() if not s.lstrip().startswith(("\u2714", "\u2718", "\u25c7"))
+                    )
                     combined += "\n" + events.read_text(encoding="utf-8", errors="replace")
                 if profiles and not stub:
                     for profile in output.glob("*.profraw"):
@@ -1595,28 +1622,51 @@ def _artifacts(state: Path, root: Path, case: TestOutcome, ident: str, raw: str)
     return [str((folder / name).relative_to(root)) for name in names]
 
 
+FLEET_ERRORS = (OSError, ValueError, KeyError, TypeError)
+
+
 def _available(state: Path, udid: str) -> bool:
-    if not re.fullmatch(r"[a-zA-Z0-9_.-]+", udid) or udid in (".", ".."):
+    if not _valid_id(udid):
         return False
     base = state / "fleet/leases"
-    path = base / f"{udid}.lock"
-    if path.is_file():
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        fd = os.open(base / f"{udid}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(fd, "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                lease = _fleet_record(base / f"{udid}.json")
+            except FileNotFoundError:
+                return True
+            return not _lease_active(lease, time.time() * 1000) or lease.get("owner_kind") == "simctl"
+    except FLEET_ERRORS:
+        return False
+
+
+def _pool_slots(fleet: Path) -> Generator[tuple[Path, dict[str, Any]]]:
+    for path in sorted((fleet / "pool").glob("*/*.json")):
         try:
-            with path.open("rb") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return False
-    path = base / f"{udid}.json"
-    if not path.is_file():
-        return True
-    lease = json.loads(path.read_text())
-    return lease.get("owner_kind") == "simctl" or not _lease_active(lease, time.time() * 1000)
+            slot = _fleet_record(path)
+            if isinstance(slot["udid"], str):
+                yield path, slot
+        except FLEET_ERRORS:
+            continue
 
 
 def _pool_devices(state: Path) -> list[str]:
-    slots = [json.loads(p.read_text()) for p in sorted((state / "fleet/pool").glob("*/*.json"))]
-    registered = {s["udid"] for s in slots}
-    devices = [s["udid"] for s in slots if s["state"] == "ready"]
+    fleet = state / "fleet"
+    registered: set[str] = set()
+    devices: list[str] = []
+    if fleet.is_dir():
+        try:
+            with (fleet / "fleet.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH)
+                for _, slot in _pool_slots(fleet):
+                    registered.add(slot["udid"])
+                    if slot.get("state") == "ready":
+                        devices.append(slot["udid"])
+        except OSError:
+            return []
     devices.extend(
         p.parent.name for p in sorted((state / "devices").glob("*/session.json")) if p.parent.name not in registered
     )
@@ -1624,17 +1674,26 @@ def _pool_devices(state: Path) -> list[str]:
 
 
 def _mark_faulted(state: Path, udid: str) -> None:
-    with (state / "fleet/fleet.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        for path in (state / "fleet/pool").glob("*/*.json"):
-            slot = json.loads(path.read_text())
-            if slot["udid"] == udid:
-                slot.update(
-                    state="faulted", lease_id=None, consecutive_failures=slot.get("consecutive_failures", 0) + 1
-                )
+    fleet = state / "fleet"
+    try:
+        with (fleet / "fleet.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for path, slot in _pool_slots(fleet):
+                if slot["udid"] != udid:
+                    continue
                 tmp = path.with_suffix(f".{uuid.uuid4()}.tmp")
-                tmp.write_text(json.dumps(slot))
-                tmp.replace(path)
+                try:
+                    slot.update(
+                        state="faulted", lease_id=None, consecutive_failures=slot.get("consecutive_failures", 0) + 1
+                    )
+                    tmp.write_text(json.dumps(slot))
+                    tmp.replace(path)
+                except FLEET_ERRORS as exc:
+                    with contextlib.suppress(OSError):
+                        tmp.unlink(missing_ok=True)
+                    print(f"Cannot mark {path} faulted: {exc}", file=sys.stderr)
+    except OSError as exc:
+        print(f"Cannot lock fleet for {udid}: {exc}", file=sys.stderr)
 
 
 @dataclass
@@ -1647,19 +1706,22 @@ class _Shard:
     replacements: list[dict[str, str]] = field(default_factory=list)
     exhausted: bool = False
 
+    def _simctl(self, action: str) -> None:
+        env = dict(os.environ, XSIM_STATE_DIR=str(self.args.state_dir.absolute()))
+        if self.args.runtimes_dir:
+            env["XSIM_RUNTIMES_DIR"] = str(self.args.runtimes_dir.absolute())
+        subprocess.run(
+            [self.args.xsim_bin or "xsim", "simctl", action, self.udid],
+            env=env,
+            capture_output=True,
+            check=True,
+            timeout=self.args.watchdog_timeout,
+        )
+
     def prepare(self) -> None:
         state = self.args.state_dir
         if (state / "devices" / self.udid / "session.json").exists() and _session(state, self.udid).get("standby"):
-            env = dict(os.environ, XSIM_STATE_DIR=str(state.absolute()))
-            if self.args.runtimes_dir:
-                env["XSIM_RUNTIMES_DIR"] = str(self.args.runtimes_dir.absolute())
-            subprocess.run(
-                [self.args.xsim_bin or "xsim", "simctl", "boot", self.udid],
-                env=env,
-                capture_output=True,
-                check=True,
-                timeout=self.args.watchdog_timeout,
-            )
+            self._simctl("boot")
         if self.args.replace_dead:
             probe_device_watchdog(state, self.udid, self.args.watchdog_timeout)
 
@@ -1681,12 +1743,20 @@ class _Shard:
             return False
         return False
 
+    def _release_device(self, *, faulted: bool) -> None:
+        if faulted:
+            _mark_faulted(self.args.state_dir, self.udid)
+        if self.lease:
+            self.lease.release()
+            self.lease = None
+        if faulted:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                self._simctl("shutdown")
+
     def replace_dead(self, reason: str) -> bool:
         state = self.args.state_dir
         failed = self.udid
-        _mark_faulted(state, failed)
-        if self.lease:
-            self.lease.release()
+        self._release_device(faulted=True)
         for udid in _pool_devices(state):
             with self.args.lock:
                 if udid in self.args.used:
@@ -1694,16 +1764,14 @@ class _Shard:
                 self.args.used.add(udid)
             try:
                 self.lease = acquire_fleet_lease(state, udid, self.args.run_id, self.index)
-            except (RuntimeError, OSError):
+            except (RuntimeError, *FLEET_ERRORS):
                 continue
             self.udid = udid
             try:
                 self.prepare()
             except RUN_ERRORS as exc:
                 print(f"Standby {udid}: {exc}", file=sys.stderr)
-                if self.confirmed_loss(failure_kind(exc)):
-                    _mark_faulted(state, udid)
-                self.lease.release()
+                self._release_device(faulted=self.confirmed_loss(failure_kind(exc)))
                 continue
             self.replacements.append({"failed_udid": failed, "replacement_udid": udid, "reason": reason})
             return True
@@ -1852,6 +1920,8 @@ def _parse_args(argv: list[str] | None) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--html-report", type=Path)
     parser.add_argument("--json", "-j", action="store_true")
     args = parser.parse_args(argv)
+    if args.run_id is not None and not _valid_id(args.run_id):
+        parser.error("--run-id must match [A-Za-z0-9_.-]+ and cannot be . or ..")
     if args.leases_held and args.replace_dead:
         parser.error("--replace-dead requires runner-owned leases")
 
@@ -1864,7 +1934,7 @@ def _parse_args(argv: list[str] | None) -> tuple[argparse.Namespace, list[str]]:
         if args.devices == "pool"
         else list(dict.fromkeys(d.strip() for d in args.devices.split(",") if d.strip()))
     )
-    if not devices or any(not re.fullmatch(r"[a-zA-Z0-9_.-]+", d) or d in (".", "..") for d in devices):
+    if not devices or any(not _valid_id(d) for d in devices):
         parser.error("Expected one or more available devices")
     if args.shards is not None:
         devices = devices[: args.shards]

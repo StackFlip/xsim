@@ -17,7 +17,7 @@ use crate::execute::{SimctlContext, SimctlOutcome, json_outcome, load_reconciled
 use crate::session::{is_session_live, unix_http_post};
 use crate::store::{
     SessionRecord, device_layout, generate_uuid_v4_upper, load_device_set, load_session_record,
-    resolve_device,
+    lock_file, resolve_device, write_atomic,
 };
 use crate::{SimctlCommand, SimctlParseError};
 
@@ -638,17 +638,29 @@ impl NetPaths {
 }
 
 fn load_rules(path: &Path) -> Result<NetRuleSet, String> {
-    if !path.is_file() {
-        return Ok(NetRuleSet::default());
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(NetRuleSet::default()),
+        Err(err) => Err(format!("read {}: {err}", path.display())),
     }
-    let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
-fn save_rules(paths: &NetPaths, rules: &NetRuleSet) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(rules).map_err(|e| format!("encode rules: {e}"))?;
+fn update_rules(
+    paths: &NetPaths,
+    mutate: impl FnOnce(&mut Vec<NetMockRule>),
+) -> Result<NetRuleSet, String> {
+    let dir = paths
+        .rules
+        .parent()
+        .ok_or("missing network state directory")?;
+    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let _guard = lock_file(&paths.rules.with_extension("lock"))?;
+    let mut set = load_rules(&paths.rules)?;
+    mutate(&mut set.rules);
+    let bytes = serde_json::to_vec_pretty(&set).map_err(|e| format!("encode rules: {e}"))?;
     publish(&paths.rules, &bytes)?;
-    paths.sync()
+    paths.sync()?;
+    Ok(set)
 }
 
 fn exec_rule_add(
@@ -661,15 +673,13 @@ fn exec_rule_add(
         Ok(p) => p,
         Err(out) => return out,
     };
-    let mut set = match load_rules(&paths.rules) {
-        Ok(s) => s,
+    let set = match update_rules(&paths, |rules| {
+        rules.retain(|r| r.id != rule.id);
+        rules.push(rule.clone());
+    }) {
+        Ok(set) => set,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    set.rules.retain(|r| r.id != rule.id);
-    set.rules.push(rule.clone());
-    if let Err(err) = save_rules(&paths, &set) {
-        return SimctlOutcome::err(1, err);
-    }
     if json {
         return json_outcome(&set);
     }
@@ -715,17 +725,13 @@ fn exec_rule_clear(
         Ok(p) => p,
         Err(out) => return out,
     };
-    let mut set = match load_rules(&paths.rules) {
-        Ok(s) => s,
+    let set = match update_rules(&paths, |rules| match rule_id {
+        Some(id) => rules.retain(|r| r.id != id),
+        None => rules.clear(),
+    }) {
+        Ok(set) => set,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    match rule_id {
-        Some(id) => set.rules.retain(|r| r.id != id),
-        None => set.rules.clear(),
-    }
-    if let Err(err) = save_rules(&paths, &set) {
-        return SimctlOutcome::err(1, err);
-    }
     if json {
         return json_outcome(&set);
     }
@@ -815,9 +821,12 @@ fn exec_export_har(
         Err(err) => return SimctlOutcome::err(1, err),
     };
     let har = build_har_json(&entries);
-    let rendered = serde_json::to_string_pretty(&har).unwrap_or_default();
-    if let Err(err) = fs::write(output, &rendered) {
-        return SimctlOutcome::err(1, format!("write {}: {err}", output.display()));
+    let rendered = match serde_json::to_vec_pretty(&har) {
+        Ok(bytes) => bytes,
+        Err(err) => return SimctlOutcome::err(1, format!("serialize HAR: {err}")),
+    };
+    if let Err(err) = write_atomic(output, &rendered) {
+        return SimctlOutcome::err(1, err);
     }
     if json {
         return json_outcome(

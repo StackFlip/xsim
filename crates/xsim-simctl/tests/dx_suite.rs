@@ -6,12 +6,14 @@ use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::Barrier;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use xsim_core::env::XsimPaths;
 use xsim_runtime::ContainerEngine;
+use xsim_simctl::command_table::{execute_typed_command, find_by_rpc, params_to_simctl_argv};
 use xsim_simctl::execute::{SimctlContext, SimctlOutcome, execute_simctl};
 use xsim_simctl::gdb_stub::{
     DebugArch, RspTargetState, accept_and_serve_rsp, decode_rsp_packet, encode_hex,
@@ -23,7 +25,8 @@ use xsim_simctl::profiler::{
 };
 use xsim_simctl::session::read_proc_starttime;
 use xsim_simctl::store::{
-    DeviceSet, SessionRecord, StoredDevice, device_layout, save_device_set, save_session_record,
+    DeviceSet, SessionRecord, StoredDevice, device_layout, load_session_record, save_device_set,
+    save_session_record,
 };
 use xsim_simctl::web_inspector::{decode_wir_frame, encode_wir_frame, encode_wir_plist_rpc};
 use xsim_simctl::{EXIT_INVALID_STATE, EXIT_OK, EXIT_USAGE, parse_simctl_args};
@@ -726,6 +729,172 @@ fn net_session(root: &Path, udid: &str) -> Result<SimctlContext, String> {
         },
     )?;
     Ok(ctx)
+}
+
+#[test]
+fn concurrent_session_saves_publish_complete_records_and_clean_failed_renames() {
+    let root = fresh_temp_dir("session-save");
+    let ctx = net_session(&root, "D").unwrap();
+    let record = load_session_record(&ctx.paths, "D").unwrap().unwrap();
+    let start = Barrier::new(8);
+    thread::scope(|scope| {
+        for i in 0..8 {
+            let mut next = record.clone();
+            next.container_name = format!("session-{i}");
+            let paths = &ctx.paths;
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..8 {
+                    save_session_record(paths, &next).unwrap();
+                    let current = load_session_record(paths, "D").unwrap().unwrap();
+                    assert!(current.container_name.starts_with("session-"));
+                }
+            });
+        }
+    });
+    let layout = device_layout(&ctx.paths, "D");
+    fs::remove_file(&layout.session_json).unwrap();
+    fs::create_dir(&layout.session_json).unwrap();
+    assert!(save_session_record(&ctx.paths, &record).is_err());
+    assert!(layout.session_json.is_dir());
+    assert!(fs::read_dir(&layout.device_dir).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".session.json.tmp.")
+    }));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn concurrent_net_add_and_clear_preserve_independent_edits() {
+    let root = fresh_temp_dir("net-race");
+    let ctx = make_ctx(&root);
+    seed_device(&ctx, "D");
+    let add = |id: &str| run_cmd(&ctx, &["net", "rule-add", "D", "--url", "*", "--id", id]);
+    let clear = |id: &str| run_cmd(&ctx, &["net", "rule-clear", "D", "--id", id]);
+    let start = Barrier::new(8);
+    for i in 0..8 {
+        assert_eq!(add(&format!("old-{i}")).exit_code, EXIT_OK);
+    }
+    thread::scope(|scope| {
+        for i in 0..8 {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                assert_eq!(add(&format!("new-{i}")).exit_code, EXIT_OK);
+                assert_eq!(clear(&format!("old-{i}")).exit_code, EXIT_OK);
+            });
+        }
+    });
+    let dir = device_layout(&ctx.paths, "D").device_dir.join("net");
+    let path = dir.join("xsim-net-rules.json");
+    let bytes = fs::read(&path).unwrap();
+    let set: xsim_simctl::net_mock::NetRuleSet = serde_json::from_slice(&bytes).unwrap();
+    let mut ids: Vec<_> = set.rules.into_iter().map(|r| r.id).collect();
+    ids.sort();
+    assert_eq!(ids, (0..8).map(|i| format!("new-{i}")).collect::<Vec<_>>());
+
+    let lock = path.with_extension("lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    assert_eq!(add("blocked").exit_code, 1);
+    assert_eq!(clear("new-0").exit_code, 1);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::remove_dir(lock).unwrap();
+    fs::write(&path, "{").unwrap();
+    assert_eq!(add("bad").exit_code, 1);
+    assert_eq!(clear("bad").exit_code, 1);
+    assert_eq!(fs::read_to_string(path).unwrap(), "{");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn har_export_replaces_file_and_leaves_no_temp_on_failure() {
+    let root = fresh_temp_dir("har-publish");
+    let ctx = make_ctx(&root);
+    seed_device(&ctx, "D");
+    let out = root.join("trace.har");
+    let old = root.join("previous");
+    fs::write(&out, "original").unwrap();
+    fs::hard_link(&out, &old).unwrap();
+    let export = || {
+        run_cmd(
+            &ctx,
+            &["net", "export-har", "D", "-o", out.to_str().unwrap()],
+        )
+    };
+    assert_eq!(export().exit_code, EXIT_OK);
+    assert_eq!(fs::read_to_string(old).unwrap(), "original");
+    let har: Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+    assert_eq!(har["log"]["entries"], json!([]));
+    fs::remove_file(&out).unwrap();
+    fs::create_dir(&out).unwrap();
+    let failed = export();
+    assert_eq!(failed.exit_code, 1);
+    assert_eq!(failed.stdout, "");
+    assert!(failed.stderr.contains("trace.har"));
+    assert!(fs::read_dir(&root).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")
+    }));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn typed_command_maps_cli_parse_failures_to_invalid_params() {
+    let root = fresh_temp_dir("rpc-parse");
+    let ctx = make_ctx(&root);
+    let spec = find_by_rpc("sim.net").unwrap();
+    let params = json!({"action": "rule-list"});
+    let (argv, _) = params_to_simctl_argv(spec, &params).unwrap();
+    let parse_error = parse_simctl_args(&argv).unwrap_err();
+    let err = execute_typed_command(&ctx, spec, &params).unwrap_err();
+    assert_eq!(err.code, -32602);
+    assert_eq!(err.exit_code, EXIT_USAGE);
+    assert_eq!(err.message, parse_error.to_string());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn audit_json_reports_findings_even_on_nonzero_exit() {
+    let root = fresh_temp_dir("audit-json");
+    let ctx = make_ctx(&root);
+    let tree = root.join("tree.json");
+    fs::write(
+        &tree,
+        r#"[{"role":"XCUIElementTypeButton","label":"","width":4,"height":4}]"#,
+    )
+    .unwrap();
+    let audit = || {
+        run_cmd(
+            &ctx,
+            &[
+                "a11y",
+                "audit",
+                "D",
+                "--tree",
+                tree.to_str().unwrap(),
+                "--json",
+            ],
+        )
+    };
+    let result = audit();
+    assert_eq!(result.exit_code, 1, "{}", result.stderr);
+    let report: Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(report["passed"], false);
+    assert_eq!(result.stderr, "");
+    fs::write(&tree, "{").unwrap();
+    let invalid = audit();
+    assert_eq!(invalid.exit_code, 1);
+    assert_eq!(invalid.stdout, "");
+    assert_ne!(invalid.stderr, "");
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

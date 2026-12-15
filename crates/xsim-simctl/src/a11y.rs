@@ -816,17 +816,15 @@ fn exec_audit(
     report.strict = strict;
     let failed = report.error_count > 0 || (strict && report.warning_count > 0);
     report.passed = !failed;
-    let body = if json {
-        serde_json::to_string_pretty(&report).unwrap_or_default() + "\n"
+    let mut outcome = if json {
+        json_outcome(&report)
     } else {
-        render_audit_text(&report)
+        SimctlOutcome::ok_text(render_audit_text(&report))
     };
-    SimctlOutcome {
-        exit_code: i32::from(failed),
-        stdout: body,
-        stderr: String::new(),
-        raw_stdout: None,
+    if failed {
+        outcome.exit_code = 1;
     }
+    outcome
 }
 
 fn exec_ocr(ctx: &SimctlContext, target: &str, json: bool) -> SimctlOutcome {

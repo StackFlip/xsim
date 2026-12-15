@@ -1535,7 +1535,7 @@ pub fn execute_typed_command(
 ) -> Result<Value, RpcCallError> {
     let (argv, stdin_override) = params_to_simctl_argv(spec, params)?;
     let parsed = parse_simctl_args(&argv).map_err(|err| RpcCallError {
-        code: EXIT_USAGE,
+        code: map_exit_to_rpc_code(EXIT_USAGE),
         exit_code: EXIT_USAGE,
         message: err.to_string(),
     })?;

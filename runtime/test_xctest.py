@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import os
@@ -149,6 +150,7 @@ class XctestRunnerTests(unittest.TestCase):
             try:
                 with (
                     patch.object(xctest_runner, "probe_device_watchdog"),
+                    patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("shutdown", 10)) as shutdown,
                     patch.object(xctest_runner, "_invoke", side_effect=invoke),
                     redirect_stdout(out),
                 ):
@@ -167,6 +169,10 @@ class XctestRunnerTests(unittest.TestCase):
                         ]
                     )
                 self.assertEqual(rc, 0)
+                shutdown.assert_called_once()
+                self.assertEqual(shutdown.call_args.args[0], ["xsim", "simctl", "shutdown", "A"])
+                self.assertEqual(shutdown.call_args.kwargs["env"]["XSIM_STATE_DIR"], tmp)
+                self.assertEqual(shutdown.call_args.kwargs["timeout"], 10)
                 self.assertEqual(calls, [("S/a", "A"), ("S/b", "A"), ("S/b", "C"), ("S/c", "C")])
                 self.assertEqual(json.loads((slots / "A.json").read_text())["state"], "faulted")
                 self.assertEqual(
@@ -236,9 +242,9 @@ class XctestRunnerTests(unittest.TestCase):
         raw = "\n".join(
             [
                 *(json.dumps(e) for e in events),
-                "✔ Test add() passed after 0.002 seconds.",
-                "✘ Test subtract() failed after 0.003 seconds with 1 issue.",
-                "◇ Test wait() skipped.",
+                "\u2714 Test add() passed after 0.002 seconds.",
+                "\u2718 Test subtract() failed after 0.003 seconds with 1 issue.",
+                "\u25c7 Test wait() skipped.",
                 "Test.swift:10: error: expected 4",
                 "Test Case 'Module.MathTests.testBad' failed (0.004 seconds).",
             ]
@@ -495,7 +501,7 @@ test -f "$base/xsim-devtools/usr/lib/lib_TestingInterop.dylib"
 test "$5 $6" = "--event-stream-output-path $(dirname "$4")/output/events.jsonl"
 test "$7 $8 $9 ${10} ${11} ${12}" = "--event-stream-version 0 --filter Math --skip Math/slow"
 test "$#" = 12
-echo "✔ Test unrelated display name passed after 0.3 seconds."
+echo "\u2714 Test unrelated display name passed after 0.3 seconds."
 cp "$XSIM_STATE_DIR/events" "$base/xsim-tests/output/events.jsonl"
 """)
             tool.chmod(0o755)
@@ -592,6 +598,128 @@ cp "$XSIM_STATE_DIR/events" "$base/xsim-tests/output/events.jsonl"
                     targets[0].skip_identifiers,
                 )
             )
+
+    def test_rejects_non_list_plan_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.xctestrun"
+            for key in ("CommandLineArguments", "OnlyTestIdentifiers", "SkipTestIdentifiers", "TestTargets"):
+                for value in (42, "Tests", {"name": "Tests"}):
+                    with self.subTest(key=key, value=value):
+                        target = {"TestBundlePath": "T.xctest", key: value}
+                        cfg = {"TestTargets": value if key == "TestTargets" else [target]}
+                        path.write_bytes(plistlib.dumps({"TestConfigurations": [cfg, {"TestTargets": [{}]}]}))
+                        with self.assertRaisesRegex(ValueError, key):
+                            xctest_runner.parse_xctestrun(path)
+
+    def test_run_id_must_be_one_safe_path_component(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["--devices", "D", "--state-dir", tmp, "--xctestrun", "p.xctestrun", "--coverage", "--run-id"]
+            for value in ("", ".", "..", "../escape", "/absolute", "a/b", "bad id", "end\n"):
+                with self.subTest(value=value), self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                    xctest_runner._parse_args([*argv, value])
+            args, _ = xctest_runner._parse_args([*argv, "CI_1.2-3"])
+            self.assertEqual(args.run_id, "CI_1.2-3")
+            self.assertFalse((Path(tmp) / "fleet").exists())
+
+    def test_release_closes_lock_even_if_lease_is_corrupt_or_replaced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            for contents in ("", "{", "null", "[]", '{"lease_id":"someone-else"}'):
+                with self.subTest(contents=contents):
+                    guard = xctest_runner.acquire_fleet_lease(state, "A", "test", 0)
+                    guard.json_path.write_text(contents)
+                    guard.release()
+                    guard.release()
+                    with self.assertRaises(OSError):
+                        os.fstat(guard.lock_fd)
+                    with guard.lock_path.open() as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertEqual(guard.json_path.read_text(), contents)
+                    guard.json_path.unlink()
+
+    def test_pool_holds_shared_scan_and_exclusive_lease_locks_while_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fleet = root / "fleet"
+            slots = fleet / "pool/ios"
+            slots.mkdir(parents=True)
+            slot = slots / "slot.json"
+            slot.write_text('{"udid":"A","state":"ready"}')
+            lease = fleet / "leases/A.json"
+            lease.parent.mkdir()
+            lease.write_text(json.dumps({"owner_kind": "simctl", "holder_pid": os.getpid(), "expires_unix_ms": 10**15}))
+            read = xctest_runner._fleet_record
+
+            def check_lock(path: Path) -> dict:
+                lock_path = fleet / "fleet.lock" if path == slot else lease.with_suffix(".lock")
+                with lock_path.open() as lock:
+                    if path == slot:
+                        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                    conflict = fcntl.LOCK_EX if path == slot else fcntl.LOCK_SH
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, conflict | fcntl.LOCK_NB)
+                return read(path)
+
+            with patch.object(xctest_runner, "_fleet_record", side_effect=check_lock):
+                self.assertEqual(xctest_runner._pool_devices(root), ["A"])
+            xctest_runner._mark_faulted(root, "A")
+            self.assertEqual(read(slot)["state"], "faulted")
+            self.assertEqual(xctest_runner._pool_devices(root), [])
+
+    def test_pool_skips_corrupt_and_disappearing_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            slots = root / "fleet/pool/ios"
+            slots.mkdir(parents=True)
+            for i, data in enumerate(("{", "null", "{}", '{"udid":[],"state":"ready"}')):
+                (slots / f"{i}.json").write_text(data)
+            for udid in ("A", "B", "C"):
+                (slots / f"{udid}.json").write_text(json.dumps({"udid": udid, "state": "ready"}))
+            leases = root / "fleet/leases"
+            leases.mkdir()
+            (leases / "A.json").write_text("[]")
+            (leases / "B.json").write_text('{"owner_kind":"simctl","expires_unix_ms":null}')
+            missing = slots / "missing.json"
+            missing.write_text("{}")
+            read = xctest_runner._fleet_record
+
+            def unlink_first(path: Path) -> dict:
+                if path == missing:
+                    path.unlink()
+                return read(path)
+
+            with patch.object(xctest_runner, "_fleet_record", side_effect=unlink_first):
+                self.assertEqual(xctest_runner._pool_devices(root), ["C"])
+            xctest_runner._mark_faulted(root, "C")
+            self.assertEqual(read(slots / "C.json")["consecutive_failures"], 1)
+            self.assertEqual(xctest_runner._pool_devices(root), [])
+
+    def test_exhausted_shard_releases_failed_standby_without_shutting_down_on_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            slots = root / "fleet/pool/ios"
+            slots.mkdir(parents=True)
+            (slots / "B.json").write_text('{"udid":"B","state":"ready"}')
+            args, _ = xctest_runner._parse_args(
+                ["--devices", "pool", "--state-dir", tmp, "--xctestrun", "p", "--replace-dead", "--xsim-bin", "stub"]
+            )
+            args.lock, args.used, args.run_id = threading.Lock(), {"A"}, "test"
+            lease = xctest_runner.acquire_fleet_lease(root, "A", "test", 0)
+            worker = xctest_runner._Shard(args, 0, "A", None, lease)
+            with (
+                patch.object(worker, "prepare", side_effect=ValueError("config")),
+                patch.object(subprocess, "run", side_effect=OSError("unavailable")) as shutdown,
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertFalse(worker.replace_dead("lost"))
+            self.assertTrue(lease.released)
+            self.assertIsNone(worker.lease)
+            self.assertTrue(worker.exhausted)
+            self.assertEqual(worker.udid, "A")
+            self.assertEqual(xctest_runner._pool_devices(root), ["B"])
+            shutdown.assert_called_once()
+            self.assertEqual(shutdown.call_args.args[0], ["stub", "simctl", "shutdown", "A"])
 
     def test_fleet_lease_flock_contention_and_release(self) -> None:
         with tempfile.TemporaryDirectory(prefix="xsim-xct-lease-") as tmp:

@@ -5,8 +5,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +17,8 @@ use xsim_runtime::manifest::SpawnEnv;
 use xsim_simctl::execute::{SimctlContext, SimctlOutcome, execute_simctl};
 use xsim_simctl::session::read_proc_starttime;
 use xsim_simctl::store::{
-    DeviceSet, SessionRecord, StoredDevice, device_layout, save_device_set, save_session_record,
+    DeviceSet, SessionRecord, StoredDevice, device_layout, load_device_set, save_device_set,
+    save_session_record,
 };
 use xsim_simctl::{
     EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_OK, parse_simctl_args, simctl_command_reads_stdin,
@@ -325,6 +326,47 @@ fn verify_pairs_fixtures(ctx: &SimctlContext, pair1: &str) {
 }
 
 #[test]
+fn concurrent_pairing_commits_once_and_preserves_selector_errors() {
+    let root = fresh_temp_dir("pair-race");
+    let ctx = make_ctx(&root);
+    seed_pair_devices(&ctx, "W", "P", "Q");
+    for args in [
+        ["pair", "missing", "P"],
+        ["pair", "W", "missing"],
+        ["pair", "W", "booted"],
+    ] {
+        assert_eq!(run_cmd(&ctx, &args).exit_code, EXIT_INVALID_DEVICE);
+    }
+    assert_eq!(run_cmd(&ctx, &["pair", "P", "W"]).exit_code, 1);
+    let start = Barrier::new(8);
+    let results = thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    run_cmd(&ctx, &["pair", "W", "iPhone 16"])
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(results.iter().filter(|r| r.exit_code == EXIT_OK).count(), 1);
+    for rejected in results.iter().filter(|r| r.exit_code != EXIT_OK) {
+        assert_eq!(rejected.exit_code, 1);
+        assert!(rejected.stderr.contains("already paired"));
+    }
+    let set = load_device_set(&ctx.paths).unwrap();
+    assert_eq!(set.pairs.len(), 1);
+    assert_eq!(set.pairs[0].watch_udid, "W");
+    assert_eq!(set.pairs[0].phone_udid, "P");
+    assert!(set.pairs[0].active);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn pair_unpair_pair_activate_and_list_pairs_fixtures_parity() {
     let root = fresh_temp_dir("pairs");
     let ctx = make_ctx(&root);
@@ -490,6 +532,68 @@ assert settings.startswith(b'<?xml') and plistlib.loads(settings) == [] and uuid
         String::from_utf8_lossy(&out.stderr)
     );
     Ok(())
+}
+
+#[test]
+fn keychain_serializes_imports_and_preserves_previous_files() {
+    let root = fresh_temp_dir("keychain-race");
+    let ctx = make_ctx(&root);
+    seed_pair_devices(&ctx, "W", "P", "Q");
+    let dir = device_layout(&ctx.paths, "P")
+        .data_dir
+        .join("Library/Keychains");
+    let certs = dir.join("xsim-certs");
+    let pem = certs.join("extra-roots.pem");
+    let index = certs.join("index.json");
+    let import = |id: u8| {
+        let mut input = ctx.clone();
+        input.stdin_bytes = Some(vec![0x30, 8, 2, 1, id, 4, 3, b'a', b'b', b'c']);
+        run_cmd(&input, &["keychain", "P", "add-root-cert", "-"])
+    };
+    assert_eq!(import(1).exit_code, EXIT_OK);
+    let original_pem = root.join("original.pem");
+    let original_index = root.join("original.json");
+    fs::hard_link(&pem, &original_pem).unwrap();
+    fs::hard_link(&index, &original_index).unwrap();
+    let start = Barrier::new(8);
+    thread::scope(|scope| {
+        for i in 1..=8 {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                let result = import(i);
+                assert_eq!(result.exit_code, EXIT_OK, "{}", result.stderr);
+            });
+        }
+    });
+    let count_entries = |path: &Path| {
+        let data: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        data["entries"].as_array().unwrap().len()
+    };
+    let count_certs = |path: &Path| {
+        fs::read_to_string(path)
+            .unwrap()
+            .matches("BEGIN CERTIFICATE")
+            .count()
+    };
+    assert_eq!(count_entries(&original_index), 1);
+    assert_eq!(count_certs(&original_pem), 1);
+    assert_eq!(count_entries(&index), 8);
+    assert_eq!(count_certs(&pem), 8);
+
+    let before = fs::read(&index).unwrap();
+    fs::write(&pem, [0xff]).unwrap();
+    let failed = import(9);
+    assert_eq!(failed.exit_code, 1);
+    assert!(failed.stderr.contains("read extra-roots.pem"));
+    assert_eq!(fs::read(&pem).unwrap(), [0xff]);
+    assert_eq!(fs::read(&index).unwrap(), before);
+    let lock = dir.join(".xsim-keychain.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    assert_eq!(run_cmd(&ctx, &["keychain", "P", "reset"]).exit_code, 1);
+    assert_eq!(fs::read(&index).unwrap(), before);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

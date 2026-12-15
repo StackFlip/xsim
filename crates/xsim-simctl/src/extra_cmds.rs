@@ -19,8 +19,8 @@ use crate::execute::{
 use crate::session::{SessionState, ensure_device_dir, remove_dir_tree};
 use crate::store::{
     DeviceSet, SessionRecord, StoredDevice, StoredPair, device_layout, find_data_container_dir,
-    generate_uuid_v4_upper, load_device_set, lock_device_set, now_epoch_secs, resolve_device,
-    resolve_pair, save_device_set, update_device_set,
+    generate_uuid_v4_upper, load_device_set, lock_device_set, lock_file, now_epoch_secs,
+    resolve_device, resolve_pair, save_device_set, update_device_set, write_atomic,
 };
 use crate::template::clone_data_tree;
 use crate::{EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_USAGE, SimctlCommand, SimctlParseError};
@@ -416,39 +416,37 @@ pub(crate) fn exec_clone(ctx: &SimctlContext, device_sel: &str, new_name: &str) 
 
 /// Execute `simctl pair <watch device> <phone device>`.
 pub(crate) fn exec_pair(ctx: &SimctlContext, watch_sel: &str, phone_sel: &str) -> SimctlOutcome {
-    let state = match load_reconciled_state(ctx) {
-        Ok(s) => s,
-        Err(err) => return SimctlOutcome::err(1, err),
-    };
-    let watch = match resolve_device(&state.set.devices, &state.booted_flags, watch_sel) {
-        Ok(d) => d.clone(),
-        Err((code, msg)) => return SimctlOutcome::err(code, msg),
-    };
-    let phone = match resolve_device(&state.set.devices, &state.booted_flags, phone_sel) {
-        Ok(d) => d.clone(),
-        Err((code, msg)) => return SimctlOutcome::err(code, msg),
-    };
-    if let Err(err) = validate_watch_phone_pair(&state.set, &watch, &phone) {
-        return SimctlOutcome::err(1, err);
-    }
-    let pair_udid = match generate_uuid_v4_upper() {
-        Ok(u) => u,
-        Err(err) => return SimctlOutcome::err(1, err),
-    };
-    let pair = StoredPair {
-        pair_udid: pair_udid.clone(),
-        watch_udid: watch.udid.clone(),
-        phone_udid: phone.udid.clone(),
-        active: true,
-    };
-    if let Err(err) = update_device_set(&ctx.paths, |set| {
+    let mut exit_code = 1;
+    let result = update_device_set(&ctx.paths, |set| {
+        // Boot flags are positional and must refer to this locked device ordering.
+        let flags = if watch_sel == "booted" || phone_sel == "booted" {
+            load_reconciled_state(ctx)?.booted_flags
+        } else {
+            Vec::new()
+        };
+        let mut resolve = |selector| {
+            resolve_device(&set.devices, &flags, selector).map_err(|(code, message)| {
+                exit_code = code;
+                message
+            })
+        };
+        let watch = resolve(watch_sel)?;
+        let phone = resolve(phone_sel)?;
+        validate_watch_phone_pair(set, watch, phone)?;
+        let pair_udid = generate_uuid_v4_upper()?;
         deactivate_related_pairs(&mut set.pairs, &watch.udid, &phone.udid);
-        set.pairs.push(pair);
-        Ok(())
-    }) {
-        return SimctlOutcome::err(1, err);
+        set.pairs.push(StoredPair {
+            pair_udid: pair_udid.clone(),
+            watch_udid: watch.udid.clone(),
+            phone_udid: phone.udid.clone(),
+            active: true,
+        });
+        Ok(pair_udid)
+    });
+    match result {
+        Ok(pair_udid) => SimctlOutcome::ok_text(format!("{pair_udid}\n")),
+        Err(err) => SimctlOutcome::err(exit_code, err),
     }
-    SimctlOutcome::ok_text(format!("{pair_udid}\n"))
 }
 
 /// Execute `simctl unpair <pair>`.
@@ -546,6 +544,13 @@ fn apply_keychain(
     let dir = device_layout(&ctx.paths, &device.udid)
         .data_dir
         .join("Library/Keychains");
+    if let Err(err) = ensure_device_dir(&dir, ctx.engine) {
+        return SimctlOutcome::err(1, err);
+    }
+    let _guard = match lock_file(&dir.join(".xsim-keychain.lock")) {
+        Ok(lock) => lock,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
     match action {
         KeychainAction::Reset => {
             if let Some((rec, bridge)) = live {
@@ -786,9 +791,6 @@ fn reset_keychain_dir(
             return SimctlOutcome::err(1, format!("remove {}: {err}", candidate.display()));
         }
     }
-    if let Err(err) = ensure_device_dir(keychains_dir, engine) {
-        return SimctlOutcome::err(1, err);
-    }
     SimctlOutcome::ok_text(String::new())
 }
 
@@ -929,12 +931,16 @@ fn write_cert_artifacts(
     } else {
         "extra-certs.pem"
     };
-    let mut pem_bundle = fs::read_to_string(certs_dir.join(pem_name)).unwrap_or_default();
+    let pem_path = certs_dir.join(pem_name);
+    let mut pem_bundle = match fs::read_to_string(&pem_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(format!("read {pem_name}: {err}")),
+    };
     for der in ders {
         let digest = fnv1a_hex(der);
         let file_name = format!("{kind}-{digest}.der");
-        fs::write(certs_dir.join(&file_name), der)
-            .map_err(|err| format!("write cert {file_name}: {err}"))?;
+        write_atomic(&certs_dir.join(&file_name), der)?;
         if !index
             .entries
             .iter()
@@ -948,22 +954,21 @@ fn write_cert_artifacts(
             pem_bundle.push_str(&encode_pem_cert(der));
         }
     }
-    fs::write(certs_dir.join(pem_name), pem_bundle)
-        .map_err(|err| format!("write {pem_name}: {err}"))?;
     let json = serde_json::to_string_pretty(&index)
         .map_err(|err| format!("serialize cert index: {err}"))?;
-    fs::write(index_path, json).map_err(|err| format!("write cert index: {err}"))
+    write_atomic(&pem_path, pem_bundle.as_bytes())?;
+    write_atomic(&index_path, json.as_bytes())
 }
 
 fn load_cert_index(index_path: &Path) -> Result<CertIndex, String> {
-    if !index_path.exists() {
-        return Ok(CertIndex {
+    match fs::read_to_string(index_path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|err| format!("parse cert index: {err}")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(CertIndex {
             schema: "xsim.keychain.v1".to_owned(),
             entries: Vec::new(),
-        });
+        }),
+        Err(err) => Err(format!("read cert index: {err}")),
     }
-    let raw = fs::read_to_string(index_path).map_err(|err| format!("read cert index: {err}"))?;
-    serde_json::from_str(&raw).map_err(|err| format!("parse cert index: {err}"))
 }
 
 fn parse_certificates(raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
