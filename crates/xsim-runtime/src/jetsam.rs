@@ -57,12 +57,11 @@ impl MemInfoSnapshot {
             let Some((key, rest)) = line.split_once(':') else {
                 continue;
             };
-            let kb = parse_meminfo_kb(rest)?;
             match key.trim() {
-                "MemTotal" => total = Some(kb.saturating_mul(1024)),
-                "MemAvailable" => available = Some(kb.saturating_mul(1024)),
-                "SwapTotal" => swap_total = kb.saturating_mul(1024),
-                "SwapFree" => swap_free = kb.saturating_mul(1024),
+                "MemTotal" => total = Some(parse_meminfo_kb(rest)?.saturating_mul(1024)),
+                "MemAvailable" => available = Some(parse_meminfo_kb(rest)?.saturating_mul(1024)),
+                "SwapTotal" => swap_total = parse_meminfo_kb(rest)?.saturating_mul(1024),
+                "SwapFree" => swap_free = parse_meminfo_kb(rest)?.saturating_mul(1024),
                 _ => {}
             }
         }
@@ -434,8 +433,6 @@ fn compute_deficit_bytes(
     let headroom_gap = target_avail.saturating_sub(mem.available_bytes);
     if headroom_gap > 0 {
         headroom_gap
-    } else if tier == MemoryPressureTier::Normal {
-        0
     } else {
         policy.soft_reclaim_chunk_bytes
     }
@@ -483,19 +480,17 @@ fn push_candidate_actions(
         return;
     }
 
-    if cand.band <= JetsamPriorityBand::BootedNonPinned || tier == MemoryPressureTier::Emergency {
-        let est = cand.rss_bytes.max(policy.soft_reclaim_chunk_bytes);
-        *recovered = recovered.saturating_add(est);
-        actions.push(JetsamAction {
-            udid: cand.udid.clone(),
-            band: cand.band,
-            estimated_reclaim_bytes: est,
-            action: JetsamActionKind::EvictDevice {
-                pid: cand.container_pid,
-                start_ticks: cand.container_start_ticks,
-            },
-        });
-    }
+    let est = cand.rss_bytes.max(policy.soft_reclaim_chunk_bytes);
+    *recovered = recovered.saturating_add(est);
+    actions.push(JetsamAction {
+        udid: cand.udid.clone(),
+        band: cand.band,
+        estimated_reclaim_bytes: est,
+        action: JetsamActionKind::EvictDevice {
+            pid: cand.container_pid,
+            start_ticks: cand.container_start_ticks,
+        },
+    });
 }
 
 fn parse_meminfo_kb(rest: &str) -> Result<u64, String> {
@@ -580,6 +575,31 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         PathBuf::from(format!("/tmp/xsim-jetsam-{tag}-{nanos}"))
+    }
+
+    #[test]
+    fn ignores_unrelated_meminfo_fields_but_checks_each_memory_counter() {
+        let text = "MemTotal: 100 kB\nRatio: 0.25 %\nUnknown:\nMemAvailable: 80 kB\nSwapFree: 3 kB";
+        let mem = MemInfoSnapshot::parse(text).unwrap();
+        assert_eq!(mem.available_percent(), 80);
+        assert_eq!(mem.swap_total_bytes, 0);
+        assert_eq!(mem.swap_free_bytes, 3072);
+        for key in ["MemTotal", "MemAvailable", "SwapTotal", "SwapFree"] {
+            assert!(MemInfoSnapshot::parse(&format!("{text}\n{key}: bad")).is_err());
+        }
+        let policy = JetsamPolicy::default();
+        assert_eq!(
+            compute_deficit_bytes(mem, MemoryPressureTier::Normal, policy),
+            0
+        );
+        let ample = MemInfoSnapshot {
+            available_bytes: u64::MAX,
+            ..mem
+        };
+        assert_eq!(
+            compute_deficit_bytes(ample, MemoryPressureTier::Warn, policy),
+            policy.soft_reclaim_chunk_bytes
+        );
     }
 
     #[test]

@@ -343,6 +343,22 @@ pub fn exec_profile(ctx: &SimctlContext, action: &ProfileAction) -> SimctlOutcom
     }
 }
 
+fn profile_target_pid(explicit_pid: Option<u32>, rec: &crate::store::SessionRecord) -> Option<u32> {
+    #[derive(Deserialize)]
+    struct FleetBinding {
+        gpud_pid: u32,
+    }
+
+    explicit_pid
+        .or(rec.container_pid)
+        .or(rec.gpud_pid)
+        .or_else(|| {
+            let path = rec.session_dir.join("fleet-gpud.json");
+            let binding: FleetBinding = xsim_runtime::supervisor::read_json_file(&path).ok()?;
+            (binding.gpud_pid > 0).then_some(binding.gpud_pid)
+        })
+}
+
 #[expect(clippy::too_many_arguments, reason = "CLI profile record parameters")]
 fn exec_record(
     ctx: &SimctlContext,
@@ -358,10 +374,10 @@ fn exec_record(
         Ok(t) => t,
         Err(out) => return out,
     };
-    let Some(target_pid) = explicit_pid.or(rec.container_pid).or(rec.gpud_pid) else {
+    let Some(target_pid) = profile_target_pid(explicit_pid, &rec) else {
         return SimctlOutcome::err(
             EXIT_INVALID_STATE,
-            "no target container PID found to profile",
+            "no target container or GPU daemon PID found to profile",
         );
     };
     let perf_bin = find_perf_binary();
@@ -923,4 +939,38 @@ fn escape_svg(raw: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiler_only_uses_valid_fleet_pid_as_last_resort() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = PathBuf::from(format!("/tmp/xsim-profile-{}-{stamp}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mut rec = serde_json::from_value(serde_json::json!({
+            "udid": "D1", "engine": "podman", "container_name": "test",
+            "socket_dir": root, "session_dir": root,
+        }))
+        .unwrap();
+        let path = root.join("fleet-gpud.json");
+        assert_eq!(profile_target_pid(None, &rec), None);
+        for invalid in ["{", "{}", r#"{"gpud_pid":0}"#, r#"{"gpud_pid":-1}"#] {
+            fs::write(&path, invalid).unwrap();
+            assert_eq!(profile_target_pid(None, &rec), None);
+        }
+        fs::write(path, r#"{"shared":true,"gpud_pid":44}"#).unwrap();
+        assert_eq!(profile_target_pid(None, &rec), Some(44));
+        rec.gpud_pid = Some(33);
+        assert_eq!(profile_target_pid(None, &rec), Some(33));
+        rec.container_pid = Some(22);
+        assert_eq!(profile_target_pid(None, &rec), Some(22));
+        assert_eq!(profile_target_pid(Some(11), &rec), Some(11));
+        fs::remove_dir_all(root).unwrap();
+    }
 }

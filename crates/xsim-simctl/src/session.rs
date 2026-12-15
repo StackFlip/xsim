@@ -4708,18 +4708,34 @@ mod tests {
     }
 
     #[test]
+    fn lavapipe_1x_admission_charges_the_ceiling_and_only_dedicated_rss() {
+        let engine = ContainerEngine::Podman;
+        let mut env = BTreeMap::from([("XSIM_CI_PROFILE".into(), "lavapipe-1x".into())]);
+        let limit = ContainerLaunchOptions::for_engine(engine)
+            .resources
+            .memory_bytes
+            .min(4 << 30);
+        assert_eq!(admission_memory(engine, &env), Ok(limit + (768 << 20)));
+        env.insert("XSIM_GPUD_SHARED".into(), "1".into());
+        assert_eq!(admission_memory(engine, &env), Ok(limit));
+    }
+
+    #[test]
     fn lavapipe_fleet_on_24_gib_preserves_headroom_during_concurrent_admission() {
         const RAM: u64 = 24 << 30;
         let root = PathBuf::from(format!("/tmp/xsim-lavapipe-fleet-{}", now_nanos()));
-        let env = BTreeMap::from([
+        let mut env = BTreeMap::from([
             ("XSIM_CI_PROFILE".into(), "lavapipe-1x".into()),
             (
                 "XSIM_MAX_HOST_MEMORY_BYTES".into(),
                 (32_u64 << 30).to_string(),
             ),
             // Pin the 1x ceiling even when the test runner has less RAM than this synthetic host.
-            ("XSIM_CONTAINER_MEMORY_MB".into(), "3072".into()),
+            ("XSIM_CONTAINER_MEMORY_MB".into(), "4096".into()),
+            ("XSIM_GPUD_SHARED".into(), "1".into()),
         ]);
+        assert_eq!(admission_memory(ContainerEngine::Podman, &env), Ok(4 << 30));
+        env.remove("XSIM_GPUD_SHARED");
         let policy = admission_policy_from_env(&env, "lavapipe", Some(RAM));
         assert_eq!(policy.max_host_memory_bytes, 22 << 30);
         let supervisor = FleetSupervisor::new(&root, policy).with_meminfo_override(
@@ -4731,14 +4747,14 @@ mod tests {
             },
         );
         let charge = admission_memory(ContainerEngine::Podman, &env).unwrap();
-        assert_eq!(charge, 3840 << 20);
+        assert_eq!(charge, (4 << 30) + (768 << 20));
         let mut held = Vec::new();
-        for i in 0..6 {
+        for i in 0..5 {
             let mut request =
                 build_simctl_lease_request(&format!("D{i}"), "ci", false, "lavapipe", None, &env);
             request.requested_memory_bytes = charge;
             let lease = supervisor.acquire_lease(&request);
-            if i == 5 {
+            if i == 4 {
                 assert!(lease.unwrap_err().contains("fleet memory cap"));
             } else {
                 held.push(lease.unwrap());
@@ -4746,8 +4762,7 @@ mod tests {
                 let expected = match i {
                     0 => 8,
                     1 | 2 => 4,
-                    3 => 3,
-                    _ => 2,
+                    _ => 3,
                 };
                 assert_eq!(mode.lavapipe_threads(12), expected);
             }

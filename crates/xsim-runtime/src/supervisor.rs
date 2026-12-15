@@ -1,7 +1,7 @@
 //! `flock`-coordinated fleet host admission, atomic device leases, reset policies, and KSM control.
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,7 +84,8 @@ pub fn monitored_output_with_interval(
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
         let watchdog = scope.spawn(move || {
-            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval())
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                rx.recv_timeout(poll_interval(interval()))
             {
                 if let Err(err) = probe()
                     && matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
@@ -107,6 +108,10 @@ pub fn monitored_output_with_interval(
         }
         Ok(output)
     })
+}
+
+fn poll_interval(interval: std::time::Duration) -> std::time::Duration {
+    interval.max(std::time::Duration::from_millis(1))
 }
 
 fn terminate_group(
@@ -840,14 +845,22 @@ impl FleetSupervisor {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(lease) = read_json_file::<DeviceLease>(&path) else {
+            // A torn lease cannot supply its own UDID. Probe the sibling lock
+            // under fleet.lock and keep the lock inode for future acquisitions.
+            let Some(udid) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let lock_free = self.try_probe_lock_free(&lease.udid);
-            if lock_free && is_lease_stale(&lease, now_ms, true) {
-                drop(fs::remove_file(&path));
-                removed.push(lease.udid);
+            if !self.try_probe_lock_free(udid) {
+                continue;
             }
+            if let Ok(lease) = read_json_file::<DeviceLease>(&path)
+                && !is_lease_stale(&lease, now_ms, true)
+            {
+                continue;
+            }
+            fs::remove_file(&path)
+                .map_err(|e| format!("remove lease {} failed: {e}", path.display()))?;
+            removed.push(udid.to_owned());
         }
         if !removed.is_empty() {
             let remaining = self.read_all_leases_locked()?;
@@ -858,8 +871,9 @@ impl FleetSupervisor {
 
     fn try_probe_lock_free(&self, udid: &str) -> bool {
         let lock_path = self.lease_lock_path(udid);
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
-            return true;
+        let file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+            Ok(file) => file,
+            Err(err) => return err.kind() == io::ErrorKind::NotFound,
         };
         if flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok() {
             let unlocked = flock(&file, FlockOperation::Unlock);
@@ -939,20 +953,60 @@ fn restore_dir_from_template(src: &Path, dst: &Path) -> Result<(), String> {
     let parent = dst
         .parent()
         .ok_or_else(|| format!("invalid target dir {}", dst.display()))?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     fs::create_dir_all(parent)
         .map_err(|e| format!("create parent {} failed: {e}", parent.display()))?;
-    let staging = parent.join(format!(".restore-tmp-{}", std::process::id()));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)
-            .map_err(|e| format!("clean staging {} failed: {e}", staging.display()))?;
+    let pid = std::process::id();
+    let seq = NEXT_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging = parent.join(format!(".restore-tmp-{pid}-{seq}"));
+    let backup = parent.join(format!(".restore-old-{pid}-{seq}"));
+    fs::create_dir(&staging).map_err(|e| format!("stage {} failed: {e}", staging.display()))?;
+    copy_dir_recursive(src, &staging)
+        .and_then(|()| activate_restore(parent, &staging, dst, &backup))
+        .inspect_err(|_| drop(fs::remove_dir_all(&staging)))
+}
+
+fn activate_restore(
+    parent: &Path,
+    staging: &Path,
+    dst: &Path,
+    backup: &Path,
+) -> Result<(), String> {
+    // Serialize the two renames and rollback, while allowing concurrent copies.
+    let lock = File::open(parent).map_err(|e| format!("open {} failed: {e}", parent.display()))?;
+    flock(&lock, FlockOperation::LockExclusive)
+        .map_err(|e| format!("lock {} failed: {e}", parent.display()))?;
+    let had_data = dst
+        .try_exists()
+        .map_err(|e| format!("stat {} failed: {e}", dst.display()))?;
+    if had_data {
+        if !dst.is_dir() {
+            return Err(format!(
+                "restore target is not a directory: {}",
+                dst.display()
+            ));
+        }
+        fs::rename(dst, backup).map_err(|e| format!("backup {} failed: {e}", dst.display()))?;
     }
-    copy_dir_recursive(src, &staging)?;
-    if dst.exists() {
-        fs::remove_dir_all(dst)
-            .map_err(|e| format!("remove old data dir {} failed: {e}", dst.display()))?;
+    if let Err(err) = fs::rename(staging, dst) {
+        let failure = format!("activate restored {} failed: {err}", dst.display());
+        if had_data && let Err(rollback) = fs::rename(backup, dst) {
+            return Err(format!(
+                "{failure}, rollback from {} failed: {rollback}",
+                backup.display()
+            ));
+        }
+        return Err(failure);
     }
-    fs::rename(&staging, dst)
-        .map_err(|e| format!("activate restored {} failed: {e}", dst.display()))
+    drop(lock);
+    if had_data {
+        drop(fs::remove_dir_all(backup));
+    }
+    Ok(())
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1023,8 +1077,14 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), Strin
         .unwrap_or("state.json");
     let seq = NEXT_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, body).map_err(|e| format!("write {} failed: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("rename {} failed: {e}", path.display()))
+    let mut file =
+        File::create_new(&tmp).map_err(|e| format!("create {} failed: {e}", tmp.display()))?;
+    file.write_all(body.as_bytes())
+        .map_err(|e| format!("write {} failed: {e}", tmp.display()))
+        .and_then(|()| {
+            fs::rename(&tmp, path).map_err(|e| format!("rename {} failed: {e}", path.display()))
+        })
+        .inspect_err(|_| drop(fs::remove_file(&tmp)))
 }
 
 /// Read and deserialize a JSON file at `path`.
@@ -1125,6 +1185,102 @@ mod tests {
         drop(g2);
         assert_eq!(sup.list_leases().unwrap().len(), 0);
         assert!(fs::remove_dir_all(&state).is_ok());
+    }
+
+    #[test]
+    fn sweep_respects_locked_corrupt_leases_and_allows_reacquisition() {
+        let state = temp_state_dir("corrupt");
+        let sup = FleetSupervisor::new(&state, HostAdmissionPolicy::default())
+            .with_meminfo_override(plentiful_mem());
+        let req = LeaseRequest::new("D.1", "worker", LeaseOwnerKind::Pool);
+        let guard = sup.acquire_lease(&req).unwrap();
+        let path = sup.lease_json_path(&req.udid);
+        fs::write(&path, "{").unwrap();
+        assert_eq!(sup.sweep_stale_leases().unwrap(), Vec::<String>::new());
+        assert!(path.is_file());
+        assert!(sup.acquire_lease(&req).is_err());
+        assert!(sup.release_lease(guard).is_err());
+        assert_eq!(sup.sweep_stale_leases().unwrap(), ["D.1"]);
+        assert!(!path.exists());
+        fs::remove_file(sup.lease_lock_path(&req.udid)).unwrap();
+        fs::write(&path, [0xff]).unwrap();
+        let guard = sup.acquire_lease(&req).unwrap();
+        assert_eq!(sup.list_leases().unwrap(), [guard.lease().clone()]);
+        sup.release_lease(guard).unwrap();
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn failed_json_rename_removes_the_temporary_sibling() {
+        let root = temp_state_dir("rename");
+        let path = root.join("occupied.json");
+        fs::create_dir_all(&path).unwrap();
+        assert!(
+            write_json_atomic(&path, &42)
+                .unwrap_err()
+                .contains("rename")
+        );
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_copy_and_activation_preserve_previous_data() {
+        let root = temp_state_dir("restore-rollback");
+        let dst = root.join("data");
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("marker"), "old").unwrap();
+        let missing = root.join("missing");
+        assert!(restore_dir_from_template(&missing, &dst).is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let file = dst.join("marker");
+        let template = root.join("template");
+        fs::create_dir(&template).unwrap();
+        assert!(restore_dir_from_template(&template, &file).is_err());
+        fs::remove_dir(template).unwrap();
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
+        let err = activate_restore(&root, &missing, &dst, &root.join("backup")).unwrap_err();
+        assert!(err.contains("activate restored"), "{err}");
+        assert_eq!(fs::read_to_string(dst.join("marker")).unwrap(), "old");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_restores_publish_one_complete_template_without_leftovers() {
+        let root = temp_state_dir("restore-concurrent");
+        let dst = root.join("data");
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("old"), "obsolete").unwrap();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let src = root.join(format!("template-{i}"));
+                fs::create_dir(&src).unwrap();
+                fs::write(src.join("marker"), i.to_string()).unwrap();
+                fs::write(src.join(i.to_string()), "complete").unwrap();
+                let (barrier, dst) = (&barrier, &dst);
+                scope.spawn(move || {
+                    barrier.wait();
+                    restore_dir_from_template(&src, dst).unwrap();
+                });
+            }
+        });
+        let marker = fs::read_to_string(dst.join("marker")).unwrap();
+        assert!(dst.join(marker).is_file());
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 5);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn watchdog_floors_zero_and_submillisecond_intervals() {
+        use std::time::Duration;
+        let floor = Duration::from_millis(1);
+        assert_eq!(poll_interval(Duration::ZERO), floor);
+        assert_eq!(poll_interval(Duration::from_nanos(1)), floor);
+        assert_eq!(poll_interval(TERMINATION_GRACE), TERMINATION_GRACE);
     }
 
     #[test]

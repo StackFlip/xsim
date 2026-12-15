@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +16,8 @@ use crate::env::PathError;
 pub const ENV_CONFIG_DIR: &str = "XSIM_CONFIG_DIR";
 /// Filename storing persisted `xsim` preferences.
 pub const CONFIG_FILENAME: &str = "config.toml";
+
+static NEXT_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Persisted `xsim` user configuration (`config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,8 +158,7 @@ impl XsimConfig {
         })?;
         let parsed: Self =
             toml::from_str(&raw).map_err(|err| ConfigError::Toml(err.to_string()))?;
-        parsed.validate()?;
-        Ok(parsed)
+        parsed.validated()
     }
 
     /// Atomically write `config.toml` at `path`, refusing symlinks on destination or temp file.
@@ -164,7 +166,7 @@ impl XsimConfig {
     /// # Errors
     /// Returns [`ConfigError`] if validation fails, a symlink is encountered, or writing fails.
     pub fn save_atomic(&self, path: &Path) -> Result<(), ConfigError> {
-        self.validate()?;
+        let config = self.clone().validated()?;
         let _exists = ensure_not_symlink(path)?;
         let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
             return Err(ConfigError::MissingParent(path.to_path_buf()));
@@ -177,32 +179,40 @@ impl XsimConfig {
         })?;
         let _parent_after = ensure_not_symlink(parent)?;
         let body =
-            toml::to_string_pretty(self).map_err(|err| ConfigError::Toml(err.to_string()))?;
-        let tmp = parent.join(format!(".{CONFIG_FILENAME}.tmp.{}", process::id()));
+            toml::to_string_pretty(&config).map_err(|err| ConfigError::Toml(err.to_string()))?;
+        let seq = NEXT_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{CONFIG_FILENAME}.tmp.{}.{seq}", process::id()));
         let _tmp_exists = ensure_not_symlink(&tmp)?;
-        fs::write(&tmp, format!("{body}\n")).map_err(|err| ConfigError::Io {
+        let write_error = |err: io::Error| ConfigError::Io {
             op: "write",
             path: tmp.clone(),
             message: err.to_string(),
-        })?;
-        fs::rename(&tmp, path).map_err(|err| ConfigError::Io {
-            op: "rename",
-            path: path.to_path_buf(),
-            message: err.to_string(),
-        })
+        };
+        let mut file = fs::File::create_new(&tmp).map_err(write_error)?;
+        writeln!(file, "{body}")
+            .map_err(write_error)
+            .and_then(|()| {
+                fs::rename(&tmp, path).map_err(|err| ConfigError::Io {
+                    op: "rename",
+                    path: path.to_path_buf(),
+                    message: err.to_string(),
+                })
+            })
+            .inspect_err(|_| drop(fs::remove_file(&tmp)))
     }
 
-    fn validate(&self) -> Result<(), ConfigError> {
+    fn validated(mut self) -> Result<Self, ConfigError> {
         if self.schema_version != 1 {
             return Err(ConfigError::UnsupportedSchema(self.schema_version));
         }
-        if let Some(engine) = &self.container_engine {
+        if let Some(engine) = &mut self.container_engine {
             let trimmed = engine.trim();
             if trimmed != "podman" && trimmed != "docker" {
                 return Err(ConfigError::InvalidEngine(engine.clone()));
             }
+            *engine = trimmed.to_owned();
         }
-        Ok(())
+        Ok(self)
     }
 }
 
@@ -245,6 +255,53 @@ mod tests {
             resolve_config_path(&home_map).unwrap(),
             PathBuf::from("/home/dev/.config/xsim/config.toml")
         );
+    }
+
+    #[test]
+    fn normalizes_engine_on_load_and_concurrent_saves() {
+        let root = test_root("concurrent");
+        let path = root.join(CONFIG_FILENAME);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&path, "schema_version = 1\ncontainer_engine = ' docker '\n").unwrap();
+        assert_eq!(
+            XsimConfig::load_from_path(&path)
+                .unwrap()
+                .container_engine
+                .as_deref(),
+            Some("docker")
+        );
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    XsimConfig {
+                        container_engine: Some(" podman\t".into()),
+                        ..XsimConfig::default()
+                    }
+                    .save_atomic(&path)
+                    .unwrap();
+                });
+            }
+        });
+        let stored: XsimConfig = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored.container_engine.as_deref(), Some("podman"));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_config_rename_leaves_no_temporary_file() {
+        let root = test_root("rename");
+        let path = root.join(CONFIG_FILENAME);
+        fs::create_dir_all(&path).unwrap();
+        assert!(matches!(
+            XsimConfig::default().save_atomic(&path),
+            Err(ConfigError::Io { op: "rename", .. })
+        ));
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

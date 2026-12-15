@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,8 @@ use crate::compat::{
 };
 
 const MAX_FATAL_FAULTS: usize = 64;
+/// Fail the audit on oversized records instead of dropping possible refusals.
+const MAX_LOG_LINE_BYTES: u64 = 1024 * 1024;
 const UNSUPPORTED_METAL_MARKERS: &[&str] = &[
     "unsupported blit command",
     "unsupported compute command",
@@ -199,21 +202,51 @@ pub fn audit_log_dir(dir: &Path) -> Result<AuditReport, String> {
     let mut acc = AuditAccumulator::new();
     for path in files {
         acc.logs_scanned = acc.logs_scanned.saturating_add(1);
-        let bytes =
-            fs::read(&path).map_err(|err| format!("read `{}` failed: {err}", path.display()))?;
-        let text = String::from_utf8_lossy(&bytes);
-        let proc_name = infer_process_name(&path);
-        ingest_log_text(&proc_name, &text, &mut acc);
+        let file = fs::File::open(&path)
+            .map_err(|err| format!("open {} failed: {err}", path.display()))?;
+        ingest_log_stream(&infer_process_name(&path), BufReader::new(file), &mut acc)
+            .map_err(|err| format!("read {} failed: {err}", path.display()))?;
     }
     Ok(acc.finish())
+}
+
+fn ingest_log_stream(
+    process_name: &str,
+    mut reader: impl BufRead,
+    acc: &mut AuditAccumulator,
+) -> std::io::Result<()> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let mut bounded = reader.by_ref().take(MAX_LOG_LINE_BYTES + 1);
+        if bounded.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        if bounded.limit() == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("log line exceeds {MAX_LOG_LINE_BYTES} bytes"),
+            ));
+        }
+        ingest_log_text(process_name, &String::from_utf8_lossy(&line), acc);
+    }
 }
 
 fn collect_log_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let entries =
         fs::read_dir(dir).map_err(|err| format!("read_dir `{}` failed: {err}", dir.display()))?;
+    collect_log_entries(dir, entries)
+}
+
+fn collect_log_entries(
+    dir: &Path,
+    entries: impl IntoIterator<Item = std::io::Result<fs::DirEntry>>,
+) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for entry in entries {
+        let path = entry
+            .map_err(|err| format!("read entry in {} failed: {err}", dir.display()))?
+            .path();
         if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("log") {
             files.push(path);
         }
@@ -325,6 +358,16 @@ fn parse_metal_line(line: &str) -> Option<(String, i32, CompatTier)> {
             CompatTier::Tier1ReleaseBlocking,
         ));
     }
+    if line.contains("metal-sim-server submit_error")
+        && let Some(status) = parse_signed_kv(line, "rpc_status=")
+        && status != 0
+    {
+        return Some((
+            format!("vulkan_submit(rpc_status={status})"),
+            status,
+            CompatTier::Tier1ReleaseBlocking,
+        ));
+    }
     let lower = line.to_ascii_lowercase();
     for marker in UNSUPPORTED_METAL_MARKERS {
         if lower.contains(marker) {
@@ -339,13 +382,14 @@ fn parse_metal_line(line: &str) -> Option<(String, i32, CompatTier)> {
 }
 
 fn parse_signed_kv(line: &str, key: &str) -> Option<i32> {
-    let pos = line.find(key)?;
-    let after = line.get(pos + key.len()..)?;
-    let token: String = after
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit() || *ch == '-')
-        .collect();
-    token.parse::<i32>().ok()
+    let token = line
+        .split_ascii_whitespace()
+        .find_map(|part| part.strip_prefix(key))?;
+    let digits = token.strip_prefix('-').unwrap_or(token);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    token.parse().ok()
 }
 
 fn truncate_detail(text: &str, max_chars: usize) -> String {
@@ -471,6 +515,62 @@ mod tests {
         assert_eq!(report.fatal_fault_count, 1);
         assert_eq!(report.tier1_blocking_count, 1);
         assert_eq!(report.fatal_faults.len(), 1);
+    }
+
+    #[test]
+    fn log_directory_entry_failure_prevents_a_partial_audit() {
+        let entries = [Err(std::io::Error::other("unreadable entry"))];
+        let error = collect_log_entries(Path::new("session/logs"), entries).unwrap_err();
+        assert!(error.contains("session/logs") && error.contains("unreadable entry"));
+    }
+
+    #[test]
+    fn streams_lossy_lines_and_rejects_oversized_records() {
+        let mut acc = AuditAccumulator::new();
+        let bytes = b"\xffUnimplemented syscall (440)\r\n\nXSIM_FATAL_SIGNAL \xfe";
+        ingest_log_stream(
+            "app",
+            BufReader::with_capacity(3, bytes.as_slice()),
+            &mut acc,
+        )
+        .unwrap();
+        let report = acc.finish();
+        assert_eq!(report.tier3_expected_count, 1);
+        assert_eq!(report.fatal_fault_count, 1);
+        let endless = BufReader::new(std::io::repeat(b'x'));
+        let error = ingest_log_stream("app", endless, &mut AuditAccumulator::new()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn reports_nonzero_submit_rpc_status_once_without_device_loss() {
+        let mut acc = AuditAccumulator::new();
+        ingest_log_text(
+            "gpud",
+            concat!(
+                "metal-sim-server submit_error vulkan_rc=0 rpc_status=7 msg=failed\n",
+                "metal-sim-server submit_error vulkan_rc=0 rpc_status=0\n",
+                "metal-sim-server submit_error rpc_status=7-2\n",
+                "metal-sim-server submit rpc_status=7\n",
+            ),
+            &mut acc,
+        );
+        let report = acc.finish();
+        assert!(!report.passed);
+        assert_eq!(report.tier1_blocking_count, 1);
+        assert_eq!(report.fatal_fault_count, 0);
+        let bucket = report.buckets.first().unwrap();
+        assert_eq!(bucket.kind, RefusalKind::MetalOp);
+        assert_eq!(bucket.errno_or_kern_ret, 7);
+        assert_eq!(bucket.symbol, "vulkan_submit(rpc_status=7)");
+    }
+
+    #[test]
+    fn signed_values_require_one_integer_token() {
+        assert_eq!(parse_signed_kv("seq=2 rc=-42 next", "rc="), Some(-42));
+        for raw in ["", "-", "--1", "1-2", "-1-2", "+1", "1a", "2147483648"] {
+            assert_eq!(parse_signed_kv(&format!("rc={raw}"), "rc="), None);
+        }
     }
 
     #[test]

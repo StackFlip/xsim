@@ -298,6 +298,9 @@ impl StandbyPool {
             if let Err(err) =
                 write_json_atomic(&self.slot_path(&key, &candidate.slot_id), &candidate)
             {
+                if let Some(cg) = &candidate.cgroup_dir {
+                    drop(set_cgroup_freeze(cg, true));
+                }
                 drop(self.supervisor.release_lease_locked(&mut guard));
                 return Err(err);
             }
@@ -336,16 +339,16 @@ impl StandbyPool {
         let reset = self.supervisor.with_fleet_lock(|| {
             // Always release, even if the reset failed. Publish failures before returning.
             let release = self.supervisor.release_lease_locked(&mut checkout.guard);
-            let result = reset.and_then(|outcome| {
-                release?;
+            let result = combine_results(reset, release).and_then(|outcome| {
                 finalize_returned_slot(&mut slot, policy, healthy)?;
                 Ok(outcome)
             });
             if result.is_err() {
                 fault_returned_slot(&mut slot);
             }
-            write_json_atomic(&self.slot_path(&slot.pool_key, &slot.slot_id), &slot)?;
-            result
+            let persisted =
+                write_json_atomic(&self.slot_path(&slot.pool_key, &slot.slot_id), &slot);
+            combine_results(result, persisted)
         })?;
         Ok(ReturnSlotOutcome { slot, reset })
     }
@@ -459,6 +462,14 @@ impl StandbyPool {
     }
 }
 
+fn combine_results<T>(result: Result<T, String>, cleanup: Result<(), String>) -> Result<T, String> {
+    match (result, cleanup) {
+        (Err(first), Err(second)) => Err(format!("{first}, {second}")),
+        (Ok(_), Err(err)) => Err(err),
+        (result, Ok(())) => result,
+    }
+}
+
 fn fault_returned_slot(slot: &mut StandbySlot) {
     slot.lease_id = None;
     slot.last_used_unix_ms = now_unix_ms();
@@ -471,24 +482,23 @@ fn finalize_returned_slot(
     policy: ResetPolicy,
     healthy: bool,
 ) -> Result<(), String> {
-    slot.lease_id = None;
-    slot.reset_count = slot.reset_count.saturating_add(1);
-    slot.last_used_unix_ms = now_unix_ms();
     if !healthy {
         fault_returned_slot(slot);
         return Ok(());
     }
     if matches!(policy, ResetPolicy::Cold | ResetPolicy::Erase) {
-        slot.consecutive_failures = 0;
         slot.state = StandbySlotState::Warming;
-        return Ok(());
+    } else {
+        if let Some(cg) = &slot.cgroup_dir {
+            set_cgroup_freeze(cg, true)?;
+            slot.frozen = true;
+        }
+        slot.state = StandbySlotState::Ready;
     }
-    if let Some(cg) = &slot.cgroup_dir {
-        set_cgroup_freeze(cg, true)?;
-        slot.frozen = true;
-    }
+    slot.lease_id = None;
+    slot.reset_count = slot.reset_count.saturating_add(1);
+    slot.last_used_unix_ms = now_unix_ms();
     slot.consecutive_failures = 0;
-    slot.state = StandbySlotState::Ready;
     Ok(())
 }
 
@@ -608,6 +618,7 @@ mod tests {
         assert_eq!(ret.slot.state, StandbySlotState::Ready);
         assert!(ret.slot.frozen);
         assert!(ret.reset.template_restored);
+        assert_eq!(ret.slot.reset_count, 1);
         assert!(dev.join("clean.txt").is_file());
         assert_eq!(fs::read_to_string(cg.join("cgroup.freeze")).unwrap(), "1");
         assert!(fs::remove_dir_all(&state).is_ok());
@@ -678,6 +689,27 @@ mod tests {
     }
 
     #[test]
+    fn checkout_write_failure_refreezes_and_releases_the_lease() {
+        let state = temp_dir("checkout-write");
+        let pool = StandbyPool::new(pool_supervisor(&state));
+        let key = canonical_pool_key("ios", "iphone");
+        let cg = state.join("cg");
+        fs::create_dir_all(&cg).unwrap();
+        let slot = make_test_slot("s", "U", &key, Some(cg.clone()));
+        pool.register_slot(&slot).unwrap();
+        pool.mark_ready(&key, "s", 100).unwrap();
+        // Keep a readable Ready record but force the final rename to fail.
+        let path = pool.slot_path(&key, "s");
+        fs::rename(&path, path.with_file_name("ready.json")).unwrap();
+        fs::create_dir(&path).unwrap();
+        let req = CheckoutRequest::new("ios", "iphone", "worker", LeaseOwnerKind::Xctest);
+        assert!(pool.checkout(&req).unwrap_err().contains("rename"));
+        assert_eq!(fs::read_to_string(cg.join("cgroup.freeze")).unwrap(), "1");
+        assert_eq!(pool.supervisor.list_leases().unwrap().len(), 0);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
     fn checkout_freeze_failure_releases_lease_without_deadlock() {
         let state = temp_dir("neg-freeze");
         let pool = StandbyPool::new(pool_supervisor(&state));
@@ -743,7 +775,7 @@ mod tests {
 
     #[test]
     fn return_errors_persist_faulted_slots_and_clear_checkout() {
-        for failure in ["reset", "release", "freeze"] {
+        for failure in ["reset", "release", "freeze", "both"] {
             let state = temp_dir(failure);
             let pool = StandbyPool::new(pool_supervisor(&state));
             let key = canonical_pool_key("ios", "iphone");
@@ -756,9 +788,13 @@ mod tests {
             let checkout = pool.checkout(&req).unwrap();
             let lease = pool.supervisor.fleet_root().join("leases/U.json");
             let policy = match failure {
-                "release" => {
+                "release" | "both" => {
                     fs::write(&lease, "{").unwrap();
-                    ResetPolicy::Warm
+                    if failure == "both" {
+                        ResetPolicy::Snapshot
+                    } else {
+                        ResetPolicy::Warm
+                    }
                 }
                 "freeze" => {
                     fs::remove_dir_all(&cg).unwrap();
@@ -766,12 +802,17 @@ mod tests {
                 }
                 _ => ResetPolicy::Snapshot,
             };
-            assert!(pool.return_slot(checkout, Some(policy), true).is_err());
+            let err = pool.return_slot(checkout, Some(policy), true).unwrap_err();
+            if failure == "both" {
+                assert!(err.contains("requires a template"), "{err}");
+                assert!(err.contains("parse") && err.contains("U.json"), "{err}");
+            }
             let slot: StandbySlot = read_json_file(&pool.slot_path(&key, "s")).unwrap();
             assert_eq!(slot.state, StandbySlotState::Faulted);
             assert_eq!(slot.consecutive_failures, 1);
             assert!(slot.lease_id.is_none());
-            if failure != "release" {
+            assert_eq!(slot.reset_count, 0);
+            if !matches!(failure, "release" | "both") {
                 assert!(!lease.exists());
             }
             fs::remove_dir_all(state).unwrap();

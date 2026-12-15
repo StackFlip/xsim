@@ -730,7 +730,7 @@ impl<'a> CiProfile<'a> {
             None | Some("default") => None,
             Some("lavapipe-1x") => Some(LavapipePreset {
                 scale: 1,
-                memory: 3 * GIB,
+                memory: 4 * GIB,
                 reservation: 2 * GIB,
             }),
             Some("lavapipe-2x") => Some(LavapipePreset {
@@ -1521,8 +1521,9 @@ impl PreparedSessionLaunch {
                 == Some(std::ffi::OsStr::new("in_container_boot.py"))
                 && self.boot_script_host_path.is_file()
             {
-                return Err(RuntimeSpecError::EmptyField {
-                    field: "boot companion mount (missing in_container_boot_readiness.py beside in_container_boot.py)",
+                return Err(RuntimeSpecError::MissingHostFile {
+                    field: "boot companion mount",
+                    path: readiness,
                 });
             }
         }
@@ -2440,7 +2441,7 @@ mod tests {
                 Some(12),
             );
             for (name, scale, limit, reservation) in [
-                ("lavapipe-1x", 1, 3 * GIB, 2 * GIB),
+                ("lavapipe-1x", 1, 4 * GIB, 2 * GIB),
                 ("lavapipe-2x", 2, 4 * GIB, 2560 * MIB),
             ] {
                 let mut env = BTreeMap::from([("XSIM_CI_PROFILE".into(), name.into())]);
@@ -2641,11 +2642,12 @@ mod tests {
         launch.boot_script_host_path = root.join("in_container_boot.py");
         fs::write(&launch.boot_script_host_path, EMBEDDED_IN_CONTAINER_BOOT_PY).unwrap();
         let error = launch.to_detached_run_argv().unwrap_err();
-        assert!(matches!(error, RuntimeSpecError::EmptyField { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains("missing in_container_boot_readiness.py")
+        assert_eq!(
+            error,
+            RuntimeSpecError::MissingHostFile {
+                field: "boot companion mount",
+                path: root.join("in_container_boot_readiness.py"),
+            }
         );
         fs::create_dir(root.join("in_container_boot_readiness.py")).unwrap();
         let opts = ContainerLaunchOptions::for_engine(launch.engine);

@@ -194,6 +194,7 @@ pub struct OciContainerSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeSpecError {
     EmptyField { field: &'static str },
+    MissingHostFile { field: &'static str, path: PathBuf },
     RelativePath { field: &'static str, path: PathBuf },
     InvalidSessionId(String),
     UnsupportedEngine(String),
@@ -203,6 +204,13 @@ impl fmt::Display for RuntimeSpecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyField { field } => write!(f, "runtime spec field {field:?} cannot be empty"),
+            Self::MissingHostFile { field, path } => {
+                write!(
+                    f,
+                    "missing required host file for {field:?}: {}",
+                    path.display()
+                )
+            }
             Self::RelativePath { field, path } => {
                 write!(
                     f,
@@ -344,6 +352,18 @@ impl OciContainerSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_host_file_names_field_and_path() {
+        let error = RuntimeSpecError::MissingHostFile {
+            field: "boot companion mount",
+            path: PathBuf::from("/tmp/boot/in_container_boot_readiness.py"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "missing required host file for \"boot companion mount\": /tmp/boot/in_container_boot_readiness.py"
+        );
+    }
 
     fn sample_spec(engine: ContainerEngine) -> OciContainerSpec {
         OciContainerSpec {
