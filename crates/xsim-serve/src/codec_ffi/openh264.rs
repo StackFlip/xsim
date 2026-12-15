@@ -6,7 +6,7 @@ use std::ptr;
 use libloading::Library;
 
 use super::DEFAULT_H264_FPS;
-use super::frame_to_i420;
+use super::{I420Frame, fill_i420, load_sym};
 use crate::frame_store::{FrameView, RawFrame};
 
 const VIDEO_FORMAT_I420: c_int = 23;
@@ -86,6 +86,9 @@ pub struct OpenH264Encoder {
     enc_w: u32,
     enc_h: u32,
     timestamp_ms: i64,
+    remainder: u32,
+    fps: u32,
+    planes: I420Frame,
     bs_info: Box<SFrameBSInfo>,
 }
 
@@ -117,8 +120,10 @@ impl OpenH264Encoder {
     /// Returns an error if `libopenh264.so.7` is missing or initialization fails.
     pub fn try_new_with_fps(width: u32, height: u32, fps: u32) -> Result<Self, String> {
         let lib = load_openh264_library()?;
-        let create_fn = load_create_fn(&lib)?;
-        let destroy_fn = load_destroy_fn(&lib)?;
+        // SAFETY: Both Wels signatures match the C exports. The encoder retains lib.
+        let create_fn: WelsCreateFn = unsafe { load_sym(&lib, b"WelsCreateSVCEncoder\0") }?;
+        // SAFETY: WelsDestroyFn matches this export and runs before lib is dropped.
+        let destroy_fn: WelsDestroyFn = unsafe { load_sym(&lib, b"WelsDestroySVCEncoder\0") }?;
         let mut encoder: *mut c_void = ptr::null_mut();
         // SAFETY: `create_fn` was resolved from `libopenh264.so.7` and writes into `&mut encoder`.
         let rc = unsafe { create_fn(&raw mut encoder) };
@@ -143,13 +148,16 @@ impl OpenH264Encoder {
             enc_w,
             enc_h,
             timestamp_ms: 0,
+            remainder: 0,
+            fps: fps.clamp(1, 240),
+            planes: I420Frame::default(),
             bs_info: zeroed_bs_info(),
         };
-        inst.initialize(enc_w, enc_h, fps)?;
+        inst.initialize(enc_w, enc_h)?;
         Ok(inst)
     }
 
-    fn initialize(&mut self, enc_w: u32, enc_h: u32, fps: u32) -> Result<(), String> {
+    fn initialize(&mut self, enc_w: u32, enc_h: u32) -> Result<(), String> {
         let w_i = c_int::try_from(enc_w).map_err(|_| "width overflow".to_owned())?;
         let h_i = c_int::try_from(enc_h).map_err(|_| "height overflow".to_owned())?;
         let bitrate = c_int::try_from(
@@ -165,9 +173,10 @@ impl OpenH264Encoder {
             pic_height: h_i,
             target_bitrate: bitrate,
             rc_mode: RC_BITRATE_MODE,
-            max_frame_rate: f32::from(u16::try_from(fps.clamp(1, 240)).unwrap_or(30)),
+            max_frame_rate: f32::from(u16::try_from(self.fps).unwrap_or(30)),
         };
-        let init_fn: InitBaseFn = self.vtable_fn(VTABLE_INITIALIZE)?;
+        // SAFETY: InitBaseFn matches the ISVCEncoder method at VTABLE_INITIALIZE.
+        let init_fn: InitBaseFn = unsafe { self.vtable_fn(VTABLE_INITIALIZE) }?;
         // SAFETY: `self.encoder` and `param` match `ISVCEncoder::Initialize` ABI.
         let rc = unsafe { init_fn(self.encoder, &raw const param) };
         if rc != 0 {
@@ -196,11 +205,16 @@ impl OpenH264Encoder {
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
         if force_idr {
-            let force_fn: ForceIntraFn = self.vtable_fn(VTABLE_FORCE_INTRA)?;
+            // SAFETY: ForceIntraFn matches the ISVCEncoder method at VTABLE_FORCE_INTRA.
+            let force_fn: ForceIntraFn = unsafe { self.vtable_fn(VTABLE_FORCE_INTRA) }?;
             // SAFETY: `self.encoder` is initialized and slot 6 is `ForceIntraFrame(bool, int)`.
-            let _rc = unsafe { force_fn(self.encoder, 1, -1) };
+            let rc = unsafe { force_fn(self.encoder, 1, -1) };
+            if rc != 0 {
+                return Err(format!("OpenH264 ForceIntraFrame failed ({rc})"));
+            }
         }
-        let mut i420 = frame_to_i420(frame, MIN_OPENH264_DIM)?;
+        let i420 = &mut self.planes;
+        fill_i420(frame, MIN_OPENH264_DIM, i420)?;
         if i420.width != self.enc_w || i420.height != self.enc_h {
             return Err(format!(
                 "OpenH264 frame geometry changed from {}x{} to {}x{}",
@@ -223,8 +237,9 @@ impl OpenH264Encoder {
             pic_height: h_i,
             timestamp: self.timestamp_ms,
         };
-        self.timestamp_ms = self.timestamp_ms.saturating_add(33);
-        let encode_fn: EncodeFrameFn = self.vtable_fn(VTABLE_ENCODE_FRAME)?;
+        advance_timestamp(&mut self.timestamp_ms, &mut self.remainder, self.fps);
+        // SAFETY: EncodeFrameFn matches the ISVCEncoder method at VTABLE_ENCODE_FRAME.
+        let encode_fn: EncodeFrameFn = unsafe { self.vtable_fn(VTABLE_ENCODE_FRAME) }?;
         let bs_ptr: *mut SFrameBSInfo = &raw mut *self.bs_info;
         // SAFETY: `pic` plane pointers remain valid across synchronous `EncodeFrame` invocation.
         let rc = unsafe { encode_fn(self.encoder, &raw const pic, bs_ptr) };
@@ -234,7 +249,9 @@ impl OpenH264Encoder {
         extract_annexb_layers(&self.bs_info)
     }
 
-    fn vtable_fn<F: Copy>(&self, slot: usize) -> Result<F, String> {
+    /// # Safety
+    /// The slot must be in bounds and F must match the method's ABI and signature.
+    unsafe fn vtable_fn<F: Copy>(&self, slot: usize) -> Result<F, String> {
         const {
             assert!(size_of::<F>() == size_of::<*const c_void>());
         }
@@ -256,7 +273,8 @@ impl OpenH264Encoder {
 
 impl Drop for OpenH264Encoder {
     fn drop(&mut self) {
-        if let Ok(uninit_fn) = self.vtable_fn::<UninitFn>(VTABLE_UNINITIALIZE) {
+        // SAFETY: ISVCEncoder slot 3 matches UninitFn.
+        if let Ok(uninit_fn) = unsafe { self.vtable_fn::<UninitFn>(VTABLE_UNINITIALIZE) } {
             // SAFETY: `self.encoder` is valid until `WelsDestroySVCEncoder`.
             let _rc = unsafe { uninit_fn(self.encoder) };
         }
@@ -273,21 +291,6 @@ fn load_openh264_library() -> Result<Library, String> {
         }
     }
     Err("libopenh264.so.7 not found".to_owned())
-}
-
-fn load_create_fn(lib: &Library) -> Result<WelsCreateFn, String> {
-    // SAFETY: `WelsCreateSVCEncoder` signature matches OpenH264 C API.
-    let sym: libloading::Symbol<'_, WelsCreateFn> =
-        unsafe { lib.get(b"WelsCreateSVCEncoder\0") }
-            .map_err(|e| format!("missing WelsCreateSVCEncoder: {e}"))?;
-    Ok(*sym)
-}
-
-fn load_destroy_fn(lib: &Library) -> Result<WelsDestroyFn, String> {
-    // SAFETY: `WelsDestroySVCEncoder` signature matches OpenH264 C API.
-    let sym: libloading::Symbol<'_, WelsDestroyFn> = unsafe { lib.get(b"WelsDestroySVCEncoder\0") }
-        .map_err(|e| format!("missing WelsDestroySVCEncoder: {e}"))?;
-    Ok(*sym)
 }
 
 fn extract_annexb_layers(info: &SFrameBSInfo) -> Result<Vec<u8>, String> {
@@ -350,5 +353,27 @@ const fn align_even(v: u32) -> u32 {
         v
     } else {
         v.saturating_add(1)
+    }
+}
+
+// Carry thousandths of a second as an integer numerator over the configured FPS.
+fn advance_timestamp(ms: &mut i64, remainder: &mut u32, fps: u32) {
+    *remainder += 1000;
+    *ms = ms.saturating_add(i64::from(*remainder / fps));
+    *remainder %= fps;
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fractional_frame_intervals_do_not_drift() {
+        for fps in [24, 30, 59, 60, 120, 240] {
+            let (mut ms, mut remainder) = (0, 0);
+            for n in 1..=fps {
+                super::advance_timestamp(&mut ms, &mut remainder, fps);
+                assert_eq!(ms, i64::from(n * 1000 / fps));
+            }
+            assert_eq!((ms, remainder), (1000, 0));
+        }
     }
 }

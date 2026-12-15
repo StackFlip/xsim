@@ -15,7 +15,7 @@ use crate::audio::AudioServer;
 use crate::auth::ServeOptions;
 use crate::config::{AudioBackendKind, LogVerbosity, ServeConfig};
 use crate::frame_store::FrameStore;
-use crate::http::{ServeCtx, run_tcp_accept_loop, run_unix_accept_loop};
+use crate::http::{ServeCtx, Sessions, run_tcp_accept_loop, run_unix_accept_loop};
 use crate::ingest::{bind_unix_listener_blocking, run_ingest_loop};
 use crate::input::InputForwarder;
 use crate::net_proxy::NetProxyHub;
@@ -32,6 +32,7 @@ pub struct ServeHandle {
     audio: Option<Arc<AudioServer>>,
     shutdown: Arc<AtomicBool>,
     http_addr: Option<SocketAddr>,
+    sessions: Arc<Sessions>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -97,7 +98,9 @@ impl ServeHandle {
             trace,
         );
 
+        let sessions = Arc::new(Sessions::default());
         let ctx = ServeCtx {
+            sessions: Arc::clone(&sessions),
             store: Arc::clone(&store),
             input: Arc::clone(&input),
             a11y: a11y_listener.map(|listener| spawn_a11y(listener, &shutdown, &mut threads)),
@@ -122,6 +125,7 @@ impl ServeHandle {
             audio,
             shutdown,
             http_addr,
+            sessions,
             threads,
         })
     }
@@ -181,12 +185,17 @@ impl ServeHandle {
     }
 
     fn stop_inner(&mut self) {
+        if self.threads.is_empty() {
+            return;
+        }
         self.shutdown.store(true, Ordering::SeqCst);
+        self.sessions.cancel();
         self.store.mark_shutdown();
         wake_accept_loops(&self.config, self.http_addr);
         while let Some(handle) = self.threads.pop() {
             handle.join().ok();
         }
+        self.sessions.wait_drained();
         fs::remove_file(&self.config.display_socket).ok();
         fs::remove_file(&self.config.input_socket).ok();
         fs::remove_file(&self.shm_path).ok();

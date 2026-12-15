@@ -1,10 +1,12 @@
 //! PNG, in-process JPEG, and zero-subprocess in-process `NVENC`/`VA-API`/`OpenH264` `AVCC` `H.264` encoders (`#[forbid(unsafe_code)]`).
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::codec_ffi::jpeg::encode_with_libjpeg8;
+use crate::codec_ffi::jpeg::encode_strided;
+use crate::codec_ffi::validate_raw_frame;
 use crate::codec_ffi::{CodecPreference, DEFAULT_H264_FPS, H264BackendKind, InProcessH264Session};
 use crate::frame_store::{DisplayOrientation, FrameView, RawFrame};
 use crate::ingest::{XSIM_FRAME_BGRA, XSIM_FRAME_RGBA};
@@ -61,37 +63,12 @@ pub fn tight_native_rows_view(frame: FrameView<'_>) -> Result<Vec<u8>, String> {
 }
 
 fn convert_pixel_rows(frame: FrameView<'_>, target_rgba: bool) -> Result<Vec<u8>, String> {
-    if frame.width == 0 || frame.height == 0 {
-        return Err("frame dimensions must be non-zero".to_owned());
-    }
-    let row_bytes = usize::try_from(frame.width)
-        .ok()
-        .and_then(|w| w.checked_mul(4))
-        .ok_or_else(|| "row byte size overflow".to_owned())?;
-    let stride =
-        usize::try_from(frame.bytes_per_row).map_err(|_| "bytes_per_row overflow".to_owned())?;
-    let height = usize::try_from(frame.height).map_err(|_| "height overflow".to_owned())?;
-    if stride < row_bytes {
-        return Err(format!("stride {stride} smaller than row {row_bytes}"));
-    }
-    let required = stride
-        .checked_mul(height)
-        .ok_or_else(|| "framebuffer byte size overflow".to_owned())?;
-    if frame.pixels.len() < required {
-        return Err(format!(
-            "framebuffer truncated: got {} bytes, need {required}",
-            frame.pixels.len()
-        ));
-    }
-    let is_rgba_src = match frame.pixel_format {
-        XSIM_FRAME_RGBA => true,
-        XSIM_FRAME_BGRA => false,
-        other => return Err(format!("unsupported pixel format 0x{other:08x}")),
-    };
-    let swizzle = is_rgba_src != target_rgba;
-    let total = row_bytes
-        .checked_mul(height)
-        .ok_or_else(|| "tight framebuffer overflow".to_owned())?;
+    validate_raw_frame(frame)?;
+    let row_bytes = usize::try_from(frame.width).map_err(|_| "width overflow")? * 4;
+    let height = usize::try_from(frame.height).map_err(|_| "height overflow")?;
+    let stride = usize::try_from(frame.bytes_per_row).map_err(|_| "stride overflow")?;
+    let swizzle = (frame.pixel_format == XSIM_FRAME_RGBA) != target_rgba;
+    let total = row_bytes * height;
     let mut out = Vec::with_capacity(total);
     for y in 0..height {
         let src_start = y.saturating_mul(stride);
@@ -128,44 +105,68 @@ pub fn encode_bgra_to_png_oriented(
     frame: &RawFrame,
     orientation: DisplayOrientation,
 ) -> Result<Vec<u8>, String> {
-    let mut rgba = tight_rgba_rows(frame)?;
+    encode_oriented_png(frame.as_view(), orientation)
+}
+
+pub(crate) fn encode_oriented_png(
+    view: FrameView<'_>,
+    orientation: DisplayOrientation,
+) -> Result<Vec<u8>, String> {
+    let rgba = oriented_rgba(view, orientation)?;
     let (width, height) = match orientation {
-        DisplayOrientation::Portrait => (frame.width, frame.height),
-        DisplayOrientation::PortraitUpsideDown => {
-            // Reversing the pixel grid flips both axes without reversing channels.
-            rgba.as_chunks_mut::<4>().0.reverse();
-            (frame.width, frame.height)
-        }
         DisplayOrientation::LandscapeRight | DisplayOrientation::LandscapeLeft => {
-            let w = usize::try_from(frame.width).map_err(|_| "width overflow")?;
-            let h = usize::try_from(frame.height).map_err(|_| "height overflow")?;
-            let mut rotated = vec![0; rgba.len()];
-            let (dst, _) = rotated.as_chunks_mut::<4>();
-            for (y, row) in rgba.as_chunks::<4>().0.chunks_exact(w).enumerate() {
-                for (x, pixel) in row.iter().enumerate() {
-                    let (dx, dy) = if orientation == DisplayOrientation::LandscapeRight {
-                        (h - 1 - y, x)
-                    } else {
-                        (y, w - 1 - x)
-                    };
-                    *dst.get_mut(dy * h + dx)
-                        .ok_or("rotated pixel out of bounds")? = *pixel;
-                }
-            }
-            rgba = rotated;
-            (frame.height, frame.width)
+            (view.height, view.width)
         }
+        _ => (view.width, view.height),
     };
     encode_rgba_png(width, height, &rgba)
 }
 
-/// Borrowed-view variant of [`encode_bgra_to_png`].
-///
-/// # Errors
-/// Same as [`encode_bgra_to_png`].
-pub fn encode_bgra_to_png_view(frame: FrameView<'_>) -> Result<Vec<u8>, String> {
-    let rgba = tight_rgba_rows_view(frame)?;
-    encode_rgba_png(frame.width, frame.height, &rgba)
+fn oriented_rgba(
+    frame: FrameView<'_>,
+    orientation: DisplayOrientation,
+) -> Result<Cow<'_, [u8]>, String> {
+    if orientation == DisplayOrientation::Portrait {
+        return tight_rows(frame, true);
+    }
+    validate_raw_frame(frame)?;
+    let w = usize::try_from(frame.width).map_err(|_| "width overflow")?;
+    let h = usize::try_from(frame.height).map_err(|_| "height overflow")?;
+    let stride = usize::try_from(frame.bytes_per_row).map_err(|_| "stride overflow")?;
+    let mut rgba = vec![0; w * h * 4];
+    let (dst, _) = rgba.as_chunks_mut::<4>();
+    for (y, row) in frame.pixels.chunks_exact(stride).take(h).enumerate() {
+        for (x, &pixel) in row.as_chunks::<4>().0.iter().take(w).enumerate() {
+            let offset = match orientation {
+                DisplayOrientation::LandscapeRight => x * h + h - 1 - y,
+                DisplayOrientation::LandscapeLeft => (w - 1 - x) * h + y,
+                DisplayOrientation::PortraitUpsideDown => w * h - 1 - (y * w + x),
+                DisplayOrientation::Portrait => y * w + x,
+            };
+            let [blue, green, red, alpha] = pixel;
+            *dst.get_mut(offset).ok_or("invalid rotated pixel")? =
+                if frame.pixel_format == XSIM_FRAME_BGRA {
+                    [red, green, blue, alpha]
+                } else {
+                    pixel
+                };
+        }
+    }
+    Ok(Cow::Owned(rgba))
+}
+
+fn tight_rows(frame: FrameView<'_>, rgba: bool) -> Result<Cow<'_, [u8]>, String> {
+    if frame.width.checked_mul(4) == Some(frame.bytes_per_row)
+        && (frame.pixel_format == XSIM_FRAME_RGBA) == rgba
+    {
+        validate_raw_frame(frame)?;
+        let len = usize::try_from(frame.bytes_per_row).map_err(|_| "stride overflow")?
+            * usize::try_from(frame.height).map_err(|_| "height overflow")?;
+        return Ok(Cow::Borrowed(
+            frame.pixels.get(..len).ok_or("truncated pixels")?,
+        ));
+    }
+    convert_pixel_rows(frame, rgba).map(Cow::Owned)
 }
 
 fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
@@ -204,18 +205,10 @@ pub fn encode_bgra_to_jpeg_view(
     frame: FrameView<'_>,
     _ffmpeg_bin: &Path,
 ) -> Result<Vec<u8>, String> {
-    let tight = tight_native_rows_view(frame)?;
-    let is_rgba = frame.pixel_format == XSIM_FRAME_RGBA;
-    if let Ok(turbo) = encode_with_libjpeg8(
-        &tight,
-        frame.width,
-        frame.height,
-        is_rgba,
-        DEFAULT_JPEG_QUALITY,
-    ) {
+    if let Ok(turbo) = encode_strided(frame, DEFAULT_JPEG_QUALITY) {
         return Ok(turbo);
     }
-    encode_baseline_jpeg_view(frame, &tight)
+    encode_bgra_to_jpeg_pure_view(frame)
 }
 
 /// Encode one raw framebuffer using strictly the pure-Rust baseline `JPEG` encoder.
@@ -231,7 +224,7 @@ pub fn encode_bgra_to_jpeg_pure(frame: &RawFrame) -> Result<Vec<u8>, String> {
 /// # Errors
 /// Same as [`encode_bgra_to_jpeg_pure`].
 pub fn encode_bgra_to_jpeg_pure_view(frame: FrameView<'_>) -> Result<Vec<u8>, String> {
-    let tight = tight_native_rows_view(frame)?;
+    let tight = tight_rows(frame, frame.pixel_format == XSIM_FRAME_RGBA)?;
     encode_baseline_jpeg_view(frame, &tight)
 }
 
@@ -354,6 +347,17 @@ impl H264StreamEncoder {
         frame: FrameView<'_>,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        self.encode_into(frame, force_idr, &mut out)?;
+        Ok(out)
+    }
+
+    pub(crate) fn encode_into(
+        &mut self,
+        frame: FrameView<'_>,
+        force_idr: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
         let needs_restart = self
             .session
             .as_ref()
@@ -380,7 +384,7 @@ impl H264StreamEncoder {
         let annexb = active
             .codec
             .encode_annexb_view(frame, force_idr || first_frame)?;
-        annexb_to_avcc(&annexb)
+        annexb_to_avcc_into(&annexb, out)
     }
 }
 
@@ -389,35 +393,31 @@ impl H264StreamEncoder {
 /// # Errors
 /// Returns an error if no NAL units are present or a NAL exceeds `u32::MAX` bytes.
 pub fn annexb_to_avcc(annexb: &[u8]) -> Result<Vec<u8>, String> {
-    let mut positions = Vec::new();
-    let mut idx = 0_usize;
-    while let Some((start, sc_len)) = find_start_code(annexb, idx) {
-        positions.push((start, start.saturating_add(sc_len)));
-        idx = start.saturating_add(sc_len);
-    }
-    if positions.is_empty() {
-        return Err("h264 bitstream contained no Annex B start codes".to_owned());
-    }
-    let mut out = Vec::with_capacity(annexb.len().saturating_add(16));
-    for (pos_idx, &(_sc_start, nal_start)) in positions.iter().enumerate() {
-        let nal_end = positions
-            .get(pos_idx.saturating_add(1))
-            .map_or(annexb.len(), |&(next_start, _)| next_start);
-        let Some(nal) = annexb.get(nal_start..nal_end) else {
-            continue;
-        };
-        if nal.is_empty() {
-            continue;
+    let mut out = Vec::new();
+    annexb_to_avcc_into(annexb, &mut out)?;
+    Ok(out)
+}
+
+fn annexb_to_avcc_into(annexb: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    out.clear();
+    let (start, len) =
+        find_start_code(annexb, 0).ok_or("h264 bitstream contained no Annex B start codes")?;
+    let mut pos = start + len;
+    out.reserve(annexb.len().saturating_add(16));
+    while pos < annexb.len() {
+        let (end, prefix) = find_start_code(annexb, pos).unwrap_or((annexb.len(), 0));
+        let nal = annexb.get(pos..end).ok_or("invalid NAL bounds")?;
+        if !nal.is_empty() {
+            let length = u32::try_from(nal.len()).map_err(|_| "NAL unit length exceeds u32")?;
+            out.extend_from_slice(&length.to_be_bytes());
+            out.extend_from_slice(nal);
         }
-        let nal_len =
-            u32::try_from(nal.len()).map_err(|_| "NAL unit length exceeds u32".to_owned())?;
-        out.extend_from_slice(&nal_len.to_be_bytes());
-        out.extend_from_slice(nal);
+        pos = end + prefix;
     }
     if out.is_empty() {
         return Err("h264 bitstream contained only empty NAL units".to_owned());
     }
-    Ok(out)
+    Ok(())
 }
 
 fn find_start_code(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
@@ -540,5 +540,65 @@ mod tests {
 
         // VA-API probe either reports an active H.264 encode profile or a truthful error.
         let _va = probe_vaapi_status();
+    }
+
+    #[test]
+    fn avcc_reuses_storage_and_skips_empty_nals() {
+        let mut out = Vec::with_capacity(1024);
+        let ptr = out.as_ptr();
+        let mixed = [0, 0, 1, 0, 0, 0, 1, 0x65, 0x24, 0, 0, 1];
+        for _ in 0..2 {
+            annexb_to_avcc_into(&mixed, &mut out).unwrap();
+            assert_eq!(out, [0, 0, 0, 2, 0x65, 0x24]);
+            assert_eq!(out.as_ptr(), ptr);
+        }
+        for invalid in [b"".as_slice(), &[0, 0, 1], &[1, 2, 3]] {
+            assert!(annexb_to_avcc_into(invalid, &mut out).is_err());
+            assert_eq!(out, [] as [u8; 0]);
+        }
+    }
+
+    #[test]
+    fn padded_rows_rotate_and_swizzle_in_one_pass() {
+        let mut frame = sample_frame(2, 3);
+        frame.bytes_per_row = 9;
+        frame.pixels = Arc::from([
+            1, 9, 7, 8, 2, 9, 7, 8, 0, 3, 9, 7, 8, 4, 9, 7, 8, 0, 5, 9, 7, 8, 6, 9, 7, 8, 0,
+        ]);
+        for (angle, order) in [
+            (DisplayOrientation::Portrait, [1, 2, 3, 4, 5, 6]),
+            (DisplayOrientation::LandscapeRight, [5, 3, 1, 6, 4, 2]),
+            (DisplayOrientation::PortraitUpsideDown, [6, 5, 4, 3, 2, 1]),
+            (DisplayOrientation::LandscapeLeft, [2, 4, 6, 1, 3, 5]),
+        ] {
+            let bytes = oriented_rgba(frame.as_view(), angle).unwrap();
+            assert_eq!(bytes.as_chunks::<4>().0, order.map(|blue| [7, 9, blue, 8]));
+        }
+        let tight = tight_native_rows(&frame).unwrap();
+        frame.bytes_per_row = 8;
+        frame.pixels = Arc::from(tight);
+        assert!(matches!(
+            tight_rows(frame.as_view(), false),
+            Ok(Cow::Borrowed(_))
+        ));
+    }
+
+    #[test]
+    fn jpeg_scanlines_skip_padding_without_changing_output() {
+        let mut padded = sample_frame(16, 16);
+        for (n, row) in Arc::make_mut(&mut padded.pixels)
+            .as_chunks_mut::<80>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            row[..64].fill(u8::try_from(n * 12).unwrap());
+            row[64..].fill(255);
+        }
+        let mut tight = padded.clone();
+        tight.pixels = Arc::from(tight_native_rows(&padded).unwrap());
+        tight.bytes_per_row = 64;
+        let encode = |frame: &RawFrame| encode_bgra_to_jpeg(frame, Path::new("unused")).unwrap();
+        assert_eq!(encode(&padded), encode(&tight));
     }
 }

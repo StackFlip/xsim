@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 
 use crate::audio::AudioServer;
 use crate::config::SimctlControlConfig;
-use crate::encode::encode_bgra_to_png_oriented;
 use crate::frame_store::{DisplayOrientation, FrameStore};
 use crate::http::SwipeTiming;
 use crate::hub::{SelfHubDescriptor, discover_fleet_devices};
@@ -158,12 +157,11 @@ fn tool_serve_health(ctx: &McpDispatchCtx<'_>, args: &Value) -> Result<Value, St
 
 fn tool_screenshot(ctx: &McpDispatchCtx<'_>, args: &Value) -> Result<Value, String> {
     let display_id = parse_opt_u32(args, "display_id")?.unwrap_or(0);
-    let frame = ctx
+    let screenshot = ctx
         .store
-        .latest_for_display(display_id)
-        .ok_or_else(|| format!("no frame ingested for display_id {display_id}"))?;
-    let png_bytes = encode_bgra_to_png_oriented(&frame, ctx.store.orientation())?;
-    let b64 = base64_encode(&png_bytes);
+        .screenshot_png(display_id, false)
+        .ok_or_else(|| format!("no frame ingested for display_id {display_id}"))??;
+    let b64 = base64_encode(&screenshot.bytes);
     Ok(json!([{
         "type": "image",
         "data": b64,

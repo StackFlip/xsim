@@ -1,10 +1,15 @@
 //! Runtime `dlopen` `libjpeg-turbo` (`libjpeg.so.8`) encoder bindings.
 
+use super::{load_sym, validate_raw_frame};
+use crate::frame_store::FrameView;
+use crate::ingest::{XSIM_FRAME_BGRA, XSIM_FRAME_RGBA};
 use std::ffi::{c_int, c_ulong, c_void};
 use std::ptr;
+use std::sync::OnceLock;
 
 use libloading::Library;
 
+const MAX_DIMENSION: u32 = 65_500;
 const JPEG_LIB_VERSION_80: c_int = 80;
 const JCS_EXT_RGBA: u32 = 12;
 const JCS_EXT_BGRA: u32 = 13;
@@ -31,6 +36,7 @@ struct JpegSyms {
     write_scanlines: WriteScanlinesFn,
     finish_compress: FinishCompressFn,
     destroy_compress: DestroyCompressFn,
+    _lib: Library,
 }
 
 /// Compress tight 4-bpp `BGRA`/`RGBA` pixels using `libjpeg.so.8` (`JCS_EXT_BGRA`/`RGBA`).
@@ -44,26 +50,39 @@ pub fn encode_with_libjpeg8(
     is_rgba: bool,
     quality: i32,
 ) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 {
-        return Err("jpeg dimensions must be non-zero".to_owned());
-    }
-    let expected = usize::try_from(width)
-        .ok()
-        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| "jpeg size overflow".to_owned())?;
-    if tight_pixels.len() < expected {
-        return Err("tight jpeg pixel buffer truncated".to_owned());
-    }
+    encode_strided(
+        FrameView {
+            seq: 0,
+            width,
+            height,
+            bytes_per_row: width.checked_mul(4).ok_or("jpeg stride overflow")?,
+            pixel_format: if is_rgba {
+                XSIM_FRAME_RGBA
+            } else {
+                XSIM_FRAME_BGRA
+            },
+            transport: crate::frame_store::FrameTransport::Inline,
+            received_at: std::time::Instant::now(),
+            pixels: tight_pixels,
+        },
+        quality,
+    )
+}
 
-    // SAFETY: Standard system `libjpeg.so.8` `dlopen` lookup by SONAME.
-    let lib = unsafe { Library::new("libjpeg.so.8") }
-        .map_err(|e| format!("libjpeg.so.8 unavailable: {e}"))?;
-    let syms = load_jpeg_syms(&lib)?;
-
-    // Heap-allocate 8-byte aligned buffers for `jpeg_compress_struct` (584B) & `jpeg_error_mgr` (168B).
-    let mut cinfo_words = vec![0_u64; CINFO_SIZE_80.div_ceil(8)];
-    let mut jerr_words = vec![0_u64; JERR_SIZE_80.div_ceil(8)];
+pub(crate) fn encode_strided(frame: FrameView<'_>, quality: i32) -> Result<Vec<u8>, String> {
+    static JPEG: OnceLock<Result<JpegSyms, String>> = OnceLock::new();
+    validate_raw_frame(frame)?;
+    // Reject dimensions beyond JPEG_MAX_DIMENSION before libjpeg's fatal error handler.
+    if frame.width > MAX_DIMENSION || frame.height > MAX_DIMENSION {
+        return Err("jpeg dimensions too large".to_owned());
+    }
+    let syms = JPEG
+        .get_or_init(load_jpeg_syms)
+        .as_ref()
+        .map_err(Clone::clone)?;
+    // Fixed-size stack storage keeps each concurrent compressor independent.
+    let mut cinfo_words = [0_u64; CINFO_SIZE_80.div_ceil(8)];
+    let mut jerr_words = [0_u64; JERR_SIZE_80.div_ceil(8)];
     let cinfo_ptr = cinfo_words.as_mut_ptr().cast::<c_void>();
     let jerr_ptr = jerr_words.as_mut_ptr().cast::<c_void>();
 
@@ -74,41 +93,40 @@ pub fn encode_with_libjpeg8(
     // SAFETY: `cinfo_words` is `584` bytes (`CINFO_SIZE_80`), matching `JPEG_LIB_VERSION == 80`.
     unsafe { (syms.create_compress)(cinfo_ptr, JPEG_LIB_VERSION_80, CINFO_SIZE_80) };
 
-    let res = run_jpeg_compress(
-        &syms,
-        cinfo_ptr,
-        &mut cinfo_words,
-        tight_pixels,
-        width,
-        height,
-        is_rgba,
-        quality,
-    );
-    // SAFETY: Always destroy `cinfo` before dropping `cinfo_words`, `jerr_words`, and `lib`.
-    unsafe { (syms.destroy_compress)(cinfo_ptr) };
-    res
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "keeps C FFI state local inside helper below 70-line limit"
-)]
-fn run_jpeg_compress(
-    syms: &JpegSyms,
-    cinfo_ptr: *mut c_void,
-    cinfo_words: &mut [u64],
-    tight_pixels: &[u8],
-    width: u32,
-    height: u32,
-    is_rgba: bool,
-    quality: i32,
-) -> Result<Vec<u8>, String> {
     let mut out_ptr: *mut u8 = ptr::null_mut();
     let mut out_size: c_ulong = 0;
-    // SAFETY: `jpeg_mem_dest` configures heap output managed by `libjpeg`, freed via `libc::free`.
+    // SAFETY: Output locations live through compression and destruction.
     unsafe { (syms.mem_dest)(cinfo_ptr, &raw mut out_ptr, &raw mut out_size) };
+    // SAFETY: Compressor and destination are initialized for the validated frame.
+    let result = unsafe { run_jpeg_compress(syms, cinfo_ptr, frame, quality) };
+    // SAFETY: Compressor is initialized and both control buffers are still alive.
+    unsafe { (syms.destroy_compress)(cinfo_ptr) };
+    // SAFETY: Successful completion gives a live malloc buffer and its length.
+    let bytes = result.and_then(|()| unsafe { copy_jpeg_buf(out_ptr, out_size) });
+    // SAFETY: jpeg_mem_dest returns malloc storage or null, released exactly once.
+    unsafe { libc::free(out_ptr.cast::<c_void>()) };
+    bytes
+}
 
-    write_jpeg_geom(cinfo_words, width, height, is_rgba)?;
+/// # Safety
+/// The compressor must be live, initialized with these symbols and a memory
+/// destination, and the input geometry and stride must have been validated.
+unsafe fn run_jpeg_compress(
+    syms: &JpegSyms,
+    cinfo_ptr: *mut c_void,
+    frame: FrameView<'_>,
+    quality: i32,
+) -> Result<(), String> {
+    let space = if frame.pixel_format == XSIM_FRAME_RGBA {
+        JCS_EXT_RGBA
+    } else {
+        JCS_EXT_BGRA
+    };
+    // SAFETY: libjpeg8's four contiguous u32 geometry fields start at byte 48
+    // in the aligned 584-byte compressor. Use the original pointer throughout.
+    let geometry = unsafe { cinfo_ptr.byte_add(48) }.cast::<[u32; 4]>();
+    // SAFETY: The fields are aligned and entirely within the live compressor.
+    unsafe { geometry.write([frame.width, frame.height, 4, space]) };
     // SAFETY: `cinfo` geometry fields (`48..64`) were populated above.
     unsafe { (syms.set_defaults)(cinfo_ptr) };
     // SAFETY: `quality` is clamped to `1..=100` with `force_baseline = TRUE`.
@@ -116,49 +134,9 @@ fn run_jpeg_compress(
     // SAFETY: `write_all_tables = TRUE`.
     unsafe { (syms.start_compress)(cinfo_ptr, 1) };
 
-    write_jpeg_rows(syms, cinfo_ptr, tight_pixels, width, height)?;
-
-    // SAFETY: All `height` scanlines have been submitted.
-    unsafe { (syms.finish_compress)(cinfo_ptr) };
-    copy_and_free_jpeg_buf(out_ptr, out_size)
-}
-
-fn write_jpeg_geom(
-    cinfo_words: &mut [u64],
-    width: u32,
-    height: u32,
-    is_rgba: bool,
-) -> Result<(), String> {
-    let color_space = if is_rgba { JCS_EXT_RGBA } else { JCS_EXT_BGRA };
-    // Verify verified `jpeg_compress_struct` offsets (`48: width, 52: height, 56: components, 60: color_space`).
-    let w6 = cinfo_words
-        .get_mut(6)
-        .ok_or_else(|| "cinfo word 6 out of range".to_owned())?;
-    *w6 = u64::from(width) | (u64::from(height) << 32);
-    let w7 = cinfo_words
-        .get_mut(7)
-        .ok_or_else(|| "cinfo word 7 out of range".to_owned())?;
-    *w7 = 4_u64 | (u64::from(color_space) << 32);
-    Ok(())
-}
-
-fn write_jpeg_rows(
-    syms: &JpegSyms,
-    cinfo_ptr: *mut c_void,
-    tight_pixels: &[u8],
-    width: u32,
-    height: u32,
-) -> Result<(), String> {
-    let row_bytes = usize::try_from(width)
-        .ok()
-        .and_then(|w| w.checked_mul(4))
-        .ok_or_else(|| "row byte overflow".to_owned())?;
-    let h_usize = usize::try_from(height).map_err(|_| "height overflow".to_owned())?;
-    for y in 0..h_usize {
-        let start = y.saturating_mul(row_bytes);
-        let row = tight_pixels
-            .get(start..start.saturating_add(row_bytes))
-            .ok_or_else(|| "jpeg scanline out of bounds".to_owned())?;
+    let stride = usize::try_from(frame.bytes_per_row).map_err(|_| "stride overflow")?;
+    let height = usize::try_from(frame.height).map_err(|_| "height overflow")?;
+    for (y, row) in frame.pixels.chunks_exact(stride).take(height).enumerate() {
         let row_ptr = row.as_ptr();
         // SAFETY: `row` holds `width * 4` bytes and pointer array of length 1 stays valid during call.
         let written = unsafe { (syms.write_scanlines)(cinfo_ptr, &raw const row_ptr, 1) };
@@ -168,43 +146,46 @@ fn write_jpeg_rows(
             ));
         }
     }
+    // SAFETY: All validated scanlines have been submitted.
+    unsafe { (syms.finish_compress)(cinfo_ptr) };
     Ok(())
 }
 
-fn copy_and_free_jpeg_buf(out_ptr: *mut u8, out_size: c_ulong) -> Result<Vec<u8>, String> {
+/// # Safety
+/// A non-null pointer must reference at least `out_size` initialized bytes.
+unsafe fn copy_jpeg_buf(out_ptr: *mut u8, out_size: c_ulong) -> Result<Vec<u8>, String> {
     if out_ptr.is_null() || out_size == 0 {
         return Err("libjpeg produced empty output".to_owned());
     }
     let len = usize::try_from(out_size).map_err(|_| "jpeg output size overflow".to_owned())?;
     // SAFETY: `libjpeg` guarantees `out_ptr` points to `len` valid bytes allocated by `malloc`.
     let slice = unsafe { std::slice::from_raw_parts(out_ptr, len) };
-    let vec = slice.to_vec();
-    // SAFETY: `jpeg_mem_dest` buffer was allocated by libc `malloc` and is freed once after copy.
-    unsafe { libc::free(out_ptr.cast::<c_void>()) };
-    Ok(vec)
+    Ok(slice.to_vec())
 }
 
-fn load_jpeg_syms(lib: &Library) -> Result<JpegSyms, String> {
+fn load_jpeg_syms() -> Result<JpegSyms, String> {
+    // SAFETY: Standard system libjpeg-turbo lookup by SONAME.
+    let lib = unsafe { Library::new("libjpeg.so.8") }
+        .map_err(|e| format!("libjpeg.so.8 unavailable: {e}"))?;
     Ok(JpegSyms {
-        std_error: load_sym(lib, b"jpeg_std_error\0")?,
-        create_compress: load_sym(lib, b"jpeg_CreateCompress\0")?,
-        mem_dest: load_sym(lib, b"jpeg_mem_dest\0")?,
-        set_defaults: load_sym(lib, b"jpeg_set_defaults\0")?,
-        set_quality: load_sym(lib, b"jpeg_set_quality\0")?,
-        start_compress: load_sym(lib, b"jpeg_start_compress\0")?,
-        write_scanlines: load_sym(lib, b"jpeg_write_scanlines\0")?,
-        finish_compress: load_sym(lib, b"jpeg_finish_compress\0")?,
-        destroy_compress: load_sym(lib, b"jpeg_destroy_compress\0")?,
+        // SAFETY: jpeg_std_error matches the declared libjpeg8 field type and _lib retains it.
+        std_error: unsafe { load_sym(&lib, b"jpeg_std_error\0") }?,
+        // SAFETY: jpeg_CreateCompress matches the declared libjpeg8 field type and _lib retains it.
+        create_compress: unsafe { load_sym(&lib, b"jpeg_CreateCompress\0") }?,
+        // SAFETY: jpeg_mem_dest matches the declared libjpeg8 field type and _lib retains it.
+        mem_dest: unsafe { load_sym(&lib, b"jpeg_mem_dest\0") }?,
+        // SAFETY: jpeg_set_defaults matches the declared libjpeg8 field type and _lib retains it.
+        set_defaults: unsafe { load_sym(&lib, b"jpeg_set_defaults\0") }?,
+        // SAFETY: jpeg_set_quality matches the declared libjpeg8 field type and _lib retains it.
+        set_quality: unsafe { load_sym(&lib, b"jpeg_set_quality\0") }?,
+        // SAFETY: jpeg_start_compress matches the declared libjpeg8 field type and _lib retains it.
+        start_compress: unsafe { load_sym(&lib, b"jpeg_start_compress\0") }?,
+        // SAFETY: jpeg_write_scanlines matches the declared libjpeg8 field type and _lib retains it.
+        write_scanlines: unsafe { load_sym(&lib, b"jpeg_write_scanlines\0") }?,
+        // SAFETY: jpeg_finish_compress matches the declared libjpeg8 field type and _lib retains it.
+        finish_compress: unsafe { load_sym(&lib, b"jpeg_finish_compress\0") }?,
+        // SAFETY: jpeg_destroy_compress matches the declared libjpeg8 field type and _lib retains it.
+        destroy_compress: unsafe { load_sym(&lib, b"jpeg_destroy_compress\0") }?,
+        _lib: lib,
     })
-}
-
-fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
-    // SAFETY: Caller supplies null-terminated `libjpeg` symbol name and matching ABI signature.
-    let sym: libloading::Symbol<'_, T> = unsafe { lib.get(name) }.map_err(|e| {
-        format!(
-            "missing jpeg symbol {:?}: {e}",
-            String::from_utf8_lossy(name)
-        )
-    })?;
-    Ok(*sym)
 }

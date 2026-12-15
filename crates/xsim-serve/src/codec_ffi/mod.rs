@@ -12,6 +12,23 @@ use std::fmt;
 use crate::frame_store::{FrameView, RawFrame};
 use crate::ingest::{XSIM_FRAME_BGRA, XSIM_FRAME_RGBA};
 
+/// Resolve a function pointer without retaining the library borrow.
+///
+/// # Safety
+/// The caller must verify that the named symbol is a valid value of T,
+/// including its exact ABI, parameters and return type. Keep the library
+/// loaded until all copies of the pointer and dependent objects are unused.
+unsafe fn load_sym<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Result<T, String> {
+    // SAFETY: The caller guarantees symbol type validity and library lifetime.
+    let symbol = unsafe { lib.get::<T>(name) }.map_err(|e| {
+        format!(
+            "missing codec symbol {}: {e}",
+            String::from_utf8_lossy(name)
+        )
+    })?;
+    Ok(*symbol)
+}
+
 /// Default `H.264` target frame rate when no display refresh is configured.
 pub const DEFAULT_H264_FPS: u32 = 120;
 
@@ -182,7 +199,7 @@ fn open_single_backend(
 }
 
 /// Planar `I420` buffer emitted by [`frame_to_i420`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct I420Frame {
     pub width: u32,
     pub height: u32,
@@ -198,6 +215,12 @@ pub struct I420Frame {
 /// # Errors
 /// Returns an error if the pixel format or buffer stride/size fails validation.
 pub fn frame_to_i420(frame: FrameView<'_>, min_dim: u32) -> Result<I420Frame, String> {
+    let mut out = I420Frame::default();
+    fill_i420(frame, min_dim, &mut out)?;
+    Ok(out)
+}
+
+fn fill_i420(frame: FrameView<'_>, min_dim: u32, out: &mut I420Frame) -> Result<(), String> {
     validate_raw_frame(frame)?;
     let enc_w = even_up(frame.width.max(min_dim));
     let enc_h = even_up(frame.height.max(min_dim));
@@ -207,9 +230,17 @@ pub fn frame_to_i420(frame: FrameView<'_>, min_dim: u32) -> Result<I420Frame, St
     );
     let cw = width / 2;
     let ch = height / 2;
-    let mut y_plane = vec![0_u8; width.saturating_mul(height)];
-    let mut u_plane = vec![128_u8; cw.saturating_mul(ch)];
-    let mut v_plane = vec![128_u8; cw.saturating_mul(ch)];
+    out.width = enc_w;
+    out.height = enc_h;
+    let I420Frame {
+        y_plane,
+        u_plane,
+        v_plane,
+        ..
+    } = out;
+    y_plane.resize(width.saturating_mul(height), 0);
+    u_plane.resize(cw.saturating_mul(ch), 128);
+    v_plane.resize(cw.saturating_mul(ch), 128);
 
     let is_rgba = frame.pixel_format == XSIM_FRAME_RGBA;
     let src_w = usize::try_from(frame.width).unwrap_or(1);
@@ -235,13 +266,7 @@ pub fn frame_to_i420(frame: FrameView<'_>, min_dim: u32) -> Result<I420Frame, St
             }
         }
     }
-    Ok(I420Frame {
-        width: enc_w,
-        height: enc_h,
-        y_plane,
-        u_plane,
-        v_plane,
-    })
+    Ok(())
 }
 
 /// Convert `RawFrame` (`BGRA` or `RGBA`) to semi-planar `NV12` (`Y` + interleaved `UV`).
@@ -253,13 +278,26 @@ pub fn frame_to_nv12(
     enc_w: u32,
     enc_h: u32,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut y = Vec::new();
+    let mut uv = Vec::new();
+    fill_nv12(frame, enc_w, enc_h, &mut y, &mut uv)?;
+    Ok((y, uv))
+}
+
+fn fill_nv12(
+    frame: FrameView<'_>,
+    enc_w: u32,
+    enc_h: u32,
+    y_plane: &mut Vec<u8>,
+    uv_plane: &mut Vec<u8>,
+) -> Result<(), String> {
     validate_raw_frame(frame)?;
     let (width, height) = (
         usize::try_from(enc_w).unwrap_or(0),
         usize::try_from(enc_h).unwrap_or(0),
     );
-    let mut y_plane = vec![0_u8; width.saturating_mul(height)];
-    let mut uv_plane = vec![128_u8; width.saturating_mul(height / 2)];
+    y_plane.resize(width.saturating_mul(height), 0);
+    uv_plane.resize(width.saturating_mul(height / 2), 128);
     let is_rgba = frame.pixel_format == XSIM_FRAME_RGBA;
     let src_w = usize::try_from(frame.width).unwrap_or(1);
     let src_h = usize::try_from(frame.height).unwrap_or(1);
@@ -284,7 +322,7 @@ pub fn frame_to_nv12(
             }
         }
     }
-    Ok((y_plane, uv_plane))
+    Ok(())
 }
 
 /// Validate raw framebuffer geometry and pixel format before FFI copy.
@@ -361,4 +399,47 @@ fn rgb_to_u(r: i32, g: i32, b: i32) -> u8 {
 fn rgb_to_v(r: i32, g: i32, b: i32) -> u8 {
     let val = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
     u8::try_from(val.clamp(0, 255)).unwrap_or(128)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame_store::FrameTransport;
+    use std::time::Instant;
+
+    #[test]
+    fn reused_planes_overwrite_padded_edges_and_keep_their_allocations() {
+        let mut view = FrameView {
+            seq: 1,
+            width: 3,
+            height: 3,
+            bytes_per_row: 16,
+            pixel_format: XSIM_FRAME_BGRA,
+            transport: FrameTransport::Inline,
+            received_at: Instant::now(),
+            pixels: &[0; 48],
+        };
+        let mut planar = frame_to_i420(view, 4).unwrap();
+        let (mut y, mut uv) = frame_to_nv12(view, 4, 4).unwrap();
+        let pointers = |planes: &I420Frame, y: &[u8], uv: &[u8]| {
+            [
+                planes.y_plane.as_ptr(),
+                planes.u_plane.as_ptr(),
+                planes.v_plane.as_ptr(),
+                y.as_ptr(),
+                uv.as_ptr(),
+            ]
+        };
+        let before = pointers(&planar, &y, &uv);
+        let red = [0, 0, 255, 255].repeat(12);
+        view.pixels = &red;
+        fill_i420(view, 4, &mut planar).unwrap();
+        fill_nv12(view, 4, 4, &mut y, &mut uv).unwrap();
+        assert_eq!(before, pointers(&planar, &y, &uv));
+        assert_eq!(planar.y_plane, y);
+        assert_eq!(y, [rgb_to_y(255, 0, 0); 16]);
+        assert_eq!(planar.u_plane, [rgb_to_u(255, 0, 0); 4]);
+        assert_eq!(planar.v_plane, [rgb_to_v(255, 0, 0); 4]);
+        assert_eq!(uv, [rgb_to_u(255, 0, 0), rgb_to_v(255, 0, 0)].repeat(4));
+    }
 }

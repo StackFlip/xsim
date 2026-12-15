@@ -312,33 +312,32 @@ impl A11yHub {
             deadline: start + CAPTURE_TIMEOUT,
             sequence: &self.sequence,
         };
-        let (hello, mut reply) = capture.foreground()?;
-        capture.append_web_nodes(&mut reply);
+        let (hello, reply) = capture.foreground()?;
         let (width, height, scale) = dimensions(frame_store, &reply)?;
-        let nodes = reply
-            .nodes
-            .iter()
-            .map(|n| Node {
-                role: n.role.clone(),
-                label: n.label.clone(),
-                value: n.value.clone(),
-                identifier: n.identifier.clone(),
-                hint: n.hint.clone(),
-                enabled: n.enabled,
-                traits: n.traits,
-                rect: remap_letterbox(n.rect, &reply, width, height, scale),
-            })
-            .filter(|n| n.rect.w > 0.0 && n.rect.h > 0.0)
-            .enumerate()
-            .map(|(i, n)| n.to_json(i + 1, scale))
-            .collect::<Vec<_>>();
-        Ok(json!({
+        let mut nodes = Vec::with_capacity(reply.nodes.len());
+        let mut emit = |node: &Node, rect: Rect| {
+            let rect = remap_letterbox(rect, &reply, width, height, scale);
+            if rect.w > 0.0 && rect.h > 0.0 {
+                nodes.push(node.to_json(nodes.len() + 1, scale, rect));
+            }
+        };
+        for node in &reply.nodes {
+            emit(node, node.rect);
+        }
+        capture.visit_web_nodes(&reply.webviews, emit);
+        let mut snapshot = json!({
             "schema":"xsim-a11y-snapshot-v1", "source":"live_a11y", "device_udid":device_udid,
             "screen_width_px":width, "screen_height_px":height, "scale":scale,
-            "nodes":nodes, "capture_ms":start.elapsed().as_millis(),
+            "capture_ms":start.elapsed().as_millis(),
             "pid":hello.pid, "bundle_id":hello.bundle_id, "process":hello.process,
             "locked":reply.locked, "cover_sheet":reply.cover_sheet,
-        }))
+        });
+        // Move the array into the object without serializing its strings twice.
+        snapshot
+            .as_object_mut()
+            .ok_or("invalid snapshot object")?
+            .insert("nodes".to_owned(), Value::Array(nodes));
+        Ok(snapshot)
     }
 }
 
@@ -415,40 +414,34 @@ impl<'a> Capture<'a> {
         Ok((app.0, reply))
     }
 
-    fn append_web_nodes(&self, reply: &mut Reply) {
-        let mut extra = Vec::new();
-        for view in &reply.webviews {
-            self.append_view_web_nodes(view, &mut extra);
-        }
-        reply.nodes.extend(extra);
-    }
-
-    fn append_view_web_nodes(&self, view: &WebView, out: &mut Vec<Node>) {
-        let exact = self
+    fn visit_web_nodes(&self, views: &[WebView], mut emit: impl FnMut(&Node, Rect)) {
+        // Guests are newest first. Preserve that order for fallback views
+        // and use only the newest connection for a given PID.
+        let mut seen = std::collections::BTreeSet::new();
+        let web = self
             .guests
             .iter()
             .copied()
-            .find(|(h, _)| h.kind == Kind::WebContent && h.pid == view.web_pid);
-        let fallback;
-        let web_clients: &[Guest<'a>] = if let Some(ref guest) = exact {
-            std::slice::from_ref(guest)
-        } else {
-            fallback = self
-                .guests
-                .iter()
-                .copied()
-                .filter(|(h, _)| h.kind == Kind::WebContent)
-                .collect::<Vec<_>>();
-            &fallback
-        };
-        for &web in web_clients {
-            let Ok(content) = self.query(web, &[]) else {
-                continue;
-            };
-            for mut node in content.nodes {
-                if let Some(clipped) = node.rect.intersection(view.rect) {
-                    node.rect = clipped;
-                    out.push(node);
+            .filter(|(h, _)| h.kind == Kind::WebContent && seen.insert(h.pid))
+            .collect::<Vec<_>>();
+        let mut replies = BTreeMap::new();
+        for view in views {
+            let exact = seen.contains(&view.web_pid);
+            for &guest in &web {
+                let pid = guest.0.pid;
+                if exact && pid != view.web_pid {
+                    continue;
+                }
+                // Remember failures too, only for this snapshot's shared deadline.
+                let nodes = replies.entry(pid).or_insert_with(|| {
+                    self.query(guest, &[])
+                        .map_or_else(|_| Vec::new(), |reply| reply.nodes)
+                });
+                for (node, rect) in nodes
+                    .iter()
+                    .filter_map(|node| node.rect.intersection(view.rect).map(|rect| (node, rect)))
+                {
+                    emit(node, rect);
                 }
             }
         }
@@ -517,7 +510,7 @@ impl Node {
             || (self.rect.y >= 0.0 && self.rect.y + self.rect.h <= STATUS_BAR_BOTTOM_PT)
     }
 
-    fn to_json(&self, index: usize, scale: f64) -> Value {
+    fn to_json(&self, index: usize, scale: f64, rect: Rect) -> Value {
         let role = if self.traits & TEXT_FIELD_TRAIT != 0 {
             "textfield"
         } else if matches!(self.role.as_str(), "" | "unknown" | "element") {
@@ -545,7 +538,7 @@ impl Node {
                     | "tab"
                     | "menuitem"
             );
-        let Rect { x, y, w, h } = self.rect;
+        let Rect { x, y, w, h } = rect;
         json!({
             "ref_id":format!("@e{index}"), "role":role, "label":self.label.as_deref().unwrap_or(""),
             "value":self.value, "identifier":self.identifier, "hint":self.hint,

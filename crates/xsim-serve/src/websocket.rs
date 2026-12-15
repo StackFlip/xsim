@@ -1,6 +1,7 @@
 //! Pure-Rust `RFC 6455` WebSocket handshake and frame codec for `/ws`.
 
-use std::io::{self, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
+use std::time::{Duration, Instant};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -27,7 +28,7 @@ impl WsOpcode {
             0x9 => Ok(Self::Ping),
             0xA => Ok(Self::Pong),
             other => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+                ErrorKind::InvalidData,
                 format!("unsupported websocket opcode 0x{other:x}"),
             )),
         }
@@ -52,11 +53,51 @@ pub fn compute_ws_accept(client_key: &str) -> String {
     base64_encode(&digest)
 }
 
+const PARTIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Idle timeouts are recoverable between frames. Once a byte is consumed,
+/// retry transient timeouts inside `read_exact` so its offset stays intact.
+/// A stalled partial frame is fatal to the connection.
+struct FrameReader<'a> {
+    source: &'a mut dyn Read,
+    deadline: Option<Instant>,
+}
+
+impl Read for FrameReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "partial WebSocket frame timeout",
+            ));
+        }
+        match self.source.read(buf) {
+            Ok(n) => {
+                if n > 0 && self.deadline.is_none() {
+                    self.deadline = Some(Instant::now() + PARTIAL_FRAME_TIMEOUT);
+                }
+                Ok(n)
+            }
+            Err(e)
+                if self.deadline.is_some()
+                    && matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+            {
+                Err(ErrorKind::Interrupted.into())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// Read one `RFC 6455` WebSocket frame, validating mask and payload cap.
 ///
 /// # Errors
 /// Returns `io::Error` on truncated read, malformed mask, or oversized payload.
 pub fn read_ws_frame(reader: &mut dyn Read, max_payload: usize) -> io::Result<WsFrame> {
+    let reader = &mut FrameReader {
+        source: reader,
+        deadline: None,
+    };
     let mut head = [0_u8; 2];
     reader.read_exact(&mut head)?;
     let [b0, b1] = head;
@@ -68,7 +109,7 @@ pub fn read_ws_frame(reader: &mut dyn Read, max_payload: usize) -> io::Result<Ws
     let payload_len = read_payload_len(reader, len_code)?;
     if payload_len > max_payload {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+            ErrorKind::InvalidData,
             format!("ws payload {payload_len} exceeds max {max_payload}"),
         ));
     }
@@ -103,7 +144,7 @@ fn read_payload_len(reader: &mut dyn Read, len_code: u8) -> io::Result<usize> {
             reader.read_exact(&mut ext)?;
             let len64 = u64::from_be_bytes(ext);
             usize::try_from(len64)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ws frame length overflow"))
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "ws frame length overflow"))
         }
     }
 }
@@ -120,23 +161,27 @@ fn apply_mask(payload: &mut [u8], mask_key: [u8; 4]) {
 /// # Errors
 /// Returns `io::Error` if socket writing fails.
 pub fn write_ws_frame(writer: &mut dyn Write, opcode: WsOpcode, payload: &[u8]) -> io::Result<()> {
-    let mut header = Vec::with_capacity(10);
-    header.push(0x80 | (opcode as u8));
-    if payload.len() <= 125 {
-        let small = u8::try_from(payload.len()).unwrap_or(125);
-        header.push(small);
-    } else if let Ok(medium) = u16::try_from(payload.len()) {
-        header.push(126);
-        header.extend_from_slice(&medium.to_be_bytes());
-    } else {
-        let large = u64::try_from(payload.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ws frame too large"))?;
-        header.push(127);
-        header.extend_from_slice(&large.to_be_bytes());
-    }
-    writer.write_all(&header)?;
+    write_ws_header(writer, opcode, payload.len())?;
     writer.write_all(payload)?;
     writer.flush()
+}
+
+pub(crate) fn write_ws_header(
+    writer: &mut dyn Write,
+    opcode: WsOpcode,
+    len: usize,
+) -> io::Result<()> {
+    let first = 0x80 | (opcode as u8);
+    if len <= 125 {
+        return writer.write_all(&[first, u8::try_from(len).unwrap_or(125)]);
+    }
+    if let Ok(medium) = u16::try_from(len) {
+        let [a, b] = medium.to_be_bytes();
+        return writer.write_all(&[first, 126, a, b]);
+    }
+    let large = u64::try_from(len).map_err(|_| ErrorKind::InvalidInput)?;
+    writer.write_all(&[first, 127])?;
+    writer.write_all(&large.to_be_bytes())
 }
 
 /// Compute `RFC 3174` `SHA-1` digest of `data` (used strictly for `RFC 6455` handshake).
@@ -291,5 +336,46 @@ mod tests {
         }
         let decoded = read_ws_frame(&mut Cursor::new(&masked), 1024).unwrap();
         assert_eq!(decoded.payload, plain);
+    }
+
+    struct InterruptedFrame {
+        bytes: Cursor<Vec<u8>>,
+        pause: bool,
+    }
+
+    impl Read for InterruptedFrame {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.pause = !self.pause;
+            if self.pause {
+                let err = if self.bytes.position().is_multiple_of(2) {
+                    ErrorKind::TimedOut
+                } else {
+                    ErrorKind::WouldBlock
+                };
+                return Err(err.into());
+            }
+            self.bytes.read(&mut buf[..1])
+        }
+    }
+
+    #[test]
+    fn resumes_header_length_mask_and_payload_after_timeouts() {
+        let mut wire = vec![0x82, 0xfe, 0, 126, 1, 2, 3, 4];
+        wire.extend((0..126).map(|i| 0x2a ^ (1 + i % 4)));
+        wire.extend_from_slice(&[0x89, 1, 9]);
+        let mut reader = InterruptedFrame {
+            bytes: Cursor::new(wire),
+            pause: false,
+        };
+        assert_eq!(
+            read_ws_frame(&mut reader, 126).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        let frame = read_ws_frame(&mut reader, 126).unwrap();
+        assert_eq!(frame.payload, vec![42; 126]);
+        assert!(read_ws_frame(&mut reader, 126).is_err());
+        let ping = read_ws_frame(&mut reader, 126).unwrap();
+        assert_eq!(ping.opcode, WsOpcode::Ping);
+        assert_eq!(ping.payload, [9]);
     }
 }

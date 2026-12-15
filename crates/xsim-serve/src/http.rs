@@ -1,13 +1,14 @@
 //! `HTTP/1.1` + `RFC 6455` WebSocket control, screenshot, `MJPEG`, and `AVCC H.264` handlers for `xsim-serve`.
 
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{self, BufRead, BufReader, ErrorKind, IoSlice, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,10 +21,7 @@ use crate::auth::{
     parse_stream_fps, percent_decode,
 };
 use crate::config::SimctlControlConfig;
-use crate::encode::{
-    FramePacer, H264StreamEncoder, encode_bgra_to_jpeg_view, encode_bgra_to_png,
-    encode_bgra_to_png_oriented,
-};
+use crate::encode::{FramePacer, H264StreamEncoder, encode_bgra_to_jpeg_view};
 use crate::frame_store::{DisplayOrientation, FrameStore, FrameView, ShmFrameReader};
 use crate::hub::{HUB_HTML, SelfHubDescriptor, discover_fleet_devices};
 use crate::input::InputForwarder;
@@ -31,8 +29,10 @@ use crate::mcp::{McpDispatchCtx, handle_mcp_http};
 use crate::net_proxy::NetProxyHub;
 use crate::opus_ogg::{OggOpusStreamer, opus_available};
 use crate::web_inspector::{WebInspectorHub, WebTextError};
-use crate::websocket::{WsOpcode, compute_ws_accept, read_ws_frame, write_ws_frame};
-use crate::{FrameHeader, InputEvent, MAX_COORD_BASIS_POINTS, VideoCodec};
+use crate::websocket::{
+    WsOpcode, compute_ws_accept, read_ws_frame, write_ws_frame, write_ws_header,
+};
+use crate::{FRAME_HEADER_LEN, FrameHeader, InputEvent, MAX_COORD_BASIS_POINTS, VideoCodec};
 
 const MAX_HEADER_LINES: usize = 64;
 const MAX_LINE_BYTES: usize = 8192;
@@ -40,7 +40,10 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 const WAIT_TICK: Duration = Duration::from_millis(250);
 
 /// Bidirectional byte stream abstraction unifying `TCP` and `AF_UNIX` listeners.
-pub trait BidirStream: Read + Write + Send + 'static {
+pub trait BidirStream: Read + Write + Send + AsRawFd + std::fmt::Debug + 'static {
+    /// Interrupt pending reads and writes during server shutdown.
+    fn cancel(&self);
+
     /// Clone the underlying OS stream handle for split reader/writer WebSocket threads.
     ///
     /// # Errors
@@ -61,6 +64,10 @@ pub trait BidirStream: Read + Write + Send + 'static {
 }
 
 impl BidirStream for TcpStream {
+    fn cancel(&self) {
+        drop(self.shutdown(Shutdown::Both));
+    }
+
     fn try_clone_box(&self) -> io::Result<Box<dyn BidirStream>> {
         Ok(Box::new(self.try_clone()?))
     }
@@ -75,6 +82,10 @@ impl BidirStream for TcpStream {
 }
 
 impl BidirStream for UnixStream {
+    fn cancel(&self) {
+        drop(self.shutdown(Shutdown::Both));
+    }
+
     fn try_clone_box(&self) -> io::Result<Box<dyn BidirStream>> {
         Ok(Box::new(self.try_clone()?))
     }
@@ -88,9 +99,96 @@ impl BidirStream for UnixStream {
     }
 }
 
+const MAX_HTTP_SESSIONS: usize = 64;
+const MAX_VIDEO_SESSIONS: usize = 8;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(15);
+
+/// Shared across TCP and Unix listeners. Each entry owns a duplicate socket
+/// for shutdown, never a lock held across request handling.
+#[derive(Debug, Default)]
+pub(crate) struct Sessions {
+    sockets: Mutex<BTreeMap<RawFd, Box<dyn BidirStream>>>,
+    drained: Condvar,
+    videos: AtomicUsize,
+}
+
+struct ConnectionPermit {
+    sessions: Arc<Sessions>,
+    fd: RawFd,
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        let mut sockets = self
+            .sessions
+            .sockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        sockets.remove(&self.fd);
+        if sockets.is_empty() {
+            self.sessions.drained.notify_all();
+        }
+    }
+}
+
+struct VideoPermit<'a>(&'a AtomicUsize);
+
+impl Drop for VideoPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Sessions {
+    fn register(
+        self: &Arc<Self>,
+        stream: &dyn BidirStream,
+        shutdown: &AtomicBool,
+    ) -> Option<ConnectionPermit> {
+        let mut sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
+        if sockets.len() >= MAX_HTTP_SESSIONS || shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        let socket = stream.try_clone_box().ok()?;
+        let fd = socket.as_raw_fd();
+        sockets.insert(fd, socket);
+        Some(ConnectionPermit {
+            sessions: Arc::clone(self),
+            fd,
+        })
+    }
+
+    fn video(&self) -> Option<VideoPermit<'_>> {
+        self.videos
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < MAX_VIDEO_SESSIONS).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| VideoPermit(&self.videos))
+    }
+
+    pub(crate) fn cancel(&self) {
+        let sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
+        for socket in sockets.values() {
+            socket.cancel();
+        }
+    }
+
+    pub(crate) fn wait_drained(&self) {
+        let sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(
+            self.drained
+                .wait_while(sockets, |s| !s.is_empty())
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+}
+
 /// Shared service state passed to each accepted HTTP/WebSocket connection worker.
 #[derive(Debug, Clone)]
 pub struct ServeCtx {
+    pub(crate) sessions: Arc<Sessions>,
     pub store: Arc<FrameStore>,
     pub input: Arc<InputForwarder>,
     pub a11y: Option<Arc<A11yHub>>,
@@ -113,8 +211,7 @@ pub fn run_tcp_accept_loop(listener: &TcpListener, ctx: &ServeCtx) {
                     break;
                 }
                 if stream.set_nonblocking(false).is_ok() {
-                    let ctx_c = ctx.clone();
-                    thread::spawn(move || serve_stream(Box::new(stream), &ctx_c));
+                    spawn_connection(Box::new(stream), ctx);
                 }
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -134,8 +231,7 @@ pub fn run_unix_accept_loop(listener: &UnixListener, ctx: &ServeCtx) {
                     break;
                 }
                 if stream.set_nonblocking(false).is_ok() {
-                    let ctx_c = ctx.clone();
-                    thread::spawn(move || serve_stream(Box::new(stream), &ctx_c));
+                    spawn_connection(Box::new(stream), ctx);
                 }
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -144,6 +240,18 @@ pub fn run_unix_accept_loop(listener: &UnixListener, ctx: &ServeCtx) {
             Err(_) => break,
         }
     }
+}
+
+fn spawn_connection(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
+    let Some(permit) = ctx.sessions.register(&*stream, &ctx.shutdown) else {
+        return;
+    };
+    let ctx = ctx.clone();
+    // A failed spawn drops the closure and returns its permit.
+    drop(thread::Builder::new().spawn(move || {
+        let _permit = permit;
+        serve_stream(stream, &ctx);
+    }));
 }
 
 struct HttpRequest {
@@ -198,25 +306,37 @@ impl HttpResponder<'_> {
     }
 }
 
+struct RequestReader {
+    stream: Box<dyn BidirStream>,
+    deadline: Option<Instant>,
+}
+
+impl Read for RequestReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            self.stream.set_read_timeout_opt(Some(remaining))?;
+        }
+        self.stream.read(buf)
+    }
+}
+
 fn serve_stream(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
-    if stream
-        .set_read_timeout_opt(Some(Duration::from_secs(5)))
-        .is_err()
-        || stream
-            .set_write_timeout_opt(Some(Duration::from_secs(5)))
-            .is_err()
-    {
+    if stream.set_write_timeout_opt(Some(REQUEST_TIMEOUT)).is_err() {
         return;
     }
     let Ok(mut writer) = stream.try_clone_box() else {
         return;
     };
-    let mut reader = BufReader::new(stream);
-    let mut handled = 0_usize;
-    loop {
-        if handled > 0 && !await_keep_alive_request(&mut reader, &ctx.shutdown) {
-            return;
-        }
+    let mut reader = BufReader::new(RequestReader {
+        stream,
+        deadline: None,
+    });
+    while !ctx.shutdown.load(Ordering::Acquire) {
+        reader.get_mut().deadline = Some(Instant::now() + REQUEST_TIMEOUT);
         let req = match parse_http_request(&mut reader) {
             Ok(Some(req)) => req,
             Err(err) if err.kind() == ErrorKind::FileTooLarge => {
@@ -244,7 +364,23 @@ fn serve_stream(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
         if !check_request_auth(&mut *writer, &req, ctx, wants_keep_alive(&req)) {
             return;
         }
+        let _video = if is_video_request(&req) {
+            let Some(permit) = ctx.sessions.video() else {
+                write_json_status(
+                    &mut *writer,
+                    "503 Service Unavailable",
+                    &ErrorResp {
+                        error: "video_session_limit",
+                    },
+                );
+                return;
+            };
+            Some(permit)
+        } else {
+            None
+        };
         if req.method == "GET" && req.path == "/ws" {
+            reader.get_mut().deadline = None;
             handle_websocket(reader, writer, &req, ctx);
             return;
         }
@@ -252,7 +388,10 @@ fn serve_stream(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
         if !dispatch_non_ws_request(&mut *writer, &req, ctx, keep_alive) || !keep_alive {
             return;
         }
-        handled = handled.saturating_add(1);
+        reader.get_mut().deadline = Some(Instant::now() + KEEP_ALIVE_IDLE);
+        if !matches!(reader.fill_buf(), Ok(bytes) if !bytes.is_empty()) {
+            return;
+        }
     }
 }
 
@@ -306,38 +445,10 @@ fn check_request_auth(
     }
 }
 
-fn await_keep_alive_request(
-    reader: &mut BufReader<Box<dyn BidirStream>>,
-    shutdown: &AtomicBool,
-) -> bool {
-    if reader
-        .get_ref()
-        .set_read_timeout_opt(Some(Duration::from_millis(250)))
-        .is_err()
-    {
-        return false;
-    }
-    loop {
-        if shutdown.load(Ordering::Acquire) {
-            return false;
-        }
-        match reader.fill_buf() {
-            Ok(buf) => {
-                if buf.is_empty() {
-                    return false;
-                }
-                return reader
-                    .get_ref()
-                    .set_read_timeout_opt(Some(Duration::from_secs(5)))
-                    .is_ok();
-            }
-            Err(err)
-                if err.kind() == ErrorKind::WouldBlock
-                    || err.kind() == ErrorKind::TimedOut
-                    || err.kind() == ErrorKind::Interrupted => {}
-            Err(_) => return false,
-        }
-    }
+fn is_video_request(req: &HttpRequest) -> bool {
+    req.method == "GET"
+        && (matches!(req.path.as_str(), "/stream.mjpeg" | "/stream.xsf0")
+            || (req.path == "/ws" && query_param(&req.query, "video").is_some()))
 }
 
 fn wants_keep_alive(req: &HttpRequest) -> bool {
@@ -358,7 +469,7 @@ fn wants_keep_alive(req: &HttpRequest) -> bool {
 }
 
 fn dispatch_non_ws_request(
-    writer: &mut dyn Write,
+    writer: &mut dyn BidirStream,
     req: &HttpRequest,
     ctx: &ServeCtx,
     keep_alive: bool,
@@ -392,11 +503,11 @@ fn dispatch_non_ws_request(
         }
         ("GET", "/screenshot.png") => handle_screenshot(&mut resp, req, ctx),
         ("GET", "/stream.mjpeg") => {
-            handle_mjpeg_stream(resp.writer, req, ctx);
+            handle_mjpeg_stream(writer, req, ctx);
             false
         }
         ("GET", "/stream.xsf0") => {
-            handle_xsf0_stream(resp.writer, req, ctx);
+            handle_xsf0_stream(writer, req, ctx);
             false
         }
         ("POST", "/oauth/token") => handle_oauth_token(&mut resp, req, ctx),
@@ -692,7 +803,8 @@ fn handle_screenshot(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &Serv
             },
         );
     };
-    let Some(frame) = ctx.store.latest_for_display(display_id) else {
+    let raw = query_param(&req.query, "raw") == Some("1");
+    let Some(png) = ctx.store.screenshot_png(display_id, raw) else {
         let (status, err) = if display_id == 0 {
             ("503 Service Unavailable", "no_frame_yet")
         } else {
@@ -700,12 +812,7 @@ fn handle_screenshot(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &Serv
         };
         return resp.json_status(status, &ErrorResp { error: err });
     };
-    let png = if query_param(&req.query, "raw") == Some("1") {
-        encode_bgra_to_png(&frame)
-    } else {
-        encode_bgra_to_png_oriented(&frame, ctx.store.orientation())
-    };
-    let Ok(png_bytes) = png else {
+    let Ok(screenshot) = png else {
         return resp.json_status(
             "500 Internal Server Error",
             &ErrorResp {
@@ -713,7 +820,7 @@ fn handle_screenshot(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &Serv
             },
         );
     };
-    resp.bytes("200 OK", "image/png", &png_bytes)
+    resp.bytes("200 OK", "image/png", &screenshot.bytes)
 }
 
 fn handle_post_input(resp: &mut HttpResponder<'_>, body: &[u8], ctx: &ServeCtx) -> bool {
@@ -1114,6 +1221,9 @@ fn send_text(ctx: &ServeCtx, text: &str, mode: TextMode) -> Result<u64, ControlE
         .ok_or(("400 Bad Request", "unsupported_non_ascii_text"))?;
     let mut total = 0;
     for (usage, shift) in keys {
+        if ctx.shutdown.load(Ordering::Acquire) {
+            return Err(INPUT_UNAVAILABLE);
+        }
         total += key_chord(ctx, usage, shift.then_some(0xE1))?;
     }
     Ok(total)
@@ -1137,19 +1247,28 @@ fn key_chord(ctx: &ServeCtx, usage: u16, modifier: Option<u16>) -> Result<u64, C
         thread::sleep(HID_INTERVAL);
         Ok::<_, ControlError>(count)
     };
-    let mut total = 0;
-    if let Some(m) = modifier {
-        total += key(m, true)?;
-    }
-    total += ctx
-        .input
-        .forward_key_tap(usage)
-        .map_err(|_| INPUT_UNAVAILABLE)?;
-    thread::sleep(HID_INTERVAL * 2);
-    if let Some(m) = modifier {
-        total += key(m, false)?;
-    }
-    Ok(total)
+    send_chord(modifier, key, || {
+        let result = ctx
+            .input
+            .forward_key_tap(usage)
+            .map_err(|_| INPUT_UNAVAILABLE);
+        if result.is_ok() {
+            thread::sleep(HID_INTERVAL * 2);
+        }
+        result
+    })
+}
+
+fn send_chord(
+    modifier: Option<u16>,
+    mut key: impl FnMut(u16, bool) -> Result<u64, ControlError>,
+    tap: impl FnOnce() -> Result<u64, ControlError>,
+) -> Result<u64, ControlError> {
+    let Some(usage) = modifier else { return tap() };
+    let down = key(usage, true)?;
+    let tapped = tap();
+    let released = key(usage, false);
+    Ok(down + tapped? + released?)
 }
 
 const fn ascii_to_hid(byte: u8) -> Option<(u16, bool)> {
@@ -1194,11 +1313,13 @@ const fn ascii_punct_to_hid(byte: u8) -> Option<(u16, bool)> {
 }
 
 fn handle_shutdown(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
+    let sent = resp.json_ok(&ShutdownResp {
+        shutting_down: true,
+    });
     ctx.shutdown.store(true, Ordering::SeqCst);
     ctx.store.mark_shutdown();
-    resp.json_ok(&ShutdownResp {
-        shutting_down: true,
-    })
+    ctx.sessions.cancel();
+    sent
 }
 
 fn handle_control_shake(resp: &mut HttpResponder<'_>, ctx: &ServeCtx) -> bool {
@@ -1534,58 +1655,99 @@ fn run_child_with_timeout(
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Vec<u8>, ControlError> {
-    cmd.stdin(if stdin_bytes.is_some() {
-        Stdio::piped()
+    let (mut parent, child_io) = UnixStream::pair().map_err(|_| CHILD_OUTPUT_ERROR)?;
+    parent
+        .set_nonblocking(true)
+        .map_err(|_| CHILD_OUTPUT_ERROR)?;
+    let input = if stdin_bytes.is_some() {
+        Stdio::from(OwnedFd::from(
+            child_io.try_clone().map_err(|_| CHILD_INPUT_ERROR)?,
+        ))
     } else {
         Stdio::null()
-    });
+    };
     let mut child = cmd
+        .stdin(input)
+        .stdout(Stdio::from(OwnedFd::from(child_io)))
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| ("502 Bad Gateway", "simctl_spawn_failed"))?;
-    // Drain stdout while the child runs. A pasteboard can exceed pipe capacity.
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or(("502 Bad Gateway", "simctl_stdout_failed"))?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        drop(tx.send(stdout.read_to_end(&mut bytes).map(|_| bytes)));
-    });
-    if let Some(payload) = stdin_bytes
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        if stdin.write_all(payload).is_err() || stdin.flush().is_err() {
-            drop(child.kill());
-            drop(child.wait());
-            return Err(("502 Bad Gateway", "simctl_stdin_failed"));
-        }
-        drop(stdin);
+    // Command retains its copy of the child's endpoint after spawn.
+    drop(cmd);
+    let result = exchange_child_io(
+        &mut child,
+        &mut parent,
+        stdin_bytes,
+        Instant::now() + timeout,
+    );
+    if result.is_err() {
+        drop(child.kill());
+        drop(child.wait());
     }
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Err(("502 Bad Gateway", "simctl_failed"));
+    result
+}
+
+const CHILD_INPUT_ERROR: ControlError = ("502 Bad Gateway", "simctl_stdin_failed");
+const CHILD_OUTPUT_ERROR: ControlError = ("502 Bad Gateway", "simctl_stdout_failed");
+const CHILD_POLL: Duration = Duration::from_millis(5);
+
+// A single nonblocking socket drains output while supplying input. Descendants
+// retaining the child's descriptors cannot pin a reader thread past the deadline.
+fn exchange_child_io(
+    child: &mut std::process::Child,
+    socket: &mut UnixStream,
+    mut input: Option<&[u8]>,
+    deadline: Instant,
+) -> Result<Vec<u8>, ControlError> {
+    let mut output = Vec::new();
+    let mut buf = [0_u8; 16384];
+    let mut eof = false;
+    while Instant::now() < deadline {
+        let mut progress = false;
+        if let Some(bytes) = input {
+            match socket.write(bytes) {
+                Ok(n) if n == bytes.len() => {
+                    socket
+                        .shutdown(Shutdown::Write)
+                        .map_err(|_| CHILD_INPUT_ERROR)?;
+                    input = None;
                 }
-                return rx
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .map_err(|_| ("504 Gateway Timeout", "simctl_timeout"))?
-                    .map_err(|_| ("502 Bad Gateway", "simctl_stdout_failed"));
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    drop(child.kill());
-                    drop(child.wait());
-                    return Err(("504 Gateway Timeout", "simctl_timeout"));
+                Ok(0) => return Err(CHILD_INPUT_ERROR),
+                Ok(n) => {
+                    input = bytes.get(n..);
+                    progress = true;
                 }
-                thread::sleep(Duration::from_millis(10));
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(_) => return Err(CHILD_INPUT_ERROR),
             }
-            Err(_) => return Err(("502 Bad Gateway", "simctl_wait_failed")),
+        }
+        if !eof {
+            match socket.read(&mut buf) {
+                Ok(0) => eof = true,
+                Ok(n) => {
+                    output.extend_from_slice(buf.get(..n).ok_or(CHILD_OUTPUT_ERROR)?);
+                    progress = true;
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(_) => return Err(CHILD_OUTPUT_ERROR),
+            }
+        }
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|_| ("502 Bad Gateway", "simctl_wait_failed"))?
+        {
+            if !status.success() {
+                return Err(("502 Bad Gateway", "simctl_failed"));
+            }
+            if eof && input.is_none() {
+                return Ok(output);
+            }
+        }
+        if !progress {
+            thread::sleep(CHILD_POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
     }
+    Err(("504 Gateway Timeout", "simctl_timeout"))
 }
 
 /// Foreground-app payload returned by `GET /foreground` (`bundleId: null` on the home screen).
@@ -1729,7 +1891,23 @@ fn handle_audio_opus_stream(writer: &mut dyn Write, ctx: &ServeCtx) {
     }
 }
 
-fn handle_mjpeg_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx) {
+// HTTP video is the last response on the connection. When the display is
+// static there may be no writes to reveal a disconnected viewer.
+fn idle_video_closed(stream: &mut dyn BidirStream) -> bool {
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(1);
+    if stream.set_read_timeout_opt(Some(PROBE_TIMEOUT)).is_err() {
+        return true;
+    }
+    match stream.read(&mut [0]) {
+        Err(e) => !matches!(
+            e.kind(),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+        ),
+        Ok(n) => n == 0,
+    }
+}
+
+fn handle_mjpeg_stream(writer: &mut dyn BidirStream, req: &HttpRequest, ctx: &ServeCtx) {
     let Ok(display_id) = parse_display_id(&req.query) else {
         write_json_status(
             writer,
@@ -1756,6 +1934,9 @@ fn handle_mjpeg_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx
             ctx.store
                 .wait_next_for_display_into(display_id, last_seq, WAIT_TICK, &mut shm_reader)
         else {
+            if idle_video_closed(writer) {
+                break;
+            }
             continue;
         };
         let view = frame.as_view();
@@ -1779,19 +1960,18 @@ fn handle_mjpeg_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx
 
 /// Per-connection `XSF0` video pump: paced frames, keyframe requests, and `H.264` encoding.
 struct VideoPump {
-    codec: VideoCodec,
     display_id: u32,
     h264: Option<H264StreamEncoder>,
     pacer: FramePacer,
     last_seq: u64,
     last_kf_gen: u64,
     shm_reader: ShmFrameReader,
+    payload: Vec<u8>,
 }
 
 impl VideoPump {
     fn new(codec: VideoCodec, display_id: u32, fps: u32, ctx: &ServeCtx) -> Self {
         Self {
-            codec,
             display_id,
             h264: (codec == VideoCodec::AvccH264).then(|| {
                 H264StreamEncoder::with_preference_and_fps(ctx.options.codec_preference, fps)
@@ -1800,13 +1980,14 @@ impl VideoPump {
             last_seq: 0,
             last_kf_gen: ctx.store.keyframe_gen(),
             shm_reader: ShmFrameReader::new(),
+            payload: Vec::new(),
         }
     }
 
     /// Wait up to [`WAIT_TICK`] for the next paced packet (`None` = nothing to send yet).
     ///
     /// A pending keyframe request always bypasses the frame-interval throttle.
-    fn next_packet(&mut self, ctx: &ServeCtx) -> Option<Vec<u8>> {
+    fn next_packet(&mut self, ctx: &ServeCtx) -> Option<VideoPacket<'_>> {
         // Wait before materializing a SHM slot so throttled frames never copy pixels.
         let remaining = self.pacer.remaining(Instant::now());
         if !remaining.is_zero()
@@ -1825,22 +2006,28 @@ impl VideoPump {
         )?;
         let view = frame.as_view();
         self.last_seq = view.seq;
-        if force_idr {
-            self.last_kf_gen = ctx.store.keyframe_gen();
-        }
-        self.pacer.mark_emitted(Instant::now());
-        encode_xsf0_packet(
+        let generation = ctx.store.keyframe_gen();
+        let Ok(packet) = encode_xsf0_packet(
             view,
-            self.codec,
             self.h264.as_mut(),
             &ctx.ffmpeg_bin,
             force_idr,
-        )
-        .ok()
+            &mut self.payload,
+        ) else {
+            // A pending IDR will bypass the pacer again on retry. Bound the
+            // failure rate even if the codec is persistently unavailable.
+            let _shutdown = ctx.store.wait_shutdown(WAIT_TICK);
+            return None;
+        };
+        if force_idr {
+            self.last_kf_gen = generation;
+        }
+        self.pacer.mark_emitted(Instant::now());
+        Some(packet)
     }
 }
 
-fn handle_xsf0_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx) {
+fn handle_xsf0_stream(writer: &mut dyn BidirStream, req: &HttpRequest, ctx: &ServeCtx) {
     let Ok(display_id) = parse_display_id(&req.query) else {
         write_json_status(
             writer,
@@ -1882,10 +2069,14 @@ fn handle_xsf0_stream(writer: &mut dyn Write, req: &HttpRequest, ctx: &ServeCtx)
     }
     let mut pump = VideoPump::new(codec, display_id, fps, ctx);
     while !ctx.shutdown.load(Ordering::Relaxed) {
+        let start = Instant::now();
         let Some(pkt) = pump.next_packet(ctx) else {
+            if start.elapsed() >= WAIT_TICK && idle_video_closed(writer) {
+                break;
+            }
             continue;
         };
-        if writer.write_all(&pkt).is_err() || writer.flush().is_err() {
+        if pkt.write_to(writer, false).is_err() {
             break;
         }
     }
@@ -1921,7 +2112,7 @@ fn parse_ws_params(req: &HttpRequest, default_fps: u32) -> Result<WsParams<'_>, 
 }
 
 fn handle_websocket(
-    mut reader: BufReader<Box<dyn BidirStream>>,
+    mut reader: BufReader<RequestReader>,
     mut writer: Box<dyn BidirStream>,
     req: &HttpRequest,
     ctx: &ServeCtx,
@@ -1951,6 +2142,7 @@ fn handle_websocket(
     }
     if reader
         .get_ref()
+        .stream
         .set_read_timeout_opt(Some(WAIT_TICK))
         .is_err()
     {
@@ -1985,10 +2177,8 @@ fn ws_video_loop(
         let Some(pkt) = pump.next_packet(ctx) else {
             continue;
         };
-        let mut guard = writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if write_ws_frame(&mut **guard, WsOpcode::Binary, &pkt).is_err() {
+        let mut guard = writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if pkt.write_to(&mut **guard, true).is_err() {
             ws_stop.store(true, Ordering::SeqCst);
             break;
         }
@@ -1996,7 +2186,7 @@ fn ws_video_loop(
 }
 
 fn ws_input_loop(
-    reader: &mut BufReader<Box<dyn BidirStream>>,
+    reader: &mut BufReader<RequestReader>,
     writer: &Mutex<Box<dyn BidirStream>>,
     ctx: &ServeCtx,
     ws_stop: &AtomicBool,
@@ -2010,17 +2200,13 @@ fn ws_input_loop(
                     }
                 }
                 WsOpcode::Ping => {
-                    let mut guard = writer
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut guard = writer.lock().unwrap_or_else(PoisonError::into_inner);
                     if write_ws_frame(&mut **guard, WsOpcode::Pong, &frame.payload).is_err() {
                         break;
                     }
                 }
                 WsOpcode::Close => {
-                    let mut guard = writer
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut guard = writer.lock().unwrap_or_else(PoisonError::into_inner);
                     write_ws_frame(&mut **guard, WsOpcode::Close, &[]).ok();
                     break;
                 }
@@ -2033,34 +2219,58 @@ fn ws_input_loop(
     }
 }
 
-fn encode_xsf0_packet(
+fn encode_xsf0_packet<'a>(
     frame: FrameView<'_>,
-    codec: VideoCodec,
     h264: Option<&mut H264StreamEncoder>,
     ffmpeg_bin: &Path,
     force_idr: bool,
-) -> Result<Vec<u8>, String> {
-    let payload = match codec {
-        VideoCodec::Mjpeg => encode_bgra_to_jpeg_view(frame, ffmpeg_bin)?,
-        VideoCodec::AvccH264 => {
-            let encoder = h264.ok_or_else(|| "missing h264 encoder".to_owned())?;
-            encoder.encode_frame_with_idr_view(frame, force_idr)?
-        }
+    payload: &'a mut Vec<u8>,
+) -> Result<VideoPacket<'a>, String> {
+    let codec = if let Some(encoder) = h264 {
+        encoder.encode_into(frame, force_idr, payload)?;
+        VideoCodec::AvccH264
+    } else {
+        *payload = encode_bgra_to_jpeg_view(frame, ffmpeg_bin)?;
+        VideoCodec::Mjpeg
     };
-    let payload_len = u32::try_from(payload.len()).map_err(|_| "payload exceeds u32".to_owned())?;
-    let hdr = FrameHeader {
+    let header = FrameHeader {
         codec,
         width: frame.width,
         height: frame.height,
         seq: frame.seq,
-        payload_len,
+        payload_len: u32::try_from(payload.len()).map_err(|_| "payload exceeds u32")?,
     }
     .encode()
     .map_err(|e| e.to_string())?;
-    let mut pkt = Vec::with_capacity(hdr.len().saturating_add(payload.len()));
-    pkt.extend_from_slice(&hdr);
-    pkt.extend_from_slice(&payload);
-    Ok(pkt)
+    Ok(VideoPacket { header, payload })
+}
+
+struct VideoPacket<'a> {
+    header: [u8; FRAME_HEADER_LEN],
+    payload: &'a [u8],
+}
+
+impl VideoPacket<'_> {
+    fn write_to(&self, writer: &mut dyn Write, websocket: bool) -> io::Result<()> {
+        if websocket {
+            write_ws_header(
+                writer,
+                WsOpcode::Binary,
+                self.header.len() + self.payload.len(),
+            )?;
+        }
+        let mut parts = [IoSlice::new(&self.header), IoSlice::new(self.payload)];
+        let mut slices = parts.as_mut_slice();
+        while !slices.is_empty() {
+            match writer.write_vectored(slices) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(written) => IoSlice::advance_slices(&mut slices, written),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        writer.flush()
+    }
 }
 
 fn parse_video_codec(query: &str, key: &str, default_codec: VideoCodec) -> Option<VideoCodec> {
@@ -2091,15 +2301,9 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn parse_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<HttpRequest>> {
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
+    let req_line = read_http_line(reader)?;
+    if req_line.is_empty() {
         return Ok(None);
-    }
-    if req_line.len() > MAX_LINE_BYTES {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "request line too long",
-        ));
     }
     let mut parts = req_line.trim_end_matches(['\r', '\n']).split_whitespace();
     let (Some(method), Some(target), Some(_ver)) = (parts.next(), parts.next(), parts.next())
@@ -2136,16 +2340,31 @@ fn parse_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<H
     }))
 }
 
+fn read_http_line(reader: &mut impl BufRead) -> io::Result<String> {
+    let mut line = String::new();
+    reader.take(MAX_LINE_BYTES as u64).read_line(&mut line)?;
+    if !line.is_empty() && !line.ends_with('\n') {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "long or incomplete HTTP line",
+        ));
+    }
+    Ok(line)
+}
+
 fn parse_headers<R: Read>(reader: &mut BufReader<R>) -> io::Result<BTreeMap<String, String>> {
     let mut headers = BTreeMap::new();
     let mut count = 0_usize;
     while count < MAX_HEADER_LINES {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
+        let line = read_http_line(reader)?;
+        if line == "\r\n" || line == "\n" {
             return Ok(headers);
         }
-        if line.len() > MAX_LINE_BYTES {
-            return Err(io::Error::new(ErrorKind::InvalidData, "header too long"));
+        if line.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "incomplete HTTP headers",
+            ));
         }
         if let Some((name, val)) = line.trim_end_matches(['\r', '\n']).split_once(':') {
             headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_owned());
@@ -2197,6 +2416,7 @@ mod tests {
 
     fn video_ctx(tag: &str) -> io::Result<(ServeCtx, PumpFile)> {
         let ctx = ServeCtx {
+            sessions: Arc::default(),
             store: Arc::default(),
             input: Arc::default(),
             a11y: None,
@@ -2443,5 +2663,159 @@ mod tests {
         assert!(Swipe::named("home").is_err());
         assert!(Swipe::named("app-switcher").is_err());
         assert!(Swipe::named("unknown").is_err());
+    }
+
+    #[test]
+    fn chord_releases_shift_and_command_even_if_tap_and_cleanup_fail() {
+        for modifier in [0xe1, 0xe3] {
+            let mut sent = Vec::new();
+            let result = send_chord(
+                Some(modifier),
+                |usage, down| {
+                    sent.push((usage, down));
+                    if down { Ok(1) } else { Err(INVALID_INPUT) }
+                },
+                || Err(INPUT_UNAVAILABLE),
+            );
+            assert_eq!(result, Err(INPUT_UNAVAILABLE));
+            assert_eq!(sent, [(modifier, true), (modifier, false)]);
+        }
+    }
+
+    #[test]
+    fn idr_generation_survives_encode_failure() -> io::Result<()> {
+        let (mut ctx, _file) = video_ctx("failed-idr")?;
+        ctx.options.codec_preference = crate::codec_ffi::CodecPreference::Openh264;
+        let mut pump = VideoPump::new(VideoCodec::AvccH264, 0, 1, &ctx);
+        let generation = ctx.store.request_keyframe();
+        let mut frame = (*ctx.store.latest().unwrap()).clone();
+        let stride = frame.bytes_per_row;
+        frame.bytes_per_row = 1;
+        ctx.store.publish(frame.clone(), 0);
+        assert!(pump.next_packet(&ctx).is_none());
+        assert_eq!(pump.last_kf_gen, 0);
+        frame.bytes_per_row = stride;
+        ctx.store.publish(frame, 0);
+        assert!(pump.next_packet(&ctx).is_some());
+        assert_eq!(pump.last_kf_gen, generation);
+        Ok(())
+    }
+
+    #[test]
+    fn session_limits_recover_on_drop_and_close_on_shutdown() -> io::Result<()> {
+        let sessions = Arc::new(Sessions::default());
+        let shutdown = AtomicBool::new(false);
+        let (conn, mut peer) = UnixStream::pair()?;
+        let mut permits = (0..MAX_HTTP_SESSIONS)
+            .map(|_| sessions.register(&conn, &shutdown).unwrap())
+            .collect::<Vec<_>>();
+        assert!(sessions.register(&conn, &shutdown).is_none());
+        drop(permits.pop());
+        assert!(sessions.register(&conn, &shutdown).is_some());
+        let mut videos = (0..MAX_VIDEO_SESSIONS)
+            .map(|_| sessions.video().unwrap())
+            .collect::<Vec<_>>();
+        assert!(sessions.video().is_none());
+        drop(videos.pop());
+        assert!(sessions.video().is_some());
+        shutdown.store(true, Ordering::Release);
+        sessions.cancel();
+        peer.set_read_timeout(Some(Duration::from_secs(1)))?;
+        assert_eq!(peer.read(&mut [0])?, 0);
+        assert!(sessions.register(&conn, &shutdown).is_none());
+        drop(permits);
+        sessions.wait_drained();
+        Ok(())
+    }
+
+    #[test]
+    fn request_and_header_lines_stop_at_limit_without_newline() {
+        for prefix in ["", "GET / HTTP/1.1\r\n"] {
+            let data = format!("{prefix}{}", "a".repeat(MAX_LINE_BYTES * 8));
+            let mut reader = BufReader::with_capacity(1, io::Cursor::new(data.as_bytes()));
+            assert!(
+                matches!(parse_http_request(&mut reader), Err(e) if e.kind() == ErrorKind::InvalidData)
+            );
+            assert_eq!(
+                reader.into_inner().position(),
+                (prefix.len() + MAX_LINE_BYTES) as u64
+            );
+        }
+    }
+
+    #[test]
+    fn expired_request_deadline_rejects_even_ready_bytes() -> io::Result<()> {
+        let (conn, mut peer) = UnixStream::pair()?;
+        peer.write_all(b"GET /health HTTP/1.1\r\n\r\n")?;
+        let mut reader = RequestReader {
+            stream: Box::new(conn),
+            deadline: Some(Instant::now()),
+        };
+        assert_eq!(
+            reader.read(&mut [0]).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn child_io_drains_large_duplex_payload_and_times_out_on_inherited_output() {
+        let mut echo = Command::new("cat");
+        echo.arg("-");
+        let bytes = vec![42; 1024 * 1024];
+        let output = run_child_with_timeout(echo, Some(&bytes), Duration::from_secs(3)).unwrap();
+        assert_eq!(bytes, output);
+        let mut inherited = Command::new("sh");
+        inherited.args(["-c", "sleep 1 & exit 0"]);
+        assert_eq!(
+            run_child_with_timeout(inherited, None, Duration::from_millis(100)),
+            Err(("504 Gateway Timeout", "simctl_timeout"))
+        );
+    }
+
+    #[derive(Default)]
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        interrupted: bool,
+    }
+
+    impl Write for ShortWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(3);
+            self.bytes.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn write_vectored(&mut self, slices: &[IoSlice<'_>]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(ErrorKind::Interrupted.into());
+            }
+            let before = self.bytes.len();
+            self.bytes
+                .extend(slices.iter().flat_map(|s| s.iter()).take(7));
+            Ok(self.bytes.len() - before)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn short_vectored_writes_preserve_xsf0_and_websocket_boundaries() -> io::Result<()> {
+        let packet = VideoPacket {
+            header: [4; FRAME_HEADER_LEN],
+            payload: &[7; 2048],
+        };
+        let mut plain = ShortWriter::default();
+        packet.write_to(&mut plain, false)?;
+        assert_eq!(&plain.bytes[..FRAME_HEADER_LEN], &packet.header);
+        assert_eq!(&plain.bytes[FRAME_HEADER_LEN..], packet.payload);
+        let mut ws = ShortWriter::default();
+        packet.write_to(&mut ws, true)?;
+        let decoded = read_ws_frame(&mut ws.bytes.as_slice(), 4096)?;
+        assert_eq!(decoded.payload, plain.bytes);
+        Ok(())
     }
 }

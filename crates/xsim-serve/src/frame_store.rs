@@ -199,7 +199,7 @@ impl ShmFrameReader {
     /// Read `meta`'s slot into the scratch buffer and return a borrowed view.
     pub fn read_slot(&mut self, meta: &ShmSlotMeta) -> Option<FrameView<'_>> {
         self.fill(meta)?;
-        Some(self.view(meta))
+        Some(meta.view(&self.scratch))
     }
 
     fn remap(&mut self, meta: &ShmSlotMeta) {
@@ -210,6 +210,7 @@ impl ShmFrameReader {
     fn fill(&mut self, meta: &ShmSlotMeta) -> Option<()> {
         if !self.open.as_ref().is_some_and(|o| o.matches(meta)) {
             self.remap(meta);
+            self.open.as_ref()?;
         }
         self.scratch.resize(meta.payload_len, 0);
         if self.read_mapped(meta.offset).is_none() {
@@ -218,19 +219,6 @@ impl ShmFrameReader {
             self.read_mapped(meta.offset)?;
         }
         Some(())
-    }
-
-    fn view(&self, meta: &ShmSlotMeta) -> FrameView<'_> {
-        FrameView {
-            seq: meta.seq,
-            width: meta.width,
-            height: meta.height,
-            bytes_per_row: meta.bytes_per_row,
-            pixel_format: meta.pixel_format,
-            transport: FrameTransport::ShmRing,
-            received_at: meta.received_at,
-            pixels: &self.scratch,
-        }
     }
 
     fn read_mapped(&mut self, offset: u64) -> Option<()> {
@@ -253,6 +241,27 @@ pub struct ShmSlotMeta {
     pub bytes_per_row: u32,
     pub pixel_format: u32,
     pub received_at: Instant,
+}
+
+impl ShmSlotMeta {
+    fn read_pixels(&self, pixels: &mut Vec<u8>) -> Option<()> {
+        let file = File::open(&self.shm_path).ok()?;
+        pixels.resize(self.payload_len, 0);
+        file.read_exact_at(pixels, self.offset).ok()
+    }
+
+    fn view<'a>(&self, pixels: &'a [u8]) -> FrameView<'a> {
+        FrameView {
+            seq: self.seq,
+            width: self.width,
+            height: self.height,
+            bytes_per_row: self.bytes_per_row,
+            pixel_format: self.pixel_format,
+            transport: FrameTransport::ShmRing,
+            received_at: self.received_at,
+            pixels,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -295,9 +304,8 @@ impl StoredLatest {
 }
 
 fn materialize_shm_slot(meta: &ShmSlotMeta) -> Option<RawFrame> {
-    let file = File::open(&meta.shm_path).ok()?;
-    let mut pixels = vec![0_u8; meta.payload_len];
-    file.read_exact_at(&mut pixels, meta.offset).ok()?;
+    let mut pixels = Vec::new();
+    meta.read_pixels(&mut pixels)?;
     Some(RawFrame {
         seq: meta.seq,
         width: meta.width,
@@ -369,11 +377,36 @@ struct StoreInner {
     shutting_down: bool,
 }
 
+const SHM_RETRY: Duration = Duration::from_millis(20);
+
+#[derive(Debug, PartialEq, Eq)]
+struct PngKey {
+    display_id: u32,
+    generation: u64,
+    seq: u64,
+    orientation: DisplayOrientation,
+    raw: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct Screenshot {
+    key: PngKey,
+    pub(crate) bytes: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+struct PngCache {
+    completed: Option<Arc<Screenshot>>,
+    scratch: Vec<u8>,
+}
+
 /// Concurrent latest-frame store waking blocked streamers without frame queueing backpressure.
 #[derive(Debug)]
 pub struct FrameStore {
     inner: Mutex<StoreInner>,
     cond: Condvar,
+    keyframes: Condvar,
+    png: Mutex<PngCache>,
     keyframe_gen: AtomicU64,
     orientation: AtomicU8,
 }
@@ -394,6 +427,8 @@ impl FrameStore {
                 shutting_down: false,
             }),
             cond: Condvar::new(),
+            keyframes: Condvar::new(),
+            png: Mutex::default(),
             keyframe_gen: AtomicU64::new(0),
             orientation: AtomicU8::new(DisplayOrientation::Portrait as u8),
         }
@@ -427,6 +462,7 @@ impl FrameStore {
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1);
         self.cond.notify_all();
+        self.keyframes.notify_all();
         generation
     }
 
@@ -454,7 +490,7 @@ impl FrameStore {
                 return false;
             }
             let (next_guard, _res) = self
-                .cond
+                .keyframes
                 .wait_timeout(guard, rem)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard = next_guard;
@@ -517,6 +553,58 @@ impl FrameStore {
         entry.and_then(|stored| stored.materialize())
     }
 
+    /// Serialize screenshot misses independently of publication. The per-display
+    /// publication count changes even if a producer reuses a sequence after rebind.
+    pub(crate) fn screenshot_png(
+        &self,
+        display_id: u32,
+        raw: bool,
+    ) -> Option<Result<Arc<Screenshot>, String>> {
+        let mut cache = self
+            .png
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (key, entry) = {
+            let state = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bucket = state.displays.get(&display_id)?;
+            let latest = bucket.latest.as_ref()?;
+            let key = PngKey {
+                display_id,
+                generation: bucket.frames_received,
+                seq: latest.seq(),
+                orientation: self.orientation(),
+                raw,
+            };
+            if let Some(cached) = &cache.completed
+                && cached.key == key
+            {
+                return Some(Ok(Arc::clone(cached)));
+            }
+            (key, latest.clone())
+        };
+        let view = match &entry {
+            StoredLatest::Inline(frame) => frame.as_view(),
+            StoredLatest::Shm(meta) => {
+                meta.read_pixels(&mut cache.scratch)?;
+                meta.view(&cache.scratch)
+            }
+        };
+        let orientation = if raw {
+            DisplayOrientation::Portrait
+        } else {
+            key.orientation
+        };
+        let result = crate::encode::encode_oriented_png(view, orientation)
+            .map(|bytes| Arc::new(Screenshot { key, bytes }));
+        if let Ok(shot) = &result {
+            cache.completed = Some(Arc::clone(shot));
+        }
+        Some(result)
+    }
+
     /// Wait up to `timeout` for a published frame on primary display `0` with `seq > after_seq`.
     #[must_use]
     pub fn wait_next(&self, after_seq: u64, timeout: Duration) -> Option<Arc<RawFrame>> {
@@ -533,13 +621,11 @@ impl FrameStore {
     ) -> Option<Arc<RawFrame>> {
         let deadline = Instant::now() + timeout;
         loop {
-            let entry = self.wait_next_entry(display_id, after_seq, deadline)?;
+            let (entry, _) = self.wait_entry(display_id, after_seq, None, deadline)?;
             if let Some(frame) = entry.materialize() {
                 return Some(frame);
             }
-            if Instant::now() >= deadline {
-                return None;
-            }
+            self.wait_retry(display_id, &entry, deadline)?;
         }
     }
 
@@ -552,34 +638,28 @@ impl FrameStore {
         timeout: Duration,
         reader: &'r mut ShmFrameReader,
     ) -> Option<MaterializedFrame<'r>> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let entry = self.wait_next_entry(display_id, after_seq, deadline)?;
-            // Fill first, then borrow: returning a borrow from inside the loop upsets borrowck.
-            let ok = match &entry {
-                StoredLatest::Inline(_) => true,
-                StoredLatest::Shm(meta) => reader.fill(meta).is_some(),
-            };
-            if ok {
-                return Some(match entry {
-                    StoredLatest::Inline(frame) => MaterializedFrame::Inline(frame),
-                    StoredLatest::Shm(meta) => MaterializedFrame::Borrowed(reader.view(&meta)),
-                });
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-        }
+        self.wait_into(display_id, after_seq, None, timeout, reader)
+            .map(|(frame, _)| frame)
     }
 
-    fn wait_next_entry(
-        &self,
-        display_id: u32,
-        after_seq: u64,
-        deadline: Instant,
-    ) -> Option<StoredLatest> {
-        self.wait_entry(display_id, after_seq, None, deadline)
-            .map(|(entry, _forced)| entry)
+    // Ignore unrelated publications and already-pending IDR requests while
+    // backing off. A missing file can become readable without a new publish.
+    fn wait_retry(&self, display_id: u32, failed: &StoredLatest, deadline: Instant) -> Option<()> {
+        let StoredLatest::Shm(old) = failed else {
+            return None;
+        };
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (state, _) = self.cond.wait_timeout_while(guard, remaining.min(SHM_RETRY), |state| {
+            !state.shutting_down && matches!(
+                state.displays.get(&display_id).and_then(|b| b.latest.as_ref()),
+                Some(StoredLatest::Shm(meta)) if meta.seq == old.seq && meta.shm_gen == old.shm_gen
+            )
+        }).unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!state.shutting_down && Instant::now() < deadline).then_some(())
     }
 
     /// Wait for a frame newer than `after_seq`, or (when `last_kf_gen` is set) for a keyframe
@@ -632,10 +712,20 @@ impl FrameStore {
         timeout: Duration,
         reader: &'r mut ShmFrameReader,
     ) -> Option<(MaterializedFrame<'r>, bool)> {
+        self.wait_into(display_id, last_seq, Some(last_kf_gen), timeout, reader)
+    }
+
+    fn wait_into<'r>(
+        &self,
+        display_id: u32,
+        last_seq: u64,
+        last_kf_gen: Option<u64>,
+        timeout: Duration,
+        reader: &'r mut ShmFrameReader,
+    ) -> Option<(MaterializedFrame<'r>, bool)> {
         let deadline = Instant::now() + timeout;
         loop {
-            let (entry, forced) =
-                self.wait_entry(display_id, last_seq, Some(last_kf_gen), deadline)?;
+            let (entry, forced) = self.wait_entry(display_id, last_seq, last_kf_gen, deadline)?;
             let ok = match &entry {
                 StoredLatest::Inline(_) => true,
                 StoredLatest::Shm(meta) => reader.fill(meta).is_some(),
@@ -643,14 +733,13 @@ impl FrameStore {
             if ok {
                 let frame = match entry {
                     StoredLatest::Inline(frame) => MaterializedFrame::Inline(frame),
-                    StoredLatest::Shm(meta) => MaterializedFrame::Borrowed(reader.view(&meta)),
+                    StoredLatest::Shm(meta) => {
+                        MaterializedFrame::Borrowed(meta.view(&reader.scratch))
+                    }
                 };
                 return Some((frame, forced));
             }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+            self.wait_retry(display_id, &entry, deadline)?;
         }
     }
 
@@ -686,6 +775,7 @@ impl FrameStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.shutting_down = true;
+        self.keyframes.notify_all();
         self.cond.notify_all();
     }
 
@@ -710,8 +800,8 @@ impl FrameStore {
             return true;
         }
         let (next_guard, _res) = self
-            .cond
-            .wait_timeout(guard, timeout)
+            .keyframes
+            .wait_timeout_while(guard, timeout, |state| !state.shutting_down)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         next_guard.shutting_down
     }
@@ -1342,5 +1432,89 @@ mod tests {
             sample_frame_black_stats(&make(&|x, y| (64..w).contains(&x) && y < 8)).unwrap();
         assert!(status_rect.edge_max >= 90);
         assert!(status_rect.top < 15);
+    }
+
+    #[test]
+    fn unreadable_slots_back_off_even_with_a_pending_keyframe() {
+        let path = PathBuf::from(format!("/tmp/xsim-absent-{}.shm", std::process::id()));
+        let store = FrameStore::new();
+        store.publish_shm_slot(slot_meta(&path, 7), 0);
+        store.request_keyframe();
+        let mut reader = ShmFrameReader::new();
+        let timeout = SHM_RETRY * 3;
+        let start = Instant::now();
+        assert!(
+            store
+                .wait_next_or_keyframe_into(0, 7, 0, timeout, &mut reader)
+                .is_none()
+        );
+        assert!(start.elapsed() >= timeout);
+        assert!((1..=3).contains(&reader.maps_opened()));
+        let mut ordinary = ShmFrameReader::new();
+        assert!(
+            store
+                .wait_next_for_display_into(0, 0, timeout, &mut ordinary)
+                .is_none()
+        );
+        assert!((1..=3).contains(&ordinary.maps_opened()));
+        write_backing(&path, 42);
+        store.publish_shm_slot(slot_meta_gen(&path, 7, 2), 0);
+        let (frame, forced) = store
+            .wait_next_or_keyframe_into(0, 7, 0, timeout, &mut reader)
+            .unwrap();
+        assert!(forced);
+        assert_eq!(frame.as_view().pixels.first(), Some(&42));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ordinary_publication_does_not_notify_paced_waiters() {
+        let store = FrameStore::new();
+        std::thread::scope(|scope| {
+            let guard = store.inner.lock().unwrap();
+            scope.spawn(|| store.publish_shm_slot(slot_meta(Path::new("unused"), 1), 0));
+            let (_guard, result) = store
+                .keyframes
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap();
+            assert!(result.timed_out());
+        });
+        assert_eq!(store.keyframe_gen(), 0);
+        store.request_keyframe();
+        assert!(store.wait_keyframe_after(0, Duration::ZERO));
+        store.mark_shutdown();
+        assert!(!store.wait_keyframe_after(1, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn completed_png_is_shared_until_any_key_component_changes() {
+        let store = FrameStore::new();
+        let path = PathBuf::from(format!("/tmp/xsim-png-key-{}.shm", std::process::id()));
+        let capture = |id, raw| store.screenshot_png(id, raw).unwrap().unwrap();
+        let publish = |id, seq, generation| {
+            store.publish_shm_slot_display(id, slot_meta_gen(&path, seq, generation), 0);
+        };
+        publish(0, 1, 1);
+        assert!(store.screenshot_png(0, false).is_none());
+        write_backing(&path, 12);
+        let first = capture(0, false);
+        std::fs::remove_file(&path).unwrap();
+        assert!(Arc::ptr_eq(&first, &capture(0, false)));
+        write_backing(&path, 34);
+        let raw = capture(0, true);
+        assert_ne!(raw.bytes, first.bytes);
+        store.set_orientation(DisplayOrientation::LandscapeRight);
+        let rotated = capture(0, true);
+        assert!(!Arc::ptr_eq(&raw, &rotated));
+        publish(1, 1, 1);
+        let other = capture(1, true);
+        assert!(!Arc::ptr_eq(&rotated, &other));
+        publish(1, 2, 1);
+        let next = capture(1, true);
+        assert!(!Arc::ptr_eq(&other, &next));
+        write_backing(&path, 56);
+        publish(1, 2, 2);
+        assert_ne!(capture(1, true).bytes, next.bytes);
+        std::fs::remove_file(path).unwrap();
     }
 }

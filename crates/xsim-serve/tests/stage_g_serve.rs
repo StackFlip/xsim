@@ -650,7 +650,11 @@ fn mock_guest(
                 "cover_sheet":pid == 1 && count == 3,
                 "modal_pid":if (2..=4).contains(&count) { 4 } else { 0 },
                 "webviews": if pid == 2 {
-                    serde_json::json!([{"web_pid":3,"x":10,"y":96,"w":300,"h":650}])
+                    serde_json::json!([
+                        {"web_pid":3,"x":10,"y":96,"w":300,"h":650},
+                        {"web_pid":3,"x":40,"y":100,"w":50,"h":12},
+                        {"web_pid":999,"x":0,"y":80,"w":10,"h":16}
+                    ])
                 } else { serde_json::json!([]) }
             });
             writeln!(stream, "{reply}")?;
@@ -704,7 +708,7 @@ fn accessibility_foreground_composition_and_alias() -> Result<(), Box<dyn Error>
     assert_eq!(snap["screen_width_px"], 1170);
     assert_eq!(snap["screen_height_px"], 2532);
     assert_eq!(snap["pid"], 2);
-    assert_eq!(snap["nodes"].as_array().ok_or("nodes")?.len(), 3);
+    assert_eq!(snap["nodes"].as_array().ok_or("nodes")?.len(), 5);
     assert_eq!(snap["nodes"][0]["label"], "General");
     assert_eq!(snap["nodes"][1]["label"], "Clock");
     let field = &snap["nodes"][2];
@@ -720,6 +724,7 @@ fn accessibility_foreground_composition_and_alias() -> Result<(), Box<dyn Error>
         serde_json::json!({"x":30,"y":288,"width":900,"height":78})
     );
 
+    assert_web_clips(&snap);
     send_inline_frame(&cfg.display_socket, 0, 1, 128, 256, [0; 4])?;
     for (pid, locked, cover) in [
         (1, true, false),
@@ -1885,6 +1890,97 @@ fn mcp_swipe_paces_each_move_and_holds_before_lifting() -> Result<(), Box<dyn Er
         assert_eq!(reply["result"]["isError"], false);
     }
     handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn assert_web_clips(snap: &serde_json::Value) {
+    for (index, x, y, width, height) in [(3, 40.0, 100.0, 50.0, 12.0), (4, 0.0, 80.0, 10.0, 16.0)] {
+        let node = snap["nodes"].get(index).unwrap_or(&serde_json::Value::Null);
+        assert_eq!(node["label"], "Search");
+        assert_eq!(node["ref_id"], format!("@e{}", index + 1));
+        assert_eq!(
+            node["bounds_pt"],
+            serde_json::json!({"x":x,"y":y,"width":width,"height":height})
+        );
+    }
+}
+
+#[test]
+fn websocket_split_ping_survives_the_input_poll_interval() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("split-ws")?;
+    let cfg = base_cfg(&root, false);
+    let server = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = server.bound_http_addr().ok_or("missing endpoint")?;
+    let mut socket = TcpStream::connect(addr)?;
+    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+    socket.write_all(b"GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")?;
+    let mut reader = BufReader::new(socket.try_clone()?);
+    let mut response = String::new();
+    while !response.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut response)?, 0);
+    }
+    assert!(response.starts_with("HTTP/1.1 101"));
+    socket.write_all(&[0x89, 0x82, 0x11])?;
+    thread::sleep(Duration::from_millis(350));
+    socket.write_all(&[0x22, 0x33, 0x44, b'a' ^ 0x11, b'b' ^ 0x22, 0x89, 0x00])?;
+    for expected in [b"ab".as_slice(), b""] {
+        let pong = read_ws_frame(&mut reader, 1024)?;
+        assert_eq!(pong.opcode, WsOpcode::Pong);
+        assert_eq!(pong.payload, expected);
+    }
+    server.shutdown();
+    assert_eq!(reader.read(&mut [0])?, 0);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn video_limit_reserves_control_capacity_and_shutdown_cancels_reads() -> Result<(), Box<dyn Error>>
+{
+    let root = temp_dir("limits")?;
+    let cfg = base_cfg(&root, false);
+    let server = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = server.bound_http_addr().ok_or("missing endpoint")?;
+    let mut streams = Vec::new();
+    for index in 0..8 {
+        let mut socket = TcpStream::connect(addr)?;
+        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let path = if index % 2 == 0 {
+            "/stream.mjpeg"
+        } else {
+            "/stream.xsf0"
+        };
+        write!(socket, "GET {path} HTTP/1.1\r\n\r\n")?;
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        assert!(line.starts_with("HTTP/1.1 200"));
+        streams.push(reader);
+    }
+    assert_eq!(http_req(addr, "GET", "/ws?video=mjpeg", &[], &[])?.0, 503);
+    drop(streams.pop());
+    // Missing upgrade key yields 400 once the idle stream has returned its permit.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while http_req(addr, "GET", "/ws?video=mjpeg", &[], &[])?.0 != 400 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(http_req(addr, "GET", "/health", &[], &[])?.0, 200);
+    let mut unix = UnixStream::connect(cfg.serve_socket.as_ref().ok_or("missing Unix endpoint")?)?;
+    unix.set_read_timeout(Some(Duration::from_secs(2)))?;
+    unix.write_all(b"GET /health HTTP/1.1\r\nConnection: keep-alive\r\n\r\n")?;
+    let mut live = BufReader::new(unix);
+    let mut status = String::new();
+    live.read_line(&mut status)?;
+    assert!(status.starts_with("HTTP/1.1 200"));
+    live.get_mut()
+        .write_all(b"POST /input HTTP/1.1\r\nContent-Length: 100\r\n\r\nx")?;
+    let start = Instant::now();
+    server.shutdown();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let mut rest = Vec::new();
+    live.read_to_end(&mut rest)?;
     fs::remove_dir_all(root)?;
     Ok(())
 }

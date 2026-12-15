@@ -7,7 +7,7 @@ use std::ptr;
 
 use libloading::Library;
 
-use super::frame_to_nv12;
+use super::{fill_nv12, load_sym};
 use crate::frame_store::{FrameView, RawFrame};
 
 const VA_PROFILE_H264_CONSTRAINED_BASELINE: c_int = 5;
@@ -122,6 +122,33 @@ struct VaCodedBufferSegment {
     va_reserved: [u32; 4],
 }
 
+struct ParamBuffer<'a> {
+    display: *mut c_void,
+    id: u32,
+    destroy: &'a VaDestroyBufferFn,
+}
+
+impl Drop for ParamBuffer<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Only successful allocations create guards. The borrowed
+        // destroy function ties each unique ID to the live encoder session.
+        let _rc = unsafe { (self.destroy)(self.display, self.id) };
+    }
+}
+
+fn parameter_buffers<'a>(
+    mut allocate: impl FnMut(c_int, &mut [u8]) -> Result<ParamBuffer<'a>, String>,
+    sequence: &mut [u8],
+    picture: &mut [u8],
+    slice: &mut [u8],
+) -> Result<[ParamBuffer<'a>; 3], String> {
+    Ok([
+        allocate(VA_ENC_SEQUENCE_PARAM_BUF_TYPE, sequence)?,
+        allocate(VA_ENC_PICTURE_PARAM_BUF_TYPE, picture)?,
+        allocate(VA_ENC_SLICE_PARAM_BUF_TYPE, slice)?,
+    ])
+}
+
 struct VaSyms {
     terminate: VaTerminateFn,
     query_entrypoints: VaQueryEntrypointsFn,
@@ -158,6 +185,8 @@ pub struct VaapiH264Encoder {
     enc_w: u32,
     enc_h: u32,
     frame_num: u32,
+    y_plane: Vec<u8>,
+    uv_plane: Vec<u8>,
 }
 
 impl std::fmt::Debug for VaapiH264Encoder {
@@ -180,8 +209,8 @@ unsafe impl Send for VaapiH264Encoder {}
 pub fn probe_vaapi_status() -> Result<String, String> {
     let libva = load_libva()?;
     let libva_drm = load_libva_drm()?;
-    let (_file, display, version_str) = open_first_va_display(&libva, &libva_drm)?;
     let syms = load_va_syms(&libva)?;
+    let (_file, display, version_str) = open_first_va_display(&libva, &libva_drm)?;
     let res = find_h264_enc_profile(&syms, display)
         .map(|p| format!("vaapi {version_str} H264 encode profile={p}"));
     // SAFETY: Terminate temporary probe `VADisplay` cleanly.
@@ -202,15 +231,8 @@ impl VaapiH264Encoder {
         }
         let libva = load_libva()?;
         let libva_drm = load_libva_drm()?;
+        let syms = load_va_syms(&libva)?;
         let (drm_file, display, _) = open_first_va_display(&libva, &libva_drm)?;
-        let syms = load_va_syms(&libva).inspect_err(|_| {
-            if let Ok(term) = load_sym::<VaTerminateFn>(&libva, b"vaTerminate\0") {
-                // SAFETY: Terminate `VADisplay` if symbol resolution fails.
-                unsafe {
-                    let _rc = term(display);
-                }
-            }
-        })?;
         let mut inst = Self {
             _libva: libva,
             _libva_drm: libva_drm,
@@ -224,6 +246,8 @@ impl VaapiH264Encoder {
             enc_w: align16(width),
             enc_h: align16(height),
             frame_num: 0,
+            y_plane: Vec::new(),
+            uv_plane: Vec::new(),
         };
         inst.init_pipeline()?;
         Ok(inst)
@@ -336,11 +360,17 @@ impl VaapiH264Encoder {
         frame: FrameView<'_>,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
-        let (y_plane, uv_plane) = frame_to_nv12(frame, self.enc_w, self.enc_h)?;
+        fill_nv12(
+            frame,
+            self.enc_w,
+            self.enc_h,
+            &mut self.y_plane,
+            &mut self.uv_plane,
+        )?;
         let idx = usize::try_from(self.frame_num % 2).unwrap_or(0);
         let cur_surf = *self.surface_ids.get(idx).unwrap_or(&VA_INVALID_ID);
         let ref_surf = *self.surface_ids.get(1 - idx).unwrap_or(&VA_INVALID_ID);
-        self.upload_nv12_surface(cur_surf, &y_plane, &uv_plane)?;
+        self.upload_nv12_surface(cur_surf, &self.y_plane, &self.uv_plane)?;
 
         let is_idr = force_idr || self.frame_num == 0;
         let mut seq_buf = build_h264_seq_param(self.enc_w, self.enc_h);
@@ -352,21 +382,16 @@ impl VaapiH264Encoder {
             self.frame_num,
         );
         let mut slice_buf = build_h264_slice_param(self.enc_w, self.enc_h, ref_surf, is_idr);
-        let mut param_ids = [
-            self.make_param_buf(VA_ENC_SEQUENCE_PARAM_BUF_TYPE, &mut seq_buf)?,
-            self.make_param_buf(VA_ENC_PICTURE_PARAM_BUF_TYPE, &mut pic_buf)?,
-            self.make_param_buf(VA_ENC_SLICE_PARAM_BUF_TYPE, &mut slice_buf)?,
-        ];
+        let params = parameter_buffers(
+            |kind, bytes| self.make_param_buf(kind, bytes),
+            &mut seq_buf,
+            &mut pic_buf,
+            &mut slice_buf,
+        )?;
+        let mut ids = params.each_ref().map(|buf| buf.id);
+        self.submit_picture(cur_surf, &mut ids)?;
+        drop(params);
         self.frame_num = self.frame_num.wrapping_add(1);
-
-        let res = self.submit_picture(cur_surf, &mut param_ids);
-        for id in param_ids {
-            // SAFETY: Always release transient parameter buffers.
-            unsafe {
-                let _rc = (self.syms.destroy_buffer)(self.display, id);
-            }
-        }
-        res?;
         self.read_coded_segments()
     }
 
@@ -461,7 +486,7 @@ impl VaapiH264Encoder {
         Ok(())
     }
 
-    fn make_param_buf(&self, buf_type: c_int, data: &mut [u8]) -> Result<u32, String> {
+    fn make_param_buf(&self, buf_type: c_int, data: &mut [u8]) -> Result<ParamBuffer<'_>, String> {
         let mut buf_id = VA_INVALID_ID;
         let len = u32::try_from(data.len()).map_err(|_| "va buffer size overflow".to_owned())?;
         // SAFETY: `data` supplies `len` bytes for parameter buffer `buf_type`.
@@ -479,7 +504,11 @@ impl VaapiH264Encoder {
         if rc != 0 || buf_id == VA_INVALID_ID {
             return Err(format!("vaCreateBuffer(type={buf_type}) failed ({rc})"));
         }
-        Ok(buf_id)
+        Ok(ParamBuffer {
+            display: self.display,
+            id: buf_id,
+            destroy: &self.syms.destroy_buffer,
+        })
     }
 
     fn submit_picture(&self, surface: u32, param_ids: &mut [u32; 3]) -> Result<(), String> {
@@ -552,7 +581,7 @@ impl Drop for VaapiH264Encoder {
                 let _rc = (self.syms.destroy_context)(self.display, self.context_id);
             }
         }
-        if self.surface_ids[0] != VA_INVALID_ID {
+        if self.surface_ids.first() != Some(&VA_INVALID_ID) {
             // SAFETY: Destroy allocated NV12 surfaces.
             unsafe {
                 let _rc =
@@ -576,9 +605,12 @@ fn open_first_va_display(
     libva: &Library,
     libva_drm: &Library,
 ) -> Result<(File, *mut c_void, String), String> {
-    let get_dpy: VaGetDisplayDrmFn = load_sym(libva_drm, b"vaGetDisplayDRM\0")?;
-    let init_fn: VaInitializeFn = load_sym(libva, b"vaInitialize\0")?;
-    let term_fn: VaTerminateFn = load_sym(libva, b"vaTerminate\0")?;
+    // SAFETY: vaGetDisplayDRM matches the declared ABI and its library outlives use.
+    let get_dpy: VaGetDisplayDrmFn = unsafe { load_sym(libva_drm, b"vaGetDisplayDRM\0") }?;
+    // SAFETY: vaInitialize matches the declared ABI and its library outlives use.
+    let init_fn: VaInitializeFn = unsafe { load_sym(libva, b"vaInitialize\0") }?;
+    // SAFETY: vaTerminate matches the declared ABI and its library outlives use.
+    let term_fn: VaTerminateFn = unsafe { load_sym(libva, b"vaTerminate\0") }?;
     let mut last_err = String::from("no /dev/dri/renderD* node accessible");
     for minor in 128..136 {
         let node = format!("/dev/dri/renderD{minor}");
@@ -666,8 +698,8 @@ fn write_nv12_planes_to_ptr(
     Ok(())
 }
 
-fn build_h264_seq_param(enc_w: u32, enc_h: u32) -> Vec<u8> {
-    let mut buf = vec![0_u8; 256];
+fn build_h264_seq_param(enc_w: u32, enc_h: u32) -> [u8; 256] {
+    let mut buf = [0_u8; 256];
     let mb_w = u16::try_from(enc_w / 16).unwrap_or(1);
     let mb_h = u16::try_from(enc_h / 16).unwrap_or(1);
     put_u8(&mut buf, 1, 31); // level_idc = 3.1
@@ -688,8 +720,8 @@ fn build_h264_pic_param(
     coded_buf: u32,
     is_idr: bool,
     frame_num: u32,
-) -> Vec<u8> {
-    let mut buf = vec![0_u8; 512];
+) -> [u8; 512] {
+    let mut buf = [0_u8; 512];
     put_u32(&mut buf, 0, cur_surf);
     put_u32(&mut buf, 4, 0); // picture_id
     put_u32(&mut buf, 8, (frame_num & 0xffff) * 2);
@@ -706,8 +738,8 @@ fn build_h264_pic_param(
     buf
 }
 
-fn build_h264_slice_param(enc_w: u32, enc_h: u32, ref_surf: u32, is_idr: bool) -> Vec<u8> {
-    let mut buf = vec![0_u8; 256];
+fn build_h264_slice_param(enc_w: u32, enc_h: u32, ref_surf: u32, is_idr: bool) -> [u8; 256] {
+    let mut buf = [0_u8; 256];
     let total_mbs = (enc_w / 16).saturating_mul(enc_h / 16);
     put_u32(&mut buf, 0, 0); // macroblock_address
     put_u32(&mut buf, 4, total_mbs);
@@ -778,31 +810,81 @@ fn load_libva_drm() -> Result<Library, String> {
 
 fn load_va_syms(lib: &Library) -> Result<VaSyms, String> {
     Ok(VaSyms {
-        terminate: load_sym(lib, b"vaTerminate\0")?,
-        query_entrypoints: load_sym(lib, b"vaQueryConfigEntrypoints\0")?,
-        create_config: load_sym(lib, b"vaCreateConfig\0")?,
-        destroy_config: load_sym(lib, b"vaDestroyConfig\0")?,
-        create_surfaces: load_sym(lib, b"vaCreateSurfaces\0")?,
-        destroy_surfaces: load_sym(lib, b"vaDestroySurfaces\0")?,
-        create_context: load_sym(lib, b"vaCreateContext\0")?,
-        destroy_context: load_sym(lib, b"vaDestroyContext\0")?,
-        create_buffer: load_sym(lib, b"vaCreateBuffer\0")?,
-        destroy_buffer: load_sym(lib, b"vaDestroyBuffer\0")?,
-        map_buffer: load_sym(lib, b"vaMapBuffer\0")?,
-        unmap_buffer: load_sym(lib, b"vaUnmapBuffer\0")?,
-        begin_picture: load_sym(lib, b"vaBeginPicture\0")?,
-        render_picture: load_sym(lib, b"vaRenderPicture\0")?,
-        end_picture: load_sym(lib, b"vaEndPicture\0")?,
-        sync_surface: load_sym(lib, b"vaSyncSurface\0")?,
-        create_image: load_sym(lib, b"vaCreateImage\0")?,
-        destroy_image: load_sym(lib, b"vaDestroyImage\0")?,
-        put_image: load_sym(lib, b"vaPutImage\0")?,
+        // SAFETY: vaTerminate matches the declared ABI and its library outlives use.
+        terminate: unsafe { load_sym(lib, b"vaTerminate\0") }?,
+        // SAFETY: vaQueryConfigEntrypoints matches the declared ABI and its library outlives use.
+        query_entrypoints: unsafe { load_sym(lib, b"vaQueryConfigEntrypoints\0") }?,
+        // SAFETY: vaCreateConfig matches the declared ABI and its library outlives use.
+        create_config: unsafe { load_sym(lib, b"vaCreateConfig\0") }?,
+        // SAFETY: vaDestroyConfig matches the declared ABI and its library outlives use.
+        destroy_config: unsafe { load_sym(lib, b"vaDestroyConfig\0") }?,
+        // SAFETY: vaCreateSurfaces matches the declared ABI and its library outlives use.
+        create_surfaces: unsafe { load_sym(lib, b"vaCreateSurfaces\0") }?,
+        // SAFETY: vaDestroySurfaces matches the declared ABI and its library outlives use.
+        destroy_surfaces: unsafe { load_sym(lib, b"vaDestroySurfaces\0") }?,
+        // SAFETY: vaCreateContext matches the declared ABI and its library outlives use.
+        create_context: unsafe { load_sym(lib, b"vaCreateContext\0") }?,
+        // SAFETY: vaDestroyContext matches the declared ABI and its library outlives use.
+        destroy_context: unsafe { load_sym(lib, b"vaDestroyContext\0") }?,
+        // SAFETY: vaCreateBuffer matches the declared ABI and its library outlives use.
+        create_buffer: unsafe { load_sym(lib, b"vaCreateBuffer\0") }?,
+        // SAFETY: vaDestroyBuffer matches the declared ABI and its library outlives use.
+        destroy_buffer: unsafe { load_sym(lib, b"vaDestroyBuffer\0") }?,
+        // SAFETY: vaMapBuffer matches the declared ABI and its library outlives use.
+        map_buffer: unsafe { load_sym(lib, b"vaMapBuffer\0") }?,
+        // SAFETY: vaUnmapBuffer matches the declared ABI and its library outlives use.
+        unmap_buffer: unsafe { load_sym(lib, b"vaUnmapBuffer\0") }?,
+        // SAFETY: vaBeginPicture matches the declared ABI and its library outlives use.
+        begin_picture: unsafe { load_sym(lib, b"vaBeginPicture\0") }?,
+        // SAFETY: vaRenderPicture matches the declared ABI and its library outlives use.
+        render_picture: unsafe { load_sym(lib, b"vaRenderPicture\0") }?,
+        // SAFETY: vaEndPicture matches the declared ABI and its library outlives use.
+        end_picture: unsafe { load_sym(lib, b"vaEndPicture\0") }?,
+        // SAFETY: vaSyncSurface matches the declared ABI and its library outlives use.
+        sync_surface: unsafe { load_sym(lib, b"vaSyncSurface\0") }?,
+        // SAFETY: vaCreateImage matches the declared ABI and its library outlives use.
+        create_image: unsafe { load_sym(lib, b"vaCreateImage\0") }?,
+        // SAFETY: vaDestroyImage matches the declared ABI and its library outlives use.
+        destroy_image: unsafe { load_sym(lib, b"vaDestroyImage\0") }?,
+        // SAFETY: vaPutImage matches the declared ABI and its library outlives use.
+        put_image: unsafe { load_sym(lib, b"vaPutImage\0") }?,
     })
 }
 
-fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
-    // SAFETY: Caller supplies null-terminated `libva` symbol name and matching ABI signature.
-    let sym: libloading::Symbol<'_, T> = unsafe { lib.get(name) }
-        .map_err(|e| format!("missing va symbol {:?}: {e}", String::from_utf8_lossy(name)))?;
-    Ok(*sym)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn failed_parameter_allocation_releases_each_prior_id_once() {
+        static RELEASED: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn destroy(_: *mut c_void, id: u32) -> c_int {
+            RELEASED.fetch_add(1 << (id * 4), Ordering::Relaxed);
+            0
+        }
+        let destroy_fn: VaDestroyBufferFn = destroy;
+        for (fail_at, expected) in [(1, 0), (2, 0x10), (3, 0x110), (4, 0x1110)] {
+            let mut id = 0;
+            let result = parameter_buffers(
+                |_, _| {
+                    id += 1;
+                    if id == fail_at {
+                        return Err("allocation failed".into());
+                    }
+                    Ok(ParamBuffer {
+                        display: ptr::null_mut(),
+                        id,
+                        destroy: &destroy_fn,
+                    })
+                },
+                &mut [],
+                &mut [],
+                &mut [],
+            );
+            assert_eq!(result.is_ok(), fail_at == 4);
+            drop(result);
+            assert_eq!(RELEASED.swap(0, Ordering::Relaxed), expected);
+        }
+    }
 }
