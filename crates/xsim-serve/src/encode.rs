@@ -363,7 +363,7 @@ impl H264StreamEncoder {
         frame: FrameView<'_>,
         force_idr: bool,
         out: &mut Vec<u8>,
-    ) -> Result<(), String> {
+    ) -> Result<H264BackendKind, String> {
         let needs_restart = self
             .session
             .as_ref()
@@ -390,7 +390,8 @@ impl H264StreamEncoder {
         let annexb = active
             .codec
             .encode_annexb_view(frame, force_idr || first_frame)?;
-        annexb_to_avcc_into(&annexb, out)
+        annexb_to_avcc_into(&annexb, out)?;
+        Ok(active.codec.kind())
     }
 }
 

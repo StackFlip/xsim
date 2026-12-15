@@ -20,6 +20,7 @@ use metal2vulkan_runtime::{
 };
 
 use crate::backend::wait_verify_cb;
+use crate::server::InFlightOps;
 use crate::wire::{u32_le, usize_to_u32};
 
 pub const XSIM_FRAME_MAGIC: u32 = 0x4653_5358;
@@ -208,6 +209,7 @@ struct PublishJob {
 }
 
 struct PublisherQueue {
+    watchdog: Option<(Arc<InFlightOps>, u64)>,
     jobs: VecDeque<PublishJob>,
     shutdown: bool,
 }
@@ -316,6 +318,7 @@ impl DisplayPresenter {
             Some(shm) => {
                 let sync = Arc::new((
                     Mutex::new(PublisherQueue {
+                        watchdog: None,
                         jobs: VecDeque::new(),
                         shutdown: false,
                     }),
@@ -348,6 +351,13 @@ impl DisplayPresenter {
             publisher_thread,
             dmabuf_log_once: false,
         })
+    }
+
+    fn attach_watchdog(&self, ops: &Arc<InFlightOps>, client_scope: u64) {
+        if let Some(sync) = &self.publisher_sync {
+            let mut queue = sync.0.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.watchdog = Some((Arc::clone(ops), client_scope));
+        }
     }
 
     /// Decode raw `OP_PRESENT_IOSURFACE` arguments and 48-byte (or 52-byte with `display_id`) payload.
@@ -802,6 +812,7 @@ fn retire_route_slot(
 }
 
 pub struct DisplayRouter {
+    watchdog: Arc<InFlightOps>,
     device: Device,
     base_shm_path: Option<PathBuf>,
     base_display_socket: Option<PathBuf>,
@@ -826,10 +837,14 @@ impl DisplayRouter {
         base_display_socket: Option<PathBuf>,
         primary_presenter: Arc<Mutex<DisplayPresenter>>,
     ) -> Self {
-        let primary_sig = primary_presenter
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .dmabuf_signal();
+        let watchdog = Arc::default();
+        let primary_sig = {
+            let primary = primary_presenter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            primary.attach_watchdog(&watchdog, 0);
+            primary.dmabuf_signal()
+        };
         let mut routes = BTreeMap::new();
         routes.insert(
             (0, 0),
@@ -840,12 +855,17 @@ impl DisplayRouter {
             },
         );
         Self {
+            watchdog,
             device,
             base_shm_path,
             base_display_socket,
             scope_targets: Mutex::new(BTreeMap::new()),
             routes: Mutex::new(routes),
         }
+    }
+
+    pub(crate) fn watchdog(&self) -> Arc<InFlightOps> {
+        Arc::clone(&self.watchdog)
     }
 
     /// Register custom `(shm_path, display_socket)` base targets for one `client_scope`.
@@ -960,7 +980,9 @@ impl DisplayRouter {
                 display_id,
             ),
         };
-        DisplayPresenter::new(self.device.clone(), shm, sock)
+        let presenter = DisplayPresenter::new(self.device.clone(), shm, sock)?;
+        presenter.attach_watchdog(&self.watchdog, client_scope);
+        Ok(presenter)
     }
 
     /// Shut down all routed display presenters cleanly.
@@ -1276,7 +1298,7 @@ fn run_publisher_loop(
         slot_dirty: [None; XSIM_FRAME_SHM_SLOTS],
     };
     loop {
-        let job = {
+        let (job, watchdog) = {
             let (lock, cond) = &**sync;
             let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
             while q.jobs.is_empty() && !q.shutdown {
@@ -1288,8 +1310,11 @@ fn run_publisher_loop(
                 }
                 continue;
             };
-            next
+            (next, q.watchdog.clone())
         };
+        let _guard = watchdog
+            .as_ref()
+            .map(|(ops, scope)| ops.track_publish(*scope, job.seq));
         if let Err(err) = process_publish_job(&mut state, &job, &mut diagnostics) {
             // Already queued partials must never build on a frame with missing damage.
             state.last_slot = None;

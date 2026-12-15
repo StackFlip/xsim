@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::codec_ffi::CodecPreference;
 pub use crate::codec_ffi::{DEFAULT_H264_FPS, DEFAULT_STREAM_H264_FPS};
-use crate::config::{ServeConfig, parse_serve_args_with_options};
+use crate::config::{ServeConfig, parse_serve_args_with_codec_fallback};
 use crate::prefetch::prefetch_enabled;
 use crate::websocket::base64_encode;
 
@@ -70,18 +70,20 @@ impl ServeOptions {
                 combined.extend([flag.to_owned(), raw.trim().to_owned()]);
             }
         }
-        if let Some(raw) = lookup("XSIM_SERVE_CODEC")
-            && CodecPreference::parse(&raw).is_ok()
-        {
-            combined.extend(["--codec".to_owned(), raw]);
-        }
         if lookup("XSIM_SERVE_DISABLE_MCP")
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
         {
             combined.push("--disable-mcp".to_owned());
         }
         combined.extend(args);
-        let (config, mut opts) = parse_serve_args_with_options(&combined)?;
+        let (config, mut opts) = parse_serve_args_with_codec_fallback(&combined, || {
+            lookup("XSIM_H264_CODEC")
+                .filter(|raw| !raw.trim().is_empty())
+                .or_else(|| {
+                    // Only the legacy variable silently ignores unsupported values.
+                    lookup("XSIM_SERVE_CODEC").filter(|raw| CodecPreference::parse(raw).is_ok())
+                })
+        })?;
         if let Some(fps) = target_fps_from_vars(lookup("XSIM_SERVE_H264_FPS").as_deref()) {
             opts.target_fps = fps;
         }
@@ -679,6 +681,69 @@ mod tests {
         assert!(!opts.mcp_enabled);
         assert_eq!(opts.mic_source.as_deref(), Some("pulse"));
         assert!(!opts.dyld_prefetch_enabled);
+    }
+
+    fn codec_from_lookup(
+        extra: &[&str],
+        primary: Option<&str>,
+        legacy: Option<&str>,
+    ) -> Result<CodecPreference, String> {
+        let args = [
+            "--display-socket",
+            "/display",
+            "--input-socket",
+            "/input",
+            "--serve-socket",
+            "/serve",
+        ];
+        let args = args
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(str::to_owned);
+        ServeOptions::from_args_and_lookup(args, |key| {
+            match key {
+                "XSIM_H264_CODEC" => primary,
+                "XSIM_SERVE_CODEC" => legacy,
+                _ => None,
+            }
+            .map(str::to_owned)
+        })
+        .map(|(_, opts)| opts.codec_preference)
+    }
+
+    #[test]
+    fn codec_uses_only_injected_values_in_priority_order() {
+        for (primary, legacy, expected) in [
+            (None, None, CodecPreference::Auto),
+            (None, Some("invalid"), CodecPreference::Auto),
+            (None, Some("nvenc"), CodecPreference::Nvenc),
+            (Some("  "), Some("vaapi"), CodecPreference::Vaapi),
+            (Some(" openh264 "), Some("nvenc"), CodecPreference::Openh264),
+            (Some("auto"), Some("vaapi"), CodecPreference::Auto),
+        ] {
+            assert_eq!(codec_from_lookup(&[], primary, legacy), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn invalid_primary_codec_is_an_error_even_with_valid_legacy_codec() {
+        for extra in [
+            &[][..],
+            &["--auth-token", "--codec"],
+            &["--auth-token", "--codec=auto"],
+        ] {
+            let err = codec_from_lookup(extra, Some("bad"), Some("nvenc")).unwrap_err();
+            assert!(err.contains("XSIM_H264_CODEC") && err.contains("bad"));
+        }
+    }
+
+    #[test]
+    fn explicit_codec_overrides_both_variables_and_rejects_bad_flags() {
+        let parse = |extra: &[&str]| codec_from_lookup(extra, Some("invalid"), Some("vaapi"));
+        assert_eq!(parse(&["--codec", "auto"]), Ok(CodecPreference::Auto));
+        assert_eq!(parse(&["--codec=nvenc"]), Ok(CodecPreference::Nvenc));
+        assert!(parse(&["--codec=invalid"]).is_err());
+        assert!(parse(&["--codec"]).is_err());
     }
 
     #[test]

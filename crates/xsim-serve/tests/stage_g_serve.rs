@@ -350,7 +350,7 @@ fn verify_ws_h264_display1(addr: SocketAddr, jwt: &str) -> Result<(), Box<dyn Er
         health
             .get("last_h264_backend")
             .and_then(serde_json::Value::as_str),
-        Some("nvenc" | "vaapi" | "openh264" | "ffmpeg")
+        Some("nvenc" | "vaapi" | "openh264")
     ));
     Ok(())
 }

@@ -158,7 +158,6 @@ impl Sessions {
     const NVENC: u8 = 1;
     const VAAPI: u8 = 2;
     const OPENH264: u8 = 3;
-    const FFMPEG: u8 = 4;
 
     pub(crate) fn active_video_streams(&self) -> usize {
         self.videos.load(Ordering::Relaxed)
@@ -173,17 +172,11 @@ impl Sessions {
         self.last_h264_backend.store(tag, Ordering::Relaxed);
     }
 
-    fn record_ffmpeg_h264_backend(&self) {
-        self.last_h264_backend
-            .store(Self::FFMPEG, Ordering::Relaxed);
-    }
-
     fn last_h264_backend(&self) -> Option<&'static str> {
         match self.last_h264_backend.load(Ordering::Relaxed) {
             Self::NVENC => Some(H264BackendKind::Nvenc.as_str()),
             Self::VAAPI => Some(H264BackendKind::Vaapi.as_str()),
             Self::OPENH264 => Some(H264BackendKind::Openh264.as_str()),
-            Self::FFMPEG => Some("ffmpeg"),
             _ => None,
         }
     }
@@ -2119,7 +2112,7 @@ impl VideoPump {
         let view = frame.as_view();
         self.last_seq = view.seq;
         let generation = ctx.store.keyframe_gen();
-        let Ok(packet) = encode_xsf0_packet(
+        let Ok((packet, backend)) = encode_xsf0_packet(
             view,
             self.h264.as_mut(),
             &ctx.ffmpeg_bin,
@@ -2131,11 +2124,8 @@ impl VideoPump {
             let _shutdown = ctx.store.wait_shutdown(WAIT_TICK);
             return None;
         };
-        if let Some(h264) = &self.h264 {
-            match h264.active_backend() {
-                Some(kind) => ctx.sessions.record_h264_backend(kind),
-                None => ctx.sessions.record_ffmpeg_h264_backend(),
-            }
+        if let Some(kind) = backend {
+            ctx.sessions.record_h264_backend(kind);
         }
         if force_idr {
             self.last_kf_gen = generation;
@@ -2343,13 +2333,13 @@ fn encode_xsf0_packet<'a>(
     ffmpeg_bin: &Path,
     force_idr: bool,
     payload: &'a mut Vec<u8>,
-) -> Result<VideoPacket<'a>, String> {
-    let codec = if let Some(encoder) = h264 {
-        encoder.encode_into(frame, force_idr, payload)?;
-        VideoCodec::AvccH264
+) -> Result<(VideoPacket<'a>, Option<H264BackendKind>), String> {
+    let (codec, backend) = if let Some(encoder) = h264 {
+        let kind = encoder.encode_into(frame, force_idr, payload)?;
+        (VideoCodec::AvccH264, Some(kind))
     } else {
         *payload = encode_bgra_to_jpeg_view(frame, ffmpeg_bin)?;
-        VideoCodec::Mjpeg
+        (VideoCodec::Mjpeg, None)
     };
     let header = FrameHeader {
         codec,
@@ -2360,7 +2350,7 @@ fn encode_xsf0_packet<'a>(
     }
     .encode()
     .map_err(|e| e.to_string())?;
-    Ok(VideoPacket { header, payload })
+    Ok((VideoPacket { header, payload }, backend))
 }
 
 struct VideoPacket<'a> {
@@ -2860,10 +2850,9 @@ mod tests {
             sessions.record_h264_backend(kind);
             assert_eq!(sessions.last_h264_backend(), Some(kind.as_str()));
         }
-        sessions.record_ffmpeg_h264_backend();
         drop(video);
         assert_eq!(sessions.active_video_streams(), 0);
-        assert_eq!(sessions.last_h264_backend(), Some("ffmpeg"));
+        assert_eq!(sessions.last_h264_backend(), Some("openh264"));
     }
 
     #[test]

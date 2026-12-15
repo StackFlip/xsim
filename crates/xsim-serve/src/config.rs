@@ -394,21 +394,17 @@ impl ServeParseBuilder {
 /// # Errors
 /// Returns [`SERVE_USAGE`] when `--help`/`-h` is requested, or a descriptive error for invalid flags/values.
 pub fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
-    parse_serve_args_inner(args, None, None).map(|(cfg, _)| cfg)
+    parse_serve_args_inner(args, None, || None).map(|(cfg, _)| cfg)
 }
 
 /// Parse command-line arguments together with extended auth/hub/codec [`ServeOptions`].
 ///
 /// # Errors
 /// Returns [`SERVE_USAGE`] when `--help`/`-h` is requested, or a descriptive error for invalid flags/values.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "serve CLI boundary supplies the codec environment fallback to the pure parser"
-)]
 pub fn parse_serve_args_with_options(
     args: &[String],
 ) -> Result<(ServeConfig, ServeOptions), String> {
-    parse_serve_args_with_options_and_env(args, std::env::var("XSIM_H264_CODEC").ok().as_deref())
+    parse_serve_args_with_options_and_env(args, None)
 }
 
 /// Parse extended options with an explicit `XSIM_H264_CODEC` fallback for an omitted `--codec`.
@@ -419,13 +415,21 @@ pub fn parse_serve_args_with_options_and_env(
     args: &[String],
     h264_codec_env: Option<&str>,
 ) -> Result<(ServeConfig, ServeOptions), String> {
-    parse_serve_args_inner(args, Some(ServeOptions::default()), h264_codec_env)
+    parse_serve_args_with_codec_fallback(args, || h264_codec_env.map(str::to_owned))
+}
+
+// Only the parser knows whether a codec-like argument was consumed as another flag's value.
+pub(crate) fn parse_serve_args_with_codec_fallback(
+    args: &[String],
+    fallback: impl FnOnce() -> Option<String>,
+) -> Result<(ServeConfig, ServeOptions), String> {
+    parse_serve_args_inner(args, Some(ServeOptions::default()), fallback)
 }
 
 fn parse_serve_args_inner(
     args: &[String],
     initial_opts: Option<ServeOptions>,
-    h264_codec_env: Option<&str>,
+    codec_fallback: impl FnOnce() -> Option<String>,
 ) -> Result<(ServeConfig, ServeOptions), String> {
     let mut b = ServeParseBuilder {
         options: initial_opts,
@@ -433,15 +437,24 @@ fn parse_serve_args_inner(
     };
     let mut idx = 0_usize;
     let mut saw_codec_flag = false;
-    while let Some(arg) = args.get(idx).cloned() {
-        b.apply(args, &mut idx, &arg)?;
+    while let Some(arg) = args.get(idx) {
+        if let Some(opts) = b.options.as_mut()
+            && let Some(raw) = arg.strip_prefix("--codec=")
+        {
+            opts.codec_preference = CodecPreference::parse(raw)?;
+            saw_codec_flag = true;
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        b.apply(args, &mut idx, arg)?;
         saw_codec_flag |= arg == "--codec";
     }
 
     let control = b.finish_control()?;
     let mut options = b.options.unwrap_or_default();
-    if !saw_codec_flag && let Some(raw) = h264_codec_env.filter(|s| !s.trim().is_empty()) {
-        options.codec_preference = CodecPreference::parse(raw)?;
+    if !saw_codec_flag && let Some(raw) = codec_fallback().filter(|s| !s.trim().is_empty()) {
+        options.codec_preference =
+            CodecPreference::parse(&raw).map_err(|err| format!("XSIM_H264_CODEC: {err}"))?;
     }
     if options.state_dir.is_none() {
         options.state_dir = control.as_ref().map(|c| c.state_dir.clone());
