@@ -48,6 +48,11 @@ pub struct SimctlOutcome {
 }
 
 impl SimctlOutcome {
+    fn with_warnings(mut self, warnings: &str) -> Self {
+        self.stderr.insert_str(0, warnings);
+        self
+    }
+
     pub(crate) fn ok_text(stdout: String) -> Self {
         Self {
             exit_code: EXIT_OK,
@@ -529,38 +534,25 @@ fn lock_selection<'a>(
     Ok(locked)
 }
 
-// Directory locks follow the inode across detach_devices' rename. Only claim
-// abandoned trees here, then release the registry before recursive cleanup.
-fn reap_delete_tombstones(ctx: &SimctlContext) -> Result<(), String> {
-    let registry = crate::store::lock_device_set(&ctx.paths)?;
-    let mut claimed = Vec::new();
-    let entries = fs::read_dir(ctx.paths.state_dir.join("devices"))
-        .map_err(|e| format!("read devices: {e}"))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("read device entry: {e}"))?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|name| name.starts_with(".deleted-")) else {
-            continue;
-        };
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            let layout = device_layout(&ctx.paths, name);
-            if let Some(guard) = crate::template::try_device_lock(&layout)? {
-                claimed.push((layout.device_dir, guard));
-            }
-        }
-    }
-    drop(registry.unlock());
-    drop(registry);
-    for (path, _guard) in claimed {
-        crate::session::remove_dir_tree(&path, ctx.engine)?;
-    }
-    Ok(())
+fn reap_delete_tombstones(ctx: &SimctlContext) -> String {
+    let registry = match crate::store::lock_device_set(&ctx.paths) {
+        Ok(file) => file,
+        Err(err) => return format!("warning: clean device tombstones: {err}\n"),
+    };
+    crate::session::reap_abandoned_dirs(
+        &ctx.paths.state_dir.join("devices"),
+        ".deleted-",
+        registry,
+        |path| crate::session::remove_dir_tree(path, ctx.engine),
+    )
 }
 
 fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
-    if let Err(err) = reap_delete_tombstones(ctx) {
-        return SimctlOutcome::err(1, err);
-    }
+    let warnings = reap_delete_tombstones(ctx);
+    delete_devices(ctx, target).with_warnings(&warnings)
+}
+
+fn delete_devices(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
     let (runtimes, set) = match load_inventory(&ctx.paths) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -643,9 +635,11 @@ fn detach_devices(
 }
 
 fn exec_erase(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
-    if let Err(err) = reap_delete_tombstones(ctx) {
-        return SimctlOutcome::err(1, err);
-    }
+    let warnings = reap_delete_tombstones(ctx);
+    erase_devices(ctx, target).with_warnings(&warnings)
+}
+
+fn erase_devices(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
     let set = match load_device_set(&ctx.paths) {
         Ok(set) => set,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -1522,24 +1516,25 @@ fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlO
     let rt = find_device_runtime(&runtimes, &dev);
     let target_arch = crate::ipa::target_arch(rt);
     let scratch = ctx.paths.state_dir.join("tmp");
-    if let Err(err) = crate::ipa::reap_install_staging(&scratch) {
-        return SimctlOutcome::err(1, format!("simctl install: clean staging: {err}"));
-    }
-    let prepared = match crate::ipa::prepare_install_app(app_path, target_arch, &scratch) {
-        Ok(prepared) => prepared,
-        Err(err) => return SimctlOutcome::err(1, format!("simctl install: {err}")),
+    let warnings = crate::ipa::reap_install_staging(&scratch);
+    let install = || {
+        let prepared = match crate::ipa::prepare_install_app(app_path, target_arch, &scratch) {
+            Ok(prepared) => prepared,
+            Err(err) => return SimctlOutcome::err(1, format!("simctl install: {err}")),
+        };
+        let app_path = prepared.app_path();
+        if let (Some(record), Some(appctl)) = (maybe_rec, appctl_darwin_path(rt)) {
+            return exec_install_booted(&record, &data_dir, &appctl, app_path, ctx.engine);
+        }
+        if sess_state != SessionState::Dead {
+            return SimctlOutcome::err(EXIT_UNSUPPORTED, "in-guest appctl bridge is unavailable");
+        }
+        if let Err(err) = crate::session::install_app(&data_dir, app_path, ctx.engine) {
+            return SimctlOutcome::err(1, err);
+        }
+        SimctlOutcome::ok_text(String::new())
     };
-    let app_path = prepared.app_path();
-    if let (Some(record), Some(appctl)) = (maybe_rec, appctl_darwin_path(rt)) {
-        return exec_install_booted(&record, &data_dir, &appctl, app_path, ctx.engine);
-    }
-    if sess_state != SessionState::Dead {
-        return SimctlOutcome::err(EXIT_UNSUPPORTED, "in-guest appctl bridge is unavailable");
-    }
-    if let Err(err) = crate::session::install_app(&data_dir, app_path, ctx.engine) {
-        return SimctlOutcome::err(1, err);
-    }
-    SimctlOutcome::ok_text(String::new())
+    install().with_warnings(&warnings)
 }
 
 fn exec_install_booted(
@@ -2322,6 +2317,62 @@ mod tests {
         assert!(!active.exists());
         assert!(link.is_symlink());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn abandoned_cleanup_errors_warn_without_blocking_erase_delete_or_install()
+    -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (root, ctx, _) = selector_fixture();
+        let tombstone = ctx.paths.state_dir.join("devices/.deleted-blocked");
+        let staging = ctx.paths.state_dir.join("tmp/xsim-install-blocked");
+        fs::create_dir_all(&tombstone)?;
+        fs::create_dir_all(&staging)?;
+        fs::write(staging.join("payload"), [])?;
+        // Fail at lock acquisition for the tombstone and removal for staging.
+        fs::set_permissions(&tombstone, fs::Permissions::from_mode(0o000))?;
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o500))?;
+        // A privileged process can still open mode 000 directories.
+        if fs::File::open(&tombstone).is_ok() {
+            return fs::remove_dir_all(root);
+        }
+        let app = root.join("Host.app");
+        fs::create_dir(&app)?;
+        fs::write(
+            app.join("Info.plist"),
+            concat!(
+                "<plist><dict><key>CFBundleIdentifier</key><string>dev.test.Host</string>",
+                "<key>CFBundleExecutable</key><string>Host</string></dict></plist>"
+            ),
+        )?;
+        fs::write(app.join("Host"), [])?;
+        let erase = exec_erase(&ctx, &EraseTarget::Device("second".into()));
+        let delete = exec_delete(&ctx, &DeleteTarget::Device("third".into()));
+        let install = exec_install(&ctx, "second", &app);
+        for path in [&tombstone, &staging] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        for (out, name) in [
+            (erase, ".deleted-blocked"),
+            (delete, ".deleted-blocked"),
+            (install, "xsim-install-blocked"),
+        ] {
+            assert_eq!(out.exit_code, EXIT_OK, "{out:?}");
+            assert_eq!(out.stdout, "");
+            assert!(
+                out.stderr.starts_with("warning:") && out.stderr.contains(name),
+                "{out:?}"
+            );
+        }
+        assert!(!device_layout(&ctx.paths, "third").device_dir.exists());
+        assert!(
+            device_layout(&ctx.paths, "second")
+                .data_dir
+                .join(crate::session::PENDING_OFFLINE_INSTALLS_REL)
+                .join("dev.test.Host/Host.app/Host")
+                .is_file()
+        );
+        fs::remove_dir_all(root)
     }
 
     #[test]

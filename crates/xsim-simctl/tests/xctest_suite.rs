@@ -1207,58 +1207,79 @@ esac
 }
 
 #[test]
+fn hosted_timeout_allows_guest_teardown_and_collects_partial_artifacts() -> std::io::Result<()> {
+    hosted_timeout_case(false)
+}
+
+#[test]
+fn hosted_outer_watchdog_terminates_and_collects_partial_artifacts() -> std::io::Result<()> {
+    hosted_timeout_case(true)
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "isolate the fake engine PATH and capture stderr in a child test"
 )]
-fn hosted_timeout_allows_guest_teardown_and_collects_partial_artifacts() {
+fn hosted_timeout_case(outer: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     const ROOT: &str = "XSIM_TEST_HOSTED_ROOT";
     if let Some(root) = std::env::var_os(ROOT) {
-        run_hosted_timeout_fixture(Path::new(&root)).unwrap();
-        return;
+        return run_hosted_timeout_fixture(Path::new(&root), outer);
     }
     let root = fresh_temp_dir("hosted-timeout");
     let engine = root.join("docker");
+    let (name, wait, invalid) = if outer {
+        (
+            "hosted_outer_watchdog_terminates_and_collects_partial_artifacts",
+            "exec sleep 30",
+            "XSIM_XCTEST_TIMEOUT_SECS",
+        )
+    } else {
+        (
+            "hosted_timeout_allows_guest_teardown_and_collects_partial_artifacts",
+            "sleep 1.1",
+            "XSIM_XCTEST_HOSTED_TIMEOUT_SECS",
+        )
+    };
     fs::write(
         &engine,
-        r#"#!/bin/sh
+        format!(
+            r#"#!/bin/sh
 set -eu
 test "$1" = exec
 test "$7" = exit || exit 0
 test "$9" = 1
-sleep 1.1
+{wait}
 exit 124
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "hosted_timeout_allows_guest_teardown_and_collects_partial_artifacts",
-            "--nocapture",
-        ])
+"#
+        ),
+    )?;
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o755))?;
+    let result = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", name, "--nocapture"])
         .env(ROOT, &root)
         .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
-        .output()
-        .unwrap();
+        .output()?;
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("warning: invalid XSIM_XCTEST_HOSTED_TIMEOUT_SECS"),
+    assert_eq!(
+        stderr
+            .matches(&format!("warning: invalid {invalid}"))
+            .count(),
+        1,
         "{stderr}"
     );
     assert!(stderr.contains("XSIM_XCTEST_TIMEOUT_SECS"), "{stderr}");
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root)
 }
 
-fn run_hosted_timeout_fixture(root: &Path) -> std::io::Result<()> {
+fn run_hosted_timeout_fixture(root: &Path, outer: bool) -> std::io::Result<()> {
     let mut ctx = hosted_fixture(root)?;
+    let (hosted, legacy) = if outer { ("1", "bad") } else { ("bad", "1") };
     ctx.env_vars
-        .insert("XSIM_XCTEST_HOSTED_TIMEOUT_SECS".into(), "bad".into());
+        .insert("XSIM_XCTEST_HOSTED_TIMEOUT_SECS".into(), hosted.into());
     ctx.env_vars
-        .insert("XSIM_XCTEST_TIMEOUT_SECS".into(), "1".into());
+        .insert("XSIM_XCTEST_TIMEOUT_SECS".into(), legacy.into());
     let script = r#"
 case "$2" in
   install) exit 0 ;;
@@ -1276,6 +1297,11 @@ esac
 "#;
     let run = staged_run(&ctx, root, script, &["--coverage"])?;
     assert_eq!(run.exit_code, 1, "{run:?}");
+    assert_eq!(
+        run.stderr.contains("hosted wait watchdog"),
+        outer,
+        "{run:?}"
+    );
     for marker in [
         "hosted test app `dev.test.Host` timed out",
         "partial-stdout",

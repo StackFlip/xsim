@@ -1194,37 +1194,55 @@ def _wait_hosted_app(
     *,
     mode: str = "exit",
     timeout_secs: int | None = None,
-) -> bool:
+) -> str | None:
     if installed_app is None or not container_name:
-        return False
+        return None
     if timeout_secs is None:
-        timeout_secs = _hosted_timeout(args.replace_dead, env)
+        timeout_secs = args.command_timeout
     needle = str(installed_app).removeprefix("/Volumes/SystemRoot")
     out_dir = str(TESTS).removeprefix("/Volumes/SystemRoot") + "/output"
-    proc = _run_command(
-        args,
-        udid,
-        [
-            engine,
-            "exec",
-            container_name,
-            "python3",
-            "-I",
-            "-c",
-            _HOSTED_WAIT_SCRIPT,
-            mode,
-            needle,
-            str(timeout_secs) if timeout_secs is not None else "inf",
-            f"{out_dir}/host.stdout.log",
-            f"{out_dir}/host.stderr.log",
-        ],
-        env,
-        limit=timeout_secs + HOSTED_WAIT_OUTER_GRACE if timeout_secs is not None else None,
-    )
-    if mode == "exit" and proc.returncode == 124:
-        _run_command(args, udid, [binary, "simctl", "terminate", udid, bundle_id], env)
-        return True
-    return False
+    diagnosis = ""
+    try:
+        proc = _run_command(
+            args,
+            udid,
+            [
+                engine,
+                "exec",
+                container_name,
+                "python3",
+                "-I",
+                "-c",
+                _HOSTED_WAIT_SCRIPT,
+                mode,
+                needle,
+                str(timeout_secs) if timeout_secs is not None else "inf",
+                f"{out_dir}/host.stdout.log",
+                f"{out_dir}/host.stderr.log",
+            ],
+            env,
+            limit=timeout_secs + HOSTED_WAIT_OUTER_GRACE if timeout_secs is not None else None,
+        )
+    except RunFailure as exc:
+        if exc.kind != Failure.RUNNER_TIMEOUT:
+            raise
+        diagnosis = f"hosted wait watchdog: {exc}\n"
+    else:
+        if mode != "exit" or proc.returncode != 124:
+            return None
+    try:
+        term = _run_command(
+            args,
+            udid,
+            [binary, "simctl", "terminate", udid, bundle_id],
+            env,
+            limit=args.command_timeout or timeout_secs,
+        )
+        if term.returncode:
+            diagnosis += f"terminate failed ({term.returncode}): {term.stderr}\n"
+    except RUN_ERRORS as exc:
+        diagnosis += f"terminate failed: {exc}\n"
+    return f"{diagnosis}hosted test app {bundle_id} timed out"
 
 
 def _run_hosted(
@@ -1242,7 +1260,7 @@ def _run_hosted(
     env["SIMCTL_CHILD_XSIM_SPAWN_STDOUT_PATH"] = str(TESTS / "output/host.stdout.log")
     env["SIMCTL_CHILD_XSIM_SPAWN_STDERR_PATH"] = str(TESTS / "output/host.stderr.log")
     _run_command(args, udid, [binary, "simctl", "terminate", udid, hosted_bundle_id], env)
-    _wait_hosted_app(
+    timeout = _wait_hosted_app(
         args,
         binary,
         udid,
@@ -1254,27 +1272,32 @@ def _run_hosted(
         mode="gone",
         timeout_secs=2,
     )
-    proc = _run_command(
-        args, udid, [binary, "simctl", "launch", udid, hosted_bundle_id, *target.command_line_args], env
-    )
-    timed_out = False
-    if proc.returncode == 0:
-        timed_out = _wait_hosted_app(
-            args, binary, udid, hosted_bundle_id, installed_app, engine, container_name, env, mode="exit"
+    parts = []
+    code = 124
+    if timeout is None:
+        proc = _run_command(
+            args, udid, [binary, "simctl", "launch", udid, hosted_bundle_id, *target.command_line_args], env
         )
-    stdout_log = output / "host.stdout.log"
-    stderr_log = output / "host.stderr.log"
-    stdout_txt = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.is_file() else ""
-    stderr_txt = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.is_file() else ""
-    combined = "\n".join(part for part in (proc.stdout, proc.stderr, stdout_txt, stderr_txt) if part)
-    if proc.returncode:
-        launch_err = f"{proc.stdout.strip()} {proc.stderr.strip()}"
-        combined += f"\nlaunch {hosted_bundle_id} failed ({proc.returncode}): {launch_err}"
-    if timed_out:
-        combined += f"\nhosted test app {hosted_bundle_id} timed out"
+        code = proc.returncode
+        parts.extend((proc.stdout, proc.stderr))
+        if code == 0:
+            timeout = _wait_hosted_app(args, binary, udid, hosted_bundle_id, installed_app, engine, container_name, env)
+        else:
+            parts.append(f"launch {hosted_bundle_id} failed ({code}): {proc.stdout.strip()} {proc.stderr.strip()}")
+    for name in ("host.stdout.log", "host.stderr.log"):
+        path = output / name
+        if path.is_file() and not path.is_symlink():
+            try:
+                parts.append(path.read_text(encoding="utf-8", errors="replace"))
+            except OSError as exc:
+                if timeout is None:
+                    raise
+                parts.append(f"read {name}: {exc}")
+    if timeout:
         # Let _invoke collect events and profiles before the shard reports the timeout.
-        return 124, combined
-    return proc.returncode, combined
+        parts.append(timeout)
+        code = 124
+    return code, "\n".join(part for part in parts if part)
 
 
 def _stage_device(
@@ -1370,6 +1393,7 @@ def _invoke(
             except RUN_ERRORS as exc:
                 raise RunFailure(Failure.STAGING, str(exc)) from exc
             output = data / "tmp/xsim-tests/output"
+        rc = None
         try:
             if target.framework == "xcuitest" and (app := target.ui_target_app_path) and app.is_dir():
                 _install_target_app(args, binary, udid, app, env, "UI target")
@@ -1403,7 +1427,7 @@ def _invoke(
                 try:
                     _device_shell(engine, 'rm -rf -- "$1/xsim-devtools" "$1/xsim-tests"', output.parent.parent)
                 except RUN_ERRORS as exc:
-                    if not interrupted:
+                    if not interrupted and rc != 124:
                         raise RunFailure(Failure.STAGING, str(exc)) from exc
                     print(f"Staging cleanup failed for {udid}: {exc}", file=sys.stderr)
 
@@ -1484,22 +1508,24 @@ def _hosted_timeout(replace_dead: bool, env: dict[str, str]) -> int | None:
     """Match RunOptions.hosted_timeout, including the legacy variable and u64 range."""
     hosted = "XSIM_XCTEST_HOSTED_TIMEOUT_SECS"
     legacy = "XSIM_XCTEST_TIMEOUT_SECS"
+    selected = None
     for key in (hosted, legacy):
         if key not in env:
             continue
         digits = env[key].strip().lstrip("0")
         if digits.isascii() and digits.isdigit() and len(digits) <= 20 and (seconds := int(digits)) < 2**64:
-            return seconds
-        if key == hosted:
-            print(f"xsim: warning: invalid {hosted} (expected positive seconds), trying {legacy}", file=sys.stderr)
-    return 120 if replace_dead else None
+            selected = selected or seconds
+            continue
+        action = f"trying {legacy}" if key == hosted else "ignoring it"
+        print(f"xsim: warning: invalid {key} (expected positive seconds), {action}", file=sys.stderr)
+    return selected or (120 if replace_dead else None)
 
 
 def _run_command(
     args: argparse.Namespace, udid: str, cmd: list[str], env: dict[str, str], *, limit: int | None = None
 ) -> subprocess.CompletedProcess[str]:
     if limit is None:
-        limit = _hosted_timeout(args.replace_dead, env)
+        limit = args.command_timeout
     deadline = time.monotonic() + limit if limit is not None else None
     with subprocess.Popen(
         cmd,
@@ -1842,6 +1868,7 @@ def _parse_args(argv: list[str] | None) -> tuple[argparse.Namespace, list[str]]:
         parser.error("Expected one or more available devices")
     if args.shards is not None:
         devices = devices[: args.shards]
+    args.command_timeout = _hosted_timeout(args.replace_dead, dict(os.environ))
     return args, devices
 
 

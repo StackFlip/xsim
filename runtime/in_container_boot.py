@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""In-container boot supervisor executed inside `localhost/xsim-runtime` OCI containers."""
+"""xsim container boot supervisor."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 CONTAINER_SOCKET_MOUNT = "/run/xsim"
@@ -59,7 +59,6 @@ def is_valid_tz_name(zone: str) -> bool:
 
 
 def resolve_host_tz(raw: str | None, zoneinfo_dir: Path = ZONEINFO_CONTAINER_DIR) -> tuple[str, str | None]:
-    """Validate `XSIM_HOST_TZ` or fall back to `UTC` with warning."""
     zone = (raw or "").strip()
     if not zone:
         return FALLBACK_TZ, None
@@ -199,7 +198,6 @@ FULL_ONDEMAND_EAGER_JOBS = (
     "com.apple.sleepd",
 )
 
-# Daemons logged under `logs/` with `--debug-logs` or `XSIM_CAPTURE_UI_DAEMON_LOGS=1`.
 CAPTURE_LOG_JOBS = (
     "com.apple.iconservices.iconservicesagent",
     "com.apple.PosterBoard",
@@ -276,7 +274,6 @@ def _unlink_stale_run_entries(run_dir: Path) -> None:
 
 
 def ensure_prefix_accounts(prefix: Path) -> list[str]:
-    """Seed accounts, resolv.conf and Darling launchd overrides."""
     etc_dir = prefix / "private/etc"
     if not (etc_dir / "passwd").is_file():
         subprocess.run(
@@ -351,7 +348,6 @@ def ensure_prefix_accounts(prefix: Path) -> list[str]:
 
 
 def ensure_networking_writable_dirs(data_dir: Path) -> None:
-    """Keep service directories writable across UIDs."""
     specs: tuple[tuple[str, int], ...] = (
         ("private/var/protected/trustd/private", 2),
         ("Library/Keychains/Analytics", 2),
@@ -382,7 +378,7 @@ def ensure_device_data(data_dir: Path) -> None:
     prefs_dir = data_dir / "Library/Preferences"
     prefs_dir.mkdir(parents=True, exist_ok=True)
     defaults: tuple[tuple[str, dict[str, object]], ...] = (
-        # Match simctl's initial locale before PosterBoard builds its first gallery.
+        # Set the locale before PosterBoard starts.
         (".GlobalPreferences.plist", {"AppleLocale": "en_US", "AppleLanguages": ["en-US"]}),
         (
             "com.apple.assistant.support.plist",
@@ -420,7 +416,6 @@ def _strip_acl_xattrs(target: Path) -> None:
 
 
 def ensure_icons_cache_ownership(data_dir: Path) -> bool:
-    """Set IconsCache ownership and modes, stripping ACLs."""
     cache_dir = data_dir / ICONS_CACHE_REL
     if not cache_dir.is_dir() or cache_dir.is_symlink():
         return False
@@ -581,7 +576,6 @@ def stage_boot_configurations(
     device_unmigrated: bool = False,
     host_tz: str | None = None,
 ) -> dict[str, object]:
-    """Generate `config/`, `ui-config/`, and optional `deferred-config/` job plists."""
     session_darwin = darwin_path(CONTAINER_SESSION_MOUNT)
     overlay_darwin = darwin_path(CONTAINER_OVERLAY_MOUNT)
     prepared_darwin = darwin_path(CONTAINER_PREPARED_MOUNT)
@@ -611,15 +605,13 @@ def stage_boot_configurations(
 
     if has_bridge("XsimSpawnStdioSim.dylib", "spawn_stdio_sim"):
         sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimSpawnStdioSim.dylib")
-    if (bridges_dir / "XsimA11yHostSim.dylib").is_file():
-        sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimA11yHostSim.dylib")
-        base_env["XSIM_A11Y_SOCKET"] = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/a11y.sock"
-    if (bridges_dir / "XsimWebInspectorSim.dylib").is_file():
-        sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimWebInspectorSim.dylib")
-        base_env["XSIM_WEBINSPECTOR_SOCKET"] = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/webinspector.sock"
+    sock_root = darwin_path(CONTAINER_SOCKET_MOUNT)
+    for lib, socket in (("XsimA11yHostSim.dylib", "a11y"), ("XsimWebInspectorSim.dylib", "webinspector")):
+        if (bridges_dir / lib).is_file():
+            sim_inject_paths.append(f"{prepared_darwin}/bridges/{lib}")
+            base_env[f"XSIM_{socket.upper()}_SOCKET"] = f"{sock_root}/{socket}.sock"
     if (bridges_dir / "XsimNetProxySim.dylib").is_file():
         sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimNetProxySim.dylib")
-        sock_root = darwin_path(CONTAINER_SOCKET_MOUNT)
         base_env["XSIM_NET_ACTIVE_FLAG"] = f"{sock_root}/net-active"
         base_env["XSIM_SERVE_SOCKET"] = f"{sock_root}/serve.sock"
     sim_inject = ":".join(sim_inject_paths)
@@ -627,7 +619,7 @@ def stage_boot_configurations(
     if has_bridge("XsimAudioHostSim.dylib", "audio_host_sim"):
         audio_bridge_darwin = f"{prepared_darwin}/bridges/XsimAudioHostSim.dylib"
         base_env["XSIM_AUDIO_HOST_BRIDGE"] = "1"
-        base_env["XSIM_AUDIO_SOCKET"] = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/audio.sock"
+        base_env["XSIM_AUDIO_SOCKET"] = f"{sock_root}/audio.sock"
     child_env: dict[str, str] = {
         **base_env,
         "XSIM_IOSURFACE_HOST_BRIDGE": "1",
@@ -639,7 +631,7 @@ def stage_boot_configurations(
         cleaned_target = metal_target_prog.strip()
         if cleaned_target:
             child_env["XSIM_METAL_HOST_TARGET_PROG"] = cleaned_target
-        # Omit XSIM_CA_SOFTWARE_RENDERER here: launchd_sim locks Bootstrap.Child keys against per-job overrides.
+        # Leave XSIM_CA_SOFTWARE_RENDERER overridable per job.
     else:
         child_env["XSIM_CA_SOFTWARE_RENDERER"] = "1"
     # With a shared cache, launchd_sim itself needs no eager inserts.
@@ -702,7 +694,7 @@ def stage_boot_configurations(
         src = resolve_job_plist(runtime_root, label)
         dst = jobs_dir / f"{label}.plist"
         dst.unlink(missing_ok=True)
-        # Relative target preserves Darling's `/Volumes/SystemRoot` root translation.
+        # Preserve Darling root translation.
         dst.symlink_to(os.path.relpath(src.resolve(), jobs_dir.resolve()))
 
     def write_ondemand_job(jobs_dir: Path, label: str) -> None:
@@ -713,10 +705,8 @@ def stage_boot_configurations(
 
     config_dir = session_dir / "config"
     config_jobs = config_dir / "jobs"
-    ui_config_dir = session_dir / "ui-config"
-    ui_jobs = ui_config_dir / "jobs"
-    deferred_dir = session_dir / "deferred-config"
-    deferred_jobs = deferred_dir / "jobs"
+    ui_jobs = session_dir / "ui-config/jobs"
+    deferred_jobs = session_dir / "deferred-config/jobs"
 
     for d in (config_jobs, ui_jobs, deferred_jobs):
         d.mkdir(parents=True, exist_ok=True)
@@ -727,12 +717,7 @@ def stage_boot_configurations(
     if metal_enabled:
         base_extra["XSIM_CA_SOFTWARE_RENDERER"] = "1"
     for label in REWRITTEN_BASE_JOBS:
-        write_rewritten_job(
-            config_jobs,
-            label,
-            base_extra,
-            ondemand=(label == "com.apple.diagnosticd"),
-        )
+        write_rewritten_job(config_jobs, label, base_extra, ondemand=label == "com.apple.diagnosticd")
 
     base_symlinks = list(CORE_SYMLINK_JOBS)
     deferred_list = list(DEFERRED_SYMLINK_JOBS)
@@ -741,7 +726,7 @@ def stage_boot_configurations(
         deferred_list.extend(FULL_DEFERRED_SYMLINK_JOBS)
         for label in FULL_ONDEMAND_EAGER_JOBS:
             write_ondemand_job(config_jobs, label)
-        # chronod needs a locale token both to cache and to reuse widget descriptors.
+        # chronod needs a locale token for its widget cache.
         for label in (*FULL_OPTIONAL_ONDEMAND_JOBS, "com.apple.localizationswitcherd"):
             if (runtime_root / "System/Library/LaunchDaemons" / f"{label}.plist").is_file():
                 write_ondemand_job(config_jobs, label)
@@ -960,7 +945,6 @@ def build_host_services_spec(
     disable_shm_ring: bool = False,
     iosurface_diag: bool = False,
 ) -> list[HostService]:
-    """Build display and Metal service specs."""
     display_bin = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
     socket_darwin = darwin_path(CONTAINER_SOCKET_MOUNT)
     coresim_darwin = darwin_path(CONTAINER_CORESIM_MOUNT)
@@ -982,6 +966,10 @@ def build_host_services_spec(
         f"DYLD_FRAMEWORK_PATH={display_bin}",
         f"DYLD_LIBRARY_PATH={display_bin}",
     ]
+
+    def inserts(*libs: str) -> str:
+        return "DYLD_INSERT_LIBRARIES=" + ":".join(f"{display_bin}/{lib}.dylib" for lib in libs)
+
     services = [
         (
             "iosurface-remote-server",
@@ -992,11 +980,7 @@ def build_host_services_spec(
                 "XSIM_HOST_XPC_STRING_WIRE=1",
                 "XSIM_IOSURFACE_QUIET=1",
                 *(["XSIM_IOSURFACE_DIAG=1"] if iosurface_diag else []),
-                "DYLD_INSERT_LIBRARIES="
-                + ":".join(
-                    f"{display_bin}/{lib}"
-                    for lib in ("XsimUlock.dylib", "XsimXPCShmem.dylib", "XsimXPCStringWire.dylib")
-                ),
+                inserts("XsimUlock", "XsimXPCShmem", "XsimXPCStringWire"),
             ],
             [
                 f"{display_bin}/iosurface-remote-server",
@@ -1019,11 +1003,7 @@ def build_host_services_spec(
                     else []
                 ),
                 *trace_env,
-                "DYLD_INSERT_LIBRARIES="
-                + ":".join(
-                    f"{display_bin}/{lib}"
-                    for lib in ("XsimLog.dylib", "XsimWeakMap.dylib", "XsimFence.dylib", "XsimUlock.dylib")
-                ),
+                inserts("XsimLog", "XsimWeakMap", "XsimFence", "XsimUlock"),
             ],
             [
                 f"{display_bin}/sfb-listener",
@@ -1060,11 +1040,7 @@ def build_host_services_spec(
             "XSIM_HOST_XPC_STRING_WIRE=1",
             "XSIM_HOST_XPC_SHMEM_WIRE=1",
             *trace_env,
-            "DYLD_INSERT_LIBRARIES="
-            + ":".join(
-                f"{display_bin}/{lib}"
-                for lib in ("XsimUlock.dylib", "XsimXPCStringWire.dylib", "XsimXPCShmemWire.dylib")
-            ),
+            inserts("XsimUlock", "XsimXPCStringWire", "XsimXPCShmemWire"),
         ]
         metal_args = [
             f"{display_bin}/metal-sim-server",
@@ -1157,7 +1133,7 @@ def _sample_shm_ratios(
     shm_path: Path,
     cache: ShmCache | None = None,
 ) -> tuple[float, float, int] | None:
-    """Sample nonblack fraction, colorful fraction and color count from XSFR."""
+    """Return nonblack fraction, colorful fraction and color count."""
     if not shm_path.is_file():
         return None
     with contextlib.suppress(OSError, ValueError, struct.error):
@@ -1241,7 +1217,6 @@ def _shm_has_home_ui(
 
 
 def _ensure_owned_uid_gid(root: Path, uid: int = 1000, gid: int = 1000) -> None:
-    """Recursively chown without following symlinks."""
     stack: list[Path] = [root]
     while stack:
         cur = stack.pop()
@@ -1269,6 +1244,9 @@ def _shm_has_full_wallpaper(
     return non_black >= 0.85 and colorful >= 0.30
 
 
+DEFAULT_DEFERRED_TIMEOUT_S = 120.0
+MAX_POLL_TIMEOUT_S = (2**31 - 1) // 1000
+HOME_WAIT_DIAG_S = 90.0
 DEFERRED_WALLPAPER_SETTLE_DELAY_S = 0.25
 DEFERRED_NO_WALLPAPER_FALLBACK_S = 25.0
 
@@ -1295,6 +1273,94 @@ def _should_trigger_deferred_jobs(
     ):
         return True
     return (now_mono - home_seen_at) >= DEFERRED_NO_WALLPAPER_FALLBACK_S
+
+
+def _wait_for_home(
+    wait: Callable[[float], bool],
+    phases: dict[str, float],
+    write: Callable[[], None],
+    start: float,
+    marker: Path,
+    shm: Path,
+    profile: str,
+    migration: Path | None,
+) -> bool:
+    def mark_phase(key: str) -> None:
+        phases[key] = round((time.monotonic() - start) * 1000, 2)
+        write()
+
+    if marker.is_file():
+        if _sample_shm_ratios(shm) is not None:
+            mark_phase("first_frame_ms")
+        mark_phase("home_ui_seen_ms")
+        mark_phase("home_ready_ms")
+        return not wait(0)
+    home = wallpaper = None
+    cache: ShmCache = {}
+    deadline = time.monotonic() + HOME_WAIT_DIAG_S
+    delay = 0.0
+    while not wait(delay):
+        delay = 0.05
+        exists = marker.is_file()
+        if "first_frame_ms" not in phases and _sample_shm_ratios(shm, cache) is not None:
+            mark_phase("first_frame_ms")
+        now = time.monotonic()
+        if home is None:
+            if exists or _shm_has_home_ui(shm, cache):
+                home = now
+                mark_phase("home_ui_seen_ms")
+            elif now >= deadline and "home_wait_timeout_ms" not in phases:
+                mark_phase("home_wait_timeout_ms")
+                print(f"[xsim-boot] Home UI unseen after {HOME_WAIT_DIAG_S}s, still polling", file=sys.stderr)
+        if (
+            not exists
+            and home is not None
+            and profile != "fast"
+            and wallpaper is None
+            and _shm_has_full_wallpaper(shm, cache)
+        ):
+            wallpaper = now
+            mark_phase("wallpaper_seen_ms")
+        if _should_trigger_deferred_jobs(
+            boot_profile=profile,
+            home_ready_exists=exists,
+            home_seen_at=home,
+            wallpaper_seen_at=wallpaper,
+            now_mono=now,
+            migration_ready=migration is None or migration.is_file(),
+        ):
+            if not exists:
+                with contextlib.suppress(OSError):
+                    marker.write_text("1\n")
+            mark_phase("home_ready_ms")
+            return True
+    return False
+
+
+def _run_deferred(prefix: Path, args: list[str]) -> int:
+    timeout = DEFAULT_DEFERRED_TIMEOUT_S
+    if (raw := os.getenv("XSIM_DEFERRED_TIMEOUT_SECS")) is not None:
+        try:
+            value = float(raw)
+            if not 0 < value <= MAX_POLL_TIMEOUT_S:
+                raise ValueError
+            timeout = value
+        except ValueError:
+            print(f"[xsim-boot] invalid XSIM_DEFERRED_TIMEOUT_SECS, using {timeout}s", file=sys.stderr)
+    try:
+        return run_darling(
+            prefix,
+            "shell",
+            "/usr/bin/env",
+            "-i",
+            "XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1",
+            *args,
+            check=False,
+            timeout=timeout,
+        ).returncode
+    except subprocess.TimeoutExpired:
+        print(f"[xsim-boot] deferred bootstrap timed out after {timeout}s", file=sys.stderr)
+        return 124
 
 
 def _raise_nofile_soft_limit(min_soft: int = 65536) -> None:
@@ -1440,8 +1506,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _ensure_owned_uid_gid(device_dir, os.geteuid(), os.getegid())
                 device_owned_stamp.write_text("1\n")
         icons_cache_owned = ensure_icons_cache_ownership(data_dir)
-        target_uid = 1000 if os.geteuid() == 0 else os.geteuid()
-        target_gid = 1000 if os.getegid() == 0 else os.getegid()
+        target_uid, target_gid = os.geteuid() or 1000, os.getegid() or 1000
         for owned_root in (
             session_dir / "config",
             session_dir / "ui-config",
@@ -1591,76 +1656,27 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         write_boot_phases()
 
-        def mark_phase(key: str) -> None:
-            if key not in phases:
-                phases[key] = elapsed()
-                write_boot_phases()
-
         print("XSIM_BOOT_DISPATCHED", json.dumps(phases), flush=True)
-
-        marker = session_dir / "home-ready"
-        ready = marker.is_file()
-        loaded = not staged["deferred_jobs"]
-        home_seen_at: float | None = None
-        wallpaper_seen_at: float | None = None
-        shm_path = socket_dir / "frames.shm"
-        cache: ShmCache = {}
         with _install_stop_handlers() as wait:
-            delay = 0.0
-            while not wait(delay):
-                if ready and loaded:
-                    delay = 0.5
-                    continue
-                delay = 0.05
-                exists = marker.is_file()
-                if "first_frame_ms" not in phases and _sample_shm_ratios(shm_path, cache=cache) is not None:
-                    mark_phase("first_frame_ms")
-                if home_seen_at is None and (exists or _shm_has_home_ui(shm_path, cache=cache)):
-                    home_seen_at = time.monotonic()
-                    mark_phase("home_ui_seen_ms")
-                if (
-                    not exists
-                    and home_seen_at is not None
-                    and args.boot_profile != "fast"
-                    and wallpaper_seen_at is None
-                    and _shm_has_full_wallpaper(shm_path, cache=cache)
-                ):
-                    wallpaper_seen_at = time.monotonic()
-                    mark_phase("wallpaper_seen_ms")
-                if not _should_trigger_deferred_jobs(
-                    boot_profile=str(args.boot_profile),
-                    home_ready_exists=exists,
-                    home_seen_at=home_seen_at,
-                    wallpaper_seen_at=wallpaper_seen_at,
-                    now_mono=time.monotonic(),
-                    migration_ready=(not device_unmigrated) or migration_plist.is_file(),
-                ):
-                    continue
-                if not ready:
-                    ready = True
-                    if not exists:
-                        with contextlib.suppress(OSError):
-                            marker.write_text("1\n")
-                    mark_phase("home_ready_ms")
-                if not loaded:
-                    loaded = True
+            if _wait_for_home(
+                wait,
+                phases,
+                write_boot_phases,
+                t_start,
+                session_dir / "home-ready",
+                socket_dir / "frames.shm",
+                args.boot_profile,
+                migration_plist if device_unmigrated else None,
+            ):
+                if staged["deferred_jobs"]:
                     t_def = time.monotonic()
-                    res_def = run_darling(
-                        prefix,
-                        "shell",
-                        "/usr/bin/env",
-                        "-i",
-                        "XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1",
-                        *bootstrap_args("deferred", "deferred"),
-                        check=False,
-                    )
+                    phases["deferred_rc"] = _run_deferred(prefix, bootstrap_args("deferred", "deferred"))
                     phases["deferred_jobs_ms"] = elapsed(t_def)
                     phases["deferred_done_ms"] = elapsed()
-                    phases["deferred_rc"] = res_def.returncode
                     write_boot_phases()
                     _sync_dserver_log(prefix, session_dir)
-                delay = 0.5
-
+                while not wait(0.5):
+                    pass
             with contextlib.suppress(subprocess.TimeoutExpired):
                 run_darling(prefix, "shutdown", check=False, timeout=1.8)
         return 0

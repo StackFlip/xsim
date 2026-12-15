@@ -838,6 +838,79 @@ pub(crate) fn make_dirs_writable_recursive(root: &Path) {
     }
 }
 
+// The registry covers discovery and claiming only. Directory locks remain
+// held across recursive removal, including after a device rename.
+pub(crate) fn reap_abandoned_dirs(
+    parent: &Path,
+    prefix: &str,
+    registry: File,
+    remove: impl Fn(&Path) -> Result<(), String>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut warnings = String::new();
+    let mut warn = |path: &Path, err: String| {
+        writeln!(
+            warnings,
+            "warning: cleanup of {} failed: {err}",
+            path.display()
+        )
+        .ok();
+    };
+    let mut claimed = Vec::new();
+    match fs::read_dir(parent) {
+        Err(err) => warn(parent, err.to_string()),
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        warn(parent, err.to_string());
+                        continue;
+                    }
+                };
+                if !entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(prefix.as_bytes())
+                {
+                    continue;
+                }
+                match claim_abandoned_dir(&entry) {
+                    Ok(Some(guard)) => claimed.push((entry.path(), guard)),
+                    Ok(None) => {}
+                    Err(err) => warn(&entry.path(), err.to_string()),
+                }
+            }
+        }
+    }
+    if let Err(err) = registry.unlock() {
+        warn(parent, err.to_string());
+    }
+    drop(registry);
+    for (path, _guard) in claimed {
+        if let Err(err) = remove(&path) {
+            warn(&path, err);
+        }
+    }
+    warnings
+}
+
+fn claim_abandoned_dir(entry: &fs::DirEntry) -> std::io::Result<Option<File>> {
+    if !entry.file_type()?.is_dir() {
+        return Ok(None);
+    }
+    let guard = match File::open(entry.path()) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    match guard.try_lock() {
+        Ok(()) => Ok(Some(guard)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
 /// Remove a directory tree, retrying inside Podman's subuid namespace when needed.
 ///
 /// # Errors
@@ -930,8 +1003,14 @@ fn prepare_boot_script(
     engine: ContainerEngine,
 ) -> Result<PathBuf, String> {
     prepare_boot_dirs(layout, fresh, engine)?;
-    drop(fs::remove_file(layout.session_dir.join("home-ready")));
-    drop(fs::remove_file(layout.session_dir.join("fleet-gpud.json")));
+    for name in ["home-ready", "boot-phases.json", "fleet-gpud.json"] {
+        let path = layout.session_dir.join(name);
+        if let Err(err) = fs::remove_file(&path)
+            && err.kind() != ErrorKind::NotFound
+        {
+            return Err(format!("remove stale `{}`: {err}", path.display()));
+        }
+    }
     let boot_script = layout.session_dir.join("in_container_boot.py");
     fs::write(&boot_script, EMBEDDED_IN_CONTAINER_BOOT_PY)
         .map_err(|e| format!("write `{}` failed: {e}", boot_script.display()))?;
@@ -953,7 +1032,6 @@ fn prepare_boot_dirs(
             "deferred-config",
             "logs",
             "spawn-env.json",
-            "boot-phases.json",
         ] {
             let p = layout.session_dir.join(sub);
             if p.is_dir() {
@@ -2368,9 +2446,20 @@ fn build_detached_run_argv(
     if engine == ContainerEngine::Docker {
         opts.etc_overlay_dir = prepare_docker_etc_overlay(socket_dir, &layout.session_dir, udid)?;
     }
-    launch
+    let (binary, mut argv) = launch
         .to_detached_run_argv_with_options(&opts)
-        .map_err(|e| format!("container spec error: {e}"))
+        .map_err(|e| format!("container spec error: {e}"))?;
+    if let Some(value) = env_vars.get("XSIM_DEFERRED_TIMEOUT_SECS") {
+        // Place the override after the engine's run verb, before the image.
+        argv.splice(
+            1..1,
+            [
+                "-e".to_owned(),
+                format!("XSIM_DEFERRED_TIMEOUT_SECS={value}"),
+            ],
+        );
+    }
+    Ok((binary, argv))
 }
 
 fn wait_launched_container_and_record(
@@ -3969,6 +4058,20 @@ mod tests {
     }
 
     #[test]
+    fn reaper_attempts_all_claimed_directories_after_removal_errors() -> std::io::Result<()> {
+        let root = PathBuf::from(format!("/tmp/xsim-reap-{}", now_nanos()));
+        fs::create_dir_all(root.join(".deleted-one"))?;
+        fs::create_dir(root.join(".deleted-two"))?;
+        let registry = File::open(&root)?;
+        registry.lock()?;
+        let warnings = reap_abandoned_dirs(&root, ".deleted-", registry, |_| Err("blocked".into()));
+        assert_eq!(warnings.matches("warning:").count(), 2);
+        assert!(warnings.contains(".deleted-one failed: blocked"));
+        assert!(warnings.contains(".deleted-two failed: blocked"));
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn remove_dir_tree_removes_nested_dirs_and_allows_missing_paths() {
         let root = PathBuf::from(format!("/tmp/xsim-simctl-rmtree-{}", now_nanos()));
         let nested = root.join("a/b/c");
@@ -4972,6 +5075,25 @@ mod tests {
     }
 
     #[test]
+    fn boot_preparation_clears_stale_readiness_and_reports_removal_errors() -> Result<(), String> {
+        let root = PathBuf::from(format!("/tmp/xsim-boot-prep-{}", now_nanos()));
+        let (paths, _, _) = make_synthetic_boot_inputs(&root, "D");
+        let layout = device_layout(&paths, "D");
+        let prepare = |fresh| prepare_boot_script(&layout, fresh, ContainerEngine::Docker);
+        prepare(false)?;
+        for name in ["home-ready", "boot-phases.json", "fleet-gpud.json"] {
+            let path = layout.session_dir.join(name);
+            fs::write(&path, "stale").map_err(|e| e.to_string())?;
+            prepare(false)?;
+            assert!(!path.exists());
+            fs::create_dir(&path).map_err(|e| e.to_string())?;
+            assert!(prepare(true).is_err_and(|err| err.contains(name)));
+            fs::remove_dir(path).map_err(|e| e.to_string())?;
+        }
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
+
+    #[test]
     fn build_detached_run_argv_wires_tz_memory_and_diag_env() {
         let root = PathBuf::from(format!("/tmp/xsim-simctl-tz-{}", now_nanos()));
         let udid = "44444444-5555-4666-8777-888888888888";
@@ -4984,6 +5106,7 @@ mod tests {
         fs::write(&boot_script, "#!/usr/bin/env python3\n").unwrap();
         let mut env = BTreeMap::new();
         env.insert("XSIM_HOST_TZ".to_owned(), "Asia/Tokyo".to_owned());
+        env.insert("XSIM_DEFERRED_TIMEOUT_SECS".into(), "45.5".into());
         env.insert("XSIM_CONTAINER_MEMORY_MB".to_owned(), "3072".to_owned());
         env.insert("XSIM_CI_PROFILE".to_owned(), "lavapipe-2x".to_owned());
         env.insert("XSIM_IOSURFACE_DIAG".to_owned(), "1".to_owned());
@@ -5003,6 +5126,7 @@ mod tests {
         let (_, argv) = build(&env).unwrap();
         for kv in [
             "XSIM_HOST_TZ=Asia/Tokyo",
+            "XSIM_DEFERRED_TIMEOUT_SECS=45.5",
             "XSIM_DISPLAY_SCALE=2",
             "XSIM_IOSURFACE_DIAG=1",
             "XSIM_CAPTURE_UI_DAEMON_LOGS=1",

@@ -86,40 +86,23 @@ const INSTALL_PREFIX: &str = "xsim-install-";
 
 // Only scan simctl's private tmp directory. Library callers can supply a
 // scratch parent that also contains their source bundles.
-pub(crate) fn reap_install_staging(parent: &Path) -> io::Result<()> {
-    let registry = match File::open(parent) {
+pub(crate) fn reap_install_staging(parent: &Path) -> String {
+    let registry = match File::open(parent).and_then(|file| {
+        file.lock()?;
+        Ok(file)
+    }) {
         Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return String::new(),
+        Err(err) => {
+            return format!(
+                "warning: lock install staging {}: {err}\n",
+                parent.display()
+            );
+        }
     };
-    registry.lock()?;
-    let mut claimed = Vec::new();
-    for entry in fs::read_dir(parent)? {
-        let entry = entry?;
-        if !entry
-            .file_name()
-            .as_encoded_bytes()
-            .starts_with(INSTALL_PREFIX.as_bytes())
-            || !entry.file_type()?.is_dir()
-        {
-            continue;
-        }
-        let guard = match File::open(entry.path()) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        match guard.try_lock() {
-            Ok(()) => claimed.push((entry.path(), guard)),
-            Err(fs::TryLockError::WouldBlock) => {}
-            Err(fs::TryLockError::Error(err)) => return Err(err),
-        }
-    }
-    registry.unlock()?;
-    for (path, _guard) in claimed {
-        fs::remove_dir_all(path)?;
-    }
-    Ok(())
+    crate::session::reap_abandoned_dirs(parent, INSTALL_PREFIX, registry, |path| {
+        fs::remove_dir_all(path).map_err(|err| err.to_string())
+    })
 }
 
 /// Keeps private staging files alive for both the offline and booted installers.
@@ -798,7 +781,7 @@ mod tests {
         fs::create_dir(&other).unwrap();
         let link = parent.join("xsim-install-link");
         symlink(&other, &link).unwrap();
-        reap_install_staging(&parent).unwrap();
+        assert_eq!(reap_install_staging(&parent), "");
         assert!(!stale.exists());
         assert!(live.join(".owner-pid").is_file());
         assert!(link.is_symlink());

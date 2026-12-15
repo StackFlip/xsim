@@ -55,6 +55,7 @@ impl RunOptions {
     pub fn hosted_timeout(&self, env: &BTreeMap<String, String>) -> Option<Duration> {
         const HOSTED: &str = "XSIM_XCTEST_HOSTED_TIMEOUT_SECS";
         const LEGACY: &str = "XSIM_XCTEST_TIMEOUT_SECS";
+        let mut selected = None;
         for key in [HOSTED, LEGACY] {
             let Some(raw) = env.get(key) else { continue };
             let raw = raw.trim();
@@ -62,16 +63,20 @@ impl RunOptions {
                 && let Ok(secs) = raw.parse::<u64>()
                 && secs > 0
             {
-                return Some(Duration::from_secs(secs));
+                selected.get_or_insert_with(|| Duration::from_secs(secs));
+                continue;
             }
-            if key == HOSTED {
-                drop(writeln!(
-                    std::io::stderr(),
-                    "xsim: warning: invalid {HOSTED} (expected positive seconds), trying {LEGACY}"
-                ));
-            }
+            let action = if key == HOSTED {
+                "trying XSIM_XCTEST_TIMEOUT_SECS"
+            } else {
+                "ignoring it"
+            };
+            drop(writeln!(
+                std::io::stderr(),
+                "xsim: warning: invalid {key} (expected positive seconds), {action}"
+            ));
         }
-        self.replace_dead.then_some(Duration::from_secs(120))
+        selected.or_else(|| self.replace_dead.then_some(Duration::from_secs(120)))
     }
 }
 
@@ -2233,12 +2238,12 @@ impl LiveRun<'_> {
         installed_app: &Path,
         mode: &str,
         timeout: Option<Duration>,
-    ) -> Result<bool, RunFailure> {
+    ) -> Result<Option<String>, RunFailure> {
         let Ok(Some(record)) = crate::store::load_session_record(&self.ctx.paths, udid) else {
-            return Ok(false);
+            return Ok(None);
         };
         let Ok(engine) = ContainerEngine::parse_name(&record.engine) else {
-            return Ok(false);
+            return Ok(None);
         };
         let needle = Self::container_path(installed_app);
         let out_dir = format!(
@@ -2263,14 +2268,35 @@ impl LiveRun<'_> {
             ]),
             udid,
             timeout.map(|limit| limit.saturating_add(HOSTED_WAIT_OUTER_GRACE)),
-        )?;
-        if mode == "exit" && out.status.code() == Some(124) {
-            if let Ok(mut term) = self.simctl() {
-                drop(self.output(term.args(["terminate", udid, bundle_id]), udid));
+        );
+        let mut diagnosis = match out {
+            Ok(out) if mode == "exit" && out.status.code() == Some(124) => String::new(),
+            Err(RunFailure(FailureKind::RunnerTimeout, message)) => {
+                format!("hosted wait watchdog: {message}\n")
             }
-            return Ok(true);
-        }
-        Ok(false)
+            Err(err) => return Err(err),
+            Ok(_) => return Ok(None),
+        };
+        // A failed termination must not skip collection of the staged output.
+        let terminate = self.simctl().map_err(RunFailure::from).and_then(|mut cmd| {
+            self.output_with_timeout(
+                cmd.args(["terminate", udid, bundle_id]),
+                udid,
+                self.command_timeout.or(timeout),
+            )
+        });
+        match terminate {
+            Err(RunFailure(_, err)) => writeln!(diagnosis, "terminate: {err}").ok(),
+            Ok(out) if !out.status.success() => writeln!(
+                diagnosis,
+                "terminate {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .ok(),
+            Ok(_) => None,
+        };
+        Ok(Some(diagnosis))
     }
 
     fn launch_and_collect_hosted_app(
@@ -2282,49 +2308,60 @@ impl LiveRun<'_> {
         output: &Path,
     ) -> Result<(bool, String), RunFailure> {
         drop(self.output(self.simctl()?.args(["terminate", udid, bundle_id]), udid));
-        self.wait_hosted_app(
+        let mut timeout = self.wait_hosted_app(
             udid,
             bundle_id,
             installed_app,
             "gone",
             Some(Duration::from_secs(2)),
         )?;
-        let out = self.output(cmd, udid)?;
-        let launch_stdout = String::from_utf8_lossy(&out.stdout);
-        let timed_out = out.status.success()
-            && self.wait_hosted_app(
-                udid,
-                bundle_id,
-                installed_app,
-                "exit",
-                self.command_timeout,
-            )?;
-        let mut raw = format!(
-            "{launch_stdout}\n{}\n",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        append_file_text(&mut raw, &output.join("host.stdout.log"))?;
-        append_file_text(&mut raw, &output.join("host.stderr.log"))?;
-        append_file_text(&mut raw, &output.join("events.jsonl"))?;
-        copy_profraw_files(output, self.profiles.as_deref())
-            .map_err(|e| RunFailure(FailureKind::Artifact, format!("{raw}\n{e}")))?;
-        if timed_out {
-            writeln!(raw, "hosted test app `{bundle_id}` timed out").ok();
+        let mut raw = String::new();
+        let mut launched = false;
+        if timeout.is_none() {
+            let out = self.output(cmd, udid)?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            raw = format!("{stdout}\n{stderr}\n");
+            launched = out.status.success();
+            if launched {
+                timeout = self.wait_hosted_app(
+                    udid,
+                    bundle_id,
+                    installed_app,
+                    "exit",
+                    self.command_timeout,
+                )?;
+            } else {
+                writeln!(
+                    raw,
+                    "launch `{bundle_id}` failed ({}): {} {}",
+                    out.status,
+                    stdout.trim(),
+                    stderr.trim()
+                )
+                .ok();
+            }
         }
-        if !out.status.success() {
-            writeln!(
-                raw,
-                "launch `{bundle_id}` failed ({}): {} {}",
-                out.status,
-                launch_stdout.trim(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            )
-            .ok();
+        let mut errors = Vec::new();
+        for name in ["host.stdout.log", "host.stderr.log", "events.jsonl"] {
+            if let Err(err) = append_file_text(&mut raw, &output.join(name)) {
+                errors.push(err);
+            }
         }
-        if timed_out {
+        if let Err(err) = copy_profraw_files(output, self.profiles.as_deref()) {
+            errors.push(err);
+        }
+        for err in &errors {
+            writeln!(raw, "\n{err}").ok();
+        }
+        if let Some(diagnosis) = timeout {
+            writeln!(raw, "\n{diagnosis}hosted test app `{bundle_id}` timed out").ok();
             return Err(RunFailure(FailureKind::RunnerTimeout, raw));
         }
-        Ok((out.status.success(), raw))
+        if !errors.is_empty() {
+            return Err(RunFailure(FailureKind::Artifact, raw));
+        }
+        Ok((launched, raw))
     }
 
     fn invoke_hosted_app(

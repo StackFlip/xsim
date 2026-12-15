@@ -32,6 +32,9 @@ from runtime.xctest_runner import unix_get
 PROFILES = ("lavapipe-1x", "lavapipe-2x")
 type SwipeWindow = tuple[float, float]
 TWO_VSYNC_MS = 33.3
+DECEL_LIMIT_MS = 550
+IDLE_GAP_MS = 160
+SCHEMA_VERSION = 2
 
 
 def health(sock: Path) -> tuple[int, int, int]:
@@ -78,15 +81,17 @@ def unix_post_json(sock: Path, endpoint: str, payload: dict[str, Any], timeout: 
     return bytes(body)
 
 
-def _boot_phases_home_ready(phases_path: Path) -> bool:
-    if not phases_path.is_file():
-        return False
+def _boot_timings(phases_path: Path) -> dict[str, float]:
     with suppress(OSError, ValueError):
         data = json.loads(phases_path.read_text(encoding="utf-8"))
         phases = data.get("phases_ms") if isinstance(data, dict) else None
-        if isinstance(phases, dict) and isinstance(phases.get("home_ready_ms"), (int, float)):
-            return True
-    return False
+        if isinstance(phases, dict):
+            return {
+                key: value
+                for key in ("first_frame_ms", "home_ready_ms")
+                if type(value := phases.get(key)) in (int, float) and 0 <= value < math.inf
+            }
+    return {}
 
 
 def wait_for_home_settled(record: dict[str, Any], timeout: float = 90.0) -> float:
@@ -112,7 +117,7 @@ def wait_for_home_settled(record: dict[str, Any], timeout: float = 90.0) -> floa
                     first_home_at = now
                 settled = (
                     (home_ready_marker is not None and home_ready_marker.is_file())
-                    or (phases_file is not None and _boot_phases_home_ready(phases_file))
+                    or (phases_file is not None and "home_ready_ms" in _boot_timings(phases_file))
                     or (now - first_home_at) >= 25.0
                 )
                 if settled:
@@ -158,35 +163,44 @@ def _percentile(ordered: list[float], quantile: float) -> float | None:
     return round(ordered[math.ceil(len(ordered) * quantile) - 1], 3) if ordered else None
 
 
-def _interval_stats(raw: list[float], within: list[float]) -> dict[str, Any]:
-    intervals = sorted(raw)
-    active = sorted(within)
-    return {
-        "raw_intervals_ms": raw,
-        "in_run_intervals_ms": within,
-        "inter_frame_ms_p50": _percentile(intervals, 0.5),
-        "inter_frame_ms_p95": _percentile(intervals, 0.95),
-        "in_run_inter_frame_ms_p50": _percentile(active, 0.5),
-        "in_run_inter_frame_ms_p95": _percentile(active, 0.95),
-        "hitches_2vsync_count": sum(ms >= TWO_VSYNC_MS for ms in active),
-    }
+def _interval_stats(raw: list[float], request: list[float], decel: list[float], active: list[float]) -> dict[str, Any]:
+    stats: dict[str, Any] = {}
+    for name, values in (("raw", raw), ("request", request), ("decel", decel), ("in_run", active)):
+        ordered = sorted(values)
+        stats[f"{name}_intervals_ms"] = values
+        prefix = "" if name == "raw" else f"{name}_"
+        stats[f"{prefix}inter_frame_ms_p50"] = _percentile(ordered, 0.5)
+        stats[f"{prefix}inter_frame_ms_p95"] = _percentile(ordered, 0.95)
+        if name != "raw":
+            hitch_key = "hitches_2vsync_count" if name == "in_run" else f"{prefix}hitches_2vsync_count"
+            stats[hitch_key] = sum(ms >= TWO_VSYNC_MS for ms in values)
+    return stats
 
 
 def frame_timing(times: list[float], windows: list[SwipeWindow]) -> dict[str, Any]:
-    """Count a gap as active only when both arrivals fall inside the same swipe."""
-    raw = []
-    within = []
-    for a, b in zip(times, times[1:], strict=False):
-        if b <= a:
-            continue
-        ms = round((b - a) * 1000, 6)
-        raw.append(ms)
-        if any(start <= a and b <= end for start, end in windows):
-            within.append(ms)
+    """Assign the gap spanning a POST end to deceleration, once per gesture."""
+    raw = [round((b - a) * 1000, 6) for a, b in zip(times, times[1:], strict=False) if b > a]
+    request, decel, active = [], [], []
+    for index, (start, end) in enumerate(windows):
+        next_start = windows[index + 1][0] if index + 1 < len(windows) else math.inf
+        previous = None
+        for arrival in times:
+            if arrival < start:
+                continue
+            if arrival >= next_start:
+                break
+            # Use the POST end only to detect initial silence, never as a frame.
+            gap = round((arrival - (previous if previous is not None else end)) * 1000, 6)
+            if arrival > end and (round((arrival - end) * 1000, 6) > DECEL_LIMIT_MS or gap > IDLE_GAP_MS):
+                break
+            if previous is not None and gap > 0:
+                (request if arrival <= end else decel).append(gap)
+                active.append(gap)
+            previous = arrival
     span = times[-1] - times[0] if times else 0
     return {
         "active_span_fps": round((len(times) - 1) / span, 3) if span > 0 else None,
-        **_interval_stats(raw, within),
+        **_interval_stats(raw, request, decel, active),
     }
 
 
@@ -227,13 +241,16 @@ def _swipe_metrics(sock: Path, repeats: int) -> dict[str, Any]:
     runs = [_swipe_sample(sock) for _ in range(repeats)]
     summary = {}
     for key in runs[0]:
-        if key in ("raw_intervals_ms", "in_run_intervals_ms"):
+        if key.endswith("_intervals_ms"):
             continue
         values = [run[key] for run in runs if run[key] is not None]
         summary[key] = {"min": min(values), "median": statistics.median(values), "max": max(values)} if values else None
+
     # Pool only within-pair intervals. Restarting the sampler is not a frame gap.
-    raw = [ms for run in runs for ms in run["raw_intervals_ms"]]
-    within = [ms for run in runs for ms in run["in_run_intervals_ms"]]
+    def pooled(name: str) -> list[float]:
+        return [ms for run in runs for ms in run[f"{name}_intervals_ms"]]
+
+    raw = pooled("raw")
     span_ms = sum(raw)
     return {
         "repeats": repeats,
@@ -242,7 +259,7 @@ def _swipe_metrics(sock: Path, repeats: int) -> dict[str, Any]:
         "active_fps": statistics.median(run["active_fps"] for run in runs),
         "active_span_fps": round(len(raw) * 1000 / span_ms, 3) if span_ms else None,
         "shm_drop_count": sum(run["shm_drop_count"] for run in runs),
-        **_interval_stats(raw, within),
+        **_interval_stats(raw, pooled("request"), pooled("decel"), pooled("in_run")),
     }
 
 
@@ -313,6 +330,8 @@ def sample(record: dict[str, Any], profile: str, dest: Path, seconds: float, rep
     metrics["color_frac"] = round(sum(max(pixel) - min(pixel) >= 20 for pixel in grid) / len(grid), 4)
     return {
         "profile": profile,
+        "schema_version": SCHEMA_VERSION,
+        "host_nproc": os.cpu_count(),
         "host_loadavg": [round(x, 2) for x in os.getloadavg()],
         "width": width,
         "height": height,
@@ -340,12 +359,19 @@ def measure(
         if result.returncode:
             raise RuntimeError(f"{verb} failed ({result.returncode}): {result.stderr.strip()}")
 
+    start = time.monotonic()
     simctl("boot")
     try:
+        boot_cli_ms = round((time.monotonic() - start) * 1000, 3)
         simctl("bootstatus")
         record = json.loads(session.read_text())
         settle_s = wait_for_home_settled(record)
-        return {**sample(record, profile, dest, seconds, repeats), "home_settle_s": settle_s}
+        result = sample(record, profile, dest, seconds, repeats)
+        session_dir = Path(record.get("session_dir") or session.with_suffix(""))
+        if record.get("session_dir") or session_dir.is_dir():
+            result["boot_cli_ms"] = boot_cli_ms
+            result.update(_boot_timings(session_dir / "boot-phases.json"))
+        return {**result, "home_settle_s": settle_s}
     finally:
         simctl("shutdown")
 
@@ -380,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Lavapipe benchmark failed: {exc}", file=sys.stderr)
         return 1
     if args.json:
-        print(json.dumps({"udid": args.udid, "results": results}))
+        print(json.dumps({"schema_version": SCHEMA_VERSION, "udid": args.udid, "results": results}))
     else:
         for r in results:
             print(
