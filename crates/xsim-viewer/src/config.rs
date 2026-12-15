@@ -115,7 +115,7 @@ impl ViewportRect {
     /// Map a window-space pointer point strictly inside the viewport to `0..=10000` basis points.
     #[must_use]
     pub fn map_pointer_bp(self, px: f64, py: f64) -> Option<(u16, u16)> {
-        if self.width == 0 || self.height == 0 {
+        if self.width == 0 || self.height == 0 || !px.is_finite() || !py.is_finite() {
             return None;
         }
         let left = f64::from(self.x);
@@ -134,7 +134,7 @@ impl ViewportRect {
     /// Clamp any window-space pointer point to `0..=10000` basis points along the active viewport.
     #[must_use]
     pub fn clamp_pointer_bp(self, px: f64, py: f64) -> Option<(u16, u16)> {
-        if self.width == 0 || self.height == 0 {
+        if self.width == 0 || self.height == 0 || !px.is_finite() || !py.is_finite() {
             return None;
         }
         let left = f64::from(self.x);
@@ -481,6 +481,11 @@ mod tests {
         assert_eq!(rect.x, 269);
         assert_eq!(rect.y, 0);
 
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(rect.map_pointer_bp(invalid, 500.0), None);
+            assert_eq!(rect.map_pointer_bp(500.0, invalid), None);
+            assert_eq!(rect.clamp_pointer_bp(invalid, 500.0), None);
+        }
         assert_eq!(rect.map_pointer_bp(100.0, 500.0), None);
         assert_eq!(rect.map_pointer_bp(269.0, 0.0), Some((0, 0)));
         assert_eq!(rect.map_pointer_bp(500.0, 500.0), Some((5000, 5000)));

@@ -1,7 +1,8 @@
 //! Host clipboard synchronization helper (`wl-copy`/`wl-paste`, `xclip`, or `xsel`).
 
+use std::ffi::OsStr;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 /// Host clipboard CLI backend detected on this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,26 +15,35 @@ pub enum ClipboardTool {
 impl ClipboardTool {
     /// Detect the first working host clipboard tool (`wl-paste` -> `xclip` -> `xsel`).
     #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "host clipboard environment boundary"
+    )]
     pub fn detect() -> Option<Self> {
-        let probes: [(&[&str], Self); 3] = [
-            (&["wl-paste", "--version"], Self::Wayland),
-            (&["xclip", "-version"], Self::Xclip),
-            (&["xsel", "--version"], Self::Xsel),
-        ];
-        for (cmd_args, kind) in probes {
-            if let Some((bin, args)) = cmd_args.split_first()
-                && Command::new(bin)
-                    .args(args)
+        Self::detect_with(
+            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+            |bin, arg| {
+                Command::new(bin)
+                    .arg(arg)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status()
                     .is_ok_and(|s| s.success())
-            {
-                return Some(kind);
-            }
+            },
+        )
+    }
+
+    fn detect_with(display: Option<&OsStr>, probe: impl Fn(&str, &str) -> bool) -> Option<Self> {
+        if display.is_some_and(|name| !name.is_empty()) && probe("wl-paste", "--version") {
+            Some(Self::Wayland)
+        } else if probe("xclip", "-version") {
+            Some(Self::Xclip)
+        } else if probe("xsel", "--version") {
+            Some(Self::Xsel)
+        } else {
+            None
         }
-        None
     }
 
     /// Read plain UTF-8 text from the host clipboard.
@@ -73,18 +83,29 @@ impl ClipboardTool {
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("{bin} spawn failed: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| format!("{bin} stdin write failed: {e}"))?;
-            drop(stdin);
+        Self::write_and_wait(bin, &mut child, text)
+    }
+
+    fn write_and_wait(bin: &str, child: &mut Child, text: &str) -> Result<(), String> {
+        let write = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("{bin} missing stdin"))
+            .and_then(|mut stdin| {
+                stdin
+                    .write_all(text.as_bytes())
+                    .map_err(|e| format!("{bin} stdin write failed: {e}"))
+            });
+        if write.is_err() {
+            drop(child.kill());
         }
         let status = child
             .wait()
             .map_err(|e| format!("{bin} wait failed: {e}"))?;
+        write?;
         if status.success() {
             Ok(())
         } else {
@@ -98,7 +119,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detect_completes_cleanly_without_panics() {
-        assert!(matches!(ClipboardTool::detect(), Some(_) | None));
+    fn skips_wayland_without_a_display() {
+        for display in [None, Some(OsStr::new(""))] {
+            assert_eq!(
+                ClipboardTool::detect_with(display, |_, _| true),
+                Some(ClipboardTool::Xclip)
+            );
+            assert_eq!(
+                ClipboardTool::detect_with(display, |bin, _| bin == "xsel"),
+                Some(ClipboardTool::Xsel)
+            );
+        }
+        assert_eq!(
+            ClipboardTool::detect_with(Some(OsStr::new("wayland-0")), |_, _| true),
+            Some(ClipboardTool::Wayland)
+        );
+    }
+
+    #[test]
+    fn broken_pipe_reaps_writer() {
+        use std::io::Read;
+        let mut child = Command::new("sh")
+            .args(["-c", "exec 0<&-; printf x; exec sleep 5"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+        let result = ClipboardTool::write_and_wait("test", &mut child, "broken");
+        assert!(result.unwrap_err().contains("stdin write failed"));
+        assert!(!std::path::Path::new(&format!("/proc/{}", child.id())).exists());
     }
 }

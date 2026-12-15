@@ -1,8 +1,8 @@
 //! Lock-free `XSFR` `frames.shm` triple-buffered shared-memory reader for `xsim-viewer`.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::ErrorKind;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use xsim_serve::ingest::{
@@ -71,7 +71,7 @@ impl ShmFrameMeta {
         if sequence == 0 {
             return Ok(None);
         }
-        if slot_count == 0 || slot >= slot_count {
+        if slot_count < 2 || slot >= slot_count {
             return Err(format!(
                 "XSFR slot out of range: slot={slot} count={slot_count}"
             ));
@@ -148,7 +148,7 @@ pub fn resolve_display_shm_path(base_shm: &Path, display_id: u32) -> PathBuf {
 #[derive(Debug)]
 pub struct ShmRingReader {
     path: PathBuf,
-    file: Option<File>,
+    file: Option<(File, (u64, u64))>,
     last_sequence: u64,
 }
 
@@ -192,7 +192,7 @@ impl ShmRingReader {
             };
             scratch.resize(meta.payload_bytes, 0);
             if self.read_into(meta, scratch)? {
-                self.last_sequence = meta.sequence;
+                self.mark_presented(meta);
                 return Ok(Some(meta));
             }
         }
@@ -204,19 +204,39 @@ impl ShmRingReader {
         self.last_sequence = 0;
     }
 
+    pub(crate) fn mark_presented(&mut self, meta: ShmFrameMeta) {
+        self.last_sequence = meta.sequence;
+    }
+
     /// Peek without consuming a sequence before the staging fence is signaled.
     pub(crate) fn peek_latest(&mut self) -> Result<Option<ShmFrameMeta>, String> {
+        if let Some((_, identity)) = &self.file {
+            match fs::metadata(&self.path) {
+                Ok(stat) if *identity == (stat.dev(), stat.ino()) => {}
+                Ok(_) => self.reset(),
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    self.reset();
+                    return Ok(None);
+                }
+                Err(err) => return Err(format!("stat `{}` failed: {err}", self.path.display())),
+            }
+        }
         if self.file.is_none() {
             match File::open(&self.path) {
-                Ok(opened) => self.file = Some(opened),
+                Ok(opened) => {
+                    let stat = opened
+                        .metadata()
+                        .map_err(|err| format!("SHM fstat failed: {err}"))?;
+                    self.file = Some((opened, (stat.dev(), stat.ino())));
+                }
                 Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
                 Err(err) => return Err(format!("open `{}` failed: {err}", self.path.display())),
             }
         }
-        let Some(file) = &self.file else {
+        let Some((file, _)) = &self.file else {
             return Ok(None);
         };
-        Ok(read_meta(file, &self.path)?.filter(|meta| meta.sequence > self.last_sequence))
+        Ok(read_meta(file, &self.path)?.filter(|meta| meta.sequence != self.last_sequence))
     }
 
     /// Reject stale geometry or a slot the writer could have reused during the read.
@@ -230,7 +250,7 @@ impl ShmRingReader {
         dst: &mut [u8],
         copy: impl FnOnce(&File, ShmFrameMeta, &mut [u8]) -> Result<bool, String>,
     ) -> Result<bool, String> {
-        let Some(file) = &self.file else {
+        let Some((file, _)) = &self.file else {
             return Ok(false);
         };
         if dst.len() != meta.payload_bytes {
@@ -339,7 +359,45 @@ mod tests {
                 buf[off..off + 4].copy_from_slice(&pixel);
             }
         }
-        assert!(std::fs::write(path, &buf).is_ok());
+        assert!(fs::write(path, &buf).is_ok());
+    }
+
+    #[test]
+    fn follows_replacement_and_accepts_restarted_sequences() {
+        let path = temp_shm_path("replacement");
+        let replacement = temp_shm_path("next");
+        let mut reader = ShmRingReader::new(path.clone());
+        let mut scratch = Vec::new();
+        write_test_ring(&path, 9, 0, 1, 1, 4, [9; 4]);
+        assert!(reader.poll_latest(&mut scratch).unwrap().is_some());
+        write_test_ring(&replacement, 9, 0, 1, 1, 4, [8; 4]);
+        fs::rename(replacement, &path).unwrap();
+        assert!(reader.poll_latest(&mut scratch).unwrap().is_some());
+        assert_eq!(scratch, [8; 4]);
+        write_test_ring(&path, 1, 0, 1, 1, 4, [1; 4]);
+        assert_eq!(
+            reader.poll_latest(&mut scratch).unwrap().unwrap().sequence,
+            1
+        );
+        assert_eq!(scratch, [1; 4]);
+        assert_eq!(reader.poll_latest(&mut scratch), Ok(None));
+        fs::remove_file(path).unwrap();
+        assert_eq!(reader.peek_latest(), Ok(None));
+    }
+
+    #[test]
+    fn rejects_single_slot_even_when_payload_fits() {
+        let path = temp_shm_path("single");
+        write_test_ring(&path, 1, 0, 1, 1, 4, [1; 4]);
+        let mut hdr = [0; XSIM_FRAME_SHM_HEADER_SIZE];
+        File::open(&path)
+            .unwrap()
+            .read_exact_at(&mut hdr, 0)
+            .unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(ShmFrameMeta::decode_header(&hdr).is_ok());
+        hdr[12..16].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(ShmFrameMeta::decode_header(&hdr).is_err());
     }
 
     #[test]
@@ -373,7 +431,7 @@ mod tests {
             Some([0x11, 0x22, 0x33, 0xff].as_slice())
         );
         assert_eq!(reader.poll_latest(&mut scratch), Ok(None));
-        assert!(std::fs::remove_file(path).is_ok());
+        assert!(fs::remove_file(path).is_ok());
     }
 
     #[test]
@@ -391,7 +449,7 @@ mod tests {
         let next = reader.peek_latest().unwrap().unwrap();
         assert!(reader.read_into(next, &mut dst).unwrap());
         assert_eq!(dst, [10; 16]);
-        std::fs::remove_file(path).unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -414,7 +472,7 @@ mod tests {
         assert_eq!(&dst[8..], &[9; 8]);
         assert_eq!(reader.poll_latest(&mut dst).unwrap().unwrap().sequence, 8);
         assert_eq!(dst, [8; 16]);
-        std::fs::remove_file(path).unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -442,7 +500,7 @@ mod tests {
         write_test_ring(&path, 9, 0, 2, 2, 8, [9; 4]);
         assert_eq!(reader.poll_latest(&mut dst).unwrap().unwrap().sequence, 9);
         assert_eq!(dst, [9; 16]);
-        std::fs::remove_file(path).unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

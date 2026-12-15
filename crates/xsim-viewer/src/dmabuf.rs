@@ -21,6 +21,9 @@ const CONNECT_RETRY_COOLDOWN: Duration = Duration::from_millis(250);
 const IO_TIMEOUT: Duration = Duration::from_millis(400);
 const CMSG_STACK_CAP: usize = 64;
 
+#[repr(C, align(8))]
+struct ControlBuffer([u8; CMSG_STACK_CAP]);
+
 /// Decoded 64-byte descriptor returned by `xsim-gpud` `OP_GET_PRESENTED_DMABUF`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DmaBufFrameDesc {
@@ -332,6 +335,11 @@ fn recv_mvh_resp(stream: &mut UnixStream) -> Result<RawMvhResp, String> {
             .map_err(|e| format!("read payload failed: {e}"))?;
         return Ok((hdr, fd, payload, payload_len));
     }
+    if le_u32(&hdr, 4)? == 0 {
+        return Err(format!(
+            "dma-buf success payload length {payload_len} exceeds {DMABUF_DESC_LEN}"
+        ));
+    }
     drain_extra_payload(stream, payload_len)?;
     Ok((hdr, fd, payload, 0))
 }
@@ -352,25 +360,12 @@ fn drain_extra_payload(stream: &mut UnixStream, mut remaining: usize) -> Result<
 }
 
 fn recv_first_chunk(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
-    let cmsg_space = cmsg_fd_space();
-    if cmsg_space > CMSG_STACK_CAP {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "SCM_RIGHTS control buffer exceeds stack capacity",
-        ));
-    }
-    let mut cmsg_buf = [0_u8; CMSG_STACK_CAP];
-    let cmsg_slice = cmsg_buf.get_mut(..cmsg_space).ok_or_else(|| {
-        io::Error::new(
-            ErrorKind::InvalidInput,
-            "SCM_RIGHTS control slice out of range",
-        )
-    })?;
+    let mut control = ControlBuffer([0; CMSG_STACK_CAP]);
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
     };
-    let mut msg = make_msghdr(&mut iov, cmsg_slice);
+    let mut msg = make_msghdr(&mut iov, &mut control.0);
     // SAFETY: `sock` is a live Unix stream FD and `msg` points to valid stack/heap buffers.
     let n = unsafe { libc::recvmsg(sock, &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
     if n < 0 {
@@ -387,12 +382,6 @@ fn recv_first_chunk(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<Ow
     Ok((count, fd))
 }
 
-fn cmsg_fd_space() -> usize {
-    // SAFETY: `CMSG_SPACE` is a pure size calculation helper in `libc`.
-    let raw = unsafe { libc::CMSG_SPACE(u32::try_from(size_of::<RawFd>()).unwrap_or(4)) };
-    usize::try_from(raw).unwrap_or(64)
-}
-
 fn make_msghdr(iov: &mut libc::iovec, cmsg_buf: &mut [u8]) -> libc::msghdr {
     // SAFETY: `libc::msghdr` is a plain C struct where zero-init is valid before setting fields.
     let mut msg: libc::msghdr = unsafe { zeroed() };
@@ -404,24 +393,35 @@ fn make_msghdr(iov: &mut libc::iovec, cmsg_buf: &mut [u8]) -> libc::msghdr {
 }
 
 fn extract_cmsg_fd(msg: &libc::msghdr) -> Option<OwnedFd> {
-    let mut out: Option<OwnedFd> = None;
-    // SAFETY: `msg` was just populated by `recvmsg` with valid `msg_control` storage.
+    let mut out = None;
+    let fd_len = size_of::<RawFd>();
+    // SAFETY: CMSG_LEN computes the header size without accessing memory.
+    let base = usize::try_from(unsafe { libc::CMSG_LEN(0) }).ok()?;
+    // SAFETY: One RawFd fits in a control message.
+    let minimum = usize::try_from(unsafe { libc::CMSG_LEN(u32::try_from(fd_len).ok()?) }).ok()?;
+    // SAFETY: msg points into the live, aligned control buffer filled by recvmsg.
     let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(ptr::from_ref(msg)) };
     while !cmsg.is_null() {
-        // SAFETY: `CMSG_FIRSTHDR`/`CMSG_NXTHDR` guarantees valid alignment and bounds of `cmsg`.
+        // SAFETY: FIRSTHDR/NXTHDR return aligned headers within msg_control.
         let hdr = unsafe { &*cmsg };
-        if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == libc::SCM_RIGHTS {
-            let mut raw_fd: RawFd = -1;
-            let fd_len = size_of::<RawFd>();
-            // SAFETY: `CMSG_DATA` points to the payload bytes after `cmsghdr`.
-            let data = unsafe { libc::CMSG_DATA(cmsg) };
-            // SAFETY: `SCM_RIGHTS` delivers a 4-byte `RawFd` aligned inside `cmsg_buf`.
-            unsafe { ptr::copy_nonoverlapping(data, ptr::from_mut(&mut raw_fd).cast(), fd_len) };
-            if raw_fd >= 0 {
-                // SAFETY: `raw_fd` was received from `recvmsg(MSG_CMSG_CLOEXEC)` and is owned here.
-                let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-                if out.is_none() {
-                    out = Some(owned);
+        let offset = cmsg.addr().saturating_sub(msg.msg_control.addr());
+        if hdr.cmsg_len < base || hdr.cmsg_len > msg.msg_controllen.saturating_sub(offset) {
+            break;
+        }
+        if hdr.cmsg_level == libc::SOL_SOCKET
+            && hdr.cmsg_type == libc::SCM_RIGHTS
+            && hdr.cmsg_len >= minimum
+        {
+            let count = (hdr.cmsg_len - base) / fd_len;
+            // SAFETY: The checked header contains at least one complete descriptor.
+            let data = unsafe { libc::CMSG_DATA(cmsg) }.cast::<RawFd>();
+            // SAFETY: CMSG_DATA is aligned for RawFd and count excludes padding.
+            let descriptors = unsafe { std::slice::from_raw_parts(data, count) };
+            for &raw_fd in descriptors {
+                if raw_fd >= 0 {
+                    // SAFETY: recvmsg installed a distinct owned descriptor for each entry.
+                    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+                    out.get_or_insert(owned);
                 }
             }
         }
@@ -472,8 +472,8 @@ mod tests {
         fd: RawFd,
         payload: &[u8],
     ) {
-        let cmsg_space = cmsg_fd_space();
-        let mut cmsg_buf = vec![0_u8; cmsg_space];
+        let mut control = ControlBuffer([0; CMSG_STACK_CAP]);
+        let cmsg_buf = &mut control.0;
         let mut iov = libc::iovec {
             iov_base: hdr.as_ptr().cast_mut().cast(),
             iov_len: hdr.len(),
@@ -505,6 +505,57 @@ mod tests {
         assert_eq!(sent, isize::try_from(RESP_SIZE).unwrap());
         let mut s_ref = stream;
         s_ref.write_all(payload).unwrap();
+    }
+
+    #[test]
+    fn empty_rights_ignored_and_all_extra_descriptors_closed() {
+        use std::os::fd::IntoRawFd;
+        let mut control = ControlBuffer([0; CMSG_STACK_CAP]);
+        let mut iov = libc::iovec {
+            iov_base: ptr::null_mut(),
+            iov_len: 0,
+        };
+        let msg = make_msghdr(&mut iov, &mut control.0);
+        // SAFETY: ControlBuffer is aligned and large enough for a header and three FDs.
+        let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+        // SAFETY: CMSG_LEN is a pure size calculation.
+        let base = usize::try_from(unsafe { libc::CMSG_LEN(0) }).unwrap();
+        // SAFETY: cmsg points to the initialized, aligned control storage.
+        let hdr = unsafe { &mut *cmsg };
+        hdr.cmsg_level = libc::SOL_SOCKET;
+        hdr.cmsg_type = libc::SCM_RIGHTS;
+        hdr.cmsg_len = base;
+        // SAFETY: The payload fits three descriptors in the control storage.
+        let data = unsafe { libc::CMSG_DATA(cmsg) }.cast::<RawFd>();
+        let (first, mut peer) = UnixStream::pair().unwrap();
+        let (extra, mut closed) = UnixStream::pair().unwrap();
+        let fds = [first.into_raw_fd(), -1, extra.into_raw_fd()];
+        // SAFETY: data is aligned and points into ControlBuffer with room for fds.
+        unsafe { ptr::copy_nonoverlapping(fds.as_ptr(), data, fds.len()) };
+        assert!(extract_cmsg_fd(&msg).is_none());
+        // SAFETY: No borrowed header remains live after the previous extraction.
+        unsafe { (*cmsg).cmsg_len = base + size_of_val(&fds) };
+        let kept = extract_cmsg_fd(&msg).unwrap();
+        assert_eq!(kept.as_raw_fd(), fds[0]);
+        closed.set_nonblocking(true).unwrap();
+        assert_eq!(closed.read(&mut [0]).unwrap(), 0);
+        drop(kept);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn oversized_success_payload_is_not_a_timeout() {
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let mut hdr = [0; RESP_SIZE];
+        hdr[..4].copy_from_slice(&XSIM_MVH_MAGIC.to_le_bytes());
+        hdr[28..].copy_from_slice(&65_u32.to_le_bytes());
+        server.write_all(&hdr).unwrap();
+        server.write_all(&[0; 65]).unwrap();
+        assert!(
+            recv_mvh_resp(&mut client)
+                .unwrap_err()
+                .contains("65 exceeds 64")
+        );
     }
 
     #[test]

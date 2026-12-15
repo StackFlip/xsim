@@ -21,7 +21,7 @@ use xsim_serve::{HardwareButton, InputEvent};
 use crate::TargetFpsTier;
 use crate::clipboard::ClipboardTool;
 use crate::config::{SwapchainPresentMode, ViewerBackend, ViewerCliConfig, ViewportRect};
-use crate::dmabuf::{DmaBufClient, DmaBufHandle, WaitNext};
+use crate::dmabuf::{DmaBufClient, DmaBufFrameDesc, DmaBufHandle, WaitNext};
 use crate::input_client::{
     ServeEndpoint, ServeInputClient, map_winit_key, request_control_keyboard,
     request_control_orientation, request_control_shake, request_get_clipboard,
@@ -196,10 +196,11 @@ struct ViewerApp {
     proxy: EventLoopProxy<ViewerUserEvent>,
     dmabuf_stop: Option<Arc<AtomicBool>>,
     dmabuf_watcher: Option<JoinHandle<()>>,
-    dmabuf_stream_active: bool,
     mailbox: Arc<FrameMailbox>,
     stream_id: Option<u64>,
-    pending_meta: Option<ShmFrameMeta>,
+    latest_meta: Option<ShmFrameMeta>,
+    cached_dmabuf: Option<DmaBufFrameDesc>,
+    frame_pending: bool,
     pending_dmabuf: Option<DmaBufHandle>,
     present_transport: String,
     endpoint: Option<ServeEndpoint>,
@@ -260,10 +261,11 @@ impl ViewerApp {
             proxy,
             dmabuf_stop: None,
             dmabuf_watcher: None,
-            dmabuf_stream_active: false,
             mailbox: Arc::default(),
             stream_id: None,
-            pending_meta: None,
+            latest_meta: None,
+            cached_dmabuf: None,
+            frame_pending: false,
             pending_dmabuf: None,
             present_transport: "shm_ring".to_owned(),
             endpoint,
@@ -330,7 +332,6 @@ impl ViewerApp {
             drop(handle.join());
         }
         drop(self.mailbox.take());
-        self.dmabuf_stream_active = false;
     }
 
     fn shutdown_with_error(&mut self, event_loop: &ActiveEventLoop, err: String) {
@@ -348,21 +349,20 @@ impl ViewerApp {
         event_loop.exit();
     }
 
+    fn has_dmabuf(&self) -> bool {
+        self.pending_dmabuf.is_some() || self.cached_dmabuf.is_some()
+    }
+
     fn poll_next_frame(&mut self) -> Result<bool, String> {
-        if self.pending_dmabuf.is_some() {
-            return Ok(true);
-        }
-        if self.dmabuf_stream_active {
+        if self.has_dmabuf() {
             return Ok(false);
         }
         let Some(meta) = self.shm.peek_latest()? else {
             return Ok(false);
         };
-        if meta.sequence <= self.last_sequence {
-            return Ok(false);
-        }
         self.frame_size = (meta.width, meta.height);
-        self.pending_meta = Some(meta);
+        self.latest_meta = Some(meta);
+        self.frame_pending = true;
         Ok(true)
     }
 
@@ -404,13 +404,17 @@ impl ViewerApp {
 
     fn present_pending(&mut self) -> Result<(), String> {
         let (win_w, win_h) = self.window_size;
+        if win_w == 0 || win_h == 0 {
+            return Ok(());
+        }
+        // Every RedrawRequested replays the current source. Dirty only controls rasterization.
         self.refresh_toolbar_strip(win_w);
         let top_inset_px = if self.cfg.show_toolbar {
             TOOLBAR_HEIGHT_PX
         } else {
             0
         };
-        if self.pending_dmabuf.is_some() && self.try_present_dmabuf(win_w, win_h, top_inset_px)? {
+        if self.has_dmabuf() && self.try_present_dmabuf(win_w, win_h, top_inset_px)? {
             return Ok(());
         }
         self.present_shm_or_clear(win_w, win_h, top_inset_px)
@@ -422,11 +426,7 @@ impl ViewerApp {
         win_h: u32,
         top_inset_px: u32,
     ) -> Result<bool, String> {
-        let Some(handle) = self.pending_dmabuf.take() else {
-            return Ok(false);
-        };
-        let seq = handle.desc.seq;
-        let Some(vk_presenter) = self.presenter.as_mut() else {
+        let Some(presenter) = self.presenter.as_mut() else {
             return Ok(true);
         };
         let opts = PresentOptions {
@@ -435,33 +435,58 @@ impl ViewerApp {
             toolbar: self.toolbar_strip.as_ref(),
             toolbar_gen: self.toolbar_gen,
         };
-        match vk_presenter.present_dmabuf_with_options(
-            handle,
-            win_w,
-            win_h,
-            self.cfg.present_mode,
-            opts,
-        ) {
-            Ok(Some(rect)) => {
-                self.last_viewport = rect;
-                self.last_sequence = seq;
-                self.frames_presented = self.frames_presented.saturating_add(1);
-                "dmabuf".clone_into(&mut self.present_transport);
+        let mode = self.cfg.present_mode;
+        let (desc, result) = if let Some(handle) = self.pending_dmabuf.take() {
+            (
+                handle.desc,
+                presenter.present_dmabuf_with_options(handle, win_w, win_h, mode, opts),
+            )
+        } else if let Some(desc) = self.cached_dmabuf {
+            (
+                desc,
+                presenter.present_cached_dmabuf(desc, win_w, win_h, mode, opts),
+            )
+        } else {
+            return Ok(false);
+        };
+        match result {
+            Ok(rect) => {
+                // The importer owns the FD now, including across swapchain recreation.
+                self.cached_dmabuf = Some(desc);
+                if let Some(rect) = rect {
+                    self.frame_presented(rect, desc.seq, "dmabuf");
+                } else {
+                    self.request_redraw();
+                }
                 Ok(true)
             }
-            Ok(None) => Ok(true),
+            Err(err) if !presenter.can_fallback_to_shm() => Err(err),
             Err(_) => {
                 self.stop_dmabuf_watcher();
                 self.gpud_path = None;
-                if let Some(meta) = self.shm.peek_latest()?
-                    && meta.sequence > self.last_sequence
-                {
-                    self.frame_size = (meta.width, meta.height);
-                    self.pending_meta = Some(meta);
-                }
+                self.cached_dmabuf = None;
+                self.shm.reset();
+                self.poll_next_frame()?;
                 Ok(false)
             }
         }
+    }
+
+    fn request_redraw(&self) {
+        if let Some(win) = &self.window {
+            win.request_redraw();
+        }
+    }
+
+    fn frame_presented(&mut self, rect: ViewportRect, sequence: u64, transport: &str) {
+        self.cleared_initial = true;
+        self.last_viewport = rect;
+        self.last_sequence = sequence;
+        if self.frame_pending {
+            self.frames_presented = self.frames_presented.saturating_add(1);
+            self.frame_pending = false;
+        }
+        transport.clone_into(&mut self.present_transport);
     }
 
     fn present_shm_or_clear(
@@ -470,41 +495,42 @@ impl ViewerApp {
         win_h: u32,
         top_inset_px: u32,
     ) -> Result<(), String> {
-        let Some(vk_presenter) = self.presenter.as_mut() else {
+        let Some(presenter) = self.presenter.as_mut() else {
             return Ok(());
         };
         let toolbar = self.toolbar_strip.as_ref();
-        if let Some(meta) = self.pending_meta {
+        if let Some(meta) = self.latest_meta {
             let opts = PresentOptions {
                 rotation: self.rotation,
                 top_inset_px,
                 toolbar,
                 toolbar_gen: self.toolbar_gen,
             };
-            let blitted_rect = vk_presenter.present_frame_with_options(
+            if let Some(rect) = presenter.present_frame_with_options(
                 meta,
                 &self.shm,
                 win_w,
                 win_h,
                 self.cfg.present_mode,
                 opts,
-            )?;
-            if let Some(rect) = blitted_rect {
-                self.last_viewport = rect;
-                self.last_sequence = meta.sequence;
-                self.frames_presented = self.frames_presented.saturating_add(1);
-                "shm_ring".clone_into(&mut self.present_transport);
-                self.pending_meta = None;
+            )? {
+                self.shm.mark_presented(meta);
+                self.frame_presented(rect, meta.sequence, "shm_ring");
+            } else {
+                // The slot may have changed during staging, or the swapchain was rebuilt.
+                self.shm.reset();
             }
-        } else if !self.cleared_initial || self.toolbar_dirty {
-            vk_presenter.present_clear_with_options(
+        } else if !self.cleared_initial || self.frame_size == (0, 0) {
+            self.cleared_initial = presenter.try_present_clear(
                 win_w,
                 win_h,
                 self.cfg.present_mode,
                 toolbar,
                 self.toolbar_gen,
             )?;
-            self.cleared_initial = true;
+            if !self.cleared_initial {
+                self.request_redraw();
+            }
         }
         Ok(())
     }
@@ -516,9 +542,7 @@ impl ViewerApp {
             if new_hover != self.hovered_button {
                 self.hovered_button = new_hover;
                 self.toolbar_dirty = true;
-                if let Some(win) = &self.window {
-                    win.request_redraw();
-                }
+                self.request_redraw();
             }
         }
         let Some(client) = &self.input else {
@@ -563,9 +587,7 @@ impl ViewerApp {
                 if self.cfg.show_toolbar && py < f64::from(TOOLBAR_HEIGHT_PX) {
                     self.pressed_button = hit_test(self.window_size.0, px, py);
                     self.toolbar_dirty = true;
-                    if let Some(win) = &self.window {
-                        win.request_redraw();
-                    }
+                    self.request_redraw();
                     return;
                 }
                 let Some(client) = &self.input else {
@@ -598,9 +620,7 @@ impl ViewerApp {
             ElementState::Released => {
                 if let Some(btn) = self.pressed_button.take() {
                     self.toolbar_dirty = true;
-                    if let Some(win) = &self.window {
-                        win.request_redraw();
-                    }
+                    self.request_redraw();
                     if self.cfg.show_toolbar && hit_test(self.window_size.0, px, py) == Some(btn) {
                         self.trigger_action(btn);
                     }
@@ -720,6 +740,12 @@ impl ViewerApp {
 
     fn handle_focus_change(&mut self, focused: bool) {
         if !focused {
+            if self.pressed_button.is_some() || self.hovered_button.is_some() {
+                self.pressed_button = None;
+                self.hovered_button = None;
+                self.toolbar_dirty = true;
+                self.request_redraw();
+            }
             self.modifiers = ModifiersState::empty();
             let (lx, ly) = self.last_bp;
             self.release_active_touches(lx, ly);
@@ -749,14 +775,15 @@ impl ViewerApp {
         self.active_display_id.store(next, Ordering::Release);
         self.shm
             .switch_path(resolve_display_shm_path(&self.base_shm_path, next));
-        self.pending_meta = None;
+        self.latest_meta = None;
         self.pending_dmabuf = None;
-        self.dmabuf_stream_active = false;
+        self.cached_dmabuf = None;
+        self.frame_pending = false;
+        self.cleared_initial = false;
+        self.frame_size = (0, 0);
         self.stream_id = None;
         self.last_sequence = 0;
-        if let Some(win) = &self.window {
-            win.request_redraw();
-        }
+        self.request_redraw();
     }
 
     fn trigger_action(&mut self, action: ToolbarAction) {
@@ -922,17 +949,16 @@ impl ApplicationHandler<ViewerUserEvent> for ViewerApp {
             self.shm.reset();
             self.last_sequence = 0;
         }
-        self.pending_meta = None;
-        self.dmabuf_stream_active = update.handle.is_some();
-        self.pending_dmabuf = update
-            .handle
-            .filter(|frame| frame.desc.seq > self.last_sequence);
+        self.latest_meta = None;
+        self.cached_dmabuf = None;
+        self.pending_dmabuf = update.handle;
+        self.frame_pending = self.pending_dmabuf.is_some();
         if let Some(handle) = &self.pending_dmabuf {
             self.frame_size = (handle.desc.width, handle.desc.height);
+        } else {
+            self.shm.reset();
         }
-        if let Some(win) = &self.window {
-            win.request_redraw();
-        }
+        self.request_redraw();
     }
 
     fn window_event(
@@ -956,9 +982,7 @@ impl ApplicationHandler<ViewerUserEvent> for ViewerApp {
                     }
                     self.effective_present_mode = presenter.effective_present_mode();
                 }
-                if let Some(win) = &self.window {
-                    win.request_redraw();
-                }
+                self.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.handle_pointer_move(position.x, position.y);
@@ -995,18 +1019,14 @@ impl ApplicationHandler<ViewerUserEvent> for ViewerApp {
             return;
         }
         match self.poll_next_frame() {
-            Ok(true) => {
-                if let Some(win) = &self.window {
-                    win.request_redraw();
-                }
-            }
-            Ok(false) => {}
+            Ok(true) if self.window_size.0 > 0 && self.window_size.1 > 0 => self.request_redraw(),
+            Ok(_) => {}
             Err(err) => {
                 self.shutdown_with_error(event_loop, err);
                 return;
             }
         }
-        let flow = if self.dmabuf_stream_active {
+        let flow = if self.has_dmabuf() {
             self.cfg
                 .exit_after_ms
                 .map_or(ControlFlow::Wait, |limit_ms| {
@@ -1124,7 +1144,7 @@ mod tests {
         peer.set_nonblocking(true).unwrap();
         let handle = DmaBufHandle {
             stream_id: 1,
-            desc: crate::DmaBufFrameDesc::decode(&[0; crate::dmabuf::DMABUF_DESC_LEN]).unwrap(),
+            desc: DmaBufFrameDesc::decode(&[0; crate::dmabuf::DMABUF_DESC_LEN]).unwrap(),
             fd: fd.into(),
             dev: 0,
             ino: 0,

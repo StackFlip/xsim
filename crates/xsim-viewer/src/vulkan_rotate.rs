@@ -391,6 +391,7 @@ struct TargetFbSet {
 }
 
 /// Persistent Vulkan graphics pipeline + descriptor pool rendering 0 deg/90 deg/180 deg/270 deg rotated quads.
+#[derive(Default)]
 pub(crate) struct VulkanRotatePass {
     sampler: vk::Sampler,
     desc_set_layout: vk::DescriptorSetLayout,
@@ -402,59 +403,56 @@ pub(crate) struct VulkanRotatePass {
     render_pass: vk::RenderPass,
     pipeline: vk::Pipeline,
     target_format: vk::Format,
-    src_view: Option<(vk::Image, vk::Format, vk::ImageView)>,
+    src_views: [Option<(vk::Image, vk::Format, vk::ImageView)>; 2],
     fb_set: Option<TargetFbSet>,
 }
 
 impl VulkanRotatePass {
     /// Allocate shaders, sampler, descriptors, render pass, and graphics pipeline for `target_format`.
     pub(crate) fn new(device: &Device, target_format: vk::Format) -> Result<Self, String> {
-        let sampler = create_linear_sampler(device)?;
-        let desc_set_layout = create_desc_set_layout(device)?;
-        let desc_pool = create_desc_pool(device)?;
-        let desc_sets = alloc_desc_sets(device, desc_pool, desc_set_layout)?;
-        let pipeline_layout = create_pipeline_layout(device, desc_set_layout)?;
-        let vert_spv = build_fullscreen_rotate_vert_spv();
-        let frag_spv = build_textured_quad_frag_spv();
-        let vert_shader = create_shader_module(device, &vert_spv)?;
-        let frag_shader = match create_shader_module(device, &frag_spv) {
-            Ok(s) => s,
-            Err(e) => {
-                destroy_shader_module(device, vert_shader);
-                return Err(e);
-            }
-        };
-        let render_pass = create_render_pass(device, target_format)?;
-        let pipeline = create_graphics_pipeline(
+        // Vulkan destruction accepts null handles for resources not yet allocated.
+        let mut pass = Self::default();
+        pass.initialize(device, target_format)
+            .inspect_err(|_| pass.destroy(device))?;
+        Ok(pass)
+    }
+
+    fn initialize(&mut self, device: &Device, target_format: vk::Format) -> Result<(), String> {
+        self.sampler = create_linear_sampler(device)?;
+        self.desc_set_layout = create_desc_set_layout(device)?;
+        self.desc_pool = create_desc_pool(device)?;
+        self.desc_sets = alloc_desc_sets(device, self.desc_pool, self.desc_set_layout)?;
+        self.pipeline_layout = create_pipeline_layout(device, self.desc_set_layout)?;
+        self.vert_shader = create_shader_module(device, &build_fullscreen_rotate_vert_spv())?;
+        self.frag_shader = create_shader_module(device, &build_textured_quad_frag_spv())?;
+        self.render_pass = create_render_pass(device, target_format)?;
+        self.pipeline = create_graphics_pipeline(
             device,
-            render_pass,
-            pipeline_layout,
-            vert_shader,
-            frag_shader,
+            self.render_pass,
+            self.pipeline_layout,
+            self.vert_shader,
+            self.frag_shader,
         )?;
-        Ok(Self {
-            sampler,
-            desc_set_layout,
-            desc_pool,
-            desc_sets,
-            pipeline_layout,
-            vert_shader,
-            frag_shader,
-            render_pass,
-            pipeline,
-            target_format,
-            src_view: None,
-            fb_set: None,
-        })
+        self.target_format = target_format;
+        Ok(())
     }
 
     /// Destroy cached framebuffers and source views (call only after `device_wait_idle`).
     pub(crate) fn invalidate_targets(&mut self, device: &Device) {
-        if let Some((_, _, view)) = self.src_view.take() {
-            destroy_image_view(device, view);
+        for source in &mut self.src_views {
+            if let Some((_, _, view)) = source.take() {
+                destroy_image_view(device, view);
+            }
         }
         if let Some(fbs) = self.fb_set.take() {
             destroy_fb_set(device, &fbs);
+        }
+    }
+
+    /// Release just the source protected by the completed slot fence.
+    pub(crate) fn invalidate_source(&mut self, device: &Device, slot: usize) {
+        if let Some((_, _, view)) = self.src_views.get_mut(slot).and_then(Option::take) {
+            destroy_image_view(device, view);
         }
     }
 
@@ -474,7 +472,8 @@ impl VulkanRotatePass {
             self.pipeline_layout,
             self.vert_shader,
             self.frag_shader,
-        )?;
+        )
+        .inspect_err(|_| destroy_render_pass(device, new_rp))?;
         destroy_pipeline(device, self.pipeline);
         destroy_render_pass(device, self.render_pass);
         self.render_pass = new_rp;
@@ -491,10 +490,10 @@ impl VulkanRotatePass {
         extent: vk::Extent2D,
         images: &[vk::Image],
         img_idx: usize,
-        source: (vk::Image, vk::Format),
+        source: (usize, vk::Image, vk::Format),
     ) -> Result<(vk::Framebuffer, vk::ImageView), String> {
         let fb = self.ensure_framebuffer(device, target_format, extent, images, img_idx)?;
-        let view = self.ensure_source_view(device, source.0, source.1)?;
+        let view = self.ensure_source_view(device, source.0, source.1, source.2)?;
         Ok((fb, view))
     }
 
@@ -502,20 +501,26 @@ impl VulkanRotatePass {
     fn ensure_source_view(
         &mut self,
         device: &Device,
+        slot: usize,
         src_img: vk::Image,
         src_fmt: vk::Format,
     ) -> Result<vk::ImageView, String> {
-        if let Some((img, fmt, view)) = self.src_view
+        // The caller waited only for this slot. The other view may still be sampled.
+        let source = self
+            .src_views
+            .get_mut(slot)
+            .ok_or_else(|| format!("invalid source slot {slot}"))?;
+        if let Some((img, fmt, view)) = *source
             && img == src_img
             && fmt == src_fmt
         {
             return Ok(view);
         }
-        if let Some((_, _, old_view)) = self.src_view.take() {
+        if let Some((_, _, old_view)) = source.take() {
             destroy_image_view(device, old_view);
         }
         let view = create_2d_image_view(device, src_img, src_fmt)?;
-        self.src_view = Some((src_img, src_fmt, view));
+        *source = Some((src_img, src_fmt, view));
         Ok(view)
     }
 
@@ -783,7 +788,12 @@ fn create_graphics_pipeline(
         .subpass(0)];
     // SAFETY: `render_pass`, `layout`, and shader modules belong to `device`.
     let pipes = unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) }
-        .map_err(|(_, e)| format!("create_graphics_pipelines failed: {e}"))?;
+        .map_err(|(partial, e)| {
+            for pipeline in partial {
+                destroy_pipeline(device, pipeline);
+            }
+            format!("create_graphics_pipelines failed: {e}")
+        })?;
     pipes
         .into_iter()
         .next()
@@ -1087,8 +1097,9 @@ mod tests {
             width: dst_w,
             height: dst_h,
         };
+        let source = (0, src.image, fmt);
         let (fb, src_view) = pass
-            .prepare_views(&ctx.device, fmt, extent, &[dst.image], 0, (src.image, fmt))
+            .prepare_views(&ctx.device, fmt, extent, &[dst.image], 0, source)
             .expect("fb");
         let rect = ViewportRect {
             x: 0,
@@ -1116,6 +1127,30 @@ mod tests {
         destroy_test_buffer(&ctx, &stage);
         destroy_test_image(&ctx, &src);
         destroy_test_image(&ctx, &dst);
+        ctx.destroy();
+    }
+
+    #[test]
+    fn alternating_sources_keep_independent_image_views() {
+        let Ok(ctx) = open_test_vulkan(ViewerBackend::Lavapipe) else {
+            return;
+        };
+        let format = vk::Format::B8G8R8A8_UNORM;
+        let sources =
+            [0, 1].map(|_| alloc_test_image(&ctx, 2, 4, format, vk::ImageUsageFlags::SAMPLED));
+        let mut pass = VulkanRotatePass::new(&ctx.device, format).unwrap();
+        let views = [0, 1].map(|slot| {
+            pass.ensure_source_view(&ctx.device, slot, sources[slot].image, format)
+                .unwrap()
+        });
+        assert_ne!(views[0], views[1]);
+        pass.invalidate_source(&ctx.device, 1);
+        assert!(pass.src_views[1].is_none());
+        assert_eq!(pass.src_views[0].unwrap().2, views[0]);
+        pass.destroy(&ctx.device);
+        for source in sources {
+            destroy_test_image(&ctx, &source);
+        }
         ctx.destroy();
     }
 

@@ -4,9 +4,9 @@ use std::io::{self, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -15,6 +15,41 @@ use xsim_serve::InputEvent;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const CHANNEL_CAPACITY: usize = 256;
+/// Includes headers and accommodates a full-resolution PNG screenshot.
+const MAX_HTTP_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(PartialEq, Eq)]
+enum Release {
+    Touch,
+    Finger(u8),
+    Key(u16),
+    Button(xsim_serve::HardwareButton),
+}
+
+fn release(event: InputEvent) -> Option<Release> {
+    match event {
+        InputEvent::TouchUp { .. } => Some(Release::Touch),
+        InputEvent::FingerTouchUp { finger, .. } => Some(Release::Finger(finger)),
+        InputEvent::KeyPress {
+            hid_usage,
+            pressed: false,
+        } => Some(Release::Key(hid_usage)),
+        InputEvent::HardwareButton {
+            button,
+            pressed: false,
+        } => Some(Release::Button(button)),
+        _ => None,
+    }
+}
+
+fn is_motion(event: InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::TouchMove { .. }
+            | InputEvent::FingerTouchMove { .. }
+            | InputEvent::ScrollDelta { .. }
+    )
+}
 
 /// Endpoint selection matching `xsim serve` listeners (`AF_UNIX` or `TCP`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +61,8 @@ pub enum ServeEndpoint {
 /// Asynchronous input forwarder that never stalls the `winit` / `Vulkan` UI thread.
 #[derive(Debug)]
 pub struct ServeInputClient {
-    tx: Option<SyncSender<InputEvent>>,
+    tx: Option<SyncSender<()>>,
+    pending: Arc<Mutex<Vec<InputEvent>>>,
     sent_count: Arc<AtomicU64>,
     failed_count: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
@@ -36,14 +72,18 @@ impl ServeInputClient {
     /// Spawn a background worker posting 6-byte binary [`InputEvent`] packets to `POST /input`.
     #[must_use]
     pub fn spawn(endpoint: ServeEndpoint) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<InputEvent>(CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let pending = Arc::new(Mutex::new(Vec::with_capacity(CHANNEL_CAPACITY)));
+        let queued = Arc::clone(&pending);
         let sent_count = Arc::new(AtomicU64::new(0));
         let failed_count = Arc::new(AtomicU64::new(0));
         let sent_c = Arc::clone(&sent_count);
         let failed_c = Arc::clone(&failed_count);
-        let worker = thread::spawn(move || worker_loop(&endpoint, &rx, &sent_c, &failed_c));
+        let worker =
+            thread::spawn(move || worker_loop(&endpoint, &rx, &queued, &sent_c, &failed_c));
         Self {
             tx: Some(tx),
+            pending,
             sent_count,
             failed_count,
             worker: Some(worker),
@@ -52,11 +92,36 @@ impl ServeInputClient {
 
     /// Queue an input event for delivery without blocking the caller.
     pub fn send(&self, event: InputEvent) {
-        if let Some(tx) = &self.tx
-            && tx.try_send(event).is_err()
-        {
-            self.failed_count.fetch_add(1, Ordering::Relaxed);
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending.len() >= CHANNEL_CAPACITY {
+            let Some(edge) = release(event) else {
+                self.failed_count.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            let evict = pending
+                .iter()
+                .copied()
+                .position(is_motion)
+                .or_else(|| pending.iter().position(|queued| release(*queued).is_none()));
+            if let Some(index) = evict {
+                pending.remove(index);
+                self.failed_count.fetch_add(1, Ordering::Relaxed);
+            } else if let Some(previous) = pending
+                .iter_mut()
+                .find(|queued| release(**queued).as_ref() == Some(&edge))
+            {
+                // Only releases remain, so there is no intervening press to preserve.
+                *previous = event;
+                return;
+            }
+            // Beyond the normal budget only a distinct key, finger or button can add an edge.
         }
+        // The worker takes the entire batch under this lock. Only the first event wakes it.
+        if pending.is_empty() && self.tx.as_ref().is_none_or(|tx| tx.try_send(()).is_err()) {
+            self.failed_count.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        pending.push(event);
     }
 
     /// Total events acknowledged `HTTP 200` by `xsim-serve`.
@@ -95,14 +160,20 @@ impl Drop for ServeInputClient {
 
 fn worker_loop(
     endpoint: &ServeEndpoint,
-    rx: &Receiver<InputEvent>,
+    rx: &Receiver<()>,
+    pending: &Mutex<Vec<InputEvent>>,
     sent: &AtomicU64,
     failed: &AtomicU64,
 ) {
     let mut conn: Option<KeepAliveStream> = None;
-    while let Ok(first) = rx.recv() {
-        let batch = drain_coalesced(first, rx);
-        for ev in batch {
+    let mut batch = Vec::with_capacity(CHANNEL_CAPACITY);
+    while rx.recv().is_ok() {
+        {
+            let mut queued = pending.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::swap(&mut batch, &mut queued);
+        }
+        coalesce_moves(&mut batch);
+        for ev in batch.drain(..) {
             if post_input_keep_alive(endpoint, &mut conn, ev).is_ok() {
                 sent.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -113,27 +184,21 @@ fn worker_loop(
 }
 
 /// Coalesce consecutive move events queued during a stall while keeping edges intact.
-fn drain_coalesced(first: InputEvent, rx: &Receiver<InputEvent>) -> Vec<InputEvent> {
-    let mut out = vec![first];
-    while let Ok(ev) = rx.try_recv() {
-        let same_single_move = matches!(ev, InputEvent::TouchMove { .. })
-            && matches!(out.last(), Some(InputEvent::TouchMove { .. }));
-        let same_multi_move = matches!(
-            (ev, out.last()),
+fn coalesce_moves(batch: &mut Vec<InputEvent>) {
+    batch.dedup_by(|next, previous| {
+        let same = match (*next, *previous) {
+            (InputEvent::TouchMove { .. }, InputEvent::TouchMove { .. }) => true,
             (
-                InputEvent::FingerTouchMove { finger: f1, .. },
-                Some(InputEvent::FingerTouchMove { finger: f2, .. })
-            ) if f1 == *f2
-        );
-        if same_single_move || same_multi_move {
-            if let Some(last) = out.last_mut() {
-                *last = ev;
-            }
-        } else {
-            out.push(ev);
+                InputEvent::FingerTouchMove { finger: a, .. },
+                InputEvent::FingerTouchMove { finger: b, .. },
+            ) => a == b,
+            _ => false,
+        };
+        if same {
+            *previous = *next;
         }
-    }
-    out
+        same
+    });
 }
 
 /// Request `POST /control/shake` on `xsim-serve`.
@@ -231,17 +296,8 @@ fn http_request_raw(
         body.len()
     );
     let mut raw = Vec::new();
-    match endpoint {
-        ServeEndpoint::Unix(sock) => {
-            let mut stream = UnixStream::connect(sock).map_err(|e| e.to_string())?;
-            configure_and_exchange(&mut stream, header.as_bytes(), body, &mut raw)?;
-        }
-        ServeEndpoint::Tcp(addr) => {
-            let mut stream =
-                TcpStream::connect_timeout(addr, IO_TIMEOUT).map_err(|e| e.to_string())?;
-            configure_and_exchange(&mut stream, header.as_bytes(), body, &mut raw)?;
-        }
-    }
+    let mut stream = KeepAliveStream::connect(endpoint)?;
+    configure_and_exchange(&mut stream, header.as_bytes(), body, &mut raw)?;
     parse_http_response(&raw)
 }
 
@@ -256,7 +312,15 @@ fn configure_and_exchange<S: Read + Write>(
         stream.write_all(body).map_err(|e| e.to_string())?;
     }
     stream.flush().map_err(|e| e.to_string())?;
-    stream.read_to_end(out).map_err(|e| e.to_string())?;
+    let received = stream
+        .take(MAX_HTTP_RESPONSE_BYTES + 1)
+        .read_to_end(out)
+        .map_err(|e| format!("read HTTP response failed: {e}"))?;
+    if u64::try_from(received).unwrap_or(u64::MAX) > MAX_HTTP_RESPONSE_BYTES {
+        return Err(format!(
+            "HTTP response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
+        ));
+    }
     Ok(())
 }
 
@@ -613,6 +677,133 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         PathBuf::from(format!("/tmp/xsim-viewer-in-{tag}-{nanos}"))
+    }
+
+    #[test]
+    fn releases_displace_motion_and_preserve_order_when_full() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let client = ServeInputClient {
+            tx: Some(tx),
+            pending: Arc::default(),
+            sent_count: Arc::default(),
+            failed_count: Arc::default(),
+            worker: None,
+        };
+        let down = InputEvent::TouchDown {
+            x_norm_bp: 1,
+            y_norm_bp: 1,
+        };
+        client.send(down);
+        for x in 1..CHANNEL_CAPACITY {
+            client.send(InputEvent::TouchMove {
+                x_norm_bp: u16::try_from(x).unwrap(),
+                y_norm_bp: 0,
+            });
+        }
+        let releases = [
+            InputEvent::TouchUp {
+                x_norm_bp: 0,
+                y_norm_bp: 0,
+            },
+            InputEvent::FingerTouchUp {
+                finger: 1,
+                x_norm_bp: 0,
+                y_norm_bp: 0,
+            },
+            InputEvent::KeyPress {
+                hid_usage: 4,
+                pressed: false,
+            },
+        ];
+        for release in releases {
+            client.send(release);
+        }
+        rx.try_recv().unwrap();
+        let mut batch = client.pending.lock().unwrap();
+        assert_eq!(batch.len(), CHANNEL_CAPACITY);
+        assert_eq!(client.failed_count(), 3);
+        coalesce_moves(&mut batch);
+        assert_eq!(batch[0], down);
+        assert_eq!(
+            batch[1],
+            InputEvent::TouchMove {
+                x_norm_bp: 255,
+                y_norm_bp: 0
+            }
+        );
+        assert_eq!(batch[2..], releases);
+    }
+
+    #[test]
+    fn release_only_backlog_preserves_distinct_controls() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let client = ServeInputClient {
+            tx: Some(tx),
+            pending: Arc::default(),
+            sent_count: Arc::default(),
+            failed_count: Arc::default(),
+            worker: None,
+        };
+        for hid_usage in 0..u16::try_from(CHANNEL_CAPACITY).unwrap() {
+            client.send(InputEvent::KeyPress {
+                hid_usage,
+                pressed: false,
+            });
+        }
+        for x_norm_bp in 0..10 {
+            client.send(InputEvent::TouchUp {
+                x_norm_bp,
+                y_norm_bp: 0,
+            });
+        }
+        rx.try_recv().unwrap();
+        let batch = client.pending.lock().unwrap();
+        assert_eq!(batch.len(), CHANNEL_CAPACITY + 1);
+        assert_eq!(
+            batch.last(),
+            Some(&InputEvent::TouchUp {
+                x_norm_bp: 9,
+                y_norm_bp: 0
+            })
+        );
+        assert_eq!(client.failed_count(), 0);
+    }
+
+    #[test]
+    fn raw_http_rejects_oversized_response() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = ServeEndpoint::Tcp(listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            assert_keyboard_request(&socket, "get").unwrap();
+            io::copy(
+                &mut io::repeat(0).take(MAX_HTTP_RESPONSE_BYTES + 1),
+                &mut socket,
+            )
+            .unwrap();
+        });
+        assert!(
+            request_control_keyboard(&endpoint, "get")
+                .unwrap_err()
+                .contains("exceeds")
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn raw_http_times_out_on_stalled_peer() {
+        let path = unique_tmp_dir("stalled");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (done, wait) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (_socket, _) = listener.accept().unwrap();
+            wait.recv_timeout(IO_TIMEOUT * 3).unwrap();
+        });
+        let error = request_get_clipboard(&ServeEndpoint::Unix(path.clone())).unwrap_err();
+        done.send(()).unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(error.contains("read HTTP response failed"));
     }
 
     #[test]

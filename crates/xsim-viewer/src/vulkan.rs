@@ -82,6 +82,7 @@ struct OffscreenTarget {
     memory: vk::DeviceMemory,
 }
 
+#[derive(Default)]
 struct SwapchainBundle {
     handle: vk::SwapchainKHR,
     format: vk::Format,
@@ -97,6 +98,7 @@ impl SwapchainBundle {
         pass: &mut VulkanRotatePass,
         device: &Device,
         index: u32,
+        slot: usize,
         source: &StagingImage,
     ) -> Result<(vk::Framebuffer, vk::ImageView), String> {
         let idx = usize::try_from(index).map_err(|_| "swapchain index overflow".to_owned())?;
@@ -106,11 +108,43 @@ impl SwapchainBundle {
             self.extent,
             &self.images,
             idx,
-            (source.image, source.format),
+            (slot, source.image, source.format),
         )
     }
 }
 
+/// Own partial Vulkan allocations until all dependent allocations succeed.
+struct Guard<T, F: FnOnce(&T)> {
+    value: T,
+    cleanup: Option<F>,
+}
+
+impl<T, F: FnOnce(&T)> Guard<T, F> {
+    fn new(value: T, cleanup: F) -> Self {
+        Self {
+            value,
+            cleanup: Some(cleanup),
+        }
+    }
+
+    fn commit(mut self) -> T
+    where
+        T: Default,
+    {
+        self.cleanup = None;
+        std::mem::take(&mut self.value)
+    }
+}
+
+impl<T, F: FnOnce(&T)> Drop for Guard<T, F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup(&self.value);
+        }
+    }
+}
+
+#[derive(Default)]
 struct SyncAndPool {
     pool: vk::CommandPool,
     cmds: [vk::CommandBuffer; MAX_IN_FLIGHT],
@@ -382,13 +416,13 @@ pub struct VulkanWindowPresenter {
     in_flight: [vk::Fence; MAX_IN_FLIGHT],
     swapchain: Option<SwapchainBundle>,
     staging_bufs: [Option<StagingBuffer>; MAX_IN_FLIGHT],
-    staging_img: Option<StagingImage>,
+    staging_imgs: [Option<StagingImage>; MAX_IN_FLIGHT],
     toolbar_buf: Option<StagingBuffer>,
     toolbar_img: Option<StagingImage>,
     toolbar_uploaded_gen: Option<u64>,
     imports: DmaBufCache,
     rotate_pass: VulkanRotatePass,
-    frame_slot: usize,
+    cycle: FrameCycle,
     _window: Arc<Window>,
     #[expect(
         dead_code,
@@ -536,13 +570,13 @@ impl VulkanWindowPresenter {
             in_flight: sync.fences,
             swapchain: None,
             staging_bufs: [None, None],
-            staging_img: None,
+            staging_imgs: [None, None],
             toolbar_buf: None,
             toolbar_img: None,
             toolbar_uploaded_gen: None,
             imports: DmaBufCache::default(),
             rotate_pass,
-            frame_slot: 0,
+            cycle: FrameCycle::Ready(0),
             _window: window,
             entry,
         };
@@ -622,7 +656,7 @@ impl VulkanWindowPresenter {
         if self.swapchain.is_none() {
             return Ok(None);
         }
-        let slot = self.frame_slot % MAX_IN_FLIGHT;
+        let slot = self.cycle.slot()?;
         let fence = slice_get(&self.in_flight, slot, "in_flight")?;
         wait_for_fence(&self.device, fence)?;
         if !self.ensure_staging_for_slot(slot, meta, reader)? {
@@ -650,19 +684,14 @@ impl VulkanWindowPresenter {
             has_toolbar,
             upload_toolbar,
         )?;
-        self.finish_swapchain_present(
-            target.bundle_handle,
-            target.cmd,
-            target.img_avail,
-            target.render_done,
-            fence,
-            target.img_index,
+        let presented = self.finish_swapchain_present(
+            &target,
             win_w,
             win_h,
             requested,
-            target.suboptimal,
+            upload_toolbar.then_some(opts.toolbar_gen),
         )?;
-        Ok(Some(rect))
+        Ok(presented.then_some(rect))
     }
 
     #[expect(
@@ -693,7 +722,7 @@ impl VulkanWindowPresenter {
                 &self.device,
                 target.cmd,
                 staging_buf,
-                self.staging_img.as_mut(),
+                self.staging_imgs.get_mut(slot).and_then(Option::as_mut),
                 target.target_img,
                 meta,
                 rect,
@@ -703,15 +732,21 @@ impl VulkanWindowPresenter {
         }
         let sbuf = staging_buf.ok_or_else(|| "missing staging buffer".to_owned())?;
         let simg = self
-            .staging_img
-            .as_mut()
+            .staging_imgs
+            .get_mut(slot)
+            .and_then(Option::as_mut)
             .ok_or_else(|| "missing staging image".to_owned())?;
         let bundle = self
             .swapchain
             .as_ref()
             .ok_or_else(|| "missing swapchain during rotated present".to_owned())?;
-        let (fb, src_view) =
-            bundle.rotation_views(&mut self.rotate_pass, &self.device, target.img_index, simg)?;
+        let (fb, src_view) = bundle.rotation_views(
+            &mut self.rotate_pass,
+            &self.device,
+            target.img_index,
+            slot,
+            simg,
+        )?;
         begin_one_time_cmd(&self.device, target.cmd)?;
         upload_for_sampling_cmds(
             &self.device,
@@ -746,15 +781,28 @@ impl VulkanWindowPresenter {
         requested: SwapchainPresentMode,
         opts: PresentOptions<'_>,
     ) -> Result<Option<ViewportRect>, String> {
-        if self.swapchain.is_none() {
-            return Ok(None);
-        }
-        let slot = self.frame_slot % MAX_IN_FLIGHT;
+        let desc = handle.desc;
+        self.ensure_imported_dmabuf(handle)?;
+        self.present_cached_dmabuf(desc, win_w, win_h, requested, opts)
+    }
+
+    /// Replay the most recent import after resize or a toolbar-only redraw.
+    pub(crate) fn present_cached_dmabuf(
+        &mut self,
+        desc: DmaBufFrameDesc,
+        win_w: u32,
+        win_h: u32,
+        requested: SwapchainPresentMode,
+        opts: PresentOptions<'_>,
+    ) -> Result<Option<ViewportRect>, String> {
+        let slot = self.cycle.slot()?;
         let fence = slice_get(&self.in_flight, slot, "in_flight")?;
         wait_for_fence(&self.device, fence)?;
-        let needs_rotate = opts.rotation != Rotation::Portrait0;
-        let (desc, has_toolbar, upload_toolbar) =
-            self.prepare_dmabuf_for_present(handle, needs_rotate, opts.toolbar, opts.toolbar_gen)?;
+        if desc.drm_modifier == DRM_FORMAT_MOD_INVALID || opts.rotation != Rotation::Portrait0 {
+            let format = pixel_format_to_vk(PixelFormat::from_fourcc(desc.pixel_format)?);
+            self.ensure_staging_image_only(slot, desc.width, desc.height, format)?;
+        }
+        let (has_toolbar, upload_toolbar) = self.ensure_toolbar(opts.toolbar, opts.toolbar_gen)?;
         let Some(target) = self.acquire_swapchain_target(slot, fence, win_w, win_h, requested)?
         else {
             return Ok(None);
@@ -776,22 +824,17 @@ impl VulkanWindowPresenter {
             has_toolbar,
             upload_toolbar,
         )?;
-        self.finish_swapchain_present(
-            target.bundle_handle,
-            target.cmd,
-            target.img_avail,
-            target.render_done,
-            fence,
-            target.img_index,
+        let presented = self.finish_swapchain_present(
+            &target,
             win_w,
             win_h,
             requested,
-            target.suboptimal,
+            upload_toolbar.then_some(opts.toolbar_gen),
         )?;
         if let Some(entry) = self.imports.recent.as_mut() {
             entry.initialized = true;
         }
-        Ok(Some(rect))
+        Ok(presented.then_some(rect))
     }
 
     #[expect(
@@ -827,7 +870,7 @@ impl VulkanWindowPresenter {
                 &self.device,
                 target.cmd,
                 imported,
-                self.staging_img.as_mut(),
+                self.staging_imgs.get_mut(slot).and_then(Option::as_mut),
                 target.target_img,
                 spec,
                 rect,
@@ -835,15 +878,21 @@ impl VulkanWindowPresenter {
             );
         }
         let simg = self
-            .staging_img
-            .as_mut()
+            .staging_imgs
+            .get_mut(slot)
+            .and_then(Option::as_mut)
             .ok_or_else(|| "missing staging image for rotated dma-buf".to_owned())?;
         let bundle = self
             .swapchain
             .as_ref()
             .ok_or_else(|| "missing swapchain during rotated present".to_owned())?;
-        let (fb, src_view) =
-            bundle.rotation_views(&mut self.rotate_pass, &self.device, target.img_index, simg)?;
+        let (fb, src_view) = bundle.rotation_views(
+            &mut self.rotate_pass,
+            &self.device,
+            target.img_index,
+            slot,
+            simg,
+        )?;
         begin_one_time_cmd(&self.device, target.cmd)?;
         stage_dmabuf_for_sampling_cmds(&self.device, target.cmd, imported, simg, spec);
         self.rotate_pass.record_rotated_draw(
@@ -881,12 +930,15 @@ impl VulkanWindowPresenter {
                 }
                 Err(err) => return Err(format!("acquire_next_image failed: {err}")),
             };
-        reset_fence(&self.device, fence)?;
-        let idx_us = usize::try_from(img_index).unwrap_or(0);
+        self.cycle = FrameCycle::Acquired;
+        let idx_us =
+            usize::try_from(img_index).map_err(|_| "swapchain index overflow".to_owned())?;
         let target_img = slice_get(&bundle.images, idx_us, "swapchain image")?;
         let render_done = slice_get(&bundle.render_finished, idx_us, "render_finished")?;
         let cmd = slice_get(&self.cmd_buffers, slot, "cmd_buffer")?;
         Ok(Some(AcquiredTarget {
+            slot,
+            fence,
             bundle_handle: bundle.handle,
             img_index,
             suboptimal,
@@ -899,56 +951,33 @@ impl VulkanWindowPresenter {
         }))
     }
 
-    fn prepare_dmabuf_for_present(
-        &mut self,
-        handle: DmaBufHandle,
-        needs_rotate: bool,
-        toolbar: Option<&ToolbarStrip>,
-        toolbar_gen: u64,
-    ) -> Result<(DmaBufFrameDesc, bool, bool), String> {
-        let desc = handle.desc;
-        let src_fmt = pixel_format_to_vk(PixelFormat::from_fourcc(desc.pixel_format)?);
-        self.ensure_imported_dmabuf(handle)?;
-        if desc.drm_modifier == DRM_FORMAT_MOD_INVALID || needs_rotate {
-            self.ensure_staging_image_only(desc.width, desc.height, src_fmt)?;
-        }
-        let (has_toolbar, upload_toolbar) = self.ensure_toolbar(toolbar, toolbar_gen)?;
-        Ok((desc, has_toolbar, upload_toolbar))
+    pub(crate) fn can_fallback_to_shm(&self) -> bool {
+        self.cycle.slot().is_ok() && self.swapchain.is_some()
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared swapchain submit, frame slot increment, and suboptimal handling"
-    )]
     fn finish_swapchain_present(
         &mut self,
-        bundle_handle: vk::SwapchainKHR,
-        cmd: vk::CommandBuffer,
-        img_avail: vk::Semaphore,
-        render_done: vk::Semaphore,
-        fence: vk::Fence,
-        img_index: u32,
+        target: &AcquiredTarget,
         win_w: u32,
         win_h: u32,
         requested: SwapchainPresentMode,
-        suboptimal: bool,
-    ) -> Result<(), String> {
-        submit_and_present(
-            &self.device,
-            &self.swapchain_fn,
-            self.queue,
-            bundle_handle,
-            cmd,
-            img_avail,
-            render_done,
-            fence,
-            img_index,
-        )?;
-        self.frame_slot = self.frame_slot.saturating_add(1);
-        if suboptimal {
+        uploaded_gen: Option<u64>,
+    ) -> Result<bool, String> {
+        submit_swapchain(&self.device, self.queue, target)?;
+        if let Some(generation) = uploaded_gen {
+            self.toolbar_uploaded_gen = Some(generation);
+        }
+        let result = queue_present(&self.swapchain_fn, self.queue, target);
+        let (presented, rebuild) = match result {
+            Ok(suboptimal) => (true, suboptimal || target.suboptimal),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => (false, true),
+            Err(err) => return Err(format!("queue_present failed: {err}")),
+        };
+        if rebuild {
             self.recreate_swapchain(win_w, win_h, requested)?;
         }
-        Ok(())
+        self.cycle.submitted(target.slot);
+        Ok(presented)
     }
 
     /// Present an empty black frame with an optional toolbar strip before frame 1 arrives.
@@ -963,17 +992,29 @@ impl VulkanWindowPresenter {
         toolbar: Option<&ToolbarStrip>,
         toolbar_gen: u64,
     ) -> Result<(), String> {
+        self.try_present_clear(win_w, win_h, requested, toolbar, toolbar_gen)
+            .map(|_| ())
+    }
+
+    pub(crate) fn try_present_clear(
+        &mut self,
+        win_w: u32,
+        win_h: u32,
+        requested: SwapchainPresentMode,
+        toolbar: Option<&ToolbarStrip>,
+        toolbar_gen: u64,
+    ) -> Result<bool, String> {
         self.imports.clear(&self.device)?;
         if self.swapchain.is_none() {
-            return Ok(());
+            return Ok(false);
         }
-        let slot = self.frame_slot % MAX_IN_FLIGHT;
+        let slot = self.cycle.slot()?;
         let fence = slice_get(&self.in_flight, slot, "in_flight")?;
         wait_for_fence(&self.device, fence)?;
         let (has_toolbar, upload_toolbar) = self.ensure_toolbar(toolbar, toolbar_gen)?;
         let Some(target) = self.acquire_swapchain_target(slot, fence, win_w, win_h, requested)?
         else {
-            return Ok(());
+            return Ok(false);
         };
         let tb_refs = toolbar_refs(
             has_toolbar,
@@ -984,19 +1025,13 @@ impl VulkanWindowPresenter {
             target.target_h,
         );
         record_clear_only(&self.device, target.cmd, target.target_img, tb_refs)?;
-        submit_and_present(
-            &self.device,
-            &self.swapchain_fn,
-            self.queue,
-            target.bundle_handle,
-            target.cmd,
-            target.img_avail,
-            target.render_done,
-            fence,
-            target.img_index,
-        )?;
-        self.frame_slot = self.frame_slot.saturating_add(1);
-        Ok(())
+        self.finish_swapchain_present(
+            &target,
+            win_w,
+            win_h,
+            requested,
+            upload_toolbar.then_some(toolbar_gen),
+        )
     }
 
     fn ensure_toolbar(
@@ -1057,7 +1092,6 @@ impl VulkanWindowPresenter {
                 vk::Format::B8G8R8A8_UNORM,
             )?);
         }
-        self.toolbar_uploaded_gen = Some(toolbar_gen);
         Ok((true, true))
     }
 
@@ -1095,27 +1129,30 @@ impl VulkanWindowPresenter {
             return Ok(false);
         }
         let src_fmt = pixel_format_to_vk(meta.pixel_format);
-        self.ensure_staging_image_only(meta.width, meta.height, src_fmt)?;
+        self.ensure_staging_image_only(slot, meta.width, meta.height, src_fmt)?;
         Ok(true)
     }
 
     fn ensure_staging_image_only(
         &mut self,
+        slot: usize,
         width: u32,
         height: u32,
         format: vk::Format,
     ) -> Result<(), String> {
-        let need_img = self
-            .staging_img
+        let image = self
+            .staging_imgs
+            .get_mut(slot)
+            .ok_or_else(|| format!("invalid staging image slot {slot}"))?;
+        let need_img = image
             .as_ref()
             .is_none_or(|img| img.width != width || img.height != height || img.format != format);
         if need_img {
-            device_wait_idle(&self.device)?;
-            self.rotate_pass.invalidate_targets(&self.device);
-            if let Some(old) = self.staging_img.take() {
+            self.rotate_pass.invalidate_source(&self.device, slot);
+            if let Some(old) = image.take() {
                 destroy_staging_image(&self.device, &old);
             }
-            self.staging_img = Some(create_staging_image(
+            *image = Some(create_staging_image(
                 &self.instance,
                 &self.device,
                 self.physical,
@@ -1148,7 +1185,7 @@ impl VulkanWindowPresenter {
                 destroy_staging_buffer(&self.device, &buf);
             }
         }
-        if let Some(img) = self.staging_img.take() {
+        for img in self.staging_imgs.iter_mut().filter_map(Option::take) {
             destroy_staging_image(&self.device, &img);
         }
         if let Some(buf) = self.toolbar_buf.take() {
@@ -1256,62 +1293,79 @@ fn execute_bench_loop(
     frames: u32,
 ) -> Result<HeadlessBenchReport, String> {
     let (meta, src_pixels) = bench_inputs();
-    let mut staging_buf = create_staging_buffer(
-        instance,
-        device,
-        physical,
-        meta.payload_bytes,
-        vk::BufferUsageFlags::TRANSFER_SRC,
-    )?;
-    let readback_buf = create_staging_buffer(
-        instance,
-        device,
-        physical,
-        64,
-        vk::BufferUsageFlags::TRANSFER_DST,
-    )?;
-    let mut staging_img = create_staging_image(
-        instance,
-        device,
-        physical,
-        BENCH_FRAME_W,
-        BENCH_FRAME_H,
-        vk::Format::B8G8R8A8_UNORM,
-    )?;
-    let target = create_offscreen_target(
-        instance,
-        device,
-        physical,
-        BENCH_FRAME_W,
-        BENCH_FRAME_H,
-        vk::Format::B8G8R8A8_UNORM,
-    )?;
-    let sync = create_sync_and_pool(device, queue_family)?;
+    let mut staging_buf = Guard::new(
+        create_staging_buffer(
+            instance,
+            device,
+            physical,
+            meta.payload_bytes,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        )?,
+        |buf| destroy_staging_buffer(device, buf),
+    );
+    let readback_buf = Guard::new(
+        create_staging_buffer(
+            instance,
+            device,
+            physical,
+            64,
+            vk::BufferUsageFlags::TRANSFER_DST,
+        )?,
+        |buf| destroy_staging_buffer(device, buf),
+    );
+    let format = vk::Format::B8G8R8A8_UNORM;
+    let mut staging_img = Guard::new(
+        create_staging_image(
+            instance,
+            device,
+            physical,
+            BENCH_FRAME_W,
+            BENCH_FRAME_H,
+            format,
+        )?,
+        |img| destroy_staging_image(device, img),
+    );
+    let target = Guard::new(
+        create_offscreen_target(
+            instance,
+            device,
+            physical,
+            BENCH_FRAME_W,
+            BENCH_FRAME_H,
+            format,
+        )?,
+        |target| destroy_offscreen_target(device, target),
+    );
+    let sync = Guard::new(create_sync_and_pool(device, queue_family)?, |sync| {
+        wait_idle_best_effort(device);
+        destroy_sync(device, sync);
+    });
     let bench_res = drive_bench_frames(
         device,
         queue,
-        sync.cmds[0],
-        sync.fences[0],
-        &mut staging_buf,
-        &readback_buf,
-        &mut staging_img,
-        &target,
+        sync.value.cmds[0],
+        sync.value.fences[0],
+        &mut staging_buf.value,
+        &readback_buf.value,
+        &mut staging_img.value,
+        &target.value,
         meta,
         &src_pixels,
         frames,
     );
-    destroy_bench_resources(
-        device,
-        &staging_buf,
-        &readback_buf,
-        &staging_img,
-        &target,
-        &sync,
-    );
-
     let (total_ms, pixel) = bench_res?;
+    Ok(bench_report(adapter, backend, frames, total_ms, pixel))
+}
+
+fn bench_report(
+    adapter: VulkanAdapterSummary,
+    backend: ViewerBackend,
+    frames: u32,
+    total_ms: f64,
+    pixel: [u8; 4],
+) -> HeadlessBenchReport {
     let elapsed_sec = (total_ms / 1000.0).max(1e-6);
-    Ok(HeadlessBenchReport {
+    HeadlessBenchReport {
         adapter,
         backend,
         frames,
@@ -1323,7 +1377,7 @@ fn execute_bench_loop(
         avg_upload_blit_ms: total_ms / f64::from(frames),
         frame1_pixel_bgra: pixel,
         readback_verified: pixel == BENCH_PIXEL_BGRA,
-    })
+    }
 }
 
 #[expect(
@@ -1346,7 +1400,7 @@ fn drive_bench_frames(
     let mut verified_pixel = [0_u8; 4];
     let t0 = Instant::now();
     for iter in 0..frames {
-        wait_and_reset_fence(device, fence)?;
+        wait_for_fence(device, fence)?;
         copy_slice_to_mapped(staging_buf, src_pixels)?;
         let capture_readback = (iter == 0).then_some(readback_buf.buffer);
         record_offscreen_blit(
@@ -1365,28 +1419,6 @@ fn drive_bench_frames(
         }
     }
     Ok((t0.elapsed().as_secs_f64() * 1000.0, verified_pixel))
-}
-
-fn destroy_bench_resources(
-    device: &Device,
-    staging_buf: &StagingBuffer,
-    readback_buf: &StagingBuffer,
-    staging_img: &StagingImage,
-    target: &OffscreenTarget,
-    sync: &SyncAndPool,
-) {
-    wait_idle_best_effort(device);
-    destroy_staging_buffer(device, staging_buf);
-    destroy_staging_buffer(device, readback_buf);
-    destroy_staging_image(device, staging_img);
-    destroy_offscreen_target(device, target);
-    for &fence in &sync.fences {
-        destroy_fence(device, fence);
-    }
-    for &sem in &sync.sems {
-        destroy_semaphore(device, sem);
-    }
-    destroy_command_pool(device, sync.pool);
 }
 
 fn build_padded_test_frame(w: u32, h: u32, bpr: u32, pixel: [u8; 4]) -> Vec<u8> {
@@ -1698,6 +1730,13 @@ fn create_sync_and_pool(device: &Device, queue_family: u32) -> Result<SyncAndPoo
     // SAFETY: `device` and `queue_family` are valid.
     let pool = unsafe { device.create_command_pool(&pool_info, None) }
         .map_err(|e| format!("create_command_pool failed: {e}"))?;
+    let mut sync = Guard::new(
+        SyncAndPool {
+            pool,
+            ..SyncAndPool::default()
+        },
+        |sync| destroy_sync(device, sync),
+    );
     let alloc = vk::CommandBufferAllocateInfo::default()
         .command_pool(pool)
         .level(vk::CommandBufferLevel::PRIMARY)
@@ -1705,25 +1744,18 @@ fn create_sync_and_pool(device: &Device, queue_family: u32) -> Result<SyncAndPoo
     // SAFETY: `pool` was created from `device`.
     let cmds_vec = unsafe { device.allocate_command_buffers(&alloc) }
         .map_err(|e| format!("allocate_command_buffers failed: {e}"))?;
-    let cmds: [vk::CommandBuffer; MAX_IN_FLIGHT] = cmds_vec
+    sync.value.cmds = cmds_vec
         .try_into()
         .map_err(|_| "unexpected command buffer count".to_owned())?;
     let sem_info = vk::SemaphoreCreateInfo::default();
     let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
-    let sems = [
-        create_semaphore(device, &sem_info)?,
-        create_semaphore(device, &sem_info)?,
-    ];
-    let fences = [
-        create_fence(device, &fence_info)?,
-        create_fence(device, &fence_info)?,
-    ];
-    Ok(SyncAndPool {
-        pool,
-        cmds,
-        sems,
-        fences,
-    })
+    for sem in &mut sync.value.sems {
+        *sem = create_semaphore(device, &sem_info)?;
+    }
+    for fence in &mut sync.value.fences {
+        *fence = create_fence(device, &fence_info)?;
+    }
+    Ok(sync.commit())
 }
 
 fn create_semaphore(
@@ -1788,22 +1820,27 @@ fn create_swapchain_bundle(
     // SAFETY: `surface` and `device` remain alive while the swapchain exists.
     let handle = unsafe { swapchain_fn.create_swapchain(&info, None) }
         .map_err(|e| format!("create_swapchain failed: {e}"))?;
+    let mut bundle = Guard::new(
+        SwapchainBundle {
+            handle,
+            format: chosen_fmt.format,
+            extent,
+            present_mode,
+            ..SwapchainBundle::default()
+        },
+        |bundle| destroy_swapchain(device, swapchain_fn, bundle),
+    );
     // SAFETY: `handle` was just created from `swapchain_fn`.
-    let images = unsafe { swapchain_fn.get_swapchain_images(handle) }
+    bundle.value.images = unsafe { swapchain_fn.get_swapchain_images(handle) }
         .map_err(|e| format!("get_swapchain_images failed: {e}"))?;
     let sem_info = vk::SemaphoreCreateInfo::default();
-    let mut render_finished = Vec::with_capacity(images.len());
-    for _ in 0..images.len() {
-        render_finished.push(create_semaphore(device, &sem_info)?);
+    for _ in 0..bundle.value.images.len() {
+        bundle
+            .value
+            .render_finished
+            .push(create_semaphore(device, &sem_info)?);
     }
-    Ok(SwapchainBundle {
-        handle,
-        format: chosen_fmt.format,
-        extent,
-        present_mode,
-        images,
-        render_finished,
-    })
+    Ok(bundle.commit())
 }
 
 fn pick_surface_format(formats: &[vk::SurfaceFormatKHR]) -> Result<vk::SurfaceFormatKHR, String> {
@@ -1883,6 +1920,12 @@ fn create_staging_buffer(
     // SAFETY: `device` is valid and `info` specifies a non-zero buffer.
     let buffer = unsafe { device.create_buffer(&info, None) }
         .map_err(|e| format!("create_buffer failed: {e}"))?;
+    let mut resources = Guard::new((buffer, vk::DeviceMemory::null()), |&(buf, mem)| {
+        // SAFETY: Setup failed before any submission referenced this buffer.
+        unsafe { device.destroy_buffer(buf, None) };
+        // SAFETY: Memory is either null or unbound after destroying the buffer.
+        unsafe { device.free_memory(mem, None) };
+    });
     // SAFETY: `buffer` was just created on `device`.
     let req = unsafe { device.get_buffer_memory_requirements(buffer) };
     let mem_type = find_memory_type(
@@ -1897,6 +1940,7 @@ fn create_staging_buffer(
     // SAFETY: `mem_type` satisfies buffer requirements.
     let memory = unsafe { device.allocate_memory(&alloc, None) }
         .map_err(|e| format!("allocate_memory failed: {e}"))?;
+    resources.value.1 = memory;
     // SAFETY: `buffer` and `memory` share compatible requirements and offset 0.
     unsafe { device.bind_buffer_memory(buffer, memory, 0) }
         .map_err(|e| format!("bind_buffer_memory failed: {e}"))?;
@@ -1905,6 +1949,7 @@ fn create_staging_buffer(
         .map_err(|e| format!("map_memory failed: {e}"))?;
     let mapped = NonNull::new(ptr.cast::<u8>())
         .ok_or_else(|| "map_memory returned null pointer".to_owned())?;
+    let (buffer, memory) = resources.commit();
     Ok(StagingBuffer {
         buffer,
         memory,
@@ -1994,6 +2039,10 @@ fn alloc_and_bind_device_image(
     physical: vk::PhysicalDevice,
     image: vk::Image,
 ) -> Result<vk::DeviceMemory, String> {
+    let image_guard = Guard::new(image, |&img| {
+        // SAFETY: A failed allocation or bind leaves the image unused.
+        unsafe { device.destroy_image(img, None) };
+    });
     // SAFETY: `image` was created on `device`.
     let req = unsafe { device.get_image_memory_requirements(image) };
     let mem_type = find_memory_type(
@@ -2009,8 +2058,12 @@ fn alloc_and_bind_device_image(
     let memory = unsafe { device.allocate_memory(&alloc, None) }
         .map_err(|e| format!("allocate_memory (image) failed: {e}"))?;
     // SAFETY: `image` and `memory` share compatible requirements.
-    unsafe { device.bind_image_memory(image, memory, 0) }
-        .map_err(|e| format!("bind_image_memory failed: {e}"))?;
+    unsafe { device.bind_image_memory(image, memory, 0) }.map_err(|e| {
+        // SAFETY: Failed binding leaves this allocation unused.
+        unsafe { device.free_memory(memory, None) };
+        format!("bind_image_memory failed: {e}")
+    })?;
+    image_guard.commit();
     Ok(memory)
 }
 
@@ -2069,7 +2122,30 @@ fn read_first_pixel(buf: &StagingBuffer) -> Result<[u8; 4], String> {
     Ok(out)
 }
 
+/// After acquisition, recording or submit failure makes the presenter unusable.
+/// Neither the pending acquire semaphore nor a failed submit's fence may be reused.
+#[derive(Clone, Copy)]
+enum FrameCycle {
+    Ready(usize),
+    Acquired,
+}
+
+impl FrameCycle {
+    fn slot(self) -> Result<usize, String> {
+        match self {
+            Self::Ready(slot) => Ok(slot),
+            Self::Acquired => Err("previous swapchain acquisition did not complete".to_owned()),
+        }
+    }
+
+    fn submitted(&mut self, slot: usize) {
+        *self = Self::Ready((slot + 1) % MAX_IN_FLIGHT);
+    }
+}
+
 struct AcquiredTarget {
+    slot: usize,
+    fence: vk::Fence,
     bundle_handle: vk::SwapchainKHR,
     img_index: u32,
     suboptimal: bool,
@@ -2285,6 +2361,38 @@ fn record_clear_only(
     end_cmd(device, cmd)
 }
 
+fn staging_source(layout: vk::ImageLayout) -> (vk::PipelineStageFlags, vk::AccessFlags) {
+    match layout {
+        vk::ImageLayout::UNDEFINED => (
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::AccessFlags::empty(),
+        ),
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::AccessFlags::SHADER_READ,
+        ),
+        _ => (
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_READ,
+        ),
+    }
+}
+
+fn begin_staging_upload(device: &Device, cmd: vk::CommandBuffer, image: &StagingImage) {
+    let (stage, access) = staging_source(image.layout);
+    cmd_barrier(
+        device,
+        cmd,
+        image.image,
+        image.layout,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        access,
+        vk::AccessFlags::TRANSFER_WRITE,
+        stage,
+        vk::PipelineStageFlags::TRANSFER,
+    );
+}
+
 fn blit_toolbar_overlay(
     device: &Device,
     cmd: vk::CommandBuffer,
@@ -2298,17 +2406,7 @@ fn blit_toolbar_overlay(
         buffer_offset: 0,
     };
     if tb.upload_needed || tb.img.layout != vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
-        cmd_barrier(
-            device,
-            cmd,
-            tb.img.image,
-            tb.img.layout,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::AccessFlags::TRANSFER_READ,
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::TRANSFER,
-        );
+        begin_staging_upload(device, cmd, tb.img);
         cmd_copy_buffer_to_image(device, cmd, tb.buf.buffer, tb.img.image, spec);
         cmd_barrier(
             device,
@@ -2392,17 +2490,7 @@ fn upload_for_sampling_cmds(
     staging_img: &mut StagingImage,
     spec: CopyFrameSpec,
 ) {
-    cmd_barrier(
-        device,
-        cmd,
-        staging_img.image,
-        staging_img.layout,
-        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
-        vk::AccessFlags::TRANSFER_WRITE,
-        vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
-        vk::PipelineStageFlags::TRANSFER,
-    );
+    begin_staging_upload(device, cmd, staging_img);
     cmd_copy_buffer_to_image(device, cmd, src_buf, staging_img.image, spec);
     cmd_barrier(
         device,
@@ -2465,17 +2553,7 @@ fn stage_dmabuf_for_sampling_cmds(
             upload_for_sampling_cmds(device, cmd, buffer, staging_img, spec);
         }
         ImportedDmaBufResource::Image { image, .. } => {
-            cmd_barrier(
-                device,
-                cmd,
-                staging_img.image,
-                staging_img.layout,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-            );
+            begin_staging_upload(device, cmd, staging_img);
             cmd_copy_image_2d(
                 device,
                 cmd,
@@ -2560,17 +2638,7 @@ fn upload_and_blit_cmds(
     rect: ViewportRect,
     flip_180: bool,
 ) {
-    cmd_barrier(
-        device,
-        cmd,
-        staging_img.image,
-        staging_img.layout,
-        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        vk::AccessFlags::TRANSFER_READ,
-        vk::AccessFlags::TRANSFER_WRITE,
-        vk::PipelineStageFlags::TRANSFER,
-        vk::PipelineStageFlags::TRANSFER,
-    );
+    begin_staging_upload(device, cmd, staging_img);
     cmd_copy_buffer_to_image(device, cmd, src_buf, staging_img.image, spec);
     cmd_barrier(
         device,
@@ -2859,45 +2927,38 @@ fn acquire_next_image(
     unsafe { swapchain_fn.acquire_next_image(handle, u64::MAX, semaphore, vk::Fence::null()) }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Vulkan queue submit + present sync tuple"
-)]
-fn submit_and_present(
+fn submit_swapchain(
     device: &Device,
-    swapchain_fn: &swapchain::Device,
     queue: vk::Queue,
-    swapchain_handle: vk::SwapchainKHR,
-    cmd: vk::CommandBuffer,
-    wait_sem: vk::Semaphore,
-    signal_sem: vk::Semaphore,
-    fence: vk::Fence,
-    image_index: u32,
+    target: &AcquiredTarget,
 ) -> Result<(), String> {
-    let wait_sems = [wait_sem];
+    let wait_sems = [target.img_avail];
     let wait_stages =
         [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::TRANSFER];
-    let cmds = [cmd];
-    let signal_sems = [signal_sem];
+    let cmds = [target.cmd];
+    let signal_sems = [target.render_done];
     let submit = vk::SubmitInfo::default()
         .wait_semaphores(&wait_sems)
         .wait_dst_stage_mask(&wait_stages)
         .command_buffers(&cmds)
         .signal_semaphores(&signal_sems);
-    // SAFETY: sync primitives and command buffer are valid on `device`.
-    unsafe { device.queue_submit(queue, &[submit], fence) }
-        .map_err(|e| format!("queue_submit failed: {e}"))?;
-    let swapchains = [swapchain_handle];
-    let indices = [image_index];
+    submit_commands(device, queue, submit, target.fence)
+}
+
+fn queue_present(
+    swapchain_fn: &swapchain::Device,
+    queue: vk::Queue,
+    target: &AcquiredTarget,
+) -> Result<bool, vk::Result> {
+    let signal_sems = [target.render_done];
+    let swapchains = [target.bundle_handle];
+    let indices = [target.img_index];
     let present = vk::PresentInfoKHR::default()
         .wait_semaphores(&signal_sems)
         .swapchains(&swapchains)
         .image_indices(&indices);
-    // SAFETY: `swapchain_handle` and `image_index` came from `acquire_next_image`.
-    match unsafe { swapchain_fn.queue_present(queue, &present) } {
-        Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(()),
-        Err(err) => Err(format!("queue_present failed: {err}")),
-    }
+    // SAFETY: The acquired image is ready after the submitted render semaphore signals.
+    unsafe { swapchain_fn.queue_present(queue, &present) }
 }
 
 fn submit_fence_only(
@@ -2908,14 +2969,19 @@ fn submit_fence_only(
 ) -> Result<(), String> {
     let cmds = [cmd];
     let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-    // SAFETY: `cmd` and `fence` are valid on `device`.
-    unsafe { device.queue_submit(queue, &[submit], fence) }
-        .map_err(|e| format!("queue_submit (offscreen) failed: {e}"))
+    submit_commands(device, queue, submit, fence)
 }
 
-fn wait_and_reset_fence(device: &Device, fence: vk::Fence) -> Result<(), String> {
-    wait_for_fence(device, fence)?;
-    reset_fence(device, fence)
+fn submit_commands(
+    device: &Device,
+    queue: vk::Queue,
+    submit: vk::SubmitInfo<'_>,
+    fence: vk::Fence,
+) -> Result<(), String> {
+    reset_fence(device, fence)?;
+    // SAFETY: Recording completed and the caller waited for this slot before reuse.
+    unsafe { device.queue_submit(queue, &[submit], fence) }
+        .map_err(|e| format!("queue_submit failed: {e}"))
 }
 
 fn reset_fence(device: &Device, fence: vk::Fence) -> Result<(), String> {
@@ -2949,6 +3015,12 @@ fn cleanup_sync_and_device(
     surface_khr: vk::SurfaceKHR,
     instance: &Instance,
 ) {
+    destroy_sync(device, sync);
+    destroy_device(device);
+    destroy_surface_and_instance(surface_fn, surface_khr, instance);
+}
+
+fn destroy_sync(device: &Device, sync: &SyncAndPool) {
     for &fence in &sync.fences {
         destroy_fence(device, fence);
     }
@@ -2956,8 +3028,6 @@ fn cleanup_sync_and_device(
         destroy_semaphore(device, sem);
     }
     destroy_command_pool(device, sync.pool);
-    destroy_device(device);
-    destroy_surface_and_instance(surface_fn, surface_khr, instance);
 }
 
 fn destroy_staging_buffer(device: &Device, buf: &StagingBuffer) {
@@ -3043,6 +3113,24 @@ fn destroy_imported_dmabuf(device: &Device, dmabuf: &ImportedDmaBuf) {
     }
 }
 
+fn validate_dmabuf_geometry(desc: DmaBufFrameDesc) -> Result<(), String> {
+    use xsim_serve::ingest::XSIM_FRAME_MAX_DIMENSION;
+    let row_bytes = desc
+        .width
+        .checked_mul(4)
+        .ok_or_else(|| "dma-buf row size overflow".to_owned())?;
+    if desc.width == 0
+        || desc.height == 0
+        || desc.width.max(desc.height) > XSIM_FRAME_MAX_DIMENSION
+        || i32::try_from(desc.width.max(desc.height)).is_err()
+        || !desc.stride.is_multiple_of(4)
+        || desc.stride < row_bytes
+    {
+        return Err("invalid dma-buf frame geometry".to_owned());
+    }
+    Ok(())
+}
+
 fn import_dmabuf_resource(
     device: &Device,
     ext_fd: &external_memory_fd::Device,
@@ -3050,9 +3138,7 @@ fn import_dmabuf_resource(
     handle: DmaBufHandle,
 ) -> Result<ImportedDmaBufResource, String> {
     let desc = handle.desc;
-    if desc.width == 0 || desc.height == 0 || desc.stride < desc.width.saturating_mul(4) {
-        return Err("invalid dma-buf frame geometry".to_owned());
-    }
+    validate_dmabuf_geometry(desc)?;
     let pf = PixelFormat::from_fourcc(desc.pixel_format)?;
     let vk_fmt = pixel_format_to_vk(pf);
     match desc.drm_modifier {
@@ -3399,12 +3485,26 @@ pub(crate) mod test_helpers {
         ctx: &TestVulkanCtx,
         f: F,
     ) {
-        wait_and_reset_fence(&ctx.device, ctx.fence).expect("reset fence");
+        wait_for_fence(&ctx.device, ctx.fence).expect("wait for fence");
         begin_one_time_cmd(&ctx.device, ctx.cmd).expect("begin");
         f(ctx.cmd);
         end_cmd(&ctx.device, ctx.cmd).expect("end");
         submit_fence_only(&ctx.device, ctx.queue, ctx.cmd, ctx.fence).expect("submit");
         wait_for_fence(&ctx.device, ctx.fence).expect("wait fence");
+    }
+
+    #[test]
+    fn recording_does_not_reset_the_offscreen_fence() {
+        let Ok(ctx) = open_test_vulkan(ViewerBackend::Lavapipe) else {
+            return;
+        };
+        for _ in 0..2 {
+            submit_and_wait_test_cmd(&ctx, |_| {
+                // SAFETY: The live, idle fence belongs to this test device.
+                assert!(unsafe { ctx.device.get_fence_status(ctx.fence) }.unwrap());
+            });
+        }
+        ctx.destroy();
     }
 
     pub(crate) fn upload_test_image(
@@ -3516,6 +3616,79 @@ mod tests {
     use super::*;
     use std::os::fd::{FromRawFd, OwnedFd};
 
+    #[test]
+    fn partial_resource_cleanup_only_runs_until_commit() {
+        let cleaned = std::cell::Cell::new(0);
+        let guard = |initial| Guard::new(initial, |value| cleaned.set(*value));
+        let mut partial = guard(1);
+        partial.value = 2;
+        drop(partial);
+        assert_eq!(cleaned.get(), 2);
+        assert_eq!(guard(3).commit(), 3);
+        assert_eq!(cleaned.get(), 2);
+    }
+
+    #[test]
+    fn acquired_slot_cannot_be_waited_again_until_submission() {
+        let mut cycle = FrameCycle::Ready(0);
+        for expected in [0, 1, 0] {
+            let slot = cycle.slot().unwrap();
+            assert_eq!(slot, expected);
+            cycle = FrameCycle::Acquired;
+            assert!(cycle.slot().is_err());
+            cycle.submitted(slot);
+        }
+    }
+
+    #[test]
+    fn staging_upload_accounts_for_first_use_and_previous_read_stage() {
+        use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+        assert!(staging_source(Layout::UNDEFINED) == (Stage::TOP_OF_PIPE, Access::empty()));
+        assert!(
+            staging_source(Layout::TRANSFER_SRC_OPTIMAL)
+                == (Stage::TRANSFER, Access::TRANSFER_READ)
+        );
+        assert!(
+            staging_source(Layout::SHADER_READ_ONLY_OPTIMAL)
+                == (Stage::FRAGMENT_SHADER, Access::SHADER_READ)
+        );
+    }
+
+    #[test]
+    fn dmabuf_import_checks_stride_overflow_and_dimensions() {
+        use xsim_serve::ingest::XSIM_FRAME_MAX_DIMENSION;
+        let valid = DmaBufFrameDesc {
+            width: 2,
+            height: 3,
+            stride: 12,
+            ..DmaBufFrameDesc::decode(&[0; crate::dmabuf::DMABUF_DESC_LEN]).unwrap()
+        };
+        assert!(validate_dmabuf_geometry(valid).is_ok());
+        for (width, height, stride) in [
+            (0, 1, 4),
+            (1, 0, 4),
+            (2, 3, 4),
+            (2, 3, 9),
+            (u32::MAX, 3, u32::MAX),
+            (
+                XSIM_FRAME_MAX_DIMENSION + 1,
+                3,
+                (XSIM_FRAME_MAX_DIMENSION + 1) * 4,
+            ),
+            (2, XSIM_FRAME_MAX_DIMENSION + 1, 8),
+        ] {
+            assert!(
+                validate_dmabuf_geometry(DmaBufFrameDesc {
+                    width,
+                    height,
+                    stride,
+                    ..valid
+                })
+                .is_err()
+            );
+        }
+    }
+
     fn release_export(ctx: &TestDevice<'_>, cmd: vk::CommandBuffer, buffer: vk::Buffer) {
         let Some(family) = ctx.caps.foreign_transfer_family else {
             return;
@@ -3561,7 +3734,7 @@ mod tests {
         unsafe { device.cmd_copy_buffer(sync.cmds[0], staging.buffer, dst_buf, &[copy]) };
         release_export(ctx, sync.cmds[0], dst_buf);
         end_cmd(device, sync.cmds[0])?;
-        wait_and_reset_fence(device, sync.fences[0])?;
+        wait_for_fence(device, sync.fences[0])?;
         submit_fence_only(device, ctx.queue, sync.cmds[0], sync.fences[0])?;
         wait_for_fence(device, sync.fences[0])?;
         destroy_staging_buffer(device, &staging);
@@ -3735,7 +3908,7 @@ mod tests {
         );
         cmd_copy_pixel_to_buffer(imp_dev, sync.cmds[0], target.image, rb.buffer);
         end_cmd(imp_dev, sync.cmds[0]).unwrap();
-        wait_and_reset_fence(imp_dev, sync.fences[0]).unwrap();
+        wait_for_fence(imp_dev, sync.fences[0]).unwrap();
         submit_fence_only(imp_dev, imp_q, sync.cmds[0], sync.fences[0]).unwrap();
         wait_for_fence(imp_dev, sync.fences[0]).unwrap();
     }
