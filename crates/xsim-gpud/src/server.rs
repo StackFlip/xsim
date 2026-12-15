@@ -529,16 +529,30 @@ fn finish_deferred_after_wait(host: &Arc<Mutex<VulkanHost>>, deferred: DeferredR
     VulkanHost::drain_deferred_pipelines_unlocked(&sampler_pool, pending_pipes);
 }
 
+// drain_cbs waits for the entire batch even on error. On success the caller
+// still owns the releases and can apply them under its next operation lock.
+pub(crate) fn check_drain(
+    host: &Arc<Mutex<VulkanHost>>,
+    deferred: &mut DeferredReleases,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    result.inspect_err(|_| finish_deferred_after_wait(host, std::mem::take(deferred)))
+}
+
 fn dispatch_delete_object(
     host: &Arc<Mutex<VulkanHost>>,
     req: &MvhReq,
 ) -> Result<(MvhResp, Vec<u8>), String> {
-    let plan = {
+    let mut plan = {
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
         guard.prepare_delete_object(req.process_ref, req.arg0, req.arg1)?
     };
     if !plan.cbs_to_drain.is_empty() || !plan.deferred.is_empty() {
-        VulkanHost::drain_cbs(&plan.cbs_to_drain)?;
+        check_drain(
+            host,
+            &mut plan.deferred,
+            VulkanHost::drain_cbs(&plan.cbs_to_drain),
+        )?;
         let pending_pipes = {
             let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
             guard.apply_deferred_releases_locked(plan.deferred)
@@ -977,11 +991,11 @@ fn sync_buffers_batch_locked(
         let t_lock = t_req.map(|_| Instant::now());
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
         lock_wait_us = lock_wait_us.saturating_add(t_lock.map_or(0, elapsed_us));
-        let (pending_cbs, entries, deferred) =
+        let (pending_cbs, entries, mut deferred) =
             guard.prepare_sync_buffers_batch(process_ref, payload)?;
         if !pending_cbs.is_empty() && attempt < MAX_LOCKED_OP_RETRIES {
             drop(guard);
-            VulkanHost::drain_cbs(&pending_cbs)?;
+            check_drain(host, &mut deferred, VulkanHost::drain_cbs(&pending_cbs))?;
             finish_deferred_after_wait(host, deferred);
             attempt = attempt.saturating_add(1);
             continue;
@@ -990,7 +1004,7 @@ fn sync_buffers_batch_locked(
             guard
         } else {
             drop(guard);
-            VulkanHost::drain_cbs(&pending_cbs)?;
+            check_drain(host, &mut deferred, VulkanHost::drain_cbs(&pending_cbs))?;
             host.lock().unwrap_or_else(PoisonError::into_inner)
         };
         let pool = t_guard.sampler_indices_handle();
@@ -1086,7 +1100,11 @@ fn upload_replace_region_locked(
     let mut attempt = 0_usize;
     loop {
         if !pending_cbs.is_empty() {
-            VulkanHost::drain_cbs(&pending_cbs)?;
+            check_drain(
+                host,
+                &mut prep.deferred,
+                VulkanHost::drain_cbs(&pending_cbs),
+            )?;
         }
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
         let more_cbs = guard.drain_replace_region_conflicts(process_ref, prep);
@@ -1100,7 +1118,7 @@ fn upload_replace_region_locked(
             guard
         } else {
             drop(guard);
-            VulkanHost::drain_cbs(&more_cbs)?;
+            check_drain(host, &mut prep.deferred, VulkanHost::drain_cbs(&more_cbs))?;
             host.lock().unwrap_or_else(PoisonError::into_inner)
         };
         if let (Some(meta), Some(new_map)) = (shmem_meta, newly_mapped.take()) {
@@ -1220,14 +1238,14 @@ fn dispatch_sync_buffer_to_shmem(
     buf_ref: u32,
     t_req: Option<Instant>,
 ) -> Result<(MvhResp, Vec<u8>), String> {
-    let (pending_cbs, deferred) = {
+    let (pending_cbs, mut deferred) = {
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
         let (cbs, _buf, def) = guard.prepare_sync_buffer(req.process_ref, buf_ref, false)?;
         (cbs, def)
     };
     let lock_wait_us = t_req.map_or(0, elapsed_us);
     let t_op = t_req.map(|_| Instant::now());
-    VulkanHost::drain_cbs(&pending_cbs)?;
+    check_drain(host, &mut deferred, VulkanHost::drain_cbs(&pending_cbs))?;
     let copied = {
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
         let pool = guard.sampler_indices_handle();
@@ -1263,11 +1281,11 @@ fn sync_buffer_in_locked(
         let t_lock = t_req.map(|_| Instant::now());
         let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
         lock_wait_us = lock_wait_us.saturating_add(t_lock.map_or(0, elapsed_us));
-        let (pending_cbs, buffer, deferred) =
+        let (pending_cbs, buffer, mut deferred) =
             guard.prepare_sync_buffer(process_ref, buf_ref, true)?;
         if !pending_cbs.is_empty() && attempt < MAX_LOCKED_OP_RETRIES {
             drop(guard);
-            VulkanHost::drain_cbs(&pending_cbs)?;
+            check_drain(host, &mut deferred, VulkanHost::drain_cbs(&pending_cbs))?;
             finish_deferred_after_wait(host, deferred);
             attempt = attempt.saturating_add(1);
             continue;
@@ -1276,7 +1294,7 @@ fn sync_buffer_in_locked(
             guard
         } else {
             drop(guard);
-            VulkanHost::drain_cbs(&pending_cbs)?;
+            check_drain(host, &mut deferred, VulkanHost::drain_cbs(&pending_cbs))?;
             host.lock().unwrap_or_else(PoisonError::into_inner)
         };
         let pool = w_guard.sampler_indices_handle();
@@ -2679,6 +2697,27 @@ mod tests {
         p52
     }
 
+    const PUBLICATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn wait_for_test_dmabuf(stream: &mut UnixStream, scope: u64, display: u64) -> MvhResp {
+        // The 200 ms limit applies to one wire poll. GPU completion may take longer.
+        let deadline = Instant::now() + PUBLICATION_TIMEOUT;
+        loop {
+            let (resp, _) = rpc_call(
+                stream,
+                OP_GET_PRESENTED_DMABUF,
+                scope,
+                [0, 200, display],
+                0,
+                &[],
+            );
+            if resp.status != 0 || resp.value0 != 0 {
+                return resp;
+            }
+            assert!(Instant::now() < deadline, "missing display {display} frame");
+        }
+    }
+
     #[test]
     fn ipc_dmabuf_fd_refused_on_lavapipe_and_display_arg2_routing() {
         let _guard = LIVE_VULKAN_LOCK
@@ -2729,14 +2768,7 @@ mod tests {
             &p52,
         );
         assert_eq!(present_reply.0.value1, 1);
-        let (g3, _) = rpc_call(
-            &mut stream,
-            OP_GET_PRESENTED_DMABUF,
-            55,
-            [0, 200, 3],
-            0,
-            &[],
-        );
+        let g3 = wait_for_test_dmabuf(&mut stream, 55, 3);
         let (g0, _) = rpc_call(&mut stream, OP_GET_PRESENTED_DMABUF, 55, [0, 0, 0], 0, &[]);
         assert_eq!((g3.status, g3.value0, g0.status, g0.value0), (0, 1, 0, 0));
         drop(stream);
@@ -2800,6 +2832,30 @@ mod tests {
         (resp.status, resp.value1)
     }
 
+    fn wait_for_test_shm(dir: &Path, expected: u64) {
+        use std::os::unix::fs::FileExt;
+
+        let path = dir.join("frames.shm");
+        let deadline = Instant::now() + PUBLICATION_TIMEOUT;
+        let mut sequence = [0; 8];
+        loop {
+            if fs::File::open(&path)
+                .and_then(|f| f.read_exact_at(&mut sequence, 24))
+                .is_ok()
+                && u64::from_le_bytes(sequence) != 0
+            {
+                assert_eq!(u64::from_le_bytes(sequence), expected);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing frame at {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn ipc_bind_device_endpoint_routes_scoped_present_and_retires_scope_cleanly() {
         let _guard = LIVE_VULKAN_LOCK
@@ -2815,9 +2871,8 @@ mod tests {
         let mut c2 = setup_test_scoped_surface(&dir2.join("gpud.sock"), 777);
         assert_eq!(present_test_surface(&mut c1, 777, 1), (0, 1));
         assert_eq!(present_test_surface(&mut c2, 777, 2), (0, 1));
-        thread::sleep(Duration::from_millis(60));
-        assert!(dir1.join("frames.shm").is_file());
-        assert!(dir2.join("frames.shm").is_file());
+        wait_for_test_shm(&dir1, 1);
+        wait_for_test_shm(&dir2, 2);
 
         drop(c1);
         let u1 = rpc_call(

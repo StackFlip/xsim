@@ -2022,3 +2022,41 @@ fn video_limit_reserves_control_capacity_and_shutdown_cancels_reads() -> Result<
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn saturated_http_listener_returns_json_and_closes() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("saturated")?;
+    let cfg = base_cfg(&root, false);
+    let server = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = server.bound_http_addr().ok_or("missing endpoint")?;
+    let mut active = Vec::new();
+    for _ in 0..64 {
+        let mut socket = TcpStream::connect(addr)?;
+        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        socket.write_all(b"GET /health HTTP/1.1\r\nConnection: keep-alive\r\n\r\n")?;
+        let mut reader = BufReader::new(socket);
+        let mut status = String::new();
+        reader.read_line(&mut status)?;
+        assert!(status.starts_with("HTTP/1.1 200"));
+        active.push(reader);
+    }
+    let mut client = TcpStream::connect(addr)?;
+    client.set_read_timeout(Some(Duration::from_secs(3)))?;
+    client.write_all(b"GET /health HTTP/1.1\r\n\r\n")?;
+    let mut response = String::new();
+    client.read_to_string(&mut response)?;
+    let (headers, body) = response.split_once("\r\n\r\n").ok_or("missing headers")?;
+    assert!(headers.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+    assert!(headers.contains("Content-Type: application/json"));
+    assert!(headers.contains("Connection: close"));
+    assert_eq!(body, r#"{"error":"too_many_sessions"}"#);
+    drop(active.pop());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while http_req(addr, "GET", "/health", &[], &[])?.0 != 200 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    server.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

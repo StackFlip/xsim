@@ -221,25 +221,38 @@ impl ShmRingReader {
 
     /// Reject stale geometry or a slot the writer could have reused during the read.
     pub(crate) fn read_into(&self, meta: ShmFrameMeta, dst: &mut [u8]) -> Result<bool, String> {
+        self.read_with(meta, dst, read_slot_into)
+    }
+
+    fn read_with(
+        &self,
+        meta: ShmFrameMeta,
+        dst: &mut [u8],
+        copy: impl FnOnce(&File, ShmFrameMeta, &mut [u8]) -> Result<bool, String>,
+    ) -> Result<bool, String> {
         let Some(file) = &self.file else {
             return Ok(false);
         };
         if dst.len() != meta.payload_bytes {
             return Err("SHM staging size mismatch".to_owned());
         }
-        if read_meta(file, &self.path)? != Some(meta) || !read_slot_into(file, meta, dst)? {
+        if read_meta(file, &self.path)? != Some(meta) || !copy(file, meta, dst)? {
             return Ok(false);
         }
         let Some(after) = read_meta(file, &self.path)? else {
             return Ok(false);
         };
-        Ok(after == meta
-            || (after.sequence > meta.sequence
-                && after.sequence - meta.sequence < u64::from(meta.slot_count)
-                && after.slot != meta.slot
-                && after.slot_count == meta.slot_count
-                && after.slot_capacity == meta.slot_capacity
-                && after.display_id == meta.display_id))
+        let Some(advanced) = after.sequence.checked_sub(meta.sequence) else {
+            return Ok(false);
+        };
+        // The writer may already be filling the slot after the published one.
+        let count = u64::from(meta.slot_count);
+        Ok(advanced.saturating_add(1) < count
+            && after.slot_count == meta.slot_count
+            && after.slot_capacity == meta.slot_capacity
+            && after.display_id == meta.display_id
+            && u64::from(after.slot) == (u64::from(meta.slot) + advanced) % count
+            && (advanced != 0 || after == meta))
     }
 }
 
@@ -378,6 +391,29 @@ mod tests {
         let next = reader.peek_latest().unwrap().unwrap();
         assert!(reader.read_into(next, &mut dst).unwrap());
         assert_eq!(dst, [10; 16]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_partial_overwrite_before_the_next_sequence_is_published() {
+        let path = temp_shm_path("overwrite");
+        let mut reader = ShmRingReader::new(path.clone());
+        write_test_ring(&path, 6, 0, 2, 2, 8, [6; 4]);
+        let meta = reader.peek_latest().unwrap().unwrap();
+        let mut dst = vec![0; 16];
+        let accepted = reader.read_with(meta, &mut dst, |file, _, pixels| {
+            file.read_exact_at(&mut pixels[..8], 64).unwrap();
+            write_test_ring(&path, 8, 2, 2, 2, 8, [8; 4]);
+            let writer = File::options().write(true).open(&path).unwrap();
+            writer.write_all_at(&[9; 8], 72).unwrap();
+            file.read_exact_at(&mut pixels[8..], 72).unwrap();
+            Ok(true)
+        });
+        assert_eq!(accepted, Ok(false));
+        assert_eq!(&dst[..8], &[6; 8]);
+        assert_eq!(&dst[8..], &[9; 8]);
+        assert_eq!(reader.poll_latest(&mut dst).unwrap().unwrap().sequence, 8);
+        assert_eq!(dst, [8; 16]);
         std::fs::remove_file(path).unwrap();
     }
 

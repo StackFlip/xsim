@@ -101,9 +101,15 @@ pub(crate) fn encode_strided(frame: FrameView<'_>, quality: i32) -> Result<Vec<u
     let result = unsafe { run_jpeg_compress(syms, cinfo_ptr, frame, quality) };
     // SAFETY: Compressor is initialized and both control buffers are still alive.
     unsafe { (syms.destroy_compress)(cinfo_ptr) };
-    // SAFETY: Successful completion gives a live malloc buffer and its length.
-    let bytes = result.and_then(|()| unsafe { copy_jpeg_buf(out_ptr, out_size) });
-    // SAFETY: jpeg_mem_dest returns malloc storage or null, released exactly once.
+    // Only finish_compress publishes the final allocation. On early failure
+    // out_ptr may still point to storage freed when the destination grew.
+    result?;
+    if out_ptr.is_null() {
+        return Err("libjpeg produced no buffer".to_owned());
+    }
+    // SAFETY: The finished compressor transferred the live buffer to us.
+    let bytes = unsafe { copy_jpeg_buf(out_ptr, out_size) };
+    // SAFETY: Release the final malloc allocation once, even if copying failed.
     unsafe { libc::free(out_ptr.cast::<c_void>()) };
     bytes
 }
@@ -152,9 +158,9 @@ unsafe fn run_jpeg_compress(
 }
 
 /// # Safety
-/// A non-null pointer must reference at least `out_size` initialized bytes.
+/// The pointer must be non-null and reference at least `out_size` initialized bytes.
 unsafe fn copy_jpeg_buf(out_ptr: *mut u8, out_size: c_ulong) -> Result<Vec<u8>, String> {
-    if out_ptr.is_null() || out_size == 0 {
+    if out_size == 0 {
         return Err("libjpeg produced empty output".to_owned());
     }
     let len = usize::try_from(out_size).map_err(|_| "jpeg output size overflow".to_owned())?;
@@ -188,4 +194,24 @@ fn load_jpeg_syms() -> Result<JpegSyms, String> {
         destroy_compress: unsafe { load_sym(&lib, b"jpeg_destroy_compress\0") }?,
         _lib: lib,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libjpeg_returns_the_final_buffer_after_destination_growth() {
+        // Exercise libjpeg directly when installed, without the fallback encoder.
+        let pixels: Vec<_> = (0..4096_u32)
+            .flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes())
+            .collect();
+        let result = encode_with_libjpeg8(&pixels, 64, 64, false, 100);
+        if matches!(&result, Err(err) if err.starts_with("libjpeg.so.8 unavailable")) {
+            return;
+        }
+        let jpeg = result.unwrap();
+        assert!(jpeg.len() > 4096);
+        assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.ends_with(&[0xff, 0xd9]));
+    }
 }

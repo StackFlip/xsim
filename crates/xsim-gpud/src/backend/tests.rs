@@ -2003,6 +2003,42 @@ fn live_lavapipe_selective_in_flight_drains_only_matching_texture() {
 }
 
 #[test]
+fn failed_drain_returns_deferred_indices_once_and_preserves_the_error() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).unwrap();
+    let texture = host.texture_indices.alloc().unwrap();
+    let sampler = host.sampler_indices.lock().unwrap().alloc().unwrap();
+    let device = host.test_device();
+    let block = device.take_block(MemoryClass::Shared, 4096).unwrap();
+    let buffer = device.new_buffer(block.id, 0, 4096, None).unwrap();
+    let mut deferred = DeferredReleases {
+        texture_indices: vec![texture],
+        sampler_indices: vec![sampler],
+        buffers: vec![RetiredBuffer { buffer, block }],
+        ..DeferredReleases::default()
+    };
+    let host = Arc::new(Mutex::new(host));
+    // A successful intermediate wait leaves ownership with the next locked step.
+    crate::server::check_drain(&host, &mut deferred, VulkanHost::drain_cbs(&[])).unwrap();
+    assert_eq!(deferred.texture_indices, [texture]);
+    assert_eq!(deferred.sampler_indices, [sampler]);
+    assert_eq!(deferred.buffers.len(), 1);
+    // Inject a terminal drain error without losing the live Vulkan device.
+    let failed = Err("command buffer failed".to_owned());
+    assert_eq!(
+        crate::server::check_drain(&host, &mut deferred, failed.clone()),
+        failed
+    );
+    assert!(deferred.is_empty());
+    let host = Arc::into_inner(host).unwrap().into_inner().unwrap();
+    assert_eq!(host.texture_indices.free, [texture]);
+    assert_eq!(host.sampler_indices.lock().unwrap().free, [sampler]);
+    assert!(host.shutdown());
+}
+
+#[test]
 fn live_lavapipe_deferred_delete_texture_reclaims_index_only_after_drain() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()

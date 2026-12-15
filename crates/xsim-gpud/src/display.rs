@@ -1698,10 +1698,29 @@ fn write_doorbell(
 mod tests {
     use super::*;
 
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = PathBuf::from(format!("/tmp/xsim-display-{}-{id}", std::process::id()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
     #[test]
     fn full_doorbell_socket_reconnects_with_a_complete_header() {
         use std::io::Read;
-        let path = PathBuf::from(format!("/tmp/xsim-doorbell-{}.sock", std::process::id()));
+        let dir = TestDir::new();
+        let path = dir.0.join("doorbell.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let mut blocked = connect_doorbell(&path).unwrap();
         let (_stalled, _) = listener.accept().unwrap();
@@ -1723,7 +1742,6 @@ mod tests {
         let mut buf = [0; XSIM_FRAME_HEADER_SIZE];
         receiver.read_exact(&mut buf).unwrap();
         assert_eq!(buf, hdr);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1923,8 +1941,8 @@ mod tests {
                 64,
             )
             .unwrap();
-        let dir = PathBuf::from(format!("/tmp/xsim-present-failure-{}", std::process::id()));
-        let path = dir.join("frames.shm");
+        let dir = TestDir::new();
+        let path = dir.0.join("frames.shm");
         let mut p =
             DisplayPresenter::new(host.test_device().clone(), Some(path.clone()), None).unwrap();
         assert!(p.present_iosurface(&src, &frame(1)).unwrap().shm_queued);
@@ -1956,7 +1974,6 @@ mod tests {
         wait_for_slots(&p);
         verify_pixels(&path, 12, 0xaa);
         p.shutdown();
-        std::fs::remove_dir_all(dir).unwrap();
         assert!(host.shutdown());
     }
 
@@ -2073,11 +2090,8 @@ mod tests {
         )
         .unwrap();
         let src = create_test_tex(&mut host);
-        let dir = PathBuf::from(format!(
-            "/tmp/xsim-display-completion-{}",
-            std::process::id()
-        ));
-        let path = dir.join("frames.shm");
+        let dir = TestDir::new();
+        let path = dir.0.join("frames.shm");
         for shm in [None, Some(path.clone())] {
             let mut presenter =
                 DisplayPresenter::new(host.test_device().clone(), shm, None).unwrap();
@@ -2115,7 +2129,6 @@ mod tests {
             presenter.shutdown();
         }
         assert!(path.exists());
-        std::fs::remove_dir_all(dir).unwrap();
         assert!(host.shutdown());
     }
 
@@ -2165,12 +2178,11 @@ mod tests {
 
     #[test]
     fn partial_slot_damage_union_matches_full_framebuffer() {
-        let dir = PathBuf::from(format!("/tmp/xsim-shm1-test-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
+        let dir = TestDir::new();
         let frame_size = (16u32 * 4 * 16u32) as usize;
         let mut ref_fb = vec![0u8; frame_size];
         let mut state = PublisherState {
-            shm_path: dir.join("frames.shm"),
+            shm_path: dir.0.join("frames.shm"),
             display_socket: None,
             ring: None,
             display_stream: None,
@@ -2226,6 +2238,5 @@ mod tests {
         state.ring = None;
         assert!(host.shutdown());
         drop(host_guard);
-        drop(std::fs::remove_dir_all(&dir));
     }
 }

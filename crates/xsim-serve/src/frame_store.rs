@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::codec_ffi::shm_mmap::ShmMmap;
+use crate::ingest::{XSIM_FRAME_SHM_HEADER_SIZE, XSIM_FRAME_SHM_MAGIC, XSIM_FRAME_SHM_VERSION};
 
 const FPS_WINDOW_SAMPLES: usize = 8;
 
@@ -208,24 +209,24 @@ impl ShmFrameReader {
     }
 
     fn fill(&mut self, meta: &ShmSlotMeta) -> Option<()> {
-        if !self.open.as_ref().is_some_and(|o| o.matches(meta)) {
+        let end = usize::try_from(meta.offset)
+            .ok()?
+            .checked_add(meta.payload_len)?;
+        if !self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.matches(meta) && end <= o.map.len())
+        {
             self.remap(meta);
-            self.open.as_ref()?;
         }
-        self.scratch.resize(meta.payload_len, 0);
-        if self.read_mapped(meta.offset).is_none() {
-            // Out of bounds or stale mapping: remap once (file may have grown) and retry.
-            self.remap(meta);
-            self.read_mapped(meta.offset)?;
-        }
-        Some(())
-    }
-
-    fn read_mapped(&mut self, offset: u64) -> Option<()> {
         let open = self.open.as_ref()?;
-        open.map.read_into(offset, &mut self.scratch)
+        meta.copy_checked(&mut self.scratch, |offset, dst| {
+            open.map.read_into(offset, dst)
+        })
     }
 }
+
+type RingHeader = [u8; XSIM_FRAME_SHM_HEADER_SIZE];
 
 /// Metadata referencing an active slot inside `frames.shm` without eager pixel copy.
 #[derive(Debug, Clone)]
@@ -246,8 +247,83 @@ pub struct ShmSlotMeta {
 impl ShmSlotMeta {
     fn read_pixels(&self, pixels: &mut Vec<u8>) -> Option<()> {
         let file = File::open(&self.shm_path).ok()?;
+        self.copy_checked(pixels, |offset, dst| file.read_exact_at(dst, offset).ok())
+    }
+
+    fn copy_checked(
+        &self,
+        pixels: &mut Vec<u8>,
+        mut read: impl FnMut(u64, &mut [u8]) -> Option<()>,
+    ) -> Option<()> {
+        let mut before = [0; XSIM_FRAME_SHM_HEADER_SIZE];
+        read(0, &mut before)?;
+        let start = self.checked_sequence(&before)?;
         pixels.resize(self.payload_len, 0);
-        file.read_exact_at(pixels, self.offset).ok()
+        // Keep the mapped pixel loads between the two header snapshots.
+        std::sync::atomic::fence(Ordering::Acquire);
+        read(self.offset, pixels)?;
+        std::sync::atomic::fence(Ordering::Acquire);
+        let mut after = [0; XSIM_FRAME_SHM_HEADER_SIZE];
+        read(0, &mut after)?;
+        let end = self.checked_sequence(&after)?;
+        // A zero sequence denotes a geometry-only ring driven by XSSF doorbells.
+        // Never mix that format with a published sequence or a different layout.
+        (before == after
+            || (start != 0
+                && end > start
+                && before.get(..24) == after.get(..24)
+                && before.get(60..) == after.get(60..)))
+        .then_some(())
+    }
+
+    fn checked_sequence(&self, header: &RingHeader) -> Option<u64> {
+        let word = |offset| {
+            Some(u32::from_le_bytes(
+                header.get(offset..)?.first_chunk().copied()?,
+            ))
+        };
+        let long = |offset| {
+            Some(u64::from_le_bytes(
+                header.get(offset..)?.first_chunk().copied()?,
+            ))
+        };
+        let size = u64::try_from(XSIM_FRAME_SHM_HEADER_SIZE).ok()?;
+        let count = u64::from(word(12)?);
+        let capacity = long(16)?;
+        let relative = self.offset.checked_sub(size)?;
+        if word(0)? != XSIM_FRAME_SHM_MAGIC
+            || word(4)? != XSIM_FRAME_SHM_VERSION
+            || u64::from(word(8)?) != size
+            || count < 2
+            || capacity == 0
+            || u64::try_from(self.payload_len).ok()? > capacity
+            || !relative.is_multiple_of(capacity)
+            || relative / capacity >= count
+        {
+            return None;
+        }
+        let seq = long(24)?;
+        if seq == 0 {
+            return header.get(24..60)?.iter().all(|&b| b == 0).then_some(0);
+        }
+        // Reserve the unpublished slot too: N+2 already permits writing N+3
+        // over N in a three-slot ring. Measure from the doorbell, not the first read.
+        let advanced = seq.checked_sub(self.seq)?;
+        if advanced.checked_add(1)? >= count
+            || u64::from(word(32)?) != (relative / capacity + advanced) % count
+        {
+            return None;
+        }
+        if advanced == 0
+            && (word(36)? != self.width
+                || word(40)? != self.height
+                || word(44)? != self.bytes_per_row
+                || word(48)? != self.pixel_format
+                || long(52)? != u64::try_from(self.payload_len).ok()?)
+        {
+            return None;
+        }
+        Some(seq)
     }
 
     fn view<'a>(&self, pixels: &'a [u8]) -> FrameView<'a> {
@@ -394,19 +470,13 @@ pub(crate) struct Screenshot {
     pub(crate) bytes: Vec<u8>,
 }
 
-#[derive(Debug, Default)]
-struct PngCache {
-    completed: Option<Arc<Screenshot>>,
-    scratch: Vec<u8>,
-}
-
 /// Concurrent latest-frame store waking blocked streamers without frame queueing backpressure.
 #[derive(Debug)]
 pub struct FrameStore {
     inner: Mutex<StoreInner>,
     cond: Condvar,
     keyframes: Condvar,
-    png: Mutex<PngCache>,
+    png: Mutex<Option<Arc<Screenshot>>>,
     keyframe_gen: AtomicU64,
     orientation: AtomicU8,
 }
@@ -550,7 +620,25 @@ impl FrameStore {
                 .get(&display_id)
                 .and_then(|bucket| bucket.latest.clone())
         };
-        entry.and_then(|stored| stored.materialize())
+        let entry = entry?;
+        let frame = entry.materialize()?;
+        self.check_generation(display_id, &entry)?;
+        Some(frame)
+    }
+
+    // The ingest generation is local to the store, not part of the XSFR header.
+    fn check_generation(&self, display_id: u32, entry: &StoredLatest) -> Option<()> {
+        let StoredLatest::Shm(read) = entry else {
+            return Some(());
+        };
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let StoredLatest::Shm(current) = state.displays.get(&display_id)?.latest.as_ref()? else {
+            return None;
+        };
+        (current.shm_gen == read.shm_gen && current.shm_path == read.shm_path).then_some(())
     }
 
     /// Serialize screenshot misses independently of publication. The per-display
@@ -578,18 +666,20 @@ impl FrameStore {
                 orientation: self.orientation(),
                 raw,
             };
-            if let Some(cached) = &cache.completed
+            if let Some(cached) = &*cache
                 && cached.key == key
             {
                 return Some(Ok(Arc::clone(cached)));
             }
             (key, latest.clone())
         };
+        let mut scratch = Vec::new();
         let view = match &entry {
             StoredLatest::Inline(frame) => frame.as_view(),
             StoredLatest::Shm(meta) => {
-                meta.read_pixels(&mut cache.scratch)?;
-                meta.view(&cache.scratch)
+                meta.read_pixels(&mut scratch)?;
+                self.check_generation(display_id, &entry)?;
+                meta.view(&scratch)
             }
         };
         let orientation = if raw {
@@ -600,7 +690,7 @@ impl FrameStore {
         let result = crate::encode::encode_oriented_png(view, orientation)
             .map(|bytes| Arc::new(Screenshot { key, bytes }));
         if let Ok(shot) = &result {
-            cache.completed = Some(Arc::clone(shot));
+            *cache = Some(Arc::clone(shot));
         }
         Some(result)
     }
@@ -622,7 +712,9 @@ impl FrameStore {
         let deadline = Instant::now() + timeout;
         loop {
             let (entry, _) = self.wait_entry(display_id, after_seq, None, deadline)?;
-            if let Some(frame) = entry.materialize() {
+            if let Some(frame) = entry.materialize()
+                && self.check_generation(display_id, &entry).is_some()
+            {
                 return Some(frame);
             }
             self.wait_retry(display_id, &entry, deadline)?;
@@ -730,7 +822,7 @@ impl FrameStore {
                 StoredLatest::Inline(_) => true,
                 StoredLatest::Shm(meta) => reader.fill(meta).is_some(),
             };
-            if ok {
+            if ok && self.check_generation(display_id, &entry).is_some() {
                 let frame = match entry {
                     StoredLatest::Inline(frame) => MaterializedFrame::Inline(frame),
                     StoredLatest::Shm(meta) => {
@@ -1028,6 +1120,17 @@ fn sample_box_black_pct(
 }
 
 #[cfg(test)]
+pub(crate) fn test_ring_header(capacity: u64) -> RingHeader {
+    let mut header = [0; XSIM_FRAME_SHM_HEADER_SIZE];
+    header[0..4].copy_from_slice(&XSIM_FRAME_SHM_MAGIC.to_le_bytes());
+    header[4..8].copy_from_slice(&XSIM_FRAME_SHM_VERSION.to_le_bytes());
+    header[8..12].copy_from_slice(&64_u32.to_le_bytes());
+    header[12..16].copy_from_slice(&3_u32.to_le_bytes());
+    header[16..24].copy_from_slice(&capacity.to_le_bytes());
+    header
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1080,6 +1183,7 @@ mod tests {
         let shm_path = PathBuf::from(format!("/tmp/xsim-serve-lazy-{pid}.shm"));
         let expected = vec![0x5c_u8; 8 * 8 * 4];
         let mut backing = vec![0_u8; 64 + 4096];
+        backing[..64].copy_from_slice(&test_ring_header(4096));
         backing[64..64 + expected.len()].copy_from_slice(&expected);
         std::fs::write(&shm_path, &backing).expect("write shm backing");
 
@@ -1117,7 +1221,7 @@ mod tests {
         ShmSlotMeta {
             shm_path: path.to_path_buf(),
             shm_gen,
-            offset: 16,
+            offset: 64,
             payload_len: 8 * 8 * 4,
             seq,
             width: 8,
@@ -1129,9 +1233,106 @@ mod tests {
     }
 
     fn write_backing(path: &Path, fill: u8) {
-        let mut backing = vec![0_u8; 16];
+        let mut backing = test_ring_header(256).to_vec();
         backing.extend(std::iter::repeat_n(fill, 8 * 8 * 4));
         std::fs::write(path, backing).expect("write shm backing");
+    }
+
+    fn publish_test_slot(file: &File, seq: u64, value: u8) {
+        let slot = u32::try_from(seq % 3).unwrap();
+        let mut header = test_ring_header(256);
+        header[24..32].copy_from_slice(&seq.to_le_bytes());
+        header[32..36].copy_from_slice(&slot.to_le_bytes());
+        header[36..40].copy_from_slice(&8_u32.to_le_bytes());
+        header[40..44].copy_from_slice(&8_u32.to_le_bytes());
+        header[44..48].copy_from_slice(&32_u32.to_le_bytes());
+        header[48..52].copy_from_slice(&crate::ingest::XSIM_FRAME_BGRA.to_le_bytes());
+        header[52..60].copy_from_slice(&256_u64.to_le_bytes());
+        file.write_all_at(&[value; 256], 64 + u64::from(slot) * 256)
+            .unwrap();
+        file.write_all_at(&header, 0).unwrap();
+    }
+
+    #[test]
+    fn torn_slot_is_rejected_by_mapped_and_file_reads_until_a_fresh_publication() {
+        let path = PathBuf::from(format!("/tmp/xsim-torn-{}.shm", std::process::id()));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(64 + 3 * 256).unwrap();
+        let map = ShmMmap::open(&path).unwrap();
+        let old = slot_meta(&path, 6);
+        let mut pixels = Vec::new();
+        for mapped in [false, true] {
+            publish_test_slot(&file, 6, 6);
+            let read = |offset, dst: &mut [u8]| {
+                if mapped {
+                    map.read_into(offset, dst)
+                } else {
+                    file.read_exact_at(dst, offset).ok()
+                }
+            };
+            let result = old.copy_checked(&mut pixels, |offset, dst| {
+                if offset == 0 {
+                    return read(offset, dst);
+                }
+                read(offset, &mut dst[..128])?;
+                publish_test_slot(&file, 8, 8);
+                // The writer starts N+3 without publishing its header yet.
+                file.write_all_at(&[9; 128], offset + 128).unwrap();
+                read(offset + 128, &mut dst[128..])
+            });
+            assert!(result.is_none());
+            assert_eq!(&pixels[..128], &[6; 128]);
+            assert_eq!(&pixels[128..], &[9; 128]);
+        }
+        let store = FrameStore::new();
+        let mut reader = ShmFrameReader::new();
+        store.publish_shm_slot(old.clone(), 0);
+        assert!(reader.read_slot(&old).is_none());
+        assert!(store.latest().is_none());
+        assert!(store.screenshot_png(0, false).is_none());
+        let mut fresh = slot_meta(&path, 8);
+        fresh.offset += 2 * 256;
+        store.publish_shm_slot(fresh.clone(), 0);
+        assert_eq!(reader.read_slot(&fresh).unwrap().pixels, &[8; 256]);
+        assert_eq!(store.latest().unwrap().pixels.as_ref(), &[8; 256]);
+        assert!(store.screenshot_png(0, false).unwrap().is_ok());
+        assert_eq!(reader.maps_opened(), 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn post_copy_check_accepts_one_advance_but_rejects_a_rebind() {
+        let path = PathBuf::from(format!("/tmp/xsim-advance-{}.shm", std::process::id()));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let store = FrameStore::new();
+        let old = slot_meta(&path, 6);
+        store.publish_shm_slot(old.clone(), 0);
+        publish_test_slot(&file, 6, 6);
+        let mut pixels = Vec::new();
+        old.copy_checked(&mut pixels, |offset, dst| {
+            file.read_exact_at(dst, offset).unwrap();
+            if offset != 0 {
+                publish_test_slot(&file, 7, 7);
+            }
+            Some(())
+        })
+        .unwrap();
+        assert_eq!(pixels, [6; 256]);
+        let entry = StoredLatest::Shm(old);
+        assert!(store.check_generation(0, &entry).is_some());
+        store.publish_shm_slot(slot_meta_gen(&path, 6, 2), 0);
+        assert!(store.check_generation(0, &entry).is_none());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1252,7 +1453,7 @@ mod tests {
         grown.extend(std::iter::repeat_n(0x64_u8, 8 * 8 * 4));
         std::fs::write(&other, &grown).expect("grow");
         let mut meta = slot_meta_gen(&other, 54, 2);
-        meta.offset = 16 + 8 * 8 * 4;
+        meta.offset = 64 + 8 * 8 * 4;
         let view = reader.read_slot(&meta).expect("grown slot");
         assert!(view.pixels.iter().all(|&b| b == 0x64));
         assert_eq!(reader.maps_opened(), 4);

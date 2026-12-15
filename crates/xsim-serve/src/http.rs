@@ -102,6 +102,9 @@ impl BidirStream for UnixStream {
 const MAX_HTTP_SESSIONS: usize = 64;
 const MAX_VIDEO_SESSIONS: usize = 8;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+// Allow one outstanding simctl app operation plus request I/O to finish.
+const DRAIN_TIMEOUT: Duration = SIMCTL_APP_OP_TIMEOUT.saturating_add(REQUEST_TIMEOUT);
+const REJECTION_TIMEOUT: Duration = Duration::from_millis(10);
 const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(15);
 
 /// Shared across TCP and Unix listeners. Each entry owns a duplicate socket
@@ -111,6 +114,12 @@ pub(crate) struct Sessions {
     sockets: Mutex<BTreeMap<RawFd, Box<dyn BidirStream>>>,
     drained: Condvar,
     videos: AtomicUsize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RegistrationError {
+    Unavailable,
+    Saturated,
 }
 
 struct ConnectionPermit {
@@ -145,15 +154,20 @@ impl Sessions {
         self: &Arc<Self>,
         stream: &dyn BidirStream,
         shutdown: &AtomicBool,
-    ) -> Option<ConnectionPermit> {
+    ) -> Result<ConnectionPermit, RegistrationError> {
         let mut sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
-        if sockets.len() >= MAX_HTTP_SESSIONS || shutdown.load(Ordering::Acquire) {
-            return None;
+        if shutdown.load(Ordering::Acquire) {
+            return Err(RegistrationError::Unavailable);
         }
-        let socket = stream.try_clone_box().ok()?;
+        if sockets.len() >= MAX_HTTP_SESSIONS {
+            return Err(RegistrationError::Saturated);
+        }
+        let socket = stream
+            .try_clone_box()
+            .map_err(|_| RegistrationError::Unavailable)?;
         let fd = socket.as_raw_fd();
         sockets.insert(fd, socket);
-        Some(ConnectionPermit {
+        Ok(ConnectionPermit {
             sessions: Arc::clone(self),
             fd,
         })
@@ -176,12 +190,24 @@ impl Sessions {
     }
 
     pub(crate) fn wait_drained(&self) {
+        self.wait_drained_for(DRAIN_TIMEOUT);
+    }
+
+    fn wait_drained_for(&self, timeout: Duration) {
         let sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(
-            self.drained
-                .wait_while(sockets, |s| !s.is_empty())
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        let (sockets, _) = self
+            .drained
+            .wait_timeout_while(sockets, timeout, |s| !s.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
+        let count = sockets.len();
+        let videos = self.videos.load(Ordering::Relaxed);
+        drop(sockets);
+        if count > 0 {
+            drop(writeln!(
+                io::stderr(),
+                "xsim-serve shutdown timed out after {timeout:?} with {count} active sessions ({videos} video)"
+            ));
+        }
     }
 }
 
@@ -242,9 +268,40 @@ pub fn run_unix_accept_loop(listener: &UnixListener, ctx: &ServeCtx) {
     }
 }
 
-fn spawn_connection(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
-    let Some(permit) = ctx.sessions.register(&*stream, &ctx.shutdown) else {
+fn reject_saturated(mut stream: Box<dyn BidirStream>) {
+    // Bound work on the listener thread even if the peer never sends a request.
+    if stream
+        .set_write_timeout_opt(Some(REJECTION_TIMEOUT))
+        .is_err()
+    {
         return;
+    }
+    write_json_status(
+        &mut *stream,
+        "503 Service Unavailable",
+        &ErrorResp {
+            error: "too_many_sessions",
+        },
+    );
+    // Consume even fragmented request headers so closing TCP does not reset
+    // a normal GET. The deadline applies across all reads.
+    let mut reader = BufReader::new(RequestReader {
+        stream,
+        deadline: Some(Instant::now() + REJECTION_TIMEOUT),
+    });
+    for _ in 0..=MAX_HEADER_LINES {
+        match read_http_line(&mut reader) {
+            Ok(line) if !line.trim().is_empty() => {}
+            _ => break,
+        }
+    }
+}
+
+fn spawn_connection(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
+    let permit = match ctx.sessions.register(&*stream, &ctx.shutdown) {
+        Ok(permit) => permit,
+        Err(RegistrationError::Saturated) => return reject_saturated(stream),
+        Err(RegistrationError::Unavailable) => return,
     };
     let ctx = ctx.clone();
     // A failed spawn drops the closure and returns its permit.
@@ -2432,12 +2489,13 @@ mod tests {
         let path = PathBuf::from(format!("/tmp/xsim-pump-{tag}-{}.shm", std::process::id()));
         let mut file = std::fs::File::create_new(&path)?;
         let guard = PumpFile(path);
+        file.write_all(&crate::frame_store::test_ring_header(64 * 64 * 4))?;
         file.write_all(&[0x7f; 64 * 64 * 4])?;
         ctx.store.publish_shm_slot(
             crate::frame_store::ShmSlotMeta {
                 shm_path: guard.0.clone(),
                 shm_gen: 1,
-                offset: 0,
+                offset: 64,
                 payload_len: 64 * 64 * 4,
                 seq: 7,
                 width: 64,
@@ -2702,6 +2760,29 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_stops_waiting_for_a_stalled_worker() -> io::Result<()> {
+        let sessions = Arc::new(Sessions::default());
+        let (conn, _peer) = UnixStream::pair()?;
+        let shutdown = AtomicBool::new(false);
+        let permit = sessions.register(&conn, &shutdown).unwrap();
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let _permit = permit;
+            let _released = stuck.recv_timeout(Duration::from_secs(3));
+        });
+        shutdown.store(true, Ordering::Release);
+        sessions.cancel();
+        let timeout = Duration::from_millis(20);
+        let start = Instant::now();
+        sessions.wait_drained_for(timeout);
+        assert!(start.elapsed() >= timeout && start.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(sessions.sockets.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn session_limits_recover_on_drop_and_close_on_shutdown() -> io::Result<()> {
         let sessions = Arc::new(Sessions::default());
         let shutdown = AtomicBool::new(false);
@@ -2709,9 +2790,12 @@ mod tests {
         let mut permits = (0..MAX_HTTP_SESSIONS)
             .map(|_| sessions.register(&conn, &shutdown).unwrap())
             .collect::<Vec<_>>();
-        assert!(sessions.register(&conn, &shutdown).is_none());
+        assert!(matches!(
+            sessions.register(&conn, &shutdown),
+            Err(RegistrationError::Saturated)
+        ));
         drop(permits.pop());
-        assert!(sessions.register(&conn, &shutdown).is_some());
+        assert!(sessions.register(&conn, &shutdown).is_ok());
         let mut videos = (0..MAX_VIDEO_SESSIONS)
             .map(|_| sessions.video().unwrap())
             .collect::<Vec<_>>();
@@ -2722,7 +2806,10 @@ mod tests {
         sessions.cancel();
         peer.set_read_timeout(Some(Duration::from_secs(1)))?;
         assert_eq!(peer.read(&mut [0])?, 0);
-        assert!(sessions.register(&conn, &shutdown).is_none());
+        assert!(matches!(
+            sessions.register(&conn, &shutdown),
+            Err(RegistrationError::Unavailable)
+        ));
         drop(permits);
         sessions.wait_drained();
         Ok(())
