@@ -1357,15 +1357,18 @@ int main(void) { return calls; }
         ):
             self.assertIn(token, appctl_src)
 
-    def _assert_ondemand_job(self, path: Path) -> dict:
+    HOME_DEPENDENCIES = ("com.apple.chronod", "com.apple.iconservices.iconservicesagent", "com.apple.PosterBoard")
+
+    def _assert_ondemand_job(self, path: Path, *, run_at_load: bool = False) -> dict:
         self.assertTrue(path.is_file(), path)
         self.assertFalse(path.is_symlink(), path)
         job = plistlib.loads(path.read_bytes())
-        self.assertIs(job["RunAtLoad"], False, path)
+        self.assertIs(job["RunAtLoad"], run_at_load, path)
         self.assertNotIn("KeepAlive", job, path)
         self.assertNotIn("StartInterval", job, path)
         return job
 
+    @mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "0"})
     def test_stage_boot_configurations_and_oci_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1492,7 +1495,6 @@ int main(void) { return calls; }
             self.assertEqual(sb["EnvironmentVariables"]["XSIM_RUNTIME_HOST_INIT"], "1")
             self.assertEqual(sb["EnvironmentVariables"]["OS_ACTIVITY_MODE"], "off")
             self.assertEqual(bp["Bootstrap"]["Child"]["OS_ACTIVITY_MODE"], "off")
-            self.assertTrue((sess_fast / "config/jobs/com.apple.PosterBoard.plist").is_symlink())
             self.assertTrue((sess_fast / "config/jobs/com.apple.configd_sim.plist").is_symlink())
             self.assertTrue((sess_fast / "config/jobs/com.apple.trustd.plist").is_symlink())
             self.assertTrue((sess_fast / "config/jobs/com.apple.distnoted.xpc.daemon.plist").is_symlink())
@@ -1546,9 +1548,11 @@ int main(void) { return calls; }
             logd_pl = plistlib.loads((sess_full / "config/jobs/com.apple.logd.plist").read_bytes())
             self.assertIs(logd_pl["RunAtLoad"], False)
             for ondemand_label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS:
-                ondemand_dst = sess_full / f"config/jobs/{ondemand_label}.plist"
+                eager = ondemand_label == "com.apple.chronod"
+                directory = "ui-config/jobs" if eager else "config/jobs"
+                ondemand_dst = sess_full / directory / f"{ondemand_label}.plist"
                 self.assertFalse((sess_full / f"deferred-config/jobs/{ondemand_label}.plist").exists())
-                ondemand_pl = self._assert_ondemand_job(ondemand_dst)
+                ondemand_pl = self._assert_ondemand_job(ondemand_dst, run_at_load=eager)
                 self.assertEqual(ondemand_pl["MachServices"], {f"{ondemand_label}.service": True})
             self.assertFalse((sess_full / "config/jobs/com.apple.dmd.plist").exists())
             deferred_full = staged_full["deferred_jobs"]
@@ -1574,6 +1578,12 @@ int main(void) { return calls; }
                 debug_logs=False,
                 device_unmigrated=True,
             )
+            for sess in (sess_cold, sess_fast):
+                for label in self.HOME_DEPENDENCIES:
+                    self.assertFalse((sess / f"ui-config/jobs/{label}.plist").exists(), label)
+                    if label != "com.apple.chronod":
+                        self.assertTrue((sess / f"config/jobs/{label}.plist").is_symlink(), label)
+            self._assert_ondemand_job(sess_cold / "config/jobs/com.apple.chronod.plist")
             self.assertEqual(staged_cold["deferred_jobs"], [])
             self.assertEqual(list((sess_cold / "deferred-config/jobs").iterdir()), [])
             jobs = sess_full / "deferred-config/jobs"
@@ -2122,15 +2132,14 @@ int main(void) { return calls; }
             self._assert_ondemand_job(sess / "config/jobs/com.apple.locationd.plist")
             self.assertFalse((sess / "deferred-config/jobs/com.apple.locationd.plist").exists())
 
-    def test_locationd_deferred_and_chronod_navd_ondemand_eager(self) -> None:
+    def test_locationd_deferred_and_navd_on_demand(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("XSIM_CAPTURE_UI_DAEMON_LOGS", None)
             sess = self._stage(Path(tmp), "full")
             self._assert_ondemand_job(sess / "deferred-config/jobs/com.apple.locationd.plist")
             self.assertFalse((sess / "config/jobs/com.apple.locationd.plist").exists())
-            for label in ("com.apple.chronod", "com.apple.navd"):
-                self._assert_ondemand_job(sess / f"config/jobs/{label}.plist")
-                self.assertFalse((sess / f"deferred-config/jobs/{label}.plist").exists(), label)
+            self._assert_ondemand_job(sess / "config/jobs/com.apple.navd.plist")
+            self.assertFalse((sess / "deferred-config/jobs/com.apple.navd.plist").exists())
             self.assertEqual(in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S, 0.25)
 
     def test_host_readiness_poll(self) -> None:
@@ -2175,31 +2184,34 @@ int main(void) { return calls; }
             self.assertEqual(staged["EnvironmentVariables"]["XSIM_AUDIO_HOST_BRIDGE"], "1")
             self.assertEqual(plistlib.loads(source.read_bytes()), job)
 
-    def test_capture_ui_daemon_logs_rewrites_three_daemons(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_warm_full_starts_home_dependencies_with_ui(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "0"}):
+            sess = self._stage(Path(tmp), "quiet")
+            for label in self.HOME_DEPENDENCIES:
+                self.assertFalse((sess / f"config/jobs/{label}.plist").exists(), label)
+                self.assertFalse((sess / f"deferred-config/jobs/{label}.plist").exists(), label)
+                job = self._assert_ondemand_job(sess / f"ui-config/jobs/{label}.plist", run_at_load=True)
+                self.assertEqual(job["Label"], label)
+                self.assertNotIn("StandardErrorPath", job)
+
+    def test_capture_ui_daemon_logs_preserves_home_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "1"}):
             root = Path(tmp)
-            with mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "1"}):
-                sess = self._stage(root, "capture")
+            sess = self._stage(root, "capture")
+            cold = self._stage(root, "cold", device_unmigrated=True)
             logs = "/Volumes/SystemRoot/var/lib/xsim/session/logs"
-            for label, jobs, expect_ondemand in (
-                ("com.apple.iconservices.iconservicesagent", "config/jobs", False),
-                ("com.apple.PosterBoard", "config/jobs", False),
-                ("com.apple.chronod", "config/jobs", True),
-            ):
-                path = sess / jobs / f"{label}.plist"
-                self.assertTrue(path.is_file() and not path.is_symlink(), label)
-                job = plistlib.loads(path.read_bytes())
+            for label in self.HOME_DEPENDENCIES:
+                self.assertFalse((sess / f"config/jobs/{label}.plist").exists(), label)
+                job = self._assert_ondemand_job(sess / f"ui-config/jobs/{label}.plist", run_at_load=True)
                 self.assertEqual(job["StandardOutPath"], f"{logs}/{label}.stdout.log")
                 self.assertEqual(job["StandardErrorPath"], f"{logs}/{label}.stderr.log")
                 self.assertNotIn("OS_ACTIVITY_MODE", job["EnvironmentVariables"])
                 self.assertEqual(job["EnvironmentVariables"]["ACTIVITY_LOG_STDERR"], "1")
                 self.assertNotIn("OBJC_PRINT_EXCEPTION_THROW", job["EnvironmentVariables"])
-                if expect_ondemand:
-                    self.assertFalse(job["RunAtLoad"])
+                cold_job = plistlib.loads((cold / f"config/jobs/{label}.plist").read_bytes())
+                self.assertEqual(cold_job["StandardErrorPath"], f"{logs}/{label}.stderr.log")
+                self.assertIs(cold_job["RunAtLoad"], label != "com.apple.chronod")
             self.assertTrue((sess / "config/jobs/com.apple.systemstatusd.plist").is_symlink())
-            with mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "0"}):
-                quiet = self._stage(root, "quiet")
-            self.assertTrue((quiet / "config/jobs/com.apple.PosterBoard.plist").is_symlink())
 
     def test_host_tz_validation_positive_and_negative(self) -> None:
         for ok in ("UTC", "Europe/Paris", "Etc/GMT+5", "America/Argentina/Buenos_Aires"):

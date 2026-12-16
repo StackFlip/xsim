@@ -215,11 +215,13 @@ FULL_ONDEMAND_EAGER_JOBS = (
     "com.apple.sleepd",
 )
 
-CAPTURE_LOG_JOBS = (
+WARM_FULL_UI_JOBS = (
     "com.apple.iconservices.iconservicesagent",
     "com.apple.PosterBoard",
     "com.apple.chronod",
 )
+
+CAPTURE_LOG_JOBS = WARM_FULL_UI_JOBS
 
 FULL_OPTIONAL_ONDEMAND_JOBS = (
     "com.apple.CoreAuthentication.daemon",
@@ -662,13 +664,13 @@ def stage_boot_configurations(
         else:
             env["OS_ACTIVITY_MODE"] = "off"
 
-    def load_job(label: str, *, ondemand: bool) -> dict:
+    def load_job(label: str, *, ondemand: bool, run_at_load: bool) -> dict:
         src = resolve_job_plist(runtime_root, label)
         job = plistlib.loads(src.read_bytes())
         if job.get("Label") != label:
             raise ValueError(f"Unexpected Label in {src}: {job.get('Label')!r}")
         if ondemand:
-            job["RunAtLoad"] = False
+            job["RunAtLoad"] = run_at_load
             job.pop("KeepAlive", None)
             job.pop("StartInterval", None)
         return job
@@ -684,9 +686,10 @@ def stage_boot_configurations(
         *,
         ondemand: bool = False,
         capture: bool = False,
+        run_at_load: bool = False,
     ) -> None:
         verbose = debug_logs or capture
-        job = load_job(label, ondemand=ondemand)
+        job = load_job(label, ondemand=ondemand, run_at_load=run_at_load)
         job["RootedSimulatorPath"] = True
         if "Program" in job:
             job["Program"] = overlay_darwin + "/" + str(job["Program"]).lstrip("/")
@@ -714,8 +717,8 @@ def stage_boot_configurations(
         # Preserve Darling root translation.
         dst.symlink_to(os.path.relpath(src.resolve(), jobs_dir.resolve()))
 
-    def write_ondemand_job(jobs_dir: Path, label: str) -> None:
-        job = load_job(label, ondemand=True)
+    def write_ondemand_job(jobs_dir: Path, label: str, *, run_at_load: bool = False) -> None:
+        job = load_job(label, ondemand=True, run_at_load=run_at_load)
         dst = jobs_dir / f"{label}.plist"
         dst.unlink(missing_ok=True)
         write_plist(dst, job)
@@ -736,13 +739,17 @@ def stage_boot_configurations(
     for label in REWRITTEN_BASE_JOBS:
         write_rewritten_job(config_jobs, label, base_extra, ondemand=label == "com.apple.diagnosticd")
 
+    warm_ui_jobs = WARM_FULL_UI_JOBS if not device_unmigrated and boot_profile == "full" else ()
     base_symlinks = list(CORE_SYMLINK_JOBS)
     deferred_list = list(DEFERRED_SYMLINK_JOBS)
     if boot_profile == "full":
         base_symlinks.extend(FULL_EAGER_SYMLINK_JOBS)
         deferred_list.extend(FULL_DEFERRED_SYMLINK_JOBS)
         for label in FULL_ONDEMAND_EAGER_JOBS:
-            write_ondemand_job(config_jobs, label)
+            if label in warm_ui_jobs:
+                write_ondemand_job(ui_jobs, label, run_at_load=True)
+            else:
+                write_ondemand_job(config_jobs, label)
         # chronod needs a locale token for its widget cache.
         for label in (*FULL_OPTIONAL_ONDEMAND_JOBS, "com.apple.localizationswitcherd"):
             if (runtime_root / "System/Library/LaunchDaemons" / f"{label}.plist").is_file():
@@ -780,16 +787,21 @@ def stage_boot_configurations(
                 write_ondemand_job(deferred_jobs, label)
             deferred_list.extend(DEFERRED_ONDEMAND_JOBS)
     for label in base_symlinks:
-        write_symlink_job(config_jobs, label)
+        if label in warm_ui_jobs:
+            write_ondemand_job(ui_jobs, label, run_at_load=True)
+        else:
+            write_symlink_job(config_jobs, label)
     if capture_ui_logs:
         for label in CAPTURE_LOG_JOBS:
-            for jobs_dir in (config_jobs, deferred_jobs):
+            for jobs_dir in (config_jobs, ui_jobs, deferred_jobs):
                 existing = jobs_dir / f"{label}.plist"
                 if not (existing.is_symlink() or existing.is_file()):
                     continue
                 ondemand = not existing.is_symlink()
                 existing.unlink()
-                write_rewritten_job(jobs_dir, label, {}, ondemand=ondemand, capture=True)
+                write_rewritten_job(
+                    jobs_dir, label, {}, ondemand=ondemand, capture=True, run_at_load=label in warm_ui_jobs
+                )
 
     configd_host_plist = {
         "Label": CONFIGD_HOST_ADAPTER_LABEL,
