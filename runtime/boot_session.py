@@ -117,8 +117,8 @@ def build_session_container_argv(
     mounts: list[tuple[Path | str, str, str]] = [
         (socket_dir, CONTAINER_SOCKET_MOUNT, "rw"),
         (runtime_root, CONTAINER_RUNTIME_MOUNT, "ro"),
-        (overlay_dir, CONTAINER_OVERLAY_MOUNT, "ro"),
-        (runtime_root / "Applications", f"{CONTAINER_OVERLAY_MOUNT}/Applications", "ro"),
+        (runtime_root, CONTAINER_OVERLAY_MOUNT, "ro"),
+        (overlay_dir / "usr/lib/system", f"{CONTAINER_OVERLAY_MOUNT}/usr/lib/system", "ro"),
         (prepared_dir, CONTAINER_PREPARED_MOUNT, "ro"),
         (coresim_root, CONTAINER_CORESIM_MOUNT, "ro"),
         (session_dir, CONTAINER_SESSION_MOUNT, "rw"),

@@ -1479,8 +1479,8 @@ impl PreparedSessionLaunch {
             ContainerEngine::Podman => "rw,Z",
             ContainerEngine::Docker => "rw",
         };
-        let apps_host = self.manifest.runtime_root.join("Applications");
-        let apps_target = format!("{CONTAINER_OVERLAY_MOUNT}/Applications");
+        let sys_overlay_host = self.manifest.overlay.overlay_dir.join("usr/lib/system");
+        let sys_overlay_target = format!("{CONTAINER_OVERLAY_MOUNT}/usr/lib/system");
         let mut mounts: Vec<(String, &str, &str)> = vec![
             (
                 path_str(&self.socket_dir),
@@ -1493,11 +1493,15 @@ impl PreparedSessionLaunch {
                 "ro",
             ),
             (
-                path_str(&self.manifest.overlay.overlay_dir),
+                path_str(&self.manifest.runtime_root),
                 CONTAINER_OVERLAY_MOUNT,
                 "ro",
             ),
-            (path_str(&apps_host), apps_target.as_str(), "ro"),
+            (
+                path_str(&sys_overlay_host),
+                sys_overlay_target.as_str(),
+                "ro",
+            ),
             (path_str(&self.prepared_dir), CONTAINER_PREPARED_MOUNT, "ro"),
             (
                 path_str(&self.manifest.coresim.coresim_root),
@@ -1995,6 +1999,36 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--cap-add", "SYS_ADMIN"])
         );
+    }
+
+    #[test]
+    fn mounts_runtime_root_at_overlay_and_overrides_only_system_libs() {
+        for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
+            let Ok((_, argv)) = sample_launch(engine).to_detached_run_argv() else {
+                panic!("detached argv failed");
+            };
+            assert!(
+                argv.windows(2)
+                    .any(|w| w == ["-v", "/tmp/rt:/var/lib/xsim/overlay:ro"])
+            );
+            assert!(argv.windows(2).any(|w| {
+                w == [
+                    "-v",
+                    "/tmp/ovl/usr/lib/system:/var/lib/xsim/overlay/usr/lib/system:ro",
+                ]
+            }));
+            assert!(
+                !argv
+                    .windows(2)
+                    .any(|w| w == ["-v", "/tmp/ovl:/var/lib/xsim/overlay:ro"])
+            );
+            assert!(!argv.windows(2).any(|w| {
+                w == [
+                    "-v",
+                    "/tmp/rt/Applications:/var/lib/xsim/overlay/Applications:ro",
+                ]
+            }));
+        }
     }
 
     #[test]

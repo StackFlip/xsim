@@ -1904,6 +1904,16 @@ int main(void) { return calls; }
                 self.assertIn("full", argv)
                 sock_suffix = ":rw,Z" if engine == "podman" else ":rw"
                 self.assertTrue(any(tok.endswith(f":{common.CONTAINER_SOCKET_MOUNT}{sock_suffix}") for tok in argv))
+                self.assertIn(f"{rr}:{common.CONTAINER_OVERLAY_MOUNT}:ro", argv)
+                self.assertIn(
+                    f"{overlay / 'usr/lib/system'}:{common.CONTAINER_OVERLAY_MOUNT}/usr/lib/system:ro",
+                    argv,
+                )
+                self.assertNotIn(f"{overlay}:{common.CONTAINER_OVERLAY_MOUNT}:ro", argv)
+                self.assertNotIn(
+                    f"{rr / 'Applications'}:{common.CONTAINER_OVERLAY_MOUNT}/Applications:ro",
+                    argv,
+                )
                 for filename, target in (
                     ("in_container_boot.py", common.CONTAINER_BOOT_SCRIPT_MOUNT),
                     ("in_container_boot_readiness.py", common.CONTAINER_BOOT_READINESS_MOUNT),
