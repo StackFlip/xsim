@@ -12,7 +12,7 @@ repo = "https://github.com/StackFlip/darling.git"
 upstream = "https://github.com/darlinghq/darling.git"
 branch = "xsim"
 tag = "xsim-wave6.28"
-commit = "bb6b9d73aa09788a77e959de76b9c9d9636dcdd7"
+commit = "35c14895806e8bb3e9008af93e429559936fae84"
 license = "GPL-3.0"
 role = "Top-level Darling superproject, Phase B upstream sync, arm64-support merge, mldr 4K/16K & commpage hardening, -O2 & submodule pins (incl. libxpc 5ce3020a)"
 
