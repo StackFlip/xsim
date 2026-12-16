@@ -279,6 +279,7 @@ fn ingest_log_line(process_name: &str, line: &str, acc: &mut AuditAccumulator) {
         || line.contains("XSIM_SIGEXC_FAULT")
         || line.contains("abort_with_payload")
         || line.contains("XSIM_REGION_BACKING_FAIL")
+        || is_springboard_crash(line)
         || line.contains("XSIM_DSERVER_FATAL")
         || line.contains("XSIM_DSERVER_TERMINATE")
         || line.contains("BAD SEND STATUS: -111")
@@ -322,6 +323,31 @@ fn ingest_log_line(process_name: &str, line: &str, acc: &mut AuditAccumulator) {
             CompatTier::Tier1ReleaseBlocking,
         );
     }
+}
+
+fn is_springboard_crash(line: &str) -> bool {
+    if !line.contains("XSIM_SB_DYING") && !line.contains("SpringBoard") {
+        return false;
+    }
+    let mut dying = false;
+    let mut springboard = false;
+    let mut segv = false;
+    let mut exit_139 = false;
+    // Match complete fields so PIDs, status counters and other jobs cannot trip the gate.
+    for field in line.split(|c: char| c.is_ascii_whitespace() || "[]():,;".contains(c)) {
+        match field {
+            "exit_code=0" => return false,
+            "exit_code=139" => exit_139 = true,
+            "XSIM_SB_DYING" => dying = true,
+            "SIGSEGV" | "signal=SIGSEGV" | "sig=SIGSEGV" => segv = true,
+            _ => {
+                let name = field.rsplit_once('=').map_or(field, |(_, value)| value);
+                springboard |= matches!(name, "SpringBoard" | "com.apple.SpringBoard");
+            }
+        }
+    }
+    let handler_setup = line.contains("SIGSEGV handler") || line.contains("handler for SIGSEGV");
+    dying || (springboard && (exit_139 || (segv && !handler_setup)))
 }
 
 fn extract_paren_u32(line: &str, prefix: &str) -> Option<u32> {
@@ -502,6 +528,56 @@ mod tests {
         assert_eq!(report.logs_scanned, 2);
         assert_eq!(report.fatal_fault_count, 1);
         assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn springboard_crashes_block_release_once_per_line() {
+        for line in [
+            "[230ms] XSIM_SB_DYING pid=821 exit_code=139",
+            "[230ms] XSIM_SB_DYING",
+            "SpringBoard[821]: crashed with SIGSEGV",
+            "com.apple.SpringBoard terminated signal=SIGSEGV",
+            "launchd_sim: SpringBoard pid=821 exit_code=139",
+            "XSIM_SB_DYING SpringBoard SIGSEGV exit_code=139",
+        ] {
+            let mut acc = AuditAccumulator::new();
+            ingest_log_text("dserver", line, &mut acc);
+            let report = acc.finish();
+            assert!(!report.passed, "{line}");
+            assert_eq!(report.fatal_fault_count, 1, "{line}");
+            assert_eq!(report.fatal_faults, [format!("dserver: {line}")]);
+            assert_eq!(report.total_refusals, 1);
+            assert_eq!(report.tier1_blocking_count, 1);
+            assert_eq!(
+                report.buckets.first().map(|b| b.symbol.as_str()),
+                Some("fatal_runtime_fault")
+            );
+        }
+    }
+
+    #[test]
+    fn springboard_lifecycle_and_unrelated_diagnostics_are_not_faults() {
+        for line in [
+            "[139ms] launching SpringBoard pid=1390",
+            "SpringBoard ready pid=139",
+            "SpringBoard shutdown requested",
+            "SpringBoard exited pid=1390 exit_code=0",
+            "XSIM_SB_DYING SpringBoard exit_code=0",
+            "SpringBoard exit_code=1390",
+            "SpringBoard previous_exit_code=139",
+            "SpringBoard SIGSEGV_handler installed",
+            "SpringBoard installed SIGSEGV handler",
+            "SpringBoardServices crashed with SIGSEGV",
+            "OtherApp SIGSEGV exit_code=139",
+            "XSIM_SB_DYING_COUNT=0",
+        ] {
+            let mut acc = AuditAccumulator::new();
+            ingest_log_text("com.apple.SpringBoard", line, &mut acc);
+            let report = acc.finish();
+            assert!(report.passed, "{line}");
+            assert_eq!(report.fatal_fault_count, 0);
+            assert_eq!(report.total_refusals, 0);
+        }
     }
 
     #[test]
