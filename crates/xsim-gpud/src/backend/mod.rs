@@ -152,6 +152,7 @@ impl PreparedSubmit {
 }
 
 pub(crate) struct PendingSyncWriteback {
+    sync_token: Arc<()>,
     pub(crate) cb: CommandBuffer,
     pub(crate) prior_cbs: Vec<CommandBuffer>,
     pub(crate) counts: [usize; 4],
@@ -2188,7 +2189,7 @@ impl VulkanHost {
         match outcome? {
             SubmitStepOutcome::Done(res, _, _) => Ok(res),
             SubmitStepOutcome::NeedSyncWriteback(wb) => {
-                let res = Self::wait_sync_writeback(&wb)?;
+                let res = self.wait_sync_writeback(&self.process(process_ref)?, &wb)?;
                 Self::finish_sync_writeback_deferred(&mut *self.process(process_ref)?.lock()?, res)
             }
         }
@@ -2332,7 +2333,8 @@ impl VulkanHost {
         let sync_host_import = any_buffer_is_host_imported(proc, &dedup_touched);
         let sync = sync_host_import
             || (!async_shmem_writeback && any_buffer_needs_gpu_write_drain(proc, &dedup_bufs));
-        let submission = InFlightSubmission {
+        let mut submission = InFlightSubmission {
+            sync_token: None,
             cb,
             touched_buffers: dedup_touched,
             written_buffers: dedup_bufs,
@@ -2343,7 +2345,10 @@ impl VulkanHost {
             deferred_buffers: Vec::new(),
         };
         if sync {
+            let sync_token = Arc::new(());
+            submission.sync_token = Some(Arc::clone(&sync_token));
             let wb = PendingSyncWriteback {
+                sync_token,
                 cb: submission.cb.clone(),
                 prior_cbs: pending_prefix(proc, proc.in_flight.len()),
                 counts,
@@ -2373,7 +2378,33 @@ impl VulkanHost {
         SubmitStepOutcome::Done(res, tags, pending)
     }
 
-    pub(crate) fn wait_sync_writeback(wb: &PendingSyncWriteback) -> Result<SubmitResult, String> {
+    pub(crate) fn wait_sync_writeback(
+        &self,
+        handle: &ProcessHandle,
+        wb: &PendingSyncWriteback,
+    ) -> Result<SubmitResult, String> {
+        let result = Self::wait_sync_result(wb)?;
+        // A refused wait or a failed predecessor can also produce status 5.
+        // Only retire this submission if its own failure is terminal.
+        if result.status == 5
+            && wb.cb.status() == CommandBufferStatus::Error
+            && let Ok(mut proc) = handle.lock()
+            && let Some(index) = proc.in_flight.iter().position(|entry| {
+                entry
+                    .sync_token
+                    .as_ref()
+                    .is_some_and(|token| Arc::ptr_eq(token, &wb.sync_token))
+            })
+            && let Some(mut failed) = proc.in_flight.remove(index)
+        {
+            let mut released = DeferredReleases::default();
+            released.append_from(&mut failed);
+            self.retire_completed(released);
+        }
+        Ok(result)
+    }
+
+    fn wait_sync_result(wb: &PendingSyncWriteback) -> Result<SubmitResult, String> {
         let t_wait = Instant::now();
         let prior = wait_all_cbs(&wb.prior_cbs);
         let wait_res = wb.cb.wait_until_completed();

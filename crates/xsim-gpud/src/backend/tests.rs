@@ -1741,6 +1741,7 @@ fn verify_selective_buffer_drain(host: &VulkanHost, pref: u64, queue_ref: u32, b
     ] {
         let cb = queue.command_buffer().expect("cb");
         proc.in_flight.push_back(InFlightSubmission {
+            sync_token: None,
             cb,
             touched_buffers: touched,
             written_buffers: written,
@@ -1991,6 +1992,7 @@ fn live_lavapipe_selective_in_flight_drains_only_matching_texture() {
         for touched_tex in [vec![t_a], vec![t_b]] {
             let cb = queue.command_buffer().expect("cb");
             proc.in_flight.push_back(InFlightSubmission {
+                sync_token: None,
                 cb,
                 touched_buffers: vec![],
                 written_buffers: vec![],
@@ -2067,6 +2069,62 @@ fn repeated_texture_conflicts_finish_with_a_locked_drain() {
 }
 
 #[test]
+fn failed_sync_submission_does_not_fail_the_next_transfer() -> Result<(), String> {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    // Quiescing a separate device ends an unsignaled event wait with NotRun
+    // while keeping the process device available for subsequent transfers.
+    let source = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None)?;
+    let device = source.test_device();
+    let queue = device.new_command_queue(1).map_err(|e| e.to_string())?;
+    let cb = queue.command_buffer().map_err(|e| e.to_string())?;
+    let event = device.new_event().map_err(|e| e.to_string())?;
+    cb.encode_wait_for_event(&event, 1)
+        .map_err(|e| e.to_string())?;
+    cb.commit().map_err(|e| e.to_string())?;
+    drop((queue, event));
+    assert!(source.shutdown());
+    assert_eq!(cb.status(), CommandBufferStatus::Error);
+
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None)?;
+    let pref = host.new_process();
+    let handle = host.process(pref)?;
+    let fd = crate::protocol::create_memfd_with_bytes("sync-error", &[0; 64], 4096);
+    let (buf, _) = host.new_buffer(pref, 64, 0, 4096, Some(fd), &[])?;
+    let desc = make_raw_texture_desc(2, 0x07, 80, 4, 4, 1, 0);
+    let (tex, _, _, _) = host.new_texture(pref, &desc, false, 0)?;
+    let mut report = crate::command_buffer::ExecutionReport::with_segment_hint(1);
+    report.gpu_written_buffers.push(buf);
+    let outcome = host.commit_encoded_submit(
+        &mut *handle.lock()?,
+        (cb, report, 0, 0),
+        false,
+        0,
+        0,
+        &mut DeferredReleases::default(),
+    );
+    let SubmitStepOutcome::NeedSyncWriteback(wb) = outcome else {
+        return Err("expected synchronous writeback".into());
+    };
+    // A later submission may have joined the queue during the unlocked wait.
+    let queue_ref = host.new_command_queue(pref, 4)?;
+    push_test_in_flight_buffers(&mut *handle.lock()?, queue_ref, vec![], vec![], true);
+    let res = host.wait_sync_writeback(&handle, &wb)?;
+    assert_eq!(handle.lock()?.in_flight.len(), 1);
+    assert_eq!((res.status, res.error), (5, 1));
+    assert_eq!(res.gpu_written_buffers, Vec::<u32>::new());
+    assert!(host.delete_object(pref, 1000, u64::from(buf))?);
+    let cmd = build_texture_region_cmd(2, tex, [0; 3], [4, 4, 1], (0, 0), (16, 0), &[0; 64]);
+    host.replace_region(pref, &cmd)?;
+    let (pending, ()) = host.prepare_writeback(&mut *handle.lock()?, &[])?;
+    assert!(pending.is_empty());
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+    Ok(())
+}
+
+#[test]
 fn refused_prior_wait_returns_command_error_without_writeback() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()
@@ -2080,6 +2138,7 @@ fn refused_prior_wait_returns_command_error_without_writeback() {
     // refuses a wait on the still-uncommitted prior CB.
     cb.add_completed_handler(move |completed| {
         let wb = PendingSyncWriteback {
+            sync_token: Arc::new(()),
             cb: completed.clone(),
             prior_cbs: vec![prior],
             counts: [1, 2, 3, 4],
@@ -2090,7 +2149,7 @@ fn refused_prior_wait_returns_command_error_without_writeback() {
             prior_wait_us: 9,
             prep_us: 10,
         };
-        drop(tx.send(VulkanHost::wait_sync_writeback(&wb)));
+        drop(tx.send(VulkanHost::wait_sync_result(&wb)));
     })
     .unwrap();
     cb.commit().unwrap();
@@ -2207,6 +2266,7 @@ fn live_lavapipe_deferred_delete_texture_reclaims_index_only_after_drain() {
             .command_buffer()
             .expect("cb");
         proc.in_flight.push_back(InFlightSubmission {
+            sync_token: None,
             cb,
             touched_buffers: vec![],
             written_buffers: vec![],
@@ -2312,6 +2372,7 @@ pub(crate) fn push_test_in_flight_buffers(
         cb.commit().expect("commit");
     }
     proc.in_flight.push_back(InFlightSubmission {
+        sync_token: None,
         cb,
         touched_buffers,
         written_buffers,
@@ -2888,7 +2949,7 @@ fn live_hardware_host_imported_submit_drains_synchronously_and_delete_drains_rea
     let SubmitStepOutcome::NeedSyncWriteback(wb) = outcome else {
         panic!("expected synchronous drain for CB reading host_imported buffer");
     };
-    let sync_res = VulkanHost::wait_sync_writeback(&wb).expect("wait sync");
+    let sync_res = host.wait_sync_writeback(&handle, &wb).expect("wait sync");
     VulkanHost::finish_sync_writeback_deferred(&mut handle.lock().unwrap(), sync_res)
         .expect("finish deferred");
 
@@ -2936,6 +2997,7 @@ fn live_lavapipe_replace_region_drains_cross_process_iosurface_holders() {
             .expect("cb");
         cb.commit().expect("commit");
         proc.in_flight.push_back(InFlightSubmission {
+            sync_token: None,
             cb,
             touched_buffers: vec![],
             written_buffers: vec![],
@@ -2990,6 +3052,7 @@ fn live_lavapipe_present_iosurface_drains_holder_in_flight_cbs() {
             .expect("cb");
         cb.commit().expect("commit");
         proc.in_flight.push_back(InFlightSubmission {
+            sync_token: None,
             cb,
             touched_buffers: vec![],
             written_buffers: vec![],

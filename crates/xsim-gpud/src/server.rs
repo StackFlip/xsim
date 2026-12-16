@@ -1698,9 +1698,9 @@ fn finish_sync_writeback_step(
 ) -> Result<(SubmitResult, Vec<u32>, u64, u64), String> {
     let sync = {
         let _phase = phase("wait");
-        VulkanHost::wait_sync_writeback(wb)?
+        host.wait_sync_writeback(handle, wb)?
     };
-    // Reaping a failed submission here would turn its Metal status into an RPC error.
+    // Preserve the Metal error status and skip all writeback on failure.
     if sync.status != 4 {
         return Ok((sync, Vec::new(), acc.pipe, acc.lock));
     }

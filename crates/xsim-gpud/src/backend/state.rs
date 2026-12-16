@@ -460,6 +460,7 @@ pub(crate) struct HostedComputePipeline {
 }
 
 pub(crate) struct InFlightSubmission {
+    pub(crate) sync_token: Option<Arc<()>>,
     pub(crate) cb: CommandBuffer,
     pub(crate) touched_buffers: Vec<u32>,
     pub(crate) written_buffers: Vec<u32>,

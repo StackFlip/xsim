@@ -47,17 +47,18 @@ class HomeWaitTests(unittest.TestCase):
         return writes, stderr.getvalue()
 
     def test_timeout_once_at_deadline_and_polling_continues(self) -> None:
-        for cold, deadline in ((False, 90.0), (True, 180.0)):
+        for cold, deadline in ((False, 90.0), (True, 105.0)):
             with self.subTest(cold=cold):
                 writes, stderr = self.poll(
                     cold=cold, polls=[45.0, deadline - 0.01, deadline, deadline + 1, deadline + 2]
                 )
+                self.assertLess(writes[0]["home_wait_timeout_ms"], 120_000)
                 self.assertEqual(writes[0], {"home_wait_timeout_ms": deadline * 1000})
                 self.assertEqual(writes[-1]["home_ready_ms"], (deadline + 2) * 1000)
                 self.assertEqual(stderr, f"[xsim-boot] Home UI unseen after {deadline}s, still polling\n")
 
     def test_home_by_deadline_skips_diagnostic(self) -> None:
-        for cold, polls in ((False, [89.9, 90.0]), (True, [90.0, 95.0, 105.0]), (True, [90.0, 179.9, 180.0])):
+        for cold, polls in ((False, [5.0, 10.0]), (False, [89.9, 90.0]), (True, [90.0, 104.9, 105.0])):
             with self.subTest(cold=cold, polls=polls):
                 writes, stderr = self.poll(cold=cold, polls=polls)
                 self.assertNotIn("home_wait_timeout_ms", writes[-1])

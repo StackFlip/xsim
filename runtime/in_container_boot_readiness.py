@@ -165,7 +165,8 @@ def _shm_has_full_wallpaper(
 DEFAULT_DEFERRED_TIMEOUT_S = 120.0
 MAX_POLL_TIMEOUT_S = (2**31 - 1) // 1000
 HOME_WAIT_DIAG_S = 90.0
-HOME_WAIT_DIAG_COLD_S = 180.0
+# Allow extra migration time while warning before the default 120 s bootstatus timeout.
+HOME_WAIT_DIAG_COLD_S = 105.0
 DEFERRED_WALLPAPER_SETTLE_DELAY_S = 0.25
 DEFERRED_NO_WALLPAPER_FALLBACK_S = 25.0
 

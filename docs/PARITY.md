@@ -1,5 +1,8 @@
 # Apple Simulator parity on Linux
 
+The [current OCI pin](../pins/oci.toml) uses `localhost/xsim-runtime:v1-dev`.
+Historical verification results identify the image used for each run by ID.
+
 ## 1. Why Linux requires layer parity
 
 A successful launch exercises the loader, Mach IPC, system services and display.
@@ -206,7 +209,7 @@ includes the wait for the rendered Home screen.
 ### Phase E live accessibility and XCTest verification
 
 The [Phase E Run 3 live dual-engine verification][phaseC] ran on commit `0287be9`
-against `localhost/xsim-runtime:wave6.29` (`52f631b7d84d`) with
+against the Phase C image (`52f631b7d84d`) with
 [XsimA11yHostSim.dylib](../adapters/display/a11y_host_sim.c) linking
 `/usr/lib/libSystem.B.dylib` only (`sha256` `84287ba5...`), measuring five live
 `simctl a11y snapshot` calls per surface on each container engine.
@@ -241,7 +244,7 @@ cleanly (Docker `openurl` exited `0` in `695.63 ms`).
 ### Phase F parity closure and dual-engine verification
 
 Phase F Run 2 (`bf46a05`) and Run 3 (`7c839a6`) verified simulator control
-parity and unencrypted `.ipa` installation on `localhost/xsim-runtime:wave6.29`
+parity and unencrypted `.ipa` installation on the Phase C image
 (`52f631b7d84d`) with [xsim_appctl.m][appctl] (`xsim-appctl` `sha256` `7ebcb732...`)
 and [XsimA11yHostSim.dylib](../adapters/display/a11y_host_sim.c) (`sha256` `84287ba5...`),
 with zero OCI container image rebuilds.
@@ -277,7 +280,7 @@ initial warm Safari navigation under concurrent host CPU load.
 ### Phase G testing, debugging, audio and performance verification
 
 Phase G commits `f0de2d8` through `3ad9154` were verified on
-`localhost/xsim-runtime:wave6.29` (`52f631b7d84d`, zero OCI container image
+the Phase C image (`52f631b7d84d`, zero OCI container image
 rebuilds, `63` active manifest entries in `adapters/MANIFEST.toml`) across
 independent dual-engine live runs ([Phase G Round 2][phaseC] on `365e0cc` and
 [Phase G Round 7][phaseC] clean sign-off on `3ad9154`).
@@ -315,7 +318,7 @@ black-frame stats and `2.04 s` quiescence, `de39137` `xsim-gpud` `host_imported`
 read/delete drain and cross-process `IOSurface`/present synchronization, and
 `e12d0e7` `WBTabGroupSyncAgentProxy._remoteObjectProxy` lock+retain fix) passed
 independent dual-engine live verification ([Phase H Round 3l][phaseC]) on
-`localhost/xsim-runtime:wave6.29` (`52f631b7d84d`, zero OCI rebuild, `64`
+the Phase C image (`52f631b7d84d`, zero OCI rebuild, `64`
 entries in [`adapters/MANIFEST.toml`](../adapters/MANIFEST.toml)) using
 `target/release/xsim` (`sha256` `59fc83c4...`), rebuilt
 [XsimA11yHostSim.dylib](../adapters/display/a11y_host_sim.c) (`sha256`
