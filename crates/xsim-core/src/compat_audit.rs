@@ -276,6 +276,8 @@ fn ingest_log_line(process_name: &str, line: &str, acc: &mut AuditAccumulator) {
         || (line.contains("metal-sim-server submit_error")
             && (line.contains("DeviceLost") || line.contains("ERROR_DEVICE_LOST")));
     if line.contains("XSIM_FATAL_SIGNAL")
+        || line.contains("XSIM_SIGEXC_FAULT")
+        || line.contains("abort_with_payload")
         || line.contains("XSIM_REGION_BACKING_FAIL")
         || line.contains("XSIM_DSERVER_FATAL")
         || line.contains("XSIM_DSERVER_TERMINATE")
@@ -584,6 +586,26 @@ mod tests {
         ingest_log_text(
             "metal-sim-server",
             "metal-sim-server submit_error seq=7 commandBufferRef=2 pack_ok=1 rc=0 rpc_status=1 msg=command buffer finished with status Error: Some(DeviceLost)\n",
+            &mut acc,
+        );
+        let report = acc.finish();
+        assert!(!report.passed);
+        assert_eq!(report.fatal_fault_count, 2);
+        assert_eq!(report.tier1_blocking_count, 2);
+        assert_eq!(report.fatal_faults.len(), 2);
+    }
+
+    #[test]
+    fn flags_sigexc_fault_and_abort_with_payload_as_fatal() {
+        let mut acc = AuditAccumulator::new();
+        ingest_log_text(
+            "com.apple.runningboardd",
+            "XSIM_SIGEXC_FAULT pid=162 tid=229 sig=4 code=2 pc=0x7FF8028A8BDF\n",
+            &mut acc,
+        );
+        ingest_log_text(
+            "com.apple.SpringBoard",
+            "abort_with_payload: reason='Connection to SimMetalHost was lost'\n",
             &mut acc,
         );
         let report = acc.finish();
