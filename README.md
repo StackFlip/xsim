@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/brand/xsim.svg" width="84" alt="xsim" />
+
 # xsim
 
 **Apple's unmodified iOS Simulator on Linux. Standard simctl interface.**
