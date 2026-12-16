@@ -162,6 +162,8 @@ REWRITTEN_BASE_JOBS = (
     "com.apple.lsd",
     "com.apple.diagnosticd",
     "com.apple.mobile.installd",
+    # SpringBoard routes Delete App through InstallCoordination before installd.
+    "com.apple.installcoordinationd",
 )
 
 CORE_SYMLINK_JOBS = (
@@ -737,7 +739,8 @@ def stage_boot_configurations(
     if metal_enabled:
         base_extra["XSIM_CA_SOFTWARE_RENDERER"] = "1"
     for label in REWRITTEN_BASE_JOBS:
-        write_rewritten_job(config_jobs, label, base_extra, ondemand=label == "com.apple.diagnosticd")
+        ondemand = label in ("com.apple.diagnosticd", "com.apple.installcoordinationd")
+        write_rewritten_job(config_jobs, label, base_extra, ondemand=ondemand)
 
     warm_ui_jobs = WARM_FULL_UI_JOBS if not device_unmigrated and boot_profile == "full" else ()
     base_symlinks = list(CORE_SYMLINK_JOBS)

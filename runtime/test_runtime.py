@@ -1460,6 +1460,7 @@ int main(void) { return calls; }
             self.assertEqual(len(deferred), 7)
             self.assertTrue((sess_fast / "config/jobs/com.apple.diagnosticd.plist").is_file())
             self.assertFalse((sess_fast / "deferred-config/jobs/com.apple.diagnosticd.plist").exists())
+            self._assert_ondemand_job(sess_fast / "config/jobs/com.apple.installcoordinationd.plist")
             diag_fast = plistlib.loads((sess_fast / "config/jobs/com.apple.diagnosticd.plist").read_bytes())
             self.assertIs(diag_fast["RunAtLoad"], False)
             bp = plistlib.loads((sess_fast / "config/launchd_bootstrap.plist").read_bytes())
@@ -2135,6 +2136,32 @@ int main(void) { return calls; }
             device_unmigrated=device_unmigrated,
         )
         return sess
+
+    def test_installcoordinationd_available_before_springboard_on_demand(self) -> None:
+        label = "com.apple.installcoordinationd"
+        program = "/System/Library/PrivateFrameworks/InstallCoordination.framework/Support/installcoordinationd"
+        services = {label: True, f"{label}.CacheDelete": True, "com.apple.InstallProgress.xpc": True}
+        job = {
+            "Label": label,
+            "ProgramArguments": [program],
+            "UserName": "mobile",
+            "MachServices": services,
+            "KeepAlive": {"PathState": {"/private/var/PendingWork.plist": True}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rr, _, _ = self._stage_fixture(root)
+            source = rr / f"System/Library/LaunchDaemons/{label}.plist"
+            source.write_bytes(plistlib.dumps(job))
+            for cold in (True, False):
+                sess = self._stage(root, f"boot-{cold}", device_unmigrated=cold)
+                staged = self._assert_ondemand_job(sess / f"config/jobs/{label}.plist")
+                self.assertEqual(staged["MachServices"], services)
+                self.assertEqual(staged["UserName"], "mobile")
+                self.assertEqual(staged["ProgramArguments"], [f"/Volumes/SystemRoot/var/lib/xsim/overlay{program}"])
+                self.assertEqual(staged["EnvironmentVariables"]["XSIM_RUNTIME_HOST_INIT"], "0")
+                self.assertFalse((sess / f"deferred-config/jobs/{label}.plist").exists())
+            self.assertEqual(plistlib.loads(source.read_bytes()), job)
 
     def test_unmigrated_locationd_is_on_demand_in_initial_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
