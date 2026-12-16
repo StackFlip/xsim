@@ -1,115 +1,90 @@
+<div align="center">
+
 # xsim
 
-StackFlip's clean-product iOS Simulator runtime and `simctl` / `serve-sim`
-platform for Linux. Apple's unmodified iOS runtime executes inside an upstream
-OCI container (`ContainerEngine`: rootless Podman default or Docker first-class)
-via StackFlip's Darling forks, while Metal-on-Vulkan,
-IOSurface ownership (`dma-buf`/`memfd`), headless streaming (`serve-sim`), and
-the zero-copy `winit + ash` desktop viewport run natively on the Linux host.
+**Apple's unmodified iOS Simulator on Linux. Standard simctl interface.**
 
-The [portability matrix](docs/portability-matrix.md) covers iOS 26.5 on
-x86_64 Linux with Podman and Docker. Live ARM64 qualification remains open.
-See [configuration](docs/configuration.md) for CI profiles, memory limits,
-GPU sharing, readiness timeouts and streaming options.
+Run Apple's unmodified iOS Simulator runtime inside a rootless OCI container via StackFlip's Darling forks,
+paired with native Linux Metal-on-Vulkan rendering, headless streaming (`serve-sim`), and a zero-copy desktop viewer.
+
+[![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue)](LICENSE-MIT)
+[![Platform: Linux x86_64](https://img.shields.io/badge/Platform-Linux%20x86__64-informational)](#host-requirements)
+[![Status: Developer Preview](https://img.shields.io/badge/Status-Developer%20Preview-orange)](docs/roadmap.md)
+[![Docs: xtoolbox.dev](https://img.shields.io/badge/Docs-xtoolbox.dev-0f172a)](https://xtoolbox.dev)
+[![Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/DMDtXZbm6T)
+
+[Install](#install) · [Quick Start](#quick-start) · [Requirements](#host-requirements) · [Architecture](#architecture--licensing) · [Docs](https://xtoolbox.dev) · [Discord](https://discord.gg/DMDtXZbm6T)
+
+</div>
+
+## Install
+
+The recommended way to install and manage `xsim` (alongside its digest-pinned OCI runtime image and Apple Simulator runtime setup) is via [`xtoolbox`](https://github.com/StackFlip/xtoolbox) on the Nightly channel:
+
+```sh
+curl -fsSL https://xtoolbox.dev/install.sh | XTOOLBOX_CHANNEL=nightly sh
+xtoolbox doctor
+```
+
+To build `xsim` from source instead (requires Rust, Python 3, LLVM 19, and the OCI runtime image):
+
+```sh
+cargo build --release --workspace
+export PATH="$PWD/target/release:$PATH"
+xsim doctor --json
+xsim setup --json --persist
+```
+
+## Quick Start
+
+Prepare an unmodified Apple iOS Simulator runtime DMG into `$XSIM_RUNTIMES_DIR` (via `xtoolbox` or `runtime/prepare_runtime.py`), then drive devices with standard `simctl` commands:
+
+```sh
+udid=$(xsim simctl create "Demo" "iPhone 17e" com.apple.CoreSimulator.SimRuntime.iOS-26-5)
+xsim simctl boot "$udid"
+xsim simctl bootstatus "$udid"
+xsim simctl install "$udid" ./App.app
+xsim simctl launch "$udid" com.example.app
+xsim simctl io "$udid" screenshot home.png
+xsim simctl a11y snapshot "$udid" --json
+```
+
+Open the native Vulkan desktop viewer (supports `30`, `60`, and `120` FPS tiers):
+
+```sh
+xsim viewer --fps-tier 120
+```
+
+`simctl install` accepts unencrypted `.app`, `.ipa`, `.zip`, and single-app `.xcarchive` inputs. For headless automation and coding agents, `xsim` also provides `simctl xctest run`, `serve-sim` (H.264 / MJPEG streaming + WebSocket input), and 47 `xsim rpc` / `xsim mcp` methods over stdio.
+
+Wait for `simctl bootstatus` before driving SpringBoard Home; `simctl boot` returns as soon as the first frame and input path are ready.
 
 ## Host Requirements
 
 | Resource | Requirement |
 | --- | --- |
-| Linux kernel and OS | x86_64 or arm64 Linux with rootless container support. The verified iOS 26.5 host is x86_64. Live arm64 qualification is pending. |
-| Disk space | Plan for at least 40 GB free. Allow roughly 8 GB for the DMG, 24 GB for one prepared runtime and 8 GB for the build cache. Preparation checks for 20 GiB free before unpacking. |
-| Memory | At least 8 GB RAM. Use 16 GB or more for multiple devices, SwiftUI or WebKit. |
-| Container engine | Rootless Podman (default) or Docker accessible as a non-root user. |
-| GPU and display | A hardware Vulkan 1.3 ICD is recommended. Mesa Lavapipe provides CPU rendering for headless use and CI. |
+| **Linux OS & CPU** | `x86_64` Linux is verified for iOS 26.5. Live `arm64` qualification is pending. |
+| **Disk Space** | At least 40 GB free (~8 GB DMG, ~24 GB prepared runtime, ~8 GB cache; prep checks 20 GiB free). |
+| **Memory** | At least 8 GB RAM (16 GB+ recommended for multiple devices, SwiftUI, or WebKit). |
+| **Container Engine** | Rootless Podman (default) or Docker accessible as a non-root user. |
+| **GPU & Display** | Hardware Vulkan 1.3 ICD recommended; Mesa Lavapipe provides CPU rendering for headless and CI runs. |
 
-## Quick Start
+## Architecture & Licensing
 
-Run from the repository root with Python 3, LLVM 19 and the
-[OCI runtime image](oci/build_runtime_image.py) available. Set
-`XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR` and `XSIM_STATE_DIR` to absolute paths.
-Adjust the example paths for your unmodified iOS 26.5 Simulator DMG, matching
-CoreSimulator tree, V2 catalog (`server.v2.tsv` and `entitlements.bin`) and test plan.
+`xsim` splits guest execution from host graphics and control across a clean boundary:
 
-This checkout uses [the preparation script](runtime/prepare_runtime.py) for
-the DMG step. The CLI does not yet expose `xsim runtime prepare`.
+- **Host components (`MIT OR Apache-2.0`):** `xsim-core`, `xsim-simctl`, `xsim-runtime`, `xsim-serve`, `xsim-viewer`, and `xsim-cli` handle the Apple `simctl` contract, OCI container lifecycle (`Podman` / `Docker`), streaming (`serve-sim`), and the zero-copy `winit + ash` Vulkan viewport.
+- **Host GPU daemon (`LGPL-3.0-or-later OR GPL-2.0-or-later`):** `xsim-gpud` owns Metal-on-Vulkan translation, IOSurface sharing (`dma-buf` / `memfd`), and frame presentation.
+- **Guest runtime forks (`GPL-3.0`):** StackFlip's open-source Darling forks (`darling`, `darlingserver`, `darling-xnu`, `darling-dyld`, pinned in [`pins/forks.toml`](pins/forks.toml)) run inside the OCI container.
+- **Zero redistribution or mutation of Apple files:** `xsim` never bundles, mirrors, patches, or re-signs Apple's Xcode or iOS Simulator runtimes. You bring unmodified official Apple archives.
 
-```bash
-cargo build --release --workspace
-export PATH="$PWD/target/release:$PATH"
+## Documentation & Community
 
-python3 runtime/prepare_runtime.py \
-  --dmg "$XSIM_APPLE_STORE/iOS_26.5.dmg" --unpack-runtime-root \
-  --coresim-root "$XSIM_APPLE_STORE/CoreSimulator" \
-  --catalog-dir "$XSIM_APPLE_STORE/catalog" \
-  --out-dir "$XSIM_RUNTIMES_DIR/ios26.5"
+- [Portability Matrix](docs/portability-matrix.md): verified Linux hosts, container engines, and iOS 26.5 coverage.
+- [Configuration](docs/configuration.md): CI profiles, memory limits, GPU sharing, readiness timeouts, and streaming options.
+- [Parity Notes](docs/PARITY.md): accessibility snapshots, XCTest coverage, and repeatable probes.
+- [Roadmap](docs/roadmap.md): current milestones, open items, and release tracking.
+- [xtoolbox.dev](https://xtoolbox.dev): full StackFlip iOS toolchain guides and reference docs.
+- [Discord Community](https://discord.gg/DMDtXZbm6T): questions, bug reports, and nightly preview feedback.
 
-udid=$(xsim simctl create "Demo" "iPhone 17e" com.apple.CoreSimulator.SimRuntime.iOS-26-5)
-xsim simctl boot "$udid"
-xsim simctl bootstatus "$udid"
-xsim simctl io "$udid" screenshot home.png
-xsim simctl a11y snapshot "$udid" --json
-xsim simctl xctest run "$udid" --xctestrun ./Tests.xctestrun
-```
-
-Check the live snapshot's `source` field. A value of `ocr` means xsim inferred
-nodes from the screenshot. See [Apple Simulator parity on Linux](docs/PARITY.md)
-for accessibility coverage, XCTest limitations and repeatable probes.
-
-## Installation and remote control
-
-`simctl install` accepts unencrypted `.ipa`, `.zip`, device `.app` and
-`.xcarchive` inputs with a matching architecture. An `.xcarchive` must contain
-exactly one app under `Products/Applications`.
-
-The [command table](crates/xsim-simctl/src/command_table.rs) defines 47
-`xsim rpc` methods and 47 `xsim mcp` tools over stdio. In `serve-sim`, JSON
-`POST /input` and HTTP MCP taps and swipes use the oriented screenshot's
-coordinates. Binary HTTP and WebSocket input use raw framebuffer coordinates.
-To insert text through WebInspector, send
-`{"type":"text","mode":"web","text":"Hello"}` to `POST /input` with an editable
-field focused in the default web target.
-Fleet Hub offers Home, Lock, Volume Up, Volume Down, Ringer and App Switcher.
-
-## Runtime checks
-
-`xsim-gpud` publishes frames after successful GPU completion. `xsim-viewer`
-keeps a two-entry LRU cache of imported `dma-buf` buffers per stream.
-`serve-sim` caches completed PNG screenshots for repeat requests.
-
-`simctl boot` returns after the first frame and Indigo input are ready.
-Wait for `simctl bootstatus` before driving SpringBoard Home. See
-[boot and readiness](docs/configuration.md#boot-and-readiness) for the
-separate timeouts and post-Home jobs.
-
-[Waves 5-10](docs/portability-matrix.md#waves-5-10) separated Lavapipe
-daemons by default, added swipe timing and stream health counters, and
-tested opt-in guest memory merging. The reported single-host smoke run
-measured 50.96 active FPS on a cold `lavapipe-1x` boot and 30.39 on a warm
-`lavapipe-2x` boot. Repeat with matched boot state before comparing scales.
-
-## Workspace Crates
-
-| Crate | License | Role |
-| --- | --- | --- |
-| `xsim-core` | `MIT OR Apache-2.0` | Path contract (`XSIM_APPLE_STORE`/`XSIM_RUNTIMES_DIR`/`XSIM_STATE_DIR`), `pins/forks.toml` parser, 3-Tier compat & refusal ledger. |
-| `xsim-simctl` | `MIT OR Apache-2.0` | Apple `xcrun simctl` CLI parser and JSON schema contract. |
-| `xsim-runtime` | `MIT OR Apache-2.0` | Upstream OCI `ContainerEngine` (`Podman` default / `Docker` option) spec and two-tier boot budget controller. |
-| `xsim-serve` | `MIT OR Apache-2.0` | Headless `serve-sim` AVCC H.264 / MJPEG frame header and binary WebSocket input protocol. |
-| `xsim-viewer` | `MIT OR Apache-2.0` | Zero-copy `winit + ash` Vulkan desktop viewport config and swapchain contract (headless-optional). |
-| `xsim-gpud` | `LGPL-3.0-or-later OR GPL-2.0-or-later` | Unified host GPU/display daemon contract (`metal2vulkan`, IOSurface `dma-buf`/`memfd`, SFB present, async timeline queue). |
-| `xsim-cli` | `MIT OR Apache-2.0` | `xsim` binary entry point (`simctl`, `version --json`, `doctor --json`, and subcommand dispatch). |
-
-## Quick Setup & Diagnostics
-
-```bash
-# Inspect pinned OCI image digest, engine availability, distro install plan, and backing filesystem
-xsim doctor --json
-
-# Persist default container engine preference (podman default, docker option)
-xsim setup --json --persist
-
-# Run the full offline Rust + Python verification suite
-just check
-```
-
-See [docs/roadmap.md](docs/roadmap.md), [docs/compatibility-matrix.md](docs/compatibility-matrix.md), [docs/portability-matrix.md](docs/portability-matrix.md), [docs/releasing.md](docs/releasing.md), and [docs/adr/README.md](docs/adr/README.md).
+Run `just check` from the repository root to execute the offline Rust and Python verification suite.
