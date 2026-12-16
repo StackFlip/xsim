@@ -16,6 +16,7 @@ import time
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 RUNTIME_DIR = Path(__file__).resolve().parent
 REPO_ROOT = RUNTIME_DIR.parent
@@ -910,6 +911,25 @@ void* __bsd_syscall_table[600] = {
             self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
             width, height = struct.unpack(">II", raw[16:24])
             self.assertEqual((width, height), (64, 64))
+
+    def test_copy_session_artifact_handles_stat_permission_error_for_podman(self) -> None:
+        src = Path("/tmp/nonexistent-rootless-prefix/dserver.log")
+        dst = Path("/tmp/copied-dserver.log")
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with (
+            mock.patch.object(Path, "is_file", side_effect=PermissionError("subuid 0700 parent")),
+            mock.patch.object(run_compat_suite.subprocess, "run", side_effect=fake_run),
+        ):
+            run_compat_suite._copy_session_artifact(src, dst, "podman")
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:3], ["podman", "unshare", "sh"])
+        self.assertEqual(calls[0][-2:], [str(src), str(dst)])
 
 
 if __name__ == "__main__":

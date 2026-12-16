@@ -663,13 +663,25 @@ def _wait_return_home(
 
 
 def _copy_session_artifact(src: Path, dst: Path, engine: str) -> None:
-    if not src.is_file():
-        return
     try:
+        if not src.is_file():
+            return
         shutil.copy2(src, dst)
     except PermissionError:
         if engine == "podman":
-            subprocess.run(["podman", "unshare", "cp", str(src), str(dst)], check=False)
+            subprocess.run(
+                [
+                    "podman",
+                    "unshare",
+                    "sh",
+                    "-c",
+                    'if [ -f "$1" ]; then cp "$1" "$2" && chmod 0644 "$2"; fi',
+                    "_",
+                    str(src),
+                    str(dst),
+                ],
+                check=False,
+            )
 
 
 def _read_boot_phases(state_dir: Path, udid: str, engine: str) -> dict[str, Any] | None:
@@ -854,11 +866,13 @@ def _collect_logs_for_audit(
         (dest_logs_dir / "container.log").write_text(c_logs.stdout + c_logs.stderr, encoding="utf-8")
     dev_dir = state_dir / "devices" / udid
     _copy_session_artifact(dev_dir / "session" / "boot-phases.json", dest_logs_dir / "boot-phases.json", engine)
-    _copy_session_artifact(
-        dev_dir / "session" / "prefix" / "private" / "var" / "log" / "dserver.log",
-        dest_logs_dir / "dserver.log",
-        engine,
-    )
+    _copy_session_artifact(dev_dir / "session" / "dserver.log", dest_logs_dir / "dserver.log", engine)
+    if not (dest_logs_dir / "dserver.log").is_file():
+        _copy_session_artifact(
+            dev_dir / "session" / "prefix" / "private" / "var" / "log" / "dserver.log",
+            dest_logs_dir / "dserver.log",
+            engine,
+        )
     for src_dir in (dev_dir / "host-logs", dev_dir / "session" / "logs"):
         if not src_dir.is_dir():
             continue
