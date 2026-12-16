@@ -1141,7 +1141,7 @@ mod tests {
         use std::os::unix::net::UnixStream;
         let mailbox = FrameMailbox::default();
         let (fd, mut peer) = UnixStream::pair().unwrap();
-        peer.set_nonblocking(true).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let handle = DmaBufHandle {
             stream_id: 1,
             desc: DmaBufFrameDesc::decode(&[0; crate::dmabuf::DMABUF_DESC_LEN]).unwrap(),
