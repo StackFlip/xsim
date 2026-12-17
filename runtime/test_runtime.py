@@ -3814,6 +3814,48 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
         proc.kill.assert_called_once()
         self.assertLess(sum(call.kwargs["timeout"] for call in proc.wait.call_args_list), 1.0)
 
+    def test_start_mdns_bridge_reuses_live_host_socket_without_unlinking(self) -> None:
+        import socket as py_socket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sock_dir = root / "run"
+            logs_dir = root / "logs"
+            sock_dir.mkdir()
+            logs_dir.mkdir()
+            sock_path = sock_dir / "mdns.sock"
+            srv = py_socket.socket(py_socket.AF_UNIX, py_socket.SOCK_STREAM)
+            try:
+                srv.bind(str(sock_path))
+                srv.listen(2)
+                with (
+                    mock.patch.object(in_container_boot.Path, "is_file", return_value=True),
+                    mock.patch.object(subprocess, "Popen") as popen_mock,
+                ):
+                    proc = in_container_boot.start_mdns_bridge(sock_dir, logs_dir)
+                self.assertIsNone(proc)
+                self.assertTrue(sock_path.is_socket())
+                popen_mock.assert_not_called()
+            finally:
+                srv.close()
+
+    def test_start_mdns_bridge_unlinks_stale_dead_socket_when_container_bin_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sock_dir = root / "run"
+            logs_dir = root / "logs"
+            sock_dir.mkdir()
+            logs_dir.mkdir()
+            stale = sock_dir / "mdns.sock"
+            stale.write_text("stale")
+            with (
+                mock.patch.object(in_container_boot, "MDNS_BRIDGE_BIN_CONTAINER", "/bin/true"),
+                mock.patch.object(subprocess, "Popen", side_effect=RuntimeError("stop-here")),
+                self.assertRaisesRegex(RuntimeError, "stop-here"),
+            ):
+                in_container_boot.start_mdns_bridge(sock_dir, logs_dir)
+            self.assertFalse(stale.exists())
+
     def test_lavapipe_gesture_windows_keep_long_stalls_and_exclude_settling(self) -> None:
         bench = bench_lavapipe_ci
         with (

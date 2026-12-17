@@ -872,6 +872,7 @@ mod tests {
             a11y_socket: None,
             audio_socket: None,
             webinspector_socket: None,
+            mdns_socket: None,
             audio_backend: AudioBackendKind::Auto,
             control: None,
         };

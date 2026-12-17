@@ -9,7 +9,7 @@ use crate::auth::ServeOptions;
 use crate::codec_ffi::CodecPreference;
 
 /// CLI usage summary for `xsim serve` and `xsim-serve`.
-pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--prefetch-dyld-dir <PATH>] [--http-listen <ADDR:PORT>] [--a11y-socket <PATH>] [--audio-socket <PATH>] [--webinspector-socket <PATH>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--auth-token <TOKEN>] [--oauth-secret <SECRET>] [--oauth-issuer <ISSUER>] [--oauth-audience <AUD>] [--oauth-client <ID:SECRET>] [--codec auto|nvenc|vaapi|openh264] [--state-dir <PATH>] [--disable-mcp] [--quiet] [--frame-trace]";
+pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--prefetch-dyld-dir <PATH>] [--http-listen <ADDR:PORT>] [--a11y-socket <PATH>] [--audio-socket <PATH>] [--webinspector-socket <PATH>] [--mdns-socket <PATH>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--auth-token <TOKEN>] [--oauth-secret <SECRET>] [--oauth-issuer <ISSUER>] [--oauth-audience <AUD>] [--oauth-client <ID:SECRET>] [--codec auto|nvenc|vaapi|openh264] [--state-dir <PATH>] [--disable-mcp] [--quiet] [--frame-trace]";
 
 /// Selected host audio output backend for guest `audio.sock` PCM streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -96,6 +96,7 @@ pub struct ServeConfig {
     pub a11y_socket: Option<PathBuf>,
     pub audio_socket: Option<PathBuf>,
     pub webinspector_socket: Option<PathBuf>,
+    pub mdns_socket: Option<PathBuf>,
     pub audio_backend: AudioBackendKind,
     pub control: Option<SimctlControlConfig>,
 }
@@ -147,6 +148,7 @@ impl ServeConfig {
             "webinspector_socket",
             self.webinspector_socket.as_ref(),
         )?;
+        self.validate_distinct_opt("--mdns-socket", "mdns_socket", self.mdns_socket.as_ref())?;
         if let Some(ctrl) = &self.control {
             ctrl.validate()?;
         }
@@ -178,6 +180,7 @@ impl ServeConfig {
             self.audio_socket.as_ref(),
             self.a11y_socket.as_ref(),
             self.webinspector_socket.as_ref(),
+            self.mdns_socket.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -222,6 +225,7 @@ struct ServeParseBuilder {
     a11y_socket: Option<PathBuf>,
     audio_socket: Option<PathBuf>,
     webinspector_socket: Option<PathBuf>,
+    mdns_socket: Option<PathBuf>,
     audio_backend: AudioBackendKind,
     simctl_bin: Option<PathBuf>,
     simctl_udid: Option<String>,
@@ -237,45 +241,19 @@ impl ServeParseBuilder {
             "--help" | "-h" => return Err(SERVE_USAGE.to_owned()),
             "--quiet" => self.verbosity = LogVerbosity::Quiet,
             "--frame-trace" => self.verbosity = LogVerbosity::FrameTrace,
-            "--display-socket" => {
-                self.display_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
-                return Ok(());
-            }
-            "--input-socket" => {
-                self.input_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
-                return Ok(());
-            }
-            "--shm-path" => {
-                self.shm_path = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
-                return Ok(());
-            }
-            "--serve-socket" => {
-                self.serve_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
-                return Ok(());
-            }
-            "--prefetch-dyld-dir" => {
-                self.prefetch_dyld_dir = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
-                return Ok(());
-            }
-            "--a11y-socket" => {
-                self.a11y_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
-                return Ok(());
-            }
-            "--audio-socket" => {
-                self.audio_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
-                return Ok(());
-            }
-            "--webinspector-socket" => {
-                self.webinspector_socket = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
-                return Ok(());
-            }
+            "--display-socket"
+            | "--input-socket"
+            | "--shm-path"
+            | "--serve-socket"
+            | "--prefetch-dyld-dir"
+            | "--a11y-socket"
+            | "--audio-socket"
+            | "--webinspector-socket"
+            | "--mdns-socket"
+            | "--ffmpeg-bin" => return self.apply_path(args, idx, flag),
             "--audio-backend" => {
                 let raw = take_arg_val(args, idx, flag)?;
                 self.audio_backend = AudioBackendKind::parse(&raw)?;
-                return Ok(());
-            }
-            "--ffmpeg-bin" => {
-                self.ffmpeg_bin = Some(PathBuf::from(take_arg_val(args, idx, flag)?));
                 return Ok(());
             }
             "--http-listen" => {
@@ -335,6 +313,24 @@ impl ServeParseBuilder {
             "--codec" => opts.codec_preference = CodecPreference::parse(&val)?,
             "--state-dir" => opts.state_dir = Some(PathBuf::from(val)),
             other => return Err(format!("unknown option flag {other:?}")),
+        }
+        Ok(())
+    }
+
+    fn apply_path(&mut self, args: &[String], idx: &mut usize, flag: &str) -> Result<(), String> {
+        let path = PathBuf::from(take_arg_val(args, idx, flag)?);
+        match flag {
+            "--display-socket" => self.display_socket = Some(path),
+            "--input-socket" => self.input_socket = Some(path),
+            "--shm-path" => self.shm_path = Some(path),
+            "--serve-socket" => self.serve_socket = Some(path),
+            "--prefetch-dyld-dir" => self.prefetch_dyld_dir = Some(path),
+            "--a11y-socket" => self.a11y_socket = Some(path),
+            "--audio-socket" => self.audio_socket = Some(path),
+            "--webinspector-socket" => self.webinspector_socket = Some(path),
+            "--mdns-socket" => self.mdns_socket = Some(path),
+            "--ffmpeg-bin" => self.ffmpeg_bin = Some(path),
+            other => return Err(format!("unknown path flag {other:?}")),
         }
         Ok(())
     }
@@ -475,6 +471,7 @@ fn parse_serve_args_inner(
         a11y_socket: b.a11y_socket,
         audio_socket: b.audio_socket,
         webinspector_socket: b.webinspector_socket,
+        mdns_socket: b.mdns_socket,
         audio_backend: b.audio_backend,
         control,
     };
@@ -614,6 +611,32 @@ mod tests {
         assert_eq!(
             parse_serve_args(&args).unwrap().webinspector_socket,
             Some(PathBuf::from("/tmp/webinspector.sock"))
+        );
+    }
+
+    #[test]
+    fn mdns_socket_requires_an_absolute_distinct_path() {
+        let mut args = vecs(&[
+            "--display-socket",
+            "/tmp/d",
+            "--input-socket",
+            "/tmp/i",
+            "--serve-socket",
+            "/tmp/s",
+            "--webinspector-socket",
+            "/tmp/wi.sock",
+            "--mdns-socket",
+        ]);
+        assert!(parse_serve_args(&args).is_err());
+        for invalid in ["", "relative", "/tmp/i", "/tmp/wi.sock", "/tmp/frames.shm"] {
+            args.push(invalid.to_owned());
+            assert!(parse_serve_args(&args).is_err());
+            args.pop();
+        }
+        args.push("/tmp/mdns.sock".to_owned());
+        assert_eq!(
+            parse_serve_args(&args).unwrap().mdns_socket,
+            Some(PathBuf::from("/tmp/mdns.sock"))
         );
     }
 

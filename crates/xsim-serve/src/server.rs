@@ -66,6 +66,7 @@ impl ServeHandle {
         let a11y_listener = bind_optional_listener(config.a11y_socket.as_deref(), "a11y_socket")?;
         let webinspector_listener =
             bind_optional_listener(config.webinspector_socket.as_deref(), "webinspector_socket")?;
+        let mdns_listener = bind_optional_listener(config.mdns_socket.as_deref(), "mdns_socket")?;
         let http_addr = tcp_listener
             .as_ref()
             .and_then(|listener| listener.local_addr().ok());
@@ -109,6 +110,9 @@ impl ServeHandle {
             http_addr,
         };
         spawn_http_threads(tcp_listener, unix_http_listener, ctx, &mut threads);
+        threads.extend(
+            mdns_listener.map(|l| crate::mdns_bridge::spawn_mdns_bridge(l, Arc::clone(&shutdown))),
+        );
         threads.extend(spawn_prefetch_thread(config, prefetch, &shutdown));
 
         Ok(Self {
@@ -200,6 +204,9 @@ impl ServeHandle {
             fs::remove_file(audio_sock).ok();
         }
         if let Some(sock) = &self.config.webinspector_socket {
+            fs::remove_file(sock).ok();
+        }
+        if let Some(sock) = &self.config.mdns_socket {
             fs::remove_file(sock).ok();
         }
         if let Some(serve_sock) = &self.config.serve_socket {
@@ -334,6 +341,9 @@ fn wake_accept_loops(config: &ServeConfig, http_addr: Option<SocketAddr>) {
         drop(UnixStream::connect(audio_sock));
     }
     if let Some(sock) = &config.webinspector_socket {
+        drop(UnixStream::connect(sock));
+    }
+    if let Some(sock) = &config.mdns_socket {
         drop(UnixStream::connect(sock));
     }
     if let Some(serve_sock) = &config.serve_socket {

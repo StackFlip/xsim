@@ -244,6 +244,7 @@ fn http_routes_evaluate_record_and_sync_flag() {
         a11y_socket: None,
         audio_socket: None,
         webinspector_socket: None,
+        mdns_socket: None,
         audio_backend: AudioBackendKind::Null,
         control: Some(SimctlControlConfig {
             simctl_bin: PathBuf::from("/bin/true"),

@@ -913,10 +913,12 @@ def start_mdns_bridge(
     logs_dir: Path,
     timeout: float = 10.0,
 ) -> subprocess.Popen[bytes] | None:
+    sock_path = socket_dir / "mdns.sock"
+    if _readiness.mdns_socket_live(sock_path):
+        return None
     bridge_bin = Path(MDNS_BRIDGE_BIN_CONTAINER)
     if not bridge_bin.is_file():
         return None
-    sock_path = socket_dir / "mdns.sock"
     sock_path.unlink(missing_ok=True)
     log_path = logs_dir / "mdns-bridge.log"
     log_path.write_text("", encoding="utf-8")
@@ -1357,7 +1359,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if os.environ.get("XSIM_FRAME_TRACE") == "1"
             else None
         )
-        mdns_sock_darwin = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock" if mdns_proc is not None else None
+        mdns_ready = mdns_proc is not None or _readiness.mdns_socket_live(socket_dir / "mdns.sock")
+        mdns_sock_darwin = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock" if mdns_ready else None
         phases["mdns_link_ms"] = 0.0
 
         self_env = staged["self_env"]
@@ -1469,7 +1472,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "boot_start_monotonic_ms": round(t_start * 1000, 2),
                 "boot_profile": args.boot_profile,
                 "metal_enabled": metal_enabled,
-                "networking_l2": mdns_proc is not None,
+                "networking_l2": mdns_ready,
                 "icons_cache_owned": icons_cache_owned,
                 "accounts_updated": accounts_updated,
                 "host_tz": host_tz,

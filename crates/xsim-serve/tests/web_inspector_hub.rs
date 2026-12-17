@@ -201,6 +201,7 @@ fn start_inspector(tag: &str) -> (ServeHandle, SocketAddr, PathBuf) {
         a11y_socket: None,
         audio_socket: None,
         webinspector_socket: Some(wi_sock),
+        mdns_socket: None,
         audio_backend: AudioBackendKind::Null,
         control: None,
     };

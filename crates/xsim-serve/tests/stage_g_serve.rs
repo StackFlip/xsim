@@ -53,6 +53,7 @@ fn base_cfg(root: &Path, audio: bool) -> ServeConfig {
         a11y_socket: None,
         audio_socket: audio.then(|| root.join("audio.sock")),
         webinspector_socket: None,
+        mdns_socket: None,
         audio_backend: AudioBackendKind::Null,
         control: None,
     }

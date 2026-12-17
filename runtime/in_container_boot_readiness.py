@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import socket
 import struct
 import subprocess
 import sys
@@ -16,6 +17,25 @@ Ratios = tuple[float, float, int]
 ShmCache = dict[str, tuple[int, Ratios]]
 Sampler = Callable[[Path, ShmCache | None], Ratios | None]
 PR_SET_MEMORY_MERGE = 67
+
+
+def mdns_socket_live(sock_path: Path, timeout: float = 0.5) -> bool:
+    """Return True when an external bridge is actively listening on `sock_path`."""
+    try:
+        if not sock_path.is_socket():
+            return False
+    except OSError:
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(str(sock_path))
+    except OSError:
+        return False
+    else:
+        return True
+    finally:
+        sock.close()
 
 
 def _ksm_merge_any(process: Path) -> bool | None:

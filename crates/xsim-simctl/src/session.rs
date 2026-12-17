@@ -2478,6 +2478,8 @@ fn start_serve_daemon(
         socket_dir.join("audio.sock").display().to_string(),
         "--webinspector-socket".to_owned(),
         socket_dir.join("webinspector.sock").display().to_string(),
+        "--mdns-socket".to_owned(),
+        socket_dir.join("mdns.sock").display().to_string(),
         "--shm-path".to_owned(),
         socket_dir.join("frames.shm").display().to_string(),
         "--serve-socket".to_owned(),

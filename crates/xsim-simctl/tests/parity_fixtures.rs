@@ -327,6 +327,7 @@ fn captures_live_png_screenshot_from_xsim_serve() {
         a11y_socket: None,
         audio_socket: None,
         webinspector_socket: None,
+        mdns_socket: None,
         audio_backend: AudioBackendKind::Auto,
         control: None,
     };
