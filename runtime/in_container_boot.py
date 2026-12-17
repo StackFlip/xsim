@@ -56,6 +56,7 @@ MDNS_BRIDGE_BIN_CONTAINER = "/usr/local/libexec/xsim/networking/xsim_mdns_bridge
 NETWORKING_L2_SYMLINK_JOBS = (
     "com.apple.configd_sim",
     "com.apple.trustd",
+    "com.apple.securityd",
     "com.apple.distnoted.xpc.daemon",
 )
 
@@ -1299,11 +1300,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         mdns_fut = pool.submit(start_mdns_bridge, socket_dir, logs_dir)
         acct_fut = pool.submit(ensure_prefix_accounts, prefix)
         data_fut = pool.submit(ensure_device_data, data_dir)
+        # Initialize DPREFIX before touching prefix timezone directories.
+        accounts_updated = acct_fut.result()
         try:
             stage_timezone(prefix, host_tz)
         except OSError as exc:
             print(f"[xsim-boot] warning: staging timezone {host_tz!r} failed: {exc}", file=sys.stderr, flush=True)
-        accounts_updated = acct_fut.result()
         data_fut.result()
         migration_plist = data_dir / "Library/Preferences/com.apple.migration.plist"
         device_unmigrated = not migration_plist.is_file()

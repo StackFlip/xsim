@@ -1138,6 +1138,57 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertGreaterEqual(phases["deferred_jobs_ms"], 0)
             self.assertGreaterEqual(phases["deferred_done_ms"], phases["home_ready_ms"])
 
+    def test_stage_timezone_waits_for_prefix_accounts_initialization(self) -> None:
+        boot = in_container_boot
+        order: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "prepared-manifest.json").write_text("{}")
+            (root / "home-ready").touch()
+            (root / "device/data").mkdir(parents=True)
+            (root / "device/data/.xsim-owned").touch()
+            mounts = {key: tmp for key in vars(boot) if key.startswith("CONTAINER_") and key.endswith("_MOUNT")}
+            staged = {
+                "self_env": {f"SIMULATOR_MAINSCREEN_{key}": "1" for key in ("WIDTH", "HEIGHT", "SCALE")},
+                "sim_label": "test",
+                "data_darwin": "/data",
+                "session_darwin": "/session",
+                "overlay_darwin": "/overlay",
+                "deferred_jobs": [],
+            }
+
+            def record_accounts(_prefix: Path) -> list[str]:
+                time.sleep(0.05)
+                order.append("accounts")
+                return []
+
+            def record_timezone(_prefix: Path, _zone: str) -> None:
+                order.append("timezone")
+
+            ok = subprocess.CompletedProcess([], 0)
+            with (
+                mock.patch.dict(vars(boot), mounts),
+                mock.patch.object(in_container_boot_readiness, "enable_guest_ksm_if_requested", return_value={}),
+                mock.patch.object(in_container_boot_readiness, "sample_guest_ksm_inheritance", return_value={}),
+                mock.patch.object(boot, "_raise_nofile_soft_limit"),
+                mock.patch.object(boot, "start_mdns_bridge", return_value=None),
+                mock.patch.object(boot, "ensure_prefix_accounts", side_effect=record_accounts),
+                mock.patch.object(boot, "ensure_device_data"),
+                mock.patch.object(boot, "stage_timezone", side_effect=record_timezone),
+                mock.patch.object(boot, "_ensure_owned_uid_gid"),
+                mock.patch.object(boot, "stage_boot_configurations", return_value=staged),
+                mock.patch.object(boot, "wait_for_host_services_ready", return_value={}),
+                mock.patch.object(boot, "_install_stop_handlers") as handlers,
+                mock.patch.object(boot, "_sync_dserver_log"),
+                mock.patch.object(boot, "_sample_shm_ratios", return_value=(1, 1, 32)),
+                mock.patch.object(boot, "run_darling", return_value=ok),
+                mock.patch("sys.stderr", new_callable=StringIO),
+                mock.patch("sys.stdout", new_callable=StringIO),
+            ):
+                handlers.return_value.__enter__.return_value.return_value = True
+                self.assertEqual(boot.main([]), 0)
+            self.assertEqual(order, ["accounts", "timezone"])
+
     def test_deferred_timeout_defaults_to_finite_poll_budget(self) -> None:
         boot = in_container_boot
         for raw in (None, "", "NaN", "inf", "-2", "1e300", "0.25"):
@@ -1498,6 +1549,7 @@ int main(void) { return calls; }
             self.assertEqual(bp["Bootstrap"]["Child"]["OS_ACTIVITY_MODE"], "off")
             self.assertTrue((sess_fast / "config/jobs/com.apple.configd_sim.plist").is_symlink())
             self.assertTrue((sess_fast / "config/jobs/com.apple.trustd.plist").is_symlink())
+            self.assertTrue((sess_fast / "config/jobs/com.apple.securityd.plist").is_symlink())
             self.assertTrue((sess_fast / "config/jobs/com.apple.distnoted.xpc.daemon.plist").is_symlink())
             self.assertFalse((sess_fast / "config/jobs/com.apple.geod.plist").exists())
             self.assertTrue((sess_fast / "deferred-config/jobs/com.apple.tccd.plist").is_symlink())

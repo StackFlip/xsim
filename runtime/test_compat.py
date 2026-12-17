@@ -355,6 +355,7 @@ void* __bsd_syscall_table[600] = {
             "com.apple.FileCoordination",
             "com.apple.configd_sim",
             "com.apple.trustd",
+            "com.apple.securityd",
             "com.apple.distnoted.xpc.daemon",
         }
         expected_deferred = {
