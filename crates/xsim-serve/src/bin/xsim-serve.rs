@@ -18,8 +18,20 @@ fn write_line(mut stream: impl Write, text: &str) {
     reason = "serve daemon binary entry point reads process argv and environment"
 )]
 fn main() -> ExitCode {
-    let args = env::args().skip(1);
-    match xsim_serve::auth::ServeOptions::from_args_and_lookup(args, |key| env::var(key).ok()) {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if raw_args.as_slice() == ["--probe-nvenc"] {
+        return match xsim_serve::codec_ffi::nvenc::probe_nvenc_in_process() {
+            Ok(line) => {
+                write_line(io::stdout(), &line);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                write_line(io::stderr(), &format!("nvenc probe failed: {err}"));
+                ExitCode::from(1)
+            }
+        };
+    }
+    match xsim_serve::auth::ServeOptions::from_args_and_lookup(raw_args, |key| env::var(key).ok()) {
         Ok((cfg, opts)) => {
             match xsim_serve::server::run_foreground_with_options(
                 &cfg,

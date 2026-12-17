@@ -8,6 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -969,10 +970,92 @@ fn debug_logs_enabled(env_vars: &BTreeMap<String, String>) -> bool {
     env_vars.get("XSIM_DEBUG_LOGS").is_some_and(|v| v == "1")
 }
 
-/// Spawn a simulator daemon in its own process group so a supervisor killing
-/// the `simctl boot` process group on exit cannot take the daemon down.
-fn spawn_isolated_daemon(cmd: &mut Command) -> std::io::Result<Child> {
-    cmd.process_group(0).spawn()
+static SYSTEMD_SCOPE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Spawn a simulator daemon in a detached `systemd-run --user --scope` unit when healthy,
+/// falling back cleanly to `process_group(0)` when the systemd user bus is unavailable.
+fn spawn_isolated_daemon(
+    role: &str,
+    cmd: &mut Command,
+    stdin: Stdio,
+    stdout: Stdio,
+    stderr: Stdio,
+) -> std::io::Result<Child> {
+    let seq = SYSTEMD_SCOPE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = process::id();
+    let unit = format!("xsim-simctl-{role}-{pid}-{seq}");
+    let probe_unit = format!("xsim-simctl-probe-{pid}-{seq}");
+    if let Some(systemd_run) = resolve_healthy_systemd_run(cmd, &probe_unit) {
+        let mut wrapped = Command::new(systemd_run);
+        wrapped
+            .arg("--user")
+            .arg("--scope")
+            .arg("--quiet")
+            .arg(format!("--unit={unit}"))
+            .arg("--")
+            .arg(cmd.get_program())
+            .args(cmd.get_args());
+        copy_cmd_env_and_cwd(cmd, &mut wrapped);
+        return wrapped
+            .stdin(stdin)
+            .stdout(stdout)
+            .stderr(stderr)
+            .process_group(0)
+            .spawn();
+    }
+    cmd.stdin(stdin)
+        .stdout(stdout)
+        .stderr(stderr)
+        .process_group(0)
+        .spawn()
+}
+
+fn resolve_healthy_systemd_run(cmd: &Command, probe_unit: &str) -> Option<PathBuf> {
+    let bin = find_systemd_run_for_cmd(cmd)?;
+    let mut probe = Command::new(&bin);
+    probe
+        .arg("--user")
+        .arg("--scope")
+        .arg("--quiet")
+        .arg(format!("--unit={probe_unit}"))
+        .arg("--")
+        .arg("true");
+    copy_cmd_env_and_cwd(cmd, &mut probe);
+    probe
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let ok = bounded_output(&mut probe, Duration::from_millis(750))
+        .is_ok_and(|out| out.status.success());
+    ok.then_some(bin)
+}
+
+fn find_systemd_run_for_cmd(cmd: &Command) -> Option<PathBuf> {
+    for (key, val_opt) in cmd.get_envs() {
+        if key == "PATH" {
+            let path_os = val_opt?;
+            return std::env::split_paths(path_os)
+                .map(|dir| dir.join("systemd-run"))
+                .find(|p| p.is_file());
+        }
+    }
+    Some(PathBuf::from("systemd-run"))
+}
+
+fn copy_cmd_env_and_cwd(src: &Command, dst: &mut Command) {
+    for (k, v_opt) in src.get_envs() {
+        match v_opt {
+            Some(v) => {
+                dst.env(k, v);
+            }
+            None => {
+                dst.env_remove(k);
+            }
+        }
+    }
+    if let Some(dir) = src.get_current_dir() {
+        dst.current_dir(dir);
+    }
 }
 
 /// Default display refresh (120 Hz) in hundredths of Hz.
@@ -1219,19 +1302,21 @@ fn start_power_daemon(
     drop(fs::remove_file(&power_log));
     let owner = short_udid_slug(&container_name.replace("xsim-", ""));
     let power_sock = socket_dir.join("power.sock");
+    let mut cmd = Command::new(&power_bin);
+    cmd.args([
+        "--socket",
+        &power_sock.display().to_string(),
+        "--log",
+        &power_log.display().to_string(),
+        "--owner",
+        &owner,
+    ]);
     let mut child = spawn_isolated_daemon(
-        Command::new(&power_bin)
-            .args([
-                "--socket",
-                &power_sock.display().to_string(),
-                "--log",
-                &power_log.display().to_string(),
-                "--owner",
-                &owner,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null()),
+        "power",
+        &mut cmd,
+        Stdio::null(),
+        Stdio::null(),
+        Stdio::null(),
     )
     .map_err(|e| format!("spawn `{}` failed: {e}", power_bin.display()))?;
     let pid = child.id();
@@ -1977,10 +2062,7 @@ fn spawn_gpud_child(
         .try_clone()
         .map_err(|e| format!("clone gpud log fd failed: {e}"))?;
     let mut cmd = Command::new(gpud_bin);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(stdout_file)
-        .stderr(stderr_file);
+    cmd.args(args);
     configure_gpud_env(
         &mut cmd,
         backend,
@@ -1988,8 +2070,14 @@ fn spawn_gpud_child(
         detect_host_cpu_count().unwrap_or(1),
         env_vars,
     );
-    spawn_isolated_daemon(&mut cmd)
-        .map_err(|e| format!("spawn `{}` failed: {e}", gpud_bin.display()))
+    spawn_isolated_daemon(
+        "gpud",
+        &mut cmd,
+        Stdio::null(),
+        Stdio::from(stdout_file),
+        Stdio::from(stderr_file),
+    )
+    .map_err(|e| format!("spawn `{}` failed: {e}", gpud_bin.display()))
 }
 
 #[expect(
@@ -2383,17 +2471,17 @@ fn start_serve_daemon(
         engine.as_str().to_owned(),
     ];
     append_serve_options(&mut args, dyld_cache, env_vars);
+    let mut cmd = Command::new(&serve_bin);
+    cmd.args(&args).envs(serve_allocator_env(env_vars)).env(
+        "XSIM_REFRESH_CENTIHZ",
+        refresh_centihz_from_env(env_vars).to_string(),
+    );
     let mut child = spawn_isolated_daemon(
-        Command::new(&serve_bin)
-            .args(&args)
-            .envs(serve_allocator_env(env_vars))
-            .env(
-                "XSIM_REFRESH_CENTIHZ",
-                refresh_centihz_from_env(env_vars).to_string(),
-            )
-            .stdin(Stdio::null())
-            .stdout(serve_log)
-            .stderr(serve_err),
+        "serve",
+        &mut cmd,
+        Stdio::null(),
+        Stdio::from(serve_log),
+        Stdio::from(serve_err),
     )
     .map_err(|e| format!("spawn `{}` failed: {e}", serve_bin.display()))?;
     let pid = child.id();
@@ -2733,8 +2821,10 @@ pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), 
     remove_container_best_effort(&record.engine, &record.container_name);
 
     let serve_sock = record.socket_dir.join("serve.sock");
-    shutdown_http_best_effort(&serve_sock);
-    thread::sleep(Duration::from_millis(50));
+    if serve_sock.exists() {
+        shutdown_http_best_effort(&serve_sock);
+        thread::sleep(Duration::from_millis(50));
+    }
 
     for pid in [record.serve_pid, record.gpud_pid, record.power_pid]
         .into_iter()
@@ -4321,7 +4411,14 @@ mod tests {
             .spawn()
             .unwrap();
         let group = leader.id();
-        let mut daemon = spawn_isolated_daemon(Command::new("sleep").arg("30")).unwrap();
+        let mut daemon = spawn_isolated_daemon(
+            "test",
+            Command::new("sleep").arg("30"),
+            Stdio::inherit(),
+            Stdio::inherit(),
+            Stdio::inherit(),
+        )
+        .unwrap();
         let daemon_pid = daemon.id();
         assert_eq!(proc_pgrp(daemon_pid), daemon_pid);
         assert_ne!(proc_pgrp(daemon_pid), proc_pgrp(process::id()));
@@ -4344,6 +4441,57 @@ mod tests {
         );
         drop(daemon.kill());
         drop(daemon.wait());
+    }
+
+    #[test]
+    fn spawn_isolated_daemon_wraps_systemd_run_and_falls_back_when_bus_absent() {
+        let root = PathBuf::from(format!("/tmp/xsim-sd-{}", now_nanos()));
+        let bin = root.join("bin");
+        let log_file = root.join("systemd-run.args");
+        fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nexec \"$@\"\n",
+            log_file.display()
+        );
+        let sd_bin = bin.join("systemd-run");
+        fs::write(&sd_bin, script).unwrap();
+        fs::set_permissions(&sd_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let true_bin = bin.join("true");
+        fs::write(&true_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&true_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut ok_cmd = Command::new("/bin/sh");
+        ok_cmd.args(["-c", "echo wrapped-ok"]).env("PATH", &bin);
+        let child = spawn_isolated_daemon(
+            "daemon",
+            &mut ok_cmd,
+            Stdio::inherit(),
+            Stdio::inherit(),
+            Stdio::inherit(),
+        )
+        .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(
+            logged.contains("--user --scope --quiet --unit=xsim-simctl-daemon-"),
+            "{logged}"
+        );
+
+        // Without systemd-run on PATH (or healthy user bus), falls back cleanly to process_group(0).
+        let mut fallback_cmd = Command::new("/bin/sh");
+        fallback_cmd.args(["-c", "exit 0"]).env("PATH", "");
+        let mut fallback = spawn_isolated_daemon(
+            "daemon",
+            &mut fallback_cmd,
+            Stdio::inherit(),
+            Stdio::inherit(),
+            Stdio::inherit(),
+        )
+        .unwrap();
+        assert_eq!(proc_pgrp(fallback.id()), fallback.id());
+        assert!(fallback.wait().unwrap().success());
+        assert!(fs::remove_dir_all(&root).is_ok());
     }
 
     #[test]
@@ -4938,7 +5086,6 @@ mod tests {
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> thread::JoinHandle<()> {
         use std::os::unix::net::UnixListener;
-        use std::sync::atomic::Ordering;
         let listener = UnixListener::bind(sock_path).unwrap();
         listener.set_nonblocking(true).unwrap();
         thread::spawn(move || {

@@ -1,8 +1,31 @@
 //! Runtime `dlopen` `NVENC` (`libnvidia-encode.so.1` + `libcuda.so.1`) H.264 encoder bindings.
+//!
+//! # Crash-Isolation & ABI Safety
+//!
+//! Proprietary NVIDIA user-space drivers (`libcuda.so.1` / `libnvidia-encode.so.1`) can raise
+//! uncatchable `SIGSEGV`/`SIGABRT` during initialization, device/context creation, or encoder
+//! probing on hybrid Optimus GPUs, compute-only cards, containerized/headless setups, or
+//! mismatched user/kernel driver versions. Additionally, `NV_ENCODE_API_FUNCTION_LIST` varies in
+//! size across SDK headers (`>160` `u64` words) and hardcoded struct offsets are tied to NVENC
+//! 13.0 ABI (`NV_ENC_PRESET_CONFIG` v5 / `NV_ENC_CONFIG` v9 / `NV_ENC_INITIALIZE_PARAMS` v7).
+//!
+//! To prevent crashing `xsim-serve`:
+//! - Production callers gate the first `NVENC` initialization behind a bounded, isolated child
+//!   probe (`xsim-serve --probe-nvenc` or `xsim internal probe-nvenc`); signal death or error
+//!   is cached cleanly so `CodecPreference::Auto` falls back to `VA-API` / `OpenH264`.
+//! - `create_nvenc_fn_table` sizes the function table to `512` `u64` words (`4096` bytes) and
+//!   pins requested ABI structs to `13.0` while rejecting older `< 13.0` drivers cleanly.
+//! - `NvencH264Encoder::open_and_configure` / `Drop` keeps `initialized` false until I/O buffers
+//!   succeed, skips `EOS` flush when zero frames were encoded, and never calls NVENC teardown
+//!   entries when `CudaCtxGuard::enter` fails to push a valid `CUcontext`.
 
 use std::ffi::{c_int, c_uint, c_void};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use libloading::Library;
 
@@ -27,6 +50,12 @@ const NVENC_FALLBACK_FPS: u32 = 60;
 const MAX_H264_FPS: u32 = 240;
 const NVENC_MIN_WIDTH: u32 = 160;
 const NVENC_MIN_HEIGHT: u32 = 64;
+const NVENC_ABI_MAJOR: u32 = 13;
+const NVENC_ABI_MINOR: u32 = 0;
+const NVENC_FN_TABLE_WORDS: usize = 512;
+const MAX_BITSTREAM_BYTES: usize = 32 * 1024 * 1024;
+const NVENC_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const NVENC_PROBE_OK_PREFIX: &str = "XSIM_NVENC_PROBE_OK ";
 
 const NV_ENC_PARAMS_RC_CBR: u32 = 2;
 
@@ -147,12 +176,158 @@ unsafe impl Send for NvencRuntime {}
 unsafe impl Sync for NvencRuntime {}
 
 static NVENC_RUNTIME: OnceLock<Result<NvencRuntime, String>> = OnceLock::new();
+static NVENC_ISOLATED_PROBE: OnceLock<Result<(), String>> = OnceLock::new();
 
 fn nvenc_runtime() -> Result<&'static NvencRuntime, String> {
+    ensure_nvenc_probed_safely()?;
+    nvenc_runtime_unisolated()
+}
+
+fn nvenc_runtime_unisolated() -> Result<&'static NvencRuntime, String> {
     NVENC_RUNTIME
         .get_or_init(NvencRuntime::init)
         .as_ref()
         .map_err(Clone::clone)
+}
+
+fn ensure_nvenc_probed_safely() -> Result<(), String> {
+    NVENC_ISOLATED_PROBE
+        .get_or_init(run_isolated_probe_if_available)
+        .as_ref()
+        .map(drop)
+        .map_err(Clone::clone)
+}
+
+fn run_isolated_probe_if_available() -> Result<(), String> {
+    let Some((bin, args)) = find_nvenc_probe_target() else {
+        return Ok(());
+    };
+    let mut cmd = Command::new(&bin);
+    cmd.args(args);
+    run_nvenc_probe_command(&mut cmd, NVENC_PROBE_TIMEOUT)
+}
+
+fn find_nvenc_probe_target() -> Option<(PathBuf, &'static [&'static str])> {
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name == "xsim-serve" {
+        return Some((exe, &["--probe-nvenc"]));
+    }
+    if name == "xsim" {
+        return Some((exe, &["internal", "probe-nvenc"]));
+    }
+    for dir in [exe.parent(), exe.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+    {
+        let cand = dir.join("xsim-serve");
+        if cand.is_file() {
+            return Some((cand, &["--probe-nvenc"]));
+        }
+        let cli_cand = dir.join("xsim");
+        if cli_cand.is_file() {
+            return Some((cli_cand, &["internal", "probe-nvenc"]));
+        }
+    }
+    None
+}
+
+fn run_nvenc_probe_command(cmd: &mut Command, timeout: Duration) -> Result<(), String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn NVENC preflight probe failed: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(format!("NVENC preflight probe timed out after {timeout:?}"));
+            }
+            Err(err) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(format!("wait NVENC preflight probe failed: {err}"));
+            }
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("collect NVENC preflight probe output failed: {e}"))?;
+    classify_probe_output(&output)
+}
+
+fn classify_probe_output(output: &std::process::Output) -> Result<(), String> {
+    if let Some(sig) = output.status.signal() {
+        return Err(format!("NVENC preflight probe crashed with signal {sig}"));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let detail = stderr.trim();
+        let detail = if detail.is_empty() {
+            stdout.trim()
+        } else {
+            detail
+        };
+        return Err(format!(
+            "NVENC preflight probe failed (exit {:?}): {detail}",
+            output.status.code()
+        ));
+    }
+    if !stdout.trim_start().starts_with(NVENC_PROBE_OK_PREFIX) {
+        return Err("NVENC preflight probe returned unexpected output".to_owned());
+    }
+    Ok(())
+}
+
+/// Execute an unisolated in-process `NVENC` probe (`init` -> `open` -> `encode` -> `teardown`).
+///
+/// Intended exclusively for isolated child preflight commands (`xsim-serve --probe-nvenc` or
+/// `xsim internal probe-nvenc`) so driver faults or `SIGSEGV`s cannot crash `xsim-serve`.
+///
+/// # Errors
+/// Returns an error string when `libcuda`/`libnvidia-encode` or `NVENC` session setup fails.
+pub fn probe_nvenc_in_process() -> Result<String, String> {
+    let zero_core = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: Setting RLIMIT_CORE=0 in this disposable probe child avoids systemd-coredump stalls on GPU driver faults.
+    unsafe {
+        let _rc = libc::setrlimit(libc::RLIMIT_CORE, &raw const zero_core);
+    }
+    let runtime = nvenc_runtime_unisolated()?;
+    let mut enc = NvencH264Encoder::open_with_runtime(
+        runtime,
+        NVENC_MIN_WIDTH.max(320),
+        NVENC_MIN_HEIGHT.max(256),
+        NVENC_FALLBACK_FPS,
+    )?;
+    let frame = RawFrame {
+        seq: 1,
+        width: enc.width,
+        height: enc.height,
+        bytes_per_row: enc.width * 4,
+        pixel_format: crate::ingest::XSIM_FRAME_BGRA,
+        transport: crate::frame_store::FrameTransport::Inline,
+        received_at: Instant::now(),
+        pixels: std::sync::Arc::from(vec![0_u8; (enc.width as usize) * (enc.height as usize) * 4]),
+    };
+    let annexb = enc.encode_frame(&frame, true)?;
+    let bytes = annexb.len();
+    drop(enc);
+    Ok(format!(
+        "{NVENC_PROBE_OK_PREFIX}api={}.{} bytes={bytes}",
+        runtime.api_maj, runtime.api_min
+    ))
 }
 
 impl NvencRuntime {
@@ -286,12 +461,21 @@ impl NvencH264Encoder {
     }
 
     fn open_at_fps(width: u32, height: u32, fps: u32) -> Result<Self, String> {
+        let runtime = nvenc_runtime()?;
+        Self::open_with_runtime(runtime, width, height, fps)
+    }
+
+    fn open_with_runtime(
+        runtime: &'static NvencRuntime,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<Self, String> {
         if width < NVENC_MIN_WIDTH || height < NVENC_MIN_HEIGHT {
             return Err(format!(
                 "NVENC minimum resolution is {NVENC_MIN_WIDTH}x{NVENC_MIN_HEIGHT}, got {width}x{height}"
             ));
         }
-        let runtime = nvenc_runtime()?;
         let mut inst = Self {
             runtime,
             cu_ctx: ptr::null_mut(),
@@ -316,7 +500,10 @@ impl NvencH264Encoder {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.cu_ctx = self.runtime.create_floating_ctx()?;
-        let _ctx = CudaCtxGuard::enter(self.runtime, self.cu_ctx);
+        let ctx_guard = CudaCtxGuard::enter(self.runtime, self.cu_ctx);
+        if !ctx_guard.pushed {
+            return Err("cuCtxPushCurrent_v2 failed for new floating CUDA context".to_owned());
+        }
         self.encoder = open_nvenc_session(
             &self.runtime.fn_table,
             self.cu_ctx,
@@ -327,8 +514,9 @@ impl NvencH264Encoder {
         let plan = RateControlPlan::for_stream(self.width, self.height, self.fps);
         apply_low_latency_config(&mut preset_cfg, &plan)?;
         self.init_encoder(&preset_cfg, preset_guid)?;
+        self.allocate_io_buffers()?;
         self.initialized = true;
-        self.allocate_io_buffers()
+        Ok(())
     }
 
     /// Fetch the driver's low-latency `NV_ENC_PRESET_CONFIG` for the selected H.264 preset.
@@ -541,6 +729,10 @@ impl NvencH264Encoder {
         let ptr_addr = usize::try_from(read_u64_le(&lb, 56)?).unwrap_or(0);
         let bytes = if ptr_addr == 0 || size == 0 {
             Err("NVENC locked bitstream is empty".to_owned())
+        } else if size > MAX_BITSTREAM_BYTES {
+            Err(format!(
+                "NVENC locked bitstream size {size} exceeds {MAX_BITSTREAM_BYTES}"
+            ))
         } else {
             let p: *const u8 = ptr::with_exposed_provenance(ptr_addr);
             // SAFETY: `NvEncLockBitstream` keeps `bitstreamBufferPtr` valid until unlock.
@@ -586,42 +778,57 @@ impl Drop for NvencH264Encoder {
             .session_lock
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let has_ctx = !self.cu_ctx.is_null();
         {
-            let _ctx = CudaCtxGuard::enter(self.runtime, self.cu_ctx);
-            self.flush_eos();
-            if !self.input_buf.is_null()
-                && let Ok(f) =
-                    table_fn::<NvEncHandleParamFn>(&self.runtime.fn_table, FN_DESTROY_INPUT_BUF)
-            {
-                // SAFETY: Destroy NVENC input buffer before encoder teardown.
-                unsafe {
-                    let _rc = f(self.encoder, self.input_buf);
-                }
-            }
-            if !self.bs_buf.is_null()
-                && let Ok(f) =
-                    table_fn::<NvEncHandleParamFn>(&self.runtime.fn_table, FN_DESTROY_BS_BUF)
-            {
-                // SAFETY: Destroy NVENC bitstream buffer before encoder teardown.
-                unsafe {
-                    let _rc = f(self.encoder, self.bs_buf);
-                }
-            }
-            if !self.encoder.is_null()
-                && let Ok(f) =
-                    table_fn::<NvEncDestroyFn>(&self.runtime.fn_table, FN_DESTROY_ENCODER)
-            {
-                // SAFETY: Destroy NVENC encoder handle before tearing down its per-session `CUcontext`.
-                unsafe {
-                    let _rc = f(self.encoder);
-                }
+            let ctx_guard = CudaCtxGuard::enter(self.runtime, self.cu_ctx);
+            if !has_ctx || ctx_guard.pushed {
+                self.destroy_nvenc_resources();
             }
         }
-        if !self.cu_ctx.is_null() {
-            // SAFETY: `self.cu_ctx` is owned exclusively by this encoder and its session was destroyed above.
+        if has_ctx {
+            // SAFETY: `self.cu_ctx` is owned exclusively by this encoder.
             unsafe {
                 let _rc = (self.runtime.cu_ctx_destroy)(self.cu_ctx);
             }
+            self.cu_ctx = ptr::null_mut();
+        }
+    }
+}
+
+impl NvencH264Encoder {
+    fn destroy_nvenc_resources(&mut self) {
+        if self.initialized && self.frame_idx > 0 {
+            self.flush_eos();
+        }
+        if !self.input_buf.is_null()
+            && !self.encoder.is_null()
+            && let Ok(f) =
+                table_fn::<NvEncHandleParamFn>(&self.runtime.fn_table, FN_DESTROY_INPUT_BUF)
+        {
+            // SAFETY: Destroy NVENC input buffer before encoder teardown.
+            unsafe {
+                let _rc = f(self.encoder, self.input_buf);
+            }
+            self.input_buf = ptr::null_mut();
+        }
+        if !self.bs_buf.is_null()
+            && !self.encoder.is_null()
+            && let Ok(f) = table_fn::<NvEncHandleParamFn>(&self.runtime.fn_table, FN_DESTROY_BS_BUF)
+        {
+            // SAFETY: Destroy NVENC bitstream buffer before encoder teardown.
+            unsafe {
+                let _rc = f(self.encoder, self.bs_buf);
+            }
+            self.bs_buf = ptr::null_mut();
+        }
+        if !self.encoder.is_null()
+            && let Ok(f) = table_fn::<NvEncDestroyFn>(&self.runtime.fn_table, FN_DESTROY_ENCODER)
+        {
+            // SAFETY: Destroy NVENC encoder handle before tearing down its per-session `CUcontext`.
+            unsafe {
+                let _rc = f(self.encoder);
+            }
+            self.encoder = ptr::null_mut();
         }
     }
 }
@@ -691,9 +898,12 @@ fn copy_pixels_into_nvenc(
     if dst_pitch < row_bytes {
         return Err(format!("NVENC pitch {dst_pitch} < row {row_bytes}"));
     }
+    let dst_len = dst_pitch
+        .checked_mul(h)
+        .ok_or_else(|| "NVENC surface byte size overflow".to_owned())?;
     let dst_base: *mut u8 = ptr::with_exposed_provenance_mut(data_addr);
     // SAFETY: `NvEncLockInputBuffer` grants write access to `dst_pitch * h` bytes.
-    let dst = unsafe { std::slice::from_raw_parts_mut(dst_base, dst_pitch.saturating_mul(h)) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst_base, dst_len) };
     let swizzle_rgba = frame.pixel_format == XSIM_FRAME_RGBA;
     for y in 0..h {
         let s_off = y.saturating_mul(src_stride);
@@ -779,10 +989,17 @@ fn create_nvenc_fn_table(nvenc_lib: &Library) -> Result<(u32, u32, Vec<u64>), St
             "NvEncodeAPIGetMaxSupportedVersion failed ({rc_ver})"
         ));
     }
-    let api_maj = max_v >> 4;
-    let api_min = max_v & 0xf;
+    let max_maj = max_v >> 4;
+    let max_min = max_v & 0xf;
+    if max_maj < NVENC_ABI_MAJOR {
+        return Err(format!(
+            "NVENC driver API {max_maj}.{max_min} is older than required {NVENC_ABI_MAJOR}.{NVENC_ABI_MINOR}"
+        ));
+    }
+    let api_maj = NVENC_ABI_MAJOR;
+    let api_min = NVENC_ABI_MINOR;
     let list_ver = api_maj | (api_min << 24) | (2 << 16) | (0x7 << 28);
-    let mut table = vec![0_u64; 160];
+    let mut table = vec![0_u64; NVENC_FN_TABLE_WORDS];
     if let Some(head) = table.first_mut() {
         *head = u64::from(list_ver);
     }
@@ -934,9 +1151,7 @@ pub(crate) fn test_nvenc_guard() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::process::{Command, Stdio};
     use std::sync::Arc;
-    use std::time::Instant;
 
     use super::*;
     use crate::frame_store::FrameTransport;
@@ -1236,5 +1451,27 @@ mod tests {
             .map(|h| h.join().expect("parallel nvenc session panicked"))
             .collect();
         drop(finished);
+    }
+
+    #[test]
+    fn isolated_probe_rejects_segfault_nonzero_timeout_and_missing_marker() {
+        let mut segv = Command::new("sh");
+        segv.args(["-c", "ulimit -c 0; kill -SEGV $$"]);
+        let segv_err = run_nvenc_probe_command(&mut segv, Duration::from_secs(2)).unwrap_err();
+        assert!(segv_err.contains("signal"), "{segv_err}");
+
+        let mut bad_out = Command::new("sh");
+        bad_out.args(["-c", "echo unrelated"]);
+        let out_err = run_nvenc_probe_command(&mut bad_out, Duration::from_secs(2)).unwrap_err();
+        assert!(out_err.contains("unexpected output"), "{out_err}");
+
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 2"]);
+        let slow_err = run_nvenc_probe_command(&mut slow, Duration::from_millis(40)).unwrap_err();
+        assert!(slow_err.contains("timed out"), "{slow_err}");
+
+        let mut ok = Command::new("sh");
+        ok.args(["-c", "echo 'XSIM_NVENC_PROBE_OK api=13.0 bytes=128'"]);
+        assert!(run_nvenc_probe_command(&mut ok, Duration::from_secs(2)).is_ok());
     }
 }

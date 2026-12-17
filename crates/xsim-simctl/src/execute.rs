@@ -104,12 +104,17 @@ fn reconcile_session(
     match inspect_session_state(&record) {
         state @ (SessionState::Booted | SessionState::Standby) => Ok((Some(record), state)),
         SessionState::Dead => {
-            drop(fs::remove_file(
-                device_layout(paths, &record.udid).session_json,
-            ));
+            cleanup_dead_session(paths, &record);
             Ok((None, SessionState::Dead))
         }
     }
+}
+
+fn cleanup_dead_session(paths: &XsimPaths, record: &SessionRecord) {
+    drop(shutdown_device(paths, record));
+    drop(fs::remove_file(
+        device_layout(paths, &record.udid).session_json,
+    ));
 }
 
 fn reconcile_sessions(paths: &XsimPaths, set: DeviceSet) -> Result<DeviceSessionSet, String> {
@@ -842,9 +847,7 @@ fn try_fast_boot_from_standby(ctx: &SimctlContext, selector: &str) -> Option<Sim
             format!("Unable to boot device in current state: Booted ({udid})"),
         )),
         SessionState::Dead => {
-            drop(fs::remove_file(
-                device_layout(&ctx.paths, &udid).session_json,
-            ));
+            cleanup_dead_session(&ctx.paths, &rec);
             None
         }
     }
@@ -3831,5 +3834,67 @@ mod prewarm_settle_tests {
             "FBS openURL com.apple.mobilesafari timed out"
         ));
         assert!(!transient_openurl_failure("invalid URL scheme"));
+    }
+
+    #[test]
+    fn reconcile_session_stops_and_removes_orphan_container_before_deleting_session_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-reconcile-orphan-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let paths = XsimPaths {
+            apple_store: root.join("apple"),
+            runtimes_dir: root.join("runtimes"),
+            state_dir: root.join("state"),
+        };
+        let udid = "DEADDEAD-DEAD-4DEAD-8DEAD-DEADDEADDEAD";
+        let layout = device_layout(&paths, udid);
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        let sock_dir = layout.session_dir.join("sockets");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let engine_log = root.join("engine.calls");
+        let mock_engine = root.join("mock-podman");
+        fs::write(
+            &mock_engine,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 0\n",
+                engine_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_engine, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rec = SessionRecord {
+            udid: udid.to_owned(),
+            engine: mock_engine.display().to_string(),
+            container_name: "xsim-orphan-ct".to_owned(),
+            gpud_pid: None,
+            serve_pid: None,
+            serve_starttime: None,
+            power_pid: None,
+            container_pid: None,
+            container_starttime: None,
+            cgroup_freeze_path: None,
+            standby: false,
+            socket_dir: sock_dir,
+            session_dir: layout.session_dir.clone(),
+        };
+        crate::store::save_session_record(&paths, &rec).unwrap();
+        assert!(layout.session_json.is_file());
+
+        let (live, sess_state) = reconcile_session(&paths, udid).unwrap();
+        assert!(live.is_none());
+        assert_eq!(sess_state, SessionState::Dead);
+        assert!(!layout.session_json.exists());
+        let calls = fs::read_to_string(&engine_log).unwrap();
+        assert!(calls.contains("stop -t 3 xsim-orphan-ct"), "{calls}");
+        assert!(calls.contains("rm -f xsim-orphan-ct"), "{calls}");
+        drop(fs::remove_dir_all(&root));
     }
 }

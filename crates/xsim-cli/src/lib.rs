@@ -630,11 +630,30 @@ fn handle_internal(
     let usage = |msg: &str| CliOutcome {
         exit_code: EXIT_USAGE,
         stdout: String::new(),
-        stderr: format!("{msg}\nusage: xsim internal frontmost <udid>\n"),
+        stderr: format!(
+            "{msg}\nusage: xsim internal frontmost <udid> | xsim internal probe-nvenc\n"
+        ),
     };
     let Some((verb, rest)) = args.split_first() else {
         return usage("xsim internal: missing subcommand");
     };
+    if verb == "probe-nvenc" {
+        if !rest.is_empty() {
+            return usage("xsim internal probe-nvenc: unexpected extra arguments");
+        }
+        return match xsim_serve::codec_ffi::nvenc::probe_nvenc_in_process() {
+            Ok(line) => CliOutcome {
+                exit_code: 0,
+                stdout: format!("{line}\n"),
+                stderr: String::new(),
+            },
+            Err(err) => CliOutcome {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("nvenc probe failed: {err}\n"),
+            },
+        };
+    }
     if verb != "frontmost" {
         return usage(&format!("xsim internal: unknown subcommand `{verb}`"));
     }
