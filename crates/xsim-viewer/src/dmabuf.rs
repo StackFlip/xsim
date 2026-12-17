@@ -537,9 +537,11 @@ mod tests {
         unsafe { (*cmsg).cmsg_len = base + size_of_val(&fds) };
         let kept = extract_cmsg_fd(&msg).unwrap();
         assert_eq!(kept.as_raw_fd(), fds[0]);
-        closed.set_nonblocking(true).unwrap();
+        let timeout = Some(Duration::from_millis(500));
+        closed.set_read_timeout(timeout).unwrap();
         assert_eq!(closed.read(&mut [0]).unwrap(), 0);
         drop(kept);
+        peer.set_read_timeout(timeout).unwrap();
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     }
 

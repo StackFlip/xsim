@@ -427,4 +427,17 @@ fn mac_ref_parity_runner_passes_against_built_xsim_binary() {
             .and_then(Value::as_u64)
             .is_some_and(|n| n >= 9)
     );
+    let checks = parsed
+        .get("checks")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    assert!(
+        checks.iter().any(|c| {
+            c.get("name").and_then(Value::as_str) == Some("sdk_framework_matrix_288")
+                && c.get("detail")
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| d.contains("sdk-disk=skipped"))
+        }),
+        "offline parity run must skip host ~/.swiftpm scan: {stdout}"
+    );
 }

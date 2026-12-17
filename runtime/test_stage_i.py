@@ -33,11 +33,33 @@ class StageIMacRefParityTests(unittest.TestCase):
             self.assertIn(shipping[slug]["license"], ("MIT", "Apache-2.0"))
 
     def test_sdk_framework_matrix_covers_all_288_and_matches_corpus(self) -> None:
-        outcome = mac_ref_parity.validate_sdk_framework_matrix(
-            sdk_frameworks_dir=mac_ref_parity._default_sdk_frameworks_dir(),
+        self.assertIsNone(
+            mac_ref_parity._resolve_live_sdk_frameworks_dir(
+                explicit_dir=None,
+                live_sdk=True,
+                offline=True,
+            )
         )
+        outcome = mac_ref_parity.validate_sdk_framework_matrix(sdk_frameworks_dir=None)
         self.assertTrue(outcome.passed)
         self.assertIn("frameworks=288", outcome.detail)
+        self.assertIn("sdk-disk=skipped", outcome.detail)
+
+        # Positive & negative synthetic fixture tests for SDK disk scan branch.
+        with tempfile.TemporaryDirectory() as td:
+            synth_dir = Path(td) / "Frameworks"
+            synth_dir.mkdir()
+            matrix_path = REPO_ROOT / "crates/xsim-simctl/fixtures/sdk_framework_matrix.json"
+            matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+            for row in matrix["frameworks"]:
+                (synth_dir / f"{row['framework']}.framework").mkdir()
+            disk_outcome = mac_ref_parity.validate_sdk_framework_matrix(sdk_frameworks_dir=synth_dir)
+            self.assertTrue(disk_outcome.passed)
+            self.assertIn("sdk-disk=288-exact", disk_outcome.detail)
+
+            (synth_dir / "RogueUnexpected.framework").mkdir()
+            with self.assertRaises(mac_ref_parity.ParityFailureError):
+                mac_ref_parity.validate_sdk_framework_matrix(sdk_frameworks_dir=synth_dir)
 
         # Negative test: drifting manifest framework rejects cleanly.
         with tempfile.TemporaryDirectory() as td:
@@ -51,13 +73,15 @@ class StageIMacRefParityTests(unittest.TestCase):
     def test_stage_i_contracts_and_manifest_only_report(self) -> None:
         report = mac_ref_parity.run_parity_suite(
             xsim_bin=None,
-            sdk_frameworks_dir=mac_ref_parity._default_sdk_frameworks_dir(),
+            sdk_frameworks_dir=None,
             mac_ssh=None,
             manifest_only=True,
         )
         self.assertEqual(report["schema"], "xsim-mac-ref-parity-v1")
         self.assertEqual(report["failed"], 0)
         self.assertGreaterEqual(report["passed"], 3)
+        matrix_check = next(c for c in report["checks"] if c["name"] == "sdk_framework_matrix_288")
+        self.assertIn("sdk-disk=skipped", matrix_check["detail"])
 
     def test_mocked_ssh_differential_parity_detects_match_and_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:

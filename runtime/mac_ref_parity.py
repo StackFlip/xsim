@@ -81,13 +81,33 @@ def _default_xsim_bin() -> Path | None:
     return None
 
 
-def _default_sdk_frameworks_dir() -> Path | None:
+def _default_sdk_frameworks_dir(*, allow_host_probe: bool = False) -> Path | None:
+    """Resolve optional SDK Frameworks dir only from explicit env override or opt-in host probe."""
+    env_dir = os.environ.get("XSIM_LIVE_SDK_FRAMEWORKS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if not allow_host_probe:
+        return None
     candidate = (
         Path.home()
         / ".swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms"
         / "iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk/System/Library/Frameworks"
     )
     return candidate if candidate.is_dir() else None
+
+
+def _resolve_live_sdk_frameworks_dir(
+    *,
+    explicit_dir: Path | None,
+    live_sdk: bool,
+    offline: bool,
+) -> Path | None:
+    """Select SDK frameworks directory without probing host ~/.swiftpm in default/offline runs."""
+    if explicit_dir is not None:
+        return explicit_dir
+    if offline:
+        return None
+    return _default_sdk_frameworks_dir(allow_host_probe=live_sdk)
 
 
 def _assert(cond: bool, msg: str) -> None:
@@ -191,7 +211,8 @@ def validate_sdk_framework_matrix(
     _assert(matrix.get("corpus_covered_count") == covered_count, "corpus_covered_count mismatch")
 
     sdk_note = "sdk-disk=skipped"
-    if sdk_frameworks_dir is not None and sdk_frameworks_dir.is_dir():
+    if sdk_frameworks_dir is not None:
+        _assert(sdk_frameworks_dir.is_dir(), f"SDK frameworks dir not found: {sdk_frameworks_dir}")
         on_disk = {p.name[: -len(".framework")] for p in sdk_frameworks_dir.iterdir() if p.name.endswith(".framework")}
         _assert(on_disk == seen, f"SDK disk delta missing={sorted(on_disk - seen)} extra={sorted(seen - on_disk)}")
         sdk_note = f"sdk-disk={len(on_disk)}-exact"
@@ -719,13 +740,22 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional iPhoneSimulator.sdk Frameworks dir to diff against matrix",
     )
+    parser.add_argument(
+        "--live-sdk",
+        action="store_true",
+        help="Opt in to scanning host ~/.swiftpm Darwin SDK frameworks dir against the 288-framework matrix",
+    )
     parser.add_argument("--out", type=Path, default=None, help="Optional output JSON report path")
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
-    sdk_dir = args.sdk_frameworks_dir or _default_sdk_frameworks_dir()
+    sdk_dir = _resolve_live_sdk_frameworks_dir(
+        explicit_dir=args.sdk_frameworks_dir,
+        live_sdk=bool(args.live_sdk),
+        offline=bool(args.offline),
+    )
     report = run_parity_suite(
         xsim_bin=args.xsim_bin,
         sdk_frameworks_dir=sdk_dir,
