@@ -923,7 +923,12 @@ fn cleanup_staged(paths: &[PathBuf]) {
     }
 }
 
-pub(crate) fn exec_log(ctx: &SimctlContext, selector: &str, action: &LogAction) -> SimctlOutcome {
+pub(crate) fn exec_log(
+    ctx: &SimctlContext,
+    selector: &str,
+    action: &LogAction,
+    stream_stdio: bool,
+) -> SimctlOutcome {
     let (dev, _maybe_rec, _state, _runtimes) = match resolve_device_and_session(ctx, selector) {
         Ok(tuple) => tuple,
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
@@ -950,7 +955,17 @@ pub(crate) fn exec_log(ctx: &SimctlContext, selector: &str, action: &LogAction) 
         }
         LogAction::Stream { timeout_secs, .. } => {
             let dur = Duration::from_secs(timeout_secs.unwrap_or(LOG_STREAM_DEFAULT_SECS));
-            tail_matching_log_lines(&dirs, &filter, dur)
+            if stream_stdio {
+                tail_matching_log_lines_with_sink(&dirs, &filter, dur, &mut |chunk| {
+                    use std::io::Write as _;
+                    let mut out = std::io::stdout().lock();
+                    drop(out.write_all(chunk.as_bytes()));
+                    drop(out.flush());
+                });
+                String::new()
+            } else {
+                tail_matching_log_lines(&dirs, &filter, dur)
+            }
         }
     };
     SimctlOutcome::ok_text(text)
@@ -1183,9 +1198,22 @@ fn tail_matching_log_lines(
     filter: &Predicate,
     duration: Duration,
 ) -> String {
+    let mut out = String::new();
+    tail_matching_log_lines_with_sink(dirs, filter, duration, &mut |chunk| {
+        out.push_str(chunk);
+    });
+    out
+}
+
+fn tail_matching_log_lines_with_sink(
+    dirs: &[(PathBuf, usize)],
+    filter: &Predicate,
+    duration: Duration,
+    on_chunk: &mut dyn FnMut(&str),
+) {
     let started = Instant::now();
     let mut offsets = BTreeMap::new();
-    let mut out = String::new();
+    let mut emitted_bytes = 0usize;
     let mut changed = false;
     for path in gather_log_files(dirs) {
         if let Ok(meta) = fs::symlink_metadata(&path)
@@ -1202,18 +1230,26 @@ fn tail_matching_log_lines(
     }
     while started.elapsed() < duration {
         for path in gather_log_files(dirs) {
-            match append_matching_tail(&path, &mut offsets, filter, &mut out) {
+            let mut chunk = String::new();
+            let res = append_matching_tail(&path, &mut offsets, filter, emitted_bytes, &mut chunk);
+            if !chunk.is_empty() {
+                emitted_bytes = emitted_bytes.saturating_add(chunk.len());
+                on_chunk(&chunk);
+            }
+            match res {
                 TailUpdate::Idle => {}
                 TailUpdate::Changed => changed = true,
-                TailUpdate::Full => return out,
+                TailUpdate::Full => return,
             }
         }
         thread::sleep(Duration::from_millis(100));
     }
     if !changed {
-        return collect_matching_log_lines(dirs, filter, 50);
+        let fallback = collect_matching_log_lines(dirs, filter, 50);
+        if !fallback.is_empty() {
+            on_chunk(&fallback);
+        }
     }
-    out
 }
 
 enum TailUpdate {
@@ -1226,6 +1262,7 @@ fn append_matching_tail(
     path: &Path,
     offsets: &mut BTreeMap<PathBuf, LogOffset>,
     filter: &Predicate,
+    emitted_bytes: usize,
     out: &mut String,
 ) -> TailUpdate {
     let Ok(file) = fs::File::open(path) else {
@@ -1250,7 +1287,8 @@ fn append_matching_tail(
     let label = log_label(path);
     for line in String::from_utf8_lossy(&bytes).lines() {
         if filter.matches(line) {
-            if label.len() + line.len() + 4 > MAX_LOG_STREAM_OUTPUT_BYTES - out.len() {
+            let used = emitted_bytes.saturating_add(out.len());
+            if label.len() + line.len() + 4 > MAX_LOG_STREAM_OUTPUT_BYTES.saturating_sub(used) {
                 return TailUpdate::Full;
             }
             out.push('[');
@@ -1282,7 +1320,7 @@ mod tests {
         let mut out = "x".repeat(MAX_LOG_STREAM_OUTPUT_BYTES - "[a] ok\n".len());
         fs::write(&path, b"ok\nextra\n").unwrap();
         let filter = Predicate::Plain(String::new());
-        let update = append_matching_tail(&path, &mut offsets, &filter, &mut out);
+        let update = append_matching_tail(&path, &mut offsets, &filter, 0, &mut out);
         assert!(matches!(update, TailUpdate::Full));
         assert_eq!(out.len(), MAX_LOG_STREAM_OUTPUT_BYTES);
         assert!(out.ends_with("[a] ok\n"));
@@ -1614,5 +1652,41 @@ mod tests {
         );
         assert_eq!(dark_outcome, OrientationSettleOutcome::Settled);
         assert_eq!(sleeps, 17);
+    }
+
+    #[test]
+    fn tail_matching_log_lines_streams_increments_before_timeout() {
+        use std::io::Write as _;
+
+        let uuid = crate::store::generate_uuid_v4_upper().unwrap();
+        let root = PathBuf::from(format!("/tmp/xsim-tail-{uuid}"));
+        fs::create_dir_all(&root).unwrap();
+        let log_file = root.join("daemon.log");
+        fs::write(&log_file, "initial-ignored\n").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            let mut fh = fs::OpenOptions::new().append(true).open(log_file).unwrap();
+            writeln!(fh, "hello-stream").unwrap();
+            drop(fh.flush());
+        });
+
+        let dirs = [(root.clone(), 0)];
+        let filter = Predicate::parse(Some("hello")).unwrap();
+        let started = Instant::now();
+        tail_matching_log_lines_with_sink(
+            &dirs,
+            &filter,
+            Duration::from_millis(600),
+            &mut |chunk| {
+                drop(tx.send((started.elapsed(), chunk.to_owned())));
+            },
+        );
+        writer.join().unwrap();
+        let (elapsed, received) = rx.recv_timeout(Duration::from_millis(100)).unwrap();
+        assert!(elapsed < Duration::from_millis(500), "elapsed={elapsed:?}");
+        assert!(received.contains("hello-stream"), "{received:?}");
+        assert!(fs::remove_dir_all(&root).is_ok());
     }
 }

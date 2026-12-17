@@ -1,12 +1,15 @@
 //! Host distro onboarding, OCI engine probing, and `/proc/self/mountinfo` filesystem detection.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
-use crate::EngineProbe;
+use crate::{ContainerEngine, EngineProbe};
 
 /// Supported Linux distribution families for OCI engine installation guidance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,23 +159,144 @@ pub fn detect_host_distro() -> DistroFamily {
 /// Probe locally available upstream OCI engines (`podman --version` and `docker info`).
 #[must_use]
 pub fn probe_host_engines() -> EngineProbe {
-    let podman_available = Command::new("podman")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|st| st.success());
-    let docker_daemon_reachable = Command::new("docker")
-        .arg("info")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|st| st.success());
+    probe_host_engines_with_env(&BTreeMap::new())
+}
+
+/// Probe locally available upstream OCI engines using caller-supplied environment overrides.
+#[must_use]
+pub fn probe_host_engines_with_env(env_vars: &BTreeMap<String, String>) -> EngineProbe {
+    let podman_available = probe_engine_command(ContainerEngine::Podman, "--version", env_vars);
+    let docker_daemon_reachable = probe_engine_command(ContainerEngine::Docker, "info", env_vars);
     EngineProbe {
         podman_available,
         docker_daemon_reachable,
+    }
+}
+
+fn probe_engine_command(
+    engine: ContainerEngine,
+    subcommand: &str,
+    env_vars: &BTreeMap<String, String>,
+) -> bool {
+    let prog = resolve_engine_prog(engine, env_vars);
+    let mut cmd = Command::new(prog);
+    cmd.arg(subcommand)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    apply_env_map(&mut cmd, env_vars);
+    cmd.status().is_ok_and(|st| st.success())
+}
+
+/// Check whether `image_ref` is already present in `engine`'s local store.
+///
+/// # Errors
+/// Returns an error if executing the engine CLI fails (`NotFound` / permission error).
+pub fn check_oci_image_present(
+    engine: ContainerEngine,
+    image_ref: &str,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<bool, String> {
+    let prog = resolve_engine_prog(engine, env_vars);
+    let mut cmd = Command::new(&prog);
+    match engine {
+        ContainerEngine::Podman => {
+            cmd.args(["image", "exists", image_ref]);
+        }
+        ContainerEngine::Docker => {
+            cmd.args(["image", "inspect", image_ref]);
+        }
+    }
+    apply_env_map(&mut cmd, env_vars);
+    let status = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("spawn `{}` failed: {e}", prog.display()))?;
+    Ok(status.success())
+}
+
+/// Ensure `image_ref` exists locally, pulling via `<engine> pull` with streamed `stderr` progress if missing.
+///
+/// Returns `Ok(true)` when the image had to be pulled, or `Ok(false)` when already cached locally.
+///
+/// # Errors
+/// Returns an actionable error string when checking or pulling the OCI image fails.
+pub fn ensure_oci_image_present(
+    engine: ContainerEngine,
+    image_ref: &str,
+    env_vars: &BTreeMap<String, String>,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<bool, String> {
+    if check_oci_image_present(engine, image_ref, env_vars)? {
+        return Ok(false);
+    }
+    on_progress(&format!(
+        "Pulling xsim runtime image {image_ref} via {}...",
+        engine.as_str()
+    ));
+    let prog = resolve_engine_prog(engine, env_vars);
+    let mut cmd = Command::new(&prog);
+    cmd.args(["pull", image_ref])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    apply_env_map(&mut cmd, env_vars);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn `{} pull` failed: {e}", prog.display()))?;
+    let mut err_tail = Vec::new();
+    if let Some(err_pipe) = child.stderr.take() {
+        for line in BufReader::new(err_pipe).lines().map_while(Result::ok) {
+            let trimmed = line.trim_end();
+            if !trimmed.is_empty() {
+                on_progress(trimmed);
+                if err_tail.len() >= 12 {
+                    err_tail.remove(0);
+                }
+                err_tail.push(trimmed.to_owned());
+            }
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait `{} pull` failed: {e}", prog.display()))?;
+    if status.success() {
+        return Ok(true);
+    }
+    let detail = if err_tail.is_empty() {
+        format!("exit code {:?}", status.code())
+    } else {
+        err_tail.join(" | ")
+    };
+    Err(format!(
+        "pull xsim runtime image `{image_ref}` via `{}` failed: {detail}",
+        engine.as_str()
+    ))
+}
+
+fn resolve_engine_prog(engine: ContainerEngine, env_vars: &BTreeMap<String, String>) -> PathBuf {
+    if let Some(path_str) = env_vars.get("PATH") {
+        for dir in std::env::split_paths(path_str) {
+            let cand = dir.join(engine.as_str());
+            if let Ok(meta) = fs::metadata(&cand)
+                && meta.is_file()
+                && (meta.permissions().mode() & 0o111) != 0
+            {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from(engine.as_str())
+}
+
+fn apply_env_map(cmd: &mut Command, env_vars: &BTreeMap<String, String>) {
+    if env_vars.is_empty() {
+        return;
+    }
+    for (k, v) in env_vars {
+        cmd.env(k, v);
     }
 }
 
@@ -313,5 +437,55 @@ mod tests {
             parse_mountinfo_fs_type(sample, Path::new("/var/store2/xsim")),
             Some("ext4".to_owned())
         );
+    }
+
+    #[test]
+    fn ensure_oci_image_present_checks_exists_and_streams_pull_progress() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = PathBuf::from(format!("/tmp/xrt-pull-{}-{nanos}", std::process::id()));
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let stamp = root.join("pulled.flag");
+        let podman = bin.join("podman");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"exists\" ]; then\n  [ -f \"{}\" ] && exit 0 || exit 1\nfi\nif [ \"$1\" = \"pull\" ]; then\n  echo \"Fetching blobs for $2\" >&2\n  : > \"{}\"\n  exit 0\nfi\nexit 1\n",
+            stamp.display(),
+            stamp.display()
+        );
+        fs::write(&podman, script).unwrap();
+        fs::set_permissions(&podman, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = BTreeMap::from([("PATH".to_owned(), bin.display().to_string())]);
+        let mut lines = Vec::new();
+        let pulled = ensure_oci_image_present(
+            ContainerEngine::Podman,
+            "ghcr.io/stackflip/xsim-runtime@sha256:00",
+            &env,
+            &mut |l| lines.push(l.to_owned()),
+        )
+        .unwrap();
+        assert!(pulled);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Pulling xsim runtime image"))
+        );
+        assert!(lines.iter().any(|l| l.contains("Fetching blobs")));
+
+        let mut cached_lines = Vec::new();
+        let pulled_again = ensure_oci_image_present(
+            ContainerEngine::Podman,
+            "ghcr.io/stackflip/xsim-runtime@sha256:00",
+            &env,
+            &mut |l| cached_lines.push(l.to_owned()),
+        )
+        .unwrap();
+        assert!(!pulled_again);
+        assert_eq!(cached_lines, Vec::<String>::new());
+        assert!(fs::remove_dir_all(&root).is_ok());
     }
 }

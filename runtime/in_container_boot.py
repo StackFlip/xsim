@@ -1295,14 +1295,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     guest_ksm = _readiness.enable_guest_ksm_if_requested()
     mdns_proc: subprocess.Popen[bytes] | None = None
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as mdns_pool:
-        mdns_fut = mdns_pool.submit(start_mdns_bridge, socket_dir, logs_dir)
-        accounts_updated = ensure_prefix_accounts(prefix)
-        ensure_device_data(data_dir)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        mdns_fut = pool.submit(start_mdns_bridge, socket_dir, logs_dir)
+        acct_fut = pool.submit(ensure_prefix_accounts, prefix)
+        data_fut = pool.submit(ensure_device_data, data_dir)
         try:
             stage_timezone(prefix, host_tz)
         except OSError as exc:
             print(f"[xsim-boot] warning: staging timezone {host_tz!r} failed: {exc}", file=sys.stderr, flush=True)
+        accounts_updated = acct_fut.result()
+        data_fut.result()
         migration_plist = data_dir / "Library/Preferences/com.apple.migration.plist"
         device_unmigrated = not migration_plist.is_file()
         staged = stage_boot_configurations(

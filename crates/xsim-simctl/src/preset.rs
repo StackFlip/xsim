@@ -12,7 +12,7 @@ use crate::dev_ops::{
 };
 use crate::execute::{SimctlContext, SimctlOutcome, json_outcome, resolve_booted_session};
 use crate::extra_cmds::{KeychainAction, exec_keychain_resolved};
-use crate::session::{boot_device, container_is_running};
+use crate::session::{boot_device_with_progress, container_is_running};
 use crate::store::{SessionRecord, StoredDevice, device_layout};
 use crate::{
     LocationAction, PrivacyAction, SimctlCommand, SimctlParseError, StatusBarAction,
@@ -297,11 +297,22 @@ fn timezone(ctx: &SimctlContext, id: &str, rec: &SessionRecord, zone: &str) -> R
         })
 }
 
+#[cfg(test)]
 pub(crate) fn boot(
     ctx: &SimctlContext,
     rt: &DiscoveredRuntime,
     dev: &StoredDevice,
     fresh: bool,
+) -> Result<SessionRecord, String> {
+    boot_with_progress(ctx, rt, dev, fresh, &mut |_| {})
+}
+
+pub(crate) fn boot_with_progress(
+    ctx: &SimctlContext,
+    rt: &DiscoveredRuntime,
+    dev: &StoredDevice,
+    fresh: bool,
+    on_progress: &mut dyn FnMut(&str),
 ) -> Result<SessionRecord, String> {
     let guard = crate::snapshot::device_guard(ctx, dev, crate::snapshot::DeviceAccess::Shared)?;
     let path = device_layout(&ctx.paths, &dev.udid).device_dir.join(CONFIG);
@@ -317,5 +328,14 @@ pub(crate) fn boot(
             .ok_or("invalid preset timezone")?;
         env.insert("XSIM_HOST_TZ".to_owned(), zone.to_owned());
     }
-    boot_device(&ctx.paths, rt, dev, ctx.engine, fresh, &env, guard)
+    boot_device_with_progress(
+        &ctx.paths,
+        rt,
+        dev,
+        ctx.engine,
+        fresh,
+        &env,
+        guard,
+        on_progress,
+    )
 }

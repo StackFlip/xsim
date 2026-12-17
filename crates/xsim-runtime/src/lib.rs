@@ -21,8 +21,9 @@ pub use manifest::{
     runtime_identifier_for_version,
 };
 pub use onboarding::{
-    DistroFamily, EngineInstallPlan, detect_host_distro, install_plan_for_distro,
-    parse_mountinfo_fs_type, parse_os_release, probe_filesystem_type, probe_host_engines,
+    DistroFamily, EngineInstallPlan, check_oci_image_present, detect_host_distro,
+    ensure_oci_image_present, install_plan_for_distro, parse_mountinfo_fs_type, parse_os_release,
+    probe_filesystem_type, probe_host_engines, probe_host_engines_with_env,
 };
 pub use prepare::{
     DmgPreflightPlan, RuntimeAddInput, RuntimeStageResult, add_runtime, preflight_dmg_add,

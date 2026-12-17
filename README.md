@@ -33,8 +33,8 @@ To build `xsim` from source instead (requires Rust, Python 3, LLVM 19, and the O
 ```sh
 cargo build --release --workspace
 export PATH="$PWD/target/release:$PATH"
-xsim doctor --json
-xsim setup --json --persist
+xsim doctor
+xsim setup --persist --pull
 ```
 
 ## Quick Start
@@ -51,7 +51,7 @@ xsim simctl io "$udid" screenshot home.png
 xsim simctl a11y snapshot "$udid" --json
 ```
 
-Open the native Vulkan desktop viewer (supports `30`, `60`, and `120` FPS tiers):
+Open the native Vulkan desktop viewer (auto-discovers a single booted simulator, or accepts `<udid>` / `<name>`, and supports `30`, `60`, and `120` FPS tiers):
 
 ```sh
 xsim viewer --fps-tier 120

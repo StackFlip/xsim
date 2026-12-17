@@ -8,7 +8,7 @@ mod setup;
 
 use std::collections::BTreeMap;
 use std::io::{self, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
@@ -18,11 +18,13 @@ use xsim_core::oci_pin::OciImagePin;
 use xsim_core::pins::ForkManifest;
 use xsim_runtime::{
     BootBudget, ContainerEngine, EngineInstallPlan, EngineProbe, OciContainerSpec,
-    detect_host_distro, install_plan_for_distro, probe_filesystem_type, probe_host_engines,
-    resolve_engine,
+    check_oci_image_present, detect_host_distro, discover_prepared_runtimes,
+    install_plan_for_distro, probe_filesystem_type, probe_host_engines_with_env, resolve_engine,
 };
 use xsim_serve::{FRAME_MAGIC, VideoCodec};
 use xsim_simctl::execute::{SimctlContext, execute_simctl, execute_simctl_streaming};
+use xsim_simctl::session::{SessionState, inspect_session_state};
+use xsim_simctl::store::{SessionRecord, StoredDevice, load_device_set, load_session_record};
 use xsim_simctl::{parse_simctl_args, simctl_command_streams_stdio};
 use xsim_viewer::{PresentMode, TargetFpsTier, VIEWER_USAGE, ViewerConfig};
 
@@ -31,6 +33,8 @@ pub const EXIT_USAGE: i32 = 64;
 /// Maximum simctl stdin payload, before the one-byte overflow probe.
 pub const MAX_STDIN_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_GPUD_ASYNC_QUEUE_DEPTH: u8 = 4;
+const XSIM_USAGE: &str = "usage: xsim [--engine podman|docker] <version|doctor|setup|compat|simctl|rpc|mcp|gpud|serve|viewer> [args]";
+const DOCTOR_USAGE: &str = "usage: xsim doctor [--json] [--engine podman|docker]";
 
 const PINNED_FORKS_TOML: &str = include_str!("../../../pins/forks.toml");
 const PINNED_OCI_TOML: &str = include_str!("../../../pins/oci.toml");
@@ -50,6 +54,16 @@ struct VersionReport<'a> {
     milestone: &'a str,
     fork_count: usize,
     codec_magic: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct DoctorCheck {
+    id: &'static str,
+    ok: bool,
+    status: &'static str,
+    summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remediation: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -73,6 +87,8 @@ struct DoctorReport {
     engine_selection: &'static str,
     install_plan: EngineInstallPlan,
     state_fs_type: Option<String>,
+    prepared_runtimes_count: usize,
+    checks: Vec<DoctorCheck>,
     codecs: [String; 2],
 }
 
@@ -125,8 +141,7 @@ impl<'a> CliInvocation<'a> {
             return Err(CliOutcome {
                 exit_code: 1,
                 stdout: String::new(),
-                stderr: "usage: xsim [--engine podman|docker] <version|doctor|setup|compat|simctl|rpc|mcp|gpud|serve|viewer> [args]\n"
-                    .to_owned(),
+                stderr: format!("{XSIM_USAGE}\n"),
             });
         };
         Ok(Self {
@@ -173,7 +188,8 @@ fn dispatch_subcommand(
     stdin_bytes: Option<&[u8]>,
 ) -> CliOutcome {
     match cmd {
-        "version" => handle_version(rest),
+        "--help" | "-h" | "help" => handle_top_level_help(),
+        "--version" | "-V" | "version" => handle_version(rest),
         "doctor" => handle_doctor(rest, env_vars, explicit_override),
         "setup" => {
             let Ok(oci_pin) = OciImagePin::parse_toml(PINNED_OCI_TOML) else {
@@ -201,13 +217,38 @@ fn dispatch_subcommand(
             })
         }
         "serve" => handle_serve(rest, env_vars),
-        "viewer" => handle_viewer(rest),
+        "viewer" => handle_viewer(rest, env_vars),
         "gpud" => handle_gpud(rest, env_vars),
         _ => CliOutcome {
             exit_code: 1,
             stdout: String::new(),
             stderr: format!("unknown xsim subcommand: {cmd}\n"),
         },
+    }
+}
+
+fn handle_top_level_help() -> CliOutcome {
+    let text = format!(
+        "{XSIM_USAGE}\n\n\
+         Subcommands:\n\
+         \x20 version   Print xsim version, milestone, and pinned fork summary\n\
+         \x20 doctor    Verify container engine, OCI image, runtimes, and /dev/fuse\n\
+         \x20 setup     Configure engine (--persist), install (--apply), or pull OCI image (--pull)\n\
+         \x20 simctl    Apple xcrun simctl-compatible CLI\n\
+         \x20 viewer    Native Vulkan desktop simulator viewer\n\
+         \x20 serve     Headless H.264/MJPEG streamer + WebSocket input\n\
+         \x20 gpud      Host Metal-on-Vulkan bridge daemon\n\
+         \x20 rpc/mcp   JSON-RPC and MCP stdio automation servers\n\
+         \x20 compat    iOS framework compatibility and audit tools\n\n\
+         Options:\n\
+         \x20 -h, --help      Show this help message\n\
+         \x20 -V, --version   Show version information\n\
+         \x20 --engine <eng>  Override container engine (podman or docker)\n"
+    );
+    CliOutcome {
+        exit_code: 0,
+        stdout: text,
+        stderr: String::new(),
     }
 }
 
@@ -295,9 +336,12 @@ pub fn try_run_streaming_stdio(
 }
 
 impl CliInvocation<'_> {
-    /// Serve RPC, MCP, or streaming `simctl` commands interactively, returning exit code when handled.
+    /// Serve RPC, MCP, or streaming `simctl` / `setup --pull` commands interactively, returning exit code when handled.
     #[must_use]
     pub fn try_run_streaming_stdio(&self) -> Option<i32> {
+        if self.cmd == "setup" && self.rest.iter().any(|arg| arg == "--pull") {
+            return Some(self.run_streaming_setup());
+        }
         if self.cmd == "simctl" && simctl_command_streams_stdio(&self.rest) {
             return Some(self.run_streaming_simctl());
         }
@@ -324,6 +368,37 @@ impl CliInvocation<'_> {
                 1
             }
         })
+    }
+
+    fn run_streaming_setup(&self) -> i32 {
+        let Ok(oci_pin) = OciImagePin::parse_toml(PINNED_OCI_TOML) else {
+            drop(io::stderr().write_all(b"invalid embedded pins/oci.toml\n"));
+            return 1;
+        };
+        let outcome = setup::handle_setup_with_progress(
+            &self.rest,
+            self.env_vars,
+            self.engine,
+            &oci_pin,
+            &mut |line| {
+                let mut err = io::stderr().lock();
+                drop(err.write_all(line.as_bytes()));
+                drop(err.write_all(b"\n"));
+                drop(err.flush());
+            },
+        );
+        if !outcome.stdout.is_empty() {
+            let mut out = io::stdout().lock();
+            if out.write_all(outcome.stdout.as_bytes()).is_err() || out.flush().is_err() {
+                return 1;
+            }
+        }
+        if !outcome.stderr.is_empty() {
+            let mut err = io::stderr().lock();
+            drop(err.write_all(outcome.stderr.as_bytes()));
+            drop(err.flush());
+        }
+        outcome.exit_code
     }
 
     fn run_streaming_simctl(&self) -> i32 {
@@ -390,7 +465,10 @@ fn extract_engine_flag(args: &[String]) -> Result<(Option<ContainerEngine>, Vec<
                 "missing value after --engine (expected podman or docker)".to_owned()
             })?
         } else {
-            if rest.is_empty() && arg.starts_with('-') {
+            if rest.is_empty()
+                && arg.starts_with('-')
+                && !matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V")
+            {
                 return Err(format!("unknown xsim flag: {arg}"));
             }
             rest.push(arg.clone());
@@ -447,46 +525,33 @@ fn handle_doctor(
     env_vars: &BTreeMap<String, String>,
     explicit_override: Option<ContainerEngine>,
 ) -> CliOutcome {
-    if args != ["--json"] {
+    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         return CliOutcome {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "usage: xsim doctor --json [--engine podman|docker]\n".to_owned(),
+            exit_code: 0,
+            stdout: format!("{DOCTOR_USAGE}\n"),
+            stderr: String::new(),
         };
     }
-    let paths = match XsimPaths::from_env_map(env_vars) {
-        Ok(p) => p,
-        Err(err) => {
-            return CliOutcome {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: format!("xsim doctor path resolution failed: {err}\n"),
-            };
-        }
+    let json = matches!(args, [flag] if flag == "--json");
+    if !args.is_empty() && !json {
+        return CliOutcome {
+            exit_code: EXIT_USAGE,
+            stdout: String::new(),
+            stderr: format!("{DOCTOR_USAGE}\n"),
+        };
+    }
+    let Ok(paths) = XsimPaths::from_env_map(env_vars) else {
+        return doctor_err("xsim doctor path resolution failed");
     };
     let resolved_cfg = match resolve_active_engine(explicit_override, env_vars) {
         Ok(cfg) => cfg,
-        Err(msg) => {
-            return CliOutcome {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: format!("xsim doctor config failed: {msg}\n"),
-            };
-        }
+        Err(msg) => return doctor_err(&format!("xsim doctor config failed: {msg}")),
     };
     let Ok(manifest) = ForkManifest::parse_toml(PINNED_FORKS_TOML) else {
-        return CliOutcome {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "invalid embedded pins/forks.toml\n".to_owned(),
-        };
+        return doctor_err("invalid embedded pins/forks.toml");
     };
     let Ok(oci_pin) = OciImagePin::parse_toml(PINNED_OCI_TOML) else {
-        return CliOutcome {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "invalid embedded pins/oci.toml\n".to_owned(),
-        };
+        return doctor_err("invalid embedded pins/oci.toml");
     };
     match build_doctor_report(
         &paths,
@@ -494,13 +559,23 @@ fn handle_doctor(
         &oci_pin,
         &resolved_cfg,
         explicit_override,
+        env_vars,
     ) {
-        Ok(report) => json_ok(&report),
-        Err(msg) => CliOutcome {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: format!("{msg}\n"),
+        Ok(report) if json => json_ok(&report),
+        Ok(report) => CliOutcome {
+            exit_code: 0,
+            stdout: format_doctor_text(&report),
+            stderr: String::new(),
         },
+        Err(msg) => doctor_err(msg),
+    }
+}
+
+fn doctor_err(msg: &str) -> CliOutcome {
+    CliOutcome {
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: format!("{msg}\n"),
     }
 }
 
@@ -510,6 +585,7 @@ fn build_doctor_report(
     oci_pin: &OciImagePin,
     resolved_cfg: &ResolvedEngineConfig,
     explicit_override: Option<ContainerEngine>,
+    env_vars: &BTreeMap<String, String>,
 ) -> Result<DoctorReport, &'static str> {
     let budget = BootBudget::default();
     let engine = resolved_cfg.active_engine;
@@ -537,11 +613,14 @@ fn build_doctor_report(
     {
         return Err("xsim doctor configuration check failed");
     }
-    let probe = probe_host_engines();
+    let probe = probe_host_engines_with_env(env_vars);
     let selection = resolve_engine(explicit_override, resolved_cfg.configured_engine, probe);
     let install_plan = install_plan_for_distro(detect_host_distro());
+    let (checks, prepared_runtimes_count) =
+        collect_doctor_checks(paths, engine, &pinned_oci_ref, probe, env_vars);
+    let ok = checks.iter().all(|c| c.ok);
     Ok(DoctorReport {
-        ok: true,
+        ok,
         apple_store: paths.apple_store.display().to_string(),
         runtimes_dir: paths.runtimes_dir.display().to_string(),
         state_dir: paths.state_dir.display().to_string(),
@@ -565,11 +644,209 @@ fn build_doctor_report(
         engine_selection: setup::selection_label(selection),
         install_plan,
         state_fs_type: probe_filesystem_type(&paths.state_dir),
+        prepared_runtimes_count,
+        checks,
         codecs: [
             format!("{:?}", VideoCodec::AvccH264),
             format!("{:?}", VideoCodec::Mjpeg),
         ],
     })
+}
+
+fn collect_doctor_checks(
+    paths: &XsimPaths,
+    engine: ContainerEngine,
+    pinned_oci_ref: &str,
+    probe: EngineProbe,
+    env_vars: &BTreeMap<String, String>,
+) -> (Vec<DoctorCheck>, usize) {
+    let engine_check = doctor_engine_check(engine, probe);
+    let image_check = doctor_image_check(engine, pinned_oci_ref, engine_check.ok, env_vars);
+    let (runtime_check, rt_count) = doctor_runtime_check(&paths.runtimes_dir);
+    let fuse_check = doctor_fuse_check(env_vars);
+    (
+        vec![engine_check, image_check, runtime_check, fuse_check],
+        rt_count,
+    )
+}
+
+fn doctor_engine_check(engine: ContainerEngine, probe: EngineProbe) -> DoctorCheck {
+    let engine_ok = match engine {
+        ContainerEngine::Podman => probe.podman_available,
+        ContainerEngine::Docker => probe.docker_daemon_reachable,
+    };
+    if engine_ok {
+        return DoctorCheck {
+            id: "container_engine",
+            ok: true,
+            status: "ok",
+            summary: format!("{} is available", engine.as_str()),
+            remediation: None,
+        };
+    }
+    let remediation = match engine {
+        ContainerEngine::Podman => {
+            "Install rootless podman with `xsim setup --apply --persist` or pass `--engine docker`"
+        }
+        ContainerEngine::Docker => {
+            "Start the docker daemon or switch to rootless podman (`xsim setup --engine podman --persist`)"
+        }
+    };
+    DoctorCheck {
+        id: "container_engine",
+        ok: false,
+        status: "fail",
+        summary: format!("{} is not available or reachable", engine.as_str()),
+        remediation: Some(remediation.to_owned()),
+    }
+}
+
+fn doctor_image_check(
+    engine: ContainerEngine,
+    pinned_oci_ref: &str,
+    engine_ok: bool,
+    env_vars: &BTreeMap<String, String>,
+) -> DoctorCheck {
+    if !engine_ok {
+        return DoctorCheck {
+            id: "oci_runtime_image",
+            ok: false,
+            status: "fail",
+            summary: format!("cannot verify {pinned_oci_ref} without {}", engine.as_str()),
+            remediation: Some(format!(
+                "Install/start {} and run `xsim setup --pull --engine {}`",
+                engine.as_str(),
+                engine.as_str()
+            )),
+        };
+    }
+    match check_oci_image_present(engine, pinned_oci_ref, env_vars) {
+        Ok(true) => DoctorCheck {
+            id: "oci_runtime_image",
+            ok: true,
+            status: "ok",
+            summary: format!("cached locally: {pinned_oci_ref}"),
+            remediation: None,
+        },
+        Ok(false) => DoctorCheck {
+            id: "oci_runtime_image",
+            ok: false,
+            status: "fail",
+            summary: format!("pinned runtime image missing locally: {pinned_oci_ref}"),
+            remediation: Some(format!(
+                "Run `xsim setup --pull --engine {}` (or `{} pull {pinned_oci_ref}`)",
+                engine.as_str(),
+                engine.as_str()
+            )),
+        },
+        Err(err) => DoctorCheck {
+            id: "oci_runtime_image",
+            ok: false,
+            status: "fail",
+            summary: format!("failed checking runtime image: {err}"),
+            remediation: Some(format!(
+                "Run `xsim setup --pull --engine {}`",
+                engine.as_str()
+            )),
+        },
+    }
+}
+
+fn doctor_runtime_check(runtimes_dir: &Path) -> (DoctorCheck, usize) {
+    match discover_prepared_runtimes(runtimes_dir) {
+        Ok(runtimes) if !runtimes.is_empty() => {
+            let versions: Vec<&str> = runtimes
+                .iter()
+                .map(|rt| rt.manifest.runtime_version.as_str())
+                .collect();
+            let count = runtimes.len();
+            (
+                DoctorCheck {
+                    id: "xsim_runtime",
+                    ok: true,
+                    status: "ok",
+                    summary: format!(
+                        "{count} prepared runtime(s) in {} ({})",
+                        runtimes_dir.display(),
+                        versions.join(", ")
+                    ),
+                    remediation: None,
+                },
+                count,
+            )
+        }
+        Ok(_) => (
+            DoctorCheck {
+                id: "xsim_runtime",
+                ok: false,
+                status: "fail",
+                summary: format!("no prepared runtimes found in {}", runtimes_dir.display()),
+                remediation: Some(format!(
+                    "Download a simulator DMG (`xtoolbox apple download <ver> --kind simulator`) and prepare it with `xsim simctl runtime add <dmg>` into XSIM_RUNTIMES_DIR={}",
+                    runtimes_dir.display()
+                )),
+            },
+            0,
+        ),
+        Err(err) => (
+            DoctorCheck {
+                id: "xsim_runtime",
+                ok: false,
+                status: "fail",
+                summary: format!("failed scanning {}: {err}", runtimes_dir.display()),
+                remediation: Some(format!(
+                    "Verify permissions and prepared-manifest.json files under {}",
+                    runtimes_dir.display()
+                )),
+            },
+            0,
+        ),
+    }
+}
+
+fn doctor_fuse_check(env_vars: &BTreeMap<String, String>) -> DoctorCheck {
+    let fuse_path = env_vars
+        .get("XSIM_FUSE_DEVICE")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(|| Path::new("/dev/fuse"), Path::new);
+    if fuse_path.exists() {
+        return DoctorCheck {
+            id: "dev_fuse",
+            ok: true,
+            status: "ok",
+            summary: format!("{} is available", fuse_path.display()),
+            remediation: None,
+        };
+    }
+    DoctorCheck {
+        id: "dev_fuse",
+        ok: false,
+        status: "fail",
+        summary: format!("{} is missing", fuse_path.display()),
+        remediation: Some(
+            "Ensure the Linux FUSE kernel driver is loaded (`sudo modprobe fuse`) and /dev/fuse is accessible"
+                .to_owned(),
+        ),
+    }
+}
+
+fn format_doctor_text(report: &DoctorReport) -> String {
+    let status_word = if report.ok { "READY" } else { "NOT READY" };
+    let mut lines = vec![format!(
+        "xsim doctor: {status_word} (engine={}, runtimes_dir={}, state_dir={})",
+        report.container_engine, report.runtimes_dir, report.state_dir
+    )];
+    for check in &report.checks {
+        let badge = if check.ok { "OK" } else { "FAIL" };
+        lines.push(format!("[{badge}] {}: {}", check.id, check.summary));
+        if let Some(fix) = &check.remediation {
+            lines.push(format!("  fix: {fix}"));
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 fn handle_simctl(
@@ -724,43 +1001,233 @@ fn handle_serve(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutc
     }
 }
 
-fn handle_viewer(args: &[String]) -> CliOutcome {
+fn handle_viewer(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutcome {
     // The viewer already emits JSON by default. Accept an explicit output flag here.
-    let args: Vec<_> = args
+    let filtered: Vec<_> = args
         .iter()
         .filter(|arg| *arg != "--json")
         .cloned()
         .collect();
+    let resolved = match resolve_viewer_args(&filtered, env_vars) {
+        Ok(viewer_args) => viewer_args,
+        Err(outcome) => return outcome,
+    };
     let mut output = Vec::new();
-    match xsim_viewer::parse_viewer_args(&args) {
+    match xsim_viewer::parse_viewer_args(&resolved) {
         Ok(cfg) => match xsim_viewer::run_viewer(&cfg, &mut output) {
             Ok(_) => CliOutcome {
                 exit_code: 0,
                 stdout: String::from_utf8_lossy(&output).into_owned(),
                 stderr: String::new(),
             },
-            Err(err) => CliOutcome {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: format!("xsim viewer error: {err}\n"),
-            },
+            Err(err) => viewer_err(&err),
         },
-        Err(msg) => {
-            if msg == VIEWER_USAGE {
-                CliOutcome {
-                    exit_code: 0,
-                    stdout: format!("{msg}\n"),
-                    stderr: String::new(),
+        Err(msg) if msg == VIEWER_USAGE => CliOutcome {
+            exit_code: 0,
+            stdout: format!("{msg}\n"),
+            stderr: String::new(),
+        },
+        Err(msg) => CliOutcome {
+            exit_code: EXIT_USAGE,
+            stdout: String::new(),
+            stderr: format!("xsim viewer error: {msg}\n"),
+        },
+    }
+}
+
+fn viewer_err(msg: &str) -> CliOutcome {
+    CliOutcome {
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: format!("xsim viewer error: {msg}\n"),
+    }
+}
+
+fn viewer_usage_err(msg: &str) -> CliOutcome {
+    CliOutcome {
+        exit_code: EXIT_USAGE,
+        stdout: String::new(),
+        stderr: format!("xsim viewer error: {msg}\n"),
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum ViewerSourceMode {
+    #[default]
+    AutoBooted,
+    ExplicitShm,
+    HeadlessBench,
+}
+
+#[derive(Default)]
+struct ViewerFlagPresence {
+    source: ViewerSourceMode,
+    has_serve: bool,
+    has_gpud: bool,
+}
+
+fn viewer_flag_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--shm-path"
+            | "--gpud-socket"
+            | "--display-id"
+            | "--serve-socket"
+            | "--serve-http"
+            | "--backend"
+            | "--fps-tier"
+            | "--present-mode"
+            | "--width"
+            | "--height"
+            | "--screenshot-dir"
+            | "--headless-bench"
+            | "--exit-after-frames"
+            | "--exit-after-ms"
+            | "--report-json"
+    )
+}
+
+fn resolve_viewer_args(
+    args: &[String],
+    env_vars: &BTreeMap<String, String>,
+) -> Result<Vec<String>, CliOutcome> {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(args.to_vec());
+    }
+    let (target, mut stripped, flags) =
+        parse_viewer_target(args).map_err(|msg| viewer_usage_err(&msg))?;
+    if flags.source != ViewerSourceMode::AutoBooted {
+        if target.is_some() {
+            return Err(viewer_usage_err(
+                "positional device target cannot be combined with --shm-path or --headless-bench",
+            ));
+        }
+        return Ok(stripped);
+    }
+    let (_, record) =
+        select_booted_viewer_device(target.as_deref(), env_vars).map_err(|msg| viewer_err(&msg))?;
+    stripped.push("--shm-path".to_owned());
+    stripped.push(record.socket_dir.join("frames.shm").display().to_string());
+    if !flags.has_serve {
+        stripped.push("--serve-socket".to_owned());
+        stripped.push(record.socket_dir.join("serve.sock").display().to_string());
+    }
+    if !flags.has_gpud {
+        stripped.push("--gpud-socket".to_owned());
+        stripped.push(record.socket_dir.join("gpud.sock").display().to_string());
+    }
+    Ok(stripped)
+}
+
+fn parse_viewer_target(
+    args: &[String],
+) -> Result<(Option<String>, Vec<String>, ViewerFlagPresence), String> {
+    let mut target: Option<String> = None;
+    let mut stripped = Vec::with_capacity(args.len());
+    let mut flags = ViewerFlagPresence::default();
+    let mut idx = 0_usize;
+    while let Some(arg) = args.get(idx) {
+        if arg.starts_with('-') {
+            match arg.as_str() {
+                "--shm-path" => flags.source = ViewerSourceMode::ExplicitShm,
+                "--headless-bench" => flags.source = ViewerSourceMode::HeadlessBench,
+                "--serve-socket" | "--serve-http" => flags.has_serve = true,
+                "--gpud-socket" => flags.has_gpud = true,
+                _ => {}
+            }
+            stripped.push(arg.clone());
+            if viewer_flag_takes_value(arg) {
+                idx = idx.saturating_add(1);
+                if let Some(val) = args.get(idx) {
+                    stripped.push(val.clone());
                 }
+            }
+        } else if target.is_none() {
+            target = Some(arg.clone());
+        } else {
+            return Err(format!("unexpected positional argument `{arg}`"));
+        }
+        idx = idx.saturating_add(1);
+    }
+    Ok((target, stripped, flags))
+}
+
+fn select_booted_viewer_device(
+    target: Option<&str>,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<(StoredDevice, SessionRecord), String> {
+    let paths = XsimPaths::from_env_map(env_vars).map_err(|err| err.to_string())?;
+    let set = load_device_set(&paths)?;
+    let mut booted = Vec::new();
+    for dev in &set.devices {
+        if let Some(record) = load_session_record(&paths, &dev.udid)?
+            && inspect_session_state(&record) == SessionState::Booted
+        {
+            booted.push((dev.clone(), record));
+        }
+    }
+    let selector = target.unwrap_or("booted");
+    if selector.eq_ignore_ascii_case("booted") {
+        return match booted.as_slice() {
+            [] => Err(
+                "no booted simulator found; run `xsim simctl boot <udid>` or pass `--shm-path <PATH>`"
+                    .to_owned(),
+            ),
+            [_] => booted
+                .into_iter()
+                .next()
+                .ok_or_else(|| "internal error selecting booted simulator".to_owned()),
+            many => Err(format!(
+                "multiple simulators are booted; pass `<udid>` or `<name>`:\n{}",
+                format_booted_devices(many)
+            )),
+        };
+    }
+    let matching: Vec<_> = booted
+        .iter()
+        .filter(|(d, _)| d.udid.eq_ignore_ascii_case(selector) || d.name == selector)
+        .cloned()
+        .collect();
+    match matching.as_slice() {
+        [_] => matching
+            .into_iter()
+            .next()
+            .ok_or_else(|| "internal error selecting matching simulator".to_owned()),
+        many if many.len() > 1 => Err(format!(
+            "multiple booted simulators match `{selector}`; specify a UDID:\n{}",
+            format_booted_devices(many)
+        )),
+        _ => {
+            if let Some(dev) = set
+                .devices
+                .iter()
+                .find(|d| d.udid.eq_ignore_ascii_case(selector) || d.name == selector)
+            {
+                return Err(format!(
+                    "device `{selector}` ({}) is not booted; boot it with `xsim simctl boot {}`",
+                    dev.udid, dev.udid
+                ));
+            }
+            if booted.is_empty() {
+                Err(format!(
+                    "no booted simulator matches `{selector}` (no simulators currently booted)"
+                ))
             } else {
-                CliOutcome {
-                    exit_code: EXIT_USAGE,
-                    stdout: String::new(),
-                    stderr: format!("xsim viewer error: {msg}\n"),
-                }
+                Err(format!(
+                    "no booted simulator matches `{selector}`; booted simulators:\n{}",
+                    format_booted_devices(&booted)
+                ))
             }
         }
     }
+}
+
+fn format_booted_devices(booted: &[(StoredDevice, SessionRecord)]) -> String {
+    booted
+        .iter()
+        .map(|(d, _)| format!("  {} ({})", d.udid, d.name))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn handle_gpud(args: &[String], env_vars: &BTreeMap<String, String>) -> CliOutcome {
@@ -871,6 +1338,306 @@ mod tests {
             report.get("mode").and_then(serde_json::Value::as_str),
             Some("headless-bench")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn top_level_help_and_version_flags_work() -> serde_json::Result<()> {
+        for flag in ["--help", "-h", "help"] {
+            let out = run_cli(&[flag.to_owned()], &BTreeMap::new());
+            assert_eq!(out.exit_code, 0, "flag={flag}: {}", out.stderr);
+            assert!(out.stdout.contains("usage: xsim"));
+            assert!(out.stdout.contains("doctor"));
+            assert!(out.stdout.contains("viewer"));
+        }
+        for flag in ["--version", "-V"] {
+            let out = run_cli(&[flag.to_owned()], &BTreeMap::new());
+            assert_eq!(out.exit_code, 0, "flag={flag}: {}", out.stderr);
+            assert!(out.stdout.contains("xsim "));
+        }
+        let ver_json = run_cli(
+            &["--version".to_owned(), "--json".to_owned()],
+            &BTreeMap::new(),
+        );
+        assert_eq!(ver_json.exit_code, 0, "{}", ver_json.stderr);
+        let parsed: serde_json::Value = serde_json::from_str(&ver_json.stdout)?;
+        assert_eq!(parsed["name"], "xsim");
+        Ok(())
+    }
+
+    fn setup_mock_doctor_env(root: &std::path::Path) -> Result<BTreeMap<String, String>, String> {
+        let bin_dir = root.join("bin");
+        let rt_dir = root.join("runtimes/ios/26.5");
+        let state_dir = root.join("state");
+        let fuse_file = root.join("dev-fuse");
+        std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&rt_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
+        std::fs::write(&fuse_file, b"").map_err(|e| e.to_string())?;
+        let manifest = serde_json::json!({
+            "schema": "xsim-prepared-runtime-v1",
+            "engine": "podman",
+            "image": "ghcr.io/stackflip/xsim-runtime:v1-dev",
+            "runtime_root": root.join("rt"),
+            "runtime_version": "26.5",
+            "runtime_build": "23F77",
+            "coresim": { "coresim_root": root.join("cs"), "device_type_name": "iPhone 17e" },
+            "catalog": { "catalog_sha256": "c", "entitlements_sha256": "e" },
+            "overlay": { "overlay_dir": root.join("ovl") }
+        });
+        std::fs::write(rt_dir.join("prepared-manifest.json"), manifest.to_string())
+            .map_err(|e| e.to_string())?;
+        let podman = bin_dir.join("podman");
+        std::fs::write(
+            &podman,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"exists\" ]; then exit 0; fi\nexit 1\n",
+        )
+        .map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+        }
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_owned(), bin_dir.display().to_string());
+        env.insert(
+            "XSIM_APPLE_STORE".to_owned(),
+            root.join("apple").display().to_string(),
+        );
+        env.insert(
+            "XSIM_RUNTIMES_DIR".to_owned(),
+            root.join("runtimes").display().to_string(),
+        );
+        env.insert("XSIM_STATE_DIR".to_owned(), state_dir.display().to_string());
+        env.insert(
+            "XSIM_CONFIG_DIR".to_owned(),
+            root.join("cfg").display().to_string(),
+        );
+        env.insert(
+            "XSIM_FUSE_DEVICE".to_owned(),
+            fuse_file.display().to_string(),
+        );
+        Ok(env)
+    }
+
+    #[test]
+    fn doctor_supports_bare_text_and_truthful_checks() -> Result<(), String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::path::PathBuf::from(format!("/tmp/xsim-cli-doctor-{nanos}"));
+        let mut env = setup_mock_doctor_env(&root)?;
+
+        let ready_text = run_cli(&["doctor".to_owned()], &env);
+        assert_eq!(ready_text.exit_code, 0, "{}", ready_text.stderr);
+        assert!(ready_text.stdout.contains("xsim doctor: READY"));
+        assert!(ready_text.stdout.contains("[OK] xsim_runtime"));
+
+        let ready_json = run_cli(&["doctor".to_owned(), "--json".to_owned()], &env);
+        assert_eq!(ready_json.exit_code, 0, "{}", ready_json.stderr);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&ready_json.stdout).map_err(|e| e.to_string())?;
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["prepared_runtimes_count"], 1);
+
+        env.insert(
+            "XSIM_RUNTIMES_DIR".to_owned(),
+            root.join("empty-runtimes").display().to_string(),
+        );
+        let unready = run_cli(&["doctor".to_owned()], &env);
+        assert_eq!(unready.exit_code, 0, "{}", unready.stderr);
+        assert!(unready.stdout.contains("NOT READY"));
+        assert!(unready.stdout.contains("[FAIL] xsim_runtime"));
+        assert!(unready.stdout.contains("runtime add"));
+
+        drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
+
+    fn spawn_mock_viewer_health(
+        sock_dir: &std::path::Path,
+    ) -> Result<std::thread::JoinHandle<()>, String> {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+        std::fs::create_dir_all(sock_dir).map_err(|e| e.to_string())?;
+        let listener =
+            UnixListener::bind(sock_dir.join("serve.sock")).map_err(|e| e.to_string())?;
+        Ok(std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(16) {
+                let mut stream = stream;
+                let mut buf = [0_u8; 256];
+                drop(stream.read(&mut buf));
+                let body = "{\"ok\":true,\"frames_received\":1,\"input_connected\":true}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(stream.write_all(resp.as_bytes()));
+            }
+        }))
+    }
+
+    fn make_booted_device(
+        paths: &XsimPaths,
+        udid: &str,
+        name: &str,
+        sock_dir: &std::path::Path,
+        sess_dir: &std::path::Path,
+    ) -> Result<xsim_simctl::store::StoredDevice, String> {
+        let dev = xsim_simctl::store::StoredDevice {
+            udid: udid.to_owned(),
+            name: name.to_owned(),
+            device_type_identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17e".to_owned(),
+            runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned(),
+            created_at_epoch_s: 1,
+            last_booted_at: None,
+        };
+        xsim_simctl::store::save_session_record(
+            paths,
+            &xsim_simctl::store::SessionRecord {
+                udid: dev.udid.clone(),
+                engine: "podman".to_owned(),
+                container_name: format!("c-{name}"),
+                gpud_pid: None,
+                serve_pid: None,
+                serve_starttime: None,
+                power_pid: None,
+                container_pid: Some(std::process::id()),
+                container_starttime: xsim_simctl::session::read_proc_starttime(std::process::id()),
+                cgroup_freeze_path: None,
+                standby: false,
+                socket_dir: sock_dir.to_path_buf(),
+                session_dir: sess_dir.to_path_buf(),
+            },
+        )?;
+        Ok(dev)
+    }
+
+    fn viewer_test_paths(root: &std::path::Path) -> (XsimPaths, BTreeMap<String, String>) {
+        let paths = XsimPaths {
+            apple_store: root.join("apple"),
+            runtimes_dir: root.join("runtimes"),
+            state_dir: root.join("state"),
+        };
+        let env = BTreeMap::from([
+            (
+                "XSIM_APPLE_STORE".to_owned(),
+                paths.apple_store.display().to_string(),
+            ),
+            (
+                "XSIM_RUNTIMES_DIR".to_owned(),
+                paths.runtimes_dir.display().to_string(),
+            ),
+            (
+                "XSIM_STATE_DIR".to_owned(),
+                paths.state_dir.display().to_string(),
+            ),
+        ]);
+        (paths, env)
+    }
+
+    #[test]
+    fn viewer_auto_discovers_single_booted_device() -> Result<(), String> {
+        use xsim_simctl::store::{DeviceSet, save_device_set};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::path::PathBuf::from(format!("/tmp/xsim-cli-viewer1-{nanos}"));
+        let (paths, env) = viewer_test_paths(&root);
+
+        save_device_set(&paths, &DeviceSet::default())?;
+        assert!(
+            super::resolve_viewer_args(&["--fps-tier".to_owned(), "120".to_owned()], &env)
+                .is_err_and(|e| e.stderr.contains("no booted simulator"))
+        );
+
+        let sock1 = root.join("sock-1");
+        let _srv1 = spawn_mock_viewer_health(&sock1)?;
+        let dev1 = make_booted_device(
+            &paths,
+            "11111111-1111-1111-1111-111111111111",
+            "Dev One",
+            &sock1,
+            &root.join("sess-1"),
+        )?;
+        save_device_set(
+            &paths,
+            &DeviceSet {
+                schema: "xsim-device-set-v1".to_owned(),
+                devices: vec![dev1],
+                pairs: Vec::new(),
+            },
+        )?;
+
+        let resolved =
+            super::resolve_viewer_args(&["--fps-tier".to_owned(), "120".to_owned()], &env)
+                .map_err(|err| err.stderr)?;
+        assert!(resolved.contains(&sock1.join("frames.shm").display().to_string()));
+        assert!(resolved.contains(&sock1.join("serve.sock").display().to_string()));
+        assert!(resolved.contains(&sock1.join("gpud.sock").display().to_string()));
+
+        drop(std::fs::remove_dir_all(&root));
+        Ok(())
+    }
+
+    #[test]
+    fn viewer_rejects_ambiguous_booted_and_selects_by_name() -> Result<(), String> {
+        use xsim_simctl::store::{DeviceSet, save_device_set};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::path::PathBuf::from(format!("/tmp/xsim-cli-viewer2-{nanos}"));
+        let (paths, env) = viewer_test_paths(&root);
+
+        let sock1 = root.join("sock-1");
+        let _srv1 = spawn_mock_viewer_health(&sock1)?;
+        let dev1 = make_booted_device(
+            &paths,
+            "11111111-1111-1111-1111-111111111111",
+            "Dev One",
+            &sock1,
+            &root.join("sess-1"),
+        )?;
+        let sock2 = root.join("sock-2");
+        let _srv2 = spawn_mock_viewer_health(&sock2)?;
+        let dev2 = make_booted_device(
+            &paths,
+            "22222222-2222-2222-2222-222222222222",
+            "Dev Two",
+            &sock2,
+            &root.join("sess-2"),
+        )?;
+        save_device_set(
+            &paths,
+            &DeviceSet {
+                schema: "xsim-device-set-v1".to_owned(),
+                devices: vec![dev1.clone(), dev2.clone()],
+                pairs: Vec::new(),
+            },
+        )?;
+
+        let multi_err =
+            super::resolve_viewer_args(&["--fps-tier".to_owned(), "120".to_owned()], &env)
+                .err()
+                .ok_or_else(|| {
+                    "expected ambiguity error when two simulators are booted".to_owned()
+                })?;
+        assert!(multi_err.stderr.contains(&dev1.udid));
+        assert!(multi_err.stderr.contains(&dev2.udid));
+
+        let by_name = super::resolve_viewer_args(
+            &[
+                "Dev Two".to_owned(),
+                "--fps-tier".to_owned(),
+                "120".to_owned(),
+            ],
+            &env,
+        )
+        .map_err(|err| err.stderr)?;
+        assert!(by_name.contains(&sock2.join("frames.shm").display().to_string()));
+
+        drop(std::fs::remove_dir_all(&root));
         Ok(())
     }
 }

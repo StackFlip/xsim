@@ -25,11 +25,31 @@ fn version_and_doctor_and_simctl_list_emit_clean_json() {
         .unwrap();
     assert_eq!(doc.status.code(), Some(0));
     let doc_json: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
-    assert_eq!(doc_json["ok"], true);
+    assert_eq!(doc_json["ok"], false);
+    assert_eq!(doc_json["prepared_runtimes_count"], 0);
+    assert!(doc_json["checks"].as_array().is_some_and(|c| c.len() == 4));
     assert_eq!(doc_json["real_boot_budget_ms"], 20_000);
     assert_eq!(doc_json["standby_resume_budget_ms"], 5_000);
     assert_eq!(doc_json["pinned_forks"], 8);
     assert_eq!(doc_json["container_engine"], "podman");
+
+    let doc_text = Command::new(bin)
+        .args(["doctor"])
+        .env("XSIM_APPLE_STORE", "/tmp/xsim-test-store")
+        .env("XSIM_RUNTIMES_DIR", "/tmp/xsim-test-runtimes")
+        .env("XSIM_STATE_DIR", "/tmp/xsim-test-state")
+        .output()
+        .unwrap();
+    assert_eq!(doc_text.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&doc_text.stdout).contains("xsim doctor:"));
+
+    let top_help = Command::new(bin).args(["--help"]).output().unwrap();
+    assert_eq!(top_help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&top_help.stdout).contains("usage: xsim"));
+
+    let top_ver = Command::new(bin).args(["--version"]).output().unwrap();
+    assert_eq!(top_ver.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&top_ver.stdout).contains("xsim "));
 
     for args in [
         ["--engine", "docker", "doctor", "--json"],

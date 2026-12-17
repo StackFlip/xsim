@@ -1,4 +1,4 @@
-//! Host onboarding and persisted engine setup (`xsim setup [--json] [--persist] [--mode cli|pkexec] [--apply]`).
+//! Host onboarding and persisted engine setup (`xsim setup [--json] [--persist] [--pull] [--mode cli|pkexec] [--apply]`).
 
 use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
@@ -8,13 +8,12 @@ use xsim_core::config::{XsimConfig, resolve_config_path};
 use xsim_core::oci_pin::OciImagePin;
 use xsim_runtime::{
     ContainerEngine, EngineInstallPlan, EngineProbe, EngineSelection, detect_host_distro,
-    install_plan_for_distro, probe_host_engines, resolve_engine,
+    ensure_oci_image_present, install_plan_for_distro, probe_host_engines_with_env, resolve_engine,
 };
 
 use crate::{CliOutcome, EXIT_USAGE, json_ok};
 
-const SETUP_USAGE: &str =
-    "usage: xsim setup [--json] [--persist] [--mode cli|pkexec] [--apply] [--engine podman|docker]";
+const SETUP_USAGE: &str = "usage: xsim setup [--json] [--persist] [--pull] [--mode cli|pkexec] [--apply] [--engine podman|docker]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InstallMode {
@@ -31,12 +30,26 @@ impl InstallMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
 #[derive(Debug)]
 struct SetupOptions {
-    json: bool,
+    output: OutputFormat,
     persist: bool,
+    pull: bool,
     apply: bool,
     mode: InstallMode,
+}
+
+#[derive(Debug, Serialize)]
+struct SetupActions {
+    persisted: bool,
+    pulled: bool,
+    applied: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -44,8 +57,8 @@ struct SetupReport {
     ok: bool,
     selection: &'static str,
     selected_engine: Option<&'static str>,
-    persisted: bool,
-    applied: bool,
+    #[serde(flatten)]
+    actions: SetupActions,
     mode: &'static str,
     config_path: Option<String>,
     configured_engine: Option<String>,
@@ -67,13 +80,34 @@ pub const fn selection_label(selection: EngineSelection) -> &'static str {
     }
 }
 
-/// Execute `xsim setup`.
+/// Execute `xsim setup` while buffering pull progress into `stderr`.
 #[must_use]
 pub fn handle_setup(
     args: &[String],
     env_vars: &BTreeMap<String, String>,
     cli_engine_override: Option<ContainerEngine>,
     oci_pin: &OciImagePin,
+) -> CliOutcome {
+    let mut buffered_stderr = String::new();
+    let mut outcome =
+        handle_setup_with_progress(args, env_vars, cli_engine_override, oci_pin, &mut |line| {
+            buffered_stderr.push_str(line);
+            buffered_stderr.push('\n');
+        });
+    if !buffered_stderr.is_empty() {
+        buffered_stderr.push_str(&outcome.stderr);
+        outcome.stderr = buffered_stderr;
+    }
+    outcome
+}
+
+/// Execute `xsim setup`, streaming pull progress lines via `on_progress`.
+pub fn handle_setup_with_progress(
+    args: &[String],
+    env_vars: &BTreeMap<String, String>,
+    cli_engine_override: Option<ContainerEngine>,
+    oci_pin: &OciImagePin,
+    on_progress: &mut dyn FnMut(&str),
 ) -> CliOutcome {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         return CliOutcome {
@@ -86,7 +120,7 @@ pub fn handle_setup(
         Ok(opts) => opts,
         Err(msg) => return usage_err(&msg),
     };
-    run_setup(&opts, env_vars, cli_engine_override, oci_pin)
+    run_setup(&opts, env_vars, cli_engine_override, oci_pin, on_progress)
 }
 
 fn run_setup(
@@ -94,30 +128,14 @@ fn run_setup(
     env_vars: &BTreeMap<String, String>,
     cli_engine_override: Option<ContainerEngine>,
     oci_pin: &OciImagePin,
+    on_progress: &mut dyn FnMut(&str),
 ) -> CliOutcome {
-    let config_path = match resolve_config_path(env_vars) {
-        Ok(p) => Some(p),
-        Err(_) if !opts.persist => None,
-        Err(err) => return runtime_err(&format!("config path error: {err}")),
+    let (config_path, mut cfg, configured) = match load_setup_config(opts.persist, env_vars) {
+        Ok(loaded) => loaded,
+        Err(msg) => return runtime_err(&msg),
     };
-    let mut cfg = match &config_path {
-        Some(path) => match XsimConfig::load_from_path(path) {
-            Ok(c) => c,
-            Err(err) => return runtime_err(&format!("load config failed: {err}")),
-        },
-        None => XsimConfig::default(),
-    };
-    let configured = match cfg.container_engine.as_deref() {
-        Some(raw) => match ContainerEngine::parse_name(raw) {
-            Ok(eng) => Some(eng),
-            Err(err) => return runtime_err(&err.to_string()),
-        },
-        None => None,
-    };
-
-    let distro = detect_host_distro();
-    let plan = install_plan_for_distro(distro);
-    let mut probe = probe_host_engines();
+    let plan = install_plan_for_distro(detect_host_distro());
+    let mut probe = probe_host_engines_with_env(env_vars);
     let mut selection = resolve_engine(cli_engine_override, configured, probe);
 
     let (applied, action_note) = match maybe_apply_install(opts, selection, &plan) {
@@ -125,7 +143,7 @@ fn run_setup(
         Err(msg) => return runtime_err(&msg),
     };
     if applied {
-        probe = probe_host_engines();
+        probe = probe_host_engines_with_env(env_vars);
         selection = resolve_engine(cli_engine_override, configured, probe);
     }
 
@@ -135,19 +153,31 @@ fn run_setup(
             None
         }
     };
-
     let persisted =
         match maybe_persist_config(opts, config_path.as_deref(), &mut cfg, selected_engine) {
             Ok(saved) => saved,
             Err(msg) => return runtime_err(&msg),
         };
+    let pulled = match maybe_pull_oci_image(
+        opts,
+        env_vars,
+        selected_engine.or(cli_engine_override).or(configured),
+        &oci_pin.pinned_ref(),
+        on_progress,
+    ) {
+        Ok(did_pull) => did_pull,
+        Err(msg) => return runtime_err(&msg),
+    };
 
     let report = SetupReport {
         ok: true,
         selection: selection_label(selection),
         selected_engine: selected_engine.map(ContainerEngine::as_str),
-        persisted,
-        applied,
+        actions: SetupActions {
+            persisted,
+            pulled,
+            applied,
+        },
         mode: opts.mode.as_str(),
         config_path: config_path.map(|p| p.display().to_string()),
         configured_engine: cfg.container_engine,
@@ -156,19 +186,50 @@ fn run_setup(
         install_plan: plan,
         action_note,
     };
-    format_setup_output(opts.json, &report)
+    format_setup_output(opts.output, &report)
+}
+
+fn load_setup_config(
+    persist: bool,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<
+    (
+        Option<std::path::PathBuf>,
+        XsimConfig,
+        Option<ContainerEngine>,
+    ),
+    String,
+> {
+    let config_path = match resolve_config_path(env_vars) {
+        Ok(p) => Some(p),
+        Err(_) if !persist => None,
+        Err(err) => return Err(format!("config path error: {err}")),
+    };
+    let cfg = match &config_path {
+        Some(path) => {
+            XsimConfig::load_from_path(path).map_err(|err| format!("load config failed: {err}"))?
+        }
+        None => XsimConfig::default(),
+    };
+    let configured = match cfg.container_engine.as_deref() {
+        Some(raw) => Some(ContainerEngine::parse_name(raw).map_err(|err| err.to_string())?),
+        None => None,
+    };
+    Ok((config_path, cfg, configured))
 }
 
 fn parse_setup_args(args: &[String]) -> Result<SetupOptions, String> {
-    let mut json = false;
+    let mut output = OutputFormat::Text;
     let mut persist = false;
+    let mut pull = false;
     let mut apply = false;
     let mut mode = InstallMode::Cli;
     let mut idx = 0_usize;
     while let Some(arg) = args.get(idx) {
         match arg.as_str() {
-            "--json" => json = true,
+            "--json" => output = OutputFormat::Json,
             "--persist" => persist = true,
+            "--pull" => pull = true,
             "--apply" => apply = true,
             "--mode" => {
                 let next_idx = idx.saturating_add(1);
@@ -189,11 +250,37 @@ fn parse_setup_args(args: &[String]) -> Result<SetupOptions, String> {
         idx = idx.saturating_add(1);
     }
     Ok(SetupOptions {
-        json,
+        output,
         persist,
+        pull,
         apply,
         mode,
     })
+}
+
+fn maybe_pull_oci_image(
+    opts: &SetupOptions,
+    env_vars: &BTreeMap<String, String>,
+    engine: Option<ContainerEngine>,
+    image_ref: &str,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<bool, String> {
+    if !opts.pull {
+        return Ok(false);
+    }
+    let Some(engine) = engine else {
+        return Err(
+            "no container engine available to pull the xsim runtime image; pass --apply or --engine docker"
+                .to_owned(),
+        );
+    };
+    let pulled = ensure_oci_image_present(engine, image_ref, env_vars, on_progress)?;
+    if !pulled {
+        on_progress(&format!(
+            "xsim runtime image already cached locally ({image_ref})"
+        ));
+    }
+    Ok(pulled)
 }
 
 fn parse_mode(raw: &str) -> Result<InstallMode, String> {
@@ -232,7 +319,7 @@ fn maybe_apply_install(
     };
     let mut command = Command::new(prog);
     command.args(rest);
-    if opts.json {
+    if opts.output == OutputFormat::Json {
         command.stdin(Stdio::null()).stdout(Stdio::null());
     }
     let status = command
@@ -270,15 +357,19 @@ fn maybe_persist_config(
     Ok(true)
 }
 
-fn format_setup_output(json: bool, report: &SetupReport) -> CliOutcome {
-    if json {
+fn format_setup_output(output: OutputFormat, report: &SetupReport) -> CliOutcome {
+    if output == OutputFormat::Json {
         return json_ok(report);
     }
     let engine_text = report.selected_engine.unwrap_or("none");
     let config_text = report.config_path.as_deref().unwrap_or("<none>");
     let stdout = format!(
-        "selection: {}\nselected_engine: {engine_text}\npinned_oci_ref: {}\nconfig_path: {config_text}\npersisted: {}\napplied: {}\n",
-        report.selection, report.pinned_oci_ref, report.persisted, report.applied
+        "selection: {}\nselected_engine: {engine_text}\npinned_oci_ref: {}\nconfig_path: {config_text}\npersisted: {}\npulled: {}\napplied: {}\n",
+        report.selection,
+        report.pinned_oci_ref,
+        report.actions.persisted,
+        report.actions.pulled,
+        report.actions.applied
     );
     CliOutcome {
         exit_code: 0,
@@ -305,8 +396,24 @@ fn runtime_err(msg: &str) -> CliOutcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{EngineSelection, install_plan_for_distro, maybe_apply_install, parse_setup_args};
+    use super::{
+        ContainerEngine, EngineSelection, OciImagePin, handle_setup, install_plan_for_distro,
+        maybe_apply_install, parse_setup_args,
+    };
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use xsim_runtime::DistroFamily;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
 
     #[test]
     fn json_apply_isolates_installer_stdin_and_stdout() -> Result<(), String> {
@@ -317,9 +424,65 @@ mod tests {
             "/bin/sh",
             "-c",
             "test /proc/self/fd/0 -ef /dev/null && test /proc/self/fd/1 -ef /dev/null && echo progress",
-        ].map(str::to_owned).to_vec();
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let (applied, _) = maybe_apply_install(&opts, EngineSelection::PromptInstallPodman, &plan)?;
         assert!(applied);
+        Ok(())
+    }
+
+    #[test]
+    fn setup_pull_checks_and_pulls_missing_pinned_image() -> Result<(), String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let guard = TempDirGuard(PathBuf::from(format!("/tmp/xsim-setup-pull-{nanos}")));
+        let bin_dir = guard.0.join("bin");
+        fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+        let marker = guard.0.join("pulled.marker");
+        let podman = bin_dir.join("podman");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"exists\" ]; then\n  [ -f \"{}\" ] && exit 0 || exit 1\nfi\nif [ \"$1\" = \"pull\" ]; then\n  echo \"Downloading layer 1\" >&2\n  : > \"{}\"\n  exit 0\nfi\nexit 1\n",
+            marker.display(),
+            marker.display()
+        );
+        fs::write(&podman, script).map_err(|e| e.to_string())?;
+        fs::set_permissions(&podman, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_owned(), bin_dir.display().to_string());
+        env.insert(
+            "XSIM_CONFIG_DIR".to_owned(),
+            guard.0.join("cfg").display().to_string(),
+        );
+        let oci_pin = OciImagePin::parse_toml(crate::PINNED_OCI_TOML).map_err(|e| e.to_string())?;
+
+        let first = handle_setup(
+            &["--json".to_owned(), "--pull".to_owned()],
+            &env,
+            Some(ContainerEngine::Podman),
+            &oci_pin,
+        );
+        assert_eq!(first.exit_code, 0, "{}", first.stderr);
+        assert!(first.stderr.contains("Pulling xsim runtime image"));
+        assert!(first.stderr.contains("Downloading layer 1"));
+        let first_json: serde_json::Value =
+            serde_json::from_str(&first.stdout).map_err(|e| e.to_string())?;
+        assert_eq!(first_json["pulled"], true);
+
+        let second = handle_setup(
+            &["--json".to_owned(), "--pull".to_owned()],
+            &env,
+            Some(ContainerEngine::Podman),
+            &oci_pin,
+        );
+        assert_eq!(second.exit_code, 0, "{}", second.stderr);
+        assert!(second.stderr.contains("already cached locally"));
+        let second_json: serde_json::Value =
+            serde_json::from_str(&second.stdout).map_err(|e| e.to_string())?;
+        assert_eq!(second_json["pulled"], false);
         Ok(())
     }
 }

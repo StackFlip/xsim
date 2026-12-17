@@ -28,7 +28,7 @@ use xsim_runtime::supervisor::{
 use xsim_runtime::tz::{is_valid_timezone_name, resolve_host_timezone};
 use xsim_runtime::{
     CONTAINER_SESSION_MOUNT, ContainerEngine, DiscoveredRuntime, EMBEDDED_IN_CONTAINER_BOOT_PY,
-    PreparedSessionLaunch, SpawnEnv, build_exec_spawn_argv_with_env,
+    PreparedSessionLaunch, SpawnEnv, build_exec_spawn_argv_with_env, ensure_oci_image_present,
 };
 
 use crate::store::{
@@ -708,14 +708,11 @@ impl SpawnedDaemons {
     }
 }
 
-/// Boot a simulator device via detached OCI container and host `iokit-power-bridge`/`xsim-gpud`/`xsim-serve`.
-///
-/// Admits the session through [`FleetSupervisor`] (`LeaseOwnerKind::Simctl`) and supports shared
-/// per-Vulkan-UUID `xsim-gpud` multiplexing with safe fallback for `lavapipe` and isolated tests.
-///
-/// # Errors
-/// Returns an error string on admission denial, binary resolution failure, container startup error, or timeout.
-pub(crate) fn boot_device(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "orchestrates admission lease, host daemons, OCI image pull, and readiness wait with live progress"
+)]
+pub(crate) fn boot_device_with_progress(
     paths: &XsimPaths,
     runtime: &DiscoveredRuntime,
     device: &StoredDevice,
@@ -723,8 +720,14 @@ pub(crate) fn boot_device(
     fresh: bool,
     env_vars: &BTreeMap<String, String>,
     _device_guard: File,
+    on_progress: &mut dyn FnMut(&str),
 ) -> Result<SessionRecord, String> {
     let udid = &device.udid;
+    let mode = if fresh { "fresh" } else { "boot" };
+    on_progress(&format!(
+        "[boot 1/5] Preparing simulator {} ({udid}) ({mode})...",
+        device.name
+    ));
     let backend = CiProfile::from_env(env_vars)?.gpu_backend;
     let requested_uuid = requested_gpu_uuid(backend, env_vars)?;
     let policy = admission_policy_from_env(env_vars, backend, detect_host_total_memory_bytes());
@@ -741,6 +744,7 @@ pub(crate) fn boot_device(
     prepare_socket_dir(&socket_dir)?;
 
     let container_name = format!("xsim-{session_id}");
+    let image_ref = resolve_detached_image(runtime, env_vars);
     let (prog, argv) = build_detached_run_argv(
         &layout,
         runtime,
@@ -752,6 +756,7 @@ pub(crate) fn boot_device(
         env_vars,
     )?;
 
+    on_progress("[boot 2/5] Starting host display, audio, and power daemons...");
     let daemons = start_daemons_and_launch_container(
         paths,
         &layout,
@@ -759,11 +764,13 @@ pub(crate) fn boot_device(
         udid,
         &socket_dir,
         &container_name,
+        &image_ref,
         engine,
         env_vars,
         &policy,
         prog,
         &argv,
+        on_progress,
     )?;
     match finalize_boot_session(
         paths,
@@ -774,6 +781,7 @@ pub(crate) fn boot_device(
         env_vars,
         &supervisor,
         lease_guard,
+        on_progress,
     ) {
         Ok(record) => Ok(record),
         Err(err) => {
@@ -798,9 +806,17 @@ fn finalize_boot_session(
     env_vars: &BTreeMap<String, String>,
     supervisor: &FleetSupervisor,
     lease_guard: xsim_runtime::supervisor::LeaseGuard,
+    on_progress: &mut dyn FnMut(&str),
 ) -> Result<SessionRecord, String> {
-    let record =
-        wait_launched_container_and_record(paths, layout, device, daemons, engine, env_vars)?;
+    let record = wait_launched_container_and_record(
+        paths,
+        layout,
+        device,
+        daemons,
+        engine,
+        env_vars,
+        on_progress,
+    )?;
     let serve_pid = record
         .serve_pid
         .ok_or_else(|| "missing xsim-serve pid after boot".to_owned())?;
@@ -1212,7 +1228,7 @@ fn launch_detached_container_with_stale_retry(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "spawns host power/gpud/serve daemons and overlaps podman run with gpud Vulkan init"
+    reason = "spawns host power/gpud/serve daemons, ensures OCI image, and launches detached container"
 )]
 fn start_daemons_and_launch_container(
     paths: &XsimPaths,
@@ -1221,11 +1237,13 @@ fn start_daemons_and_launch_container(
     udid: &str,
     socket_dir: &Path,
     container_name: &str,
+    image_ref: &str,
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
     policy: &HostAdmissionPolicy,
     prog: &'static str,
     argv: &[String],
+    on_progress: &mut dyn FnMut(&str),
 ) -> Result<SpawnedDaemons, String> {
     let (p_res, g_res, s_res, run_res) = thread::scope(|s| {
         let p =
@@ -1248,7 +1266,12 @@ fn start_daemons_and_launch_container(
             .join()
             .unwrap_or_else(|_| Err("serve daemon spawn panicked".to_owned()));
         let run_res = if p_res.is_ok() && s_res.is_ok() {
-            launch_detached_container_with_stale_retry(prog, argv, container_name)
+            ensure_oci_image_present(engine, image_ref, env_vars, on_progress).and_then(|_| {
+                on_progress(&format!(
+                    "[boot 3/5] Launching container `{container_name}`..."
+                ));
+                launch_detached_container_with_stale_retry(prog, argv, container_name)
+            })
         } else {
             Err("skipped container launch after host daemon failure".to_owned())
         };
@@ -2511,6 +2534,18 @@ fn insert_run_env_arg(argv: &mut Vec<String>, key: &str, value: &str) -> Result<
     Ok(())
 }
 
+fn resolve_detached_image(
+    runtime: &DiscoveredRuntime,
+    env_vars: &BTreeMap<String, String>,
+) -> String {
+    if let Some(image_override) = env_vars.get("XSIM_OCI_IMAGE")
+        && !image_override.trim().is_empty()
+    {
+        return image_override.trim().to_owned();
+    }
+    runtime.manifest.image.clone()
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "detached OCI boot command construction"
@@ -2534,11 +2569,7 @@ fn build_detached_run_argv(
         "full".to_owned()
     };
     let mut manifest = runtime.manifest.clone();
-    if let Some(image_override) = env_vars.get("XSIM_OCI_IMAGE")
-        && !image_override.trim().is_empty()
-    {
-        image_override.trim().clone_into(&mut manifest.image);
-    }
+    manifest.image = resolve_detached_image(runtime, env_vars);
     let launch = PreparedSessionLaunch {
         engine,
         session_id: session_id.to_owned(),
@@ -2584,6 +2615,7 @@ fn wait_launched_container_and_record(
     daemons: &SpawnedDaemons,
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
+    on_progress: &mut dyn FnMut(&str),
 ) -> Result<SessionRecord, String> {
     let timeout_secs = env_vars
         .get("XSIM_BOOT_TIMEOUT_SECS")
@@ -2610,7 +2642,13 @@ fn wait_launched_container_and_record(
         session_dir: layout.session_dir.clone(),
     };
     save_session_record(paths, &temp_rec)?;
-    wait_for_boot_ready(&temp_rec, Duration::from_secs(timeout_secs))?;
+    on_progress("[boot 4/5] Waiting for guest launchd_sim and first SpringBoard frame...");
+    wait_for_boot_ready_since_with_progress(
+        &temp_rec,
+        Instant::now(),
+        Duration::from_secs(timeout_secs),
+        on_progress,
+    )?;
     Ok(temp_rec)
 }
 
@@ -2628,8 +2666,18 @@ pub(crate) fn wait_for_boot_ready_since(
     start: Instant,
     timeout: Duration,
 ) -> Result<(), String> {
-    // An arbitrary positive seconds override can exceed the range of Instant.
+    wait_for_boot_ready_since_with_progress(record, start, timeout, &mut |_| {})
+}
+
+fn wait_for_boot_ready_since_with_progress(
+    record: &SessionRecord,
+    start: Instant,
+    timeout: Duration,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<(), String> {
     let serve_sock = record.socket_dir.join("serve.sock");
+    let phases_path = record.session_dir.join("boot-phases.json");
+    let mut reported_phases = 0_u8;
     let mut last_liveness_check = Instant::now();
     loop {
         if let Some(health) = probe_serve_health(&serve_sock)
@@ -2642,6 +2690,7 @@ pub(crate) fn wait_for_boot_ready_since(
         let now = Instant::now();
         if now.duration_since(last_liveness_check) >= Duration::from_secs(1) {
             last_liveness_check = now;
+            report_guest_boot_phase(&phases_path, &mut reported_phases, on_progress);
             let alive = fast_proc_alive(record)
                 .unwrap_or_else(|| container_is_running(&record.engine, &record.container_name));
             if !alive {
@@ -2663,6 +2712,40 @@ pub(crate) fn wait_for_boot_ready_since(
             .as_secs()
             .saturating_add(u64::from(timeout.subsec_nanos() != 0))
     ))
+}
+
+fn report_guest_boot_phase(
+    phases_path: &Path,
+    reported_bitmask: &mut u8,
+    on_progress: &mut dyn FnMut(&str),
+) {
+    let Ok(raw) = fs::read_to_string(phases_path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let Some(phases) = val.get("phases_ms").and_then(|v| v.as_object()) else {
+        return;
+    };
+    for (bit, key, label) in [
+        (
+            1_u8,
+            "darlingserver_ready_ms",
+            "guest launchd environment initialized",
+        ),
+        (
+            2_u8,
+            "register_and_import_ui_ms",
+            "SpringBoard UI jobs dispatched",
+        ),
+        (4_u8, "first_frame_ms", "first guest display frame rendered"),
+    ] {
+        if (*reported_bitmask & bit) == 0 && phases.contains_key(key) {
+            *reported_bitmask |= bit;
+            on_progress(&format!("  [guest] {label}"));
+        }
+    }
 }
 
 /// Freeze a booted simulator container to zero CPU via cgroup v2 `cgroup.freeze` (or engine `pause`).

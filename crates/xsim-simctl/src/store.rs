@@ -170,17 +170,54 @@ pub fn lock_device_set(paths: &XsimPaths) -> Result<File, String> {
     lock_file(&dir.join(".device_set.lock"))
 }
 
-/// Hold an exclusive advisory lock on a stable file across data file replacements.
+/// Hold an exclusive advisory lock on a stable file across data file replacements,
+/// emitting a waiting diagnostic with owning PID on contention and recording our PID.
 pub(crate) fn lock_file(lock_path: &Path) -> Result<File, String> {
-    let file = File::options()
+    lock_file_with_notice(lock_path, |msg| {
+        use std::io::Write as _;
+        let mut err = std::io::stderr().lock();
+        drop(err.write_all(msg.as_bytes()));
+        drop(err.write_all(b"\n"));
+        drop(err.flush());
+    })
+}
+
+pub(crate) fn lock_file_with_notice(
+    lock_path: &Path,
+    mut on_wait: impl FnMut(&str),
+) -> Result<File, String> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let mut file = File::options()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(lock_path)
         .map_err(|e| format!("open `{}` failed: {e}", lock_path.display()))?;
-    file.lock()
-        .map_err(|e| format!("lock `{}` failed: {e}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            let holder = fs::read_to_string(lock_path)
+                .ok()
+                .map(|raw| raw.trim().to_owned())
+                .filter(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or_else(|| "unknown".to_owned());
+            on_wait(&format!(
+                "waiting for lock {} (held by PID {holder})...",
+                lock_path.display()
+            ));
+            file.lock()
+                .map_err(|e| format!("lock `{}` failed: {e}", lock_path.display()))?;
+        }
+        Err(fs::TryLockError::Error(e)) => {
+            return Err(format!("lock `{}` failed: {e}", lock_path.display()));
+        }
+    }
+    drop(file.seek(SeekFrom::Start(0)));
+    drop(file.set_len(0));
+    drop(writeln!(file, "{}", process::id()));
+    drop(file.flush());
     Ok(file)
 }
 
@@ -721,5 +758,42 @@ mod tests {
         let set: DeviceSet = serde_json::from_str(legacy).unwrap();
         assert_eq!(set.devices.len(), 0);
         assert_eq!(set.pairs.len(), 0);
+    }
+
+    #[test]
+    fn lock_file_writes_pid_and_reports_contention_with_holder_pid() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = PathBuf::from(format!("/tmp/xsim-lock-{}-{nanos}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join(".device_set.lock");
+        let guard = lock_file(&lock_path).unwrap();
+        assert_eq!(
+            fs::read_to_string(&lock_path).unwrap().trim(),
+            process::id().to_string()
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let mut notices = Vec::new();
+            let g2 = lock_file_with_notice(&lock_path, |msg| {
+                notices.push(msg.to_owned());
+                if tx.send(()).is_err() {}
+            })
+            .unwrap();
+            drop(g2);
+            notices
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
+        drop(guard);
+        let notices = waiter.join().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("waiting for lock "), "{notices:?}");
+        assert!(
+            notices[0].contains(&format!("(held by PID {})...", process::id())),
+            "{notices:?}"
+        );
+        assert!(fs::remove_dir_all(&dir).is_ok());
     }
 }

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{PresentMode, TargetFpsTier, ViewerConfig, ViewerConfigError};
 
 /// CLI usage summary for `xsim viewer` and `xsim-viewer`.
-pub const VIEWER_USAGE: &str = "usage: xsim viewer [--shm-path <PATH>] [--gpud-socket <PATH>] [--display-id <ID>] [--serve-socket <PATH> | --serve-http <ADDR:PORT>] [--backend auto|hardware|lavapipe] [--fps-tier 30|60|120] [--present-mode mailbox|fifo] [--width <PX>] [--height <PX>] [--no-toolbar] [--sync-clipboard] [--screenshot-dir <DIR>] [--headless-bench <FRAMES>] [--exit-after-frames <N>] [--exit-after-ms <MS>] [--report-json <PATH>] [--quiet]";
+pub const VIEWER_USAGE: &str = "usage: xsim viewer [booted|<udid>|<name>] [--shm-path <PATH>] [--gpud-socket <PATH>] [--display-id <ID>] [--serve-socket <PATH> | --serve-http <ADDR:PORT>] [--backend auto|hardware|lavapipe] [--fps-tier 30|60|120] [--present-mode mailbox|fifo] [--width <PX>] [--height <PX>] [--no-toolbar] [--sync-clipboard] [--screenshot-dir <DIR>] [--headless-bench <FRAMES>] [--exit-after-frames <N>] [--exit-after-ms <MS>] [--report-json <PATH>] [--quiet]";
 
 /// Default portrait desktop viewport width (matching `1170x2532` aspect ratio).
 pub const DEFAULT_WINDOW_WIDTH: u32 = 420;

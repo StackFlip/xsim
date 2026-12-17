@@ -191,7 +191,7 @@ fn execute_simctl_with_stdio(
         ),
         SimctlCommand::Delete { target } => exec_delete(ctx, target),
         SimctlCommand::Erase { target } => exec_erase(ctx, target),
-        SimctlCommand::Boot { device, fresh } => exec_boot(ctx, device, *fresh),
+        SimctlCommand::Boot { device, fresh } => exec_boot(ctx, device, *fresh, stream_stdio),
         SimctlCommand::Prewarm { device } => exec_prewarm(ctx, device),
         SimctlCommand::Standby { device } => exec_standby(ctx, device),
         SimctlCommand::Shutdown { device, standby } => exec_shutdown(ctx, device, *standby),
@@ -223,11 +223,15 @@ fn execute_simctl_with_stdio(
         } => exec_get_app_container(ctx, device, bundle_id, *kind),
         SimctlCommand::Io { device, action } => exec_io(ctx, device, action),
         SimctlCommand::OpenUrl { device, url } => exec_openurl(ctx, device, url),
-        other => execute_developer_command(ctx, other),
+        other => execute_developer_command(ctx, other, stream_stdio),
     }
 }
 
-fn execute_developer_command(ctx: &SimctlContext, cmd: &SimctlCommand) -> SimctlOutcome {
+fn execute_developer_command(
+    ctx: &SimctlContext,
+    cmd: &SimctlCommand,
+    stream_stdio: bool,
+) -> SimctlOutcome {
     match cmd {
         SimctlCommand::Preset { device, preset } => preset.execute(ctx, device),
         SimctlCommand::Snapshot { action, json } => crate::snapshot::execute(ctx, action, *json),
@@ -257,7 +261,9 @@ fn execute_developer_command(ctx: &SimctlContext, cmd: &SimctlCommand) -> Simctl
         SimctlCommand::AddMedia { device, paths } => {
             crate::dev_ops::exec_addmedia(ctx, device, paths)
         }
-        SimctlCommand::Log { device, action } => crate::dev_ops::exec_log(ctx, device, action),
+        SimctlCommand::Log { device, action } => {
+            crate::dev_ops::exec_log(ctx, device, action, stream_stdio)
+        }
         other => crate::extra_cmds::execute_stage_i_cmd(ctx, other),
     }
 }
@@ -853,7 +859,12 @@ fn try_fast_boot_from_standby(ctx: &SimctlContext, selector: &str) -> Option<Sim
     }
 }
 
-fn exec_boot(ctx: &SimctlContext, selector: &str, fresh: bool) -> SimctlOutcome {
+fn exec_boot(
+    ctx: &SimctlContext,
+    selector: &str,
+    fresh: bool,
+    stream_stdio: bool,
+) -> SimctlOutcome {
     if !fresh && let Some(out) = try_fast_boot_from_standby(ctx, selector) {
         return out;
     }
@@ -904,10 +915,46 @@ fn exec_boot(ctx: &SimctlContext, selector: &str, fresh: bool) -> SimctlOutcome 
         Ok(r) => r,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    if let Err(err) = boot_and_flush(ctx, rt, &dev, fresh) {
-        return SimctlOutcome::err(1, err);
+    run_boot_with_progress(ctx, rt, &dev, fresh, stream_stdio)
+}
+
+fn run_boot_with_progress(
+    ctx: &SimctlContext,
+    rt: &DiscoveredRuntime,
+    dev: &StoredDevice,
+    fresh: bool,
+    stream_stdio: bool,
+) -> SimctlOutcome {
+    let mut buffered_stderr = String::new();
+    let mut emit = |line: &str| {
+        if stream_stdio {
+            use std::io::Write as _;
+            let mut err_lock = std::io::stderr().lock();
+            drop(err_lock.write_all(line.as_bytes()));
+            drop(err_lock.write_all(b"\n"));
+            drop(err_lock.flush());
+        } else {
+            buffered_stderr.push_str(line);
+            buffered_stderr.push('\n');
+        }
+    };
+    if let Err(err) = boot_and_flush(ctx, rt, dev, fresh, &mut emit) {
+        return SimctlOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("{buffered_stderr}{err}\n"),
+            raw_stdout: None,
+        };
     }
-    touch_last_booted_at(ctx, &dev.udid)
+    emit(&format!(
+        "[boot 5/5] Simulator {} ({}) ready.",
+        dev.name, dev.udid
+    ));
+    let mut out = touch_last_booted_at(ctx, &dev.udid);
+    if !buffered_stderr.is_empty() {
+        out = out.with_warnings(&buffered_stderr);
+    }
+    out
 }
 
 fn boot_and_flush(
@@ -915,8 +962,9 @@ fn boot_and_flush(
     rt: &DiscoveredRuntime,
     dev: &StoredDevice,
     fresh: bool,
+    on_progress: &mut dyn FnMut(&str),
 ) -> Result<SessionRecord, String> {
-    let record = crate::preset::boot(ctx, rt, dev, fresh)?;
+    let record = crate::preset::boot_with_progress(ctx, rt, dev, fresh, on_progress)?;
     if let Err(err) = flush_pending_offline_apps(ctx, &record, rt) {
         return Err(rollback_boot(ctx, &record, err));
     }
@@ -1240,7 +1288,7 @@ fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
         &device_layout(&ctx.paths, &dev.udid).data_dir,
         &ctx.env_vars,
     );
-    let record = match boot_and_flush(ctx, rt, &dev, false) {
+    let record = match boot_and_flush(ctx, rt, &dev, false, &mut |_| {}) {
         Ok(record) => record,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -1551,7 +1599,7 @@ fn bootstatus_session(
             )
             .map_err(failure)?;
             let launch = bootstatus_launch_context(ctx);
-            boot_and_flush(&launch, rt, dev, false).map_err(failure)?
+            boot_and_flush(&launch, rt, dev, false, &mut |_| {}).map_err(failure)?
         }
         SessionState::Dead => {
             return Err(SimctlOutcome::err(
