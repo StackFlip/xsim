@@ -22,8 +22,8 @@ use xsim_runtime::{
     resolve_engine,
 };
 use xsim_serve::{FRAME_MAGIC, VideoCodec};
-use xsim_simctl::execute::{SimctlContext, execute_simctl};
-use xsim_simctl::parse_simctl_args;
+use xsim_simctl::execute::{SimctlContext, execute_simctl, execute_simctl_streaming};
+use xsim_simctl::{parse_simctl_args, simctl_command_streams_stdio};
 use xsim_viewer::{PresentMode, TargetFpsTier, VIEWER_USAGE, ViewerConfig};
 
 /// Standard BSD `EX_USAGE` exit code for malformed CLI arguments or flags.
@@ -295,9 +295,12 @@ pub fn try_run_streaming_stdio(
 }
 
 impl CliInvocation<'_> {
-    /// Serve RPC or MCP interactively, returning the exit code when handled.
+    /// Serve RPC, MCP, or streaming `simctl` commands interactively, returning exit code when handled.
     #[must_use]
     pub fn try_run_streaming_stdio(&self) -> Option<i32> {
+        if self.cmd == "simctl" && simctl_command_streams_stdio(&self.rest) {
+            return Some(self.run_streaming_simctl());
+        }
         if !matches!(self.cmd.as_str(), "rpc" | "mcp") {
             return None;
         }
@@ -321,6 +324,57 @@ impl CliInvocation<'_> {
                 1
             }
         })
+    }
+
+    fn run_streaming_simctl(&self) -> i32 {
+        let parsed = match parse_simctl_args(&self.rest) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                drop(io::stderr().write_all(format!("simctl error: {err}\n").as_bytes()));
+                return EXIT_USAGE;
+            }
+        };
+        let engine = match self.engine {
+            Some(eng) => eng,
+            None => match resolve_active_engine(None, self.env_vars) {
+                Ok(cfg) => cfg.active_engine,
+                Err(msg) => {
+                    drop(io::stderr().write_all(format!("config error: {msg}\n").as_bytes()));
+                    return 1;
+                }
+            },
+        };
+        let paths = match XsimPaths::from_env_map(self.env_vars) {
+            Ok(p) => p,
+            Err(err) => {
+                drop(io::stderr().write_all(format!("simctl path error: {err}\n").as_bytes()));
+                return 1;
+            }
+        };
+        let ctx = SimctlContext {
+            paths,
+            engine,
+            env_vars: self.env_vars.clone(),
+            stdin_bytes: None,
+        };
+        let res = execute_simctl_streaming(&parsed, &ctx);
+        if let Some(raw_bytes) = res.raw_stdout
+            && io::stdout().lock().write_all(&raw_bytes).is_err()
+        {
+            return 1;
+        }
+        if !res.stdout.is_empty() {
+            let mut out = io::stdout().lock();
+            if out.write_all(res.stdout.as_bytes()).is_err() || out.flush().is_err() {
+                return 1;
+            }
+        }
+        if !res.stderr.is_empty() {
+            let mut err = io::stderr().lock();
+            drop(err.write_all(res.stderr.as_bytes()));
+            drop(err.flush());
+        }
+        res.exit_code
     }
 }
 

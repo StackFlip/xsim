@@ -285,6 +285,18 @@ const PARAMS_TEMPLATE: &[ParamSpec] = &[
     P_ARGS_OPT,
 ];
 
+const PARAMS_RUNTIME: &[ParamSpec] = &[
+    ParamSpec {
+        name: "action",
+        description: "Runtime subcommand (list, add, delete)",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &["list", "add", "delete"],
+        binding: CliBinding::Positional,
+    },
+    P_ARGS_OPT,
+];
+
 const PARAMS_BOOTSTATUS: &[ParamSpec] = &[
     P_DEVICE_REQ,
     ParamSpec {
@@ -917,6 +929,21 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         reads_stdin: false,
         safety: MUTATING,
         params: PARAMS_TEMPLATE,
+        result_key: None,
+    },
+    CommandSpec {
+        cli_verb: "runtime",
+        rpc_method: "sim.runtime",
+        mcp_name: "sim_runtime",
+        category: "lifecycle",
+        summary: "List, stage or prepare, and delete iOS simulator runtimes",
+        usage: "runtime <list [available] [--json]|add <path> [--coresim-root <dir>] [--catalog-dir <dir>] [--dyld-cache-dir <dir>]|delete <id|version>>",
+        fixed_prefix: &["runtime"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: MUTATING,
+        params: PARAMS_RUNTIME,
         result_key: None,
     },
     CommandSpec {
@@ -1915,6 +1942,11 @@ mod tests {
                 json!({"action": "capture", "args": ["booted"]}),
                 json!({"action": "list", "args": ["--json"]}),
                 json!({"action": "delete", "args": ["tpl1"]}),
+            ],
+            "sim.runtime" => vec![
+                json!({"action": "list", "args": ["--json"]}),
+                json!({"action": "add", "args": ["/tmp/iOS_26.5.dmg", "--coresim-root", "/tmp/coresim", "--catalog-dir", "/tmp/catalog"]}),
+                json!({"action": "delete", "args": ["26.5"]}),
             ],
             "sim.shutdown" => vec![
                 json!({"device": "booted"}),

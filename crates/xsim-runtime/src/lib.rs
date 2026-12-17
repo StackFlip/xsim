@@ -8,6 +8,7 @@ pub mod manifest;
 pub mod multi_os;
 pub mod onboarding;
 pub mod pool;
+pub mod prepare;
 pub mod supervisor;
 pub mod tz;
 
@@ -16,11 +17,16 @@ pub use manifest::{
     CatalogMeta, CoreSimMeta, DiscoveredRuntime, DyldCacheMeta, EMBEDDED_IN_CONTAINER_BOOT_PY,
     GuestDiagnostics, OverlayMeta, PreparedRuntimeManifest, PreparedSessionLaunch, SpawnEnv,
     build_exec_spawn_argv, build_exec_spawn_argv_with_env, device_type_identifier_for_name,
-    discover_prepared_runtimes, resolve_guest_binary, runtime_identifier_for_version,
+    discover_prepared_runtimes, ensure_runtimes_dir_complete_for_pruning, resolve_guest_binary,
+    runtime_identifier_for_version,
 };
 pub use onboarding::{
     DistroFamily, EngineInstallPlan, detect_host_distro, install_plan_for_distro,
     parse_mountinfo_fs_type, parse_os_release, probe_filesystem_type, probe_host_engines,
+};
+pub use prepare::{
+    DmgPreflightPlan, RuntimeAddInput, RuntimeStageResult, add_runtime, preflight_dmg_add,
+    remove_prepared_runtime_tree, validate_catalog_dir, validate_coresim_root,
 };
 
 use std::fmt;

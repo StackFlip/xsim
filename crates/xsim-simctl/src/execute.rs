@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use xsim_core::env::XsimPaths;
-use xsim_runtime::{ContainerEngine, DiscoveredRuntime, discover_prepared_runtimes};
+use xsim_runtime::{
+    ContainerEngine, DiscoveredRuntime, discover_prepared_runtimes,
+    ensure_runtimes_dir_complete_for_pruning,
+};
 
 use crate::session::{
     SessionState, extract_simctl_child_env, inspect_session_state, inspect_standby_fast,
@@ -19,7 +22,7 @@ use crate::session::{
 };
 use crate::store::{
     DeviceSet, SessionRecord, StoredDevice, device_layout, find_app_bundle, generate_uuid_v4_upper,
-    load_device_set, load_session_record, now_epoch_secs, resolve_device, resolve_runtime,
+    load_device_set, load_session_record, now_epoch_secs, resolve_device, resolve_runtime_in_dir,
     update_device_set,
 };
 use crate::{
@@ -147,6 +150,20 @@ pub(crate) fn load_reconciled_state(ctx: &SimctlContext) -> Result<LoadedState, 
 /// Execute a parsed [`SimctlCommand`] cleanly against `XSIM_RUNTIMES_DIR` and `XSIM_STATE_DIR`.
 #[must_use]
 pub fn execute_simctl(cmd: &SimctlCommand, ctx: &SimctlContext) -> SimctlOutcome {
+    execute_simctl_with_stdio(cmd, ctx, false)
+}
+
+/// Execute a parsed [`SimctlCommand`], streaming live progress/logs directly to `stderr`/`stdout`.
+#[must_use]
+pub fn execute_simctl_streaming(cmd: &SimctlCommand, ctx: &SimctlContext) -> SimctlOutcome {
+    execute_simctl_with_stdio(cmd, ctx, true)
+}
+
+fn execute_simctl_with_stdio(
+    cmd: &SimctlCommand,
+    ctx: &SimctlContext,
+    stream_stdio: bool,
+) -> SimctlOutcome {
     match cmd {
         SimctlCommand::List {
             filter,
@@ -174,6 +191,9 @@ pub fn execute_simctl(cmd: &SimctlCommand, ctx: &SimctlContext) -> SimctlOutcome
         SimctlCommand::Standby { device } => exec_standby(ctx, device),
         SimctlCommand::Shutdown { device, standby } => exec_shutdown(ctx, device, *standby),
         SimctlCommand::Template { action } => exec_template(ctx, action),
+        SimctlCommand::Runtime { action } => {
+            crate::runtime_cmd::exec_runtime(ctx, action, stream_stdio)
+        }
         SimctlCommand::BootStatus {
             device,
             boot_if_needed,
@@ -295,7 +315,7 @@ fn build_device_type_entries(runtimes: &[DiscoveredRuntime]) -> Vec<DeviceTypeEn
     out
 }
 
-fn build_runtime_entries(runtimes: &[DiscoveredRuntime]) -> Vec<RuntimeEntry> {
+pub(crate) fn build_runtime_entries(runtimes: &[DiscoveredRuntime]) -> Vec<RuntimeEntry> {
     runtimes
         .iter()
         .map(|rt| RuntimeEntry {
@@ -449,7 +469,7 @@ fn exec_create(
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let rt = match resolve_runtime(&state.runtimes, runtime) {
+    let rt = match resolve_runtime_in_dir(&state.runtimes, runtime, &ctx.paths.runtimes_dir) {
         Ok(r) => r,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -552,27 +572,68 @@ fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
     delete_devices(ctx, target).with_warnings(&warnings)
 }
 
+fn booted_flags_for_selector(
+    paths: &XsimPaths,
+    devices: &[StoredDevice],
+    selector: &str,
+) -> Result<Vec<bool>, String> {
+    if selector != "booted" {
+        return Ok(vec![false; devices.len()]);
+    }
+    let mut flags = Vec::with_capacity(devices.len());
+    for dev in devices {
+        let is_booted = load_session_record(paths, &dev.udid)?
+            .is_some_and(|rec| inspect_session_state(&rec) == SessionState::Booted);
+        flags.push(is_booted);
+    }
+    Ok(flags)
+}
+
+fn select_devices_for_delete<'a>(
+    ctx: &SimctlContext,
+    set: &'a DeviceSet,
+    target: &DeleteTarget,
+) -> Result<Vec<&'a StoredDevice>, SimctlOutcome> {
+    match target {
+        DeleteTarget::All => Ok(set.devices.iter().collect()),
+        DeleteTarget::Unavailable => {
+            ensure_runtimes_dir_complete_for_pruning(&ctx.paths.runtimes_dir)
+                .map_err(|e| SimctlOutcome::err(1, e))?;
+            let runtimes = discover_prepared_runtimes(&ctx.paths.runtimes_dir)
+                .map_err(|e| SimctlOutcome::err(1, e))?;
+            Ok(set
+                .devices
+                .iter()
+                .filter(|dev| {
+                    !runtimes
+                        .iter()
+                        .any(|r| r.runtime_identifier == dev.runtime_identifier)
+                })
+                .collect())
+        }
+        DeleteTarget::Device(sel) => {
+            let flags = booted_flags_for_selector(&ctx.paths, &set.devices, sel)
+                .map_err(|e| SimctlOutcome::err(1, e))?;
+            let dev = resolve_device(&set.devices, &flags, sel)
+                .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
+            Ok(vec![dev])
+        }
+    }
+}
+
 fn delete_devices(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
-    let (runtimes, set) = match load_inventory(&ctx.paths) {
+    let set = match load_device_set(&ctx.paths) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let selected = set.devices.iter().filter(|dev| match target {
-        DeleteTarget::All => true,
-        DeleteTarget::Unavailable => !runtimes
-            .iter()
-            .any(|r| r.runtime_identifier == dev.runtime_identifier),
-        DeleteTarget::Device(sel) => dev.udid.eq_ignore_ascii_case(sel) || dev.name == *sel,
-    });
-    let locked = match lock_selection(ctx, selected, "delete device") {
+    let selected = match select_devices_for_delete(ctx, &set, target) {
+        Ok(devices) => devices,
+        Err(err) => return err,
+    };
+    let locked = match lock_selection(ctx, selected.into_iter(), "delete device") {
         Ok(locked) => locked,
         Err(err) => return err,
     };
-    if let DeleteTarget::Device(sel) = target
-        && locked.is_empty()
-    {
-        return SimctlOutcome::err(EXIT_INVALID_DEVICE, format!("Invalid device: {sel}"));
-    }
     let tombstones = match detach_devices(&ctx.paths, &locked) {
         Ok(paths) => paths,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -639,16 +700,33 @@ fn exec_erase(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
     erase_devices(ctx, target).with_warnings(&warnings)
 }
 
+fn select_devices_for_erase<'a>(
+    ctx: &SimctlContext,
+    set: &'a DeviceSet,
+    target: &EraseTarget,
+) -> Result<Vec<&'a StoredDevice>, SimctlOutcome> {
+    match target {
+        EraseTarget::All => Ok(set.devices.iter().collect()),
+        EraseTarget::Device(sel) => {
+            let flags = booted_flags_for_selector(&ctx.paths, &set.devices, sel)
+                .map_err(|e| SimctlOutcome::err(1, e))?;
+            let dev = resolve_device(&set.devices, &flags, sel)
+                .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
+            Ok(vec![dev])
+        }
+    }
+}
+
 fn erase_devices(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
     let set = match load_device_set(&ctx.paths) {
         Ok(set) => set,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let selected = set.devices.iter().filter(|dev| match target {
-        EraseTarget::All => true,
-        EraseTarget::Device(sel) => dev.udid.eq_ignore_ascii_case(sel) || dev.name == *sel,
-    });
-    let locked = match lock_selection(ctx, selected, "erase contents and settings") {
+    let selected = match select_devices_for_erase(ctx, &set, target) {
+        Ok(devices) => devices,
+        Err(err) => return err,
+    };
+    let locked = match lock_selection(ctx, selected.into_iter(), "erase contents and settings") {
         Ok(locked) => locked,
         Err(err) => return err,
     };
@@ -676,11 +754,6 @@ fn erase_devices(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
         if let Err(err) = fs::create_dir_all(&layout.data_dir) {
             return SimctlOutcome::err(1, format!("recreate device data dir failed: {err}"));
         }
-    }
-    if let EraseTarget::Device(sel) = target
-        && locked.is_empty()
-    {
-        return SimctlOutcome::err(EXIT_INVALID_DEVICE, format!("Invalid device: {sel}"));
     }
     SimctlOutcome::ok_text(String::new())
 }
@@ -820,7 +893,11 @@ fn exec_boot(ctx: &SimctlContext, selector: &str, fresh: bool) -> SimctlOutcome 
         }
         SessionState::Dead => {}
     }
-    let rt = match resolve_runtime(&state.runtimes, Some(&dev.runtime_identifier)) {
+    let rt = match resolve_runtime_in_dir(
+        &state.runtimes,
+        Some(&dev.runtime_identifier),
+        &ctx.paths.runtimes_dir,
+    ) {
         Ok(r) => r,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -1148,7 +1225,11 @@ fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
         }
         SessionState::Dead => {}
     }
-    let rt = match resolve_runtime(&state.runtimes, Some(&dev.runtime_identifier)) {
+    let rt = match resolve_runtime_in_dir(
+        &state.runtimes,
+        Some(&dev.runtime_identifier),
+        &ctx.paths.runtimes_dir,
+    ) {
         Ok(r) => r,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -1200,9 +1281,13 @@ fn exec_template(ctx: &SimctlContext, action: &TemplateAction) -> SimctlOutcome 
                     ),
                 );
             }
-            let launchd_sha = resolve_runtime(&state.runtimes, Some(&dev.runtime_identifier))
-                .ok()
-                .and_then(|rt| rt.manifest.launchd_sim_sha256.clone());
+            let launchd_sha = resolve_runtime_in_dir(
+                &state.runtimes,
+                Some(&dev.runtime_identifier),
+                &ctx.paths.runtimes_dir,
+            )
+            .ok()
+            .and_then(|rt| rt.manifest.launchd_sim_sha256.clone());
             match crate::template::capture_template(&ctx.paths, ctx.engine, &dev, launchd_sha) {
                 Ok(entry) => SimctlOutcome::ok_text(format!("{}\n", entry.key)),
                 Err(err) => SimctlOutcome::err(1, err),
@@ -1456,8 +1541,12 @@ fn bootstatus_session(
             ));
         }
         SessionState::Dead if boot_if_needed => {
-            let rt =
-                resolve_runtime(&state.runtimes, Some(&dev.runtime_identifier)).map_err(failure)?;
+            let rt = resolve_runtime_in_dir(
+                &state.runtimes,
+                Some(&dev.runtime_identifier),
+                &ctx.paths.runtimes_dir,
+            )
+            .map_err(failure)?;
             let launch = bootstatus_launch_context(ctx);
             boot_and_flush(&launch, rt, dev, false).map_err(failure)?
         }
@@ -2790,7 +2879,7 @@ mod tests {
             ("booted", "No devices are booted."),
             (
                 "Twin",
-                "Multiple devices matched `Twin`; specify UDID instead.",
+                "Multiple devices matched `Twin`; specify UDID instead:\n  second (iOS 26.5)\n  third (iOS 26.5)",
             ),
             ("standbyphone", "Invalid device: standbyphone"),
             ("unknown", "Invalid device: unknown"),
@@ -2800,6 +2889,90 @@ mod tests {
                 (EXIT_INVALID_DEVICE, message.to_owned())
             );
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn delete_and_erase_reject_ambiguous_names_and_keep_special_selectors() {
+        let (root, ctx, rec) = selector_fixture();
+        update_device_set(&ctx.paths, |set| {
+            set.devices[2].runtime_identifier =
+                "com.apple.CoreSimulator.SimRuntime.iOS-26-4".to_owned();
+            Ok(())
+        })
+        .unwrap();
+        let marker = device_layout(&ctx.paths, "second").data_dir.join("keep");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, b"safe").unwrap();
+
+        let del_twin = exec_delete(&ctx, &DeleteTarget::Device("Twin".to_owned()));
+        assert_eq!(del_twin.exit_code, EXIT_INVALID_DEVICE);
+        assert!(del_twin.stderr.contains("Multiple devices matched `Twin`"));
+        assert!(del_twin.stderr.contains("second (iOS 26.5)"));
+        assert!(del_twin.stderr.contains("third (iOS 26.4)"));
+        assert!(marker.is_file());
+
+        let erase_twin = exec_erase(&ctx, &EraseTarget::Device("Twin".to_owned()));
+        assert_eq!(erase_twin.exit_code, EXIT_INVALID_DEVICE);
+        assert!(erase_twin.stderr.contains("second (iOS 26.5)"));
+        assert!(erase_twin.stderr.contains("third (iOS 26.4)"));
+        assert!(marker.is_file());
+
+        // `booted` resolves cleanly when none or one device is booted.
+        let del_no_booted = exec_delete(&ctx, &DeleteTarget::Device("booted".to_owned()));
+        assert_eq!(del_no_booted.exit_code, EXIT_INVALID_DEVICE);
+        assert!(del_no_booted.stderr.contains("No devices are booted."));
+
+        let (stop, server) = spawn_mock_serve_health(&root.join("serve.sock"));
+        let del_booted = exec_delete(&ctx, &DeleteTarget::Device("booted".to_owned()));
+        assert_eq!(del_booted.exit_code, EXIT_INVALID_STATE);
+        assert!(del_booted.stderr.contains(&rec.udid));
+        let erase_booted = exec_erase(&ctx, &EraseTarget::Device("booted".to_owned()));
+        assert_eq!(erase_booted.exit_code, EXIT_INVALID_STATE);
+        assert!(erase_booted.stderr.contains(&rec.udid));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+
+        // `delete unavailable` refuses when XSIM_RUNTIMES_DIR is missing or incomplete.
+        let unavail_missing = exec_delete(&ctx, &DeleteTarget::Unavailable);
+        assert_eq!(unavail_missing.exit_code, 1);
+        assert!(unavail_missing.stderr.contains("delete unavailable"));
+        assert_eq!(load_device_set(&ctx.paths).unwrap().devices.len(), 3);
+
+        fs::create_dir_all(ctx.paths.runtimes_dir.join("ios/26.5/RuntimeRoot")).unwrap();
+        let unavail_incomplete = exec_delete(&ctx, &DeleteTarget::Unavailable);
+        assert_eq!(unavail_incomplete.exit_code, 1);
+        assert!(unavail_incomplete.stderr.contains("incomplete runtime"));
+        assert_eq!(load_device_set(&ctx.paths).unwrap().devices.len(), 3);
+
+        // Once runtimes_dir is complete (with only iOS 26.5), `delete unavailable` removes only iOS 26.4.
+        fs::remove_dir_all(ctx.paths.runtimes_dir.join("ios")).unwrap();
+        let nested = ctx.paths.runtimes_dir.join("ios/26.5");
+        fs::create_dir_all(&nested).unwrap();
+        let mf = format!(
+            "{{\"schema\":\"xsim-prepared-runtime-v1\",\"engine\":\"podman\",\"image\":\"img\",\"runtime_root\":\"{}\",\"runtime_version\":\"26.5\",\"runtime_build\":\"23F77\",\"coresim\":{{\"coresim_root\":\"{}\",\"device_type_name\":\"iPhone 17e\"}},\"catalog\":{{\"catalog_sha256\":\"a\",\"entitlements_sha256\":\"b\"}},\"overlay\":{{\"overlay_dir\":\"{}\"}}}}",
+            root.join("rr").display(),
+            root.join("cs").display(),
+            root.join("ovl").display()
+        );
+        fs::write(nested.join("prepared-manifest.json"), mf).unwrap();
+        let unavail_ok = exec_delete(&ctx, &DeleteTarget::Unavailable);
+        assert_eq!(unavail_ok.exit_code, EXIT_OK, "{}", unavail_ok.stderr);
+        let remaining: Vec<String> = load_device_set(&ctx.paths)
+            .unwrap()
+            .devices
+            .into_iter()
+            .map(|d| d.udid)
+            .collect();
+        assert_eq!(remaining, vec![rec.udid, "second".to_owned()]);
+
+        // Unique UDID erase/delete and `delete all` succeed cleanly.
+        assert_eq!(
+            exec_erase(&ctx, &EraseTarget::Device("second".to_owned())).exit_code,
+            EXIT_OK
+        );
+        assert_eq!(exec_delete(&ctx, &DeleteTarget::All).exit_code, EXIT_OK);
+        assert_eq!(load_device_set(&ctx.paths).unwrap().devices, []);
         fs::remove_dir_all(root).unwrap();
     }
 

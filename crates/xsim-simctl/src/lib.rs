@@ -13,6 +13,7 @@ pub mod net_mock;
 pub mod parse_dev;
 pub mod preset;
 pub mod profiler;
+pub mod runtime_cmd;
 pub mod session;
 pub mod snapshot;
 pub mod store;
@@ -82,6 +83,24 @@ pub enum TemplateAction {
     Delete { target: String },
 }
 
+/// Operation requested under `simctl runtime`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeAction {
+    List {
+        available_only: bool,
+        json: bool,
+    },
+    Add {
+        path: PathBuf,
+        coresim_root: Option<PathBuf>,
+        catalog_dir: Option<PathBuf>,
+        dyld_cache_dir: Option<PathBuf>,
+    },
+    Delete {
+        target: String,
+    },
+}
+
 /// Parsed Apple `simctl` subcommand and validated arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimctlCommand {
@@ -113,6 +132,8 @@ pub enum SimctlCommand {
     Shutdown { device: String, standby: bool },
     /// `simctl template <capture|list|delete> ...`
     Template { action: TemplateAction },
+    /// `simctl runtime <list|add|delete> ...`
+    Runtime { action: RuntimeAction },
     /// Apply a deterministic environment to a booted device.
     Preset {
         device: String,
@@ -252,6 +273,25 @@ pub fn simctl_command_reads_stdin(args: &[String]) -> bool {
                 ..
             } if path == std::path::Path::new("-")
         )
+}
+
+/// Return `true` when `args` benefits from incremental live `stderr`/`stdout` streaming.
+#[must_use]
+pub fn simctl_command_streams_stdio(args: &[String]) -> bool {
+    let Ok(cmd) = parse_simctl_args(args) else {
+        return false;
+    };
+    matches!(
+        cmd,
+        SimctlCommand::Boot { .. }
+            | SimctlCommand::Runtime {
+                action: RuntimeAction::Add { .. },
+            }
+            | SimctlCommand::Log {
+                action: LogAction::Stream { .. },
+                ..
+            }
+    )
 }
 
 /// Capture action supported under `simctl io`.
@@ -408,6 +448,7 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "shutdown" => parse_device_with_flag("shutdown", "--standby", rest)
             .map(|(device, standby)| SimctlCommand::Shutdown { device, standby }),
         "template" => parse_template(rest),
+        "runtime" => runtime_cmd::parse_runtime(rest),
         "preset" => preset::parse(rest),
         "snapshot" => snapshot::parse(rest),
         "bootstatus" => parse_bootstatus(rest),

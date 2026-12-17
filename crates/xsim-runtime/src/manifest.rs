@@ -269,32 +269,38 @@ fn infer_product_family(device_type_name: &str) -> &'static str {
     }
 }
 
-/// Scan `runtimes_dir` directly and 1 directory deep for `prepared-manifest.json`.
+/// Scan `runtimes_dir` directly, 1 level deep (`<dir>`), and 2 levels deep (`<platform>/<ver>`)
+/// for `prepared-manifest.json`.
 ///
 /// # Errors
-/// Returns an error string when directory enumeration or manifest parsing fails.
+/// Returns an error string when directory enumeration, symlink resolution, or manifest parsing fails.
 pub fn discover_prepared_runtimes(runtimes_dir: &Path) -> Result<Vec<DiscoveredRuntime>, String> {
-    if !runtimes_dir.exists() {
-        return Ok(Vec::new());
-    }
-    let mut candidates = Vec::new();
-    if runtimes_dir.join("prepared-manifest.json").is_file() {
-        candidates.push(runtimes_dir.to_path_buf());
-    }
-    if let Ok(entries) = fs::read_dir(runtimes_dir) {
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if dir.is_dir() && dir.join("prepared-manifest.json").is_file() {
-                candidates.push(dir);
-            }
+    match fs::symlink_metadata(runtimes_dir) {
+        Ok(meta) if meta.file_type().is_symlink() && !runtimes_dir.exists() => {
+            return Err(format!(
+                "broken runtime root symlink `{}`",
+                runtimes_dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!(
+                "inspect `{}` failed: {err}",
+                runtimes_dir.display()
+            ));
         }
     }
-    candidates.sort();
+    let candidates = collect_prepared_manifest_dirs(runtimes_dir)?;
     let mut runtimes = Vec::with_capacity(candidates.len());
+    let mut seen_dirs = std::collections::BTreeSet::new();
     for prepared_dir in candidates {
         let resolved_dir = prepared_dir
             .canonicalize()
             .unwrap_or_else(|_| prepared_dir.clone());
+        if !seen_dirs.insert(resolved_dir.clone()) {
+            continue;
+        }
         let manifest =
             PreparedRuntimeManifest::from_file(&resolved_dir.join("prepared-manifest.json"))?;
         let version = manifest.runtime_version.clone();
@@ -317,6 +323,109 @@ pub fn discover_prepared_runtimes(runtimes_dir: &Path) -> Result<Vec<DiscoveredR
     runtimes.sort_by(|a, b| a.runtime_identifier.cmp(&b.runtime_identifier));
     runtimes.dedup_by(|a, b| a.runtime_identifier == b.runtime_identifier);
     Ok(runtimes)
+}
+
+/// Verify `runtimes_dir` exists and contains no incomplete prepared runtime directories
+/// lacking `prepared-manifest.json` before destructive cleanup (`simctl delete unavailable`).
+///
+/// # Errors
+/// Returns an error string when `runtimes_dir` is missing, unreadable, or incomplete.
+pub fn ensure_runtimes_dir_complete_for_pruning(runtimes_dir: &Path) -> Result<(), String> {
+    if !runtimes_dir.is_dir() {
+        return Err(format!(
+            "refusing `simctl delete unavailable`: XSIM_RUNTIMES_DIR `{}` is unavailable or not a directory",
+            runtimes_dir.display()
+        ));
+    }
+    check_no_incomplete_runtime_subdirs(runtimes_dir, 0)
+}
+
+fn check_no_incomplete_runtime_subdirs(dir: &Path, depth: u8) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("read_dir `{}` failed: {e}", dir.display()))?;
+    for entry_res in entries {
+        let entry =
+            entry_res.map_err(|e| format!("read_dir `{}` entry failed: {e}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_dir() || has_manifest_entry(&path) {
+            continue;
+        }
+        if looks_like_incomplete_runtime_dir(&path) {
+            return Err(format!(
+                "refusing `simctl delete unavailable`: incomplete runtime directory `{}` lacks prepared-manifest.json",
+                path.display()
+            ));
+        }
+        if depth == 0 {
+            check_no_incomplete_runtime_subdirs(&path, 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn looks_like_incomplete_runtime_dir(dir: &Path) -> bool {
+    ["RuntimeRoot", "overlay", "bridges", "catalog"]
+        .iter()
+        .any(|marker| dir.join(marker).exists())
+}
+
+fn has_manifest_entry(dir: &Path) -> bool {
+    dir.join("prepared-manifest.json")
+        .symlink_metadata()
+        .is_ok()
+}
+
+fn is_broken_symlink(path: &Path) -> Result<bool, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("inspect `{}` failed: {e}", path.display()))?;
+    Ok(meta.file_type().is_symlink() && !path.exists())
+}
+
+fn collect_prepared_manifest_dirs(runtimes_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut candidates = Vec::new();
+    if has_manifest_entry(runtimes_dir) {
+        candidates.push(runtimes_dir.to_path_buf());
+    }
+    let entries = fs::read_dir(runtimes_dir)
+        .map_err(|e| format!("read_dir `{}` failed: {e}", runtimes_dir.display()))?;
+    for entry_res in entries {
+        let entry = entry_res
+            .map_err(|e| format!("read_dir `{}` entry failed: {e}", runtimes_dir.display()))?;
+        let dir = entry.path();
+        if is_broken_symlink(&dir)? {
+            return Err(format!("broken runtime symlink `{}`", dir.display()));
+        }
+        if !dir.is_dir() {
+            continue;
+        }
+        if has_manifest_entry(&dir) {
+            candidates.push(dir);
+            continue;
+        }
+        collect_nested_manifest_dirs(&dir, &mut candidates)?;
+    }
+    candidates.sort();
+    Ok(candidates)
+}
+
+fn collect_nested_manifest_dirs(
+    platform_dir: &Path,
+    candidates: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(platform_dir)
+        .map_err(|e| format!("read_dir `{}` failed: {e}", platform_dir.display()))?;
+    for entry_res in entries {
+        let entry = entry_res
+            .map_err(|e| format!("read_dir `{}` entry failed: {e}", platform_dir.display()))?;
+        let sub = entry.path();
+        if is_broken_symlink(&sub)? {
+            return Err(format!("broken runtime symlink `{}`", sub.display()));
+        }
+        if sub.is_dir() && has_manifest_entry(&sub) {
+            candidates.push(sub);
+        }
+    }
+    Ok(())
 }
 
 /// Container-internal UID/GID identity inside the OCI simulator container.
@@ -1883,6 +1992,59 @@ mod tests {
             "com.apple.CoreSimulator.SimDeviceType.iPhone-17e"
         );
         assert_eq!(list[0].product_family, "iPhone");
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn discovers_flat_and_two_level_nested_runtimes_and_rejects_broken_entries() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = PathBuf::from(format!("/tmp/xsim-rt-nested-{nanos}"));
+        let flat = root.join("prepared-ios26.4");
+        let nested_ios = root.join("ios/26.5");
+        let nested_ipad = root.join("ipados/26.6");
+        for dir in [&flat, &nested_ios, &nested_ipad] {
+            assert!(fs::create_dir_all(dir).is_ok());
+        }
+        let mut m264 = sample_manifest();
+        m264.runtime_version = "26.4".to_owned();
+        let m265 = sample_manifest();
+        let mut m266 = sample_manifest();
+        m266.runtime_version = "26.6".to_owned();
+        m266.coresim.device_type_name = "iPad Pro 13-inch (M4)".to_owned();
+        for (dir, mf) in [(&flat, &m264), (&nested_ios, &m265), (&nested_ipad, &m266)] {
+            let body = serde_json::to_string_pretty(mf).unwrap();
+            assert!(fs::write(dir.join("prepared-manifest.json"), body).is_ok());
+        }
+
+        let list = discover_prepared_runtimes(&root).expect("discover flat + nested");
+        let versions: Vec<&str> = list.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(versions, ["26.4", "26.5", "26.6"]);
+        assert_eq!(list[2].product_family, "iPad");
+        assert!(ensure_runtimes_dir_complete_for_pruning(&root).is_ok());
+
+        // Broken symlink fails closed so destructive cleanup cannot misclassify runtimes.
+        #[cfg(unix)]
+        {
+            let broken = root.join("ios/26.9");
+            assert!(std::os::unix::fs::symlink(root.join("missing-target"), &broken).is_ok());
+            assert!(discover_prepared_runtimes(&root).is_err());
+            assert!(fs::remove_file(&broken).is_ok());
+        }
+
+        // Corrupt nested manifest fails closed.
+        let bad = root.join("ios/26.7");
+        assert!(fs::create_dir_all(&bad).is_ok());
+        assert!(fs::write(bad.join("prepared-manifest.json"), "{invalid").is_ok());
+        assert!(discover_prepared_runtimes(&root).is_err());
+        assert!(fs::remove_dir_all(&bad).is_ok());
+
+        // Incomplete runtime directory without manifest blocks pruning.
+        let incomplete = root.join("ios/26.8/RuntimeRoot");
+        assert!(fs::create_dir_all(&incomplete).is_ok());
+        assert!(ensure_runtimes_dir_complete_for_pruning(&root).is_err());
+
         assert!(fs::remove_dir_all(&root).is_ok());
     }
 

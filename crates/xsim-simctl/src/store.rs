@@ -1,5 +1,6 @@
 //! Persistent `simctl` device registry (`device_set.json`), runtime resolution, and app bundle lookup.
 
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -331,10 +332,26 @@ pub fn resolve_runtime<'a>(
     runtimes: &'a [DiscoveredRuntime],
     selector: Option<&str>,
 ) -> Result<&'a DiscoveredRuntime, String> {
+    resolve_runtime_in_dir(runtimes, selector, Path::new("XSIM_RUNTIMES_DIR"))
+}
+
+/// Find the runtime backing a selector, including `runtimes_dir` and remediation commands when missing.
+///
+/// # Errors
+/// Returns an error string when no compatible prepared runtime is found.
+pub fn resolve_runtime_in_dir<'a>(
+    runtimes: &'a [DiscoveredRuntime],
+    selector: Option<&str>,
+    runtimes_dir: &Path,
+) -> Result<&'a DiscoveredRuntime, String> {
+    let dir_display = runtimes_dir.display();
+    let remediation = "Run `xtoolbox apple download <ver> --kind simulator` and `xtoolbox simctl runtime add <dmg>` (or `xsim simctl runtime add <dmg>`).";
     let Some(raw) = selector else {
-        return runtimes
-            .last()
-            .ok_or_else(|| "no prepared iOS runtimes found under XSIM_RUNTIMES_DIR".to_owned());
+        return runtimes.last().ok_or_else(|| {
+            format!(
+                "no prepared iOS runtimes found under XSIM_RUNTIMES_DIR ({dir_display}). {remediation}"
+            )
+        });
     };
     let needle = raw.trim();
     runtimes
@@ -345,7 +362,35 @@ pub fn resolve_runtime<'a>(
                 || rt.version.eq_ignore_ascii_case(needle)
                 || format!("iOS{}", rt.version).eq_ignore_ascii_case(needle)
         })
-        .ok_or_else(|| format!("invalid runtime `{needle}`: not found under XSIM_RUNTIMES_DIR"))
+        .ok_or_else(|| {
+            if runtimes.is_empty() {
+                format!(
+                    "invalid runtime `{needle}`: no prepared iOS runtimes found under XSIM_RUNTIMES_DIR ({dir_display}). {remediation}"
+                )
+            } else {
+                format!(
+                    "invalid runtime `{needle}`: not found under XSIM_RUNTIMES_DIR ({dir_display})"
+                )
+            }
+        })
+}
+
+fn format_runtime_label(runtime_identifier: &str) -> String {
+    if let Some(rest) = runtime_identifier.strip_prefix("com.apple.CoreSimulator.SimRuntime.")
+        && let Some((platform, ver)) = rest.split_once('-')
+    {
+        return format!("{platform} {}", ver.replace('-', "."));
+    }
+    runtime_identifier.to_owned()
+}
+
+fn writeln_dev(out: &mut String, dev: &StoredDevice) -> std::fmt::Result {
+    write!(
+        out,
+        "\n  {} ({})",
+        dev.udid,
+        format_runtime_label(&dev.runtime_identifier)
+    )
 }
 
 /// Resolve a device selector (`"booted"`, case-insensitive UDID, or unique device name).
@@ -382,10 +427,18 @@ pub fn resolve_device<'a>(
             crate::EXIT_INVALID_DEVICE,
             format!("Invalid device: {selector}"),
         )),
-        _ => Err((
-            crate::EXIT_INVALID_DEVICE,
-            format!("Multiple devices matched `{selector}`; specify UDID instead."),
-        )),
+        _ => {
+            let mut details = String::new();
+            for dev in &matches {
+                if writeln_dev(&mut details, dev).is_err() {
+                    break;
+                }
+            }
+            Err((
+                crate::EXIT_INVALID_DEVICE,
+                format!("Multiple devices matched `{selector}`; specify UDID instead:{details}"),
+            ))
+        }
     }
 }
 
@@ -549,6 +602,21 @@ mod tests {
         assert_eq!(
             resolve_device(&devices, &[false], "Test Phone").map(|d| d.udid.as_str()),
             Ok(u1.as_str())
+        );
+        let empty_err =
+            resolve_runtime_in_dir(&[], None, Path::new("/tmp/xsim-rt-missing")).unwrap_err();
+        assert!(empty_err.contains("/tmp/xsim-rt-missing"), "{empty_err}");
+        assert!(
+            empty_err.contains("xtoolbox apple download <ver> --kind simulator"),
+            "{empty_err}"
+        );
+        assert!(
+            empty_err.contains("xsim simctl runtime add <dmg>"),
+            "{empty_err}"
+        );
+        assert!(
+            empty_err.contains("xtoolbox simctl runtime add <dmg>"),
+            "{empty_err}"
         );
     }
 

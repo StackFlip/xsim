@@ -1,0 +1,620 @@
+//! Apple `simctl runtime <list|add|delete>` parser and execution handler.
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use xsim_core::oci_pin::OciImagePin;
+use xsim_runtime::{
+    DiscoveredRuntime, RuntimeAddInput, add_runtime, discover_prepared_runtimes,
+    remove_prepared_runtime_tree,
+};
+
+use crate::execute::{
+    SimctlContext, SimctlOutcome, build_runtime_entries, json_outcome, load_reconciled_state,
+};
+use crate::session::SessionState;
+use crate::{
+    EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_OK, RuntimeAction, RuntimeListJson,
+    SimctlCommand, SimctlParseError,
+};
+
+const PINNED_OCI_TOML: &str = include_str!("../../../pins/oci.toml");
+
+/// Parse `simctl runtime <list|add|delete> ...`.
+///
+/// # Errors
+/// Returns [`SimctlParseError`] when the subcommand, required positional path/target, or flags are invalid.
+pub(crate) fn parse_runtime(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let Some((verb, tail)) = args.split_first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "runtime",
+            arg: "list|add|delete",
+        });
+    };
+    let action = match verb.as_str() {
+        "list" => parse_runtime_list(tail)?,
+        "add" => parse_runtime_add(tail)?,
+        "delete" => parse_runtime_delete(tail)?,
+        _ => {
+            return Err(SimctlParseError::UnknownFlag {
+                subcommand: "runtime",
+                flag: verb.clone(),
+            });
+        }
+    };
+    Ok(SimctlCommand::Runtime { action })
+}
+
+fn parse_runtime_list(args: &[String]) -> Result<RuntimeAction, SimctlParseError> {
+    let mut available_only = false;
+    let mut json = false;
+    for tok in args {
+        match tok.as_str() {
+            "available" => available_only = true,
+            "--json" | "-j" => json = true,
+            _ => {
+                return Err(SimctlParseError::UnknownFlag {
+                    subcommand: "runtime list",
+                    flag: tok.clone(),
+                });
+            }
+        }
+    }
+    Ok(RuntimeAction::List {
+        available_only,
+        json,
+    })
+}
+
+fn parse_runtime_add(args: &[String]) -> Result<RuntimeAction, SimctlParseError> {
+    let mut path: Option<PathBuf> = None;
+    let mut coresim_root: Option<PathBuf> = None;
+    let mut catalog_dir: Option<PathBuf> = None;
+    let mut dyld_cache_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while let Some(tok) = args.get(i) {
+        if let Some(opt_path) = take_opt_path(
+            tok,
+            args.get(i + 1),
+            "--coresim-root",
+            &mut i,
+            "runtime add",
+            &mut coresim_root,
+        )? {
+            coresim_root = Some(opt_path);
+        } else if let Some(opt_path) = take_opt_path(
+            tok,
+            args.get(i + 1),
+            "--catalog-dir",
+            &mut i,
+            "runtime add",
+            &mut catalog_dir,
+        )? {
+            catalog_dir = Some(opt_path);
+        } else if let Some(opt_path) = take_opt_path(
+            tok,
+            args.get(i + 1),
+            "--dyld-cache-dir",
+            &mut i,
+            "runtime add",
+            &mut dyld_cache_dir,
+        )? {
+            dyld_cache_dir = Some(opt_path);
+        } else if tok.starts_with('-') || path.is_some() {
+            return Err(SimctlParseError::UnknownFlag {
+                subcommand: "runtime add",
+                flag: tok.clone(),
+            });
+        } else {
+            path = Some(PathBuf::from(tok));
+        }
+        i += 1;
+    }
+    let Some(path) = path else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "runtime add",
+            arg: "<path>",
+        });
+    };
+    Ok(RuntimeAction::Add {
+        path,
+        coresim_root,
+        catalog_dir,
+        dyld_cache_dir,
+    })
+}
+
+fn take_opt_path(
+    tok: &str,
+    next: Option<&String>,
+    flag: &'static str,
+    idx: &mut usize,
+    subcommand: &'static str,
+    slot: &mut Option<PathBuf>,
+) -> Result<Option<PathBuf>, SimctlParseError> {
+    let raw_val = if tok == flag {
+        let Some(val) = next else {
+            return Err(SimctlParseError::MissingArg {
+                subcommand,
+                arg: flag,
+            });
+        };
+        *idx += 1;
+        val.as_str()
+    } else if let Some(val) = tok.strip_prefix(&format!("{flag}=")) {
+        if val.is_empty() {
+            return Err(SimctlParseError::MissingArg {
+                subcommand,
+                arg: flag,
+            });
+        }
+        val
+    } else {
+        return Ok(None);
+    };
+    if slot.is_some() {
+        return Err(SimctlParseError::UnknownFlag {
+            subcommand,
+            flag: tok.to_owned(),
+        });
+    }
+    Ok(Some(PathBuf::from(raw_val)))
+}
+
+fn parse_runtime_delete(args: &[String]) -> Result<RuntimeAction, SimctlParseError> {
+    let Some((target, rest)) = args.split_first() else {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "runtime delete",
+            arg: "<runtime>",
+        });
+    };
+    if target.starts_with('-') {
+        return Err(SimctlParseError::UnknownFlag {
+            subcommand: "runtime delete",
+            flag: target.clone(),
+        });
+    }
+    if let Some(extra) = rest.first() {
+        return Err(SimctlParseError::UnknownFlag {
+            subcommand: "runtime delete",
+            flag: extra.clone(),
+        });
+    }
+    Ok(RuntimeAction::Delete {
+        target: target.clone(),
+    })
+}
+
+/// Execute a parsed [`RuntimeAction`].
+pub(crate) fn exec_runtime(
+    ctx: &SimctlContext,
+    action: &RuntimeAction,
+    stream_stdio: bool,
+) -> SimctlOutcome {
+    match action {
+        RuntimeAction::List {
+            available_only,
+            json,
+        } => exec_runtime_list(ctx, *available_only, *json),
+        RuntimeAction::Add {
+            path,
+            coresim_root,
+            catalog_dir,
+            dyld_cache_dir,
+        } => exec_runtime_add(
+            ctx,
+            path,
+            coresim_root.as_deref(),
+            catalog_dir.as_deref(),
+            dyld_cache_dir.as_deref(),
+            stream_stdio,
+        ),
+        RuntimeAction::Delete { target } => exec_runtime_delete(ctx, target),
+    }
+}
+
+fn exec_runtime_list(ctx: &SimctlContext, available_only: bool, json: bool) -> SimctlOutcome {
+    let discovered = match discover_prepared_runtimes(&ctx.paths.runtimes_dir) {
+        Ok(list) => list,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    let mut entries = build_runtime_entries(&discovered);
+    if available_only {
+        entries.retain(|r| r.is_available);
+    }
+    if json {
+        return json_outcome(&RuntimeListJson { runtimes: entries });
+    }
+    let mut out = String::from("== Runtimes ==\n");
+    for rt in &entries {
+        let status = if rt.is_available {
+            ""
+        } else {
+            " (unavailable)"
+        };
+        out.push_str(&rt.name);
+        out.push_str(" (");
+        out.push_str(&rt.version);
+        out.push_str(" - ");
+        out.push_str(&rt.buildversion);
+        out.push_str(") - ");
+        out.push_str(&rt.identifier);
+        out.push_str(status);
+        out.push('\n');
+    }
+    SimctlOutcome::ok_text(out)
+}
+
+fn exec_runtime_add(
+    ctx: &SimctlContext,
+    path: &Path,
+    coresim_root: Option<&Path>,
+    catalog_dir: Option<&Path>,
+    dyld_cache_dir: Option<&Path>,
+    stream_stdio: bool,
+) -> SimctlOutcome {
+    let pin = match OciImagePin::parse_toml(PINNED_OCI_TOML) {
+        Ok(p) => p,
+        Err(err) => return SimctlOutcome::err(1, format!("invalid embedded pins/oci.toml: {err}")),
+    };
+    let pinned_ref = pin.pinned_ref();
+    let mut buffered_stderr = String::new();
+    let mut emit = |line: &str| {
+        if stream_stdio {
+            let mut err_lock = io::stderr().lock();
+            drop(err_lock.write_all(line.as_bytes()));
+            drop(err_lock.write_all(b"\n"));
+            drop(err_lock.flush());
+        } else {
+            buffered_stderr.push_str(line);
+            buffered_stderr.push('\n');
+        }
+    };
+    let res = add_runtime(
+        &RuntimeAddInput {
+            path,
+            coresim_root,
+            catalog_dir,
+            dyld_cache_dir,
+            runtimes_dir: &ctx.paths.runtimes_dir,
+            engine: ctx.engine,
+            pinned_image: &pinned_ref,
+            env_vars: &ctx.env_vars,
+        },
+        &mut emit,
+    );
+    match res {
+        Ok(staged) => SimctlOutcome {
+            exit_code: EXIT_OK,
+            stdout: format!("{}\n", staged.runtime_identifier),
+            stderr: buffered_stderr,
+            raw_stdout: None,
+        },
+        Err(err) => SimctlOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("{buffered_stderr}{err}\n"),
+            raw_stdout: None,
+        },
+    }
+}
+
+fn exec_runtime_delete(ctx: &SimctlContext, target: &str) -> SimctlOutcome {
+    let state = match load_reconciled_state(ctx) {
+        Ok(s) => s,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    let Some(matched) = find_runtime_match(&state.runtimes, target) else {
+        return SimctlOutcome::err(
+            EXIT_INVALID_DEVICE,
+            format!(
+                "Invalid runtime `{target}`: not found under XSIM_RUNTIMES_DIR ({})",
+                ctx.paths.runtimes_dir.display()
+            ),
+        );
+    };
+    for (dev, &sess_state) in state.set.devices.iter().zip(state.session_states.iter()) {
+        if dev.runtime_identifier == matched.runtime_identifier
+            && matches!(sess_state, SessionState::Booted | SessionState::Standby)
+        {
+            return SimctlOutcome::err(
+                EXIT_INVALID_STATE,
+                format!(
+                    "Unable to delete runtime {} in use by active device {} ({})",
+                    matched.runtime_identifier, dev.name, dev.udid
+                ),
+            );
+        }
+    }
+    if let Err(err) = remove_prepared_runtime_tree(&matched.prepared_dir, &ctx.paths.runtimes_dir) {
+        return SimctlOutcome::err(1, err);
+    }
+    SimctlOutcome::ok_text(String::new())
+}
+
+fn find_runtime_match<'a>(
+    runtimes: &'a [DiscoveredRuntime],
+    target: &str,
+) -> Option<&'a DiscoveredRuntime> {
+    let needle = target.trim();
+    let needle_path = Path::new(needle);
+    let needle_canon = needle_path.canonicalize().ok();
+    runtimes.iter().find(|rt| {
+        let short_id = format!("iOS-{}", rt.version.replace('.', "-"));
+        rt.runtime_identifier.eq_ignore_ascii_case(needle)
+            || rt.runtime_name.eq_ignore_ascii_case(needle)
+            || rt.version.eq_ignore_ascii_case(needle)
+            || short_id.eq_ignore_ascii_case(needle)
+            || rt.build_version.eq_ignore_ascii_case(needle)
+            || rt.prepared_dir == needle_path
+            || needle_canon.as_ref().is_some_and(|c| c == &rt.prepared_dir)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use xsim_core::env::XsimPaths;
+    use xsim_runtime::ContainerEngine;
+
+    use super::*;
+    use crate::execute::execute_simctl;
+    use crate::parse_simctl_args;
+    use crate::store::{
+        DeviceSet, SessionRecord, StoredDevice, device_layout, save_device_set, save_session_record,
+    };
+
+    fn fresh_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = PathBuf::from(format!(
+            "/tmp/xrt-cmd-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn vecs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn seed_prepared_src(src: &Path, cs: &Path) {
+        for rel in [
+            "Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Frameworks/SimFramebuffer.framework/Versions/A/SimFramebuffer",
+            "Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/Platforms/iphoneos/Library/PrivateFrameworks/SimFramebuffer.framework/SimFramebuffer",
+            "Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/Platforms/iphoneos/Library/Frameworks/SimulatorHID.framework/SimulatorHID",
+            "Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/Info.plist",
+            "Library/Developer/CoreSimulator/Profiles/DeviceTypes/iPhone 17e.simdevicetype/Contents/Resources/profile.plist",
+        ] {
+            let p = cs.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"cs").unwrap();
+        }
+        fs::create_dir_all(src.join("RuntimeRoot/sbin")).unwrap();
+        fs::write(src.join("RuntimeRoot/sbin/launchd_sim"), b"sim").unwrap();
+        fs::create_dir_all(src.join("overlay")).unwrap();
+        fs::create_dir_all(src.join("catalog")).unwrap();
+        fs::write(src.join("catalog/server.v2.tsv"), b"XSIM_CATALOG_V2\n").unwrap();
+        fs::set_permissions(
+            src.join("RuntimeRoot/sbin/launchd_sim"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "schema": "xsim-prepared-runtime-v1",
+            "engine": "podman",
+            "image": "ghcr.io/stackflip/xsim-runtime@sha256:00",
+            "runtime_root": src.join("RuntimeRoot"),
+            "runtime_version": "26.5",
+            "runtime_build": "23F77",
+            "coresim": { "coresim_root": cs, "device_type_name": "iPhone 17e" },
+            "catalog": { "catalog_sha256": "aa", "entitlements_sha256": "bb" },
+            "overlay": { "overlay_dir": src.join("overlay") }
+        });
+        fs::write(src.join("prepared-manifest.json"), manifest.to_string()).unwrap();
+    }
+
+    #[test]
+    fn parses_runtime_list_add_delete_and_rejects_invalid_args() {
+        assert_eq!(
+            parse_simctl_args(&vecs(&["runtime", "list", "--json"])).unwrap(),
+            SimctlCommand::Runtime {
+                action: RuntimeAction::List {
+                    available_only: false,
+                    json: true,
+                }
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&[
+                "runtime",
+                "add",
+                "--coresim-root",
+                "/cs",
+                "/tmp/ios.dmg",
+                "--catalog-dir=/cat"
+            ]))
+            .unwrap(),
+            SimctlCommand::Runtime {
+                action: RuntimeAction::Add {
+                    path: PathBuf::from("/tmp/ios.dmg"),
+                    coresim_root: Some(PathBuf::from("/cs")),
+                    catalog_dir: Some(PathBuf::from("/cat")),
+                    dyld_cache_dir: None,
+                }
+            }
+        );
+        assert_eq!(
+            parse_simctl_args(&vecs(&["runtime", "delete", "26.5"])).unwrap(),
+            SimctlCommand::Runtime {
+                action: RuntimeAction::Delete {
+                    target: "26.5".to_owned(),
+                }
+            }
+        );
+        for bad in [
+            vec!["runtime"],
+            vec!["runtime", "bogus"],
+            vec!["runtime", "add"],
+            vec!["runtime", "add", "/a", "/b"],
+            vec!["runtime", "delete"],
+            vec!["runtime", "list", "--bad"],
+        ] {
+            assert!(parse_simctl_args(&vecs(&bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    fn seed_live_device_for_runtime(ctx: &SimctlContext, root: &Path, udid: &str) {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+        save_device_set(
+            &ctx.paths,
+            &DeviceSet {
+                devices: vec![StoredDevice {
+                    udid: udid.to_owned(),
+                    name: "LivePhone".to_owned(),
+                    device_type_identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17e"
+                        .to_owned(),
+                    runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned(),
+                    created_at_epoch_s: 1,
+                    last_booted_at: None,
+                }],
+                ..DeviceSet::default()
+            },
+        )
+        .unwrap();
+        let layout = device_layout(&ctx.paths, udid);
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        let sock_dir = root.join("s");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let freeze_file = root.join("cgroup.freeze");
+        fs::write(&freeze_file, "0\n").unwrap();
+        let listener = UnixListener::bind(sock_dir.join("serve.sock")).unwrap();
+        std::thread::spawn(move || {
+            for stream_res in listener.incoming().take(4) {
+                let Ok(mut stream) = stream_res else {
+                    break;
+                };
+                let mut req = [0_u8; 512];
+                drop(stream.read(&mut req));
+                let body = b"{\"ok\":true,\"frames_received\":1,\"input_connected\":false}";
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                drop(stream.write_all(hdr.as_bytes()));
+                drop(stream.write_all(body));
+                drop(stream.flush());
+            }
+        });
+        let pid = std::process::id();
+        save_session_record(
+            &ctx.paths,
+            &SessionRecord {
+                udid: udid.to_owned(),
+                engine: "podman".to_owned(),
+                container_name: "fake-ct".to_owned(),
+                gpud_pid: None,
+                serve_pid: None,
+                serve_starttime: None,
+                power_pid: None,
+                container_pid: Some(pid),
+                container_starttime: xsim_runtime::jetsam::read_proc_start_ticks(pid),
+                cgroup_freeze_path: Some(freeze_file),
+                standby: false,
+                socket_dir: sock_dir,
+                session_dir: layout.session_dir,
+            },
+        )
+        .unwrap();
+    }
+
+    fn test_ctx(root: &Path) -> SimctlContext {
+        let state_dir = root.join("state");
+        let apple_store = root.join("apple");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&apple_store).unwrap();
+        SimctlContext {
+            paths: XsimPaths {
+                apple_store,
+                runtimes_dir: root.join("runtimes"),
+                state_dir,
+            },
+            engine: ContainerEngine::Podman,
+            env_vars: BTreeMap::from([
+                ("PATH".to_owned(), String::new()),
+                ("XSIM_LLVM_BIN_DIR".to_owned(), String::new()),
+                (
+                    "XSIM_PREPARE_RUNTIME_PY".to_owned(),
+                    root.join("missing.py").display().to_string(),
+                ),
+            ]),
+            stdin_bytes: None,
+        }
+    }
+
+    #[test]
+    fn runtime_add_list_and_delete_roundtrip_with_active_device_guard() {
+        let root = fresh_dir("roundtrip");
+        let src = root.join("prepared-src");
+        let cs = root.join("coresim");
+        seed_prepared_src(&src, &cs);
+        let ctx = test_ctx(&root);
+
+        let dmg = root.join("iOS.dmg");
+        fs::write(&dmg, b"dmg").unwrap();
+        let dmg_cmd =
+            parse_simctl_args(&vecs(&["runtime", "add", &dmg.display().to_string()])).unwrap();
+        let dmg_out = execute_simctl(&dmg_cmd, &ctx);
+        assert_ne!(dmg_out.exit_code, 0);
+        assert!(dmg_out.stderr.contains("v2-dev"), "{}", dmg_out.stderr);
+        assert!(!ctx.paths.runtimes_dir.exists());
+
+        let add_cmd =
+            parse_simctl_args(&vecs(&["runtime", "add", &src.display().to_string()])).unwrap();
+        let add_out = execute_simctl(&add_cmd, &ctx);
+        assert_eq!(add_out.exit_code, EXIT_OK, "{}", add_out.stderr);
+        assert_eq!(
+            add_out.stdout.trim(),
+            "com.apple.CoreSimulator.SimRuntime.iOS-26-5"
+        );
+        assert!(add_out.stderr.contains("[3/3]"));
+        assert!(
+            ctx.paths
+                .runtimes_dir
+                .join("ios/26.5/prepared-manifest.json")
+                .is_file()
+        );
+
+        let rt_list = execute_simctl(
+            &parse_simctl_args(&vecs(&["runtime", "list", "--json"])).unwrap(),
+            &ctx,
+        );
+        let sim_list = execute_simctl(
+            &parse_simctl_args(&vecs(&["list", "runtimes", "--json"])).unwrap(),
+            &ctx,
+        );
+        assert_eq!(rt_list.exit_code, EXIT_OK);
+        assert_eq!(rt_list.stdout, sim_list.stdout);
+
+        let udid = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
+        seed_live_device_for_runtime(&ctx, &root, udid);
+        let del_cmd = parse_simctl_args(&vecs(&["runtime", "delete", "26.5"])).unwrap();
+        let blocked = execute_simctl(&del_cmd, &ctx);
+        assert_eq!(blocked.exit_code, EXIT_INVALID_STATE, "{}", blocked.stderr);
+        assert!(ctx.paths.runtimes_dir.join("ios/26.5").exists());
+
+        let layout = device_layout(&ctx.paths, udid);
+        assert!(fs::remove_file(&layout.session_json).is_ok());
+        let deleted = execute_simctl(&del_cmd, &ctx);
+        assert_eq!(deleted.exit_code, EXIT_OK, "{}", deleted.stderr);
+        assert!(!ctx.paths.runtimes_dir.join("ios/26.5").exists());
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
+}
