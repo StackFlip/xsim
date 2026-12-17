@@ -70,6 +70,16 @@ pub fn encode_with_libjpeg8(
 }
 
 pub(crate) fn encode_strided(frame: FrameView<'_>, quality: i32) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    encode_strided_into(frame, quality, &mut out)?;
+    Ok(out)
+}
+
+pub(crate) fn encode_strided_into(
+    frame: FrameView<'_>,
+    quality: i32,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     static JPEG: OnceLock<Result<JpegSyms, String>> = OnceLock::new();
     validate_raw_frame(frame)?;
     // Reject dimensions beyond JPEG_MAX_DIMENSION before libjpeg's fatal error handler.
@@ -108,10 +118,10 @@ pub(crate) fn encode_strided(frame: FrameView<'_>, quality: i32) -> Result<Vec<u
         return Err("libjpeg produced no buffer".to_owned());
     }
     // SAFETY: The finished compressor transferred the live buffer to us.
-    let bytes = unsafe { copy_jpeg_buf(out_ptr, out_size) };
+    let copy_res = unsafe { copy_jpeg_buf_into(out_ptr, out_size, out) };
     // SAFETY: Release the final malloc allocation once, even if copying failed.
     unsafe { libc::free(out_ptr.cast::<c_void>()) };
-    bytes
+    copy_res
 }
 
 /// # Safety
@@ -159,14 +169,20 @@ unsafe fn run_jpeg_compress(
 
 /// # Safety
 /// The pointer must be non-null and reference at least `out_size` initialized bytes.
-unsafe fn copy_jpeg_buf(out_ptr: *mut u8, out_size: c_ulong) -> Result<Vec<u8>, String> {
+unsafe fn copy_jpeg_buf_into(
+    out_ptr: *mut u8,
+    out_size: c_ulong,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     if out_size == 0 {
         return Err("libjpeg produced empty output".to_owned());
     }
     let len = usize::try_from(out_size).map_err(|_| "jpeg output size overflow".to_owned())?;
     // SAFETY: `libjpeg` guarantees `out_ptr` points to `len` valid bytes allocated by `malloc`.
     let slice = unsafe { std::slice::from_raw_parts(out_ptr, len) };
-    Ok(slice.to_vec())
+    out.clear();
+    out.extend_from_slice(slice);
+    Ok(())
 }
 
 fn load_jpeg_syms() -> Result<JpegSyms, String> {

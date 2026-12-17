@@ -2687,6 +2687,8 @@ fn wait_for_boot_ready_since_with_progress(
             && health.frames_received >= 1
             && health.input_connected
         {
+            report_guest_boot_phase(&phases_path, &mut reported_phases, on_progress);
+            on_progress(&format_boot_timing_summary(&phases_path, start.elapsed()));
             return Ok(());
         }
         let now = Instant::now();
@@ -2706,7 +2708,7 @@ fn wait_for_boot_ready_since_with_progress(
         if now.duration_since(start) >= timeout {
             break;
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(50));
     }
     Err(format!(
         "timed out after {}s waiting for simulator readiness",
@@ -2747,6 +2749,37 @@ fn report_guest_boot_phase(
             *reported_bitmask |= bit;
             on_progress(&format!("  [guest] {label}"));
         }
+    }
+}
+
+fn format_boot_timing_summary(phases_path: &Path, wait_elapsed: Duration) -> String {
+    let total_s = wait_elapsed.as_secs_f64();
+    let Ok(raw) = fs::read_to_string(phases_path) else {
+        return format!("  [boot] Phases: first frame in {total_s:.1}s");
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return format!("  [boot] Phases: first frame in {total_s:.1}s");
+    };
+    let Some(phases) = val.get("phases_ms").and_then(|v| v.as_object()) else {
+        return format!("  [boot] Phases: first frame in {total_s:.1}s");
+    };
+    let mut parts = Vec::new();
+    for (label, key) in [
+        ("prepare", "prepare_stage_ms"),
+        ("services", "host_services_ms"),
+        ("first_frame", "first_frame_ms"),
+    ] {
+        if let Some(ms) = phases.get(key).and_then(serde_json::Value::as_f64) {
+            parts.push(format!("{label}={:.1}s", ms / 1000.0));
+        }
+    }
+    if parts.is_empty() {
+        format!("  [boot] Phases: first frame in {total_s:.1}s")
+    } else {
+        format!(
+            "  [boot] Phases: first frame in {total_s:.1}s ({})",
+            parts.join(", ")
+        )
     }
 }
 
@@ -5901,6 +5934,27 @@ mod tests {
         assert_eq!(
             fs::read_link(dst.join("Missing")).unwrap(),
             Path::new("Versions/B")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn format_boot_timing_summary_handles_phases_and_missing_file() {
+        let root = PathBuf::from(format!("/tmp/xsim-boot-timing-{}", now_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let phases = root.join("boot-phases.json");
+        let missing = format_boot_timing_summary(&phases, Duration::from_millis(12_340));
+        assert_eq!(missing, "  [boot] Phases: first frame in 12.3s");
+
+        fs::write(
+            &phases,
+            r#"{"phases_ms":{"prepare_stage_ms":850.0,"host_services_ms":1120.0,"first_frame_ms":9400.0}}"#,
+        )
+        .unwrap();
+        let full = format_boot_timing_summary(&phases, Duration::from_millis(9_800));
+        assert_eq!(
+            full,
+            "  [boot] Phases: first frame in 9.8s (prepare=0.8s, services=1.1s, first_frame=9.4s)"
         );
         fs::remove_dir_all(root).unwrap();
     }

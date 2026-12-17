@@ -5,12 +5,12 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::codec_ffi::jpeg::encode_strided;
+use crate::codec_ffi::jpeg::encode_strided_into;
 use crate::codec_ffi::validate_raw_frame;
 use crate::codec_ffi::{CodecPreference, DEFAULT_H264_FPS, H264BackendKind, InProcessH264Session};
 use crate::frame_store::{DisplayOrientation, FrameView, RawFrame};
 use crate::ingest::{XSIM_FRAME_BGRA, XSIM_FRAME_RGBA};
-use crate::jpeg::encode_baseline_jpeg_view;
+use crate::jpeg::encode_baseline_jpeg_strided_into;
 
 const DEFAULT_JPEG_QUALITY: i32 = 82;
 
@@ -203,12 +203,26 @@ pub fn encode_bgra_to_jpeg(frame: &RawFrame, ffmpeg_bin: &Path) -> Result<Vec<u8
 /// Returns an error if pixel conversion fails.
 pub fn encode_bgra_to_jpeg_view(
     frame: FrameView<'_>,
-    _ffmpeg_bin: &Path,
+    ffmpeg_bin: &Path,
 ) -> Result<Vec<u8>, String> {
-    if let Ok(turbo) = encode_strided(frame, DEFAULT_JPEG_QUALITY) {
-        return Ok(turbo);
+    let mut out = Vec::new();
+    encode_bgra_to_jpeg_into_view(frame, ffmpeg_bin, &mut out)?;
+    Ok(out)
+}
+
+/// Encode `BGRA` or `RGBA` pixels to `JPEG`, reusing `out`'s existing capacity cleanly.
+///
+/// # Errors
+/// Returns an error if pixel validation or encoding fails.
+pub fn encode_bgra_to_jpeg_into_view(
+    frame: FrameView<'_>,
+    _ffmpeg_bin: &Path,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if encode_strided_into(frame, DEFAULT_JPEG_QUALITY, out).is_ok() {
+        return Ok(());
     }
-    encode_bgra_to_jpeg_pure_view(frame)
+    encode_bgra_to_jpeg_pure_into_view(frame, out)
 }
 
 /// Encode one raw framebuffer using strictly the pure-Rust baseline `JPEG` encoder.
@@ -224,8 +238,21 @@ pub fn encode_bgra_to_jpeg_pure(frame: &RawFrame) -> Result<Vec<u8>, String> {
 /// # Errors
 /// Same as [`encode_bgra_to_jpeg_pure`].
 pub fn encode_bgra_to_jpeg_pure_view(frame: FrameView<'_>) -> Result<Vec<u8>, String> {
-    let tight = tight_rows(frame, frame.pixel_format == XSIM_FRAME_RGBA)?;
-    encode_baseline_jpeg_view(frame, &tight)
+    let mut out = Vec::new();
+    encode_bgra_to_jpeg_pure_into_view(frame, &mut out)?;
+    Ok(out)
+}
+
+/// Pure-Rust baseline `JPEG` encoder writing directly into caller-owned `out`.
+///
+/// # Errors
+/// Same as [`encode_bgra_to_jpeg_pure`].
+pub fn encode_bgra_to_jpeg_pure_into_view(
+    frame: FrameView<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    validate_raw_frame(frame)?;
+    encode_baseline_jpeg_strided_into(frame, out)
 }
 
 /// Frame-interval throttle capping a stream at `fps` emitted frames per second.

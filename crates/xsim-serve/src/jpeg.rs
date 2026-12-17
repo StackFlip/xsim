@@ -1,5 +1,7 @@
 //! Pure-Rust baseline `JFIF`/`SOF0` `JPEG` encoder fallback (`#[forbid(unsafe_code)]`).
 
+use std::sync::LazyLock;
+
 use crate::frame_store::{FrameView, RawFrame};
 use crate::ingest::XSIM_FRAME_RGBA;
 
@@ -82,16 +84,30 @@ impl HuffTable {
     }
 }
 
-struct BitWriter {
-    buf: Vec<u8>,
+struct StdHuffTables {
+    dc_lum: HuffTable,
+    dc_chr: HuffTable,
+    ac_lum: HuffTable,
+    ac_chr: HuffTable,
+}
+
+static STD_HUFF: LazyLock<StdHuffTables> = LazyLock::new(|| StdHuffTables {
+    dc_lum: HuffTable::from_spec(&STD_DC_LUM_BITS, &STD_DC_LUM_VALS),
+    dc_chr: HuffTable::from_spec(&STD_DC_CHR_BITS, &STD_DC_CHR_VALS),
+    ac_lum: HuffTable::from_spec(&STD_AC_LUM_BITS, &STD_AC_LUM_VALS),
+    ac_chr: HuffTable::from_spec(&STD_AC_CHR_BITS, &STD_AC_CHR_VALS),
+});
+
+struct BitWriter<'a> {
+    buf: &'a mut Vec<u8>,
     acc: u32,
     bits: u8,
 }
 
-impl BitWriter {
-    fn new(capacity: usize) -> Self {
+impl<'a> BitWriter<'a> {
+    fn new(buf: &'a mut Vec<u8>) -> Self {
         Self {
-            buf: Vec::with_capacity(capacity),
+            buf,
             acc: 0,
             bits: 0,
         }
@@ -110,13 +126,12 @@ impl BitWriter {
         }
     }
 
-    fn flush(mut self) -> Vec<u8> {
+    fn flush(&mut self) {
         if self.bits > 0 {
             let pad = 8 - self.bits;
             let pad_mask = (1_u16 << pad) - 1;
             self.write_bits(pad_mask, pad);
         }
-        self.buf
     }
 }
 
@@ -136,41 +151,109 @@ pub fn encode_baseline_jpeg_view(
     frame: FrameView<'_>,
     tight_pixels: &[u8],
 ) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(tight_pixels.len() / 4 + 1024);
+    encode_baseline_jpeg_into_view(frame, tight_pixels, &mut out)?;
+    Ok(out)
+}
+
+/// Encode a tightly packed `FrameView` into caller-provided `out` (reusing its capacity).
+///
+/// # Errors
+/// Returns an error if dimensions exceed `u16::MAX` or pixel bounds fail validation.
+pub fn encode_baseline_jpeg_into_view(
+    frame: FrameView<'_>,
+    tight_pixels: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let width = usize::try_from(frame.width).map_err(|_| "jpeg width overflow".to_owned())?;
+    let stride = width
+        .checked_mul(4)
+        .ok_or_else(|| "jpeg stride overflow".to_owned())?;
+    encode_jpeg_with_stride(frame, tight_pixels, stride, out)
+}
+
+/// Encode a potentially stride-padded `FrameView` directly into `out` without a staging copy.
+///
+/// # Errors
+/// Returns an error if dimensions exceed `u16::MAX` or pixel bounds fail validation.
+pub(crate) fn encode_baseline_jpeg_strided_into(
+    frame: FrameView<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let stride =
+        usize::try_from(frame.bytes_per_row).map_err(|_| "jpeg stride overflow".to_owned())?;
+    encode_jpeg_with_stride(frame, frame.pixels, stride, out)
+}
+
+fn encode_jpeg_with_stride(
+    frame: FrameView<'_>,
+    pixels: &[u8],
+    bytes_per_row: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     let w = u16::try_from(frame.width)
         .map_err(|_| format!("jpeg width {} exceeds u16::MAX", frame.width))?;
     let h = u16::try_from(frame.height)
         .map_err(|_| format!("jpeg height {} exceeds u16::MAX", frame.height))?;
+    let width = usize::from(w);
+    let height = usize::from(h);
+    let row_bytes = width * 4;
+    if height > 0 && width > 0 {
+        let needed = (height - 1)
+            .checked_mul(bytes_per_row)
+            .and_then(|n| n.checked_add(row_bytes))
+            .ok_or_else(|| "jpeg pixel length overflow".to_owned())?;
+        if bytes_per_row < row_bytes || pixels.len() < needed {
+            return Err("jpeg pixel buffer truncated".to_owned());
+        }
+    }
     let is_rgba = frame.pixel_format == XSIM_FRAME_RGBA;
-    let dc_lum = HuffTable::from_spec(&STD_DC_LUM_BITS, &STD_DC_LUM_VALS);
-    let dc_chr = HuffTable::from_spec(&STD_DC_CHR_BITS, &STD_DC_CHR_VALS);
-    let ac_lum = HuffTable::from_spec(&STD_AC_LUM_BITS, &STD_AC_LUM_VALS);
-    let ac_chr = HuffTable::from_spec(&STD_AC_CHR_BITS, &STD_AC_CHR_VALS);
-
-    let mut out = Vec::with_capacity(tight_pixels.len() / 4 + 1024);
-    write_jpeg_headers(&mut out, w, h);
-    let mut bw = BitWriter::new(tight_pixels.len() / 4);
+    let tables = &*STD_HUFF;
+    out.clear();
+    out.reserve(width.saturating_mul(height).saturating_add(1024));
+    write_jpeg_headers(out, w, h);
+    let mut bw = BitWriter::new(out);
     let mut prev_dc = [0_i32; 3];
-    let block_cols = frame.width.div_ceil(8);
-    let block_rows = frame.height.div_ceil(8);
-
-    for block_row in 0..block_rows {
-        for block_col in 0..block_cols {
+    for block_row in 0..frame.height.div_ceil(8) {
+        for block_col in 0..frame.width.div_ceil(8) {
             let (yb, cbb, crb) = extract_ycbcr_block(
-                tight_pixels,
-                usize::try_from(frame.width).unwrap_or(0),
-                usize::try_from(frame.height).unwrap_or(0),
+                pixels,
+                width,
+                height,
+                bytes_per_row,
                 block_col as usize * 8,
                 block_row as usize * 8,
                 is_rgba,
             );
-            prev_dc[0] = encode_block(&mut bw, &yb, &Q_LUM, prev_dc[0], &dc_lum, &ac_lum);
-            prev_dc[1] = encode_block(&mut bw, &cbb, &Q_CHR, prev_dc[1], &dc_chr, &ac_chr);
-            prev_dc[2] = encode_block(&mut bw, &crb, &Q_CHR, prev_dc[2], &dc_chr, &ac_chr);
+            prev_dc[0] = encode_block(
+                &mut bw,
+                &yb,
+                &Q_LUM,
+                prev_dc[0],
+                &tables.dc_lum,
+                &tables.ac_lum,
+            );
+            prev_dc[1] = encode_block(
+                &mut bw,
+                &cbb,
+                &Q_CHR,
+                prev_dc[1],
+                &tables.dc_chr,
+                &tables.ac_chr,
+            );
+            prev_dc[2] = encode_block(
+                &mut bw,
+                &crb,
+                &Q_CHR,
+                prev_dc[2],
+                &tables.dc_chr,
+                &tables.ac_chr,
+            );
         }
     }
-    out.extend_from_slice(&bw.flush());
+    bw.flush();
     out.extend_from_slice(&[0xff, 0xd9]);
-    Ok(out)
+    Ok(())
 }
 
 fn write_jpeg_headers(out: &mut Vec<u8>, w: u16, h: u16) {
@@ -210,6 +293,7 @@ fn extract_ycbcr_block(
     pixels: &[u8],
     width: usize,
     height: usize,
+    bytes_per_row: usize,
     x0: usize,
     y0: usize,
     is_rgba: bool,
@@ -219,9 +303,10 @@ fn extract_ycbcr_block(
     let mut crb = [0_f32; 64];
     for dy in 0..8 {
         let sy = (y0 + dy).min(height.saturating_sub(1));
+        let row_base = sy.saturating_mul(bytes_per_row);
         for dx in 0..8 {
             let sx = (x0 + dx).min(width.saturating_sub(1));
-            let off = (sy.saturating_mul(width).saturating_add(sx)).saturating_mul(4);
+            let off = row_base.saturating_add(sx.saturating_mul(4));
             let px = pixels.get(off..off.saturating_add(4)).unwrap_or(&[0; 4]);
             let r0 = f32::from(px.first().copied().unwrap_or(0));
             let g0 = f32::from(px.get(1).copied().unwrap_or(0));
@@ -247,7 +332,7 @@ fn extract_ycbcr_block(
     reason = "DCT quantization deliberately rounds float coefficients to i32"
 )]
 fn encode_block(
-    bw: &mut BitWriter,
+    bw: &mut BitWriter<'_>,
     block: &[f32; 64],
     qtable: &[u8; 64],
     prev_dc: i32,
@@ -281,7 +366,7 @@ fn encode_block(
     dc
 }
 
-fn write_ac_coefficients(bw: &mut BitWriter, zz: &[i32; 64], ac_tbl: &HuffTable) {
+fn write_ac_coefficients(bw: &mut BitWriter<'_>, zz: &[i32; 64], ac_tbl: &HuffTable) {
     let mut last_nonzero = 63_usize;
     while last_nonzero > 0 && zz.get(last_nonzero).copied().unwrap_or(0) == 0 {
         last_nonzero -= 1;
@@ -410,5 +495,25 @@ mod tests {
             .expect("SOF0");
         assert_eq!(u16::from_be_bytes([jpeg[sof0 + 5], jpeg[sof0 + 6]]), 24);
         assert_eq!(u16::from_be_bytes([jpeg[sof0 + 7], jpeg[sof0 + 8]]), 32);
+
+        let mut reused = vec![0xAA; 16];
+        encode_baseline_jpeg_into_view(frame.as_view(), &frame.pixels, &mut reused)
+            .expect("reuse out");
+        assert_eq!(reused, jpeg);
+
+        let strided_row = 32 * 4 + 16;
+        let mut padded = vec![0x55_u8; strided_row * 24];
+        for row in 0..24 {
+            let src = &frame.pixels[row * 128..(row + 1) * 128];
+            padded[row * strided_row..row * strided_row + 128].copy_from_slice(src);
+        }
+        let strided_frame = RawFrame {
+            bytes_per_row: u32::try_from(strided_row).unwrap(),
+            pixels: Arc::from(padded),
+            ..frame
+        };
+        encode_baseline_jpeg_strided_into(strided_frame.as_view(), &mut reused)
+            .expect("strided reuse");
+        assert_eq!(reused, jpeg);
     }
 }

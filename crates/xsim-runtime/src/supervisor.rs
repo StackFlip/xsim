@@ -950,13 +950,21 @@ fn clear_transient_caches(device_data_dir: &Path) -> Result<usize, String> {
 }
 
 fn restore_dir_from_template(src: &Path, dst: &Path) -> Result<(), String> {
-    let parent = dst
+    restore_directory_atomic_with(src, dst, try_copy_dir_reflink)
+}
+
+fn restore_directory_atomic_with(
+    src: &Path,
+    dst: &Path,
+    reflink_fn: fn(&Path, &Path) -> bool,
+) -> Result<(), String> {
+    let raw_parent = dst
         .parent()
         .ok_or_else(|| format!("invalid target dir {}", dst.display()))?;
-    let parent = if parent.as_os_str().is_empty() {
+    let parent = if raw_parent.as_os_str().is_empty() {
         Path::new(".")
     } else {
-        parent
+        raw_parent
     };
     fs::create_dir_all(parent)
         .map_err(|e| format!("create parent {} failed: {e}", parent.display()))?;
@@ -965,9 +973,42 @@ fn restore_dir_from_template(src: &Path, dst: &Path) -> Result<(), String> {
     let staging = parent.join(format!(".restore-tmp-{pid}-{seq}"));
     let backup = parent.join(format!(".restore-old-{pid}-{seq}"));
     fs::create_dir(&staging).map_err(|e| format!("stage {} failed: {e}", staging.display()))?;
-    copy_dir_recursive(src, &staging)
+    copy_tree_reflink_or_fallback(src, &staging, reflink_fn)
         .and_then(|()| activate_restore(parent, &staging, dst, &backup))
         .inspect_err(|_| drop(fs::remove_dir_all(&staging)))
+}
+
+/// Attempt fast `CoW` copy (`cp -a --reflink=auto <src>/. <dst>`), clearing partial output on error.
+pub(crate) fn try_copy_dir_reflink(src: &Path, dst: &Path) -> bool {
+    if fs::create_dir_all(dst).is_err() {
+        return false;
+    }
+    let ok = std::process::Command::new("cp")
+        .arg("-a")
+        .arg("--reflink=auto")
+        .arg(src.join("."))
+        .arg(dst)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !ok {
+        drop(fs::remove_dir_all(dst));
+    }
+    ok
+}
+
+fn copy_tree_reflink_or_fallback(
+    src: &Path,
+    dst: &Path,
+    reflink_fn: fn(&Path, &Path) -> bool,
+) -> Result<(), String> {
+    if reflink_fn(src, dst) {
+        return Ok(());
+    }
+    drop(fs::remove_dir_all(dst));
+    copy_dir_recursive(src, dst)
 }
 
 fn activate_restore(
@@ -1657,6 +1698,38 @@ mod tests {
             !sup.release_session_lease("SIM-HANDOFF", LeaseOwnerKind::Simctl)
                 .unwrap()
         );
+        assert!(fs::remove_dir_all(&state).is_ok());
+    }
+
+    #[test]
+    fn restore_directory_atomic_preserves_files_symlinks_and_falls_back_cleanly() {
+        fn fail_with_partial(_src: &Path, partial_dst: &Path) -> bool {
+            drop(fs::write(partial_dst.join("partial-garbage"), b"bad"));
+            false
+        }
+        let state = temp_state_dir("restore-reflink");
+        let src = state.join("src");
+        let dst = state.join("dst");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join(".hidden"), b"secret").unwrap();
+        fs::write(src.join("nested/file.txt"), b"hello").unwrap();
+        symlink("nested/file.txt", src.join("link")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("stale"), b"old").unwrap();
+
+        restore_dir_from_template(&src, &dst).unwrap();
+        assert!(!dst.join("stale").exists());
+        assert_eq!(fs::read(dst.join(".hidden")).unwrap(), b"secret");
+        assert_eq!(fs::read(dst.join("nested/file.txt")).unwrap(), b"hello");
+        assert_eq!(
+            fs::read_link(dst.join("link")).unwrap(),
+            PathBuf::from("nested/file.txt")
+        );
+
+        let dst_fb = state.join("dst-fallback");
+        restore_directory_atomic_with(&src, &dst_fb, fail_with_partial).unwrap();
+        assert!(!dst_fb.join("partial-garbage").exists());
+        assert_eq!(fs::read(dst_fb.join("nested/file.txt")).unwrap(), b"hello");
         assert!(fs::remove_dir_all(&state).is_ok());
     }
 }

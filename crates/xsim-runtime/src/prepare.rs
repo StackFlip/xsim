@@ -794,6 +794,9 @@ fn absolutize_against(path: &Path, parent_existing: &Path) -> Result<PathBuf, St
 fn copy_tree_preserving_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
     let src_meta =
         fs::symlink_metadata(src).map_err(|e| format!("stat `{}` failed: {e}", src.display()))?;
+    if src_meta.is_dir() && crate::supervisor::try_copy_dir_reflink(src, dst) {
+        return Ok(());
+    }
     fs::create_dir_all(dst).map_err(|e| format!("mkdir `{}` failed: {e}", dst.display()))?;
     let mut stack = vec![(
         src.to_path_buf(),

@@ -1,6 +1,7 @@
 //! `HTTP/1.1` + `RFC 6455` WebSocket control, screenshot, `MJPEG`, and `AVCC H.264` handlers for `xsim-serve`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, ErrorKind, IoSlice, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -22,7 +23,7 @@ use crate::auth::{
 };
 use crate::codec_ffi::H264BackendKind;
 use crate::config::SimctlControlConfig;
-use crate::encode::{FramePacer, H264StreamEncoder, encode_bgra_to_jpeg_view};
+use crate::encode::{FramePacer, H264StreamEncoder, encode_bgra_to_jpeg_into_view};
 use crate::frame_store::{
     DisplayOrientation, FrameStore, FrameView, ScreenshotError, ShmFrameReader,
 };
@@ -2034,6 +2035,8 @@ fn handle_mjpeg_stream(writer: &mut dyn BidirStream, req: &HttpRequest, ctx: &Se
     }
     let mut last_seq = 0_u64;
     let mut shm_reader = ShmFrameReader::new();
+    let mut jpeg = Vec::with_capacity(128 * 1024);
+    let mut part_hdr = String::with_capacity(96);
     while !ctx.shutdown.load(Ordering::Relaxed) {
         let Some(frame) =
             ctx.store
@@ -2046,13 +2049,19 @@ fn handle_mjpeg_stream(writer: &mut dyn BidirStream, req: &HttpRequest, ctx: &Se
         };
         let view = frame.as_view();
         last_seq = view.seq;
-        let Ok(jpeg) = encode_bgra_to_jpeg_view(view, &ctx.ffmpeg_bin) else {
+        if encode_bgra_to_jpeg_into_view(view, &ctx.ffmpeg_bin, &mut jpeg).is_err() {
             continue;
-        };
-        let part_hdr = format!(
+        }
+        part_hdr.clear();
+        if write!(
+            &mut part_hdr,
             "--xsimframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
             jpeg.len()
-        );
+        )
+        .is_err()
+        {
+            continue;
+        }
         if writer.write_all(part_hdr.as_bytes()).is_err()
             || writer.write_all(&jpeg).is_err()
             || writer.write_all(b"\r\n").is_err()
@@ -2338,7 +2347,7 @@ fn encode_xsf0_packet<'a>(
         let kind = encoder.encode_into(frame, force_idr, payload)?;
         (VideoCodec::AvccH264, Some(kind))
     } else {
-        *payload = encode_bgra_to_jpeg_view(frame, ffmpeg_bin)?;
+        encode_bgra_to_jpeg_into_view(frame, ffmpeg_bin, payload)?;
         (VideoCodec::Mjpeg, None)
     };
     let header = FrameHeader {
