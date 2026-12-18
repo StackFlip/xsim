@@ -221,6 +221,8 @@ fn execute_simctl_with_stdio(
             bundle_id,
             kind,
         } => exec_get_app_container(ctx, device, bundle_id, *kind),
+        SimctlCommand::AddFile { device, paths } => crate::io_cmd::add_files(ctx, device, paths),
+        SimctlCommand::Diff(opts) => crate::visual::execute(opts),
         SimctlCommand::Io { device, action } => exec_io(ctx, device, action),
         SimctlCommand::OpenUrl { device, url } => exec_openurl(ctx, device, url),
         other => execute_developer_command(ctx, other, stream_stdio),
@@ -1782,7 +1784,7 @@ pub(crate) fn offline_guard(
     Ok(guard)
 }
 
-fn app_mutation_guard(
+pub(crate) fn app_mutation_guard(
     ctx: &SimctlContext,
     dev: &StoredDevice,
     state: SessionState,

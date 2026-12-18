@@ -1130,3 +1130,81 @@ impl PredicateParser<'_> {
         None
     }
 }
+
+/// Host-side PNG comparison, independent of device state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffOptions {
+    pub before: PathBuf,
+    pub after: PathBuf,
+    pub out: Option<PathBuf>,
+    pub json: bool,
+    // Preserve Eq on SimctlCommand. Only finite percentages enter through the parser.
+    threshold_bits: Option<u64>,
+}
+
+impl DiffOptions {
+    pub(crate) fn threshold(&self) -> f64 {
+        self.threshold_bits.map_or(0.0, f64::from_bits)
+    }
+}
+
+pub(crate) fn parse_diff(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let mut args = args.iter();
+    let missing = |arg| SimctlParseError::MissingArg {
+        subcommand: "io diff",
+        arg,
+    };
+    let invalid = |flag: &String| SimctlParseError::UnknownFlag {
+        subcommand: "io diff",
+        flag: flag.clone(),
+    };
+    let mut value = |arg| {
+        args.next()
+            .filter(|s| !s.is_empty() && !s.starts_with("--"))
+            .ok_or_else(|| missing(arg))
+    };
+    let mut opts = DiffOptions {
+        before: value("before.png")?.into(),
+        after: value("after.png")?.into(),
+        out: None,
+        json: false,
+        threshold_bits: None,
+    };
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--json" if !opts.json => opts.json = true,
+            "--out" if opts.out.is_none() => {
+                let path = args
+                    .next()
+                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or_else(|| missing("diff.png"))?;
+                opts.out = Some(path.into());
+            }
+            "--threshold" if opts.threshold_bits.is_none() => {
+                let raw = args.next().ok_or_else(|| missing("percent"))?;
+                let pct = raw
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| (0.0..=100.0).contains(v))
+                    .ok_or_else(|| invalid(raw))?;
+                opts.threshold_bits = Some(pct.to_bits());
+            }
+            _ => return Err(invalid(flag)),
+        }
+    }
+    Ok(SimctlCommand::Diff(opts))
+}
+
+pub(crate) fn parse_addfile(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let (device, rest) = take_device("io addfile", args)?;
+    if rest.is_empty() || rest.iter().any(|s| s.is_empty() || s.starts_with('-')) {
+        return Err(SimctlParseError::MissingArg {
+            subcommand: "io addfile",
+            arg: "document path",
+        });
+    }
+    Ok(SimctlCommand::AddFile {
+        device,
+        paths: rest.iter().map(PathBuf::from).collect(),
+    })
+}

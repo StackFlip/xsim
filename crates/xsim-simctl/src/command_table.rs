@@ -15,6 +15,7 @@ pub enum ParamKind {
     String,
     Boolean,
     Integer,
+    Number,
     StringList,
     JsonOrString,
 }
@@ -444,6 +445,41 @@ const PARAMS_GETENV: &[ParamSpec] = &[
         required: true,
         enum_values: &[],
         binding: CliBinding::Positional,
+    },
+];
+
+const PARAMS_DIFF: &[ParamSpec] = &[
+    ParamSpec {
+        name: "before",
+        description: "Baseline PNG",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &[],
+        binding: CliBinding::Positional,
+    },
+    ParamSpec {
+        name: "after",
+        description: "Candidate PNG",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &[],
+        binding: CliBinding::Positional,
+    },
+    ParamSpec {
+        name: "out",
+        description: "Highlighted PNG path",
+        kind: ParamKind::String,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::ValueFlag("--out"),
+    },
+    ParamSpec {
+        name: "threshold",
+        description: "Allowed percentage of changed pixels (0 to 100)",
+        kind: ParamKind::Number,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::ValueFlag("--threshold"),
     },
 ];
 
@@ -1161,14 +1197,54 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.io",
         mcp_name: "sim_io",
         category: "media",
-        summary: "Capture screenshots or record simulator video",
-        usage: "io <device> <screenshot <path>|recordVideo [-f] [--codec=h264] <path>>",
+        summary: "Capture screenshots, compare PNGs, record video or add Files documents",
+        usage: "io <device> <screenshot <path>|recordVideo [-f] [--codec=h264] <path>> | io addfile <device> <path>... | io diff <before.png> <after.png> [--out <diff.png>] [--threshold <pct>] [--json]",
         fixed_prefix: &["io"],
         fixed_suffix: &[],
         is_primary_cli: true,
         reads_stdin: false,
         safety: MUTATING,
         params: PARAMS_IO,
+        result_key: None,
+    },
+    CommandSpec {
+        cli_verb: "io",
+        rpc_method: "sim.io.diff",
+        mcp_name: "sim_io_diff",
+        category: "media",
+        summary: "Compare two PNG screenshots",
+        usage: "io diff <before.png> <after.png> [--out <diff.png>] [--threshold <pct>] [--json]",
+        fixed_prefix: &["io", "diff"],
+        fixed_suffix: &["--json"],
+        is_primary_cli: false,
+        reads_stdin: false,
+        safety: MUTATING,
+        params: PARAMS_DIFF,
+        result_key: None,
+    },
+    CommandSpec {
+        cli_verb: "io",
+        rpc_method: "sim.io.addfile",
+        mcp_name: "sim_io_addfile",
+        category: "media",
+        summary: "Import documents into On My iPhone in Files",
+        usage: "io addfile <device> <path>...",
+        fixed_prefix: &["io", "addfile"],
+        fixed_suffix: &[],
+        is_primary_cli: false,
+        reads_stdin: false,
+        safety: MUTATING,
+        params: &[
+            P_DEVICE_REQ,
+            ParamSpec {
+                name: "paths",
+                description: "Host document paths",
+                kind: ParamKind::StringList,
+                required: true,
+                enum_values: &[],
+                binding: CliBinding::Variadic,
+            },
+        ],
         result_key: None,
     },
     CommandSpec {
@@ -1646,6 +1722,9 @@ fn param_to_schema(param: &ParamSpec) -> Value {
         ParamKind::Boolean => {
             obj.insert("type".to_owned(), Value::String("boolean".to_owned()));
         }
+        ParamKind::Number => {
+            obj.insert("type".into(), json!("number"));
+        }
         ParamKind::Integer => {
             obj.insert("type".to_owned(), Value::String("integer".to_owned()));
         }
@@ -1784,6 +1863,10 @@ fn expect_string_param(param: &ParamSpec, val: &Value) -> Result<String, RpcCall
 
 fn scalar_to_string(param: &ParamSpec, val: &Value) -> Result<String, RpcCallError> {
     match param.kind {
+        ParamKind::Number => val
+            .as_f64()
+            .map(|n| n.to_string())
+            .ok_or_else(|| type_err(param.name, "number")),
         ParamKind::Integer => val
             .as_i64()
             .map(|n| n.to_string())
@@ -2071,7 +2154,7 @@ mod tests {
                     Value::String(chosen.to_owned())
                 }
                 ParamKind::Boolean => Value::Bool(false),
-                ParamKind::Integer => json!(1),
+                ParamKind::Integer | ParamKind::Number => json!(1),
                 ParamKind::StringList => json!(["item1"]),
                 ParamKind::JsonOrString => json!({"ok": true}),
             };

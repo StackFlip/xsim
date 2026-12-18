@@ -9,6 +9,7 @@ mod device_types;
 pub mod execute;
 pub mod extra_cmds;
 pub mod gdb_stub;
+mod io_cmd;
 pub mod ipa;
 pub mod net_mock;
 pub mod parse_dev;
@@ -19,6 +20,7 @@ pub mod session;
 pub mod snapshot;
 pub mod store;
 pub mod template;
+mod visual;
 pub mod web_inspector;
 pub mod xctest;
 
@@ -176,6 +178,10 @@ pub enum SimctlCommand {
     },
     /// `simctl io <device> screenshot|recordVideo <path>`
     Io { device: String, action: IoAction },
+    /// Compare two host screenshots.
+    Diff(DiffOptions),
+    /// Import user documents into the Files app.
+    AddFile { device: String, paths: Vec<PathBuf> },
     /// `simctl openurl <device> <url>`
     OpenUrl { device: String, url: String },
     /// `simctl pbcopy <device>`
@@ -813,6 +819,12 @@ fn parse_io(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
             arg: "device",
         });
     };
+    if device == "addfile" {
+        return parse_addfile(rest);
+    }
+    if device == "diff" {
+        return parse_diff(rest);
+    }
     let Some((verb, tail)) = rest.split_first() else {
         return Err(SimctlParseError::MissingArg {
             subcommand: "io",

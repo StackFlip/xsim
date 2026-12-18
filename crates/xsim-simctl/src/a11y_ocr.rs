@@ -356,11 +356,18 @@ fn check_ocr_dimensions(width: u32, height: u32) -> Result<(), String> {
 /// Returns an error string when PNG decoding fails or output geometry overflows.
 pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<RgbaImage, String> {
     let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
+    decoder.set_ignore_text_chunk(true);
+    let header = decoder
+        .read_header_info()
+        .map_err(|err| format!("decode PNG header: {err}"))?;
+    check_ocr_dimensions(header.width, header.height)?;
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
         .map_err(|err| format!("decode PNG header: {err}"))?;
-    check_ocr_dimensions(reader.info().width, reader.info().height)?;
+    if reader.info().animation_control.is_some() {
+        return Err("expected a single PNG screenshot".into());
+    }
     let buf_len = reader
         .output_buffer_size()
         .filter(|&len| len <= MAX_OCR_PNG_BYTES)
@@ -369,6 +376,9 @@ pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<RgbaImage, String> {
     let info = reader
         .next_frame(&mut raw)
         .map_err(|err| format!("decode PNG frame: {err}"))?;
+    reader
+        .finish()
+        .map_err(|err| format!("decode PNG trailer: {err}"))?;
     let bytes = raw
         .get(..info.buffer_size())
         .ok_or_else(|| "truncated PNG frame output".to_owned())?;

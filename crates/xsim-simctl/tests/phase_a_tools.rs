@@ -286,7 +286,7 @@ fn phase_f_parser_rejects_invalid_options() {
 #[test]
 fn biometric_and_create_have_typed_bindings() {
     use xsim_simctl::command_table::{COMMAND_TABLE, find_by_mcp};
-    assert_eq!(COMMAND_TABLE.len(), 48);
+    assert_eq!(COMMAND_TABLE.len(), 50);
     let spec = find_by_rpc("sim.biometric").unwrap();
     assert_eq!(find_by_mcp("sim_biometric"), Some(spec));
     for op in ["enroll", "unenroll", "status", "match", "nonmatch"] {

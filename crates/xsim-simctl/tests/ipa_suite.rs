@@ -688,3 +688,55 @@ fn remote_install_rejects_unsafe_redirects_truncation_and_oversize() {
         assert!(err.to_string().contains("loopback"), "{err}");
     }
 }
+
+#[test]
+fn addfile_uses_registered_local_storage_and_rejects_symlinks() {
+    let fixture = Fixture::new();
+    let (ctx, udid) = offline_device(&fixture, X86);
+    let data = device_layout(&ctx.paths, &udid).data_dir;
+    let group = data.join("Containers/Shared/AppGroup/ID");
+    let documents = group.join("File Provider Storage");
+    let source = fixture.0.join("notes.txt");
+    let other = fixture.0.join("more.txt");
+    fs::write(&source, "first").unwrap();
+    fs::write(&other, "second").unwrap();
+    let push = |paths: &[&Path]| {
+        let mut args = vec!["io".to_owned(), "addfile".to_owned(), udid.clone()];
+        args.extend(paths.iter().map(|p| p.display().to_string()));
+        execute_simctl(&parse_simctl_args(&args).unwrap(), &ctx)
+    };
+    fs::create_dir_all(&group).unwrap();
+    assert_eq!(push(&[&source]).exit_code, 1);
+    let meta = group.join(".com.apple.mobile_container_manager.metadata.plist");
+    let mut dict = plist::Dictionary::new();
+    dict.insert(
+        "MCMMetadataIdentifier".into(),
+        "group.com.apple.FileProvider.LocalStorage".into(),
+    );
+    Value::Dictionary(dict).to_file_binary(&meta).unwrap();
+    let outside = fixture.0.join("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, &documents).unwrap();
+    assert_eq!(push(&[&source]).exit_code, 1);
+    assert!(!outside.join("notes.txt").exists());
+    fs::remove_file(&documents).unwrap();
+    let result = push(&[&source, &other]);
+    assert_eq!(result.exit_code, 0, "{}", result.stderr);
+    assert_eq!(fs::read(documents.join("notes.txt")).unwrap(), b"first");
+    assert_eq!(fs::read(documents.join("more.txt")).unwrap(), b"second");
+    fs::write(&source, "changed").unwrap();
+    assert_eq!(push(&[&source]).exit_code, 1);
+    assert_eq!(fs::read(documents.join("notes.txt")).unwrap(), b"first");
+    let link = fixture.0.join("link");
+    symlink(&source, &link).unwrap();
+    assert_eq!(push(&[&link]).exit_code, 1);
+    assert_eq!(push(&[&outside]).exit_code, 1);
+    fs::remove_file(documents.join("notes.txt")).unwrap();
+    symlink(&other, documents.join("notes.txt")).unwrap();
+    assert_eq!(push(&[&source]).exit_code, 1);
+    assert_eq!(fs::read(&other).unwrap(), b"second");
+    fs::rename(&group, outside.join("fake")).unwrap();
+    symlink(outside.join("fake"), &group).unwrap();
+    assert_eq!(push(&[&source]).exit_code, 1);
+    assert!(parse_simctl_args(&["io".into(), "addfile".into(), udid]).is_err());
+}

@@ -19,7 +19,7 @@ Keep the transitive tree minimal and respect crate-level license boundaries
 | `serde_json` `=1.0.154` | `xsim-simctl`, `xsim-runtime`, `xsim-serve`, `xsim-viewer`, `xsim-cli` | `MIT OR Apache-2.0` | Deterministic JSON parsing and output matching macOS `xcrun simctl` schemas and HTTP/MCP APIs. |
 | `sha2` `=0.10.9` (`std`) | `xsim-core`, `xsim-serve`, `xsim-simctl` | `MIT OR Apache-2.0` | Pure-Rust SHA-256 for ad-hoc Mach-O signatures, `adapters/MANIFEST.toml`, staged container artifacts, and RFC 6455 / OAuth2 tokens. |
 | `toml` `=1.1.2` | `xsim-core` | `MIT OR Apache-2.0` | Reading and validating [`pins/forks.toml`](../pins/forks.toml), [`pins/oci.toml`](../pins/oci.toml), and [`adapters/MANIFEST.toml`](../adapters/MANIFEST.toml). |
-| `rustix` `=1.1.6` | `xsim-runtime` (Stage G) | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | Safe Linux cgroup/flock/process supervision without `unsafe` in `xsim-runtime`. |
+| `rustix` `=1.1.6` | `xsim-runtime`, `xsim-simctl` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | Descriptor-relative file publication and safe Linux cgroup/flock/process supervision without `unsafe` in `xsim-runtime`. |
 | `libloading` `=0.8.9` | `xsim-serve` (Stage G) | `ISC` | Runtime `dlopen` of optional system video/audio codecs (`NVENC`/`VA-API`/`OpenH264`, `libjpeg.so.8`, `libopus.so.0`) isolated inside `codec_ffi/`. |
 
 ## Isolated GPU Daemon Dependencies (`LGPL-3.0-or-later OR GPL-2.0-or-later`, `crates/xsim-gpud` only)
