@@ -476,6 +476,22 @@ fn check_dark_and_failed_presets(ctx: &SimctlContext, root: &Path) {
 fn check_inputs(ctx: &SimctlContext, root: &Path) {
     for (line, expected) in [
         (
+            "ui Phone button home",
+            json!({"type":"button","button":"home"}),
+        ),
+        (
+            "ui Phone button lock",
+            json!({"type":"button","button":"lock"}),
+        ),
+        (
+            "ui Phone button volume-up",
+            json!({"type":"button","button":"volume-up"}),
+        ),
+        (
+            "ui Phone button volume-down",
+            json!({"type":"button","button":"volume-down"}),
+        ),
+        (
             "ui Phone button volume-down --hold-ms 750",
             json!({"type":"button","button":"volume-down","hold_ms":750}),
         ),
