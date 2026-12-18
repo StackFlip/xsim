@@ -230,10 +230,10 @@ pub fn authorize_request(
     query_token: Option<&str>,
     now_secs: u64,
 ) -> AuthDecision {
-    if cfg.watch_only && method != "GET" && !(method == "POST" && path == "/oauth/token") {
-        return AuthDecision::Forbidden("watch-only viewer");
-    }
     if !cfg.is_enabled() {
+        if cfg.watch_only && method != "GET" {
+            return AuthDecision::Forbidden("watch-only viewer");
+        }
         return AuthDecision::Allow(None);
     }
     if is_public_route(method, path) {
@@ -245,6 +245,9 @@ pub fn authorize_request(
     let Ok(claims) = verify_token(cfg, token, now_secs) else {
         return AuthDecision::Unauthorized("invalid or expired credential");
     };
+    if cfg.watch_only && method != "GET" {
+        return AuthDecision::Forbidden("watch-only viewer");
+    }
     let required_scope = if cfg.watch_only {
         "read"
     } else {
@@ -574,9 +577,9 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff = 0_u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= std::hint::black_box(x ^ y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn base64url_encode(data: &[u8]) -> String {

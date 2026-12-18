@@ -2328,6 +2328,7 @@ fn ws_input_loop(
             Ok(frame) => match frame.opcode {
                 WsOpcode::Binary | WsOpcode::Text if ctx.options.auth.watch_only => {
                     let mut guard = writer.lock().unwrap_or_else(PoisonError::into_inner);
+                    ws_stop.store(true, Ordering::SeqCst);
                     write_ws_frame(&mut **guard, WsOpcode::Close, &1008_u16.to_be_bytes()).ok();
                     break;
                 }

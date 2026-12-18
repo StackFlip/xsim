@@ -15,7 +15,7 @@ a{color:#99caff}img{display:block;margin:12px auto;max-width:100%;max-height:80v
 <header>
 <b>xsim</b><strong>Read-only</strong>
 <span role="status">Enter a viewer token</span>
-<a hidden target="_blank" rel="noopener">Screenshot</a>
+<button id="shot" type="button" hidden>Screenshot</button>
 <form><input type="password" aria-label="Viewer token" placeholder="Viewer token" required>
 <button>Watch</button></form>
 </header>
@@ -24,15 +24,29 @@ a{color:#99caff}img{display:block;margin:12px auto;max-width:100%;max-height:80v
 const field = document.querySelector('input');
 const statusEl = document.querySelector('[role=status]');
 const image = document.querySelector('img');
-const link = document.querySelector('a');
+const shotBtn = document.getElementById('shot');
+let currentToken = '';
+let shotUrl = '';
 function watch() {
-  const query = new URLSearchParams({token:field.value.trim()});
+  currentToken = field.value.trim();
+  const query = new URLSearchParams({token:currentToken});
   statusEl.textContent = 'Connecting…';
-  link.href = '/screenshot.png?' + query;
-  link.hidden = false;
+  shotBtn.hidden = false;
   image.hidden = false;
   image.src = '/stream.mjpeg?' + query;
 }
+shotBtn.onclick = async () => {
+  if (!currentToken) return;
+  const res = await fetch('/screenshot.png', { headers: { Authorization: 'Bearer ' + currentToken } });
+  if (!res.ok) { statusEl.textContent = 'Screenshot unavailable.'; return; }
+  const blob = await res.blob();
+  if (shotUrl) URL.revokeObjectURL(shotUrl);
+  shotUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = shotUrl;
+  a.download = 'screenshot.png';
+  a.click();
+};
 image.onload = () => statusEl.textContent = 'Live';
 image.onerror = () => statusEl.textContent = 'Stream unavailable. Check your token.';
 document.querySelector('form').onsubmit = event => { event.preventDefault(); watch(); };

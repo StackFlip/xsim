@@ -1657,6 +1657,17 @@ fn outcome_to_rpc_result(
     spec: &CommandSpec,
     outcome: &SimctlOutcome,
 ) -> Result<Value, RpcCallError> {
+    let trimmed = outcome.stdout.trim();
+    if spec.rpc_method == "sim.io.diff"
+        && (outcome.exit_code == 0 || outcome.exit_code == 1)
+        && outcome.stderr.trim().is_empty()
+        && trimmed.starts_with('{')
+        && let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(trimmed)
+    {
+        obj.insert("passed".to_owned(), Value::Bool(outcome.exit_code == 0));
+        obj.insert("exit_code".to_owned(), json!(outcome.exit_code));
+        return Ok(Value::Object(obj));
+    }
     if outcome.exit_code != 0 {
         let msg = outcome.stderr.trim();
         let message = if msg.is_empty() {
@@ -1673,7 +1684,6 @@ fn outcome_to_rpc_result(
             message,
         });
     }
-    let trimmed = outcome.stdout.trim();
     if spec.fixed_suffix.contains(&"--json")
         && (trimmed.starts_with('{') || trimmed.starts_with('['))
         && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
@@ -1973,6 +1983,60 @@ mod tests {
             params_to_simctl_argv(pbcopy, &json!({ "device": "booted", "text": "hi" })).unwrap();
         assert_eq!(pb_argv, vec!["pbcopy", "booted"]);
         assert_eq!(pb_stdin.as_deref(), Some(b"hi".as_slice()));
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "isolated test directory")]
+    fn rpc_sim_io_diff_preserves_json_report_across_threshold() {
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "xsim-cmd-diff-{}",
+            crate::store::generate_uuid_v4_upper().unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let _guard = DirGuard(dir.clone());
+        let ctx = SimctlContext {
+            paths: xsim_core::env::XsimPaths {
+                apple_store: dir.join("apple"),
+                runtimes_dir: dir.join("runtimes"),
+                state_dir: dir.join("state"),
+            },
+            engine: xsim_runtime::ContainerEngine::Podman,
+            env_vars: std::collections::BTreeMap::new(),
+            stdin_bytes: None,
+        };
+        let write_png = |name: &str, rgb: [u8; 4]| {
+            let path = dir.join(name);
+            let mut file = std::fs::File::create(&path).unwrap();
+            let mut enc = png::Encoder::new(&mut file, 2, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()
+                .unwrap()
+                .write_image_data(&[rgb[0], rgb[1], rgb[2], rgb[3], 0, 0, 0, 255])
+                .unwrap();
+            path
+        };
+        let a = write_png("a.png", [0, 0, 0, 255]);
+        let b = write_png("b.png", [10, 0, 0, 255]);
+        let spec = find_by_rpc("sim.io.diff").unwrap();
+
+        let matched =
+            execute_typed_command(&ctx, spec, &json!({ "before": a, "after": a })).unwrap();
+        assert_eq!(matched["passed"], true);
+        assert_eq!(matched["exit_code"], 0);
+        assert_eq!(matched["changed_pixels"], 0);
+
+        let mismatched =
+            execute_typed_command(&ctx, spec, &json!({ "before": a, "after": b })).unwrap();
+        assert_eq!(mismatched["passed"], false);
+        assert_eq!(mismatched["exit_code"], 1);
+        assert_eq!(mismatched["changed_pixels"], 1);
     }
 
     #[test]

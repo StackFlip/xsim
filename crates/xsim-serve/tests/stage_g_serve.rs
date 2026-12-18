@@ -2259,6 +2259,19 @@ fn watch_only_enforces_http_and_websocket_policy() -> Result<(), Box<dyn Error>>
         );
     }
     assert_eq!(http_req(addr, "GET", "/ws", &headers, &[])?.0, 403);
+    assert_eq!(http_req(addr, "POST", "/input", &[], &[])?.0, 401);
+    assert_eq!(http_req(addr, "POST", "/shutdown", &[], &[])?.0, 401);
+    assert_eq!(
+        http_req(
+            addr,
+            "POST",
+            "/input",
+            &[("Authorization", "Bearer wrong")],
+            &[]
+        )?
+        .0,
+        401
+    );
     assert_eq!(http_req(addr, "GET", "/devices", &[], &[])?.0, 401);
     assert_eq!(
         http_req(addr, "GET", "/devices?token=watch", &[], &[])?.0,
@@ -2266,7 +2279,11 @@ fn watch_only_enforces_http_and_websocket_policy() -> Result<(), Box<dyn Error>>
     );
     assert_eq!(http_req(addr, "GET", "/health", &[], &[])?.0, 200);
     let html = String::from_utf8(http_req(addr, "GET", "/hub", &[], &[])?.1)?;
-    assert!(html.contains("Read-only") && !html.contains("/input"));
+    assert!(
+        html.contains("Read-only")
+            && !html.contains("/input")
+            && !html.contains("/screenshot.png?")
+    );
     let mut socket = TcpStream::connect(addr)?;
     socket.set_read_timeout(Some(Duration::from_secs(3)))?;
     socket.write_all(b"GET /ws?video=mjpeg&token=watch HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")?;
