@@ -105,7 +105,7 @@ sha256 = "7fc3b702a4e187d742d1aee42fae1ae75bbe170473b0b866a1932df51b1af800"
 [[files]]
 path = "display/iosurface_host_compat.c"
 group = "display"
-sha256 = "0cfe73a7bbd53dc19064a74b7607d7cdf3cdce0b27958c1d10a3acff89a4e449"
+sha256 = "187853a66d12ba7e6f0e4832a472417ed3a0b7f7a2ba859466b5a5db36382189"
 
 [[files]]
 path = "display/iosurface_host_compat.h"
@@ -135,7 +135,7 @@ sha256 = "60bb9006317703b995eeec11f3aa4ee87561489ad182e55ab0953089bec2df49"
 [[files]]
 path = "display/metal_host_compat.c"
 group = "display"
-sha256 = "0c0207d28fd7b1df5ac34e98235d4dd9797953e5439882f171e552dde09c231f"
+sha256 = "d377b3e90eae0e002190954612ba502f6decfc7b0787fdeaafcbdedea9249b85"
 
 [[files]]
 path = "display/metal_host_compat.h"
@@ -145,7 +145,7 @@ sha256 = "8b6e5efe4342954421393934177760b710f67935f2eaa8a689e2bbc1eae7f179"
 [[files]]
 path = "display/metal_sim_server.c"
 group = "display"
-sha256 = "e0b40152118778a3d99fef5768284c202d9f23c72619272ae0e7f1d47272394e"
+sha256 = "2cbcc7841dc3b3a13f5c44695d25d81fa4d14b9b331f6be514bee91136222b64"
 
 [[files]]
 path = "display/metal_vulkan_ipc.h"
@@ -155,7 +155,7 @@ sha256 = "d1f799584ec33603a740824aa4988537e101b2f3811eabf8ebde52b9be34d513"
 [[files]]
 path = "display/net_proxy_sim.c"
 group = "display"
-sha256 = "759d3e11ae465e737b6dc3003a81040c45d621a3dadfceb088766ca6f8d3f236"
+sha256 = "f7afae5816e278442db379dfa7d6edff99adfcebbc37b88408cc5e58b8e7bab3"
 
 [[files]]
 path = "display/protocol.h"
@@ -165,7 +165,7 @@ sha256 = "99e0f07d672b2cf7ff27067eaf3c709ed5843598babdc1b10290ee857660f5ed"
 [[files]]
 path = "display/runtime_host_init.c"
 group = "display"
-sha256 = "acf1d69ae35de60e03ce77d95b6032ebdcc7cf84e7c28da7063da555130128c3"
+sha256 = "8bdf1a3f1fc321762ee75c2942450a9c01deac95577181ed6801afe297013936"
 
 [[files]]
 path = "display/sfb_fence_compat.c"
@@ -175,7 +175,7 @@ sha256 = "54d3469aef301a71ab9d75b1f0c7ef8c1b10d270bf3a3439e47b9cbaee7d9bcb"
 [[files]]
 path = "display/sfb_listener.c"
 group = "display"
-sha256 = "a78af273c885afaa92cfda84e9d42c8c4ea879f0420f95b78eb02d3ddbf96d51"
+sha256 = "2d617bed4cd27e2a7df3e4c9b49d624f67e80f70b0a40af86fb840a61ab0d95a"
 
 [[files]]
 path = "display/spawn_stdio_sim.c"
@@ -195,7 +195,7 @@ sha256 = "3282cf4032e5bfc9c6a10aa7c24828e6e147d8dc6b2183c3b63c6eede6c4e9c3"
 [[files]]
 path = "display/web_inspector_sim.c"
 group = "display"
-sha256 = "322cddbb2699de70fe4918ba812df20832087d70457d0dd977509da22453b2f1"
+sha256 = "3a9d5a86fd8ae91ab65c8ec06cf28e5b5d257200edc9b835f7c126072ca10455"
 
 [[files]]
 path = "display/xcuitest_bridge_sim.c"

@@ -7,6 +7,7 @@
 #include "iosurface_host_compat.h"
 struct DlInfo { const char *path; void *base; const char *symbol; void *address; };
 extern int dladdr(const void *, struct DlInfo *), printf(const char *, ...), fflush(void *);
+extern void *dlsym(void *, const char *);
 extern const char *getenv(const char *);
 extern uint32_t bootstrap_port, mach_task_self_;
 extern int mach_port_deallocate(uint32_t, uint32_t);
@@ -127,11 +128,16 @@ static int appleCaller(void *caller, size_t offset)
     static const unsigned char uuid[] = {0xde,0x6d,0x90,0x11,0x87,0x27,0x39,0x41,0xae,0x18,0x00,0x12,0xfc,0x70,0x8e,0x0f};
     static const unsigned char create[] = {0xe8,0x0e,0x60,0,0};
     static const unsigned char enable[] = {0xe8,0x09,0x60,0,0};
+    static uintptr_t verified_base;
+    uintptr_t cached = __atomic_load_n(&verified_base, __ATOMIC_ACQUIRE);
+    if (cached) return (uintptr_t)caller - cached == offset;
     struct DlInfo info;
     if (!dladdr(caller, &info) || (uintptr_t)caller - (uintptr_t)info.base != offset ||
         !imageUUID(info.base, uuid, 0x8af5, 16)) return 0;
     const unsigned char *base = info.base;
-    return matches(base + 0x8af5, create, sizeof(create)) && matches(base + 0x8b00, enable, sizeof(enable));
+    if (!matches(base + 0x8af5, create, sizeof(create)) || !matches(base + 0x8b00, enable, sizeof(enable))) return 0;
+    __atomic_store_n(&verified_base, (uintptr_t)base, __ATOMIC_RELEASE);
+    return 1;
 #else
     (void)caller;
     (void)offset;
@@ -139,12 +145,20 @@ static int appleCaller(void *caller, size_t offset)
 #endif
 }
 
-static int selectHostMode(xpc_connection_t connection)
+static int verifiedXpc(void)
 {
+    static int verified;
+    if (__atomic_load_n(&verified, __ATOMIC_ACQUIRE)) return 1;
     void (*original)(xpc_connection_t) = ((volatile __typeof__(enableInterpose) *)&enableInterpose)->original;
     struct DlInfo info;
-    if (!connection || !dladdr(original, &info) || xsim_iosurface_host_check_xpc_image(info.base) ||
-        xpc_get_type(connection) != &_xpc_type_connection) return -1;
+    if (!dladdr(original, &info) || xsim_iosurface_host_check_xpc_image(info.base)) return 0;
+    __atomic_store_n(&verified, 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static int selectHostMode(xpc_connection_t connection)
+{
+    if (!connection || !verifiedXpc() || xpc_get_type(connection) != &_xpc_type_connection) return -1;
     /* These fields are checked by the original enable function. Never change
      * an active connection or any object from the Darling provider. */
     uint32_t *state = (void *)((unsigned char *)connection + 0x40);
@@ -168,13 +182,19 @@ int xsim_iosurface_host_diagnose(void)
 
 xpc_connection_t xsim_iosurface_host_connection(dispatch_queue_t queue)
 {
-    if (!enabled()) return 0;
+    if (!enabled() || !verifiedXpc()) return 0;
     void (*original)(xpc_connection_t) = ((volatile __typeof__(enableInterpose) *)&enableInterpose)->original;
-    struct DlInfo info;
-    if (!dladdr(original, &info) || xsim_iosurface_host_check_xpc_image(info.base)) return 0;
     /* Preserve Apple's lazy bootstrap global. Actual child startup must first
      * obtain its host endpoint through the original modern child protocol. */
-    uint32_t parent = parentBootstrap, port = 0;
+    uint32_t parent = __atomic_load_n(&parentBootstrap, __ATOMIC_ACQUIRE), port = 0;
+    if (!parent) {
+        int (*resolve_parent)(uint32_t *) = dlsym((void *)(intptr_t)-2, "xsim_metal_host_resolve_parent_port");
+        uint32_t resolved = 0;
+        if (resolve_parent && !resolve_parent(&resolved) && resolved) {
+            (void)xsim_iosurface_host_use_parent_port(resolved);
+            parent = __atomic_load_n(&parentBootstrap, __ATOMIC_ACQUIRE);
+        }
+    }
     printf("IOSurface host bridge explicit parent bootstrap: port=%u global=%u task=%u\n",
            parent, bootstrap_port, mach_task_self_); fflush(0);
     if (!parent) return 0;
@@ -200,7 +220,8 @@ static xpc_connection_t createHostService(const char *name, dispatch_queue_t que
     static const char service[] = "com.apple.IOSurface.Remote";
     size_t length = 0;
     if (name) while (length < sizeof(service) && name[length]) ++length;
-    if (enabled() && name && length == sizeof(service) - 1 &&
+    const char *diag = getenv("XSIM_IOSURFACE_DIAG");
+    if (diag && diag[0] == '1' && !diag[1] && enabled() && name && length == sizeof(service) - 1 &&
         matches((const void *)name, (const void *)service, sizeof(service))) {
         struct DlInfo info = {0};
         void *caller = __builtin_return_address(0);

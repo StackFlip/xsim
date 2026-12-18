@@ -514,7 +514,10 @@ static void start_proxy(void)
         "containermanagerd", "cfprefsd", "notifyd", "trustd", "securityd", "PosterBoard",
         "iconservicesagent", "xsim-appctl", "syslogd", "aslmanager", "distnoted", "UserEventAgent",
         "fseventsd", "deleted", "mobileactivationd", "CommCenter", "mediaremoted", "audiomxd",
-        "corespeechd", "biometrickitd", "MobileGestaltHelper"
+        "corespeechd", "biometrickitd", "MobileGestaltHelper", "chronod", "localizationswitcherd",
+        "sleepd", "fontservicesd", "usernotificationsd", "configd_sim", "logd", "diagnosticd",
+        "pkd", "extensionkitservice", "containermanagerd_system", "systemstatusd", "datamigrator",
+        "xsim_configd_host"
     };
     const char *name = getprogname();
     for (size_t i = 0; name && i < sizeof(excluded) / sizeof(*excluded); ++i)

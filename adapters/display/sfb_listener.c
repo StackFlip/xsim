@@ -28,6 +28,9 @@ extern void CFRelease(const void *);
 extern int printf(const char *, ...);
 extern int fflush(void *);
 extern int close(int);
+extern int access(const char *, int);
+#define R_OK 4
+#define RTLD_LAZY 1
 extern int usleep(unsigned);
 extern int strcmp(const char *, const char *);
 extern unsigned long strlen(const char *);
@@ -266,7 +269,7 @@ struct AppleSFB {
 
 static int load_apple(struct AppleSFB *api, const char *path)
 {
-    void *library = dlopen(path, 2);
+    void *library = dlopen(path, RTLD_LAZY);
     if (!library) { printf("Apple SFB load failed: %s\n", dlerror()); return -1; }
     api->create = dlsym(library, "simFramebufferMessageCreate");
     api->checkinReply = dlsym(library, "simFramebufferMessageAddCheckinReply");
@@ -599,6 +602,7 @@ int main(int argc, char **argv)
     int traceOrigin = 0;
     const char *displayName = "Linux CPU display";
     struct AppleSFB api = {0};
+    const char *apple_lib_path = 0;
     for (int i = 4; i < argc; i += 2) {
         if (i + 1 == argc) return 2;
         if (!strcmp(argv[i], "--frames")) limit = strtol(argv[i + 1], 0, 10);
@@ -619,7 +623,11 @@ int main(int argc, char **argv)
             if (!displayName[0] || strlen(displayName) > 63) return 2;
         }
         else if (!strcmp(argv[i], "--apple-library")) {
-            if (load_apple(&api, argv[i + 1])) return 3;
+            apple_lib_path = argv[i + 1];
+            if (access(apple_lib_path, R_OK)) {
+                printf("Apple SFB library unreadable: %s\n", apple_lib_path);
+                return 3;
+            }
         } else return 2;
     }
     if (diagnosticTimeout <= 0 || diagnosticTimeout > 120000 ||
@@ -631,7 +639,7 @@ int main(int argc, char **argv)
         printf("Runtime display refresh is unavailable; supply measured --refresh-centihz\n");
         return 2;
     }
-    if (!flags && !api.create) return 2;
+    if (!flags && !apple_lib_path) return 2;
     int fd = xsim_display_connect(argv[2]);
     if (fd < 0) return 3;
     const char *shmPath = getenv("XSIM_FRAME_SHM_PATH");
@@ -648,6 +656,12 @@ int main(int argc, char **argv)
     struct SFBClient clients[SFB_CLIENT_LIMIT] = {0};
     uint32_t nextSwapchainID = 1;
     uint64_t frames = 0;
+    /* Registered Mach requests can queue while the framework binds its exports. */
+    if (apple_lib_path && load_apple(&api, apple_lib_path)) {
+        printf("Apple SFB initialization failed: %s\n", apple_lib_path);
+        fflush(0);
+        return 3;
+    }
     for (;;) {
     unsigned char bytes[65536] __attribute__((aligned(8)));
     memset(bytes, 0, 32);

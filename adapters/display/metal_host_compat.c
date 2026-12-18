@@ -40,7 +40,9 @@ __attribute__((used, visibility("hidden"), section("__DATA,__interpose")))
 static struct { const void *replacement; void (*original)(xpc_connection_t); }
 xsim_metal_enable_interpose = { xsim_metal_tramp_enable, xpc_connection_enable_sim2host_4sim };
 
-static uint32_t parent_bootstrap;
+static uint32_t parent_bootstrap, metal_service;
+static int program_service_missing;
+static const char service_name[] = "com.apple.metal.simulator";
 static xpc_connection_t adapted_connections[MAX_ADAPTED_CONNECTIONS];
 static volatile int adapted_lock;
 static volatile int adapted_count;
@@ -108,17 +110,25 @@ static int consume_tracked_connection(xpc_connection_t conn)
 int xsim_metal_host_use_parent_port(uint32_t parent)
 {
     uint32_t type = 0;
-    if (parent_bootstrap || !parent || parent == UINT32_MAX ||
+    if (!parent || parent == UINT32_MAX ||
         mach_port_type(mach_task_self_, parent, &type) || !(type & 0x10000u) ||
         mach_port_mod_refs(mach_task_self_, parent, 0, 1)) return -1;
-    parent_bootstrap = parent;
-    return 0;
+    uint32_t empty = 0;
+    if (__atomic_compare_exchange_n(&parent_bootstrap, &empty, parent, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+    mach_port_deallocate(mach_task_self_, parent);
+    return -1;
 }
 
 void xsim_metal_host_clear_parent_port(void)
 {
-    uint32_t parent = parent_bootstrap;
-    parent_bootstrap = 0;
+    lock_adapted();
+    uint32_t parent = __atomic_exchange_n(&parent_bootstrap, 0, __ATOMIC_ACQ_REL);
+    uint32_t service = metal_service;
+    metal_service = 0;
+    program_service_missing = 0;
+    unlock_adapted();
+    if (service) mach_port_deallocate(mach_task_self_, service);
     if (parent) mach_port_deallocate(mach_task_self_, parent);
 }
 
@@ -136,6 +146,8 @@ static int flag_enabled(const char *name)
     const char *s = getenv(name);
     return s && s[0] == '1' && !s[1];
 }
+
+#define METAL_DIAG(...) do { if (flag_enabled("XSIM_METAL_DIAG")) { printf(__VA_ARGS__); fflush(0); } } while (0)
 
 static int prog_is_xpcproxy(void)
 {
@@ -171,11 +183,10 @@ static int target_prog_matches(void)
 
 static int matches_metal_service(const char *name)
 {
-    static const char prefix[] = "com.apple.metal.simulator";
     if (!name) return 0;
     size_t i = 0;
-    for (; prefix[i]; ++i)
-        if (name[i] != prefix[i]) return 0;
+    for (; service_name[i]; ++i)
+        if (name[i] != service_name[i]) return 0;
     return name[i] == 0 || (name[i] == '.' && name[i + 1] != 0);
 }
 
@@ -271,10 +282,25 @@ int xsim_metal_host_check_driver_image(const void *base)
 
 static int driver_caller(void *caller, size_t expected_return_offset)
 {
+    static uintptr_t verified_base;
+    uintptr_t base = __atomic_load_n(&verified_base, __ATOMIC_ACQUIRE);
+    if (base) return (uintptr_t)caller - base == expected_return_offset;
     struct DlInfo info = {0};
-    if (!dladdr(caller, &info) || (uintptr_t)caller - (uintptr_t)info.base != expected_return_offset)
-        return 0;
-    return xsim_metal_host_check_driver_image(info.base) == 0;
+    if (!dladdr(caller, &info) || (uintptr_t)caller - (uintptr_t)info.base != expected_return_offset ||
+        xsim_metal_host_check_driver_image(info.base)) return 0;
+    __atomic_store_n(&verified_base, (uintptr_t)info.base, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static int verified_xpc(void)
+{
+    static int verified;
+    if (__atomic_load_n(&verified, __ATOMIC_ACQUIRE)) return 1;
+    /* dyld may chain enable_interpose.original through other adapters. */
+    struct DlInfo info = {0};
+    if (!dladdr(&_xpc_type_connection, &info) || xsim_metal_host_check_xpc_image(info.base)) return 0;
+    __atomic_store_n(&verified, 1, __ATOMIC_RELEASE);
+    return 1;
 }
 
 static int ensure_xpc_shmem_provider(void)
@@ -308,20 +334,15 @@ static void configure_iosurface_bridge(uint32_t parent)
     int (*use_surface)(uint32_t) = dlsym((void *)(intptr_t)-2, "xsim_iosurface_host_use_parent_port");
     int irc = use_surface ? use_surface(parent) : -1;
     const char *prog = getprogname();
-    printf("Metal host bridge configured IOSurface+shmem bridge: pid=%d prog=%s parent=%u xpc_fn=%d xpc_rc=%d surf_fn=%d surf_rc=%d\n",
+    METAL_DIAG("Metal host bridge configured IOSurface+shmem bridge: pid=%d prog=%s parent=%u xpc_fn=%d xpc_rc=%d surf_fn=%d surf_rc=%d\n",
            getpid(), prog ? prog : "<null>", parent,
            use_xpc_fn, xrc, use_surface != 0, irc);
-    fflush(0);
 }
 
-static int resolve_parent_bootstrap(uint32_t *out_port, int *out_owned)
+static int resolve_parent_bootstrap(uint32_t *out_port)
 {
-    *out_port = 0;
-    *out_owned = 0;
-    if (parent_bootstrap) {
-        *out_port = parent_bootstrap;
-        return 0;
-    }
+    *out_port = __atomic_load_n(&parent_bootstrap, __ATOMIC_ACQUIRE);
+    if (*out_port) return 0;
     uint32_t type = 0;
     if (flag_enabled("XSIM_METAL_HOST_STANDALONE")) {
         uint32_t bp = 0;
@@ -330,9 +351,10 @@ static int resolve_parent_bootstrap(uint32_t *out_port, int *out_owned)
             if (bp && bp != UINT32_MAX) mach_port_deallocate(mach_task_self_, bp);
             return -1;
         }
-        *out_port = bp;
-        *out_owned = 1;
-        return 0;
+        (void)xsim_metal_host_use_parent_port(bp);
+        mach_port_deallocate(mach_task_self_, bp);
+        *out_port = __atomic_load_n(&parent_bootstrap, __ATOMIC_ACQUIRE);
+        return *out_port ? 0 : -1;
     }
     uint32_t child_bp = 0, parent = 0;
     if (task_get_special_port(mach_task_self_, 4, &child_bp) || !child_bp ||
@@ -345,54 +367,89 @@ static int resolve_parent_bootstrap(uint32_t *out_port, int *out_owned)
     int rc = original_lookup(child_bp, "com.apple.CoreSimulator.host.bootstrap_port", &parent);
     mach_port_deallocate(mach_task_self_, child_bp);
     const char *prog = getprogname();
-    printf("Metal host bridge resolved parent bootstrap via launchd_sim: pid=%d prog=%s child=%u rc=%d parent=%u\n",
+    METAL_DIAG("Metal host bridge resolved parent bootstrap via launchd_sim: pid=%d prog=%s child=%u rc=%d parent=%u\n",
            getpid(), prog ? prog : "<null>", child_bp, rc, parent);
-    fflush(0);
     if (rc || !parent || parent == UINT32_MAX ||
         mach_port_type(mach_task_self_, parent, &type) || !(type & 0x10000u)) {
         if (parent && parent != UINT32_MAX) mach_port_deallocate(mach_task_self_, parent);
         return -1;
     }
-    configure_iosurface_bridge(parent);
-    *out_port = parent;
-    *out_owned = 1;
+    (void)xsim_metal_host_use_parent_port(parent);
+    mach_port_deallocate(mach_task_self_, parent);
+    *out_port = __atomic_load_n(&parent_bootstrap, __ATOMIC_ACQUIRE);
+    if (!*out_port) return -1;
+    configure_iosurface_bridge(*out_port);
     return 0;
 }
 
-__attribute__((constructor)) static void xsim_metal_host_early_iosurface_init(void)
+__attribute__((visibility("default")))
+int xsim_metal_host_resolve_parent_port(uint32_t *out_port)
 {
-    if (prog_is_xpcproxy()) {
-        return;
+    return resolve_parent_bootstrap(out_port);
+}
+
+/* Shared memory is also used independently of Metal. Leave host resolution lazy. */
+__attribute__((constructor)) static void init_shmem_provider(void)
+{
+    if (!prog_is_xpcproxy()) (void)ensure_xpc_shmem_provider();
+}
+
+static int program_service(const char *name)
+{
+    const char *prog = getprogname();
+    if (!prog || name[sizeof(service_name) - 1] != '.' ||
+        getenv("XSIM_METAL_HOST_TARGET_PROG") || flag_enabled("XSIM_METAL_HOST_STANDALONE")) return 0;
+    const char *suffix = name + sizeof(service_name);
+    while (*prog && *prog == *suffix) { ++prog; ++suffix; }
+    return !*prog && !*suffix;
+}
+
+/* Called only after the driver and service prefix gates. Each caller receives
+ * its own send reference. Never hold the cache lock across a MIG round trip. */
+static int lookup_service(uint32_t parent, const char *name, uint32_t *port)
+{
+    if (!port) return 4;
+    *port = 0;
+    int base = !name[sizeof(service_name) - 1];
+    int program = !base && program_service(name);
+    lock_adapted();
+    if (program && program_service_missing) {
+        unlock_adapted();
+        return 1102;
     }
-    (void)ensure_xpc_shmem_provider();
-    if (!flag_enabled("XSIM_METAL_HOST_BRIDGE") ||
-        flag_enabled("XSIM_METAL_HOST_STANDALONE") ||
-        flag_enabled("XSIM_RUNTIME_HOST_INIT") ||
-        !target_prog_matches()) {
-        return;
+    if (base && metal_service) {
+        if (!mach_port_mod_refs(mach_task_self_, metal_service, 0, 1)) {
+            *port = metal_service;
+            unlock_adapted();
+            return 0;
+        }
+        /* A dead name no longer supports MACH_PORT_RIGHT_SEND. */
+        mach_port_deallocate(mach_task_self_, metal_service);
+        metal_service = 0;
+        program_service_missing = 0;
     }
-    uint32_t parent = 0;
-    int owned = 0;
-    if (resolve_parent_bootstrap(&parent, &owned) == 0 && owned && parent) {
-        mach_port_deallocate(mach_task_self_, parent);
+    unlock_adapted();
+    int rc = xsim_bootstrap_legacy_lookup(parent, name, port);
+    lock_adapted();
+    if (parent == __atomic_load_n(&parent_bootstrap, __ATOMIC_ACQUIRE)) {
+        if (base && !rc && *port && !metal_service &&
+            !mach_port_mod_refs(mach_task_self_, *port, 0, 1)) metal_service = *port;
+        if (program && rc == 1102) program_service_missing = 1;
     }
+    unlock_adapted();
+    return rc;
 }
 
 static int select_host_mode(xpc_connection_t connection)
 {
-    struct DlInfo info = {0};
-    /* Resolve Apple's libxpc.dylib via _xpc_type_connection rather than
-     * enable_interpose.original, which dyld chains to prior adapters. */
-    if (!connection || !dladdr(&_xpc_type_connection, &info) || xsim_metal_host_check_xpc_image(info.base) ||
-        xpc_get_type(connection) != &_xpc_type_connection) return -1;
+    if (!connection || !verified_xpc() || xpc_get_type(connection) != &_xpc_type_connection) return -1;
     uint32_t *state = (void *)((unsigned char *)connection + 0x40);
     uint32_t *platform = (void *)((unsigned char *)connection + 0xc0);
     if (*state || *platform != 2u) return -1;
     *platform = 0u;
     const char *prog = getprogname();
-    printf("Metal host bridge selected original Apple XPC mode0, wire version5 (pid=%d prog=%s)\n",
+    METAL_DIAG("Metal host bridge selected original Apple XPC mode0, wire version5 (pid=%d prog=%s)\n",
            getpid(), prog ? prog : "<null>");
-    fflush(0);
     return 0;
 }
 
@@ -426,19 +483,15 @@ static int xsim_metal_bridged_lookup(uint32_t bootstrap, const char *name, uint3
     int (*original)(uint32_t, const char *, uint32_t *) =
         ((volatile __typeof__(xsim_metal_lookup_interpose) *)&xsim_metal_lookup_interpose)->original;
     uint32_t parent = 0;
-    int owned = 0;
     const char *prog = getprogname();
-    if (resolve_parent_bootstrap(&parent, &owned)) {
-        printf("Metal host bridge lookup unavailable (no parent bootstrap): pid=%d prog=%s service=%s\n",
+    if (resolve_parent_bootstrap(&parent)) {
+        METAL_DIAG("Metal host bridge lookup unavailable (no parent bootstrap): pid=%d prog=%s service=%s\n",
                getpid(), prog ? prog : "<null>", name);
-        fflush(0);
         return original(bootstrap, name, port);
     }
-    int result = xsim_bootstrap_legacy_lookup(parent, name, port);
-    printf("Metal host bridge MIG404 lookup: pid=%d prog=%s parent=%u service=%s result=%d port=%u\n",
+    int result = lookup_service(parent, name, port);
+    METAL_DIAG("Metal host bridge MIG404 lookup: pid=%d prog=%s parent=%u service=%s result=%d port=%u\n",
            getpid(), prog ? prog : "<null>", parent, name, result, port ? *port : 0);
-    fflush(0);
-    if (owned) mach_port_deallocate(mach_task_self_, parent);
     return result;
 }
 
@@ -448,23 +501,17 @@ static xpc_connection_t xsim_metal_create_host_service(const char *name, dispatc
         ((volatile __typeof__(xsim_metal_create_interpose) *)&xsim_metal_create_interpose)->original;
     void (*original_enable)(xpc_connection_t) =
         ((volatile __typeof__(xsim_metal_enable_interpose) *)&xsim_metal_enable_interpose)->original;
-    struct DlInfo xpc_info = {0};
     uint32_t parent = 0;
-    int owned = 0;
     const char *prog = getprogname();
-    if (!dladdr(&_xpc_type_connection, &xpc_info) || xsim_metal_host_check_xpc_image(xpc_info.base) ||
-        resolve_parent_bootstrap(&parent, &owned)) {
-        printf("Metal host bridge unavailable for pid=%d prog=%s service=%s; forwarding to original\n",
+    if (!verified_xpc() || resolve_parent_bootstrap(&parent)) {
+        METAL_DIAG("Metal host bridge unavailable for pid=%d prog=%s service=%s; forwarding to original\n",
                getpid(), prog ? prog : "<null>", name);
-        fflush(0);
         return original(name, queue, flags);
     }
     uint32_t port = 0;
-    int result = xsim_bootstrap_legacy_lookup(parent, name, &port);
-    if (owned) mach_port_deallocate(mach_task_self_, parent);
-    printf("Metal host bridge connect lookup: pid=%d prog=%s service=%s result=%d port=%u\n",
+    int result = lookup_service(parent, name, &port);
+    METAL_DIAG("Metal host bridge connect lookup: pid=%d prog=%s service=%s result=%d port=%u\n",
            getpid(), prog ? prog : "<null>", name, result, port);
-    fflush(0);
     if (result || !port) return 0;
 
     xpc_object_t endpoint = xpc_endpoint_create_mach_port_4sim(port);
@@ -475,9 +522,8 @@ static xpc_connection_t xsim_metal_create_host_service(const char *name, dispatc
     if (queue) xpc_connection_set_target_queue(conn, queue);
     original_enable(conn);
     if (select_host_mode(conn)) {
-        printf("Metal host bridge failed mode0 setup on pid=%d prog=%s conn=%p\n",
+        METAL_DIAG("Metal host bridge failed mode0 setup on pid=%d prog=%s conn=%p\n",
                getpid(), prog ? prog : "<null>", conn);
-        fflush(0);
         xpc_release(conn);
         return 0;
     }
@@ -489,13 +535,8 @@ static void xsim_metal_enable_host_mode(xpc_connection_t connection)
 {
     void (*original)(xpc_connection_t) =
         ((volatile __typeof__(xsim_metal_enable_interpose) *)&xsim_metal_enable_interpose)->original;
-    original(connection);
-    if (consume_tracked_connection(connection) && select_host_mode(connection)) {
-        const char *prog = getprogname();
-        printf("Metal host bridge refused unexpected connection state on pid=%d prog=%s conn=%p\n",
-               getpid(), prog ? prog : "<null>", connection);
-        fflush(0);
-    }
+    /* Creation already enabled and selected mode 0. Re-enabling resets it to mode 2. */
+    if (!consume_tracked_connection(connection)) original(connection);
 }
 
 /* Tail-call trampolines preserve the original caller's return address across

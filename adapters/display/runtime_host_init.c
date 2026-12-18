@@ -16,7 +16,7 @@ extern unsigned getuid(void), geteuid(void);
 extern void _exit(int);
 
 static int ready, attempted, last_result;
-static void (*clear_surface)(void), (*clear_hid)(void), (*set_sfb)(uint32_t);
+static void (*clear_surface)(void), (*clear_hid)(void), (*clear_metal)(void), (*set_sfb)(uint32_t);
 
 int xsim_runtime_host_status(void) { return ready ? 7 : 0; }
 int xsim_runtime_host_result(void) { return last_result; }
@@ -127,6 +127,8 @@ int xsim_runtime_host_initialize(void)
     const char *phase = "adapter_api";
     int (*use_surface)(uint32_t) = dlsym((void *)(intptr_t)-2, "xsim_iosurface_host_use_parent_port");
     int (*use_hid)(uint32_t) = dlsym((void *)(intptr_t)-2, "xsim_hid_host_use_parent_port");
+    int (*use_metal)(uint32_t) = dlsym((void *)(intptr_t)-2, "xsim_metal_host_use_parent_port");
+    void (*release_metal)(void) = dlsym((void *)(intptr_t)-2, "xsim_metal_host_clear_parent_port");
     int (*use_xpc)(const char *) = dlsym((void *)(intptr_t)-2, "xsim_xpc_shmem_use_provider");
     clear_surface = dlsym((void *)(intptr_t)-2, "xsim_iosurface_host_clear_parent_port");
     clear_hid = dlsym((void *)(intptr_t)-2, "xsim_hid_host_clear_parent_port");
@@ -169,6 +171,8 @@ int xsim_runtime_host_initialize(void)
     result = use_hid(parent);
     if (result) goto done;
     hid_configured = 1;
+    /* An absent or already configured Metal bridge can still use its lazy lookup. */
+    if (use_metal && release_metal && !use_metal(parent)) clear_metal = release_metal;
     result = mach_port_get_refs(mach_task_self_, parent, 0, &refs_configured);
     if (result) goto done;
 
@@ -209,6 +213,7 @@ int xsim_runtime_host_initialize(void)
 done:
     if (result) {
         if (sfb_configured) set_sfb(0);
+        if (clear_metal) clear_metal();
         if (hid_configured) clear_hid();
         if (surface_configured) clear_surface();
     }
@@ -227,7 +232,9 @@ done:
 void xsim_runtime_host_clear(void)
 {
     if (!ready) return;
-    set_sfb(0); clear_hid(); clear_surface(); ready = 0;
+    set_sfb(0);
+    if (clear_metal) clear_metal();
+    clear_hid(); clear_surface(); ready = 0;
 }
 
 extern _Bool dyld_shared_cache_some_image_overridden(void);
