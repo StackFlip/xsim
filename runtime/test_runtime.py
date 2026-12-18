@@ -3311,6 +3311,22 @@ class BootTimelineTests(unittest.TestCase):
             for zone in ("../UTC", "Missing/Zone", None):
                 self.assertEqual(profile_boot_timeline.timestamp(line, {"host_tz": zone}), (None, None))
 
+    def test_inline_call_failure_and_springboard_exit_before_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            phases = root / "boot-phases.json"
+            phases.write_text('{"phases_ms":{"first_frame_ms":100}}')
+            (root / "dserver.log").write_text(
+                "[200ms](thread, Error) a call threw (Attempt to suspend during inline call); "
+                "its process is ended, not the server\n"
+                "[250ms](process, Warning) XSIM_SB_DYING state=Z exit_code=9\n"
+            )
+            report = profile_boot_timeline.profile_session(root)
+            self.assertEqual(report["warnings"], ["SpringBoard exited without a recorded Home readiness marker"])
+            self.assertIn("Attempt to suspend during inline call", profile_boot_timeline.format_table(report))
+            phases.write_text('{"phases_ms":{"home_ready_ms":150}}')
+            self.assertEqual(profile_boot_timeline.profile_session(root)["warnings"], [])
+
     def test_guest_exec_and_migration_markers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "dserver.log"

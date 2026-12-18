@@ -181,6 +181,8 @@ def marker(line: str, path: Path) -> str | None:
         return "SpringBoard first check-in started"
     if "[SystemShell] checkIn(first): complete" in line:
         return "SpringBoard first check-in complete"
+    if path.name == "dserver.log" and "a call threw (Attempt to suspend during inline call)" in line:
+        return "Attempt to suspend during inline call"
     if "XSIM_SB_DYING" in line:
         return "SpringBoard exited"
     if match := LOAD.search(line):
@@ -295,6 +297,8 @@ def profile_session(session_dir: Path, *, boot_cli_ms: float | None = None) -> d
     phases_ms = raw if isinstance(raw, dict) else {}
     # The host command and container have different start times. Never infer CLI latency from a frame.
     elapsed = {event.name: event.elapsed_ms for event in phases}
+    if "home_ready" not in elapsed and any(event.name == "SpringBoard exited" for event in events):
+        warnings.append("SpringBoard exited without a recorded Home readiness marker")
     return {
         "boot_profile": profile if isinstance(profile, str) else None,
         "boot_cli_ms": number(boot_cli_ms),
