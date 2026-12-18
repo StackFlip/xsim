@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 LOAD = re.compile(r"\bXSIM_(?:SPRINGBOARD|LSD|INSTALLD)_LOAD_VALID\b")
 EXECUTABLE = re.compile(r"\bXSIM_EXECUTABLE_PATH\b.*?\bpath=(.+)")
@@ -28,6 +29,7 @@ LAUNCH = re.compile(
 )
 STAMP = re.compile(r"^\s*\[?([0-9]{1,13}(?:\.\d{1,9})?)(ms|s)?(?:\]|\s)")
 ISO = re.compile(r"^\[?(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d))")
+LOCAL = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+)\s")
 OFFSET = re.compile(r"\b(elapsed_ms|t_ms|mono_ms|monotonic_ms|mono_ns)=(\d+(?:\.\d+)?)\b")
 MAX_LOG_LINE = 65536
 MAX_EVENTS_PER_LOG = 256
@@ -133,6 +135,18 @@ def timestamp(line: str, data: dict[str, Any]) -> tuple[float | None, float | No
             wall = datetime.fromisoformat(match[1]).timestamp() * 1000
         except (ValueError, OverflowError, OSError):
             return None, None
+    elif match := LOCAL.match(line):
+        zone = data.get("host_tz")
+        if not isinstance(zone, str):
+            return None, None
+        try:
+            local = datetime.fromisoformat(match[1]).replace(tzinfo=ZoneInfo(zone))
+            # A local timestamp in a clock change cannot identify a unique instant.
+            if local.utcoffset() != local.replace(fold=1).utcoffset():
+                return None, None
+            wall = local.timestamp() * 1000
+        except (ValueError, OverflowError, OSError, ZoneInfoNotFoundError):
+            return None, None
     elif match := STAMP.match(line):
         raw, unit = match.groups()
         value = float(raw)
@@ -147,6 +161,8 @@ def timestamp(line: str, data: dict[str, Any]) -> tuple[float | None, float | No
 
 
 def marker(line: str, path: Path) -> str | None:
+    if "Initialized Simulator HID System Manager" in line:
+        return "backboardd HID initialized"
     if "Reaping snapshots for reasons: language change" in line:
         return "PosterBoard discarding snapshots (language change)"
     if "[Migration] Data store migration not needed" in line:
@@ -275,11 +291,14 @@ def profile_session(session_dir: Path, *, boot_cli_ms: float | None = None) -> d
     phases = [e for e in events if e.duration_ms is not None]
     largest = sorted(phases, key=lambda e: e.duration_ms or 0, reverse=True)[:3]
     profile = data.get("boot_profile")
+    raw = data.get("phases_ms")
+    phases_ms = raw if isinstance(raw, dict) else {}
     # The host command and container have different start times. Never infer CLI latency from a frame.
     elapsed = {event.name: event.elapsed_ms for event in phases}
     return {
         "boot_profile": profile if isinstance(profile, str) else None,
         "boot_cli_ms": number(boot_cli_ms),
+        "import_ui_ms": number(phases_ms.get("register_and_import_ui_ms", phases_ms.get("import_ui_ms"))),
         **{name + "_ms": elapsed.get(name) for name in HOME_MILESTONES},
         "milestones": [asdict(e) for e in events],
         "repeated_markers": [{"name": e.name, "source": e.source, "count": e.occurrences} for e in repeated],
@@ -290,6 +309,8 @@ def profile_session(session_dir: Path, *, boot_cli_ms: float | None = None) -> d
 
 def format_table(report: dict[str, Any]) -> str:
     lines = [f"{'Elapsed ms':>12} {'Phase ms':>11}  {'Source':<22}  Milestone"]
+    if report.get("import_ui_ms") is not None:
+        lines.insert(0, f"UI import (included in launch)  {report['import_ui_ms']:.2f} ms")
     if report.get("boot_cli_ms") is not None:
         lines.insert(0, f"Host boot command  {report['boot_cli_ms']:.2f} ms")
     for event in report["milestones"]:

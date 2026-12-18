@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -319,6 +320,14 @@ def _wait_for_home(
             mark_phase("home_ready_ms")
             return True
     return False
+
+
+def _sync_dserver_log(prefix: Path, session_dir: Path) -> None:
+    src, dst = prefix / "private/var/log/dserver.log", session_dir / "dserver.log"
+    with contextlib.suppress(OSError):
+        if src.is_file():
+            shutil.copyfile(src, dst)
+            os.chmod(dst, 0o644)
 
 
 def run_darling(

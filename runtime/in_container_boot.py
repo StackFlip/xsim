@@ -1203,14 +1203,7 @@ def _raise_nofile_soft_limit(min_soft: int = 65536) -> None:
             resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
 
 
-def _sync_dserver_log(prefix: Path, session_dir: Path) -> None:
-    src, dst = prefix / "private/var/log/dserver.log", session_dir / "dserver.log"
-    with contextlib.suppress(OSError):
-        if src.is_file():
-            shutil.copyfile(src, dst)
-            os.chmod(dst, 0o644)
-
-
+_sync_dserver_log = _readiness._sync_dserver_log
 _install_stop_handlers = _readiness._install_stop_handlers
 
 
@@ -1501,7 +1494,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     phases["deferred_jobs_ms"] = elapsed(t_def)
                     phases["deferred_done_ms"] = elapsed()
                     write_boot_phases()
-                    _sync_dserver_log(prefix, session_dir)
+                # A cold boot has no deferred group. Publish its load markers too.
+                _sync_dserver_log(prefix, session_dir)
                 while not wait(MAX_POLL_TIMEOUT_S):
                     pass
             with contextlib.suppress(subprocess.TimeoutExpired):

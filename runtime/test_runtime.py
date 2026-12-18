@@ -1192,14 +1192,15 @@ class RuntimeUnitTests(unittest.TestCase):
                 mock.patch.object(boot, "stage_boot_configurations", side_effect=stage),
                 mock.patch.object(boot, "wait_for_host_services_ready", return_value={}),
                 mock.patch.object(boot, "_install_stop_handlers") as handlers,
-                mock.patch.object(boot, "_sync_dserver_log"),
+                mock.patch.object(boot, "_sync_dserver_log") as sync,
                 mock.patch.object(boot, "_sample_shm_ratios", return_value=(1, 1, 32)),
                 mock.patch.object(boot, "run_darling", return_value=ok),
                 mock.patch("sys.stderr", new_callable=StringIO),
                 mock.patch("sys.stdout", new_callable=StringIO),
             ):
-                handlers.return_value.__enter__.return_value.return_value = True
+                handlers.return_value.__enter__.return_value.side_effect = [False, True]
                 self.assertEqual(boot.main([]), 0)
+                self.assertEqual(sync.call_count, 3)
             self.assertEqual(order, ["accounts", "timezone"])
 
     def test_deferred_timeout_defaults_to_finite_poll_budget(self) -> None:
@@ -3267,6 +3268,27 @@ int main(void)
 
 
 class BootTimelineTests(unittest.TestCase):
+    def test_local_guest_timestamps_and_ui_import_duration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = {
+                "boot_start_unix_ms": 1700000000000,
+                "host_tz": "Etc/GMT-2",
+                "phases_ms": {"import_ui_ms": 12, "total_in_container_launch_ms": 100},
+            }
+            (root / "boot-phases.json").write_text(json.dumps(data))
+            logs = root / "logs"
+            logs.mkdir()
+            line = "2023-11-15 00:13:20.123 backboardd[1:1] Initialized Simulator HID System Manager: <SimHIDSystem>"
+            (logs / "backboardd.log").write_text(line)
+            report = profile_boot_timeline.profile_session(root)
+            self.assertEqual(report["import_ui_ms"], 12)
+            self.assertIn("UI import", profile_boot_timeline.format_table(report))
+            by_name = {event["name"]: event["elapsed_ms"] for event in report["milestones"]}
+            self.assertEqual(by_name["backboardd HID initialized"], 123)
+            for zone in ("../UTC", "Missing/Zone", None):
+                self.assertEqual(profile_boot_timeline.timestamp(line, {"host_tz": zone}), (None, None))
+
     def test_guest_exec_and_migration_markers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "dserver.log"
