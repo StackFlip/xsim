@@ -2141,7 +2141,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xsim-cli"
-version = "0.1.0-preview.2"
+version = "0.1.0-preview.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2154,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "xsim-core"
-version = "0.1.0-preview.2"
+version = "0.1.0-preview.3"
 dependencies = [
  "serde",
  "sha2 0.10.9",
@@ -2163,7 +2163,7 @@ dependencies = [
 
 [[package]]
 name = "xsim-gpud"
-version = "0.1.0-preview.2"
+version = "0.1.0-preview.3"
 dependencies = [
  "ash",
  "libc",
@@ -2174,7 +2174,7 @@ dependencies = [
 
 [[package]]
 name = "xsim-runtime"
-version = "0.1.0-preview.2"
+version = "0.1.0-preview.3"
 dependencies = [
  "rustix 1.1.6",
  "serde",
@@ -2183,7 +2183,7 @@ dependencies = [
 
 [[package]]
 name = "xsim-serve"
-version = "0.1.0-preview.2"
+version = "0.1.0-preview.3"
 dependencies = [
  "libc",
  "libloading",
@@ -2195,7 +2195,7 @@ dependencies = [
 
 [[package]]
 name = "xsim-simctl"
-version = "0.1.0-preview.2"
+version = "0.1.0-preview.3"
 dependencies = [
  "plist",
  "png",
@@ -2210,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "xsim-viewer"
-version = "0.1.0-preview.2"
+version = "0.1.0-preview.3"
 dependencies = [
  "ash",
  "ash-window",
