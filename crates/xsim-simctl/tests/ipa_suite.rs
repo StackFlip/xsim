@@ -604,3 +604,87 @@ fn offline_install_uses_discovered_runtime_and_copies_prepared_ipa() {
     assert!(fs::read_dir(scratch_parent).unwrap().next().is_none());
     verify_signature(&fs::read(app.join("Sample")).unwrap(), cpu);
 }
+
+fn serve_archive(body: Vec<u8>, headers: &'static str) -> (PathBuf, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/app.ipa?ticket=private",
+        listener.local_addr().unwrap()
+    );
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let reader = BufReader::new(&stream);
+        for line in reader.lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        write!(stream, "HTTP/1.1 {headers}\r\nConnection: close\r\n\r\n").unwrap();
+        stream.write_all(&body).unwrap();
+    });
+    (url.into(), handle)
+}
+
+#[test]
+fn remote_install_runs_the_same_archive_and_fairplay_checks() {
+    let fixture = Fixture::new();
+    let (ctx, udid) = offline_device(&fixture, X86);
+    for (entry, encrypted, error) in [
+        ("", false, ""),
+        ("../escape", false, "unsafe archive"),
+        ("", true, "FairPlay"),
+    ] {
+        let mut image = macho(X86, 2, false);
+        write32(&mut image, CRYPT + 16, u32::from(encrypted));
+        fixture.app(&image, "iPhoneOS");
+        let (url, server) =
+            serve_archive(fs::read(fixture.archive("ipa", entry)).unwrap(), "200 OK");
+        let cmd = parse_simctl_args(&["install".into(), udid.clone(), url.display().to_string()])
+            .unwrap();
+        let result = execute_simctl(&cmd, &ctx);
+        server.join().unwrap();
+        assert_eq!(
+            result.exit_code,
+            i32::from(!error.is_empty()),
+            "{}",
+            result.stderr
+        );
+        assert!(result.stderr.contains(error), "{}", result.stderr);
+        assert!(!result.stderr.contains("ticket"));
+        assert!(
+            fs::read_dir(ctx.paths.state_dir.join("tmp"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn remote_install_rejects_unsafe_redirects_truncation_and_oversize() {
+    let fixture = Fixture::new();
+    for headers in [
+        "302 Found\r\nLocation: http://192.0.2.1/file.ipa",
+        "302 Found\r\nLocation: file:///private",
+        "200 OK\r\nContent-Length: 9999999999",
+        "200 OK\r\nContent-Length: 100",
+        "404 Not Found",
+    ] {
+        let (url, server) = serve_archive(vec![], headers);
+        let err = prepare_install_app(&url, TargetArch::X86_64, &fixture.0)
+            .unwrap_err()
+            .to_string();
+        server.join().unwrap();
+        assert!(err.contains("download") && !err.contains("ticket"), "{err}");
+        assert!(fs::read_dir(&fixture.0).unwrap().next().is_none());
+    }
+    for url in [
+        "http://192.0.2.1/file.ipa",
+        "http://127.0.0.1@192.0.2.1/file.ipa",
+        "http://localhost.example/file.ipa",
+    ] {
+        let err = prepare_install_app(Path::new(url), TargetArch::X86_64, &fixture.0).unwrap_err();
+        assert!(err.to_string().contains("loopback"), "{err}");
+    }
+}

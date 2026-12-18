@@ -161,7 +161,16 @@ pub fn prepare_install_app(
         app: path.to_owned(),
         scratch: None,
     };
-    if path.extension().is_some_and(|ext| ext == "xcarchive") {
+    if let Some(url) = path
+        .to_str()
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+    {
+        let root = prepared.create_scratch(scratch_parent)?;
+        let archive = download_archive(url, root)?;
+        extract_archive(&archive, root)?;
+        fs::remove_file(archive)?;
+        prepared.app = find_app(root)?;
+    } else if path.extension().is_some_and(|ext| ext == "xcarchive") {
         prepared.app = xcarchive_app(path)?;
     } else if path.is_file() {
         let root = prepared.create_scratch(scratch_parent)?;
@@ -290,6 +299,98 @@ fn copy_bundle(root: &Path, dest: &Path, entries: &[PathBuf]) -> io::Result<()> 
         }
     }
     Ok(())
+}
+
+/// Wall-clock deadline includes DNS, TLS, redirects and slow streaming bodies.
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+// Use the same isolated Python standard library as extraction. Connect directly
+// so proxy variables cannot route a loopback-only test request off the host.
+const DOWNLOAD: &str = r"
+import http.client, ipaddress, os, sys, urllib.parse
+MAX_BYTES = 512 * 1024 * 1024
+MAX_REDIRECTS = 3
+CHUNK_BYTES = 64 * 1024
+SOCKET_TIMEOUT = 15
+
+def connect(parts, secure):
+    host = parts.hostname
+    if parts.scheme == 'http' and not secure:
+        if host == 'localhost':
+            host = '127.0.0.1'
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            sys.exit('HTTP requires loopback')
+        if not addr.is_loopback:
+            sys.exit('HTTP requires loopback')
+        return http.client.HTTPConnection(str(addr), parts.port, timeout=SOCKET_TIMEOUT)
+    if parts.scheme != 'https' or not host:
+        sys.exit('HTTPS required')
+    return http.client.HTTPSConnection(host, parts.port, timeout=SOCKET_TIMEOUT)
+
+def save(response):
+    size = response.getheader('Content-Length')
+    if size is not None:
+        if not size.isdecimal() or int(size) > MAX_BYTES:
+            sys.exit('invalid or excessive Content-Length')
+        if response.getheader('Transfer-Encoding'):
+            sys.exit('ambiguous body length')
+    total = 0
+    with open(sys.argv[1], 'xb') as output:
+        while chunk := response.read(min(CHUNK_BYTES, MAX_BYTES - total + 1)):
+            total += len(chunk)
+            if total > MAX_BYTES:
+                sys.exit('byte limit exceeded')
+            output.write(chunk)
+    if not total or (size is not None and total != int(size)):
+        sys.exit('empty or incomplete body')
+
+def download(url):
+    secure = False
+    for _ in range(MAX_REDIRECTS + 1):
+        parts = urllib.parse.urlsplit(url)
+        if parts.username is not None or not parts.hostname or chr(92) in parts.netloc:
+            sys.exit('invalid host or credentials, HTTP requires loopback')
+        conn = connect(parts, secure)
+        secure = parts.scheme == 'https'
+        try:
+            target = urllib.parse.urlunsplit(('', '', parts.path or '/', parts.query, ''))
+            conn.request('GET', target)
+            response = conn.getresponse()
+            if response.status == 200:
+                return save(response)
+            location = response.getheader('Location')
+            if response.status not in (301,302,303,307,308) or not location:
+                sys.exit('HTTP status ' + str(response.status))
+            url = urllib.parse.urljoin(url, location)
+        finally:
+            conn.close()
+    sys.exit('redirect limit exceeded')
+
+try:
+    download(os.environ.pop('XSIM_INSTALL_URL'))
+except Exception:
+    sys.exit('invalid URL or network transfer failed')
+";
+
+fn download_archive(url: &str, root: &Path) -> io::Result<PathBuf> {
+    let dest = root.join("download.ipa");
+    let output = crate::session::bounded_output(
+        Command::new("python3")
+            .args(["-I", "-c", DOWNLOAD])
+            .arg(&dest)
+            .env("XSIM_INSTALL_URL", url),
+        DOWNLOAD_TIMEOUT,
+    )
+    .map_err(|err| io::Error::other(format!("download: {err}")))?;
+    if !output.status.success() {
+        return Err(invalid(format!(
+            "download: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(dest)
 }
 
 // Validate the complete member list before writing. Use the same open archive and
