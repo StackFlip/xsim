@@ -1,5 +1,6 @@
 """Offline tests for Home polling during warm and unmigrated boots."""
 
+import subprocess
 import unittest
 from contextlib import redirect_stderr
 from io import StringIO
@@ -63,3 +64,120 @@ class HomeWaitTests(unittest.TestCase):
                 writes, stderr = self.poll(cold=cold, polls=polls)
                 self.assertNotIn("home_wait_timeout_ms", writes[-1])
                 self.assertEqual(stderr, "")
+
+    def test_wallpaper_settle_depends_on_boot_migration_state(self) -> None:
+        for cold, seconds in ((False, 0.05), (True, 0.25)):
+            with self.subTest(cold=cold):
+                self.check_settle(cold, seconds)
+
+    def check_settle(self, cold: bool, seconds: float) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            migration = root / "migration"
+            migration.touch()
+            times = iter([0, seconds - 0.001, seconds])
+            now = 0.0
+            delays = []
+            phases: dict[str, float] = {}
+
+            def wait(delay: float) -> bool:
+                nonlocal now
+                delays.append(delay)
+                now = next(times)
+                return False
+
+            with patch.object(readiness.time, "monotonic", lambda: now):
+                self.assertTrue(
+                    readiness._wait_for_home(
+                        wait,
+                        phases,
+                        lambda: None,
+                        0,
+                        root / "ready",
+                        root / "frames",
+                        "full",
+                        migration if cold else None,
+                        sample_ratios=lambda *_: None,
+                        has_home_ui=lambda *_: True,
+                        has_full_wallpaper=lambda *_: True,
+                    )
+                )
+            self.assertEqual(delays, [0, 0.01, 0.01])
+            self.assertEqual(phases["home_ready_ms"], seconds * 1000)
+
+
+class HostLaunchTests(unittest.TestCase):
+    def test_service_gate_blocks_import_on_failure_and_ignores_stale_markers(self) -> None:
+        for fail in (False, True):
+            with self.subTest(fail=fail), TemporaryDirectory() as tmp:
+                self.run_batch(Path(tmp), fail)
+
+    def run_batch(self, root: Path, fail: bool) -> None:
+        logs = root / "logs"
+        logs.mkdir()
+        for marker in ("services-ready", "services-failed", "jobs-loaded"):
+            (logs / marker).touch()
+        script = readiness.build_host_and_parent_batch_script(session_darwin=str(root))
+        script = script.replace("/Volumes/SystemRoot/usr/local/libexec/xsim/display/launchctl-context", "/bin/true")
+        script = script.replace("/bin/launchctl", "/bin/true")
+        imported = root / "imported"
+        registered = root / "registered"
+        registrar = root / "registrar"
+        registrar.write_text(
+            '#!/bin/sh\n[ "$1" = register-parent ] && [ "$XSIM_BOOTSTRAP_REGISTRAR_EUID" = 1000 ] && : > "$2"\n'
+        )
+        registrar.chmod(0o755)
+
+        def launch() -> None:
+            result = subprocess.run(
+                ["/bin/sh", "-c", script, "_", registrar, registered, "label", "/usr/bin/touch", imported],
+                timeout=5,
+                check=False,
+            )
+            self.assertEqual(result.returncode, int(fail))
+
+        def check_services() -> dict[str, float]:
+            self.assertTrue((logs / "jobs-loaded").exists())
+            self.assertFalse((logs / "services-ready").exists())
+            self.assertFalse(imported.exists())
+            if fail:
+                raise TimeoutError("Metal unavailable")
+            return {"metal-sim-server": 3.0}
+
+        if fail:
+            with self.assertRaisesRegex(TimeoutError, "Metal unavailable"):
+                readiness.launch_and_wait_for_services(logs, launch, check_services)
+        else:
+            timings = readiness.launch_and_wait_for_services(logs, launch, check_services)
+            self.assertEqual(timings, {"metal-sim-server": 3.0})
+        self.assertTrue(registered.is_file())
+        self.assertEqual(imported.is_file(), not fail)
+
+    def test_stage_host_jobs_sets_keepalive_and_0755_dir(self) -> None:
+        import plistlib
+        import stat
+
+        with TemporaryDirectory() as tmp:
+            jobs = Path(tmp) / "host-jobs"
+            readiness.stage_host_jobs(
+                jobs,
+                "/logs",
+                [("sfb-listener", "org.xsim.sfb", "ready", ["A=1"], ["/bin/sfb"])],
+            )
+            self.assertEqual(stat.S_IMODE(jobs.stat().st_mode), 0o755)
+            data = plistlib.loads((jobs / "sfb-listener.plist").read_bytes())
+            self.assertTrue(data["KeepAlive"])
+            self.assertTrue(data["RunAtLoad"])
+
+    def test_wait_for_host_services_fails_fast_on_sfb_load_error(self) -> None:
+        with TemporaryDirectory() as tmp:
+            logs = Path(tmp)
+            (logs / "sfb-listener.log").write_text(
+                "SimFramebuffer presentation listener ready\nApple SFB initialization failed: lib\n"
+            )
+            with self.assertRaisesRegex(RuntimeError, "Apple SFB initialization failed"):
+                readiness.wait_for_host_services_ready(
+                    logs_dir=logs,
+                    services=[("sfb-listener", "org.xsim.sfb", "presentation listener ready", [], ["/bin/sfb"])],
+                    timeout=2.0,
+                )

@@ -1123,7 +1123,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 mock.patch.object(boot, "_sync_dserver_log") as sync,
                 mock.patch.object(boot, "_sample_shm_ratios", return_value=(1, 1, 32)),
                 mock.patch.object(
-                    boot, "run_darling", side_effect=[ok, ok, subprocess.TimeoutExpired("job", 3), ok]
+                    boot, "run_darling", side_effect=[ok, subprocess.TimeoutExpired("job", 3), ok]
                 ) as run,
                 mock.patch.dict(os.environ, {"XSIM_DEFERRED_TIMEOUT_SECS": "3"}),
                 mock.patch("sys.stderr", new_callable=StringIO) as err,
@@ -1133,7 +1133,10 @@ class RuntimeUnitTests(unittest.TestCase):
                 wait.side_effect = [False, False, True]
                 self.assertEqual(boot.main([]), 0)
                 self.assertEqual(wait.call_count, 3)
-                self.assertEqual(run.call_args_list[2].kwargs["timeout"], 3)
+                self.assertEqual(run.call_count, 3)
+                self.assertIn("register-parent", run.call_args_list[0].args[4])
+                self.assertIn("/session/ui-config/jobs", run.call_args_list[0].args)
+                self.assertEqual(run.call_args_list[1].kwargs["timeout"], 3)
                 self.assertEqual(run.call_args.args[1], "shutdown")
                 self.assertIn("deferred bootstrap timed out", err.getvalue())
                 self.assertEqual(sync.call_count, 3)
@@ -1141,6 +1144,20 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertEqual(payload["guest_ksm"], {**initial, **counts})
             phases = payload["phases_ms"]
             self.assertLessEqual(phases["first_frame_ms"], phases["home_ready_ms"])
+            for key in (
+                "prepare_stage_ms",
+                "services_start_ms",
+                "mdns_link_ms",
+                "darlingserver_ready_ms",
+                "load_parent_ms",
+                "service_wait_start_ms",
+                "host_services_ms",
+                "register_and_import_ui_ms",
+                "register_host_ms",
+                "import_ui_ms",
+                "total_in_container_launch_ms",
+            ):
+                self.assertIn(key, phases)
             self.assertEqual(phases["deferred_rc"], 124)
             self.assertGreaterEqual(phases["deferred_jobs_ms"], 0)
             self.assertGreaterEqual(phases["deferred_done_ms"], phases["home_ready_ms"])
@@ -1275,6 +1292,31 @@ class RuntimeUnitTests(unittest.TestCase):
             )
             staged = self._assert_ondemand_job(self._stage(root, "present") / job)
             self.assertEqual(staged["MachServices"], services)
+
+    def test_usernotificationsd_is_optional_and_deferred_on_demand(self) -> None:
+        label = "com.apple.usernotificationsd"
+        self.assertIn(label, in_container_boot.DEFERRED_OPTIONAL_ONDEMAND_JOBS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime_root, _, _ = self._stage_fixture(root)
+            name = f"{label}.plist"
+            missing = self._stage(root, "missing")
+            self.assertFalse((missing / "config/jobs" / name).exists())
+            self.assertFalse((missing / "deferred-config/jobs" / name).exists())
+            daemon = runtime_root / "System/Library/LaunchDaemons" / name
+            services = {f"{label}.service": True}
+            daemon.write_bytes(
+                plistlib.dumps({"Label": label, "RunAtLoad": True, "KeepAlive": True, "MachServices": services})
+            )
+            warm = self._stage(root, "warm")
+            self.assertFalse((warm / "config/jobs" / name).exists())
+            self.assertFalse((warm / "ui-config/jobs" / name).exists())
+            staged = self._assert_ondemand_job(warm / "deferred-config/jobs" / name)
+            self.assertEqual(staged["MachServices"], services)
+            cold = self._stage(root, "cold", device_unmigrated=True)
+            self.assertFalse((cold / "deferred-config/jobs" / name).exists())
+            cold_staged = self._assert_ondemand_job(cold / "config/jobs" / name)
+            self.assertEqual(cold_staged["MachServices"], services)
 
     def test_widget_locale_lookup_available_for_template_capture_and_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1422,7 +1464,7 @@ int main(void) { return calls; }
         ):
             self.assertIn(token, appctl_src)
 
-    HOME_DEPENDENCIES = ("com.apple.chronod", "com.apple.iconservices.iconservicesagent", "com.apple.PosterBoard")
+    HOME_DEPENDENCIES = ("com.apple.iconservices.iconservicesagent", "com.apple.PosterBoard")
 
     def _assert_ondemand_job(self, path: Path, *, run_at_load: bool = False) -> dict:
         self.assertTrue(path.is_file(), path)
@@ -1450,7 +1492,7 @@ int main(void) { return calls; }
                 *in_container_boot.FULL_ONLY_SYMLINK_JOBS,
                 "com.apple.logd",
             )
-            deferred_ondemand = ("com.apple.locationd",)
+            deferred_ondemand = in_container_boot.DEFERRED_ONDEMAND_JOBS
             for label in base_symlinks:
                 payload: dict[str, object] = {"Label": label, "Program": f"/usr/libexec/{label}"}
                 if label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS + deferred_ondemand:
@@ -1615,11 +1657,10 @@ int main(void) { return calls; }
             logd_pl = plistlib.loads((sess_full / "config/jobs/com.apple.logd.plist").read_bytes())
             self.assertIs(logd_pl["RunAtLoad"], False)
             for ondemand_label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS:
-                eager = ondemand_label == "com.apple.chronod"
-                directory = "ui-config/jobs" if eager else "config/jobs"
-                ondemand_dst = sess_full / directory / f"{ondemand_label}.plist"
+                ondemand_dst = sess_full / "config/jobs" / f"{ondemand_label}.plist"
+                self.assertFalse((sess_full / f"ui-config/jobs/{ondemand_label}.plist").exists())
                 self.assertFalse((sess_full / f"deferred-config/jobs/{ondemand_label}.plist").exists())
-                ondemand_pl = self._assert_ondemand_job(ondemand_dst, run_at_load=eager)
+                ondemand_pl = self._assert_ondemand_job(ondemand_dst)
                 self.assertEqual(ondemand_pl["MachServices"], {f"{ondemand_label}.service": True})
             self.assertFalse((sess_full / "config/jobs/com.apple.dmd.plist").exists())
             deferred_full = staged_full["deferred_jobs"]
@@ -1648,8 +1689,7 @@ int main(void) { return calls; }
             for sess in (sess_cold, sess_fast):
                 for label in self.HOME_DEPENDENCIES:
                     self.assertFalse((sess / f"ui-config/jobs/{label}.plist").exists(), label)
-                    if label != "com.apple.chronod":
-                        self.assertTrue((sess / f"config/jobs/{label}.plist").is_symlink(), label)
+                    self.assertTrue((sess / f"config/jobs/{label}.plist").is_symlink(), label)
             self._assert_ondemand_job(sess_cold / "config/jobs/com.apple.chronod.plist")
             self.assertEqual(staged_cold["deferred_jobs"], [])
             self.assertEqual(list((sess_cold / "deferred-config/jobs").iterdir()), [])
@@ -1685,7 +1725,7 @@ int main(void) { return calls; }
                     home_ready_exists=False,
                     home_seen_at=10.0,
                     wallpaper_seen_at=12.0,
-                    now_mono=12.0 + in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S - 0.1,
+                    now_mono=12.0 + in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S - 0.01,
                 )
             )
             self.assertFalse(
@@ -2241,9 +2281,9 @@ int main(void) { return calls; }
             sess = self._stage(Path(tmp), "full")
             self._assert_ondemand_job(sess / "deferred-config/jobs/com.apple.locationd.plist")
             self.assertFalse((sess / "config/jobs/com.apple.locationd.plist").exists())
-            self._assert_ondemand_job(sess / "config/jobs/com.apple.navd.plist")
-            self.assertFalse((sess / "deferred-config/jobs/com.apple.navd.plist").exists())
-            self.assertEqual(in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S, 0.25)
+            self._assert_ondemand_job(sess / "deferred-config/jobs/com.apple.navd.plist")
+            self.assertFalse((sess / "config/jobs/com.apple.navd.plist").exists())
+            self.assertEqual(in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S, 0.05)
 
     def test_host_readiness_poll(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2312,6 +2352,9 @@ int main(void) { return calls; }
     def test_warm_full_starts_home_dependencies_with_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "0"}):
             sess = self._stage(Path(tmp), "quiet")
+            self._assert_ondemand_job(sess / "deferred-config/jobs/com.apple.chronod.plist")
+            self.assertFalse((sess / "config/jobs/com.apple.chronod.plist").exists())
+            self.assertFalse((sess / "ui-config/jobs/com.apple.chronod.plist").exists())
             for label in self.HOME_DEPENDENCIES:
                 self.assertFalse((sess / f"config/jobs/{label}.plist").exists(), label)
                 self.assertFalse((sess / f"deferred-config/jobs/{label}.plist").exists(), label)
@@ -2335,7 +2378,7 @@ int main(void) { return calls; }
                 self.assertNotIn("OBJC_PRINT_EXCEPTION_THROW", job["EnvironmentVariables"])
                 cold_job = plistlib.loads((cold / f"config/jobs/{label}.plist").read_bytes())
                 self.assertEqual(cold_job["StandardErrorPath"], f"{logs}/{label}.stderr.log")
-                self.assertIs(cold_job["RunAtLoad"], label != "com.apple.chronod")
+                self.assertIs(cold_job["RunAtLoad"], True)
             self.assertTrue((sess / "config/jobs/com.apple.systemstatusd.plist").is_symlink())
 
     def test_host_tz_validation_positive_and_negative(self) -> None:
@@ -2377,6 +2420,20 @@ int main(void) { return calls; }
             self.assertEqual(copied.read_bytes(), b"TZif-Europe/Paris")
             self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o644)
             self.assertEqual(stat.S_IMODE((prefix / "private/var/db/timezone").stat().st_mode), 0o755)
+            with (
+                mock.patch("shutil.rmtree") as remove,
+                mock.patch("os.walk") as walk,
+                mock.patch("shutil.copyfile") as copy,
+            ):
+                in_container_boot.stage_timezone(prefix, "Europe/Paris", zi)
+                remove.assert_not_called()
+                walk.assert_not_called()
+                copy.assert_not_called()
+            (prefix / "private/etc/localtime").unlink()
+            (prefix / "usr/share/zoneinfo/Europe/Paris").write_bytes(b"stale")
+            in_container_boot.stage_timezone(prefix, "Europe/Paris", zi)
+            self.assertEqual(os.readlink(prefix / "private/etc/localtime"), target)
+            self.assertEqual((prefix / "usr/share/zoneinfo/Europe/Paris").read_bytes(), copied.read_bytes())
             in_container_boot.stage_timezone(prefix, "Asia/Tokyo", zi)
             self.assertFalse((prefix / "private/var/db/timezone/zoneinfo/Europe").exists())
             self.assertEqual(os.readlink(prefix / "private/etc/localtime"), "/var/db/timezone/zoneinfo/Asia/Tokyo")
@@ -2458,32 +2515,169 @@ int main(void) { return calls; }
             metal_socket_container="/run/xsim/gpud.sock",
             frame_trace=False,
         )
-        script = in_container_boot.build_host_and_parent_batch_script(
-            services=svcs,
-            logs_darwin="/Volumes/SystemRoot/var/lib/xsim/session/logs",
-            launchctl_ctx_darwin="/Volumes/SystemRoot/usr/local/libexec/xsim/display/launchctl-context",
-            parent_plist_darwin="/Volumes/SystemRoot/var/lib/xsim/session/config/parent-job.plist",
-            mdns_sock_darwin="/Volumes/SystemRoot/run/xsim/mdns.sock",
-        )
-        self.assertIn(
-            "ln -sf /Volumes/SystemRoot/run/xsim/mdns.sock /private/var/run/mDNSResponder",
-            script,
-        )
-        self.assertIn(
-            "if [ -d /var/run ] && [ ! -L /var ]; then "
-            "ln -sf /Volumes/SystemRoot/run/xsim/mdns.sock /var/run/mDNSResponder; fi",
-            script,
-        )
-        self.assertLess(
-            script.index("ln -sf /Volumes/SystemRoot/run/xsim/mdns.sock /private/var/run/mDNSResponder"),
-            script.index("org.xsim.display.iosurface-remote-server"),
-        )
-        self.assertIn("org.xsim.display.iosurface-remote-server", script)
-        self.assertIn("org.xsim.display.sfb-listener", script)
-        self.assertIn("org.xsim.display.indigo-input-bridge", script)
-        self.assertIn("org.xsim.display.metal-sim-server", script)
-        self.assertIn("/bin/launchctl load /Volumes/SystemRoot/var/lib/xsim/session/config/parent-job.plist &", script)
-        self.assertIn('for pid in $pids; do wait "$pid" || rc=$?; done', script)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for sub in ("private/var/run", "var/run"):
+                (root / sub).mkdir(parents=True)
+            in_container_boot.link_mdns_socket(root, "/Volumes/SystemRoot/run/xsim/mdns.sock")
+            for sub in ("private/var/run", "var/run"):
+                self.assertEqual(os.readlink(root / sub / "mDNSResponder"), "/Volumes/SystemRoot/run/xsim/mdns.sock")
+            jobs = root / "config/host-jobs"
+            in_container_boot.stage_host_jobs(jobs, "/logs", svcs)
+            self.assertEqual(len(list(jobs.iterdir())), 4)
+            for name, label, _, env, args in svcs:
+                job = plistlib.loads((jobs / f"{name}.plist").read_bytes())
+                self.assertEqual(job["Label"], label)
+                self.assertEqual(job["ProgramArguments"], args)
+                self.assertEqual(job["EnvironmentVariables"], dict(item.split("=", 1) for item in env))
+                self.assertEqual(job["StandardOutPath"], f"/logs/{name}.log")
+                self.assertEqual(job["StandardErrorPath"], f"/logs/{name}.log")
+                self.assertIs(job["RunAtLoad"], True)
+            with mock.patch.object(Path, "write_bytes") as write:
+                in_container_boot.stage_host_jobs(jobs, "/logs", svcs[:-1])
+                write.assert_not_called()
+            self.assertFalse((jobs / "metal-sim-server.plist").exists())
+        script = in_container_boot.build_host_and_parent_batch_script(session_darwin="/session")
+        self.assertEqual(script.count("launchctl-context load /session/config/host-jobs"), 1)
+        self.assertNotIn("submit", script)
+        self.assertNotIn("ln -sf", script)
+        self.assertIn("/bin/launchctl load /session/config/parent-job.plist", script)
+        self.assertLess(script.index("register-parent"), script.index("services-ready"))
+        self.assertLess(script.index("services-ready"), script.index("exec /usr/bin/env"))
+        subprocess.run(["/bin/sh", "-n", "-c", script], check=True)
+
+    def test_stage_cache_invalidates_on_inputs_and_missing_outputs(self) -> None:
+        boot = in_container_boot
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            rr, cs, manifest = self._stage_fixture(root)
+            sess = root / "session"
+            args = dict(
+                session_dir=sess,
+                runtime_root=rr,
+                coresim_root=cs,
+                manifest=manifest,
+                udid="device",
+                boot_profile="full",
+                dyld_cache_darwin=None,
+                debug_logs=False,
+                metal_enabled=True,
+                metal_target_prog="",
+                device_unmigrated=False,
+                host_tz="UTC",
+            )
+            bridges = root / "prepared/bridges"
+            bridges.mkdir()
+            for lib in ("A11yHost", "WebInspector", "NetProxy", "SpawnStdio"):
+                (bridges / f"Xsim{lib}Sim.dylib").touch()
+            manifest_path = root / "prepared/prepared-manifest.json"
+            manifest_path.write_text(json.dumps(manifest))
+            with (
+                mock.patch.object(boot, "CONTAINER_PREPARED_MOUNT", str(root / "prepared")),
+                mock.patch.object(boot, "_ensure_owned_uid_gid") as own,
+            ):
+
+                def stage(**changes) -> dict:
+                    options: dict = {**args, **changes}
+                    return boot.stage_boot_configurations(**options)
+
+                original = stage()
+                for label in boot.REWRITTEN_BASE_JOBS:
+                    job = plistlib.loads((sess / f"config/jobs/{label}.plist").read_bytes())
+                    libs = job["EnvironmentVariables"]["DYLD_INSERT_LIBRARIES"].split(":")
+                    self.assertEqual(
+                        {Path(lib).name for lib in libs},
+                        {
+                            "XsimXPCShmemSim.dylib",
+                            "XsimIOSurfaceHostSim.dylib",
+                            "XsimRuntimeHostInitSim.dylib",
+                            "XsimSpawnStdioSim.dylib",
+                        },
+                    )
+                bp = plistlib.loads((sess / "config/launchd_bootstrap.plist").read_bytes())
+                self.assertIn("XsimMetalHostSim", bp["Bootstrap"]["ChildDefaults"]["DYLD_INSERT_LIBRARIES"])
+                own.reset_mock()
+                with mock.patch.object(Path, "write_bytes") as write:
+                    self.assertEqual(stage(), original)
+                    write.assert_not_called()
+                    own.assert_not_called()
+                for key, value in (
+                    ("udid", "other"),
+                    ("boot_profile", "fast"),
+                    ("metal_enabled", False),
+                    ("metal_target_prog", "SpringBoard"),
+                    ("debug_logs", True),
+                    ("device_unmigrated", True),
+                    ("host_tz", "Europe/Paris"),
+                    ("dyld_cache_darwin", "/cache"),
+                ):
+                    with self.subTest(key=key):
+                        own.reset_mock()
+                        stage(**{key: value})
+                        self.assertEqual(own.call_count, 3)
+                        stage()
+                for key in (
+                    "XSIM_CAPTURE_UI_DAEMON_LOGS",
+                    "XSIM_DISPLAY_SCALE",
+                    "XSIM_IOSURFACE_DIAG",
+                    "XSIM_METAL_DIAG",
+                ):
+                    with mock.patch.dict(os.environ, {key: "1"}):
+                        own.reset_mock()
+                        stage()
+                        self.assertEqual(own.call_count, 3)
+                    stage()
+                with mock.patch.dict(os.environ, {"XSIM_DEVICE_TYPE_NAME": "invalid"}), self.assertRaises(ValueError):
+                    stage()
+                script = root / "boot.py"
+                script.write_text("# changed")
+                with mock.patch.object(boot, "__file__", str(script)):
+                    own.reset_mock()
+                    stage()
+                    self.assertEqual(own.call_count, 3)
+                stage()
+                manifest_path.write_text(json.dumps(manifest, indent=2))
+                own.reset_mock()
+                stage()
+                self.assertEqual(own.call_count, 3)
+                for rel in (
+                    "spawn-env.json",
+                    "config/parent-job.plist",
+                    "ui-config/jobs/com.apple.SpringBoard.plist",
+                    "config/jobs/com.apple.fontservicesd.plist",
+                    "deferred-config/jobs/com.apple.chronod.plist",
+                    "deferred-config/jobs/com.apple.locationd.plist",
+                ):
+                    (sess / rel).unlink()
+                    stage()
+                    self.assertTrue((sess / rel).is_file())
+
+                shutil.rmtree(sess / "deferred-config")
+                self.assertEqual(stage(), original)
+                self.assertTrue((sess / "deferred-config/jobs/com.apple.locationd.plist").exists())
+                (sess / "config/jobs/stale.plist").touch()
+                stage()
+                self.assertFalse((sess / "config/jobs/stale.plist").exists())
+
+    def test_prefix_accounts_single_read_and_id_collisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            etc = prefix / "private/etc"
+            etc.mkdir(parents=True)
+            names = ("passwd", "master.passwd", "group")
+            for name in names:
+                (etc / name).write_text("occupied:*:1000:1000::/var/empty:/bin/zsh")
+            original = Path.read_text
+            with mock.patch.object(Path, "read_text", autospec=True, side_effect=original) as read:
+                in_container_boot.ensure_prefix_accounts(prefix)
+                self.assertCountEqual([c.args[0].name for c in read.call_args_list], names)
+            for name in names:
+                text = (etc / name).read_text()
+                self.assertNotIn("xsim:", text)
+                self.assertEqual(text.count("_locationd:"), 1)
+                if name != "group":
+                    self.assertIn(":/bin/sh\n", text)
+            self.assertEqual(in_container_boot.ensure_prefix_accounts(prefix), [])
 
     def test_non_root_icons_cache_skips_chown_and_warm_walk(self) -> None:
         with (
@@ -2532,7 +2726,19 @@ int main(void) { return calls; }
                 existing = {"other.job": {"Disabled": False}}
                 path.write_bytes(plistlib.dumps(existing))
                 in_container_boot.ensure_prefix_accounts(prefix)
-                expected = existing | {"org.darlinghq.iokitd": {"Disabled": True}}
+                disabled = (
+                    "org.darlinghq.iokitd",
+                    "com.apple.mediaremoted",
+                    "com.apple.usernoted",
+                    "com.apple.locationd",
+                    "com.apple.coreservices.launchservicesd",
+                    "org.darlinghq.hostcerts",
+                    "com.darlinghq.settingsd",
+                    "org.darlinghq.eventmonitor",
+                    "com.apple.aslmanager",
+                    "com.apple.syslogd",
+                )
+                expected = existing | {label: {"Disabled": True} for label in disabled}
                 if euid != 0:
                     expected["com.apple.securityd"] = {"Disabled": True}
                 self.assertEqual(plistlib.loads(path.read_bytes()), expected)

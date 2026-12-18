@@ -1,10 +1,13 @@
-"""Frame sampling, Home UI readiness and deferred bootstrap for the boot supervisor."""
+"""Host service startup, frame sampling, Home UI readiness and deferred bootstrap."""
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import os
+import plistlib
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -12,7 +15,7 @@ import struct
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import BinaryIO
 
@@ -217,7 +220,8 @@ MAX_POLL_TIMEOUT_S = (2**31 - 1) // 1000
 HOME_WAIT_DIAG_S = 90.0
 # Allow extra migration time while warning before the default 120 s bootstatus timeout.
 HOME_WAIT_DIAG_COLD_S = 105.0
-DEFERRED_WALLPAPER_SETTLE_DELAY_S = 0.25
+DEFERRED_WALLPAPER_SETTLE_DELAY_S = 0.05
+COLD_WALLPAPER_SETTLE_DELAY_S = 0.25
 DEFERRED_NO_WALLPAPER_FALLBACK_S = 25.0
 
 
@@ -229,6 +233,7 @@ def _should_trigger_deferred_jobs(
     wallpaper_seen_at: float | None,
     now_mono: float,
     migration_ready: bool = True,
+    settle_delay: float = DEFERRED_WALLPAPER_SETTLE_DELAY_S,
 ) -> bool:
     if home_ready_exists:
         return True
@@ -236,11 +241,7 @@ def _should_trigger_deferred_jobs(
         return False
     if boot_profile == "fast":
         return True
-    if (
-        migration_ready
-        and wallpaper_seen_at is not None
-        and (now_mono - wallpaper_seen_at) >= DEFERRED_WALLPAPER_SETTLE_DELAY_S
-    ):
+    if migration_ready and wallpaper_seen_at is not None and now_mono >= wallpaper_seen_at + settle_delay:
         return True
     return (now_mono - home_seen_at) >= DEFERRED_NO_WALLPAPER_FALLBACK_S
 
@@ -278,7 +279,7 @@ def _wait_for_home(
     deadline = time.monotonic() + diag_s
     delay = 0.0
     while not wait(delay):
-        delay = 0.05
+        delay = 0.01
         exists = marker.is_file()
         # Use the same ring sequence for all decisions in this poll. Once wallpaper
         # is visible, only the marker and migration deadline remain relevant.
@@ -313,6 +314,7 @@ def _wait_for_home(
             wallpaper_seen_at=wallpaper,
             now_mono=now,
             migration_ready=migration is None or migration.is_file(),
+            settle_delay=COLD_WALLPAPER_SETTLE_DELAY_S if migration is not None else DEFERRED_WALLPAPER_SETTLE_DELAY_S,
         ):
             if not exists:
                 with contextlib.suppress(OSError):
@@ -379,3 +381,177 @@ def _run_deferred(
     except subprocess.TimeoutExpired:
         print(f"[xsim-boot] deferred bootstrap timed out after {timeout}s", file=sys.stderr)
         return 124
+
+
+HostService = tuple[str, str, str, list[str], list[str]]
+
+
+def wait_for_log_marker(
+    log_path: Path,
+    marker: str,
+    timeout: float = 20.0,
+    fail_markers: Sequence[str] = (),
+) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if log_path.is_file():
+            content = log_path.read_text(errors="replace")
+            for fail in fail_markers:
+                if fail in content:
+                    tail = content[-1000:]
+                    raise RuntimeError(f"Service failed early ({fail!r}) in {log_path}; tail={tail!r}")
+            if marker in content:
+                return
+        time.sleep(0.005)
+    tail = log_path.read_text(errors="replace")[-1000:] if log_path.is_file() else "<missing>"
+    raise TimeoutError(f"Timed out waiting for {marker!r} in {log_path}; tail={tail!r}")
+
+
+def stage_host_jobs(jobs: Path, logs_darwin: str, services: Sequence[HostService]) -> None:
+    jobs.mkdir(parents=True, exist_ok=True)
+    jobs.chmod(0o755)
+    if os.geteuid() == 0:
+        os.chown(jobs, 1000, 1000)
+    stale = set(jobs.iterdir())
+    for name, label, _, env, argv in services:
+        log = f"{logs_darwin}/{name}.log"
+        payload = plistlib.dumps(
+            {
+                "Label": label,
+                "RunAtLoad": True,
+                "KeepAlive": True,
+                "ProgramArguments": argv,
+                "EnvironmentVariables": dict(entry.split("=", 1) for entry in env),
+                "StandardOutPath": log,
+                "StandardErrorPath": log,
+            }
+        )
+        path = jobs / f"{name}.plist"
+        stale.discard(path)
+        if path.is_symlink() or not path.is_file() or path.read_bytes() != payload:
+            path.unlink(missing_ok=True)
+            path.write_bytes(payload)
+            path.chmod(0o644)
+            if os.geteuid() == 0:
+                os.chown(path, 1000, 1000)
+    for path in stale:
+        path.unlink()
+
+
+def build_host_and_parent_batch_script(*, session_darwin: str) -> str:
+    config = shlex.quote(f"{session_darwin}/config")
+    logs = shlex.quote(f"{session_darwin}/logs")
+    # Registration can run during service startup. Import waits for the supervisor to
+    # verify every registration marker (including Metal when enabled).
+    return f"""set -e
+/Volumes/SystemRoot/usr/local/libexec/xsim/display/launchctl-context load {config}/host-jobs &
+host=$!
+/bin/launchctl load {config}/parent-job.plist
+wait "$host"
+: > {logs}/jobs-loaded
+XSIM_BOOTSTRAP_REGISTRAR_EUID=1000 "$1" register-parent "$2" "$3"
+shift 3
+while [ ! -f {logs}/services-ready ]; do
+    [ ! -f {logs}/services-failed ] || exit 1
+    /bin/sleep 0.01
+done
+exec /usr/bin/env -i XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1 "$@"
+"""
+
+
+def wait_for_host_services_ready(
+    *,
+    logs_dir: Path,
+    services: Sequence[HostService],
+    timeout: float = 20.0,
+) -> dict[str, float]:
+    t0 = time.monotonic()
+
+    def _wait_one(name: str, marker: str) -> float:
+        fails = (
+            ("Apple SFB initialization failed", "Apple SFB load failed", "Apple SFB library unreadable:")
+            if name == "sfb-listener"
+            else ()
+        )
+        wait_for_log_marker(logs_dir / f"{name}.log", marker, timeout=timeout, fail_markers=fails)
+        return round((time.monotonic() - t0) * 1000.0, 2)
+
+    timings: dict[str, float] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(services))) as pool:
+        futs = {pool.submit(_wait_one, name, marker): name for name, _, marker, _, _ in services}
+        for fut in futs:
+            timings[futs[fut]] = fut.result()
+    return timings
+
+
+def launch_and_wait_for_services(
+    logs_dir: Path, launch: Callable[[], None], check_services: Callable[[], dict[str, float]]
+) -> dict[str, float]:
+    """Keep the single shell alive until the Python supervisor confirms host registration."""
+    loaded = logs_dir / "jobs-loaded"
+    ready = logs_dir / "services-ready"
+    failed = logs_dir / "services-failed"
+    for marker in (loaded, ready, failed):
+        marker.unlink(missing_ok=True)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as launcher:
+        batch = launcher.submit(launch)
+        try:
+            while not loaded.is_file() and not batch.done():
+                concurrent.futures.wait([batch], timeout=0.005)
+            if batch.done():
+                batch.result()
+            timings = check_services()
+            ready.touch()
+        except BaseException:
+            failed.touch()
+            raise
+        batch.result()
+    return timings
+
+
+def start_mdns_bridge(
+    socket_dir: Path, logs_dir: Path, bridge_bin: Path, timeout: float
+) -> subprocess.Popen[bytes] | None:
+    sock_path = socket_dir / "mdns.sock"
+    if mdns_socket_live(sock_path):
+        return None
+    if not bridge_bin.is_file():
+        return None
+    sock_path.unlink(missing_ok=True)
+    log_path = logs_dir / "mdns-bridge.log"
+    log_path.write_text("", encoding="utf-8")
+    proc = subprocess.Popen(
+        [str(bridge_bin), "--socket", str(sock_path), "--log", str(log_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            err_bytes = proc.stderr.read() if proc.stderr is not None else b""
+            err_text = err_bytes.decode("utf-8", errors="replace")
+            tail = log_path.read_text(errors="replace")[-1000:] if log_path.is_file() else ""
+            raise RuntimeError(f"xsim_mdns_bridge exited early rc={proc.returncode}: {err_text} {tail}".strip())
+        if (
+            log_path.is_file()
+            and "xsim-mdns-bridge ready " in log_path.read_text(errors="replace")
+            and sock_path.is_socket()
+        ):
+            return proc
+        time.sleep(0.01)
+    _stop_mdns(proc)
+    tail = log_path.read_text(errors="replace")[-1000:] if log_path.is_file() else ""
+    raise TimeoutError(f"Timed out waiting for xsim_mdns_bridge ready; tail={tail!r}")
+
+
+def _stop_mdns(proc: subprocess.Popen[bytes] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=0.4)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=0.2)

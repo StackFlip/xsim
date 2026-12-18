@@ -6,12 +6,12 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import hashlib
 import json
 import os
 import plistlib
 import re
 import resource
-import shlex
 import shutil
 import stat
 import subprocess
@@ -87,14 +87,26 @@ def resolve_host_tz(raw: str | None, zoneinfo_dir: Path = ZONEINFO_CONTAINER_DIR
 
 def stage_timezone(prefix: Path, zone: str, zoneinfo_dir: Path = ZONEINFO_CONTAINER_DIR) -> None:
     tz_root = prefix / "private/var/db/timezone"
-    shutil.rmtree(tz_root / "zoneinfo", True)
-    for dst in (tz_root / "zoneinfo" / zone, prefix / "usr/share/zoneinfo" / zone):
-        if not dst.exists():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(zoneinfo_dir / zone, dst)
-            os.chmod(dst, 0o644)
     var_tz_root = prefix / "var/db/timezone"
     var_tz_zoneinfo = var_tz_root / "zoneinfo"
+    links = (tz_root / "localtime", var_tz_root / "localtime", prefix / "private/etc/localtime")
+    target = f"/var/db/timezone/zoneinfo/{zone}"
+    copies = (tz_root / "zoneinfo" / zone, prefix / "usr/share/zoneinfo" / zone)
+    data = (zoneinfo_dir / zone).read_bytes()
+    if (
+        var_tz_zoneinfo.is_symlink()
+        and os.readlink(var_tz_zoneinfo) == "/usr/share/zoneinfo"
+        and all(link.is_symlink() and os.readlink(link) == target for link in links)
+        and all(dst.is_file() and dst.read_bytes() == data for dst in copies)
+    ):
+        return
+    shutil.rmtree(tz_root / "zoneinfo", True)
+    for dst in copies:
+        if not dst.is_file() or dst.read_bytes() != data:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.unlink(missing_ok=True)
+            dst.write_bytes(data)
+            os.chmod(dst, 0o644)
     var_tz_root.mkdir(parents=True, exist_ok=True)
     if var_tz_zoneinfo.is_symlink():
         if os.readlink(var_tz_zoneinfo) != "/usr/share/zoneinfo":
@@ -105,10 +117,10 @@ def stage_timezone(prefix: Path, zone: str, zoneinfo_dir: Path = ZONEINFO_CONTAI
         var_tz_zoneinfo.unlink()
     if not var_tz_zoneinfo.is_symlink():
         var_tz_zoneinfo.symlink_to("/usr/share/zoneinfo")
-    for link in (tz_root / "localtime", var_tz_root / "localtime", prefix / "private/etc/localtime"):
+    for link in links:
         link.parent.mkdir(parents=True, exist_ok=True)
         link.unlink(missing_ok=True)
-        link.symlink_to(f"/var/db/timezone/zoneinfo/{zone}")
+        link.symlink_to(target)
     uid, gid = os.geteuid() or 1000, os.getegid() or 1000
     for root_p in (tz_root, var_tz_root):
         _ensure_owned_uid_gid(root_p, uid, gid)
@@ -193,12 +205,18 @@ DEFERRED_SYMLINK_JOBS = (
     "com.apple.searchd",
 )
 
-DEFERRED_ONDEMAND_JOBS = ("com.apple.locationd",)
+DEFERRED_ONDEMAND_JOBS = (
+    "com.apple.geod",
+    "com.apple.chronod",
+    "com.apple.locationd",
+    "com.apple.navd",
+    "com.apple.sleepd",
+)
 
 FULL_ONLY_SYMLINK_JOBS = (
     "com.apple.geod",
     "com.apple.chronod",
-    *DEFERRED_ONDEMAND_JOBS,
+    "com.apple.locationd",
     "com.apple.navd",
     "com.apple.nanoregistryd",
     "com.apple.swcd",
@@ -217,27 +235,21 @@ FULL_ONLY_SYMLINK_JOBS = (
 
 FULL_EAGER_SYMLINK_JOBS = ()
 
-FULL_ONDEMAND_EAGER_JOBS = (
-    "com.apple.geod",
-    "com.apple.chronod",
-    "com.apple.navd",
-    "com.apple.fontservicesd",
-    "com.apple.sleepd",
-)
+FULL_ONDEMAND_EAGER_JOBS = ("com.apple.fontservicesd",)
 
 WARM_FULL_UI_JOBS = (
     "com.apple.iconservices.iconservicesagent",
     "com.apple.PosterBoard",
-    "com.apple.chronod",
 )
 
-CAPTURE_LOG_JOBS = WARM_FULL_UI_JOBS
+CAPTURE_LOG_JOBS = (*WARM_FULL_UI_JOBS, "com.apple.chronod")
 
 FULL_OPTIONAL_ONDEMAND_JOBS = (
     "com.apple.CoreAuthentication.daemon",
-    "com.apple.usernotificationsd",
     "com.apple.logd",
 )
+
+DEFERRED_OPTIONAL_ONDEMAND_JOBS = ("com.apple.usernotificationsd",)
 
 FULL_DEFERRED_SYMLINK_JOBS = tuple(
     label
@@ -314,27 +326,28 @@ def ensure_prefix_accounts(prefix: Path) -> list[str]:
         )
 
     updated: list[str] = []
-    for fname in ("passwd", "master.passwd"):
+    for fname in ("passwd", "master.passwd", "group"):
         path = etc_dir / fname
-        if path.is_file() and ":/bin/zsh" in (text := path.read_text()):
-            path.write_text(text.replace(":/bin/zsh", ":/bin/sh"))
+        if not path.is_file():
+            continue
+        original = text = path.read_text()
+        if fname != "group" and ":/bin/zsh" in text:
+            text = text.replace(":/bin/zsh", ":/bin/sh")
             updated.append(f"{fname}:shell->sh")
-    for account_name, account_id, entries in SYSTEM_ACCOUNTS:
-        for fname, entry in entries.items():
-            path = etc_dir / fname
-            if not path.is_file():
+        fields = [line.split(":") for line in text.splitlines()]
+        names = {row[0] for row in fields if len(row) > 2}
+        ids = {row[2] for row in fields if len(row) > 2}
+        for name, uid, entries in SYSTEM_ACCOUNTS:
+            if name in names or uid in ids:
                 continue
-            text = path.read_text()
-            lines = text.splitlines()
-            exists = any(
-                len(parts := line.split(":")) > 2 and (parts[0] == account_name or parts[2] == account_id)
-                for line in lines
-            )
-            if not exists:
-                nl = "\n" if text and not text.endswith("\n") else ""
-                with path.open("a") as fh:
-                    fh.write(nl + entry + "\n")
-                updated.append(f"{fname}:{account_name}")
+            if text and not text.endswith("\n"):
+                text += "\n"
+            text += entries[fname] + "\n"
+            names.add(name)
+            ids.add(uid)
+            updated.append(f"{fname}:{name}")
+        if text != original:
+            path.write_text(text)
 
     resolv_src = Path("/etc/resolv.conf")
     resolv_dst = etc_dir / "resolv.conf"
@@ -365,7 +378,19 @@ def ensure_prefix_accounts(prefix: Path) -> list[str]:
     existing = plistlib.loads(path.read_bytes()) if path.is_file() else {}
     if not isinstance(existing, dict):
         existing = {}
-    desired = {"org.darlinghq.iokitd": {"Disabled": True}}
+    disabled = (
+        "org.darlinghq.iokitd",
+        "com.apple.mediaremoted",
+        "com.apple.usernoted",
+        "com.apple.locationd",
+        "com.apple.coreservices.launchservicesd",
+        "org.darlinghq.hostcerts",
+        "com.darlinghq.settingsd",
+        "org.darlinghq.eventmonitor",
+        "com.apple.aslmanager",
+        "com.apple.syslogd",
+    )
+    desired = {label: {"Disabled": True} for label in disabled}
     if os.geteuid() != 0:
         desired["com.apple.securityd"] = {"Disabled": True}
     overrides = existing | desired
@@ -599,6 +624,34 @@ def build_base_environment(
     return env
 
 
+def _stage_outputs(session: Path) -> str:
+    # Include the complete job inventory so missing, added or replaced jobs invalidate the stamp.
+    paths = [
+        session / "spawn-env.json",
+        session / "config/parent-job.plist",
+        session / "config/launchd_bootstrap.plist",
+    ]
+    for name in ("config", "ui-config", "deferred-config"):
+        jobs = session / name / "jobs"
+        paths.extend(sorted(jobs.iterdir()))
+    digest = hashlib.sha256()
+    for path in paths:
+        # Runtime mounts can get new inode numbers across boots. Fingerprint the
+        # staged link itself, and still reject it if its target has disappeared.
+        info = path.lstat()
+        if not (stat.S_ISREG(info.st_mode) or (stat.S_ISLNK(info.st_mode) and path.is_file())):
+            raise ValueError(f"Invalid staged file: {path}")
+        digest.update(str((path, info.st_ino, info.st_size, info.st_ctime_ns)).encode())
+    return digest.hexdigest()
+
+
+def _stage_matches(stamp: Path, fingerprint: str) -> bool:
+    try:
+        return stamp.read_text() == fingerprint + ":" + _stage_outputs(stamp.parent)
+    except (OSError, ValueError):
+        return False
+
+
 def stage_boot_configurations(
     *,
     session_dir: Path,
@@ -675,13 +728,73 @@ def stage_boot_configurations(
     # With a shared cache, launchd_sim itself needs no eager inserts.
     inserts = base_env if dyld_cache_darwin else {**child_env, **child_defaults_env}
     self_env = {**inserts, "XSIM_RUNTIME_HOST_INIT": "0"}
-    if os.environ.get("XSIM_IOSURFACE_DIAG") == "1":
-        child_env["XSIM_IOSURFACE_DIAG"] = "1"
+    for flag in ("XSIM_IOSURFACE_DIAG", "XSIM_METAL_DIAG"):
+        if os.environ.get(flag) == "1":
+            child_env[flag] = "1"
     for env in (self_env, child_env):
         if debug_logs:
             env["ACTIVITY_LOG_STDERR"] = "1"
         else:
             env["OS_ACTIVITY_MODE"] = "off"
+
+    sim_label = f"org.xsim.device.{udid}.launchd_sim"
+    binary_order = "arm64" if os.uname().machine.lower() in ("aarch64", "arm64") else "x86_64"
+    deferred_list = list(DEFERRED_SYMLINK_JOBS)
+    deferred_optional: list[str] = []
+    if boot_profile == "full":
+        deferred_optional = [
+            label
+            for label in DEFERRED_OPTIONAL_ONDEMAND_JOBS
+            if (runtime_root / "System/Library/LaunchDaemons" / f"{label}.plist").is_file()
+        ]
+        deferred_list.extend(FULL_DEFERRED_SYMLINK_JOBS)
+        deferred_list.extend(DEFERRED_ONDEMAND_JOBS)
+        deferred_list.extend(deferred_optional)
+    staged: dict[str, object] = {
+        "udid": udid,
+        "sim_label": sim_label,
+        "overlay_darwin": overlay_darwin,
+        "session_darwin": session_darwin,
+        "data_darwin": data_darwin,
+        "boot_profile": boot_profile,
+        "self_env": self_env,
+        "child_env": child_env,
+        "deferred_jobs": [] if device_unmigrated else deferred_list,
+        "capture_ui_logs": capture_ui_logs,
+    }
+    manifest_file = Path(CONTAINER_PREPARED_MOUNT) / "prepared-manifest.json"
+    inputs = [
+        hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        hashlib.sha256(manifest_file.read_bytes()).hexdigest() if manifest_file.is_file() else None,
+        manifest,
+        udid,
+        boot_profile,
+        metal_enabled,
+        metal_target_prog,
+        debug_logs,
+        capture_ui_logs,
+        device_unmigrated,
+        host_tz,
+        dyld_cache_darwin,
+        os.getenv("XSIM_DEVICE_TYPE_NAME"),
+        os.getenv("XSIM_DISPLAY_SCALE"),
+        os.getenv("XSIM_IOSURFACE_DIAG"),
+        self_env,
+        child_env,
+        sim_inject,
+        audio_bridge_darwin,
+        binary_order,
+        deferred_optional,
+        os.geteuid(),
+        os.getegid(),
+        str(runtime_root),
+        str(coresim_root),
+    ]
+    fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    stamp = session_dir / ".boot-stage"
+    if _stage_matches(stamp, fingerprint):
+        return staged
+    stamp.unlink(missing_ok=True)
 
     def load_job(label: str, *, ondemand: bool, run_at_load: bool) -> dict:
         src = resolve_job_plist(runtime_root, label)
@@ -754,7 +867,16 @@ def stage_boot_configurations(
         for old in d.iterdir():
             old.unlink(missing_ok=True)
 
-    base_extra = {"XSIM_RUNTIME_HOST_INIT": "0"}
+    base_bridges = {
+        "XsimXPCShmemSim.dylib",
+        "XsimIOSurfaceHostSim.dylib",
+        "XsimRuntimeHostInitSim.dylib",
+        "XsimSpawnStdioSim.dylib",
+    }
+    base_extra = {
+        "XSIM_RUNTIME_HOST_INIT": "0",
+        "DYLD_INSERT_LIBRARIES": ":".join(path for path in sim_inject_paths if Path(path).name in base_bridges),
+    }
     if metal_enabled:
         base_extra["XSIM_CA_SOFTWARE_RENDERER"] = "1"
     for label in REWRITTEN_BASE_JOBS:
@@ -765,15 +887,10 @@ def stage_boot_configurations(
 
     warm_ui_jobs = WARM_FULL_UI_JOBS if not device_unmigrated and boot_profile == "full" else ()
     base_symlinks = list(CORE_SYMLINK_JOBS)
-    deferred_list = list(DEFERRED_SYMLINK_JOBS)
     if boot_profile == "full":
         base_symlinks.extend(FULL_EAGER_SYMLINK_JOBS)
-        deferred_list.extend(FULL_DEFERRED_SYMLINK_JOBS)
         for label in FULL_ONDEMAND_EAGER_JOBS:
-            if label in warm_ui_jobs:
-                write_ondemand_job(ui_jobs, label, run_at_load=True)
-            else:
-                write_ondemand_job(config_jobs, label)
+            write_ondemand_job(config_jobs, label)
         # chronod needs a locale token for its widget cache.
         for label in (*FULL_OPTIONAL_ONDEMAND_JOBS, "com.apple.localizationswitcherd"):
             if (runtime_root / "System/Library/LaunchDaemons" / f"{label}.plist").is_file():
@@ -793,8 +910,6 @@ def stage_boot_configurations(
                 ondemand=True,
             )
     if device_unmigrated:
-        if boot_profile == "full":
-            deferred_list.extend(DEFERRED_ONDEMAND_JOBS)
         for label in deferred_list:
             write_ondemand_job(config_jobs, label)
         print(
@@ -802,14 +917,12 @@ def stage_boot_configurations(
             f"registered {len(deferred_list)} deferred jobs on-demand in initial config",
             flush=True,
         )
-        deferred_list = []
     else:
         for label in deferred_list:
-            write_symlink_job(deferred_jobs, label)
-        if boot_profile == "full":
-            for label in DEFERRED_ONDEMAND_JOBS:
+            if label in DEFERRED_ONDEMAND_JOBS or label in DEFERRED_OPTIONAL_ONDEMAND_JOBS:
                 write_ondemand_job(deferred_jobs, label)
-            deferred_list.extend(DEFERRED_ONDEMAND_JOBS)
+            else:
+                write_symlink_job(deferred_jobs, label)
     for label in base_symlinks:
         if label in warm_ui_jobs:
             write_ondemand_job(ui_jobs, label, run_at_load=True)
@@ -846,8 +959,6 @@ def stage_boot_configurations(
             ui_extra["DYLD_INSERT_LIBRARIES"] = f"{sim_inject}:{audio_bridge_darwin}"
         write_rewritten_job(ui_jobs, label, ui_extra)
 
-    sim_label = f"org.xsim.device.{udid}.launchd_sim"
-    binary_order = "arm64" if os.uname().machine.lower() in ("aarch64", "arm64") else "x86_64"
     bootstrap_plist = {
         "Bootstrap": {
             "Self": self_env,
@@ -902,30 +1013,10 @@ def stage_boot_configurations(
     spawn_env_path.write_text(json.dumps(spawn_env, indent=2) + "\n")
     os.chmod(spawn_env_path, 0o644)
 
-    return {
-        "udid": udid,
-        "sim_label": sim_label,
-        "overlay_darwin": overlay_darwin,
-        "session_darwin": session_darwin,
-        "data_darwin": data_darwin,
-        "boot_profile": boot_profile,
-        "self_env": self_env,
-        "child_env": child_env,
-        "deferred_jobs": deferred_list,
-        "capture_ui_logs": capture_ui_logs,
-    }
-
-
-def wait_for_log_marker(log_path: Path, marker: str, timeout: float = 20.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if log_path.is_file():
-            content = log_path.read_text(errors="replace")
-            if marker in content:
-                return
-        time.sleep(0.005)
-    tail = log_path.read_text(errors="replace")[-1000:] if log_path.is_file() else "<missing>"
-    raise TimeoutError(f"Timed out waiting for {marker!r} in {log_path}; tail={tail!r}")
+    for directory in (config_dir, ui_jobs.parent, deferred_jobs.parent):
+        _ensure_owned_uid_gid(directory, os.geteuid() or 1000, os.getegid() or 1000)
+    stamp.write_text(fingerprint + ":" + _stage_outputs(session_dir))
+    return staged
 
 
 def start_mdns_bridge(
@@ -933,40 +1024,11 @@ def start_mdns_bridge(
     logs_dir: Path,
     timeout: float = 10.0,
 ) -> subprocess.Popen[bytes] | None:
-    sock_path = socket_dir / "mdns.sock"
-    if _readiness.mdns_socket_live(sock_path):
-        return None
-    bridge_bin = Path(MDNS_BRIDGE_BIN_CONTAINER)
-    if not bridge_bin.is_file():
-        return None
-    sock_path.unlink(missing_ok=True)
-    log_path = logs_dir / "mdns-bridge.log"
-    log_path.write_text("", encoding="utf-8")
-    proc = subprocess.Popen(
-        [str(bridge_bin), "--socket", str(sock_path), "--log", str(log_path)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            err_bytes = proc.stderr.read() if proc.stderr is not None else b""
-            err_text = err_bytes.decode("utf-8", errors="replace")
-            tail = log_path.read_text(errors="replace")[-1000:] if log_path.is_file() else ""
-            raise RuntimeError(f"xsim_mdns_bridge exited early rc={proc.returncode}: {err_text} {tail}".strip())
-        if (
-            log_path.is_file()
-            and "xsim-mdns-bridge ready " in log_path.read_text(errors="replace")
-            and sock_path.is_socket()
-        ):
-            return proc
-        time.sleep(0.01)
-    _stop_mdns(proc)
-    tail = log_path.read_text(errors="replace")[-1000:] if log_path.is_file() else ""
-    raise TimeoutError(f"Timed out waiting for xsim_mdns_bridge ready; tail={tail!r}")
+    return _readiness.start_mdns_bridge(socket_dir, logs_dir, Path(MDNS_BRIDGE_BIN_CONTAINER), timeout)
 
 
-HostService = tuple[str, str, str, list[str], list[str]]
+_stop_mdns = _readiness._stop_mdns
+HostService = _readiness.HostService
 
 
 def build_host_services_spec(
@@ -1102,64 +1164,17 @@ def build_host_services_spec(
     return services
 
 
-def build_host_and_parent_batch_script(
-    *,
-    services: Sequence[HostService],
-    logs_darwin: str,
-    launchctl_ctx_darwin: str,
-    parent_plist_darwin: str,
-    mdns_sock_darwin: str | None = None,
-) -> str:
-    lines = ["pids=''"]
-    if mdns_sock_darwin:
-        quoted_sock = shlex.quote(mdns_sock_darwin)
-        lines.append("mkdir -p /private/var/run")
-        lines.append(f"ln -sf {quoted_sock} /private/var/run/mDNSResponder")
-        lines.append(f"if [ -d /var/run ] && [ ! -L /var ]; then ln -sf {quoted_sock} /var/run/mDNSResponder; fi")
-    for name, label, _marker, env_list, cmd_args in services:
-        darwin_log = f"{logs_darwin}/{name}.log"
-        argv = [
-            launchctl_ctx_darwin,
-            "submit",
-            "-l",
-            label,
-            "-o",
-            darwin_log,
-            "-e",
-            darwin_log,
-            "--",
-            "/usr/bin/env",
-            *env_list,
-            *cmd_args,
-        ]
-        lines.append(f"{shlex.join(argv)} &")
-        lines.append('pids="$pids $!"')
-    lines.append(f"/bin/launchctl load {shlex.quote(parent_plist_darwin)} &")
-    lines.append('pids="$pids $!"')
-    lines.append("rc=0")
-    lines.append('for pid in $pids; do wait "$pid" || rc=$?; done')
-    lines.append('exit "$rc"')
-    return "\n".join(lines)
+def link_mdns_socket(prefix: Path, socket_darwin: str) -> None:
+    # ensure_prefix_accounts has already made both run directories real and removed stale sockets.
+    for base in ("private/var/run", "var/run"):
+        target = prefix / base / "mDNSResponder"
+        target.unlink(missing_ok=True)
+        target.symlink_to(socket_darwin)
 
 
-def wait_for_host_services_ready(
-    *,
-    logs_dir: Path,
-    services: Sequence[HostService],
-    timeout: float = 20.0,
-) -> dict[str, float]:
-    t0 = time.monotonic()
-
-    def _wait_one(name: str, marker: str) -> float:
-        wait_for_log_marker(logs_dir / f"{name}.log", marker, timeout=timeout)
-        return round((time.monotonic() - t0) * 1000.0, 2)
-
-    timings: dict[str, float] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(services))) as pool:
-        futs = {pool.submit(_wait_one, name, marker): name for name, _, marker, _, _ in services}
-        for fut in futs:
-            timings[futs[fut]] = fut.result()
-    return timings
+stage_host_jobs = _readiness.stage_host_jobs
+build_host_and_parent_batch_script = _readiness.build_host_and_parent_batch_script
+wait_for_host_services_ready = _readiness.wait_for_host_services_ready
 
 
 def _ensure_owned_uid_gid(root: Path, uid: int = 1000, gid: int = 1000) -> None:
@@ -1330,13 +1345,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 device_owned_stamp.write_text("1\n")
         icons_cache_owned = ensure_icons_cache_ownership(data_dir)
         target_uid, target_gid = os.geteuid() or 1000, os.getegid() or 1000
-        for owned_root in (
-            session_dir / "config",
-            session_dir / "ui-config",
-            session_dir / "deferred-config",
-            logs_dir,
-            host_home_dir,
-        ):
+        for owned_root in (logs_dir, host_home_dir):
             _ensure_owned_uid_gid(owned_root, target_uid, target_gid)
         accounts_updated = acct_fut.result()
         mdns_proc = mdns_fut.result()
@@ -1344,10 +1353,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     phases["prepare_stage_ms"] = elapsed()
 
     try:
-        prefix_tmp = prefix / "private/var/tmp"
-        prefix_tmp.mkdir(parents=True, exist_ok=True)
-        os.chmod(prefix_tmp, 0o1777)
-
         t_srv = time.monotonic()
         phases["services_start_ms"] = elapsed()
         dserver_env = (
@@ -1357,12 +1362,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         mdns_ready = mdns_proc is not None or _readiness.mdns_socket_live(socket_dir / "mdns.sock")
         mdns_sock_darwin = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock" if mdns_ready else None
-        phases["mdns_link_ms"] = 0.0
+        if mdns_sock_darwin:
+            link_mdns_socket(prefix, mdns_sock_darwin)
+        phases["mdns_link_ms"] = elapsed(t_srv)
 
         self_env = staged["self_env"]
         assert isinstance(self_env, dict)
-        display_bin = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
-        launchctl_ctx = f"{display_bin}/launchctl-context"
         logs_darwin = f"{staged['session_darwin']}/logs"
         services = build_host_services_spec(
             width=int(self_env["SIMULATOR_MAINSCREEN_WIDTH"]),
@@ -1375,44 +1380,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             disable_shm_ring=os.environ.get("XSIM_DISABLE_SHM_RING") == "1",
             iosurface_diag=os.environ.get("XSIM_IOSURFACE_DIAG") == "1",
         )
-        for svc_name, _, _, _, _ in services:
-            (logs_dir / f"{svc_name}.log").unlink(missing_ok=True)
-        batch_script = build_host_and_parent_batch_script(
-            services=services,
-            logs_darwin=logs_darwin,
-            launchctl_ctx_darwin=launchctl_ctx,
-            parent_plist_darwin=f"{staged['session_darwin']}/config/parent-job.plist",
-            mdns_sock_darwin=mdns_sock_darwin,
-        )
-        res_batch = run_darling(
-            prefix,
-            "shell",
-            "/bin/sh",
-            "-c",
-            batch_script,
-            env_extra=dserver_env,
-            check=False,
-        )
-        if res_batch.returncode != 0:
-            raise RuntimeError(
-                f"darlingserver/host/parent startup failed: rc={res_batch.returncode} "
-                f"stdout={res_batch.stdout!r} stderr={res_batch.stderr!r}"
-            )
-        batch_ms = elapsed(t_srv)
-        phases["darlingserver_ready_ms"] = batch_ms
-        _sync_dserver_log(prefix, session_dir)
-        phases["load_parent_ms"] = batch_ms
-        phases["service_wait_start_ms"] = elapsed()
-        host_svc_timings = wait_for_host_services_ready(
-            logs_dir=logs_dir,
-            services=services,
-            timeout=20.0,
-        )
-        phases["host_services_ms"] = elapsed(t_srv)
-
+        stage_host_jobs(session_dir / "config/host-jobs", logs_darwin, services)
+        batch_script = build_host_and_parent_batch_script(session_darwin=str(staged["session_darwin"]))
         liblaunch_sim = f"{staged['overlay_darwin']}/usr/lib/system/host/liblaunch_sim.dylib"
         helpers_darwin = "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers"
-        t_imp = time.monotonic()
         sorted_env = [f"{k}={v}" for k, v in sorted(self_env.items())]
 
         def bootstrap_args(group: str, log: str) -> list[str]:
@@ -1432,28 +1403,41 @@ def main(argv: Sequence[str] | None = None) -> int:
                 *sorted_env,
             ]
 
-        res_imp = run_darling(
-            prefix,
-            "shell",
-            "/bin/sh",
-            "-c",
-            (
-                'XSIM_BOOTSTRAP_REGISTRAR_EUID=1000 "$1" register-parent "$2" "$3" && '
-                'shift 3 && exec /usr/bin/env -i XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1 "$@"'
-            ),
-            "_",
-            f"{helpers_darwin}/bootstrap-host-rendezvous",
-            liblaunch_sim,
-            str(staged["sim_label"]),
-            *bootstrap_args("ui", "import"),
-            check=False,
-        )
-        if res_imp.returncode != 0:
-            raise RuntimeError(
-                f"register-and-import-ui failed: rc={res_imp.returncode} "
-                f"stdout={res_imp.stdout!r} stderr={res_imp.stderr!r}"
+        def launch() -> None:
+            result = run_darling(
+                prefix,
+                "shell",
+                "/bin/sh",
+                "-c",
+                batch_script,
+                "_",
+                f"{helpers_darwin}/bootstrap-host-rendezvous",
+                liblaunch_sim,
+                str(staged["sim_label"]),
+                *bootstrap_args("ui", "import"),
+                env_extra=dserver_env,
+                timeout=90,
+                check=False,
             )
-        imp_ms = elapsed(t_imp)
+            if result.returncode:
+                raise RuntimeError(
+                    f"Darling startup or UI import failed: rc={result.returncode} "
+                    f"stdout={result.stdout!r} stderr={result.stderr!r}"
+                )
+
+        services_ready_at = [t_srv]
+
+        def check_services() -> dict[str, float]:
+            phases["darlingserver_ready_ms"] = phases["load_parent_ms"] = elapsed(t_srv)
+            _sync_dserver_log(prefix, session_dir)
+            phases["service_wait_start_ms"] = elapsed()
+            timings = wait_for_host_services_ready(logs_dir=logs_dir, services=services)
+            phases["host_services_ms"] = elapsed(t_srv)
+            services_ready_at[0] = time.monotonic()
+            return timings
+
+        host_svc_timings = _readiness.launch_and_wait_for_services(logs_dir, launch, check_services)
+        imp_ms = elapsed(services_ready_at[0])
         phases["register_and_import_ui_ms"] = imp_ms
         phases["register_host_ms"] = 0.0
         phases["import_ui_ms"] = imp_ms
@@ -1517,18 +1501,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         _stop_mdns(mdns_proc)
         _sync_dserver_log(prefix, session_dir)
-
-
-def _stop_mdns(proc: subprocess.Popen[bytes] | None) -> None:
-    if proc is None or proc.poll() is not None:
-        return
-    proc.terminate()
-    try:
-        proc.wait(timeout=0.4)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=0.2)
 
 
 if __name__ == "__main__":

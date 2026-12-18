@@ -393,13 +393,17 @@ void* __bsd_syscall_table[600] = {
         self.assertEqual(in_container_boot.FULL_EAGER_SYMLINK_JOBS, ())
         self.assertEqual(
             in_container_boot.FULL_ONDEMAND_EAGER_JOBS,
-            ("com.apple.geod", "com.apple.chronod", "com.apple.navd", "com.apple.fontservicesd", "com.apple.sleepd"),
+            ("com.apple.fontservicesd",),
         )
-        self.assertEqual(in_container_boot.DEFERRED_ONDEMAND_JOBS, ("com.apple.locationd",))
+        self.assertEqual(
+            in_container_boot.DEFERRED_ONDEMAND_JOBS,
+            ("com.apple.geod", "com.apple.chronod", "com.apple.locationd", "com.apple.navd", "com.apple.sleepd"),
+        )
         self.assertEqual(
             in_container_boot.FULL_OPTIONAL_ONDEMAND_JOBS,
-            ("com.apple.CoreAuthentication.daemon", "com.apple.usernotificationsd", "com.apple.logd"),
+            ("com.apple.CoreAuthentication.daemon", "com.apple.logd"),
         )
+        self.assertEqual(in_container_boot.DEFERRED_OPTIONAL_ONDEMAND_JOBS, ("com.apple.usernotificationsd",))
         self.assertIn("com.apple.diagnosticd", in_container_boot.REWRITTEN_BASE_JOBS)
         self.assertCountEqual(
             in_container_boot.FULL_EAGER_SYMLINK_JOBS
