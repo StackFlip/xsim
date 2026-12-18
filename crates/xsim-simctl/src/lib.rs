@@ -5,6 +5,7 @@ pub mod a11y;
 pub(crate) mod a11y_ocr;
 pub mod command_table;
 pub(crate) mod dev_ops;
+mod device_types;
 pub mod execute;
 pub mod extra_cmds;
 pub mod gdb_stub;
@@ -334,14 +335,7 @@ pub struct DeviceListJson {
 }
 
 /// Device type summary nested under `RuntimeEntry.supportedDeviceTypes`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SupportedDeviceTypeEntry {
-    pub bundle_path: String,
-    pub identifier: String,
-    pub name: String,
-    pub product_family: String,
-}
+pub type SupportedDeviceTypeEntry = DeviceTypeEntry;
 
 /// One runtime record matching Apple `xcrun simctl list runtimes --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

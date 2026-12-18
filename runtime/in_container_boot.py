@@ -11,10 +11,8 @@ import os
 import plistlib
 import re
 import resource
-import select
 import shlex
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -547,6 +545,15 @@ def build_base_environment(
         env["XSIM_RUNTIME_INO_INDEX"] = f"{CONTAINER_PREPARED_MOUNT}/ino-index.bin"
 
     coresim_meta = manifest["coresim"]
+    if selected := os.environ.get("XSIM_DEVICE_TYPE_NAME"):
+        if not selected.startswith("iPhone ") or Path(selected).name != selected:
+            raise ValueError("Invalid device type name")
+        bundle = Path("Library/Developer/CoreSimulator/Profiles/DeviceTypes") / f"{selected}.simdevicetype"
+        coresim_meta = {
+            **coresim_meta,
+            "device_type_name": selected,
+            "device_profile_rel": str(bundle / "Contents/Resources/profile.plist"),
+        }
     profile_path = coresim_root / coresim_meta["device_profile_rel"]
     profile = plistlib.loads(profile_path.read_bytes())
     native_scale = max(1, int(float(profile["mainScreenScale"])))
@@ -1204,36 +1211,7 @@ def _sync_dserver_log(prefix: Path, session_dir: Path) -> None:
             os.chmod(dst, 0o644)
 
 
-@contextlib.contextmanager
-def _install_stop_handlers():
-    # A signal can interrupt a wait while its lock is held. Never lock here.
-    stop_requested = False
-
-    def stop(_signum: int, _frame: object) -> None:
-        nonlocal stop_requested
-        stop_requested = True
-
-    def wait(timeout: float) -> bool:
-        if not stop_requested:
-            with contextlib.suppress(InterruptedError, BlockingIOError):
-                if select.select([r], [], [], timeout)[0]:
-                    while os.read(r, 4096):
-                        pass
-        return stop_requested
-
-    with contextlib.ExitStack() as cleanup:
-        r, w = os.pipe()
-        cleanup.callback(os.close, r)
-        cleanup.callback(os.close, w)
-        os.set_blocking(r, False)
-        os.set_blocking(w, False)
-        previous = signal.set_wakeup_fd(w, warn_on_full_buffer=False)
-        try:
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                cleanup.callback(signal.signal, sig, signal.signal(sig, stop))
-            yield wait
-        finally:
-            signal.set_wakeup_fd(previous)
+_install_stop_handlers = _readiness._install_stop_handlers
 
 
 def main(argv: Sequence[str] | None = None) -> int:

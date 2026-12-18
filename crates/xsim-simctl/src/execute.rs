@@ -29,7 +29,7 @@ use crate::{
     AppContainerKind, DeleteTarget, DeviceEntry, DeviceListJson, DeviceTypeEntry,
     DeviceTypeListJson, EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_OK, EXIT_UNSUPPORTED,
     EXIT_USAGE, EraseTarget, FullListJson, IoAction, ListFilter, RuntimeEntry, RuntimeListJson,
-    SimctlCommand, SupportedDeviceTypeEntry, TemplateAction,
+    SimctlCommand, TemplateAction,
 };
 
 /// Host execution context passed by `xsim cli` into [`execute_simctl`].
@@ -278,9 +278,9 @@ fn exec_list(
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let devicetypes = build_device_type_entries(&state.runtimes);
     let runtimes = build_runtime_entries(&state.runtimes);
-    let devices = build_device_map(ctx, &state, available_only);
+    let devicetypes = build_device_type_entries(&runtimes);
+    let devices = build_device_map(ctx, &state, &runtimes, available_only);
     let pair_entries = crate::extra_cmds::build_pair_map(&state);
 
     if !json {
@@ -311,16 +311,11 @@ fn exec_list(
     }
 }
 
-fn build_device_type_entries(runtimes: &[DiscoveredRuntime]) -> Vec<DeviceTypeEntry> {
-    let mut out = Vec::new();
-    for rt in runtimes {
-        out.push(DeviceTypeEntry {
-            bundle_path: rt.manifest.coresim.coresim_root.display().to_string(),
-            identifier: rt.device_type_identifier.clone(),
-            name: rt.device_type_name.clone(),
-            product_family: rt.product_family.clone(),
-        });
-    }
+fn build_device_type_entries(runtimes: &[RuntimeEntry]) -> Vec<DeviceTypeEntry> {
+    let mut out: Vec<_> = runtimes
+        .iter()
+        .flat_map(|rt| rt.supported_device_types.iter().cloned())
+        .collect();
     out.sort_by(|a, b| a.identifier.cmp(&b.identifier));
     out.dedup_by(|a, b| a.identifier == b.identifier);
     out
@@ -336,12 +331,7 @@ pub(crate) fn build_runtime_entries(runtimes: &[DiscoveredRuntime]) -> Vec<Runti
             is_available: true,
             name: rt.runtime_name.clone(),
             platform: "iOS".to_owned(),
-            supported_device_types: vec![SupportedDeviceTypeEntry {
-                bundle_path: rt.manifest.coresim.coresim_root.display().to_string(),
-                identifier: rt.device_type_identifier.clone(),
-                name: rt.device_type_name.clone(),
-                product_family: rt.product_family.clone(),
-            }],
+            supported_device_types: crate::device_types::installed(rt),
             version: rt.version.clone(),
         })
         .collect()
@@ -350,14 +340,17 @@ pub(crate) fn build_runtime_entries(runtimes: &[DiscoveredRuntime]) -> Vec<Runti
 fn build_device_map(
     ctx: &SimctlContext,
     state: &LoadedState,
+    runtimes: &[RuntimeEntry],
     available_only: bool,
 ) -> BTreeMap<String, Vec<DeviceEntry>> {
     let mut map: BTreeMap<String, Vec<DeviceEntry>> = BTreeMap::new();
     for (dev, &sess_state) in state.set.devices.iter().zip(state.session_states.iter()) {
-        let is_available = state
-            .runtimes
-            .iter()
-            .any(|r| r.runtime_identifier == dev.runtime_identifier);
+        let is_available = runtimes.iter().any(|r| {
+            r.identifier == dev.runtime_identifier
+                && r.supported_device_types
+                    .iter()
+                    .any(|t| t.identifier == dev.device_type_identifier)
+        });
         if available_only && !is_available {
             continue;
         }
@@ -484,25 +477,16 @@ fn exec_create(
         Ok(r) => r,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    if !rt.device_type_name.eq_ignore_ascii_case(device_type.trim())
-        && !rt
-            .device_type_identifier
-            .eq_ignore_ascii_case(device_type.trim())
-    {
-        return SimctlOutcome::err(
-            1,
-            format!(
-                "invalid device type `{device_type}` (available: `{}`, `{}`)",
-                rt.device_type_name, rt.device_type_identifier
-            ),
-        );
-    }
+    let rt = match crate::device_types::select(rt, device_type) {
+        Ok(rt) => rt,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
     let udid = match generate_uuid_v4_upper() {
         Ok(u) => u,
         Err(err) => return SimctlOutcome::err(1, err),
     };
     let layout = device_layout(&ctx.paths, &udid);
-    if let Err(err) = create_device_data(ctx, rt, &layout.data_dir, no_template) {
+    if let Err(err) = create_device_data(ctx, &rt, &layout.data_dir, no_template) {
         return SimctlOutcome::err(1, err);
     }
     if let Some(id) = locale
@@ -517,8 +501,8 @@ fn exec_create(
     let stored = StoredDevice {
         udid: udid.clone(),
         name: name.to_owned(),
-        device_type_identifier: rt.device_type_identifier.clone(),
-        runtime_identifier: rt.runtime_identifier.clone(),
+        device_type_identifier: rt.device_type_identifier,
+        runtime_identifier: rt.runtime_identifier,
         created_at_epoch_s: now_epoch_secs(),
         last_booted_at: None,
     };

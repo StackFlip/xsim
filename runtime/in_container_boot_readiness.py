@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import os
+import select
+import signal
 import socket
 import struct
 import subprocess
@@ -17,6 +19,38 @@ Ratios = tuple[float, float, int]
 ShmCache = dict[str, tuple[int, Ratios]]
 Sampler = Callable[[Path, ShmCache | None], Ratios | None]
 PR_SET_MEMORY_MERGE = 67
+
+
+@contextlib.contextmanager
+def _install_stop_handlers():
+    # A signal can interrupt a wait while its lock is held. Never lock here.
+    stop_requested = False
+
+    def stop(_signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    def wait(timeout: float) -> bool:
+        if not stop_requested:
+            with contextlib.suppress(InterruptedError, BlockingIOError):
+                if select.select([r], [], [], timeout)[0]:
+                    while os.read(r, 4096):
+                        pass
+        return stop_requested
+
+    with contextlib.ExitStack() as cleanup:
+        r, w = os.pipe()
+        cleanup.callback(os.close, r)
+        cleanup.callback(os.close, w)
+        os.set_blocking(r, False)
+        os.set_blocking(w, False)
+        previous = signal.set_wakeup_fd(w, warn_on_full_buffer=False)
+        try:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                cleanup.callback(signal.signal, sig, signal.signal(sig, stop))
+            yield wait
+        finally:
+            signal.set_wakeup_fd(previous)
 
 
 def mdns_socket_live(sock_path: Path, timeout: float = 0.5) -> bool:

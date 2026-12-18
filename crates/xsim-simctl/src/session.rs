@@ -2601,6 +2601,13 @@ fn build_detached_run_argv(
     let (binary, mut argv) = launch
         .to_detached_run_argv_with_options(&opts)
         .map_err(|e| format!("container spec error: {e}"))?;
+    if runtime.device_type_name != runtime.manifest.coresim.device_type_name {
+        insert_run_env_arg(
+            &mut argv,
+            "XSIM_DEVICE_TYPE_NAME",
+            &runtime.device_type_name,
+        )?;
+    }
     if let Some(value) = env_vars.get("XSIM_DEFERRED_TIMEOUT_SECS") {
         insert_run_env_arg(&mut argv, "XSIM_DEFERRED_TIMEOUT_SECS", value)?;
     }

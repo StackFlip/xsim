@@ -59,6 +59,8 @@ xsim viewer --fps-tier 120
 
 `simctl install` accepts unencrypted `.app`, `.ipa`, `.zip`, and single-app `.xcarchive` inputs. For headless automation and coding agents, `xsim` also provides `simctl xctest run`, `serve-sim` (H.264 / MJPEG streaming + WebSocket input), and 47 `xsim rpc` / `xsim mcp` methods over stdio.
 
+`xsim simctl list devicetypes` shows installed CoreSimulator profiles. Alongside the prepared default, xsim recognizes iPhone 11, 13, 14, 15, 16, 16 Pro, 16 Pro Max, 17, 17 Pro, 17e and SE (3rd generation). Pass the name or identifier to `create`. The guest reads the selected profile’s native dimensions, scale and model identifier.
+
 Wait for `simctl bootstatus` before driving SpringBoard Home; `simctl boot` returns as soon as the first frame and input path are ready.
 
 ## Host Requirements

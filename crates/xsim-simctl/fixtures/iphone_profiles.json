@@ -1,0 +1,68 @@
+[
+  {
+    "name": "iPhone 11",
+    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-11",
+    "productFamily": "iPhone",
+    "bundlePath": "Library/Developer/CoreSimulator/Profiles/DeviceTypes/iPhone 11.simdevicetype"
+  },
+  {
+    "name": "iPhone 13",
+    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-13",
+    "productFamily": "iPhone",
+    "bundlePath": "Library/Developer/CoreSimulator/Profiles/DeviceTypes/iPhone 13.simdevicetype"
+  },
+  {
+    "name": "iPhone 14",
+    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-14",
+    "productFamily": "iPhone",
+    "bundlePath": "Library/Developer/CoreSimulator/Profiles/DeviceTypes/iPhone 14.simdevicetype"
+  },
+  {
+    "name": "iPhone 15",
+    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-15",
+    "productFamily": "iPhone",
+    "bundlePath": "Library/Developer/CoreSimulator/Profiles/DeviceTypes/iPhone 15.simdevicetype"
+  },
+  {
+    "name": "iPhone 16",
+    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16",
+    "productFamily": "iPhone",
+    "bundlePath": "Library/Developer/CoreSimulator/Profiles/DeviceTypes/iPhone 16.simdevicetype"
+  },
+  {
+    "name": "iPhone 16 Pro",
+    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro",
+    "productFamily": "iPhone",
+    "bundlePath": "Library/Developer/CoreSimulator/Profiles/DeviceTypes/iPhone 16 Pro.simdevicetype"
+  },
+  {
+    "name": "iPhone 16 Pro Max",
+    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro-Max",
+    "productFamily": "iPhone",
+    "bundlePath": "Library/Developer/CoreSimulator/Profiles/DeviceTypes/iPhone 16 Pro Max.simdevicetype"
+  },
+  {
+    "name": "iPhone 17",
+    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17",
+    "productFamily": "iPhone",
+    "bundlePath": "Library/Developer/CoreSimulator/Profiles/DeviceTypes/iPhone 17.simdevicetype"
+  },
+  {
+    "name": "iPhone 17 Pro",
+    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+    "productFamily": "iPhone",
+    "bundlePath": "Library/Developer/CoreSimulator/Profiles/DeviceTypes/iPhone 17 Pro.simdevicetype"
+  },
+  {
+    "name": "iPhone 17e",
+    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
+    "productFamily": "iPhone",
+    "bundlePath": "Library/Developer/CoreSimulator/Profiles/DeviceTypes/iPhone 17e.simdevicetype"
+  },
+  {
+    "name": "iPhone SE (3rd generation)",
+    "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation",
+    "productFamily": "iPhone",
+    "bundlePath": "Library/Developer/CoreSimulator/Profiles/DeviceTypes/iPhone SE (3rd generation).simdevicetype"
+  }
+]

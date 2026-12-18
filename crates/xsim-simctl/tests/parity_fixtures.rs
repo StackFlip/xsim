@@ -934,3 +934,62 @@ q0V6085OQA==
         .join("staging");
     assert!(fs::read_dir(stage).is_ok_and(|mut entries| entries.next().is_none()));
 }
+
+#[test]
+fn installed_iphone_profiles_match_runtime_and_create_by_name_or_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = unique_root("profiles");
+    let ctx = setup_fake_runtime(&root);
+    let mut entries: Vec<xsim_simctl::DeviceTypeEntry> =
+        serde_json::from_str(include_str!("../fixtures/iphone_profiles.json"))?;
+    assert_ne!(
+        run(&ctx, &["create", "Missing", "iPhone 11"]).exit_code,
+        EXIT_OK
+    );
+    for entry in &mut entries {
+        let bundle = root.join("coresim").join(&entry.bundle_path);
+        entry.bundle_path = bundle.display().to_string();
+        let resources = bundle.join("Contents/Resources");
+        fs::create_dir_all(&resources)?;
+        write_test_plist(
+            &bundle.join("Contents/Info.plist"),
+            &entry.identifier,
+            "profile",
+        );
+        let mut profile = plist::Dictionary::new();
+        for (key, n) in [
+            ("mainScreenWidth", 828),
+            ("mainScreenHeight", 1792),
+            ("mainScreenScale", 2),
+        ] {
+            profile.insert(key.into(), plist::Value::Integer(n.into()));
+        }
+        profile.insert(
+            "modelIdentifier".into(),
+            plist::Value::String("iPhone12,1".into()),
+        );
+        plist::Value::Dictionary(profile).to_file_binary(resources.join("profile.plist"))?;
+    }
+    let list: xsim_simctl::FullListJson =
+        serde_json::from_str(&run(&ctx, &["list", "--json"]).stdout)?;
+    assert_eq!(list.devicetypes, entries);
+    assert_eq!(
+        list.runtimes
+            .first()
+            .ok_or("missing runtime")?
+            .supported_device_types,
+        entries
+    );
+    for entry in &entries {
+        for selector in [&entry.name, &entry.identifier] {
+            let out = run(&ctx, &["create", "Demo", selector]);
+            assert_eq!(out.exit_code, EXIT_OK, "{}", out.stderr);
+            let devices = xsim_simctl::store::load_device_set(&ctx.paths)?;
+            assert!(devices.devices.iter().any(
+                |d| d.udid == out.stdout.trim() && d.device_type_identifier == entry.identifier
+            ));
+        }
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

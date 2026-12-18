@@ -1235,7 +1235,7 @@ class RuntimeUnitTests(unittest.TestCase):
         os.set_blocking(w, False)
         self.addCleanup(signal.set_wakeup_fd, signal.set_wakeup_fd(w))
         with self.assertRaisesRegex(RuntimeError, "cleanup"), in_container_boot._install_stop_handlers() as wait:
-            with mock.patch.object(in_container_boot.select, "select", side_effect=InterruptedError):
+            with mock.patch.object(in_container_boot_readiness.select, "select", side_effect=InterruptedError):
                 self.assertFalse(wait(0))
             signal.raise_signal(signal.SIGUSR1)
             self.assertFalse(wait(0))
@@ -4054,6 +4054,50 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
             self.assertEqual(missing.pop("cgroup_memory_events"), {})
             self.assertIs(missing.pop("gpud_shared"), False)
             self.assertTrue(all(v is None for v in missing.values()))
+
+
+class DeviceProfileTests(unittest.TestCase):
+    def test_guest_uses_selected_screen_and_model_without_mutating_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = {"coresim": {"device_profile_rel": "default.plist", "device_type_name": "iPhone 17e"}}
+            for name, model, width, height, scale in (
+                ("iPhone 11", "iPhone12,1", 828, 1792, 2),
+                ("iPhone 16 Pro Max", "iPhone17,2", 1320, 2868, 3),
+            ):
+                folder = (
+                    root
+                    / "Library/Developer/CoreSimulator/Profiles/DeviceTypes"
+                    / f"{name}.simdevicetype/Contents/Resources"
+                )
+                folder.mkdir(parents=True)
+                (folder / "profile.plist").write_bytes(
+                    plistlib.dumps(
+                        {
+                            "modelIdentifier": model,
+                            "mainScreenWidth": width,
+                            "mainScreenHeight": height,
+                            "mainScreenScale": scale,
+                        }
+                    )
+                )
+                with mock.patch.dict(os.environ, {"XSIM_DEVICE_TYPE_NAME": name, "XSIM_DISPLAY_SCALE": ""}):
+                    env = in_container_boot.build_base_environment(
+                        runtime_root=root,
+                        coresim_root=root,
+                        manifest=manifest,
+                        data_darwin="/data",
+                        host_home_darwin="/home",
+                        udid="sample",
+                        dyld_cache_darwin=None,
+                    )
+                self.assertEqual(env["SIMULATOR_DEVICE_NAME"], name)
+                self.assertEqual(env["SIMULATOR_MODEL_IDENTIFIER"], model)
+                self.assertEqual(
+                    [env[f"SIMULATOR_MAINSCREEN_{k}"] for k in ("WIDTH", "HEIGHT", "SCALE")],
+                    [str(width), str(height), str(scale)],
+                )
+                self.assertEqual(manifest["coresim"]["device_type_name"], "iPhone 17e")
 
 
 if __name__ == "__main__":
