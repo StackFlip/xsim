@@ -2287,6 +2287,28 @@ int main(void) { return calls; }
             self.assertEqual(staged["EnvironmentVariables"]["XSIM_AUDIO_HOST_BRIDGE"], "1")
             self.assertEqual(plistlib.loads(source.read_bytes()), job)
 
+    def test_launch_services_dependencies_start_with_bootstrap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rr, _, _ = self._stage_fixture(root)
+            labels = (
+                "com.apple.cfprefsd.xpc.daemon",
+                "com.apple.containermanagerd",
+                "com.apple.containermanagerd.system",
+                "com.apple.lsd",
+            )
+            for label in labels:
+                source = rr / f"System/Library/LaunchDaemons/{label}.plist"
+                source.write_bytes(plistlib.dumps({"Label": label, "MachServices": {label: True}}))
+            for cold in (True, False):
+                stage = self._stage(root, str(cold), device_unmigrated=cold)
+                for label in labels:
+                    job = plistlib.loads((stage / f"config/jobs/{label}.plist").read_bytes())
+                    self.assertIs(job["RunAtLoad"], True)
+                    self.assertEqual(job["MachServices"], {label: True})
+                    self.assertNotIn("KeepAlive", job)
+                self._assert_ondemand_job(stage / "config/jobs/com.apple.installcoordinationd.plist")
+
     def test_warm_full_starts_home_dependencies_with_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "0"}):
             sess = self._stage(Path(tmp), "quiet")

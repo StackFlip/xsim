@@ -165,6 +165,15 @@ REWRITTEN_BASE_JOBS = (
     "com.apple.installcoordinationd",
 )
 
+# LaunchServices and SpringBoard request these in sequence on first use.
+# Register and start them together while the host imports the UI jobs.
+BOOTSTRAP_DEPENDENCIES = (
+    "com.apple.cfprefsd.xpc.daemon",
+    "com.apple.containermanagerd",
+    "com.apple.containermanagerd.system",
+    "com.apple.lsd",
+)
+
 CORE_SYMLINK_JOBS = (
     "com.apple.systemstatusd",
     "com.apple.iconservices.iconservicesagent",
@@ -683,6 +692,8 @@ def stage_boot_configurations(
             job["RunAtLoad"] = run_at_load
             job.pop("KeepAlive", None)
             job.pop("StartInterval", None)
+        elif run_at_load:
+            job["RunAtLoad"] = True
         return job
 
     def write_plist(dst: Path, payload: dict) -> None:
@@ -748,7 +759,9 @@ def stage_boot_configurations(
         base_extra["XSIM_CA_SOFTWARE_RENDERER"] = "1"
     for label in REWRITTEN_BASE_JOBS:
         ondemand = label in ("com.apple.diagnosticd", "com.apple.installcoordinationd")
-        write_rewritten_job(config_jobs, label, base_extra, ondemand=ondemand)
+        write_rewritten_job(
+            config_jobs, label, base_extra, ondemand=ondemand, run_at_load=label in BOOTSTRAP_DEPENDENCIES
+        )
 
     warm_ui_jobs = WARM_FULL_UI_JOBS if not device_unmigrated and boot_profile == "full" else ()
     base_symlinks = list(CORE_SYMLINK_JOBS)
