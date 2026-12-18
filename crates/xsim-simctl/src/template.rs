@@ -626,6 +626,68 @@ pub fn maybe_auto_capture_template(
     capture_locked(&root, key, &layout.data_dir, engine, dev, launchd_sha).map(Some)
 }
 
+const ICON_CACHES: &str =
+    "Containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches";
+
+/// Prepare the copied tree only. The guest verifies its mapped owner and mode
+/// before trusting the marker and repairs ownership if the clone lost it.
+fn prepare_icon_cache(data: &Path, engine: ContainerEngine) {
+    use std::io::Write as _;
+
+    let mut cache = data.to_owned();
+    for part in &Path::new(ICON_CACHES).join("com.apple.IconsCache") {
+        cache.push(part);
+        if !cache.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+    }
+    let stamp = cache.with_file_name(".xsim-icons-owned");
+    if stamp.symlink_metadata().is_ok() {
+        return;
+    }
+    // Legacy templates may lack a stamp. Normalize modes once at capture,
+    // preserving the mapped owner from cp -a and never traversing symlinks.
+    let mut find = match engine {
+        ContainerEngine::Podman => {
+            let mut cmd = Command::new("podman");
+            cmd.args(["unshare", "find"]);
+            cmd
+        }
+        ContainerEngine::Docker => Command::new("find"),
+    };
+    let prepared = find
+        .arg(&cache)
+        .args([
+            "-type", "d", "-exec", "chmod", "0775", "--", "{}", "+", "-o", "-type", "f", "-exec",
+            "chmod", "0664", "--", "{}", "+",
+        ])
+        .output();
+    if !prepared.is_ok_and(|out| out.status.success()) {
+        // Leave unmappable trees unstamped for guest-side repair.
+        return;
+    }
+    let stamp_ok = match engine {
+        ContainerEngine::Podman => Command::new("podman")
+            .args([
+                "unshare",
+                "sh",
+                "-c",
+                "umask 002 && printf '1\\n' > \"$1\"",
+                "_",
+                &stamp.display().to_string(),
+            ])
+            .output()
+            .is_ok_and(|out| out.status.success()),
+        ContainerEngine::Docker => File::create_new(&stamp)
+            .and_then(|mut file| {
+                file.write_all(b"1\n")?;
+                file.set_permissions(fs::Permissions::from_mode(0o664))
+            })
+            .is_ok(),
+    };
+    let _ = stamp_ok;
+}
+
 fn stage_template(
     staging: &Path,
     src: &Path,
@@ -636,6 +698,7 @@ fn stage_template(
     clone_data_tree(src, &data, engine)?;
     clean_tmp_dir(&data.join("tmp"), engine)?;
     clean_logs(&data, engine)?;
+    prepare_icon_cache(&data, engine);
     let meta_json = serde_json::to_string_pretty(meta)
         .map_err(|e| format!("serialize template metadata failed: {e}"))?;
     fs::write(staging.join("template.json"), format!("{meta_json}\n"))
@@ -829,6 +892,32 @@ pub fn delete_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_stamps_only_real_icon_caches_and_preserves_existing_stamps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, paths, dev) = migrated_device();
+        let caches = device_layout(&paths, &dev.udid).data_dir.join(ICON_CACHES);
+        fs::create_dir_all(caches.join("com.apple.IconsCache"))?;
+        let marker = ".xsim-icons-owned";
+        let capture = || {
+            capture_template(&paths, ContainerEngine::Docker, &dev, None)
+                .map(|entry| entry.data_dir.join(ICON_CACHES).join(marker))
+        };
+        let saved = capture()?;
+        assert_eq!(fs::read_to_string(&saved)?, "1\n");
+        let icons = saved.with_file_name("com.apple.IconsCache");
+        assert_eq!(fs::metadata(icons)?.permissions().mode() & 0o777, 0o775);
+        assert!(!caches.join(marker).exists());
+        fs::write(caches.join(marker), "ready")?;
+        assert_eq!(fs::read_to_string(capture()?)?, "ready");
+        fs::remove_file(caches.join(marker))?;
+        fs::remove_dir(caches.join("com.apple.IconsCache"))?;
+        symlink(&root, caches.join("com.apple.IconsCache"))?;
+        assert!(!capture()?.exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn failed_publication_restores_previous_template() {

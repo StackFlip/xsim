@@ -12,8 +12,8 @@ use crate::config::ServeConfig;
 
 /// Require 10 GiB of available host memory before reading a multi-GiB cache.
 const MIN_MEM_AVAILABLE_KIB: u64 = 10 * 1024 * 1024;
-/// Reuse one 256 KiB allocation and check for shutdown between reads.
-const PREFETCH_CHUNK_BYTES: usize = 256 * 1024;
+/// Reuse one 2 MiB allocation per worker and check for shutdown between reads.
+const PREFETCH_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 enum PrefetchSummary {
@@ -103,6 +103,18 @@ fn with_marker(
     summary
 }
 
+fn cache_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("dyld_sim_shared_cache_") else {
+        return false;
+    };
+    let (arch, split) = rest
+        .split_once('.')
+        .map_or((rest, None), |(arch, n)| (arch, Some(n)));
+    !arch.is_empty()
+        && arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && split.is_none_or(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn cache_files(cache_dir: &Path, shutdown: &AtomicBool) -> io::Result<Vec<PathBuf>> {
     if !cache_dir.symlink_metadata()?.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
@@ -114,15 +126,16 @@ fn cache_files(cache_dir: &Path, shutdown: &AtomicBool) -> io::Result<Vec<PathBu
         }
         let entry = entry?;
         let name = entry.file_name();
-        let bytes = name.as_encoded_bytes();
-        if bytes.starts_with(b"dyld_sim_shared_cache")
-            && !bytes.ends_with(b".map")
-            && entry.path().symlink_metadata()?.is_file()
-        {
+        if name.to_str().is_some_and(cache_name) && entry.path().symlink_metadata()?.is_file() {
             files.push(entry.path());
         }
     }
-    files.sort_unstable();
+    files.sort_unstable_by(|a, b| {
+        a.extension()
+            .is_some()
+            .cmp(&b.extension().is_some())
+            .then_with(|| a.cmp(b))
+    });
     Ok(files)
 }
 
@@ -131,11 +144,49 @@ fn read_cache(cache_dir: &Path, shutdown: &AtomicBool) -> io::Result<PrefetchSum
     if shutdown.load(Ordering::Relaxed) {
         return Ok(PrefetchSummary::Aborted);
     }
+    let (bases, splits) = files.split_at(files.partition_point(|p| p.extension().is_none()));
+    let mut bytes = read_files(bases.iter(), shutdown)?;
+    if shutdown.load(Ordering::Relaxed) {
+        return Ok(PrefetchSummary::Aborted);
+    }
+    let workers = thread::available_parallelism()
+        .map_or(2, usize::from)
+        .clamp(2, 4)
+        .min(splits.len());
+    thread::scope(|scope| -> io::Result<()> {
+        let mut jobs = Vec::with_capacity(workers);
+        for index in 0..workers {
+            let paths = splits.iter().skip(index).step_by(workers);
+            jobs.push(
+                thread::Builder::new().spawn_scoped(scope, move || read_files(paths, shutdown))?,
+            );
+        }
+        for job in jobs {
+            bytes = bytes.saturating_add(
+                job.join()
+                    .map_err(|_| io::Error::other("prefetch worker failed"))??,
+            );
+        }
+        Ok(())
+    })?;
+    if shutdown.load(Ordering::Relaxed) {
+        return Ok(PrefetchSummary::Aborted);
+    }
+    Ok(PrefetchSummary::Completed {
+        files: files.len(),
+        bytes,
+    })
+}
+
+fn read_files<'a>(
+    paths: impl Iterator<Item = &'a PathBuf>,
+    shutdown: &AtomicBool,
+) -> io::Result<u64> {
     let mut buffer = vec![0_u8; PREFETCH_CHUNK_BYTES];
     let mut bytes = 0_u64;
-    for path in &files {
+    for path in paths {
         if shutdown.load(Ordering::Relaxed) {
-            return Ok(PrefetchSummary::Aborted);
+            return Ok(bytes);
         }
         // A path can change after enumeration. Never follow a replacement link or block on a FIFO.
         let mut file = OpenOptions::new()
@@ -143,11 +194,11 @@ fn read_cache(cache_dir: &Path, shutdown: &AtomicBool) -> io::Result<PrefetchSum
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         if !file.metadata()?.is_file() {
-            return Ok(PrefetchSummary::IoError);
+            return Err(io::ErrorKind::InvalidData.into());
         }
         loop {
             if shutdown.load(Ordering::Relaxed) {
-                return Ok(PrefetchSummary::Aborted);
+                return Ok(bytes);
             }
             let count = file.read(&mut buffer)?;
             if count == 0 {
@@ -156,10 +207,7 @@ fn read_cache(cache_dir: &Path, shutdown: &AtomicBool) -> io::Result<PrefetchSum
             bytes = bytes.saturating_add(count as u64);
         }
     }
-    Ok(PrefetchSummary::Completed {
-        files: files.len(),
-        bytes,
-    })
+    Ok(bytes)
 }
 
 pub(crate) fn prefetch_enabled(value: Option<&str>) -> bool {
@@ -274,35 +322,40 @@ mod tests {
     }
 
     #[test]
-    fn reads_only_regular_cache_files_in_order_and_deduplicates() {
+    fn reads_only_regular_cache_files_in_order_and_deduplicates() -> io::Result<()> {
         let root = fixture("filter");
         let dir = root.join("cache");
-        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&dir)?;
         let main = dir.join(CACHE);
         let split = dir.join(format!("{CACHE}.01"));
-        fs::write(&split, b"split").unwrap();
-        fs::write(&main, vec![1; PREFETCH_CHUNK_BYTES + 1]).unwrap();
-        fs::write(dir.join(format!("{CACHE}.map")), b"map").unwrap();
-        fs::write(dir.join("other"), b"unrelated").unwrap();
-        fs::create_dir(dir.join(format!("{CACHE}.dir"))).unwrap();
-        symlink(&main, dir.join(format!("{CACHE}.link"))).unwrap();
+        fs::write(&split, b"split")?;
+        fs::write(&main, vec![1; PREFETCH_CHUNK_BYTES + 1])?;
+        let second = dir.join(format!("{CACHE}.02"));
+        fs::write(&second, b"second")?;
+        for suffix in [".map", ".a2s", ".symbols", ".01.map", ".", ".2a"] {
+            fs::write(dir.join(format!("{CACHE}{suffix}")), b"skip")?;
+        }
+        fs::write(dir.join("dyld_sim_shared_cache_"), b"skip")?;
+        fs::write(dir.join("other"), b"unrelated")?;
+        fs::create_dir(dir.join(format!("{CACHE}.03")))?;
+        symlink(&main, dir.join(format!("{CACHE}.04")))?;
         let stop = AtomicBool::new(false);
-        assert_eq!(cache_files(&dir, &stop).unwrap(), [main, split]);
+        assert_eq!(cache_files(&dir, &stop)?, [main, split, second]);
         assert_eq!(
             run(&dir, &root, &stop),
             PrefetchSummary::Completed {
-                files: 2,
-                bytes: PREFETCH_CHUNK_BYTES as u64 + 6
+                files: 3,
+                bytes: PREFETCH_CHUNK_BYTES as u64 + 12
             }
         );
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir)?;
         assert_eq!(run(&dir, &root, &stop), PrefetchSummary::SkippedAlreadyWarm);
         assert_eq!(
             run(&dir, &root, &AtomicBool::new(true)),
             PrefetchSummary::Aborted
         );
         assert!(marker_path_for(&root, &dir).exists());
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]

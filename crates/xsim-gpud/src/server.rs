@@ -2009,7 +2009,7 @@ fn dispatch_bind_device_endpoint(
     let accept_handle = thread::Builder::new()
         .name(format!("gpud-scope-{client_scope}"))
         .spawn(move || {
-            let workers = accept_loop_until(&listener, &handles_c, client_scope, &stop_c);
+            let workers = accept_loop_until(&listener, &handles_c, client_scope, &stop_c, None);
             for w in workers {
                 join_worker(w);
             }
@@ -2019,18 +2019,23 @@ fn dispatch_bind_device_endpoint(
             handles.displays.unregister_scope_target(client_scope);
             format!("spawn scoped gpud acceptor failed: {e}")
         })?;
-    handles
+    let endpoint = BoundEndpoint {
+        stop,
+        socket_path: gpud_sock,
+        handle: Some(accept_handle),
+    };
+    let mut endpoints = handles
         .endpoints
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(
-            client_scope,
-            BoundEndpoint {
-                stop,
-                socket_path: gpud_sock,
-                handle: Some(accept_handle),
-            },
-        );
+        .unwrap_or_else(PoisonError::into_inner);
+    if SHUTDOWN.load(Ordering::Acquire) {
+        drop(endpoints);
+        stop_bound_endpoint(endpoint);
+        retire_scope_resources(handles, client_scope);
+        return Err("xsim-gpud shutting down".to_owned());
+    }
+    endpoints.insert(client_scope, endpoint);
+    drop(endpoints);
     let reg_id = handles.host.registry_id();
     Ok((MvhResp::ok(client_scope, reg_id), Vec::new()))
 }
@@ -2174,16 +2179,44 @@ fn poll_unix_listener_readable(listener: &UnixListener, timeout_ms: i32) {
     let _poll_rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
 }
 
+struct IdleTimer {
+    timeout: Duration,
+    since: Option<Instant>,
+}
+
+impl IdleTimer {
+    fn new(timeout: Duration, now: Instant) -> Self {
+        Self {
+            timeout,
+            since: Some(now),
+        }
+    }
+
+    fn expired(&mut self, now: Instant, idle: bool) -> bool {
+        if !idle {
+            self.since = None;
+            return false;
+        }
+        now.duration_since(*self.since.get_or_insert(now)) >= self.timeout
+    }
+}
+
 fn accept_loop_until(
     listener: &UnixListener,
     handles: &ServerHandles,
     initial_scope: u64,
     endpoint_stop: &Arc<AtomicBool>,
+    mut timer: Option<IdleTimer>,
 ) -> Vec<JoinHandle<()>> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     while !SHUTDOWN.load(Ordering::Acquire) && !endpoint_stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((mut stream, _)) => {
+                // Give a new control connection time to bind, even if the old
+                // idle deadline elapsed while the listener was readable.
+                if let Some(timer) = &mut timer {
+                    timer.since = None;
+                }
                 reap_finished(&mut workers);
                 let client_handles = handles.clone();
                 let stop_c = Arc::clone(endpoint_stop);
@@ -2205,6 +2238,18 @@ fn accept_loop_until(
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 reap_finished(&mut workers);
+                if let Some(timer) = &mut timer {
+                    let endpoints = handles
+                        .endpoints
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if timer.expired(Instant::now(), endpoints.is_empty()) {
+                        // Stop even persistent control connections. Serialize expiry
+                        // with endpoint publication so a late bind cannot succeed.
+                        SHUTDOWN.store(true, Ordering::Release);
+                        break;
+                    }
+                }
                 poll_unix_listener_readable(listener, 50);
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -2217,9 +2262,14 @@ fn accept_loop_until(
     workers
 }
 
-fn accept_client_loop(listener: &UnixListener, handles: &ServerHandles) -> Vec<JoinHandle<()>> {
+fn accept_client_loop(
+    listener: &UnixListener,
+    handles: &ServerHandles,
+    timeout: Option<u64>,
+) -> Vec<JoinHandle<()>> {
     let never_stop = Arc::new(AtomicBool::new(false));
-    accept_loop_until(listener, handles, 0, &never_stop)
+    let timer = timeout.map(|secs| IdleTimer::new(Duration::from_secs(secs), Instant::now()));
+    accept_loop_until(listener, handles, 0, &never_stop, timer)
 }
 
 fn log_cache_metrics(metrics: &metal2vulkan_runtime::Metrics) {
@@ -2254,7 +2304,7 @@ fn log_shutdown_metrics(host: &VulkanHost) {
     ));
 }
 
-/// Run the host `xsim-gpud` Unix-domain daemon until `SIGINT` or `SIGTERM`.
+/// Run the host `xsim-gpud` Unix-domain daemon until idle expiry, `SIGINT` or `SIGTERM`.
 ///
 /// # Errors
 /// Returns an error if Vulkan setup, socket binding, signal handler registration, or worker join fails.
@@ -2303,7 +2353,8 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
         wg[2],
     ));
 
-    let workers = accept_client_loop(&listener, &handles);
+    let workers = accept_client_loop(&listener, &handles, args.idle_timeout_secs);
+    drop(listener);
     for handle in workers {
         join_worker(handle);
     }
@@ -2311,7 +2362,7 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
     // Keep the watchdog running while publishers finish their queued GPU waits.
     handles.displays.shutdown_all();
     let watchdog_result = handles.in_flight.stop_watchdog(watchdog);
-    drop((listener, handles));
+    drop(handles);
     let host_val = Arc::try_unwrap(host)
         .map_err(|_| "internal error: client threads still hold VulkanHost".to_owned())?;
     if FRAME_TRACE.load(Ordering::Relaxed) {
@@ -2340,6 +2391,18 @@ mod tests {
     use crate::config::BackendPreference;
     use crate::protocol::{MVH_MAGIC, RESP_SIZE, create_memfd_with_bytes, send_req_with_fds};
     use std::io::Read;
+
+    #[test]
+    fn idle_expiry_requires_a_full_interval_without_device_scopes() {
+        let start = Instant::now();
+        let ttl = Duration::from_secs(3);
+        let mut timer = IdleTimer::new(ttl, start);
+        assert!(!timer.expired(start + ttl, false));
+        assert!(!timer.expired(start + ttl * 2, true));
+        assert!(!timer.expired(start + ttl * 3, false));
+        assert!(!timer.expired(start + ttl * 4, true));
+        assert!(timer.expired(start + ttl * 5, true));
+    }
 
     #[test]
     fn watchdog_ignores_fast_and_finished_dispatches() {

@@ -1238,12 +1238,10 @@ fn bounded_prewarm_final_check(serve_sock: &Path) {
     let start = Instant::now();
     let remaining = || PREWARM_FINAL_CHECK_MAX.saturating_sub(start.elapsed());
     while !remaining().is_zero() {
-        if crate::session::timed_get(serve_sock.to_owned(), "/health", remaining()).is_ok_and(
-            |body| {
-                serde_json::from_slice::<crate::session::ServeHealth>(&body)
-                    .is_ok_and(|health| health.frames_received >= 1)
-            },
-        ) {
+        if crate::session::timed_get(serve_sock, "/health", remaining()).is_ok_and(|body| {
+            serde_json::from_slice::<crate::session::ServeHealth>(&body)
+                .is_ok_and(|health| health.frames_received >= 1)
+        }) {
             return;
         }
         thread::sleep(PREWARM_FRAME_POLL.min(remaining()));

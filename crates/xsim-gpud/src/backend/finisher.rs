@@ -46,11 +46,11 @@ impl fmt::Debug for PipelineFinisher {
 }
 
 impl PipelineFinisher {
-    /// Spawn `4..=6` worker threads draining queued pipeline compile and finish jobs.
+    /// Spawn `4..=12` worker threads draining queued pipeline compile and finish jobs.
     pub(crate) fn new(trace_enabled: bool) -> Result<Self, String> {
         let count = thread::available_parallelism()
             .map_or(4, usize::from)
-            .clamp(4, 6);
+            .clamp(4, 12);
         Self::spawn_workers(trace_enabled, count, thread::Builder::spawn)
     }
 
