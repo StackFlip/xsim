@@ -566,7 +566,12 @@ fn dispatch_non_ws_request(
     let mut resp = HttpResponder { writer, keep_alive };
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/" | "/hub") => {
-            resp.bytes("200 OK", "text/html; charset=utf-8", HUB_HTML.as_bytes())
+            let html = if ctx.options.auth.watch_only {
+                include_str!("viewer.html")
+            } else {
+                HUB_HTML
+            };
+            resp.bytes("200 OK", "text/html; charset=utf-8", html.as_bytes())
         }
         ("GET", "/devices") => {
             let list =
@@ -2234,6 +2239,16 @@ fn handle_websocket(
     req: &HttpRequest,
     ctx: &ServeCtx,
 ) {
+    if ctx.options.auth.watch_only && !is_video_request(req) {
+        write_json_status(
+            &mut writer,
+            "403 Forbidden",
+            &ErrorResp {
+                error: "watch_only",
+            },
+        );
+        return;
+    }
     let params = match parse_ws_params(req, ctx.options.target_fps) {
         Ok(params) => params,
         Err(error) => {
@@ -2311,6 +2326,11 @@ fn ws_input_loop(
     while !ws_stop.load(Ordering::Relaxed) && !ctx.shutdown.load(Ordering::Relaxed) {
         match read_ws_frame(reader, MAX_BODY_BYTES) {
             Ok(frame) => match frame.opcode {
+                WsOpcode::Binary | WsOpcode::Text if ctx.options.auth.watch_only => {
+                    let mut guard = writer.lock().unwrap_or_else(PoisonError::into_inner);
+                    write_ws_frame(&mut **guard, WsOpcode::Close, &1008_u16.to_be_bytes()).ok();
+                    break;
+                }
                 WsOpcode::Binary => {
                     if let Ok(ev) = InputEvent::decode(&frame.payload) {
                         ctx.input.forward_event(ev).ok();

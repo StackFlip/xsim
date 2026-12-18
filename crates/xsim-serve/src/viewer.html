@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>xsim · Read-only viewer</title>
+<style>
+body{margin:0;background:#0d1117;color:#e6edf3;font:14px system-ui}
+header,form{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{padding:12px;background:#161b22;border-bottom:1px solid #30363d}
+strong{color:#91e5c1;background:#14342b;padding:5px 10px;border-radius:6px}
+form{margin-left:auto}button,input{padding:7px;border-radius:5px;border:1px solid #576579}
+a{color:#99caff}img{display:block;margin:12px auto;max-width:100%;max-height:80vh}
+</style>
+<header>
+<b>xsim</b><strong>Read-only</strong>
+<span role="status">Enter a viewer token</span>
+<a hidden target="_blank" rel="noopener">Screenshot</a>
+<form><input type="password" aria-label="Viewer token" placeholder="Viewer token" required>
+<button>Watch</button></form>
+</header>
+<img hidden alt="Simulator display">
+<script>
+const field = document.querySelector('input');
+const statusEl = document.querySelector('[role=status]');
+const image = document.querySelector('img');
+const link = document.querySelector('a');
+function watch() {
+  const query = new URLSearchParams({token:field.value.trim()});
+  statusEl.textContent = 'Connecting…';
+  link.href = '/screenshot.png?' + query;
+  link.hidden = false;
+  image.hidden = false;
+  image.src = '/stream.mjpeg?' + query;
+}
+image.onload = () => statusEl.textContent = 'Live';
+image.onerror = () => statusEl.textContent = 'Stream unavailable. Check your token.';
+document.querySelector('form').onsubmit = event => { event.preventDefault(); watch(); };
+field.value = new URLSearchParams(location.search).get('token') || '';
+if (field.value) { history.replaceState(null, '', location.pathname); watch(); }
+</script>
+</html>

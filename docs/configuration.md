@@ -222,6 +222,7 @@ a listener. Clients can supply `Authorization: Bearer TOKEN`,
 
 | Setting | Behavior |
 | --- | --- |
+| `--watch-only` | Require a bearer token or OAuth signing secret. The hub displays a read-only MJPEG viewer. Both HTTP listeners deny mutations, including MCP, clipboard writes and shutdown. Video WebSockets require read scope and close on input. |
 | `XSIM_SERVE_AUTH_TOKEN` | Static bearer token. Additional `--auth-token TOKEN` flags accumulate. |
 | `XSIM_SERVE_OAUTH_SECRET` | HS256 signing secret (`--oauth-secret`). Register client credentials with `--oauth-client ID:SECRET`. Issued tokens default to 3600 s. |
 | `XSIM_SERVE_OAUTH_ISSUER`, `XSIM_SERVE_OAUTH_AUDIENCE` | Optional issuer and audience checks (`--oauth-issuer` and `--oauth-audience`). |

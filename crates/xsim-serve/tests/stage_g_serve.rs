@@ -2229,3 +2229,58 @@ fn stale_secondary_screenshot_is_retryable_over_http_and_mcp() -> Result<(), Box
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn watch_only_enforces_http_and_websocket_policy() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("watch")?;
+    let cfg = base_cfg(&root, false);
+    let mut options = ServeOptions::default();
+    options.auth.watch_only = true;
+    assert!(ServeHandle::start_with_options(&cfg, options.clone()).is_err());
+    options.auth.add_static_token("watch");
+    let server = ServeHandle::start_with_options(&cfg, options)?;
+    let addr = server.bound_http_addr().ok_or("missing endpoint")?;
+    let headers = [("Authorization", "Bearer watch")];
+    for path in [
+        "/input",
+        "/control/shake",
+        "/control/keyframe",
+        "/clipboard",
+        "/shutdown",
+        "/net/record",
+        "/audio/mic/clear",
+        "/mcp",
+        "/control/future",
+    ] {
+        assert_eq!(
+            http_req(addr, "POST", path, &headers, &[])?.0,
+            403,
+            "{path}"
+        );
+    }
+    assert_eq!(http_req(addr, "GET", "/ws", &headers, &[])?.0, 403);
+    assert_eq!(http_req(addr, "GET", "/devices", &[], &[])?.0, 401);
+    assert_eq!(
+        http_req(addr, "GET", "/devices?token=watch", &[], &[])?.0,
+        200
+    );
+    assert_eq!(http_req(addr, "GET", "/health", &[], &[])?.0, 200);
+    let html = String::from_utf8(http_req(addr, "GET", "/hub", &[], &[])?.1)?;
+    assert!(html.contains("Read-only") && !html.contains("/input"));
+    let mut socket = TcpStream::connect(addr)?;
+    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+    socket.write_all(b"GET /ws?video=mjpeg&token=watch HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")?;
+    let mut reader = BufReader::new(socket.try_clone()?);
+    let mut response = String::new();
+    while !response.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut response)?, 0);
+    }
+    assert!(response.starts_with("HTTP/1.1 101"));
+    socket.write_all(&[0x82, 0x86, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0])?;
+    let close = read_ws_frame(&mut reader, 1024)?;
+    assert_eq!(close.opcode, WsOpcode::Close);
+    assert_eq!(close.payload, 1008_u16.to_be_bytes());
+    server.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

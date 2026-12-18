@@ -9,7 +9,7 @@ use crate::auth::ServeOptions;
 use crate::codec_ffi::CodecPreference;
 
 /// CLI usage summary for `xsim serve` and `xsim-serve`.
-pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--prefetch-dyld-dir <PATH>] [--http-listen <ADDR:PORT>] [--a11y-socket <PATH>] [--audio-socket <PATH>] [--webinspector-socket <PATH>] [--mdns-socket <PATH>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--auth-token <TOKEN>] [--oauth-secret <SECRET>] [--oauth-issuer <ISSUER>] [--oauth-audience <AUD>] [--oauth-client <ID:SECRET>] [--codec auto|nvenc|vaapi|openh264] [--state-dir <PATH>] [--disable-mcp] [--quiet] [--frame-trace]";
+pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--prefetch-dyld-dir <PATH>] [--http-listen <ADDR:PORT>] [--a11y-socket <PATH>] [--audio-socket <PATH>] [--webinspector-socket <PATH>] [--mdns-socket <PATH>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--watch-only] [--auth-token <TOKEN>] [--oauth-secret <SECRET>] [--oauth-issuer <ISSUER>] [--oauth-audience <AUD>] [--oauth-client <ID:SECRET>] [--codec auto|nvenc|vaapi|openh264] [--state-dir <PATH>] [--disable-mcp] [--quiet] [--frame-trace]";
 
 /// Selected host audio output backend for guest `audio.sock` PCM streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -270,7 +270,7 @@ impl ServeParseBuilder {
             | "--simctl-runtimes-dir"
             | "--simctl-engine" => return self.apply_control(args, idx, flag),
             "--auth-token" | "--oauth-secret" | "--oauth-issuer" | "--oauth-audience"
-            | "--oauth-client" | "--codec" | "--state-dir" | "--disable-mcp"
+            | "--oauth-client" | "--codec" | "--state-dir" | "--disable-mcp" | "--watch-only"
                 if self.options.is_some() =>
             {
                 return self.apply_runtime_option(args, idx, flag);
@@ -290,6 +290,11 @@ impl ServeParseBuilder {
         let Some(opts) = self.options.as_mut() else {
             return Err(format!("unknown flag {flag:?}"));
         };
+        if flag == "--watch-only" {
+            opts.auth.watch_only = true;
+            *idx = idx.saturating_add(1);
+            return Ok(());
+        }
         if flag == "--disable-mcp" {
             opts.mcp_enabled = false;
             *idx = idx.saturating_add(1);
@@ -297,6 +302,9 @@ impl ServeParseBuilder {
         }
         let val = take_arg_val(args, idx, flag)?;
         match flag {
+            "--auth-token" | "--oauth-secret" if val.trim().is_empty() => {
+                return Err(format!("{flag} cannot be empty"));
+            }
             "--auth-token" => opts.auth.add_static_token(&val),
             "--oauth-secret" => opts.auth.oauth_hs256_secret = Some(val.into_bytes()),
             "--oauth-issuer" => opts.auth.oauth_issuer = Some(val),
@@ -476,6 +484,7 @@ fn parse_serve_args_inner(
         control,
     };
     cfg.validate()?;
+    options.auth.validate()?;
     Ok((cfg, options))
 }
 

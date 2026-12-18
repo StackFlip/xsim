@@ -55,6 +55,7 @@ impl ServeHandle {
         mut options: ServeOptions,
     ) -> Result<Self, String> {
         config.validate()?;
+        options.auth.validate()?;
         if options.state_dir.is_none() {
             options.state_dir = config.control.as_ref().map(|c| c.state_dir.clone());
         }

@@ -119,6 +119,8 @@ pub fn parse_stream_fps(raw: Option<&str>, default_fps: u32) -> Result<u32, &'st
 /// Bearer token + `OAuth2` (`HS256` JWT) configuration for remote `xsim-serve` sharing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AuthConfig {
+    /// Restrict every client to viewing, even with a full-access token.
+    pub watch_only: bool,
     pub static_token_sha256: Vec<[u8; 32]>,
     pub oauth_hs256_secret: Option<Vec<u8>>,
     pub oauth_issuer: Option<String>,
@@ -128,6 +130,16 @@ pub struct AuthConfig {
 }
 
 impl AuthConfig {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.watch_only
+            && self.static_token_sha256.is_empty()
+            && self.oauth_hs256_secret.as_ref().is_none_or(Vec::is_empty)
+        {
+            return Err("--watch-only requires --auth-token or --oauth-secret".into());
+        }
+        Ok(())
+    }
+
     /// Construct a disabled auth configuration (local development default).
     #[must_use]
     pub fn disabled() -> Self {
@@ -218,6 +230,9 @@ pub fn authorize_request(
     query_token: Option<&str>,
     now_secs: u64,
 ) -> AuthDecision {
+    if cfg.watch_only && method != "GET" && !(method == "POST" && path == "/oauth/token") {
+        return AuthDecision::Forbidden("watch-only viewer");
+    }
     if !cfg.is_enabled() {
         return AuthDecision::Allow(None);
     }
@@ -230,7 +245,11 @@ pub fn authorize_request(
     let Ok(claims) = verify_token(cfg, token, now_secs) else {
         return AuthDecision::Unauthorized("invalid or expired credential");
     };
-    let required_scope = required_scope_for_route(method, path);
+    let required_scope = if cfg.watch_only {
+        "read"
+    } else {
+        required_scope_for_route(method, path)
+    };
     if !claims_have_scope(&claims, required_scope) {
         return AuthDecision::Forbidden("insufficient OAuth scope");
     }
@@ -634,6 +653,52 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_requires_credentials_and_allows_only_reads() {
+        let args = [
+            "--display-socket",
+            "/d",
+            "--input-socket",
+            "/i",
+            "--serve-socket",
+            "/s",
+            "--watch-only",
+        ];
+        let parse = |token: Option<&str>| {
+            ServeOptions::from_args_and_lookup(args.map(str::to_owned), |key| {
+                token
+                    .filter(|_| key == "XSIM_SERVE_AUTH_TOKEN")
+                    .map(str::to_owned)
+            })
+        };
+        assert!(parse(None).is_err());
+        let (_, opts) = parse(Some("view")).unwrap();
+        assert!(opts.auth.watch_only);
+        for path in [
+            "/stream.mjpeg",
+            "/stream.xsf0",
+            "/screenshot.png",
+            "/a11y/snapshot",
+            "/ws",
+        ] {
+            assert!(matches!(
+                authorize_request(&opts.auth, "GET", path, &BTreeMap::new(), Some("view"), 0),
+                AuthDecision::Allow(_)
+            ));
+        }
+        assert!(matches!(
+            authorize_request(
+                &opts.auth,
+                "PUT",
+                "/future",
+                &BTreeMap::new(),
+                Some("view"),
+                0
+            ),
+            AuthDecision::Forbidden(_)
+        ));
+    }
 
     #[test]
     fn explicit_lookup_preserves_cli_precedence_and_additive_tokens() {
