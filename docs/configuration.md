@@ -140,6 +140,17 @@ Deferred jobs can still be running when it returns.
 | `XSIM_DISABLE_GOLDEN_TEMPLATE` | Set to `1` to skip automatic seeding and capture. Both template switches also accept `true`, `yes` or `on` and default to off. |
 | `XSIM_HOST_TZ` | IANA name such as `Europe/Paris`. A device preset can supply the zone if unset. Otherwise detection tries `TZ`, `/etc/localtime` and `/etc/timezone`, then UTC. |
 
+For a batch of new devices, let one clean device finish migration and Home
+startup before installing apps. Run `xsim simctl prewarm "$udid"` on that
+shut-down device and then `xsim simctl shutdown "$udid"` to allow automatic
+capture. Check `xsim simctl template list` for a matching runtime, device type
+and engine. The first migration still runs when no matching template exists.
+
+`create` clones a matching template with copy-on-write where supported. An
+empty device created before capture checks again at first boot. Setting a
+locale or installing an app before that boot preserves the customized data
+and skips the retry. Use `create --no-template` for a clean migration.
+
 Cold `lavapipe-1x` boots take about 90-120 s to reach Home. Set
 `XSIM_BOOTSTATUS_TIMEOUT_SECS=240` for cold CI runs, or prewarm a device
 and clone it for each job. Warm boots reached Home in 24-56 s.

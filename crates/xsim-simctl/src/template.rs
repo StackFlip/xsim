@@ -420,6 +420,42 @@ pub(crate) fn lock_matching_template(
     Ok(legacy_data(paths, runtime, engine).map(|data| (data, guard)))
 }
 
+/// Retry a create-time miss once under the boot lease. Never merge a clone
+/// into a device that received locale preferences, apps or any other data.
+pub(crate) fn seed_first_boot(
+    paths: &XsimPaths,
+    runtime: &DiscoveredRuntime,
+    engine: ContainerEngine,
+    layout: &DeviceLayout,
+    env: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let data = &layout.data_dir;
+    let pending = data.with_file_name("seed-pending");
+    if !pending.is_file() {
+        return Ok(());
+    }
+    if !flag_enabled(env, "XSIM_DISABLE_GOLDEN_TEMPLATE")
+        && !data.is_symlink()
+        && data.is_dir()
+        && !dir_is_nonempty(data)?
+        && let Some((src, _guard)) = lock_matching_template(paths, runtime, engine)?
+    {
+        // Atomic replacement of an empty directory fails if another writer populated it.
+        let staging = data.with_file_name("seed-staging");
+        if staging.exists() {
+            crate::session::remove_dir_tree(&staging, engine)?;
+        }
+        let result = clone_data_tree(&src, &staging, engine).and_then(|()| {
+            fs::rename(&staging, data).map_err(|e| format!("publish first boot data: {e}"))
+        });
+        if result.is_err() {
+            drop(crate::session::remove_dir_tree(&staging, engine));
+        }
+        result?;
+    }
+    fs::remove_file(pending).map_err(|e| format!("clear first boot marker: {e}"))
+}
+
 /// Locate a compatible golden template `data/` directory for `runtime`, if captured.
 #[must_use]
 pub fn find_matching_template(paths: &XsimPaths, runtime: &DiscoveredRuntime) -> Option<PathBuf> {

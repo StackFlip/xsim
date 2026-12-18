@@ -739,6 +739,7 @@ pub(crate) fn boot_device_with_progress(
     let lease_guard = supervisor.acquire_lease(&lease_req)?;
 
     let layout = device_layout(paths, udid);
+    crate::template::seed_first_boot(paths, runtime, engine, &layout, env_vars)?;
     let boot_script = prepare_boot_script(&layout, fresh, engine)?;
     let socket_dir = resolve_socket_dir(paths, env_vars, udid);
     prepare_socket_dir(&socket_dir)?;

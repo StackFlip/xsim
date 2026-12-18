@@ -448,14 +448,20 @@ fn create_device_data(
     data_dir: &Path,
     no_template: bool,
 ) -> Result<(), String> {
-    if !no_template
-        && !crate::template::flag_enabled(&ctx.env_vars, "XSIM_DISABLE_GOLDEN_TEMPLATE")
+    let eligible = !no_template
+        && !crate::template::flag_enabled(&ctx.env_vars, "XSIM_DISABLE_GOLDEN_TEMPLATE");
+    if eligible
         && let Some((src, _guard)) =
             crate::template::lock_matching_template(&ctx.paths, runtime, ctx.engine)?
     {
         return crate::template::clone_data_tree(&src, data_dir, ctx.engine);
     }
-    fs::create_dir_all(data_dir).map_err(|err| format!("create device dir failed: {err}"))
+    fs::create_dir_all(data_dir).map_err(|err| format!("create device dir failed: {err}"))?;
+    if eligible {
+        fs::write(data_dir.with_file_name("seed-pending"), [])
+            .map_err(|e| format!("mark unseeded device: {e}"))?;
+    }
+    Ok(())
 }
 
 fn exec_create(
@@ -487,6 +493,10 @@ fn exec_create(
     };
     let layout = device_layout(&ctx.paths, &udid);
     if let Err(err) = create_device_data(ctx, &rt, &layout.data_dir, no_template) {
+        drop(crate::session::remove_dir_tree(
+            &layout.device_dir,
+            ctx.engine,
+        ));
         return SimctlOutcome::err(1, err);
     }
     if let Some(id) = locale
@@ -510,6 +520,10 @@ fn exec_create(
         set.devices.push(stored);
         Ok(())
     }) {
+        drop(crate::session::remove_dir_tree(
+            &layout.device_dir,
+            ctx.engine,
+        ));
         return SimctlOutcome::err(1, err);
     }
     SimctlOutcome::ok_text(format!("{udid}\n"))
@@ -3230,6 +3244,40 @@ mod tests {
             ctx,
         );
         assert_eq!(cap.exit_code, EXIT_OK, "{}", cap.stderr);
+    }
+
+    #[test]
+    fn first_boot_can_use_template_published_after_create() -> Result<(), String> {
+        let root = PathBuf::from(format!("/tmp/xsim-late-{}", generate_uuid_v4_upper()?));
+        let ctx = setup_template_exec_ctx(&root);
+        let runtimes = discover_prepared_runtimes(&ctx.paths.runtimes_dir)?;
+        let rt = runtimes.first().ok_or("test runtime missing")?;
+        let mut cases = Vec::new();
+        for (name, opt_out, locale) in [
+            ("eligible", false, None),
+            ("disabled", true, None),
+            ("customized", false, Some("fr-CA")),
+        ] {
+            let out = exec_create(&ctx, name, "iPhone 17e", None, opt_out, locale);
+            assert_eq!(out.exit_code, EXIT_OK);
+            cases.push((
+                device_layout(&ctx.paths, out.stdout.trim()),
+                name == "eligible",
+            ));
+        }
+        capture_sample_template(&ctx);
+        for (layout, expected) in cases {
+            crate::template::seed_first_boot(&ctx.paths, rt, ctx.engine, &layout, &ctx.env_vars)?;
+            assert_eq!(
+                layout
+                    .data_dir
+                    .join(crate::template::MIGRATION_PLIST)
+                    .exists(),
+                expected
+            );
+            assert!(!layout.data_dir.with_file_name("seed-pending").exists());
+        }
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
     }
 
     #[test]
