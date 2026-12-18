@@ -527,6 +527,40 @@ fn run(ctx: &SimctlContext, args: &[&str]) -> xsim_simctl::execute::SimctlOutcom
 }
 
 #[test]
+fn install_xcarchive_resolves_only_the_application_and_rejects_root_links() -> std::io::Result<()> {
+    let root = unique_root("install-archive");
+    let ctx = setup_fake_runtime(&root);
+    let created = run(&ctx, &["create", "Phone", "iPhone 17e"]);
+    assert_eq!(created.exit_code, EXIT_OK, "{}", created.stderr);
+    let archive = root.join("Sample.xcarchive");
+    let path = archive.to_string_lossy();
+    let install = || run(&ctx, &["install", "Phone", &path]);
+    let outside = root.join("outside.zip");
+    fs::write(&outside, b"outside")?;
+    std::os::unix::fs::symlink(&outside, &archive)?;
+    let rejected = install();
+    assert_eq!(rejected.exit_code, 1);
+    assert!(rejected.stderr.contains("symlink"), "{}", rejected.stderr);
+    fs::remove_file(&archive)?;
+
+    let apps = archive.join("Products/Applications");
+    fs::create_dir_all(&apps)?;
+    make_sample_app(&apps);
+    fs::write(archive.join("metadata"), b"archive only")?;
+    let installed = install();
+    assert_eq!(installed.exit_code, EXIT_OK, "{}", installed.stderr);
+    let container = run(
+        &ctx,
+        &["get_app_container", "Phone", "dev.stackflip.Sample", "app"],
+    );
+    assert_eq!(container.exit_code, EXIT_OK, "{}", container.stderr);
+    let bundle = Path::new(container.stdout.trim());
+    assert_eq!(fs::read(bundle.join("Sample"))?, b"bin");
+    assert!(!bundle.join("metadata").exists());
+    fs::remove_dir_all(root)
+}
+
+#[test]
 fn create_and_shutdown_locale_preserve_other_preferences() {
     let root = unique_root("locale");
     let ctx = setup_fake_runtime(&root);

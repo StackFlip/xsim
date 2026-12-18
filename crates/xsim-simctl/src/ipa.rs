@@ -161,12 +161,12 @@ pub fn prepare_install_app(
         app: path.to_owned(),
         scratch: None,
     };
-    if path.is_file() {
+    if path.extension().is_some_and(|ext| ext == "xcarchive") {
+        prepared.app = xcarchive_app(path)?;
+    } else if path.is_file() {
         let root = prepared.create_scratch(scratch_parent)?;
         extract_archive(path, root)?;
         prepared.app = find_app(root)?;
-    } else if path.extension().is_some_and(|ext| ext == "xcarchive") {
-        prepared.app = xcarchive_app(path)?;
     } else if !path.is_dir() || path.extension().is_none_or(|ext| ext != "app") {
         return Err(invalid(format!(
             "invalid .app or archive path: {}",

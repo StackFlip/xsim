@@ -369,7 +369,7 @@ const PARAMS_INSTALL: &[ParamSpec] = &[
     P_DEVICE_REQ,
     ParamSpec {
         name: "path",
-        description: "Host path to .app bundle",
+        description: "Host path to an .app, .ipa, .zip or single-app .xcarchive",
         kind: ParamKind::String,
         required: true,
         enum_values: &[],
@@ -1041,7 +1041,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.install",
         mcp_name: "sim_install",
         category: "apps",
-        summary: "Install an .app bundle onto a simulator device",
+        summary: "Install an app bundle or archive onto a simulator device",
         usage: "install <device> <path>",
         fixed_prefix: &["install"],
         fixed_suffix: &[],
