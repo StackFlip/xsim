@@ -961,12 +961,12 @@ fn boot_and_flush(
     dev: &StoredDevice,
     fresh: bool,
     on_progress: &mut dyn FnMut(&str),
-) -> Result<SessionRecord, String> {
-    let record = crate::preset::boot_with_progress(ctx, rt, dev, fresh, on_progress)?;
+) -> Result<(SessionRecord, crate::session::BootWatch), String> {
+    let (record, watch) = crate::preset::boot_with_progress(ctx, rt, dev, fresh, on_progress)?;
     if let Err(err) = flush_pending_offline_apps(ctx, &record, rt) {
         return Err(rollback_boot(ctx, &record, err));
     }
-    Ok(record)
+    Ok((record, watch))
 }
 
 fn rollback_boot(ctx: &SimctlContext, record: &SessionRecord, err: String) -> String {
@@ -1286,7 +1286,7 @@ fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
         &device_layout(&ctx.paths, &dev.udid).data_dir,
         &ctx.env_vars,
     );
-    let record = match boot_and_flush(ctx, rt, &dev, false, &mut |_| {}) {
+    let (record, _watch) = match boot_and_flush(ctx, rt, &dev, false, &mut |_| {}) {
         Ok(record) => record,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -1564,7 +1564,14 @@ fn bootstatus_session(
     ctx: &SimctlContext,
     selector: &str,
     boot_if_needed: bool,
-) -> Result<(StoredDevice, SessionRecord), SimctlOutcome> {
+) -> Result<
+    (
+        StoredDevice,
+        SessionRecord,
+        Option<crate::session::BootWatch>,
+    ),
+    SimctlOutcome,
+> {
     let failure = |err: String| SimctlOutcome::err(1, err);
     let state = load_reconciled_state(ctx).map_err(failure)?;
     let dev = resolve_device(&state.set.devices, &state.booted_flags, selector)
@@ -1597,7 +1604,9 @@ fn bootstatus_session(
             )
             .map_err(failure)?;
             let launch = bootstatus_launch_context(ctx);
-            boot_and_flush(&launch, rt, dev, false, &mut |_| {}).map_err(failure)?
+            let (record, watch) =
+                boot_and_flush(&launch, rt, dev, false, &mut |_| {}).map_err(failure)?;
+            return Ok((dev.clone(), record, Some(watch)));
         }
         SessionState::Dead => {
             return Err(SimctlOutcome::err(
@@ -1606,7 +1615,7 @@ fn bootstatus_session(
             ));
         }
     };
-    Ok((dev.clone(), record))
+    Ok((dev.clone(), record, None))
 }
 
 fn wait_for_bootstatus_ready(
@@ -1632,7 +1641,7 @@ fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) ->
     let start = Instant::now();
     let mut warnings = String::new();
     let timeout = bootstatus_timeout(&ctx.env_vars, &mut warnings);
-    let (dev, record) = match bootstatus_session(ctx, selector, boot_if_needed) {
+    let (dev, record, watch) = match bootstatus_session(ctx, selector, boot_if_needed) {
         Ok(session) => session,
         Err(outcome) => return outcome.with_warnings(&warnings),
     };
@@ -1640,6 +1649,11 @@ fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) ->
     if let Err(err) =
         wait_for_bootstatus_ready(&record, &layout.session_dir, start, timeout, &mut warnings)
     {
+        let err = if watch.is_some() {
+            rollback_boot(ctx, &record, err)
+        } else {
+            err
+        };
         return SimctlOutcome::err(1, err).with_warnings(&warnings);
     }
     let frames = bootstatus_frames(&record);
@@ -3968,6 +3982,21 @@ mod prewarm_settle_tests {
         crate::store::save_session_record(&paths, &rec).unwrap();
         assert!(layout.session_json.is_file());
 
+        let mut watched = rec.clone();
+        watched.serve_pid = Some(std::process::id());
+        watched.serve_starttime = Some(5678);
+        crate::store::save_session_record(&paths, &watched).unwrap();
+        crate::session::watch_boot(&paths, udid, std::process::id(), 5678, &b"1"[..]).unwrap();
+        crate::session::watch_boot(&paths, udid, std::process::id(), 5679, std::io::empty())
+            .unwrap();
+        assert!(layout.session_json.is_file());
+        assert!(!engine_log.exists());
+        crate::session::watch_boot(&paths, udid, std::process::id(), 5678, std::io::empty())
+            .unwrap();
+        assert!(!layout.session_json.exists());
+        assert!(engine_log.is_file());
+        fs::remove_file(&engine_log).unwrap();
+        crate::store::save_session_record(&paths, &rec).unwrap();
         let (live, sess_state) = reconcile_session(&paths, udid).unwrap();
         assert!(live.is_none());
         assert_eq!(sess_state, SessionState::Dead);

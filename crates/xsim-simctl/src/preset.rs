@@ -304,7 +304,7 @@ pub(crate) fn boot(
     dev: &StoredDevice,
     fresh: bool,
 ) -> Result<SessionRecord, String> {
-    boot_with_progress(ctx, rt, dev, fresh, &mut |_| {})
+    boot_with_progress(ctx, rt, dev, fresh, &mut |_| {}).map(|(record, _watch)| record)
 }
 
 pub(crate) fn boot_with_progress(
@@ -313,7 +313,7 @@ pub(crate) fn boot_with_progress(
     dev: &StoredDevice,
     fresh: bool,
     on_progress: &mut dyn FnMut(&str),
-) -> Result<SessionRecord, String> {
+) -> Result<(SessionRecord, crate::session::BootWatch), String> {
     let guard = crate::snapshot::device_guard(ctx, dev, crate::snapshot::DeviceAccess::Shared)?;
     let path = device_layout(&ctx.paths, &dev.udid).device_dir.join(CONFIG);
     let mut env = ctx.env_vars.clone();

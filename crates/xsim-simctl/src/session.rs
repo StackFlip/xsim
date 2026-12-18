@@ -137,7 +137,6 @@ fn unix_http_request(
         return Err("malformed HTTP response: missing header terminator".to_owned());
     };
     let head_bytes = raw.get(..split_pos).unwrap_or_default();
-    let resp_body = raw.get(split_pos + 4..).unwrap_or_default().to_vec();
     let status_line = std::str::from_utf8(head_bytes)
         .map_err(|_| "non-UTF8 HTTP header".to_owned())?
         .lines()
@@ -150,7 +149,8 @@ fn unix_http_request(
     let code: u16 = code_tok
         .parse()
         .map_err(|_| format!("invalid HTTP status code `{code_tok}`"))?;
-    Ok((code, resp_body))
+    raw.drain(..split_pos + 4);
+    Ok((code, raw))
 }
 
 /// Bound even a blocked Unix socket connect or a slow trickle of response bytes.
@@ -675,6 +675,85 @@ fn resolve_power_bridge_bin(
     ))
 }
 
+/// The write end belongs only to the boot caller. EOF without a disarm byte
+/// lets a separate process clean up after signals, including SIGKILL.
+pub(crate) struct BootWatch(Child);
+
+impl BootWatch {
+    fn start(paths: &XsimPaths, record: &SessionRecord) -> Result<Self, String> {
+        let pid = record.serve_pid.ok_or("missing serve PID")?;
+        let ticks = record.serve_starttime.ok_or("missing serve start time")?;
+        let log = device_layout(paths, &record.udid)
+            .host_logs_dir
+            .join("boot-watch.log");
+        let stderr = File::create(log).map_err(|e| format!("create boot watch log: {e}"))?;
+        Command::new(resolve_simctl_control_bin())
+            .args([
+                "internal",
+                "watch-boot",
+                &record.udid,
+                &pid.to_string(),
+                &ticks.to_string(),
+            ])
+            .env("XSIM_STATE_DIR", &paths.state_dir)
+            .env("XSIM_RUNTIMES_DIR", &paths.runtimes_dir)
+            .env("XSIM_APPLE_STORE", &paths.apple_store)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .map(Self)
+            .map_err(|e| format!("spawn boot watch: {e}"))
+    }
+}
+
+impl Drop for BootWatch {
+    fn drop(&mut self) {
+        if let Some(mut pipe) = self.0.stdin.take() {
+            drop(pipe.write_all(b"1"));
+        }
+        drop(self.0.wait());
+    }
+}
+
+/// Recover a newly launched session if its boot caller exits during readiness.
+///
+/// # Errors
+/// Returns pipe, state or shutdown errors. A replacement session is never targeted.
+pub fn watch_boot(
+    paths: &XsimPaths,
+    udid: &str,
+    pid: u32,
+    ticks: u64,
+    mut pipe: impl Read,
+) -> Result<(), String> {
+    if udid.is_empty() || !udid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Err("invalid boot watch UDID".to_owned());
+    }
+    let mut byte = [0_u8];
+    if pipe
+        .read(&mut byte)
+        .map_err(|e| format!("boot watch pipe: {e}"))?
+        != 0
+    {
+        return Ok(());
+    }
+    let layout = device_layout(paths, udid);
+    let lock =
+        File::open(layout.device_dir).map_err(|e| format!("open device for recovery: {e}"))?;
+    lock.lock()
+        .map_err(|e| format!("lock device for recovery: {e}"))?;
+    if let Some(record) = crate::store::load_session_record(paths, udid)?
+        && record.udid == udid
+        && record.serve_pid == Some(pid)
+        && record.serve_starttime == Some(ticks)
+    {
+        shutdown_device(paths, &record)?;
+    }
+    Ok(())
+}
+
 struct SpawnedDaemons {
     udid: String,
     state_dir: PathBuf,
@@ -700,11 +779,7 @@ impl SpawnedDaemons {
         }
         terminate_pid_if_owned(self.power_pid);
         release_shared_gpud_for_session(&self.state_dir, &self.session_dir, &self.udid);
-        for sock_name in SOCK_FILES {
-            drop(fs::remove_file(self.socket_dir.join(sock_name)));
-        }
-        drop(fs::remove_dir_all(self.socket_dir.join("etc")));
-        drop(fs::remove_dir_all(docker_etc_fallback_dir(&self.udid)));
+        clean_session_files(&self.socket_dir, &self.session_dir, &self.udid);
     }
 }
 
@@ -721,7 +796,7 @@ pub(crate) fn boot_device_with_progress(
     env_vars: &BTreeMap<String, String>,
     _device_guard: File,
     on_progress: &mut dyn FnMut(&str),
-) -> Result<SessionRecord, String> {
+) -> Result<(SessionRecord, BootWatch), String> {
     let udid = &device.udid;
     let mode = if fresh { "fresh" } else { "boot" };
     on_progress(&format!(
@@ -808,8 +883,8 @@ fn finalize_boot_session(
     supervisor: &FleetSupervisor,
     lease_guard: xsim_runtime::supervisor::LeaseGuard,
     on_progress: &mut dyn FnMut(&str),
-) -> Result<SessionRecord, String> {
-    let record = wait_launched_container_and_record(
+) -> Result<(SessionRecord, BootWatch), String> {
+    let (record, watch) = wait_launched_container_and_record(
         paths,
         layout,
         device,
@@ -829,8 +904,7 @@ fn finalize_boot_session(
         serve_ticks,
         daemons.vulkan_uuid.as_deref(),
     )?;
-    save_session_record(paths, &record)?;
-    Ok(record)
+    Ok((record, watch))
 }
 
 /// Add owner `rwx` (`0o700`) to directories under `root` without following symlinks so
@@ -1169,10 +1243,6 @@ fn prepare_socket_dir(socket_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "tears down partially launched daemons including shared or dedicated gpud"
-)]
 fn cleanup_partial_daemons(
     paths: &XsimPaths,
     layout: &DeviceLayout,
@@ -1180,8 +1250,7 @@ fn cleanup_partial_daemons(
     power_res: &Result<u32, String>,
     gpud_res: &Result<GpudLaunchOutcome, String>,
     serve_res: &Result<u32, String>,
-    engine: ContainerEngine,
-    container_name: &str,
+    socket_dir: &Path,
 ) {
     if let Ok(pid) = *serve_res {
         terminate_pid_if_owned(pid);
@@ -1196,7 +1265,7 @@ fn cleanup_partial_daemons(
     if let Ok(pid) = *power_res {
         terminate_pid_if_owned(pid);
     }
-    remove_container_best_effort(engine.binary_name(), container_name);
+    clean_session_files(socket_dir, &layout.session_dir, udid);
 }
 
 fn is_container_name_conflict_stderr(stderr: &str) -> bool {
@@ -1204,27 +1273,38 @@ fn is_container_name_conflict_stderr(stderr: &str) -> bool {
     lower.contains("already in use") || lower.contains("already exists")
 }
 
-fn launch_detached_container_with_stale_retry(
-    prog: &'static str,
+// Use the engine-written ID for failed runs. A name conflict alone never
+// proves ownership of the other container.
+fn launch_detached_container(
+    prog: &str,
     argv: &[String],
-    container_name: &str,
+    layout: &DeviceLayout,
 ) -> Result<process::Output, String> {
-    let out = Command::new(prog)
-        .args(argv)
-        .output()
-        .map_err(|e| format!("spawn `{prog}` failed: {e}"))?;
-    if out.status.success() {
-        return Ok(out);
+    const RUN_TIMEOUT: Duration = Duration::from_secs(60);
+    let cidfile = layout
+        .host_logs_dir
+        .join(format!(".cid-{}", generate_uuid_v4_upper()?));
+    let run = argv
+        .iter()
+        .position(|arg| arg == "run")
+        .ok_or("missing run verb")?;
+    let (before, after) = argv.split_at(run + 1);
+    let mut command = Command::new(prog);
+    command
+        .args(before)
+        .arg("--cidfile")
+        .arg(&cidfile)
+        .args(after);
+    let out = bounded_output(&mut command, RUN_TIMEOUT);
+    if !out.as_ref().is_ok_and(|o| o.status.success())
+        && let Ok(cid) = fs::read_to_string(&cidfile)
+        && cid.trim().len() == 64
+        && cid.trim().bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        remove_container_best_effort(prog, cid.trim());
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !is_container_name_conflict_stderr(&stderr) {
-        return Ok(out);
-    }
-    remove_container_best_effort(prog, container_name);
-    Command::new(prog)
-        .args(argv)
-        .output()
-        .map_err(|e| format!("spawn `{prog}` failed: {e}"))
+    drop(fs::remove_file(cidfile));
+    out
 }
 
 #[expect(
@@ -1260,6 +1340,8 @@ fn start_daemons_and_launch_container(
                 paths, layout, udid, engine, socket_dir, env_vars, dyld_cache,
             )
         });
+        // A cached image lookup is independent of power and display readiness.
+        let image = xsim_runtime::check_oci_image_present(engine, image_ref, env_vars);
         let p_res = p
             .join()
             .unwrap_or_else(|_| Err("power daemon spawn panicked".to_owned()));
@@ -1267,11 +1349,14 @@ fn start_daemons_and_launch_container(
             .join()
             .unwrap_or_else(|_| Err("serve daemon spawn panicked".to_owned()));
         let run_res = if p_res.is_ok() && s_res.is_ok() {
-            ensure_oci_image_present(engine, image_ref, env_vars, on_progress).and_then(|_| {
+            image.and_then(|cached| {
+                if !cached {
+                    ensure_oci_image_present(engine, image_ref, env_vars, on_progress)?;
+                }
                 on_progress(&format!(
                     "[boot 3/5] Launching container `{container_name}`..."
                 ));
-                launch_detached_container_with_stale_retry(prog, argv, container_name)
+                launch_detached_container(prog, argv, layout)
             })
         } else {
             Err("skipped container launch after host daemon failure".to_owned())
@@ -1298,19 +1383,18 @@ fn start_daemons_and_launch_container(
             engine: engine.as_str().to_owned(),
         });
     }
-    cleanup_partial_daemons(
-        paths,
-        layout,
-        udid,
-        &p_res,
-        &g_res,
-        &s_res,
-        engine,
-        container_name,
-    );
+    if run_res.as_ref().is_ok_and(|out| out.status.success()) {
+        remove_container_best_effort(prog, container_name);
+    }
+    cleanup_partial_daemons(paths, layout, udid, &p_res, &g_res, &s_res, socket_dir);
     p_res.and(g_res).and(s_res)?;
     let out = run_res?;
     let stderr = String::from_utf8_lossy(&out.stderr);
+    if is_container_name_conflict_stderr(&stderr) {
+        return Err(format!(
+            "container name conflict, left existing container untouched: {stderr}"
+        ));
+    }
     Err(format!("`{prog} run` failed: {stderr}"))
 }
 
@@ -1350,7 +1434,7 @@ fn start_power_daemon(
         Duration::from_secs(5),
         "power.sock",
     ) {
-        terminate_pid_if_owned(pid);
+        drop(child.kill());
         drop(child.wait());
         return Err(err);
     }
@@ -2067,7 +2151,7 @@ fn ready_gpud_pid(mut child: Child, socket: &Path, log: &Path) -> Result<u32, St
     const START_TIMEOUT: Duration = Duration::from_secs(15);
     let pid = child.id();
     if let Err(err) = wait_for_gpud_ready(&mut child, socket, log, START_TIMEOUT) {
-        terminate_pid_if_owned(pid);
+        drop(child.kill());
         drop(child.wait());
         return Err(err);
     }
@@ -2517,7 +2601,7 @@ fn start_serve_daemon(
         &serve_log_path,
         Duration::from_secs(10),
     ) {
-        terminate_pid_if_owned(pid);
+        drop(child.kill());
         drop(child.wait());
         return Err(err);
     }
@@ -2626,7 +2710,7 @@ fn wait_launched_container_and_record(
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
     on_progress: &mut dyn FnMut(&str),
-) -> Result<SessionRecord, String> {
+) -> Result<(SessionRecord, BootWatch), String> {
     let timeout_secs = env_vars
         .get("XSIM_BOOT_TIMEOUT_SECS")
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -2652,6 +2736,7 @@ fn wait_launched_container_and_record(
         session_dir: layout.session_dir.clone(),
     };
     save_session_record(paths, &temp_rec)?;
+    let watch = BootWatch::start(paths, &temp_rec)?;
     on_progress("[boot 4/5] Waiting for guest launchd_sim and first SpringBoard frame...");
     wait_for_boot_ready_since_with_progress(
         &temp_rec,
@@ -2659,7 +2744,7 @@ fn wait_launched_container_and_record(
         Duration::from_secs(timeout_secs),
         on_progress,
     )?;
-    Ok(temp_rec)
+    Ok((temp_rec, watch))
 }
 
 /// Poll `serve.sock` `/health` until the simulator emits at least one frame and connects Indigo input.
@@ -2690,7 +2775,15 @@ fn wait_for_boot_ready_since_with_progress(
     let mut reported_phases = 0_u8;
     let mut last_liveness_check = Instant::now();
     loop {
-        if let Some(health) = probe_serve_health(&serve_sock)
+        // A zero timeout requests one probe without retries.
+        let budget = if timeout.is_zero() {
+            HTTP_TIMEOUT
+        } else {
+            HTTP_TIMEOUT.min(timeout.saturating_sub(start.elapsed()))
+        };
+        if !budget.is_zero()
+            && let Ok(body) = timed_get(serve_sock.clone(), "/health", budget)
+            && let Ok(health) = serde_json::from_slice::<ServeHealth>(&body)
             && health.ok
             && health.frames_received >= 1
             && health.input_connected
@@ -2700,9 +2793,15 @@ fn wait_for_boot_ready_since_with_progress(
             return Ok(());
         }
         let now = Instant::now();
+        if now.duration_since(start) >= timeout {
+            break;
+        }
         if now.duration_since(last_liveness_check) >= Duration::from_secs(1) {
             last_liveness_check = now;
             report_guest_boot_phase(&phases_path, &mut reported_phases, on_progress);
+            if fast_serve_alive(record) == Some(false) {
+                return Err("xsim-serve exited before simulator readiness".to_owned());
+            }
             let alive = fast_proc_alive(record)
                 .unwrap_or_else(|| container_is_running(&record.engine, &record.container_name));
             if !alive {
@@ -2713,10 +2812,7 @@ fn wait_for_boot_ready_since_with_progress(
                 ));
             }
         }
-        if now.duration_since(start) >= timeout {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50).min(timeout.saturating_sub(start.elapsed())));
     }
     Err(format!(
         "timed out after {}s waiting for simulator readiness",
@@ -2949,31 +3045,37 @@ pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), 
     let serve_sock = record.socket_dir.join("serve.sock");
     if serve_sock.exists() {
         shutdown_http_best_effort(&serve_sock);
-        thread::sleep(Duration::from_millis(50));
     }
 
-    for pid in [record.serve_pid, record.gpud_pid, record.power_pid]
+    let serve_pid = record
+        .serve_pid
+        .filter(|_| fast_serve_alive(record) != Some(false));
+    for pid in [serve_pid, record.gpud_pid, record.power_pid]
         .into_iter()
         .flatten()
     {
         terminate_pid_if_owned(pid);
     }
     release_shared_gpud_for_session(&paths.state_dir, &record.session_dir, &record.udid);
-    for sock_name in SOCK_FILES {
-        drop(fs::remove_file(record.socket_dir.join(sock_name)));
-    }
-    drop(fs::remove_dir_all(record.socket_dir.join("etc")));
-    drop(fs::remove_dir_all(docker_etc_fallback_dir(&record.udid)));
-    drop(fs::remove_dir(&record.socket_dir));
-    drop(fs::remove_file(record.session_dir.join("spawn-env.json")));
+    clean_session_files(&record.socket_dir, &record.session_dir, &record.udid);
+    let supervisor = FleetSupervisor::new(&paths.state_dir, HostAdmissionPolicy::default());
+    let release = supervisor.release_session_lease(&record.udid, LeaseOwnerKind::Simctl);
     let session_json = device_layout(paths, &record.udid).session_json;
     if session_json.is_file() {
         fs::remove_file(&session_json)
             .map_err(|e| format!("remove `{}` failed: {e}", session_json.display()))?;
     }
-    let supervisor = FleetSupervisor::new(&paths.state_dir, HostAdmissionPolicy::default());
-    drop(supervisor.release_session_lease(&record.udid, LeaseOwnerKind::Simctl));
-    Ok(())
+    release.map(drop)
+}
+
+fn clean_session_files(socket_dir: &Path, session_dir: &Path, udid: &str) {
+    for sock_name in SOCK_FILES {
+        drop(fs::remove_file(socket_dir.join(sock_name)));
+    }
+    drop(fs::remove_dir_all(socket_dir.join("etc")));
+    drop(fs::remove_dir_all(docker_etc_fallback_dir(udid)));
+    drop(fs::remove_dir(socket_dir));
+    drop(fs::remove_file(session_dir.join("spawn-env.json")));
 }
 
 /// Capture live PNG framebuffer from `serve.sock` (`"-"` returns raw PNG bytes for stdout).
@@ -4140,6 +4242,9 @@ fn terminate_pid_if_owned(pid: u32) {
     if pid == process::id() {
         return;
     }
+    let Some(start) = read_proc_starttime(pid) else {
+        return;
+    };
     let proc_cmd = PathBuf::from(format!("/proc/{pid}/cmdline"));
     let Ok(raw) = fs::read(&proc_cmd) else {
         return;
@@ -4155,12 +4260,12 @@ fn terminate_pid_if_owned(pid: u32) {
     }
     run_status_best_effort(Command::new("kill").args(["-TERM", &pid.to_string()]));
     for _ in 0..50 {
-        if !proc_cmd.exists() {
+        if read_proc_starttime(pid) != Some(start) {
             return;
         }
         thread::sleep(Duration::from_millis(20));
     }
-    if proc_cmd.exists() {
+    if read_proc_starttime(pid) == Some(start) {
         run_status_best_effort(Command::new("kill").args(["-KILL", &pid.to_string()]));
     }
 }
@@ -5143,6 +5248,7 @@ mod tests {
         let fail_err = crate::preset::boot(&ctx, &runtime, &device, false).unwrap_err();
         assert!(fail_err.contains("iokit-power-bridge"), "{fail_err}");
         assert_eq!(sup.list_leases().unwrap().len(), 0);
+        assert!(!resolve_socket_dir(&paths, &ctx.env_vars, udid).exists());
 
         // Detached handoff + shutdown_device cleanly acquires and clears Simctl lease.
         let g2 = sup

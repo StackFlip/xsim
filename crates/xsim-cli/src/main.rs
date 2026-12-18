@@ -41,6 +41,12 @@ fn main() -> process::ExitCode {
 }
 
 fn run(args: &[String], env_vars: &BTreeMap<String, String>, stdin: impl Read) -> CliOutcome {
+    if let [internal, watch, udid, pid, ticks] = args
+        && internal == "internal"
+        && watch == "watch-boot"
+    {
+        return run_boot_watch(env_vars, udid, pid, ticks, stdin);
+    }
     let invocation = match CliInvocation::parse(args, env_vars) {
         Ok(invocation) => invocation,
         Err(outcome) => return outcome,
@@ -58,6 +64,33 @@ fn run(args: &[String], env_vars: &BTreeMap<String, String>, stdin: impl Read) -
             exit_code: 1,
             stdout: String::new(),
             stderr: format!("simctl stdin error: {err}\n"),
+        },
+    }
+}
+
+fn run_boot_watch(
+    env: &BTreeMap<String, String>,
+    udid: &str,
+    pid: &str,
+    ticks: &str,
+    stdin: impl Read,
+) -> CliOutcome {
+    let watch = || {
+        let paths = xsim_core::env::XsimPaths::from_env_map(env).map_err(|e| e.to_string())?;
+        let pid = pid.parse().map_err(|_| "invalid serve PID")?;
+        let ticks = ticks.parse().map_err(|_| "invalid serve start time")?;
+        xsim_simctl::session::watch_boot(&paths, udid, pid, ticks, stdin)
+    };
+    match watch() {
+        Ok(()) => CliOutcome {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        },
+        Err(err) => CliOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("boot watch: {err}\n"),
         },
     }
 }

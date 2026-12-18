@@ -159,7 +159,11 @@ With `bootstatus <device> -b`, the status clock starts before launch. The initia
 boot keeps its standalone budget (180 s by default) unless a valid explicit
 `XSIM_BOOTSTATUS_TIMEOUT_SECS` overrides it. The Lavapipe benchmark sets
 the status budget to 240 s if unset or invalid and allows the subprocess
-another 60 s for diagnostics and exit.
+another 60 s for diagnostics and exit. When `bootstatus -b` launches a new
+session and readiness fails, xsim shuts that session down. Monitoring an
+existing device leaves it running. During readiness a separate process
+watches the caller's pipe and checks the saved display server PID and start
+time before cleaning up an interrupted launch.
 
 In benchmark JSON, `boot_cli_ms` measures the boot command. Both
 `bootstatus_ms` and `home_settle_s` start at boot return. The latter includes
