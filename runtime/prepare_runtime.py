@@ -1991,7 +1991,7 @@ def prepare_runtime(
     sys_ver = plistlib.loads(sys_ver_path.read_bytes())
 
     toolchain = extract_toolchain_from_image(image, engine, out_dir / "toolchain-cache")
-    with ThreadPoolExecutor(max_workers=1) as cache_pool:
+    with ThreadPoolExecutor(max_workers=2) as cache_pool:
         cache_job = None
         if want_build_cache:
             assert resolved_sim_res is not None
@@ -2005,6 +2005,15 @@ def prepare_runtime(
                 force=rebuild_dyld_cache,
                 min_free_gib=min_free_gib,
             )
+        catalog_info = verify_and_install_catalog_v2(catalog_dir, out_dir / "catalog")
+        index_job = cache_pool.submit(
+            build_runtime_indexes,
+            resolved_rr,
+            Path(str(catalog_info["catalog_path"])),
+            out_dir / "ino-index.bin",
+            out_dir / "catalog" / "ro-hash-index.bin",
+            force=reunpack,
+        )
         bridges = _build_bridges(
             runtime_root=resolved_rr,
             sysroot_dir=Path(str(toolchain["sysroot"])),
@@ -2012,20 +2021,13 @@ def prepare_runtime(
             bridges_dir=out_dir / "bridges",
             runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
         )
-        catalog_info = verify_and_install_catalog_v2(catalog_dir, out_dir / "catalog")
-        ino_index_info, ro_hash_info = build_runtime_indexes(
-            resolved_rr,
-            Path(str(catalog_info["catalog_path"])),
-            out_dir / "ino-index.bin",
-            out_dir / "catalog" / "ro-hash-index.bin",
-            force=reunpack,
-        )
         overlay_info = build_overlay(
             runtime_root=resolved_rr,
             sim_system_dir=Path(str(toolchain["sim_system"])),
             bridges_dir=out_dir / "bridges",
             overlay_dir=out_dir / "overlay",
         )
+        ino_index_info, ro_hash_info = index_job.result()
         if cache_job is not None:
             dyld_cache_info = cache_job.result()
         elif dyld_cache_info is not None and dyld_cache_dir is not None:

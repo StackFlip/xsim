@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -275,6 +276,31 @@ def remove_container_force(engine: str, container_name: str) -> None:
         subprocess.run([engine, "rm", "-f", container_name], capture_output=True, timeout=8)
 
 
+def _cleanup_owned_container(engine: str, cidfile: Path) -> None:
+    try:
+        cid = cidfile.read_text().strip()
+    except FileNotFoundError:
+        return
+    cidfile.unlink(missing_ok=True)
+    if len(cid) != 64 or any(ch not in "0123456789abcdef" for ch in cid):
+        return
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        subprocess.run([engine, "stop", "-t", "3", cid], capture_output=True, timeout=8)
+    remove_container_force(engine, cid)
+
+
+def _stop_daemon(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+    if proc.stdout is not None:
+        proc.stdout.close()
+
+
 def _start_gpud_daemon(
     *,
     gpud_bin_path: Path,
@@ -306,41 +332,38 @@ def _start_gpud_daemon(
     if not debug_logs:
         gpud_cmd.append("--quiet")
 
-    gpud_log_fh = gpud_log.open("w", encoding="utf-8")
-    gpud_proc = subprocess.Popen(
-        gpud_cmd,
-        env=gpud_env,
-        stdout=gpud_log_fh,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    with contextlib.ExitStack() as cleanup:
+        gpud_log_fh = cleanup.enter_context(gpud_log.open("w", encoding="utf-8"))
+        gpud_proc = subprocess.Popen(
+            gpud_cmd,
+            env=gpud_env,
+            stdout=gpud_log_fh,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
 
-    deadline = time.monotonic() + 15.0
-    ready_line: str | None = None
-    while time.monotonic() < deadline:
-        rc = gpud_proc.poll()
-        if gpud_log.is_file():
-            for line in gpud_log.read_text(errors="replace").splitlines():
-                if "xsim-gpud ready " in line:
-                    ready_line = line
-                    break
-        if ready_line is not None and gpud_sock.exists():
-            return gpud_proc, gpud_log_fh, ready_line
-        if rc is not None:
-            gpud_log_fh.flush()
-            tail = gpud_log.read_text(errors="replace")[-2000:] if gpud_log.is_file() else ""
-            raise RuntimeError(f"xsim-gpud exited early ({rc}): {tail}")
-        time.sleep(0.02)
+        cleanup.callback(_stop_daemon, gpud_proc)
+        deadline = time.monotonic() + 15.0
+        ready_line: str | None = None
+        while time.monotonic() < deadline:
+            rc = gpud_proc.poll()
+            if gpud_log.is_file():
+                for line in gpud_log.read_text(errors="replace").splitlines():
+                    if "xsim-gpud ready " in line:
+                        ready_line = line
+                        break
+            if rc is None and ready_line is not None and gpud_sock.exists():
+                cleanup.pop_all()
+                return gpud_proc, gpud_log_fh, ready_line
+            if rc is not None:
+                gpud_log_fh.flush()
+                tail = gpud_log.read_text(errors="replace")[-2000:] if gpud_log.is_file() else ""
+                raise RuntimeError(f"xsim-gpud exited early ({rc}): {tail}")
+            time.sleep(0.02)
 
-    gpud_proc.terminate()
-    try:
-        gpud_proc.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        gpud_proc.kill()
-        gpud_proc.wait(timeout=2)
-    gpud_log_fh.flush()
-    tail = gpud_log.read_text(errors="replace")[-2000:] if gpud_log.is_file() else ""
-    raise RuntimeError(f"Timed out waiting for xsim-gpud ready on {gpud_sock}: {tail}")
+        gpud_log_fh.flush()
+        tail = gpud_log.read_text(errors="replace")[-2000:] if gpud_log.is_file() else ""
+        raise RuntimeError(f"Timed out waiting for xsim-gpud ready on {gpud_sock}: {tail}")
 
 
 def run_boot_session(
@@ -380,7 +403,7 @@ def run_boot_session(
     socket_dir.mkdir(parents=True, exist_ok=True)
 
     container_name = f"xsim-{session_id}"
-    remove_container_force(engine, container_name)
+    cidfile = out_dir / f".cid-{uuid.uuid4().hex}"
 
     manifest = json.loads((prepared_dir / "prepared-manifest.json").read_text())
     power_bridge_bin = ensure_iokit_power_bridge_binary(manifest, out_dir)
@@ -404,42 +427,42 @@ def run_boot_session(
         text=True,
     )
 
-    power_deadline = time.monotonic() + 5.0
-    while not power_sock.exists():
-        rc = power_proc.poll()
-        if rc is not None:
-            out = power_proc.stdout.read() if power_proc.stdout else ""
-            raise RuntimeError(f"iokit-power-bridge exited early ({rc}): {out}")
-        if time.monotonic() >= power_deadline:
-            power_proc.terminate()
-            power_proc.wait(timeout=2)
-            out = power_proc.stdout.read() if power_proc.stdout else ""
-            raise RuntimeError(f"Timed out waiting for {power_sock}: {out}")
-        time.sleep(0.02)
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(power_sock.unlink, missing_ok=True)
+        cleanup.callback(_stop_daemon, power_proc)
+        power_deadline = time.monotonic() + 5.0
+        while not power_sock.exists():
+            rc = power_proc.poll()
+            if rc is not None:
+                out = power_proc.stdout.read() if power_proc.stdout else ""
+                raise RuntimeError(f"iokit-power-bridge exited early ({rc}): {out}")
+            if time.monotonic() >= power_deadline:
+                raise RuntimeError(f"Timed out waiting for {power_sock}")
+            time.sleep(0.02)
 
-    def _on_home_ready(_frame: object) -> None:
-        home_marker.write_text("1\n")
+        def _on_home_ready(_frame: object) -> None:
+            home_marker.write_text("1\n")
 
-    receiver = FrameReceiverServer(
-        display_socket=socket_dir / "display.sock",
-        input_socket=socket_dir / "input.sock",
-        output_dir=out_dir,
-        on_home_ready=_on_home_ready,
-    )
-    receiver.start()
+        receiver = FrameReceiverServer(
+            display_socket=socket_dir / "display.sock",
+            input_socket=socket_dir / "input.sock",
+            output_dir=out_dir,
+            on_home_ready=_on_home_ready,
+        )
+        receiver.start()
+        cleanup.callback(receiver.stop)
 
-    container_logs = ""
-    standby_result: dict[str, object] | None = None
-    home_frame = None
-    settled_frame = None
-    settled_png: Path | None = None
-    boot_elapsed_ms: float | None = None
-    gpud_sock = socket_dir / "gpud.sock"
-    gpud_proc: subprocess.Popen[str] | None = None
-    gpud_log_fh: IO[str] | None = None
-    gpu_info: dict[str, object] = {"mode": "software_ca"}
+        container_logs = ""
+        standby_result: dict[str, object] | None = None
+        home_frame = None
+        settled_frame = None
+        settled_png: Path | None = None
+        boot_elapsed_ms: float | None = None
+        gpud_sock = socket_dir / "gpud.sock"
+        gpud_proc: subprocess.Popen[str] | None = None
+        gpud_log_fh: IO[str] | None = None
+        gpu_info: dict[str, object] = {"mode": "software_ca"}
 
-    try:
         if metal_enabled:
             gpud_bin_path = resolve_gpud_binary(gpud_bin)
             gpud_log = out_dir / "xsim-gpud.log"
@@ -453,6 +476,9 @@ def run_boot_session(
                 vk_icd=vk_icd,
                 debug_logs=debug_logs,
             )
+            cleanup.callback(gpud_sock.unlink, missing_ok=True)
+            cleanup.callback(gpud_log_fh.close)
+            cleanup.callback(_stop_daemon, gpud_proc)
             gpu_info = {
                 "mode": "vulkan",
                 "backend": gpu_backend,
@@ -477,6 +503,8 @@ def run_boot_session(
             metal_enabled=metal_enabled,
             metal_target_prog=metal_target_prog,
         )
+        run_argv[2:2] = ["--cidfile", str(cidfile)]
+        cleanup.callback(_cleanup_owned_container, engine, cidfile)
         t_boot0 = time.monotonic()
         receiver.reset_boot_clock()
         subprocess.run(run_argv, check=True, stdout=subprocess.DEVNULL, timeout=boot_timeout)
@@ -485,7 +513,7 @@ def run_boot_session(
         # Wait for Home Screen frame while also watching for early container exit.
         deadline = t_boot0 + boot_timeout
         while time.monotonic() < deadline:
-            home_frame = receiver.wait_for_home_frame(timeout=0.5)
+            home_frame = receiver.wait_for_home_frame(timeout=min(0.5, max(0.0, deadline - time.monotonic())))
             if home_frame is not None:
                 boot_elapsed_ms = round((time.monotonic() - t_boot0) * 1000.0, 2)
                 break
@@ -516,8 +544,8 @@ def run_boot_session(
             settled_frame = receiver.latest_frame()
 
         if test_standby:
-            receiver.wait_for_input_client(timeout=15.0)
-            time.sleep(0.5)
+            if not receiver.wait_for_input_client(timeout=15.0):
+                raise TimeoutError("No input client before standby")
             subprocess.run([engine, "pause", container_name], check=True, stdout=subprocess.DEVNULL, timeout=8)
             time.sleep(2.0)
 
@@ -548,32 +576,6 @@ def run_boot_session(
             }
 
         container_logs = _container_logs(engine, container_name, out_dir)
-    finally:
-        # Ask in-container supervisor to `darling shutdown`, then force-remove container.
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            subprocess.run([engine, "stop", "-t", "3", container_name], capture_output=True, timeout=8)
-        remove_container_force(engine, container_name)
-        receiver.stop()
-        if gpud_proc is not None and gpud_proc.poll() is None:
-            gpud_proc.terminate()
-            try:
-                gpud_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                gpud_proc.kill()
-                gpud_proc.wait(timeout=2)
-        if gpud_log_fh is not None:
-            gpud_log_fh.close()
-        gpud_sock.unlink(missing_ok=True)
-        if power_proc.poll() is None:
-            power_proc.terminate()
-            try:
-                power_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                power_proc.kill()
-                power_proc.wait(timeout=2)
-        if power_proc.stdout is not None:
-            power_proc.stdout.close()
-        power_sock.unlink(missing_ok=True)
 
     phases_path = session_dir / "boot-phases.json"
     boot_phases = json.loads(phases_path.read_text()) if phases_path.is_file() else {}

@@ -1275,18 +1275,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[xsim-boot] warning: {tz_warning}", file=sys.stderr, flush=True)
 
     guest_ksm = _readiness.enable_guest_ksm_if_requested()
-    mdns_proc: subprocess.Popen[bytes] | None = None
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        mdns_fut = pool.submit(start_mdns_bridge, socket_dir, logs_dir)
-        acct_fut = pool.submit(ensure_prefix_accounts, prefix)
-        data_fut = pool.submit(ensure_device_data, data_dir)
+
+    def prepare_prefix() -> list[str]:
         # Initialize DPREFIX before touching prefix timezone directories.
-        accounts_updated = acct_fut.result()
+        accounts_updated = ensure_prefix_accounts(prefix)
         try:
             stage_timezone(prefix, host_tz)
         except OSError as exc:
             print(f"[xsim-boot] warning: staging timezone {host_tz!r} failed: {exc}", file=sys.stderr, flush=True)
-        data_fut.result()
+        return accounts_updated
+
+    mdns_proc: subprocess.Popen[bytes] | None = None
+    with contextlib.ExitStack() as cleanup, concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+
+        def start_mdns() -> subprocess.Popen[bytes] | None:
+            proc = start_mdns_bridge(socket_dir, logs_dir)
+            cleanup.callback(_stop_mdns, proc)
+            return proc
+
+        mdns_fut = pool.submit(start_mdns)
+        acct_fut = pool.submit(prepare_prefix)
+        data_fut = pool.submit(ensure_device_data, data_dir)
         migration_plist = data_dir / "Library/Preferences/com.apple.migration.plist"
         device_unmigrated = not migration_plist.is_file()
         staged = stage_boot_configurations(
@@ -1303,6 +1312,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             device_unmigrated=device_unmigrated,
             host_tz=host_tz,
         )
+        data_fut.result()
         device_owned_stamp = data_dir / ".xsim-owned"
         if not device_owned_stamp.exists():
             if os.geteuid() == 0:
@@ -1322,7 +1332,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             host_home_dir,
         ):
             _ensure_owned_uid_gid(owned_root, target_uid, target_gid)
+        accounts_updated = acct_fut.result()
         mdns_proc = mdns_fut.result()
+        cleanup.pop_all()
     phases["prepare_stage_ms"] = elapsed()
 
     try:
@@ -1461,8 +1473,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
             if guest_ksm is not None:
                 payload["guest_ksm"] = guest_ksm
-            phases_file.write_text(json.dumps(payload, indent=2) + "\n")
-            os.chmod(phases_file, 0o644)
+            staging = phases_file.with_suffix(".tmp")
+            staging.write_text(json.dumps(payload, indent=2) + "\n")
+            os.chmod(staging, 0o644)
+            staging.replace(phases_file)
 
         write_boot_phases()
 
@@ -1488,7 +1502,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     phases["deferred_done_ms"] = elapsed()
                     write_boot_phases()
                     _sync_dserver_log(prefix, session_dir)
-                while not wait(0.5):
+                while not wait(MAX_POLL_TIMEOUT_S):
                     pass
             with contextlib.suppress(subprocess.TimeoutExpired):
                 run_darling(prefix, "shutdown", check=False, timeout=1.8)

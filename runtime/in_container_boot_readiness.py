@@ -116,12 +116,7 @@ def _sample_shm_ratios(
     cache: ShmCache | None = None,
 ) -> Ratios | None:
     """Return nonblack fraction, colorful fraction and color count."""
-    if not shm_path.is_file():
-        return None
     with contextlib.suppress(OSError, ValueError, struct.error):
-        file_size = shm_path.stat().st_size
-        if file_size < 64:
-            return None
         with shm_path.open("rb") as fh:
             hdr = fh.read(64)
             if len(hdr) != 64:
@@ -149,7 +144,7 @@ def _sample_shm_ratios(
                 if cached is not None and cached[0] == seq:
                     return cached[1]
             slot_off = 64 + slot * slot_cap
-            if slot_off + payload_len > file_size:
+            if slot_off + payload_len > os.fstat(fh.fileno()).st_size:
                 return None
             result = _sample_rows(fh, slot_off, w, h, bpr, pix_fmt == 0x42475241)
             if result is None:
@@ -284,11 +279,18 @@ def _wait_for_home(
     while not wait(delay):
         delay = 0.05
         exists = marker.is_file()
-        if "first_frame_ms" not in phases and sample_ratios(shm, cache) is not None:
+        # Use the same ring sequence for all decisions in this poll. Once wallpaper
+        # is visible, only the marker and migration deadline remain relevant.
+        ratios = sample_ratios(shm, cache) if wallpaper is None else None
+
+        def current_frame(_path: Path, _cache: ShmCache | None, frame: Ratios | None = ratios) -> Ratios | None:
+            return frame
+
+        if "first_frame_ms" not in phases and ratios is not None:
             mark_phase("first_frame_ms")
         now = time.monotonic()
         if home is None:
-            if exists or has_home_ui(shm, cache, sample_ratios):
+            if exists or has_home_ui(shm, cache, current_frame):
                 home = now
                 mark_phase("home_ui_seen_ms")
             elif now >= deadline and "home_wait_timeout_ms" not in phases:
@@ -299,7 +301,7 @@ def _wait_for_home(
             and home is not None
             and profile != "fast"
             and wallpaper is None
-            and has_full_wallpaper(shm, cache, sample_ratios)
+            and has_full_wallpaper(shm, cache, current_frame)
         ):
             wallpaper = now
             mark_phase("wallpaper_seen_ms")

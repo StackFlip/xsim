@@ -406,6 +406,7 @@ class ParallelPreparationTests(unittest.TestCase):
         extracted = threading.Event()
         started = threading.Event()
         host_done = threading.Event()
+        indexing = threading.Event()
 
         def extract(*args: object) -> dict[str, str]:
             self.assertFalse(started.is_set())
@@ -421,7 +422,13 @@ class ParallelPreparationTests(unittest.TestCase):
                 raise RuntimeError("dyld failed")
             return {"path": "cache"}
 
+        def indexes(*args: object, **kwargs: object) -> tuple[dict, dict]:
+            indexing.set()
+            self.assertTrue(host_done.wait(timeout=5))
+            return {}, {"sha256": "sha"}
+
         def overlay(**kwargs: object) -> dict[str, object]:
+            self.assertTrue(indexing.wait(timeout=5))
             self.assertTrue(started.wait(timeout=5))
             host_done.set()
             return {}
@@ -434,7 +441,7 @@ class ParallelPreparationTests(unittest.TestCase):
             mock.patch.object(prepare_runtime, "build_dyld_sim_shared_cache", side_effect=cache),
             mock.patch.object(prepare_runtime, "_build_bridges", return_value={}),
             mock.patch.object(prepare_runtime, "verify_and_install_catalog_v2", return_value={"catalog_path": "tsv"}),
-            mock.patch.object(prepare_runtime, "build_runtime_indexes", return_value=({}, {"sha256": "sha"})),
+            mock.patch.object(prepare_runtime, "build_runtime_indexes", side_effect=indexes),
             mock.patch.object(prepare_runtime, "build_overlay", side_effect=overlay),
         ):
             prepare = partial(
@@ -447,7 +454,7 @@ class ParallelPreparationTests(unittest.TestCase):
             prepare(build_dyld_cache=True)
             self.assertEqual(json.loads(manifest.read_text())["dyld_cache"], {"path": "cache"})
             manifest.unlink()
-            for event in (started, extracted, host_done):
+            for event in (started, extracted, host_done, indexing):
                 event.clear()
             with self.assertRaisesRegex(RuntimeError, "dyld failed"):
                 prepare(rebuild_dyld_cache=True)
@@ -1157,8 +1164,14 @@ class RuntimeUnitTests(unittest.TestCase):
                 "deferred_jobs": [],
             }
 
+            staged_event = threading.Event()
+
+            def stage(**kwargs: object) -> dict:
+                staged_event.set()
+                return staged
+
             def record_accounts(_prefix: Path) -> list[str]:
-                time.sleep(0.05)
+                self.assertTrue(staged_event.wait(timeout=5))
                 order.append("accounts")
                 return []
 
@@ -1176,7 +1189,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 mock.patch.object(boot, "ensure_device_data"),
                 mock.patch.object(boot, "stage_timezone", side_effect=record_timezone),
                 mock.patch.object(boot, "_ensure_owned_uid_gid"),
-                mock.patch.object(boot, "stage_boot_configurations", return_value=staged),
+                mock.patch.object(boot, "stage_boot_configurations", side_effect=stage),
                 mock.patch.object(boot, "wait_for_host_services_ready", return_value={}),
                 mock.patch.object(boot, "_install_stop_handlers") as handlers,
                 mock.patch.object(boot, "_sync_dserver_log"),
@@ -3549,6 +3562,22 @@ class WatchdogAndTelemetryTests(unittest.TestCase):
             guard.release()
             self.assertFalse(path.exists())
 
+    def test_cleanup_uses_only_the_container_id_from_this_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(subprocess, "run") as command:
+            cidfile = Path(tmp) / "container.id"
+            boot_session._cleanup_owned_container("podman", cidfile)
+            cidfile.write_text("unrelated-name")
+            boot_session._cleanup_owned_container("podman", cidfile)
+            command.assert_not_called()
+            cid = "a" * 64
+            cidfile.write_text(cid + "\n")
+            boot_session._cleanup_owned_container("podman", cidfile)
+            self.assertEqual(
+                [c.args[0] for c in command.call_args_list],
+                [["podman", "stop", "-t", "3", cid], ["podman", "rm", "-f", cid]],
+            )
+            self.assertFalse(cidfile.exists())
+
     def test_container_watch_checks_process_identity_and_freeze_before_inspect(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             freeze = Path(tmp) / "cgroup.freeze"
@@ -4098,6 +4127,18 @@ class DeviceProfileTests(unittest.TestCase):
                     [str(width), str(height), str(scale)],
                 )
                 self.assertEqual(manifest["coresim"]["device_type_name"], "iPhone 17e")
+
+
+class HomeSamplingTests(unittest.TestCase):
+    def test_each_poll_observes_one_consistent_frame(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sample = mock.Mock(return_value=(0.9, 0.8, 100))
+            stopped = mock.Mock(side_effect=[False, True])
+            in_container_boot_readiness._wait_for_home(
+                stopped, {}, lambda: None, 0, root / "marker", root / "frame", "full", None, sample_ratios=sample
+            )
+            sample.assert_called_once()
 
 
 if __name__ == "__main__":
