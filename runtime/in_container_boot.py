@@ -986,6 +986,7 @@ def build_host_services_spec(
     frame_trace: bool = False,
     disable_shm_ring: bool = False,
     iosurface_diag: bool = False,
+    boot_pace_marker: str | None = None,
 ) -> list[HostService]:
     display_bin = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
     socket_darwin = darwin_path(CONTAINER_SOCKET_MOUNT)
@@ -1001,6 +1002,12 @@ def build_host_services_spec(
         f"{darwin_path(CONTAINER_PREPARED_MOUNT)}/bridges/indigo-input-bridge"
         if prepared_indigo.is_file()
         else f"{display_bin}/indigo-input-bridge"
+    )
+    prepared_sfb = Path(CONTAINER_PREPARED_MOUNT) / "bridges" / "sfb-listener"
+    sfb_bin = (
+        f"{darwin_path(CONTAINER_PREPARED_MOUNT)}/bridges/sfb-listener"
+        if prepared_sfb.is_file()
+        else f"{display_bin}/sfb-listener"
     )
     host_base_env = [
         "XSIM_HOST_BOOTSTRAP_CONTEXT=inherited",
@@ -1044,11 +1051,12 @@ def build_host_services_spec(
                     if metal_socket_container
                     else []
                 ),
+                *([f"XSIM_BOOT_PACE_MARKER={boot_pace_marker}"] if boot_pace_marker else []),
                 *trace_env,
                 inserts("XsimLog", "XsimWeakMap", "XsimFence", "XsimUlock"),
             ],
             [
-                f"{display_bin}/sfb-listener",
+                sfb_bin,
                 "com.apple.CoreSimulator.SimFramebufferServer",
                 f"{socket_darwin}/display.sock",
                 "--runtime",
@@ -1131,6 +1139,8 @@ def _wait_for_home(
     profile: str,
     migration: Path | None,
     on_first_frame: Callable[[], None] | None = None,
+    pace_marker: Path | None = None,
+    ls_data_dir: Path | None = None,
 ) -> bool:
     return _readiness._wait_for_home(
         wait,
@@ -1145,6 +1155,8 @@ def _wait_for_home(
         sample_ratios=_sample_shm_ratios,
         has_home_ui=_shm_has_home_ui,
         has_full_wallpaper=_shm_has_full_wallpaper,
+        pace_marker=pace_marker,
+        ls_data_dir=ls_data_dir,
     )
 
 
@@ -1287,6 +1299,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         cleanup.pop_all()
     phases["prepare_stage_ms"] = elapsed()
 
+    pace_marker = session_dir / ".boot-splash-pace"
+    if device_unmigrated and args.boot_profile == "full":
+        pace_marker.write_text("1\n")
+        os.chmod(pace_marker, 0o644)
+        pace_marker_darwin: str | None = f"{staged['session_darwin']}/.boot-splash-pace"
+    else:
+        pace_marker.unlink(missing_ok=True)
+        pace_marker_darwin = None
+
     try:
         t_srv = time.monotonic()
         phases["services_start_ms"] = elapsed()
@@ -1313,6 +1334,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             frame_trace=os.environ.get("XSIM_FRAME_TRACE") == "1",
             disable_shm_ring=os.environ.get("XSIM_DISABLE_SHM_RING") == "1",
             iosurface_diag=os.environ.get("XSIM_IOSURFACE_DIAG") == "1",
+            boot_pace_marker=pace_marker_darwin,
         )
         stage_host_jobs(session_dir / "config/host-jobs", logs_darwin, services)
         batch_script = build_host_and_parent_batch_script(
@@ -1416,6 +1438,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 socket_dir / "frames.shm",
                 args.boot_profile,
                 migration_plist if device_unmigrated else None,
+                pace_marker=pace_marker if pace_marker_darwin is not None else None,
+                ls_data_dir=data_dir if pace_marker_darwin is not None else None,
             ):
                 if device_unmigrated:
                     stores = _readiness.launch_services_store_times(data_dir, start_unix_ns, phases["home_ready_ms"])
@@ -1441,6 +1465,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 run_darling(prefix, "shutdown", check=False, timeout=1.8)
         return 0
     finally:
+        pace_marker.unlink(missing_ok=True)
         _stop_mdns(mdns_proc)
         _sync_dserver_log(prefix, session_dir)
 

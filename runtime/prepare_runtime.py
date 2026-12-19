@@ -1386,6 +1386,114 @@ def compile_indigo_input_bridge(
     }
 
 
+def compile_sfb_listener_bridge(
+    output_path: Path,
+    sysroot_dir: Path,
+) -> dict[str, object]:
+    """Compile host Mach-O `sfb-listener` from `adapters/display/sfb_listener.c`."""
+    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
+    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    adapters_display = REPO_ROOT / "adapters" / "display"
+    sources: tuple[Path, ...] = (
+        adapters_display / "sfb_listener.c",
+        adapters_display / "iosurface_export.c",
+        adapters_display / "bootstrap_legacy.c",
+        adapters_display / "bootstrap_host.c",
+    )
+    for src in sources:
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing sfb-listener source: {src}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        work = Path(tmp)
+        staged = work / output_path.name
+        objs: list[str] = []
+        for idx, src in enumerate(sources):
+            obj = work / f"obj-{idx}-{src.stem}.o"
+            subprocess.run(
+                [
+                    clang,
+                    "--target=x86_64-apple-macos11.0",
+                    "-ffreestanding",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fno-stack-protector",
+                    "-fblocks",
+                    "-c",
+                    str(src),
+                    "-o",
+                    str(obj),
+                ],
+                check=True,
+            )
+            objs.append(str(obj))
+        cf_tbd = work / "CoreFoundation.tbd"
+        cf_tbd.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            "targets:         [ x86_64-macos ]\n"
+            "install-name:    '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'\n"
+            "exports:\n"
+            "  - targets:         [ x86_64-macos ]\n"
+            "    symbols:         [ _CFRelease ]\n"
+            "...\n"
+        )
+        iosurf_tbd = work / "XsimIOSurface.tbd"
+        iosurf_tbd.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            "targets:         [ x86_64-macos ]\n"
+            "install-name:    '@rpath/XsimIOSurface.dylib'\n"
+            "exports:\n"
+            "  - targets:         [ x86_64-macos ]\n"
+            "    symbols:\n"
+            "      - _IOSurfaceGetBaseAddress\n"
+            "      - _IOSurfaceGetBytesPerRow\n"
+            "      - _IOSurfaceGetHeight\n"
+            "      - _IOSurfaceGetID\n"
+            "      - _IOSurfaceGetPixelFormat\n"
+            "      - _IOSurfaceGetWidth\n"
+            "      - _IOSurfaceLock\n"
+            "      - _IOSurfaceLookupFromMachPort\n"
+            "      - _IOSurfaceUnlock\n"
+            "...\n"
+        )
+        disp_rpath = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
+        subprocess.run(
+            [
+                lld,
+                "-arch",
+                "x86_64",
+                "-platform_version",
+                "macos",
+                "11.0",
+                "11.0",
+                "-syslibroot",
+                str(sysroot_dir),
+                f"-L{sysroot_dir / 'usr/lib'}",
+                "-lSystem",
+                str(cf_tbd),
+                str(iosurf_tbd),
+                "-rpath",
+                "@executable_path",
+                "-rpath",
+                disp_rpath,
+                "-o",
+                str(staged),
+                *objs,
+            ],
+            check=True,
+        )
+        staged.chmod(0o555)
+        staged.replace(output_path)
+    return {
+        "path": str(output_path),
+        "sha256": sha256_file(output_path),
+    }
+
+
 def compile_fast_fs_bridge(
     output_path: Path,
     runtime_version: str = "26.5",
@@ -1908,6 +2016,9 @@ def _build_bridges(
             ),
             "indigo_input_bridge": pool.submit(
                 compile_indigo_input_bridge, bridges_dir / "indigo-input-bridge", sysroot_dir
+            ),
+            "sfb_listener": pool.submit(
+                compile_sfb_listener_bridge, bridges_dir / "sfb-listener", sysroot_dir
             ),
             "fast_fs_sim": pool.submit(
                 compile_fast_fs_bridge, bridges_dir / "XsimFastFsSim.dylib", runtime_version=runtime_version

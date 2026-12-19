@@ -301,3 +301,61 @@ class HostLaunchTests(unittest.TestCase):
                     services=[("sfb-listener", "org.xsim.sfb", "presentation listener ready", [], ["/bin/sfb"])],
                     timeout=2.0,
                 )
+
+    def test_boot_pace_marker_cleared_when_ls_main_store_appears(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            lsd_dir = data / "var/db/lsd"
+            lsd_dir.mkdir(parents=True)
+            pace = root / ".boot-splash-pace"
+            pace.write_text("1\n")
+            marker = root / "home-ready"
+            shm = root / "frames.shm"
+            migration = root / "com.apple.migration.plist"
+            migration.write_text("1\n")
+            phases: dict[str, float] = {}
+            tick = 0
+            now = [100.0]
+
+            def wait(_delay: float) -> bool:
+                nonlocal tick
+                tick += 1
+                if tick == 2:
+                    # SystemDataOnly store must not clear the pace marker early.
+                    (lsd_dir / "SystemDataOnly-com.apple.LaunchServices-100-v2.csstore").write_bytes(b"x" * 16)
+                    self.assertTrue(pace.is_file())
+                elif tick == 3:
+                    # Empty main store must not clear the pace marker early.
+                    (lsd_dir / "com.apple.LaunchServices-100-v2.csstore").write_bytes(b"")
+                    self.assertTrue(pace.is_file())
+                elif tick == 4:
+                    (lsd_dir / "com.apple.LaunchServices-100-v2.csstore").write_bytes(b"x" * 1024)
+                elif tick == 5:
+                    # Still held during the 3 s post-LS migration wait.
+                    now[0] = 102.0
+                    self.assertTrue(pace.is_file())
+                elif tick == 6:
+                    # Cleared once 3 s have elapsed after LS store.
+                    now[0] = 103.5
+                elif tick == 7:
+                    self.assertFalse(pace.exists())
+                    marker.write_text("1\n")
+                return tick > 8
+
+            with patch.object(readiness.time, "monotonic", side_effect=lambda: now[0]):
+                ok = readiness._wait_for_home(
+                    wait,
+                    phases,
+                    lambda: None,
+                    100.0,
+                    marker,
+                    shm,
+                    "full",
+                    migration,
+                    sample_ratios=lambda _p, _c: (0.01, 0.0, 2),
+                    pace_marker=pace,
+                    ls_data_dir=data,
+                )
+            self.assertTrue(ok)
+            self.assertFalse(pace.exists())

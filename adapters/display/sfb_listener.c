@@ -7,6 +7,7 @@
 #include "iosurface_export.h"
 #include "metal_vulkan_ipc.h"
 #include "protocol.h"
+#include "sfb_boot_pace.h"
 #include <stdint.h>
 
 extern uint32_t mach_task_self_, bootstrap_port;
@@ -586,6 +587,7 @@ int main(int argc, char **argv)
     int frameTrace = ft && ft[0] == '1' && !ft[1];
     if (frameTrace) xsim_display_set_export_trace(1);
     const char *gpudSocket = getenv("XSIM_METAL_VULKAN_SOCKET");
+    const char *bootPaceMarker = getenv("XSIM_BOOT_PACE_MARKER");
     if (argc < 4) {
         printf("Usage: sfb-listener <Mach-service> <Darling-viewer-socket> "
                "--diagnostic|--runtime [--frames N] [--apple-library PATH] "
@@ -656,6 +658,7 @@ int main(int argc, char **argv)
     struct SFBClient clients[SFB_CLIENT_LIMIT] = {0};
     uint32_t nextSwapchainID = 1;
     uint64_t frames = 0;
+    int bootPaceActive = (!flags && bootPaceMarker && bootPaceMarker[0]) ? 1 : 0;
     /* Registered Mach requests can queue while the framework binds its exports. */
     if (apple_lib_path && load_apple(&api, apple_lib_path)) {
         printf("Apple SFB initialization failed: %s\n", apple_lib_path);
@@ -1019,10 +1022,15 @@ int main(int argc, char **argv)
     if (frameTrace && presentations) {
         replyDestroyUs = xsim_us_diff(tAfterSeg, xsim_now_mono_us());
     }
+    if (presentations && bootPaceActive && frames >= 2u) {
+        xsim_boot_pace_wait(bootPaceMarker, &bootPaceActive,
+                            client ? &client->vsync_anchor_ns : 0);
+    }
     if (presentations && client && client->callbackPort && client->swapchainID) {
         uint64_t tCb0 = frameTrace ? xsim_now_mono_us() : 0;
+        long cbRefresh = (bootPaceActive && frames >= 2u) ? XSIM_BOOT_PACE_CENTIHZ : refresh;
         send_present_callback(&api, client, origin.original_sequence,
-                              origin.timestamp, refresh, traceOrigin);
+                              origin.timestamp, cbRefresh, traceOrigin);
         if (frameTrace) cbUs = xsim_us_diff(tCb0, xsim_now_mono_us());
     }
     if (frameTrace && presentations) {

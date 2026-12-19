@@ -173,6 +173,11 @@ group = "display"
 sha256 = "bb3ff19a6660a314daeec6d663001c8910bb5c18f45395142a6a38ff8b63d6cf"
 
 [[files]]
+path = "display/sfb_boot_pace.h"
+group = "display"
+sha256 = "fae78238a95a7b08d220efe9713dbb09d820a60409ebb18a242d4643bb767e20"
+
+[[files]]
 path = "display/sfb_fence_compat.c"
 group = "display"
 sha256 = "54d3469aef301a71ab9d75b1f0c7ef8c1b10d270bf3a3439e47b9cbaee7d9bcb"
@@ -180,7 +185,7 @@ sha256 = "54d3469aef301a71ab9d75b1f0c7ef8c1b10d270bf3a3439e47b9cbaee7d9bcb"
 [[files]]
 path = "display/sfb_listener.c"
 group = "display"
-sha256 = "2d617bed4cd27e2a7df3e4c9b49d624f67e80f70b0a40af86fb840a61ab0d95a"
+sha256 = "83371748424a3e23a6f3d71b447ef6bd5f4f9ae79388ac85794cd5189fe2dab0"
 
 [[files]]
 path = "display/spawn_stdio_sim.c"

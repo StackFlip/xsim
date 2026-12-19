@@ -327,6 +327,65 @@ int main(void) {
             subprocess.run([binary], check=True, timeout=5)
 
     @unittest.skipUnless(shutil.which("clang"), "requires clang")
+    def test_sfb_boot_pace_helper(self) -> None:
+        source = r"""
+#include <assert.h>
+#include <stdint.h>
+
+static unsigned access_calls, sleep_calls, total_sleep_us;
+static unsigned disappear_after;
+
+int access(const char *path, int mode) {
+    (void)path; (void)mode;
+    access_calls++;
+    return (disappear_after > 0 && access_calls >= disappear_after) ? -1 : 0;
+}
+int usleep(unsigned usec) {
+    sleep_calls++;
+    total_sleep_us += usec;
+    return 0;
+}
+
+#define XSIM_SFB_PACE_TEST_ONLY 1
+#include "display/sfb_boot_pace.h"
+
+int main(void) {
+    int active = 1;
+    uint64_t anchor = 999999ULL;
+    /* Inactive or missing marker must do nothing */
+    int inactive = 0;
+    xsim_boot_pace_wait("/tmp/m", &inactive, &anchor);
+    assert(access_calls == 0 && sleep_calls == 0 && anchor == 999999ULL);
+
+    /* Marker stays present: sleeps full 200ms in 25ms slices, stays active */
+    disappear_after = 0;
+    xsim_boot_pace_wait("/tmp/m", &active, &anchor);
+    assert(active == 1 && sleep_calls == 8 && total_sleep_us == 200000 && anchor == 999999ULL);
+
+    /* Marker disappears mid-wait (on 3rd access): wakes early, clears active & anchor */
+    access_calls = sleep_calls = total_sleep_us = 0;
+    disappear_after = 3;
+    xsim_boot_pace_wait("/tmp/m", &active, &anchor);
+    assert(active == 0 && sleep_calls == 2 && total_sleep_us == 50000 && anchor == 0ULL);
+
+    /* Once deactivated, subsequent calls do zero syscalls */
+    access_calls = sleep_calls = 0;
+    xsim_boot_pace_wait("/tmp/m", &active, &anchor);
+    assert(access_calls == 0 && sleep_calls == 0);
+    return 0;
+}
+"""
+        with TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "pace_test"
+            subprocess.run(
+                ["clang", "-I", ADAPTERS, "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", binary],
+                input=source,
+                text=True,
+                check=True,
+            )
+            subprocess.run([binary], check=True, timeout=5)
+
+    @unittest.skipUnless(shutil.which("clang"), "requires clang")
     def test_realpath_fast_and_fallbacks(self) -> None:
         source = r"""
 #include <assert.h>

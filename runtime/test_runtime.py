@@ -344,6 +344,7 @@ class ParallelPreparationTests(unittest.TestCase):
             "xcuitest",
             "net_proxy",
             "indigo_input",
+            "sfb_listener",
             "fast_fs",
         ):
             self.enterContext(mock.patch.object(prepare_runtime, f"compile_{name}_bridge", return_value={}))
@@ -359,6 +360,7 @@ class ParallelPreparationTests(unittest.TestCase):
             "xcuitest_bridge",
             "net_proxy_sim",
             "indigo_input_bridge",
+            "sfb_listener",
             "fast_fs_sim",
         ]
         self.assertEqual(list(self.build_bridges()), keys)

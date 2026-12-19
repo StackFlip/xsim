@@ -379,6 +379,22 @@ def launch_services_store_times(data: Path, start_ns: int, home_ms: float) -> di
     return result
 
 
+def _ls_main_store_present(data: Path) -> bool:
+    """Return True once the non-empty main LaunchServices store file exists."""
+    pattern = re.compile(r"com\.apple\.LaunchServices-[0-9]+-v[0-9]+\.csstore")
+    with contextlib.suppress(OSError), os.scandir(data / "var/db/lsd") as entries:
+        for entry in entries:
+            if not pattern.fullmatch(entry.name):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_size > 0:
+                return True
+    return False
+
+
 def _wait_for_home(
     wait: Callable[[float], bool],
     phases: dict[str, float],
@@ -393,6 +409,8 @@ def _wait_for_home(
     sample_ratios: Sampler | None = None,
     has_home_ui: Callable[[Path, ShmCache, Sampler], bool] = _shm_has_home_ui,
     has_full_wallpaper: Callable[[Path, ShmCache, Sampler], bool] = _shm_has_full_wallpaper,
+    pace_marker: Path | None = None,
+    ls_data_dir: Path | None = None,
 ) -> bool:
     if sample_ratios is None:
         sample_ratios = _sample_shm_ratios
@@ -402,6 +420,8 @@ def _wait_for_home(
         write()
 
     if marker.is_file():
+        if pace_marker is not None:
+            pace_marker.unlink(missing_ok=True)
         if sample_ratios(shm, None) is not None:
             mark_phase("first_frame_ms")
         if on_first_frame:
@@ -415,11 +435,25 @@ def _wait_for_home(
     deadline = time.monotonic() + diag_s
     delay = 0.0
     widgets_started = False
+    pace_active = pace_marker is not None
+    ls_seen_at: float | None = None
     while not wait(delay):
         migration_ready = migration is None or migration.is_file()
         if migration is not None and migration_ready and "migration_seen_ms" not in phases:
             mark_phase("migration_seen_ms")
         exists = marker.is_file()
+        if pace_active and pace_marker is not None:
+            now_pace = time.monotonic()
+            if ls_seen_at is None and ls_data_dir is not None and _ls_main_store_present(ls_data_dir):
+                ls_seen_at = now_pace
+            if (
+                exists
+                or home is not None
+                or (now_pace - start) >= 60.0
+                or (ls_seen_at is not None and (now_pace - ls_seen_at) >= 3.0)
+            ):
+                pace_marker.unlink(missing_ok=True)
+                pace_active = False
         # Keep the diagnostic deadline active even while waiting for migration.
         scan = wallpaper is None and (migration_ready or "first_frame_ms" not in phases or exists)
         ratios = sample_ratios(shm, cache) if scan else None
