@@ -47,13 +47,13 @@ int main(void) {
     xsim_background_priority(env, "/bin/navd");
     assert(calls == 2);
     uint32_t port = 0;
-    assert(!xsim_retry_lookup(lookup, 1, "test", &port));
+    assert(!xsim_retry_lookup(lookup, 1, "test", &port, 10000000));
     assert(attempts == 3 && elapsed == 6000);
     reply = 5;
-    assert(xsim_retry_lookup(lookup, 1, "test", &port) == 5 && attempts == 4);
+    assert(xsim_retry_lookup(lookup, 1, "test", &port, 10000000) == 5 && attempts == 4);
     reply = 1102;
     elapsed = 0;
-    assert(xsim_retry_lookup(lookup, 1, "test", &port) == 1102);
+    assert(xsim_retry_lookup(lookup, 1, "test", &port, 10000000) == 1102);
     assert(elapsed <= 10000000 && elapsed >= 9900000);
 }
 """

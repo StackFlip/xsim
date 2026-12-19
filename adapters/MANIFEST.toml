@@ -38,14 +38,14 @@ group = "display"
 sha256 = "bdf61630bc39fbf89578a0588a04f83cf6fd051cc6c2d78df1c0f1886001156c"
 
 [[files]]
-path = "display/bootstrap_retry.h"
-group = "display"
-sha256 = "00effd1500543db86051881e3ecaac5f847111d1ba030a2ae6e4f667e47a5e42"
-
-[[files]]
 path = "display/bootstrap_managed_launch.c"
 group = "display"
 sha256 = "e36a3a9dc404ddebb22e34e968e048d5b8856d390259ea42c10f0651f3000fe9"
+
+[[files]]
+path = "display/bootstrap_retry.h"
+group = "display"
+sha256 = "b11d515315f750ecb3e84b24fd18f4606f0ae4c3b424daeb7646ecfb24db4b3d"
 
 [[files]]
 path = "display/ca_software_compat.c"
@@ -140,7 +140,7 @@ sha256 = "60bb9006317703b995eeec11f3aa4ee87561489ad182e55ab0953089bec2df49"
 [[files]]
 path = "display/metal_host_compat.c"
 group = "display"
-sha256 = "a25e3dc62968f35878fb0e1b4464e2ee9f56169dc919b03758a23dd5bb389477"
+sha256 = "5fb24748e675b28f682785cd33ba6aae7adacc8d82ab3743027f53de08d05537"
 
 [[files]]
 path = "display/metal_host_compat.h"
@@ -170,7 +170,7 @@ sha256 = "99e0f07d672b2cf7ff27067eaf3c709ed5843598babdc1b10290ee857660f5ed"
 [[files]]
 path = "display/runtime_host_init.c"
 group = "display"
-sha256 = "4f64c3014be5838cf7e2828c1e09b0f515e1a22492fd874aa50d9289ca698bbc"
+sha256 = "bb3ff19a6660a314daeec6d663001c8910bb5c18f45395142a6a38ff8b63d6cf"
 
 [[files]]
 path = "display/sfb_fence_compat.c"
@@ -220,7 +220,7 @@ sha256 = "da7ce773200f99fb62ecb6899160d25f2dbac1c9a9d83f17fa521a9e7f1c6808"
 [[files]]
 path = "kernel/bootstrap_host_rendezvous.c"
 group = "kernel"
-sha256 = "1efe4237dec9fb3f0e5797ec29df0a3683941251842dacf397fd6beb3d4beaed"
+sha256 = "2448cfe37c26442145c929c047971d6b3de1514e98f3e911fc8339b130e4f37e"
 
 [[files]]
 path = "kernel/bootstrap_numeric_exec.c"

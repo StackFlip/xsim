@@ -209,6 +209,7 @@ class HostLaunchTests(unittest.TestCase):
         for metal in (True, False):
             script = readiness.build_host_and_parent_batch_script(session_darwin="/session", metal=metal)
             self.assertEqual("XSIM_REQUIRE_METAL=1" in script, metal)
+            self.assertIn("XSIM_BOOTSTRAP_FAIL_MARKER=/session/logs/services-failed", script)
             self.assertNotIn("ui-config", script)
 
     def test_stage_host_jobs_sets_keepalive_and_0755_dir(self) -> None:

@@ -18,6 +18,7 @@ extern int proc_pidinfo(int, int, uint64_t, void *, int);
 extern int task_info(uint32_t, int, void *, uint32_t *);
 extern unsigned alarm(unsigned);
 extern int usleep(unsigned);
+extern int access(const char *, int);
 
 struct dl_info { const char *name; void *base; const char *symbol; void *address; };
 extern int dladdr(const void *, struct dl_info *);
@@ -84,6 +85,7 @@ int main(int argc, char **argv)
     alarm(120);
     /* Metal is checked only when staged and is never exported into the child namespace. */
     unsigned service_count = getenv("XSIM_REQUIRE_METAL") ? 5u : 4u;
+    const char *fail_marker = getenv("XSIM_BOOTSTRAP_FAIL_MARKER");
     int failed = 0, registered[4] = {0};
     int changed_euid = 0;
     uint32_t parent = 0, ports[5] = {0};
@@ -117,8 +119,17 @@ int main(int argc, char **argv)
         unsigned delay_us = 2000U;
         for (;;) {
             error = bootstrap_look_up(ports[0], names[i], &ports[i]);
-            result("direct_managed_host_lookup", names[i], error, ports[i]);
-            if (error != 1102 || waited_us >= 60000000ULL) break;
+            int done = (error != 1102 || waited_us >= 60000000ULL);
+            if (waited_us == 0 || done) {
+                result("direct_managed_host_lookup", names[i], error, ports[i]);
+            }
+            if (done) break;
+            if (fail_marker && fail_marker[0] && access(fail_marker, 0) == 0) {
+                printf("bootstrap_fail_marker_seen=%s\n", fail_marker);
+                fflush(0);
+                failed = 1;
+                goto cleanup;
+            }
             if (usleep(delay_us)) { failed = 1; goto cleanup; }
             waited_us += delay_us;
             if (delay_us < 5000U) {

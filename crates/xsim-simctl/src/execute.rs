@@ -1232,7 +1232,7 @@ fn wait_for_deferred_jobs(
         });
         if let DeferredJobsStatus::Failed(rc) = status {
             return Err(format!(
-                "prewarm deferred jobs failed with deferred_rc={rc}"
+                "prewarm deferred or chronod jobs failed with rc={rc}"
             ));
         }
         if Instant::now() >= next_alive_check {
@@ -3905,7 +3905,7 @@ mod prewarm_settle_tests {
         .unwrap();
         let wait = |timeout| wait_for_deferred_jobs(&phases, &record, timeout).unwrap_err();
         fs::write(&phases, r#"{"phases_ms":{"deferred_rc":7}}"#).unwrap();
-        assert!(wait(Duration::from_secs(1)).contains("deferred_rc=7"));
+        assert!(wait(Duration::from_secs(1)).contains("rc=7"));
         fs::write(&phases, r#"{"deferred_jobs":["pending"]}"#).unwrap();
         assert!(wait(Duration::ZERO).contains("timed out"));
         assert!(wait(Duration::from_secs(2)).contains("exited"));

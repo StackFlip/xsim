@@ -1929,6 +1929,24 @@ int main(void) { return calls; }
             bootstrap = bp_metal["Bootstrap"]
             self.assertEqual([p.split("/")[-2] for p in bootstrap["Paths"]], ["config", "ui-config"])
             self.assertIn("chronod", bootstrap["ChildDefaults"]["XSIM_BG_NICE_PROGS"].split(","))
+            child_libs = {
+                Path(item).name for item in bootstrap["ChildDefaults"]["DYLD_INSERT_LIBRARIES"].split(":")
+            }
+            iosurface_daemons = {
+                "com.apple.iconservices.iconservicesagent",
+                "com.apple.assetsd",
+                "com.apple.photos.ImageConversionService",
+                "com.apple.photos.VideoConversionService",
+                "com.apple.TextInput.kbd",
+            }
+            net_proxy_daemons = {
+                "com.apple.swcd",
+                "com.apple.accountsd",
+                "com.apple.Safari.SafeBrowsing.Service",
+                "com.apple.Safari.History",
+                "com.apple.webprivacyd",
+                "com.apple.AppSSODaemon",
+            }
             for path in sess_metal.glob("**/jobs/*.plist"):
                 label = path.stem
                 if label in ("com.apple.SpringBoard", in_container_boot.CONFIGD_HOST_ADAPTER_LABEL):
@@ -1939,17 +1957,33 @@ int main(void) { return calls; }
                     self.assertIn("XsimMetalHostSim.dylib", libs)
                     self.assertEqual("XsimHIDHostSim.dylib" in libs, label == "com.apple.backboardd")
                     self.assertNotIn("XsimSpawnStdioSim.dylib", libs)
+                elif label in iosurface_daemons:
+                    self.assertEqual(
+                        libs,
+                        child_libs
+                        & {"XsimRuntimeHostInitSim.dylib", "XsimIOSurfaceHostSim.dylib", "XsimXPCShmemSim.dylib"},
+                        label,
+                    )
+                    self.assertEqual(env["XSIM_RUNTIME_HOST_INIT"], "0")
+                elif label in net_proxy_daemons:
+                    self.assertEqual(
+                        libs,
+                        child_libs & {"XsimRuntimeHostInitSim.dylib", "XsimNetProxySim.dylib"},
+                        label,
+                    )
+                    self.assertEqual(env["XSIM_RUNTIME_HOST_INIT"], "0")
                 else:
                     self.assertEqual(libs, {"XsimRuntimeHostInitSim.dylib"}, label)
                     self.assertEqual(env["XSIM_RUNTIME_HOST_INIT"], "0")
             self.assertEqual(bb_metal["EnvironmentVariables"]["XSIM_CA_SOFTWARE_RENDERER"], "0")
-            for sw_job in (
-                sess_metal / "ui-config/jobs/com.apple.SpringBoard.plist",
+            sb_plist = plistlib.loads((sess_metal / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
+            self.assertEqual(sb_plist["EnvironmentVariables"]["XSIM_CA_SOFTWARE_RENDERER"], "1")
+            for minimal_job in (
                 sess_metal / "ui-config/jobs/com.apple.runningboardd.plist",
                 sess_metal / "config/jobs/com.apple.notifyd.plist",
             ):
-                job_plist = plistlib.loads(sw_job.read_bytes())
-                self.assertEqual(job_plist["EnvironmentVariables"]["XSIM_CA_SOFTWARE_RENDERER"], "1")
+                job_plist = plistlib.loads(minimal_job.read_bytes())
+                self.assertNotIn("XSIM_CA_SOFTWARE_RENDERER", job_plist["EnvironmentVariables"])
 
             manifest_audio = {
                 **manifest,

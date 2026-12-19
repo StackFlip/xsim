@@ -842,7 +842,15 @@ def stage_boot_configurations(
     def stage_job(jobs_dir: Path, label: str, *, ondemand: bool = False, run_at_load: bool = False) -> None:
         # Preserve original program paths and launch policy except for explicitly
         # on-demand jobs. ChildDefaults supplies full inserts to apps and extensions.
-        extra = poster_extra if label == "com.apple.PosterBoard" else base_extra
+        extra = (
+            poster_extra
+            if label == "com.apple.PosterBoard"
+            else io_extra
+            if label in _readiness.IOSURFACE_DAEMON_JOBS
+            else net_extra
+            if label in _readiness.NET_PROXY_DAEMON_JOBS
+            else base_extra
+        )
         if capture_ui_logs and label in (*FULL_UI_JOBS, FIRST_FRAME_JOB):
             write_rewritten_job(jobs_dir, label, extra, ondemand=ondemand, capture=True, run_at_load=run_at_load)
             return
@@ -864,16 +872,14 @@ def stage_boot_configurations(
     def inserts_for(names: Sequence[str]) -> str:
         return ":".join(path for path in sim_inject_paths if Path(path).name in names)
 
-    base_extra = {
-        "XSIM_RUNTIME_HOST_INIT": "0",
-        "DYLD_INSERT_LIBRARIES": inserts_for(("XsimRuntimeHostInitSim.dylib",)),
-    }
-    poster_extra = {
-        "XSIM_RUNTIME_HOST_INIT": "0",
-        "DYLD_INSERT_LIBRARIES": inserts_for([lib for lib in dylibs if lib != "XsimHIDHostSim.dylib"]),
-    }
-    if metal_enabled:
-        base_extra["XSIM_CA_SOFTWARE_RENDERER"] = "1"
+    def extra_for(names: Sequence[str]) -> dict[str, str]:
+        return {"XSIM_RUNTIME_HOST_INIT": "0", "DYLD_INSERT_LIBRARIES": inserts_for(names)}
+
+    rt_init = "XsimRuntimeHostInitSim.dylib"
+    base_extra = extra_for((rt_init,))
+    io_extra = extra_for((rt_init, "XsimIOSurfaceHostSim.dylib", "XsimXPCShmemSim.dylib"))
+    net_extra = extra_for((rt_init, "XsimNetProxySim.dylib"))
+    poster_extra = extra_for([lib for lib in dylibs if lib != "XsimHIDHostSim.dylib"])
     for label in REWRITTEN_BASE_JOBS:
         ondemand = label in ("com.apple.diagnosticd", "com.apple.installcoordinationd")
         write_rewritten_job(
@@ -1348,7 +1354,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         t_srv = time.monotonic()
         phases["services_start_ms"] = elapsed()
-        mdns_ready = mdns_proc is not None or _readiness.mdns_socket_live(socket_dir / "mdns.sock")
+        mdns_ready = (
+            mdns_proc is not None
+            or os.environ.get("XSIM_HOST_MDNS") == "1"
+            or _readiness.mdns_socket_live(socket_dir / "mdns.sock")
+        )
         mdns_sock_darwin = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock" if mdns_ready else None
         if mdns_sock_darwin:
             link_mdns_socket(prefix, mdns_sock_darwin)

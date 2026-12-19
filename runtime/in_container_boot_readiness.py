@@ -25,6 +25,25 @@ Ratios = tuple[float, float, int]
 ShmCache = dict[str, tuple[int, Ratios]]
 Sampler = Callable[[Path, ShmCache | None], Ratios | None]
 PR_SET_MEMORY_MERGE = 67
+IOSURFACE_DAEMON_JOBS = frozenset(
+    (
+        "com.apple.iconservices.iconservicesagent",
+        "com.apple.assetsd",
+        "com.apple.photos.ImageConversionService",
+        "com.apple.photos.VideoConversionService",
+        "com.apple.TextInput.kbd",
+    )
+)
+NET_PROXY_DAEMON_JOBS = frozenset(
+    (
+        "com.apple.swcd",
+        "com.apple.accountsd",
+        "com.apple.Safari.SafeBrowsing.Service",
+        "com.apple.Safari.History",
+        "com.apple.webprivacyd",
+        "com.apple.AppSSODaemon",
+    )
+)
 
 
 @contextlib.contextmanager
@@ -466,7 +485,8 @@ host=$!
 /bin/launchctl load {config}/parent-job.plist
 wait "$host"
 : > {logs}/jobs-loaded
-{require_metal}XSIM_BOOTSTRAP_REGISTRAR_EUID=1000 "$1" register-parent "$2" "$3"
+{require_metal}XSIM_BOOTSTRAP_FAIL_MARKER={logs}/services-failed \\
+    XSIM_BOOTSTRAP_REGISTRAR_EUID=1000 "$1" register-parent "$2" "$3"
 """
 
 
