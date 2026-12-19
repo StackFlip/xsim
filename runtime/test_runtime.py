@@ -1108,6 +1108,35 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertEqual(phases["home_ready_ms"], 92000)
             self.assertTrue(marker.is_file())
 
+    def test_launch_services_store_times_are_scoped_to_the_boot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stores = root / "var/db/lsd"
+            start = 1_700_000_000_000_000_000
+
+            def times() -> dict[str, float]:
+                return in_container_boot_readiness.launch_services_store_times(root, start, 2000)
+
+            def store(name: str, elapsed_ns: int, data: bytes = b"data") -> None:
+                path = stores / name
+                path.write_bytes(data)
+                os.utime(path, ns=(start, start + elapsed_ns))
+
+            self.assertEqual(times(), {})
+            stores.mkdir(parents=True)
+            name = "com.apple.LaunchServices-20971544-v2.csstore"
+            store(name, -1)
+            store("SystemDataOnly-" + name, 2_000_000_001)
+            store("com.apple.LaunchServices-1-v1.csstore", 300_000_000, b"")
+            store("tmp-" + name, 500_000_000)
+            (stores / "com.apple.LaunchServices-2-v1.csstore").symlink_to("tmp-" + name)
+            (stores / "com.apple.LaunchServices-3-v1.csstore").mkdir()
+            self.assertEqual(times(), {})
+            store(name, 1_234_560_000)
+            store("com.apple.LaunchServices-4-v3.csstore", 400_000_000)
+            store("SystemDataOnly-" + name, 950_000_000)
+            self.assertEqual(times(), {"ls_store_mtime_ms": 1234.56, "ls_system_store_mtime_ms": 950})
+
     def test_existing_home_marker_and_deferred_timeout_persist_before_shutdown(self) -> None:
         boot = in_container_boot
         staged = {
@@ -3849,6 +3878,8 @@ class BootTimelineTests(unittest.TestCase):
                     "import_ui_ms": 15,
                     "total_in_container_launch_ms": 200,
                     "migration_seen_ms": 650,
+                    "ls_store_mtime_ms": 884,
+                    "ls_system_store_mtime_ms": 813,
                     "first_frame_ms": 810,
                     "home_ui_seen_ms": 890,
                     "wallpaper_seen_ms": 900,
@@ -3884,6 +3915,8 @@ class BootTimelineTests(unittest.TestCase):
             by_name = {row["name"]: row["elapsed_ms"] for row in rows}
             self.assertEqual(len(rows), len(by_name))
             self.assertEqual(by_name["migration_seen"], 650)
+            self.assertEqual(by_name["ls_store_mtime"], 884)
+            self.assertEqual(by_name["ls_system_store_mtime"], 813)
             self.assertEqual(by_name["display ready"], 176)
             self.assertEqual(by_name["host_services"], 185)
             self.assertEqual(by_name["launch com.apple.backboardd"], 150)

@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import os
 import plistlib
+import re
 import select
 import shlex
 import shutil
@@ -269,6 +270,26 @@ def _should_trigger_deferred_jobs(
     if migration_ready and wallpaper_seen_at is not None and now_mono >= wallpaper_seen_at + settle_delay:
         return True
     return (now_mono - home_seen_at) >= DEFERRED_NO_WALLPAPER_FALLBACK_S
+
+
+def launch_services_store_times(data: Path, start_ns: int, home_ms: float) -> dict[str, float]:
+    """Record the last store writes before Home. Seeding may still be in progress."""
+    result: dict[str, float] = {}
+    pattern = re.compile(r"(SystemDataOnly-)?com\.apple\.LaunchServices-[0-9]+-v[0-9]+\.csstore")
+    with contextlib.suppress(OSError), os.scandir(data / "var/db/lsd") as entries:
+        for entry in entries:
+            match = pattern.fullmatch(entry.name)
+            if not match:
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            elapsed_ms = (info.st_mtime_ns - start_ns) / 1_000_000
+            if stat.S_ISREG(info.st_mode) and info.st_size and 0 <= elapsed_ms <= home_ms:
+                key = "ls_system_store_mtime_ms" if match[1] else "ls_store_mtime_ms"
+                result[key] = max(result.get(key, 0), round(elapsed_ms, 2))
+    return result
 
 
 def _wait_for_home(

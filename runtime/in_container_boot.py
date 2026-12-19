@@ -1244,7 +1244,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     metal_enabled = bool(args.metal_socket)
 
     t_start = time.monotonic()
-    start_unix_ms = time.time_ns() // 1_000_000
+    start_unix_ns = time.time_ns()
     phases: dict[str, float] = {}
 
     def elapsed(start: float = t_start) -> float:
@@ -1449,7 +1449,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         def write_boot_phases() -> None:
             payload = {
-                "boot_start_unix_ms": start_unix_ms,
+                "boot_start_unix_ms": start_unix_ns // 1_000_000,
                 "boot_start_monotonic_ms": round(t_start * 1000, 2),
                 "boot_profile": args.boot_profile,
                 "metal_enabled": metal_enabled,
@@ -1484,6 +1484,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.boot_profile,
                 migration_plist if device_unmigrated else None,
             ):
+                if device_unmigrated:
+                    stores = _readiness.launch_services_store_times(data_dir, start_unix_ns, phases["home_ready_ms"])
+                    if stores:
+                        phases.update(stores)
+                        write_boot_phases()
                 if staged.get("first_frame_job"):
                     phases["chronod_rc"] = _run_deferred(prefix, bootstrap_args("config/first-frame", "chronod"))
                     write_boot_phases()
