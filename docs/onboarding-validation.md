@@ -351,6 +351,36 @@ indexing, overlay construction and manifest generation without a dyld cache.
 The fixture rejected 26.4. It does not establish cache-free boot or real 26.5
 bridge compatibility.
 
+## Planned desktop VM tests
+
+**Pending setup.** The owner will confirm when all four VMs are ready.
+Keep these VMs and their clean snapshots for repeat testing. The earlier
+disposable Fedora Cloud guests have been removed.
+
+| Linux VM | CPU architecture | First check |
+| --- | --- | --- |
+| Fedora 44 Workstation (GNOME) | x86_64 | Reproduce the procfs and mDNS denials with SELinux enforcing |
+| Fedora 44 KDE Plasma | x86_64 | Compare desktop behavior with Fedora GNOME |
+| Ubuntu 26.04 LTS Desktop | x86_64 | Test installation, boot to Home and the viewer on Ubuntu |
+| Ubuntu 26.04 LTS Desktop | ARM64 under QEMU | Check ARM64 builds and container execution before testing translation |
+
+Use separate clean snapshots for rootless Podman and non-root Docker.
+Keep distribution security defaults. Record the architecture of the running
+Linux kernel, OCI image and selected simulator slice for each test.
+
+| Linux architecture | iOS simulator slice | Execution path to test |
+| --- | --- | --- |
+| x86_64 | x86_64 | Darling with universal iOS 26.5 as the baseline |
+| x86_64 | ARM64 | Darling with the Dynarmic-based `mldr-arm64-jit` |
+| ARM64 | x86_64 | FEX running the x86_64 Darling stack |
+| ARM64 | ARM64 | ARM64 Darling without guest CPU translation inside Linux |
+
+Check launcher integration and runtime preparation before attempting Home
+on each path. The [existing ARM64 checks](PARITY.md) cover builds,
+interfaces and instruction tests. Both translation paths still need a live
+boot. Record QEMU ARM64 results separately from native ARM64 hardware
+and performance measurements.
+
 ## Remaining gates
 
 1. Independently review the integrated validator and verify the eight exclusions
