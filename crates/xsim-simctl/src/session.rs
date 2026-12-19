@@ -981,6 +981,10 @@ fn finalize_boot_session(
 /// Add owner `rwx` (`0o700`) to directories under `root` without following symlinks so
 /// non-root cleanup can unlink read-only (`0o555`) trees such as `PosterKit` staging dirs.
 pub(crate) fn make_dirs_writable_recursive(root: &Path) {
+    prepare_cleanup_dirs(root, false);
+}
+
+fn prepare_cleanup_dirs(root: &Path, prune_inaccessible: bool) {
     let Ok(meta) = fs::symlink_metadata(root) else {
         return;
     };
@@ -988,6 +992,12 @@ pub(crate) fn make_dirs_writable_recursive(root: &Path) {
         return;
     }
     let mode = meta.permissions().mode();
+    // OverlayFS can leave an empty root-owned, mode-000 work directory.
+    // rmdir only needs write access to its parent and refuses nonempty trees.
+    let access = mode & 0o777;
+    if prune_inaccessible && access == 0o000 && fs::remove_dir(root).is_ok() {
+        return;
+    }
     if (mode & 0o700) != 0o700 {
         drop(fs::set_permissions(
             root,
@@ -998,7 +1008,7 @@ pub(crate) fn make_dirs_writable_recursive(root: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        make_dirs_writable_recursive(&entry.path());
+        prepare_cleanup_dirs(&entry.path(), prune_inaccessible);
     }
 }
 
@@ -1086,9 +1096,11 @@ pub fn remove_dir_tree(path: &Path, engine: ContainerEngine) -> Result<(), Strin
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(err) => {
-            make_dirs_writable_recursive(path);
-            if fs::remove_dir_all(path).is_ok() {
-                return Ok(());
+            prepare_cleanup_dirs(path, true);
+            match fs::remove_dir_all(path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(_) => {}
             }
             if engine == ContainerEngine::Podman {
                 drop(bounded_output(
@@ -4591,6 +4603,30 @@ mod tests {
     fn snapshot_clients_outwait_the_server_accessibility_start() {
         assert!(A11Y_SNAPSHOT_TIMEOUT >= xsim_serve::a11y::SNAPSHOT_TIMEOUT);
         assert!(A11Y_SNAPSHOT_TIMEOUT > HTTP_TIMEOUT);
+    }
+
+    #[test]
+    fn only_tree_removal_prunes_empty_inaccessible_directories() -> std::io::Result<()> {
+        let root = PathBuf::from(format!("/tmp/xsim-cleanup-{}", now_nanos()));
+        let work = root.join("session/prefix.workdir/work");
+        let keep = root.join("data");
+        let link = root.join("link");
+        fs::create_dir_all(&work)?;
+        fs::create_dir(&keep)?;
+        fs::write(keep.join("file"), "preserve")?;
+        std::os::unix::fs::symlink(&keep, &link)?;
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o000))?;
+        make_dirs_writable_recursive(&root);
+        assert!(work.is_dir());
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o000))?;
+        fs::set_permissions(&keep, fs::Permissions::from_mode(0o000))?;
+        prepare_cleanup_dirs(&root, true);
+        let pruned = !work.exists();
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_to_string(keep.join("file"))?, "preserve");
+        fs::remove_dir_all(&root)?;
+        assert!(pruned);
+        Ok(())
     }
 
     #[test]
