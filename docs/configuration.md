@@ -33,6 +33,12 @@ absolute directory overrides. The defaults below use shell notation.
   `XSIM_POWER_BRIDGE_BIN` overrides the manifest entry and the prepared
   runtime's `bridges/iokit-power-bridge` fallback.
 
+When copying a prepared runtime, preserve its file modes. Before starting
+the guest, xsim checks that `catalog/server.v2.tsv` and
+`catalog/entitlements.bin` are read-only regular files. A read-only bind
+mount alone does not satisfy Darling’s catalog checks. If either file is
+missing or writable, prepare the runtime again from verified inputs.
+
 ## CI profiles and memory
 
 `XSIM_CI_PROFILE` accepts `default` (also used when unset), `lavapipe-1x`

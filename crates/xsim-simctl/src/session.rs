@@ -818,6 +818,29 @@ impl SpawnedDaemons {
     }
 }
 
+/// Darling rejects writable catalog files even on a read-only bind mount.
+/// Detect that before starting a guest with missing process identities.
+/// The guest still checks both file contents against the pinned digests.
+fn check_boot_catalog(prepared_dir: &Path) -> Result<(), String> {
+    let catalog = prepared_dir.join("catalog");
+    for name in ["server.v2.tsv", "entitlements.bin"] {
+        let path = catalog.join(name);
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            format!(
+                "cannot inspect prepared catalog file `{}`: {e}",
+                path.display()
+            )
+        })?;
+        if !meta.is_file() || meta.mode() & 0o222 != 0 {
+            return Err(format!(
+                "prepared catalog file `{}` must be a read-only regular file. Prepare the runtime again from verified inputs.",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "orchestrates admission lease, host daemons, OCI image pull, and readiness wait with live progress"
@@ -838,6 +861,7 @@ pub(crate) fn boot_device_with_progress(
         "[boot 1/5] Preparing simulator {} ({udid}) ({mode})...",
         device.name
     ));
+    check_boot_catalog(&runtime.prepared_dir)?;
     let backend = CiProfile::from_env(env_vars)?.gpu_backend;
     let requested_uuid = requested_gpu_uuid(backend, env_vars)?;
     let policy = admission_policy_from_env(env_vars, backend, detect_host_total_memory_bytes());
@@ -5492,6 +5516,13 @@ esac
         for dir in [&rt_root, &prep, &overlay, &coresim] {
             fs::create_dir_all(dir).unwrap();
         }
+        let catalog = prep.join("catalog");
+        fs::create_dir_all(&catalog).unwrap();
+        for name in ["server.v2.tsv", "entitlements.bin"] {
+            let path = catalog.join(name);
+            fs::write(&path, b"fixture").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
         let runtime = DiscoveredRuntime {
             runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned(),
             runtime_name: "iOS 26.5".to_owned(),
@@ -5541,6 +5572,43 @@ esac
         })
         .unwrap();
         (paths, runtime, device)
+    }
+
+    #[test]
+    fn invalid_prepared_catalog_stops_boot_before_staging() -> Result<(), String> {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-catalog-{}", now_nanos()));
+        let udid = "22222222-3333-4444-8555-666666666667";
+        let (paths, runtime, device) = make_synthetic_boot_inputs(&root, udid);
+        let ctx = crate::execute::SimctlContext {
+            paths: paths.clone(),
+            engine: ContainerEngine::Docker,
+            env_vars: BTreeMap::new(),
+            stdin_bytes: None,
+        };
+        let catalog = runtime.prepared_dir.join("catalog");
+        for name in ["server.v2.tsv", "entitlements.bin"] {
+            let path = catalog.join(name);
+            for mode in [0o644, 0o464, 0o446] {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                let err = crate::preset::boot(&ctx, &runtime, &device, false).unwrap_err();
+                assert!(err.contains(name) && err.contains("read-only"), "{err}");
+                assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, mode);
+            }
+            fs::remove_file(&path).unwrap();
+            let err = crate::preset::boot(&ctx, &runtime, &device, false).unwrap_err();
+            assert!(err.contains(name), "{err}");
+            let target = catalog.join("target");
+            fs::write(&target, b"fixture").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            assert!(check_boot_catalog(&runtime.prepared_dir).is_err());
+            fs::remove_file(&path).unwrap();
+            fs::remove_file(target).unwrap();
+            fs::write(&path, b"fixture").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        assert!(!device_layout(&paths, udid).session_dir.exists());
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
     }
 
     #[test]
