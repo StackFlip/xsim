@@ -177,7 +177,6 @@ REWRITTEN_BASE_JOBS = (
     "com.apple.installcoordinationd",
 )
 
-# Start shared dependencies in parallel with UI jobs.
 BOOTSTRAP_DEPENDENCIES = (
     "com.apple.cfprefsd.xpc.daemon",
     "com.apple.containermanagerd",
@@ -859,7 +858,6 @@ def stage_boot_configurations(
         write_plist(jobs_dir / f"{label}.plist", job)
 
     def stage_job(jobs_dir: Path, label: str, *, ondemand: bool = False, run_at_load: bool = False) -> None:
-        # ChildDefaults supplies full inserts to apps and extensions.
         extra = (
             poster_extra
             if label in FULL_UI_JOBS
@@ -933,7 +931,8 @@ def stage_boot_configurations(
                 },
                 ondemand=True,
             )
-        stage_job(first_frame_jobs, FIRST_FRAME_JOB, ondemand=True)
+        # Warm Home can wait 30 s before requesting widgets again.
+        stage_job(first_frame_jobs, FIRST_FRAME_JOB, ondemand=True, run_at_load=not device_unmigrated)
     for label in migration_jobs:
         stage_job(config_jobs, label, ondemand=True)
     for label in deferred_list:

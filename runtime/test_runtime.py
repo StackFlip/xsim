@@ -1566,7 +1566,7 @@ int main(void) { return calls; }
             deferred_ondemand = in_container_boot.DEFERRED_ONDEMAND_JOBS
             for label in base_symlinks:
                 payload: dict[str, object] = {"Label": label, "Program": f"/usr/libexec/{label}"}
-                if label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS + deferred_ondemand:
+                if label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS + deferred_ondemand + ("com.apple.chronod",):
                     payload.update(
                         {
                             "RunAtLoad": True,
@@ -1761,7 +1761,10 @@ int main(void) { return calls; }
                 self._assert_ondemand_job(sess_cold / f"ui-config/jobs/{label}.plist", run_at_load=True)
                 self.assertTrue((sess_fast / f"config/jobs/{label}.plist").is_file())
             for sess in (sess_full, sess_cold):
-                self._assert_ondemand_job(sess / "config/first-frame/jobs/com.apple.chronod.plist")
+                job = self._assert_ondemand_job(
+                    sess / "config/first-frame/jobs/com.apple.chronod.plist", run_at_load=sess == sess_full
+                )
+                self.assertEqual(job["MachServices"], {"com.apple.chronod.service": True})
                 self.assertFalse((sess / "deferred-config/jobs/com.apple.chronod.plist").exists())
                 self.assertFalse((sess / "config/jobs/com.apple.chronod.plist").exists())
             migration = {"com.apple.tccd", "com.apple.managedconfiguration.profiled", "com.apple.accountsd"}
@@ -2515,7 +2518,7 @@ int main(void) { return calls; }
     def test_warm_full_starts_home_dependencies_with_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "0"}):
             sess = self._stage(Path(tmp), "quiet")
-            self._assert_ondemand_job(sess / "config/first-frame/jobs/com.apple.chronod.plist")
+            self._assert_ondemand_job(sess / "config/first-frame/jobs/com.apple.chronod.plist", run_at_load=True)
             self.assertFalse((sess / "config/jobs/com.apple.chronod.plist").exists())
             self.assertFalse((sess / "ui-config/jobs/com.apple.chronod.plist").exists())
             for label in self.HOME_DEPENDENCIES:
@@ -2531,6 +2534,11 @@ int main(void) { return calls; }
             sess = self._stage(root, "capture")
             cold = self._stage(root, "cold", device_unmigrated=True)
             logs = "/Volumes/SystemRoot/var/lib/xsim/session/logs"
+            for stage in (sess, cold):
+                job = self._assert_ondemand_job(
+                    stage / "config/first-frame/jobs/com.apple.chronod.plist", run_at_load=stage == sess
+                )
+                self.assertEqual(job["StandardErrorPath"], f"{logs}/com.apple.chronod.stderr.log")
             for label in self.HOME_DEPENDENCIES:
                 self.assertFalse((sess / f"config/jobs/{label}.plist").exists(), label)
                 job = self._assert_ondemand_job(sess / f"ui-config/jobs/{label}.plist", run_at_load=True)
