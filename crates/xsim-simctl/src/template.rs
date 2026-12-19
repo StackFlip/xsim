@@ -14,7 +14,7 @@ use xsim_runtime::{ContainerEngine, DiscoveredRuntime};
 use crate::execute::DeferredJobsStatus;
 use crate::session::{SessionState, inspect_session_state};
 use crate::store::{
-    DeviceLayout, StoredDevice, device_layout, load_session_record, now_epoch_secs,
+    DeviceLayout, SessionRecord, StoredDevice, device_layout, load_session_record, now_epoch_secs,
 };
 
 const TEMPLATE_SCHEMA_VERSION: u32 = 1;
@@ -376,16 +376,20 @@ enum LockMode {
     Exclusive,
 }
 
-fn lock_template(root: &Path, key: &str, mode: LockMode) -> Result<File, String> {
+fn open_template_lock(root: &Path, key: &str) -> Result<File, String> {
     fs::create_dir_all(root)
         .map_err(|e| format!("create_dir_all `{}` failed: {e}", root.display()))?;
-    let lock = File::options()
+    File::options()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(root.join(format!(".{key}.lock")))
-        .map_err(|e| format!("open template lock failed: {e}"))?;
+        .map_err(|e| format!("open template lock failed: {e}"))
+}
+
+fn lock_template(root: &Path, key: &str, mode: LockMode) -> Result<File, String> {
+    let lock = open_template_lock(root, key)?;
     match mode {
         LockMode::Shared => lock.lock_shared(),
         LockMode::Exclusive => lock.lock(),
@@ -593,6 +597,19 @@ pub fn maybe_auto_capture_template(
     runtime: Option<&DiscoveredRuntime>,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<Option<TemplateListEntry>, String> {
+    auto_capture(paths, engine, dev, runtime, env_vars, None)
+}
+
+/// The prewarm caller supplies its exact frozen record. Ordinary shutdown
+/// still requires an idle device and never accepts an arbitrary standby.
+pub(crate) fn auto_capture(
+    paths: &XsimPaths,
+    engine: ContainerEngine,
+    dev: &StoredDevice,
+    runtime: Option<&DiscoveredRuntime>,
+    env_vars: &BTreeMap<String, String>,
+    frozen: Option<&SessionRecord>,
+) -> Result<Option<TemplateListEntry>, String> {
     if flag_enabled(env_vars, "XSIM_DISABLE_GOLDEN_TEMPLATE")
         || flag_enabled(env_vars, "XSIM_DISABLE_AUTO_TEMPLATE")
     {
@@ -605,8 +622,13 @@ pub fn maybe_auto_capture_template(
     if !ready_for_auto_capture(&layout) {
         return Ok(None);
     }
-    let _guard = lock_template(&root, &key, LockMode::Exclusive)?;
-    reap_staging_dirs(&root, &key, engine)?;
+    // Auto-capture is opportunistic. Never queue behind another publisher or clone.
+    let guard = open_template_lock(&root, &key)?;
+    match guard.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(e) => return Err(format!("lock template {key}: {e}")),
+    }
     let dir = root.join(&key);
     if load_template_meta(&dir).is_some_and(|meta| {
         meta.runtime_identifier == dev.runtime_identifier
@@ -617,8 +639,27 @@ pub fn maybe_auto_capture_template(
     }) {
         return Ok(None);
     }
-    let Some(_device_guard) = lock_idle_device(paths, dev, &layout)? else {
+    reap_staging_dirs(&root, &key, engine)?;
+    let device_guard = if frozen.is_some() {
+        try_device_lock(&layout)?
+    } else {
+        lock_idle_device(paths, dev, &layout)?
+    };
+    if device_guard.is_none() {
         return Ok(None);
+    }
+    let _frozen_guard = if let Some(record) = frozen {
+        let lock = File::open(&layout.session_dir).map_err(|e| format!("open session dir: {e}"))?;
+        if lock.try_lock().is_err()
+            || record.engine != engine.as_str()
+            || load_session_record(paths, &dev.udid)?.as_ref() != Some(record)
+            || !crate::session::confirmed_standby(record)
+        {
+            return Ok(None);
+        }
+        Some(lock)
+    } else {
+        None
     };
     if !ready_for_auto_capture(&layout) {
         return Ok(None);

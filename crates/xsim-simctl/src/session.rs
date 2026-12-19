@@ -324,6 +324,7 @@ pub(crate) fn thaw_test_device(
     {
         resume_device_fast(paths, &record, path)?;
     } else if record.standby {
+        let _guard = thaw_guard(&record)?;
         let engine = ContainerEngine::parse_name(&record.engine).map_err(|e| e.to_string())?;
         let out = xsim_runtime::supervisor::monitored_output(
             Command::new(engine.binary_name()).args(["unpause", &record.container_name]),
@@ -3083,6 +3084,34 @@ pub fn standby_device(paths: &XsimPaths, record: &SessionRecord) -> Result<Sessi
     Ok(updated)
 }
 
+/// A freeze request alone is insufficient for copying databases. Require
+/// the kernel's completion event, or an engine-confirmed pause.
+pub(crate) fn confirmed_standby(record: &SessionRecord) -> bool {
+    if !record.standby || fast_proc_alive(record) == Some(false) {
+        return false;
+    }
+    if let Some(path) = record.cgroup_freeze_path.as_deref()
+        && is_cgroup_frozen(path) == Some(true)
+    {
+        return fs::read_to_string(path.with_file_name("cgroup.events"))
+            .is_ok_and(|text| text.lines().any(|line| line.trim() == "frozen 1"));
+    }
+    inspect_container_running_paused(&record.engine, &record.container_name) == Some((true, true))
+}
+
+/// Keep thaw and shutdown out of the prewarm copy window. Missing directories
+/// are normal during cleanup of a partially prepared or abandoned session.
+fn thaw_guard(record: &SessionRecord) -> Result<Option<File>, String> {
+    let lock = match File::open(&record.session_dir) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("open session dir: {err}")),
+    };
+    lock.lock_shared()
+        .map_err(|err| format!("lock session: {err}"))?;
+    Ok(Some(lock))
+}
+
 /// Resume a standby simulator via direct cgroup v2 thaw without redundant health polling.
 ///
 /// # Errors
@@ -3092,6 +3121,7 @@ pub fn resume_device_fast(
     record: &SessionRecord,
     freeze_path: &Path,
 ) -> Result<SessionRecord, String> {
+    let _guard = thaw_guard(record)?;
     request_cgroup_freeze(freeze_path, false)?;
     let updated = SessionRecord {
         standby: false,
@@ -3110,6 +3140,7 @@ pub fn resume_device_fast(
 /// # Errors
 /// Returns an error string if thawing fails, `xsim-serve` health check fails, or persisting state fails.
 pub fn resume_device(paths: &XsimPaths, record: &SessionRecord) -> Result<SessionRecord, String> {
+    let _guard = thaw_guard(record)?;
     let direct_frozen = record
         .cgroup_freeze_path
         .as_deref()
@@ -3198,6 +3229,7 @@ fn read_container_logs_tail(engine: &str, container_name: &str) -> String {
 /// # Errors
 /// Returns an error string when state file cleanup fails.
 pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), String> {
+    let _guard = thaw_guard(record)?;
     thaw_before_shutdown(record);
     // Stop and remove the container before closing xsim-serve / frame.sock so
     // backboardd does not observe an abrupt SimFramebuffer server disconnect.

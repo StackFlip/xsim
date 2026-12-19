@@ -1187,6 +1187,13 @@ pub(crate) enum DeferredJobsStatus {
 impl DeferredJobsStatus {
     /// An explicit exit code takes precedence over the staged job list.
     pub(crate) fn from_phases(phases: &serde_json::Value) -> Self {
+        if let Some(rc) = phases
+            .pointer("/phases_ms/chronod_rc")
+            .and_then(serde_json::Value::as_i64)
+            && rc != 0
+        {
+            return Self::Failed(rc);
+        }
         match phases
             .pointer("/phases_ms/deferred_rc")
             .and_then(serde_json::Value::as_i64)
@@ -1293,28 +1300,46 @@ fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
         Ok(r) => r,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let settle_timeout_secs = prewarm_settle_secs(
-        &device_layout(&ctx.paths, &dev.udid).data_dir,
-        &ctx.env_vars,
-    );
+    let data = device_layout(&ctx.paths, &dev.udid).data_dir;
+    let capture = (!data.join(crate::template::MIGRATION_PLIST).is_file()).then_some((&dev, rt));
+    let settle_timeout_secs = prewarm_settle_secs(&data, &ctx.env_vars);
     let (record, _watch) = match boot_and_flush(ctx, rt, &dev, false, &mut |_| {}) {
         Ok(record) => record,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    finish_prewarm(ctx, &record, settle_timeout_secs)
+    finish_prewarm(ctx, &record, settle_timeout_secs, capture)
 }
 
 fn finish_prewarm(
     ctx: &SimctlContext,
     record: &SessionRecord,
     settle_timeout_secs: u64,
+    capture: Option<(&StoredDevice, &DiscoveredRuntime)>,
 ) -> SimctlOutcome {
-    if let Err(err) = wait_for_prewarm_settle(&ctx.paths, record, settle_timeout_secs)
+    let frozen = match wait_for_prewarm_settle(&ctx.paths, record, settle_timeout_secs)
         .and_then(|()| standby_device(&ctx.paths, record))
     {
-        return SimctlOutcome::err(1, rollback_boot(ctx, record, err));
+        Ok(frozen) => frozen,
+        Err(err) => return SimctlOutcome::err(1, rollback_boot(ctx, record, err)),
+    };
+    let mut result = touch_last_booted_at(ctx, &record.udid);
+    if let Some((dev, runtime)) = capture
+        && let Err(err) = crate::template::auto_capture(
+            &ctx.paths,
+            ctx.engine,
+            dev,
+            Some(runtime),
+            &ctx.env_vars,
+            Some(&frozen),
+        )
+    {
+        writeln!(
+            result.stderr,
+            "warning: golden template capture failed: {err}"
+        )
+        .ok();
     }
-    touch_last_booted_at(ctx, &record.udid)
+    result
 }
 
 fn exec_template(ctx: &SimctlContext, action: &TemplateAction) -> SimctlOutcome {
@@ -3441,11 +3466,7 @@ mod tests {
         out
     }
 
-    fn invalidate_waiting_capture(
-        ctx: &SimctlContext,
-        dev: &StoredDevice,
-        invalidate: impl FnOnce(),
-    ) {
+    fn check_contended_capture(ctx: &SimctlContext, dev: &StoredDevice, invalidate: impl FnOnce()) {
         let templates = crate::template::templates_root(&ctx.paths);
         let key = crate::template::template_key_for_engine(
             &dev.runtime_identifier,
@@ -3454,40 +3475,27 @@ mod tests {
         );
         fs::create_dir_all(&templates).unwrap();
         let lock = templates.join(format!(".{key}.lock"));
-        thread::scope(|scope| {
-            let guard = fs::File::create(&lock).unwrap();
-            guard.lock().unwrap();
-            let worker = scope.spawn(|| {
-                crate::template::maybe_auto_capture_template(
-                    &ctx.paths,
-                    ctx.engine,
-                    dev,
-                    None,
-                    &ctx.env_vars,
-                )
-            });
-            // Both descriptors must be open: the worker passed its optimistic checks.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while fs::read_dir("/proc/self/fd")
-                .unwrap()
-                .flatten()
-                .filter_map(|entry| fs::read_link(entry.path()).ok())
-                .filter(|path| path == &lock)
-                .count()
-                < 2
-            {
-                assert!(!worker.is_finished() && Instant::now() < deadline);
-                thread::sleep(Duration::from_millis(1));
-            }
-            invalidate();
-            drop(guard);
-            assert_eq!(worker.join().unwrap(), Ok(None));
-        });
+        let guard = fs::File::create(&lock).unwrap();
+        guard.lock().unwrap();
+        let capture = || {
+            crate::template::maybe_auto_capture_template(
+                &ctx.paths,
+                ctx.engine,
+                dev,
+                None,
+                &ctx.env_vars,
+            )
+        };
+        // A concurrent publisher must not stall shutdown.
+        assert_eq!(capture(), Ok(None));
+        invalidate();
+        drop(guard);
+        assert_eq!(capture(), Ok(None));
         assert!(!templates.join(key).exists());
     }
 
     #[test]
-    fn auto_capture_rechecks_device_after_waiting_for_exclusive_lock() {
+    fn auto_capture_skips_contention_and_ineligible_devices() {
         let root = PathBuf::from(format!(
             "/tmp/xsim-reboot-{}",
             generate_uuid_v4_upper().unwrap()
@@ -3503,7 +3511,7 @@ mod tests {
         for standby in [false, true] {
             record.standby = standby;
             fs::write(&freeze, if standby { "1" } else { "0" }).unwrap();
-            invalidate_waiting_capture(&ctx, dev, || {
+            check_contended_capture(&ctx, dev, || {
                 crate::store::save_session_record(&ctx.paths, &record).unwrap();
             });
             fs::remove_file(&layout.session_json).unwrap();
@@ -3517,10 +3525,10 @@ mod tests {
             layout.session_dir.join("boot-phases.json"),
         ] {
             let contents = fs::read(&path).unwrap();
-            invalidate_waiting_capture(&ctx, dev, || fs::remove_file(&path).unwrap());
+            check_contended_capture(&ctx, dev, || fs::remove_file(&path).unwrap());
             fs::write(path, contents).unwrap();
         }
-        invalidate_waiting_capture(&ctx, dev, || {
+        check_contended_capture(&ctx, dev, || {
             fs::create_dir_all(
                 layout
                     .data_dir
@@ -3621,6 +3629,92 @@ mod tests {
     }
 
     #[test]
+    fn prewarm_capture_rejects_partial_freeze_thaw_and_replaced_sessions() {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-capture-guards-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        let ctx = setup_template_exec_ctx(&root);
+        let mut record = migrated_session(&ctx, &root);
+        record.engine = ctx.engine.as_str().to_owned();
+        record.standby = true;
+        let freeze = root.join("cgroup.freeze");
+        fs::write(&freeze, "1").unwrap();
+        record.cgroup_freeze_path = Some(freeze);
+        let (runtimes, set) = load_inventory(&ctx.paths).unwrap();
+        let dev = set.devices.first().unwrap();
+        let rt = find_device_runtime(&runtimes, dev).unwrap();
+        let capture = || {
+            crate::template::auto_capture(
+                &ctx.paths,
+                ctx.engine,
+                dev,
+                Some(rt),
+                &ctx.env_vars,
+                Some(&record),
+            )
+        };
+        crate::store::save_session_record(&ctx.paths, &record).unwrap();
+        let events = root.join("cgroup.events");
+        fs::write(&events, "frozen 0").unwrap();
+        assert_eq!(capture(), Ok(None));
+        fs::write(&events, "frozen 1").unwrap();
+        let thaw = fs::File::open(&record.session_dir).unwrap();
+        thaw.lock_shared().unwrap();
+        assert_eq!(capture(), Ok(None));
+        drop(thaw);
+        let replacement = SessionRecord {
+            standby: false,
+            ..record.clone()
+        };
+        crate::store::save_session_record(&ctx.paths, &replacement).unwrap();
+        assert_eq!(capture(), Ok(None));
+        assert_eq!(
+            crate::template::list_templates(&ctx.paths).unwrap().len(),
+            0
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prewarm_captures_only_a_settled_frozen_first_boot() {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-prewarm-capture-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        let ctx = setup_template_exec_ctx(&root);
+        let mut record = migrated_session(&ctx, &root);
+        record.engine = ctx.engine.as_str().to_owned();
+        let freeze = root.join("cgroup.freeze");
+        fs::write(&freeze, "0").unwrap();
+        fs::write(root.join("cgroup.events"), "frozen 1").unwrap();
+        record.cgroup_freeze_path = Some(freeze);
+        let (runtimes, set) = load_inventory(&ctx.paths).unwrap();
+        let dev = set.devices.first().unwrap();
+        let rt = find_device_runtime(&runtimes, dev).unwrap();
+        let (stop, server) = spawn_mock_serve_health(&record.socket_dir.join("serve.sock"));
+        let templates = || crate::template::list_templates(&ctx.paths).unwrap();
+        for fresh in [false, true, true] {
+            let out = finish_prewarm(&ctx, &record, 1, fresh.then_some((dev, rt)));
+            assert_eq!(out.exit_code, EXIT_OK, "{}", out.stderr);
+            assert_eq!(out.stderr, "");
+            assert_eq!(templates().len(), usize::from(fresh));
+            assert!(
+                load_session_record(&ctx.paths, &dev.udid)
+                    .unwrap()
+                    .unwrap()
+                    .standby
+            );
+        }
+        let entry = templates().pop().unwrap();
+        assert_eq!(entry.engine.as_deref(), Some("docker"));
+        assert_eq!(entry.source_udid, dev.udid);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn prewarm_standby_failure_removes_the_new_session() {
         let (root, ctx, mut rec) = selector_fixture();
         rec.engine = "/bin/false".to_owned();
@@ -3636,7 +3730,7 @@ mod tests {
         .unwrap();
         crate::store::save_session_record(&ctx.paths, &rec).unwrap();
         let (stop, server) = spawn_mock_serve_health(&rec.socket_dir.join("serve.sock"));
-        let result = finish_prewarm(&ctx, &rec, 1);
+        let result = finish_prewarm(&ctx, &rec, 1, None);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         server.join().unwrap();
         assert_eq!(result.exit_code, 1);
@@ -3774,6 +3868,10 @@ mod prewarm_settle_tests {
         for (json, expected) in [
             (r#"{"phases_ms":{"deferred_rc":0}}"#, Settled),
             (r#"{"deferred_jobs":[]}"#, Settled),
+            (
+                r#"{"phases_ms":{"chronod_rc":9,"deferred_rc":0}}"#,
+                Failed(9),
+            ),
             (r#"{"phases_ms":{"deferred_rc":1}}"#, Failed(1)),
             (
                 r#"{"phases_ms":{"deferred_rc":-9},"deferred_jobs":[]}"#,
