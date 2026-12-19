@@ -1598,17 +1598,14 @@ impl PreparedSessionLaunch {
     }
 
     fn writable_mount_options(&self) -> (&'static str, &'static str) {
-        let socket = match self.engine {
-            ContainerEngine::Podman => "rw,Z",
-            ContainerEngine::Docker => "rw",
-        };
         // Only the managed per-device session can be labeled for this container.
-        let session = if self.in_session_boot_script_rel().is_some() {
-            socket
-        } else {
-            "rw"
-        };
-        (socket, session)
+        if self.in_session_boot_script_rel().is_some() {
+            return ("rw,Z", "rw,Z");
+        }
+        match self.engine {
+            ContainerEngine::Podman => ("rw,Z", "rw"),
+            ContainerEngine::Docker => ("rw", "rw"),
+        }
     }
 
     fn push_bind_mounts(
@@ -2937,6 +2934,16 @@ mod tests {
                 .any(|arg| arg.contains(CONTAINER_BOOT_READINESS_MOUNT))
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_docker_session_and_socket_are_private_on_selinux() {
+        let mut launch = sample_launch(ContainerEngine::Docker);
+        launch.boot_script_host_path = launch.session_dir.join("in_container_boot.py");
+        let (_, argv) = launch.to_detached_run_argv().unwrap();
+        assert!(argv.contains(&format!("/tmp/sess:{CONTAINER_SESSION_MOUNT}:rw,Z")));
+        assert!(argv.contains(&format!("/tmp/sock:{CONTAINER_SOCKET_MOUNT}:rw,Z")));
+        assert!(!argv.iter().any(|arg| arg.ends_with(":ro,Z")));
     }
 
     #[test]

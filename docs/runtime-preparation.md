@@ -77,8 +77,11 @@ that the image and slice hashes for `launchd_sim` match the selected runtime.
 These consistency checks cannot authenticate an external producer. Use only
 a trusted local pair for that runtime. The Darling server reads the pair at boot.
 
-An external `--dyld-cache-dir` is optional for preparation. Cache-free Home
-readiness is unverified. The bridges check the x86_64 trampoline instructions
+An external `--dyld-cache-dir` is optional for preparation. On Fedora 44 with
+SELinux enforcing, both engines installed a runtime without that input but
+Darling failed to mount procfs before Home. See the
+[Fedora validation record](onboarding-validation.md).
+The bridges check the x86_64 trampoline instructions
 and simulator kernel exports. Other iOS versions are unsupported for DMG preparation.
 
 ## Packaging and failure behavior
@@ -94,9 +97,10 @@ On SELinux systems the container must already have read access to those files.
 An ordinary Fedora home directory may not allow it.
 The new staging directory uses the shared container label (`:rw,z`) so the
 second worker and later device containers can read the generated files.
-Boot mounts the installed runtime read-only. Rootless Podman uses a private
+Boot mounts the installed runtime read-only. Both engines use a private
 label (`:rw,Z`) for the managed device session with its embedded boot scripts
-and for the socket directory.
+and for the socket directory. The Docker extraction worker runs with the
+invoking UID and GID and owns its temporary FUSE mount point.
 
 Older images, including the unchanged preview pin, still require host Python 3
 and LLVM 19. The compatibility helper and adapter sources ship under

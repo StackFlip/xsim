@@ -584,12 +584,11 @@ fn image_command(
     };
     let mut cmd = Command::new(&plan.engine_bin);
     apply_child_env(&mut cmd, env, None);
-    let user = match engine {
-        ContainerEngine::Podman => "0:0".to_owned(),
-        ContainerEngine::Docker => format!(
-            "{}:{}",
+    let (uid, gid) = match engine {
+        ContainerEngine::Podman => (0, 0),
+        ContainerEngine::Docker => (
             rustix::process::getuid().as_raw(),
-            rustix::process::getgid().as_raw()
+            rustix::process::getgid().as_raw(),
         ),
     };
     cmd.args([
@@ -601,16 +600,21 @@ fn image_command(
         "--tmpfs",
         "/tmp:rw,nosuid,nodev",
         "--user",
-        &user,
+        &format!("{uid}:{gid}"),
     ]);
     if unpack {
+        // fusermount3 checks ownership even on a world-writable sticky tmpfs.
+        let mount = match engine {
+            ContainerEngine::Podman => "/ios-mount:rw,mode=1777".to_owned(),
+            ContainerEngine::Docker => format!("/ios-mount:rw,mode=0700,uid={uid},gid={gid}"),
+        };
         cmd.args([
             "--device",
             "/dev/fuse",
             "--cap-add",
             "SYS_ADMIN",
             "--tmpfs",
-            "/ios-mount:rw,mode=1777",
+            &mount,
         ]);
         bind(&mut cmd, &plan.dmg_path, "/ios.dmg", "ro")?;
         // The private staging directory is the only bind we may relabel.
@@ -1852,6 +1856,13 @@ mod worker_tests {
                 assert!(args.contains("--pull=never"));
                 assert!(!args.contains("docker.sock") && !args.contains("--privileged"));
                 assert_eq!(args.contains("/dev/fuse"), unpack);
+                if engine == ContainerEngine::Docker {
+                    let uid = rustix::process::getuid().as_raw();
+                    let gid = rustix::process::getgid().as_raw();
+                    assert!(args.contains(&format!("--user {uid}:{gid}")));
+                    let mount = format!("/ios-mount:rw,mode=0700,uid={uid},gid={gid}");
+                    assert_eq!(args.contains(&mount), unpack);
+                }
                 assert_eq!(args.contains("SYS_ADMIN"), unpack);
                 assert_eq!(args.contains(":/ios.dmg:ro"), unpack);
                 assert_eq!(args.contains(":/input/coresim:ro"), !unpack);
