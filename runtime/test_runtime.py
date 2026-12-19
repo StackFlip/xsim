@@ -3785,6 +3785,69 @@ int main(void)
 
 
 class BootTimelineTests(unittest.TestCase):
+    def test_migration_durations_are_separate_from_rendering_phases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefs = root / "device/data/Library/Preferences/com.apple.migration.plist"
+            prefs.parent.mkdir(parents=True)
+            phases = {"migration_seen_ms": 100, "first_frame_ms": 200, "home_ready_ms": 2000}
+            data = {"boot_start_unix_ms": 10000, "phases_ms": phases}
+            (root / "boot-phases.json").write_text(json.dumps(data))
+            duration = "kDMMigrationPluginResultsDuration"
+            results = {
+                "com.apple.small": {duration: 0.01234},
+                "com.apple.large": {duration: 1.25, "kDMMigrationPluginResultsBundlePathKey": "/private/example"},
+                "bad": {duration: True},
+                "nan": {duration: float("nan")},
+                "bad/name": {duration: 1},
+                "unrelated": "not a record",
+            }
+            payload = {"DMLastMigrationResults": {"success": True}, "DMMigrationPluginResults": results}
+            prefs.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_BINARY))
+            os.utime(prefs, (11.5, 11.5))
+            report = profile_boot_timeline.profile_session(root)
+            self.assertEqual(
+                report["migration_plugins"],
+                [{"name": "com.apple.large", "duration_ms": 1250}, {"name": "com.apple.small", "duration_ms": 12.34}],
+            )
+            self.assertNotIn("/private/example", json.dumps(report))
+            self.assertIn("com.apple.large 1250.00 ms", profile_boot_timeline.format_table(report))
+            self.assertEqual(report["largest_phases"][0], {"name": "home_ready", "duration_ms": 1800})
+            by_name = {event["name"]: event["elapsed_ms"] for event in report["milestones"]}
+            self.assertEqual(by_name["migration_results_mtime"], 1500)
+            for timestamp in (9, 12.1):
+                os.utime(prefs, (timestamp, timestamp))
+                self.assertEqual(profile_boot_timeline.profile_session(root)["migration_plugins"], [])
+            os.utime(prefs, (11, 11))
+            target = root / "other.plist"
+            prefs.rename(target)
+            prefs.symlink_to(target)
+            self.assertEqual(profile_boot_timeline.profile_session(root)["migration_plugins"], [])
+            prefs.unlink()
+            target.rename(prefs)
+            del phases["migration_seen_ms"]
+            (root / "boot-phases.json").write_text(json.dumps(data))
+            self.assertEqual(profile_boot_timeline.profile_session(root)["migration_plugins"], [])
+
+    def test_migration_report_skips_incomplete_or_invalid_preferences(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefs = root / "device/data/Library/Preferences/com.apple.migration.plist"
+            prefs.parent.mkdir(parents=True)
+            data = {"boot_start_unix_ms": 10000, "phases_ms": {"migration_seen_ms": 100, "home_ready_ms": 2000}}
+            (root / "boot-phases.json").write_text(json.dumps(data))
+            for contents in (
+                b"bplist00",
+                b"<?xml version='1.0'?><plist><dict>",
+                plistlib.dumps({"DMUserDataDisposition": {}}),
+                plistlib.dumps([]),
+            ):
+                prefs.write_bytes(contents)
+                os.utime(prefs, (11, 11))
+                report = profile_boot_timeline.profile_session(root)
+                self.assertEqual(report["migration_plugins"], [])
+                self.assertNotIn("migration_results_mtime", profile_boot_timeline.format_table(report))
+
     def test_local_guest_timestamps_and_ui_import_duration(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
