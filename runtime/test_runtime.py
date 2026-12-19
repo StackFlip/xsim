@@ -847,6 +847,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertIn(f"targets: [ {arch}-ios-simulator ]", stub)
                 self.assertIn("install-name: '/usr/lib/libSystem.B.dylib'", stub)
                 for symbol in (
+                    "__dyld_image_count",
                     "__dyld_get_image_header",
                     "__dyld_get_image_name",
                     "__dyld_get_shared_cache_range",
@@ -3385,7 +3386,9 @@ class AccessibilityBridgeTests(unittest.TestCase):
 const char *getprogname(void) { return ""; }
 int *__error(void) { static int err; return &err; }
 static char region[128];
-static unsigned probes, forwards;
+static unsigned probes, forwards, counts;
+static uint32_t loaded = 40, invalidate = 3;
+uint32_t _dyld_image_count(void) { ++counts; return loaded; }
 static bool changed, missing, uncached;
 const void *_dyld_get_shared_cache_range(size_t *length) {
     *length = sizeof(region);
@@ -3397,7 +3400,7 @@ const void *_dyld_get_image_header(uint32_t i) {
     return region + i * 2;
 }
 const char *_dyld_get_image_name(uint32_t i) {
-    if (i == 3) changed = true;
+    if (i == invalidate) changed = true;
     return missing ? NULL : region + i * 2 + 1;
 }
 const char *dyld_image_path_containing_address(const void *address) {
@@ -3414,16 +3417,31 @@ int main(void) {
     assert(image_path(region + sizeof(region)) == region + sizeof(region) && !probes);
     assert(image_path(region) == region + 1);
     assert(image_path(region + 2) == region + 3);
-    assert(probes == 4 && forwards == 4);
+    assert(probes == 4 && forwards == 4 && !counts);
     missing = true;
     assert(image_path(region + 4) == region + 4);
     missing = false;
     assert(image_path(region + 6) == region + 6 && changed);
     changed = false;
     probes = 0;
-    assert(image_path(region + 1) == region + 1 && probes <= 16);
+    assert(image_path(region + 1) == region + 1 && probes <= 32);
+    /* Late notifications repeat the newest header or arrive out of order. */
+    assert(image_path(region + 78) == region + 79);
+    assert(image_path(region + 78) == region + 79);
+    assert(image_path(region + 48) == region + 49);
+    assert(image_path(region) == region + 1 && forwards == 7);
+    /* Never extend the search across the whole list or trust a stale count. */
+    assert(image_path(region + 40) == region + 40);
+    loaded = 0;
     assert(image_path(region + 78) == region + 78);
-    assert(image_path(region) == region + 1 && forwards == 8);
+    loaded = 42;
+    assert(image_path(region + 78) == region + 79);
+    missing = true;
+    assert(image_path(region + 76) == region + 76);
+    missing = false;
+    invalidate = 38;
+    assert(image_path(region + 76) == region + 76 && changed);
+    assert(forwards == 11);
 }
 """
         with tempfile.TemporaryDirectory() as tmp:

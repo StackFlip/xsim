@@ -1580,6 +1580,7 @@ static bool should_attach_process(const char *name)
 
 #if (defined(__APPLE__) && defined(__x86_64__)) || defined(XSIM_TEST_IMAGE_LOOKUP)
 extern const void *_dyld_get_shared_cache_range(size_t *);
+extern uint32_t _dyld_image_count(void);
 extern const void *_dyld_get_image_header(uint32_t);
 extern const char *_dyld_get_image_name(uint32_t);
 extern const char *dyld_image_path_containing_address(const void *);
@@ -1593,6 +1594,12 @@ static const struct {
     const void *replacement;
     const char *(*original)(const void *);
 } image_path_api = { image_path, dyld_image_path_containing_address };
+
+static const char *verified_image_name(uint32_t index, const void *address)
+{
+    const char *name = _dyld_get_image_name(index);
+    return name && _dyld_get_image_header(index) == address ? name : NULL;
+}
 
 /* SpringBoard accessibility enumerates images in load order. Looking up
  * each header by scanning every segment makes that pass quadratic. Keep
@@ -1611,12 +1618,20 @@ static const char *shared_header_path(const void *address)
         const void *header = _dyld_get_image_header(index);
         if (!header) break;
         if (header != address) continue;
-        const char *name = _dyld_get_image_name(index);
-        if (!name || _dyld_get_image_header(index) != address) break;
-        __atomic_store_n(&next, index + 1, __ATOMIC_RELAXED);
+        const char *name = verified_image_name(index, address);
+        __atomic_store_n(&next, name ? index + 1 : 0, __ATOMIC_RELAXED);
         return name;
     }
     __atomic_store_n(&next, 0, __ATOMIC_RELAXED);
+
+    /* Later load notifications repeat recent headers out of order. The count
+     * is a hint too: an unload can already have shortened the list. */
+    uint32_t count = _dyld_image_count();
+    for (uint32_t offset = 0; offset < 16 && offset < count; ++offset) {
+        uint32_t index = count - 1 - offset;
+        if (_dyld_get_image_header(index) == address)
+            return verified_image_name(index, address);
+    }
     return NULL;
 }
 
