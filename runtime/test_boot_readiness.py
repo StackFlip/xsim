@@ -101,7 +101,68 @@ class HomeWaitTests(unittest.TestCase):
                 )
             self.assertEqual(first, [1])
             self.assertEqual(samples, [1, 6, 7])
-            self.assertEqual(delays, [0, *([0.2] * 5), 0.01, 0.01])
+            self.assertEqual(delays, [0, *([0.2] * 5), 0.1, 0.1])
+            self.assertEqual(phases["migration_seen_ms"], 1000)
+
+    def test_early_migration_does_not_enable_continuous_cold_scans(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            migration = root / "migration"
+            migration.touch()
+            phases: dict[str, float] = {}
+            delays: list[float] = []
+
+            def wait(delay: float) -> bool:
+                delays.append(delay)
+                return len(delays) > 4
+
+            with patch.object(readiness.time, "monotonic", lambda: sum(delays)):
+                readiness._wait_for_home(
+                    wait,
+                    phases,
+                    lambda: None,
+                    0,
+                    root / "home",
+                    root / "shm",
+                    "full",
+                    migration,
+                    sample_ratios=lambda *_: None if len(delays) == 1 else (0, 0, 1),
+                    has_home_ui=lambda *_: len(delays) >= 4,
+                )
+            self.assertEqual(delays, [0, 0.01, 0.1, 0.1, 0.01])
+            self.assertEqual(phases["migration_seen_ms"], 0)
+            self.assertEqual(phases["first_frame_ms"], 10)
+            self.assertNotIn("home_ready_ms", phases)
+
+    def test_missing_migration_after_first_frame_diagnoses_once_without_rescanning(self) -> None:
+        with TemporaryDirectory() as tmp, redirect_stderr(StringIO()) as stderr:
+            root = Path(tmp)
+            phases: dict[str, float] = {}
+            polls = iter([1, 104, 105, 106, 107])
+            now = 0
+            samples = []
+
+            def wait(_delay: float) -> bool:
+                nonlocal now
+                now = next(polls)
+                return now == 107
+
+            with patch.object(readiness.time, "monotonic", lambda: now):
+                ready = readiness._wait_for_home(
+                    wait,
+                    phases,
+                    lambda: None,
+                    0,
+                    root / "home",
+                    root / "shm",
+                    "full",
+                    root / "migration",
+                    sample_ratios=lambda *_: samples.append(now) or (1, 1, 32),
+                )
+            self.assertFalse(ready)
+            self.assertEqual(samples, [1])
+            self.assertEqual(phases, {"first_frame_ms": 1000, "home_wait_timeout_ms": 105000})
+            self.assertEqual(stderr.getvalue().count("Home UI unseen"), 1)
 
     def test_wallpaper_settle_depends_on_boot_migration_state(self) -> None:
         for cold, seconds in ((False, 0.05), (True, 0.25)):

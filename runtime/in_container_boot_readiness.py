@@ -240,6 +240,7 @@ MAX_POLL_TIMEOUT_S = (2**31 - 1) // 1000
 HOME_WAIT_DIAG_S = 90.0
 # Allow extra migration time while warning before the default 120 s bootstatus timeout.
 HOME_WAIT_DIAG_COLD_S = 105.0
+COLD_HOME_POLL_S = 0.1
 DEFERRED_WALLPAPER_SETTLE_DELAY_S = 0.05
 COLD_WALLPAPER_SETTLE_DELAY_S = 0.25
 DEFERRED_NO_WALLPAPER_FALLBACK_S = 25.0
@@ -303,15 +304,13 @@ def _wait_for_home(
     delay = 0.0
     widgets_started = False
     while not wait(delay):
-        migration_ready = migration is None or os.path.exists(migration)
-        delay = 0.01
+        migration_ready = migration is None or migration.is_file()
+        if migration is not None and migration_ready and "migration_seen_ms" not in phases:
+            mark_phase("migration_seen_ms")
         exists = marker.is_file()
-        if not migration_ready and "first_frame_ms" in phases and not exists:
-            delay = 0.2
-            continue
-        # Use the same ring sequence for all decisions in this poll. Once wallpaper
-        # is visible, only the marker and migration deadline remain relevant.
-        ratios = sample_ratios(shm, cache) if wallpaper is None else None
+        # Keep the diagnostic deadline active even while waiting for migration.
+        scan = wallpaper is None and (migration_ready or "first_frame_ms" not in phases or exists)
+        ratios = sample_ratios(shm, cache) if scan else None
 
         def current_frame(_path: Path, _cache: ShmCache | None, frame: Ratios | None = ratios) -> Ratios | None:
             return frame
@@ -319,18 +318,21 @@ def _wait_for_home(
         if "first_frame_ms" not in phases and ratios is not None:
             mark_phase("first_frame_ms")
         now = time.monotonic()
-        if not migration_ready and "first_frame_ms" in phases:
-            delay = 0.2
         if not widgets_started and on_first_frame and (ratios is not None or exists):
             on_first_frame()
             widgets_started = True
         if home is None:
-            if exists or has_home_ui(shm, cache, current_frame):
+            if exists or ((migration_ready or profile == "fast") and has_home_ui(shm, cache, current_frame)):
                 home = now
                 mark_phase("home_ui_seen_ms")
             elif now >= deadline and "home_wait_timeout_ms" not in phases:
                 mark_phase("home_wait_timeout_ms")
                 print(f"[xsim-boot] Home UI unseen after {diag_s}s, still polling", file=sys.stderr)
+        # The migration plist can precede the first frame by several seconds.
+        # Keep cold scans sparse until Home, then poll promptly for wallpaper.
+        delay = 0.01
+        if migration is not None and "first_frame_ms" in phases and home is None:
+            delay = COLD_HOME_POLL_S if migration_ready else 0.2
         if (
             not exists
             and home is not None

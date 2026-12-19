@@ -3723,6 +3723,7 @@ class BootTimelineTests(unittest.TestCase):
                     "register_and_import_ui_ms": 15,
                     "import_ui_ms": 15,
                     "total_in_container_launch_ms": 200,
+                    "migration_seen_ms": 650,
                     "first_frame_ms": 810,
                     "home_ui_seen_ms": 890,
                     "wallpaper_seen_ms": 900,
@@ -3757,6 +3758,7 @@ class BootTimelineTests(unittest.TestCase):
             self.assertEqual(times, sorted(times))
             by_name = {row["name"]: row["elapsed_ms"] for row in rows}
             self.assertEqual(len(rows), len(by_name))
+            self.assertEqual(by_name["migration_seen"], 650)
             self.assertEqual(by_name["display ready"], 176)
             self.assertEqual(by_name["host_services"], 185)
             self.assertEqual(by_name["launch com.apple.backboardd"], 150)

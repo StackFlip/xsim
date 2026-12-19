@@ -107,6 +107,9 @@ def phase_events(data: dict[str, Any], warnings: list[str]) -> list[Milestone]:
     if launch is None and duration is not None:
         launch = previous + duration
     phase("total_in_container_launch", launch)
+    # The migration file may appear on either side of the first frame.
+    if "migration_seen_ms" in phases:
+        events.append(Milestone("migration_seen", "boot-phases.json", phases["migration_seen_ms"]))
     for name in HOME_MILESTONES:
         phase(name, phases.get(name + "_ms"))
     if raw.get("deferred_rc", 0) != 0:
