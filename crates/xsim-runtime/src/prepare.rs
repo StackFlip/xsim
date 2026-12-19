@@ -542,7 +542,9 @@ fn bind_preparation_inputs(
     env: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     cmd.args(["--cap-drop=ALL", "--security-opt=no-new-privileges"]);
-    bind(cmd, output, "/output", "rw,Z")?;
+    // Preparation and later device containers have distinct SELinux categories.
+    // Only the private staging tree is shared. Boot mounts the result read-only.
+    bind(cmd, output, "/output", "rw,z")?;
     bind(cmd, &plan.coresim_root, "/input/coresim", "ro")?;
     if let Some(catalog) = &plan.catalog_dir {
         bind(cmd, catalog, "/input/catalog", "ro")?;
@@ -612,7 +614,7 @@ fn image_command(
         ]);
         bind(&mut cmd, &plan.dmg_path, "/ios.dmg", "ro")?;
         // The private staging directory is the only bind we may relabel.
-        bind(&mut cmd, output, "/var/lib/xsim/unpack", "rw,Z")?;
+        bind(&mut cmd, output, "/var/lib/xsim/unpack", "rw,z")?;
     } else {
         bind_preparation_inputs(&mut cmd, plan, output, power, env)?;
     }
@@ -1708,16 +1710,17 @@ print("{}")
             env_vars: &env,
         };
         let bin = root.join("bin");
-        seed_exec(&bin, "podman", "#!/bin/sh\necho '[{}]'\n");
-        let err = preflight_dmg_add(&input).unwrap_err();
-        assert!(err.contains("--catalog-dir"), "{err}");
         seed_exec(
             &bin,
             "podman",
             r#"#!/bin/sh
+if [ "$3" = pinned ]; then echo '[{}]'; exit 0; fi
 echo '[{"Id":"id","Config":{"Labels":{"io.stackflip.xsim.prepare":"1","io.stackflip.xsim.catalog":"2"}}}]'
 "#,
         );
+        let err = preflight_dmg_add(&input).unwrap_err();
+        assert!(err.contains("--catalog-dir"), "{err}");
+        input.pinned_image = "capable";
         let err = preflight_dmg_add(&input).unwrap_err();
         assert!(err.contains("power bridge"), "{err}");
         input.catalog_dir = Some(&root);
@@ -1857,7 +1860,7 @@ mod worker_tests {
                 assert!(!args.contains(":ro,Z") && !args.contains(":ro,z"));
                 assert_eq!(
                     args.split_whitespace()
-                        .filter(|arg| arg.ends_with(":rw,Z"))
+                        .filter(|arg| arg.ends_with(":rw,z"))
                         .count(),
                     1
                 );

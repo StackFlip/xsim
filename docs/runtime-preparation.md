@@ -92,6 +92,11 @@ and read-only inputs. Neither receives an engine socket. Only the new staging
 directory is writable on the host. The worker never relabels original inputs.
 On SELinux systems the container must already have read access to those files.
 An ordinary Fedora home directory may not allow it.
+The new staging directory uses the shared container label (`:rw,z`) so the
+second worker and later device containers can read the generated files.
+Boot mounts the installed runtime read-only. Rootless Podman uses a private
+label (`:rw,Z`) for the managed device session with its embedded boot scripts
+and for the socket directory.
 
 Older images, including the unchanged preview pin, still require host Python 3
 and LLVM 19. The compatibility helper and adapter sources ship under

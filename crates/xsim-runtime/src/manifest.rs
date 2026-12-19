@@ -1597,6 +1597,20 @@ impl PreparedSessionLaunch {
         }
     }
 
+    fn writable_mount_options(&self) -> (&'static str, &'static str) {
+        let socket = match self.engine {
+            ContainerEngine::Podman => "rw,Z",
+            ContainerEngine::Docker => "rw",
+        };
+        // Only the managed per-device session can be labeled for this container.
+        let session = if self.in_session_boot_script_rel().is_some() {
+            socket
+        } else {
+            "rw"
+        };
+        (socket, session)
+    }
+
     fn push_bind_mounts(
         &self,
         argv: &mut Vec<String>,
@@ -1608,10 +1622,7 @@ impl PreparedSessionLaunch {
                 argv.push(format!("{}:/etc/{name}:ro", etc_dir.join(name).display()));
             }
         }
-        let sock_opts = match self.engine {
-            ContainerEngine::Podman => "rw,Z",
-            ContainerEngine::Docker => "rw",
-        };
+        let (sock_opts, session_opts) = self.writable_mount_options();
         let sys_overlay_host = self.manifest.overlay.overlay_dir.join("usr/lib/system");
         let sys_overlay_target = format!("{CONTAINER_OVERLAY_MOUNT}/usr/lib/system");
         let mut mounts: Vec<(String, &str, &str)> = vec![
@@ -1641,7 +1652,11 @@ impl PreparedSessionLaunch {
                 CONTAINER_CORESIM_MOUNT,
                 "ro",
             ),
-            (path_str(&self.session_dir), CONTAINER_SESSION_MOUNT, "rw"),
+            (
+                path_str(&self.session_dir),
+                CONTAINER_SESSION_MOUNT,
+                session_opts,
+            ),
         ];
         if self.in_session_boot_script_rel().is_none() {
             mounts.push((
@@ -1668,8 +1683,7 @@ impl PreparedSessionLaunch {
             mounts.push((path_str(&dyld.path), CONTAINER_DYLD_CACHE_MOUNT, "ro"));
         }
         for (host, target, mode) in mounts {
-            argv.push("-v".to_owned());
-            argv.push(format!("{host}:{target}:{mode}"));
+            argv.extend(["-v".to_owned(), format!("{host}:{target}:{mode}")]);
         }
         Ok(())
     }
@@ -2907,9 +2921,16 @@ mod tests {
         );
         assert!(external.windows(2).any(|w| w == ["-v", &script_mount]));
         assert!(external.windows(2).any(|w| w == ["-v", &mount]));
+        assert!(external.contains(&format!(
+            "{}:{CONTAINER_SESSION_MOUNT}:rw",
+            launch.session_dir.display()
+        )));
         launch.session_dir = root.clone();
         let (_, staged) = launch.to_detached_run_argv().unwrap();
-        assert!(staged.contains(&format!("{}:{CONTAINER_SESSION_MOUNT}:rw", root.display())));
+        assert!(staged.contains(&format!(
+            "{}:{CONTAINER_SESSION_MOUNT}:rw,Z",
+            root.display()
+        )));
         assert!(
             !staged
                 .iter()
