@@ -897,15 +897,14 @@ def stage_boot_configurations(
     io_extra = extra_for((rt_init, "XsimIOSurfaceHostSim.dylib", "XsimXPCShmemSim.dylib"))
     net_extra = extra_for((rt_init, "XsimNetProxySim.dylib"))
     poster_extra = extra_for([lib for lib in dylibs if lib != "XsimHIDHostSim.dylib"])
+    # Start installd and securityd before migration requests them.
+    initial = device_unmigrated and boot_profile == "full"
     for label in REWRITTEN_BASE_JOBS:
         ondemand = label in ("com.apple.diagnosticd", "com.apple.installcoordinationd")
         extra = base_extra
-        # Resolve localized strings on demand during initial registration.
         if device_unmigrated and label == "com.apple.lsd":
             extra = {**base_extra, "LS_ENABLE_BUNDLE_LOCALIZATION_CACHING": "0"}
-        # Overlap installd startup with the first LaunchServices scan.
-        initial = device_unmigrated and boot_profile == "full" and label == "com.apple.mobile.installd"
-        eager = initial or label in BOOTSTRAP_DEPENDENCIES
+        eager = label in BOOTSTRAP_DEPENDENCIES or (initial and label == "com.apple.mobile.installd")
         write_rewritten_job(config_jobs, label, extra, ondemand=ondemand, run_at_load=eager)
 
     eager_ui_jobs = FULL_UI_JOBS if boot_profile == "full" else ()
@@ -942,7 +941,7 @@ def stage_boot_configurations(
         if label in eager_ui_jobs:
             stage_job(ui_jobs, label, ondemand=True, run_at_load=True)
         else:
-            stage_job(config_jobs, label)
+            stage_job(config_jobs, label, run_at_load=initial and label == "com.apple.securityd")
 
     configd_host_plist = {
         "Label": CONFIGD_HOST_ADAPTER_LABEL,

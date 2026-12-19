@@ -2468,24 +2468,28 @@ int main(void) { return calls; }
             self.assertEqual(staged["EnvironmentVariables"]["XSIM_AUDIO_HOST_BRIDGE"], "1")
             self.assertEqual(plistlib.loads(source.read_bytes()), job)
 
-    def test_installd_starts_early_only_for_initial_full_registration(self) -> None:
+    def test_initial_full_boot_overlaps_daemon_startup_with_migration(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             rr, _, _ = self._stage_fixture(root)
-            label = "com.apple.mobile.installd"
-            source = rr / f"System/Library/LaunchDaemons/{label}.plist"
-            job = {"Label": label, "MachServices": {label: True}, "KeepAlive": {"SuccessfulExit": False}}
-            source.write_bytes(plistlib.dumps(job))
+            early = ("com.apple.mobile.installd", "com.apple.securityd")
+            jobs = {}
+            for label in (*early, "com.apple.trustd"):
+                source = rr / f"System/Library/LaunchDaemons/{label}.plist"
+                job = {"Label": label, "MachServices": {label: True}, "KeepAlive": {"SuccessfulExit": False}}
+                source.write_bytes(plistlib.dumps(job))
+                jobs[label] = (source, job)
             for profile, cold in (("full", True), ("full", False), ("fast", True), ("fast", False)):
                 stage = self._stage(root, f"{profile}-{cold}", device_unmigrated=cold, boot_profile=profile)
-                payload = plistlib.loads((stage / f"config/jobs/{label}.plist").read_bytes())
-                if cold and profile == "full":
-                    self.assertIs(payload["RunAtLoad"], True)
-                else:
-                    self.assertNotIn("RunAtLoad", payload)
-                self.assertEqual(payload["MachServices"], job["MachServices"])
-                self.assertEqual(payload["KeepAlive"], job["KeepAlive"])
-                self.assertEqual(plistlib.loads(source.read_bytes()), job)
+                for label, (source, job) in jobs.items():
+                    payload = plistlib.loads((stage / f"config/jobs/{label}.plist").read_bytes())
+                    if cold and profile == "full" and label in early:
+                        self.assertIs(payload.get("RunAtLoad"), True, label)
+                    else:
+                        self.assertNotIn("RunAtLoad", payload)
+                    self.assertEqual(payload["MachServices"], job["MachServices"])
+                    self.assertEqual(payload["KeepAlive"], job["KeepAlive"])
+                    self.assertEqual(plistlib.loads(source.read_bytes()), job)
 
     def test_launch_services_dependencies_start_with_bootstrap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
