@@ -1,9 +1,128 @@
 # Linux onboarding validation, 2026-12-19
 
-**The two missing inputs can be sourced locally.** The image recipe now
-includes the validator and catalog builder. CoreSimulator comes from universal
-Xcode. The release image pin is unchanged. The earlier Fedora VM runs used
-development archives and synthetic inputs.
+**Both engines installed the runtime. Neither reached Home.** Fedora blocked
+Darling's procfs mount with SELinux enforcing. The local candidate generated
+the signature catalog and extracted CoreSimulator from universal Xcode.
+The release image pin is unchanged.
+
+## Fresh Fedora installation and first boot
+
+The guest used the official Fedora Linux 44 Cloud Edition Base Generic
+44-1.7 x86_64 image. A fresh download matched SHA-256
+`28680fe5b371a5a82ebf43a31926e086a168e59949d03969c5093e7071f90b7f`
+after verifying the Cloud checksum signature with the Fedora 44 key listed
+below. QEMU 8.2.2 with KVM used four vCPUs, 10 GiB RAM and a
+74 GiB sparse disk for each run. The separate overlays used the same clean
+base with Mesa Vulkan drivers and tracing tools. The kernel was
+6.19.10-300.fc44.x86_64. SELinux stayed enforcing with targeted policy
+43.3-1.fc44. Mesa 26.3.2 used llvmpipe with LLVM 22.1.8. No physical GPU,
+host home, shared installation or host credentials were attached.
+The disposable test disks used QEMU's unsafe write cache after the first
+Podman installation. These are functional checks only. They do not measure
+crash durability or hardware boot performance.
+
+The unprivileged guest user ran packaged xsim executables and a local
+derivative of the published runtime image. It reused the pinned Darling
+binaries and added the OCI worker and build dependencies. The image was
+loaded from local media and checked by image ID. The guest network was
+restricted during the tests. The original universal iOS 26.5 DMG (23F77)
+and universal Xcode 26.6 XIP were presented on a separate read-only volume
+with a container-readable mount context. The test supplied no SDK, catalog,
+dyld cache, extracted framework or prepared runtime.
+
+| Local candidate | SHA-256 |
+| --- | --- |
+| Host package before the Fedora fixes | `065ec44ad0aac508780acbef79a8282b6487ab70b180e8fce3b4d4a74e6a0c20` |
+| Host package with the Podman changes | `4cc4e0ec4684f50db76f04d565fabe7b49c8db314779548d17d864ccc84e1e5e` |
+| Host package with Docker mount changes | `de49b746f5bacad2b205e4086697b864fe83cc3aaf366675afb7ddf61b973435` |
+| Host package for Docker deletion retry | `f513263c469b0c8110298eb41ea30ad20f5bcaa3410544d236097fda2c50fde9` |
+| Compressed image archive | `751f0ddadbd186149e3328fc6353b4eb6c0f723aed2c527209c6a124178520cf` |
+| Image configuration digest and Podman image ID | `d02283859aad74414798204e49874b6c96f5e7c7d3847df2c00a046a18bca1be` |
+| Docker imported manifest ID | `bf681158153b9711e1980f567c558db00eeae60693d2d4d489aa85cd2d4f4cbf` |
+
+With no runtime installed, `xsim simctl runtime add` on the DMG alone
+returned 1, identified the missing CoreSimulator input and left stdout empty.
+For the positive case a small test executable called the same Rust
+`xsim_runtime::add_runtime` entry point with the local image ID. This
+exercised FUSE extraction, offline generation, compilation, validation,
+path relocation and publication. The CLI still embeds the old pin.
+This test excludes the public installer, xtoolbox import and positive CLI
+image selection. Listing, creation and boot used the packaged CLI directly.
+
+### Rootless Podman 5.8.1
+
+The first installation completed. The first launch hit a separate 60 s
+engine timeout during cold user mapping, despite a 600 s status timeout.
+After mapping finished, SELinux prevented the boot script from opening.
+A separate container could not read the installed runtime either. The
+preparation container's private SELinux category did not match the reader.
+
+On a new overlay, xsim used a shared label for newly staged output, private
+labels for the managed Podman session and sockets, and honored an extended
+Podman launch timeout. Installation completed in 31 min 57 s. The catalog
+contained 1,262 accepted paths and 1,258 distinct image and slice pairs.
+One rejection and seven unsupported paths were excluded. The manifest and
+catalog belonged to the invoking user. Three LLD version warnings matched
+the host probe below. Listing the runtime and creating an iPhone 17e passed.
+
+`XSIM_BOOTSTATUS_TIMEOUT_SECS=600 xsim simctl bootstatus "$udid" -b`
+first timed out waiting for the graphics daemon. A retry initialized
+Lavapipe and reached the in-container boot script. Two launches then
+failed with `Cannot mount procfs: Permission denied`. The Fedora audit log
+recorded a `container_t` filesystem mount denial on `proc_t` for
+`darlingserver` and Unix socket connection denials for `mdns.sock`.
+The device returned to Shutdown. The strict compatibility audit read zero
+session logs, so it gives no evidence of compatibility. An invalid catalog
+retry preserved the manifest and catalog hashes. Device deletion succeeded.
+After runtime removal the listing was empty, but the SSH command ended before
+the removal exit code could be collected.
+
+Fedora retained Python 3.14.3. An executable monitor observed an explicit
+control invocation of the system interpreter before preparation and no
+further opens through boot and removal. Failing PATH shims were untouched.
+The missing-input command was also traced with strace. The worker and boot
+scripts used the image's Python. The Podman guest's sorted RPM inventory
+digest was `ada1f0a0f2557901ab136d0f35d2d9a23797c1641c3e96d90fe24ee62f8d77a7`.
+
+### Docker CLI and Moby Engine 29.10.1
+
+Docker's containerd store reported the imported manifest digest as the
+image ID. The manifest referenced the expected configuration and the
+configuration bytes matched its SHA-256. The guest's sorted RPM inventory
+digest was `35ffc78af6e8ca391ccb28ba6ef54e3d5d5461469185db538aebec8513d696f3`.
+
+The first non-root extraction failed with `mountpoint /ios-mount not owned
+by user`. No runtime was published. A separate session fixture confirmed
+the default bind denied reads and a private label allowed them. Installing
+the updated host package gave the FUSE tmpfs to the calling UID and GID
+and labeled the managed session and sockets privately.
+
+The retry installed 23F77 in 37 min 22 s with UID and GID 1000, matching
+the catalog counts, ownership and three link warnings above. The strace
+of the host installation recorded the test executable and three Docker
+executions. The system Python monitor recorded only the control invocation
+and the failing PATH shims were untouched. Listing and iPhone 17e creation
+passed. Both boot attempts initialized the graphics daemon and failed with
+the same procfs mount denial. The audit log also recorded the mDNS socket
+denials. No device remained booted. The compatibility audit read zero logs.
+An invalid catalog retry preserved the manifest and catalog pair. Runtime
+removal returned 0 with an empty subsequent listing. Both Apple downloads
+matched their original SHA-256 hashes after the two engine runs.
+
+Device deletion removed the registry entry but returned 1. An empty
+root-owned mode-000 OverlayFS work directory remained in the deleted
+device tree. A second deletion warned and left that directory behind.
+After updating the cleanup code, the same unprivileged user retried
+cleanup on the existing tree. The trace showed a successful `rmdir` with
+no helper process. The deleted tree was gone. Only this cleanup operation
+was retested on the final package.
+
+The final offline `just check` passed 751 Rust and 261 Python tests with
+`RUST_TEST_THREADS=2` and both guests stopped. The local LLDB attach and
+optional live image test were excluded. Earlier checks while a guest was
+running failed two host memory admission tests. A separate parallel run
+also failed the device deletion selector test. The final run used the
+standard memory limits.
 
 ## Packaged catalog generation in rootless Podman
 
@@ -33,7 +152,7 @@ digest mounted the original DMG read-only using its own APFS driver,
 The xsim `just check` run passed 748 Rust and 261 Python tests. The local
 LLDB attach and optional live-image test were excluded from that run.
 
-## Preparation worker on the published image base
+## Earlier host preparation worker on the published image base
 
 An isolated Podman store received the public image by digest. Its image ID
 matched the pin. A local Buildah layer added the staged preparation files,
@@ -72,7 +191,7 @@ invoking user. The original DMG and XIP retained their SHA-256 hashes.
 The test exercised the worker directly on a mounted runtime to avoid another
 full runtime copy. It did not publish an installation, relocate paths, exercise
 the combined CLI workflow or boot a device. This was a Linux host test.
-The Fedora guests did not run this image.
+The fresh Fedora runs above used a separate build.
 
 ## Earlier host checks before image integration
 
@@ -243,8 +362,10 @@ bridge compatibility.
    publication on both engines. The unchanged pin
    `sha256:e940c8140d34451be19aa447e27713b90af956322f394fd79ec87e4776abe424`
    still needs a matching catalog, the compatibility helper, host Python and LLVM 19.
-3. Exercise the installer with release artifacts and a graphics-capable guest.
-   Verify original input hashes, add, create, Home readiness with and without
-   cache, screen, audit, live app and archive installs, document and certificate
-   operations, debugging, hosted XCTest, interruption, retry and rollback with
-   an existing runtime. None of these live acceptance gates was demonstrated.
+3. Review the procfs and host socket requirements under Fedora's enforcing
+   policy. Recheck cold startup, including the graphics daemon, and verify
+   Home with and without a cache. No usable screen or meaningful post-boot
+   audit was available. Live app and archive installs, documents, certificates,
+   debugging and hosted XCTest remain blocked by boot. Installer and xtoolbox
+   integration, interrupted real installation and rollback with an existing
+   runtime also remain open.
