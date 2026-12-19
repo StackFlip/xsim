@@ -339,6 +339,25 @@ fn commit_staged_dir(
     })
 }
 
+fn validate_extracted_coresim(
+    plan: &DmgPreflightPlan,
+    staging: &Path,
+    manifest: &PreparedRuntimeManifest,
+) -> Result<(), String> {
+    if plan.coresim_root.is_file() {
+        let dir = staging.join("CoreSimulator");
+        let expected = match plan.backend {
+            Preparation::Image { .. } => PathBuf::from("/output/CoreSimulator"),
+            Preparation::Host { .. } => dir.canonicalize().map_err(|e| e.to_string())?,
+        };
+        if manifest.coresim.coresim_root != expected {
+            return Err("unexpected extracted CoreSimulator path".to_owned());
+        }
+        validate_coresim_root(&dir)?;
+    }
+    Ok(())
+}
+
 fn prepare_dmg_runtime(
     input: &RuntimeAddInput<'_>,
     on_progress: &mut dyn FnMut(&str),
@@ -365,6 +384,7 @@ fn prepare_dmg_runtime(
     run_prepare_script(&plan, input, &staging, on_progress)?;
     let manifest = PreparedRuntimeManifest::from_file(&staging.join("prepared-manifest.json"))?;
     validate_safe_runtime_version(&manifest.runtime_version)?;
+    validate_extracted_coresim(&plan, &staging, &manifest)?;
     let platform_dir = input.runtimes_dir.join("ios");
     let dest_dir = platform_dir.join(&manifest.runtime_version);
     let flags = publication_flags(&dest_dir, &manifest.runtime_version)?;
@@ -616,11 +636,13 @@ fn run_image_worker(
             return Err(format!("missing or invalid worker output: {name}"));
         }
     }
-    let cs = plan
-        .coresim_root
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-    rewrite_json_path_prefixes(&receipt, &[Path::new("/input/coresim")], &cs, Some(&cs))?;
+    if plan.coresim_root.is_dir() {
+        let cs = plan
+            .coresim_root
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        rewrite_json_path_prefixes(&receipt, &[Path::new("/input/coresim")], &cs, Some(&cs))?;
+    }
     if let Some(cache) = &plan.dyld_cache_dir {
         let cache = cache.canonicalize().map_err(|e| e.to_string())?;
         rewrite_json_path_prefixes(&receipt, &[Path::new("/input/dyld")], &cache, None)?;
@@ -721,13 +743,35 @@ fn apply_child_env(
     }
 }
 
+// A directory used for boot must already contain the assets. Only DMG preparation
+// can materialize an archive in the private runtime staging directory.
+fn resolve_coresim_source(source: &Path) -> Result<PathBuf, String> {
+    let package = source.join("Contents/Resources/Packages/XcodeSystemResources.pkg");
+    let archive = if source.is_file() {
+        source
+    } else if package.is_file() {
+        &package
+    } else {
+        validate_coresim_root(source)?;
+        return Ok(source.to_path_buf());
+    };
+    let mut magic = [0; 4];
+    File::open(archive)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .map_err(|e| format!("read Xcode archive header: {e}"))?;
+    if &magic != b"xar!" {
+        return Err("expected a universal Xcode XIP or XcodeSystemResources.pkg".to_owned());
+    }
+    Ok(archive.to_path_buf())
+}
+
 fn resolve_coresim_preflight(
     input: &RuntimeAddInput<'_>,
     issues: &mut Vec<String>,
 ) -> Option<PathBuf> {
     if let Some(explicit) = input.coresim_root {
-        return match validate_coresim_root(explicit) {
-            Ok(()) => Some(explicit.to_path_buf()),
+        return match resolve_coresim_source(explicit) {
+            Ok(path) => Some(path),
             Err(err) => {
                 issues.push(format!(
                     "invalid `--coresim-root` ({}): {err}",
@@ -739,8 +783,8 @@ fn resolve_coresim_preflight(
     }
     if let Some(env_val) = non_empty_env(input.env_vars, "XSIM_CORESIM_ROOT") {
         let cand = PathBuf::from(env_val);
-        return match validate_coresim_root(&cand) {
-            Ok(()) => Some(cand),
+        return match resolve_coresim_source(&cand) {
+            Ok(path) => Some(path),
             Err(err) => {
                 issues.push(format!(
                     "invalid `XSIM_CORESIM_ROOT` ({}): {err}",
@@ -759,7 +803,7 @@ fn resolve_coresim_preflight(
         }
     }
     issues.push(
-        "missing CoreSimulator frameworks/profiles: pass `--coresim-root <dir>` or set `XSIM_CORESIM_ROOT` (no existing prepared runtime in `XSIM_RUNTIMES_DIR` provides CoreSimulator assets)".to_owned(),
+        "missing CoreSimulator frameworks/profiles: pass a universal Xcode XIP, Xcode.app, XcodeSystemResources.pkg or extracted tree via `--coresim-root` or `XSIM_CORESIM_ROOT`".to_owned(),
     );
     None
 }
@@ -1357,6 +1401,24 @@ mod tests {
     }
 
     #[test]
+    fn coresim_source_accepts_only_xar_or_installed_assets() {
+        let root = fresh_dir("coresim-source");
+        let package = root.join("Xcode.app/Contents/Resources/Packages/XcodeSystemResources.pkg");
+        fs::create_dir_all(package.parent().unwrap()).unwrap();
+        fs::write(&package, b"not a package").unwrap();
+        assert!(resolve_coresim_source(&package).is_err());
+        assert!(resolve_coresim_source(&root.join("Xcode.app")).is_err());
+        fs::write(&package, b"xar!").unwrap();
+        assert_eq!(
+            resolve_coresim_source(&root.join("Xcode.app")).unwrap(),
+            package
+        );
+        assert_eq!(resolve_coresim_source(&package).unwrap(), package);
+        assert!(validate_coresim_root(&package).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn dmg_preflight_fails_fast_without_leaving_partial_dirs_or_forged_catalogs() {
         let root = fresh_dir("preflight-fail");
         let runtimes = root.join("runtimes");
@@ -1513,6 +1575,9 @@ mod tests {
 args = sys.argv[1:]
 out_dir = pathlib.Path(args[args.index("--out-dir") + 1])
 coresim = pathlib.Path(args[args.index("--coresim-root") + 1])
+if coresim.is_file() and coresim.read_bytes() == b"xar!resources":
+    import shutil
+    coresim = shutil.copytree(coresim.parent / "coresim", out_dir / "CoreSimulator")
 rr = out_dir / "RuntimeRoot"
 (rr / "sbin").mkdir(parents=True, exist_ok=True)
 (rr / "sbin/launchd_sim").write_bytes(b"sim")
@@ -1547,6 +1612,35 @@ print("{}")
             ("XSIM_SKIP_DEV_FUSE_CHECK".to_owned(), "1".to_owned()),
         ]);
         (dmg, cs, cat, env)
+    }
+
+    #[test]
+    fn archive_staging_requires_a_complete_root_and_relocates_it() {
+        let root = fresh_dir("archive-staging");
+        let runtimes = root.join("runtimes");
+        let (dmg, _cs, cat, env) = seed_mock_dmg_env(&root);
+        let source = root.join("Xcode.xip");
+        let input = RuntimeAddInput {
+            path: &dmg,
+            coresim_root: Some(&source),
+            catalog_dir: Some(&cat),
+            dyld_cache_dir: None,
+            runtimes_dir: &runtimes,
+            engine: ContainerEngine::Podman,
+            pinned_image: "ghcr.io/stackflip/xsim-runtime@sha256:00",
+            env_vars: &env,
+        };
+        fs::write(&source, b"xar!incomplete").unwrap();
+        assert!(add_runtime(&input, &mut |_| {}).is_err());
+        assert!(fs::read_dir(&runtimes).unwrap().next().is_none());
+        fs::write(&source, b"xar!resources").unwrap();
+        let dest = add_runtime(&input, &mut |_| {}).unwrap().dest_dir;
+        let manifest =
+            PreparedRuntimeManifest::from_file(&dest.join("prepared-manifest.json")).unwrap();
+        assert_eq!(manifest.coresim.coresim_root, dest.join("CoreSimulator"));
+        validate_coresim_root(&manifest.coresim.coresim_root).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"xar!resources");
+        remove_tree_forced(&root).unwrap();
     }
 
     #[test]

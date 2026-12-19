@@ -22,9 +22,9 @@ paired with native Linux Metal-on-Vulkan rendering, headless streaming (`serve-s
 ## Install
 
 **Before downloading an Apple simulator runtime**, check the [preparation requirements](docs/runtime-preparation.md).
-A simulator DMG alone is insufficient. You also need CoreSimulator frameworks and profiles
-and a matching verified signature catalog. This preview has no verified way to produce that
-catalog from a fresh Xcode installation.
+A simulator DMG alone is insufficient. For iOS 26.5, xsim can read CoreSimulator
+from a universal Xcode archive. The release still needs a separately generated
+signature catalog for that exact runtime.
 
 The recommended way to install and manage `xsim` (alongside its digest-pinned OCI runtime image and Apple Simulator runtime setup) is via [`xtoolbox`](https://github.com/StackFlip/xtoolbox) on the Nightly channel:
 

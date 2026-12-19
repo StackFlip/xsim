@@ -25,6 +25,7 @@ REPO_ROOT = RUNTIME_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from runtime import coresim_archive  # noqa: E402
 from runtime.adhoc_codesign import sign_macho_adhoc  # noqa: E402
 from runtime.common import (  # noqa: E402
     CONTAINER_DYLD_CACHE_MOUNT,
@@ -182,7 +183,9 @@ def _is_hex(value: str, length: int) -> bool:
     return len(value) == length and all(c in "0123456789abcdef" for c in value)
 
 
-def verify_and_install_catalog_v2(catalog_dir: Path, out_catalog_dir: Path) -> dict[str, object]:
+def verify_and_install_catalog_v2(
+    catalog_dir: Path, out_catalog_dir: Path, *, launchd_sim: Path | None = None
+) -> dict[str, object]:
     """Validate XSIM_CATALOG_V2 (`server.v2.tsv` + `entitlements.bin`) and install `0444` copies."""
     catalog_dir = Path(catalog_dir)
     tsv_src = catalog_dir / "server.v2.tsv"
@@ -211,6 +214,9 @@ def verify_and_install_catalog_v2(catalog_dir: Path, out_catalog_dir: Path) -> d
     if not _is_hex(gen_sha, 64) or not _is_hex(ent_sha, 64):
         raise ValueError("Malformed SHA-256 in XSIM_CATALOG_V2 header")
 
+    prefix = ENTITLEMENTS_MAGIC + gen_sha.encode("ascii") + b"\n"
+    if not ent_bytes.startswith(prefix):
+        raise ValueError("entitlements.bin generation does not match server.v2.tsv")
     actual_ent_sha = sha256_bytes(ent_bytes)
     if actual_ent_sha != ent_sha:
         raise ValueError(f"entitlements.bin SHA mismatch: header={ent_sha}, actual={actual_ent_sha}")
@@ -240,13 +246,21 @@ def verify_and_install_catalog_v2(catalog_dir: Path, out_catalog_dir: Path) -> d
                 continue
             if not _is_hex(blob_sha, 64):
                 raise ValueError(f"Line {line_no}: invalid blob sha at col {idx}")
-            if off < 0 or length < 0 or off > len(ent_bytes) or length > len(ent_bytes) - off:
+            if off < len(prefix) or length < 0 or off > len(ent_bytes) or length > len(ent_bytes) - off:
                 raise ValueError(f"Line {line_no}: span out of entitlements.bin bounds")
             blob = ent_bytes[off : off + length]
             if sha256_bytes(blob) != blob_sha:
                 raise ValueError(f"Line {line_no}: blob SHA mismatch at col {idx}")
             if magic is not None and (len(blob) < 8 or struct.unpack_from(">II", blob, 0) != (magic, length)):
                 raise ValueError(f"Line {line_no}: invalid slot magic {magic:#x} at col {idx}")
+
+    if launchd_sim is not None:
+        # A consistent pair can still belong to another runtime build. This checks
+        # membership only. The catalog producer must validate the signatures.
+        info = launchd_sim.stat()
+        candidates = _catalog_candidates(lines[1:]).get(info.st_size)
+        if candidates is None or _hash_candidate(launchd_sim, info, candidates) is None:
+            raise ValueError("Signature catalog does not match this runtime's launchd_sim image and slice")
 
     make_tree_writable_for_replace(out_catalog_dir)
     if out_catalog_dir.exists():
@@ -2185,6 +2199,11 @@ def prepare_runtime(
     out_dir.mkdir(parents=True, exist_ok=True)
     check_disk_floor(out_dir, min_free_gib)
 
+    if coresim_root.is_file():
+        source = coresim_root
+        coresim_root = out_dir / "CoreSimulator"
+        coresim_archive.extract(source, coresim_root)
+        coresim_root.chmod(0o555)
     coresim_info = verify_coresim_root(coresim_root, device_profile)
     dyld_cache_info = verify_dyld_cache_dir(dyld_cache_dir)
 
@@ -2248,7 +2267,7 @@ def prepare_runtime(
                 force=rebuild_dyld_cache,
                 min_free_gib=min_free_gib,
             )
-        catalog_info = verify_and_install_catalog_v2(catalog_dir, out_dir / "catalog")
+        catalog_info = verify_and_install_catalog_v2(catalog_dir, out_dir / "catalog", launchd_sim=launchd_sim)
         index_job = cache_pool.submit(
             build_runtime_indexes,
             resolved_rr,
@@ -2496,7 +2515,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Copy RuntimeRoot into <out-dir>/RuntimeRoot (read-only) to avoid FUSE overhead during boot",
     )
     parser.add_argument("--reunpack", action="store_true", help="Force re-unpacking RuntimeRoot if already present")
-    parser.add_argument("--coresim-root", type=Path, help="CoreSimulator framework + profiles tree")
+    parser.add_argument(
+        "--coresim-root", type=Path, help="CoreSimulator tree, universal Xcode XIP or XcodeSystemResources.pkg"
+    )
     parser.add_argument("--device-profile", type=Path, help="Explicit device profile.plist under --coresim-root")
     parser.add_argument("--catalog-dir", type=Path, help="Verified XSIM_CATALOG_V2 directory")
     parser.add_argument("--dyld-cache-dir", type=Path, help="Optional uncompressed dyld_sim_shared_cache_x86_64 dir")

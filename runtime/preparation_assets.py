@@ -7,6 +7,7 @@ MODULES = (
     "prepare_worker.py",
     "prepare_runtime.py",
     "common.py",
+    "coresim_archive.py",
     "adhoc_codesign.py",
     "phase_g_webinspector_bridge.py",
     "phase_g_xcuitest_bridge.py",

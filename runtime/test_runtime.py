@@ -350,6 +350,14 @@ class ParallelPreparationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "26.5"):
             prepare()
         version.write_bytes(plistlib.dumps({"ProductVersion": "26.5", "ProductBuildVersion": "fixture"}))
+        with self.assertRaisesRegex(ValueError, "launchd_sim"):
+            prepare()
+        self.assertFalse((self.base / "prepared-manifest.json").exists())
+        launchd = b"test" * 1024
+        (self.rr / "sbin/launchd_sim").write_bytes(launchd)
+        table = catalog / "server.v2.tsv"
+        digest = hashlib.sha256(launchd).hexdigest()
+        table.write_text(table.read_text().replace("a" * 64, digest).replace("b" * 64, digest))
         receipt = prepare()
         self.assertEqual(receipt["image_id"], "image-id")
         self.assertIsNone(receipt["dyld_cache"])
@@ -603,6 +611,15 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertEqual(res["entitlements_sha256"], ent_sha)
             self.assertEqual(res["record_count"], 1)
             self.assertEqual((cat_out / "server.v2.tsv").stat().st_mode & 0o777, 0o444)
+
+            # Each generation has its own entitlement pack, even if its full digest is correct.
+            table = cat_in / "server.v2.tsv"
+            original = table.read_text()
+            table.write_text(original.replace("1" * 64, "2" * 64, 1))
+            with self.assertRaisesRegex(ValueError, "generation"):
+                prepare_runtime.verify_and_install_catalog_v2(cat_in, root / "mismatched")
+            self.assertFalse((root / "mismatched").exists())
+            table.write_text(original)
 
             # Corrupt entitlements rejects cleanly
             (cat_in / "entitlements.bin").write_bytes(b"corrupt")

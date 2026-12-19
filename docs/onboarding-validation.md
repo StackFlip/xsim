@@ -1,11 +1,70 @@
 # Linux onboarding validation, 2026-12-19
 
-**Clean installation remains blocked.** These are local development builds using the
-host release packager. No version, release, image pin or Apple artifact changed.
-No user-owned DMG, Xcode archive, CoreSimulator root, simulator SDK or verified
-catalog was supplied to this run. An empty DMG exercises preflight only.
+**The two missing inputs can be sourced locally.** The follow-up host test below
+used original Apple downloads and an independent validator. A clean installation
+still needs product integration and a real boot test. The earlier Fedora VM
+runs used only development archives and synthetic inputs.
 
-## Reproduction
+## Follow-up on the Linux host
+
+The universal iOS 26.5 simulator DMG mounted read-only with the pinned APFS
+driver (`ce52f68e`) and reported build 23F77. It contained the iOS runtime,
+including x86_64 and arm64 slices of `launchd_sim`. It lacked the required
+host CoreSimulator tree and DeviceTypes directory. The x86_64 trampoline
+checks and generation of the kernel import stub passed. These checks did
+not compile or link a bridge.
+
+The universal Xcode 26.6 XIP contained
+`Xcode.app/Contents/Resources/Packages/XcodeSystemResources.pkg`. The new
+extractor read that package without running any installer. It selected 1,003
+files (13,258,475 bytes) in 64 seconds on this host. The preparation verifier
+found CoreSimulator 1051.55 and the iPhone 17e profile among 124 profiles.
+Both SimFramebuffer binaries and SimulatorHID contained x86_64 slices.
+The XIP also contained simulator SDK metadata. Optional SDK extraction and
+appctl compilation were outside this check.
+
+An independent offline catalog builder at revision `311f75f3` ran from
+isolated temporary storage using host Python 3.12.3, cryptography 41.0.7
+and OpenSSL 3.0.13. It used the root certificate embedded in the signed
+`launchd_sim` only after matching its DER SHA-256 to the validator's independent
+Apple root pin. No previous installation, catalog or developer cache supplied
+any validation result. The builder and its dependencies are outside the xsim
+payload. The policy does not evaluate certificate expiration and reports
+unavailable revocation evidence as unknown.
+
+The scan took 285 seconds with zero inventory errors. Of 1,269 executable
+images, 1,261 were accepted, including SpringBoard, launchd_sim, installd and
+lsd. One was rejected and seven were unsupported, including
+`launchd_sim_trampoline`. None of the eight was added to the catalog.
+The results indicate coverage of this validation policy only.
+
+The xsim preparation verifier accepted the generation and entitlement pack,
+including the image and slice check for `launchd_sim`. Building both indexes
+against the read-only runtime yielded 727,771 inode entries and 1,262 file
+matches. Some paths contain identical images. All 1,258 distinct image and
+slice digest pairs from the catalog matched, with no missing pair. A standalone
+test compiled the unmodified `SignatureCatalog` reader at the pinned server
+revision `4bf09482`. It loaded zero records for an incorrect entitlement
+digest and all 1,258 distinct records for the generated pair.
+
+Both original downloads retained their initial SHA-256 hashes. These checks
+used temporary files on the host and did not install a runtime or start a
+device. They establish local derivation and reader compatibility. The
+installer, image build, cache-free boot and Home readiness remain unproven.
+
+For the CLI preflight, the engine was intentionally absent from `PATH`
+to avoid launching a container. With the real DMG alone, the CLI reported
+missing CoreSimulator, catalog and engine. Adding `--coresim-root` with
+the XIP cleared the CoreSimulator diagnostic. Adding `--catalog-dir` with
+the generated pair left only the missing engine. All three commands exited
+1 with empty stdout and left the runtime uninstalled.
+
+The follow-up xsim `just check` passed 746 Rust tests and 258 Python tests.
+The local LLDB attach and live OCI image tests did not run.
+
+## Earlier Fedora VM tests
+
+### Reproduction
 
 Fedora Linux 44 Cloud Edition, Base Generic 44-1.7 x86_64, kernel
 6.19.10-300.fc44.x86_64. The 583729152-byte qcow2 matched the SHA-256 from
@@ -40,7 +99,7 @@ had 85 entries including the helper, imports, adapter sources and Linux power
 bridge. Both archives used development-profile binaries. They do not identify
 published release assets.
 
-## Results
+### Results
 
 With empty state, `xsim simctl runtime add ios.dmg` exited 1. Preview.3 reported
 missing CoreSimulator frameworks and profiles, the signature catalog, the
@@ -106,9 +165,10 @@ bridge compatibility.
 
 ## Remaining gates
 
-1. Establish a supported local producer of the validated signature catalog and
-   a verified source of the [CoreSimulator prerequisites](runtime-preparation.md).
-   A simulator DMG alone is insufficient. Xcode sufficiency is unknown.
+1. Provide a supported, independently reviewed catalog producer with pinned
+   dependencies and a compatible license. Verify the eight exclusions against
+   the boot and application workflows. The [CoreSimulator prerequisites](runtime-preparation.md)
+   were satisfied on the host with Xcode 26.6 and iOS 26.5.
 2. Build and inspect a candidate OCI image in isolation. Check host power bridge
    linkage, compiler and FUSE operation, image size, cold preparation and stable
    metadata after publication. The unchanged pin
