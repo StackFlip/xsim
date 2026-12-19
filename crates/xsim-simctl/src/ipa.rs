@@ -1,10 +1,10 @@
 //! Prepare unencrypted iOS bundles for simulator installation without changing the input.
 
+use crate::install_archive::{download_archive, extract_archive};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use plist::Value;
 use sha2::{Digest, Sha256};
@@ -30,7 +30,7 @@ const HEADER_SIZE: usize = 32;
 const SIGNATURE_COMMAND_SIZE: usize = 16;
 const HASH_PAGE_SIZE: usize = 4096;
 
-fn invalid(message: impl Into<String>) -> io::Error {
+pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
@@ -302,174 +302,6 @@ fn copy_bundle(root: &Path, dest: &Path, entries: &[PathBuf]) -> io::Result<()> 
 }
 
 /// Wall-clock deadline includes DNS, TLS, redirects and slow streaming bodies.
-const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-
-// Use the same isolated Python standard library as extraction. Connect directly
-// so proxy variables cannot route a loopback-only test request off the host.
-const DOWNLOAD: &str = r"
-import http.client, ipaddress, os, sys, urllib.parse
-MAX_BYTES = 512 * 1024 * 1024
-MAX_REDIRECTS = 3
-CHUNK_BYTES = 64 * 1024
-SOCKET_TIMEOUT = 15
-
-def connect(parts, secure):
-    host = parts.hostname
-    if parts.scheme == 'http' and not secure:
-        if host == 'localhost':
-            host = '127.0.0.1'
-        try:
-            addr = ipaddress.ip_address(host)
-        except ValueError:
-            sys.exit('HTTP requires loopback')
-        if not addr.is_loopback:
-            sys.exit('HTTP requires loopback')
-        return http.client.HTTPConnection(str(addr), parts.port, timeout=SOCKET_TIMEOUT)
-    if parts.scheme != 'https' or not host:
-        sys.exit('HTTPS required')
-    return http.client.HTTPSConnection(host, parts.port, timeout=SOCKET_TIMEOUT)
-
-def save(response):
-    size = response.getheader('Content-Length')
-    if size is not None:
-        if not size.isdecimal() or int(size) > MAX_BYTES:
-            sys.exit('invalid or excessive Content-Length')
-        if response.getheader('Transfer-Encoding'):
-            sys.exit('ambiguous body length')
-    total = 0
-    with open(sys.argv[1], 'xb') as output:
-        while chunk := response.read(min(CHUNK_BYTES, MAX_BYTES - total + 1)):
-            total += len(chunk)
-            if total > MAX_BYTES:
-                sys.exit('byte limit exceeded')
-            output.write(chunk)
-    if not total or (size is not None and total != int(size)):
-        sys.exit('empty or incomplete body')
-
-def download(url):
-    secure = False
-    for _ in range(MAX_REDIRECTS + 1):
-        parts = urllib.parse.urlsplit(url)
-        if parts.username is not None or not parts.hostname or chr(92) in parts.netloc:
-            sys.exit('invalid host or credentials, HTTP requires loopback')
-        conn = connect(parts, secure)
-        secure = parts.scheme == 'https'
-        try:
-            target = urllib.parse.urlunsplit(('', '', parts.path or '/', parts.query, ''))
-            conn.request('GET', target)
-            response = conn.getresponse()
-            if response.status == 200:
-                return save(response)
-            location = response.getheader('Location')
-            if response.status not in (301,302,303,307,308) or not location:
-                sys.exit('HTTP status ' + str(response.status))
-            url = urllib.parse.urljoin(url, location)
-        finally:
-            conn.close()
-    sys.exit('redirect limit exceeded')
-
-try:
-    download(os.environ.pop('XSIM_INSTALL_URL'))
-except Exception:
-    sys.exit('invalid URL or network transfer failed')
-";
-
-fn download_archive(url: &str, root: &Path) -> io::Result<PathBuf> {
-    let dest = root.join("download.ipa");
-    let output = crate::session::bounded_output(
-        Command::new("python3")
-            .args(["-I", "-c", DOWNLOAD])
-            .arg(&dest)
-            .env("XSIM_INSTALL_URL", url),
-        DOWNLOAD_TIMEOUT,
-    )
-    .map_err(|err| io::Error::other(format!("download: {err}")))?;
-    if !output.status.success() {
-        return Err(invalid(format!(
-            "download: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(dest)
-}
-
-// Validate the complete member list before writing. Use the same open archive and
-// member objects for both passes, never restoring links, device nodes or ownership.
-const EXTRACT: &str = r"
-import os, pathlib, stat, sys, tarfile, zipfile
-MAX_ENTRIES = 65_536
-MAX_ENTRY_BYTES = 2 * 1024 * 1024 * 1024
-MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
-CHUNK_BYTES = 64 * 1024
-
-def check_sizes(size, total):
-    if size > MAX_ENTRY_BYTES:
-        sys.exit('archive entry exceeds byte limit')
-    if total > MAX_TOTAL_BYTES:
-        sys.exit('archive exceeds total byte limit')
-
-source, root = sys.argv[1:]
-with open(source, 'rb') as f:
-    header = f.read(262)
-    f.seek(0)
-    zipped = header.startswith(b'PK\x03\x04')
-    if not zipped and not (header.startswith(b'\x1f\x8b') or header[257:262] == b'ustar'):
-        sys.exit('expected an .app directory, .ipa, zip, tar or gzip archive')
-    with (zipfile.ZipFile(f) if zipped else tarfile.open(fileobj=f, mode='r:*')) as archive:
-        entries = []
-        declared = 0
-        members = archive.infolist() if zipped else archive
-        for count, member in enumerate(members, 1):
-            if count > MAX_ENTRIES:
-                sys.exit('archive exceeds entry count limit')
-            size = member.file_size if zipped else member.size
-            declared += size
-            check_sizes(size, declared)
-            if zipped:
-                name, mode, directory = member.orig_filename, member.external_attr >> 16, member.is_dir()
-                regular = stat.S_IFMT(mode) in (0, stat.S_IFREG, stat.S_IFDIR)
-            else:
-                name, mode, directory = member.name, member.mode, member.isdir()
-                regular = directory or member.isfile()
-            path = pathlib.PurePosixPath(name)
-            if not regular or path.is_absolute() or '..' in path.parts or '\0' in name or '\\' in name:
-                sys.exit('unsafe archive entry: ' + repr(name))
-            if '__MACOSX' not in path.parts:
-                entries.append((member, pathlib.Path(root) / path, directory, mode))
-        total = 0
-        for member, target, directory, mode in entries:
-            if directory:
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with (archive.open(member) if zipped else archive.extractfile(member)) as src:
-                with target.open('xb') as dst:
-                    written = 0
-                    while chunk := src.read(CHUNK_BYTES):
-                        written += len(chunk)
-                        total += len(chunk)
-                        check_sizes(written, total)
-                        dst.write(chunk)
-            os.chmod(target, 0o755 if mode & 0o111 else 0o644)
-";
-
-fn extract_archive(path: &Path, root: &Path) -> io::Result<()> {
-    let out = Command::new("python3")
-        .args(["-I", "-c", EXTRACT])
-        .arg(path)
-        .arg(root)
-        .output()
-        .map_err(|err| io::Error::other(format!("start python3 for archive extraction: {err}")))?;
-    if !out.status.success() {
-        return Err(invalid(format!(
-            "extract {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(())
-}
-
 fn find_app(root: &Path) -> io::Result<PathBuf> {
     let mut dirs = vec![root.to_owned()];
     let mut app = None;

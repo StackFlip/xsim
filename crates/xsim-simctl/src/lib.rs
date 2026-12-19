@@ -10,6 +10,7 @@ pub mod execute;
 pub mod extra_cmds;
 pub mod gdb_stub;
 mod icon_cache;
+mod install_archive;
 mod io_cmd;
 pub mod ipa;
 pub mod net_mock;
@@ -26,6 +27,7 @@ pub mod web_inspector;
 pub mod xctest;
 
 pub use dev_ops::exec_frontmost;
+pub use io_cmd::import_mapped_document;
 pub use parse_dev::*;
 
 use std::collections::BTreeMap;

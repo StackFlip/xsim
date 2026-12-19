@@ -740,3 +740,55 @@ fn addfile_uses_registered_local_storage_and_rejects_symlinks() {
     assert_eq!(push(&[&source]).exit_code, 1);
     assert!(parse_simctl_args(&["io".into(), "addfile".into(), udid]).is_err());
 }
+
+#[test]
+fn ambiguous_transfer_length_leaves_no_download() {
+    let fixture = Fixture::new();
+    let (url, server) = serve_archive(
+        b"0\r\n\r\n".to_vec(),
+        "200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked",
+    );
+    let err = prepare_install_app(&url, TargetArch::X86_64, &fixture.0).unwrap_err();
+    server.join().unwrap();
+    assert!(err.to_string().contains("download"));
+    assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
+}
+
+#[test]
+fn rejects_truncated_gzip_trailer_and_cleans_scratch() {
+    let fixture = Fixture::new();
+    fixture.app(&macho(X86, 7, false), "iPhoneSimulator");
+    let archive = fixture.archive("tgz", "");
+    let file = fs::OpenOptions::new().write(true).open(&archive).unwrap();
+    file.set_len(file.metadata().unwrap().len() - 4).unwrap();
+    let scratch = fixture.0.join("scratch");
+    assert!(prepare_install_app(&archive, TargetArch::X86_64, &scratch).is_err());
+    assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
+}
+
+#[test]
+fn relative_redirects_stop_after_three_hops() {
+    use std::io::{BufRead, BufReader, Write};
+    let fixture = Fixture::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/one", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: /next\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        }
+    });
+    let err = prepare_install_app(Path::new(&url), TargetArch::X86_64, &fixture.0).unwrap_err();
+    assert!(err.to_string().contains("redirect limit"), "{err}");
+    server.join().unwrap();
+    assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
+}

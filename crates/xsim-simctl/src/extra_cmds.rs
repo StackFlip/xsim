@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, hash_map::DefaultHasher};
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -857,7 +857,6 @@ fn install_certs(
     SimctlOutcome::ok_text(String::new())
 }
 
-#[derive(Serialize)]
 struct TrustRow<'a> {
     sha256: [u8; 32],
     subj: Vec<u8>,
@@ -874,46 +873,41 @@ fn trust_row(der: &[u8]) -> Result<TrustRow<'_>, String> {
     })
 }
 
-const WRITE_TRUST_STORE: &str = r#"
-import json, os, plistlib, sqlite3, sys
-rows = json.load(sys.stdin.buffer)
-settings = plistlib.dumps([], fmt=plistlib.FMT_XML)
-with sqlite3.connect(sys.argv[1]) as db:
-    db.execute("""CREATE TABLE IF NOT EXISTS tsettings(
-        sha256 BLOB NOT NULL DEFAULT '', subj BLOB NOT NULL DEFAULT '',
-        tset BLOB, data BLOB, uuid BLOB NOT NULL DEFAULT '', UNIQUE(sha256,uuid))""")
-    db.execute('CREATE INDEX IF NOT EXISTS isubj ON tsettings(subj)')
-    db.executemany('INSERT OR REPLACE INTO tsettings(sha256,subj,tset,data,uuid) VALUES(?,?,?,?,?)',
-        ((bytes(r['sha256']),bytes(r['subj']),settings,bytes(r['data']),b'') for r in rows))
-os.chmod(sys.argv[1], 0o666)
-"#;
-
 fn write_trust_store(dir: &Path, rows: &[TrustRow<'_>]) -> Result<(), String> {
-    let mut child = Command::new("python3")
-        .args(["-I", "-c", WRITE_TRUST_STORE])
-        .arg(dir.join("TrustStore.sqlite3"))
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("start TrustStore.sqlite3 writer: {e}"))?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or_else(|| "missing TrustStore writer stdin".to_owned())
-        .and_then(|input| {
-            serde_json::to_writer(std::io::BufWriter::new(input), rows)
-                .map_err(|e| format!("send TrustStore rows: {e}"))
-        });
-    let result = child
-        .wait_with_output()
-        .map_err(|e| format!("wait for TrustStore writer: {e}"))?;
-    if !result.status.success() {
-        return Err(format!(
-            "write TrustStore.sqlite3: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        ));
-    }
-    written
+    use rusqlite::{Connection, OpenFlags, params};
+
+    let path = dir.join("TrustStore.sqlite3");
+    let mut settings = Vec::new();
+    plist::Value::Array(Vec::new())
+        .to_writer_xml(&mut settings)
+        .map_err(|e| e.to_string())?;
+    let write = || -> rusqlite::Result<()> {
+        let mut db = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tsettings(
+            sha256 BLOB NOT NULL DEFAULT '', subj BLOB NOT NULL DEFAULT '',
+            tset BLOB, data BLOB, uuid BLOB NOT NULL DEFAULT '', UNIQUE(sha256,uuid));
+            CREATE INDEX IF NOT EXISTS isubj ON tsettings(subj);",
+        )?;
+        for row in rows {
+            tx.execute(
+                "INSERT OR REPLACE INTO tsettings(sha256,subj,tset,data,uuid)
+                VALUES(?1,?2,?3,?4,x'')",
+                params![row.sha256, row.subj, settings, row.data],
+            )?;
+        }
+        tx.commit()
+    };
+    write().map_err(|e| format!("write TrustStore.sqlite3: {e}"))?;
+    crate::io_cmd::open_path(&path, rustix::fs::OFlags::RDONLY)
+        .and_then(|file| file.set_permissions(fs::Permissions::from_mode(0o666)))
+        .map_err(|e| format!("set TrustStore.sqlite3 permissions: {e}"))
 }
 
 fn write_cert_artifacts(
@@ -1403,4 +1397,22 @@ fn format_openstep_atom(val: &str) -> String {
     }
     let escaped = val.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
+}
+
+#[cfg(test)]
+mod trust_store_tests {
+    use super::*;
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "isolated temporary test fixture")]
+    fn refuse_symlink_database() {
+        let dir = std::env::temp_dir().join(format!("trust-{}", nonce_tag()));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("other");
+        std::os::unix::fs::symlink(&target, dir.join("TrustStore.sqlite3")).unwrap();
+        let result = write_trust_store(&dir, &[]);
+        let untouched = !target.exists();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(result.is_err() && untouched);
+    }
 }

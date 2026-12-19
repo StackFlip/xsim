@@ -8,6 +8,10 @@ Keep the transitive tree minimal and respect crate-level license boundaries
 
 | Crate | Pulled in by | License | Role |
 | --- | --- | --- | --- |
+| `flate2` `=1.1.11`, `tar` `=0.4.46` | `xsim-simctl` | `MIT OR Apache-2.0` | Streaming gzip and tar install inputs. |
+| `zip` `=8.6.0` | `xsim-simctl` | `MIT` | IPA and ZIP member inspection and extraction with deflate. |
+| `ureq` `=3.4.0`, `url` `=2.5.9` | `xsim-simctl` | `MIT OR Apache-2.0` | HTTPS installs with rustls and explicit redirect validation. |
+| `rusqlite` `=0.37.0` | `xsim-simctl` | `MIT` | Offline certificate writes with bundled public-domain SQLite. |
 | `plist` `=1.10.5` | `xsim-simctl` | `MIT` | Binary/XML Info.plist and simulator runtime plist parsing (`simctl`). |
 | `png` `=0.18.1` | `xsim-serve`, `xsim-simctl` (Stage I) | `MIT OR Apache-2.0` | Pure-Rust PNG screenshot encoding/decoding (`/screenshot.png`, `simctl io screenshot`, A11y contrast). |
 | `ash` `=0.38.0` (`std`, `loaded`) | `xsim-viewer` | `MIT OR Apache-2.0` | Dynamic Vulkan loader & zero-copy swapchain presentation. |
