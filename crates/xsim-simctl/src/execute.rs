@@ -1543,6 +1543,30 @@ fn bootstatus_frames(record: &SessionRecord) -> String {
         )
 }
 
+/// Arm before checking the marker so publication cannot fall between
+/// the existence check and the wait. Polling still covers lost events.
+fn home_watch(dir: &Path) -> Option<std::os::fd::OwnedFd> {
+    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+    let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?;
+    let flags =
+        WatchFlags::CREATE | WatchFlags::MOVED_TO | WatchFlags::ONLYDIR | WatchFlags::DONT_FOLLOW;
+    inotify::add_watch(&fd, dir, flags).ok()?;
+    Some(fd)
+}
+
+/// Directory changes only wake the caller. The marker and transport
+/// checks remain authoritative, including after queue overflow.
+fn home_changed(fd: &std::os::fd::OwnedFd, delay: Duration) -> Option<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = [PollFd::new(fd, PollFlags::IN)];
+    let timeout = Timespec::try_from(delay).ok()?;
+    if poll(&mut fds, Some(&timeout)).ok()? == 0 {
+        return Some(false);
+    }
+    let mut events = [0_u8; 4096];
+    rustix::io::read(fd, &mut events[..]).ok().map(|n| n > 0)
+}
+
 fn wait_for_bootstatus_home(
     record: &SessionRecord,
     session_dir: &Path,
@@ -1552,6 +1576,7 @@ fn wait_for_bootstatus_home(
 ) -> Result<(), String> {
     let marker = session_dir.join("home-ready");
     let phases_path = session_dir.join("boot-phases.json");
+    let mut watch = home_watch(session_dir);
     let mut home_timeout = None;
     let mut last_check = start;
     loop {
@@ -1601,7 +1626,15 @@ fn wait_for_bootstatus_home(
                 return Err(err);
             }
         }
-        thread::sleep(BOOTSTATUS_HOME_POLL.min(timeout.saturating_sub(start.elapsed())));
+        let delay = BOOTSTATUS_HOME_POLL.min(timeout.saturating_sub(start.elapsed()));
+        if watch
+            .as_ref()
+            .and_then(|fd| home_changed(fd, delay))
+            .is_none()
+        {
+            watch = None;
+            thread::sleep(delay.min(timeout.saturating_sub(start.elapsed())));
+        }
     }
 }
 
@@ -2623,6 +2656,31 @@ mod tests {
         };
         crate::store::save_session_record(&ctx.paths, &rec).unwrap();
         (root, ctx, rec)
+    }
+
+    #[test]
+    fn home_wakeup_is_a_hint_and_drains_pending_changes() {
+        let (root, _, rec) = selector_fixture();
+        let dir = &rec.session_dir;
+        fs::create_dir_all(dir).unwrap();
+        let watch = home_watch(dir).unwrap();
+        assert!(!home_changed(&watch, Duration::ZERO).unwrap());
+        fs::write(dir.join("unrelated"), b"").unwrap();
+        assert!(home_changed(&watch, Duration::ZERO).unwrap());
+        assert!(!dir.join("home-ready").exists());
+        assert!(!home_changed(&watch, Duration::ZERO).unwrap());
+        fs::rename(dir.join("unrelated"), dir.join("home-ready")).unwrap();
+        assert!(home_changed(&watch, Duration::ZERO).unwrap());
+        wait_for_bootstatus_home(
+            &rec,
+            dir,
+            Instant::now(),
+            Duration::ZERO,
+            &mut String::new(),
+        )
+        .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(home_watch(dir).is_none());
     }
 
     #[test]
