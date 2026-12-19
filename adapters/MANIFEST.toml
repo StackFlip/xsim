@@ -5,7 +5,7 @@ milestone = "v1-dev"
 [[files]]
 path = "display/a11y_host_sim.c"
 group = "display"
-sha256 = "a477151816a73163cf377aa31f9379c6c0fd524be5ff05460a6054e50954df2d"
+sha256 = "3a7e11d774cc95c29ee1ff5aeb252fb11b712d91d40937a210cee94265f64f49"
 
 [[files]]
 path = "display/apple_image.h"

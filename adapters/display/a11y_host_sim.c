@@ -1585,6 +1585,24 @@ extern const void *_dyld_get_image_header(uint32_t);
 extern const char *_dyld_get_image_name(uint32_t);
 extern const char *dyld_image_path_containing_address(const void *);
 
+/* Home and its wallpaper providers enumerate loaded images during
+ * startup. Keep the shortcut independent of UI hooks and app attachment. */
+static bool uses_image_path_hint(const char *name)
+{
+    if (!name || !*name) return false;
+    static const char *const programs[] = {
+        "SpringBoard", "Spotlight", "WidgetRenderer_Default",
+        "AegirPoster", "AmbientPhotoFramePosterProvider",
+        "ClockPosterExtension", "CollectionsPoster", "EmojiPosterExtension",
+        "ExtragalacticPoster", "GradientPosterExtension", "InfographPoster",
+        "MercuryPosterExtension", "PhotosPosterProvider", "PridePosterExtension",
+        "Unity2025Poster", "UnityPoster", "WeatherPoster"
+    };
+    for (Size i = 0; i < sizeof(programs) / sizeof(*programs); ++i)
+        if (!strcmp(programs[i], name)) return true;
+    return false;
+}
+
 static bool image_path_enabled;
 static const char *image_path(const void *address);
 #if defined(__APPLE__) && !defined(XSIM_TEST_IMAGE_LOOKUP)
@@ -1601,7 +1619,7 @@ static const char *verified_image_name(uint32_t index, const void *address)
     return name && _dyld_get_image_header(index) == address ? name : NULL;
 }
 
-/* SpringBoard accessibility enumerates images in load order. Looking up
+/* Accessibility enumerates images in load order. Looking up
  * each header by scanning every segment makes that pass quadratic. Keep
  * only an index hint, never a path or a pointer into an unloadable image.
  * Concurrent lookups may spoil the hint without changing the result. */
@@ -1673,10 +1691,10 @@ static void start_accessibility(void)
 {
     program = getprogname();
     bool runtime_loaded = false;
-    if (program && !strcmp(program, "SpringBoard")) {
 #if (defined(__APPLE__) && defined(__x86_64__)) || defined(XSIM_TEST_IMAGE_LOOKUP)
-        __atomic_store_n(&image_path_enabled, true, __ATOMIC_RELAXED);
+    __atomic_store_n(&image_path_enabled, uses_image_path_hint(program), __ATOMIC_RELAXED);
 #endif
+    if (program && !strcmp(program, "SpringBoard")) {
         runtime_loaded = load_runtime();
         if (runtime_loaded && !track_springboard_orientation()) {
             void (*reg)(void (*)(const void *, long)) = SYMBOL("_dyld_register_func_for_add_image");

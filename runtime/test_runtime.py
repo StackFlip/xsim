@@ -3408,8 +3408,20 @@ const char *dyld_image_path_containing_address(const void *address) {
     return address;
 }
 int main(void) {
+    assert(!uses_image_path_hint(NULL));
+    assert(!uses_image_path_hint("PosterBoard"));
+    assert(!uses_image_path_hint("MyWeatherPoster"));
+    assert(!uses_image_path_hint("MercuryPosterExtensionHelper"));
+    assert(uses_image_path_hint("SpringBoard"));
+    assert(uses_image_path_hint("MercuryPosterExtension"));
+    assert(uses_image_path_hint("WeatherPoster"));
+    assert(uses_image_path_hint("WidgetRenderer_Default"));
+    assert(uses_image_path_hint("Spotlight"));
+    assert(!uses_image_path_hint("SpotlightHelper"));
+    assert(!uses_image_path_hint("MTLCompilerService"));
+    assert(uses_image_path_hint("PhotosPosterProvider"));
     assert(image_path(region) == region && !probes);
-    image_path_enabled = true;
+    image_path_enabled = uses_image_path_hint("ClockPosterExtension");
     uncached = true;
     assert(image_path(region) == region && !probes);
     uncached = false;
