@@ -167,7 +167,14 @@ boot keeps its standalone budget (180 s by default) unless a valid explicit
 the status budget to 240 s if unset or invalid and allows the subprocess
 another 60 s for diagnostics and exit. When `bootstatus -b` launches a new
 session and readiness fails, xsim shuts that session down. Monitoring an
-existing device leaves it running. During readiness a separate process
+existing device leaves it running.
+
+The first rootless Podman launch can spend more than a minute remapping
+image ownership for `--userns=keep-id`. An explicit boot timeout above 60 s
+also extends the Podman launch limit. This includes the timeout passed
+through by `bootstatus -b`. The Docker launch limit stays at 60 s.
+
+During readiness a separate process
 watches the caller's pipe and checks the saved display server PID and start
 time before cleaning up an interrupted launch.
 

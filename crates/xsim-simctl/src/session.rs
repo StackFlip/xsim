@@ -1386,14 +1386,25 @@ fn run_with_image_retry(
     Ok(first)
 }
 
+// Rootless Podman may need to remap every image layer on the first keep-id run.
+fn container_run_timeout(prog: &str, env: &BTreeMap<String, String>) -> Duration {
+    const DEFAULT_SECS: u64 = 60;
+    let seconds = env
+        .get("XSIM_BOOT_TIMEOUT_SECS")
+        .filter(|_| prog == "podman")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SECS);
+    Duration::from_secs(seconds.max(DEFAULT_SECS))
+}
+
 // Use the engine-written ID for failed runs. A name conflict alone never
 // proves ownership of the other container.
 fn launch_detached_container(
     prog: &str,
     argv: &[String],
     layout: &DeviceLayout,
+    env: &BTreeMap<String, String>,
 ) -> Result<process::Output, String> {
-    const RUN_TIMEOUT: Duration = Duration::from_secs(60);
     let cidfile = layout
         .host_logs_dir
         .join(format!(".cid-{}", generate_uuid_v4_upper()?));
@@ -1409,7 +1420,7 @@ fn launch_detached_container(
         .arg("--cidfile")
         .arg(&cidfile)
         .args(after);
-    let out = bounded_output(&mut command, RUN_TIMEOUT);
+    let out = bounded_output(&mut command, container_run_timeout(prog, env));
     if !out.as_ref().is_ok_and(|o| o.status.success())
         && let Ok(cid) = fs::read_to_string(&cidfile)
         && cid.trim().len() == 64
@@ -1458,7 +1469,7 @@ fn start_daemons_and_launch_container(
             "[boot 3/5] Launching container `{container_name}`..."
         ));
         let run_res = run_with_image_retry(engine, image_ref, env_vars, on_progress, || {
-            launch_detached_container(prog, argv, layout)
+            launch_detached_container(prog, argv, layout, env_vars)
         });
         let p_res = p
             .join()
@@ -4641,6 +4652,29 @@ mod tests {
     }
 
     #[test]
+    fn explicit_boot_budget_covers_cold_podman_user_mapping() {
+        let mut env = BTreeMap::new();
+        assert_eq!(
+            container_run_timeout("podman", &env),
+            Duration::from_secs(60)
+        );
+        env.insert("XSIM_BOOT_TIMEOUT_SECS".into(), "600".into());
+        assert_eq!(
+            container_run_timeout("podman", &env),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            container_run_timeout("docker", &env),
+            Duration::from_secs(60)
+        );
+        env.insert("XSIM_BOOT_TIMEOUT_SECS".into(), "0".into());
+        assert_eq!(
+            container_run_timeout("podman", &env),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
     fn launch_checks_image_only_after_failure_and_retries_only_once()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = PathBuf::from(format!("/tmp/xsim-run-{}", now_nanos()));
@@ -4685,7 +4719,7 @@ esac
                     image,
                     &env,
                     &mut |s| progress.push(s.to_owned()),
-                    || launch_detached_container(&prog.to_string_lossy(), &argv, &layout),
+                    || launch_detached_container(&prog.to_string_lossy(), &argv, &layout, &env),
                 )?;
                 assert_eq!(output.status.success(), success);
                 assert_eq!(fs::read_to_string(&log)?, calls);
