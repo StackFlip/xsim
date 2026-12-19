@@ -389,6 +389,18 @@ class BuildRuntimeImageTests(unittest.TestCase):
         self.assertIn('arch="${TARGETARCH:-$(dpkg --print-architecture)}"', builder)
         self.assertIn('if [ "${arch}" = "amd64" ]', builder)
 
+    def test_runtime_caches_boot_imports_after_pruning(self) -> None:
+        runtime = (OCI_DIR / "Runtime.Containerfile").read_text()
+        # Keep only the supervisor's standard library dependencies in the base
+        # layer. Running compileall over the whole installation defeats pruning.
+        prune = runtime.index("find /usr/lib/python*")
+        base = runtime[prune : runtime.index("COPY ")]
+        self.assertNotIn("compileall", base)
+        self.assertIn("python3 -I -c", base)
+        self.assertIn("pathlib.Path(plistlib.__cached__).is_file()", base)
+        for module in ("argparse", "concurrent.futures.thread", "plistlib", "socket", "uuid"):
+            self.assertIn(module, base)
+
     def test_load_fork_pins_matches_eight_wave_forks(self) -> None:
         milestone, pins = oci_build.load_fork_pins()
         self.assertEqual(milestone, "v1-dev")
