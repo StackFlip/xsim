@@ -3251,7 +3251,7 @@ fn read_container_logs_tail(engine: &str, container_name: &str) -> String {
 /// Shut down an active simulator session container and host daemons cleanly.
 ///
 /// # Errors
-/// Returns an error string when state file cleanup fails.
+/// Returns an error if the original container is still alive or state cleanup fails.
 pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), String> {
     let _guard = thaw_guard(record)?;
     thaw_before_shutdown(record);
@@ -3264,6 +3264,18 @@ pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), 
         &record.container_name,
     ]));
     remove_container_best_effort(&record.engine, &record.container_name);
+    // Podman can report Running=false while init is still waiting on writeback.
+    // Confirm the engine still associates that PID with this container before
+    // retaining the session. A missing container still permits stale cleanup.
+    if fast_proc_alive(record) == Some(true)
+        && inspect_container_init_pid(&record.engine, &record.container_name)
+            == record.container_pid
+    {
+        return Err(format!(
+            "Container {} is still stopping. Retry shutdown after it exits.",
+            record.container_name
+        ));
+    }
 
     let serve_sock = record.socket_dir.join("serve.sock");
     if serve_sock.exists() {
@@ -5644,8 +5656,16 @@ esac
         assert_eq!(sup.list_leases().unwrap().len(), 0);
         assert!(!resolve_socket_dir(&paths, &ctx.env_vars, udid).exists());
 
-        // Detached handoff + shutdown_device cleanly acquires and clears Simctl lease.
-        let g2 = sup
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn shutdown_retains_lease_until_recorded_init_exits() {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-shutdown-{}", now_nanos()));
+        let udid = "22222222-3333-4444-8555-666666666668";
+        let (paths, _, _) = make_synthetic_boot_inputs(&root, udid);
+        let sup = FleetSupervisor::new(&paths.state_dir, HostAdmissionPolicy::default());
+        let lease = sup
             .acquire_lease(&LeaseRequest::new(
                 udid,
                 "simctl-test",
@@ -5654,26 +5674,44 @@ esac
             .unwrap();
         let pid = process::id();
         let ticks = read_proc_start_ticks(pid).unwrap();
-        sup.handoff_lease_to_process(g2, pid, ticks, None).unwrap();
+        sup.handoff_lease_to_process(lease, pid, ticks, None)
+            .unwrap();
         assert_eq!(sup.list_leases().unwrap().len(), 1);
         let layout = device_layout(&paths, udid);
         fs::create_dir_all(&layout.session_dir).unwrap();
-        let rec = SessionRecord {
+        // The engine still reports this process as init after stop and rm fail.
+        let engine = root.join("engine");
+        let script = format!("#!/bin/sh\n[ \"$1\" = inspect ] || exit 1\necho {pid}\n");
+        fs::write(&engine, script).unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut rec = SessionRecord {
             udid: udid.to_owned(),
-            engine: "podman".to_owned(),
+            engine: engine.display().to_string(),
             container_name: "xsim-nonexistent-test".to_owned(),
             gpud_pid: None,
             serve_pid: None,
             serve_starttime: None,
             power_pid: None,
-            container_pid: None,
-            container_starttime: None,
+            container_pid: Some(pid),
+            container_starttime: Some(ticks),
             cgroup_freeze_path: None,
             standby: false,
             socket_dir: root.join("sock"),
             session_dir: layout.session_dir,
         };
+        // A failed engine stop can leave init waiting on disk writeback.
+        save_session_record(&paths, &rec).unwrap();
+        let spawn = rec.session_dir.join("spawn-env.json");
+        fs::write(&spawn, b"{}").unwrap();
+        let err = shutdown_device(&paths, &rec).unwrap_err();
+        assert!(err.contains("still stopping"), "{err}");
+        assert!(layout.session_json.exists() && spawn.exists());
+        assert_eq!(sup.list_leases().unwrap().len(), 1);
+
+        // A reused PID is not the original container.
+        rec.container_starttime = Some(ticks.saturating_add(1));
         assert!(shutdown_device(&paths, &rec).is_ok());
+        assert!(!layout.session_json.exists() && !spawn.exists());
         assert_eq!(sup.list_leases().unwrap().len(), 0);
         assert!(fs::remove_dir_all(&root).is_ok());
     }
