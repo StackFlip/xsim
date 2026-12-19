@@ -19,6 +19,7 @@ use crate::frame_store::FrameStore;
 const CAPTURE_TIMEOUT: Duration = Duration::from_millis(2500);
 /// A guest answers with this error while it loads its accessibility bundles.
 const ACCESSIBILITY_STARTING: &str = "accessibility_starting";
+const SNAPSHOT_TIMED_OUT: &str = "guest snapshot timed out";
 /// Longer than the grace period after which a guest answers regardless.
 const ACCESSIBILITY_START_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCESSIBILITY_START_POLL: Duration = Duration::from_millis(100);
@@ -224,7 +225,7 @@ impl Client {
             if inbox.closed {
                 "guest disconnected during snapshot".to_owned()
             } else {
-                "guest snapshot timed out".to_owned()
+                SNAPSHOT_TIMED_OUT.to_owned()
             }
         })?;
         if let Some(err) = reply.error {
@@ -347,14 +348,21 @@ impl A11yHub {
 }
 
 /// Repeat `attempt` while a guest reports that accessibility is still starting.
+/// A guest that has said so can also miss a deadline while it loads its bundles.
 fn retry_while_starting<T>(
     budget: Duration,
     mut attempt: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
     let give_up = Instant::now() + budget;
+    let mut starting = false;
     loop {
         match attempt() {
-            Err(err) if err == ACCESSIBILITY_STARTING && Instant::now() < give_up => {
+            Err(err)
+                if Instant::now() < give_up
+                    && (err == ACCESSIBILITY_STARTING
+                        || (starting && err == SNAPSHOT_TIMED_OUT)) =>
+            {
+                starting = true;
                 thread::sleep(ACCESSIBILITY_START_POLL);
             }
             result => return result,
@@ -675,6 +683,26 @@ mod tests {
         assert_eq!(stuck, Err(ACCESSIBILITY_STARTING.to_owned()));
         assert!((2..=4).contains(&calls), "{calls}");
         assert!(begun.elapsed() < Duration::from_secs(2));
+
+        // A guest that is loading its bundles can miss one deadline.
+        calls = 0;
+        let late = retry_while_starting(Duration::from_secs(5), || {
+            calls += 1;
+            match calls {
+                1 => starting(),
+                2 => Err(SNAPSHOT_TIMED_OUT.to_owned()),
+                _ => Ok(9),
+            }
+        });
+        assert_eq!((late, calls), (Ok(9), 3));
+
+        // A guest that never said it was starting is simply not answering.
+        calls = 0;
+        let silent = retry_while_starting(Duration::from_secs(5), || {
+            calls += 1;
+            Err::<u8, _>(SNAPSHOT_TIMED_OUT.to_owned())
+        });
+        assert_eq!((silent, calls), (Err(SNAPSHOT_TIMED_OUT.to_owned()), 1));
 
         calls = 0;
         let none = retry_while_starting(Duration::ZERO, || {
