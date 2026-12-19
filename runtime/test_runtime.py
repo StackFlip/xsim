@@ -2480,6 +2480,8 @@ int main(void) { return calls; }
                     self.assertIs(job["RunAtLoad"], True)
                     self.assertEqual(job["MachServices"], {label: True})
                     self.assertNotIn("KeepAlive", job)
+                    policy = job["EnvironmentVariables"].get("LS_ENABLE_BUNDLE_LOCALIZATION_CACHING")
+                    self.assertEqual(policy, "0" if cold and label == "com.apple.lsd" else None)
                 self._assert_ondemand_job(stage / "config/jobs/com.apple.installcoordinationd.plist")
 
     def test_warm_full_starts_home_dependencies_with_ui(self) -> None:

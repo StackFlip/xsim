@@ -902,8 +902,12 @@ def stage_boot_configurations(
     poster_extra = extra_for([lib for lib in dylibs if lib != "XsimHIDHostSim.dylib"])
     for label in REWRITTEN_BASE_JOBS:
         ondemand = label in ("com.apple.diagnosticd", "com.apple.installcoordinationd")
+        extra = base_extra
+        # Resolve localized strings on demand during initial registration.
+        if device_unmigrated and label == "com.apple.lsd":
+            extra = {**base_extra, "LS_ENABLE_BUNDLE_LOCALIZATION_CACHING": "0"}
         write_rewritten_job(
-            config_jobs, label, base_extra, ondemand=ondemand, run_at_load=label in BOOTSTRAP_DEPENDENCIES
+            config_jobs, label, extra, ondemand=ondemand, run_at_load=label in BOOTSTRAP_DEPENDENCIES
         )
 
     eager_ui_jobs = FULL_UI_JOBS if boot_profile == "full" else ()
