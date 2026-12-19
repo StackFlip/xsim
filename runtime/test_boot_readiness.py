@@ -100,7 +100,7 @@ class HomeWaitTests(unittest.TestCase):
                     on_first_frame=lambda: first.append(len(delays)),
                 )
             self.assertEqual(first, [1])
-            self.assertEqual(samples, [1, 4, 6, 7])
+            self.assertEqual(samples, [1, 6, 7])
             self.assertEqual(delays, [0, *([0.2] * 5), 0.01, 0.01])
 
     def test_wallpaper_settle_depends_on_boot_migration_state(self) -> None:

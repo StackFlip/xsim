@@ -844,7 +844,7 @@ def stage_boot_configurations(
         # on-demand jobs. ChildDefaults supplies full inserts to apps and extensions.
         extra = (
             poster_extra
-            if label == "com.apple.PosterBoard"
+            if label in FULL_UI_JOBS
             else io_extra
             if label in _readiness.IOSURFACE_DAEMON_JOBS
             else net_extra
@@ -1470,14 +1470,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         print("XSIM_BOOT_DISPATCHED", json.dumps(phases), flush=True)
         _sync_dserver_log(prefix, session_dir)
-        with _install_stop_handlers() as wait, concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker:
-            first_frame: concurrent.futures.Future[int] | None = None
-
-            def start_widgets() -> None:
-                nonlocal first_frame
-                if staged.get("first_frame_job") and first_frame is None:
-                    first_frame = worker.submit(_run_deferred, prefix, bootstrap_args("config/first-frame", "chronod"))
-
+        with _install_stop_handlers() as wait:
             if _wait_for_home(
                 wait,
                 phases,
@@ -1487,10 +1480,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 socket_dir / "frames.shm",
                 args.boot_profile,
                 migration_plist if device_unmigrated else None,
-                start_widgets,
             ):
-                if first_frame is not None:
-                    phases["chronod_rc"] = first_frame.result()
+                if staged.get("first_frame_job"):
+                    phases["chronod_rc"] = _run_deferred(prefix, bootstrap_args("config/first-frame", "chronod"))
                     write_boot_phases()
                 if guest_ksm is not None:
                     guest_ksm.update(_readiness.sample_guest_ksm_inheritance())

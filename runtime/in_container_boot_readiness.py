@@ -27,7 +27,6 @@ Sampler = Callable[[Path, ShmCache | None], Ratios | None]
 PR_SET_MEMORY_MERGE = 67
 IOSURFACE_DAEMON_JOBS = frozenset(
     (
-        "com.apple.iconservices.iconservicesagent",
         "com.apple.assetsd",
         "com.apple.photos.ImageConversionService",
         "com.apple.photos.VideoConversionService",
@@ -302,16 +301,14 @@ def _wait_for_home(
     diag_s = HOME_WAIT_DIAG_COLD_S if migration is not None else HOME_WAIT_DIAG_S
     deadline = time.monotonic() + diag_s
     delay = 0.0
-    next_sample = 0.0
     widgets_started = False
     while not wait(delay):
         migration_ready = migration is None or os.path.exists(migration)
         delay = 0.01
-        if not migration_ready and "first_frame_ms" in phases:
-            delay = 0.2
-            if time.monotonic() < next_sample:
-                continue
         exists = marker.is_file()
+        if not migration_ready and "first_frame_ms" in phases and not exists:
+            delay = 0.2
+            continue
         # Use the same ring sequence for all decisions in this poll. Once wallpaper
         # is visible, only the marker and migration deadline remain relevant.
         ratios = sample_ratios(shm, cache) if wallpaper is None else None
@@ -324,7 +321,6 @@ def _wait_for_home(
         now = time.monotonic()
         if not migration_ready and "first_frame_ms" in phases:
             delay = 0.2
-            next_sample = now + 0.5
         if not widgets_started and on_first_frame and (ratios is not None or exists):
             on_first_frame()
             widgets_started = True

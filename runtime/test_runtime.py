@@ -1933,7 +1933,6 @@ int main(void) { return calls; }
                 Path(item).name for item in bootstrap["ChildDefaults"]["DYLD_INSERT_LIBRARIES"].split(":")
             }
             iosurface_daemons = {
-                "com.apple.iconservices.iconservicesagent",
                 "com.apple.assetsd",
                 "com.apple.photos.ImageConversionService",
                 "com.apple.photos.VideoConversionService",
@@ -1953,7 +1952,11 @@ int main(void) { return calls; }
                     continue
                 env = plistlib.loads(path.read_bytes())["EnvironmentVariables"]
                 libs = {Path(item).name for item in env["DYLD_INSERT_LIBRARIES"].split(":")}
-                if label in ("com.apple.backboardd", "com.apple.PosterBoard"):
+                if label in (
+                    "com.apple.backboardd",
+                    "com.apple.PosterBoard",
+                    "com.apple.iconservices.iconservicesagent",
+                ):
                     self.assertIn("XsimMetalHostSim.dylib", libs)
                     self.assertEqual("XsimHIDHostSim.dylib" in libs, label == "com.apple.backboardd")
                     self.assertNotIn("XsimSpawnStdioSim.dylib", libs)
