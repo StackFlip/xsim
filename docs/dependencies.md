@@ -4,6 +4,20 @@ Every external crate `xsim` depends on earns its row here ([docs/STYLE.md](STYLE
 Keep the transitive tree minimal and respect crate-level license boundaries
 ([ADR-001](adr/0001-product-scope-simctl-parity-and-licensing.md)).
 
+## Offline catalog generation in the preparation image
+
+The copyright holder authorized the two archived StackFlip sources
+`tools/signature_catalog.py` and `tools/validate_apple_software_signing_v2.py`
+at revision `311f75f316a62e7eea7767c13d4841645cda1494` under
+`MIT OR Apache-2.0` for xsim. Their adaptations live in
+[`xsim_catalog`](../xsim_catalog/). Building and using the image requires
+no archive checkout. The image carries the root digest only.
+
+The Ubuntu 24.04 image supplies `python3-cryptography`. The image probe and
+generator enforce the validator policy versions of cryptography 41.0.7 and
+OpenSSL 3.0.13 (30 Jan 2024). These bindings are used only in the preparation
+image. Review the policy before changing either version.
+
 ## Workspace Runtime Dependencies (MIT / Apache-2.0)
 
 | Crate | Pulled in by | License | Role |

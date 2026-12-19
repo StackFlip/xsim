@@ -48,7 +48,7 @@ pub struct RuntimeStageResult {
 pub struct DmgPreflightPlan {
     pub dmg_path: PathBuf,
     pub coresim_root: PathBuf,
-    pub catalog_dir: PathBuf,
+    pub catalog_dir: Option<PathBuf>,
     pub dyld_cache_dir: Option<PathBuf>,
     pub engine_bin: PathBuf,
     pub backend: Preparation,
@@ -191,18 +191,23 @@ pub fn preflight_dmg_add(input: &RuntimeAddInput<'_>) -> Result<DmgPreflightPlan
     let mut issues = Vec::new();
     let coresim = resolve_coresim_preflight(input, &mut issues);
     let catalog = resolve_catalog_preflight(input, &mut issues);
+    if input.env_vars.contains_key("XSIM_PREPARE_RUNTIME_PY")
+        && input.catalog_dir.is_none()
+        && non_empty_env(input.env_vars, "XSIM_CATALOG_DIR").is_none()
+    {
+        issues.push(NEED_CATALOG.to_owned());
+    }
     let dyld_cache = resolve_dyld_cache_preflight(input.dyld_cache_dir, &mut issues);
     let engine_bin = resolve_exe_preflight(input.env_vars, input.engine.as_str(), &mut issues);
     check_dev_fuse_preflight(input.env_vars, &mut issues);
-    if let (Some(coresim_root), Some(catalog_dir), Some(engine_bin)) =
-        (coresim, catalog, engine_bin)
+    if let (Some(coresim_root), Some(engine_bin)) = (coresim, engine_bin)
         && issues.is_empty()
     {
-        let backend = select_backend(input, &engine_bin)?;
+        let backend = select_backend(input, &engine_bin, catalog.is_none())?;
         return Ok(DmgPreflightPlan {
             dmg_path: input.path.to_path_buf(),
             coresim_root,
-            catalog_dir,
+            catalog_dir: catalog,
             dyld_cache_dir: dyld_cache,
             engine_bin,
             backend,
@@ -367,7 +372,10 @@ fn prepare_dmg_runtime(
         "[1/4] Preflight checks passed (engine={}, coresim={}, catalog={}).",
         plan.engine_bin.display(),
         plan.coresim_root.display(),
-        plan.catalog_dir.display()
+        plan.catalog_dir.as_deref().map_or_else(
+            || "generate offline".to_owned(),
+            |p| p.display().to_string()
+        )
     ));
     fs::create_dir_all(input.runtimes_dir).map_err(|e| {
         format!(
@@ -435,7 +443,13 @@ fn publish_runtime(staging: &Path, dest: &Path, flags: RenameFlags) -> Result<()
     })
 }
 
-fn select_backend(input: &RuntimeAddInput<'_>, engine: &Path) -> Result<Preparation, String> {
+const NEED_CATALOG: &str = "This preparation backend cannot generate a signature catalog. Supply a verified matching pair via --catalog-dir or XSIM_CATALOG_DIR, or install a catalog-capable image.";
+
+fn select_backend(
+    input: &RuntimeAddInput<'_>,
+    engine: &Path,
+    generate: bool,
+) -> Result<Preparation, String> {
     let env = input.env_vars;
     if !env.contains_key("XSIM_PREPARE_RUNTIME_PY") {
         let mut cmd = Command::new(engine);
@@ -459,6 +473,14 @@ fn select_backend(input: &RuntimeAddInput<'_>, engine: &Path) -> Result<Preparat
             .and_then(Value::as_str)
             == Some("1")
         {
+            if generate
+                && image
+                    .pointer("/Config/Labels/io.stackflip.xsim.catalog")
+                    .and_then(Value::as_str)
+                    != Some("2")
+            {
+                return Err(NEED_CATALOG.to_owned());
+            }
             let id = image
                 .get("Id")
                 .and_then(Value::as_str)
@@ -480,6 +502,9 @@ fn select_backend(input: &RuntimeAddInput<'_>, engine: &Path) -> Result<Preparat
                 power,
             });
         }
+    }
+    if generate {
+        return Err(NEED_CATALOG.to_owned());
     }
     let mut issues = Vec::new();
     let script = resolve_prepare_script_preflight(env, &mut issues);
@@ -506,6 +531,41 @@ fn bind(cmd: &mut Command, path: &Path, target: &str, mode: &str) -> Result<(), 
         .filter(|s| !s.contains(':'))
         .ok_or("invalid bind source path")?;
     cmd.arg("-v").arg(format!("{source}:{target}:{mode}"));
+    Ok(())
+}
+
+fn bind_preparation_inputs(
+    cmd: &mut Command,
+    plan: &DmgPreflightPlan,
+    output: &Path,
+    power: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    cmd.args(["--cap-drop=ALL", "--security-opt=no-new-privileges"]);
+    bind(cmd, output, "/output", "rw,Z")?;
+    bind(cmd, &plan.coresim_root, "/input/coresim", "ro")?;
+    if let Some(catalog) = &plan.catalog_dir {
+        bind(cmd, catalog, "/input/catalog", "ro")?;
+    } else {
+        // chmod is insufficient. The validator requires an actual read-only mount.
+        bind(
+            cmd,
+            &output.join("RuntimeRoot"),
+            "/output/RuntimeRoot",
+            "ro",
+        )?;
+    }
+    bind(cmd, power, "/input/iokit-power-bridge", "ro")?;
+    if let Some(cache) = &plan.dyld_cache_dir {
+        bind(cmd, cache, "/input/dyld", "ro")?;
+    }
+    if let Some(sdk) = non_empty_env(env, "XSIM_IOS_SDK") {
+        if !Path::new(sdk).join("SDKSettings.plist").is_file() {
+            return Err("XSIM_IOS_SDK lacks SDKSettings.plist".into());
+        }
+        bind(cmd, Path::new(sdk), "/input/sdk", "ro")?;
+        cmd.args(["-e", "XSIM_IOS_SDK=/input/sdk"]);
+    }
     Ok(())
 }
 
@@ -554,21 +614,7 @@ fn image_command(
         // The private staging directory is the only bind we may relabel.
         bind(&mut cmd, output, "/var/lib/xsim/unpack", "rw,Z")?;
     } else {
-        cmd.args(["--cap-drop=ALL", "--security-opt=no-new-privileges"]);
-        bind(&mut cmd, output, "/output", "rw,Z")?;
-        bind(&mut cmd, &plan.coresim_root, "/input/coresim", "ro")?;
-        bind(&mut cmd, &plan.catalog_dir, "/input/catalog", "ro")?;
-        bind(&mut cmd, power, "/input/iokit-power-bridge", "ro")?;
-        if let Some(cache) = &plan.dyld_cache_dir {
-            bind(&mut cmd, cache, "/input/dyld", "ro")?;
-        }
-        if let Some(sdk) = non_empty_env(env, "XSIM_IOS_SDK") {
-            if !Path::new(sdk).join("SDKSettings.plist").is_file() {
-                return Err("XSIM_IOS_SDK lacks SDKSettings.plist".into());
-            }
-            bind(&mut cmd, Path::new(sdk), "/input/sdk", "ro")?;
-            cmd.args(["-e", "XSIM_IOS_SDK=/input/sdk"]);
-        }
+        bind_preparation_inputs(&mut cmd, plan, output, power, env)?;
     }
     cmd.args([
         image,
@@ -581,6 +627,9 @@ fn image_command(
         image,
         image_id,
     ]);
+    if !unpack && plan.catalog_dir.is_none() {
+        cmd.arg("--generate-catalog");
+    }
     Ok(cmd)
 }
 
@@ -673,7 +722,7 @@ fn run_prepare_script(
         .arg("--coresim-root")
         .arg(&plan.coresim_root)
         .arg("--catalog-dir")
-        .arg(&plan.catalog_dir)
+        .arg(plan.catalog_dir.as_deref().ok_or(NEED_CATALOG)?)
         .arg("--out-dir")
         .arg(staging)
         .arg("--image")
@@ -814,13 +863,9 @@ fn resolve_catalog_preflight(
 ) -> Option<PathBuf> {
     let (label, cand) = if let Some(explicit) = input.catalog_dir {
         ("`--catalog-dir`", explicit.to_path_buf())
-    } else if let Some(env_val) = non_empty_env(input.env_vars, "XSIM_CATALOG_DIR") {
-        ("`XSIM_CATALOG_DIR`", PathBuf::from(env_val))
     } else {
-        issues.push(
-            "missing verified `XSIM_CATALOG_V2` (`server.v2.tsv` + `entitlements.bin`): pass `--catalog-dir <dir>` or set `XSIM_CATALOG_DIR`".to_owned(),
-        );
-        return None;
+        let env_val = non_empty_env(input.env_vars, "XSIM_CATALOG_DIR")?;
+        ("`XSIM_CATALOG_DIR`", PathBuf::from(env_val))
     };
     match validate_catalog_dir(&cand) {
         Ok(()) => Some(cand),
@@ -963,7 +1008,7 @@ fn format_dmg_preflight_failure(issues: &[String]) -> String {
         msg.push('\n');
     }
     msg.push_str(
-        "Supply a CoreSimulator installation root and matching verified signature catalog. A simulator DMG alone is insufficient. Images without a preparation worker also require the host helper, Python 3 and LLVM 19.",
+        "A simulator DMG also needs CoreSimulator from Xcode. Images without catalog generation require --catalog-dir. Legacy host preparation needs Python 3 and LLVM 19.",
     );
     msg
 }
@@ -1615,6 +1660,74 @@ print("{}")
     }
 
     #[test]
+    fn generated_catalog_uses_readonly_runtime_only_during_preparation() {
+        let root = fresh_dir("catalog-bind");
+        fs::create_dir(root.join("RuntimeRoot")).unwrap();
+        for engine in [ContainerEngine::Docker, ContainerEngine::Podman] {
+            let plan = DmgPreflightPlan {
+                dmg_path: "/dev/null".into(),
+                coresim_root: "/usr".into(),
+                catalog_dir: None,
+                dyld_cache_dir: None,
+                engine_bin: engine.as_str().into(),
+                backend: Preparation::Image {
+                    image_id: "fixture".into(),
+                    power: "/bin/true".into(),
+                },
+            };
+            for unpack in [false, true] {
+                let cmd = image_command(&plan, engine, "pinned", &root, &BTreeMap::new(), unpack)
+                    .unwrap();
+                let args = cmd
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert_eq!(args.contains(":/output/RuntimeRoot:ro"), !unpack);
+                assert_eq!(args.contains("--generate-catalog"), !unpack);
+                assert!(!args.contains("/input/catalog"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_catalog_requires_a_capable_image_and_invalid_input_never_falls_back() {
+        let root = fresh_dir("generation");
+        let (dmg, cs, _, mut env) = seed_mock_dmg_env(&root);
+        env.remove("XSIM_PREPARE_RUNTIME_PY");
+        let runtimes = root.join("runtimes");
+        let mut input = RuntimeAddInput {
+            path: &dmg,
+            coresim_root: Some(&cs),
+            catalog_dir: None,
+            dyld_cache_dir: None,
+            runtimes_dir: &runtimes,
+            engine: ContainerEngine::Podman,
+            pinned_image: "pinned",
+            env_vars: &env,
+        };
+        let bin = root.join("bin");
+        seed_exec(&bin, "podman", "#!/bin/sh\necho '[{}]'\n");
+        let err = preflight_dmg_add(&input).unwrap_err();
+        assert!(err.contains("--catalog-dir"), "{err}");
+        seed_exec(
+            &bin,
+            "podman",
+            r#"#!/bin/sh
+echo '[{"Id":"id","Config":{"Labels":{"io.stackflip.xsim.prepare":"1","io.stackflip.xsim.catalog":"2"}}}]'
+"#,
+        );
+        let err = preflight_dmg_add(&input).unwrap_err();
+        assert!(err.contains("power bridge"), "{err}");
+        input.catalog_dir = Some(&root);
+        let err = preflight_dmg_add(&input).unwrap_err();
+        assert!(err.contains("server.v2.tsv"), "{err}");
+        assert!(!runtimes.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn archive_staging_requires_a_complete_root_and_relocates_it() {
         let root = fresh_dir("archive-staging");
         let runtimes = root.join("runtimes");
@@ -1709,7 +1822,7 @@ mod worker_tests {
             let plan = DmgPreflightPlan {
                 dmg_path: "/dev/null".into(),
                 coresim_root: "/usr".into(),
-                catalog_dir: "/etc".into(),
+                catalog_dir: Some("/etc".into()),
                 dyld_cache_dir: None,
                 engine_bin: engine.as_str().into(),
                 backend: Preparation::Image {
@@ -1740,6 +1853,7 @@ mod worker_tests {
                 assert_eq!(args.contains(":/ios.dmg:ro"), unpack);
                 assert_eq!(args.contains(":/input/coresim:ro"), !unpack);
                 assert_eq!(args.contains(":/input/catalog:ro"), !unpack);
+                assert!(!args.contains("--generate-catalog"));
                 assert!(!args.contains(":ro,Z") && !args.contains(":ro,z"));
                 assert_eq!(
                     args.split_whitespace()

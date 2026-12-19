@@ -553,7 +553,13 @@ def stage_preparation(context: Path) -> None:
     root = _staging_path(context, "preparation")
     if root.exists():
         shutil.rmtree(root)
-    for src in preparation_assets.sources(REPO_ROOT):
+    sources = preparation_assets.sources(REPO_ROOT)
+    for name in ("__init__.py", "signature_catalog.py", "validator.py"):
+        source = REPO_ROOT / "xsim_catalog" / name
+        if source.is_symlink() or not source.is_file():
+            raise ValueError(f"Expected regular catalog source: {source}")
+        sources.append(source)
+    for src in sources:
         dest = root / src.relative_to(REPO_ROOT)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)
@@ -632,6 +638,12 @@ for tool in python3 clang-19 llvm-objdump-19 ld64.lld bash /bin/sh /usr/local/bi
     command -v "$tool" >/dev/null || fail "missing tool $tool"
 done
 python3 -I -B /opt/xsim/runtime/prepare_worker.py --help >/dev/null
+python3 -I -B - <<'PYTHON'
+import sys
+sys.path.insert(0, "/opt/xsim")
+from xsim_catalog.signature_catalog import check_dependencies
+check_dependencies()
+PYTHON
 check_stat '%a %u:%g' /usr/bin/darling '4755 0:0'
 check_stat '%a' /usr/libexec/darling/private/var/tmp 1777
 for path in /run/xsim /ios-mount /var/lib/xsim/prefix; do
@@ -659,7 +671,8 @@ for binary in /usr/bin/darling /usr/bin/darlingserver /usr/local/bin/apfs-fuse \
     deps="$(ldd "$binary" 2>&1)" || fail "ldd $binary: $deps"
     case "$deps" in *"not found"*) fail "unresolved dependencies for $binary: $deps" ;; esac
 done
-for pkg in python3 fuse3 libfuse3-3 libbz2-1.0 libstdc++6 libxml2 ca-certificates libssl3t64 tzdata; do
+for pkg in python3 python3-cryptography fuse3 libfuse3-3 libbz2-1.0 libstdc++6 libxml2 \
+    ca-certificates libssl3t64 tzdata; do
     [ "$(dpkg-query -W -f='${db:Status-Status}' "$pkg")" = installed ] || fail "missing $pkg"
 done
 # Note: libudev1 (required by util-linux/libapt-pkg6.0t64) and procps ship in base ubuntu:24.04.

@@ -9,10 +9,10 @@ SDK by itself cannot replace either download. See Apple's
 [component download instructions](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components)
 for the distinction between universal and Arm-only runtimes.
 
-The release also needs a **locally generated signature catalog** for that DMG.
-It is a result of validating the runtime's signed executables. Importing a
-download or staging a version in xtoolbox does not perform this validation.
-Check that you have a supported catalog producer before downloading Xcode.
+The preparation image built from this tree can generate a **signature catalog**
+from the DMG's signed executables. It needs no third download or previous runtime.
+The currently pinned preview image lacks this capability. It requires a trusted
+catalog for the exact runtime, host Python 3 and LLVM 19.
 
 For an existing prepared directory, use `xsim simctl runtime add /path/to/prepared`.
 The directory must have a `prepared-manifest.json` and a valid runtime root.
@@ -23,10 +23,17 @@ x86_64 Linux host, a working container engine, the pinned runtime image, accessi
 `/dev/fuse` and at least 20 GiB free before extraction. Allow additional space for
 the image, the extracted runtime and any optional cache.
 
+With an image that advertises both `io.stackflip.xsim.prepare=1` and
+`io.stackflip.xsim.catalog=2`, leave `XSIM_CATALOG_DIR` unset to generate locally.
+
 ```sh
-xsim simctl runtime add "$DMG" --coresim-root "$XCODE_XIP" --catalog-dir "$CATALOG"
+xsim simctl runtime add "$DMG" --coresim-root "$XCODE_XIP"
 xsim simctl list runtimes --json
 ```
+
+To supply an existing pair, add `--catalog-dir "$CATALOG"` or set
+`XSIM_CATALOG_DIR`. The flag takes precedence. Invalid inputs fail preparation
+without falling back to generation.
 
 For a raw DMG, `--coresim-root` also accepts an expanded `Xcode.app`, the
 `Contents/Resources/Packages/XcodeSystemResources.pkg` inside that app, or an
@@ -51,17 +58,24 @@ An SDK directory alone does not satisfy this contract. Set `XSIM_IOS_SDK` to a
 matching iPhoneSimulator SDK with `SDKSettings.plist` to build the optional
 `xsim-appctl` bridge. Without it operations that require appctl remain unavailable.
 
+## What the catalog verifies
+
+The offline worker mounts the extracted runtime read-only. It reads the root
+certificate from `launchd_sim` and checks its SHA-256 against the policy pin
+before using it. It validates executable pages, signed metadata, CMS signatures
+and the signer chain. Only accepted records enter the server catalog.
+Preparation fails if either `launchd_sim` or SpringBoard is missing or fails
+validation. This policy does not evaluate expiration. With no authenticated
+revocation evidence, revocation status is unknown.
+
 The signature catalog consists of `server.v2.tsv` and `entitlements.bin`.
 The TSV binds a generation and entitlement digest to 24-field records containing
 image and slice hashes, code limits, identifiers, policy and validator decisions
 and entitlement spans. The runtime worker checks the records and builds lookup
 indexes. It checks that the entitlement pack belongs to the same generation and
 that the image and slice hashes for `launchd_sim` match the selected runtime.
-These consistency checks cannot authenticate an untrusted producer. The Darling
-server consumes the catalog. Neither component produces the original validation
-decisions. A separate validator was tested locally, outside the product.
-The Apple downloads list cannot substitute for these records. Never invent entries
-or copy another installation's catalog.
+These consistency checks cannot authenticate an external producer. Use only
+a trusted local pair for that runtime. The Darling server reads the pair at boot.
 
 An external `--dyld-cache-dir` is optional for preparation. Cache-free Home
 readiness is unverified. The bridges check the x86_64 trampoline instructions
@@ -71,7 +85,8 @@ and simulator kernel exports. Other iOS versions are unsupported for DMG prepara
 
 The CLI selects the worker from a local pinned image with label
 `io.stackflip.xsim.prepare=1`. The first offline container mounts the DMG
-read-only and gets FUSE access. The second runs the compiler without FUSE, using
+read-only and gets FUSE access. The second generates the catalog when requested,
+extracts CoreSimulator and runs the compiler without FUSE, using
 the image's own Darling libraries and LLVM 19, the packaged Linux power bridge,
 and read-only inputs. Neither receives an engine socket. Only the new staging
 directory is writable on the host. The worker never relabels original inputs.

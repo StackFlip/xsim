@@ -341,6 +341,8 @@ class BuildRuntimeImageTests(unittest.TestCase):
             )
             self.assertTrue((context / "preparation/adapters/kernel/sim_kernel_init.c").is_file())
             self.assertFalse((context / "preparation/runtime/boot_session.py").exists())
+            for source in ("__init__.py", "signature_catalog.py", "validator.py"):
+                self.assertTrue((context / "preparation/xsim_catalog" / source).is_file())
 
     def test_runtime_containerfile_contract(self) -> None:
         runtime = (OCI_DIR / "Runtime.Containerfile").read_text()
@@ -355,6 +357,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
             packages,
             [
                 "python3",
+                "python3-cryptography",
                 "clang-19",
                 "llvm-19",
                 "lld-19",

@@ -973,7 +973,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_runtime",
         category: "lifecycle",
         summary: "List, stage or prepare, and delete iOS simulator runtimes",
-        usage: "runtime <list [available] [--json]|add <path> [--coresim-root <dir>] [--catalog-dir <dir>] [--dyld-cache-dir <dir>]|delete <id|version>>",
+        usage: "runtime <list [available] [--json]|add <path> [--coresim-root <path>] [--catalog-dir <dir>] [--dyld-cache-dir <dir>]|delete <id|version>>",
         fixed_prefix: &["runtime"],
         fixed_suffix: &[],
         is_primary_cli: true,

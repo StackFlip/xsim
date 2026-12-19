@@ -1,11 +1,38 @@
 # Linux onboarding validation, 2026-12-19
 
-**The two missing inputs can be sourced locally.** The follow-up host test below
-used original Apple downloads and an independent validator. A clean installation
-still needs product integration and a real boot test. The earlier Fedora VM
-runs used only development archives and synthetic inputs.
+**The two missing inputs can be sourced locally.** The image recipe now
+includes the validator and catalog builder. CoreSimulator comes from universal
+Xcode. The release image pin is unchanged. The earlier Fedora VM runs used
+development archives and synthetic inputs.
 
-## Follow-up on the Linux host
+## Packaged catalog generation in rootless Podman
+
+A disposable Ubuntu 24.04 image included the staged xsim worker, validator,
+cryptography 41.0.7 and OpenSSL 3.0.13. The container ran offline with a
+read-only root filesystem, all capabilities dropped and no engine socket.
+The host mounted the original DMG with the pinned APFS driver. The container
+confirmed a read-only mount of that runtime under its writable private output.
+
+The generator took 153 seconds on the combined run and reproduced the earlier
+verdict counts below. The preparation verifier installed 1,261 accepted rows
+and their entitlement pack, both mode 0444. The pinned server reader loaded
+zero records with a wrong entitlement digest and 1,258 distinct records
+with the correct digest. This measures local catalog generation only.
+
+In the same container, extraction from the read-only Xcode 26.6 XIP took
+66 seconds. The 1,003 selected files included 124 device profiles. The worker
+confirmed CoreSimulator 1051.55 and selected iPhone 17e. Both runtime indexes
+built successfully with 727,771 inode entries and 1,262 file matches.
+
+In a separate extraction probe, the published preview image at the pinned
+digest mounted the original DMG read-only using its own APFS driver,
+`/dev/fuse` and the extraction phase's namespace permissions. It found
+`launchd_sim` and read build 23F77. This probe omitted the runtime copy.
+
+The xsim `just check` run passed 748 Rust and 261 Python tests. The local
+LLDB attach and optional live-image test were excluded from that run.
+
+## Earlier host checks before image integration
 
 The universal iOS 26.5 simulator DMG mounted read-only with the pinned APFS
 driver (`ce52f68e`) and reported build 23F77. It contained the iOS runtime,
@@ -28,8 +55,8 @@ isolated temporary storage using host Python 3.12.3, cryptography 41.0.7
 and OpenSSL 3.0.13. It used the root certificate embedded in the signed
 `launchd_sim` only after matching its DER SHA-256 to the validator's independent
 Apple root pin. No previous installation, catalog or developer cache supplied
-any validation result. The builder and its dependencies are outside the xsim
-payload. The policy does not evaluate certificate expiration and reports
+any validation result. This run predated the packaged validator.
+The policy does not evaluate certificate expiration and reports
 unavailable revocation evidence as unknown.
 
 The scan took 285 seconds with zero inventory errors. Of 1,269 executable
@@ -165,15 +192,15 @@ bridge compatibility.
 
 ## Remaining gates
 
-1. Provide a supported, independently reviewed catalog producer with pinned
-   dependencies and a compatible license. Verify the eight exclusions against
-   the boot and application workflows. The [CoreSimulator prerequisites](runtime-preparation.md)
-   were satisfied on the host with Xcode 26.6 and iOS 26.5.
-2. Build and inspect a candidate OCI image in isolation. Check host power bridge
+1. Independently review the integrated validator and verify the eight exclusions
+   against the boot and application workflows. The
+   [CoreSimulator prerequisites](runtime-preparation.md) were satisfied on the
+   host with Xcode 26.6 and iOS 26.5.
+2. Build and inspect the complete OCI image from source. Check host power bridge
    linkage, compiler and FUSE operation, image size, cold preparation and stable
    metadata after publication. The unchanged pin
    `sha256:e940c8140d34451be19aa447e27713b90af956322f394fd79ec87e4776abe424`
-   still needs the packaged compatibility helper, host Python and LLVM 19.
+   still needs a matching catalog, the compatibility helper, host Python and LLVM 19.
 3. Exercise the installer with release artifacts and a graphics-capable guest.
    Verify original input hashes, add, create, Home readiness with and without
    cache, screen, audit, live app and archive installs, document and certificate
