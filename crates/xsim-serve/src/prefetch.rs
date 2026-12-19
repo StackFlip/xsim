@@ -7,11 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime};
 
 use crate::config::ServeConfig;
 
 /// Require 4 GiB of available host memory before reading a multi-GiB cache.
 const MIN_MEM_AVAILABLE_KIB: u64 = 4 * 1024 * 1024;
+/// Avoid fighting page reclaim on repeated boots of the same runtime.
+const REFRESH_COOLDOWN: Duration = Duration::from_mins(5);
 /// Reuse one 2 MiB allocation per worker and check for shutdown between reads.
 const PREFETCH_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
@@ -77,30 +80,113 @@ fn run_dyld_prefetch(
         return PrefetchSummary::SkippedLowMemory;
     }
     let marker = marker_root.map(|root| marker_path_for(root, cache_dir));
-    with_marker(marker.as_deref(), || read_cache(cache_dir, shutdown))
+    with_marker(marker.as_deref(), |existing| {
+        read_cache_if(cache_dir, shutdown, |path| !existing || cache_is_cold(path))
+    })
 }
 
-/// Only the worker that claimed the marker may release it for a retry.
+/// Lock a stable sibling inode before checking or publishing completion.
+/// The lock is released by the kernel even if a worker exits mid-prefetch.
 fn with_marker(
     marker: Option<&Path>,
-    warm: impl FnOnce() -> io::Result<PrefetchSummary>,
+    warm: impl FnOnce(bool) -> io::Result<PrefetchSummary>,
 ) -> PrefetchSummary {
-    if let Some(path) = marker
-        && let Err(err) = OpenOptions::new().write(true).create_new(true).open(path)
-    {
-        return if err.kind() == io::ErrorKind::AlreadyExists {
-            PrefetchSummary::SkippedAlreadyWarm
-        } else {
-            PrefetchSummary::IoError
+    let Some(path) = marker else {
+        return warm(false).unwrap_or(PrefetchSummary::IoError);
+    };
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let Ok(file) = options.create(true).open(path.with_extension("lock")) else {
+        return PrefetchSummary::IoError;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return PrefetchSummary::IoError;
+    }
+    if let Err(err) = file.try_lock() {
+        return match err {
+            fs::TryLockError::WouldBlock => PrefetchSummary::SkippedAlreadyWarm,
+            fs::TryLockError::Error(_) => PrefetchSummary::IoError,
         };
     }
-    let summary = warm().unwrap_or(PrefetchSummary::IoError);
-    if let Some(path) = marker
-        && !matches!(summary, PrefetchSummary::Completed { files: 1.., .. })
+    let marker = match open_regular_file(path) {
+        Ok(marker) => Some(marker),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        _ => return PrefetchSummary::IoError,
+    };
+    if let Some(marker) = &marker
+        && let Ok(modified) = marker.metadata().and_then(|m| m.modified())
+        && modified.elapsed().is_ok_and(|age| age < REFRESH_COOLDOWN)
     {
-        drop(fs::remove_file(path));
+        return PrefetchSummary::SkippedAlreadyWarm;
+    }
+    let summary = warm(marker.is_some()).unwrap_or(PrefetchSummary::IoError);
+    if matches!(summary, PrefetchSummary::Completed { files: 1.., .. }) {
+        let publish = match marker {
+            Some(marker) => marker.set_modified(SystemTime::now()),
+            None => options.create_new(true).open(path).map(drop),
+        };
+        if publish.is_err() {
+            return PrefetchSummary::IoError;
+        }
     }
     summary
+}
+
+/// Sample up to 16 offsets. NOWAIT can also fail under contention, so
+/// require a majority of misses before attempting a best-effort refresh.
+#[cfg(any(target_os = "linux", test))]
+fn needs_refresh(size: u64, mut probe: impl FnMut(u64) -> rustix::io::Result<usize>) -> bool {
+    const SAMPLES: u64 = 16;
+    let count = size.min(SAMPLES);
+    let mut misses = 0;
+    for i in 0..count {
+        match probe(i * (size / count)) {
+            Ok(1) => {}
+            Err(rustix::io::Errno::AGAIN) => misses += 1,
+            // On filesystems without NOWAIT preserve the existing marker policy.
+            _ => return false,
+        }
+        if misses > count / 2 {
+            return true;
+        }
+        if misses + (count - i - 1) <= count / 2 {
+            break;
+        }
+    }
+    false
+}
+
+fn open_regular_file(path: &Path) -> io::Result<fs::File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cache_is_cold(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn cache_is_cold(path: &Path) -> bool {
+    let Ok(file) = open_regular_file(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    needs_refresh(meta.len(), |offset| {
+        let mut byte = [0];
+        let mut bufs = [io::IoSliceMut::new(&mut byte)];
+        rustix::io::preadv2(&file, &mut bufs, offset, rustix::io::ReadWriteFlags::NOWAIT)
+    })
 }
 
 fn cache_name(name: &str) -> bool {
@@ -139,8 +225,18 @@ fn cache_files(cache_dir: &Path, shutdown: &AtomicBool) -> io::Result<Vec<PathBu
     Ok(files)
 }
 
-fn read_cache(cache_dir: &Path, shutdown: &AtomicBool) -> io::Result<PrefetchSummary> {
-    let files = cache_files(cache_dir, shutdown)?;
+fn read_cache_if(
+    cache_dir: &Path,
+    shutdown: &AtomicBool,
+    mut should_read: impl FnMut(&Path) -> bool,
+) -> io::Result<PrefetchSummary> {
+    let mut files = cache_files(cache_dir, shutdown)?;
+    if !files.is_empty() {
+        files.retain(|path| !shutdown.load(Ordering::Relaxed) && should_read(path));
+        if files.is_empty() && !shutdown.load(Ordering::Relaxed) {
+            return Ok(PrefetchSummary::SkippedAlreadyWarm);
+        }
+    }
     if shutdown.load(Ordering::Relaxed) {
         return Ok(PrefetchSummary::Aborted);
     }
@@ -190,13 +286,7 @@ fn read_files<'a>(
             return Ok(bytes);
         }
         // A path can change after enumeration. Never follow a replacement link or block on a FIFO.
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
+        let mut file = open_regular_file(path)?;
         loop {
             if shutdown.load(Ordering::Relaxed) {
                 return Ok(bytes);
@@ -377,15 +467,93 @@ mod tests {
     }
 
     #[test]
+    fn coordination_files_must_not_follow_symlinks() -> io::Result<()> {
+        let root = fixture("coordination");
+        let marker = marker_path_for(&root, &root);
+        let target = root.join(CACHE);
+        fs::write(&target, b"data")?;
+        for link in [marker.with_extension("lock"), marker.clone()] {
+            symlink(&target, &link)?;
+            let result = with_marker(Some(&marker), |_| Ok(PrefetchSummary::Aborted));
+            assert_eq!(result, PrefetchSummary::IoError);
+            assert!(link.is_symlink());
+            fs::remove_file(link)?;
+        }
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn residency_requires_a_majority_of_cold_samples_to_refresh() {
+        let page = 4096;
+        let size = 16 * page;
+        assert!(!needs_refresh(size, |_| Ok(1)));
+        assert!(!needs_refresh(size, |_| Err(rustix::io::Errno::NOSYS)));
+        assert!(!needs_refresh(size, |_| Ok(0)));
+        assert!(!needs_refresh(0, |_| Err(rustix::io::Errno::AGAIN)));
+        for (missing, expected) in [(1, false), (8, false), (9, true), (16, true)] {
+            let mut probes = 0;
+            let cold = needs_refresh(size, |offset| {
+                assert!(offset < size);
+                assert_eq!(offset, probes * page);
+                probes += 1;
+                if offset < missing * page {
+                    Err(rustix::io::Errno::AGAIN)
+                } else {
+                    Ok(1)
+                }
+            });
+            assert_eq!(cold, expected);
+            assert_eq!(probes, if expected { 9 } else { 8 + missing });
+        }
+    }
+
+    #[test]
+    fn old_marker_refreshes_only_evicted_files_and_excludes_concurrent_workers() -> io::Result<()> {
+        let root = fixture("evicted");
+        let marker = marker_path_for(&root, &root);
+        let base = root.join(CACHE);
+        let split = root.join(format!("{CACHE}.01"));
+        fs::write(&base, b"main")?;
+        fs::write(&split, b"split")?;
+        fs::File::create(&marker)?.set_modified(std::time::UNIX_EPOCH)?;
+        let stop = AtomicBool::new(false);
+        let result = with_marker(Some(&marker), |existing| {
+            assert!(existing);
+            assert_eq!(
+                with_marker(Some(&marker), |_| Ok(PrefetchSummary::IoError)),
+                PrefetchSummary::SkippedAlreadyWarm
+            );
+            read_cache_if(&root, &stop, |path| path == split)
+        });
+        assert_eq!(result, PrefetchSummary::Completed { files: 1, bytes: 5 });
+        assert!(marker.exists());
+        // Fresh completion suppresses another scan even if the cache was
+        // reclaimed immediately. Repeated boots must not fight reclaim.
+        assert_eq!(
+            with_marker(Some(&marker), |_| Ok(PrefetchSummary::IoError)),
+            PrefetchSummary::SkippedAlreadyWarm
+        );
+        assert_eq!(
+            read_cache_if(&root, &stop, |_| false)?,
+            PrefetchSummary::SkippedAlreadyWarm
+        );
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn shutdown_after_claim_releases_marker_for_retry() {
         let root = fixture("shutdown");
         fs::write(root.join(CACHE), b"data").unwrap();
         let marker = marker_path_for(&root, &root);
         let stop = AtomicBool::new(false);
-        let summary = with_marker(Some(&marker), || {
-            assert!(marker.exists());
+        let summary = with_marker(Some(&marker), |_| {
+            assert!(!marker.exists());
+            assert_eq!(
+                with_marker(Some(&marker), |_| Ok(PrefetchSummary::IoError)),
+                PrefetchSummary::SkippedAlreadyWarm
+            );
             stop.store(true, Ordering::Relaxed);
-            read_cache(&root, &stop)
+            read_cache_if(&root, &stop, |_| true)
         });
         assert_eq!(summary, PrefetchSummary::Aborted);
         assert!(!marker.exists());
@@ -398,6 +566,30 @@ mod tests {
     }
 
     #[test]
+    fn failed_refresh_keeps_completion_and_lock_identity() -> io::Result<()> {
+        let root = fixture("retry");
+        let marker = marker_path_for(&root, &root);
+        fs::File::create(&marker)?.set_modified(std::time::UNIX_EPOCH)?;
+        let lock = marker.with_extension("lock");
+        let prior = fs::File::create(&lock)?;
+        assert_eq!(
+            with_marker(Some(&marker), |existing| {
+                assert!(existing);
+                Err(io::ErrorKind::Interrupted.into())
+            }),
+            PrefetchSummary::IoError
+        );
+        assert!(marker.exists());
+        assert_eq!(marker.metadata()?.modified()?, std::time::UNIX_EPOCH);
+        prior.try_lock().unwrap();
+        assert_eq!(
+            with_marker(Some(&marker), |_| Ok(PrefetchSummary::IoError)),
+            PrefetchSummary::SkippedAlreadyWarm
+        );
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn missing_cache_does_not_poison_marker() {
         let root = fixture("missing");
         let dir = root.join("missing");
@@ -406,7 +598,7 @@ mod tests {
             PrefetchSummary::IoError
         );
         assert!(!marker_path_for(&root, &dir).exists());
-        fs::remove_dir(root).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -228,7 +228,7 @@ a listener. Clients can supply `Authorization: Bearer TOKEN`,
 | `XSIM_SERVE_OAUTH_ISSUER`, `XSIM_SERVE_OAUTH_AUDIENCE` | Optional issuer and audience checks (`--oauth-issuer` and `--oauth-audience`). |
 | `XSIM_SERVE_DISABLE_MCP` | HTTP MCP is enabled by default. Set to `1`, `true` or `yes` (lowercase), or pass `--disable-mcp`, to disable it. |
 | `XSIM_SERVE_MIC_SOURCE` | Live microphone capture defaults to off. Select `pipewire` or `pulse` explicitly. Hardware capture still needs live qualification. |
-| `XSIM_DYLD_PREFETCH` | Background prefetch is enabled when a dyld cache directory is supplied. Disable with `0`, `false`, `off` or `no`. Standalone servers accept `--prefetch-dyld-dir PATH`. |
+| `XSIM_DYLD_PREFETCH` | Background prefetch requires a dyld cache directory and at least 4 GiB of available memory. After a five-minute cooldown, Linux boots sample each file with nonblocking reads and refresh files with a majority of misses. Unsupported filesystems keep the previous completion marker. Disable with `0`, `false`, `off` or `no`. Standalone servers accept `--prefetch-dyld-dir PATH`. |
 
 With `--audio-socket PATH`, `--audio-backend` selects playback
 (`auto` by default, or `pipewire`, `pulse`, `null`). The launcher sets the

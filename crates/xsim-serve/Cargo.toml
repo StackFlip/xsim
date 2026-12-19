@@ -14,6 +14,7 @@ path = "src/bin/xsim-serve.rs"
 libc = "=0.2.191"
 libloading = "=0.8.9"
 png.workspace = true
+rustix = { version = "=1.1.6", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
