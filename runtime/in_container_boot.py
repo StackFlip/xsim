@@ -941,8 +941,13 @@ def stage_boot_configurations(
             ui_extra["DYLD_INSERT_LIBRARIES"] = inserts_for(dylibs)
         if metal_enabled:
             ui_extra["XSIM_CA_SOFTWARE_RENDERER"] = "0" if label == "com.apple.backboardd" else "1"
-        if label == "com.apple.SpringBoard" and audio_bridge_darwin is not None:
-            ui_extra["DYLD_INSERT_LIBRARIES"] = f"{sim_inject}:{audio_bridge_darwin}"
+        if label == "com.apple.SpringBoard":
+            # Both constructors explicitly skip SpringBoard. Keep app defaults intact.
+            app_only = {"XsimWebInspectorSim.dylib", "XsimNetProxySim.dylib"}
+            paths = [path for path in sim_inject_paths if Path(path).name not in app_only]
+            if audio_bridge_darwin is not None:
+                paths.append(audio_bridge_darwin)
+            ui_extra["DYLD_INSERT_LIBRARIES"] = ":".join(paths)
         write_rewritten_job(ui_jobs, label, ui_extra)
 
     bootstrap_plist = {

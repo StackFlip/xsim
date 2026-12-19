@@ -938,6 +938,32 @@ class RuntimeUnitTests(unittest.TestCase):
             for env in (boot["ChildDefaults"], boot["Self"], spawn):
                 self.assertEqual(env["DYLD_INSERT_LIBRARIES"].split(":").count(path), 1)
 
+    def test_springboard_skips_app_only_bridges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prepared = root / "prepared"
+            bridges = prepared / "bridges"
+            bridges.mkdir(parents=True)
+            omitted = {"XsimWebInspectorSim.dylib", "XsimNetProxySim.dylib"}
+            for name in (*omitted, "XsimA11yHostSim.dylib", "XsimSpawnStdioSim.dylib"):
+                (bridges / name).touch()
+            with mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", str(prepared)):
+                for cold in (False, True):
+                    if cold:
+                        (bridges / "XsimAudioHostSim.dylib").touch()
+                    sess = self._stage(root, str(cold), device_unmigrated=cold)
+                    boot = plistlib.loads((sess / "config/launchd_bootstrap.plist").read_bytes())["Bootstrap"]
+                    defaults = boot["ChildDefaults"]["DYLD_INSERT_LIBRARIES"]
+                    self.assertEqual(
+                        json.loads((sess / "spawn-env.json").read_text())["env"]["DYLD_INSERT_LIBRARIES"], defaults
+                    )
+                    self.assertTrue(all(name in defaults for name in omitted))
+                    expected = [path for path in defaults.split(":") if Path(path).name not in omitted]
+                    if cold:
+                        expected.append(in_container_boot.darwin_path(str(bridges / "XsimAudioHostSim.dylib")))
+                    sb = plistlib.loads((sess / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
+                    self.assertEqual(sb["EnvironmentVariables"]["DYLD_INSERT_LIBRARIES"].split(":"), expected)
+
     def test_display_scale_overrides_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2912,6 +2938,21 @@ int main(void) { return calls; }
                     {Path(p) for p, u, g in calls if u == uid_now + 1 and g == gid_now + 1},
                     {root, sub, f, link},
                 )
+
+    def test_sparse_splash_keeps_black_samples_and_color_buckets(self) -> None:
+        # Width 33 samples even pixels including the final pixel. Alpha, odd
+        # pixels and row padding must not affect either fraction or the buckets.
+        row = bytes.fromhex("000000ff ffffffff") * 16 + bytes.fromhex("00000080")
+        padding = b"padding"
+        pitch = len(row) + len(padding)
+        for bgra in (True, False):
+            for channel in range(3):
+                last = bytearray(row)
+                last[-4 + channel] = 19
+                data = b"start" + row + padding + last
+                sample = in_container_boot_readiness._sample_rows
+                self.assertEqual(sample(BytesIO(data), 5, 33, 2, pitch, bgra), (1 / 34, 1 / 34, 2))
+                self.assertIsNone(sample(BytesIO(data[:-1]), 5, 33, 2, pitch, bgra))
 
     def test_sample_shm_ratios_row_sampled_and_cached_by_seq(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

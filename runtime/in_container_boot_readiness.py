@@ -183,6 +183,8 @@ def _sample_rows(fh: BinaryIO, slot_off: int, w: int, h: int, bpr: int, bgra: bo
     step_y = max(1, min(32, h // 16))
     step_x = max(1, min(32, w // 16))
     row_bytes = w * 4
+    stride = step_x * 4
+    black = bytes(len(range(0, w, step_x)))
     total = 0
     non_black = 0
     colorful = 0
@@ -192,13 +194,15 @@ def _sample_rows(fh: BinaryIO, slot_off: int, w: int, h: int, bpr: int, bgra: bo
         row = fh.read(row_bytes)
         if len(row) != row_bytes:
             return None
-        for x in range(0, w, step_x):
-            off = x * 4
-            if bgra:
-                b, g, r = row[off], row[off + 1], row[off + 2]
-            else:
-                r, g, b = row[off], row[off + 1], row[off + 2]
-            total += 1
+        # Most splash rows are black. Compare only sampled RGB bytes in
+        # bulk, ignoring alpha, and count black samples in the denominator.
+        first, green, third = row[::stride], row[1::stride], row[2::stride]
+        total += len(first)
+        if first == green == third == black:
+            buckets.add(0)
+            continue
+        red, blue = (third, first) if bgra else (first, third)
+        for r, g, b in zip(red, green, blue, strict=True):
             hi = max(r, g, b)
             lo = min(r, g, b)
             if hi > 12:
