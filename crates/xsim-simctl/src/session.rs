@@ -5512,6 +5512,19 @@ esac
         fs::remove_dir_all(root).unwrap();
     }
 
+    // These fixtures stop before launching a container. Keep real admission
+    // checks without reserving a full simulator on a busy developer host.
+    fn synthetic_boot_env() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("XSIM_GPU_BACKEND".into(), "lavapipe".into()),
+            ("XSIM_CONTAINER_MEMORY_MB".into(), "256".into()),
+            (
+                "XSIM_MIN_FREE_HOST_MEMORY_BYTES".into(),
+                (256_u64 << 20).to_string(),
+            ),
+        ])
+    }
+
     fn make_synthetic_boot_inputs(
         root: &Path,
         udid: &str,
@@ -5636,7 +5649,7 @@ esac
                 LeaseOwnerKind::Xctest,
             ))
             .unwrap();
-        let env = BTreeMap::from([("XSIM_GPU_BACKEND".to_owned(), "lavapipe".to_owned())]);
+        let env = synthetic_boot_env();
         let ctx = crate::execute::SimctlContext {
             paths: paths.clone(),
             engine: ContainerEngine::Podman,
@@ -6491,7 +6504,7 @@ esac
         let mut ctx = crate::execute::SimctlContext {
             paths: paths.clone(),
             engine: ContainerEngine::Podman,
-            env_vars: BTreeMap::from([("XSIM_GPU_BACKEND".to_owned(), "lavapipe".to_owned())]),
+            env_vars: synthetic_boot_env(),
             stdin_bytes: None,
         };
         let layout = device_layout(&paths, udid);
