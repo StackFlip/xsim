@@ -45,6 +45,8 @@ const ENGINE_RM_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const GPUD_SHUTDOWN_GRACE: Duration = Duration::from_millis(6500);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+/// The first snapshot after boot waits while the guest starts accessibility.
+pub(crate) const A11Y_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_BOOT_TIMEOUT_SECS: u64 = 180;
 const DEFAULT_SIMCTL_LEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const MVH_MAGIC: u32 = 0x3156_4d58;
@@ -97,6 +99,15 @@ pub struct ServeHealth {
 /// Returns an error string on socket I/O errors or malformed HTTP responses.
 pub fn unix_http_get(sock_path: &Path, path: &str) -> Result<(u16, Vec<u8>), String> {
     unix_http_request(sock_path, "GET", path, &[], HTTP_TIMEOUT)
+}
+
+/// Fetch the live accessibility snapshot. The first one after boot starts accessibility.
+///
+/// # Errors
+/// Returns an error string on socket I/O errors or malformed HTTP responses.
+pub(crate) fn a11y_snapshot_get(socket_dir: &Path) -> Result<(u16, Vec<u8>), String> {
+    let socket = socket_dir.join("serve.sock");
+    unix_http_request(&socket, "GET", "/a11y/snapshot", &[], A11Y_SNAPSHOT_TIMEOUT)
 }
 
 /// Send HTTP `POST` over an `AF_UNIX` socket and return `(status_code, body)`.
@@ -4564,6 +4575,12 @@ fn now_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_clients_outwait_the_server_accessibility_start() {
+        assert!(A11Y_SNAPSHOT_TIMEOUT >= xsim_serve::a11y::SNAPSHOT_TIMEOUT);
+        assert!(A11Y_SNAPSHOT_TIMEOUT > HTTP_TIMEOUT);
+    }
 
     #[test]
     fn timed_get_rejects_a_trickling_reply_beyond_the_deadline() -> std::io::Result<()> {

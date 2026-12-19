@@ -17,6 +17,13 @@ use crate::frame_store::FrameStore;
 
 /// One deadline covers SpringBoard, the foreground process and all web views.
 const CAPTURE_TIMEOUT: Duration = Duration::from_millis(2500);
+/// A guest answers with this error while it loads its accessibility bundles.
+const ACCESSIBILITY_STARTING: &str = "accessibility_starting";
+/// Longer than the grace period after which a guest answers regardless.
+const ACCESSIBILITY_START_TIMEOUT: Duration = Duration::from_secs(15);
+const ACCESSIBILITY_START_POLL: Duration = Duration::from_millis(100);
+/// How long a client should wait for one snapshot, including the first after boot.
+pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CLIENTS: usize = 256;
 const TEXT_FIELD_TRAIT: u64 = 1 << 18;
@@ -176,6 +183,20 @@ impl Client {
         self.ready.notify_all();
     }
 
+    /// Ask for a snapshot without waiting. The reader drops the unclaimed reply.
+    fn prime(&self, req_id: u64) {
+        let msg = json!({"op":"snapshot","req_id":req_id,"candidate_pids":[]});
+        let inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+        if inbox.closed {
+            return;
+        }
+        let mut stream = &self.stream;
+        let sent = stream
+            .set_write_timeout(Some(ACCESSIBILITY_START_POLL))
+            .and_then(|()| stream.write_all(format!("{msg}\n").as_bytes()));
+        drop((sent, inbox));
+    }
+
     fn request(&self, req_id: u64, candidates: &[u32], deadline: Instant) -> Result<Reply, String> {
         let msg = json!({"op":"snapshot","req_id":req_id,"candidate_pids":candidates});
         let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
@@ -302,17 +323,60 @@ impl A11yHub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let guests = clients
+        let guests: Vec<Guest<'_>> = clients
             .iter()
             .rev()
             .filter_map(|c| Some((c.hello.get()?, c.as_ref())))
             .collect();
-        let capture = Capture {
-            guests,
-            deadline: start + CAPTURE_TIMEOUT,
-            sequence: &self.sequence,
-        };
-        let (hello, reply) = capture.foreground()?;
+        // Accessibility starts in the guest with the first snapshot.
+        let mut primed = false;
+        retry_while_starting(ACCESSIBILITY_START_TIMEOUT, || {
+            let capture = Capture {
+                guests: guests.clone(),
+                deadline: Instant::now() + CAPTURE_TIMEOUT,
+                sequence: &self.sequence,
+            };
+            let result = capture.compose(frame_store, device_udid, start);
+            if !primed && result.as_ref().is_err_and(|e| e == ACCESSIBILITY_STARTING) {
+                primed = true;
+                capture.prime_other_guests();
+            }
+            result
+        })
+    }
+}
+
+/// Repeat `attempt` while a guest reports that accessibility is still starting.
+fn retry_while_starting<T>(
+    budget: Duration,
+    mut attempt: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let give_up = Instant::now() + budget;
+    loop {
+        match attempt() {
+            Err(err) if err == ACCESSIBILITY_STARTING && Instant::now() < give_up => {
+                thread::sleep(ACCESSIBILITY_START_POLL);
+            }
+            result => return result,
+        }
+    }
+}
+
+type Guest<'a> = (&'a Hello, &'a Client);
+struct Capture<'a> {
+    guests: Vec<Guest<'a>>,
+    deadline: Instant,
+    sequence: &'a AtomicU64,
+}
+
+impl<'a> Capture<'a> {
+    fn compose(
+        &self,
+        frame_store: &FrameStore,
+        device_udid: &str,
+        start: Instant,
+    ) -> Result<Value, String> {
+        let (hello, reply) = self.foreground()?;
         let (width, height, scale) = dimensions(frame_store, &reply)?;
         let mut nodes = Vec::with_capacity(reply.nodes.len());
         let mut emit = |node: &Node, rect: Rect| {
@@ -324,7 +388,9 @@ impl A11yHub {
         for node in &reply.nodes {
             emit(node, node.rect);
         }
-        capture.visit_web_nodes(&reply.webviews, emit);
+        if self.visit_web_nodes(&reply.webviews, emit) {
+            return Err(ACCESSIBILITY_STARTING.to_owned());
+        }
         let mut snapshot = json!({
             "schema":"xsim-a11y-snapshot-v1", "source":"live_a11y", "device_udid":device_udid,
             "screen_width_px":width, "screen_height_px":height, "scale":scale,
@@ -339,22 +405,25 @@ impl A11yHub {
             .insert("nodes".to_owned(), Value::Array(nodes));
         Ok(snapshot)
     }
-}
 
-type Guest<'a> = (&'a Hello, &'a Client);
-struct Capture<'a> {
-    guests: Vec<Guest<'a>>,
-    deadline: Instant,
-    sequence: &'a AtomicU64,
-}
-
-impl<'a> Capture<'a> {
-    fn query(&self, guest: Guest<'a>, candidates: &[u32]) -> Result<Reply, String> {
-        let id = self
-            .sequence
+    fn next_id(&self) -> u64 {
+        self.sequence
             .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
-        guest.1.request(id, candidates, self.deadline)
+            .wrapping_add(1)
+    }
+
+    fn query(&self, guest: Guest<'a>, candidates: &[u32]) -> Result<Reply, String> {
+        guest.1.request(self.next_id(), candidates, self.deadline)
+    }
+
+    /// SpringBoard answers first. Asking the apps and web views now lets every
+    /// process load its accessibility bundles at the same time.
+    fn prime_other_guests(&self) {
+        for (hello, client) in &self.guests {
+            if hello.kind != Kind::SpringBoard {
+                client.prime(self.next_id());
+            }
+        }
     }
 
     fn foreground(&self) -> Result<(&'a Hello, Reply), String> {
@@ -414,7 +483,9 @@ impl<'a> Capture<'a> {
         Ok((app.0, reply))
     }
 
-    fn visit_web_nodes(&self, views: &[WebView], mut emit: impl FnMut(&Node, Rect)) {
+    /// Returns whether a web process is still starting accessibility.
+    fn visit_web_nodes(&self, views: &[WebView], mut emit: impl FnMut(&Node, Rect)) -> bool {
+        let mut starting = false;
         // Guests are newest first. Preserve that order for fallback views
         // and use only the newest connection for a given PID.
         let mut seen = std::collections::BTreeSet::new();
@@ -434,8 +505,9 @@ impl<'a> Capture<'a> {
                 }
                 // Remember failures too, only for this snapshot's shared deadline.
                 let nodes = replies.entry(pid).or_insert_with(|| {
-                    self.query(guest, &[])
-                        .map_or_else(|_| Vec::new(), |reply| reply.nodes)
+                    let reply = self.query(guest, &[]);
+                    starting |= reply.as_ref().is_err_and(|e| e == ACCESSIBILITY_STARTING);
+                    reply.map_or_else(|_| Vec::new(), |reply| reply.nodes)
                 });
                 for (node, rect) in nodes
                     .iter()
@@ -445,6 +517,7 @@ impl<'a> Capture<'a> {
                 }
             }
         }
+        starting
     }
 }
 
@@ -572,6 +645,43 @@ mod tests {
             webviews: Vec::new(),
             nodes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn starting_accessibility_is_retried_within_its_budget_only() {
+        let starting = || Err::<u8, _>(ACCESSIBILITY_STARTING.to_owned());
+        let mut calls = 0;
+        let ready = retry_while_starting(Duration::from_secs(5), || {
+            calls += 1;
+            if calls < 3 { starting() } else { Ok(7) }
+        });
+        assert_eq!((ready, calls), (Ok(7), 3));
+
+        // Other failures, including a timeout, are reported at once.
+        calls = 0;
+        let failed = retry_while_starting(Duration::from_secs(5), || {
+            calls += 1;
+            Err::<u8, _>("main_thread_timeout".to_owned())
+        });
+        assert_eq!((failed, calls), (Err("main_thread_timeout".to_owned()), 1));
+
+        // A guest that never finishes starting ends the wait with its own error.
+        calls = 0;
+        let begun = Instant::now();
+        let stuck = retry_while_starting(Duration::from_millis(250), || {
+            calls += 1;
+            starting()
+        });
+        assert_eq!(stuck, Err(ACCESSIBILITY_STARTING.to_owned()));
+        assert!((2..=4).contains(&calls), "{calls}");
+        assert!(begun.elapsed() < Duration::from_secs(2));
+
+        calls = 0;
+        let none = retry_while_starting(Duration::ZERO, || {
+            calls += 1;
+            starting()
+        });
+        assert_eq!((none, calls), (Err(ACCESSIBILITY_STARTING.to_owned()), 1));
     }
 
     #[test]

@@ -51,6 +51,8 @@ enum {
     MaxDepth = 64, MaxVisited = 4096, MaxNodes = 2048, MaxCandidates = 256,
     MaxPages = 64, MaxLine = 16384, MaxText = 4096, MaxReply = 8 * 1024 * 1024,
     MaxEdges = 16384, MainTimeout = 2, ConnectAttempts = 5,
+    AccessibilityGraceMs = 12000, AccessibilitySettleMs = 800, AccessibilityIdleMs = 3000,
+    AccessibilityGrowth = 4,
     DarwinEintr = 4, DarwinSocketLevel = 0xffff, DarwinNoSigpipe = 0x1022
 };
 
@@ -1291,7 +1293,7 @@ static struct {
     uint64_t generation;
     Request request;
     Packet reply;
-    bool pending, running, complete;
+    bool pending, running, complete, starting, settling;
 } slot;
 
 typedef struct {
@@ -1342,6 +1344,74 @@ static void perform_deferred_web(void *context)
     publish_reply(generation, result);
 }
 
+/* Application accessibility starts with the first snapshot, not at boot.
+ * While the preference is set, every UIKit process loads its accessibility
+ * bundles during launch. The setter notifies running processes, which then
+ * load one bundle per matching image. The tree is complete once the image
+ * count, compared with the first request, stops growing. A process that never
+ * settles answers with whatever tree it has when the grace period ends. */
+static struct {
+    unsigned char (*enabled)(void);
+    void (*enable)(unsigned char);
+    unsigned (*image_count)(void);
+    bool resolved, requested, started;
+    unsigned images, first_images;
+    int64_t give_up, changed;
+} accessibility;
+
+static int64_t milliseconds(const Timespec *time)
+{
+    return (int64_t)time->sec * 1000 + time->nsec / 1000000;
+}
+
+static void resolve_accessibility(void)
+{
+    if (accessibility.resolved) return;
+    accessibility.enabled = SYMBOL("_AXSApplicationAccessibilityEnabled");
+    accessibility.enable = SYMBOL("_AXSApplicationAccessibilitySetEnabled");
+    accessibility.image_count = SYMBOL("_dyld_image_count");
+    accessibility.resolved = true;
+}
+
+/* A process launched with accessibility on has loaded its bundles already. */
+static void note_launch_accessibility(void)
+{
+    resolve_accessibility();
+    if (accessibility.enabled && accessibility.enabled()) accessibility.started = true;
+}
+
+static bool accessibility_started(bool web, int64_t now)
+{
+    if (accessibility.started) return true;
+    resolve_accessibility();
+    if (!accessibility.enabled || !accessibility.enable || !accessibility.image_count)
+        return accessibility.started = true;
+    if (!accessibility.give_up) {
+        accessibility.give_up = now + AccessibilityGraceMs;
+        accessibility.first_images = accessibility.image_count();
+    }
+    if (now > accessibility.give_up) return accessibility.started = true;
+    if (!accessibility.enabled()) {
+        if (!accessibility.requested) {
+            accessibility.requested = true;
+            accessibility.enable(1);
+        }
+        return false;
+    }
+    if (!web && !cls("UIApplicationAccessibility")) return false;
+    unsigned images = accessibility.image_count();
+    if (images != accessibility.images) {
+        accessibility.images = images;
+        accessibility.changed = now;
+        return false;
+    }
+    /* The framework bundles follow UIKit's after a pause. */
+    bool growing = images >= accessibility.first_images + AccessibilityGrowth;
+    if (now - accessibility.changed >= (growing ? AccessibilitySettleMs : AccessibilityIdleMs))
+        accessibility.started = true;
+    return accessibility.started;
+}
+
 static void perform(void *context)
 {
     (void)context;
@@ -1355,6 +1425,22 @@ static void perform(void *context)
     uint64_t generation = slot.generation;
     Request request = slot.request;
     pthread_mutex_unlock(&slot.lock);
+
+    Timespec now;
+    bool web = program && strstr(program, "WebContent");
+    bool started = clock_gettime(0, &now) || accessibility_started(web, milliseconds(&now));
+    pthread_mutex_lock(&slot.lock);
+    slot.settling = !started;
+    if (!started) {
+        slot.running = false;
+        if (slot.generation == generation) {
+            slot.starting = true;
+            slot.complete = true;
+            pthread_cond_signal(&slot.changed);
+        }
+    }
+    pthread_mutex_unlock(&slot.lock);
+    if (!started) return;
 
     bool can_defer = main_thread.after && main_thread.dispatch_time_fn && main_thread.queue;
     bool deferred = false;
@@ -1445,19 +1531,33 @@ static bool send_error(int fd, uint64_t req_id, const char *reason)
     return n > 0 && (Size)n < sizeof(line) && send_all(fd, line, (Size)n);
 }
 
+/* Loading the bundles can keep the main thread busy for seconds. Until the
+ * grace period ends, a request it cannot take is still accessibility starting. */
+static int64_t starting_until;
+
+static const char *unfinished(bool settling, int64_t now, const char *error)
+{
+    if (!settling) return error;
+    if (!starting_until) starting_until = now + AccessibilityGraceMs;
+    return now < starting_until ? "accessibility_starting" : error;
+}
+
 static bool serve_request(int fd, const Request *request)
 {
     Timespec deadline;
     if (clock_gettime(0, &deadline)) return send_error(fd, request->req_id, "clock_unavailable");
+    int64_t now = milliseconds(&deadline);
     deadline.sec += MainTimeout;
     pthread_mutex_lock(&slot.lock);
     if (slot.running) {
+        bool settling = slot.settling;
         pthread_mutex_unlock(&slot.lock);
-        return send_error(fd, request->req_id, "main_thread_busy");
+        return send_error(fd, request->req_id, unfinished(settling, now, "main_thread_busy"));
     }
     slot.request = *request;
     slot.pending = true;
     slot.complete = false;
+    slot.starting = false;
     slot.reply = (Packet){0};
     pthread_mutex_unlock(&slot.lock);
     bool queued = schedule();
@@ -1467,11 +1567,14 @@ static bool serve_request(int fd, const Request *request)
     }
     Packet reply = slot.reply;
     bool complete = slot.complete;
+    bool starting = slot.starting, settling = slot.settling;
     slot.pending = false;
     slot.generation++;
     pthread_mutex_unlock(&slot.lock);
     if (!queued) return send_error(fd, request->req_id, "main_thread_unavailable");
-    if (!complete) return send_error(fd, request->req_id, "main_thread_timeout");
+    if (!complete)
+        return send_error(fd, request->req_id, unfinished(settling, now, "main_thread_timeout"));
+    if (starting) return send_error(fd, request->req_id, "accessibility_starting");
     if (!reply.bytes) return send_error(fd, request->req_id, "snapshot_encoding_failed");
     return send_packet(fd, reply);
 }
@@ -1529,6 +1632,7 @@ static void *worker(void *arg)
     if (fd < 0) return NULL;
     void *pool = pool_push();
     load_foundation_classes();
+    note_launch_accessibility();
     Json hello = {0};
     LITERAL(&hello, "{\"op\":\"hello\"");
     identify(&hello);

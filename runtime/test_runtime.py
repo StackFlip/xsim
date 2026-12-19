@@ -1989,9 +1989,7 @@ int main(void) { return calls; }
             bootstrap = bp_metal["Bootstrap"]
             self.assertEqual([p.split("/")[-2] for p in bootstrap["Paths"]], ["config", "ui-config"])
             self.assertIn("chronod", bootstrap["ChildDefaults"]["XSIM_BG_NICE_PROGS"].split(","))
-            child_libs = {
-                Path(item).name for item in bootstrap["ChildDefaults"]["DYLD_INSERT_LIBRARIES"].split(":")
-            }
+            child_libs = {Path(item).name for item in bootstrap["ChildDefaults"]["DYLD_INSERT_LIBRARIES"].split(":")}
             iosurface_daemons = {
                 "com.apple.assetsd",
                 "com.apple.photos.ImageConversionService",
@@ -3293,11 +3291,86 @@ int main(void) { return calls; }
             in_container_boot.ensure_device_data(data)
             self.assertEqual(stat.S_IMODE(lsd.stat().st_mode), 0o755)
             self.assertEqual(stat.S_IMODE((data / "var/db").stat().st_mode) & 0o755, 0o755)
+
+    def test_application_accessibility_is_off_before_every_boot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            prepared = Path(tmp) / "prepared"
+            bridge = prepared / "bridges/XsimA11yHostSim.dylib"
+            bridge.parent.mkdir(parents=True)
+            marker = in_container_boot_readiness.ACCESSIBILITY_ON_DEMAND
+            self.assertIn(marker.decode(), (REPO_ROOT / "adapters/display/a11y_host_sim.c").read_text())
+            bridge.write_bytes(b"\xcf\xfa\xed\xfe" + marker + b"\0")
             ax_plist = data / "Library/Preferences/com.apple.Accessibility.plist"
-            self.assertTrue(ax_plist.is_file())
-            ax = plistlib.loads(ax_plist.read_bytes())
-            self.assertIs(ax["ApplicationAccessibilityEnabled"], True)
-            self.assertIs(ax["AccessibilityEnabled"], True)
+            setup = partial(in_container_boot.ensure_device_data, data)
+            with mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", str(prepared)):
+                setup()
+                self.assertFalse(ax_plist.exists())
+
+                saved = {
+                    "ApplicationAccessibilityEnabled": True,
+                    "AccessibilityEnabled": True,
+                    "ReduceMotionEnabled": 1,
+                }
+                ax_plist.write_bytes(plistlib.dumps(saved, fmt=plistlib.FMT_BINARY))
+                os.chmod(ax_plist, 0o600)
+                setup()
+                off = {
+                    "ApplicationAccessibilityEnabled": False,
+                    "AccessibilityEnabled": False,
+                    "ReduceMotionEnabled": 1,
+                }
+                self.assertEqual(plistlib.loads(ax_plist.read_bytes()), off)
+                self.assertEqual(stat.S_IMODE(ax_plist.stat().st_mode), 0o600)
+
+                for untouched in (
+                    plistlib.dumps(
+                        {"ApplicationAccessibilityEnabled": False, "AccessibilityEnabled": 0, "Other": True}
+                    ),
+                    plistlib.dumps({"ReduceMotionEnabled": 1}, fmt=plistlib.FMT_BINARY),
+                    plistlib.dumps(["ApplicationAccessibilityEnabled"]),
+                    b"bplist00 truncated",
+                    b"<?xml version='1.0'?><plist><dict>",
+                    b"",
+                ):
+                    ax_plist.write_bytes(untouched)
+                    setup()
+                    self.assertEqual(ax_plist.read_bytes(), untouched)
+
+                # A runtime without the bridge has no use for accessibility.
+                ax_plist.write_bytes(plistlib.dumps(saved))
+                bridge.unlink()
+                setup()
+                self.assertEqual(plistlib.loads(ax_plist.read_bytes()), off)
+
+    def test_application_accessibility_stays_on_for_a_bridge_that_cannot_start_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            prepared = Path(tmp) / "prepared"
+            bridge = prepared / "bridges/XsimA11yHostSim.dylib"
+            bridge.parent.mkdir(parents=True)
+            bridge.write_bytes(b"\xcf\xfa\xed\xfe_AXSApplicationAccessibilityEnabled\0")
+            ax_plist = data / "Library/Preferences/com.apple.Accessibility.plist"
+            on = {"ApplicationAccessibilityEnabled": True, "AccessibilityEnabled": True}
+            with mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", str(prepared)):
+                in_container_boot.ensure_device_data(data)
+                self.assertEqual(plistlib.loads(ax_plist.read_bytes()), on)
+                self.assertEqual(stat.S_IMODE(ax_plist.stat().st_mode), 0o644)
+                created = ax_plist.read_bytes()
+                in_container_boot.ensure_device_data(data)
+                self.assertEqual(ax_plist.read_bytes(), created)
+
+                # A device last booted with a newer bridge has it switched off.
+                ax_plist.write_bytes(plistlib.dumps({"ApplicationAccessibilityEnabled": False, "Other": 2}))
+                os.chmod(ax_plist, 0o600)
+                in_container_boot.ensure_device_data(data)
+                self.assertEqual(plistlib.loads(ax_plist.read_bytes()), on | {"Other": 2})
+                self.assertEqual(stat.S_IMODE(ax_plist.stat().st_mode), 0o600)
+
+                for untouched in (b"bplist00 truncated", b"", plistlib.dumps(["AccessibilityEnabled"])):
+                    ax_plist.write_bytes(untouched)
+                    in_container_boot.ensure_device_data(data)
+                    self.assertEqual(ax_plist.read_bytes(), untouched)
 
     def test_adhoc_codesign_emits_slot7_der_entitlements_and_hashes(self) -> None:
         # Minimal thin x86_64 Mach-O with __TEXT + __LINKEDIT and header room for LC_CODE_SIGNATURE
@@ -3640,6 +3713,146 @@ int main(void) {
                 traits=0,
             ),
         )
+
+    @unittest.skipUnless(shutil.which("cc"), "native C compiler required")
+    def test_first_snapshot_starts_application_accessibility(self) -> None:
+        harness = r"""
+#include "a11y_host_sim.c"
+extern void *memset(void *, int, Size);
+const char *getprogname(void) { return ""; }
+int *__error(void) { static int err; return &err; }
+static unsigned char on;
+static int enables;
+static unsigned images;
+static bool loaded;
+static unsigned char is_enabled(void) { return on; }
+static void set_enabled(unsigned char value) { enables += value == 1; }
+static unsigned image_count(void) { return images; }
+static Id find_class(const char *name)
+{
+    return loaded && !strcmp(name, "UIApplicationAccessibility") ? (Id)&loaded : NULL;
+}
+static const char *node_name(Id obj) { (void)obj; return "AccessibilityNode"; }
+static void run_now(void *queue, void *context, Callback callback) { (void)queue; callback(context); }
+static void run_never(void *queue, void *context, Callback callback) { (void)queue, (void)context, (void)callback; }
+static void *push_pool(void) { return NULL; }
+static void pop_pool(void *pool) { (void)pool; }
+static void reset(void)
+{
+    memset(&accessibility, 0, sizeof(accessibility));
+    accessibility.resolved = true;
+    accessibility.enabled = is_enabled;
+    accessibility.enable = set_enabled;
+    accessibility.image_count = image_count;
+    on = 0, enables = 0, images = 100, loaded = false;
+}
+int main(void) {
+#define SET_SELECTOR(field, name) selectors.field = &selectors.field;
+    SELECTORS(SET_SELECTOR)
+    program = "Preferences";
+    cls = find_class;
+    object_name = node_name;
+    pool_push = push_pool;
+    pool_pop = pop_pool;
+
+    /* The preference is requested once and nothing is reported until UIKit loads. */
+    reset();
+    if (accessibility_started(false, 1000) || accessibility_started(false, 1100) || enables != 1) return 1;
+    on = 1;
+    if (accessibility_started(false, 1200)) return 2;
+    /* Framework bundles follow UIKit's. Wait until the image count is quiet. */
+    loaded = true, images = 103;
+    if (accessibility_started(false, 1300) || accessibility_started(false, 2200)) return 3;
+    images = 110;
+    if (accessibility_started(false, 2300) || accessibility_started(false, 3099)) return 4;
+    if (!accessibility_started(false, 3100)) return 5;
+    on = 0, loaded = false;
+    if (!accessibility_started(false, 3200) || enables != 1) return 6;
+
+    /* Without later bundles, a longer quiet period ends the wait. */
+    reset();
+    on = 1, loaded = true;
+    if (accessibility_started(false, 1000) || accessibility_started(false, 3999)) return 7;
+    if (!accessibility_started(false, 4000)) return 8;
+
+    /* Bundles loaded between two requests count as growth from the first one. */
+    reset();
+    if (accessibility_started(false, 1000)) return 18;
+    on = 1, loaded = true, images = 250;
+    if (accessibility_started(false, 5000) || accessibility_started(false, 5799)) return 19;
+    if (!accessibility_started(false, 5800)) return 20;
+
+    /* WebContent has no UIKit application bundle. */
+    reset();
+    on = 1;
+    if (accessibility_started(false, 1000) || accessibility_started(false, 9000)) return 9;
+    if (accessibility_started(true, 9100) || !accessibility_started(true, 12100)) return 10;
+
+    /* A preference that never takes effect stops delaying snapshots. */
+    reset();
+    if (accessibility_started(false, 1000) || accessibility_started(false, 13000)) return 11;
+    if (!accessibility_started(false, 13001) || enables != 1) return 12;
+
+    /* Runtimes without the preference keep their previous behavior. */
+    reset();
+    accessibility.enable = NULL;
+    if (!accessibility_started(false, 1000) || enables) return 13;
+
+    /* A process launched with accessibility on has its bundles already. */
+    reset();
+    note_launch_accessibility();
+    if (accessibility.started) return 14;
+    on = 1;
+    note_launch_accessibility();
+    if (!accessibility_started(false, 1000) || enables) return 15;
+
+    /* The host sees a distinct retryable error, then the tree. */
+    reset();
+    main_thread.queue = &main_thread;
+    main_thread.async = run_now;
+    Request request = {.req_id = 7};
+    if (!serve_request(1, &request) || enables != 1 || !slot.settling) return 16;
+
+    /* Loading bundles keeps the main thread busy. That is still starting, for a while. */
+    if (strcmp(unfinished(true, 5000, "main_thread_timeout"), "accessibility_starting")) return 21;
+    if (strcmp(unfinished(true, 16999, "main_thread_busy"), "accessibility_starting")) return 22;
+    if (strcmp(unfinished(true, 17000, "main_thread_timeout"), "main_thread_timeout")) return 23;
+    if (strcmp(unfinished(false, 5000, "main_thread_busy"), "main_thread_busy")) return 24;
+    starting_until = 0;
+    slot.running = true;
+    request.req_id = 9;
+    if (!serve_request(1, &request)) return 25;
+    slot.running = false;
+    main_thread.async = run_never;
+    request.req_id = 10;
+    if (!serve_request(1, &request)) return 26;
+    main_thread.async = run_now;
+
+    accessibility.started = true;
+    request.req_id = 8;
+    if (!serve_request(1, &request) || slot.settling) return 17;
+    slot.running = true;
+    request.req_id = 11;
+    if (!serve_request(1, &request)) return 27;
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "start"
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-I", REPO_ROOT / "adapters/display", "-x", "c", "-", "-ldl", "-o", binary],
+                input=harness.encode(),
+                check=True,
+            )
+            data = subprocess.check_output([binary], env={})
+        starting, busy, late, snapshot, hung = map(json.loads, data.splitlines())
+        self.assertEqual(starting.pop("pid"), snapshot["pid"])
+        self.assertEqual(starting, {"op": "snapshot_reply", "req_id": 7, "error": "accessibility_starting"})
+        self.assertEqual((busy["req_id"], busy["error"]), (9, "accessibility_starting"))
+        self.assertEqual((late["req_id"], late["error"]), (10, "accessibility_starting"))
+        self.assertEqual((snapshot["req_id"], snapshot["nodes"]), (8, []))
+        self.assertNotIn("error", snapshot)
+        self.assertEqual((hung["req_id"], hung["error"]), (11, "main_thread_busy"))
 
     @unittest.skipUnless(shutil.which("cc"), "native C compiler required")
     def test_wb_sync_proxy_hook_locks_and_retains_connection(self) -> None:

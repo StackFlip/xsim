@@ -21,6 +21,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import BinaryIO
+from xml.parsers.expat import ExpatError
 
 Ratios = tuple[float, float, int]
 ShmCache = dict[str, tuple[int, Ratios]]
@@ -617,6 +618,29 @@ def _stop_mdns(proc: subprocess.Popen[bytes] | None) -> None:
         proc.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=0.2)
+
+
+# A bridge with this symbol turns accessibility on itself for the first snapshot.
+ACCESSIBILITY_ON_DEMAND = b"_AXSApplicationAccessibilitySetEnabled"
+
+
+def set_application_accessibility(prefs_dir: Path, prepared: Path) -> None:
+    """Boot with accessibility off, unless an older bridge needs it on from launch."""
+    keys = ("ApplicationAccessibilityEnabled", "AccessibilityEnabled")
+    plist_path = prefs_dir / "com.apple.Accessibility.plist"
+    try:
+        on = ACCESSIBILITY_ON_DEMAND not in (prepared / "bridges/XsimA11yHostSim.dylib").read_bytes()
+    except OSError:
+        on = False
+    try:
+        created = not plist_path.exists()
+        prefs = {} if created else plistlib.loads(plist_path.read_bytes())
+        if isinstance(prefs, dict) and any(bool(prefs.get(key)) != on for key in keys):
+            plist_path.write_bytes(plistlib.dumps(prefs | dict.fromkeys(keys, on), fmt=plistlib.FMT_BINARY))
+            if created:
+                os.chmod(plist_path, 0o644)
+    except (OSError, ValueError, ExpatError):
+        return
 
 
 def _stage_outputs(session: Path) -> str:

@@ -1012,6 +1012,72 @@ fn error_reply_keeps_springboard_connected_for_subsequent_capture() -> Result<()
     Ok(())
 }
 
+#[test]
+fn starting_accessibility_is_retried_until_the_tree_is_ready() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("ax-starting")?;
+    let path = root.join("a11y.sock");
+    let mut cfg = base_cfg(&root, false);
+    cfg.a11y_socket = Some(path.clone());
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
+    // The first refusal makes the host ask every other guest once, so that all
+    // of them load their bundles together. Each guest refuses twice here.
+    let guest = |pid: u32, kind: &'static str, starting: usize| -> Result<_, Box<dyn Error>> {
+        let mut stream = guest_connection(&path, pid, kind)?;
+        let reader = BufReader::new(stream.try_clone()?);
+        Ok(thread::spawn(move || -> std::io::Result<usize> {
+            let mut count = 0;
+            for line in reader.lines() {
+                let req: serde_json::Value = serde_json::from_str(&line?)?;
+                count += 1;
+                let reply = if count <= starting {
+                    serde_json::json!({
+                        "op":"snapshot_reply","req_id":req.get("req_id"),"pid":pid,
+                        "error":"accessibility_starting"
+                    })
+                } else {
+                    serde_json::json!({
+                        "op":"snapshot_reply","req_id":req.get("req_id"),"pid":pid,
+                        "screen_w":390.0,"screen_h":844.0,"scale":3.0,"nodes":guest_nodes(pid),
+                        "front_pid":2,"front_bundle":"test.app",
+                        "webviews":if pid == 2 {
+                            serde_json::json!([{"web_pid":3,"x":0,"y":60,"w":390,"h":700}])
+                        } else {
+                            serde_json::json!([])
+                        }
+                    })
+                };
+                writeln!(stream, "{reply}")?;
+            }
+            Ok(count)
+        }))
+    };
+    let board = guest(1, "springboard", 2)?;
+    let app = guest(2, "app", 2)?;
+    let web = guest(3, "webcontent", 2)?;
+    wait_for_guests(addr, 3)?;
+    let (status, body) = http_req(addr, "GET", "/a11y/snapshot", &[], &[])?;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let snap: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(snap["pid"], 2);
+    let labels: Vec<_> = snap["nodes"]
+        .as_array()
+        .ok_or("missing nodes")?
+        .iter()
+        .filter_map(|node| node["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"General"), "{labels:?}");
+    assert!(labels.contains(&"Search"), "{labels:?}");
+    handle.shutdown();
+    // SpringBoard refuses twice. The app and the web view each spend one refusal
+    // on the early request and one on a real query, then return their trees.
+    assert_eq!(board.join().map_err(|_| "board failed")??, 5);
+    assert_eq!(app.join().map_err(|_| "app failed")??, 4);
+    assert_eq!(web.join().map_err(|_| "web failed")??, 3);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 fn audio_stream(path: &Path, magic: [u8; 4]) -> Result<UnixStream, Box<dyn Error>> {
     let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
