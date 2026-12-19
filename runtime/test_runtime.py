@@ -847,6 +847,10 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertIn(f"targets: [ {arch}-ios-simulator ]", stub)
                 self.assertIn("install-name: '/usr/lib/libSystem.B.dylib'", stub)
                 for symbol in (
+                    "__dyld_get_image_header",
+                    "__dyld_get_image_name",
+                    "__dyld_get_shared_cache_range",
+                    "_dyld_image_path_containing_address",
                     "_dlsym",
                     "_getprogname",
                     "_pthread_create",
@@ -3340,6 +3344,65 @@ class AccessibilityBridgeTests(unittest.TestCase):
                         dependencies.append(data[offset + name : offset + size].split(b"\0")[0])
                     offset += size
                 self.assertEqual(dependencies, [b"/usr/lib/libSystem.B.dylib"])
+
+    @unittest.skipUnless(shutil.which("cc"), "native C compiler required")
+    def test_shared_image_path_uses_only_stable_exact_headers(self) -> None:
+        harness = r"""
+#define XSIM_TEST_IMAGE_LOOKUP 1
+#include "a11y_host_sim.c"
+#include <assert.h>
+const char *getprogname(void) { return ""; }
+int *__error(void) { static int err; return &err; }
+static char region[128];
+static unsigned probes, forwards;
+static bool changed, missing, uncached;
+const void *_dyld_get_shared_cache_range(size_t *length) {
+    *length = sizeof(region);
+    return uncached ? NULL : region;
+}
+const void *_dyld_get_image_header(uint32_t i) {
+    ++probes;
+    if (changed || i >= 40) return NULL;
+    return region + i * 2;
+}
+const char *_dyld_get_image_name(uint32_t i) {
+    if (i == 3) changed = true;
+    return missing ? NULL : region + i * 2 + 1;
+}
+const char *dyld_image_path_containing_address(const void *address) {
+    ++forwards;
+    return address;
+}
+int main(void) {
+    assert(image_path(region) == region && !probes);
+    image_path_enabled = true;
+    uncached = true;
+    assert(image_path(region) == region && !probes);
+    uncached = false;
+    assert(image_path(NULL) == NULL && !probes);
+    assert(image_path(region + sizeof(region)) == region + sizeof(region) && !probes);
+    assert(image_path(region) == region + 1);
+    assert(image_path(region + 2) == region + 3);
+    assert(probes == 4 && forwards == 4);
+    missing = true;
+    assert(image_path(region + 4) == region + 4);
+    missing = false;
+    assert(image_path(region + 6) == region + 6 && changed);
+    changed = false;
+    probes = 0;
+    assert(image_path(region + 1) == region + 1 && probes <= 16);
+    assert(image_path(region + 78) == region + 78);
+    assert(image_path(region) == region + 1 && forwards == 8);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "image-path"
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-I", REPO_ROOT / "adapters/display", "-x", "c", "-", "-ldl", "-o", binary],
+                input=harness.encode(),
+                check=True,
+            )
+            subprocess.run([binary], env={}, check=True)
 
     @unittest.skipUnless(shutil.which("cc"), "native C compiler required")
     def test_native_walk_and_ndjson(self) -> None:

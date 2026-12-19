@@ -1578,6 +1578,60 @@ static bool should_attach_process(const char *name)
     return false;
 }
 
+#if (defined(__APPLE__) && defined(__x86_64__)) || defined(XSIM_TEST_IMAGE_LOOKUP)
+extern const void *_dyld_get_shared_cache_range(size_t *);
+extern const void *_dyld_get_image_header(uint32_t);
+extern const char *_dyld_get_image_name(uint32_t);
+extern const char *dyld_image_path_containing_address(const void *);
+
+static bool image_path_enabled;
+static const char *image_path(const void *address);
+#if defined(__APPLE__) && !defined(XSIM_TEST_IMAGE_LOOKUP)
+__attribute__((used, section("__DATA,__interpose")))
+#endif
+static const struct {
+    const void *replacement;
+    const char *(*original)(const void *);
+} image_path_api = { image_path, dyld_image_path_containing_address };
+
+/* SpringBoard accessibility enumerates images in load order. Looking up
+ * each header by scanning every segment makes that pass quadratic. Keep
+ * only an index hint, never a path or a pointer into an unloadable image.
+ * Concurrent lookups may spoil the hint without changing the result. */
+static const char *shared_header_path(const void *address)
+{
+    static uint32_t next;
+    size_t length = 0;
+    const void *base = _dyld_get_shared_cache_range(&length);
+    if (!base || (uintptr_t)address - (uintptr_t)base >= length) return NULL;
+
+    uint32_t first = __atomic_load_n(&next, __ATOMIC_RELAXED);
+    for (uint32_t offset = 0; offset < 16; ++offset) {
+        uint32_t index = first + offset;
+        const void *header = _dyld_get_image_header(index);
+        if (!header) break;
+        if (header != address) continue;
+        const char *name = _dyld_get_image_name(index);
+        if (!name || _dyld_get_image_header(index) != address) break;
+        __atomic_store_n(&next, index + 1, __ATOMIC_RELAXED);
+        return name;
+    }
+    __atomic_store_n(&next, 0, __ATOMIC_RELAXED);
+    return NULL;
+}
+
+static const char *image_path(const void *address)
+{
+    if (address && __atomic_load_n(&image_path_enabled, __ATOMIC_RELAXED)) {
+        const char *name = shared_header_path(address);
+        if (name) return name;
+    }
+    const char *(*original)(const void *) =
+        ((volatile __typeof__(image_path_api) *)&image_path_api)->original;
+    return original(address);
+}
+#endif
+
 static void on_image_added(const void *mh, long slide)
 {
     (void)mh;
@@ -1605,6 +1659,9 @@ static void start_accessibility(void)
     program = getprogname();
     bool runtime_loaded = false;
     if (program && !strcmp(program, "SpringBoard")) {
+#if (defined(__APPLE__) && defined(__x86_64__)) || defined(XSIM_TEST_IMAGE_LOOKUP)
+        __atomic_store_n(&image_path_enabled, true, __ATOMIC_RELAXED);
+#endif
         runtime_loaded = load_runtime();
         if (runtime_loaded && !track_springboard_orientation()) {
             void (*reg)(void (*)(const void *, long)) = SYMBOL("_dyld_register_func_for_add_image");

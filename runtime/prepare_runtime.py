@@ -1425,6 +1425,10 @@ def compile_a11y_host_bridge(
             check=True,
         )
         symbols = (
+            "__dyld_get_image_header",
+            "__dyld_get_image_name",
+            "__dyld_get_shared_cache_range",
+            "_dyld_image_path_containing_address",
             "___error",
             "_bzero",
             "_calloc",
