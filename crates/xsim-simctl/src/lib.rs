@@ -9,6 +9,7 @@ mod device_types;
 pub mod execute;
 pub mod extra_cmds;
 pub mod gdb_stub;
+mod icon_cache;
 mod io_cmd;
 pub mod ipa;
 pub mod net_mock;

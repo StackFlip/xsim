@@ -491,16 +491,17 @@ def ensure_icons_cache_ownership(data_dir: Path) -> bool:
     euid = os.geteuid()
     is_root = euid == 0
     owner = (240, 1000) if is_root else (euid, os.getegid())
+    mode = 0o775 if is_root else 0o700
     stamp = cache_dir.parent / ".xsim-icons-owned"
     if stamp.is_file():
         st = cache_dir.stat()
-        if (st.st_uid, st.st_gid) == owner and stat.S_IMODE(st.st_mode) == 0o775:
+        if (st.st_uid, st.st_gid) == owner and stat.S_IMODE(st.st_mode) == mode:
             return True
     if is_root:
         subprocess.run(["chown", "-Rh", "240:1000", str(cache_dir)], check=True)
     _strip_acl_xattrs(cache_dir)
     with contextlib.suppress(PermissionError):
-        os.chmod(cache_dir, 0o775)
+        os.chmod(cache_dir, mode)
     for root, dirnames, filenames in os.walk(cache_dir, followlinks=False):
         root_path = Path(root)
         for name in dirnames:
@@ -931,7 +932,7 @@ def stage_boot_configurations(
                 },
                 ondemand=True,
             )
-        # Warm Home can wait 30 s before requesting widgets again.
+        # Warm Home may not retry for 30 s.
         stage_job(first_frame_jobs, FIRST_FRAME_JOB, ondemand=True, run_at_load=not device_unmigrated)
     for label in migration_jobs:
         stage_job(config_jobs, label, ondemand=True)

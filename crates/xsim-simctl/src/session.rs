@@ -880,6 +880,7 @@ pub(crate) fn boot_device_with_progress(
 
     let container_name = format!("xsim-{session_id}");
     let image_ref = resolve_detached_image(runtime, env_vars);
+    crate::icon_cache::prepare_docker(engine, &layout.data_dir, &image_ref, on_progress);
     let (prog, argv) = build_detached_run_argv(
         &layout,
         runtime,

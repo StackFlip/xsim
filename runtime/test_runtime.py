@@ -2879,7 +2879,7 @@ int main(void) { return calls; }
             self.assertTrue(in_container_boot.ensure_icons_cache_ownership(data_dir))
             self.assertTrue((cache.parent / ".xsim-icons-owned").is_file())
             self.assertFalse((cache / ".xsim-icons-owned").exists())
-            self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o775)
+            self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
             real_stat = Path.stat
 
             def container_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
@@ -2891,7 +2891,7 @@ int main(void) { return calls; }
             with mock.patch.object(Path, "stat", container_stat), mock.patch("os.walk") as walk:
                 self.assertTrue(in_container_boot.ensure_icons_cache_ownership(data_dir))
                 walk.assert_not_called()
-                cache.chmod(0o700)
+                cache.chmod(0o775)
                 self.assertTrue(in_container_boot.ensure_icons_cache_ownership(data_dir))
                 walk.assert_called_once_with(cache, followlinks=False)
             run.assert_not_called()

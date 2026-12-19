@@ -667,7 +667,7 @@ pub(crate) fn auto_capture(
     capture_locked(&root, key, &layout.data_dir, engine, dev, launchd_sha).map(Some)
 }
 
-const ICON_CACHES: &str =
+pub(crate) const ICON_CACHES: &str =
     "Containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches";
 
 /// Prepare the copied tree only. The guest verifies its mapped owner and mode
