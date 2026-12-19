@@ -22,7 +22,8 @@ with the correct digest. This measures local catalog generation only.
 In the same container, extraction from the read-only Xcode 26.6 XIP took
 66 seconds. The 1,003 selected files included 124 device profiles. The worker
 confirmed CoreSimulator 1051.55 and selected iPhone 17e. Both runtime indexes
-built successfully with 727,771 inode entries and 1,262 file matches.
+built successfully with 727,771 inode entries and 1,262 file matches. The set
+of all 1,258 distinct image and slice digest pairs matched the catalog exactly.
 
 In a separate extraction probe, the published preview image at the pinned
 digest mounted the original DMG read-only using its own APFS driver,
@@ -31,6 +32,47 @@ digest mounted the original DMG read-only using its own APFS driver,
 
 The xsim `just check` run passed 748 Rust and 261 Python tests. The local
 LLDB attach and optional live-image test were excluded from that run.
+
+## Preparation worker on the published image base
+
+An isolated Podman store received the public image by digest. Its image ID
+matched the pin. A local Buildah layer added the staged preparation files,
+LLVM 19, Clang 19, LLD 19 and python3-cryptography. The resulting test image
+was 823,789,597 bytes locally, compared with 339,205,834 bytes for its base.
+The optional `test_live_image_contract` passed separately against the
+candidate as the image's configured user. This build reused the published
+Darling binaries. It did not rebuild the forks or change the release pin.
+
+With the real downloads and empty state, the CLI reported missing Xcode for
+the DMG alone, a required external catalog for both downloads with the
+unchanged pin, and a missing TSV for an explicit empty catalog directory.
+All three cases exited 1 with empty stdout and no published runtime. Calling
+the Rust preflight API with the candidate image instead selected the image
+worker with automatic catalog generation. No Python executable appeared in
+the four host preflight traces.
+
+The unmodified `prepare_worker.py prepare` entry point ran with
+`--generate-catalog`, the original XIP, the packaged Linux power bridge and
+a read-only bind of the runtime on the host APFS mount. It had no supplied
+catalog, extracted Xcode tree, SDK, previous installation or dyld cache.
+The offline Podman invocation finished in 346.5 seconds, including container
+startup and cleanup. It produced ten bridge entries, the overlay, both indexes,
+the catalog pair and a v1 manifest for iOS 26.5 build 23F77. The optional
+SDK-dependent appctl bridge was absent. LLD warned three times about
+`libdyld.dylib` version 26.4.0 exceeding the target minimum of 11.0.
+Successful linking does not establish runtime compatibility.
+
+The Rust manifest parser, CoreSimulator and catalog directory checks passed.
+The pinned server reader again loaded all 1,258 distinct accepted records and
+zero after substituting an incorrect expected digest. The read-only index
+matched its manifest digest and all accepted image and slice pairs. The worker
+removed temporary generation evidence and left bridge files owned by the
+invoking user. The original DMG and XIP retained their SHA-256 hashes.
+
+The test exercised the worker directly on a mounted runtime to avoid another
+full runtime copy. It did not publish an installation, relocate paths, exercise
+the combined CLI workflow or boot a device. This was a Linux host test.
+The Fedora guests did not run this image.
 
 ## Earlier host checks before image integration
 
@@ -196,9 +238,9 @@ bridge compatibility.
    against the boot and application workflows. The
    [CoreSimulator prerequisites](runtime-preparation.md) were satisfied on the
    host with Xcode 26.6 and iOS 26.5.
-2. Build and inspect the complete OCI image from source. Check host power bridge
-   linkage, compiler and FUSE operation, image size, cold preparation and stable
-   metadata after publication. The unchanged pin
+2. Build and inspect the complete OCI image from source. Verify the published
+   host ABI, cold CLI extraction, compilation and stable metadata after
+   publication on both engines. The unchanged pin
    `sha256:e940c8140d34451be19aa447e27713b90af956322f394fd79ec87e4776abe424`
    still needs a matching catalog, the compatibility helper, host Python and LLVM 19.
 3. Exercise the installer with release artifacts and a graphics-capable guest.
