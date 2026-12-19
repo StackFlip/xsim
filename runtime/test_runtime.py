@@ -1184,10 +1184,21 @@ class RuntimeUnitTests(unittest.TestCase):
                 "deferred_jobs": [],
             }
 
+            (root / ".boot-stage").touch()
+            (root / "device/data/Library/Preferences").mkdir(parents=True)
+            (root / "device/data/Library/Preferences/com.apple.migration.plist").touch()
+            server_started = threading.Event()
+
+            def run(_prefix: Path, *args: str, **kwargs: object) -> subprocess.CompletedProcess:
+                if args == ("shell", "/bin/sh", "-c", ":"):
+                    server_started.set()
+                return ok
+
             staged_event = threading.Event()
 
             def stage(**kwargs: object) -> dict:
                 staged_event.set()
+                self.assertTrue(server_started.wait(timeout=5))
                 return staged
 
             def record_accounts(_prefix: Path) -> list[str]:
@@ -1214,7 +1225,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 mock.patch.object(boot, "_install_stop_handlers") as handlers,
                 mock.patch.object(boot, "_sync_dserver_log") as sync,
                 mock.patch.object(boot, "_sample_shm_ratios", return_value=(1, 1, 32)),
-                mock.patch.object(boot, "run_darling", return_value=ok),
+                mock.patch.object(boot, "run_darling", side_effect=run),
                 mock.patch("sys.stderr", new_callable=StringIO),
                 mock.patch("sys.stdout", new_callable=StringIO),
             ):

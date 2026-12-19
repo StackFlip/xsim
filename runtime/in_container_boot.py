@@ -1279,6 +1279,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     guest_ksm = _readiness.enable_guest_ksm_if_requested()
 
+    dserver_env = (
+        {"XSIM_DSERVER_CALL_STATS": str(logs_dir / "dserver-call-stats.txt")}
+        if os.environ.get("XSIM_FRAME_TRACE") == "1"
+        else None
+    )
+
     def prepare_prefix() -> list[str]:
         # Initialize DPREFIX before touching prefix timezone directories.
         accounts_updated = ensure_prefix_accounts(prefix)
@@ -1286,6 +1292,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             stage_timezone(prefix, host_tz)
         except OSError as exc:
             print(f"[xsim-boot] warning: staging timezone {host_tz!r} failed: {exc}", file=sys.stderr, flush=True)
+        # A prior stage lets us start the server during stage validation.
+        # No jobs load until validation and ownership repair finish.
+        if not device_unmigrated and (session_dir / ".boot-stage").is_file():
+            run_darling(prefix, "shell", "/bin/sh", "-c", ":", env_extra=dserver_env, timeout=90)
+            cleanup.callback(run_darling, prefix, "shutdown", check=False, timeout=2)
         return accounts_updated
 
     mdns_proc: subprocess.Popen[bytes] | None = None
@@ -1297,10 +1308,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return proc
 
         mdns_fut = pool.submit(start_mdns)
-        acct_fut = pool.submit(prepare_prefix)
         data_fut = pool.submit(ensure_device_data, data_dir)
         migration_plist = data_dir / "Library/Preferences/com.apple.migration.plist"
         device_unmigrated = not migration_plist.is_file()
+        acct_fut = pool.submit(prepare_prefix)
         staged = stage_boot_configurations(
             session_dir=session_dir,
             runtime_root=runtime_root,
@@ -1337,11 +1348,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         t_srv = time.monotonic()
         phases["services_start_ms"] = elapsed()
-        dserver_env = (
-            {"XSIM_DSERVER_CALL_STATS": str(logs_dir / "dserver-call-stats.txt")}
-            if os.environ.get("XSIM_FRAME_TRACE") == "1"
-            else None
-        )
         mdns_ready = mdns_proc is not None or _readiness.mdns_socket_live(socket_dir / "mdns.sock")
         mdns_sock_darwin = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock" if mdns_ready else None
         if mdns_sock_darwin:

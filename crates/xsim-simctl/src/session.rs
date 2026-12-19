@@ -8,8 +8,8 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1097,95 +1097,69 @@ fn debug_logs_enabled(env_vars: &BTreeMap<String, String>) -> bool {
 
 static SYSTEMD_SCOPE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Spawn a simulator daemon in a detached `systemd-run --user --scope` unit when healthy,
-/// falling back cleanly to `process_group(0)` when the systemd user bus is unavailable.
+/// A scope runs in our child process. Acknowledge entry before exec so a
+/// bus error can fall back without retrying an actual daemon failure.
 fn spawn_isolated_daemon(
     role: &str,
     cmd: &mut Command,
-    stdin: Stdio,
-    stdout: Stdio,
-    stderr: Stdio,
+    logs: Option<(&File, &File)>,
+) -> std::io::Result<Child> {
+    if let Some(bin) = find_systemd_run_for_cmd(cmd)
+        && let Ok(child) = spawn_in_scope(&bin, role, cmd, logs)
+    {
+        return Ok(child);
+    }
+    daemon_output(cmd, logs)?.stdin(Stdio::null()).spawn()
+}
+
+fn daemon_output<'a>(
+    cmd: &'a mut Command,
+    logs: Option<(&File, &File)>,
+) -> std::io::Result<&'a mut Command> {
+    cmd.process_group(0);
+    if let Some((out, err)) = logs {
+        Ok(cmd.stdout(out.try_clone()?).stderr(err.try_clone()?))
+    } else {
+        Ok(cmd.stdout(Stdio::null()).stderr(Stdio::null()))
+    }
+}
+
+fn spawn_in_scope(
+    bin: &Path,
+    role: &str,
+    cmd: &Command,
+    logs: Option<(&File, &File)>,
 ) -> std::io::Result<Child> {
     let seq = SYSTEMD_SCOPE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = process::id();
-    let unit = format!("xsim-simctl-{role}-{pid}-{seq}");
-    let probe_unit = format!("xsim-simctl-probe-{pid}-{seq}");
-    if let Some(systemd_run) = resolve_healthy_systemd_run(cmd, &probe_unit) {
-        let mut wrapped = Command::new(systemd_run);
-        wrapped
-            .arg("--user")
-            .arg("--scope")
-            .arg("--quiet")
-            .arg(format!("--unit={unit}"))
-            .arg("--")
-            .arg(cmd.get_program())
-            .args(cmd.get_args());
-        copy_cmd_env_and_cwd(cmd, &mut wrapped);
-        return wrapped
-            .stdin(stdin)
-            .stdout(stdout)
-            .stderr(stderr)
-            .process_group(0)
-            .spawn();
+    let (mut reader, writer) = UnixStream::pair()?;
+    reader.set_read_timeout(Some(Duration::from_millis(750)))?;
+    let mut wrapped = Command::new(bin);
+    wrapped
+        .args(["--user", "--scope", "--quiet"])
+        .arg(format!("--unit=xsim-simctl-{role}-{pid}-{seq}"))
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"printf 1 >&0 && exec "$@" </dev/null"#,
+            "_",
+        ])
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    copy_cmd_env_and_cwd(cmd, &mut wrapped);
+    let mut child = daemon_output(&mut wrapped, logs)?
+        .stdin(std::os::fd::OwnedFd::from(writer))
+        .spawn()?;
+    // Close our copy so a rejected scope produces EOF immediately.
+    drop(wrapped);
+    let mut ack = [0];
+    if reader.read_exact(&mut ack).is_ok() && ack == *b"1" {
+        return Ok(child);
     }
-    cmd.stdin(stdin)
-        .stdout(stdout)
-        .stderr(stderr)
-        .process_group(0)
-        .spawn()
-}
-
-fn resolve_healthy_systemd_run(cmd: &Command, probe_unit: &str) -> Option<PathBuf> {
-    use std::sync::Mutex;
-    type Env = Option<std::ffi::OsString>;
-    type Cache = BTreeMap<(Env, Env, Env), PathBuf>;
-    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let key = (
-        daemon_env(cmd, "PATH"),
-        daemon_env(cmd, "DBUS_SESSION_BUS_ADDRESS"),
-        daemon_env(cmd, "XDG_RUNTIME_DIR"),
-    );
-    let mut cache = CACHE
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if let Some(bin) = cache.get(&key) {
-        return Some(bin.clone());
-    }
-    let bin = probe_systemd_run(cmd, probe_unit)?;
-    cache.insert(key, bin.clone());
-    Some(bin)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "daemon spawn inherits environment unless explicitly overridden"
-)]
-fn daemon_env(cmd: &Command, key: &str) -> Option<std::ffi::OsString> {
-    cmd.get_envs().find(|(k, _)| *k == key).map_or_else(
-        || std::env::var_os(key),
-        |(_, value)| value.map(ToOwned::to_owned),
-    )
-}
-
-fn probe_systemd_run(cmd: &Command, probe_unit: &str) -> Option<PathBuf> {
-    let bin = find_systemd_run_for_cmd(cmd)?;
-    let mut probe = Command::new(&bin);
-    probe
-        .arg("--user")
-        .arg("--scope")
-        .arg("--quiet")
-        .arg(format!("--unit={probe_unit}"))
-        .arg("--")
-        .arg("true");
-    copy_cmd_env_and_cwd(cmd, &mut probe);
-    probe
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let ok = bounded_output(&mut probe, Duration::from_millis(750))
-        .is_ok_and(|out| out.status.success());
-    ok.then_some(bin)
+    drop(child.kill());
+    drop(child.wait());
+    Err(std::io::Error::other("systemd scope unavailable"))
 }
 
 fn find_systemd_run_for_cmd(cmd: &Command) -> Option<PathBuf> {
@@ -1263,10 +1237,27 @@ fn prepare_boot_script(
     )
 }
 
+fn write_boot_file(path: &Path, source: &str) -> Result<(), String> {
+    let current = fs::symlink_metadata(path).ok();
+    if current.as_ref().is_some_and(|m| !m.is_file()) {
+        return Err(format!("invalid boot file `{}`", path.display()));
+    }
+    if current
+        .as_ref()
+        .is_none_or(|m| m.len() != source.len() as u64)
+        || !fs::read(path).is_ok_and(|bytes| bytes == source.as_bytes())
+    {
+        fs::write(path, source).map_err(|e| format!("write `{}` failed: {e}", path.display()))?;
+    }
+    if current.is_none_or(|m| m.mode() & 0o7777 != 0o644) {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("chmod `{}` failed: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn stage_boot_module(path: PathBuf, source: &str) -> Result<PathBuf, String> {
-    fs::write(&path, source).map_err(|e| format!("write `{}` failed: {e}", path.display()))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
-        .map_err(|e| format!("chmod `{}` failed: {e}", path.display()))?;
+    write_boot_file(&path, source)?;
     Ok(path)
 }
 
@@ -1426,22 +1417,18 @@ fn start_daemons_and_launch_container(
                 paths, layout, udid, engine, socket_dir, env_vars, dyld_cache,
             )
         });
+        on_progress(&format!(
+            "[boot 3/5] Launching container `{container_name}`..."
+        ));
+        let run_res = run_with_image_retry(engine, image_ref, env_vars, on_progress, || {
+            launch_detached_container(prog, argv, layout)
+        });
         let p_res = p
             .join()
             .unwrap_or_else(|_| Err("power daemon spawn panicked".to_owned()));
         let s_res = sv
             .join()
             .unwrap_or_else(|_| Err("serve daemon spawn panicked".to_owned()));
-        let run_res = if p_res.is_ok() && s_res.is_ok() {
-            on_progress(&format!(
-                "[boot 3/5] Launching container `{container_name}`..."
-            ));
-            run_with_image_retry(engine, image_ref, env_vars, on_progress, || {
-                launch_detached_container(prog, argv, layout)
-            })
-        } else {
-            Err("skipped container launch after host daemon failure".to_owned())
-        };
         let g_res = g
             .join()
             .unwrap_or_else(|_| Err("gpud daemon spawn panicked".to_owned()));
@@ -1500,14 +1487,8 @@ fn start_power_daemon(
         "--owner",
         &owner,
     ]);
-    let mut child = spawn_isolated_daemon(
-        "power",
-        &mut cmd,
-        Stdio::null(),
-        Stdio::null(),
-        Stdio::null(),
-    )
-    .map_err(|e| format!("spawn `{}` failed: {e}", power_bin.display()))?;
+    let mut child = spawn_isolated_daemon("power", &mut cmd, None)
+        .map_err(|e| format!("spawn `{}` failed: {e}", power_bin.display()))?;
     let pid = child.id();
     if let Err(err) = wait_for_daemon_file(
         &mut child,
@@ -1680,10 +1661,7 @@ fn write_etc_overlay_file(
             }
         },
     );
-    let dst = etc_dir.join(name);
-    fs::write(&dst, contents).map_err(|e| format!("write `{}` failed: {e}", dst.display()))?;
-    fs::set_permissions(&dst, fs::Permissions::from_mode(0o644))
-        .map_err(|e| format!("chmod `{}` failed: {e}", dst.display()))
+    write_boot_file(&etc_dir.join(name), &contents)
 }
 
 /// Stage read-only `/etc/{hostname,hosts,resolv.conf}` off `session_dir`'s filesystem
@@ -2195,7 +2173,7 @@ fn spawn_shared_gpud_process(
     let child = spawn_gpud_child(
         gpud_bin,
         &args,
-        log_file,
+        &log_file,
         backend,
         GpudMode::Shared,
         env_vars,
@@ -2303,14 +2281,11 @@ fn ready_gpud_pid(mut child: Child, socket: &Path, log: &Path) -> Result<u32, St
 fn spawn_gpud_child(
     gpud_bin: &Path,
     args: &[String],
-    stdout_file: File,
+    stdout_file: &File,
     backend: &str,
     mode: GpudMode,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<Child, String> {
-    let stderr_file = stdout_file
-        .try_clone()
-        .map_err(|e| format!("clone gpud log fd failed: {e}"))?;
     let mut cmd = Command::new(gpud_bin);
     cmd.args(args);
     configure_gpud_env(
@@ -2320,14 +2295,8 @@ fn spawn_gpud_child(
         detect_host_cpu_count().unwrap_or(1),
         env_vars,
     );
-    spawn_isolated_daemon(
-        "gpud",
-        &mut cmd,
-        Stdio::null(),
-        Stdio::from(stdout_file),
-        Stdio::from(stderr_file),
-    )
-    .map_err(|e| format!("spawn `{}` failed: {e}", gpud_bin.display()))
+    spawn_isolated_daemon("gpud", &mut cmd, Some((stdout_file, stdout_file)))
+        .map_err(|e| format!("spawn `{}` failed: {e}", gpud_bin.display()))
 }
 
 #[expect(
@@ -2657,7 +2626,7 @@ fn start_gpud_daemon(
     }
     let supervisor = FleetSupervisor::new(&paths.state_dir, *policy);
     let mode = dedicated_gpud_mode(&supervisor, backend, env_vars)?;
-    let child = spawn_gpud_child(&gpud_bin, &args, gpud_log, backend, mode, env_vars)?;
+    let child = spawn_gpud_child(&gpud_bin, &args, &gpud_log, backend, mode, env_vars)?;
     let pid = ready_gpud_pid(child, &gpud_sock, &gpud_log_path)?;
     let vulkan_uuid = requested_uuid.or_else(|| parse_gpud_ready_uuid(&gpud_log_path));
     Ok(GpudLaunchOutcome {
@@ -2764,14 +2733,8 @@ fn start_serve_daemon(
         "XSIM_REFRESH_CENTIHZ",
         refresh_centihz_from_env(env_vars).to_string(),
     );
-    let mut child = spawn_isolated_daemon(
-        "serve",
-        &mut cmd,
-        Stdio::null(),
-        Stdio::from(serve_log),
-        Stdio::from(serve_err),
-    )
-    .map_err(|e| format!("spawn `{}` failed: {e}", serve_bin.display()))?;
+    let mut child = spawn_isolated_daemon("serve", &mut cmd, Some((&serve_log, &serve_err)))
+        .map_err(|e| format!("spawn `{}` failed: {e}", serve_bin.display()))?;
     let pid = child.id();
     if let Err(err) = wait_for_serve_ready(
         &mut child,
@@ -2864,6 +2827,7 @@ fn build_detached_run_argv(
     let (binary, mut argv) = launch
         .to_detached_run_argv_with_options(&opts)
         .map_err(|e| format!("container spec error: {e}"))?;
+    insert_run_env_arg(&mut argv, "XSIM_HOST_MDNS", "1")?;
     if runtime.device_type_name != runtime.manifest.coresim.device_type_name {
         insert_run_env_arg(
             &mut argv,
@@ -2911,16 +2875,19 @@ fn wait_launched_container_and_record(
         session_dir: layout.session_dir.clone(),
     };
     save_session_record(paths, &temp_rec)?;
-    let watch = BootWatch::start(paths, &temp_rec)?;
     on_progress("[boot 4/5] Waiting for guest launchd_sim and first SpringBoard frame...");
     let identity = OnceLock::new();
-    let (pid, ticks, freeze) = thread::scope(|scope| {
+    let ((pid, ticks, freeze), watch) = thread::scope(|scope| {
+        let watch = scope.spawn(|| BootWatch::start(paths, &temp_rec));
         let inspect = scope.spawn(|| {
             let pid = inspect_container_init_pid(engine.binary_name(), &daemons.container_name);
             let ticks = pid.and_then(read_proc_starttime);
             identity.get_or_init(|| (pid, ticks));
             (pid, ticks, pid.and_then(discover_cgroup_freeze_path))
         });
+        let watch = watch
+            .join()
+            .map_err(|_| "boot watch startup failed".to_owned())??;
         let ready = wait_for_boot_ready_since_with_progress(
             &temp_rec,
             Instant::now(),
@@ -2935,7 +2902,7 @@ fn wait_launched_container_and_record(
         let result = inspect
             .join()
             .map_err(|_| "container inspection failed".to_owned())?;
-        ready.map(|()| result)
+        ready.map(|()| (result, watch))
     })?;
     temp_rec.container_pid = pid;
     temp_rec.container_starttime = ticks;
@@ -3012,7 +2979,7 @@ fn wait_for_boot_ready_since_with_progress(
                 ));
             }
         }
-        thread::sleep(Duration::from_millis(50).min(timeout.saturating_sub(start.elapsed())));
+        thread::sleep(Duration::from_millis(10).min(timeout.saturating_sub(start.elapsed())));
     }
     Err(format!(
         "timed out after {}s waiting for simulator readiness",
@@ -4566,37 +4533,24 @@ mod tests {
     }
 
     #[test]
-    fn systemd_probe_caches_only_success_per_path_bus_and_runtime_dir() -> std::io::Result<()> {
-        let root = PathBuf::from(format!("/tmp/xsim-probe-{}", now_nanos()));
+    fn systemd_failure_falls_back_once_without_probing() -> std::io::Result<()> {
+        let root = PathBuf::from(format!("/tmp/xsim-no-bus-{}", now_nanos()));
         fs::create_dir(&root)?;
-        let log = root.join("log");
         let script = root.join("systemd-run");
-        fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho probe >> '{}'\n[ \"$DBUS_SESSION_BUS_ADDRESS\" = ok ]\n",
-                log.display()
-            ),
-        )?;
+        fs::write(&script, "#!/bin/sh\necho \"$@\" >> log\nexit 1\n")?;
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
-        for (path, bus, xdg, healthy) in [
-            (&root, "ok", "xdg1", true),
-            (&root, "bad", "xdg1", false),
-            (&root.join("empty"), "ok", "xdg1", false),
-            (&root, "ok", "xdg2", true),
-        ] {
-            let mut cmd = Command::new("daemon");
-            cmd.env("PATH", path)
-                .env("DBUS_SESSION_BUS_ADDRESS", bus)
-                .env("XDG_RUNTIME_DIR", xdg);
-            let check = || assert_eq!(resolve_healthy_systemd_run(&cmd, "test").is_some(), healthy);
-            thread::scope(|s| {
-                for _ in 0..3 {
-                    s.spawn(check);
-                }
-            });
-        }
-        assert_eq!(fs::read_to_string(log)?.lines().count(), 5);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env("PATH", &root)
+            .current_dir(&root)
+            .args(["-c", "echo ran >> log"]);
+        assert!(
+            spawn_isolated_daemon("test", &mut cmd, None)?
+                .wait()?
+                .success()
+        );
+        let log = fs::read_to_string(root.join("log"))?;
+        assert_eq!(log.lines().count(), 2);
+        assert!(log.contains("--scope") && !log.contains("probe") && log.ends_with("ran\n"));
         fs::remove_dir_all(root)
     }
 
@@ -5002,14 +4956,8 @@ esac
             .spawn()
             .unwrap();
         let group = leader.id();
-        let mut daemon = spawn_isolated_daemon(
-            "test",
-            Command::new("sleep").arg("30"),
-            Stdio::inherit(),
-            Stdio::inherit(),
-            Stdio::inherit(),
-        )
-        .unwrap();
+        let mut daemon =
+            spawn_isolated_daemon("test", Command::new("sleep").arg("30"), None).unwrap();
         let daemon_pid = daemon.id();
         assert_eq!(proc_pgrp(daemon_pid), daemon_pid);
         assert_ne!(proc_pgrp(daemon_pid), proc_pgrp(process::id()));
@@ -5053,14 +5001,7 @@ esac
 
         let mut ok_cmd = Command::new("/bin/sh");
         ok_cmd.args(["-c", "echo wrapped-ok"]).env("PATH", &bin);
-        let child = spawn_isolated_daemon(
-            "daemon",
-            &mut ok_cmd,
-            Stdio::inherit(),
-            Stdio::inherit(),
-            Stdio::inherit(),
-        )
-        .unwrap();
+        let child = spawn_isolated_daemon("daemon", &mut ok_cmd, None).unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success());
         let logged = fs::read_to_string(&log_file).unwrap();
@@ -5072,14 +5013,7 @@ esac
         // Without systemd-run on PATH (or healthy user bus), falls back cleanly to process_group(0).
         let mut fallback_cmd = Command::new("/bin/sh");
         fallback_cmd.args(["-c", "exit 0"]).env("PATH", "");
-        let mut fallback = spawn_isolated_daemon(
-            "daemon",
-            &mut fallback_cmd,
-            Stdio::inherit(),
-            Stdio::inherit(),
-            Stdio::inherit(),
-        )
-        .unwrap();
+        let mut fallback = spawn_isolated_daemon("daemon", &mut fallback_cmd, None).unwrap();
         assert_eq!(proc_pgrp(fallback.id()), fallback.id());
         assert!(fallback.wait().unwrap().success());
         assert!(fs::remove_dir_all(&root).is_ok());
@@ -5946,12 +5880,38 @@ esac
     }
 
     #[test]
+    fn boot_files_keep_unchanged_content_and_repair_changes() -> Result<(), String> {
+        let root = PathBuf::from(format!("/tmp/xsim-skip-writes-{}", now_nanos()));
+        let profile = write_seccomp_profile(&root)?;
+        let etc = root.join("hostname");
+        let write = || write_etc_overlay_file(&root, "hostname", &root.join("missing"), "default");
+        write()?;
+        let inode = fs::metadata(&profile).unwrap().ino();
+        let time = fs::metadata(&etc).unwrap().modified().unwrap();
+        write_seccomp_profile(&root)?;
+        write()?;
+        assert_eq!(fs::metadata(&profile).unwrap().ino(), inode);
+        assert_eq!(fs::metadata(&etc).unwrap().modified().unwrap(), time);
+        fs::write(&profile, "stale").unwrap();
+        fs::write(&etc, "stale").unwrap();
+        write_seccomp_profile(&root)?;
+        write()?;
+        assert_ne!(fs::metadata(&profile).unwrap().ino(), inode);
+        assert_eq!(fs::read_to_string(etc).unwrap(), "default");
+        fs::remove_dir_all(root).unwrap();
+        Ok(())
+    }
+
+    #[test]
     fn boot_preparation_stages_both_embedded_python_files() {
         let root = PathBuf::from(format!("/tmp/xsim-boot-scripts-{}", now_nanos()));
         let (paths, _, _) = make_synthetic_boot_inputs(&root, "D");
         let layout = device_layout(&paths, "D");
         let script = prepare_boot_script(&layout, false, ContainerEngine::Docker).unwrap();
         assert_eq!(script, layout.session_dir.join("in_container_boot.py"));
+        let before = fs::metadata(&script).unwrap().modified().unwrap();
+        prepare_boot_script(&layout, false, ContainerEngine::Docker).unwrap();
+        assert_eq!(before, fs::metadata(&script).unwrap().modified().unwrap());
         for (path, contents) in [
             (script, EMBEDDED_IN_CONTAINER_BOOT_PY),
             (
@@ -6020,6 +5980,7 @@ esac
         let (_, argv) = build(&env).unwrap();
         for kv in [
             "XSIM_HOST_TZ=Asia/Tokyo",
+            "XSIM_HOST_MDNS=1",
             "XSIM_DEFERRED_TIMEOUT_SECS=45.5",
             "XSIM_DISPLAY_SCALE=2",
             "XSIM_IOSURFACE_DIAG=1",

@@ -1,5 +1,6 @@
 """Offline tests for Home polling during warm and unmigrated boots."""
 
+import os
 import subprocess
 import unittest
 from contextlib import redirect_stderr
@@ -189,6 +190,20 @@ class HostLaunchTests(unittest.TestCase):
             self.assertEqual(timings, {"metal-sim-server": 3.0})
         self.assertTrue(registered.is_file())
         self.assertFalse(imported.is_file())
+
+    def test_host_mdns_waits_without_replacing_the_host_socket(self) -> None:
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"XSIM_HOST_MDNS": "1"}):
+            root = Path(tmp)
+            for ready, sleeps in ((True, 2), (False, 100)):
+                with (
+                    patch.object(readiness, "mdns_socket_live", side_effect=[False] * sleeps + [ready]),
+                    patch.object(readiness.time, "sleep") as sleep,
+                    patch.object(readiness.subprocess, "Popen") as spawn,
+                ):
+                    self.assertIsNone(readiness.start_mdns_bridge(root, root, Path("/bin/true"), 1))
+                    self.assertEqual(sleep.call_count, sleeps)
+                    sleep.assert_called_with(0.005)
+                    spawn.assert_not_called()
 
     def test_metal_readiness_only_when_staged(self) -> None:
         for metal in (True, False):

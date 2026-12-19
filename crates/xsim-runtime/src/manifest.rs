@@ -1384,12 +1384,20 @@ pub fn write_seccomp_profile(dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(dir)
         .map_err(|e| format!("create seccomp dir {} failed: {e}", dir.display()))?;
     let path = dir.join("xsim-seccomp.json");
+    let profile = default_xsim_seccomp_profile_json();
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == profile.len() as u64)
+        && fs::read(&path).is_ok_and(|bytes| bytes == profile.as_bytes())
+    {
+        return Ok(path);
+    }
     let nonce = NEXT_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(
         ".xsim-seccomp.json.tmp.{}.{nonce}",
         std::process::id()
     ));
-    fs::write(&tmp, default_xsim_seccomp_profile_json())
+    fs::write(&tmp, profile)
         .map_err(|e| format!("write seccomp profile {} failed: {e}", tmp.display()))?;
     fs::rename(&tmp, &path)
         .map_err(|e| format!("rename seccomp profile {} failed: {e}", path.display()))?;

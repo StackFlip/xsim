@@ -10,8 +10,8 @@ use std::thread::{self, JoinHandle};
 
 use crate::config::ServeConfig;
 
-/// Require 10 GiB of available host memory before reading a multi-GiB cache.
-const MIN_MEM_AVAILABLE_KIB: u64 = 10 * 1024 * 1024;
+/// Require 4 GiB of available host memory before reading a multi-GiB cache.
+const MIN_MEM_AVAILABLE_KIB: u64 = 4 * 1024 * 1024;
 /// Reuse one 2 MiB allocation per worker and check for shutdown between reads.
 const PREFETCH_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
@@ -145,10 +145,7 @@ fn read_cache(cache_dir: &Path, shutdown: &AtomicBool) -> io::Result<PrefetchSum
         return Ok(PrefetchSummary::Aborted);
     }
     let (bases, splits) = files.split_at(files.partition_point(|p| p.extension().is_none()));
-    let mut bytes = read_files(bases.iter(), shutdown)?;
-    if shutdown.load(Ordering::Relaxed) {
-        return Ok(PrefetchSummary::Aborted);
-    }
+    let mut bytes = 0_u64;
     let workers = thread::available_parallelism()
         .map_or(2, usize::from)
         .clamp(2, 4)
@@ -160,6 +157,10 @@ fn read_cache(cache_dir: &Path, shutdown: &AtomicBool) -> io::Result<PrefetchSum
             jobs.push(
                 thread::Builder::new().spawn_scoped(scope, move || read_files(paths, shutdown))?,
             );
+        }
+        // Keep the large base read on this worker while the splits stream.
+        if !bases.is_empty() {
+            bytes = read_files(bases.iter(), shutdown)?;
         }
         for job in jobs {
             bytes = bytes.saturating_add(
@@ -253,7 +254,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    const ENOUGH: &str = "MemAvailable: 10485760 kB\n";
+    const ENOUGH: &str = "MemAvailable: 4194304 kB\n";
     const CACHE: &str = "dyld_sim_shared_cache_x86_64";
 
     fn fixture(name: &str) -> PathBuf {
@@ -294,7 +295,7 @@ mod tests {
     #[test]
     fn insufficient_or_unknown_memory_leaves_no_marker() {
         let root = fixture("memory");
-        for meminfo in ["MemAvailable: 10485759 kB", "MemTotal: 99999999 kB"] {
+        for meminfo in ["MemAvailable: 4194303 kB", "MemTotal: 99999999 kB"] {
             assert_eq!(
                 run_dyld_prefetch(
                     &root,

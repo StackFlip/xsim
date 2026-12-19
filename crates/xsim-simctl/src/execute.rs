@@ -868,31 +868,32 @@ fn exec_boot(
     if !fresh && let Some(out) = try_fast_boot_from_standby(ctx, selector) {
         return out;
     }
-    let state = match load_reconciled_state(ctx) {
-        Ok(s) => s,
+    let (runtimes, set) = match load_inventory(&ctx.paths) {
+        Ok(inventory) => inventory,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let dev = match resolve_device(&state.set.devices, &state.booted_flags, selector) {
-        Ok(d) => d.clone(),
+    if selector == "booted" {
+        for dev in &set.devices {
+            match reconcile_session(&ctx.paths, &dev.udid) {
+                Ok((_, SessionState::Booted)) => return already_booted(dev),
+                Ok(_) => {}
+                Err(err) => return SimctlOutcome::err(1, err),
+            }
+        }
+        return SimctlOutcome::err(EXIT_INVALID_DEVICE, "No devices are booted.");
+    }
+    let dev = match resolve_device(&set.devices, &[], selector) {
+        Ok(d) => d,
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
-    let idx = state.set.devices.iter().position(|d| d.udid == dev.udid);
-    let sess_state = idx
-        .and_then(|i| state.session_states.get(i).copied())
-        .unwrap_or(SessionState::Dead);
-    let active_rec = idx.and_then(|i| state.live_sessions.get(i).and_then(Option::as_ref));
+    let (active_rec, sess_state) = match reconcile_session(&ctx.paths, &dev.udid) {
+        Ok(session) => session,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
     match sess_state {
-        SessionState::Booted => {
-            return SimctlOutcome::err(
-                EXIT_INVALID_STATE,
-                format!(
-                    "Unable to boot device in current state: Booted ({})",
-                    dev.udid
-                ),
-            );
-        }
+        SessionState::Booted => return already_booted(dev),
         SessionState::Standby => {
-            let Some(rec) = active_rec else {
+            let Some(rec) = active_rec.as_ref() else {
                 return SimctlOutcome::err(1, "missing standby session record");
             };
             if !fresh {
@@ -908,14 +909,24 @@ fn exec_boot(
         SessionState::Dead => {}
     }
     let rt = match resolve_runtime_in_dir(
-        &state.runtimes,
+        &runtimes,
         Some(&dev.runtime_identifier),
         &ctx.paths.runtimes_dir,
     ) {
         Ok(r) => r,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    run_boot_with_progress(ctx, rt, &dev, fresh, stream_stdio)
+    run_boot_with_progress(ctx, rt, dev, fresh, stream_stdio)
+}
+
+fn already_booted(dev: &StoredDevice) -> SimctlOutcome {
+    SimctlOutcome::err(
+        EXIT_INVALID_STATE,
+        format!(
+            "Unable to boot device in current state: Booted ({})",
+            dev.udid
+        ),
+    )
 }
 
 fn run_boot_with_progress(
@@ -2922,6 +2933,22 @@ mod tests {
                 (1, error.clone())
             );
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_boot_ignores_invalid_unrelated_sessions() {
+        let (root, ctx, rec) = selector_fixture();
+        let other = device_layout(&ctx.paths, "third");
+        fs::create_dir_all(&other.session_dir).unwrap();
+        fs::write(other.session_json, "broken").unwrap();
+        let out = exec_boot(&ctx, "unknown", true, false);
+        assert_eq!(out.exit_code, EXIT_INVALID_DEVICE);
+        let (stop, server) = spawn_mock_serve_health(&rec.socket_dir.join("serve.sock"));
+        let out = exec_boot(&ctx, &rec.udid, true, false);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        assert_eq!(out.exit_code, EXIT_INVALID_STATE, "{}", out.stderr);
         fs::remove_dir_all(root).unwrap();
     }
 

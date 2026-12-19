@@ -525,6 +525,14 @@ def start_mdns_bridge(
     socket_dir: Path, logs_dir: Path, bridge_bin: Path, timeout: float
 ) -> subprocess.Popen[bytes] | None:
     sock_path = socket_dir / "mdns.sock"
+    if os.environ.get("XSIM_HOST_MDNS") == "1":
+        # Only the host owns this socket, including after a slow startup.
+        deadline = time.monotonic() + 0.5
+        for _ in range(100):
+            if mdns_socket_live(sock_path, timeout=0.005) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.005)
+        return None
     if mdns_socket_live(sock_path):
         return None
     if not bridge_bin.is_file():
