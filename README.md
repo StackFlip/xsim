@@ -21,6 +21,11 @@ paired with native Linux Metal-on-Vulkan rendering, headless streaming (`serve-s
 
 ## Install
 
+**Before downloading an Apple simulator runtime**, check the [preparation requirements](docs/runtime-preparation.md).
+A simulator DMG alone is insufficient. You also need CoreSimulator frameworks and profiles
+and a matching verified signature catalog. This preview has no verified way to produce that
+catalog from a fresh Xcode installation.
+
 The recommended way to install and manage `xsim` (alongside its digest-pinned OCI runtime image and Apple Simulator runtime setup) is via [`xtoolbox`](https://github.com/StackFlip/xtoolbox) on the Nightly channel:
 
 ```sh
@@ -39,7 +44,7 @@ xsim setup --persist --pull
 
 ## Quick Start
 
-Prepare an unmodified Apple iOS Simulator runtime DMG into `$XSIM_RUNTIMES_DIR` (via `xtoolbox` or `runtime/prepare_runtime.py`), then drive devices with standard `simctl` commands:
+After [adding a prepared runtime or staging the required inputs](docs/runtime-preparation.md), drive devices with standard `simctl` commands.
 
 ```sh
 udid=$(xsim simctl create "Demo" "iPhone 17e" com.apple.CoreSimulator.SimRuntime.iOS-26-5)

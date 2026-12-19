@@ -573,7 +573,11 @@ mod tests {
             parse_simctl_args(&vecs(&["runtime", "add", &dmg.display().to_string()])).unwrap();
         let dmg_out = execute_simctl(&dmg_cmd, &ctx);
         assert_ne!(dmg_out.exit_code, 0);
-        assert!(dmg_out.stderr.contains("v2-dev"), "{}", dmg_out.stderr);
+        assert!(
+            dmg_out.stderr.contains("--catalog-dir"),
+            "{}",
+            dmg_out.stderr
+        );
         assert!(!ctx.paths.runtimes_dir.exists());
 
         let add_cmd =

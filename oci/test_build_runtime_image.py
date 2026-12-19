@@ -331,6 +331,17 @@ class BuildRuntimeImageTests(unittest.TestCase):
         self.assertEqual(args.compression, "gzip")
         self.assertFalse(args.verify_image)
 
+    def test_standalone_worker_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            context = Path(tmp)
+            oci_build.stage_preparation(context)
+            worker = context / "preparation/runtime/prepare_worker.py"
+            subprocess.run(
+                [sys.executable, "-I", "-B", str(worker), "--help"], cwd=tmp, check=True, capture_output=True
+            )
+            self.assertTrue((context / "preparation/adapters/kernel/sim_kernel_init.c").is_file())
+            self.assertFalse((context / "preparation/runtime/boot_session.py").exists())
+
     def test_runtime_containerfile_contract(self) -> None:
         runtime = (OCI_DIR / "Runtime.Containerfile").read_text()
         lines = runtime.replace("\\\n", " ").splitlines()
@@ -344,6 +355,9 @@ class BuildRuntimeImageTests(unittest.TestCase):
             packages,
             [
                 "python3",
+                "clang-19",
+                "llvm-19",
+                "lld-19",
                 "fuse3",
                 "libfuse3-3",
                 "libbz2-1.0",
@@ -378,6 +392,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
                 "COPY --chown=0:0 --chmod=4755 darling /usr/bin/darling",
                 "COPY --chown=0:0 apfs-fuse /usr/local/bin/apfs-fuse",
                 "COPY --chown=0:0 xsim-adapters/ /usr/local/libexec/xsim/",
+                "COPY --chown=0:0 preparation/ /opt/xsim/",
             ],
         )
         self.assertIn("find /usr/lib/python* -depth -type d -name __pycache__ -exec rm -rf {} +", runtime)

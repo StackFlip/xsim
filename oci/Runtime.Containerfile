@@ -10,6 +10,7 @@ RUN set -eu; \
     [ -z "${TARGETARCH:-}" ] || [ "${TARGETARCH}" = "$(dpkg --print-architecture)" ]; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
+        clang-19 llvm-19 lld-19 \
         python3 \
         fuse3 \
         libfuse3-3 \
@@ -46,6 +47,10 @@ COPY --chown=0:0 darling-rootfs/ /
 COPY --chown=0:0 --chmod=4755 darling /usr/bin/darling
 COPY --chown=0:0 apfs-fuse /usr/local/bin/apfs-fuse
 COPY --chown=0:0 xsim-adapters/ /usr/local/libexec/xsim/
+
+COPY --chown=0:0 preparation/ /opt/xsim/
+ENV PATH="/usr/lib/llvm-19/bin:${PATH}"
+LABEL io.stackflip.xsim.prepare="1"
 
 USER 1000:1000
 WORKDIR /var/lib/xsim

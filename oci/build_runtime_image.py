@@ -43,6 +43,9 @@ DEFAULT_INSTALL_COMPONENTS = (
 
 OCI_DIR = Path(__file__).resolve().parent
 REPO_ROOT = OCI_DIR.parent
+sys.path.insert(0, str(REPO_ROOT))
+from runtime import preparation_assets  # noqa: E402
+
 DEFAULT_PINS_PATH = REPO_ROOT / "pins" / "forks.toml"
 ADAPTERS_DIR = REPO_ROOT / "adapters"
 BUILD_ADAPTERS_SCRIPT = OCI_DIR / "build_adapters.py"
@@ -546,6 +549,17 @@ def _normalize_adapter_modes(adapters: Path) -> None:
                 dylib.chmod(0o555)
 
 
+def stage_preparation(context: Path) -> None:
+    root = _staging_path(context, "preparation")
+    if root.exists():
+        shutil.rmtree(root)
+    for src in preparation_assets.sources(REPO_ROOT):
+        dest = root / src.relative_to(REPO_ROOT)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest)
+        dest.chmod(0o644)
+
+
 def stage_runtime_context(context_dir: Path, arch: str) -> dict[str, object]:
     """Finalize the COPY sources after build_adapters.py has consumed the full rootfs."""
     machines = validate_staged_elf_arches(context_dir, arch)
@@ -564,6 +578,7 @@ def stage_runtime_context(context_dir: Path, arch: str) -> dict[str, object]:
     elif not destination.is_file():
         raise FileNotFoundError(f"missing staged Darling launcher: {destination}")
     destination.chmod(0o755)
+    stage_preparation(context_dir)
     return {"elf_machines": machines, "darling_rootfs_prune": prune}
 
 
@@ -612,10 +627,11 @@ check_stat() {
     [ "$actual" = "$3" ] || fail "$2 has $actual, expected $3"
 }
 
-for tool in python3 bash /bin/sh /usr/local/bin/apfs-fuse fusermount3 /usr/bin/darling \
-    /usr/bin/darlingserver cp find head dirname mkdir rm chmod chown sleep true getent stat; do
+for tool in python3 clang-19 llvm-objdump-19 ld64.lld bash /bin/sh /usr/local/bin/apfs-fuse fusermount3 \
+    /usr/bin/darling /usr/bin/darlingserver cp find head dirname mkdir rm chmod chown sleep true getent stat; do
     command -v "$tool" >/dev/null || fail "missing tool $tool"
 done
+python3 -I -B /opt/xsim/runtime/prepare_worker.py --help >/dev/null
 check_stat '%a %u:%g' /usr/bin/darling '4755 0:0'
 check_stat '%a' /usr/libexec/darling/private/var/tmp 1777
 for path in /run/xsim /ios-mount /var/lib/xsim/prefix; do

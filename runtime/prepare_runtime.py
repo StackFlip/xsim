@@ -190,8 +190,10 @@ def verify_and_install_catalog_v2(catalog_dir: Path, out_catalog_dir: Path) -> d
     if not tsv_src.is_file() or not ent_src.is_file():
         raise FileNotFoundError(f"Expected server.v2.tsv and entitlements.bin in {catalog_dir}")
 
-    tsv_bytes = tsv_src.read_bytes()
-    ent_bytes = ent_src.read_bytes()
+    with tsv_src.open("rb") as source:
+        tsv_bytes = source.read(4 * 1024 * 1024)
+    with ent_src.open("rb") as source:
+        ent_bytes = source.read(32 * 1024 * 1024 + 1)
     if not tsv_bytes or len(tsv_bytes) >= 4 * 1024 * 1024:
         raise ValueError(f"Unexpected server.v2.tsv size: {len(tsv_bytes)}")
     if not ent_bytes or len(ent_bytes) > 32 * 1024 * 1024:
@@ -213,6 +215,8 @@ def verify_and_install_catalog_v2(catalog_dir: Path, out_catalog_dir: Path) -> d
     if actual_ent_sha != ent_sha:
         raise ValueError(f"entitlements.bin SHA mismatch: header={ent_sha}, actual={actual_ent_sha}")
 
+    if len(lines) < 2:
+        raise ValueError("Signature catalog contains no records")
     for line_no, raw_line in enumerate(lines[1:], start=2):
         fields = raw_line.split("\t")
         if len(fields) != 24:
@@ -221,6 +225,9 @@ def verify_and_install_catalog_v2(catalog_dir: Path, out_catalog_dir: Path) -> d
             raise ValueError(f"Line {line_no}: invalid image/slice/cdhash digest")
         if not (_is_hex(fields[9], 64) and _is_hex(fields[10], 64) and _is_hex(fields[11], 64)):
             raise ValueError(f"Line {line_no}: invalid verdict/policy/validator digest")
+        file_size, offset, size, code_limit = map(int, fields[2:6])
+        if offset < 0 or offset + size > file_size or not 0 < code_limit <= size:
+            raise ValueError(f"Line {line_no}: invalid image slice or code limit")
         if not fields[7]:
             raise ValueError(f"Line {line_no}: empty bundle identifier")
         for idx, magic in ((12, SLOT5_MAGIC), (15, SLOT7_MAGIC), (18, None), (21, None)):
@@ -233,7 +240,7 @@ def verify_and_install_catalog_v2(catalog_dir: Path, out_catalog_dir: Path) -> d
                 continue
             if not _is_hex(blob_sha, 64):
                 raise ValueError(f"Line {line_no}: invalid blob sha at col {idx}")
-            if off > len(ent_bytes) or length > len(ent_bytes) - off:
+            if off < 0 or length < 0 or off > len(ent_bytes) or length > len(ent_bytes) - off:
                 raise ValueError(f"Line {line_no}: span out of entitlements.bin bounds")
             blob = ent_bytes[off : off + length]
             if sha256_bytes(blob) != blob_sha:
@@ -942,27 +949,7 @@ def extract_toolchain_from_image(image: str, engine: str, toolchain_dir: Path) -
     return receipt
 
 
-def unpack_runtime_root_from_dmg(
-    *,
-    dmg_path: Path,
-    out_runtime_root: Path,
-    image: str,
-    engine: str,
-    min_free_gib: int,
-) -> Path:
-    """Mount user's iOS Simulator DMG via `apfs-fuse -o ro` inside the OCI container and copy `RuntimeRoot`."""
-    dmg_path = Path(dmg_path).resolve()
-    if not dmg_path.is_file():
-        raise FileNotFoundError(f"Simulator DMG not found: {dmg_path}")
-    check_disk_floor(out_runtime_root.parent, min_free_gib)
-
-    staged = out_runtime_root.with_name(out_runtime_root.name + ".staging")
-    make_tree_writable_for_replace(staged)
-    if staged.exists():
-        shutil.rmtree(staged)
-    staged.mkdir(parents=True, exist_ok=True)
-
-    container_script = """
+UNPACK_SCRIPT = """
 set -eu
 mkdir -p /ios-mount
 apfs-fuse -o ro /ios.dmg /ios-mount
@@ -991,6 +978,28 @@ fi
 echo "Unpacking $rr ..." >&2
 cp -dR --preserve=mode,timestamps "$rr"/. /var/lib/xsim/unpack/
 """
+
+
+def unpack_runtime_root_from_dmg(
+    *,
+    dmg_path: Path,
+    out_runtime_root: Path,
+    image: str,
+    engine: str,
+    min_free_gib: int,
+) -> Path:
+    """Mount user's iOS Simulator DMG via `apfs-fuse -o ro` inside the OCI container and copy `RuntimeRoot`."""
+    dmg_path = Path(dmg_path).resolve()
+    if not dmg_path.is_file():
+        raise FileNotFoundError(f"Simulator DMG not found: {dmg_path}")
+    check_disk_floor(out_runtime_root.parent, min_free_gib)
+
+    staged = out_runtime_root.with_name(out_runtime_root.name + ".staging")
+    make_tree_writable_for_replace(staged)
+    if staged.exists():
+        shutil.rmtree(staged)
+    staged.mkdir(parents=True, exist_ok=True)
+
     session_id = f"unpack-{os.getpid()}"
     argv = build_oci_run_argv(
         engine=engine,
@@ -1000,7 +1009,7 @@ cp -dR --preserve=mode,timestamps "$rr"/. /var/lib/xsim/unpack/
             (dmg_path, "/ios.dmg", "ro"),
             (staged, "/var/lib/xsim/unpack", "rw"),
         ),
-        command=("bash", "-c", container_script),
+        command=("bash", "-c", UNPACK_SCRIPT),
     )
     subprocess.run(argv, check=True)
     make_tree_readonly(staged)
@@ -1979,8 +1988,27 @@ def compile_appctl_bridge(
     }
 
 
+class ImageInputs(NamedTuple):
+    image_id: str
+    sysroot: Path
+    sim_system: Path
+    power_bridge: Path
+
+
+def install_power_bridge(source: Path, destination: Path) -> dict[str, object]:
+    shutil.copyfile(source, destination)
+    destination.chmod(0o755)
+    return {"path": str(destination), "sha256": sha256_file(destination)}
+
+
 def _build_bridges(
-    *, runtime_root: Path, sysroot_dir: Path, sim_system_dir: Path, bridges_dir: Path, runtime_version: str
+    *,
+    runtime_root: Path,
+    sysroot_dir: Path,
+    sim_system_dir: Path,
+    bridges_dir: Path,
+    runtime_version: str,
+    power_bridge: Path | None = None,
 ) -> dict[str, object]:
     """Clean once, compile independently, then assemble receipts in manifest order."""
     _reset_bridges_dir(bridges_dir)
@@ -1994,8 +2022,11 @@ def _build_bridges(
             bridges_dir=bridges_dir,
             clean_dir=False,
         )
+        power = bridges_dir / "iokit-power-bridge"
         jobs = {
-            "iokit_power_bridge": pool.submit(compile_iokit_power_bridge, bridges_dir / "iokit-power-bridge"),
+            "iokit_power_bridge": pool.submit(compile_iokit_power_bridge, power)
+            if power_bridge is None
+            else pool.submit(install_power_bridge, power_bridge, power),
             "spawn_stdio_sim": pool.submit(
                 compile_spawn_stdio_bridge, bridges_dir / "XsimSpawnStdioSim.dylib", runtime_version=runtime_version
             ),
@@ -2120,6 +2151,7 @@ def prepare_runtime(
     image: str = DEFAULT_IMAGE,
     engine: str = "podman",
     min_free_gib: int = DEFAULT_MIN_FREE_GIB,
+    worker: ImageInputs | None = None,
 ) -> dict[str, object]:
     """Prepare bridges, catalog, and clean read-only overlay for a simulator runtime."""
     if (dmg_path is None) == (runtime_root is None):
@@ -2128,6 +2160,8 @@ def prepare_runtime(
         raise ValueError("--catalog-dir is required (XSIM_CATALOG_V2 server.v2.tsv + entitlements.bin)")
 
     want_build_cache = build_dyld_cache or rebuild_dyld_cache
+    if worker and (want_build_cache or dmg_path is not None or unpack_runtime_root):
+        raise ValueError("Image worker requires an extracted RuntimeRoot and does not launch engines")
     if dyld_cache_dir is not None and want_build_cache:
         raise ValueError("Cannot combine --dyld-cache-dir with --build-dyld-cache or --rebuild-dyld-cache")
 
@@ -2194,7 +2228,12 @@ def prepare_runtime(
         raise FileNotFoundError(f"Invalid RuntimeRoot (missing SystemVersion.plist or launchd_sim): {resolved_rr}")
     sys_ver = plistlib.loads(sys_ver_path.read_bytes())
 
-    toolchain = extract_toolchain_from_image(image, engine, out_dir / "toolchain-cache")
+    if (worker is not None or dmg_path is not None) and sys_ver.get("ProductVersion") != "26.5":
+        raise ValueError("DMG preparation only supports iOS 26.5 simulator bridges")
+    if worker is not None:
+        toolchain = {"image_id": worker.image_id, "sysroot": worker.sysroot, "sim_system": worker.sim_system}
+    else:
+        toolchain = extract_toolchain_from_image(image, engine, out_dir / "toolchain-cache")
     with ThreadPoolExecutor(max_workers=2) as cache_pool:
         cache_job = None
         if want_build_cache:
@@ -2218,12 +2257,14 @@ def prepare_runtime(
             out_dir / "catalog" / "ro-hash-index.bin",
             force=reunpack,
         )
+        power = worker.power_bridge if worker else REPO_ROOT / "iokit-power-bridge"
         bridges = _build_bridges(
             runtime_root=resolved_rr,
             sysroot_dir=Path(str(toolchain["sysroot"])),
             sim_system_dir=Path(str(toolchain["sim_system"])),
             bridges_dir=out_dir / "bridges",
             runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
+            power_bridge=power if worker or power.is_file() else None,
         )
         overlay_info = build_overlay(
             runtime_root=resolved_rr,

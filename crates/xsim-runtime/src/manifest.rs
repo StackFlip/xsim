@@ -391,6 +391,14 @@ fn collect_prepared_manifest_dirs(runtimes_dir: &Path) -> Result<Vec<PathBuf>, S
     for entry_res in entries {
         let entry = entry_res
             .map_err(|e| format!("read_dir `{}` entry failed: {e}", runtimes_dir.display()))?;
+        // Active or interrupted imports are invisible until the final rename.
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".staging-")
+        {
+            continue;
+        }
         let dir = entry.path();
         if is_broken_symlink(&dir)? {
             return Err(format!("broken runtime symlink `{}`", dir.display()));
@@ -417,6 +425,14 @@ fn collect_nested_manifest_dirs(
     for entry_res in entries {
         let entry = entry_res
             .map_err(|e| format!("read_dir `{}` entry failed: {e}", platform_dir.display()))?;
+        // Active or interrupted imports are invisible until the final rename.
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".staging-")
+        {
+            continue;
+        }
         let sub = entry.path();
         if is_broken_symlink(&sub)? {
             return Err(format!("broken runtime symlink `{}`", sub.display()));

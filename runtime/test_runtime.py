@@ -309,6 +309,54 @@ class ParallelPreparationTests(unittest.TestCase):
         self.rr = self.base / "RuntimeRoot"
         self.bridges = self.base / "bridges"
 
+    def test_reject_incomplete_catalog_before_publication(self) -> None:
+        catalog = self.base / "input"
+        catalog.mkdir()
+        _make_test_catalog(catalog)
+        tsv = catalog / "server.v2.tsv"
+        header, row = tsv.read_text().splitlines()
+        for data in (header, header + "\n" + row.replace("4096\t0\t4096", "4096\t1\t4096")):
+            tsv.write_text(data + "\n")
+            with self.assertRaises(ValueError):
+                prepare_runtime.verify_and_install_catalog_v2(catalog, self.base / "published")
+            self.assertFalse((self.base / "published").exists())
+
+    def test_image_worker_no_engine_or_borrowed_cache(self) -> None:
+        version = self.rr / "System/Library/CoreServices/SystemVersion.plist"
+        version.parent.mkdir(parents=True)
+        (self.rr / "sbin").mkdir()
+        (self.rr / "sbin/launchd_sim").touch()
+        (self.rr / "usr/lib/system").mkdir(parents=True)
+        catalog = self.base / "input"
+        catalog.mkdir()
+        _make_test_catalog(catalog)
+        for name in prepare_runtime.SIM_SYSTEM_LIBS:
+            (self.base / name).touch()
+        self.bridges.mkdir()
+        (self.bridges / "libsystem_sim_kernel.dylib").touch()
+        self.enterContext(mock.patch.object(prepare_runtime, "verify_coresim_root", return_value={}))
+        self.enterContext(mock.patch.object(prepare_runtime, "_build_bridges", return_value={}))
+        self.enterContext(mock.patch.object(subprocess, "run", side_effect=AssertionError("unexpected command")))
+        prepare = partial(
+            prepare_runtime.prepare_runtime,
+            out_dir=self.base,
+            runtime_root=self.rr,
+            catalog_dir=catalog,
+            coresim_root=self.base,
+            min_free_gib=1,
+            worker=prepare_runtime.ImageInputs("image-id", self.base, self.base, self.base / "power"),
+        )
+        version.write_bytes(plistlib.dumps({"ProductVersion": "26.4"}))
+        with self.assertRaisesRegex(ValueError, "26.5"):
+            prepare()
+        version.write_bytes(plistlib.dumps({"ProductVersion": "26.5", "ProductBuildVersion": "fixture"}))
+        receipt = prepare()
+        self.assertEqual(receipt["image_id"], "image-id")
+        self.assertIsNone(receipt["dyld_cache"])
+        self.assertTrue((self.base / "overlay/usr/lib/system/libsystem_sim_kernel.dylib").is_file())
+        self.assertTrue((self.base / "catalog/ro-hash-index.bin").is_file())
+        self.assertFalse((self.base / "toolchain-cache").exists())
+
     def build_bridges(self) -> dict[str, object]:
         return prepare_runtime._build_bridges(
             runtime_root=self.rr,
