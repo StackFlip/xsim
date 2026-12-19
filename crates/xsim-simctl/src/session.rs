@@ -2788,7 +2788,7 @@ fn insert_run_env_arg(argv: &mut Vec<String>, key: &str, value: &str) -> Result<
     Ok(())
 }
 
-fn resolve_detached_image(
+pub(crate) fn resolve_detached_image(
     runtime: &DiscoveredRuntime,
     env_vars: &BTreeMap<String, String>,
 ) -> String {

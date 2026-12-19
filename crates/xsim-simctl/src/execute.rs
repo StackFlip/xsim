@@ -1421,16 +1421,7 @@ fn shutdown_all_devices(ctx: &SimctlContext, state: &LoadedState, standby: bool)
         if let Err(err) = shutdown_device(&ctx.paths, record) {
             return SimctlOutcome::err(1, err);
         }
-        let capture_engine = ContainerEngine::parse_name(&record.engine).unwrap_or(ctx.engine);
-        if let Err(err) = crate::template::maybe_auto_capture_template(
-            &ctx.paths,
-            capture_engine,
-            dev,
-            find_device_runtime(&state.runtimes, dev),
-            &ctx.env_vars,
-        ) {
-            writeln!(warnings, "warning: golden template capture failed: {err}").ok();
-        }
+        finish_shutdown(ctx, state, record, dev, &mut warnings);
     }
     let mut outcome = SimctlOutcome::ok_text(String::new());
     outcome.stderr = warnings;
@@ -1467,18 +1458,51 @@ fn exec_shutdown(ctx: &SimctlContext, selector: &str, standby: bool) -> SimctlOu
     if let Err(err) = shutdown_device(&ctx.paths, record) {
         return SimctlOutcome::err(1, err);
     }
-    let capture_engine = ContainerEngine::parse_name(&record.engine).unwrap_or(ctx.engine);
     let mut outcome = SimctlOutcome::ok_text(String::new());
+    finish_shutdown(ctx, &state, record, &dev, &mut outcome.stderr);
+    outcome
+}
+
+fn finish_shutdown(
+    ctx: &SimctlContext,
+    state: &LoadedState,
+    record: &SessionRecord,
+    dev: &StoredDevice,
+    warnings: &mut String,
+) {
+    let engine = ContainerEngine::parse_name(&record.engine).unwrap_or(ctx.engine);
+    let runtime = find_device_runtime(&state.runtimes, dev);
     if let Err(err) = crate::template::maybe_auto_capture_template(
         &ctx.paths,
-        capture_engine,
-        &dev,
-        find_device_runtime(&state.runtimes, &dev),
+        engine,
+        dev,
+        runtime,
         &ctx.env_vars,
     ) {
-        outcome.stderr = format!("warning: golden template capture failed: {err}\n");
+        writeln!(warnings, "warning: golden template capture failed: {err}").ok();
     }
-    outcome
+    // Prepare after capture, while the device is idle. Keep the boot-time
+    // fallback for clones, unclean stops and unavailable runtime images.
+    if engine == ContainerEngine::Docker
+        && let Some(rt) = runtime
+    {
+        let layout = device_layout(&ctx.paths, &dev.udid);
+        with_stopped_device(&layout, |data| {
+            let image = crate::session::resolve_detached_image(rt, &ctx.env_vars);
+            crate::icon_cache::prepare_docker(engine, data, &image, &mut |msg| {
+                writeln!(warnings, "warning: {msg}").ok();
+            });
+        });
+    }
+}
+
+fn with_stopped_device(layout: &crate::store::DeviceLayout, prepare: impl FnOnce(&Path)) {
+    // A new boot can win the lock after the session was removed.
+    if let Ok(Some(_guard)) = crate::template::try_device_lock(layout)
+        && matches!(layout.session_json.try_exists(), Ok(false))
+    {
+        prepare(&layout.data_dir);
+    }
 }
 
 const DEFAULT_BOOTSTATUS_TIMEOUT_SECS: u64 = 120;
@@ -3536,6 +3560,32 @@ mod tests {
             )
             .unwrap();
         });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prepare_only_after_shutdown_skips_busy_or_restarted_devices() {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-idle-icons-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        let ctx = setup_template_exec_ctx(&root);
+        let record = migrated_session(&ctx, &root);
+        let layout = device_layout(&ctx.paths, &record.udid);
+        let mut calls = 0;
+        let mut prepare = |data: &Path| {
+            assert_eq!(data, layout.data_dir);
+            assert!(crate::template::try_device_lock(&layout).unwrap().is_none());
+            calls += 1;
+        };
+        let busy = crate::template::try_device_lock(&layout).unwrap().unwrap();
+        with_stopped_device(&layout, &mut prepare);
+        drop(busy);
+        fs::write(&layout.session_json, b"new session").unwrap();
+        with_stopped_device(&layout, &mut prepare);
+        fs::remove_file(&layout.session_json).unwrap();
+        with_stopped_device(&layout, &mut prepare);
+        assert_eq!(calls, 1);
         fs::remove_dir_all(root).unwrap();
     }
 
