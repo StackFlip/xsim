@@ -177,8 +177,7 @@ REWRITTEN_BASE_JOBS = (
     "com.apple.installcoordinationd",
 )
 
-# LaunchServices and SpringBoard request these in sequence on first use.
-# Register and start them together alongside UI jobs.
+# Start shared dependencies in parallel with UI jobs.
 BOOTSTRAP_DEPENDENCIES = (
     "com.apple.cfprefsd.xpc.daemon",
     "com.apple.containermanagerd",
@@ -860,8 +859,7 @@ def stage_boot_configurations(
         write_plist(jobs_dir / f"{label}.plist", job)
 
     def stage_job(jobs_dir: Path, label: str, *, ondemand: bool = False, run_at_load: bool = False) -> None:
-        # Preserve original program paths and launch policy except for explicitly
-        # on-demand jobs. ChildDefaults supplies full inserts to apps and extensions.
+        # ChildDefaults supplies full inserts to apps and extensions.
         extra = (
             poster_extra
             if label in FULL_UI_JOBS
@@ -906,9 +904,10 @@ def stage_boot_configurations(
         # Resolve localized strings on demand during initial registration.
         if device_unmigrated and label == "com.apple.lsd":
             extra = {**base_extra, "LS_ENABLE_BUNDLE_LOCALIZATION_CACHING": "0"}
-        write_rewritten_job(
-            config_jobs, label, extra, ondemand=ondemand, run_at_load=label in BOOTSTRAP_DEPENDENCIES
-        )
+        # Overlap installd startup with the first LaunchServices scan.
+        initial = device_unmigrated and boot_profile == "full" and label == "com.apple.mobile.installd"
+        eager = initial or label in BOOTSTRAP_DEPENDENCIES
+        write_rewritten_job(config_jobs, label, extra, ondemand=ondemand, run_at_load=eager)
 
     eager_ui_jobs = FULL_UI_JOBS if boot_profile == "full" else ()
     base_symlinks = list(CORE_SYMLINK_JOBS)
