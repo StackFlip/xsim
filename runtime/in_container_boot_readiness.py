@@ -600,8 +600,8 @@ def _stop_mdns(proc: subprocess.Popen[bytes] | None) -> None:
 
 def _stage_outputs(session: Path) -> str:
     # Include the complete job inventory so missing, added or replaced jobs invalidate the stamp.
+    # The session spawn environment is regenerated on every launch.
     paths = [
-        session / "spawn-env.json",
         session / "config/parent-job.plist",
         session / "config/launchd_bootstrap.plist",
     ]

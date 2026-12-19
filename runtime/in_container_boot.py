@@ -786,6 +786,27 @@ def stage_boot_configurations(
     ]
     fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     stamp = session_dir / ".boot-stage"
+    spawn_env = {
+        "sim_label": sim_label,
+        "overlay_darwin": overlay_darwin,
+        "helpers_darwin": "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers",
+        "liblaunch_sim": f"{overlay_darwin}/usr/lib/system/host/liblaunch_sim.dylib",
+        "data_darwin": data_darwin,
+        "logs_darwin": logs_darwin,
+        "env": {
+            **self_env,
+            "DYLD_INSERT_LIBRARIES": sim_inject,
+        },
+        "audio_dylib_darwin": audio_bridge_darwin,
+    }
+    session_dir.mkdir(parents=True, exist_ok=True)
+    spawn_env_path = session_dir / "spawn-env.json"
+    spawn_env_path.unlink(missing_ok=True)
+    with spawn_env_path.open("x") as stream:
+        json.dump(spawn_env, stream, indent=2)
+        stream.write("\n")
+    os.chmod(spawn_env_path, 0o644)
+
     if _readiness._stage_matches(stamp, fingerprint):
         return staged
     stamp.unlink(missing_ok=True)
@@ -985,23 +1006,6 @@ def stage_boot_configurations(
         "StandardErrorPath": f"{data_darwin}/Library/Logs/launchd_sim.stderr.log",
     }
     write_plist(config_dir / "parent-job.plist", parent_job)
-
-    spawn_env = {
-        "sim_label": sim_label,
-        "overlay_darwin": overlay_darwin,
-        "helpers_darwin": "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers",
-        "liblaunch_sim": f"{overlay_darwin}/usr/lib/system/host/liblaunch_sim.dylib",
-        "data_darwin": data_darwin,
-        "logs_darwin": logs_darwin,
-        "env": {
-            **self_env,
-            "DYLD_INSERT_LIBRARIES": sim_inject,
-        },
-        "audio_dylib_darwin": audio_bridge_darwin,
-    }
-    spawn_env_path = session_dir / "spawn-env.json"
-    spawn_env_path.write_text(json.dumps(spawn_env, indent=2) + "\n")
-    os.chmod(spawn_env_path, 0o644)
 
     for directory in (config_dir, ui_jobs.parent, deferred_jobs.parent):
         _ensure_owned_uid_gid(directory, os.geteuid() or 1000, os.getegid() or 1000)
@@ -1302,11 +1306,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             stage_timezone(prefix, host_tz)
         except OSError as exc:
             print(f"[xsim-boot] warning: staging timezone {host_tz!r} failed: {exc}", file=sys.stderr, flush=True)
-        # A prior stage lets us start the server during stage validation.
-        # No jobs load until validation and ownership repair finish.
-        if not device_unmigrated and (session_dir / ".boot-stage").is_file():
-            run_darling(prefix, "shell", "/bin/sh", "-c", ":", env_extra=dserver_env, timeout=90)
-            cleanup.callback(run_darling, prefix, "shutdown", check=False, timeout=2)
         return accounts_updated
 
     mdns_proc: subprocess.Popen[bytes] | None = None

@@ -1213,18 +1213,15 @@ class RuntimeUnitTests(unittest.TestCase):
             (root / ".boot-stage").touch()
             (root / "device/data/Library/Preferences").mkdir(parents=True)
             (root / "device/data/Library/Preferences/com.apple.migration.plist").touch()
-            server_started = threading.Event()
 
             def run(_prefix: Path, *args: str, **kwargs: object) -> subprocess.CompletedProcess:
-                if args == ("shell", "/bin/sh", "-c", ":"):
-                    server_started.set()
+                self.assertNotEqual(args, ("shell", "/bin/sh", "-c", ":"))
                 return ok
 
             staged_event = threading.Event()
 
             def stage(**kwargs: object) -> dict:
                 staged_event.set()
-                self.assertTrue(server_started.wait(timeout=5))
                 return staged
 
             def record_accounts(_prefix: Path) -> list[str]:
@@ -2699,6 +2696,26 @@ int main(void) { return calls; }
                     self.assertEqual(stage(), original)
                     write.assert_not_called()
                     own.assert_not_called()
+                # Normal shutdown removes the session environment but retains the job inventory.
+                spawn = sess / "spawn-env.json"
+                expected = spawn.read_bytes()
+                for stale in (False, True):
+                    if stale:
+                        spawn.write_text("{}")
+                    else:
+                        spawn.unlink()
+                    self.assertEqual(stage(), original)
+                    self.assertEqual(spawn.read_bytes(), expected)
+                    own.assert_not_called()
+                target = root / "unrelated"
+                target.write_bytes(b"unchanged")
+                spawn.unlink()
+                spawn.symlink_to(target)
+                self.assertEqual(stage(), original)
+                self.assertFalse(spawn.is_symlink())
+                self.assertEqual(spawn.read_bytes(), expected)
+                self.assertEqual(target.read_bytes(), b"unchanged")
+                own.assert_not_called()
                 for key, value in (
                     ("udid", "other"),
                     ("boot_profile", "fast"),
