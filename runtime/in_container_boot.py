@@ -570,7 +570,6 @@ def build_base_environment(
         "SIMULATOR_HOST_HOME": host_home_darwin,
         "SIMULATOR_MEMORY_WARNINGS": f"{data_darwin}/var/run/memory_warning_simulation",
         "XPC_SIMULATOR_LAUNCHD_NAME": label,
-        "LS_ENABLE_BUNDLE_LOCALIZATION_CACHING": "1",
         "SIMULATOR_FRAMEBUFFER_FRAMEWORK": (
             f"{coresim_darwin}/Library/Developer/PrivateFrameworks/CoreSimulator.framework"
             "/Versions/A/Resources/Platforms/iphoneos/Library/PrivateFrameworks"

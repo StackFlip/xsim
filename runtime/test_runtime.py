@@ -2441,6 +2441,10 @@ int main(void) { return calls; }
                 source.write_bytes(plistlib.dumps({"Label": label, "MachServices": {label: True}}))
             for cold in (True, False):
                 stage = self._stage(root, str(cold), device_unmigrated=cold)
+                boot = plistlib.loads((stage / "config/launchd_bootstrap.plist").read_bytes())["Bootstrap"]
+                spawn = json.loads((stage / "spawn-env.json").read_text())["env"]
+                for env in (boot["Self"], boot["Child"], boot["ChildDefaults"], spawn):
+                    self.assertNotIn("LS_ENABLE_BUNDLE_LOCALIZATION_CACHING", env)
                 for label in labels:
                     job = plistlib.loads((stage / f"config/jobs/{label}.plist").read_bytes())
                     self.assertIs(job["RunAtLoad"], True)
