@@ -270,7 +270,7 @@ sha256 = "b07f579374f00bf7f7bdeb0109db4817c8b35a616792cd00a24ffcd78648d8f9"
 [[files]]
 path = "kernel/filesystem_enumeration_bridge.c"
 group = "kernel"
-sha256 = "c9dcceec2562fc14299705c263c3f319ab0c1f28ee42f45ebf2aef780f762a04"
+sha256 = "c62bbb597d24df98e42a0abcd33edb64fcc4343c35e5736685e645f3dae84776"
 
 [[files]]
 path = "kernel/filesystem_private_dispatch.h"
@@ -288,9 +288,14 @@ group = "kernel"
 sha256 = "ed41f053a7970c2156788b3eb30bd18a4b8e970dc45c8d15af2746cc72b055ce"
 
 [[files]]
+path = "kernel/realpath_fast_sim.c"
+group = "kernel"
+sha256 = "b97b93ace956e5d6d05367d30db0d0d89a47cb6b03671a25d62d3b2ac8f0c33c"
+
+[[files]]
 path = "kernel/sim_kernel_init.c"
 group = "kernel"
-sha256 = "5bd24cef4a9c4a65bbe77c2875cd1ac267dca877e582c144b4028ea1bc687ec5"
+sha256 = "02c2d0b1d3fdff1efb931aade41d72f8c9764ed5acac9b4ee15dcab4c933bde9"
 
 [[files]]
 path = "kernel/xpc_shmem.c"

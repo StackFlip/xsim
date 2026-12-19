@@ -47,6 +47,92 @@ NET_PROXY_DAEMON_JOBS = frozenset(
 )
 
 
+ZONEINFO_CONTAINER_DIR = Path("/usr/share/zoneinfo")
+FALLBACK_TZ = "UTC"
+_TZ_SEG = re.compile(r"[A-Za-z0-9_+-]+")
+
+
+def is_valid_tz_name(zone: str) -> bool:
+    return (
+        bool(zone)
+        and len(zone) <= 64
+        and zone.isascii()
+        and ".." not in zone
+        and all(_TZ_SEG.fullmatch(s) for s in zone.split("/"))
+    )
+
+
+def resolve_host_tz(raw: str | None, zoneinfo_dir: Path = ZONEINFO_CONTAINER_DIR) -> tuple[str, str | None]:
+    zone = (raw or "").strip()
+    if not zone:
+        return FALLBACK_TZ, None
+    if not is_valid_tz_name(zone):
+        return FALLBACK_TZ, f"invalid XSIM_HOST_TZ {zone[:80]!r}; using {FALLBACK_TZ}"
+    if not (zoneinfo_dir / zone).is_file():
+        return FALLBACK_TZ, f"XSIM_HOST_TZ {zone!r} not in {zoneinfo_dir}; using {FALLBACK_TZ}"
+    return zone, None
+
+
+def _ensure_owned_uid_gid(root: Path, uid: int = 1000, gid: int = 1000) -> None:
+    stack: list[Path] = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            continue
+        if st.st_uid != uid or st.st_gid != gid:
+            with contextlib.suppress(OSError):
+                os.lchown(cur, uid, gid)
+        if stat.S_ISDIR(st.st_mode):
+            with contextlib.suppress(OSError), os.scandir(cur) as it:
+                for entry in it:
+                    stack.append(Path(entry.path))
+
+
+def stage_timezone(prefix: Path, zone: str, zoneinfo_dir: Path = ZONEINFO_CONTAINER_DIR) -> None:
+    tz_root = prefix / "private/var/db/timezone"
+    var_tz_root = prefix / "var/db/timezone"
+    var_tz_zoneinfo = var_tz_root / "zoneinfo"
+    links = (tz_root / "localtime", var_tz_root / "localtime", prefix / "private/etc/localtime")
+    target = f"/var/db/timezone/zoneinfo/{zone}"
+    copies = (tz_root / "zoneinfo" / zone, prefix / "usr/share/zoneinfo" / zone)
+    data = (zoneinfo_dir / zone).read_bytes()
+    if (
+        var_tz_zoneinfo.is_symlink()
+        and os.readlink(var_tz_zoneinfo) == "/usr/share/zoneinfo"
+        and all(link.is_symlink() and os.readlink(link) == target for link in links)
+        and all(dst.is_file() and dst.read_bytes() == data for dst in copies)
+    ):
+        return
+    shutil.rmtree(tz_root / "zoneinfo", True)
+    for dst in copies:
+        if not dst.is_file() or dst.read_bytes() != data:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.unlink(missing_ok=True)
+            dst.write_bytes(data)
+            os.chmod(dst, 0o644)
+    var_tz_root.mkdir(parents=True, exist_ok=True)
+    if var_tz_zoneinfo.is_symlink():
+        if os.readlink(var_tz_zoneinfo) != "/usr/share/zoneinfo":
+            var_tz_zoneinfo.unlink()
+    elif var_tz_zoneinfo.is_dir():
+        shutil.rmtree(var_tz_zoneinfo)
+    elif var_tz_zoneinfo.exists():
+        var_tz_zoneinfo.unlink()
+    if not var_tz_zoneinfo.is_symlink():
+        var_tz_zoneinfo.symlink_to("/usr/share/zoneinfo")
+    for link in links:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.unlink(missing_ok=True)
+        link.symlink_to(target)
+    uid, gid = os.geteuid() or 1000, os.getegid() or 1000
+    for root_p in (tz_root, var_tz_root):
+        _ensure_owned_uid_gid(root_p, uid, gid)
+        for d, _, _ in os.walk(root_p):
+            os.chmod(d, 0o755)
+
+
 @contextlib.contextmanager
 def _install_stop_handlers():
     # A signal can interrupt a wait while its lock is held. Never lock here.

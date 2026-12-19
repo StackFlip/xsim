@@ -336,7 +336,16 @@ class ParallelPreparationTests(unittest.TestCase):
 
         self.enterContext(mock.patch.object(prepare_runtime, "build_per_runtime_bridges", side_effect=runtime_pair))
         self.enterContext(mock.patch.object(prepare_runtime, "compile_iokit_power_bridge", side_effect=power))
-        for name in ("spawn_stdio", "audio_host", "a11y_host", "webinspector", "xcuitest", "net_proxy", "indigo_input"):
+        for name in (
+            "spawn_stdio",
+            "audio_host",
+            "a11y_host",
+            "webinspector",
+            "xcuitest",
+            "net_proxy",
+            "indigo_input",
+            "fast_fs",
+        ):
             self.enterContext(mock.patch.object(prepare_runtime, f"compile_{name}_bridge", return_value={}))
         appctl = self.enterContext(mock.patch.object(prepare_runtime, "compile_appctl_bridge", return_value=None))
         keys = [
@@ -350,6 +359,7 @@ class ParallelPreparationTests(unittest.TestCase):
             "xcuitest_bridge",
             "net_proxy_sim",
             "indigo_input_bridge",
+            "fast_fs_sim",
         ]
         self.assertEqual(list(self.build_bridges()), keys)
         appctl.assert_called_once_with(self.bridges / "xsim-appctl", runtime_version="26.4")

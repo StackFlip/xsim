@@ -1386,6 +1386,91 @@ def compile_indigo_input_bridge(
     }
 
 
+def compile_fast_fs_bridge(
+    output_path: Path,
+    runtime_version: str = "26.5",
+) -> dict[str, object]:
+    """Build `XsimFastFsSim.dylib` (realpath$DARWIN_EXTSN fast path) for simulator processes."""
+    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
+    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    src = REPO_ROOT / "adapters" / "kernel" / "realpath_fast_sim.c"
+    if not src.is_file():
+        raise FileNotFoundError(f"Missing realpath_fast_sim source: {src}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        work = Path(tmp)
+        obj = work / "realpath_fast_sim.o"
+        sys_tbd = work / "libSystem.B.tbd"
+        kern_tbd = work / "libsystem_kernel.tbd"
+        staged = work / output_path.name
+        subprocess.run(
+            [
+                clang,
+                f"--target=x86_64-apple-ios{runtime_version}-simulator",
+                "-std=c11",
+                "-ffreestanding",
+                "-O2",
+                "-fPIC",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fno-stack-protector",
+                "-c",
+                str(src),
+                "-o",
+                str(obj),
+            ],
+            check=True,
+        )
+        sys_tbd.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            "targets:         [ x86_64-ios-simulator ]\n"
+            "install-name:    '/usr/lib/system/libsystem_c.dylib'\n"
+            "exports:\n"
+            "  - targets:         [ x86_64-ios-simulator ]\n"
+            "    symbols:         [ '_realpath$DARWIN_EXTSN' ]\n"
+            "...\n"
+        )
+        kern_tbd.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            "targets:         [ x86_64-ios-simulator ]\n"
+            "install-name:    '/usr/lib/system/libsystem_kernel.dylib'\n"
+            "exports:\n"
+            "  - targets:         [ x86_64-ios-simulator ]\n"
+            "    symbols:         [ ___linux_syscall ]\n"
+            "...\n"
+        )
+        install_name = darwin_path(f"{CONTAINER_PREPARED_MOUNT}/bridges/XsimFastFsSim.dylib")
+        subprocess.run(
+            [
+                lld,
+                "-arch",
+                "x86_64",
+                "-platform_version",
+                "ios-simulator",
+                runtime_version,
+                runtime_version,
+                "-dylib",
+                "-install_name",
+                install_name,
+                "-o",
+                str(staged),
+                str(obj),
+                str(sys_tbd),
+                str(kern_tbd),
+            ],
+            check=True,
+        )
+        staged.chmod(0o555)
+        staged.replace(output_path)
+    return {
+        "path": str(output_path),
+        "sha256": sha256_file(output_path),
+    }
+
+
 def compile_a11y_host_bridge(
     output_path: Path,
     runtime_version: str = "26.5",
@@ -1823,6 +1908,9 @@ def _build_bridges(
             ),
             "indigo_input_bridge": pool.submit(
                 compile_indigo_input_bridge, bridges_dir / "indigo-input-bridge", sysroot_dir
+            ),
+            "fast_fs_sim": pool.submit(
+                compile_fast_fs_bridge, bridges_dir / "XsimFastFsSim.dylib", runtime_version=runtime_version
             ),
             "appctl": pool.submit(compile_appctl_bridge, bridges_dir / "xsim-appctl", runtime_version=runtime_version),
         }

@@ -837,3 +837,75 @@ static const struct xsim_interpose_tuple xsim_interpose_workqueue_setup = {
     (const void *)xsim_interposed_workqueue_setup,
     (const void *)xsim_orig_workqueue_setup,
 };
+
+#ifdef __APPLE__
+extern uint64_t xsim_orig_mach_boottime_usec(void) __asm__("_mach_boottime_usec");
+extern int xsim_orig_sysctl(int *, unsigned int, void *, size_t *, void *, size_t)
+    __asm__("___sysctl");
+#else
+extern uint64_t xsim_orig_mach_boottime_usec(void);
+extern int xsim_orig_sysctl(int *, unsigned int, void *, size_t *, void *, size_t);
+#endif
+
+struct xsim_boottime_tv {
+    int64_t tv_sec;
+    int32_t tv_usec;
+    int32_t pad;
+};
+_Static_assert(sizeof(struct xsim_boottime_tv) == 16, "LP64 timeval ABI");
+
+static uint64_t xsim_cached_boottime_usec;
+static struct xsim_boottime_tv xsim_cached_boottime_tv;
+static int xsim_cached_boottime_tv_ready;
+
+static uint64_t xsim_interposed_mach_boottime_usec(void)
+{
+    uint64_t cached = __atomic_load_n(&xsim_cached_boottime_usec, __ATOMIC_RELAXED);
+    if (cached != 0ULL) {
+        return cached;
+    }
+    uint64_t val = xsim_orig_mach_boottime_usec();
+    if (val != 0ULL) {
+        __atomic_store_n(&xsim_cached_boottime_usec, val, __ATOMIC_RELAXED);
+    }
+    return val;
+}
+
+static int xsim_interposed_sysctl(int *name, unsigned int namelen, void *oldp,
+                                  size_t *oldlenp, void *newp, size_t newlen)
+{
+    if (namelen == 2U && name != NULL && name[0] == 1 && name[1] == 21 &&
+        newp == NULL && newlen == 0U && oldp != NULL && oldlenp != NULL &&
+        *oldlenp >= sizeof(struct xsim_boottime_tv)) {
+        if (__atomic_load_n(&xsim_cached_boottime_tv_ready, __ATOMIC_ACQUIRE) != 0) {
+            xsim_copy_bytes(oldp, &xsim_cached_boottime_tv, sizeof(struct xsim_boottime_tv));
+            *oldlenp = sizeof(struct xsim_boottime_tv);
+            return 0;
+        }
+        int rc = xsim_orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
+        if (rc == 0 && *oldlenp == sizeof(struct xsim_boottime_tv)) {
+            struct xsim_boottime_tv tv;
+            xsim_copy_bytes(&tv, oldp, sizeof(tv));
+            if (tv.tv_sec > 0) {
+                xsim_cached_boottime_tv = tv;
+                __atomic_store_n(&xsim_cached_boottime_tv_ready, 1, __ATOMIC_RELEASE);
+            }
+        }
+        return rc;
+    }
+    return xsim_orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
+}
+
+#ifdef __APPLE__
+__attribute__((used, section("__DATA,__interpose")))
+static const struct xsim_interpose_tuple xsim_interpose_mach_boottime_usec = {
+    (const void *)xsim_interposed_mach_boottime_usec,
+    (const void *)xsim_orig_mach_boottime_usec,
+};
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct xsim_interpose_tuple xsim_interpose_sysctl = {
+    (const void *)xsim_interposed_sysctl,
+    (const void *)xsim_orig_sysctl,
+};
+#endif

@@ -10,9 +10,7 @@ import hashlib
 import json
 import os
 import plistlib
-import re
 import resource
-import shutil
 import stat
 import subprocess
 import sys
@@ -59,73 +57,12 @@ NETWORKING_L2_SYMLINK_JOBS = (
 )
 
 
-ZONEINFO_CONTAINER_DIR = Path("/usr/share/zoneinfo")
-FALLBACK_TZ = "UTC"
-_TZ_SEG = re.compile(r"[A-Za-z0-9_+-]+")
-
-
-def is_valid_tz_name(zone: str) -> bool:
-    return (
-        bool(zone)
-        and len(zone) <= 64
-        and zone.isascii()
-        and ".." not in zone
-        and all(_TZ_SEG.fullmatch(s) for s in zone.split("/"))
-    )
-
-
-def resolve_host_tz(raw: str | None, zoneinfo_dir: Path = ZONEINFO_CONTAINER_DIR) -> tuple[str, str | None]:
-    zone = (raw or "").strip()
-    if not zone:
-        return FALLBACK_TZ, None
-    if not is_valid_tz_name(zone):
-        return FALLBACK_TZ, f"invalid XSIM_HOST_TZ {zone[:80]!r}; using {FALLBACK_TZ}"
-    if not (zoneinfo_dir / zone).is_file():
-        return FALLBACK_TZ, f"XSIM_HOST_TZ {zone!r} not in {zoneinfo_dir}; using {FALLBACK_TZ}"
-    return zone, None
-
-
-def stage_timezone(prefix: Path, zone: str, zoneinfo_dir: Path = ZONEINFO_CONTAINER_DIR) -> None:
-    tz_root = prefix / "private/var/db/timezone"
-    var_tz_root = prefix / "var/db/timezone"
-    var_tz_zoneinfo = var_tz_root / "zoneinfo"
-    links = (tz_root / "localtime", var_tz_root / "localtime", prefix / "private/etc/localtime")
-    target = f"/var/db/timezone/zoneinfo/{zone}"
-    copies = (tz_root / "zoneinfo" / zone, prefix / "usr/share/zoneinfo" / zone)
-    data = (zoneinfo_dir / zone).read_bytes()
-    if (
-        var_tz_zoneinfo.is_symlink()
-        and os.readlink(var_tz_zoneinfo) == "/usr/share/zoneinfo"
-        and all(link.is_symlink() and os.readlink(link) == target for link in links)
-        and all(dst.is_file() and dst.read_bytes() == data for dst in copies)
-    ):
-        return
-    shutil.rmtree(tz_root / "zoneinfo", True)
-    for dst in copies:
-        if not dst.is_file() or dst.read_bytes() != data:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.unlink(missing_ok=True)
-            dst.write_bytes(data)
-            os.chmod(dst, 0o644)
-    var_tz_root.mkdir(parents=True, exist_ok=True)
-    if var_tz_zoneinfo.is_symlink():
-        if os.readlink(var_tz_zoneinfo) != "/usr/share/zoneinfo":
-            var_tz_zoneinfo.unlink()
-    elif var_tz_zoneinfo.is_dir():
-        shutil.rmtree(var_tz_zoneinfo)
-    elif var_tz_zoneinfo.exists():
-        var_tz_zoneinfo.unlink()
-    if not var_tz_zoneinfo.is_symlink():
-        var_tz_zoneinfo.symlink_to("/usr/share/zoneinfo")
-    for link in links:
-        link.parent.mkdir(parents=True, exist_ok=True)
-        link.unlink(missing_ok=True)
-        link.symlink_to(target)
-    uid, gid = os.geteuid() or 1000, os.getegid() or 1000
-    for root_p in (tz_root, var_tz_root):
-        _ensure_owned_uid_gid(root_p, uid, gid)
-        for d, _, _ in os.walk(root_p):
-            os.chmod(d, 0o755)
+ZONEINFO_CONTAINER_DIR = _readiness.ZONEINFO_CONTAINER_DIR
+FALLBACK_TZ = _readiness.FALLBACK_TZ
+is_valid_tz_name = _readiness.is_valid_tz_name
+resolve_host_tz = _readiness.resolve_host_tz
+stage_timezone = _readiness.stage_timezone
+_ensure_owned_uid_gid = _readiness._ensure_owned_uid_gid
 
 
 def read_cgroup_memory_limit_bytes() -> int | None:
@@ -243,6 +180,7 @@ FIRST_FRAME_JOB = "com.apple.chronod"
 MIGRATION_JOBS = ("com.apple.tccd", "com.apple.managedconfiguration.profiled", "com.apple.accountsd")
 BACKGROUND_PROGRAMS = (
     "chronod",
+    "Spotlight",
     "WidgetRenderer_Default",
     "geod",
     "navd",
@@ -670,7 +608,14 @@ def stage_boot_configurations(
     )
     capture_ui_logs = debug_logs or os.environ.get("XSIM_CAPTURE_UI_DAEMON_LOGS") == "1"
 
-    dylibs = (*SIM_BRIDGE_DYLIBS, METAL_SIM_BRIDGE_DYLIB) if metal_enabled else SIM_BRIDGE_DYLIBS
+    # XsimCASoftwareSim.dylib links Metal.framework; under Metal only SpringBoard sets
+    # XSIM_CA_SOFTWARE_RENDERER=1, so keep it off ChildDefaults and other daemons.
+    base_bridge_dylibs = (
+        tuple(name for name in SIM_BRIDGE_DYLIBS if name != "XsimCASoftwareSim.dylib")
+        if metal_enabled
+        else SIM_BRIDGE_DYLIBS
+    )
+    dylibs = (*base_bridge_dylibs, METAL_SIM_BRIDGE_DYLIB) if metal_enabled else base_bridge_dylibs
     sim_inject_paths = [f"/Volumes/SystemRoot/usr/local/libexec/xsim/sim-bridge/{name}" for name in dylibs]
     bridges_meta = manifest.get("bridges")
     bridges_dir = Path(CONTAINER_PREPARED_MOUNT) / "bridges"
@@ -678,6 +623,9 @@ def stage_boot_configurations(
     def has_bridge(name: str, key: str) -> bool:
         return (bridges_dir / name).is_file() or (isinstance(bridges_meta, dict) and bool(bridges_meta.get(key)))
 
+    fast_fs_name = "XsimFastFsSim.dylib"
+    if has_bridge(fast_fs_name, "fast_fs_sim"):
+        sim_inject_paths.append(f"{prepared_darwin}/bridges/{fast_fs_name}")
     if has_bridge("XsimSpawnStdioSim.dylib", "spawn_stdio_sim"):
         sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimSpawnStdioSim.dylib")
     sock_root = darwin_path(CONTAINER_SOCKET_MOUNT)
@@ -890,10 +838,11 @@ def stage_boot_configurations(
         return {"XSIM_RUNTIME_HOST_INIT": "0", "DYLD_INSERT_LIBRARIES": inserts_for(names)}
 
     rt_init = "XsimRuntimeHostInitSim.dylib"
-    base_extra = extra_for((rt_init,))
-    io_extra = extra_for((rt_init, "XsimIOSurfaceHostSim.dylib", "XsimXPCShmemSim.dylib"))
-    net_extra = extra_for((rt_init, "XsimNetProxySim.dylib"))
-    poster_extra = extra_for([lib for lib in dylibs if lib != "XsimHIDHostSim.dylib"])
+    base_names = (rt_init, fast_fs_name)
+    base_extra = extra_for(base_names)
+    io_extra = extra_for((*base_names, "XsimIOSurfaceHostSim.dylib", "XsimXPCShmemSim.dylib"))
+    net_extra = extra_for((*base_names, "XsimNetProxySim.dylib"))
+    poster_extra = extra_for([*base_names, *(lib for lib in dylibs if lib != "XsimHIDHostSim.dylib")])
     # Start installd and securityd before migration requests them.
     initial = device_unmigrated and boot_profile == "full"
     for label in REWRITTEN_BASE_JOBS:
@@ -964,6 +913,8 @@ def stage_boot_configurations(
             # Both constructors explicitly skip SpringBoard. Keep app defaults intact.
             app_only = {"XsimWebInspectorSim.dylib", "XsimNetProxySim.dylib"}
             paths = [path for path in sim_inject_paths if Path(path).name not in app_only]
+            if metal_enabled:
+                paths.append("/Volumes/SystemRoot/usr/local/libexec/xsim/sim-bridge/XsimCASoftwareSim.dylib")
             if audio_bridge_darwin is not None:
                 paths.append(audio_bridge_darwin)
             ui_extra["DYLD_INSERT_LIBRARIES"] = ":".join(paths)
@@ -1168,23 +1119,6 @@ def link_mdns_socket(prefix: Path, socket_darwin: str) -> None:
 stage_host_jobs = _readiness.stage_host_jobs
 build_host_and_parent_batch_script = _readiness.build_host_and_parent_batch_script
 wait_for_host_services_ready = _readiness.wait_for_host_services_ready
-
-
-def _ensure_owned_uid_gid(root: Path, uid: int = 1000, gid: int = 1000) -> None:
-    stack: list[Path] = [root]
-    while stack:
-        cur = stack.pop()
-        try:
-            st = os.lstat(cur)
-        except OSError:
-            continue
-        if st.st_uid != uid or st.st_gid != gid:
-            with contextlib.suppress(OSError):
-                os.lchown(cur, uid, gid)
-        if stat.S_ISDIR(st.st_mode):
-            with contextlib.suppress(OSError), os.scandir(cur) as it:
-                for entry in it:
-                    stack.append(Path(entry.path))
 
 
 def _wait_for_home(
