@@ -4,6 +4,7 @@
  * (xsim_bootstrap_legacy_lookup) and select Apple's mode-0 @XPC v5
  * serializer before xpc_connection_activate(). */
 #include "bootstrap_legacy.h"
+#include "bootstrap_retry.h"
 #include "xpc_abi.h"
 #include "metal_host_compat.h"
 
@@ -364,7 +365,7 @@ static int resolve_parent_bootstrap(uint32_t *out_port)
     }
     int (*original_lookup)(uint32_t, const char *, uint32_t *) =
         ((volatile __typeof__(xsim_metal_lookup_interpose) *)&xsim_metal_lookup_interpose)->original;
-    int rc = original_lookup(child_bp, "com.apple.CoreSimulator.host.bootstrap_port", &parent);
+    int rc = xsim_retry_lookup(original_lookup, child_bp, "com.apple.CoreSimulator.host.bootstrap_port", &parent);
     mach_port_deallocate(mach_task_self_, child_bp);
     const char *prog = getprogname();
     METAL_DIAG("Metal host bridge resolved parent bootstrap via launchd_sim: pid=%d prog=%s child=%u rc=%d parent=%u\n",
@@ -429,7 +430,9 @@ static int lookup_service(uint32_t parent, const char *name, uint32_t *port)
         program_service_missing = 0;
     }
     unlock_adapted();
-    int rc = xsim_bootstrap_legacy_lookup(parent, name, port);
+    /* Per-program endpoints are optional. A missing one must fall back immediately. */
+    int rc = base ? xsim_retry_lookup(xsim_bootstrap_legacy_lookup, parent, name, port)
+                  : xsim_bootstrap_legacy_lookup(parent, name, port);
     lock_adapted();
     if (parent == __atomic_load_n(&parent_bootstrap, __ATOMIC_ACQUIRE)) {
         if (base && !rc && *port && !metal_service &&

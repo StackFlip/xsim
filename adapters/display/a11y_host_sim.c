@@ -1096,7 +1096,9 @@ static bool wb_hook_excluded(const char *name)
         "launchd_sim", "xpcproxy", "xpcproxy_sim", "SpringBoard", "backboardd", "runningboardd",
         "lsd", "installd", "containermanagerd", "cfprefsd", "notifyd",
         "syslogd", "aslmanager", "trustd", "securityd", "PosterBoard",
-        "iconservicesagent", "xsim-appctl", "simctl"
+        "WidgetRenderer_Default", "MercuryPosterExtension", "MTLCompilerService",
+        "geod", "navd", "assetsd", "searchd", "contactsd",
+        "chronod", "sleepd", "iconservicesagent", "xsim-appctl", "simctl"
     };
     for (Size i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
         if (!strcmp(skip[i], name)) return true;

@@ -178,7 +178,7 @@ REWRITTEN_BASE_JOBS = (
 )
 
 # LaunchServices and SpringBoard request these in sequence on first use.
-# Register and start them together while the host imports the UI jobs.
+# Register and start them together alongside UI jobs.
 BOOTSTRAP_DEPENDENCIES = (
     "com.apple.cfprefsd.xpc.daemon",
     "com.apple.containermanagerd",
@@ -207,7 +207,6 @@ DEFERRED_SYMLINK_JOBS = (
 
 DEFERRED_ONDEMAND_JOBS = (
     "com.apple.geod",
-    "com.apple.chronod",
     "com.apple.locationd",
     "com.apple.navd",
     "com.apple.sleepd",
@@ -237,12 +236,30 @@ FULL_EAGER_SYMLINK_JOBS = ()
 
 FULL_ONDEMAND_EAGER_JOBS = ("com.apple.fontservicesd",)
 
-WARM_FULL_UI_JOBS = (
+FULL_UI_JOBS = (
     "com.apple.iconservices.iconservicesagent",
     "com.apple.PosterBoard",
 )
 
-CAPTURE_LOG_JOBS = (*WARM_FULL_UI_JOBS, "com.apple.chronod")
+FIRST_FRAME_JOB = "com.apple.chronod"
+MIGRATION_JOBS = ("com.apple.tccd", "com.apple.managedconfiguration.profiled", "com.apple.accountsd")
+BACKGROUND_PROGRAMS = (
+    "chronod",
+    "WidgetRenderer_Default",
+    "geod",
+    "navd",
+    "sleepd",
+    "assetsd",
+    "searchd",
+    "contactsd",
+    "NewsToday2",
+    "CalendarWidgetExtension",
+    "GeneralMapsWidget",
+    "PhotosReliveWidget",
+    "ABDatabaseDoctor",
+    "ImageConversionService",
+    "VideoConversionService",
+)
 
 FULL_OPTIONAL_ONDEMAND_JOBS = (
     "com.apple.CoreAuthentication.daemon",
@@ -254,7 +271,7 @@ DEFERRED_OPTIONAL_ONDEMAND_JOBS = ("com.apple.usernotificationsd",)
 FULL_DEFERRED_SYMLINK_JOBS = tuple(
     label
     for label in FULL_ONLY_SYMLINK_JOBS
-    if label not in FULL_EAGER_SYMLINK_JOBS + FULL_ONDEMAND_EAGER_JOBS + DEFERRED_ONDEMAND_JOBS
+    if label not in FULL_EAGER_SYMLINK_JOBS + FULL_ONDEMAND_EAGER_JOBS + DEFERRED_ONDEMAND_JOBS + (FIRST_FRAME_JOB,)
 )
 
 UI_JOBS = (
@@ -624,34 +641,6 @@ def build_base_environment(
     return env
 
 
-def _stage_outputs(session: Path) -> str:
-    # Include the complete job inventory so missing, added or replaced jobs invalidate the stamp.
-    paths = [
-        session / "spawn-env.json",
-        session / "config/parent-job.plist",
-        session / "config/launchd_bootstrap.plist",
-    ]
-    for name in ("config", "ui-config", "deferred-config"):
-        jobs = session / name / "jobs"
-        paths.extend(sorted(jobs.iterdir()))
-    digest = hashlib.sha256()
-    for path in paths:
-        # Runtime mounts can get new inode numbers across boots. Fingerprint the
-        # staged link itself, and still reject it if its target has disappeared.
-        info = path.lstat()
-        if not (stat.S_ISREG(info.st_mode) or (stat.S_ISLNK(info.st_mode) and path.is_file())):
-            raise ValueError(f"Invalid staged file: {path}")
-        digest.update(str((path, info.st_ino, info.st_size, info.st_ctime_ns)).encode())
-    return digest.hexdigest()
-
-
-def _stage_matches(stamp: Path, fingerprint: str) -> bool:
-    try:
-        return stamp.read_text() == fingerprint + ":" + _stage_outputs(stamp.parent)
-    except (OSError, ValueError):
-        return False
-
-
 def stage_boot_configurations(
     *,
     session_dir: Path,
@@ -716,7 +705,10 @@ def stage_boot_configurations(
         "XSIM_IOSURFACE_HOST_BRIDGE": "1",
     }
     # Child keys are locked. Allow audio jobs to extend the default inserts.
-    child_defaults_env = {"DYLD_INSERT_LIBRARIES": sim_inject}
+    child_defaults_env = {
+        "DYLD_INSERT_LIBRARIES": sim_inject,
+        "XSIM_BG_NICE_PROGS": ",".join(BACKGROUND_PROGRAMS),
+    }
     if metal_enabled:
         child_env["XSIM_METAL_HOST_BRIDGE"] = "1"
         cleaned_target = metal_target_prog.strip()
@@ -750,6 +742,8 @@ def stage_boot_configurations(
         deferred_list.extend(FULL_DEFERRED_SYMLINK_JOBS)
         deferred_list.extend(DEFERRED_ONDEMAND_JOBS)
         deferred_list.extend(deferred_optional)
+    migration_jobs = [label for label in deferred_list if device_unmigrated and label in MIGRATION_JOBS]
+    deferred_list = [label for label in deferred_list if label not in migration_jobs]
     staged: dict[str, object] = {
         "udid": udid,
         "sim_label": sim_label,
@@ -759,7 +753,8 @@ def stage_boot_configurations(
         "boot_profile": boot_profile,
         "self_env": self_env,
         "child_env": child_env,
-        "deferred_jobs": [] if device_unmigrated else deferred_list,
+        "deferred_jobs": deferred_list,
+        "first_frame_job": boot_profile == "full",
         "capture_ui_logs": capture_ui_logs,
     }
     manifest_file = Path(CONTAINER_PREPARED_MOUNT) / "prepared-manifest.json"
@@ -792,7 +787,7 @@ def stage_boot_configurations(
     ]
     fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     stamp = session_dir / ".boot-stage"
-    if _stage_matches(stamp, fingerprint):
+    if _readiness._stage_matches(stamp, fingerprint):
         return staged
     stamp.unlink(missing_ok=True)
 
@@ -844,38 +839,38 @@ def stage_boot_configurations(
         job["StandardErrorPath"] = f"{logs_darwin}/{label}.stderr.log"
         write_plist(jobs_dir / f"{label}.plist", job)
 
-    def write_symlink_job(jobs_dir: Path, label: str) -> None:
-        src = resolve_job_plist(runtime_root, label)
-        dst = jobs_dir / f"{label}.plist"
-        dst.unlink(missing_ok=True)
-        # Preserve Darling root translation.
-        dst.symlink_to(os.path.relpath(src.resolve(), jobs_dir.resolve()))
-
-    def write_ondemand_job(jobs_dir: Path, label: str, *, run_at_load: bool = False) -> None:
-        job = load_job(label, ondemand=True, run_at_load=run_at_load)
-        dst = jobs_dir / f"{label}.plist"
-        dst.unlink(missing_ok=True)
-        write_plist(dst, job)
+    def stage_job(jobs_dir: Path, label: str, *, ondemand: bool = False, run_at_load: bool = False) -> None:
+        # Preserve original program paths and launch policy except for explicitly
+        # on-demand jobs. ChildDefaults supplies full inserts to apps and extensions.
+        extra = poster_extra if label == "com.apple.PosterBoard" else base_extra
+        if capture_ui_logs and label in (*FULL_UI_JOBS, FIRST_FRAME_JOB):
+            write_rewritten_job(jobs_dir, label, extra, ondemand=ondemand, capture=True, run_at_load=run_at_load)
+            return
+        job = load_job(label, ondemand=ondemand, run_at_load=run_at_load)
+        job["EnvironmentVariables"] = {**job.get("EnvironmentVariables", {}), **extra}
+        write_plist(jobs_dir / f"{label}.plist", job)
 
     config_dir = session_dir / "config"
     config_jobs = config_dir / "jobs"
     ui_jobs = session_dir / "ui-config/jobs"
     deferred_jobs = session_dir / "deferred-config/jobs"
 
-    for d in (config_jobs, ui_jobs, deferred_jobs):
+    first_frame_jobs = config_dir / "first-frame/jobs"
+    for d in (config_jobs, ui_jobs, deferred_jobs, first_frame_jobs):
         d.mkdir(parents=True, exist_ok=True)
         for old in d.iterdir():
             old.unlink(missing_ok=True)
 
-    base_bridges = {
-        "XsimXPCShmemSim.dylib",
-        "XsimIOSurfaceHostSim.dylib",
-        "XsimRuntimeHostInitSim.dylib",
-        "XsimSpawnStdioSim.dylib",
-    }
+    def inserts_for(names: Sequence[str]) -> str:
+        return ":".join(path for path in sim_inject_paths if Path(path).name in names)
+
     base_extra = {
         "XSIM_RUNTIME_HOST_INIT": "0",
-        "DYLD_INSERT_LIBRARIES": ":".join(path for path in sim_inject_paths if Path(path).name in base_bridges),
+        "DYLD_INSERT_LIBRARIES": inserts_for(("XsimRuntimeHostInitSim.dylib",)),
+    }
+    poster_extra = {
+        "XSIM_RUNTIME_HOST_INIT": "0",
+        "DYLD_INSERT_LIBRARIES": inserts_for([lib for lib in dylibs if lib != "XsimHIDHostSim.dylib"]),
     }
     if metal_enabled:
         base_extra["XSIM_CA_SOFTWARE_RENDERER"] = "1"
@@ -885,16 +880,16 @@ def stage_boot_configurations(
             config_jobs, label, base_extra, ondemand=ondemand, run_at_load=label in BOOTSTRAP_DEPENDENCIES
         )
 
-    warm_ui_jobs = WARM_FULL_UI_JOBS if not device_unmigrated and boot_profile == "full" else ()
+    eager_ui_jobs = FULL_UI_JOBS if boot_profile == "full" else ()
     base_symlinks = list(CORE_SYMLINK_JOBS)
     if boot_profile == "full":
         base_symlinks.extend(FULL_EAGER_SYMLINK_JOBS)
         for label in FULL_ONDEMAND_EAGER_JOBS:
-            write_ondemand_job(config_jobs, label)
+            stage_job(config_jobs, label, ondemand=True)
         # chronod needs a locale token for its widget cache.
         for label in (*FULL_OPTIONAL_ONDEMAND_JOBS, "com.apple.localizationswitcherd"):
             if (runtime_root / "System/Library/LaunchDaemons" / f"{label}.plist").is_file():
-                write_ondemand_job(config_jobs, label)
+                stage_job(config_jobs, label, ondemand=True)
         sound_daemon = "com.apple.audio.systemsoundserver-simd"
         if (
             audio_bridge_darwin is not None
@@ -909,36 +904,16 @@ def stage_boot_configurations(
                 },
                 ondemand=True,
             )
-    if device_unmigrated:
-        for label in deferred_list:
-            write_ondemand_job(config_jobs, label)
-        print(
-            "[xsim-boot] cold_unmigrated=true: "
-            f"registered {len(deferred_list)} deferred jobs on-demand in initial config",
-            flush=True,
-        )
-    else:
-        for label in deferred_list:
-            if label in DEFERRED_ONDEMAND_JOBS or label in DEFERRED_OPTIONAL_ONDEMAND_JOBS:
-                write_ondemand_job(deferred_jobs, label)
-            else:
-                write_symlink_job(deferred_jobs, label)
+        stage_job(first_frame_jobs, FIRST_FRAME_JOB, ondemand=True)
+    for label in migration_jobs:
+        stage_job(config_jobs, label, ondemand=True)
+    for label in deferred_list:
+        stage_job(deferred_jobs, label, ondemand=label in DEFERRED_ONDEMAND_JOBS + DEFERRED_OPTIONAL_ONDEMAND_JOBS)
     for label in base_symlinks:
-        if label in warm_ui_jobs:
-            write_ondemand_job(ui_jobs, label, run_at_load=True)
+        if label in eager_ui_jobs:
+            stage_job(ui_jobs, label, ondemand=True, run_at_load=True)
         else:
-            write_symlink_job(config_jobs, label)
-    if capture_ui_logs:
-        for label in CAPTURE_LOG_JOBS:
-            for jobs_dir in (config_jobs, ui_jobs, deferred_jobs):
-                existing = jobs_dir / f"{label}.plist"
-                if not (existing.is_symlink() or existing.is_file()):
-                    continue
-                ondemand = not existing.is_symlink()
-                existing.unlink()
-                write_rewritten_job(
-                    jobs_dir, label, {}, ondemand=ondemand, capture=True, run_at_load=label in warm_ui_jobs
-                )
+            stage_job(config_jobs, label)
 
     configd_host_plist = {
         "Label": CONFIGD_HOST_ADAPTER_LABEL,
@@ -952,7 +927,12 @@ def stage_boot_configurations(
     write_plist(config_jobs / f"{CONFIGD_HOST_ADAPTER_LABEL}.plist", configd_host_plist)
 
     for label in UI_JOBS:
+        if label == "com.apple.runningboardd":
+            write_rewritten_job(ui_jobs, label, base_extra)
+            continue
         ui_extra = {"XSIM_RUNTIME_HOST_INIT": "1"}
+        if label == "com.apple.backboardd":
+            ui_extra["DYLD_INSERT_LIBRARIES"] = inserts_for(dylibs)
         if metal_enabled:
             ui_extra["XSIM_CA_SOFTWARE_RENDERER"] = "0" if label == "com.apple.backboardd" else "1"
         if label == "com.apple.SpringBoard" and audio_bridge_darwin is not None:
@@ -964,7 +944,7 @@ def stage_boot_configurations(
             "Self": self_env,
             "Child": child_env,
             "ChildDefaults": child_defaults_env,
-            "Paths": [f"{session_darwin}/config/jobs"],
+            "Paths": [f"{session_darwin}/config/jobs", f"{session_darwin}/ui-config/jobs"],
             "BinaryOrderPreference": binary_order,
             "SimulatorRuntimeRoot": overlay_darwin,
         },
@@ -1015,7 +995,7 @@ def stage_boot_configurations(
 
     for directory in (config_dir, ui_jobs.parent, deferred_jobs.parent):
         _ensure_owned_uid_gid(directory, os.geteuid() or 1000, os.getegid() or 1000)
-    stamp.write_text(fingerprint + ":" + _stage_outputs(session_dir))
+    stamp.write_text(fingerprint + ":" + _readiness._stage_outputs(session_dir))
     return staged
 
 
@@ -1203,6 +1183,7 @@ def _wait_for_home(
     shm: Path,
     profile: str,
     migration: Path | None,
+    on_first_frame: Callable[[], None] | None = None,
 ) -> bool:
     return _readiness._wait_for_home(
         wait,
@@ -1213,6 +1194,7 @@ def _wait_for_home(
         shm,
         profile,
         migration,
+        on_first_frame=on_first_frame,
         sample_ratios=_sample_shm_ratios,
         has_home_ui=_shm_has_home_ui,
         has_full_wallpaper=_shm_has_full_wallpaper,
@@ -1381,7 +1363,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             iosurface_diag=os.environ.get("XSIM_IOSURFACE_DIAG") == "1",
         )
         stage_host_jobs(session_dir / "config/host-jobs", logs_darwin, services)
-        batch_script = build_host_and_parent_batch_script(session_darwin=str(staged["session_darwin"]))
+        batch_script = build_host_and_parent_batch_script(
+            session_darwin=str(staged["session_darwin"]), metal=metal_enabled
+        )
         liblaunch_sim = f"{staged['overlay_darwin']}/usr/lib/system/host/liblaunch_sim.dylib"
         helpers_darwin = "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers"
         sorted_env = [f"{k}={v}" for k, v in sorted(self_env.items())]
@@ -1398,7 +1382,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{staged['overlay_darwin']}/bin/launchctl",
                 "bootstrap",
                 "system",
-                f"{staged['session_darwin']}/{group}-config/jobs",
+                f"{staged['session_darwin']}/{group}/jobs",
                 "--",
                 *sorted_env,
             ]
@@ -1414,14 +1398,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{helpers_darwin}/bootstrap-host-rendezvous",
                 liblaunch_sim,
                 str(staged["sim_label"]),
-                *bootstrap_args("ui", "import"),
                 env_extra=dserver_env,
                 timeout=90,
                 check=False,
             )
             if result.returncode:
                 raise RuntimeError(
-                    f"Darling startup or UI import failed: rc={result.returncode} "
+                    f"Darling startup or host registration failed: rc={result.returncode} "
                     f"stdout={result.stdout!r} stderr={result.stderr!r}"
                 )
 
@@ -1429,7 +1412,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         def check_services() -> dict[str, float]:
             phases["darlingserver_ready_ms"] = phases["load_parent_ms"] = elapsed(t_srv)
-            _sync_dserver_log(prefix, session_dir)
             phases["service_wait_start_ms"] = elapsed()
             timings = wait_for_host_services_ready(logs_dir=logs_dir, services=services)
             phases["host_services_ms"] = elapsed(t_srv)
@@ -1439,8 +1421,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         host_svc_timings = _readiness.launch_and_wait_for_services(logs_dir, launch, check_services)
         imp_ms = elapsed(services_ready_at[0])
         phases["register_and_import_ui_ms"] = imp_ms
-        phases["register_host_ms"] = 0.0
-        phases["import_ui_ms"] = imp_ms
+        phases["register_host_ms"] = imp_ms
+        phases["import_ui_ms"] = 0.0
         phases["total_in_container_launch_ms"] = elapsed()
 
         phases_file = session_dir / "boot-phases.json"
@@ -1471,7 +1453,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         write_boot_phases()
 
         print("XSIM_BOOT_DISPATCHED", json.dumps(phases), flush=True)
-        with _install_stop_handlers() as wait:
+        _sync_dserver_log(prefix, session_dir)
+        with _install_stop_handlers() as wait, concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker:
+            first_frame: concurrent.futures.Future[int] | None = None
+
+            def start_widgets() -> None:
+                nonlocal first_frame
+                if staged.get("first_frame_job") and first_frame is None:
+                    first_frame = worker.submit(_run_deferred, prefix, bootstrap_args("config/first-frame", "chronod"))
+
             if _wait_for_home(
                 wait,
                 phases,
@@ -1481,17 +1471,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 socket_dir / "frames.shm",
                 args.boot_profile,
                 migration_plist if device_unmigrated else None,
+                start_widgets,
             ):
+                if first_frame is not None:
+                    phases["chronod_rc"] = first_frame.result()
+                    write_boot_phases()
                 if guest_ksm is not None:
                     guest_ksm.update(_readiness.sample_guest_ksm_inheritance())
                     write_boot_phases()
                 if staged["deferred_jobs"]:
                     t_def = time.monotonic()
-                    phases["deferred_rc"] = _run_deferred(prefix, bootstrap_args("deferred", "deferred"))
+                    phases["deferred_rc"] = _run_deferred(prefix, bootstrap_args("deferred-config", "deferred"))
                     phases["deferred_jobs_ms"] = elapsed(t_def)
                     phases["deferred_done_ms"] = elapsed()
                     write_boot_phases()
-                # A cold boot has no deferred group. Publish its load markers too.
                 _sync_dserver_log(prefix, session_dir)
                 while not wait(MAX_POLL_TIMEOUT_S):
                     pass

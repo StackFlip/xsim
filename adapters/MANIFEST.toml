@@ -5,7 +5,7 @@ milestone = "v1-dev"
 [[files]]
 path = "display/a11y_host_sim.c"
 group = "display"
-sha256 = "101fc18ed2d1229c89b25b38dad179847bf0d993b8d314f64d8f8930146e5474"
+sha256 = "713c7a4f91c963fa867b3831f4725b613f2f19e32c0117ad0593a6033e4df357"
 
 [[files]]
 path = "display/apple_image.h"
@@ -36,6 +36,11 @@ sha256 = "52375ae00bb809c4d65404398db9265712f9af13814b64ded02509607b4e3b0a"
 path = "display/bootstrap_legacy.h"
 group = "display"
 sha256 = "bdf61630bc39fbf89578a0588a04f83cf6fd051cc6c2d78df1c0f1886001156c"
+
+[[files]]
+path = "display/bootstrap_retry.h"
+group = "display"
+sha256 = "00effd1500543db86051881e3ecaac5f847111d1ba030a2ae6e4f667e47a5e42"
 
 [[files]]
 path = "display/bootstrap_managed_launch.c"
@@ -135,7 +140,7 @@ sha256 = "60bb9006317703b995eeec11f3aa4ee87561489ad182e55ab0953089bec2df49"
 [[files]]
 path = "display/metal_host_compat.c"
 group = "display"
-sha256 = "d377b3e90eae0e002190954612ba502f6decfc7b0787fdeaafcbdedea9249b85"
+sha256 = "a25e3dc62968f35878fb0e1b4464e2ee9f56169dc919b03758a23dd5bb389477"
 
 [[files]]
 path = "display/metal_host_compat.h"
@@ -155,7 +160,7 @@ sha256 = "d1f799584ec33603a740824aa4988537e101b2f3811eabf8ebde52b9be34d513"
 [[files]]
 path = "display/net_proxy_sim.c"
 group = "display"
-sha256 = "f7afae5816e278442db379dfa7d6edff99adfcebbc37b88408cc5e58b8e7bab3"
+sha256 = "63a043f6e8f064eafe6918a0439e405ed82da6633d6b319ad00c82f938454a0d"
 
 [[files]]
 path = "display/protocol.h"
@@ -165,7 +170,7 @@ sha256 = "99e0f07d672b2cf7ff27067eaf3c709ed5843598babdc1b10290ee857660f5ed"
 [[files]]
 path = "display/runtime_host_init.c"
 group = "display"
-sha256 = "8bdf1a3f1fc321762ee75c2942450a9c01deac95577181ed6801afe297013936"
+sha256 = "4f64c3014be5838cf7e2828c1e09b0f515e1a22492fd874aa50d9289ca698bbc"
 
 [[files]]
 path = "display/sfb_fence_compat.c"
@@ -215,7 +220,7 @@ sha256 = "da7ce773200f99fb62ecb6899160d25f2dbac1c9a9d83f17fa521a9e7f1c6808"
 [[files]]
 path = "kernel/bootstrap_host_rendezvous.c"
 group = "kernel"
-sha256 = "933b713d7d45d3c73ccb156fa27a590495c7d6c126f8cbdab5d4b5a0e8bd1775"
+sha256 = "1efe4237dec9fb3f0e5797ec29df0a3683941251842dacf397fd6beb3d4beaed"
 
 [[files]]
 path = "kernel/bootstrap_numeric_exec.c"
@@ -285,7 +290,7 @@ sha256 = "ed41f053a7970c2156788b3eb30bd18a4b8e970dc45c8d15af2746cc72b055ce"
 [[files]]
 path = "kernel/sim_kernel_init.c"
 group = "kernel"
-sha256 = "9d20f38bc80bfb1067a8aea5bc82e33c0053c9fe9ab29b566f48b2765c005f15"
+sha256 = "5bd24cef4a9c4a65bbe77c2875cd1ac267dca877e582c144b4028ea1bc687ec5"
 
 [[files]]
 path = "kernel/xpc_shmem.c"

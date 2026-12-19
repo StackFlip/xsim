@@ -397,7 +397,7 @@ void* __bsd_syscall_table[600] = {
         )
         self.assertEqual(
             in_container_boot.DEFERRED_ONDEMAND_JOBS,
-            ("com.apple.geod", "com.apple.chronod", "com.apple.locationd", "com.apple.navd", "com.apple.sleepd"),
+            ("com.apple.geod", "com.apple.locationd", "com.apple.navd", "com.apple.sleepd"),
         )
         self.assertEqual(
             in_container_boot.FULL_OPTIONAL_ONDEMAND_JOBS,
@@ -409,7 +409,8 @@ void* __bsd_syscall_table[600] = {
             in_container_boot.FULL_EAGER_SYMLINK_JOBS
             + in_container_boot.FULL_ONDEMAND_EAGER_JOBS
             + in_container_boot.FULL_DEFERRED_SYMLINK_JOBS
-            + in_container_boot.DEFERRED_ONDEMAND_JOBS,
+            + in_container_boot.DEFERRED_ONDEMAND_JOBS
+            + (in_container_boot.FIRST_FRAME_JOB,),
             expected_full_only,
         )
         self.assertIn("var/db/lsd", in_container_boot.DEVICE_DATA_DIRS)

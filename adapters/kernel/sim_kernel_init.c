@@ -16,6 +16,9 @@
 #define XSIM_LINUX_SYS_MPROTECT 10L
 #define XSIM_LINUX_SYS_MUNMAP 11L
 #define XSIM_LINUX_SYS_BRK 12L
+#define XSIM_LINUX_SYS_SETPRIORITY 141L
+#define XSIM_LINUX_SYS_IOPRIO_SET 251L
+#define XSIM_LINUX_SYS_READLINKAT 267L
 #define XSIM_LINUX_SYS_PRCTL 157L
 #define XSIM_LINUX_SYS_EXIT_GROUP 231L
 #define XSIM_LINUX_SYS_OPENAT 257L
@@ -25,6 +28,9 @@
 #define XSIM_LINUX_SYS_READ 63L
 #define XSIM_LINUX_SYS_WRITE 64L
 #define XSIM_LINUX_SYS_EXIT_GROUP 94L
+#define XSIM_LINUX_SYS_SETPRIORITY 140L
+#define XSIM_LINUX_SYS_IOPRIO_SET 30L
+#define XSIM_LINUX_SYS_READLINKAT 78L
 #define XSIM_LINUX_SYS_PRCTL 167L
 #define XSIM_LINUX_SYS_BRK 214L
 #define XSIM_LINUX_SYS_MUNMAP 215L
@@ -291,7 +297,47 @@ static const char *xsim_extract_cmd_str(const char *const apple[])
             }
         }
     }
-    return "/usr/libexec/xsim-sim";
+    /* The guest executable_path precedes the loader's Linux executable.
+     * Older loaders supply the path directly as apple[0]. */
+    if (apple && apple[0] && apple[0][0] == '/') return apple[0];
+    return NULL;
+}
+
+static void xsim_background_priority(const char *const envp[], const char *path)
+{
+    static const char key[] = "XSIM_BG_NICE_PROGS=";
+    const char *list = NULL;
+    for (size_t i = 0; envp && envp[i]; ++i) {
+        if (xsim_starts_with(envp[i], key)) {
+            list = envp[i] + sizeof(key) - 1;
+            break;
+        }
+    }
+    if (!list || !*list) return;
+    char exe[4096];
+    if (!path) {
+        long n = __linux_syscall(XSIM_LINUX_SYS_READLINKAT, XSIM_AT_FDCWD,
+            (long)"/proc/self/exe", (long)exe, sizeof(exe), 0, 0);
+        if (n <= 0 || (size_t)n >= sizeof(exe)) return;
+        exe[n] = 0;
+        path = exe;
+    }
+    const char *name = path;
+    for (; *path; ++path) if (*path == '/') name = path + 1;
+    if (!*name) return;
+    size_t len = xsim_str_len(name);
+    while (*list) {
+        const char *end = list;
+        while (*end && *end != ',') ++end;
+        if ((size_t)(end - list) == len && xsim_starts_with(list, name)) {
+            /* Before worker threads inherit base_nice. Both hints are best effort. */
+            (void)__linux_syscall(XSIM_LINUX_SYS_SETPRIORITY, 0 /* PRIO_PROCESS */, 0, 10, 0, 0, 0);
+            (void)__linux_syscall(XSIM_LINUX_SYS_IOPRIO_SET, 1 /* WHO_PROCESS */, 0,
+                                  (2L /* CLASS_BE */ << 13) | 7, 0, 0, 0);
+            return;
+        }
+        list = *end ? end + 1 : end;
+    }
 }
 
 static int xsim_apply_proc_mm_map(
@@ -369,6 +415,7 @@ static void xsim_repair_proc_env_if_needed(const char *const envp[], const char 
     }
 
     const char *cmd_str = xsim_extract_cmd_str(apple);
+    if (!cmd_str) cmd_str = "/usr/libexec/xsim-sim";
     size_t cmd_bytes = chk.cmdline_ok ? 0U : (xsim_str_len(cmd_str) + 1U);
     size_t map_size = (cmd_bytes + env_bytes + 4095U) & ~(size_t)4095U;
     long mrc = __linux_syscall(
@@ -409,6 +456,7 @@ void __init_libsystem_sim_kernel(const void *functions, const char *const envp[]
         (void)__linux_syscall(XSIM_LINUX_SYS_EXIT_GROUP, 1, 0, 0, 0, 0, 0);
         __builtin_trap();
     }
+    xsim_background_priority(envp, xsim_extract_cmd_str(apple));
     xsim_seal_shared_cache_gaps();
     xsim_repair_proc_env_if_needed(envp, apple);
 }

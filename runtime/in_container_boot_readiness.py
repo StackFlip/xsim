@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import hashlib
 import os
 import plistlib
 import select
@@ -11,6 +12,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -256,6 +258,7 @@ def _wait_for_home(
     profile: str,
     migration: Path | None,
     *,
+    on_first_frame: Callable[[], None] | None = None,
     sample_ratios: Sampler | None = None,
     has_home_ui: Callable[[Path, ShmCache, Sampler], bool] = _shm_has_home_ui,
     has_full_wallpaper: Callable[[Path, ShmCache, Sampler], bool] = _shm_has_full_wallpaper,
@@ -270,6 +273,8 @@ def _wait_for_home(
     if marker.is_file():
         if sample_ratios(shm, None) is not None:
             mark_phase("first_frame_ms")
+        if on_first_frame:
+            on_first_frame()
         mark_phase("home_ui_seen_ms")
         mark_phase("home_ready_ms")
         return not wait(0)
@@ -278,8 +283,15 @@ def _wait_for_home(
     diag_s = HOME_WAIT_DIAG_COLD_S if migration is not None else HOME_WAIT_DIAG_S
     deadline = time.monotonic() + diag_s
     delay = 0.0
+    next_sample = 0.0
+    widgets_started = False
     while not wait(delay):
+        migration_ready = migration is None or os.path.exists(migration)
         delay = 0.01
+        if not migration_ready and "first_frame_ms" in phases:
+            delay = 0.2
+            if time.monotonic() < next_sample:
+                continue
         exists = marker.is_file()
         # Use the same ring sequence for all decisions in this poll. Once wallpaper
         # is visible, only the marker and migration deadline remain relevant.
@@ -291,6 +303,12 @@ def _wait_for_home(
         if "first_frame_ms" not in phases and ratios is not None:
             mark_phase("first_frame_ms")
         now = time.monotonic()
+        if not migration_ready and "first_frame_ms" in phases:
+            delay = 0.2
+            next_sample = now + 0.5
+        if not widgets_started and on_first_frame and (ratios is not None or exists):
+            on_first_frame()
+            widgets_started = True
         if home is None:
             if exists or has_home_ui(shm, cache, current_frame):
                 home = now
@@ -313,7 +331,7 @@ def _wait_for_home(
             home_seen_at=home,
             wallpaper_seen_at=wallpaper,
             now_mono=now,
-            migration_ready=migration is None or migration.is_file(),
+            migration_ready=migration_ready,
             settle_delay=COLD_WALLPAPER_SETTLE_DELAY_S if migration is not None else DEFERRED_WALLPAPER_SETTLE_DELAY_S,
         ):
             if not exists:
@@ -438,24 +456,17 @@ def stage_host_jobs(jobs: Path, logs_darwin: str, services: Sequence[HostService
         path.unlink()
 
 
-def build_host_and_parent_batch_script(*, session_darwin: str) -> str:
+def build_host_and_parent_batch_script(*, session_darwin: str, metal: bool = False) -> str:
     config = shlex.quote(f"{session_darwin}/config")
     logs = shlex.quote(f"{session_darwin}/logs")
-    # Registration can run during service startup. Import waits for the supervisor to
-    # verify every registration marker (including Metal when enabled).
+    require_metal = "XSIM_REQUIRE_METAL=1 " if metal else ""
     return f"""set -e
 /Volumes/SystemRoot/usr/local/libexec/xsim/display/launchctl-context load {config}/host-jobs &
 host=$!
 /bin/launchctl load {config}/parent-job.plist
 wait "$host"
 : > {logs}/jobs-loaded
-XSIM_BOOTSTRAP_REGISTRAR_EUID=1000 "$1" register-parent "$2" "$3"
-shift 3
-while [ ! -f {logs}/services-ready ]; do
-    [ ! -f {logs}/services-failed ] || exit 1
-    /bin/sleep 0.01
-done
-exec /usr/bin/env -i XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO=1 "$@"
+{require_metal}XSIM_BOOTSTRAP_REGISTRAR_EUID=1000 "$1" register-parent "$2" "$3"
 """
 
 
@@ -487,7 +498,7 @@ def wait_for_host_services_ready(
 def launch_and_wait_for_services(
     logs_dir: Path, launch: Callable[[], None], check_services: Callable[[], dict[str, float]]
 ) -> dict[str, float]:
-    """Keep the single shell alive until the Python supervisor confirms host registration."""
+    """Check service logs concurrently with parent registration, including SFB failure markers."""
     loaded = logs_dir / "jobs-loaded"
     ready = logs_dir / "services-ready"
     failed = logs_dir / "services-failed"
@@ -555,3 +566,31 @@ def _stop_mdns(proc: subprocess.Popen[bytes] | None) -> None:
         proc.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=0.2)
+
+
+def _stage_outputs(session: Path) -> str:
+    # Include the complete job inventory so missing, added or replaced jobs invalidate the stamp.
+    paths = [
+        session / "spawn-env.json",
+        session / "config/parent-job.plist",
+        session / "config/launchd_bootstrap.plist",
+    ]
+    for name in ("config", "ui-config", "config/first-frame", "deferred-config"):
+        jobs = session / name / "jobs"
+        paths.extend(sorted(jobs.iterdir()))
+    digest = hashlib.sha256()
+    for path in paths:
+        # Runtime mounts can get new inode numbers across boots. Fingerprint the
+        # staged link itself, and still reject it if its target has disappeared.
+        info = path.lstat()
+        if not (stat.S_ISREG(info.st_mode) or (stat.S_ISLNK(info.st_mode) and path.is_file())):
+            raise ValueError(f"Invalid staged file: {path}")
+        digest.update(str((path, info.st_ino, info.st_size, info.st_ctime_ns)).encode())
+    return digest.hexdigest()
+
+
+def _stage_matches(stamp: Path, fingerprint: str) -> bool:
+    try:
+        return stamp.read_text() == fingerprint + ":" + _stage_outputs(stamp.parent)
+    except (OSError, ValueError):
+        return False

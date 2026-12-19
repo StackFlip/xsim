@@ -26,7 +26,8 @@ static const char *names[] = {
     "com.apple.CoreSimulator.host.bootstrap_port",
     "com.apple.IOSurface.Remote",
     "com.apple.CoreSimulator.SimFramebufferServer",
-    "IndigoHIDRegistrationPort"
+    "IndigoHIDRegistrationPort",
+    "com.apple.metal.simulator"
 };
 struct registrar_identity {
     uint32_t pid, ppid, pgid, status;
@@ -81,9 +82,11 @@ int main(int argc, char **argv)
          before.uid != expected_start ||
          before.suid != expected_start)) return 77;
     alarm(120);
+    /* Metal is checked only when staged and is never exported into the child namespace. */
+    unsigned service_count = getenv("XSIM_REQUIRE_METAL") ? 5u : 4u;
     int failed = 0, registered[4] = {0};
     int changed_euid = 0;
-    uint32_t parent = 0, ports[4] = {0};
+    uint32_t parent = 0, ports[5] = {0};
     void *host = 0, *original = 0;
     int (*reg)(const char *, const char *, uint32_t) = 0;
     int (*find)(const char *, const char *, uint32_t *) = 0;
@@ -109,7 +112,7 @@ int main(int argc, char **argv)
     error = context(parent, 0, &ports[0]);
     result("real_managed_host_context", names[0], error, ports[0]);
     if (error || !ports[0]) { failed = 1; goto cleanup; }
-    for (unsigned i = 1; i < 4; ++i) {
+    for (unsigned i = 1; i < service_count; ++i) {
         unsigned long long waited_us = 0;
         unsigned delay_us = 2000U;
         for (;;) {
@@ -118,14 +121,14 @@ int main(int argc, char **argv)
             if (error != 1102 || waited_us >= 60000000ULL) break;
             if (usleep(delay_us)) { failed = 1; goto cleanup; }
             waited_us += delay_us;
-            if (delay_us < 100000U) {
+            if (delay_us < 5000U) {
                 delay_us *= 2U;
-                if (delay_us > 100000U) delay_us = 100000U;
+                if (delay_us > 5000U) delay_us = 5000U;
             }
         }
         if (error || !ports[i]) { failed = 1; goto cleanup; }
     }
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < service_count; ++i) {
         uint32_t type = 0;
         error = mach_port_type(mach_task_self_, ports[i], &type);
         result("actual_right_type", names[i], error, type);
@@ -195,7 +198,7 @@ cleanup:
                error, *__error(), getuid(), geteuid());
         if (error || !verify_identity(0, &before)) failed = 1;
     }
-    for (unsigned i = 0; i < 4; ++i) if (ports[i]) {
+    for (unsigned i = 0; i < service_count; ++i) if (ports[i]) {
         error = mach_port_deallocate(mach_task_self_, ports[i]);
         result("local_right_cleanup", names[i], error, ports[i]);
         if (error) failed = 1;

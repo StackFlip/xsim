@@ -65,6 +65,43 @@ class HomeWaitTests(unittest.TestCase):
                 self.assertNotIn("home_wait_timeout_ms", writes[-1])
                 self.assertEqual(stderr, "")
 
+    def test_first_frame_once_and_slow_migration_sampling(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            migration = root / "migration"
+            delays: list[float] = []
+            samples: list[int] = []
+            first: list[int] = []
+            phases: dict[str, float] = {}
+
+            def wait(delay: float) -> bool:
+                delays.append(delay)
+                if len(delays) == 6:
+                    migration.touch()
+                return len(delays) > 7
+
+            def sample(*_args: object) -> tuple[int, int, int]:
+                samples.append(len(delays))
+                return (1, 1, 32)
+
+            with patch.object(readiness.time, "monotonic", lambda: sum(delays)):
+                readiness._wait_for_home(
+                    wait,
+                    phases,
+                    lambda: None,
+                    0,
+                    root / "home",
+                    root / "shm",
+                    "full",
+                    migration,
+                    sample_ratios=sample,
+                    has_home_ui=lambda *_: False,
+                    on_first_frame=lambda: first.append(len(delays)),
+                )
+            self.assertEqual(first, [1])
+            self.assertEqual(samples, [1, 4, 6, 7])
+            self.assertEqual(delays, [0, *([0.2] * 5), 0.01, 0.01])
+
     def test_wallpaper_settle_depends_on_boot_migration_state(self) -> None:
         for cold, seconds in ((False, 0.05), (True, 0.25)):
             with self.subTest(cold=cold):
@@ -107,7 +144,7 @@ class HomeWaitTests(unittest.TestCase):
 
 
 class HostLaunchTests(unittest.TestCase):
-    def test_service_gate_blocks_import_on_failure_and_ignores_stale_markers(self) -> None:
+    def test_registration_without_import_and_stale_markers(self) -> None:
         for fail in (False, True):
             with self.subTest(fail=fail), TemporaryDirectory() as tmp:
                 self.run_batch(Path(tmp), fail)
@@ -134,7 +171,7 @@ class HostLaunchTests(unittest.TestCase):
                 timeout=5,
                 check=False,
             )
-            self.assertEqual(result.returncode, int(fail))
+            self.assertEqual(result.returncode, 0)
 
         def check_services() -> dict[str, float]:
             self.assertTrue((logs / "jobs-loaded").exists())
@@ -151,7 +188,13 @@ class HostLaunchTests(unittest.TestCase):
             timings = readiness.launch_and_wait_for_services(logs, launch, check_services)
             self.assertEqual(timings, {"metal-sim-server": 3.0})
         self.assertTrue(registered.is_file())
-        self.assertEqual(imported.is_file(), not fail)
+        self.assertFalse(imported.is_file())
+
+    def test_metal_readiness_only_when_staged(self) -> None:
+        for metal in (True, False):
+            script = readiness.build_host_and_parent_batch_script(session_darwin="/session", metal=metal)
+            self.assertEqual("XSIM_REQUIRE_METAL=1" in script, metal)
+            self.assertNotIn("ui-config", script)
 
     def test_stage_host_jobs_sets_keepalive_and_0755_dir(self) -> None:
         import plistlib

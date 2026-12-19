@@ -3,6 +3,7 @@
  * is permitted. Existing adapters retain actual parent send references. */
 #include "apple_image.h"
 #include "bootstrap_legacy.h"
+#include "bootstrap_retry.h"
 
 extern uint32_t mach_task_self_;
 extern int task_get_special_port(uint32_t, int, uint32_t *);
@@ -153,7 +154,7 @@ int xsim_runtime_host_initialize(void)
     result = task_get_special_port(mach_task_self_, 4, &child);
     if (result || !child) { if (!result) result = 15; goto done; }
     phase = "original_parent_endpoint_lookup";
-    result = original_lookup(child, "com.apple.CoreSimulator.host.bootstrap_port", &parent);
+    result = xsim_retry_lookup(original_lookup, child, "com.apple.CoreSimulator.host.bootstrap_port", &parent);
     printf("Runtime host initializer original endpoint lookup: pid=%d uid=%u euid=%u child=%u result=%d parent=%u UUID=5c74d94fa65c39d3823c1f19b994db3d\n",
            getpid(), getuid(), geteuid(), child, result, parent); fflush(0);
     if (result || !parent) { if (!result) result = 15; goto done; }
@@ -193,7 +194,7 @@ int xsim_runtime_host_initialize(void)
     result = 45; goto done;
 #endif
     phase = "actual_sfb_host_lookup";
-    result = xsim_bootstrap_legacy_lookup(parent, "com.apple.CoreSimulator.SimFramebufferServer", &server);
+    result = xsim_retry_lookup(xsim_bootstrap_legacy_lookup, parent, "com.apple.CoreSimulator.SimFramebufferServer", &server);
     if (result || !server) { if (!result) result = 15; goto done; }
     result = mach_port_type(mach_task_self_, server, &type);
     if (result || !(type & 0x10000)) { if (!result) result = 17; goto done; }
