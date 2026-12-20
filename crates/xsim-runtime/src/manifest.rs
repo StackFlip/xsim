@@ -347,6 +347,9 @@ fn check_no_incomplete_runtime_subdirs(dir: &Path, depth: u8) -> Result<(), Stri
     for entry_res in entries {
         let entry =
             entry_res.map_err(|e| format!("read_dir `{}` entry failed: {e}", dir.display()))?;
+        if depth == 0 && entry.file_name() == "lost+found" {
+            continue;
+        }
         let path = entry.path();
         if !path.is_dir() || has_manifest_entry(&path) {
             continue;
@@ -392,6 +395,10 @@ fn collect_prepared_manifest_dirs(runtimes_dir: &Path) -> Result<Vec<PathBuf>, S
     for entry_res in entries {
         let entry = entry_res
             .map_err(|e| format!("read_dir `{}` entry failed: {e}", runtimes_dir.display()))?;
+        // An ext4 mount root can contain a root-only recovery directory.
+        if entry.file_name() == "lost+found" {
+            continue;
+        }
         // Active or interrupted imports are invisible until the final rename.
         if entry
             .file_name()
@@ -1998,6 +2005,37 @@ mod tests {
             },
             bridges: None,
         }
+    }
+
+    #[test]
+    fn ext4_recovery_directory_is_skipped_only_at_mount_root() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(format!("/tmp/xsim-ext4-{}", std::process::id()));
+        let runtime = root.join("ios/26.5");
+        fs::create_dir_all(&runtime)?;
+        fs::write(
+            runtime.join("prepared-manifest.json"),
+            serde_json::to_vec(&sample_manifest())?,
+        )?;
+        let recovery = root.join("lost+found");
+        fs::create_dir_all(recovery.join("RuntimeRoot"))?;
+        fs::write(recovery.join("prepared-manifest.json"), "invalid")?;
+        fs::set_permissions(&recovery, fs::Permissions::from_mode(0o000))?;
+        let found = discover_prepared_runtimes(&root);
+        let complete = ensure_runtimes_dir_complete_for_pruning(&root);
+        fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700))?;
+        let readable = discover_prepared_runtimes(&root);
+        fs::rename(&recovery, root.join("ios/lost+found"))?;
+        let broken = discover_prepared_runtimes(&root);
+        fs::remove_file(root.join("ios/lost+found/prepared-manifest.json"))?;
+        let incomplete = ensure_runtimes_dir_complete_for_pruning(&root);
+        fs::remove_dir_all(root)?;
+        assert_eq!(found.map(|items| items.len()), Ok(1));
+        assert_eq!(complete, Ok(()));
+        assert_eq!(readable.map(|items| items.len()), Ok(1));
+        assert!(broken.is_err());
+        assert!(incomplete.is_err());
+        Ok(())
     }
 
     #[test]
