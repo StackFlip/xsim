@@ -25,6 +25,9 @@ const ACCESSIBILITY_START_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCESSIBILITY_START_POLL: Duration = Duration::from_millis(100);
 /// How long a client should wait for one snapshot, including the first after boot.
 pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Cold guests connect before loading Foundation. Allow time for the initial
+/// hello even when paging in the runtime takes longer than a snapshot.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CLIENTS: usize = 256;
 const TEXT_FIELD_TRAIT: u64 = 1 << 18;
@@ -255,7 +258,7 @@ impl A11yHub {
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
-            if stream.set_read_timeout(Some(CAPTURE_TIMEOUT)).is_err() {
+            if stream.set_read_timeout(Some(HELLO_TIMEOUT)).is_err() {
                 continue;
             }
             let client = Arc::new(Client {

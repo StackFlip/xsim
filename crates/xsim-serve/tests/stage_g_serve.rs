@@ -790,6 +790,50 @@ fn guest_nodes(pid: u32) -> serde_json::Value {
 }
 
 #[test]
+fn accessibility_cold_start_can_outlast_a_snapshot() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("ax-cold-start")?;
+    let path = root.join("a11y.sock");
+    let mut cfg = base_cfg(&root, false);
+    cfg.a11y_socket = Some(path.clone());
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
+    let mut board = UnixStream::connect(&path)?;
+    // The adapter connects before loading Foundation and constructing its hello.
+    thread::sleep(Duration::from_secs(3));
+    wait_for_guests(addr, 0)?;
+    let hello = serde_json::json!({
+        "op":"hello","pid":63,"process":"SpringBoard","kind":"springboard"
+    });
+    writeln!(board, "{hello}")?;
+    wait_for_guests(addr, 1)?;
+    drop(board);
+    wait_for_guests(addr, 0)?;
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn accessibility_rejects_invalid_hello_and_closes_pending_clients() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("ax-invalid-hello")?;
+    let path = root.join("a11y.sock");
+    let mut cfg = base_cfg(&root, false);
+    cfg.a11y_socket = Some(path.clone());
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
+    let mut pending = UnixStream::connect(&path)?;
+    pending.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut invalid = guest_connection(&path, 0, "springboard")?;
+    assert_eq!(invalid.read(&mut [0])?, 0);
+    wait_for_guests(addr, 0)?;
+    assert_eq!(http_req(addr, "GET", "/ax", &[], &[])?.0, 503);
+    handle.shutdown();
+    assert_eq!(pending.read(&mut [0])?, 0);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn accessibility_foreground_composition_and_alias() -> Result<(), Box<dyn Error>> {
     let root = temp_dir("ax")?;
     let path = root.join("a11y.sock");
