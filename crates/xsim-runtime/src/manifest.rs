@@ -471,14 +471,28 @@ impl ContainerUidGid {
         Self { uid: 0, gid: 0 }
     }
 
-    /// Resolve the current host user UID/GID, substituting `1000:1000` if running as `0:0`.
+    /// Select a non-root Docker identity from the caller's UID and group memberships.
     #[must_use]
     pub fn from_host_non_root() -> Self {
         let uid = rustix::process::getuid().as_raw();
         let gid = rustix::process::getgid().as_raw();
+        let groups = rustix::process::getgroups();
         Self {
             uid: if uid == 0 { DEFAULT_CONTAINER_UID } else { uid },
             gid: if gid == 0 { DEFAULT_CONTAINER_GID } else { gid },
+        }
+        .docker_identity(groups.iter().flatten().map(|group| group.as_raw()))
+    }
+
+    // bootstrap-numeric-exec accepts 1000:1000 for non-root launches. Some installers
+    // assign that group to autologin. Only select it for an existing member.
+    fn docker_identity(self, groups: impl IntoIterator<Item = u32>) -> Self {
+        if self.uid == DEFAULT_CONTAINER_UID
+            && groups.into_iter().any(|gid| gid == DEFAULT_CONTAINER_GID)
+        {
+            Self::default()
+        } else {
+            self
         }
     }
 
@@ -573,7 +587,7 @@ pub struct ContainerIsolationProfile {
 impl ContainerIsolationProfile {
     /// Construct ADR-0002-aligned defaults for `Podman` (`--userns=keep-id` + rootless container
     /// bootstrap `0:0` mapped to host subuid while `1000:1000` device data maps to the host user)
-    /// or `Docker` (strict non-root host UID/GID).
+    /// or `Docker` (non-root host UID and an authorized host group).
     #[must_use]
     pub fn for_engine(engine: ContainerEngine) -> Self {
         match engine {
@@ -2231,6 +2245,22 @@ mod tests {
                 .any(|w| w == ["--memory", &format!("{memory}b")])
         );
         assert!(!argv.iter().any(|a| a == "seccomp=unconfined"));
+    }
+
+    #[test]
+    fn docker_bootstrap_group_requires_host_membership() {
+        let host = ContainerUidGid {
+            uid: 1000,
+            gid: 1001,
+        };
+        assert_eq!(host.docker_identity([27, 1000]), ContainerUidGid::default());
+        assert_eq!(host.docker_identity([27, 1002]), host);
+        assert_eq!(host.docker_identity([]), host);
+        let other = ContainerUidGid {
+            uid: 1002,
+            gid: 1001,
+        };
+        assert_eq!(other.docker_identity([1000]), other);
     }
 
     #[test]
