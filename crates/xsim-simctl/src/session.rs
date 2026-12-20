@@ -1398,15 +1398,35 @@ fn run_with_image_retry(
     Ok(first)
 }
 
+fn startup_budget_secs(env: &BTreeMap<String, String>) -> Option<u64> {
+    env.get("XSIM_BOOT_TIMEOUT_SECS")
+        .or_else(|| env.get("XSIM_BOOTSTATUS_TIMEOUT_SECS"))
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|&seconds| seconds > 0)
+}
+
 // Rootless Podman may need to remap every image layer on the first keep-id run.
 fn container_run_timeout(prog: &str, env: &BTreeMap<String, String>) -> Duration {
-    const DEFAULT_SECS: u64 = 60;
-    let seconds = env
-        .get("XSIM_BOOT_TIMEOUT_SECS")
-        .filter(|_| prog == "podman")
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_SECS);
-    Duration::from_secs(seconds.max(DEFAULT_SECS))
+    const DOCKER_SECS: u64 = 60;
+    const PODMAN_MIN_SECS: u64 = 180;
+    if prog != "podman" {
+        return Duration::from_secs(DOCKER_SECS);
+    }
+    Duration::from_secs(
+        startup_budget_secs(env)
+            .unwrap_or_default()
+            .max(PODMAN_MIN_SECS),
+    )
+}
+
+fn gpud_start_timeout(env: &BTreeMap<String, String>) -> Duration {
+    const MIN_SECS: u64 = 45;
+    const MAX_SECS: u64 = 300;
+    Duration::from_secs(
+        startup_budget_secs(env)
+            .unwrap_or_default()
+            .clamp(MIN_SECS, MAX_SECS),
+    )
 }
 
 // Use the engine-written ID for failed runs. A name conflict alone never
@@ -2238,7 +2258,12 @@ fn spawn_shared_gpud_process(
         GpudMode::Shared,
         env_vars,
     )?;
-    let pid = ready_gpud_pid(child, &control_sock, &log_path)?;
+    let pid = ready_gpud_pid(
+        child,
+        &control_sock,
+        &log_path,
+        gpud_start_timeout(env_vars),
+    )?;
     let start_ticks = read_proc_start_ticks(pid).unwrap_or(0);
     let vulkan_device_uuid = requested_uuid
         .map(str::to_owned)
@@ -2327,10 +2352,14 @@ fn configure_gpud_env(
     }
 }
 
-fn ready_gpud_pid(mut child: Child, socket: &Path, log: &Path) -> Result<u32, String> {
-    const START_TIMEOUT: Duration = Duration::from_secs(15);
+fn ready_gpud_pid(
+    mut child: Child,
+    socket: &Path,
+    log: &Path,
+    timeout: Duration,
+) -> Result<u32, String> {
     let pid = child.id();
-    if let Err(err) = wait_for_gpud_ready(&mut child, socket, log, START_TIMEOUT) {
+    if let Err(err) = wait_for_gpud_ready(&mut child, socket, log, timeout) {
         drop(child.kill());
         drop(child.wait());
         return Err(err);
@@ -2687,7 +2716,12 @@ fn start_gpud_daemon(
     let supervisor = FleetSupervisor::new(&paths.state_dir, *policy);
     let mode = dedicated_gpud_mode(&supervisor, backend, env_vars)?;
     let child = spawn_gpud_child(&gpud_bin, &args, &gpud_log, backend, mode, env_vars)?;
-    let pid = ready_gpud_pid(child, &gpud_sock, &gpud_log_path)?;
+    let pid = ready_gpud_pid(
+        child,
+        &gpud_sock,
+        &gpud_log_path,
+        gpud_start_timeout(env_vars),
+    )?;
     let vulkan_uuid = requested_uuid.or_else(|| parse_gpud_ready_uuid(&gpud_log_path));
     Ok(GpudLaunchOutcome {
         dedicated_pid: Some(pid),
@@ -4688,26 +4722,35 @@ mod tests {
     }
 
     #[test]
-    fn explicit_boot_budget_covers_cold_podman_user_mapping() {
-        let mut env = BTreeMap::new();
-        assert_eq!(
-            container_run_timeout("podman", &env),
-            Duration::from_secs(60)
-        );
-        env.insert("XSIM_BOOT_TIMEOUT_SECS".into(), "600".into());
-        assert_eq!(
-            container_run_timeout("podman", &env),
-            Duration::from_secs(600)
-        );
-        assert_eq!(
-            container_run_timeout("docker", &env),
-            Duration::from_secs(60)
-        );
-        env.insert("XSIM_BOOT_TIMEOUT_SECS".into(), "0".into());
-        assert_eq!(
-            container_run_timeout("podman", &env),
-            Duration::from_secs(60)
-        );
+    fn cold_start_budgets_respect_boot_precedence_and_bounds() {
+        for (boot, status, podman, gpud) in [
+            (None, None, 180, 45),
+            (None, Some("240"), 240, 240),
+            (Some(" 600 "), Some("240"), 600, 300),
+            (Some("90"), Some("240"), 180, 90),
+            (Some("0"), Some("240"), 180, 45),
+            (Some("bad"), Some("240"), 180, 45),
+            (None, Some("0"), 180, 45),
+            (None, Some("bad"), 180, 45),
+            (Some("1"), None, 180, 45),
+        ] {
+            let mut env = BTreeMap::new();
+            if let Some(value) = boot {
+                env.insert("XSIM_BOOT_TIMEOUT_SECS".into(), value.into());
+            }
+            if let Some(value) = status {
+                env.insert("XSIM_BOOTSTATUS_TIMEOUT_SECS".into(), value.into());
+            }
+            assert_eq!(
+                container_run_timeout("podman", &env),
+                Duration::from_secs(podman)
+            );
+            assert_eq!(
+                container_run_timeout("docker", &env),
+                Duration::from_secs(60)
+            );
+            assert_eq!(gpud_start_timeout(&env), Duration::from_secs(gpud));
+        }
     }
 
     #[test]

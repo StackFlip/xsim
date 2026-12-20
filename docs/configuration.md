@@ -60,7 +60,7 @@ build (`XSIM_CONTAINER_MEMORY_MB=4096` also raises earlier 3 GiB builds
 with a recalculated 3 GiB reservation).
 
 Without an explicit memory override, the full 4 GiB `lavapipe-1x` cap
-requires host `MemTotal >= 8 GiB`. Smaller hosts clamp the limit to
+requires host `MemTotal >= 7 GiB`. Smaller hosts clamp the limit to
 `max(2 GiB, RAM/2)`. Check `oom_kill` in the container cgroup's
 `memory.events` alongside `memory.peak`. The benchmark exits nonzero if
 either profile reports `cgroup_memory_events.oom_kill > 0`.
@@ -72,7 +72,7 @@ of headroom. Cold WebKit launches can briefly raise memory pressure
 1492 MiB, leaving 2604 MiB of headroom. For cold multi-app WebKit suites,
 set `XSIM_CONTAINER_MEMORY_MB=5120` or higher for extra headroom.
 
-For `default`, hosts with at least 16, 12 or 8 GiB of RAM get a cap and
+For `default`, hosts with at least 15, 11 or 7 GiB of usable RAM get a cap and
 reservation of 8/6, 6/4 or 4/3 GiB respectively. Smaller hosts get half
 of RAM with a 2 GiB floor and a 75% reservation with a 1536 MiB floor.
 Unknown RAM uses 4/3 GiB. The default CPU budget is 4 vCPUs for up to
@@ -170,9 +170,11 @@ session and readiness fails, xsim shuts that session down. Monitoring an
 existing device leaves it running.
 
 The first rootless Podman launch can spend more than a minute remapping
-image ownership for `--userns=keep-id`. An explicit boot timeout above 60 s
-also extends the Podman launch limit. This includes the timeout passed
-through by `bootstatus -b`. The Docker launch limit stays at 60 s.
+image ownership for `--userns=keep-id`. Podman gets at least 180 s for launch.
+GPU daemon startup gets 45 s by default. Both limits increase with
+`XSIM_BOOT_TIMEOUT_SECS`, falling back to `XSIM_BOOTSTATUS_TIMEOUT_SECS`
+when unset. GPU daemon startup is capped at 300 s. Docker keeps its 60 s
+launch limit.
 
 During readiness a separate process
 watches the caller's pipe and checks the saved display server PID and start

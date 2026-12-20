@@ -78,7 +78,8 @@ pub fn adaptive_container_cpu_millicores(host_cpus: Option<u32>) -> u32 {
 
 /// Pick `(memory_limit, memory_reservation)` bytes for one device container from host RAM.
 ///
-/// `>= 16 GiB` gets `(8, 6)` GiB, `12..16 GiB` gets `(6, 4)`, `8..12 GiB` gets `(4, 3)`, and
+/// Allow 1 GiB for reserved memory missing from Linux `MemTotal` on nominal 16/12/8 GiB hosts.
+/// `>= 15 GiB` gets `(8, 6)` GiB, `11..15 GiB` gets `(6, 4)`, `7..11 GiB` gets `(4, 3)`, and
 /// smaller hosts get half of RAM (at least `2 GiB`). Unknown RAM keeps the `4/3 GiB` defaults.
 #[must_use]
 pub fn adaptive_container_memory_caps(host_total_ram: Option<u64>) -> (u64, u64) {
@@ -89,9 +90,9 @@ pub fn adaptive_container_memory_caps(host_total_ram: Option<u64>) -> (u64, u64)
         );
     };
     match host {
-        h if h >= 16 * GIB => (8 * GIB, 6 * GIB),
-        h if h >= 12 * GIB => (6 * GIB, 4 * GIB),
-        h if h >= 8 * GIB => (4 * GIB, 3 * GIB),
+        h if h >= 15 * GIB => (8 * GIB, 6 * GIB),
+        h if h >= 11 * GIB => (6 * GIB, 4 * GIB),
+        h if h >= 7 * GIB => (4 * GIB, 3 * GIB),
         h => {
             let mem = (2 * GIB).max(h / 2).max(MIN_CONTAINER_MEMORY_BYTES);
             let reservation = (1536 * MIB).max(mem / 4 * 3).min(mem);
@@ -2574,28 +2575,40 @@ mod tests {
             (8 * GIB, 6 * GIB)
         );
         assert_eq!(
-            adaptive_container_memory_caps(Some(16 * GIB)),
+            adaptive_container_memory_caps(Some(15 * GIB)),
             (8 * GIB, 6 * GIB)
         );
         assert_eq!(
-            adaptive_container_memory_caps(Some(16 * GIB - 1)),
+            adaptive_container_memory_caps(Some(15 * GIB - 1)),
             (6 * GIB, 4 * GIB)
         );
         assert_eq!(
-            adaptive_container_memory_caps(Some(12 * GIB)),
+            adaptive_container_memory_caps(Some(11 * GIB)),
             (6 * GIB, 4 * GIB)
         );
         assert_eq!(
-            adaptive_container_memory_caps(Some(12 * GIB - 1)),
+            adaptive_container_memory_caps(Some(11 * GIB - 1)),
             (4 * GIB, 3 * GIB)
         );
         assert_eq!(
-            adaptive_container_memory_caps(Some(8 * GIB)),
+            adaptive_container_memory_caps(Some(7 * GIB)),
             (4 * GIB, 3 * GIB)
         );
         assert_eq!(
-            adaptive_container_memory_caps(Some(8 * GIB - 1)),
-            (4 * GIB - 1, (4 * GIB - 1) / 4 * 3)
+            adaptive_container_memory_caps(Some(7 * GIB - 1)),
+            (7 * GIB / 2 - 1, (7 * GIB / 2 - 1) / 4 * 3)
+        );
+    }
+
+    #[test]
+    fn usable_ram_accounts_for_reserved_vm_memory() {
+        assert_eq!(
+            adaptive_container_memory_caps(Some(116 * GIB / 10)),
+            (6 * GIB, 4 * GIB)
+        );
+        assert_eq!(
+            adaptive_container_memory_caps(Some(155 * GIB / 10)),
+            (8 * GIB, 6 * GIB)
         );
     }
 
