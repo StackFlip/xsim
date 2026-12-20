@@ -875,12 +875,14 @@ pub(crate) fn boot_device_with_progress(
     check_boot_catalog(&runtime.prepared_dir)?;
     let backend = CiProfile::from_env(env_vars)?.gpu_backend;
     let requested_uuid = requested_gpu_uuid(backend, env_vars)?;
-    let policy = admission_policy_from_env(env_vars, backend, detect_host_total_memory_bytes());
+    let ram = detect_host_total_memory_bytes();
+    let policy = admission_policy_from_env(env_vars, backend, ram);
     let supervisor = FleetSupervisor::new(&paths.state_dir, policy);
     let session_id = format!("simctl-{}", short_udid_slug(udid));
     let mut lease_req =
         build_simctl_lease_request(udid, &session_id, fresh, backend, requested_uuid, env_vars);
-    lease_req.requested_memory_bytes = admission_memory(engine, env_vars)?;
+    let opts = runtime_options(engine, env_vars, ram, runtime.manifest.dyld_cache.is_none())?;
+    lease_req.requested_memory_bytes = admission_for_options(&opts, env_vars)?;
     let lease_guard = supervisor.acquire_lease(&lease_req)?;
 
     let layout = device_layout(paths, udid);
@@ -892,7 +894,7 @@ pub(crate) fn boot_device_with_progress(
     let container_name = format!("xsim-{session_id}");
     let image_ref = resolve_detached_image(runtime, env_vars);
     crate::icon_cache::prepare_docker(engine, &layout.data_dir, &image_ref, on_progress);
-    let (prog, argv) = build_detached_run_argv(
+    let (prog, argv) = build_detached_run_argv_with_options(
         &layout,
         runtime,
         udid,
@@ -901,6 +903,7 @@ pub(crate) fn boot_device_with_progress(
         &boot_script,
         engine,
         env_vars,
+        opts,
     )?;
 
     on_progress("[boot 2/5] Starting host display, audio, and power daemons...");
@@ -1616,11 +1619,10 @@ fn host_tz_from_env(env_vars: &BTreeMap<String, String>) -> String {
 /// Estimated host RSS outside the container cgroup for each dedicated Lavapipe daemon.
 const LAVAPIPE_GPUD_RSS_BYTES: u64 = 768 * 1024 * 1024;
 
-fn admission_memory(
-    engine: ContainerEngine,
+fn admission_for_options(
+    options: &ContainerLaunchOptions,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<u64, String> {
-    let options = container_options(engine, env_vars)?;
     let backend = CiProfile::from_env(env_vars)?.gpu_backend;
     if backend.eq_ignore_ascii_case("lavapipe") {
         // Charge the full container ceiling so simultaneous boots cannot spend the same RAM.
@@ -1639,11 +1641,14 @@ fn admission_memory(
         .unwrap_or(options.resources.memory_bytes))
 }
 
-fn container_options(
+fn runtime_options(
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
+    ram: Option<u64>,
+    cache_free: bool,
 ) -> Result<ContainerLaunchOptions, String> {
-    let mut opts = ContainerLaunchOptions::for_engine(engine).with_ci_profile(env_vars)?;
+    let mut opts =
+        ContainerLaunchOptions::for_runtime(engine, ram, cache_free).with_ci_profile(env_vars)?;
     opts.isolation.network = container_network_mode(engine, env_vars)?;
     if let Some(memory) = container_memory_override(env_vars)? {
         opts.resources = opts.resources.with_memory_limit(memory);
@@ -2872,7 +2877,7 @@ pub(crate) fn resolve_detached_image(
     clippy::too_many_arguments,
     reason = "detached OCI boot command construction"
 )]
-fn build_detached_run_argv(
+fn build_detached_run_argv_with_options(
     layout: &DeviceLayout,
     runtime: &DiscoveredRuntime,
     udid: &str,
@@ -2881,6 +2886,7 @@ fn build_detached_run_argv(
     boot_script: &Path,
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
+    mut opts: ContainerLaunchOptions,
 ) -> Result<(&'static str, Vec<String>), String> {
     let boot_profile = if env_vars
         .get("XSIM_BOOT_PROFILE")
@@ -2912,7 +2918,6 @@ fn build_detached_run_argv(
             capture_ui_daemon_logs: env_flag_is_one(env_vars, "XSIM_CAPTURE_UI_DAEMON_LOGS"),
         },
     };
-    let mut opts = container_options(engine, env_vars)?;
     let seccomp_path = write_seccomp_profile(&layout.session_dir)?;
     opts.isolation.seccomp = ContainerSeccompPosture::CustomProfile(seccomp_path);
     if engine == ContainerEngine::Docker {
@@ -5490,6 +5495,48 @@ esac
         assert!(!sw_req.requires_gpu);
     }
 
+    fn container_options(
+        engine: ContainerEngine,
+        env: &BTreeMap<String, String>,
+    ) -> Result<ContainerLaunchOptions, String> {
+        runtime_options(engine, env, detect_host_total_memory_bytes(), false)
+    }
+
+    fn admission_memory(
+        engine: ContainerEngine,
+        env: &BTreeMap<String, String>,
+    ) -> Result<u64, String> {
+        admission_for_options(&container_options(engine, env)?, env)
+    }
+
+    #[test]
+    fn cache_free_desktop_admission_and_overrides() -> Result<(), String> {
+        const GIB: u64 = 1 << 30;
+        let ram = Some(116 * GIB / 10);
+        for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
+            let mut env = BTreeMap::new();
+            let opts = runtime_options(engine, &env, ram, true)?;
+            assert_eq!(opts.resources.memory_bytes, 8 * GIB);
+            let charge = admission_for_options(&opts, &env)?;
+            assert_eq!(charge, 6 * GIB);
+            let policy = admission_policy_from_env(&env, "auto", ram);
+            assert!(charge + policy.min_free_host_memory_bytes <= 9 * GIB);
+            env.insert("XSIM_CI_PROFILE".into(), "lavapipe-1x".into());
+            let ci = runtime_options(engine, &env, ram, true)?;
+            assert_eq!(ci.resources.memory_bytes, 4 * GIB);
+            assert_eq!(
+                admission_for_options(&ci, &env)?,
+                4 * GIB + LAVAPIPE_GPUD_RSS_BYTES
+            );
+            env.clear();
+            env.insert("XSIM_CONTAINER_MEMORY_MB".into(), "5120".into());
+            let custom = runtime_options(engine, &env, ram, true)?;
+            assert_eq!(custom.resources.memory_bytes, 5 * GIB);
+            assert_eq!(admission_for_options(&custom, &env)?, 5 * GIB);
+        }
+        Ok(())
+    }
+
     #[test]
     fn dense_ci_profiles_are_explicit_and_paths_use_the_whole_udid() {
         let mut env = BTreeMap::from([
@@ -6078,7 +6125,7 @@ esac
         fs::write(&boot_script, "#!/usr/bin/env python3\n").unwrap();
         let env = BTreeMap::new();
 
-        let (prog, argv) = build_detached_run_argv(
+        let (prog, argv) = build_detached_run_argv_with_options(
             &layout,
             &runtime,
             udid,
@@ -6087,6 +6134,7 @@ esac
             &boot_script,
             ContainerEngine::Podman,
             &env,
+            container_options(ContainerEngine::Podman, &env).unwrap(),
         )
         .unwrap();
         assert_eq!(prog, "podman");
@@ -6117,7 +6165,7 @@ esac
         fs::write(&boot_script, "#!/usr/bin/env python3\n").unwrap();
         let env = BTreeMap::new();
 
-        let (prog, argv) = build_detached_run_argv(
+        let (prog, argv) = build_detached_run_argv_with_options(
             &layout,
             &runtime,
             udid,
@@ -6126,6 +6174,7 @@ esac
             &boot_script,
             ContainerEngine::Docker,
             &env,
+            container_options(ContainerEngine::Docker, &env).unwrap(),
         )
         .unwrap();
         assert_eq!(prog, "docker");
@@ -6248,7 +6297,7 @@ esac
         env.insert("XSIM_IOSURFACE_DIAG".to_owned(), "1".to_owned());
         env.insert("XSIM_CAPTURE_UI_DAEMON_LOGS".to_owned(), "1".to_owned());
         let build = |env: &BTreeMap<String, String>| {
-            build_detached_run_argv(
+            build_detached_run_argv_with_options(
                 &layout,
                 &runtime,
                 udid,
@@ -6257,6 +6306,7 @@ esac
                 &boot_script,
                 ContainerEngine::Docker,
                 env,
+                container_options(ContainerEngine::Docker, env)?,
             )
         };
         let (_, argv) = build(&env).unwrap();
@@ -6305,7 +6355,7 @@ esac
             if let Some(value) = raw {
                 env.insert("XSIM_GUEST_KSM".into(), value.into());
             }
-            let (_, argv) = build_detached_run_argv(
+            let (_, argv) = build_detached_run_argv_with_options(
                 &layout,
                 &runtime,
                 udid,
@@ -6314,6 +6364,7 @@ esac
                 &layout.session_dir.join("in_container_boot.py"),
                 ContainerEngine::Podman,
                 &env,
+                container_options(ContainerEngine::Podman, &env).unwrap(),
             )
             .unwrap();
             if raw == Some("1") {
@@ -6337,7 +6388,7 @@ esac
                 ("XSIM_CONTAINER_CPUS".to_owned(), raw.to_owned()),
                 ("XSIM_HOST_TZ".to_owned(), "UTC".to_owned()),
             ]);
-            build_detached_run_argv(
+            build_detached_run_argv_with_options(
                 &layout,
                 &runtime,
                 udid,
@@ -6346,6 +6397,7 @@ esac
                 &layout.session_dir.join("in_container_boot.py"),
                 ContainerEngine::Docker,
                 &env,
+                container_options(ContainerEngine::Docker, &env)?,
             )
         };
         for (raw, expected) in [
@@ -6443,7 +6495,7 @@ esac
 
         let isolated_env =
             BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), "isolated".to_owned())]);
-        let (_, podman_argv) = build_detached_run_argv(
+        let (_, podman_argv) = build_detached_run_argv_with_options(
             &layout,
             &runtime,
             udid,
@@ -6452,6 +6504,7 @@ esac
             &boot_script,
             ContainerEngine::Podman,
             &isolated_env,
+            container_options(ContainerEngine::Podman, &isolated_env).unwrap(),
         )
         .unwrap();
         assert!(!podman_argv.iter().any(|arg| arg == "--network=host"));

@@ -936,12 +936,23 @@ impl ContainerLaunchOptions {
     /// whether the caller's Linux cgroup delegates the `io`/`blkio` controller.
     #[must_use]
     pub fn for_engine(engine: ContainerEngine) -> Self {
-        Self::for_engine_with_host_resources(
+        Self::for_runtime(engine, detect_host_total_memory_bytes(), false)
+    }
+
+    /// Cache-free boots need more file-backed pages on nominal 12 GiB hosts.
+    /// Apply CI presets and explicit limits after these defaults.
+    #[must_use]
+    pub fn for_runtime(engine: ContainerEngine, host_ram: Option<u64>, cache_free: bool) -> Self {
+        let mut options = Self::for_engine_with_host_resources(
             engine,
             current_cgroup_has_io_controller(),
-            detect_host_total_memory_bytes(),
+            host_ram,
             detect_host_cpu_count(),
-        )
+        );
+        if cache_free && host_ram.is_some_and(|bytes| bytes >= 11 * GIB) {
+            options.resources = options.resources.with_memory(8 * GIB, 6 * GIB);
+        }
+        options
     }
 
     /// Construct default options with explicit host `io`/`blkio` delegation knowledge and the
@@ -1469,7 +1480,11 @@ impl PreparedSessionLaunch {
     /// Returns [`RuntimeSpecError`] for invalid launch fields or a missing boot script companion.
     pub fn to_detached_run_argv(&self) -> Result<(&'static str, Vec<String>), RuntimeSpecError> {
         self.validate()?;
-        let opts = ContainerLaunchOptions::for_engine(self.engine);
+        let opts = ContainerLaunchOptions::for_runtime(
+            self.engine,
+            detect_host_total_memory_bytes(),
+            self.manifest.dyld_cache.is_none(),
+        );
         self.build_argv(&opts)
     }
 
@@ -2036,6 +2051,24 @@ mod tests {
         assert!(broken.is_err());
         assert!(incomplete.is_err());
         Ok(())
+    }
+
+    #[test]
+    fn cache_free_limits_preserve_other_memory_tiers() {
+        for (ram, cache_free, limit, reservation) in [
+            (Some(11 * GIB - 1), true, 4, 3),
+            (Some(11 * GIB), true, 8, 6),
+            (Some(11 * GIB), false, 6, 4),
+            (Some(16 * GIB), false, 8, 6),
+            (None, true, 4, 3),
+        ] {
+            let caps =
+                ContainerLaunchOptions::for_runtime(ContainerEngine::Docker, ram, cache_free)
+                    .resources;
+            assert_eq!(caps.memory_bytes, limit * GIB);
+            assert_eq!(caps.memory_swap_bytes, Some(limit * GIB));
+            assert_eq!(caps.memory_reservation_bytes, Some(reservation * GIB));
+        }
     }
 
     #[test]

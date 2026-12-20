@@ -73,7 +73,8 @@ of headroom. Cold WebKit launches can briefly raise memory pressure
 set `XSIM_CONTAINER_MEMORY_MB=5120` or higher for extra headroom.
 
 For `default`, hosts with at least 15, 11 or 7 GiB of usable RAM get a cap and
-reservation of 8/6, 6/4 or 4/3 GiB respectively. Smaller hosts get half
+reservation of 8/6, 6/4 or 4/3 GiB respectively. Runtimes without a dyld shared
+cache use 8/6 GiB starting at 11 GiB of Linux `MemTotal`. Hosts below 7 GiB get half
 of RAM with a 2 GiB floor and a 75% reservation with a 1536 MiB floor.
 Unknown RAM uses 4/3 GiB. The default CPU budget is 4 vCPUs for up to
 4 available CPUs or an unknown count, one fewer than available for 5-7,
