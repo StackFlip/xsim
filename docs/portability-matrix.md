@@ -1,10 +1,39 @@
-# xsim filesystem, engine and CI portability
+# xsim Linux host, filesystem, engine and CI portability
 
 See [Waves 5-10](#waves-5-10) for the Lavapipe smoke results and guest
 memory experiment. The [configuration guide](configuration.md) covers
 current defaults and the Wave 11 memory change. The [OCI pin](../pins/oci.toml)
 identifies the current image as `localhost/xsim-runtime:v1-dev`. Historical results below retain the image
 and host context of each run.
+
+## Linux distribution test matrix
+
+The plan covers 11 VMs and one physical host. Each row tracks a separate
+test target. A dash means no result has been recorded for that check.
+
+| Distribution | Architecture | Desktop | Machine | Setup | Boot | App launch | Viewer | Evidence or issue |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Pop!_OS 24.04 LTS | x86_64 | COSMIC (Wayland) | Physical | — | — | — | — | — |
+| Ubuntu 26.04 LTS | x86_64 | GNOME | VM | PASS | PASS | PASS | PASS | Ubuntu 26.04.1 LTS, kernel 7.0.0-48-generic, GNOME 50.1 Wayland, Mesa 26.2.4 Lavapipe, Podman 5.7.0 & Docker 29.1.3, candidate host `951d0d4` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); strict audit 0/0/0 (423/378 T3), Settings via a11y tap (93.4% diff), viewer + Indigo input verified |
+| Ubuntu 26.04 LTS | arm64 | GNOME | VM | — | — | — | — | — |
+| Fedora Workstation | x86_64 | GNOME | VM | PASS | PASS | PASS | PASS | Fedora 45-13, kernel 7.2.11-300.fc45.x86_64, GNOME 51.0 Wayland, SELinux Enforcing (45.23-1.fc45, 0 blocking denials), Mesa 26.2.3 Lavapipe, Podman 6.1.3 & Docker 29.7.2, candidate host `8060657` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); strict audit 0/0/0 (183/160 T3), Settings via a11y tap (93.4% diff), viewer + Indigo input verified |
+| Fedora Workstation | arm64 | GNOME | VM | — | — | — | — | — |
+| Fedora KDE Plasma | x86_64 | KDE Plasma | VM | — | — | — | — | — |
+| Debian 13 | x86_64 | GNOME | VM | — | — | — | — | — |
+| Linux Mint | x86_64 | Cinnamon | VM | — | — | — | — | — |
+| openSUSE Tumbleweed | x86_64 | KDE Plasma | VM | — | — | — | — | — |
+| EndeavourOS | x86_64 | TBD | VM | — | — | — | — | — |
+| Omarchy | x86_64 | Hyprland | VM | — | — | — | — | — |
+| CachyOS | x86_64 | TBD | VM | — | — | — | — | — |
+
+Record `PASS`, `FAIL` or `BLOCKED` for each check. Link the run or issue
+with the exact distribution release, desktop session, xsim build, container
+engine and Vulkan driver.
+
+- **Setup** — Install xsim and confirm `xsim doctor` passes (or candidate image checks pass while `pins/oci.toml` remains unchanged).
+- **Boot** — Create a device, boot it and wait for `simctl bootstatus` to succeed.
+- **App launch** — Launch a sample app and verify its rendered frame.
+- **Viewer** — Open `xsim viewer` and confirm the display responds to input.
 
 - **Tested Live Binary:** Extracted `xsim` from release host tarball `xsim-0.1.0-dev-linux-x86_64.tar.gz` (`version = 0.1.0-dev`, `milestone = xsim-wave6.27e`)
 - The four filesystem runs used `localhost/xsim-runtime:wave6.27e` with image ID `48b4b90b2b6642ea0f4fe5d5195bdc1c2ace95c168096d276d22bc89ad6487a6`.
