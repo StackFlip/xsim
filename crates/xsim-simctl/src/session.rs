@@ -5562,6 +5562,7 @@ esac
             env.insert("XSIM_CI_PROFILE".into(), "lavapipe-1x".into());
             let ci = runtime_options(engine, &env, ram, true)?;
             assert_eq!(ci.resources.memory_bytes, 4 * GIB);
+            assert_eq!(ci.resources.memory_swap_bytes, Some(4 * GIB));
             assert_eq!(
                 admission_for_options(&ci, &env)?,
                 4 * GIB + LAVAPIPE_GPUD_RSS_BYTES
@@ -5570,6 +5571,7 @@ esac
             env.insert("XSIM_CONTAINER_MEMORY_MB".into(), "5120".into());
             let custom = runtime_options(engine, &env, ram, true)?;
             assert_eq!(custom.resources.memory_bytes, 5 * GIB);
+            assert_eq!(custom.resources.memory_swap_bytes, Some(5 * GIB));
             assert_eq!(admission_for_options(&custom, &env)?, 5 * GIB);
         }
         Ok(())
