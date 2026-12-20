@@ -1904,6 +1904,7 @@ mod worker_tests {
                 assert_eq!(args.contains(":/input/coresim:ro"), !unpack);
                 assert_eq!(args.contains(":/input/catalog:ro"), !unpack);
                 assert!(!args.contains("--generate-catalog"));
+                assert!(!args.contains("label=disable"));
                 assert!(!args.contains(":ro,Z") && !args.contains(":ro,z"));
                 assert_eq!(
                     args.split_whitespace()

@@ -109,10 +109,17 @@ On SELinux systems the container must already have read access to those files.
 An ordinary Fedora home directory may not allow it.
 The new staging directory uses the shared container label (`:rw,z`) so the
 second worker and later device containers can read the generated files.
-Boot mounts the installed runtime read-only. Both engines use a private
-label (`:rw,Z`) for the managed device session with its embedded boot scripts
-and for the socket directory. The Docker extraction worker runs with the
-invoking UID and GID and owns its temporary FUSE mount point.
+The Docker extraction worker runs with the invoking UID and GID and owns
+its temporary FUSE mount point.
+
+Boot mounts the installed runtime read-only and requests private labels
+(`:rw,Z`) for the managed session and socket directories. When
+`/sys/fs/selinux/enforce` reports `1`, xsim passes `--security-opt label=disable`
+to Podman and Docker for the Darling boot container only. This removes
+SELinux container isolation for that session so Darling can mount procfs and
+connect to the host mDNS socket. The host stays enforcing. The seccomp
+profile, capability limits and user mapping still apply. Preparation workers
+keep their normal SELinux confinement.
 
 Older images, including the unchanged preview pin, still require host Python 3
 and LLVM 19. The compatibility helper and adapter sources ship under

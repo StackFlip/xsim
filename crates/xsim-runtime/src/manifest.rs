@@ -533,6 +533,15 @@ pub enum MacPosture {
     AppArmorUnconfined,
 }
 
+/// Container labeling is independent of the engine's `AppArmor` profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SelinuxPosture {
+    #[default]
+    EngineDefault,
+    /// Opt the Darling boot container out of `SELinux` labeling on enforcing hosts.
+    LabelDisabled,
+}
+
 /// Container networking namespace mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ContainerNetworkMode {
@@ -557,6 +566,7 @@ pub struct ContainerIsolationProfile {
     pub no_new_privileges: bool,
     pub seccomp: ContainerSeccompPosture,
     pub mac: MacPosture,
+    pub selinux: SelinuxPosture,
     pub network: ContainerNetworkMode,
 }
 
@@ -605,6 +615,7 @@ impl ContainerIsolationProfile {
                 no_new_privileges: false,
                 seccomp: ContainerSeccompPosture::EngineDefault,
                 mac: MacPosture::EngineDefault,
+                selinux: SelinuxPosture::EngineDefault,
                 network: ContainerNetworkMode::PastaLoopback,
             },
             ContainerEngine::Docker => Self {
@@ -626,9 +637,20 @@ impl ContainerIsolationProfile {
                 no_new_privileges: false,
                 seccomp: ContainerSeccompPosture::EngineDefault,
                 mac: MacPosture::AppArmorUnconfined,
+                selinux: SelinuxPosture::EngineDefault,
                 network: ContainerNetworkMode::Host,
             },
         }
+    }
+
+    fn configure_selinux(&mut self, enforce: &Path) {
+        // The container domain cannot mount Darling's procfs or connect to host mDNS.
+        // Keep engine defaults unless selinuxfs explicitly reports enforcing mode.
+        self.selinux = if fs::read_to_string(enforce).is_ok_and(|value| value.trim() == "1") {
+            SelinuxPosture::LabelDisabled
+        } else {
+            SelinuxPosture::EngineDefault
+        };
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -949,6 +971,9 @@ impl ContainerLaunchOptions {
             host_ram,
             detect_host_cpu_count(),
         );
+        options
+            .isolation
+            .configure_selinux(Path::new("/sys/fs/selinux/enforce"));
         if cache_free && host_ram.is_some_and(|bytes| bytes >= 11 * GIB) {
             // Cache-free app launches overlap cold SpringBoard extension startup.
             // Allow up to 4 GiB of host swap while retaining the 8 GiB RAM limit.
@@ -1561,6 +1586,10 @@ impl PreparedSessionLaunch {
         if iso.mac == MacPosture::AppArmorUnconfined {
             argv.push("--security-opt".to_owned());
             argv.push("apparmor=unconfined".to_owned());
+        }
+        if iso.selinux == SelinuxPosture::LabelDisabled {
+            argv.push("--security-opt".to_owned());
+            argv.push("label=disable".to_owned());
         }
         match &iso.seccomp {
             ContainerSeccompPosture::EngineDefault => {}
@@ -3024,6 +3053,58 @@ mod tests {
                 .any(|arg| arg.contains(CONTAINER_BOOT_READINESS_MOUNT))
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn darling_disables_container_labels_only_on_enforcing_hosts() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = PathBuf::from(format!("/tmp/xsim-selinux-{nonce}"));
+        fs::create_dir(&dir).unwrap();
+        let enforce = dir.join("enforce");
+        for (value, disabled) in [
+            (None, false),
+            (Some("0"), false),
+            (Some("1"), true),
+            (Some("1\n"), true),
+            (Some(""), false),
+            (Some("10"), false),
+        ] {
+            if let Some(value) = value {
+                fs::write(&enforce, value).unwrap();
+            }
+            for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
+                let launch = sample_launch(engine);
+                let mut opts = ContainerLaunchOptions::for_engine_with_io_controller(engine, true);
+                opts.isolation.identity = ContainerUidGid::default();
+                opts.isolation.seccomp =
+                    ContainerSeccompPosture::CustomProfile("/tmp/sess/xsim-seccomp.json".into());
+                opts.isolation.configure_selinux(&enforce);
+                let (_, argv) = launch.to_detached_run_argv_with_options(&opts).unwrap();
+                let pair = |flag: &str, arg: &str| argv.windows(2).any(|w| w == [flag, arg]);
+                assert_eq!(pair("--security-opt", "label=disable"), disabled);
+                assert!(pair(
+                    "--security-opt",
+                    "seccomp=/tmp/sess/xsim-seccomp.json"
+                ));
+                assert!(pair("--cap-drop", "ALL"));
+                assert!(pair("--cap-add", "SYS_ADMIN"));
+                assert!(pair("--user", "1000:1000"));
+                assert!(pair("-v", "/tmp/rt:/var/lib/xsim/overlay:ro"));
+                assert!(pair(
+                    "-v",
+                    &format!("/tmp/prep:{CONTAINER_PREPARED_MOUNT}:ro")
+                ));
+                assert!(
+                    !argv
+                        .iter()
+                        .any(|arg| arg == "--privileged" || arg == "seccomp=unconfined")
+                );
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
