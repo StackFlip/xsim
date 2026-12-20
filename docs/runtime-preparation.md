@@ -58,6 +58,15 @@ An SDK directory alone does not satisfy this contract. Set `XSIM_IOS_SDK` to a
 matching iPhoneSimulator SDK with `SDKSettings.plist` to build the optional
 `xsim-appctl` bridge. Without it operations that require appctl remain unavailable.
 
+Without this bridge, `simctl launch` can still spawn a bundle executable. The
+reported PID confirms process creation only. This path does not ask FrontBoard
+to bring the app to the foreground. On iOS 26.5, launching
+`com.apple.Preferences` this way returned a PID while Home remained visible.
+For a UI check, wait for Home and use
+`xsim simctl a11y tap "$udid" --label Settings` to open Settings through
+SpringBoard. Wait for the settings list to appear. The status bar can be
+visible while the rest of the screen is still black.
+
 ## What the catalog verifies
 
 The offline worker mounts the extracted runtime read-only. It reads the root
