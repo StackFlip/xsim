@@ -88,7 +88,10 @@ and simulator kernel exports. Other iOS versions are unsupported for DMG prepara
 
 The CLI selects the worker from a local pinned image with label
 `io.stackflip.xsim.prepare=1`. The first offline container mounts the DMG
-read-only and gets FUSE access. The second generates the catalog when requested,
+read-only and gets FUSE access. Only this unpack worker requests `SYS_ADMIN`
+and `apparmor=unconfined` for mounting and unmounting the DMG. Both workers
+drop other capabilities and set `no-new-privileges`.
+The second generates the catalog when requested,
 extracts CoreSimulator and runs the compiler without FUSE, using
 the image's own Darling libraries and LLVM 19, the packaged Linux power bridge,
 and read-only inputs. Neither receives an engine socket. Only the new staging

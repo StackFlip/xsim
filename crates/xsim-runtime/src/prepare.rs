@@ -244,6 +244,17 @@ pub fn remove_prepared_runtime_tree(target_dir: &Path, runtimes_root: &Path) -> 
     Ok(())
 }
 
+// Exclude both staging and published runtimes from desktop indexing.
+// Create exclusively so an existing marker (including a symlink) is never written.
+fn exclude_from_indexing(root: &Path) -> Result<(), String> {
+    let marker = root.join(".trackerignore");
+    match File::create_new(&marker) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(format!("create `{}` failed: {err}", marker.display())),
+    }
+}
+
 fn stage_prepared_dir(
     input: &RuntimeAddInput<'_>,
     on_progress: &mut dyn FnMut(&str),
@@ -288,6 +299,7 @@ fn stage_prepared_dir(
     let flags = publication_flags(&dest_dir, &manifest.runtime_version)?;
     fs::create_dir_all(&platform_dir)
         .map_err(|e| format!("create `{}` failed: {e}", platform_dir.display()))?;
+    exclude_from_indexing(input.runtimes_dir)?;
     on_progress(&format!(
         "[2/3] Staging runtime iOS {} ({}) into {}...",
         manifest.runtime_version,
@@ -383,6 +395,7 @@ fn prepare_dmg_runtime(
             input.runtimes_dir.display()
         )
     })?;
+    exclude_from_indexing(input.runtimes_dir)?;
     let staging = make_staging_dir(input.runtimes_dir, "dmg")?;
     let mut guard = StagingGuard::arm(staging.clone());
     on_progress(&format!(
@@ -541,7 +554,6 @@ fn bind_preparation_inputs(
     power: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    cmd.args(["--cap-drop=ALL", "--security-opt=no-new-privileges"]);
     // Preparation and later device containers have distinct SELinux categories.
     // Only the private staging tree is shared. Boot mounts the result read-only.
     bind(cmd, output, "/output", "rw,z")?;
@@ -597,6 +609,8 @@ fn image_command(
         "--pull=never",
         "--network=none",
         "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
         "--tmpfs",
         "/tmp:rw,nosuid,nodev",
         "--user",
@@ -609,6 +623,9 @@ fn image_command(
             ContainerEngine::Docker => format!("/ios-mount:rw,mode=0700,uid={uid},gid={gid}"),
         };
         cmd.args([
+            // Ubuntu can otherwise deny fusermount3 unmounting /ios-mount.
+            "--security-opt",
+            "apparmor=unconfined",
             "--device",
             "/dev/fuse",
             "--cap-add",
@@ -1585,6 +1602,11 @@ mod tests {
 
         assert_eq!(res.version, "26.5");
         assert_eq!(res.dest_dir, runtimes.join("ios/26.5"));
+        assert_eq!(
+            fs::metadata(runtimes.join(".trackerignore")).unwrap().len(),
+            0
+        );
+        assert!(!res.dest_dir.join("RuntimeRoot/.trackerignore").exists());
         assert!(!res.already_present);
         assert_eq!(progress.len(), 3);
         let found = discover_prepared_runtimes(&runtimes).unwrap();
@@ -1752,7 +1774,10 @@ echo '[{"Id":"id","Config":{"Labels":{"io.stackflip.xsim.prepare":"1","io.stackf
         };
         fs::write(&source, b"xar!incomplete").unwrap();
         assert!(add_runtime(&input, &mut |_| {}).is_err());
-        assert!(fs::read_dir(&runtimes).unwrap().next().is_none());
+        assert_eq!(fs::read_dir(&runtimes).unwrap().count(), 1);
+        let marker = runtimes.join(".trackerignore");
+        assert!(marker.is_file());
+        fs::write(&marker, b"existing").unwrap();
         fs::write(&source, b"xar!resources").unwrap();
         let dest = add_runtime(&input, &mut |_| {}).unwrap().dest_dir;
         let manifest =
@@ -1760,6 +1785,7 @@ echo '[{"Id":"id","Config":{"Labels":{"io.stackflip.xsim.prepare":"1","io.stackf
         assert_eq!(manifest.coresim.coresim_root, dest.join("CoreSimulator"));
         validate_coresim_root(&manifest.coresim.coresim_root).unwrap();
         assert_eq!(fs::read(&source).unwrap(), b"xar!resources");
+        assert_eq!(fs::read(marker).unwrap(), b"existing");
         remove_tree_forced(&root).unwrap();
     }
 
@@ -1785,6 +1811,11 @@ echo '[{"Id":"id","Config":{"Labels":{"io.stackflip.xsim.prepare":"1","io.stackf
         .expect("dmg prep succeeds with mocked preflight");
 
         assert_eq!(res.dest_dir, runtimes.join("ios/26.5"));
+        assert_eq!(
+            fs::metadata(runtimes.join(".trackerignore")).unwrap().len(),
+            0
+        );
+        assert!(!res.dest_dir.join("RuntimeRoot/.trackerignore").exists());
         assert!(progress.iter().any(|l| l.contains("unpacking RuntimeRoot")));
         assert!(
             !fs::read_dir(&runtimes)
@@ -1853,6 +1884,11 @@ mod worker_tests {
                     .collect::<Vec<_>>()
                     .join(" ");
                 assert!(args.contains("--network=none"));
+                assert!(args.contains("--read-only"));
+                assert!(args.contains("--cap-drop=ALL"));
+                assert!(args.contains("--security-opt=no-new-privileges"));
+                assert_eq!(args.matches("--cap-add").count(), usize::from(unpack));
+                assert_eq!(args.contains("--security-opt apparmor=unconfined"), unpack);
                 assert!(args.contains("--pull=never"));
                 assert!(!args.contains("docker.sock") && !args.contains("--privileged"));
                 assert_eq!(args.contains("/dev/fuse"), unpack);
