@@ -2273,6 +2273,8 @@ fn spawn_shared_gpud_process(
     let vulkan_device_uuid = requested_uuid
         .map(str::to_owned)
         .or_else(|| parse_gpud_ready_uuid(&log_path));
+    let ready = fs::read_to_string(&log_path).unwrap_or_default();
+    let idle_timeout_secs = shared_idle_after_ready(backend, env_vars, &ready);
     Ok(SharedGpudRegistryEntry {
         key: key.to_owned(),
         pid,
@@ -2582,6 +2584,26 @@ fn bind_device_endpoint(
         ));
     }
     persisted
+}
+
+// Auto selection happens inside the daemon. Retire a software fallback on
+// last unbind unless the operator explicitly requested reuse or an idle timer.
+fn shared_idle_after_ready(backend: &str, env: &BTreeMap<String, String>, log: &str) -> u64 {
+    let software = log
+        .lines()
+        .find(|line| line.starts_with("xsim-gpud ready "))
+        .is_some_and(|line| {
+            line.split_whitespace()
+                .any(|field| field == "backend=lavapipe_memfd")
+        });
+    if backend.eq_ignore_ascii_case("auto")
+        && software
+        && !env_flag_is_truthy(env, "XSIM_GPUD_SHARED")
+        && !env.contains_key("XSIM_GPUD_IDLE_SECS")
+    {
+        return 0;
+    }
+    gpud_idle_secs(env)
 }
 
 fn gpud_idle_secs(env: &BTreeMap<String, String>) -> u64 {
@@ -5432,6 +5454,22 @@ esac
         }
         fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn auto_lavapipe_releases_last_scope_unless_sharing_is_explicit() {
+        let mut env = BTreeMap::new();
+        let software = "xsim-gpud ready device=cpu backend=lavapipe_memfd uuid=123";
+        let hardware = "xsim-gpud ready device=gpu backend=hardware uuid=abc";
+        assert_eq!(shared_idle_after_ready("auto", &env, software), 0);
+        assert_eq!(shared_idle_after_ready("auto", &env, hardware), 300);
+        assert_eq!(shared_idle_after_ready("hardware", &env, software), 300);
+        assert_eq!(shared_idle_after_ready("auto", &env, ""), 300);
+        env.insert("XSIM_GPUD_SHARED".into(), "1".into());
+        assert_eq!(shared_idle_after_ready("auto", &env, software), 300);
+        env.clear();
+        env.insert("XSIM_GPUD_IDLE_SECS".into(), "45".into());
+        assert_eq!(shared_idle_after_ready("auto", &env, software), 45);
     }
 
     #[test]

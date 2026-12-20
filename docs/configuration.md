@@ -105,7 +105,9 @@ shared daemon only once when totaling process RSS across devices.
   from 3000 to 12000. Invalid or absent values use 12000 (120 Hz) for
   hardware or 6000 (60 Hz, `LAVAPIPE_REFRESH_CENTIHZ`) for Lavapipe.
 - Hardware sessions using the standard `xsim-gpud` share a daemon by
-  default. Since Wave 5, Lavapipe starts a dedicated daemon per device.
+  default. Explicit Lavapipe starts a dedicated daemon per device.
+  When `auto` selects Lavapipe, the shared daemon exits after the last
+  device disconnects unless sharing or an idle timeout is explicitly set.
   Set `XSIM_GPUD_SHARED=1` to share or `0` to force a dedicated daemon.
   The launcher also accepts `true/false`, `yes/no` and `on/off`, ignoring
   case. Both Lavapipe modes reuse `fleet/gpud-cache/lavapipe` under the
