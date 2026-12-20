@@ -1597,6 +1597,15 @@ fn wait_for_bootstatus_home(
                 );
             }
             if ready
+                && phases
+                    .pointer("/phases_ms/live_home_ms")
+                    .is_some_and(serde_json::Value::is_number)
+            {
+                warnings.push_str(
+                    "xsim: warning: confirmed live SpringBoard Home without a migration plist\n",
+                );
+            }
+            if ready
                 && let DeferredJobsStatus::Failed(rc) = DeferredJobsStatus::from_phases(&phases)
             {
                 push_fmt(
@@ -2808,7 +2817,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstatus_reports_ready_and_warns_only_for_failed_deferred_jobs() {
+    fn bootstatus_reports_ready_with_migration_and_deferred_job_warnings() {
         let (root, mut ctx, rec) = selector_fixture();
         ctx.env_vars
             .insert("XSIM_BOOTSTATUS_TIMEOUT_SECS".into(), u64::MAX.to_string());
@@ -2819,6 +2828,10 @@ mod tests {
             ("{", ""),
             (r#"{"phases_ms":{}}"#, ""),
             (r#"{"phases_ms":{"deferred_rc":0}}"#, ""),
+            (
+                r#"{"phases_ms":{"live_home_ms":150000}}"#,
+                "xsim: warning: confirmed live SpringBoard Home without a migration plist\n",
+            ),
             (
                 r#"{"phases_ms":{"deferred_rc":124}}"#,
                 "xsim: warning: deferred bootstrap exited with code 124\n",

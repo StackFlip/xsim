@@ -1,6 +1,7 @@
 """Offline tests for Home polling during warm and unmigrated boots."""
 
 import os
+import plistlib
 import subprocess
 import unittest
 from contextlib import redirect_stderr
@@ -163,6 +164,87 @@ class HomeWaitTests(unittest.TestCase):
             self.assertEqual(samples, [1])
             self.assertEqual(phases, {"first_frame_ms": 1000, "home_wait_timeout_ms": 105000})
             self.assertEqual(stderr.getvalue().count("Home UI unseen"), 1)
+
+    def test_live_home_requires_visible_unlocked_springboard_on_this_device(self) -> None:
+        snapshot = {
+            "source": "live_a11y",
+            "device_udid": "ABC",
+            "bundle_id": "com.apple.springboard",
+            "locked": False,
+            "cover_sheet": False,
+            "screen_width_px": 100,
+            "screen_height_px": 200,
+            "nodes": [
+                {
+                    "identifier": "spotlight-pill",
+                    "enabled": True,
+                    "bounds_px": {"x": 10, "y": 90, "width": 40, "height": 20},
+                }
+            ],
+        }
+        self.assertTrue(readiness._live_home(snapshot, "abc"))
+        for override in (
+            {"source": "ocr"},
+            {"device_udid": "other"},
+            {"bundle_id": "com.apple.Preferences"},
+            {"locked": True},
+            {"cover_sheet": True},
+            {"nodes": []},
+            {"nodes": [{"identifier": "spotlight-pill"}]},
+            {"screen_width_px": 5},
+        ):
+            self.assertFalse(readiness._live_home({**snapshot, **override}, "abc"), override)
+
+    def test_missing_migration_needs_icons_wallpaper_and_live_home_after_diagnostic(self) -> None:
+        for icons, wallpaper, live in (
+            (False, True, True),
+            (True, False, True),
+            (True, True, False),
+            (True, True, True),
+        ):
+            with self.subTest(icons=icons, wallpaper=wallpaper, live=live):
+                self.check_live_home(icons, wallpaper, live)
+
+    def check_live_home(self, icons: bool, wallpaper: bool, live: bool) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            board = root / "device/data/Library/SpringBoard"
+            board.mkdir(parents=True)
+            if icons:
+                (board / "IconState.plist").write_bytes(plistlib.dumps({"iconLists": [["app"]]}))
+            marker = root / "home-ready"
+            migration = root / "migration"
+            phases: dict[str, float] = {}
+            polls = iter([1, 104, 105, 106, 110, 111, 120])
+            now = 0
+
+            def wait(_delay: float) -> bool:
+                nonlocal now
+                now = next(polls)
+                return now == 120
+
+            with (
+                patch.object(readiness.time, "monotonic", lambda: now),
+                patch.object(readiness, "_probe_live_home", return_value=live) as probe,
+                redirect_stderr(StringIO()),
+            ):
+                ready = readiness._wait_for_home(
+                    wait,
+                    phases,
+                    lambda: None,
+                    0,
+                    marker,
+                    root / "frames.shm",
+                    "full",
+                    migration,
+                    sample_ratios=lambda *_: (1, 1, 32) if wallpaper else (0.1, 0.1, 32),
+                )
+            self.assertEqual(ready, icons and wallpaper and live)
+            self.assertEqual(marker.exists(), ready)
+            self.assertEqual("live_home_ms" in phases, ready)
+            self.assertEqual(probe.called, icons and wallpaper)
+            self.assertFalse(migration.exists())
+            self.assertNotIn("migration_seen_ms", phases)
 
     def test_wallpaper_settle_depends_on_boot_migration_state(self) -> None:
         for cold, seconds in ((False, 0.05), (True, 0.25)):

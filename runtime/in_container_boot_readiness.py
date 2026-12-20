@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import hashlib
+import json
 import os
 import plistlib
 import re
@@ -346,6 +347,7 @@ def _should_trigger_deferred_jobs(
     wallpaper_seen_at: float | None,
     now_mono: float,
     migration_ready: bool = True,
+    live_home: bool = False,
     settle_delay: float = DEFERRED_WALLPAPER_SETTLE_DELAY_S,
 ) -> bool:
     if home_ready_exists:
@@ -354,7 +356,11 @@ def _should_trigger_deferred_jobs(
         return False
     if boot_profile == "fast":
         return True
-    if migration_ready and wallpaper_seen_at is not None and now_mono >= wallpaper_seen_at + settle_delay:
+    if (
+        (migration_ready or live_home)
+        and wallpaper_seen_at is not None
+        and now_mono >= wallpaper_seen_at + settle_delay
+    ):
         return True
     return (now_mono - home_seen_at) >= DEFERRED_NO_WALLPAPER_FALLBACK_S
 
@@ -395,6 +401,138 @@ def _ls_main_store_present(data: Path) -> bool:
     return False
 
 
+LIVE_HOME_RETRY_S = 3.0
+LIVE_HOME_TIMEOUT_S = 3.0
+MAX_HOME_SNAPSHOT_BYTES = 1024 * 1024
+
+
+def _live_home(snapshot: dict, udid: str) -> bool:
+    """Require the Home page control in the unlocked foreground SpringBoard tree."""
+    if (
+        not udid
+        or snapshot.get("source") != "live_a11y"
+        or str(snapshot.get("device_udid", "")).lower() != udid.lower()
+        or snapshot.get("bundle_id") != "com.apple.springboard"
+        or snapshot.get("locked") is not False
+        or snapshot.get("cover_sheet") is not False
+    ):
+        return False
+    for node in snapshot.get("nodes", []):
+        if node.get("identifier") != "spotlight-pill" or node.get("enabled") is not True:
+            continue
+        rect = node.get("bounds_px", {})
+        x, y = rect.get("x", -1), rect.get("y", -1)
+        width, height = rect.get("width", 0), rect.get("height", 0)
+        return 0 <= x < x + width <= snapshot.get("screen_width_px", 0) and 0 <= y < y + height <= snapshot.get(
+            "screen_height_px", 0
+        )
+    return False
+
+
+def _probe_live_home(device: Path, sock_path: Path) -> bool:
+    import http.client
+
+    try:
+        udid = json.loads((device / "device.json").read_bytes())["device_udid"]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(LIVE_HOME_TIMEOUT_S)
+            sock.connect(str(sock_path))
+            sock.sendall(b"GET /a11y/snapshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            with http.client.HTTPResponse(sock) as response:
+                response.begin()
+                if response.status != 200:
+                    return False
+                body = response.read(MAX_HOME_SNAPSHOT_BYTES + 1)
+        return len(body) <= MAX_HOME_SNAPSHOT_BYTES and _live_home(json.loads(body), udid)
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return False
+
+
+def _has_icon_state(device: Path) -> bool:
+    from xml.parsers.expat import ExpatError
+
+    try:
+        with (device / "data/Library/SpringBoard/IconState.plist").open("rb") as stream:
+            icons = plistlib.load(stream).get("iconLists")
+            return isinstance(icons, list) and any(isinstance(page, list) and page for page in icons)
+    except (OSError, ValueError, plistlib.InvalidFileException, AttributeError, ExpatError):
+        return False
+
+
+class _HomeProbe:
+    """Check for an unlocked Home after the cold diagnostic, even without migration preferences."""
+
+    def __init__(
+        self,
+        device: Path,
+        deadline: float,
+        shm: Path,
+        profile: str,
+        sample: Sampler,
+        has_home: Callable[[Path, ShmCache, Sampler], bool],
+        has_wallpaper: Callable[[Path, ShmCache, Sampler], bool],
+        on_first_frame: Callable[[], None] | None,
+    ):
+        self.device = device
+        self.shm = shm
+        self.profile = profile
+        self.sample_ratios = sample
+        self.has_home = has_home
+        self.has_wallpaper = has_wallpaper
+        self.on_first_frame = on_first_frame
+        self.next_probe = deadline
+        self.confirmed = False
+        self.cache: ShmCache = {}
+        self.widgets_started = False
+
+    def due(self) -> bool:
+        now = time.monotonic()
+        if now < self.next_probe or self.confirmed:
+            return False
+        self.next_probe = now + LIVE_HOME_RETRY_S
+        return _has_icon_state(self.device)
+
+    def sample(
+        self,
+        migration_ready: bool,
+        exists: bool,
+        phases: dict[str, float],
+        mark_phase: Callable[[str], None],
+    ) -> tuple[bool, bool]:
+        home_seen = "home_ui_seen_ms" in phases
+        wallpaper_seen = "wallpaper_seen_ms" in phases
+        shm, profile = self.shm, self.profile
+        probe = not migration_ready and profile == "full" and not home_seen and self.due()
+        scan = not wallpaper_seen and (migration_ready or "first_frame_ms" not in phases or exists or probe)
+        ratios = self.sample_ratios(shm, self.cache) if scan else None
+
+        def current_frame(_path: Path, _cache: ShmCache | None) -> Ratios | None:
+            return ratios
+
+        if "first_frame_ms" not in phases and ratios is not None:
+            mark_phase("first_frame_ms")
+        if not self.widgets_started and self.on_first_frame and (ratios is not None or exists):
+            self.on_first_frame()
+            self.widgets_started = True
+        home = (
+            exists
+            or home_seen
+            or ((migration_ready or profile == "fast") and self.has_home(shm, self.cache, current_frame))
+        )
+        wallpaper = (
+            (home or probe)
+            and not exists
+            and profile != "fast"
+            and not wallpaper_seen
+            and self.has_wallpaper(shm, self.cache, current_frame)
+        )
+        if probe and wallpaper and _probe_live_home(self.device, shm.with_name("serve.sock")):
+            self.confirmed = True
+            mark_phase("live_home_ms")
+            home = True
+        return home, home and wallpaper
+
+
 def _wait_for_home(
     wait: Callable[[float], bool],
     phases: dict[str, float],
@@ -430,11 +568,12 @@ def _wait_for_home(
         mark_phase("home_ready_ms")
         return not wait(0)
     home = wallpaper = None
-    cache: ShmCache = {}
     diag_s = HOME_WAIT_DIAG_COLD_S if migration is not None else HOME_WAIT_DIAG_S
     deadline = time.monotonic() + diag_s
+    live = _HomeProbe(
+        marker.parent / "device", deadline, shm, profile, sample_ratios, has_home_ui, has_full_wallpaper, on_first_frame
+    )
     delay = 0.0
-    widgets_started = False
     pace_active = pace_marker is not None
     ls_seen_at: float | None = None
     while not wait(delay):
@@ -454,21 +593,10 @@ def _wait_for_home(
             ):
                 pace_marker.unlink(missing_ok=True)
                 pace_active = False
-        # Keep the diagnostic deadline active even while waiting for migration.
-        scan = wallpaper is None and (migration_ready or "first_frame_ms" not in phases or exists)
-        ratios = sample_ratios(shm, cache) if scan else None
-
-        def current_frame(_path: Path, _cache: ShmCache | None, frame: Ratios | None = ratios) -> Ratios | None:
-            return frame
-
-        if "first_frame_ms" not in phases and ratios is not None:
-            mark_phase("first_frame_ms")
+        seen, rendered = live.sample(migration_ready, exists, phases, mark_phase)
         now = time.monotonic()
-        if not widgets_started and on_first_frame and (ratios is not None or exists):
-            on_first_frame()
-            widgets_started = True
         if home is None:
-            if exists or ((migration_ready or profile == "fast") and has_home_ui(shm, cache, current_frame)):
+            if seen:
                 home = now
                 mark_phase("home_ui_seen_ms")
             elif now >= deadline and "home_wait_timeout_ms" not in phases:
@@ -479,13 +607,7 @@ def _wait_for_home(
         delay = 0.01
         if migration is not None and "first_frame_ms" in phases and home is None:
             delay = COLD_HOME_POLL_S if migration_ready else 0.2
-        if (
-            not exists
-            and home is not None
-            and profile != "fast"
-            and wallpaper is None
-            and has_full_wallpaper(shm, cache, current_frame)
-        ):
+        if rendered:
             wallpaper = now
             mark_phase("wallpaper_seen_ms")
         if _should_trigger_deferred_jobs(
@@ -495,6 +617,7 @@ def _wait_for_home(
             wallpaper_seen_at=wallpaper,
             now_mono=now,
             migration_ready=migration_ready,
+            live_home=live.confirmed,
             settle_delay=COLD_WALLPAPER_SETTLE_DELAY_S if migration is not None else DEFERRED_WALLPAPER_SETTLE_DELAY_S,
         ):
             if not exists:

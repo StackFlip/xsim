@@ -141,6 +141,14 @@ SpringBoard Home. [Bootstatus](../crates/xsim-simctl/src/execute.rs) checks
 display and input readiness and waits for the session's `home-ready` marker.
 Deferred jobs can still be running when it returns.
 
+On a fresh device, SpringBoard may reach Home without persisting its
+migration preferences. After the cold boot diagnostic deadline, a full boot
+can also confirm Home from the saved icon layout, a rendered wallpaper and
+the visible Home page control in the unlocked device's live SpringBoard
+accessibility tree. In that case, `bootstatus` warns on stderr and records
+`live_home_ms` in the boot phases. This confirms Home only. Automatic
+template capture still requires the migration plist.
+
 | Variable | Default and accepted values |
 | --- | --- |
 | `XSIM_BOOT_PROFILE` | `full` unless set to `fast`, which stages a reduced job set |
