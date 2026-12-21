@@ -990,8 +990,8 @@ impl ContainerLaunchOptions {
             .configure_selinux(Path::new("/sys/fs/selinux/enforce"));
         if cache_free && host_ram.is_some_and(|bytes| bytes >= 11 * GIB) {
             // Cache-free app launches overlap cold SpringBoard extension startup.
-            // Allow up to 4 GiB of host swap while retaining the 8 GiB RAM limit.
-            const CACHE_FREE_SWAP_BYTES: u64 = 4 * GIB;
+            // Swap-cached pages can count against both the RAM and swap limits.
+            const CACHE_FREE_SWAP_BYTES: u64 = 8 * GIB;
             const CACHE_FREE_RAM_BYTES: u64 = 8 * GIB;
             options.resources = options.resources.with_memory(CACHE_FREE_RAM_BYTES, 6 * GIB);
             options.resources.memory_swap_bytes =
@@ -2106,7 +2106,7 @@ mod tests {
     fn cache_free_limits_preserve_other_memory_tiers() {
         for (ram, cache_free, limit, reservation, combined) in [
             (Some(11 * GIB - 1), true, 4, 3, 4),
-            (Some(11 * GIB), true, 8, 6, 12),
+            (Some(11 * GIB), true, 8, 6, 16),
             (Some(11 * GIB), false, 6, 4, 6),
             (Some(16 * GIB), false, 8, 6, 8),
             (None, true, 4, 3, 4),

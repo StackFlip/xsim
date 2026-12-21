@@ -1228,6 +1228,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if tz_warning:
         print(f"[xsim-boot] warning: {tz_warning}", file=sys.stderr, flush=True)
 
+    guest_thp = _readiness.disable_guest_thp()
+    if guest_thp["rc"] != 0:
+        print(
+            f"[xsim-boot] warning: failed to disable guest transparent huge pages (errno={guest_thp['errno']})",
+            file=sys.stderr,
+            flush=True,
+        )
     guest_ksm = _readiness.enable_guest_ksm_if_requested()
 
     dserver_env = (
@@ -1405,6 +1412,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "accounts_updated": accounts_updated,
                 "host_tz": host_tz,
                 "memory_limit_bytes": memory_limit_bytes,
+                "guest_thp": guest_thp,
                 "phases_ms": phases,
                 "host_services_ms": host_svc_timings,
                 "deferred_jobs": staged["deferred_jobs"],

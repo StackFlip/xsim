@@ -1,8 +1,11 @@
 """Offline tests for Home polling during warm and unmigrated boots."""
 
+import errno
+import json
 import os
 import plistlib
 import subprocess
+import sys
 import unittest
 from contextlib import redirect_stderr
 from io import StringIO
@@ -11,6 +14,42 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from runtime import in_container_boot_readiness as readiness
+
+
+class GuestThpTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux prctl")
+    def test_disable_inherited_across_exec(self) -> None:
+        probe = """
+import ctypes
+import json
+import os
+import subprocess
+from runtime import in_container_boot_readiness as readiness
+
+result = readiness.disable_guest_thp()
+libc = ctypes.CDLL(None)
+state = libc.prctl(readiness.PR_GET_THP_DISABLE, 0, 0, 0, 0)
+# Some Python builds reset THP on startup. Read prctl before exec and check
+# inheritance across exec separately with a program that leaves THP alone.
+pid = os.fork()
+if pid == 0:
+    inherited = libc.prctl(readiness.PR_GET_THP_DISABLE, 0, 0, 0, 0)
+    os._exit(0 if inherited > 0 and inherited & 1 else 1)
+_, status = os.waitpid(pid, 0)
+after_exec = subprocess.check_output(["cat", "/proc/self/status"], text=True)
+print(json.dumps([result, state, status, after_exec]))
+"""
+        result, state, status, after_exec = json.loads(subprocess.check_output([sys.executable, "-c", probe]))
+        self.assertEqual(result, {"rc": 0, "errno": 0, "disabled": True})
+        self.assertGreater(state, 0)
+        self.assertEqual(state & 1, 1)
+        self.assertEqual(status, 0)
+        self.assertRegex(after_exec, r"(?m)^THP_enabled:\s+0$")
+
+    def test_failed_set_reports_errno_even_if_already_disabled(self) -> None:
+        with patch("ctypes.CDLL") as libc, patch("ctypes.get_errno", return_value=errno.EPERM):
+            libc.return_value.prctl.side_effect = [-1, 1]
+            self.assertEqual(readiness.disable_guest_thp(), {"rc": -1, "errno": errno.EPERM, "disabled": False})
 
 
 class HomeWaitTests(unittest.TestCase):

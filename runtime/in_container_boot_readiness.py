@@ -27,6 +27,8 @@ from xml.parsers.expat import ExpatError
 Ratios = tuple[float, float, int]
 ShmCache = dict[str, tuple[int, Ratios]]
 Sampler = Callable[[Path, ShmCache | None], Ratios | None]
+PR_SET_THP_DISABLE = 41
+PR_GET_THP_DISABLE = 42
 PR_SET_MEMORY_MERGE = 67
 IOSURFACE_DAEMON_JOBS = frozenset(
     (
@@ -191,6 +193,23 @@ def _ksm_merge_any(process: Path) -> bool | None:
     except OSError:
         return None
     return any(line.split() == ["ksm_merge_any:", "yes"] for line in stats.splitlines())
+
+
+def disable_guest_thp() -> dict[str, int | bool]:
+    """Keep sparse guest mappings on regular pages across fork and exec."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    libc.prctl.restype = ctypes.c_int
+    rc = libc.prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0)
+    err = ctypes.get_errno()
+    state = libc.prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0)
+    return {
+        "rc": rc,
+        "errno": err if rc != 0 else 0,
+        "disabled": rc == 0 and state > 0 and (state & 1) == 1,
+    }
 
 
 def enable_guest_ksm_if_requested() -> dict[str, int | bool] | None:
