@@ -922,7 +922,7 @@ pub(crate) fn boot_device_with_progress(
         &argv,
         on_progress,
     )?;
-    match finalize_boot_session(
+    finalize_boot_session(
         paths,
         &layout,
         device,
@@ -932,15 +932,12 @@ pub(crate) fn boot_device_with_progress(
         &supervisor,
         lease_guard,
         on_progress,
-    ) {
-        Ok(record) => Ok(record),
-        Err(err) => {
-            daemons.teardown_all();
-            drop(fs::remove_file(&layout.session_json));
-            drop(supervisor.release_session_lease(udid, LeaseOwnerKind::Simctl));
-            Err(err)
-        }
-    }
+    )
+    .inspect_err(|_| {
+        daemons.teardown_all();
+        drop(fs::remove_file(&layout.session_json));
+        drop(supervisor.release_session_lease(udid, LeaseOwnerKind::Simctl));
+    })
 }
 
 #[expect(

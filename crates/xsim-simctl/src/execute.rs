@@ -1567,6 +1567,23 @@ fn home_changed(fd: &std::os::fd::OwnedFd, delay: Duration) -> Option<bool> {
     rustix::io::read(fd, &mut events[..]).ok().map(|n| n > 0)
 }
 
+/// Report a Home confirmed without migration and failed deferred jobs once Home is ready.
+fn push_ready_warnings(phases: &serde_json::Value, warnings: &mut String) {
+    if phases
+        .pointer("/phases_ms/live_home_ms")
+        .is_some_and(serde_json::Value::is_number)
+    {
+        warnings
+            .push_str("xsim: warning: confirmed live SpringBoard Home without a migration plist\n");
+    }
+    if let DeferredJobsStatus::Failed(rc) = DeferredJobsStatus::from_phases(phases) {
+        push_fmt(
+            warnings,
+            format_args!("xsim: warning: deferred bootstrap exited with code {rc}\n"),
+        );
+    }
+}
+
 fn wait_for_bootstatus_home(
     record: &SessionRecord,
     session_dir: &Path,
@@ -1596,22 +1613,8 @@ fn wait_for_bootstatus_home(
                     format_args!("xsim: warning: Home UI unseen after {ms}ms (boot-phases.json)\n"),
                 );
             }
-            if ready
-                && phases
-                    .pointer("/phases_ms/live_home_ms")
-                    .is_some_and(serde_json::Value::is_number)
-            {
-                warnings.push_str(
-                    "xsim: warning: confirmed live SpringBoard Home without a migration plist\n",
-                );
-            }
-            if ready
-                && let DeferredJobsStatus::Failed(rc) = DeferredJobsStatus::from_phases(&phases)
-            {
-                push_fmt(
-                    warnings,
-                    format_args!("xsim: warning: deferred bootstrap exited with code {rc}\n"),
-                );
+            if ready {
+                push_ready_warnings(&phases, warnings);
             }
         }
         if ready {
