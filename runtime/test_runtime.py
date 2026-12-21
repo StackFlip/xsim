@@ -1972,6 +1972,16 @@ int main(void) { return calls; }
                 in_container_boot.METAL_SIM_BRIDGE_DYLIB,
                 bp_metal["Bootstrap"]["ChildDefaults"]["DYLD_INSERT_LIBRARIES"],
             )
+            # A launched app exits at startup without the display compatibility library.
+            spawn_metal = json.loads((sess_metal / "spawn-env.json").read_text())
+            sb_metal = plistlib.loads((sess_metal / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
+            for inserts in (
+                bp_metal["Bootstrap"]["ChildDefaults"]["DYLD_INSERT_LIBRARIES"],
+                spawn_metal["env"]["DYLD_INSERT_LIBRARIES"],
+                sb_metal["EnvironmentVariables"]["DYLD_INSERT_LIBRARIES"],
+            ):
+                names = [Path(item).name for item in inserts.split(":")]
+                self.assertEqual(names.count("XsimCASoftwareSim.dylib"), 1, names)
             manifest_stdio = {
                 **manifest,
                 "bridges": {"spawn_stdio_sim": {"path": str(root / "prepared/bridges/XsimSpawnStdioSim.dylib")}},

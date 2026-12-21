@@ -608,14 +608,8 @@ def stage_boot_configurations(
     )
     capture_ui_logs = debug_logs or os.environ.get("XSIM_CAPTURE_UI_DAEMON_LOGS") == "1"
 
-    # XsimCASoftwareSim.dylib links Metal.framework; under Metal only SpringBoard sets
-    # XSIM_CA_SOFTWARE_RENDERER=1, so keep it off ChildDefaults and other daemons.
-    base_bridge_dylibs = (
-        tuple(name for name in SIM_BRIDGE_DYLIBS if name != "XsimCASoftwareSim.dylib")
-        if metal_enabled
-        else SIM_BRIDGE_DYLIBS
-    )
-    dylibs = (*base_bridge_dylibs, METAL_SIM_BRIDGE_DYLIB) if metal_enabled else base_bridge_dylibs
+    # Launched apps exit at startup without XsimCASoftwareSim.dylib, also under Metal.
+    dylibs = (*SIM_BRIDGE_DYLIBS, METAL_SIM_BRIDGE_DYLIB) if metal_enabled else SIM_BRIDGE_DYLIBS
     sim_inject_paths = [f"/Volumes/SystemRoot/usr/local/libexec/xsim/sim-bridge/{name}" for name in dylibs]
     bridges_meta = manifest.get("bridges")
     bridges_dir = Path(CONTAINER_PREPARED_MOUNT) / "bridges"
@@ -913,8 +907,6 @@ def stage_boot_configurations(
             # Both constructors explicitly skip SpringBoard. Keep app defaults intact.
             app_only = {"XsimWebInspectorSim.dylib", "XsimNetProxySim.dylib"}
             paths = [path for path in sim_inject_paths if Path(path).name not in app_only]
-            if metal_enabled:
-                paths.append("/Volumes/SystemRoot/usr/local/libexec/xsim/sim-bridge/XsimCASoftwareSim.dylib")
             if audio_bridge_darwin is not None:
                 paths.append(audio_bridge_darwin)
             ui_extra["DYLD_INSERT_LIBRARIES"] = ":".join(paths)
