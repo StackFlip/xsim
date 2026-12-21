@@ -351,35 +351,39 @@ indexing, overlay construction and manifest generation without a dyld cache.
 The fixture rejected 26.4. It does not establish cache-free boot or real 26.5
 bridge compatibility.
 
-## Planned desktop VM tests
+## Desktop VM portability and 4-cell validation (2026-12-20 to 2026-12-21)
 
-**Pending setup.** The owner will confirm when all four VMs are ready.
-Keep these VMs and their clean snapshots for repeat testing. The earlier
-disposable Fedora Cloud guests have been removed.
+All 11 planned desktop VMs plus the CachyOS `linux-cachyos-eac` (EAC v2)
+kernel variant were installed and tested on disposable overlays using
+unmodified user-supplied Apple iOS 26.5 (`23F77`) and Xcode 26.6 downloads
+mounted strictly read-only. Release pins in `pins/oci.toml` and
+`pins/forks.toml` remain unchanged. See [portability-matrix.md](portability-matrix.md)
+for the per-distribution table.
 
-| Linux VM | CPU architecture | First check |
-| --- | --- | --- |
-| Fedora 44 Workstation (GNOME) | x86_64 | Reproduce the procfs and mDNS denials with SELinux enforcing |
-| Fedora 44 KDE Plasma | x86_64 | Compare desktop behavior with Fedora GNOME |
-| Ubuntu 26.04 LTS Desktop | x86_64 | Test installation, boot to Home and the viewer on Ubuntu |
-| Ubuntu 26.04 LTS Desktop | ARM64 under QEMU | Check ARM64 builds and container execution before testing translation |
+Key host/runtime fixes landed on `linux-simulator-onboarding` during this
+campaign (`83f480c` through `dfa28bd`):
 
-Use separate clean snapshots for rootless Podman and non-root Docker.
-Keep distribution security defaults. Record the architecture of the running
-Linux kernel, OCI image and selected simulator slice for each test.
+- `83f480c` — Account for reserved RAM and slow cold starts on Linux guests (`15/11/7 GiB` thresholds, `gpud` and Podman launch timeouts).
+- `8c47727` — Limit FUSE privileges to runtime unpack and exclude staging from indexing (`.trackerignore`).
+- `0463020` — Skip ext4 `lost+found` only at the prepared runtime root.
+- `8761332` — Size cache-free boots at `8 GiB` on `11 GiB` hosts and admit matching launch options.
+- `13ab503` — Retire auto-selected Lavapipe after the last device disconnects.
+- `a0233c8` — Allow bounded host swap during cache-free app startup.
+- `951d0d4` — Document launch PID and SpringBoard activation without `appctl`.
+- `a2ad4cc` — Disable SELinux container labels (`--security-opt label=disable`) for Darling boots on enforcing hosts while keeping host SELinux Enforcing.
+- `8060657` — Confirm live SpringBoard Home when migration preferences are missing.
+- `ec9a82b` — Give cold accessibility clients time to register before capturing snapshots.
+- `d5efd53` — Use Docker's bootstrap group when the caller (UID 1000) is already a member (Calamares primary GID 1001).
+- `dfa28bd` — Disable guest transparent huge pages (`PR_SET_THP_DISABLE`) and raise cache-free bounded swap headroom to `8 GiB` (eliminating `anon_thp` inflation on `THP=always` distros).
 
-| Linux architecture | iOS simulator slice | Execution path to test |
-| --- | --- | --- |
-| x86_64 | x86_64 | Darling with universal iOS 26.5 as the baseline |
-| x86_64 | ARM64 | Darling with the Dynarmic-based `mldr-arm64-jit` |
-| ARM64 | x86_64 | FEX running the x86_64 Darling stack |
-| ARM64 | ARM64 | ARM64 Darling without guest CPU translation inside Linux |
+### 4-cell CPU architecture summary
 
-Check launcher integration and runtime preparation before attempting Home
-on each path. The [existing ARM64 checks](PARITY.md) cover builds,
-interfaces and instruction tests. Both translation paths still need a live
-boot. Record QEMU ARM64 results separately from native ARM64 hardware
-and performance measurements.
+| Cell | Linux host | iOS simulator slice | Execution path | Status |
+| --- | --- | --- | --- | --- |
+| Cell 1 | `x86_64` | `x86_64` (iOS 26.5) | Native `x86_64` Darling OCI | Live-verified across all 9 `x86_64` desktop VMs plus `linux-cachyos-eac` (EAC v2, 21/21 local `eac-status` checks). Ubuntu 26.04, Fedora 45 GNOME/KDE (SELinux Enforcing), Debian 13.8 (`trixie-backports` 7.2.11), and Linux Mint 27 (X11) passed both Podman and Docker. openSUSE Tumbleweed passed Docker first try and Podman intermittently after enabling user cgroup delegation and `crun`. EndeavourOS and CachyOS passed Docker first try after `dfa28bd`. Omarchy 4.6.1 (Hyprland Wayland) passed Podman first try and verified tiled Wayland viewer and Indigo input on both engines. |
+| Cell 2 | `ARM64` | `x86_64` (iOS <= 26.5) | FEX-Emu translating `x86_64` Darling OCI | Tested under QEMU TCG (`max,pauth=off,sve=off,sme=off`; not native ARM64 hardware). Host prerequisites (4 KiB pages, 48-bit VA, `FEAT_FP`, `FEAT_CRC32`, `PROCMAP_QUERY`, `SIGRTMIN=34`, direct `0x7fffffe00000` reservation) passed on both Ubuntu 26.04 ARM64 and Fedora 45 ARM64. Fedora `fex-emu-2604-1.fc45` ran static `x86_64` ELF directly and via `binfmt_misc` with translated `PROCMAP_QUERY` and `SIGRTMIN=34`, but stock FEX returned `EEXIST` at `0x7fffffe00000` (stack/commpage overlap). Ubuntu 26.04 ARM64 repos lacked a `fex-emu` package. Live Darling/iOS boot remains open. |
+| Cell 3 | `ARM64` | `ARM64` (iOS 26.5/27+) | Native `ARM64` Darling OCI | Cross-compiled `aarch64-unknown-linux-gnu` host binaries (`xsim`, `xsim-serve`, `xsim-viewer`, `xsim-gpud`) passed `ldd` allowlist, `xsim doctor` engine/FUSE checks, native `linux/arm64` Podman and Docker smoke, and GNOME Wayland `xsim viewer` XSFR rendering on both Ubuntu 26.04 ARM64 and Fedora 45 ARM64 (SELinux Enforcing, zero blocking AVCs). Universal iOS 26.5 DMG headers, `oci/build_runtime_image.py --arch arm64`, and ARM64 adapter sources verified. Blocked on building, pinning, and live-boot-qualifying a `linux/arm64` Darling runtime OCI image. |
+| Cell 4 | `x86_64` | `ARM64` (iOS 26.5/27+) | `mldr-arm64-jit` (Dynarmic A64) | Source review confirmed architecture selection (`MldrArm64Jit`), ABI validation (`guest_abi.rs`), and standalone Dynarmic A64 / ELF differential harness (`guest/arm64-jit`). Darwin Mach-O loading, syscall dispatch, and live `launchd_sim` boot remain unimplemented/unverified. |
 
 ## Remaining gates
 
@@ -387,15 +391,29 @@ and performance measurements.
    against the boot and application workflows. The
    [CoreSimulator prerequisites](runtime-preparation.md) were satisfied on the
    host with Xcode 26.6 and iOS 26.5.
-2. Build and inspect the complete OCI image from source. Verify the published
-   host ABI, cold CLI extraction, compilation and stable metadata after
-   publication on both engines. The unchanged pin
+2. Build and inspect the complete `linux/amd64` OCI image from source. Verify
+   the published host ABI, cold CLI extraction, compilation, and stable
+   metadata after publication on both engines. The unchanged pin
    `sha256:e940c8140d34451be19aa447e27713b90af956322f394fd79ec87e4776abe424`
-   still needs a matching catalog, the compatibility helper, host Python and LLVM 19.
-3. Review the procfs and host socket requirements under Fedora's enforcing
-   policy. Recheck cold startup, including the graphics daemon, and verify
-   Home with and without a cache. No usable screen or meaningful post-boot
-   audit was available. Live app and archive installs, documents, certificates,
-   debugging and hosted XCTest remain blocked by boot. Installer and xtoolbox
-   integration, interrupted real installation and rollback with an existing
-   runtime also remain open.
+   still needs a matching catalog, compatibility helper, host Python, and
+   LLVM 19.
+3. **Cell 3 (`ARM64` Linux x `ARM64` iOS 26.5/27+) and ARM64 release stack:**
+   Build, inspect, publish, pin, and live-boot-qualify the `linux/arm64`
+   Darling runtime OCI image (`oci/build_runtime_image.py --arch arm64`)
+   alongside packaged `aarch64` Linux release artifacts for `xsim` (and
+   coordinated `xtoolbox` and `xdev` ARM64 releases).
+4. **Cell 4 (`x86_64` Linux x `ARM64` iOS 27+):** Wire `mldr-arm64-jit`
+   (`guest/arm64-jit`) into live Darwin Mach-O loading, syscall dispatch,
+   commpage/`TPIDRRO_EL0` handling, and `launchd_sim` boot.
+5. **Cell 2 (`ARM64` Linux x `x86_64` iOS <= 26.5 via FEX-Emu):** Implement
+   and verify FEX loader commpage pre-reservation at `0x7fffffe00000`
+   (resolving the stock-FEX `EEXIST` overlap observed on Fedora 45 ARM64)
+   and qualify `x86_64` Darling container execution on physical ARM64
+   hardware.
+6. **Distro-specific and cache-free reliability follow-ups:** Surface missing
+   user cgroup v2 `memory`/`cpu` delegation (openSUSE Tumbleweed's vendor
+   `Delegate=` drop-in) in `xsim doctor`, investigate `ananicy-cpp` nice-10
+   throttling of rootless Podman on CachyOS, investigate Debian 13 stock
+   `6.12` kernel `launchd_sim` failure vs `7.2` backports, and reduce
+   intermittent cache-free guest `libswiftCore`/`SpringBoard` faults under
+   Lavapipe.
