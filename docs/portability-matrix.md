@@ -20,7 +20,7 @@ test target. A dash means no result has been recorded for that check.
 | Fedora Workstation | arm64 | GNOME | VM | — | — | — | — | — |
 | Fedora KDE Plasma | x86_64 | KDE Plasma | VM | PASS | PASS | PASS | PASS | Fedora 45-13 KDE Plasma, kernel 7.2.11-300.fc45.x86_64, Plasma 6.8.1 Wayland, SELinux Enforcing (45.23-1.fc45, 0 blocking denials), Mesa 26.2.3 Lavapipe, Podman 6.1.3 & Docker 29.7.2, candidate host `ec9a82b` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); strict audit 0/0/0 (587/164 T3), Calendar/Settings via a11y tap (88.8%/93.4% diff), viewer + Indigo input verified |
 | Debian 13 | x86_64 | GNOME | VM | PASS | PASS | PASS | PASS | Debian 13.8, glibc 2.41, GNOME 48.7 Wayland, AppArmor, Mesa 25.0.7 Lavapipe, Podman 5.4.2 & Docker 26.1.5, candidate host `d5efd53` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); stock kernel 6.12.117 failed at `launchd_sim`; passed on official `trixie-backports` 7.2.11 + `vm.mmap_rnd_bits=32` (120 s Home, strict audit 0/0/0, Settings 93.4% diff, viewer + Indigo verified) |
-| Linux Mint | x86_64 | Cinnamon | VM | — | — | — | — | — |
+| Linux Mint | x86_64 | Cinnamon | VM | PASS | PASS | PASS | PASS | Linux Mint 27 Adrien, glibc 2.43, kernel 7.0.0-48-generic, Cinnamon 6.8.7 X11, AppArmor enforcing, Mesa 26.2.4 Lavapipe, Podman 5.7.0 & Docker 29.1.3, candidate host `d5efd53` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); Home 144/157 s, Settings via a11y tap (93.4% diff), strict audit 0/0/0 (385/375 T3), X11 viewer + Indigo input verified |
 | openSUSE Tumbleweed | x86_64 | KDE Plasma | VM | — | — | — | — | — |
 | EndeavourOS | x86_64 | TBD | VM | — | — | — | — | — |
 | Omarchy | x86_64 | Hyprland | VM | — | — | — | — | — |
