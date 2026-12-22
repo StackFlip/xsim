@@ -3052,6 +3052,47 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_display_server_does_not_end_the_session() {
+        let (root, ctx, mut rec) = selector_fixture();
+        let mut serve = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        rec.serve_pid = Some(serve.id());
+        rec.serve_starttime = crate::session::read_proc_starttime(serve.id());
+        crate::store::save_session_record(&ctx.paths, &rec).unwrap();
+        let session_json = device_layout(&ctx.paths, &rec.udid).session_json;
+
+        // The socket gives no usable answer, but both processes run.
+        let (_, active, state, _) = resolve_device_and_session(&ctx, &rec.udid).unwrap();
+        assert_eq!((active.as_ref(), state), (Some(&rec), SessionState::Booted));
+        let boot = exec_boot(&ctx, &rec.udid, false, false);
+        assert_eq!(boot.exit_code, EXIT_INVALID_STATE, "{}", boot.stderr);
+        assert!(session_json.is_file());
+
+        // A server that says it is shutting down is not busy.
+        let sock = root.join("serve.sock");
+        let (stop, server) = spawn_mock_health_response(
+            &sock,
+            r#"{"ok":false,"frames_received":5,"input_connected":true}"#,
+        );
+        assert_eq!(inspect_session_state(&rec), SessionState::Dead);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+
+        // A server that crashed ends the session, even before its parent reaps it.
+        serve.kill().unwrap();
+        while crate::session::read_proc_starttime(serve.id()).is_some() {
+            thread::yield_now();
+        }
+        let (_, active, state, _) = resolve_device_and_session(&ctx, &rec.udid).unwrap();
+        assert_eq!((active, state), (None, SessionState::Dead));
+        assert!(!session_json.exists());
+        serve.wait().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn explicit_boot_ignores_invalid_unrelated_sessions() {
         let (root, ctx, rec) = selector_fixture();
         let other = device_layout(&ctx.paths, "third");

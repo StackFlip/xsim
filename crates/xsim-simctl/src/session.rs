@@ -402,19 +402,27 @@ pub fn inspect_standby_fast(record: &SessionRecord) -> Option<(SessionState, boo
     {
         return Some((SessionState::Standby, true));
     }
-    let Some(health) = probe_serve_health(&record.socket_dir.join("serve.sock")) else {
+    let Some(input_connected) = probe_live_serve(record) else {
         return Some((SessionState::Dead, false));
     };
-    if !health.ok {
-        return Some((SessionState::Dead, false));
+    (proc_alive == Some(true)).then(|| (inspect_live_freeze_state(record), input_connected))
+}
+
+/// Whether the display server of a live session has its input connected, or `None` when it stopped.
+///
+/// A busy host can miss the deadline of one health request. Callers remove the container of a
+/// dead session, so a missing answer counts as a stopped server only when its process is gone.
+fn probe_live_serve(record: &SessionRecord) -> Option<bool> {
+    match probe_serve_health(&record.socket_dir.join("serve.sock")) {
+        Some(health) => health.ok.then_some(health.input_connected),
+        None => (fast_serve_alive(record) == Some(true)).then_some(false),
     }
-    (proc_alive == Some(true)).then(|| (inspect_live_freeze_state(record), health.input_connected))
 }
 
 /// Inspect the persisted container and host `xsim-serve` liveness and freeze state.
 #[must_use]
 pub fn inspect_session_state(record: &SessionRecord) -> SessionState {
-    if !probe_serve_health(&record.socket_dir.join("serve.sock")).is_some_and(|h| h.ok) {
+    if probe_live_serve(record).is_none() {
         return SessionState::Dead;
     }
     match fast_proc_alive(record) {
