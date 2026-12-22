@@ -1552,9 +1552,9 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertIn(f'strcasecmp(s, "{token}") == 0', source)
                 self.assertIn(f"return {enum_val};", source)
 
-    def test_appctl_waits_for_an_app_it_started(self) -> None:
-        # A slow machine can take longer to start an app than one request waits. Terminating it then restarts the
-        # slow work, so every wait must go through the helper that recognises a starting app.
+    def test_appctl_waits_for_a_slow_app_and_replaces_only_an_exited_one(self) -> None:
+        # A slow machine can take a minute to start an app. Terminating it after a timeout restarts the slow work,
+        # so every request shares one long budget and a timeout never ends the app.
         source = (RUNTIME_DIR / "xsim_appctl.m").read_text()
         for name in ("cmd_open", "open_workspace_configured", "open_url_with_frontboard"):
             with self.subTest(function=name):
@@ -1566,8 +1566,8 @@ class RuntimeUnitTests(unittest.TestCase):
                 body = source.split(f"static int {name}(", 1)[1].split("\n}\n", 1)[0]
                 self.assertIn("begin_open(", body)
         # An app that FrontBoard reports as exited never recovers, so both commands replace it at once.
-        self.assertIn("is_reported_exited(openErr) || !app_is_starting(", source)
-        self.assertIn("exited || !app_is_starting(", source)
+        self.assertIn("if (is_reported_exited(openErr) && query_fbs_pid(sysSvc, bid) > 0) {", source)
+        self.assertIn("if (exited && runningPid > 0) {", source)
         launcher = (REPO_ROOT / "adapters" / "kernel" / "bootstrap_runtime_launch.c").read_text()
         (budget,) = re.findall(r"APP_START_SECS = (\d+);", source)
         (watchdog,) = re.findall(r"#define XSIM_LAUNCH_TIMEOUT_DEFAULT (\d+)u", launcher)
