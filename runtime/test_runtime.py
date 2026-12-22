@@ -1070,6 +1070,19 @@ class RuntimeUnitTests(unittest.TestCase):
                     sb = plistlib.loads((sess / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
                     self.assertEqual(sb["EnvironmentVariables"]["DYLD_INSERT_LIBRARIES"].split(":"), expected)
 
+    def test_apps_may_replace_the_home_directory(self) -> None:
+        """launchd_sim does not let a job replace a `Child` value, so an app would share the device's home."""
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = self._stage(Path(tmp), "home")
+            boot = plistlib.loads((staged / "config/launchd_bootstrap.plist").read_bytes())["Bootstrap"]
+            spawn = json.loads((staged / "spawn-env.json").read_text())["env"]
+            for key in ("HOME", "CFFIXED_USER_HOME", "TMPDIR"):
+                with self.subTest(key=key):
+                    self.assertNotIn(key, boot["Child"])
+                    self.assertEqual(boot["ChildDefaults"][key], boot["Self"][key])
+                    self.assertEqual(spawn[key], boot["Self"][key])
+            self.assertIn("SIMULATOR_SHARED_RESOURCES_DIRECTORY", boot["Child"])
+
     def test_display_scale_overrides_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

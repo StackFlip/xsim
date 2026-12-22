@@ -255,6 +255,7 @@ ICONS_CACHE_REL = Path(
     "Containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache"
 )
 
+HOME_KEYS = ("HOME", "CFFIXED_USER_HOME", "TMPDIR")
 RUNTIME_JOB_DIRS = ("System/Library/LaunchDaemons", "System/Library/LaunchAngels")
 
 
@@ -638,11 +639,12 @@ def stage_boot_configurations(
         base_env["XSIM_AUDIO_HOST_BRIDGE"] = "1"
         base_env["XSIM_AUDIO_SOCKET"] = f"{sock_root}/audio.sock"
     child_env: dict[str, str] = {
-        **base_env,
+        **{key: value for key, value in base_env.items() if key not in HOME_KEYS},
         "XSIM_IOSURFACE_HOST_BRIDGE": "1",
     }
-    # Child keys are locked. Allow audio jobs to extend the default inserts.
+    # Child keys are locked. An app gets its own container as home, and audio jobs extend the default inserts.
     child_defaults_env = {
+        **{key: base_env[key] for key in HOME_KEYS},
         "DYLD_INSERT_LIBRARIES": sim_inject,
         "XSIM_BG_NICE_PROGS": ",".join(BACKGROUND_PROGRAMS),
     }
