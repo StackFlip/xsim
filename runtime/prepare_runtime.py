@@ -965,21 +965,21 @@ def extract_toolchain_from_image(image: str, engine: str, toolchain_dir: Path) -
 
 UNPACK_SCRIPT = """
 set -eu
-mkdir -p /ios-mount
-apfs-fuse -o ro /ios.dmg /ios-mount
-trap 'fusermount3 -u /ios-mount || true' EXIT
+mkdir -p /tmp/ios-mount
+apfs-fuse -o ro /ios.dmg /tmp/ios-mount
+trap 'fusermount3 -u /tmp/ios-mount || true' EXIT
 rr=""
 for cand in \\
-    /ios-mount/root/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot \\
-    /ios-mount/root/*.simruntime/Contents/Resources/RuntimeRoot \\
-    /ios-mount/root/RuntimeRoot; do
+    /tmp/ios-mount/root/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot \\
+    /tmp/ios-mount/root/*.simruntime/Contents/Resources/RuntimeRoot \\
+    /tmp/ios-mount/root/RuntimeRoot; do
   if [ -f "$cand/System/Library/CoreServices/SystemVersion.plist" ]; then
     rr="$cand"
     break
   fi
 done
 if [ -z "$rr" ]; then
-  plist=$(find /ios-mount/root -maxdepth 15 \\
+  plist=$(find /tmp/ios-mount/root -maxdepth 15 \\
     -path '*/Contents/Resources/RuntimeRoot/System/Library/CoreServices/SystemVersion.plist' | head -n 1 || true)
   if [ -n "$plist" ]; then
     rr=$(dirname "$(dirname "$(dirname "$(dirname "$plist")")")")

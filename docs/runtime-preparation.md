@@ -99,7 +99,10 @@ The CLI selects the worker from a local pinned image with label
 `io.stackflip.xsim.prepare=1`. The first offline container mounts the DMG
 read-only and gets FUSE access. Only this unpack worker requests `SYS_ADMIN`
 and `apparmor=unconfined` for mounting and unmounting the DMG. Both workers
-drop other capabilities and set `no-new-privileges`.
+drop other capabilities. The second worker always sets `no-new-privileges`.
+The unpack worker sets it under Podman only: under Docker it runs as the
+invoking user, holds no capabilities itself and can mount the DMG only
+through the image's setuid `fusermount3`, which that option disables.
 The second generates the catalog when requested,
 extracts CoreSimulator and runs the compiler without FUSE, using
 the image's own Darling libraries and LLVM 19, the packaged Linux power bridge,
@@ -109,8 +112,10 @@ On SELinux systems the container must already have read access to those files.
 An ordinary Fedora home directory may not allow it.
 The new staging directory uses the shared container label (`:rw,z`) so the
 second worker and later device containers can read the generated files.
-The Docker extraction worker runs with the invoking UID and GID and owns
-its temporary FUSE mount point.
+The Docker extraction worker runs with the invoking UID and GID. Both
+engines mount the DMG on a directory the worker creates below `/tmp`.
+Ubuntu applies its host AppArmor policy for `fusermount3` inside the
+container and rejects mount points outside a short list that includes `/tmp`.
 
 Boot mounts the installed runtime read-only and requests private labels
 (`:rw,Z`) for the managed session and socket directories. When

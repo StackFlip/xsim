@@ -12,6 +12,12 @@ from runtime import prepare_worker  # noqa: E402
 
 
 class GenerationTests(unittest.TestCase):
+    def test_unpack_mounts_the_dmg_below_tmp(self) -> None:
+        # Ubuntu applies its host fusermount3 policy inside the container and rejects other mount points.
+        script = prepare_worker.prep.UNPACK_SCRIPT
+        self.assertIn("apfs-fuse -o ro /ios.dmg /tmp/ios-mount\n", script)
+        self.assertNotIn(" /ios-mount", script)
+
     def test_writable_runtime_refused_before_publication(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)

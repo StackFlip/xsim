@@ -610,28 +610,25 @@ fn image_command(
         "--network=none",
         "--read-only",
         "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
         "--tmpfs",
         "/tmp:rw,nosuid,nodev",
         "--user",
         &format!("{uid}:{gid}"),
     ]);
+    // Docker gives the invoking user no capabilities, so the DMG can be mounted only by the
+    // setuid fusermount3, which no-new-privileges would disable. Podman's root mounts directly.
+    if !(unpack && engine == ContainerEngine::Docker) {
+        cmd.arg("--security-opt=no-new-privileges");
+    }
     if unpack {
-        // fusermount3 checks ownership even on a world-writable sticky tmpfs.
-        let mount = match engine {
-            ContainerEngine::Podman => "/ios-mount:rw,mode=1777".to_owned(),
-            ContainerEngine::Docker => format!("/ios-mount:rw,mode=0700,uid={uid},gid={gid}"),
-        };
         cmd.args([
-            // Ubuntu can otherwise deny fusermount3 unmounting /ios-mount.
+            // Docker's default AppArmor profile denies mounting.
             "--security-opt",
             "apparmor=unconfined",
             "--device",
             "/dev/fuse",
             "--cap-add",
             "SYS_ADMIN",
-            "--tmpfs",
-            &mount,
         ]);
         bind(&mut cmd, &plan.dmg_path, "/ios.dmg", "ro")?;
         // The private staging directory is the only bind we may relabel.
@@ -1886,7 +1883,10 @@ mod worker_tests {
                 assert!(args.contains("--network=none"));
                 assert!(args.contains("--read-only"));
                 assert!(args.contains("--cap-drop=ALL"));
-                assert!(args.contains("--security-opt=no-new-privileges"));
+                // Docker's unpack worker has no capabilities of its own as the invoking user
+                // and can mount only through the setuid helper, which this option disables.
+                let helper = unpack && engine == ContainerEngine::Docker;
+                assert_eq!(args.contains("--security-opt=no-new-privileges"), !helper);
                 assert_eq!(args.matches("--cap-add").count(), usize::from(unpack));
                 assert_eq!(args.contains("--security-opt apparmor=unconfined"), unpack);
                 assert!(args.contains("--pull=never"));
@@ -1896,9 +1896,9 @@ mod worker_tests {
                     let uid = rustix::process::getuid().as_raw();
                     let gid = rustix::process::getgid().as_raw();
                     assert!(args.contains(&format!("--user {uid}:{gid}")));
-                    let mount = format!("/ios-mount:rw,mode=0700,uid={uid},gid={gid}");
-                    assert_eq!(args.contains(&mount), unpack);
                 }
+                // The worker mounts the DMG in a directory it creates below /tmp.
+                assert!(!args.contains("/ios-mount"));
                 assert_eq!(args.contains("SYS_ADMIN"), unpack);
                 assert_eq!(args.contains(":/ios.dmg:ro"), unpack);
                 assert_eq!(args.contains(":/input/coresim:ro"), !unpack);
