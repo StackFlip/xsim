@@ -33,7 +33,7 @@ use xsim_runtime::{
 };
 
 use crate::store::{
-    AppBundleInfo, DeviceLayout, SessionRecord, StoredDevice, device_layout,
+    AppBundleInfo, DeviceLayout, FileLock, SessionRecord, StoredDevice, device_layout,
     generate_uuid_v4_upper, read_bundle_plist, save_session_record,
 };
 
@@ -863,7 +863,7 @@ pub(crate) fn boot_device_with_progress(
     engine: ContainerEngine,
     fresh: bool,
     env_vars: &BTreeMap<String, String>,
-    _device_guard: File,
+    _device_guard: FileLock,
     on_progress: &mut dyn FnMut(&str),
 ) -> Result<(SessionRecord, BootWatch), String> {
     let udid = &device.udid;
@@ -1017,7 +1017,7 @@ fn prepare_cleanup_dirs(root: &Path, prune_inaccessible: bool) {
 pub(crate) fn reap_abandoned_dirs(
     parent: &Path,
     prefix: &str,
-    registry: File,
+    registry: FileLock,
     remove: impl Fn(&Path) -> Result<(), String>,
 ) -> String {
     use std::fmt::Write as _;
@@ -1069,7 +1069,7 @@ pub(crate) fn reap_abandoned_dirs(
     warnings
 }
 
-fn claim_abandoned_dir(entry: &fs::DirEntry) -> std::io::Result<Option<File>> {
+fn claim_abandoned_dir(entry: &fs::DirEntry) -> std::io::Result<Option<FileLock>> {
     if !entry.file_type()?.is_dir() {
         return Ok(None);
     }
@@ -1079,7 +1079,7 @@ fn claim_abandoned_dir(entry: &fs::DirEntry) -> std::io::Result<Option<File>> {
         Err(err) => return Err(err),
     };
     match guard.try_lock() {
-        Ok(()) => Ok(Some(guard)),
+        Ok(()) => Ok(Some(FileLock::from_locked(guard))),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(err)) => Err(err),
     }
@@ -3218,7 +3218,7 @@ pub(crate) fn confirmed_standby(record: &SessionRecord) -> bool {
 
 /// Keep thaw and shutdown out of the prewarm copy window. Missing directories
 /// are normal during cleanup of a partially prepared or abandoned session.
-fn thaw_guard(record: &SessionRecord) -> Result<Option<File>, String> {
+fn thaw_guard(record: &SessionRecord) -> Result<Option<FileLock>, String> {
     let lock = match File::open(&record.session_dir) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -3226,7 +3226,7 @@ fn thaw_guard(record: &SessionRecord) -> Result<Option<File>, String> {
     };
     lock.lock_shared()
         .map_err(|err| format!("lock session: {err}"))?;
-    Ok(Some(lock))
+    Ok(Some(FileLock::from_locked(lock)))
 }
 
 /// Resume a standby simulator via direct cgroup v2 thaw without redundant health polling.
@@ -5006,6 +5006,7 @@ esac
         fs::create_dir(root.join(".deleted-two"))?;
         let registry = File::open(&root)?;
         registry.lock()?;
+        let registry = FileLock::from_locked(registry);
         let warnings = reap_abandoned_dirs(&root, ".deleted-", registry, |_| Err("blocked".into()));
         assert_eq!(warnings.matches("warning:").count(), 2);
         assert!(warnings.contains(".deleted-one failed: blocked"));

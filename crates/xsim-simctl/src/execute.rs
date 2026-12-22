@@ -21,9 +21,9 @@ use crate::session::{
     wait_for_boot_ready_since,
 };
 use crate::store::{
-    DeviceSet, SessionRecord, StoredDevice, device_layout, find_app_bundle, generate_uuid_v4_upper,
-    load_device_set, load_session_record, now_epoch_secs, resolve_device, resolve_runtime_in_dir,
-    update_device_set,
+    DeviceSet, FileLock, SessionRecord, StoredDevice, device_layout, find_app_bundle,
+    generate_uuid_v4_upper, load_device_set, load_session_record, now_epoch_secs, resolve_device,
+    resolve_runtime_in_dir, update_device_set,
 };
 use crate::{
     AppContainerKind, DeleteTarget, DeviceEntry, DeviceListJson, DeviceTypeEntry,
@@ -543,7 +543,7 @@ fn lock_selection<'a>(
     ctx: &SimctlContext,
     devices: impl Iterator<Item = &'a StoredDevice>,
     operation: &str,
-) -> Result<Vec<(String, fs::File)>, SimctlOutcome> {
+) -> Result<Vec<(String, FileLock)>, SimctlOutcome> {
     let mut locked = Vec::new();
     for dev in devices {
         let layout = device_layout(&ctx.paths, &dev.udid);
@@ -667,7 +667,7 @@ fn delete_devices(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
 // cannot recreate a detached directory. Restore all names if publication fails.
 fn detach_devices(
     paths: &XsimPaths,
-    locked: &[(String, fs::File)],
+    locked: &[(String, FileLock)],
 ) -> Result<Vec<PathBuf>, String> {
     let registry = crate::store::lock_device_set(paths)?;
     let mut set = load_device_set(paths)?;
@@ -1876,7 +1876,7 @@ fn exec_terminate(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> Simct
 pub(crate) fn offline_guard(
     ctx: &SimctlContext,
     dev: &StoredDevice,
-) -> Result<fs::File, SimctlOutcome> {
+) -> Result<FileLock, SimctlOutcome> {
     let guard = crate::snapshot::device_guard(ctx, dev, crate::snapshot::DeviceAccess::Offline)
         .map_err(|e| SimctlOutcome::err(1, e))?;
     let (_, _, state, _) = resolve_device_and_session(ctx, &dev.udid)
@@ -1891,7 +1891,7 @@ pub(crate) fn app_mutation_guard(
     ctx: &SimctlContext,
     dev: &StoredDevice,
     state: SessionState,
-) -> Result<fs::File, SimctlOutcome> {
+) -> Result<FileLock, SimctlOutcome> {
     if state == SessionState::Dead {
         return offline_guard(ctx, dev);
     }
@@ -3587,7 +3587,7 @@ mod tests {
         // A concurrent publisher must not stall shutdown.
         assert_eq!(capture(), Ok(None));
         invalidate();
-        drop(guard);
+        guard.unlock().unwrap();
         assert_eq!(capture(), Ok(None));
         assert!(!templates.join(key).exists());
     }

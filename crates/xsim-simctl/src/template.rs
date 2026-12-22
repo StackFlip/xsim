@@ -14,7 +14,8 @@ use xsim_runtime::{ContainerEngine, DiscoveredRuntime};
 use crate::execute::DeferredJobsStatus;
 use crate::session::{SessionState, inspect_session_state};
 use crate::store::{
-    DeviceLayout, SessionRecord, StoredDevice, device_layout, load_session_record, now_epoch_secs,
+    DeviceLayout, FileLock, SessionRecord, StoredDevice, device_layout, load_session_record,
+    now_epoch_secs,
 };
 
 const TEMPLATE_SCHEMA_VERSION: u32 = 1;
@@ -388,14 +389,14 @@ fn open_template_lock(root: &Path, key: &str) -> Result<File, String> {
         .map_err(|e| format!("open template lock failed: {e}"))
 }
 
-fn lock_template(root: &Path, key: &str, mode: LockMode) -> Result<File, String> {
+fn lock_template(root: &Path, key: &str, mode: LockMode) -> Result<FileLock, String> {
     let lock = open_template_lock(root, key)?;
     match mode {
         LockMode::Shared => lock.lock_shared(),
         LockMode::Exclusive => lock.lock(),
     }
     .map_err(|e| format!("flock template `{key}` failed: {e}"))?;
-    Ok(lock)
+    Ok(FileLock::from_locked(lock))
 }
 
 /// Lock before validating metadata so a publisher cannot replace the selected tree.
@@ -403,7 +404,7 @@ pub(crate) fn lock_matching_template(
     paths: &XsimPaths,
     runtime: &DiscoveredRuntime,
     engine: ContainerEngine,
-) -> Result<Option<(PathBuf, File)>, String> {
+) -> Result<Option<(PathBuf, FileLock)>, String> {
     let root = templates_root(paths);
     if !root.is_dir() {
         return Ok(None);
@@ -533,7 +534,7 @@ fn lock_idle_device(
     paths: &XsimPaths,
     dev: &StoredDevice,
     layout: &DeviceLayout,
-) -> Result<Option<File>, String> {
+) -> Result<Option<FileLock>, String> {
     let Some(guard) = try_device_lock(layout)? else {
         return Ok(None);
     };
@@ -545,7 +546,7 @@ fn lock_idle_device(
     Ok(Some(guard))
 }
 
-pub(crate) fn try_device_lock(layout: &DeviceLayout) -> Result<Option<File>, String> {
+pub(crate) fn try_device_lock(layout: &DeviceLayout) -> Result<Option<FileLock>, String> {
     let guard = match File::open(&layout.device_dir) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -556,7 +557,7 @@ pub(crate) fn try_device_lock(layout: &DeviceLayout) -> Result<Option<File>, Str
         Err(fs::TryLockError::WouldBlock) => return Ok(None),
         Err(e) => return Err(format!("lock device dir: {e}")),
     }
-    Ok(Some(guard))
+    Ok(Some(FileLock::from_locked(guard)))
 }
 
 // Only the exclusive holder of this engine's key may reap its abandoned staging trees.
@@ -629,6 +630,7 @@ pub(crate) fn auto_capture(
         Err(fs::TryLockError::WouldBlock) => return Ok(None),
         Err(e) => return Err(format!("lock template {key}: {e}")),
     }
+    let _guard = FileLock::from_locked(guard);
     let dir = root.join(&key);
     if load_template_meta(&dir).is_some_and(|meta| {
         meta.runtime_identifier == dev.runtime_identifier
@@ -650,8 +652,11 @@ pub(crate) fn auto_capture(
     }
     let _frozen_guard = if let Some(record) = frozen {
         let lock = File::open(&layout.session_dir).map_err(|e| format!("open session dir: {e}"))?;
-        if lock.try_lock().is_err()
-            || record.engine != engine.as_str()
+        if lock.try_lock().is_err() {
+            return Ok(None);
+        }
+        let lock = FileLock::from_locked(lock);
+        if record.engine != engine.as_str()
             || load_session_record(paths, &dev.udid)?.as_ref() != Some(record)
             || !crate::session::confirmed_standby(record)
         {
@@ -1190,6 +1195,42 @@ mod tests {
     }
 
     #[test]
+    fn released_locks_are_free_while_a_forked_child_still_holds_a_copy() {
+        let (root, paths, dev) = migrated_device();
+        let layout = device_layout(&paths, &dev.udid);
+        let templates = templates_root(&paths);
+        // A child of another thread shares every open descriptor until it executes its program.
+        let guard = try_device_lock(&layout).unwrap().unwrap();
+        let inherited = guard.try_clone().unwrap();
+        assert!(try_device_lock(&layout).unwrap().is_none());
+        drop(guard);
+        assert!(try_device_lock(&layout).unwrap().is_some());
+        drop(inherited);
+
+        for mode in [LockMode::Shared, LockMode::Exclusive] {
+            let guard = lock_template(&templates, "key", mode).unwrap();
+            let inherited = guard.try_clone().unwrap();
+            let other = open_template_lock(&templates, "key").unwrap();
+            assert!(other.try_lock().is_err());
+            drop(guard);
+            assert!(other.try_lock().is_ok());
+            drop(inherited);
+        }
+
+        let registry = crate::store::lock_device_set(&paths).unwrap();
+        let inherited = registry.try_clone().unwrap();
+        drop(registry);
+        let mut waits = 0;
+        let path = paths.state_dir.join("devices/.device_set.lock");
+        drop(crate::store::lock_file_with_notice(&path, |_| {
+            waits += 1;
+            inherited.unlock().unwrap();
+        }));
+        assert_eq!(waits, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn auto_capture_reaps_only_dead_staging_directories_for_the_locked_key() {
         let (root, paths, dev) = migrated_device();
         let layout = device_layout(&paths, &dev.udid);
@@ -1227,7 +1268,7 @@ mod tests {
         }
         assert!(link.is_symlink());
         assert!(file.is_file());
-        drop(boot);
+        boot.unlock().unwrap();
         fs::write(&layout.session_json, "{").unwrap();
         assert!(capture().is_err());
         fs::remove_file(&layout.session_json).unwrap();

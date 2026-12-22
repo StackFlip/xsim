@@ -1,6 +1,7 @@
 //! Prepare unencrypted iOS bundles for simulator installation without changing the input.
 
 use crate::install_archive::{download_archive, extract_archive};
+use crate::store::FileLock;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
@@ -90,7 +91,7 @@ const INSTALL_PREFIX: &str = "xsim-install-";
 pub(crate) fn reap_install_staging(parent: &Path) -> String {
     let registry = match File::open(parent).and_then(|file| {
         file.lock()?;
-        Ok(file)
+        Ok(FileLock::from_locked(file))
     }) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return String::new(),
@@ -110,7 +111,7 @@ pub(crate) fn reap_install_staging(parent: &Path) -> String {
 #[derive(Debug)]
 pub struct PreparedInstallApp {
     app: PathBuf,
-    scratch: Option<(PathBuf, File)>,
+    scratch: Option<(PathBuf, FileLock)>,
 }
 
 impl PreparedInstallApp {
@@ -129,10 +130,12 @@ impl PreparedInstallApp {
         // diagnostic only, since the kernel releases the lock even on SIGKILL.
         let registry = File::open(scratch_parent)?;
         registry.lock()?;
+        let _registry = FileLock::from_locked(registry);
         let root = scratch_parent.join(format!("{INSTALL_PREFIX}{id}"));
         fs::DirBuilder::new().mode(0o700).create(&root)?;
         let guard = File::open(&root)?;
         guard.lock()?;
+        let guard = FileLock::from_locked(guard);
         let (path, _) = self.scratch.insert((root, guard));
         fs::write(path.join(".owner-pid"), std::process::id().to_string())?;
         Ok(path)
