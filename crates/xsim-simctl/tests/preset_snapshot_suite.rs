@@ -344,6 +344,14 @@ fn check_missing_bridge(ctx: &SimctlContext) {
             format!("simctl {label}: in-guest appctl bridge is unavailable\n")
         );
     }
+    // Starting the program without SpringBoard would report success for an app that never shows.
+    let launched = run(ctx, "launch Phone com.apple.Preferences");
+    assert_eq!(launched.exit_code, EXIT_UNSUPPORTED);
+    assert_eq!(launched.stdout, "");
+    assert_eq!(
+        launched.stderr,
+        "simctl launch com.apple.Preferences: in-guest appctl bridge is unavailable\n"
+    );
     let data = device_layout(&ctx.paths, ID).data_dir;
     assert!(
         !data

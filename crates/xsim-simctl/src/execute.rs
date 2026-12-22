@@ -16,9 +16,8 @@ use xsim_runtime::{
 
 use crate::session::{
     SessionState, extract_simctl_child_env, inspect_session_state, inspect_standby_fast,
-    launch_app_in_device, record_video_device, resume_device, resume_device_fast,
-    screenshot_device, shutdown_device, spawn_in_device_with_env, standby_device,
-    wait_for_boot_ready_since,
+    record_video_device, resume_device, resume_device_fast, screenshot_device, shutdown_device,
+    spawn_in_device_with_env, standby_device, wait_for_boot_ready_since,
 };
 use crate::store::{
     DeviceSet, FileLock, SessionRecord, StoredDevice, device_layout, find_app_bundle,
@@ -1796,21 +1795,14 @@ fn exec_launch(
         Ok(tuple) => tuple,
         Err(out) => return out,
     };
-    let rt = find_device_runtime(&runtimes, &dev);
-    if let Some(appctl) = appctl_darwin_path(rt) {
-        let child_env = collect_simctl_child_env(&ctx.env_vars);
-        return exec_launch_via_appctl(&record, &appctl, bundle_id, args, &child_env);
-    }
-    let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
-    let bundle = match find_app_bundle(rt, &data_dir, bundle_id) {
-        Ok(b) => b,
-        Err(err) => return SimctlOutcome::err(1, err),
+    let Some(appctl) = appctl_darwin_path(find_device_runtime(&runtimes, &dev)) else {
+        return SimctlOutcome::err(
+            EXIT_UNSUPPORTED,
+            format!("simctl launch {bundle_id}: in-guest appctl bridge is unavailable"),
+        );
     };
-    let runtime_root = rt.map_or(data_dir.as_path(), |r| r.manifest.runtime_root.as_path());
-    match launch_app_in_device(&record, &bundle, runtime_root, args) {
-        Ok(pid) => SimctlOutcome::ok_text(format!("{bundle_id}: {pid}\n")),
-        Err(err) => SimctlOutcome::err(1, err),
-    }
+    let child_env = collect_simctl_child_env(&ctx.env_vars);
+    exec_launch_via_appctl(&record, &appctl, bundle_id, args, &child_env)
 }
 
 fn collect_simctl_child_env(env_vars: &BTreeMap<String, String>) -> BTreeMap<String, String> {

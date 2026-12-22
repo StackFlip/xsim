@@ -28,13 +28,13 @@ use xsim_runtime::supervisor::{
 };
 use xsim_runtime::tz::{is_valid_timezone_name, resolve_host_timezone};
 use xsim_runtime::{
-    CONTAINER_SESSION_MOUNT, ContainerEngine, DiscoveredRuntime, EMBEDDED_IN_CONTAINER_BOOT_PY,
-    PreparedSessionLaunch, SpawnEnv, build_exec_spawn_argv_with_env, ensure_oci_image_present,
+    ContainerEngine, DiscoveredRuntime, EMBEDDED_IN_CONTAINER_BOOT_PY, PreparedSessionLaunch,
+    SpawnEnv, build_exec_spawn_argv_with_env, ensure_oci_image_present,
 };
 
 use crate::store::{
-    AppBundleInfo, DeviceLayout, FileLock, SessionRecord, StoredDevice, device_layout,
-    generate_uuid_v4_upper, read_bundle_plist, save_session_record,
+    DeviceLayout, FileLock, SessionRecord, StoredDevice, device_layout, generate_uuid_v4_upper,
+    read_bundle_plist, save_session_record,
 };
 
 // Allow ten seconds beyond the maximum guest launch watchdog.
@@ -3995,74 +3995,6 @@ pub fn merge_launcher_diag(exit_code: i32, launcher_stdout: &str, child_stderr: 
     child_stderr.to_owned()
 }
 
-/// Launch an installed/system iOS app bundle inside the running simulator and return its guest PID.
-///
-/// # Errors
-/// Returns an error string if the app executable cannot be resolved, container launch fails, or PID times out.
-pub fn launch_app_in_device(
-    record: &SessionRecord,
-    bundle: &AppBundleInfo,
-    runtime_root: &Path,
-    args: &[String],
-) -> Result<u32, String> {
-    let spawn_env_path = record.session_dir.join("spawn-env.json");
-    let spawn_text = fs::read_to_string(&spawn_env_path)
-        .map_err(|e| format!("read `{}` failed: {e}", spawn_env_path.display()))?;
-    let spawn_env: SpawnEnv = serde_json::from_str(&spawn_text)
-        .map_err(|e| format!("parse `{}` failed: {e}", spawn_env_path.display()))?;
-    let engine = ContainerEngine::parse_name(&record.engine)
-        .map_err(|e| format!("invalid engine in session.json: {e}"))?;
-
-    let guest_exec = map_app_exec_to_darwin(record, bundle, runtime_root, &spawn_env)?;
-    let nonce = format!("{}-{}", process::id(), now_nanos());
-    let out_darwin = format!("{}/launch-{nonce}.stdout.log", spawn_env.logs_darwin);
-    let err_darwin = format!("{}/launch-{nonce}.stderr.log", spawn_env.logs_darwin);
-    let meta_host = record.session_dir.join(format!("launch-{nonce}.meta.log"));
-    let meta_container = format!("{CONTAINER_SESSION_MOUNT}/launch-{nonce}.meta.log");
-
-    let mut launch_env = BTreeMap::new();
-    if let Some(audio_dylib) = &spawn_env.audio_dylib_darwin {
-        launch_env.insert("DYLD_INSERT_LIBRARIES".to_owned(), audio_dylib.clone());
-    }
-    let (prog, base_exec) = build_exec_spawn_argv_with_env(
-        engine,
-        &record.container_name,
-        &spawn_env,
-        &out_darwin,
-        &err_darwin,
-        &guest_exec,
-        args,
-        &launch_env,
-    );
-    let Some(after_exec) = base_exec.get(2..) else {
-        return Err("internal exec argv build error".to_owned());
-    };
-    let mut detached_argv = vec![
-        "exec".to_owned(),
-        "-d".to_owned(),
-        record.container_name.clone(),
-        "sh".to_owned(),
-        "-c".to_owned(),
-        "meta=\"$1\"; shift; exec \"$@\" >\"$meta\" 2>&1".to_owned(),
-        "_".to_owned(),
-        meta_container,
-    ];
-    detached_argv.extend_from_slice(after_exec);
-
-    let out = bounded_output(Command::new(prog).args(&detached_argv), ENGINE_TIMEOUT)
-        .map_err(|e| format!("`{prog} exec -d` failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "`{prog} exec -d` failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-
-    let res = poll_launch_pid(&meta_host, &bundle.bundle_id);
-    drop(fs::remove_file(&meta_host));
-    res
-}
-
 fn append_dyld_insert(env: &mut BTreeMap<String, String>, dylib: &str) {
     match env.get_mut("DYLD_INSERT_LIBRARIES") {
         Some(existing) if !existing.is_empty() => {
@@ -4073,55 +4005,6 @@ fn append_dyld_insert(env: &mut BTreeMap<String, String>, dylib: &str) {
             env.insert("DYLD_INSERT_LIBRARIES".to_owned(), dylib.to_owned());
         }
     }
-}
-
-fn poll_launch_pid(meta_path: &Path, bundle_id: &str) -> Result<u32, String> {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if meta_path.is_file() {
-            let content = fs::read_to_string(meta_path).unwrap_or_default();
-            if let Some(pid) = extract_actual_child_pid(&content) {
-                return Ok(pid);
-            }
-            if content.contains("result=") && content.contains("actual_child_pid=-1") {
-                return Err(format!(
-                    "failed to launch `{bundle_id}`: {}",
-                    content.trim()
-                ));
-            }
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    Err(format!("timed out waiting for `{bundle_id}` launch PID"))
-}
-
-fn extract_actual_child_pid(text: &str) -> Option<u32> {
-    let marker = "actual_child_pid=";
-    let pos = text.find(marker)?;
-    let after = text.get(pos + marker.len()..)?;
-    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse::<u32>().ok().filter(|&n| n > 0)
-}
-
-fn map_app_exec_to_darwin(
-    record: &SessionRecord,
-    bundle: &AppBundleInfo,
-    runtime_root: &Path,
-    spawn_env: &SpawnEnv,
-) -> Result<String, String> {
-    if bundle.is_system {
-        let rel = bundle
-            .executable_path
-            .strip_prefix(runtime_root)
-            .map_err(|_| "system bundle path is outside runtime_root".to_owned())?;
-        return Ok(format!("{}/{}", spawn_env.overlay_darwin, rel.display()));
-    }
-    let data_dir = record.session_dir.join("device").join("data");
-    let rel = bundle
-        .executable_path
-        .strip_prefix(&data_dir)
-        .map_err(|_| "installed bundle path is outside device data dir".to_owned())?;
-    Ok(format!("{}/{}", spawn_env.data_darwin, rel.display()))
 }
 
 /// Relative path inside device data staging offline `simctl install` bundles for boot registration.
