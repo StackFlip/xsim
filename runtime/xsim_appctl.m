@@ -305,6 +305,40 @@ static int query_fbs_pid(id sysSvc, NSString *bid) {
     return ((int(*)(id, SEL, id))objc_msgSend)(sysSvc, pidSel, bid);
 }
 
+// The first start of a large app can take longer than one open request waits. Terminating it then only repeats the
+// slow work, so a request keeps waiting while the app that this command started is coming up. The budget leaves time
+// for the remaining requests before the 120-second launcher watchdog.
+static const int64_t APP_START_SECS = 75;
+static int open_initial_pid = -1;
+static dispatch_time_t open_start_deadline = 0;
+
+static void begin_open(id sysSvc, NSString *bid) {
+    open_initial_pid = query_fbs_pid(sysSvc, bid);
+    open_start_deadline = dispatch_time(DISPATCH_TIME_NOW, APP_START_SECS * (int64_t)NSEC_PER_SEC);
+}
+
+// An app that was already running when the command began is not starting: if it does not answer, it is stuck.
+static BOOL app_is_starting(id sysSvc, NSString *bid) {
+    int pid = query_fbs_pid(sysSvc, bid);
+    return pid > 0 && pid != open_initial_pid;
+}
+
+static BOOL app_start_timed_out(id sysSvc, NSString *bid) {
+    return dispatch_time(DISPATCH_TIME_NOW, 0) >= open_start_deadline && app_is_starting(sysSvc, bid);
+}
+
+static BOOL wait_for_open(dispatch_semaphore_t sem, int64_t seconds, id sysSvc, NSString *bid) {
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, seconds * (int64_t)NSEC_PER_SEC)) == 0) {
+        return YES;
+    }
+    while (dispatch_time(DISPATCH_TIME_NOW, 0) < open_start_deadline && app_is_starting(sysSvc, bid)) {
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC)) == 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static int cmd_container(const char *bundle_id, const char *kind) {
     if (!load_fw("/System/Library/Frameworks/CoreServices.framework/CoreServices")) {
         return 2;
@@ -364,6 +398,19 @@ static BOOL is_fbs_not_found(NSError *error) {
     return NO;
 }
 
+// FrontBoard can report a running app as exited when it recorded the process just before the exec that turned it into
+// the app. Every later request to that process fails the same way, so only a new process helps.
+static BOOL is_reported_exited(NSError *error) {
+    const int maxErrorDepth = 8;
+    for (int depth = 0; error && depth < maxErrorDepth; ++depth) {
+        if ([error.domain isEqualToString:@"FBSOpenApplicationServiceErrorDomain"] && error.code == 3) {
+            return YES;
+        }
+        error = error.userInfo[NSUnderlyingErrorKey];
+    }
+    return NO;
+}
+
 static NSString *fbs_string_const(const char *sym, NSString *fallback) {
     void *ptr = dlsym(RTLD_DEFAULT, sym);
     if (ptr) {
@@ -383,6 +430,8 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
     Class svcCls = objc_getClass("FBSOpenApplicationService");
     Class sysCls = objc_getClass("FBSSystemService");
     id sysSvc = sysCls ? ((id(*)(Class, SEL))objc_msgSend)(sysCls, sel_registerName("sharedService")) : nil;
+
+    begin_open(sysSvc, bid);
 
     NSMutableDictionary<NSString *, NSString *> *childEnv = collect_simctl_child_env();
     NSMutableDictionary *openOptsDict = nil;
@@ -425,7 +474,7 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
                     dispatch_semaphore_signal(sem);
                 };
                 ((void(*)(id, SEL, id, id, id))objc_msgSend)(svc, openSel, bid, openOpts, cb);
-                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+                (void)wait_for_open(sem, 15, sysSvc, bid);
                 if (done && !openErr) {
                     int pid = query_fbs_pid(sysSvc, bid);
                     if (pid <= 0 && handleOut && [handleOut respondsToSelector:sel_registerName("pid")]) {
@@ -441,7 +490,8 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
                 fprintf(stderr, "FBSOpenApplicationService err=%s\n",
                         openErr ? [[openErr description] UTF8String] : "timeout");
                 if (attempt + 1 < maxAttempts) {
-                    if (query_fbs_pid(sysSvc, bid) > 0) {
+                    if (query_fbs_pid(sysSvc, bid) > 0
+                        && (is_reported_exited(openErr) || !app_is_starting(sysSvc, bid))) {
                         fprintf(stderr, "relaunch: terminating existing %s before retry\n", bundle_id);
                         (void)cmd_terminate(bundle_id);
                         usleep(300000);
@@ -474,8 +524,8 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
                 dispatch_semaphore_signal(sem2);
             };
             ((void(*)(id, SEL, id, id, id))objc_msgSend)(sysSvc, openSys, bid, openOptsDict, cb2);
-            long w = dispatch_semaphore_wait(sem2, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
-            if (w == 0 && !sysErr) {
+            BOOL answered = wait_for_open(sem2, 15, sysSvc, bid);
+            if (answered && !sysErr) {
                 int pid = query_fbs_pid(sysSvc, bid);
                 printf("pid=%d\n", pid > 0 ? pid : 0);
                 return 0;
@@ -517,14 +567,17 @@ static int cmd_terminate(const char *bundle_id) {
     return 1;
 }
 
-typedef enum { OpenFailed, OpenRetry, OpenSucceeded } OpenResult;
+typedef enum { OpenFailed, OpenRetry, OpenExited, OpenSucceeded } OpenResult;
 
 static OpenResult url_failure(NSError *error) {
+    if (is_reported_exited(error)) {
+        return OpenExited;
+    }
     // LaunchServices can wrap a FrontBoard failure in an underlying error.
     const int maxErrorDepth = 8;
     for (int depth = 0; error && depth < maxErrorDepth; ++depth) {
         if ([error.domain isEqualToString:@"FBSOpenApplicationServiceErrorDomain"] &&
-            (error.code == 3 || error.code == 4 || error.code == 5)) {
+            (error.code == 4 || error.code == 5)) {
             return OpenRetry;
         }
         if ([error.domain isEqualToString:NSPOSIXErrorDomain] &&
@@ -555,7 +608,7 @@ static OpenResult open_workspace_options(id ws, NSURL *url, const char *selector
     return ok && !err ? OpenSucceeded : url_failure(err);
 }
 
-static OpenResult open_workspace_configured(id ws, NSURL *url) {
+static OpenResult open_workspace_configured(id ws, NSURL *url, id sysSvc, NSString *bundleId) {
     SEL sel = sel_registerName("openURL:configuration:completionHandler:");
     if (![ws respondsToSelector:sel]) {
         return OpenFailed;
@@ -571,7 +624,7 @@ static OpenResult open_workspace_configured(id ws, NSURL *url) {
         dispatch_semaphore_signal(sem);
     };
     ((void(*)(id, SEL, id, id, id))objc_msgSend)(ws, sel, url, cfg, cb);
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC)) != 0) {
+    if (!wait_for_open(sem, 12, sysSvc, bundleId)) {
         fprintf(stderr, "openURL:configuration:completionHandler: timed out\n");
         return OpenRetry;
     }
@@ -580,18 +633,23 @@ static OpenResult open_workspace_configured(id ws, NSURL *url) {
     return result && !err ? OpenSucceeded : url_failure(err);
 }
 
-static OpenResult open_url_via_workspace(NSURL *url, BOOL settings) {
+static OpenResult open_url_via_workspace(NSURL *url, BOOL settings, id sysSvc, NSString *bundleId) {
     id ws = get_default_workspace();
     if (!ws) {
         return OpenFailed;
     }
     const char *sensitive = "openSensitiveURL:withOptions:error:";
-    OpenResult first = settings ? open_workspace_options(ws, url, sensitive) : open_workspace_configured(ws, url);
-    if (first == OpenSucceeded) {
+    OpenResult first = settings
+        ? open_workspace_options(ws, url, sensitive)
+        : open_workspace_configured(ws, url, sysSvc, bundleId);
+    if (first == OpenSucceeded || first == OpenExited
+        || (first == OpenRetry && !settings && app_is_starting(sysSvc, bundleId))) {
         return first;
     }
-    OpenResult second = settings ? open_workspace_configured(ws, url) : open_workspace_options(ws, url, sensitive);
-    if (second == OpenSucceeded) {
+    OpenResult second = settings
+        ? open_workspace_configured(ws, url, sysSvc, bundleId)
+        : open_workspace_options(ws, url, sensitive);
+    if (second == OpenSucceeded || second == OpenExited) {
         return second;
     }
     OpenResult failure = first == OpenRetry ? first : second;
@@ -609,7 +667,7 @@ static OpenResult open_url_via_workspace(NSURL *url, BOOL settings) {
     return options == OpenRetry ? options : failure;
 }
 
-static OpenResult open_url_with_frontboard(NSURL *url, NSString *bundleId) {
+static OpenResult open_url_with_frontboard(NSURL *url, id sysSvc, NSString *bundleId) {
     OpenResult failure = OpenFailed;
     NSString * const *symPtr = (NSString * const *)dlsym(RTLD_DEFAULT, "FBSOpenApplicationOptionKeyPayloadURL");
     NSString *payloadKey = (symPtr && *symPtr) ? *symPtr : @"__PayloadURL";
@@ -632,20 +690,21 @@ static OpenResult open_url_with_frontboard(NSURL *url, NSString *bundleId) {
             dispatch_semaphore_signal(sem);
         };
         ((void(*)(id, SEL, id, id, id))objc_msgSend)(svc, openSel, bundleId, openOpts, cb);
-        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0) {
+        if (wait_for_open(sem, 10, sysSvc, bundleId)) {
             if (!openErr) {
                 return OpenSucceeded;
             }
             fprintf(stderr, "FBS openURL %s: %s\n", bundleId.UTF8String, openErr.description.UTF8String);
             failure = url_failure(openErr);
+            if (failure == OpenExited) {
+                return failure;
+            }
         } else {
             fprintf(stderr, "FBS openURL %s timed out\n", bundleId.UTF8String);
             failure = OpenRetry;
         }
     }
 
-    Class sysCls = objc_getClass("FBSSystemService");
-    id sysSvc = ((id(*)(Class, SEL))objc_msgSend)(sysCls, sel_registerName("sharedService"));
     SEL openSys = sel_registerName("openApplication:options:withResult:");
     if ([sysSvc respondsToSelector:openSys]) {
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -655,7 +714,7 @@ static OpenResult open_url_with_frontboard(NSURL *url, NSString *bundleId) {
             dispatch_semaphore_signal(sem);
         };
         ((void(*)(id, SEL, id, id, id))objc_msgSend)(sysSvc, openSys, bundleId, optsDict, cb);
-        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0) {
+        if (wait_for_open(sem, 10, sysSvc, bundleId)) {
             if (!sysErr) {
                 return OpenSucceeded;
             }
@@ -764,27 +823,37 @@ static int cmd_openurl(const char *raw_url) {
         return 2;
     }
     if (!settings && !web) {
-        return open_url_via_workspace(url, NO) == OpenSucceeded ? 0 : 1;
+        return open_url_via_workspace(url, NO, nil, nil) == OpenSucceeded ? 0 : 1;
     }
     BOOL hasFrontBoard = load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices");
     Class sysCls = hasFrontBoard ? objc_getClass("FBSSystemService") : Nil;
     id sysSvc = sysCls ? ((id(*)(Class, SEL))objc_msgSend)(sysCls, sel_registerName("sharedService")) : nil;
     NSString *bundleId = settings ? @"com.apple.Preferences" : @"com.apple.mobilesafari";
+    begin_open(sysSvc, bundleId);
     const int maxAttempts = 3;
     const NSTimeInterval retryDelay = 1.5;
     for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
-        OpenResult workspace = open_url_via_workspace(primaryUrl, settings);
+        OpenResult workspace = open_url_via_workspace(primaryUrl, settings, sysSvc, bundleId);
         if (workspace == OpenSucceeded) {
             return 0;
         }
-        OpenResult frontBoard = hasFrontBoard ? open_url_with_frontboard(primaryUrl, bundleId) : OpenFailed;
+        BOOL exited = workspace == OpenExited;
+        OpenResult frontBoard = hasFrontBoard && !exited && !app_start_timed_out(sysSvc, bundleId)
+            ? open_url_with_frontboard(primaryUrl, sysSvc, bundleId)
+            : OpenFailed;
         if (frontBoard == OpenSucceeded) {
             return 0;
         }
+        exited = exited || frontBoard == OpenExited;
+        if (!exited && app_start_timed_out(sysSvc, bundleId)) {
+            // Leave it running: the caller retries, and an app that is up by then takes the URL at once.
+            fprintf(stderr, "openurl: timed out while %s was starting\n", bundleId.UTF8String);
+            return 1;
+        }
         int runningPid = query_fbs_pid(sysSvc, bundleId);
-        BOOL shouldRetryPrimary = (workspace == OpenRetry || frontBoard == OpenRetry || ((settings || web) && runningPid > 0));
+        BOOL shouldRetryPrimary = (exited || workspace == OpenRetry || frontBoard == OpenRetry || ((settings || web) && runningPid > 0));
         if (attempt < maxAttempts && shouldRetryPrimary) {
-            if (runningPid > 0) {
+            if (runningPid > 0 && (exited || !app_is_starting(sysSvc, bundleId))) {
                 fprintf(stderr, "openurl: terminating running %s (pid=%d) before retry\n",
                         bundleId.UTF8String, runningPid);
                 if (cmd_terminate(bundleId.UTF8String) != 0) {
@@ -797,10 +866,10 @@ static int cmd_openurl(const char *raw_url) {
             continue;
         }
         if (fallbackUrl) {
-            if (open_url_via_workspace(fallbackUrl, settings) == OpenSucceeded) {
+            if (open_url_via_workspace(fallbackUrl, settings, sysSvc, bundleId) == OpenSucceeded) {
                 return 0;
             }
-            if (hasFrontBoard && open_url_with_frontboard(fallbackUrl, bundleId) == OpenSucceeded) {
+            if (hasFrontBoard && open_url_with_frontboard(fallbackUrl, sysSvc, bundleId) == OpenSucceeded) {
                 return 0;
             }
         }
