@@ -344,7 +344,9 @@ class ParallelPreparationTests(unittest.TestCase):
             catalog_dir=catalog,
             coresim_root=self.base,
             min_free_gib=1,
-            worker=prepare_runtime.ImageInputs("image-id", self.base, self.base, self.base / "power"),
+            worker=prepare_runtime.ImageInputs(
+                "image-id", self.base, self.base, self.base / "power", self.base / "appctl"
+            ),
         )
         version.write_bytes(plistlib.dumps({"ProductVersion": "26.4"}))
         with self.assertRaisesRegex(ValueError, "26.5"):
@@ -365,13 +367,14 @@ class ParallelPreparationTests(unittest.TestCase):
         self.assertTrue((self.base / "catalog/ro-hash-index.bin").is_file())
         self.assertFalse((self.base / "toolchain-cache").exists())
 
-    def build_bridges(self) -> dict[str, object]:
+    def build_bridges(self, appctl: Path | None = None) -> dict[str, object]:
         return prepare_runtime._build_bridges(
             runtime_root=self.rr,
             sysroot_dir=self.base,
             sim_system_dir=self.base,
             bridges_dir=self.bridges,
             runtime_version="26.4",
+            appctl=appctl,
         )
 
     def test_bridge_order_overlap_and_failure(self) -> None:
@@ -426,6 +429,26 @@ class ParallelPreparationTests(unittest.TestCase):
         appctl.side_effect = RuntimeError("compile failed")
         with self.assertRaisesRegex(RuntimeError, "compile failed"):
             self.build_bridges()
+
+        # The preparation image has no Apple SDK, so it must use its own copy or fail.
+        appctl.reset_mock(side_effect=True)
+        with self.assertRaisesRegex(FileNotFoundError, "appctl"):
+            self.build_bridges(appctl=self.base / "appctl")
+        (self.base / "appctl").write_bytes(b"prebuilt")
+        receipt = self.build_bridges(appctl=self.base / "appctl")["appctl"]
+        installed = self.bridges / "xsim-appctl"
+        self.assertEqual(installed.read_bytes(), b"prebuilt")
+        self.assertEqual(receipt, {"path": str(installed), "sha256": hashlib.sha256(b"prebuilt").hexdigest()})
+        self.assertTrue(installed.stat().st_mode & 0o100)
+        appctl.assert_not_called()
+
+    def test_missing_simulator_sdk_is_reported(self) -> None:
+        with (
+            mock.patch.object(prepare_runtime, "resolve_ios_sim_sdk", return_value=None),
+            mock.patch.object(sys, "stderr", new_callable=StringIO) as err,
+        ):
+            self.assertIsNone(prepare_runtime.compile_appctl_bridge(self.bridges / "xsim-appctl"))
+        self.assertIn("XSIM_IOS_SDK", err.getvalue())
 
     def test_concurrent_compilers_stage_isolated_outputs_and_preserve_previous_file(self) -> None:
         self.bridges.mkdir()

@@ -44,7 +44,7 @@ DEFAULT_INSTALL_COMPONENTS = (
 OCI_DIR = Path(__file__).resolve().parent
 REPO_ROOT = OCI_DIR.parent
 sys.path.insert(0, str(REPO_ROOT))
-from runtime import preparation_assets  # noqa: E402
+from runtime import preparation_assets, prepare_runtime  # noqa: E402
 
 DEFAULT_PINS_PATH = REPO_ROOT / "pins" / "forks.toml"
 ADAPTERS_DIR = REPO_ROOT / "adapters"
@@ -549,6 +549,14 @@ def _normalize_adapter_modes(adapters: Path) -> None:
                 dylib.chmod(0o555)
 
 
+def require_ios_sim_sdk() -> Path:
+    """`xsim-appctl` needs Apple's headers, which the image must not contain."""
+    sdk = prepare_runtime.resolve_ios_sim_sdk()
+    if sdk is None:
+        raise FileNotFoundError("iPhoneSimulator.sdk is required to build xsim-appctl; set XSIM_IOS_SDK")
+    return sdk
+
+
 def stage_preparation(context: Path) -> None:
     root = _staging_path(context, "preparation")
     if root.exists():
@@ -564,6 +572,7 @@ def stage_preparation(context: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)
         dest.chmod(0o644)
+    prepare_runtime.compile_appctl_bridge(root / "prebuilt/xsim-appctl", sdk_root=require_ios_sim_sdk())
 
 
 def stage_runtime_context(context_dir: Path, arch: str) -> dict[str, object]:
@@ -638,6 +647,7 @@ for tool in python3 clang-19 llvm-objdump-19 ld64.lld bash /bin/sh /usr/local/bi
     command -v "$tool" >/dev/null || fail "missing tool $tool"
 done
 python3 -I -B /opt/xsim/runtime/prepare_worker.py --help >/dev/null
+check_stat '%a' /opt/xsim/prebuilt/xsim-appctl 555
 python3 -I -B - <<'PYTHON'
 import sys
 sys.path.insert(0, "/opt/xsim")
@@ -838,6 +848,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not CONFIGD_SOURCE.is_file():
         raise FileNotFoundError(f"missing migrated adapter source {CONFIGD_SOURCE}")
     build_adapters.verify_adapter_sources(ADAPTERS_DIR)
+    require_ios_sim_sdk()
 
     check_disk_floor(args.build_dir, args.min_free_gib)
 

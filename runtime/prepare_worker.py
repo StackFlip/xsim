@@ -52,6 +52,7 @@ def prepare(out: Path, catalog: Path | None, engine: str, image: str, image_id: 
                 Path("/usr/libexec/darling"),
                 Path("/usr/local/libexec/xsim/sim-system"),
                 Path("/input/iokit-power-bridge"),
+                Path("/opt/xsim/prebuilt/xsim-appctl"),
             ),
         )
     finally:

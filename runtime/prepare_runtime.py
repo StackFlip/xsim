@@ -1924,6 +1924,11 @@ def compile_appctl_bridge(
     """Compile and ad-hoc sign `runtime/xsim_appctl.m` for in-guest lifecycle control."""
     sdk = resolve_ios_sim_sdk(sdk_root)
     if sdk is None:
+        print(
+            "warning: xsim-appctl was not built because iPhoneSimulator.sdk was not found (set XSIM_IOS_SDK). "
+            "App launch, installs on a booted device, clipboard, push and `simctl ui` will not work.",
+            file=sys.stderr,
+        )
         return None
     clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
     lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
@@ -2007,9 +2012,11 @@ class ImageInputs(NamedTuple):
     sysroot: Path
     sim_system: Path
     power_bridge: Path
+    # The image has no Apple SDK, so it carries a compiled `xsim-appctl`.
+    appctl: Path
 
 
-def install_power_bridge(source: Path, destination: Path) -> dict[str, object]:
+def install_prebuilt_bridge(source: Path, destination: Path) -> dict[str, object]:
     shutil.copyfile(source, destination)
     destination.chmod(0o755)
     return {"path": str(destination), "sha256": sha256_file(destination)}
@@ -2023,6 +2030,7 @@ def _build_bridges(
     bridges_dir: Path,
     runtime_version: str,
     power_bridge: Path | None = None,
+    appctl: Path | None = None,
 ) -> dict[str, object]:
     """Clean once, compile independently, then assemble receipts in manifest order."""
     _reset_bridges_dir(bridges_dir)
@@ -2040,7 +2048,7 @@ def _build_bridges(
         jobs = {
             "iokit_power_bridge": pool.submit(compile_iokit_power_bridge, power)
             if power_bridge is None
-            else pool.submit(install_power_bridge, power_bridge, power),
+            else pool.submit(install_prebuilt_bridge, power_bridge, power),
             "spawn_stdio_sim": pool.submit(
                 compile_spawn_stdio_bridge, bridges_dir / "XsimSpawnStdioSim.dylib", runtime_version=runtime_version
             ),
@@ -2068,7 +2076,9 @@ def _build_bridges(
             "fast_fs_sim": pool.submit(
                 compile_fast_fs_bridge, bridges_dir / "XsimFastFsSim.dylib", runtime_version=runtime_version
             ),
-            "appctl": pool.submit(compile_appctl_bridge, bridges_dir / "xsim-appctl", runtime_version=runtime_version),
+            "appctl": pool.submit(compile_appctl_bridge, bridges_dir / "xsim-appctl", runtime_version=runtime_version)
+            if appctl is None
+            else pool.submit(install_prebuilt_bridge, appctl, bridges_dir / "xsim-appctl"),
         }
         for job in as_completed([pair, *jobs.values()]):
             job.result()
@@ -2284,6 +2294,7 @@ def prepare_runtime(
             bridges_dir=out_dir / "bridges",
             runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
             power_bridge=power if worker or power.is_file() else None,
+            appctl=worker.appctl if worker else None,
         )
         overlay_info = build_overlay(
             runtime_root=resolved_rr,

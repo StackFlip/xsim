@@ -62,6 +62,11 @@ def elf_header(machine: int, elf_class: int = 2, byte_order: int = 1) -> bytes:
     return b"\x7fELF" + bytes((elf_class, byte_order)) + bytes(12) + machine.to_bytes(2, "little") + bytes(44)
 
 
+def write_appctl(path: Path, **_kwargs: object) -> dict[str, object]:
+    write_fixture(path, b"appctl")
+    return {}
+
+
 def make_context(context: Path, machine: int) -> None:
     for name in (*ADAPTER_EXECUTABLES, *ADAPTER_DYLIBS):
         write_fixture(context / "xsim-adapters" / name)
@@ -74,6 +79,8 @@ class RuntimeStagingTests(unittest.TestCase):
         self.context = Path(self.enterContext(tempfile.TemporaryDirectory())) / "context"
         self.rootfs = self.context / "darling-rootfs"
         self.darling = self.rootfs / "usr/libexec/darling"
+        self.enterContext(patch.object(oci_build.prepare_runtime, "compile_appctl_bridge", side_effect=write_appctl))
+        self.enterContext(patch.object(oci_build.prepare_runtime, "resolve_ios_sim_sdk", return_value=self.context))
 
     def test_prune_darling_rootfs(self) -> None:
         removed = (
@@ -334,7 +341,12 @@ class BuildRuntimeImageTests(unittest.TestCase):
     def test_standalone_worker_imports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             context = Path(tmp)
-            oci_build.stage_preparation(context)
+            with (
+                patch.object(oci_build.prepare_runtime, "compile_appctl_bridge", side_effect=write_appctl),
+                patch.object(oci_build.prepare_runtime, "resolve_ios_sim_sdk", return_value=context),
+            ):
+                oci_build.stage_preparation(context)
+            self.assertEqual((context / "preparation/prebuilt/xsim-appctl").read_bytes(), b"appctl")
             worker = context / "preparation/runtime/prepare_worker.py"
             subprocess.run(
                 [sys.executable, "-I", "-B", str(worker), "--help"], cwd=tmp, check=True, capture_output=True
@@ -343,6 +355,20 @@ class BuildRuntimeImageTests(unittest.TestCase):
             self.assertFalse((context / "preparation/runtime/boot_session.py").exists())
             for source in ("__init__.py", "signature_catalog.py", "validator.py"):
                 self.assertTrue((context / "preparation/xsim_catalog" / source).is_file())
+
+    def test_image_without_appctl_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch.object(oci_build.prepare_runtime, "resolve_ios_sim_sdk", return_value=None),
+                patch.object(oci_build, "ensure_builder_image") as builder,
+            ):
+                with self.assertRaisesRegex(FileNotFoundError, "XSIM_IOS_SDK"):
+                    oci_build.stage_preparation(Path(tmp))
+                # The build fails before the long compile, not after it.
+                with self.assertRaisesRegex(FileNotFoundError, "XSIM_IOS_SDK"):
+                    oci_build.main(["--forks-dir", tmp, "--build-dir", tmp, "--skip-fork-check", "--min-free-gib", "0"])
+            builder.assert_not_called()
+        self.assertIn("/opt/xsim/prebuilt/xsim-appctl", oci_build.RUNTIME_IMAGE_PROBE)
 
     def test_runtime_containerfile_contract(self) -> None:
         runtime = (OCI_DIR / "Runtime.Containerfile").read_text()
