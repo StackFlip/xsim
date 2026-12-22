@@ -3877,8 +3877,8 @@ int main(void) {
 
     /* A preference that never takes effect stops delaying snapshots. */
     reset();
-    if (accessibility_started(false, 1000) || accessibility_started(false, 13000)) return 11;
-    if (!accessibility_started(false, 13001) || enables != 1) return 12;
+    if (accessibility_started(false, 1000) || accessibility_started(false, 46000)) return 11;
+    if (!accessibility_started(false, 46001) || enables != 1) return 12;
 
     /* Runtimes without the preference keep their previous behavior. */
     reset();
@@ -3902,8 +3902,8 @@ int main(void) {
 
     /* Loading bundles keeps the main thread busy. That is still starting, for a while. */
     if (strcmp(unfinished(true, 5000, "main_thread_timeout"), "accessibility_starting")) return 21;
-    if (strcmp(unfinished(true, 16999, "main_thread_busy"), "accessibility_starting")) return 22;
-    if (strcmp(unfinished(true, 17000, "main_thread_timeout"), "main_thread_timeout")) return 23;
+    if (strcmp(unfinished(true, 49999, "main_thread_busy"), "accessibility_starting")) return 22;
+    if (strcmp(unfinished(true, 50000, "main_thread_timeout"), "main_thread_timeout")) return 23;
     if (strcmp(unfinished(false, 5000, "main_thread_busy"), "main_thread_busy")) return 24;
     starting_until = 0;
     slot.running = true;

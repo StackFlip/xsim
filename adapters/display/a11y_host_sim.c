@@ -51,7 +51,7 @@ enum {
     MaxDepth = 64, MaxVisited = 4096, MaxNodes = 2048, MaxCandidates = 256,
     MaxPages = 64, MaxLine = 16384, MaxText = 4096, MaxReply = 8 * 1024 * 1024,
     MaxEdges = 16384, MainTimeout = 2, ConnectAttempts = 5,
-    AccessibilityGraceMs = 12000, AccessibilitySettleMs = 800, AccessibilityIdleMs = 3000,
+    AccessibilityGraceMs = 45000, AccessibilitySettleMs = 800, AccessibilityIdleMs = 3000,
     AccessibilityGrowth = 4,
     DarwinEintr = 4, DarwinSocketLevel = 0xffff, DarwinNoSigpipe = 0x1022
 };

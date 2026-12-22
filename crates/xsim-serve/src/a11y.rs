@@ -20,11 +20,14 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_millis(2500);
 /// A guest answers with this error while it loads its accessibility bundles.
 const ACCESSIBILITY_STARTING: &str = "accessibility_starting";
 const SNAPSHOT_TIMED_OUT: &str = "guest snapshot timed out";
-/// Longer than the grace period after which a guest answers regardless.
-const ACCESSIBILITY_START_TIMEOUT: Duration = Duration::from_secs(15);
+/// A guest whose main thread could not take the request in time.
+const MAIN_THREAD_ERRORS: [&str; 2] = ["main_thread_timeout", "main_thread_busy"];
+/// How long a snapshot waits for a busy guest. Longer than the grace period
+/// after which a guest that is starting accessibility answers regardless.
+const GUEST_BUSY_TIMEOUT: Duration = Duration::from_secs(50);
 const ACCESSIBILITY_START_POLL: Duration = Duration::from_millis(100);
 /// How long a client should wait for one snapshot, including the first after boot.
-pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(20);
+pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Cold guests connect before loading Foundation. Allow time for the initial
 /// hello even when paging in the runtime takes longer than a snapshot.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(60);
@@ -334,7 +337,7 @@ impl A11yHub {
             .collect();
         // Accessibility starts in the guest with the first snapshot.
         let mut primed = false;
-        retry_while_starting(ACCESSIBILITY_START_TIMEOUT, || {
+        retry_while_busy(GUEST_BUSY_TIMEOUT, || {
             let capture = Capture {
                 guests: guests.clone(),
                 deadline: Instant::now() + CAPTURE_TIMEOUT,
@@ -350,22 +353,25 @@ impl A11yHub {
     }
 }
 
-/// Repeat `attempt` while a guest reports that accessibility is still starting.
-/// A guest that has said so can also miss a deadline while it loads its bundles.
-fn retry_while_starting<T>(
+/// Repeat `attempt` while the guest says it is too busy to answer: it is loading
+/// its accessibility bundles, or its main thread is occupied, as it often is right
+/// after Home appears on a slow host. A guest that has said so can also miss a
+/// deadline; one that only stays silent is not retried.
+fn retry_while_busy<T>(
     budget: Duration,
     mut attempt: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
     let give_up = Instant::now() + budget;
-    let mut starting = false;
+    let mut busy = false;
     loop {
         match attempt() {
             Err(err)
                 if Instant::now() < give_up
                     && (err == ACCESSIBILITY_STARTING
-                        || (starting && err == SNAPSHOT_TIMED_OUT)) =>
+                        || MAIN_THREAD_ERRORS.contains(&err.as_str())
+                        || (busy && err == SNAPSHOT_TIMED_OUT)) =>
             {
-                starting = true;
+                busy = true;
                 thread::sleep(ACCESSIBILITY_START_POLL);
             }
             result => return result,
@@ -659,56 +665,84 @@ mod tests {
     }
 
     #[test]
-    fn starting_accessibility_is_retried_within_its_budget_only() {
+    fn start_budget_covers_a_slow_guest_and_fits_the_client_wait() -> std::io::Result<()> {
+        // SpringBoard limited to two CPUs needed 31 s to load its accessibility bundles.
+        let slow_guest = Duration::from_secs(31);
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../adapters/display/a11y_host_sim.c"
+        ))?;
+        let grace = source
+            .split("AccessibilityGraceMs = ")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .and_then(|ms| ms.trim().parse().ok())
+            .map(Duration::from_millis);
+        assert!(grace.is_some_and(|grace| grace > slow_guest && grace < GUEST_BUSY_TIMEOUT));
+        assert!(SNAPSHOT_TIMEOUT > GUEST_BUSY_TIMEOUT + CAPTURE_TIMEOUT);
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_guest_is_retried_within_the_budget_only() {
         let starting = || Err::<u8, _>(ACCESSIBILITY_STARTING.to_owned());
         let mut calls = 0;
-        let ready = retry_while_starting(Duration::from_secs(5), || {
+        let ready = retry_while_busy(Duration::from_secs(5), || {
             calls += 1;
             if calls < 3 { starting() } else { Ok(7) }
         });
         assert_eq!((ready, calls), (Ok(7), 3));
 
-        // Other failures, including a timeout, are reported at once.
-        calls = 0;
-        let failed = retry_while_starting(Duration::from_secs(5), || {
-            calls += 1;
-            Err::<u8, _>("main_thread_timeout".to_owned())
-        });
-        assert_eq!((failed, calls), (Err("main_thread_timeout".to_owned()), 1));
+        // A main thread that is briefly busy answers a later attempt, also in a
+        // guest whose accessibility was on from launch and never reports starting.
+        for busy in ["main_thread_timeout", "main_thread_busy"] {
+            calls = 0;
+            let late = retry_while_busy(Duration::from_secs(5), || {
+                calls += 1;
+                match calls {
+                    1 => Err(busy.to_owned()),
+                    // A guest that has said it is busy can also miss a deadline.
+                    2 => Err(SNAPSHOT_TIMED_OUT.to_owned()),
+                    _ => Ok(9),
+                }
+            });
+            assert_eq!((late, calls), (Ok(9), 3), "{busy}");
+        }
 
-        // A guest that never finishes starting ends the wait with its own error.
+        // A guest that never said it was busy is simply not answering.
         calls = 0;
-        let begun = Instant::now();
-        let stuck = retry_while_starting(Duration::from_millis(250), || {
-            calls += 1;
-            starting()
-        });
-        assert_eq!(stuck, Err(ACCESSIBILITY_STARTING.to_owned()));
-        assert!((2..=4).contains(&calls), "{calls}");
-        assert!(begun.elapsed() < Duration::from_secs(2));
-
-        // A guest that is loading its bundles can miss one deadline.
-        calls = 0;
-        let late = retry_while_starting(Duration::from_secs(5), || {
-            calls += 1;
-            match calls {
-                1 => starting(),
-                2 => Err(SNAPSHOT_TIMED_OUT.to_owned()),
-                _ => Ok(9),
-            }
-        });
-        assert_eq!((late, calls), (Ok(9), 3));
-
-        // A guest that never said it was starting is simply not answering.
-        calls = 0;
-        let silent = retry_while_starting(Duration::from_secs(5), || {
+        let silent = retry_while_busy(Duration::from_secs(5), || {
             calls += 1;
             Err::<u8, _>(SNAPSHOT_TIMED_OUT.to_owned())
         });
         assert_eq!((silent, calls), (Err(SNAPSHOT_TIMED_OUT.to_owned()), 1));
 
+        // Other failures are reported at once.
         calls = 0;
-        let none = retry_while_starting(Duration::ZERO, || {
+        let failed = retry_while_busy(Duration::from_secs(5), || {
+            calls += 1;
+            Err::<u8, _>("snapshot_encoding_failed".to_owned())
+        });
+        assert_eq!(
+            (failed, calls),
+            (Err("snapshot_encoding_failed".to_owned()), 1)
+        );
+
+        // A guest that stays busy ends the wait with its own error.
+        for busy in [ACCESSIBILITY_STARTING, "main_thread_timeout"] {
+            calls = 0;
+            let begun = Instant::now();
+            let stuck = retry_while_busy(Duration::from_millis(250), || {
+                calls += 1;
+                Err::<u8, _>(busy.to_owned())
+            });
+            assert_eq!(stuck, Err(busy.to_owned()));
+            assert!((2..=4).contains(&calls), "{calls}");
+            assert!(begun.elapsed() < Duration::from_secs(2));
+        }
+
+        calls = 0;
+        let none = retry_while_busy(Duration::ZERO, || {
             calls += 1;
             starting()
         });
