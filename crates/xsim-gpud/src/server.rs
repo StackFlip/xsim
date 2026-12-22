@@ -2099,8 +2099,9 @@ fn handle_client_scoped(
     }
     let mut session = ConnectionSession::new_with_scope(handles.clone(), initial_scope);
     let mut req_payload = Vec::new();
-    while !shutdown.load(Ordering::Acquire) && !endpoint_stop.load(Ordering::Acquire) {
-        match recv_req_into(stream, &mut req_payload) {
+    let stopped = || shutdown.load(Ordering::Acquire) || endpoint_stop.load(Ordering::Acquire);
+    while !stopped() {
+        match recv_req_into(stream, &mut req_payload, &stopped) {
             Ok(Some((req, fd))) => {
                 let guard = handles.in_flight.track(
                     WatchKey::Socket(stream.as_raw_fd()),
