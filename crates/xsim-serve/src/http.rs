@@ -2539,7 +2539,6 @@ fn write_http_bytes_mode(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     use super::*;
@@ -2729,7 +2728,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let bin = root.join("mock-xsim.sh");
         std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&bin).unwrap();
         let ctrl = SimctlControlConfig {
             simctl_bin: bin,
             udid: "22222222-2222-2222-2222-222222222222".to_owned(),

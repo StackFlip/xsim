@@ -1,5 +1,8 @@
 //! Golden Apple `xcrun simctl` schema parity, offline lifecycle, and live screenshot integration tests.
 
+#[path = "../../xsim-runtime/src/test_support.rs"]
+mod test_support;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -806,7 +809,6 @@ fn prepare_mock_session(ctx: &SimctlContext, root: &Path) -> std::io::Result<Pat
     reason = "Read the private child test marker at the process boundary"
 )]
 fn booted_guest_commands_and_url_retry() {
-    use std::os::unix::fs::PermissionsExt;
     if let Some(root) = std::env::var_os("XSIM_PHASE_F_MOCK_CHILD") {
         check_guest_calls(Path::new(&root)).unwrap();
         return;
@@ -815,7 +817,7 @@ fn booted_guest_commands_and_url_retry() {
     fs::create_dir_all(&root).unwrap();
     let engine = root.join("podman");
     fs::write(&engine, MOCK_ENGINE).unwrap();
-    fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+    test_support::make_executable(&engine).unwrap();
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",

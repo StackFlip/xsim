@@ -22,6 +22,9 @@ pub mod session;
 pub mod snapshot;
 pub mod store;
 pub mod template;
+#[cfg(test)]
+#[path = "../../xsim-runtime/src/test_support.rs"]
+mod test_support;
 mod visual;
 pub mod web_inspector;
 pub mod xctest;

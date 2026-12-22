@@ -4656,6 +4656,7 @@ fn now_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::make_executable;
 
     #[test]
     fn snapshot_clients_outwait_the_server_accessibility_start() {
@@ -4729,7 +4730,7 @@ mod tests {
         fs::create_dir(&root)?;
         let script = root.join("systemd-run");
         fs::write(&script, "#!/bin/sh\necho \"$@\" >> log\nexit 1\n")?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        make_executable(&script)?;
         let mut cmd = Command::new("/bin/sh");
         cmd.env("PATH", &root)
             .current_dir(&root)
@@ -4804,7 +4805,7 @@ esac
                     cached = cached.display()
                 ),
             )?;
-            fs::set_permissions(&prog, fs::Permissions::from_mode(0o755))?;
+            make_executable(&prog)?;
             for (image, success, calls) in [
                 ("missing", true, "run\nimage\npull\nrun\n"),
                 ("cached", true, "run\n"),
@@ -5217,10 +5218,10 @@ esac
         );
         let sd_bin = bin.join("systemd-run");
         fs::write(&sd_bin, script).unwrap();
-        fs::set_permissions(&sd_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&sd_bin).unwrap();
         let true_bin = bin.join("true");
         fs::write(&true_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&true_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&true_bin).unwrap();
 
         let mut ok_cmd = Command::new("/bin/sh");
         ok_cmd.args(["-c", "echo wrapped-ok"]).env("PATH", &bin);
@@ -5911,7 +5912,7 @@ esac
         let engine = root.join("engine");
         let script = format!("#!/bin/sh\n[ \"$1\" = inspect ] || exit 1\necho {pid}\n");
         fs::write(&engine, script).unwrap();
-        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&engine).unwrap();
         let mut rec = SessionRecord {
             udid: udid.to_owned(),
             engine: engine.display().to_string(),

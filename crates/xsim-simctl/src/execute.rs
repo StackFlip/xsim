@@ -4181,8 +4181,6 @@ mod prewarm_settle_tests {
 
     #[test]
     fn reconcile_session_stops_and_removes_orphan_container_before_deleting_session_json() {
-        use std::os::unix::fs::PermissionsExt;
-
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -4211,7 +4209,7 @@ mod prewarm_settle_tests {
             ),
         )
         .unwrap();
-        fs::set_permissions(&mock_engine, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&mock_engine).unwrap();
 
         let rec = SessionRecord {
             udid: udid.to_owned(),

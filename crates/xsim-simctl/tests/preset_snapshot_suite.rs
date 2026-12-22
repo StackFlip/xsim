@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 //! Offline device state, guest command and input socket coverage.
 
+#[path = "../../xsim-runtime/src/test_support.rs"]
+mod test_support;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -555,7 +558,7 @@ esac
 "#,
     )
     .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    test_support::make_executable(&script).unwrap();
     symlink(&script, root.join("podman")).unwrap();
     let mut podman = ctx.clone();
     podman.engine = ContainerEngine::Podman;

@@ -402,7 +402,6 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
     use xsim_runtime::DistroFamily;
@@ -448,8 +447,7 @@ mod tests {
             marker.display()
         );
         fs::write(&podman, script).map_err(|e| e.to_string())?;
-        fs::set_permissions(&podman, fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
+        crate::test_support::make_executable(&podman).map_err(|e| e.to_string())?;
 
         let mut env = BTreeMap::new();
         env.insert("PATH".to_owned(), bin_dir.display().to_string());

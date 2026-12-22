@@ -10,6 +10,8 @@ pub mod onboarding;
 pub mod pool;
 pub mod prepare;
 pub mod supervisor;
+#[cfg(test)]
+mod test_support;
 pub mod tz;
 
 pub use manifest::{

@@ -5,6 +5,9 @@ mod compat;
 pub mod mcp;
 pub mod rpc;
 mod setup;
+#[cfg(test)]
+#[path = "../../xsim-runtime/src/test_support.rs"]
+mod test_support;
 
 use std::collections::BTreeMap;
 use std::io::{self, Write as _};
@@ -1393,12 +1396,7 @@ mod tests {
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"exists\" ]; then exit 0; fi\nexit 1\n",
         )
         .map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| e.to_string())?;
-        }
+        crate::test_support::make_executable(&podman).map_err(|e| e.to_string())?;
         let mut env = BTreeMap::new();
         env.insert("PATH".to_owned(), bin_dir.display().to_string());
         env.insert(

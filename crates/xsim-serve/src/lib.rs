@@ -46,6 +46,9 @@ pub mod opus_ogg;
 mod prefetch;
 #[forbid(unsafe_code)]
 pub mod server;
+#[cfg(test)]
+#[path = "../../xsim-runtime/src/test_support.rs"]
+mod test_support;
 pub mod web_inspector;
 #[forbid(unsafe_code)]
 pub mod websocket;
@@ -545,6 +548,7 @@ mod tests {
     };
     use super::input::{XSIM_INPUT_MAGIC, XSIM_INPUT_SIZE};
     use super::server::ServeHandle;
+    use super::test_support::make_executable;
     use super::websocket::{WsOpcode, read_ws_frame};
     use super::*;
 
@@ -897,8 +901,6 @@ mod tests {
 
     #[test]
     fn control_and_clipboard_endpoints_report_unconfigured_and_proxy_when_configured() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = PathBuf::from(format!("/tmp/xsim-serve-ctrl-{}", std::process::id()));
         fs::remove_dir_all(&root).ok();
         fs::create_dir_all(&root).unwrap();
@@ -912,7 +914,7 @@ mod tests {
             clip = clip_file.display()
         );
         fs::write(&mock_bin, script).unwrap();
-        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&mock_bin).unwrap();
 
         let cfg = ServeConfig {
             display_socket: root.join("display.sock"),
@@ -1183,8 +1185,6 @@ mod tests {
 
     #[test]
     fn foreground_route_reports_app_home_errors_and_unconfigured() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = PathBuf::from(format!("/tmp/xsim-serve-fg-{}", std::process::id()));
         fs::remove_dir_all(&root).ok();
         fs::create_dir_all(&root).unwrap();
@@ -1204,7 +1204,7 @@ mod tests {
             rc = root.join("fg.rc").display()
         );
         fs::write(&mock, script).unwrap();
-        fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&mock).unwrap();
         let handle = ServeHandle::start(&control_cfg(&root, Some(mock))).unwrap();
         let addr = handle.bound_http_addr().unwrap();
 

@@ -2,11 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../../xsim-runtime/src/test_support.rs"]
+mod test_support;
+
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -271,7 +273,7 @@ case "$6 $7" in
 esac
 "#,
     )?;
-    fs::set_permissions(&simctl_bin, fs::Permissions::from_mode(0o700))?;
+    test_support::make_executable(&simctl_bin)?;
     cfg.control = Some(SimctlControlConfig {
         simctl_bin,
         udid: "test-device".to_owned(),
@@ -1430,7 +1432,7 @@ fn app_control_endpoints_manage_apps() -> Result<(), Box<dyn Error>> {
             log.display()
         ),
     )?;
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    test_support::make_executable(&script)?;
     let mut cfg = base_cfg(&root, false);
     cfg.control = Some(SimctlControlConfig {
         simctl_bin: script,
@@ -1879,7 +1881,7 @@ case "$*" in
 esac
 "#,
     )?;
-    fs::set_permissions(&simctl_bin, fs::Permissions::from_mode(0o700))?;
+    test_support::make_executable(&simctl_bin)?;
     cfg.control = Some(SimctlControlConfig {
         simctl_bin,
         udid: "device".to_owned(),
@@ -1994,7 +1996,7 @@ case "$*" in
 esac
 "#,
     )?;
-    fs::set_permissions(&simctl_bin, fs::Permissions::from_mode(0o700))?;
+    test_support::make_executable(&simctl_bin)?;
     cfg.control = Some(SimctlControlConfig {
         simctl_bin,
         udid: "device".to_owned(),

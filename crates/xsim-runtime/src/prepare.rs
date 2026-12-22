@@ -1412,7 +1412,7 @@ mod tests {
         fs::create_dir_all(dir).unwrap();
         let p = dir.join(name);
         fs::write(&p, body).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&p).unwrap();
     }
 
     #[test]
