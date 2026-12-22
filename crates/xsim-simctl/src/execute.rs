@@ -211,7 +211,8 @@ fn execute_simctl_with_stdio(
             device,
             bundle_id,
             args,
-        } => exec_launch(ctx, device, bundle_id, args),
+            options,
+        } => crate::launch::exec_launch(ctx, device, bundle_id, args, options, stream_stdio),
         SimctlCommand::Terminate { device, bundle_id } => exec_terminate(ctx, device, bundle_id),
         SimctlCommand::Install { device, app_path } => exec_install(ctx, device, app_path),
         SimctlCommand::Uninstall { device, bundle_id } => exec_uninstall(ctx, device, bundle_id),
@@ -1785,62 +1786,14 @@ fn exec_spawn(ctx: &SimctlContext, selector: &str, binary: &str, args: &[String]
     }
 }
 
-fn exec_launch(
-    ctx: &SimctlContext,
-    selector: &str,
-    bundle_id: &str,
-    args: &[String],
-) -> SimctlOutcome {
-    let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
-        Ok(tuple) => tuple,
-        Err(out) => return out,
-    };
-    let Some(appctl) = appctl_darwin_path(find_device_runtime(&runtimes, &dev)) else {
-        return SimctlOutcome::err(
-            EXIT_UNSUPPORTED,
-            format!("simctl launch {bundle_id}: in-guest appctl bridge is unavailable"),
-        );
-    };
-    let child_env = collect_simctl_child_env(&ctx.env_vars);
-    exec_launch_via_appctl(&record, &appctl, bundle_id, args, &child_env)
-}
-
-fn collect_simctl_child_env(env_vars: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+pub(crate) fn collect_simctl_child_env(
+    env_vars: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
     env_vars
         .iter()
         .filter(|(k, _)| k.starts_with("SIMCTL_CHILD_"))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
-}
-
-fn exec_launch_via_appctl(
-    record: &SessionRecord,
-    appctl: &str,
-    bundle_id: &str,
-    args: &[String],
-    child_env: &BTreeMap<String, String>,
-) -> SimctlOutcome {
-    let mut spawn_args = Vec::with_capacity(2 + args.len());
-    spawn_args.push("open".to_owned());
-    spawn_args.push(bundle_id.to_owned());
-    spawn_args.extend(args.iter().cloned());
-    match spawn_in_device_with_env(record, appctl, &spawn_args, child_env) {
-        Ok((0, stdout, stderr)) => match parse_appctl_pid(&stdout) {
-            Some(pid) => SimctlOutcome::ok_text(format!("{bundle_id}: {pid}\n")),
-            None => SimctlOutcome::err(
-                1,
-                format!(
-                    "simctl launch {bundle_id}: missing guest PID (`{}`) {}",
-                    stdout.trim(),
-                    stderr.trim()
-                ),
-            ),
-        },
-        Ok((code, stdout, stderr)) => {
-            appctl_failure_outcome(code, &format!("launch {bundle_id}"), &stdout, &stderr)
-        }
-        Err(err) => SimctlOutcome::err(1, err),
-    }
 }
 
 fn exec_terminate(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> SimctlOutcome {
@@ -2102,7 +2055,7 @@ pub(crate) fn appctl_darwin_path(rt: Option<&DiscoveredRuntime>) -> Option<Strin
     None
 }
 
-fn parse_appctl_pid(stdout: &str) -> Option<u32> {
+pub(crate) fn parse_appctl_pid(stdout: &str) -> Option<u32> {
     let marker = "pid=";
     let pos = stdout.find(marker)?;
     let after = stdout.get(pos + marker.len()..)?;

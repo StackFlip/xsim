@@ -13,6 +13,7 @@ mod icon_cache;
 mod install_archive;
 mod io_cmd;
 pub mod ipa;
+pub mod launch;
 pub mod net_mock;
 pub mod parse_dev;
 pub mod preset;
@@ -164,11 +165,12 @@ pub enum SimctlCommand {
         binary: String,
         args: Vec<String>,
     },
-    /// `simctl launch <device> <bundle-id> [args...]`
+    /// `simctl launch [options] <device> <bundle-id> [args...]`
     Launch {
         device: String,
         bundle_id: String,
         args: Vec<String>,
+        options: launch::LaunchOptions,
     },
     /// `simctl terminate <device> <bundle-id>`
     Terminate { device: String, bundle_id: String },
@@ -302,6 +304,10 @@ pub fn simctl_command_streams_stdio(args: &[String]) -> bool {
             }
             | SimctlCommand::Log {
                 action: LogAction::Stream { .. },
+                ..
+            }
+            | SimctlCommand::Launch {
+                options: launch::LaunchOptions { console: true, .. },
                 ..
             }
     )
@@ -459,7 +465,7 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "snapshot" => snapshot::parse(rest),
         "bootstatus" => parse_bootstatus(rest),
         "spawn" => parse_spawn(rest),
-        "launch" => parse_launch(rest),
+        "launch" => launch::parse_launch(rest),
         "terminate" => parse_pair_args("terminate", rest)
             .map(|(device, bundle_id)| SimctlCommand::Terminate { device, bundle_id }),
         "install" => parse_pair_args("install", rest).map(|(device, raw)| SimctlCommand::Install {
@@ -754,26 +760,6 @@ fn parse_spawn(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     Ok(SimctlCommand::Spawn {
         device: device.clone(),
         binary: binary.clone(),
-        args: tail.to_vec(),
-    })
-}
-
-fn parse_launch(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
-    let Some((device, after_dev)) = args.split_first() else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "launch",
-            arg: "device",
-        });
-    };
-    let Some((bundle_id, tail)) = after_dev.split_first() else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "launch",
-            arg: "bundle-id",
-        });
-    };
-    Ok(SimctlCommand::Launch {
-        device: device.clone(),
-        bundle_id: bundle_id.clone(),
         args: tail.to_vec(),
     })
 }

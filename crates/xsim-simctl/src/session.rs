@@ -4538,7 +4538,7 @@ fn run_status_best_effort(cmd: &mut Command) {
     drop(bounded_output(cmd, ENGINE_TIMEOUT));
 }
 
-fn now_nanos() -> u128 {
+pub(crate) fn now_nanos() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos())

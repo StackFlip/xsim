@@ -1307,7 +1307,7 @@ def compile_spawn_stdio_bridge(
             "compatibility-version: 1.0.0\n"
             "exports:\n"
             "  - targets:         [ x86_64-ios-simulator ]\n"
-            "    symbols:         [ _close, _dup2, _getenv, _open, _unsetenv ]\n"
+            "    symbols:         [ ___stdoutp, _close, _dup2, _getenv, _open, _setvbuf, _unsetenv ]\n"
             "...\n"
         )
         install_name = darwin_path(f"{CONTAINER_PREPARED_MOUNT}/bridges/XsimSpawnStdioSim.dylib")

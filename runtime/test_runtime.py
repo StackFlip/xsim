@@ -1070,6 +1070,31 @@ class RuntimeUnitTests(unittest.TestCase):
                     sb = plistlib.loads((sess / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
                     self.assertEqual(sb["EnvironmentVariables"]["DYLD_INSERT_LIBRARIES"].split(":"), expected)
 
+    def test_spawn_stdio_adapter_redirects_and_buffers_by_line(self) -> None:
+        source = REPO_ROOT / "adapters/display/spawn_stdio_sim.c"
+        program = '#include <stdio.h>\n#include <unistd.h>\nint main(void) {'
+        program += 'printf("line\\npart"); fprintf(stderr, "bad\\n"); _exit(0); }'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            flags = ["-Wall", "-Wextra", "-Werror", "-o"]
+            subprocess.run(["cc", "-shared", "-fPIC", str(source), *flags, str(root / "stdio.so")], check=True)
+            subprocess.run(["cc", "-x", "c", "-", *flags, str(root / "app")], input=program, text=True, check=True)
+
+            def run(stdout: str, stderr: str, **env: str) -> list[str]:
+                paths = {"XSIM_SPAWN_STDOUT_PATH": str(root / stdout), "XSIM_SPAWN_STDERR_PATH": str(root / stderr)}
+                result = subprocess.run(
+                    [str(root / "app")],
+                    env={"LD_PRELOAD": str(root / "stdio.so"), **paths, **env},
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual((result.stdout, result.stderr), (b"", b""))
+                return [(root / name).read_text() for name in (stdout, stderr)]
+
+            self.assertEqual(run("out", "err"), ["", "bad\n"])
+            self.assertEqual(run("out", "err", XSIM_SPAWN_LINE_BUFFERED="1"), ["line\n", "bad\n"])
+            self.assertEqual(run("both", "both", XSIM_SPAWN_LINE_BUFFERED="1")[0], "line\nbad\n")
+
     def test_apps_may_replace_the_home_directory(self) -> None:
         """launchd_sim does not let a job replace a `Child` value, so an app would share the device's home."""
         with tempfile.TemporaryDirectory() as tmp:

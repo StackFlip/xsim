@@ -1,0 +1,569 @@
+//! `simctl launch`: options, output redirection and the blocking console.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Write};
+use std::os::unix::fs::symlink;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use xsim_runtime::{ContainerEngine, SpawnEnv};
+
+use crate::execute::{
+    SimctlContext, SimctlOutcome, appctl_darwin_path, appctl_failure_outcome,
+    collect_simctl_child_env, find_device_runtime, parse_appctl_pid, resolve_booted_session,
+};
+use crate::session::{now_nanos, spawn_in_device_with_env};
+use crate::store::SessionRecord;
+use crate::{EXIT_UNSUPPORTED, EXIT_USAGE, SimctlCommand, SimctlParseError};
+
+const CONSOLE_POLL: Duration = Duration::from_millis(50);
+const COPY_BYTES: usize = 64 * 1024;
+/// The only architecture that prepared runtimes run.
+const SIMULATOR_ARCH: &str = "x86_64";
+
+/// Options of `simctl launch` that come before the device.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LaunchOptions {
+    /// Print the output of the app and wait until it exits (`--console`, `--console-pty`).
+    pub console: bool,
+    /// Host file for the standard output of the app.
+    pub stdout: Option<PathBuf>,
+    /// Host file for the standard error of the app.
+    pub stderr: Option<PathBuf>,
+    /// End a running copy of the app first.
+    pub terminate_running: bool,
+    /// Start the app suspended (`-w`).
+    pub wait_for_debugger: bool,
+    /// Requested slice of the app.
+    pub arch: Option<String>,
+}
+
+pub(crate) fn parse_launch(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let mut options = LaunchOptions::default();
+    let mut rest = args;
+    while let Some((flag, tail)) = rest.split_first() {
+        if !flag.starts_with('-') {
+            break;
+        }
+        rest = tail;
+        match flag.split_once('=') {
+            Some(("--stdout", path)) if !path.is_empty() => options.stdout = Some(path.into()),
+            Some(("--stderr", path)) if !path.is_empty() => options.stderr = Some(path.into()),
+            Some(("--arch", arch)) if !arch.is_empty() => options.arch = Some(arch.to_owned()),
+            _ => match flag.as_str() {
+                "--console" | "--console-pty" => options.console = true,
+                "--terminate-running-process" => options.terminate_running = true,
+                "-w" | "--wait-for-debugger" => options.wait_for_debugger = true,
+                _ => {
+                    return Err(SimctlParseError::UnknownFlag {
+                        subcommand: "launch",
+                        flag: flag.clone(),
+                    });
+                }
+            },
+        }
+    }
+    let missing = |arg| SimctlParseError::MissingArg {
+        subcommand: "launch",
+        arg,
+    };
+    let (device, rest) = rest.split_first().ok_or_else(|| missing("device"))?;
+    let (bundle_id, args) = rest.split_first().ok_or_else(|| missing("bundle-id"))?;
+    Ok(SimctlCommand::Launch {
+        device: device.clone(),
+        bundle_id: bundle_id.clone(),
+        args: args.to_vec(),
+        options,
+    })
+}
+
+pub(crate) fn exec_launch(
+    ctx: &SimctlContext,
+    selector: &str,
+    bundle_id: &str,
+    args: &[String],
+    options: &LaunchOptions,
+    stream_stdio: bool,
+) -> SimctlOutcome {
+    if let Some(outcome) = refuse_options(options, bundle_id, stream_stdio) {
+        return outcome;
+    }
+    let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
+        Ok(tuple) => tuple,
+        Err(out) => return out,
+    };
+    let runtime = find_device_runtime(&runtimes, &dev);
+    let Some(appctl) = appctl_darwin_path(runtime) else {
+        return SimctlOutcome::err(
+            EXIT_UNSUPPORTED,
+            format!("simctl launch {bundle_id}: in-guest appctl bridge is unavailable"),
+        );
+    };
+    let mut child_env = collect_simctl_child_env(&ctx.env_vars);
+    let logs = match AppLogs::prepare(&record, options, &mut child_env) {
+        Ok(logs) => logs,
+        Err(err) => return SimctlOutcome::err(1, format!("simctl launch {bundle_id}: {err}")),
+    };
+    if options.terminate_running {
+        // It fails when no copy runs, which is what the caller wants anyway.
+        let args = ["terminate".to_owned(), bundle_id.to_owned()];
+        drop(spawn_in_device_with_env(
+            &record,
+            &appctl,
+            &args,
+            &BTreeMap::new(),
+        ));
+    }
+    let pid = match open_app(&record, &appctl, bundle_id, args, &child_env) {
+        Ok(pid) => pid,
+        Err(outcome) => return outcome,
+    };
+    let started = format!("{bundle_id}: {pid}\n");
+    if !options.console {
+        return SimctlOutcome::ok_text(started);
+    }
+    match logs.follow(&record, &pid.to_string(), &started) {
+        Ok(()) => SimctlOutcome::ok_text(String::new()),
+        Err(err) => SimctlOutcome::err(1, format!("simctl launch {bundle_id}: {err}")),
+    }
+}
+
+fn refuse_options(
+    options: &LaunchOptions,
+    bundle_id: &str,
+    stream_stdio: bool,
+) -> Option<SimctlOutcome> {
+    let refuse = |code, reason: &str| {
+        Some(SimctlOutcome::err(
+            code,
+            format!("simctl launch {bundle_id}: {reason}"),
+        ))
+    };
+    if options.console && (options.stdout.is_some() || options.stderr.is_some()) {
+        return refuse(
+            EXIT_USAGE,
+            "--console cannot be combined with --stdout or --stderr",
+        );
+    }
+    if options.console && !stream_stdio {
+        return refuse(EXIT_UNSUPPORTED, "--console works only on the command line");
+    }
+    if options
+        .arch
+        .as_ref()
+        .is_some_and(|arch| arch != SIMULATOR_ARCH)
+    {
+        return refuse(
+            EXIT_UNSUPPORTED,
+            "--arch: this simulator runs only x86_64 programs",
+        );
+    }
+    if options.wait_for_debugger {
+        return refuse(
+            EXIT_UNSUPPORTED,
+            "--wait-for-debugger is not supported yet; attach to the running app instead",
+        );
+    }
+    None
+}
+
+fn open_app(
+    record: &SessionRecord,
+    appctl: &str,
+    bundle_id: &str,
+    args: &[String],
+    child_env: &BTreeMap<String, String>,
+) -> Result<u32, SimctlOutcome> {
+    let mut spawn_args = vec!["open".to_owned(), bundle_id.to_owned()];
+    spawn_args.extend_from_slice(args);
+    match spawn_in_device_with_env(record, appctl, &spawn_args, child_env) {
+        Ok((0, stdout, stderr)) => parse_appctl_pid(&stdout).ok_or_else(|| {
+            SimctlOutcome::err(
+                1,
+                format!(
+                    "simctl launch {bundle_id}: missing guest PID (`{}`) {}",
+                    stdout.trim(),
+                    stderr.trim()
+                ),
+            )
+        }),
+        Ok((code, stdout, stderr)) => Err(appctl_failure_outcome(
+            code,
+            &format!("launch {bundle_id}"),
+            &stdout,
+            &stderr,
+        )),
+        Err(err) => Err(SimctlOutcome::err(1, err)),
+    }
+}
+
+/// Files in the log folder of the session that the app writes its output to.
+///
+/// The guest cannot write to other places on the host.
+#[derive(Default)]
+struct AppLogs {
+    stdout: Option<PathBuf>,
+    stderr: Option<PathBuf>,
+}
+
+impl AppLogs {
+    fn prepare(
+        record: &SessionRecord,
+        options: &LaunchOptions,
+        child_env: &mut BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        if !options.console && options.stdout.is_none() && options.stderr.is_none() {
+            return Ok(Self::default());
+        }
+        let spawn_env_path = record.session_dir.join("spawn-env.json");
+        let spawn_env: SpawnEnv = fs::read(&spawn_env_path)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| serde_json::from_slice(&raw).map_err(|e| e.to_string()))
+            .map_err(|e| format!("cannot read `{}`: {e}", spawn_env_path.display()))?;
+        let nonce = format!("{}-{}", std::process::id(), now_nanos());
+        let mut create = |stream: &str, target: Option<&Path>| -> Result<PathBuf, String> {
+            let name = format!("launch-{nonce}.{stream}.log");
+            let file = record.session_dir.join("logs").join(&name);
+            create_log(&file).map_err(|e| format!("cannot create `{}`: {e}", file.display()))?;
+            if let Some(target) = target {
+                publish_log(&file, target).map_err(|e| {
+                    drop(fs::remove_file(&file));
+                    format!("cannot write to `{}`: {e}", target.display())
+                })?;
+            }
+            child_env.insert(
+                format!("SIMCTL_CHILD_XSIM_SPAWN_{}_PATH", stream.to_uppercase()),
+                format!("{}/{name}", spawn_env.logs_darwin),
+            );
+            Ok(file)
+        };
+        let mut logs = Self::default();
+        if options.console || options.stdout.is_some() {
+            logs.stdout = Some(create("stdout", options.stdout.as_deref())?);
+        }
+        if options.stderr.is_some() && options.stderr == options.stdout {
+            // Both streams append to one file.
+            let shared = child_env
+                .get("SIMCTL_CHILD_XSIM_SPAWN_STDOUT_PATH")
+                .cloned();
+            child_env.extend(
+                shared.map(|path| ("SIMCTL_CHILD_XSIM_SPAWN_STDERR_PATH".to_owned(), path)),
+            );
+        } else if options.console || options.stderr.is_some() {
+            logs.stderr = Some(create("stderr", options.stderr.as_deref())?);
+        }
+        if options.console {
+            child_env.insert(
+                "SIMCTL_CHILD_XSIM_SPAWN_LINE_BUFFERED".to_owned(),
+                "1".to_owned(),
+            );
+        }
+        Ok(logs)
+    }
+
+    /// Copies the output of the app to this process until the app exits.
+    fn follow(&self, record: &SessionRecord, pid: &str, started: &str) -> Result<(), String> {
+        let engine = ContainerEngine::parse_name(&record.engine).map_err(|e| e.to_string())?;
+        let mut watcher = Command::new(engine.as_str())
+            .args(["exec", "-i", &record.container_name])
+            .args(["bash", "-c", WATCH_APP, "watch", pid])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // Ctrl-C must reach the app through the closed pipe, not end the watcher first.
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("cannot watch the app: {e}"))?;
+        let result = self.copy_until_exit(
+            &mut watcher,
+            started,
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+        );
+        // Without a reader of its output, the app ends as well.
+        drop(watcher.stdin.take());
+        drop(watcher.wait());
+        for file in [&self.stdout, &self.stderr].into_iter().flatten() {
+            drop(fs::remove_file(file));
+        }
+        result.map_err(|e| format!("cannot copy the output of the app: {e}"))
+    }
+
+    fn copy_until_exit(
+        &self,
+        watcher: &mut Child,
+        started: &str,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<()> {
+        out.write_all(started.as_bytes())?;
+        out.flush()?;
+        let open = |path: &Option<PathBuf>| path.as_ref().map(File::open).transpose();
+        let (mut stdout, mut stderr) = (open(&self.stdout)?, open(&self.stderr)?);
+        loop {
+            // Look first: what the app wrote before its exit is still copied below.
+            let exited = watcher.try_wait()?.is_some();
+            if let Some(file) = &mut stdout {
+                copy_new(file, out)?;
+            }
+            if let Some(file) = &mut stderr {
+                copy_new(file, err)?;
+            }
+            if exited {
+                return Ok(());
+            }
+            thread::sleep(CONSOLE_POLL);
+        }
+    }
+}
+
+/// Waits for the app with the guest PID `$1`. Ends the app when standard input closes, because then
+/// `simctl` is gone. The last value of `NSpid` is the PID that the guest sees.
+const WATCH_APP: &str = r#"
+for status in /proc/[0-9]*/status; do
+  while read -r key pids; do
+    if [[ $key == NSpid: ]]; then
+      [[ $pids == *[[:space:]]$1 ]] && app=${status%/status}
+      break
+    fi
+  done 2>/dev/null <"$status"
+  [[ -n ${app:-} ]] && break
+done
+[[ -n ${app:-} ]] || exit 0
+while [[ -d $app ]]; do
+  read -r -t 0.1 _ && continue
+  # A timeout gives a value above 128, the end of the input gives 1.
+  if (($? <= 128)); then
+    kill -TERM "${app#/proc/}"
+    exit 0
+  fi
+done
+"#;
+
+fn copy_new(file: &mut File, sink: &mut dyn Write) -> io::Result<()> {
+    let mut buf = vec![0; COPY_BYTES];
+    loop {
+        let len = file.read(&mut buf)?;
+        if len == 0 {
+            return sink.flush();
+        }
+        sink.write_all(buf.get(..len).unwrap_or_default())?;
+    }
+}
+
+fn create_log(path: &Path) -> io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map(drop)
+}
+
+/// Makes the log appear at the path that the user gave.
+fn publish_log(log: &Path, target: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) if meta.is_file() || meta.is_symlink() => fs::remove_file(target)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "not a regular file",
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    // A hard link outlives the simulator. Another file system needs a symbolic link.
+    fs::hard_link(log, target).or_else(|_| symlink(log, target))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<SimctlCommand, SimctlParseError> {
+        parse_launch(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = PathBuf::from(format!("/tmp/xsim-launch-{tag}-{}", now_nanos()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn options_come_before_the_device_and_the_rest_belongs_to_the_app() {
+        let SimctlCommand::Launch {
+            device,
+            bundle_id,
+            args,
+            options,
+        } = parse(&[
+            "--stdout=/tmp/out",
+            "--stderr=err=1",
+            "--terminate-running-process",
+            "--arch=x86_64",
+            "booted",
+            "com.example.app",
+            "--console",
+            "-w",
+        ])
+        .unwrap()
+        else {
+            panic!("not a launch");
+        };
+        assert_eq!(
+            (device.as_str(), bundle_id.as_str()),
+            ("booted", "com.example.app")
+        );
+        assert_eq!(args, ["--console", "-w"]);
+        assert_eq!(
+            options,
+            LaunchOptions {
+                stdout: Some("/tmp/out".into()),
+                stderr: Some("err=1".into()),
+                terminate_running: true,
+                arch: Some("x86_64".to_owned()),
+                ..LaunchOptions::default()
+            }
+        );
+        for flag in ["--console", "--console-pty"] {
+            let parsed = parse(&[flag, "booted", "app"]).unwrap();
+            assert!(
+                matches!(parsed, SimctlCommand::Launch { options, .. } if options.console),
+                "{flag}"
+            );
+            let args = ["launch", flag, "booted", "app"].map(str::to_owned);
+            assert!(crate::simctl_command_streams_stdio(&args), "{flag}");
+        }
+        let args = ["launch", "booted", "app", "--console"].map(str::to_owned);
+        assert!(!crate::simctl_command_streams_stdio(&args));
+    }
+
+    #[test]
+    fn rejects_unknown_and_incomplete_options() {
+        for flag in ["--stdout", "--stdout=", "--console=1", "--bogus", "-x"] {
+            assert_eq!(
+                parse(&[flag, "booted", "app"]),
+                Err(SimctlParseError::UnknownFlag {
+                    subcommand: "launch",
+                    flag: flag.to_owned()
+                })
+            );
+        }
+        for (args, arg) in [(&["-w"][..], "device"), (&["-w", "booted"], "bundle-id")] {
+            assert_eq!(
+                parse(args),
+                Err(SimctlParseError::MissingArg {
+                    subcommand: "launch",
+                    arg
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_what_it_cannot_do_before_starting_the_app() {
+        let base = LaunchOptions::default;
+        assert_eq!(refuse_options(&base(), "app", false), None);
+        let console = LaunchOptions {
+            console: true,
+            ..base()
+        };
+        assert_eq!(refuse_options(&console, "app", true), None);
+        for (options, stream, code, words) in [
+            (console.clone(), false, EXIT_UNSUPPORTED, "command line"),
+            (
+                LaunchOptions {
+                    stderr: Some("x".into()),
+                    ..console
+                },
+                true,
+                EXIT_USAGE,
+                "cannot be combined",
+            ),
+            (
+                LaunchOptions {
+                    arch: Some("arm64".to_owned()),
+                    ..base()
+                },
+                true,
+                EXIT_UNSUPPORTED,
+                "--arch",
+            ),
+            (
+                LaunchOptions {
+                    wait_for_debugger: true,
+                    ..base()
+                },
+                true,
+                EXIT_UNSUPPORTED,
+                "--wait-for-debugger",
+            ),
+        ] {
+            let outcome = refuse_options(&options, "app", stream).unwrap();
+            assert_eq!(outcome.exit_code, code);
+            assert!(outcome.stderr.contains(words), "{}", outcome.stderr);
+        }
+    }
+
+    #[test]
+    fn a_published_log_replaces_files_but_nothing_else() {
+        let dir = temp_dir("publish");
+        let (log, target) = (dir.join("log"), dir.join("target"));
+        create_log(&log).unwrap();
+        fs::write(&target, "old").unwrap();
+        publish_log(&log, &target).unwrap();
+        fs::write(&log, "new").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        fs::remove_file(&log).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+
+        let folder = dir.join("folder");
+        fs::create_dir(&folder).unwrap();
+        create_log(&log).unwrap();
+        assert!(publish_log(&log, &folder).is_err());
+        assert!(folder.is_dir());
+        assert!(publish_log(&log, &dir.join("missing/target")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn console_copies_both_streams_until_the_app_is_gone() {
+        let dir = temp_dir("console");
+        let logs = AppLogs {
+            stdout: Some(dir.join("out")),
+            stderr: Some(dir.join("err")),
+        };
+        for file in [&logs.stdout, &logs.stderr].into_iter().flatten() {
+            create_log(file).unwrap();
+        }
+        let mut app = Command::new("bash")
+            .args([
+                "-c",
+                "echo one >>out; echo bad >>err; sleep 0.2; printf last >>out",
+            ])
+            .current_dir(&dir)
+            .spawn()
+            .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        logs.copy_until_exit(&mut app, "app: 7\n", &mut out, &mut err)
+            .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "app: 7\none\nlast");
+        assert_eq!(String::from_utf8(err).unwrap(), "bad\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_watcher_returns_when_no_process_has_the_guest_pid() {
+        let status = Command::new("bash")
+            .args(["-c", WATCH_APP, "watch", "not-a-pid"])
+            .stdin(Stdio::piped())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
