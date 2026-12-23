@@ -10,6 +10,7 @@ import os
 import platform
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tomllib
@@ -23,6 +24,8 @@ import build_adapters
 
 DEFAULT_MIN_FREE_GIB = 20
 DEFAULT_BUILDER_TAG = "xsim-builder:24.04"
+CROSS_BUILDER_TAG = "xsim-builder-arm64-cross:24.04"
+CROSS_TOOLCHAIN = "/opt/xsim/aarch64-linux-gnu.cmake"
 DEFAULT_RUNTIME_TAG = "localhost/xsim-runtime:v1-dev"
 ARCH_TARGETARCH = {"x86_64": "amd64", "arm64": "arm64"}
 ARCH_ELF_MACHINE = {"x86_64": 62, "arm64": 183}
@@ -270,27 +273,61 @@ def ensure_builder_image(
     run_checked(cmd)
 
 
+def ensure_cross_builder_image(engine: str, builder_tag: str) -> None:
+    """Add the ARM64 development packages to the native builder image."""
+    run_checked(
+        [
+            engine,
+            "build",
+            "--network=host",
+            "--build-arg",
+            f"BUILDER_IMAGE={builder_tag}",
+            "-f",
+            str(OCI_DIR / "Builder.arm64-cross.Containerfile"),
+            "-t",
+            CROSS_BUILDER_TAG,
+            str(OCI_DIR),
+        ]
+    )
+
+
 def render_in_container_build_script(
     jobs: int,
     install_components: Sequence[str] = DEFAULT_INSTALL_COMPONENTS,
     arch: str = "x86_64",
+    *,
+    cross: bool = False,
 ) -> str:
     """Generate the offline in-container shell script compiling all artifacts at -O2."""
     if arch not in ARCH_PLATFORMS:
         raise ValueError(f"unsupported target arch: {arch!r}")
+    if cross and arch != "arm64":
+        raise ValueError(f"cross builds support arm64 only, not {arch!r}")
+    setup = toolchain = darling_target = ""
+    if cross:
+        # Without this pkg-config reports the build machine's libraries.
+        setup = "export PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig\n"
+        # Keep the time of the build out of __DATE__, __TIME__ and the debug map that ld64 writes.
+        setup += "export SOURCE_DATE_EPOCH=0 ZERO_AR_DATE=1\n"
+        toolchain = f" \\\n    -DCMAKE_TOOLCHAIN_FILE={CROSS_TOOLCHAIN}"
+        # The image has no Metal.framework. Detection would link QuartzCore to it if it found Vulkan and LLVM.
+        darling_target = " \\\n    -DDARLING_ARCHS=arm64 \\\n    -DENABLE_METAL=OFF"
+        # Darling sets this before project(), which drops it again in a new build folder only. Its libraries would
+        # then name folders of this build.
+        darling_target += " \\\n    -DCMAKE_SKIP_RPATH=ON"
     comp_list = " ".join(install_components)
     sys_proc = "aarch64" if arch == "arm64" else "x86_64"
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
 JOBS={jobs}
-rm -rf /out/apfs-fuse /out/xsim_configd_host /out/xsim-adapters /out/darling-rootfs /out/darling
+{setup}rm -rf /out/apfs-fuse /out/xsim_configd_host /out/xsim-adapters /out/darling-rootfs /out/darling
 mkdir -p /out/darling-rootfs /work/build-apfs /work/build-darling /work/build-adapters
 
 echo "[1/3] Building apfs-fuse (-O2)..."
 cmake -G Ninja -S /src/apfs-fuse -B /work/build-apfs \
     -DCMAKE_BUILD_TYPE=Release \
-    -DUSE_FUSE3=ON
+    -DUSE_FUSE3=ON{toolchain}
 cmake --build /work/build-apfs --target apfs-fuse -j "${{JOBS}}"
 install -m 0755 /work/build-apfs/apfs-fuse /out/apfs-fuse
 
@@ -305,7 +342,7 @@ env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
     -DJSC_UNIFIED_BUILD=ON \
     "-DCOMPONENTS=cli;gui;gui_stubs" \
     -DTARGET_i386=OFF \
-    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON{toolchain}{darling_target}
 
 for fm in \
     /work/build-darling/src/external/darlingserver/duct-tape/CMakeFiles/darlingserver_duct_tape.dir/flags.make \
@@ -368,6 +405,7 @@ def build_staged_artifacts(
     jobs: int,
     arch: str = "x86_64",
     platform_name: str | None = None,
+    cross: bool = False,
 ) -> None:
     """Run the offline builder container to populate context_dir."""
     del adapters_net_dir
@@ -377,7 +415,7 @@ def build_staged_artifacts(
 
     build_script = work_dir / "build_inside_container.sh"
     build_script.write_text(
-        render_in_container_build_script(jobs=jobs, arch=arch),
+        render_in_container_build_script(jobs=jobs, arch=arch, cross=cross),
         encoding="utf-8",
     )
     build_script.chmod(0o755)
@@ -450,6 +488,45 @@ def validate_staged_elf_arches(context_dir: Path, arch: str) -> dict[str, int]:
         "xsim-adapters/networking/xsim_mdns_bridge",
     )
     return {path: validate_elf_e_machine(context_dir / path, arch) for path in paths}
+
+
+def _macho_cpus(header: bytes) -> frozenset[int] | None:
+    """Return the CPU types of a thin or fat Mach-O file, or None for any other file."""
+    if len(header) < 8:
+        return None
+    if struct.unpack_from("<I", header)[0] in (0xFEEDFACE, 0xFEEDFACF):
+        return frozenset((struct.unpack_from("<I", header, 4)[0],))
+    magic, count = struct.unpack_from(">2I", header)
+    # Java class files have the same magic, followed by a version of at least 45.
+    if magic != 0xCAFEBABE or not 0 < count < 45 or len(header) < 8 + 20 * count:
+        return None
+    return frozenset(struct.unpack_from(">I", header, 8 + 20 * index)[0] for index in range(count))
+
+
+def verify_staged_binaries(context_dir: Path, arch: str, *, host_arch: str | None = None) -> dict[str, int]:
+    """Require `host_arch` (default `arch`) in every ELF file, and in every Mach-O file the architecture it runs as."""
+    host_arch = host_arch or arch
+    counts = {"elf": 0, "macho": 0}
+    adapters = context_dir / "xsim-adapters"
+    specs = build_adapters.ARCH_SPECS[arch], build_adapters.ARCH_SPECS[host_arch]
+    for top in ("apfs-fuse", "darling", "darling-rootfs", "xsim-adapters"):
+        root = context_dir / top
+        for path in sorted(root.rglob("*")) if root.is_dir() else (root,):
+            if path.is_symlink() or not path.is_file():
+                continue
+            with path.open("rb") as handle:
+                header = handle.read(1024)
+            if header[:4] == b"\x7fELF":
+                build_adapters.validate_elf_header(path, header, host_arch, ARCH_ELF_MACHINE[host_arch])
+                counts["elf"] += 1
+            elif (cpus := _macho_cpus(header)) is not None:
+                key = path.relative_to(adapters).as_posix() if path.is_relative_to(adapters) else ""
+                spec = build_adapters.artifact_macho_arch(key, *specs)
+                if spec.cpu_type not in cpus:
+                    found = ", ".join(f"{value:#x}" for value in sorted(cpus))
+                    raise RuntimeError(f"Mach-O {path} has no {spec.name} slice (found CPU types {found})")
+                counts["macho"] += 1
+    return counts
 
 
 def _protected_darling_path(relative: Path) -> bool:
@@ -566,7 +643,7 @@ def require_ios_sim_sdk() -> Path:
     return sdk
 
 
-def stage_preparation(context: Path) -> None:
+def stage_preparation(context: Path, arch: str = "x86_64") -> None:
     root = _staging_path(context, "preparation")
     if root.exists():
         shutil.rmtree(root)
@@ -581,7 +658,7 @@ def stage_preparation(context: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)
         dest.chmod(0o644)
-    prepare_runtime.compile_appctl_bridge(root / "prebuilt/xsim-appctl", sdk_root=require_ios_sim_sdk())
+    prepare_runtime.compile_appctl_bridge(root / "prebuilt/xsim-appctl", sdk_root=require_ios_sim_sdk(), arch=arch)
 
 
 def link_host_frameworks(rootfs: Path) -> None:
@@ -595,9 +672,13 @@ def link_host_frameworks(rootfs: Path) -> None:
         link.symlink_to(f"/Volumes/SystemRoot/var/lib/xsim/overlay/System/Library/PrivateFrameworks/{name}")
 
 
-def stage_runtime_context(context_dir: Path, arch: str) -> dict[str, object]:
-    """Finalize the COPY sources after build_adapters.py has consumed the full rootfs."""
-    machines = validate_staged_elf_arches(context_dir, arch)
+def stage_runtime_context(context_dir: Path, arch: str, *, host_arch: str | None = None) -> dict[str, object]:
+    """Finalize the COPY sources after build_adapters.py has consumed the full rootfs.
+
+    `arch` is the simulator's architecture and `host_arch` that of the Linux programs, by default the same.
+    """
+    machines = validate_staged_elf_arches(context_dir, host_arch or arch)
+    binaries = verify_staged_binaries(context_dir, arch, host_arch=host_arch)
     rootfs = context_dir / "darling-rootfs"
     prune = prune_darling_rootfs(rootfs)
     _staging_path(context_dir, "apfs-fuse").chmod(0o755)
@@ -614,8 +695,8 @@ def stage_runtime_context(context_dir: Path, arch: str) -> dict[str, object]:
     elif not destination.is_file():
         raise FileNotFoundError(f"missing staged Darling launcher: {destination}")
     destination.chmod(0o755)
-    stage_preparation(context_dir)
-    return {"elf_machines": machines, "darling_rootfs_prune": prune}
+    stage_preparation(context_dir, arch)
+    return {"elf_machines": machines, "binaries": binaries, "darling_rootfs_prune": prune}
 
 
 def build_runtime_image(
@@ -626,11 +707,16 @@ def build_runtime_image(
     context_dir: Path,
     platform_name: str | None = None,
     arch: str = "x86_64",
+    engine_argv: Sequence[str] = (),
 ) -> str:
     """Build the lean runtime OCI image and return its image ID."""
+    # The private namespace of an emulated build may not create cgroups.
+    options = ["--isolation=chroot"] if engine_argv else []
+    engine_argv = engine_argv or (engine,)
     cmd = [
-        engine,
+        *engine_argv,
         "build",
+        *options,
         "--network=host",
         "--build-arg",
         f"TARGETARCH={ARCH_TARGETARCH[arch]}",
@@ -648,7 +734,7 @@ def build_runtime_image(
     )
     run_checked(cmd)
     id_proc = run_checked(
-        [engine, "image", "inspect", "--format", "{{.Id}}", runtime_tag],
+        [*engine_argv, "image", "inspect", "--format", "{{.Id}}", runtime_tag],
         capture=True,
     )
     return id_proc.stdout.strip()
@@ -720,11 +806,65 @@ done
 """
 
 
-def verify_runtime_image_contract(engine: str, image_tag: str, arch: str = "x86_64") -> dict[str, object]:
+def verify_runtime_image_contract(
+    engine: str, image_tag: str, arch: str = "x86_64", engine_argv: Sequence[str] = ()
+) -> dict[str, object]:
     """Probe the final image once as its configured runtime user."""
     probe = RUNTIME_IMAGE_PROBE + f'[ "$(dpkg --print-architecture)" = "{ARCH_TARGETARCH[arch]}" ] || fail "wrong arch"'
-    run_checked([engine, "run", "--rm", "--entrypoint", "/bin/sh", image_tag, "-c", probe])
+    # An emulated run must not fall back to pulling another image under the same name.
+    options = ["--pull=never", "--network=none", "--cgroups=disabled"] if engine_argv else []
+    run_checked(
+        [*(engine_argv or (engine,)), "run", "--rm", *options, "--entrypoint", "/bin/sh", image_tag, "-c", probe]
+    )
     return {"image_tag": image_tag, "arch": arch, "verified": True}
+
+
+def extract_qemu(engine: str, destination: Path) -> None:
+    """Copy the static ARM64 user emulator out of the cross builder image."""
+    destination.unlink(missing_ok=True)
+    with destination.open("wb") as handle:
+        subprocess.run(
+            [engine, "run", "--rm", "--network=none", CROSS_BUILDER_TAG, "cat", "/usr/bin/qemu-aarch64-static"],
+            stdout=handle,
+            check=True,
+        )
+    destination.chmod(0o755)
+
+
+def emulated_podman_argv(qemu: Path, storage: Path) -> tuple[str, ...]:
+    """Podman in a namespace of its own, where the kernel starts ARM64 programs through QEMU.
+
+    It needs separate storage: Podman's normal rootless storage belongs to the user's other containers.
+    """
+    return (
+        "unshare",
+        "--user",
+        "--map-root-user",
+        "--map-auto",
+        "--mount",
+        "--fork",
+        "--",
+        "/bin/sh",
+        str(OCI_DIR / "arm64_namespace.sh"),
+        str(qemu),
+        "podman",
+        "--root",
+        str(storage / "root"),
+        "--runroot",
+        str(storage / "run"),
+        "--cgroup-manager=cgroupfs",
+        "--events-backend=none",
+    )
+
+
+def import_emulated_image(engine_argv: Sequence[str], engine: str, tag: str, archive: Path) -> None:
+    """Move the finished image from the emulated build's storage to the user's engine."""
+    archive.unlink(missing_ok=True)
+    try:
+        run_checked([*engine_argv, "save", "--format", "oci-archive", "-o", str(archive), tag])
+        run_checked([engine, "load", "-i", str(archive)])
+    finally:
+        archive.unlink(missing_ok=True)
 
 
 def export_oci_archive(engine: str, runtime_tag: str, archive_path: Path, compression: str = "gzip") -> str:
@@ -847,14 +987,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def build_machine_arch() -> str | None:
+    """Return the build machine's architecture under the name used by --arch."""
+    return {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower())
+
+
+def is_cross_build(arch: str) -> bool:
+    """Whether to compile ARM64 binaries on x86_64, where an emulated compiler would take days."""
+    return arch == "arm64" and build_machine_arch() == "x86_64"
+
+
 def resolve_target_platform(arch: str, explicit_platform: str | None) -> str | None:
     """Resolve OCI --platform argument when requested or targeting non-host arch."""
     if explicit_platform:
         return explicit_platform
-    host_arch = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}.get(
-        platform.machine().lower()
-    )
-    if host_arch != arch:
+    if build_machine_arch() != arch:
         return ARCH_PLATFORMS[arch]
     return None
 
@@ -866,6 +1013,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise ValueError(f"--jobs must be >= 1, got {args.jobs}")
     if args.export_oci_archive and args.compression == "zstd" and args.engine != "podman":
         raise ValueError("zstd archive export requires Podman")
+    cross = is_cross_build(args.arch)
+    if cross and args.engine != "podman":
+        raise ValueError("building the arm64 image on x86_64 requires Podman")
     if not CONFIGD_SOURCE.is_file():
         raise FileNotFoundError(f"missing migrated adapter source {CONFIGD_SOURCE}")
     build_adapters.verify_adapter_sources(ADAPTERS_DIR)
@@ -889,22 +1039,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.engine,
         args.builder_tag,
         builder_file,
-        platform_name=platform_name,
-        arch=args.arch,
+        platform_name=None if cross else platform_name,
+        arch="x86_64" if cross else args.arch,
     )
+    if cross:
+        ensure_cross_builder_image(args.engine, args.builder_tag)
+    builder_tag = CROSS_BUILDER_TAG if cross else args.builder_tag
     build_staged_artifacts(
         engine=args.engine,
-        builder_tag=args.builder_tag,
+        builder_tag=builder_tag,
         forks_dir=args.forks_dir.resolve(),
         adapters_net_dir=CONFIGD_SOURCE.parent,
         context_dir=context_dir,
         work_dir=work_dir,
         jobs=args.jobs,
         arch=args.arch,
-        platform_name=platform_name,
+        platform_name=None if cross else platform_name,
+        cross=cross,
     )
 
     staged = stage_runtime_context(context_dir, args.arch)
+    engine_argv: tuple[str, ...] = ()
+    if cross:
+        qemu = args.build_dir.resolve() / "qemu-aarch64-static"
+        extract_qemu(args.engine, qemu)
+        engine_argv = emulated_podman_argv(qemu, args.build_dir.resolve() / "arm64-storage")
     image_id = build_runtime_image(
         engine=args.engine,
         runtime_file=runtime_file,
@@ -912,9 +1071,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         context_dir=context_dir,
         platform_name=platform_name,
         arch=args.arch,
+        engine_argv=engine_argv,
     )
+    contract = "not run"
     if args.verify_image:
-        verify_runtime_image_contract(args.engine, args.tag, args.arch)
+        verify_runtime_image_contract(args.engine, args.tag, args.arch, engine_argv)
+        contract = "passed under QEMU user emulation" if cross else "passed"
+    if cross:
+        import_emulated_image(engine_argv, args.engine, args.tag, args.build_dir.resolve() / "arm64-image.tar")
 
     archive_sha256: str | None = None
     if args.export_oci_archive is not None:
@@ -933,14 +1097,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         "milestone": milestone,
         "arch": args.arch,
         "platform": platform_name or ARCH_PLATFORMS[args.arch],
+        "build_mode": "cross" if cross else "native",
+        "image_contract": contract,
         "optimization": "-O2",
         "built_at_utc": datetime.now(UTC).isoformat(),
         "engine": args.engine,
-        "builder_tag": args.builder_tag,
+        "builder_tag": builder_tag,
         "runtime_tag": args.tag,
         "runtime_image_id": image_id,
         "darling_rootfs_prune": staged["darling_rootfs_prune"],
         "staged_elf_machines": staged["elf_machines"],
+        "staged_binaries": staged["binaries"],
         "export_oci_archive": str(args.export_oci_archive) if args.export_oci_archive else None,
         "export_oci_compression": args.compression if args.export_oci_archive else None,
         "export_oci_archive_sha256": archive_sha256,
