@@ -4,6 +4,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use xsim_core::oci_pin::OciImagePin;
+use xsim_runtime::guest_abi::AbiHostArch;
+use xsim_runtime::host_check::{check_image_platform, current_host_arch};
 use xsim_runtime::{
     DiscoveredRuntime, RuntimeAddInput, RuntimeRefreshInput, add_runtime,
     discover_prepared_runtimes, refresh_runtime, remove_prepared_runtime_tree,
@@ -247,6 +249,11 @@ fn exec_runtime_list(ctx: &SimctlContext, available_only: bool, json: bool) -> S
     SimctlOutcome::ok_text(out)
 }
 
+/// Refuse to use the pinned runtime image on a host of another architecture.
+pub(crate) fn check_pinned_platform(pin: &OciImagePin, host: AbiHostArch) -> Result<(), String> {
+    check_image_platform(host, &pin.platform).map_err(|problem| problem.advice())
+}
+
 fn exec_runtime_add(
     ctx: &SimctlContext,
     path: &Path,
@@ -259,7 +266,15 @@ fn exec_runtime_add(
         Ok(p) => p,
         Err(err) => return SimctlOutcome::err(1, format!("invalid embedded pins/oci.toml: {err}")),
     };
-    let image = crate::session::active_image(&ctx.env_vars, &pin.pinned_ref());
+    let pinned_ref = pin.pinned_ref();
+    let image = crate::session::active_image(&ctx.env_vars, &pinned_ref);
+    // Preparing a DMG runs the pinned image unless XSIM_OCI_IMAGE overrides it.
+    if path.is_file()
+        && image == pinned_ref
+        && let Err(err) = check_pinned_platform(&pin, current_host_arch())
+    {
+        return SimctlOutcome::err(1, err);
+    }
     let mut buffered_stderr = String::new();
     let mut emit = |line: &str| {
         if stream_stdio {
@@ -646,6 +661,17 @@ mod tests {
             ]),
             stdin_bytes: None,
         }
+    }
+
+    #[test]
+    fn pinned_image_is_refused_on_another_architecture() {
+        let mut pin = OciImagePin::parse_toml(PINNED_OCI_TOML).unwrap();
+        "linux/amd64".clone_into(&mut pin.platform);
+        assert_eq!(check_pinned_platform(&pin, AbiHostArch::X86_64), Ok(()));
+        let err = check_pinned_platform(&pin, AbiHostArch::Aarch64).unwrap_err();
+        assert!(err.contains("linux/amd64 only"), "{err}");
+        assert!(err.contains("needs linux/arm64"), "{err}");
+        assert!(err.contains("XSIM_OCI_IMAGE"), "{err}");
     }
 
     #[test]

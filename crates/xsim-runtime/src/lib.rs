@@ -2,8 +2,8 @@
 //! Two-tier boot budget contracts and upstream OCI container engine specification (ADR-0002, ADR-0004).
 
 mod dyld_cache;
-pub mod fex;
 pub mod guest_abi;
+pub mod host_check;
 pub mod jetsam;
 pub mod manifest;
 pub mod multi_os;

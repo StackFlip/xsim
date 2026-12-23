@@ -7,6 +7,7 @@ use serde::Serialize;
 use xsim_core::config::{XsimConfig, resolve_config_path};
 use xsim_core::env::XsimPaths;
 use xsim_core::oci_pin::OciImagePin;
+use xsim_runtime::host_check::{check_image_platform, current_host_arch};
 use xsim_runtime::{
     ContainerEngine, EngineInstallPlan, EngineProbe, EngineSelection, detect_host_distro,
     discover_prepared_runtimes, ensure_oci_image_present, install_plan_for_distro,
@@ -176,11 +177,10 @@ fn run_setup(
             Err(msg) => return runtime_err(&msg),
         };
     let engine = selected_engine.or(cli_engine_override).or(configured);
-    let pulled =
-        match maybe_pull_oci_image(opts, env_vars, engine, &oci_pin.pinned_ref(), on_progress) {
-            Ok(did_pull) => did_pull,
-            Err(msg) => return runtime_err(&msg),
-        };
+    let pulled = match maybe_pull_oci_image(opts, env_vars, engine, oci_pin, on_progress) {
+        Ok(did_pull) => did_pull,
+        Err(msg) => return runtime_err(&msg),
+    };
     let refreshed_runtimes =
         match maybe_refresh_runtimes(opts, env_vars, engine, oci_pin, on_progress) {
             Ok(refreshed) => refreshed,
@@ -284,19 +284,21 @@ fn maybe_pull_oci_image(
     opts: &SetupOptions,
     env_vars: &BTreeMap<String, String>,
     engine: Option<ContainerEngine>,
-    image_ref: &str,
+    oci_pin: &OciImagePin,
     on_progress: &mut dyn FnMut(&str),
 ) -> Result<bool, String> {
     if !opts.pull {
         return Ok(false);
     }
+    check_image_platform(current_host_arch(), &oci_pin.platform).map_err(|p| p.advice())?;
     let Some(engine) = engine else {
         return Err(
             "no container engine available to pull the xsim runtime image; pass --apply or --engine docker"
                 .to_owned(),
         );
     };
-    let pulled = ensure_oci_image_present(engine, image_ref, env_vars, on_progress)?;
+    let image_ref = oci_pin.pinned_ref();
+    let pulled = ensure_oci_image_present(engine, &image_ref, env_vars, on_progress)?;
     if !pulled {
         on_progress(&format!(
             "xsim runtime image already cached locally ({image_ref})"
@@ -540,6 +542,24 @@ mod tests {
         let second_json: serde_json::Value =
             serde_json::from_str(&second.stdout).map_err(|e| e.to_string())?;
         assert_eq!(second_json["pulled"], false);
+
+        // An image for another architecture is refused before the engine is asked for it.
+        let mut foreign = oci_pin;
+        foreign.platform = "linux/s390x".to_owned();
+        let refused = handle_setup(
+            &["--json".to_owned(), "--pull".to_owned()],
+            &env,
+            Some(ContainerEngine::Podman),
+            &foreign,
+        );
+        assert_ne!(refused.exit_code, 0);
+        assert_eq!(refused.stdout, "");
+        assert!(
+            refused.stderr.contains("linux/s390x only"),
+            "{}",
+            refused.stderr
+        );
+        assert!(!refused.stderr.contains("Pulling"), "{}", refused.stderr);
         Ok(())
     }
 }

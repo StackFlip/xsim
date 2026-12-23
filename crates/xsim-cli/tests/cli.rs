@@ -27,7 +27,9 @@ fn version_and_doctor_and_simctl_list_emit_clean_json() {
     let doc_json: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
     assert_eq!(doc_json["ok"], false);
     assert_eq!(doc_json["prepared_runtimes_count"], 0);
-    assert!(doc_json["checks"].as_array().is_some_and(|c| c.len() == 4));
+    // An ARM64 host is also told whether it can run x86_64 simulators.
+    let checks = if cfg!(target_arch = "aarch64") { 5 } else { 4 };
+    assert_eq!(doc_json["checks"].as_array().map(Vec::len), Some(checks));
     assert_eq!(doc_json["real_boot_budget_ms"], 20_000);
     assert_eq!(doc_json["standby_resume_budget_ms"], 5_000);
     assert_eq!(doc_json["pinned_forks"], 8);

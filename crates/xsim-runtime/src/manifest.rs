@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::guest_abi::{AbiGuestArch, AbiHostArch};
 use crate::{
     CONTAINER_CORESIM_MOUNT, CONTAINER_OVERLAY_MOUNT, CONTAINER_PREFIX_MOUNT,
     CONTAINER_PREPARED_MOUNT, CONTAINER_RUNTIME_MOUNT, CONTAINER_SESSION_MOUNT,
@@ -186,6 +187,9 @@ pub struct PreparedRuntimeManifest {
     pub runtime_root: PathBuf,
     pub runtime_version: String,
     pub runtime_build: String,
+    /// Architecture of the simulator's programs. Manifests written before ARM64 support do not name it.
+    #[serde(default = "default_simulator_arch")]
+    pub simulator_arch: AbiGuestArch,
     #[serde(default)]
     pub launchd_sim_sha256: Option<String>,
     #[serde(default)]
@@ -197,6 +201,10 @@ pub struct PreparedRuntimeManifest {
     pub overlay: OverlayMeta,
     #[serde(default)]
     pub bridges: Option<BridgesMeta>,
+}
+
+const fn default_simulator_arch() -> AbiGuestArch {
+    AbiGuestArch::X86_64
 }
 
 impl PreparedRuntimeManifest {
@@ -1051,6 +1059,36 @@ impl ContainerLaunchOptions {
                 Some(CACHE_FREE_RAM_BYTES + CACHE_FREE_SWAP_BYTES);
         }
         options
+    }
+
+    /// Raise the memory ceiling for `arm64` programs that an `x86_64` host translates.
+    ///
+    /// Every program keeps its own translated code. The Home Screen has about 110 programs, and
+    /// with three apps they used up to 10.7 GiB. Under 8 GiB the kernel kills `SpringBoard`.
+    /// Smaller hosts keep their limit. Apply CI presets and explicit limits after this.
+    #[must_use]
+    pub fn with_guest(
+        mut self,
+        host: AbiHostArch,
+        guest: AbiGuestArch,
+        host_ram: Option<u64>,
+    ) -> Self {
+        const TRANSLATED_RAM_BYTES: u64 = 12 * GIB;
+        const TRANSLATED_RESERVATION_BYTES: u64 = 8 * GIB;
+        // A nominal 24 GiB host, less the memory that Linux does not count.
+        const MIN_HOST_RAM_BYTES: u64 = 23 * GIB;
+        let translated = host == AbiHostArch::X86_64 && guest == AbiGuestArch::Arm64;
+        if !translated || host_ram.is_none_or(|bytes| bytes < MIN_HOST_RAM_BYTES) {
+            return self;
+        }
+        let old = self.resources.memory_bytes;
+        let combined = self.resources.memory_swap_bytes.unwrap_or(old);
+        self.resources = self
+            .resources
+            .with_memory(TRANSLATED_RAM_BYTES, TRANSLATED_RESERVATION_BYTES);
+        self.resources.memory_swap_bytes =
+            Some(TRANSLATED_RAM_BYTES.saturating_add(combined.saturating_sub(old)));
+        self
     }
 
     /// Construct default options with explicit host `io`/`blkio` delegation knowledge and the
@@ -2050,6 +2088,7 @@ mod tests {
             runtime_root: PathBuf::from("/tmp/rt"),
             runtime_version: "26.5".to_owned(),
             runtime_build: "23F77".to_owned(),
+            simulator_arch: AbiGuestArch::X86_64,
             launchd_sim_sha256: None,
             ro_hash_index_sha256: None,
             coresim: CoreSimMeta {
@@ -2118,6 +2157,54 @@ mod tests {
             assert_eq!(caps.memory_bytes, limit * GIB);
             assert_eq!(caps.memory_swap_bytes, Some(combined * GIB));
             assert_eq!(caps.memory_reservation_bytes, Some(reservation * GIB));
+        }
+    }
+
+    #[test]
+    fn only_translated_arm64_programs_raise_the_memory_ceiling() {
+        use AbiGuestArch::{Arm64, X86_64 as X86Guest};
+        for (host, guest, ram, cache_free, limit, reservation, combined) in [
+            (AbiHostArch::X86_64, Arm64, Some(23 * GIB), false, 12, 8, 12),
+            (AbiHostArch::X86_64, Arm64, Some(23 * GIB), true, 12, 8, 20),
+            (
+                AbiHostArch::X86_64,
+                Arm64,
+                Some(23 * GIB - 1),
+                false,
+                8,
+                6,
+                8,
+            ),
+            (AbiHostArch::X86_64, Arm64, Some(11 * GIB), false, 6, 4, 6),
+            (AbiHostArch::X86_64, Arm64, None, false, 4, 3, 4),
+            (
+                AbiHostArch::X86_64,
+                X86Guest,
+                Some(64 * GIB),
+                false,
+                8,
+                6,
+                8,
+            ),
+            (AbiHostArch::Aarch64, Arm64, Some(64 * GIB), false, 8, 6, 8),
+            (
+                AbiHostArch::Aarch64,
+                X86Guest,
+                Some(64 * GIB),
+                false,
+                8,
+                6,
+                8,
+            ),
+        ] {
+            let caps =
+                ContainerLaunchOptions::for_runtime(ContainerEngine::Podman, ram, cache_free)
+                    .with_guest(host, guest, ram)
+                    .resources;
+            assert_eq!(caps.memory_bytes, limit * GIB, "{host:?} {guest:?} {ram:?}");
+            assert_eq!(caps.memory_reservation_bytes, Some(reservation * GIB));
+            assert_eq!(caps.memory_swap_bytes, Some(combined * GIB));
+            assert_eq!(caps.validate(), Ok(()));
         }
     }
 

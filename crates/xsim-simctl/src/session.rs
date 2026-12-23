@@ -16,6 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use xsim_core::env::XsimPaths;
 use xsim_core::oci_pin::OciImagePin;
+use xsim_runtime::guest_abi::{AbiGuestArch, AbiHostArch};
+use xsim_runtime::host_check::{check_current_host, current_host_arch};
 use xsim_runtime::jetsam::read_proc_start_ticks;
 use xsim_runtime::manifest::{
     CiProfile, ContainerLaunchOptions, ContainerNetworkMode, ContainerSeccompPosture,
@@ -32,6 +34,7 @@ use xsim_runtime::{
     SpawnEnv, build_exec_spawn_argv_with_env, ensure_oci_image_present,
 };
 
+use crate::runtime_cmd::check_pinned_platform;
 use crate::store::{
     DeviceLayout, FileLock, SessionRecord, StoredDevice, device_layout, generate_uuid_v4_upper,
     read_bundle_plist, save_session_record,
@@ -860,6 +863,21 @@ fn check_boot_catalog(prepared_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse a boot this host cannot do, before anything is pulled or started.
+fn check_boot_host(
+    runtime: &DiscoveredRuntime,
+    image_ref: &str,
+    host: AbiHostArch,
+) -> Result<(), String> {
+    let pin = OciImagePin::parse_toml(PINNED_OCI_TOML)
+        .map_err(|e| format!("invalid embedded pins/oci.toml: {e}"))?;
+    // Any other image is one the user chose, and only the engine knows what it is for.
+    if image_ref == pin.pinned_ref() {
+        check_pinned_platform(&pin, host)?;
+    }
+    check_current_host(runtime.manifest.simulator_arch)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "orchestrates admission lease, host daemons, OCI image pull, and readiness wait with live progress"
@@ -880,6 +898,8 @@ pub(crate) fn boot_device_with_progress(
         "[boot 1/5] Preparing simulator {} ({udid}) ({mode})...",
         device.name
     ));
+    let image_ref = resolve_detached_image(runtime, env_vars);
+    check_boot_host(runtime, &image_ref, current_host_arch())?;
     check_boot_catalog(&runtime.prepared_dir)?;
     let backend = CiProfile::from_env(env_vars)?.gpu_backend;
     let requested_uuid = requested_gpu_uuid(backend, env_vars)?;
@@ -889,7 +909,7 @@ pub(crate) fn boot_device_with_progress(
     let session_id = format!("simctl-{}", short_udid_slug(udid));
     let mut lease_req =
         build_simctl_lease_request(udid, &session_id, fresh, backend, requested_uuid, env_vars);
-    let opts = runtime_options(engine, env_vars, ram, runtime.manifest.dyld_cache.is_none())?;
+    let opts = boot_options(runtime, engine, env_vars, ram)?;
     lease_req.requested_memory_bytes = admission_for_options(&opts, env_vars)?;
     let lease_guard = supervisor.acquire_lease(&lease_req)?;
 
@@ -900,7 +920,6 @@ pub(crate) fn boot_device_with_progress(
     prepare_socket_dir(&socket_dir)?;
 
     let container_name = format!("xsim-{session_id}");
-    let image_ref = resolve_detached_image(runtime, env_vars);
     crate::icon_cache::prepare_docker(engine, &layout.data_dir, &image_ref, on_progress);
     let (prog, argv) = build_detached_run_argv_with_options(
         &layout,
@@ -1646,14 +1665,27 @@ fn admission_for_options(
         .unwrap_or(options.resources.memory_bytes))
 }
 
+fn boot_options(
+    runtime: &DiscoveredRuntime,
+    engine: ContainerEngine,
+    env_vars: &BTreeMap<String, String>,
+    ram: Option<u64>,
+) -> Result<ContainerLaunchOptions, String> {
+    let manifest = &runtime.manifest;
+    let cache_free = manifest.dyld_cache.is_none();
+    runtime_options(engine, env_vars, ram, cache_free, manifest.simulator_arch)
+}
+
 fn runtime_options(
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
     ram: Option<u64>,
     cache_free: bool,
+    guest: AbiGuestArch,
 ) -> Result<ContainerLaunchOptions, String> {
-    let mut opts =
-        ContainerLaunchOptions::for_runtime(engine, ram, cache_free).with_ci_profile(env_vars)?;
+    let mut opts = ContainerLaunchOptions::for_runtime(engine, ram, cache_free)
+        .with_guest(current_host_arch(), guest, ram)
+        .with_ci_profile(env_vars)?;
     opts.isolation.network = container_network_mode(engine, env_vars)?;
     let _ = parse_allow_host_ports_env(env_vars)?;
     if let Some(memory) = container_memory_override(env_vars)? {
@@ -5538,7 +5570,13 @@ esac
         engine: ContainerEngine,
         env: &BTreeMap<String, String>,
     ) -> Result<ContainerLaunchOptions, String> {
-        runtime_options(engine, env, detect_host_total_memory_bytes(), false)
+        runtime_options(
+            engine,
+            env,
+            detect_host_total_memory_bytes(),
+            false,
+            AbiGuestArch::X86_64,
+        )
     }
 
     fn admission_memory(
@@ -5554,14 +5592,14 @@ esac
         let ram = Some(116 * GIB / 10);
         for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
             let mut env = BTreeMap::new();
-            let opts = runtime_options(engine, &env, ram, true)?;
+            let opts = runtime_options(engine, &env, ram, true, AbiGuestArch::X86_64)?;
             assert_eq!(opts.resources.memory_bytes, 8 * GIB);
             let charge = admission_for_options(&opts, &env)?;
             assert_eq!(charge, 6 * GIB);
             let policy = admission_policy_from_env(&env, "auto", ram);
             assert!(charge + policy.min_free_host_memory_bytes <= 9 * GIB);
             env.insert("XSIM_CI_PROFILE".into(), "lavapipe-1x".into());
-            let ci = runtime_options(engine, &env, ram, true)?;
+            let ci = runtime_options(engine, &env, ram, true, AbiGuestArch::X86_64)?;
             assert_eq!(ci.resources.memory_bytes, 4 * GIB);
             assert_eq!(ci.resources.memory_swap_bytes, Some(4 * GIB));
             assert_eq!(
@@ -5570,11 +5608,32 @@ esac
             );
             env.clear();
             env.insert("XSIM_CONTAINER_MEMORY_MB".into(), "5120".into());
-            let custom = runtime_options(engine, &env, ram, true)?;
+            let custom = runtime_options(engine, &env, ram, true, AbiGuestArch::X86_64)?;
             assert_eq!(custom.resources.memory_bytes, 5 * GIB);
             assert_eq!(custom.resources.memory_swap_bytes, Some(5 * GIB));
             assert_eq!(admission_for_options(&custom, &env)?, 5 * GIB);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_memory_limits_win_over_the_translated_guest_ceiling() -> Result<(), String> {
+        const GIB: u64 = 1 << 30;
+        let engine = ContainerEngine::Podman;
+        let options = |env: &BTreeMap<String, String>| {
+            runtime_options(engine, env, Some(32 * GIB), false, AbiGuestArch::Arm64)
+        };
+        let mut env = BTreeMap::new();
+        let default = options(&env)?;
+        let translated = current_host_arch() == AbiHostArch::X86_64;
+        let (limit, charge) = if translated { (12, 8) } else { (8, 6) };
+        assert_eq!(default.resources.memory_bytes, limit * GIB);
+        assert_eq!(admission_for_options(&default, &env)?, charge * GIB);
+        env.insert("XSIM_CONTAINER_MEMORY_MB".into(), "5120".into());
+        assert_eq!(options(&env)?.resources.memory_bytes, 5 * GIB);
+        env.clear();
+        env.insert("XSIM_CI_PROFILE".into(), "lavapipe-1x".into());
+        assert_eq!(options(&env)?.resources.memory_bytes, 4 * GIB);
         Ok(())
     }
 
@@ -5783,6 +5842,7 @@ esac
                 runtime_root: rt_root,
                 runtime_version: "26.5".to_owned(),
                 runtime_build: "23F1".to_owned(),
+                simulator_arch: AbiGuestArch::X86_64,
                 launchd_sim_sha256: None,
                 ro_hash_index_sha256: None,
                 coresim: xsim_runtime::CoreSimMeta {
@@ -5816,6 +5876,27 @@ esac
         })
         .unwrap();
         (paths, runtime, device)
+    }
+
+    #[test]
+    fn boot_refuses_only_the_pinned_image_of_another_architecture() -> Result<(), String> {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-arch-{}", now_nanos()));
+        let udid = "22222222-3333-4444-8555-666666666668";
+        let (_, runtime, _) = make_synthetic_boot_inputs(&root, udid);
+        let pin = OciImagePin::parse_toml(PINNED_OCI_TOML).map_err(|e| e.to_string())?;
+        let pinned = pin.pinned_ref();
+        for host in [AbiHostArch::X86_64, AbiHostArch::Aarch64] {
+            let own = check_pinned_platform(&pin, host).is_ok();
+            let res = check_boot_host(&runtime, &pinned, host);
+            // The machine that runs this test is also checked, and it may be one that cannot translate x86_64.
+            if current_host_arch() == AbiHostArch::X86_64 {
+                assert_eq!(res.is_ok(), own, "{res:?}");
+            }
+            if let Err(err) = check_boot_host(&runtime, "localhost/own-image:dev", host) {
+                assert!(!err.contains("runtime image"), "{err}");
+            }
+        }
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
     }
 
     #[test]

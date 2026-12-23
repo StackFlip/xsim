@@ -1013,6 +1013,7 @@ mod tests {
                 runtime_root: root.join("RuntimeRoot"),
                 runtime_version: "26.5".to_owned(),
                 runtime_build: "23F77".to_owned(),
+                simulator_arch: xsim_runtime::guest_abi::AbiGuestArch::X86_64,
                 launchd_sim_sha256: launchd_sha.map(ToOwned::to_owned),
                 coresim: xsim_runtime::manifest::CoreSimMeta {
                     coresim_root: root.join("coresim"),
