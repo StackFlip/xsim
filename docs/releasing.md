@@ -52,8 +52,10 @@ xsim setup --json [--persist] [--apply --mode cli|pkexec] [--engine podman|docke
 Use the version in `[workspace.package]` in [Cargo.toml](../Cargo.toml) for
 all packaging and signing commands. Run from the release commit with each
 fork checked out at its pinned commit. Initialize `3rdparty/lzfse` in
-`apfs-fuse` for offline builds. The source packager includes that checkout
-when present. It records Darling's submodule commits in
+`apfs-fuse` for offline builds. Run `git lfs pull` in Darling's
+`src/external/swift`: Darling's build stops when its prebuilt Swift
+libraries are missing, although the image leaves them out. The source
+packager includes the `lzfse` checkout when present. It records Darling's submodule commits in
 `gpl-source-manifest.json` and includes `.gitmodules` for their URLs.
 Fetch those upstream sources separately, along with the `metal2vulkan`
 revision in `Cargo.lock`. The workspace sources come from Git HEAD.

@@ -102,6 +102,8 @@ class RuntimeStagingTests(unittest.TestCase):
             "usr/share/foo.a",
             "System/Library/LaunchDaemons/com.apple.mDNSResponder.plist",
             "usr/sbin/mDNSResponder",
+            "usr/share/i18n/csmapper/table.mps",
+            "usr/lib/swift/libswiftCore.dylib",
         )
         kept = (
             "usr/share/icu/icudt78l.dat",
@@ -129,7 +131,7 @@ class RuntimeStagingTests(unittest.TestCase):
         self.assertEqual(receipt["schema_version"], 1)
         self.assertIs(receipt["protected_checks_passed"], True)
         self.assertEqual(receipt["removed_files"], len(removed) + 2)
-        self.assertEqual(receipt["removed_dirs"], 10)
+        self.assertEqual(receipt["removed_dirs"], 13)
         self.assertEqual(receipt["removed_bytes"], len(removed) + len("env") + len("gone"))
         targets = receipt["removed_targets"]
         assert isinstance(targets, list)

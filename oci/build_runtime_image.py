@@ -73,6 +73,10 @@ DARLING_ROOTFS_PRUNE_DENYLIST: PruneDenylist = {
         "usr/share/file",
         "usr/share/groff",
         "usr/share/zsh",
+        # Character set tables for the host side's iconv; programs in the simulator use the runtime's.
+        "usr/share/i18n",
+        # Swift for macOS programs. Only the simulator runs Swift, with the runtime's own libraries.
+        "usr/lib/swift",
         "Applications",
     ),
     "files": (
@@ -530,6 +534,8 @@ def verify_staged_binaries(context_dir: Path, arch: str, *, host_arch: str | Non
 
 
 def _protected_darling_path(relative: Path) -> bool:
+    if relative.is_relative_to("usr/lib/swift"):
+        return False
     return (
         relative.name.endswith(".dylib")
         or any(part.endswith(".framework") for part in relative.parts)
