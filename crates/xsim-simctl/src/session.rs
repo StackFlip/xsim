@@ -2888,16 +2888,22 @@ fn insert_run_env_arg(argv: &mut Vec<String>, key: &str, value: &str) -> Result<
     Ok(())
 }
 
+/// The image that `XSIM_OCI_IMAGE` names, or `default`: the pinned image, or the one of a runtime.
+#[must_use]
+pub fn active_image(env_vars: &BTreeMap<String, String>, default: &str) -> String {
+    env_vars
+        .get("XSIM_OCI_IMAGE")
+        .map(|image| image.trim())
+        .filter(|image| !image.is_empty())
+        .unwrap_or(default)
+        .to_owned()
+}
+
 pub(crate) fn resolve_detached_image(
     runtime: &DiscoveredRuntime,
     env_vars: &BTreeMap<String, String>,
 ) -> String {
-    if let Some(image_override) = env_vars.get("XSIM_OCI_IMAGE")
-        && !image_override.trim().is_empty()
-    {
-        return image_override.trim().to_owned();
-    }
-    runtime.manifest.image.clone()
+    active_image(env_vars, &runtime.manifest.image)
 }
 
 #[expect(

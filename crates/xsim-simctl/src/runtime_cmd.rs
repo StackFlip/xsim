@@ -257,7 +257,7 @@ fn exec_runtime_add(
         Ok(p) => p,
         Err(err) => return SimctlOutcome::err(1, format!("invalid embedded pins/oci.toml: {err}")),
     };
-    let pinned_ref = pin.pinned_ref();
+    let image = crate::session::active_image(&ctx.env_vars, &pin.pinned_ref());
     let mut buffered_stderr = String::new();
     let mut emit = |line: &str| {
         if stream_stdio {
@@ -278,7 +278,7 @@ fn exec_runtime_add(
             dyld_cache_dir,
             runtimes_dir: &ctx.paths.runtimes_dir,
             engine: ctx.engine,
-            pinned_image: &pinned_ref,
+            pinned_image: &image,
             env_vars: &ctx.env_vars,
         },
         &mut emit,
@@ -367,6 +367,47 @@ mod tests {
     use crate::store::{
         DeviceSet, SessionRecord, StoredDevice, device_layout, save_device_set, save_session_record,
     };
+
+    #[test]
+    fn runtime_add_prepares_with_the_image_that_devices_boot() {
+        let dir = fresh_dir("add-image");
+        let engine = dir.join("podman");
+        fs::write(&engine, "#!/bin/sh\necho \"asked for $*\" >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        let dmg = dir.join("iOS_26.5.dmg");
+        fs::write(&dmg, "koly").unwrap();
+        let xip = dir.join("Xcode.xip");
+        fs::write(&xip, "xar!").unwrap();
+        let add = |image: Option<&str>| {
+            let mut env_vars = BTreeMap::from([
+                (
+                    "PATH".to_owned(),
+                    format!("{}:/usr/bin:/bin", dir.display()),
+                ),
+                ("HOME".to_owned(), dir.display().to_string()),
+            ]);
+            if let Some(image) = image {
+                env_vars.insert("XSIM_OCI_IMAGE".to_owned(), image.to_owned());
+            }
+            let ctx = SimctlContext {
+                paths: XsimPaths::from_env_map(&env_vars).unwrap(),
+                engine: ContainerEngine::Podman,
+                env_vars,
+                stdin_bytes: None,
+            };
+            exec_runtime_add(&ctx, &dmg, Some(&xip), None, None, false).stderr
+        };
+        let own = add(Some(" localhost/own:tag "));
+        assert!(own.contains("localhost/own:tag"), "{own}");
+        for none in [None, Some(" ")] {
+            let pinned = add(none);
+            assert!(
+                pinned.contains("ghcr.io/stackflip/xsim-runtime@sha256:"),
+                "{pinned}"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn fresh_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()

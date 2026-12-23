@@ -20,7 +20,7 @@ absolute directory overrides. The defaults below use shell notation.
 
 - Select `podman` or `docker` with `xsim --engine NAME`. The flag takes
   precedence over `XSIM_ENGINE`, then the persisted preference, then Podman.
-  `XSIM_OCI_IMAGE` overrides the prepared manifest's image for the session.
+  `XSIM_OCI_IMAGE` replaces the image for a session and for `simctl runtime add`.
   See the [image pin](../pins/oci.toml) for the build reference.
 - `XSIM_CONTAINER_NETWORK` defaults to `host`. On Podman, `host` and `pasta`
   request pasta loopback and fall back to isolated networking with a warning
