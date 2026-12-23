@@ -1655,6 +1655,7 @@ fn runtime_options(
     let mut opts =
         ContainerLaunchOptions::for_runtime(engine, ram, cache_free).with_ci_profile(env_vars)?;
     opts.isolation.network = container_network_mode(engine, env_vars)?;
+    let _ = parse_allow_host_ports_env(env_vars)?;
     if let Some(memory) = container_memory_override(env_vars)? {
         opts.resources = opts.resources.with_memory_limit(memory);
     }
@@ -1686,7 +1687,15 @@ fn resolve_container_network_mode(
     let normalized = raw.trim().to_ascii_lowercase();
     match engine {
         ContainerEngine::Podman => match normalized.as_str() {
-            "" | "host" | "pasta" => {
+            "" | "isolated" | "default" => Ok((
+                if has_pasta {
+                    ContainerNetworkMode::PastaIsolated
+                } else {
+                    ContainerNetworkMode::EngineDefault
+                },
+                None,
+            )),
+            "host" | "pasta" => {
                 if has_pasta {
                     Ok((ContainerNetworkMode::PastaLoopback, None))
                 } else {
@@ -1696,24 +1705,59 @@ fn resolve_container_network_mode(
                     ))
                 }
             }
-            "isolated" | "default" => Ok((ContainerNetworkMode::EngineDefault, None)),
             "host-raw" => Ok((ContainerNetworkMode::Host, None)),
             _ => Err(format!(
-                "invalid XSIM_CONTAINER_NETWORK `{raw}`: expected `host`, `pasta`, `isolated`, or `host-raw`"
+                "invalid XSIM_CONTAINER_NETWORK `{raw}`: expected `isolated`, `host`, `pasta`, or `host-raw`"
             )),
         },
         ContainerEngine::Docker => match normalized.as_str() {
-            "" | "host" | "host-raw" => Ok((ContainerNetworkMode::Host, None)),
-            "isolated" | "default" => Ok((ContainerNetworkMode::EngineDefault, None)),
+            "" | "isolated" | "default" => Ok((ContainerNetworkMode::EngineDefault, None)),
+            "host" | "host-raw" => Ok((ContainerNetworkMode::Host, None)),
             "pasta" => Err(
                 "invalid XSIM_CONTAINER_NETWORK `pasta`: pasta loopback is only supported with Podman"
                     .to_owned(),
             ),
             _ => Err(format!(
-                "invalid XSIM_CONTAINER_NETWORK `{raw}`: expected `host` or `isolated`"
+                "invalid XSIM_CONTAINER_NETWORK `{raw}`: expected `isolated` or `host`"
             )),
         },
     }
+}
+
+const MAX_ALLOWED_HOST_PORTS: usize = 64;
+
+fn parse_allow_host_ports_env(env_vars: &BTreeMap<String, String>) -> Result<Vec<u16>, String> {
+    let Some(raw) = env_vars.get("XSIM_ALLOW_HOST_PORTS") else {
+        return Ok(Vec::new());
+    };
+    let mut ports = std::collections::BTreeSet::new();
+    for token in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        if token.is_empty() {
+            continue;
+        }
+        let port = token.parse::<u16>().map_err(|_| {
+            format!("invalid XSIM_ALLOW_HOST_PORTS entry `{token}`: expected integer 1..=65535")
+        })?;
+        if port == 0 {
+            return Err(
+                "invalid XSIM_ALLOW_HOST_PORTS entry `0`: expected integer 1..=65535".to_owned(),
+            );
+        }
+        ports.insert(port);
+        if ports.len() > MAX_ALLOWED_HOST_PORTS {
+            return Err(format!(
+                "too many XSIM_ALLOW_HOST_PORTS entries (maximum {MAX_ALLOWED_HOST_PORTS})"
+            ));
+        }
+    }
+    Ok(ports.into_iter().collect())
+}
+
+fn host_ports_need_socket_bridge(network: ContainerNetworkMode) -> bool {
+    matches!(
+        network,
+        ContainerNetworkMode::PastaIsolated | ContainerNetworkMode::EngineDefault
+    )
 }
 
 fn container_network_mode(
@@ -1754,12 +1798,67 @@ fn write_etc_overlay_file(
     write_boot_file(&etc_dir.join(name), &contents)
 }
 
+fn is_loopback_nameserver_line(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    if parts.next() != Some("nameserver") {
+        return false;
+    }
+    let Some(addr) = parts.next() else {
+        return false;
+    };
+    addr.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn filter_non_loopback_resolv_conf(raw: &str) -> Option<String> {
+    let mut kept = Vec::new();
+    let mut has_nameserver = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if is_loopback_nameserver_line(trimmed) {
+            continue;
+        }
+        if trimmed.starts_with("nameserver ") || trimmed.starts_with("nameserver\t") {
+            has_nameserver = true;
+        }
+        kept.push(line);
+    }
+    if has_nameserver {
+        let mut out = kept.join("\n");
+        out.push('\n');
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn resolve_docker_resolv_conf(isolated_netns: bool) -> String {
+    if !isolated_netns {
+        return fs::read_to_string("/etc/resolv.conf")
+            .ok()
+            .filter(|raw| !raw.trim().is_empty())
+            .unwrap_or_else(|| "nameserver 1.1.1.1\n".to_owned());
+    }
+    for candidate in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
+        if let Ok(raw) = fs::read_to_string(candidate)
+            && let Some(filtered) = filter_non_loopback_resolv_conf(&raw)
+        {
+            return filtered;
+        }
+    }
+    "nameserver 1.1.1.1\n".to_owned()
+}
+
 /// Stage read-only `/etc/{hostname,hosts,resolv.conf}` off `session_dir`'s filesystem
 /// so Docker's single-file bind mounts do not share ext4 `st_dev` with guest app bundles.
 fn prepare_docker_etc_overlay(
     socket_dir: &Path,
     session_dir: &Path,
     udid: &str,
+    isolated_netns: bool,
 ) -> Result<Option<PathBuf>, String> {
     let session_dev = fs::metadata(session_dir)
         .ok()
@@ -1788,14 +1887,13 @@ fn prepare_docker_etc_overlay(
             Path::new("/etc/hosts"),
             "127.0.0.1 localhost\n::1 localhost\n",
         ),
-        (
-            "resolv.conf",
-            Path::new("/etc/resolv.conf"),
-            "nameserver 1.1.1.1\n",
-        ),
     ] {
         write_etc_overlay_file(&etc_dir, name, src, default)?;
     }
+    write_boot_file(
+        &etc_dir.join("resolv.conf"),
+        &resolve_docker_resolv_conf(isolated_netns),
+    )?;
     Ok(Some(etc_dir))
 }
 
@@ -2854,6 +2952,13 @@ fn start_serve_daemon(
         engine.as_str().to_owned(),
     ];
     append_serve_options(&mut args, dyld_cache, env_vars);
+    let network = container_network_mode(engine, env_vars)?;
+    if host_ports_need_socket_bridge(network) {
+        for port in parse_allow_host_ports_env(env_vars)? {
+            args.push("--allow-host-port".to_owned());
+            args.push(port.to_string());
+        }
+    }
     let mut cmd = Command::new(&serve_bin);
     cmd.args(&args).envs(serve_allocator_env(env_vars)).env(
         "XSIM_REFRESH_CENTIHZ",
@@ -2954,12 +3059,25 @@ fn build_detached_run_argv_with_options(
     let seccomp_path = write_seccomp_profile(&layout.session_dir)?;
     opts.isolation.seccomp = ContainerSeccompPosture::CustomProfile(seccomp_path);
     if engine == ContainerEngine::Docker {
-        opts.etc_overlay_dir = prepare_docker_etc_overlay(socket_dir, &layout.session_dir, udid)?;
+        let isolated = opts.isolation.network != ContainerNetworkMode::Host;
+        opts.etc_overlay_dir =
+            prepare_docker_etc_overlay(socket_dir, &layout.session_dir, udid, isolated)?;
     }
     let (binary, mut argv) = launch
         .to_detached_run_argv_with_options(&opts)
         .map_err(|e| format!("container spec error: {e}"))?;
     insert_run_env_arg(&mut argv, "XSIM_HOST_MDNS", "1")?;
+    if host_ports_need_socket_bridge(opts.isolation.network) {
+        let ports = parse_allow_host_ports_env(env_vars)?;
+        if !ports.is_empty() {
+            let joined = ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            insert_run_env_arg(&mut argv, "XSIM_ALLOW_HOST_PORTS", &joined)?;
+        }
+    }
     if runtime.device_type_name != runtime.manifest.coresim.device_type_name {
         insert_run_env_arg(
             &mut argv,
@@ -4033,7 +4151,8 @@ pub fn install_app(
         .join("Containers")
         .join("Bundle")
         .join("Application");
-    remove_user_bundle(&bundle_root, &bundle_id, engine)?;
+    crate::safe_path::reject_symlink_ancestors(device_data_dir, &bundle_root)?;
+    remove_user_bundle(device_data_dir, &bundle_root, &bundle_id, engine)?;
 
     let app_name = app_path
         .file_name()
@@ -4041,7 +4160,7 @@ pub fn install_app(
     let container_uuid = generate_uuid_v4_upper()?;
     let uuid_dir = bundle_root.join(container_uuid);
     let dest = uuid_dir.join(app_name);
-    if let Err(err) = install_bundle_on_host(&bundle_root, app_path, &dest) {
+    if let Err(err) = install_bundle_on_host(device_data_dir, &bundle_root, app_path, &dest) {
         if engine == ContainerEngine::Podman {
             podman_install_bundle(device_data_dir, app_path, &uuid_dir)?;
         } else {
@@ -4062,11 +4181,13 @@ fn stage_pending_offline_install(
     let pending_dir = device_data_dir
         .join(PENDING_OFFLINE_INSTALLS_REL)
         .join(bundle_id);
-    if pending_dir.exists() {
+    crate::safe_path::reject_symlink_ancestors(device_data_dir, &pending_dir)?;
+    if pending_dir.symlink_metadata().is_ok() {
         remove_dir_tree(&pending_dir, engine)?;
     }
     let pending_dest = pending_dir.join(app_name);
-    if let Err(err) = install_bundle_on_host(&pending_dir, app_path, &pending_dest) {
+    if let Err(err) = install_bundle_on_host(device_data_dir, &pending_dir, app_path, &pending_dest)
+    {
         if engine == ContainerEngine::Podman {
             podman_install_bundle(device_data_dir, app_path, &pending_dir)?;
         } else {
@@ -4076,16 +4197,22 @@ fn stage_pending_offline_install(
     Ok(())
 }
 
-fn install_bundle_on_host(bundle_root: &Path, app_path: &Path, dest: &Path) -> Result<(), String> {
-    fs::create_dir_all(bundle_root)
-        .map_err(|e| format!("create_dir_all `{}` failed: {e}", bundle_root.display()))?;
-    if let Some(parent) = dest.parent()
-        && fs::create_dir_all(parent).is_ok()
-        && reflink_copy_bundle(app_path, parent)
-    {
-        return Ok(());
+fn install_bundle_on_host(
+    confined_root: &Path,
+    bundle_root: &Path,
+    app_path: &Path,
+    dest: &Path,
+) -> Result<(), String> {
+    crate::safe_path::create_dir_all_confined(confined_root, bundle_root)?;
+    if let Some(parent) = dest.parent() {
+        crate::safe_path::create_dir_all_confined(confined_root, parent)?;
+        crate::safe_path::reject_symlink_ancestors(confined_root, dest)?;
+        if reflink_copy_bundle(app_path, parent) {
+            return Ok(());
+        }
     }
     // Partial reflink output must not leak into the plain-copy fallback.
+    crate::safe_path::reject_symlink_ancestors(confined_root, dest)?;
     drop(fs::remove_dir_all(dest));
     crate::template::copy_dir_recursive(app_path, dest)
 }
@@ -4109,7 +4236,9 @@ fn podman_install_bundle(
     app_path: &Path,
     uuid_dir: &Path,
 ) -> Result<(), String> {
+    crate::safe_path::reject_symlink_ancestors(device_data_dir, uuid_dir)?;
     let containers_dir = device_data_dir.join("Containers");
+    crate::safe_path::reject_symlink_ancestors(device_data_dir, &containers_dir)?;
     let out = bounded_output(
         Command::new("podman")
             .args([
@@ -4193,18 +4322,17 @@ pub fn stage_bundle_for_appctl(
         .ok_or_else(|| "app_path missing directory name".to_owned())?;
     let nonce = format!("xsim-install-{}", now_nanos());
     let stage_dir = device_data_dir.join("tmp").join(&nonce);
+    crate::safe_path::reject_symlink_ancestors(device_data_dir, &stage_dir)?;
     let staged_host = stage_dir.join(app_name);
-    if let Err(err) = install_bundle_on_host(&stage_dir, app_path, &staged_host) {
+    if let Err(err) = install_bundle_on_host(device_data_dir, &stage_dir, app_path, &staged_host) {
         if engine == ContainerEngine::Podman {
+            crate::safe_path::reject_symlink_ancestors(device_data_dir, &stage_dir)?;
             podman_stage_tmp_bundle(app_path, &stage_dir)?;
         } else {
             return Err(err);
         }
     } else {
         normalize_stage_permissions(&stage_dir);
-        if engine == ContainerEngine::Podman {
-            podman_chown_staged_for_container_root(&stage_dir);
-        }
     }
     let darwin_path = format!(
         "/Volumes/SystemRoot/var/lib/xsim/session/device/data/tmp/{nonce}/{}",
@@ -4249,26 +4377,13 @@ fn normalize_stage_permissions(stage_dir: &Path) {
     }
 }
 
-/// Best-effort transfer of a disposable Podman staged bundle to container uid `0:0`
-/// (subuid `1:1` in `podman unshare` under `--userns=keep-id`) so guest
-/// `MobileInstallationHelperService` (`uid 0`, without `CAP_LEASE`) passes
-/// `ffsctl(FSIOC_FD_ONLY_OPEN_ONCE)` via `F_SETLEASE` without copying the bundle.
-fn podman_chown_staged_for_container_root(stage_dir: &Path) {
-    drop(bounded_output(
-        Command::new("podman")
-            .args(["unshare", "chown", "-Rh", "1:1"])
-            .arg(stage_dir),
-        STAGE_TIMEOUT,
-    ));
-}
-
 fn podman_stage_tmp_bundle(app_path: &Path, stage_dir: &Path) -> Result<(), String> {
     let out = bounded_output(Command::new("podman")
         .args([
             "unshare",
             "sh",
             "-c",
-            "mkdir -p \"$2\" && cp -a --reflink=auto \"$1\" \"$2/\" && chmod -R a+rX \"$2\" && chown -Rh 1:1 \"$2\"",
+            "mkdir -p \"$2\" && cp -a --reflink=auto \"$1\" \"$2/\" && chmod -R a+rX \"$2\" && chown -Rh 0:0 \"$2\"",
             "_",
         ])
         .arg(app_path)
@@ -4298,19 +4413,19 @@ pub fn uninstall_app(
         .join("Containers")
         .join("Bundle")
         .join("Application");
-    if remove_user_bundle(&bundle_root, bundle_id, engine)? {
+    if remove_user_bundle(device_data_dir, &bundle_root, bundle_id, engine)? {
         let app_data = device_data_dir
             .join("Containers")
             .join("Data")
             .join("Application")
             .join(bundle_id);
-        if app_data.exists() {
+        if crate::safe_path::ensure_confined_dir_exists(device_data_dir, &app_data)? {
             drop(remove_dir_tree(&app_data, engine));
         }
         let pending_dir = device_data_dir
             .join(PENDING_OFFLINE_INSTALLS_REL)
             .join(bundle_id);
-        if pending_dir.exists() {
+        if crate::safe_path::ensure_confined_dir_exists(device_data_dir, &pending_dir)? {
             drop(remove_dir_tree(&pending_dir, engine));
         }
         return Ok(());
@@ -4329,11 +4444,12 @@ pub fn uninstall_app(
 }
 
 fn remove_user_bundle(
+    device_data_dir: &Path,
     bundle_root: &Path,
     target_bundle_id: &str,
     engine: ContainerEngine,
 ) -> Result<bool, String> {
-    if !bundle_root.is_dir() {
+    if !crate::safe_path::ensure_confined_dir_exists(device_data_dir, bundle_root)? {
         return Ok(false);
     }
     let mut removed = false;
@@ -4341,7 +4457,7 @@ fn remove_user_bundle(
         .map_err(|e| format!("read_dir `{}` failed: {e}", bundle_root.display()))?;
     for entry in entries.flatten() {
         let uuid_dir = entry.path();
-        if !uuid_dir.is_dir() {
+        if !uuid_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             continue;
         }
         if dir_contains_bundle(&uuid_dir, target_bundle_id) {
@@ -6118,7 +6234,7 @@ esac
         assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_ADMIN"]));
         assert!(!argv.windows(2).any(|w| w == ["--user", "0:0"]));
         assert!(!argv.iter().any(|a| a == "seccomp=unconfined"));
-        assert!(argv.contains(&"--network=host".to_owned()));
+        assert!(!argv.contains(&"--network=host".to_owned()));
         if fs::metadata("/dev/shm").ok().map(|m| m.dev())
             != fs::metadata(&layout.session_dir).ok().map(|m| m.dev())
         {
@@ -6345,20 +6461,27 @@ esac
     fn container_network_mode_parses_default_isolated_and_rejects_bad_values() {
         assert_eq!(
             resolve_container_network_mode(ContainerEngine::Podman, &BTreeMap::new(), true),
-            Ok((ContainerNetworkMode::PastaLoopback, None))
+            Ok((ContainerNetworkMode::PastaIsolated, None))
         );
-        let fallback =
-            resolve_container_network_mode(ContainerEngine::Podman, &BTreeMap::new(), false)
-                .unwrap();
-        assert_eq!(fallback.0, ContainerNetworkMode::EngineDefault);
-        assert!(fallback.1.is_some());
+        assert_eq!(
+            resolve_container_network_mode(ContainerEngine::Podman, &BTreeMap::new(), false),
+            Ok((ContainerNetworkMode::EngineDefault, None))
+        );
+        let host_fallback = resolve_container_network_mode(
+            ContainerEngine::Podman,
+            &BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), "host".to_owned())]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(host_fallback.0, ContainerNetworkMode::EngineDefault);
+        assert!(host_fallback.1.is_some());
         for (raw, expected) in [
-            ("", ContainerNetworkMode::PastaLoopback),
+            ("", ContainerNetworkMode::PastaIsolated),
+            ("isolated", ContainerNetworkMode::PastaIsolated),
+            ("default", ContainerNetworkMode::PastaIsolated),
             ("host", ContainerNetworkMode::PastaLoopback),
             (" HOST ", ContainerNetworkMode::PastaLoopback),
             ("pasta", ContainerNetworkMode::PastaLoopback),
-            ("isolated", ContainerNetworkMode::EngineDefault),
-            ("default", ContainerNetworkMode::EngineDefault),
             ("host-raw", ContainerNetworkMode::Host),
         ] {
             let env = BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), raw.to_owned())]);
@@ -6378,15 +6501,15 @@ esac
 
         assert_eq!(
             resolve_container_network_mode(ContainerEngine::Docker, &BTreeMap::new(), true),
-            Ok((ContainerNetworkMode::Host, None))
+            Ok((ContainerNetworkMode::EngineDefault, None))
         );
         for (raw, expected) in [
-            ("", ContainerNetworkMode::Host),
+            ("", ContainerNetworkMode::EngineDefault),
+            ("isolated", ContainerNetworkMode::EngineDefault),
+            ("default", ContainerNetworkMode::EngineDefault),
             ("host", ContainerNetworkMode::Host),
             (" HOST ", ContainerNetworkMode::Host),
             ("host-raw", ContainerNetworkMode::Host),
-            ("isolated", ContainerNetworkMode::EngineDefault),
-            ("default", ContainerNetworkMode::EngineDefault),
         ] {
             let env = BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), raw.to_owned())]);
             assert_eq!(
@@ -6404,6 +6527,20 @@ esac
                 "docker {bad}"
             );
         }
+    }
+
+    #[test]
+    fn filter_non_loopback_resolv_conf_skips_host_loopback_stubs() {
+        assert_eq!(
+            filter_non_loopback_resolv_conf("nameserver 127.0.0.53\nsearch example.test\n"),
+            None
+        );
+        assert_eq!(
+            filter_non_loopback_resolv_conf(
+                "nameserver 127.0.0.53\nnameserver 192.168.10.1\nsearch example.test\n"
+            ),
+            Some("nameserver 192.168.10.1\nsearch example.test\n".to_owned())
+        );
     }
 
     #[test]
@@ -6433,11 +6570,7 @@ esac
         )
         .unwrap();
         assert!(!podman_argv.iter().any(|arg| arg == "--network=host"));
-        assert!(
-            !podman_argv
-                .iter()
-                .any(|arg| arg.starts_with("--network=pasta:"))
-        );
+        assert!(!podman_argv.iter().any(|arg| arg.contains("-T,auto")));
         assert!(
             !podman_argv
                 .iter()
@@ -6445,7 +6578,7 @@ esac
         );
 
         if let Some(etc_dir) =
-            prepare_docker_etc_overlay(&sock_dir, &layout.session_dir, udid).unwrap()
+            prepare_docker_etc_overlay(&sock_dir, &layout.session_dir, udid, true).unwrap()
         {
             for name in ["hostname", "hosts", "resolv.conf"] {
                 let path = etc_dir.join(name);
@@ -6685,6 +6818,121 @@ esac
             full,
             "  [boot] Phases: first frame in 9.8s (prepare=0.8s, services=1.1s, first_frame=9.4s)"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn install_stage_and_uninstall_refuse_symlinked_device_directories() {
+        let root = PathBuf::from(format!("/tmp/xsim-symlink-guard-{}", now_nanos()));
+        let data_dir = root.join("data");
+        let outside = root.join("outside");
+        let app_dir = root.join("Demo.app");
+        fs::create_dir_all(data_dir.join("Containers/Bundle")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.stackflip.demo</string>
+<key>CFBundleExecutable</key><string>Demo</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        std::os::unix::fs::symlink(&outside, data_dir.join("Containers/Bundle/Application"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside, data_dir.join("tmp")).unwrap();
+
+        let install_err = install_app(&data_dir, &app_dir, ContainerEngine::Docker).unwrap_err();
+        assert!(install_err.contains("symlink"), "{install_err}");
+        let stage_err =
+            stage_bundle_for_appctl(&data_dir, &app_dir, ContainerEngine::Docker).unwrap_err();
+        assert!(stage_err.contains("symlink"), "{stage_err}");
+        let uninstall_err = uninstall_app(
+            None,
+            &data_dir,
+            "dev.stackflip.demo",
+            ContainerEngine::Docker,
+        )
+        .unwrap_err();
+        assert!(uninstall_err.contains("symlink"), "{uninstall_err}");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn allow_host_ports_env_validates_and_forwards_only_for_isolated_networks() {
+        assert_eq!(
+            parse_allow_host_ports_env(&BTreeMap::from([(
+                "XSIM_ALLOW_HOST_PORTS".to_owned(),
+                "8081, 3000 8081".to_owned()
+            )])),
+            Ok(vec![3000, 8081])
+        );
+        for bad in ["0", "70000", "metro"] {
+            let env = BTreeMap::from([("XSIM_ALLOW_HOST_PORTS".to_owned(), bad.to_owned())]);
+            assert!(parse_allow_host_ports_env(&env).is_err(), "{bad}");
+        }
+        assert!(host_ports_need_socket_bridge(
+            ContainerNetworkMode::PastaIsolated
+        ));
+        assert!(host_ports_need_socket_bridge(
+            ContainerNetworkMode::EngineDefault
+        ));
+        assert!(!host_ports_need_socket_bridge(
+            ContainerNetworkMode::PastaLoopback
+        ));
+        assert!(!host_ports_need_socket_bridge(ContainerNetworkMode::Host));
+
+        let root = PathBuf::from(format!("/tmp/xsim-allow-ports-{}", now_nanos()));
+        let udid = "66666666-7777-4888-9999-aaaaaaaaaaaa";
+        let (paths, runtime, _device) = make_synthetic_boot_inputs(&root, udid);
+        let layout = device_layout(&paths, udid);
+        let boot_script = layout.session_dir.join("in_container_boot.py");
+        let sock_dir = root.join("sock");
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::write(&boot_script, "#!/usr/bin/env python3\n").unwrap();
+
+        let build = |env: &BTreeMap<String, String>| {
+            build_detached_run_argv_with_options(
+                &layout,
+                &runtime,
+                udid,
+                "sim-ports",
+                &sock_dir,
+                &boot_script,
+                ContainerEngine::Docker,
+                env,
+                container_options(ContainerEngine::Docker, env).unwrap(),
+            )
+            .unwrap()
+            .1
+        };
+        let iso_argv = build(&BTreeMap::from([(
+            "XSIM_ALLOW_HOST_PORTS".to_owned(),
+            "8081,3000".to_owned(),
+        )]));
+        assert!(
+            iso_argv
+                .windows(2)
+                .any(|w| w == ["-e", "XSIM_ALLOW_HOST_PORTS=3000,8081"])
+        );
+        assert!(!iso_argv.contains(&"--network=host".to_owned()));
+
+        let host_argv = build(&BTreeMap::from([
+            ("XSIM_CONTAINER_NETWORK".to_owned(), "host".to_owned()),
+            ("XSIM_ALLOW_HOST_PORTS".to_owned(), "8081".to_owned()),
+        ]));
+        assert!(host_argv.contains(&"--network=host".to_owned()));
+        assert!(
+            !host_argv
+                .iter()
+                .any(|a| a.starts_with("XSIM_ALLOW_HOST_PORTS="))
+        );
+        drop(fs::remove_dir_all(docker_etc_fallback_dir(udid)));
         fs::remove_dir_all(root).unwrap();
     }
 }

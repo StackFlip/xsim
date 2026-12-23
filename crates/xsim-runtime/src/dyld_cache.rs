@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::manifest::{
-    CONTAINER_DYLD_CACHE_MOUNT, ContainerIsolationProfile, ContainerNetworkMode, PodmanUsernsMode,
-    SELINUX_ENFORCE,
+    CONTAINER_DYLD_CACHE_MOUNT, ContainerIsolationProfile, ContainerNetworkMode, ContainerUidGid,
+    PodmanUsernsMode, SELINUX_ENFORCE,
 };
 use crate::prepare::{
     DmgPreflightPlan, Preparation, RuntimeAddInput, apply_child_env, bind, remove_tree_forced,
@@ -101,7 +101,10 @@ fn cache_command(
 
 fn isolation(engine: ContainerEngine) -> ContainerIsolationProfile {
     let mut profile = ContainerIsolationProfile::for_engine(engine);
-    // Rootless Podman then maps the container's root to the invoking user, who must own the cache.
+    // Rootless Podman without keep-id maps container root 0:0 to the invoking user, who must own the cache.
+    if engine == ContainerEngine::Podman {
+        profile.identity = ContainerUidGid::rootless_keep_id_bootstrap();
+    }
     profile.userns = PodmanUsernsMode::EngineDefault;
     profile.network = ContainerNetworkMode::EngineDefault;
     profile.configure_selinux(Path::new(SELINUX_ENFORCE));

@@ -1886,7 +1886,9 @@ fn exec_install_booted(
     let args = ["install".to_owned(), darwin_app, bundle_id.clone()];
     let spawn_res =
         spawn_in_device_with_env(record, appctl, &args, &crate::session::install_child_env());
-    drop(crate::session::remove_dir_tree(&stage_dir, engine));
+    if crate::safe_path::reject_symlink_ancestors(data_dir, &stage_dir).is_ok() {
+        drop(crate::session::remove_dir_tree(&stage_dir, engine));
+    }
     match spawn_res {
         Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
         Ok((code, stdout, stderr)) => {

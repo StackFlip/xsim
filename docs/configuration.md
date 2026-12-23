@@ -23,16 +23,25 @@ absolute directory overrides. The defaults below use shell notation.
   `XSIM_OCI_IMAGE` replaces the image for a session, and for `simctl runtime add`
   and `xsim setup --refresh-runtimes`.
   See the [image pin](../pins/oci.toml) for the build reference.
-- `XSIM_CONTAINER_NETWORK` defaults to `host`. On Podman, `host` and `pasta`
-  request pasta loopback and fall back to isolated networking with a warning
-  if pasta is unavailable. Docker uses host networking and rejects `pasta`.
-  Both engines accept `host-raw` for host networking or `isolated` and
-  `default` for the engine default network.
-  In the default mode, apps can reach servers on the host. On Podman, nothing
-  outside the simulator can connect to a port that an app listens on, and
-  this includes services announced with Bonjour. Docker shares the host's
-  network, so such a port is open there. `host-raw` on Podman does not reach
-  the Home screen at the moment.
+- `XSIM_CONTAINER_NETWORK` defaults to `isolated` on both Podman and Docker
+  (`default` is an alias). In isolated mode, apps have outbound network and
+  DNS access, but cannot reach services on the host's loopback (`127.0.0.1`,
+  `::1`) or host abstract Unix sockets, and nothing outside the simulator can
+  connect to a port an app listens on (including services announced with
+  Bonjour).
+  - To expose specific host loopback TCP ports to an isolated simulator
+    (for example, Metro on `8081` for Expo/React Native), set
+    `XSIM_ALLOW_HOST_PORTS` to a comma- or space-separated list of port
+    numbers (`1..=65535`, up to 64 ports), e.g. `XSIM_ALLOW_HOST_PORTS=8081`.
+    Only the listed ports are bridged into the simulator's `127.0.0.1` and
+    `::1`; all other host loopback ports remain unreachable.
+  - To opt into host loopback access for all ports, set
+    `XSIM_CONTAINER_NETWORK=host` (or `pasta` on Podman, which forwards host
+    TCP loopback via `pasta` and falls back to isolated networking with a
+    warning if `pasta` is unavailable; Docker rejects `pasta` and uses
+    `--network=host` for `host`). Both engines also accept `host-raw` for
+    `--network=host`; `host-raw` on Podman does not reach the Home screen at
+    the moment.
 - `XSIM_GPUD_BIN` and `XSIM_SERVE_BIN` override executable paths. The
   [launcher](../crates/xsim-simctl/src/session.rs) looks for `xsim-gpud` and
   `xsim-serve` beside the current executable, then on `PATH`.

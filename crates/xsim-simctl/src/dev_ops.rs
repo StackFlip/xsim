@@ -552,6 +552,9 @@ pub(crate) fn write_locale(data: &Path, id: &str) -> Result<(), SimctlOutcome> {
         return Err(SimctlOutcome::err(EXIT_USAGE, "invalid locale identifier"));
     }
     let path = data.join(GLOBAL_PREFS);
+    if let Err(err) = crate::safe_path::reject_symlink_ancestors(data, &path) {
+        return Err(SimctlOutcome::err(1, err));
+    }
     let mut prefs = read_preferences(&path)?;
     let lang = id.replace('_', "-");
     let add_english = !lang.eq_ignore_ascii_case("en-US");
@@ -565,7 +568,8 @@ pub(crate) fn write_locale(data: &Path, id: &str) -> Result<(), SimctlOutcome> {
     );
     prefs.insert("AppleLanguages".to_owned(), plist::Value::Array(languages));
     let failure = |e| SimctlOutcome::err(1, format!("write {}: {e}", path.display()));
-    fs::create_dir_all(data.join("Library/Preferences")).map_err(failure)?;
+    crate::safe_path::create_dir_all_confined(data, &data.join("Library/Preferences"))
+        .map_err(|err| SimctlOutcome::err(1, err))?;
     let temp = path.with_extension(format!("{}.tmp", nonce_tag()));
     let mut bytes = Vec::new();
     plist::Value::Dictionary(prefs)

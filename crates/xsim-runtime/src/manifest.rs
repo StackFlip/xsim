@@ -563,12 +563,15 @@ pub enum SelinuxPosture {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ContainerNetworkMode {
     /// Share the host network namespace (`--network=host`) so guest `127.0.0.1` matches host loopback.
-    #[default]
     Host,
     /// Use Podman's isolated netns with `pasta` forwarding host TCP loopback ports into `127.0.0.1`
     /// (`--network=pasta:-T,auto,-t,none,-u,none`) without sharing host `/sys` mounts.
     PastaLoopback,
+    /// Use Podman's isolated `pasta` netns with host loopback forwarding and gateway mapping disabled
+    /// (`--network=pasta:-T,none,-U,none,-t,none,-u,none,--no-map-gw`).
+    PastaIsolated,
     /// Use the OCI engine's default isolated network (`slirp4netns` / Docker bridge).
+    #[default]
     EngineDefault,
 }
 
@@ -588,28 +591,21 @@ pub struct ContainerIsolationProfile {
 }
 
 impl ContainerIsolationProfile {
-    /// Construct ADR-0002-aligned defaults for `Podman` (`--userns=keep-id` + rootless container
-    /// bootstrap `0:0` mapped to host subuid while `1000:1000` device data maps to the host user)
-    /// or `Docker` (non-root host UID and an authorized host group).
+    /// Construct ADR-0002-aligned defaults for `Podman` (`--userns=keep-id` + non-root host UID/GID
+    /// so guest apps run unprivileged and files stay owned by the host user) or `Docker`
+    /// (non-root host UID and an authorized host group), isolated from host loopback by default.
     #[must_use]
     pub fn for_engine(engine: ContainerEngine) -> Self {
-        match engine {
-            ContainerEngine::Podman => {
-                Self::for_engine_with_uid(engine, ContainerUidGid::rootless_keep_id_bootstrap())
-            }
-            ContainerEngine::Docker => {
-                Self::for_engine_with_uid(engine, ContainerUidGid::from_host_non_root())
-            }
-        }
+        Self::for_engine_with_uid(engine, ContainerUidGid::from_host_non_root())
     }
 
     /// Construct ADR-0002-aligned defaults for `engine` using explicit `identity`.
     ///
     /// Keeps `no_new_privileges: false` so setuid `/usr/bin/darling` (`chmod 4755`) can establish
-    /// Darling namespaces while `--cap-drop ALL` + scoped minimal capabilities (`SYS_ADMIN` for
-    /// `unshare(CLONE_NEWUTS)`/`overlay`/`/dev/shm`, `SYS_CHROOT` for `setns(CLONE_NEWNS)`,
-    /// `SYS_PTRACE`, `SYS_NICE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID`) and
-    /// `AppArmorUnconfined` on Docker maintain least privilege without disabling seccomp.
+    /// Darling namespaces and drop privileges to the non-root user before starting `launchd_sim`,
+    /// while `--cap-drop ALL` + minimal Darling startup capabilities (`SYS_ADMIN`, `SYS_CHROOT`,
+    /// `SYS_PTRACE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID`) and isolated default
+    /// networking keep guest apps unprivileged and cut off from host loopback.
     #[must_use]
     pub fn for_engine_with_uid(engine: ContainerEngine, identity: ContainerUidGid) -> Self {
         match engine {
@@ -621,7 +617,6 @@ impl ContainerIsolationProfile {
                     "SYS_ADMIN".to_owned(),
                     "SYS_CHROOT".to_owned(),
                     "SYS_PTRACE".to_owned(),
-                    "SYS_NICE".to_owned(),
                     "SETUID".to_owned(),
                     "SETGID".to_owned(),
                     "CHOWN".to_owned(),
@@ -633,7 +628,7 @@ impl ContainerIsolationProfile {
                 seccomp: ContainerSeccompPosture::EngineDefault,
                 mac: MacPosture::EngineDefault,
                 selinux: SelinuxPosture::EngineDefault,
-                network: ContainerNetworkMode::PastaLoopback,
+                network: ContainerNetworkMode::PastaIsolated,
             },
             ContainerEngine::Docker => Self {
                 identity,
@@ -643,7 +638,6 @@ impl ContainerIsolationProfile {
                     "SYS_ADMIN".to_owned(),
                     "SYS_CHROOT".to_owned(),
                     "SYS_PTRACE".to_owned(),
-                    "SYS_NICE".to_owned(),
                     "SETUID".to_owned(),
                     "SETGID".to_owned(),
                     "CHOWN".to_owned(),
@@ -655,7 +649,7 @@ impl ContainerIsolationProfile {
                 seccomp: ContainerSeccompPosture::EngineDefault,
                 mac: MacPosture::AppArmorUnconfined,
                 selinux: SelinuxPosture::EngineDefault,
-                network: ContainerNetworkMode::Host,
+                network: ContainerNetworkMode::EngineDefault,
             },
         }
     }
@@ -667,7 +661,12 @@ impl ContainerIsolationProfile {
             ContainerNetworkMode::PastaLoopback if engine == ContainerEngine::Podman => {
                 argv.push("--network=pasta:-T,auto,-t,none,-u,none".to_owned());
             }
-            ContainerNetworkMode::PastaLoopback | ContainerNetworkMode::EngineDefault => {}
+            ContainerNetworkMode::PastaIsolated if engine == ContainerEngine::Podman => {
+                argv.push("--network=pasta:-T,none,-U,none,-t,none,-u,none,--no-map-gw".to_owned());
+            }
+            ContainerNetworkMode::PastaLoopback
+            | ContainerNetworkMode::PastaIsolated
+            | ContainerNetworkMode::EngineDefault => {}
         }
         if engine == ContainerEngine::Podman && self.userns == PodmanUsernsMode::KeepId {
             argv.push("--userns=keep-id".to_owned());
@@ -2299,16 +2298,17 @@ mod tests {
         assert!(podman_argv.contains(&"--userns=keep-id".to_owned()));
         assert!(!docker_argv.contains(&"--userns=keep-id".to_owned()));
         let expected_id = ContainerUidGid::from_host_non_root();
-        let expected_docker_user = format!("{}:{}", expected_id.uid, expected_id.gid);
-        assert!(podman_argv.windows(2).any(|w| w == ["--user", "0:0"]));
-        assert!(
-            docker_argv
-                .windows(2)
-                .any(|w| w == ["--user", expected_docker_user.as_str()])
-        );
-        assert!(!docker_argv.iter().any(|a| a == "0:0"));
-        assert_common_hardened_flags(&podman_argv);
-        assert_common_hardened_flags(&docker_argv);
+        let expected_user = format!("{}:{}", expected_id.uid, expected_id.gid);
+        for argv in [&podman_argv, &docker_argv] {
+            assert!(
+                argv.windows(2)
+                    .any(|w| w == ["--user", expected_user.as_str()])
+            );
+            assert!(!argv.iter().any(|a| a == "0:0"));
+            assert!(!argv.windows(2).any(|w| w == ["--cap-add", "SYS_NICE"]));
+            assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_ADMIN"]));
+            assert_common_hardened_flags(argv);
+        }
         assert!(
             docker_argv
                 .windows(2)
@@ -2323,17 +2323,7 @@ mod tests {
         assert!(
             docker_argv
                 .windows(2)
-                .any(|w| w == ["--cap-add", "SYS_ADMIN"])
-        );
-        assert!(
-            docker_argv
-                .windows(2)
                 .any(|w| w == ["--security-opt", "apparmor=unconfined"])
-        );
-        assert!(
-            podman_argv
-                .windows(2)
-                .any(|w| w == ["--cap-add", "SYS_ADMIN"])
         );
     }
 
@@ -2474,7 +2464,7 @@ mod tests {
                 .is_err()
         );
         let mut keep_id_mixed = ContainerLaunchOptions::for_engine(ContainerEngine::Podman);
-        keep_id_mixed.isolation.identity.gid = 1000;
+        keep_id_mixed.isolation.identity = ContainerUidGid { uid: 0, gid: 1000 };
         assert!(keep_id_mixed.validate().is_err());
         opts = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
         opts.isolation.added_caps.push("bad-cap".to_owned());
@@ -2970,17 +2960,40 @@ mod tests {
     }
 
     #[test]
-    fn emits_host_or_pasta_network_by_default_and_supports_etc_overlay() {
+    fn emits_isolated_network_by_default_and_supports_opt_in_host_and_etc_overlay() {
         let (_, podman_argv) = sample_launch(ContainerEngine::Podman)
             .to_detached_run_argv()
             .unwrap();
-        assert!(podman_argv.contains(&"--network=pasta:-T,auto,-t,none,-u,none".to_owned()));
+        assert!(
+            podman_argv.contains(
+                &"--network=pasta:-T,none,-U,none,-t,none,-u,none,--no-map-gw".to_owned()
+            )
+        );
         assert!(!podman_argv.contains(&"--network=host".to_owned()));
 
         let (_, docker_argv) = sample_launch(ContainerEngine::Docker)
             .to_detached_run_argv()
             .unwrap();
-        assert!(docker_argv.contains(&"--network=host".to_owned()));
+        assert!(!docker_argv.contains(&"--network=host".to_owned()));
+        assert!(
+            !docker_argv
+                .iter()
+                .any(|arg| arg.starts_with("--network=pasta:"))
+        );
+
+        let mut host_docker = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
+        host_docker.isolation.network = ContainerNetworkMode::Host;
+        let (_, host_docker_argv) = sample_launch(ContainerEngine::Docker)
+            .to_detached_run_argv_with_options(&host_docker)
+            .unwrap();
+        assert!(host_docker_argv.contains(&"--network=host".to_owned()));
+
+        let mut pasta_podman = ContainerLaunchOptions::for_engine(ContainerEngine::Podman);
+        pasta_podman.isolation.network = ContainerNetworkMode::PastaLoopback;
+        let (_, pasta_argv) = sample_launch(ContainerEngine::Podman)
+            .to_detached_run_argv_with_options(&pasta_podman)
+            .unwrap();
+        assert!(pasta_argv.contains(&"--network=pasta:-T,auto,-t,none,-u,none".to_owned()));
 
         for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
             let mut isolated = ContainerLaunchOptions::for_engine(engine);

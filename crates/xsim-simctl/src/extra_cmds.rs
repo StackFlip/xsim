@@ -541,9 +541,11 @@ fn apply_keychain(
     action: &KeychainAction,
     live: Option<(&SessionRecord, &str)>,
 ) -> SimctlOutcome {
-    let dir = device_layout(&ctx.paths, &device.udid)
-        .data_dir
-        .join("Library/Keychains");
+    let data_dir = device_layout(&ctx.paths, &device.udid).data_dir;
+    let dir = data_dir.join("Library/Keychains");
+    if let Err(err) = crate::safe_path::reject_symlink_ancestors(&data_dir, &dir) {
+        return SimctlOutcome::err(1, err);
+    }
     if let Err(err) = ensure_device_dir(&dir, ctx.engine) {
         return SimctlOutcome::err(1, err);
     }
@@ -560,10 +562,14 @@ fn apply_keychain(
                     return err;
                 }
                 let certs_dir = dir.join("xsim-certs");
-                if certs_dir.exists()
-                    && let Err(err) = remove_dir_tree(&certs_dir, ctx.engine)
-                {
-                    return SimctlOutcome::err(1, err);
+                match crate::safe_path::ensure_confined_dir_exists(&data_dir, &certs_dir) {
+                    Ok(true) => {
+                        if let Err(err) = remove_dir_tree(&certs_dir, ctx.engine) {
+                            return SimctlOutcome::err(1, err);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(err) => return SimctlOutcome::err(1, err),
                 }
                 SimctlOutcome::ok_text(String::new())
             } else {
