@@ -1196,7 +1196,12 @@ mod tests {
                 thread::sleep(Duration::from_millis(40));
             }
         });
-        let (_, _, payload) = recv_req(&mut rx).expect("recv").expect("request");
+        let (_, _, payload) = loop {
+            match recv_req(&mut rx) {
+                Err(idle) if idle.kind() == io::ErrorKind::WouldBlock => {} // sender not started yet
+                received => break received.expect("recv").expect("request"),
+            }
+        };
         assert_eq!(payload, b"abcdefgh");
         sender.join().expect("sender");
         assert!(recv_req(&mut rx).expect("clean EOF").is_none());
