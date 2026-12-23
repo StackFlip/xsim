@@ -7,11 +7,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket}
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::mdns_publish::{AvahiPublication, Publication, Registration};
 use crate::mdns_scm::{RecvExact, recv_exact_with_fd};
 
 const HEADER_LEN: usize = 28;
@@ -20,11 +21,15 @@ const DNSSD_DAEMON_VERSION: u32 = 288_112_000;
 const DNSSD_MAX_DATALEN: usize = 64 * 1024;
 const MAX_ADDR_ITEMS: usize = 64;
 const MAX_CANCEL_RING: usize = 256;
+/// Services that all programs of a device can advertise at the same time.
+const MAX_PUBLICATIONS: usize = 64;
 const CLIENT_IDLE_SLICE: Duration = Duration::from_millis(200);
 const BROWSE_POLL_INTERVAL: Duration = Duration::from_millis(300);
+const PUBLISH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const BROWSE_ACTIVE_INTERVAL: Duration = Duration::from_secs(3);
 
 const OP_CONNECTION_REQUEST: u32 = 1;
+const OP_REGISTER_REQUEST: u32 = 5;
 const OP_BROWSE_REQUEST: u32 = 6;
 const OP_RESOLVE_REQUEST: u32 = 7;
 const OP_QUERY_REQUEST: u32 = 8;
@@ -32,8 +37,9 @@ const OP_GETPROPERTY_REQUEST: u32 = 13;
 const OP_ADDRINFO_REQUEST: u32 = 15;
 const OP_CANCEL_REQUEST: u32 = 63;
 
-const OP_BROWSE_REPLY: u32 = 65;
-const OP_RESOLVE_REPLY: u32 = 66;
+const OP_REGISTER_REPLY: u32 = 65;
+const OP_BROWSE_REPLY: u32 = 66;
+const OP_RESOLVE_REPLY: u32 = 67;
 const OP_QUERY_REPLY: u32 = 68;
 const OP_ADDRINFO_REPLY: u32 = 72;
 
@@ -44,6 +50,7 @@ const ERR_NOERROR: i32 = 0;
 const ERR_NO_SUCH_NAME: i32 = -65_538;
 const ERR_BAD_PARAM: i32 = -65_540;
 const ERR_UNSUPPORTED: i32 = -65_544;
+const ERR_REFUSED: i32 = -65_553;
 const ERR_NO_SUCH_RECORD: i32 = -65_554;
 
 const RRTYPE_A: u16 = 1;
@@ -91,9 +98,10 @@ pub(crate) trait MdnsBackend: Send + Sync + 'static {
     fn resolve(&self, name: &str, regtype: &str, domain: &str) -> Option<DiscoveredService>;
     fn lookup_addr(&self, host: &str, want_v4: bool, want_v6: bool) -> AddrLookupOutcome;
     fn query_record(&self, qname: &str, rrtype: u16, rrclass: u16) -> Vec<RecordItem>;
+    fn publish(&self, registration: &Registration) -> Box<dyn Publication>;
 }
 
-/// Host-side mDNS backend using `avahi-browse`, host `getaddrinfo`, and `/etc/resolv.conf` UDP DNS.
+/// Host-side mDNS backend using `avahi-browse`, `avahi-publish`, host `getaddrinfo`, and `/etc/resolv.conf` UDP DNS.
 #[derive(Debug, Default)]
 pub(crate) struct AvahiHostBackend;
 
@@ -125,6 +133,10 @@ impl MdnsBackend for AvahiHostBackend {
 
     fn query_record(&self, qname: &str, rrtype: u16, rrclass: u16) -> Vec<RecordItem> {
         query_dns_record(self, qname, rrtype, rrclass)
+    }
+
+    fn publish(&self, registration: &Registration) -> Box<dyn Publication> {
+        Box::new(AvahiPublication::start(registration))
     }
 }
 
@@ -339,6 +351,9 @@ fn dispatch_request(
             drop(errsd);
             handle_getproperty(conn, payload)
         }
+        OP_REGISTER_REQUEST => {
+            handle_register_req(conn, backend, hdr.ctx, payload, errsd, sub_workers)
+        }
         OP_BROWSE_REQUEST => handle_browse_req(conn, backend, hdr.ctx, payload, errsd, sub_workers),
         OP_RESOLVE_REQUEST => {
             handle_resolve_req(conn, backend, hdr.ctx, payload, errsd, sub_workers)
@@ -363,6 +378,67 @@ fn handle_getproperty(conn: &MdnsConn, payload: &[u8]) -> bool {
         return conn.write_bytes(&resp);
     }
     send_ack(conn, None, ERR_BAD_PARAM)
+}
+
+fn handle_register_req(
+    conn: &Arc<MdnsConn>,
+    backend: &Arc<dyn MdnsBackend>,
+    ctx: [u8; 8],
+    payload: &[u8],
+    errsd: Option<OwnedFd>,
+    sub_workers: &mut Vec<JoinHandle<()>>,
+) -> bool {
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    let Ok(Some(registration)) = parse_register_payload(payload, errsd.is_some()) else {
+        return send_ack(conn, errsd, ERR_BAD_PARAM);
+    };
+    if LIVE.fetch_add(1, Ordering::AcqRel) >= MAX_PUBLICATIONS {
+        LIVE.fetch_sub(1, Ordering::AcqRel);
+        return send_ack(conn, errsd, ERR_REFUSED);
+    }
+    if !send_ack(conn, errsd, ERR_NOERROR) {
+        LIVE.fetch_sub(1, Ordering::AcqRel);
+        return false;
+    }
+    let conn_c = Arc::clone(conn);
+    let back_c = Arc::clone(backend);
+    sub_workers.push(thread::spawn(move || {
+        run_publication(&conn_c, &*back_c, ctx, &registration);
+        LIVE.fetch_sub(1, Ordering::AcqRel);
+    }));
+    true
+}
+
+/// Advertise a service until the guest cancels the request or closes the connection.
+fn run_publication(
+    conn: &MdnsConn,
+    backend: &dyn MdnsBackend,
+    ctx: [u8; 8],
+    registration: &Registration,
+) {
+    let mut publication = backend.publish(registration);
+    let mut reported = None;
+    loop {
+        let name = publication.name();
+        if name != reported
+            && let Some(name) = &name
+        {
+            let mut body = Vec::new();
+            body.extend_from_slice(&FLAG_ADD.to_be_bytes());
+            body.extend_from_slice(&0_u32.to_be_bytes());
+            body.extend_from_slice(&ERR_NOERROR.to_be_bytes());
+            push_cstr(&mut body, name);
+            push_cstr(&mut body, &ensure_trailing_dot(&registration.regtype));
+            push_cstr(&mut body, "local.");
+            if !send_packet(conn, OP_REGISTER_REPLY, ctx, &body) {
+                break;
+            }
+        }
+        reported = name;
+        if !conn.wait_slice(PUBLISH_POLL_INTERVAL, ctx) {
+            break;
+        }
+    }
 }
 
 fn handle_browse_req(
@@ -652,6 +728,27 @@ fn parse_browse_payload(payload: &[u8], has_errsd: bool) -> Result<(String, Stri
         return Err(());
     }
     Ok((regtype, domain))
+}
+
+/// Returns `Ok(None)` for a complete request that cannot be advertised.
+fn parse_register_payload(payload: &[u8], has_errsd: bool) -> Result<Option<Registration>, ()> {
+    let mut off = 0_usize;
+    if has_errsd {
+        let _ = parse_cstr(payload, &mut off)?;
+    }
+    skip_u32_pair(payload, &mut off)?;
+    let name = parse_cstr(payload, &mut off)?;
+    let regtype = parse_cstr(payload, &mut off)?;
+    let domain = parse_cstr(payload, &mut off)?;
+    let _host = parse_cstr(payload, &mut off)?;
+    let port = read_be_u16(payload, &mut off)?;
+    let txt_len = usize::from(read_be_u16(payload, &mut off)?);
+    let end = off.checked_add(txt_len).ok_or(())?;
+    let txt = payload.get(off..end).ok_or(())?;
+    if normalize_domain(&domain) != "local." {
+        return Ok(None);
+    }
+    Ok(Registration::new(name, &regtype, port, txt))
 }
 
 fn parse_resolve_payload(payload: &[u8], has_errsd: bool) -> Result<(String, String, String), ()> {
@@ -1518,6 +1615,26 @@ mod tests {
     #[derive(Default)]
     struct MockBackend {
         services: Mutex<Vec<DiscoveredService>>,
+        published: Arc<Mutex<Vec<Registration>>>,
+    }
+
+    /// Reports a conflict name and leaves the list when it is dropped.
+    struct MockPublication {
+        published: Arc<Mutex<Vec<Registration>>>,
+        registration: Registration,
+    }
+
+    impl Publication for MockPublication {
+        fn name(&mut self) -> Option<String> {
+            Some(format!("{} #2", self.registration.name))
+        }
+    }
+
+    impl Drop for MockPublication {
+        fn drop(&mut self) {
+            let mut published = self.published.lock().unwrap();
+            published.retain(|item| *item != self.registration);
+        }
     }
 
     impl MockBackend {
@@ -1555,6 +1672,14 @@ mod tests {
 
         fn query_record(&self, qname: &str, rrtype: u16, rrclass: u16) -> Vec<RecordItem> {
             query_dns_record(self, qname, rrtype, rrclass)
+        }
+
+        fn publish(&self, registration: &Registration) -> Box<dyn Publication> {
+            self.published.lock().unwrap().push(registration.clone());
+            Box::new(MockPublication {
+                published: Arc::clone(&self.published),
+                registration: registration.clone(),
+            })
         }
     }
 
@@ -1595,7 +1720,6 @@ mod tests {
 
     impl TempSockDir {
         fn new(tag: &str) -> Self {
-            use std::sync::atomic::AtomicUsize;
             static SEQ: AtomicUsize = AtomicUsize::new(0);
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::path::PathBuf::from(format!(
@@ -1641,6 +1765,74 @@ mod tests {
         shutdown.store(true, Ordering::SeqCst);
         drop(UnixStream::connect(sock));
         handle.join().unwrap();
+    }
+
+    fn register_body(name: &str, regtype: &str, domain: &str, txt: &[u8]) -> Vec<u8> {
+        let mut body = vec![0_u8; 8];
+        for text in [name, regtype, domain, ""] {
+            push_cstr(&mut body, text);
+        }
+        body.extend_from_slice(&8080_u16.to_be_bytes());
+        body.extend_from_slice(&u16::try_from(txt.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(txt);
+        body
+    }
+
+    fn read_ack(sock: &mut UnixStream) -> i32 {
+        let mut ack = [0_u8; 4];
+        sock.read_exact(&mut ack).unwrap();
+        i32::from_be_bytes(ack)
+    }
+
+    #[test]
+    fn registers_a_service_until_the_request_is_cancelled() {
+        let (_dir, sock_path, shutdown, backend, handle) = spawn_test_bridge("register", vec![]);
+        let mut client = UnixStream::connect(&sock_path).unwrap();
+        let body = register_body("App", "_http._tcp", "", b"\x03a=b");
+        client
+            .write_all(&build_req(OP_REGISTER_REQUEST, 7, &body))
+            .unwrap();
+        assert_eq!(read_ack(&mut client), ERR_NOERROR);
+        let (op, ctx, reply) = read_reply(&mut client);
+        assert_eq!((op, ctx), (OP_REGISTER_REPLY, 7));
+        let mut want = [FLAG_ADD.to_be_bytes(), [0; 4], [0; 4]].concat();
+        want.extend_from_slice(b"App #2\0_http._tcp.\0local.\0");
+        assert_eq!(reply, want);
+        let published = || backend.published.lock().unwrap().clone();
+        assert_eq!(published().len(), 1);
+        assert_eq!(published()[0].port, 8080);
+        assert_eq!(published()[0].txt, [b"a=b".to_vec()]);
+
+        client
+            .write_all(&build_req(OP_CANCEL_REQUEST, 7, &[]))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !published().is_empty() {
+            assert!(Instant::now() < deadline, "still advertised");
+            thread::sleep(Duration::from_millis(5));
+        }
+        stop_test_bridge(&sock_path, &shutdown, handle);
+    }
+
+    #[test]
+    fn refuses_registrations_that_cannot_be_advertised() {
+        let (_dir, sock_path, shutdown, backend, handle) = spawn_test_bridge("refuse", vec![]);
+        let mut short_txt = register_body("App", "_http._tcp", "local", b"\x03a=b");
+        short_txt.pop();
+        for body in [
+            register_body("App", "http", "", &[]),
+            register_body("App", "_http._tcp", "example.com.", &[]),
+            short_txt,
+            vec![0; 7],
+        ] {
+            let mut client = UnixStream::connect(&sock_path).unwrap();
+            client
+                .write_all(&build_req(OP_REGISTER_REQUEST, 7, &body))
+                .unwrap();
+            assert_eq!(read_ack(&mut client), ERR_BAD_PARAM);
+        }
+        assert!(backend.published.lock().unwrap().is_empty());
+        stop_test_bridge(&sock_path, &shutdown, handle);
     }
 
     #[test]
