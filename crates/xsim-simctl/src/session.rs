@@ -3841,7 +3841,7 @@ pub fn extract_simctl_child_env(env_vars: &BTreeMap<String, String>) -> BTreeMap
 /// Exit code of `bootstrap-runtime-launch` when its `SIGALRM` watchdog fires.
 pub const BOOTSTRAP_LAUNCH_TIMEOUT_EXIT: i32 = 124;
 
-/// Env key read by `bootstrap-runtime-launch` for its watchdog (`10..=900` seconds).
+/// Env key read by `bootstrap-runtime-launch` for its watchdog (`10..=900` seconds, `0` for no limit).
 pub const BOOTSTRAP_LAUNCH_TIMEOUT_ENV: &str = "XSIM_BOOTSTRAP_LAUNCH_TIMEOUT_SECS";
 
 /// Env key read by `xsim-appctl install` for each `MIInstallerClient` wait (`10..=900` seconds).
@@ -3907,8 +3907,8 @@ pub fn spawn_in_device_with_env(
     );
     let res = bounded_output(Command::new(prog).args(&cmd_tokens), EXEC_TIMEOUT)
         .map_err(|e| format!("`{prog} exec` failed: {e}"));
-    let child_stdout = fs::read_to_string(&out_host).unwrap_or_default();
-    let child_stderr = fs::read_to_string(&err_host).unwrap_or_default();
+    let child_stdout = read_lossy(&out_host);
+    let child_stderr = read_lossy(&err_host);
     drop(fs::remove_file(&out_host));
     drop(fs::remove_file(&err_host));
 
@@ -3926,6 +3926,13 @@ pub fn spawn_in_device_with_env(
         &child_stderr,
     );
     Ok((exit_code, child_stdout, child_stderr))
+}
+
+fn read_lossy(path: &Path) -> String {
+    fs::read(path).map_or_else(
+        |_| String::new(),
+        |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 fn is_signal_fault(exit_code: i32, diag: &str, exec_stderr: &str, child_stderr: &str) -> bool {
@@ -3946,7 +3953,7 @@ fn is_signal_fault(exit_code: i32, diag: &str, exec_stderr: &str, child_stderr: 
     })
 }
 
-fn record_spawn_fault_if_any(
+pub(crate) fn record_spawn_fault_if_any(
     logs_host: &Path,
     binary: &str,
     exit_code: i32,

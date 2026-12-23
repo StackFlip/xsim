@@ -15,9 +15,9 @@ use xsim_runtime::{
 };
 
 use crate::session::{
-    SessionState, extract_simctl_child_env, inspect_session_state, inspect_standby_fast,
-    record_video_device, resume_device, resume_device_fast, screenshot_device, shutdown_device,
-    spawn_in_device_with_env, standby_device, wait_for_boot_ready_since,
+    SessionState, inspect_session_state, inspect_standby_fast, record_video_device, resume_device,
+    resume_device_fast, screenshot_device, shutdown_device, spawn_in_device_with_env,
+    standby_device, wait_for_boot_ready_since,
 };
 use crate::store::{
     DeviceSet, FileLock, SessionRecord, StoredDevice, device_layout, find_app_bundle,
@@ -206,7 +206,7 @@ fn execute_simctl_with_stdio(
             device,
             binary,
             args,
-        } => exec_spawn(ctx, device, binary, args),
+        } => crate::spawn::exec_spawn(ctx, device, binary, args, stream_stdio),
         SimctlCommand::Launch {
             device,
             bundle_id,
@@ -1767,23 +1767,6 @@ fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) ->
         dev.name, dev.udid
     ))
     .with_warnings(&warnings)
-}
-
-fn exec_spawn(ctx: &SimctlContext, selector: &str, binary: &str, args: &[String]) -> SimctlOutcome {
-    let (_dev, record, _runtimes) = match resolve_booted_session(ctx, selector) {
-        Ok(tuple) => tuple,
-        Err(out) => return out,
-    };
-    let child_env = extract_simctl_child_env(&ctx.env_vars);
-    match spawn_in_device_with_env(&record, binary, args, &child_env) {
-        Ok((code, stdout, stderr)) => SimctlOutcome {
-            exit_code: code,
-            stdout,
-            stderr,
-            raw_stdout: None,
-        },
-        Err(err) => SimctlOutcome::err(1, err),
-    }
 }
 
 pub(crate) fn collect_simctl_child_env(

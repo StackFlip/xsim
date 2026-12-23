@@ -21,6 +21,7 @@ pub mod profiler;
 pub mod runtime_cmd;
 pub mod session;
 pub mod snapshot;
+mod spawn;
 pub mod store;
 pub mod template;
 #[cfg(test)]
@@ -299,6 +300,7 @@ pub fn simctl_command_streams_stdio(args: &[String]) -> bool {
     matches!(
         cmd,
         SimctlCommand::Boot { .. }
+            | SimctlCommand::Spawn { .. }
             | SimctlCommand::Runtime {
                 action: RuntimeAction::Add { .. },
             }

@@ -20,7 +20,7 @@ use crate::session::{now_nanos, spawn_in_device_with_env};
 use crate::store::SessionRecord;
 use crate::{EXIT_UNSUPPORTED, EXIT_USAGE, SimctlCommand, SimctlParseError};
 
-const CONSOLE_POLL: Duration = Duration::from_millis(50);
+const CONSOLE_POLL: Duration = Duration::from_millis(20);
 const COPY_BYTES: usize = 64 * 1024;
 /// The only architecture that prepared runtimes run.
 const SIMULATOR_ARCH: &str = "x86_64";
@@ -205,9 +205,9 @@ fn open_app(
 ///
 /// The guest cannot write to other places on the host.
 #[derive(Default)]
-struct AppLogs {
-    stdout: Option<PathBuf>,
-    stderr: Option<PathBuf>,
+pub(crate) struct AppLogs {
+    pub(crate) stdout: Option<PathBuf>,
+    pub(crate) stderr: Option<PathBuf>,
 }
 
 impl AppLogs {
@@ -293,7 +293,7 @@ impl AppLogs {
         result.map_err(|e| format!("cannot copy the output of the app: {e}"))
     }
 
-    fn copy_until_exit(
+    pub(crate) fn copy_until_exit(
         &self,
         watcher: &mut Child,
         started: &str,
@@ -355,7 +355,7 @@ fn copy_new(file: &mut File, sink: &mut dyn Write) -> io::Result<()> {
     }
 }
 
-fn create_log(path: &Path) -> io::Result<()> {
+pub(crate) fn create_log(path: &Path) -> io::Result<()> {
     OpenOptions::new()
         .write(true)
         .create_new(true)

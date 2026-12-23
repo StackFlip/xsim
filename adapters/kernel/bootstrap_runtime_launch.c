@@ -26,10 +26,11 @@ extern void _exit(int);
 #define XSIM_LAUNCH_TIMEOUT_DEFAULT 120u
 #define XSIM_EXIT_LAUNCH_TIMEOUT 124
 
-/* Parse a strictly decimal value in MIN..=MAX; anything else yields the default. */
+/* Parse a strictly decimal value in MIN..=MAX, or 0 for no limit; anything else yields the default. */
 static unsigned xsim_parse_timeout(const char *text)
 {
     if (!text || !*text) return XSIM_LAUNCH_TIMEOUT_DEFAULT;
+    if (text[0] == '0' && !text[1]) return 0;
     unsigned long value = 0;
     for (; *text; ++text) {
         if (*text < '0' || *text > '9') return XSIM_LAUNCH_TIMEOUT_DEFAULT;
@@ -57,7 +58,7 @@ static void xsim_on_alarm(int sig)
 {
     static const char msg[] =
         "bootstrap-runtime-launch: timed out waiting for the spawned child (SIGALRM); "
-        "raise " XSIM_LAUNCH_TIMEOUT_ENV " (10..=900 seconds)\n";
+        "raise " XSIM_LAUNCH_TIMEOUT_ENV " (10..=900 seconds, 0 for no limit)\n";
     (void)sig;
     write(1, msg, sizeof msg - 1);
     write(2, msg, sizeof msg - 1);
@@ -67,9 +68,10 @@ static void xsim_on_alarm(int sig)
 int main(int argc, char **argv)
 {
     if (argc < 9) return 64;
-    int split = 7;
-    while (split < argc && strcmp(argv[split], "--")) ++split;
-    if (split == argc) return 64;
+    /* The arguments of the child can contain "--" too. Its environment cannot. */
+    int split = argc - 1;
+    while (split >= 7 && strcmp(argv[split], "--")) --split;
+    if (split < 7) return 64;
     argv[split] = 0;
     void *client = dlopen(argv[1], 2);
     int (*spawn)(const char *, const char *, char *const *, char *const *, const char *,

@@ -235,7 +235,7 @@ sha256 = "dc4eebaf9090ef2842aaf09572c4fb10c0d2ec0ebdde3c2a0b140cc8fe7a2bbb"
 [[files]]
 path = "kernel/bootstrap_runtime_launch.c"
 group = "kernel"
-sha256 = "c4bd5ada51478001ccfd88ca67ab75ee4b15e7fa2ec5af4a45766b74ff366dfb"
+sha256 = "f50fc5e71d4cb65db8854c3633f22410e9b1ced73ccd571f46f71dd004847341"
 
 [[files]]
 path = "kernel/bootstrap_runtime_launch_gate.h"
