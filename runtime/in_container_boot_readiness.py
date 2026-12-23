@@ -730,6 +730,39 @@ def _run_deferred(
 HostService = tuple[str, str, str, list[str], list[str]]
 
 
+IMAGE_KERNEL_LIBRARY = Path("/usr/libexec/darling/usr/lib/system/libxsim_kernel.dylib")
+
+
+def check_image_arch(simulator_arch: str, library: Path = IMAGE_KERNEL_LIBRARY) -> None:
+    """Refuse a runtime and an image of different architectures: launchd_sim would never start."""
+    with library.open("rb") as handle:
+        header = handle.read(8)
+    cpus = {struct.pack("<2I", 0xFEEDFACF, 0x01000007): "x86_64", struct.pack("<2I", 0xFEEDFACF, 0x0100000C): "arm64"}
+    image_arch = cpus.get(header)
+    if image_arch is None:
+        raise RuntimeError(f"Expected a thin x86_64 or arm64 library in the image: {library}")
+    if image_arch != simulator_arch:
+        raise RuntimeError(
+            f"This runtime is prepared for {simulator_arch} simulators, and the image runs {image_arch} ones"
+        )
+
+
+def host_framebuffer(listener: Path) -> tuple[str, list[str]]:
+    """Return Apple's SimFramebuffer below the CoreSimulator root for `listener`, and the environment it needs.
+
+    The macOS library has x86_64 and arm64e slices only. The simulator's copy has the same functions and an arm64
+    slice, but dyld loads a library of another platform only when it is told to.
+    """
+    framework = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/"
+    if listener.is_file():
+        with listener.open("rb") as handle:
+            if handle.read(8) == struct.pack("<2I", 0xFEEDFACF, 0x0100000C):
+                platform = "Resources/Platforms/iphoneos/Library/PrivateFrameworks/"
+                library = f"{framework}{platform}SimFramebuffer.framework/SimFramebuffer"
+                return library, ["DARLING_ALLOW_SIMULATOR_DYLIBS=1"]
+    return f"{framework}Frameworks/SimFramebuffer.framework/Versions/A/SimFramebuffer", []
+
+
 def wait_for_log_marker(
     log_path: Path,
     marker: str,

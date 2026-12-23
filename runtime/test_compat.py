@@ -535,6 +535,19 @@ void* __bsd_syscall_table[600] = {
         )
         self.assertEqual(signed, resigned)
 
+        # __LINKEDIT has to cover whole pages, which are 16 KiB for arm64 images.
+        for cpu, page in ((0x01000007, 0x1000), (0x0100000C, 0x4000)):
+            image = bytearray(padded)
+            struct.pack_into("<I", image, 4, cpu)
+            image = bytearray(adhoc_codesign.sign_macho_adhoc_bytes(bytes(image), identifier="dev.stackflip.unit-test"))
+            self.assertEqual(struct.unpack_from("<I", image, 4)[0], cpu)
+            self.assertEqual(struct.unpack_from("<Q", image, 32 + 72 + 32)[0] % page, 0)
+        for cpu in (7, 0x0200000C):
+            image = bytearray(padded)
+            struct.pack_into("<I", image, 4, cpu)
+            with self.assertRaisesRegex(ValueError, "cputype"):
+                adhoc_codesign.sign_macho_adhoc_bytes(bytes(image), identifier="dev.stackflip.unit-test")
+
     def test_corpus_manifest_integrity_and_specs_parity(self) -> None:
         manifest = json.loads((REPO_ROOT / "runtime/corpus_manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["runtime_version"], "26.5")

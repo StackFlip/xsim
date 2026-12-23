@@ -18,6 +18,7 @@ CACHE = Path(prep.CONTAINER_DYLD_CACHE_MOUNT)
 UNPACK_FREE_GIB = 25
 # A finished iOS 26.5 cache needs 4.4 GiB. Leave room for the rest of the preparation.
 CACHE_FREE_GIB = 10
+DARLING = Path("/usr/libexec/darling")
 
 
 def generate_catalog(out: Path) -> Path:
@@ -29,7 +30,7 @@ def generate_catalog(out: Path) -> Path:
 
     dest = out / ".generated-catalog"
     print("Verifying runtime executables and generating the signature catalog...", file=sys.stderr)
-    counts = signature_catalog.prepare(root, dest)
+    counts = signature_catalog.prepare(root, dest, prep.sysroot_arch(DARLING))
     print(f"Catalog verdicts: {counts}", file=sys.stderr)
     return dest
 
@@ -55,7 +56,7 @@ def prepare(out: Path, catalog: Path | None, engine: str, image: str, image_id: 
             min_free_gib=1,
             worker=prep.ImageInputs(
                 image_id,
-                Path("/usr/libexec/darling"),
+                DARLING,
                 Path("/usr/local/libexec/xsim/sim-system"),
                 Path("/input/iokit-power-bridge"),
                 Path("/opt/xsim/prebuilt/xsim-appctl"),
@@ -69,9 +70,10 @@ def prepare(out: Path, catalog: Path | None, engine: str, image: str, image_id: 
 def build_shared_cache(runtime: Path, cache: Path) -> None:
     """Run Apple's cache builder in Darling. Its many warnings are shown only if it fails."""
     prep.check_disk_floor(cache, CACHE_FREE_GIB)
+    arch = prep.sysroot_arch(DARLING)
     print("Building the shared library cache...", file=sys.stderr)
     run = subprocess.run(
-        ["bash", "-c", prep.dyld_cache_script(verbose=False)],
+        ["bash", "-c", prep.dyld_cache_script(arch, verbose=False)],
         env={**os.environ, "DPREFIX": prep.DYLD_CACHE_PREFIX, "DSERVER_LOG_LEVEL": "warning"},
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -83,7 +85,7 @@ def build_shared_cache(runtime: Path, cache: Path) -> None:
         print("\n".join(run.stdout.splitlines()[-15:]), file=sys.stderr)
         raise SystemExit(f"The shared library cache builder failed with exit code {run.returncode}")
     prep.verify_dyld_cache_dir(cache)
-    prep.verify_dyld_cache_matches_runtime(cache, runtime)
+    prep.verify_dyld_cache_matches_runtime(cache, runtime, arch)
 
 
 def main() -> None:

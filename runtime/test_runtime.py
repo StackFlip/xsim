@@ -78,8 +78,8 @@ def _make_trampoline_macho(tramp_uuid: bytes) -> bytes:
     buf = bytearray(0x3000)
     buf[: len(hdr)] = hdr
     buf[len(hdr) : len(hdr) + len(cmds)] = cmds
-    buf[0x169A : 0x169A + 8] = prepare_runtime.EXPECTED_TRAMPOLINE_SPECIAL_BYTES
-    buf[0x16EA : 0x16EA + 8] = prepare_runtime.EXPECTED_TRAMPOLINE_SPAWN_BYTES
+    buf[0x169A : 0x169A + 8] = prepare_runtime.TRAMPOLINE_CALLSITES["x86_64"].special_bytes
+    buf[0x16EA : 0x16EA + 8] = prepare_runtime.TRAMPOLINE_CALLSITES["x86_64"].spawn_bytes
     return bytes(buf)
 
 
@@ -304,11 +304,21 @@ class RuntimeIndexTests(unittest.TestCase):
             prepare_runtime.build_runtime_indexes(*args)
 
 
+def write_sysroot(root: Path, cpu: int) -> Path:
+    library = root / "usr/lib/system/libxsim_kernel.dylib"
+    library.parent.mkdir(parents=True, exist_ok=True)
+    header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 6, 0, 0, 0, 0)
+    library.write_bytes(header)
+    (root / "usr/lib/libSystem.B.dylib").write_bytes(header)
+    return library
+
+
 class ParallelPreparationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.rr = self.base / "RuntimeRoot"
         self.bridges = self.base / "bridges"
+        write_sysroot(self.base, 0x01000007)
 
     def test_reject_incomplete_catalog_before_publication(self) -> None:
         catalog = self.base / "input"
@@ -364,6 +374,16 @@ class ParallelPreparationTests(unittest.TestCase):
         receipt = prepare()
         self.assertEqual(receipt["image_id"], "image-id")
         self.assertIsNone(receipt["dyld_cache"])
+        self.assertEqual(receipt["simulator_arch"], "x86_64")
+        write_sysroot(self.base, 0x0100000C)
+        self.assertEqual(prepare()["simulator_arch"], "arm64")
+        # A cache of the other architecture would leave dyld_sim without any cache.
+        cache = self.base / "x86-cache"
+        cache.mkdir()
+        for name in prepare_runtime.DYLD_CACHES["x86_64"].files:
+            (cache / name).write_bytes(b"cache")
+        with self.assertRaisesRegex(ValueError, "x86_64.*arm64"):
+            prepare(dyld_cache_dir=cache)
         self.assertTrue((self.base / "overlay/usr/lib/system/libsystem_sim_kernel.dylib").is_file())
         self.assertTrue((self.base / "catalog/ro-hash-index.bin").is_file())
         self.assertFalse((self.base / "toolchain-cache").exists())
@@ -424,7 +444,7 @@ class ParallelPreparationTests(unittest.TestCase):
             "fast_fs_sim",
         ]
         self.assertEqual(list(self.build_bridges()), keys)
-        appctl.assert_called_once_with(self.bridges / "xsim-appctl", runtime_version="26.4")
+        appctl.assert_called_once_with(self.bridges / "xsim-appctl", runtime_version="26.4", arch="x86_64")
         appctl.return_value = {"sha256": "ok"}
         self.assertEqual(list(self.build_bridges()), [*keys, "appctl"])
         appctl.side_effect = RuntimeError("compile failed")
@@ -443,6 +463,61 @@ class ParallelPreparationTests(unittest.TestCase):
         self.assertTrue(installed.stat().st_mode & 0o100)
         appctl.assert_not_called()
 
+    def test_bridges_follow_the_architecture_of_the_image(self) -> None:
+        names = [name for name in dir(prepare_runtime) if re.fullmatch(r"compile_\w+_bridge", name)]
+        guest = [name for name in names if name != "compile_iokit_power_bridge"]
+        self.assertEqual(len(guest), 10)
+        compilers = {
+            name: self.enterContext(mock.patch.object(prepare_runtime, name, return_value={})) for name in names
+        }
+        pair = self.enterContext(mock.patch.object(prepare_runtime, "build_per_runtime_bridges"))
+        pair.return_value = {}
+        for arch, cpu in (("x86_64", 0x01000007), ("arm64", 0x0100000C)):
+            write_sysroot(self.base, cpu)
+            self.build_bridges()
+            for call in (pair, *(compilers[name] for name in guest)):
+                self.assertEqual(call.call_args.kwargs["arch"], arch)
+
+        both = struct.pack(">2I", 0xCAFEBABE, 2)
+        for cpu in (0x01000007, 0x0100000C):
+            both += struct.pack(">5I", cpu, 0, 4096, 32, 12)
+        (self.base / "usr/lib/libSystem.B.dylib").write_bytes(both)
+        self.build_bridges()
+        display = ("compile_sfb_listener_bridge", "compile_indigo_input_bridge")
+        for name in guest:
+            expected = "x86_64" if name in display else "arm64"
+            self.assertEqual(compilers[name].call_args.kwargs["arch"], expected, name)
+
+    def test_display_programs_are_x86_64_wherever_darling_runs_it(self) -> None:
+        """Apple's macOS frameworks, which sfb-listener loads, have x86_64 and arm64e slices only."""
+        write_sysroot(self.base, 0x0100000C)
+        library = self.base / "usr/lib/libSystem.B.dylib"
+        thin = {cpu: struct.pack("<8I", 0xFEEDFACF, cpu, 0, 6, 0, 0, 0, 0) for cpu in (0x01000007, 0x0100000C)}
+        both = struct.pack(">2I", 0xCAFEBABE, 2)
+        for cpu in thin:
+            both += struct.pack(">5I", cpu, 0, 4096, 32, 12)
+        for data, expected in ((thin[0x01000007], "x86_64"), (both, "x86_64"), (thin[0x0100000C], "arm64")):
+            library.write_bytes(data)
+            self.assertEqual(prepare_runtime.display_arch(self.base), expected)
+        for bad in (b"", b"\x7fELF" + bytes(28), both[:20]):
+            library.write_bytes(bad)
+            with self.assertRaisesRegex(ValueError, "libSystem"):
+                prepare_runtime.display_arch(self.base)
+
+    def test_sysroot_architecture_is_never_guessed(self) -> None:
+        library = write_sysroot(self.base, 0x0100000C)
+        self.assertEqual(prepare_runtime.sysroot_arch(self.base), "arm64")
+        both = struct.pack(">2I", 0xCAFEBABE, 2)
+        for cpu in (0x01000007, 0x0100000C):
+            both += struct.pack(">5I", cpu, 0, 4096, 32, 12)
+        for bad in (both, struct.pack("<8I", 0xFEEDFACF, 7, 0, 6, 0, 0, 0, 0), b"", b"\x7fELF" + bytes(28)):
+            library.write_bytes(bad)
+            with self.assertRaisesRegex(ValueError, "libxsim_kernel"):
+                prepare_runtime.sysroot_arch(self.base)
+        library.unlink()
+        with self.assertRaises(FileNotFoundError):
+            prepare_runtime.sysroot_arch(self.base)
+
     def test_missing_simulator_sdk_is_reported(self) -> None:
         with (
             mock.patch.object(prepare_runtime, "resolve_ios_sim_sdk", return_value=None),
@@ -450,6 +525,25 @@ class ParallelPreparationTests(unittest.TestCase):
         ):
             self.assertIsNone(prepare_runtime.compile_appctl_bridge(self.bridges / "xsim-appctl"))
         self.assertIn("XSIM_IOS_SDK", err.getvalue())
+
+    def test_appctl_is_compiled_for_the_requested_architecture(self) -> None:
+        def run(cmd: list[str], **_kwargs: object) -> None:
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"x")
+
+        output = self.bridges / "xsim-appctl"
+        for arch in ("x86_64", "arm64"):
+            with (
+                mock.patch.object(prepare_runtime, "resolve_ios_sim_sdk", return_value=self.base),
+                mock.patch.object(prepare_runtime, "find_llvm_tool", return_value="tool"),
+                mock.patch.object(prepare_runtime, "sign_macho_adhoc"),
+                mock.patch.object(prepare_runtime.subprocess, "run", side_effect=run) as commands,
+            ):
+                prepare_runtime.compile_appctl_bridge(output, arch=arch)
+            compile_cmd, link_cmd = (call.args[0] for call in commands.call_args_list)
+            self.assertIn(f"--target={arch}-apple-ios17.0-simulator", compile_cmd)
+            self.assertEqual(link_cmd[link_cmd.index("-arch") + 1], arch)
+        with self.assertRaisesRegex(ValueError, "riscv64"):
+            prepare_runtime.compile_appctl_bridge(output, arch="riscv64")
 
     def test_concurrent_compilers_stage_isolated_outputs_and_preserve_previous_file(self) -> None:
         self.bridges.mkdir()
@@ -503,7 +597,7 @@ class ParallelPreparationTests(unittest.TestCase):
         def extract(*args: object) -> dict[str, str]:
             self.assertFalse(started.is_set())
             extracted.set()
-            return {"sysroot": "sys", "sim_system": "sim", "image_id": "id"}
+            return {"sysroot": str(self.base), "sim_system": "sim", "image_id": "id"}
 
         def cache(**kwargs: object) -> dict[str, str]:
             self.assertTrue(extracted.is_set())
@@ -593,6 +687,21 @@ class RuntimeUnitTests(unittest.TestCase):
         macros_fat, _ = prepare_runtime.extract_trampoline_macros(fat_blob)
         self.assertEqual(macros_fat, macros)
 
+        # The arm64 slice has its own callsites; a slice of the other architecture is not accepted.
+        with self.assertRaises(ValueError):
+            prepare_runtime.extract_trampoline_macros(tramp, "arm64")
+        arm = bytearray(tramp)
+        struct.pack_into("<I", arm, 4, 0x0100000C)
+        arm[0x1858:0x1860] = bytes.fromhex("82008052b0000094")
+        arm[0x189C:0x18A4] = bytes.fromhex("e40313aa8d000094")
+        macros_arm, meta_arm = prepare_runtime.extract_trampoline_macros(bytes(arm), "arm64")
+        self.assertEqual(meta_arm["arch"], "arm64")
+        self.assertIn("-DXSIM_TRAMPOLINE_SPAWN_RETURN=0x18a4", macros_arm)
+        self.assertIn("-DXSIM_TRAMPOLINE_SPECIAL_RETURN=0x1860", macros_arm)
+        arm[0x18A0] ^= 0xFF
+        with self.assertRaises(ValueError):
+            prepare_runtime.extract_trampoline_macros(bytes(arm), "arm64")
+
         # Mutated callsite fails fast
         bad = bytearray(tramp)
         bad[0x16EA] ^= 0xFF
@@ -604,6 +713,15 @@ class RuntimeUnitTests(unittest.TestCase):
             lc = struct.pack("<6I", 0x32, 24, 1, 0x0B0000, 0x0B0000, 0)
             hdr = struct.pack("<8I", 0xFEEDFACF, 0x01000007, 3, 6, 1, len(lc), 0, 0)
             dylib.write_bytes(hdr + lc + b"\x00" * 32)
+            for cpu, supported in ((0x0100000C, True), (7, False)):
+                other = Path(tmp) / f"{cpu:x}.dylib"
+                other.write_bytes(struct.pack("<8I", 0xFEEDFACF, cpu, 3, 6, 1, len(lc), 0, 0) + lc + bytes(32))
+                if supported:
+                    common.set_macho_platform(other, 7)
+                    self.assertEqual(struct.unpack_from("<6I", other.read_bytes(), 32)[2], 7)
+                else:
+                    with self.assertRaises(ValueError):
+                        common.set_macho_platform(other, 7)
             common.set_macho_platform(dylib, 7)
             cmd, sz, plat, minos, sdk, _ = struct.unpack_from("<6I", dylib.read_bytes(), 32)
             self.assertEqual((cmd, sz, plat, minos, sdk), (0x32, 24, 7, 0x0D0000, 0x0D0000))
@@ -620,6 +738,10 @@ class RuntimeUnitTests(unittest.TestCase):
         )
         self.assertEqual(names, ["___init_libsystem_sim_kernel", "_objc_msgSend_shim"])
         self.assertIn("tbd-version: 4", tbd)
+        self.assertIn("targets: [ x86_64-macos ]", tbd)
+        arm_tbd, _ = prepare_runtime.build_sim_kernel_tbd(sample, "/a", "arm64")
+        self.assertEqual(arm_tbd.count("arm64-macos"), 2)
+        self.assertNotIn("x86_64", arm_tbd)
 
         with self.assertRaises(ValueError):
             prepare_runtime.build_sim_kernel_tbd("0x100 _other\n", "/a")
@@ -1310,6 +1432,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 ),
                 mock.patch.object(in_container_boot_readiness, "sample_guest_ksm_inheritance", side_effect=sample_ksm),
                 mock.patch.object(boot, "_raise_nofile_soft_limit"),
+                mock.patch.object(boot._readiness, "check_image_arch"),
                 mock.patch.object(boot, "start_mdns_bridge", return_value=None),
                 mock.patch.object(boot, "ensure_prefix_accounts", return_value=[]),
                 mock.patch.object(boot, "ensure_device_data"),
@@ -1434,6 +1557,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 mock.patch.object(in_container_boot_readiness, "enable_guest_ksm_if_requested", return_value={}),
                 mock.patch.object(in_container_boot_readiness, "sample_guest_ksm_inheritance", return_value={}),
                 mock.patch.object(boot, "_raise_nofile_soft_limit"),
+                mock.patch.object(boot._readiness, "check_image_arch"),
                 mock.patch.object(boot, "start_mdns_bridge", return_value=None),
                 mock.patch.object(boot, "ensure_prefix_accounts", side_effect=record_accounts),
                 mock.patch.object(boot, "ensure_device_data"),
@@ -1736,6 +1860,19 @@ int main(void) { return calls; }
         return job
 
     @mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "0"})
+    def test_boot_refuses_an_image_of_another_architecture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            library = Path(tmp) / "libxsim_kernel.dylib"
+            for cpu, arch, other in ((0x01000007, "x86_64", "arm64"), (0x0100000C, "arm64", "x86_64")):
+                library.write_bytes(struct.pack("<2I", 0xFEEDFACF, cpu) + bytes(24))
+                in_container_boot._readiness.check_image_arch(arch, library)
+                with self.assertRaisesRegex(RuntimeError, f"prepared for {other} simulators.*runs {arch} ones"):
+                    in_container_boot._readiness.check_image_arch(other, library)
+            for damaged in (b"", b"\x7fELF" + bytes(28), struct.pack("<2I", 0xFEEDFACF, 7) + bytes(24)):
+                library.write_bytes(damaged)
+                with self.assertRaisesRegex(RuntimeError, "libxsim_kernel.dylib"):
+                    in_container_boot._readiness.check_image_arch("arm64", library)
+
     def test_stage_boot_configurations_and_oci_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1831,10 +1968,20 @@ int main(void) { return calls; }
             diag_fast = plistlib.loads((sess_fast / "config/jobs/com.apple.diagnosticd.plist").read_bytes())
             self.assertIs(diag_fast["RunAtLoad"], False)
             bp = plistlib.loads((sess_fast / "config/launchd_bootstrap.plist").read_bytes())
-            self.assertEqual(
-                bp["Bootstrap"]["BinaryOrderPreference"],
-                "arm64" if os.uname().machine.lower() in ("aarch64", "arm64") else "x86_64",
+            # The guest's architecture decides, not the host's: arm64 simulators also run on x86_64 Linux.
+            self.assertEqual(bp["Bootstrap"]["BinaryOrderPreference"], "x86_64")
+            in_container_boot.stage_boot_configurations(
+                session_dir=sess_fast,
+                runtime_root=rr,
+                coresim_root=cs,
+                manifest={**manifest, "simulator_arch": "arm64"},
+                udid="43b7326b-fa62-45de-8bdf-7836e1d245ca",
+                boot_profile="fast",
+                dyld_cache_darwin="/Volumes/SystemRoot/var/lib/xsim/dyld-cache",
+                debug_logs=False,
             )
+            bp_arm64 = plistlib.loads((sess_fast / "config/launchd_bootstrap.plist").read_bytes())
+            self.assertEqual(bp_arm64["Bootstrap"]["BinaryOrderPreference"], "arm64")
             self.assertEqual(bp["Bootstrap"]["Self"]["XSIM_RUNTIME_HOST_INIT"], "0")
             self.assertNotIn("XSIM_RUNTIME_HOST_INIT", bp["Bootstrap"]["Child"])
             self.assertNotIn("DYLD_INSERT_LIBRARIES", bp["Bootstrap"]["Self"])
@@ -2443,6 +2590,41 @@ int main(void) { return calls; }
             info_rebuilt = prepare_runtime.build_runtime_ino_index(rr, idx_path, force=True)
             self.assertEqual(info_rebuilt["entry_count"], count + 1)
 
+    def test_dyld_cache_files_belong_to_one_architecture(self) -> None:
+        for arch, other in (("x86_64", "arm64"), ("arm64", "x86_64")):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                cache_dir = Path(tmp)
+                with self.assertRaisesRegex(FileNotFoundError, "dyld shared cache"):
+                    prepare_runtime.verify_dyld_cache_dir(cache_dir)
+                files = prepare_runtime.DYLD_CACHES[arch].files
+                for name in files:
+                    self.assertTrue(name.startswith(f"dyld_sim_shared_cache_{arch}"))
+                    (cache_dir / name).write_bytes(b"cache")
+                info = prepare_runtime.verify_dyld_cache_dir(cache_dir)
+                assert info is not None
+                sizes = info["files"]
+                assert isinstance(sizes, dict)
+                self.assertEqual((info["arch"], tuple(sizes)), (arch, files))
+                (cache_dir / files[-1]).unlink()
+                with self.assertRaisesRegex(FileNotFoundError, re.escape(files[-1])):
+                    prepare_runtime.verify_dyld_cache_dir(cache_dir)
+                (cache_dir / files[-1]).write_bytes(b"cache")
+                (cache_dir / prepare_runtime.DYLD_CACHES[other].files[0]).write_bytes(b"cache")
+                with self.assertRaisesRegex(ValueError, "x86_64 and arm64"):
+                    prepare_runtime.verify_dyld_cache_dir(cache_dir)
+
+    def test_dyld_cache_header_names_its_architecture(self) -> None:
+        self.assertEqual(prepare_runtime.DYLD_CACHES["x86_64"].magic, b"dyld_v1  x86_64")
+        self.assertEqual(prepare_runtime.DYLD_CACHES["arm64"].magic, b"dyld_v1   arm64")
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "dyld_sim_shared_cache_arm64"
+            cache.write_bytes(b"dyld_v1  x86_64".ljust(512, b"\0"))
+            with self.assertRaisesRegex(ValueError, "header magic"):
+                prepare_runtime.verify_dyld_cache_matches_runtime(cache.parent, Path(tmp), "arm64")
+            cache.write_bytes(b"dyld_v1   arm64".ljust(512, b"\0"))
+            with self.assertRaisesRegex(ValueError, "image table"):
+                prepare_runtime.verify_dyld_cache_matches_runtime(cache.parent, Path(tmp), "arm64")
+
     def test_verify_dyld_cache_matches_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2468,7 +2650,7 @@ int main(void) { return calls; }
             rec2 = struct.pack("<QQQII", 0, int(st_dyld.st_mtime), st_dyld.st_ino, str_base + len(p1), 0)
             (cache_dir / "dyld_sim_shared_cache_x86_64").write_bytes(bytes(hdr) + rec1 + rec2 + p1 + p2)
 
-            verified = prepare_runtime.verify_dyld_cache_matches_runtime(cache_dir, rr)
+            verified = prepare_runtime.verify_dyld_cache_matches_runtime(cache_dir, rr, "x86_64")
             self.assertEqual(verified["images_count"], 2)
 
             # Replacing libobjc.A.dylib changes its inode, so verification must reject the stale cache.
@@ -2476,7 +2658,7 @@ int main(void) { return calls; }
             objc2.write_bytes(b"objc2")
             objc2.replace(objc)
             with self.assertRaises(ValueError):
-                prepare_runtime.verify_dyld_cache_matches_runtime(cache_dir, rr)
+                prepare_runtime.verify_dyld_cache_matches_runtime(cache_dir, rr, "x86_64")
 
     def test_prepare_runtime_cli_dyld_cache_flags(self) -> None:
         args = prepare_runtime.parse_args(
@@ -2809,6 +2991,37 @@ int main(void) { return calls; }
             in_container_boot.stage_timezone(prefix, "Asia/Tokyo", zi)
             self.assertFalse((prefix / "private/var/db/timezone/zoneinfo/Europe").exists())
             self.assertEqual(os.readlink(prefix / "private/etc/localtime"), "/var/db/timezone/zoneinfo/Asia/Tokyo")
+
+    def test_arm64_framebuffer_listener_loads_the_library_it_can_run(self) -> None:
+        """Apple's macOS SimFramebuffer has x86_64 and arm64e slices only, and the simulator's copy has arm64."""
+        framework = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/"
+        macos = framework + "Frameworks/SimFramebuffer.framework/Versions/A/SimFramebuffer"
+        simulator = framework + (
+            "Resources/Platforms/iphoneos/Library/PrivateFrameworks/SimFramebuffer.framework/SimFramebuffer"
+        )
+        allow = "DARLING_ALLOW_SIMULATOR_DYLIBS=1"
+        with tempfile.TemporaryDirectory() as tmp:
+            listener = Path(tmp) / "bridges/sfb-listener"
+            listener.parent.mkdir()
+            for cpu, library, allowed in (
+                (None, macos, False),
+                (0x01000007, macos, False),
+                (0x0100000C, simulator, True),
+            ):
+                if cpu is not None:
+                    listener.write_bytes(struct.pack("<8I", 0xFEEDFACF, cpu, 0, 2, 0, 0, 0, 0))
+                with mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", tmp):
+                    specs = in_container_boot.build_host_services_spec(
+                        width=1170, height=2532, scale=3, refresh_centihz=6000
+                    )
+                services = {name: (env, argv) for name, _, _, env, argv in specs}
+                env, argv = services["sfb-listener"]
+                self.assertTrue(argv[argv.index("--apple-library") + 1].endswith(library), cpu)
+                self.assertEqual(allow in env, allowed)
+                # Nothing else may load a library of another platform.
+                for name, (other_env, _) in services.items():
+                    if name != "sfb-listener":
+                        self.assertNotIn(allow, other_env)
 
     def test_host_tz_and_iosurface_diag_reach_guest_env(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -5172,6 +5385,7 @@ class DeviceProfileTests(unittest.TestCase):
                     [str(width), str(height), str(scale)],
                 )
                 self.assertEqual(manifest["coresim"]["device_type_name"], "iPhone 17e")
+                self.assertEqual(env["SIMULATOR_ARCHS"], "x86_64")
 
 
 class HomeSamplingTests(unittest.TestCase):

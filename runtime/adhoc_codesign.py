@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-Python ad-hoc Mach-O (x86_64) LC_CODE_SIGNATURE generator for xsim."""
+"""Pure-Python ad-hoc Mach-O (x86_64, arm64) LC_CODE_SIGNATURE generator for xsim."""
 
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ CS_PAGE_SIZE = 1 << CS_PAGE_SHIFT
 CS_CD_VERSION = 0x20400
 CS_EXECSEG_MAIN_BINARY = 0x1
 MH_EXECUTE = 2
+# Virtual memory page size of each supported CPU type; code hashes always cover CS_PAGE_SIZE.
+VM_PAGE_SIZES = {0x01000007: 0x1000, 0x0100000C: 0x4000}
 
 _HEADER_FMT = "<IIIIIIII"
 _HEADER_SIZE = struct.calcsize(_HEADER_FMT)
@@ -200,7 +202,7 @@ def sign_macho_adhoc_bytes(
     identifier: str,
     entitlements: dict[str, Any] | None = None,
 ) -> bytes:
-    """Ad-hoc sign a 64-bit x86_64 Mach-O image with optional XML entitlements."""
+    """Ad-hoc sign a thin x86_64 or arm64 Mach-O image with optional XML entitlements."""
     if not identifier or "\x00" in identifier:
         raise ValueError(f"invalid signing identifier: {identifier!r}")
     if len(raw_bytes) < _HEADER_SIZE:
@@ -210,8 +212,8 @@ def sign_macho_adhoc_bytes(
     )
     if magic != MH_MAGIC_64:
         raise ValueError(f"expected 64-bit Mach-O MH_MAGIC_64, got 0x{magic:08x}")
-    if cputype != 0x01000007:
-        raise ValueError(f"expected x86_64 Mach-O slice, got cputype=0x{cputype:08x}")
+    if cputype not in VM_PAGE_SIZES:
+        raise ValueError(f"expected x86_64 or arm64 Mach-O slice, got cputype=0x{cputype:08x}")
 
     buf = bytearray(raw_bytes)
     linkedit_cmd_off: int | None = None
@@ -323,7 +325,7 @@ def sign_macho_adhoc_bytes(
         _SEG64_FMT, buf, linkedit_cmd_off
     )
     new_linkedit_filesize = (code_limit + sig_size) - lfileoff
-    new_linkedit_vmsize = max(lvmsize, _align_up(new_linkedit_filesize, 4096))
+    new_linkedit_vmsize = max(lvmsize, _align_up(new_linkedit_filesize, VM_PAGE_SIZES[cputype]))
     struct.pack_into(
         _SEG64_FMT,
         buf,

@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -42,7 +43,8 @@ class GenerationTests(unittest.TestCase):
 
     def test_cache_builder_needs_no_login_shell(self) -> None:
         # The image has no /bin/zsh, the default login shell of accounts other than root.
-        script = prepare_worker.prep.dyld_cache_script()
+        script = prepare_worker.prep.dyld_cache_script("arm64")
+        self.assertIn(" -arch arm64 ", script)
         self.assertNotIn("darling shell", script)
         self.assertIn("darling exec /usr/libexec/darling/usr/bin/env DYLD_LIBRARY_PATH=", script)
 
@@ -51,6 +53,7 @@ class GenerationTests(unittest.TestCase):
             script = "seq 1 100; echo 'ERROR: no dylibs' >&2; exit 3"
             with (
                 mock.patch.object(prepare_worker, "CACHE_FREE_GIB", 1),
+                mock.patch.object(prepare_worker.prep, "sysroot_arch", return_value="x86_64"),
                 mock.patch.object(prepare_worker.prep, "dyld_cache_script", return_value=script),
                 contextlib.redirect_stderr(io.StringIO()) as shown,
                 self.assertRaisesRegex(SystemExit, "exit code 3"),
@@ -63,6 +66,7 @@ class GenerationTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmp,
             mock.patch.object(prepare_worker, "CACHE_FREE_GIB", 1),
+            mock.patch.object(prepare_worker.prep, "sysroot_arch", return_value="x86_64"),
             mock.patch.object(prepare_worker.prep, "dyld_cache_script", return_value="true"),
             contextlib.redirect_stderr(io.StringIO()),
             self.assertRaisesRegex(FileNotFoundError, "dyld shared cache file"),
@@ -76,6 +80,23 @@ class GenerationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "read-only"):
                 prepare_worker.generate_catalog(out)
             self.assertFalse((out / "catalog").exists())
+
+    def test_catalog_uses_the_architecture_of_the_images_darling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "RuntimeRoot").mkdir()
+            catalog = mock.Mock()
+            catalog.prepare.return_value = {"ACCEPT": 1}
+            package = types.SimpleNamespace(signature_catalog=catalog)
+            read_only = types.SimpleNamespace(f_flag=os.ST_RDONLY)
+            with (
+                mock.patch.dict(sys.modules, {"xsim_catalog": package}),
+                mock.patch.object(prepare_worker.os, "statvfs", return_value=read_only),
+                mock.patch.object(prepare_worker.prep, "sysroot_arch", return_value="arm64") as arch,
+            ):
+                dest = prepare_worker.generate_catalog(out)
+            arch.assert_called_once_with(Path("/usr/libexec/darling"))
+            catalog.prepare.assert_called_once_with(out / "RuntimeRoot", dest, "arm64")
 
     def test_missing_explicit_catalog_never_falls_back(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

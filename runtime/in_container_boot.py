@@ -514,7 +514,7 @@ def build_base_environment(
         "IPHONE_SHARED_RESOURCES_DIRECTORY": data_darwin,
         "TMPDIR": f"{data_darwin}/tmp/",
         "SIMULATOR_UDID": udid,
-        "SIMULATOR_ARCHS": "x86_64",
+        "SIMULATOR_ARCHS": str(manifest.get("simulator_arch", "x86_64")),
         "SIMULATOR_LOG_ROOT": f"{data_darwin}/Library/Logs",
         "SIMULATOR_HOST_HOME": host_home_darwin,
         "SIMULATOR_MEMORY_WARNINGS": f"{data_darwin}/var/run/memory_warning_simulation",
@@ -684,7 +684,7 @@ def stage_boot_configurations(
         self_env["OS_ACTIVITY_MODE"] = "off"
 
     sim_label = f"org.xsim.device.{udid}.launchd_sim"
-    binary_order = "arm64" if os.uname().machine.lower() in ("aarch64", "arm64") else "x86_64"
+    binary_order = str(manifest.get("simulator_arch", "x86_64"))
     deferred_list = list(DEFERRED_SYMLINK_JOBS)
     deferred_optional: list[str] = []
     if boot_profile == "full":
@@ -987,10 +987,6 @@ def build_host_services_spec(
     display_bin = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
     socket_darwin = darwin_path(CONTAINER_SOCKET_MOUNT)
     coresim_darwin = darwin_path(CONTAINER_CORESIM_MOUNT)
-    host_sfb = (
-        f"{coresim_darwin}/Library/Developer/PrivateFrameworks/CoreSimulator.framework"
-        "/Versions/A/Frameworks/SimFramebuffer.framework/Versions/A/SimFramebuffer"
-    )
     trace_env = ["XSIM_FRAME_TRACE=1"] if frame_trace else []
 
     prepared_indigo = Path(CONTAINER_PREPARED_MOUNT) / "bridges" / "indigo-input-bridge"
@@ -1005,6 +1001,7 @@ def build_host_services_spec(
         if prepared_sfb.is_file()
         else f"{display_bin}/sfb-listener"
     )
+    host_sfb, sfb_env = _readiness.host_framebuffer(prepared_sfb)
     host_base_env = [
         "XSIM_HOST_BOOTSTRAP_CONTEXT=inherited",
         "DYLD_FORCE_FLAT_NAMESPACE=1",
@@ -1049,6 +1046,7 @@ def build_host_services_spec(
                 ),
                 *([f"XSIM_BOOT_PACE_MARKER={boot_pace_marker}"] if boot_pace_marker else []),
                 *trace_env,
+                *sfb_env,
                 inserts("XsimLog", "XsimWeakMap", "XsimFence", "XsimUlock"),
             ],
             [
@@ -1069,7 +1067,7 @@ def build_host_services_spec(
                 "--trace-origin",
                 "0",
                 "--apple-library",
-                host_sfb,
+                f"{coresim_darwin}{host_sfb}",
             ],
         ),
         (
@@ -1197,8 +1195,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise FileNotFoundError(f"Required container mount absent: {req}")
 
     manifest = json.loads((prepared_dir / "prepared-manifest.json").read_text())
+    # Runtimes prepared before this field existed are all x86_64.
+    simulator_arch = str(manifest.get("simulator_arch", "x86_64"))
+    _readiness.check_image_arch(simulator_arch)
     dyld_cache_darwin = (
-        darwin_path(CONTAINER_DYLD_CACHE_MOUNT) if (dyld_cache_dir / "dyld_sim_shared_cache_x86_64").is_file() else None
+        darwin_path(CONTAINER_DYLD_CACHE_MOUNT)
+        if (dyld_cache_dir / f"dyld_sim_shared_cache_{simulator_arch}").is_file()
+        else None
     )
 
     device_dir = session_dir / "device"
