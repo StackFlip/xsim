@@ -1065,8 +1065,6 @@ class RuntimeUnitTests(unittest.TestCase):
                     )
                     self.assertTrue(all(name in defaults for name in omitted))
                     expected = [path for path in defaults.split(":") if Path(path).name not in omitted]
-                    if cold:
-                        expected.append(in_container_boot.darwin_path(str(bridges / "XsimAudioHostSim.dylib")))
                     sb = plistlib.loads((sess / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
                     self.assertEqual(sb["EnvironmentVariables"]["DYLD_INSERT_LIBRARIES"].split(":"), expected)
 
@@ -2265,19 +2263,12 @@ int main(void) { return calls; }
             bp_audio = plistlib.loads((sess_audio / "config/launchd_bootstrap.plist").read_bytes())
             self.assertNotIn("DYLD_INSERT_LIBRARIES", bp_audio["Bootstrap"]["Child"])
             audio_sim_inject = bp_audio["Bootstrap"]["ChildDefaults"]["DYLD_INSERT_LIBRARIES"]
-            self.assertNotIn("XsimAudioHostSim.dylib", audio_sim_inject)
+            audio_bridge = "/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/XsimAudioHostSim.dylib"
+            self.assertEqual(audio_sim_inject.split(":").count(audio_bridge), 1)
             sb_audio = plistlib.loads((sess_audio / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
             sb_insert = sb_audio["EnvironmentVariables"]["DYLD_INSERT_LIBRARIES"]
-            self.assertTrue(sb_insert.startswith(f"{audio_sim_inject}:"))
-            self.assertTrue(
-                sb_insert.endswith("/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/XsimAudioHostSim.dylib")
-            )
+            self.assertEqual(sb_insert, audio_sim_inject)
             spawn_env_audio = json.loads((sess_audio / "spawn-env.json").read_text())
-            self.assertTrue(
-                str(spawn_env_audio["audio_dylib_darwin"]).endswith(
-                    "/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/XsimAudioHostSim.dylib"
-                )
-            )
             self.assertEqual(spawn_env_audio["env"]["DYLD_INSERT_LIBRARIES"], audio_sim_inject)
 
             # Verify IconsCache ownership logic and gpud binary resolution

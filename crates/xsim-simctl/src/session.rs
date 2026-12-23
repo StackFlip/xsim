@@ -3895,12 +3895,6 @@ pub fn spawn_in_device_with_env(
     let out_darwin = format!("{}/{out_name}", spawn_env.logs_darwin);
     let err_darwin = format!("{}/{err_name}", spawn_env.logs_darwin);
 
-    let mut effective_env = child_env.clone();
-    if let Some(audio_dylib) = &spawn_env.audio_dylib_darwin
-        && !binary.ends_with("xsim-appctl")
-    {
-        append_dyld_insert(&mut effective_env, audio_dylib);
-    }
     let (prog, cmd_tokens) = build_exec_spawn_argv_with_env(
         engine,
         &record.container_name,
@@ -3909,7 +3903,7 @@ pub fn spawn_in_device_with_env(
         &err_darwin,
         binary,
         args,
-        &effective_env,
+        child_env,
     );
     let res = bounded_output(Command::new(prog).args(&cmd_tokens), EXEC_TIMEOUT)
         .map_err(|e| format!("`{prog} exec` failed: {e}"));
@@ -4001,18 +3995,6 @@ pub fn merge_launcher_diag(exit_code: i32, launcher_stdout: &str, child_stderr: 
         return format!("{diag}\n");
     }
     child_stderr.to_owned()
-}
-
-fn append_dyld_insert(env: &mut BTreeMap<String, String>, dylib: &str) {
-    match env.get_mut("DYLD_INSERT_LIBRARIES") {
-        Some(existing) if !existing.is_empty() => {
-            existing.push(':');
-            existing.push_str(dylib);
-        }
-        _ => {
-            env.insert("DYLD_INSERT_LIBRARIES".to_owned(), dylib.to_owned());
-        }
-    }
 }
 
 /// Relative path inside device data staging offline `simctl install` bundles for boot registration.

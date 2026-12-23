@@ -632,17 +632,18 @@ def stage_boot_configurations(
         sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimNetProxySim.dylib")
         base_env["XSIM_NET_ACTIVE_FLAG"] = f"{sock_root}/net-active"
         base_env["XSIM_SERVE_SOCKET"] = f"{sock_root}/serve.sock"
-    sim_inject = ":".join(sim_inject_paths)
-    audio_bridge_darwin = None
-    if has_bridge("XsimAudioHostSim.dylib", "audio_host_sim"):
-        audio_bridge_darwin = f"{prepared_darwin}/bridges/XsimAudioHostSim.dylib"
+    # An app plays and records in its own process.
+    has_audio = has_bridge("XsimAudioHostSim.dylib", "audio_host_sim")
+    if has_audio:
+        sim_inject_paths.append(f"{prepared_darwin}/bridges/XsimAudioHostSim.dylib")
         base_env["XSIM_AUDIO_HOST_BRIDGE"] = "1"
         base_env["XSIM_AUDIO_SOCKET"] = f"{sock_root}/audio.sock"
+    sim_inject = ":".join(sim_inject_paths)
     child_env: dict[str, str] = {
         **{key: value for key, value in base_env.items() if key not in HOME_KEYS},
         "XSIM_IOSURFACE_HOST_BRIDGE": "1",
     }
-    # Child keys are locked. An app gets its own container as home, and audio jobs extend the default inserts.
+    # Child keys are locked. An app gets its own container as home.
     child_defaults_env = {
         **{key: base_env[key] for key in HOME_KEYS},
         "DYLD_INSERT_LIBRARIES": sim_inject,
@@ -716,7 +717,6 @@ def stage_boot_configurations(
         self_env,
         child_env,
         sim_inject,
-        audio_bridge_darwin,
         binary_order,
         deferred_optional,
         os.geteuid(),
@@ -737,7 +737,6 @@ def stage_boot_configurations(
             **self_env,
             "DYLD_INSERT_LIBRARIES": sim_inject,
         },
-        "audio_dylib_darwin": audio_bridge_darwin,
     }
     session_dir.mkdir(parents=True, exist_ok=True)
     spawn_env_path = session_dir / "spawn-env.json"
@@ -861,18 +860,11 @@ def stage_boot_configurations(
                 stage_job(config_jobs, label, ondemand=True)
         sound_daemon = "com.apple.audio.systemsoundserver-simd"
         if (
-            audio_bridge_darwin is not None
+            has_audio
             and (runtime_root / "System/Library/LaunchDaemons" / f"{sound_daemon}.plist").is_file()
         ):
-            write_rewritten_job(
-                config_jobs,
-                sound_daemon,
-                {
-                    **base_extra,
-                    "DYLD_INSERT_LIBRARIES": f"{sim_inject}:{audio_bridge_darwin}",
-                },
-                ondemand=True,
-            )
+            sound_extra = {**base_extra, "DYLD_INSERT_LIBRARIES": sim_inject}
+            write_rewritten_job(config_jobs, sound_daemon, sound_extra, ondemand=True)
         # Warm Home may not retry for 30 s.
         stage_job(first_frame_jobs, FIRST_FRAME_JOB, ondemand=True, run_at_load=not device_unmigrated)
     for label in migration_jobs:
@@ -909,8 +901,6 @@ def stage_boot_configurations(
             # Both constructors explicitly skip SpringBoard. Keep app defaults intact.
             app_only = {"XsimWebInspectorSim.dylib", "XsimNetProxySim.dylib"}
             paths = [path for path in sim_inject_paths if Path(path).name not in app_only]
-            if audio_bridge_darwin is not None:
-                paths.append(audio_bridge_darwin)
             ui_extra["DYLD_INSERT_LIBRARIES"] = ":".join(paths)
         write_rewritten_job(ui_jobs, label, ui_extra)
 

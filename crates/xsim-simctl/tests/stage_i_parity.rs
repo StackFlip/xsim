@@ -718,7 +718,6 @@ fn verify_listapps_and_env(ctx: &SimctlContext, udid: &str, session_dir: &Path) 
         data_darwin: "/data".to_owned(),
         logs_darwin: "/logs".to_owned(),
         env: env_map,
-        audio_dylib_darwin: None,
     };
     assert!(
         fs::write(

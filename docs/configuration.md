@@ -266,8 +266,8 @@ a listener. Clients can supply `Authorization: Bearer TOKEN`,
 
 With `--audio-socket PATH`, `--audio-backend` selects playback
 (`auto` by default, or `pipewire`, `pulse`, `null`). The launcher sets the
-guest bridge's `XSIM_AUDIO_HOST_BRIDGE=1` and `XSIM_AUDIO_SOCKET` when the
-bridge is available. Read 48 kHz stereo float32 little-endian PCM at
+guest bridge's `XSIM_AUDIO_HOST_BRIDGE=1` and `XSIM_AUDIO_SOCKET` in every
+process when the bridge is available. Read 48 kHz stereo float32 little-endian PCM at
 `/audio.pcm` or Opus at `/audio.opus`. Microphone injection uses
 `POST /audio/mic/pcm`, `/audio/mic/tone` and `/audio/mic/clear`.
 

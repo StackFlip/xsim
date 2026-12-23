@@ -356,7 +356,6 @@ def _seed_sample_app_and_env(state: Path, udid: str) -> Path:
         "data_darwin": "/data",
         "logs_darwin": "/logs",
         "env": {"XSIM_PARITY_VAR": "parity-ok"},
-        "audio_dylib_darwin": None,
     }
     (session_dir / "spawn-env.json").write_text(json.dumps(spawn_env, indent=2), encoding="utf-8")
     return session_dir
