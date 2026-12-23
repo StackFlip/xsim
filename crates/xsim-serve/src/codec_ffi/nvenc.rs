@@ -18,13 +18,15 @@
 //! - `NvencH264Encoder::open_and_configure` / `Drop` keeps `initialized` false until I/O buffers
 //!   succeed, skips `EOS` flush when zero frames were encoded, and never calls NVENC teardown
 //!   entries when `CudaCtxGuard::enter` fails to push a valid `CUcontext`.
+//! - `hold_first_session` keeps the process's first session open, because the driver's worker
+//!   thread goes on using its memory after it closes.
 
 use std::ffi::{c_int, c_uint, c_void};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::ptr;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use libloading::Library;
@@ -172,6 +174,51 @@ struct NvencRuntime {
 
 static NVENC_RUNTIME: OnceLock<Result<NvencRuntime, String>> = OnceLock::new();
 static NVENC_ISOLATED_PROBE: OnceLock<Result<(), String>> = OnceLock::new();
+
+/// The process's first `NVENC` session, which stays open until the process exits.
+///
+/// The driver gives the memory of the first session to a worker thread that all sessions share.
+/// When that session closes while another one is open, for example because a viewer replaces its
+/// stream, the thread reads freed memory and the process ends with `SIGSEGV`.
+static NVENC_FIRST_SESSION: Mutex<Option<NvencH264Encoder>> = Mutex::new(None);
+
+/// Open the session every other one depends on. A failure, such as the driver's limit on
+/// concurrent sessions, leaves `NVENC` unused for this stream and is tried again for the next.
+fn hold_first_session(runtime: &'static NvencRuntime) -> Result<(), String> {
+    let mut first = NVENC_FIRST_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if first.is_none() {
+        let session = NvencH264Encoder::open_with_runtime(
+            runtime,
+            NVENC_MIN_WIDTH,
+            NVENC_MIN_HEIGHT,
+            NVENC_FALLBACK_FPS,
+        )
+        .map_err(|err| format!("the session that protects NVENC streams failed: {err}"))?;
+        *first = Some(session);
+        // SAFETY: The handler has the signature `on_exit` expects and lives as long as the program.
+        // It is registered after the driver's own handler, so it runs before it.
+        let rc = unsafe { on_exit(leave_without_driver_teardown, ptr::null_mut()) };
+        if rc != 0 {
+            *first = None;
+            return Err("cannot register an exit handler for NVENC".to_owned());
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "C" {
+    /// glibc's `atexit` whose handler receives the exit status.
+    fn on_exit(handler: extern "C" fn(c_int, *mut c_void), arg: *mut c_void) -> c_int;
+}
+
+/// The driver's exit handler joins its worker thread, which waits forever for a lock the handler
+/// holds as long as a session is open. The kernel releases the sessions of an ended process.
+extern "C" fn leave_without_driver_teardown(status: c_int, _arg: *mut c_void) {
+    // SAFETY: `_exit` ends the process and accepts every status.
+    unsafe { libc::_exit(status) }
+}
 
 fn nvenc_runtime() -> Result<&'static NvencRuntime, String> {
     ensure_nvenc_probed_safely()?;
@@ -458,6 +505,7 @@ impl NvencH264Encoder {
 
     fn open_at_fps(width: u32, height: u32, fps: u32) -> Result<Self, String> {
         let runtime = nvenc_runtime()?;
+        hold_first_session(runtime)?;
         Self::open_with_runtime(runtime, width, height, fps)
     }
 
@@ -1163,7 +1211,7 @@ fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, String> {
 
 #[cfg(test)]
 pub(crate) fn test_nvenc_guard() -> std::sync::MutexGuard<'static, ()> {
-    static TEST_NVENC_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static TEST_NVENC_GATE: Mutex<()> = Mutex::new(());
     TEST_NVENC_GATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1177,6 +1225,9 @@ mod tests {
     use super::*;
     use crate::frame_store::FrameTransport;
     use crate::ingest::XSIM_FRAME_BGRA;
+
+    const REPLACED_STREAM_RUN: Duration = Duration::from_secs(15);
+    const REPLACED_STREAM_OK: &str = "replacement kept encoding";
 
     fn solid_frame(w: u32, h: u32, pixel_format: u32, rgb: [u8; 3]) -> RawFrame {
         let px = if pixel_format == XSIM_FRAME_RGBA {
@@ -1435,6 +1486,56 @@ mod tests {
         assert!(
             idr_frames.windows(2).all(|p| p[1] - p[0] <= 8),
             "{idr_frames:?}"
+        );
+    }
+
+    /// Runs in the child of `closing_the_oldest_session_leaves_the_others_running`.
+    #[test]
+    #[ignore = "started by closing_the_oldest_session_leaves_the_others_running"]
+    fn replaced_stream_child() {
+        let (w, h) = (640_u32, 360_u32);
+        let mut oldest = NvencH264Encoder::try_new(w, h).expect("open the first stream");
+        let mut newest = NvencH264Encoder::try_new(w, h).expect("open its replacement");
+        oldest
+            .encode_frame(&varied_frame(w, h, 0), true)
+            .expect("encode on the first stream");
+        drop(oldest);
+        let end = Instant::now() + REPLACED_STREAM_RUN;
+        let mut idx = 0_u32;
+        while Instant::now() < end {
+            let annexb = newest
+                .encode_frame(&varied_frame(w, h, idx), idx == 0)
+                .expect("encode on the replacement");
+            assert!(nal_types(&annexb).iter().any(|t| matches!(t, 1 | 5)));
+            idx = idx.wrapping_add(1);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        println!("{REPLACED_STREAM_OK}");
+    }
+
+    /// A viewer opens its new stream before it closes the old one. The driver's worker thread
+    /// used the memory of the process's first session after that session was gone, which ended
+    /// the process, so the order is tried in a child. The allocator settings are those of a real
+    /// simulator; they return the freed memory early enough to make the fault certain.
+    #[test]
+    fn closing_the_oldest_session_leaves_the_others_running() {
+        let _nvenc_test = test_nvenc_guard();
+        if NvencH264Encoder::try_new(320, 256).is_err() {
+            return;
+        }
+        let output = Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--ignored", "--exact", "--nocapture"])
+            .arg("codec_ffi::nvenc::tests::replaced_stream_child")
+            .env("MALLOC_ARENA_MAX", "2")
+            .env("MALLOC_MMAP_THRESHOLD_", "131072")
+            .output()
+            .expect("run the child");
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains(REPLACED_STREAM_OK),
+            "the process ended after its first NVENC session closed: {} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 
