@@ -29,6 +29,8 @@ pub struct ServeOptions {
     pub mic_source: Option<String>,
     /// Warm the configured dyld cache in the background unless opted out.
     pub dyld_prefetch_enabled: bool,
+    /// Host TCP loopback ports explicitly bridged into an isolated container.
+    pub allow_host_ports: Vec<u16>,
 }
 
 impl Default for ServeOptions {
@@ -41,6 +43,7 @@ impl Default for ServeOptions {
             mcp_enabled: true,
             mic_source: None,
             dyld_prefetch_enabled: true,
+            allow_host_ports: Vec::new(),
         }
     }
 }
@@ -63,6 +66,7 @@ impl ServeOptions {
             ("XSIM_SERVE_OAUTH_ISSUER", "--oauth-issuer"),
             ("XSIM_SERVE_OAUTH_AUDIENCE", "--oauth-audience"),
             ("XSIM_STATE_DIR", "--state-dir"),
+            ("XSIM_ALLOW_HOST_PORTS", "--allow-host-port"),
         ] {
             if let Some(raw) = lookup(key)
                 && !raw.trim().is_empty()

@@ -5186,5 +5186,46 @@ class HomeSamplingTests(unittest.TestCase):
             sample.assert_called_once()
 
 
+class HostPortBridgeTests(unittest.TestCase):
+    def test_forwards_loopback_tcp_to_authorized_unix_socket(self) -> None:
+        import socket
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_dir = Path(tmp)
+            # Pick a free TCP port, then release it for the guest bridge to bind.
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+            probe.close()
+
+            unix_path = sock_dir / f"host-port-{port}.sock"
+            upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            upstream.bind(str(unix_path))
+            upstream.listen(4)
+
+            def serve_once() -> None:
+                conn, _ = upstream.accept()
+                data = conn.recv(64)
+                conn.sendall(b"echo:" + data)
+                conn.close()
+
+            t = threading.Thread(target=serve_once, daemon=True)
+            t.start()
+            bridge = in_container_boot_readiness.start_host_port_bridges(sock_dir, f"{port},{port}")
+            self.assertIsNotNone(bridge)
+            assert bridge is not None
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=2.0) as client:
+                    client.sendall(b"metro")
+                    client.shutdown(socket.SHUT_WR)
+                    reply = client.recv(64)
+                self.assertEqual(reply, b"echo:metro")
+            finally:
+                bridge.close()
+                upstream.close()
+                t.join(timeout=2.0)
+
+
 if __name__ == "__main__":
     unittest.main()

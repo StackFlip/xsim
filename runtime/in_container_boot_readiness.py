@@ -10,6 +10,7 @@ import os
 import plistlib
 import re
 import select
+import selectors
 import shlex
 import shutil
 import signal
@@ -18,6 +19,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -904,6 +906,154 @@ def _stop_mdns(proc: subprocess.Popen[bytes] | None) -> None:
         proc.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=0.2)
+
+
+MAX_ALLOWED_HOST_PORTS = 64
+MAX_HOST_PORT_CONNS = 64
+
+
+def parse_allow_host_ports(raw: str) -> list[int]:
+    ports: set[int] = set()
+    for token in raw.replace(",", " ").split():
+        try:
+            port = int(token)
+        except ValueError:
+            continue
+        if 1 <= port <= 65535:
+            ports.add(port)
+            if len(ports) > MAX_ALLOWED_HOST_PORTS:
+                break
+    return sorted(ports)[:MAX_ALLOWED_HOST_PORTS]
+
+
+class HostPortBridge:
+    """Forwards container loopback TCP ports to host-authorized /run/xsim/host-port-<P>.sock sockets."""
+
+    def __init__(self, listeners: list[tuple[socket.socket, Path]]) -> None:
+        self._listeners = listeners
+        self._stop = threading.Event()
+        self._sem = threading.Semaphore(MAX_HOST_PORT_CONNS)
+        self._selector = selectors.DefaultSelector()
+        for sock, target in listeners:
+            sock.setblocking(False)
+            self._selector.register(sock, selectors.EVENT_READ, data=target)
+        self._thread = threading.Thread(target=self._serve, name="xsim-host-ports", daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        try:
+            while not self._stop.is_set():
+                for key, _ in self._selector.select(timeout=0.2):
+                    if self._stop.is_set():
+                        break
+                    listener = key.fileobj
+                    assert isinstance(listener, socket.socket)
+                    target: Path = key.data
+                    try:
+                        client, _ = listener.accept()
+                    except OSError:
+                        continue
+                    if not self._sem.acquire(blocking=False):
+                        client.close()
+                        continue
+                    threading.Thread(
+                        target=self._relay,
+                        args=(client, target),
+                        daemon=True,
+                    ).start()
+        finally:
+            self._selector.close()
+
+    def _relay(self, client: socket.socket, target: Path) -> None:
+        upstream: socket.socket | None = None
+        try:
+            client.setblocking(True)
+            with contextlib.suppress(OSError):
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            upstream.connect(str(target))
+
+            def pipe(src: socket.socket, dst: socket.socket) -> None:
+                try:
+                    while True:
+                        chunk = src.recv(65536)
+                        if not chunk:
+                            break
+                        dst.sendall(chunk)
+                except OSError:
+                    pass
+                finally:
+                    with contextlib.suppress(OSError):
+                        dst.shutdown(socket.SHUT_WR)
+
+            t = threading.Thread(target=pipe, args=(client, upstream), daemon=True)
+            t.start()
+            pipe(upstream, client)
+            t.join(timeout=2.0)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                client.close()
+            if upstream is not None:
+                with contextlib.suppress(OSError):
+                    upstream.close()
+            self._sem.release()
+
+    def close(self) -> None:
+        self._stop.set()
+        for sock, _ in self._listeners:
+            with contextlib.suppress(OSError):
+                sock.close()
+        self._thread.join(timeout=1.0)
+
+
+def _bind_loopback_listeners(port: int, target: Path) -> list[tuple[socket.socket, Path]]:
+    bound: list[tuple[socket.socket, Path]] = []
+    for family, addr in ((socket.AF_INET, ("127.0.0.1", port)), (socket.AF_INET6, ("::1", port))):
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.bind(addr)
+            sock.listen(64)
+            bound.append((sock, target))
+        except OSError as exc:
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.close()
+            if family == socket.AF_INET:
+                print(
+                    f"[xsim-boot] warning: could not bind 127.0.0.1:{port} for allowed host port: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    return bound
+
+
+def start_host_port_bridges(socket_dir: Path, raw_ports: str) -> HostPortBridge | None:
+    ports = parse_allow_host_ports(raw_ports)
+    if not ports:
+        return None
+    listeners: list[tuple[socket.socket, Path]] = []
+    for port in ports:
+        target = socket_dir / f"host-port-{port}.sock"
+        deadline = time.monotonic() + 0.5
+        while not target.is_socket() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not target.is_socket():
+            print(
+                f"[xsim-boot] warning: missing host port bridge socket {target}",
+                file=sys.stderr,
+                flush=True,
+            )
+            continue
+        listeners.extend(_bind_loopback_listeners(port, target))
+    if not listeners:
+        return None
+    return HostPortBridge(listeners)
 
 
 # A bridge with this symbol turns accessibility on itself for the first snapshot.

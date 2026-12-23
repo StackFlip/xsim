@@ -24,6 +24,8 @@ pub mod encode;
 #[forbid(unsafe_code)]
 pub mod frame_store;
 #[forbid(unsafe_code)]
+pub mod host_ports;
+#[forbid(unsafe_code)]
 pub mod http;
 #[forbid(unsafe_code)]
 pub mod hub;

@@ -874,10 +874,7 @@ def stage_boot_configurations(
             if (runtime_root / "System/Library/LaunchDaemons" / f"{label}.plist").is_file():
                 stage_job(config_jobs, label, ondemand=True)
         sound_daemon = "com.apple.audio.systemsoundserver-simd"
-        if (
-            has_audio
-            and (runtime_root / "System/Library/LaunchDaemons" / f"{sound_daemon}.plist").is_file()
-        ):
+        if has_audio and (runtime_root / "System/Library/LaunchDaemons" / f"{sound_daemon}.plist").is_file():
             sound_extra = {**base_extra, "DYLD_INSERT_LIBRARIES": sim_inject}
             write_rewritten_job(config_jobs, sound_daemon, sound_extra, ondemand=True)
         # Warm Home may not retry for 30 s.
@@ -1252,6 +1249,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return accounts_updated
 
     mdns_proc: subprocess.Popen[bytes] | None = None
+    host_ports_bridge: _readiness.HostPortBridge | None = None
     with contextlib.ExitStack() as cleanup, concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
 
         def start_mdns() -> subprocess.Popen[bytes] | None:
@@ -1259,6 +1257,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             cleanup.callback(_stop_mdns, proc)
             return proc
 
+        host_ports_bridge = _readiness.start_host_port_bridges(socket_dir, os.environ.get("XSIM_ALLOW_HOST_PORTS", ""))
+        if host_ports_bridge is not None:
+            cleanup.callback(host_ports_bridge.close)
         mdns_fut = pool.submit(start_mdns)
         data_fut = pool.submit(ensure_device_data, data_dir)
         migration_plist = data_dir / "Library/Preferences/com.apple.migration.plist"
@@ -1467,6 +1468,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     finally:
         pace_marker.unlink(missing_ok=True)
+        if host_ports_bridge is not None:
+            host_ports_bridge.close()
         _stop_mdns(mdns_proc)
         _sync_dserver_log(prefix, session_dir)
 
