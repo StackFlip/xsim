@@ -438,7 +438,7 @@ mod tests {
                     .any(|arg| arg == "/tmp/prefix:/var/lib/xsim/session:rw")
             );
             assert!(!argv.iter().any(|arg| arg == "--privileged"
-                || arg == "--userns=keep-id"
+                || arg.starts_with("--userns")
                 || arg.contains("/dev/dri")
                 || arg.contains("nvidia")));
 

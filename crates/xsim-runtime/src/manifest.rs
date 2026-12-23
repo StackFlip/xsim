@@ -507,6 +507,15 @@ impl ContainerUidGid {
         }
     }
 
+    /// Maps the host user to this identity, so that `bootstrap-numeric-exec` sees the `1000:1000`
+    /// it accepts whatever ID the host user has.
+    fn keep_id_argument(self) -> String {
+        if self.uid == 0 {
+            return "--userns=keep-id".to_owned();
+        }
+        format!("--userns=keep-id:uid={},gid={}", self.uid, self.gid)
+    }
+
     fn validate(self) -> Result<(), String> {
         if self.uid == 0 || self.gid == 0 {
             return Err(format!(
@@ -599,12 +608,16 @@ pub struct ContainerIsolationProfile {
 }
 
 impl ContainerIsolationProfile {
-    /// Construct ADR-0002-aligned defaults for `Podman` (`--userns=keep-id` + non-root host UID/GID
-    /// so guest apps run unprivileged and files stay owned by the host user) or `Docker`
+    /// Construct ADR-0002-aligned defaults for `Podman` (`1000:1000`, mapped to the host user
+    /// so guest apps run unprivileged and files stay owned by that user) or `Docker`
     /// (non-root host UID and an authorized host group), isolated from host loopback by default.
     #[must_use]
     pub fn for_engine(engine: ContainerEngine) -> Self {
-        Self::for_engine_with_uid(engine, ContainerUidGid::from_host_non_root())
+        let identity = match engine {
+            ContainerEngine::Podman => ContainerUidGid::default(),
+            ContainerEngine::Docker => ContainerUidGid::from_host_non_root(),
+        };
+        Self::for_engine_with_uid(engine, identity)
     }
 
     /// Construct ADR-0002-aligned defaults for `engine` using explicit `identity`.
@@ -677,7 +690,7 @@ impl ContainerIsolationProfile {
             | ContainerNetworkMode::EngineDefault => {}
         }
         if engine == ContainerEngine::Podman && self.userns == PodmanUsernsMode::KeepId {
-            argv.push("--userns=keep-id".to_owned());
+            argv.push(self.identity.keep_id_argument());
         }
         argv.push("--user".to_owned());
         argv.push(format!("{}:{}", self.identity.uid, self.identity.gid));
@@ -2382,11 +2395,14 @@ mod tests {
         };
         assert_eq!(dprog, "docker");
         assert!(docker_argv.contains(&"/tmp/sock:/run/xsim:rw".to_owned()));
-        assert!(podman_argv.contains(&"--userns=keep-id".to_owned()));
-        assert!(!docker_argv.contains(&"--userns=keep-id".to_owned()));
-        let expected_id = ContainerUidGid::from_host_non_root();
-        let expected_user = format!("{}:{}", expected_id.uid, expected_id.gid);
-        for argv in [&podman_argv, &docker_argv] {
+        assert!(podman_argv.contains(&"--userns=keep-id:uid=1000,gid=1000".to_owned()));
+        assert!(!docker_argv.iter().any(|arg| arg.starts_with("--userns")));
+        let host = ContainerUidGid::from_host_non_root();
+        let host_user = format!("{}:{}", host.uid, host.gid);
+        for (argv, expected_user) in [
+            (&podman_argv, "1000:1000".to_owned()),
+            (&docker_argv, host_user),
+        ] {
             assert!(
                 argv.windows(2)
                     .any(|w| w == ["--user", expected_user.as_str()])

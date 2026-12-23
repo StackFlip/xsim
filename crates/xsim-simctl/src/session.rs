@@ -6271,7 +6271,7 @@ esac
             argv.windows(2)
                 .any(|w| w == ["--security-opt", expected_opt.as_str()])
         );
-        assert!(argv.contains(&"--userns=keep-id".to_owned()));
+        assert!(argv.contains(&"--userns=keep-id:uid=1000,gid=1000".to_owned()));
         assert!(argv.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
         assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_CHROOT"]));
         assert!(!argv.iter().any(|a| a.contains("unconfined")));
