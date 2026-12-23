@@ -525,8 +525,10 @@ fn offline_device(fixture: &Fixture, cpu: u32) -> (SimctlContext, String) {
     };
     let runtime = paths.runtimes_dir.join("RuntimeRoot");
     fs::create_dir_all(runtime.join("sbin")).unwrap();
-    fs::write(runtime.join("sbin/launchd_sim"), macho(cpu, 7, false)).unwrap();
+    // Apple's runtime binaries hold both architectures, so only the manifest says which one runs.
+    fs::write(runtime.join("sbin/launchd_sim"), [0xca, 0xfe, 0xba, 0xbe]).unwrap();
     let manifest = json!({
+        "simulator_arch": if cpu == ARM { "arm64" } else { "x86_64" },
         "schema":"xsim-prepared-runtime-v1","engine":"podman","image":"fixture",
         "runtime_root": runtime, "runtime_version":"26.5","runtime_build":"23F77",
         "coresim":{"coresim_root":runtime,"device_type_name":"iPhone 17e"},

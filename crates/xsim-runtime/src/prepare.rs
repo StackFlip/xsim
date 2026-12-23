@@ -988,15 +988,23 @@ fn resolve_catalog_preflight(
     }
 }
 
+/// Main file of a simulator dyld shared cache, per simulator architecture.
+const SIM_CACHE_FILES: [&str; 2] = [
+    "dyld_sim_shared_cache_x86_64",
+    "dyld_sim_shared_cache_arm64",
+];
+
 fn resolve_dyld_cache_preflight(
     dyld_cache_dir: Option<&Path>,
     issues: &mut Vec<String>,
 ) -> Option<PathBuf> {
     let dir = dyld_cache_dir?;
-    if !dir.is_dir() || !dir.join("dyld_sim_shared_cache_x86_64").is_file() {
+    // The preparation tool, which knows the image, refuses a cache of the other architecture.
+    if !SIM_CACHE_FILES.iter().any(|name| dir.join(name).is_file()) {
         issues.push(format!(
-            "invalid `--dyld-cache-dir` ({}): missing `dyld_sim_shared_cache_x86_64`",
-            dir.display()
+            "invalid `--dyld-cache-dir` ({}): missing `{}`",
+            dir.display(),
+            SIM_CACHE_FILES.join("` or `")
         ));
         return None;
     }
@@ -1505,6 +1513,31 @@ pub(crate) mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn dyld_cache_preflight_accepts_each_simulator_architecture() {
+        let dir = fresh_dir("dyld");
+        for name in [
+            "dyld_sim_shared_cache_x86_64",
+            "dyld_sim_shared_cache_arm64",
+        ] {
+            let mut issues = Vec::new();
+            assert_eq!(resolve_dyld_cache_preflight(Some(&dir), &mut issues), None);
+            assert_eq!(issues.len(), 1);
+            assert!(issues[0].contains("dyld_sim_shared_cache_x86_64"));
+            assert!(issues[0].contains("dyld_sim_shared_cache_arm64"));
+            fs::write(dir.join(name), b"cache").unwrap();
+            issues.clear();
+            let found = resolve_dyld_cache_preflight(Some(&dir), &mut issues);
+            assert_eq!(found.as_deref(), Some(dir.as_path()), "{name}");
+            assert_eq!(issues, Vec::<String>::new());
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        let mut issues = Vec::new();
+        assert_eq!(resolve_dyld_cache_preflight(None, &mut issues), None);
+        assert_eq!(issues, Vec::<String>::new());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     pub(crate) fn seed_coresim(dir: &Path) {

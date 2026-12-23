@@ -11,6 +11,8 @@ use plist::Value;
 use sha2::{Digest, Sha256};
 use xsim_runtime::DiscoveredRuntime;
 pub use xsim_runtime::guest_abi::AbiGuestArch as TargetArch;
+use xsim_runtime::guest_abi::AbiHostArch;
+use xsim_runtime::host_check::current_host_arch;
 
 const MH_MAGIC_64: u32 = 0xfeed_facf;
 const FAT_MAGIC: u32 = 0xcafe_babe;
@@ -50,38 +52,16 @@ fn cpu_name(cpu: u32) -> String {
     }
 }
 
-/// The manifest records cache and runtime paths, without a dedicated CPU field.
+/// Architecture app code needs: that of the prepared runtime, or the host's when there is none.
 #[must_use]
 pub fn target_arch(runtime: Option<&DiscoveredRuntime>) -> TargetArch {
-    if let Some(rt) = runtime {
-        if let Some(cache) = &rt.manifest.dyld_cache {
-            match (
-                cache.path.join("dyld_sim_shared_cache_x86_64").is_file(),
-                cache.path.join("dyld_sim_shared_cache_arm64").is_file(),
-            ) {
-                (true, false) => return TargetArch::X86_64,
-                (false, true) => return TargetArch::Arm64,
-                _ => {}
-            }
-        }
-        let mut header = [0; 8];
-        if File::open(rt.manifest.runtime_root.join("sbin/launchd_sim"))
-            .and_then(|mut file| file.read_exact(&mut header))
-            .is_ok()
-            && le32(&header, 0).ok() == Some(MH_MAGIC_64)
-        {
-            match le32(&header, 4) {
-                Ok(CPU_X86_64) => return TargetArch::X86_64,
-                Ok(CPU_ARM64) => return TargetArch::Arm64,
-                _ => {}
-            }
-        }
-    }
-    if cfg!(target_arch = "aarch64") {
-        TargetArch::Arm64
-    } else {
-        TargetArch::X86_64
-    }
+    runtime.map_or_else(
+        || match current_host_arch() {
+            AbiHostArch::Aarch64 => TargetArch::Arm64,
+            AbiHostArch::X86_64 => TargetArch::X86_64,
+        },
+        |found| found.manifest.simulator_arch,
+    )
 }
 
 const INSTALL_PREFIX: &str = "xsim-install-";
