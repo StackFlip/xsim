@@ -8,6 +8,19 @@
 #include "xpc_abi.h"
 #include "metal_host_compat.h"
 
+#if defined(__aarch64__)
+#define APPLE_CPU_TYPE 0x0100000cu
+#elif defined(__x86_64__)
+#define APPLE_CPU_TYPE 0x01000007u
+#else
+#error "Unsupported simulator architecture"
+#endif
+/* Return addresses of the bootstrap and libxpc calls in Apple's MTLSimDriver. */
+#if defined(__aarch64__)
+enum { LOOKUP_RETURN = 0x2f84, CREATE_RETURN = 0x3020, ENABLE_RETURN = 0x303c };
+#else
+enum { LOOKUP_RETURN = 0x31b7, CREATE_RETURN = 0x325e, ENABLE_RETURN = 0x3278 };
+#endif
 struct DlInfo { const char *path; void *base; const char *symbol; void *address; };
 extern int dladdr(const void *, struct DlInfo *), printf(const char *, ...), fflush(void *);
 extern void *dlsym(void *, const char *);
@@ -133,14 +146,12 @@ void xsim_metal_host_clear_parent_port(void)
     if (parent) mach_port_deallocate(mach_task_self_, parent);
 }
 
-#if defined(__x86_64__)
 static int matches(const unsigned char *a, const unsigned char *b, size_t length)
 {
     for (size_t i = 0; i < length; ++i)
         if (a[i] != b[i]) return 0;
     return 1;
 }
-#endif
 
 static int flag_enabled(const char *name)
 {
@@ -191,7 +202,6 @@ static int matches_metal_service(const char *name)
     return name[i] == 0 || (name[i] == '.' && name[i + 1] != 0);
 }
 
-#if defined(__x86_64__)
 static int segname_equals(const unsigned char *seg, const char *expected)
 {
     size_t i = 0;
@@ -205,7 +215,7 @@ static int image_uuid(const unsigned char *base, const unsigned char *uuid, size
 {
     if (!base) return 0;
     const uint32_t *header = (const void *)base;
-    if (header[0] != 0xfeedfacfu || header[1] != 0x01000007u || header[4] > 256 || header[5] > 65536) return 0;
+    if (header[0] != 0xfeedfacfu || header[1] != APPLE_CPU_TYPE || header[4] > 256 || header[5] > 65536) return 0;
     size_t cursor = 32, end = cursor + header[5];
     int found_uuid = 0, have_text = 0;
     uint64_t text_vmaddr = 0;
@@ -239,46 +249,55 @@ static int image_uuid(const unsigned char *base, const unsigned char *uuid, size
     }
     return 0;
 }
-#endif
 
 int xsim_metal_host_check_xpc_image(const void *base)
 {
-#if defined(__x86_64__)
+#if defined(__aarch64__)
+    static const unsigned char uuid[] = {0xff,0x60,0x3b,0x08,0x46,0x1e,0x35,0xc4,0x82,0xe6,0x3a,0xd8,0xe5,0xd1,0x28,0x48};
+    static const unsigned char getter[] = {0x00,0xc0,0x40,0xb9,0xc0,0x03,0x5f,0xd6};
+    static const unsigned char setter[] = {0x48,0x00,0x80,0x52,0x68,0xc2,0x00,0xb9};
+    enum { GETTER = 0xcd24, SETTER = 0x10028, MAGIC = 0x387c0 };
+#else
     static const unsigned char uuid[] = {0x5c,0x74,0xd9,0x4f,0xa6,0x5c,0x39,0xd3,0x82,0x3c,0x1f,0x19,0xb9,0x94,0xdb,0x3d};
     static const unsigned char getter[] = {0x8b,0x87,0xc0,0,0,0,0xc3};
     static const unsigned char setter[] = {0xc7,0x83,0xc0,0,0,0,2,0,0,0};
+    enum { GETTER = 0xb541, SETTER = 0xe45e, MAGIC = 0x36ca0 };
+#endif
     static const unsigned char magic[] = {0x43,0x50,0x58,0x40,0x3f,0x63,0x70,0x78,0x21,0x43,0x50,0x58};
     const unsigned char *image = base;
-    if (!image_uuid(image, uuid, 0xb541, sizeof(getter)) ||
-        !image_uuid(image, uuid, 0xe45e, sizeof(setter)) ||
-        !image_uuid(image, uuid, 0x36ca0, sizeof(magic))) return -1;
-    return matches(image + 0xb541, getter, sizeof(getter)) &&
-           matches(image + 0xe45e, setter, sizeof(setter)) &&
-           matches(image + 0x36ca0, magic, sizeof(magic)) ? 0 : -1;
-#else
-    (void)base;
-    return -1;
-#endif
+    if (!image_uuid(image, uuid, GETTER, sizeof(getter)) ||
+        !image_uuid(image, uuid, SETTER, sizeof(setter)) ||
+        !image_uuid(image, uuid, MAGIC, sizeof(magic))) return -1;
+    return matches(image + GETTER, getter, sizeof(getter)) &&
+           matches(image + SETTER, setter, sizeof(setter)) &&
+           matches(image + MAGIC, magic, sizeof(magic)) ? 0 : -1;
 }
 
 int xsim_metal_host_check_driver_image(const void *base)
 {
-#if defined(__x86_64__)
+#if defined(__aarch64__)
+    static const unsigned char uuid[] = {0x83,0x39,0xca,0x77,0x39,0x86,0x35,0x88,0x9d,0xf9,0x8b,0x8d,0x51,0x1a,0xe6,0x08};
+    static const unsigned char lookup_call[] = {0xdd,0x5f,0x00,0x94};
+    static const unsigned char create_call[] = {0x7f,0x60,0x00,0x94};
+    static const unsigned char enable_call[] = {0x7b,0x60,0x00,0x94};
+#else
     static const unsigned char uuid[] = {0x1b,0x77,0xa2,0x23,0xcc,0x08,0x3c,0x90,0xac,0xf2,0x40,0x1d,0xf0,0xd4,0xb1,0x4a};
     static const unsigned char lookup_call[] = {0xe8,0x59,0x0c,0x02,0x00};
     static const unsigned char create_call[] = {0xe8,0xe4,0x0c,0x02,0x00};
     static const unsigned char enable_call[] = {0xe8,0xd0,0x0c,0x02,0x00};
-    const unsigned char *image = base;
-    if (!image_uuid(image, uuid, 0x31b2, sizeof(lookup_call)) ||
-        !image_uuid(image, uuid, 0x3259, sizeof(create_call)) ||
-        !image_uuid(image, uuid, 0x3273, sizeof(enable_call))) return -1;
-    return matches(image + 0x31b2, lookup_call, sizeof(lookup_call)) &&
-           matches(image + 0x3259, create_call, sizeof(create_call)) &&
-           matches(image + 0x3273, enable_call, sizeof(enable_call)) ? 0 : -1;
-#else
-    (void)base;
-    return -1;
 #endif
+    enum {
+        LOOKUP = LOOKUP_RETURN - sizeof(lookup_call),
+        CREATE = CREATE_RETURN - sizeof(create_call),
+        ENABLE = ENABLE_RETURN - sizeof(enable_call),
+    };
+    const unsigned char *image = base;
+    if (!image_uuid(image, uuid, LOOKUP, sizeof(lookup_call)) ||
+        !image_uuid(image, uuid, CREATE, sizeof(create_call)) ||
+        !image_uuid(image, uuid, ENABLE, sizeof(enable_call))) return -1;
+    return matches(image + LOOKUP, lookup_call, sizeof(lookup_call)) &&
+           matches(image + CREATE, create_call, sizeof(create_call)) &&
+           matches(image + ENABLE, enable_call, sizeof(enable_call)) ? 0 : -1;
 }
 
 static int driver_caller(void *caller, size_t expected_return_offset)
@@ -461,7 +480,7 @@ static int xsim_metal_should_intercept_lookup(const char *name, void *caller)
     return matches_metal_service(name) &&
            flag_enabled("XSIM_METAL_HOST_BRIDGE") &&
            target_prog_matches() &&
-           driver_caller(caller, 0x31b7);
+           driver_caller(caller, LOOKUP_RETURN);
 }
 
 static int xsim_metal_should_intercept_create(const char *name, uint64_t flags, void *caller)
@@ -470,7 +489,7 @@ static int xsim_metal_should_intercept_create(const char *name, uint64_t flags, 
            matches_metal_service(name) &&
            flag_enabled("XSIM_METAL_HOST_BRIDGE") &&
            target_prog_matches() &&
-           driver_caller(caller, 0x325e);
+           driver_caller(caller, CREATE_RETURN);
 }
 
 static int xsim_metal_should_intercept_enable(xpc_connection_t connection, void *caller)
@@ -478,7 +497,7 @@ static int xsim_metal_should_intercept_enable(xpc_connection_t connection, void 
     return is_tracked_connection(connection) &&
            flag_enabled("XSIM_METAL_HOST_BRIDGE") &&
            target_prog_matches() &&
-           driver_caller(caller, 0x3278);
+           driver_caller(caller, ENABLE_RETURN);
 }
 
 static int xsim_metal_bridged_lookup(uint32_t bootstrap, const char *name, uint32_t *port)

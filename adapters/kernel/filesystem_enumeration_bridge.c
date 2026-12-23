@@ -123,7 +123,11 @@ extern long xsim_sys_getattrlistbulk(int, const struct xsim_attrs *, void *, siz
 extern long __linux_syscall(long, long, long, long, long, long, long);
 extern int *__error(void);
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+/* arm64 has only the 64-bit inode ABI, so Darwin has no $INODE64 names there. */
+extern int xsim_orig_statfs64(const char *, void *) __asm__("_statfs64");
+extern int xsim_orig_fstatfs64(int, void *) __asm__("_fstatfs64");
+#elif defined(__APPLE__)
 extern int xsim_orig_statfs64(const char *, void *) __asm__("_statfs$INODE64");
 extern int xsim_orig_fstatfs64(int, void *) __asm__("_fstatfs$INODE64");
 #else

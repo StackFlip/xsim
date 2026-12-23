@@ -9,10 +9,20 @@ extern int *__error(void);
 extern char *getenv(const char *);
 extern void *dlopen(const char *, int), *dlsym(void *, const char *);
 extern int dlclose(void *);
+/* The UUID and export offsets identify the exact liblaunch_sim slice whose
+ * private calls this program makes. Another build of it is refused. */
 #if defined(__aarch64__) || defined(__arm64__)
 #define XSIM_SPAWN_CPUTYPE 0x0100000c
-#else
+#define XSIM_LIBLAUNCH_UUID "bba9357d799937cc84cf7d6f302848b9"
+#define XSIM_LIBLAUNCH_SPAWN_OFFSET 0xeac
+#define XSIM_LIBLAUNCH_WAIT_OFFSET 0x11cc
+#elif defined(__x86_64__)
 #define XSIM_SPAWN_CPUTYPE 0x1000007
+#define XSIM_LIBLAUNCH_UUID "fe19548732943c048c3286d3b8ea3735"
+#define XSIM_LIBLAUNCH_SPAWN_OFFSET 0xdc5
+#define XSIM_LIBLAUNCH_WAIT_OFFSET 0x1148
+#else
+#error "Unsupported simulator architecture"
 #endif
 
 extern unsigned alarm(unsigned);
@@ -78,15 +88,10 @@ int main(int argc, char **argv)
                  int, int, int, int, uint64_t, int *) = client ? dlsym(client, "launch_sim_spawn") : 0;
     int (*wait)(const char *, int, int *) = client ? dlsym(client, "launch_sim_waitpid") : 0;
     struct xsim_dl_info image = {0};
-#if defined(__x86_64__)
     if (!spawn || !wait || !dladdr(spawn, &image) ||
-        !xsim_apple_image_uuid(spawn, "fe19548732943c048c3286d3b8ea3735") ||
-        (uintptr_t)spawn - (uintptr_t)image.base != 0xdc5 ||
-        (uintptr_t)wait - (uintptr_t)image.base != 0x1148) return 78;
-#else
-    (void)spawn; (void)wait; (void)image;
-    return 78;
-#endif
+        !xsim_apple_image_uuid(spawn, XSIM_LIBLAUNCH_UUID) ||
+        (uintptr_t)spawn - (uintptr_t)image.base != XSIM_LIBLAUNCH_SPAWN_OFFSET ||
+        (uintptr_t)wait - (uintptr_t)image.base != XSIM_LIBLAUNCH_WAIT_OFFSET) return 78;
     if (xsim_prelookup_gate(argc, argv)) return 78;
     const char *default_stdio = getenv("XSIM_BOOTSTRAP_SPAWN_DEFAULT_STDIO");
     int use_default_stdio = default_stdio && !strcmp(default_stdio, "1");

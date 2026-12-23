@@ -50,7 +50,7 @@ sha256 = "b11d515315f750ecb3e84b24fd18f4606f0ae4c3b424daeb7646ecfb24db4b3d"
 [[files]]
 path = "display/ca_software_compat.c"
 group = "display"
-sha256 = "d4b52d3f916316e16d6af603d139e96a0e5d236d097bcb2f974a2a8a3edea1a6"
+sha256 = "330ad5092fa7aece1b71cd673dbb5dbdc71db7d1695ac18d2fb4bdf3cfbd5635"
 
 [[files]]
 path = "display/frame_sha256.h"
@@ -60,7 +60,7 @@ sha256 = "8be358293e559912c65f12eacc3692b32661ed1df02aafa753aa7af126cc7294"
 [[files]]
 path = "display/hid_host_compat.c"
 group = "display"
-sha256 = "0206650ae564e67e0e138f308bff3cd649f8dcde490bbef6ea7a19b3b64c7cf7"
+sha256 = "d6059435a6ee94236a10347e5ccc8e7a371e0bef4552918d4c73293213e4a926"
 
 [[files]]
 path = "display/hid_host_compat.h"
@@ -110,7 +110,7 @@ sha256 = "7fc3b702a4e187d742d1aee42fae1ae75bbe170473b0b866a1932df51b1af800"
 [[files]]
 path = "display/iosurface_host_compat.c"
 group = "display"
-sha256 = "187853a66d12ba7e6f0e4832a472417ed3a0b7f7a2ba859466b5a5db36382189"
+sha256 = "63a9539a222e812da72ebe9e1fd750c98c87a66f8f74b737f35bc17545dc5af8"
 
 [[files]]
 path = "display/iosurface_host_compat.h"
@@ -140,7 +140,7 @@ sha256 = "60bb9006317703b995eeec11f3aa4ee87561489ad182e55ab0953089bec2df49"
 [[files]]
 path = "display/metal_host_compat.c"
 group = "display"
-sha256 = "5fb24748e675b28f682785cd33ba6aae7adacc8d82ab3743027f53de08d05537"
+sha256 = "bb5fe6f6a3de071172e3f9f6a2763e37532390b2df5c2787ed7a7bcf2ff73ea0"
 
 [[files]]
 path = "display/metal_host_compat.h"
@@ -170,7 +170,7 @@ sha256 = "99e0f07d672b2cf7ff27067eaf3c709ed5843598babdc1b10290ee857660f5ed"
 [[files]]
 path = "display/runtime_host_init.c"
 group = "display"
-sha256 = "bb3ff19a6660a314daeec6d663001c8910bb5c18f45395142a6a38ff8b63d6cf"
+sha256 = "fd11ccfb35c35419dfed291eb22505265534c0548e6fc52cd40143f960649363"
 
 [[files]]
 path = "display/sfb_boot_pace.h"
@@ -235,7 +235,7 @@ sha256 = "dc4eebaf9090ef2842aaf09572c4fb10c0d2ec0ebdde3c2a0b140cc8fe7a2bbb"
 [[files]]
 path = "kernel/bootstrap_runtime_launch.c"
 group = "kernel"
-sha256 = "f50fc5e71d4cb65db8854c3633f22410e9b1ced73ccd571f46f71dd004847341"
+sha256 = "90c45b7c4dea03de93a1b0936bb70eae384edaf616523adefb4c6671d53b0a77"
 
 [[files]]
 path = "kernel/bootstrap_runtime_launch_gate.h"
@@ -255,7 +255,7 @@ sha256 = "14115a3cfac9410107b38e69aeed0638b20a5817fcab445bcf6a19cc63395a93"
 [[files]]
 path = "kernel/bootstrap_spawn_interpose.c"
 group = "kernel"
-sha256 = "89f35c66e801dc0dec7ade38f213f499786a90377f3e939ebd2d87373945e127"
+sha256 = "925d63e6bd08216bd33a19e92080f7ed0eee4f73ded90a2e2f686feeb2f6909f"
 
 [[files]]
 path = "kernel/bootstrap_trace.c"
@@ -275,7 +275,7 @@ sha256 = "b07f579374f00bf7f7bdeb0109db4817c8b35a616792cd00a24ffcd78648d8f9"
 [[files]]
 path = "kernel/filesystem_enumeration_bridge.c"
 group = "kernel"
-sha256 = "c62bbb597d24df98e42a0abcd33edb64fcc4343c35e5736685e645f3dae84776"
+sha256 = "be5f17eef223b843f639bf96b749b8d262cf9268be338052b27a1bf207b1dc10"
 
 [[files]]
 path = "kernel/filesystem_private_dispatch.h"

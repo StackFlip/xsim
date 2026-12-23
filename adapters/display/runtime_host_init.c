@@ -22,6 +22,54 @@ static void (*clear_surface)(void), (*clear_hid)(void), (*clear_metal)(void), (*
 int xsim_runtime_host_status(void) { return ready ? 7 : 0; }
 int xsim_runtime_host_result(void) { return last_result; }
 
+/* The arm64 and x86_64 slices of the same Apple libraries, by UUID and offset. */
+#if defined(__aarch64__)
+#define XPC_UUID "ff603b08461e35c482e63ad8e5d12848"
+#define SFB_UUID "87dccce5fd793976919452f6c46a74d1"
+enum { XPC_LOOKUP = 0x1894c, XPC_LOOKUP_BYTES = 32, SFB_SET_PORT = 0x97a0, SFB_GET_PORT = 0x9838 };
+#else
+#define XPC_UUID "5c74d94fa65c39d3823c1f19b994db3d"
+#define SFB_UUID "2558e10ed0373bedabcdf81a7285e6c9"
+enum { XPC_LOOKUP = 0x161ca, XPC_LOOKUP_BYTES = 32, SFB_SET_PORT = 0x9533, SFB_GET_PORT = 0x95a0 };
+#endif
+
+/* Read the stack-guard pointer address that the checked preamble of Apple's
+ * bootstrap_look_up loads, or 0 when the code is not that preamble. */
+#if defined(__aarch64__)
+static uint64_t lookup_guard_address(const unsigned char *lookup, uint64_t address)
+{
+    uint32_t code[8];
+    for (unsigned i = 0; i < 8; ++i)
+        code[i] = (uint32_t)lookup[i * 4] | (uint32_t)lookup[i * 4 + 1] << 8 |
+                  (uint32_t)lookup[i * 4 + 2] << 16 | (uint32_t)lookup[i * 4 + 3] << 24;
+    /* sub sp; stp x29, x30; add x29; adrp x8; ldr x8, [x8, #n]; ldr x8, [x8]; stur x8; stp xzr, xzr */
+    if (code[0] != 0xd100c3ffu || code[1] != 0xa9027bfdu || code[2] != 0x910083fdu ||
+        (code[3] & 0x9f00001fu) != 0x90000008u || (code[4] & 0xffc003ffu) != 0xf9400108u ||
+        code[5] != 0xf9400108u || code[6] != 0xf81f83a8u || code[7] != 0xa900ffffu) return 0;
+    uint64_t pages = (uint64_t)(code[3] >> 29 & 3u) | (uint64_t)(code[3] >> 5 & 0x7ffffu) << 2;
+    if (pages & 0x100000u) pages |= ~(uint64_t)0x1fffff; /* Sign-extend the 21-bit page count. */
+    return ((address + 12u) & ~(uint64_t)0xfff) + (pages << 12) + (code[4] >> 10 & 0xfffu) * 8u;
+}
+#else
+static uint64_t lookup_guard_address(const unsigned char *lookup, uint64_t address)
+{
+    static const unsigned char prefix[11] = {
+        0x55,0x48,0x89,0xe5,0x48,0x83,0xec,0x20,0x48,0x8b,0x05
+    };
+    static const unsigned char suffix[17] = {
+        0x48,0x8b,0x00,0x48,0x89,0x45,0xf8,0x0f,0x57,0xc0,0x4c,0x8d,0x45,0xe0,0x41,0x0f,0x29
+    };
+    for (unsigned i = 0; i < sizeof(prefix); ++i)
+        if (lookup[i] != prefix[i]) return 0;
+    for (unsigned i = 0; i < sizeof(suffix); ++i)
+        if (lookup[15u + i] != suffix[i]) return 0;
+    uint32_t displacement = (uint32_t)lookup[11] | ((uint32_t)lookup[12] << 8) |
+                            ((uint32_t)lookup[13] << 16) | ((uint32_t)lookup[14] << 24);
+    int64_t target = (int64_t)(address + 15u) + (int32_t)displacement;
+    return target < 0 ? 0 : (uint64_t)target;
+}
+#endif
+
 static int equal(const char *a, const char *b)
 {
     if (!a || !b) return 0;
@@ -29,7 +77,6 @@ static int equal(const char *a, const char *b)
     return *a == *b;
 }
 
-#if defined(__x86_64__)
 static int segname_equals(const unsigned char *seg, const char *expected)
 {
     size_t i = 0;
@@ -38,7 +85,14 @@ static int segname_equals(const unsigned char *seg, const char *expected)
     }
     return expected[i] == 0 && (i == 16 || seg[i] == 0);
 }
-#endif
+
+static int uuid_equals(const unsigned char *uuid, const char *expected)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (unsigned i = 0; i < 16; ++i)
+        if (expected[i * 2] != hex[uuid[i] >> 4] || expected[i * 2 + 1] != hex[uuid[i] & 15]) return 0;
+    return 1;
+}
 
 /* Verify Apple's original libxpc.dylib UUID and bootstrap_look_up preamble
  * across both standalone (__TEXT.vmaddr=0) and dyld_sim shared-cache
@@ -46,17 +100,12 @@ static int segname_equals(const unsigned char *seg, const char *expected)
 int xsim_runtime_host_check_xpc_lookup_gate(const void *base, const unsigned char **lookup_out)
 {
     if (lookup_out) *lookup_out = 0;
-#if defined(__x86_64__)
     if (!base) return -1;
     const uint32_t *header = base;
-    if (header[0] != 0xfeedfacfu || header[1] != 0x01000007u ||
+    if (header[0] != 0xfeedfacfu || header[1] != XSIM_APPLE_IMAGE_CPUTYPE ||
         header[4] > 256 || header[5] > 1048576) return -1;
     const unsigned char *image = base;
     size_t cursor = 32, end = cursor + header[5];
-    static const unsigned char expected_uuid[16] = {
-        0x5c,0x74,0xd9,0x4f,0xa6,0x5c,0x39,0xd3,
-        0x82,0x3c,0x1f,0x19,0xb9,0x94,0xdb,0x3d
-    };
     int found_uuid = 0, have_text = 0, have_data_const = 0;
     uint64_t text_vmaddr = 0, text_vmsize = 0, dc_vmaddr = 0, dc_vmsize = 0;
     uint32_t text_prot = 0;
@@ -65,9 +114,7 @@ int xsim_runtime_host_check_xpc_lookup_gate(const void *base, const unsigned cha
         const uint32_t *command = (const void *)(image + cursor);
         if (command[1] < 8 || cursor + command[1] > end) return -1;
         if (command[0] == 0x1bu && command[1] == 24) {
-            found_uuid = 1;
-            for (unsigned j = 0; j < 16; ++j)
-                if (image[cursor + 8 + j] != expected_uuid[j]) found_uuid = 0;
+            found_uuid = uuid_equals(image + cursor + 8, XPC_UUID);
         } else if (command[0] == 0x19u && command[1] >= 72) {
             const uint64_t *segment = (const void *)(image + cursor + 24);
             uint32_t initprot = *(const uint32_t *)(image + cursor + 60);
@@ -85,35 +132,14 @@ int xsim_runtime_host_check_xpc_lookup_gate(const void *base, const unsigned cha
         cursor += command[1];
     }
     if (!found_uuid || !have_text || !have_data_const) return -1;
-    if (!(text_prot & 4u) || text_vmsize < 0x161caULL + 32ULL) return -1;
+    if (!(text_prot & 4u) || text_vmsize < (uint64_t)XPC_LOOKUP + XPC_LOOKUP_BYTES) return -1;
 
-    static const unsigned char prefix[11] = {
-        0x55,0x48,0x89,0xe5,0x48,0x83,0xec,0x20,0x48,0x8b,0x05
-    };
-    static const unsigned char suffix[17] = {
-        0x48,0x8b,0x00,0x48,0x89,0x45,0xf8,0x0f,0x57,0xc0,0x4c,0x8d,0x45,0xe0,0x41,0x0f,0x29
-    };
-    const unsigned char *lookup = image + 0x161ca;
-    for (unsigned i = 0; i < sizeof(prefix); ++i)
-        if (lookup[i] != prefix[i]) return -1;
-    for (unsigned i = 0; i < sizeof(suffix); ++i)
-        if (lookup[15u + i] != suffix[i]) return -1;
-
-    uint32_t disp_u = (uint32_t)lookup[11] | ((uint32_t)lookup[12] << 8) |
-                      ((uint32_t)lookup[13] << 16) | ((uint32_t)lookup[14] << 24);
-    int32_t disp32 = (int32_t)disp_u;
-    uint64_t next_rip = text_vmaddr + 0x161caULL + 15ULL;
-    int64_t target_signed = (int64_t)next_rip + (int64_t)disp32;
-    if (target_signed < 0) return -1;
-    uint64_t target = (uint64_t)target_signed;
+    const unsigned char *lookup = image + XPC_LOOKUP;
+    uint64_t target = lookup_guard_address(lookup, text_vmaddr + XPC_LOOKUP);
     if (target < dc_vmaddr || dc_vmsize < 8 || target - dc_vmaddr > dc_vmsize - 8) return -1;
 
     if (lookup_out) *lookup_out = lookup;
     return 0;
-#else
-    (void)base;
-    return -1;
-#endif
 }
 
 int xsim_runtime_host_initialize(void)
@@ -141,7 +167,7 @@ int xsim_runtime_host_initialize(void)
     struct xsim_dl_info info = {0};
     const unsigned char *lookup = 0;
     if (!dictionary_type || !dladdr(dictionary_type, &info) ||
-        !xsim_apple_image_uuid(dictionary_type, "5c74d94fa65c39d3823c1f19b994db3d") ||
+        !xsim_apple_image_uuid(dictionary_type, XPC_UUID) ||
         xsim_runtime_host_check_xpc_lookup_gate(info.base, &lookup)) { result = 45; goto done; }
     /* An inserted HID adapter interposes bootstrap_look_up. Read the original
      * export from this UUID-checked image so the canonical child lookup always
@@ -155,7 +181,7 @@ int xsim_runtime_host_initialize(void)
     if (result || !child) { if (!result) result = 15; goto done; }
     phase = "original_parent_endpoint_lookup";
     result = xsim_retry_lookup(original_lookup, child, "com.apple.CoreSimulator.host.bootstrap_port", &parent, 25000000U);
-    printf("Runtime host initializer original endpoint lookup: pid=%d uid=%u euid=%u child=%u result=%d parent=%u UUID=5c74d94fa65c39d3823c1f19b994db3d\n",
+    printf("Runtime host initializer original endpoint lookup: pid=%d uid=%u euid=%u child=%u result=%d parent=%u UUID=" XPC_UUID "\n",
            getpid(), getuid(), geteuid(), child, result, parent); fflush(0);
     if (result || !parent) { if (!result) result = 15; goto done; }
     phase = "actual_parent_send_right";
@@ -184,15 +210,10 @@ int xsim_runtime_host_initialize(void)
     set_sfb = sfb ? dlsym(sfb, "_SFBSetServerPort") : 0;
     uint32_t (*get_sfb)(void) = sfb ? dlsym(sfb, "_SFBGetServerPort") : 0;
     struct xsim_dl_info sfb_info = {0};
-#if defined(__x86_64__)
     if (!set_sfb || !get_sfb || !dladdr(set_sfb, &sfb_info) ||
-        !xsim_apple_image_uuid(set_sfb, "2558e10ed0373bedabcdf81a7285e6c9") ||
-        (uintptr_t)set_sfb - (uintptr_t)sfb_info.base != 0x9533 ||
-        (uintptr_t)get_sfb - (uintptr_t)sfb_info.base != 0x95a0) { result = 45; goto done; }
-#else
-    (void)sfb_info;
-    result = 45; goto done;
-#endif
+        !xsim_apple_image_uuid(set_sfb, SFB_UUID) ||
+        (uintptr_t)set_sfb - (uintptr_t)sfb_info.base != SFB_SET_PORT ||
+        (uintptr_t)get_sfb - (uintptr_t)sfb_info.base != SFB_GET_PORT) { result = 45; goto done; }
     phase = "actual_sfb_host_lookup";
     result = xsim_retry_lookup(xsim_bootstrap_legacy_lookup, parent, "com.apple.CoreSimulator.SimFramebufferServer", &server, 25000000U);
     if (result || !server) { if (!result) result = 15; goto done; }

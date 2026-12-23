@@ -5,6 +5,19 @@
 #include "bootstrap_legacy.h"
 #include "xpc_abi.h"
 #include "iosurface_host_compat.h"
+#if defined(__aarch64__)
+#define APPLE_CPU_TYPE 0x0100000cu
+#elif defined(__x86_64__)
+#define APPLE_CPU_TYPE 0x01000007u
+#else
+#error "Unsupported simulator architecture"
+#endif
+/* Return addresses of the two libxpc calls in Apple's IOSurface framework. */
+#if defined(__aarch64__)
+enum { CREATE_RETURN = 0x8dc0, ENABLE_RETURN = 0x8dc8 };
+#else
+enum { CREATE_RETURN = 0x8afa, ENABLE_RETURN = 0x8b05 };
+#endif
 struct DlInfo { const char *path; void *base; const char *symbol; void *address; };
 extern int dladdr(const void *, struct DlInfo *), printf(const char *, ...), fflush(void *);
 extern void *dlsym(void *, const char *);
@@ -50,7 +63,6 @@ static int matches(const unsigned char *a, const unsigned char *b, size_t length
 static int enabled(void)
 { const char *s = getenv("XSIM_IOSURFACE_HOST_BRIDGE"); return s && s[0] == '1' && !s[1]; }
 
-#if defined(__x86_64__)
 static int segname_equals(const unsigned char *seg, const char *expected)
 {
     size_t i = 0;
@@ -63,7 +75,7 @@ static int imageUUID(const unsigned char *base, const unsigned char *uuid, size_
 {
     if (!base) return 0;
     const uint32_t *header = (const void *)base;
-    if (header[0] != 0xfeedfacf || header[1] != 0x01000007 || header[4] > 256 || header[5] > 65536) return 0;
+    if (header[0] != 0xfeedfacf || header[1] != APPLE_CPU_TYPE || header[4] > 256 || header[5] > 65536) return 0;
     size_t cursor = 32, end = cursor + header[5];
     int foundUUID = 0, haveText = 0;
     uint64_t textVMAddr = 0;
@@ -100,49 +112,52 @@ static int imageUUID(const unsigned char *base, const unsigned char *uuid, size_
     }
     return 0;
 }
-#endif
 
 int xsim_iosurface_host_check_xpc_image(const void *base)
 {
-#if defined(__x86_64__)
+#if defined(__aarch64__)
+    static const unsigned char uuid[] = {0xff,0x60,0x3b,0x08,0x46,0x1e,0x35,0xc4,0x82,0xe6,0x3a,0xd8,0xe5,0xd1,0x28,0x48};
+    static const unsigned char getter[] = {0x00,0xc0,0x40,0xb9,0xc0,0x03,0x5f,0xd6};
+    static const unsigned char setter[] = {0x48,0x00,0x80,0x52,0x68,0xc2,0x00,0xb9};
+    enum { GETTER = 0xcd24, SETTER = 0x10028, MAGIC = 0x387c0 };
+#else
     static const unsigned char uuid[] = {0x5c,0x74,0xd9,0x4f,0xa6,0x5c,0x39,0xd3,0x82,0x3c,0x1f,0x19,0xb9,0x94,0xdb,0x3d};
     static const unsigned char getter[] = {0x8b,0x87,0xc0,0,0,0,0xc3};
     static const unsigned char setter[] = {0xc7,0x83,0xc0,0,0,0,2,0,0,0};
+    enum { GETTER = 0xb541, SETTER = 0xe45e, MAGIC = 0x36ca0 };
+#endif
     static const unsigned char magic[] = {0x43,0x50,0x58,0x40,0x3f,0x63,0x70,0x78,0x21,0x43,0x50,0x58};
     const unsigned char *image = base;
-    if (!imageUUID(image, uuid, 0xb541, sizeof(getter)) ||
-        !imageUUID(image, uuid, 0xe45e, sizeof(setter)) ||
-        !imageUUID(image, uuid, 0x36ca0, sizeof(magic))) return -1;
-    return matches(image + 0xb541, getter, sizeof(getter)) &&
-           matches(image + 0xe45e, setter, sizeof(setter)) &&
-           matches(image + 0x36ca0, magic, sizeof(magic)) ? 0 : -1;
-#else
-    (void)base;
-    return -1;
-#endif
+    if (!imageUUID(image, uuid, GETTER, sizeof(getter)) ||
+        !imageUUID(image, uuid, SETTER, sizeof(setter)) ||
+        !imageUUID(image, uuid, MAGIC, sizeof(magic))) return -1;
+    return matches(image + GETTER, getter, sizeof(getter)) &&
+           matches(image + SETTER, setter, sizeof(setter)) &&
+           matches(image + MAGIC, magic, sizeof(magic)) ? 0 : -1;
 }
 
 static int appleCaller(void *caller, size_t offset)
 {
-#if defined(__x86_64__)
+#if defined(__aarch64__)
+    static const unsigned char uuid[] = {0x53,0x5a,0xd6,0xac,0x99,0xaa,0x33,0x36,0x93,0x81,0x4b,0x68,0x76,0xdd,0x37,0x56};
+    static const unsigned char create[] = {0xb1,0x17,0x00,0x94};
+    static const unsigned char enable[] = {0xb2,0x17,0x00,0x94};
+#else
     static const unsigned char uuid[] = {0xde,0x6d,0x90,0x11,0x87,0x27,0x39,0x41,0xae,0x18,0x00,0x12,0xfc,0x70,0x8e,0x0f};
     static const unsigned char create[] = {0xe8,0x0e,0x60,0,0};
     static const unsigned char enable[] = {0xe8,0x09,0x60,0,0};
+#endif
+    enum { CREATE = CREATE_RETURN - sizeof(create), ENABLE = ENABLE_RETURN - sizeof(enable) };
     static uintptr_t verified_base;
     uintptr_t cached = __atomic_load_n(&verified_base, __ATOMIC_ACQUIRE);
     if (cached) return (uintptr_t)caller - cached == offset;
     struct DlInfo info;
     if (!dladdr(caller, &info) || (uintptr_t)caller - (uintptr_t)info.base != offset ||
-        !imageUUID(info.base, uuid, 0x8af5, 16)) return 0;
+        !imageUUID(info.base, uuid, CREATE, ENABLE + sizeof(enable) - CREATE)) return 0;
     const unsigned char *base = info.base;
-    if (!matches(base + 0x8af5, create, sizeof(create)) || !matches(base + 0x8b00, enable, sizeof(enable))) return 0;
+    if (!matches(base + CREATE, create, sizeof(create)) || !matches(base + ENABLE, enable, sizeof(enable))) return 0;
     __atomic_store_n(&verified_base, (uintptr_t)base, __ATOMIC_RELEASE);
     return 1;
-#else
-    (void)caller;
-    (void)offset;
-    return 0;
-#endif
 }
 
 static int verifiedXpc(void)
@@ -229,11 +244,11 @@ static xpc_connection_t createHostService(const char *name, dispatch_queue_t que
         printf("IOSurface host bridge creator reached: flags=%llu caller=%s+0x%lx gate=%d\n",
                (unsigned long long)flags, resolved ? info.path : "unresolved",
                resolved ? (unsigned long)((uintptr_t)caller - (uintptr_t)info.base) : 0ul,
-               appleCaller(caller, 0x8afa)); fflush(0);
+               appleCaller(caller, CREATE_RETURN)); fflush(0);
     }
     if (enabled() && !flags && name && length == sizeof(service) - 1 &&
         matches((const void *)name, (const void *)service, sizeof(service)) &&
-        appleCaller(__builtin_return_address(0), 0x8afa)) {
+        appleCaller(__builtin_return_address(0), CREATE_RETURN)) {
         xpc_connection_t connection = xsim_iosurface_host_connection(queue);
         if (connection) {
             __atomic_store_n(&adaptedConnection, connection, __ATOMIC_RELEASE);
@@ -249,7 +264,7 @@ static void enableHostMode(xpc_connection_t connection)
     void (*original)(xpc_connection_t) = ((volatile __typeof__(enableInterpose) *)&enableInterpose)->original;
     original(connection);
     if (enabled() && connection == __atomic_load_n(&adaptedConnection, __ATOMIC_ACQUIRE) &&
-        appleCaller(__builtin_return_address(0), 0x8b05) && selectHostMode(connection)) {
+        appleCaller(__builtin_return_address(0), ENABLE_RETURN) && selectHostMode(connection)) {
         printf("IOSurface host bridge refused an unexpected connection state\n"); fflush(0);
     }
 }
