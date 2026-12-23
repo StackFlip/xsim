@@ -1260,7 +1260,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             cleanup.callback(_stop_mdns, proc)
             return proc
 
-        host_ports_bridge = _readiness.start_host_port_bridges(socket_dir, os.environ.get("XSIM_ALLOW_HOST_PORTS", ""))
+        host_ports_bridge = _readiness.start_host_port_bridges(
+            socket_dir,
+            os.environ.get("XSIM_ALLOW_HOST_PORTS", ""),
+            host_address=os.environ.get("XSIM_HAS_HOST_ADDRESS") == "1",
+        )
         if host_ports_bridge is not None:
             cleanup.callback(host_ports_bridge.close)
         mdns_fut = pool.submit(start_mdns)

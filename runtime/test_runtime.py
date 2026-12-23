@@ -14,6 +14,7 @@ import re
 import resource
 import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -5402,9 +5403,6 @@ class HomeSamplingTests(unittest.TestCase):
 
 class HostPortBridgeTests(unittest.TestCase):
     def test_forwards_loopback_tcp_to_authorized_unix_socket(self) -> None:
-        import socket
-        import threading
-
         with tempfile.TemporaryDirectory() as tmp:
             sock_dir = Path(tmp)
             # Pick a free TCP port, then release it for the guest bridge to bind.
@@ -5418,27 +5416,45 @@ class HostPortBridgeTests(unittest.TestCase):
             upstream.bind(str(unix_path))
             upstream.listen(4)
 
-            def serve_once() -> None:
-                conn, _ = upstream.accept()
-                data = conn.recv(64)
-                conn.sendall(b"echo:" + data)
-                conn.close()
+            def serve_twice() -> None:
+                for _ in range(2):
+                    conn, _ = upstream.accept()
+                    data = conn.recv(64)
+                    conn.sendall(b"echo:" + data)
+                    conn.close()
 
-            t = threading.Thread(target=serve_once, daemon=True)
+            t = threading.Thread(target=serve_twice, daemon=True)
             t.start()
-            bridge = in_container_boot_readiness.start_host_port_bridges(sock_dir, f"{port},{port}")
+            with mock.patch.object(in_container_boot_readiness, "own_ipv4_address", return_value="127.0.0.2"):
+                bridge = in_container_boot_readiness.start_host_port_bridges(
+                    sock_dir, f"{port},{port}", host_address=True
+                )
             self.assertIsNotNone(bridge)
             assert bridge is not None
             try:
-                with socket.create_connection(("127.0.0.1", port), timeout=2.0) as client:
-                    client.sendall(b"metro")
-                    client.shutdown(socket.SHUT_WR)
-                    reply = client.recv(64)
-                self.assertEqual(reply, b"echo:metro")
+                for address in ("127.0.0.1", "127.0.0.2"):
+                    with socket.create_connection((address, port), timeout=2.0) as client:
+                        client.sendall(b"metro")
+                        client.shutdown(socket.SHUT_WR)
+                        reply = client.recv(64)
+                    self.assertEqual(reply, b"echo:metro", address)
             finally:
                 bridge.close()
                 upstream.close()
                 t.join(timeout=2.0)
+
+    def test_stays_on_loopback_unless_the_container_has_the_host_address(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(in_container_boot_readiness, "own_ipv4_address") as own_address,
+            mock.patch.object(in_container_boot_readiness, "_bind_host_port_listeners", return_value=[]) as bind,
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as upstream,
+        ):
+            target = Path(tmp) / "host-port-8081.sock"
+            upstream.bind(str(target))
+            self.assertIsNone(in_container_boot_readiness.start_host_port_bridges(Path(tmp), "8081"))
+            own_address.assert_not_called()
+            bind.assert_called_once_with(8081, target, None)
 
 
 if __name__ == "__main__":

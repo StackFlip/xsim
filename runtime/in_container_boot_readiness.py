@@ -1041,9 +1041,23 @@ class HostPortBridge:
         self._thread.join(timeout=1.0)
 
 
-def _bind_loopback_listeners(port: int, target: Path) -> list[tuple[socket.socket, Path]]:
+def own_ipv4_address() -> str | None:
+    """Return the address of the interface that leads out, without sending anything."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("192.0.2.1", 80))
+        except OSError:
+            return None
+        address: str = probe.getsockname()[0]
+    return None if address.startswith("127.") or address == "0.0.0.0" else address
+
+
+def _bind_host_port_listeners(port: int, target: Path, own_address: str | None) -> list[tuple[socket.socket, Path]]:
     bound: list[tuple[socket.socket, Path]] = []
-    for family, addr in ((socket.AF_INET, ("127.0.0.1", port)), (socket.AF_INET6, ("::1", port))):
+    addresses = [(socket.AF_INET, ("127.0.0.1", port)), (socket.AF_INET6, ("::1", port))]
+    if own_address is not None:
+        addresses.append((socket.AF_INET, (own_address, port)))
+    for family, addr in addresses:
         sock: socket.socket | None = None
         try:
             sock = socket.socket(family, socket.SOCK_STREAM)
@@ -1059,17 +1073,23 @@ def _bind_loopback_listeners(port: int, target: Path) -> list[tuple[socket.socke
                     sock.close()
             if family == socket.AF_INET:
                 print(
-                    f"[xsim-boot] warning: could not bind 127.0.0.1:{port} for allowed host port: {exc}",
+                    f"[xsim-boot] warning: could not bind {addr[0]}:{port} for allowed host port: {exc}",
                     file=sys.stderr,
                     flush=True,
                 )
     return bound
 
 
-def start_host_port_bridges(socket_dir: Path, raw_ports: str) -> HostPortBridge | None:
+def start_host_port_bridges(socket_dir: Path, raw_ports: str, *, host_address: bool = False) -> HostPortBridge | None:
+    """Listen for each allowed port on loopback and, with host_address, on the container's own address.
+
+    Podman's pasta gives the container the computer's LAN address. An app that uses that address, as with
+    `expo start`, would otherwise connect to the container itself.
+    """
     ports = parse_allow_host_ports(raw_ports)
     if not ports:
         return None
+    own_address = own_ipv4_address() if host_address else None
     listeners: list[tuple[socket.socket, Path]] = []
     for port in ports:
         target = socket_dir / f"host-port-{port}.sock"
@@ -1083,7 +1103,7 @@ def start_host_port_bridges(socket_dir: Path, raw_ports: str) -> HostPortBridge 
                 flush=True,
             )
             continue
-        listeners.extend(_bind_loopback_listeners(port, target))
+        listeners.extend(_bind_host_port_listeners(port, target, own_address))
     if not listeners:
         return None
     return HostPortBridge(listeners)

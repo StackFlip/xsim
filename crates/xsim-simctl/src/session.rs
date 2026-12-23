@@ -3108,6 +3108,10 @@ fn build_detached_run_argv_with_options(
                 .collect::<Vec<_>>()
                 .join(",");
             insert_run_env_arg(&mut argv, "XSIM_ALLOW_HOST_PORTS", &joined)?;
+            // pasta copies the host's LAN address into the container.
+            if opts.isolation.network == ContainerNetworkMode::PastaIsolated {
+                insert_run_env_arg(&mut argv, "XSIM_HAS_HOST_ADDRESS", "1")?;
+            }
         }
     }
     if runtime.device_type_name != runtime.manifest.coresim.device_type_name {
@@ -6944,7 +6948,7 @@ esac
     }
 
     #[test]
-    fn allow_host_ports_env_validates_and_forwards_only_for_isolated_networks() {
+    fn allow_host_ports_env_validates_and_bridges_only_isolated_networks() {
         assert_eq!(
             parse_allow_host_ports_env(&BTreeMap::from([(
                 "XSIM_ALLOW_HOST_PORTS".to_owned(),
@@ -6966,7 +6970,10 @@ esac
             ContainerNetworkMode::PastaLoopback
         ));
         assert!(!host_ports_need_socket_bridge(ContainerNetworkMode::Host));
+    }
 
+    #[test]
+    fn container_gets_allowed_ports_only_on_isolated_networks() {
         let root = PathBuf::from(format!("/tmp/xsim-allow-ports-{}", now_nanos()));
         let udid = "66666666-7777-4888-9999-aaaaaaaaaaaa";
         let (paths, runtime, _device) = make_synthetic_boot_inputs(&root, udid);
@@ -6977,7 +6984,11 @@ esac
         fs::create_dir_all(&sock_dir).unwrap();
         fs::write(&boot_script, "#!/usr/bin/env python3\n").unwrap();
 
-        let build = |env: &BTreeMap<String, String>| {
+        let build = |env: &BTreeMap<String, String>, network: Option<ContainerNetworkMode>| {
+            let mut options = container_options(ContainerEngine::Docker, env).unwrap();
+            if let Some(network) = network {
+                options.isolation.network = network;
+            }
             build_detached_run_argv_with_options(
                 &layout,
                 &runtime,
@@ -6987,26 +6998,30 @@ esac
                 &boot_script,
                 ContainerEngine::Docker,
                 env,
-                container_options(ContainerEngine::Docker, env).unwrap(),
+                options,
             )
             .unwrap()
             .1
         };
-        let iso_argv = build(&BTreeMap::from([(
-            "XSIM_ALLOW_HOST_PORTS".to_owned(),
-            "8081,3000".to_owned(),
-        )]));
+        let ports = BTreeMap::from([("XSIM_ALLOW_HOST_PORTS".to_owned(), "8081,3000".to_owned())]);
+        let pasta_argv = build(&ports, Some(ContainerNetworkMode::PastaIsolated));
+        assert!(pasta_argv.contains(&"XSIM_HAS_HOST_ADDRESS=1".to_owned()));
+        let iso_argv = build(&ports, None);
         assert!(
             iso_argv
                 .windows(2)
                 .any(|w| w == ["-e", "XSIM_ALLOW_HOST_PORTS=3000,8081"])
         );
         assert!(!iso_argv.contains(&"--network=host".to_owned()));
+        assert!(!iso_argv.contains(&"XSIM_HAS_HOST_ADDRESS=1".to_owned()));
 
-        let host_argv = build(&BTreeMap::from([
-            ("XSIM_CONTAINER_NETWORK".to_owned(), "host".to_owned()),
-            ("XSIM_ALLOW_HOST_PORTS".to_owned(), "8081".to_owned()),
-        ]));
+        let host_argv = build(
+            &BTreeMap::from([
+                ("XSIM_CONTAINER_NETWORK".to_owned(), "host".to_owned()),
+                ("XSIM_ALLOW_HOST_PORTS".to_owned(), "8081".to_owned()),
+            ]),
+            None,
+        );
         assert!(host_argv.contains(&"--network=host".to_owned()));
         assert!(
             !host_argv

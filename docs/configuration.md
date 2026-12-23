@@ -34,7 +34,10 @@ absolute directory overrides. The defaults below use shell notation.
     `XSIM_ALLOW_HOST_PORTS` to a comma- or space-separated list of port
     numbers (`1..=65535`, up to 64 ports), e.g. `XSIM_ALLOW_HOST_PORTS=8081`.
     Only the listed ports are bridged into the simulator's `127.0.0.1` and
-    `::1`; all other host loopback ports remain unreachable.
+    `::1`; all other host loopback ports remain unreachable. On Podman, apps
+    can also use the computer's own network address with a listed port, as
+    `expo start` does. The list is read when a simulator boots. `xdev` adds the
+    Metro port by itself.
   - To opt into host loopback access for all ports, set
     `XSIM_CONTAINER_NETWORK=host` (or `pasta` on Podman, which forwards host
     TCP loopback via `pasta` and falls back to isolated networking with a
