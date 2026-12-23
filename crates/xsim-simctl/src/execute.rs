@@ -1105,6 +1105,8 @@ const PREWARM_DEFERRED_MAX: Duration = Duration::from_secs(12);
 const SESSION_LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
 const PREWARM_HOME_POLL: Duration = Duration::from_millis(200);
 const PREWARM_DEFERRED_POLL: Duration = Duration::from_millis(100);
+/// Upper bound for the registration of late services, normally about 2 s after Home.
+const BOOTSTATUS_SERVICES_MAX: Duration = Duration::from_secs(15);
 const PREWARM_FRAME_POLL: Duration = Duration::from_millis(20);
 /// Upper bound for the post-deferred-jobs readiness confirmation.
 const PREWARM_FINAL_CHECK_MAX: Duration = Duration::from_millis(200);
@@ -1584,6 +1586,42 @@ fn push_ready_warnings(phases: &serde_json::Value, warnings: &mut String) {
     }
 }
 
+/// Contacts, location, the pasteboard and other services are registered just after Home. An app
+/// that asks earlier is told that they do not exist, so wait for them. Slow registration only warns.
+fn wait_for_late_services(phases_path: &Path, max: Duration, warnings: &mut String) {
+    let start = Instant::now();
+    loop {
+        let Some(phases) = fs::read(phases_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        else {
+            return;
+        };
+        let staged = phases
+            .get("deferred_jobs")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|jobs| !jobs.is_empty());
+        let pending =
+            staged && DeferredJobsStatus::from_phases(&phases) == DeferredJobsStatus::Pending;
+        let remaining = max.saturating_sub(start.elapsed());
+        if pending && !remaining.is_zero() {
+            thread::sleep(BOOTSTATUS_HOME_POLL.min(remaining));
+            continue;
+        }
+        push_ready_warnings(&phases, warnings);
+        if pending {
+            push_fmt(
+                warnings,
+                format_args!(
+                    "xsim: warning: Home is ready, but some services are not registered after {}s\n",
+                    max.as_secs()
+                ),
+            );
+        }
+        return;
+    }
+}
+
 fn wait_for_bootstatus_home(
     record: &SessionRecord,
     session_dir: &Path,
@@ -1598,29 +1636,25 @@ fn wait_for_bootstatus_home(
     let mut last_check = start;
     loop {
         let ready = marker.is_file();
-        if (ready || home_timeout.is_none())
+        if home_timeout.is_none()
             && let Ok(bytes) = fs::read(&phases_path)
             && let Ok(phases) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(ms) = phases
+                .pointer("/phases_ms/home_wait_timeout_ms")
+                .and_then(serde_json::Value::as_number)
         {
-            if home_timeout.is_none()
-                && let Some(ms) = phases
-                    .pointer("/phases_ms/home_wait_timeout_ms")
-                    .and_then(serde_json::Value::as_number)
-            {
-                home_timeout = Some(ms.clone());
-                push_fmt(
-                    warnings,
-                    format_args!("xsim: warning: Home UI unseen after {ms}ms (boot-phases.json)\n"),
-                );
-            }
-            if ready {
-                push_ready_warnings(&phases, warnings);
-            }
-        }
-        if ready {
-            return Ok(());
+            home_timeout = Some(ms.clone());
+            push_fmt(
+                warnings,
+                format_args!("xsim: warning: Home UI unseen after {ms}ms (boot-phases.json)\n"),
+            );
         }
         let remaining = timeout.saturating_sub(start.elapsed());
+        if ready {
+            let max = BOOTSTATUS_SERVICES_MAX.min(remaining);
+            wait_for_late_services(&phases_path, max, warnings);
+            return Ok(());
+        }
         if remaining.is_zero() {
             let detail =
                 home_timeout.map_or_else(String::new, |ms| format!(", home_wait_timeout_ms={ms}"));
@@ -2624,6 +2658,80 @@ mod tests {
         .unwrap();
         fs::remove_dir_all(root).unwrap();
         assert!(home_watch(dir).is_none());
+    }
+
+    #[test]
+    fn bootstatus_waits_for_services_registered_after_home() {
+        let (root, _, rec) = selector_fixture();
+        let phases = rec.session_dir.join("boot-phases.json");
+        fs::create_dir_all(&rec.session_dir).unwrap();
+        fs::write(rec.session_dir.join("home-ready"), b"").unwrap();
+        fs::write(&phases, r#"{"phases_ms":{},"deferred_jobs":["geod"]}"#).unwrap();
+        let registration = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            fs::write(
+                phases.with_extension("tmp"),
+                r#"{"phases_ms":{"deferred_rc":0},"deferred_jobs":["geod"]}"#,
+            )
+            .unwrap();
+            fs::rename(phases.with_extension("tmp"), &phases).unwrap();
+        });
+        let (start, mut warnings) = (Instant::now(), String::new());
+        wait_for_bootstatus_home(
+            &rec,
+            &rec.session_dir,
+            start,
+            Duration::from_secs(10),
+            &mut warnings,
+        )
+        .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        assert_eq!(warnings, "");
+        registration.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn late_services_warn_when_slow_or_failed_and_never_wait_without_jobs() {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-late-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let phases = root.join("boot-phases.json");
+        let wait = |max| {
+            let (start, mut warnings) = (Instant::now(), String::new());
+            wait_for_late_services(&phases, max, &mut warnings);
+            (start.elapsed(), warnings)
+        };
+        let long = Duration::from_secs(30);
+        for json in [None, Some("{"), Some("{}"), Some(r#"{"deferred_jobs":[]}"#)] {
+            if let Some(json) = json {
+                fs::write(&phases, json).unwrap();
+            }
+            let (elapsed, warnings) = wait(long);
+            assert!(elapsed < Duration::from_secs(5), "{json:?}");
+            assert_eq!(warnings, "", "{json:?}");
+        }
+        fs::write(&phases, r#"{"deferred_jobs":["geod"]}"#).unwrap();
+        let (elapsed, warnings) = wait(Duration::from_millis(120));
+        assert!(elapsed >= Duration::from_millis(120));
+        assert!(
+            warnings.contains("some services are not registered"),
+            "{warnings}"
+        );
+        fs::write(
+            &phases,
+            r#"{"phases_ms":{"deferred_rc":124},"deferred_jobs":["geod"]}"#,
+        )
+        .unwrap();
+        let (elapsed, warnings) = wait(long);
+        assert!(elapsed < Duration::from_secs(5));
+        assert_eq!(
+            warnings,
+            "xsim: warning: deferred bootstrap exited with code 124\n"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -162,7 +162,9 @@ Use `xsim simctl boot "$udid"` to reach the first frame with Indigo input
 connected. Use `xsim simctl bootstatus "$udid"` before work that requires
 SpringBoard Home. [Bootstatus](../crates/xsim-simctl/src/execute.rs) checks
 display and input readiness and waits for the session's `home-ready` marker.
-Deferred jobs can still be running when it returns.
+It then waits until the services that start late are registered, such as
+contacts, location and the pasteboard. This takes about 2 s. After 15 s it
+warns on stderr and returns.
 
 On a fresh device, SpringBoard may reach Home without persisting its
 migration preferences. After the cold boot diagnostic deadline, a full boot
