@@ -663,11 +663,11 @@ def stage_boot_configurations(
     for flag in ("XSIM_IOSURFACE_DIAG", "XSIM_METAL_DIAG"):
         if os.environ.get(flag) == "1":
             child_env[flag] = "1"
-    for env in (self_env, child_env):
-        if debug_logs:
-            env["ACTIVITY_LOG_STDERR"] = "1"
-        else:
-            env["OS_ACTIVITY_MODE"] = "off"
+    if debug_logs:
+        self_env["ACTIVITY_LOG_STDERR"] = child_env["ACTIVITY_LOG_STDERR"] = "1"
+    else:
+        # The system log of the daemons costs start time. Apps, extensions and spawned programs write to it.
+        self_env["OS_ACTIVITY_MODE"] = "off"
 
     sim_label = f"org.xsim.device.{udid}.launchd_sim"
     binary_order = "arm64" if os.uname().machine.lower() in ("aarch64", "arm64") else "x86_64"
@@ -734,7 +734,7 @@ def stage_boot_configurations(
         "data_darwin": data_darwin,
         "logs_darwin": logs_darwin,
         "env": {
-            **self_env,
+            **{key: value for key, value in self_env.items() if key != "OS_ACTIVITY_MODE"},
             "DYLD_INSERT_LIBRARIES": sim_inject,
         },
     }
@@ -812,7 +812,8 @@ def stage_boot_configurations(
             write_rewritten_job(jobs_dir, label, extra, ondemand=ondemand, capture=True, run_at_load=run_at_load)
             return
         job = load_job(label, ondemand=ondemand, run_at_load=run_at_load)
-        job["EnvironmentVariables"] = {**job.get("EnvironmentVariables", {}), **extra}
+        quiet = {} if debug_logs else {"OS_ACTIVITY_MODE": "off"}
+        job["EnvironmentVariables"] = {**job.get("EnvironmentVariables", {}), **quiet, **extra}
         write_plist(jobs_dir / f"{label}.plist", job)
 
     config_dir = session_dir / "config"

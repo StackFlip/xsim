@@ -1857,7 +1857,14 @@ int main(void) { return calls; }
             sb = plistlib.loads((sess_fast / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
             self.assertEqual(sb["EnvironmentVariables"]["XSIM_RUNTIME_HOST_INIT"], "1")
             self.assertEqual(sb["EnvironmentVariables"]["OS_ACTIVITY_MODE"], "off")
-            self.assertEqual(bp["Bootstrap"]["Child"]["OS_ACTIVITY_MODE"], "off")
+            # Apps and spawned programs write to the system log, daemons do not.
+            for section in ("Child", "ChildDefaults"):
+                self.assertNotIn("OS_ACTIVITY_MODE", bp["Bootstrap"][section])
+            spawn_env = json.loads((sess_fast / "spawn-env.json").read_text())["env"]
+            self.assertNotIn("OS_ACTIVITY_MODE", spawn_env)
+            for label in ("com.apple.configd_sim", "com.apple.trustd", "com.apple.notifyd"):
+                job = plistlib.loads((sess_fast / f"config/jobs/{label}.plist").read_bytes())
+                self.assertEqual(job["EnvironmentVariables"]["OS_ACTIVITY_MODE"], "off", label)
             self.assertFalse((sess_fast / "config/jobs/com.apple.configd_sim.plist").is_symlink())
             self.assertFalse((sess_fast / "config/jobs/com.apple.trustd.plist").is_symlink())
             self.assertFalse((sess_fast / "config/jobs/com.apple.securityd.plist").is_symlink())
