@@ -159,9 +159,9 @@ impl fmt::Display for GuestArch {
 pub enum GuestExecutionBackend {
     /// Direct StackFlip Darling + `darlingserver` execution when host matches guest.
     NativeDarling,
-    /// `FEX-Emu/FEX` (`MIT`) running `x86_64` OCI runtime container on `aarch64` Linux.
+    /// The `aarch64` runtime image with `FEXCore` (`FEX-Emu/FEX`, `MIT`) linked into the loader for `x86_64` guest code.
     FexUsermode,
-    /// Clean-room `mldr-arm64-jit` built atop `0BSD` `azahar-emu/dynarmic` (or `Apache-2.0` `Digitalis`).
+    /// The `x86_64` runtime image with Dynarmic (`0BSD`) linked into the loader for `arm64` guest code.
     MldrArm64Jit,
     /// `QEMU` `v11.1.0` TCG (`qemu-aarch64`) instruction oracle and initial Cell 4 bringup lane.
     QemuTcgOracle,
