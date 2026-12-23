@@ -49,6 +49,7 @@ MESSAGE_DIGEST = "1.2.840.113549.1.9.4"
 SIGNING_TIME = "1.2.840.113549.1.9.5"
 AGILITY1 = "1.2.840.113635.100.9.1"
 AGILITY2 = "1.2.840.113635.100.9.2"
+CPU_TYPES = {"x86_64": 0x01000007, "arm64": 0x0100000C}
 MARKER = x509.ObjectIdentifier("1.2.840.113635.100.6.22")
 POLICY: dict[str, Any] = {
     "id": "darling-production-software-signing-v2",
@@ -96,6 +97,12 @@ POLICY: dict[str, Any] = {
     "runtime_status_authority": False,
     "dependencies": {"cryptography": "41.0.7", "openssl_backend": "OpenSSL 3.0.13 30 Jan 2024"},
 }
+
+
+def policy(arch: str) -> dict[str, Any]:
+    """The policy for records of simulators of architecture `arch`."""
+    text = POLICY["image_format"].replace("one x86_64 ", f"one {arch} ", 1)
+    return {**POLICY, "image_format": text}
 
 
 def digest(data):
@@ -355,8 +362,11 @@ def embedded_info_source(image, thin, slice_offset, sections, segments, command_
     )
 
 
-def image_components(image, checks, *, representation=REPRESENTATION, bundle_components=None):
-    """Parse the standalone-file contract. No path or bundle selector is inferred."""
+def image_components(image, checks, *, representation=REPRESENTATION, bundle_components=None, arch="x86_64"):
+    """Parse the standalone-file contract for the slice of `arch`. No path or bundle selector is inferred."""
+    if arch not in CPU_TYPES:
+        raise ValueError(f"unknown simulator architecture: {arch}")
+    wanted_cpu = CPU_TYPES[arch]
     require(representation == REPRESENTATION, "unsupported_representation", True)
     checks["representation"] = dict(
         kind=representation,
@@ -382,16 +392,16 @@ def image_components(image, checks, *, representation=REPRESENTATION, bundle_com
             )
             require(all(off + length <= a or off >= b for a, b in ranges), "fat_overlap")
             ranges.append((off, off + length))
-            if cpu == 0x01000007:
+            if cpu == wanted_cpu:
                 candidates.append((off, length, sub))
-        require(len(candidates) == 1, "fat_ambiguous_x86_64", True)
+        require(len(candidates) == 1, "fat_ambiguous_" + arch, True)
         offset, size, subtype = candidates[0]
     thin = image[offset : offset + size]
     require(len(thin) >= 32, "macho_header_bounds")
     require(thin[:4] == b"\xcf\xfa\xed\xfe", "macho_format", True)
     magic, cpu, sub, filetype, count, command_size, flags, reserved = struct.unpack_from("<8I", thin)
     require(
-        cpu == 0x01000007 and filetype == 2 and (subtype is None or subtype == sub),
+        cpu == wanted_cpu and filetype == 2 and (subtype is None or subtype == sub),
         "macho_execution_architecture",
         True,
     )

@@ -49,7 +49,7 @@ def read_regular(path, limit=512 * 1024 * 1024):
         return data
 
 
-def executable(path):
+def executable(path, arch="x86_64"):
     """Inventory MH_EXECUTE even if its format later proves unsupported."""
     with path.open("rb") as f:
         head = f.read(4096)
@@ -59,7 +59,7 @@ def executable(path):
                 return False
             for i in range(count):
                 cpu, _, offset, _, _ = struct.unpack_from(">5I", head, 8 + 20 * i)
-                if cpu == 0x1000007:
+                if cpu == v.CPU_TYPES[arch]:
                     f.seek(offset)
                     head = f.read(16)
                     break
@@ -81,12 +81,12 @@ def components(path, root):
     return result or None
 
 
-def verify(image, root_der, bundle=None):
+def verify(image, root_der, bundle=None, arch="x86_64"):
     checks = {}
     try:
         check_dependencies()
         v.require(sha(root_der) == v.ROOT_SHA256, "official_root_pin")
-        cd, cms = v.image_components(image, checks, bundle_components=bundle)
+        cd, cms = v.image_components(image, checks, bundle_components=bundle, arch=arch)
         chain = v.cms_components(cms, cd, root_der, checks)
         checks["revocation"] = v.revocation(chain, (), dt.datetime.now(dt.UTC))
         v.require(checks["revocation"]["state"] != "REVOKED", "authenticated_revocation")
@@ -187,9 +187,9 @@ def check_dependencies():
             raise RuntimeError(f"Unsupported catalog {key}: expected {value}, found {actual[key]}")
 
 
-def pinned_root(image):
+def pinned_root(image, arch="x86_64"):
     """Obtain DER bytes from CMS, trusting only the independent policy pin."""
-    _, cms = v.image_components(image, {})
+    _, cms = v.image_components(image, {}, arch=arch)
     _, certificates = v.signed_data(cms)
     roots = [cert.raw for cert in certificates if sha(cert.raw) == v.ROOT_SHA256]
     v.require(len(roots) == 1, "official_root_pin")
@@ -200,7 +200,9 @@ def fail_inventory(error):
     raise error
 
 
-def prepare(root, output):
+def prepare(root, output, arch="x86_64"):
+    """Write the catalogue of the runtime at `root` for simulators of architecture `arch`."""
+    policy = v.policy(arch)
     started = time.monotonic()
     root = root.resolve()
     if not os.statvfs(root).f_flag & os.ST_RDONLY:
@@ -210,7 +212,7 @@ def prepare(root, output):
     launchd = root / "sbin/launchd_sim"
     if launchd.resolve() != launchd or not launchd.is_file():
         raise ValueError("Missing regular launchd_sim in read-only runtime")
-    root_der = pinned_root(read_regular(launchd))
+    root_der = pinned_root(read_regular(launchd), arch)
     rows, seen = [], set()
     pack_body = bytearray()
     blob_index = {}
@@ -233,7 +235,7 @@ def prepare(root, output):
         for name in sorted(files):
             path = Path(directory) / name
             try:
-                if not stat.S_ISREG(path.lstat().st_mode) or not executable(path):
+                if not stat.S_ISREG(path.lstat().st_mode) or not executable(path, arch):
                     continue
                 st = path.stat()
                 key = (st.st_dev, st.st_ino)
@@ -244,7 +246,7 @@ def prepare(root, output):
                 row: dict[str, Any] = dict(
                     path=str(path.relative_to(root)), image_sha256=sha(image), file_size=len(image)
                 )
-                row.update(verify(image, root_der, components(path, root)))
+                row.update(verify(image, root_der, components(path, root), arch))
                 if row["verdict"] == "ACCEPT":
                     verdict_shas.append(sha(v.canonical(row)))
                     c = row["checks"]
@@ -320,7 +322,7 @@ def prepare(root, output):
     entitlements_sha = sha(entitlements_bytes)
     # Compact, bounded server input. JSON remains the complete phase-two evidence.
     v2_lines = ["XSIM_CATALOG_V2\t" + catalog_sha + "\t" + entitlements_sha]
-    policy_sha = sha(v.canonical(v.POLICY))
+    policy_sha = sha(v.canonical(policy))
     accept_idx = 0
     for r in rows:
         if r["verdict"] != "ACCEPT":
