@@ -105,6 +105,9 @@ DARLING_ROOTFS_PRUNE_DENYLIST: PruneDenylist = {
         "usr/bin/lkbib",
         "usr/bin/lookbib",
         "usr/bin/pfbtops",
+        # It needs the host's Avahi, and its job replaces the socket that the boot links to the host bridge.
+        "System/Library/LaunchDaemons/com.apple.mDNSResponder.plist",
+        "usr/sbin/mDNSResponder",
     ),
     "suffixes": (".a", ".h"),
 }

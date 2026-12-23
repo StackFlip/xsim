@@ -98,6 +98,8 @@ class RuntimeStagingTests(unittest.TestCase):
             "usr/share/groff/data",
             "usr/include/lzma.h",
             "usr/share/foo.a",
+            "System/Library/LaunchDaemons/com.apple.mDNSResponder.plist",
+            "usr/sbin/mDNSResponder",
         )
         kept = (
             "usr/share/icu/icudt78l.dat",
@@ -109,6 +111,7 @@ class RuntimeStagingTests(unittest.TestCase):
             "usr/include/libfoo.dylib",
             "bin/sh",
             "bin/launchctl",
+            "System/Library/LaunchDaemons/com.apple.notifyd.plist",
             "usr/bin/env",
         )
         for name in (*removed, *kept):

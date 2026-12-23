@@ -1347,7 +1347,6 @@ class RuntimeUnitTests(unittest.TestCase):
             for key in (
                 "prepare_stage_ms",
                 "services_start_ms",
-                "mdns_link_ms",
                 "darlingserver_ready_ms",
                 "load_parent_ms",
                 "service_wait_start_ms",
@@ -2890,11 +2889,6 @@ int main(void) { return calls; }
         )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for sub in ("private/var/run", "var/run"):
-                (root / sub).mkdir(parents=True)
-            in_container_boot.link_mdns_socket(root, "/Volumes/SystemRoot/run/xsim/mdns.sock")
-            for sub in ("private/var/run", "var/run"):
-                self.assertEqual(os.readlink(root / sub / "mDNSResponder"), "/Volumes/SystemRoot/run/xsim/mdns.sock")
             jobs = root / "config/host-jobs"
             in_container_boot.stage_host_jobs(jobs, "/logs", svcs)
             self.assertEqual(len(list(jobs.iterdir())), 4)
@@ -2917,6 +2911,16 @@ int main(void) { return calls; }
         self.assertIn("/bin/launchctl load /session/config/parent-job.plist", script)
         self.assertIn("register-parent", script)
         self.assertNotIn("exec /usr/bin/env", script)
+        subprocess.run(["/bin/sh", "-n", "-c", script], check=True)
+
+    def test_batch_script_links_the_mdns_socket_before_any_job_starts(self) -> None:
+        script = in_container_boot.build_host_and_parent_batch_script(
+            session_darwin="/session", mdns_socket="/Volumes/SystemRoot/run/xsim/mdns.sock"
+        )
+        lines = script.splitlines()
+        self.assertEqual(lines[0], "set -e")
+        self.assertEqual(lines[1], "ln -sfn /Volumes/SystemRoot/run/xsim/mdns.sock /var/run/mDNSResponder || :")
+        self.assertIn("launchctl-context load", lines[2])
         subprocess.run(["/bin/sh", "-n", "-c", script], check=True)
 
     def test_stage_cache_invalidates_on_inputs_and_missing_outputs(self) -> None:

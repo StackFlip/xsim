@@ -28,6 +28,11 @@ absolute directory overrides. The defaults below use shell notation.
   if pasta is unavailable. Docker uses host networking and rejects `pasta`.
   Both engines accept `host-raw` for host networking or `isolated` and
   `default` for the engine default network.
+  In the default mode, apps can reach servers on the host. On Podman, nothing
+  outside the simulator can connect to a port that an app listens on, and
+  this includes services announced with Bonjour. Docker shares the host's
+  network, so such a port is open there. `host-raw` on Podman does not reach
+  the Home screen at the moment.
 - `XSIM_GPUD_BIN` and `XSIM_SERVE_BIN` override executable paths. The
   [launcher](../crates/xsim-simctl/src/session.rs) looks for `xsim-gpud` and
   `xsim-serve` beside the current executable, then on `PATH`.

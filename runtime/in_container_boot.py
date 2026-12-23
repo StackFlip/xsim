@@ -1115,14 +1115,6 @@ def build_host_services_spec(
     return services
 
 
-def link_mdns_socket(prefix: Path, socket_darwin: str) -> None:
-    # ensure_prefix_accounts has already made both run directories real and removed stale sockets.
-    for base in ("private/var/run", "var/run"):
-        target = prefix / base / "mDNSResponder"
-        target.unlink(missing_ok=True)
-        target.symlink_to(socket_darwin)
-
-
 stage_host_jobs = _readiness.stage_host_jobs
 build_host_and_parent_batch_script = _readiness.build_host_and_parent_batch_script
 wait_for_host_services_ready = _readiness.wait_for_host_services_ready
@@ -1323,9 +1315,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             or _readiness.mdns_socket_live(socket_dir / "mdns.sock")
         )
         mdns_sock_darwin = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock" if mdns_ready else None
-        if mdns_sock_darwin:
-            link_mdns_socket(prefix, mdns_sock_darwin)
-        phases["mdns_link_ms"] = elapsed(t_srv)
 
         self_env = staged["self_env"]
         assert isinstance(self_env, dict)
@@ -1344,7 +1333,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         stage_host_jobs(session_dir / "config/host-jobs", logs_darwin, services)
         batch_script = build_host_and_parent_batch_script(
-            session_darwin=str(staged["session_darwin"]), metal=metal_enabled
+            session_darwin=str(staged["session_darwin"]), metal=metal_enabled, mdns_socket=mdns_sock_darwin
         )
         liblaunch_sim = f"{staged['overlay_darwin']}/usr/lib/system/host/liblaunch_sim.dylib"
         helpers_darwin = "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers"

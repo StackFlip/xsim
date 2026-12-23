@@ -780,12 +780,17 @@ def stage_host_jobs(jobs: Path, logs_darwin: str, services: Sequence[HostService
         path.unlink()
 
 
-def build_host_and_parent_batch_script(*, session_darwin: str, metal: bool = False) -> str:
+def build_host_and_parent_batch_script(
+    *, session_darwin: str, metal: bool = False, mdns_socket: str | None = None
+) -> str:
     config = shlex.quote(f"{session_darwin}/config")
     logs = shlex.quote(f"{session_darwin}/logs")
     require_metal = "XSIM_REQUIRE_METAL=1 " if metal else ""
+    # Darling's launchctl empties /var/run when it starts, so only a link made after that stays. A boot
+    # without Bonjour is still useful: ln reports its error, and the boot continues.
+    link_mdns = f"ln -sfn {shlex.quote(mdns_socket)} /var/run/mDNSResponder || :\n" if mdns_socket else ""
     return f"""set -e
-/Volumes/SystemRoot/usr/local/libexec/xsim/display/launchctl-context load {config}/host-jobs &
+{link_mdns}/Volumes/SystemRoot/usr/local/libexec/xsim/display/launchctl-context load {config}/host-jobs &
 host=$!
 /bin/launchctl load {config}/parent-job.plist
 wait "$host"
