@@ -320,7 +320,7 @@ sha256 = "947ab04b5fa6334d0934ed64771ff5d83584a0d477977d2a16e38e63ef137ccc"
 [[files]]
 path = "kernel/xpc_shmem_wire.c"
 group = "kernel"
-sha256 = "6d594a159f30c72c6dbed7179ada527a693841193d65aac891657f6370278f4b"
+sha256 = "cbd65a2f7e24c0d229d85b22f72892e6c5eedaeb9e4f5b87c7dab7bebec5a28f"
 
 [[files]]
 path = "kernel/xpc_string_wire.c"
