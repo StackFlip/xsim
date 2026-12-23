@@ -145,7 +145,7 @@ so the runner can terminate the app and collect logs, events and profiles.
 
 `simctl boot` waits for the first frame and Indigo input. `simctl bootstatus`
 also requires the `home-ready` marker. Pass `-b` to boot a stopped device.
-A successful Home check can precede deferred daemon completion. See
+It then waits up to 15 s for the services that register after Home. See
 [readiness budgets](configuration.md#boot-and-readiness) and the
 [bootstatus tests](../crates/xsim-simctl/src/execute.rs).
 
