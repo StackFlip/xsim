@@ -1430,7 +1430,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         print("XSIM_BOOT_DISPATCHED", json.dumps(phases), flush=True)
         _sync_dserver_log(prefix, session_dir)
-        with _install_stop_handlers() as wait:
+        server = _readiness.open_server_pidfd()
+        with _install_stop_handlers(server) as wait:
             if _wait_for_home(
                 wait,
                 phases,
@@ -1463,6 +1464,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _sync_dserver_log(prefix, session_dir)
                 while not wait(MAX_POLL_TIMEOUT_S):
                     pass
+            if _readiness.server_ended(server):
+                # Nothing of the guest is left. End the container, so that the device shows as shut down.
+                print("[xsim-boot] darlingserver ended unexpectedly; see dserver.log", file=sys.stderr, flush=True)
+                return 1
             with contextlib.suppress(subprocess.TimeoutExpired):
                 run_darling(prefix, "shutdown", check=False, timeout=1.8)
         return 0

@@ -1072,7 +1072,7 @@ class RuntimeUnitTests(unittest.TestCase):
 
     def test_spawn_stdio_adapter_redirects_and_buffers_by_line(self) -> None:
         source = REPO_ROOT / "adapters/display/spawn_stdio_sim.c"
-        program = '#include <stdio.h>\n#include <unistd.h>\nint main(void) {'
+        program = "#include <stdio.h>\n#include <unistd.h>\nint main(void) {"
         program += 'printf("line\\npart"); fprintf(stderr, "bad\\n"); _exit(0); }'
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1363,6 +1363,32 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertEqual(phases["deferred_rc"], 124)
             self.assertGreaterEqual(phases["deferred_jobs_ms"], 0)
             self.assertGreaterEqual(phases["deferred_done_ms"], phases["home_ready_ms"])
+
+    def test_end_of_the_server_ends_the_wait(self) -> None:
+        readiness = in_container_boot_readiness
+        if not hasattr(os, "pidfd_open"):  # the standalone builds of Python that uv installs lack it
+            patch = mock.patch.object(os, "pidfd_open", lambda pid: ctypes.CDLL(None).syscall(434, pid, 0), create=True)
+            patch.start()
+            self.addCleanup(patch.stop)
+        with subprocess.Popen(["sleep", "30"]) as server, tempfile.TemporaryDirectory() as tmp:
+            for pid, comm, parent in ((1, "python3", 0), (server.pid, "darlingserver", 7)):
+                (Path(tmp) / str(pid)).mkdir()
+                (Path(tmp) / str(pid) / "stat").write_text(f"{pid} ({comm}) S {parent} 1 1 0\n")
+            (Path(tmp) / "self").mkdir()
+            self.assertIsNone(readiness.open_server_pidfd(Path(tmp)))  # not left to PID 1: some other container's
+            (Path(tmp) / str(server.pid) / "stat").write_text(f"{server.pid} (darlingserver) S 1 1 1 0\n")
+            pidfd = readiness.open_server_pidfd(Path(tmp))
+            assert pidfd is not None
+            try:
+                with readiness._install_stop_handlers(pidfd) as wait:
+                    self.assertFalse(wait(0.01))
+                    self.assertFalse(readiness.server_ended(pidfd))
+                    server.kill()
+                    self.assertTrue(wait(5))
+                    self.assertTrue(readiness.server_ended(pidfd))
+            finally:
+                os.close(pidfd)
+        self.assertFalse(readiness.server_ended(None))
 
     def test_stage_timezone_waits_for_prefix_accounts_initialization(self) -> None:
         boot = in_container_boot

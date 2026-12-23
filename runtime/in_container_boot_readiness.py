@@ -136,8 +136,26 @@ def stage_timezone(prefix: Path, zone: str, zoneinfo_dir: Path = ZONEINFO_CONTAI
             os.chmod(d, 0o755)
 
 
+def open_server_pidfd(proc_root: Path = Path("/proc")) -> int | None:
+    """Return a descriptor that becomes readable when darlingserver, which hosts every guest process, ends."""
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        with contextlib.suppress(OSError):
+            # "pid (comm) state ppid ..."; `darling` leaves the server to PID 1.
+            name, _, rest = (entry / "stat").read_text().partition(" (")[2].rpartition(")")
+            if name == "darlingserver" and rest.split()[1] == "1":
+                return os.pidfd_open(int(entry.name))
+    return None
+
+
+def server_ended(server: int | None) -> bool:
+    return server is not None and bool(select.select([server], [], [], 0)[0])
+
+
 @contextlib.contextmanager
-def _install_stop_handlers():
+def _install_stop_handlers(server: int | None = None):
+    """Yield a wait function that returns True once a stop signal arrived or the server behind `server` ended."""
     # A signal can interrupt a wait while its lock is held. Never lock here.
     stop_requested = False
 
@@ -148,10 +166,10 @@ def _install_stop_handlers():
     def wait(timeout: float) -> bool:
         if not stop_requested:
             with contextlib.suppress(InterruptedError, BlockingIOError):
-                if select.select([r], [], [], timeout)[0]:
+                if r in select.select([r] if server is None else [r, server], [], [], timeout)[0]:
                     while os.read(r, 4096):
                         pass
-        return stop_requested
+        return stop_requested or server_ended(server)
 
     with contextlib.ExitStack() as cleanup:
         r, w = os.pipe()
