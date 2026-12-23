@@ -1527,9 +1527,15 @@ class RuntimeUnitTests(unittest.TestCase):
             staged = self._assert_ondemand_job(self._stage(root, "present") / job)
             self.assertEqual(staged["MachServices"], services)
 
-    def test_usernotificationsd_is_optional_and_deferred_on_demand(self) -> None:
-        label = "com.apple.usernotificationsd"
-        self.assertIn(label, in_container_boot.DEFERRED_OPTIONAL_ONDEMAND_JOBS)
+    def test_services_of_app_frameworks_are_optional_and_deferred_on_demand(self) -> None:
+        for label in in_container_boot.DEFERRED_OPTIONAL_ONDEMAND_JOBS:
+            with self.subTest(label):
+                self._assert_optional_and_deferred(label)
+
+    def test_background_downloads_go_through_the_network_proxy(self) -> None:
+        self.assertIn("com.apple.nsurlsessiond", in_container_boot._readiness.NET_PROXY_DAEMON_JOBS)
+
+    def _assert_optional_and_deferred(self, label: str) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runtime_root, _, _ = self._stage_fixture(root)

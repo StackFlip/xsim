@@ -403,7 +403,23 @@ void* __bsd_syscall_table[600] = {
             in_container_boot.FULL_OPTIONAL_ONDEMAND_JOBS,
             ("com.apple.CoreAuthentication.daemon", "com.apple.logd"),
         )
-        self.assertEqual(in_container_boot.DEFERRED_OPTIONAL_ONDEMAND_JOBS, ("com.apple.usernotificationsd",))
+        self.assertEqual(
+            in_container_boot.DEFERRED_OPTIONAL_ONDEMAND_JOBS,
+            (
+                "com.apple.usernotificationsd",
+                "com.apple.DragUI.druid",
+                "com.apple.accessibility.axassetsd",
+                "com.apple.akd",
+                "com.apple.calaccessd",
+                "com.apple.corespotlightservice",
+                "com.apple.healthd",
+                "com.apple.mediaremoted",
+                "com.apple.nsurlsessiond",
+                "com.apple.remindd",
+                "com.apple.sharingd",
+                "com.apple.storekitd",
+            ),
+        )
         self.assertIn("com.apple.diagnosticd", in_container_boot.REWRITTEN_BASE_JOBS)
         self.assertCountEqual(
             in_container_boot.FULL_EAGER_SYMLINK_JOBS

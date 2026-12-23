@@ -46,6 +46,7 @@ NET_PROXY_DAEMON_JOBS = frozenset(
         "com.apple.Safari.History",
         "com.apple.webprivacyd",
         "com.apple.AppSSODaemon",
+        "com.apple.nsurlsessiond",
     )
 )
 

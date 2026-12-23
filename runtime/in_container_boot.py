@@ -202,7 +202,21 @@ FULL_OPTIONAL_ONDEMAND_JOBS = (
     "com.apple.logd",
 )
 
-DEFERRED_OPTIONAL_ONDEMAND_JOBS = ("com.apple.usernotificationsd",)
+DEFERRED_OPTIONAL_ONDEMAND_JOBS = (
+    "com.apple.usernotificationsd",
+    # Public frameworks of apps ask for these. Registering all of Apple's services costs over 1 GB of memory.
+    "com.apple.DragUI.druid",
+    "com.apple.accessibility.axassetsd",
+    "com.apple.akd",
+    "com.apple.calaccessd",
+    "com.apple.corespotlightservice",
+    "com.apple.healthd",
+    "com.apple.mediaremoted",
+    "com.apple.nsurlsessiond",
+    "com.apple.remindd",
+    "com.apple.sharingd",
+    "com.apple.storekitd",
+)
 
 FULL_DEFERRED_SYMLINK_JOBS = tuple(
     label
