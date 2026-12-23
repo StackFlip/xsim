@@ -21,7 +21,7 @@
 
 use std::ffi::{c_int, c_uint, c_void};
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::{OnceLock, RwLock};
@@ -55,6 +55,9 @@ const NVENC_ABI_MINOR: u32 = 0;
 const NVENC_FN_TABLE_WORDS: usize = 512;
 const MAX_BITSTREAM_BYTES: usize = 32 * 1024 * 1024;
 const NVENC_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many directories above this program may hold the probe program. Cargo runs unit tests from
+/// `target/<profile>/build/<package>/<hash>/out`, where the wider search finds `target/<profile>`.
+const PROBE_SEARCH_DEPTH: usize = if cfg!(test) { 6 } else { 2 };
 const NVENC_PROBE_OK_PREFIX: &str = "XSIM_NVENC_PROBE_OK ";
 
 const NV_ENC_PARAMS_RC_CBR: u32 = 2;
@@ -206,10 +209,7 @@ fn find_nvenc_probe_target() -> Option<(PathBuf, &'static [&'static str])> {
     if name == "xsim" {
         return Some((exe, &["internal", "probe-nvenc"]));
     }
-    for dir in [exe.parent(), exe.parent().and_then(Path::parent)]
-        .into_iter()
-        .flatten()
-    {
+    for dir in exe.ancestors().skip(1).take(PROBE_SEARCH_DEPTH) {
         let cand = dir.join("xsim-serve");
         if cand.is_file() {
             return Some((cand, &["--probe-nvenc"]));
