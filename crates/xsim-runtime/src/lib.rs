@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Two-tier boot budget contracts and upstream OCI container engine specification (ADR-0002, ADR-0004).
 
+mod dyld_cache;
 pub mod fex;
 pub mod guest_abi;
 pub mod jetsam;
@@ -9,6 +10,7 @@ pub mod multi_os;
 pub mod onboarding;
 pub mod pool;
 pub mod prepare;
+pub mod refresh;
 pub mod supervisor;
 #[cfg(test)]
 mod test_support;
@@ -28,9 +30,10 @@ pub use onboarding::{
     probe_filesystem_type, probe_host_engines, probe_host_engines_with_env,
 };
 pub use prepare::{
-    DmgPreflightPlan, RuntimeAddInput, RuntimeStageResult, add_runtime, preflight_dmg_add,
-    remove_prepared_runtime_tree, validate_catalog_dir, validate_coresim_root,
+    DmgPreflightPlan, RuntimeAddInput, RuntimeSource, RuntimeStageResult, add_runtime,
+    preflight_dmg_add, remove_prepared_runtime_tree, validate_catalog_dir, validate_coresim_root,
 };
+pub use refresh::{RuntimeRefreshInput, refresh_runtime};
 
 use std::fmt;
 use std::path::PathBuf;

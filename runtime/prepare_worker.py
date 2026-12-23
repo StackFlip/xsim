@@ -12,6 +12,12 @@ from runtime import prepare_runtime as prep  # noqa: E402
 
 OUTPUT = Path("/output")
 UNPACK = Path("/var/lib/xsim/unpack")
+RUNTIME = Path(prep.CONTAINER_RUNTIME_MOUNT)
+CACHE = Path(prep.CONTAINER_DYLD_CACHE_MOUNT)
+# The files of iOS 26.5 take 22.8 GiB.
+UNPACK_FREE_GIB = 25
+# A finished iOS 26.5 cache needs 4.4 GiB. Leave room for the rest of the preparation.
+CACHE_FREE_GIB = 10
 
 
 def generate_catalog(out: Path) -> Path:
@@ -60,18 +66,41 @@ def prepare(out: Path, catalog: Path | None, engine: str, image: str, image_id: 
             shutil.rmtree(generated)
 
 
+def build_shared_cache(runtime: Path, cache: Path) -> None:
+    """Run Apple's cache builder in Darling. Its many warnings are shown only if it fails."""
+    prep.check_disk_floor(cache, CACHE_FREE_GIB)
+    print("Building the shared library cache...", file=sys.stderr)
+    run = subprocess.run(
+        ["bash", "-c", prep.dyld_cache_script(verbose=False)],
+        env={**os.environ, "DPREFIX": prep.DYLD_CACHE_PREFIX, "DSERVER_LOG_LEVEL": "warning"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    if run.returncode != 0:
+        print("\n".join(run.stdout.splitlines()[-15:]), file=sys.stderr)
+        raise SystemExit(f"The shared library cache builder failed with exit code {run.returncode}")
+    prep.verify_dyld_cache_dir(cache)
+    prep.verify_dyld_cache_matches_runtime(cache, runtime)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("phase", choices=["unpack", "prepare"])
+    parser.add_argument("phase", choices=["unpack", "dyld-cache", "prepare"])
     parser.add_argument("engine", choices=["podman", "docker"])
     parser.add_argument("image")
     parser.add_argument("image_id")
     parser.add_argument("--generate-catalog", action="store_true")
     args = parser.parse_args()
     if args.phase == "unpack":
-        prep.check_disk_floor(UNPACK, prep.DEFAULT_MIN_FREE_GIB)
+        prep.check_disk_floor(UNPACK, UNPACK_FREE_GIB)
         subprocess.run(["bash", "-c", prep.UNPACK_SCRIPT], check=True)
         prep.make_tree_readonly(UNPACK)
+        return
+    if args.phase == "dyld-cache":
+        build_shared_cache(RUNTIME, CACHE)
         return
     catalog = None if args.generate_catalog else Path("/input/catalog")
     prepare(OUTPUT, catalog, args.engine, args.image, args.image_id)

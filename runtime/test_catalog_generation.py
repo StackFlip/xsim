@@ -1,11 +1,14 @@
 """No real image, Apple files or installed simulator required."""
 
+import contextlib
+import io
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from runtime import prepare_worker  # noqa: E402
@@ -17,6 +20,54 @@ class GenerationTests(unittest.TestCase):
         script = prepare_worker.prep.UNPACK_SCRIPT
         self.assertIn("apfs-fuse -o ro /ios.dmg /tmp/ios-mount\n", script)
         self.assertNotIn(" /ios-mount", script)
+
+    def test_unpack_keeps_the_cache_builder_only_where_its_directory_exists(self) -> None:
+        script = prepare_worker.prep.UNPACK_SCRIPT
+        copy = script[script.index("if [ -d /var/lib/xsim/sim-resources ]") :]
+        names = prepare_worker.prep.DYLD_SIM_RESOURCES_FILES
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Resources/RuntimeRoot").mkdir(parents=True)
+            for name in (*names, "profile.plist"):
+                (root / "Resources" / name).write_text(name)
+            command = f'set -eu; rr="{root}/Resources/RuntimeRoot"\n' + copy.replace("/var/lib/xsim", str(root))
+            subprocess.run(["bash", "-c", command], check=True)
+            self.assertFalse((root / "sim-resources").exists())
+            (root / "sim-resources").mkdir()
+            subprocess.run(["bash", "-c", command], check=True)
+            self.assertEqual(sorted(os.listdir(root / "sim-resources")), sorted(names))
+            # Other runtimes may lack the builder. That must not fail the extraction.
+            (root / "Resources" / names[0]).unlink()
+            subprocess.run(["bash", "-c", command], check=True)
+
+    def test_cache_builder_needs_no_login_shell(self) -> None:
+        # The image has no /bin/zsh, the default login shell of accounts other than root.
+        script = prepare_worker.prep.dyld_cache_script()
+        self.assertNotIn("darling shell", script)
+        self.assertIn("darling exec /usr/libexec/darling/usr/bin/env DYLD_LIBRARY_PATH=", script)
+
+    def test_failed_cache_build_reports_the_last_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            script = "seq 1 100; echo 'ERROR: no dylibs' >&2; exit 3"
+            with (
+                mock.patch.object(prepare_worker, "CACHE_FREE_GIB", 1),
+                mock.patch.object(prepare_worker.prep, "dyld_cache_script", return_value=script),
+                contextlib.redirect_stderr(io.StringIO()) as shown,
+                self.assertRaisesRegex(SystemExit, "exit code 3"),
+            ):
+                prepare_worker.build_shared_cache(Path(tmp), Path(tmp))
+            self.assertIn("ERROR: no dylibs", shown.getvalue())
+            self.assertNotIn("\n42\n", shown.getvalue())
+
+    def test_cache_build_without_output_is_refused(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(prepare_worker, "CACHE_FREE_GIB", 1),
+            mock.patch.object(prepare_worker.prep, "dyld_cache_script", return_value="true"),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(FileNotFoundError, "dyld shared cache file"),
+        ):
+            prepare_worker.build_shared_cache(Path(tmp), Path(tmp))
 
     def test_writable_runtime_refused_before_publication(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -802,6 +802,37 @@ def _ensure_uncompressed_dir_if_btrfs(target_dir: Path) -> None:
         raise RuntimeError(f"Expected compression=none on {target_dir}, got {prop!r}")
 
 
+SIM_RESOURCES_MOUNT = "/var/lib/xsim/sim-resources"
+DYLD_CACHE_PREFIX = "/tmp/xsim-dyld/pfx"
+
+
+def dyld_cache_script(*, force: bool = False, verbose: bool = True) -> str:
+    """Return the in-container script that runs Apple's cache builder on the mounted runtime."""
+    tools = darwin_path("/usr/local/libexec/xsim/dyld-cache-tools")
+    resources = darwin_path(SIM_RESOURCES_MOUNT)
+    flags = (" -verbose -stats" if verbose else "") + (" -force" if force else "")
+    return (
+        "set -eu\n"
+        "trap 'darling shutdown >/dev/null 2>&1 || true' EXIT\n"
+        # Not `darling shell`, which starts the login shell of the container user's account. Outside a
+        # simulator boot that is the default /bin/zsh, which the image does not have.
+        "darling exec /usr/libexec/darling/usr/bin/env "
+        f"DYLD_LIBRARY_PATH={shlex.quote(tools)} "
+        f"DYLD_FALLBACK_LIBRARY_PATH={shlex.quote(tools)} "
+        f"DYLD_INSERT_LIBRARIES={shlex.quote(tools + '/redirect_host_libs.dylib')} "
+        f"XSIM_DYLD_STUB_LIBS_DIR={shlex.quote(tools + '/stub-host-libs')} "
+        f"{shlex.quote(resources + '/update_dyld_sim_shared_cache')} "
+        f"-root {shlex.quote(darwin_path(CONTAINER_RUNTIME_MOUNT))} "
+        f"-cache_dir {shlex.quote(darwin_path(CONTAINER_DYLD_CACHE_MOUNT))} "
+        "-arch x86_64 "
+        f"-dylib_order_file {shlex.quote(resources + '/dylib-order.txt')} "
+        f"-dirty_data_order_file {shlex.quote(resources + '/dirty-data-segments-order.txt')}"
+        f"{flags}\n"
+        f"chmod 0755 {shlex.quote(CONTAINER_DYLD_CACHE_MOUNT)}\n"
+        f"chmod 0644 {shlex.quote(CONTAINER_DYLD_CACHE_MOUNT)}/*\n"
+    )
+
+
 def build_dyld_sim_shared_cache(
     *,
     runtime_root: Path,
@@ -844,44 +875,20 @@ def build_dyld_sim_shared_cache(
     staged.mkdir(parents=True, exist_ok=True)
     _ensure_uncompressed_dir_if_btrfs(staged)
 
-    res_mount = "/var/lib/xsim/sim-resources"
-    tools_darwin = "/Volumes/SystemRoot/usr/local/libexec/xsim/dyld-cache-tools"
-    res_darwin = darwin_path(res_mount)
-    rr_darwin = darwin_path(CONTAINER_RUNTIME_MOUNT)
-    cache_darwin = darwin_path(CONTAINER_DYLD_CACHE_MOUNT)
-    force_flag = " -force" if force else ""
-    container_script = (
-        "set -eu\n"
-        "trap 'darling shutdown >/dev/null 2>&1 || true' EXIT\n"
-        "darling shell /usr/bin/env "
-        f"DYLD_LIBRARY_PATH={shlex.quote(tools_darwin)} "
-        f"DYLD_FALLBACK_LIBRARY_PATH={shlex.quote(tools_darwin)} "
-        f"DYLD_INSERT_LIBRARIES={shlex.quote(tools_darwin + '/redirect_host_libs.dylib')} "
-        f"XSIM_DYLD_STUB_LIBS_DIR={shlex.quote(tools_darwin + '/stub-host-libs')} "
-        f"{shlex.quote(res_darwin + '/update_dyld_sim_shared_cache')} "
-        f"-root {shlex.quote(rr_darwin)} "
-        f"-cache_dir {shlex.quote(cache_darwin)} "
-        "-arch x86_64 "
-        f"-dylib_order_file {shlex.quote(res_darwin + '/dylib-order.txt')} "
-        f"-dirty_data_order_file {shlex.quote(res_darwin + '/dirty-data-segments-order.txt')} "
-        f"-verbose -stats{force_flag}\n"
-        f"chmod 0755 {shlex.quote(CONTAINER_DYLD_CACHE_MOUNT)}\n"
-        f"chmod 0644 {shlex.quote(CONTAINER_DYLD_CACHE_MOUNT)}/*\n"
-    )
     argv = build_oci_run_argv(
         engine=engine,
         image=image,
         session_id=f"dyldcache-{os.getpid()}",
         mounts=(
             (rr, CONTAINER_RUNTIME_MOUNT, "ro"),
-            (res_dir, res_mount, "ro"),
+            (res_dir, SIM_RESOURCES_MOUNT, "ro"),
             (staged, CONTAINER_DYLD_CACHE_MOUNT, "rw"),
         ),
         env_vars=(
-            ("DPREFIX", "/tmp/xsim-dyld/pfx"),
+            ("DPREFIX", DYLD_CACHE_PREFIX),
             ("DSERVER_LOG_LEVEL", "warning"),
         ),
-        command=("bash", "-c", container_script),
+        command=("bash", "-c", dyld_cache_script(force=force)),
     )
     img_idx = argv.index(image)
     argv[img_idx:img_idx] = ["--tmpfs", "/tmp/xsim-dyld:rw,size=256m"]
@@ -991,6 +998,13 @@ if [ -z "$rr" ]; then
 fi
 echo "Unpacking $rr ..." >&2
 cp -dR --preserve=mode,timestamps "$rr"/. /var/lib/xsim/unpack/
+if [ -d /var/lib/xsim/sim-resources ]; then
+  for name in update_dyld_sim_shared_cache dylib-order.txt dirty-data-segments-order.txt; do
+    if [ -f "$rr/../$name" ]; then
+      cp --preserve=mode,timestamps "$rr/../$name" /var/lib/xsim/sim-resources/
+    fi
+  done
+fi
 """
 
 
@@ -2077,9 +2091,7 @@ def _build_bridges(
             "indigo_input_bridge": pool.submit(
                 compile_indigo_input_bridge, bridges_dir / "indigo-input-bridge", sysroot_dir
             ),
-            "sfb_listener": pool.submit(
-                compile_sfb_listener_bridge, bridges_dir / "sfb-listener", sysroot_dir
-            ),
+            "sfb_listener": pool.submit(compile_sfb_listener_bridge, bridges_dir / "sfb-listener", sysroot_dir),
             "fast_fs_sim": pool.submit(
                 compile_fast_fs_bridge, bridges_dir / "XsimFastFsSim.dylib", runtime_version=runtime_version
             ),

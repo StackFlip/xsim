@@ -5,14 +5,16 @@ use std::path::{Path, PathBuf};
 
 use xsim_core::oci_pin::OciImagePin;
 use xsim_runtime::{
-    DiscoveredRuntime, RuntimeAddInput, add_runtime, discover_prepared_runtimes,
-    remove_prepared_runtime_tree,
+    DiscoveredRuntime, RuntimeAddInput, RuntimeRefreshInput, add_runtime,
+    discover_prepared_runtimes, refresh_runtime, remove_prepared_runtime_tree,
 };
 
 use crate::execute::{
-    SimctlContext, SimctlOutcome, build_runtime_entries, json_outcome, load_reconciled_state,
+    LoadedState, SimctlContext, SimctlOutcome, build_runtime_entries, json_outcome,
+    load_reconciled_state,
 };
 use crate::session::SessionState;
+use crate::store::StoredDevice;
 use crate::{
     EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_OK, RuntimeAction, RuntimeListJson,
     SimctlCommand, SimctlParseError,
@@ -313,23 +315,69 @@ fn exec_runtime_delete(ctx: &SimctlContext, target: &str) -> SimctlOutcome {
             ),
         );
     };
-    for (dev, &sess_state) in state.set.devices.iter().zip(state.session_states.iter()) {
-        if dev.runtime_identifier == matched.runtime_identifier
-            && matches!(sess_state, SessionState::Booted | SessionState::Standby)
-        {
-            return SimctlOutcome::err(
-                EXIT_INVALID_STATE,
-                format!(
-                    "Unable to delete runtime {} in use by active device {} ({})",
-                    matched.runtime_identifier, dev.name, dev.udid
-                ),
-            );
-        }
+    if let Some(dev) = active_device(&state, matched) {
+        return SimctlOutcome::err(
+            EXIT_INVALID_STATE,
+            format!(
+                "Unable to delete runtime {} in use by active device {} ({})",
+                matched.runtime_identifier, dev.name, dev.udid
+            ),
+        );
     }
     if let Err(err) = remove_prepared_runtime_tree(&matched.prepared_dir, &ctx.paths.runtimes_dir) {
         return SimctlOutcome::err(1, err);
     }
     SimctlOutcome::ok_text(String::new())
+}
+
+fn active_device<'a>(
+    state: &'a LoadedState,
+    runtime: &DiscoveredRuntime,
+) -> Option<&'a StoredDevice> {
+    let devices = state.set.devices.iter().zip(state.session_states.iter());
+    devices
+        .filter(|(_, session)| matches!(session, SessionState::Booted | SessionState::Standby))
+        .map(|(dev, _)| dev)
+        .find(|dev| dev.runtime_identifier == runtime.runtime_identifier)
+}
+
+/// Prepare every installed runtime again that was prepared for another image than `image`.
+/// Returns the identifiers of the refreshed runtimes.
+///
+/// # Errors
+/// Returns an error when a device still uses such a runtime or when a preparation fails.
+pub fn refresh_outdated_runtimes(
+    ctx: &SimctlContext,
+    image: &str,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<Vec<String>, String> {
+    let state = load_reconciled_state(ctx)?;
+    let outdated: Vec<_> = state
+        .runtimes
+        .iter()
+        .filter(|rt| rt.manifest.image != image)
+        .collect();
+    for runtime in &outdated {
+        if let Some(dev) = active_device(&state, runtime) {
+            return Err(format!(
+                "Unable to refresh runtime {} in use by active device {} ({}). Shut the device down first.",
+                runtime.runtime_identifier, dev.name, dev.udid
+            ));
+        }
+    }
+    let mut refreshed = Vec::new();
+    for runtime in outdated {
+        let input = RuntimeRefreshInput {
+            prepared_dir: &runtime.prepared_dir,
+            engine: ctx.engine,
+            image,
+            env_vars: &ctx.env_vars,
+        };
+        refresh_runtime(&input, on_progress)
+            .map_err(|err| format!("refresh {}: {err}", runtime.runtime_identifier))?;
+        refreshed.push(runtime.runtime_identifier.clone());
+    }
+    Ok(refreshed)
 }
 
 fn find_runtime_match<'a>(
@@ -365,7 +413,7 @@ mod tests {
     use crate::execute::execute_simctl;
     use crate::parse_simctl_args;
     use crate::store::{
-        DeviceSet, SessionRecord, StoredDevice, device_layout, save_device_set, save_session_record,
+        DeviceSet, SessionRecord, device_layout, save_device_set, save_session_record,
     };
 
     #[test]
@@ -654,6 +702,10 @@ mod tests {
         let blocked = execute_simctl(&del_cmd, &ctx);
         assert_eq!(blocked.exit_code, EXIT_INVALID_STATE, "{}", blocked.stderr);
         assert!(ctx.paths.runtimes_dir.join("ios/26.5").exists());
+        let refresh = |image: &str| refresh_outdated_runtimes(&ctx, image, &mut |_| {});
+        assert!(refresh("new").unwrap_err().contains("in use"));
+        let same = "ghcr.io/stackflip/xsim-runtime@sha256:00";
+        assert_eq!(refresh(same), Ok(Vec::new()));
 
         let layout = device_layout(&ctx.paths, udid);
         assert!(fs::remove_file(&layout.session_json).is_ok());

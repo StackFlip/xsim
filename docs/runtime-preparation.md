@@ -20,8 +20,9 @@ Keep any external CoreSimulator and dyld cache directories referenced by that ma
 
 For raw DMG preparation, use your own unmodified iOS 26.5 simulator DMG, an
 x86_64 Linux host, a working container engine, the pinned runtime image, accessible
-`/dev/fuse` and at least 20 GiB free before extraction. Allow additional space for
-the image, the extracted runtime and any optional cache.
+`/dev/fuse` and at least 25 GiB free before extraction. With 33 GiB free,
+preparation also builds the shared library cache described below. The runtime
+image needs its own space.
 
 With an image that advertises both `io.stackflip.xsim.prepare=1` and
 `io.stackflip.xsim.catalog=2`, leave `XSIM_CATALOG_DIR` unset to generate locally.
@@ -86,9 +87,27 @@ that the image and slice hashes for `launchd_sim` match the selected runtime.
 These consistency checks cannot authenticate an external producer. Use only
 a trusted local pair for that runtime. The Darling server reads the pair at boot.
 
-An external `--dyld-cache-dir` is optional for preparation. On Fedora 44 with
-SELinux enforcing, both engines installed a runtime without that input but
-Darling failed to mount procfs before Home. See the
+## The shared library cache
+
+Without a shared library cache, every simulator process loads its system
+libraries one by one, and starting a simulator or an app takes longer. The DMG
+contains Apple's cache builder. Preparation keeps the builder and its two
+order files (4 MB) under `sim-resources`, runs it in Darling and stores the
+result (4.4 GiB) under `dyld-cache` in the prepared runtime. The builder's
+container has the access of a simulator boot, no network, and can write only
+to the new cache directory.
+
+The runtime also works without a cache. If the builder fails, or less than 10
+GiB is free after the extraction, preparation says so and continues. A later
+`xsim setup --refresh-runtimes` for a new image tries again with the kept
+builder. Pass `--dyld-cache-dir` to use an existing cache of the same runtime
+files instead. The cache records the inode and modification time of each
+library, so it is valid only for the files it was built from.
+
+## Host and version support
+
+On Fedora 44 with SELinux enforcing, both engines installed a runtime
+without a cache but Darling failed to mount procfs before Home. See the
 [Fedora validation record](onboarding-validation.md).
 The bridges check the x86_64 trampoline instructions
 and simulator kernel exports. Other iOS versions are unsupported for DMG preparation.
@@ -99,7 +118,8 @@ The CLI selects the worker from a local pinned image with label
 `io.stackflip.xsim.prepare=1`. The first offline container mounts the DMG
 read-only and gets FUSE access. Only this unpack worker requests `SYS_ADMIN`
 and `apparmor=unconfined` for mounting and unmounting the DMG. Both workers
-drop other capabilities. The second worker always sets `no-new-privileges`.
+drop other capabilities. The cache builder runs between them as described
+above. The second worker always sets `no-new-privileges`.
 The unpack worker sets it under Podman only: under Docker it runs as the
 invoking user, holds no capabilities itself and can mount the DMG only
 through the image's setuid `fusermount3`, which that option disables.
@@ -136,7 +156,26 @@ The CLI translates paths in the manifest and publishes by directory rename.
 An empty version directory reserved by `xtoolbox apple stage-runtime` is acceptable.
 A populated runtime is preserved. Incomplete staging directories are hidden
 from discovery, including after abrupt termination. Retry with the same inputs
-after correcting the error. A hard kill may leave staging data consuming space.
+after correcting the error. The next preparation removes what a killed one left.
+
+## Updating an installed runtime
+
+A prepared runtime names the image it was prepared for, and its devices keep
+booting with that image after `xsim` is updated. To move installed runtimes to
+the image of the current version, shut their devices down and run:
+
+```sh
+xsim setup --pull --refresh-runtimes
+```
+
+This builds the bridges, signature catalog, indexes and overlay again from the
+unpacked Apple files of the installed runtime. It does not need the DMG or an
+Xcode archive, so these can be deleted once a runtime is prepared. A directory
+passed as `--coresim-root` is not copied and must stay. The Apple files are
+mounted read-only and move into the new directory only after the new parts are
+complete. A failed refresh leaves the installed runtime as it was. If the
+process is killed in the middle of that move, the next refresh undoes it.
+`xsim doctor` reports runtimes that were prepared for another image.
 
 See the [Fedora validation record](onboarding-validation.md) for tested commands,
 SELinux access requirements and remaining installation blockers.

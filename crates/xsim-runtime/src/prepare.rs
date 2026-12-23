@@ -13,11 +13,12 @@ use rustix::fs::RenameFlags;
 use serde_json::Value;
 
 use crate::{
-    ContainerEngine, PreparedRuntimeManifest, discover_prepared_runtimes,
+    ContainerEngine, PreparedRuntimeManifest, discover_prepared_runtimes, dyld_cache,
     runtime_identifier_for_version,
 };
 
 const REQUIRED_LLVM_TOOLS: &[&str] = &["clang-19", "ld64.lld", "llvm-objdump-19"];
+const RUNTIME_ROOT: &str = "RuntimeRoot";
 const DEFAULT_DEV_FUSE_PATH: &str = "/dev/fuse";
 
 /// Inputs for `simctl runtime add <path>`.
@@ -46,12 +47,31 @@ pub struct RuntimeStageResult {
 /// Resolved host prerequisites for `.dmg` runtime preparation (`prepare_runtime.py`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DmgPreflightPlan {
-    pub dmg_path: PathBuf,
+    pub source: RuntimeSource,
     pub coresim_root: PathBuf,
     pub catalog_dir: Option<PathBuf>,
     pub dyld_cache_dir: Option<PathBuf>,
+    /// Apple's shared cache builder, if an earlier preparation kept it.
+    pub cache_builder: Option<PathBuf>,
     pub engine_bin: PathBuf,
     pub backend: Preparation,
+}
+
+/// Where the Apple runtime files of a preparation come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeSource {
+    /// An iOS Simulator `.dmg` to unpack first.
+    Dmg(PathBuf),
+    /// The already unpacked files of an installed runtime.
+    Unpacked(PathBuf),
+}
+
+impl RuntimeSource {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Dmg(path) | Self::Unpacked(path) => path,
+        }
+    }
 }
 
 /// New images carry the compiler and worker. Older digests use the host helper.
@@ -68,14 +88,14 @@ pub enum Preparation {
     },
 }
 
-struct StagingGuard(Option<PathBuf>);
+pub(crate) struct StagingGuard(Option<PathBuf>);
 
 impl StagingGuard {
-    fn arm(path: PathBuf) -> Self {
+    pub(crate) fn arm(path: PathBuf) -> Self {
         Self(Some(path))
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.0 = None;
     }
 }
@@ -205,10 +225,11 @@ pub fn preflight_dmg_add(input: &RuntimeAddInput<'_>) -> Result<DmgPreflightPlan
     {
         let backend = select_backend(input, &engine_bin, catalog.is_none())?;
         return Ok(DmgPreflightPlan {
-            dmg_path: input.path.to_path_buf(),
+            source: RuntimeSource::Dmg(input.path.to_path_buf()),
             coresim_root,
             catalog_dir: catalog,
             dyld_cache_dir: dyld_cache,
+            cache_builder: None,
             engine_bin,
             backend,
         });
@@ -326,6 +347,7 @@ fn commit_staged_dir(
     coresim_override: Option<&Path>,
     on_progress: &mut dyn FnMut(&str),
 ) -> Result<RuntimeStageResult, String> {
+    remove_abandoned_staging(staging_parent, "runtime", on_progress);
     let staging = make_staging_dir(staging_parent, "runtime")?;
     let mut guard = StagingGuard::arm(staging.clone());
     copy_tree_preserving_symlinks(src_dir, &staging)?;
@@ -396,11 +418,12 @@ fn prepare_dmg_runtime(
         )
     })?;
     exclude_from_indexing(input.runtimes_dir)?;
+    remove_abandoned_staging(input.runtimes_dir, "dmg", on_progress);
     let staging = make_staging_dir(input.runtimes_dir, "dmg")?;
     let mut guard = StagingGuard::arm(staging.clone());
     on_progress(&format!(
         "[2/4] Preparing runtime from DMG via OCI `apfs-fuse` ({})...",
-        plan.dmg_path.display()
+        plan.source.path().display()
     ));
     run_prepare_script(&plan, input, &staging, on_progress)?;
     let manifest = PreparedRuntimeManifest::from_file(&staging.join("prepared-manifest.json"))?;
@@ -446,7 +469,11 @@ fn prepare_dmg_runtime(
     })
 }
 
-fn publish_runtime(staging: &Path, dest: &Path, flags: RenameFlags) -> Result<(), String> {
+pub(crate) fn publish_runtime(
+    staging: &Path,
+    dest: &Path,
+    flags: RenameFlags,
+) -> Result<(), String> {
     use rustix::fs::{CWD, renameat_with};
     renameat_with(CWD, staging, CWD, dest, flags).map_err(|e| {
         format!(
@@ -458,7 +485,7 @@ fn publish_runtime(staging: &Path, dest: &Path, flags: RenameFlags) -> Result<()
 
 const NEED_CATALOG: &str = "This preparation backend cannot generate a signature catalog. Supply a verified matching pair via --catalog-dir or XSIM_CATALOG_DIR, or install a catalog-capable image.";
 
-fn select_backend(
+pub(crate) fn select_backend(
     input: &RuntimeAddInput<'_>,
     engine: &Path,
     generate: bool,
@@ -535,7 +562,7 @@ fn select_backend(
     Err(format_dmg_preflight_failure(&issues))
 }
 
-fn bind(cmd: &mut Command, path: &Path, target: &str, mode: &str) -> Result<(), String> {
+pub(crate) fn bind(cmd: &mut Command, path: &Path, target: &str, mode: &str) -> Result<(), String> {
     let path = path
         .canonicalize()
         .map_err(|e| format!("resolve {}: {e}", path.display()))?;
@@ -558,16 +585,17 @@ fn bind_preparation_inputs(
     // Only the private staging tree is shared. Boot mounts the result read-only.
     bind(cmd, output, "/output", "rw,z")?;
     bind(cmd, &plan.coresim_root, "/input/coresim", "ro")?;
+    let unpacked = output.join("RuntimeRoot");
+    let root = match &plan.source {
+        RuntimeSource::Dmg(_) => &unpacked,
+        RuntimeSource::Unpacked(root) => root,
+    };
     if let Some(catalog) = &plan.catalog_dir {
         bind(cmd, catalog, "/input/catalog", "ro")?;
-    } else {
+    }
+    if plan.catalog_dir.is_none() || root != &unpacked {
         // chmod is insufficient. The validator requires an actual read-only mount.
-        bind(
-            cmd,
-            &output.join("RuntimeRoot"),
-            "/output/RuntimeRoot",
-            "ro",
-        )?;
+        bind(cmd, root, "/output/RuntimeRoot", "ro")?;
     }
     bind(cmd, power, "/input/iokit-power-bridge", "ro")?;
     if let Some(cache) = &plan.dyld_cache_dir {
@@ -630,9 +658,18 @@ fn image_command(
             "--cap-add",
             "SYS_ADMIN",
         ]);
-        bind(&mut cmd, &plan.dmg_path, "/ios.dmg", "ro")?;
-        // The private staging directory is the only bind we may relabel.
-        bind(&mut cmd, output, "/var/lib/xsim/unpack", "rw,z")?;
+        bind(&mut cmd, plan.source.path(), "/ios.dmg", "ro")?;
+        // The private staging directories are the only binds we may relabel.
+        bind(
+            &mut cmd,
+            &output.join(RUNTIME_ROOT),
+            "/var/lib/xsim/unpack",
+            "rw,z",
+        )?;
+        if plan.dyld_cache_dir.is_none() {
+            let resources = output.join(dyld_cache::RESOURCES_DIR);
+            bind(&mut cmd, &resources, dyld_cache::RESOURCES_MOUNT, "rw,z")?;
+        }
     } else {
         bind_preparation_inputs(&mut cmd, plan, output, power, env)?;
     }
@@ -653,29 +690,89 @@ fn image_command(
     Ok(cmd)
 }
 
-fn run_image_worker(
+pub(crate) fn run_image_worker(
     plan: &DmgPreflightPlan,
     input: &RuntimeAddInput<'_>,
     staging: &Path,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
-    let root = staging.join("RuntimeRoot");
+    let root = staging.join(RUNTIME_ROOT);
     fs::create_dir(&root).map_err(|e| e.to_string())?;
-    let command = |out: &Path, unpack| {
+    let command = |plan: &DmgPreflightPlan, unpack| {
         image_command(
             plan,
             input.engine,
             input.pinned_image,
-            out,
+            staging,
             input.env_vars,
             unpack,
         )
     };
-    let prepare = command(staging, false)?;
-    run_worker(command(&root, true)?, progress).map_err(|e| format!("DMG extraction: {e}"))?;
-    run_worker(prepare, progress).map_err(|e| format!("Runtime preparation: {e}"))?;
+    // Refuse unusable inputs before the long extraction.
+    command(plan, false)?;
+    let files = match &plan.source {
+        RuntimeSource::Dmg(_) => {
+            if plan.dyld_cache_dir.is_none() {
+                fs::create_dir(staging.join(dyld_cache::RESOURCES_DIR))
+                    .map_err(|e| e.to_string())?;
+            }
+            run_worker(command(plan, true)?, progress)
+                .map_err(|e| format!("DMG extraction: {e}"))?;
+            root
+        }
+        RuntimeSource::Unpacked(files) => files.clone(),
+    };
+    let plan = &with_shared_cache(plan, input, staging, &files, progress);
+    run_worker(command(plan, false)?, progress).map_err(|e| format!("Runtime preparation: {e}"))?;
+    check_worker_output(input, staging, &files)?;
     let receipt = staging.join("prepared-manifest.json");
-    let manifest = PreparedRuntimeManifest::from_file(&receipt)?;
+    if plan.coresim_root.is_dir() {
+        let cs = plan
+            .coresim_root
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        rewrite_json_path_prefixes(&receipt, &[Path::new("/input/coresim")], &cs, Some(&cs))?;
+    }
+    if let Some(cache) = &plan.dyld_cache_dir {
+        let cache = cache.canonicalize().map_err(|e| e.to_string())?;
+        rewrite_json_path_prefixes(&receipt, &[Path::new("/input/dyld")], &cache, None)?;
+    }
+    Ok(())
+}
+
+/// Build the shared library cache unless the plan names one or its builder is not available.
+fn with_shared_cache(
+    plan: &DmgPreflightPlan,
+    input: &RuntimeAddInput<'_>,
+    staging: &Path,
+    runtime_files: &Path,
+    progress: &mut dyn FnMut(&str),
+) -> DmgPreflightPlan {
+    let mut plan = plan.clone();
+    if plan.dyld_cache_dir.is_some() {
+        return plan;
+    }
+    let kept = staging.join(dyld_cache::RESOURCES_DIR);
+    let builder = plan.cache_builder.as_deref().unwrap_or(&kept);
+    if let Some(builder) = dyld_cache::complete_resources(builder) {
+        plan.dyld_cache_dir = dyld_cache::build_shared_cache(
+            &plan,
+            input,
+            runtime_files,
+            &builder,
+            staging,
+            progress,
+        );
+    }
+    plan
+}
+
+fn check_worker_output(
+    input: &RuntimeAddInput<'_>,
+    staging: &Path,
+    runtime_files: &Path,
+) -> Result<(), String> {
+    let manifest = PreparedRuntimeManifest::from_file(&staging.join("prepared-manifest.json"))?;
     if manifest.schema != "xsim-prepared-runtime-v1"
         || manifest.runtime_version != "26.5"
         || manifest.runtime_root != Path::new("/output/RuntimeRoot")
@@ -697,24 +794,16 @@ fn run_image_worker(
         "catalog/ro-hash-index.bin",
         "ino-index.bin",
     ] {
-        let path = staging.join(name);
+        let path = match name.strip_prefix("RuntimeRoot/") {
+            Some(rel) => runtime_files.join(rel),
+            None => staging.join(name),
+        };
         if !path
             .symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.len() > 0)
         {
             return Err(format!("missing or invalid worker output: {name}"));
         }
-    }
-    if plan.coresim_root.is_dir() {
-        let cs = plan
-            .coresim_root
-            .canonicalize()
-            .map_err(|e| e.to_string())?;
-        rewrite_json_path_prefixes(&receipt, &[Path::new("/input/coresim")], &cs, Some(&cs))?;
-    }
-    if let Some(cache) = &plan.dyld_cache_dir {
-        let cache = cache.canonicalize().map_err(|e| e.to_string())?;
-        rewrite_json_path_prefixes(&receipt, &[Path::new("/input/dyld")], &cache, None)?;
     }
     Ok(())
 }
@@ -737,7 +826,7 @@ fn run_prepare_script(
     cmd.args(["-I", "-B"])
         .arg(script)
         .arg("--dmg")
-        .arg(&plan.dmg_path)
+        .arg(plan.source.path())
         .arg("--unpack-runtime-root")
         .arg("--coresim-root")
         .arg(&plan.coresim_root)
@@ -756,7 +845,10 @@ fn run_prepare_script(
     run_worker(cmd, on_progress)
 }
 
-fn run_worker(mut cmd: Command, on_progress: &mut dyn FnMut(&str)) -> Result<(), String> {
+pub(crate) fn run_worker(
+    mut cmd: Command,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<(), String> {
     let mut child = cmd
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -792,7 +884,7 @@ fn run_worker(mut cmd: Command, on_progress: &mut dyn FnMut(&str)) -> Result<(),
     ))
 }
 
-fn apply_child_env(
+pub(crate) fn apply_child_env(
     cmd: &mut Command,
     env_vars: &BTreeMap<String, String>,
     llvm_dir: Option<&Path>,
@@ -994,7 +1086,7 @@ fn resolve_llvm_preflight(
     found_dir
 }
 
-fn resolve_exe_preflight(
+pub(crate) fn resolve_exe_preflight(
     env_vars: &BTreeMap<String, String>,
     name: &str,
     issues: &mut Vec<String>,
@@ -1020,7 +1112,7 @@ fn check_dev_fuse_preflight(env_vars: &BTreeMap<String, String>, issues: &mut Ve
     }
 }
 
-fn format_dmg_preflight_failure(issues: &[String]) -> String {
+pub(crate) fn format_dmg_preflight_failure(issues: &[String]) -> String {
     let mut msg = String::from("cannot prepare raw iOS Simulator `.dmg` runtime cleanly:\n");
     for item in issues {
         msg.push_str("  - ");
@@ -1125,7 +1217,7 @@ fn publication_flags(dest: &Path, version: &str) -> Result<RenameFlags, String> 
     }
 }
 
-fn make_staging_dir(parent: &Path, label: &str) -> Result<PathBuf, String> {
+pub(crate) fn make_staging_dir(parent: &Path, label: &str) -> Result<PathBuf, String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -1135,6 +1227,38 @@ fn make_staging_dir(parent: &Path, label: &str) -> Result<PathBuf, String> {
         .create(&staging)
         .map_err(|e| format!("create staging dir `{}` failed: {e}", staging.display()))?;
     Ok(staging)
+}
+
+/// Remove the staging directories of killed processes, which can hold more than 25 GB each.
+/// Never use this for a refresh, whose staging directory can hold the only copy of the files.
+fn remove_abandoned_staging(parent: &Path, label: &str, progress: &mut dyn FnMut(&str)) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let prefix = format!(".staging-{label}-");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix)?.split_once('-'))
+            .and_then(|(pid, _)| pid.parse::<u32>().ok());
+        // An inaccessible process is not evidence of a dead one.
+        if !Path::new("/proc/self").is_dir()
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            || !pid.is_some_and(|pid| {
+                matches!(
+                    Path::new("/proc").join(pid.to_string()).try_exists(),
+                    Ok(false)
+                )
+            })
+        {
+            continue;
+        }
+        progress("Removing the files of an interrupted preparation...");
+        if let Err(error) = remove_tree_forced(&entry.path()) {
+            progress(&error);
+        }
+    }
 }
 
 fn absolutize_against(path: &Path, parent_existing: &Path) -> Result<PathBuf, String> {
@@ -1217,7 +1341,7 @@ fn copy_one_entry(
     Ok(())
 }
 
-fn rewrite_staged_metadata(
+pub(crate) fn rewrite_staged_metadata(
     staging: &Path,
     old_prefixes: &[&Path],
     new_prefix: &Path,
@@ -1236,7 +1360,7 @@ fn rewrite_staged_metadata(
     Ok(())
 }
 
-fn rewrite_json_path_prefixes(
+pub(crate) fn rewrite_json_path_prefixes(
     json_path: &Path,
     old_prefixes: &[&Path],
     new_prefix: &Path,
@@ -1323,7 +1447,7 @@ impl StripPathCompat for Path {
     }
 }
 
-fn remove_tree_forced(root: &Path) -> Result<(), String> {
+pub(crate) fn remove_tree_forced(root: &Path) -> Result<(), String> {
     let meta = match fs::symlink_metadata(root) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1368,10 +1492,10 @@ fn remove_tree_forced(root: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn fresh_dir(label: &str) -> PathBuf {
+    pub(crate) fn fresh_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -1383,7 +1507,7 @@ mod tests {
         dir
     }
 
-    fn seed_coresim(dir: &Path) {
+    pub(crate) fn seed_coresim(dir: &Path) {
         for rel in [
             "Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Frameworks/SimFramebuffer.framework/Versions/A/SimFramebuffer",
             "Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/Platforms/iphoneos/Library/PrivateFrameworks/SimFramebuffer.framework/SimFramebuffer",
@@ -1408,7 +1532,7 @@ mod tests {
         fs::write(dir.join("entitlements.bin"), b"XSIM_ENTITLEMENTS_V1\n").unwrap();
     }
 
-    fn seed_exec(dir: &Path, name: &str, body: &str) {
+    pub(crate) fn seed_exec(dir: &Path, name: &str, body: &str) {
         fs::create_dir_all(dir).unwrap();
         let p = dir.join(name);
         fs::write(&p, body).unwrap();
@@ -1462,6 +1586,37 @@ mod tests {
         fs::create_dir(&existing).unwrap();
         assert!(publish_runtime(&staging, &existing, RenameFlags::NOREPLACE).is_err());
         assert_eq!(discover_prepared_runtimes(&root).unwrap(), Vec::new());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_staging_directories_of_dead_processes_are_removed() {
+        let root = fresh_dir("abandoned");
+        let mut child = Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let killed = root.join(format!(".staging-dmg-{dead}-1"));
+        fs::create_dir_all(killed.join("RuntimeRoot/sbin")).unwrap();
+        fs::set_permissions(
+            killed.join("RuntimeRoot"),
+            fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        let running = make_staging_dir(&root, "dmg").unwrap();
+        let kept = [
+            format!(".staging-refresh-{dead}-1"),
+            format!(".staging-dmg-{dead}"),
+            ".staging-dmg-x-1".to_owned(),
+            "ios".to_owned(),
+        ];
+        for name in &kept {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        let mut shown = 0;
+        remove_abandoned_staging(&root, "dmg", &mut |_| shown += 1);
+        assert!(!killed.exists() && running.is_dir());
+        assert!(kept.iter().all(|name| root.join(name).is_dir()));
+        assert_eq!(shown, 1);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1687,13 +1842,16 @@ print("{}")
     #[test]
     fn generated_catalog_uses_readonly_runtime_only_during_preparation() {
         let root = fresh_dir("catalog-bind");
-        fs::create_dir(root.join("RuntimeRoot")).unwrap();
+        for name in [RUNTIME_ROOT, dyld_cache::RESOURCES_DIR] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
         for engine in [ContainerEngine::Docker, ContainerEngine::Podman] {
             let plan = DmgPreflightPlan {
-                dmg_path: "/dev/null".into(),
+                source: RuntimeSource::Dmg("/dev/null".into()),
                 coresim_root: "/usr".into(),
                 catalog_dir: None,
                 dyld_cache_dir: None,
+                cache_builder: None,
                 engine_bin: engine.as_str().into(),
                 backend: Preparation::Image {
                     image_id: "fixture".into(),
@@ -1853,12 +2011,17 @@ mod worker_tests {
 
     #[test]
     fn worker_is_offline_and_limits_access_by_phase() {
+        let root = tests::fresh_dir("worker-access");
+        for name in [RUNTIME_ROOT, dyld_cache::RESOURCES_DIR] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
         for engine in [ContainerEngine::Docker, ContainerEngine::Podman] {
             let plan = DmgPreflightPlan {
-                dmg_path: "/dev/null".into(),
+                source: RuntimeSource::Dmg("/dev/null".into()),
                 coresim_root: "/usr".into(),
                 catalog_dir: Some("/etc".into()),
                 dyld_cache_dir: None,
+                cache_builder: None,
                 engine_bin: engine.as_str().into(),
                 backend: Preparation::Image {
                     image_id: "fixture".to_owned(),
@@ -1870,7 +2033,7 @@ mod worker_tests {
                     &plan,
                     engine,
                     "image@sha256:fixture",
-                    Path::new("/tmp"),
+                    &root,
                     &BTreeMap::new(),
                     unpack,
                 )
@@ -1910,9 +2073,10 @@ mod worker_tests {
                     args.split_whitespace()
                         .filter(|arg| arg.ends_with(":rw,z"))
                         .count(),
-                    1
+                    1 + usize::from(unpack)
                 );
             }
         }
+        fs::remove_dir_all(root).unwrap();
     }
 }

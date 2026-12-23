@@ -122,6 +122,9 @@ const _: () = assert!(
 pub const CONTAINER_BOOT_READINESS_MOUNT: &str =
     "/usr/local/libexec/xsim/in_container_boot_readiness.py";
 
+/// Reports whether `SELinux` enforces its policy.
+pub(crate) const SELINUX_ENFORCE: &str = "/sys/fs/selinux/enforce";
+
 /// In-container read-only mount point for staged `dyld_sim_shared_cache` files.
 pub const CONTAINER_DYLD_CACHE_MOUNT: &str = "/var/lib/xsim/dyld-cache";
 /// In-container path where `in_container_boot.py` is bind-mounted read-only.
@@ -657,7 +660,58 @@ impl ContainerIsolationProfile {
         }
     }
 
-    fn configure_selinux(&mut self, enforce: &Path) {
+    /// Append the engine options of this profile.
+    pub(crate) fn push_flags(&self, engine: ContainerEngine, argv: &mut Vec<String>) {
+        match self.network {
+            ContainerNetworkMode::Host => argv.push("--network=host".to_owned()),
+            ContainerNetworkMode::PastaLoopback if engine == ContainerEngine::Podman => {
+                argv.push("--network=pasta:-T,auto,-t,none,-u,none".to_owned());
+            }
+            ContainerNetworkMode::PastaLoopback | ContainerNetworkMode::EngineDefault => {}
+        }
+        if engine == ContainerEngine::Podman && self.userns == PodmanUsernsMode::KeepId {
+            argv.push("--userns=keep-id".to_owned());
+        }
+        argv.push("--user".to_owned());
+        argv.push(format!("{}:{}", self.identity.uid, self.identity.gid));
+        if self.fuse_device {
+            argv.push("--device".to_owned());
+            argv.push("/dev/fuse".to_owned());
+        }
+        if self.drop_all_caps {
+            argv.push("--cap-drop".to_owned());
+            argv.push("ALL".to_owned());
+        }
+        for cap in &self.added_caps {
+            argv.push("--cap-add".to_owned());
+            argv.push(cap.clone());
+        }
+        if self.no_new_privileges {
+            argv.push("--security-opt".to_owned());
+            argv.push("no-new-privileges:true".to_owned());
+        }
+        if self.mac == MacPosture::AppArmorUnconfined {
+            argv.push("--security-opt".to_owned());
+            argv.push("apparmor=unconfined".to_owned());
+        }
+        if self.selinux == SelinuxPosture::LabelDisabled {
+            argv.push("--security-opt".to_owned());
+            argv.push("label=disable".to_owned());
+        }
+        match &self.seccomp {
+            ContainerSeccompPosture::EngineDefault => {}
+            ContainerSeccompPosture::CustomProfile(path) => {
+                argv.push("--security-opt".to_owned());
+                argv.push(format!("seccomp={}", path.display()));
+            }
+            ContainerSeccompPosture::UnconfinedDebug => {
+                argv.push("--security-opt".to_owned());
+                argv.push("seccomp=unconfined".to_owned());
+            }
+        }
+    }
+
+    pub(crate) fn configure_selinux(&mut self, enforce: &Path) {
         // The container domain cannot mount Darling's procfs or connect to host mDNS.
         // Keep engine defaults unless selinuxfs explicitly reports enforcing mode.
         self.selinux = if fs::read_to_string(enforce).is_ok_and(|value| value.trim() == "1") {
@@ -987,7 +1041,7 @@ impl ContainerLaunchOptions {
         );
         options
             .isolation
-            .configure_selinux(Path::new("/sys/fs/selinux/enforce"));
+            .configure_selinux(Path::new(SELINUX_ENFORCE));
         if cache_free && host_ram.is_some_and(|bytes| bytes >= 11 * GIB) {
             // Cache-free app launches overlap cold SpringBoard extension startup.
             // Swap-cached pages can count against both the RAM and swap limits.
@@ -1556,7 +1610,7 @@ impl PreparedSessionLaunch {
             "--name".to_owned(),
             format!("xsim-{}", self.session_id),
         ];
-        self.push_isolation_flags(&mut argv, &opts.isolation);
+        opts.isolation.push_flags(self.engine, &mut argv);
         push_resource_cap_flags(&mut argv, &opts.resources);
         self.push_bind_mounts(&mut argv, opts.etc_overlay_dir.as_deref())?;
         self.push_env_vars(&mut argv);
@@ -1566,56 +1620,6 @@ impl PreparedSessionLaunch {
         argv.push(self.manifest.image.clone());
         self.push_container_cmd(&mut argv);
         Ok((self.engine.binary_name(), argv))
-    }
-
-    fn push_isolation_flags(&self, argv: &mut Vec<String>, iso: &ContainerIsolationProfile) {
-        match iso.network {
-            ContainerNetworkMode::Host => argv.push("--network=host".to_owned()),
-            ContainerNetworkMode::PastaLoopback if self.engine == ContainerEngine::Podman => {
-                argv.push("--network=pasta:-T,auto,-t,none,-u,none".to_owned());
-            }
-            ContainerNetworkMode::PastaLoopback | ContainerNetworkMode::EngineDefault => {}
-        }
-        if self.engine == ContainerEngine::Podman && iso.userns == PodmanUsernsMode::KeepId {
-            argv.push("--userns=keep-id".to_owned());
-        }
-        argv.push("--user".to_owned());
-        argv.push(format!("{}:{}", iso.identity.uid, iso.identity.gid));
-        if iso.fuse_device {
-            argv.push("--device".to_owned());
-            argv.push("/dev/fuse".to_owned());
-        }
-        if iso.drop_all_caps {
-            argv.push("--cap-drop".to_owned());
-            argv.push("ALL".to_owned());
-        }
-        for cap in &iso.added_caps {
-            argv.push("--cap-add".to_owned());
-            argv.push(cap.clone());
-        }
-        if iso.no_new_privileges {
-            argv.push("--security-opt".to_owned());
-            argv.push("no-new-privileges:true".to_owned());
-        }
-        if iso.mac == MacPosture::AppArmorUnconfined {
-            argv.push("--security-opt".to_owned());
-            argv.push("apparmor=unconfined".to_owned());
-        }
-        if iso.selinux == SelinuxPosture::LabelDisabled {
-            argv.push("--security-opt".to_owned());
-            argv.push("label=disable".to_owned());
-        }
-        match &iso.seccomp {
-            ContainerSeccompPosture::EngineDefault => {}
-            ContainerSeccompPosture::CustomProfile(path) => {
-                argv.push("--security-opt".to_owned());
-                argv.push(format!("seccomp={}", path.display()));
-            }
-            ContainerSeccompPosture::UnconfinedDebug => {
-                argv.push("--security-opt".to_owned());
-                argv.push("seccomp=unconfined".to_owned());
-            }
-        }
     }
 
     fn validate(&self) -> Result<(), RuntimeSpecError> {

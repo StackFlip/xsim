@@ -339,10 +339,11 @@ pub fn try_run_streaming_stdio(
 }
 
 impl CliInvocation<'_> {
-    /// Serve RPC, MCP, or streaming `simctl` / `setup --pull` commands interactively, returning exit code when handled.
+    /// Serve RPC, MCP, or streaming `simctl` / `setup` commands interactively, returning exit code when handled.
     #[must_use]
     pub fn try_run_streaming_stdio(&self) -> Option<i32> {
-        if self.cmd == "setup" && self.rest.iter().any(|arg| arg == "--pull") {
+        let is_slow_setup = |arg: &String| arg == "--pull" || arg == "--refresh-runtimes";
+        if self.cmd == "setup" && self.rest.iter().any(is_slow_setup) {
             return Some(self.run_streaming_setup());
         }
         if self.cmd == "simctl" && simctl_command_streams_stdio(&self.rest) {
@@ -665,7 +666,10 @@ fn collect_doctor_checks(
 ) -> (Vec<DoctorCheck>, usize) {
     let engine_check = doctor_engine_check(engine, probe);
     let image_check = doctor_image_check(engine, pinned_oci_ref, engine_check.ok, env_vars);
-    let (runtime_check, rt_count) = doctor_runtime_check(&paths.runtimes_dir);
+    let (runtime_check, rt_count) = doctor_runtime_check(
+        &paths.runtimes_dir,
+        &xsim_simctl::session::active_image(env_vars, pinned_oci_ref),
+    );
     let fuse_check = doctor_fuse_check(env_vars);
     (
         vec![engine_check, image_check, runtime_check, fuse_check],
@@ -755,7 +759,7 @@ fn doctor_image_check(
     }
 }
 
-fn doctor_runtime_check(runtimes_dir: &Path) -> (DoctorCheck, usize) {
+fn doctor_runtime_check(runtimes_dir: &Path, image: &str) -> (DoctorCheck, usize) {
     match discover_prepared_runtimes(runtimes_dir) {
         Ok(runtimes) if !runtimes.is_empty() => {
             let versions: Vec<&str> = runtimes
@@ -763,6 +767,7 @@ fn doctor_runtime_check(runtimes_dir: &Path) -> (DoctorCheck, usize) {
                 .map(|rt| rt.manifest.runtime_version.as_str())
                 .collect();
             let count = runtimes.len();
+            let outdated = runtimes.iter().any(|rt| rt.manifest.image != image);
             (
                 DoctorCheck {
                     id: "xsim_runtime",
@@ -773,7 +778,7 @@ fn doctor_runtime_check(runtimes_dir: &Path) -> (DoctorCheck, usize) {
                         runtimes_dir.display(),
                         versions.join(", ")
                     ),
-                    remediation: None,
+                    remediation: outdated.then(|| setup::OUTDATED_RUNTIME_HINT.to_owned()),
                 },
                 count,
             )
@@ -1438,6 +1443,27 @@ mod tests {
             serde_json::from_str(&ready_json.stdout).map_err(|e| e.to_string())?;
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["prepared_runtimes_count"], 1);
+        // The runtime was prepared for another image than the one that would boot.
+        assert!(ready_text.stdout.contains("--refresh-runtimes"));
+        let own = "ghcr.io/stackflip/xsim-runtime:v1-dev".to_owned();
+        env.insert("XSIM_OCI_IMAGE".to_owned(), own);
+        let current = run_cli(&["doctor".to_owned()], &env);
+        assert!(!current.stdout.contains("--refresh-runtimes"));
+        let args = ["setup", "--refresh-runtimes", "--json"].map(str::to_owned);
+        let nothing = run_cli(&args, &env);
+        assert_eq!(nothing.exit_code, 0, "{}", nothing.stderr);
+        assert!(nothing.stderr.contains("already prepared"));
+        let pull = ["setup", "--pull"].map(str::to_owned);
+        assert!(!run_cli(&pull, &env).stderr.contains("--refresh-runtimes"));
+        let report: serde_json::Value =
+            serde_json::from_str(&nothing.stdout).map_err(|e| e.to_string())?;
+        assert_eq!(report["refreshed_runtimes"], serde_json::json!([]));
+        env.insert("XSIM_OCI_IMAGE".to_owned(), "another".to_owned());
+        assert!(run_cli(&pull, &env).stderr.contains("--refresh-runtimes"));
+        let failed = run_cli(&args, &env);
+        assert_eq!(failed.exit_code, 1);
+        assert_eq!(failed.stdout, "");
+        assert!(failed.stderr.contains("iOS-26-5"), "{}", failed.stderr);
 
         env.insert(
             "XSIM_RUNTIMES_DIR".to_owned(),

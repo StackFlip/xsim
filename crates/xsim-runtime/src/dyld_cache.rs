@@ -1,0 +1,227 @@
+//! Build the shared library cache of a runtime while the runtime is prepared.
+//!
+//! Without the cache every simulator process loads its system libraries one by one. Apple's
+//! cache builder comes with the runtime and runs in Darling with the access that a boot has.
+//! The runtime also works without a cache, so a failed build does not fail the preparation.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::manifest::{
+    CONTAINER_DYLD_CACHE_MOUNT, ContainerIsolationProfile, ContainerNetworkMode, PodmanUsernsMode,
+    SELINUX_ENFORCE,
+};
+use crate::prepare::{
+    DmgPreflightPlan, Preparation, RuntimeAddInput, apply_child_env, bind, remove_tree_forced,
+    run_worker,
+};
+use crate::{CONTAINER_RUNTIME_MOUNT, ContainerEngine};
+
+/// Holds the finished cache inside a prepared runtime.
+const CACHE_DIR: &str = "dyld-cache";
+/// Holds Apple's cache builder inside a prepared runtime, for a later refresh.
+pub(crate) const RESOURCES_DIR: &str = "sim-resources";
+pub(crate) const RESOURCES_MOUNT: &str = "/var/lib/xsim/sim-resources";
+pub(crate) const BUILDER_FILES: &[&str] = &[
+    "update_dyld_sim_shared_cache",
+    "dylib-order.txt",
+    "dirty-data-segments-order.txt",
+];
+
+/// Return `dir` if it holds everything that the cache builder needs.
+pub(crate) fn complete_resources(dir: &Path) -> Option<PathBuf> {
+    BUILDER_FILES
+        .iter()
+        .all(|name| dir.join(name).is_file())
+        .then(|| dir.to_path_buf())
+}
+
+/// Build the cache for `runtime_files` below `staging`. Reports why there is none on failure.
+pub(crate) fn build_shared_cache(
+    plan: &DmgPreflightPlan,
+    input: &RuntimeAddInput<'_>,
+    runtime_files: &Path,
+    resources: &Path,
+    staging: &Path,
+    progress: &mut dyn FnMut(&str),
+) -> Option<PathBuf> {
+    let cache = staging.join(CACHE_DIR);
+    let built = fs::create_dir(&cache)
+        .map_err(|e| format!("create `{}`: {e}", cache.display()))
+        .and_then(|()| cache_command(plan, input, runtime_files, resources, &cache))
+        .and_then(|command| run_worker(command, progress));
+    let Err(error) = built else {
+        return Some(cache);
+    };
+    progress(&format!(
+        "Continuing without a shared library cache, so starting simulators and apps takes longer: {error}"
+    ));
+    if let Err(error) = remove_tree_forced(&cache) {
+        progress(&error);
+    }
+    None
+}
+
+fn cache_command(
+    plan: &DmgPreflightPlan,
+    input: &RuntimeAddInput<'_>,
+    runtime_files: &Path,
+    resources: &Path,
+    cache: &Path,
+) -> Result<Command, String> {
+    let Preparation::Image { image_id, .. } = &plan.backend else {
+        return Err("missing image worker".into());
+    };
+    let mut cmd = Command::new(&plan.engine_bin);
+    apply_child_env(&mut cmd, input.env_vars, None);
+    cmd.args(["run", "--rm", "--pull=never", "--network=none"]);
+    let mut flags = Vec::new();
+    isolation(input.engine).push_flags(input.engine, &mut flags);
+    cmd.args(flags);
+    // Darling's prefix cannot be on the overlay filesystem of the container.
+    cmd.args(["--tmpfs", "/tmp/xsim-dyld:rw,exec,mode=1777,size=256m"]);
+    bind(&mut cmd, runtime_files, CONTAINER_RUNTIME_MOUNT, "ro")?;
+    bind(&mut cmd, resources, RESOURCES_MOUNT, "ro")?;
+    // Private to this preparation until it is published.
+    bind(&mut cmd, cache, CONTAINER_DYLD_CACHE_MOUNT, "rw,z")?;
+    cmd.args([
+        input.pinned_image,
+        "python3",
+        "-I",
+        "-B",
+        "/opt/xsim/runtime/prepare_worker.py",
+        "dyld-cache",
+        input.engine.as_str(),
+        input.pinned_image,
+        image_id,
+    ]);
+    Ok(cmd)
+}
+
+fn isolation(engine: ContainerEngine) -> ContainerIsolationProfile {
+    let mut profile = ContainerIsolationProfile::for_engine(engine);
+    // Rootless Podman then maps the container's root to the invoking user, who must own the cache.
+    profile.userns = PodmanUsernsMode::EngineDefault;
+    profile.network = ContainerNetworkMode::EngineDefault;
+    profile.configure_selinux(Path::new(SELINUX_ENFORCE));
+    profile
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prepare::RuntimeSource;
+    use crate::prepare::tests::{fresh_dir, seed_exec};
+    use std::collections::BTreeMap;
+
+    fn plan(engine_bin: &Path) -> DmgPreflightPlan {
+        DmgPreflightPlan {
+            source: RuntimeSource::Dmg("/dev/null".into()),
+            coresim_root: "/usr".into(),
+            catalog_dir: None,
+            dyld_cache_dir: None,
+            cache_builder: None,
+            engine_bin: engine_bin.to_path_buf(),
+            backend: Preparation::Image {
+                image_id: "fixture".into(),
+                power: "/bin/true".into(),
+            },
+        }
+    }
+
+    fn input<'a>(
+        engine: ContainerEngine,
+        dir: &'a Path,
+        env_vars: &'a BTreeMap<String, String>,
+    ) -> RuntimeAddInput<'a> {
+        RuntimeAddInput {
+            path: dir,
+            coresim_root: None,
+            catalog_dir: None,
+            dyld_cache_dir: None,
+            runtimes_dir: dir,
+            engine,
+            pinned_image: "image@sha256:fixture",
+            env_vars,
+        }
+    }
+
+    #[test]
+    fn builder_runs_offline_and_can_write_only_the_cache() {
+        let env = BTreeMap::new();
+        for engine in [ContainerEngine::Docker, ContainerEngine::Podman] {
+            let cmd = cache_command(
+                &plan(Path::new(engine.as_str())),
+                &input(engine, Path::new("/usr"), &env),
+                Path::new("/usr"),
+                Path::new("/etc"),
+                Path::new("/tmp"),
+            )
+            .unwrap();
+            let args = cmd
+                .get_args()
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(args.matches("--network").count(), 1, "{args}");
+            assert!(args.contains("--network=none") && args.contains("--cap-drop ALL"));
+            assert!(!args.contains("--privileged") && !args.contains("seccomp=unconfined"));
+            assert!(args.contains("/usr:/ios-mount:ro"));
+            assert!(args.contains(":/var/lib/xsim/sim-resources:ro"));
+            assert_eq!(args.matches(":rw,z").count(), 1, "{args}");
+            assert!(args.contains(":/var/lib/xsim/dyld-cache:rw,z"));
+            // The cache files must belong to the invoking user under both engines.
+            assert!(!args.contains("keep-id"));
+            assert_eq!(
+                args.contains("--user 0:0"),
+                engine == ContainerEngine::Podman
+            );
+        }
+    }
+
+    #[test]
+    fn failed_build_leaves_no_cache_and_says_why() {
+        let root = fresh_dir("cache-build");
+        let env = BTreeMap::new();
+        let engine = root.join("bin/podman");
+        for (body, works) in [
+            ("#!/bin/sh\nexit 0\n", true),
+            ("#!/bin/sh\necho 'no dylibs' >&2\nexit 1\n", false),
+        ] {
+            seed_exec(&root.join("bin"), "podman", body);
+            let staging = root.join(if works { "good" } else { "bad" });
+            fs::create_dir(&staging).unwrap();
+            let mut shown = Vec::new();
+            let cache = build_shared_cache(
+                &plan(&engine),
+                &input(ContainerEngine::Podman, &root, &env),
+                &root,
+                &root,
+                &staging,
+                &mut |line| shown.push(line.to_owned()),
+            );
+            assert_eq!(cache.is_some(), works);
+            assert_eq!(staging.join(CACHE_DIR).exists(), works);
+            assert_eq!(
+                shown
+                    .iter()
+                    .any(|l| l.contains("takes longer") && l.contains("no dylibs")),
+                !works
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incomplete_builder_files_are_not_used() {
+        let root = fresh_dir("cache-resources");
+        assert_eq!(complete_resources(&root), None);
+        for name in BUILDER_FILES {
+            assert_eq!(complete_resources(&root), None);
+            fs::write(root.join(name), b"x").unwrap();
+        }
+        assert_eq!(complete_resources(&root), Some(root.clone()));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
