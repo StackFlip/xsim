@@ -215,6 +215,17 @@ class RuntimeStagingTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE((adapters / name).stat().st_mode), 0o555)
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
             self.assertEqual(stat.S_IMODE((self.darling / "private/var/tmp").stat().st_mode), 0o1777)
+            voices = "System/Library/PrivateFrameworks/TextToSpeechMauiSupport.framework"
+            self.assertEqual(
+                os.readlink(self.darling / voices),
+                f"/Volumes/SystemRoot/var/lib/xsim/overlay/{voices}",
+            )
+
+    def test_a_real_host_framework_is_not_replaced(self) -> None:
+        make_context(self.context, 62)
+        write_fixture(self.darling / "System/Library/PrivateFrameworks/TextToSpeechMauiSupport.framework/Info.plist")
+        with self.assertRaises(FileExistsError):
+            oci_build.stage_runtime_context(self.context, "x86_64")
 
     def test_staging_rejects_redirected_private_tmp(self) -> None:
         make_context(self.context, 62)

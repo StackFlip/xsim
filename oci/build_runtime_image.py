@@ -109,6 +109,12 @@ DARLING_ROOTFS_PRUNE_DENYLIST: PruneDenylist = {
     "suffixes": (".a", ".h"),
 }
 
+# Simulator services open these at their macOS path, without the root directory of the simulator.
+HOST_FRAMEWORKS_FROM_RUNTIME = (
+    # axassetsd lists the speech voices below its `TTSResources`.
+    "TextToSpeechMauiSupport.framework",
+)
+
 
 @dataclass(frozen=True)
 class ForkPin:
@@ -575,6 +581,17 @@ def stage_preparation(context: Path) -> None:
     prepare_runtime.compile_appctl_bridge(root / "prebuilt/xsim-appctl", sdk_root=require_ios_sim_sdk())
 
 
+def link_host_frameworks(rootfs: Path) -> None:
+    """Link macOS frameworks that simulator services open below `/` to the copies in the simulator runtime."""
+    directory = _staging_path(rootfs, "usr/libexec/darling/System/Library/PrivateFrameworks")
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in HOST_FRAMEWORKS_FROM_RUNTIME:
+        link = directory / name
+        if link.is_symlink():
+            link.unlink()
+        link.symlink_to(f"/Volumes/SystemRoot/var/lib/xsim/overlay/System/Library/PrivateFrameworks/{name}")
+
+
 def stage_runtime_context(context_dir: Path, arch: str) -> dict[str, object]:
     """Finalize the COPY sources after build_adapters.py has consumed the full rootfs."""
     machines = validate_staged_elf_arches(context_dir, arch)
@@ -585,6 +602,7 @@ def stage_runtime_context(context_dir: Path, arch: str) -> dict[str, object]:
     tmp = _staging_path(rootfs, "usr/libexec/darling/private/var/tmp")
     tmp.mkdir(parents=True, exist_ok=True)
     tmp.chmod(0o1777)
+    link_host_frameworks(rootfs)
 
     source = _staging_path(rootfs, "usr/bin/darling")
     destination = _staging_path(context_dir, "darling")
