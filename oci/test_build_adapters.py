@@ -362,6 +362,7 @@ class BootstrapSpawnCallsiteTests(unittest.TestCase):
     clang = shutil.which("clang-19") or shutil.which("clang")
 
     def run_harness(self, defines: tuple[str, ...]) -> None:
+        assert self.clang is not None
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "harness.c"
             source.write_text(SPAWN_HARNESS, encoding="utf-8")
@@ -380,6 +381,7 @@ class BootstrapSpawnCallsiteTests(unittest.TestCase):
 
     @unittest.skipUnless(clang, "requires clang")
     def test_arm64_build_without_a_special_callsite_is_rejected(self) -> None:
+        assert self.clang is not None
         defines = ARM64_DEFINES[:2]
         source = KERNEL_ADAPTERS / "bootstrap_spawn_interpose.c"
         command = [self.clang, "--target=arm64-apple-macos11.0", "-ffreestanding", "-fsyntax-only", UUID_DEFINE]
@@ -396,6 +398,7 @@ class RuntimeLaunchIdentityTests(unittest.TestCase):
 
     @unittest.skipUnless(clang, "requires clang")
     def test_each_architecture_checks_its_own_library(self) -> None:
+        assert self.clang is not None
         source = KERNEL_ADAPTERS / "bootstrap_runtime_launch.c"
         uuids = {"x86_64": "fe19548732943c048c3286d3b8ea3735", "arm64": "bba9357d799937cc84cf7d6f302848b9"}
         cpus = {"x86_64": "0x01000007", "arm64": "0x0100000c"}
@@ -419,6 +422,7 @@ class FilesystemSymbolNameTests(unittest.TestCase):
 
     @unittest.skipUnless(clang, "requires clang")
     def test_statfs_uses_the_names_of_the_architecture(self) -> None:
+        assert self.clang is not None
         source = KERNEL_ADAPTERS / "filesystem_enumeration_bridge.c"
         wanted = {
             "x86_64": ("_statfs$INODE64", "_fstatfs$INODE64"),
@@ -574,6 +578,7 @@ class AppleImageCheckTests(unittest.TestCase):
     clang = shutil.which("clang-19") or shutil.which("clang")
 
     def compile_checks(self, tmp: Path, arch: str) -> Path:
+        assert self.clang is not None
         # The checks only read bytes, so they run here with the constants of either architecture.
         # `constructor=used` keeps the adapters' load-time setup from running outside a simulator.
         defines = ["-U__x86_64__", "-D__aarch64__"] if arch == "arm64" else []

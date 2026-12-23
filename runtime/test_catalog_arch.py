@@ -4,7 +4,6 @@ import hashlib
 import importlib.util
 import struct
 import subprocess
-import sys
 import unittest
 from pathlib import Path
 
@@ -126,4 +125,4 @@ class SystemPythonTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    sys.exit(unittest.main())
+    unittest.main()
