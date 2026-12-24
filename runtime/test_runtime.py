@@ -48,6 +48,7 @@ from runtime import (  # noqa: E402
     profile_boot_timeline,
     xctest_runner,
 )
+from runtime.device_types import PROFILES, write_device_types  # noqa: E402
 
 BANNED_HOST_TOKENS = (
     "/home/" + "sal",
@@ -5438,6 +5439,42 @@ class DeviceProfileTests(unittest.TestCase):
                 )
                 self.assertEqual(manifest["coresim"]["device_type_name"], "iPhone 17e")
                 self.assertEqual(env["SIMULATOR_ARCHS"], "x86_64")
+
+    def test_own_description_comes_before_the_one_from_xcode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prepared, xcode = Path(tmp) / "prepared", Path(tmp) / "xcode"
+            write_device_types(prepared / "devices")
+            write_device_types(xcode)
+            resources = PROFILES / "iPhone 13.simdevicetype/Contents/Resources"
+            manifest = {"coresim": {"device_profile_rel": str(resources / "profile.plist")}}
+
+            def environment() -> dict[str, str]:
+                with (
+                    mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", str(prepared)),
+                    mock.patch.dict(os.environ, {"XSIM_DEVICE_TYPE_NAME": "", "XSIM_DISPLAY_SCALE": ""}),
+                ):
+                    return in_container_boot.build_base_environment(
+                        runtime_root=xcode,
+                        coresim_root=xcode,
+                        manifest=manifest,
+                        data_darwin="/data",
+                        host_home_darwin="/home",
+                        udid="sample",
+                        dyld_cache_darwin=None,
+                    )
+
+            own = environment()
+            self.assertEqual(own["SIMULATOR_PRODUCT_CLASS"], "D17")
+            self.assertEqual(
+                own["SIMULATOR_CAPABILITIES"],
+                f"{in_container_boot.darwin_path(str(prepared))}/devices/{resources}/capabilities.plist",
+            )
+            self.assertIn("SIMULATOR_EXTENDED_DISPLAY_PROPERTIES", own)
+            self.assertNotIn("SIMULATOR_VERSION_INFO", own)
+
+            shutil.rmtree(prepared / "devices")
+            coresim = in_container_boot.darwin_path(in_container_boot.CONTAINER_CORESIM_MOUNT)
+            self.assertEqual(environment()["SIMULATOR_CAPABILITIES"], f"{coresim}/{resources}/capabilities.plist")
 
 
 class HomeSamplingTests(unittest.TestCase):

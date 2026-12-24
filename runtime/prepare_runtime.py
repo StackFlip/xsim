@@ -41,6 +41,7 @@ from runtime.common import (  # noqa: E402
     sha256_bytes,
     sha256_file,
 )
+from runtime.device_types import write_device_types  # noqa: E402
 from runtime.phase_g_webinspector_bridge import compile_webinspector_bridge  # noqa: E402
 from runtime.phase_g_xcuitest_bridge import compile_xcuitest_bridge  # noqa: E402
 from runtime.phase_h_net_bridge import compile_net_proxy_bridge  # noqa: E402
@@ -2595,6 +2596,7 @@ def prepare_runtime(
         "overlay": overlay_info,
         "ino_index": ino_index_info,
     }
+    write_device_types(out_dir / "devices")
     manifest_path = out_dir / "prepared-manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
@@ -2647,6 +2649,7 @@ def rebuild_bridges_only(
         bridges_dir=out_dir / "bridges",
         overlay_dir=out_dir / "overlay",
     )
+    write_device_types(out_dir / "devices")
     manifest["bridges"] = bridges
     manifest["overlay"] = overlay_info
     tsv_path = out_dir / "catalog" / "server.v2.tsv"

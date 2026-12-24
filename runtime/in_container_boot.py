@@ -556,7 +556,11 @@ def build_base_environment(
             "device_type_name": selected,
             "device_profile_rel": str(bundle / "Contents/Resources/profile.plist"),
         }
-    profile_path = coresim_root / coresim_meta["device_profile_rel"]
+    profile_root, profile_darwin = coresim_root, coresim_darwin
+    own_devices = Path(CONTAINER_PREPARED_MOUNT) / "devices"
+    if (own_devices / coresim_meta["device_profile_rel"]).is_file():
+        profile_root, profile_darwin = own_devices, darwin_path(str(own_devices))
+    profile_path = profile_root / coresim_meta["device_profile_rel"]
     profile = plistlib.loads(profile_path.read_bytes())
     native_scale = max(1, int(float(profile["mainScreenScale"])))
     scale_env = os.environ.get("XSIM_DISPLAY_SCALE", "").strip()
@@ -571,7 +575,7 @@ def build_base_environment(
         env["SIMULATOR_MAINSCREEN_PITCH"] = f"{float(profile['mainScreenHeightDPI']):f}"
     caps_path = profile_path.with_name("capabilities.plist")
     if caps_path.is_file():
-        env["SIMULATOR_CAPABILITIES"] = f"{coresim_darwin}/{caps_path.relative_to(coresim_root)}"
+        env["SIMULATOR_CAPABILITIES"] = f"{profile_darwin}/{caps_path.relative_to(profile_root)}"
     if profile.get("supportedFeaturesConditionalOnRuntime", {}).get("com.apple.carplay"):
         ext = f"{data_darwin}/Library/Application Support/Simulator/extended_display.plist"
         env["IPHONE_TVOUT_EXTENDED_PROPERTIES"] = ext
