@@ -343,12 +343,15 @@ fn spawn_connection(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
     }));
 }
 
-struct HttpRequest {
-    method: String,
-    path: String,
-    query: String,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
+/// One parsed `HTTP/1.1` request.
+#[derive(Debug)]
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    /// Header names are in lower case.
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
 }
 
 #[derive(Debug, Serialize)]
@@ -395,9 +398,11 @@ impl HttpResponder<'_> {
     }
 }
 
-struct RequestReader {
-    stream: Box<dyn BidirStream>,
-    deadline: Option<Instant>,
+/// Reads a request with one deadline for all of it, so that a slow peer cannot stretch it.
+#[derive(Debug)]
+pub struct RequestReader {
+    pub stream: Box<dyn BidirStream>,
+    pub deadline: Option<Instant>,
 }
 
 impl Read for RequestReader {
@@ -2438,7 +2443,12 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-fn parse_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<HttpRequest>> {
+/// Read one request. `None` means that the peer closed the connection between requests.
+///
+/// # Errors
+/// Returns `InvalidData` for a malformed request, `FileTooLarge` for an oversized body, and
+/// otherwise the error of the connection.
+pub fn parse_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<HttpRequest>> {
     let req_line = read_http_line(reader)?;
     if req_line.is_empty() {
         return Ok(None);
@@ -2520,7 +2530,8 @@ fn write_json_status<T: Serialize>(writer: &mut dyn Write, status: &str, body: &
     let _ = write_http_bytes_mode(writer, status, "application/json", &json, false);
 }
 
-fn write_http_bytes_mode(
+/// Write a whole response. Returns whether the peer took it.
+pub fn write_http_bytes_mode(
     writer: &mut dyn Write,
     status: &str,
     content_type: &str,

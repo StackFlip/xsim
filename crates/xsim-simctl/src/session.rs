@@ -155,7 +155,11 @@ fn connect_http(path: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
     Ok(stream)
 }
 
-fn unix_http_request(
+/// Send one HTTP request over an `AF_UNIX` socket and return `(status_code, body)`.
+///
+/// # Errors
+/// Returns an error string on socket I/O errors, malformed HTTP responses, or a timeout.
+pub fn unix_http_request(
     sock_path: &Path,
     method: &str,
     path: &str,

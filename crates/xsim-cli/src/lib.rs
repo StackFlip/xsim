@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
-//! `xsim` CLI dispatcher (`simctl`, `version --json`, `doctor --json`, `compat`, `serve`, `viewer`, and `gpud`).
+//! `xsim` CLI dispatcher (`simctl`, `version --json`, `doctor --json`, `compat`, `gateway`, `serve`, `viewer`, and `gpud`).
 
 mod compat;
+mod gateway;
 pub mod mcp;
 pub mod rpc;
 mod setup;
@@ -38,7 +39,7 @@ pub const EXIT_USAGE: i32 = 64;
 /// Maximum simctl stdin payload, before the one-byte overflow probe.
 pub const MAX_STDIN_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_GPUD_ASYNC_QUEUE_DEPTH: u8 = 4;
-const XSIM_USAGE: &str = "usage: xsim [--engine podman|docker] <version|doctor|setup|compat|simctl|rpc|mcp|gpud|serve|viewer> [args]";
+const XSIM_USAGE: &str = "usage: xsim [--engine podman|docker] <version|doctor|setup|compat|simctl|rpc|mcp|gateway|gpud|serve|viewer> [args]";
 const DOCTOR_USAGE: &str = "usage: xsim doctor [--json] [--engine podman|docker]";
 
 const PINNED_FORKS_TOML: &str = include_str!("../../../pins/forks.toml");
@@ -216,6 +217,9 @@ fn dispatch_subcommand(
         "mcp" => resolve_and_run_with_engine(rest, env_vars, explicit_override, |r, e, eng| {
             mcp::handle_mcp(r, e, eng, stdin_bytes)
         }),
+        "gateway" => {
+            resolve_and_run_with_engine(rest, env_vars, explicit_override, gateway::handle_gateway)
+        }
         "internal" => {
             resolve_and_run_with_engine(rest, env_vars, explicit_override, |r, e, eng| {
                 handle_internal(r, e, eng)
@@ -244,6 +248,7 @@ fn handle_top_level_help() -> CliOutcome {
          \x20 serve     Headless H.264/MJPEG streamer + WebSocket input\n\
          \x20 gpud      Host Metal-on-Vulkan bridge daemon\n\
          \x20 rpc/mcp   JSON-RPC and MCP stdio automation servers\n\
+         \x20 gateway   Lends this computer's simulators to T3 Code (Simlock protocol)\n\
          \x20 compat    iOS framework compatibility and audit tools\n\n\
          Options:\n\
          \x20 -h, --help      Show this help message\n\

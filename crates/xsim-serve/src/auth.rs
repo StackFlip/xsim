@@ -575,7 +575,9 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+/// Compare secrets without revealing by timing where they differ.
+#[must_use]
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

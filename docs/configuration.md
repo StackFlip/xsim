@@ -291,6 +291,41 @@ process when the bridge is available. Read 48 kHz stereo float32 little-endian P
 `/audio.pcm` or Opus at `/audio.opus`. Microphone injection uses
 `POST /audio/mic/pcm`, `/audio/mic/tone` and `/audio/mic/clear`.
 
+### Simulators in T3 Code
+
+`xsim gateway` lends this computer's simulators to
+[T3 Code](https://github.com/pingdotgg/t3code) through its Simlock pool
+protocol. The Device panel shows live video and takes touches, and coding agents
+use the same simulator through `agent-device`.
+
+1. Create at least one simulator. The pool lists simulators by name, and one that
+   is shut down boots when it is opened.
+2. Run `xsim gateway`. It listens on `127.0.0.1:4710` until it is stopped.
+3. Print the token of this computer with `xsim gateway --show-token`. It is kept
+   in `gateway-token` in the state directory, readable by its owner only.
+4. In T3 Code, turn on **Settings > Labs > Simlock device hosts** and
+   **Settings > Devices > Use devices**. Choose **Add source > Simlock pool**, and
+   enter `http://127.0.0.1:4710` and the token.
+
+One client at a time holds the lease of a simulator, and other clients of the
+gateway are told that it is in use. A lease ends when its client releases it or
+stops renewing it. The simulator keeps running and keeps its data.
+
+| Option | Behavior |
+| --- | --- |
+| `--listen ADDRESS:PORT` | Listen elsewhere. The gateway speaks plain HTTP, so keep it on the loopback address and put an HTTPS proxy or an SSH tunnel in front of it for other computers. |
+| `--allow-host NAME` | Accept another host name, such as the name of that proxy. Requests for unknown host names and requests from other web pages are refused. Can be repeated. |
+| `--show-token` | Print the token and exit. |
+
+Agents can open apps and URLs, read the screen (`snapshot`, `screenshot`, `get`,
+`is`, `find`, `wait`), and touch it (`press`, `longpress`, `fill`, `type`,
+`swipe`, `scroll`, `back`). They can also use `home`, `app-switcher`,
+`lock-screen`, `orientation`, `clipboard`, `keyboard` and `shake`. Commands
+outside this list, such as `install`, `alert` and `gesture`, return
+`UNSUPPORTED_OPERATION`. Use `xsim simctl` for those. The lease does not lock out
+`xsim simctl`, `xsim viewer` or the MCP tools, which can use the same simulator
+at the same time.
+
 ## Diagnostics and tooling
 
 | Variable | Scope and default |
