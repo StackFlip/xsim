@@ -14,6 +14,7 @@ extern int dlclose(void *), printf(const char *, ...), fflush(void *);
 extern int getpid(void), getuid(void), geteuid(void), strcmp(const char *, const char *);
 extern int seteuid(unsigned), *__error(void);
 extern char *getenv(const char *);
+extern unsigned long strtoul(const char *, char **, int);
 extern int proc_pidinfo(int, int, uint64_t, void *, int);
 extern int task_info(uint32_t, int, void *, uint32_t *);
 extern unsigned alarm(unsigned);
@@ -69,13 +70,16 @@ int main(int argc, char **argv)
     int parent_only = !strcmp(argv[1], "register-parent") || !strcmp(argv[1], "unregister-parent");
     if (!unregister && strcmp(argv[1], "register") && strcmp(argv[1], "register-parent")) return 64;
     const char *requested_euid = getenv("XSIM_BOOTSTRAP_REGISTRAR_EUID");
-    int nonroot_registrar = requested_euid && !strcmp(requested_euid, "1000");
-    if (requested_euid && !nonroot_registrar && strcmp(requested_euid, "0")) return 64;
+    char *euid_end = 0;
+    unsigned long registrar_euid = requested_euid ? strtoul(requested_euid, &euid_end, 10) : 0;
+    if (requested_euid && (euid_end == requested_euid || *euid_end || registrar_euid > 0x7fffffffUL)) return 64;
+    int nonroot_registrar = registrar_euid != 0;
     int started_root = !getuid() && !geteuid();
-    int started_nonroot = nonroot_registrar && getuid() == 1000 && geteuid() == 1000;
+    int started_nonroot = nonroot_registrar && (unsigned)getuid() == registrar_euid &&
+        (unsigned)geteuid() == registrar_euid;
     if (!started_root && !started_nonroot) return 77;
     struct registrar_identity before = {0};
-    unsigned expected_start = started_nonroot ? 1000u : 0u;
+    unsigned expected_start = started_nonroot ? (unsigned)registrar_euid : 0u;
     if (nonroot_registrar &&
         (proc_pidinfo(getpid(), 13, 1, &before, sizeof(before)) != 64 ||
          before.pid != (unsigned)getpid() ||
@@ -151,13 +155,13 @@ int main(int argc, char **argv)
         if (started_nonroot) {
             printf("registrar_credential select_result=0 errno=0 uid=%d euid=%d already_nonroot=1\n",
                    getuid(), geteuid());
-            if (!verify_identity(1000u, &before)) { failed = 1; goto cleanup; }
+            if (!verify_identity((unsigned)registrar_euid, &before)) { failed = 1; goto cleanup; }
         } else {
-            error = seteuid(1000);
+            error = seteuid((unsigned)registrar_euid);
             changed_euid = geteuid() != 0;
             printf("registrar_credential select_result=%d errno=%d uid=%d euid=%d\n",
                    error, *__error(), getuid(), geteuid());
-            if (error || !verify_identity(1000u, &before)) { failed = 1; goto cleanup; }
+            if (error || !verify_identity((unsigned)registrar_euid, &before)) { failed = 1; goto cleanup; }
         }
     }
     for (unsigned i = 0; i < (parent_only ? 1u : 4u); ++i) {

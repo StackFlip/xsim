@@ -332,6 +332,12 @@ class HostLaunchTests(unittest.TestCase):
             with self.subTest(fail=fail), TemporaryDirectory() as tmp:
                 self.run_batch(Path(tmp), fail)
 
+    def test_registers_as_the_user_that_runs_the_container(self) -> None:
+        for euid, expected in ((0, 1000), (1000, 1000), (1001, 1001)):
+            with self.subTest(euid=euid), patch.object(readiness.os, "geteuid", return_value=euid):
+                script = readiness.build_host_and_parent_batch_script(session_darwin="/s")
+                self.assertIn(f"XSIM_BOOTSTRAP_REGISTRAR_EUID={expected} ", script)
+
     def run_batch(self, root: Path, fail: bool) -> None:
         logs = root / "logs"
         logs.mkdir()
@@ -344,7 +350,7 @@ class HostLaunchTests(unittest.TestCase):
         registered = root / "registered"
         registrar = root / "registrar"
         registrar.write_text(
-            '#!/bin/sh\n[ "$1" = register-parent ] && [ "$XSIM_BOOTSTRAP_REGISTRAR_EUID" = 1000 ] && : > "$2"\n'
+            '#!/bin/sh\n[ "$1" = register-parent ] && [ "$XSIM_BOOTSTRAP_REGISTRAR_EUID" -gt 0 ] && : > "$2"\n'
         )
         registrar.chmod(0o755)
 

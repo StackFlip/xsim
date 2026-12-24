@@ -821,6 +821,7 @@ def build_host_and_parent_batch_script(
     config = shlex.quote(f"{session_darwin}/config")
     logs = shlex.quote(f"{session_darwin}/logs")
     require_metal = "XSIM_REQUIRE_METAL=1 " if metal else ""
+    registrar = os.geteuid() or 1000
     # Darling's launchctl empties /var/run when it starts, so only a link made after that stays. A boot
     # without Bonjour is still useful: ln reports its error, and the boot continues.
     link_mdns = f"ln -sfn {shlex.quote(mdns_socket)} /var/run/mDNSResponder || :\n" if mdns_socket else ""
@@ -831,7 +832,7 @@ host=$!
 wait "$host"
 : > {logs}/jobs-loaded
 {require_metal}XSIM_BOOTSTRAP_FAIL_MARKER={logs}/services-failed \\
-    XSIM_BOOTSTRAP_REGISTRAR_EUID=1000 "$1" register-parent "$2" "$3"
+    XSIM_BOOTSTRAP_REGISTRAR_EUID={registrar} "$1" register-parent "$2" "$3"
 """
 
 

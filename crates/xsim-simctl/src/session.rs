@@ -20,9 +20,9 @@ use xsim_runtime::guest_abi::{AbiGuestArch, AbiHostArch};
 use xsim_runtime::host_check::{check_current_host, current_host_arch};
 use xsim_runtime::jetsam::read_proc_start_ticks;
 use xsim_runtime::manifest::{
-    CiProfile, ContainerLaunchOptions, ContainerNetworkMode, ContainerSeccompPosture,
-    EMBEDDED_IN_CONTAINER_BOOT_READINESS_PY, GuestDiagnostics, detect_host_cpu_count,
-    detect_host_total_memory_bytes, write_seccomp_profile,
+    CiProfile, ContainerIsolationProfile, ContainerLaunchOptions, ContainerNetworkMode,
+    ContainerSeccompPosture, ContainerUidGid, EMBEDDED_IN_CONTAINER_BOOT_READINESS_PY,
+    GuestDiagnostics, detect_host_cpu_count, detect_host_total_memory_bytes, write_seccomp_profile,
 };
 use xsim_runtime::supervisor::{
     FleetSupervisor, HostAdmissionPolicy, LeaseOwnerKind, LeaseRequest, ResetPolicy,
@@ -1890,12 +1890,14 @@ fn resolve_docker_resolv_conf(isolated_netns: bool) -> String {
 
 /// Stage read-only `/etc/{hostname,hosts,resolv.conf}` off `session_dir`'s filesystem
 /// so Docker's single-file bind mounts do not share ext4 `st_dev` with guest app bundles.
+/// For a user the image does not know, also `passwd` and `group`, wherever they have to go.
 fn prepare_docker_etc_overlay(
     socket_dir: &Path,
     session_dir: &Path,
     udid: &str,
-    isolated_netns: bool,
+    isolation: &ContainerIsolationProfile,
 ) -> Result<Option<PathBuf>, String> {
+    let ContainerUidGid { uid, gid } = isolation.identity;
     let session_dev = fs::metadata(session_dir)
         .ok()
         .or_else(|| session_dir.parent().and_then(|p| fs::metadata(p).ok()))
@@ -1909,6 +1911,8 @@ fn prepare_docker_etc_overlay(
         socket_dir.join("etc")
     } else if fs::metadata(shm).ok().map(|m| m.dev()) != session_dev && shm.is_dir() {
         docker_etc_fallback_dir(udid)
+    } else if isolation.identity.needs_account() {
+        session_dir.join("etc")
     } else {
         return Ok(None);
     };
@@ -1928,8 +1932,18 @@ fn prepare_docker_etc_overlay(
     }
     write_boot_file(
         &etc_dir.join("resolv.conf"),
-        &resolve_docker_resolv_conf(isolated_netns),
+        &resolve_docker_resolv_conf(isolation.network != ContainerNetworkMode::Host),
     )?;
+    if isolation.identity.needs_account() {
+        write_boot_file(
+            &etc_dir.join("passwd"),
+            &format!("root:x:0:0:root:/root:/bin/sh\nxsim:x:{uid}:{gid}:xsim:/home/xsim:/bin/sh\n"),
+        )?;
+        write_boot_file(
+            &etc_dir.join("group"),
+            &format!("root:x:0:\nxsim:x:{gid}:\n"),
+        )?;
+    }
     Ok(Some(etc_dir))
 }
 
@@ -3095,9 +3109,8 @@ fn build_detached_run_argv_with_options(
     let seccomp_path = write_seccomp_profile(&layout.session_dir)?;
     opts.isolation.seccomp = ContainerSeccompPosture::CustomProfile(seccomp_path);
     if engine == ContainerEngine::Docker {
-        let isolated = opts.isolation.network != ContainerNetworkMode::Host;
         opts.etc_overlay_dir =
-            prepare_docker_etc_overlay(socket_dir, &layout.session_dir, udid, isolated)?;
+            prepare_docker_etc_overlay(socket_dir, &layout.session_dir, udid, &opts.isolation)?;
     }
     let (binary, mut argv) = launch
         .to_detached_run_argv_with_options(&opts)
@@ -6666,9 +6679,24 @@ esac
                 .any(|arg| arg.contains(":/etc/hostname:ro"))
         );
 
-        if let Some(etc_dir) =
-            prepare_docker_etc_overlay(&sock_dir, &layout.session_dir, udid, true).unwrap()
-        {
+        for uid in [1000, 1001] {
+            let isolation = ContainerIsolationProfile::for_engine_with_uid(
+                ContainerEngine::Docker,
+                ContainerUidGid { uid, gid: 1000 },
+            );
+            let etc_dir =
+                prepare_docker_etc_overlay(&sock_dir, &layout.session_dir, udid, &isolation)
+                    .unwrap();
+            let Some(etc_dir) = etc_dir else {
+                assert_eq!(uid, 1000, "a user the image does not know needs an account");
+                continue;
+            };
+            let passwd = fs::read_to_string(etc_dir.join("passwd")).unwrap_or_default();
+            assert_eq!(
+                passwd.contains("\nxsim:x:1001:1000:"),
+                uid == 1001,
+                "{passwd}"
+            );
             for name in ["hostname", "hosts", "resolv.conf"] {
                 let path = etc_dir.join(name);
                 assert!(path.is_file(), "{}", path.display());

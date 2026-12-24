@@ -495,7 +495,7 @@ impl ContainerUidGid {
         .docker_identity(groups.iter().flatten().map(|group| group.as_raw()))
     }
 
-    // bootstrap-numeric-exec accepts 1000:1000 for non-root launches. Some installers
+    // Images before Preview 4 start only as 1000:1000. Some installers
     // assign that group to autologin. Only select it for an existing member.
     fn docker_identity(self, groups: impl IntoIterator<Item = u32>) -> Self {
         if self.uid == DEFAULT_CONTAINER_UID
@@ -507,8 +507,14 @@ impl ContainerUidGid {
         }
     }
 
-    /// Maps the host user to this identity, so that `bootstrap-numeric-exec` sees the `1000:1000`
-    /// it accepts whatever ID the host user has.
+    /// Whether the image's own account files lack this user. Darling refuses to start without a name.
+    #[must_use]
+    pub const fn needs_account(self) -> bool {
+        self.uid != 0 && self.uid != DEFAULT_CONTAINER_UID
+    }
+
+    /// Maps the host user to this identity, so that the container sees `1000:1000`, the user the
+    /// image is built for, whatever ID the host user has.
     fn keep_id_argument(self) -> String {
         if self.uid == 0 {
             return "--userns=keep-id".to_owned();
@@ -1662,7 +1668,7 @@ impl PreparedSessionLaunch {
         ];
         opts.isolation.push_flags(self.engine, &mut argv);
         push_resource_cap_flags(&mut argv, &opts.resources);
-        self.push_bind_mounts(&mut argv, opts.etc_overlay_dir.as_deref())?;
+        self.push_bind_mounts(&mut argv, opts)?;
         self.push_env_vars(&mut argv);
         if let Some(scale) = opts.display_scale {
             argv.extend(["-e".to_owned(), format!("XSIM_DISPLAY_SCALE={scale}")]);
@@ -1737,14 +1743,9 @@ impl PreparedSessionLaunch {
     fn push_bind_mounts(
         &self,
         argv: &mut Vec<String>,
-        etc_overlay_dir: Option<&Path>,
+        opts: &ContainerLaunchOptions,
     ) -> Result<(), RuntimeSpecError> {
-        if let Some(etc_dir) = etc_overlay_dir {
-            for name in ["hostname", "hosts", "resolv.conf"] {
-                argv.push("-v".to_owned());
-                argv.push(format!("{}:/etc/{name}:ro", etc_dir.join(name).display()));
-            }
-        }
+        push_etc_mounts(argv, opts);
         let (sock_opts, session_opts) = self.writable_mount_options();
         let sys_overlay_host = self.manifest.overlay.overlay_dir.join("usr/lib/system");
         let sys_overlay_target = format!("{CONTAINER_OVERLAY_MOUNT}/usr/lib/system");
@@ -1911,6 +1912,21 @@ fn format_shm_size(bytes: u64) -> String {
         format!("{}g", bytes / GIB)
     } else {
         format!("{}m", bytes / MIB)
+    }
+}
+
+/// Mount the staged `/etc` files of a Docker container.
+fn push_etc_mounts(argv: &mut Vec<String>, opts: &ContainerLaunchOptions) {
+    if let Some(etc_dir) = &opts.etc_overlay_dir {
+        let accounts: &[&str] = if opts.isolation.identity.needs_account() {
+            &["passwd", "group"]
+        } else {
+            &[]
+        };
+        for name in ["hostname", "hosts", "resolv.conf"].iter().chain(accounts) {
+            argv.push("-v".to_owned());
+            argv.push(format!("{}:/etc/{name}:ro", etc_dir.join(name).display()));
+        }
     }
 }
 
@@ -3123,6 +3139,16 @@ mod tests {
             .unwrap();
         for name in ["hostname", "hosts", "resolv.conf"] {
             assert!(argv.contains(&format!("/run/user/1000/xs/dev/etc/{name}:/etc/{name}:ro")));
+        }
+        for (uid, mounted) in [(1000, false), (1001, true)] {
+            with_etc.isolation.identity = ContainerUidGid { uid, gid: 1000 };
+            let (_, argv) = sample_launch(ContainerEngine::Docker)
+                .to_detached_run_argv_with_options(&with_etc)
+                .unwrap();
+            for name in ["passwd", "group"] {
+                let mount = format!("/run/user/1000/xs/dev/etc/{name}:/etc/{name}:ro");
+                assert_eq!(argv.contains(&mount), mounted, "{uid} {name}");
+            }
         }
     }
 
