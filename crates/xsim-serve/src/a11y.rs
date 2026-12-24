@@ -24,10 +24,10 @@ const SNAPSHOT_TIMED_OUT: &str = "guest snapshot timed out";
 const MAIN_THREAD_ERRORS: [&str; 2] = ["main_thread_timeout", "main_thread_busy"];
 /// How long a snapshot waits for a busy guest. Longer than the grace period
 /// after which a guest that is starting accessibility answers regardless.
-const GUEST_BUSY_TIMEOUT: Duration = Duration::from_secs(50);
+const GUEST_BUSY_TIMEOUT: Duration = Duration::from_secs(100);
 const ACCESSIBILITY_START_POLL: Duration = Duration::from_millis(100);
 /// How long a client should wait for one snapshot, including the first after boot.
-pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Cold guests connect before loading Foundation. Allow time for the initial
 /// hello even when paging in the runtime takes longer than a snapshot.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(60);
@@ -698,6 +698,8 @@ mod tests {
     fn start_budget_covers_a_slow_guest_and_fits_the_client_wait() -> std::io::Result<()> {
         // SpringBoard limited to two CPUs needed 31 s to load its accessibility bundles.
         let slow_guest = Duration::from_secs(31);
+        // Translated arm64 programs needed 40 s and more than 50 s, on six CPUs without a GPU.
+        let translated_guest = Duration::from_secs(50);
         let source = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../adapters/display/a11y_host_sim.c"
@@ -709,6 +711,7 @@ mod tests {
             .and_then(|ms| ms.trim().parse().ok())
             .map(Duration::from_millis);
         assert!(grace.is_some_and(|grace| grace > slow_guest && grace < GUEST_BUSY_TIMEOUT));
+        assert!(GUEST_BUSY_TIMEOUT >= 2 * translated_guest);
         assert!(SNAPSHOT_TIMEOUT > GUEST_BUSY_TIMEOUT + CAPTURE_TIMEOUT);
         Ok(())
     }

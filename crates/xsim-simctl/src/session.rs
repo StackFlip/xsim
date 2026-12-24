@@ -49,7 +49,7 @@ pub(crate) const STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const GPUD_SHUTDOWN_GRACE: Duration = Duration::from_millis(6500);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 /// The first snapshot after boot waits while the guest starts accessibility.
-pub(crate) const A11Y_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const A11Y_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_BOOT_TIMEOUT_SECS: u64 = 180;
 const DEFAULT_SIMCTL_LEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const MVH_MAGIC: u32 = 0x3156_4d58;
