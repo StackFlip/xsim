@@ -5504,5 +5504,33 @@ class HostPortBridgeTests(unittest.TestCase):
             bind.assert_called_once_with(8081, target, None)
 
 
+class PowerBridgeTests(unittest.TestCase):
+    def test_serves_the_simulator_on_computers_without_logind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary, path, log = root / "bridge", root / "power.sock", root / "log"
+            try:
+                prepare_runtime.compile_iokit_power_bridge(binary)
+            except (FileNotFoundError, RuntimeError) as exc:
+                self.skipTest(str(exc))
+            bus = f"unix:path={root}/missing"
+            bridge = subprocess.Popen([binary, "--socket", path, "--log", log, "--owner", "test", "--bus", bus])
+            self.addCleanup(bridge.kill)
+            deadline = time.monotonic() + 10
+            while not path.exists() and bridge.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
+                server.settimeout(10)
+                server.connect(str(path))
+                _, _, kind, flags, status, sequence, delay = struct.unpack("=IHHIiQQ", server.recv(32))
+                self.assertEqual((kind, flags, status, sequence, delay), (1, 0, 0, 0, 0))
+                # The connection stays open: the simulator would treat its end as an error.
+                server.settimeout(0.2)
+                with self.assertRaises(TimeoutError):
+                    server.recv(32)
+            bridge.terminate()
+            self.assertEqual(bridge.wait(10), 0, log.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

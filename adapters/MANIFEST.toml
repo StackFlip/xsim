@@ -285,12 +285,12 @@ sha256 = "1a9cdbf43b15bdbcf7510078c5ff86f1e9ee6f42615f638ce223924fa352f5c4"
 [[files]]
 path = "kernel/iokit_power_bridge.c"
 group = "kernel"
-sha256 = "0679c9253e76f40f416a598eba9aa42fac8e64571bc7af75c73d7341463e35e7"
+sha256 = "dc1fe46cbf06d75da094adb73cfac8a81eb1073d9ebb097e0f6d33ad65fd8cae"
 
 [[files]]
 path = "kernel/iokit_power_bridge.h"
 group = "kernel"
-sha256 = "ed41f053a7970c2156788b3eb30bd18a4b8e970dc45c8d15af2746cc72b055ce"
+sha256 = "772cd968db9dedef5cbb34d9215bce3a6faa41fe02e95d1fe9d7925b75676acc"
 
 [[files]]
 path = "kernel/realpath_fast_sim.c"
