@@ -1013,6 +1013,67 @@ fn springboard_does_not_fall_back_to_unrelated_app() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+/// Nobody can touch what lies behind an alert, whether SpringBoard or the app shows it.
+#[test]
+fn an_alert_hides_everything_behind_it() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("ax-alert")?;
+    let path = root.join("a11y.sock");
+    let mut cfg = base_cfg(&root, false);
+    cfg.a11y_socket = Some(path.clone());
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
+    // The system alert is there for the first snapshot only.
+    let guest = |pid: u32, kind: &'static str, alerts: usize| -> Result<_, Box<dyn Error>> {
+        let mut stream = guest_connection(&path, pid, kind)?;
+        let reader = BufReader::new(stream.try_clone()?);
+        Ok(thread::spawn(move || -> std::io::Result<usize> {
+            let mut count = 0;
+            for line in reader.lines() {
+                let req: serde_json::Value = serde_json::from_str(&line?)?;
+                count += 1;
+                let node = |label: &str, y: u32, alert: bool| {
+                    serde_json::json!({"role":"button","label":format!("{kind} {label}"),
+                        "enabled":true,"x":20,"y":y,"w":100,"h":40,"traits":1,"alert":alert})
+                };
+                let mut nodes = vec![node("behind", 300, false)];
+                if count <= alerts {
+                    nodes.extend([node("Allow", 400, true), node("keyboard", 700, false)]);
+                }
+                let reply = serde_json::json!({
+                    "op":"snapshot_reply","req_id":req.get("req_id"),"pid":pid,
+                    "screen_w":390.0,"screen_h":844.0,"scale":3.0,"nodes":nodes,
+                    "front_pid":2,"front_bundle":"test.app",
+                    "webviews":[{"web_pid":9,"x":0,"y":60,"w":390,"h":700}]
+                });
+                writeln!(stream, "{reply}")?;
+            }
+            Ok(count)
+        }))
+    };
+    let board = guest(1, "springboard", 1)?;
+    let app = guest(2, "app", 1)?;
+    wait_for_guests(addr, 2)?;
+    for expected in [
+        &["springboard Allow", "springboard keyboard"][..],
+        &["app Allow", "app keyboard"],
+        &["app behind"],
+    ] {
+        let (status, body) = http_req(addr, "GET", "/a11y/snapshot", &[], &[])?;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let snap: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(snap["pid"], 2, "the app stays in front");
+        let nodes = snap["nodes"].as_array().ok_or("missing nodes")?;
+        let labels: Vec<_> = nodes.iter().filter_map(|n| n["label"].as_str()).collect();
+        assert_eq!(labels, expected);
+        assert_eq!(nodes[0]["alert"], expected.len() == 2);
+    }
+    handle.shutdown();
+    assert_eq!(board.join().map_err(|_| "board failed")??, 3);
+    assert_eq!(app.join().map_err(|_| "app failed")??, 2);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[test]
 fn error_reply_keeps_springboard_connected_for_subsequent_capture() -> Result<(), Box<dyn Error>> {
     let root = temp_dir("ax-err-keep")?;

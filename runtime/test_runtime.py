@@ -4047,6 +4047,49 @@ static bool check_tree(bool web) {
     free(tree.reply.bytes);
     return !unexpected && tree.node_count == 17 && measurements == 17;
 }
+/* A screen with an alert view between two other elements. Only the alert's own button is marked. */
+static int screen, alert_view, screen_list, alert_list, view_type, alert_type;
+static unsigned char probe_alert(Id obj, Sel cmd, Sel key);
+static Id alert_children(Id obj, Sel cmd) { message = probe_alert; return obj == &screen ? &screen_list : &alert_list; }
+static Size alert_length(Id obj, Sel cmd) { message = probe_alert; return obj == &screen_list ? 3 : 1; }
+static Id alert_element(Id obj, Sel cmd, Size index)
+{
+    message = probe_alert;
+    if (obj == &alert_list) return &leaves[3];
+    return index == 1 ? (Id)&alert_view : (Id)&leaves[index];
+}
+static unsigned char alert_leaf(Id obj, Sel cmd) { message = probe_alert; return obj != &screen && obj != &alert_view; }
+static unsigned char alert_kind(Id obj, Sel cmd, Id type) { message = probe_alert; return obj == &alert_view; }
+static CGRect alert_frame(Id obj, Sel cmd) { message = probe_alert; return (CGRect){1, 2, 3, 4}; }
+#if defined(__x86_64__)
+static void indirect_alert_frame(CGRect *out, Id obj, Sel cmd) { *out = alert_frame(obj, cmd); }
+#endif
+static unsigned char probe_alert(Id obj, Sel cmd, Sel key)
+{
+    bool list_object = obj == &screen_list || obj == &alert_list;
+    if (list_object && key == selectors.count) message = alert_length;
+    else if (list_object && key == selectors.objectAtIndex) message = alert_element;
+    else if (key == selectors.isAccessibilityElement) message = alert_leaf;
+    else if (key == selectors.isKindOfClass) message = alert_kind;
+    else if (key == selectors.accessibilityElements) message = alert_children;
+    else if (key == selectors.accessibilityFrame) message = alert_frame;
+    else return 0;
+    return 1;
+}
+static bool print_alert(void)
+{
+    classes.UIView = &view_type;
+    classes._UIAlertControllerView = &alert_type;
+    message = probe_alert;
+#if defined(__x86_64__)
+    stret = indirect_alert_frame;
+#endif
+    Tree tree = {.kind = SpringBoard};
+    LITERAL(&tree.reply, "{\"nodes\":[");
+    walk(&tree, &screen, 0);
+    LITERAL(&tree.reply, "]");
+    return send_packet(1, finish(&tree.reply));
+}
 int main(void) {
 #define SET_SELECTOR(field, name) selectors.field = &selectors.field;
     SELECTORS(SET_SELECTOR)
@@ -4068,7 +4111,7 @@ int main(void) {
     json_real(&out, __builtin_nan(""));
     LITERAL(&out, "],\"nodes\":[");
     for (int i = 0; i < 40; i++)
-        if (!collect_node(NULL, NULL, &out, (CGRect){1,2,3,4}, true, false, i != 0)) return 2;
+        if (!collect_node(NULL, NULL, &out, (CGRect){1,2,3,4}, true, false, i == 1, i != 0)) return 2;
     LITERAL(&out, "]");
     if (out.length <= 4096 || !send_packet(1, finish(&out))) return 3;
 
@@ -4077,6 +4120,7 @@ int main(void) {
     write_bytes(&overflow, "", MaxReply);
     if (!overflow.failed || finish(&overflow).bytes) return 4;
     if (!check_tree(false) || !check_tree(true)) return 5;
+    if (!print_alert()) return 6;
     return 0;
 }
 """
@@ -4088,8 +4132,9 @@ int main(void) {
                 check=True,
             )
             data = subprocess.check_output([binary], env={})
-        self.assertEqual(data.count(b"\n"), 2)
-        snapshot, encoded = map(json.loads, data.splitlines())
+        self.assertEqual(data.count(b"\n"), 3)
+        snapshot, encoded, dialog = map(json.loads, data.splitlines())
+        self.assertEqual([node.get("alert") for node in dialog["nodes"]], [None, True, None])
         self.assertEqual(snapshot.pop("op"), "snapshot_reply")
         self.assertEqual(snapshot.pop("req_id"), 2**64 - 1)
         self.assertGreater(snapshot.pop("pid"), 0)
@@ -4115,6 +4160,8 @@ int main(void) {
         self.assertEqual(encoded["text"], '\x00\t\r\n\x1f"\\é🧭��')
         self.assertEqual(encoded["numbers"], [-3.125, 0, 0])
         self.assertEqual(len(encoded["nodes"]), 40)
+        self.assertEqual([i for i, node in enumerate(encoded["nodes"]) if "alert" in node], [1])
+        self.assertIs(encoded["nodes"][1]["alert"], True)
         self.assertEqual(
             encoded["nodes"][0],
             dict(

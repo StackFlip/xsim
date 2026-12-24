@@ -194,6 +194,7 @@ static void (*pool_pop)(void *);
     X(UIView) \
     X(UIWindow) \
     X(WKWebView) \
+    X(_UIAlertControllerView) \
     X(_UIStatusBarStringView)
 
 #define SELECTOR_FIELD(field, name) Sel field;
@@ -636,7 +637,7 @@ static const char *role(Id obj, Id view, uint64_t traits, const char *name)
     return "other";
 }
 
-static bool collect_node(Id obj, Id view, Json *out, CGRect frame, bool leaf, bool status, bool comma)
+static bool collect_node(Id obj, Id view, Json *out, CGRect frame, bool leaf, bool status, bool alert, bool comma)
 {
     uint64_t traits = has(obj, selectors.accessibilityTraits) ? SEND(uint64_t)(obj, selectors.accessibilityTraits) : 0;
     Id label = text(obj, selectors.accessibilityLabel);
@@ -675,6 +676,7 @@ static bool collect_node(Id obj, Id view, Json *out, CGRect frame, bool leaf, bo
     json_bool(out, enabled);
     LITERAL(out, ",\"traits\":");
     json_uint(out, traits);
+    if (alert) LITERAL(out, ",\"alert\":true");
     LITERAL(out, "}");
     return true;
 }
@@ -686,6 +688,7 @@ typedef struct {
     Id visited[MaxVisited * 2];
     Size used, edges;
     Kind kind;
+    bool alert; /* the walk is inside an alert or action sheet */
 } Tree;
 
 static bool seen(Tree *tree, Id obj)
@@ -746,6 +749,8 @@ static bool simple_view(Id obj)
            isa(obj, classes.UITextField) || isa(obj, classes.UISwitch);
 }
 
+static void walk_visible(Tree *tree, Id obj, bool view, unsigned depth);
+
 static void walk(Tree *tree, Id obj, unsigned depth)
 {
     if (depth > MaxDepth || full(tree)) return;
@@ -753,6 +758,14 @@ static void walk(Tree *tree, Id obj, unsigned depth)
     if (!obj || seen(tree, obj)) return;
     bool view = isa(obj, classes.UIView);
     if ((view && hidden(obj)) || flag(obj, selectors.accessibilityElementsHidden)) return;
+    bool outer = tree->alert;
+    tree->alert = outer || (view && isa(obj, classes._UIAlertControllerView));
+    walk_visible(tree, obj, view, depth);
+    tree->alert = outer;
+}
+
+static void walk_visible(Tree *tree, Id obj, bool view, unsigned depth)
+{
     bool web = tree->kind == App && view && isa(obj, classes.WKWebView);
     bool leaf = flag(obj, selectors.isAccessibilityElement);
     bool status = view && status_view(obj);
@@ -768,7 +781,8 @@ static void walk(Tree *tree, Id obj, unsigned depth)
             LITERAL(out, "}");
         }
         if ((leaf || status) && valid(frame) &&
-            collect_node(obj, view ? obj : NULL, &tree->reply, frame, leaf, status, tree->node_count > 0))
+            collect_node(obj, view ? obj : NULL, &tree->reply, frame, leaf, status, tree->alert,
+                         tree->node_count > 0))
             tree->node_count++;
         if (leaf) return;
     }

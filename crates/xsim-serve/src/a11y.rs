@@ -104,6 +104,9 @@ struct Node {
     enabled: bool,
     #[serde(default)]
     traits: u64,
+    /// Part of an alert or action sheet.
+    #[serde(default)]
+    alert: bool,
     #[serde(flatten)]
     rect: Rect,
 }
@@ -471,6 +474,11 @@ impl<'a> Capture<'a> {
             return Ok((board.0, home));
         }
         let by_pid = |pid| self.guests.iter().copied().find(|(h, _)| h.pid == pid);
+        // SpringBoard draws permission requests and other system alerts above the app.
+        if drop_behind_alert(&mut home.nodes) {
+            let app = by_pid(home.front_pid).unwrap_or(board);
+            return Ok((app.0, home));
+        }
         if let Some(modal) = by_pid(home.modal_pid) {
             if modal.0.pid == board.0.pid {
                 return Ok((board.0, home));
@@ -491,6 +499,9 @@ impl<'a> Capture<'a> {
             return Ok((board.0, home));
         };
         let mut reply = self.query(app, &[])?;
+        if drop_behind_alert(&mut reply.nodes) {
+            reply.webviews.clear();
+        }
         home.nodes.retain(|n| {
             n.is_status_bar()
                 && !reply
@@ -538,6 +549,17 @@ impl<'a> Capture<'a> {
         }
         starting
     }
+}
+
+/// Leave out what an alert keeps out of reach, and tell whether there is an alert.
+///
+/// Guests list their windows and views from back to front.
+fn drop_behind_alert(nodes: &mut Vec<Node>) -> bool {
+    let Some(first) = nodes.iter().position(|node| node.alert) else {
+        return false;
+    };
+    nodes.drain(..first);
+    true
 }
 
 fn remap_letterbox(
@@ -637,6 +659,7 @@ impl Node {
             );
         let Rect { x, y, w, h } = rect;
         json!({
+            "alert":self.alert,
             "ref_id":format!("@e{index}"), "role":role, "label":self.label.as_deref().unwrap_or(""),
             "value":self.value, "identifier":self.identifier, "hint":self.hint,
             "enabled":self.enabled, "interactive":interactive, "trait_bits":self.traits,
@@ -707,6 +730,7 @@ mod tests {
                 hint: None,
                 enabled: true,
                 traits,
+                alert: false,
                 rect,
             };
             let json = node.to_json(1, 3.0, rect);
