@@ -64,6 +64,9 @@ def elf_header(machine: int, elf_class: int = 2, byte_order: int = 1) -> bytes:
     return b"\x7fELF" + bytes((elf_class, byte_order)) + bytes(12) + machine.to_bytes(2, "little") + bytes(44)
 
 
+HEADERS = Path("headers")
+
+
 def write_appctl(path: Path, **_kwargs: object) -> dict[str, object]:
     write_fixture(path, b"appctl")
     return {}
@@ -82,7 +85,7 @@ class RuntimeStagingTests(unittest.TestCase):
         self.rootfs = self.context / "darling-rootfs"
         self.darling = self.rootfs / "usr/libexec/darling"
         self.enterContext(patch.object(oci_build.prepare_runtime, "compile_appctl_bridge", side_effect=write_appctl))
-        self.enterContext(patch.object(oci_build.prepare_runtime, "resolve_ios_sim_sdk", return_value=self.context))
+        self.enterContext(patch.object(oci_build, "darling_headers", return_value=HEADERS))
 
     def test_prune_darling_rootfs(self) -> None:
         removed = (
@@ -197,7 +200,7 @@ class RuntimeStagingTests(unittest.TestCase):
         header = self.darling / "usr/include/foo.h"
         write_fixture(header)
         with self.assertRaisesRegex(RuntimeError, "e_machine"):
-            oci_build.stage_runtime_context(self.context, "arm64")
+            oci_build.stage_runtime_context(self.context, "arm64", headers=HEADERS)
         self.assertTrue(header.is_file())
         adapters = self.context / "xsim-adapters"
         target = adapters / "untouched"
@@ -205,7 +208,7 @@ class RuntimeStagingTests(unittest.TestCase):
         (adapters / "sim-system/link.dylib").symlink_to("../untouched")
         machines = dict.fromkeys(STAGED_ELFS, 62)
         for iteration in range(2):
-            result = oci_build.stage_runtime_context(self.context, "x86_64")
+            result = oci_build.stage_runtime_context(self.context, "x86_64", headers=HEADERS)
             self.assertEqual(result["elf_machines"], machines)
             prune = result["darling_rootfs_prune"]
             assert isinstance(prune, dict)
@@ -232,7 +235,7 @@ class RuntimeStagingTests(unittest.TestCase):
         make_context(self.context, 62)
         write_fixture(self.darling / "System/Library/PrivateFrameworks/TextToSpeechMauiSupport.framework/Info.plist")
         with self.assertRaises(FileExistsError):
-            oci_build.stage_runtime_context(self.context, "x86_64")
+            oci_build.stage_runtime_context(self.context, "x86_64", headers=HEADERS)
 
     def test_staging_rejects_redirected_private_tmp(self) -> None:
         make_context(self.context, 62)
@@ -242,7 +245,7 @@ class RuntimeStagingTests(unittest.TestCase):
         private.mkdir()
         (private / "var").symlink_to(outside)
         with self.assertRaisesRegex(RuntimeError, "symlink"):
-            oci_build.stage_runtime_context(self.context, "x86_64")
+            oci_build.stage_runtime_context(self.context, "x86_64", headers=HEADERS)
         self.assertFalse((outside / "tmp").exists())
 
     def test_main_stages_before_build_and_records_receipt(self) -> None:
@@ -377,7 +380,7 @@ class RuntimeStagingTests(unittest.TestCase):
                 self.assertEqual(source.call_count, int(fex))
                 self.assertEqual(artifacts.call_args.kwargs["simulator_arch"], simulator)
                 self.assertEqual(artifacts.call_args.kwargs["fex_dir"], (build / "fex").resolve() if fex else None)
-                preparation.assert_called_once_with(context, simulator)
+                preparation.assert_called_once_with(context, HEADERS, simulator)
                 self.assertEqual(runtime.call_args.kwargs["arch"], arch)
                 receipt = json.loads((build / "oci-build-receipt.json").read_text())
                 self.assertEqual((receipt["arch"], receipt["simulator_arch"]), (arch, simulator))
@@ -495,22 +498,22 @@ class RuntimeStagingTests(unittest.TestCase):
         kept = self.darling / "usr/lib/libexample.dylib"
         write_fixture(swift, foreign)
         with patch.object(oci_build, "stage_preparation"):
-            oci_build.stage_runtime_context(self.context, "arm64")
+            oci_build.stage_runtime_context(self.context, "arm64", headers=HEADERS)
             self.assertFalse(swift.exists())
             write_fixture(kept, foreign)
             with self.assertRaisesRegex(RuntimeError, "libexample.dylib has no arm64 slice"):
-                oci_build.stage_runtime_context(self.context, "arm64")
+                oci_build.stage_runtime_context(self.context, "arm64", headers=HEADERS)
 
     def test_guest_and_host_architectures_are_staged_separately(self) -> None:
         make_context(self.context, 62)
         with patch.object(oci_build, "stage_preparation") as preparation:
-            result = oci_build.stage_runtime_context(self.context, "arm64", host_arch="x86_64")
-        preparation.assert_called_once_with(self.context, "arm64")
+            result = oci_build.stage_runtime_context(self.context, "arm64", headers=HEADERS, host_arch="x86_64")
+        preparation.assert_called_once_with(self.context, HEADERS, "arm64")
         machines = result["elf_machines"]
         assert isinstance(machines, dict)
         self.assertEqual(set(machines.values()), {62})
         with self.assertRaisesRegex(RuntimeError, "e_machine"):
-            oci_build.stage_runtime_context(self.context, "x86_64", host_arch="arm64")
+            oci_build.stage_runtime_context(self.context, "x86_64", headers=HEADERS, host_arch="arm64")
 
     def test_export_oci_archive_commands(self) -> None:
         archive = self.context / "runtime.tar"
@@ -573,7 +576,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch.object(oci_build.platform, "machine", return_value="x86_64"),
-            patch.object(oci_build, "require_ios_sim_sdk"),
+            patch.object(oci_build, "darling_headers"),
             patch.object(oci_build, "ensure_builder_image") as builder,
         ):
             argv = ["--forks-dir", tmp, "--build-dir", tmp, "--arch", "arm64", "--engine", "docker"]
@@ -623,7 +626,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
                 with (
                     patch.multiple(
                         oci_build,
-                        require_ios_sim_sdk=lambda: None,
+                        darling_headers=lambda _: HEADERS,
                         check_disk_floor=lambda *_: None,
                         is_cross_build=lambda _, cross=cross: cross,
                         ensure_builder_image=lambda *_, **__: None,
@@ -717,11 +720,9 @@ class BuildRuntimeImageTests(unittest.TestCase):
     def test_standalone_worker_imports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             context = Path(tmp)
-            with (
-                patch.object(oci_build.prepare_runtime, "compile_appctl_bridge", side_effect=write_appctl),
-                patch.object(oci_build.prepare_runtime, "resolve_ios_sim_sdk", return_value=context),
-            ):
-                oci_build.stage_preparation(context)
+            with patch.object(oci_build.prepare_runtime, "compile_appctl_bridge", side_effect=write_appctl) as appctl:
+                oci_build.stage_preparation(context, HEADERS)
+            self.assertEqual(appctl.call_args.kwargs["headers"], HEADERS)
             self.assertEqual((context / "preparation/prebuilt/xsim-appctl").read_bytes(), b"appctl")
             worker = context / "preparation/runtime/prepare_worker.py"
             subprocess.run(
@@ -732,18 +733,22 @@ class BuildRuntimeImageTests(unittest.TestCase):
             for source in ("__init__.py", "signature_catalog.py", "validator.py"):
                 self.assertTrue((context / "preparation/xsim_catalog" / source).is_file())
 
-    def test_image_without_appctl_is_refused(self) -> None:
+    def test_appctl_headers_come_from_darling(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp) / "darling/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+            foundation = sdk / "System/Library/Frameworks/Foundation.framework/Headers/Foundation.h"
+            # A checkout without its submodules has the folders, but not the headers.
+            foundation.parent.mkdir(parents=True)
             with (
-                patch.object(oci_build.prepare_runtime, "resolve_ios_sim_sdk", return_value=None),
+                patch.dict(os.environ, {"XSIM_IOS_SDK": tmp}),
                 patch.object(oci_build, "ensure_builder_image") as builder,
-            ):
-                with self.assertRaisesRegex(FileNotFoundError, "XSIM_IOS_SDK"):
-                    oci_build.stage_preparation(Path(tmp))
                 # The build fails before the long compile, not after it.
-                with self.assertRaisesRegex(FileNotFoundError, "XSIM_IOS_SDK"):
-                    oci_build.main(["--forks-dir", tmp, "--build-dir", tmp, "--skip-fork-check", "--min-free-gib", "0"])
+                self.assertRaisesRegex(FileNotFoundError, "submodules"),
+            ):
+                oci_build.main(["--forks-dir", tmp, "--build-dir", tmp, "--skip-fork-check", "--min-free-gib", "0"])
             builder.assert_not_called()
+            foundation.touch()
+            self.assertEqual(oci_build.darling_headers(Path(tmp)), sdk)
         self.assertIn("/opt/xsim/prebuilt/xsim-appctl", oci_build.RUNTIME_IMAGE_PROBE)
 
     def test_runtime_containerfile_contract(self) -> None:

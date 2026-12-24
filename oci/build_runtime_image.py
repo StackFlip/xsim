@@ -707,15 +707,16 @@ def _normalize_adapter_modes(adapters: Path) -> None:
                 dylib.chmod(0o555)
 
 
-def require_ios_sim_sdk() -> Path:
-    """`xsim-appctl` needs Apple's headers, which the image must not contain."""
-    sdk = prepare_runtime.resolve_ios_sim_sdk()
-    if sdk is None:
-        raise FileNotFoundError("iPhoneSimulator.sdk is required to build xsim-appctl; set XSIM_IOS_SDK")
-    return sdk
+def darling_headers(forks_dir: Path) -> Path:
+    """`xsim-appctl` is compiled with the headers in Darling's source, so the image build needs no Apple SDK."""
+    headers = forks_dir / "darling/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+    # The frameworks are links into Darling's submodules.
+    if not (headers / "System/Library/Frameworks/Foundation.framework/Headers/Foundation.h").is_file():
+        raise FileNotFoundError(f"xsim-appctl needs Darling's headers with their submodules: {headers}")
+    return headers
 
 
-def stage_preparation(context: Path, arch: str = "x86_64") -> None:
+def stage_preparation(context: Path, headers: Path, arch: str = "x86_64") -> None:
     root = _staging_path(context, "preparation")
     if root.exists():
         shutil.rmtree(root)
@@ -730,7 +731,7 @@ def stage_preparation(context: Path, arch: str = "x86_64") -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)
         dest.chmod(0o644)
-    prepare_runtime.compile_appctl_bridge(root / "prebuilt/xsim-appctl", sdk_root=require_ios_sim_sdk(), arch=arch)
+    prepare_runtime.compile_appctl_bridge(root / "prebuilt/xsim-appctl", headers=headers, arch=arch)
 
 
 def link_host_frameworks(rootfs: Path) -> None:
@@ -744,7 +745,9 @@ def link_host_frameworks(rootfs: Path) -> None:
         link.symlink_to(f"/Volumes/SystemRoot/var/lib/xsim/overlay/System/Library/PrivateFrameworks/{name}")
 
 
-def stage_runtime_context(context_dir: Path, arch: str, *, host_arch: str | None = None) -> dict[str, object]:
+def stage_runtime_context(
+    context_dir: Path, arch: str, *, headers: Path, host_arch: str | None = None
+) -> dict[str, object]:
     """Finalize the COPY sources after build_adapters.py has consumed the full rootfs.
 
     `arch` is the simulator's architecture and `host_arch` that of the Linux programs, by default the same.
@@ -768,7 +771,7 @@ def stage_runtime_context(context_dir: Path, arch: str, *, host_arch: str | None
     elif not destination.is_file():
         raise FileNotFoundError(f"missing staged Darling launcher: {destination}")
     destination.chmod(0o755)
-    stage_preparation(context_dir, arch)
+    stage_preparation(context_dir, headers, arch)
     return {"elf_machines": machines, "binaries": binaries, "darling_rootfs_prune": prune}
 
 
@@ -1110,7 +1113,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not CONFIGD_SOURCE.is_file():
         raise FileNotFoundError(f"missing migrated adapter source {CONFIGD_SOURCE}")
     build_adapters.verify_adapter_sources(ADAPTERS_DIR)
-    require_ios_sim_sdk()
+    headers = darling_headers(args.forks_dir.resolve())
 
     check_disk_floor(args.build_dir, args.min_free_gib)
 
@@ -1157,7 +1160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fex_dir=fex_dir,
     )
 
-    staged = stage_runtime_context(context_dir, simulator_arch, host_arch=args.arch)
+    staged = stage_runtime_context(context_dir, simulator_arch, headers=headers, host_arch=args.arch)
     engine_argv: tuple[str, ...] = ()
     if cross:
         qemu = args.build_dir.resolve() / "qemu-aarch64-static"

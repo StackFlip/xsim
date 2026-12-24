@@ -62,9 +62,13 @@ An extracted tree must contain the following files under
 
 It also needs a device profile under
 `Library/Developer/CoreSimulator/Profiles/DeviceTypes/*.simdevicetype/Contents/Resources/profile.plist`.
-An SDK directory alone does not satisfy this contract. Set `XSIM_IOS_SDK` to a
-matching iPhoneSimulator SDK with `SDKSettings.plist` to build the optional
-`xsim-appctl` bridge. Without it operations that require appctl remain unavailable.
+An SDK directory alone does not satisfy this contract.
+
+The runtime image contains a compiled `xsim-appctl`, built with the headers in
+Darling's source. No Apple SDK is needed. Only when you run
+`runtime/prepare_runtime.py` outside the image, set `XSIM_IOS_SDK` to a directory
+with those headers or to an iPhoneSimulator SDK. It must contain
+`SDKSettings.plist`. Without it, operations that require appctl remain unavailable.
 
 Without this bridge, `simctl launch` can still spawn a bundle executable. The
 reported PID confirms process creation only. This path does not ask FrontBoard

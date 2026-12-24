@@ -557,9 +557,15 @@ class ParallelPreparationTests(unittest.TestCase):
                 mock.patch.object(prepare_runtime.subprocess, "run", side_effect=run) as commands,
             ):
                 prepare_runtime.compile_appctl_bridge(output, arch=arch)
-            compile_cmd, link_cmd = (call.args[0] for call in commands.call_args_list)
+                prepare_runtime.compile_appctl_bridge(output, headers=Path("/darling/MacOSX.sdk"), arch=arch)
+            compile_cmd, link_cmd, own_cmd, _ = (call.args[0] for call in commands.call_args_list)
             self.assertIn(f"--target={arch}-apple-ios17.0-simulator", compile_cmd)
+            self.assertEqual(compile_cmd[compile_cmd.index("-isysroot") + 1], str(self.base))
+            self.assertEqual(own_cmd[own_cmd.index("-isysroot") + 1], "/darling/MacOSX.sdk")
             self.assertEqual(link_cmd[link_cmd.index("-arch") + 1], arch)
+            # Linking must not depend on an SDK.
+            self.assertNotIn("-syslibroot", link_cmd)
+            self.assertEqual(sum(part.endswith(".tbd") for part in link_cmd), len(prepare_runtime.APPCTL_IMPORTS))
         with self.assertRaisesRegex(ValueError, "riscv64"):
             prepare_runtime.compile_appctl_bridge(output, arch="riscv64")
 

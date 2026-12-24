@@ -1969,6 +1969,25 @@ SCREEN_CLIENT_IMPORTS: dict[str, tuple[str, ...]] = {
 }
 
 
+def write_library_stubs(directory: Path, imports: Mapping[str, Sequence[str]], arch: str) -> list[str]:
+    """Write one linker stub for each library of iOS in `imports`, so that linking needs no Apple SDK."""
+    stubs: list[str] = []
+    for library, symbols in imports.items():
+        stub = directory / f"{Path(library).name}.tbd"
+        stub.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version: 4\n"
+            f"targets: [ {arch}-ios-simulator ]\n"
+            f"install-name: '{library}'\n"
+            "exports:\n"
+            f"  - targets: [ {arch}-ios-simulator ]\n"
+            f"    symbols: [ {', '.join(symbols)} ]\n"
+            "...\n"
+        )
+        stubs.append(str(stub))
+    return stubs
+
+
 def _compile_ios_library(
     sources: Sequence[str], imports: Mapping[str, Sequence[str]], output_path: Path, runtime_version: str, arch: str
 ) -> dict[str, object]:
@@ -2001,19 +2020,7 @@ def _compile_ios_library(
             obj = work / f"{src.stem}.o"
             subprocess.run([clang, f"--target={target}", *flags, "-c", str(src), "-o", str(obj)], check=True)
             inputs.append(str(obj))
-        for library, symbols in imports.items():
-            stub = work / f"{Path(library).name}.tbd"
-            stub.write_text(
-                "--- !tapi-tbd\n"
-                "tbd-version: 4\n"
-                f"targets: [ {arch}-ios-simulator ]\n"
-                f"install-name: '{library}'\n"
-                "exports:\n"
-                f"  - targets: [ {arch}-ios-simulator ]\n"
-                f"    symbols: [ {', '.join(symbols)} ]\n"
-                "...\n"
-            )
-            inputs.append(str(stub))
+        inputs += write_library_stubs(work, imports, arch)
         platform = ["-arch", arch, "-platform_version", "ios-simulator", runtime_version, runtime_version]
         inside = output_path.name if output_path.suffix else f"{output_path.parent.name}/{output_path.name}"
         name = ["-install_name", darwin_path(f"{CONTAINER_PREPARED_MOUNT}/bridges/{inside}")]
@@ -2263,18 +2270,131 @@ def resolve_ios_sim_sdk(sdk_root: Path | None = None) -> Path | None:
     return None
 
 
+# What `xsim_appctl.m` uses of iOS. A new function in the source needs its name here.
+APPCTL_IMPORTS: dict[str, tuple[str, ...]] = {
+    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation": (
+        "_CFNotificationCenterGetDarwinNotifyCenter",
+        "_CFNotificationCenterPostNotification",
+        "_CFPreferencesAppSynchronize",
+        "_CFPreferencesCopyAppValue",
+        "_CFPreferencesSetAppValue",
+        "_CFPreferencesSetValue",
+        "_CFRelease",
+        "_CFStringGetLength",
+        "_OBJC_CLASS_$_NSArray",
+        "_OBJC_CLASS_$_NSData",
+        "_OBJC_CLASS_$_NSDictionary",
+        "_OBJC_CLASS_$_NSLocale",
+        "_OBJC_CLASS_$_NSMutableArray",
+        "_OBJC_CLASS_$_NSMutableData",
+        "_OBJC_CLASS_$_NSMutableDictionary",
+        "_OBJC_CLASS_$_NSURL",
+        "___CFConstantStringClassReference",
+        "___NSArray0__",
+        "___NSDictionary0__",
+        "_kCFBooleanFalse",
+        "_kCFPreferencesAnyApplication",
+        "_kCFPreferencesAnyHost",
+        "_kCFPreferencesCurrentUser",
+    ),
+    "/System/Library/Frameworks/Foundation.framework/Foundation": (
+        "_NSCocoaErrorDomain",
+        "_NSPOSIXErrorDomain",
+        "_NSTemporaryDirectory",
+        "_NSURLErrorDomain",
+        "_NSUnderlyingErrorKey",
+        "_OBJC_CLASS_$_NSFileManager",
+        "_OBJC_CLASS_$_NSJSONSerialization",
+        "_OBJC_CLASS_$_NSLock",
+        "_OBJC_CLASS_$_NSString",
+        "_OBJC_CLASS_$_NSThread",
+        "_OBJC_CLASS_$_NSUUID",
+    ),
+    "/usr/lib/libobjc.A.dylib": (
+        "___objc_personality_v0",
+        "_objc_alloc",
+        "_objc_alloc_init",
+        "_objc_autoreleasePoolPop",
+        "_objc_autoreleasePoolPush",
+        "_objc_autoreleaseReturnValue",
+        "_objc_enumerationMutation",
+        "_objc_getClass",
+        "_objc_msgSend",
+        "_objc_release",
+        "_objc_retain",
+        "_objc_retainAutorelease",
+        "_objc_retainAutoreleasedReturnValue",
+        "_objc_retainBlock",
+        "_objc_storeStrong",
+        "_objc_unsafeClaimAutoreleasedReturnValue",
+        "_sel_registerName",
+    ),
+    "/usr/lib/libSystem.B.dylib": (
+        "__Block_object_assign",
+        "__Block_object_dispose",
+        "__NSConcreteStackBlock",
+        "__Unwind_Resume",
+        "___stack_chk_fail",
+        "___stack_chk_guard",
+        "___stderrp",
+        "___stdoutp",
+        "_chmod",
+        "_dispatch_semaphore_create",
+        "_dispatch_semaphore_signal",
+        "_dispatch_semaphore_wait",
+        "_dispatch_time",
+        "_dlerror",
+        "_dlopen",
+        "_dlsym",
+        "_environ",
+        "_fflush",
+        "_fprintf",
+        "_fwrite",
+        "_getenv",
+        "_getpid",
+        "_kill",
+        "_notify_cancel",
+        "_notify_get_state",
+        "_notify_post",
+        "_notify_register_check",
+        "_notify_set_state",
+        "_perror",
+        "_printf",
+        "_putchar",
+        "_puts",
+        "_read",
+        "_stat",
+        "_strcasecmp",
+        "_strchr",
+        "_strcmp",
+        "_strlen",
+        "_strncmp",
+        "_strspn",
+        "_strtod",
+        "_strtol",
+        "_usleep",
+        "_utimes",
+        "dyld_stub_binder",
+    ),
+}
+
+
 def compile_appctl_bridge(
     output_path: Path,
     runtime_version: str = "26.5",
-    sdk_root: Path | None = None,
+    headers: Path | None = None,
     *,
     arch: str = "x86_64",
 ) -> dict[str, object] | None:
-    """Compile and ad-hoc sign `runtime/xsim_appctl.m` for in-guest lifecycle control."""
+    """Compile and ad-hoc sign `runtime/xsim_appctl.m` for in-guest lifecycle control.
+
+    `headers` is an SDK directory. Darling's own is enough and the image build passes it. Without it, preparation
+    outside the image looks for Apple's.
+    """
     if arch not in ("x86_64", "arm64"):
         raise ValueError(f"Unsupported simulator architecture: {arch}")
-    sdk = resolve_ios_sim_sdk(sdk_root)
-    if sdk is None:
+    headers = headers or resolve_ios_sim_sdk()
+    if headers is None:
         print(
             "warning: xsim-appctl was not built because iPhoneSimulator.sdk was not found (set XSIM_IOS_SDK). "
             "App launch, installs on a booted device, clipboard, push and `simctl ui` will not work.",
@@ -2311,7 +2431,10 @@ def compile_appctl_bridge(
                 clang,
                 f"--target={arch}-apple-ios17.0-simulator",
                 "-isysroot",
-                str(sdk),
+                str(headers),
+                # Darling's headers are for macOS. This name selects the simulator's variant of `stat`.
+                "-Wno-incompatible-sysroot",
+                "-DPLATFORM_iPhoneSimulator",
                 "-fobjc-arc",
                 "-O2",
                 "-Wall",
@@ -2333,19 +2456,14 @@ def compile_appctl_bridge(
                 "ios-simulator",
                 "17.0",
                 runtime_version,
-                "-syslibroot",
-                str(sdk),
                 "-sectcreate",
                 "__TEXT",
                 "__info_plist",
                 str(info_plist),
-                "-framework",
-                "Foundation",
-                "-lobjc",
-                "-lSystem",
                 "-o",
                 str(staged),
                 str(obj),
+                *write_library_stubs(work, APPCTL_IMPORTS, arch),
             ],
             check=True,
         )
@@ -2363,7 +2481,7 @@ class ImageInputs(NamedTuple):
     sysroot: Path
     sim_system: Path
     power_bridge: Path
-    # The image has no Apple SDK, so it carries a compiled `xsim-appctl`.
+    # The image has no headers for it, so it carries a compiled `xsim-appctl`.
     appctl: Path
 
 

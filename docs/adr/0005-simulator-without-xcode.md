@@ -41,6 +41,11 @@ exact image UUIDs and code offsets and stop when Apple changes a build.
    from the DMG alone has the label `io.stackflip.xsim.xcode=optional`. With an
    older one, preparation stops before it unpacks anything and asks for Xcode.
 
+7. **Compile the app helper with Darling's headers.** `xsim-appctl` was the only
+   part of the image that needed the iPhoneSimulator SDK. Darling's source has the
+   headers, and a list in our source names the functions of iOS that it links to.
+   The machine code is the same as with Apple's SDK.
+
 ## Consequences
 
 - Running an installed app will need only Apple's runtime download. Building apps
