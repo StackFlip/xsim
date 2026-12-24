@@ -190,5 +190,9 @@ complete. A failed refresh leaves the installed runtime as it was. If the
 process is killed in the middle of that move, the next refresh undoes it.
 `xsim doctor` reports runtimes that were prepared for another image.
 
+Devices of an older xsim keep their apps and data. Podman simulators of Preview 3 ran as root of
+the container, so the first boot after an update gives the files of that device to your user.
+Preview 3 can still boot the device afterwards.
+
 See the [Fedora validation record](onboarding-validation.md) for tested commands,
 SELinux access requirements and remaining installation blockers.

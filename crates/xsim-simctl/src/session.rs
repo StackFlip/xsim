@@ -896,11 +896,10 @@ pub(crate) fn boot_device_with_progress(
     _device_guard: FileLock,
     on_progress: &mut dyn FnMut(&str),
 ) -> Result<(SessionRecord, BootWatch), String> {
-    let udid = &device.udid;
+    let (udid, name) = (&device.udid, &device.name);
     let mode = if fresh { "fresh" } else { "boot" };
     on_progress(&format!(
-        "[boot 1/5] Preparing simulator {} ({udid}) ({mode})...",
-        device.name
+        "[boot 1/5] Preparing simulator {name} ({udid}) ({mode})..."
     ));
     let image_ref = resolve_detached_image(runtime, env_vars);
     check_boot_host(runtime, &image_ref, current_host_arch())?;
@@ -919,6 +918,7 @@ pub(crate) fn boot_device_with_progress(
 
     let layout = device_layout(paths, udid);
     crate::template::seed_first_boot(paths, runtime, engine, &layout, env_vars)?;
+    crate::ownership::take_over(&layout, engine, on_progress)?;
     let boot_script = prepare_boot_script(&layout, fresh, engine)?;
     let socket_dir = resolve_socket_dir(paths, env_vars, udid);
     prepare_socket_dir(&socket_dir)?;
@@ -4303,7 +4303,7 @@ fn podman_install_bundle(
                 "unshare",
                 "sh",
                 "-c",
-                "mkdir -p \"$2\" && cp -a \"$1\" \"$2/\" && chown -R 1000:1000 \"$3\"",
+                "mkdir -p \"$2\" && cp -a \"$1\" \"$2/\" && chown -Rh 0:0 \"$3\"",
                 "_",
             ])
             .arg(app_path)
@@ -4336,7 +4336,7 @@ pub fn ensure_device_dir(dir: &Path, engine: ContainerEngine) -> Result<(), Stri
                         "unshare",
                         "sh",
                         "-c",
-                        "mkdir -p \"$1\" && chown 1000:1000 \"$1\"",
+                        "mkdir -p \"$1\" && chown 0:0 \"$1\"",
                         "_",
                     ])
                     .arg(dir),
