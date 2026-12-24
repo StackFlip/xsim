@@ -20,7 +20,7 @@ MODULES = (
 def sources(root: Path) -> list[Path]:
     paths = [root / "runtime" / name for name in MODULES]
     for group in ("kernel", "display"):
-        paths.extend(sorted((root / "adapters" / group).glob("*.[ch]")))
+        paths.extend(sorted((root / "adapters" / group).glob("*.[chm]")))
     for path in paths:
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"Expected regular preparation source: {path}")
