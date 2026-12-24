@@ -2,6 +2,7 @@
 //! `xsim` CLI dispatcher (`simctl`, `version --json`, `doctor --json`, `compat`, `gateway`, `serve`, `viewer`, and `gpud`).
 
 mod compat;
+mod file_watches;
 mod gateway;
 pub mod mcp;
 pub mod rpc;
@@ -686,6 +687,7 @@ fn collect_doctor_checks(
     );
     let fuse_check = doctor_fuse_check(env_vars);
     let mut checks = vec![engine_check, image_check, runtime_check, fuse_check];
+    checks.extend(file_watches::check());
     if host.arch == AbiHostArch::Aarch64 {
         checks.push(doctor_x86_64_guest_check(host, &paths.runtimes_dir));
     }
@@ -1415,7 +1417,8 @@ mod tests {
                 "container_engine",
                 "oci_runtime_image",
                 "xsim_runtime",
-                "dev_fuse"
+                "dev_fuse",
+                "file_watches"
             ]
         );
         let image = check(&checks, "oci_runtime_image")?;
