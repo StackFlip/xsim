@@ -345,6 +345,8 @@ class RuntimeStagingTests(unittest.TestCase):
             for token in (
                 '"-DDARLING_ARCHS=arm64;x86_64"',
                 "-DWITH_FEXCORE=ON",
+                "-DFEXCORE_XXHASH_LIBRARY=/work/build-fex/External/xxhash/cmake_unofficial/libxxhash.a",
+                "-DFEXCORE_XXHASH_STATIC_LIBRARY=/work/build-fex/External/xxhash/cmake_unofficial/libxxhash.a",
                 "--arch x86_64 ",
                 "--host-arch arm64 ",
             ):

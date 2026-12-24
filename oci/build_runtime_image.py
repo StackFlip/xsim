@@ -355,6 +355,9 @@ def render_in_container_build_script(
         options = ("DARLING_EMU_GUESTS=x86_64", "WITH_FEXCORE=ON", "FEXCORE_SOURCE_DIR=/src/fex")
         options += ("FEXCORE_BUILD_DIR=/work/build-fex",)
         options += (f"FEXCORE_FMT_LIBRARY={fmt[0]}", f"FEXCORE_FMT_STATIC_LIBRARY={fmt[1]}")
+        # FEX also builds the xxhash it was compiled against, as position-independent code; the image has no other.
+        xxhash = "/work/build-fex/External/xxhash/cmake_unofficial/libxxhash.a"
+        options += (f"FEXCORE_XXHASH_LIBRARY={xxhash}", f"FEXCORE_XXHASH_STATIC_LIBRARY={xxhash}")
         darling_target += "".join(f" \\\n    -D{option}" for option in options)
     comp_list = " ".join(install_components)
     sys_proc = "aarch64" if arch == "arm64" else "x86_64"
