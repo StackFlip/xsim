@@ -98,6 +98,33 @@ the Debian engine dependency and runs ELF and `ldd` checks on all four
 binaries in both packages. The receipt's `git_commit` identifies the
 verifying checkout when Git is available.
 
+### Runtime images
+
+`oci/build_runtime_image.py` compiles Darling, the adapters and `apfs-fuse` in
+a builder container and assembles the image. `--arch` is the architecture of the
+Linux computer and `--simulator-arch` that of the simulator, by default the same.
+All four can be built on x86_64.
+
+| Computer | Simulator | Options | Runs the simulator's code |
+| --- | --- | --- | --- |
+| x86_64 | x86_64 | none | directly |
+| arm64 | x86_64 | `--arch arm64 --simulator-arch x86_64` | through FEXCore |
+| arm64 | arm64 | `--arch arm64` | directly |
+| x86_64 | arm64 | `--simulator-arch arm64` | through Dynarmic |
+
+```bash
+python3 oci/build_runtime_image.py --forks-dir /path/to/forks \
+  --build-dir /path/to/build --simulator-arch arm64 \
+  --tag localhost/xsim-runtime:arm64-on-x86_64 --verify-image
+```
+
+Use one build directory per combination and allow about 5 GB for each. A first
+build takes about an hour on 16 threads, and a later one compiles only what
+changed. The build for FEXCore needs FEX at the commit in Darling's
+`src/startup/mldr/emu/fex/FEX_VERSION`, in `/path/to/forks/fex` or `--fex-dir`.
+The script names the submodules to fetch if they are missing. Images for arm64
+are assembled through QEMU, which needs Linux 6.7 or newer and Podman.
+
 ## GitHub Actions CI & Release Workflows
 
 All three workflows fetch locked Cargo dependencies before offline Rust steps.

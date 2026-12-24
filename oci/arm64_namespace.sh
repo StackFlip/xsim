@@ -15,6 +15,8 @@ dns="$(cat /etc/resolv.conf || true)"
 mount -t tmpfs -o mode=1777 tmpfs /dev/shm
 mount -t tmpfs -o mode=755 tmpfs /run
 mount -t tmpfs -o mode=755 tmpfs /var/cache
+# Root's own image signatures are looked up in here, and are not readable.
+[ ! -d /var/lib/containers ] || mount -t tmpfs -o mode=755 tmpfs /var/lib/containers
 case "$resolv" in
 /run/*)
     mkdir -p "${resolv%/*}"

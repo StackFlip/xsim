@@ -13,6 +13,8 @@ RUN set -eu; \
     dpkg --add-architecture arm64; \
     apt-get update; \
     apt-get purge -y libc6-dev-i386; \
+    : "Libraries of both architectures must have the same version, and the mirror offers only the newest."; \
+    apt-get upgrade -y; \
     apt-get install -y --no-install-recommends \
         binutils-aarch64-linux-gnu \
         qemu-user-static \

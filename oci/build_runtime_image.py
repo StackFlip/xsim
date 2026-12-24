@@ -44,6 +44,15 @@ DEFAULT_INSTALL_COMPONENTS = (
     "iosurface",
 )
 
+# Only these are needed to build FEXCore as a library.
+FEX_SUBMODULES = (
+    "External/fmt",
+    "External/range-v3",
+    "External/unordered_dense",
+    "External/xxhash",
+    "Source/Common/cpp-optparse",
+)
+
 OCI_DIR = Path(__file__).resolve().parent
 REPO_ROOT = OCI_DIR.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -295,19 +304,36 @@ def ensure_cross_builder_image(engine: str, builder_tag: str) -> None:
     )
 
 
+def fex_build_steps(toolchain: str) -> str:
+    """Return the script that builds FEXCore, which Darling's loader links to run x86_64 code on ARM64."""
+    prefix = f"CMAKE_TOOLCHAIN_FILE={toolchain} " if toolchain else ""
+    return f"""echo "Building FEXCore..."
+{prefix}CC=clang-19 CXX=clang++-19 JOBS="${{JOBS}}" \\
+    bash /src/darling/tests/mldr/build-fex-for-shim.sh /src/fex /work/build-fex
+
+"""
+
+
 def render_in_container_build_script(
     jobs: int,
     install_components: Sequence[str] = DEFAULT_INSTALL_COMPONENTS,
     arch: str = "x86_64",
     *,
     cross: bool = False,
+    simulator_arch: str | None = None,
 ) -> str:
-    """Generate the offline in-container shell script compiling all artifacts at -O2."""
-    if arch not in ARCH_PLATFORMS:
-        raise ValueError(f"unsupported target arch: {arch!r}")
+    """Generate the offline in-container shell script compiling all artifacts at -O2.
+
+    `arch` is that of the Linux programs. For another `simulator_arch` Darling gets a translator and both slices.
+    """
+    simulator_arch = simulator_arch or arch
+    for name in (arch, simulator_arch):
+        if name not in ARCH_PLATFORMS:
+            raise ValueError(f"unsupported target arch: {name!r}")
     if cross and arch != "arm64":
         raise ValueError(f"cross builds support arm64 only, not {arch!r}")
-    setup = toolchain = darling_target = ""
+    setup = toolchain = darling_target = translator = ""
+    slices = arch if simulator_arch == arch else f"{arch};{simulator_arch}"
     if cross:
         # Without this pkg-config reports the build machine's libraries.
         setup = "export PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig\n"
@@ -315,10 +341,21 @@ def render_in_container_build_script(
         setup += "export SOURCE_DATE_EPOCH=0 ZERO_AR_DATE=1\n"
         toolchain = f" \\\n    -DCMAKE_TOOLCHAIN_FILE={CROSS_TOOLCHAIN}"
         # The image has no Metal.framework. Detection would link QuartzCore to it if it found Vulkan and LLVM.
-        darling_target = " \\\n    -DDARLING_ARCHS=arm64 \\\n    -DENABLE_METAL=OFF"
+        darling_target = f' \\\n    "-DDARLING_ARCHS={slices}" \\\n    -DENABLE_METAL=OFF'
         # Darling sets this before project(), which drops it again in a new build folder only. Its libraries would
         # then name folders of this build.
         darling_target += " \\\n    -DCMAKE_SKIP_RPATH=ON"
+    elif simulator_arch != arch:
+        darling_target = f' \\\n    "-DDARLING_ARCHS={slices}"'
+    if (arch, simulator_arch) == ("x86_64", "arm64"):
+        darling_target += " \\\n    -DWITH_DYNARMIC=ON \\\n    -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON"
+    elif (arch, simulator_arch) == ("arm64", "x86_64"):
+        translator = fex_build_steps(CROSS_TOOLCHAIN if cross else "")
+        fmt = "/work/build-fex/fmt-prefix/lib/libfmt.so", "/work/build-fex/fmt-static/libfmt.a"
+        options = ("DARLING_EMU_GUESTS=x86_64", "WITH_FEXCORE=ON", "FEXCORE_SOURCE_DIR=/src/fex")
+        options += ("FEXCORE_BUILD_DIR=/work/build-fex",)
+        options += (f"FEXCORE_FMT_LIBRARY={fmt[0]}", f"FEXCORE_FMT_STATIC_LIBRARY={fmt[1]}")
+        darling_target += "".join(f" \\\n    -D{option}" for option in options)
     comp_list = " ".join(install_components)
     sys_proc = "aarch64" if arch == "arm64" else "x86_64"
     return f"""#!/usr/bin/env bash
@@ -335,7 +372,7 @@ cmake -G Ninja -S /src/apfs-fuse -B /work/build-apfs \
 cmake --build /work/build-apfs --target apfs-fuse -j "${{JOBS}}"
 install -m 0755 /work/build-apfs/apfs-fuse /out/apfs-fuse
 
-echo "[2/3] Building Darling core + cli;gui;gui_stubs + darlingserver + mldr (native Release -O2, {arch})..."
+{translator}echo "[2/3] Building Darling core + cli;gui;gui_stubs + darlingserver + mldr (Release -O2, {arch})..."
 env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
     cmake -G "Unix Makefiles" -S /src/darling -B /work/build-darling \
     -DCMAKE_BUILD_TYPE=Release \
@@ -373,9 +410,10 @@ for comp in {comp_list}; do
     DESTDIR=/out/darling-rootfs cmake --install /work/build-darling --component "${{comp}}"
 done
 
-echo "[3/3] Building StackFlip kernel, display, helper, and networking adapters ({arch}, -O2)..."
+echo "[3/3] Building StackFlip kernel, display, helper, and networking adapters ({simulator_arch}, -O2)..."
 python3 /work/build_adapters.py \
-    --arch {arch} \
+    --arch {simulator_arch} \
+    --host-arch {arch} \
     --darling-src /src/darling \
     --darling-build /work/build-darling \
     --darling-rootfs /out/darling-rootfs \
@@ -398,6 +436,22 @@ def verify_apfs_fuse_submodule(forks_dir: Path) -> None:
         )
 
 
+def verify_fex_source(fex_dir: Path, darling_dir: Path) -> str:
+    """Require the FEX commit that Darling's adapter is written for, with the submodules the build needs."""
+    wanted = (darling_dir / "src/startup/mldr/emu/fex/FEX_VERSION").read_text(encoding="utf-8").strip()
+    if not (fex_dir / "FEXCore").is_dir():
+        raise FileNotFoundError(f"missing FEX sources at {fex_dir}; clone https://github.com/FEX-Emu/FEX at {wanted}")
+    commit = run_checked(["git", "-C", str(fex_dir), "rev-parse", "HEAD"], capture=True).stdout.strip()
+    if commit != wanted:
+        raise RuntimeError(f"FEX at {fex_dir} is {commit}, but Darling needs {wanted}")
+    if changed := run_checked(["git", "-C", str(fex_dir), "status", "--porcelain"], capture=True).stdout.strip():
+        raise RuntimeError(f"FEX at {fex_dir} has local changes:\n{changed}")
+    for name in FEX_SUBMODULES:
+        if not any((fex_dir / name).glob("*")):
+            raise FileNotFoundError(f"run `git -C {fex_dir} submodule update --init {' '.join(FEX_SUBMODULES)}` first")
+    return commit
+
+
 def build_staged_artifacts(
     *,
     engine: str,
@@ -410,6 +464,8 @@ def build_staged_artifacts(
     arch: str = "x86_64",
     platform_name: str | None = None,
     cross: bool = False,
+    simulator_arch: str | None = None,
+    fex_dir: Path | None = None,
 ) -> None:
     """Run the offline builder container to populate context_dir."""
     del adapters_net_dir
@@ -419,7 +475,7 @@ def build_staged_artifacts(
 
     build_script = work_dir / "build_inside_container.sh"
     build_script.write_text(
-        render_in_container_build_script(jobs=jobs, arch=arch, cross=cross),
+        render_in_container_build_script(jobs=jobs, arch=arch, cross=cross, simulator_arch=simulator_arch),
         encoding="utf-8",
     )
     build_script.chmod(0o755)
@@ -440,6 +496,10 @@ def build_staged_artifacts(
     build_apfs_dir.mkdir(parents=True, exist_ok=True)
     build_darling_dir.mkdir(parents=True, exist_ok=True)
     build_adapters_dir.mkdir(parents=True, exist_ok=True)
+    if fex_dir is not None:
+        build_fex_dir = work_dir / "build-fex"
+        build_fex_dir.mkdir(parents=True, exist_ok=True)
+        cmd.extend(["-v", f"{fex_dir}:/src/fex:ro", "-v", f"{build_fex_dir}:/work/build-fex:rw"])
     cmd.extend(
         [
             "-e",
@@ -507,6 +567,10 @@ def _macho_cpus(header: bytes) -> frozenset[int] | None:
     return frozenset(struct.unpack_from(">I", header, 8 + 20 * index)[0] for index in range(count))
 
 
+# The hooks of Darling's tracer exist for Intel only (src/xtrace), whatever else a build contains.
+INTEL_ONLY = "darling-rootfs/usr/libexec/darling/usr/lib/darling/libxtrace.dylib"
+
+
 def verify_staged_binaries(context_dir: Path, arch: str, *, host_arch: str | None = None) -> dict[str, int]:
     """Require `host_arch` (default `arch`) in every ELF file, and in every Mach-O file the architecture it runs as."""
     host_arch = host_arch or arch
@@ -526,6 +590,8 @@ def verify_staged_binaries(context_dir: Path, arch: str, *, host_arch: str | Non
             elif (cpus := _macho_cpus(header)) is not None:
                 key = path.relative_to(adapters).as_posix() if path.is_relative_to(adapters) else ""
                 spec = build_adapters.artifact_macho_arch(key, *specs)
+                if path.relative_to(context_dir).as_posix() == INTEL_ONLY:
+                    spec = build_adapters.ARCH_SPECS["x86_64"]
                 if spec.cpu_type not in cpus:
                     found = ", ".join(f"{value:#x}" for value in sorted(cpus))
                     raise RuntimeError(f"Mach-O {path} has no {spec.name} slice (found CPU types {found})")
@@ -684,9 +750,10 @@ def stage_runtime_context(context_dir: Path, arch: str, *, host_arch: str | None
     `arch` is the simulator's architecture and `host_arch` that of the Linux programs, by default the same.
     """
     machines = validate_staged_elf_arches(context_dir, host_arch or arch)
-    binaries = verify_staged_binaries(context_dir, arch, host_arch=host_arch)
     rootfs = context_dir / "darling-rootfs"
     prune = prune_darling_rootfs(rootfs)
+    # Only what the image keeps has to match: Darling's Swift libraries exist for x86_64 alone.
+    binaries = verify_staged_binaries(context_dir, arch, host_arch=host_arch)
     _staging_path(context_dir, "apfs-fuse").chmod(0o755)
     _normalize_adapter_modes(_staging_path(context_dir, "xsim-adapters"))
     tmp = _staging_path(rootfs, "usr/libexec/darling/private/var/tmp")
@@ -837,6 +904,11 @@ def extract_qemu(engine: str, destination: Path) -> None:
     destination.chmod(0o755)
 
 
+# Podman refuses a longer path than 50 characters, which a build directory easily has. The namespace has
+# an empty /run of its own, and nothing in here outlives a command.
+EMULATED_RUN_ROOT = "/run/xsim-podman"
+
+
 def emulated_podman_argv(qemu: Path, storage: Path) -> tuple[str, ...]:
     """Podman in a namespace of its own, where the kernel starts ARM64 programs through QEMU.
 
@@ -857,7 +929,7 @@ def emulated_podman_argv(qemu: Path, storage: Path) -> tuple[str, ...]:
         "--root",
         str(storage / "root"),
         "--runroot",
-        str(storage / "run"),
+        EMULATED_RUN_ROOT,
         "--cgroup-manager=cgroupfs",
         "--events-backend=none",
     )
@@ -981,6 +1053,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Target container and adapter architecture (default: x86_64).",
     )
     parser.add_argument(
+        "--simulator-arch",
+        choices=tuple(ARCH_PLATFORMS),
+        default=None,
+        help="Architecture of the simulator (default: --arch). For another one Darling's loader translates its code, "
+        "with Dynarmic on x86_64 and FEXCore on arm64.",
+    )
+    parser.add_argument(
+        "--fex-dir",
+        type=Path,
+        default=None,
+        help="FEX sources for an x86_64 simulator on arm64 (default: <forks-dir>/fex).",
+    )
+    parser.add_argument(
         "--platform",
         default=None,
         help="Optional explicit OCI platform (e.g. linux/amd64 or linux/arm64).",
@@ -1035,6 +1120,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         resolved_forks = verify_forks(args.forks_dir.resolve(), pins)
 
+    simulator_arch = args.simulator_arch or args.arch
+    fex_dir: Path | None = None
+    if (args.arch, simulator_arch) == ("arm64", "x86_64"):
+        fex_dir = (args.fex_dir or args.forks_dir / "fex").resolve()
+        resolved_forks["fex"] = verify_fex_source(fex_dir, args.forks_dir.resolve() / "darling")
+
     platform_name = resolve_target_platform(args.arch, args.platform)
     builder_file = OCI_DIR / "Builder.Containerfile"
     runtime_file = OCI_DIR / "Runtime.Containerfile"
@@ -1062,9 +1153,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         arch=args.arch,
         platform_name=None if cross else platform_name,
         cross=cross,
+        simulator_arch=simulator_arch,
+        fex_dir=fex_dir,
     )
 
-    staged = stage_runtime_context(context_dir, args.arch)
+    staged = stage_runtime_context(context_dir, simulator_arch, host_arch=args.arch)
     engine_argv: tuple[str, ...] = ()
     if cross:
         qemu = args.build_dir.resolve() / "qemu-aarch64-static"
@@ -1102,6 +1195,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "schema_version": 1,
         "milestone": milestone,
         "arch": args.arch,
+        "simulator_arch": simulator_arch,
         "platform": platform_name or ARCH_PLATFORMS[args.arch],
         "build_mode": "cross" if cross else "native",
         "image_contract": contract,

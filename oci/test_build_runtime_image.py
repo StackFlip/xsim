@@ -327,6 +327,98 @@ class RuntimeStagingTests(unittest.TestCase):
             self.assertEqual(receipt["build_mode"], "cross")
             self.assertEqual(receipt["image_contract"], contract)
 
+    def test_a_simulator_of_another_architecture_gets_a_translator_and_both_slices(self) -> None:
+        def render(arch: str, simulator: str, *, cross: bool = False) -> str:
+            script = oci_build.render_in_container_build_script(2, arch=arch, simulator_arch=simulator, cross=cross)
+            subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+            return script
+
+        on_x86 = render("x86_64", "arm64")
+        for token in ('"-DDARLING_ARCHS=x86_64;arm64"', "-DWITH_DYNARMIC=ON", "--arch arm64 ", "--host-arch x86_64 "):
+            self.assertIn(token, on_x86)
+        self.assertNotIn("FEXCORE", on_x86)
+        for cross in (False, True):
+            on_arm = render("arm64", "x86_64", cross=cross)
+            for token in (
+                '"-DDARLING_ARCHS=arm64;x86_64"',
+                "-DWITH_FEXCORE=ON",
+                "--arch x86_64 ",
+                "--host-arch arm64 ",
+            ):
+                self.assertIn(token, on_arm)
+            self.assertNotIn("DYNARMIC", on_arm)
+            self.assertLess(on_arm.index("build-fex-for-shim.sh"), on_arm.index("-S /src/darling"))
+            self.assertIs(f"CMAKE_TOOLCHAIN_FILE={oci_build.CROSS_TOOLCHAIN} CC=" in on_arm, cross)
+        for arch in ("x86_64", "arm64"):
+            same = render(arch, arch)
+            self.assertEqual(same, oci_build.render_in_container_build_script(2, arch=arch))
+            self.assertNotIn("DYNARMIC", same)
+            self.assertNotIn("FEXCORE", same)
+
+    def test_main_builds_fex_only_for_an_x86_64_simulator_on_arm64(self) -> None:
+        for arch, simulator, fex in (("arm64", "x86_64", True), ("x86_64", "arm64", False)):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory(prefix="xsim-translated-") as tmp:
+                build = Path(tmp)
+                context = build / "context"
+                make_context(context, 183 if arch == "arm64" else 62)
+                write_fixture(context / "xsim-adapters/adapters-manifest.json", b'{"artifact_count": 9}')
+                argv = ["--forks-dir", tmp, "--skip-fork-check", "--build-dir", tmp, "--arch", arch]
+                with (
+                    patch.object(oci_build.platform, "machine", return_value=arch),
+                    patch.object(oci_build, "check_disk_floor"),
+                    patch.object(oci_build, "ensure_builder_image"),
+                    patch.object(oci_build, "verify_fex_source", return_value="commit") as source,
+                    patch.object(oci_build, "build_staged_artifacts") as artifacts,
+                    patch.object(oci_build, "stage_preparation") as preparation,
+                    patch.object(oci_build, "build_runtime_image", return_value="image-id") as runtime,
+                    patch("builtins.print"),
+                ):
+                    self.assertEqual(oci_build.main([*argv, "--simulator-arch", simulator]), 0)
+                self.assertEqual(source.call_count, int(fex))
+                self.assertEqual(artifacts.call_args.kwargs["simulator_arch"], simulator)
+                self.assertEqual(artifacts.call_args.kwargs["fex_dir"], (build / "fex").resolve() if fex else None)
+                preparation.assert_called_once_with(context, simulator)
+                self.assertEqual(runtime.call_args.kwargs["arch"], arch)
+                receipt = json.loads((build / "oci-build-receipt.json").read_text())
+                self.assertEqual((receipt["arch"], receipt["simulator_arch"]), (arch, simulator))
+                self.assertIs("fex" in receipt["forks"], fex)
+
+    def test_fex_sources_must_be_the_commit_darling_names(self) -> None:
+        root = self.context.parent
+        darling, fex = root / "darling", root / "fex"
+        version = darling / "src/startup/mldr/emu/fex/FEX_VERSION"
+        write_fixture(version, b"0" * 40 + b"\n")
+        with self.assertRaisesRegex(FileNotFoundError, "clone"):
+            oci_build.verify_fex_source(fex, darling)
+        write_fixture(fex / "FEXCore/a.cpp")
+        git = [
+            "git",
+            "-C",
+            str(fex),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ]
+        for step in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "a"]):
+            subprocess.run([*git, *step], check=True)
+        with self.assertRaisesRegex(RuntimeError, "Darling needs 0000"):
+            oci_build.verify_fex_source(fex, darling)
+        head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        version.write_text(head + "\n")
+        with self.assertRaisesRegex(FileNotFoundError, "submodule update"):
+            oci_build.verify_fex_source(fex, darling)
+        for name in oci_build.FEX_SUBMODULES:
+            write_fixture(fex / name / "CMakeLists.txt")
+        with self.assertRaisesRegex(RuntimeError, "local changes"):
+            oci_build.verify_fex_source(fex, darling)
+        for step in (["add", "."], ["commit", "-q", "-m", "b"]):
+            subprocess.run([*git, *step], check=True)
+        version.write_text(subprocess.check_output([*git, "rev-parse", "HEAD"], text=True))
+        self.assertEqual(oci_build.verify_fex_source(fex, darling), version.read_text().strip())
+
     def test_failed_emulated_contract_keeps_the_image_out_of_the_engine(self) -> None:
         make_context(self.context, 183)
         build = self.context.parent
@@ -374,6 +466,17 @@ class RuntimeStagingTests(unittest.TestCase):
             write_fixture(lib, thin(cpus[other]))
             counts = oci_build.verify_staged_binaries(self.context, other, host_arch=arch)
             self.assertEqual(counts, {"elf": len(STAGED_ELFS), "macho": 1})
+            # Only an Intel build of Darling has the tracer's library, also next to an arm64 simulator.
+            tracer = self.darling / "usr/lib/darling/libxtrace.dylib"
+            for cpu in cpus.values():
+                write_fixture(tracer, thin(cpu))
+                with self.subTest(tracer=hex(cpu)):
+                    if cpu == cpus["x86_64"]:
+                        oci_build.verify_staged_binaries(self.context, other, host_arch=arch)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "libxtrace.dylib"):
+                            oci_build.verify_staged_binaries(self.context, other, host_arch=arch)
+            tracer.unlink()
             # Apple's cache builder runs on the host and loads this one; the other adapters belong to the simulator.
             tool = self.context / "xsim-adapters/dyld-cache-tools/redirect_host_libs.dylib"
             write_fixture(tool, thin(cpus[arch]))
@@ -384,6 +487,19 @@ class RuntimeStagingTests(unittest.TestCase):
                 oci_build.verify_staged_binaries(self.context, other, host_arch=arch)
             tool.unlink()
             lib.unlink()
+
+    def test_binaries_the_image_leaves_out_may_have_another_architecture(self) -> None:
+        make_context(self.context, 183)
+        foreign = struct.pack("<8I", 0xFEEDFACF, build_adapters.MACHO_CPU_X86_64, 0, 6, 0, 0, 0, 0)
+        swift = self.darling / "usr/lib/swift/libswiftAVFoundation.dylib"
+        kept = self.darling / "usr/lib/libexample.dylib"
+        write_fixture(swift, foreign)
+        with patch.object(oci_build, "stage_preparation"):
+            oci_build.stage_runtime_context(self.context, "arm64")
+            self.assertFalse(swift.exists())
+            write_fixture(kept, foreign)
+            with self.assertRaisesRegex(RuntimeError, "libexample.dylib has no arm64 slice"):
+                oci_build.stage_runtime_context(self.context, "arm64")
 
     def test_guest_and_host_architectures_are_staged_separately(self) -> None:
         make_context(self.context, 62)
@@ -470,7 +586,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
         toolchain = "-DCMAKE_TOOLCHAIN_FILE=/opt/xsim/aarch64-linux-gnu.cmake"
         self.assertEqual(cross.count(toolchain), 2)
         self.assertIn("export PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:", cross)
-        self.assertIn("-DDARLING_ARCHS=arm64", cross)
+        self.assertIn('"-DDARLING_ARCHS=arm64"', cross)
         self.assertIn("-DENABLE_METAL=OFF", cross)
         # The same sources must give the same files, whatever the time and whether the build folder is new.
         reproducible = ("export SOURCE_DATE_EPOCH=0 ZERO_AR_DATE=1\n", "-DCMAKE_SKIP_RPATH=ON")
@@ -512,7 +628,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
                         is_cross_build=lambda _, cross=cross: cross,
                         ensure_builder_image=lambda *_, **__: None,
                         ensure_cross_builder_image=lambda *_: None,
-                        stage_runtime_context=lambda *_: staged,
+                        stage_runtime_context=lambda *_, **__: staged,
                         extract_qemu=lambda *_: None,
                         emulated_podman_argv=lambda *_: (),
                         build_runtime_image=lambda **_: "0" * 64,
@@ -533,7 +649,11 @@ class BuildRuntimeImageTests(unittest.TestCase):
             self.assertLess(argv.index(flag), script)
         self.assertEqual(argv[script + 1 : script + 3], ("/b/qemu", "podman"))
         self.assertIn("/b/storage/root", argv)
-        self.assertIn("/b/storage/run", argv)
+        # Podman refuses more than 50 characters, and the host's own /run must not be used outside the namespace.
+        run_root = argv[argv.index("--runroot") + 1]
+        self.assertLessEqual(len(run_root), 50)
+        self.assertIn("mount -t tmpfs -o mode=755 tmpfs /run\n", (OCI_DIR / "arm64_namespace.sh").read_text())
+        self.assertTrue(run_root.startswith("/run/"))
         # The host's journal is not reachable from the private /run.
         self.assertIn("--events-backend=none", argv)
         subprocess.run(["/bin/sh", "-n", str(OCI_DIR / "arm64_namespace.sh")], check=True)
