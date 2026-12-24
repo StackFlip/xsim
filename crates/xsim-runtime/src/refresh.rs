@@ -121,12 +121,18 @@ fn plan_refresh(
         .runtime_root
         .canonicalize()
         .map_err(|e| format!("runtime files `{}`: {e}", installed.runtime_root.display()))?;
-    let coresim_root = installed.coresim.coresim_root.clone();
-    validate_coresim_root(&coresim_root)?;
+    // A runtime prepared without Xcode, or whose Xcode files are gone, gets xsim's own parts.
+    let coresim_root = Some(installed.coresim.coresim_root.clone())
+        .filter(|root| validate_coresim_root(root).is_ok());
     let mut issues = Vec::new();
     let engine_bin = resolve_exe_preflight(input.env_vars, input.engine.as_str(), &mut issues)
         .ok_or_else(|| format_dmg_preflight_failure(&issues))?;
-    let backend = select_backend(&add_input(input, &files, &files), &engine_bin, true)?;
+    let backend = select_backend(
+        &add_input(input, &files, &files),
+        &engine_bin,
+        true,
+        coresim_root.is_none(),
+    )?;
     if !matches!(backend, Preparation::Image { .. }) {
         return Err(format!("{} cannot prepare runtimes", input.image));
     }
@@ -172,7 +178,7 @@ fn kept_entries(dest: &Path, plan: &DmgPreflightPlan) -> Vec<OsString> {
         kept.push(OsString::from(RUNTIME_ROOT));
     }
     let inputs = [
-        Some(&plan.coresim_root),
+        plan.coresim_root.as_ref(),
         plan.dyld_cache_dir.as_ref(),
         plan.cache_builder.as_ref(),
     ];
@@ -378,7 +384,7 @@ if "/input/dyld" not in mounts:
         seed_exec(&base.join("bin"), "podman", ENGINE);
         let plan = DmgPreflightPlan {
             source: RuntimeSource::Unpacked(files),
-            coresim_root: coresim,
+            coresim_root: Some(coresim),
             catalog_dir: None,
             dyld_cache_dir: Some(cache),
             cache_builder: None,
@@ -458,6 +464,23 @@ if "/input/dyld" not in mounts:
         validate_coresim_root(&f.dest.join("CoreSimulator")).unwrap();
         assert!(!f.dest.join("overlay/stale").exists());
         assert!(f.dest.join("ino-index.bin").is_file());
+        assert_eq!(f.siblings(), 1);
+    }
+
+    #[test]
+    fn refresh_without_xcode_uses_the_descriptions_that_the_worker_wrote() {
+        let mut f = fixture("refresh-own");
+        f.plan.coresim_root = None;
+        let expected = f.dest.join("expected.json");
+        let own = fs::read_to_string(&expected)
+            .unwrap()
+            .replace("/input/coresim", "/output/devices");
+        fs::write(&expected, own).unwrap();
+        let refreshed = f.run().unwrap();
+        assert_eq!(refreshed.coresim.coresim_root, f.dest.join("devices"));
+        // Nothing uses Apple's parts any more, so they go with the previous version.
+        assert!(!f.dest.join("CoreSimulator").exists());
+        assert!(f.dest.join(RUNTIME_ROOT).join("sbin/launchd_sim").is_file());
         assert_eq!(f.siblings(), 1);
     }
 

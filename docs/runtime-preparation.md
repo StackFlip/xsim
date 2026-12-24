@@ -2,10 +2,10 @@
 
 ## Check the inputs first
 
-The two original downloads are a **universal iOS Simulator DMG** and a
-**universal Xcode XIP**. The DMG contains the simulated operating system.
-Xcode contains the host simulator components and device profiles. A simulator
-SDK by itself cannot replace either download. See Apple's
+The only Apple download is a **universal iOS Simulator DMG**, which contains the
+simulated operating system. The screen library, the touch library and the iPhone
+descriptions that Apple ships inside Xcode are replaced by our own. You still
+need Xcode to build apps. See Apple's
 [component download instructions](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components)
 for the distinction between universal and Arm-only runtimes.
 
@@ -28,13 +28,20 @@ With an image that advertises both `io.stackflip.xsim.prepare=1` and
 `io.stackflip.xsim.catalog=2`, leave `XSIM_CATALOG_DIR` unset to generate locally.
 
 ```sh
-xsim simctl runtime add "$DMG" --coresim-root "$XCODE_XIP"
+xsim simctl runtime add "$DMG"
 xsim simctl list runtimes --json
 ```
 
 To supply an existing pair, add `--catalog-dir "$CATALOG"` or set
 `XSIM_CATALOG_DIR`. The flag takes precedence. Invalid inputs fail preparation
 without falling back to generation.
+
+### Images that still need Xcode
+
+An image without the label `io.stackflip.xsim.xcode=optional` cannot do this yet.
+Preparation then stops before unpacking and asks for `--coresim-root "$XCODE_XIP"`
+or `XSIM_CORESIM_ROOT`, a **universal Xcode XIP**. With a newer image the option
+is allowed and changes nothing but the version text that iOS reports.
 
 For a raw DMG, `--coresim-root` also accepts an expanded `Xcode.app`, the
 `Contents/Resources/Packages/XcodeSystemResources.pkg` inside that app, or an

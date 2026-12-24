@@ -50,7 +50,7 @@ COPY --chown=0:0 xsim-adapters/ /usr/local/libexec/xsim/
 
 COPY --chown=0:0 preparation/ /opt/xsim/
 ENV PATH="/usr/lib/llvm-19/bin:${PATH}"
-LABEL io.stackflip.xsim.prepare="1" io.stackflip.xsim.catalog="2"
+LABEL io.stackflip.xsim.prepare="1" io.stackflip.xsim.catalog="2" io.stackflip.xsim.xcode="optional"
 
 USER 1000:1000
 WORKDIR /var/lib/xsim

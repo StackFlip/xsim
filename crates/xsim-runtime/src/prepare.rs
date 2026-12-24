@@ -12,10 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rustix::fs::RenameFlags;
 use serde_json::Value;
 
-use crate::{
-    ContainerEngine, PreparedRuntimeManifest, discover_prepared_runtimes, dyld_cache,
-    runtime_identifier_for_version,
-};
+use crate::{ContainerEngine, PreparedRuntimeManifest, dyld_cache, runtime_identifier_for_version};
 
 const REQUIRED_LLVM_TOOLS: &[&str] = &["clang-19", "ld64.lld", "llvm-objdump-19"];
 const RUNTIME_ROOT: &str = "RuntimeRoot";
@@ -48,7 +45,8 @@ pub struct RuntimeStageResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DmgPreflightPlan {
     pub source: RuntimeSource,
-    pub coresim_root: PathBuf,
+    /// Apple's own simulator parts from Xcode. Without them xsim uses its own.
+    pub coresim_root: Option<PathBuf>,
     pub catalog_dir: Option<PathBuf>,
     pub dyld_cache_dir: Option<PathBuf>,
     /// Apple's shared cache builder, if an earlier preparation kept it.
@@ -220,13 +218,13 @@ pub fn preflight_dmg_add(input: &RuntimeAddInput<'_>) -> Result<DmgPreflightPlan
     let dyld_cache = resolve_dyld_cache_preflight(input.dyld_cache_dir, &mut issues);
     let engine_bin = resolve_exe_preflight(input.env_vars, input.engine.as_str(), &mut issues);
     check_dev_fuse_preflight(input.env_vars, &mut issues);
-    if let (Some(coresim_root), Some(engine_bin)) = (coresim, engine_bin)
+    if let Some(engine_bin) = engine_bin
         && issues.is_empty()
     {
-        let backend = select_backend(input, &engine_bin, catalog.is_none())?;
+        let backend = select_backend(input, &engine_bin, catalog.is_none(), coresim.is_none())?;
         return Ok(DmgPreflightPlan {
             source: RuntimeSource::Dmg(input.path.to_path_buf()),
-            coresim_root,
+            coresim_root: coresim,
             catalog_dir: catalog,
             dyld_cache_dir: dyld_cache,
             cache_builder: None,
@@ -383,7 +381,7 @@ fn validate_extracted_coresim(
     staging: &Path,
     manifest: &PreparedRuntimeManifest,
 ) -> Result<(), String> {
-    if plan.coresim_root.is_file() {
+    if plan.coresim_root.as_ref().is_some_and(|p| p.is_file()) {
         let dir = staging.join("CoreSimulator");
         let expected = match plan.backend {
             Preparation::Image { .. } => PathBuf::from("/output/CoreSimulator"),
@@ -405,7 +403,9 @@ fn prepare_dmg_runtime(
     on_progress(&format!(
         "[1/4] Preflight checks passed (engine={}, coresim={}, catalog={}).",
         plan.engine_bin.display(),
-        plan.coresim_root.display(),
+        plan.coresim_root
+            .as_deref()
+            .map_or_else(|| "own parts".to_owned(), |p| p.display().to_string()),
         plan.catalog_dir.as_deref().map_or_else(
             || "generate offline".to_owned(),
             |p| p.display().to_string()
@@ -483,12 +483,31 @@ pub(crate) fn publish_runtime(
     })
 }
 
+const NEED_XCODE: &str = "This runtime image still needs Apple's simulator parts from Xcode. Pass a universal Xcode XIP, Xcode.app, XcodeSystemResources.pkg or extracted tree via `--coresim-root` or `XSIM_CORESIM_ROOT`, or install a newer image.";
 const NEED_CATALOG: &str = "This preparation backend cannot generate a signature catalog. Supply a verified matching pair via --catalog-dir or XSIM_CATALOG_DIR, or install a catalog-capable image.";
+
+/// Refuse an image that cannot work without the inputs that are missing.
+fn check_abilities(image: &Value, generate: bool, without_xcode: bool) -> Result<(), String> {
+    let says = |label: &str, value: &str| {
+        image
+            .pointer(&format!("/Config/Labels/io.stackflip.xsim.{label}"))
+            .and_then(Value::as_str)
+            == Some(value)
+    };
+    if generate && !says("catalog", "2") {
+        return Err(NEED_CATALOG.to_owned());
+    }
+    if without_xcode && !says("xcode", "optional") {
+        return Err(NEED_XCODE.to_owned());
+    }
+    Ok(())
+}
 
 pub(crate) fn select_backend(
     input: &RuntimeAddInput<'_>,
     engine: &Path,
     generate: bool,
+    without_xcode: bool,
 ) -> Result<Preparation, String> {
     let env = input.env_vars;
     if !env.contains_key("XSIM_PREPARE_RUNTIME_PY") {
@@ -513,14 +532,7 @@ pub(crate) fn select_backend(
             .and_then(Value::as_str)
             == Some("1")
         {
-            if generate
-                && image
-                    .pointer("/Config/Labels/io.stackflip.xsim.catalog")
-                    .and_then(Value::as_str)
-                    != Some("2")
-            {
-                return Err(NEED_CATALOG.to_owned());
-            }
+            check_abilities(image, generate, without_xcode)?;
             let id = image
                 .get("Id")
                 .and_then(Value::as_str)
@@ -584,7 +596,9 @@ fn bind_preparation_inputs(
     // Preparation and later device containers have distinct SELinux categories.
     // Only the private staging tree is shared. Boot mounts the result read-only.
     bind(cmd, output, "/output", "rw,z")?;
-    bind(cmd, &plan.coresim_root, "/input/coresim", "ro")?;
+    if let Some(coresim) = &plan.coresim_root {
+        bind(cmd, coresim, "/input/coresim", "ro")?;
+    }
     let unpacked = output.join("RuntimeRoot");
     let root = match &plan.source {
         RuntimeSource::Dmg(_) => &unpacked,
@@ -726,11 +740,8 @@ pub(crate) fn run_image_worker(
     run_worker(command(plan, false)?, progress).map_err(|e| format!("Runtime preparation: {e}"))?;
     check_worker_output(input, staging, &files)?;
     let receipt = staging.join("prepared-manifest.json");
-    if plan.coresim_root.is_dir() {
-        let cs = plan
-            .coresim_root
-            .canonicalize()
-            .map_err(|e| e.to_string())?;
+    if let Some(coresim) = plan.coresim_root.as_ref().filter(|p| p.is_dir()) {
+        let cs = coresim.canonicalize().map_err(|e| e.to_string())?;
         rewrite_json_path_prefixes(&receipt, &[Path::new("/input/coresim")], &cs, Some(&cs))?;
     }
     if let Some(cache) = &plan.dyld_cache_dir {
@@ -830,8 +841,6 @@ fn run_prepare_script(
         .arg("--dmg")
         .arg(plan.source.path())
         .arg("--unpack-runtime-root")
-        .arg("--coresim-root")
-        .arg(&plan.coresim_root)
         .arg("--catalog-dir")
         .arg(plan.catalog_dir.as_deref().ok_or(NEED_CATALOG)?)
         .arg("--out-dir")
@@ -840,6 +849,9 @@ fn run_prepare_script(
         .arg(input.pinned_image)
         .arg("--engine")
         .arg(input.engine.as_str());
+    if let Some(coresim) = &plan.coresim_root {
+        cmd.arg("--coresim-root").arg(coresim);
+    }
     if let Some(dyld) = &plan.dyld_cache_dir {
         cmd.arg("--dyld-cache-dir").arg(dyld);
     }
@@ -957,17 +969,6 @@ fn resolve_coresim_preflight(
             }
         };
     }
-    if let Ok(existing) = discover_prepared_runtimes(input.runtimes_dir) {
-        for rt in existing {
-            let cs = &rt.manifest.coresim.coresim_root;
-            if validate_coresim_root(cs).is_ok() {
-                return Some(cs.clone());
-            }
-        }
-    }
-    issues.push(
-        "missing CoreSimulator frameworks/profiles: pass a universal Xcode XIP, Xcode.app, XcodeSystemResources.pkg or extracted tree via `--coresim-root` or `XSIM_CORESIM_ROOT`".to_owned(),
-    );
     None
 }
 
@@ -1130,7 +1131,7 @@ pub(crate) fn format_dmg_preflight_failure(issues: &[String]) -> String {
         msg.push('\n');
     }
     msg.push_str(
-        "A simulator DMG also needs CoreSimulator from Xcode. Images without catalog generation require --catalog-dir. Legacy host preparation needs Python 3 and LLVM 19.",
+        "Images without catalog generation require --catalog-dir. Legacy host preparation needs Python 3 and LLVM 19.",
     );
     msg
 }
@@ -1504,6 +1505,7 @@ pub(crate) fn remove_tree_forced(root: &Path) -> Result<(), String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::discover_prepared_runtimes;
 
     pub(crate) fn fresh_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1708,7 +1710,7 @@ pub(crate) mod tests {
             &mut |line| progress.push(line.to_owned()),
         )
         .unwrap_err();
-        assert!(err.contains("--coresim-root"), "{err}");
+        assert!(!err.contains("--coresim-root"), "{err}");
         assert!(err.contains("--catalog-dir"), "{err}");
         assert!(err.contains("missing-fuse"), "{err}");
         assert!(!err.contains("python3"), "{err}");
@@ -1834,7 +1836,7 @@ pub(crate) mod tests {
             r#"import json, sys, pathlib
 args = sys.argv[1:]
 out_dir = pathlib.Path(args[args.index("--out-dir") + 1])
-coresim = pathlib.Path(args[args.index("--coresim-root") + 1])
+coresim = pathlib.Path(args[args.index("--coresim-root") + 1]) if "--coresim-root" in args else out_dir / "devices"
 if coresim.is_file() and coresim.read_bytes() == b"xar!resources":
     import shutil
     coresim = shutil.copytree(coresim.parent / "coresim", out_dir / "CoreSimulator")
@@ -1883,7 +1885,7 @@ print("{}")
         for engine in [ContainerEngine::Docker, ContainerEngine::Podman] {
             let plan = DmgPreflightPlan {
                 source: RuntimeSource::Dmg("/dev/null".into()),
-                coresim_root: "/usr".into(),
+                coresim_root: Some("/usr".into()),
                 catalog_dir: None,
                 dyld_cache_dir: None,
                 cache_builder: None,
@@ -1904,6 +1906,16 @@ print("{}")
                 assert_eq!(args.contains(":/output/RuntimeRoot:ro"), !unpack);
                 assert_eq!(args.contains("--generate-catalog"), !unpack);
                 assert!(!args.contains("/input/catalog"));
+                let own = DmgPreflightPlan {
+                    coresim_root: None,
+                    ..plan.clone()
+                };
+                let cmd =
+                    image_command(&own, engine, "pinned", &root, &BTreeMap::new(), unpack).unwrap();
+                assert!(
+                    cmd.get_args()
+                        .all(|arg| !arg.to_string_lossy().contains("/input/coresim"))
+                );
             }
         }
         fs::remove_dir_all(root).unwrap();
@@ -1942,6 +1954,50 @@ echo '[{"Id":"id","Config":{"Labels":{"io.stackflip.xsim.prepare":"1","io.stackf
         input.catalog_dir = Some(&root);
         let err = preflight_dmg_add(&input).unwrap_err();
         assert!(err.contains("server.v2.tsv"), "{err}");
+        assert!(!runtimes.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_preparation_without_xcode_needs_an_image_that_says_it_can() {
+        let root = fresh_dir("no-xcode");
+        let (dmg, cs, cat, mut env) = seed_mock_dmg_env(&root);
+        env.remove("XSIM_PREPARE_RUNTIME_PY");
+        let runtimes = root.join("runtimes");
+        let mut input = RuntimeAddInput {
+            path: &dmg,
+            coresim_root: None,
+            catalog_dir: Some(&cat),
+            dyld_cache_dir: None,
+            runtimes_dir: &runtimes,
+            engine: ContainerEngine::Podman,
+            pinned_image: "older",
+            env_vars: &env,
+        };
+        seed_exec(
+            &root.join("bin"),
+            "podman",
+            r#"#!/bin/sh
+[ "$3" = older ] || xcode=',"io.stackflip.xsim.xcode":"optional"'
+echo "[{\"Id\":\"id\",\"Config\":{\"Labels\":{\"io.stackflip.xsim.prepare\":\"1\"$xcode}}}]"
+"#,
+        );
+        let err = preflight_dmg_add(&input).unwrap_err();
+        assert!(err.contains("--coresim-root"), "{err}");
+        // The test binary has no packaged power bridge beside it: the next check after this one.
+        input.pinned_image = "newer";
+        let err = preflight_dmg_add(&input).unwrap_err();
+        assert!(err.contains("power bridge"), "{err}");
+        input.pinned_image = "older";
+        input.coresim_root = Some(&cs);
+        let err = preflight_dmg_add(&input).unwrap_err();
+        assert!(err.contains("power bridge"), "{err}");
+        // A wrong path is an error, not a reason to continue without it.
+        input.pinned_image = "newer";
+        let missing = root.join("missing");
+        input.coresim_root = Some(&missing);
+        let err = preflight_dmg_add(&input).unwrap_err();
+        assert!(err.contains("invalid `--coresim-root`"), "{err}");
         assert!(!runtimes.exists());
         fs::remove_dir_all(root).unwrap();
     }
@@ -2053,7 +2109,7 @@ mod worker_tests {
         for engine in [ContainerEngine::Docker, ContainerEngine::Podman] {
             let plan = DmgPreflightPlan {
                 source: RuntimeSource::Dmg("/dev/null".into()),
-                coresim_root: "/usr".into(),
+                coresim_root: Some("/usr".into()),
                 catalog_dir: Some("/etc".into()),
                 dyld_cache_dir: None,
                 cache_builder: None,

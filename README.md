@@ -22,7 +22,8 @@ paired with native Linux Metal-on-Vulkan rendering, headless streaming (`serve-s
 ## Install
 
 **Before downloading an Apple simulator runtime**, check the [preparation requirements](docs/runtime-preparation.md).
-For iOS 26.5, use a universal simulator DMG and a universal Xcode archive.
+For iOS 26.5, use a universal simulator DMG. An image built from this tree needs
+no Xcode. The current preview image still requires a universal Xcode archive.
 The image built from this tree generates the signature catalog offline from
 the runtime. The current preview image still requires a separate matching catalog.
 

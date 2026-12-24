@@ -347,7 +347,7 @@ class ParallelPreparationTests(unittest.TestCase):
             (self.base / name).touch()
         self.bridges.mkdir()
         (self.bridges / "libsystem_sim_kernel.dylib").touch()
-        self.enterContext(mock.patch.object(prepare_runtime, "verify_coresim_root", return_value={}))
+        apple = self.enterContext(mock.patch.object(prepare_runtime, "verify_coresim_root", return_value={}))
         self.enterContext(mock.patch.object(prepare_runtime, "_build_bridges", return_value={}))
         self.enterContext(mock.patch.object(subprocess, "run", side_effect=AssertionError("unexpected command")))
         prepare = partial(
@@ -389,6 +389,16 @@ class ParallelPreparationTests(unittest.TestCase):
         self.assertTrue((self.base / "overlay/usr/lib/system/libsystem_sim_kernel.dylib").is_file())
         self.assertTrue((self.base / "catalog/ro-hash-index.bin").is_file())
         self.assertFalse((self.base / "toolchain-cache").exists())
+        # Without Xcode the simulator parts are xsim's own, so nothing of Apple's is looked for.
+        apple.assert_called()
+        apple.reset_mock()
+        own = prepare(coresim_root=None)["coresim"]
+        apple.assert_not_called()
+        assert isinstance(own, dict)
+        self.assertEqual(own["coresim_root"], str((self.base / "devices").resolve()))
+        self.assertEqual((own["device_type_name"], own["coresimulator_version"]), ("iPhone 17e", ""))
+        self.assertTrue((self.base / "devices" / str(own["device_profile_rel"])).is_file())
+        self.assertFalse((self.base / "CoreSimulator").exists())
 
     def build_bridges(self, appctl: Path | None = None) -> dict[str, object]:
         return prepare_runtime._build_bridges(

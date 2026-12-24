@@ -754,6 +754,9 @@ class BuildRuntimeImageTests(unittest.TestCase):
         self.assertEqual(len(runs), 1)
         self.assertLess(lines.index(runs[0]), lines.index(copies[0]))
         self.assertEqual(runtime.count("apt-get install"), 1)
+        # `simctl runtime add` asks an image without these for a catalog or for Xcode.
+        for label in ('prepare="1"', 'catalog="2"', 'xcode="optional"'):
+            self.assertIn(f"io.stackflip.xsim.{label}", runtime)
         packages = runs[0].split("apt-get install -y --no-install-recommends")[1].split(";")[0].split()
         self.assertCountEqual(
             packages,

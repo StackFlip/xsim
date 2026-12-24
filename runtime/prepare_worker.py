@@ -38,7 +38,7 @@ def generate_catalog(out: Path) -> Path:
 def prepare(out: Path, catalog: Path | None, engine: str, image: str, image_id: str) -> None:
     if catalog is not None and not (catalog / "server.v2.tsv").is_file():
         raise FileNotFoundError("Explicit catalog lacks server.v2.tsv")
-    cache = Path("/input/dyld")
+    cache, coresim = Path("/input/dyld"), Path("/input/coresim")
     generated = None
     if catalog is None:
         generated = generate_catalog(out)
@@ -47,7 +47,7 @@ def prepare(out: Path, catalog: Path | None, engine: str, image: str, image_id: 
         prep.prepare_runtime(
             out_dir=out,
             runtime_root=out / "RuntimeRoot",
-            coresim_root=Path("/input/coresim"),
+            coresim_root=coresim if coresim.exists() else None,
             catalog_dir=catalog,
             dyld_cache_dir=cache if cache.is_dir() else None,
             image=image,

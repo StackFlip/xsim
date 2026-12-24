@@ -37,6 +37,9 @@ exact image UUIDs and code offsets and stop when Apple changes a build.
 5. **Keep Apple's path until ours passes the same checks.** A runtime that has our
    library and our server uses them. A runtime prepared by an older `xsim` keeps
    using Apple's.
+6. **Say in the image whether Xcode is needed.** An image that can prepare a runtime
+   from the DMG alone has the label `io.stackflip.xsim.xcode=optional`. With an
+   older one, preparation stops before it unpacks anything and asks for Xcode.
 
 ## Consequences
 

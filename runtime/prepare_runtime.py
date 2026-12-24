@@ -707,6 +707,37 @@ def build_runtime_indexes(
     return ino, ro
 
 
+def describe_devices(root: Path, device_profile: Path | None, version: str = "") -> dict[str, object]:
+    """Choose the device type that a simulator gets by default, from the ones below `root`."""
+    root = Path(root).resolve()
+    if device_profile is None:
+        devicetypes = root / "Library/Developer/CoreSimulator/Profiles/DeviceTypes"
+        preferred = devicetypes / "iPhone 17e.simdevicetype/Contents/Resources/profile.plist"
+        if preferred.is_file():
+            device_profile = preferred
+        else:
+            candidates = sorted(devicetypes.glob("*.simdevicetype/Contents/Resources/profile.plist"))
+            if not candidates:
+                raise FileNotFoundError(f"No profile.plist found under {devicetypes}")
+            device_profile = candidates[0]
+    else:
+        device_profile = Path(device_profile).resolve()
+        if not device_profile.is_file():
+            raise FileNotFoundError(f"Missing device profile plist: {device_profile}")
+        if not device_profile.is_relative_to(root):
+            raise ValueError(f"Device profile {device_profile} must live under --coresim-root {root}")
+
+    profile = plistlib.loads(device_profile.read_bytes())
+    return {
+        "coresim_root": str(root),
+        "coresimulator_version": version,
+        "device_profile_rel": str(device_profile.relative_to(root)),
+        "device_profile_sha256": sha256_file(device_profile),
+        "device_type_name": device_profile.parent.parent.parent.name.removesuffix(".simdevicetype"),
+        "model_identifier": str(profile.get("modelIdentifier", "")),
+    }
+
+
 def verify_coresim_root(coresim_root: Path, device_profile: Path | None) -> dict[str, object]:
     """Verify user-supplied CoreSimulator frameworks and device type profile exist readably."""
     coresim_root = Path(coresim_root).resolve()
@@ -734,33 +765,8 @@ def verify_coresim_root(coresim_root: Path, device_profile: Path | None) -> dict
     if not (sim_hid / "SimulatorHID").is_file():
         raise FileNotFoundError(f"Missing SimulatorHID binary under: {sim_hid}")
 
-    if device_profile is None:
-        devicetypes = coresim_root / "Library/Developer/CoreSimulator/Profiles/DeviceTypes"
-        preferred = devicetypes / "iPhone 17e.simdevicetype/Contents/Resources/profile.plist"
-        if preferred.is_file():
-            device_profile = preferred
-        else:
-            candidates = sorted(devicetypes.glob("*.simdevicetype/Contents/Resources/profile.plist"))
-            if not candidates:
-                raise FileNotFoundError(f"No profile.plist found under {devicetypes}")
-            device_profile = candidates[0]
-    else:
-        device_profile = Path(device_profile).resolve()
-        if not device_profile.is_file():
-            raise FileNotFoundError(f"Missing device profile plist: {device_profile}")
-        if not device_profile.is_relative_to(coresim_root):
-            raise ValueError(f"Device profile {device_profile} must live under --coresim-root {coresim_root}")
-
-    profile = plistlib.loads(device_profile.read_bytes())
     cs_info = plistlib.loads(coresim_info.read_bytes())
-    return {
-        "coresim_root": str(coresim_root),
-        "coresimulator_version": str(cs_info.get("CFBundleVersion", "")),
-        "device_profile_rel": str(device_profile.relative_to(coresim_root)),
-        "device_profile_sha256": sha256_file(device_profile),
-        "device_type_name": device_profile.parent.parent.parent.name.removesuffix(".simdevicetype"),
-        "model_identifier": str(profile.get("modelIdentifier", "")),
-    }
+    return describe_devices(coresim_root, device_profile, str(cs_info.get("CFBundleVersion", "")))
 
 
 def verify_dyld_cache_dir(dyld_cache_dir: Path | None) -> dict[str, object] | None:
@@ -2509,7 +2515,7 @@ def build_overlay(
 def prepare_runtime(
     *,
     out_dir: Path,
-    coresim_root: Path,
+    coresim_root: Path | None = None,
     dmg_path: Path | None = None,
     runtime_root: Path | None = None,
     unpack_runtime_root: bool = False,
@@ -2557,12 +2563,17 @@ def prepare_runtime(
     out_dir.mkdir(parents=True, exist_ok=True)
     check_disk_floor(out_dir, min_free_gib)
 
-    if coresim_root.is_file():
-        source = coresim_root
-        coresim_root = out_dir / "CoreSimulator"
-        coresim_archive.extract(source, coresim_root)
-        coresim_root.chmod(0o555)
-    coresim_info = verify_coresim_root(coresim_root, device_profile)
+    own_devices = out_dir / "devices"
+    write_device_types(own_devices)
+    if coresim_root is None:
+        coresim_info = describe_devices(own_devices, device_profile)
+    else:
+        if coresim_root.is_file():
+            source = coresim_root
+            coresim_root = out_dir / "CoreSimulator"
+            coresim_archive.extract(source, coresim_root)
+            coresim_root.chmod(0o555)
+        coresim_info = verify_coresim_root(coresim_root, device_profile)
     dyld_cache_info = verify_dyld_cache_dir(dyld_cache_dir)
 
     if dmg_path is not None:
@@ -2683,7 +2694,6 @@ def prepare_runtime(
         "overlay": overlay_info,
         "ino_index": ino_index_info,
     }
-    write_device_types(out_dir / "devices")
     manifest_path = out_dir / "prepared-manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
@@ -2883,7 +2893,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--reunpack", action="store_true", help="Force re-unpacking RuntimeRoot if already present")
     parser.add_argument(
-        "--coresim-root", type=Path, help="CoreSimulator tree, universal Xcode XIP or XcodeSystemResources.pkg"
+        "--coresim-root",
+        type=Path,
+        help="Optional: Apple's own parts from a CoreSimulator tree, universal Xcode XIP or XcodeSystemResources.pkg",
     )
     parser.add_argument("--device-profile", type=Path, help="Explicit device profile.plist under --coresim-root")
     parser.add_argument("--catalog-dir", type=Path, help="Verified XSIM_CATALOG_V2 directory")
@@ -2913,8 +2925,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     if not args.rebuild_bridges_only and args.stage_nvme_from is None:
         if (args.dmg is None) == (args.runtime_root is None):
             parser.error("one of --dmg or --runtime-root is required unless --rebuild-bridges-only is passed")
-        if args.coresim_root is None:
-            parser.error("--coresim-root is required unless --rebuild-bridges-only is passed")
         if args.catalog_dir is None:
             parser.error("--catalog-dir is required unless --rebuild-bridges-only is passed")
     return args

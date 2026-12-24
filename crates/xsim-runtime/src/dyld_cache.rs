@@ -139,7 +139,7 @@ mod tests {
     fn plan(engine_bin: &Path) -> DmgPreflightPlan {
         DmgPreflightPlan {
             source: RuntimeSource::Dmg("/dev/null".into()),
-            coresim_root: "/usr".into(),
+            coresim_root: Some("/usr".into()),
             catalog_dir: None,
             dyld_cache_dir: None,
             cache_builder: None,
