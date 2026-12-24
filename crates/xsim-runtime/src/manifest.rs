@@ -1080,11 +1080,15 @@ impl ContainerLaunchOptions {
         options
     }
 
-    /// Raise the memory ceiling for `arm64` programs that an `x86_64` host translates.
+    /// Raise the memory ceiling for `arm64` programs that an `x86_64` host translates, and let
+    /// them swap.
     ///
     /// Every program keeps its own translated code. The Home Screen has about 110 programs, and
-    /// with three apps they used up to 10.7 GiB. Under 8 GiB the kernel kills `SpringBoard`.
+    /// with three apps they used up to 12 GiB. Under 8 GiB the kernel kills `SpringBoard`.
     /// Smaller hosts keep their limit. Apply CI presets and explicit limits after this.
+    ///
+    /// Most of that code runs once, at boot. Without swap it stays in RAM, and the kernel evicts
+    /// the files that running programs need instead: at the limit, Maps only waited for the disk.
     #[must_use]
     pub fn with_guest(
         mut self,
@@ -1094,19 +1098,22 @@ impl ContainerLaunchOptions {
     ) -> Self {
         const TRANSLATED_RAM_BYTES: u64 = 12 * GIB;
         const TRANSLATED_RESERVATION_BYTES: u64 = 8 * GIB;
+        const TRANSLATED_SWAP_BYTES: u64 = 8 * GIB;
         // A nominal 24 GiB host, less the memory that Linux does not count.
         const MIN_HOST_RAM_BYTES: u64 = 23 * GIB;
-        let translated = host == AbiHostArch::X86_64 && guest == AbiGuestArch::Arm64;
-        if !translated || host_ram.is_none_or(|bytes| bytes < MIN_HOST_RAM_BYTES) {
+        if host != AbiHostArch::X86_64 || guest != AbiGuestArch::Arm64 {
             return self;
         }
-        let old = self.resources.memory_bytes;
-        let combined = self.resources.memory_swap_bytes.unwrap_or(old);
-        self.resources = self
-            .resources
-            .with_memory(TRANSLATED_RAM_BYTES, TRANSLATED_RESERVATION_BYTES);
-        self.resources.memory_swap_bytes =
-            Some(TRANSLATED_RAM_BYTES.saturating_add(combined.saturating_sub(old)));
+        if host_ram.is_some_and(|bytes| bytes >= MIN_HOST_RAM_BYTES) {
+            self.resources = self
+                .resources
+                .with_memory(TRANSLATED_RAM_BYTES, TRANSLATED_RESERVATION_BYTES);
+        }
+        self.resources.memory_swap_bytes = Some(
+            self.resources
+                .memory_bytes
+                .saturating_add(TRANSLATED_SWAP_BYTES),
+        );
         self
     }
 
@@ -2190,10 +2197,10 @@ mod tests {
     }
 
     #[test]
-    fn only_translated_arm64_programs_raise_the_memory_ceiling() {
+    fn only_translated_arm64_programs_raise_the_memory_ceiling_and_swap() {
         use AbiGuestArch::{Arm64, X86_64 as X86Guest};
         for (host, guest, ram, cache_free, limit, reservation, combined) in [
-            (AbiHostArch::X86_64, Arm64, Some(23 * GIB), false, 12, 8, 12),
+            (AbiHostArch::X86_64, Arm64, Some(23 * GIB), false, 12, 8, 20),
             (AbiHostArch::X86_64, Arm64, Some(23 * GIB), true, 12, 8, 20),
             (
                 AbiHostArch::X86_64,
@@ -2202,10 +2209,11 @@ mod tests {
                 false,
                 8,
                 6,
-                8,
+                16,
             ),
-            (AbiHostArch::X86_64, Arm64, Some(11 * GIB), false, 6, 4, 6),
-            (AbiHostArch::X86_64, Arm64, None, false, 4, 3, 4),
+            (AbiHostArch::X86_64, Arm64, Some(11 * GIB), false, 6, 4, 14),
+            (AbiHostArch::X86_64, Arm64, Some(11 * GIB), true, 8, 6, 16),
+            (AbiHostArch::X86_64, Arm64, None, false, 4, 3, 12),
             (
                 AbiHostArch::X86_64,
                 X86Guest,
