@@ -428,6 +428,7 @@ class ParallelPreparationTests(unittest.TestCase):
             "indigo_input",
             "sfb_listener",
             "screen_client",
+            "input_client",
             "screen_server",
             "fast_fs",
         ):
@@ -446,6 +447,7 @@ class ParallelPreparationTests(unittest.TestCase):
             "indigo_input_bridge",
             "sfb_listener",
             "screen_client_sim",
+            "input_client_sim",
             "screen_server",
             "fast_fs_sim",
         ]
@@ -472,7 +474,7 @@ class ParallelPreparationTests(unittest.TestCase):
     def test_bridges_follow_the_architecture_of_the_image(self) -> None:
         names = [name for name in dir(prepare_runtime) if re.fullmatch(r"compile_\w+_bridge", name)]
         guest = [name for name in names if name != "compile_iokit_power_bridge"]
-        self.assertEqual(len(guest), 12)
+        self.assertEqual(len(guest), 13)
         compilers = {
             name: self.enterContext(mock.patch.object(prepare_runtime, name, return_value={})) for name in names
         }

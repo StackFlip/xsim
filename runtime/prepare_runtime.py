@@ -15,7 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -1839,6 +1839,67 @@ def compile_a11y_host_bridge(
     return {"path": str(output_path), "sha256": sha256_file(output_path)}
 
 
+INPUT_CLIENT_IMPORTS: dict[str, tuple[str, ...]] = {
+    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation": (
+        "_CFArrayCreate",
+        "_CFDictionaryCreateMutable",
+        "_CFDictionaryGetValue",
+        "_CFDictionaryRemoveValue",
+        "_CFDictionarySetValue",
+        "_CFNumberCreate",
+        "_CFRelease",
+        "_CFRetain",
+        "___CFConstantStringClassReference",
+        "_kCFBooleanTrue",
+        "_kCFTypeArrayCallBacks",
+        "_kCFTypeDictionaryKeyCallBacks",
+        "_kCFTypeDictionaryValueCallBacks",
+    ),
+    "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit": (
+        "_IOHIDEventAppendEvent",
+        "_IOHIDEventCreateDigitizerEvent",
+        "_IOHIDEventCreateDigitizerFingerEvent",
+        "_IOHIDEventCreateKeyboardEvent",
+        "_IOHIDEventSetIntegerValue",
+        "__IOHIDEventSystemAddService",
+        "__IOHIDServiceCreateVirtual",
+        "__IOHIDServiceDispatchEvent",
+    ),
+    "/usr/lib/libobjc.A.dylib": (
+        "_OBJC_CLASS_$_NSObject",
+        "_OBJC_METACLASS_$_NSObject",
+        "__objc_empty_cache",
+        "_objc_msgSendSuper2",
+        "_objc_release",
+    ),
+    "/usr/lib/libSystem.B.dylib": (
+        "_NDR_record",
+        "_bootstrap_look_up",
+        "_bootstrap_port",
+        "_clock_gettime",
+        "_dispatch_async_f",
+        "_dispatch_release",
+        "_dispatch_retain",
+        "_fflush",
+        "_free",
+        "_mach_msg",
+        "_mach_msg_destroy",
+        "_mach_port_allocate",
+        "_mach_port_deallocate",
+        "_mach_port_destroy",
+        "_mach_reply_port",
+        "_mach_task_self_",
+        "_malloc",
+        "_memset",
+        "_os_unfair_lock_lock",
+        "_os_unfair_lock_unlock",
+        "_printf",
+        "_pthread_create",
+        "_pthread_detach",
+        "_usleep",
+    ),
+}
+
 SCREEN_CLIENT_IMPORTS: dict[str, tuple[str, ...]] = {
     "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation": (
         "_CFArrayCreate",
@@ -1902,25 +1963,18 @@ SCREEN_CLIENT_IMPORTS: dict[str, tuple[str, ...]] = {
 }
 
 
-def compile_screen_client_bridge(
-    output_path: Path,
-    runtime_version: str = "26.5",
-    *,
-    arch: str = "x86_64",
+def _compile_ios_library(
+    sources: Sequence[str], imports: Mapping[str, Sequence[str]], output_path: Path, runtime_version: str, arch: str
 ) -> dict[str, object]:
-    """Compile the screen library that iOS loads, in place of Apple's SimFramebuffer from Xcode."""
+    """Compile display adapters into one library that iOS loads by its path. `imports` lists the functions of iOS."""
     if arch not in ("x86_64", "arm64"):
         raise ValueError(f"Unsupported simulator architecture: {arch}")
     clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
     lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
-    src = REPO_ROOT / "adapters" / "display" / "screen_client_sim.m"
-    if not src.is_file():
-        raise FileNotFoundError(f"Missing screen library source: {src}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
         work = Path(tmp)
         staged = work / output_path.name
-        obj = work / "screen_client_sim.o"
         target = f"{arch}-apple-ios{runtime_version}-simulator"
         flags = [
             "-ffreestanding",
@@ -1933,9 +1987,15 @@ def compile_screen_client_bridge(
             "-Werror",
             "-fno-stack-protector",
         ]
-        subprocess.run([clang, f"--target={target}", *flags, "-c", str(src), "-o", str(obj)], check=True)
-        stubs: list[str] = []
-        for library, symbols in SCREEN_CLIENT_IMPORTS.items():
+        inputs: list[str] = []
+        for name in sources:
+            src = REPO_ROOT / "adapters" / "display" / name
+            if not src.is_file():
+                raise FileNotFoundError(f"Missing source of {output_path.name}: {src}")
+            obj = work / f"{src.stem}.o"
+            subprocess.run([clang, f"--target={target}", *flags, "-c", str(src), "-o", str(obj)], check=True)
+            inputs.append(str(obj))
+        for library, symbols in imports.items():
             stub = work / f"{Path(library).name}.tbd"
             stub.write_text(
                 "--- !tapi-tbd\n"
@@ -1947,15 +2007,41 @@ def compile_screen_client_bridge(
                 f"    symbols: [ {', '.join(symbols)} ]\n"
                 "...\n"
             )
-            stubs.append(str(stub))
+            inputs.append(str(stub))
         platform = ["-arch", arch, "-platform_version", "ios-simulator", runtime_version, runtime_version]
-        install_name = darwin_path(f"{CONTAINER_PREPARED_MOUNT}/bridges/{output_path.name}")
-        subprocess.run(
-            [lld, *platform, "-dylib", "-install_name", install_name, "-o", str(staged), str(obj), *stubs], check=True
-        )
+        inside = output_path.name if output_path.suffix else f"{output_path.parent.name}/{output_path.name}"
+        name = ["-install_name", darwin_path(f"{CONTAINER_PREPARED_MOUNT}/bridges/{inside}")]
+        subprocess.run([lld, *platform, "-dylib", *name, "-o", str(staged), *inputs], check=True)
         staged.chmod(0o555)
         staged.replace(output_path)
     return {"path": str(output_path), "sha256": sha256_file(output_path)}
+
+
+def compile_screen_client_bridge(
+    output_path: Path, runtime_version: str = "26.5", *, arch: str = "x86_64"
+) -> dict[str, object]:
+    """Compile the screen library that iOS loads, in place of Apple's SimFramebuffer from Xcode."""
+    return _compile_ios_library(["screen_client_sim.m"], SCREEN_CLIENT_IMPORTS, output_path, runtime_version, arch)
+
+
+def compile_input_client_bridge(
+    framework: Path, runtime_version: str = "26.5", *, arch: str = "x86_64"
+) -> dict[str, object]:
+    """Compile the touch and key library that iOS loads as a bundle, in place of Apple's SimulatorHID from Xcode."""
+    name = framework.stem
+    sources = ["input_client_sim.m", "bootstrap_legacy.c"]
+    result = _compile_ios_library(sources, INPUT_CLIENT_IMPORTS, framework / name, runtime_version, arch)
+    info = {
+        "CFBundleExecutable": name,
+        "CFBundleIdentifier": f"org.xsim.{name}",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": name,
+        "CFBundlePackageType": "FMWK",
+        "CFBundleVersion": "1",
+        "NSPrincipalClass": "XsimInput",
+    }
+    (framework / "Info.plist").write_bytes(plistlib.dumps(info))
+    return result
 
 
 def compile_audio_host_bridge(
@@ -2333,6 +2419,7 @@ def _build_bridges(
             "screen_client_sim": pool.submit(
                 compile_screen_client_bridge, bridges_dir / "XsimScreenSim.dylib", **guest
             ),
+            "input_client_sim": pool.submit(compile_input_client_bridge, bridges_dir / "XsimInput.framework", **guest),
             "screen_server": pool.submit(
                 compile_screen_server_bridge, bridges_dir / "screen-server", sysroot_dir, arch=host_arch
             ),

@@ -772,6 +772,16 @@ def own_screen(bridges: Path) -> bool:
     return all((bridges / name).is_file() for name in ("XsimScreenSim.dylib", "screen-server"))
 
 
+def own_libraries(bridges: Path, bridges_darwin: str) -> dict[str, str]:
+    """Tell iOS to load xsim's own screen and input libraries, as far as the prepared runtime has them."""
+    env = {}
+    if own_screen(bridges):
+        env["SIMULATOR_FRAMEBUFFER_FRAMEWORK"] = f"{bridges_darwin}/XsimScreenSim.dylib"
+    if (bridges / "XsimInput.framework/XsimInput").is_file():
+        env["SIMULATOR_HID_SYSTEM_MANAGER"] = f"{bridges_darwin}/XsimInput.framework"
+    return env
+
+
 def screen_server(
     bridges: Path, bridges_darwin: str, display_bin: str, coresim_darwin: str, arguments: Sequence[str]
 ) -> tuple[list[str], list[str]]:

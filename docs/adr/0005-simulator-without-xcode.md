@@ -26,7 +26,8 @@ exact image UUIDs and code offsets and stop when Apple changes a build.
 2. **Replace both ends of a connection together.** iOS defines the functions that
    it calls in the library. The messages behind them are private to the library
    and its server. Both are ours, so they use our own small message format
-   (`adapters/display/screen_protocol.h`) and a version number, not Apple's.
+   (`adapters/display/screen_protocol.h` and `input_protocol.h`) and a version
+   number, not Apple's.
 3. **Offer the full set of functions.** iOS looks up every function by name and
    stops when one is missing. All of them exist. The ones that nothing uses yet
    report that they did nothing, and the source marks them "Not yet".

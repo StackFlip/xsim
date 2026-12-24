@@ -543,8 +543,8 @@ def build_base_environment(
     if (Path(CONTAINER_PREPARED_MOUNT) / "ino-index.bin").is_file() or manifest.get("ino_index"):
         env["XSIM_RUNTIME_INO_INDEX"] = f"{CONTAINER_PREPARED_MOUNT}/ino-index.bin"
 
-    if _readiness.own_screen(Path(CONTAINER_PREPARED_MOUNT) / "bridges"):
-        env["SIMULATOR_FRAMEBUFFER_FRAMEWORK"] = f"{darwin_path(CONTAINER_PREPARED_MOUNT)}/bridges/XsimScreenSim.dylib"
+    bridges = f"{CONTAINER_PREPARED_MOUNT}/bridges"
+    env.update(_readiness.own_libraries(Path(bridges), darwin_path(bridges)))
 
     coresim_meta = manifest["coresim"]
     if selected := os.environ.get("XSIM_DEVICE_TYPE_NAME"):

@@ -80,7 +80,7 @@ sha256 = "544dca33bbe07a9f1e7c6ca6e4a12c5e119b5334c60c3f7bb50417e8561d178e"
 [[files]]
 path = "display/indigo_input_bridge.c"
 group = "display"
-sha256 = "f336a7b818f9ba63d97fe447fbca7ac59980a3fa9af6e8f2688c2ba38aeb079f"
+sha256 = "c721d94816841aaa0cc8960f1c201602aed265d3467a05fa628e006841d50f65"
 
 [[files]]
 path = "display/indigo_wire.h"
@@ -88,9 +88,14 @@ group = "display"
 sha256 = "2aea0b86a2a64eea64ee508335aff1a864495376577676792ed893e1c05f82d3"
 
 [[files]]
+path = "display/input_client_sim.m"
+group = "display"
+sha256 = "28f726159b3d01355cf3809e4ede0e80c7f02b6071c7f6ef7e9df3364d107e2f"
+
+[[files]]
 path = "display/input_protocol.h"
 group = "display"
-sha256 = "b1084845f97039e47bc2375943dfc352533bad28622912db5e428943ff6420e8"
+sha256 = "53ec49239ecce58c7139e148511ec6f4d3c7867669613d9b7aa542812ae5bdc3"
 
 [[files]]
 path = "display/iosurface_cpu.h"
