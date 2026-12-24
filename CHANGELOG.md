@@ -1,0 +1,42 @@
+# Changelog
+
+User-facing changes for `xsim`. Each version section is published as its GitHub release notes.
+
+## 0.1.0-preview.4
+
+Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulators from host networking, so Preview 3 `xdev` cannot open the Metro port and debug builds will fail to load JavaScript until `xdev` is updated too.
+
+### Breaking changes
+
+- **Simulators can no longer reach services on your host by default.** Apps still have internet access, but your machine's `localhost` ports are closed to them, and nothing on the host can connect to ports opened inside a simulator. `xdev` opens the Metro port automatically; for anything else, such as a local API server, pass the ports when booting with `XSIM_ALLOW_HOST_PORTS=3000,8081 xsim simctl boot <device>`. To restore the old shared-network behavior, boot with `XSIM_CONTAINER_NETWORK=host`.
+- **Every app now runs in its own data container.** Until now, all apps in a simulator shared one directory. Apps in existing Preview 3 simulators will start without their previously saved files and settings and need to be set up again. `simctl get_app_container <device> <app> data` now points to the folder the app actually uses, and uninstalling an app deletes its data.
+- **Installed runtimes must be refreshed.** Existing runtimes continue booting with the Preview 3 runtime image until you shut down your simulators and run `xsim setup --pull --refresh-runtimes` (Apple's DMG is not needed). Refreshing cannot build the new shared library cache for runtimes prepared with Preview 3; to get faster startup and lower memory usage from the cache, delete the runtime with `xsim simctl runtime delete <version>` and add it again with `xsim simctl runtime add <dmg>`.
+- **`simctl launch` now returns an error when it cannot bring an app to the foreground.** On runtimes missing the app helper, it previously printed a PID even though the app never appeared. Refresh the runtime if you hit this error.
+
+### Added
+
+- Prepare a runtime from Apple's iOS simulator DMG alone: `xsim simctl runtime add <dmg>` no longer requires an Xcode archive or a separate signature catalog.
+- Control local simulators from T3 Code (both manually and with coding agents) through `xsim gateway`.
+- Broader iOS app capabilities: audio playback and recording, iOS speech synthesis voices, Bonjour service browsing and advertising, background downloads, and system logging (`os_log` and `Logger`).
+- `simctl launch` now supports `--console`, `--console-pty`, `--stdout=<path>`, `--stderr=<path>`, `--terminate-running-process`, and `--arch=<arch>`.
+- `simctl spawn` now streams output live with no timeout, stops the guest process on interrupt, and accepts simulator executables located on the host filesystem.
+- Accessibility snapshots now surface system alerts and permission prompts, and list Home Screen icons and search fields as interactive controls.
+- `xsim doctor` now reports outdated runtimes, missing or stale shared library caches, and exhausted host file watches.
+
+### Changed
+
+- Fresh simulators reach the Home screen faster.
+- Runtime preparation now builds a shared library cache. Preparation takes longer and needs about 33 GiB of free space to include the cache; with less space, preparation skips the cache and says so.
+- The first accessibility snapshot after a boot now takes several seconds because iOS loads accessibility support on demand rather than at boot. Subsequent snapshots remain fast.
+- `simctl bootstatus` now waits for late-starting services such as contacts, location, and the pasteboard before returning.
+- Podman simulators now run as your host user instead of container root, automatically transferring ownership of existing simulator files on their first Preview 4 boot.
+- `XSIM_OCI_IMAGE` now also selects the container image used to prepare a runtime, not just to boot simulators.
+- Screenshots are significantly smaller on disk with identical lossless pixel output.
+
+### Fixed
+
+- Simulators now start reliably for users whose UID is not 1000, on hosts without `logind`, and on Fedora with SELinux enforcing, and render properly on hosts that cannot share graphics buffers.
+- Heavy host load no longer causes `simctl list` to shut down a working simulator or causes slow app launches to be terminated prematurely.
+- Replacing an active H.264 video stream on an NVIDIA GPU no longer crashes the streaming server and shuts down the simulator.
+- Two-finger gestures such as pinch and rotate now work instead of dropping the second touch.
+- When the guest runtime server crashes, the simulator now transitions cleanly to `Shutdown` and can be booted again.

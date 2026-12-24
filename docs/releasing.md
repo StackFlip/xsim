@@ -142,7 +142,13 @@ All three workflows fetch locked Cargo dependencies before offline Rust steps.
   for local signing. Tag pushes use `https://releases.stackflip.dev/xsim`.
   If `COSIGN_PRIVATE_KEY` is configured, the signing step logs in to GHCR
   and signs the pinned image digest. Set `COSIGN_PASSWORD` for an encrypted key.
+  Tag pushes also draft the GitHub release without files. Its notes start with
+  the section of the version in [CHANGELOG.md](../CHANGELOG.md) and list all
+  commits since the previous tag below it. The job fails without that section.
+  Preview them with `just release-notes <version>`.
 
 For a full release, follow the local procedure above to assemble the GPL and
 OCI archives alongside the host packages, sign the release manifest and
-checksums with Ed25519, and verify the complete set before publishing.
+checksums with Ed25519, and verify the complete set before publishing. Attach
+the verified files to the draft with `gh release upload v<version> <files>`
+and publish it with `gh release edit v<version> --draft=false`.

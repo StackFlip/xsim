@@ -63,6 +63,11 @@ user state under `~/.local/share/xtoolbox` or `~/.local/share/xsim`.
 ## Commits
 
 - Keep commits small, logical, and cleanly scoped on `main`. Never push.
+- A commit that changes something for users adds a line to the top section of
+  [CHANGELOG.md](CHANGELOG.md), which becomes the GitHub release notes. Say what the
+  user notices, not how it was done, on one line without wrapping or em dashes.
+  Under `Breaking changes`, also say what to do. If that version already has a tag, start
+  a section for the next version.
 - End every AI-created commit message with one trailer identifying the provider
   and exact model that made the commit. Use that provider's attribution email.
 
