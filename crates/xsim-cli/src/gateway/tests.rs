@@ -20,6 +20,8 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x04\xb6\0\0\x0a\x3e";
 struct Recorded {
     calls: Mutex<Vec<String>>,
     nodes: Mutex<Vec<Value>>,
+    /// What the next tap changes the screen to.
+    after_tap: Mutex<Option<Vec<Value>>>,
     video: Mutex<Option<UnixStream>>,
 }
 
@@ -107,6 +109,10 @@ impl Simulators for FakeHost {
                 .filter(|text| !text.contains(char::is_control))
                 .map_or_else(|| format!("{body:?}"), str::to_owned);
             self.0.note(format!("{path} {shown}"));
+            let after_tap = self.0.after_tap.lock().unwrap().take();
+            if let Some(nodes) = after_tap {
+                self.0.show(&nodes);
+            }
         }
         Ok(match path {
             "/a11y/snapshot" => screen_json(&self.0.nodes.lock().unwrap()),
@@ -479,6 +485,107 @@ fn a_press_reaches_the_element_wherever_it_is_now() {
         assert_eq!(error["code"], "INVALID_ARGS", "{args:?}");
     }
     assert_eq!(client.host.take(), Vec::<String>::new());
+}
+
+fn alert(texts: &[&str], buttons: &[&str]) -> Vec<Value> {
+    let texts = texts.iter().map(|text| ("static-text", *text));
+    let all = texts.chain(buttons.iter().map(|label| ("button", *label)));
+    all.zip([300.0, 330.0, 400.0, 450.0, 500.0])
+        .map(|((role, label), y)| {
+            let mut node = node(role, label, [50.0, y, 200.0, 40.0]);
+            node["alert"] = json!(true);
+            node["interactive"] = json!(role == "button");
+            node
+        })
+        .collect()
+}
+
+#[test]
+fn an_alert_is_read_and_answered_with_the_button_that_is_meant() {
+    let client = leased();
+    let none = client.run("alert", &[]).unwrap();
+    assert_eq!(
+        (&none["status"], &none["alert"]),
+        (&json!("none"), &json!(null))
+    );
+    let texts = ["Send You Notifications?", "They may include sounds."];
+    for (action, buttons, pressed) in [
+        ("accept", &["Don\u{2019}t Allow", "Allow"][..], "Allow"),
+        (
+            "dismiss",
+            &["Don\u{2019}t Allow", "Allow"],
+            "Don\u{2019}t Allow",
+        ),
+        (
+            "accept",
+            &["Allow Once", "Allow While Using App", "Don\u{2019}t Allow"],
+            "Allow While Using App",
+        ),
+        ("accept", &["Delete", "Cancel"], "Delete"),
+        ("dismiss", &["Delete", "Cancel"], "Cancel"),
+        ("dismiss", &["OK"], "OK"),
+    ] {
+        let shown = alert(&texts, buttons);
+        client.host.show(&shown);
+        *client.host.after_tap.lock().unwrap() = Some(Vec::new());
+        client.host.take();
+        let status = client.run("alert", &["get"]).unwrap();
+        assert_eq!(
+            status["alert"],
+            json!({"title": texts[0], "message": texts[1], "buttons": buttons})
+        );
+        let reply = client.run("alert", &[action]).unwrap();
+        assert_eq!(
+            (&reply["handled"], &reply["button"]),
+            (&json!(true), &json!(pressed))
+        );
+        let index = buttons.iter().position(|label| *label == pressed).unwrap();
+        let y = shown[2 + index]["bounds_pt"]["y"].as_f64().unwrap() + 20.0;
+        assert_eq!(
+            client.host.take(),
+            [format!(
+                "/input {}",
+                json!({"type": "tap", "x": 150.0, "y": y})
+            )]
+        );
+    }
+}
+
+#[test]
+fn an_unclear_or_missing_alert_is_never_answered() {
+    let client = leased();
+    let reason =
+        |args: &[&str]| client.run("alert", args).unwrap_err()["details"]["reason"].clone();
+    for (action, buttons) in [
+        ("accept", &["Delete", "Archive", "Cancel"][..]),
+        ("accept", &["Red", "Blue"]),
+        ("dismiss", &["Red", "Blue"]),
+    ] {
+        client.host.show(&alert(&["Pick"], buttons));
+        assert_eq!(reason(&[action]), "alert_button_undecided", "{buttons:?}");
+    }
+    // An ordinary button of the same name is no alert.
+    client
+        .host
+        .show(&[node("button", "Allow", [50.0, 300.0, 200.0, 40.0])]);
+    assert_eq!(reason(&["accept"]), "alert-not-found");
+    let waited = client.command('1', "alert", &["wait", "1"], &json!({"timeoutMs": 1}));
+    assert_eq!(
+        waited.unwrap_err()["details"]["reason"],
+        "alert-wait-timeout"
+    );
+    assert_eq!(
+        client.run("alert", &["snooze"]).unwrap_err()["code"],
+        "INVALID_ARGS"
+    );
+    assert_eq!(client.host.take(), Vec::<String>::new());
+
+    client.host.show(&alert(&["Stuck"], &["OK"]));
+    assert_eq!(
+        client.run("alert", &["wait"]).unwrap()["alert"]["title"],
+        "Stuck"
+    );
+    assert_eq!(reason(&["accept"]), "alert-window-expired");
 }
 
 #[test]

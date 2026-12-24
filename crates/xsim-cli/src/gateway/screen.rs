@@ -48,6 +48,9 @@ pub(super) struct Node {
     pub identifier: Option<String>,
     pub enabled: bool,
     pub interactive: bool,
+    /// Part of an alert or action sheet.
+    #[serde(default)]
+    pub alert: bool,
     #[serde(default)]
     trait_bits: u64,
     #[serde(rename = "bounds_pt")]

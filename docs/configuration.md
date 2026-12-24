@@ -319,12 +319,12 @@ stops renewing it. The simulator keeps running and keeps its data.
 
 Agents can open apps and URLs, read the screen (`snapshot`, `screenshot`, `get`,
 `is`, `find`, `wait`), and touch it (`press`, `longpress`, `fill`, `type`,
-`swipe`, `scroll`, `back`). They can also use `home`, `app-switcher`,
-`lock-screen`, `orientation`, `clipboard`, `keyboard` and `shake`. Commands
-outside this list, such as `install`, `alert` and `gesture`, return
-`UNSUPPORTED_OPERATION`. Use `xsim simctl` for those. The lease does not lock out
-`xsim simctl`, `xsim viewer` or the MCP tools, which can use the same simulator
-at the same time.
+`swipe`, `scroll`, `back`). They can answer alerts and permission requests
+(`alert`), and use `home`, `app-switcher`, `lock-screen`, `orientation`,
+`clipboard`, `keyboard` and `shake`. Commands outside this list, such as
+`install` and `gesture`, return `UNSUPPORTED_OPERATION`. Use `xsim simctl` for
+those. The lease does not lock out `xsim simctl`, `xsim viewer` or the MCP
+tools, which can use the same simulator at the same time.
 
 ## Diagnostics and tooling
 

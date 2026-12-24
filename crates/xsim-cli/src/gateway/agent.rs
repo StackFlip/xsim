@@ -160,6 +160,7 @@ impl Agent<'_> {
             "lock-screen" => self.lock_screen(command.arg(0).unwrap_or("status")),
             "orientation" => self.orientation(command),
             "clipboard" => self.clipboard(command),
+            "alert" => self.alert(command),
             "keyboard" => self.keyboard(command.arg(0).unwrap_or("status")),
             "shake" => {
                 self.post("/control/shake", b"")?;

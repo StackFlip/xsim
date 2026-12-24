@@ -5,6 +5,7 @@
 //! needs the token of this host, and controls a simulator only while it holds its lease.
 
 mod agent;
+mod alert;
 mod lease;
 mod query;
 mod rpc;
