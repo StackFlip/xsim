@@ -34,6 +34,8 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CLIENTS: usize = 256;
 const TEXT_FIELD_TRAIT: u64 = 1 << 18;
+/// An app icon on the Home Screen, which also carries the static text trait.
+const LAUNCH_ICON_TRAIT: u64 = 1 << 22;
 const STATUS_BAR_BOTTOM_PT: f64 = 60.0;
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -603,6 +605,8 @@ impl Node {
     fn to_json(&self, index: usize, scale: f64, rect: Rect) -> Value {
         let role = if self.traits & TEXT_FIELD_TRAIT != 0 {
             "textfield"
+        } else if self.traits & LAUNCH_ICON_TRAIT != 0 {
+            "icon"
         } else if matches!(self.role.as_str(), "" | "unknown" | "element") {
             match self.traits & 3 {
                 1 | 3 => "button",
@@ -616,10 +620,13 @@ impl Node {
             || matches!(
                 role,
                 "button"
+                    | "icon"
                     | "link"
                     | "textfield"
                     | "securetextfield"
                     | "searchfield"
+                    | "search-field"
+                    | "adjustable"
                     | "switch"
                     | "toggle"
                     | "slider"
@@ -681,6 +688,42 @@ mod tests {
         assert!(grace.is_some_and(|grace| grace > slow_guest && grace < GUEST_BUSY_TIMEOUT));
         assert!(SNAPSHOT_TIMEOUT > GUEST_BUSY_TIMEOUT + CAPTURE_TIMEOUT);
         Ok(())
+    }
+
+    #[test]
+    fn home_screen_icons_and_search_fields_are_controls() {
+        let described = |role: &str, traits| {
+            let rect = Rect {
+                x: 26.0,
+                y: 261.0,
+                w: 68.0,
+                h: 90.0,
+            };
+            let node = Node {
+                role: role.to_owned(),
+                label: Some("Maps".to_owned()),
+                value: None,
+                identifier: None,
+                hint: None,
+                enabled: true,
+                traits,
+                rect,
+            };
+            let json = node.to_json(1, 3.0, rect);
+            (json["role"].clone(), json["interactive"].clone())
+        };
+        let static_text = 1 << 9;
+        let control = |role: &str| (json!(role), json!(true));
+        assert_eq!(
+            described("static-text", static_text | (1 << 22)),
+            control("icon")
+        );
+        assert_eq!(described("search-field", 1 << 10), control("search-field"));
+        assert_eq!(described("adjustable", 1 << 12), control("adjustable"));
+        assert_eq!(
+            described("static-text", static_text),
+            (json!("static-text"), json!(false))
+        );
     }
 
     #[test]
