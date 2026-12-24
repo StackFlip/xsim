@@ -553,11 +553,10 @@ fn handle_query_req(
             return;
         }
         let items = back_c.query_record(&fullname, rrtype, rrclass);
-        if items.is_empty()
-            && rrtype == RRTYPE_PTR
+        if matches!(rrtype, RRTYPE_PTR | RRTYPE_SRV | RRTYPE_TXT)
             && is_mdns_local_host(trim_trailing_dot(&fullname))
         {
-            run_ptr_query_loop(&conn_c, &*back_c, ctx, &fullname);
+            run_record_loop(&conn_c, &*back_c, ctx, &fullname, rrtype, items);
             return;
         }
         send_record_batch(&conn_c, OP_QUERY_REPLY, ctx, &fullname, &items);
@@ -602,23 +601,55 @@ fn run_browse_loop(
     }
 }
 
-fn run_ptr_query_loop(conn: &MdnsConn, backend: &dyn MdnsBackend, ctx: [u8; 8], fullname: &str) {
-    let mut sent = BTreeSet::new();
+/// Follow the records of a service until the client cancels. Like `mDNSResponder`, stay silent while
+/// nobody on the network answers: a service can appear later, so its absence is not an error.
+fn run_record_loop(
+    conn: &MdnsConn,
+    backend: &dyn MdnsBackend,
+    ctx: [u8; 8],
+    fullname: &str,
+    rrtype: u16,
+    mut found: Vec<RecordItem>,
+) {
+    let mut known: Vec<RecordItem> = Vec::new();
+    let mut missing_before = false;
     loop {
-        if !conn.wait_slice(BROWSE_POLL_INTERVAL, ctx) {
+        found.retain(|item| item.err == ERR_NOERROR);
+        // One lookup can miss a service that is still there. Two in a row mean that it left.
+        let missing = found.is_empty() && !known.is_empty();
+        if !missing || missing_before {
+            let events = diff_record_events(&known, &found);
+            if !events.is_empty() {
+                if !send_record_batch(conn, OP_QUERY_REPLY, ctx, fullname, &events) {
+                    break;
+                }
+                known = found;
+            }
+        }
+        missing_before = missing;
+        let settled = !known.is_empty() && !missing;
+        let pause = if settled {
+            BROWSE_ACTIVE_INTERVAL
+        } else {
+            BROWSE_POLL_INTERVAL
+        };
+        if !conn.wait_slice(pause, ctx) {
             break;
         }
-        let items = backend.query_record(fullname, RRTYPE_PTR, RRCLASS_IN);
-        let new_items: Vec<RecordItem> = items
-            .into_iter()
-            .filter(|it| it.err == ERR_NOERROR && sent.insert(it.rdata.clone()))
-            .collect();
-        if !new_items.is_empty()
-            && !send_record_batch(conn, OP_QUERY_REPLY, ctx, fullname, &new_items)
-        {
-            break;
-        }
+        found = backend.query_record(fullname, rrtype, RRCLASS_IN);
     }
+}
+
+/// Removals come first, so a changed record never looks like two records of one service.
+fn diff_record_events(known: &[RecordItem], found: &[RecordItem]) -> Vec<RecordItem> {
+    let gone = known.iter().filter(|item| !found.contains(item));
+    let new = found.iter().filter(|item| !known.contains(item));
+    gone.map(|item| RecordItem {
+        is_add: false,
+        ..item.clone()
+    })
+    .chain(new.cloned())
+    .collect()
 }
 
 fn collect_unique_services(
@@ -989,7 +1020,35 @@ fn is_mdns_local_host(trimmed_no_dot: &str) -> bool {
 fn format_fullname(name: &str, regtype: &str, domain: &str) -> String {
     let r = ensure_trailing_dot(regtype);
     let d = normalize_domain(domain);
-    format!("{name}.{r}{d}")
+    format!("{}.{r}{d}", escape_label(name))
+}
+
+/// Escape a service name the way `DNSServiceConstructFullName` documents it.
+fn escape_label(name: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            '.' | '\\' => out.extend(['\\', ch]),
+            '\0'..=' ' => {
+                write!(out, "\\{:03}", u32::from(ch)).ok();
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Split an escaped full name at its first separating dot into the plain service name and the rest.
+fn split_instance(fullname: &str) -> Option<(String, &str)> {
+    let mut escaped = false;
+    let dot = fullname.find(|ch| {
+        let separates = ch == '.' && !escaped;
+        escaped = ch == '\\' && !escaped;
+        separates
+    })?;
+    let (name, rest) = fullname.split_at_checked(dot)?;
+    Some((unescape_label(name), rest.strip_prefix('.')?))
 }
 
 fn lookup_local_addr(want_v4: bool, want_v6: bool) -> AddrLookupOutcome {
@@ -1066,7 +1125,8 @@ fn run_avahi_browse(regtype: &str, domain: &str, active: bool) -> Vec<Discovered
 fn parse_avahi_output(stdout: &str) -> Vec<DiscoveredService> {
     let mut by_key: BTreeMap<(String, String, String), (u8, DiscoveredService)> = BTreeMap::new();
     for line in stdout.lines() {
-        let fields: Vec<&str> = line.split(';').collect();
+        // The text records come last and may contain the separator.
+        let fields: Vec<&str> = line.splitn(10, ';').collect();
         let kind = fields.first().copied().unwrap_or("");
         if kind != "+" && kind != "=" {
             continue;
@@ -1104,15 +1164,15 @@ fn avahi_entry_rank(kind: &str, fields: &[&str]) -> u8 {
 }
 
 fn parse_avahi_fields(fields: &[&str]) -> Option<DiscoveredService> {
-    let name = unescape_avahi(fields.get(3)?);
-    let regtype = ensure_trailing_dot(&unescape_avahi(fields.get(4)?));
-    let domain = normalize_domain(&unescape_avahi(fields.get(5)?));
+    let name = unescape_label(fields.get(3)?);
+    let regtype = ensure_trailing_dot(&unescape_label(fields.get(4)?));
+    let domain = normalize_domain(&unescape_label(fields.get(5)?));
     if name.is_empty() || regtype.is_empty() {
         return None;
     }
     let hosttarget = fields
         .get(6)
-        .map_or_default(|s| ensure_trailing_dot(&unescape_avahi(s)));
+        .map_or_default(|s| ensure_trailing_dot(&unescape_label(s)));
     let port = fields
         .get(8)
         .and_then(|s| s.trim().parse::<u16>().ok())
@@ -1141,7 +1201,8 @@ fn find_resolved_service(
     items
         .iter()
         .find(|svc| {
-            svc.name == name
+            // iOS asks for the records in lower case.
+            svc.name.eq_ignore_ascii_case(name)
                 && svc.regtype.eq_ignore_ascii_case(&want_reg)
                 && svc.domain.eq_ignore_ascii_case(&want_dom)
                 && !svc.hosttarget.is_empty()
@@ -1150,7 +1211,7 @@ fn find_resolved_service(
         .cloned()
 }
 
-fn unescape_avahi(raw: &str) -> String {
+fn unescape_label(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0_usize;
@@ -1170,6 +1231,13 @@ fn unescape_avahi(raw: &str) -> String {
                 continue;
             }
         }
+        if b == b'\\'
+            && let Some(&literal) = bytes.get(i + 1)
+        {
+            out.push(literal);
+            i += 2;
+            continue;
+        }
         out.push(b);
         i += 1;
     }
@@ -1184,13 +1252,15 @@ fn parse_avahi_txt_rdata(raw: &str) -> Vec<u8> {
             continue;
         }
         let mut token = String::new();
+        let mut escaped = false;
         for c in chars.by_ref() {
-            if c == '"' {
+            if c == '"' && !escaped {
                 break;
             }
+            escaped = c == '\\' && !escaped;
             token.push(c);
         }
-        let decoded = unescape_avahi(&token);
+        let decoded = unescape_label(&token);
         let bytes = decoded.as_bytes();
         let len = usize::from(u8::try_from(bytes.len()).unwrap_or(u8::MAX));
         if let Some(chunk) = bytes.get(..len)
@@ -1323,13 +1393,13 @@ fn query_local_srv_or_txt(
     trimmed: &str,
     rrtype: u16,
 ) -> Vec<RecordItem> {
-    let Some((instance, rest)) = trimmed.split_once('.') else {
+    let Some((instance, rest)) = split_instance(trimmed) else {
         return vec![no_such_record_item(rrtype)];
     };
     let Some((regtype, domain)) = split_regtype_and_domain(rest) else {
         return vec![no_such_record_item(rrtype)];
     };
-    let Some(svc) = backend.resolve(instance, regtype, domain) else {
+    let Some(svc) = backend.resolve(&instance, regtype, domain) else {
         return vec![no_such_record_item(rrtype)];
     };
     let rdata = if rrtype == RRTYPE_TXT {
@@ -2082,5 +2152,107 @@ mod tests {
         }
         drop(client);
         stop_test_bridge(&sock_path, &shutdown, handle);
+    }
+
+    fn query_body(qname: &str, rrtype: u16) -> Vec<u8> {
+        let mut body = vec![0_u8; 8];
+        push_cstr(&mut body, qname);
+        body.extend_from_slice(&rrtype.to_be_bytes());
+        body.extend_from_slice(&RRCLASS_IN.to_be_bytes());
+        body
+    }
+
+    /// Flags, error and data of a query reply.
+    fn read_record(sock: &mut UnixStream) -> (u32, i32, Vec<u8>) {
+        let (op, _, body) = read_reply(sock);
+        assert_eq!(op, OP_QUERY_REPLY);
+        let mut off = 0_usize;
+        let flags = read_be_u32(&body, &mut off).unwrap();
+        off = 8;
+        let err = i32::from_be_bytes(read_be_u32(&body, &mut off).unwrap().to_be_bytes());
+        let _name = parse_cstr(&body, &mut off).unwrap();
+        off += 4;
+        let len = usize::from(read_be_u16(&body, &mut off).unwrap());
+        (flags, err, body[off..off + len].to_vec())
+    }
+
+    #[test]
+    fn a_text_query_waits_for_its_service_and_follows_changes() {
+        let (_dir, sock_path, shutdown, backend, handle) = spawn_test_bridge("txt", Vec::new());
+        let mut client = UnixStream::connect(&sock_path).unwrap();
+        let body = query_body("MedMate._expo._tcp.local.", RRTYPE_TXT);
+        client
+            .write_all(&build_req(OP_QUERY_REQUEST, 5, &body))
+            .unwrap();
+        assert_eq!(read_ack(&mut client), ERR_NOERROR);
+        client
+            .set_read_timeout(Some(Duration::from_millis(700)))
+            .unwrap();
+        let silent = client.read(&mut [0_u8; 1]).unwrap_err().kind();
+        assert_eq!(silent, std::io::ErrorKind::WouldBlock, "no early refusal");
+
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let mut service = expo_service();
+        backend.set_services(vec![service.clone()]);
+        let old = service.txt_rdata.clone();
+        assert_eq!(
+            read_record(&mut client),
+            (FLAG_ADD, ERR_NOERROR, old.clone())
+        );
+
+        service.txt_rdata = b"\x03v=2".to_vec();
+        backend.set_services(vec![service.clone()]);
+        assert_eq!(
+            read_record(&mut client),
+            (FLAG_MORE_COMING, ERR_NOERROR, old)
+        );
+        let new = service.txt_rdata;
+        assert_eq!(
+            read_record(&mut client),
+            (FLAG_ADD, ERR_NOERROR, new.clone())
+        );
+
+        backend.set_services(Vec::new());
+        assert_eq!(read_record(&mut client), (0, ERR_NOERROR, new));
+        drop(client);
+        stop_test_bridge(&sock_path, &shutdown, handle);
+    }
+
+    #[test]
+    fn service_names_with_spaces_dots_and_backslashes_are_found() {
+        for (name, escaped) in [
+            ("My App", r"My\032App"),
+            ("v1.2", r"v1\.2"),
+            (r"a\b.c", r"a\\b\.c"),
+            ("Caf\u{e9}", "Caf\u{e9}"),
+        ] {
+            let fullname = format_fullname(name, "_expo._tcp", "local");
+            assert_eq!(fullname, format!("{escaped}._expo._tcp.local."));
+            let mut service = expo_service();
+            name.clone_into(&mut service.name);
+            let backend = MockBackend::default();
+            backend.set_services(vec![service.clone()]);
+            let found = query_dns_record(&backend, &fullname, RRTYPE_TXT, RRCLASS_IN);
+            assert_eq!(found.len(), 1);
+            assert_eq!((found[0].err, &found[0].rdata), (0, &service.txt_rdata));
+            let lower = fullname.to_ascii_lowercase();
+            assert_eq!(
+                query_dns_record(&backend, &lower, RRTYPE_TXT, RRCLASS_IN),
+                found
+            );
+        }
+        assert_eq!(split_instance("nodot"), None);
+        assert_eq!(split_instance(r"only\.escaped"), None);
+    }
+
+    #[test]
+    fn avahi_text_records_keep_separators_and_quotes() {
+        let line = r#"=;lo;IPv4;v1\.2;_expo._tcp;local;h.local;127.0.0.1;80;"a=1;b" "q=\"x\"""#;
+        let services = parse_avahi_output(line);
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].name, "v1.2");
+        assert_eq!(services[0].txt_rdata, b"\x05a=1;b\x05q=\"x\"");
     }
 }
