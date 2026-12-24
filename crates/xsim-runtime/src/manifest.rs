@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -146,6 +147,22 @@ pub struct CoreSimMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DyldCacheMeta {
     pub path: PathBuf,
+    #[serde(default)]
+    pub verified_against_runtime: Option<CacheMatch>,
+}
+
+/// Libraries of the runtime that the shared cache was compared with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheMatch {
+    #[serde(default)]
+    pub checked: BTreeMap<String, LibraryIdentity>,
+}
+
+/// How `dyld` recognizes the file that a cached library was made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryIdentity {
+    pub inode: u64,
+    pub mtime: i64,
 }
 
 /// Launchd catalog + entitlements hashes recorded in `prepared-manifest.json`.
@@ -207,7 +224,30 @@ const fn default_simulator_arch() -> AbiGuestArch {
     AbiGuestArch::X86_64
 }
 
+/// Shown for a runtime with [`PreparedRuntimeManifest::has_stale_dyld_cache`].
+pub const STALE_CACHE_HINT: &str = "The files of a runtime were moved or copied, so its shared library cache no longer matches them. Its simulators start slower and need more memory. Build the cache again with `xsim setup --refresh-runtimes`. This does not need the DMG.";
+
 impl PreparedRuntimeManifest {
+    /// Whether `dyld` refuses the shared cache because the runtime's files are not the ones it was made from.
+    ///
+    /// `dyld` compares the inode number and modification time of every library. A copy, or a move to another
+    /// disk, changes the numbers. Then each program loads and keeps its own copy of the system libraries.
+    #[must_use]
+    pub fn has_stale_dyld_cache(&self) -> bool {
+        let checked = self
+            .dyld_cache
+            .as_ref()
+            .and_then(|cache| cache.verified_against_runtime.as_ref());
+        checked.is_some_and(|matched| {
+            matched.checked.iter().any(|(library, expected)| {
+                // A missing library is a damaged runtime, which a new cache does not repair.
+                fs::metadata(self.runtime_root.join(library.trim_start_matches('/'))).is_ok_and(
+                    |file| (file.ino(), file.mtime()) != (expected.inode, expected.mtime),
+                )
+            })
+        })
+    }
+
     /// Read and validate `prepared-manifest.json`.
     ///
     /// # Errors
@@ -2135,6 +2175,7 @@ mod tests {
             },
             dyld_cache: Some(DyldCacheMeta {
                 path: PathBuf::from("/tmp/dyld"),
+                verified_against_runtime: None,
             }),
             catalog: CatalogMeta {
                 catalog_sha256: "catsha".to_owned(),
@@ -2145,6 +2186,42 @@ mod tests {
             },
             bridges: None,
         }
+    }
+
+    #[test]
+    fn a_copied_runtime_has_a_stale_shared_cache() -> std::io::Result<()> {
+        let root = PathBuf::from(format!("/tmp/xsim-stale-cache-{}", std::process::id()));
+        let (first, copy) = (root.join("first"), root.join("copy"));
+        for dir in [&first, &copy] {
+            fs::create_dir_all(dir.join("usr/lib"))?;
+            fs::write(dir.join("usr/lib/libobjc.A.dylib"), b"objc")?;
+        }
+        let file = fs::metadata(first.join("usr/lib/libobjc.A.dylib"))?;
+        let mut manifest = sample_manifest();
+        manifest.runtime_root.clone_from(&first);
+        assert!(!manifest.has_stale_dyld_cache(), "nothing was recorded");
+        let json = |inode: u64, mtime: i64| {
+            serde_json::from_value::<DyldCacheMeta>(serde_json::json!({
+                "path": "/tmp/dyld",
+                "files": { "dyld_sim_shared_cache_x86_64": 1 },
+                "verified_against_runtime": {
+                    "images_count": 1,
+                    "checked": { "/usr/lib/libobjc.A.dylib": { "inode": inode, "mtime": mtime } }
+                }
+            }))
+        };
+        manifest.dyld_cache = Some(json(file.ino(), file.mtime())?);
+        assert!(!manifest.has_stale_dyld_cache());
+        manifest.runtime_root.clone_from(&copy);
+        assert!(manifest.has_stale_dyld_cache(), "another inode");
+        manifest.runtime_root.clone_from(&first);
+        manifest.dyld_cache = Some(json(file.ino(), file.mtime() + 1)?);
+        assert!(manifest.has_stale_dyld_cache(), "another time");
+        manifest.runtime_root = root.join("missing");
+        assert!(!manifest.has_stale_dyld_cache(), "damaged, not moved");
+        manifest.dyld_cache = None;
+        assert!(!manifest.has_stale_dyld_cache());
+        fs::remove_dir_all(&root)
     }
 
     #[test]

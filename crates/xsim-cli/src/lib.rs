@@ -817,17 +817,22 @@ fn doctor_runtime_check(runtimes_dir: &Path, image: &str) -> (DoctorCheck, usize
                 .collect();
             let count = runtimes.len();
             let outdated = runtimes.iter().any(|rt| rt.manifest.image != image);
+            let stale = runtimes.iter().any(|rt| rt.manifest.has_stale_dyld_cache());
             (
                 DoctorCheck {
                     id: "xsim_runtime",
                     ok: true,
-                    status: "ok",
+                    status: if stale { "warn" } else { "ok" },
                     summary: format!(
                         "{count} prepared runtime(s) in {} ({})",
                         runtimes_dir.display(),
                         versions.join(", ")
                     ),
-                    remediation: outdated.then(|| setup::OUTDATED_RUNTIME_HINT.to_owned()),
+                    remediation: if stale {
+                        Some(xsim_runtime::STALE_CACHE_HINT.to_owned())
+                    } else {
+                        outdated.then(|| setup::OUTDATED_RUNTIME_HINT.to_owned())
+                    },
                 },
                 count,
             )
@@ -1556,6 +1561,18 @@ mod tests {
             .map_err(|e| e.to_string())
     }
 
+    fn make_shared_cache_stale(dir: &std::path::Path) -> Result<(), String> {
+        let receipt = dir.join("prepared-manifest.json");
+        let text = std::fs::read_to_string(&receipt).map_err(|e| e.to_string())?;
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        manifest["dyld_cache"] = serde_json::json!({
+            "path": dir.join("dyld-cache"),
+            "verified_against_runtime": { "checked": { "/": { "inode": 0, "mtime": 0 } } }
+        });
+        std::fs::write(receipt, manifest.to_string()).map_err(|e| e.to_string())
+    }
+
     fn setup_mock_doctor_env(root: &std::path::Path) -> Result<BTreeMap<String, String>, String> {
         let bin_dir = root.join("bin");
         let rt_dir = root.join("runtimes/ios/26.5");
@@ -1627,6 +1644,13 @@ mod tests {
         assert!(!run_cli(&pull, &env).stderr.contains("--refresh-runtimes"));
         let report: serde_json::Value =
             serde_json::from_str(&nothing.stdout).map_err(|e| e.to_string())?;
+        let runtime = root.join("runtimes/ios/26.5");
+        std::fs::create_dir(runtime.join("rt")).map_err(|e| e.to_string())?;
+        make_shared_cache_stale(&runtime)?;
+        let copied = run_cli(&["doctor".to_owned()], &env);
+        assert_eq!(copied.exit_code, 0, "{}", copied.stderr);
+        assert!(copied.stdout.contains("[WARN] xsim_runtime"));
+        assert!(copied.stdout.contains("moved or copied"));
         assert_eq!(report["refreshed_runtimes"], serde_json::json!([]));
         env.insert("XSIM_OCI_IMAGE".to_owned(), "another".to_owned());
         assert!(run_cli(&pull, &env).stderr.contains("--refresh-runtimes"));

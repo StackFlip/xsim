@@ -31,7 +31,7 @@ use xsim_runtime::supervisor::{
 use xsim_runtime::tz::{is_valid_timezone_name, resolve_host_timezone};
 use xsim_runtime::{
     ContainerEngine, DiscoveredRuntime, EMBEDDED_IN_CONTAINER_BOOT_PY, PreparedSessionLaunch,
-    SpawnEnv, build_exec_spawn_argv_with_env, ensure_oci_image_present,
+    STALE_CACHE_HINT, SpawnEnv, build_exec_spawn_argv_with_env, ensure_oci_image_present,
 };
 
 use crate::runtime_cmd::check_pinned_platform;
@@ -913,7 +913,7 @@ pub(crate) fn boot_device_with_progress(
     let session_id = format!("simctl-{}", short_udid_slug(udid));
     let mut lease_req =
         build_simctl_lease_request(udid, &session_id, fresh, backend, requested_uuid, env_vars);
-    let opts = boot_options(runtime, engine, env_vars, ram)?;
+    let opts = boot_options(runtime, engine, env_vars, ram, on_progress)?;
     lease_req.requested_memory_bytes = admission_for_options(&opts, env_vars)?;
     let lease_guard = supervisor.acquire_lease(&lease_req)?;
 
@@ -1674,9 +1674,14 @@ fn boot_options(
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
     ram: Option<u64>,
+    on_progress: &mut dyn FnMut(&str),
 ) -> Result<ContainerLaunchOptions, String> {
     let manifest = &runtime.manifest;
-    let cache_free = manifest.dyld_cache.is_none();
+    let stale = manifest.has_stale_dyld_cache();
+    if stale {
+        on_progress(STALE_CACHE_HINT);
+    }
+    let cache_free = stale || manifest.dyld_cache.is_none();
     runtime_options(engine, env_vars, ram, cache_free, manifest.simulator_arch)
 }
 

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 
@@ -134,14 +134,17 @@ fn plan_refresh(
         source: RuntimeSource::Unpacked(files),
         coresim_root,
         catalog_dir: None,
-        dyld_cache_dir: installed
-            .dyld_cache
-            .as_ref()
-            .map(|cache| cache.path.clone()),
+        dyld_cache_dir: reusable_cache(installed),
         cache_builder: dyld_cache::complete_resources(&dest.join(dyld_cache::RESOURCES_DIR)),
         engine_bin,
         backend,
     })
+}
+
+/// The shared cache of the installed runtime, unless it must be built again.
+fn reusable_cache(installed: &PreparedRuntimeManifest) -> Option<PathBuf> {
+    let cache = installed.dyld_cache.as_ref()?;
+    (!installed.has_stale_dyld_cache()).then(|| cache.path.clone())
 }
 
 const fn add_input<'a>(
@@ -286,7 +289,6 @@ mod tests {
     use crate::prepare::tests::{fresh_dir, seed_coresim, seed_exec};
     use serde_json::json;
     use std::os::unix::fs::MetadataExt;
-    use std::path::PathBuf;
 
     // Stands in for `podman run`: writes the worker's outputs into the `/output` mount.
     const ENGINE: &str = r#"#!/usr/bin/python3
@@ -492,6 +494,21 @@ if "/input/dyld" not in mounts:
         assert_eq!(cache, f.dest.join("dyld-cache"));
         assert!(cache.join("built").is_file());
         assert!(dyld_cache::complete_resources(&builder).is_some());
+    }
+
+    #[test]
+    fn refresh_does_not_reuse_the_shared_cache_of_a_copied_runtime() {
+        let f = fixture("refresh-stale-cache");
+        let mut installed = PreparedRuntimeManifest::from_file(&f.dest.join(MANIFEST)).unwrap();
+        assert_eq!(reusable_cache(&installed), Some(f.dest.join("dyld-cache")));
+        let identity = crate::LibraryIdentity { inode: 0, mtime: 0 };
+        let checked = BTreeMap::from([("/sbin/launchd_sim".to_owned(), identity)]);
+        installed
+            .dyld_cache
+            .as_mut()
+            .unwrap()
+            .verified_against_runtime = Some(crate::CacheMatch { checked });
+        assert_eq!(reusable_cache(&installed), None);
     }
 
     #[test]

@@ -18,8 +18,9 @@ pub mod tz;
 
 pub use manifest::{
     BridgePathMeta, BridgesMeta, CONTAINER_BOOT_SCRIPT_MOUNT, CONTAINER_DYLD_CACHE_MOUNT,
-    CatalogMeta, CoreSimMeta, DiscoveredRuntime, DyldCacheMeta, EMBEDDED_IN_CONTAINER_BOOT_PY,
-    GuestDiagnostics, OverlayMeta, PreparedRuntimeManifest, PreparedSessionLaunch, SpawnEnv,
+    CacheMatch, CatalogMeta, CoreSimMeta, DiscoveredRuntime, DyldCacheMeta,
+    EMBEDDED_IN_CONTAINER_BOOT_PY, GuestDiagnostics, LibraryIdentity, OverlayMeta,
+    PreparedRuntimeManifest, PreparedSessionLaunch, STALE_CACHE_HINT, SpawnEnv,
     build_exec_spawn_argv, build_exec_spawn_argv_with_env, device_type_identifier_for_name,
     discover_prepared_runtimes, ensure_runtimes_dir_complete_for_pruning, resolve_guest_binary,
     runtime_identifier_for_version,

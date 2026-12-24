@@ -356,7 +356,8 @@ fn active_device<'a>(
         .find(|dev| dev.runtime_identifier == runtime.runtime_identifier)
 }
 
-/// Prepare every installed runtime again that was prepared for another image than `image`.
+/// Prepare every installed runtime again that was prepared for another image than `image`, or whose files
+/// were moved or copied.
 /// Returns the identifiers of the refreshed runtimes.
 ///
 /// # Errors
@@ -370,7 +371,7 @@ pub fn refresh_outdated_runtimes(
     let outdated: Vec<_> = state
         .runtimes
         .iter()
-        .filter(|rt| rt.manifest.image != image)
+        .filter(|rt| rt.manifest.image != image || rt.manifest.has_stale_dyld_cache())
         .collect();
     for runtime in &outdated {
         if let Some(dev) = active_device(&state, runtime) {
@@ -732,6 +733,19 @@ mod tests {
         assert!(refresh("new").unwrap_err().contains("in use"));
         let same = "ghcr.io/stackflip/xsim-runtime@sha256:00";
         assert_eq!(refresh(same), Ok(Vec::new()));
+        // Copied runtime files need a new shared cache, also with the same image.
+        let receipt = ctx
+            .paths
+            .runtimes_dir
+            .join("ios/26.5/prepared-manifest.json");
+        let text = fs::read_to_string(&receipt).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_str(&text).unwrap();
+        manifest["dyld_cache"] = serde_json::json!({
+            "path": "/tmp/dyld",
+            "verified_against_runtime": { "checked": { "/": { "inode": 0, "mtime": 0 } } }
+        });
+        fs::write(&receipt, manifest.to_string()).unwrap();
+        assert!(refresh(same).unwrap_err().contains("in use"));
 
         let layout = device_layout(&ctx.paths, udid);
         assert!(fs::remove_file(&layout.session_json).is_ok());
