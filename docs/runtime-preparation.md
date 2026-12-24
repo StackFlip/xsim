@@ -101,7 +101,9 @@ The runtime also works without a cache. If the builder fails, or less than 10
 GiB is free after the extraction, preparation says so and continues. A later
 `xsim setup --refresh-runtimes` for a new image tries again with the kept
 builder. Pass `--dyld-cache-dir` to use an existing cache of the same runtime
-files instead. The cache records the inode and modification time of each
+files instead. A runtime that an older version prepared has no kept builder.
+It gets its cache only when it is deleted and added again from the DMG; a
+refresh and `xsim doctor` say so. The cache records the inode and modification time of each
 library, so it is valid only for the files it was built from.
 
 ## Host and version support

@@ -16,6 +16,7 @@ pub mod supervisor;
 mod test_support;
 pub mod tz;
 
+pub use dyld_cache::shared_cache_hint;
 pub use manifest::{
     BridgePathMeta, BridgesMeta, CONTAINER_BOOT_SCRIPT_MOUNT, CONTAINER_DYLD_CACHE_MOUNT,
     CacheMatch, CatalogMeta, CoreSimMeta, DiscoveredRuntime, DyldCacheMeta,

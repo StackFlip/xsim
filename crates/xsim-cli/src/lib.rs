@@ -817,22 +817,22 @@ fn doctor_runtime_check(runtimes_dir: &Path, image: &str) -> (DoctorCheck, usize
                 .collect();
             let count = runtimes.len();
             let outdated = runtimes.iter().any(|rt| rt.manifest.image != image);
-            let stale = runtimes.iter().any(|rt| rt.manifest.has_stale_dyld_cache());
+            let cache_hint = runtimes
+                .iter()
+                .find_map(|rt| xsim_runtime::shared_cache_hint(&rt.prepared_dir, &rt.manifest));
             (
                 DoctorCheck {
                     id: "xsim_runtime",
                     ok: true,
-                    status: if stale { "warn" } else { "ok" },
+                    status: if cache_hint.is_some() { "warn" } else { "ok" },
                     summary: format!(
                         "{count} prepared runtime(s) in {} ({})",
                         runtimes_dir.display(),
                         versions.join(", ")
                     ),
-                    remediation: if stale {
-                        Some(xsim_runtime::STALE_CACHE_HINT.to_owned())
-                    } else {
-                        outdated.then(|| setup::OUTDATED_RUNTIME_HINT.to_owned())
-                    },
+                    remediation: cache_hint
+                        .or_else(|| outdated.then_some(setup::OUTDATED_RUNTIME_HINT))
+                        .map(str::to_owned),
                 },
                 count,
             )
@@ -1561,14 +1561,17 @@ mod tests {
             .map_err(|e| e.to_string())
     }
 
-    fn make_shared_cache_stale(dir: &std::path::Path) -> Result<(), String> {
+    fn record_shared_cache(
+        dir: &std::path::Path,
+        checked: &serde_json::Value,
+    ) -> Result<(), String> {
         let receipt = dir.join("prepared-manifest.json");
         let text = std::fs::read_to_string(&receipt).map_err(|e| e.to_string())?;
         let mut manifest: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| e.to_string())?;
         manifest["dyld_cache"] = serde_json::json!({
             "path": dir.join("dyld-cache"),
-            "verified_against_runtime": { "checked": { "/": { "inode": 0, "mtime": 0 } } }
+            "verified_against_runtime": { "checked": checked }
         });
         std::fs::write(receipt, manifest.to_string()).map_err(|e| e.to_string())
     }
@@ -1619,6 +1622,14 @@ mod tests {
         let root = std::path::PathBuf::from(format!("/tmp/xsim-cli-doctor-{nanos}"));
         let mut env = setup_mock_doctor_env(&root)?;
 
+        let uncached = run_cli(&["doctor".to_owned()], &env);
+        assert_eq!(uncached.exit_code, 0, "{}", uncached.stderr);
+        assert!(uncached.stdout.contains("xsim doctor: READY"));
+        assert!(uncached.stdout.contains("[WARN] xsim_runtime"));
+        assert!(uncached.stdout.contains("simctl runtime add"));
+        assert!(!uncached.stdout.contains("--refresh-runtimes"));
+        record_shared_cache(&root.join("runtimes/ios/26.5"), &serde_json::json!({}))?;
+
         let ready_text = run_cli(&["doctor".to_owned()], &env);
         assert_eq!(ready_text.exit_code, 0, "{}", ready_text.stderr);
         assert!(ready_text.stdout.contains("xsim doctor: READY"));
@@ -1646,7 +1657,8 @@ mod tests {
             serde_json::from_str(&nothing.stdout).map_err(|e| e.to_string())?;
         let runtime = root.join("runtimes/ios/26.5");
         std::fs::create_dir(runtime.join("rt")).map_err(|e| e.to_string())?;
-        make_shared_cache_stale(&runtime)?;
+        let elsewhere = serde_json::json!({ "/": { "inode": 0, "mtime": 0 } });
+        record_shared_cache(&runtime, &elsewhere)?;
         let copied = run_cli(&["doctor".to_owned()], &env);
         assert_eq!(copied.exit_code, 0, "{}", copied.stderr);
         assert!(copied.stdout.contains("[WARN] xsim_runtime"));

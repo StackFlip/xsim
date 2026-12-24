@@ -10,7 +10,7 @@ use std::process::Command;
 
 use crate::manifest::{
     CONTAINER_DYLD_CACHE_MOUNT, ContainerIsolationProfile, ContainerNetworkMode, ContainerUidGid,
-    PodmanUsernsMode, SELINUX_ENFORCE,
+    PodmanUsernsMode, PreparedRuntimeManifest, SELINUX_ENFORCE, STALE_CACHE_HINT,
 };
 use crate::prepare::{
     DmgPreflightPlan, Preparation, RuntimeAddInput, apply_child_env, bind, remove_tree_forced,
@@ -35,6 +35,24 @@ pub(crate) fn complete_resources(dir: &Path) -> Option<PathBuf> {
         .iter()
         .all(|name| dir.join(name).is_file())
         .then(|| dir.to_path_buf())
+}
+
+/// Shown for a runtime that has neither a shared cache nor the builder for one.
+pub(crate) const NO_CACHE_HINT: &str = "A runtime has no shared library cache, so its simulators start slower and need more memory. Its cache builder is only in the DMG. To get the cache, remove the runtime with `xsim simctl runtime delete <version>` and add it again with `xsim simctl runtime add <dmg>`.";
+
+/// What the user can do about a shared cache that is missing or that `dyld` refuses.
+///
+/// A runtime that kept its cache builder gets no hint: a refresh for a new image tries again.
+#[must_use]
+pub fn shared_cache_hint(
+    prepared_dir: &Path,
+    manifest: &PreparedRuntimeManifest,
+) -> Option<&'static str> {
+    if manifest.has_stale_dyld_cache() {
+        return Some(STALE_CACHE_HINT);
+    }
+    let builder = || complete_resources(&prepared_dir.join(RESOURCES_DIR));
+    (manifest.dyld_cache.is_none() && builder().is_none()).then_some(NO_CACHE_HINT)
 }
 
 /// Build the cache for `runtime_files` below `staging`. Reports why there is none on failure.
@@ -226,5 +244,42 @@ mod tests {
         }
         assert_eq!(complete_resources(&root), Some(root.clone()));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_runtime_without_cache_and_builder_needs_the_dmg_again() {
+        let dir = fresh_dir("cache-hint");
+        let manifest = |cache: serde_json::Value| -> PreparedRuntimeManifest {
+            let mut fields = serde_json::json!({
+                "schema": "xsim-prepared-runtime-v1",
+                "engine": "podman",
+                "image": "image",
+                "runtime_root": dir,
+                "runtime_version": "26.5",
+                "runtime_build": "23F77",
+                "coresim": { "coresim_root": dir, "device_type_name": "iPhone 17e" },
+                "catalog": { "catalog_sha256": "c", "entitlements_sha256": "e" },
+                "overlay": { "overlay_dir": dir }
+            });
+            fields["dyld_cache"] = cache;
+            serde_json::from_value(fields).unwrap()
+        };
+        let none = manifest(serde_json::Value::Null);
+        assert_eq!(shared_cache_hint(&dir, &none), Some(NO_CACHE_HINT));
+        let cached = manifest(serde_json::json!({ "path": dir }));
+        assert_eq!(shared_cache_hint(&dir, &cached), None);
+        let moved = manifest(serde_json::json!({
+            "path": dir,
+            "verified_against_runtime": { "checked": { "/": { "inode": 0, "mtime": 0 } } }
+        }));
+        assert_eq!(shared_cache_hint(&dir, &moved), Some(STALE_CACHE_HINT));
+
+        fs::create_dir(dir.join(RESOURCES_DIR)).unwrap();
+        for name in BUILDER_FILES {
+            assert_eq!(shared_cache_hint(&dir, &none), Some(NO_CACHE_HINT));
+            fs::write(dir.join(RESOURCES_DIR).join(name), "x").unwrap();
+        }
+        assert_eq!(shared_cache_hint(&dir, &none), None);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

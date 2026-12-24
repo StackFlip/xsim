@@ -763,6 +763,8 @@ fn with_shared_cache(
             staging,
             progress,
         );
+    } else {
+        progress(dyld_cache::NO_CACHE_HINT);
     }
     plan
 }

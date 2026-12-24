@@ -403,6 +403,13 @@ if "/input/dyld" not in mounts:
         }
 
         fn run(&self) -> Result<PreparedRuntimeManifest, String> {
+            self.run_with(&mut |_| {})
+        }
+
+        fn run_with(
+            &self,
+            on_progress: &mut dyn FnMut(&str),
+        ) -> Result<PreparedRuntimeManifest, String> {
             let installed = PreparedRuntimeManifest::from_file(&self.dest.join(MANIFEST))?;
             let input = RuntimeRefreshInput {
                 prepared_dir: &self.dest,
@@ -416,7 +423,7 @@ if "/input/dyld" not in mounts:
                 self.parent(),
                 &installed,
                 &self.plan,
-                &mut |_| {},
+                on_progress,
             )
         }
 
@@ -494,6 +501,20 @@ if "/input/dyld" not in mounts:
         assert_eq!(cache, f.dest.join("dyld-cache"));
         assert!(cache.join("built").is_file());
         assert!(dyld_cache::complete_resources(&builder).is_some());
+    }
+
+    #[test]
+    fn refresh_says_when_a_runtime_has_no_cache_and_no_builder() {
+        let mut f = fixture("refresh-no-builder");
+        fs::remove_dir(f.dest.join("dyld-cache")).unwrap();
+        f.plan.dyld_cache_dir = None;
+        let mut messages = Vec::new();
+        let refreshed = f.run_with(&mut |line| messages.push(line.to_owned()));
+        assert_eq!(refreshed.unwrap().dyld_cache, None);
+        let hints = messages
+            .iter()
+            .filter(|line| *line == dyld_cache::NO_CACHE_HINT);
+        assert_eq!(hints.count(), 1, "{messages:?}");
     }
 
     #[test]
