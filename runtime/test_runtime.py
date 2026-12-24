@@ -2898,13 +2898,9 @@ int main(void) { return calls; }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             rr, _, _ = self._stage_fixture(root)
-            labels = (
-                "com.apple.cfprefsd.xpc.daemon",
-                "com.apple.containermanagerd",
-                "com.apple.containermanagerd.system",
-                "com.apple.lsd",
-            )
-            for label in labels:
+            labels = ("com.apple.cfprefsd.xpc.daemon", "com.apple.containermanagerd", "com.apple.lsd")
+            system_containers = "com.apple.containermanagerd.system"
+            for label in (*labels, system_containers):
                 source = rr / f"System/Library/LaunchDaemons/{label}.plist"
                 source.write_bytes(plistlib.dumps({"Label": label, "MachServices": {label: True}}))
             for cold in (True, False):
@@ -2921,6 +2917,10 @@ int main(void) { return calls; }
                     policy = job["EnvironmentVariables"].get("LS_ENABLE_BUNDLE_LOCALIZATION_CACHING")
                     self.assertEqual(policy, "0" if cold and label == "com.apple.lsd" else None)
                 self._assert_ondemand_job(stage / "config/jobs/com.apple.installcoordinationd.plist")
+                # It shares Containers/Staging with containermanagerd, which empties that folder as it starts.
+                job = plistlib.loads((stage / f"config/jobs/{system_containers}.plist").read_bytes())
+                self.assertNotIn("RunAtLoad", job)
+                self.assertEqual(job["MachServices"], {system_containers: True})
 
     def test_warm_full_starts_home_dependencies_with_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "0"}):

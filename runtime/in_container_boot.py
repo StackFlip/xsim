@@ -114,10 +114,11 @@ REWRITTEN_BASE_JOBS = (
     "com.apple.installcoordinationd",
 )
 
+# containermanagerd.system stays on demand. Both container managers create folders in Containers/Staging, and
+# containermanagerd empties that folder as it starts: starting them together can lose the folder lsd is waiting for.
 BOOTSTRAP_DEPENDENCIES = (
     "com.apple.cfprefsd.xpc.daemon",
     "com.apple.containermanagerd",
-    "com.apple.containermanagerd.system",
     "com.apple.lsd",
 )
 
