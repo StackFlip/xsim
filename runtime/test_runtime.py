@@ -426,6 +426,8 @@ class ParallelPreparationTests(unittest.TestCase):
             "net_proxy",
             "indigo_input",
             "sfb_listener",
+            "screen_client",
+            "screen_server",
             "fast_fs",
         ):
             self.enterContext(mock.patch.object(prepare_runtime, f"compile_{name}_bridge", return_value={}))
@@ -442,6 +444,8 @@ class ParallelPreparationTests(unittest.TestCase):
             "net_proxy_sim",
             "indigo_input_bridge",
             "sfb_listener",
+            "screen_client_sim",
+            "screen_server",
             "fast_fs_sim",
         ]
         self.assertEqual(list(self.build_bridges()), keys)
@@ -467,7 +471,7 @@ class ParallelPreparationTests(unittest.TestCase):
     def test_bridges_follow_the_architecture_of_the_image(self) -> None:
         names = [name for name in dir(prepare_runtime) if re.fullmatch(r"compile_\w+_bridge", name)]
         guest = [name for name in names if name != "compile_iokit_power_bridge"]
-        self.assertEqual(len(guest), 10)
+        self.assertEqual(len(guest), 12)
         compilers = {
             name: self.enterContext(mock.patch.object(prepare_runtime, name, return_value={})) for name in names
         }
@@ -484,7 +488,7 @@ class ParallelPreparationTests(unittest.TestCase):
             both += struct.pack(">5I", cpu, 0, 4096, 32, 12)
         (self.base / "usr/lib/libSystem.B.dylib").write_bytes(both)
         self.build_bridges()
-        display = ("compile_sfb_listener_bridge", "compile_indigo_input_bridge")
+        display = ("compile_sfb_listener_bridge", "compile_screen_server_bridge", "compile_indigo_input_bridge")
         for name in guest:
             expected = "x86_64" if name in display else "arm64"
             self.assertEqual(compilers[name].call_args.kwargs["arch"], expected, name)

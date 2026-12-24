@@ -1523,19 +1523,33 @@ def compile_sfb_listener_bridge(
     *,
     arch: str = "x86_64",
 ) -> dict[str, object]:
-    """Compile host Mach-O `sfb-listener` from `adapters/display/sfb_listener.c`."""
+    """Compile host Mach-O `sfb-listener`, the display server for Apple's screen library."""
+    return _compile_display_server("sfb_listener.c", output_path, sysroot_dir, arch=arch)
+
+
+def compile_screen_server_bridge(
+    output_path: Path,
+    sysroot_dir: Path,
+    *,
+    arch: str = "x86_64",
+) -> dict[str, object]:
+    """Compile host Mach-O `screen-server`, the display server for xsim's own screen library."""
+    return _compile_display_server("screen_server.c", output_path, sysroot_dir, arch=arch)
+
+
+def _compile_display_server(source: str, output_path: Path, sysroot_dir: Path, *, arch: str) -> dict[str, object]:
     clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
     lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
     adapters_display = REPO_ROOT / "adapters" / "display"
     sources: tuple[Path, ...] = (
-        adapters_display / "sfb_listener.c",
+        adapters_display / source,
         adapters_display / "iosurface_export.c",
         adapters_display / "bootstrap_legacy.c",
         adapters_display / "bootstrap_host.c",
     )
     for src in sources:
         if not src.is_file():
-            raise FileNotFoundError(f"Missing sfb-listener source: {src}")
+            raise FileNotFoundError(f"Missing {output_path.name} source: {src}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
         work = Path(tmp)
@@ -1821,6 +1835,125 @@ def compile_a11y_host_bridge(
         )
         dylib.chmod(0o555)
         dylib.replace(output_path)
+    return {"path": str(output_path), "sha256": sha256_file(output_path)}
+
+
+SCREEN_CLIENT_IMPORTS: dict[str, tuple[str, ...]] = {
+    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation": (
+        "_CFArrayCreate",
+        "_CFArrayGetCount",
+        "_CFArrayGetValueAtIndex",
+        "_CFDictionaryCreate",
+        "_CFEqual",
+        "_CFErrorCreate",
+        "_CFRelease",
+        "_CFRetain",
+        "_CFSetApplyFunction",
+        "_CFSetContainsValue",
+        "_CFSetCreate",
+        "_CFSetCreateMutable",
+        "_CFSetCreateMutableCopy",
+        "_CFSetRemoveValue",
+        "_CFSetSetValue",
+        "_CFStringCreateWithCString",
+        "___CFConstantStringClassReference",
+        "_kCFAllocatorDefault",
+        "_kCFErrorLocalizedDescriptionKey",
+        "_kCFTypeArrayCallBacks",
+        "_kCFTypeDictionaryKeyCallBacks",
+        "_kCFTypeDictionaryValueCallBacks",
+        "_kCFTypeSetCallBacks",
+    ),
+    "/System/Library/Frameworks/IOSurface.framework/IOSurface": (
+        "_IOSurfaceCreateMachPort",
+        "_IOSurfaceGetHeight",
+        "_IOSurfaceGetID",
+        "_IOSurfaceGetWidth",
+    ),
+    "/usr/lib/libobjc.A.dylib": (
+        "_OBJC_CLASS_$_NSObject",
+        "_OBJC_METACLASS_$_NSObject",
+        "__objc_empty_cache",
+        "_objc_alloc_init",
+        "_objc_msgSendSuper2",
+    ),
+    "/usr/lib/libSystem.B.dylib": (
+        "__Block_copy",
+        "__Block_object_assign",
+        "__Block_object_dispose",
+        "__Block_release",
+        "__NSConcreteGlobalBlock",
+        "__NSConcreteStackBlock",
+        "_dispatch_async",
+        "_dispatch_once",
+        "_dispatch_queue_create",
+        "_dispatch_release",
+        "_dispatch_retain",
+        "_mach_msg",
+        "_mach_port_allocate",
+        "_mach_port_deallocate",
+        "_mach_port_mod_refs",
+        "_mach_task_self_",
+        "_memcpy",
+        "_memset",
+        "_mig_get_reply_port",
+    ),
+}
+
+
+def compile_screen_client_bridge(
+    output_path: Path,
+    runtime_version: str = "26.5",
+    *,
+    arch: str = "x86_64",
+) -> dict[str, object]:
+    """Compile the screen library that iOS loads, in place of Apple's SimFramebuffer from Xcode."""
+    if arch not in ("x86_64", "arm64"):
+        raise ValueError(f"Unsupported simulator architecture: {arch}")
+    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
+    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    src = REPO_ROOT / "adapters" / "display" / "screen_client_sim.m"
+    if not src.is_file():
+        raise FileNotFoundError(f"Missing screen library source: {src}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        work = Path(tmp)
+        staged = work / output_path.name
+        obj = work / "screen_client_sim.o"
+        target = f"{arch}-apple-ios{runtime_version}-simulator"
+        flags = [
+            "-ffreestanding",
+            "-O2",
+            "-fPIC",
+            "-fblocks",
+            "-fno-objc-arc",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fno-stack-protector",
+        ]
+        subprocess.run([clang, f"--target={target}", *flags, "-c", str(src), "-o", str(obj)], check=True)
+        stubs: list[str] = []
+        for library, symbols in SCREEN_CLIENT_IMPORTS.items():
+            stub = work / f"{Path(library).name}.tbd"
+            stub.write_text(
+                "--- !tapi-tbd\n"
+                "tbd-version: 4\n"
+                f"targets: [ {arch}-ios-simulator ]\n"
+                f"install-name: '{library}'\n"
+                "exports:\n"
+                f"  - targets: [ {arch}-ios-simulator ]\n"
+                f"    symbols: [ {', '.join(symbols)} ]\n"
+                "...\n"
+            )
+            stubs.append(str(stub))
+        platform = ["-arch", arch, "-platform_version", "ios-simulator", runtime_version, runtime_version]
+        install_name = darwin_path(f"{CONTAINER_PREPARED_MOUNT}/bridges/{output_path.name}")
+        subprocess.run(
+            [lld, *platform, "-dylib", "-install_name", install_name, "-o", str(staged), str(obj), *stubs], check=True
+        )
+        staged.chmod(0o555)
+        staged.replace(output_path)
     return {"path": str(output_path), "sha256": sha256_file(output_path)}
 
 
@@ -2195,6 +2328,12 @@ def _build_bridges(
             ),
             "sfb_listener": pool.submit(
                 compile_sfb_listener_bridge, bridges_dir / "sfb-listener", sysroot_dir, arch=host_arch
+            ),
+            "screen_client_sim": pool.submit(
+                compile_screen_client_bridge, bridges_dir / "XsimScreenSim.dylib", **guest
+            ),
+            "screen_server": pool.submit(
+                compile_screen_server_bridge, bridges_dir / "screen-server", sysroot_dir, arch=host_arch
             ),
             "fast_fs_sim": pool.submit(compile_fast_fs_bridge, bridges_dir / "XsimFastFsSim.dylib", **guest),
             "appctl": pool.submit(compile_appctl_bridge, bridges_dir / "xsim-appctl", **guest)

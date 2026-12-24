@@ -763,6 +763,39 @@ def host_framebuffer(listener: Path) -> tuple[str, list[str]]:
     return f"{framework}Frameworks/SimFramebuffer.framework/Versions/A/SimFramebuffer", []
 
 
+def own_screen(bridges: Path) -> bool:
+    """Whether the prepared runtime has xsim's own screen library and the server it talks to.
+
+    Both come from one build and speak the same messages. Without them, a runtime prepared by an older xsim keeps
+    using Apple's SimFramebuffer from Xcode.
+    """
+    return all((bridges / name).is_file() for name in ("XsimScreenSim.dylib", "screen-server"))
+
+
+def screen_server(
+    bridges: Path, bridges_darwin: str, display_bin: str, coresim_darwin: str, arguments: Sequence[str]
+) -> tuple[list[str], list[str]]:
+    """Return the environment and the command of the server that receives the simulator's frames."""
+
+    def inserts(*libs: str) -> str:
+        return "DYLD_INSERT_LIBRARIES=" + ":".join(f"{display_bin}/{lib}.dylib" for lib in libs)
+
+    if own_screen(bridges):
+        return [inserts("XsimUlock")], [f"{bridges_darwin}/screen-server", *arguments]
+    listener = bridges / "sfb-listener"
+    library, library_env = host_framebuffer(listener)
+    env = [
+        "SIMULATOR_FRAMEBUFFER_FRAMEWORK=1",
+        *library_env,
+        inserts("XsimLog", "XsimWeakMap", "XsimFence", "XsimUlock"),
+    ]
+    command = f"{bridges_darwin if listener.is_file() else display_bin}/sfb-listener"
+    # The listener takes its mode right after the service and the socket.
+    target, display = arguments[:2], arguments[2:]
+    apple = ["--trace-origin", "0", "--apple-library", f"{coresim_darwin}{library}"]
+    return env, [command, *target, "--runtime", *display, *apple]
+
+
 def wait_for_log_marker(
     log_path: Path,
     marker: str,

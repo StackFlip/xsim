@@ -543,6 +543,9 @@ def build_base_environment(
     if (Path(CONTAINER_PREPARED_MOUNT) / "ino-index.bin").is_file() or manifest.get("ino_index"):
         env["XSIM_RUNTIME_INO_INDEX"] = f"{CONTAINER_PREPARED_MOUNT}/ino-index.bin"
 
+    if _readiness.own_screen(Path(CONTAINER_PREPARED_MOUNT) / "bridges"):
+        env["SIMULATOR_FRAMEBUFFER_FRAMEWORK"] = f"{darwin_path(CONTAINER_PREPARED_MOUNT)}/bridges/XsimScreenSim.dylib"
+
     coresim_meta = manifest["coresim"]
     if selected := os.environ.get("XSIM_DEVICE_TYPE_NAME"):
         if not selected.startswith("iPhone ") or Path(selected).name != selected:
@@ -995,13 +998,6 @@ def build_host_services_spec(
         if prepared_indigo.is_file()
         else f"{display_bin}/indigo-input-bridge"
     )
-    prepared_sfb = Path(CONTAINER_PREPARED_MOUNT) / "bridges" / "sfb-listener"
-    sfb_bin = (
-        f"{darwin_path(CONTAINER_PREPARED_MOUNT)}/bridges/sfb-listener"
-        if prepared_sfb.is_file()
-        else f"{display_bin}/sfb-listener"
-    )
-    host_sfb, sfb_env = _readiness.host_framebuffer(prepared_sfb)
     host_base_env = [
         "XSIM_HOST_BOOTSTRAP_CONTEXT=inherited",
         "DYLD_FORCE_FLAT_NAMESPACE=1",
@@ -1011,6 +1007,18 @@ def build_host_services_spec(
 
     def inserts(*libs: str) -> str:
         return "DYLD_INSERT_LIBRARIES=" + ":".join(f"{display_bin}/{lib}.dylib" for lib in libs)
+
+    screen_env, screen_command = _readiness.screen_server(
+        Path(CONTAINER_PREPARED_MOUNT) / "bridges",
+        f"{darwin_path(CONTAINER_PREPARED_MOUNT)}/bridges",
+        display_bin,
+        coresim_darwin,
+        [
+            *("com.apple.CoreSimulator.SimFramebufferServer", f"{socket_darwin}/display.sock"),
+            *("--width", str(width), "--height", str(height), "--scale", str(scale)),
+            *("--refresh-centihz", str(refresh_centihz), "--display-name", "LCD"),
+        ],
+    )
 
     services = [
         (
@@ -1037,7 +1045,6 @@ def build_host_services_spec(
             "presentation listener ready",
             [
                 *host_base_env,
-                "SIMULATOR_FRAMEBUFFER_FRAMEWORK=1",
                 *([] if disable_shm_ring else [f"XSIM_FRAME_SHM_PATH={socket_darwin}/frames.shm"]),
                 *(
                     [f"XSIM_METAL_VULKAN_SOCKET={darwin_path(metal_socket_container)}"]
@@ -1046,29 +1053,9 @@ def build_host_services_spec(
                 ),
                 *([f"XSIM_BOOT_PACE_MARKER={boot_pace_marker}"] if boot_pace_marker else []),
                 *trace_env,
-                *sfb_env,
-                inserts("XsimLog", "XsimWeakMap", "XsimFence", "XsimUlock"),
+                *screen_env,
             ],
-            [
-                sfb_bin,
-                "com.apple.CoreSimulator.SimFramebufferServer",
-                f"{socket_darwin}/display.sock",
-                "--runtime",
-                "--width",
-                str(width),
-                "--height",
-                str(height),
-                "--scale",
-                str(scale),
-                "--refresh-centihz",
-                str(refresh_centihz),
-                "--display-name",
-                "LCD",
-                "--trace-origin",
-                "0",
-                "--apple-library",
-                f"{coresim_darwin}{host_sfb}",
-            ],
+            screen_command,
         ),
         (
             "indigo-input-bridge",

@@ -4,6 +4,7 @@
 #include "apple_image.h"
 #include "bootstrap_legacy.h"
 #include "bootstrap_retry.h"
+#include "screen_protocol.h"
 
 extern uint32_t mach_task_self_;
 extern int task_get_special_port(uint32_t, int, uint32_t *);
@@ -142,6 +143,30 @@ int xsim_runtime_host_check_xpc_lookup_gate(const void *base, const unsigned cha
     return 0;
 }
 
+/* Load the screen library and find the calls that hand it the server port. xsim's own library says which messages it
+ * speaks. Any other library must be the exact Apple image whose setter was checked. */
+static int open_screen_library(uint32_t (**get_port)(void))
+{
+    const char *path = getenv("SIMULATOR_FRAMEBUFFER_FRAMEWORK");
+    if (!path || path[0] != '/') return 22;
+    void *library = dlopen(path, 2);
+    if (!library) return 45;
+    void *setter = dlsym(library, "_SFBSetServerPort"), *getter = dlsym(library, "_SFBGetServerPort");
+    if (!setter || !getter) return 45;
+    const uint32_t *own_version = dlsym(library, "xsim_screen_version");
+    if (own_version) {
+        if (*own_version != XSIM_SCREEN_VERSION) return 45;
+    } else {
+        struct xsim_dl_info info = {0};
+        if (!dladdr(setter, &info) || !xsim_apple_image_uuid(setter, SFB_UUID) ||
+            (uintptr_t)setter - (uintptr_t)info.base != SFB_SET_PORT ||
+            (uintptr_t)getter - (uintptr_t)info.base != SFB_GET_PORT) return 45;
+    }
+    set_sfb = setter;
+    *get_port = getter;
+    return 0;
+}
+
 int xsim_runtime_host_initialize(void)
 {
     if (ready) return 0;
@@ -204,16 +229,9 @@ int xsim_runtime_host_initialize(void)
     if (result) goto done;
 
     phase = "original_sfb_image";
-    const char *sfb_path = getenv("SIMULATOR_FRAMEBUFFER_FRAMEWORK");
-    if (!sfb_path || sfb_path[0] != '/') { result = 22; goto done; }
-    void *sfb = dlopen(sfb_path, 2);
-    set_sfb = sfb ? dlsym(sfb, "_SFBSetServerPort") : 0;
-    uint32_t (*get_sfb)(void) = sfb ? dlsym(sfb, "_SFBGetServerPort") : 0;
-    struct xsim_dl_info sfb_info = {0};
-    if (!set_sfb || !get_sfb || !dladdr(set_sfb, &sfb_info) ||
-        !xsim_apple_image_uuid(set_sfb, SFB_UUID) ||
-        (uintptr_t)set_sfb - (uintptr_t)sfb_info.base != SFB_SET_PORT ||
-        (uintptr_t)get_sfb - (uintptr_t)sfb_info.base != SFB_GET_PORT) { result = 45; goto done; }
+    uint32_t (*get_sfb)(void) = 0;
+    result = open_screen_library(&get_sfb);
+    if (result) goto done;
     phase = "actual_sfb_host_lookup";
     result = xsim_retry_lookup(xsim_bootstrap_legacy_lookup, parent, "com.apple.CoreSimulator.SimFramebufferServer", &server, 25000000U);
     if (result || !server) { if (!result) result = 15; goto done; }

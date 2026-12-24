@@ -58,6 +58,11 @@ group = "display"
 sha256 = "8be358293e559912c65f12eacc3692b32661ed1df02aafa753aa7af126cc7294"
 
 [[files]]
+path = "display/gpud_present.h"
+group = "display"
+sha256 = "5d5545eb8562b204cdedb7ba8d81f1c0dd1c4181a90f0dea210bb160789f69e5"
+
+[[files]]
 path = "display/hid_host_compat.c"
 group = "display"
 sha256 = "d6059435a6ee94236a10347e5ccc8e7a371e0bef4552918d4c73293213e4a926"
@@ -170,7 +175,22 @@ sha256 = "99e0f07d672b2cf7ff27067eaf3c709ed5843598babdc1b10290ee857660f5ed"
 [[files]]
 path = "display/runtime_host_init.c"
 group = "display"
-sha256 = "fd11ccfb35c35419dfed291eb22505265534c0548e6fc52cd40143f960649363"
+sha256 = "b98239c2f686006fc9f2fd4981bdc52773f3b2f593abac4e6bd3b04aeeeb23b6"
+
+[[files]]
+path = "display/screen_client_sim.m"
+group = "display"
+sha256 = "5cf289d188e2ee80593cdba418fae2eb98cff6936524fd2b4b53a2fc00c3547c"
+
+[[files]]
+path = "display/screen_protocol.h"
+group = "display"
+sha256 = "71c1b300be350fa5f145720a151d9ce032bfa66d1b952a409e73fdcc81df44fa"
+
+[[files]]
+path = "display/screen_server.c"
+group = "display"
+sha256 = "d36e2760183b31734f27c31dd54fb2f9301919cad58b6101778c80794a131c4d"
 
 [[files]]
 path = "display/sfb_boot_pace.h"
@@ -185,7 +205,7 @@ sha256 = "54d3469aef301a71ab9d75b1f0c7ef8c1b10d270bf3a3439e47b9cbaee7d9bcb"
 [[files]]
 path = "display/sfb_listener.c"
 group = "display"
-sha256 = "83371748424a3e23a6f3d71b447ef6bd5f4f9ae79388ac85794cd5189fe2dab0"
+sha256 = "e3ea4cf8591dbb3edbd163c4b79c7e1025e9c2e223f52bc7608905c7efc8fdd9"
 
 [[files]]
 path = "display/spawn_stdio_sim.c"
