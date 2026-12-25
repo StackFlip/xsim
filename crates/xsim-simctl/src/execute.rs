@@ -1864,6 +1864,23 @@ pub(crate) fn app_mutation_guard(
         .map_err(|e| SimctlOutcome::err(1, e))
 }
 
+/// Unpack the app in a file, folder or web address for the processor of a device, without
+/// installing it.
+///
+/// # Errors
+/// Returns why the device does not exist, or why the app cannot run on it.
+pub fn prepare_app(
+    ctx: &SimctlContext,
+    selector: &str,
+    app_path: &Path,
+) -> Result<crate::ipa::PreparedInstallApp, String> {
+    let (dev, _, _, runtimes) =
+        resolve_device_and_session(ctx, selector).map_err(|(_, message)| message)?;
+    let arch = crate::ipa::target_arch(find_device_runtime(&runtimes, &dev));
+    crate::ipa::prepare_install_app(app_path, arch, &ctx.paths.state_dir.join("tmp"))
+        .map_err(|e| e.to_string())
+}
+
 fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlOutcome {
     let (dev, maybe_rec, sess_state, runtimes) = match resolve_device_and_session(ctx, selector) {
         Ok(tuple) => tuple,

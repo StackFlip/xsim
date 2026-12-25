@@ -1,5 +1,6 @@
 //! Commands that touch the screen or type, and the check that the screen came to rest.
 
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,13 +31,16 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longer waits would outlive the client's own request.
 pub(super) const MAX_WAIT: Duration = Duration::from_mins(1);
 const MAX_DIFF_LINES: usize = 40;
+/// How long `--verify` waits for the screen to show the effect of an action.
+const VERIFY_QUIET: Duration = Duration::from_millis(200);
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A place on the screen, in points.
-type Point = (f64, f64);
+pub(super) type Point = (f64, f64);
 
 /// Where a command acts, and how its result names that place.
-struct Target {
-    point: Point,
+pub(super) struct Target {
+    pub point: Point,
     reply: Value,
     editable: bool,
 }
@@ -99,7 +103,10 @@ impl Agent<'_> {
     }
 
     /// Resolve `x y`, `@e4` or a selector from the first arguments, and return the others.
-    fn target<'c>(&self, args: &'c [String]) -> Result<(Target, &'c [String]), AgentError> {
+    pub(super) fn target<'c>(
+        &self,
+        args: &'c [String],
+    ) -> Result<(Target, &'c [String]), AgentError> {
         if let [x, y, rest @ ..] = args
             && let (Ok(x), Ok(y)) = (x.parse::<f64>(), y.parse::<f64>())
         {
@@ -149,11 +156,11 @@ impl Agent<'_> {
     }
 
     pub(super) fn press(&mut self, command: &Command) -> AgentResult {
-        let before = self.before_settle(command)?;
+        let before = self.before_change(command)?;
         let (target, rest) = self.target(&command.positionals)?;
         no_more(rest)?;
         self.tap_target(command, target.point)?;
-        Ok(self.settled(command, before, target.done("Tapped")))
+        Ok(self.changed(command, before, target.done("Tapped")))
     }
 
     pub(super) fn tap_target(&self, command: &Command, point: Point) -> Result<(), AgentError> {
@@ -171,7 +178,7 @@ impl Agent<'_> {
     }
 
     pub(super) fn long_press(&mut self, command: &Command) -> AgentResult {
-        let before = self.before_settle(command)?;
+        let before = self.before_change(command)?;
         let (mut target, rest) = self.target(&command.positionals)?;
         let ms = match rest {
             [] => command
@@ -185,12 +192,12 @@ impl Agent<'_> {
         self.hold(target.point, ms)?;
         set(&mut target.reply, "gesture", json!("longpress"));
         set(&mut target.reply, "durationMs", json!(ms));
-        Ok(self.settled(command, before, target.done("Long pressed")))
+        Ok(self.changed(command, before, target.done("Long pressed")))
     }
 
     /// Replace the text of a field.
     pub(super) fn fill(&mut self, command: &Command) -> AgentResult {
-        let before = self.before_settle(command)?;
+        let before = self.before_change(command)?;
         let (mut target, rest) = self.target(&command.positionals)?;
         if rest.is_empty() {
             return Err(AgentError::invalid("fill needs the new text"));
@@ -201,7 +208,7 @@ impl Agent<'_> {
         let text = rest.join(" ");
         self.replace_text(target.point, &text)?;
         set(&mut target.reply, "text", json!(text));
-        Ok(self.settled(command, before, target.done("Filled")))
+        Ok(self.changed(command, before, target.done("Filled")))
     }
 
     pub(super) fn replace_text(&self, point: Point, text: &str) -> Result<(), AgentError> {
@@ -240,7 +247,7 @@ impl Agent<'_> {
         let (Some(from), Some(to)) = (point("from"), point("to")) else {
             return Err(AgentError::invalid("swipe needs x1 y1 x2 y2"));
         };
-        let before = self.before_settle(command)?;
+        let before = self.before_change(command)?;
         let bounds = self.screen()?.bounds();
         let (from, to) = (on_screen(from, bounds)?, on_screen(to, bounds)?);
         let ping_pong = command.flags.get("pattern").and_then(Value::as_str) == Some("ping-pong");
@@ -253,11 +260,11 @@ impl Agent<'_> {
         })?;
         let reply = json!({"from": {"x": from.0, "y": from.1}, "to": {"x": to.0, "y": to.1},
             "message": "Swiped"});
-        Ok(self.settled(command, before, reply))
+        Ok(self.changed(command, before, reply))
     }
 
     pub(super) fn scroll(&mut self, command: &Command) -> AgentResult {
-        let before = self.before_settle(command)?;
+        let before = self.before_change(command)?;
         let asked = command.arg(0).unwrap_or("down");
         let (direction, edge) = match asked {
             "top" => ("up", true),
@@ -276,7 +283,7 @@ impl Agent<'_> {
         let mut reply = json!({"direction": direction, "message": format!("Scrolled {asked}")});
         if !edge && until.is_none() {
             self.drag(from, to, ms)?;
-            return Ok(self.settled(command, before, reply));
+            return Ok(self.changed(command, before, reply));
         }
         let selector = until.map(Selector::parse).transpose()?;
         let passes = self.scroll_until(command, screen, selector.as_ref(), || {
@@ -287,7 +294,7 @@ impl Agent<'_> {
             Some(text) => set(&mut reply, "until", json!(text)),
             None => set(&mut reply, "edge", json!(asked)),
         }
-        Ok(self.settled(command, before, reply))
+        Ok(self.changed(command, before, reply))
     }
 
     /// Scroll until `wanted` is visible, or without it until nothing moves any more.
@@ -359,13 +366,15 @@ impl Agent<'_> {
         }
     }
 
-    /// The screen before an action, when the agent asked for `--settle`.
-    pub(super) fn before_settle(&self, command: &Command) -> Result<Option<Screen>, AgentError> {
-        command.flag("settle").then(|| self.screen()).transpose()
+    /// The screen before an action, when the agent wants to know what it changed.
+    pub(super) fn before_change(&self, command: &Command) -> Result<Option<Screen>, AgentError> {
+        (command.flag("settle") || command.flag("verify"))
+            .then(|| self.screen())
+            .transpose()
     }
 
     /// Add what changed to the result of an action. Failing here must not fail the action.
-    pub(super) fn settled(
+    pub(super) fn changed(
         &mut self,
         command: &Command,
         before: Option<Screen>,
@@ -374,15 +383,35 @@ impl Agent<'_> {
         let Some(before) = before else {
             return reply;
         };
+        let mut seen = None;
+        if command.flag("settle") {
+            let settle = self.settle(command, &before, &mut seen);
+            set(&mut reply, "settle", settle);
+        }
+        if command.flag("verify") {
+            let after = seen.map_or_else(
+                || Ok(self.rest(VERIFY_QUIET, VERIFY_TIMEOUT)?.screen),
+                Ok::<_, AgentError>,
+            );
+            match after {
+                Ok(after) => set(&mut reply, "evidence", evidence(&before, &after)),
+                Err(error) => set(&mut reply, "hint", json!(error.message)),
+            }
+        }
+        reply
+    }
+
+    fn settle(&mut self, command: &Command, before: &Screen, seen: &mut Option<Screen>) -> Value {
         let quiet = command.millis("settleQuietMs").unwrap_or(SETTLE_QUIET);
         let timeout = command.millis("timeoutMs").unwrap_or(SETTLE_TIMEOUT);
         let mut settle = match self.rest(quiet, timeout) {
             Ok(rest) if rest.settled => {
                 let generation = self.publish(&rest.screen);
-                let mut settle = changes(&before, &rest.screen);
+                let mut settle = changes(before, &rest.screen);
                 set(&mut settle, "refsGeneration", json!(generation));
                 set(&mut settle, "waitedMs", json!(millis(rest.waited)));
                 set(&mut settle, "captures", json!(rest.captures));
+                *seen = Some(rest.screen);
                 settle
             }
             Ok(rest) => json!({"waitedMs": millis(rest.waited), "captures": rest.captures,
@@ -393,9 +422,50 @@ impl Agent<'_> {
         set(&mut settle, "settled", json!(settled));
         set(&mut settle, "quietMs", json!(millis(quiet)));
         set(&mut settle, "timeoutMs", json!(millis(timeout)));
-        set(&mut reply, "settle", settle);
-        reply
+        settle
     }
+
+    /// `diff snapshot`: what changed since the last snapshot the agent received.
+    pub(super) fn diff(&mut self, command: &Command) -> AgentResult {
+        if command.arg(0) != Some("snapshot") {
+            return Err(AgentError::invalid(
+                "diff takes snapshot, or screenshot --baseline <path>",
+            ));
+        }
+        let interactive_only = command.flag("snapshotInteractiveOnly");
+        let before = std::mem::take(&mut self.state.nodes);
+        let screen = self.screen()?;
+        let generation = self.publish(&screen);
+        let first = before.is_empty();
+        let before = if first { &screen.nodes } else { &before };
+        let mut reply = diff(before, &screen.nodes, interactive_only);
+        set(&mut reply, "mode", json!("snapshot"));
+        set(&mut reply, "baselineInitialized", json!(first));
+        set(&mut reply, "refsGeneration", json!(generation));
+        if reply.get("truncated").is_some() {
+            let warning = "Only the first changes are listed. Run snapshot for the whole screen.";
+            set(&mut reply, "warnings", json!([warning]));
+        }
+        Ok(reply)
+    }
+}
+
+/// A short proof of what an action did, without the elements themselves.
+fn evidence(before: &Screen, after: &Screen) -> Value {
+    let digest = |screen: &Screen| {
+        let mut lines: Vec<String> = screen.nodes.iter().map(describe).collect();
+        lines.sort_unstable();
+        let mut hasher = DefaultHasher::new();
+        (&screen.bundle_id, lines).hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
+    };
+    let controls = after.nodes.iter().filter(|node| node.interactive).count();
+    let mut proof = json!({"nodeCount": after.nodes.len(), "interactiveNodeCount": controls,
+        "digest": digest(after), "changedFromBefore": digest(after) != digest(before)});
+    if let Some(app) = &after.bundle_id {
+        set(&mut proof, "foregroundApp", json!(app));
+    }
+    proof
 }
 
 fn no_more(rest: &[String]) -> Result<(), AgentError> {
@@ -410,7 +480,7 @@ pub(super) fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn on_screen((x, y): Point, bounds: Rect) -> Result<Point, AgentError> {
+pub(super) fn on_screen((x, y): Point, bounds: Rect) -> Result<Point, AgentError> {
     let inside = (0.0..bounds.width).contains(&x) && (0.0..bounds.height).contains(&y);
     inside.then_some((x, y)).ok_or_else(|| {
         AgentError::invalid(format!(
@@ -420,7 +490,7 @@ fn on_screen((x, y): Point, bounds: Rect) -> Result<Point, AgentError> {
     })
 }
 
-fn repeat(
+pub(super) fn repeat(
     command: &Command,
     pause: &str,
     mut action: impl FnMut(u64) -> Result<(), AgentError>,
@@ -487,14 +557,17 @@ fn describe(node: &Node) -> String {
     format!("[{}] \"{}\"{value}", node.role, node.label)
 }
 
-/// What an action changed: new and gone elements, or the controls that are still there.
-fn changes(before: &Screen, after: &Screen) -> Value {
-    let mut gone: Vec<String> = before.nodes.iter().map(describe).collect();
+/// New and gone elements. With `interactive_only`, plain text does not count.
+fn diff(before: &[Node], after: &[Node], interactive_only: bool) -> Value {
+    let counts = |node: &&Node| !interactive_only || node.interactive;
+    let mut gone: Vec<String> = before.iter().filter(counts).map(describe).collect();
     let mut lines = Vec::new();
-    for (index, node) in after.nodes.iter().enumerate() {
+    let mut unchanged = 0;
+    for (index, node) in after.iter().enumerate().filter(|(_, node)| counts(node)) {
         let text = describe(node);
         if let Some(position) = gone.iter().position(|old| *old == text) {
             gone.remove(position);
+            unchanged += 1;
         } else {
             let name = ref_name(index);
             lines.push(json!({"kind": "added", "text": format!("@{name} {text}"), "ref": name}));
@@ -506,14 +579,21 @@ fn changes(before: &Screen, after: &Screen) -> Value {
             .map(|text| json!({"kind": "removed", "text": text})),
     );
     let mut diff = json!({"summary": {"additions": additions, "removals": removals,
-        "unchanged": after.nodes.len() - additions}});
+        "unchanged": unchanged}});
     if lines.len() > MAX_DIFF_LINES {
         lines.truncate(MAX_DIFF_LINES);
         set(&mut diff, "truncated", json!(true));
     }
     set(&mut diff, "lines", json!(lines));
+    diff
+}
+
+/// What an action changed, or the controls that are still there.
+fn changes(before: &Screen, after: &Screen) -> Value {
+    let diff = diff(&before.nodes, &after.nodes, false);
+    let additions = diff.pointer("/summary/additions").and_then(Value::as_u64);
     let mut settle = json!({"diff": diff});
-    if additions == 0 {
+    if additions == Some(0) {
         let tail: Vec<Value> = after
             .nodes
             .iter()

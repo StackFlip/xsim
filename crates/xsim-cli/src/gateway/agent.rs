@@ -4,7 +4,7 @@
 //! unit of the element frames that `snapshot` returns.
 
 use std::collections::BTreeMap;
-use std::sync::MutexGuard;
+use std::sync::{Arc, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use xsim_serve::InputEvent;
 
 use super::lease::Lease;
+use super::logs::AppLog;
 use super::screen::{Node, Screen};
 use super::simulators::Simulators;
 
@@ -42,11 +43,17 @@ impl AgentError {
         Self::new("INVALID_ARGS", message)
     }
 
-    fn unsupported(what: &str) -> Self {
+    pub(super) fn unsupported(what: &str) -> Self {
         Self::new(
             "UNSUPPORTED_OPERATION",
             format!("xsim does not support {what} through this gateway yet"),
         )
+    }
+
+    /// Add what to do instead.
+    pub(super) fn advise(mut self, advice: &str) -> Self {
+        self.message = format!("{}. {advice}", self.message);
+        self
     }
 
     pub(super) fn because(self, reason: &'static str) -> Self {
@@ -79,6 +86,9 @@ pub(super) struct AgentState {
     /// Bumped with every snapshot whose refs the agent received.
     pub generation: u64,
     pub nodes: Vec<Node>,
+    /// The app that `open` started, which settings and logs mean.
+    pub app: Option<String>,
+    pub log: Option<AppLog>,
 }
 
 /// One `agent_device.command` call.
@@ -92,11 +102,12 @@ pub(super) struct Command {
     pub flags: Map<String, Value>,
     #[serde(default)]
     pub input: Map<String, Value>,
+    #[serde(default)]
+    pub meta: Map<String, Value>,
 }
 
 /// Options that would change what a command does. Ignoring one would mislead the agent.
-const UNSUPPORTED_FLAGS: [(&str, &str); 5] = [
-    ("verify", "--verify"),
+const UNSUPPORTED_FLAGS: [(&str, &str); 4] = [
     ("jitterPx", "--jitter-px"),
     ("snapshotScope", "--scope"),
     ("snapshotDiff", "--diff"),
@@ -131,7 +142,7 @@ impl Command {
 /// The leased simulator together with what its agent knows about it.
 pub(super) struct Agent<'a> {
     pub host: &'a dyn Simulators,
-    pub lease: &'a Lease,
+    pub lease: &'a Arc<Lease>,
     pub state: MutexGuard<'a, AgentState>,
 }
 
@@ -155,6 +166,14 @@ impl Agent<'_> {
             "is" => self.is(command),
             "find" => self.find(command),
             "wait" => self.wait(command),
+            "install" => self.install(command, false),
+            "reinstall" => self.install(command, true),
+            "install_source" => self.install_source(command),
+            "push" => self.push(command),
+            "settings" => self.settings(command),
+            "logs" => self.logs(command),
+            "gesture" => self.finger_gesture(command),
+            "diff" => self.diff(command),
             "home" => self.gesture("home", "home", "Home"),
             "app-switcher" => self.gesture("app-switcher", "app-switcher", "Opened app switcher"),
             "lock-screen" => self.lock_screen(command.arg(0).unwrap_or("status")),
@@ -222,6 +241,7 @@ impl Agent<'_> {
         if let Some(url) = command.arg(1) {
             self.host.open_url(self.udid(), url)?;
         }
+        self.state.app = Some(bundle_id.clone());
         set(&mut reply, "appName", json!(name));
         set(&mut reply, "appBundleId", json!(bundle_id));
         Ok(reply)
@@ -236,7 +256,7 @@ impl Agent<'_> {
     }
 
     /// Accept a bundle ID, or the name below an icon when only one app has it.
-    fn resolve_app(&self, target: &str) -> Result<(String, String), AgentError> {
+    pub(super) fn resolve_app(&self, target: &str) -> Result<(String, String), AgentError> {
         let apps = self.host.apps(self.udid())?;
         let mut named = apps
             .iter()
@@ -309,11 +329,11 @@ impl Agent<'_> {
     }
 
     fn back(&mut self, command: &Command) -> AgentResult {
-        let before = self.before_settle(command)?;
+        let before = self.before_change(command)?;
         let mode = command.flags.get("backMode").and_then(Value::as_str);
         self.input(&json!({"type": "gesture", "gesture": "back"}))?;
         let reply = json!({"action": "back", "mode": mode.unwrap_or("in-app"), "message": "Back"});
-        Ok(self.settled(command, before, reply))
+        Ok(self.changed(command, before, reply))
     }
 
     fn lock_screen(&self, action: &str) -> AgentResult {

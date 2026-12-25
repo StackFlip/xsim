@@ -1,5 +1,6 @@
 //! The gateway over real sockets, with simulators that only record what they are told.
 
+use std::fs::File;
 use std::io::BufRead as _;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -10,7 +11,7 @@ use xsim_serve::{FrameHeader, VideoCodec};
 
 use super::lease::tests::simulator;
 use super::screen::tests::{node, screen_json};
-use super::simulators::App;
+use super::simulators::{App, Install, Wanted};
 use super::*;
 
 const TOKEN: &str = "secret";
@@ -23,6 +24,8 @@ struct Recorded {
     /// What the next tap changes the screen to.
     after_tap: Mutex<Option<Vec<Value>>>,
     video: Mutex<Option<UnixStream>>,
+    log: Mutex<Option<Wanted>>,
+    folder: PathBuf,
 }
 
 impl Recorded {
@@ -78,6 +81,7 @@ impl Simulators for FakeHost {
             bundle_id: bundle_id.to_owned(),
             name: name.to_owned(),
             user_installed,
+            executable: name.to_owned(),
         };
         Ok(vec![
             app("com.apple.Preferences", "Settings", false),
@@ -100,6 +104,48 @@ impl Simulators for FakeHost {
     fn open_url(&self, _udid: &str, url: &str) -> Result<(), String> {
         self.0.note(format!("url {url}"));
         Ok(())
+    }
+
+    fn install(&self, udid: &str, install: &Install<'_>) -> Result<App, String> {
+        let source = match fs::read_to_string(install.source) {
+            Ok(text) => text,
+            Err(_) => install.source.to_owned(),
+        };
+        let (wanted, replace) = (install.wanted, install.replace);
+        self.0
+            .note(format!("install {udid} {source} {wanted:?} {replace}"));
+        Ok(self.apps(udid)?.remove(1))
+    }
+
+    fn clear_app_data(&self, _udid: &str, bundle_id: &str) -> Result<(), String> {
+        self.0.note(format!("clear {bundle_id}"));
+        Ok(())
+    }
+
+    fn simctl(&self, args: &[&str], input: Option<&str>) -> Result<String, String> {
+        let input = input.map_or_else(String::new, |input| format!(" < {input}"));
+        self.0.note(format!("simctl {}{input}", args.join(" ")));
+        Ok(match args {
+            ["ui", _, "appearance"] => "dark\n".to_owned(),
+            ["ui", _, "content_size"] => "large\n".to_owned(),
+            _ => String::new(),
+        })
+    }
+
+    fn copy_log(
+        &self,
+        _udid: &str,
+        process: &str,
+        mut file: File,
+        wanted: Wanted,
+    ) -> Result<(), String> {
+        writeln!(file, "{process} started").map_err(|e| e.to_string())?;
+        *self.0.log.lock().unwrap() = Some(wanted);
+        Ok(())
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.0.folder.clone()
     }
 
     fn request(&self, _udid: &str, path: &str, body: Option<&[u8]>) -> Result<Vec<u8>, String> {
@@ -141,7 +187,11 @@ struct Client {
 
 impl Client {
     fn start() -> Self {
-        let host = Arc::new(Recorded::default());
+        let id = xsim_simctl::store::generate_uuid_v4_upper().unwrap();
+        let host = Arc::new(Recorded {
+            folder: PathBuf::from(format!("/tmp/xsim-gateway-{id}")),
+            ..Recorded::default()
+        });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let names = BTreeSet::from(["pool.example".to_owned()]);
@@ -596,10 +646,6 @@ fn off_screen_elements_and_ignored_options_are_not_pressed() {
         "COMMAND_FAILED"
     );
     let error = client
-        .command('1', "press", &["label=Go"], &json!({"verify": true}))
-        .unwrap_err();
-    assert_eq!(error["code"], "UNSUPPORTED_OPERATION");
-    let error = client
         .command('1', "press", &["label=Go"], &json!({"count": 1000}))
         .unwrap_err();
     assert_eq!(error["code"], "INVALID_ARGS");
@@ -714,6 +760,306 @@ fn settling_reports_what_changed() {
         reply["settle"]["tail"][0],
         json!({"ref": "e3", "role": "button", "label": "Go"})
     );
+}
+
+#[test]
+fn proof_of_an_action_says_whether_the_screen_changed() {
+    let client = leased();
+    let press = |more: &Value| {
+        let mut reply = client.command('1', "press", &["label=Go"], more).unwrap();
+        reply["evidence"].take()
+    };
+    let same = press(&json!({"verify": true}));
+    assert_eq!(
+        (&same["nodeCount"], &same["changedFromBefore"]),
+        (&json!(4), &json!(false))
+    );
+    let after = vec![node("button", "Done", [1.0, 1.0, 20.0, 20.0])];
+    *client.host.after_tap.lock().unwrap() = Some(after);
+    let changed = press(&json!({"verify": true, "settle": true, "settleQuietMs": 1}));
+    assert_eq!(
+        (
+            &changed["interactiveNodeCount"],
+            &changed["changedFromBefore"]
+        ),
+        (&json!(1), &json!(true))
+    );
+    assert_ne!(changed["digest"], same["digest"]);
+}
+
+#[test]
+fn a_comparison_starts_at_the_last_snapshot() {
+    let client = leased();
+    let diff = || client.run("diff", &["snapshot"]).unwrap();
+    let first = diff();
+    assert_eq!(first["baselineInitialized"], true);
+    assert_eq!(
+        first["summary"],
+        json!({"additions": 0, "removals": 0, "unchanged": 4})
+    );
+    client.host.show(&[
+        node("element", "Welcome", [20.0, 50.0, 200.0, 30.0]),
+        node("button", "New", [100.0, 200.0, 40.0, 20.0]),
+    ]);
+    let second = diff();
+    assert_eq!(second["baselineInitialized"], false);
+    assert_eq!(
+        second["summary"],
+        json!({"additions": 1, "removals": 3, "unchanged": 1})
+    );
+    let added = second["lines"][0]["ref"].as_str().unwrap();
+    client.host.take();
+    // The refs of a comparison work like those of a snapshot.
+    client.run("press", &[&format!("@{added}")]).unwrap();
+    assert_ne!(client.host.take(), Vec::<String>::new());
+    assert_eq!(
+        client.run("diff", &["screenshot"]).unwrap_err()["code"],
+        "INVALID_ARGS"
+    );
+}
+
+impl Client {
+    fn upload(&self, digit: char, body: &str) -> (u16, Value) {
+        let lease = digit.to_string().repeat(32);
+        let headers = format!("{}X-Agent-Device-Lease-Id: {lease}\r\n", self.headers());
+        let (status, reply) = self.raw("POST /v1/agent-device/upload", &headers, body);
+        (status, serde_json::from_slice(&reply).unwrap())
+    }
+
+    fn install(&self, name: &str, args: &[&str], upload: &Value) -> Result<Value, Value> {
+        let mut meta = scope('1');
+        meta["uploadedArtifactId"] = upload.clone();
+        let params = json!({"session": "s1", "command": name, "positionals": args, "meta": meta});
+        self.rpc("agent_device.command", &params)
+    }
+}
+
+#[test]
+fn an_uploaded_app_is_installed_once_and_only_by_its_lease() {
+    let client = leased();
+    let (status, reply) = client.upload('1', "the app");
+    assert_eq!((status, &reply["ok"]), (200, &json!(true)));
+    let id = &reply["uploadId"];
+    assert_eq!(fs::read_dir(&client.host.folder).unwrap().count(), 0);
+
+    client.allocate('2', "iPad mini").unwrap();
+    let mut other = scope('2');
+    other["uploadedArtifactId"] = id.clone();
+    let stolen = json!({"session": "s2", "command": "install", "positionals": ["x.app"],
+        "meta": other});
+    let refused = client.rpc("agent_device.command", &stolen).unwrap_err();
+    assert_eq!(refused["code"], "INVALID_ARGS");
+
+    let installed = client.install("install", &["./Demo.app"], id).unwrap();
+    assert_eq!(
+        (&installed["bundleId"], &installed["appPath"]),
+        (&json!("com.x"), &json!("./Demo.app"))
+    );
+    assert_eq!(client.host.take(), ["install RUNNING the app None false"]);
+    assert!(client.install("install", &["./Demo.app"], id).is_err());
+
+    let (_, reply) = client.upload('1', "new");
+    let args = ["com.x", "Demo.ipa"];
+    client
+        .install("reinstall", &args, &reply["uploadId"])
+        .unwrap();
+    assert_eq!(
+        client.host.take(),
+        [r#"install RUNNING new Some("com.x") true"#]
+    );
+    fs::remove_dir(&client.host.folder).unwrap();
+}
+
+#[test]
+fn uploads_without_a_lease_or_a_token_are_refused() {
+    let client = leased();
+    assert_eq!(client.upload('3', "x").0, 404);
+    let headers = format!("Host: {}\r\nConnection: close\r\n", client.address);
+    assert_eq!(
+        client.raw("POST /v1/agent-device/upload", &headers, "x").0,
+        401
+    );
+    assert!(!client.host.folder.exists());
+}
+
+#[test]
+fn an_app_is_installed_from_the_web_without_secret_headers() {
+    let client = leased();
+    let install = |source: &Value| {
+        let mut meta = scope('1');
+        meta["installSource"] = source.clone();
+        client.rpc(
+            "agent_device.command",
+            &json!({"session": "s1", "command": "install_source", "meta": meta}),
+        )
+    };
+    let url = "https://example.com/Demo.ipa";
+    let reply = install(&json!({"kind": "url", "url": url})).unwrap();
+    assert_eq!(reply["launchTarget"], "com.x");
+    assert_eq!(
+        client.host.take(),
+        [format!("install RUNNING {url} None false")]
+    );
+    for source in [
+        json!({"kind": "url", "url": "file:///etc/passwd"}),
+        json!({"kind": "url", "url": "/etc/passwd"}),
+        json!({"kind": "url", "url": url, "headers": {"Authorization": "x"}}),
+        Value::Null,
+    ] {
+        assert!(install(&source).is_err(), "{source}");
+    }
+    assert_eq!(client.host.take(), Vec::<String>::new());
+}
+
+#[test]
+fn a_push_needs_an_installed_app_and_the_payload_itself() {
+    let client = leased();
+    let payload = r#"{"aps":{"alert":"Hi"}}"#;
+    let reply = client.run("push", &["Demo", payload]).unwrap();
+    assert_eq!(reply["bundleId"], "com.x");
+    assert_eq!(
+        client.host.take(),
+        [format!("simctl push RUNNING com.x - < {payload}")]
+    );
+    for args in [
+        &["Demo"][..],
+        &["Demo", "./payload.json"],
+        &["Demo", "[]"],
+        &["Missing", payload],
+    ] {
+        assert!(client.run("push", args).is_err(), "{args:?}");
+    }
+    assert_eq!(client.host.take(), Vec::<String>::new());
+}
+
+#[test]
+fn devices_are_listed_without_a_lease() {
+    let client = Client::start();
+    let reply = client
+        .rpc("agent_device.command", &json!({"command": "devices"}))
+        .unwrap();
+    let devices = reply["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 4);
+    assert_eq!(
+        devices[1],
+        json!({"platform": "ios", "id": "RUNNING", "name": "iPhone 17", "kind": "simulator",
+            "target": "mobile", "booted": true, "osVersion": "26.10"})
+    );
+}
+
+#[test]
+fn settings_change_the_simulator_or_the_opened_app() {
+    let client = leased();
+    let needs_app = client
+        .run("settings", &["permission", "grant", "camera"])
+        .unwrap_err();
+    assert_eq!(needs_app["code"], "INVALID_ARGS");
+    client.run("open", &["com.x"]).unwrap();
+    client.host.take();
+    for (args, expected) in [
+        (
+            "appearance toggle",
+            &["ui RUNNING appearance", "ui RUNNING appearance light"][..],
+        ),
+        ("appearance dark", &["ui RUNNING appearance dark"]),
+        ("text-size", &["ui RUNNING content_size"]),
+        ("text-size small", &["ui RUNNING content_size small"]),
+        ("locale de-DE", &["ui RUNNING locale de_DE"]),
+        ("location set 1.5 -2", &["location RUNNING set 1.5,-2"]),
+        ("location off", &["privacy RUNNING revoke location com.x"]),
+        ("faceid match", &["biometric RUNNING match --type face"]),
+        (
+            "permission deny camera",
+            &["privacy RUNNING revoke camera com.x"],
+        ),
+        (
+            "permission grant photos full",
+            &["privacy RUNNING grant photos com.x"],
+        ),
+        ("reset-keychain clear", &["keychain RUNNING reset"]),
+    ] {
+        let words: Vec<&str> = args.split(' ').collect();
+        let reply = client.run("settings", &words).unwrap();
+        assert_eq!(reply["setting"], words[0]);
+        let calls: Vec<String> = expected.iter().map(|c| format!("simctl {c}")).collect();
+        assert_eq!(client.host.take(), calls, "{args}");
+    }
+    let named = json!({"app": "com.y"});
+    client
+        .command('1', "settings", &["clear-app-state"], &named)
+        .unwrap();
+    assert_eq!(client.host.take(), ["clear com.y"]);
+    for args in [
+        "wifi off",
+        "airplane on",
+        "timezone set Europe/Berlin",
+        "locale reset",
+        "permission grant photos limited",
+        "permission grant notifications",
+        "permission grant everything",
+        "text-size huge",
+        "nonsense",
+    ] {
+        let words: Vec<&str> = args.split(' ').collect();
+        assert!(client.run("settings", &words).is_err(), "{args}");
+    }
+    assert_eq!(client.host.take(), Vec::<String>::new());
+}
+
+#[test]
+fn the_log_of_the_opened_app_is_copied_until_it_is_stopped() {
+    let client = leased();
+    let logs = |args: &[&str]| client.run("logs", args);
+    assert_eq!(logs(&["path"]).unwrap()["active"], false);
+    assert_eq!(logs(&["start"]).unwrap_err()["code"], "INVALID_ARGS");
+    client.run("open", &["com.x"]).unwrap();
+    let started = logs(&["start"]).unwrap();
+    assert_eq!(
+        (&started["started"], &started["active"]),
+        (&json!(true), &json!(true))
+    );
+    let path = started["path"].as_str().unwrap().to_owned();
+    logs(&["mark", "before", "login"]).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "Demo started\n[mark] before login\n"
+    );
+    let copying = || {
+        let log = client.host.log.lock().unwrap();
+        log.as_ref().unwrap()()
+    };
+    assert!(copying());
+    let cleared = logs(&["clear"]).unwrap();
+    assert_eq!((&cleared["sizeBytes"], copying()), (&json!(0), true));
+    logs(&["stop"]).unwrap();
+    assert!(!copying());
+    logs(&["start"]).unwrap();
+    assert!(copying());
+    // The simulator was shut down.
+    *client.host.log.lock().unwrap() = None;
+    assert_eq!(logs(&["path"]).unwrap()["active"], false);
+    logs(&["start"]).unwrap();
+    assert!(copying());
+    client.run("close", &[]).unwrap();
+    assert!(!copying());
+    fs::remove_dir_all(&client.host.folder).unwrap();
+}
+
+#[test]
+fn a_gesture_puts_both_fingers_down_and_lifts_them() {
+    let client = leased();
+    let pinch = json!({"kind": "pinch", "scale": 2, "element": "label=Welcome"});
+    assert!(client.command('1', "gesture", &[], &pinch).is_err());
+    assert_eq!(client.host.take(), Vec::<String>::new());
+    let pinch = json!({"kind": "pinch", "scale": 2});
+    let reply = client.command('1', "gesture", &[], &pinch).unwrap();
+    assert_eq!(reply["kind"], "pinch");
+    let calls = client.host.take();
+    assert!(calls.len() > 20 && calls.iter().all(|call| call.starts_with("/input ")));
+    let drag = json!({"kind": "drag", "source": "label=Go", "destination": "label=Name",
+        "sourceHoldMs": 20, "moveMs": 40});
+    let reply = client.command('1', "gesture", &[], &drag).unwrap();
+    assert_eq!(reply["to"], json!({"x": 170.0, "y": 320.0}));
 }
 
 #[test]

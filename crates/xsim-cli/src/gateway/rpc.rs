@@ -180,6 +180,9 @@ fn release(leases: &LeasePool, params: &Map<String, Value>) -> AgentResult {
 }
 
 fn command(host: &dyn Simulators, leases: &LeasePool, params: Map<String, Value>) -> AgentResult {
+    if text(&params, "command") == Some("devices") {
+        return Agent::devices(host);
+    }
     let scope = params.get("meta").and_then(Value::as_object);
     let scope = scope.cloned().unwrap_or_default();
     let owner = owner(scope, params.get("session"))?;

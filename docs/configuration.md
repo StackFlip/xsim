@@ -325,11 +325,25 @@ stops renewing it. The simulator keeps running and keeps its data.
 
 Agents can open apps and URLs, read the screen (`snapshot`, `screenshot`, `get`,
 `is`, `find`, `wait`), and touch it (`press`, `longpress`, `fill`, `type`,
-`swipe`, `scroll`, `back`). They can answer alerts and permission requests
+`swipe`, `scroll`, `back`, and `gesture` with one or two fingers). `diff snapshot`
+shows what changed since the last snapshot, and `--settle` and `--verify` report
+the effect of a touch. Agents can answer alerts and permission requests
 (`alert`), and use `home`, `app-switcher`, `lock-screen`, `orientation`,
-`clipboard`, `keyboard` and `shake`. Commands outside this list, such as
-`install` and `gesture`, return `UNSUPPORTED_OPERATION`. Use `xsim simctl` for
-those. The lease does not lock out `xsim simctl`, `xsim viewer` or the MCP
+`clipboard`, `keyboard` and `shake`.
+
+They can also install and replace apps from a folder or `.ipa` file on the
+client, or from a web address (`install`, `reinstall`, `install-from-source`),
+send push notifications (`push` with the JSON text itself, not a file name),
+list the simulators (`devices`) and copy the messages of the opened app to a file
+on the computer that runs the gateway (`logs`). `settings` changes the
+appearance, text size, locale, location, Face ID and Touch ID answers, the
+keychain, app permissions, and clears the data of one app.
+
+Everything else returns `UNSUPPORTED_OPERATION`: `settings wifi`, `airplane`,
+`timezone` and `locale reset`, permission for notifications and for selected
+photos only, gestures with more than two fingers, and headers for a download.
+
+The lease does not lock out `xsim simctl`, `xsim viewer` or the MCP
 tools, which can use the same simulator at the same time.
 
 ## Diagnostics and tooling

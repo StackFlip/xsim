@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use super::agent::AgentState;
 use super::simulators::Simulator;
+use super::upload::Upload;
 
 /// How long a lease lives without a renewal when its client does not say.
 const DEFAULT_TTL: Duration = Duration::from_secs(300);
@@ -71,6 +72,8 @@ pub(super) struct Lease {
     /// Screenshots that wait for their download, oldest first. They have a lock of their own,
     /// because a download must not wait for the running command.
     screenshots: Mutex<Vec<(String, Vec<u8>)>>,
+    /// The file that waits for its `install`.
+    upload: Mutex<Option<Upload>>,
 }
 
 impl Lease {
@@ -111,6 +114,19 @@ impl Lease {
             stored.remove(0);
         }
         stored.push((id, png));
+    }
+
+    /// Keep a received file, in place of an older one that nothing installed.
+    pub(super) fn store_upload(&self, upload: Upload) {
+        *self.upload.lock().unwrap_or_else(PoisonError::into_inner) = Some(upload);
+    }
+
+    /// Hand out a received file once.
+    pub(super) fn take_upload(&self, id: &str) -> Option<Upload> {
+        self.upload
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_if(|upload| upload.id == id)
     }
 
     /// Hand out a screenshot once.
@@ -164,6 +180,7 @@ impl LeasePool {
             expires: Mutex::new(Some(now + ttl)),
             agent: Mutex::default(),
             screenshots: Mutex::default(),
+            upload: Mutex::default(),
         });
         leases.push(Arc::clone(&lease));
         Ok((lease, false))

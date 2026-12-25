@@ -6,7 +6,10 @@
 
 mod agent;
 mod alert;
+mod device;
+mod gesture;
 mod lease;
+mod logs;
 mod query;
 mod rpc;
 mod screen;
@@ -15,6 +18,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 mod touch;
+mod upload;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -32,13 +36,14 @@ use xsim_core::env::XsimPaths;
 use xsim_runtime::ContainerEngine;
 use xsim_serve::auth::ct_eq;
 use xsim_serve::http::{
-    BidirStream, HttpRequest, RequestReader, parse_http_request, write_http_bytes_mode,
+    BidirStream, HttpRequest, RequestReader, parse_http_head, read_http_body, write_http_bytes_mode,
 };
 use xsim_simctl::execute::SimctlContext;
 
 use crate::{CliOutcome, EXIT_USAGE};
 use lease::LeasePool;
 use simulators::{HostSimulators, Simulator, Simulators};
+use upload::Upload;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:4710";
 const USAGE: &str =
@@ -58,6 +63,8 @@ const TOKEN_BYTES: usize = 32;
 const MAX_CONNECTIONS: usize = 64;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the next part of an upload may take.
+const UPLOAD_PART_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -343,6 +350,39 @@ impl Gateway {
         })
     }
 
+    /// Receive an app for a later `install`. `None` when the request is not an upload.
+    ///
+    /// The time limit and the lease are renewed with every part, so a large app can take longer
+    /// than either.
+    fn upload(
+        &self,
+        request: &HttpRequest,
+        reader: &mut BufReader<RequestReader>,
+    ) -> Option<Reply> {
+        if request.method != "POST" || request.path != "/v1/agent-device/upload" {
+            return None;
+        }
+        let id = request.headers.get("x-agent-device-lease-id")?;
+        let lease = self.leases.by_id(id, Instant::now())?;
+        reader.get_mut().deadline = Some(Instant::now() + UPLOAD_PART_TIMEOUT);
+        let received = Upload::receive(request, reader, &self.host.folder(), |reader| {
+            let now = Instant::now();
+            reader.get_mut().deadline = Some(now + UPLOAD_PART_TIMEOUT);
+            lease.renew(now)
+        });
+        Some(match received {
+            Ok(upload) => {
+                let reply = Reply::ok(&json!({"ok": true, "uploadId": upload.id}));
+                lease.store_upload(upload);
+                reply
+            }
+            Err(e) if e.kind() == ErrorKind::FileTooLarge => {
+                Reply::error("413 Payload Too Large", "the app is too large")
+            }
+            Err(e) => Reply::error("400 Bad Request", &format!("the upload failed: {e}")),
+        })
+    }
+
     /// Relay video or input. `None` when the request is not for a stream.
     fn stream(
         &self,
@@ -448,26 +488,22 @@ fn serve_client(client: TcpStream, gateway: &Gateway) -> io::Result<()> {
     });
     loop {
         reader.get_mut().deadline = Some(Instant::now() + IDLE_TIMEOUT.max(REQUEST_TIMEOUT));
-        let request = match parse_http_request(&mut reader) {
+        let mut request = match parse_http_head(&mut reader) {
             Ok(Some(request)) => request,
             Ok(None) => return Ok(()),
-            Err(e) => {
-                let status = match e.kind() {
-                    ErrorKind::FileTooLarge => "413 Payload Too Large",
-                    ErrorKind::InvalidData => "400 Bad Request",
-                    _ => return Err(e),
-                };
-                write_reply(
-                    &mut *writer,
-                    &Reply::error(status, "unreadable request"),
-                    false,
-                );
-                return Ok(());
-            }
+            Err(e) => return refuse(&mut *writer, e),
         };
         if let Err(refusal) = gateway.authorize(&request) {
             write_reply(&mut *writer, &refusal, false);
             return Ok(());
+        }
+        if let Some(reply) = gateway.upload(&request, &mut reader) {
+            // After a failed upload, the rest of the file would look like the next request.
+            write_reply(&mut *writer, &reply, false);
+            return Ok(());
+        }
+        if let Err(e) = read_http_body(&mut reader, &mut request) {
+            return refuse(&mut *writer, e);
         }
         if let Some(result) = gateway.stream(&request, &mut reader, &mut *writer) {
             // The viewer sees the end of the connection. There is no room left for a message.
@@ -481,6 +517,17 @@ fn serve_client(client: TcpStream, gateway: &Gateway) -> io::Result<()> {
             return Ok(());
         }
     }
+}
+
+/// Answer a request that cannot be read, unless the connection itself broke.
+fn refuse(writer: &mut dyn BidirStream, error: io::Error) -> io::Result<()> {
+    let status = match error.kind() {
+        ErrorKind::FileTooLarge => "413 Payload Too Large",
+        ErrorKind::InvalidData => "400 Bad Request",
+        _ => return Err(error),
+    };
+    write_reply(writer, &Reply::error(status, "unreadable request"), false);
+    Ok(())
 }
 
 fn write_reply(writer: &mut dyn BidirStream, reply: &Reply, keep_alive: bool) -> bool {

@@ -2449,6 +2449,19 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 /// Returns `InvalidData` for a malformed request, `FileTooLarge` for an oversized body, and
 /// otherwise the error of the connection.
 pub fn parse_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<HttpRequest>> {
+    let Some(mut request) = parse_http_head(reader)? else {
+        return Ok(None);
+    };
+    read_http_body(reader, &mut request)?;
+    Ok(Some(request))
+}
+
+/// Read one request up to its body, which stays empty. `None` means that the peer closed the
+/// connection between requests.
+///
+/// # Errors
+/// Returns `InvalidData` for a malformed request, and otherwise the error of the connection.
+pub fn parse_http_head<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<HttpRequest>> {
     let req_line = read_http_line(reader)?;
     if req_line.is_empty() {
         return Ok(None);
@@ -2462,13 +2475,30 @@ pub fn parse_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Opti
         ));
     };
     let (path, query) = target.split_once('?').map_or((target, ""), |(p, q)| (p, q));
+    Ok(Some(HttpRequest {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        query: query.to_owned(),
+        headers: parse_headers(reader)?,
+        body: Vec::new(),
+    }))
+}
 
-    let headers = parse_headers(reader)?;
-    let content_len = headers
+/// Read the body that belongs to the head in `request`.
+///
+/// # Errors
+/// Returns `InvalidData` for an unreadable length, `FileTooLarge` for an oversized body, and
+/// otherwise the error of the connection.
+pub fn read_http_body<R: Read>(
+    reader: &mut BufReader<R>,
+    request: &mut HttpRequest,
+) -> io::Result<()> {
+    let content_len = request
+        .headers
         .get("content-length")
         .map_or(Ok(0), |v| v.parse::<usize>())
         .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid content length"))?;
-    let limit = if method == "POST" && path == "/audio/mic/pcm" {
+    let limit = if request.method == "POST" && request.path == "/audio/mic/pcm" {
         MAX_UPLOAD_BYTES
     } else {
         MAX_BODY_BYTES
@@ -2476,16 +2506,8 @@ pub fn parse_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Opti
     if content_len > limit {
         return Err(io::Error::new(ErrorKind::FileTooLarge, "body too large"));
     }
-    let mut body = vec![0_u8; content_len];
-    reader.read_exact(&mut body)?;
-
-    Ok(Some(HttpRequest {
-        method: method.to_owned(),
-        path: path.to_owned(),
-        query: query.to_owned(),
-        headers,
-        body,
-    }))
+    request.body = vec![0_u8; content_len];
+    reader.read_exact(&mut request.body)
 }
 
 fn read_http_line(reader: &mut impl BufRead) -> io::Result<String> {
