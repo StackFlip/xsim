@@ -603,22 +603,41 @@ def _verify_booted_listapps_getenv_and_rpc_mcp(
     return outcomes
 
 
-def _normalize_ssh_list_json(payload: dict[str, Any]) -> dict[str, Any]:
-    """Extract normalized key sets from `xcrun simctl list --json` for cross-OS diffing."""
-    top_keys = sorted(payload.keys())
-    runtime_keys = sorted(payload.get("runtimes", [{}])[0].keys()) if payload.get("runtimes") else []
-    dt_keys = sorted(payload.get("devicetypes", [{}])[0].keys()) if payload.get("devicetypes") else []
-    dev_keys: list[str] = []
-    for devs in payload.get("devices", {}).values():
-        if devs:
-            dev_keys = sorted(devs[0].keys())
-            break
+# Run with a device that does not exist, so nothing changes on either side.
+MISSING_DEVICE_CALLS: tuple[tuple[str, ...], ...] = (
+    ("bootstatus", "{}"),
+    ("boot", "{}"),
+    ("shutdown", "{}"),
+    ("clone", "{}", "X"),
+    ("getenv", "{}", "HOME"),
+    ("listapps", "{}"),
+    ("launch", "{}", "com.apple.Preferences"),
+)
+
+
+def _list_entries(payload: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Return every entry of `simctl list --json` by its kind. Devices and pairs are nested in the original."""
     return {
-        "top_keys": top_keys,
-        "runtime_keys": runtime_keys,
-        "devicetype_keys": dt_keys,
-        "device_keys": dev_keys,
+        "device": [device for devices in payload.get("devices", {}).values() for device in devices],
+        "devicetype": payload.get("devicetypes", []),
+        "runtime": payload.get("runtimes", []),
+        "pair": list(payload.get("pairs", {}).values()),
     }
+
+
+def _list_differences(mac: dict[str, Any], xsim: dict[str, Any]) -> list[str]:
+    """Compare keys only, because the simulators differ. A key is needed when all entries of the Mac have it."""
+    found = [f"list: `{key}` is only on one side" for key in sorted(set(mac) ^ set(xsim))]
+    mac_entries, xsim_entries = _list_entries(mac), _list_entries(xsim)
+    for kind, ours in xsim_entries.items():
+        theirs = [set(entry) for entry in mac_entries[kind]]
+        if not theirs:
+            continue
+        needed, known = set.intersection(*theirs), set.union(*theirs)
+        for keys in {frozenset(entry) for entry in ours}:
+            found += [f"{kind}: `{key}` is missing in xsim" for key in sorted(needed - keys)]
+            found += [f"{kind}: `{key}` is only in xsim" for key in sorted(keys - known)]
+    return found
 
 
 def run_ssh_differential(
@@ -626,44 +645,35 @@ def run_ssh_differential(
     mac_ssh: str,
     xsim_bin: Path,
     env: dict[str, str],
-    udid: str,
     runner: Any = subprocess.run,
 ) -> list[ParityCheckOutcome]:
-    """Run live `xcrun simctl` on `mac_ssh` vs local `xsim simctl` and diff schema + exit codes."""
-    mac_list = runner(["ssh", mac_ssh, "xcrun", "simctl", "list", "--json"], capture_output=True, text=True, timeout=30)
-    _assert(mac_list.returncode == 0, f"mac ssh list failed: {mac_list.stderr}")
-    xsim_list = _run_xsim(xsim_bin, env, ["simctl", "list", "--json"])
-    _assert(xsim_list.returncode == 0, f"local xsim list failed: {xsim_list.stderr}")
+    """Run the same `simctl` commands on `mac_ssh` and here, and compare the keys of the lists and the exit codes."""
 
-    mac_norm = _normalize_ssh_list_json(json.loads(mac_list.stdout))
-    xsim_norm = _normalize_ssh_list_json(json.loads(xsim_list.stdout))
-    _assert(
-        mac_norm["top_keys"] == xsim_norm["top_keys"],
-        f"top_keys diff mac={mac_norm['top_keys']} xsim={xsim_norm['top_keys']}",
-    )
-    req_dev_keys = {"udid", "name", "state", "deviceTypeIdentifier", "isAvailable", "dataPath", "logPath"}
-    _assert(req_dev_keys <= set(mac_norm["device_keys"]), f"mac missing core device keys: {mac_norm['device_keys']}")
-    _assert(req_dev_keys <= set(xsim_norm["device_keys"]), f"xsim missing core device keys: {xsim_norm['device_keys']}")
+    def on_mac(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return runner(["ssh", mac_ssh, "xcrun", "simctl", *args], capture_output=True, text=True, timeout=30)
 
-    missing_udid = "00000000-0000-4000-8000-000000000000"
-    mac_miss = runner(
-        ["ssh", mac_ssh, "xcrun", "simctl", "bootstatus", missing_udid],
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    xsim_miss = _run_xsim(xsim_bin, env, ["simctl", "clone", missing_udid, "X"])
-    _assert(
-        mac_miss.returncode == xsim_miss.returncode,
-        f"missing device rc mac={mac_miss.returncode} xsim={xsim_miss.returncode}",
-    )
+    lists = []
+    for side, result in (
+        ("mac", on_mac(["list", "--json"])),
+        ("xsim", _run_xsim(xsim_bin, env, ["simctl", "list", "--json"])),
+    ):
+        _assert(result.returncode == 0, f"{side} list failed: {result.stderr}")
+        lists.append(json.loads(result.stdout))
+    differences = _list_differences(*lists)
 
-    _ = udid
+    for call in MISSING_DEVICE_CALLS:
+        args = [arg.format("00000000-0000-4000-8000-000000000000") for arg in call]
+        mac_code = on_mac(args).returncode
+        # ssh reports its own failures as 255.
+        _assert(mac_code != 255, f"ssh to {mac_ssh} failed")
+        xsim_code = _run_xsim(xsim_bin, env, ["simctl", *args]).returncode
+        if mac_code != xsim_code:
+            differences.append(f"{call[0]} without a device: exit code {mac_code} on the Mac, {xsim_code} in xsim")
     return [
         ParityCheckOutcome(
             name=f"live_mac_ssh_diff:{mac_ssh}",
-            passed=True,
-            detail=f"top_keys={xsim_norm['top_keys']} missing_rc={xsim_miss.returncode}",
+            passed=not differences,
+            detail="; ".join(differences) or f"lists and {len(MISSING_DEVICE_CALLS)} exit codes agree",
         )
     ]
 
@@ -695,7 +705,7 @@ def run_parity_suite(
             outcomes.extend(_verify_list_and_lifecycle_cli(resolved_bin, env, state, udid, watch_udid, root))
             outcomes.extend(_verify_booted_listapps_getenv_and_rpc_mcp(resolved_bin, env, state, udid, root))
             if mac_ssh:
-                outcomes.extend(run_ssh_differential(mac_ssh=mac_ssh, xsim_bin=resolved_bin, env=env, udid=udid))
+                outcomes.extend(run_ssh_differential(mac_ssh=mac_ssh, xsim_bin=resolved_bin, env=env))
             shutil.rmtree(root, ignore_errors=True)
 
     passed = sum(1 for o in outcomes if o.passed)
