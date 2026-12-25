@@ -269,7 +269,7 @@ fn compat_audit_strict_enforces_tier1_and_fatal_faults() {
     assert!(
         std::fs::write(
             clean_logs.join("com.apple.SpringBoard.stdout.log"),
-            "Unimplemented syscall (440)\nUnimplemented syscall (242)\n",
+            "Unimplemented syscall (440)\nUnimplemented syscall (435)\n",
         )
         .is_ok()
     );
