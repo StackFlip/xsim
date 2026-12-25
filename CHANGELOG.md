@@ -18,7 +18,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - Prepare a runtime from Apple's iOS simulator DMG alone: `xsim simctl runtime add <dmg>` no longer requires an Xcode archive or a separate signature catalog.
 - Control local simulators from T3 Code (both manually and with coding agents) through `xsim gateway`.
 - Broader iOS app capabilities: audio playback and recording, iOS speech synthesis voices, Bonjour service browsing and advertising, background downloads, and system logging (`os_log` and `Logger`).
-- Apps can start, update, and end Live Activities.
+- Apps can start, update, and end Live Activities, which appear on the lock screen.
 - `simctl spawn <device> log show` prints the stored messages of apps and of Apple's libraries, and apps can read their own log with `OSLogStore`.
 - `simctl launch` now supports `--console`, `--console-pty`, `--stdout=<path>`, `--stderr=<path>`, `--terminate-running-process`, and `--arch=<arch>`.
 - `simctl spawn` now streams output live with no timeout, stops the guest process on interrupt, and accepts simulator executables located on the host filesystem.
@@ -28,6 +28,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 ### Changed
 
 - Fresh simulators reach the Home screen faster.
+- Downloads in apps are many times faster on a fast connection.
 - Runtime preparation now builds a shared library cache. Preparation takes longer and needs about 33 GiB of free space to include the cache; with less space, preparation skips the cache and says so.
 - The first accessibility snapshot after a boot now takes several seconds because iOS loads accessibility support on demand rather than at boot. Subsequent snapshots remain fast.
 - `simctl bootstatus` now waits for late-starting services such as contacts, location, and the pasteboard before returning.
@@ -40,5 +41,6 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - Simulators now start reliably for users whose UID is not 1000, on hosts without `logind`, and on Fedora with SELinux enforcing, and render properly on hosts that cannot share graphics buffers.
 - Heavy host load no longer causes `simctl list` to shut down a working simulator or causes slow app launches to be terminated prematurely.
 - Replacing an active H.264 video stream on an NVIDIA GPU no longer crashes the streaming server and shuts down the simulator.
+- Newly installed apps no longer miss their widgets, share extensions, and notification extensions after some starts of a simulator.
 - Two-finger gestures such as pinch and rotate now work instead of dropping the second touch.
 - When the guest runtime server crashes, the simulator now transitions cleanly to `Shutdown` and can be booted again.

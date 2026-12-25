@@ -401,7 +401,12 @@ void* __bsd_syscall_table[600] = {
         )
         self.assertEqual(
             in_container_boot.FULL_OPTIONAL_ONDEMAND_JOBS,
-            ("com.apple.CoreAuthentication.daemon", "com.apple.logd", "com.apple.logd_helper"),
+            (
+                "com.apple.CoreAuthentication.daemon",
+                "com.apple.logd",
+                "com.apple.logd_helper",
+                "com.apple.liveactivitiesd",
+            ),
         )
         self.assertEqual(
             in_container_boot.DEFERRED_OPTIONAL_ONDEMAND_JOBS,
@@ -413,7 +418,6 @@ void* __bsd_syscall_table[600] = {
                 "com.apple.calaccessd",
                 "com.apple.corespotlightservice",
                 "com.apple.healthd",
-                "com.apple.liveactivitiesd",
                 "com.apple.mediaremoted",
                 "com.apple.nsurlsessiond",
                 "com.apple.remindd",

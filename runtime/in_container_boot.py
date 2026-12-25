@@ -203,6 +203,8 @@ FULL_OPTIONAL_ONDEMAND_JOBS = (
     "com.apple.logd",
     # Collects the texts of log messages for logd. Without them, `log show` prints "compose failure".
     "com.apple.logd_helper",
+    # SpringBoard connects only at its start.
+    "com.apple.liveactivitiesd",
 )
 
 DEFERRED_OPTIONAL_ONDEMAND_JOBS = (
@@ -214,7 +216,6 @@ DEFERRED_OPTIONAL_ONDEMAND_JOBS = (
     "com.apple.calaccessd",
     "com.apple.corespotlightservice",
     "com.apple.healthd",
-    "com.apple.liveactivitiesd",
     "com.apple.mediaremoted",
     "com.apple.nsurlsessiond",
     "com.apple.remindd",
