@@ -160,7 +160,7 @@ void* __bsd_syscall_table[600] = {
         self.assertIn(0, cmd_opcodes)
 
         rust_compat = (REPO_ROOT / "crates/xsim-core/src/compat.rs").read_text(encoding="utf-8")
-        rust_tier3 = {int(m.group(1)) for m in re.finditer(r"rule_bsd\(\s*(\d+),", rust_compat)}
+        rust_tier3 = {int(m.group(1)) for m in re.finditer(r"rule_bsd(?:_errno)?\(\s*(\d+),", rust_compat)}
         rust_tier2 = {int(m.group(1)) for m in re.finditer(r"rule_bsd_tier2\(\s*(\d+),", rust_compat)}
         self.assertEqual(scan_ios_symbols.TIER3_BSD_SYSCALLS, rust_tier3)
         self.assertEqual(scan_ios_symbols.TIER2_BSD_SYSCALLS, rust_tier2)
@@ -257,7 +257,7 @@ void* __bsd_syscall_table[600] = {
             '"tier3_truthful_total":0,"cases":[{"name":"bsd.getpid_ppid",'
             '"tier":"Tier1ReleaseBlocking","passed":true,"expected":"ok","actual":"pid=1"}]}\n'
             f"{run_compat_suite.CONTRACT_END}\n"
-            "Unimplemented syscall (242)\n"
+            "Unimplemented syscall (446)\n"
         )
         parsed = run_compat_suite.parse_contract_probe_output(sample)
         self.assertEqual(parsed["backend"], "nvidia")

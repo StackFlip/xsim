@@ -40,6 +40,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 ### Changed
 
 - Fresh simulators reach the Home screen faster.
+- Apps pause some seconds after they leave the screen, as on an iPhone, and use no processor time until they are opened again. Before, they kept running in the background. Safari and Messages are not paused yet.
 - The CI profiles `lavapipe-1x` and `lavapipe-2x` may use up to 6 GiB of memory instead of 4 GiB, because Settings and Safari together reached the old limit. Set `XSIM_CONTAINER_MEMORY_MB=4096` to keep the old one.
 - Downloads in apps are many times faster on a fast connection.
 - Runtime preparation now builds a shared library cache. Preparation takes longer and needs about 33 GiB of free space to include the cache; with less space, preparation skips the cache and says so.
@@ -62,6 +63,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - Simulators also start when the computer has no network. With Podman, starting one failed at once.
 - Many more of Apple's frameworks work in apps instead of failing with a connection error: alarms, Live Text, passkey requests, Wallet, CallKit, MIDI, file providers, Shortcuts, Screen Time and Translation.
 - Core Image, Metal and Vision handle video pictures (`420f` and `420v` pixel buffers) correctly, so video filters no longer give damaged pictures and text recognition finds text. Refresh the runtime for this fix.
+- Dispatch sources count signals correctly, and several sources can watch the same signal. Before, two signals in a row could count as three, and a second source got nothing.
 - `simctl spawn` and `simctl launch --console` end when a script stops them with `kill -INT`, also when it started them in the background.
 - Newly installed apps no longer miss their widgets, share extensions, and notification extensions after some starts of a simulator.
 - Two-finger gestures such as pinch and rotate now work instead of dropping the second touch.

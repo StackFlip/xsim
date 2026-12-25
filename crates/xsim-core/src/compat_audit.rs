@@ -434,7 +434,7 @@ mod tests {
         let mut acc = AuditAccumulator::new();
         ingest_log_text(
             "com.apple.SpringBoard",
-            "Unimplemented syscall (440)\nUnimplemented syscall (433)\nUnimplemented syscall (242)\n",
+            "Unimplemented syscall (440)\nUnimplemented syscall (435)\nUnimplemented syscall (446)\n",
             &mut acc,
         );
         let report = acc.finish();
