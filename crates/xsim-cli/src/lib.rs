@@ -31,6 +31,7 @@ use xsim_runtime::{
 };
 use xsim_serve::{FRAME_MAGIC, VideoCodec};
 use xsim_simctl::execute::{SimctlContext, execute_simctl, execute_simctl_streaming};
+use xsim_simctl::runtime_cmd::is_outdated_runtime;
 use xsim_simctl::session::{SessionState, inspect_session_state};
 use xsim_simctl::store::{SessionRecord, StoredDevice, load_device_set, load_session_record};
 use xsim_simctl::{parse_simctl_args, simctl_command_streams_stdio};
@@ -96,6 +97,8 @@ struct DoctorReport {
     install_plan: EngineInstallPlan,
     state_fs_type: Option<String>,
     prepared_runtimes_count: usize,
+    /// Identifiers of the runtimes that `xsim setup --refresh-runtimes` would prepare again.
+    outdated_runtimes: Vec<String>,
     checks: Vec<DoctorCheck>,
     codecs: [String; 2],
 }
@@ -669,12 +672,27 @@ fn build_doctor_report(
         install_plan,
         state_fs_type: probe_filesystem_type(&paths.state_dir),
         prepared_runtimes_count,
+        outdated_runtimes: outdated_runtimes(paths, oci_pin, env_vars),
         checks,
         codecs: [
             format!("{:?}", VideoCodec::AvccH264),
             format!("{:?}", VideoCodec::Mjpeg),
         ],
     })
+}
+
+/// The runtimes to prepare again. An unreadable folder has none here: the `xsim_runtime` check reports it.
+fn outdated_runtimes(
+    paths: &XsimPaths,
+    oci_pin: &OciImagePin,
+    env_vars: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let image = xsim_simctl::session::active_image(env_vars, &oci_pin.pinned_ref());
+    let runtimes = discover_prepared_runtimes(&paths.runtimes_dir).unwrap_or_default();
+    let outdated = runtimes
+        .into_iter()
+        .filter(|rt| is_outdated_runtime(rt, &image));
+    outdated.map(|rt| rt.runtime_identifier).collect()
 }
 
 fn collect_doctor_checks(
@@ -1655,12 +1673,20 @@ mod tests {
             serde_json::from_str(&ready_json.stdout).map_err(|e| e.to_string())?;
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["prepared_runtimes_count"], 1);
+        assert_eq!(
+            parsed["outdated_runtimes"],
+            serde_json::json!(["com.apple.CoreSimulator.SimRuntime.iOS-26-5"])
+        );
         // The runtime was prepared for another image than the one that would boot.
         assert!(ready_text.stdout.contains("--refresh-runtimes"));
         let own = "ghcr.io/stackflip/xsim-runtime:v1-dev".to_owned();
         env.insert("XSIM_OCI_IMAGE".to_owned(), own);
         let current = run_cli(&["doctor".to_owned()], &env);
         assert!(!current.stdout.contains("--refresh-runtimes"));
+        let current_json = run_cli(&["doctor".to_owned(), "--json".to_owned()], &env);
+        let current_json: serde_json::Value =
+            serde_json::from_str(&current_json.stdout).map_err(|e| e.to_string())?;
+        assert_eq!(current_json["outdated_runtimes"], serde_json::json!([]));
         let args = ["setup", "--refresh-runtimes", "--json"].map(str::to_owned);
         let nothing = run_cli(&args, &env);
         assert_eq!(nothing.exit_code, 0, "{}", nothing.stderr);

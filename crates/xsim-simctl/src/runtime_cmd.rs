@@ -360,8 +360,14 @@ fn active_device<'a>(
         .find(|dev| dev.runtime_identifier == runtime.runtime_identifier)
 }
 
-/// Prepare every installed runtime again that was prepared for another image than `image`, or whose files
-/// were moved or copied.
+/// Whether `runtime` must be prepared again before `image` can boot it as intended: it was prepared for
+/// another image, or its files were moved or copied.
+#[must_use]
+pub fn is_outdated_runtime(runtime: &DiscoveredRuntime, image: &str) -> bool {
+    runtime.manifest.image != image || runtime.manifest.has_stale_dyld_cache()
+}
+
+/// Prepare every installed runtime again that [`is_outdated_runtime`] reports for `image`.
 /// Returns the identifiers of the refreshed runtimes.
 ///
 /// # Errors
@@ -375,7 +381,7 @@ pub fn refresh_outdated_runtimes(
     let outdated: Vec<_> = state
         .runtimes
         .iter()
-        .filter(|rt| rt.manifest.image != image || rt.manifest.has_stale_dyld_cache())
+        .filter(|rt| is_outdated_runtime(rt, image))
         .collect();
     for runtime in &outdated {
         if let Some(dev) = active_device(&state, runtime) {
