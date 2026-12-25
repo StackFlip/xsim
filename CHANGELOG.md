@@ -22,6 +22,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - `simctl spawn <device> log show` prints the stored messages of apps and of Apple's libraries, and apps can read their own log with `OSLogStore`.
 - `simctl launch` now supports `--console`, `--console-pty`, `--stdout=<path>`, `--stderr=<path>`, `--terminate-running-process`, and `--arch=<arch>`.
 - `simctl rename <device> <name>` renames a simulator, also while it is running, and `simctl appinfo <device> <bundle id>` shows the details of one installed app.
+- `simctl spawn` passes standard input to the program, and accepts `--arch=<arch>`. What the program does not read stays available, for example to the rest of a shell loop.
 - `simctl spawn` now streams output live with no timeout, stops the guest process on interrupt, and accepts simulator executables located on the host filesystem.
 - Accessibility snapshots now surface system alerts and permission prompts, and list Home Screen icons and search fields as interactive controls.
 - `simctl get_app_container <device> <app> groups` shows the app group folders of an app, and the name of a group shows only its folder. `simctl listapps` lists only the groups that an app really uses.

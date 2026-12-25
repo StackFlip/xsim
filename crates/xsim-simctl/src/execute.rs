@@ -207,7 +207,8 @@ fn execute_simctl_with_stdio(
             device,
             binary,
             args,
-        } => crate::spawn::exec_spawn(ctx, device, binary, args, stream_stdio),
+            arch,
+        } => crate::spawn::exec_spawn(ctx, device, (binary, args), arch.as_deref(), stream_stdio),
         SimctlCommand::Launch {
             device,
             bundle_id,
@@ -3366,6 +3367,7 @@ mod tests {
                 device: udid.clone(),
                 binary: "/usr/bin/true".to_owned(),
                 args: Vec::new(),
+                arch: None,
             },
         ] {
             let err_out = execute_simctl(&cmd, &ctx);

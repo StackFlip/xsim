@@ -215,7 +215,7 @@ sha256 = "e3ea4cf8591dbb3edbd163c4b79c7e1025e9c2e223f52bc7608905c7efc8fdd9"
 [[files]]
 path = "display/spawn_stdio_sim.c"
 group = "display"
-sha256 = "54033444731e8de6ecd03f8764048f1f53e0a72cc1e3e6151796421828d819f4"
+sha256 = "0c135ad75efd23747b1b6a77271643e82670c0f7f66fbf53ec07ba19acdae566"
 
 [[files]]
 path = "display/ulock_compat.c"

@@ -1239,6 +1239,19 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertEqual(run("out", "err", XSIM_SPAWN_LINE_BUFFERED="1"), ["line\n", "bad\n"])
             self.assertEqual(run("both", "both", XSIM_SPAWN_LINE_BUFFERED="1")[0], "line\nbad\n")
 
+    def test_spawn_stdio_adapter_reads_a_named_pipe(self) -> None:
+        source = REPO_ROOT / "adapters/display/spawn_stdio_sim.c"
+        with tempfile.TemporaryDirectory() as tmp:
+            library, pipe = Path(tmp) / "stdio.so", Path(tmp) / "in"
+            subprocess.run(["cc", "-shared", "-fPIC", str(source), "-Wall", "-Werror", "-o", str(library)], check=True)
+            os.mkfifo(pipe)
+            # `env` starts a second program: the variable must be gone there, and the input still open.
+            env = {"LD_PRELOAD": str(library), "XSIM_SPAWN_STDIN_PATH": str(pipe), "PATH": os.environ["PATH"]}
+            command = ["sh", "-c", 'echo "path=$XSIM_SPAWN_STDIN_PATH"; exec cat']
+            with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as child:
+                pipe.write_text("one\ntwo\n")
+                self.assertEqual(child.communicate(timeout=20)[0], b"path=\none\ntwo\n")
+
     def test_apps_may_replace_the_home_directory(self) -> None:
         """launchd_sim does not let a job replace a `Child` value, so an app would share the device's home."""
         with tempfile.TemporaryDirectory() as tmp:

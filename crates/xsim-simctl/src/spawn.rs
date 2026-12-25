@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -13,13 +14,15 @@ use xsim_runtime::{
     CONTAINER_SESSION_MOUNT, ContainerEngine, SpawnEnv, build_exec_spawn_argv_with_env,
 };
 
+use crate::EXIT_UNSUPPORTED;
 use crate::dev_ops::nonce_tag;
 use crate::execute::{SimctlContext, SimctlOutcome, find_device_runtime, resolve_booted_session};
-use crate::launch::{AppLogs, create_log};
+use crate::launch::{AppLogs, create_log, refuse_arch};
 use crate::session::{
     BOOTSTRAP_LAUNCH_TIMEOUT_ENV, extract_simctl_child_env, merge_launcher_diag,
     record_spawn_fault_if_any, spawn_in_device_with_env,
 };
+use crate::spawn_input::{self, Feed};
 use crate::store::SessionRecord;
 
 /// Folders of the runtime that a bare program name is looked up in.
@@ -37,15 +40,20 @@ const FAULT_HEAD_BYTES: u64 = 4096;
 pub(crate) fn exec_spawn(
     ctx: &SimctlContext,
     selector: &str,
-    binary: &str,
-    args: &[String],
+    program: (&str, &[String]),
+    arch: Option<&str>,
     stream_stdio: bool,
 ) -> SimctlOutcome {
+    let (binary, args) = program;
     let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
         Ok(tuple) => tuple,
         Err(out) => return out,
     };
-    let root = find_device_runtime(&runtimes, &dev).map(|rt| {
+    let runtime = find_device_runtime(&runtimes, &dev);
+    if let Some(reason) = refuse_arch(arch, runtime) {
+        return SimctlOutcome::err(EXIT_UNSUPPORTED, format!("simctl spawn {binary}: {reason}"));
+    }
+    let root = runtime.map(|rt| {
         if rt.manifest.runtime_root.is_dir() {
             rt.manifest.runtime_root.clone()
         } else {
@@ -188,16 +196,18 @@ fn stream(
         .map_err(|e| e.to_string())
         .and_then(|raw| serde_json::from_slice(&raw).map_err(|e| e.to_string()))
         .map_err(|e| format!("cannot read `{}`: {e}", spawn_env_path.display()))?;
+    let logs = SpawnLogs::create(&record.session_dir.join("logs"))?;
+    let [out_name, err_name] = &logs.names;
+    let input = format!("{}/{}", spawn_env.logs_darwin, logs.input_name);
     for (key, value) in [
         ("XSIM_SPAWN_LINE_BUFFERED", "1"),
+        ("XSIM_SPAWN_STDIN_PATH", input.as_str()),
         (BOOTSTRAP_LAUNCH_TIMEOUT_ENV, "0"),
     ] {
         child_env
             .entry(key.to_owned())
             .or_insert_with(|| value.to_owned());
     }
-    let logs = SpawnLogs::create(&record.session_dir.join("logs"))?;
-    let [out_name, err_name] = &logs.names;
     let (prog, tokens) = build_exec_spawn_argv_with_env(
         engine,
         &record.container_name,
@@ -222,12 +232,7 @@ fn stream(
         )
         .arg(program.copy_in_container(&record.session_dir))
         .args(launcher);
-    let run = follow(
-        &mut command,
-        &logs.files,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
-    )?;
+    let run = follow_with_own_input(&mut command, &logs)?;
     let head = logs.error_head();
     record_spawn_fault_if_any(
         &record.session_dir.join("logs"),
@@ -274,6 +279,9 @@ fn signal_report(signal: i32) -> String {
 struct SpawnLogs {
     names: [String; 2],
     files: AppLogs,
+    /// Named pipe that the program reads as its standard input.
+    input: PathBuf,
+    input_name: String,
 }
 
 impl SpawnLogs {
@@ -281,16 +289,24 @@ impl SpawnLogs {
         let nonce = nonce_tag();
         let names = ["stdout", "stderr"].map(|stream| format!("spawn-{nonce}.{stream}.log"));
         let [out, err] = names.each_ref().map(|name| folder.join(name));
-        for file in [&out, &err] {
-            create_log(file).map_err(|e| format!("cannot create `{}`: {e}", file.display()))?;
-        }
-        Ok(Self {
+        let input_name = format!("spawn-{nonce}.stdin");
+        let logs = Self {
             names,
             files: AppLogs {
-                stdout: Some(out),
-                stderr: Some(err),
+                stdout: Some(out.clone()),
+                stderr: Some(err.clone()),
             },
-        })
+            input: folder.join(&input_name),
+            input_name,
+        };
+        for (file, created) in [
+            (&out, create_log(&out)),
+            (&err, create_log(&err)),
+            (&logs.input, spawn_input::create_pipe(&logs.input)),
+        ] {
+            created.map_err(|e| format!("cannot create `{}`: {e}", file.display()))?;
+        }
+        Ok(logs)
     }
 
     fn error_head(&self) -> String {
@@ -310,6 +326,7 @@ impl Drop for SpawnLogs {
         {
             drop(fs::remove_file(file));
         }
+        drop(fs::remove_file(&self.input));
     }
 }
 
@@ -317,6 +334,22 @@ struct Run {
     exit_code: i32,
     launcher_stdout: String,
     launcher_stderr: String,
+}
+
+fn follow_with_own_input(command: &mut Command, logs: &SpawnLogs) -> Result<Run, String> {
+    let own_input = io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| format!("cannot use the standard input: {e}"))?;
+    let feed = Feed::start(own_input, logs.input.clone());
+    let run = follow(
+        command,
+        &logs.files,
+        &mut io::stdout().lock(),
+        &mut io::stderr().lock(),
+    );
+    feed.finish();
+    run
 }
 
 fn follow(
@@ -377,7 +410,7 @@ exec 3<&0 4< <("${@:4}" </dev/null)
 launcher=$!
 end_with_caller() {
   while read -r -u 3 _; do :; done
-  rm -rf -- "$2" "$3" ${4:+"$4"}
+  rm -rf -- "$2" "$3" "${2%.stdout.log}.stdin" ${4:+"$4"}
   for status in /proc/[0-9]*/status; do
     while read -r key pids; do
       if [[ $key == NSpid: ]]; then
@@ -606,7 +639,7 @@ mod tests {
         };
         until(&|| fs::read(&out).is_ok_and(|text| text == b"ready\n"));
         drop(child.stdin.take());
-        until(&|| !out.exists() && !dir.0.join("copy").exists());
+        until(&|| !out.exists() && !logs.input.exists() && !dir.0.join("copy").exists());
         assert!(!child.wait().unwrap().success());
     }
 }

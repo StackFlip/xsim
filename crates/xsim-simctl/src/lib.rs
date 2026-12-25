@@ -26,6 +26,7 @@ pub(crate) mod safe_path;
 pub mod session;
 pub mod snapshot;
 mod spawn;
+mod spawn_input;
 pub mod store;
 pub mod template;
 #[cfg(test)]
@@ -173,6 +174,7 @@ pub enum SimctlCommand {
         device: String,
         binary: String,
         args: Vec<String>,
+        arch: Option<String>,
     },
     /// `simctl launch [options] <device> <bundle-id> [args...]`
     Launch {
@@ -761,7 +763,21 @@ fn parse_pair_args(
     Ok((first.clone(), second.clone()))
 }
 
-fn parse_spawn(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+fn parse_spawn(mut args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let mut arch = None;
+    // `-w` (wait for a debugger) and `-s` (without a booted device) are not supported.
+    while let Some((flag, tail)) = args.split_first().filter(|(flag, _)| flag.starts_with('-')) {
+        (arch, args) = match (flag.split_once('='), tail.split_first()) {
+            (Some(("--arch", value)), _) if !value.is_empty() => (Some(value.to_owned()), tail),
+            (None, Some((value, tail))) if flag == "-a" => (Some(value.clone()), tail),
+            _ => {
+                return Err(SimctlParseError::UnknownFlag {
+                    subcommand: "spawn",
+                    flag: flag.clone(),
+                });
+            }
+        };
+    }
     let Some((device, after_dev)) = args.split_first() else {
         return Err(SimctlParseError::MissingArg {
             subcommand: "spawn",
@@ -778,6 +794,7 @@ fn parse_spawn(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         device: device.clone(),
         binary: binary.clone(),
         args: tail.to_vec(),
+        arch,
     })
 }
 
@@ -980,6 +997,34 @@ mod tests {
 
     fn vecs(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn spawn_takes_the_program_type_before_the_device() {
+        for flags in [&["-a", "arm64"][..], &["--arch=arm64"], &[]] {
+            let args = [&["spawn"], flags, &["booted", "ls", "-a", "/"]].concat();
+            let expected = SimctlCommand::Spawn {
+                device: "booted".to_owned(),
+                binary: "ls".to_owned(),
+                args: vecs(&["-a", "/"]),
+                arch: (!flags.is_empty()).then(|| "arm64".to_owned()),
+            };
+            assert_eq!(parse_simctl_args(&vecs(&args)), Ok(expected), "{flags:?}");
+        }
+        for bad in [
+            &["-a"][..],
+            &["--arch="],
+            &["--arch", "arm64"],
+            &["-s"],
+            &["-w"],
+            &["--standalone"],
+        ] {
+            let args = [&["spawn"], bad, &["booted", "ls"]].concat();
+            let parsed = parse_simctl_args(&vecs(&args));
+            // Only "-a booted ls" is complete, and names a type that no simulator has.
+            assert!(parsed.is_err() || bad == ["-a"], "{bad:?}");
+        }
+        assert!(parse_simctl_args(&vecs(&["spawn", "-a"])).is_err());
     }
 
     #[test]

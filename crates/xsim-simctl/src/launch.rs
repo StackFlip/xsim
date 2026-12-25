@@ -10,7 +10,8 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use xsim_runtime::{ContainerEngine, SpawnEnv};
+use xsim_runtime::guest_abi::AbiGuestArch;
+use xsim_runtime::{ContainerEngine, DiscoveredRuntime, SpawnEnv};
 
 use crate::execute::{
     SimctlContext, SimctlOutcome, appctl_darwin_path, appctl_failure_outcome,
@@ -22,9 +23,6 @@ use crate::{EXIT_UNSUPPORTED, EXIT_USAGE, SimctlCommand, SimctlParseError};
 
 const CONSOLE_POLL: Duration = Duration::from_millis(20);
 const COPY_BYTES: usize = 64 * 1024;
-/// The only architecture that prepared runtimes run.
-const SIMULATOR_ARCH: &str = "x86_64";
-
 /// Options of `simctl launch` that come before the device.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LaunchOptions {
@@ -97,6 +95,10 @@ pub(crate) fn exec_launch(
         Err(out) => return out,
     };
     let runtime = find_device_runtime(&runtimes, &dev);
+    if let Some(reason) = refuse_arch(options.arch.as_deref(), runtime) {
+        let reason = format!("simctl launch {bundle_id}: {reason}");
+        return SimctlOutcome::err(EXIT_UNSUPPORTED, reason);
+    }
     let Some(appctl) = appctl_darwin_path(runtime) else {
         return SimctlOutcome::err(
             EXIT_UNSUPPORTED,
@@ -132,6 +134,17 @@ pub(crate) fn exec_launch(
     }
 }
 
+/// A simulator runs programs of one processor type, that of its runtime.
+pub(crate) fn refuse_arch(
+    requested: Option<&str>,
+    runtime: Option<&DiscoveredRuntime>,
+) -> Option<String> {
+    let own = runtime
+        .map_or(AbiGuestArch::X86_64, |rt| rt.manifest.simulator_arch)
+        .as_str();
+    (requested? != own).then(|| format!("--arch: this simulator runs only {own} programs"))
+}
+
 fn refuse_options(
     options: &LaunchOptions,
     bundle_id: &str,
@@ -151,16 +164,6 @@ fn refuse_options(
     }
     if options.console && !stream_stdio {
         return refuse(EXIT_UNSUPPORTED, "--console works only on the command line");
-    }
-    if options
-        .arch
-        .as_ref()
-        .is_some_and(|arch| arch != SIMULATOR_ARCH)
-    {
-        return refuse(
-            EXIT_UNSUPPORTED,
-            "--arch: this simulator runs only x86_64 programs",
-        );
     }
     if options.wait_for_debugger {
         return refuse(
@@ -487,15 +490,6 @@ mod tests {
             ),
             (
                 LaunchOptions {
-                    arch: Some("arm64".to_owned()),
-                    ..base()
-                },
-                true,
-                EXIT_UNSUPPORTED,
-                "--arch",
-            ),
-            (
-                LaunchOptions {
                     wait_for_debugger: true,
                     ..base()
                 },
@@ -508,6 +502,14 @@ mod tests {
             assert_eq!(outcome.exit_code, code);
             assert!(outcome.stderr.contains(words), "{}", outcome.stderr);
         }
+    }
+
+    #[test]
+    fn a_program_type_other_than_the_simulators_is_refused() {
+        assert_eq!(refuse_arch(None, None), None);
+        assert_eq!(refuse_arch(Some("x86_64"), None), None);
+        let refused = refuse_arch(Some("arm64"), None).unwrap();
+        assert!(refused.contains("only x86_64"), "{refused}");
     }
 
     #[test]
