@@ -426,8 +426,41 @@ fn prepare_file(path: &Path, arch: TargetArch) -> io::Result<Option<Vec<u8>>> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("app");
-    sign(&mut bytes, &info, name, arch)?;
+    let seal = bundle_seal(path)?;
+    sign(&mut bytes, &info, name, seal.as_deref(), arch)?;
     Ok(Some(bytes))
+}
+
+/// Return the hashes that tie the resources of a bundle to its main program: slot 3 (list of
+/// resources), slot 2 (requirements, none here) and slot 1 (`Info.plist`), or None without a list.
+/// iOS shows a launch storyboard only when the signature covers it.
+fn bundle_seal(program: &Path) -> io::Result<Option<Vec<u8>>> {
+    let Some(bundle) = program.parent() else {
+        return Ok(None);
+    };
+    let (list, info) = (
+        bundle.join("_CodeSignature/CodeResources"),
+        bundle.join("Info.plist"),
+    );
+    if !list.is_file() || !info.is_file() {
+        return Ok(None);
+    }
+    let value = Value::from_file(&info).map_err(io::Error::other)?;
+    let main = value
+        .as_dictionary()
+        .and_then(|dict| dict.get("CFBundleExecutable"))
+        .and_then(Value::as_string);
+    if main.is_none() || program.file_name().and_then(|name| name.to_str()) != main {
+        return Ok(None);
+    }
+    let info = match prepare_plist(&info)? {
+        Some(converted) => converted,
+        None => fs::read(info)?,
+    };
+    let mut slots = Sha256::digest(fs::read(list)?).to_vec();
+    slots.extend_from_slice(&[0; 32]);
+    slots.extend_from_slice(&Sha256::digest(info));
+    Ok(Some(slots))
 }
 
 fn wrong_cpu(found: &str, arch: TargetArch) -> io::Error {
@@ -620,7 +653,13 @@ fn signature_command(bytes: &mut Vec<u8>, image: &Image) -> io::Result<usize> {
     Ok(image.commands_end)
 }
 
-fn sign(bytes: &mut Vec<u8>, image: &Image, name: &str, arch: TargetArch) -> io::Result<()> {
+fn sign(
+    bytes: &mut Vec<u8>,
+    image: &Image,
+    name: &str,
+    seal: Option<&[u8]>,
+    arch: TargetArch,
+) -> io::Result<()> {
     const ALIGN: usize = 16;
     let link = image
         .linkedit
@@ -630,7 +669,7 @@ fn sign(bytes: &mut Vec<u8>, image: &Image, name: &str, arch: TargetArch) -> io:
         .len()
         .checked_next_multiple_of(ALIGN)
         .ok_or_else(|| invalid("code limit overflow"))?;
-    let mut blob = signature_header(image, name, limit, le32(bytes, 12)? == 2)?;
+    let mut blob = signature_header(image, name, seal, limit, le32(bytes, 12)? == 2)?;
     let size = (be32(&blob, 4)? as usize)
         .checked_next_multiple_of(ALIGN)
         .ok_or_else(|| invalid("signature size overflow"))?;
@@ -662,7 +701,13 @@ fn sign(bytes: &mut Vec<u8>, image: &Image, name: &str, arch: TargetArch) -> io:
     Ok(())
 }
 
-fn signature_header(image: &Image, name: &str, limit: usize, main: bool) -> io::Result<Vec<u8>> {
+fn signature_header(
+    image: &Image,
+    name: &str,
+    seal: Option<&[u8]>,
+    limit: usize,
+    main: bool,
+) -> io::Result<Vec<u8>> {
     // Single CodeDirectory slot, matching the runtime signer's v0x20400 layout.
     const SUPER_HEADER: usize = 20;
     const CD_HEADER: usize = 112;
@@ -670,7 +715,12 @@ fn signature_header(image: &Image, name: &str, limit: usize, main: bool) -> io::
     const CS_LINKER_SIGNED: u32 = 0x0002_0000;
     let code_limit = size32(limit)?;
     let slots = limit.div_ceil(HASH_PAGE_SIZE);
-    let hashes = plus(plus(CD_HEADER, name.len())?, 1)?;
+    // The hashes of the seal stand in front of those of the code.
+    let (special, flags) = match seal {
+        Some(seal) => (seal, CS_ADHOC),
+        None => (&[][..], CS_ADHOC | CS_LINKER_SIGNED),
+    };
+    let hashes = plus(plus(plus(CD_HEADER, name.len())?, 1)?, special.len())?;
     let length = plus(hashes, slots * 32)?;
     let total = plus(SUPER_HEADER, length)?;
     let header = [
@@ -682,10 +732,10 @@ fn signature_header(image: &Image, name: &str, limit: usize, main: bool) -> io::
         0xfade_0c02,
         size32(length)?,
         0x0002_0400,
-        CS_ADHOC | CS_LINKER_SIGNED,
+        flags,
         size32(hashes)?,
         size32(CD_HEADER)?,
-        0,
+        size32(special.len() / 32)?,
         size32(slots)?,
         code_limit,
     ];
@@ -704,6 +754,7 @@ fn signature_header(image: &Image, name: &str, limit: usize, main: bool) -> io::
     blob.resize(SUPER_HEADER + CD_HEADER, 0);
     blob.extend_from_slice(name.as_bytes());
     blob.push(0);
+    blob.extend_from_slice(special);
     Ok(blob)
 }
 

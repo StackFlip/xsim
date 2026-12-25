@@ -272,6 +272,44 @@ fn retags_ipa_and_refreshes_signed_and_unsigned_images_on_both_cpus() {
     }
 }
 
+/// The hashes in front of the code hashes, nearest slot first, and the flags of a signature.
+fn special_slots(program: &[u8]) -> (Vec<Vec<u8>>, u32) {
+    let cd = &program[le(program, SIGN + 8) as usize + 20..];
+    let hashes = be(cd, 16) as usize;
+    let slots = (1..=be(cd, 24) as usize)
+        .map(|slot| cd[hashes - slot * 32..hashes - slot * 32 + 32].to_vec())
+        .collect();
+    (slots, be(cd, 12))
+}
+
+#[test]
+fn conversion_keeps_the_seal_of_the_resources() {
+    let fixture = Fixture::new();
+    let app = fixture.app(&macho(X86, 2, true), "iPhoneOS");
+    fs::write(app.join("Helper"), macho(X86, 2, true)).unwrap();
+    let prepare = |app: &Path| prepare_install_app(app, TargetArch::X86_64, &fixture.0).unwrap();
+    {
+        let unsealed = prepare(&app);
+        let program = fs::read(unsealed.app_path().join("Sample")).unwrap();
+        assert_eq!(special_slots(&program), (Vec::new(), 0x20002));
+    }
+    let list = b"<plist><dict/></plist>";
+    fs::create_dir(app.join("_CodeSignature")).unwrap();
+    fs::write(app.join("_CodeSignature/CodeResources"), list).unwrap();
+    let sealed = prepare(&app);
+    let read = |name| fs::read(sealed.app_path().join(name)).unwrap();
+    let info = read("Info.plist");
+    assert_ne!(info, fs::read(app.join("Info.plist")).unwrap());
+    let expected = [
+        Sha256::digest(&info).to_vec(),
+        vec![0; 32],
+        Sha256::digest(list).to_vec(),
+    ];
+    // Only the linker's own signature may leave out the resources.
+    assert_eq!(special_slots(&read("Sample")), (expected.to_vec(), 2));
+    assert_eq!(special_slots(&read("Helper")), (Vec::new(), 0x20002));
+}
+
 #[test]
 fn xcarchive_stages_only_the_top_level_app_on_both_cpus() {
     for (arch, cpu) in [(TargetArch::Arm64, ARM), (TargetArch::X86_64, X86)] {
