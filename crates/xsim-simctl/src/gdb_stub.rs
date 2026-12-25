@@ -1116,17 +1116,27 @@ impl<'a> RspSession<'a> {
             self.resume_tid
         };
         let mut single = false;
+        let mut deliver = 0;
         for action in actions.split(';') {
             let (op, id) = action
                 .split_once(':')
                 .map_or((action, None), |(op, id)| (op, Some(id)));
-            if !matches!(op, "s" | "c") {
-                return Ok(String::new());
-            }
+            // `C1e` and `S1e` go on with a signal.
+            let (step, signal) = match op.split_at_checked(1) {
+                Some(("c" | "s", "")) => (op == "s", 0),
+                Some((letter @ ("C" | "S"), hex)) => (
+                    letter == "S",
+                    linux_signal(u8::from_str_radix(hex, 16).map_err(|e| e.to_string())?),
+                ),
+                _ => return Ok(String::new()),
+            };
             if single {
                 continue;
             }
-            single = op == "s";
+            single = step;
+            if signal != 0 {
+                deliver = signal;
+            }
             if let Some(id) = id {
                 selected = if id == "-1" {
                     None
@@ -1139,7 +1149,9 @@ impl<'a> RspSession<'a> {
         let Some(backend) = &mut self.backend else {
             return Ok(self.stop_reply());
         };
-        let req = json!({"op":"resume","tid":tid,"only":selected.is_some(),"single":single});
+        let req = json!({
+            "op":"resume","tid":tid,"only":selected.is_some(),"single":single,"deliver":deliver
+        });
         let mut reply: Option<Stop> = backend.call(&req)?;
         if reply.is_none() {
             let stream = stream.ok_or("missing debugger socket")?;
@@ -1189,7 +1201,7 @@ impl<'a> RspSession<'a> {
             "x0,0" => return Ok("OK".into()),
             "QStartNoAckMode" => self.state.no_ack_mode = true,
             "QThreadSuffixSupported" => {}
-            "vCont?" => return Ok("vCont;c;s".into()),
+            "vCont?" => return Ok("vCont;c;C;s;S".into()),
             "k" | "D" => self.close(cmd == "k")?,
             _ if cmd.starts_with("D;") => self.close(false)?,
             _ if cmd.starts_with("Hg") || cmd.starts_with("Hc") => {
@@ -1209,7 +1221,10 @@ impl<'a> RspSession<'a> {
                     .map(|data| encode_hex(&data));
             }
             _ if cmd.starts_with('M') => return self.write_memory(cmd.get(1..).unwrap_or("")),
-            _ if cmd.starts_with("vCont;") || matches!(cmd, "c" | "s") => {
+            _ if cmd.starts_with("vCont;")
+                || matches!(cmd, "c" | "s")
+                || cmd.starts_with(['C', 'S']) =>
+            {
                 return self.resume(cmd, stream);
             }
             _ => return Ok(String::new()),
@@ -1241,6 +1256,15 @@ fn gdb_signal(sig: u8) -> u8 {
         31 => 12,
         _ => sig,
     }
+}
+
+/// The Linux number of a signal that the debugger names, the reverse of [`gdb_signal`]. 0 if there is none.
+fn linux_signal(gdb: u8) -> u8 {
+    // Darwin has no SIGSTKFLT (16) and no SIGPWR (30), whose numbers mean something else to the debugger.
+    (1..32)
+        .filter(|sig| !matches!(sig, 16 | 30))
+        .find(|sig| gdb_signal(*sig) == gdb)
+        .unwrap_or(0)
 }
 
 fn wait_for_stop(backend: &mut PtraceBackend, stream: &mut TcpStream) -> Result<Stop, String> {
@@ -1369,6 +1393,16 @@ fn serve_rsp_stream(
         }
     }
     Ok(served)
+}
+
+#[cfg(test)]
+#[test]
+fn signals_translate_both_ways() {
+    for sig in (1..32).filter(|sig| !matches!(sig, 16 | 30)) {
+        assert_eq!(linux_signal(gdb_signal(sig)), sig);
+    }
+    assert_eq!(linux_signal(0), 0);
+    assert_eq!(linux_signal(0x91), 0);
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]

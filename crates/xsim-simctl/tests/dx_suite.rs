@@ -621,8 +621,11 @@ fn x86_register_schema_xml_threads_and_memory() {
     for invalid in ["G00", "P11=dead", "Hgff", "M100,2:00", "p18"] {
         assert!(target.handle_command(invalid).starts_with('E'));
     }
-    assert_eq!(target.handle_command("vCont?"), "vCont;c;s");
-    assert!(target.handle_command("vCont;s:1").starts_with("T05"));
+    assert_eq!(target.handle_command("vCont?"), "vCont;c;C;s;S");
+    for command in ["vCont;s:1", "vCont;C1e:1;c", "vCont;S1e:1;c", "C1e", "S1e"] {
+        assert!(target.handle_command(command).starts_with("T05"));
+    }
+    assert!(target.handle_command("vCont;Cxx:1").starts_with('E'));
     assert_eq!(target.handle_command("D"), "OK");
 }
 

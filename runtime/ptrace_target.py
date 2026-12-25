@@ -17,6 +17,7 @@ LIBC.ptrace.restype = c.c_long
 PEEKDATA, POKEDATA, CONT, SINGLESTEP = 2, 5, 7, 9
 GETREGS, SETREGS, ATTACH, DETACH = 12, 13, 16, 17
 SETOPTIONS, GETEVENTMSG, TRACECLONE, EVENT_CLONE = 0x4200, 0x4201, 8, 3
+GETSIGINFO, SETSIGINFO = 0x4202, 0x4203
 WALL = 0x40000000
 MAX_MEMORY = 16384
 MAX_COMMANDS = 1024 * 1024
@@ -196,6 +197,9 @@ class PtraceTarget:
         self.breakpoints: dict[int, bytes] = {}
         self.pending_stop: set[int] = set()
         self.newborn: set[int] = set()
+        # Signals with their siginfo: the last one that stopped each thread, and those each thread still has to get.
+        self.last_signal: dict[int, tuple[int, bytes]] = {}
+        self.undelivered: dict[int, list[tuple[int, bytes]]] = {}
         self.exit_code = 0
         self.term_signal = 0
 
@@ -322,6 +326,7 @@ class PtraceTarget:
         if not os.WIFSTOPPED(status):
             self.threads.discard(tid)
             self.pending_stop.discard(tid)
+            self.undelivered.pop(tid, None)
             if tid == self.pid:
                 self.term_signal = os.WTERMSIG(status) if os.WIFSIGNALED(status) else 0
                 self.exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 0
@@ -344,6 +349,15 @@ class PtraceTarget:
         if sig == signal.SIGSTOP and tid in self.pending_stop:
             self.pending_stop.remove(tid)
             return tid, 0
+        info = c.create_string_buffer(128)
+        with suppress(ProcessLookupError):  # Killed meanwhile.
+            trace(GETSIGINFO, tid, data=c.addressof(info))
+        # The server of the guest interrupts a thread with a real-time signal and waits for its answer. No program for
+        # iOS knows these, so the thread gets them when it goes on.
+        if sig >= signal.SIGRTMIN:
+            self.undelivered.setdefault(tid, []).append((sig, info.raw))
+            return tid, 0
+        self.last_signal[tid] = sig, info.raw
         if sig == signal.SIGTRAP and not stepping and self.breakpoints:
             regs = self.registers(tid)
             if regs[16] - 1 in self.breakpoints:
@@ -351,14 +365,26 @@ class PtraceTarget:
                 self.set_registers(tid, regs)
         return tid, sig
 
+    def stop(self, tid: int):
+        # One that is still on its way is enough. Another one could arrive when nobody expects it.
+        if tid not in self.pending_stop and LIBC.tgkill(self.pid, tid, signal.SIGSTOP) == 0:
+            self.pending_stop.add(tid)
+
     def halt(self):
         for tid in self.running.copy():
-            if LIBC.tgkill(self.pid, tid, signal.SIGSTOP) == 0:
-                self.pending_stop.add(tid)
+            self.stop(tid)
             self.wait(tid)
 
     def run(self, tid: int, op: int):
-        trace(op, tid)
+        sig, waiting = 0, self.undelivered.get(tid)
+        if op != SINGLESTEP and waiting:  # A step would end in the handler.
+            sig, info = waiting.pop(0)
+            # Linux makes up a siginfo unless the current one is for this signal.
+            buffer = c.create_string_buffer(info, 128)
+            trace(SETSIGINFO, tid, data=c.addressof(buffer))
+            if waiting:
+                self.stop(tid)  # Linux takes one signal at a time. The next one goes on from this stop.
+        trace(op, tid, data=sig)
         self.running.add(tid)
 
     def step(self, tid: int) -> tuple[int, int] | None:
@@ -377,9 +403,14 @@ class PtraceTarget:
                 self.memory(pc, 1, b"\xcc")
         return None
 
-    def resume(self, tid: int, single: bool, only: bool) -> dict | None:
+    def resume(self, tid: int, single: bool, only: bool, deliver: int = 0) -> dict | None:
         if tid not in self.threads:
             raise LookupError("unknown thread")
+        if deliver:
+            sig, info = self.last_signal.get(tid, (0, b""))
+            if sig != deliver:
+                info = struct.pack("<3i", deliver, 0, 0)  # As kill() sends it.
+            self.undelivered.setdefault(tid, []).insert(0, (deliver, info))
         if single:
             return self.stopped(self.step(tid))
         selected = {tid} if only else self.threads.copy()
@@ -421,9 +452,15 @@ class PtraceTarget:
             if kill:
                 os.kill(self.pid, signal.SIGKILL)
             for tid in self.threads.copy():
-                with suppress(ProcessLookupError):
-                    trace(DETACH, tid)
-                self.threads.discard(tid)
+                # A stop that was sent but not taken would stop the program for good, and a detach takes one signal.
+                while not kill and (tid in self.pending_stop or len(self.undelivered.get(tid, ())) > 1):
+                    self.run(tid, CONT)
+                    self.wait(tid)
+                if tid in self.threads:
+                    with suppress(ProcessLookupError):
+                        self.run(tid, DETACH)
+                    self.running.discard(tid)
+                    self.threads.discard(tid)
 
     def request(self, req: dict):
         match req["op"]:
@@ -442,7 +479,7 @@ class PtraceTarget:
             case "remove_bp":
                 self.remove_bp(req["addr"])
             case "resume":
-                return self.resume(req["tid"], req["single"], req["only"])
+                return self.resume(req["tid"], req["single"], req["only"], req.get("deliver", 0))
             case "poll":
                 return self.poll()
             case "interrupt":

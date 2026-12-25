@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Real ptrace tests with a child owned exclusively by the test process."""
 
+import ctypes
 import json
 import os
 import platform
+import select
 import signal
 import struct
 import subprocess
@@ -30,6 +32,23 @@ print(pc, c.addressof(data), c.addressof(c.c_char.from_buffer(image)), flush=Tru
 for line in sys.stdin:
     c.CFUNCTYPE(None)(pc)()
     print(data.value.decode(), flush=True)
+"""
+
+
+# Prints the number, the code and the value of each signal.
+SIGNALS = """
+import ctypes as c, signal, time
+class Action(c.Structure):
+    _fields_ = [('handler', c.c_void_p), ('mask', c.c_ulong * 16), ('flags', c.c_int), ('restorer', c.c_void_p)]
+def heard(number, info, _):
+    print(number, c.cast(info, c.POINTER(c.c_int))[2], c.cast(info, c.POINTER(c.c_int))[6], flush=True)
+callback = c.CFUNCTYPE(None, c.c_int, c.c_void_p, c.c_void_p)(heard)
+for number in (signal.SIGUSR1, *range(signal.SIGRTMIN, signal.SIGRTMIN + 3)):
+    action = Action(c.cast(callback, c.c_void_p).value, (c.c_ulong * 16)(), 4)
+    assert c.CDLL(None).sigaction(number, c.byref(action), None) == 0
+print('ready', flush=True)
+while True:
+    time.sleep(0.01)
 """
 
 
@@ -120,6 +139,58 @@ class DebuggerTest(unittest.TestCase):
             finally:
                 target.detach()
                 child.kill()
+
+    def test_signals_reach_the_program(self):
+        with subprocess.Popen([sys.executable, "-c", SIGNALS], bufsize=0, stdout=subprocess.PIPE) as child:
+            assert child.stdout
+            self.assertEqual(child.stdout.readline(), b"ready\n")
+            try:
+                target = PtraceTarget(child.pid)
+                try:
+                    target.attach()
+                    # Darling's own signals pass without a stop, also while a step or a halt holds the thread.
+                    self.assertIsNone(target.resume(child.pid, False, False))
+                    self.queue(child.pid, signal.SIGRTMIN, 41)
+                    self.assertEqual(self.heard(child, target), f"{signal.SIGRTMIN} -1 41")
+                    target.halt()
+                    self.queue(child.pid, signal.SIGRTMIN + 1, 42)
+                    self.queue(child.pid, signal.SIGRTMIN + 2, 43)
+                    stop = target.resume(child.pid, True, True)
+                    self.assertEqual(stop and stop["signal"], signal.SIGTRAP)
+                    self.assertIsNone(target.resume(child.pid, False, False))
+                    heard = {self.heard(child, target), self.heard(child, target)}
+                    self.assertEqual(heard, {f"{signal.SIGRTMIN + 1} -1 42", f"{signal.SIGRTMIN + 2} -1 43"})
+                    # Another signal stops the program, and the debugger decides whether it arrives.
+                    for deliver, value in ((0, 44), (signal.SIGUSR1, 45)):
+                        self.queue(child.pid, signal.SIGUSR1, value)
+                        stop = None
+                        while stop is None:
+                            stop = target.poll()
+                        self.assertEqual((stop["tid"], stop["signal"]), (child.pid, signal.SIGUSR1))
+                        self.assertIsNone(target.resume(child.pid, False, False, deliver))
+                    self.assertEqual(self.heard(child, target), f"{signal.SIGUSR1.value} -1 45")
+                    # A signal that arrived while the program was stopped is not lost with the debugger.
+                    target.halt()
+                    self.queue(child.pid, signal.SIGRTMIN, 46)
+                    target.resume(child.pid, True, True)
+                finally:
+                    target.detach()
+                self.assertEqual(child.stdout.readline().decode().strip(), f"{signal.SIGRTMIN} -1 46")
+                self.assertNotIn(Path(f"/proc/{child.pid}/stat").read_text().rsplit(") ", 1)[1][0], "Tt")
+            finally:
+                child.kill()
+
+    def queue(self, pid: int, number: int, value: int):
+        self.assertEqual(ctypes.CDLL(None).sigqueue(pid, number, ctypes.c_void_p(value)), 0)
+
+    def heard(self, child: subprocess.Popen, target: PtraceTarget) -> str:
+        """Continue the program until it prints a line."""
+        assert child.stdout
+        deadline = time.monotonic() + 3
+        while not select.select([child.stdout], [], [], 0.001)[0]:
+            self.assertIsNone(target.poll())
+            self.assertLess(time.monotonic(), deadline)
+        return child.stdout.readline().decode().strip()
 
     def test_embedded_protocol_fails_closed(self):
         source = Path(__file__).with_name("ptrace_target.py").read_text()

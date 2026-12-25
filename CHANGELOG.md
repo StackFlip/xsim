@@ -69,6 +69,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - Apps that watch a file or folder no longer miss a change that happens while they handle the previous one, and they notice `touch`.
 - One simulator uses about 40 of Linux's file watch instances (`inotify`) instead of more than 400, so several can run with the default limit of 128 and other programs keep theirs.
 - An app that crashes ends at once. Before, the crash handler of the computer could hold it for seconds.
+- An app with a debugger attached goes to the background and comes back. Before, the debugger stopped at an unknown signal and the app could hang. "Continue with signal" in LLDB and `gdb` now delivers the signal.
 - `clonefile` works on Linux file systems that cannot share data between files, such as `ext4`: it copies the file. Before, it failed.
 - `getifaddrs` lists the IPv6 addresses of the network interfaces too.
 - Dispatch sources count signals correctly, and several sources can watch the same signal. Before, two signals in a row could count as three, and a second source got nothing.
