@@ -234,6 +234,10 @@ fn appctl_source_uses_verified_spis_and_drops_liverpool() {
         assert!(src.contains(needle), "missing `{needle}`");
     }
     assert!(!src.contains("kTCCServiceLiverpool"));
+    // An installed app must not go on running its old version.
+    let install = src.split("static int cmd_install(").nth(1).unwrap();
+    let install = install.split("static int cmd_uninstall(").next().unwrap();
+    assert!(install.contains("if (ok) {\n        end_old_version(bid);"));
     for token in SIZE_TOKENS {
         assert!(src.contains(&format!("\"{token}\"")), "missing `{token}`");
     }

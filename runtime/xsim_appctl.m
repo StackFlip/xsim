@@ -153,6 +153,20 @@ static int64_t install_wait_secs(void) {
     return v;
 }
 
+static int cmd_terminate(const char *bundle_id);
+static int query_fbs_pid(id sysSvc, NSString *bid);
+
+// iOS ends the old version of an app when a new one is installed. That is the work of the install coordinator, and
+// cmd_install() uses the installer below it. Without this, the next launch shows the old version again.
+static void end_old_version(NSString *bid) {
+    load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices");
+    Class sysCls = objc_getClass("FBSSystemService");
+    id sysSvc = sysCls ? ((id(*)(Class, SEL))objc_msgSend)(sysCls, sel_registerName("sharedService")) : nil;
+    if (query_fbs_pid(sysSvc, bid) > 0) {
+        (void)cmd_terminate([bid UTF8String]);
+    }
+}
+
 static int cmd_install(const char *app_path, const char *bundle_id, BOOL allow_register_fallback) {
     if (!load_fw("/System/Library/Frameworks/CoreServices.framework/CoreServices")) {
         return 2;
@@ -216,6 +230,7 @@ static int cmd_install(const char *app_path, const char *bundle_id, BOOL allow_r
     }
 
     if (ok) {
+        end_old_version(bid);
         for (int i = 0; i < 20; ++i) {
             if (check_proxy_installed(bid)) {
                 return 0;
@@ -369,8 +384,6 @@ static int cmd_container(const char *bundle_id, const char *kind) {
     printf("%s\n", [pathStr UTF8String]);
     return 0;
 }
-
-static int cmd_terminate(const char *bundle_id);
 
 static BOOL is_fbs_not_found(NSError *error) {
     const int maxErrorDepth = 8;
