@@ -170,8 +170,9 @@ def record_memory_kills(events: str, seen: int, limit_bytes: int | None, log: Pa
     kills = int(counters.get("oom_kill", "0"))
     if kills <= seen:
         return seen
-    # The kernel also stops programs in here when the whole computer runs out. `oom` counts only our own limit.
-    cause = "limit" if int(counters.get("oom", "0")) else "host"
+    # The kernel also stops programs in here when the whole computer runs out. Only our own limit raises `max`.
+    # `oom` counts it too, but it can still be 0 after several programs were stopped.
+    cause = "limit" if int(counters.get("max", "0")) or int(counters.get("oom", "0")) else "host"
     limit_mib = (limit_bytes or 0) >> 20
     with log.open("a") as out:
         out.write(f"XSIM_MEMORY_KILL programs={kills} limit_mib={limit_mib} cause={cause} at={time.time():.3f}\n")

@@ -1582,6 +1582,10 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertEqual(readiness.record_memory_kills("oom 0\noom_kill 1\n", 0, None, log), 1)
             self.assertIn("programs=1 limit_mib=0 cause=host ", log.read_text())
             log.unlink()
+            # Seen with a limit of 2 GiB: five programs were stopped before `oom` rose.
+            self.assertEqual(readiness.record_memory_kills("max 7\noom 0\noom_kill 5\n", 0, 2048 << 20, log), 5)
+            self.assertIn("programs=5 limit_mib=2048 cause=limit ", log.read_text())
+            log.unlink()
             for text in ("", "oom_kill\n", "low 0\n"):
                 self.assertEqual(readiness.record_memory_kills(text, 0, None, log), 0)
             readiness.watch_memory_kills(log, None, Path(tmp) / "missing")

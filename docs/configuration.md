@@ -69,6 +69,10 @@ adaptive limits. Explicit CPU and memory overrides apply last.
 | `lavapipe-1x` | 1 | 6 GiB | 2 GiB | 8 |
 | `lavapipe-2x` | 2 | 6 GiB | 2560 MiB (2.5 GiB) | 8 |
 
+With `lavapipe-2x`, use a device whose own scale is 2, such as the iPhone 11
+or the iPhone SE (3rd generation). iOS does not know the screen of the other
+iPhones at scale 1 or 2 and shows a red bar in place of the status bar.
+
 A cold start that opens Home, Settings and a web page needs more than 4 GiB.
 Measured with `lavapipe-2x`:
 
