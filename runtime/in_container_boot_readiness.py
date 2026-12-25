@@ -819,6 +819,15 @@ def _run_deferred(
         return 124
 
 
+def run_together(run: Callable[[list[str]], int], groups: dict[str, list[str]]) -> dict[str, int]:
+    """Run the command of each group at the same time and return the exit codes once all of them have ended.
+
+    The groups after Home don't depend on each other, and each one mostly waits for its own `launchctl`.
+    """
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(groups))) as pool:
+        return dict(zip(groups, pool.map(run, groups.values()), strict=True))
+
+
 HostService = tuple[str, str, str, list[str], list[str]]
 
 

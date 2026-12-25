@@ -1457,6 +1457,16 @@ class RuntimeUnitTests(unittest.TestCase):
             initial = {"requested": True, "rc": 0, "errno": 0, "pid1_merge_any": True}
             counts = {"guest_procs_readable": 3, "guest_procs_merge_any": 2}
 
+            # The three groups after Home run at the same time: each waits until all have started.
+            together = threading.Barrier(3, timeout=10)
+
+            def run_darling(*args: str, **_options: object) -> subprocess.CompletedProcess:
+                if args[-1] != "shutdown" and "register-parent" not in args[4]:
+                    together.wait()
+                if "/session/deferred-config/jobs" in args:
+                    raise subprocess.TimeoutExpired("job", 3)
+                return ok
+
             def sample_ksm() -> dict[str, int]:
                 payload = json.loads((root / "boot-phases.json").read_text())
                 self.assertEqual(payload["guest_ksm"], initial)
@@ -1481,9 +1491,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 mock.patch.object(boot, "_install_stop_handlers") as handlers,
                 mock.patch.object(boot, "_sync_dserver_log") as sync,
                 mock.patch.object(boot, "_sample_shm_ratios", return_value=(1, 1, 32)),
-                mock.patch.object(
-                    boot, "run_darling", side_effect=[ok, ok, ok, subprocess.TimeoutExpired("job", 3), ok]
-                ) as run,
+                mock.patch.object(boot, "run_darling", side_effect=run_darling) as run,
                 mock.patch.dict(os.environ, {"XSIM_DEFERRED_TIMEOUT_SECS": "3"}),
                 mock.patch("sys.stderr", new_callable=StringIO) as err,
                 mock.patch("sys.stdout", new_callable=StringIO),
@@ -1493,14 +1501,22 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertEqual(boot.main([]), 0)
                 self.assertEqual(wait.call_count, 3)
                 self.assertEqual(run.call_count, 5)
-                self.assertIn("/session/config/first-frame/jobs", run.call_args_list[1].args)
-                self.assertNotIn("--angel", run.call_args_list[1].args)
-                angels = run.call_args_list[2].args
+                late = {
+                    group: call
+                    for call in run.call_args_list[1:4]
+                    for group in call.args
+                    if str(group).endswith("/jobs")
+                }
+                self.assertEqual(
+                    set(late),
+                    {f"/session/{group}/jobs" for group in ("config/first-frame", "config/angels", "deferred-config")},
+                )
+                self.assertNotIn("--angel", late["/session/config/first-frame/jobs"].args)
+                angels = late["/session/config/angels/jobs"].args
                 start = angels.index("bootstrap")
                 self.assertEqual(
                     angels[start : start + 4], ("bootstrap", "--angel", "system", "/session/config/angels/jobs")
                 )
-                self.assertIn("/session/deferred-config/jobs", run.call_args_list[3].args)
                 self.assertIn("register-parent", run.call_args_list[0].args[4])
                 self.assertNotIn("/session/ui-config/jobs", run.call_args_list[0].args)
                 self.assertEqual(run.call_args_list[1].kwargs["timeout"], 3)
@@ -1524,7 +1540,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 "total_in_container_launch_ms",
             ):
                 self.assertIn(key, phases)
-            self.assertEqual(phases["deferred_rc"], 124)
+            self.assertEqual((phases["chronod_rc"], phases["angels_rc"], phases["deferred_rc"]), (0, 0, 124))
             self.assertGreaterEqual(phases["deferred_jobs_ms"], 0)
             self.assertGreaterEqual(phases["deferred_done_ms"], phases["home_ready_ms"])
 

@@ -1422,18 +1422,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if stores:
                         phases.update(stores)
                         write_boot_phases()
-                if staged.get("first_frame_job"):
-                    phases["chronod_rc"] = _run_deferred(prefix, bootstrap_args("config/first-frame", "chronod"))
-                    write_boot_phases()
-                if staged.get("angels"):
-                    phases["angels_rc"] = _run_deferred(prefix, bootstrap_args("config/angels", "angels", "--angel"))
-                    write_boot_phases()
                 if guest_ksm is not None:
                     guest_ksm.update(_readiness.sample_guest_ksm_inheritance())
                     write_boot_phases()
+                groups = {}
+                if staged.get("first_frame_job"):
+                    groups["chronod"] = bootstrap_args("config/first-frame", "chronod")
+                if staged.get("angels"):
+                    groups["angels"] = bootstrap_args("config/angels", "angels", "--angel")
                 if staged["deferred_jobs"]:
+                    groups["deferred"] = bootstrap_args("deferred-config", "deferred")
+                if groups:
                     t_def = time.monotonic()
-                    phases["deferred_rc"] = _run_deferred(prefix, bootstrap_args("deferred-config", "deferred"))
+                    results = _readiness.run_together(lambda args: _run_deferred(prefix, args), groups)
+                    phases.update({f"{name}_rc": rc for name, rc in results.items()})
                     phases["deferred_jobs_ms"] = elapsed(t_def)
                     phases["deferred_done_ms"] = elapsed()
                     write_boot_phases()
