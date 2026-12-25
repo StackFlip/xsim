@@ -7,9 +7,12 @@ use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::Duration;
 
+use signal_hook::consts::SIGINT;
 use xsim_runtime::guest_abi::AbiGuestArch;
 use xsim_runtime::{ContainerEngine, DiscoveredRuntime, SpawnEnv};
 
@@ -270,6 +273,7 @@ impl AppLogs {
 
     /// Copies the output of the app to this process until the app exits.
     fn follow(&self, record: &SessionRecord, pid: &str, started: &str) -> Result<(), String> {
+        end_on_interrupt()?;
         let engine = ContainerEngine::parse_name(&record.engine).map_err(|e| e.to_string())?;
         let mut watcher = Command::new(engine.as_str())
             .args(["exec", "-i", &record.container_name])
@@ -322,6 +326,15 @@ impl AppLogs {
             thread::sleep(CONSOLE_POLL);
         }
     }
+}
+
+/// Let the interrupt signal end this program. A script starts its background jobs with that signal ignored, and
+/// then ends them with `kill -INT`.
+pub(crate) fn end_on_interrupt() -> Result<(), String> {
+    let always = Arc::new(AtomicBool::new(true));
+    signal_hook::flag::register_conditional_default(SIGINT, always)
+        .map(drop)
+        .map_err(|e| format!("cannot watch for Ctrl-C: {e}"))
 }
 
 /// Waits for the app with the guest PID `$1`. Ends the app when standard input closes, because then
@@ -385,6 +398,9 @@ fn publish_log(log: &Path, target: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::process::ExitStatusExt as _;
+
     use super::*;
 
     fn parse(args: &[&str]) -> Result<SimctlCommand, SimctlParseError> {
@@ -395,6 +411,41 @@ mod tests {
         let dir = PathBuf::from(format!("/tmp/xsim-launch-{tag}-{}", now_nanos()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    #[ignore = "runs as the child of the next test"]
+    fn background_job_of_a_script() {
+        end_on_interrupt().unwrap();
+        println!("ready");
+        thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn an_interrupt_ends_a_background_job_of_a_script() {
+        let mut job = Command::new("sh")
+            .args(["-c", r#"trap "" INT; exec "$0" "$@""#])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch::tests::background_job_of_a_script",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(job.stdout.take().unwrap()).lines();
+        assert!(
+            lines
+                .map_while(Result::ok)
+                .any(|line| line.ends_with("ready"))
+        );
+        let kill = Command::new("kill")
+            .args(["-INT", &job.id().to_string()])
+            .status();
+        assert!(kill.unwrap().success());
+        assert_eq!(job.wait().unwrap().signal(), Some(SIGINT));
     }
 
     #[test]

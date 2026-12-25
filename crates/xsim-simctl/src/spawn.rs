@@ -17,7 +17,7 @@ use xsim_runtime::{
 use crate::EXIT_UNSUPPORTED;
 use crate::dev_ops::nonce_tag;
 use crate::execute::{SimctlContext, SimctlOutcome, find_device_runtime, resolve_booted_session};
-use crate::launch::{AppLogs, create_log, refuse_arch};
+use crate::launch::{AppLogs, create_log, end_on_interrupt, refuse_arch};
 use crate::session::{
     BOOTSTRAP_LAUNCH_TIMEOUT_ENV, extract_simctl_child_env, merge_launcher_diag,
     record_spawn_fault_if_any, spawn_in_device_with_env,
@@ -337,6 +337,7 @@ struct Run {
 }
 
 fn follow_with_own_input(command: &mut Command, logs: &SpawnLogs) -> Result<Run, String> {
+    end_on_interrupt()?;
     let own_input = io::stdin()
         .as_fd()
         .try_clone_to_owned()
