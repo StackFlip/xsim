@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1785,9 +1786,10 @@ fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) ->
         Err(outcome) => return outcome.with_warnings(&warnings),
     };
     let layout = device_layout(&ctx.paths, &record.udid);
-    if let Err(err) =
-        wait_for_bootstatus_ready(&record, &layout.session_dir, start, timeout, &mut warnings)
-    {
+    let ready =
+        wait_for_bootstatus_ready(&record, &layout.session_dir, start, timeout, &mut warnings);
+    warnings.extend(crate::memory_kills::take_warning(&layout));
+    if let Err(err) = ready {
         let err = if watch.is_some() {
             rollback_boot(ctx, &record, err)
         } else {
@@ -2342,7 +2344,13 @@ pub(crate) fn resolve_booted_session(
     let (dev, maybe_rec, sess_state, runtimes) =
         resolve_device_and_session(ctx, selector).map_err(|(c, m)| SimctlOutcome::err(c, m))?;
     match (sess_state, maybe_rec) {
-        (SessionState::Booted, Some(rec)) => Ok((dev, rec, runtimes)),
+        (SessionState::Booted, Some(rec)) => {
+            let layout = device_layout(&ctx.paths, &dev.udid);
+            if let Some(warning) = crate::memory_kills::take_warning(&layout) {
+                drop(std::io::stderr().write_all(warning.as_bytes()));
+            }
+            Ok((dev, rec, runtimes))
+        }
         (SessionState::Standby, _) => Err(SimctlOutcome::err(
             EXIT_INVALID_STATE,
             format!(

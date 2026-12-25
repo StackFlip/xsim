@@ -24,11 +24,13 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - `simctl rename <device> <name>` renames a simulator, also while it is running, and `simctl appinfo <device> <bundle id>` shows the details of one installed app.
 - `simctl spawn` now streams output live with no timeout, stops the guest process on interrupt, and accepts simulator executables located on the host filesystem.
 - Accessibility snapshots now surface system alerts and permission prompts, and list Home Screen icons and search fields as interactive controls.
+- `xsim` warns when Linux stopped programs of a simulator for lack of memory, and `xsim compat audit --strict` fails.
 - `xsim doctor` now reports outdated runtimes, missing or stale shared library caches, and exhausted host file watches.
 
 ### Changed
 
 - Fresh simulators reach the Home screen faster.
+- The CI profiles `lavapipe-1x` and `lavapipe-2x` may use up to 6 GiB of memory instead of 4 GiB, because Settings and Safari together reached the old limit. Set `XSIM_CONTAINER_MEMORY_MB=4096` to keep the old one.
 - Downloads in apps are many times faster on a fast connection.
 - Runtime preparation now builds a shared library cache. Preparation takes longer and needs about 33 GiB of free space to include the cache; with less space, preparation skips the cache and says so.
 - The first accessibility snapshot after a boot now takes several seconds because iOS loads accessibility support on demand rather than at boot. Subsequent snapshots remain fast.

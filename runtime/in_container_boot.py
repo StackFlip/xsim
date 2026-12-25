@@ -63,14 +63,7 @@ is_valid_tz_name = _readiness.is_valid_tz_name
 resolve_host_tz = _readiness.resolve_host_tz
 stage_timezone = _readiness.stage_timezone
 _ensure_owned_uid_gid = _readiness._ensure_owned_uid_gid
-
-
-def read_cgroup_memory_limit_bytes() -> int | None:
-    with contextlib.suppress(OSError):
-        raw = Path("/sys/fs/cgroup/memory.max").read_text().strip()
-        if raw.isdigit():
-            return int(raw)
-    return None
+read_cgroup_memory_limit_bytes = _readiness.read_cgroup_memory_limit_bytes
 
 
 def darwin_path(container_path: str) -> str:
@@ -1426,6 +1419,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             staging.replace(phases_file)
 
         write_boot_phases()
+        _readiness.start_memory_watch(logs_dir, memory_limit_bytes)
 
         print("XSIM_BOOT_DISPATCHED", json.dumps(phases), flush=True)
         _sync_dserver_log(prefix, session_dir)

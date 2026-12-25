@@ -1019,12 +1019,12 @@ impl<'a> CiProfile<'a> {
             None | Some("default") => None,
             Some("lavapipe-1x") => Some(LavapipePreset {
                 scale: 1,
-                memory: 4 * GIB,
+                memory: 6 * GIB,
                 reservation: 2 * GIB,
             }),
             Some("lavapipe-2x") => Some(LavapipePreset {
                 scale: 2,
-                memory: 4 * GIB,
+                memory: 6 * GIB,
                 reservation: 2560 * MIB,
             }),
             Some(raw) => {
@@ -3015,8 +3015,8 @@ mod tests {
                 Some(12),
             );
             for (name, scale, limit, reservation) in [
-                ("lavapipe-1x", 1, 4 * GIB, 2 * GIB),
-                ("lavapipe-2x", 2, 4 * GIB, 2560 * MIB),
+                ("lavapipe-1x", 1, 6 * GIB, 2 * GIB),
+                ("lavapipe-2x", 2, 6 * GIB, 2560 * MIB),
             ] {
                 let mut env = BTreeMap::from([("XSIM_CI_PROFILE".into(), name.into())]);
                 let opts = base.clone().with_ci_profile(&env).unwrap();

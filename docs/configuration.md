@@ -66,29 +66,31 @@ adaptive limits. Explicit CPU and memory overrides apply last.
 
 | Profile | Display scale | Memory limit | Reservation | Maximum vCPUs |
 | --- | --- | ---: | ---: | ---: |
-| `lavapipe-1x` | 1 | 4 GiB | 2 GiB | 8 |
-| `lavapipe-2x` | 2 | 4 GiB | 2560 MiB (2.5 GiB) | 8 |
+| `lavapipe-1x` | 1 | 6 GiB | 2 GiB | 8 |
+| `lavapipe-2x` | 2 | 6 GiB | 2560 MiB (2.5 GiB) | 8 |
 
-Wave 11 raised the `lavapipe-1x` cap from 3 GiB to 4 GiB (`4 * GIB`,
-keeping the 2 GiB reservation and 8 vCPU maximum) after Gate G1 recorded
-`memory.peak = 3,221,241,856` bytes and `oom_kill = 2` on a cold,
-untemplated 1x boot. Check `cgroup_memory_limit_bytes` in the
-[benchmark](../runtime/bench_lavapipe_ci.py) for the effective limit on any
-build (`XSIM_CONTAINER_MEMORY_MB=4096` also raises earlier 3 GiB builds
-with a recalculated 3 GiB reservation).
+A cold start that opens Home, Settings and a web page needs more than 4 GiB.
+Measured with `lavapipe-2x`:
 
-Without an explicit memory override, the full 4 GiB `lavapipe-1x` cap
-requires host `MemTotal >= 7 GiB`. Smaller hosts clamp the limit to
-`max(2 GiB, RAM/2)`. Check `oom_kill` in the container cgroup's
-`memory.events` alongside `memory.peak`. The benchmark exits nonzero if
-either profile reports `cgroup_memory_events.oom_kill > 0`.
+| Memory limit | Time to Home | Peak | Time all programs waited for memory |
+| ---: | ---: | ---: | ---: |
+| 4 GiB | 60 s | 4 GiB (at the limit) | 2.39 s |
+| 5 GiB | 49 s | 5 GiB (at the limit) | 0.35 s |
+| 6 GiB | 45 s | 4.3 GiB | none |
 
-On a cold `lavapipe-1x` device, Settings plus Safari passed at 4 GiB with
-`oom_kill=0`. The working-set floor was about 3590 MiB, leaving 506 MiB
-of headroom. Cold WebKit launches can briefly raise memory pressure
-(`full` PSI and `sock_throttled`). Warm or templated devices used about
-1492 MiB, leaving 2604 MiB of headroom. For cold multi-app WebKit suites,
-set `XSIM_CONTAINER_MEMORY_MB=5120` or higher for extra headroom.
+At 4 GiB, Linux stopped three programs in another run of the same steps.
+A warm start needs about 1.5 GiB. To run many warm devices on one computer,
+set `XSIM_CONTAINER_MEMORY_MB=4096`: admission counts the whole limit of each
+device that uses a CI profile.
+
+Without an explicit memory override, the full limit requires host
+`MemTotal >= 11 GiB`. Hosts with 7 to 11 GiB keep 4 GiB, and smaller hosts
+get `max(2 GiB, RAM/2)`.
+
+When Linux stops programs of a simulator for lack of memory, the next `xsim`
+command for that device prints a warning, `logs/memory.log` in the device's
+session directory gets an `XSIM_MEMORY_KILL` line, and
+`xsim compat audit --strict` fails.
 
 For `default`, hosts with at least 15, 11 or 7 GiB of usable RAM get a cap and
 reservation of 8/6, 6/4 or 4/3 GiB respectively. Runtimes without a dyld shared

@@ -156,6 +156,57 @@ def server_ended(server: int | None) -> bool:
     return server is not None and bool(select.select([server], [], [], 0)[0])
 
 
+def read_cgroup_memory_limit_bytes() -> int | None:
+    with contextlib.suppress(OSError):
+        raw = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        if raw.isdigit():
+            return int(raw)
+    return None
+
+
+def record_memory_kills(events: str, seen: int, limit_bytes: int | None, log: Path) -> int:
+    """Log it when the kernel's kill count in `events` (memory.events) rose above `seen`. Return the new count."""
+    counters = dict(line.split(None, 1) for line in events.splitlines() if len(line.split()) == 2)
+    kills = int(counters.get("oom_kill", "0"))
+    if kills <= seen:
+        return seen
+    # The kernel also stops programs in here when the whole computer runs out. `oom` counts only our own limit.
+    cause = "limit" if int(counters.get("oom", "0")) else "host"
+    limit_mib = (limit_bytes or 0) >> 20
+    with log.open("a") as out:
+        out.write(f"XSIM_MEMORY_KILL programs={kills} limit_mib={limit_mib} cause={cause} at={time.time():.3f}\n")
+    return kills
+
+
+def watch_memory_kills(
+    log: Path,
+    limit_bytes: int | None,
+    events: Path = Path("/sys/fs/cgroup/memory.events"),
+    changed: Callable[[int], bool] | None = None,
+) -> None:
+    """Record the programs that the kernel stops for lack of memory, until `changed` returns False."""
+
+    def kernel_change(fd: int) -> bool:
+        time.sleep(1)  # at the limit, the other counters in this file change all the time
+        poller = select.poll()
+        poller.register(fd, select.POLLPRI)
+        poller.poll()
+        return True
+
+    seen = 0
+    with contextlib.suppress(OSError, ValueError), events.open("rb", buffering=0) as source:
+        while True:
+            source.seek(0)
+            seen = record_memory_kills(source.read(4096).decode(), seen, limit_bytes, log)
+            if not (changed or kernel_change)(source.fileno()):
+                return
+
+
+def start_memory_watch(logs_dir: Path, limit_bytes: int | None) -> None:
+    log = logs_dir / "memory.log"
+    threading.Thread(target=watch_memory_kills, args=(log, limit_bytes), daemon=True).start()
+
+
 @contextlib.contextmanager
 def _install_stop_handlers(server: int | None = None):
     """Yield a wait function that returns True once a stop signal arrived or the server behind `server` ended."""

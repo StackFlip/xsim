@@ -280,6 +280,7 @@ fn ingest_log_line(process_name: &str, line: &str, acc: &mut AuditAccumulator) {
         || line.contains("abort_with_payload")
         || line.contains("XSIM_REGION_BACKING_FAIL")
         || is_springboard_crash(line)
+        || line.contains("XSIM_MEMORY_KILL")
         || line.contains("XSIM_DSERVER_FATAL")
         || line.contains("XSIM_DSERVER_TERMINATE")
         || line.contains("BAD SEND STATUS: -111")
@@ -553,6 +554,16 @@ mod tests {
                 Some("fatal_runtime_fault")
             );
         }
+    }
+
+    #[test]
+    fn programs_stopped_for_lack_of_memory_block_release() {
+        let line = "XSIM_MEMORY_KILL programs=3 limit_mib=4096 cause=limit at=1766664000.000";
+        let mut acc = AuditAccumulator::new();
+        ingest_log_text("memory", line, &mut acc);
+        let report = acc.finish();
+        assert!(!report.passed);
+        assert_eq!(report.fatal_faults, [format!("memory: {line}")]);
     }
 
     #[test]

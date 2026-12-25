@@ -1534,6 +1534,48 @@ class RuntimeUnitTests(unittest.TestCase):
                 os.close(pidfd)
         self.assertFalse(readiness.server_ended(None))
 
+    def test_programs_stopped_for_lack_of_memory_are_logged_once(self) -> None:
+        readiness = in_container_boot_readiness
+        with tempfile.TemporaryDirectory() as tmp:
+            events, log = Path(tmp) / "memory.events", Path(tmp) / "memory.log"
+            events.write_text("low 0\nmax 9\noom 0\noom_kill 0\n")
+            steps = iter(
+                [
+                    "max 90\noom 0\noom_kill 0\n",
+                    "max 99\noom 1\noom_kill 2\n",
+                    "max 120\noom 1\noom_kill 2\n",
+                    "max 130\noom 2\noom_kill 3\n",
+                ]
+            )
+            logged = []
+
+            def changed(_fd: int) -> bool:
+                logged.append(len(log.read_text().splitlines()) if log.exists() else 0)
+                text = next(steps, None)
+                if text is not None:
+                    events.write_text(text)
+                return text is not None
+
+            readiness.watch_memory_kills(log, 4096 << 20, events, changed)
+            self.assertEqual(logged, [0, 0, 1, 1, 2])
+            first, second = log.read_text().splitlines()
+            self.assertRegex(first, r"^XSIM_MEMORY_KILL programs=2 limit_mib=4096 cause=limit at=\d+\.\d{3}$")
+            self.assertIn("programs=3 ", second)
+
+    def test_memory_kills_of_a_full_computer_and_a_missing_counter(self) -> None:
+        readiness = in_container_boot_readiness
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "memory.log"
+            self.assertEqual(readiness.record_memory_kills("oom 0\noom_kill 1\n", 0, None, log), 1)
+            self.assertIn("programs=1 limit_mib=0 cause=host ", log.read_text())
+            log.unlink()
+            for text in ("", "oom_kill\n", "low 0\n"):
+                self.assertEqual(readiness.record_memory_kills(text, 0, None, log), 0)
+            readiness.watch_memory_kills(log, None, Path(tmp) / "missing")
+            (Path(tmp) / "bad").write_text("oom_kill many\n")
+            readiness.watch_memory_kills(log, None, Path(tmp) / "bad")
+            self.assertFalse(log.exists())
+
     def test_stage_timezone_waits_for_prefix_accounts_initialization(self) -> None:
         boot = in_container_boot
         order: list[str] = []

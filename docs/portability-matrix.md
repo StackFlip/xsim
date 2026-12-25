@@ -168,7 +168,8 @@ and check scan progress before attributing memory changes to merging.
 Gate G1 observed `memory.peak = 3,221,241,856` bytes and `oom_kill = 2`
 on an untemplated cold 1x boot under the earlier 3 GiB limit, so Wave 11
 raised `lavapipe-1x` to 4 GiB (`4 * GIB`, 2 GiB reservation, 8 vCPUs max).
-See the [CI profile table](configuration.md#ci-profiles-and-memory).
+Both CI profiles have used 6 GiB since a cold start with Settings and Safari
+reached the 4 GiB limit. See the [CI profile table](configuration.md#ci-profiles-and-memory).
 Benchmark JSON reports `cgroup_memory_limit_bytes`,
 `cgroup_memory_peak_bytes` and `cgroup_memory_events`. An unlimited or
 unreadable limit and an unreadable peak appear as `null`. Empty or unavailable

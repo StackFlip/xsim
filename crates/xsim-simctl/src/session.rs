@@ -5626,11 +5626,11 @@ esac
             assert!(charge + policy.min_free_host_memory_bytes <= 9 * GIB);
             env.insert("XSIM_CI_PROFILE".into(), "lavapipe-1x".into());
             let ci = runtime_options(engine, &env, ram, true, AbiGuestArch::X86_64)?;
-            assert_eq!(ci.resources.memory_bytes, 4 * GIB);
-            assert_eq!(ci.resources.memory_swap_bytes, Some(4 * GIB));
+            assert_eq!(ci.resources.memory_bytes, 6 * GIB);
+            assert_eq!(ci.resources.memory_swap_bytes, Some(6 * GIB));
             assert_eq!(
                 admission_for_options(&ci, &env)?,
-                4 * GIB + LAVAPIPE_GPUD_RSS_BYTES
+                6 * GIB + LAVAPIPE_GPUD_RSS_BYTES
             );
             env.clear();
             env.insert("XSIM_CONTAINER_MEMORY_MB".into(), "5120".into());
@@ -5659,7 +5659,7 @@ esac
         assert_eq!(options(&env)?.resources.memory_bytes, 5 * GIB);
         env.clear();
         env.insert("XSIM_CI_PROFILE".into(), "lavapipe-1x".into());
-        assert_eq!(options(&env)?.resources.memory_bytes, 4 * GIB);
+        assert_eq!(options(&env)?.resources.memory_bytes, 6 * GIB);
         Ok(())
     }
 
@@ -5713,7 +5713,7 @@ esac
         let engine = ContainerEngine::Docker;
         let mut env = BTreeMap::from([("XSIM_CI_PROFILE".into(), "lavapipe-2x".into())]);
         let base = ContainerLaunchOptions::for_engine(engine).resources;
-        let limit = base.memory_bytes.min(4 * GIB);
+        let limit = base.memory_bytes.min(6 * GIB);
         let opts = container_options(engine, &env).unwrap();
         assert_eq!(opts.resources.memory_bytes, limit);
         assert_eq!(
@@ -5759,7 +5759,7 @@ esac
         let limit = ContainerLaunchOptions::for_engine(engine)
             .resources
             .memory_bytes
-            .min(4 << 30);
+            .min(6 << 30);
         assert_eq!(admission_memory(engine, &env), Ok(limit + (768 << 20)));
         env.insert("XSIM_GPUD_SHARED".into(), "1".into());
         assert_eq!(admission_memory(engine, &env), Ok(limit));
@@ -5775,7 +5775,7 @@ esac
                 "XSIM_MAX_HOST_MEMORY_BYTES".into(),
                 (32_u64 << 30).to_string(),
             ),
-            // Pin the 1x ceiling even when the test runner has less RAM than this synthetic host.
+            // Pin a ceiling, so that the result does not depend on the RAM of the test runner.
             ("XSIM_CONTAINER_MEMORY_MB".into(), "4096".into()),
             ("XSIM_GPUD_SHARED".into(), "1".into()),
         ]);

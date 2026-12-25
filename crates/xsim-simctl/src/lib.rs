@@ -14,6 +14,7 @@ mod install_archive;
 mod io_cmd;
 pub mod ipa;
 pub mod launch;
+mod memory_kills;
 pub mod net_mock;
 mod ownership;
 pub mod parse_dev;
