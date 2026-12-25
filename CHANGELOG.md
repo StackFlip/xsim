@@ -18,6 +18,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - Prepare a runtime from Apple's iOS simulator DMG alone: `xsim simctl runtime add <dmg>` no longer requires an Xcode archive or a separate signature catalog.
 - Control local simulators from T3 Code (both manually and with coding agents) through `xsim gateway`. Agents can also install apps, change settings, send push notifications, read app logs, and pinch or rotate.
 - `xsim mcp setup` registers the simulator tools with Claude Code, Codex and Antigravity. It shows what an agent can then do, and asks first.
+- Two coding agents no longer work on the same simulator without knowing: `xsim mcp` and `xsim gateway` tell the second one who is using it. Control ends after 5 minutes without a change, and `sim_control` can take it over or release it.
 - Broader iOS app capabilities: audio playback and recording, iOS speech synthesis voices, Bonjour service browsing and advertising, background downloads, and system logging (`os_log` and `Logger`).
 - Apps can start, update, and end Live Activities, which appear on the lock screen.
 - `simctl spawn <device> log show` prints the stored messages of apps and of Apple's libraries, and apps can read their own log with `OSLogStore`.

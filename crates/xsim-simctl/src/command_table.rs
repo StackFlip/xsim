@@ -6,7 +6,8 @@ use serde_json::{Map, Value, json};
 
 use crate::execute::{SimctlContext, SimctlOutcome, execute_simctl};
 use crate::{
-    EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE, parse_simctl_args,
+    EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE, SimctlCommand,
+    parse_simctl_args,
 };
 
 /// JSON Schema primitive/container type for a command parameter.
@@ -1727,6 +1728,23 @@ pub fn params_to_simctl_argv(
     Ok((argv, stdin_bytes))
 }
 
+/// Validate `params` against `spec`, and return the command that they mean.
+///
+/// # Errors
+/// Returns [`RpcCallError`] on invalid params or parse failures.
+pub fn typed_command(
+    spec: &CommandSpec,
+    params: &Value,
+) -> Result<(SimctlCommand, Option<Vec<u8>>), RpcCallError> {
+    let (argv, stdin_bytes) = params_to_simctl_argv(spec, params)?;
+    let command = parse_simctl_args(&argv).map_err(|err| RpcCallError {
+        code: map_exit_to_rpc_code(EXIT_USAGE),
+        exit_code: EXIT_USAGE,
+        message: err.to_string(),
+    })?;
+    Ok((command, stdin_bytes))
+}
+
 /// Validate `params` against `spec`, execute through [`execute_simctl`], and return typed JSON.
 ///
 /// # Errors
@@ -1736,12 +1754,7 @@ pub fn execute_typed_command(
     spec: &CommandSpec,
     params: &Value,
 ) -> Result<Value, RpcCallError> {
-    let (argv, stdin_override) = params_to_simctl_argv(spec, params)?;
-    let parsed = parse_simctl_args(&argv).map_err(|err| RpcCallError {
-        code: map_exit_to_rpc_code(EXIT_USAGE),
-        exit_code: EXIT_USAGE,
-        message: err.to_string(),
-    })?;
+    let (parsed, stdin_override) = typed_command(spec, params)?;
     let owned_ctx = stdin_override.map(|bytes| SimctlContext {
         paths: ctx.paths.clone(),
         engine: ctx.engine,

@@ -246,6 +246,15 @@ An entry named `xsim` with other settings, or one that is switched off, is
 reported and never changed. T3 Code lets only its own agents change its servers,
 so the command prints what to ask one.
 
+One agent at a time controls a simulator. The first `xsim mcp` tool that changes
+one takes control of it for that agent, and a tool of another agent is then
+refused with the name of the first. Control ends 5 minutes after the last change,
+when the agent's program ends, or when the agent releases the simulator. The tool
+`sim_control` shows who controls what, releases a simulator, and takes one over.
+Looking at a simulator is always possible, also with a screenshot. Leases of
+`xsim gateway` follow the same rule. Your own `simctl` commands, clicks and typing
+are never refused.
+
 ## Video, audio and remote access
 
 A managed session uses `serve.sock`. Use absolute socket paths.

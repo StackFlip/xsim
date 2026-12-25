@@ -90,6 +90,12 @@ pub struct TapArgs {
     output: TapOutput,
 }
 
+impl TapArgs {
+    pub(crate) fn device(&self) -> &str {
+        &self.device
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum TapOutput {
     #[default]

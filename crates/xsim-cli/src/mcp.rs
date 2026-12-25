@@ -2,12 +2,17 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use xsim_core::env::XsimPaths;
 use xsim_runtime::ContainerEngine;
 use xsim_simctl::command_table::{
-    execute_typed_command, find_by_mcp, find_by_rpc, mcp_tools_list_json,
+    CommandSpec, execute_typed_command, find_by_mcp, find_by_rpc, mcp_tools_list_json,
+    typed_command,
+};
+use xsim_simctl::control::{
+    Agent, Changed, Controls, IDLE_LIMIT, Refusal, User, changed_by, find_udid,
 };
 use xsim_simctl::execute::SimctlContext;
 
@@ -15,6 +20,8 @@ use crate::CliOutcome;
 use crate::rpc::{MAX_REQUEST_BYTES, REQUEST_TOO_LARGE, RequestLine, read_request_line};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+/// The tool that shows and changes which agent controls a simulator. It is not a `simctl` command.
+const CONTROL_TOOL: &str = "sim_control";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 
 /// Handle buffered or schema-inspect `xsim mcp` invocation.
@@ -33,7 +40,7 @@ pub fn handle_mcp(
         };
     }
     if args.first().map(String::as_str) == Some("--tools") {
-        let mut stdout = serde_json::to_string_pretty(&mcp_tools_list_json())
+        let mut stdout = serde_json::to_string_pretty(&tools_list())
             .unwrap_or_else(|_| "{\"tools\":[]}".to_owned());
         stdout.push('\n');
         return CliOutcome {
@@ -119,6 +126,7 @@ pub fn serve_mcp_stream<R: BufRead, W: Write>(
     ctx: &SimctlContext,
 ) -> Result<(), String> {
     let mut buf = Vec::with_capacity(MAX_REQUEST_BYTES + 1);
+    let mut session = Session::new(ctx)?;
     loop {
         let response = match read_request_line(&mut reader, &mut buf)
             .map_err(|e| format!("mcp read failed: {e}"))?
@@ -130,7 +138,7 @@ pub fn serve_mcp_stream<R: BufRead, W: Write>(
             }
             RequestLine::Data(bytes) => match std::str::from_utf8(bytes) {
                 Ok(line) if line.trim().is_empty() => continue,
-                Ok(line) => process_mcp_line(line.trim(), ctx),
+                Ok(line) => session.process_line(line.trim()),
                 Err(_) => Some(jsonrpc_err(
                     &Value::Null,
                     -32700,
@@ -156,99 +164,251 @@ fn write_response(writer: &mut impl Write, response: &Value) -> Result<(), Strin
         .map_err(|e| format!("flush mcp response: {e}"))
 }
 
-fn process_mcp_line(trimmed: &str, ctx: &SimctlContext) -> Option<Value> {
-    let val: Value = match serde_json::from_str(trimmed) {
-        Ok(v) => v,
-        Err(err) => {
-            return Some(jsonrpc_err(
-                &Value::Null,
-                -32700,
-                &format!("Parse error: {err}"),
-            ));
-        }
-    };
-    let Some(obj) = val.as_object() else {
-        return Some(jsonrpc_err(&Value::Null, -32600, "Invalid Request"));
-    };
-    let has_id = obj.contains_key("id");
-    let id = obj.get("id").cloned().unwrap_or(Value::Null);
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Some(jsonrpc_err(&id, -32600, "jsonrpc must be '2.0'"));
-    }
-    let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return Some(jsonrpc_err(&id, -32600, "Missing method"));
-    };
-    if !has_id || method.starts_with("notifications/") {
-        return None;
-    }
-    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
-    Some(dispatch_mcp_request(&id, method, &params, ctx))
+/// One connected client.
+struct Session<'a> {
+    ctx: &'a SimctlContext,
+    agent: Agent,
+    controls: Controls,
 }
 
-fn dispatch_mcp_request(id: &Value, method: &str, params: &Value, ctx: &SimctlContext) -> Value {
-    match method {
-        "initialize" => {
-            let requested = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
-            let version = if SUPPORTED_VERSIONS.contains(&requested) {
-                requested
+impl<'a> Session<'a> {
+    fn new(ctx: &'a SimctlContext) -> Result<Self, String> {
+        Ok(Self {
+            ctx,
+            agent: Agent::new("unnamed")?,
+            controls: Controls::new(&ctx.paths),
+        })
+    }
+
+    fn process_line(&mut self, trimmed: &str) -> Option<Value> {
+        let val: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                return Some(jsonrpc_err(
+                    &Value::Null,
+                    -32700,
+                    &format!("Parse error: {err}"),
+                ));
+            }
+        };
+        let Some(obj) = val.as_object() else {
+            return Some(jsonrpc_err(&Value::Null, -32600, "Invalid Request"));
+        };
+        let has_id = obj.contains_key("id");
+        let id = obj.get("id").cloned().unwrap_or(Value::Null);
+        if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Some(jsonrpc_err(&id, -32600, "jsonrpc must be '2.0'"));
+        }
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            return Some(jsonrpc_err(&id, -32600, "Missing method"));
+        };
+        if !has_id || method.starts_with("notifications/") {
+            return None;
+        }
+        let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+        Some(self.dispatch(&id, method, &params))
+    }
+
+    fn dispatch(&mut self, id: &Value, method: &str, params: &Value) -> Value {
+        match method {
+            "initialize" => {
+                let client = &params["clientInfo"];
+                if let Some(name) = client["title"].as_str().or_else(|| client["name"].as_str()) {
+                    self.agent.set_label(name);
+                }
+                let requested = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+                let version = if SUPPORTED_VERSIONS.contains(&requested) {
+                    requested
+                } else {
+                    DEFAULT_PROTOCOL_VERSION
+                };
+                jsonrpc_ok(
+                    id,
+                    &json!({
+                        "protocolVersion": version,
+                        "capabilities": {
+                            "tools": { "listChanged": false }
+                        },
+                        "serverInfo": {
+                            "name": "xsim-mcp",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }),
+                )
+            }
+            "ping" => jsonrpc_ok(id, &json!({})),
+            "tools/list" => jsonrpc_ok(id, &tools_list()),
+            "tools/call" => self.call(id, params),
+            _ => jsonrpc_err(id, -32601, &format!("Method not found: {method}")),
+        }
+    }
+
+    fn call(&mut self, id: &Value, params: &Value) -> Value {
+        let Some(name) = params.get("name").and_then(Value::as_str) else {
+            return jsonrpc_err(id, -32602, "tools/call requires string 'name'");
+        };
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let answer = if name == CONTROL_TOOL {
+            self.control(&args)
+        } else if let Some(spec) = find_by_mcp(name).or_else(|| find_by_rpc(name)) {
+            self.run(spec, &args)
+        } else {
+            return jsonrpc_err(id, -32602, &format!("Unknown tool: {name}"));
+        };
+        match answer {
+            Ok(val) => {
+                let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_owned());
+                jsonrpc_ok(
+                    id,
+                    &json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "structuredContent": val,
+                        "isError": false
+                    }),
+                )
+            }
+            Err(message) => jsonrpc_ok(
+                id,
+                &json!({
+                    "content": [{ "type": "text", "text": message }],
+                    "isError": true
+                }),
+            ),
+        }
+    }
+
+    /// Run a tool. A tool that changes simulators gets control of them first.
+    fn run(&mut self, spec: &CommandSpec, args: &Value) -> Result<Value, String> {
+        let (command, _) = typed_command(spec, args).map_err(|err| err.message)?;
+        let udids = match changed_by(&command) {
+            Changed::None => Vec::new(),
+            Changed::Devices(selectors) => {
+                let udids = selectors
+                    .iter()
+                    .filter_map(|name| find_udid(self.ctx, name));
+                udids.collect()
+            }
+            Changed::All => {
+                let all = self.controls.all(&self.agent);
+                if let Some((udid, user, _)) = all.into_iter().find(|(_, _, ours)| !ours) {
+                    return Err(in_use(&udid, &user));
+                }
+                Vec::new()
+            }
+        };
+        // Get all of them before the command keeps any of them busy.
+        for limit in [Some(IDLE_LIMIT), None] {
+            for udid in &udids {
+                self.claim(udid, limit, false)?;
+            }
+        }
+        let result = execute_typed_command(self.ctx, spec, args);
+        for udid in &udids {
+            // The simulator may be gone now, and then its record goes too.
+            if find_udid(self.ctx, udid).is_none() {
+                self.controls.release(udid, &self.agent);
             } else {
-                DEFAULT_PROTOCOL_VERSION
-            };
-            jsonrpc_ok(
-                id,
-                &json!({
-                    "protocolVersion": version,
-                    "capabilities": {
-                        "tools": { "listChanged": false }
-                    },
-                    "serverInfo": {
-                        "name": "xsim-mcp",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                }),
-            )
+                // Fails when another agent took over meanwhile. The answer to this command stays the same.
+                drop(self.claim(udid, Some(IDLE_LIMIT), false));
+            }
         }
-        "ping" => jsonrpc_ok(id, &json!({})),
-        "tools/list" => jsonrpc_ok(id, &mcp_tools_list_json()),
-        "tools/call" => handle_tools_call(id, params, ctx),
-        _ => jsonrpc_err(id, -32601, &format!("Method not found: {method}")),
+        result.map_err(|err| err.message)
+    }
+
+    fn claim(&self, udid: &str, limit: Option<Duration>, take_over: bool) -> Result<(), String> {
+        let claimed = self.controls.claim(udid, &self.agent, limit, take_over);
+        claimed.map_err(|refusal| match refusal {
+            Refusal::InUse(user) => in_use(udid, &user),
+            Refusal::Failed(err) => err,
+        })
+    }
+
+    /// The control tool.
+    fn control(&self, args: &Value) -> Result<Value, String> {
+        let action = args["action"].as_str().unwrap_or("status");
+        let udid = args["device"]
+            .as_str()
+            .map(|name| find_udid(self.ctx, name).ok_or_else(|| format!("Invalid device: {name}")));
+        match (action, udid.transpose()?) {
+            ("status", _) => {}
+            ("take", Some(udid)) => self.claim(&udid, Some(IDLE_LIMIT), true)?,
+            ("release", Some(udid)) => self.controls.release(&udid, &self.agent),
+            ("take" | "release", None) => return Err(format!("{action} needs a device")),
+            _ => return Err(format!("Unknown action: {action}")),
+        }
+        let all = self.controls.all(&self.agent);
+        let list = all.iter().map(|(udid, user, ours)| {
+            json!({
+                "device": udid,
+                "agent": user.label,
+                "is_you": ours,
+                "idle_seconds": user.idle.as_secs(),
+            })
+        });
+        Ok(json!({ "controlled": list.collect::<Vec<_>>() }))
     }
 }
 
-fn handle_tools_call(id: &Value, params: &Value, ctx: &SimctlContext) -> Value {
-    let Some(name) = params.get("name").and_then(Value::as_str) else {
-        return jsonrpc_err(id, -32602, "tools/call requires string 'name'");
-    };
-    let Some(spec) = find_by_mcp(name).or_else(|| find_by_rpc(name)) else {
-        return jsonrpc_err(id, -32602, &format!("Unknown tool: {name}"));
-    };
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    match execute_typed_command(ctx, spec, &args) {
-        Ok(val) => {
-            let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_owned());
-            jsonrpc_ok(
-                id,
-                &json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "structuredContent": val,
-                    "isError": false
-                }),
-            )
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        for (udid, _, ours) in self.controls.all(&self.agent) {
+            if ours {
+                self.controls.release(&udid, &self.agent);
+            }
         }
-        Err(err) => jsonrpc_ok(
-            id,
-            &json!({
-                "content": [{ "type": "text", "text": err.message }],
-                "isError": true
-            }),
-        ),
     }
+}
+
+fn in_use(udid: &str, user: &User) -> String {
+    let (name, idle) = (&user.label, user.idle.as_secs());
+    let wait = user.free_in.map_or_else(
+        || "It is running a command now.".to_owned(),
+        |left| {
+            format!(
+                "It becomes free in {} s without another change.",
+                left.as_secs().max(1)
+            )
+        },
+    );
+    format!(
+        "Another agent ({name}) is using simulator {udid}; its last change was {idle} s ago. {wait} Use or create \
+         another simulator. Take this one over with {CONTROL_TOOL} only when the user wants that."
+    )
+}
+
+/// The tools of the command table, and our own.
+fn tools_list() -> Value {
+    let mut list = mcp_tools_list_json();
+    if let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.push(json!({
+            "name": CONTROL_TOOL,
+            "description": "Show which agents are using simulators, take one over, or release one. A tool that changes a simulator takes control of it by itself, and keeps it until 5 minutes after the last change.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "take", "release"],
+                        "description": "take: only when the user wants to stop the other agent from using it"
+                    },
+                    "device": {
+                        "type": "string",
+                        "description": "Device UDID, case-insensitive name, or 'booted'. Needed for take and release"
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
+        }));
+    }
+    list
 }
 
 fn validate_mcp_args(args: &[String]) -> Result<(), String> {

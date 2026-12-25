@@ -38,6 +38,7 @@ use xsim_serve::auth::ct_eq;
 use xsim_serve::http::{
     BidirStream, HttpRequest, RequestReader, parse_http_head, read_http_body, write_http_bytes_mode,
 };
+use xsim_simctl::control::Controls;
 use xsim_simctl::execute::SimctlContext;
 
 use crate::{CliOutcome, EXIT_USAGE};
@@ -138,7 +139,9 @@ pub(crate) fn handle_gateway(
             .map_err(|e| format!("cannot listen on {}: {e}", options.listen))?;
         let address = listener.local_addr().map_err(|e| e.to_string())?;
         announce(address, &token_path);
-        let gateway = Gateway::new(Box::new(host), token, address, options.allowed_hosts);
+        let leases = LeasePool::new(Some(Controls::new(&host.0.paths)));
+        let mut gateway = Gateway::new(Box::new(host), token, address, options.allowed_hosts);
+        gateway.leases = leases;
         Err(serve(&listener, &Arc::new(gateway)))
     };
     match start() {

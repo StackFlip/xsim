@@ -6,6 +6,7 @@ pub(crate) mod a11y_ocr;
 mod app_groups;
 pub mod capture;
 pub mod command_table;
+pub mod control;
 pub(crate) mod dev_ops;
 mod device_types;
 pub mod diagnose;

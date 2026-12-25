@@ -127,10 +127,19 @@ fn allocate(host: &dyn Simulators, leases: &LeasePool, params: &Map<String, Valu
     let (lease, reused) = leases
         .allocate(owner, ttl, candidates, Instant::now())
         .map_err(|e| match e {
-            LeaseError::Busy => AgentError::new(
+            LeaseError::Busy(None) => AgentError::new(
                 "DEVICE_IN_USE",
                 "Another session is using this simulator. Release it there, or wait for its lease to end.",
             ),
+            LeaseError::Busy(Some(user)) => AgentError::new(
+                "DEVICE_IN_USE",
+                format!(
+                    "An agent outside this pool ({}) is using this simulator. Ask it to release the simulator \
+                     (sim_control), or wait until it made no change for 5 minutes.",
+                    user.label
+                ),
+            ),
+            LeaseError::Failed(err) => AgentError::new("COMMAND_FAILED", err),
             LeaseError::Conflict => {
                 AgentError::new("COMMAND_FAILED", "This lease ID is already in use")
                     .because("LEASE_ID_IN_USE")
@@ -155,8 +164,11 @@ fn candidates(mut all: Vec<Simulator>, params: &Map<String, Value>) -> Vec<Simul
     all
 }
 
+/// The lease of `owner`, renewed.
 fn held(leases: &LeasePool, owner: &Owner) -> Result<std::sync::Arc<Lease>, AgentError> {
-    leases.of(owner, Instant::now()).ok_or_else(|| {
+    let now = Instant::now();
+    let lease = leases.of(owner, now).filter(|lease| lease.renew(now));
+    lease.ok_or_else(|| {
         AgentError::new(
             "UNAUTHORIZED",
             "This lease has ended or belongs to another session. Open the simulator again.",
@@ -167,7 +179,6 @@ fn held(leases: &LeasePool, owner: &Owner) -> Result<std::sync::Arc<Lease>, Agen
 
 fn heartbeat(leases: &LeasePool, params: &Map<String, Value>) -> AgentResult {
     let lease = held(leases, &owner(params.clone(), None)?)?;
-    lease.renew(Instant::now());
     Ok(json!({"lease": lease_json(&lease)}))
 }
 
@@ -187,7 +198,6 @@ fn command(host: &dyn Simulators, leases: &LeasePool, params: Map<String, Value>
     let scope = scope.cloned().unwrap_or_default();
     let owner = owner(scope, params.get("session"))?;
     let lease = held(leases, &owner)?;
-    lease.renew(Instant::now());
     let command: Command = serde_json::from_value(Value::Object(params))
         .map_err(|e| AgentError::invalid(format!("Unreadable command: {e}")))?;
     let mut agent = Agent {

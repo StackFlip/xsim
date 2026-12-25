@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use xsim_simctl::control::{Agent, Controls, Refusal, User};
 
 use super::agent::AgentState;
 use super::simulators::Simulator;
@@ -52,12 +53,21 @@ impl Owner {
 }
 
 /// Why a simulator could not be reserved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum LeaseError {
-    /// Every simulator that fits the request belongs to somebody else.
-    Busy,
+    /// Every simulator that fits the request belongs to somebody else. Names the user of the best one when that
+    /// is an agent outside this gateway.
+    Busy(Option<User>),
     /// The lease ID is in use by another session, or for another simulator.
     Conflict,
+    Failed(String),
+}
+
+/// Our entry in the records of who controls what. `xsim mcp` reads them too.
+#[derive(Debug)]
+struct Control {
+    controls: Controls,
+    agent: Agent,
 }
 
 /// One reserved simulator.
@@ -66,6 +76,7 @@ pub(super) struct Lease {
     pub owner: Owner,
     pub simulator: Simulator,
     ttl: Duration,
+    control: Option<Control>,
     /// `None` once the lease was released.
     expires: Mutex<Option<Instant>>,
     agent: Mutex<AgentState>,
@@ -82,18 +93,28 @@ impl Lease {
         self.expiry().is_some_and(|at| now < at)
     }
 
-    /// Extend an active lease. An ended lease stays ended.
+    /// Extend an active lease. An ended lease stays ended, and one whose simulator went to another agent ends.
     pub(super) fn renew(&self, now: Instant) -> bool {
         let mut expires = self.expiry();
-        let active = expires.is_some_and(|at| now < at);
-        if active {
-            *expires = Some(now + self.ttl);
-        }
+        let active = expires.is_some_and(|at| now < at) && !self.is_taken_over();
+        *expires = active.then(|| now + self.ttl);
         active
+    }
+
+    fn is_taken_over(&self) -> bool {
+        self.control.as_ref().is_some_and(|ours| {
+            let kept =
+                ours.controls
+                    .claim(&self.simulator.udid, &ours.agent, Some(self.ttl), false);
+            matches!(kept, Err(Refusal::InUse(_)))
+        })
     }
 
     fn end(&self) {
         *self.expiry() = None;
+        if let Some(ours) = &self.control {
+            ours.controls.release(&self.simulator.udid, &ours.agent);
+        }
     }
 
     fn expiry(&self) -> MutexGuard<'_, Option<Instant>> {
@@ -142,9 +163,43 @@ impl Lease {
 
 /// Every active lease of this gateway.
 #[derive(Debug, Default)]
-pub(super) struct LeasePool(Mutex<Vec<Arc<Lease>>>);
+pub(super) struct LeasePool {
+    leases: Mutex<Vec<Arc<Lease>>>,
+    /// Shared with the agents that use `xsim mcp`. `None` leaves them out.
+    controls: Option<Controls>,
+}
 
 impl LeasePool {
+    pub(super) fn new(controls: Option<Controls>) -> Self {
+        Self {
+            leases: Mutex::default(),
+            controls,
+        }
+    }
+
+    /// Take control of the first of `free` that no agent outside this gateway uses.
+    fn take_control(
+        &self,
+        free: impl Iterator<Item = Simulator>,
+        session: &str,
+        ttl: Duration,
+    ) -> Result<(Simulator, Option<Control>), LeaseError> {
+        let mut user = None;
+        for simulator in free {
+            let Some(controls) = self.controls.clone() else {
+                return Ok((simulator, None));
+            };
+            let agent =
+                Agent::new(&format!("device pool, {session}")).map_err(LeaseError::Failed)?;
+            match controls.claim(&simulator.udid, &agent, Some(ttl), false) {
+                Ok(()) => return Ok((simulator, Some(Control { controls, agent }))),
+                Err(Refusal::InUse(other)) => user = user.or(Some(other)),
+                Err(Refusal::Failed(err)) => return Err(LeaseError::Failed(err)),
+            }
+        }
+        Err(LeaseError::Busy(user))
+    }
+
     /// Reserve the first free simulator of `candidates`, which are in order of preference.
     ///
     /// Asking again with the same owner returns the lease it already has, and `true`.
@@ -166,17 +221,18 @@ impl LeasePool {
                 Err(LeaseError::Conflict)
             };
         }
-        let simulator = candidates
-            .into_iter()
-            .find(|c| leases.iter().all(|l| l.simulator.udid != c.udid))
-            .ok_or(LeaseError::Busy)?;
         let ttl = ttl_ms.map_or(DEFAULT_TTL, |ms| {
             Duration::from_millis(ms).clamp(MIN_TTL, MAX_TTL)
         });
+        let free = candidates
+            .into_iter()
+            .filter(|c| leases.iter().all(|l| l.simulator.udid != c.udid));
+        let (simulator, control) = self.take_control(free, &owner.session, ttl)?;
         let lease = Arc::new(Lease {
             owner,
             simulator,
             ttl,
+            control,
             expires: Mutex::new(Some(now + ttl)),
             agent: Mutex::default(),
             screenshots: Mutex::default(),
@@ -212,7 +268,7 @@ impl LeasePool {
 
     /// Drop ended leases on every access, so no timer thread is needed.
     fn active_leases(&self, now: Instant) -> MutexGuard<'_, Vec<Arc<Lease>>> {
-        let mut leases = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
         leases.retain(|lease| lease.active(now));
         leases
     }
@@ -257,7 +313,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             pool.allocate(owner('3'), None, pair(), now).unwrap_err(),
-            LeaseError::Busy
+            LeaseError::Busy(None)
         );
         pool.release(&first);
         let (third, reused) = pool.allocate(owner('3'), None, pair(), now).unwrap();
@@ -304,6 +360,39 @@ pub(super) mod tests {
         assert!(pool.by_id(&owner('1').lease_id, end).is_none());
         let (next, reused) = pool.allocate(owner('2'), ttl, pair(), end).unwrap();
         assert_eq!((&*next.simulator.udid, reused), ("A", false));
+    }
+
+    #[test]
+    fn a_lease_and_an_agent_outside_respect_each_other() {
+        let state_dir = std::path::PathBuf::from(format!("/tmp/xsim-lease-{}", std::process::id()));
+        let paths = xsim_core::env::XsimPaths {
+            apple_store: state_dir.clone(),
+            runtimes_dir: state_dir.clone(),
+            state_dir: state_dir.clone(),
+        };
+        let controls = Controls::new(&paths);
+        let (pool, now) = (LeasePool::new(Some(controls.clone())), Instant::now());
+        let (codex, limit) = (Agent::new("Codex").unwrap(), Some(MAX_TTL));
+        controls.claim("A", &codex, limit, false).unwrap();
+
+        // The pool lends the other one, and names the agent when there is no other.
+        let (lease, _) = pool.allocate(owner('1'), None, pair(), now).unwrap();
+        assert_eq!(lease.simulator.udid, "B");
+        let refused = pool.allocate(owner('2'), None, pair(), now).unwrap_err();
+        assert!(matches!(&refused, LeaseError::Busy(Some(user)) if user.label == "Codex"));
+        let refused = controls.claim("B", &codex, limit, false);
+        assert!(matches!(refused, Err(Refusal::InUse(_))));
+        assert!(lease.renew(now));
+
+        // An agent that takes over ends the lease, and a released lease is free for the agent.
+        controls.claim("B", &codex, limit, true).unwrap();
+        assert!(!lease.renew(now) && !lease.active(now));
+        controls.release("A", &codex);
+        let (lease, _) = pool.allocate(owner('3'), None, pair(), now).unwrap();
+        assert_eq!(lease.simulator.udid, "A");
+        pool.release(&lease);
+        assert_eq!(controls.claim("A", &codex, limit, false), Ok(()));
+        std::fs::remove_dir_all(state_dir).unwrap();
     }
 
     #[test]

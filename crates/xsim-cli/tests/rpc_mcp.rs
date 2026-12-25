@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -257,7 +257,12 @@ fn mcp_stdio_protocol_tools_list_and_call_roundtrip() {
 
     let tools_out = run_cli(&["mcp".to_owned(), "--tools".to_owned()], &env);
     assert_eq!(tools_out.exit_code, 0);
-    let tools_json: Value = serde_json::from_str(&tools_out.stdout).unwrap_or(Value::Null);
+    let mut tools_json: Value = serde_json::from_str(&tools_out.stdout).unwrap_or(Value::Null);
+    let last = tools_json
+        .pointer_mut("/tools")
+        .and_then(Value::as_array_mut);
+    let control = last.and_then(Vec::pop).unwrap_or(Value::Null);
+    assert_eq!(control.get("name"), Some(&json!("sim_control")));
     assert_discovered(&tools_json, "tools", "sim_biometric");
 
     let msgs = [
@@ -440,4 +445,102 @@ fn mac_ref_parity_runner_passes_against_built_xsim_binary() {
         }),
         "offline parity run must skip host ~/.swiftpm scan: {stdout}"
     );
+}
+
+/// A coding agent with its own `xsim mcp`.
+struct McpAgent {
+    server: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl McpAgent {
+    fn start(name: &str, env: &BTreeMap<String, String>) -> std::io::Result<Self> {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_xsim"))
+            .arg("mcp")
+            .envs(env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let missing = || std::io::Error::other("no pipe");
+        let input = server.stdin.take().ok_or_else(missing)?;
+        let output = BufReader::new(server.stdout.take().ok_or_else(missing)?);
+        let mut agent = Self {
+            server,
+            input,
+            output,
+        };
+        agent.request(
+            "initialize",
+            &json!({"clientInfo": {"name": name, "version": "1"}}),
+        )?;
+        Ok(agent)
+    }
+
+    fn request(&mut self, method: &str, params: &Value) -> std::io::Result<Value> {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        writeln!(self.input, "{request}")?;
+        let mut line = String::new();
+        self.output.read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    /// The text of the answer, and whether it is an error.
+    fn call(&mut self, tool: &str, args: &Value) -> std::io::Result<(bool, String)> {
+        let answer = self.request("tools/call", &json!({"name": tool, "arguments": args}))?;
+        let field = |path| answer.pointer(path).unwrap_or(&Value::Null);
+        let text = field("/result/content/0/text").as_str().unwrap_or_default();
+        Ok((*field("/result/isError") != false, text.to_owned()))
+    }
+}
+
+#[test]
+fn a_second_agent_waits_until_the_first_is_done() -> std::io::Result<()> {
+    let root = fresh_temp_dir("mcp-control");
+    let env = env_for(&root);
+    let udid = "44444444-4444-4444-8444-444444444444";
+    seed_device(&root, udid, "Shared");
+    let rename = json!({"device": udid, "name": "Shared"});
+    let mut codex = McpAgent::start("Codex", &env)?;
+    let mut claude = McpAgent::start("Claude", &env)?;
+
+    // Looking at simulators takes nothing from anybody.
+    assert!(!codex.call("sim_devices", &json!({}))?.0);
+    assert!(!claude.call("sim_rename", &rename)?.0);
+    let (refused, text) = codex.call("sim_rename", &rename)?;
+    assert!(refused && text.contains("Claude"), "{text}");
+    let (refused, text) = codex.call("sim_erase", &json!({"target": "all"}))?;
+    assert!(refused && text.contains("Claude"), "{text}");
+    assert!(!codex.call("sim_devices", &json!({}))?.0);
+
+    // An explicit transfer, and back by a release.
+    let take = json!({"action": "take", "device": "Shared"});
+    let (failed, text) = codex.call("sim_control", &take)?;
+    assert!(!failed && text.contains("\"is_you\": true"), "{text}");
+    assert!(claude.call("sim_rename", &rename)?.0);
+    let release = json!({"action": "release", "device": udid});
+    assert!(!codex.call("sim_control", &release)?.0);
+    assert!(!claude.call("sim_rename", &rename)?.0);
+
+    // An agent that ends, however it ends, leaves its simulators to the others.
+    claude.server.kill()?;
+    claude.server.wait()?;
+    assert!(!codex.call("sim_rename", &rename)?.0);
+    drop(codex.input);
+    codex.server.wait()?;
+    assert!(
+        !root
+            .join("state/control")
+            .join(format!("{udid}.json"))
+            .exists()
+    );
+
+    // A person is never refused.
+    let mut codex = McpAgent::start("Codex", &env)?;
+    assert!(!codex.call("sim_rename", &rename)?.0);
+    let args = ["simctl", "rename", udid, "Mine"].map(str::to_owned);
+    assert_eq!(run_cli(&args, &env).exit_code, 0);
+    drop(codex.input);
+    codex.server.wait()?;
+    fs::remove_dir_all(&root)
 }
