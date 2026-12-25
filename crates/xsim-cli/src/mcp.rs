@@ -255,7 +255,7 @@ fn validate_mcp_args(args: &[String]) -> Result<(), String> {
     match args {
         [] => Ok(()),
         [flag] if matches!(flag.as_str(), "--stdio" | "--tools") => Ok(()),
-        _ => Err("usage: xsim mcp [--stdio | --tools]".to_owned()),
+        _ => Err("usage: xsim mcp [--stdio | --tools | setup]".to_owned()),
     }
 }
 

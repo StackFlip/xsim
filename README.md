@@ -76,7 +76,7 @@ The offline comparison counts pixels with any RGBA8 channel change and highlight
 
 Document imports use the Files app’s registered local storage group. Boot the device first so iOS can register the group. Imports reject symlinks and existing filenames. Each file is published individually.
 
-For headless automation and coding agents, `xsim` also provides `simctl xctest run`, `serve-sim` (H.264 / MJPEG streaming + WebSocket input), and 50 `xsim rpc` / `xsim mcp` methods over stdio.
+For headless automation and coding agents, `xsim` also provides `simctl xctest run`, `serve-sim` (H.264 / MJPEG streaming + WebSocket input), and 50 `xsim rpc` / `xsim mcp` methods over stdio. `xsim mcp setup` registers these tools with Claude Code, Codex and Antigravity.
 
 `xsim simctl list devicetypes` shows installed CoreSimulator profiles. Alongside the prepared default, xsim recognizes iPhone 11, 13, 14, 15, 16, 16 Pro, 16 Pro Max, 17, 17 Pro, 17e and SE (3rd generation). Pass the name or identifier to `create`. The guest reads the selected profile’s native dimensions, scale and model identifier.
 

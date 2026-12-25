@@ -235,6 +235,17 @@ code when available. On unmigrated full boots, the
 demand in the initial configuration with `RunAtLoad=false`. With no
 deferred list, the guest skips the extra bootstrap and its timing fields.
 
+## Coding agents (MCP)
+
+`xsim mcp setup` registers `xsim mcp` with Claude Code, Codex and Antigravity,
+through the command that each of them has for this. It first shows what it will
+run and what an agent can then do, and asks. `--dry-run` only shows it, `--yes`
+does not ask, and a name such as `codex` limits it to one agent.
+
+An entry named `xsim` with other settings, or one that is switched off, is
+reported and never changed. T3 Code lets only its own agents change its servers,
+so the command prints what to ask one.
+
 ## Video, audio and remote access
 
 A managed session uses `serve.sock`. Use absolute socket paths.

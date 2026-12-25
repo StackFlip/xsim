@@ -5,6 +5,7 @@ mod compat;
 mod file_watches;
 mod gateway;
 pub mod mcp;
+mod mcp_setup;
 pub mod rpc;
 mod setup;
 #[cfg(test)]
@@ -12,7 +13,7 @@ mod setup;
 mod test_support;
 
 use std::collections::BTreeMap;
-use std::io::{self, Write as _};
+use std::io::{self, BufRead, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -356,6 +357,16 @@ impl CliInvocation<'_> {
         }
         if self.cmd == "simctl" && simctl_command_streams_stdio(&self.rest) {
             return Some(self.run_streaming_simctl());
+        }
+        if self.cmd == "mcp"
+            && let [setup, args @ ..] = self.rest.as_slice()
+            && setup == "setup"
+        {
+            let stdin = io::stdin();
+            let mut answers = stdin.is_terminal().then(|| stdin.lock());
+            let answers = answers.as_mut().map(|input| input as &mut dyn BufRead);
+            let out = &mut io::stdout();
+            return Some(mcp_setup::run(args, self.env_vars, answers, out));
         }
         if !matches!(self.cmd.as_str(), "rpc" | "mcp") {
             return None;
