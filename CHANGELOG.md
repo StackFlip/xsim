@@ -66,6 +66,11 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - Simulators also start when the computer has no network. With Podman, starting one failed at once.
 - Many more of Apple's frameworks work in apps instead of failing with a connection error: alarms, Live Text, passkey requests, Wallet, CallKit, MIDI, file providers, Shortcuts, Screen Time and Translation.
 - Core Image, Metal and Vision handle video pictures (`420f` and `420v` pixel buffers) correctly, so video filters no longer give damaged pictures and text recognition finds text. Refresh the runtime for this fix.
+- Apps that watch a file or folder no longer miss a change that happens while they handle the previous one, and they notice `touch`.
+- One simulator uses about 40 of Linux's file watch instances (`inotify`) instead of more than 400, so several can run with the default limit of 128 and other programs keep theirs.
+- An app that crashes ends at once. Before, the crash handler of the computer could hold it for seconds.
+- `clonefile` works on Linux file systems that cannot share data between files, such as `ext4`: it copies the file. Before, it failed.
+- `getifaddrs` lists the IPv6 addresses of the network interfaces too.
 - Dispatch sources count signals correctly, and several sources can watch the same signal. Before, two signals in a row could count as three, and a second source got nothing.
 - `simctl spawn` and `simctl launch --console` end when a script stops them with `kill -INT`, also when it started them in the background.
 - Newly installed apps no longer miss their widgets, share extensions, and notification extensions after some starts of a simulator.
