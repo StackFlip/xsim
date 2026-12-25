@@ -50,4 +50,6 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - Replacing an active H.264 video stream on an NVIDIA GPU no longer crashes the streaming server and shuts down the simulator.
 - Newly installed apps no longer miss their widgets, share extensions, and notification extensions after some starts of a simulator.
 - Two-finger gestures such as pinch and rotate now work instead of dropping the second touch.
+- `simctl push` waits for the notification service of a simulator that has just started, instead of failing. Refresh the runtime for this fix.
+- `simctl ui <device> content_size` prints `large`, the standard size, on a new simulator instead of `unknown`. Refresh the runtime for this fix.
 - When the guest runtime server crashes, the simulator now transitions cleanly to `Shutdown` and can be booted again.

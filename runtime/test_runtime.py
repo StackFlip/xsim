@@ -1826,6 +1826,15 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertIn(f'strcasecmp(s, "{token}") == 0', source)
                 self.assertIn(f"return {enum_val};", source)
 
+    def test_appctl_repeats_a_push_until_springboard_can_take_it(self) -> None:
+        # The notification service starts after `simctl boot` returns, and an early request gets lost.
+        source = (RUNTIME_DIR / "xsim_appctl.m").read_text()
+        body = source.split("static int cmd_push(", 1)[1].split("\n}\n", 1)[0]
+        before, loop = body.split("while (dispatch_time(DISPATCH_TIME_NOW, 0) < end) {", 1)
+        self.assertIn("NSString *reqId = ", before)  # The same identifier, so that one notification appears.
+        self.assertIn("addNotificationRequest:withCompletionHandler:", loop)
+        self.assertIn("if (!is_missing_service(sendErr)) {\n            break;", loop)
+
     def test_appctl_waits_for_a_slow_app_and_replaces_only_an_exited_one(self) -> None:
         # A slow machine can take a minute to start an app. Terminating it after a timeout restarts the slow work,
         # so every request shares one long budget and a timeout never ends the app.

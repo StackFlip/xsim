@@ -1082,7 +1082,8 @@ static int cmd_ui_content_size(const char *arg_or_null) {
         return 2;
     }
     CFStringRef cur = copyFn();
-    int curIdx = content_size_index_of_category(cur);
+    // Nothing is stored until somebody chooses a size, and iOS uses its standard size until then.
+    int curIdx = content_size_index_of_category(cur ? cur : CFSTR("UICTContentSizeCategoryL"));
     if (!arg_or_null || strcmp(arg_or_null, "get") == 0) {
         printf("%s\n", curIdx >= 0 ? kContentSizes[curIdx].token : "unknown");
         fflush(stdout);
@@ -1881,6 +1882,13 @@ static int cmd_location(const char *mode, int argc, const char *argv[], int star
     return 0;
 }
 
+enum { PUSH_WAIT_SECS = 60, PUSH_ANSWER_SECS = 5 };
+
+/// Whether the other side of an XPC connection is not running yet.
+static BOOL is_missing_service(NSError *error) {
+    return [error.domain isEqualToString:NSCocoaErrorDomain] && error.code == 4099;
+}
+
 static int cmd_push(const char *bid_cstr, const char *json_path) {
     NSData *raw = read_file_or_stdin(json_path);
     if (!raw || raw.length == 0) {
@@ -1911,21 +1919,34 @@ static int cmd_push(const char *bid_cstr, const char *json_path) {
     if (!center || !req) {
         return 1;
     }
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block NSError *sendErr = nil;
-    void (^cb)(NSError *) = ^(NSError *error) {
-        sendErr = error;
-        dispatch_semaphore_signal(sem);
-    };
-    ((void(*)(id, SEL, id, id))objc_msgSend)(
-        center, sel_registerName("addNotificationRequest:withCompletionHandler:"), req, cb);
-    long w = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
-    if (w != 0 || sendErr != nil) {
-        fprintf(stderr, "push failed (w=%ld): %s\n",
-                w, sendErr ? [[sendErr description] UTF8String] : "timeout");
-        return 1;
+    // Until SpringBoard has started its notification service, a request fails or stays unanswered.
+    // Repeating one with the same identifier shows a single notification.
+    NSError *sendErr = nil;
+    dispatch_time_t end = dispatch_time(DISPATCH_TIME_NOW, PUSH_WAIT_SECS * NSEC_PER_SEC);
+    while (dispatch_time(DISPATCH_TIME_NOW, 0) < end) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSError *answer = nil;
+        void (^cb)(NSError *) = ^(NSError *error) {
+            answer = error;
+            dispatch_semaphore_signal(sem);
+        };
+        ((void(*)(id, SEL, id, id))objc_msgSend)(
+            center, sel_registerName("addNotificationRequest:withCompletionHandler:"), req, cb);
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, PUSH_ANSWER_SECS * NSEC_PER_SEC)) != 0) {
+            sendErr = nil;
+            continue;
+        }
+        sendErr = answer;
+        if (!sendErr) {
+            return 0;
+        }
+        if (!is_missing_service(sendErr)) {
+            break;
+        }
+        usleep(1000000);
     }
-    return 0;
+    fprintf(stderr, "push failed: %s\n", sendErr ? [[sendErr description] UTF8String] : "timeout");
+    return 1;
 }
 
 static NSArray<NSString *> *resolve_tcc_symbols(const char *service) {
