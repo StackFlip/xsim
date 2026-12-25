@@ -3361,6 +3361,8 @@ int main(void) { return calls; }
                     "com.apple.usernoted",
                     "com.apple.locationd",
                     "com.apple.coreservices.launchservicesd",
+                    "com.apple.configd",
+                    "com.apple.securityd",
                     "org.darlinghq.hostcerts",
                     "com.darlinghq.settingsd",
                     "org.darlinghq.eventmonitor",
@@ -3368,8 +3370,6 @@ int main(void) { return calls; }
                     "com.apple.syslogd",
                 )
                 expected = existing | {label: {"Disabled": True} for label in disabled}
-                if euid != 0:
-                    expected["com.apple.securityd"] = {"Disabled": True}
                 self.assertEqual(plistlib.loads(path.read_bytes()), expected)
                 with mock.patch.object(Path, "write_bytes") as write:
                     in_container_boot.ensure_prefix_accounts(prefix)

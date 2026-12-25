@@ -201,8 +201,7 @@ BACKGROUND_PROGRAMS = (
 FULL_OPTIONAL_ONDEMAND_JOBS = (
     "com.apple.CoreAuthentication.daemon",
     "com.apple.logd",
-    # logd has it collect the message texts of programs and the shared library cache; without them the log
-    # shows "compose failure" in place of a message.
+    # Collects the texts of log messages for logd. Without them, `log show` prints "compose failure".
     "com.apple.logd_helper",
 )
 
@@ -357,6 +356,9 @@ def ensure_prefix_accounts(prefix: Path) -> list[str]:
         "com.apple.usernoted",
         "com.apple.locationd",
         "com.apple.coreservices.launchservicesd",
+        # Only macOS programs use these two. securityd needs root, and crashes on ARM64.
+        "com.apple.configd",
+        "com.apple.securityd",
         "org.darlinghq.hostcerts",
         "com.darlinghq.settingsd",
         "org.darlinghq.eventmonitor",
@@ -364,8 +366,6 @@ def ensure_prefix_accounts(prefix: Path) -> list[str]:
         "com.apple.syslogd",
     )
     desired = {label: {"Disabled": True} for label in disabled}
-    if os.geteuid() != 0:
-        desired["com.apple.securityd"] = {"Disabled": True}
     overrides = existing | desired
     if overrides != existing:
         path.write_bytes(plistlib.dumps(overrides, sort_keys=False))
