@@ -1888,6 +1888,19 @@ class RuntimeUnitTests(unittest.TestCase):
         self.assertIn("addNotificationRequest:withCompletionHandler:", loop)
         self.assertIn("if (!is_missing_service(sendErr)) {\n            break;", loop)
 
+    def test_appctl_keeps_an_app_awake_while_it_handles_a_silent_push(self) -> None:
+        # The notification center drops a push without an alert, so the app gets it from SpringBoard. iOS would pause
+        # the app again at once. A second process holds iOS's own assertion for this, so `simctl push` need not wait.
+        source = (RUNTIME_DIR / "xsim_appctl.m").read_text()
+        wake = source.split("static int cmd_push_wake(", 1)[1].split("\n}\n", 1)[0]
+        steps = ("setsid()", "wait_for_open(", "keep_awake(", "putchar('0')", "PUSH_WORK_SECS")
+        places = [wake.index(step) for step in steps]
+        self.assertEqual(places, sorted(places))
+        self.assertIs(prepare_runtime.APPCTL_ENTITLEMENTS["com.apple.das.bgassertions"], True)
+        deliver = source.split("static int deliver_silent_push(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("!is_in_front(bid) && !wakes_for_push(bid)", deliver)
+        self.assertNotIn("waitpid(", deliver)
+
     def test_appctl_waits_for_a_slow_app_and_replaces_only_an_exited_one(self) -> None:
         # A slow machine can take a minute to start an app. Terminating it after a timeout restarts the slow work,
         # so every request shares one long budget and a timeout never ends the app.

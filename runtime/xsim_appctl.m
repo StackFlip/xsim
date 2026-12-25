@@ -11,12 +11,14 @@
 #import <dlfcn.h>
 #import <errno.h>
 #import <limits.h>
+#import <mach-o/dyld.h>
 #import <mach/mach.h>
 #import <math.h>
 #import <notify.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <signal.h>
+#import <spawn.h>
 #import <stdint.h>
 #import <stdio.h>
 #import <stdlib.h>
@@ -1895,11 +1897,149 @@ static int cmd_location(const char *mode, int argc, const char *argv[], int star
     return 0;
 }
 
-enum { PUSH_WAIT_SECS = 60, PUSH_ANSWER_SECS = 5 };
+enum { PUSH_WAIT_SECS = 60, PUSH_ANSWER_SECS = 5, PUSH_WORK_SECS = 30 };
 
 /// Whether the other side of an XPC connection is not running yet.
 static BOOL is_missing_service(NSError *error) {
     return [error.domain isEqualToString:NSCocoaErrorDomain] && error.code == 4099;
+}
+
+static BOOL is_silent_push(NSDictionary *payload) {
+    id aps = payload[@"aps"];
+    id value = [aps isKindOfClass:[NSDictionary class]] ? aps[@"content-available"] : nil;
+    return [value respondsToSelector:sel_registerName("intValue")] && [value intValue] == 1;
+}
+
+/// Whether an app asks for silent pushes while it is not in front.
+static BOOL wakes_for_push(NSString *bid) {
+    load_fw("/System/Library/Frameworks/CoreServices.framework/CoreServices");
+    Class proxyCls = objc_getClass("LSApplicationProxy");
+    SEL bundleSel = sel_registerName("bundleURL");
+    id proxy = ((id(*)(Class, SEL, id))objc_msgSend)(
+        proxyCls, sel_registerName("applicationProxyForIdentifier:"), bid);
+    NSURL *bundle = [proxy respondsToSelector:bundleSel] ? ((id(*)(id, SEL))objc_msgSend)(proxy, bundleSel) : nil;
+    NSDictionary *info = bundle
+        ? [NSDictionary dictionaryWithContentsOfURL:[bundle URLByAppendingPathComponent:@"Info.plist"]]
+        : nil;
+    id modes = info[@"UIBackgroundModes"];
+    return [modes isKindOfClass:[NSArray class]] && [modes containsObject:@"remote-notification"];
+}
+
+static BOOL is_in_front(NSString *bid) {
+    NSString *front = (__bridge_transfer NSString *)copy_frontmost_via_display_layout();
+    return [front isEqualToString:bid];
+}
+
+/// Keep an app from being paused, as iOS does for its background refresh. iOS ends this after 30 seconds.
+static id keep_awake(int pid) {
+    if (pid <= 0 || !load_fw("/System/Library/PrivateFrameworks/RunningBoardServices.framework/RunningBoardServices")) {
+        return nil;
+    }
+    id target = ((id(*)(Class, SEL, int))objc_msgSend)(
+        objc_getClass("RBSTarget"), sel_registerName("targetWithPid:"), pid);
+    id limit = ((id(*)(Class, SEL, id, id))objc_msgSend)(
+        objc_getClass("RBSDomainAttribute"), sel_registerName("attributeWithDomain:name:"), @"com.apple.dasd",
+        @"BGAppRefreshTask");
+    if (!target || !limit) {
+        return nil;
+    }
+    id assertion = ((id(*)(id, SEL, id, id, id))objc_msgSend)(
+        [objc_getClass("RBSAssertion") alloc], sel_registerName("initWithExplanation:target:attributes:"),
+        @"xsim simctl push", target, @[limit]);
+    NSError *error = nil;
+    if (!((BOOL(*)(id, SEL, NSError **))objc_msgSend)(assertion, sel_registerName("acquireWithError:"), &error)) {
+        fprintf(stderr, "push: the app may be paused before it is done: %s\n", error.description.UTF8String);
+        return nil;
+    }
+    return assertion;
+}
+
+/// Hand a payload with `content-available` to the app itself, and wait until it is done with it. The notification
+/// center only shows alerts, sounds and badges. SpringBoard starts the app in the background if necessary, and iOS
+/// then calls its delegate. Report the result of the first part on standard output: "0" is success.
+static int cmd_push_wake(const char *bid_cstr, const char *json) {
+    setsid(); // The session of `simctl push` ends before this process.
+    NSString *bid = [NSString stringWithUTF8String:bid_cstr];
+    NSData *raw = [NSData dataWithBytes:json length:strlen(json)];
+    id payload = [NSJSONSerialization JSONObjectWithData:raw options:0 error:NULL];
+    if (!payload || !load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices")
+        || !load_fw("/System/Library/PrivateFrameworks/UIKitServices.framework/UIKitServices")) {
+        return 2;
+    }
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    void (^answered)(id) = ^(id response) {
+        (void)response;
+        dispatch_semaphore_signal(finished);
+    };
+    id action = ((id(*)(id, SEL, id, id))objc_msgSend)(
+        [objc_getClass("UISHandleRemoteNotificationAction") alloc],
+        sel_registerName("initWithRemoteNotificationPayload:withHandler:"), payload, answered);
+    id service = ((id(*)(Class, SEL))objc_msgSend)(
+        objc_getClass("FBSOpenApplicationService"), sel_registerName("serviceWithDefaultShellEndpoint"));
+    if (!action || !service) {
+        fprintf(stderr, "push: iOS offers no way to wake an app\n");
+        return 2;
+    }
+    NSDictionary *options = @{
+        fbs_string_const("FBSOpenApplicationOptionKeyActivateSuspended", @"__ActivateSuspended"):
+            (__bridge id)kCFBooleanTrue,
+        fbs_string_const("FBSOpenApplicationOptionKeyActions", @"__Actions"): @[action],
+    };
+    id open = ((id(*)(Class, SEL, id))objc_msgSend)(
+        objc_getClass("FBSOpenApplicationOptions"), sel_registerName("optionsWithDictionary:"), options);
+    dispatch_semaphore_t opened = dispatch_semaphore_create(0);
+    __block NSError *failure = nil;
+    void (^done)(id, NSError *) = ^(id handle, NSError *error) {
+        (void)handle;
+        failure = error;
+        dispatch_semaphore_signal(opened);
+    };
+    begin_open();
+    ((void(*)(id, SEL, id, id, id))objc_msgSend)(
+        service, sel_registerName("openApplication:withOptions:completion:"), bid, open, done);
+    if (!wait_for_open(opened) || failure) {
+        fprintf(stderr, "push: waking %s failed: %s\n", bid_cstr,
+                failure ? failure.description.UTF8String : "timeout");
+        return 1;
+    }
+    id system = ((id(*)(Class, SEL))objc_msgSend)(
+        objc_getClass("FBSSystemService"), sel_registerName("sharedService"));
+    id assertion = keep_awake(query_fbs_pid(system, bid));
+    putchar('0');
+    fflush(stdout);
+    (void)dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, PUSH_WORK_SECS * NSEC_PER_SEC));
+    if (assertion) {
+        ((void(*)(id, SEL))objc_msgSend)(assertion, sel_registerName("invalidate"));
+    }
+    return 0;
+}
+
+/// Deliver a silent push. The app may work on it for up to 30 seconds, so a second process stays with it.
+static int deliver_silent_push(NSString *bid, NSData *json) {
+    if (!is_in_front(bid) && !wakes_for_push(bid)) {
+        fprintf(stderr, "push: %s has no background mode `remote-notification`\n", bid.UTF8String);
+        return 0;
+    }
+    NSString *text = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    char path[PATH_MAX];
+    uint32_t size = sizeof(path);
+    int ends[2];
+    if (!text || _NSGetExecutablePath(path, &size) != 0 || pipe(ends) != 0) {
+        return 1;
+    }
+    const char *args[] = {path, "push-wake", bid.UTF8String, text.UTF8String, NULL};
+    posix_spawn_file_actions_t files;
+    posix_spawn_file_actions_init(&files);
+    posix_spawn_file_actions_adddup2(&files, ends[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&files, ends[0]);
+    pid_t child = 0;
+    int error = posix_spawn(&child, path, &files, NULL, (char *const *)args, environ);
+    posix_spawn_file_actions_destroy(&files);
+    close(ends[1]);
+    char answer = 0;
+    BOOL delivered = error == 0 && read(ends[0], &answer, 1) == 1 && answer == '0';
+    close(ends[0]);
+    return delivered ? 0 : 1;
 }
 
 static int cmd_push(const char *bid_cstr, const char *json_path) {
@@ -1951,7 +2091,7 @@ static int cmd_push(const char *bid_cstr, const char *json_path) {
         }
         sendErr = answer;
         if (!sendErr) {
-            return 0;
+            return is_silent_push(payload) ? deliver_silent_push(bid, raw) : 0;
         }
         if (!is_missing_service(sendErr)) {
             break;
@@ -2326,6 +2466,9 @@ static int dispatch_controls(const char *sub, int argc, const char *argv[]) {
     }
     if (strcmp(sub, "push") == 0 && argc >= 4) {
         return cmd_push(argv[2], argv[3]);
+    }
+    if (strcmp(sub, "push-wake") == 0 && argc >= 4) {
+        return cmd_push_wake(argv[2], argv[3]);
     }
     if (strcmp(sub, "privacy") == 0 && argc >= 4) {
         return cmd_privacy(argv[2], argv[3], argc >= 5 ? argv[4] : NULL);

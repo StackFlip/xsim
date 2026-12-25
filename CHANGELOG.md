@@ -53,6 +53,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 
 ### Fixed
 
+- Silent pushes reach apps: `simctl push` with `content-available` calls `application(_:didReceiveRemoteNotification:fetchCompletionHandler:)`, wakes or starts apps with the background mode `remote-notification`, and gives them up to 30 seconds. Refresh the runtime for this.
 - Apps can make thumbnails of their files with `QLThumbnailGenerator`. It always failed with "Permission denied", and apps showed only a generic icon.
 - Simulators now start reliably for users whose UID is not 1000, on hosts without `logind`, and on Fedora with SELinux enforcing, and render properly on hosts that cannot share graphics buffers.
 - Heavy host load no longer causes `simctl list` to shut down a working simulator or causes slow app launches to be terminated prematurely.
