@@ -2,6 +2,7 @@
  * Private ABI inferred from the pinned Intel export disassembly. Flag bit1
  * remains unused until its meaning is proved. No bootstrap replacement. */
 #include "display/apple_image.h"
+#include "bootstrap_launch_timeout.h"
 #include "bootstrap_runtime_launch_gate.h"
 extern int getuid(void), geteuid(void), printf(const char *, ...), fflush(void *);
 extern int open(const char *, int, ...), close(int), strcmp(const char *, const char *);
@@ -29,27 +30,6 @@ extern unsigned alarm(unsigned);
 extern void (*signal(int, void (*)(int)))(int);
 extern long write(int, const void *, unsigned long);
 extern void _exit(int);
-
-#define XSIM_LAUNCH_TIMEOUT_ENV "XSIM_BOOTSTRAP_LAUNCH_TIMEOUT_SECS"
-#define XSIM_LAUNCH_TIMEOUT_MIN 10u
-#define XSIM_LAUNCH_TIMEOUT_MAX 900u
-#define XSIM_LAUNCH_TIMEOUT_DEFAULT 120u
-#define XSIM_EXIT_LAUNCH_TIMEOUT 124
-
-/* Parse a strictly decimal value in MIN..=MAX, or 0 for no limit; anything else yields the default. */
-static unsigned xsim_parse_timeout(const char *text)
-{
-    if (!text || !*text) return XSIM_LAUNCH_TIMEOUT_DEFAULT;
-    if (text[0] == '0' && !text[1]) return 0;
-    unsigned long value = 0;
-    for (; *text; ++text) {
-        if (*text < '0' || *text > '9') return XSIM_LAUNCH_TIMEOUT_DEFAULT;
-        value = value * 10 + (unsigned long)(*text - '0');
-        if (value > XSIM_LAUNCH_TIMEOUT_MAX) return XSIM_LAUNCH_TIMEOUT_DEFAULT;
-    }
-    if (value < XSIM_LAUNCH_TIMEOUT_MIN) return XSIM_LAUNCH_TIMEOUT_DEFAULT;
-    return (unsigned)value;
-}
 
 /* The launcher runs under `env -i`; the timeout travels in the child envp after `--`. */
 static unsigned xsim_launch_timeout(char *const *envp)

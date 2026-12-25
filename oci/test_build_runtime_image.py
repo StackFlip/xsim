@@ -917,7 +917,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
 
         manifest_sha, hashes = build_adapters.verify_adapter_sources(OCI_DIR.parent / "adapters")
         self.assertEqual(len(manifest_sha), 64)
-        self.assertEqual(len(hashes), 72)
+        self.assertEqual(len(hashes), 73)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "adapters"

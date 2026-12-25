@@ -375,7 +375,7 @@ tools, which can use the same simulator at the same time.
 | `XSIM_METAL_QUIET` | `1` requests quiet mode when starting `xsim-gpud` directly. |
 | `XSIM_DISABLE_SHM_RING` | Guest boot script only. `1` disables the default shared memory ring. |
 | `XSIM_WEBINSPECTOR_ADDR` | Optional TCP address in the session's spawn environment when no WebInspector Unix socket exists. |
-| `XSIM_BOOTSTRAP_LAUNCH_TIMEOUT_SECS`, `XSIM_APPCTL_INSTALL_TIMEOUT_SECS` | Guest child settings, 10-900 whole seconds. Launch defaults to 120 and the installer wait to 300. `simctl install` sets these to 600 and 300 respectively. |
+| `XSIM_BOOTSTRAP_LAUNCH_TIMEOUT_SECS`, `XSIM_APPCTL_INSTALL_TIMEOUT_SECS` | Guest child settings, 10-900 whole seconds. The first, also the limit of the boot step that registers the host services, defaults to 120, and the installer wait to 300. `simctl install` sets these to 600 and 300 respectively. |
 | `XSIM_XCTEST_HOSTED_TIMEOUT_SECS`, `XSIM_XCTEST_TIMEOUT_SECS` | [Hosted tests](../runtime/xctest_runner.py) use the first valid positive integer seconds in this order. Without either, `--replace-dead` uses 120 s and ordinary runs have no overall command deadline. |
 | `XSIM_IOS_SDK`, `XSIM_SWIFTC` | Paths to `iPhoneSimulator.sdk` and `swiftc` for preparation and corpus builds. Explicit tool arguments win. Fallbacks include the Swift SDK bundle and `PATH` respectively. |
 | `XSIM_IOS_SDK_ROOT` | XCTest developer tools search root before the Apple Artifact Store and Swift SDK bundle. Explicit SDK root overrides discovery. |

@@ -415,6 +415,40 @@ class RuntimeLaunchIdentityTests(unittest.TestCase):
                 self.assertIn("Original launch_sim_spawn result", ir)
 
 
+class HelperTimeLimitTests(unittest.TestCase):
+    """Both boot helpers take their time limit from one setting, so a slow computer needs only one change."""
+
+    clang = shutil.which("clang-19") or shutil.which("clang")
+
+    @unittest.skipUnless(clang, "requires clang")
+    def test_the_setting_is_read_strictly(self) -> None:
+        assert self.clang is not None
+        driver = (
+            "extern char *getenv(const char *); extern int printf(const char *, ...);\n"
+            '#include "bootstrap_launch_timeout.h"\n'
+            'int main(void) { printf("%u", xsim_parse_timeout(getenv(XSIM_LAUNCH_TIMEOUT_ENV))); return 0; }\n'
+        )
+        cases = {None: 120, "": 120, "0": 0, "10": 10, "900": 900, "9": 120, "901": 120, "00": 120, "-1": 120}
+        cases |= {" 20": 120, "20s": 120, "99999999999999999999999": 120}
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory) / "limit"
+            command = [self.clang, "-std=c11", "-Wall", "-Werror", "-I", KERNEL_ADAPTERS, "-x", "c", "-", "-o", program]
+            subprocess.run(command, input=driver, text=True, check=True)
+            for value, seconds in cases.items():
+                with self.subTest(value=value):
+                    env = {} if value is None else {"XSIM_BOOTSTRAP_LAUNCH_TIMEOUT_SECS": value}
+                    result = subprocess.run([program], env=env, capture_output=True, text=True, check=True)
+                    self.assertEqual(result.stdout, str(seconds))
+
+    def test_no_helper_has_its_own_fixed_limit(self) -> None:
+        for name in ("bootstrap_runtime_launch.c", "bootstrap_host_rendezvous.c"):
+            with self.subTest(name=name):
+                source = (KERNEL_ADAPTERS / name).read_text()
+                self.assertTrue('#include "bootstrap_launch_timeout.h"' in source)
+                self.assertEqual(re.findall(r"alarm\([1-9]\d*\)", source), [])
+                self.assertTrue("signal(14, xsim_on_alarm);\n    alarm(xsim_" in source)
+
+
 class FilesystemSymbolNameTests(unittest.TestCase):
     """Only x86_64 Darwin has $INODE64 variants; arm64 started with the 64-bit inode ABI."""
 

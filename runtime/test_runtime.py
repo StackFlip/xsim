@@ -1884,7 +1884,7 @@ class RuntimeUnitTests(unittest.TestCase):
         # An app that FrontBoard reports as exited never recovers, so both commands replace it at once.
         self.assertIn("if (is_reported_exited(openErr) && query_fbs_pid(sysSvc, bid) > 0) {", source)
         self.assertIn("if (exited && runningPid > 0) {", source)
-        launcher = (REPO_ROOT / "adapters" / "kernel" / "bootstrap_runtime_launch.c").read_text()
+        launcher = (REPO_ROOT / "adapters" / "kernel" / "bootstrap_launch_timeout.h").read_text()
         (budget,) = re.findall(r"APP_START_SECS = (\d+);", source)
         (watchdog,) = re.findall(r"#define XSIM_LAUNCH_TIMEOUT_DEFAULT (\d+)u", launcher)
         self.assertLess(int(budget) + 30, int(watchdog))

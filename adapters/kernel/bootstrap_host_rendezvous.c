@@ -2,6 +2,7 @@
  * The original liblaunch_sim owns the wire protocol. No Apple file changes. */
 #include <stddef.h>
 #include <stdint.h>
+#include "bootstrap_launch_timeout.h"
 
 extern uint32_t mach_task_self_;
 extern int task_get_special_port(uint32_t, int, uint32_t *);
@@ -18,6 +19,9 @@ extern unsigned long strtoul(const char *, char **, int);
 extern int proc_pidinfo(int, int, uint64_t, void *, int);
 extern int task_info(uint32_t, int, void *, uint32_t *);
 extern unsigned alarm(unsigned);
+extern void (*signal(int, void (*)(int)))(int);
+extern long write(int, const void *, unsigned long);
+extern void _exit(int);
 extern int usleep(unsigned);
 extern int access(const char *, int);
 
@@ -63,6 +67,16 @@ static void result(const char *operation, const char *name, int error, uint32_t 
     fflush(0);
 }
 
+static void xsim_on_alarm(int sig)
+{
+    static const char msg[] =
+        "bootstrap-host-rendezvous: timed out waiting for the host services (SIGALRM); "
+        "raise " XSIM_LAUNCH_TIMEOUT_ENV " (10..=900 seconds, 0 for no limit)\n";
+    (void)sig;
+    write(2, msg, sizeof msg - 1);
+    _exit(XSIM_EXIT_LAUNCH_TIMEOUT);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) return 64;
@@ -86,7 +100,8 @@ int main(int argc, char **argv)
          before.ruid != expected_start ||
          before.uid != expected_start ||
          before.suid != expected_start)) return 77;
-    alarm(120);
+    signal(14, xsim_on_alarm);
+    alarm(xsim_parse_timeout(getenv(XSIM_LAUNCH_TIMEOUT_ENV)));
     /* Metal is checked only when staged and is never exported into the child namespace. */
     unsigned service_count = getenv("XSIM_REQUIRE_METAL") ? 5u : 4u;
     const char *fail_marker = getenv("XSIM_BOOTSTRAP_FAIL_MARKER");
