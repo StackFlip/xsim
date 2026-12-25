@@ -45,6 +45,10 @@ absolute directory overrides. The defaults below use shell notation.
     `--network=host` for `host`). Both engines also accept `host-raw` for
     `--network=host`; `host-raw` on Podman does not reach the Home screen at
     the moment.
+  - When Podman's `pasta` refuses to start because the computer has no network,
+    the simulator starts with `slirp4netns` instead, and apps are online as soon
+    as the network returns. Without `slirp4netns` it starts with a loopback
+    address only.
 - `XSIM_GPUD_BIN` and `XSIM_SERVE_BIN` override executable paths. The
   [launcher](../crates/xsim-simctl/src/session.rs) looks for `xsim-gpud` and
   `xsim-serve` beside the current executable, then on `PATH`.

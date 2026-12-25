@@ -1428,6 +1428,76 @@ fn run_with_image_retry(
     Ok(first)
 }
 
+/// Start the container once more when it failed only because the computer has no network.
+fn retry_offline(
+    first: process::Output,
+    prog: &str,
+    argv: &[String],
+    layout: &DeviceLayout,
+    env_vars: &BTreeMap<String, String>,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<process::Output, String> {
+    let Some(network) = offline_network(argv, &first, slirp4netns_available(env_vars)) else {
+        return Ok(first);
+    };
+    on_progress(network.message);
+    launch_detached_container(prog, &network.replace(argv), layout, env_vars)
+}
+
+const PASTA_OPTION: &str = "--network=pasta:";
+
+/// The network of a simulator that starts while the computer has none.
+struct OfflineNetwork {
+    option: &'static str,
+    message: &'static str,
+}
+
+impl OfflineNetwork {
+    fn replace(&self, argv: &[String]) -> Vec<String> {
+        argv.iter()
+            .map(|arg| {
+                if arg.starts_with(PASTA_OPTION) {
+                    self.option.to_owned()
+                } else {
+                    arg.clone()
+                }
+            })
+            .collect()
+    }
+}
+
+/// `pasta` copies the addresses of the computer into the container. Its older versions refuse to
+/// start when there are none. `slirp4netns` has its own addresses, so apps are online again as soon
+/// as the computer is.
+fn offline_network(
+    argv: &[String],
+    out: &process::Output,
+    has_slirp4netns: bool,
+) -> Option<OfflineNetwork> {
+    let option = argv.iter().find(|arg| arg.starts_with(PASTA_OPTION))?;
+    if out.status.success()
+        || !String::from_utf8_lossy(&out.stderr).contains("External interface not usable")
+    {
+        return None;
+    }
+    // `pasta:-T,auto` forwards the ports of the computer's loopback address.
+    let forwards_loopback = option.contains("-T,auto");
+    Some(match (has_slirp4netns, forwards_loopback) {
+        (true, false) => OfflineNetwork {
+            option: "--network=slirp4netns",
+            message: "xsim: this computer has no network. Apps go online when it returns.",
+        },
+        (true, true) => OfflineNetwork {
+            option: "--network=slirp4netns",
+            message: "xsim: this computer has no network. Apps go online when it returns, but cannot reach the ports of this computer until you restart the simulator with a network. Or list the ports in XSIM_ALLOW_HOST_PORTS.",
+        },
+        (false, _) => OfflineNetwork {
+            option: "--network=none",
+            message: "xsim: this computer has no network. Apps stay offline until you restart the simulator with a network.",
+        },
+    })
+}
+
 fn startup_budget_secs(env: &BTreeMap<String, String>) -> Option<u64> {
     env.get("XSIM_BOOT_TIMEOUT_SECS")
         .or_else(|| env.get("XSIM_BOOTSTATUS_TIMEOUT_SECS"))
@@ -1532,7 +1602,8 @@ fn start_daemons_and_launch_container(
         ));
         let run_res = run_with_image_retry(engine, image_ref, env_vars, on_progress, || {
             launch_detached_container(prog, argv, layout, env_vars)
-        });
+        })
+        .and_then(|out| retry_offline(out, prog, argv, layout, env_vars, on_progress));
         let p_res = p
             .join()
             .unwrap_or_else(|_| Err("power daemon spawn panicked".to_owned()));
@@ -1706,14 +1777,20 @@ fn runtime_options(
 }
 
 fn pasta_available(env_vars: &BTreeMap<String, String>) -> bool {
-    if Path::new("/usr/bin/pasta").is_file()
-        || Path::new("/usr/libexec/podman/pasta").is_file()
-        || Path::new("/usr/local/bin/pasta").is_file()
-    {
-        return true;
-    }
+    network_helper_available("pasta", env_vars)
+}
+
+fn slirp4netns_available(env_vars: &BTreeMap<String, String>) -> bool {
+    network_helper_available("slirp4netns", env_vars)
+}
+
+fn network_helper_available(name: &str, env_vars: &BTreeMap<String, String>) -> bool {
     let path_var = env_vars.get("PATH").map_or("", String::as_str);
-    std::env::split_paths(path_var).any(|dir| dir.join("pasta").is_file())
+    ["/usr/bin", "/usr/libexec/podman", "/usr/local/bin"]
+        .into_iter()
+        .map(PathBuf::from)
+        .chain(std::env::split_paths(path_var))
+        .any(|dir| dir.join(name).is_file())
 }
 
 fn resolve_container_network_mode(
@@ -4494,6 +4571,76 @@ esac
             fs::remove_file(cached)?;
         }
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn starts_with_another_network_when_the_computer_has_none()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = PathBuf::from(format!("/tmp/xsim-offline-{}", now_nanos()));
+        let (paths, _, _) = make_synthetic_boot_inputs(&root, "DEV");
+        let layout = device_layout(&paths, "DEV");
+        fs::create_dir_all(&layout.host_logs_dir)?;
+        let env = BTreeMap::new();
+        let (prog, log) = (root.join("podman"), root.join("networks"));
+        fs::write(
+            &prog,
+            format!(
+                r#"#!/bin/sh
+for a; do case "$a" in --network=*) echo "$a" >> '{log}';; esac; done
+case "$*" in
+*pasta*broken*) echo 'Error: pasta failed with exit code 1: Invalid port' >&2; exit 125;;
+*pasta*) printf 'Error: pasta failed with exit code 1:\nExternal interface not usable\n' >&2; exit 125;;
+esac
+"#,
+                log = log.display()
+            ),
+        )?;
+        make_executable(&prog)?;
+        let prog = prog.to_string_lossy();
+        let start = |network: &str, image: &str| -> Result<_, Box<dyn std::error::Error>> {
+            fs::write(&log, "")?;
+            let argv = ["run", network, image].map(String::from);
+            let first = launch_detached_container(&prog, &argv, &layout, &env)?;
+            let mut progress = Vec::new();
+            let mut on_progress = |text: &str| progress.push(text.to_owned());
+            let out = retry_offline(first, &prog, &argv, &layout, &env, &mut on_progress)?;
+            let networks = fs::read_to_string(&log)?.lines().count();
+            Ok((out.status.success(), networks, progress.len()))
+        };
+        assert_eq!(start("--network=pasta:-T,none", "image")?, (true, 2, 1));
+        assert_eq!(start("--network=pasta:-T,none", "broken")?, (false, 1, 0));
+        assert_eq!(start("--network=host", "image")?, (true, 1, 0));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn offline_network_depends_on_the_helper_and_the_forwarded_ports()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::process::ExitStatusExt as _;
+        let failed = |stderr: &str| process::Output {
+            status: process::ExitStatus::from_raw(0x7d00),
+            stdout: Vec::new(),
+            stderr: stderr.into(),
+        };
+        let argv = |ports: &str| ["run", ports, "--user", "image"].map(String::from).to_vec();
+        let isolated = argv("--network=pasta:-T,none,-U,none");
+        let forwarded = argv("--network=pasta:-T,auto,-t,none");
+        let offline = failed("External interface not usable");
+        for (argv, helper, option, hint) in [
+            (&isolated, true, "--network=slirp4netns", false),
+            (&forwarded, true, "--network=slirp4netns", true),
+            (&isolated, false, "--network=none", false),
+        ] {
+            let network = offline_network(argv, &offline, helper).ok_or("no other network")?;
+            assert_eq!(network.replace(argv), ["run", option, "--user", "image"]);
+            assert_eq!(network.message.contains("XSIM_ALLOW_HOST_PORTS"), hint);
+        }
+        assert!(offline_network(&isolated, &failed("name in use"), true).is_none());
+        let mut started = failed("External interface not usable");
+        started.status = process::ExitStatus::from_raw(0);
+        assert!(offline_network(&isolated, &started, true).is_none());
         Ok(())
     }
 
