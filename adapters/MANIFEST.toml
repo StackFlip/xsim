@@ -305,7 +305,7 @@ sha256 = "b07f579374f00bf7f7bdeb0109db4817c8b35a616792cd00a24ffcd78648d8f9"
 [[files]]
 path = "kernel/filesystem_enumeration_bridge.c"
 group = "kernel"
-sha256 = "be5f17eef223b843f639bf96b749b8d262cf9268be338052b27a1bf207b1dc10"
+sha256 = "066591b23afc726382fd30cda337aeb3286a42e5c54f84a2525c67d6878b9e78"
 
 [[files]]
 path = "kernel/filesystem_private_dispatch.h"

@@ -115,7 +115,20 @@ struct xsim_fs64 {
 };
 _Static_assert(sizeof(struct xsim_fs64) == 2168, "Darwin statfs64 ABI");
 
-struct xsim_attrs;
+/* struct attrlist */
+struct xsim_attrs {
+    uint16_t count;
+    uint16_t reserved;
+    uint32_t common;
+    uint32_t volume;
+    uint32_t directory;
+    uint32_t file;
+    uint32_t fork;
+};
+#define XSIM_ATTR_CMN_FSID 4U
+
+extern long xsim_sys_getattrlist(const char *, const void *, void *, size_t, unsigned long);
+extern long xsim_sys_fgetattrlist(int, const void *, void *, size_t, unsigned long);
 extern long xsim_identity_getfsstat(void *, size_t, int, int);
 extern long xsim_identity_fstat(int, void *, int);
 extern long xsim_identity_statat(int, const char *, void *, int, int);
@@ -469,6 +482,43 @@ static int xsim_apply_linux_statfs(struct xsim_fs64 *out, const uint64_t lfs[15]
     return 0;
 }
 
+/* Darling's statfs reports the Linux device number as f_fsid. stat(),
+ * getattrlist() and getfsstat() report the simulator's own volume number, and
+ * on Darwin all four agree. The path is used when it is not NULL. When the
+ * number is not available, the answer keeps Darling's. */
+static void xsim_set_volume_number(const char *path, int fd, void *buffer)
+{
+    static const struct xsim_attrs wanted = {.count = 5, .common = XSIM_ATTR_CMN_FSID};
+    struct {
+        uint32_t length;
+        uint32_t fsid[2];
+    } answer = {0, {0, 0}};
+    long result = path != NULL ? xsim_sys_getattrlist(path, &wanted, &answer, sizeof(answer), 0)
+                               : xsim_sys_fgetattrlist(fd, &wanted, &answer, sizeof(answer), 0);
+    if (result == 0) {
+        xsim_fs_copy((unsigned char *)buffer + offsetof(struct xsim_fs64, fsid), answer.fsid,
+                     sizeof(answer.fsid));
+    }
+}
+
+static int xsim_volume_statfs(const char *path, void *buffer)
+{
+    int rc = xsim_orig_statfs64(path, buffer);
+    if (rc == 0) {
+        xsim_set_volume_number(path, -1, buffer);
+    }
+    return rc;
+}
+
+static int xsim_volume_fstatfs(int fd, void *buffer)
+{
+    int rc = xsim_orig_fstatfs64(fd, buffer);
+    if (rc == 0) {
+        xsim_set_volume_number(NULL, fd, buffer);
+    }
+    return rc;
+}
+
 int statfs(const char *path, void *buffer)
 {
     if (path != NULL && buffer != NULL) {
@@ -490,7 +540,7 @@ int statfs(const char *path, void *buffer)
                         return 0;
                     }
                 } else {
-                    int rc = xsim_orig_statfs64(path, buffer);
+                    int rc = xsim_volume_statfs(path, buffer);
                     if (rc == 0) {
                         xsim_fs_copy(&out, buffer, sizeof(out));
                         xsim_fs_cache_store(st.mnt_id, &out);
@@ -500,7 +550,7 @@ int statfs(const char *path, void *buffer)
             }
         }
     }
-    return xsim_orig_statfs64(path, buffer);
+    return xsim_volume_statfs(path, buffer);
 }
 
 int fstatfs(int fd, void *buffer)
@@ -522,7 +572,7 @@ int fstatfs(int fd, void *buffer)
                     return 0;
                 }
             } else {
-                int rc = xsim_orig_fstatfs64(fd, buffer);
+                int rc = xsim_volume_fstatfs(fd, buffer);
                 if (rc == 0) {
                     xsim_fs_copy(&out, buffer, sizeof(out));
                     xsim_fs_cache_store(st.mnt_id, &out);
@@ -531,7 +581,7 @@ int fstatfs(int fd, void *buffer)
             }
         }
     }
-    return xsim_orig_fstatfs64(fd, buffer);
+    return xsim_volume_fstatfs(fd, buffer);
 }
 
 #if defined(__APPLE__) && !defined(XSIM_TEST_FS_BRIDGE)

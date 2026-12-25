@@ -66,6 +66,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - Two-finger gestures such as pinch and rotate now work instead of dropping the second touch.
 - `simctl push` waits for the notification service of a simulator that has just started, instead of failing. Refresh the runtime for this fix.
 - `simctl ui <device> content_size` prints `large`, the standard size, on a new simulator instead of `unknown`. Refresh the runtime for this fix.
+- `statfs` and `stat` report the same volume number for a file, as on macOS. Refresh the runtime for this fix.
 - `simctl io recordVideo` now saves a complete movie when you end it with Ctrl-C, and the movie is as long as the recording. Before, it ran too fast whenever the screen stood still.
 - `simctl push` refuses a payload that Apple's tool refuses: larger than 4,096 bytes, or without `aps`. `simctl status_bar override` without any value is an error too.
 - When the guest runtime server crashes, the simulator now transitions cleanly to `Shutdown` and can be booted again.

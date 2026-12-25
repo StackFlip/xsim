@@ -169,6 +169,22 @@ long xsim_identity_statat(int dir, const char *p, void *buf, int fl, int abi) {
 long xsim_sys_getattrlistbulk(int fd, const struct xsim_attrs *a, void *b, size_t n, uint64_t o) {
     (void)fd; (void)a; (void)b; (void)n; (void)o; return 0;
 }
+static long mock_fsid_rc;
+static long give_fsid(const void *attrs, void *buf, size_t n) {
+    const struct xsim_attrs *a = attrs;
+    assert(a->count == 5 && a->common == 4U && !a->volume && !a->directory && !a->file && !a->fork);
+    assert(n == 12);
+    if (mock_fsid_rc < 0) return mock_fsid_rc;
+    const uint32_t record[3] = {12, 0x55667788U, 9};
+    memcpy(buf, record, sizeof(record));
+    return 0;
+}
+long xsim_sys_getattrlist(const char *p, const void *a, void *b, size_t n, unsigned long o) {
+    assert(p && !o); return give_fsid(a, b, n);
+}
+long xsim_sys_fgetattrlist(int fd, const void *a, void *b, size_t n, unsigned long o) {
+    assert(fd >= 0 && !o); return give_fsid(a, b, n);
+}
 int xsim_orig_statfs64(const char *p, void *buf) {
     (void)p;
     orig_statfs_calls++;
@@ -232,12 +248,19 @@ int main(void) {
     struct xsim_fs64 fsb;
     mock_lfs[1] = 8192; mock_lfs[2] = 500; mock_lfs[3] = 200; mock_lfs[4] = 150; mock_lfs[5] = 1000; mock_lfs[6] = 900;
     assert(statfs("/Volumes/SystemRoot/var/lib/xsim/overlay/System/Foo", &fsb) == 0);
-    assert(orig_statfs_calls == 1 && fsb.fsid[0] == 77);
+    assert(orig_statfs_calls == 1 && fsb.fsid[0] == 0x55667788U && fsb.fsid[1] == 9);
     assert(statfs("/Volumes/SystemRoot/var/lib/xsim/overlay/System/Foo", &fsb) == 0);
-    assert(orig_statfs_calls == 1 && fsb.fsid[0] == 77 && fsb.bsize == 8192 && fsb.blocks == 500 && fsb.bfree == 200);
+    assert(orig_statfs_calls == 1 && fsb.fsid[0] == 0x55667788U);
+    assert(fsb.bsize == 8192 && fsb.blocks == 500 && fsb.bfree == 200);
     assert(strcmp(fsb.typename, "apfs") == 0);
     assert(fstatfs(5, &fsb) == 0 && orig_fstatfs_calls == 0 && fsb.bavail == 150);
     assert(statfs("/System/Library/Foo", &fsb) == 0 && orig_statfs_calls == 2);
+    /* 5. The volume number is the st_dev of stat, also without the cache */
+    assert(fsb.fsid[0] == 0x55667788U && fsb.fsid[1] == 9 && fsb.blocks == 100);
+    mock_stx.mnt_id = 434343ULL;
+    assert(fstatfs(5, &fsb) == 0 && orig_fstatfs_calls == 1 && fsb.fsid[0] == 0x55667788U);
+    mock_fsid_rc = -2;
+    assert(statfs("/System/Library/Foo", &fsb) == 0 && fsb.fsid[0] == 77 && mock_errno == 0);
     return 0;
 }
 """
