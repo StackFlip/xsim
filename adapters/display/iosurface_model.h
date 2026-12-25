@@ -75,12 +75,15 @@ _Static_assert(offsetof(struct xsim_plane_state, bytes_per_element) == 0x28, "pl
 _Static_assert(offsetof(struct xsim_plane_state, element_width) == 0x2a, "plane element width");
 _Static_assert(offsetof(struct xsim_plane_state, element_height) == 0x2b, "plane element height");
 
-static inline void xsim_plane_state_fill(struct xsim_plane_state *s, const struct xsim_surface_plane *p)
+/* The client computes a plane's address from the start of the mapping, so its
+ * offset includes the header page (`pixel_offset`). */
+static inline void xsim_plane_state_fill(struct xsim_plane_state *s, const struct xsim_surface_plane *p,
+                                         uint32_t pixel_offset)
 {
     *s = (struct xsim_plane_state){0};
     s->width = p->width;
     s->height = p->height;
-    s->offset = p->offset;
+    s->offset = pixel_offset + p->offset;
     s->bytes_per_row = p->bytes_per_row;
     s->size = p->size;
     s->bytes_per_element = (uint16_t)p->bytes_per_element;

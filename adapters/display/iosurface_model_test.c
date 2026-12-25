@@ -30,11 +30,11 @@ static void test_plane_state_fill_and_packed(void)
                              geom.allocation_bytes, 1, &plane0) == -1);
 
     struct xsim_plane_state wire;
-    xsim_plane_state_fill(&wire, &plane0);
+    xsim_plane_state_fill(&wire, &plane0, 4096);
     assert(wire.unloaded_sentinel == 0);
     assert(wire.width == 64);
     assert(wire.height == 32);
-    assert(wire.offset == 0);
+    assert(wire.offset == 4096);
     assert(wire.bytes_per_row == geom.bytes_per_row);
     assert(wire.size == plane0.size);
     assert(wire.bytes_per_element == 4);
@@ -69,9 +69,10 @@ static void test_synthesized_yuv_formats(void)
         assert(uv_plane.offset >= y_plane.size);
 
         struct xsim_plane_state wire;
-        xsim_plane_state_fill(&wire, &uv_plane);
+        /* The client adds the offset to the start of the mapping, where the header page is. */
+        xsim_plane_state_fill(&wire, &uv_plane, 4096);
         assert(wire.width == 96 && wire.height == 54);
-        assert(wire.offset == uv_plane.offset);
+        assert(wire.offset == 4096 + uv_plane.offset);
         assert(wire.bytes_per_row == uv_plane.bytes_per_row);
         assert(wire.bytes_per_element == 2);
     }

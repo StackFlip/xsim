@@ -415,6 +415,20 @@ class RuntimeLaunchIdentityTests(unittest.TestCase):
                 self.assertIn("Original launch_sim_spawn result", ir)
 
 
+class SurfaceModelTests(unittest.TestCase):
+    clang = shutil.which("clang-19") or shutil.which("clang")
+
+    @unittest.skipUnless(clang, "requires clang")
+    def test_layout_of_shared_surfaces(self) -> None:
+        assert self.clang is not None
+        display = KERNEL_ADAPTERS.parent / "display"
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory) / "model"
+            source = display / "iosurface_model_test.c"
+            subprocess.run([self.clang, "-std=gnu11", "-Wall", "-Werror", source, "-o", program], check=True)
+            subprocess.run([program], check=True, stdout=subprocess.DEVNULL)
+
+
 class HelperTimeLimitTests(unittest.TestCase):
     """Both boot helpers take their time limit from one setting, so a slow computer needs only one change."""
 

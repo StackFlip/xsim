@@ -38,6 +38,7 @@ extern unsigned long IOSurfaceGetHeight(const void *);
 extern unsigned long IOSurfaceGetBytesPerRow(const void *);
 extern unsigned long IOSurfaceGetBytesPerElement(const void *);
 extern unsigned long IOSurfaceGetAllocSize(const void *);
+extern unsigned long IOSurfaceGetPlaneCount(const void *);
 extern uint32_t IOSurfaceGetPixelFormat(const void *);
 extern uint32_t IOSurfaceGetID(const void *);
 extern uint32_t IOSurfaceGetSeed(const void *);
@@ -196,6 +197,8 @@ struct TrackedIosurfaceTexture {
     unsigned long height;
     unsigned long bytes_per_row;
     unsigned long bytes_per_element;
+    /* Start of the plane in the pixels, and the bytes from there to the end of the surface. */
+    unsigned long plane_offset;
     unsigned long alloc_size;
     uint32_t pixel_format;
     uint32_t last_seed;
@@ -1326,6 +1329,7 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
                                      unsigned long width, unsigned long height,
                                      unsigned long bytes_per_row,
                                      unsigned long bytes_per_element,
+                                     unsigned long plane_offset,
                                      unsigned long alloc_size,
                                      uint32_t pixel_format, uint32_t seed)
 {
@@ -1346,6 +1350,7 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
         existing->height = height;
         existing->bytes_per_row = bytes_per_row;
         existing->bytes_per_element = bytes_per_element;
+        existing->plane_offset = plane_offset;
         existing->alloc_size = alloc_size;
         existing->pixel_format = pixel_format;
         existing->last_seed = seed;
@@ -1367,6 +1372,7 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
                 tracked_iosurface_textures[i].height = height;
                 tracked_iosurface_textures[i].bytes_per_row = bytes_per_row;
                 tracked_iosurface_textures[i].bytes_per_element = bytes_per_element;
+                tracked_iosurface_textures[i].plane_offset = plane_offset;
                 tracked_iosurface_textures[i].alloc_size = alloc_size;
                 tracked_iosurface_textures[i].pixel_format = pixel_format;
                 tracked_iosurface_textures[i].last_seed = seed;
@@ -2245,14 +2251,6 @@ static void handle_vulkan_new_iosurface_texture(struct Peer *peer, uint64_t seq,
                (unsigned long long)seq, (unsigned)cmd_op, emsg);
         return;
     }
-    if (plane != 0u) {
-        const char *emsg = "non-zero iosurface plane unsupported";
-        set_new_object_failure_reply(reply, 1, emsg);
-        printf("metal-sim-server reply seq=%llu messageType=13 op=%u plane=%u error=\"%s\"\n",
-               (unsigned long long)seq, (unsigned)cmd_op, (unsigned)plane, emsg);
-        return;
-    }
-
     uint32_t port = xpc_dictionary_copy_mach_send(event, "iosurface");
     if (!port) {
         const char *emsg = "missing iosurface mach port";
@@ -2276,10 +2274,31 @@ static void handle_vulkan_new_iosurface_texture(struct Peer *peer, uint64_t seq,
     unsigned long surf_h = IOSurfaceGetHeight(surface);
     unsigned long bpr = IOSurfaceGetBytesPerRow(surface);
     unsigned long bpe = IOSurfaceGetBytesPerElement(surface);
+    unsigned long plane_offset = 0;
     unsigned long alloc_size = IOSurfaceGetAllocSize(surface);
     uint32_t fmt = IOSurfaceGetPixelFormat(surface);
     uint32_t seed = IOSurfaceGetSeed(surface);
     uint32_t surf_id = IOSurfaceGetID(surface);
+    unsigned long planes = IOSurfaceGetPlaneCount(surface);
+    struct xsim_surface_plane part;
+    if (planes ? xsim_iosurface_copy_plane(surface, plane, &part) != 0 || part.offset > alloc_size : plane != 0u) {
+        CFRelease(surface);
+        const char *emsg = "the iosurface does not have this plane";
+        set_new_object_failure_reply(reply, 1, emsg);
+        printf("metal-sim-server reply seq=%llu messageType=13 op=%u plane=%u planes=%lu error=\"%s\"\n",
+               (unsigned long long)seq, (unsigned)cmd_op, (unsigned)plane, planes, emsg);
+        return;
+    }
+    if (planes) {
+        surf_w = part.width;
+        surf_h = part.height;
+        bpr = part.bytes_per_row;
+        bpe = part.bytes_per_element;
+        plane_offset = part.offset;
+        alloc_size -= part.offset;
+        /* Vulkan textures are shared by surface ID, and the planes of a surface are different textures. */
+        surf_id = 0;
+    }
     uint32_t desc_w = 0;
     uint32_t desc_h = 0;
     memcpy(&desc_w, cmd_bytes + 16, 4);
@@ -2305,7 +2324,7 @@ static void handle_vulkan_new_iosurface_texture(struct Peer *peer, uint64_t seq,
             gpu_surface_seed_clear(surf_id);
         }
         if (track_iosurface_texture(peer->process_ref, r32, surf_id, gpu_shared, surface,
-                                    width, height, bpr, bpe, alloc_size, fmt, seed) != 0) {
+                                    width, height, bpr, bpe, plane_offset, alloc_size, fmt, seed) != 0) {
             CFRelease(surface);
             const char *emsg = "iosurface texture table full";
             set_new_object_failure_reply(reply, 1, emsg);
@@ -3464,6 +3483,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
             continue;
         }
         const unsigned char *base = (const unsigned char *)IOSurfaceGetBaseAddress(ti->surface);
+        if (base) base += ti->plane_offset;
         if (base && !ti->synced_once && cur_seed == ti->last_seed &&
             !has_any_nonzero_byte(base, copy_bytes)) {
             IOSurfaceUnlock(ti->surface, 1u, 0);
@@ -3510,11 +3530,11 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
                     memset(&smem, 0, sizeof(smem));
                     if (xsim_iosurface_copy_memory(ti->surface, &smem) == 0 &&
                         smem.name[0] != '\0' &&
-                        (uint64_t)smem.pixel_offset <= smem.mapping_bytes) {
+                        (uint64_t)smem.pixel_offset + ti->plane_offset <= smem.mapping_bytes) {
                         int sfd = shm_open(smem.name, DARWIN_O_RDONLY, 0);
                         if (sfd >= 0) {
                             ti->shm_fd = sfd;
-                            ti->shm_pixel_offset = (uint64_t)smem.pixel_offset;
+                            ti->shm_pixel_offset = (uint64_t)smem.pixel_offset + ti->plane_offset;
                             ti->shm_mapping_bytes = smem.mapping_bytes;
                         }
                     }
@@ -3802,7 +3822,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
                         int lrc = IOSurfaceLock(ti->surface, 0u, 0);
                         void *base = (lrc == 0) ? IOSurfaceGetBaseAddress(ti->surface) : 0;
                         if (base) {
-                            memcpy(base, tmp_tex, read_len);
+                            memcpy((unsigned char *)base + ti->plane_offset, tmp_tex, read_len);
                         }
                         if (lrc == 0) {
                             IOSurfaceUnlock(ti->surface, 0u, 0);

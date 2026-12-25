@@ -57,6 +57,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - A new simulator whose first start takes longer than about 7 minutes, for example on a busy hard disk, now reaches the Home screen instead of staying on the Apple logo.
 - The share sheet shows its content instead of staying empty.
 - Many more of Apple's frameworks work in apps instead of failing with a connection error: alarms, Live Text, passkey requests, Wallet, CallKit, MIDI, file providers, Shortcuts, Screen Time and Translation.
+- Core Image, Metal and Vision handle video pictures (`420f` and `420v` pixel buffers) correctly, so video filters no longer give damaged pictures and text recognition finds text. Refresh the runtime for this fix.
 - `simctl spawn` and `simctl launch --console` end when a script stops them with `kill -INT`, also when it started them in the background.
 - Newly installed apps no longer miss their widgets, share extensions, and notification extensions after some starts of a simulator.
 - Two-finger gestures such as pinch and rotate now work instead of dropping the second touch.
