@@ -78,6 +78,42 @@ class DeviceTypeTests(unittest.TestCase):
             self.assertEqual(len(fallbacks), phone.gpu + 1, phone.name)
             self.assertNotIn(f"APPLE{phone.gpu}", fallbacks, phone.name)
 
+    def test_every_phone_has_the_sensor_of_its_specification(self) -> None:
+        for phone in device_types.PHONES:
+            answers = phone.capabilities()["capabilities"]
+            assert isinstance(answers, dict)
+            sensors = {name for name in ("pearl-id", "touch-id") if answers.get(name) is True}
+            square = phone.name.startswith("iPhone SE")
+            self.assertEqual(sensors, {"touch-id"} if square else {"pearl-id"}, phone.name)
+
+    def test_every_graphics_chip_reads_astc_pictures(self) -> None:
+        for phone in device_types.PHONES:
+            answers = phone.capabilities()["capabilities"]
+            assert isinstance(answers, dict)
+            self.assertIs(answers.get("ASTC"), True, phone.name)
+            self.assertGreaterEqual(phone.gpu, 2, phone.name)  # Apple1 is the only family without it.
+
+    def test_the_dynamic_island_follows_the_specification(self) -> None:
+        # Among our phones, the screens with the rounder corners are the ones that have it.
+        for phone in device_types.PHONES:
+            answers = phone.capabilities()["capabilities"]
+            assert isinstance(answers, dict)
+            self.assertEqual(answers.get("DeviceSupportsDynamicIsland") is True, phone.corner_radius >= 55, phone.name)
+
+    def test_lists_have_the_margins_of_the_phone(self) -> None:
+        wide = {}
+        for phone in device_types.PHONES:
+            answers = phone.capabilities()["capabilities"]
+            assert isinstance(answers, dict)
+            wide[phone.name] = answers.get("IsLargeFormatPhone") is True
+        # Published measurements: 20 points on the iPhone 11, 12 and 13, and 16 on phones with a Home button.
+        self.assertTrue(wide["iPhone 11"] and wide["iPhone 13"])
+        self.assertFalse(wide["iPhone SE (3rd generation)"])
+        self.assertEqual(
+            [name for name, large in wide.items() if not large],
+            [device_types.NARROW_LISTS, "iPhone SE (3rd generation)"],
+        )
+
     def test_cameras_are_not_promised(self) -> None:
         for phone in device_types.PHONES:
             answers = phone.capabilities()["capabilities"]

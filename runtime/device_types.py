@@ -3,10 +3,13 @@
 Every value is a published fact:
 - pixels and pixels per inch: the "Tech Specs" page of each iPhone on support.apple.com and apple.com;
 - model and board names: the public firmware index (api.ipsw.me/v4/devices), the board without its "AP" ending;
-- the Action button and the solid-state Home button: the same specification pages;
+- the Action button, solid-state Home button, Face ID, Touch ID and Dynamic Island: the same specification pages;
 - memory: the published teardowns and benchmark listings of each iPhone, as Apple does not state it;
-- the generation of the graphics chip: Apple's "Metal Feature Set Tables";
+- the generation of the graphics chip, and that each reads ASTC pictures: Apple's "Metal Feature Set Tables";
 - the features every iPhone has: "Required device capabilities" in Apple's developer documentation;
+- wide or narrow margins of lists: published measurements (20 points on the iPhone 11 and 12, 16 on the iPhone 8:
+  engineering.monday.com/?p=9972; 20 on the iPhone 12 and 13: developer.apple.com/forums/thread/697910), and for the
+  iPhone 17e the position of its lists on the screen;
 - corner radius: the table inside UIKit in Apple's iOS runtime, which looks a screen up by its size and radius.
 """
 
@@ -33,6 +36,10 @@ FEATURES = (
     "sms",
     "telephony",
     "wifi",
+)
+NARROW_LISTS = "iPhone 17e"  # The only one without a Home button whose lists begin 16 points from the edge, not 20.
+DYNAMIC_ISLAND = frozenset(
+    ("iPhone 15", "iPhone 16", "iPhone 16 Pro", "iPhone 16 Pro Max", "iPhone 17", "iPhone 17 Pro"),
 )
 
 
@@ -88,13 +95,18 @@ class Phone:
             "graphicsFeatureSetClass": f"APPLE{self.gpu}",
             "graphicsFeatureSetFallbacks": graphics_fallbacks(self.gpu),
             "HasThinBezel": True,
+            # Without it iOS stores its pictures and gradients in formats with fewer colours.
+            "ASTC": True,
         }
         if self.action_button:
             answers["RingerButtonCapability"] = True
+        if self.name in DYNAMIC_ISLAND:
+            answers["DeviceSupportsDynamicIsland"] = True
         if self.corner_radius:
             answers |= {
                 "HomeButtonType": 2,  # No Home button.
-                "IsLargeFormatPhone": True,
+                "pearl-id": True,  # Face ID.
+                "IsLargeFormatPhone": self.name != NARROW_LISTS,
                 # iOS reads this as a 32-bit number, and stops the process when digits would be lost.
                 "DeviceCornerRadius": struct.unpack("<f", struct.pack("<f", self.corner_radius))[0],
                 # iOS tells the notches and the Dynamic Island apart by the height of the screen in pixels.
@@ -102,7 +114,7 @@ class Phone:
             }
         else:
             # A solid-state Home button, and the number iOS uses for every 4.7-inch screen.
-            answers |= {"HomeButtonType": 1, "subtype": 569}
+            answers |= {"HomeButtonType": 1, "subtype": 569, "touch-id": True}
         return {"capabilities": answers}
 
 
