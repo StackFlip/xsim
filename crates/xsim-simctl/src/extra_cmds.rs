@@ -1357,7 +1357,12 @@ fn build_listed_app_entry(
         .map(|root| find_data_container_dir(root, bundle_id))
         .filter(|p| p.exists())
         .map(|p| path_file_url(&p, true));
-    let group_containers = data_dir.map_or_else(BTreeMap::new, collect_group_containers);
+    let group_containers = data_dir
+        .map(|root| crate::app_groups::containers(root, app_path))
+        .into_iter()
+        .flatten()
+        .map(|(name, path)| (name, path_file_url(&path, true)))
+        .collect();
     ListedAppEntry {
         application_type: app_type.to_owned(),
         bundle: path_file_url(app_path, true),
@@ -1370,28 +1375,6 @@ fn build_listed_app_entry(
         group_containers,
         path: app_path.display().to_string(),
     }
-}
-
-fn collect_group_containers(data_dir: &Path) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let root = data_dir.join("Containers/Shared/AppGroup");
-    let Ok(entries) = fs::read_dir(root) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let meta = dir.join(".com.apple.mobile_container_manager.metadata.plist");
-        let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_file(&meta) else {
-            continue;
-        };
-        if let Some(id) = dict
-            .get("MCMMetadataIdentifier")
-            .and_then(plist::Value::as_string)
-        {
-            out.insert(id.to_owned(), path_file_url(&dir, true));
-        }
-    }
-    out
 }
 
 fn path_file_url(path: &Path, dir_slash: bool) -> String {

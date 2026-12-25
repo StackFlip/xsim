@@ -3,6 +3,7 @@
 
 pub mod a11y;
 pub(crate) mod a11y_ocr;
+mod app_groups;
 pub mod command_table;
 pub(crate) mod dev_ops;
 mod device_types;
@@ -82,11 +83,15 @@ pub enum EraseTarget {
 }
 
 /// Container query kind accepted by `simctl get_app_container`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AppContainerKind {
     #[default]
     App,
     Data,
+    /// All app groups of the app, one `<identifier>\t<path>` line each.
+    Groups,
+    /// The app group with this identifier.
+    Group(String),
 }
 
 /// Operation requested under `simctl template`.
@@ -182,7 +187,7 @@ pub enum SimctlCommand {
     Install { device: String, app_path: PathBuf },
     /// `simctl uninstall <device> <bundle-id>`
     Uninstall { device: String, bundle_id: String },
-    /// `simctl get_app_container <device> <bundle-id> [app|data]`
+    /// `simctl get_app_container <device> <bundle-id> [app|data|groups|<group identifier>]`
     GetAppContainer {
         device: String,
         bundle_id: String,
@@ -799,6 +804,8 @@ fn parse_get_app_container(args: &[String]) -> Result<SimctlCommand, SimctlParse
         match tok.as_str() {
             "app" => AppContainerKind::App,
             "data" => AppContainerKind::Data,
+            "groups" => AppContainerKind::Groups,
+            group if group.starts_with("group.") => AppContainerKind::Group(group.to_owned()),
             _ => {
                 return Err(SimctlParseError::UnknownFlag {
                     subcommand: "get_app_container",

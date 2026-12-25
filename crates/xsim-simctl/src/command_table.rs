@@ -440,10 +440,10 @@ const PARAMS_GET_CONTAINER: &[ParamSpec] = &[
     },
     ParamSpec {
         name: "container",
-        description: "Container kind (app or data)",
+        description: "app, data, groups, or the identifier of one app group",
         kind: ParamKind::String,
         required: false,
-        enum_values: &["app", "data"],
+        enum_values: &[],
         binding: CliBinding::Positional,
     },
 ];
@@ -1179,8 +1179,8 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.get_app_container",
         mcp_name: "sim_get_app_container",
         category: "apps",
-        summary: "Print path to an installed app or data container",
-        usage: "get_app_container <device> <bundle identifier> [app|data]",
+        summary: "Print the path of an installed app, its data or its app groups",
+        usage: "get_app_container <device> <bundle identifier> [app|data|groups|<group identifier>]",
         fixed_prefix: &["get_app_container"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -2150,6 +2150,7 @@ mod tests {
             "sim.get_app_container" => vec![
                 json!({"device": "booted", "bundle_id": "com.x.app", "container": "app"}),
                 json!({"device": "booted", "bundle_id": "com.x.app", "container": "data"}),
+                json!({"device": "booted", "bundle_id": "com.x.app", "container": "group.com.x"}),
             ],
             "sim.io" => vec![
                 json!({"device": "booted", "operation": "screenshot", "args": ["/tmp/s.png"]}),

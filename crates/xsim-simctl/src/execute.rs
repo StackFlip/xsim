@@ -221,7 +221,7 @@ fn execute_simctl_with_stdio(
             device,
             bundle_id,
             kind,
-        } => exec_get_app_container(ctx, device, bundle_id, *kind),
+        } => exec_get_app_container(ctx, device, bundle_id, kind),
         SimctlCommand::AddFile { device, paths } => crate::io_cmd::add_files(ctx, device, paths),
         SimctlCommand::Diff(opts) => crate::visual::execute(opts),
         SimctlCommand::Io { device, action } => exec_io(ctx, device, action),
@@ -1986,7 +1986,7 @@ fn exec_get_app_container(
     ctx: &SimctlContext,
     selector: &str,
     bundle_id: &str,
-    kind: AppContainerKind,
+    kind: &AppContainerKind,
 ) -> SimctlOutcome {
     let (dev, maybe_rec, sess_state, runtimes) = match resolve_device_and_session(ctx, selector) {
         Ok(tuple) => tuple,
@@ -2010,11 +2010,12 @@ fn exec_get_app_container_booted(
     rt: Option<&DiscoveredRuntime>,
     appctl: &str,
     bundle_id: &str,
-    kind: AppContainerKind,
+    kind: &AppContainerKind,
 ) -> Option<SimctlOutcome> {
     let kind_str = match kind {
         AppContainerKind::App => "app",
         AppContainerKind::Data => "data",
+        AppContainerKind::Groups | AppContainerKind::Group(_) => return None,
     };
     let args = [
         "container".to_owned(),
@@ -2040,7 +2041,7 @@ fn exec_get_app_container_offline(
     rt: Option<&DiscoveredRuntime>,
     data_dir: &Path,
     bundle_id: &str,
-    kind: AppContainerKind,
+    kind: &AppContainerKind,
     engine: ContainerEngine,
 ) -> SimctlOutcome {
     let bundle = match find_app_bundle(rt, data_dir, bundle_id) {
@@ -2054,6 +2055,24 @@ fn exec_get_app_container_offline(
                 return SimctlOutcome::err(1, err);
             }
             bundle.data_dir
+        }
+        AppContainerKind::Groups => {
+            let mut lines = String::new();
+            for (name, path) in crate::app_groups::containers(data_dir, &bundle.app_dir) {
+                push_fmt(&mut lines, format_args!("{name}\t{}\n", path.display()));
+            }
+            return SimctlOutcome::ok_text(lines);
+        }
+        AppContainerKind::Group(name) => {
+            match crate::app_groups::containers(data_dir, &bundle.app_dir).remove(name) {
+                Some(path) => path,
+                None => {
+                    return SimctlOutcome::err(
+                        1,
+                        format!("`{bundle_id}` has no container for the app group `{name}`"),
+                    );
+                }
+            }
         }
     };
     SimctlOutcome::ok_text(format!("{}\n", target_path.display()))

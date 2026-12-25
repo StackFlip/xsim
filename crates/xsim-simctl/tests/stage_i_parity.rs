@@ -853,11 +853,62 @@ fn listapps_and_getenv_enforce_booted_state_and_match_fixtures() {
         &data_dir.join("Containers/Shared/AppGroup/GRP1"),
         "group.com.example.shared",
     );
+    write_mcm_metadata(
+        &data_dir.join("Containers/Shared/AppGroup/GRP2"),
+        "group.com.example.other",
+    );
+    let program = app_dir.join("SampleApp");
+    assert!(fs::write(program, program_with_groups(&["group.com.example.shared"])).is_ok());
 
     verify_listapps_and_env(&ctx, udid, &session_dir);
     verify_appinfo(&ctx, udid);
+    verify_group_containers(&ctx, udid, &data_dir);
     stop_mock_serve(&stop, handle);
     assert!(fs::remove_dir_all(&root).is_ok());
+}
+
+/// The smallest program with entitlements: a header and one segment with one section.
+fn program_with_groups(groups: &[&str]) -> Vec<u8> {
+    let list = groups.join("</string><string>");
+    let xml = format!(
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>com.apple.security.application-groups</key><array><string>{list}</string></array></dict></plist>"
+    );
+    let words =
+        |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let mut out = words(&[0xfeed_facf, 0x0100_0007, 3, 2, 1, 152, 0, 0, 0x19, 152]);
+    out.resize(104, 0);
+    out.extend(b"__entitlements\0\0__TEXT\0\0\0\0\0\0\0\0\0\0");
+    out.extend(words(&[
+        0,
+        0,
+        u32::try_from(xml.len()).unwrap_or(0),
+        0,
+        184,
+    ]));
+    out.resize(184, 0);
+    out.extend(xml.into_bytes());
+    out
+}
+
+fn verify_group_containers(ctx: &SimctlContext, udid: &str, data_dir: &Path) {
+    let app = "com.example.SampleApp";
+    let shared = data_dir.join("Containers/Shared/AppGroup/GRP1");
+    let groups = run_cmd(ctx, &["get_app_container", udid, app, "groups"]);
+    assert_eq!(groups.exit_code, EXIT_OK, "stderr: {}", groups.stderr);
+    let line = format!("group.com.example.shared\t{}\n", shared.display());
+    assert_eq!(groups.stdout, line, "only the groups of this app");
+    let one = ["get_app_container", udid, app, "group.com.example.shared"];
+    assert_eq!(run_cmd(ctx, &one).stdout, format!("{}\n", shared.display()));
+    let other = ["get_app_container", udid, app, "group.com.example.other"];
+    let refused = run_cmd(ctx, &other);
+    assert_eq!((refused.exit_code, refused.stdout.as_str()), (1, ""));
+    assert!(refused.stderr.contains("group.com.example.other"));
+    let listed = parse_json(&run_cmd(ctx, &["listapps", udid, "--json"]).stdout);
+    let listed = listed.pointer("/com.example.SampleApp/GroupContainers");
+    assert_eq!(
+        listed.and_then(Value::as_object).map(serde_json::Map::len),
+        Some(1)
+    );
 }
 
 fn parse_err_for(args: &[&str]) -> bool {
