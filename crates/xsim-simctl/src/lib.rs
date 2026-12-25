@@ -235,6 +235,8 @@ pub enum SimctlCommand {
     Log { device: String, action: LogAction },
     /// `simctl clone <device> <new name>`
     Clone { device: String, new_name: String },
+    /// `simctl rename <device> <name>`
+    Rename { device: String, name: String },
     /// `simctl pair <watch device> <phone device>`
     Pair {
         watch_device: String,
@@ -251,6 +253,8 @@ pub enum SimctlCommand {
     },
     /// `simctl listapps <device> [--json]`
     ListApps { device: String, json: bool },
+    /// `simctl appinfo <device> <app bundle identifier>`
+    AppInfo { device: String, bundle_id: String },
     /// `simctl getenv <device> <variable name>`
     GetEnv { device: String, variable: String },
     /// `simctl help [subcommand]`
@@ -492,11 +496,14 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "addmedia" => parse_addmedia(rest),
         "log" => parse_log(rest),
         "clone" => extra_cmds::parse_clone(rest),
+        "rename" => extra_cmds::parse_rename(rest),
         "pair" => extra_cmds::parse_pair(rest),
         "unpair" => extra_cmds::parse_unpair(rest),
         "pair_activate" => extra_cmds::parse_pair_activate(rest),
         "keychain" => extra_cmds::parse_keychain(rest),
         "listapps" => extra_cmds::parse_listapps(rest),
+        "appinfo" => parse_pair_args("appinfo", rest)
+            .map(|(device, bundle_id)| SimctlCommand::AppInfo { device, bundle_id }),
         "getenv" => extra_cmds::parse_getenv(rest),
         "help" => Ok(SimctlCommand::Help {
             subcommand: rest.first().cloned(),

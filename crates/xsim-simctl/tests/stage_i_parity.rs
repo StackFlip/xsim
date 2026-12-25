@@ -254,6 +254,52 @@ fn clone_copies_data_dir_and_rejects_booted_device() {
     assert!(fs::remove_dir_all(&root).is_ok());
 }
 
+#[test]
+fn rename_changes_only_the_name_and_also_while_booted() {
+    let root = fresh_temp_dir("rename");
+    let ctx = make_ctx(&root);
+    let (udid, other) = (
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+    );
+    let phone = |udid: &str, name: &str| {
+        stored_dev(
+            udid,
+            name,
+            "com.apple.CoreSimulator.SimDeviceType.iPhone-16",
+            "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+        )
+    };
+    let set = DeviceSet {
+        devices: vec![phone(udid, "Old Name"), phone(other, "Other")],
+        ..DeviceSet::default()
+    };
+    assert!(save_device_set(&ctx.paths, &set).is_ok());
+    let devices = || load_device_set(&ctx.paths).unwrap_or_default().devices;
+
+    let renamed = run_cmd(&ctx, &["rename", "Old Name", "New Name"]);
+    assert_eq!(renamed.exit_code, EXIT_OK, "stderr: {}", renamed.stderr);
+    assert_eq!(renamed.stdout, "");
+    assert_eq!(
+        devices(),
+        vec![phone(udid, "New Name"), phone(other, "Other")]
+    );
+
+    let (stop, handle, _) = seed_booted_session(&ctx, &root, udid);
+    let booted = run_cmd(&ctx, &["rename", "booted", "Running"]);
+    stop_mock_serve(&stop, handle);
+    assert_eq!(booted.exit_code, EXIT_OK, "stderr: {}", booted.stderr);
+    assert_eq!(devices().first().map(|d| d.name.as_str()), Some("Running"));
+
+    let before = devices();
+    assert_ne!(
+        run_cmd(&ctx, &["rename", "Missing", "X"]).exit_code,
+        EXIT_OK
+    );
+    assert_eq!(devices(), before);
+    assert!(fs::remove_dir_all(&root).is_ok());
+}
+
 fn seed_pair_devices(ctx: &SimctlContext, watch: &str, p1: &str, p2: &str) {
     let set = DeviceSet {
         devices: vec![
@@ -670,6 +716,22 @@ fn keychain_adds_pem_der_certs_and_resets_cleanly() {
     assert!(fs::remove_dir_all(&root).is_ok());
 }
 
+fn verify_appinfo(ctx: &SimctlContext, udid: &str) {
+    let info = run_cmd(ctx, &["appinfo", udid, "com.example.SampleApp"]);
+    assert_eq!(info.exit_code, EXIT_OK, "stderr: {}", info.stderr);
+    assert!(info.stdout.starts_with("{\n    ApplicationType = User;\n"));
+    assert!(info.stdout.ends_with(";\n}\n"));
+    assert!(info.stdout.contains("    CFBundleName = SampleApp;\n"));
+    assert!(
+        info.stdout
+            .contains("        \"group.com.example.shared\" = ")
+    );
+    let unknown = run_cmd(ctx, &["appinfo", udid, "com.example.Absent"]);
+    assert_eq!(unknown.exit_code, 1);
+    assert_eq!(unknown.stdout, "");
+    assert!(unknown.stderr.contains("com.example.Absent"));
+}
+
 fn verify_listapps_and_env(ctx: &SimctlContext, udid: &str, session_dir: &Path) {
     let list_json = run_cmd(ctx, &["listapps", udid, "--json"]);
     assert_eq!(list_json.exit_code, EXIT_OK, "stderr: {}", list_json.stderr);
@@ -765,6 +827,10 @@ fn listapps_and_getenv_enforce_booted_state_and_match_fixtures() {
         EXIT_INVALID_STATE
     );
     assert_eq!(
+        run_cmd(&ctx, &["appinfo", udid, "com.example.SampleApp"]).exit_code,
+        EXIT_INVALID_STATE
+    );
+    assert_eq!(
         run_cmd(&ctx, &["getenv", udid, "XSIM_VAR"]).exit_code,
         EXIT_INVALID_STATE
     );
@@ -789,6 +855,7 @@ fn listapps_and_getenv_enforce_booted_state_and_match_fixtures() {
     );
 
     verify_listapps_and_env(&ctx, udid, &session_dir);
+    verify_appinfo(&ctx, udid);
     stop_mock_serve(&stop, handle);
     assert!(fs::remove_dir_all(&root).is_ok());
 }
@@ -804,6 +871,11 @@ fn rejects_invalid_args_and_negative_space_states_across_stage_i_verbs() {
         &["clone"][..],
         &["clone", "dev", "  "],
         &["clone", "dev", "name", "extra"],
+        &["rename", "dev"],
+        &["rename", "dev", "  "],
+        &["rename", "dev", "name", "extra"],
+        &["appinfo", "dev"],
+        &["appinfo", "dev", "app", "extra"],
         &["pair", "watch"],
         &["pair", "w", "p", "extra"],
         &["unpair"],

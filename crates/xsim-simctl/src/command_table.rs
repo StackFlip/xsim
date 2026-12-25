@@ -225,6 +225,18 @@ const PARAMS_CLONE: &[ParamSpec] = &[
     },
 ];
 
+const PARAMS_RENAME: &[ParamSpec] = &[
+    P_DEVICE_REQ,
+    ParamSpec {
+        name: "name",
+        description: "New display name of the simulator device",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &[],
+        binding: CliBinding::Positional,
+    },
+];
+
 const PARAMS_BOOT: &[ParamSpec] = &[
     P_DEVICE_REQ,
     ParamSpec {
@@ -848,6 +860,21 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         result_key: Some("udid"),
     },
     CommandSpec {
+        cli_verb: "rename",
+        rpc_method: "sim.rename",
+        mcp_name: "sim_rename",
+        category: "lifecycle",
+        summary: "Rename a simulator device",
+        usage: "rename <device> <name>",
+        fixed_prefix: &["rename"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: IDEMPOTENT_MUT,
+        params: PARAMS_RENAME,
+        result_key: None,
+    },
+    CommandSpec {
         cli_verb: "delete",
         rpc_method: "sim.delete",
         mcp_name: "sim_delete",
@@ -1175,6 +1202,21 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         reads_stdin: false,
         safety: READ_ONLY,
         params: PARAMS_DEVICE_ONLY,
+        result_key: None,
+    },
+    CommandSpec {
+        cli_verb: "appinfo",
+        rpc_method: "sim.appinfo",
+        mcp_name: "sim_appinfo",
+        category: "apps",
+        summary: "Show information about an installed application on a booted simulator",
+        usage: "appinfo <device> <app bundle identifier>",
+        fixed_prefix: &["appinfo"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: READ_ONLY,
+        params: PARAMS_BUNDLE,
         result_key: None,
     },
     CommandSpec {

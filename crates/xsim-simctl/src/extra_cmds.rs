@@ -1,5 +1,5 @@
-//! Additional Apple `simctl` parity verbs (`clone`, `pair`, `unpair`,
-//! `pair_activate`, `keychain`, `listapps`, `getenv`) for Stage I.
+//! Additional Apple `simctl` parity verbs (`clone`, `rename`, `pair`, `unpair`,
+//! `pair_activate`, `keychain`, `listapps`, `appinfo`, `getenv`) for Stage I.
 
 use std::collections::{BTreeMap, hash_map::DefaultHasher};
 use std::fs;
@@ -13,8 +13,8 @@ use xsim_runtime::manifest::SpawnEnv;
 
 use crate::dev_ops::{BootedSession, invoke_appctl, nonce_tag, stage_log_file};
 use crate::execute::{
-    LoadedState, SimctlContext, SimctlOutcome, active_state_label, find_device_runtime,
-    json_outcome, load_reconciled_state, resolve_device_and_session,
+    LoadedState, SimctlContext, SimctlOutcome, active_state_label, booted_flags_for_selector,
+    find_device_runtime, json_outcome, load_reconciled_state, resolve_device_and_session,
 };
 use crate::session::{SessionState, ensure_device_dir, remove_dir_tree};
 use crate::store::{
@@ -101,28 +101,37 @@ struct CertIndex {
 /// # Errors
 /// Returns [`SimctlParseError`] if arguments are missing or extra.
 pub(crate) fn parse_clone(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
-    let Some(device) = args.first() else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "clone",
-            arg: "<device>",
-        });
-    };
-    let Some(new_name) = args.get(1).filter(|s| !s.trim().is_empty()) else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "clone",
-            arg: "<new name>",
-        });
-    };
+    let (device, new_name) = parse_device_and_name("clone", "<new name>", args)?;
+    Ok(SimctlCommand::Clone { device, new_name })
+}
+
+/// Parse `simctl rename <device> <name>`.
+///
+/// # Errors
+/// Returns [`SimctlParseError`] when an argument is missing or blank, or for extra arguments.
+pub(crate) fn parse_rename(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let (device, name) = parse_device_and_name("rename", "<name>", args)?;
+    Ok(SimctlCommand::Rename { device, name })
+}
+
+fn parse_device_and_name(
+    subcommand: &'static str,
+    name_arg: &'static str,
+    args: &[String],
+) -> Result<(String, String), SimctlParseError> {
+    let missing = |arg| SimctlParseError::MissingArg { subcommand, arg };
+    let device = args.first().ok_or_else(|| missing("<device>"))?;
+    let name = args
+        .get(1)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| missing(name_arg))?;
     if let Some(extra) = args.get(2) {
         return Err(SimctlParseError::UnknownFlag {
-            subcommand: "clone",
+            subcommand,
             flag: extra.clone(),
         });
     }
-    Ok(SimctlCommand::Clone {
-        device: device.clone(),
-        new_name: new_name.clone(),
-    })
+    Ok((device.clone(), name.clone()))
 }
 
 /// Parse `simctl pair <watch device> <phone device>`.
@@ -324,11 +333,12 @@ pub(crate) fn parse_getenv(args: &[String]) -> Result<SimctlCommand, SimctlParse
     })
 }
 
-/// Execute Stage I parity verbs (`clone`, `pair`, `unpair`, `pair_activate`, `keychain`,
-/// `listapps`, `getenv`) dispatched from [`crate::execute::execute_simctl`].
+/// Execute Stage I parity verbs (`clone`, `rename`, `pair`, `unpair`, `pair_activate`, `keychain`,
+/// `listapps`, `appinfo`, `getenv`) dispatched from [`crate::execute::execute_simctl`].
 pub(crate) fn execute_stage_i_cmd(ctx: &SimctlContext, cmd: &SimctlCommand) -> SimctlOutcome {
     match cmd {
         SimctlCommand::Clone { device, new_name } => exec_clone(ctx, device, new_name),
+        SimctlCommand::Rename { device, name } => exec_rename(ctx, device, name),
         SimctlCommand::Pair {
             watch_device,
             phone_device,
@@ -337,6 +347,7 @@ pub(crate) fn execute_stage_i_cmd(ctx: &SimctlContext, cmd: &SimctlCommand) -> S
         SimctlCommand::PairActivate { pair } => exec_pair_activate(ctx, pair),
         SimctlCommand::Keychain { device, action } => exec_keychain(ctx, device, action),
         SimctlCommand::ListApps { device, json } => exec_listapps(ctx, device, *json),
+        SimctlCommand::AppInfo { device, bundle_id } => exec_appinfo(ctx, device, bundle_id),
         SimctlCommand::GetEnv { device, variable } => exec_getenv(ctx, device, variable),
         SimctlCommand::Help { subcommand } => exec_help(subcommand.as_deref()),
         SimctlCommand::XcTest { action } => crate::xctest::exec_xctest(ctx, action),
@@ -412,6 +423,28 @@ pub(crate) fn exec_clone(ctx: &SimctlContext, device_sel: &str, new_name: &str) 
         return SimctlOutcome::err(1, err);
     }
     SimctlOutcome::ok_text(format!("{new_udid}\n"))
+}
+
+/// Execute `simctl rename <device> <name>`, in any state of the device.
+pub(crate) fn exec_rename(ctx: &SimctlContext, device_sel: &str, name: &str) -> SimctlOutcome {
+    let mut exit_code = 1;
+    let result = update_device_set(&ctx.paths, |set| {
+        let flags = booted_flags_for_selector(&ctx.paths, &set.devices, device_sel)?;
+        let udid = resolve_device(&set.devices, &flags, device_sel)
+            .map(|dev| dev.udid.clone())
+            .map_err(|(code, message)| {
+                exit_code = code;
+                message
+            })?;
+        for dev in set.devices.iter_mut().filter(|dev| dev.udid == udid) {
+            name.clone_into(&mut dev.name);
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => SimctlOutcome::ok_text(String::new()),
+        Err(err) => SimctlOutcome::err(exit_code, err),
+    }
 }
 
 /// Execute `simctl pair <watch device> <phone device>`.
@@ -583,27 +616,50 @@ fn apply_keychain(
 
 /// Execute `simctl listapps <device> [--json]`.
 pub(crate) fn exec_listapps(ctx: &SimctlContext, device_sel: &str, json: bool) -> SimctlOutcome {
-    let (device, _rec, sess_state, runtimes) = match resolve_device_and_session(ctx, device_sel) {
-        Ok(tuple) => tuple,
-        Err((code, msg)) => return SimctlOutcome::err(code, msg),
+    match booted_device_apps(ctx, device_sel) {
+        Ok(apps) if json => json_outcome(&apps),
+        Ok(apps) => SimctlOutcome::ok_text(format_openstep_apps_plist(&apps)),
+        Err(err) => err,
+    }
+}
+
+/// Execute `simctl appinfo <device> <app bundle identifier>`.
+fn exec_appinfo(ctx: &SimctlContext, device_sel: &str, bundle_id: &str) -> SimctlOutcome {
+    let apps = match booted_device_apps(ctx, device_sel) {
+        Ok(apps) => apps,
+        Err(err) => return err,
     };
+    let Some(app) = apps.get(bundle_id) else {
+        return SimctlOutcome::err(
+            1,
+            format!("No app with identifier {bundle_id} is installed"),
+        );
+    };
+    let mut out = String::from("{\n");
+    push_plist_app(&mut out, "    ", app);
+    out.push_str("}\n");
+    SimctlOutcome::ok_text(out)
+}
+
+fn booted_device_apps(
+    ctx: &SimctlContext,
+    device_sel: &str,
+) -> Result<BTreeMap<String, ListedAppEntry>, SimctlOutcome> {
+    let (device, _rec, sess_state, runtimes) = resolve_device_and_session(ctx, device_sel)
+        .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
     if sess_state != SessionState::Booted {
         let state_label = active_state_label(sess_state).unwrap_or("Shutdown");
-        return SimctlOutcome::err(
+        return Err(SimctlOutcome::err(
             EXIT_INVALID_STATE,
             format!("Unable to list apps in current state: {state_label}"),
-        );
+        ));
     }
     let runtime_root =
         find_device_runtime(&runtimes, &device).map(|rt| rt.manifest.runtime_root.clone());
-    let apps = collect_installed_apps(
+    Ok(collect_installed_apps(
         &device_layout(&ctx.paths, &device.udid).data_dir,
         runtime_root.as_deref(),
-    );
-    if json {
-        return json_outcome(&apps);
-    }
-    SimctlOutcome::ok_text(format_openstep_apps_plist(&apps))
+    ))
 }
 
 /// Execute `simctl getenv <device> <variable name>`.
@@ -1350,50 +1406,50 @@ fn path_file_url(path: &Path, dir_slash: bool) -> String {
 fn format_openstep_apps_plist(apps: &BTreeMap<String, ListedAppEntry>) -> String {
     let mut out = String::from("{\n");
     for (bundle_id, app) in apps {
-        let key = format_openstep_atom(bundle_id);
         out.push_str("    ");
-        out.push_str(&key);
+        out.push_str(&format_openstep_atom(bundle_id));
         out.push_str(" =     {\n");
-        push_plist_kv(&mut out, "ApplicationType", &app.application_type);
-        push_plist_kv(&mut out, "Bundle", &app.bundle);
-        push_plist_kv(&mut out, "CFBundleDisplayName", &app.cf_bundle_display_name);
-        push_plist_kv(&mut out, "CFBundleExecutable", &app.cf_bundle_executable);
-        push_plist_kv(&mut out, "CFBundleIdentifier", &app.cf_bundle_identifier);
-        push_plist_kv(&mut out, "CFBundleName", &app.cf_bundle_name);
-        push_plist_kv(&mut out, "CFBundleVersion", &app.cf_bundle_version);
-        if let Some(dc) = &app.data_container {
-            push_plist_kv(&mut out, "DataContainer", dc);
-        }
-        push_plist_groups(&mut out, &app.group_containers);
-        push_plist_kv(&mut out, "Path", &app.path);
+        push_plist_app(&mut out, "        ", app);
         out.push_str("    };\n");
     }
     out.push_str("}\n");
     out
 }
 
-fn push_plist_kv(out: &mut String, key: &str, value: &str) {
-    out.push_str("        ");
+fn push_plist_app(out: &mut String, indent: &str, app: &ListedAppEntry) {
+    let mut push = |key, value: &str| push_plist_kv(out, indent, key, value);
+    push("ApplicationType", &app.application_type);
+    push("Bundle", &app.bundle);
+    push("CFBundleDisplayName", &app.cf_bundle_display_name);
+    push("CFBundleExecutable", &app.cf_bundle_executable);
+    push("CFBundleIdentifier", &app.cf_bundle_identifier);
+    push("CFBundleName", &app.cf_bundle_name);
+    push("CFBundleVersion", &app.cf_bundle_version);
+    if let Some(dc) = &app.data_container {
+        push("DataContainer", dc);
+    }
+    push_plist_groups(out, indent, &app.group_containers);
+    push_plist_kv(out, indent, "Path", &app.path);
+}
+
+fn push_plist_kv(out: &mut String, indent: &str, key: &str, value: &str) {
+    out.push_str(indent);
     out.push_str(&format_openstep_atom(key));
     out.push_str(" = ");
     out.push_str(&format_openstep_atom(value));
     out.push_str(";\n");
 }
 
-fn push_plist_groups(out: &mut String, groups: &BTreeMap<String, String>) {
-    if groups.is_empty() {
-        out.push_str("        GroupContainers =         {\n        };\n");
-        return;
+fn push_plist_groups(out: &mut String, indent: &str, groups: &BTreeMap<String, String>) {
+    // Apple's old property list style repeats the indentation before the brace.
+    for part in [indent, "GroupContainers = ", indent, "{\n"] {
+        out.push_str(part);
     }
-    out.push_str("        GroupContainers =         {\n");
-    for (k, v) in groups {
-        out.push_str("            ");
-        out.push_str(&format_openstep_atom(k));
-        out.push_str(" = ");
-        out.push_str(&format_openstep_atom(v));
-        out.push_str(";\n");
+    for (key, value) in groups {
+        push_plist_kv(out, &format!("{indent}    "), key, value);
     }
-    out.push_str("        };\n");
+    out.push_str(indent);
+    out.push_str("};\n");
 }
 
 fn format_openstep_atom(val: &str) -> String {

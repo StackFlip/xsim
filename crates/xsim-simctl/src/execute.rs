@@ -583,7 +583,7 @@ fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
     delete_devices(ctx, target).with_warnings(&warnings)
 }
 
-fn booted_flags_for_selector(
+pub(crate) fn booted_flags_for_selector(
     paths: &XsimPaths,
     devices: &[StoredDevice],
     selector: &str,
