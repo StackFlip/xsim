@@ -18,6 +18,8 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - Prepare a runtime from Apple's iOS simulator DMG alone: `xsim simctl runtime add <dmg>` no longer requires an Xcode archive or a separate signature catalog.
 - Control local simulators from T3 Code (both manually and with coding agents) through `xsim gateway`.
 - Broader iOS app capabilities: audio playback and recording, iOS speech synthesis voices, Bonjour service browsing and advertising, background downloads, and system logging (`os_log` and `Logger`).
+- Apps can start, update, and end Live Activities.
+- `simctl spawn <device> log show` prints the stored messages of apps and of Apple's libraries, and apps can read their own log with `OSLogStore`.
 - `simctl launch` now supports `--console`, `--console-pty`, `--stdout=<path>`, `--stderr=<path>`, `--terminate-running-process`, and `--arch=<arch>`.
 - `simctl spawn` now streams output live with no timeout, stops the guest process on interrupt, and accepts simulator executables located on the host filesystem.
 - Accessibility snapshots now surface system alerts and permission prompts, and list Home Screen icons and search fields as interactive controls.

@@ -201,6 +201,9 @@ BACKGROUND_PROGRAMS = (
 FULL_OPTIONAL_ONDEMAND_JOBS = (
     "com.apple.CoreAuthentication.daemon",
     "com.apple.logd",
+    # logd has it collect the message texts of programs and the shared library cache; without them the log
+    # shows "compose failure" in place of a message.
+    "com.apple.logd_helper",
 )
 
 DEFERRED_OPTIONAL_ONDEMAND_JOBS = (
@@ -212,6 +215,7 @@ DEFERRED_OPTIONAL_ONDEMAND_JOBS = (
     "com.apple.calaccessd",
     "com.apple.corespotlightservice",
     "com.apple.healthd",
+    "com.apple.liveactivitiesd",
     "com.apple.mediaremoted",
     "com.apple.nsurlsessiond",
     "com.apple.remindd",
