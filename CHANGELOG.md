@@ -27,7 +27,10 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - `simctl spawn` now streams output live with no timeout, stops the guest process on interrupt, and accepts simulator executables located on the host filesystem.
 - Accessibility snapshots now surface system alerts and permission prompts, and list Home Screen icons and search fields as interactive controls.
 - `simctl get_app_container <device> <app> groups` shows the app group folders of an app, and the name of a group shows only its folder. `simctl listapps` lists only the groups that an app really uses.
-- `simctl location start` accepts its options with an equals sign, for example `--speed=25`, as Apple's tool does.
+- `simctl location start` and `simctl status_bar override` accept their options with an equals sign, for example `--speed=25`, as Apple's tool does. `simctl location start -` reads the waypoints from standard input.
+- `simctl list devices <text>` shows only the devices whose line contains the text, for example `booted` or `iPhone 17`.
+- `simctl io screenshot --type=<type>` saves a JPEG, TIFF, BMP or GIF image.
+- `simctl erase` takes several devices, `simctl push` takes the app from `Simulator Target Bundle` in the payload, and `simctl runtime delete --dry-run` only shows what it would delete.
 - `xsim` warns when Linux stopped programs of a simulator for lack of memory, and `xsim compat audit --strict` fails.
 - `xsim doctor` now reports outdated runtimes, missing or stale shared library caches, and exhausted host file watches.
 
@@ -52,4 +55,6 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - Two-finger gestures such as pinch and rotate now work instead of dropping the second touch.
 - `simctl push` waits for the notification service of a simulator that has just started, instead of failing. Refresh the runtime for this fix.
 - `simctl ui <device> content_size` prints `large`, the standard size, on a new simulator instead of `unknown`. Refresh the runtime for this fix.
+- `simctl io recordVideo` now saves a complete movie when you end it with Ctrl-C, and the movie is as long as the recording. Before, it ran too fast whenever the screen stood still.
+- `simctl push` refuses a payload that Apple's tool refuses: larger than 4,096 bytes, or without `aps`. `simctl status_bar override` without any value is an error too.
 - When the guest runtime server crashes, the simulator now transitions cleanly to `Shutdown` and can be booted again.

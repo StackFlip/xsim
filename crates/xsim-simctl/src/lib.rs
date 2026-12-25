@@ -4,6 +4,7 @@
 pub mod a11y;
 pub(crate) mod a11y_ocr;
 mod app_groups;
+pub mod capture;
 pub mod command_table;
 pub(crate) mod dev_ops;
 mod device_types;
@@ -81,7 +82,7 @@ pub enum DeleteTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EraseTarget {
     All,
-    Device(String),
+    Devices(Vec<String>),
 }
 
 /// Container query kind accepted by `simctl get_app_container`.
@@ -119,6 +120,7 @@ pub enum RuntimeAction {
     },
     Delete {
         target: String,
+        dry_run: bool,
     },
 }
 
@@ -128,6 +130,8 @@ pub enum SimctlCommand {
     /// `simctl list [devicetypes|runtimes|devices|pairs] [available] [--json|-j]`
     List {
         filter: ListFilter,
+        /// Only entries whose line in the plain list contains this text, in any case.
+        search: Option<String>,
         available_only: bool,
         json: bool,
     },
@@ -228,7 +232,7 @@ pub enum SimctlCommand {
     /// `simctl push <device> <bundle-id> <json-file>`
     Push {
         device: String,
-        bundle_id: String,
+        bundle_id: Option<String>,
         payload_path: PathBuf,
     },
     /// `simctl privacy <device> grant|revoke|reset <service> [<bundle-id>]`
@@ -295,6 +299,13 @@ pub fn simctl_command_reads_stdin(args: &[String]) -> bool {
     matches!(cmd, SimctlCommand::PbCopy { .. })
         || matches!(
             cmd,
+            SimctlCommand::Location {
+                action: LocationAction::StartFromStdin { .. },
+                ..
+            }
+        )
+        || matches!(
+            cmd,
             SimctlCommand::Push { ref payload_path, .. }
                 if payload_path == std::path::Path::new("-")
         )
@@ -321,6 +332,10 @@ pub fn simctl_command_streams_stdio(args: &[String]) -> bool {
             | SimctlCommand::Runtime {
                 action: RuntimeAction::Add { .. },
             }
+            | SimctlCommand::Io {
+                action: IoAction::RecordVideo { .. },
+                ..
+            }
             | SimctlCommand::Log {
                 action: LogAction::Stream { .. },
                 ..
@@ -337,6 +352,7 @@ pub fn simctl_command_streams_stdio(args: &[String]) -> bool {
 pub enum IoAction {
     Screenshot {
         output_path: PathBuf,
+        image_type: capture::ImageType,
     },
     RecordVideo {
         output_path: PathBuf,
@@ -531,17 +547,27 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
 }
 
 fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
-    let mut filter = ListFilter::All;
+    let mut filter = None;
+    let mut search = None;
     let mut available_only = false;
     let mut json = false;
     for tok in args {
+        let section = match tok.as_str() {
+            "devices" => Some(ListFilter::Devices),
+            "devicetypes" | "deviceTypes" => Some(ListFilter::DeviceTypes),
+            "runtimes" => Some(ListFilter::Runtimes),
+            "pairs" => Some(ListFilter::Pairs),
+            _ => None,
+        };
         match tok.as_str() {
-            "devices" => filter = ListFilter::Devices,
-            "devicetypes" => filter = ListFilter::DeviceTypes,
-            "runtimes" => filter = ListFilter::Runtimes,
-            "pairs" => filter = ListFilter::Pairs,
             "available" => available_only = true,
             "--json" | "-j" => json = true,
+            // There is nothing more to say, and slashes are never escaped.
+            "-v" | "--no-escape-slashes" | "-e" => {}
+            _ if section.is_some() && filter.is_none() && search.is_none() => filter = section,
+            term if !term.starts_with('-') && !term.is_empty() && search.is_none() => {
+                search = Some(term.to_owned());
+            }
             _ => {
                 return Err(SimctlParseError::UnknownFlag {
                     subcommand: "list",
@@ -551,7 +577,8 @@ fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         }
     }
     Ok(SimctlCommand::List {
-        filter,
+        filter: filter.unwrap_or_default(),
+        search,
         available_only,
         json,
     })
@@ -656,11 +683,24 @@ fn parse_delete(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
 }
 
 fn parse_erase(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
-    let raw = parse_single_device("erase", args)?;
-    let target = if raw == "all" {
-        EraseTarget::All
-    } else {
-        EraseTarget::Device(raw)
+    let target = match args {
+        [] => {
+            return Err(SimctlParseError::MissingArg {
+                subcommand: "erase",
+                arg: "device",
+            });
+        }
+        [only] if only == "all" => EraseTarget::All,
+        devices => {
+            // "all" next to a device would be a misunderstanding that costs data.
+            if let Some(bad) = devices.iter().find(|d| d.starts_with('-') || *d == "all") {
+                return Err(SimctlParseError::UnknownFlag {
+                    subcommand: "erase",
+                    flag: bad.clone(),
+                });
+            }
+            EraseTarget::Devices(devices.to_vec())
+        }
     };
     Ok(SimctlCommand::Erase { target })
 }
@@ -864,8 +904,8 @@ fn parse_io(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         });
     };
     let action = match verb.as_str() {
-        "screenshot" => parse_io_screenshot(tail)?,
-        "recordVideo" => parse_io_record_video(tail)?,
+        "screenshot" => capture::parse_screenshot(tail)?,
+        "recordVideo" => capture::parse_record_video(tail)?,
         _ => {
             return Err(SimctlParseError::UnknownFlag {
                 subcommand: "io",
@@ -877,97 +917,6 @@ fn parse_io(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         device: device.clone(),
         action,
     })
-}
-
-fn parse_io_screenshot(tail: &[String]) -> Result<IoAction, SimctlParseError> {
-    let Some((path, extra)) = tail.split_first() else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "io",
-            arg: "path",
-        });
-    };
-    if let Some(flag) = extra.first() {
-        return Err(SimctlParseError::UnknownFlag {
-            subcommand: "io",
-            flag: flag.clone(),
-        });
-    }
-    Ok(IoAction::Screenshot {
-        output_path: PathBuf::from(path),
-    })
-}
-
-fn parse_io_record_video(tail: &[String]) -> Result<IoAction, SimctlParseError> {
-    let mut force = false;
-    let mut duration_secs: Option<u64> = None;
-    let mut output_path: Option<PathBuf> = None;
-    let mut idx = 0_usize;
-    while let Some(tok) = tail.get(idx) {
-        if tok == "-f" || tok == "--force" {
-            force = true;
-        } else if let Some(val) = tok.strip_prefix("--codec=") {
-            validate_record_codec(val)?;
-        } else if tok == "--codec" {
-            idx += 1;
-            let Some(val) = tail.get(idx) else {
-                return Err(SimctlParseError::MissingArg {
-                    subcommand: "io",
-                    arg: "codec",
-                });
-            };
-            validate_record_codec(val)?;
-        } else if let Some(raw) = tok.strip_prefix("--duration=") {
-            duration_secs = Some(parse_record_duration(raw)?);
-        } else if tok == "--duration" {
-            idx += 1;
-            let Some(raw) = tail.get(idx) else {
-                return Err(SimctlParseError::MissingArg {
-                    subcommand: "io",
-                    arg: "duration",
-                });
-            };
-            duration_secs = Some(parse_record_duration(raw)?);
-        } else if tok.starts_with('-') || output_path.is_some() {
-            return Err(SimctlParseError::UnknownFlag {
-                subcommand: "io",
-                flag: tok.clone(),
-            });
-        } else {
-            output_path = Some(PathBuf::from(tok));
-        }
-        idx += 1;
-    }
-    let Some(output_path) = output_path else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "io",
-            arg: "path",
-        });
-    };
-    Ok(IoAction::RecordVideo {
-        output_path,
-        force,
-        duration_secs,
-    })
-}
-
-fn validate_record_codec(codec: &str) -> Result<(), SimctlParseError> {
-    if codec == "h264" {
-        return Ok(());
-    }
-    Err(SimctlParseError::UnknownFlag {
-        subcommand: "io",
-        flag: format!("--codec={codec}"),
-    })
-}
-
-fn parse_record_duration(raw: &str) -> Result<u64, SimctlParseError> {
-    raw.parse::<u64>()
-        .ok()
-        .filter(|&secs| (1..=3600).contains(&secs))
-        .ok_or_else(|| SimctlParseError::UnknownFlag {
-            subcommand: "io",
-            flag: format!("--duration={raw}"),
-        })
 }
 
 fn parse_openurl(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
@@ -1032,11 +981,55 @@ mod tests {
     }
 
     #[test]
+    fn list_takes_a_section_and_a_search_term() {
+        let list = |args: &[&str]| parse_simctl_args(&vecs(&[&["list"], args].concat()));
+        let expected = |filter, search: Option<&str>| {
+            Ok(SimctlCommand::List {
+                filter,
+                search: search.map(str::to_owned),
+                available_only: false,
+                json: true,
+            })
+        };
+        assert_eq!(
+            list(&["-j", "devices", "booted"]),
+            expected(ListFilter::Devices, Some("booted"))
+        );
+        assert_eq!(
+            list(&["-v", "-e", "iPhone 17", "--json"]),
+            expected(ListFilter::All, Some("iPhone 17"))
+        );
+        // The section comes first, so a second one is a search term.
+        assert_eq!(
+            list(&["runtimes", "devices", "-j"]),
+            expected(ListFilter::Runtimes, Some("devices"))
+        );
+        for bad in [&["devices", "a", "b"][..], &["--jsn"], &["devices", ""]] {
+            assert!(list(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn erase_takes_several_devices_but_never_all_among_them() {
+        let erase = |args: &[&str]| parse_simctl_args(&vecs(&[&["erase"], args].concat()));
+        assert_eq!(
+            erase(&["A", "B"]),
+            Ok(SimctlCommand::Erase {
+                target: EraseTarget::Devices(vecs(&["A", "B"]))
+            })
+        );
+        for bad in [&[][..], &["A", "all"], &["all", "A"], &["--force"]] {
+            assert!(erase(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn parses_valid_simctl_commands_and_json_schema() {
         assert_eq!(
             parse_simctl_args(&vecs(&["list", "devices", "available", "--json"])).unwrap(),
             SimctlCommand::List {
                 filter: ListFilter::Devices,
+                search: None,
                 available_only: true,
                 json: true,
             }
@@ -1064,6 +1057,7 @@ mod tests {
                 device: "booted".to_owned(),
                 action: IoAction::Screenshot {
                     output_path: PathBuf::from("/tmp/out.png"),
+                    image_type: capture::ImageType::Png,
                 },
             }
         );
@@ -1195,26 +1189,6 @@ mod tests {
             parse_simctl_args(&vecs(&["openurl", "booted"])),
             Err(SimctlParseError::MissingArg { arg: "url", .. })
         ));
-        assert!(matches!(
-            parse_simctl_args(&vecs(&[
-                "io",
-                "booted",
-                "recordVideo",
-                "--codec=hevc",
-                "/tmp/out.mp4"
-            ])),
-            Err(SimctlParseError::UnknownFlag { .. })
-        ));
-        assert!(matches!(
-            parse_simctl_args(&vecs(&[
-                "io",
-                "booted",
-                "recordVideo",
-                "--duration=0",
-                "/tmp/out.mp4"
-            ])),
-            Err(SimctlParseError::UnknownFlag { .. })
-        ));
     }
 
     #[test]
@@ -1279,6 +1253,62 @@ mod tests {
                 }),
             }
         );
+    }
+
+    #[test]
+    fn status_bar_values_may_follow_an_equals_sign() {
+        let parse = |args: &[&str]| {
+            parse_simctl_args(&vecs(
+                &[&["status_bar", "booted", "override"], args].concat(),
+            ))
+        };
+        let joined = parse(&["--batteryLevel=70", "--operatorName=", "--time=a=b"]);
+        assert_eq!(
+            joined,
+            parse(&[
+                "--batteryLevel",
+                "70",
+                "--operatorName",
+                "",
+                "--time",
+                "a=b"
+            ])
+        );
+        assert!(joined.is_ok());
+        for bad in [
+            &[][..],
+            &["--batteryLevel=101"],
+            &["--batteryLevel"],
+            &["--x=1"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_push_may_leave_the_app_to_its_payload() {
+        assert_eq!(
+            parse_simctl_args(&vecs(&["push", "booted", "a.json"])),
+            Ok(SimctlCommand::Push {
+                device: "booted".to_owned(),
+                bundle_id: None,
+                payload_path: PathBuf::from("a.json"),
+            })
+        );
+        assert!(simctl_command_reads_stdin(&vecs(&["push", "booted", "-"])));
+        assert!(parse_simctl_args(&vecs(&["push", "booted"])).is_err());
+        assert!(parse_simctl_args(&vecs(&["push", "booted", "a", "b", "c"])).is_err());
+    }
+
+    #[test]
+    fn a_route_needs_two_waypoints_or_standard_input() {
+        let start = |args: &[&str]| vecs(&[&["location", "booted", "start"], args].concat());
+        assert!(simctl_command_reads_stdin(&start(&["--speed=25", "-"])));
+        assert!(!simctl_command_reads_stdin(&start(&["1,2", "3,4"])));
+        assert!(parse_simctl_args(&start(&["1,2", "3,4"])).is_ok());
+        for bad in [&[][..], &["1,2"], &["1,2", "-"], &["-", "1,2"], &["-", "-"]] {
+            assert!(parse_simctl_args(&start(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

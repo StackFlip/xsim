@@ -152,6 +152,7 @@ fn collect(
     let mut report = Report::create(options, &name)?;
     let list = SimctlCommand::List {
         filter: ListFilter::All,
+        search: None,
         available_only: false,
         json: true,
     };

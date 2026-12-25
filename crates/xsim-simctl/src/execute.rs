@@ -16,9 +16,8 @@ use xsim_runtime::{
 };
 
 use crate::session::{
-    SessionState, inspect_session_state, inspect_standby_fast, record_video_device, resume_device,
-    resume_device_fast, screenshot_device, shutdown_device, spawn_in_device_with_env,
-    standby_device, wait_for_boot_ready_since,
+    SessionState, inspect_session_state, inspect_standby_fast, resume_device, resume_device_fast,
+    shutdown_device, spawn_in_device_with_env, standby_device, wait_for_boot_ready_since,
 };
 use crate::store::{
     DeviceSet, FileLock, SessionRecord, StoredDevice, device_layout, find_app_bundle,
@@ -172,9 +171,10 @@ fn execute_simctl_with_stdio(
     match cmd {
         SimctlCommand::List {
             filter,
+            search,
             available_only,
             json,
-        } => exec_list(ctx, *filter, *available_only, *json),
+        } => exec_list(ctx, *filter, search.as_deref(), *available_only, *json),
         SimctlCommand::Create {
             name,
             device_type,
@@ -225,7 +225,7 @@ fn execute_simctl_with_stdio(
         } => exec_get_app_container(ctx, device, bundle_id, kind),
         SimctlCommand::AddFile { device, paths } => crate::io_cmd::add_files(ctx, device, paths),
         SimctlCommand::Diff(opts) => crate::visual::execute(opts),
-        SimctlCommand::Io { device, action } => exec_io(ctx, device, action),
+        SimctlCommand::Io { device, action } => exec_io(ctx, device, action, stream_stdio),
         SimctlCommand::OpenUrl { device, url } => exec_openurl(ctx, device, url),
         other => execute_developer_command(ctx, other, stream_stdio),
     }
@@ -255,7 +255,7 @@ fn execute_developer_command(
             device,
             bundle_id,
             payload_path,
-        } => crate::dev_ops::exec_push(ctx, device, bundle_id, payload_path),
+        } => crate::dev_ops::exec_push(ctx, device, bundle_id.as_deref(), payload_path),
         SimctlCommand::Privacy {
             device,
             action,
@@ -275,6 +275,7 @@ fn execute_developer_command(
 fn exec_list(
     ctx: &SimctlContext,
     filter: ListFilter,
+    search: Option<&str>,
     available_only: bool,
     json: bool,
 ) -> SimctlOutcome {
@@ -283,9 +284,26 @@ fn exec_list(
         Err(err) => return SimctlOutcome::err(1, err),
     };
     let runtimes = build_runtime_entries(&state.runtimes);
-    let devicetypes = build_device_type_entries(&runtimes);
-    let devices = build_device_map(ctx, &state, &runtimes, available_only);
-    let pair_entries = crate::extra_cmds::build_pair_map(&state);
+    let mut devicetypes = build_device_type_entries(&runtimes);
+    let mut devices = build_device_map(ctx, &state, &runtimes, available_only);
+    let mut pair_entries = crate::extra_cmds::build_pair_map(&state);
+    let mut runtimes = runtimes;
+    if let Some(term) = search {
+        let term = term.to_lowercase();
+        let found = |line: String| line.to_lowercase().contains(&term);
+        devicetypes.retain(|entry| found(device_type_line(entry)));
+        runtimes.retain(|entry| found(runtime_line(entry)));
+        // The runtimes stay, as empty groups.
+        for group in devices.values_mut() {
+            group.retain(|entry| found(device_line(entry)));
+        }
+        pair_entries.retain(|udid, pair| {
+            found(format!(
+                "{udid} {} {} {}",
+                pair.state, pair.watch.name, pair.phone.name
+            ))
+        });
+    }
 
     if !json {
         let mut text =
@@ -394,24 +412,13 @@ fn format_plain_list(
     if matches!(filter, ListFilter::All | ListFilter::DeviceTypes) {
         out.push_str("== Device Types ==\n");
         for dt in devicetypes {
-            push_fmt(&mut out, format_args!("{} ({})\n", dt.name, dt.identifier));
+            push_line(&mut out, &device_type_line(dt));
         }
     }
     if matches!(filter, ListFilter::All | ListFilter::Runtimes) {
         out.push_str("== Runtimes ==\n");
         for rt in runtimes {
-            let status = if rt.is_available {
-                ""
-            } else {
-                " (unavailable)"
-            };
-            push_fmt(
-                &mut out,
-                format_args!(
-                    "{} ({} - {}) - {}{status}\n",
-                    rt.name, rt.version, rt.buildversion, rt.identifier
-                ),
-            );
+            push_line(&mut out, &runtime_line(rt));
         }
     }
     if matches!(filter, ListFilter::All | ListFilter::Devices) {
@@ -421,21 +428,47 @@ fn format_plain_list(
                 .iter()
                 .find(|r| r.runtime_identifier == *rt_id)
                 .map_or_else(|| rt_id.clone(), |r| r.runtime_name.clone());
-            push_fmt(&mut out, format_args!("-- {header} --\n"));
+            push_line(&mut out, &format!("-- {header} --"));
             for dev in list {
-                let avail = if dev.is_available {
-                    ""
-                } else {
-                    " (unavailable)"
-                };
-                push_fmt(
-                    &mut out,
-                    format_args!("    {} ({}) ({}){avail}\n", dev.name, dev.udid, dev.state),
-                );
+                push_line(&mut out, &format!("    {}", device_line(dev)));
             }
         }
     }
     out
+}
+
+fn device_type_line(entry: &DeviceTypeEntry) -> String {
+    format!("{} ({})", entry.name, entry.identifier)
+}
+
+fn runtime_line(entry: &RuntimeEntry) -> String {
+    format!(
+        "{} ({} - {}) - {}{}",
+        entry.name,
+        entry.version,
+        entry.buildversion,
+        entry.identifier,
+        availability(entry.is_available)
+    )
+}
+
+fn device_line(entry: &DeviceEntry) -> String {
+    format!(
+        "{} ({}) ({}){}",
+        entry.name,
+        entry.udid,
+        entry.state,
+        availability(entry.is_available)
+    )
+}
+
+fn availability(is_available: bool) -> &'static str {
+    if is_available { "" } else { " (unavailable)" }
+}
+
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(line);
+    out.push('\n');
 }
 
 #[expect(
@@ -720,12 +753,18 @@ fn select_devices_for_erase<'a>(
 ) -> Result<Vec<&'a StoredDevice>, SimctlOutcome> {
     match target {
         EraseTarget::All => Ok(set.devices.iter().collect()),
-        EraseTarget::Device(sel) => {
-            let flags = booted_flags_for_selector(&ctx.paths, &set.devices, sel)
-                .map_err(|e| SimctlOutcome::err(1, e))?;
-            let dev = resolve_device(&set.devices, &flags, sel)
-                .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
-            Ok(vec![dev])
+        EraseTarget::Devices(selectors) => {
+            let mut selected: Vec<&StoredDevice> = Vec::with_capacity(selectors.len());
+            for sel in selectors {
+                let flags = booted_flags_for_selector(&ctx.paths, &set.devices, sel)
+                    .map_err(|e| SimctlOutcome::err(1, e))?;
+                let dev = resolve_device(&set.devices, &flags, sel)
+                    .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
+                if selected.iter().all(|known| known.udid != dev.udid) {
+                    selected.push(dev);
+                }
+            }
+            Ok(selected)
         }
     }
 }
@@ -2166,45 +2205,33 @@ pub(crate) fn appctl_failure_outcome(
     )
 }
 
-fn exec_io(ctx: &SimctlContext, selector: &str, action: &IoAction) -> SimctlOutcome {
+fn exec_io(
+    ctx: &SimctlContext,
+    selector: &str,
+    action: &IoAction,
+    interactive: bool,
+) -> SimctlOutcome {
     let (_dev, record, _runtimes) = match resolve_booted_session(ctx, selector) {
         Ok(tuple) => tuple,
         Err(out) => return out,
     };
+    let socket = record.socket_dir.join("serve.sock");
     match action {
-        IoAction::Screenshot { output_path } => {
-            let sock = record.socket_dir.join("serve.sock");
-            match screenshot_device(&sock, output_path) {
-                Ok(Some(raw_bytes)) => SimctlOutcome {
-                    exit_code: EXIT_OK,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    raw_stdout: Some(raw_bytes),
-                },
-                Ok(None) => SimctlOutcome::ok_text(format!(
-                    "Wrote screenshot to: {}\n",
-                    output_path.display()
-                )),
-                Err(err) => SimctlOutcome::err(1, err),
-            }
-        }
+        IoAction::Screenshot {
+            output_path,
+            image_type,
+        } => crate::capture::screenshot(&socket, output_path, *image_type),
         IoAction::RecordVideo {
             output_path,
             force,
             duration_secs,
-        } => {
-            let sock = record.socket_dir.join("serve.sock");
-            let dur = duration_secs.map(Duration::from_secs);
-            match record_video_device(&sock, output_path, *force, dur) {
-                Ok(stats) => SimctlOutcome::ok_text(format!(
-                    "Wrote video to: {} (frames={}, bytes={})\n",
-                    output_path.display(),
-                    stats.frames_written,
-                    stats.bytes_written
-                )),
-                Err(err) => SimctlOutcome::err(1, err),
-            }
-        }
+        } => crate::capture::record_video(
+            &socket,
+            output_path,
+            *force,
+            duration_secs.map(Duration::from_secs),
+            interactive,
+        ),
     }
 }
 
@@ -2979,7 +3006,7 @@ mod tests {
         let (stop, server) = spawn_mock_serve_health(&root.join("serve.sock"));
         // Use distinct devices so a concurrent fork cannot inherit a previous
         // operation's device lock and turn a Booted result into Busy.
-        let erase = exec_erase(&ctx, &EraseTarget::Device(rec.udid.clone()));
+        let erase = exec_erase(&ctx, &EraseTarget::Devices(vec![rec.udid.clone()]));
         assert_eq!(erase.exit_code, EXIT_INVALID_STATE);
         assert_eq!(
             erase.stderr,
@@ -3024,7 +3051,7 @@ mod tests {
         std::os::unix::fs::symlink(&active, &link).unwrap();
         let guard = fs::File::open(&active).unwrap();
         guard.lock().unwrap();
-        let erase = exec_erase(&ctx, &EraseTarget::Device("second".to_owned()));
+        let erase = exec_erase(&ctx, &EraseTarget::Devices(vec!["second".to_owned()]));
         assert_eq!(erase.exit_code, 0, "{}", erase.stderr);
         assert!(!orphan.exists());
         assert!(active.exists());
@@ -3063,7 +3090,7 @@ mod tests {
             ),
         )?;
         fs::write(app.join("Host"), [])?;
-        let erase = exec_erase(&ctx, &EraseTarget::Device("second".into()));
+        let erase = exec_erase(&ctx, &EraseTarget::Devices(vec!["second".into()]));
         let delete = exec_delete(&ctx, &DeleteTarget::Device("third".into()));
         let install = exec_install(&ctx, "second", &app);
         for path in [&tombstone, &staging] {
@@ -3250,7 +3277,7 @@ mod tests {
         assert!(del_twin.stderr.contains("third (iOS 26.4)"));
         assert!(marker.is_file());
 
-        let erase_twin = exec_erase(&ctx, &EraseTarget::Device("Twin".to_owned()));
+        let erase_twin = exec_erase(&ctx, &EraseTarget::Devices(vec!["Twin".to_owned()]));
         assert_eq!(erase_twin.exit_code, EXIT_INVALID_DEVICE);
         assert!(erase_twin.stderr.contains("second (iOS 26.5)"));
         assert!(erase_twin.stderr.contains("third (iOS 26.4)"));
@@ -3265,7 +3292,7 @@ mod tests {
         let del_booted = exec_delete(&ctx, &DeleteTarget::Device("booted".to_owned()));
         assert_eq!(del_booted.exit_code, EXIT_INVALID_STATE);
         assert!(del_booted.stderr.contains(&rec.udid));
-        let erase_booted = exec_erase(&ctx, &EraseTarget::Device("booted".to_owned()));
+        let erase_booted = exec_erase(&ctx, &EraseTarget::Devices(vec!["booted".to_owned()]));
         assert_eq!(erase_booted.exit_code, EXIT_INVALID_STATE);
         assert!(erase_booted.stderr.contains(&rec.udid));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3306,7 +3333,7 @@ mod tests {
 
         // Unique UDID erase/delete and `delete all` succeed cleanly.
         assert_eq!(
-            exec_erase(&ctx, &EraseTarget::Device("second".to_owned())).exit_code,
+            exec_erase(&ctx, &EraseTarget::Devices(vec!["second".to_owned()])).exit_code,
             EXIT_OK
         );
         assert_eq!(exec_delete(&ctx, &DeleteTarget::All).exit_code, EXIT_OK);
@@ -3314,10 +3341,42 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn list(ctx: &SimctlContext, args: &[&str]) -> String {
+        let args = [&["list"], args].concat();
+        let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
+        let listed = execute_simctl(&crate::parse_simctl_args(&args).unwrap(), ctx);
+        assert_eq!(listed.exit_code, EXIT_OK);
+        listed.stdout
+    }
+
+    #[test]
+    fn a_search_finds_names_identifiers_and_states_in_any_case() {
+        let (root, ctx, _) = selector_fixture();
+        let found = list(&ctx, &["devices", "tWIN"]);
+        let header = "== Devices ==\n-- com.apple.CoreSimulator.SimRuntime.iOS-26-5 --\n";
+        assert_eq!(found.lines().count(), 4, "{found}");
+        assert!(found.starts_with(header) && !found.contains("StandbyPhone"));
+        assert_eq!(list(&ctx, &["devices", "(SECOND)"]).lines().count(), 3);
+        assert_eq!(list(&ctx, &["devices", "nothing"]), header);
+        let booted: serde_json::Value =
+            serde_json::from_str(&list(&ctx, &["-j", "devices", "booted"])).unwrap();
+        let group = &booted["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-5"];
+        assert_eq!(
+            group,
+            &serde_json::json!([]),
+            "a runtime stays without a match"
+        );
+        assert_eq!(list(&ctx, &["devices", "shutdown"]).lines().count(), 5);
+        let everything = list(&ctx, &["twin"]);
+        assert!(everything.contains("== Device Types ==\n== Runtimes ==\n"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn assert_device_list_state(ctx: &SimctlContext, expected_state: &str) {
         let listed = execute_simctl(
             &SimctlCommand::List {
                 filter: ListFilter::Devices,
+                search: None,
                 available_only: false,
                 json: true,
             },
@@ -3439,7 +3498,7 @@ mod tests {
         let bad_push = execute_simctl(
             &SimctlCommand::Push {
                 device: udid.to_owned(),
-                bundle_id: "dev.test.App".to_owned(),
+                bundle_id: Some("dev.test.App".to_owned()),
                 payload_path: PathBuf::from("-"),
             },
             &SimctlContext {

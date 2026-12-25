@@ -209,6 +209,7 @@ impl Simulators for HostSimulators {
     fn list(&self) -> Result<Vec<Simulator>, String> {
         parse_devices(&self.execute(&SimctlCommand::List {
             filter: ListFilter::Devices,
+            search: None,
             available_only: true,
             json: true,
         })?)

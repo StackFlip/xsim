@@ -21,8 +21,8 @@ use xsim_serve::ingest::{
     XSIM_FRAME_BGRA, XSIM_FRAME_HEADER_SIZE, XSIM_FRAME_MAGIC, XSIM_FRAME_VERSION_INLINE,
 };
 use xsim_serve::server::ServeHandle;
+use xsim_simctl::capture::{ImageType, screenshot};
 use xsim_simctl::execute::{SimctlContext, execute_simctl};
-use xsim_simctl::session::screenshot_device;
 use xsim_simctl::store::{DeviceSet, device_layout};
 use xsim_simctl::{
     EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_OK, SimctlCommand, parse_simctl_args,
@@ -296,7 +296,7 @@ fn full_offline_device_and_app_lifecycle_enforces_apple_exit_codes() {
 
     let erased = execute_simctl(
         &SimctlCommand::Erase {
-            target: xsim_simctl::EraseTarget::Device(udid.clone()),
+            target: xsim_simctl::EraseTarget::Devices(vec![udid.clone()]),
         },
         &ctx,
     );
@@ -359,13 +359,11 @@ fn captures_live_png_screenshot_from_xsim_serve() {
             thread::sleep(Duration::from_millis(80));
 
             let out_png = root.join("out.png");
-            assert_eq!(screenshot_device(&serve, &out_png), Ok(None));
+            let outcome = screenshot(&serve, &out_png, ImageType::Png);
+            assert_eq!(outcome.exit_code, 0, "{}", outcome.stderr);
             assert!(out_png.is_file());
-            let raw_png = screenshot_device(&serve, Path::new("-"));
-            assert!(raw_png.is_ok());
-            if let Ok(maybe_bytes) = raw_png {
-                assert!(maybe_bytes.is_some());
-            }
+            let raw = screenshot(&serve, Path::new("-"), ImageType::Png).raw_stdout;
+            assert!(raw.is_some_and(|png| !png.is_empty()));
         }
         drop(handle);
     }
@@ -880,7 +878,7 @@ fn check_guest_calls(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
         "biometric match touch",
         "biometric nonmatch auto",
         "location-start --interval 0.25 --speed 1.5 --distance 10 -1 2 3 4",
-        "location-start --interval 2 1 2",
+        "location-start --interval 2 1 2 3 4",
     ] {
         assert!(
             log.lines().any(|cmd| cmd == expected),
@@ -943,7 +941,15 @@ fn check_ui_and_sensors(
         "",
     );
     check(
-        &["location", "booted", "start", "--interval", "2", "1,2"],
+        &[
+            "location",
+            "booted",
+            "start",
+            "--interval",
+            "2",
+            "1,2",
+            "3,4",
+        ],
         "",
     );
     Ok(())

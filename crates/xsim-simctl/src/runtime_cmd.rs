@@ -56,6 +56,8 @@ fn parse_runtime_list(args: &[String]) -> Result<RuntimeAction, SimctlParseError
         match tok.as_str() {
             "available" => available_only = true,
             "--json" | "-j" => json = true,
+            // The list always has all it knows.
+            "-v" => {}
             _ => {
                 return Err(SimctlParseError::UnknownFlag {
                     subcommand: "runtime list",
@@ -166,27 +168,25 @@ fn take_opt_path(
 }
 
 fn parse_runtime_delete(args: &[String]) -> Result<RuntimeAction, SimctlParseError> {
-    let Some((target, rest)) = args.split_first() else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "runtime delete",
-            arg: "<runtime>",
-        });
-    };
-    if target.starts_with('-') {
-        return Err(SimctlParseError::UnknownFlag {
-            subcommand: "runtime delete",
-            flag: target.clone(),
-        });
+    let mut target = None;
+    let mut dry_run = false;
+    for arg in args {
+        if arg == "-n" || arg == "--dry-run" {
+            dry_run = true;
+        } else if arg.starts_with('-') || target.is_some() {
+            return Err(SimctlParseError::UnknownFlag {
+                subcommand: "runtime delete",
+                flag: arg.clone(),
+            });
+        } else {
+            target = Some(arg.clone());
+        }
     }
-    if let Some(extra) = rest.first() {
-        return Err(SimctlParseError::UnknownFlag {
-            subcommand: "runtime delete",
-            flag: extra.clone(),
-        });
-    }
-    Ok(RuntimeAction::Delete {
-        target: target.clone(),
-    })
+    let target = target.ok_or(SimctlParseError::MissingArg {
+        subcommand: "runtime delete",
+        arg: "<runtime>",
+    })?;
+    Ok(RuntimeAction::Delete { target, dry_run })
 }
 
 /// Execute a parsed [`RuntimeAction`].
@@ -213,7 +213,7 @@ pub(crate) fn exec_runtime(
             dyld_cache_dir.as_deref(),
             stream_stdio,
         ),
-        RuntimeAction::Delete { target } => exec_runtime_delete(ctx, target),
+        RuntimeAction::Delete { target, dry_run } => exec_runtime_delete(ctx, target, *dry_run),
     }
 }
 
@@ -316,7 +316,7 @@ fn exec_runtime_add(
     }
 }
 
-fn exec_runtime_delete(ctx: &SimctlContext, target: &str) -> SimctlOutcome {
+fn exec_runtime_delete(ctx: &SimctlContext, target: &str, dry_run: bool) -> SimctlOutcome {
     let state = match load_reconciled_state(ctx) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -338,6 +338,10 @@ fn exec_runtime_delete(ctx: &SimctlContext, target: &str) -> SimctlOutcome {
                 matched.runtime_identifier, dev.name, dev.udid
             ),
         );
+    }
+    if dry_run {
+        let (id, dir) = (&matched.runtime_identifier, matched.prepared_dir.display());
+        return SimctlOutcome::ok_text(format!("Would delete {id} ({dir})\n"));
     }
     if let Err(err) = remove_prepared_runtime_tree(&matched.prepared_dir, &ctx.paths.runtimes_dir) {
         return SimctlOutcome::err(1, err);
@@ -528,7 +532,7 @@ mod tests {
     #[test]
     fn parses_runtime_list_add_delete_and_rejects_invalid_args() {
         assert_eq!(
-            parse_simctl_args(&vecs(&["runtime", "list", "--json"])).unwrap(),
+            parse_simctl_args(&vecs(&["runtime", "list", "-v", "--json"])).unwrap(),
             SimctlCommand::Runtime {
                 action: RuntimeAction::List {
                     available_only: false,
@@ -556,10 +560,11 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_simctl_args(&vecs(&["runtime", "delete", "26.5"])).unwrap(),
+            parse_simctl_args(&vecs(&["runtime", "delete", "26.5", "-n"])).unwrap(),
             SimctlCommand::Runtime {
                 action: RuntimeAction::Delete {
                     target: "26.5".to_owned(),
+                    dry_run: true,
                 }
             }
         );
@@ -569,6 +574,8 @@ mod tests {
             vec!["runtime", "add"],
             vec!["runtime", "add", "/a", "/b"],
             vec!["runtime", "delete"],
+            vec!["runtime", "delete", "--dry-run"],
+            vec!["runtime", "delete", "26.5", "26.4"],
             vec!["runtime", "list", "--bad"],
         ] {
             assert!(parse_simctl_args(&vecs(&bad)).is_err(), "{bad:?}");
@@ -673,6 +680,21 @@ mod tests {
         assert!(err.contains("linux/amd64 only"), "{err}");
         assert!(err.contains("needs linux/arm64"), "{err}");
         assert!(err.contains("XSIM_OCI_IMAGE"), "{err}");
+    }
+
+    #[test]
+    fn a_dry_run_names_the_runtime_and_keeps_it() {
+        let root = fresh_dir("dry-run");
+        let src = root.join("prepared-src");
+        seed_prepared_src(&src, &root.join("coresim"));
+        let ctx = test_ctx(&root);
+        let run = |args: &[&str]| execute_simctl(&parse_simctl_args(&vecs(args)).unwrap(), &ctx);
+        let added = run(&["runtime", "add", &src.display().to_string()]);
+        assert_eq!(added.exit_code, EXIT_OK, "{}", added.stderr);
+        let planned = run(&["runtime", "delete", "--dry-run", "26.5"]);
+        assert!(planned.stdout.contains("iOS-26-5"), "{}", planned.stderr);
+        assert!(ctx.paths.runtimes_dir.join("ios/26.5").exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

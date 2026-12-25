@@ -27,6 +27,8 @@ use crate::session::{
 use crate::store::{SessionRecord, StoredDevice, device_layout};
 use crate::{EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE};
 
+const MAX_PUSH_BYTES: usize = 4096;
+const PUSH_TARGET: &str = "Simulator Target Bundle";
 const LOG_STREAM_DEFAULT_SECS: u64 = 5;
 const MAX_LOG_READ_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LOG_STREAM_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -738,9 +740,46 @@ pub(crate) fn exec_location(
     selector: &str,
     action: &LocationAction,
 ) -> SimctlOutcome {
+    let started;
+    let action = if let LocationAction::StartFromStdin {
+        interval_secs,
+        speed_mps,
+        distance_m,
+    } = action
+    {
+        let waypoints = match read_waypoints(ctx.stdin_bytes.as_deref().unwrap_or_default()) {
+            Ok(waypoints) => waypoints,
+            Err(err) => return SimctlOutcome::err(EXIT_USAGE, format!("simctl location: {err}")),
+        };
+        started = LocationAction::Start {
+            waypoints,
+            interval_secs: interval_secs.clone(),
+            speed_mps: speed_mps.clone(),
+            distance_m: distance_m.clone(),
+        };
+        &started
+    } else {
+        action
+    };
     with_booted_session(ctx, selector, |session| {
         exec_location_resolved(session, action)
     })
+}
+
+/// Read one waypoint per line.
+fn read_waypoints(input: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let text = std::str::from_utf8(input).map_err(|_| "the waypoints are not text")?;
+    let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let waypoints = lines
+        .map(|line| {
+            crate::parse_dev::split_coord_pair(line)
+                .ok_or_else(|| format!("{line:?} is not a waypoint such as 52.5,13.4"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if waypoints.len() < crate::parse_dev::MIN_WAYPOINTS {
+        return Err("at least two waypoints are required".to_owned());
+    }
+    Ok(waypoints)
 }
 
 pub(crate) fn exec_location_resolved(
@@ -749,6 +788,9 @@ pub(crate) fn exec_location_resolved(
 ) -> SimctlOutcome {
     let args = match action {
         LocationAction::Clear => vec!["location-clear".to_owned()],
+        LocationAction::StartFromStdin { .. } => {
+            return SimctlOutcome::err(EXIT_USAGE, "simctl location: the waypoints were not read");
+        }
         LocationAction::Set { lat, lon } => {
             vec!["location-set".to_owned(), lat.clone(), lon.clone()]
         }
@@ -782,10 +824,29 @@ pub(crate) fn exec_location_resolved(
     }
 }
 
+/// Check a payload as Apple's help describes it, and find the app that it is for.
+fn push_target(payload: &[u8], bundle_id: Option<&str>) -> Result<String, String> {
+    let json: serde_json::Value =
+        serde_json::from_slice(payload).map_err(|err| format!("invalid JSON payload: {err}"))?;
+    if payload.len() > MAX_PUSH_BYTES {
+        return Err(format!(
+            "the payload has {} bytes, and the limit is {MAX_PUSH_BYTES}",
+            payload.len()
+        ));
+    }
+    if !json.get("aps").is_some_and(serde_json::Value::is_object) {
+        return Err("the payload needs an object called 'aps'".to_owned());
+    }
+    bundle_id
+        .or_else(|| json.get(PUSH_TARGET)?.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("name the app, or add '{PUSH_TARGET}' to the payload"))
+}
+
 pub(crate) fn exec_push(
     ctx: &SimctlContext,
     selector: &str,
-    bundle_id: &str,
+    bundle_id: Option<&str>,
     payload_path: &Path,
 ) -> SimctlOutcome {
     let bytes = if payload_path == Path::new("-") {
@@ -804,12 +865,10 @@ pub(crate) fn exec_push(
             }
         }
     };
-    if let Err(err) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-        return SimctlOutcome::err(
-            EXIT_USAGE,
-            format!("simctl push: invalid JSON payload: {err}"),
-        );
-    }
+    let bundle_id = match push_target(&bytes, bundle_id) {
+        Ok(bundle_id) => bundle_id,
+        Err(err) => return SimctlOutcome::err(EXIT_USAGE, format!("simctl push: {err}")),
+    };
     let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
         Ok(t) => t,
         Err(out) => return out,
@@ -826,7 +885,7 @@ pub(crate) fn exec_push(
         Ok(p) => p,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let args = ["push".to_owned(), bundle_id.to_owned(), darwin_path];
+    let args = ["push".to_owned(), bundle_id, darwin_path];
     let res = spawn_in_device_with_env(&record, &appctl, &args, &BTreeMap::new());
     drop(fs::remove_file(&host_path));
     match res {
@@ -1656,6 +1715,35 @@ mod tests {
         );
         assert_eq!(dark_outcome, OrientationSettleOutcome::Settled);
         assert_eq!(sleeps, 17);
+    }
+
+    #[test]
+    fn a_push_needs_an_app_and_a_valid_payload() {
+        let named = br#"{"aps":{},"Simulator Target Bundle":"in.file"}"#;
+        assert_eq!(push_target(named, None).unwrap(), "in.file");
+        assert_eq!(push_target(named, Some("argument")).unwrap(), "argument");
+        let filled = |length: usize| {
+            let empty = r#"{"aps":{"alert":""}}"#.len();
+            format!(r#"{{"aps":{{"alert":"{}"}}}}"#, "x".repeat(length - empty))
+        };
+        assert!(push_target(filled(4096).as_bytes(), Some("a")).is_ok());
+        assert!(push_target(filled(4097).as_bytes(), Some("a")).is_err());
+        for bad in [&b"{"[..], b"[]", b"{}", br#"{"aps":1}"#] {
+            assert!(push_target(bad, Some("a")).is_err());
+        }
+        assert!(push_target(br#"{"aps":{}}"#, None).is_err());
+    }
+
+    #[test]
+    fn waypoints_are_read_from_lines() {
+        let point = |lat: &str, lon: &str| (lat.to_owned(), lon.to_owned());
+        assert_eq!(
+            read_waypoints(b"1,2\r\n\n 3.5, -4 \n").unwrap(),
+            [point("1", "2"), point("3.5", "-4")]
+        );
+        for bad in [&b""[..], b"1,2", b"1,2\nhere", b"1,2\n\xff"] {
+            assert!(read_waypoints(bad).is_err());
+        }
     }
 
     #[test]
