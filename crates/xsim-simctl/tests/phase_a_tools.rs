@@ -279,7 +279,20 @@ fn phase_f_parser_rejects_invalid_options() {
         for value in ["0", "-1", "NaN", "inf", "bad"] {
             let args = argv(&["location", "booted", "start", option, value, "1,2"]);
             assert!(parse_simctl_args(&args).is_err(), "{args:?}");
+            let joined = format!("{option}={value}");
+            let args = argv(&["location", "booted", "start", &joined, "1,2"]);
+            assert!(parse_simctl_args(&args).is_err(), "{args:?}");
         }
+        for joined in [format!("{option}="), format!("{option}=1=2")] {
+            let args = argv(&["location", "booted", "start", &joined, "1,2"]);
+            assert!(parse_simctl_args(&args).is_err(), "{args:?}");
+        }
+        let spaced = argv(&["location", "booted", "start", option, "25", "1,2", "3,4"]);
+        let joined = format!("{option}=25");
+        let joined = argv(&["location", "booted", "start", &joined, "1,2", "3,4"]);
+        let parsed = parse_simctl_args(&joined);
+        assert!(parsed.is_ok(), "{joined:?}");
+        assert_eq!(parsed, parse_simctl_args(&spaced));
     }
 }
 

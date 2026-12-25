@@ -719,7 +719,12 @@ fn parse_location_start(args: &[String]) -> Result<LocationAction, SimctlParseEr
             subcommand: "location",
             flag: tok.clone(),
         };
-        let slot = match tok.as_str() {
+        // Apple documents `--speed=<number>`. The form with a space is ours.
+        let (name, joined) = match tok.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (tok.as_str(), None),
+        };
+        let slot = match name {
             "--rate" | "--interval" => &mut interval_secs,
             "--speed" => &mut speed_mps,
             "--distance" => &mut distance_m,
@@ -728,23 +733,25 @@ fn parse_location_start(args: &[String]) -> Result<LocationAction, SimctlParseEr
         if slot.is_some() || !waypoints.is_empty() {
             return Err(invalid());
         }
-        let raw = iter.next().ok_or(SimctlParseError::MissingArg {
-            subcommand: "location",
-            arg: "option-value",
-        })?;
+        let raw = joined.or_else(|| iter.next().map(String::as_str)).ok_or(
+            SimctlParseError::MissingArg {
+                subcommand: "location",
+                arg: "option-value",
+            },
+        )?;
         let number = raw
             .parse::<f64>()
             .ok()
             .filter(|v| v.is_finite() && *v > 0.0)
             .ok_or_else(invalid)?;
-        *slot = Some(if tok == "--rate" {
+        *slot = Some(if name == "--rate" {
             let interval = number.recip();
             if !interval.is_finite() {
                 return Err(invalid());
             }
             interval.to_string()
         } else {
-            raw.clone()
+            raw.to_owned()
         });
     }
     if waypoints.is_empty() {

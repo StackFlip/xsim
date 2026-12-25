@@ -24,6 +24,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - `simctl rename <device> <name>` renames a simulator, also while it is running, and `simctl appinfo <device> <bundle id>` shows the details of one installed app.
 - `simctl spawn` now streams output live with no timeout, stops the guest process on interrupt, and accepts simulator executables located on the host filesystem.
 - Accessibility snapshots now surface system alerts and permission prompts, and list Home Screen icons and search fields as interactive controls.
+- `simctl location start` accepts its options with an equals sign, for example `--speed=25`, as Apple's tool does.
 - `xsim` warns when Linux stopped programs of a simulator for lack of memory, and `xsim compat audit --strict` fails.
 - `xsim doctor` now reports outdated runtimes, missing or stale shared library caches, and exhausted host file watches.
 
