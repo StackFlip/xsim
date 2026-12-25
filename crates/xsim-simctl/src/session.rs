@@ -34,6 +34,7 @@ use xsim_runtime::{
     STALE_CACHE_HINT, SpawnEnv, build_exec_spawn_argv_with_env, ensure_oci_image_present,
 };
 
+use crate::device_types::has_60hz_screen;
 use crate::runtime_cmd::check_pinned_platform;
 use crate::store::{
     DeviceLayout, FileLock, SessionRecord, StoredDevice, device_layout, generate_uuid_v4_upper,
@@ -1272,11 +1273,15 @@ fn copy_cmd_env_and_cwd(src: &Command, dst: &mut Command) {
 /// Default display refresh (120 Hz) in hundredths of Hz.
 const DEFAULT_REFRESH_CENTIHZ: u32 = 12000;
 
+/// The refresh of iPhones without a `ProMotion` screen (60 Hz).
+const STANDARD_REFRESH_CENTIHZ: u32 = 6000;
+
 /// Software rendering defaults to 60 Hz to reduce CPU load.
 const LAVAPIPE_REFRESH_CENTIHZ: u32 = 6000;
 
-/// Resolve display refresh rate in hundredths of Hz (`3000..=12000`).
-fn refresh_centihz_from_env(env_vars: &BTreeMap<String, String>) -> u32 {
+/// Resolve display refresh rate in hundredths of Hz (`3000..=12000`): what the user asks for, or else
+/// the rate of the real device's screen. `iOS` calls the display links of apps at this rate.
+fn refresh_centihz(env_vars: &BTreeMap<String, String>, device_type_name: &str) -> u32 {
     env_vars
         .get("XSIM_REFRESH_CENTIHZ")
         .and_then(|v| v.trim().parse::<u32>().ok())
@@ -1286,6 +1291,8 @@ fn refresh_centihz_from_env(env_vars: &BTreeMap<String, String>) -> u32 {
                 .is_ok_and(|p| p.gpu_backend.eq_ignore_ascii_case("lavapipe"))
             {
                 LAVAPIPE_REFRESH_CENTIHZ
+            } else if has_60hz_screen(device_type_name) {
+                STANDARD_REFRESH_CENTIHZ
             } else {
                 DEFAULT_REFRESH_CENTIHZ
             }
@@ -3091,10 +3098,7 @@ fn start_serve_daemon(
         }
     }
     let mut cmd = Command::new(&serve_bin);
-    cmd.args(&args).envs(serve_allocator_env(env_vars)).env(
-        "XSIM_REFRESH_CENTIHZ",
-        refresh_centihz_from_env(env_vars).to_string(),
-    );
+    cmd.args(&args).envs(serve_allocator_env(env_vars));
     let mut child = spawn_isolated_daemon("serve", &mut cmd, Some((&serve_log, &serve_err)))
         .map_err(|e| format!("spawn `{}` failed: {e}", serve_bin.display()))?;
     let pid = child.id();
@@ -3178,7 +3182,7 @@ fn build_detached_run_argv_with_options(
         boot_script_host_path: boot_script.to_path_buf(),
         metal_enabled: true,
         debug_logs: debug_logs_enabled(env_vars),
-        refresh_centihz: refresh_centihz_from_env(env_vars),
+        refresh_centihz: refresh_centihz(env_vars, &runtime.device_type_name),
         boot_profile,
         frame_trace: frame_trace_enabled(env_vars),
         host_tz: Some(host_tz_from_env(env_vars)),
@@ -4873,17 +4877,34 @@ esac
     }
 
     #[test]
+    fn a_phone_without_promotion_refreshes_at_60_hz() {
+        let mut env = BTreeMap::new();
+        for (name, expected) in [
+            ("iPhone 17e", 6000),
+            ("iPhone 16", 6000),
+            ("iPhone SE (3rd generation)", 6000),
+            ("iPhone 17", 12000),
+            ("iPhone 16 Pro Max", 12000),
+            ("iPad Pro 13-inch", 12000),
+        ] {
+            assert_eq!(refresh_centihz(&env, name), expected, "{name}");
+        }
+        env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "12000".to_owned());
+        assert_eq!(refresh_centihz(&env, "iPhone 17e"), 12000);
+    }
+
+    #[test]
     fn resolves_refresh_centihz_with_bounds_and_fallback() {
         let mut env = BTreeMap::new();
-        assert_eq!(refresh_centihz_from_env(&env), 12000);
+        assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), 12000);
         env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "6000".to_owned());
-        assert_eq!(refresh_centihz_from_env(&env), 6000);
+        assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), 6000);
         env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "900".to_owned());
-        assert_eq!(refresh_centihz_from_env(&env), 12000);
+        assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), 12000);
         env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "12001".to_owned());
-        assert_eq!(refresh_centihz_from_env(&env), 12000);
+        assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), 12000);
         env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "invalid".to_owned());
-        assert_eq!(refresh_centihz_from_env(&env), 12000);
+        assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), 12000);
     }
 
     fn proc_pgrp(pid: u32) -> u32 {
@@ -5072,9 +5093,9 @@ esac
             ("XSIM_CI_PROFILE", "lavapipe-2x"),
         ] {
             let mut env = BTreeMap::from([("XSIM_GPU_BACKEND".into(), "hardware".into())]);
-            assert_eq!(refresh_centihz_from_env(&env), 12000);
+            assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), 12000);
             env.insert(key.into(), value.into());
-            assert_eq!(refresh_centihz_from_env(&env), 6000);
+            assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), 6000);
             for (raw, expected) in [
                 ("3000", 3000),
                 (" 7500 ", 7500),
@@ -5084,7 +5105,7 @@ esac
                 ("bad", 6000),
             ] {
                 env.insert("XSIM_REFRESH_CENTIHZ".into(), raw.into());
-                assert_eq!(refresh_centihz_from_env(&env), expected);
+                assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), expected);
             }
         }
     }

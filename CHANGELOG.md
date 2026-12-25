@@ -40,6 +40,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 ### Changed
 
 - Fresh simulators reach the Home screen faster.
+- iPhones without a ProMotion screen, such as the iPhone 17e and iPhone 16, now refresh at 60 Hz as in reality, so animations that count frames run at the right speed. ProMotion iPhones stay at 120 Hz. `XSIM_REFRESH_CENTIHZ=12000` sets 120 Hz for any device.
 - Apps pause some seconds after they leave the screen, as on an iPhone, and use no processor time until they are opened again. Before, they kept running in the background. Safari and Messages are not paused yet.
 - The CI profiles `lavapipe-1x` and `lavapipe-2x` may use up to 6 GiB of memory instead of 4 GiB, because Settings and Safari together reached the old limit. Set `XSIM_CONTAINER_MEMORY_MB=4096` to keep the old one.
 - Downloads in apps are many times faster on a fast connection.
@@ -52,6 +53,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 
 ### Fixed
 
+- Apps can make thumbnails of their files with `QLThumbnailGenerator`. It always failed with "Permission denied", and apps showed only a generic icon.
 - Simulators now start reliably for users whose UID is not 1000, on hosts without `logind`, and on Fedora with SELinux enforcing, and render properly on hosts that cannot share graphics buffers.
 - Heavy host load no longer causes `simctl list` to shut down a working simulator or causes slow app launches to be terminated prematurely.
 - Replacing an active H.264 video stream on an NVIDIA GPU no longer crashes the streaming server and shuts down the simulator.

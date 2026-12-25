@@ -138,8 +138,9 @@ shared daemon only once when totaling process RSS across devices.
   With neither override, the device profile supplies the native scale.
   Width and height scale proportionally.
 - `XSIM_REFRESH_CENTIHZ` sets display refresh in hundredths of a hertz,
-  from 3000 to 12000. Invalid or absent values use 12000 (120 Hz) for
-  hardware or 6000 (60 Hz, `LAVAPIPE_REFRESH_CENTIHZ`) for Lavapipe.
+  from 3000 to 12000. Invalid or absent values use the rate of the real
+  device: 6000 (60 Hz) for an iPhone without ProMotion, such as the
+  iPhone 17e, and 12000 (120 Hz) for others. Lavapipe always uses 6000.
 - Hardware sessions using the standard `xsim-gpud` share a daemon by
   default. Explicit Lavapipe starts a dedicated daemon per device.
   When `auto` selects Lavapipe, the shared daemon exits after the last
