@@ -161,8 +161,6 @@ FULL_ONLY_SYMLINK_JOBS = (
     "com.apple.photos.VideoConversionService",
 )
 
-FULL_EAGER_SYMLINK_JOBS = ()
-
 FULL_ONDEMAND_EAGER_JOBS = ("com.apple.fontservicesd",)
 
 FULL_UI_JOBS = (
@@ -219,7 +217,7 @@ DEFERRED_OPTIONAL_ONDEMAND_JOBS = (
 FULL_DEFERRED_SYMLINK_JOBS = tuple(
     label
     for label in FULL_ONLY_SYMLINK_JOBS
-    if label not in FULL_EAGER_SYMLINK_JOBS + FULL_ONDEMAND_EAGER_JOBS + DEFERRED_ONDEMAND_JOBS + (FIRST_FRAME_JOB,)
+    if label not in FULL_ONDEMAND_EAGER_JOBS + DEFERRED_ONDEMAND_JOBS + (FIRST_FRAME_JOB,)
 )
 
 UI_JOBS = (
@@ -268,7 +266,6 @@ ICONS_CACHE_REL = Path(
 )
 
 HOME_KEYS = ("HOME", "CFFIXED_USER_HOME", "TMPDIR")
-RUNTIME_JOB_DIRS = ("System/Library/LaunchDaemons", "System/Library/LaunchAngels")
 
 
 _STALE_RUN_SOCKETS = ("mDNSResponder", "shellspawn.sock")
@@ -472,15 +469,6 @@ def ensure_icons_cache_ownership(data_dir: Path) -> bool:
     with contextlib.suppress(PermissionError):
         os.chmod(stamp, 0o664)
     return True
-
-
-def resolve_job_plist(runtime_root: Path, label: str) -> Path:
-    filename = f"{label}.plist"
-    for rel in RUNTIME_JOB_DIRS:
-        candidate = runtime_root / rel / filename
-        if candidate.is_file() or candidate.is_symlink():
-            return candidate
-    raise FileNotFoundError(f"Original job plist {filename} not found under {runtime_root}")
 
 
 def build_base_environment(
@@ -693,7 +681,9 @@ def stage_boot_configurations(
     binary_order = str(manifest.get("simulator_arch", "x86_64"))
     deferred_list = list(DEFERRED_SYMLINK_JOBS)
     deferred_optional: list[str] = []
+    angels: list[str] = []
     if boot_profile == "full":
+        angels = _readiness.launch_angels(runtime_root, UI_JOBS + FULL_UI_JOBS)
         deferred_optional = [
             label
             for label in DEFERRED_OPTIONAL_ONDEMAND_JOBS
@@ -714,6 +704,7 @@ def stage_boot_configurations(
         "self_env": self_env,
         "child_env": child_env,
         "deferred_jobs": deferred_list,
+        "angels": angels,
         "first_frame_job": boot_profile == "full",
         "capture_ui_logs": capture_ui_logs,
     }
@@ -739,6 +730,7 @@ def stage_boot_configurations(
         sim_inject,
         binary_order,
         deferred_optional,
+        angels,
         os.geteuid(),
         os.getegid(),
         str(runtime_root),
@@ -771,7 +763,7 @@ def stage_boot_configurations(
     stamp.unlink(missing_ok=True)
 
     def load_job(label: str, *, ondemand: bool, run_at_load: bool) -> dict:
-        src = resolve_job_plist(runtime_root, label)
+        src = _readiness.resolve_job_plist(runtime_root, label)
         job = plistlib.loads(src.read_bytes())
         if job.get("Label") != label:
             raise ValueError(f"Unexpected Label in {src}: {job.get('Label')!r}")
@@ -821,7 +813,7 @@ def stage_boot_configurations(
     def stage_job(jobs_dir: Path, label: str, *, ondemand: bool = False, run_at_load: bool = False) -> None:
         extra = (
             poster_extra
-            if label in FULL_UI_JOBS
+            if label in FULL_UI_JOBS or jobs_dir == angel_jobs
             else io_extra
             if label in _readiness.IOSURFACE_DAEMON_JOBS
             else net_extra
@@ -842,7 +834,8 @@ def stage_boot_configurations(
     deferred_jobs = session_dir / "deferred-config/jobs"
 
     first_frame_jobs = config_dir / "first-frame/jobs"
-    for d in (config_jobs, ui_jobs, deferred_jobs, first_frame_jobs):
+    angel_jobs = config_dir / "angels/jobs"
+    for d in (config_jobs, ui_jobs, deferred_jobs, first_frame_jobs, angel_jobs):
         d.mkdir(parents=True, exist_ok=True)
         for old in d.iterdir():
             old.unlink(missing_ok=True)
@@ -872,7 +865,6 @@ def stage_boot_configurations(
     eager_ui_jobs = FULL_UI_JOBS if boot_profile == "full" else ()
     base_symlinks = list(CORE_SYMLINK_JOBS)
     if boot_profile == "full":
-        base_symlinks.extend(FULL_EAGER_SYMLINK_JOBS)
         for label in FULL_ONDEMAND_EAGER_JOBS:
             stage_job(config_jobs, label, ondemand=True)
         # chronod needs a locale token for its widget cache.
@@ -889,6 +881,8 @@ def stage_boot_configurations(
         stage_job(config_jobs, label, ondemand=True)
     for label in deferred_list:
         stage_job(deferred_jobs, label, ondemand=label in DEFERRED_ONDEMAND_JOBS + DEFERRED_OPTIONAL_ONDEMAND_JOBS)
+    for label in angels:
+        stage_job(angel_jobs, label, ondemand=True)
     for label in base_symlinks:
         if label in eager_ui_jobs:
             stage_job(ui_jobs, label, ondemand=True, run_at_load=True)
@@ -1337,7 +1331,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         helpers_darwin = "/Volumes/SystemRoot/usr/local/libexec/xsim/helpers"
         sorted_env = [f"{k}={v}" for k, v in sorted(self_env.items())]
 
-        def bootstrap_args(group: str, log: str) -> list[str]:
+        def bootstrap_args(group: str, log: str, *options: str) -> list[str]:
             return [
                 f"{helpers_darwin}/bootstrap-numeric-exec",
                 f"{helpers_darwin}/bootstrap-runtime-launch",
@@ -1348,6 +1342,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{staged['session_darwin']}/logs/{log}.stderr.log",
                 f"{staged['overlay_darwin']}/bin/launchctl",
                 "bootstrap",
+                *options,
                 "system",
                 f"{staged['session_darwin']}/{group}/jobs",
                 "--",
@@ -1444,6 +1439,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         write_boot_phases()
                 if staged.get("first_frame_job"):
                     phases["chronod_rc"] = _run_deferred(prefix, bootstrap_args("config/first-frame", "chronod"))
+                    write_boot_phases()
+                if staged.get("angels"):
+                    phases["angels_rc"] = _run_deferred(prefix, bootstrap_args("config/angels", "angels", "--angel"))
                     write_boot_phases()
                 if guest_ksm is not None:
                     guest_ksm.update(_readiness.sample_guest_ksm_inheritance())

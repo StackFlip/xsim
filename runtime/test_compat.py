@@ -390,7 +390,6 @@ void* __bsd_syscall_table[600] = {
         self.assertEqual(len(in_container_boot.DEFERRED_SYMLINK_JOBS), 7)
         self.assertEqual(set(in_container_boot.DEFERRED_SYMLINK_JOBS), expected_deferred)
         self.assertEqual(in_container_boot.FULL_ONLY_SYMLINK_JOBS, expected_full_only)
-        self.assertEqual(in_container_boot.FULL_EAGER_SYMLINK_JOBS, ())
         self.assertEqual(
             in_container_boot.FULL_ONDEMAND_EAGER_JOBS,
             ("com.apple.fontservicesd",),
@@ -427,8 +426,7 @@ void* __bsd_syscall_table[600] = {
         )
         self.assertIn("com.apple.diagnosticd", in_container_boot.REWRITTEN_BASE_JOBS)
         self.assertCountEqual(
-            in_container_boot.FULL_EAGER_SYMLINK_JOBS
-            + in_container_boot.FULL_ONDEMAND_EAGER_JOBS
+            in_container_boot.FULL_ONDEMAND_EAGER_JOBS
             + in_container_boot.FULL_DEFERRED_SYMLINK_JOBS
             + in_container_boot.DEFERRED_ONDEMAND_JOBS
             + (in_container_boot.FIRST_FRAME_JOB,),

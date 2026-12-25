@@ -1228,6 +1228,24 @@ def set_application_accessibility(prefs_dir: Path, prepared: Path) -> None:
         return
 
 
+def resolve_job_plist(runtime_root: Path, label: str) -> Path:
+    filename = f"{label}.plist"
+    for rel in ("System/Library/LaunchDaemons", "System/Library/LaunchAngels"):
+        candidate = runtime_root / rel / filename
+        if candidate.is_file() or candidate.is_symlink():
+            return candidate
+    raise FileNotFoundError(f"Original job plist {filename} not found under {runtime_root}")
+
+
+def launch_angels(runtime_root: Path, started: Sequence[str]) -> list[str]:
+    """Return iOS's interface programs that start on request, such as the share sheet, without those already `started`.
+
+    RunningBoard finds them only when `launchctl bootstrap --angel` has registered them.
+    """
+    jobs = (runtime_root / "System/Library/LaunchAngels").glob("*.plist")
+    return sorted(job.stem for job in jobs if job.stem not in started)
+
+
 def _stage_outputs(session: Path) -> str:
     # Include the complete job inventory so missing, added or replaced jobs invalidate the stamp.
     # The session spawn environment is regenerated on every launch.
@@ -1235,7 +1253,7 @@ def _stage_outputs(session: Path) -> str:
         session / "config/parent-job.plist",
         session / "config/launchd_bootstrap.plist",
     ]
-    for name in ("config", "ui-config", "config/first-frame", "deferred-config"):
+    for name in ("config", "ui-config", "config/first-frame", "config/angels", "deferred-config"):
         jobs = session / name / "jobs"
         paths.extend(sorted(jobs.iterdir()))
     digest = hashlib.sha256()

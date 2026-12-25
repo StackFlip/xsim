@@ -1443,6 +1443,7 @@ class RuntimeUnitTests(unittest.TestCase):
             "session_darwin": "/session",
             "overlay_darwin": "/overlay",
             "deferred_jobs": ["job"],
+            "angels": ["ui"],
             "first_frame_job": True,
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -1481,7 +1482,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 mock.patch.object(boot, "_sync_dserver_log") as sync,
                 mock.patch.object(boot, "_sample_shm_ratios", return_value=(1, 1, 32)),
                 mock.patch.object(
-                    boot, "run_darling", side_effect=[ok, ok, subprocess.TimeoutExpired("job", 3), ok]
+                    boot, "run_darling", side_effect=[ok, ok, ok, subprocess.TimeoutExpired("job", 3), ok]
                 ) as run,
                 mock.patch.dict(os.environ, {"XSIM_DEFERRED_TIMEOUT_SECS": "3"}),
                 mock.patch("sys.stderr", new_callable=StringIO) as err,
@@ -1491,9 +1492,15 @@ class RuntimeUnitTests(unittest.TestCase):
                 wait.side_effect = [False, False, True]
                 self.assertEqual(boot.main([]), 0)
                 self.assertEqual(wait.call_count, 3)
-                self.assertEqual(run.call_count, 4)
+                self.assertEqual(run.call_count, 5)
                 self.assertIn("/session/config/first-frame/jobs", run.call_args_list[1].args)
-                self.assertIn("/session/deferred-config/jobs", run.call_args_list[2].args)
+                self.assertNotIn("--angel", run.call_args_list[1].args)
+                angels = run.call_args_list[2].args
+                start = angels.index("bootstrap")
+                self.assertEqual(
+                    angels[start : start + 4], ("bootstrap", "--angel", "system", "/session/config/angels/jobs")
+                )
+                self.assertIn("/session/deferred-config/jobs", run.call_args_list[3].args)
                 self.assertIn("register-parent", run.call_args_list[0].args[4])
                 self.assertNotIn("/session/ui-config/jobs", run.call_args_list[0].args)
                 self.assertEqual(run.call_args_list[1].kwargs["timeout"], 3)
@@ -1737,6 +1744,32 @@ class RuntimeUnitTests(unittest.TestCase):
         for label in in_container_boot.DEFERRED_OPTIONAL_ONDEMAND_JOBS:
             with self.subTest(label):
                 self._assert_optional_and_deferred(label)
+
+    def test_interface_programs_of_ios_start_on_request_and_can_draw(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime_root, _, _ = self._stage_fixture(root)
+            angels = runtime_root / "System/Library/LaunchAngels"
+            poster = "com.apple.PosterBoard"
+            (angels / f"{poster}.plist").write_bytes(plistlib.dumps({"Label": poster}))
+            missing = self._stage(root, "missing")
+            self.assertEqual(list((missing / "config/angels/jobs").iterdir()), [])
+            label = "com.apple.sharinguiservice"
+            services = {f"{label}.services": True}
+            (angels / f"{label}.plist").write_bytes(
+                plistlib.dumps({"Label": label, "RunAtLoad": True, "KeepAlive": True, "MachServices": services})
+            )
+            for name, unmigrated in (("warm", False), ("cold", True)):
+                with self.subTest(name):
+                    session = self._stage(root, name, device_unmigrated=unmigrated)
+                    # SpringBoard needs PosterBoard at its start; it has its own place.
+                    jobs = session / "config/angels/jobs"
+                    self.assertEqual([p.name for p in jobs.iterdir()], [f"{label}.plist"])
+                    staged = self._assert_ondemand_job(jobs / f"{label}.plist")
+                    self.assertEqual(staged["MachServices"], services)
+                    drawing = plistlib.loads((session / f"ui-config/jobs/{poster}.plist").read_bytes())
+                    self.assertEqual(staged["EnvironmentVariables"], drawing["EnvironmentVariables"])
+                    self.assertFalse((session / "deferred-config/jobs" / f"{label}.plist").exists())
 
     def test_background_downloads_go_through_the_network_proxy(self) -> None:
         self.assertIn("com.apple.nsurlsessiond", in_container_boot._readiness.NET_PROXY_DAEMON_JOBS)
