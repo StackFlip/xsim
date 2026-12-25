@@ -169,6 +169,7 @@ FULL_UI_JOBS = (
 )
 
 FIRST_FRAME_JOB = "com.apple.chronod"
+LAUNCH_SCREEN_JOB = "com.apple.splashboard"
 MIGRATION_JOBS = ("com.apple.tccd", "com.apple.managedconfiguration.profiled", "com.apple.accountsd")
 BACKGROUND_PROGRAMS = (
     "chronod",
@@ -196,6 +197,7 @@ FULL_OPTIONAL_ONDEMAND_JOBS = (
     "com.apple.logd_helper",
     # SpringBoard connects only at its start.
     "com.apple.liveactivitiesd",
+    LAUNCH_SCREEN_JOB,
 )
 
 DEFERRED_OPTIONAL_ONDEMAND_JOBS = _readiness.APP_SERVICE_JOBS
@@ -795,7 +797,7 @@ def stage_boot_configurations(
     def stage_job(jobs_dir: Path, label: str, *, ondemand: bool = False, run_at_load: bool = False) -> None:
         extra = (
             poster_extra
-            if label in FULL_UI_JOBS or jobs_dir == angel_jobs
+            if label in (*FULL_UI_JOBS, LAUNCH_SCREEN_JOB) or jobs_dir == angel_jobs
             else io_extra
             if label in _readiness.IOSURFACE_DAEMON_JOBS
             else net_extra
@@ -851,9 +853,9 @@ def stage_boot_configurations(
         for label in FULL_ONDEMAND_EAGER_JOBS:
             stage_job(config_jobs, label, ondemand=True)
         # chronod needs a locale token for its widget cache.
-        for label in (*FULL_OPTIONAL_ONDEMAND_JOBS, "com.apple.localizationswitcherd"):
-            if (runtime_root / "System/Library/LaunchDaemons" / f"{label}.plist").is_file():
-                stage_job(config_jobs, label, ondemand=True)
+        optional = (*FULL_OPTIONAL_ONDEMAND_JOBS, "com.apple.localizationswitcherd")
+        for label in _readiness.present_daemons(runtime_root, optional):
+            stage_job(config_jobs, label, ondemand=True)
         sound_daemon = "com.apple.audio.systemsoundserver-simd"
         if has_audio and (runtime_root / "System/Library/LaunchDaemons" / f"{sound_daemon}.plist").is_file():
             sound_extra = {**base_extra, "DYLD_INSERT_LIBRARIES": sim_inject}

@@ -88,7 +88,10 @@ APP_SERVICE_JOBS = (
     "com.apple.translationd",
 )
 # Apple names every other job file after its label.
-JOB_FILE_NAMES = {"com.apple.midiserver.sim": "com.apple.midiserver-sim.plist"}
+JOB_FILE_NAMES = {
+    "com.apple.midiserver.sim": "com.apple.midiserver-sim.plist",
+    "com.apple.splashboard": "com.apple.splashboardd.plist",
+}
 
 ZONEINFO_CONTAINER_DIR = Path("/usr/share/zoneinfo")
 FALLBACK_TZ = "UTC"

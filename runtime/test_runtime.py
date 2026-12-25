@@ -1740,6 +1740,25 @@ class RuntimeUnitTests(unittest.TestCase):
             staged = self._assert_ondemand_job(self._stage(root, "present") / job)
             self.assertEqual(staged["MachServices"], services)
 
+    def test_springboard_finds_the_launch_screen_service_and_it_can_draw(self) -> None:
+        label = in_container_boot.LAUNCH_SCREEN_JOB
+        self.assertIn(label, in_container_boot.FULL_OPTIONAL_ONDEMAND_JOBS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime_root, _, _ = self._stage_fixture(root)
+            job = Path("config/jobs") / f"{label}.plist"
+            self.assertFalse((self._stage(root, "missing") / job).exists())
+            services = {label: True}
+            # iOS names this file after the program, not after the label.
+            (runtime_root / "System/Library/LaunchDaemons/com.apple.splashboardd.plist").write_bytes(
+                plistlib.dumps({"Label": label, "MachServices": services})
+            )
+            session = self._stage(root, "present")
+            staged = self._assert_ondemand_job(session / job)
+            self.assertEqual(staged["MachServices"], services)
+            drawing = plistlib.loads((session / "ui-config/jobs/com.apple.PosterBoard.plist").read_bytes())
+            self.assertEqual(staged["EnvironmentVariables"], drawing["EnvironmentVariables"])
+
     def test_services_of_app_frameworks_are_optional_and_deferred_on_demand(self) -> None:
         for label in in_container_boot.DEFERRED_OPTIONAL_ONDEMAND_JOBS:
             with self.subTest(label):

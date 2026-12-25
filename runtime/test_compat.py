@@ -405,6 +405,7 @@ void* __bsd_syscall_table[600] = {
                 "com.apple.logd",
                 "com.apple.logd_helper",
                 "com.apple.liveactivitiesd",
+                "com.apple.splashboard",
             ),
         )
         self.assertEqual(
