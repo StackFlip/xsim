@@ -1283,7 +1283,8 @@ static int cmd_ui_memory_warning(void) {
         return 1;
     }
     // libdispatch watches this simulator file for EVFILT_VNODE / NOTE_ATTRIB.
-    if (chmod(path, 0644) != 0 || utimes(path, NULL) != 0) {
+    // One change is one warning.
+    if (utimes(path, NULL) != 0) {
         perror("ui-memory-warning: updating file attributes");
         return 1;
     }

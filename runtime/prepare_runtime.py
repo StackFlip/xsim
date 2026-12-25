@@ -2342,7 +2342,6 @@ APPCTL_IMPORTS: dict[str, tuple[str, ...]] = {
         "___stack_chk_guard",
         "___stderrp",
         "___stdoutp",
-        "_chmod",
         "_close",
         "_dispatch_semaphore_create",
         "_dispatch_semaphore_signal",
