@@ -38,6 +38,8 @@ IOSURFACE_DAEMON_JOBS = frozenset(
         "com.apple.photos.ImageConversionService",
         "com.apple.photos.VideoConversionService",
         "com.apple.TextInput.kbd",
+        "com.apple.mediaanalysisd",
+        "com.apple.quicklook.ThumbnailsAgent",
     )
 )
 NET_PROXY_DAEMON_JOBS = frozenset(
@@ -52,6 +54,41 @@ NET_PROXY_DAEMON_JOBS = frozenset(
     )
 )
 
+# Public frameworks of apps ask for these. Registering all of Apple's services costs over 1 GB of memory.
+APP_SERVICE_JOBS = (
+    "com.apple.usernotificationsd",
+    "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
+    "com.apple.DragUI.druid",
+    "com.apple.FamilyControlsAgent",
+    "com.apple.FileProvider",
+    "com.apple.ManagedSettingsAgent",
+    "com.apple.UsageTrackingAgent",
+    "com.apple.accessibility.axassetsd",
+    "com.apple.akd",
+    "com.apple.calaccessd",
+    "com.apple.corespotlightservice",
+    "com.apple.devicecheckd",
+    "com.apple.financed",  # passd ends without it.
+    "com.apple.gamed",
+    "com.apple.healthd",
+    "com.apple.linkd",
+    "com.apple.mediaanalysisd",
+    "com.apple.mediaremoted",
+    "com.apple.midiserver.sim",
+    "com.apple.mobiletimerd",
+    "com.apple.nsurlsessiond",
+    "com.apple.passd",
+    "com.apple.quicklook.ThumbnailsAgent",
+    "com.apple.remindd",
+    "com.apple.sharingd",
+    "com.apple.siriactionsd",
+    "com.apple.storekitd",
+    "com.apple.syncdefaultsd",
+    "com.apple.telephonyutilities.callservicesd",
+    "com.apple.translationd",
+)
+# Apple names every other job file after its label.
+JOB_FILE_NAMES = {"com.apple.midiserver.sim": "com.apple.midiserver-sim.plist"}
 
 ZONEINFO_CONTAINER_DIR = Path("/usr/share/zoneinfo")
 FALLBACK_TZ = "UTC"
@@ -1229,12 +1266,18 @@ def set_application_accessibility(prefs_dir: Path, prepared: Path) -> None:
 
 
 def resolve_job_plist(runtime_root: Path, label: str) -> Path:
-    filename = f"{label}.plist"
+    filename = JOB_FILE_NAMES.get(label, f"{label}.plist")
     for rel in ("System/Library/LaunchDaemons", "System/Library/LaunchAngels"):
         candidate = runtime_root / rel / filename
         if candidate.is_file() or candidate.is_symlink():
             return candidate
     raise FileNotFoundError(f"Original job plist {filename} not found under {runtime_root}")
+
+
+def present_daemons(runtime_root: Path, labels: Sequence[str]) -> list[str]:
+    """Return the `labels` whose daemon this version of iOS has."""
+    daemons = runtime_root / "System/Library/LaunchDaemons"
+    return [label for label in labels if (daemons / JOB_FILE_NAMES.get(label, f"{label}.plist")).is_file()]
 
 
 def launch_angels(runtime_root: Path, started: Sequence[str]) -> list[str]:

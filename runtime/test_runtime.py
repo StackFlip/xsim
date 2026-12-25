@@ -1782,7 +1782,8 @@ class RuntimeUnitTests(unittest.TestCase):
             missing = self._stage(root, "missing")
             self.assertFalse((missing / "config/jobs" / name).exists())
             self.assertFalse((missing / "deferred-config/jobs" / name).exists())
-            daemon = runtime_root / "System/Library/LaunchDaemons" / name
+            file_name = "com.apple.midiserver-sim.plist" if label == "com.apple.midiserver.sim" else name
+            daemon = runtime_root / "System/Library/LaunchDaemons" / file_name
             services = {f"{label}.service": True}
             daemon.write_bytes(
                 plistlib.dumps({"Label": label, "RunAtLoad": True, "KeepAlive": True, "MachServices": services})
@@ -2500,9 +2501,16 @@ int main(void) { return calls; }
                     self.assertEqual(
                         libs,
                         child_libs
-                        & {"XsimRuntimeHostInitSim.dylib", "XsimIOSurfaceHostSim.dylib", "XsimXPCShmemSim.dylib"},
+                        & {
+                            "XsimRuntimeHostInitSim.dylib",
+                            "XsimIOSurfaceHostSim.dylib",
+                            "XsimXPCShmemSim.dylib",
+                            # Without it, the surface library does not find the host.
+                            "XsimMetalHostSim.dylib",
+                        },
                         label,
                     )
+                    self.assertEqual("XsimMetalHostSim.dylib" in libs, "XsimMetalHostSim.dylib" in child_libs, label)
                     self.assertEqual(env["XSIM_RUNTIME_HOST_INIT"], "0")
                 elif label in net_proxy_daemons:
                     self.assertEqual(

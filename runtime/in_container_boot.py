@@ -198,21 +198,7 @@ FULL_OPTIONAL_ONDEMAND_JOBS = (
     "com.apple.liveactivitiesd",
 )
 
-DEFERRED_OPTIONAL_ONDEMAND_JOBS = (
-    "com.apple.usernotificationsd",
-    # Public frameworks of apps ask for these. Registering all of Apple's services costs over 1 GB of memory.
-    "com.apple.DragUI.druid",
-    "com.apple.accessibility.axassetsd",
-    "com.apple.akd",
-    "com.apple.calaccessd",
-    "com.apple.corespotlightservice",
-    "com.apple.healthd",
-    "com.apple.mediaremoted",
-    "com.apple.nsurlsessiond",
-    "com.apple.remindd",
-    "com.apple.sharingd",
-    "com.apple.storekitd",
-)
+DEFERRED_OPTIONAL_ONDEMAND_JOBS = _readiness.APP_SERVICE_JOBS
 
 FULL_DEFERRED_SYMLINK_JOBS = tuple(
     label
@@ -684,11 +670,7 @@ def stage_boot_configurations(
     angels: list[str] = []
     if boot_profile == "full":
         angels = _readiness.launch_angels(runtime_root, UI_JOBS + FULL_UI_JOBS)
-        deferred_optional = [
-            label
-            for label in DEFERRED_OPTIONAL_ONDEMAND_JOBS
-            if (runtime_root / "System/Library/LaunchDaemons" / f"{label}.plist").is_file()
-        ]
+        deferred_optional = _readiness.present_daemons(runtime_root, DEFERRED_OPTIONAL_ONDEMAND_JOBS)
         deferred_list.extend(FULL_DEFERRED_SYMLINK_JOBS)
         deferred_list.extend(DEFERRED_ONDEMAND_JOBS)
         deferred_list.extend(deferred_optional)
@@ -849,7 +831,8 @@ def stage_boot_configurations(
     rt_init = "XsimRuntimeHostInitSim.dylib"
     base_names = (rt_init, fast_fs_name)
     base_extra = extra_for(base_names)
-    io_extra = extra_for((*base_names, "XsimIOSurfaceHostSim.dylib", "XsimXPCShmemSim.dylib"))
+    # The surface library finds the host through the Metal library.
+    io_extra = extra_for((*base_names, "XsimIOSurfaceHostSim.dylib", "XsimXPCShmemSim.dylib", METAL_SIM_BRIDGE_DYLIB))
     net_extra = extra_for((*base_names, "XsimNetProxySim.dylib"))
     poster_extra = extra_for([*base_names, *(lib for lib in dylibs if lib != "XsimHIDHostSim.dylib")])
     # Start installd and securityd before migration requests them.
