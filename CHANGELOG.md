@@ -54,6 +54,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - Simulators now start reliably for users whose UID is not 1000, on hosts without `logind`, and on Fedora with SELinux enforcing, and render properly on hosts that cannot share graphics buffers.
 - Heavy host load no longer causes `simctl list` to shut down a working simulator or causes slow app launches to be terminated prematurely.
 - Replacing an active H.264 video stream on an NVIDIA GPU no longer crashes the streaming server and shuts down the simulator.
+- A new simulator whose first start takes longer than about 7 minutes, for example on a busy hard disk, now reaches the Home screen instead of staying on the Apple logo.
 - Newly installed apps no longer miss their widgets, share extensions, and notification extensions after some starts of a simulator.
 - Two-finger gestures such as pinch and rotate now work instead of dropping the second touch.
 - `simctl push` waits for the notification service of a simulator that has just started, instead of failing. Refresh the runtime for this fix.
