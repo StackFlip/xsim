@@ -7,6 +7,7 @@ mod app_groups;
 pub mod command_table;
 pub(crate) mod dev_ops;
 mod device_types;
+pub mod diagnose;
 pub mod execute;
 pub mod extra_cmds;
 pub mod gdb_stub;
@@ -245,6 +246,8 @@ pub enum SimctlCommand {
     Clone { device: String, new_name: String },
     /// `simctl rename <device> <name>`
     Rename { device: String, name: String },
+    /// `simctl diagnose [-b] [--no-archive] [--all-logs] [--data-container] [--output=<path>] [--udid=<device>]`
+    Diagnose(diagnose::DiagnoseOptions),
     /// `simctl pair <watch device> <phone device>`
     Pair {
         watch_device: String,
@@ -505,6 +508,7 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "log" => parse_log(rest),
         "clone" => extra_cmds::parse_clone(rest),
         "rename" => extra_cmds::parse_rename(rest),
+        "diagnose" => diagnose::parse_diagnose(rest),
         "pair" => extra_cmds::parse_pair(rest),
         "unpair" => extra_cmds::parse_unpair(rest),
         "pair_activate" => extra_cmds::parse_pair_activate(rest),

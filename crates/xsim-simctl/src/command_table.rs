@@ -237,6 +237,49 @@ const PARAMS_RENAME: &[ParamSpec] = &[
     },
 ];
 
+const PARAMS_DIAGNOSE: &[ParamSpec] = &[
+    ParamSpec {
+        name: "output",
+        description: "Folder for the archive, or the path of the archive itself (default /tmp)",
+        kind: ParamKind::String,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::ValueFlag("--output"),
+    },
+    ParamSpec {
+        name: "device",
+        description: "Only this simulator. Default: the booted ones, or all when none is booted",
+        kind: ParamKind::String,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::ValueFlag("--udid"),
+    },
+    ParamSpec {
+        name: "all_logs",
+        description: "Also simulators that are not booted",
+        kind: ParamKind::Boolean,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::BoolFlag("--all-logs"),
+    },
+    ParamSpec {
+        name: "data_container",
+        description: "Also the files of the simulator and its apps, which can be private and large",
+        kind: ParamKind::Boolean,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::BoolFlag("--data-container"),
+    },
+    ParamSpec {
+        name: "no_archive",
+        description: "Leave a folder instead of an archive",
+        kind: ParamKind::Boolean,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::BoolFlag("--no-archive"),
+    },
+];
+
 const PARAMS_BOOT: &[ParamSpec] = &[
     P_DEVICE_REQ,
     ParamSpec {
@@ -858,6 +901,21 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         safety: MUTATING,
         params: PARAMS_CLONE,
         result_key: Some("udid"),
+    },
+    CommandSpec {
+        cli_verb: "diagnose",
+        rpc_method: "sim.diagnose",
+        mcp_name: "sim_diagnose",
+        category: "lifecycle",
+        summary: "Collect the logs of simulators in an archive for a bug report",
+        usage: "diagnose [-b] [--no-archive] [--all-logs] [--data-container] [--output=<path>] [--udid=<device>]",
+        fixed_prefix: &["diagnose"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: IDEMPOTENT_MUT,
+        params: PARAMS_DIAGNOSE,
+        result_key: Some("path"),
     },
     CommandSpec {
         cli_verb: "rename",

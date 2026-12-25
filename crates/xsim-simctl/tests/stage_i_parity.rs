@@ -255,6 +255,68 @@ fn clone_copies_data_dir_and_rejects_booted_device() {
 }
 
 #[test]
+fn diagnose_takes_the_booted_devices_and_no_secret_settings() {
+    let root = fresh_temp_dir("diagnose");
+    let mut ctx = make_ctx(&root);
+    for (key, value) in [
+        ("XSIM_CI_PROFILE", "lavapipe-2x"),
+        ("XSIM_SERVE_AUTH_TOKEN", "hunter2"),
+        ("PASSWORD", "hunter2"),
+    ] {
+        ctx.env_vars.insert(key.to_owned(), value.to_owned());
+    }
+    let (on, off) = (
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+    );
+    let set = DeviceSet {
+        devices: [on, off]
+            .map(|udid| {
+                stored_dev(
+                    udid,
+                    "Phone",
+                    "com.apple.CoreSimulator.SimDeviceType.iPhone-16",
+                    "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+                )
+            })
+            .to_vec(),
+        ..DeviceSet::default()
+    };
+    assert!(save_device_set(&ctx.paths, &set).is_ok());
+    for udid in [on, off] {
+        let logs = device_layout(&ctx.paths, udid).logs_dir;
+        assert!(fs::create_dir_all(&logs).is_ok());
+        assert!(fs::write(logs.join("a.log"), udid).is_ok());
+    }
+    let mut number = 0;
+    let mut diagnose = |ctx: &SimctlContext, extra: &[&str]| {
+        number += 1;
+        let out = root.join(format!("report{number}"));
+        let output = format!("--output={}", out.display());
+        let args = [&["diagnose", "--no-archive", &output], extra].concat();
+        let outcome = run_cmd(ctx, &args);
+        assert_eq!(outcome.exit_code, EXIT_OK, "stderr: {}", outcome.stderr);
+        assert_eq!(outcome.stdout, format!("{}\n", out.display()));
+        assert!(outcome.stderr.contains("before you share"));
+        let has = |udid: &str| out.join(udid).join("logs/a.log").is_file();
+        let facts = fs::read_to_string(out.join("host.txt")).unwrap_or_default();
+        assert!(facts.contains("XSIM_CI_PROFILE=lavapipe-2x"), "{facts}");
+        assert!(!facts.contains("hunter2"), "{facts}");
+        assert!(out.join("list.json").is_file());
+        (has(on), has(off))
+    };
+    assert_eq!(diagnose(&ctx, &[]), (true, true), "none is booted");
+    assert_eq!(diagnose(&ctx, &["--udid", off]), (false, true));
+    let (stop, handle, _) = seed_booted_session(&ctx, &root, on);
+    assert_eq!(diagnose(&ctx, &[]), (true, false));
+    assert_eq!(diagnose(&ctx, &["--all-logs"]), (true, true));
+    let unknown = run_cmd(&ctx, &["diagnose", "--udid=nobody"]);
+    assert_ne!(unknown.exit_code, EXIT_OK);
+    stop_mock_serve(&stop, handle);
+    assert!(fs::remove_dir_all(&root).is_ok());
+}
+
+#[test]
 fn rename_changes_only_the_name_and_also_while_booted() {
     let root = fresh_temp_dir("rename");
     let ctx = make_ctx(&root);

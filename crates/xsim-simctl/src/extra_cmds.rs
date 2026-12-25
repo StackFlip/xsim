@@ -339,6 +339,7 @@ pub(crate) fn execute_stage_i_cmd(ctx: &SimctlContext, cmd: &SimctlCommand) -> S
     match cmd {
         SimctlCommand::Clone { device, new_name } => exec_clone(ctx, device, new_name),
         SimctlCommand::Rename { device, name } => exec_rename(ctx, device, name),
+        SimctlCommand::Diagnose(options) => crate::diagnose::exec_diagnose(ctx, options),
         SimctlCommand::Pair {
             watch_device,
             phone_device,
