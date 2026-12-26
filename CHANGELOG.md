@@ -88,3 +88,4 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - `simctl io recordVideo` now saves a complete movie when you end it with Ctrl-C, and the movie is as long as the recording. Before, it ran too fast whenever the screen stood still.
 - `simctl push` refuses a payload that Apple's tool refuses: larger than 4,096 bytes, or without `aps`. `simctl status_bar override` without any value is an error too.
 - When the guest runtime server crashes, the simulator now transitions cleanly to `Shutdown` and can be booted again.
+- `simctl privacy <device> grant photos <bundle id>` gives an app full access to the photo library, so iOS no longer asks again when the app opens it. Refresh the runtime to use it.

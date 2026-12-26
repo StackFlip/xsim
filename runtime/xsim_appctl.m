@@ -2197,6 +2197,41 @@ static int cmd_privacy_location(const char *action, const char *service, const c
     return 1;
 }
 
+/* TCC's functions write version 1 of an entry, from before iOS 14 knew limited access to photos. iOS then asks
+   again when the app opens the library. Version 2 with value 2 is full access. No function sets the version. */
+static BOOL grant_all_photos(const char *bid) {
+    const char *home = getenv("SIMULATOR_SHARED_RESOURCES_DIRECTORY");
+    void *lib = dlopen("/usr/lib/libsqlite3.dylib", RTLD_NOW);
+    if (!home || !lib) {
+        return NO;
+    }
+    int (*openDb)(const char *, void **, int, const char *) = dlsym(lib, "sqlite3_open_v2");
+    int (*busyTimeout)(void *, int) = dlsym(lib, "sqlite3_busy_timeout");
+    int (*prepare)(void *, const char *, int, void **, const char **) = dlsym(lib, "sqlite3_prepare_v2");
+    int (*bindText)(void *, int, const char *, int, void *) = dlsym(lib, "sqlite3_bind_text");
+    int (*step)(void *) = dlsym(lib, "sqlite3_step");
+    int (*changes)(void *) = dlsym(lib, "sqlite3_changes");
+    int (*finalize)(void *) = dlsym(lib, "sqlite3_finalize");
+    int (*closeDb)(void *) = dlsym(lib, "sqlite3_close");
+    if (!openDb || !busyTimeout || !prepare || !bindText || !step || !changes || !finalize || !closeDb) {
+        return NO;
+    }
+    NSString *path = [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Library/TCC/TCC.db"];
+    void *db = NULL;
+    void *update = NULL;
+    BOOL done = NO;
+    if (openDb(path.fileSystemRepresentation, &db, 2 /* SQLITE_OPEN_READWRITE */, NULL) == 0) {
+        busyTimeout(db, 5000);
+        const char *sql = "UPDATE access SET auth_version = 2 WHERE service = 'kTCCServicePhotos'"
+                          " AND client = ?1 AND auth_value = 2";
+        done = prepare(db, sql, -1, &update, NULL) == 0 && bindText(update, 1, bid, -1, NULL) == 0
+            && step(update) == 101 /* SQLITE_DONE */ && changes(db) == 1;
+    }
+    finalize(update);
+    closeDb(db);
+    return done;
+}
+
 static int cmd_privacy_tcc(const char *action, const char *service, const char *bid_or_null) {
     if (!load_fw("/System/Library/PrivateFrameworks/TCC.framework/TCC")) {
         return 2;
@@ -2221,6 +2256,10 @@ static int cmd_privacy_tcc(const char *action, const char *service, const char *
         CFStringRef svcRef = sym ? *(CFStringRef *)sym : (__bridge CFStringRef)symName;
         if (strcmp(action, "grant") == 0) {
             if (!setFn || !bidStr || !setFn(svcRef, (__bridge CFStringRef)bidStr, 1)) return 1;
+            if ([symName isEqualToString:@"kTCCServicePhotos"] && !grant_all_photos(bid_or_null)) {
+                fprintf(stderr, "privacy: full access to the photos was not stored for `%s`\n", bid_or_null);
+                return 1;
+            }
         } else if (strcmp(action, "revoke") == 0) {
             if (!setFn || !bidStr || !setFn(svcRef, (__bridge CFStringRef)bidStr, 0)) return 1;
         } else if (strcmp(action, "reset") == 0) {
