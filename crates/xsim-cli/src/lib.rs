@@ -29,7 +29,9 @@ use xsim_runtime::{
     check_oci_image_present, detect_host_distro, discover_prepared_runtimes,
     guest_abi::{AbiGuestArch, AbiHostArch},
     host_check::{HostCpu, HostProblem, check_image_platform},
-    install_plan_for_distro, probe_filesystem_type, probe_host_engines_with_env, resolve_engine,
+    install_plan_for_distro,
+    onboarding::{EngineDiagnostics, ProbeScope, diagnose_engines},
+    probe_filesystem_type, resolve_engine,
 };
 use xsim_serve::{FRAME_MAGIC, VideoCodec};
 use xsim_simctl::execute::{SimctlContext, execute_simctl, execute_simctl_streaming};
@@ -588,7 +590,13 @@ fn handle_doctor(
     let Ok(oci_pin) = OciImagePin::parse_toml(PINNED_OCI_TOML) else {
         return doctor_err("invalid embedded pins/oci.toml");
     };
+    let scope = if json {
+        ProbeScope::All
+    } else {
+        ProbeScope::Only(resolved_cfg.active_engine)
+    };
     match build_doctor_report(
+        scope,
         &paths,
         &manifest,
         &oci_pin,
@@ -615,6 +623,7 @@ fn doctor_err(msg: &str) -> CliOutcome {
 }
 
 fn build_doctor_report(
+    scope: ProbeScope,
     paths: &XsimPaths,
     manifest: &ForkManifest,
     oci_pin: &OciImagePin,
@@ -648,12 +657,13 @@ fn build_doctor_report(
     {
         return Err("xsim doctor configuration check failed");
     }
-    let probe = probe_host_engines_with_env(env_vars);
+    let diagnostics = diagnose_engines(env_vars, scope);
+    let probe = diagnostics.availability();
     let selection = resolve_engine(explicit_override, resolved_cfg.configured_engine, probe);
     let install_plan = install_plan_for_distro(detect_host_distro());
     let host = HostCpu::detect().map_err(|_| "xsim doctor cannot read the host's address space")?;
     let (checks, prepared_runtimes_count) =
-        collect_doctor_checks(paths, engine, oci_pin, probe, host, env_vars);
+        collect_doctor_checks(paths, engine, oci_pin, &diagnostics, host, env_vars);
     let ok = checks.iter().all(|c| c.ok);
     Ok(DoctorReport {
         ok,
@@ -708,11 +718,11 @@ fn collect_doctor_checks(
     paths: &XsimPaths,
     engine: ContainerEngine,
     oci_pin: &OciImagePin,
-    probe: EngineProbe,
+    diagnostics: &EngineDiagnostics,
     host: HostCpu,
     env_vars: &BTreeMap<String, String>,
 ) -> (Vec<DoctorCheck>, usize) {
-    let engine_check = doctor_engine_check(engine, probe);
+    let engine_check = doctor_engine_check(engine, diagnostics);
     let pinned_ref = oci_pin.pinned_ref();
     let image_check = match check_image_platform(host.arch, &oci_pin.platform) {
         Ok(()) => doctor_image_check(engine, &pinned_ref, engine_check.ok, env_vars),
@@ -766,17 +776,28 @@ fn doctor_x86_64_guest_check(host: HostCpu, runtimes_dir: &Path) -> DoctorCheck 
     }
 }
 
-fn doctor_engine_check(engine: ContainerEngine, probe: EngineProbe) -> DoctorCheck {
-    let engine_ok = match engine {
-        ContainerEngine::Podman => probe.podman_available,
-        ContainerEngine::Docker => probe.docker_daemon_reachable,
+fn doctor_engine_check(engine: ContainerEngine, diagnostics: &EngineDiagnostics) -> DoctorCheck {
+    let result = match engine {
+        ContainerEngine::Podman => &diagnostics.podman,
+        ContainerEngine::Docker => &diagnostics.docker,
     };
-    if engine_ok {
+    let warning = diagnostics.warning();
+    if let Err(err) = result {
+        return DoctorCheck {
+            id: "container_engine",
+            ok: false,
+            status: "fail",
+            summary: warning.unwrap_or_else(|| err.clone()),
+            remediation: Some("Check the engine and retry `xsim doctor`".to_owned()),
+        };
+    }
+    let suffix = warning.map_or_else(String::new, |w| format!("; {w}"));
+    if result == &Ok(true) {
         return DoctorCheck {
             id: "container_engine",
             ok: true,
-            status: "ok",
-            summary: format!("{} is available", engine.as_str()),
+            status: if suffix.is_empty() { "ok" } else { "warn" },
+            summary: format!("{} is available{suffix}", engine.as_str()),
             remediation: None,
         };
     }
@@ -792,7 +813,7 @@ fn doctor_engine_check(engine: ContainerEngine, probe: EngineProbe) -> DoctorChe
         id: "container_engine",
         ok: false,
         status: "fail",
-        summary: format!("{} is not available or reachable", engine.as_str()),
+        summary: format!("{} is not available or reachable{suffix}", engine.as_str()),
         remediation: Some(remediation.to_owned()),
     }
 }
@@ -1388,9 +1409,9 @@ fn json_ok<T: Serialize>(value: &T) -> CliOutcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        AbiHostArch, BTreeMap, ContainerEngine, DoctorCheck, EngineProbe, HostCpu, OciImagePin,
-        PINNED_OCI_TOML, SimctlContext, XsimPaths, collect_doctor_checks, extract_engine_flag,
-        run_cli,
+        AbiHostArch, BTreeMap, ContainerEngine, DoctorCheck, EngineDiagnostics, HostCpu,
+        OciImagePin, PINNED_OCI_TOML, SimctlContext, XsimPaths, collect_doctor_checks,
+        extract_engine_flag, run_cli,
     };
 
     pub(crate) fn stream_context() -> SimctlContext {
@@ -1415,12 +1436,12 @@ mod tests {
         platform.clone_into(&mut pin.platform);
         let mut paths = stream_context().paths;
         runtimes_dir.clone_into(&mut paths.runtimes_dir);
-        let probe = EngineProbe {
-            podman_available: false,
-            docker_daemon_reachable: false,
+        let probe = EngineDiagnostics {
+            podman: Ok(false),
+            docker: Ok(false),
         };
         let engine = ContainerEngine::Podman;
-        Ok(collect_doctor_checks(&paths, engine, &pin, probe, host, &BTreeMap::new()).0)
+        Ok(collect_doctor_checks(&paths, engine, &pin, &probe, host, &BTreeMap::new()).0)
     }
 
     fn check<'a>(checks: &'a [DoctorCheck], id: &str) -> Result<&'a DoctorCheck, String> {
@@ -1653,6 +1674,27 @@ mod tests {
             fuse_file.display().to_string(),
         );
         Ok(env)
+    }
+
+    #[test]
+    fn doctor_reports_timeouts_without_changing_probe_json() {
+        let diagnostics = EngineDiagnostics {
+            podman: Ok(true),
+            docker: Err("docker probe timed out after 8s".to_owned()),
+        };
+        let check = super::doctor_engine_check(ContainerEngine::Docker, &diagnostics);
+        assert!(!check.ok);
+        assert_eq!(check.summary, "docker probe timed out after 8s");
+        let check = super::doctor_engine_check(ContainerEngine::Podman, &diagnostics);
+        assert!(check.ok);
+        assert_eq!(check.status, "warn");
+        assert!(check.summary.contains("docker probe timed out"));
+        assert_eq!(
+            serde_json::json!(diagnostics.availability()),
+            serde_json::json!({
+                "podman_available": true, "docker_daemon_reachable": false
+            })
+        );
     }
 
     #[test]

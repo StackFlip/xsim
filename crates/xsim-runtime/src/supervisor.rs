@@ -80,6 +80,15 @@ pub fn monitored_output_with_interval(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn runner: {e}"))?;
+    monitor_child(child, interval, probe)
+}
+
+/// Monitor an isolated process group, preserving the caller's choice of output streams.
+pub(crate) fn monitor_child(
+    child: std::process::Child,
+    interval: impl Fn() -> std::time::Duration + Send,
+    probe: impl Fn() -> Result<(), String> + Send,
+) -> Result<std::process::Output, String> {
     let pid = rustix::process::Pid::from_child(&child);
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
