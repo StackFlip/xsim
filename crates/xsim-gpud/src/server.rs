@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -13,7 +13,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,6 +39,9 @@ use crate::protocol::{
 };
 use crate::wire::{slice_checked, u16_le, u32_le, u64_le, u64_to_u32, usize_to_u32};
 
+// The signal handler can run on any thread. Keep its socket alive for the
+// lifetime of the installed handlers so the descriptor can never be reused.
+static CONTROL_WAKE: OnceLock<UnixStream> = OnceLock::new();
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static QUIET_MODE: AtomicBool = AtomicBool::new(false);
 static FRAME_TRACE: AtomicBool = AtomicBool::new(false);
@@ -70,16 +73,28 @@ fn configure_ksm(requested: bool, enable: impl FnOnce() -> io::Result<()>) {
 
 extern "C" fn handle_signal(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
+    if let Some(wake) = CONTROL_WAKE.get() {
+        // SAFETY: shutdown is async-signal-safe. The connected socket stays
+        // open for process lifetime and EOF persists until the acceptor exits.
+        unsafe { libc::shutdown(wake.as_raw_fd(), libc::SHUT_WR) };
+    }
 }
 
-fn install_signal_handlers() -> Result<(), String> {
+fn install_signal_handlers() -> Result<UnixStream, String> {
+    let (notify, wake) = UnixStream::pair().map_err(|e| format!("control wake socket: {e}"))?;
+    notify
+        .set_nonblocking(true)
+        .map_err(|e| format!("control wake nonblocking: {e}"))?;
+    CONTROL_WAKE
+        .set(notify)
+        .map_err(|_| "gpud signal handlers already installed".to_owned())?;
     // SAFETY: `libc::sigaction` is a C POD struct; zero-initialization sets all fields validly.
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
     sa.sa_sigaction = (handle_signal as *const ()).addr();
     // SAFETY: `&raw mut sa.sa_mask` points to initialized `sigset_t` storage.
     unsafe { libc::sigemptyset(&raw mut sa.sa_mask) };
     sa.sa_flags = 0;
-    // SAFETY: `handle_signal` is async-signal-safe (single atomic store) and `sa` is initialized.
+    // SAFETY: `handle_signal` is async-signal-safe (atomic access and shutdown) and `sa` is initialized.
     if unsafe { libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut()) } != 0 {
         return Err(format!(
             "sigaction(SIGINT) failed: {}",
@@ -100,7 +115,7 @@ fn install_signal_handlers() -> Result<(), String> {
             io::Error::last_os_error()
         ));
     }
-    Ok(())
+    Ok(wake)
 }
 
 pub(crate) fn log_line(msg: &str) {
@@ -197,7 +212,7 @@ fn ok_or_err(req: &MvhReq, res: Result<(MvhResp, Vec<u8>), String>) -> (MvhResp,
 }
 
 struct BoundEndpoint {
-    stop: Arc<AtomicBool>,
+    stop: UnixStream,
     socket_path: PathBuf,
     handle: Option<JoinHandle<()>>,
 }
@@ -1968,7 +1983,7 @@ fn retire_scope_resources(handles: &ServerHandles, client_scope: u64) {
 }
 
 fn stop_bound_endpoint(mut ep: BoundEndpoint) {
-    ep.stop.store(true, Ordering::SeqCst);
+    drop(ep.stop);
     cleanup_socket(&ep.socket_path);
     if let Some(handle) = ep.handle.take() {
         join_worker(handle);
@@ -1996,23 +2011,20 @@ fn dispatch_bind_device_endpoint(
             .remove(&client_scope)
     };
     if let Some(old_ep) = prev {
+        notify_scope_change();
         stop_bound_endpoint(old_ep);
         retire_scope_resources(handles, client_scope);
     }
+    let (stop, wake) = UnixStream::pair().map_err(|e| format!("scope wake socket: {e}"))?;
     let listener = bind_socket(&gpud_sock)?;
     handles
         .displays
         .register_scope_target(client_scope, shm_path, disp_sock);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_c = Arc::clone(&stop);
     let handles_c = handles.clone();
     let accept_handle = thread::Builder::new()
         .name(format!("gpud-scope-{client_scope}"))
         .spawn(move || {
-            let workers = accept_loop_until(&listener, &handles_c, client_scope, &stop_c, None);
-            for w in workers {
-                join_worker(w);
-            }
+            accept_loop_until(&listener, &handles_c, client_scope, &wake, None);
         })
         .map_err(|e| {
             cleanup_socket(&gpud_sock);
@@ -2036,6 +2048,7 @@ fn dispatch_bind_device_endpoint(
     }
     endpoints.insert(client_scope, endpoint);
     drop(endpoints);
+    notify_scope_change();
     let reg_id = handles.host.registry_id();
     Ok((MvhResp::ok(client_scope, reg_id), Vec::new()))
 }
@@ -2055,6 +2068,7 @@ fn dispatch_unbind_device_endpoint(
         .remove(&client_scope);
     let had_ep = removed.is_some();
     if let Some(ep) = removed {
+        notify_scope_change();
         stop_bound_endpoint(ep);
     }
     retire_scope_resources(handles, client_scope);
@@ -2086,22 +2100,11 @@ fn dispatch_scope(req: &MvhReq, conn_scope: u64) -> u64 {
     }
 }
 
-fn handle_client_scoped(
-    stream: &mut UnixStream,
-    handles: &ServerHandles,
-    shutdown: &AtomicBool,
-    endpoint_stop: &AtomicBool,
-    initial_scope: u64,
-) {
-    if let Err(e) = stream.set_read_timeout(Some(Duration::from_millis(50))) {
-        log_line(&format!("xsim-gpud client set_read_timeout failed: {e}"));
-        return;
-    }
+fn handle_client_scoped(stream: &UnixStream, handles: &ServerHandles, initial_scope: u64) {
     let mut session = ConnectionSession::new_with_scope(handles.clone(), initial_scope);
     let mut req_payload = Vec::new();
-    let stopped = || shutdown.load(Ordering::Acquire) || endpoint_stop.load(Ordering::Acquire);
-    while !stopped() {
-        match recv_req_into(stream, &mut req_payload, &stopped) {
+    while !SHUTDOWN.load(Ordering::Acquire) {
+        match recv_req_into(stream, &mut req_payload) {
             Ok(Some((req, fd))) => {
                 let guard = handles.in_flight.track(
                     WatchKey::Socket(stream.as_raw_fd()),
@@ -2132,7 +2135,6 @@ fn handle_client_scoped(
                 }
             }
             Ok(None) => break,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(e) => {
                 if e.kind() == ErrorKind::InvalidData {
                     let _guard = handles.in_flight.track(
@@ -2158,26 +2160,80 @@ fn handle_client_scoped(
     }
 }
 
-fn reap_finished(workers: &mut Vec<JoinHandle<()>>) {
+struct ClientWorker {
+    // Never keep a disconnected socket alive while waiting for another accept.
+    stream: Weak<UnixStream>,
+    handle: JoinHandle<()>,
+}
+
+fn reap_finished(workers: &mut Vec<ClientWorker>) {
     let mut active = Vec::with_capacity(workers.len());
-    for handle in workers.drain(..) {
-        if handle.is_finished() {
-            join_worker(handle);
+    for worker in workers.drain(..) {
+        if worker.handle.is_finished() {
+            join_worker(worker.handle);
         } else {
-            active.push(handle);
+            active.push(worker);
         }
     }
     *workers = active;
 }
 
-fn poll_unix_listener_readable(listener: &UnixListener, timeout_ms: i32) {
-    let mut pfd = libc::pollfd {
-        fd: listener.as_raw_fd(),
+fn stop_clients(workers: Vec<ClientWorker>) {
+    // The acceptor owns the complete list, including a connect racing stop.
+    // Shutdown also interrupts partial frames and replies to stalled readers.
+    for worker in &workers {
+        if let Some(stream) = worker.stream.upgrade()
+            && let Err(err) = stream.shutdown(std::net::Shutdown::Both)
+        {
+            log_line(&format!("xsim-gpud client shutdown failed: {err}"));
+        }
+    }
+    for worker in workers {
+        join_worker(worker.handle);
+    }
+}
+
+fn notify_scope_change() {
+    if let Some(mut wake) = CONTROL_WAKE.get()
+        && let Err(err) = wake.write_all(&[1])
+        // A full socket already has a pending notification.
+        && err.kind() != ErrorKind::WouldBlock
+        && !SHUTDOWN.load(Ordering::Acquire)
+    {
+        log_line(&format!("xsim-gpud scope notification failed: {err}"));
+    }
+}
+
+enum ListenerEvent {
+    Ready,
+    ScopesChanged,
+    Stop,
+}
+
+fn wait_for_listener(
+    listener: &UnixListener,
+    mut wake: &UnixStream,
+    timeout_ms: i32,
+) -> io::Result<ListenerEvent> {
+    let entry = |fd| libc::pollfd {
+        fd,
         events: libc::POLLIN,
         revents: 0,
     };
-    // SAFETY: `pfd` is a valid stack-allocated `pollfd` struct of length 1.
-    let _poll_rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+    let mut fds = [entry(listener.as_raw_fd()), entry(wake.as_raw_fd())];
+    // SAFETY: fds contains two initialized, writable pollfd entries.
+    if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let [_, notification] = fds;
+    // EOF means unbind or signal. Otherwise recheck the endpoint map and deadline.
+    if notification.revents == 0 {
+        Ok(ListenerEvent::Ready)
+    } else if wake.read(&mut [0; 256])? == 0 {
+        Ok(ListenerEvent::Stop)
+    } else {
+        Ok(ListenerEvent::ScopesChanged)
+    }
 }
 
 struct IdleTimer {
@@ -2193,6 +2249,13 @@ impl IdleTimer {
         }
     }
 
+    fn poll_timeout(&self, now: Instant) -> i32 {
+        self.since.map_or(-1, |since| {
+            let left = self.timeout.saturating_sub(now.duration_since(since));
+            i32::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
+        })
+    }
+
     fn expired(&mut self, now: Instant, idle: bool) -> bool {
         if !idle {
             self.since = None;
@@ -2206,71 +2269,72 @@ fn accept_loop_until(
     listener: &UnixListener,
     handles: &ServerHandles,
     initial_scope: u64,
-    endpoint_stop: &Arc<AtomicBool>,
+    wake: &UnixStream,
     mut timer: Option<IdleTimer>,
-) -> Vec<JoinHandle<()>> {
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    while !SHUTDOWN.load(Ordering::Acquire) && !endpoint_stop.load(Ordering::Acquire) {
+) {
+    let mut workers = Vec::new();
+    while !SHUTDOWN.load(Ordering::Acquire) {
+        let timeout_ms = timer
+            .as_ref()
+            .map_or(-1, |t| t.poll_timeout(Instant::now()));
+        match wait_for_listener(listener, wake, timeout_ms) {
+            Ok(ListenerEvent::Stop) => break,
+            Ok(ListenerEvent::Ready) => {}
+            Ok(ListenerEvent::ScopesChanged) => {
+                // A bind and unbind may have coalesced into one wakeup.
+                if let Some(timer) = &mut timer {
+                    timer.since = None;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                log_line(&format!("xsim-gpud listener poll failed: {e}"));
+                break;
+            }
+        }
         match listener.accept() {
-            Ok((mut stream, _)) => {
-                // Give a new control connection time to bind, even if the old
-                // idle deadline elapsed while the listener was readable.
+            Ok((stream, _)) => {
                 if let Some(timer) = &mut timer {
                     timer.since = None;
                 }
                 reap_finished(&mut workers);
                 let client_handles = handles.clone();
-                let stop_c = Arc::clone(endpoint_stop);
+                let stream = Arc::new(stream);
+                let weak = Arc::downgrade(&stream);
                 let spawned = thread::Builder::new()
                     .name("xsim-gpud-client".to_owned())
-                    .spawn(move || {
-                        handle_client_scoped(
-                            &mut stream,
-                            &client_handles,
-                            &SHUTDOWN,
-                            &stop_c,
-                            initial_scope,
-                        );
-                    });
+                    .spawn(move || handle_client_scoped(&stream, &client_handles, initial_scope));
                 match spawned {
-                    Ok(handle) => workers.push(handle),
+                    Ok(handle) => workers.push(ClientWorker {
+                        stream: weak,
+                        handle,
+                    }),
                     Err(e) => log_line(&format!("failed to spawn client thread: {e}")),
                 }
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                reap_finished(&mut workers);
-                if let Some(timer) = &mut timer {
-                    let endpoints = handles
-                        .endpoints
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if timer.expired(Instant::now(), endpoints.is_empty()) {
-                        // Stop even persistent control connections. Serialize expiry
-                        // with endpoint publication so a late bind cannot succeed.
-                        SHUTDOWN.store(true, Ordering::Release);
-                        break;
-                    }
-                }
-                poll_unix_listener_readable(listener, 50);
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
             Err(e) => {
                 log_line(&format!("xsim-gpud accept error: {e}"));
                 break;
             }
         }
+        if let Some(timer) = &mut timer {
+            let endpoints = handles
+                .endpoints
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            if timer.expired(now, endpoints.is_empty()) {
+                // Serialize expiry with endpoint publication so a late bind cannot succeed.
+                SHUTDOWN.store(true, Ordering::Release);
+                break;
+            }
+        }
     }
-    workers
-}
-
-fn accept_client_loop(
-    listener: &UnixListener,
-    handles: &ServerHandles,
-    timeout: Option<u64>,
-) -> Vec<JoinHandle<()>> {
-    let never_stop = Arc::new(AtomicBool::new(false));
-    let timer = timeout.map(|secs| IdleTimer::new(Duration::from_secs(secs), Instant::now()));
-    accept_loop_until(listener, handles, 0, &never_stop, timer)
+    if initial_scope == 0 {
+        SHUTDOWN.store(true, Ordering::Release);
+    }
+    stop_clients(workers);
 }
 
 fn log_cache_metrics(metrics: &metal2vulkan_runtime::Metrics) {
@@ -2312,7 +2376,7 @@ fn log_shutdown_metrics(host: &VulkanHost) {
 pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
     QUIET_MODE.store(args.quiet, Ordering::Relaxed);
     FRAME_TRACE.store(args.frame_trace, Ordering::Relaxed);
-    install_signal_handlers()?;
+    let wake = install_signal_handlers()?;
     #[cfg(target_os = "linux")]
     configure_ksm(args.enable_ksm, enable_memory_merge);
 
@@ -2354,11 +2418,11 @@ pub fn run_daemon(args: &DaemonArgs) -> Result<ExitCode, String> {
         wg[2],
     ));
 
-    let workers = accept_client_loop(&listener, &handles, args.idle_timeout_secs);
+    let timer = args
+        .idle_timeout_secs
+        .map(|secs| IdleTimer::new(Duration::from_secs(secs), Instant::now()));
+    accept_loop_until(&listener, &handles, 0, &wake, timer);
     drop(listener);
-    for handle in workers {
-        join_worker(handle);
-    }
     shutdown_all_bound_endpoints(&handles);
     // Keep the watchdog running while publishers finish their queued GPU waits.
     handles.displays.shutdown_all();
@@ -2391,18 +2455,21 @@ mod tests {
     };
     use crate::config::BackendPreference;
     use crate::protocol::{MVH_MAGIC, RESP_SIZE, create_memfd_with_bytes, send_req_with_fds};
-    use std::io::Read;
 
     #[test]
     fn idle_expiry_requires_a_full_interval_without_device_scopes() {
         let start = Instant::now();
         let ttl = Duration::from_secs(3);
         let mut timer = IdleTimer::new(ttl, start);
+        assert_eq!(timer.poll_timeout(start + Duration::from_micros(999)), 3000);
         assert!(!timer.expired(start + ttl, false));
+        assert_eq!(timer.poll_timeout(start + ttl), -1);
         assert!(!timer.expired(start + ttl * 2, true));
         assert!(!timer.expired(start + ttl * 3, false));
         assert!(!timer.expired(start + ttl * 4, true));
+        assert_eq!(timer.poll_timeout(start + ttl * 4), 3000);
         assert!(timer.expired(start + ttl * 5, true));
+        assert_eq!(timer.poll_timeout(start + ttl * 5), 0);
     }
 
     #[test]
@@ -2843,13 +2910,7 @@ mod tests {
             VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None)
                 .expect("VulkanHost::open"),
         );
-        let handles = ServerHandles::from_host(Arc::clone(&host));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let (mut server_stream, client_stream) = UnixStream::pair().expect("pair");
-        let never_ep = AtomicBool::new(false);
-        let worker = thread::spawn(move || {
-            handle_client_scoped(&mut server_stream, &handles, &shutdown, &never_ep, 0);
-        });
+        let (client_stream, worker) = connect_client(&host);
         (host, client_stream, worker)
     }
 
@@ -3632,17 +3693,10 @@ mod tests {
         assert!(host_val.shutdown());
     }
 
-    fn connect_client(
-        host: &Arc<VulkanHost>,
-        shutdown: &Arc<AtomicBool>,
-    ) -> (UnixStream, JoinHandle<()>) {
+    fn connect_client(host: &Arc<VulkanHost>) -> (UnixStream, JoinHandle<()>) {
         let handles = ServerHandles::from_host(Arc::clone(host));
-        let stop = Arc::clone(shutdown);
-        let never_ep = AtomicBool::new(false);
-        let (mut server_stream, client_stream) = UnixStream::pair().expect("pair");
-        let worker = thread::spawn(move || {
-            handle_client_scoped(&mut server_stream, &handles, &stop, &never_ep, 0);
-        });
+        let (server_stream, client_stream) = UnixStream::pair().expect("pair");
+        let worker = thread::spawn(move || handle_client_scoped(&server_stream, &handles, 0));
         (client_stream, worker)
     }
 
@@ -3673,8 +3727,7 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let host = open_single_client_quota_host();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let (mut c1, w1) = connect_client(&host, &shutdown);
+        let (mut c1, w1) = connect_client(&host);
         assert_eq!(
             rpc_call(&mut c1, OP_SET_CLIENT_SCOPE, 0, [11, 0, 0], 0, &[])
                 .0
@@ -3711,7 +3764,7 @@ mod tests {
             1
         );
 
-        let (mut c2, w2) = connect_client(&host, &shutdown);
+        let (mut c2, w2) = connect_client(&host);
         assert_eq!(
             rpc_call(&mut c2, OP_NEW_PROCESS, 0, [22, 0, 0], 0, &[])
                 .0
@@ -3916,7 +3969,16 @@ mod tests {
         wait_for_test_shm(&dir1, 1);
         wait_for_test_shm(&dir2, 2);
 
-        drop(c1);
+        // Keep one client idle and another stalled mid-header across unbind.
+        let mut partial = UnixStream::connect(dir1.join("gpud.sock")).unwrap();
+        assert_eq!(
+            rpc_call(&mut partial, OP_PING, 0, [0; 3], 0, &[]).0.status,
+            0
+        );
+        partial.write_all(&[0; 8]).unwrap();
+        ctrl_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let u1 = rpc_call(
             &mut ctrl_stream,
             OP_UNBIND_DEVICE_ENDPOINT,
@@ -3928,6 +3990,8 @@ mod tests {
         .0;
         assert_eq!((u1.status, u1.value0), (0, 1));
         assert!(!dir1.join("gpud.sock").exists());
+        assert_eq!(c1.read(&mut [0]).unwrap(), 0);
+        assert_eq!(partial.read(&mut [0]).unwrap(), 0);
 
         assert_eq!(present_test_surface(&mut c2, 777, 3), (0, 1));
         drop(c2);
