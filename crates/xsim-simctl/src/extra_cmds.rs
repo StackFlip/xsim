@@ -548,6 +548,9 @@ pub(crate) fn exec_keychain(
             crate::EXIT_UNSUPPORTED,
             "simctl keychain: in-guest appctl bridge is unavailable",
         ),
+        (SessionState::Booting, _) => {
+            SimctlOutcome::err(EXIT_INVALID_STATE, "simctl keychain: device is booting")
+        }
         (SessionState::Standby, _) => {
             SimctlOutcome::err(EXIT_INVALID_STATE, "simctl keychain: device is in standby")
         }

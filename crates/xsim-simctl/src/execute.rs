@@ -101,7 +101,9 @@ fn reconcile_session(
         return Ok((None, SessionState::Dead));
     };
     match inspect_session_state(&record) {
-        state @ (SessionState::Booted | SessionState::Standby) => Ok((Some(record), state)),
+        state @ (SessionState::Booting | SessionState::Booted | SessionState::Standby) => {
+            Ok((Some(record), state))
+        }
         SessionState::Dead => {
             cleanup_dead_session(paths, &record);
             Ok((None, SessionState::Dead))
@@ -389,11 +391,7 @@ fn build_device_map(
         if available_only && !is_available {
             continue;
         }
-        let state_label = match sess_state {
-            SessionState::Booted => "Booted",
-            SessionState::Standby => "Standby",
-            SessionState::Dead => "Shutdown",
-        };
+        let state_label = active_state_label(sess_state).unwrap_or("Shutdown");
         let layout = device_layout(&ctx.paths, &dev.udid);
         let entry = DeviceEntry {
             udid: dev.udid.clone(),
@@ -825,6 +823,7 @@ fn erase_devices(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
 
 pub(crate) fn active_state_label(state: SessionState) -> Option<&'static str> {
     match state {
+        SessionState::Booting => Some("Booting"),
         SessionState::Booted => Some("Booted"),
         SessionState::Standby => Some("Standby"),
         SessionState::Dead => None,
@@ -890,6 +889,7 @@ fn try_fast_boot_from_standby(ctx: &SimctlContext, selector: &str) -> Option<Sim
     let (state, input_connected) =
         inspect_standby_fast(&rec).unwrap_or_else(|| (inspect_session_state(&rec), false));
     match state {
+        SessionState::Booting => Some(invalid_device_state("boot", "Booting", &udid)),
         SessionState::Standby => {
             let res = match rec.cgroup_freeze_path.as_deref() {
                 Some(freeze_path) if input_connected => {
@@ -945,6 +945,7 @@ fn exec_boot(
         Err(err) => return SimctlOutcome::err(1, err),
     };
     match sess_state {
+        SessionState::Booting => return invalid_device_state("boot", "Booting", &dev.udid),
         SessionState::Booted => return already_booted(dev),
         SessionState::Standby => {
             let Some(rec) = active_rec.as_ref() else {
@@ -1126,6 +1127,7 @@ fn exec_standby(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
         .copied()
         .unwrap_or(SessionState::Dead);
     match sess_state {
+        SessionState::Booting => invalid_device_state("standby", "Booting", &dev.udid),
         SessionState::Standby => SimctlOutcome::err(
             EXIT_INVALID_STATE,
             format!(
@@ -1336,6 +1338,7 @@ fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
         .and_then(|i| state.session_states.get(i).copied())
         .unwrap_or(SessionState::Dead);
     match sess_state {
+        SessionState::Booting => return invalid_device_state("prewarm", "Booting", &dev.udid),
         SessionState::Standby => return SimctlOutcome::ok_text(String::new()),
         SessionState::Booted => {
             return SimctlOutcome::err(
@@ -1775,7 +1778,7 @@ fn bootstatus_session(
         .unwrap_or(SessionState::Dead);
     let active = idx.and_then(|i| state.live_sessions.get(i).and_then(Option::as_ref));
     let record = match sess_state {
-        SessionState::Booted => active
+        SessionState::Booting | SessionState::Booted => active
             .cloned()
             .ok_or_else(|| SimctlOutcome::err(1, "missing booted session record"))?,
         SessionState::Standby if boot_if_needed => {
@@ -2403,6 +2406,7 @@ pub(crate) fn resolve_device_and_session(
             .find(|d| d.udid.eq_ignore_ascii_case(selector))
     {
         let (rec, state) = reconcile_session(&ctx.paths, &dev.udid).map_err(|e| (1, e))?;
+        ensure_session_resolved(state, dev)?;
         return Ok((dev.clone(), rec, state, runtimes));
     }
 
@@ -2413,7 +2417,16 @@ pub(crate) fn resolve_device_and_session(
     let sess_state = idx
         .and_then(|i| state.session_states.get(i).copied())
         .unwrap_or(SessionState::Dead);
+    ensure_session_resolved(sess_state, &dev)?;
     Ok((dev, rec, sess_state, runtimes))
+}
+
+fn ensure_session_resolved(state: SessionState, dev: &StoredDevice) -> Result<(), (i32, String)> {
+    if state == SessionState::Booting {
+        let error = invalid_device_state("perform operation", "Booting", &dev.udid);
+        return Err((error.exit_code, error.stderr));
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_booted_session(
@@ -3181,6 +3194,71 @@ mod tests {
                 resolve_device_and_session(&ctx, selector).unwrap_err(),
                 (1, error.clone())
             );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn list_keeps_an_unconfirmed_session_until_the_engine_reports_exit() {
+        let (root, ctx, mut rec) = selector_fixture();
+        let engine = root.join("engine");
+        let calls = root.join("calls");
+        rec.engine = engine.display().to_string();
+        rec.container_pid = None;
+        rec.container_starttime = None;
+        rec.serve_pid = Some(std::process::id());
+        rec.serve_starttime = crate::session::read_proc_starttime(std::process::id());
+        crate::store::save_session_record(&ctx.paths, &rec).unwrap();
+        let set_reply = |reply: &str| {
+            fs::write(
+                &engine,
+                format!("#!/bin/sh\necho \"$1\" >> '{}'\n{reply}\n", calls.display()),
+            )
+            .unwrap();
+            crate::test_support::make_executable(&engine).unwrap();
+        };
+        for reply in [
+            "echo 'Error: connection failed' >&2; exit 125",
+            "echo 'broken|false'",
+            "echo 'Error: No such object: another' >&2; exit 1",
+            "exit 0",
+        ] {
+            set_reply(reply);
+            let out = exec_list(&ctx, ListFilter::Devices, None, false, true);
+            assert_eq!(out.exit_code, 0, "{}", out.stderr);
+            let list: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+            assert_eq!(
+                list["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-5"][0]["state"],
+                "Booting"
+            );
+            assert_eq!(
+                exec_boot(&ctx, &rec.udid, false, false).exit_code,
+                EXIT_INVALID_STATE
+            );
+            assert_eq!(
+                load_session_record(&ctx.paths, &rec.udid).unwrap().as_ref(),
+                Some(&rec)
+            );
+            assert!(
+                fs::read_to_string(&calls)
+                    .unwrap()
+                    .lines()
+                    .all(|cmd| cmd == "inspect")
+            );
+        }
+        set_reply("echo 'true|false'");
+        let (_, state) = reconcile_session(&ctx.paths, &rec.udid).unwrap();
+        assert_eq!(state, SessionState::Booted);
+        for reply in [
+            "echo 'false|false'",
+            "echo 'Error: No such object: mock-selector' >&2; exit 1",
+            "echo 'Error: no such container' >&2; exit 125",
+        ] {
+            set_reply(reply);
+            crate::store::save_session_record(&ctx.paths, &rec).unwrap();
+            let session = reconcile_session(&ctx.paths, &rec.udid).unwrap();
+            assert_eq!(session, (None, SessionState::Dead));
+            assert!(!device_layout(&ctx.paths, &rec.udid).session_json.exists());
         }
         fs::remove_dir_all(root).unwrap();
     }
