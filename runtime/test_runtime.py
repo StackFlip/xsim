@@ -544,6 +544,14 @@ class ParallelPreparationTests(unittest.TestCase):
             self.assertIsNone(prepare_runtime.compile_appctl_bridge(self.bridges / "xsim-appctl"))
         self.assertIn("XSIM_IOS_SDK", err.getvalue())
 
+    def test_appctl_has_the_name_that_approvals_of_links_are_stored_under(self) -> None:
+        name = "com.apple.CoreSimulator.CoreSimulatorBridge"
+        self.assertEqual(prepare_runtime.APPCTL_IDENTIFIER, name)
+        for key in ("application-identifier", "com.apple.application-identifier"):
+            self.assertEqual(prepare_runtime.APPCTL_ENTITLEMENTS[key], name)
+        source = (prepare_runtime.REPO_ROOT / "runtime/xsim_appctl.m").read_text()
+        self.assertIn(f'own_name[] = "{name}"', source)
+
     def test_appctl_is_compiled_for_the_requested_architecture(self) -> None:
         def run(cmd: list[str], **_kwargs: object) -> None:
             Path(cmd[cmd.index("-o") + 1]).write_bytes(b"x")

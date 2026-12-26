@@ -2232,12 +2232,15 @@ def compile_audio_host_bridge(
     }
 
 
+# iOS stores the answer to "Open in <app>?" under the name of the program that sent the link. Expo and other tools write
+# it in advance for the helper of Apple's simulators, so ours has the same name.
+APPCTL_IDENTIFIER = "com.apple.CoreSimulator.CoreSimulatorBridge"
 APPCTL_ENTITLEMENTS: dict[str, object] = {
-    "application-identifier": "dev.stackflip.xsim-appctl",
+    "application-identifier": APPCTL_IDENTIFIER,
     "com.apple.Pasteboard.background-access": True,
     "com.apple.Pasteboard.paste-unchecked": True,
     "com.apple.UIKit.status-bar-override-allow": True,
-    "com.apple.application-identifier": "dev.stackflip.xsim-appctl",
+    "com.apple.application-identifier": APPCTL_IDENTIFIER,
     "com.apple.backboardd.debugapplications": True,
     "com.apple.backboardd.launchapplications": True,
     "com.apple.backboardd.setDeviceOrientation": True,
@@ -2471,7 +2474,7 @@ def compile_appctl_bridge(
         info_plist.write_bytes(
             plistlib.dumps(
                 {
-                    "CFBundleIdentifier": "dev.stackflip.xsim-appctl",
+                    "CFBundleIdentifier": APPCTL_IDENTIFIER,
                     "CFBundleExecutable": "xsim-appctl",
                     "CFBundleName": "xsim-appctl",
                     "CFBundleVersion": "1",
@@ -2523,7 +2526,7 @@ def compile_appctl_bridge(
             ],
             check=True,
         )
-        sign_macho_adhoc(staged, identifier="dev.stackflip.xsim-appctl", entitlements=APPCTL_ENTITLEMENTS)
+        sign_macho_adhoc(staged, identifier=APPCTL_IDENTIFIER, entitlements=APPCTL_ENTITLEMENTS)
         staged.chmod(0o555)
         staged.replace(output_path)
     return {
