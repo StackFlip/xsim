@@ -250,6 +250,7 @@ struct PublisherState {
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PresentFault {
+    Export,
     Grow,
     Encode,
     Commit,
@@ -664,7 +665,10 @@ impl DisplayPresenter {
                 rows_below: 0,
             }],
         };
-        if let Ok((surface, export)) = self.device.new_exported_surface(&spec) {
+        let exported = self.device.new_exported_surface(&spec).ok();
+        #[cfg(test)]
+        let exported = exported.filter(|_| self.fault != Some(PresentFault::Export));
+        if let Some((surface, export)) = exported {
             return build_exported_canvas(surface, export, desc.pixel_format, req.pixel_format);
         }
         if !self.dmabuf_log_once {
@@ -678,9 +682,12 @@ impl DisplayPresenter {
                 "xsim-gpud display dma-buf export unavailable; using private GPU canvas"
             );
         }
+        // Frames are only copied in and out of this canvas. Shader or render use would need an index.
+        let mut copied = *desc;
+        copied.usage = TextureUsage::PIXEL_FORMAT_VIEW;
         let tex = self
             .device
-            .new_texture(desc, None)
+            .new_texture(&copied, None)
             .map_err(|e| format!("display canvas new_texture failed: {e}"))?;
         Ok(GpuCanvas {
             canvas_id: next_canvas_id()?,
@@ -1930,6 +1937,24 @@ mod tests {
         tex
     }
 
+    fn create_overlay_tex(host: &mut crate::backend::VulkanHost) -> Texture {
+        let overlay = create_test_tex(host);
+        overlay
+            .replace_region(
+                metal2vulkan_runtime::Region {
+                    origin: [0, 0, 0],
+                    size: [4, 4, 1],
+                },
+                0,
+                0,
+                metal2vulkan_runtime::HostBytes::from([0xbb; 64].as_slice()),
+                16,
+                64,
+            )
+            .unwrap();
+        overlay
+    }
+
     fn frame(seq: u64) -> PresentIosurfaceReq {
         PresentIosurfaceReq {
             seq,
@@ -2022,6 +2047,42 @@ mod tests {
         verify_pixels(&path, seq + 1, 0xbb);
     }
 
+    // GitHub's runners and other computers without `/dev/udmabuf` draw this way.
+    #[test]
+    fn draws_full_and_partial_frames_without_dma_buf_export() {
+        let _guard = crate::backend::LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut host = crate::backend::VulkanHost::open(
+            None,
+            crate::config::BackendPreference::Lavapipe,
+            4,
+            None,
+            None,
+        )
+        .unwrap();
+        let src = create_test_tex(&mut host);
+        let overlay = create_overlay_tex(&mut host);
+        let dir = TestDir::new();
+        let path = dir.0.join("frames.shm");
+        let mut p =
+            DisplayPresenter::new(host.test_device().clone(), Some(path.clone()), None).unwrap();
+        p.fault = Some(PresentFault::Export);
+        assert!(p.present_iosurface(&src, &frame(1)).unwrap().shm_queued);
+        assert!(p.active_canvas_ref().unwrap().export_fd.is_none());
+        wait_for_slots(&p);
+        verify_pixels(&path, 1, 0xaa);
+        let partial = PresentIosurfaceReq {
+            rect0: [0, 0, 1, 1],
+            ..frame(2)
+        };
+        assert!(p.present_iosurface(&overlay, &partial).unwrap().shm_queued);
+        wait_for_slots(&p);
+        verify_pixels(&path, 2, 0xbb);
+        p.shutdown();
+        assert!(host.shutdown());
+    }
+
     #[test]
     fn repeated_failures_preserve_slots_and_restore_full_then_partial_pixels() {
         let _guard = crate::backend::LIVE_VULKAN_LOCK
@@ -2036,20 +2097,7 @@ mod tests {
         )
         .unwrap();
         let src = create_test_tex(&mut host);
-        let overlay = create_test_tex(&mut host);
-        overlay
-            .replace_region(
-                metal2vulkan_runtime::Region {
-                    origin: [0, 0, 0],
-                    size: [4, 4, 1],
-                },
-                0,
-                0,
-                metal2vulkan_runtime::HostBytes::from([0xbb; 64].as_slice()),
-                16,
-                64,
-            )
-            .unwrap();
+        let overlay = create_overlay_tex(&mut host);
         let dir = TestDir::new();
         let path = dir.0.join("frames.shm");
         let mut p =
