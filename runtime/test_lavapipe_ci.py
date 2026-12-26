@@ -95,6 +95,45 @@ class LavapipeTests(unittest.TestCase):
                 else:
                     self.assertEqual(json.loads(out.getvalue())["results"], samples)
 
+    def test_kill_at_boot_skips_home_and_sampling_and_still_shuts_down(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            session = root / "devices/D/session.json"
+            session.parent.mkdir(parents=True)
+            (root / "memory.events").write_text("oom_kill 2\n")
+            (root / "memory.peak").write_text("4096\n")
+
+            def simctl(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                if cmd[2] == "boot":
+                    session.write_text(json.dumps({"cgroup_freeze_path": str(root / "cgroup.freeze")}))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                patch.object(bench.subprocess, "run", side_effect=simctl) as run,
+                patch.object(bench, "wait_for_home_settled") as wait,
+                patch.object(bench, "sample") as sample,
+                self.assertRaisesRegex(RuntimeError, "lavapipe-1x after bootstatus.*oom_kill=2, memory.peak=4096"),
+            ):
+                bench.measure("xsim", root, "D", "lavapipe-1x", root, 1)
+            self.assertEqual([call.args[0][2] for call in run.call_args_list], ["boot", "bootstatus", "shutdown"])
+            wait.assert_not_called()
+            sample.assert_not_called()
+
+    def test_kill_during_settling_stops_before_another_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            events = root / "memory.events"
+            record = {"socket_dir": folder, "cgroup_freeze_path": str(root / "cgroup.freeze")}
+            bench._check_oom(record, "missing counters")
+            events.write_text("oom 1\noom_kill 0\n")
+            with (
+                patch.object(bench, "unix_get", return_value=b"{}") as fetch,
+                patch.object(bench.time, "sleep", side_effect=lambda _: events.write_text("oom_kill 1\n")),
+                self.assertRaisesRegex(RuntimeError, "waiting for Home.*oom_kill=1"),
+            ):
+                bench.wait_for_home_settled(record)
+            fetch.assert_called_once()
+
     def test_bootstatus_budget_and_implicit_session_dir(self) -> None:
         key = "XSIM_BOOTSTATUS_TIMEOUT_SECS"
         with tempfile.TemporaryDirectory() as folder:
