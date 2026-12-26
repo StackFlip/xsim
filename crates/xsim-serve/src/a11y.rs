@@ -156,6 +156,16 @@ fn read_line_bytes(reader: &mut impl BufRead) -> Option<Vec<u8>> {
 }
 
 impl Client {
+    fn pending(stream: UnixStream) -> std::io::Result<Self> {
+        stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
+        Ok(Self {
+            stream,
+            hello: OnceLock::new(),
+            inbox: Mutex::default(),
+            ready: Condvar::new(),
+        })
+    }
+
     fn read_loop(&self) {
         let mut reader = BufReader::new(&self.stream);
         let Some(hello_bytes) = read_line_bytes(&mut reader) else {
@@ -266,15 +276,10 @@ impl A11yHub {
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
-            if stream.set_read_timeout(Some(HELLO_TIMEOUT)).is_err() {
+            let Ok(pending) = Client::pending(stream) else {
                 continue;
-            }
-            let client = Arc::new(Client {
-                stream,
-                hello: OnceLock::new(),
-                inbox: Mutex::default(),
-                ready: Condvar::new(),
-            });
+            };
+            let client = Arc::new(pending);
             {
                 let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
                 if clients.len() >= MAX_CLIENTS {
@@ -364,20 +369,29 @@ impl A11yHub {
 /// deadline; one that only stays silent is not retried.
 fn retry_while_busy<T>(
     budget: Duration,
-    mut attempt: impl FnMut() -> Result<T, String>,
+    attempt: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
-    let give_up = Instant::now() + budget;
+    retry_with_clock(budget, attempt, Instant::now, thread::sleep)
+}
+
+fn retry_with_clock<T>(
+    budget: Duration,
+    mut attempt: impl FnMut() -> Result<T, String>,
+    now: impl Fn() -> Instant,
+    sleep: impl Fn(Duration),
+) -> Result<T, String> {
+    let give_up = now() + budget;
     let mut busy = false;
     loop {
         match attempt() {
             Err(err)
-                if Instant::now() < give_up
+                if now() < give_up
                     && (err == ACCESSIBILITY_STARTING
                         || MAIN_THREAD_ERRORS.contains(&err.as_str())
                         || (busy && err == SNAPSHOT_TIMED_OUT)) =>
             {
                 busy = true;
-                thread::sleep(ACCESSIBILITY_START_POLL);
+                sleep(ACCESSIBILITY_START_POLL);
             }
             result => return result,
         }
@@ -754,10 +768,47 @@ mod tests {
     }
 
     #[test]
+    fn cold_start_can_outlast_a_snapshot() -> std::io::Result<()> {
+        let (mut guest, stream) = UnixStream::pair()?;
+        let client = Client::pending(stream)?;
+        let timeout = client.stream.read_timeout()?;
+        assert_eq!(timeout, Some(HELLO_TIMEOUT));
+        assert!(timeout.is_some_and(|limit| limit > CAPTURE_TIMEOUT));
+        writeln!(
+            guest,
+            "{}",
+            json!({
+                "op":"hello", "pid":63, "process":"SpringBoard", "kind":"springboard"
+            })
+        )?;
+        guest.shutdown(Shutdown::Write)?;
+        client.read_loop();
+        assert_eq!(client.hello.get().map(|hello| hello.pid), Some(63));
+        assert_eq!(client.stream.read_timeout()?, None);
+        Ok(())
+    }
+
+    fn retry_guest(
+        budget: Duration,
+        attempt: impl FnMut() -> Result<u8, String>,
+    ) -> Result<u8, String> {
+        let clock = std::cell::Cell::new(Instant::now());
+        retry_with_clock(
+            budget,
+            attempt,
+            || clock.get(),
+            |delay| {
+                assert_eq!(delay, Duration::from_millis(100));
+                clock.set(clock.get() + delay);
+            },
+        )
+    }
+
+    #[test]
     fn a_busy_guest_is_retried_within_the_budget_only() {
         let starting = || Err::<u8, _>(ACCESSIBILITY_STARTING.to_owned());
         let mut calls = 0;
-        let ready = retry_while_busy(Duration::from_secs(5), || {
+        let ready = retry_guest(Duration::from_secs(5), || {
             calls += 1;
             if calls < 3 { starting() } else { Ok(7) }
         });
@@ -767,7 +818,7 @@ mod tests {
         // guest whose accessibility was on from launch and never reports starting.
         for busy in ["main_thread_timeout", "main_thread_busy"] {
             calls = 0;
-            let late = retry_while_busy(Duration::from_secs(5), || {
+            let late = retry_guest(Duration::from_secs(5), || {
                 calls += 1;
                 match calls {
                     1 => Err(busy.to_owned()),
@@ -781,7 +832,7 @@ mod tests {
 
         // A guest that never said it was busy is simply not answering.
         calls = 0;
-        let silent = retry_while_busy(Duration::from_secs(5), || {
+        let silent = retry_guest(Duration::from_secs(5), || {
             calls += 1;
             Err::<u8, _>(SNAPSHOT_TIMED_OUT.to_owned())
         });
@@ -789,7 +840,7 @@ mod tests {
 
         // Other failures are reported at once.
         calls = 0;
-        let failed = retry_while_busy(Duration::from_secs(5), || {
+        let failed = retry_guest(Duration::from_secs(5), || {
             calls += 1;
             Err::<u8, _>("snapshot_encoding_failed".to_owned())
         });
@@ -801,18 +852,16 @@ mod tests {
         // A guest that stays busy ends the wait with its own error.
         for busy in [ACCESSIBILITY_STARTING, "main_thread_timeout"] {
             calls = 0;
-            let begun = Instant::now();
-            let stuck = retry_while_busy(Duration::from_millis(250), || {
+            let stuck = retry_guest(Duration::from_millis(250), || {
                 calls += 1;
                 Err::<u8, _>(busy.to_owned())
             });
             assert_eq!(stuck, Err(busy.to_owned()));
-            assert!((2..=4).contains(&calls), "{calls}");
-            assert!(begun.elapsed() < Duration::from_secs(2));
+            assert_eq!(calls, 4);
         }
 
         calls = 0;
-        let none = retry_while_busy(Duration::ZERO, || {
+        let none = retry_guest(Duration::ZERO, || {
             calls += 1;
             starting()
         });
