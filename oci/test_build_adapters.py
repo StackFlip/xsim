@@ -373,7 +373,18 @@ class BootstrapSpawnCallsiteTests(unittest.TestCase):
 
     @unittest.skipUnless(clang, "requires clang")
     def test_x86_64_defaults_keep_the_original_callsite(self) -> None:
-        self.run_harness(X86_DEFINES)
+        assert self.clang is not None
+        # Ask the x86_64 preprocessor for the defaults even when the harness runs on ARM.
+        source = KERNEL_ADAPTERS / "bootstrap_spawn_interpose.c"
+        command = [self.clang, "--target=x86_64-apple-macos11.0", "-ffreestanding", "-E", "-dM", source]
+        macros = subprocess.check_output(command, text=True).splitlines()
+        defaults = tuple(
+            "-D" + line.removeprefix("#define ").replace(" ", "=", 1)
+            for line in macros
+            if line.startswith("#define XSIM_TRAMPOLINE_SPECIAL_")
+        )
+        self.assertEqual(len(defaults), 2)
+        self.run_harness((*X86_DEFINES, *defaults))
 
     @unittest.skipUnless(clang, "requires clang")
     def test_arm64_callsites_come_from_the_defines(self) -> None:
