@@ -149,6 +149,17 @@ pub struct DyldCacheMeta {
     pub path: PathBuf,
     #[serde(default)]
     pub verified_against_runtime: Option<CacheMatch>,
+    /// The libraries in the cache that come from the runtime image. Empty when it holds stand-ins.
+    #[serde(default)]
+    pub host_libraries: BTreeMap<String, HostLibrary>,
+}
+
+/// How the cache names a library of the image, and the UUID that tells whether an image has the same one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostLibrary {
+    #[serde(flatten)]
+    pub file: LibraryIdentity,
+    pub uuid: String,
 }
 
 /// Libraries of the runtime that the shared cache was compared with.
@@ -2176,6 +2187,7 @@ mod tests {
             dyld_cache: Some(DyldCacheMeta {
                 path: PathBuf::from("/tmp/dyld"),
                 verified_against_runtime: None,
+                host_libraries: BTreeMap::new(),
             }),
             catalog: CatalogMeta {
                 catalog_sha256: "catsha".to_owned(),

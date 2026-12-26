@@ -4,6 +4,7 @@
 //! cache builder comes with the runtime and runs in Darling with the access that a boot has.
 //! The runtime also works without a cache, so a failed build does not fail the preparation.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,7 +57,10 @@ pub fn shared_cache_hint(
     (manifest.dyld_cache.is_none() && builder().is_none()).then_some(NO_CACHE_HINT)
 }
 
-/// Build the cache for `runtime_files` below `staging`. Reports why there is none on failure.
+/// Build the cache for `runtime_files` below `staging`.
+///
+/// # Errors
+/// Returns why there is no cache. The staging directory then has no part of it.
 pub(crate) fn build_shared_cache(
     plan: &DmgPreflightPlan,
     input: &RuntimeAddInput<'_>,
@@ -64,25 +68,47 @@ pub(crate) fn build_shared_cache(
     resources: &Path,
     staging: &Path,
     progress: &mut dyn FnMut(&str),
-) -> Option<PathBuf> {
+) -> Result<PathBuf, String> {
     let cache = staging.join(CACHE_DIR);
     let built = fs::create_dir(&cache)
         .map_err(|e| format!("create `{}`: {e}", cache.display()))
         .and_then(|()| cache_command(plan, input, runtime_files, resources, &cache))
         .and_then(|command| run_worker(command, progress));
-    let Err(error) = built else {
-        if let Err(error) = cache_order::order_new(&cache) {
-            progress(&format!("The library cache keeps its order: {error}"));
+    if let Err(error) = built {
+        if let Err(error) = remove_tree_forced(&cache) {
+            progress(&error);
         }
-        return Some(cache);
-    };
-    progress(&format!(
-        "Continuing without a shared library cache, so starting simulators and apps takes longer: {error}"
-    ));
-    if let Err(error) = remove_tree_forced(&cache) {
-        progress(&error);
+        return Err(error);
     }
-    None
+    if let Err(error) = cache_order::order_new(&cache) {
+        progress(&format!("The library cache keeps its order: {error}"));
+    }
+    Ok(cache)
+}
+
+/// Whether the image has other kernel, thread or platform libraries than the installed cache.
+///
+/// The cache still works, but `dyld` then patches every use of these libraries in every process. An image that
+/// cannot answer is older and puts stand-ins in the cache.
+pub(crate) fn has_other_host_libraries(
+    plan: &DmgPreflightPlan,
+    input: &RuntimeAddInput<'_>,
+    installed: &PreparedRuntimeManifest,
+) -> bool {
+    let Some(cache) = &installed.dyld_cache else {
+        return false;
+    };
+    let of_image = worker(plan, input, "host-libraries", &[])
+        .and_then(|mut command| command.output().map_err(|e| e.to_string()))
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<BTreeMap<String, String>>(&output.stdout).ok())
+        .unwrap_or_default();
+    let same = |(path, uuid): (&String, &String)| {
+        let cached = cache.host_libraries.get(path);
+        cached.is_some_and(|library| library.uuid == *uuid)
+    };
+    !of_image.iter().all(same)
 }
 
 fn cache_command(
@@ -91,6 +117,22 @@ fn cache_command(
     runtime_files: &Path,
     resources: &Path,
     cache: &Path,
+) -> Result<Command, String> {
+    let mounts = [
+        (runtime_files, CONTAINER_RUNTIME_MOUNT, "ro"),
+        (resources, RESOURCES_MOUNT, "ro"),
+        // Private to this preparation until it is published.
+        (cache, CONTAINER_DYLD_CACHE_MOUNT, "rw,z"),
+    ];
+    worker(plan, input, "dyld-cache", &mounts)
+}
+
+/// One phase of the image's preparation script.
+fn worker(
+    plan: &DmgPreflightPlan,
+    input: &RuntimeAddInput<'_>,
+    phase: &str,
+    mounts: &[(&Path, &str, &str)],
 ) -> Result<Command, String> {
     let Preparation::Image { image_id, .. } = &plan.backend else {
         return Err("missing image worker".into());
@@ -103,17 +145,16 @@ fn cache_command(
     cmd.args(flags);
     // Darling's prefix cannot be on the overlay filesystem of the container.
     cmd.args(["--tmpfs", "/tmp/xsim-dyld:rw,exec,mode=1777,size=256m"]);
-    bind(&mut cmd, runtime_files, CONTAINER_RUNTIME_MOUNT, "ro")?;
-    bind(&mut cmd, resources, RESOURCES_MOUNT, "ro")?;
-    // Private to this preparation until it is published.
-    bind(&mut cmd, cache, CONTAINER_DYLD_CACHE_MOUNT, "rw,z")?;
+    for (source, target, options) in mounts {
+        bind(&mut cmd, source, target, options)?;
+    }
     cmd.args([
         input.pinned_image,
         "python3",
         "-I",
         "-B",
         "/opt/xsim/runtime/prepare_worker.py",
-        "dyld-cache",
+        phase,
         input.engine.as_str(),
         input.pinned_image,
         image_id,
@@ -138,7 +179,6 @@ mod tests {
     use super::*;
     use crate::prepare::RuntimeSource;
     use crate::prepare::tests::{fresh_dir, seed_exec};
-    use std::collections::BTreeMap;
 
     fn plan(engine_bin: &Path) -> DmgPreflightPlan {
         DmgPreflightPlan {
@@ -226,14 +266,13 @@ mod tests {
                 &staging,
                 &mut |line| shown.push(line.to_owned()),
             );
-            assert_eq!(cache.is_some(), works);
             assert_eq!(staging.join(CACHE_DIR).exists(), works);
-            assert_eq!(
-                shown
-                    .iter()
-                    .any(|l| l.contains("takes longer") && l.contains("no dylibs")),
-                !works
-            );
+            if works {
+                assert_eq!(cache.unwrap(), staging.join(CACHE_DIR));
+            } else {
+                assert!(cache.unwrap_err().contains("no dylibs"));
+                assert_eq!(shown, ["no dylibs"]);
+            }
         }
         fs::remove_dir_all(root).unwrap();
     }

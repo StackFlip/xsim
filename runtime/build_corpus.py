@@ -516,14 +516,14 @@ def resolve_swiftc(explicit: Path | None = None) -> Path:
 
 
 def resolve_toolchain(sdk_arg: Path | None = None, swiftc_arg: Path | None = None) -> Toolchain:
-    """Resolve `swiftc`, `clang-19`, `ld64.lld`, `llvm-ar`, and Apple iOS Simulator SDK."""
+    """Resolve `swiftc`, `clang-21`, `ld64.lld`, `llvm-ar`, and Apple iOS Simulator SDK."""
     sdk = resolve_ios_sim_sdk(sdk_arg)
     if sdk is None:
         raise FileNotFoundError("iPhoneSimulator.sdk not found; pass --sdk or set XSIM_IOS_SDK")
     swiftc = resolve_swiftc(swiftc_arg)
-    clang = _find_bin(("clang-19", "clang"), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = _find_bin(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
-    llvm_ar = _find_bin(("llvm-ar", "ar"), ("/usr/lib/llvm-19/bin/llvm-ar", str(swiftc.parent / "llvm-ar")))
+    clang = _find_bin(("clang-21", "clang"), ("/usr/lib/llvm-21/bin/clang-21",))
+    lld = _find_bin(("ld64.lld-21", "ld64.lld"), ("/usr/lib/llvm-21/bin/ld64.lld",))
+    llvm_ar = _find_bin(("llvm-ar", "ar"), ("/usr/lib/llvm-21/bin/llvm-ar", str(swiftc.parent / "llvm-ar")))
     plat_dev = sdk.parents[1]
     bundle_root = sdk.parents[5]
     resource_dir = bundle_root / "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift"

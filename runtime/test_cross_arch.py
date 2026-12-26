@@ -39,7 +39,7 @@ MH_MAGIC_64 = 0xFEED_FACF
 CPU_TYPE_ARM64 = 0x0100_000C
 LC_SEGMENT_64 = 0x19
 
-# ELF64 header constants for inspecting clang-19 assembled .text sections.
+# ELF64 header constants for inspecting clang-21 assembled .text sections.
 ELF_MAGIC = b"\x7fELF"
 ELFCLASS64 = 2
 EM_AARCH64 = 183
@@ -340,7 +340,7 @@ def extract_elf_text_words(elf_path: Path) -> list[int]:
 
 def find_aarch64_clang() -> str | None:
     """Locate clang capable of assembling `--target=aarch64-linux-gnu`."""
-    for name in ("clang-19", "clang-18", "clang"):
+    for name in ("clang-21", "clang-19", "clang-18", "clang"):
         found = shutil.which(name)
         if found is not None:
             return found
@@ -430,7 +430,7 @@ def verify_darling_cell3_checkout(
 
     qemu_passed: bool | str = "skipped_no_tool"
     clang = find_aarch64_clang()
-    lld = shutil.which("lld-19") or shutil.which("ld.lld")
+    lld = shutil.which("lld-21") or shutil.which("ld.lld")
     if clang is not None and lld is not None and qemu_bin is not None and qemu_bin.is_file():
         probe_c = f"""
 #include <stdbool.h>
@@ -558,7 +558,7 @@ class CrossArchQualificationTests(unittest.TestCase):
             qualify_fex_host(caps_39bit, guest_rootfs="/opt/xsim/rootfs-x64")
 
     def test_cell3_unmodified_dyld_sim_tpidrro_el0_fault_emulation(self) -> None:
-        # Clean synthetic A64 machine words verified against clang-19 --target=aarch64-linux-gnu:
+        # Clean synthetic A64 machine words verified against clang-21 --target=aarch64-linux-gnu:
         #   0x1000: mrs x8, TPIDRRO_EL0        -> 0xD53BD068
         #   0x1004: and x8, x8, #0xfffffffffff8 -> 0x927DB108
         #   0x1008: ldr w9, [x8, #0x18]        -> 0xB9401909

@@ -55,7 +55,7 @@ class HostArchTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 2)
 
     def test_elf_compiler_targets_the_host_only_when_cross_compiling(self) -> None:
-        native = ("clang-19",)
+        native = ("clang-21",)
         cases = (
             ("x86_64", X86_64, native),
             ("x86_64", ARM64, (*native, "--target=aarch64-linux-gnu")),
@@ -359,7 +359,7 @@ ARM64_DEFINES = (
 class BootstrapSpawnCallsiteTests(unittest.TestCase):
     """Only the checked calls in Apple's trampoline may activate the bootstrap adapter."""
 
-    clang = shutil.which("clang-19") or shutil.which("clang")
+    clang = shutil.which("clang-21") or shutil.which("clang")
 
     def run_harness(self, defines: tuple[str, ...]) -> None:
         assert self.clang is not None
@@ -405,7 +405,7 @@ class BootstrapSpawnCallsiteTests(unittest.TestCase):
 class RuntimeLaunchIdentityTests(unittest.TestCase):
     """The launcher calls a private function, so it must know the exact Apple library it calls."""
 
-    clang = shutil.which("clang-19") or shutil.which("clang")
+    clang = shutil.which("clang-21") or shutil.which("clang")
 
     @unittest.skipUnless(clang, "requires clang")
     def test_each_architecture_checks_its_own_library(self) -> None:
@@ -427,7 +427,7 @@ class RuntimeLaunchIdentityTests(unittest.TestCase):
 
 
 class SurfaceModelTests(unittest.TestCase):
-    clang = shutil.which("clang-19") or shutil.which("clang")
+    clang = shutil.which("clang-21") or shutil.which("clang")
 
     @unittest.skipUnless(clang, "requires clang")
     def test_layout_of_shared_surfaces(self) -> None:
@@ -443,7 +443,7 @@ class SurfaceModelTests(unittest.TestCase):
 class HelperTimeLimitTests(unittest.TestCase):
     """Both boot helpers take their time limit from one setting, so a slow computer needs only one change."""
 
-    clang = shutil.which("clang-19") or shutil.which("clang")
+    clang = shutil.which("clang-21") or shutil.which("clang")
 
     @unittest.skipUnless(clang, "requires clang")
     def test_the_setting_is_read_strictly(self) -> None:
@@ -477,7 +477,7 @@ class HelperTimeLimitTests(unittest.TestCase):
 class FilesystemSymbolNameTests(unittest.TestCase):
     """Only x86_64 Darwin has $INODE64 variants; arm64 started with the 64-bit inode ABI."""
 
-    clang = shutil.which("clang-19") or shutil.which("clang")
+    clang = shutil.which("clang-21") or shutil.which("clang")
 
     @unittest.skipUnless(clang, "requires clang")
     def test_statfs_uses_the_names_of_the_architecture(self) -> None:
@@ -634,7 +634,7 @@ def point_lookup_at(image: bytearray, arch: str, target: int) -> bytearray:
 class AppleImageCheckTests(unittest.TestCase):
     """The display adapters change behavior only inside the exact Apple images they were checked with."""
 
-    clang = shutil.which("clang-19") or shutil.which("clang")
+    clang = shutil.which("clang-21") or shutil.which("clang")
 
     def compile_checks(self, tmp: Path, arch: str) -> Path:
         assert self.clang is not None

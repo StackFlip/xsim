@@ -900,6 +900,7 @@ def find_llvm_tool(names: tuple[str, ...]) -> str | None:
         if hit:
             return hit
         for d in (
+            Path("/usr/lib/llvm-21/bin"),
             Path("/usr/lib/llvm-19/bin"),
             Path("/usr/lib/llvm-18/bin"),
             Path("/usr/bin"),
@@ -956,8 +957,8 @@ def merge_coverage(profraws: list[Path], binaries: list[Path], lcov_out: Path | 
     """Merge `.profraw` -> `.profdata` -> LCOV via host `llvm-profdata` & `llvm-cov`."""
     if not profraws or not binaries:
         return CoverageStats()
-    profdata_bin = find_llvm_tool(("llvm-profdata", "llvm-profdata-19", "llvm-profdata-18"))
-    cov_bin = find_llvm_tool(("llvm-cov", "llvm-cov-19", "llvm-cov-18"))
+    profdata_bin = find_llvm_tool(("llvm-profdata-21", "llvm-profdata", "llvm-profdata-19", "llvm-profdata-18"))
+    cov_bin = find_llvm_tool(("llvm-cov-21", "llvm-cov", "llvm-cov-19", "llvm-cov-18"))
     if not profdata_bin or not cov_bin:
         raise FileNotFoundError("llvm-profdata or llvm-cov not found on host")
     profdata_path = profraws[0].parent / "merged.profdata"

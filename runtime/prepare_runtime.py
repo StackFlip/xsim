@@ -129,6 +129,17 @@ def find_llvm_tool(preferred_names: Sequence[str], fallback_paths: Sequence[str]
     raise FileNotFoundError(f"Required LLVM tool not found: {list(preferred_names)}")
 
 
+def bridge_tool(name: str) -> str:
+    """Prefer LLVM 21 even if PATH also contains an older, unversioned linker."""
+    explicit = os.environ.get("XSIM_LLVM_BIN_DIR", "").strip()
+    if explicit:
+        return find_llvm_tool((str(Path(explicit) / f"{name}-21"), str(Path(explicit) / name)))
+    candidates = (f"{name}-21", f"/usr/lib/llvm-21/bin/{name}")
+    if name == "ld64.lld":
+        candidates += (name,)
+    return find_llvm_tool(candidates)
+
+
 def make_tree_readonly(root: Path) -> None:
     """Recursively clear write bits on regular files and directories without following symlinks."""
     for dirpath, _, filenames in os.walk(root, topdown=False, followlinks=False):
@@ -159,9 +170,7 @@ def make_tree_writable_for_replace(root: Path) -> None:
                 os.chmod(p, mode | 0o200)
 
 
-def build_sim_kernel_tbd(
-    exports_trie_text: str, install_name: str, arch: str = "x86_64"
-) -> tuple[str, list[str]]:
+def build_sim_kernel_tbd(exports_trie_text: str, install_name: str, arch: str = "x86_64") -> tuple[str, list[str]]:
     """Parse `llvm-objdump --exports-trie` output and generate a TAPI v4 `.tbd` re-export stub."""
     names = re.findall(r"^0x[0-9A-Fa-f]+\s+(\S+)", exports_trie_text, re.MULTILINE)
     unique_names = list(dict.fromkeys(names))
@@ -801,13 +810,18 @@ DYLD_SIM_RESOURCES_FILES = (
 )
 
 
-def verify_dyld_cache_matches_runtime(cache_dir: Path, runtime_root: Path, arch: str) -> dict[str, object]:
-    """Verify `dyld_sim_shared_cache_<arch>` image `(inode, mtime)` entries match `runtime_root`."""
-    header_path = Path(cache_dir).resolve() / DYLD_CACHES[arch].files[0]
-    rr = Path(runtime_root).resolve()
+class CachedImage(NamedTuple):
+    """A library in the shared cache, and the file it was made from."""
+
+    address: int
+    mtime: int
+    inode: int
+
+
+def dyld_cache_images(header_path: Path, arch: str) -> dict[str, CachedImage]:
+    """Return the libraries of a shared cache by their paths."""
     if not header_path.is_file():
         raise FileNotFoundError(f"Missing dyld shared cache header: {header_path}")
-
     with header_path.open("rb") as fh:
         hdr = fh.read(512)
         if len(hdr) < 512 or not hdr.startswith(DYLD_CACHES[arch].magic):
@@ -822,39 +836,77 @@ def verify_dyld_cache_matches_runtime(cache_dir: Path, runtime_root: Path, arch:
         table = fh.read(images_cnt * 32)
         if len(table) != images_cnt * 32:
             raise ValueError(f"Truncated image table in {header_path}")
+        images: dict[str, CachedImage] = {}
+        for address, mtime, inode, path_off, _ in struct.iter_unpack("<QQQII", table):
+            fh.seek(path_off)
+            path = fh.read(1024).split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            images[path] = CachedImage(address, mtime, inode)
+    return images
 
-        records: list[tuple[int, int, int]] = []
-        min_path_off: int | None = None
-        max_path_off = 0
-        for idx in range(images_cnt):
-            _, mtime, inode, path_off, _ = struct.unpack_from("<QQQII", table, idx * 32)
-            records.append((mtime, inode, path_off))
-            if min_path_off is None or path_off < min_path_off:
-                min_path_off = path_off
-            if path_off > max_path_off:
-                max_path_off = path_off
 
-        entries: dict[str, tuple[int, int]] = {}
-        if min_path_off is not None and (max_path_off - min_path_off) < 16 * 1024 * 1024:
-            fh.seek(min_path_off)
-            str_blob = fh.read((max_path_off - min_path_off) + 512)
-            for mtime, inode, path_off in records:
-                rel = path_off - min_path_off
-                end = str_blob.find(b"\x00", rel)
-                raw_path = str_blob[rel:] if end == -1 else str_blob[rel:end]
-                entries[raw_path.decode("utf-8", errors="replace")] = (mtime, inode)
-        else:
-            for mtime, inode, path_off in records:
-                fh.seek(path_off)
-                chunk = fh.read(1024)
-                raw_path = chunk.split(b"\x00", 1)[0]
-                entries[raw_path.decode("utf-8", errors="replace")] = (mtime, inode)
+# These come from the image, not from the iOS runtime.
+HOST_LIBRARIES = tuple(f"/usr/lib/system/libsystem_{name}.dylib" for name in ("kernel", "platform", "pthread"))
+# Stand-ins take their place in the cache of the other architectures, and dyld_sim patches every use in every process.
+REAL_HOST_LIBRARIES_ARCH = "x86_64"
+UUID_COMMAND = re.compile(rb"\x1b\x00{3}\x18\x00{3}(.{16})", re.DOTALL)
+LOAD_COMMANDS_LIMIT = 32 * 1024
+
+
+def image_host_libraries(darling_root: Path, arch: str) -> dict[str, str]:
+    """Return the UUIDs of the image's libraries that belong in the shared cache."""
+    if arch != REAL_HOST_LIBRARIES_ARCH:
+        return {}
+    return {path: _library_uuid(darling_root / path.lstrip("/"), 0) for path in HOST_LIBRARIES}
+
+
+def _library_uuid(path: Path, offset: int) -> str:
+    with path.open("rb") as fh:
+        fh.seek(offset)
+        found = UUID_COMMAND.search(fh.read(LOAD_COMMANDS_LIMIT))
+    if found is None:
+        raise ValueError(f"No UUID in the library at offset {offset} of {path}")
+    return found[1].hex()
+
+
+def cached_host_libraries(cache_dir: Path, arch: str, expected: dict[str, str]) -> dict[str, dict[str, object]]:
+    """Return how the cache identifies the `expected` libraries, or nothing when it holds others."""
+    if not expected:
+        return {}
+    images = dyld_cache_images(cache_dir / DYLD_CACHES[arch].files[0], arch)
+    found: dict[str, dict[str, object]] = {}
+    for library, uuid in expected.items():
+        image = images.get(library)
+        if image is None or _library_uuid(*_cache_place(cache_dir, arch, image.address)) != uuid:
+            return {}
+        found[library] = {"inode": image.inode, "mtime": image.mtime, "uuid": uuid}
+    return found
+
+
+def _cache_place(cache_dir: Path, arch: str, address: int) -> tuple[Path, int]:
+    """Return the file and offset that hold an address of the cache."""
+    for name in DYLD_CACHES[arch].files:
+        if name.endswith(".map"):
+            continue
+        with (cache_dir / name).open("rb") as fh:
+            offset, count = struct.unpack_from("<2I", fh.read(24), 16)
+            fh.seek(offset)
+            for start, size, file_offset, _, _ in struct.iter_unpack("<QQQII", fh.read(count * 32)):
+                if start <= address < start + size:
+                    return cache_dir / name, file_offset + address - start
+    raise ValueError(f"Address {address:#x} is not in the shared cache {cache_dir}")
+
+
+def verify_dyld_cache_matches_runtime(cache_dir: Path, runtime_root: Path, arch: str) -> dict[str, object]:
+    """Verify `dyld_sim_shared_cache_<arch>` image `(inode, mtime)` entries match `runtime_root`."""
+    header_path = Path(cache_dir).resolve() / DYLD_CACHES[arch].files[0]
+    rr = Path(runtime_root).resolve()
+    entries = dyld_cache_images(header_path, arch)
 
     checked: dict[str, dict[str, int]] = {}
     for rel_path in DYLD_CACHE_VERIFY_PATHS:
         if rel_path not in entries:
             raise ValueError(f"dyld shared cache {header_path} missing required image entry {rel_path}")
-        cached_mtime, cached_ino = entries[rel_path]
+        _, cached_mtime, cached_ino = entries[rel_path]
         host_target = rr / rel_path.lstrip("/")
         if not host_target.exists():
             raise FileNotFoundError(f"RuntimeRoot missing verified cache image {rel_path}: {host_target}")
@@ -868,7 +920,7 @@ def verify_dyld_cache_matches_runtime(cache_dir: Path, runtime_root: Path, arch:
                 f"runtime=(ino={expected_ino}, mtime={expected_mtime})"
             )
         checked[rel_path] = {"inode": cached_ino, "mtime": cached_mtime}
-    return {"images_count": images_cnt, "checked": checked}
+    return {"images_count": len(entries), "checked": checked}
 
 
 def _ensure_uncompressed_dir_if_btrfs(target_dir: Path) -> None:
@@ -899,6 +951,9 @@ def dyld_cache_script(arch: str, *, force: bool = False, verbose: bool = True) -
     tools = darwin_path("/usr/local/libexec/xsim/dyld-cache-tools")
     resources = darwin_path(SIM_RESOURCES_MOUNT)
     flags = (" -verbose -stats" if verbose else "") + (" -force" if force else "")
+    stand_ins = f"XSIM_DYLD_STUB_LIBS_DIR={shlex.quote(tools + '/stub-host-libs')} "
+    if arch == REAL_HOST_LIBRARIES_ARCH:
+        stand_ins = ""
     return (
         "set -eu\n"
         "trap 'darling shutdown >/dev/null 2>&1 || true' EXIT\n"
@@ -908,7 +963,7 @@ def dyld_cache_script(arch: str, *, force: bool = False, verbose: bool = True) -
         f"DYLD_LIBRARY_PATH={shlex.quote(tools)} "
         f"DYLD_FALLBACK_LIBRARY_PATH={shlex.quote(tools)} "
         f"DYLD_INSERT_LIBRARIES={shlex.quote(tools + '/redirect_host_libs.dylib')} "
-        f"XSIM_DYLD_STUB_LIBS_DIR={shlex.quote(tools + '/stub-host-libs')} "
+        f"{stand_ins}"
         f"{shlex.quote(resources + '/update_dyld_sim_shared_cache')} "
         f"-root {shlex.quote(darwin_path(CONTAINER_RUNTIME_MOUNT))} "
         f"-cache_dir {shlex.quote(darwin_path(CONTAINER_DYLD_CACHE_MOUNT))} "
@@ -1154,9 +1209,9 @@ def build_per_runtime_bridges(
     arch: str = "x86_64",
 ) -> dict[str, object]:
     """Compile the two runtime-bound Mach-O adapters (`libsystem_sim_kernel.dylib` & `XsimBootstrapSpawn.dylib`)."""
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
-    objdump = find_llvm_tool(("llvm-objdump-19",), ("/usr/lib/llvm-19/bin/llvm-objdump-19",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
+    objdump = bridge_tool("llvm-objdump")
 
     if clean_dir:
         _reset_bridges_dir(bridges_dir)
@@ -1236,6 +1291,7 @@ def _compile_runtime_pair(
             f"-L{sysroot_dir / 'usr/lib'}",
             "-lxsim_kernel",
             "-lsystem_kernel",
+            "-lsystem_c",
             "-ldyld",
             "-reexport_library",
             str(tbd_path),
@@ -1346,7 +1402,7 @@ def pkg_config_flags(package: str) -> list[str]:
 
 def compile_iokit_power_bridge(output_path: Path) -> dict[str, object]:
     """Compile the host IOKit power delay-inhibitor bridge from `adapters/kernel/iokit_power_bridge.c`."""
-    cc = shutil.which("cc") or find_llvm_tool(("clang", "clang-19", "gcc"))
+    cc = shutil.which("cc") or find_llvm_tool(("clang", "clang-21", "gcc"))
     kernel_dir = REPO_ROOT / "adapters" / "kernel"
     src = kernel_dir / "iokit_power_bridge.c"
     if not src.is_file():
@@ -1381,8 +1437,8 @@ def compile_spawn_stdio_bridge(
     arch: str = "x86_64",
 ) -> dict[str, object]:
     """Compile opt-in iOS-simulator stdio capture dylib from `adapters/display/spawn_stdio_sim.c`."""
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     src = REPO_ROOT / "adapters" / "display" / "spawn_stdio_sim.c"
     if not src.is_file():
         raise FileNotFoundError(f"Missing spawn_stdio_sim source: {src}")
@@ -1458,8 +1514,8 @@ def compile_indigo_input_bridge(
     arch: str = "x86_64",
 ) -> dict[str, object]:
     """Compile host Mach-O `indigo-input-bridge` from `adapters/display/indigo_input_bridge.c`."""
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     adapters_display = REPO_ROOT / "adapters" / "display"
     sources: tuple[tuple[Path, tuple[str, ...]], ...] = (
         (adapters_display / "indigo_input_bridge.c", ()),
@@ -1545,8 +1601,8 @@ def compile_screen_server_bridge(
 
 
 def _compile_display_server(source: str, output_path: Path, sysroot_dir: Path, *, arch: str) -> dict[str, object]:
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     adapters_display = REPO_ROOT / "adapters" / "display"
     sources: tuple[Path, ...] = (
         adapters_display / source,
@@ -1655,8 +1711,8 @@ def compile_fast_fs_bridge(
     arch: str = "x86_64",
 ) -> dict[str, object]:
     """Build `XsimFastFsSim.dylib` (realpath$DARWIN_EXTSN fast path) for simulator processes."""
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     src = REPO_ROOT / "adapters" / "kernel" / "realpath_fast_sim.c"
     if not src.is_file():
         raise FileNotFoundError(f"Missing realpath_fast_sim source: {src}")
@@ -1744,8 +1800,8 @@ def compile_a11y_host_bridge(
     """Build the live accessibility bridge against libSystem alone."""
     if arch not in ("x86_64", "arm64"):
         raise ValueError(f"Unsupported simulator architecture: {arch}")
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     src = REPO_ROOT / "adapters" / "display" / "a11y_host_sim.c"
     if not src.is_file():
         raise FileNotFoundError(f"Missing a11y_host_sim source: {src}")
@@ -1994,8 +2050,8 @@ def _compile_ios_library(
     """Compile display adapters into one library that iOS loads by its path. `imports` lists the functions of iOS."""
     if arch not in ("x86_64", "arm64"):
         raise ValueError(f"Unsupported simulator architecture: {arch}")
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
         work = Path(tmp)
@@ -2064,8 +2120,8 @@ def compile_audio_host_bridge(
     arch: str = "x86_64",
 ) -> dict[str, object]:
     """Compile iOS-simulator CoreAudio HAL interpose dylib from `adapters/display/audio_host_sim.c`."""
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     src = REPO_ROOT / "adapters" / "display" / "audio_host_sim.c"
     if not src.is_file():
         raise FileNotFoundError(f"Missing audio_host_sim source: {src}")
@@ -2187,12 +2243,15 @@ def compile_audio_host_bridge(
     }
 
 
+# iOS stores the answer to "Open in <app>?" under the name of the program that sent the link. Expo and other tools write
+# it in advance for the helper of Apple's simulators, so ours has the same name.
+APPCTL_IDENTIFIER = "com.apple.CoreSimulator.CoreSimulatorBridge"
 APPCTL_ENTITLEMENTS: dict[str, object] = {
-    "application-identifier": "dev.stackflip.xsim-appctl",
+    "application-identifier": APPCTL_IDENTIFIER,
     "com.apple.Pasteboard.background-access": True,
     "com.apple.Pasteboard.paste-unchecked": True,
     "com.apple.UIKit.status-bar-override-allow": True,
-    "com.apple.application-identifier": "dev.stackflip.xsim-appctl",
+    "com.apple.application-identifier": APPCTL_IDENTIFIER,
     "com.apple.backboardd.debugapplications": True,
     "com.apple.backboardd.launchapplications": True,
     "com.apple.backboardd.setDeviceOrientation": True,
@@ -2412,8 +2471,8 @@ def compile_appctl_bridge(
             file=sys.stderr,
         )
         return None
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     src = REPO_ROOT / "runtime" / "xsim_appctl.m"
     if not src.is_file():
         raise FileNotFoundError(f"Missing xsim_appctl source: {src}")
@@ -2426,7 +2485,7 @@ def compile_appctl_bridge(
         info_plist.write_bytes(
             plistlib.dumps(
                 {
-                    "CFBundleIdentifier": "dev.stackflip.xsim-appctl",
+                    "CFBundleIdentifier": APPCTL_IDENTIFIER,
                     "CFBundleExecutable": "xsim-appctl",
                     "CFBundleName": "xsim-appctl",
                     "CFBundleVersion": "1",
@@ -2478,7 +2537,7 @@ def compile_appctl_bridge(
             ],
             check=True,
         )
-        sign_macho_adhoc(staged, identifier="dev.stackflip.xsim-appctl", entitlements=APPCTL_ENTITLEMENTS)
+        sign_macho_adhoc(staged, identifier=APPCTL_IDENTIFIER, entitlements=APPCTL_ENTITLEMENTS)
         staged.chmod(0o555)
         staged.replace(output_path)
     return {
@@ -2802,6 +2861,10 @@ def prepare_runtime(
                 Path(dyld_cache_dir).resolve(),
                 resolved_rr,
                 arch,
+            )
+        if dyld_cache_info is not None:
+            dyld_cache_info["host_libraries"] = cached_host_libraries(
+                Path(str(dyld_cache_info["path"])), arch, image_host_libraries(Path(str(toolchain["sysroot"])), arch)
             )
 
     manifest = {
