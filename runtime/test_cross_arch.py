@@ -871,6 +871,24 @@ class CrossArchQualificationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(iter_decrypted_aea1_segments(aar_path, sym_key))
 
+    def test_cache_metadata_reads_only_the_header(self) -> None:
+        from unittest.mock import MagicMock
+
+        from runtime.scan_ios27_arm64 import scan_dyld_shared_cache_header
+
+        path = MagicMock(spec=Path)
+        path.name = "dyld_shared_cache_arm64"
+        path.stat.return_value.st_size = 1 << 32
+        stream = path.open.return_value.__enter__.return_value
+        stream.read.return_value = b"dyld_v1   arm64".ljust(512, b"\0")
+        report = scan_dyld_shared_cache_header(path)
+        assert report is not None
+        self.assertEqual(report["size_bytes"], 1 << 32)
+        self.assertEqual(report["magic"], "dyld_v1   arm64")
+        stream.read.assert_called_once_with(512)
+        stream.read.return_value = b"not a cache"
+        self.assertIsNone(scan_dyld_shared_cache_header(path))
+
     def test_stage_f_scan_ios27_arm64_and_multi_os_bringup(self) -> None:
         import plistlib
 

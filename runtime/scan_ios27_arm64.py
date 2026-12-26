@@ -303,7 +303,8 @@ def scan_dyld_shared_cache_header(cache_path: Path) -> dict[str, Any] | None:
     """Parse Apple `dyld_v1` shared cache header metadata and list sub-caches."""
     if not cache_path.is_file():
         return None
-    header = cache_path.read_bytes()[:512]
+    with cache_path.open("rb") as stream:
+        header = stream.read(512)
     if not header.startswith(DYLD_CACHE_MAGIC_PREFIX):
         return None
     magic = header[:16].split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()

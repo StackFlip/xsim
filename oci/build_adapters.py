@@ -149,7 +149,8 @@ def verify_adapter_sources(adapters_dir: Path) -> tuple[str, dict[str, str]]:
             rel = path.relative_to(adapters_dir).as_posix()
             if path.suffix in BANNED_SOURCE_SUFFIXES:
                 raise RuntimeError(f"disallowed binary or assembly artifact under adapters/: {rel}")
-            head = path.read_bytes()[:4]
+            with path.open("rb") as stream:
+                head = stream.read(4)
             if head in BINARY_HEADER_MAGICS:
                 raise RuntimeError(f"opaque binary magic {head.hex()} found in adapters/: {rel}")
             actual_sha = sha256_file(path)
