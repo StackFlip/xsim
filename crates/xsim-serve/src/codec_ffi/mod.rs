@@ -406,6 +406,29 @@ fn rgb_to_v(r: i32, g: i32, b: i32) -> u8 {
     u8::try_from(val.clamp(0, 255)).unwrap_or(128)
 }
 
+/// Keep the TCP window available for in-flight data, but block the next
+/// video write as soon as any unsent data is still queued locally.
+pub(crate) fn limit_unsent_video(stream: &std::net::TcpStream) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let threshold = 1_u32;
+    // SAFETY: The stream owns the live fd and Linux copies exactly one
+    // u32 from this stack variable during the synchronous call.
+    let result = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            (&raw const threshold).cast(),
+            4,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

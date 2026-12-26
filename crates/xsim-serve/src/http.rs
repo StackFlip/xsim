@@ -45,6 +45,10 @@ const WAIT_TICK: Duration = Duration::from_millis(250);
 
 /// Bidirectional byte stream abstraction unifying `TCP` and `AF_UNIX` listeners.
 pub trait BidirStream: Read + Write + Send + AsRawFd + std::fmt::Debug + 'static {
+    /// Request early video backpressure where supported. Local streams
+    /// already block on their Unix socket queue.
+    fn limit_unsent_video(&self) {}
+
     /// Interrupt pending reads and writes during server shutdown.
     fn cancel(&self);
 
@@ -68,6 +72,16 @@ pub trait BidirStream: Read + Write + Send + AsRawFd + std::fmt::Debug + 'static
 }
 
 impl BidirStream for TcpStream {
+    fn limit_unsent_video(&self) {
+        // This is a latency optimization. A restricted socket can still stream.
+        if let Err(error) = crate::codec_ffi::limit_unsent_video(self) {
+            drop(writeln!(
+                io::stderr(),
+                "xsim-serve: TCP_NOTSENT_LOWAT unavailable: {error}"
+            ));
+        }
+    }
+
     fn cancel(&self) {
         drop(self.shutdown(Shutdown::Both));
     }
@@ -2198,6 +2212,9 @@ fn handle_xsf0_stream(writer: &mut dyn BidirStream, req: &HttpRequest, ctx: &Ser
         );
         return;
     };
+    if codec == VideoCodec::AvccH264 {
+        writer.limit_unsent_video();
+    }
     let hdr = concat!(
         "HTTP/1.1 200 OK\r\n",
         "Content-Type: application/octet-stream\r\n",
@@ -2280,6 +2297,9 @@ fn handle_websocket(
         video_codec,
         fps,
     } = params;
+    if video_codec == Some(VideoCodec::AvccH264) {
+        writer.limit_unsent_video();
+    }
     let accept = compute_ws_accept(sec_key);
     let resp = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
