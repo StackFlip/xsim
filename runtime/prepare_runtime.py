@@ -849,7 +849,7 @@ def dyld_cache_images(header_path: Path, arch: str) -> dict[str, CachedImage]:
 
 # These come from the image, not from the iOS runtime.
 HOST_LIBRARIES = tuple(f"/usr/lib/system/libsystem_{name}.dylib" for name in ("kernel", "platform", "pthread"))
-# Stand-ins take their place in the cache of the other architectures, and dyld_sim patches every use in every process.
+# dyld_sim patches references to stand-ins in every process when the image libraries cannot be cached.
 REAL_HOST_LIBRARIES_ARCH = "x86_64"
 UUID_COMMAND = re.compile(rb"\x1b\x00{3}\x18\x00{3}(.{16})", re.DOTALL)
 LOAD_COMMANDS_LIMIT = 32 * 1024
@@ -859,6 +859,11 @@ def image_host_libraries(darling_root: Path, arch: str) -> dict[str, str]:
     """Return the UUIDs of the image's libraries that belong in the shared cache."""
     if arch != REAL_HOST_LIBRARIES_ARCH:
         return {}
+    # Apple's builder excludes libraries that interpose. Without the kernel it drops every dependent library too.
+    # Match the fixed-width section and segment names together in the Mach-O load commands.
+    with (darling_root / HOST_LIBRARIES[0].lstrip("/")).open("rb") as kernel:
+        if struct.pack("<16s16s", b"__interpose", b"__DATA") in kernel.read(LOAD_COMMANDS_LIMIT):
+            return {}
     return {path: _library_uuid(darling_root / path.lstrip("/"), 0) for path in HOST_LIBRARIES}
 
 
@@ -949,13 +954,13 @@ SIM_RESOURCES_MOUNT = "/var/lib/xsim/sim-resources"
 DYLD_CACHE_PREFIX = "/tmp/xsim-dyld/pfx"
 
 
-def dyld_cache_script(arch: str, *, force: bool = False, verbose: bool = True) -> str:
+def dyld_cache_script(arch: str, *, darling_root: Path | None = None, force: bool = False, verbose: bool = True) -> str:
     """Return the in-container script that runs Apple's cache builder on the mounted runtime."""
     tools = darwin_path("/usr/local/libexec/xsim/dyld-cache-tools")
     resources = darwin_path(SIM_RESOURCES_MOUNT)
     flags = (" -verbose -stats" if verbose else "") + (" -force" if force else "")
     stand_ins = f"XSIM_DYLD_STUB_LIBS_DIR={shlex.quote(tools + '/stub-host-libs')} "
-    if arch == REAL_HOST_LIBRARIES_ARCH:
+    if darling_root is not None and image_host_libraries(darling_root, arch):
         stand_ins = ""
     return (
         "set -eu\n"
