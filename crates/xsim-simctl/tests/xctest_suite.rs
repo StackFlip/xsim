@@ -1706,3 +1706,41 @@ echo "Test Case '-[Suite $SIMCTL_CHILD_XSIM_SHARD_TEST_ID]' passed (0.1 seconds)
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn identical_failure_logs_share_storage_only_within_one_launch() {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = fresh_temp_dir("shared-log");
+    let ctx = make_ctx(&root);
+    seed_pool_devices(&ctx, "A", "B");
+    let artifacts = root.join("artifacts");
+    let flags = [
+        "--only-testing",
+        "AppTests/SuiteA",
+        "--artifacts-dir",
+        artifacts.to_str().unwrap(),
+    ];
+    let script = r#"
+echo "Test Case '-[SuiteA testOne]' failed (0.1 seconds)."
+echo "Test Case '-[SuiteA testTwo]' failed (0.1 seconds).""#;
+    let run = run_ci_fixture(&ctx, &root, script, &flags).unwrap();
+    assert_eq!(run.exit_code, 1, "{}", run.stderr);
+    let summary: Value = serde_json::from_str(&run.stdout).unwrap();
+    let log = |i: usize| artifacts.join(summary["cases"][i]["artifacts"][0].as_str().unwrap());
+    let (one, two) = (log(0), log(1));
+    assert_ne!(one, two);
+    let original = fs::read(&two).unwrap();
+    assert_eq!(fs::read(&one).unwrap(), original);
+    if fs::hard_link(&one, root.join("probe")).is_ok() {
+        assert_eq!(
+            fs::metadata(&one).unwrap().ino(),
+            fs::metadata(&two).unwrap().ino()
+        );
+    }
+    let next = r#"echo "Test Case '-[SuiteA testOne]' failed (0.2 seconds).""#;
+    let run = run_ci_fixture(&ctx, &root, next, &flags).unwrap();
+    assert_eq!(run.exit_code, 1);
+    assert_ne!(fs::read(one).unwrap(), original);
+    assert_eq!(fs::read(two).unwrap(), original);
+    fs::remove_dir_all(root).unwrap();
+}
