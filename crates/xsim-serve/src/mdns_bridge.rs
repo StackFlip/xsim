@@ -556,7 +556,9 @@ fn handle_query_req(
         if matches!(rrtype, RRTYPE_PTR | RRTYPE_SRV | RRTYPE_TXT)
             && is_mdns_local_host(trim_trailing_dot(&fullname))
         {
-            run_record_loop(&conn_c, &*back_c, ctx, &fullname, rrtype, items);
+            run_record_loop(&conn_c, &*back_c, ctx, &fullname, rrtype, items, |pause| {
+                conn_c.wait_slice(pause, ctx)
+            });
             return;
         }
         send_record_batch(&conn_c, OP_QUERY_REPLY, ctx, &fullname, &items);
@@ -610,6 +612,7 @@ fn run_record_loop(
     fullname: &str,
     rrtype: u16,
     mut found: Vec<RecordItem>,
+    mut wait: impl FnMut(Duration) -> bool,
 ) {
     let mut known: Vec<RecordItem> = Vec::new();
     let mut missing_before = false;
@@ -633,7 +636,7 @@ fn run_record_loop(
         } else {
             BROWSE_POLL_INTERVAL
         };
-        if !conn.wait_slice(pause, ctx) {
+        if !wait(pause) {
             break;
         }
         found = backend.query_record(fullname, rrtype, RRCLASS_IN);
@@ -2154,14 +2157,6 @@ mod tests {
         stop_test_bridge(&sock_path, &shutdown, handle);
     }
 
-    fn query_body(qname: &str, rrtype: u16) -> Vec<u8> {
-        let mut body = vec![0_u8; 8];
-        push_cstr(&mut body, qname);
-        body.extend_from_slice(&rrtype.to_be_bytes());
-        body.extend_from_slice(&RRCLASS_IN.to_be_bytes());
-        body
-    }
-
     /// Flags, error and data of a query reply.
     fn read_record(sock: &mut UnixStream) -> (u32, i32, Vec<u8>) {
         let (op, _, body) = read_reply(sock);
@@ -2178,46 +2173,69 @@ mod tests {
 
     #[test]
     fn a_text_query_waits_for_its_service_and_follows_changes() {
-        let (_dir, sock_path, shutdown, backend, handle) = spawn_test_bridge("txt", Vec::new());
-        let mut client = UnixStream::connect(&sock_path).unwrap();
-        let body = query_body("MedMate._expo._tcp.local.", RRTYPE_TXT);
-        client
-            .write_all(&build_req(OP_QUERY_REQUEST, 5, &body))
-            .unwrap();
-        assert_eq!(read_ack(&mut client), ERR_NOERROR);
-        client
-            .set_read_timeout(Some(Duration::from_millis(700)))
-            .unwrap();
-        let silent = client.read(&mut [0_u8; 1]).unwrap_err().kind();
-        assert_eq!(silent, std::io::ErrorKind::WouldBlock, "no early refusal");
-
-        client
-            .set_read_timeout(Some(Duration::from_secs(8)))
-            .unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let conn = MdnsConn::new(server, Arc::new(AtomicBool::new(false)));
+        let backend = MockBackend::default();
+        let name = "MedMate._expo._tcp.local.";
+        let initial = backend.query_record(name, RRTYPE_TXT, RRCLASS_IN);
         let mut service = expo_service();
-        backend.set_services(vec![service.clone()]);
         let old = service.txt_rdata.clone();
-        assert_eq!(
-            read_record(&mut client),
-            (FLAG_ADD, ERR_NOERROR, old.clone())
+        let new = b"\x03v=2".to_vec();
+        let mut polls = 0;
+        // Drive each lookup after checking exactly what reached the socket on the prior one.
+        run_record_loop(
+            &conn,
+            &backend,
+            [5; 8],
+            name,
+            RRTYPE_TXT,
+            initial,
+            |pause| {
+                polls += 1;
+                let expected = if matches!(polls, 2 | 3) {
+                    BROWSE_ACTIVE_INTERVAL
+                } else {
+                    BROWSE_POLL_INTERVAL
+                };
+                assert_eq!(pause, expected);
+                match polls {
+                    1 | 4 => {
+                        // No early refusal and no removal after just one missed lookup.
+                        let silent = client.read(&mut [0]).unwrap_err().kind();
+                        assert_eq!(silent, std::io::ErrorKind::WouldBlock);
+                        if polls == 1 {
+                            backend.set_services(vec![service.clone()]);
+                        }
+                    }
+                    2 => {
+                        assert_eq!(
+                            read_record(&mut client),
+                            (FLAG_ADD, ERR_NOERROR, old.clone())
+                        );
+                        service.txt_rdata.clone_from(&new);
+                        backend.set_services(vec![service.clone()]);
+                    }
+                    3 => {
+                        assert_eq!(
+                            read_record(&mut client),
+                            (FLAG_MORE_COMING, ERR_NOERROR, old.clone())
+                        );
+                        assert_eq!(
+                            read_record(&mut client),
+                            (FLAG_ADD, ERR_NOERROR, new.clone())
+                        );
+                        backend.set_services(Vec::new());
+                    }
+                    _ => {
+                        assert_eq!(read_record(&mut client), (0, ERR_NOERROR, new.clone()));
+                        return false;
+                    }
+                }
+                true
+            },
         );
-
-        service.txt_rdata = b"\x03v=2".to_vec();
-        backend.set_services(vec![service.clone()]);
-        assert_eq!(
-            read_record(&mut client),
-            (FLAG_MORE_COMING, ERR_NOERROR, old)
-        );
-        let new = service.txt_rdata;
-        assert_eq!(
-            read_record(&mut client),
-            (FLAG_ADD, ERR_NOERROR, new.clone())
-        );
-
-        backend.set_services(Vec::new());
-        assert_eq!(read_record(&mut client), (0, ERR_NOERROR, new));
-        drop(client);
-        stop_test_bridge(&sock_path, &shutdown, handle);
+        assert_eq!(polls, 5);
     }
 
     #[test]
