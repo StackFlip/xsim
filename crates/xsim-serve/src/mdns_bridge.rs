@@ -23,6 +23,8 @@ const MAX_ADDR_ITEMS: usize = 64;
 const MAX_CANCEL_RING: usize = 256;
 /// Services that all programs of a device can advertise at the same time.
 const MAX_PUBLICATIONS: usize = 64;
+/// Limit retries under descriptor exhaustion without delaying ordinary accepts.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(20);
 const CLIENT_IDLE_SLICE: Duration = Duration::from_millis(200);
 const BROWSE_POLL_INTERVAL: Duration = Duration::from_millis(300);
 const PUBLISH_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -238,16 +240,15 @@ pub(crate) fn spawn_mdns_bridge_with_backend(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut workers = Vec::new();
+        let mut reported_error = false;
         while !shutdown.load(Ordering::Acquire) {
-            let Ok((stream, _)) = listener.accept() else {
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
+            let Some(stream) = accept_client(&listener, &mut reported_error) else {
                 continue;
             };
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
+            join_finished(&mut workers);
             let shut_c = Arc::clone(&shutdown);
             let back_c = Arc::clone(&backend);
             workers.push(thread::spawn(move || {
@@ -258,6 +259,30 @@ pub(crate) fn spawn_mdns_bridge_with_backend(
             drop(handle.join());
         }
     })
+}
+
+fn accept_client(listener: &UnixListener, reported_error: &mut bool) -> Option<UnixStream> {
+    match listener.accept() {
+        Ok((stream, _)) => {
+            *reported_error = false;
+            Some(stream)
+        }
+        Err(err) => {
+            if !*reported_error {
+                drop(writeln!(std::io::stderr(), "mDNS accept failed: {err}"));
+                *reported_error = true;
+            }
+            thread::sleep(ACCEPT_RETRY_DELAY);
+            None
+        }
+    }
+}
+
+/// Reap on new work so idle listeners and clients need no polling thread.
+fn join_finished(workers: &mut Vec<JoinHandle<()>>) {
+    for handle in workers.extract_if(.., |worker| worker.is_finished()) {
+        drop(handle.join());
+    }
 }
 
 fn handle_client_stream(
@@ -279,6 +304,7 @@ fn handle_client_stream(
             drop(errsd);
             break;
         }
+        join_finished(&mut sub_workers);
         if !dispatch_request(&conn, backend, &hdr, &payload, errsd, &mut sub_workers) {
             break;
         }
@@ -1838,6 +1864,78 @@ mod tests {
         shutdown.store(true, Ordering::SeqCst);
         drop(UnixStream::connect(sock));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn persistent_accept_errors_back_off_and_recover() {
+        let dir = TempSockDir::new("retry");
+        let path = dir.0.join("mdns.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut reported = false;
+        let start = Instant::now();
+        for _ in 0..3 {
+            assert!(accept_client(&listener, &mut reported).is_none());
+            assert!(reported);
+        }
+        assert!(start.elapsed() >= ACCEPT_RETRY_DELAY * 3);
+        let _client = UnixStream::connect(path).unwrap();
+        assert!(accept_client(&listener, &mut reported).is_some());
+        assert!(!reported);
+    }
+
+    #[test]
+    fn reaps_finished_workers_while_a_client_stays_connected() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let live = thread::spawn(move || {
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        });
+        let finished = thread::spawn(|| {});
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !finished.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let live_id = live.thread().id();
+        let mut workers = vec![live, finished];
+        join_finished(&mut workers);
+        assert_eq!(workers.len(), 1);
+        let remaining = workers.pop().unwrap();
+        assert_eq!(remaining.thread().id(), live_id);
+        drop(client);
+        remaining.join().unwrap();
+    }
+
+    #[test]
+    fn shutdown_drains_idle_partial_and_advertising_clients() {
+        let (_dir, sock, shutdown, backend, handle) = spawn_test_bridge("drain", vec![]);
+        let mut idle = UnixStream::connect(&sock).unwrap();
+        idle.write_all(&build_req(OP_CONNECTION_REQUEST, 1, &[]))
+            .unwrap();
+        assert_eq!(read_ack(&mut idle), ERR_NOERROR);
+        let mut partial = UnixStream::connect(&sock).unwrap();
+        partial.write_all(&[0]).unwrap();
+        let mut active = UnixStream::connect(&sock).unwrap();
+        let body = register_body("App", "_http._tcp", "", &[]);
+        active
+            .write_all(&build_req(OP_REGISTER_REQUEST, 2, &body))
+            .unwrap();
+        assert_eq!(read_ack(&mut active), ERR_NOERROR);
+        assert_eq!(read_reply(&mut active).0, OP_REGISTER_REPLY);
+        assert_eq!(backend.published.lock().unwrap().len(), 1);
+
+        shutdown.store(true, Ordering::Release);
+        drop(UnixStream::connect(&sock));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() {
+            assert!(Instant::now() < deadline, "bridge did not shut down");
+            thread::sleep(Duration::from_millis(5));
+        }
+        handle.join().unwrap();
+        assert!(backend.published.lock().unwrap().is_empty());
+        assert_eq!(idle.read(&mut [0]).unwrap(), 0);
+        assert_eq!(active.read(&mut [0]).unwrap(), 0);
     }
 
     fn register_body(name: &str, regtype: &str, domain: &str, txt: &[u8]) -> Vec<u8> {
