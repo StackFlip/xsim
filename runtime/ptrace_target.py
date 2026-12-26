@@ -202,10 +202,13 @@ class PtraceTarget:
         self.undelivered: dict[int, list[tuple[int, bytes]]] = {}
         self.exit_code = 0
         self.term_signal = 0
+        self.waking = False
 
     def attach(self):
         if platform.machine() != "x86_64":
             raise OSError("live debugging requires Linux x86_64")
+        # An app that waits for its debugger (`simctl launch --wait-for-debugger`) has stopped itself.
+        asleep = (self.proc / "stat").read_text().rpartition(")")[2].split()[0] == "T"
         try:
             # Stop all writers before installing any breakpoint. A disappearing
             # or constantly changing thread group must not spin indefinitely.
@@ -225,6 +228,10 @@ class PtraceTarget:
                 raise OSError("thread group did not stabilize")
             if self.pid not in self.threads or self.registers(self.pid)[18] != 0x33:
                 raise OSError("expected a live x86_64 thread group leader")
+            if asleep:
+                # From here on only the debugger holds it. Otherwise it would stop again after the debugger leaves.
+                self.waking = True
+                os.kill(self.pid, signal.SIGCONT)
         except BaseException:
             self.detach()
             raise
@@ -349,8 +356,11 @@ class PtraceTarget:
         if sig == signal.SIGSTOP and tid in self.pending_stop:
             self.pending_stop.remove(tid)
             return tid, 0
+        if sig == signal.SIGCONT and self.waking:
+            self.waking = False
+            return tid, 0
         info = c.create_string_buffer(128)
-        with suppress(ProcessLookupError):  # Killed meanwhile.
+        with suppress(OSError):  # Killed meanwhile, or stopped already when the debugger came.
             trace(GETSIGINFO, tid, data=c.addressof(info))
         # The server of the guest interrupts a thread with a real-time signal and waits for its answer. No program for
         # iOS knows these, so the thread gets them when it goes on.

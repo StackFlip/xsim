@@ -123,7 +123,13 @@ pub(crate) fn exec_launch(
             &BTreeMap::new(),
         ));
     }
-    let pid = match open_app(&record, &appctl, bundle_id, args, &child_env) {
+    // iOS starts the app stopped, before its first instruction, and SpringBoard gives it as much time as it needs.
+    let verb = if options.wait_for_debugger {
+        "open-waiting"
+    } else {
+        "open"
+    };
+    let pid = match open_app(&record, &appctl, verb, bundle_id, args, &child_env) {
         Ok(pid) => pid,
         Err(outcome) => return outcome,
     };
@@ -168,23 +174,18 @@ fn refuse_options(
     if options.console && !stream_stdio {
         return refuse(EXIT_UNSUPPORTED, "--console works only on the command line");
     }
-    if options.wait_for_debugger {
-        return refuse(
-            EXIT_UNSUPPORTED,
-            "--wait-for-debugger is not supported yet; attach to the running app instead",
-        );
-    }
     None
 }
 
 fn open_app(
     record: &SessionRecord,
     appctl: &str,
+    verb: &str,
     bundle_id: &str,
     args: &[String],
     child_env: &BTreeMap<String, String>,
 ) -> Result<u32, SimctlOutcome> {
-    let mut spawn_args = vec!["open".to_owned(), bundle_id.to_owned()];
+    let mut spawn_args = vec![verb.to_owned(), bundle_id.to_owned()];
     spawn_args.extend_from_slice(args);
     match spawn_in_device_with_env(record, appctl, &spawn_args, child_env) {
         Ok((0, stdout, stderr)) => parse_appctl_pid(&stdout).ok_or_else(|| {
@@ -538,15 +539,6 @@ mod tests {
                 true,
                 EXIT_USAGE,
                 "cannot be combined",
-            ),
-            (
-                LaunchOptions {
-                    wait_for_debugger: true,
-                    ..base()
-                },
-                true,
-                EXIT_UNSUPPORTED,
-                "--wait-for-debugger",
             ),
         ] {
             let outcome = refuse_options(&options, "app", stream).unwrap();

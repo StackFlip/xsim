@@ -422,7 +422,7 @@ static NSString *fbs_string_const(const char *sym, NSString *fallback) {
     return fallback;
 }
 
-static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg_start) {
+static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg_start, BOOL wait_for_debugger) {
     if (!load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices")) {
         return 2;
     }
@@ -436,7 +436,7 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
     NSMutableDictionary<NSString *, NSString *> *childEnv = collect_simctl_child_env();
     NSMutableDictionary *openOptsDict = nil;
     id openOpts = nil;
-    if (argc > arg_start || [childEnv count] > 0) {
+    if (argc > arg_start || [childEnv count] > 0 || wait_for_debugger) {
         openOptsDict = [NSMutableDictionary dictionary];
         NSMutableDictionary *debugDict = [NSMutableDictionary dictionary];
         if (argc > arg_start) {
@@ -448,6 +448,9 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
         }
         if ([childEnv count] > 0) {
             debugDict[fbs_string_const("FBSDebugOptionKeyEnvironment", @"__Environment")] = childEnv;
+        }
+        if (wait_for_debugger) {
+            debugDict[fbs_string_const("FBSDebugOptionKeyWaitForDebugger", @"__WaitForDebugger")] = (__bridge id)kCFBooleanTrue;
         }
         openOptsDict[fbs_string_const("FBSOpenApplicationOptionKeyDebuggingOptions", @"__DebugOptions")] = debugDict;
         Class optsCls = objc_getClass("FBSOpenApplicationOptions");
@@ -2505,7 +2508,10 @@ int main(int argc, const char *argv[]) {
             return cmd_container(argv[2], kind);
         }
         if (strcmp(sub, "open") == 0 && argc >= 3) {
-            return cmd_open(argv[2], argc, argv, 3);
+            return cmd_open(argv[2], argc, argv, 3, NO);
+        }
+        if (strcmp(sub, "open-waiting") == 0 && argc >= 3) {
+            return cmd_open(argv[2], argc, argv, 3, YES);
         }
         if (strcmp(sub, "terminate") == 0 && argc >= 3) {
             return cmd_terminate(argv[2]);

@@ -183,6 +183,39 @@ class DebuggerTest(unittest.TestCase):
     def queue(self, pid: int, number: int, value: int):
         self.assertEqual(ctypes.CDLL(None).sigqueue(pid, number, ctypes.c_void_p(value)), 0)
 
+    def test_a_program_that_waits_for_its_debugger(self):
+        source = (
+            "import os, signal\nos.kill(os.getpid(), signal.SIGSTOP)\nfor line in 'on', 'end': print(line, input())"
+        )
+        for steps, runs in ((0, True), (3, True), (0, False)):
+            with (
+                self.subTest(steps=steps, runs=runs),
+                subprocess.Popen(
+                    [sys.executable, "-uc", source], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
+                ) as child,
+            ):
+                assert child.stdout and child.stdin
+                try:
+                    self.assertTrue(os.WIFSTOPPED(os.waitpid(child.pid, os.WUNTRACED)[1]))
+                    target = PtraceTarget(child.pid)
+                    target.attach()
+                    for _ in range(steps):
+                        stop = target.resume(child.pid, True, False)
+                        assert stop
+                        self.assertEqual(stop["signal"], signal.SIGTRAP)
+                    child.stdin.write(b"1\n")
+                    if runs:
+                        self.assertIsNone(target.resume(child.pid, False, False))
+                        self.assertEqual(self.heard(child, target), "on 1")
+                    # Without the debugger it goes on too, whether it has run before or not.
+                    target.detach()
+                    child.stdin.write(b"2\n")
+                    ready = select.select([child.stdout], [], [], 5)[0]
+                    self.assertTrue(ready, "still stopped")
+                    self.assertEqual(child.stdout.read().splitlines()[-1], b"end 2")
+                finally:
+                    child.kill()
+
     def heard(self, child: subprocess.Popen, target: PtraceTarget) -> str:
         """Continue the program until it prints a line."""
         assert child.stdout
