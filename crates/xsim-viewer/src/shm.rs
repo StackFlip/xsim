@@ -453,6 +453,32 @@ mod tests {
     }
 
     #[test]
+    fn staging_retries_after_truncation_and_resize_during_copy() {
+        let path = temp_shm_path("resize");
+        let mut reader = ShmRingReader::new(path.clone());
+        write_test_ring(&path, 3, 0, 2, 2, 8, [3; 4]);
+        let meta = reader.peek_latest().unwrap().unwrap();
+        let mut dst = [0; 16];
+        let writer = File::options().write(true).open(&path).unwrap();
+        writer.set_len(64 + 8).unwrap();
+        assert!(!reader.read_into(meta, &mut dst).unwrap());
+        assert_eq!(reader.peek_latest().unwrap(), Some(meta));
+
+        write_test_ring(&path, 3, 0, 2, 2, 8, [3; 4]);
+        let accepted = reader.read_with(meta, &mut dst, |file, meta, pixels| {
+            let copied = read_slot_into(file, meta, pixels)?;
+            write_test_ring(&path, 4, 1, 1, 2, 4096, [4; 4]);
+            Ok(copied)
+        });
+        assert_eq!(accepted, Ok(false));
+        let next = reader.peek_latest().unwrap().unwrap();
+        let mut wide = vec![0; next.payload_bytes];
+        assert!(reader.read_into(next, &mut wide).unwrap());
+        assert_eq!(&wide[4096..4100], &[4; 4]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn rejects_a_partial_overwrite_before_the_next_sequence_is_published() {
         let path = temp_shm_path("overwrite");
         let mut reader = ShmRingReader::new(path.clone());

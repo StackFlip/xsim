@@ -75,6 +75,7 @@ struct StagingImage {
     height: u32,
     format: vk::Format,
     layout: vk::ImageLayout,
+    mapped: Option<NonNull<u8>>,
 }
 
 struct OffscreenTarget {
@@ -417,6 +418,7 @@ pub struct VulkanWindowPresenter {
     swapchain: Option<SwapchainBundle>,
     staging_bufs: [Option<StagingBuffer>; MAX_IN_FLIGHT],
     staging_imgs: [Option<StagingImage>; MAX_IN_FLIGHT],
+    unsupported_linear: Option<(u32, u32, vk::Format)>,
     toolbar_buf: Option<StagingBuffer>,
     toolbar_img: Option<StagingImage>,
     toolbar_uploaded_gen: Option<u64>,
@@ -571,6 +573,7 @@ impl VulkanWindowPresenter {
             swapchain: None,
             staging_bufs: [None, None],
             staging_imgs: [None, None],
+            unsupported_linear: None,
             toolbar_buf: None,
             toolbar_img: None,
             toolbar_uploaded_gen: None,
@@ -659,7 +662,7 @@ impl VulkanWindowPresenter {
         let slot = self.cycle.slot()?;
         let fence = slice_get(&self.in_flight, slot, "in_flight")?;
         wait_for_fence(&self.device, fence)?;
-        if !self.ensure_staging_for_slot(slot, meta, reader)? {
+        if !self.ensure_staging_for_slot(slot, meta, reader, opts.rotation)? {
             return Ok(None);
         }
         let (has_toolbar, upload_toolbar) = self.ensure_toolbar(opts.toolbar, opts.toolbar_gen)?;
@@ -1092,12 +1095,73 @@ impl VulkanWindowPresenter {
         Ok((true, true))
     }
 
+    // Called only after the slot fence signals. A rejected read leaves the
+    // image idle, with no layout transition or swapchain acquisition pending.
+    fn stage_linear(
+        &mut self,
+        slot: usize,
+        meta: ShmFrameMeta,
+        reader: &ShmRingReader,
+    ) -> Result<Option<bool>, String> {
+        let key = (
+            meta.bytes_per_row / 4,
+            meta.height,
+            pixel_format_to_vk(meta.pixel_format),
+        );
+        if self.unsupported_linear == Some(key) {
+            return Ok(None);
+        }
+        let image = self
+            .staging_imgs
+            .get_mut(slot)
+            .ok_or_else(|| format!("invalid staging image slot {slot}"))?;
+        if image
+            .as_ref()
+            .is_none_or(|img| img.mapped.is_none() || (img.width, img.height, img.format) != key)
+        {
+            let Some(next) =
+                create_linear_source(&self.instance, &self.device, self.physical, key)?
+            else {
+                self.unsupported_linear = Some(key);
+                return Ok(None);
+            };
+            self.rotate_pass.invalidate_source(&self.device, slot);
+            if let Some(old) = image.replace(next) {
+                destroy_staging_image(&self.device, &old);
+            }
+            if let Some(old) = self.staging_bufs.get_mut(slot).and_then(Option::take) {
+                destroy_staging_buffer(&self.device, &old);
+            }
+        }
+        let ptr = image
+            .as_mut()
+            .and_then(|img| img.mapped)
+            .ok_or_else(|| "missing linear image mapping".to_owned())?;
+        if meta.payload_bytes as u64 != u64::from(key.0) * 4 * u64::from(key.1) {
+            return Err("linear staging size mismatch".to_owned());
+        }
+        // SAFETY: The idle image is exclusively borrowed. Its checked row pitch
+        // times height equals the payload and fits the coherent mapping.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), meta.payload_bytes) };
+        reader.read_into(meta, dst).map(Some)
+    }
+
     fn ensure_staging_for_slot(
         &mut self,
         slot: usize,
         meta: ShmFrameMeta,
         reader: &ShmRingReader,
+        rotation: Rotation,
     ) -> Result<bool, String> {
+        if self.adapter.device_type == "cpu"
+            && self
+                .swapchain
+                .as_ref()
+                .is_some_and(|sc| linear_eligible(meta, rotation, sc.extent.width))
+            && let Some(accepted) = self.stage_linear(slot, meta, reader)?
+        {
+            return Ok(accepted);
+        }
         let slot_buf = self
             .staging_bufs
             .get_mut(slot)
@@ -1141,9 +1205,12 @@ impl VulkanWindowPresenter {
             .staging_imgs
             .get_mut(slot)
             .ok_or_else(|| format!("invalid staging image slot {slot}"))?;
-        let need_img = image
-            .as_ref()
-            .is_none_or(|img| img.width != width || img.height != height || img.format != format);
+        let need_img = image.as_ref().is_none_or(|img| {
+            img.mapped.is_some()
+                || img.width != width
+                || img.height != height
+                || img.format != format
+        });
         if need_img {
             self.rotate_pass.invalidate_source(&self.device, slot);
             if let Some(old) = image.take() {
@@ -1955,6 +2022,126 @@ fn create_staging_buffer(
     })
 }
 
+fn linear_eligible(meta: ShmFrameMeta, rotation: Rotation, target_width: u32) -> bool {
+    // Upscaling a padded image could sample the first padding texel.
+    rotation == Rotation::Portrait0
+        && meta.bytes_per_row.is_multiple_of(4)
+        && (target_width <= meta.width || meta.bytes_per_row / 4 == meta.width)
+        && u64::from(meta.bytes_per_row) * u64::from(meta.height) == meta.payload_bytes as u64
+}
+
+fn supports_linear_source(
+    instance: &Instance,
+    physical: vk::PhysicalDevice,
+    format: vk::Format,
+    extent: vk::Extent3D,
+) -> Result<bool, String> {
+    // SAFETY: The selected physical device belongs to this instance.
+    let props = unsafe { instance.get_physical_device_format_properties(physical, format) };
+    if !props.linear_tiling_features.contains(
+        vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    ) {
+        return Ok(false);
+    }
+    // SAFETY: Query the exact image type, tiling and usage created below.
+    let result = unsafe {
+        instance.get_physical_device_image_format_properties(
+            physical,
+            format,
+            vk::ImageType::TYPE_2D,
+            vk::ImageTiling::LINEAR,
+            vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageCreateFlags::empty(),
+        )
+    };
+    match result {
+        Ok(p) => Ok(extent.width <= p.max_extent.width && extent.height <= p.max_extent.height),
+        Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok(false),
+        Err(e) => Err(format!("linear image properties failed: {e}")),
+    }
+}
+
+fn linear_source_info(format: vk::Format, extent: vk::Extent3D) -> vk::ImageCreateInfo<'static> {
+    vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(extent)
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::LINEAR)
+        .usage(vk::ImageUsageFlags::TRANSFER_SRC)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::PREINITIALIZED)
+}
+
+fn create_linear_source(
+    instance: &Instance,
+    device: &Device,
+    physical: vk::PhysicalDevice,
+    (width, height, format): (u32, u32, vk::Format),
+) -> Result<Option<StagingImage>, String> {
+    let extent = vk::Extent3D {
+        width,
+        height,
+        depth: 1,
+    };
+    if !supports_linear_source(instance, physical, format, extent)? {
+        return Ok(None);
+    }
+    let info = linear_source_info(format, extent);
+    // SAFETY: The device supports this linear transfer source and extent.
+    let image = unsafe { device.create_image(&info, None) }
+        .map_err(|e| format!("create_image (linear) failed: {e}"))?;
+    let mut resources = Guard::new((image, vk::DeviceMemory::null()), |&(img, mem)| {
+        // SAFETY: No commands can reference this uncommitted image.
+        unsafe { device.destroy_image(img, None) };
+        // SAFETY: The allocation is null or no longer bound.
+        unsafe { device.free_memory(mem, None) };
+    });
+    let sub = vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR);
+    // SAFETY: Mip and layer zero exist on this linear color image.
+    let layout = unsafe { device.get_image_subresource_layout(image, sub) };
+    // SAFETY: The image was just created on this device.
+    let req = unsafe { device.get_image_memory_requirements(image) };
+    let pitch = u64::from(width) * 4;
+    if layout.offset != 0 || layout.row_pitch != pitch || req.size < pitch * u64::from(height) {
+        return Ok(None);
+    }
+    let Ok(index) = find_memory_type(
+        instance,
+        physical,
+        req.memory_type_bits,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    ) else {
+        return Ok(None);
+    };
+    let alloc = vk::MemoryAllocateInfo::default()
+        .allocation_size(req.size)
+        .memory_type_index(index);
+    // SAFETY: The type and size satisfy the image memory requirements.
+    let memory = unsafe { device.allocate_memory(&alloc, None) }
+        .map_err(|e| format!("allocate_memory (linear) failed: {e}"))?;
+    resources.value.1 = memory;
+    // SAFETY: Offset zero is aligned and the allocation covers the image.
+    unsafe { device.bind_image_memory(image, memory, 0) }
+        .map_err(|e| format!("bind_image_memory (linear) failed: {e}"))?;
+    // SAFETY: The fresh allocation is host visible and not already mapped.
+    let ptr = unsafe { device.map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty()) }
+        .map_err(|e| format!("map_memory (linear) failed: {e}"))?;
+    let mapped = NonNull::new(ptr.cast()).ok_or_else(|| "null linear image mapping".to_owned())?;
+    let (image, memory) = resources.commit();
+    Ok(Some(StagingImage {
+        image,
+        memory,
+        width,
+        height,
+        format,
+        layout: vk::ImageLayout::PREINITIALIZED,
+        mapped: Some(mapped),
+    }))
+}
+
 fn create_staging_image(
     instance: &Instance,
     device: &Device,
@@ -1993,6 +2180,7 @@ fn create_staging_image(
         height,
         format,
         layout: vk::ImageLayout::UNDEFINED,
+        mapped: None,
     })
 }
 
@@ -2213,23 +2401,40 @@ fn record_swapchain_blit(
     flip_180: bool,
     toolbar: Option<ToolbarDraw<'_>>,
 ) -> Result<(), String> {
-    let Some(sbuf) = staging_buf else {
-        return Err("missing staging buffer".to_owned());
-    };
     let Some(simg) = staging_img else {
         return Err("missing staging image".to_owned());
     };
     begin_one_time_cmd(device, cmd)?;
-    upload_and_blit_cmds(
-        device,
-        cmd,
-        sbuf.buffer,
-        simg,
-        target_img,
-        CopyFrameSpec::from_shm(meta),
-        rect,
-        flip_180,
-    );
+    let spec = CopyFrameSpec::from_shm(meta);
+    if simg.mapped.is_some() {
+        // Preserve the initial host write. GENERAL also permits subsequent
+        // host writes after the slot fence and transfer reads by the blit.
+        cmd_barrier(
+            device,
+            cmd,
+            simg.image,
+            simg.layout,
+            vk::ImageLayout::GENERAL,
+            vk::AccessFlags::HOST_WRITE,
+            vk::AccessFlags::TRANSFER_READ,
+            vk::PipelineStageFlags::HOST,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+        simg.layout = vk::ImageLayout::GENERAL;
+        blit_external_image_cmds(device, cmd, simg.image, target_img, spec, rect, flip_180);
+    } else {
+        let sbuf = staging_buf.ok_or_else(|| "missing staging buffer".to_owned())?;
+        upload_and_blit_cmds(
+            device,
+            cmd,
+            sbuf.buffer,
+            simg,
+            target_img,
+            spec,
+            rect,
+            flip_180,
+        );
+    }
     if let Some(mut tb) = toolbar {
         blit_toolbar_overlay(device, cmd, &mut tb, target_img);
     }
@@ -3053,6 +3258,10 @@ fn destroy_staging_buffer(device: &Device, buf: &StagingBuffer) {
 }
 
 fn destroy_staging_image(device: &Device, img: &StagingImage) {
+    if img.mapped.is_some() {
+        // SAFETY: Only linear sources have a live mapping, and the slot is idle.
+        unsafe { device.unmap_memory(img.memory) };
+    }
     // SAFETY: `img.image` is idle.
     unsafe { device.destroy_image(img.image, None) };
     // SAFETY: `img.memory` is unbound after `destroy_image`.
@@ -3628,6 +3837,29 @@ pub(crate) mod test_helpers {
 mod tests {
     use super::*;
     use std::os::fd::{FromRawFd, OwnedFd};
+
+    #[test]
+    fn linear_source_requires_exact_rows_and_no_padding_interpolation() {
+        let mut meta = ShmFrameMeta {
+            sequence: 1,
+            slot: 0,
+            slot_count: 3,
+            slot_capacity: 8192,
+            width: 64,
+            height: 2,
+            bytes_per_row: 4096,
+            pixel_format: PixelFormat::Bgra8888,
+            payload_bytes: 8192,
+            display_id: 0,
+        };
+        assert!(linear_eligible(meta, Rotation::Portrait0, 64));
+        assert!(!linear_eligible(meta, Rotation::Portrait0, 65));
+        assert!(!linear_eligible(meta, Rotation::LandscapeRight90, 32));
+        meta.bytes_per_row = 256;
+        assert!(!linear_eligible(meta, Rotation::Portrait0, 32));
+        meta.payload_bytes = 512;
+        assert!(linear_eligible(meta, Rotation::Portrait0, 128));
+    }
 
     #[test]
     fn partial_resource_cleanup_only_runs_until_commit() {
