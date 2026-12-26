@@ -386,6 +386,8 @@ pub fn probe_serve_health_with_frame_stats(sock_path: &Path) -> Option<ServeHeal
 /// Liveness and power state of a simulator container session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
+    /// The display server is live but container liveness is still unconfirmed.
+    Booting,
     Booted,
     Standby,
     Dead,
@@ -490,7 +492,8 @@ fn inspect_engine_fallback_state(record: &SessionRecord) -> SessionState {
                 SessionState::Booted
             }
         }
-        Some((false, false)) | None => SessionState::Dead,
+        Some((false, false)) => SessionState::Dead,
+        None => SessionState::Booting,
     }
 }
 
@@ -512,14 +515,30 @@ fn inspect_container_running_paused(engine: &str, container_name: &str) -> Optio
     )
     .ok()?;
     if !out.status.success() {
-        return None;
+        // Both engines also exit nonzero on transport and permission failures.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return missing_container(&stderr, container_name).then_some((false, false));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let (run_tok, pause_tok) = text.trim().split_once('|')?;
-    Some((
-        run_tok.trim().eq_ignore_ascii_case("true"),
-        pause_tok.trim().eq_ignore_ascii_case("true"),
-    ))
+    let text = std::str::from_utf8(&out.stdout).ok()?.to_ascii_lowercase();
+    let (running, paused) = text.trim().split_once('|')?;
+    Some((running.trim().parse().ok()?, paused.trim().parse().ok()?))
+}
+
+fn missing_container(stderr: &str, name: &str) -> bool {
+    let Some(line) = stderr.lines().last() else {
+        return false;
+    };
+    let line = line.trim();
+    let message = line.strip_prefix("Error: ").unwrap_or(line);
+    let message = message
+        .strip_prefix("inspecting object: ")
+        .unwrap_or(message);
+    let (reason, object) = message
+        .split_once(": ")
+        .map_or((message, None), |(reason, id)| (reason, Some(id)));
+    (reason.eq_ignore_ascii_case("no such object")
+        || reason.eq_ignore_ascii_case("no such container"))
+        && object.is_none_or(|id| id.trim_matches('"') == name)
 }
 
 /// Read field 22 (`starttime` in clock ticks) from `/proc/<pid>/stat`, rejecting zombies.
@@ -3232,6 +3251,21 @@ fn build_detached_run_argv_with_options(
     Ok((binary, argv))
 }
 
+// Publish from the inspection worker so a blocked health request cannot delay
+// other callers' /proc checks. This is also the final record for the boot.
+fn record_container_identity(
+    paths: &XsimPaths,
+    record: &SessionRecord,
+) -> Result<SessionRecord, String> {
+    let mut updated = record.clone();
+    let pid = inspect_container_init_pid(&record.engine, &record.container_name);
+    updated.container_pid = pid;
+    updated.container_starttime = pid.and_then(read_proc_starttime);
+    updated.cgroup_freeze_path = pid.and_then(discover_cgroup_freeze_path);
+    save_session_record(paths, &updated)?;
+    Ok(updated)
+}
+
 fn wait_launched_container_and_record(
     paths: &XsimPaths,
     layout: &DeviceLayout,
@@ -3247,7 +3281,7 @@ fn wait_launched_container_and_record(
         .filter(|&n| n > 0)
         .unwrap_or(DEFAULT_BOOT_TIMEOUT_SECS);
     let serve_starttime = read_proc_starttime(daemons.serve_pid);
-    let mut temp_rec = SessionRecord {
+    let temp_rec = SessionRecord {
         udid: device.udid.clone(),
         engine: engine.as_str().to_owned(),
         container_name: daemons.container_name.clone(),
@@ -3265,13 +3299,12 @@ fn wait_launched_container_and_record(
     save_session_record(paths, &temp_rec)?;
     on_progress("[boot 4/5] Waiting for guest launchd_sim and first SpringBoard frame...");
     let identity = OnceLock::new();
-    let ((pid, ticks, freeze), watch) = thread::scope(|scope| {
+    thread::scope(|scope| {
         let watch = scope.spawn(|| BootWatch::start(paths, &temp_rec));
         let inspect = scope.spawn(|| {
-            let pid = inspect_container_init_pid(engine.binary_name(), &daemons.container_name);
-            let ticks = pid.and_then(read_proc_starttime);
-            identity.get_or_init(|| (pid, ticks));
-            (pid, ticks, pid.and_then(discover_cgroup_freeze_path))
+            let record = record_container_identity(paths, &temp_rec)?;
+            identity.get_or_init(|| (record.container_pid, record.container_starttime));
+            Ok::<_, String>(record)
         });
         let watch = watch
             .join()
@@ -3289,14 +3322,9 @@ fn wait_launched_container_and_record(
         );
         let result = inspect
             .join()
-            .map_err(|_| "container inspection failed".to_owned())?;
+            .map_err(|_| "container inspection failed".to_owned())??;
         ready.map(|()| (result, watch))
-    })?;
-    temp_rec.container_pid = pid;
-    temp_rec.container_starttime = ticks;
-    temp_rec.cgroup_freeze_path = freeze;
-    save_session_record(paths, &temp_rec)?;
-    Ok((temp_rec, watch))
+    })
 }
 
 /// Poll `serve.sock` `/health` until the simulator emits at least one frame and connects Indigo input.
@@ -3357,9 +3385,11 @@ fn wait_for_boot_ready_since_with_progress(
             if fast_serve_alive(record) == Some(false) {
                 return Err("xsim-serve exited before simulator readiness".to_owned());
             }
-            let alive = proc_alive()
-                .unwrap_or_else(|| container_is_running(&record.engine, &record.container_name));
-            if !alive {
+            let alive = proc_alive().or_else(|| {
+                inspect_container_running_paused(&record.engine, &record.container_name)
+                    .map(|(running, _)| running)
+            });
+            if alive == Some(false) {
                 let tail = read_container_logs_tail(&record.engine, &record.container_name);
                 return Err(format!(
                     "container `{}` stopped before simulator readiness: {tail}",
@@ -5676,6 +5706,48 @@ esac
         assert!(!resolve_socket_dir(&paths, &ctx.env_vars, udid).exists());
 
         assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn boot_inspection_publishes_identity_before_readiness_and_watch_can_reap_it() {
+        let root = PathBuf::from(format!("/tmp/xsim-boot-identity-{}", now_nanos()));
+        let udid = "22222222-3333-4444-8555-666666666669";
+        let (paths, _, _) = make_synthetic_boot_inputs(&root, udid);
+        let layout = device_layout(&paths, udid);
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        let engine = root.join("engine");
+        let pid = process::id();
+        let ticks = read_proc_starttime(pid).unwrap();
+        fs::write(&engine, format!("#!/bin/sh\necho {pid}\n")).unwrap();
+        make_executable(&engine).unwrap();
+        let pending = SessionRecord {
+            udid: udid.to_owned(),
+            engine: engine.display().to_string(),
+            container_name: "booting".to_owned(),
+            gpud_pid: None,
+            serve_pid: Some(pid),
+            serve_starttime: Some(ticks),
+            power_pid: None,
+            container_pid: None,
+            container_starttime: None,
+            cgroup_freeze_path: None,
+            standby: false,
+            socket_dir: root.join("sock"),
+            session_dir: layout.session_dir,
+        };
+        save_session_record(&paths, &pending).unwrap();
+        let published = record_container_identity(&paths, &pending).unwrap();
+        fs::remove_file(engine).unwrap();
+        let saved = crate::store::load_session_record(&paths, udid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved, published);
+        assert_eq!(saved.container_pid, Some(pid));
+        assert_eq!(saved.container_starttime, Some(ticks));
+        assert_eq!(inspect_session_state(&saved), SessionState::Booted);
+        watch_boot(&paths, udid, pid, ticks, std::io::empty()).unwrap();
+        assert!(!layout.session_json.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
