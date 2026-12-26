@@ -47,8 +47,8 @@ absolute directory overrides. The defaults below use shell notation.
     TCP loopback via `pasta` and falls back to isolated networking with a
     warning if `pasta` is unavailable; Docker rejects `pasta` and uses
     `--network=host` for `host`). Both engines also accept `host-raw` for
-    `--network=host`; `host-raw` on Podman does not reach the Home screen at
-    the moment.
+    `--network=host`; with `host-raw` on Podman, the Home screen can take
+    much longer to appear.
   - When Podman's `pasta` refuses to start because the computer has no network,
     the simulator starts with `slirp4netns` instead, and apps are online as soon
     as the network returns. Without `slirp4netns` it starts with a loopback
