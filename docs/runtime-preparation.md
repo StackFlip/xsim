@@ -108,6 +108,14 @@ result (4.4 GiB) under `dyld-cache` in the prepared runtime. The builder's
 container has the access of a simulator boot, no network, and can write only
 to the new cache directory.
 
+After the build, `xsim` puts two lists of the cache in the order in which
+Apple's loader searches them ([cache_order.rs](../crates/xsim-runtime/src/cache_order.rs)).
+An empty program loads about 500 libraries, and the loader compares names and
+patches bindings for each of them in every process. With the ordered lists, a
+program starts with about a quarter less processor time. The order changes no
+content. A refresh orders the cache of an older version once: it writes a new
+copy of each file, which needs 1 GB of free space, and then replaces the old one.
+
 The runtime also works without a cache. If the builder fails, or less than 10
 GiB is free after the extraction, preparation says so and continues. A later
 `xsim setup --refresh-runtimes` for a new image tries again with the kept

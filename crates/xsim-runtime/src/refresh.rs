@@ -18,7 +18,7 @@ use crate::prepare::{
     rewrite_json_path_prefixes, rewrite_staged_metadata, run_image_worker, select_backend,
     validate_coresim_root,
 };
-use crate::{ContainerEngine, PreparedRuntimeManifest, dyld_cache};
+use crate::{ContainerEngine, PreparedRuntimeManifest, cache_order, dyld_cache};
 
 const MANIFEST: &str = "prepared-manifest.json";
 const RUNTIME_ROOT: &str = "RuntimeRoot";
@@ -72,6 +72,18 @@ fn rebuild(
         return Err("a refresh needs unpacked runtime files".to_owned());
     };
 
+    // A cache from an older version. One outside the runtime belongs to somebody else.
+    if let Some(cache) = plan.dyld_cache_dir.as_ref().filter(|c| c.starts_with(dest)) {
+        match cache_order::order_installed(cache) {
+            Ok(false) => {}
+            Ok(true) => on_progress("Ordered the shared library cache, so programs start faster."),
+            Err(error) => {
+                on_progress(&format!(
+                    "The shared library cache keeps its order: {error}"
+                ));
+            }
+        }
+    }
     let staging = make_staging_dir(parent, "refresh")?;
     let mut guard = StagingGuard::arm(staging.clone());
     on_progress(&format!(

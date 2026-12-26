@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::cache_order;
 use crate::manifest::{
     CONTAINER_DYLD_CACHE_MOUNT, ContainerIsolationProfile, ContainerNetworkMode, ContainerUidGid,
     PodmanUsernsMode, PreparedRuntimeManifest, SELINUX_ENFORCE, STALE_CACHE_HINT,
@@ -70,6 +71,9 @@ pub(crate) fn build_shared_cache(
         .and_then(|()| cache_command(plan, input, runtime_files, resources, &cache))
         .and_then(|command| run_worker(command, progress));
     let Err(error) = built else {
+        if let Err(error) = cache_order::order_new(&cache) {
+            progress(&format!("The library cache keeps its order: {error}"));
+        }
         return Some(cache);
     };
     progress(&format!(
