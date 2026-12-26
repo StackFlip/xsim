@@ -31,7 +31,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             just vulkan-tools mesa-vulkan-drivers zstd dpkg podman clang-19 lld-19 llvm-19 openssl pkg-config libsystemd-dev \
-            libopenh264-7 libopus0
+            libclang-rt-19-dev libopenh264-7 libopus0
       - run: cargo fetch --locked
       # The pinned Cargo keeps each dependency's fingerprints and outputs
       # together. Leave workspace crates, incremental data and tests out.
