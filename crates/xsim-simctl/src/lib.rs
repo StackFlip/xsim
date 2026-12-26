@@ -3,28 +3,46 @@
 
 pub mod a11y;
 pub(crate) mod a11y_ocr;
+mod app_groups;
+pub mod capture;
 pub mod command_table;
+pub mod control;
 pub(crate) mod dev_ops;
 mod device_types;
+pub mod diagnose;
 pub mod execute;
 pub mod extra_cmds;
 pub mod gdb_stub;
+mod icon_cache;
+mod install_archive;
 mod io_cmd;
 pub mod ipa;
+pub mod launch;
+mod memory_kills;
 pub mod net_mock;
+mod ownership;
 pub mod parse_dev;
+mod pbsync;
 pub mod preset;
 pub mod profiler;
 pub mod runtime_cmd;
+pub(crate) mod safe_path;
+pub mod screen_mask;
 pub mod session;
 pub mod snapshot;
+mod spawn;
+mod spawn_input;
 pub mod store;
 pub mod template;
+#[cfg(test)]
+#[path = "../../xsim-runtime/src/test_support.rs"]
+mod test_support;
 mod visual;
 pub mod web_inspector;
 pub mod xctest;
 
 pub use dev_ops::exec_frontmost;
+pub use io_cmd::import_mapped_document;
 pub use parse_dev::*;
 
 use std::collections::BTreeMap;
@@ -67,15 +85,19 @@ pub enum DeleteTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EraseTarget {
     All,
-    Device(String),
+    Devices(Vec<String>),
 }
 
 /// Container query kind accepted by `simctl get_app_container`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AppContainerKind {
     #[default]
     App,
     Data,
+    /// All app groups of the app, one `<identifier>\t<path>` line each.
+    Groups,
+    /// The app group with this identifier.
+    Group(String),
 }
 
 /// Operation requested under `simctl template`.
@@ -101,6 +123,7 @@ pub enum RuntimeAction {
     },
     Delete {
         target: String,
+        dry_run: bool,
     },
 }
 
@@ -110,6 +133,8 @@ pub enum SimctlCommand {
     /// `simctl list [devicetypes|runtimes|devices|pairs] [available] [--json|-j]`
     List {
         filter: ListFilter,
+        /// Only entries whose line in the plain list contains this text, in any case.
+        search: Option<String>,
         available_only: bool,
         json: bool,
     },
@@ -157,12 +182,15 @@ pub enum SimctlCommand {
         device: String,
         binary: String,
         args: Vec<String>,
+        arch: Option<String>,
+        wait_for_debugger: bool,
     },
-    /// `simctl launch <device> <bundle-id> [args...]`
+    /// `simctl launch [options] <device> <bundle-id> [args...]`
     Launch {
         device: String,
         bundle_id: String,
         args: Vec<String>,
+        options: launch::LaunchOptions,
     },
     /// `simctl terminate <device> <bundle-id>`
     Terminate { device: String, bundle_id: String },
@@ -170,7 +198,7 @@ pub enum SimctlCommand {
     Install { device: String, app_path: PathBuf },
     /// `simctl uninstall <device> <bundle-id>`
     Uninstall { device: String, bundle_id: String },
-    /// `simctl get_app_container <device> <bundle-id> [app|data]`
+    /// `simctl get_app_container <device> <bundle-id> [app|data|groups|<group identifier>]`
     GetAppContainer {
         device: String,
         bundle_id: String,
@@ -188,6 +216,12 @@ pub enum SimctlCommand {
     PbCopy { device: String },
     /// `simctl pbpaste <device>`
     PbPaste { device: String },
+    /// `simctl pbsync [-v] [-p] <source> <destination>`, each a device or `host`
+    PbSync {
+        source: String,
+        destination: String,
+        verbose: bool,
+    },
     /// `simctl ui <device> appearance|orientation|content_size|increase_contrast|keyboard|locale|memory_warning|shake|button|gesture|text`
     Ui { device: String, action: UiAction },
     /// Simulate biometric enrollment, status and authentication events.
@@ -208,7 +242,7 @@ pub enum SimctlCommand {
     /// `simctl push <device> <bundle-id> <json-file>`
     Push {
         device: String,
-        bundle_id: String,
+        bundle_id: Option<String>,
         payload_path: PathBuf,
     },
     /// `simctl privacy <device> grant|revoke|reset <service> [<bundle-id>]`
@@ -224,6 +258,10 @@ pub enum SimctlCommand {
     Log { device: String, action: LogAction },
     /// `simctl clone <device> <new name>`
     Clone { device: String, new_name: String },
+    /// `simctl rename <device> <name>`
+    Rename { device: String, name: String },
+    /// `simctl diagnose [-b] [--no-archive] [--all-logs] [--data-container] [--output=<path>] [--udid=<device>]`
+    Diagnose(diagnose::DiagnoseOptions),
     /// `simctl pair <watch device> <phone device>`
     Pair {
         watch_device: String,
@@ -240,6 +278,8 @@ pub enum SimctlCommand {
     },
     /// `simctl listapps <device> [--json]`
     ListApps { device: String, json: bool },
+    /// `simctl appinfo <device> <app bundle identifier>`
+    AppInfo { device: String, bundle_id: String },
     /// `simctl getenv <device> <variable name>`
     GetEnv { device: String, variable: String },
     /// `simctl help [subcommand]`
@@ -269,6 +309,13 @@ pub fn simctl_command_reads_stdin(args: &[String]) -> bool {
     matches!(cmd, SimctlCommand::PbCopy { .. })
         || matches!(
             cmd,
+            SimctlCommand::Location {
+                action: LocationAction::StartFromStdin { .. },
+                ..
+            }
+        )
+        || matches!(
+            cmd,
             SimctlCommand::Push { ref payload_path, .. }
                 if payload_path == std::path::Path::new("-")
         )
@@ -291,11 +338,20 @@ pub fn simctl_command_streams_stdio(args: &[String]) -> bool {
     matches!(
         cmd,
         SimctlCommand::Boot { .. }
+            | SimctlCommand::Spawn { .. }
             | SimctlCommand::Runtime {
                 action: RuntimeAction::Add { .. },
             }
+            | SimctlCommand::Io {
+                action: IoAction::RecordVideo { .. },
+                ..
+            }
             | SimctlCommand::Log {
                 action: LogAction::Stream { .. },
+                ..
+            }
+            | SimctlCommand::Launch {
+                options: launch::LaunchOptions { console: true, .. },
                 ..
             }
     )
@@ -306,11 +362,14 @@ pub fn simctl_command_streams_stdio(args: &[String]) -> bool {
 pub enum IoAction {
     Screenshot {
         output_path: PathBuf,
+        image_type: capture::ImageType,
+        mask: screen_mask::Mask,
     },
     RecordVideo {
         output_path: PathBuf,
         force: bool,
         duration_secs: Option<u64>,
+        mask: screen_mask::Mask,
     },
 }
 
@@ -453,7 +512,7 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "snapshot" => snapshot::parse(rest),
         "bootstatus" => parse_bootstatus(rest),
         "spawn" => parse_spawn(rest),
-        "launch" => parse_launch(rest),
+        "launch" => launch::parse_launch(rest),
         "terminate" => parse_pair_args("terminate", rest)
             .map(|(device, bundle_id)| SimctlCommand::Terminate { device, bundle_id }),
         "install" => parse_pair_args("install", rest).map(|(device, raw)| SimctlCommand::Install {
@@ -467,6 +526,7 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "openurl" => parse_openurl(rest),
         "pbcopy" => parse_pbcopy(rest),
         "pbpaste" => parse_pbpaste(rest),
+        "pbsync" => pbsync::parse(rest),
         "ui" => parse_ui(rest),
         "biometric" => parse_biometric(rest),
         "status_bar" => parse_status_bar(rest),
@@ -476,11 +536,15 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "addmedia" => parse_addmedia(rest),
         "log" => parse_log(rest),
         "clone" => extra_cmds::parse_clone(rest),
+        "rename" => extra_cmds::parse_rename(rest),
+        "diagnose" => diagnose::parse_diagnose(rest),
         "pair" => extra_cmds::parse_pair(rest),
         "unpair" => extra_cmds::parse_unpair(rest),
         "pair_activate" => extra_cmds::parse_pair_activate(rest),
         "keychain" => extra_cmds::parse_keychain(rest),
         "listapps" => extra_cmds::parse_listapps(rest),
+        "appinfo" => parse_pair_args("appinfo", rest)
+            .map(|(device, bundle_id)| SimctlCommand::AppInfo { device, bundle_id }),
         "getenv" => extra_cmds::parse_getenv(rest),
         "help" => Ok(SimctlCommand::Help {
             subcommand: rest.first().cloned(),
@@ -496,17 +560,27 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
 }
 
 fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
-    let mut filter = ListFilter::All;
+    let mut filter = None;
+    let mut search = None;
     let mut available_only = false;
     let mut json = false;
     for tok in args {
+        let section = match tok.as_str() {
+            "devices" => Some(ListFilter::Devices),
+            "devicetypes" | "deviceTypes" => Some(ListFilter::DeviceTypes),
+            "runtimes" => Some(ListFilter::Runtimes),
+            "pairs" => Some(ListFilter::Pairs),
+            _ => None,
+        };
         match tok.as_str() {
-            "devices" => filter = ListFilter::Devices,
-            "devicetypes" => filter = ListFilter::DeviceTypes,
-            "runtimes" => filter = ListFilter::Runtimes,
-            "pairs" => filter = ListFilter::Pairs,
             "available" => available_only = true,
             "--json" | "-j" => json = true,
+            // There is nothing more to say, and slashes are never escaped.
+            "-v" | "--no-escape-slashes" | "-e" => {}
+            _ if section.is_some() && filter.is_none() && search.is_none() => filter = section,
+            term if !term.starts_with('-') && !term.is_empty() && search.is_none() => {
+                search = Some(term.to_owned());
+            }
             _ => {
                 return Err(SimctlParseError::UnknownFlag {
                     subcommand: "list",
@@ -516,7 +590,8 @@ fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         }
     }
     Ok(SimctlCommand::List {
-        filter,
+        filter: filter.unwrap_or_default(),
+        search,
         available_only,
         json,
     })
@@ -621,11 +696,24 @@ fn parse_delete(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
 }
 
 fn parse_erase(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
-    let raw = parse_single_device("erase", args)?;
-    let target = if raw == "all" {
-        EraseTarget::All
-    } else {
-        EraseTarget::Device(raw)
+    let target = match args {
+        [] => {
+            return Err(SimctlParseError::MissingArg {
+                subcommand: "erase",
+                arg: "device",
+            });
+        }
+        [only] if only == "all" => EraseTarget::All,
+        devices => {
+            // "all" next to a device would be a misunderstanding that costs data.
+            if let Some(bad) = devices.iter().find(|d| d.starts_with('-') || *d == "all") {
+                return Err(SimctlParseError::UnknownFlag {
+                    subcommand: "erase",
+                    flag: bad.clone(),
+                });
+            }
+            EraseTarget::Devices(devices.to_vec())
+        }
     };
     Ok(SimctlCommand::Erase { target })
 }
@@ -732,7 +820,26 @@ fn parse_pair_args(
     Ok((first.clone(), second.clone()))
 }
 
-fn parse_spawn(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+fn parse_spawn(mut args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let mut arch = None;
+    let mut wait_for_debugger = false;
+    // `-s` (without a booted device) is not supported.
+    while let Some((flag, tail)) = args.split_first().filter(|(flag, _)| flag.starts_with('-')) {
+        if matches!(flag.as_str(), "-w" | "--wait-for-debugger") {
+            (wait_for_debugger, args) = (true, tail);
+            continue;
+        }
+        (arch, args) = match (flag.split_once('='), tail.split_first()) {
+            (Some(("--arch", value)), _) if !value.is_empty() => (Some(value.to_owned()), tail),
+            (None, Some((value, tail))) if flag == "-a" => (Some(value.clone()), tail),
+            _ => {
+                return Err(SimctlParseError::UnknownFlag {
+                    subcommand: "spawn",
+                    flag: flag.clone(),
+                });
+            }
+        };
+    }
     let Some((device, after_dev)) = args.split_first() else {
         return Err(SimctlParseError::MissingArg {
             subcommand: "spawn",
@@ -749,26 +856,8 @@ fn parse_spawn(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         device: device.clone(),
         binary: binary.clone(),
         args: tail.to_vec(),
-    })
-}
-
-fn parse_launch(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
-    let Some((device, after_dev)) = args.split_first() else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "launch",
-            arg: "device",
-        });
-    };
-    let Some((bundle_id, tail)) = after_dev.split_first() else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "launch",
-            arg: "bundle-id",
-        });
-    };
-    Ok(SimctlCommand::Launch {
-        device: device.clone(),
-        bundle_id: bundle_id.clone(),
-        args: tail.to_vec(),
+        arch,
+        wait_for_debugger,
     })
 }
 
@@ -795,6 +884,8 @@ fn parse_get_app_container(args: &[String]) -> Result<SimctlCommand, SimctlParse
         match tok.as_str() {
             "app" => AppContainerKind::App,
             "data" => AppContainerKind::Data,
+            "groups" => AppContainerKind::Groups,
+            group if group.starts_with("group.") => AppContainerKind::Group(group.to_owned()),
             _ => {
                 return Err(SimctlParseError::UnknownFlag {
                     subcommand: "get_app_container",
@@ -832,8 +923,8 @@ fn parse_io(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         });
     };
     let action = match verb.as_str() {
-        "screenshot" => parse_io_screenshot(tail)?,
-        "recordVideo" => parse_io_record_video(tail)?,
+        "screenshot" => capture::parse_screenshot(tail)?,
+        "recordVideo" => capture::parse_record_video(tail)?,
         _ => {
             return Err(SimctlParseError::UnknownFlag {
                 subcommand: "io",
@@ -845,97 +936,6 @@ fn parse_io(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         device: device.clone(),
         action,
     })
-}
-
-fn parse_io_screenshot(tail: &[String]) -> Result<IoAction, SimctlParseError> {
-    let Some((path, extra)) = tail.split_first() else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "io",
-            arg: "path",
-        });
-    };
-    if let Some(flag) = extra.first() {
-        return Err(SimctlParseError::UnknownFlag {
-            subcommand: "io",
-            flag: flag.clone(),
-        });
-    }
-    Ok(IoAction::Screenshot {
-        output_path: PathBuf::from(path),
-    })
-}
-
-fn parse_io_record_video(tail: &[String]) -> Result<IoAction, SimctlParseError> {
-    let mut force = false;
-    let mut duration_secs: Option<u64> = None;
-    let mut output_path: Option<PathBuf> = None;
-    let mut idx = 0_usize;
-    while let Some(tok) = tail.get(idx) {
-        if tok == "-f" || tok == "--force" {
-            force = true;
-        } else if let Some(val) = tok.strip_prefix("--codec=") {
-            validate_record_codec(val)?;
-        } else if tok == "--codec" {
-            idx += 1;
-            let Some(val) = tail.get(idx) else {
-                return Err(SimctlParseError::MissingArg {
-                    subcommand: "io",
-                    arg: "codec",
-                });
-            };
-            validate_record_codec(val)?;
-        } else if let Some(raw) = tok.strip_prefix("--duration=") {
-            duration_secs = Some(parse_record_duration(raw)?);
-        } else if tok == "--duration" {
-            idx += 1;
-            let Some(raw) = tail.get(idx) else {
-                return Err(SimctlParseError::MissingArg {
-                    subcommand: "io",
-                    arg: "duration",
-                });
-            };
-            duration_secs = Some(parse_record_duration(raw)?);
-        } else if tok.starts_with('-') || output_path.is_some() {
-            return Err(SimctlParseError::UnknownFlag {
-                subcommand: "io",
-                flag: tok.clone(),
-            });
-        } else {
-            output_path = Some(PathBuf::from(tok));
-        }
-        idx += 1;
-    }
-    let Some(output_path) = output_path else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "io",
-            arg: "path",
-        });
-    };
-    Ok(IoAction::RecordVideo {
-        output_path,
-        force,
-        duration_secs,
-    })
-}
-
-fn validate_record_codec(codec: &str) -> Result<(), SimctlParseError> {
-    if codec == "h264" {
-        return Ok(());
-    }
-    Err(SimctlParseError::UnknownFlag {
-        subcommand: "io",
-        flag: format!("--codec={codec}"),
-    })
-}
-
-fn parse_record_duration(raw: &str) -> Result<u64, SimctlParseError> {
-    raw.parse::<u64>()
-        .ok()
-        .filter(|&secs| (1..=3600).contains(&secs))
-        .ok_or_else(|| SimctlParseError::UnknownFlag {
-            subcommand: "io",
-            flag: format!("--duration={raw}"),
-        })
 }
 
 fn parse_openurl(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
@@ -972,11 +972,88 @@ mod tests {
     }
 
     #[test]
+    fn spawn_takes_the_program_type_before_the_device() {
+        for (flags, arch, wait_for_debugger) in [
+            (&["-a", "arm64"][..], Some("arm64"), false),
+            (&["--arch=arm64", "-w"], Some("arm64"), true),
+            (&["--wait-for-debugger"], None, true),
+            (&[], None, false),
+        ] {
+            let args = [&["spawn"], flags, &["booted", "ls", "-a", "/"]].concat();
+            let expected = SimctlCommand::Spawn {
+                device: "booted".to_owned(),
+                binary: "ls".to_owned(),
+                args: vecs(&["-a", "/"]),
+                arch: arch.map(str::to_owned),
+                wait_for_debugger,
+            };
+            assert_eq!(parse_simctl_args(&vecs(&args)), Ok(expected), "{flags:?}");
+        }
+        for bad in [
+            &["-a"][..],
+            &["--arch="],
+            &["--arch", "arm64"],
+            &["-s"],
+            &["--standalone"],
+        ] {
+            let args = [&["spawn"], bad, &["booted", "ls"]].concat();
+            let parsed = parse_simctl_args(&vecs(&args));
+            // Only "-a booted ls" is complete, and names a type that no simulator has.
+            assert!(parsed.is_err() || bad == ["-a"], "{bad:?}");
+        }
+        assert!(parse_simctl_args(&vecs(&["spawn", "-a"])).is_err());
+    }
+
+    #[test]
+    fn list_takes_a_section_and_a_search_term() {
+        let list = |args: &[&str]| parse_simctl_args(&vecs(&[&["list"], args].concat()));
+        let expected = |filter, search: Option<&str>| {
+            Ok(SimctlCommand::List {
+                filter,
+                search: search.map(str::to_owned),
+                available_only: false,
+                json: true,
+            })
+        };
+        assert_eq!(
+            list(&["-j", "devices", "booted"]),
+            expected(ListFilter::Devices, Some("booted"))
+        );
+        assert_eq!(
+            list(&["-v", "-e", "iPhone 17", "--json"]),
+            expected(ListFilter::All, Some("iPhone 17"))
+        );
+        // The section comes first, so a second one is a search term.
+        assert_eq!(
+            list(&["runtimes", "devices", "-j"]),
+            expected(ListFilter::Runtimes, Some("devices"))
+        );
+        for bad in [&["devices", "a", "b"][..], &["--jsn"], &["devices", ""]] {
+            assert!(list(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn erase_takes_several_devices_but_never_all_among_them() {
+        let erase = |args: &[&str]| parse_simctl_args(&vecs(&[&["erase"], args].concat()));
+        assert_eq!(
+            erase(&["A", "B"]),
+            Ok(SimctlCommand::Erase {
+                target: EraseTarget::Devices(vecs(&["A", "B"]))
+            })
+        );
+        for bad in [&[][..], &["A", "all"], &["all", "A"], &["--force"]] {
+            assert!(erase(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn parses_valid_simctl_commands_and_json_schema() {
         assert_eq!(
             parse_simctl_args(&vecs(&["list", "devices", "available", "--json"])).unwrap(),
             SimctlCommand::List {
                 filter: ListFilter::Devices,
+                search: None,
                 available_only: true,
                 json: true,
             }
@@ -1004,6 +1081,8 @@ mod tests {
                 device: "booted".to_owned(),
                 action: IoAction::Screenshot {
                     output_path: PathBuf::from("/tmp/out.png"),
+                    image_type: capture::ImageType::Png,
+                    mask: screen_mask::Mask::Ignored,
                 },
             }
         );
@@ -1025,6 +1104,7 @@ mod tests {
                     output_path: PathBuf::from("/tmp/out.mp4"),
                     force: true,
                     duration_secs: Some(4),
+                    mask: screen_mask::Mask::Ignored,
                 },
             }
         );
@@ -1135,26 +1215,6 @@ mod tests {
             parse_simctl_args(&vecs(&["openurl", "booted"])),
             Err(SimctlParseError::MissingArg { arg: "url", .. })
         ));
-        assert!(matches!(
-            parse_simctl_args(&vecs(&[
-                "io",
-                "booted",
-                "recordVideo",
-                "--codec=hevc",
-                "/tmp/out.mp4"
-            ])),
-            Err(SimctlParseError::UnknownFlag { .. })
-        ));
-        assert!(matches!(
-            parse_simctl_args(&vecs(&[
-                "io",
-                "booted",
-                "recordVideo",
-                "--duration=0",
-                "/tmp/out.mp4"
-            ])),
-            Err(SimctlParseError::UnknownFlag { .. })
-        ));
     }
 
     #[test]
@@ -1219,6 +1279,62 @@ mod tests {
                 }),
             }
         );
+    }
+
+    #[test]
+    fn status_bar_values_may_follow_an_equals_sign() {
+        let parse = |args: &[&str]| {
+            parse_simctl_args(&vecs(
+                &[&["status_bar", "booted", "override"], args].concat(),
+            ))
+        };
+        let joined = parse(&["--batteryLevel=70", "--operatorName=", "--time=a=b"]);
+        assert_eq!(
+            joined,
+            parse(&[
+                "--batteryLevel",
+                "70",
+                "--operatorName",
+                "",
+                "--time",
+                "a=b"
+            ])
+        );
+        assert!(joined.is_ok());
+        for bad in [
+            &[][..],
+            &["--batteryLevel=101"],
+            &["--batteryLevel"],
+            &["--x=1"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_push_may_leave_the_app_to_its_payload() {
+        assert_eq!(
+            parse_simctl_args(&vecs(&["push", "booted", "a.json"])),
+            Ok(SimctlCommand::Push {
+                device: "booted".to_owned(),
+                bundle_id: None,
+                payload_path: PathBuf::from("a.json"),
+            })
+        );
+        assert!(simctl_command_reads_stdin(&vecs(&["push", "booted", "-"])));
+        assert!(parse_simctl_args(&vecs(&["push", "booted"])).is_err());
+        assert!(parse_simctl_args(&vecs(&["push", "booted", "a", "b", "c"])).is_err());
+    }
+
+    #[test]
+    fn a_route_needs_two_waypoints_or_standard_input() {
+        let start = |args: &[&str]| vecs(&[&["location", "booted", "start"], args].concat());
+        assert!(simctl_command_reads_stdin(&start(&["--speed=25", "-"])));
+        assert!(!simctl_command_reads_stdin(&start(&["1,2", "3,4"])));
+        assert!(parse_simctl_args(&start(&["1,2", "3,4"])).is_ok());
+        for bad in [&[][..], &["1,2"], &["1,2", "-"], &["-", "1,2"], &["-", "-"]] {
+            assert!(parse_simctl_args(&start(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

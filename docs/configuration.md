@@ -18,20 +18,52 @@ absolute directory overrides. The defaults below use shell notation.
 | `XSIM_STATE_DIR` | `${XDG_STATE_HOME:-$HOME/.local/state}/xsim` | Devices, sessions, fleet registry, caches and leases |
 | `XSIM_CONFIG_DIR` | `${XDG_CONFIG_HOME:-$HOME/.config}/xsim` | Host preferences in `config.toml` |
 
+- `simctl --set FOLDER` uses another folder than `XSIM_STATE_DIR` for one call,
+  so its simulators are kept apart. `testing` and `previews`, which Xcode's
+  tools use, are folders below `sets` in the usual one. Each set has its own
+  limits for running simulators. `--profiles` is not supported.
 - Select `podman` or `docker` with `xsim --engine NAME`. The flag takes
   precedence over `XSIM_ENGINE`, then the persisted preference, then Podman.
-  `XSIM_OCI_IMAGE` overrides the prepared manifest's image for the session.
+  `XSIM_OCI_IMAGE` replaces the image for a session, and for `simctl runtime add`
+  and `xsim setup --refresh-runtimes`.
   See the [image pin](../pins/oci.toml) for the build reference.
-- `XSIM_CONTAINER_NETWORK` defaults to `host`. On Podman, `host` and `pasta`
-  request pasta loopback and fall back to isolated networking with a warning
-  if pasta is unavailable. Docker uses host networking and rejects `pasta`.
-  Both engines accept `host-raw` for host networking or `isolated` and
-  `default` for the engine default network.
+- `XSIM_CONTAINER_NETWORK` defaults to `isolated` on both Podman and Docker
+  (`default` is an alias). In isolated mode, apps have outbound network and
+  DNS access, but cannot reach services on the host's loopback (`127.0.0.1`,
+  `::1`) or host abstract Unix sockets, and nothing outside the simulator can
+  connect to a port an app listens on (including services announced with
+  Bonjour).
+  - To expose specific host loopback TCP ports to an isolated simulator
+    (for example, Metro on `8081` for Expo/React Native), set
+    `XSIM_ALLOW_HOST_PORTS` to a comma- or space-separated list of port
+    numbers (`1..=65535`, up to 64 ports), e.g. `XSIM_ALLOW_HOST_PORTS=8081`.
+    Only the listed ports are bridged into the simulator's `127.0.0.1` and
+    `::1`; all other host loopback ports remain unreachable. On Podman, apps
+    can also use the computer's own network address with a listed port, as
+    `expo start` does. The list is read when a simulator boots. `xdev` adds the
+    Metro port by itself.
+  - To opt into host loopback access for all ports, set
+    `XSIM_CONTAINER_NETWORK=host` (or `pasta` on Podman, which forwards host
+    TCP loopback via `pasta` and falls back to isolated networking with a
+    warning if `pasta` is unavailable; Docker rejects `pasta` and uses
+    `--network=host` for `host`). Both engines also accept `host-raw` for
+    `--network=host`; `host-raw` on Podman does not reach the Home screen at
+    the moment.
+  - When Podman's `pasta` refuses to start because the computer has no network,
+    the simulator starts with `slirp4netns` instead, and apps are online as soon
+    as the network returns. Without `slirp4netns` it starts with a loopback
+    address only.
 - `XSIM_GPUD_BIN` and `XSIM_SERVE_BIN` override executable paths. The
   [launcher](../crates/xsim-simctl/src/session.rs) looks for `xsim-gpud` and
   `xsim-serve` beside the current executable, then on `PATH`.
   `XSIM_POWER_BRIDGE_BIN` overrides the manifest entry and the prepared
   runtime's `bridges/iokit-power-bridge` fallback.
+
+When copying a prepared runtime, preserve its file modes. Before starting
+the guest, xsim checks that `catalog/server.v2.tsv` and
+`catalog/entitlements.bin` are read-only regular files. A read-only bind
+mount alone does not satisfy Darling’s catalog checks. If either file is
+missing or writable, prepare the runtime again from verified inputs.
 
 ## CI profiles and memory
 
@@ -42,36 +74,51 @@ adaptive limits. Explicit CPU and memory overrides apply last.
 
 | Profile | Display scale | Memory limit | Reservation | Maximum vCPUs |
 | --- | --- | ---: | ---: | ---: |
-| `lavapipe-1x` | 1 | 4 GiB | 2 GiB | 8 |
-| `lavapipe-2x` | 2 | 4 GiB | 2560 MiB (2.5 GiB) | 8 |
+| `lavapipe-1x` | 1 | 6 GiB | 2 GiB | 8 |
+| `lavapipe-2x` | 2 | 6 GiB | 2560 MiB (2.5 GiB) | 8 |
 
-Wave 11 raised the `lavapipe-1x` cap from 3 GiB to 4 GiB (`4 * GIB`,
-keeping the 2 GiB reservation and 8 vCPU maximum) after Gate G1 recorded
-`memory.peak = 3,221,241,856` bytes and `oom_kill = 2` on a cold,
-untemplated 1x boot. Check `cgroup_memory_limit_bytes` in the
-[benchmark](../runtime/bench_lavapipe_ci.py) for the effective limit on any
-build (`XSIM_CONTAINER_MEMORY_MB=4096` also raises earlier 3 GiB builds
-with a recalculated 3 GiB reservation).
+With `lavapipe-2x`, use a device whose own scale is 2, such as the iPhone 11
+or the iPhone SE (3rd generation). iOS does not know the screen of the other
+iPhones at scale 1 or 2 and shows a red bar in place of the status bar.
 
-Without an explicit memory override, the full 4 GiB `lavapipe-1x` cap
-requires host `MemTotal >= 8 GiB`. Smaller hosts clamp the limit to
-`max(2 GiB, RAM/2)`. Check `oom_kill` in the container cgroup's
-`memory.events` alongside `memory.peak`. The benchmark exits nonzero if
-either profile reports `cgroup_memory_events.oom_kill > 0`.
+A cold start that opens Home, Settings and a web page needs more than 4 GiB.
+Measured with `lavapipe-2x`:
 
-On a cold `lavapipe-1x` device, Settings plus Safari passed at 4 GiB with
-`oom_kill=0`. The working-set floor was about 3590 MiB, leaving 506 MiB
-of headroom. Cold WebKit launches can briefly raise memory pressure
-(`full` PSI and `sock_throttled`). Warm or templated devices used about
-1492 MiB, leaving 2604 MiB of headroom. For cold multi-app WebKit suites,
-set `XSIM_CONTAINER_MEMORY_MB=5120` or higher for extra headroom.
+| Memory limit | Time to Home | Peak | Time all programs waited for memory |
+| ---: | ---: | ---: | ---: |
+| 4 GiB | 60 s | 4 GiB (at the limit) | 2.39 s |
+| 5 GiB | 49 s | 5 GiB (at the limit) | 0.35 s |
+| 6 GiB | 45 s | 4.3 GiB | none |
 
-For `default`, hosts with at least 16, 12 or 8 GiB of RAM get a cap and
-reservation of 8/6, 6/4 or 4/3 GiB respectively. Smaller hosts get half
+At 4 GiB, Linux stopped three programs in another run of the same steps.
+A warm start needs about 1.5 GiB. To run many warm devices on one computer,
+set `XSIM_CONTAINER_MEMORY_MB=4096`: admission counts the whole limit of each
+device that uses a CI profile.
+
+Without an explicit memory override, the full limit requires host
+`MemTotal >= 11 GiB`. Hosts with 7 to 11 GiB keep 4 GiB, and smaller hosts
+get `max(2 GiB, RAM/2)`.
+
+When Linux stops programs of a simulator for lack of memory, the next `xsim`
+command for that device prints a warning, `logs/memory.log` in the device's
+session directory gets an `XSIM_MEMORY_KILL` line, and
+`xsim compat audit --strict` fails.
+
+For `default`, hosts with at least 15, 11 or 7 GiB of usable RAM get a cap and
+reservation of 8/6, 6/4 or 4/3 GiB respectively. Runtimes without a dyld shared
+cache use 8/6 GiB starting at 11 GiB of Linux `MemTotal`. On these hosts
+the cache-free default permits up to 8 GiB of additional swap if available
+during cold app launches. Explicit memory limits and CI presets keep swap
+disabled. Hosts below 7 GiB get half
 of RAM with a 2 GiB floor and a 75% reservation with a 1536 MiB floor.
 Unknown RAM uses 4/3 GiB. The default CPU budget is 4 vCPUs for up to
 4 available CPUs or an unknown count, one fewer than available for 5-7,
 and two fewer for 8 or more, capped at 12.
+
+The container supervisor requests that Linux disable transparent huge pages
+for itself and its descendants to limit memory use by sparse guest mappings.
+This leaves the host policy unchanged. See `guest_thp` in `boot-phases.json`
+for the result.
 
 | Variable | Syntax and behavior |
 | --- | --- |
@@ -95,10 +142,13 @@ shared daemon only once when totaling process RSS across devices.
   With neither override, the device profile supplies the native scale.
   Width and height scale proportionally.
 - `XSIM_REFRESH_CENTIHZ` sets display refresh in hundredths of a hertz,
-  from 3000 to 12000. Invalid or absent values use 12000 (120 Hz) for
-  hardware or 6000 (60 Hz, `LAVAPIPE_REFRESH_CENTIHZ`) for Lavapipe.
+  from 3000 to 12000. Invalid or absent values use the rate of the real
+  device: 6000 (60 Hz) for an iPhone without ProMotion, such as the
+  iPhone 17e, and 12000 (120 Hz) for others. Lavapipe always uses 6000.
 - Hardware sessions using the standard `xsim-gpud` share a daemon by
-  default. Since Wave 5, Lavapipe starts a dedicated daemon per device.
+  default. Explicit Lavapipe starts a dedicated daemon per device.
+  When `auto` selects Lavapipe, the shared daemon exits after the last
+  device disconnects unless sharing or an idle timeout is explicitly set.
   Set `XSIM_GPUD_SHARED=1` to share or `0` to force a dedicated daemon.
   The launcher also accepts `true/false`, `yes/no` and `on/off`, ignoring
   case. Both Lavapipe modes reuse `fleet/gpud-cache/lavapipe` under the
@@ -127,7 +177,17 @@ Use `xsim simctl boot "$udid"` to reach the first frame with Indigo input
 connected. Use `xsim simctl bootstatus "$udid"` before work that requires
 SpringBoard Home. [Bootstatus](../crates/xsim-simctl/src/execute.rs) checks
 display and input readiness and waits for the session's `home-ready` marker.
-Deferred jobs can still be running when it returns.
+It then waits until the services that start late are registered, such as
+contacts, location and the pasteboard. This takes about 2 s. After 15 s it
+warns on stderr and returns.
+
+On a fresh device, SpringBoard may reach Home without persisting its
+migration preferences. After the cold boot diagnostic deadline, a full boot
+can also confirm Home from the saved icon layout, a rendered wallpaper and
+the visible Home page control in the unlocked device's live SpringBoard
+accessibility tree. In that case, `bootstatus` warns on stderr and records
+`live_home_ms` in the boot phases. This confirms Home only. Automatic
+template capture still requires the migration plist.
 
 | Variable | Default and accepted values |
 | --- | --- |
@@ -161,7 +221,16 @@ boot keeps its standalone budget (180 s by default) unless a valid explicit
 the status budget to 240 s if unset or invalid and allows the subprocess
 another 60 s for diagnostics and exit. When `bootstatus -b` launches a new
 session and readiness fails, xsim shuts that session down. Monitoring an
-existing device leaves it running. During readiness a separate process
+existing device leaves it running.
+
+The first rootless Podman launch can spend more than a minute remapping
+image ownership for `--userns=keep-id`. Podman gets at least 180 s for launch.
+GPU daemon startup gets 45 s by default. Both limits increase with
+`XSIM_BOOT_TIMEOUT_SECS`, falling back to `XSIM_BOOTSTATUS_TIMEOUT_SECS`
+when unset. GPU daemon startup is capped at 300 s. Docker keeps its 60 s
+launch limit.
+
+During readiness a separate process
 watches the caller's pipe and checks the saved display server PID and start
 time before cleaning up an interrupted launch.
 
@@ -174,6 +243,26 @@ code when available. On unmigrated full boots, the
 [staging code](../runtime/in_container_boot.py) registers `locationd` on
 demand in the initial configuration with `RunAtLoad=false`. With no
 deferred list, the guest skips the extra bootstrap and its timing fields.
+
+## Coding agents (MCP)
+
+`xsim mcp setup` registers `xsim mcp` with Claude Code, Codex and Antigravity,
+through the command that each of them has for this. It first shows what it will
+run and what an agent can then do, and asks. `--dry-run` only shows it, `--yes`
+does not ask, and a name such as `codex` limits it to one agent.
+
+An entry named `xsim` with other settings, or one that is switched off, is
+reported and never changed. T3 Code lets only its own agents change its servers,
+so the command prints what to ask one.
+
+One agent at a time controls a simulator. The first `xsim mcp` tool that changes
+one takes control of it for that agent, and a tool of another agent is then
+refused with the name of the first. Control ends 5 minutes after the last change,
+when the agent's program ends, or when the agent releases the simulator. The tool
+`sim_control` shows who controls what, releases a simulator, and takes one over.
+Looking at a simulator is always possible, also with a screenshot. Leases of
+`xsim gateway` follow the same rule. Your own `simctl` commands, clicks and typing
+are never refused.
 
 ## Video, audio and remote access
 
@@ -228,14 +317,63 @@ a listener. Clients can supply `Authorization: Bearer TOKEN`,
 | `XSIM_SERVE_OAUTH_ISSUER`, `XSIM_SERVE_OAUTH_AUDIENCE` | Optional issuer and audience checks (`--oauth-issuer` and `--oauth-audience`). |
 | `XSIM_SERVE_DISABLE_MCP` | HTTP MCP is enabled by default. Set to `1`, `true` or `yes` (lowercase), or pass `--disable-mcp`, to disable it. |
 | `XSIM_SERVE_MIC_SOURCE` | Live microphone capture defaults to off. Select `pipewire` or `pulse` explicitly. Hardware capture still needs live qualification. |
-| `XSIM_DYLD_PREFETCH` | Background prefetch is enabled when a dyld cache directory is supplied. Disable with `0`, `false`, `off` or `no`. Standalone servers accept `--prefetch-dyld-dir PATH`. |
+| `XSIM_DYLD_PREFETCH` | Background prefetch requires a dyld cache directory and at least 4 GiB of available memory. After a five-minute cooldown, Linux boots sample each file with nonblocking reads and refresh files with a majority of misses. Unsupported filesystems keep the previous completion marker. Disable with `0`, `false`, `off` or `no`. Standalone servers accept `--prefetch-dyld-dir PATH`. |
 
 With `--audio-socket PATH`, `--audio-backend` selects playback
 (`auto` by default, or `pipewire`, `pulse`, `null`). The launcher sets the
-guest bridge's `XSIM_AUDIO_HOST_BRIDGE=1` and `XSIM_AUDIO_SOCKET` when the
-bridge is available. Read 48 kHz stereo float32 little-endian PCM at
+guest bridge's `XSIM_AUDIO_HOST_BRIDGE=1` and `XSIM_AUDIO_SOCKET` in every
+process when the bridge is available. Read 48 kHz stereo float32 little-endian PCM at
 `/audio.pcm` or Opus at `/audio.opus`. Microphone injection uses
 `POST /audio/mic/pcm`, `/audio/mic/tone` and `/audio/mic/clear`.
+
+### Simulators in T3 Code
+
+`xsim gateway` lends this computer's simulators to
+[T3 Code](https://github.com/pingdotgg/t3code) through its Simlock pool
+protocol. The Device panel shows live video and takes touches, and coding agents
+use the same simulator through `agent-device`.
+
+1. Create at least one simulator. The pool lists simulators by name, and one that
+   is shut down boots when it is opened.
+2. Run `xsim gateway`. It listens on `127.0.0.1:4710` until it is stopped.
+3. Print the token of this computer with `xsim gateway --show-token`. It is kept
+   in `gateway-token` in the state directory, readable by its owner only.
+4. In T3 Code, turn on **Settings > Labs > Simlock device hosts** and
+   **Settings > Devices > Use devices**. Choose **Add source > Simlock pool**, and
+   enter `http://127.0.0.1:4710` and the token.
+
+One client at a time holds the lease of a simulator, and other clients of the
+gateway are told that it is in use. A lease ends when its client releases it or
+stops renewing it. The simulator keeps running and keeps its data.
+
+| Option | Behavior |
+| --- | --- |
+| `--listen ADDRESS:PORT` | Listen elsewhere. The gateway speaks plain HTTP, so keep it on the loopback address and put an HTTPS proxy or an SSH tunnel in front of it for other computers. |
+| `--allow-host NAME` | Accept another host name, such as the name of that proxy. Requests for unknown host names and requests from other web pages are refused. Can be repeated. |
+| `--show-token` | Print the token and exit. |
+
+Agents can open apps and URLs, read the screen (`snapshot`, `screenshot`, `get`,
+`is`, `find`, `wait`), and touch it (`press`, `longpress`, `fill`, `type`,
+`swipe`, `scroll`, `back`, and `gesture` with one or two fingers). `diff snapshot`
+shows what changed since the last snapshot, and `--settle` and `--verify` report
+the effect of a touch. Agents can answer alerts and permission requests
+(`alert`), and use `home`, `app-switcher`, `lock-screen`, `orientation`,
+`clipboard`, `keyboard` and `shake`.
+
+They can also install and replace apps from a folder or `.ipa` file on the
+client, or from a web address (`install`, `reinstall`, `install-from-source`),
+send push notifications (`push` with the JSON text itself, not a file name),
+list the simulators (`devices`) and copy the messages of the opened app to a file
+on the computer that runs the gateway (`logs`). `settings` changes the
+appearance, text size, locale, location, Face ID and Touch ID answers, the
+keychain, app permissions, and clears the data of one app.
+
+Everything else returns `UNSUPPORTED_OPERATION`: `settings wifi`, `airplane`,
+`timezone` and `locale reset`, permission for notifications and for selected
+photos only, gestures with more than two fingers, and headers for a download.
+
+The lease does not lock out `xsim simctl`, `xsim viewer` or the MCP
+tools, which can use the same simulator at the same time.
 
 ## Diagnostics and tooling
 
@@ -246,7 +384,7 @@ bridge is available. Read 48 kHz stereo float32 little-endian PCM at
 | `XSIM_METAL_QUIET` | `1` requests quiet mode when starting `xsim-gpud` directly. |
 | `XSIM_DISABLE_SHM_RING` | Guest boot script only. `1` disables the default shared memory ring. |
 | `XSIM_WEBINSPECTOR_ADDR` | Optional TCP address in the session's spawn environment when no WebInspector Unix socket exists. |
-| `XSIM_BOOTSTRAP_LAUNCH_TIMEOUT_SECS`, `XSIM_APPCTL_INSTALL_TIMEOUT_SECS` | Guest child settings, 10-900 whole seconds. Launch defaults to 120 and the installer wait to 300. `simctl install` sets these to 600 and 300 respectively. |
+| `XSIM_BOOTSTRAP_LAUNCH_TIMEOUT_SECS`, `XSIM_APPCTL_INSTALL_TIMEOUT_SECS` | Guest child settings, 10-900 whole seconds. The first, also the limit of the boot step that registers the host services, defaults to 120, and the installer wait to 300. `simctl install` sets these to 600 and 300 respectively. |
 | `XSIM_XCTEST_HOSTED_TIMEOUT_SECS`, `XSIM_XCTEST_TIMEOUT_SECS` | [Hosted tests](../runtime/xctest_runner.py) use the first valid positive integer seconds in this order. Without either, `--replace-dead` uses 120 s and ordinary runs have no overall command deadline. |
 | `XSIM_IOS_SDK`, `XSIM_SWIFTC` | Paths to `iPhoneSimulator.sdk` and `swiftc` for preparation and corpus builds. Explicit tool arguments win. Fallbacks include the Swift SDK bundle and `PATH` respectively. |
 | `XSIM_IOS_SDK_ROOT` | XCTest developer tools search root before the Apple Artifact Store and Swift SDK bundle. Explicit SDK root overrides discovery. |

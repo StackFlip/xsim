@@ -1,13 +1,21 @@
 #![forbid(unsafe_code)]
-//! `xsim` CLI dispatcher (`simctl`, `version --json`, `doctor --json`, `compat`, `serve`, `viewer`, and `gpud`).
+//! `xsim` CLI dispatcher (`simctl`, `version --json`, `doctor --json`, `compat`, `gateway`, `serve`, `viewer`, and `gpud`).
 
 mod compat;
+mod device_set;
+mod file_watches;
+mod gateway;
 pub mod mcp;
+mod mcp_setup;
 pub mod rpc;
 mod setup;
+#[cfg(test)]
+#[path = "../../xsim-runtime/src/test_support.rs"]
+mod test_support;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::{self, Write as _};
+use std::io::{self, BufRead, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,10 +27,13 @@ use xsim_core::pins::ForkManifest;
 use xsim_runtime::{
     BootBudget, ContainerEngine, EngineInstallPlan, EngineProbe, OciContainerSpec,
     check_oci_image_present, detect_host_distro, discover_prepared_runtimes,
+    guest_abi::{AbiGuestArch, AbiHostArch},
+    host_check::{HostCpu, HostProblem, check_image_platform},
     install_plan_for_distro, probe_filesystem_type, probe_host_engines_with_env, resolve_engine,
 };
 use xsim_serve::{FRAME_MAGIC, VideoCodec};
 use xsim_simctl::execute::{SimctlContext, execute_simctl, execute_simctl_streaming};
+use xsim_simctl::runtime_cmd::is_outdated_runtime;
 use xsim_simctl::session::{SessionState, inspect_session_state};
 use xsim_simctl::store::{SessionRecord, StoredDevice, load_device_set, load_session_record};
 use xsim_simctl::{parse_simctl_args, simctl_command_streams_stdio};
@@ -33,7 +44,7 @@ pub const EXIT_USAGE: i32 = 64;
 /// Maximum simctl stdin payload, before the one-byte overflow probe.
 pub const MAX_STDIN_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_GPUD_ASYNC_QUEUE_DEPTH: u8 = 4;
-const XSIM_USAGE: &str = "usage: xsim [--engine podman|docker] <version|doctor|setup|compat|simctl|rpc|mcp|gpud|serve|viewer> [args]";
+const XSIM_USAGE: &str = "usage: xsim [--engine podman|docker] <version|doctor|setup|compat|simctl|rpc|mcp|gateway|gpud|serve|viewer> [args]";
 const DOCTOR_USAGE: &str = "usage: xsim doctor [--json] [--engine podman|docker]";
 
 const PINNED_FORKS_TOML: &str = include_str!("../../../pins/forks.toml");
@@ -88,6 +99,8 @@ struct DoctorReport {
     install_plan: EngineInstallPlan,
     state_fs_type: Option<String>,
     prepared_runtimes_count: usize,
+    /// Identifiers of the runtimes that `xsim setup --refresh-runtimes` would prepare again.
+    outdated_runtimes: Vec<String>,
     checks: Vec<DoctorCheck>,
     codecs: [String; 2],
 }
@@ -116,7 +129,7 @@ pub fn run_cli_with_stdin(
 pub struct CliInvocation<'a> {
     cmd: String,
     rest: Vec<String>,
-    env_vars: &'a BTreeMap<String, String>,
+    env_vars: Cow<'a, BTreeMap<String, String>>,
     engine: Option<ContainerEngine>,
 }
 
@@ -144,9 +157,16 @@ impl<'a> CliInvocation<'a> {
                 stderr: format!("{XSIM_USAGE}\n"),
             });
         };
+        let mut rest: Vec<String> = args.collect();
+        let mut env_vars = Cow::Borrowed(env_vars);
+        if cmd == "simctl" {
+            let changed = device_set::take_options(&mut rest, &env_vars);
+            let changed = changed.map_err(|msg| usage(format!("simctl error: {msg}")))?;
+            env_vars = changed.map_or(env_vars, Cow::Owned);
+        }
         Ok(Self {
             cmd,
-            rest: args.collect(),
+            rest,
             env_vars,
             engine,
         })
@@ -173,7 +193,7 @@ impl<'a> CliInvocation<'a> {
         dispatch_subcommand(
             &self.cmd,
             &self.rest,
-            self.env_vars,
+            &self.env_vars,
             self.engine,
             stdin_bytes,
         )
@@ -211,6 +231,9 @@ fn dispatch_subcommand(
         "mcp" => resolve_and_run_with_engine(rest, env_vars, explicit_override, |r, e, eng| {
             mcp::handle_mcp(r, e, eng, stdin_bytes)
         }),
+        "gateway" => {
+            resolve_and_run_with_engine(rest, env_vars, explicit_override, gateway::handle_gateway)
+        }
         "internal" => {
             resolve_and_run_with_engine(rest, env_vars, explicit_override, |r, e, eng| {
                 handle_internal(r, e, eng)
@@ -239,6 +262,7 @@ fn handle_top_level_help() -> CliOutcome {
          \x20 serve     Headless H.264/MJPEG streamer + WebSocket input\n\
          \x20 gpud      Host Metal-on-Vulkan bridge daemon\n\
          \x20 rpc/mcp   JSON-RPC and MCP stdio automation servers\n\
+         \x20 gateway   Lends this computer's simulators to T3 Code (Simlock protocol)\n\
          \x20 compat    iOS framework compatibility and audit tools\n\n\
          Options:\n\
          \x20 -h, --help      Show this help message\n\
@@ -336,14 +360,25 @@ pub fn try_run_streaming_stdio(
 }
 
 impl CliInvocation<'_> {
-    /// Serve RPC, MCP, or streaming `simctl` / `setup --pull` commands interactively, returning exit code when handled.
+    /// Serve RPC, MCP, or streaming `simctl` / `setup` commands interactively, returning exit code when handled.
     #[must_use]
     pub fn try_run_streaming_stdio(&self) -> Option<i32> {
-        if self.cmd == "setup" && self.rest.iter().any(|arg| arg == "--pull") {
+        let is_slow_setup = |arg: &String| arg == "--pull" || arg == "--refresh-runtimes";
+        if self.cmd == "setup" && self.rest.iter().any(is_slow_setup) {
             return Some(self.run_streaming_setup());
         }
         if self.cmd == "simctl" && simctl_command_streams_stdio(&self.rest) {
             return Some(self.run_streaming_simctl());
+        }
+        if self.cmd == "mcp"
+            && let [setup, args @ ..] = self.rest.as_slice()
+            && setup == "setup"
+        {
+            let stdin = io::stdin();
+            let mut answers = stdin.is_terminal().then(|| stdin.lock());
+            let answers = answers.as_mut().map(|input| input as &mut dyn BufRead);
+            let out = &mut io::stdout();
+            return Some(mcp_setup::run(args, &self.env_vars, answers, out));
         }
         if !matches!(self.cmd.as_str(), "rpc" | "mcp") {
             return None;
@@ -351,15 +386,15 @@ impl CliInvocation<'_> {
         let engine = match self.engine {
             Some(eng) => eng,
             None => {
-                resolve_active_engine(None, self.env_vars)
+                resolve_active_engine(None, &self.env_vars)
                     .ok()?
                     .active_engine
             }
         };
         let res = if self.cmd == "rpc" {
-            rpc::run_rpc_stdio_interactive(&self.rest, self.env_vars, engine)
+            rpc::run_rpc_stdio_interactive(&self.rest, &self.env_vars, engine)
         } else {
-            mcp::run_mcp_stdio_interactive(&self.rest, self.env_vars, engine)
+            mcp::run_mcp_stdio_interactive(&self.rest, &self.env_vars, engine)
         };
         Some(match res {
             Ok(code) => code,
@@ -377,7 +412,7 @@ impl CliInvocation<'_> {
         };
         let outcome = setup::handle_setup_with_progress(
             &self.rest,
-            self.env_vars,
+            &self.env_vars,
             self.engine,
             &oci_pin,
             &mut |line| {
@@ -411,7 +446,7 @@ impl CliInvocation<'_> {
         };
         let engine = match self.engine {
             Some(eng) => eng,
-            None => match resolve_active_engine(None, self.env_vars) {
+            None => match resolve_active_engine(None, &self.env_vars) {
                 Ok(cfg) => cfg.active_engine,
                 Err(msg) => {
                     drop(io::stderr().write_all(format!("config error: {msg}\n").as_bytes()));
@@ -419,7 +454,7 @@ impl CliInvocation<'_> {
                 }
             },
         };
-        let paths = match XsimPaths::from_env_map(self.env_vars) {
+        let paths = match XsimPaths::from_env_map(&self.env_vars) {
             Ok(p) => p,
             Err(err) => {
                 drop(io::stderr().write_all(format!("simctl path error: {err}\n").as_bytes()));
@@ -429,7 +464,7 @@ impl CliInvocation<'_> {
         let ctx = SimctlContext {
             paths,
             engine,
-            env_vars: self.env_vars.clone(),
+            env_vars: self.env_vars.clone().into_owned(),
             stdin_bytes: None,
         };
         let res = execute_simctl_streaming(&parsed, &ctx);
@@ -616,8 +651,9 @@ fn build_doctor_report(
     let probe = probe_host_engines_with_env(env_vars);
     let selection = resolve_engine(explicit_override, resolved_cfg.configured_engine, probe);
     let install_plan = install_plan_for_distro(detect_host_distro());
+    let host = HostCpu::detect().map_err(|_| "xsim doctor cannot read the host's address space")?;
     let (checks, prepared_runtimes_count) =
-        collect_doctor_checks(paths, engine, &pinned_oci_ref, probe, env_vars);
+        collect_doctor_checks(paths, engine, oci_pin, probe, host, env_vars);
     let ok = checks.iter().all(|c| c.ok);
     Ok(DoctorReport {
         ok,
@@ -645,6 +681,7 @@ fn build_doctor_report(
         install_plan,
         state_fs_type: probe_filesystem_type(&paths.state_dir),
         prepared_runtimes_count,
+        outdated_runtimes: outdated_runtimes(paths, oci_pin, env_vars),
         checks,
         codecs: [
             format!("{:?}", VideoCodec::AvccH264),
@@ -653,21 +690,80 @@ fn build_doctor_report(
     })
 }
 
+/// The runtimes to prepare again. An unreadable folder has none here: the `xsim_runtime` check reports it.
+fn outdated_runtimes(
+    paths: &XsimPaths,
+    oci_pin: &OciImagePin,
+    env_vars: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let image = xsim_simctl::session::active_image(env_vars, &oci_pin.pinned_ref());
+    let runtimes = discover_prepared_runtimes(&paths.runtimes_dir).unwrap_or_default();
+    let outdated = runtimes
+        .into_iter()
+        .filter(|rt| is_outdated_runtime(rt, &image));
+    outdated.map(|rt| rt.runtime_identifier).collect()
+}
+
 fn collect_doctor_checks(
     paths: &XsimPaths,
     engine: ContainerEngine,
-    pinned_oci_ref: &str,
+    oci_pin: &OciImagePin,
     probe: EngineProbe,
+    host: HostCpu,
     env_vars: &BTreeMap<String, String>,
 ) -> (Vec<DoctorCheck>, usize) {
     let engine_check = doctor_engine_check(engine, probe);
-    let image_check = doctor_image_check(engine, pinned_oci_ref, engine_check.ok, env_vars);
-    let (runtime_check, rt_count) = doctor_runtime_check(&paths.runtimes_dir);
+    let pinned_ref = oci_pin.pinned_ref();
+    let image_check = match check_image_platform(host.arch, &oci_pin.platform) {
+        Ok(()) => doctor_image_check(engine, &pinned_ref, engine_check.ok, env_vars),
+        // Pulling it would not help.
+        Err(problem) => host_problem_check("oci_runtime_image", &problem, false),
+    };
+    let (runtime_check, rt_count) = doctor_runtime_check(
+        &paths.runtimes_dir,
+        &xsim_simctl::session::active_image(env_vars, &pinned_ref),
+    );
     let fuse_check = doctor_fuse_check(env_vars);
-    (
-        vec![engine_check, image_check, runtime_check, fuse_check],
-        rt_count,
-    )
+    let mut checks = vec![engine_check, image_check, runtime_check, fuse_check];
+    checks.extend(file_watches::check());
+    if host.arch == AbiHostArch::Aarch64 {
+        checks.push(doctor_x86_64_guest_check(host, &paths.runtimes_dir));
+    }
+    (checks, rt_count)
+}
+
+fn host_problem_check(id: &'static str, problem: &HostProblem, ok: bool) -> DoctorCheck {
+    DoctorCheck {
+        id,
+        ok,
+        status: if ok { "warn" } else { "fail" },
+        summary: problem.to_string(),
+        remediation: Some(problem.remediation().to_owned()),
+    }
+}
+
+/// Whether an ARM64 host can run `x86_64` simulators. When it cannot, that is a failure only if one is prepared.
+fn doctor_x86_64_guest_check(host: HostCpu, runtimes_dir: &Path) -> DoctorCheck {
+    match host.check_guest(AbiGuestArch::X86_64) {
+        Ok(()) => DoctorCheck {
+            id: "x86_64_simulators",
+            ok: true,
+            status: "ok",
+            summary: format!(
+                "the kernel has what translating x86_64 simulators needs ({}-byte pages, {}-bit addresses)",
+                host.page_bytes, host.address_bits
+            ),
+            remediation: None,
+        },
+        Err(problem) => {
+            let prepared = discover_prepared_runtimes(runtimes_dir).is_ok_and(|runtimes| {
+                runtimes
+                    .iter()
+                    .any(|rt| rt.manifest.simulator_arch == AbiGuestArch::X86_64)
+            });
+            host_problem_check("x86_64_simulators", &problem, !prepared)
+        }
+    }
 }
 
 fn doctor_engine_check(engine: ContainerEngine, probe: EngineProbe) -> DoctorCheck {
@@ -752,7 +848,7 @@ fn doctor_image_check(
     }
 }
 
-fn doctor_runtime_check(runtimes_dir: &Path) -> (DoctorCheck, usize) {
+fn doctor_runtime_check(runtimes_dir: &Path, image: &str) -> (DoctorCheck, usize) {
     match discover_prepared_runtimes(runtimes_dir) {
         Ok(runtimes) if !runtimes.is_empty() => {
             let versions: Vec<&str> = runtimes
@@ -760,17 +856,23 @@ fn doctor_runtime_check(runtimes_dir: &Path) -> (DoctorCheck, usize) {
                 .map(|rt| rt.manifest.runtime_version.as_str())
                 .collect();
             let count = runtimes.len();
+            let outdated = runtimes.iter().any(|rt| rt.manifest.image != image);
+            let cache_hint = runtimes
+                .iter()
+                .find_map(|rt| xsim_runtime::shared_cache_hint(&rt.prepared_dir, &rt.manifest));
             (
                 DoctorCheck {
                     id: "xsim_runtime",
                     ok: true,
-                    status: "ok",
+                    status: if cache_hint.is_some() { "warn" } else { "ok" },
                     summary: format!(
                         "{count} prepared runtime(s) in {} ({})",
                         runtimes_dir.display(),
                         versions.join(", ")
                     ),
-                    remediation: None,
+                    remediation: cache_hint
+                        .or_else(|| outdated.then_some(setup::OUTDATED_RUNTIME_HINT))
+                        .map(str::to_owned),
                 },
                 count,
             )
@@ -838,7 +940,11 @@ fn format_doctor_text(report: &DoctorReport) -> String {
         report.container_engine, report.runtimes_dir, report.state_dir
     )];
     for check in &report.checks {
-        let badge = if check.ok { "OK" } else { "FAIL" };
+        let badge = match (check.ok, check.status) {
+            (true, "warn") => "WARN",
+            (true, _) => "OK",
+            (false, _) => "FAIL",
+        };
         lines.push(format!("[{badge}] {}: {}", check.id, check.summary));
         if let Some(fix) = &check.remediation {
             lines.push(format!("  fix: {fix}"));
@@ -1282,7 +1388,9 @@ fn json_ok<T: Serialize>(value: &T) -> CliOutcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        BTreeMap, ContainerEngine, SimctlContext, XsimPaths, extract_engine_flag, run_cli,
+        AbiHostArch, BTreeMap, ContainerEngine, DoctorCheck, EngineProbe, HostCpu, OciImagePin,
+        PINNED_OCI_TOML, SimctlContext, XsimPaths, collect_doctor_checks, extract_engine_flag,
+        run_cli,
     };
 
     pub(crate) fn stream_context() -> SimctlContext {
@@ -1296,6 +1404,115 @@ mod tests {
             env_vars: BTreeMap::new(),
             stdin_bytes: None,
         }
+    }
+
+    fn doctor_checks_on(
+        host: HostCpu,
+        platform: &str,
+        runtimes_dir: &std::path::Path,
+    ) -> Result<Vec<DoctorCheck>, String> {
+        let mut pin = OciImagePin::parse_toml(PINNED_OCI_TOML).map_err(|e| e.to_string())?;
+        platform.clone_into(&mut pin.platform);
+        let mut paths = stream_context().paths;
+        runtimes_dir.clone_into(&mut paths.runtimes_dir);
+        let probe = EngineProbe {
+            podman_available: false,
+            docker_daemon_reachable: false,
+        };
+        let engine = ContainerEngine::Podman;
+        Ok(collect_doctor_checks(&paths, engine, &pin, probe, host, &BTreeMap::new()).0)
+    }
+
+    fn check<'a>(checks: &'a [DoctorCheck], id: &str) -> Result<&'a DoctorCheck, String> {
+        checks
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| format!("no {id} check"))
+    }
+
+    const ARM64_HOST: HostCpu = HostCpu {
+        arch: AbiHostArch::Aarch64,
+        page_bytes: 4096,
+        address_bits: 48,
+    };
+
+    #[test]
+    fn doctor_checks_of_an_x86_64_host_do_not_mention_translation() -> Result<(), String> {
+        let host = HostCpu {
+            arch: AbiHostArch::X86_64,
+            page_bytes: 4096,
+            address_bits: 47,
+        };
+        let checks = doctor_checks_on(
+            host,
+            "linux/amd64",
+            std::path::Path::new("/tmp/unused-runtimes"),
+        )?;
+        let ids: Vec<_> = checks.iter().map(|c| c.id).collect();
+        assert_eq!(
+            ids,
+            [
+                "container_engine",
+                "oci_runtime_image",
+                "xsim_runtime",
+                "dev_fuse",
+                "file_watches"
+            ]
+        );
+        let image = check(&checks, "oci_runtime_image")?;
+        assert!(image.summary.contains("without podman"), "{image:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_names_the_missing_arm64_image_instead_of_suggesting_a_pull() -> Result<(), String> {
+        let none = std::path::Path::new("/tmp/unused-runtimes");
+        let checks = doctor_checks_on(ARM64_HOST, "linux/amd64", none)?;
+        let image = check(&checks, "oci_runtime_image")?;
+        assert!(!image.ok);
+        assert!(
+            image.summary.contains("linux/amd64 only") && image.summary.contains("linux/arm64")
+        );
+        assert!(
+            image
+                .remediation
+                .as_ref()
+                .is_some_and(|r| !r.contains("--pull"))
+        );
+
+        let own = doctor_checks_on(ARM64_HOST, "linux/arm64", none)?;
+        let image = check(&own, "oci_runtime_image")?;
+        assert!(image.summary.contains("without podman"), "{image:?}");
+        assert!(check(&own, "x86_64_simulators")?.ok);
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_fails_on_large_pages_only_with_an_x86_64_runtime() -> Result<(), String> {
+        let host = HostCpu {
+            page_bytes: 16_384,
+            ..ARM64_HOST
+        };
+        let root =
+            std::path::PathBuf::from(format!("/tmp/xsim-doctor-arch-{}", std::process::id()));
+        let runtime = root.join("ios/26.5");
+        let guest_status = |has_runtime: bool| -> Result<&'static str, String> {
+            let checks = doctor_checks_on(host, "linux/arm64", &root)?;
+            assert_eq!(check(&checks, "xsim_runtime")?.ok, has_runtime);
+            let guest = check(&checks, "x86_64_simulators")?;
+            assert_eq!(guest.ok, guest.status == "warn");
+            assert!(guest.summary.contains("16384-byte pages"));
+            Ok(guest.status)
+        };
+        assert_eq!(guest_status(false)?, "warn");
+        seed_prepared_runtime(&runtime, Some("arm64"))?;
+        assert_eq!(guest_status(true)?, "warn");
+        seed_prepared_runtime(&runtime, Some("x86_64"))?;
+        assert_eq!(guest_status(true)?, "fail");
+        // Older manifests do not name the architecture, and all of them are x86_64.
+        seed_prepared_runtime(&runtime, None)?;
+        assert_eq!(guest_status(true)?, "fail");
+        std::fs::remove_dir_all(&root).map_err(|e| e.to_string())
     }
 
     #[test]
@@ -1365,40 +1582,57 @@ mod tests {
         Ok(())
     }
 
+    fn seed_prepared_runtime(dir: &std::path::Path, arch: Option<&str>) -> Result<(), String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let mut manifest = serde_json::json!({
+            "schema": "xsim-prepared-runtime-v1",
+            "engine": "podman",
+            "image": "ghcr.io/stackflip/xsim-runtime:v1-dev",
+            "runtime_root": dir.join("rt"),
+            "runtime_version": "26.5",
+            "runtime_build": "23F77",
+            "coresim": { "coresim_root": dir.join("cs"), "device_type_name": "iPhone 17e" },
+            "catalog": { "catalog_sha256": "c", "entitlements_sha256": "e" },
+            "overlay": { "overlay_dir": dir.join("ovl") }
+        });
+        if let (Some(arch), Some(fields)) = (arch, manifest.as_object_mut()) {
+            fields.insert("simulator_arch".to_owned(), arch.into());
+        }
+        std::fs::write(dir.join("prepared-manifest.json"), manifest.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    fn record_shared_cache(
+        dir: &std::path::Path,
+        checked: &serde_json::Value,
+    ) -> Result<(), String> {
+        let receipt = dir.join("prepared-manifest.json");
+        let text = std::fs::read_to_string(&receipt).map_err(|e| e.to_string())?;
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        manifest["dyld_cache"] = serde_json::json!({
+            "path": dir.join("dyld-cache"),
+            "verified_against_runtime": { "checked": checked }
+        });
+        std::fs::write(receipt, manifest.to_string()).map_err(|e| e.to_string())
+    }
+
     fn setup_mock_doctor_env(root: &std::path::Path) -> Result<BTreeMap<String, String>, String> {
         let bin_dir = root.join("bin");
         let rt_dir = root.join("runtimes/ios/26.5");
         let state_dir = root.join("state");
         let fuse_file = root.join("dev-fuse");
         std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(&rt_dir).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
         std::fs::write(&fuse_file, b"").map_err(|e| e.to_string())?;
-        let manifest = serde_json::json!({
-            "schema": "xsim-prepared-runtime-v1",
-            "engine": "podman",
-            "image": "ghcr.io/stackflip/xsim-runtime:v1-dev",
-            "runtime_root": root.join("rt"),
-            "runtime_version": "26.5",
-            "runtime_build": "23F77",
-            "coresim": { "coresim_root": root.join("cs"), "device_type_name": "iPhone 17e" },
-            "catalog": { "catalog_sha256": "c", "entitlements_sha256": "e" },
-            "overlay": { "overlay_dir": root.join("ovl") }
-        });
-        std::fs::write(rt_dir.join("prepared-manifest.json"), manifest.to_string())
-            .map_err(|e| e.to_string())?;
+        seed_prepared_runtime(&rt_dir, None)?;
         let podman = bin_dir.join("podman");
         std::fs::write(
             &podman,
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"exists\" ]; then exit 0; fi\nexit 1\n",
         )
         .map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| e.to_string())?;
-        }
+        crate::test_support::make_executable(&podman).map_err(|e| e.to_string())?;
         let mut env = BTreeMap::new();
         env.insert("PATH".to_owned(), bin_dir.display().to_string());
         env.insert(
@@ -1429,6 +1663,14 @@ mod tests {
         let root = std::path::PathBuf::from(format!("/tmp/xsim-cli-doctor-{nanos}"));
         let mut env = setup_mock_doctor_env(&root)?;
 
+        let uncached = run_cli(&["doctor".to_owned()], &env);
+        assert_eq!(uncached.exit_code, 0, "{}", uncached.stderr);
+        assert!(uncached.stdout.contains("xsim doctor: READY"));
+        assert!(uncached.stdout.contains("[WARN] xsim_runtime"));
+        assert!(uncached.stdout.contains("simctl runtime add"));
+        assert!(!uncached.stdout.contains("--refresh-runtimes"));
+        record_shared_cache(&root.join("runtimes/ios/26.5"), &serde_json::json!({}))?;
+
         let ready_text = run_cli(&["doctor".to_owned()], &env);
         assert_eq!(ready_text.exit_code, 0, "{}", ready_text.stderr);
         assert!(ready_text.stdout.contains("xsim doctor: READY"));
@@ -1440,6 +1682,43 @@ mod tests {
             serde_json::from_str(&ready_json.stdout).map_err(|e| e.to_string())?;
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["prepared_runtimes_count"], 1);
+        assert_eq!(
+            parsed["outdated_runtimes"],
+            serde_json::json!(["com.apple.CoreSimulator.SimRuntime.iOS-26-5"])
+        );
+        // The runtime was prepared for another image than the one that would boot.
+        assert!(ready_text.stdout.contains("--refresh-runtimes"));
+        let own = "ghcr.io/stackflip/xsim-runtime:v1-dev".to_owned();
+        env.insert("XSIM_OCI_IMAGE".to_owned(), own);
+        let current = run_cli(&["doctor".to_owned()], &env);
+        assert!(!current.stdout.contains("--refresh-runtimes"));
+        let current_json = run_cli(&["doctor".to_owned(), "--json".to_owned()], &env);
+        let current_json: serde_json::Value =
+            serde_json::from_str(&current_json.stdout).map_err(|e| e.to_string())?;
+        assert_eq!(current_json["outdated_runtimes"], serde_json::json!([]));
+        let args = ["setup", "--refresh-runtimes", "--json"].map(str::to_owned);
+        let nothing = run_cli(&args, &env);
+        assert_eq!(nothing.exit_code, 0, "{}", nothing.stderr);
+        assert!(nothing.stderr.contains("already prepared"));
+        let pull = ["setup", "--pull"].map(str::to_owned);
+        assert!(!run_cli(&pull, &env).stderr.contains("--refresh-runtimes"));
+        let report: serde_json::Value =
+            serde_json::from_str(&nothing.stdout).map_err(|e| e.to_string())?;
+        let runtime = root.join("runtimes/ios/26.5");
+        std::fs::create_dir(runtime.join("rt")).map_err(|e| e.to_string())?;
+        let elsewhere = serde_json::json!({ "/": { "inode": 0, "mtime": 0 } });
+        record_shared_cache(&runtime, &elsewhere)?;
+        let copied = run_cli(&["doctor".to_owned()], &env);
+        assert_eq!(copied.exit_code, 0, "{}", copied.stderr);
+        assert!(copied.stdout.contains("[WARN] xsim_runtime"));
+        assert!(copied.stdout.contains("moved or copied"));
+        assert_eq!(report["refreshed_runtimes"], serde_json::json!([]));
+        env.insert("XSIM_OCI_IMAGE".to_owned(), "another".to_owned());
+        assert!(run_cli(&pull, &env).stderr.contains("--refresh-runtimes"));
+        let failed = run_cli(&args, &env);
+        assert_eq!(failed.exit_code, 1);
+        assert_eq!(failed.stdout, "");
+        assert!(failed.stderr.contains("iOS-26-5"), "{}", failed.stderr);
 
         env.insert(
             "XSIM_RUNTIMES_DIR".to_owned(),

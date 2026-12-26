@@ -11,12 +11,14 @@
 #import <dlfcn.h>
 #import <errno.h>
 #import <limits.h>
+#import <mach-o/dyld.h>
 #import <mach/mach.h>
 #import <math.h>
 #import <notify.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <signal.h>
+#import <spawn.h>
 #import <stdint.h>
 #import <stdio.h>
 #import <stdlib.h>
@@ -153,6 +155,20 @@ static int64_t install_wait_secs(void) {
     return v;
 }
 
+static int cmd_terminate(const char *bundle_id);
+static int query_fbs_pid(id sysSvc, NSString *bid);
+
+// iOS ends the old version of an app when a new one is installed. That is the work of the install coordinator, and
+// cmd_install() uses the installer below it. Without this, the next launch shows the old version again.
+static void end_old_version(NSString *bid) {
+    load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices");
+    Class sysCls = objc_getClass("FBSSystemService");
+    id sysSvc = sysCls ? ((id(*)(Class, SEL))objc_msgSend)(sysCls, sel_registerName("sharedService")) : nil;
+    if (query_fbs_pid(sysSvc, bid) > 0) {
+        (void)cmd_terminate([bid UTF8String]);
+    }
+}
+
 static int cmd_install(const char *app_path, const char *bundle_id, BOOL allow_register_fallback) {
     if (!load_fw("/System/Library/Frameworks/CoreServices.framework/CoreServices")) {
         return 2;
@@ -216,6 +232,7 @@ static int cmd_install(const char *app_path, const char *bundle_id, BOOL allow_r
     }
 
     if (ok) {
+        end_old_version(bid);
         for (int i = 0; i < 20; ++i) {
             if (check_proxy_installed(bid)) {
                 return 0;
@@ -305,6 +322,25 @@ static int query_fbs_pid(id sysSvc, NSString *bid) {
     return ((int(*)(id, SEL, id))objc_msgSend)(sysSvc, pidSel, bid);
 }
 
+// The first start of a large app on a slow machine takes far longer than FrontBoard needs otherwise. Giving up early
+// and asking again only adds work, so the first request may use this whole budget. It leaves time for the remaining
+// requests before the 120-second launcher watchdog.
+static const int64_t APP_START_SECS = 75;
+static dispatch_time_t open_deadline = 0;
+
+static void begin_open(void) {
+    open_deadline = dispatch_time(DISPATCH_TIME_NOW, APP_START_SECS * (int64_t)NSEC_PER_SEC);
+}
+
+static BOOL open_timed_out(void) {
+    return dispatch_time(DISPATCH_TIME_NOW, 0) >= open_deadline;
+}
+
+static BOOL wait_for_open(dispatch_semaphore_t sem) {
+    dispatch_time_t minimum = dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC);
+    return dispatch_semaphore_wait(sem, MAX(minimum, open_deadline)) == 0;
+}
+
 static int cmd_container(const char *bundle_id, const char *kind) {
     if (!load_fw("/System/Library/Frameworks/CoreServices.framework/CoreServices")) {
         return 2;
@@ -351,12 +387,23 @@ static int cmd_container(const char *bundle_id, const char *kind) {
     return 0;
 }
 
-static int cmd_terminate(const char *bundle_id);
-
 static BOOL is_fbs_not_found(NSError *error) {
     const int maxErrorDepth = 8;
     for (int depth = 0; error && depth < maxErrorDepth; ++depth) {
         if ([error.domain isEqualToString:@"FBSOpenApplicationErrorDomain"] && error.code == 4) {
+            return YES;
+        }
+        error = error.userInfo[NSUnderlyingErrorKey];
+    }
+    return NO;
+}
+
+// FrontBoard can report a running app as exited when it recorded the process just before the exec that turned it into
+// the app. Every later request to that process fails the same way, so only a new process helps.
+static BOOL is_reported_exited(NSError *error) {
+    const int maxErrorDepth = 8;
+    for (int depth = 0; error && depth < maxErrorDepth; ++depth) {
+        if ([error.domain isEqualToString:@"FBSOpenApplicationServiceErrorDomain"] && error.code == 3) {
             return YES;
         }
         error = error.userInfo[NSUnderlyingErrorKey];
@@ -375,7 +422,7 @@ static NSString *fbs_string_const(const char *sym, NSString *fallback) {
     return fallback;
 }
 
-static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg_start) {
+static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg_start, BOOL wait_for_debugger) {
     if (!load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices")) {
         return 2;
     }
@@ -384,10 +431,12 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
     Class sysCls = objc_getClass("FBSSystemService");
     id sysSvc = sysCls ? ((id(*)(Class, SEL))objc_msgSend)(sysCls, sel_registerName("sharedService")) : nil;
 
+    begin_open();
+
     NSMutableDictionary<NSString *, NSString *> *childEnv = collect_simctl_child_env();
     NSMutableDictionary *openOptsDict = nil;
     id openOpts = nil;
-    if (argc > arg_start || [childEnv count] > 0) {
+    if (argc > arg_start || [childEnv count] > 0 || wait_for_debugger) {
         openOptsDict = [NSMutableDictionary dictionary];
         NSMutableDictionary *debugDict = [NSMutableDictionary dictionary];
         if (argc > arg_start) {
@@ -399,6 +448,9 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
         }
         if ([childEnv count] > 0) {
             debugDict[fbs_string_const("FBSDebugOptionKeyEnvironment", @"__Environment")] = childEnv;
+        }
+        if (wait_for_debugger) {
+            debugDict[fbs_string_const("FBSDebugOptionKeyWaitForDebugger", @"__WaitForDebugger")] = (__bridge id)kCFBooleanTrue;
         }
         openOptsDict[fbs_string_const("FBSOpenApplicationOptionKeyDebuggingOptions", @"__DebugOptions")] = debugDict;
         Class optsCls = objc_getClass("FBSOpenApplicationOptions");
@@ -425,7 +477,7 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
                     dispatch_semaphore_signal(sem);
                 };
                 ((void(*)(id, SEL, id, id, id))objc_msgSend)(svc, openSel, bid, openOpts, cb);
-                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+                (void)wait_for_open(sem);
                 if (done && !openErr) {
                     int pid = query_fbs_pid(sysSvc, bid);
                     if (pid <= 0 && handleOut && [handleOut respondsToSelector:sel_registerName("pid")]) {
@@ -441,7 +493,7 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
                 fprintf(stderr, "FBSOpenApplicationService err=%s\n",
                         openErr ? [[openErr description] UTF8String] : "timeout");
                 if (attempt + 1 < maxAttempts) {
-                    if (query_fbs_pid(sysSvc, bid) > 0) {
+                    if (is_reported_exited(openErr) && query_fbs_pid(sysSvc, bid) > 0) {
                         fprintf(stderr, "relaunch: terminating existing %s before retry\n", bundle_id);
                         (void)cmd_terminate(bundle_id);
                         usleep(300000);
@@ -474,8 +526,8 @@ static int cmd_open(const char *bundle_id, int argc, const char *argv[], int arg
                 dispatch_semaphore_signal(sem2);
             };
             ((void(*)(id, SEL, id, id, id))objc_msgSend)(sysSvc, openSys, bid, openOptsDict, cb2);
-            long w = dispatch_semaphore_wait(sem2, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
-            if (w == 0 && !sysErr) {
+            BOOL answered = wait_for_open(sem2);
+            if (answered && !sysErr) {
                 int pid = query_fbs_pid(sysSvc, bid);
                 printf("pid=%d\n", pid > 0 ? pid : 0);
                 return 0;
@@ -517,14 +569,17 @@ static int cmd_terminate(const char *bundle_id) {
     return 1;
 }
 
-typedef enum { OpenFailed, OpenRetry, OpenSucceeded } OpenResult;
+typedef enum { OpenFailed, OpenRetry, OpenExited, OpenSucceeded } OpenResult;
 
 static OpenResult url_failure(NSError *error) {
+    if (is_reported_exited(error)) {
+        return OpenExited;
+    }
     // LaunchServices can wrap a FrontBoard failure in an underlying error.
     const int maxErrorDepth = 8;
     for (int depth = 0; error && depth < maxErrorDepth; ++depth) {
         if ([error.domain isEqualToString:@"FBSOpenApplicationServiceErrorDomain"] &&
-            (error.code == 3 || error.code == 4 || error.code == 5)) {
+            (error.code == 4 || error.code == 5)) {
             return OpenRetry;
         }
         if ([error.domain isEqualToString:NSPOSIXErrorDomain] &&
@@ -571,7 +626,7 @@ static OpenResult open_workspace_configured(id ws, NSURL *url) {
         dispatch_semaphore_signal(sem);
     };
     ((void(*)(id, SEL, id, id, id))objc_msgSend)(ws, sel, url, cfg, cb);
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC)) != 0) {
+    if (!wait_for_open(sem)) {
         fprintf(stderr, "openURL:configuration:completionHandler: timed out\n");
         return OpenRetry;
     }
@@ -587,11 +642,11 @@ static OpenResult open_url_via_workspace(NSURL *url, BOOL settings) {
     }
     const char *sensitive = "openSensitiveURL:withOptions:error:";
     OpenResult first = settings ? open_workspace_options(ws, url, sensitive) : open_workspace_configured(ws, url);
-    if (first == OpenSucceeded) {
+    if (first == OpenSucceeded || first == OpenExited || open_timed_out()) {
         return first;
     }
     OpenResult second = settings ? open_workspace_configured(ws, url) : open_workspace_options(ws, url, sensitive);
-    if (second == OpenSucceeded) {
+    if (second == OpenSucceeded || second == OpenExited || open_timed_out()) {
         return second;
     }
     OpenResult failure = first == OpenRetry ? first : second;
@@ -632,12 +687,15 @@ static OpenResult open_url_with_frontboard(NSURL *url, NSString *bundleId) {
             dispatch_semaphore_signal(sem);
         };
         ((void(*)(id, SEL, id, id, id))objc_msgSend)(svc, openSel, bundleId, openOpts, cb);
-        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0) {
+        if (wait_for_open(sem)) {
             if (!openErr) {
                 return OpenSucceeded;
             }
             fprintf(stderr, "FBS openURL %s: %s\n", bundleId.UTF8String, openErr.description.UTF8String);
             failure = url_failure(openErr);
+            if (failure == OpenExited) {
+                return failure;
+            }
         } else {
             fprintf(stderr, "FBS openURL %s timed out\n", bundleId.UTF8String);
             failure = OpenRetry;
@@ -655,7 +713,7 @@ static OpenResult open_url_with_frontboard(NSURL *url, NSString *bundleId) {
             dispatch_semaphore_signal(sem);
         };
         ((void(*)(id, SEL, id, id, id))objc_msgSend)(sysSvc, openSys, bundleId, optsDict, cb);
-        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0) {
+        if (wait_for_open(sem)) {
             if (!sysErr) {
                 return OpenSucceeded;
             }
@@ -763,6 +821,7 @@ static int cmd_openurl(const char *raw_url) {
     if (!load_fw("/System/Library/Frameworks/CoreServices.framework/CoreServices")) {
         return 2;
     }
+    begin_open();
     if (!settings && !web) {
         return open_url_via_workspace(url, NO) == OpenSucceeded ? 0 : 1;
     }
@@ -777,14 +836,23 @@ static int cmd_openurl(const char *raw_url) {
         if (workspace == OpenSucceeded) {
             return 0;
         }
-        OpenResult frontBoard = hasFrontBoard ? open_url_with_frontboard(primaryUrl, bundleId) : OpenFailed;
+        BOOL exited = workspace == OpenExited;
+        OpenResult frontBoard = hasFrontBoard && !exited && !open_timed_out()
+            ? open_url_with_frontboard(primaryUrl, bundleId)
+            : OpenFailed;
         if (frontBoard == OpenSucceeded) {
             return 0;
         }
+        exited = exited || frontBoard == OpenExited;
+        if (!exited && open_timed_out()) {
+            // Leave the app running: the caller retries, and an app that is up by then takes the URL at once.
+            fprintf(stderr, "openurl: %s timed out\n", bundleId.UTF8String);
+            return 1;
+        }
         int runningPid = query_fbs_pid(sysSvc, bundleId);
-        BOOL shouldRetryPrimary = (workspace == OpenRetry || frontBoard == OpenRetry || ((settings || web) && runningPid > 0));
+        BOOL shouldRetryPrimary = (exited || workspace == OpenRetry || frontBoard == OpenRetry || ((settings || web) && runningPid > 0));
         if (attempt < maxAttempts && shouldRetryPrimary) {
-            if (runningPid > 0) {
+            if (exited && runningPid > 0) {
                 fprintf(stderr, "openurl: terminating running %s (pid=%d) before retry\n",
                         bundleId.UTF8String, runningPid);
                 if (cmd_terminate(bundleId.UTF8String) != 0) {
@@ -1032,7 +1100,8 @@ static int cmd_ui_content_size(const char *arg_or_null) {
         return 2;
     }
     CFStringRef cur = copyFn();
-    int curIdx = content_size_index_of_category(cur);
+    // Nothing is stored until somebody chooses a size, and iOS uses its standard size until then.
+    int curIdx = content_size_index_of_category(cur ? cur : CFSTR("UICTContentSizeCategoryL"));
     if (!arg_or_null || strcmp(arg_or_null, "get") == 0) {
         printf("%s\n", curIdx >= 0 ? kContentSizes[curIdx].token : "unknown");
         fflush(stdout);
@@ -1217,7 +1286,8 @@ static int cmd_ui_memory_warning(void) {
         return 1;
     }
     // libdispatch watches this simulator file for EVFILT_VNODE / NOTE_ATTRIB.
-    if (chmod(path, 0644) != 0 || utimes(path, NULL) != 0) {
+    // One change is one warning.
+    if (utimes(path, NULL) != 0) {
         perror("ui-memory-warning: updating file attributes");
         return 1;
     }
@@ -1831,6 +1901,151 @@ static int cmd_location(const char *mode, int argc, const char *argv[], int star
     return 0;
 }
 
+enum { PUSH_WAIT_SECS = 60, PUSH_ANSWER_SECS = 5, PUSH_WORK_SECS = 30 };
+
+/// Whether the other side of an XPC connection is not running yet.
+static BOOL is_missing_service(NSError *error) {
+    return [error.domain isEqualToString:NSCocoaErrorDomain] && error.code == 4099;
+}
+
+static BOOL is_silent_push(NSDictionary *payload) {
+    id aps = payload[@"aps"];
+    id value = [aps isKindOfClass:[NSDictionary class]] ? aps[@"content-available"] : nil;
+    return [value respondsToSelector:sel_registerName("intValue")] && [value intValue] == 1;
+}
+
+/// Whether an app asks for silent pushes while it is not in front.
+static BOOL wakes_for_push(NSString *bid) {
+    load_fw("/System/Library/Frameworks/CoreServices.framework/CoreServices");
+    Class proxyCls = objc_getClass("LSApplicationProxy");
+    SEL bundleSel = sel_registerName("bundleURL");
+    id proxy = ((id(*)(Class, SEL, id))objc_msgSend)(
+        proxyCls, sel_registerName("applicationProxyForIdentifier:"), bid);
+    NSURL *bundle = [proxy respondsToSelector:bundleSel] ? ((id(*)(id, SEL))objc_msgSend)(proxy, bundleSel) : nil;
+    NSDictionary *info = bundle
+        ? [NSDictionary dictionaryWithContentsOfURL:[bundle URLByAppendingPathComponent:@"Info.plist"]]
+        : nil;
+    id modes = info[@"UIBackgroundModes"];
+    return [modes isKindOfClass:[NSArray class]] && [modes containsObject:@"remote-notification"];
+}
+
+static BOOL is_in_front(NSString *bid) {
+    NSString *front = (__bridge_transfer NSString *)copy_frontmost_via_display_layout();
+    return [front isEqualToString:bid];
+}
+
+/// Keep an app from being paused, as iOS does for its background refresh. iOS ends this after 30 seconds.
+static id keep_awake(int pid) {
+    if (pid <= 0 || !load_fw("/System/Library/PrivateFrameworks/RunningBoardServices.framework/RunningBoardServices")) {
+        return nil;
+    }
+    id target = ((id(*)(Class, SEL, int))objc_msgSend)(
+        objc_getClass("RBSTarget"), sel_registerName("targetWithPid:"), pid);
+    id limit = ((id(*)(Class, SEL, id, id))objc_msgSend)(
+        objc_getClass("RBSDomainAttribute"), sel_registerName("attributeWithDomain:name:"), @"com.apple.dasd",
+        @"BGAppRefreshTask");
+    if (!target || !limit) {
+        return nil;
+    }
+    id assertion = ((id(*)(id, SEL, id, id, id))objc_msgSend)(
+        [objc_getClass("RBSAssertion") alloc], sel_registerName("initWithExplanation:target:attributes:"),
+        @"xsim simctl push", target, @[limit]);
+    NSError *error = nil;
+    if (!((BOOL(*)(id, SEL, NSError **))objc_msgSend)(assertion, sel_registerName("acquireWithError:"), &error)) {
+        fprintf(stderr, "push: the app may be paused before it is done: %s\n", error.description.UTF8String);
+        return nil;
+    }
+    return assertion;
+}
+
+/// Hand a payload with `content-available` to the app itself, and wait until it is done with it. The notification
+/// center only shows alerts, sounds and badges. SpringBoard starts the app in the background if necessary, and iOS
+/// then calls its delegate. Report the result of the first part on standard output: "0" is success.
+static int cmd_push_wake(const char *bid_cstr, const char *json) {
+    setsid(); // The session of `simctl push` ends before this process.
+    NSString *bid = [NSString stringWithUTF8String:bid_cstr];
+    NSData *raw = [NSData dataWithBytes:json length:strlen(json)];
+    id payload = [NSJSONSerialization JSONObjectWithData:raw options:0 error:NULL];
+    if (!payload || !load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices")
+        || !load_fw("/System/Library/PrivateFrameworks/UIKitServices.framework/UIKitServices")) {
+        return 2;
+    }
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    void (^answered)(id) = ^(id response) {
+        (void)response;
+        dispatch_semaphore_signal(finished);
+    };
+    id action = ((id(*)(id, SEL, id, id))objc_msgSend)(
+        [objc_getClass("UISHandleRemoteNotificationAction") alloc],
+        sel_registerName("initWithRemoteNotificationPayload:withHandler:"), payload, answered);
+    id service = ((id(*)(Class, SEL))objc_msgSend)(
+        objc_getClass("FBSOpenApplicationService"), sel_registerName("serviceWithDefaultShellEndpoint"));
+    if (!action || !service) {
+        fprintf(stderr, "push: iOS offers no way to wake an app\n");
+        return 2;
+    }
+    NSDictionary *options = @{
+        fbs_string_const("FBSOpenApplicationOptionKeyActivateSuspended", @"__ActivateSuspended"):
+            (__bridge id)kCFBooleanTrue,
+        fbs_string_const("FBSOpenApplicationOptionKeyActions", @"__Actions"): @[action],
+    };
+    id open = ((id(*)(Class, SEL, id))objc_msgSend)(
+        objc_getClass("FBSOpenApplicationOptions"), sel_registerName("optionsWithDictionary:"), options);
+    dispatch_semaphore_t opened = dispatch_semaphore_create(0);
+    __block NSError *failure = nil;
+    void (^done)(id, NSError *) = ^(id handle, NSError *error) {
+        (void)handle;
+        failure = error;
+        dispatch_semaphore_signal(opened);
+    };
+    begin_open();
+    ((void(*)(id, SEL, id, id, id))objc_msgSend)(
+        service, sel_registerName("openApplication:withOptions:completion:"), bid, open, done);
+    if (!wait_for_open(opened) || failure) {
+        fprintf(stderr, "push: waking %s failed: %s\n", bid_cstr,
+                failure ? failure.description.UTF8String : "timeout");
+        return 1;
+    }
+    id system = ((id(*)(Class, SEL))objc_msgSend)(
+        objc_getClass("FBSSystemService"), sel_registerName("sharedService"));
+    id assertion = keep_awake(query_fbs_pid(system, bid));
+    putchar('0');
+    fflush(stdout);
+    (void)dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, PUSH_WORK_SECS * NSEC_PER_SEC));
+    if (assertion) {
+        ((void(*)(id, SEL))objc_msgSend)(assertion, sel_registerName("invalidate"));
+    }
+    return 0;
+}
+
+/// Deliver a silent push. The app may work on it for up to 30 seconds, so a second process stays with it.
+static int deliver_silent_push(NSString *bid, NSData *json) {
+    if (!is_in_front(bid) && !wakes_for_push(bid)) {
+        fprintf(stderr, "push: %s has no background mode `remote-notification`\n", bid.UTF8String);
+        return 0;
+    }
+    NSString *text = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    char path[PATH_MAX];
+    uint32_t size = sizeof(path);
+    int ends[2];
+    if (!text || _NSGetExecutablePath(path, &size) != 0 || pipe(ends) != 0) {
+        return 1;
+    }
+    const char *args[] = {path, "push-wake", bid.UTF8String, text.UTF8String, NULL};
+    posix_spawn_file_actions_t files;
+    posix_spawn_file_actions_init(&files);
+    posix_spawn_file_actions_adddup2(&files, ends[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&files, ends[0]);
+    pid_t child = 0;
+    int error = posix_spawn(&child, path, &files, NULL, (char *const *)args, environ);
+    posix_spawn_file_actions_destroy(&files);
+    close(ends[1]);
+    char answer = 0;
+    BOOL delivered = error == 0 && read(ends[0], &answer, 1) == 1 && answer == '0';
+    close(ends[0]);
+    return delivered ? 0 : 1;
+}
+
 static int cmd_push(const char *bid_cstr, const char *json_path) {
     NSData *raw = read_file_or_stdin(json_path);
     if (!raw || raw.length == 0) {
@@ -1861,21 +2076,34 @@ static int cmd_push(const char *bid_cstr, const char *json_path) {
     if (!center || !req) {
         return 1;
     }
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block NSError *sendErr = nil;
-    void (^cb)(NSError *) = ^(NSError *error) {
-        sendErr = error;
-        dispatch_semaphore_signal(sem);
-    };
-    ((void(*)(id, SEL, id, id))objc_msgSend)(
-        center, sel_registerName("addNotificationRequest:withCompletionHandler:"), req, cb);
-    long w = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
-    if (w != 0 || sendErr != nil) {
-        fprintf(stderr, "push failed (w=%ld): %s\n",
-                w, sendErr ? [[sendErr description] UTF8String] : "timeout");
-        return 1;
+    // Until SpringBoard has started its notification service, a request fails or stays unanswered.
+    // Repeating one with the same identifier shows a single notification.
+    NSError *sendErr = nil;
+    dispatch_time_t end = dispatch_time(DISPATCH_TIME_NOW, PUSH_WAIT_SECS * NSEC_PER_SEC);
+    while (dispatch_time(DISPATCH_TIME_NOW, 0) < end) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSError *answer = nil;
+        void (^cb)(NSError *) = ^(NSError *error) {
+            answer = error;
+            dispatch_semaphore_signal(sem);
+        };
+        ((void(*)(id, SEL, id, id))objc_msgSend)(
+            center, sel_registerName("addNotificationRequest:withCompletionHandler:"), req, cb);
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, PUSH_ANSWER_SECS * NSEC_PER_SEC)) != 0) {
+            sendErr = nil;
+            continue;
+        }
+        sendErr = answer;
+        if (!sendErr) {
+            return is_silent_push(payload) ? deliver_silent_push(bid, raw) : 0;
+        }
+        if (!is_missing_service(sendErr)) {
+            break;
+        }
+        usleep(1000000);
     }
-    return 0;
+    fprintf(stderr, "push failed: %s\n", sendErr ? [[sendErr description] UTF8String] : "timeout");
+    return 1;
 }
 
 static NSArray<NSString *> *resolve_tcc_symbols(const char *service) {
@@ -1969,6 +2197,41 @@ static int cmd_privacy_location(const char *action, const char *service, const c
     return 1;
 }
 
+/* TCC's functions write version 1 of an entry, from before iOS 14 knew limited access to photos. iOS then asks
+   again when the app opens the library. Version 2 with value 2 is full access. No function sets the version. */
+static BOOL grant_all_photos(const char *bid) {
+    const char *home = getenv("SIMULATOR_SHARED_RESOURCES_DIRECTORY");
+    void *lib = dlopen("/usr/lib/libsqlite3.dylib", RTLD_NOW);
+    if (!home || !lib) {
+        return NO;
+    }
+    int (*openDb)(const char *, void **, int, const char *) = dlsym(lib, "sqlite3_open_v2");
+    int (*busyTimeout)(void *, int) = dlsym(lib, "sqlite3_busy_timeout");
+    int (*prepare)(void *, const char *, int, void **, const char **) = dlsym(lib, "sqlite3_prepare_v2");
+    int (*bindText)(void *, int, const char *, int, void *) = dlsym(lib, "sqlite3_bind_text");
+    int (*step)(void *) = dlsym(lib, "sqlite3_step");
+    int (*changes)(void *) = dlsym(lib, "sqlite3_changes");
+    int (*finalize)(void *) = dlsym(lib, "sqlite3_finalize");
+    int (*closeDb)(void *) = dlsym(lib, "sqlite3_close");
+    if (!openDb || !busyTimeout || !prepare || !bindText || !step || !changes || !finalize || !closeDb) {
+        return NO;
+    }
+    NSString *path = [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Library/TCC/TCC.db"];
+    void *db = NULL;
+    void *update = NULL;
+    BOOL done = NO;
+    if (openDb(path.fileSystemRepresentation, &db, 2 /* SQLITE_OPEN_READWRITE */, NULL) == 0) {
+        busyTimeout(db, 5000);
+        const char *sql = "UPDATE access SET auth_version = 2 WHERE service = 'kTCCServicePhotos'"
+                          " AND client = ?1 AND auth_value = 2";
+        done = prepare(db, sql, -1, &update, NULL) == 0 && bindText(update, 1, bid, -1, NULL) == 0
+            && step(update) == 101 /* SQLITE_DONE */ && changes(db) == 1;
+    }
+    finalize(update);
+    closeDb(db);
+    return done;
+}
+
 static int cmd_privacy_tcc(const char *action, const char *service, const char *bid_or_null) {
     if (!load_fw("/System/Library/PrivateFrameworks/TCC.framework/TCC")) {
         return 2;
@@ -1993,6 +2256,10 @@ static int cmd_privacy_tcc(const char *action, const char *service, const char *
         CFStringRef svcRef = sym ? *(CFStringRef *)sym : (__bridge CFStringRef)symName;
         if (strcmp(action, "grant") == 0) {
             if (!setFn || !bidStr || !setFn(svcRef, (__bridge CFStringRef)bidStr, 1)) return 1;
+            if ([symName isEqualToString:@"kTCCServicePhotos"] && !grant_all_photos(bid_or_null)) {
+                fprintf(stderr, "privacy: full access to the photos was not stored for `%s`\n", bid_or_null);
+                return 1;
+            }
         } else if (strcmp(action, "revoke") == 0) {
             if (!setFn || !bidStr || !setFn(svcRef, (__bridge CFStringRef)bidStr, 0)) return 1;
         } else if (strcmp(action, "reset") == 0) {
@@ -2243,6 +2510,9 @@ static int dispatch_controls(const char *sub, int argc, const char *argv[]) {
     if (strcmp(sub, "push") == 0 && argc >= 4) {
         return cmd_push(argv[2], argv[3]);
     }
+    if (strcmp(sub, "push-wake") == 0 && argc >= 4) {
+        return cmd_push_wake(argv[2], argv[3]);
+    }
     if (strcmp(sub, "privacy") == 0 && argc >= 4) {
         return cmd_privacy(argv[2], argv[3], argc >= 5 ? argv[4] : NULL);
     }
@@ -2277,7 +2547,10 @@ int main(int argc, const char *argv[]) {
             return cmd_container(argv[2], kind);
         }
         if (strcmp(sub, "open") == 0 && argc >= 3) {
-            return cmd_open(argv[2], argc, argv, 3);
+            return cmd_open(argv[2], argc, argv, 3, NO);
+        }
+        if (strcmp(sub, "open-waiting") == 0 && argc >= 3) {
+            return cmd_open(argv[2], argc, argv, 3, YES);
         }
         if (strcmp(sub, "terminate") == 0 && argc >= 3) {
             return cmd_terminate(argv[2]);

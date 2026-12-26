@@ -2,11 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../../xsim-runtime/src/test_support.rs"]
+mod test_support;
+
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -271,7 +273,7 @@ case "$6 $7" in
 esac
 "#,
     )?;
-    fs::set_permissions(&simctl_bin, fs::Permissions::from_mode(0o700))?;
+    test_support::make_executable(&simctl_bin)?;
     cfg.control = Some(SimctlControlConfig {
         simctl_bin,
         udid: "test-device".to_owned(),
@@ -790,6 +792,50 @@ fn guest_nodes(pid: u32) -> serde_json::Value {
 }
 
 #[test]
+fn accessibility_cold_start_can_outlast_a_snapshot() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("ax-cold-start")?;
+    let path = root.join("a11y.sock");
+    let mut cfg = base_cfg(&root, false);
+    cfg.a11y_socket = Some(path.clone());
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
+    let mut board = UnixStream::connect(&path)?;
+    // The adapter connects before loading Foundation and constructing its hello.
+    thread::sleep(Duration::from_secs(3));
+    wait_for_guests(addr, 0)?;
+    let hello = serde_json::json!({
+        "op":"hello","pid":63,"process":"SpringBoard","kind":"springboard"
+    });
+    writeln!(board, "{hello}")?;
+    wait_for_guests(addr, 1)?;
+    drop(board);
+    wait_for_guests(addr, 0)?;
+    handle.shutdown();
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn accessibility_rejects_invalid_hello_and_closes_pending_clients() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("ax-invalid-hello")?;
+    let path = root.join("a11y.sock");
+    let mut cfg = base_cfg(&root, false);
+    cfg.a11y_socket = Some(path.clone());
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
+    let mut pending = UnixStream::connect(&path)?;
+    pending.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut invalid = guest_connection(&path, 0, "springboard")?;
+    assert_eq!(invalid.read(&mut [0])?, 0);
+    wait_for_guests(addr, 0)?;
+    assert_eq!(http_req(addr, "GET", "/ax", &[], &[])?.0, 503);
+    handle.shutdown();
+    assert_eq!(pending.read(&mut [0])?, 0);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn accessibility_foreground_composition_and_alias() -> Result<(), Box<dyn Error>> {
     let root = temp_dir("ax")?;
     let path = root.join("a11y.sock");
@@ -967,6 +1013,67 @@ fn springboard_does_not_fall_back_to_unrelated_app() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+/// Nobody can touch what lies behind an alert, whether SpringBoard or the app shows it.
+#[test]
+fn an_alert_hides_everything_behind_it() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("ax-alert")?;
+    let path = root.join("a11y.sock");
+    let mut cfg = base_cfg(&root, false);
+    cfg.a11y_socket = Some(path.clone());
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
+    // The system alert is there for the first snapshot only.
+    let guest = |pid: u32, kind: &'static str, alerts: usize| -> Result<_, Box<dyn Error>> {
+        let mut stream = guest_connection(&path, pid, kind)?;
+        let reader = BufReader::new(stream.try_clone()?);
+        Ok(thread::spawn(move || -> std::io::Result<usize> {
+            let mut count = 0;
+            for line in reader.lines() {
+                let req: serde_json::Value = serde_json::from_str(&line?)?;
+                count += 1;
+                let node = |label: &str, y: u32, alert: bool| {
+                    serde_json::json!({"role":"button","label":format!("{kind} {label}"),
+                        "enabled":true,"x":20,"y":y,"w":100,"h":40,"traits":1,"alert":alert})
+                };
+                let mut nodes = vec![node("behind", 300, false)];
+                if count <= alerts {
+                    nodes.extend([node("Allow", 400, true), node("keyboard", 700, false)]);
+                }
+                let reply = serde_json::json!({
+                    "op":"snapshot_reply","req_id":req.get("req_id"),"pid":pid,
+                    "screen_w":390.0,"screen_h":844.0,"scale":3.0,"nodes":nodes,
+                    "front_pid":2,"front_bundle":"test.app",
+                    "webviews":[{"web_pid":9,"x":0,"y":60,"w":390,"h":700}]
+                });
+                writeln!(stream, "{reply}")?;
+            }
+            Ok(count)
+        }))
+    };
+    let board = guest(1, "springboard", 1)?;
+    let app = guest(2, "app", 1)?;
+    wait_for_guests(addr, 2)?;
+    for expected in [
+        &["springboard Allow", "springboard keyboard"][..],
+        &["app Allow", "app keyboard"],
+        &["app behind"],
+    ] {
+        let (status, body) = http_req(addr, "GET", "/a11y/snapshot", &[], &[])?;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let snap: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(snap["pid"], 2, "the app stays in front");
+        let nodes = snap["nodes"].as_array().ok_or("missing nodes")?;
+        let labels: Vec<_> = nodes.iter().filter_map(|n| n["label"].as_str()).collect();
+        assert_eq!(labels, expected);
+        assert_eq!(nodes[0]["alert"], expected.len() == 2);
+    }
+    handle.shutdown();
+    assert_eq!(board.join().map_err(|_| "board failed")??, 3);
+    assert_eq!(app.join().map_err(|_| "app failed")??, 2);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[test]
 fn error_reply_keeps_springboard_connected_for_subsequent_capture() -> Result<(), Box<dyn Error>> {
     let root = temp_dir("ax-err-keep")?;
@@ -985,7 +1092,7 @@ fn error_reply_keeps_springboard_connected_for_subsequent_capture() -> Result<()
             let reply = if count == 1 {
                 serde_json::json!({
                     "op":"snapshot_reply","req_id":req.get("req_id"),"pid":1,
-                    "error":"main_thread_timeout"
+                    "error":"snapshot_encoding_failed"
                 })
             } else {
                 serde_json::json!({
@@ -1000,7 +1107,7 @@ fn error_reply_keeps_springboard_connected_for_subsequent_capture() -> Result<()
     wait_for_guests(addr, 1)?;
     let (s1, b1) = http_req(addr, "GET", "/a11y/snapshot", &[], &[])?;
     assert_eq!(s1, 503);
-    assert!(String::from_utf8(b1)?.contains("main_thread_timeout"));
+    assert!(String::from_utf8(b1)?.contains("snapshot_encoding_failed"));
     let (s2, b2) = http_req(addr, "GET", "/a11y/snapshot", &[], &[])?;
     assert_eq!(s2, 200);
     let snap: serde_json::Value = serde_json::from_slice(&b2)?;
@@ -1008,6 +1115,117 @@ fn error_reply_keeps_springboard_connected_for_subsequent_capture() -> Result<()
     assert_eq!(snap["nodes"][0]["label"], "Clock");
     handle.shutdown();
     assert_eq!(board.join().map_err(|_| "board failed")??, 2);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn busy_main_thread_is_retried_until_the_tree_is_ready() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("ax-busy")?;
+    let path = root.join("a11y.sock");
+    let mut cfg = base_cfg(&root, false);
+    cfg.a11y_socket = Some(path.clone());
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
+    let mut board_stream = guest_connection(&path, 1, "springboard")?;
+    let board_reader = BufReader::new(board_stream.try_clone()?);
+    // A guest whose accessibility was on from launch never reports starting.
+    let board = thread::spawn(move || -> std::io::Result<usize> {
+        let mut count = 0;
+        for line in board_reader.lines() {
+            let req: serde_json::Value = serde_json::from_str(&line?)?;
+            count += 1;
+            let reply = match count {
+                1 => serde_json::json!({
+                    "op":"snapshot_reply","req_id":req.get("req_id"),"pid":1,
+                    "error":"main_thread_timeout"
+                }),
+                2 => serde_json::json!({
+                    "op":"snapshot_reply","req_id":req.get("req_id"),"pid":1,
+                    "error":"main_thread_busy"
+                }),
+                _ => serde_json::json!({
+                    "op":"snapshot_reply","req_id":req.get("req_id"),"pid":1,
+                    "screen_w":390.0,"screen_h":844.0,"scale":3.0,"nodes":guest_nodes(1)
+                }),
+            };
+            writeln!(board_stream, "{reply}")?;
+        }
+        Ok(count)
+    });
+    wait_for_guests(addr, 1)?;
+    let (status, body) = http_req(addr, "GET", "/a11y/snapshot", &[], &[])?;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let snap: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(snap["nodes"][0]["label"], "Clock");
+    handle.shutdown();
+    assert_eq!(board.join().map_err(|_| "board failed")??, 3);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn starting_accessibility_is_retried_until_the_tree_is_ready() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("ax-starting")?;
+    let path = root.join("a11y.sock");
+    let mut cfg = base_cfg(&root, false);
+    cfg.a11y_socket = Some(path.clone());
+    let handle = ServeHandle::start_with_options(&cfg, ServeOptions::default())?;
+    let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
+    // The first refusal makes the host ask every other guest once, so that all
+    // of them load their bundles together. Each guest refuses twice here.
+    let guest = |pid: u32, kind: &'static str, starting: usize| -> Result<_, Box<dyn Error>> {
+        let mut stream = guest_connection(&path, pid, kind)?;
+        let reader = BufReader::new(stream.try_clone()?);
+        Ok(thread::spawn(move || -> std::io::Result<usize> {
+            let mut count = 0;
+            for line in reader.lines() {
+                let req: serde_json::Value = serde_json::from_str(&line?)?;
+                count += 1;
+                let reply = if count <= starting {
+                    serde_json::json!({
+                        "op":"snapshot_reply","req_id":req.get("req_id"),"pid":pid,
+                        "error":"accessibility_starting"
+                    })
+                } else {
+                    serde_json::json!({
+                        "op":"snapshot_reply","req_id":req.get("req_id"),"pid":pid,
+                        "screen_w":390.0,"screen_h":844.0,"scale":3.0,"nodes":guest_nodes(pid),
+                        "front_pid":2,"front_bundle":"test.app",
+                        "webviews":if pid == 2 {
+                            serde_json::json!([{"web_pid":3,"x":0,"y":60,"w":390,"h":700}])
+                        } else {
+                            serde_json::json!([])
+                        }
+                    })
+                };
+                writeln!(stream, "{reply}")?;
+            }
+            Ok(count)
+        }))
+    };
+    let board = guest(1, "springboard", 2)?;
+    let app = guest(2, "app", 2)?;
+    let web = guest(3, "webcontent", 2)?;
+    wait_for_guests(addr, 3)?;
+    let (status, body) = http_req(addr, "GET", "/a11y/snapshot", &[], &[])?;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let snap: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(snap["pid"], 2);
+    let labels: Vec<_> = snap["nodes"]
+        .as_array()
+        .ok_or("missing nodes")?
+        .iter()
+        .filter_map(|node| node["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"General"), "{labels:?}");
+    assert!(labels.contains(&"Search"), "{labels:?}");
+    handle.shutdown();
+    // SpringBoard refuses twice. The app and the web view each spend one refusal
+    // on the early request and one on a real query, then return their trees.
+    assert_eq!(board.join().map_err(|_| "board failed")??, 5);
+    assert_eq!(app.join().map_err(|_| "app failed")??, 4);
+    assert_eq!(web.join().map_err(|_| "web failed")??, 3);
     fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -1275,7 +1493,7 @@ fn app_control_endpoints_manage_apps() -> Result<(), Box<dyn Error>> {
             log.display()
         ),
     )?;
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    test_support::make_executable(&script)?;
     let mut cfg = base_cfg(&root, false);
     cfg.control = Some(SimctlControlConfig {
         simctl_bin: script,
@@ -1724,7 +1942,7 @@ case "$*" in
 esac
 "#,
     )?;
-    fs::set_permissions(&simctl_bin, fs::Permissions::from_mode(0o700))?;
+    test_support::make_executable(&simctl_bin)?;
     cfg.control = Some(SimctlControlConfig {
         simctl_bin,
         udid: "device".to_owned(),
@@ -1839,7 +2057,7 @@ case "$*" in
 esac
 "#,
     )?;
-    fs::set_permissions(&simctl_bin, fs::Permissions::from_mode(0o700))?;
+    test_support::make_executable(&simctl_bin)?;
     cfg.control = Some(SimctlControlConfig {
         simctl_bin,
         udid: "device".to_owned(),
@@ -2086,8 +2304,11 @@ fn video_limit_reserves_control_capacity_and_shutdown_cancels_reads() -> Result<
     let start = Instant::now();
     server.shutdown();
     assert!(start.elapsed() < Duration::from_secs(2));
+    // A Unix socket reports a reset, not end of file, if the server closes it with bytes unread.
     let mut rest = Vec::new();
-    live.read_to_end(&mut rest)?;
+    if let Err(err) = live.read_to_end(&mut rest) {
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+    }
     fs::remove_dir_all(root)?;
     Ok(())
 }

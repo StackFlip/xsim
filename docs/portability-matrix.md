@@ -1,10 +1,40 @@
-# xsim filesystem, engine and CI portability
+# xsim Linux host, filesystem, engine and CI portability
 
 See [Waves 5-10](#waves-5-10) for the Lavapipe smoke results and guest
 memory experiment. The [configuration guide](configuration.md) covers
 current defaults and the Wave 11 memory change. The [OCI pin](../pins/oci.toml)
 identifies the current image as `localhost/xsim-runtime:v1-dev`. Historical results below retain the image
 and host context of each run.
+
+## Linux distribution test matrix
+
+The plan covers 11 VMs and one physical host. Each row tracks a separate
+test target. A dash means no result has been recorded for that check.
+
+| Distribution | Architecture | Desktop | Machine | Setup | Boot | App launch | Viewer | Evidence or issue |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Pop!_OS 24.04 LTS | x86_64 | COSMIC (Wayland) | Physical | — | — | — | — | — |
+| Ubuntu 26.04 LTS | x86_64 | GNOME | VM | PASS | PASS | PASS | PASS | Ubuntu 26.04.1 LTS, kernel 7.0.0-48-generic, GNOME 50.1 Wayland, Mesa 26.2.4 Lavapipe, Podman 5.7.0 & Docker 29.1.3, candidate host `951d0d4` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); strict audit 0/0/0 (423/378 T3), Settings via a11y tap (93.4% diff), viewer + Indigo input verified |
+| Ubuntu 26.04 LTS | arm64 | GNOME | VM | PASS | BLOCKED | BLOCKED | PASS | QEMU TCG on x86_64 (`max,pauth=off,sve=off,sme=off`), Ubuntu 26.04.1 LTS, kernel `7.0.0-30-generic`, glibc 2.43, 4 KiB pages, 48-bit VA, GNOME 50.1 Wayland, AppArmor enforcing, Mesa 26.0.8 Lavapipe, Podman 5.7.0 & Docker 29.1.3; native `aarch64` host binaries (`a14cd16`, `ldd` clean), ARM64 Podman/Docker container smoke, and ARM64 Wayland `xsim viewer` XSFR pattern passed; Cell 2 host probes passed (FP, CRC32, `PROCMAP_QUERY`, SIGRTMIN 34, commpage pre-reserve) with no Ubuntu `fex-emu` package; Boot/App BLOCKED pending `linux/arm64` Darling OCI image (Cell 3) or FEX package (Cell 2) |
+| Fedora Workstation | x86_64 | GNOME | VM | PASS | PASS | PASS | PASS | Fedora 45-13, kernel 7.2.11-300.fc45.x86_64, GNOME 51.0 Wayland, SELinux Enforcing (45.23-1.fc45, 0 blocking denials), Mesa 26.2.3 Lavapipe, Podman 6.1.3 & Docker 29.7.2, candidate host `8060657` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); strict audit 0/0/0 (183/160 T3), Settings via a11y tap (93.4% diff), viewer + Indigo input verified |
+| Fedora Workstation | arm64 | GNOME | VM | PASS | BLOCKED | BLOCKED | PASS | QEMU TCG on x86_64 (`max,pauth=off,sve=off,sme=off`), Fedora 45 Workstation, kernel `7.2.11-300.fc45.aarch64`, glibc 2.44, 4 KiB pages, 48-bit VA, GNOME 51.0 Wayland, SELinux Enforcing (targeted 45.23, 0 blocking AVCs), Mesa 26.2.3 Lavapipe, Podman 6.1.3 & Docker 29.7.2; Ubuntu-built `aarch64` host tarball (`a14cd16`, `ldd` clean), ARM64 Podman/Docker container smoke, and ARM64 Wayland `xsim viewer` XSFR pattern passed; Cell 2 partial pass — `fex-emu-2604-1.fc45` ran static `x86_64` ELF directly & via `binfmt_misc` with translated `PROCMAP_QUERY` and SIGRTMIN 34, but stock FEX returned `EEXIST` at `0x7fffffe00000` (stack/commpage overlap); Boot/App BLOCKED pending `linux/arm64` Darling OCI image (Cell 3) or FEX loader commpage pre-reserve (Cell 2) |
+| Fedora KDE Plasma | x86_64 | KDE Plasma | VM | PASS | PASS | PASS | PASS | Fedora 45-13 KDE Plasma, kernel 7.2.11-300.fc45.x86_64, Plasma 6.8.1 Wayland, SELinux Enforcing (45.23-1.fc45, 0 blocking denials), Mesa 26.2.3 Lavapipe, Podman 6.1.3 & Docker 29.7.2, candidate host `ec9a82b` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); strict audit 0/0/0 (587/164 T3), Calendar/Settings via a11y tap (88.8%/93.4% diff), viewer + Indigo input verified |
+| Debian 13 | x86_64 | GNOME | VM | PASS | PASS | PASS | PASS | Debian 13.8, glibc 2.41, GNOME 48.7 Wayland, AppArmor, Mesa 25.0.7 Lavapipe, Podman 5.4.2 & Docker 26.1.5, candidate host `d5efd53` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); stock kernel 6.12.117 failed at `launchd_sim`; passed on official `trixie-backports` 7.2.11 + `vm.mmap_rnd_bits=32` (120 s Home, strict audit 0/0/0, Settings 93.4% diff, viewer + Indigo verified) |
+| Linux Mint | x86_64 | Cinnamon | VM | PASS | PASS | PASS | PASS | Linux Mint 27 Adrien, glibc 2.43, kernel 7.0.0-48-generic, Cinnamon 6.8.7 X11, AppArmor enforcing, Mesa 26.2.4 Lavapipe, Podman 5.7.0 & Docker 29.1.3, candidate host `d5efd53` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); Home 144/157 s, Settings via a11y tap (93.4% diff), strict audit 0/0/0 (385/375 T3), X11 viewer + Indigo input verified |
+| openSUSE Tumbleweed | x86_64 | KDE Plasma | VM | PASS | PASS | PASS | PASS | openSUSE Tumbleweed 20261216, glibc 2.44, kernel 7.3.8-1-default (`vm.mmap_rnd_bits=28`), Btrfs + 10 GiB swap, KDE Plasma 6.8.4 Wayland, SELinux Enforcing (0 AVC denials), Mesa 26.2.8 Lavapipe, Docker 29.9.2-ce & Podman 6.2.1, candidate host `d5efd53` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); Docker passed first try (205 s Home, Settings 93.4% diff, strict audit 0/0/0, 176 T3, viewer + Indigo verified); stock rootless Podman blocked by vendor `Delegate=` drop-in and `runc`, passed intermittently (1/20 trials; 174 s Home, 0/0/0, 315 T3) after enabling user cgroup delegation + `crun` 1.31 |
+| EndeavourOS | x86_64 | KDE Plasma | VM | PASS | PASS | PASS | PASS | EndeavourOS Titan Nova 2026.08.15, glibc 2.44, kernel 7.1.8-arch1-3 (`vm.mmap_rnd_bits=28`, host THP `[always]`), ext4 + 8 GiB swapfile, KDE Plasma 6.7.4 Wayland, Mesa 26.1.7 Lavapipe, Docker 29.7.2 & Podman 6.1.0, candidate host `dfa28bd` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); `dfa28bd` eliminated THP bloat (`anon_thp=0`, `oom_kill=0`); Docker passed full suite (214 s Home, Settings 93.6% diff, 15/17 a11y, strict audit 0/0/0, 171 T3, viewer + Indigo verified); Podman booted (249 s), rendered Settings (93.4% diff) and viewer + Indigo with 0 OOM kills, but failed strict audit (1 intermittent `SpringBoard` SIGSEGV, 167 T3) and Settings a11y timeout |
+| Omarchy | x86_64 | Hyprland | VM | PASS | PASS | PASS | PASS | Omarchy 4.6.1, glibc 2.44, kernel `7.3.6-17-omarchy` (`vm.mmap_rnd_bits=28`, THP `madvise`), LUKS2/Btrfs + 5.8 GiB zram + 8 GiB swapfile, Hyprland 0.57.2 Wayland, Mesa 26.3.1 Lavapipe, Podman 6.2.1 & Docker 29.10.1, candidate host `dfa28bd` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); both engines `anon_thp=0`, `oom_kill=0`, native Hyprland tiling Wayland viewer (1256x750, centered 326x706 portrait) + Indigo input verified; Podman passed full suite (252 s Home, Settings 93.4% diff, 15/17 a11y, strict audit 0/0/0, 217 T3); Docker rendered Home (265 s) & Settings (93.4% diff, 15/17 a11y) but failed strict audit (1 intermittent `libswiftCore` SIGSEGV, 186 T3) |
+| CachyOS | x86_64 | KDE Plasma | VM | PASS | PASS | PASS | PASS | CachyOS 2026.11.23, glibc 2.44, kernel `7.3.9-1-cachyos` (`vm.mmap_rnd_bits=28`, host THP `[always]`), Btrfs + 11.7 GiB zram, Plasma 6.8.4 Wayland, Mesa 26.3.2 Lavapipe, Docker 29.10.2 & Podman 6.2.1, candidate host `dfa28bd` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); both engines `anon_thp=0` & `oom_kill=0`; Docker passed first try (193 s Home, Settings 93.4% diff, 15/17 a11y, strict audit 0/0/0, 176 T3, viewer + Indigo verified); Podman booted (206 s), passed strict audit (0/0/694) & viewer + Indigo, but failed app render (0/3; `ananicy-cpp` ran Podman at nice 10 vs Docker nice 0) |
+| CachyOS (`linux-cachyos-eac`) | x86_64 | KDE Plasma | VM | PASS | PASS | PASS | PASS | CachyOS EAC v2 overlay on `cachyos-x64`, kernel `7.3.9-1-cachyos-eac`, UEFI Secure Boot + CachyOS EAC CA, TPM 2.0, Intel VT-d IOMMU, `lockdown=integrity`, BPF LSM (`eac-status` 21/21 checks passed), Plasma Wayland, candidate host `dfa28bd` + OCI `7eee135cdcb0`, shared ro prepared iOS 26.5 (23F77); `anon_thp=0` & `oom_kill=0`; no EAC/lockdown/Secure Boot blocker in xsim; Docker trial 1 booted (236 s), rendered Settings (93.4% diff, 15/17 a11y) & viewer + Indigo with 1 intermittent Spotlight `SIGABRT` (1/0/202), trial 2 passed strict audit (0/0/619) & viewer + Indigo but hit 8 GiB swap during app render; Podman timed out during startup (0/2; `ananicy-cpp` nice 10) |
+
+Record `PASS`, `FAIL` or `BLOCKED` for each check. Link the run or issue
+with the exact distribution release, desktop session, xsim build, container
+engine and Vulkan driver.
+
+- **Setup** — Install xsim and confirm `xsim doctor` passes (or candidate image checks pass while `pins/oci.toml` remains unchanged).
+- **Boot** — Create a device, boot it and wait for `simctl bootstatus` to succeed.
+- **App launch** — Launch a sample app and verify its rendered frame.
+- **Viewer** — Open `xsim viewer` and confirm the display responds to input.
 
 - **Tested Live Binary:** Extracted `xsim` from release host tarball `xsim-0.1.0-dev-linux-x86_64.tar.gz` (`version = 0.1.0-dev`, `milestone = xsim-wave6.27e`)
 - The four filesystem runs used `localhost/xsim-runtime:wave6.27e` with image ID `48b4b90b2b6642ea0f4fe5d5195bdc1c2ace95c168096d276d22bc89ad6487a6`.
@@ -138,7 +168,8 @@ and check scan progress before attributing memory changes to merging.
 Gate G1 observed `memory.peak = 3,221,241,856` bytes and `oom_kill = 2`
 on an untemplated cold 1x boot under the earlier 3 GiB limit, so Wave 11
 raised `lavapipe-1x` to 4 GiB (`4 * GIB`, 2 GiB reservation, 8 vCPUs max).
-See the [CI profile table](configuration.md#ci-profiles-and-memory).
+Both CI profiles have used 6 GiB since a cold start with Settings and Safari
+reached the 4 GiB limit. See the [CI profile table](configuration.md#ci-profiles-and-memory).
 Benchmark JSON reports `cgroup_memory_limit_bytes`,
 `cgroup_memory_peak_bytes` and `cgroup_memory_events`. An unlimited or
 unreadable limit and an unreadable peak appear as `null`. Empty or unavailable

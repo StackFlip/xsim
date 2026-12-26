@@ -226,6 +226,12 @@ pub enum LocationAction {
         speed_mps: Option<String>,
         distance_m: Option<String>,
     },
+    /// `start ... -`: a `Start` whose waypoints are on standard input, one per line.
+    StartFromStdin {
+        interval_secs: Option<String>,
+        speed_mps: Option<String>,
+        distance_m: Option<String>,
+    },
 }
 
 /// Action accepted by `simctl privacy <device> grant|revoke|reset <service> [<bundle-id>]`.
@@ -591,12 +597,24 @@ pub(crate) fn parse_status_bar(args: &[String]) -> Result<SimctlCommand, SimctlP
 
 fn parse_sb_overrides(args: &[String]) -> Result<StatusBarOverrides, SimctlParseError> {
     let mut ov = StatusBarOverrides::default();
-    let mut iter = args.iter();
-    while let Some(flag) = iter.next() {
-        let val = iter.next().ok_or(SimctlParseError::MissingArg {
+    if args.is_empty() {
+        return Err(SimctlParseError::MissingArg {
             subcommand: "status_bar",
-            arg: "override-value",
-        })?;
+            arg: "override",
+        });
+    }
+    let mut iter = args.iter();
+    while let Some(tok) = iter.next() {
+        let (flag, joined) = match tok.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (tok.as_str(), None),
+        };
+        let val = joined.or_else(|| iter.next().map(String::as_str)).ok_or(
+            SimctlParseError::MissingArg {
+                subcommand: "status_bar",
+                arg: "override-value",
+            },
+        )?;
         apply_sb_flag(&mut ov, flag, val)?;
     }
     Ok(ov)
@@ -709,8 +727,13 @@ fn parse_location_start(args: &[String]) -> Result<LocationAction, SimctlParseEr
     let mut interval_secs = None;
     let mut speed_mps = None;
     let mut distance_m = None;
+    let mut from_stdin = false;
     let mut iter = args.iter();
     while let Some(tok) = iter.next() {
+        if tok == "-" && waypoints.is_empty() && !from_stdin {
+            from_stdin = true;
+            continue;
+        }
         if let Some(point) = split_coord_pair(tok) {
             waypoints.push(point);
             continue;
@@ -719,35 +742,36 @@ fn parse_location_start(args: &[String]) -> Result<LocationAction, SimctlParseEr
             subcommand: "location",
             flag: tok.clone(),
         };
-        let slot = match tok.as_str() {
+        // Apple documents `--speed=<number>`. The form with a space is ours.
+        let (name, joined) = match tok.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (tok.as_str(), None),
+        };
+        let slot = match name {
             "--rate" | "--interval" => &mut interval_secs,
             "--speed" => &mut speed_mps,
             "--distance" => &mut distance_m,
             _ => return Err(invalid()),
         };
-        if slot.is_some() || !waypoints.is_empty() {
+        if slot.is_some() || from_stdin || !waypoints.is_empty() {
             return Err(invalid());
         }
-        let raw = iter.next().ok_or(SimctlParseError::MissingArg {
-            subcommand: "location",
-            arg: "option-value",
-        })?;
-        let number = raw
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .ok_or_else(invalid)?;
-        *slot = Some(if tok == "--rate" {
-            let interval = number.recip();
-            if !interval.is_finite() {
-                return Err(invalid());
-            }
-            interval.to_string()
-        } else {
-            raw.clone()
+        let raw = joined.or_else(|| iter.next().map(String::as_str)).ok_or(
+            SimctlParseError::MissingArg {
+                subcommand: "location",
+                arg: "option-value",
+            },
+        )?;
+        *slot = Some(location_option(name, raw).ok_or_else(invalid)?);
+    }
+    if from_stdin && waypoints.is_empty() {
+        return Ok(LocationAction::StartFromStdin {
+            interval_secs,
+            speed_mps,
+            distance_m,
         });
     }
-    if waypoints.is_empty() {
+    if from_stdin || waypoints.len() < MIN_WAYPOINTS {
         return Err(SimctlParseError::MissingArg {
             subcommand: "location",
             arg: "waypoints",
@@ -761,7 +785,21 @@ fn parse_location_start(args: &[String]) -> Result<LocationAction, SimctlParseEr
     })
 }
 
-fn split_coord_pair(raw: &str) -> Option<(String, String)> {
+/// The value of an option, which is a positive number. `--rate` becomes an interval.
+fn location_option(name: &str, raw: &str) -> Option<String> {
+    let positive = |value: &f64| value.is_finite() && *value > 0.0;
+    let number = raw.parse::<f64>().ok().filter(positive)?;
+    if name == "--rate" {
+        Some(number.recip()).filter(positive).map(|v| v.to_string())
+    } else {
+        Some(raw.to_owned())
+    }
+}
+
+/// Apple's help: "At least two waypoints are required."
+pub(crate) const MIN_WAYPOINTS: usize = 2;
+
+pub(crate) fn split_coord_pair(raw: &str) -> Option<(String, String)> {
     let (a, b) = raw.split_once(',')?;
     let lat = a.trim();
     let lon = b.trim();
@@ -778,27 +816,25 @@ fn valid_coord_num(raw: &str) -> bool {
 
 pub(crate) fn parse_push(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     let (device, rest) = take_device("push", args)?;
-    let Some((bundle_id, rest2)) = rest.split_first() else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "push",
-            arg: "bundle-id",
-        });
+    let (bundle_id, payload) = match rest {
+        [] => {
+            return Err(SimctlParseError::MissingArg {
+                subcommand: "push",
+                arg: "json-file",
+            });
+        }
+        [payload] => (None, payload),
+        [bundle_id, payload] => (Some(bundle_id.clone()), payload),
+        [_, _, extra, ..] => {
+            return Err(SimctlParseError::UnknownFlag {
+                subcommand: "push",
+                flag: extra.clone(),
+            });
+        }
     };
-    let Some((payload, tail)) = rest2.split_first() else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "push",
-            arg: "json-file",
-        });
-    };
-    if let Some(extra) = tail.first() {
-        return Err(SimctlParseError::UnknownFlag {
-            subcommand: "push",
-            flag: extra.clone(),
-        });
-    }
     Ok(SimctlCommand::Push {
         device,
-        bundle_id: bundle_id.clone(),
+        bundle_id,
         payload_path: PathBuf::from(payload),
     })
 }

@@ -4,15 +4,19 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use xsim_core::oci_pin::OciImagePin;
+use xsim_runtime::guest_abi::AbiHostArch;
+use xsim_runtime::host_check::{check_image_platform, current_host_arch};
 use xsim_runtime::{
-    DiscoveredRuntime, RuntimeAddInput, add_runtime, discover_prepared_runtimes,
-    remove_prepared_runtime_tree,
+    DiscoveredRuntime, RuntimeAddInput, RuntimeRefreshInput, add_runtime,
+    discover_prepared_runtimes, refresh_runtime, remove_prepared_runtime_tree,
 };
 
 use crate::execute::{
-    SimctlContext, SimctlOutcome, build_runtime_entries, json_outcome, load_reconciled_state,
+    LoadedState, SimctlContext, SimctlOutcome, build_runtime_entries, json_outcome,
+    load_reconciled_state,
 };
 use crate::session::SessionState;
+use crate::store::StoredDevice;
 use crate::{
     EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_OK, RuntimeAction, RuntimeListJson,
     SimctlCommand, SimctlParseError,
@@ -52,6 +56,8 @@ fn parse_runtime_list(args: &[String]) -> Result<RuntimeAction, SimctlParseError
         match tok.as_str() {
             "available" => available_only = true,
             "--json" | "-j" => json = true,
+            // The list always has all it knows.
+            "-v" => {}
             _ => {
                 return Err(SimctlParseError::UnknownFlag {
                     subcommand: "runtime list",
@@ -162,27 +168,25 @@ fn take_opt_path(
 }
 
 fn parse_runtime_delete(args: &[String]) -> Result<RuntimeAction, SimctlParseError> {
-    let Some((target, rest)) = args.split_first() else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "runtime delete",
-            arg: "<runtime>",
-        });
-    };
-    if target.starts_with('-') {
-        return Err(SimctlParseError::UnknownFlag {
-            subcommand: "runtime delete",
-            flag: target.clone(),
-        });
+    let mut target = None;
+    let mut dry_run = false;
+    for arg in args {
+        if arg == "-n" || arg == "--dry-run" {
+            dry_run = true;
+        } else if arg.starts_with('-') || target.is_some() {
+            return Err(SimctlParseError::UnknownFlag {
+                subcommand: "runtime delete",
+                flag: arg.clone(),
+            });
+        } else {
+            target = Some(arg.clone());
+        }
     }
-    if let Some(extra) = rest.first() {
-        return Err(SimctlParseError::UnknownFlag {
-            subcommand: "runtime delete",
-            flag: extra.clone(),
-        });
-    }
-    Ok(RuntimeAction::Delete {
-        target: target.clone(),
-    })
+    let target = target.ok_or(SimctlParseError::MissingArg {
+        subcommand: "runtime delete",
+        arg: "<runtime>",
+    })?;
+    Ok(RuntimeAction::Delete { target, dry_run })
 }
 
 /// Execute a parsed [`RuntimeAction`].
@@ -209,7 +213,7 @@ pub(crate) fn exec_runtime(
             dyld_cache_dir.as_deref(),
             stream_stdio,
         ),
-        RuntimeAction::Delete { target } => exec_runtime_delete(ctx, target),
+        RuntimeAction::Delete { target, dry_run } => exec_runtime_delete(ctx, target, *dry_run),
     }
 }
 
@@ -245,6 +249,11 @@ fn exec_runtime_list(ctx: &SimctlContext, available_only: bool, json: bool) -> S
     SimctlOutcome::ok_text(out)
 }
 
+/// Refuse to use the pinned runtime image on a host of another architecture.
+pub(crate) fn check_pinned_platform(pin: &OciImagePin, host: AbiHostArch) -> Result<(), String> {
+    check_image_platform(host, &pin.platform).map_err(|problem| problem.advice())
+}
+
 fn exec_runtime_add(
     ctx: &SimctlContext,
     path: &Path,
@@ -258,6 +267,14 @@ fn exec_runtime_add(
         Err(err) => return SimctlOutcome::err(1, format!("invalid embedded pins/oci.toml: {err}")),
     };
     let pinned_ref = pin.pinned_ref();
+    let image = crate::session::active_image(&ctx.env_vars, &pinned_ref);
+    // Preparing a DMG runs the pinned image unless XSIM_OCI_IMAGE overrides it.
+    if path.is_file()
+        && image == pinned_ref
+        && let Err(err) = check_pinned_platform(&pin, current_host_arch())
+    {
+        return SimctlOutcome::err(1, err);
+    }
     let mut buffered_stderr = String::new();
     let mut emit = |line: &str| {
         if stream_stdio {
@@ -278,7 +295,7 @@ fn exec_runtime_add(
             dyld_cache_dir,
             runtimes_dir: &ctx.paths.runtimes_dir,
             engine: ctx.engine,
-            pinned_image: &pinned_ref,
+            pinned_image: &image,
             env_vars: &ctx.env_vars,
         },
         &mut emit,
@@ -299,7 +316,7 @@ fn exec_runtime_add(
     }
 }
 
-fn exec_runtime_delete(ctx: &SimctlContext, target: &str) -> SimctlOutcome {
+fn exec_runtime_delete(ctx: &SimctlContext, target: &str, dry_run: bool) -> SimctlOutcome {
     let state = match load_reconciled_state(ctx) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -313,23 +330,80 @@ fn exec_runtime_delete(ctx: &SimctlContext, target: &str) -> SimctlOutcome {
             ),
         );
     };
-    for (dev, &sess_state) in state.set.devices.iter().zip(state.session_states.iter()) {
-        if dev.runtime_identifier == matched.runtime_identifier
-            && matches!(sess_state, SessionState::Booted | SessionState::Standby)
-        {
-            return SimctlOutcome::err(
-                EXIT_INVALID_STATE,
-                format!(
-                    "Unable to delete runtime {} in use by active device {} ({})",
-                    matched.runtime_identifier, dev.name, dev.udid
-                ),
-            );
-        }
+    if let Some(dev) = active_device(&state, matched) {
+        return SimctlOutcome::err(
+            EXIT_INVALID_STATE,
+            format!(
+                "Unable to delete runtime {} in use by active device {} ({})",
+                matched.runtime_identifier, dev.name, dev.udid
+            ),
+        );
+    }
+    if dry_run {
+        let (id, dir) = (&matched.runtime_identifier, matched.prepared_dir.display());
+        return SimctlOutcome::ok_text(format!("Would delete {id} ({dir})\n"));
     }
     if let Err(err) = remove_prepared_runtime_tree(&matched.prepared_dir, &ctx.paths.runtimes_dir) {
         return SimctlOutcome::err(1, err);
     }
     SimctlOutcome::ok_text(String::new())
+}
+
+fn active_device<'a>(
+    state: &'a LoadedState,
+    runtime: &DiscoveredRuntime,
+) -> Option<&'a StoredDevice> {
+    let devices = state.set.devices.iter().zip(state.session_states.iter());
+    devices
+        .filter(|(_, session)| matches!(session, SessionState::Booted | SessionState::Standby))
+        .map(|(dev, _)| dev)
+        .find(|dev| dev.runtime_identifier == runtime.runtime_identifier)
+}
+
+/// Whether `runtime` must be prepared again before `image` can boot it as intended: it was prepared for
+/// another image, or its files were moved or copied.
+#[must_use]
+pub fn is_outdated_runtime(runtime: &DiscoveredRuntime, image: &str) -> bool {
+    runtime.manifest.image != image || runtime.manifest.has_stale_dyld_cache()
+}
+
+/// Prepare every installed runtime again that [`is_outdated_runtime`] reports for `image`.
+/// Returns the identifiers of the refreshed runtimes.
+///
+/// # Errors
+/// Returns an error when a device still uses such a runtime or when a preparation fails.
+pub fn refresh_outdated_runtimes(
+    ctx: &SimctlContext,
+    image: &str,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<Vec<String>, String> {
+    let state = load_reconciled_state(ctx)?;
+    let outdated: Vec<_> = state
+        .runtimes
+        .iter()
+        .filter(|rt| is_outdated_runtime(rt, image))
+        .collect();
+    for runtime in &outdated {
+        if let Some(dev) = active_device(&state, runtime) {
+            return Err(format!(
+                "Unable to refresh runtime {} in use by active device {} ({}). Shut the device down first.",
+                runtime.runtime_identifier, dev.name, dev.udid
+            ));
+        }
+    }
+    let mut refreshed = Vec::new();
+    for runtime in outdated {
+        let input = RuntimeRefreshInput {
+            prepared_dir: &runtime.prepared_dir,
+            engine: ctx.engine,
+            image,
+            env_vars: &ctx.env_vars,
+        };
+        refresh_runtime(&input, on_progress)
+            .map_err(|err| format!("refresh {}: {err}", runtime.runtime_identifier))?;
+        refreshed.push(runtime.runtime_identifier.clone());
+    }
+    Ok(refreshed)
 }
 
 fn find_runtime_match<'a>(
@@ -365,8 +439,49 @@ mod tests {
     use crate::execute::execute_simctl;
     use crate::parse_simctl_args;
     use crate::store::{
-        DeviceSet, SessionRecord, StoredDevice, device_layout, save_device_set, save_session_record,
+        DeviceSet, SessionRecord, device_layout, save_device_set, save_session_record,
     };
+
+    #[test]
+    fn runtime_add_prepares_with_the_image_that_devices_boot() {
+        let dir = fresh_dir("add-image");
+        let engine = dir.join("podman");
+        fs::write(&engine, "#!/bin/sh\necho \"asked for $*\" >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        let dmg = dir.join("iOS_26.5.dmg");
+        fs::write(&dmg, "koly").unwrap();
+        let xip = dir.join("Xcode.xip");
+        fs::write(&xip, "xar!").unwrap();
+        let add = |image: Option<&str>| {
+            let mut env_vars = BTreeMap::from([
+                (
+                    "PATH".to_owned(),
+                    format!("{}:/usr/bin:/bin", dir.display()),
+                ),
+                ("HOME".to_owned(), dir.display().to_string()),
+            ]);
+            if let Some(image) = image {
+                env_vars.insert("XSIM_OCI_IMAGE".to_owned(), image.to_owned());
+            }
+            let ctx = SimctlContext {
+                paths: XsimPaths::from_env_map(&env_vars).unwrap(),
+                engine: ContainerEngine::Podman,
+                env_vars,
+                stdin_bytes: None,
+            };
+            exec_runtime_add(&ctx, &dmg, Some(&xip), None, None, false).stderr
+        };
+        let own = add(Some(" localhost/own:tag "));
+        assert!(own.contains("localhost/own:tag"), "{own}");
+        for none in [None, Some(" ")] {
+            let pinned = add(none);
+            assert!(
+                pinned.contains("ghcr.io/stackflip/xsim-runtime@sha256:"),
+                "{pinned}"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn fresh_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -423,7 +538,7 @@ mod tests {
     #[test]
     fn parses_runtime_list_add_delete_and_rejects_invalid_args() {
         assert_eq!(
-            parse_simctl_args(&vecs(&["runtime", "list", "--json"])).unwrap(),
+            parse_simctl_args(&vecs(&["runtime", "list", "-v", "--json"])).unwrap(),
             SimctlCommand::Runtime {
                 action: RuntimeAction::List {
                     available_only: false,
@@ -451,10 +566,11 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_simctl_args(&vecs(&["runtime", "delete", "26.5"])).unwrap(),
+            parse_simctl_args(&vecs(&["runtime", "delete", "26.5", "-n"])).unwrap(),
             SimctlCommand::Runtime {
                 action: RuntimeAction::Delete {
                     target: "26.5".to_owned(),
+                    dry_run: true,
                 }
             }
         );
@@ -464,6 +580,8 @@ mod tests {
             vec!["runtime", "add"],
             vec!["runtime", "add", "/a", "/b"],
             vec!["runtime", "delete"],
+            vec!["runtime", "delete", "--dry-run"],
+            vec!["runtime", "delete", "26.5", "26.4"],
             vec!["runtime", "list", "--bad"],
         ] {
             assert!(parse_simctl_args(&vecs(&bad)).is_err(), "{bad:?}");
@@ -560,6 +678,32 @@ mod tests {
     }
 
     #[test]
+    fn pinned_image_is_refused_on_another_architecture() {
+        let mut pin = OciImagePin::parse_toml(PINNED_OCI_TOML).unwrap();
+        "linux/amd64".clone_into(&mut pin.platform);
+        assert_eq!(check_pinned_platform(&pin, AbiHostArch::X86_64), Ok(()));
+        let err = check_pinned_platform(&pin, AbiHostArch::Aarch64).unwrap_err();
+        assert!(err.contains("linux/amd64 only"), "{err}");
+        assert!(err.contains("needs linux/arm64"), "{err}");
+        assert!(err.contains("XSIM_OCI_IMAGE"), "{err}");
+    }
+
+    #[test]
+    fn a_dry_run_names_the_runtime_and_keeps_it() {
+        let root = fresh_dir("dry-run");
+        let src = root.join("prepared-src");
+        seed_prepared_src(&src, &root.join("coresim"));
+        let ctx = test_ctx(&root);
+        let run = |args: &[&str]| execute_simctl(&parse_simctl_args(&vecs(args)).unwrap(), &ctx);
+        let added = run(&["runtime", "add", &src.display().to_string()]);
+        assert_eq!(added.exit_code, EXIT_OK, "{}", added.stderr);
+        let planned = run(&["runtime", "delete", "--dry-run", "26.5"]);
+        assert!(planned.stdout.contains("iOS-26-5"), "{}", planned.stderr);
+        assert!(ctx.paths.runtimes_dir.join("ios/26.5").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn runtime_add_list_and_delete_roundtrip_with_active_device_guard() {
         let root = fresh_dir("roundtrip");
         let src = root.join("prepared-src");
@@ -573,7 +717,11 @@ mod tests {
             parse_simctl_args(&vecs(&["runtime", "add", &dmg.display().to_string()])).unwrap();
         let dmg_out = execute_simctl(&dmg_cmd, &ctx);
         assert_ne!(dmg_out.exit_code, 0);
-        assert!(dmg_out.stderr.contains("v2-dev"), "{}", dmg_out.stderr);
+        assert!(
+            dmg_out.stderr.contains("--catalog-dir"),
+            "{}",
+            dmg_out.stderr
+        );
         assert!(!ctx.paths.runtimes_dir.exists());
 
         let add_cmd =
@@ -609,6 +757,23 @@ mod tests {
         let blocked = execute_simctl(&del_cmd, &ctx);
         assert_eq!(blocked.exit_code, EXIT_INVALID_STATE, "{}", blocked.stderr);
         assert!(ctx.paths.runtimes_dir.join("ios/26.5").exists());
+        let refresh = |image: &str| refresh_outdated_runtimes(&ctx, image, &mut |_| {});
+        assert!(refresh("new").unwrap_err().contains("in use"));
+        let same = "ghcr.io/stackflip/xsim-runtime@sha256:00";
+        assert_eq!(refresh(same), Ok(Vec::new()));
+        // Copied runtime files need a new shared cache, also with the same image.
+        let receipt = ctx
+            .paths
+            .runtimes_dir
+            .join("ios/26.5/prepared-manifest.json");
+        let text = fs::read_to_string(&receipt).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_str(&text).unwrap();
+        manifest["dyld_cache"] = serde_json::json!({
+            "path": "/tmp/dyld",
+            "verified_against_runtime": { "checked": { "/": { "inode": 0, "mtime": 0 } } }
+        });
+        fs::write(&receipt, manifest.to_string()).unwrap();
+        assert!(refresh(same).unwrap_err().contains("in use"));
 
         let layout = device_layout(&ctx.paths, udid);
         assert!(fs::remove_file(&layout.session_json).is_ok());

@@ -93,9 +93,10 @@ class MachOSegment:
 
 
 class MachOImage:
-    """Minimal bounds-checked x86_64 thin/fat Mach-O parser."""
+    """Minimal bounds-checked 64-bit thin/fat Mach-O parser."""
 
     CPU_TYPE_X86_64 = 0x01000007
+    CPU_TYPE_ARM64 = 0x0100000C
     MH_MAGIC_64 = 0xFEEDFACF
     FAT_MAGIC = 0xCAFEBABE
     LC_SEGMENT_64 = 0x19
@@ -180,11 +181,11 @@ def set_macho_platform(
     minos: int = 0x0D0000,
     sdk: int = 0x0D0000,
 ) -> None:
-    """Rewrite platform load commands on an x86_64 thin Mach-O binary to `LC_BUILD_VERSION`."""
+    """Rewrite platform load commands on a thin x86_64 or arm64 Mach-O binary to `LC_BUILD_VERSION`."""
     data = bytearray(Path(path).read_bytes())
     magic, cpu, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", data, 0)
-    if magic != MachOImage.MH_MAGIC_64 or cpu != MachOImage.CPU_TYPE_X86_64:
-        raise ValueError(f"{path} is not a thin x86_64 Mach-O")
+    if magic != MachOImage.MH_MAGIC_64 or cpu not in (MachOImage.CPU_TYPE_X86_64, MachOImage.CPU_TYPE_ARM64):
+        raise ValueError(f"{path} is not a thin x86_64 or arm64 Mach-O")
 
     platform_cmds = {0x24, 0x25, 0x2F, 0x30, 0x32}
     kept: list[bytes] = []

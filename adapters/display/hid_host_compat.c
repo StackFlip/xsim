@@ -33,18 +33,22 @@ void xsim_hid_host_clear_parent_port(void)
 }
 static int checked_caller(void *caller)
 {
-#if defined(__x86_64__)
-    struct xsim_dl_info info={0};
+    /* The lookup call and the branch on its result, in Apple's SimulatorHID. */
+#if defined(__aarch64__)
+    static const char uuid[]="a7f108fdbe9036428e8d2e6f24f16174";
+    static const unsigned char gate[]={0x4c,0x1f,0x00,0x94,0x40,0x10,0x00,0x35};
+    enum { CALL=0x557c, CALL_RETURN=0x5580 };
+#else
+    static const char uuid[]="61c8520fd96231dea5c480bcd7a4efc4";
     static const unsigned char gate[]={0xe8,0xa7,0x90,0,0,0x85,0xc0,0x0f,0x85,0x67,2,0,0};
-    if(!dladdr(caller,&info) || (uintptr_t)caller-(uintptr_t)info.base!=0x5589 ||
-       !xsim_apple_image_uuid(caller,"61c8520fd96231dea5c480bcd7a4efc4")) return 0;
-    const unsigned char *entry=(const unsigned char *)info.base+0x5584;
+    enum { CALL=0x5584, CALL_RETURN=0x5589 };
+#endif
+    struct xsim_dl_info info={0};
+    if(!dladdr(caller,&info) || (uintptr_t)caller-(uintptr_t)info.base!=CALL_RETURN ||
+       !xsim_apple_image_uuid(caller,uuid)) return 0;
+    const unsigned char *entry=(const unsigned char *)info.base+CALL;
     for(unsigned i=0;i<sizeof(gate);++i) if(entry[i]!=gate[i]) return 0;
     return 1;
-#else
-    (void)caller;
-    return 0;
-#endif
 }
 static int lookup_registration(uint32_t bootstrap,const char *name,uint32_t *port)
 {

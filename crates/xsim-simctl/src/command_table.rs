@@ -5,8 +5,10 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::execute::{SimctlContext, SimctlOutcome, execute_simctl};
+use crate::pbsync::HOST;
 use crate::{
-    EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE, parse_simctl_args,
+    EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE, SimctlCommand,
+    parse_simctl_args,
 };
 
 /// JSON Schema primitive/container type for a command parameter.
@@ -225,6 +227,61 @@ const PARAMS_CLONE: &[ParamSpec] = &[
     },
 ];
 
+const PARAMS_RENAME: &[ParamSpec] = &[
+    P_DEVICE_REQ,
+    ParamSpec {
+        name: "name",
+        description: "New display name of the simulator device",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &[],
+        binding: CliBinding::Positional,
+    },
+];
+
+const PARAMS_DIAGNOSE: &[ParamSpec] = &[
+    ParamSpec {
+        name: "output",
+        description: "Folder for the archive, or the path of the archive itself (default /tmp)",
+        kind: ParamKind::String,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::ValueFlag("--output"),
+    },
+    ParamSpec {
+        name: "device",
+        description: "Only this simulator. Default: the booted ones, or all when none is booted",
+        kind: ParamKind::String,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::ValueFlag("--udid"),
+    },
+    ParamSpec {
+        name: "all_logs",
+        description: "Also simulators that are not booted",
+        kind: ParamKind::Boolean,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::BoolFlag("--all-logs"),
+    },
+    ParamSpec {
+        name: "data_container",
+        description: "Also the files of the simulator and its apps, which can be private and large",
+        kind: ParamKind::Boolean,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::BoolFlag("--data-container"),
+    },
+    ParamSpec {
+        name: "no_archive",
+        description: "Leave a folder instead of an archive",
+        kind: ParamKind::Boolean,
+        required: false,
+        enum_values: &[],
+        binding: CliBinding::BoolFlag("--no-archive"),
+    },
+];
+
 const PARAMS_BOOT: &[ParamSpec] = &[
     P_DEVICE_REQ,
     ParamSpec {
@@ -322,6 +379,25 @@ const PARAMS_PAIR: &[ParamSpec] = &[
     ParamSpec {
         name: "phone_device",
         description: "Companion iPhone device UDID or name",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &[],
+        binding: CliBinding::Positional,
+    },
+];
+
+const PARAMS_PBSYNC: &[ParamSpec] = &[
+    ParamSpec {
+        name: "source",
+        description: "Device UDID or name whose clipboard is read",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &[],
+        binding: CliBinding::Positional,
+    },
+    ParamSpec {
+        name: "destination",
+        description: "Device UDID or name whose clipboard gets the text",
         kind: ParamKind::String,
         required: true,
         enum_values: &[],
@@ -428,10 +504,10 @@ const PARAMS_GET_CONTAINER: &[ParamSpec] = &[
     },
     ParamSpec {
         name: "container",
-        description: "Container kind (app or data)",
+        description: "app, data, groups, or the identifier of one app group",
         kind: ParamKind::String,
         required: false,
-        enum_values: &["app", "data"],
+        enum_values: &[],
         binding: CliBinding::Positional,
     },
 ];
@@ -748,7 +824,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_list",
         category: "inventory",
         summary: "List available device types, runtimes, devices, and device pairs",
-        usage: "list [devicetypes|runtimes|devices|pairs] [available] [-j|--json]",
+        usage: "list [-j|--json] [-v] [devicetypes|runtimes|devices|pairs] [<search term>|available]",
         fixed_prefix: &["list"],
         fixed_suffix: &["--json"],
         is_primary_cli: true,
@@ -848,6 +924,36 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         result_key: Some("udid"),
     },
     CommandSpec {
+        cli_verb: "diagnose",
+        rpc_method: "sim.diagnose",
+        mcp_name: "sim_diagnose",
+        category: "lifecycle",
+        summary: "Collect the logs of simulators in an archive for a bug report",
+        usage: "diagnose [-b] [--no-archive] [--all-logs] [--data-container] [--output=<path>] [--udid=<device>]",
+        fixed_prefix: &["diagnose"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: IDEMPOTENT_MUT,
+        params: PARAMS_DIAGNOSE,
+        result_key: Some("path"),
+    },
+    CommandSpec {
+        cli_verb: "rename",
+        rpc_method: "sim.rename",
+        mcp_name: "sim_rename",
+        category: "lifecycle",
+        summary: "Rename a simulator device",
+        usage: "rename <device> <name>",
+        fixed_prefix: &["rename"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: IDEMPOTENT_MUT,
+        params: PARAMS_RENAME,
+        result_key: None,
+    },
+    CommandSpec {
         cli_verb: "delete",
         rpc_method: "sim.delete",
         mcp_name: "sim_delete",
@@ -868,7 +974,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_erase",
         category: "lifecycle",
         summary: "Erase a simulator device's contents and settings",
-        usage: "erase <device|all>",
+        usage: "erase <device>...|all",
         fixed_prefix: &["erase"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -973,7 +1079,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_runtime",
         category: "lifecycle",
         summary: "List, stage or prepare, and delete iOS simulator runtimes",
-        usage: "runtime <list [available] [--json]|add <path> [--coresim-root <dir>] [--catalog-dir <dir>] [--dyld-cache-dir <dir>]|delete <id|version>>",
+        usage: "runtime <list [available] [--json]|add <path> [--coresim-root <path>] [--catalog-dir <dir>] [--dyld-cache-dir <dir>]|delete [--dry-run] <id|version>>",
         fixed_prefix: &["runtime"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1108,7 +1214,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_launch",
         category: "apps",
         summary: "Launch an installed app by bundle identifier",
-        usage: "launch <device> <bundle identifier> [args...]",
+        usage: "launch [--console|--console-pty] [--stdout=<path>] [--stderr=<path>] [--terminate-running-process] [--arch=<arch>] <device> <bundle identifier> [args...]",
         fixed_prefix: &["launch"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1123,7 +1229,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_spawn",
         category: "apps",
         summary: "Spawn a process inside the simulator environment",
-        usage: "spawn <device> <executable> [args...]",
+        usage: "spawn [-w|--wait-for-debugger] [-a <arch>|--arch=<arch>] <device> <executable> [args...]",
         fixed_prefix: &["spawn"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1152,8 +1258,8 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.get_app_container",
         mcp_name: "sim_get_app_container",
         category: "apps",
-        summary: "Print path to an installed app or data container",
-        usage: "get_app_container <device> <bundle identifier> [app|data]",
+        summary: "Print the path of an installed app, its data or its app groups",
+        usage: "get_app_container <device> <bundle identifier> [app|data|groups|<group identifier>]",
         fixed_prefix: &["get_app_container"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1178,6 +1284,21 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         result_key: None,
     },
     CommandSpec {
+        cli_verb: "appinfo",
+        rpc_method: "sim.appinfo",
+        mcp_name: "sim_appinfo",
+        category: "apps",
+        summary: "Show information about an installed application on a booted simulator",
+        usage: "appinfo <device> <app bundle identifier>",
+        fixed_prefix: &["appinfo"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: READ_ONLY,
+        params: PARAMS_BUNDLE,
+        result_key: None,
+    },
+    CommandSpec {
         cli_verb: "getenv",
         rpc_method: "sim.getenv",
         mcp_name: "sim_getenv",
@@ -1198,7 +1319,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_io",
         category: "media",
         summary: "Capture screenshots, compare PNGs, record video or add Files documents",
-        usage: "io <device> <screenshot <path>|recordVideo [-f] [--codec=h264] <path>> | io addfile <device> <path>... | io diff <before.png> <after.png> [--out <diff.png>] [--threshold <pct>] [--json]",
+        usage: "io <device> <screenshot [--type=<png|tiff|bmp|gif|jpeg>] [--mask=<ignored|alpha|black>] <path|->|recordVideo [-f] [--codec=<codec>] [--mask=<ignored|alpha|black>] [--duration=<seconds>] <path>> | io addfile <device> <path>... | io diff <before.png> <after.png> [--out <diff.png>] [--threshold <pct>] [--json]",
         fixed_prefix: &["io"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1293,6 +1414,21 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         result_key: Some("text"),
     },
     CommandSpec {
+        cli_verb: "pbsync",
+        rpc_method: "sim.pbsync",
+        mcp_name: "sim_pbsync",
+        category: "device_io",
+        summary: "Copy the clipboard text of one simulator to another",
+        usage: "pbsync [-v] [-p] <source device | host> <destination device | host>",
+        fixed_prefix: &["pbsync"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: IDEMPOTENT_MUT,
+        params: PARAMS_PBSYNC,
+        result_key: None,
+    },
+    CommandSpec {
         cli_verb: "ui",
         rpc_method: "sim.ui",
         mcp_name: "sim_ui",
@@ -1343,7 +1479,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_location",
         category: "device_io",
         summary: "Clear, set, or replay simulated GPS coordinates",
-        usage: "location <device> <clear|set <lat,lon>|start [--rate <hz>|--interval <secs>] [--speed <mps>] [--distance <m>] <lat,lon>...>",
+        usage: "location <device> <clear|set <lat,lon>|start [--rate <hz>|--interval <secs>] [--speed <mps>] [--distance <m>] <-|<lat,lon> <lat,lon>...>>",
         fixed_prefix: &["location"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1358,7 +1494,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_push",
         category: "device_io",
         summary: "Deliver a simulated APNs JSON notification",
-        usage: "push <device> <bundle identifier> <payload path|->",
+        usage: "push <device> [<bundle identifier>] <payload path|->",
         fixed_prefix: &["push"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1627,6 +1763,37 @@ pub fn params_to_simctl_argv(
     Ok((argv, stdin_bytes))
 }
 
+/// Validate `params` against `spec`, and return the command that they mean.
+///
+/// # Errors
+/// Returns [`RpcCallError`] on invalid params or parse failures.
+pub fn typed_command(
+    spec: &CommandSpec,
+    params: &Value,
+) -> Result<(SimctlCommand, Option<Vec<u8>>), RpcCallError> {
+    let (argv, stdin_bytes) = params_to_simctl_argv(spec, params)?;
+    let command = parse_simctl_args(&argv).map_err(|err| RpcCallError {
+        code: map_exit_to_rpc_code(EXIT_USAGE),
+        exit_code: EXIT_USAGE,
+        message: err.to_string(),
+    })?;
+    // The clipboard of the computer can hold a password. Only its user copies it, at the command line.
+    if let SimctlCommand::PbSync {
+        source,
+        destination,
+        ..
+    } = &command
+        && [source, destination].iter().any(|place| *place == HOST)
+    {
+        return Err(RpcCallError {
+            code: map_exit_to_rpc_code(EXIT_USAGE),
+            exit_code: EXIT_USAGE,
+            message: "sim.pbsync works between two simulators only".to_owned(),
+        });
+    }
+    Ok((command, stdin_bytes))
+}
+
 /// Validate `params` against `spec`, execute through [`execute_simctl`], and return typed JSON.
 ///
 /// # Errors
@@ -1636,12 +1803,7 @@ pub fn execute_typed_command(
     spec: &CommandSpec,
     params: &Value,
 ) -> Result<Value, RpcCallError> {
-    let (argv, stdin_override) = params_to_simctl_argv(spec, params)?;
-    let parsed = parse_simctl_args(&argv).map_err(|err| RpcCallError {
-        code: map_exit_to_rpc_code(EXIT_USAGE),
-        exit_code: EXIT_USAGE,
-        message: err.to_string(),
-    })?;
+    let (parsed, stdin_override) = typed_command(spec, params)?;
     let owned_ctx = stdin_override.map(|bytes| SimctlContext {
         paths: ctx.paths.clone(),
         engine: ctx.engine,
@@ -1983,6 +2145,17 @@ mod tests {
             params_to_simctl_argv(pbcopy, &json!({ "device": "booted", "text": "hi" })).unwrap();
         assert_eq!(pb_argv, vec!["pbcopy", "booted"]);
         assert_eq!(pb_stdin.as_deref(), Some(b"hi".as_slice()));
+
+        let pbsync = find_by_rpc("sim.pbsync").unwrap();
+        let sync = |source: &str, destination: &str| {
+            typed_command(
+                pbsync,
+                &json!({ "source": source, "destination": destination }),
+            )
+        };
+        assert!(sync("A", "B").is_ok());
+        assert!(sync("host", "B").is_err());
+        assert!(sync("A", "host").is_err());
     }
 
     #[test]
@@ -2108,6 +2281,7 @@ mod tests {
             "sim.get_app_container" => vec![
                 json!({"device": "booted", "bundle_id": "com.x.app", "container": "app"}),
                 json!({"device": "booted", "bundle_id": "com.x.app", "container": "data"}),
+                json!({"device": "booted", "bundle_id": "com.x.app", "container": "group.com.x"}),
             ],
             "sim.io" => vec![
                 json!({"device": "booted", "operation": "screenshot", "args": ["/tmp/s.png"]}),
@@ -2128,7 +2302,7 @@ mod tests {
             "sim.location" => vec![
                 json!({"device": "booted", "operation": "clear"}),
                 json!({"device": "booted", "operation": "set", "args": ["37.77,-122.41"]}),
-                json!({"device": "booted", "operation": "start", "args": ["37.7,-122.4"]}),
+                json!({"device": "booted", "operation": "start", "args": ["37.7,-122.4", "37.8,-122.5"]}),
             ],
             "sim.push" => {
                 vec![json!({"device": "booted", "bundle_id": "com.x.app", "payload": {"aps": {}}})]

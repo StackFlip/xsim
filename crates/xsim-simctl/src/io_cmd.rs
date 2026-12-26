@@ -41,6 +41,15 @@ pub(crate) fn publish(
         Err(rustix::io::Errno::NOENT) => RenameFlags::NOREPLACE,
         Err(err) => return Err(err.into()),
     };
+    publish_with_flags(dir, name, flags, write)
+}
+
+fn publish_with_flags(
+    dir: &File,
+    name: &OsStr,
+    flags: RenameFlags,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let id = crate::store::generate_uuid_v4_upper().map_err(io::Error::other)?;
     let tmp = format!(".xsim-{id}");
     let mut file = File::from(fs::openat(
@@ -178,74 +187,83 @@ fn open_local_storage_group(root: &File, name: &CStr) -> io::Result<Option<File>
     .then_some(dir))
 }
 
-// Podman maps the mobile user to a subordinate UID. Reopen the pinned paths
-// inside its user namespace without following links, checking each inode
-// against the host's open descriptor before creating any document.
-const COPY_DOCUMENT: &str = r"
-import os, pathlib, secrets, signal, sys
-DIR = os.O_DIRECTORY | os.O_NOFOLLOW
-CHUNK_BYTES = 64 * 1024
-STORAGE = 'File Provider Storage'
+fn reopen(path: &Path, flags: OFlags, dev: u64, ino: u64) -> io::Result<File> {
+    let file = open_path(path, flags | OFlags::NONBLOCK)?;
+    let meta = file.metadata()?;
+    if (meta.dev(), meta.ino()) != (dev, ino) {
+        return Err(io::Error::other(
+            "document or container changed during import",
+        ));
+    }
+    Ok(file)
+}
 
-def reopen(path, dev, ino, flags):
-    parts = pathlib.Path(path)
-    fd = os.open(parts.anchor or '.', DIR)
-    for part in parts.parent.parts:
-        if part == parts.anchor:
-            continue
-        parent = fd
-        fd = os.open(part, DIR, dir_fd=parent)
-        os.close(parent)
-    target = os.open(parts.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-    os.close(fd)
-    info = os.fstat(target)
-    if (info.st_dev, info.st_ino) != (int(dev), int(ino)):
-        sys.exit('document or container changed during import')
-    return target
+/// Reopen both paths inside Podman's user namespace, matching the host's pinned descriptors.
+///
+/// # Errors
+/// Rejects malformed arguments, changed identities and failed imports.
+pub fn import_mapped_document(args: &[String]) -> io::Result<()> {
+    let [group, dev, ino, path, file_dev, file_ino, limit] = args else {
+        return Err(io::Error::other("invalid document arguments"));
+    };
+    let number = |s: &str| s.parse::<u64>().map_err(io::Error::other);
+    let dir = reopen(
+        Path::new(group),
+        OFlags::RDONLY | OFlags::DIRECTORY,
+        number(dev)?,
+        number(ino)?,
+    )?;
+    let path = Path::new(path);
+    let source = reopen(path, OFlags::RDONLY, number(file_dev)?, number(file_ino)?)?;
+    copy_document(&dir, source, path, number(limit)?.min(MAX_DOCUMENT_BYTES))
+}
 
-signal.signal(signal.SIGTERM, lambda *_: sys.exit('copy timed out'))
-group, dev, ino, source, source_dev, source_ino, max_bytes = sys.argv[1:]
-limit = int(max_bytes)
-root = reopen(group, dev, ino, DIR)
-src = reopen(source, source_dev, source_ino, os.O_RDONLY)
-owner = os.fstat(root)
-try:
-    os.mkdir(STORAGE, 0o755, dir_fd=root)
-    created = True
-except FileExistsError:
-    created = False
-dest = os.open(STORAGE, DIR, dir_fd=root)
-if created:
-    os.fchown(dest, owner.st_uid, owner.st_gid)
-tmp = '.xsim-' + secrets.token_hex(16)
-fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=dest)
-try:
-    with os.fdopen(src,'rb') as reader, os.fdopen(fd,'wb') as writer:
-        remaining = os.fstat(src).st_size
-        if remaining > limit:
-            sys.exit('document exceeds size limit')
-        copied = 0
-        while remaining:
-            chunk = reader.read(min(CHUNK_BYTES, remaining))
-            if not chunk:
-                sys.exit('document truncated during import')
-            copied += len(chunk)
-            if copied > limit:
-                sys.exit('document exceeds size limit')
-            writer.write(chunk)
-            remaining -= len(chunk)
-        if reader.read(1):
-            sys.exit('document grew during import')
-        writer.flush()
-        os.fchown(fd,owner.st_uid,owner.st_gid)
-        os.fsync(fd)
-    os.link(tmp, os.path.basename(source), src_dir_fd=dest, dst_dir_fd=dest, follow_symlinks=False)
-finally:
-    try:
-        os.unlink(tmp,dir_fd=dest)
-    except FileNotFoundError:
-        pass
-";
+fn match_owner(file: &File, owner: &std::fs::Metadata) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if (meta.uid(), meta.gid()) != (owner.uid(), owner.gid()) {
+        fs::fchown(
+            file,
+            Some(fs::Uid::from_raw(owner.uid())),
+            Some(fs::Gid::from_raw(owner.gid())),
+        )?;
+    }
+    Ok(())
+}
+
+fn copy_document(dir: &File, mut source: File, path: &Path, limit: u64) -> io::Result<()> {
+    const STORAGE: &str = "File Provider Storage";
+    let info = source.metadata()?;
+    if !info.is_file() || info.len() > limit {
+        return Err(io::Error::other(
+            "expected a regular document within size limit",
+        ));
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing document name"))?;
+    let owner = dir.metadata()?;
+    let created = match fs::mkdirat(dir, STORAGE, Mode::from_raw_mode(0o755)) {
+        Ok(()) => true,
+        Err(rustix::io::Errno::EXIST) => false,
+        Err(err) => return Err(err.into()),
+    };
+    let dest = File::from(fs::openat(
+        dir,
+        STORAGE,
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    if created {
+        match_owner(&dest, &owner)?;
+    }
+    publish_with_flags(&dest, name, RenameFlags::NOREPLACE, |out| {
+        let n = io::copy(&mut source.by_ref().take(info.len()), out)?;
+        if n != info.len() || source.read(&mut [0])? != 0 {
+            return Err(io::Error::other("document changed during import"));
+        }
+        match_owner(out, &owner)
+    })
+}
 
 fn copy_documents_with_limit(
     data: &Path,
@@ -268,14 +286,14 @@ fn copy_documents_with_limit(
         if info.len() > max_bytes {
             return Err(io::Error::other("document exceeds size limit"));
         }
-        let mut cmd = if needs_unshare {
-            let mut cmd = Command::new("podman");
-            cmd.args(["unshare", "python3"]);
-            cmd
-        } else {
-            Command::new("python3")
-        };
-        cmd.args(["-I", "-c", COPY_DOCUMENT])
+        if !needs_unshare {
+            copy_document(&dir, file, path, max_bytes)?;
+            continue;
+        }
+        let mut cmd = Command::new("podman");
+        cmd.arg("unshare")
+            .arg(std::env::current_exe()?)
+            .args(["internal", "import-document"])
             .arg(&group)
             .arg(owner.dev().to_string())
             .arg(owner.ino().to_string())
@@ -357,6 +375,11 @@ mod tests {
         std::fs::write(&small, b"ok").unwrap();
         std::fs::write(&big, b"too-large").unwrap();
 
+        let old = File::open(&small).unwrap();
+        std::fs::remove_file(&small).unwrap();
+        std::fs::write(&small, b"ok").unwrap();
+        let info = old.metadata().unwrap();
+        assert!(reopen(&small, OFlags::RDONLY, info.dev(), info.ino()).is_err());
         copy_documents_with_limit(&data, &[small], ContainerEngine::Podman, 4).unwrap();
         assert_eq!(
             std::fs::read(local.join("File Provider Storage/small.txt")).unwrap(),
