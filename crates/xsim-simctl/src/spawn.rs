@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufRead as _, BufReader, Read, Write as _};
 use std::os::fd::AsFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
@@ -37,20 +37,35 @@ const EXIT_SIGPIPE: i32 = 141;
 /// The head of the error output that the fault log keeps.
 const FAULT_HEAD_BYTES: u64 = 4096;
 
+/// Read by the launcher in the container.
+const WAIT_FOR_DEBUGGER_ENV: &str = "XSIM_SPAWN_WAIT_FOR_DEBUGGER";
+
+pub(crate) struct Options<'a> {
+    pub(crate) arch: Option<&'a str>,
+    /// Start the program stopped, before its first instruction.
+    pub(crate) wait_for_debugger: bool,
+    pub(crate) stream_stdio: bool,
+}
+
 pub(crate) fn exec_spawn(
     ctx: &SimctlContext,
     selector: &str,
     program: (&str, &[String]),
-    arch: Option<&str>,
-    stream_stdio: bool,
+    options: &Options<'_>,
 ) -> SimctlOutcome {
     let (binary, args) = program;
+    if options.wait_for_debugger && !options.stream_stdio {
+        return SimctlOutcome::err(
+            EXIT_UNSUPPORTED,
+            format!("simctl spawn {binary}: waiting for a debugger works at the command line only"),
+        );
+    }
     let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
         Ok(tuple) => tuple,
         Err(out) => return out,
     };
     let runtime = find_device_runtime(&runtimes, &dev);
-    if let Some(reason) = refuse_arch(arch, runtime) {
+    if let Some(reason) = refuse_arch(options.arch, runtime) {
         return SimctlOutcome::err(EXIT_UNSUPPORTED, format!("simctl spawn {binary}: {reason}"));
     }
     let root = runtime.map(|rt| {
@@ -65,9 +80,14 @@ pub(crate) fn exec_spawn(
         Ok(None) => return SimctlOutcome::err(EXIT_NO_PROGRAM, NO_PROGRAM.to_owned()),
         Err(err) => return SimctlOutcome::err(1, format!("simctl spawn {binary}: {err}")),
     };
-    let child_env = extract_simctl_child_env(&ctx.env_vars);
-    if stream_stdio {
-        return match stream(&record, &program, args, child_env) {
+    let mut child_env = extract_simctl_child_env(&ctx.env_vars);
+    if options.stream_stdio {
+        let mut notice = None;
+        if options.wait_for_debugger {
+            child_env.insert(WAIT_FOR_DEBUGGER_ENV.to_owned(), "1".to_owned());
+            notice = Some(dev.udid.clone());
+        }
+        return match stream(&record, &program, args, child_env, notice) {
             Ok((exit_code, stderr)) => SimctlOutcome {
                 exit_code,
                 stdout: String::new(),
@@ -189,6 +209,7 @@ fn stream(
     program: &Program,
     args: &[String],
     mut child_env: BTreeMap<String, String>,
+    waits_in: Option<String>,
 ) -> Result<(i32, String), String> {
     let engine = ContainerEngine::parse_name(&record.engine).map_err(|e| e.to_string())?;
     let spawn_env_path = record.session_dir.join("spawn-env.json");
@@ -232,7 +253,7 @@ fn stream(
         )
         .arg(program.copy_in_container(&record.session_dir))
         .args(launcher);
-    let run = follow_with_own_input(&mut command, &logs)?;
+    let run = follow_with_own_input(&mut command, &logs, waits_in)?;
     let head = logs.error_head();
     record_spawn_fault_if_any(
         &record.session_dir.join("logs"),
@@ -336,7 +357,11 @@ struct Run {
     launcher_stderr: String,
 }
 
-fn follow_with_own_input(command: &mut Command, logs: &SpawnLogs) -> Result<Run, String> {
+fn follow_with_own_input(
+    command: &mut Command,
+    logs: &SpawnLogs,
+    waits_in: Option<String>,
+) -> Result<Run, String> {
     end_on_interrupt()?;
     let own_input = io::stdin()
         .as_fd()
@@ -347,10 +372,23 @@ fn follow_with_own_input(command: &mut Command, logs: &SpawnLogs) -> Result<Run,
         command,
         &logs.files,
         &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        &mut io::stderr(),
+        move |line| {
+            if let Some(notice) = waits_in.as_deref().and_then(|udid| wait_notice(udid, line)) {
+                drop(writeln!(io::stderr(), "{notice}"));
+            }
+        },
     );
     feed.finish();
     run
+}
+
+/// What to tell the user once the launcher names the PID of a program that waits.
+fn wait_notice(udid: &str, launcher_line: &str) -> Option<String> {
+    let (_, pid) = launcher_line.split_once("launch_sim_spawn result=0 actual_child_pid=")?;
+    Some(format!(
+        "Waiting for a debugger: PID {pid}. Attach with `simctl debugserver serve {udid} --pid {pid}`."
+    ))
 }
 
 fn follow(
@@ -358,6 +396,7 @@ fn follow(
     logs: &AppLogs,
     out: &mut dyn io::Write,
     err: &mut dyn io::Write,
+    on_launcher_line: impl FnMut(&str) + Send + 'static,
 ) -> Result<Run, String> {
     let mut child = command
         .stdin(Stdio::piped())
@@ -367,8 +406,8 @@ fn follow(
         .process_group(0)
         .spawn()
         .map_err(|e| format!("cannot run the engine: {e}"))?;
-    let launcher_stdout = read_in_background(child.stdout.take());
-    let launcher_stderr = read_in_background(child.stderr.take());
+    let launcher_stdout = read_in_background(child.stdout.take(), on_launcher_line);
+    let launcher_stderr = read_in_background(child.stderr.take(), |_| {});
     let copied = logs.copy_until_exit(&mut child, "", out, err);
     let status = end(&mut child)?;
     let exit_code = match copied {
@@ -392,13 +431,23 @@ fn end(child: &mut Child) -> Result<Option<i32>, String> {
         .map_err(|e| format!("cannot wait for the engine: {e}"))
 }
 
-fn read_in_background(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<String> {
+fn read_in_background(
+    pipe: Option<impl Read + Send + 'static>,
+    mut on_line: impl FnMut(&str) + Send + 'static,
+) -> thread::JoinHandle<String> {
     thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            drop(pipe.read_to_end(&mut bytes));
+        let mut text = String::new();
+        if let Some(pipe) = pipe {
+            let mut pipe = BufReader::new(pipe);
+            let mut line = Vec::new();
+            while pipe.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+                let read = String::from_utf8_lossy(&line);
+                on_line(read.trim_end());
+                text.push_str(&read);
+                line.clear();
+            }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        text
     })
 }
 
@@ -449,6 +498,20 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn says_how_to_attach_to_a_program_that_waits() {
+        let line = "Original launch_sim_spawn result=0 actual_child_pid=5015";
+        let notice = wait_notice("U", line).unwrap();
+        assert!(notice.contains("PID 5015. "), "{notice}");
+        assert!(notice.contains("debugserver serve U --pid 5015`"));
+        for other in [
+            "",
+            "Original launch_sim_spawn result=22 actual_child_pid=-1",
+        ] {
+            assert_eq!(wait_notice("U", other), None);
+        }
+    }
 
     struct TempDir(PathBuf);
 
@@ -580,7 +643,7 @@ mod tests {
         let logs = SpawnLogs::create(&dir.0).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut command = fake_launcher(&logs, r"printf 'a\xff\n'; echo bad >&2; exit 7");
-        let run = follow(&mut command, &logs.files, &mut out, &mut err).unwrap();
+        let run = follow(&mut command, &logs.files, &mut out, &mut err, |_| {}).unwrap();
         assert_eq!(run.exit_code, 7, "{}", run.launcher_stderr);
         assert_eq!(
             (out.as_slice(), err.as_slice()),
@@ -610,7 +673,14 @@ mod tests {
         let logs = SpawnLogs::create(&dir.0).unwrap();
         let started = Instant::now();
         let mut command = fake_launcher(&logs, "echo one; exec sleep 60");
-        let run = follow(&mut command, &logs.files, &mut Closed, &mut Vec::new()).unwrap();
+        let run = follow(
+            &mut command,
+            &logs.files,
+            &mut Closed,
+            &mut Vec::new(),
+            |_| {},
+        )
+        .unwrap();
         assert_eq!(run.exit_code, EXIT_SIGPIPE);
         assert!(started.elapsed() < Duration::from_secs(20));
     }

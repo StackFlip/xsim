@@ -181,6 +181,7 @@ pub enum SimctlCommand {
         binary: String,
         args: Vec<String>,
         arch: Option<String>,
+        wait_for_debugger: bool,
     },
     /// `simctl launch [options] <device> <bundle-id> [args...]`
     Launch {
@@ -810,8 +811,13 @@ fn parse_pair_args(
 
 fn parse_spawn(mut args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     let mut arch = None;
-    // `-w` (wait for a debugger) and `-s` (without a booted device) are not supported.
+    let mut wait_for_debugger = false;
+    // `-s` (without a booted device) is not supported.
     while let Some((flag, tail)) = args.split_first().filter(|(flag, _)| flag.starts_with('-')) {
+        if matches!(flag.as_str(), "-w" | "--wait-for-debugger") {
+            (wait_for_debugger, args) = (true, tail);
+            continue;
+        }
         (arch, args) = match (flag.split_once('='), tail.split_first()) {
             (Some(("--arch", value)), _) if !value.is_empty() => (Some(value.to_owned()), tail),
             (None, Some((value, tail))) if flag == "-a" => (Some(value.clone()), tail),
@@ -840,6 +846,7 @@ fn parse_spawn(mut args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         binary: binary.clone(),
         args: tail.to_vec(),
         arch,
+        wait_for_debugger,
     })
 }
 
@@ -955,13 +962,19 @@ mod tests {
 
     #[test]
     fn spawn_takes_the_program_type_before_the_device() {
-        for flags in [&["-a", "arm64"][..], &["--arch=arm64"], &[]] {
+        for (flags, arch, wait_for_debugger) in [
+            (&["-a", "arm64"][..], Some("arm64"), false),
+            (&["--arch=arm64", "-w"], Some("arm64"), true),
+            (&["--wait-for-debugger"], None, true),
+            (&[], None, false),
+        ] {
             let args = [&["spawn"], flags, &["booted", "ls", "-a", "/"]].concat();
             let expected = SimctlCommand::Spawn {
                 device: "booted".to_owned(),
                 binary: "ls".to_owned(),
                 args: vecs(&["-a", "/"]),
-                arch: (!flags.is_empty()).then(|| "arm64".to_owned()),
+                arch: arch.map(str::to_owned),
+                wait_for_debugger,
             };
             assert_eq!(parse_simctl_args(&vecs(&args)), Ok(expected), "{flags:?}");
         }
@@ -970,7 +983,6 @@ mod tests {
             &["--arch="],
             &["--arch", "arm64"],
             &["-s"],
-            &["-w"],
             &["--standalone"],
         ] {
             let args = [&["spawn"], bad, &["booted", "ls"]].concat();

@@ -1,6 +1,7 @@
 /* Ask original liblaunch_sim to spawn and wait in its actual original child.
- * Private ABI inferred from the pinned Intel export disassembly. Flag bit1
- * remains unused until its meaning is proved. No bootstrap replacement. */
+ * Private ABI inferred from the pinned Intel export disassembly. Observed with a
+ * test program: flag 1 leaves the child stopped before its first instruction,
+ * flags 2 and 4 change nothing visible. No bootstrap replacement. */
 #include "display/apple_image.h"
 #include "bootstrap_launch_timeout.h"
 #include "bootstrap_runtime_launch_gate.h"
@@ -26,22 +27,30 @@ extern int dlclose(void *);
 #error "Unsupported simulator architecture"
 #endif
 
+#define XSIM_LAUNCH_STOPPED 1
+#define XSIM_WAIT_FOR_DEBUGGER_ENV "XSIM_SPAWN_WAIT_FOR_DEBUGGER"
+
 extern unsigned alarm(unsigned);
 extern void (*signal(int, void (*)(int)))(int);
 extern long write(int, const void *, unsigned long);
 extern void _exit(int);
 
 /* The launcher runs under `env -i`; the timeout travels in the child envp after `--`. */
-static unsigned xsim_launch_timeout(char *const *envp)
+static const char *xsim_child_setting(char *const *envp, const char *key)
 {
-    const char key[] = XSIM_LAUNCH_TIMEOUT_ENV "=";
     for (; envp && *envp; ++envp) {
         const char *entry = *envp;
         unsigned i = 0;
         while (key[i] && entry[i] == key[i]) ++i;
-        if (!key[i]) return xsim_parse_timeout(entry + i);
+        if (!key[i] && entry[i] == '=') return entry + i + 1;
     }
-    return xsim_parse_timeout(getenv(XSIM_LAUNCH_TIMEOUT_ENV));
+    return 0;
+}
+
+static unsigned xsim_launch_timeout(char *const *envp)
+{
+    const char *seconds = xsim_child_setting(envp, XSIM_LAUNCH_TIMEOUT_ENV);
+    return xsim_parse_timeout(seconds ? seconds : getenv(XSIM_LAUNCH_TIMEOUT_ENV));
 }
 
 static void xsim_on_alarm(int sig)
@@ -83,10 +92,11 @@ int main(int argc, char **argv)
     signal(14, xsim_on_alarm);
     alarm(xsim_launch_timeout(argv + split + 1));
     int pid = -1;
-    printf("Original launch_sim_spawn image=%s label=%s path=%s flags=0 cpu=0x%x stdin_fd=-1 stdout_fd=%d stderr_fd=%d default_stdio=%d\n",
-           image.path, argv[2], argv[6], XSIM_SPAWN_CPUTYPE, output, error, use_default_stdio); fflush(0);
+    const uint64_t flags = xsim_child_setting(argv + split + 1, XSIM_WAIT_FOR_DEBUGGER_ENV) ? XSIM_LAUNCH_STOPPED : 0;
+    printf("Original launch_sim_spawn image=%s label=%s path=%s flags=%llu cpu=0x%x stdin_fd=-1 stdout_fd=%d stderr_fd=%d default_stdio=%d\n",
+           image.path, argv[2], argv[6], (unsigned long long)flags, XSIM_SPAWN_CPUTYPE, output, error, use_default_stdio); fflush(0);
     int result = spawn(argv[2], argv[6], argv + 6, argv + split + 1, argv[3],
-                       -1, output, error, XSIM_SPAWN_CPUTYPE, 0, &pid);
+                       -1, output, error, XSIM_SPAWN_CPUTYPE, flags, &pid);
     printf("Original launch_sim_spawn result=%d actual_child_pid=%d\n", result, pid); fflush(0);
     if (output >= 0) close(output);
     if (error >= 0) close(error);

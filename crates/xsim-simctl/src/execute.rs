@@ -208,7 +208,15 @@ fn execute_simctl_with_stdio(
             binary,
             args,
             arch,
-        } => crate::spawn::exec_spawn(ctx, device, (binary, args), arch.as_deref(), stream_stdio),
+            wait_for_debugger,
+        } => {
+            let options = crate::spawn::Options {
+                arch: arch.as_deref(),
+                wait_for_debugger: *wait_for_debugger,
+                stream_stdio,
+            };
+            crate::spawn::exec_spawn(ctx, device, (binary, args), &options)
+        }
         SimctlCommand::Launch {
             device,
             bundle_id,
@@ -3444,6 +3452,7 @@ mod tests {
                 binary: "/usr/bin/true".to_owned(),
                 args: Vec::new(),
                 arch: None,
+                wait_for_debugger: false,
             },
         ] {
             let err_out = execute_simctl(&cmd, &ctx);
