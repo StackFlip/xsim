@@ -2,6 +2,29 @@
 
 `xsim` ships standalone Linux x86_64 host binaries alongside distro package metadata, PolicyKit onboarding rules, a digest-pinned OCI runtime image, a GPL-3.0 upstream-fork source archive, and Ed25519-signed release manifests ([ADR-0001](adr/0001-product-scope-simctl-parity-and-licensing.md), [ADR-0002](adr/0002-host-native-gpud-and-rootless-podman-isolation.md)).
 
+## Branches and release notes
+
+Start branches from `develop` and send normal pull requests there. When ready
+to ship, merge `develop` into `main` with the commit history intact. Wait for
+CI on `main`, then tag the tested commit there. Select `main` for manual release
+runs. The release workflow rejects tags outside the history of `main`.
+Merge any release-only fixes back into `develop`.
+
+Preview the notes offline with `just release-notes <version>`. The
+[GitHub releases](https://github.com/StackFlip/xsim/releases) show the
+version, change and contributor counts, up to seven highlights and a folded
+changelog. Write commit subjects and PR descriptions that explain what users
+can do and how to migrate. The comparison starts at the previous release tag,
+preferring a previous stable tag for stable releases.
+
+The release job adds GitHub's generated notes. If the Actions secret
+`OPENAI_API_KEY` is set, it sends commit subjects and short PR excerpts to
+OpenAI for highlights. Without a key or if a service fails, Git history
+still supplies the notes. Use `feat:` for highlights, `fix:` and `perf:` for
+counts, and `feat!:` or `fix!:` for breaking changes. A matching section in
+[CHANGELOG.md](../CHANGELOG.md) is optional. Its introduction and breaking
+changes stay visible above the full list.
+
 ## Release Artifacts
 
 Every release is assembled and verified by [`packaging/build_release.py`](../packaging/build_release.py):
@@ -130,7 +153,7 @@ are assembled through QEMU, which needs Linux 6.7 or newer and Podman.
 All three workflows fetch locked Cargo dependencies before offline Rust steps.
 
 - [CI](../.github/workflows/ci.yml) runs `just check` on pushes and pull
-  requests to `main` with Rust 1.100.1 and `uv sync --locked`.
+  requests to `develop` and `main` with Rust 1.100.1 and `uv sync --locked`.
 - [Multi-arch smoke](../.github/workflows/oci-multiarch-smoke.yml) checks
   adapter provenance, compiles adapters and runs OCI and Rust core tests on
   x86_64 and arm64 for relevant pull requests, weekly runs and manual runs.
@@ -142,10 +165,7 @@ All three workflows fetch locked Cargo dependencies before offline Rust steps.
   for local signing. Tag pushes use `https://releases.stackflip.dev/xsim`.
   If `COSIGN_PRIVATE_KEY` is configured, the signing step logs in to GHCR
   and signs the pinned image digest. Set `COSIGN_PASSWORD` for an encrypted key.
-  Tag pushes also draft the GitHub release without files. Its notes start with
-  the section of the version in [CHANGELOG.md](../CHANGELOG.md) and list all
-  commits since the previous tag below it. The job fails without that section.
-  Preview them with `just release-notes <version>`.
+  Tag pushes also draft the GitHub release with [generated notes](#branches-and-release-notes) and no files.
 
 For a full release, follow the local procedure above to assemble the GPL and
 OCI archives alongside the host packages, sign the release manifest and

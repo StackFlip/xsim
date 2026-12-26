@@ -103,6 +103,10 @@ Wait for `simctl bootstatus` before driving SpringBoard Home; `simctl boot` retu
 
 ## Documentation & Community
 
+Open pull requests against `develop`. Releases are tagged on `main`.
+See the [release guide](docs/releasing.md#branches-and-release-notes) and
+[release notes](https://github.com/StackFlip/xsim/releases).
+
 - [Portability Matrix](docs/portability-matrix.md): verified Linux hosts, container engines, and iOS 26.5 coverage.
 - [Configuration](docs/configuration.md): CI profiles, memory limits, GPU sharing, readiness timeouts, and streaming options.
 - [Parity Notes](docs/PARITY.md): accessibility snapshots, XCTest coverage, and repeatable probes.

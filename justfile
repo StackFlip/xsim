@@ -34,9 +34,9 @@ rust-check:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --offline
     cargo test --workspace --offline
 
-# Print the GitHub release notes that a version would get
+# Preview release notes offline from Git history
 release-notes version:
-    python3 -B packaging/release_notes.py {{version}}
+    python3 -B packaging/release_notes.py {{quote(version)}}
 
 # Run full offline verification suite
 check: typecheck lint py-test rust-check

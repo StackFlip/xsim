@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [develop, main]
   pull_request:
-    branches: [main]
+    branches: [develop, main]
 
 # Only newer commits on the same PR supersede a running check.
 concurrency:
@@ -44,7 +44,7 @@ jobs:
             !target/debug/build/xsim-*/**
           key: rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '**/Cargo.toml', '.github/workflows/ci.yml') }}
       - run: just check
-      - name: Save compiled Rust dependencies after a successful main build
+      - name: Save compiled Rust dependencies after a successful branch build
         if: github.event_name == 'push' && steps.rust-deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:

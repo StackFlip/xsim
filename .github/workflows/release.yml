@@ -15,20 +15,44 @@ on:
       - "v*"
 
 jobs:
-  draft-release:
-    if: github.event_name == 'push'
+  prepare:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 0 # The release notes list the commits since the previous tag.
-      - name: Write release notes from CHANGELOG.md
+          fetch-depth: 0
+      - name: Require a release commit on main
         run: |
-          python3 packaging/release_notes.py "${GITHUB_REF_NAME}" --output release-notes.md
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main || {
+            echo "::error::Merge develop into main before tagging the release."
+            exit 1
+          }
+
+  draft-release:
+    needs: prepare
+    if: github.event_name == 'push'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Generate release notes from commits and pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          python3 packaging/release_notes.py "${VERSION}" --github --output release-notes.md
           cat release-notes.md >> "${GITHUB_STEP_SUMMARY}"
+
       - name: Create or update the draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -57,6 +81,7 @@ jobs:
           esac
 
   build-and-sign:
+    needs: prepare
     runs-on: blacksmith-8vcpu-ubuntu-2404
     permissions:
       contents: read
