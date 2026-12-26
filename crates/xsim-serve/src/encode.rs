@@ -265,6 +265,7 @@ pub fn encode_bgra_to_jpeg_pure_into_view(
 pub struct FramePacer {
     interval: Duration,
     next_emit: Instant,
+    budget_at: Option<Instant>,
 }
 
 impl FramePacer {
@@ -274,7 +275,26 @@ impl FramePacer {
         Self {
             interval: Duration::from_secs(1) / fps.max(1),
             next_emit: now,
+            budget_at: None,
         }
+    }
+
+    pub(crate) const fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    /// Allow short bursts for IDRs, then pace new input at the software
+    /// encoder's target bitrate. Never discard an already encoded reference.
+    pub(crate) fn charge_payload(&mut self, now: Instant, bytes: usize, bits_per_second: u64) {
+        const BURST: Duration = Duration::from_millis(250);
+        let earliest = now.checked_sub(BURST).unwrap_or(now);
+        // Forced IDRs bypass pacing. Don't accumulate unbounded debt from them.
+        let base = self.budget_at.unwrap_or(earliest).clamp(earliest, now);
+        let bits = (bytes as u64).saturating_mul(8);
+        let cost = Duration::from_nanos(bits.saturating_mul(1_000_000_000) / bits_per_second);
+        let due = base + cost;
+        self.budget_at = Some(due);
+        self.next_emit = self.next_emit.max(due);
     }
 
     /// Time remaining until the next frame may be emitted (zero when due).
@@ -346,6 +366,7 @@ impl H264StreamEncoder {
     }
 
     /// Encode one frame and return an `AVCC` 4-byte length-prefixed `H.264` payload.
+    /// A skipped frame returns an empty vector.
     ///
     /// # Errors
     /// Returns an error if no in-process codec is available or native encoding fails.
@@ -419,7 +440,11 @@ impl H264StreamEncoder {
         let annexb = active
             .codec
             .encode_annexb_view(frame, force_idr || first_frame)?;
-        annexb_to_avcc_into(&annexb, out)?;
+        if annexb.is_empty() && active.codec.kind() == H264BackendKind::Openh264 {
+            out.clear();
+        } else {
+            annexb_to_avcc_into(&annexb, out)?;
+        }
         Ok(active.codec.kind())
     }
 }
@@ -498,6 +523,21 @@ mod tests {
             received_at: Instant::now(),
             pixels: Arc::from(pixels),
         }
+    }
+
+    #[test]
+    fn software_bitrate_pacing_absorbs_bursts_then_limits_sustained_output() {
+        let start = Instant::now() + Duration::from_secs(1);
+        let mut pacer = FramePacer::new(60, start);
+        // 100 kB/s allows a 25 kB burst. Two 20 kB frames cost 400 ms.
+        pacer.charge_payload(start, 20_000, 800_000);
+        assert!(pacer.remaining(start).is_zero());
+        let next = start + Duration::from_millis(20);
+        pacer.charge_payload(next, 20_000, 800_000);
+        assert_eq!(pacer.remaining(next), Duration::from_millis(130));
+        let idle = start + Duration::from_secs(5);
+        pacer.charge_payload(idle, 30_000, 800_000);
+        assert_eq!(pacer.remaining(idle), Duration::from_millis(50));
     }
 
     #[test]

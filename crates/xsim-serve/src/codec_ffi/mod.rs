@@ -245,31 +245,13 @@ fn fill_i420(frame: FrameView<'_>, min_dim: u32, out: &mut I420Frame) -> Result<
     u_plane.resize(cw.saturating_mul(ch), 128);
     v_plane.resize(cw.saturating_mul(ch), 128);
 
-    let is_rgba = frame.pixel_format == XSIM_FRAME_RGBA;
-    let src_w = usize::try_from(frame.width).unwrap_or(1);
-    let src_h = usize::try_from(frame.height).unwrap_or(1);
-    let stride = usize::try_from(frame.bytes_per_row).unwrap_or(0);
-
-    for row in 0..height {
-        let sy = row.min(src_h.saturating_sub(1));
-        for col in 0..width {
-            let sx = col.min(src_w.saturating_sub(1));
-            let (red, green, blue) = sample_rgb(frame.pixels, sy, sx, stride, is_rgba);
-            if let Some(y_slot) = y_plane.get_mut(row * width + col) {
-                *y_slot = rgb_to_y(red, green, blue);
-            }
-            if row % 2 == 0 && col % 2 == 0 {
-                let c_idx = (row / 2) * cw + (col / 2);
-                if let Some(u_slot) = u_plane.get_mut(c_idx) {
-                    *u_slot = rgb_to_u(red, green, blue);
-                }
-                if let Some(v_slot) = v_plane.get_mut(c_idx) {
-                    *v_slot = rgb_to_v(red, green, blue);
-                }
-            }
+    let mut chroma = u_plane.iter_mut().zip(v_plane);
+    fill_rows(frame, width, y_plane, |u, v| {
+        if let Some((dst_u, dst_v)) = chroma.next() {
+            *dst_u = u;
+            *dst_v = v;
         }
-    }
-    Ok(())
+    })
 }
 
 /// Convert `RawFrame` (`BGRA` or `RGBA`) to semi-planar `NV12` (`Y` + interleaved `UV`).
@@ -301,27 +283,64 @@ fn fill_nv12(
     );
     y_plane.resize(width.saturating_mul(height), 0);
     uv_plane.resize(width.saturating_mul(height / 2), 128);
-    let is_rgba = frame.pixel_format == XSIM_FRAME_RGBA;
-    let src_w = usize::try_from(frame.width).unwrap_or(1);
-    let src_h = usize::try_from(frame.height).unwrap_or(1);
-    let stride = usize::try_from(frame.bytes_per_row).unwrap_or(0);
+    // An odd output width has only room for U in the final pair of each row.
+    let mut chroma = uv_plane
+        .chunks_mut(width.max(1))
+        .flat_map(|row| row.chunks_mut(2));
+    fill_rows(frame, width, y_plane, |u, v| match chroma.next() {
+        Some([dst_u, dst_v]) => {
+            *dst_u = u;
+            *dst_v = v;
+        }
+        Some([dst_u]) => *dst_u = u,
+        _ => {}
+    })
+}
 
-    for row in 0..height {
-        let sy = row.min(src_h.saturating_sub(1));
-        for col in 0..width {
-            let sx = col.min(src_w.saturating_sub(1));
-            let (red, green, blue) = sample_rgb(frame.pixels, sy, sx, stride, is_rgba);
-            if let Some(y_slot) = y_plane.get_mut(row * width + col) {
-                *y_slot = rgb_to_y(red, green, blue);
-            }
-            if row % 2 == 0 && col % 2 == 0 {
-                let uv_idx = (row / 2) * width + col;
-                if let Some(u_slot) = uv_plane.get_mut(uv_idx) {
-                    *u_slot = rgb_to_u(red, green, blue);
-                }
-                if let Some(v_slot) = uv_plane.get_mut(uv_idx + 1) {
-                    *v_slot = rgb_to_v(red, green, blue);
-                }
+/// Convert validated rows, excluding stride padding before replicating the edge.
+/// Both layouts sample chroma at the top left of each 2x2 block.
+fn fill_rows(
+    frame: FrameView<'_>,
+    width: usize,
+    y_plane: &mut [u8],
+    mut write_uv: impl FnMut(u8, u8),
+) -> Result<(), String> {
+    let stride = frame.bytes_per_row as usize;
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let rgb = |&[a, g, c, _]: &[u8; 4]| {
+        let (r, b) = if frame.pixel_format == XSIM_FRAME_RGBA {
+            (a, c)
+        } else {
+            (c, a)
+        };
+        (i32::from(r), i32::from(g), i32::from(b))
+    };
+    for (row, dst) in y_plane.chunks_exact_mut(width.max(1)).enumerate() {
+        let start = row.min(src_h - 1) * stride;
+        let bytes = frame
+            .pixels
+            .get(start..start + src_w * 4)
+            .ok_or("missing pixel row")?;
+        let (pixels, _) = bytes.as_chunks::<4>();
+        let edge = pixels.last().ok_or("empty pixel row")?;
+        for (slot, pixel) in dst.iter_mut().zip(pixels) {
+            let (r, g, b) = rgb(pixel);
+            *slot = rgb_to_y(r, g, b);
+        }
+        if let Some(padding) = dst.get_mut(src_w..) {
+            let (r, g, b) = rgb(edge);
+            padding.fill(rgb_to_y(r, g, b));
+        }
+        if row.is_multiple_of(2) {
+            for pixel in pixels
+                .iter()
+                .step_by(2)
+                .chain(std::iter::repeat(edge))
+                .take(width.div_ceil(2))
+            {
+                let (r, g, b) = rgb(pixel);
+                write_uv(rgb_to_u(r, g, b), rgb_to_v(r, g, b));
             }
         }
     }
@@ -372,23 +391,6 @@ const fn even_up(v: u32) -> u32 {
     }
 }
 
-fn sample_rgb(
-    pixels: &[u8],
-    sy: usize,
-    sx: usize,
-    stride: usize,
-    is_rgba: bool,
-) -> (i32, i32, i32) {
-    let off = sy
-        .saturating_mul(stride)
-        .saturating_add(sx.saturating_mul(4));
-    let px = pixels.get(off..off.saturating_add(4)).unwrap_or(&[0; 4]);
-    let p0 = i32::from(px.first().copied().unwrap_or(0));
-    let p1 = i32::from(px.get(1).copied().unwrap_or(0));
-    let p2 = i32::from(px.get(2).copied().unwrap_or(0));
-    if is_rgba { (p0, p1, p2) } else { (p2, p1, p0) }
-}
-
 fn rgb_to_y(r: i32, g: i32, b: i32) -> u8 {
     let val = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
     u8::try_from(val.clamp(0, 255)).unwrap_or(0)
@@ -404,11 +406,130 @@ fn rgb_to_v(r: i32, g: i32, b: i32) -> u8 {
     u8::try_from(val.clamp(0, 255)).unwrap_or(128)
 }
 
+/// Keep the TCP window available for in-flight data, but block the next
+/// video write as soon as any unsent data is still queued locally.
+pub(crate) fn limit_unsent_video(stream: &std::net::TcpStream) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let threshold = 1_u32;
+    // SAFETY: The stream owns the live fd and Linux copies exactly one
+    // u32 from this stack variable during the synchronous call.
+    let result = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            (&raw const threshold).cast(),
+            4,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::frame_store::FrameTransport;
     use std::time::Instant;
+
+    #[test]
+    fn row_conversion_matches_scalar_sampling() {
+        for (width, height) in (1..=19).flat_map(|w| (1..=19).map(move |h| (w, h))).chain([
+            (31, 32),
+            (64, 33),
+            (127, 97),
+            (257, 128),
+        ]) {
+            for pixel_format in [XSIM_FRAME_BGRA, XSIM_FRAME_RGBA] {
+                for padding in [0, 3, 16] {
+                    let bytes_per_row = width * 4 + padding;
+                    let pixels: Vec<_> = (0..bytes_per_row * height)
+                        .map(|i: u32| i.wrapping_mul(0x9e37_79b9).to_le_bytes()[3])
+                        .collect();
+                    let view = FrameView {
+                        seq: 1,
+                        width,
+                        height,
+                        bytes_per_row,
+                        pixel_format,
+                        transport: FrameTransport::Inline,
+                        received_at: Instant::now(),
+                        pixels: &pixels,
+                    };
+                    check_planes(view);
+                }
+            }
+        }
+    }
+
+    fn check_planes(view: FrameView<'_>) {
+        let (width, height) = (view.width, view.height);
+        let planar = frame_to_i420(view, 16).unwrap();
+        let (w, h) = (even_up(width.max(16)), even_up(height.max(16)));
+        assert_eq!((planar.width, planar.height), (w, h));
+        let (y, uv) = scalar_nv12(view, w, h);
+        assert_eq!(planar.y_plane, y);
+        assert!(planar.u_plane.iter().eq(uv.iter().step_by(2)));
+        assert!(planar.v_plane.iter().eq(uv.iter().skip(1).step_by(2)));
+        for (w, h) in [(w, h), (width, height), (width / 2, height / 2)] {
+            assert_eq!(frame_to_nv12(view, w, h).unwrap(), scalar_nv12(view, w, h));
+        }
+    }
+
+    fn scalar_nv12(view: FrameView<'_>, width: u32, height: u32) -> (Vec<u8>, Vec<u8>) {
+        let mut y = Vec::new();
+        let mut uv = vec![128; (width * (height / 2)) as usize];
+        for row in 0..height {
+            for col in 0..width {
+                let offset = (row.min(view.height - 1) * view.bytes_per_row
+                    + col.min(view.width - 1) * 4) as usize;
+                let channel = |index: usize| i32::from(view.pixels[offset + index]);
+                let (mut red, green, mut blue) = (channel(0), channel(1), channel(2));
+                if view.pixel_format == XSIM_FRAME_BGRA {
+                    std::mem::swap(&mut red, &mut blue);
+                }
+                y.push(rgb_to_y(red, green, blue));
+                if row % 2 != 0 || col % 2 != 0 {
+                    continue;
+                }
+                let offset_uv = (row / 2 * width + col) as usize;
+                if let Some(u) = uv.get_mut(offset_uv) {
+                    *u = rgb_to_u(red, green, blue);
+                }
+                if let Some(v) = uv.get_mut(offset_uv + 1) {
+                    *v = rgb_to_v(red, green, blue);
+                }
+            }
+        }
+        (y, uv)
+    }
+
+    #[test]
+    fn row_conversion_rejects_invalid_sources_before_allocating() {
+        for (width, height, stride, format) in [
+            (u32::MAX, u32::MAX, u32::MAX, XSIM_FRAME_BGRA),
+            (1, u32::MAX, 4, XSIM_FRAME_RGBA),
+            (2, 1, 4, XSIM_FRAME_RGBA),
+            (1, 1, 4, 0),
+            (0, 1, 0, XSIM_FRAME_BGRA),
+        ] {
+            let view = FrameView {
+                seq: 1,
+                width,
+                height,
+                bytes_per_row: stride,
+                pixel_format: format,
+                transport: FrameTransport::Inline,
+                received_at: Instant::now(),
+                pixels: &[0; 4],
+            };
+            assert!(frame_to_i420(view, 16).is_err());
+            assert!(frame_to_nv12(view, width, height).is_err());
+        }
+    }
 
     #[test]
     fn reused_planes_overwrite_padded_edges_and_keep_their_allocations() {
