@@ -592,6 +592,7 @@ fn bind_preparation_inputs(
     output: &Path,
     power: &Path,
     env: &BTreeMap<String, String>,
+    previous: Option<&Path>,
 ) -> Result<(), String> {
     // Preparation and later device containers have distinct SELinux categories.
     // Only the private staging tree is shared. Boot mounts the result read-only.
@@ -610,6 +611,10 @@ fn bind_preparation_inputs(
     if plan.catalog_dir.is_none() || root != &unpacked {
         // chmod is insufficient. The validator requires an actual read-only mount.
         bind(cmd, root, "/output/RuntimeRoot", "ro")?;
+    }
+    if let Some(installed) = previous {
+        bind(cmd, installed, "/input/previous", "ro")?;
+        cmd.args(["--env", "XSIM_REFRESH=1"]);
     }
     bind(cmd, power, "/input/iokit-power-bridge", "ro")?;
     if let Some(cache) = &plan.dyld_cache_dir {
@@ -632,6 +637,7 @@ fn image_command(
     output: &Path,
     env: &BTreeMap<String, String>,
     unpack: bool,
+    previous: Option<&Path>,
 ) -> Result<Command, String> {
     let Preparation::Image { image_id, power } = &plan.backend else {
         return Err("missing image worker".into());
@@ -685,7 +691,7 @@ fn image_command(
             bind(&mut cmd, &resources, dyld_cache::RESOURCES_MOUNT, "rw,z")?;
         }
     } else {
-        bind_preparation_inputs(&mut cmd, plan, output, power, env)?;
+        bind_preparation_inputs(&mut cmd, plan, output, power, env, previous)?;
     }
     cmd.args([
         image,
@@ -708,6 +714,7 @@ pub(crate) fn run_image_worker(
     plan: &DmgPreflightPlan,
     input: &RuntimeAddInput<'_>,
     staging: &Path,
+    previous: Option<&Path>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     let root = staging.join(RUNTIME_ROOT);
@@ -720,6 +727,7 @@ pub(crate) fn run_image_worker(
             staging,
             input.env_vars,
             unpack,
+            previous,
         )
     };
     // Refuse unusable inputs before the long extraction.
@@ -839,7 +847,7 @@ fn run_prepare_script(
         llvm,
     } = &plan.backend
     else {
-        return run_image_worker(plan, input, staging, on_progress);
+        return run_image_worker(plan, input, staging, None, on_progress);
     };
     let mut cmd = Command::new(python);
     cmd.args(["-I", "-B"])
@@ -1930,8 +1938,16 @@ print("{}")
                 },
             };
             for unpack in [false, true] {
-                let cmd = image_command(&plan, engine, "pinned", &root, &BTreeMap::new(), unpack)
-                    .unwrap();
+                let cmd = image_command(
+                    &plan,
+                    engine,
+                    "pinned",
+                    &root,
+                    &BTreeMap::new(),
+                    unpack,
+                    None,
+                )
+                .unwrap();
                 let args = cmd
                     .get_args()
                     .map(|arg| arg.to_string_lossy())
@@ -1940,12 +1956,21 @@ print("{}")
                 assert_eq!(args.contains(":/output/RuntimeRoot:ro"), !unpack);
                 assert_eq!(args.contains("--generate-catalog"), !unpack);
                 assert!(!args.contains("/input/catalog"));
+                assert!(!args.contains("/input/previous") && !args.contains("XSIM_REFRESH"));
                 let own = DmgPreflightPlan {
                     coresim_root: None,
                     ..plan.clone()
                 };
-                let cmd =
-                    image_command(&own, engine, "pinned", &root, &BTreeMap::new(), unpack).unwrap();
+                let cmd = image_command(
+                    &own,
+                    engine,
+                    "pinned",
+                    &root,
+                    &BTreeMap::new(),
+                    unpack,
+                    None,
+                )
+                .unwrap();
                 assert!(
                     cmd.get_args()
                         .all(|arg| !arg.to_string_lossy().contains("/input/coresim"))
@@ -2161,6 +2186,7 @@ mod worker_tests {
                     &root,
                     &BTreeMap::new(),
                     unpack,
+                    None,
                 )
                 .unwrap();
                 let args = cmd
@@ -2168,6 +2194,7 @@ mod worker_tests {
                     .map(|arg| arg.to_string_lossy())
                     .collect::<Vec<_>>()
                     .join(" ");
+                assert!(!args.contains("/input/previous") && !args.contains("XSIM_REFRESH"));
                 assert!(args.contains("--network=none"));
                 assert!(args.contains("--read-only"));
                 assert!(args.contains("--cap-drop=ALL"));
