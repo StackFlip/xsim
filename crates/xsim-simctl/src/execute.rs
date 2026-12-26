@@ -249,6 +249,11 @@ fn execute_developer_command(
         SimctlCommand::Snapshot { action, json } => crate::snapshot::execute(ctx, action, *json),
         SimctlCommand::PbCopy { device } => crate::dev_ops::exec_pbcopy(ctx, device),
         SimctlCommand::PbPaste { device } => crate::dev_ops::exec_pbpaste(ctx, device),
+        SimctlCommand::PbSync {
+            source,
+            destination,
+            verbose,
+        } => crate::pbsync::exec(ctx, source, destination, *verbose),
         SimctlCommand::Ui { device, action } => crate::dev_ops::exec_ui(ctx, device, action),
         SimctlCommand::Biometric { device, action } => {
             crate::dev_ops::exec_biometric(ctx, device, *action)

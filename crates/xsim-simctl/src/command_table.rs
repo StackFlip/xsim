@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::execute::{SimctlContext, SimctlOutcome, execute_simctl};
+use crate::pbsync::HOST;
 use crate::{
     EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE, SimctlCommand,
     parse_simctl_args,
@@ -378,6 +379,25 @@ const PARAMS_PAIR: &[ParamSpec] = &[
     ParamSpec {
         name: "phone_device",
         description: "Companion iPhone device UDID or name",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &[],
+        binding: CliBinding::Positional,
+    },
+];
+
+const PARAMS_PBSYNC: &[ParamSpec] = &[
+    ParamSpec {
+        name: "source",
+        description: "Device UDID or name whose clipboard is read",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &[],
+        binding: CliBinding::Positional,
+    },
+    ParamSpec {
+        name: "destination",
+        description: "Device UDID or name whose clipboard gets the text",
         kind: ParamKind::String,
         required: true,
         enum_values: &[],
@@ -1394,6 +1414,21 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         result_key: Some("text"),
     },
     CommandSpec {
+        cli_verb: "pbsync",
+        rpc_method: "sim.pbsync",
+        mcp_name: "sim_pbsync",
+        category: "device_io",
+        summary: "Copy the clipboard text of one simulator to another",
+        usage: "pbsync [-v] [-p] <source device | host> <destination device | host>",
+        fixed_prefix: &["pbsync"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: IDEMPOTENT_MUT,
+        params: PARAMS_PBSYNC,
+        result_key: None,
+    },
+    CommandSpec {
         cli_verb: "ui",
         rpc_method: "sim.ui",
         mcp_name: "sim_ui",
@@ -1742,6 +1777,20 @@ pub fn typed_command(
         exit_code: EXIT_USAGE,
         message: err.to_string(),
     })?;
+    // The clipboard of the computer can hold a password. Only its user copies it, at the command line.
+    if let SimctlCommand::PbSync {
+        source,
+        destination,
+        ..
+    } = &command
+        && [source, destination].iter().any(|place| *place == HOST)
+    {
+        return Err(RpcCallError {
+            code: map_exit_to_rpc_code(EXIT_USAGE),
+            exit_code: EXIT_USAGE,
+            message: "sim.pbsync works between two simulators only".to_owned(),
+        });
+    }
     Ok((command, stdin_bytes))
 }
 
@@ -2096,6 +2145,17 @@ mod tests {
             params_to_simctl_argv(pbcopy, &json!({ "device": "booted", "text": "hi" })).unwrap();
         assert_eq!(pb_argv, vec!["pbcopy", "booted"]);
         assert_eq!(pb_stdin.as_deref(), Some(b"hi".as_slice()));
+
+        let pbsync = find_by_rpc("sim.pbsync").unwrap();
+        let sync = |source: &str, destination: &str| {
+            typed_command(
+                pbsync,
+                &json!({ "source": source, "destination": destination }),
+            )
+        };
+        assert!(sync("A", "B").is_ok());
+        assert!(sync("host", "B").is_err());
+        assert!(sync("A", "host").is_err());
     }
 
     #[test]

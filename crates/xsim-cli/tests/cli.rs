@@ -461,3 +461,44 @@ fn setup_persists_engine_config_and_doctor_reports_pinned_oci_digest() {
 
     assert!(std::fs::remove_dir_all(root).is_ok());
 }
+
+/// A stand-in for the clipboard tool, so that the clipboard of whoever runs the tests stays as it is.
+#[test]
+fn pbsync_reads_and_writes_the_clipboard_of_the_computer() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+    use std::{fs, process};
+
+    let tools = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pbsync-{}", process::id()));
+    fs::create_dir_all(&tools).unwrap();
+    let pbsync = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xsim"))
+            .args(["simctl", "pbsync"])
+            .args(args)
+            .env("PATH", &tools)
+            .env("CLIPBOARD", &tools)
+            .env("XSIM_STATE_DIR", tools.join("state"))
+            .env("XSIM_RUNTIMES_DIR", tools.join("runtimes"))
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap()
+    };
+    let none = pbsync(&["host", "host"]);
+    assert_eq!(none.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&none.stderr).contains("wl-clipboard"));
+
+    let tool = tools.join("xclip");
+    let script = "#!/bin/sh\ncase $1 in\n -o) printf 'Grüße\\n';;\n -i) /bin/cat >\"$CLIPBOARD/written\";;\nesac\n";
+    fs::write(&tool, script).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let copied = pbsync(&["-v", "host", "host"]);
+    assert_eq!(copied.status.code(), Some(0), "{copied:?}");
+    assert_eq!(copied.stderr, b"public.utf8-plain-text\n");
+    assert_eq!(copied.stdout, b"");
+    assert_eq!(
+        fs::read_to_string(tools.join("written")).unwrap(),
+        "Grüße\n"
+    );
+    assert_ne!(pbsync(&["host", "booted"]).status.code(), Some(0));
+    fs::remove_dir_all(&tools).unwrap();
+}

@@ -22,6 +22,7 @@ mod memory_kills;
 pub mod net_mock;
 mod ownership;
 pub mod parse_dev;
+mod pbsync;
 pub mod preset;
 pub mod profiler;
 pub mod runtime_cmd;
@@ -214,6 +215,12 @@ pub enum SimctlCommand {
     PbCopy { device: String },
     /// `simctl pbpaste <device>`
     PbPaste { device: String },
+    /// `simctl pbsync [-v] [-p] <source> <destination>`, each a device or `host`
+    PbSync {
+        source: String,
+        destination: String,
+        verbose: bool,
+    },
     /// `simctl ui <device> appearance|orientation|content_size|increase_contrast|keyboard|locale|memory_warning|shake|button|gesture|text`
     Ui { device: String, action: UiAction },
     /// Simulate biometric enrollment, status and authentication events.
@@ -516,6 +523,7 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "openurl" => parse_openurl(rest),
         "pbcopy" => parse_pbcopy(rest),
         "pbpaste" => parse_pbpaste(rest),
+        "pbsync" => pbsync::parse(rest),
         "ui" => parse_ui(rest),
         "biometric" => parse_biometric(rest),
         "status_bar" => parse_status_bar(rest),

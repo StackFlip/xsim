@@ -19,6 +19,7 @@ use crate::execute::{SimctlContext, resolve_device_and_session};
 use crate::gdb_stub::DebugServerAction;
 use crate::net_mock::NetAction;
 use crate::parse_dev::UiAction;
+use crate::pbsync::HOST;
 use crate::snapshot::SnapshotAction;
 use crate::store::{FileLock, generate_uuid_v4_upper, lock_file};
 use crate::web_inspector::WebInspectorAction;
@@ -64,6 +65,10 @@ pub fn changed_by(command: &SimctlCommand) -> Changed<'_> {
             watch_device,
             phone_device,
         } => Changed::Devices(vec![watch_device, phone_device]),
+        C::PbSync { destination, .. } => match destination.as_str() {
+            HOST => Changed::None,
+            device => Changed::Devices(vec![device]),
+        },
         _ => changed_device(command)
             .or_else(|| changed_by_action(command))
             .map_or(Changed::None, |device| Changed::Devices(vec![device])),
@@ -449,6 +454,8 @@ mod tests {
             ("a11y snapshot A", ""),
             ("pbpaste A", ""),
             ("pbcopy A", "A"),
+            ("pbsync A B", "B"),
+            ("pbsync A host", ""),
             ("list", ""),
             ("listapps A", ""),
             ("runtime list", ""),

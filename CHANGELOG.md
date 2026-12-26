@@ -28,6 +28,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - `xsim doctor --json` names the runtimes that need a refresh in `outdated_runtimes`.
 - `simctl diagnose` collects the logs of your simulators in one archive for a bug report. Look through it before you share it.
 - `simctl rename <device> <name>` renames a simulator, also while it is running, and `simctl appinfo <device> <bundle id>` shows the details of one installed app.
+- `simctl pbsync <source> <destination>` copies clipboard text between two simulators, or between a simulator and your computer with the name `host`.
 - `simctl spawn` passes standard input to the program, and accepts `--arch=<arch>`. What the program does not read stays available, for example to the rest of a shell loop.
 - `simctl spawn` now streams output live with no timeout, stops the guest process on interrupt, and accepts simulator executables located on the host filesystem.
 - Accessibility snapshots now surface system alerts and permission prompts, and list Home Screen icons and search fields as interactive controls.

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Two-tier boot budget contracts and upstream OCI container engine specification (ADR-0002, ADR-0004).
 
+pub mod clipboard;
 mod dyld_cache;
 pub mod guest_abi;
 pub mod host_check;
