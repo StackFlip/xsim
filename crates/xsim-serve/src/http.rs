@@ -2127,7 +2127,6 @@ impl VideoPump {
             &mut self.shm_reader,
         )?;
         let view = frame.as_view();
-        self.last_seq = view.seq;
         let generation = ctx.store.keyframe_gen();
         let Ok((packet, backend)) = encode_xsf0_packet(
             view,
@@ -2136,18 +2135,34 @@ impl VideoPump {
             force_idr,
             &mut self.payload,
         ) else {
+            self.last_seq = view.seq;
             // A pending IDR will bypass the pacer again on retry. Bound the
             // failure rate even if the codec is persistently unavailable.
             let _shutdown = ctx.store.wait_shutdown(WAIT_TICK);
             return None;
         };
+        let Some(packet) = packet else {
+            // Keep the sequence and any IDR pending. Retry at the normal
+            // cadence even if the display never publishes another update.
+            let _shutdown = ctx
+                .store
+                .wait_shutdown(self.pacer.interval().min(WAIT_TICK));
+            return None;
+        };
+        self.last_seq = view.seq;
         if let Some(kind) = backend {
             ctx.sessions.record_h264_backend(kind);
         }
         if force_idr {
             self.last_kf_gen = generation;
         }
-        self.pacer.mark_emitted(Instant::now());
+        let now = Instant::now();
+        self.pacer.mark_emitted(now);
+        if backend == Some(H264BackendKind::Openh264) {
+            let bitrate = crate::codec_ffi::openh264::target_bitrate(view.width, view.height);
+            self.pacer
+                .charge_payload(now, packet.payload.len(), bitrate);
+        }
         Some(packet)
     }
 }
@@ -2366,9 +2381,12 @@ fn encode_xsf0_packet<'a>(
     ffmpeg_bin: &Path,
     force_idr: bool,
     payload: &'a mut Vec<u8>,
-) -> Result<(VideoPacket<'a>, Option<H264BackendKind>), String> {
+) -> Result<(Option<VideoPacket<'a>>, Option<H264BackendKind>), String> {
     let (codec, backend) = if let Some(encoder) = h264 {
         let kind = encoder.encode_into(frame, force_idr, payload)?;
+        if payload.is_empty() {
+            return Ok((None, Some(kind)));
+        }
         (VideoCodec::AvccH264, Some(kind))
     } else {
         encode_bgra_to_jpeg_into_view(frame, ffmpeg_bin, payload)?;
@@ -2383,7 +2401,7 @@ fn encode_xsf0_packet<'a>(
     }
     .encode()
     .map_err(|e| e.to_string())?;
-    Ok((VideoPacket { header, payload }, backend))
+    Ok((Some(VideoPacket { header, payload }), backend))
 }
 
 struct VideoPacket<'a> {

@@ -9,6 +9,8 @@ use super::DEFAULT_H264_FPS;
 use super::{I420Frame, fill_i420, load_sym};
 use crate::frame_store::{FrameView, RawFrame};
 
+const VIDEO_FRAME_TYPE_SKIP: c_int = 4;
+const ENCODER_OPTION_RC_FRAME_SKIP: c_int = 9;
 const VIDEO_FORMAT_I420: c_int = 23;
 const RC_BITRATE_MODE: c_int = 1;
 const MIN_OPENH264_DIM: u32 = 16;
@@ -162,7 +164,28 @@ impl OpenH264Encoder {
         };
         inst.set_error_logging()?;
         inst.initialize(enc_w, enc_h)?;
+        inst.disable_frame_skip()?;
         Ok(inst)
+    }
+
+    // The pump already coalesces updates. Dropping the last one here can
+    // leave the viewer showing stale pixels indefinitely on an idle display.
+    fn disable_frame_skip(&mut self) -> Result<(), String> {
+        // SAFETY: Slot 7 is ISVCEncoder::SetOption(ENCODER_OPTION, void*).
+        let set: SetOptionFn = unsafe { self.vtable_fn(VTABLE_SET_OPTION) }?;
+        let mut enabled = false;
+        // SAFETY: RC_FRAME_SKIP reads one bool synchronously on the initialized encoder.
+        let rc = unsafe {
+            set(
+                self.encoder,
+                ENCODER_OPTION_RC_FRAME_SKIP,
+                (&raw mut enabled).cast(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("OpenH264 disabling frame skip failed ({rc})"));
+        }
+        Ok(())
     }
 
     fn set_error_logging(&mut self) -> Result<(), String> {
@@ -184,18 +207,11 @@ impl OpenH264Encoder {
     fn initialize(&mut self, enc_w: u32, enc_h: u32) -> Result<(), String> {
         let w_i = c_int::try_from(enc_w).map_err(|_| "width overflow".to_owned())?;
         let h_i = c_int::try_from(enc_h).map_err(|_| "height overflow".to_owned())?;
-        let bitrate = c_int::try_from(
-            u64::from(enc_w)
-                .saturating_mul(u64::from(enc_h))
-                .saturating_mul(4)
-                .clamp(500_000, 12_000_000),
-        )
-        .unwrap_or(2_000_000);
         let param = SEncParamBase {
             usage_type: 0,
             pic_width: w_i,
             pic_height: h_i,
-            target_bitrate: bitrate,
+            target_bitrate: c_int::try_from(target_bitrate(enc_w, enc_h)).unwrap_or(2_000_000),
             rc_mode: RC_BITRATE_MODE,
             max_frame_rate: f32::from(u16::try_from(self.fps).unwrap_or(30)),
         };
@@ -211,7 +227,7 @@ impl OpenH264Encoder {
         Ok(())
     }
 
-    /// Encode one `RawFrame` into Annex B `H.264` NAL units.
+    /// Encode one `RawFrame` into Annex B `H.264` NAL units. A skipped frame returns an empty vector.
     ///
     /// # Errors
     /// Returns an error when frame conversion fails or `OpenH264` returns non-zero.
@@ -307,6 +323,14 @@ impl Drop for OpenH264Encoder {
     }
 }
 
+pub(crate) fn target_bitrate(width: u32, height: u32) -> u64 {
+    let width = align_even(width.max(MIN_OPENH264_DIM));
+    let height = align_even(height.max(MIN_OPENH264_DIM));
+    (u64::from(width) * u64::from(height))
+        .saturating_mul(4)
+        .clamp(500_000, 12_000_000)
+}
+
 fn load_openh264_library() -> Result<Library, String> {
     for candidate in ["libopenh264.so.7", "libopenh264.so"] {
         // SAFETY: Standard system shared library `dlopen` lookup by SONAME.
@@ -318,6 +342,9 @@ fn load_openh264_library() -> Result<Library, String> {
 }
 
 fn extract_annexb_layers(info: &SFrameBSInfo) -> Result<Vec<u8>, String> {
+    if info.e_frame_type == VIDEO_FRAME_TYPE_SKIP {
+        return Ok(Vec::new());
+    }
     let layer_num = usize::try_from(info.i_layer_num)
         .unwrap_or(0)
         .min(MAX_LAYER_NUM_OF_FRAME);
@@ -406,7 +433,9 @@ mod tests {
         let mut encoder = super::OpenH264Encoder::try_new(64, 64).unwrap();
         let original = std::mem::replace(&mut encoder.vtbl, table.as_ptr());
         let result = encoder.set_error_logging();
+        let skip = encoder.disable_frame_skip();
         encoder.vtbl = original;
+        assert!(skip.is_err());
         assert!(result.is_ok(), "{result:?}");
     }
 
@@ -447,6 +476,42 @@ mod tests {
                 .unwrap()
                 .starts_with(&[0, 0, 0, 1])
         );
+    }
+
+    #[test]
+    fn only_explicit_skips_allow_empty_output() {
+        let mut info = super::zeroed_bs_info();
+        assert!(super::extract_annexb_layers(&info).is_err());
+        info.e_frame_type = super::VIDEO_FRAME_TYPE_SKIP;
+        assert_eq!(super::extract_annexb_layers(&info).unwrap(), [0_u8; 0]);
+    }
+
+    #[test]
+    fn high_detail_updates_include_the_last_frame() {
+        if super::load_openh264_library().is_err() {
+            return;
+        }
+        let mut encoder = super::OpenH264Encoder::try_new_with_fps(256, 256, 60).unwrap();
+        let mut seed = 1_u32;
+        let mut pixels = vec![0; 256 * 256 * 4];
+        for seq in 1..=12 {
+            for byte in &mut pixels {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = seed.to_be_bytes()[0];
+            }
+            let view = super::FrameView {
+                seq,
+                width: 256,
+                height: 256,
+                bytes_per_row: 1024,
+                pixel_format: crate::ingest::XSIM_FRAME_BGRA,
+                transport: crate::frame_store::FrameTransport::Inline,
+                received_at: std::time::Instant::now(),
+                pixels: &pixels,
+            };
+            let packet = encoder.encode_frame_view(view, seq == 1).unwrap();
+            assert!(!packet.is_empty(), "skipped update {seq}");
+        }
     }
 
     #[test]
