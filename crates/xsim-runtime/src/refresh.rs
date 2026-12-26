@@ -80,7 +80,7 @@ fn rebuild(
     ));
     let request = add_input(input, files, parent);
     let plan = &renew_cache(plan, &request, dest, installed, &staging, on_progress);
-    run_image_worker(plan, &request, &staging, on_progress)?;
+    run_image_worker(plan, &request, &staging, Some(dest), on_progress)?;
     if !files.starts_with(dest) {
         let receipt = staging.join(MANIFEST);
         let mounted = Path::new("/output").join(RUNTIME_ROOT);
@@ -355,6 +355,7 @@ out = mounts["/output"][0]
 root, mode = mounts["/output/RuntimeRoot"]
 assert mode == "ro" and "unpack" not in sys.argv and "/dev/fuse" not in sys.argv
 assert "--generate-catalog" in sys.argv
+assert mounts["/input/previous"][1] == "ro" and "XSIM_REFRESH=1" in sys.argv
 if (root / "fail").exists():
     sys.exit("worker failed")
 for name in ["overlay/usr/lib/system/libsystem_sim_kernel.dylib", "bridges/iokit-power-bridge",

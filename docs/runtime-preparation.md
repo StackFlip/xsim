@@ -201,14 +201,33 @@ the image of the current version, shut their devices down and run:
 xsim setup --pull --refresh-runtimes
 ```
 
-This builds the bridges, signature catalog, indexes and overlay again from the
-unpacked Apple files of the installed runtime. It does not need the DMG or an
+This rebuilds the bridges and overlay from the unpacked Apple files of the
+installed runtime. It does not need the DMG or an
 Xcode archive, so these can be deleted once a runtime is prepared. A directory
 passed as `--coresim-root` is not copied and must stay. The Apple files are
 mounted read-only and move into the new directory only after the new parts are
 complete. A failed refresh leaves the installed runtime as it was. If the
 process is killed in the middle of that move, the next refresh undoes it.
 `xsim doctor` reports runtimes that were prepared for another image.
+
+When generating a catalog, the worker records a digest of the unpacked tree
+during indexing and binds it to the catalog and index files in
+`catalog-refresh.sha256`. Only a refresh can reuse them. The first refresh of
+an older installation verifies everything.
+A missing or damaged record, a changed verifier, policy, dependency, generator
+or architecture, or any change to the inventory triggers full verification.
+
+Keep the runtime and its generated files private and unchanged during refresh.
+The worker compares every name and each file's inode, size, mtime and ctime.
+The root device number can change after remounting, so the worker only
+checks that every entry shares the root's device. A tree spanning devices
+always requires full verification. Replacing the entire filesystem with one
+that preserves all of those identities, or altering a file while preserving
+them, will go unnoticed. Ordinary timestamp tools can restore mtime but
+cannot set Linux ctime. Offline filesystem
+edits or privileged system clock changes can defeat this check. The record
+detects accidental corruption. Anyone who can rewrite both it and the generated
+files can forge a match.
 
 Devices of an older xsim keep their apps and data. Podman simulators of Preview 3 ran as root of
 the container, so the first boot after an update gives the files of that device to your user.

@@ -25,7 +25,7 @@ REPO_ROOT = RUNTIME_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from runtime import coresim_archive  # noqa: E402
+from runtime import catalog_refresh, coresim_archive  # noqa: E402
 from runtime.adhoc_codesign import sign_macho_adhoc  # noqa: E402
 from runtime.common import (  # noqa: E402
     CONTAINER_DYLD_CACHE_MOUNT,
@@ -108,6 +108,8 @@ DYLD_CACHES = {
 ENTITLEMENTS_MAGIC = b"XSIM_ENTITLEMENTS_V1\n"
 SLOT5_MAGIC = 0xFADE7171
 SLOT7_MAGIC = 0xFADE7172
+# A refresh reuses both indexes. When a change to their builder alters the contents,
+# also raise the version in their headers or refreshed runtimes keep the old ones.
 INO_INDEX_MAGIC = b"XSIMINO1"
 INO_INDEX_HEADER_FMT = "<8sIIQQQ"
 INO_INDEX_RECORD_FMT = "<QII"
@@ -594,27 +596,27 @@ def _hash_candidate(path: Path, st: os.stat_result, candidates: _Candidates) -> 
 
 
 def _walk_runtime(
-    runtime_root: Path, entries: _InoEntries | None, records_by_size: dict[int, _Candidates]
+    runtime_root: Path,
+    entries: _InoEntries | None,
+    records_by_size: dict[int, _Candidates],
+    inventory: catalog_refresh.Inventory | None,
 ) -> Iterator[tuple[Path, os.stat_result, _Candidates]]:
     """Collect raw relative paths if needed and yield only files worth hashing."""
-    stack = [(os.fsencode(runtime_root), b"")]
-    while stack:
-        dir_path, prefix = stack.pop()
-        with os.scandir(dir_path) as it:
-            for item in it:
-                rel = prefix + item.name if entries is not None else b""
-                if entries is not None:
-                    entries.append((item.inode(), rel))
-                if item.is_dir(follow_symlinks=False):
-                    stack.append((item.path, rel + b"/"))
-                elif records_by_size and item.is_file(follow_symlinks=False):
-                    st = item.stat(follow_symlinks=False)
-                    if candidates := records_by_size.get(st.st_size):
-                        yield Path(os.fsdecode(item.path)), st, candidates
+    for item, prefix in catalog_refresh.walk(runtime_root, inventory):
+        if entries is not None:
+            entries.append((item.inode(), prefix + item.name))
+        if records_by_size and item.is_file(follow_symlinks=False):
+            st = item.stat(follow_symlinks=False)
+            if candidates := records_by_size.get(st.st_size):
+                yield Path(os.fsdecode(item.path)), st, candidates
 
 
 def _scan_runtime(
-    runtime_root: Path, entries: _InoEntries | None, records_by_size: dict[int, _Candidates], max_workers: int
+    runtime_root: Path,
+    entries: _InoEntries | None,
+    records_by_size: dict[int, _Candidates],
+    max_workers: int,
+    inventory: catalog_refresh.Inventory | None = None,
 ) -> list[_HashRow]:
     """Bound both the worker count and queued files, even on very large trees."""
     workers = min(_MAX_WORKERS, max_workers)
@@ -630,7 +632,7 @@ def _scan_runtime(
 
     pool = ThreadPoolExecutor(max_workers=workers)
     try:
-        for path, st, candidates in _walk_runtime(runtime_root, entries, records_by_size):
+        for path, st, candidates in _walk_runtime(runtime_root, entries, records_by_size, inventory):
             slot = len(results)
             results.append(None)
             if st.st_nlink > 1:
@@ -694,6 +696,7 @@ def build_runtime_indexes(
     *,
     force: bool = False,
     max_workers: int = _HASH_WORKERS,
+    inventory: catalog_refresh.Inventory | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     """Reuse valid indexes independently and build missing ones in a single walk."""
     runtime_root = Path(runtime_root).resolve()
@@ -707,7 +710,7 @@ def build_runtime_indexes(
 
     entries = [(root_ino, b"")] if ino is None else None
     records = _catalog_candidates(lines) if ro is None else {}
-    rows = _scan_runtime(runtime_root, entries, records, max_workers)
+    rows = _scan_runtime(runtime_root, entries, records, max_workers, inventory)
     if ro is None:
         ro = _write_ro_index(ro_out_path, root_ino, generation, rows)
     if entries is not None:
@@ -2718,6 +2721,8 @@ def prepare_runtime(
     engine: str = "podman",
     min_free_gib: int = DEFAULT_MIN_FREE_GIB,
     worker: ImageInputs | None = None,
+    verified_indexes: Path | None = None,
+    inventory: catalog_refresh.Inventory | None = None,
 ) -> dict[str, object]:
     """Prepare bridges, catalog, and clean read-only overlay for a simulator runtime."""
     if (dmg_path is None) == (runtime_root is None):
@@ -2829,13 +2834,24 @@ def prepare_runtime(
                 min_free_gib=min_free_gib,
             )
         catalog_info = verify_and_install_catalog_v2(catalog_dir, out_dir / "catalog", launchd_sim=launchd_sim)
+        if verified_indexes is not None:
+            catalog = out_dir / "catalog"
+            catalog.chmod(0o755)
+            try:
+                for name in ("ino-index.bin", "catalog/ro-hash-index.bin"):
+                    source = verified_indexes / name
+                    source.chmod(0o444)
+                    source.replace(out_dir / name)
+            finally:
+                catalog.chmod(0o555)
         index_job = cache_pool.submit(
             build_runtime_indexes,
             resolved_rr,
             Path(str(catalog_info["catalog_path"])),
             out_dir / "ino-index.bin",
             out_dir / "catalog" / "ro-hash-index.bin",
-            force=reunpack,
+            force=reunpack or inventory is not None,
+            inventory=inventory,
         )
         power = worker.power_bridge if worker else REPO_ROOT / "iokit-power-bridge"
         bridges = _build_bridges(
