@@ -13,6 +13,16 @@ on:
     - cron: "17 3 * * 1"
   workflow_dispatch:
 
+# Only newer commits on the same PR supersede a running check.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Keep source locations in backtraces. CI never needs debugger variable data.
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   adapter-and-container-smoke:
     strategy:

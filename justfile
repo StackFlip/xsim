@@ -40,3 +40,7 @@ release-notes version:
 
 # Run full offline verification suite
 check: typecheck lint py-test rust-check
+
+# Run every check with bounded parallelism on a shared development host
+check-shared jobs="2":
+    CARGO_BUILD_JOBS={{quote(jobs)}} RUST_TEST_THREADS={{quote(jobs)}} RAYON_NUM_THREADS={{quote(jobs)}} {{quote(just_executable())}} check
