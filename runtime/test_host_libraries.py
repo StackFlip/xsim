@@ -129,9 +129,25 @@ class CachedHostLibrariesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No UUID"):
             prepare_runtime.image_host_libraries(self.root / "darling", "x86_64")
 
-    def test_only_arm64_uses_stand_ins(self) -> None:
-        self.assertIn("XSIM_DYLD_STUB_LIBS_DIR=", prepare_runtime.dyld_cache_script("arm64"))
-        self.assertNotIn("XSIM_DYLD_STUB_LIBS_DIR", prepare_runtime.dyld_cache_script("x86_64"))
+    def test_interposing_kernel_uses_stand_ins_for_the_whole_set(self) -> None:
+        system = self.root / "usr/lib/system"
+        system.mkdir(parents=True)
+        for number, path in enumerate(prepare_runtime.HOST_LIBRARIES, start=1):
+            (system / Path(path).name).write_bytes(library(number))
+        kernel = system / Path(KERNEL).name
+        kernel.write_bytes(library(1, b"__interpose".ljust(16, b"\0") + b"__DATA".ljust(16, b"\0")))
+        self.assertEqual(prepare_runtime.image_host_libraries(self.root, "x86_64"), {})
+        script = prepare_runtime.dyld_cache_script("x86_64", darling_root=self.root)
+        self.assertIn("XSIM_DYLD_STUB_LIBS_DIR=", script)
+
+        kernel.write_bytes(library(1, b"__libc_record".ljust(16, b"\0") + b"__DATA".ljust(16, b"\0")))
+        self.assertEqual(prepare_runtime.image_host_libraries(self.root, "x86_64"), self.uuids)
+        script = prepare_runtime.dyld_cache_script("x86_64", darling_root=self.root)
+        self.assertNotIn("XSIM_DYLD_STUB_LIBS_DIR", script)
+
+    def test_arm64_always_uses_stand_ins(self) -> None:
+        script = prepare_runtime.dyld_cache_script("arm64", darling_root=self.root)
+        self.assertIn("XSIM_DYLD_STUB_LIBS_DIR=", script)
 
 
 if __name__ == "__main__":

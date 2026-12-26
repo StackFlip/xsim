@@ -633,6 +633,7 @@ class ParallelPreparationTests(unittest.TestCase):
 
         def cache(**kwargs: object) -> dict[str, str]:
             self.assertTrue(extracted.is_set())
+            self.assertEqual(kwargs["darling_root"], self.base)
             started.set()
             self.assertTrue(host_done.wait(timeout=5))
             self.assertFalse(manifest.exists())
