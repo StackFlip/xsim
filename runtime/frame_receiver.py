@@ -240,7 +240,7 @@ def encode_png(
             scanlines[d_off + 1 : d_off + dst_stride] = row
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-    idat = zlib.compress(bytes(scanlines), level=1)
+    idat = zlib.compress(scanlines, level=1)
     return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
 
 
@@ -323,7 +323,7 @@ class FrameReceiverServer:
         self.first_boot_logo_frame: RecordedFrame | None = None
         self.first_home_frame: RecordedFrame | None = None
 
-        self._png_queue: queue.Queue[tuple[Path, FrameHeader, bytes] | None] = queue.Queue(maxsize=16)
+        self._png_queue: queue.Queue[tuple[tuple[Path, ...], FrameHeader, bytes] | None] = queue.Queue(maxsize=16)
         self._threads: list[threading.Thread] = []
 
     def start(self) -> None:
@@ -608,9 +608,10 @@ class FrameReceiverServer:
                     self.frames.append(rec)
                     self._cond.notify_all()
 
-                for target in dict.fromkeys(png_targets):
+                if png_targets:
+                    targets = tuple(dict.fromkeys(png_targets))
                     with contextlib.suppress(queue.Full):
-                        self._png_queue.put_nowait((target, hdr, payload))
+                        self._png_queue.put_nowait((targets, hdr, payload))
 
                 if notify_home_frame is not None and self.on_home_ready is not None:
                     self.on_home_ready(notify_home_frame)
@@ -624,11 +625,12 @@ class FrameReceiverServer:
             try:
                 if item is None:
                     return
-                target, hdr, payload = item
+                targets, hdr, payload = item
                 png = encode_png(payload, hdr.width, hdr.height, hdr.bytes_per_row, hdr.pixel_format)
-                tmp = target.with_suffix(".png.tmp")
-                tmp.write_bytes(png)
-                tmp.rename(target)
+                for target in targets:
+                    tmp = target.with_suffix(".png.tmp")
+                    tmp.write_bytes(png)
+                    tmp.rename(target)
             finally:
                 self._png_queue.task_done()
 
