@@ -1744,3 +1744,114 @@ echo "Test Case '-[SuiteA testTwo]' failed (0.1 seconds).""#;
     assert_eq!(fs::read(two).unwrap(), original);
     fs::remove_dir_all(root).unwrap();
 }
+#[test]
+fn selected_methods_share_a_launch_and_retry_in_plan_order() {
+    let root = fresh_temp_dir("selected-methods");
+    let ctx = make_ctx(&root);
+    seed_devices(&ctx, &["A"]);
+    let script = r#"
+echo "$*" >> "$XSIM_STATE_DIR/calls"
+case "$*" in
+    *--only-testing:AppTests/SuiteA/testOne*--only-testing:AppTests/SuiteB/testTwo)
+        echo "Test Case '-[AppTests.SuiteB testTwo]' passed (0.2 seconds)."
+        echo "Test Case '-[SuiteA testOne]' failed (0.1 seconds)."
+        exit 1 ;;
+    *--only-testing:SuiteA/testOne)
+        echo "Test Case '-[SuiteA testOne]' passed (0.1 seconds)." ;;
+    *) exit 4 ;;
+esac"#;
+    let run = run_ci_fixture(&ctx, &root, script, &["--retries", "1"]).unwrap();
+    assert_eq!(run.exit_code, 0, "{}", run.stderr);
+    let s: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(s["total_count"], 2);
+    assert_eq!(s["cases"][0]["identifier"], "SuiteA/testOne");
+    assert_eq!(s["cases"][0]["flaky"], true);
+    assert_eq!(s["cases"][0]["attempts"], 2);
+    assert_eq!(s["cases"][1]["identifier"], "AppTests.SuiteB/testTwo");
+    assert_eq!(s["cases"][1]["attempts"], 1);
+    assert_eq!(
+        fs::read_to_string(ctx.paths.state_dir.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn partial_selection_replays_only_missing_methods_and_preserves_runner_errors() {
+    for exit in [0, 124, 7] {
+        let root = fresh_temp_dir("partial-selection");
+        let ctx = make_ctx(&root);
+        seed_devices(&ctx, &["A"]);
+        let script = format!(
+            r#"
+echo "$*" >> "$XSIM_STATE_DIR/calls"
+case "$*" in
+    *--only-testing:AppTests/SuiteA/testOne*--only-testing:AppTests/SuiteB/testTwo)
+        echo "Test Case '-[SuiteA testOne]' passed (0.1 seconds)."
+        exit {exit} ;;
+    *--only-testing:AppTests/SuiteB/testTwo)
+        if test {exit} -ne 0; then echo "Test Case '-[SuiteB testTwo]' passed (0.1 seconds)."; fi ;;
+    *) exit 4 ;;
+esac"#
+        );
+        let run = run_ci_fixture(
+            &ctx,
+            &root,
+            &script,
+            &[
+                "--only-testing",
+                "AppTests/SuiteA/testOne",
+                "--only-testing",
+                "AppTests/SuiteA/testSkip",
+                "--skip-testing",
+                "AppTests/SuiteA/testSkip",
+                "--only-testing",
+                "AppTests/SuiteB/testTwo",
+            ],
+        )
+        .unwrap();
+        assert_eq!(run.exit_code, 1, "{}", run.stderr);
+        let s: Value = serde_json::from_str(&run.stdout).unwrap();
+        assert_eq!(s["passed_count"], if exit == 0 { 1 } else { 2 });
+        assert_eq!(s["failed_count"], 1);
+        if exit == 0 {
+            assert_eq!(s["cases"][1]["name"], "__zero_events__");
+        }
+        let calls = fs::read_to_string(ctx.paths.state_dir.join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 2);
+        assert_eq!(calls.matches("testOne").count(), 1);
+        assert!(!calls.contains("testSkip"));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn duplicate_and_parameterized_selectors_stay_separate() {
+    let root = fresh_temp_dir("duplicate-methods");
+    let ctx = make_ctx(&root);
+    seed_devices(&ctx, &["A"]);
+    let script = r#"
+echo "$*" >> "$XSIM_STATE_DIR/calls"
+echo "Test Case '-[SuiteA testOne]' passed (0.1 seconds).""#;
+    let run = run_ci_fixture(
+        &ctx,
+        &root,
+        script,
+        &[
+            "--only-testing",
+            "SuiteA/testOne",
+            "--only-testing",
+            "SuiteA/testOne",
+            "--only-testing",
+            "SuiteA/testOne(value:)",
+        ],
+    )
+    .unwrap();
+    assert_eq!(run.exit_code, 0, "{}", run.stderr);
+    let calls = fs::read_to_string(ctx.paths.state_dir.join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 3);
+    fs::remove_dir_all(root).unwrap();
+}
