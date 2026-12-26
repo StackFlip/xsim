@@ -111,6 +111,7 @@ def wait_for_home_settled(record: dict[str, Any], timeout: float = 90.0) -> floa
     deadline = start + timeout
     first_home_at: float | None = None
     while True:
+        _check_oom(record, "waiting for Home")
         with suppress(OSError, ValueError, TimeoutError):
             snap = json.loads(unix_get(sock, "/a11y/snapshot", 5))
             if (
@@ -285,6 +286,20 @@ def _counter(path: Path) -> int | None:
     return None
 
 
+def _check_oom(record: dict[str, Any], phase: str) -> None:
+    """Skip expensive sampling once a cgroup kill has invalidated the run."""
+    if not (freeze := record.get("cgroup_freeze_path")):
+        return
+    base = Path(freeze).parent
+    kills = _counters(base / "memory.events").get("oom_kill", 0)
+    if kills:
+        peak = _counter(base / "memory.peak")
+        swap_peak = _counter(base / "memory.swap.peak")
+        raise RuntimeError(
+            f"{phase}: memory.events reported oom_kill={kills}, memory.peak={peak}, memory.swap.peak={swap_peak}"
+        )
+
+
 def _resolve_gpud_pid(record: dict[str, Any]) -> tuple[int | None, bool]:
     pid = record.get("gpud_pid")
     if type(pid) is int and pid > 0:
@@ -353,6 +368,7 @@ def sample(record: dict[str, Any], profile: str, dest: Path, seconds: float, rep
     elapsed = time.monotonic() - start
     if (width, height) != (w, h) or after < before or elapsed <= 0:
         raise ValueError("Framebuffer changed or frame counter reset while sampling")
+    _check_oom(record, f"{profile} before screenshot")
     shot = dest / profile / "screenshot.png"
     shot.parent.mkdir(parents=True, exist_ok=True)
     shot.write_bytes(unix_get(sock, "/screenshot.png", 10))
@@ -417,8 +433,10 @@ def measure(
         session_dir = Path(record.get("session_dir") or session.with_suffix(""))
         if not record.get("session_dir") and session_dir.is_dir():
             record = {**record, "session_dir": str(session_dir)}
+        _check_oom(record, f"{profile} after bootstatus")
         wait_for_home_settled(record)
         settle_s = round(time.monotonic() - boot_returned, 3)
+        _check_oom(record, f"{profile} before sampling")
         result = sample(record, profile, dest, seconds, repeats)
         if record.get("session_dir"):
             result["boot_cli_ms"] = round((boot_returned - start) * 1000, 3)
