@@ -711,6 +711,17 @@ fn offline_install_uses_discovered_runtime_and_copies_prepared_ipa() {
     verify_plist(&app);
     verify_signature(&fs::read(app.join("Sample")).unwrap(), cpu);
 
+    // The guest may mutate the pending copy during registration.
+    let pending = data
+        .join(xsim_simctl::session::PENDING_OFFLINE_INSTALLS_REL)
+        .join("dev.test.Sample/Sample.app/Sample");
+    assert_eq!(
+        fs::read(&pending).unwrap(),
+        fs::read(app.join("Sample")).unwrap()
+    );
+    fs::write(pending, b"guest change").unwrap();
+    verify_signature(&fs::read(app.join("Sample")).unwrap(), cpu);
+
     // A refusal must leave the previous installation intact and stdout clean.
     let mut encrypted = macho(cpu, 2, true);
     write32(&mut encrypted, CRYPT + 16, 1);

@@ -100,6 +100,22 @@ impl PreparedInstallApp {
         &self.app
     }
 
+    pub(crate) fn borrowed(path: &Path) -> Self {
+        Self {
+            app: path.to_owned(),
+            scratch: None,
+        }
+    }
+
+    // A caller's .app and .xcarchive must always stay in place. Only the last
+    // consumer may take the private copy. Cross-device installs still use cp.
+    pub(crate) fn try_move_to(&self, dest: &Path) -> bool {
+        self.scratch
+            .as_ref()
+            .is_some_and(|(root, _)| self.app.starts_with(root))
+            && fs::rename(&self.app, dest).is_ok()
+    }
+
     fn create_scratch(&mut self, scratch_parent: &Path) -> io::Result<&Path> {
         fs::DirBuilder::new()
             .recursive(true)
@@ -140,10 +156,7 @@ pub fn prepare_install_app(
     arch: TargetArch,
     scratch_parent: &Path,
 ) -> io::Result<PreparedInstallApp> {
-    let mut prepared = PreparedInstallApp {
-        app: path.to_owned(),
-        scratch: None,
-    };
+    let mut prepared = PreparedInstallApp::borrowed(path);
     if let Some(url) = path
         .to_str()
         .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
@@ -410,14 +423,14 @@ fn prepare_file(path: &Path, arch: TargetArch) -> io::Result<Option<Vec<u8>>> {
         return Err(invalid("Mach-O slice exceeds size limit"));
     }
     file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.take(len).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != len {
-        return Err(invalid("truncated Mach-O image"));
-    }
-    let info = inspect(&bytes, arch)?;
+    let mut slice = file.take(len);
+    let (mut bytes, info) = read_commands(&mut slice, arch)?;
     if !universal && info.retag.is_none() {
         return Ok(None);
+    }
+    slice.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        return Err(invalid("truncated Mach-O image"));
     }
     if let Some(offset) = info.retag {
         put(&mut bytes, offset, &PLATFORM_SIMULATOR.to_le_bytes())?;
@@ -574,17 +587,38 @@ struct Image {
     first_data: usize,
 }
 
-fn inspect(bytes: &[u8], arch: TargetArch) -> io::Result<Image> {
-    if le32(bytes, 0)? != MH_MAGIC_64 {
+// Thin simulator images need validation only. Keep the slice bound even
+// when sizeofcmds is corrupt, and retain the full length for signing padding.
+fn read_commands(
+    slice: &mut io::Take<impl Read>,
+    arch: TargetArch,
+) -> io::Result<(Vec<u8>, Image)> {
+    let len = usize::try_from(slice.limit()).map_err(|_| invalid("Mach-O size overflow"))?;
+    let mut bytes = Vec::new();
+    slice
+        .by_ref()
+        .take(HEADER_SIZE as u64)
+        .read_to_end(&mut bytes)?;
+    if le32(&bytes, 0)? != MH_MAGIC_64 {
         return Err(invalid("expected a little-endian 64-bit Mach-O slice"));
     }
+    let size = le32(&bytes, 20)?;
+    slice
+        .by_ref()
+        .take(u64::from(size))
+        .read_to_end(&mut bytes)?;
+    let image = inspect(&bytes, arch, len)?;
+    Ok((bytes, image))
+}
+
+fn inspect(bytes: &[u8], arch: TargetArch, len: usize) -> io::Result<Image> {
     let end = plus(HEADER_SIZE, le32(bytes, 20)? as usize)?;
     let commands = bytes
         .get(..end)
         .ok_or_else(|| invalid("truncated Mach-O load commands"))?;
     let mut image = Image {
         commands_end: end,
-        first_data: bytes.len(),
+        first_data: len,
         ..Image::default()
     };
     let mut pos = HEADER_SIZE;
@@ -828,6 +862,49 @@ fn signature_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simulator_validation_stops_after_load_commands() {
+        let mut header = vec![0; HEADER_SIZE + 24];
+        for (offset, value) in [
+            (0, MH_MAGIC_64),
+            (4, CPU_X86_64),
+            (16, 1),
+            (20, 24),
+            (32, LC_BUILD_VERSION),
+            (36, 24),
+            (40, PLATFORM_SIMULATOR),
+        ] {
+            put(&mut header, offset, &value.to_le_bytes()).unwrap();
+        }
+        let mut reader = header
+            .as_slice()
+            .chain(io::repeat(0))
+            .take(MAX_MACHO_SLICE_BYTES);
+        let (bytes, image) = read_commands(&mut reader, TargetArch::X86_64).unwrap();
+        assert_eq!(bytes, header);
+        assert_eq!(reader.limit(), MAX_MACHO_SLICE_BYTES - header.len() as u64);
+        assert!(image.retag.is_none());
+    }
+
+    #[test]
+    fn only_private_staging_can_move() {
+        let root = Path::new("/tmp").join(crate::store::generate_uuid_v4_upper().unwrap());
+        let src = root.join("Source.app");
+        let dest = root.join("Destination.app");
+        fs::create_dir_all(&src).unwrap();
+        let mut prepared = PreparedInstallApp::borrowed(&src);
+        assert!(!prepared.try_move_to(&dest));
+        let private = prepared.create_scratch(&root).unwrap().join("Copy.app");
+        fs::create_dir(&private).unwrap();
+        prepared.app = private.clone();
+        assert!(!prepared.try_move_to(&root.join("absent/Copy.app")));
+        assert!(prepared.try_move_to(&dest));
+        assert!(!private.exists());
+        drop(prepared);
+        assert!(src.is_dir() && dest.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn reaping_install_staging_preserves_active_installs_and_unrelated_entries() {
