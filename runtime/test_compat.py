@@ -307,6 +307,15 @@ void* __bsd_syscall_table[600] = {
             self.assertEqual(m2["nonblack_frac"], 1.0)
             self.assertGreater(run_compat_suite.compute_grid_mad(g1, g2), 100.0)
 
+    def test_png_dimensions_read_only_the_header(self) -> None:
+        path = mock.MagicMock(spec=Path)
+        stream = path.open.return_value.__enter__.return_value
+        stream.read.return_value = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", 1170, 2532)
+        self.assertEqual(run_stage_a_parity._read_png_dimensions(path), (1170, 2532))
+        stream.read.assert_called_once_with(24)
+        stream.read.return_value = b"short"
+        self.assertEqual(run_stage_a_parity._read_png_dimensions(path), (0, 0))
+
     def test_read_shm_frame_metrics_distinguishes_grey_and_colorful_icon_band(self) -> None:
         from runtime import frame_receiver
 

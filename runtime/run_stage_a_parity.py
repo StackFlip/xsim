@@ -195,7 +195,8 @@ def tap_norm(serve_sock: Path, gx: float, gy: float, hold_s: float = 0.06) -> No
 def _read_png_dimensions(frame_path: Path) -> tuple[int, int]:
     """Read `(width, height)` from a PNG IHDR header, or `(0, 0)` on failure."""
     try:
-        header = frame_path.read_bytes()[:24]
+        with frame_path.open("rb") as stream:
+            header = stream.read(24)
     except OSError:
         return 0, 0
     if len(header) < 24 or header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR":
