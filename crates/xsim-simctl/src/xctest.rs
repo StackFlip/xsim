@@ -3005,14 +3005,16 @@ fn capture_artifacts(
             crate::store::load_session_record(paths, udid)?.ok_or("missing device session")?;
         crate::session::timed_get(record.socket_dir.join("serve.sock"), path, timeout)
     };
-    match get("/screenshot.png", Duration::from_secs(2)) {
+    let screenshot = match get("/screenshot.png", Duration::from_secs(2)) {
         Ok(png) => {
-            fs::write(dir.join("screenshot.png"), png)?;
             files.push(relative.join("screenshot.png"));
+            fs::write(dir.join("screenshot.png"), png)
         }
-        Err(err) => writeln!(log, "\nscreenshot unavailable: {err}")?,
-    }
+        Err(err) => writeln!(log, "\nscreenshot unavailable: {err}"),
+    };
+    // Keep the runner log even when the screenshot cannot be saved.
     launch.publish(dir.join("runner.log"), log)?;
+    screenshot?;
     // A test that never used accessibility starts it with this snapshot.
     let snapshot = get("/a11y/snapshot", crate::session::A11Y_SNAPSHOT_TIMEOUT)
         .and_then(|bytes| {
