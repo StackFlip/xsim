@@ -5709,48 +5709,6 @@ esac
     }
 
     #[test]
-    fn boot_inspection_publishes_identity_before_readiness_and_watch_can_reap_it() {
-        let root = PathBuf::from(format!("/tmp/xsim-boot-identity-{}", now_nanos()));
-        let udid = "22222222-3333-4444-8555-666666666669";
-        let (paths, _, _) = make_synthetic_boot_inputs(&root, udid);
-        let layout = device_layout(&paths, udid);
-        fs::create_dir_all(&layout.session_dir).unwrap();
-        let engine = root.join("engine");
-        let pid = process::id();
-        let ticks = read_proc_starttime(pid).unwrap();
-        fs::write(&engine, format!("#!/bin/sh\necho {pid}\n")).unwrap();
-        make_executable(&engine).unwrap();
-        let pending = SessionRecord {
-            udid: udid.to_owned(),
-            engine: engine.display().to_string(),
-            container_name: "booting".to_owned(),
-            gpud_pid: None,
-            serve_pid: Some(pid),
-            serve_starttime: Some(ticks),
-            power_pid: None,
-            container_pid: None,
-            container_starttime: None,
-            cgroup_freeze_path: None,
-            standby: false,
-            socket_dir: root.join("sock"),
-            session_dir: layout.session_dir,
-        };
-        save_session_record(&paths, &pending).unwrap();
-        let published = record_container_identity(&paths, &pending).unwrap();
-        fs::remove_file(engine).unwrap();
-        let saved = crate::store::load_session_record(&paths, udid)
-            .unwrap()
-            .unwrap();
-        assert_eq!(saved, published);
-        assert_eq!(saved.container_pid, Some(pid));
-        assert_eq!(saved.container_starttime, Some(ticks));
-        assert_eq!(inspect_session_state(&saved), SessionState::Booted);
-        watch_boot(&paths, udid, pid, ticks, std::io::empty()).unwrap();
-        assert!(!layout.session_json.exists());
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn shutdown_retains_lease_until_recorded_init_exits() {
         let root = PathBuf::from(format!("/tmp/xsim-simctl-shutdown-{}", now_nanos()));
         let udid = "22222222-3333-4444-8555-666666666668";
@@ -5805,6 +5763,52 @@ esac
         assert!(!layout.session_json.exists() && !spawn.exists());
         assert_eq!(sup.list_leases().unwrap().len(), 0);
         assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn boot_inspection_publishes_identity_before_readiness_and_watch_can_reap_it() {
+        let root = PathBuf::from(format!("/tmp/xsim-boot-identity-{}", now_nanos()));
+        let udid = "22222222-3333-4444-8555-666666666669";
+        let (paths, _, _) = make_synthetic_boot_inputs(&root, udid);
+        let layout = device_layout(&paths, udid);
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        let engine = root.join("engine");
+        let pid = process::id();
+        let ticks = read_proc_starttime(pid).unwrap();
+        fs::write(&engine, format!("#!/bin/sh\necho {pid}\n")).unwrap();
+        make_executable(&engine).unwrap();
+        let pending = SessionRecord {
+            udid: udid.to_owned(),
+            engine: engine.display().to_string(),
+            container_name: "booting".to_owned(),
+            gpud_pid: None,
+            serve_pid: Some(pid),
+            serve_starttime: Some(ticks),
+            power_pid: None,
+            container_pid: None,
+            container_starttime: None,
+            cgroup_freeze_path: None,
+            standby: false,
+            socket_dir: root.join("sock"),
+            session_dir: layout.session_dir,
+        };
+        save_session_record(&paths, &pending).unwrap();
+        let published = record_container_identity(&paths, &pending).unwrap();
+        fs::remove_file(&engine).unwrap();
+        let saved = crate::store::load_session_record(&paths, udid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved, published);
+        assert_eq!(saved.container_pid, Some(pid));
+        assert_eq!(saved.container_starttime, Some(ticks));
+        assert_eq!(inspect_session_state(&saved), SessionState::Booted);
+        // The engine confirms that the container is gone before the record goes.
+        let gone = "#!/bin/sh\necho \"Error: no such object: $4\" >&2\nexit 1\n";
+        fs::write(&engine, gone).unwrap();
+        make_executable(&engine).unwrap();
+        watch_boot(&paths, udid, pid, ticks, std::io::empty()).unwrap();
+        assert!(!layout.session_json.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn handle_mock_gpud_conn(
