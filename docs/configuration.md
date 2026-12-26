@@ -18,6 +18,10 @@ absolute directory overrides. The defaults below use shell notation.
 | `XSIM_STATE_DIR` | `${XDG_STATE_HOME:-$HOME/.local/state}/xsim` | Devices, sessions, fleet registry, caches and leases |
 | `XSIM_CONFIG_DIR` | `${XDG_CONFIG_HOME:-$HOME/.config}/xsim` | Host preferences in `config.toml` |
 
+- `simctl --set FOLDER` uses another folder than `XSIM_STATE_DIR` for one call,
+  so its simulators are kept apart. `testing` and `previews`, which Xcode's
+  tools use, are folders below `sets` in the usual one. Each set has its own
+  limits for running simulators. `--profiles` is not supported.
 - Select `podman` or `docker` with `xsim --engine NAME`. The flag takes
   precedence over `XSIM_ENGINE`, then the persisted preference, then Podman.
   `XSIM_OCI_IMAGE` replaces the image for a session, and for `simctl runtime add`

@@ -30,6 +30,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - `simctl rename <device> <name>` renames a simulator, also while it is running, and `simctl appinfo <device> <bundle id>` shows the details of one installed app.
 - `simctl pbsync <source> <destination>` copies clipboard text between two simulators, or between a simulator and your computer with the name `host`.
 - `simctl io screenshot` and `recordVideo` accept `--mask=alpha` and `--mask=black`, which cut the rounded corners of the screen as in Simulator.
+- `simctl --set <folder>` keeps simulators in a folder of their own, as test tools do. `--set testing` and `--set previews` work too.
 - `simctl spawn` passes standard input to the program, and accepts `--arch=<arch>`. What the program does not read stays available, for example to the rest of a shell loop.
 - `simctl spawn` now streams output live with no timeout, stops the guest process on interrupt, and accepts simulator executables located on the host filesystem.
 - Accessibility snapshots now surface system alerts and permission prompts, and list Home Screen icons and search fields as interactive controls.

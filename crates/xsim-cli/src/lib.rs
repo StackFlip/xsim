@@ -2,6 +2,7 @@
 //! `xsim` CLI dispatcher (`simctl`, `version --json`, `doctor --json`, `compat`, `gateway`, `serve`, `viewer`, and `gpud`).
 
 mod compat;
+mod device_set;
 mod file_watches;
 mod gateway;
 pub mod mcp;
@@ -12,6 +13,7 @@ mod setup;
 #[path = "../../xsim-runtime/src/test_support.rs"]
 mod test_support;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -127,7 +129,7 @@ pub fn run_cli_with_stdin(
 pub struct CliInvocation<'a> {
     cmd: String,
     rest: Vec<String>,
-    env_vars: &'a BTreeMap<String, String>,
+    env_vars: Cow<'a, BTreeMap<String, String>>,
     engine: Option<ContainerEngine>,
 }
 
@@ -155,9 +157,16 @@ impl<'a> CliInvocation<'a> {
                 stderr: format!("{XSIM_USAGE}\n"),
             });
         };
+        let mut rest: Vec<String> = args.collect();
+        let mut env_vars = Cow::Borrowed(env_vars);
+        if cmd == "simctl" {
+            let changed = device_set::take_options(&mut rest, &env_vars);
+            let changed = changed.map_err(|msg| usage(format!("simctl error: {msg}")))?;
+            env_vars = changed.map_or(env_vars, Cow::Owned);
+        }
         Ok(Self {
             cmd,
-            rest: args.collect(),
+            rest,
             env_vars,
             engine,
         })
@@ -184,7 +193,7 @@ impl<'a> CliInvocation<'a> {
         dispatch_subcommand(
             &self.cmd,
             &self.rest,
-            self.env_vars,
+            &self.env_vars,
             self.engine,
             stdin_bytes,
         )
@@ -369,7 +378,7 @@ impl CliInvocation<'_> {
             let mut answers = stdin.is_terminal().then(|| stdin.lock());
             let answers = answers.as_mut().map(|input| input as &mut dyn BufRead);
             let out = &mut io::stdout();
-            return Some(mcp_setup::run(args, self.env_vars, answers, out));
+            return Some(mcp_setup::run(args, &self.env_vars, answers, out));
         }
         if !matches!(self.cmd.as_str(), "rpc" | "mcp") {
             return None;
@@ -377,15 +386,15 @@ impl CliInvocation<'_> {
         let engine = match self.engine {
             Some(eng) => eng,
             None => {
-                resolve_active_engine(None, self.env_vars)
+                resolve_active_engine(None, &self.env_vars)
                     .ok()?
                     .active_engine
             }
         };
         let res = if self.cmd == "rpc" {
-            rpc::run_rpc_stdio_interactive(&self.rest, self.env_vars, engine)
+            rpc::run_rpc_stdio_interactive(&self.rest, &self.env_vars, engine)
         } else {
-            mcp::run_mcp_stdio_interactive(&self.rest, self.env_vars, engine)
+            mcp::run_mcp_stdio_interactive(&self.rest, &self.env_vars, engine)
         };
         Some(match res {
             Ok(code) => code,
@@ -403,7 +412,7 @@ impl CliInvocation<'_> {
         };
         let outcome = setup::handle_setup_with_progress(
             &self.rest,
-            self.env_vars,
+            &self.env_vars,
             self.engine,
             &oci_pin,
             &mut |line| {
@@ -437,7 +446,7 @@ impl CliInvocation<'_> {
         };
         let engine = match self.engine {
             Some(eng) => eng,
-            None => match resolve_active_engine(None, self.env_vars) {
+            None => match resolve_active_engine(None, &self.env_vars) {
                 Ok(cfg) => cfg.active_engine,
                 Err(msg) => {
                     drop(io::stderr().write_all(format!("config error: {msg}\n").as_bytes()));
@@ -445,7 +454,7 @@ impl CliInvocation<'_> {
                 }
             },
         };
-        let paths = match XsimPaths::from_env_map(self.env_vars) {
+        let paths = match XsimPaths::from_env_map(&self.env_vars) {
             Ok(p) => p,
             Err(err) => {
                 drop(io::stderr().write_all(format!("simctl path error: {err}\n").as_bytes()));
@@ -455,7 +464,7 @@ impl CliInvocation<'_> {
         let ctx = SimctlContext {
             paths,
             engine,
-            env_vars: self.env_vars.clone(),
+            env_vars: self.env_vars.clone().into_owned(),
             stdin_bytes: None,
         };
         let res = execute_simctl_streaming(&parsed, &ctx);

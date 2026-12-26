@@ -462,6 +462,45 @@ fn setup_persists_engine_config_and_doctor_reports_pinned_oci_digest() {
     assert!(std::fs::remove_dir_all(root).is_ok());
 }
 
+#[test]
+fn a_device_set_keeps_its_simulators_apart() {
+    use std::{fs, path::Path, process};
+
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("set-{}", process::id()));
+    let set = root.join("own");
+    fs::create_dir_all(set.join("devices")).unwrap();
+    let udid = "11111111-2222-3333-4444-555555555555";
+    let devices = serde_json::json!({"schema": "xsim-device-set-v1", "devices": [{
+        "udid": udid,
+        "name": "Apart",
+        "device_type_identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
+        "runtime_identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+        "created_at_epoch_s": 1,
+    }]});
+    fs::write(set.join("devices/device_set.json"), devices.to_string()).unwrap();
+    let list = |options: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_xsim"))
+            .arg("simctl")
+            .args(options)
+            .args(["list", "devices", "-j"])
+            .env("XSIM_STATE_DIR", root.join("usual"))
+            .env("XSIM_RUNTIMES_DIR", root.join("runtimes"))
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(list(&["--set", set.to_str().unwrap()]).contains(udid));
+    assert!(
+        list(&["--set=own"]).contains(udid),
+        "relative to where simctl runs"
+    );
+    assert!(!list(&[]).contains(udid));
+    assert!(!list(&["--set", "testing"]).contains(udid));
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// A stand-in for the clipboard tool, so that the clipboard of whoever runs the tests stays as it is.
 #[test]
 fn pbsync_reads_and_writes_the_clipboard_of_the_computer() {
